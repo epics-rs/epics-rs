@@ -780,3 +780,49 @@ fn a_string_put_without_a_nul_forces_the_disconnect() {
     server.shutdown();
     accept.join().unwrap();
 }
+
+/// C `cas_copy_in_header` (`caserverio.c:280-286`): with a send's worth of
+/// replies buffered the message thread waits for the socket before it serves
+/// another request, so a client that sends GETs and reads nothing cannot make
+/// the server hold every reply. A GET is answered with the value it finds when
+/// it is served, so the last of a batch far past what the socket buffers hold
+/// sees a change made after the first reply came.
+#[test]
+fn a_get_waits_for_a_client_that_does_not_read() {
+    const COUNT: usize = 8000;
+    const GETS: u32 = 500;
+    let db = seed_db(&[
+        ("RAW:BIG", EpicsValue::DoubleArray(vec![0.0; COUNT].into())),
+        ("RAW:LAST", EpicsValue::Double(1.0)),
+    ]);
+    let (server, addr, accept) = start_server(db.clone());
+    let mut c = connect_and_handshake(addr);
+    let big = create_channel(&mut c, 1, "RAW:BIG");
+    let last = create_channel(&mut c, 2, "RAW:LAST");
+
+    let mut get_big = CaHeader::new(CA_PROTO_READ_NOTIFY);
+    get_big.data_type = epics_base_rs::types::DBR_DOUBLE;
+    get_big.count = COUNT as u16;
+    get_big.cid = big;
+    let mut batch = Vec::new();
+    for ioid in 1..=GETS {
+        get_big.available = ioid;
+        batch.extend(get_big.to_bytes());
+    }
+    batch.extend(read_notify_frame(last, 0));
+    c.send(&batch);
+
+    assert_eq!(c.stream().peek(&mut [0]).expect("the first reply"), 1);
+    db.find_pv("RAW:LAST")
+        .expect("pv")
+        .set(EpicsValue::Double(2.0));
+    for ioid in 1..=GETS {
+        let r = c.expect(CA_PROTO_READ_NOTIFY, "GET of the array");
+        assert_eq!(ioid_of(&r), ioid);
+    }
+    let r = c.expect(CA_PROTO_READ_NOTIFY, "the last GET");
+    assert_eq!((ioid_of(&r), payload_double(&r)), (0, 2.0));
+
+    server.shutdown();
+    accept.join().unwrap();
+}

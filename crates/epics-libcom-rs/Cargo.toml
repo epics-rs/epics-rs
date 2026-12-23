@@ -32,7 +32,8 @@ hostname = "0.4"
 # compiling there; those paths are unused (the seam routes to the background
 # executor) but must still type-check for `--lib`.
 [target.'cfg(not(target_os = "rtems"))'.dependencies]
-tokio = { version = "1", features = ["full"] }
+# 1.54 for `runtime::worker_index` (`runtime::task::run_blocking`).
+tokio = { version = "1.54", features = ["full"] }
 # `socket2` backs the async UDP stack (`net::async_udp_v4` /
 # `net::iface_map`). Host-only for the same reason the whole socket half of
 # `net` is: it does not build for armv7-rtems-eabihf, and the embedded CA
@@ -43,7 +44,7 @@ tokio = { version = "1", features = ["full"] }
 socket2 = { version = "0.5", features = ["all"] }
 
 [target.'cfg(target_os = "rtems")'.dependencies]
-tokio = { version = "1", default-features = false, features = [
+tokio = { version = "1.54", default-features = false, features = [
     "fs",
     "io-util",
     "io-std",

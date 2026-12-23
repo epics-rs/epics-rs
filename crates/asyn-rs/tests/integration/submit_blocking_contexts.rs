@@ -9,8 +9,10 @@
 //!
 //! Two contexts, deliberately distinguished:
 //!
-//! (a) a current-thread runtime that is **not** the target port's actor —
-//!     e.g. an `ad_core_rs::runtime::run_thread_named` acquisition task.
+//! (a) a runtime that is **not** the target port's actor —
+//!     e.g. an `ad_core_rs::runtime::run_thread_named` acquisition task on a
+//!     current-thread one, or a `LocalSet` on a multi-thread one, where
+//!     `block_in_place` panics too.
 //!     The reply is produced by the actor's own OS thread, so parking the
 //!     caller is safe: it stalls only that driver's private runtime. This
 //!     must SUCCEED.
@@ -128,6 +130,37 @@ fn submit_blocking_from_foreign_current_thread_runtime_succeeds() {
                 42
             );
         });
+    })
+    .unwrap();
+}
+
+/// (a) A blocking write succeeds on every thread of a multi-thread runtime: a
+/// worker, the thread in `block_on`, and that thread inside a `LocalSet`.
+#[test]
+fn submit_blocking_from_any_thread_of_a_multi_thread_runtime_succeeds() {
+    let mut driver = PlainDriver::new("ctx_m");
+    // Without it the call runs on the caller, which then waits for nothing.
+    driver.base.flags.can_block = true;
+    let (handle, _join) = create_port_runtime_unclaimed(driver, RuntimeConfig::default())
+        .expect("the port runtime thread must start");
+    let port: PortHandle = handle.port_handle().clone();
+
+    run_with_watchdog("ctx-m", move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let write = |value| {
+            let port = port.clone();
+            async move {
+                port.write_int32_blocking(0, 0, value).unwrap();
+                port.read_int32_blocking(0, 0).unwrap()
+            }
+        };
+        assert_eq!(rt.block_on(write(1)), 1, "in block_on");
+        let on_a_worker = async { tokio::spawn(write(2)).await.unwrap() };
+        assert_eq!(rt.block_on(on_a_worker), 2, "on a worker");
+        let set = tokio::task::LocalSet::new();
+        assert_eq!(set.block_on(&rt, write(3)), 3, "in LocalSet::run_until");
+        let in_a_local_task = async { tokio::task::spawn_local(write(4)).await.unwrap() };
+        assert_eq!(set.block_on(&rt, in_a_local_task), 4, "in a local task");
     })
     .unwrap();
 }

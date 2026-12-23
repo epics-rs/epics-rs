@@ -103,19 +103,21 @@ struct Args {
     verbose: bool,
 
     /// EXPERIMENTAL Rust-only TLS: server certificate chain (PEM).
-    /// Both --tls-cert and --tls-key are required to enable TLS.
+    /// Both a certificate and a key are required to enable TLS.
     /// Falls back to EPICS_CAS_TLS_CERT_FILE env var if not set.
     /// Setting these makes the IOC unreachable from C tools.
     #[arg(long = "tls-cert", value_name = "PEM_FILE")]
     tls_cert: Option<String>,
 
     /// EXPERIMENTAL Rust-only TLS: server private key (PEM).
+    /// Falls back to EPICS_CAS_TLS_KEY_FILE env var if not set.
     #[arg(long = "tls-key", value_name = "PEM_FILE")]
     tls_key: Option<String>,
 
     /// EXPERIMENTAL Rust-only TLS: client CA bundle (PEM). When set,
     /// the server requires mTLS — connections without a valid client
     /// cert from this trust pool are rejected.
+    /// Falls back to EPICS_CAS_TLS_CLIENT_CA_FILE env var if not set.
     #[arg(long = "tls-client-ca", value_name = "PEM_FILE")]
     tls_client_ca: Option<String>,
 
@@ -145,14 +147,20 @@ struct Args {
     #[arg(long = "dns-update-zone", value_name = "ZONE")]
     dns_update_zone: Option<String>,
 
-    /// Service-instance label used in the SRV record's owner name —
-    /// becomes `<INSTANCE>._epics-ca._tcp.<ZONE>`.
+    /// Service-instance name used in the SRV record's owner name —
+    /// becomes `<INSTANCE>._epics-ca._tcp.<ZONE>`. Up to 63 bytes, spaces
+    /// and UTF-8 included, or a longer one that fits in punycode; write a dot
+    /// in it as `\.` and a backslash as `\\`.
     #[arg(long = "dns-update-instance", value_name = "NAME")]
     dns_update_instance: Option<String>,
 
-    /// Hostname target written into the SRV record. Falls back to the
-    /// system hostname. The host must already have an A/AAAA record in
-    /// a resolvable zone.
+    /// Hostname target written into the SRV record. Falls back to
+    /// $HOSTNAME, then to the system's host name, passing over one that no
+    /// other machine can use, such as `localhost`; if neither is left, this
+    /// option is required. The zone is added to the name, wherever it comes
+    /// from, unless it lies in the zone or ends with a dot, so write a full
+    /// name of another domain here as `ioc1.example.org.`. The host must
+    /// already have an A/AAAA record in a resolvable zone.
     #[arg(long = "dns-update-host", value_name = "HOST")]
     dns_update_host: Option<String>,
 
@@ -162,17 +170,14 @@ struct Args {
     #[arg(long = "dns-update-tsig-key", value_name = "FILE")]
     dns_update_tsig_key: Option<String>,
 
-    /// TTL in seconds applied to every record we add (default: 60).
-    #[arg(long = "dns-update-ttl", value_name = "SECONDS", default_value_t = 60)]
-    dns_update_ttl: u64,
+    /// TTL in seconds applied to every record we add (default: 60), up to
+    /// 2147483647.
+    #[arg(long = "dns-update-ttl", value_name = "SECONDS")]
+    dns_update_ttl: Option<u64>,
 
     /// Keepalive refresh interval in seconds (default: 30).
-    #[arg(
-        long = "dns-update-keepalive",
-        value_name = "SECONDS",
-        default_value = "30"
-    )]
-    dns_update_keepalive: std::num::NonZeroU64,
+    #[arg(long = "dns-update-keepalive", value_name = "SECONDS")]
+    dns_update_keepalive: Option<std::num::NonZeroU64>,
 
     /// Startup script run BEFORE iocInit, as C softIoc runs its
     /// positional `st.cmd` argument (`softMain.cpp:222-241`: the script
@@ -184,6 +189,10 @@ struct Args {
     /// performed by the script itself".
     #[arg(value_name = "st.cmd")]
     startup_script: Option<String>,
+
+    /// Ignored, as C softIoc ignores what follows its script.
+    #[arg(value_name = "ignored")]
+    ignored: Vec<String>,
 
     /// The `-D`/`-m`/`-d`/`-a`/`-x` sequence in the order argv spelled it,
     /// recovered by [`Args::from_argv`]. Skipped by clap because the
@@ -488,9 +497,9 @@ fn db_load_records_call(file: &str, macros: &str, on_error: String) -> PlannedCo
 /// a whole rather than half of it.
 fn verbose_out(escape: &str, message: &str) {
     if use_ansi_color() {
-        println!("{escape}{message}{ANSI_ESC_RESET}");
+        epics_libcom_rs::epics_println!("{escape}{message}{ANSI_ESC_RESET}");
     } else {
-        println!("{message}");
+        epics_libcom_rs::epics_println!("{message}");
     }
 }
 
@@ -1153,6 +1162,65 @@ async fn main() -> std::process::ExitCode {
         .map_or_else(Failure::report, |()| std::process::ExitCode::SUCCESS)
 }
 
+/// The SRV record's host when argv names none: the first of `$HOSTNAME` and
+/// what `gethostname` answers that names this machine to others. An unnamed
+/// Linux machine answers `(none)`.
+#[cfg(all(tokio_backend, feature = "discovery-dns-update"))]
+fn srv_host(variable: Option<String>, system: Option<Vec<u8>>, zone: &str) -> CaResult<String> {
+    let system = String::from_utf8_lossy(&system.unwrap_or_default()).into_owned();
+    let candidates = [variable.unwrap_or_default(), system];
+    let candidates = candidates.each_ref().map(|name| name.trim());
+    let usable = candidates.iter().find(|name| {
+        let first_label = name.split('.').next().unwrap_or_default();
+        !matches!(first_label, "" | "(none)")
+            && !first_label.eq_ignore_ascii_case("localhost")
+            && !is_address(name)
+    });
+    let [variable, system] = candidates;
+    let host = usable.map(|name| full_or_relative(name, zone));
+    host.ok_or_else(|| {
+        epics_base_rs::error::CaError::InvalidValue(format!(
+            "DNS registration: neither $HOSTNAME ({variable:?}) nor the system's host name \
+             ({system:?}) is one that other machines can use; \
+             give this machine's with --dns-update-host"
+        ))
+    })
+}
+
+/// The SRV record's host when argv names it.
+#[cfg(all(tokio_backend, feature = "discovery-dns-update"))]
+fn srv_host_option(host: &str, zone: &str) -> CaResult<String> {
+    if is_address(host) {
+        return Err(epics_base_rs::error::CaError::InvalidValue(format!(
+            "--dns-update-host: an SRV record cannot hold the address {host:?}; \
+             give the name that has it in DNS"
+        )));
+    }
+    Ok(full_or_relative(host, zone))
+}
+
+/// `name` for [`DnsRegistration`](epics_ca_rs::discovery::DnsRegistration),
+/// which adds the zone to a host without a dot at its end: a name in the zone
+/// gets that dot. A dot elsewhere tells nothing, since the zone `facility.test`
+/// may have a host `ioc7.bl2`.
+#[cfg(all(tokio_backend, feature = "discovery-dns-update"))]
+fn full_or_relative(name: &str, zone: &str) -> String {
+    use hickory_proto::rr::Name;
+    let names = (name.parse::<Name>(), zone.parse::<Name>());
+    let in_zone = matches!(names, (Ok(name), Ok(zone)) if zone.zone_of(&name));
+    // The zone `ioc1.` may well have a host `ioc1`.
+    match in_zone && name.contains('.') && !name.ends_with('.') {
+        true => format!("{name}."),
+        false => name.to_string(),
+    }
+}
+
+#[cfg(all(tokio_backend, feature = "discovery-dns-update"))]
+fn is_address(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.parse::<std::net::IpAddr>().is_ok()
+}
+
 /// The SERVER-side half of the CLI: everything argv says about the server
 /// rather than about its database.
 ///
@@ -1177,8 +1245,9 @@ async fn main() -> std::process::ExitCode {
 struct ServerOptions {
     /// `None` leaves the builder's own EPICS-environment seeding alone.
     port: Option<u16>,
+    /// `--tls-cert`, `--tls-key`, `--tls-client-ca`.
     #[cfg(feature = "experimental-rust-tls")]
-    tls: Option<epics_ca_rs::tls::TlsConfig>,
+    tls: [Option<std::path::PathBuf>; 3],
     mdns: Option<String>,
     mdns_txt: Vec<(String, String)>,
     #[cfg(feature = "discovery-dns-update")]
@@ -1189,32 +1258,25 @@ struct ServerOptions {
 impl ServerOptions {
     /// Every way argv can be wrong about the server, decided here.
     fn from_args(args: &Args) -> CaResult<Self> {
-        // CLI-supplied TLS overrides any EPICS_CAS_TLS_* env vars; if both
-        // CLI flags are absent the server picks them up from the env at
-        // run() time. Mismatched (only --tls-cert OR only --tls-key) is a
-        // hard error.
+        // Read here only to refuse a bad file before the script runs. Whether
+        // the set is complete is known once the script has set its variables.
         #[cfg(feature = "experimental-rust-tls")]
-        let tls = match (&args.tls_cert, &args.tls_key) {
-            (Some(cert_path), Some(key_path)) => {
-                let chain = epics_ca_rs::tls::load_certs(cert_path)?;
-                let key = epics_ca_rs::tls::load_private_key(key_path)?;
-                Some(if let Some(ref ca_path) = args.tls_client_ca {
-                    let roots = epics_ca_rs::tls::load_root_store(ca_path)?;
-                    epics_ca_rs::tls::TlsConfig::server_mtls_from_pem(chain, key, roots).map_err(
-                        |e| epics_base_rs::error::CaError::InvalidValue(format!("TLS: {e}")),
-                    )?
-                } else {
-                    epics_ca_rs::tls::TlsConfig::server_from_pem(chain, key).map_err(|e| {
-                        epics_base_rs::error::CaError::InvalidValue(format!("TLS: {e}"))
-                    })?
-                })
+        let tls = {
+            use epics_ca_rs::tls::{load_certs, load_private_key, load_root_store};
+            let flags = [&args.tls_cert, &args.tls_key, &args.tls_client_ca];
+            let [cert, key, client_ca] =
+                flags.map(|flag| flag.as_ref().map(std::path::PathBuf::from));
+            let bad = |flag, e| epics_base_rs::error::CaError::InvalidValue(format!("{flag}: {e}"));
+            if let Some(cert) = &cert {
+                load_certs(cert).map_err(|e| bad("--tls-cert", e))?;
             }
-            (None, None) => None, // env-based or plaintext
-            _ => {
-                return Err(epics_base_rs::error::CaError::InvalidValue(
-                    "--tls-cert and --tls-key must both be set or both unset".into(),
-                ));
+            if let Some(key) = &key {
+                load_private_key(key).map_err(|e| bad("--tls-key", e))?;
             }
+            if let Some(client_ca) = &client_ca {
+                load_root_store(client_ca).map_err(|e| bad("--tls-client-ca", e))?;
+            }
+            [cert, key, client_ca]
         };
         #[cfg(not(feature = "experimental-rust-tls"))]
         if args.tls_cert.is_some() || args.tls_key.is_some() || args.tls_client_ca.is_some() {
@@ -1240,44 +1302,30 @@ impl ServerOptions {
         }
 
         // RFC 2136 Dynamic DNS UPDATE registration.
+        let required = [
+            ("--dns-update-server", &args.dns_update_server),
+            ("--dns-update-zone", &args.dns_update_zone),
+            ("--dns-update-instance", &args.dns_update_instance),
+        ];
+        let any_dns_flag = required.iter().any(|(_, value)| value.is_some())
+            || args.dns_update_host.is_some()
+            || args.dns_update_tsig_key.is_some()
+            || args.dns_update_ttl.is_some()
+            || args.dns_update_keepalive.is_some();
         #[cfg(feature = "discovery-dns-update")]
-        let dns_update = {
-            let any_dns_flag = args.dns_update_server.is_some()
-                || args.dns_update_zone.is_some()
-                || args.dns_update_instance.is_some();
-            let all_required = args.dns_update_server.is_some()
-                && args.dns_update_zone.is_some()
-                && args.dns_update_instance.is_some();
-            if any_dns_flag && !all_required {
-                return Err(epics_base_rs::error::CaError::InvalidValue(
-                    "--dns-update-server, --dns-update-zone, --dns-update-instance must all be set together".into(),
-                ));
-            }
-            if all_required {
-                let server: std::net::SocketAddr = args
-                    .dns_update_server
-                    .as_ref()
-                    .unwrap()
-                    .parse()
-                    .map_err(|e| {
-                        epics_base_rs::error::CaError::InvalidValue(format!(
-                            "--dns-update-server: {e}"
-                        ))
-                    })?;
-                let host = args.dns_update_host.clone().unwrap_or_else(|| {
-                    // Fallback: $HOSTNAME env var, then /etc/hostname, then "localhost".
-                    // We avoid pulling in a `hostname` crate just for this; users with
-                    // exotic hostname sources can pass --dns-update-host explicitly.
-                    std::env::var("HOSTNAME")
-                        .ok()
-                        .or_else(|| {
-                            std::fs::read_to_string("/etc/hostname")
-                                .ok()
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                        })
-                        .unwrap_or_else(|| "localhost".to_string())
-                });
+        let dns_update = match required.map(|(_, value)| value.as_ref()) {
+            [Some(server), Some(zone), Some(instance)] => {
+                let server: std::net::SocketAddr = server.parse().map_err(|e| {
+                    epics_base_rs::error::CaError::InvalidValue(format!("--dns-update-server: {e}"))
+                })?;
+                let host = match &args.dns_update_host {
+                    Some(host) => srv_host_option(host, zone)?,
+                    None => srv_host(
+                        std::env::var("HOSTNAME").ok(),
+                        epics_base_rs::runtime::env::hostname(),
+                        zone,
+                    )?,
+                };
                 let tsig = match args.dns_update_tsig_key.as_ref() {
                     Some(path) => Some(
                         epics_ca_rs::discovery::TsigKey::from_bind_file(path).map_err(|e| {
@@ -1288,10 +1336,11 @@ impl ServerOptions {
                     ),
                     None => None,
                 };
-                Some(epics_ca_rs::discovery::DnsRegistration {
+                let defaults = epics_ca_rs::discovery::DnsRegistration::default();
+                let registration = epics_ca_rs::discovery::DnsRegistration {
                     server,
-                    zone: args.dns_update_zone.clone().unwrap(),
-                    instance: args.dns_update_instance.clone().unwrap(),
+                    zone: zone.clone(),
+                    instance: instance.clone(),
                     host,
                     // Advertise the port the server will actually bind: an
                     // omitted --port defers to the EPICS environment, same
@@ -1300,22 +1349,42 @@ impl ServerOptions {
                         .port
                         .unwrap_or_else(epics_base_rs::runtime::net::ca_server_port),
                     txt: Vec::new(),
-                    ttl: std::time::Duration::from_secs(args.dns_update_ttl),
-                    keepalive: epics_base_rs::runtime::task::Period::from_secs(
-                        args.dns_update_keepalive,
+                    ttl: args
+                        .dns_update_ttl
+                        .map_or(defaults.ttl, std::time::Duration::from_secs),
+                    keepalive: args.dns_update_keepalive.map_or(
+                        defaults.keepalive,
+                        epics_base_rs::runtime::task::Period::from_secs,
                     ),
                     tsig,
-                })
-            } else {
-                None
+                };
+                // The server only logs a refusal, and this binary shows no log.
+                registration.check().map_err(|e| {
+                    epics_base_rs::error::CaError::InvalidValue(format!("DNS registration: {e}"))
+                })?;
+                let host = &registration.host;
+                if args.dns_update_host.is_none() && host.contains('.') && !host.ends_with('.') {
+                    epics_libcom_rs::stderr_println!(
+                        "warning: DNS registration: the SRV record names the host {host}.{}., \
+                         this machine's name with the zone added; \
+                         --dns-update-host {host}. registers the name as it is",
+                        zone.strip_suffix('.').unwrap_or(zone)
+                    );
+                }
+                Some(registration)
             }
+            _ if any_dns_flag => {
+                let missing = required.iter().filter(|(_, value)| value.is_none());
+                let missing: Vec<&str> = missing.map(|&(flag, _)| flag).collect();
+                return Err(epics_base_rs::error::CaError::InvalidValue(format!(
+                    "--dns-update-* flags also need {}",
+                    missing.join(", ")
+                )));
+            }
+            _ => None,
         };
         #[cfg(not(feature = "discovery-dns-update"))]
-        if args.dns_update_server.is_some()
-            || args.dns_update_zone.is_some()
-            || args.dns_update_instance.is_some()
-            || args.dns_update_tsig_key.is_some()
-        {
+        if any_dns_flag {
             return Err(epics_base_rs::error::CaError::InvalidValue(
                 "--dns-update-* flags require building with --features discovery-dns-update".into(),
             ));
@@ -1345,8 +1414,9 @@ impl ServerOptions {
             builder = builder.port(port);
         }
         #[cfg(feature = "experimental-rust-tls")]
-        if let Some(tls) = self.tls {
-            builder = builder.with_tls(tls);
+        {
+            let [cert, key, client_ca] = self.tls;
+            builder = builder.with_tls_files(cert, key, client_ca);
         }
         if let Some(ref instance) = self.mdns {
             builder = builder.announce_mdns(instance);
@@ -1385,6 +1455,8 @@ mod tests {
         AfterStartup, Args, CommandFactory, ERL_ERROR, Failure, SOFT_IOC_EXIT_DB, Step,
         blamed_option, copt, db_load_records_call, parse_record_def, startup_plan, usage,
     };
+    #[cfg(all(tokio_backend, feature = "discovery-dns-update"))]
+    use super::{CaResult, srv_host, srv_host_option};
     #[cfg(tokio_backend)]
     use super::{ServerOptions, run_ioc_app};
 
@@ -1628,6 +1700,16 @@ mod tests {
         assert!(args.db_files.is_empty());
     }
 
+    /// C runs `argv[optind]` and ignores the rest (`softMain.cpp:228`), an
+    /// option among it still being one.
+    #[test]
+    fn what_follows_the_startup_script_is_ignored() {
+        let args = Args::from_argv(["softioc", "st.cmd", "extra", "-S", "more"]).unwrap();
+        assert_eq!(args.startup_script.as_deref(), Some("st.cmd"));
+        assert_eq!(args.after_startup(), AfterStartup::Serve);
+        assert!(Args::from_argv(["softioc", "st.cmd", "extra", "-q"]).is_err());
+    }
+
     /// C `softMain.cpp:194-197` writes the `-d` call as this exact text
     /// under `-v`, with `-m`'s string as ONE argument and omitted when
     /// empty.
@@ -1701,6 +1783,44 @@ mod tests {
     }
 
     #[cfg(tokio_backend)]
+    #[test]
+    fn an_option_of_a_feature_that_is_not_built_in_is_refused() {
+        let options: [(bool, &str, &[[&str; 2]]); 2] = [
+            (
+                cfg!(feature = "discovery-dns-update"),
+                "discovery-dns-update",
+                &[
+                    ["--dns-update-server", "127.0.0.1:53"],
+                    ["--dns-update-zone", "facility.test."],
+                    ["--dns-update-instance", "motor-ioc"],
+                    ["--dns-update-host", "motor-host"],
+                    ["--dns-update-tsig-key", "ioc.key"],
+                    ["--dns-update-ttl", "60"],
+                    ["--dns-update-keepalive", "30"],
+                ],
+            ),
+            (
+                cfg!(feature = "experimental-rust-tls"),
+                "experimental-rust-tls",
+                &[
+                    ["--tls-cert", "ioc.pem"],
+                    ["--tls-key", "ioc.key"],
+                    ["--tls-client-ca", "ca.pem"],
+                ],
+            ),
+        ];
+        for (built, feature, options) in options {
+            for [option, value] in options.iter().filter(|_| !built) {
+                let args = Args::from_argv(["softioc-rs", option, value]).unwrap();
+                let refused = ServerOptions::from_args(&args).map(|_| ());
+                let why = refused.expect_err(option).to_string();
+                let needs = format!("require building with --features {feature}");
+                assert!(why.ends_with(&needs), "{option}: {why}");
+            }
+        }
+    }
+
+    #[cfg(tokio_backend)]
     /// The server-side options reach the same struct whichever route
     /// builds the database, so a `--mdns` beside an `st.cmd` is carried
     /// rather than refused by name.
@@ -1727,7 +1847,7 @@ mod tests {
 
     #[cfg(tokio_backend)]
     /// Whether argv is well-formed is C's getopt-loop question, inside the
-    /// `try` that exits 2 — so a mismatched `--tls-cert` must stop the boot
+    /// `try` that exits 2 — so a mistyped `--tls-cert` must stop the boot
     /// before the script, not surface from the protocol runner where the
     /// same typo would exit 1.
     #[epics_macros_rs::epics_test]
@@ -1746,7 +1866,7 @@ mod tests {
             Args::from_argv(["softioc-rs", "--tls-cert", "no-such-cert.pem", &script]).unwrap(),
         )
         .await
-        .expect_err("--tls-cert without --tls-key is argv's mistake");
+        .expect_err("a certificate that is not there is argv's mistake");
         assert!(
             matches!(failed, Failure::Startup(_)),
             "a bad option is the setup phase, got {:?}",
@@ -1754,6 +1874,219 @@ mod tests {
         );
         assert_eq!(failed.status(), 2);
         assert!(!marker.exists(), "the script must not have run");
+    }
+
+    #[cfg(all(tokio_backend, feature = "discovery-dns-update"))]
+    #[test]
+    fn an_instance_name_dns_cannot_carry_is_refused_with_the_reason() {
+        let options = |instance: &str| {
+            let argv = [
+                "softioc-rs",
+                "--dns-update-server=127.0.0.1:9",
+                "--dns-update-zone=facility.test.",
+                "--dns-update-host=motor-host",
+                "--dns-update-instance",
+                instance,
+            ];
+            ServerOptions::from_args(&Args::from_argv(argv).unwrap()).map(drop)
+        };
+        let longest = format!("BL7 {}", "i".repeat(59));
+        options(&longest).expect("63 bytes");
+
+        let refused = options(&format!("{longest}i")).expect_err("64 bytes");
+        let said = refused.to_string();
+        assert!(said.contains("bad instance name"), "{said}");
+        assert!(said.contains("more than 63 bytes"), "{said}");
+    }
+
+    #[cfg(all(tokio_backend, feature = "discovery-dns-update"))]
+    fn dns_options(more: &[&str]) -> CaResult<epics_ca_rs::discovery::DnsRegistration> {
+        let argv = [
+            "softioc-rs",
+            "--dns-update-server=127.0.0.1:9",
+            "--dns-update-zone=facility.test.",
+            "--dns-update-instance=motor-ioc",
+        ];
+        let args = Args::from_argv(argv.iter().chain(more)).unwrap();
+        ServerOptions::from_args(&args).map(|options| options.dns_update.unwrap())
+    }
+
+    #[cfg(all(tokio_backend, feature = "discovery-dns-update"))]
+    #[test]
+    fn an_empty_hostname_variable_gives_the_srv_record_no_empty_host() {
+        if own_process::rerun_with_env(&[("HOSTNAME", "")]) {
+            return;
+        }
+        let said = |host: CaResult<String>| host.map_err(|e| e.to_string());
+        assert_eq!(
+            said(dns_options(&[]).map(|registration| registration.host)),
+            said(srv_host(
+                None,
+                epics_base_rs::runtime::env::hostname(),
+                "facility.test."
+            )),
+        );
+
+        let refused = dns_options(&["--dns-update-host="]).map(drop);
+        let said = refused.expect_err("an empty host").to_string();
+        assert!(said.contains(r#"bad host name """#), "{said}");
+    }
+
+    #[cfg(all(tokio_backend, feature = "discovery-dns-update"))]
+    #[test]
+    fn localhost_is_registered_only_when_the_option_names_it() {
+        if own_process::rerun_with_env(&[("HOSTNAME", "localhost")]) {
+            return;
+        }
+        let said = |host: CaResult<String>| host.map_err(|e| e.to_string());
+        let system = epics_base_rs::runtime::env::hostname();
+        assert_eq!(
+            said(dns_options(&[]).map(|registration| registration.host)),
+            said(srv_host(
+                Some("localhost".to_string()),
+                system,
+                "facility.test."
+            )),
+        );
+
+        let named = dns_options(&["--dns-update-host=localhost"]).expect("named");
+        assert_eq!(named.host, "localhost");
+    }
+
+    #[cfg(all(tokio_backend, feature = "discovery-dns-update"))]
+    const NO_HOST_FOR_OTHERS: [&str; 10] = [
+        "",
+        " \n",
+        "(none)",
+        "localhost",
+        "LocalHost.",
+        "localhost.localdomain",
+        "10.0.5.42",
+        "10.0.5.42.",
+        "::1",
+        "fe80::1",
+    ];
+
+    #[cfg(all(tokio_backend, feature = "discovery-dns-update"))]
+    #[test]
+    fn the_srv_host_is_the_first_name_that_other_machines_can_use() {
+        let host = |variable: Option<&str>, system: Option<&str>| {
+            let system = system.map(|s| s.into());
+            srv_host(variable.map(str::to_string), system, "facility.test.")
+        };
+        for (variable, system, expected) in [
+            (Some("console"), Some("motor-host"), "console"),
+            (Some("console"), None, "console"),
+            (None, Some("motor-host"), "motor-host"),
+            (None, Some("localhost-7"), "localhost-7"),
+            (None, Some("10-0-5-42"), "10-0-5-42"),
+        ] {
+            assert_eq!(host(variable, system).unwrap(), expected);
+        }
+        for unusable in NO_HOST_FOR_OTHERS {
+            assert_eq!(host(Some(unusable), Some("ioc7")).unwrap(), "ioc7");
+            for (variable, system) in [
+                (Some(unusable), Some("localhost")),
+                (Some(unusable), None),
+                (None, Some(unusable)),
+            ] {
+                let e = host(variable, system).expect_err(&format!("{variable:?} {system:?}"));
+                let said = e.to_string();
+                for part in [
+                    &format!("$HOSTNAME ({:?})", variable.unwrap_or_default().trim()),
+                    &format!("host name ({:?})", system.unwrap_or_default().trim()),
+                    "--dns-update-host",
+                ] {
+                    assert!(said.contains(part), "{part} not in {said}");
+                }
+            }
+        }
+    }
+
+    /// What the library adds the zone to is a host without a dot at its end.
+    #[cfg(all(tokio_backend, feature = "discovery-dns-update"))]
+    #[test]
+    fn a_host_in_the_zone_is_a_full_name() {
+        for (host, zone, expected) in [
+            ("ioc7", "facility.test.", "ioc7"),
+            (
+                "ioc7.facility.test",
+                "facility.test.",
+                "ioc7.facility.test.",
+            ),
+            ("ioc7.Facility.test", "facility.test", "ioc7.Facility.test."),
+            (
+                "ioc7.facility.test.",
+                "facility.test.",
+                "ioc7.facility.test.",
+            ),
+            ("ioc7.example.org.", "facility.test.", "ioc7.example.org."),
+            ("facility.test", "facility.test.", "facility.test."),
+            ("ioc7.bl2", "facility.test.", "ioc7.bl2"),
+            ("ioc7.example.org", "facility.test.", "ioc7.example.org"),
+            (
+                "ioc7.myfacility.test",
+                "facility.test.",
+                "ioc7.myfacility.test",
+            ),
+            ("test", "test.", "test"),
+        ] {
+            for taken in [
+                srv_host_option(host, zone),
+                srv_host(Some(host.to_string()), None, zone),
+                srv_host(None, Some(host.into()), zone),
+            ] {
+                assert_eq!(taken.unwrap(), expected, "{host} in {zone}");
+            }
+        }
+    }
+
+    #[cfg(all(tokio_backend, feature = "discovery-dns-update"))]
+    #[test]
+    fn an_address_as_the_host_option_is_refused_with_the_reason() {
+        for address in ["10.0.5.42", "10.0.5.42.", "fe80::1"] {
+            let refused = dns_options(&[&format!("--dns-update-host={address}")]).map(drop);
+            let said = refused.expect_err(address).to_string();
+            assert!(said.contains("--dns-update-host"), "{said}");
+            assert!(said.contains(&format!("the address {address:?}")), "{said}");
+        }
+        let near = dns_options(&["--dns-update-host=10.0.5"]).expect("a name");
+        assert_eq!(near.host, "10.0.5");
+    }
+
+    #[cfg(all(tokio_backend, feature = "discovery-dns-update"))]
+    #[test]
+    fn a_dns_update_option_without_the_required_ones_names_the_missing() {
+        const REQUIRED: [&str; 3] = [
+            "--dns-update-server=127.0.0.1:9",
+            "--dns-update-zone=facility.test.",
+            "--dns-update-instance=motor-ioc",
+        ];
+        let options = |given: &[&str]| {
+            let argv = ["softioc-rs"].iter().chain(given);
+            ServerOptions::from_args(&Args::from_argv(argv).unwrap()).map(drop)
+        };
+        let name = |flag: &'static str| flag.split('=').next().unwrap();
+        let refused = |given: &[&str]| {
+            let said = options(given).expect_err(&given.join(" ")).to_string();
+            for flag in REQUIRED {
+                assert_ne!(said.contains(name(flag)), given.contains(&flag), "{said}");
+            }
+        };
+
+        for lone in [
+            "--dns-update-host=motor-host",
+            "--dns-update-tsig-key=no-such.key",
+            "--dns-update-ttl=60",
+            "--dns-update-keepalive=30",
+        ] {
+            refused(&[lone]);
+            refused(&[lone, REQUIRED[0], REQUIRED[2]]);
+        }
+        for flag in REQUIRED {
+            refused(&[flag]);
+        }
+        options(&[]).expect("no registration asked for");
     }
 
     /// C `-x` is `dbLoadRecords(exit_file, "IOC=<prefix>")` and nothing else

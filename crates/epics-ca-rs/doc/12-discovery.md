@@ -108,18 +108,104 @@ If you'd rather not edit zone files by hand, the
 `ZoneSnippet::render()` helper produces the snippet
 programmatically.
 
+An instance name can be any text of up to 63 bytes of UTF-8, such as
+`BL7 motor (spare)`; `render()` writes it with the escapes that a zone file
+needs. A longer name that is not ASCII is written in punycode (`xn--...`), as
+0.38.2 registered it, if it fits in 63 bytes that way. Two characters have to be
+escaped by you: a dot in the name is `\.` and a backslash is `\\`, so
+`Motor 1.5` is given as `Motor 1\.5`. A plain dot begins another DNS label. A
+`DnsUpdater` (next section) takes the name in the same form and registers the
+same records.
+
 ## Self-registering IOCs (RFC 2136 Dynamic DNS UPDATE)
 
 Editing the zone file every time an IOC is added or moved is
 operationally painful. The `discovery-dns-update` cargo feature
 lets the IOC do it itself:
 
-- on startup, the server sends an authenticated `UPDATE` message
-  adding `SRV` / `PTR` / `TXT` records;
-- a background keepalive task refreshes them every `keepalive`
-  interval so a dead IOC's records age out naturally;
-- on graceful shutdown the `Drop` impl sends a `DELETE` UPDATE so
-  the zone snaps back immediately.
+- on startup, the server sends an `UPDATE` message adding `SRV` / `PTR` /
+  `TXT` records, signed if a TSIG key is configured;
+- once registered, it looks up the instance name and deletes the `SRV`
+  record that an earlier run of this IOC left: one for the same host, on
+  a port nothing there holds any more. To find out, it sends an empty UDP
+  datagram to the port at each address of the machine, which refuses it
+  when nothing holds the port. An address where every port is silent, such
+  as one in a VRF, does not count unless the host's `A` records name it, so
+  an IOC that listens only there needs a host name with that address. A
+  record that stays because its port may be in use is logged. Records of
+  other IOCs at that name stay, and one that takes such a port during the
+  delete gets its record back.
+  The old record stays too when the lookup fails, which is logged, when the
+  IOC stops before the delete is done, or when the host's `A` records are
+  missing or are not addresses of the machine the IOC runs on, as in a
+  container: the IOC cannot tell then whether the port is still in use;
+- an `UPDATE` that fails is logged, with the response code if the DNS server
+  refused it, or else with the reason, such as a refused connection, and
+  with what to check. A registration is then tried again every `keepalive`
+  interval until the server takes it; a delete is not. The IOC's console,
+  where `softioc-rs` shows nothing of the log, says once that the
+  registration fails, why and what to check, and once that it works again.
+  In between it says more only when the server does something else: it gives
+  no answer, for whatever reason, it answers with another response code, or
+  its answer is not valid, such as one with a wrong signature. Only settings
+  that no server could take, such as an instance name that is too long, stop
+  the registration for good: `softioc-rs` then does not start and prints the
+  reason, while a `CaServer` logs it and serves without the registration.
+  Call `DnsRegistration::check()` to find out beforehand. `softioc-rs` also
+  does not start with a `--dns-update-*` option but not all of server, zone
+  and instance. Without `--dns-update-host`, the `SRV` record names
+  `$HOSTNAME`, or else the system's host name. A name that no other machine
+  can use is passed over: an empty one, `localhost`, alone or with a domain,
+  `(none)` and an IP address. If neither is left, it does not start either,
+  nor with an IP address as `--dns-update-host`;
+- a background keepalive task adds the records again every `keepalive`
+  interval, so records that the zone lost come back. So does one that two
+  IOCs have in common, such as an empty `TXT` at a shared instance name,
+  after the first of them to stop has deleted it;
+- on graceful shutdown, SIGTERM and SIGINT included, the IOC's `SRV` and
+  `TXT` records are deleted, and the `PTR` record too unless another IOC is
+  still registered under the same instance name. Dropping a `DnsUpdater`
+  sends these deletes without waiting for them, so call
+  `DnsUpdater::shutdown().await` before the process exits. It returns once
+  the server has answered, or after 2 seconds, when the records may still be
+  in the zone; the log says which, and the console says so if they may be.
+  An `UPDATE` that the server has not
+  answered yet may be applied later, so the deletes are also sent after it
+  on its own connection. If the IOC has exited before the server gets to
+  them, BIND deletes the `SRV` and `TXT` records but closes the connection
+  before it reaches the `PTR` record's delete. A client that finds this
+  `PTR` record logs that the name has no `SRV` record and goes on; the next
+  IOC to stop under the name deletes it. An IOC restarted while the DNS
+  server hangs can lose its new records until the next `keepalive` (30
+  seconds by default), if the server then serves the new IOC's connection
+  before those of the old one.
+
+An IOC that crashes, or whose host dies, leaves its records in the zone:
+DNS does not expire them, since a TTL only limits how long a client may
+cache an answer. Until they are gone, a discovering client sends its
+searches to that address as well, and gets no answer from it. The IOC's
+next registration deletes the old `SRV` record, within the limits above,
+but not one for another host, nor a `TXT` record with other values: after
+such a change, delete them by hand (`nsupdate`). Up to 0.38.2 the full name of
+a host in the zone got the zone added, as in
+`ioc1.facility.local.facility.local`. That counts as the same host if the DNS
+server says that the name has no address, neither `A` nor `AAAA`. If it knows
+one, or does not say so in full, as with an answer that is cut short or only
+names other servers to ask, the name is another host's and its records stay. A
+wildcard such as `*.facility.local` gives the name an address too: delete the
+old record by hand then.
+
+The host that the `SRV` record names is one in the zone or a full name.
+`softioc-rs` takes a name as full if it lies in the zone or ends with a dot,
+so `ioc1.facility.local` is one in the zone `facility.local.`. It adds the zone
+to any other name, from `--dns-update-host` and from the system alike: `ioc1`
+gives `ioc1.facility.local`, and `ioc7.bl2` gives `ioc7.bl2.facility.local`. A
+machine of another domain, whose system name is `ioc1.example.org`, therefore
+needs `--dns-update-host ioc1.example.org.`, with the dot at its end. When the
+zone is added to a system name that has a dot in it, the console says at the
+start which host the record names; `--dns-update-host` with the right name
+ends that line. The `host` of a `DnsRegistration` is a full name only if it
+ends with a dot.
 
 ```bash
 softioc-rs --pv MOTOR:X:VAL:double:0.0 \
@@ -140,7 +226,7 @@ let reg = DnsRegistration {
     port: 5064,
     txt: vec![("version".into(), "4.13".into())],
     ttl: Duration::from_secs(60),
-    keepalive: Duration::from_secs(30),
+    keepalive: Period::from_secs(NonZeroU64::new(30).unwrap()),
     tsig: Some(key),
 };
 CaServer::builder().register_dns_update(reg).build().await?;
@@ -154,7 +240,11 @@ Generate a shared key on the DNS server:
 tsig-keygen -a hmac-sha256 epics-key > /etc/bind/epics.key
 ```
 
-The same file ships to every IOC. Reference it from `named.conf.local`:
+The same file ships to every IOC. If you write or edit it by hand, put the
+secret in quotes and end each statement with a `;`: a `key` statement that
+`nsupdate -k` refuses is an error here too, with the file and line. If the file
+has several, only the last is used and checked. An `include` in it is not
+followed. Reference the file from `named.conf.local`:
 
 ```bind
 include "/etc/bind/epics.key";
@@ -170,10 +260,11 @@ zone "facility.local" {
 
 ### Choosing TTL and keepalive
 
-Pick a `ttl` long enough that the keepalive can refresh well
-before expiry — `keepalive < ttl/2` is the rule. The defaults
-(60 s TTL, 30 s keepalive) are conservative; for stable facilities
-bumping to `ttl=600 keepalive=200` reduces UPDATE traffic.
+The two are independent. `ttl` is how long clients and resolvers may keep
+using an address after the IOC has moved or gone. `keepalive` is how long
+records stay missing after the zone lost them, and how soon a failed
+registration is tried again. The defaults are 60 s and 30 s; for stable
+facilities, `ttl=600 keepalive=200` reduces DNS traffic.
 
 ### When dynamic UPDATE is NOT a fit
 
@@ -182,7 +273,8 @@ bumping to `ttl=600 keepalive=200` reduces UPDATE traffic.
   enable secure dynamic updates or fall back to the static zone
   snippet.
 - Stateless / single-shot IOCs that come and go faster than the
-  TTL — better served by mDNS (no zone churn at all).
+  TTL, or are killed without a graceful shutdown — better served by
+  mDNS (no zone churn, and nothing left behind).
 - Air-gapped clusters with no DNS server reachable. Static
   `EPICS_CA_ADDR_LIST` is fine; keep things simple.
 
@@ -285,8 +377,8 @@ HTTP-API, push-style) is at
 - Zone snippet generator (`ZoneSnippet`): ✅
 - `EPICS_CA_DISCOVERY` env var: ✅
 - softioc-rs `--mdns` / `--mdns-txt` CLI: ✅
-- RFC 2136 dynamic DNS UPDATE with TSIG, keepalive, and Drop-based
-  cleanup (`discovery-dns-update` feature): ✅
+- RFC 2136 dynamic DNS UPDATE with TSIG, keepalive, and cleanup on
+  shutdown (`discovery-dns-update` feature): ✅
 - softioc-rs `--dns-update-*` CLI: ✅
 - Custom backends (`extra_backends` field + `Backend` trait): ✅
   template at `examples/custom_discovery_backend.rs`. No bundled

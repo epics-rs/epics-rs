@@ -328,6 +328,21 @@ pub struct SaveSet {
     /// `save_attempt_time` (save_restore.c:2436, :2472).
     created_at: std::time::Instant,
     settings: Arc<SrSettings>,
+    /// The file being saved, for [`Self::unfinished`]; only
+    /// [`Self::saving`] writes it.
+    saving: std::sync::Mutex<Option<PathBuf>>,
+}
+
+/// A file of a set being saved, until this is dropped.
+struct Saving<'a> {
+    set: &'a SaveSet,
+    within: Option<PathBuf>,
+}
+
+impl Drop for Saving<'_> {
+    fn drop(&mut self) {
+        *self.set.saving.lock().unwrap() = self.within.take();
+    }
 }
 
 impl SaveSet {
@@ -369,6 +384,7 @@ impl SaveSet {
             methods: std::sync::Mutex::new(SaveMethods::default()),
             created_at,
             settings,
+            saving: std::sync::Mutex::new(None),
         })
     }
 
@@ -540,6 +556,7 @@ impl SaveSet {
         entries: Vec<SaveEntry>,
         path: &std::path::Path,
     ) -> AutosaveResult<()> {
+        let _saving = self.saving(path);
         let datetime = backup::date_str();
         let missing = entries.iter().filter(|e| !e.connected).count();
         *self.list_status.lock().unwrap() = ListStatus::new(SrStatus::Ok, "Ok");
@@ -663,6 +680,7 @@ impl SaveSet {
 
     /// [`Self::write_entries`] to `path`.
     async fn write_to(&self, save_entries: Vec<SaveEntry>, path: &Path) -> AutosaveResult<usize> {
+        let _saving = self.saving(path);
         {
             let mut s = self.status.write().await;
             *s = SaveSetStatus::Saving;
@@ -775,6 +793,7 @@ impl SaveSet {
             );
         }
         let entries = self.kept_entries();
+        let _saving = self.saving(&path);
         if write_save_file_with_settings(&path, &entries, &self.settings, &self.save_file())
             .await
             .is_err()
@@ -798,6 +817,7 @@ impl SaveSet {
     pub async fn do_seq(&self, db: &PvDatabase) {
         let datetime = backup::date_str();
         let sav = &self.save_path();
+        let _saving = self.saving(sav);
         request::concatenated(&sav.to_string_lossy(), &self.settings);
         let slot = self.seq.lock().unwrap().slot;
         let slot = match slot {
@@ -873,6 +893,18 @@ impl SaveSet {
 
     fn note_recent(&self, text: String) {
         *self.recent.lock().unwrap() = Some((std::time::Instant::now(), text));
+    }
+
+    fn saving(&self, path: &Path) -> Saving<'_> {
+        Saving {
+            set: self,
+            within: self.saving.lock().unwrap().replace(path.to_path_buf()),
+        }
+    }
+
+    /// The file whose save has begun and not finished.
+    pub(super) fn unfinished(&self) -> Option<PathBuf> {
+        self.saving.lock().unwrap().clone()
     }
 
     /// The `.sav` file this set writes.

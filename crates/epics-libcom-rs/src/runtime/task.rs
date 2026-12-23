@@ -269,7 +269,9 @@ fn parks_here() -> bool {
 ///   thread. Nothing else runs here, so there is nothing to starve; the tasks
 ///   that will wake us live on some other runtime's threads.
 /// - **Multi-thread runtime worker** — [`tokio::task::block_in_place`], which
-///   hands this worker's remaining tasks to a sibling before it is parked.
+///   hands this worker's remaining tasks to a sibling before it is parked. It
+///   panics inside a `LocalSet` on that runtime's `block_on` thread, where
+///   `fut` may wait for a task of the set.
 /// - **Current-thread runtime** —
 ///   [`Err(CurrentThreadRuntime)`](NotBlockable::CurrentThreadRuntime). Parking
 ///   the only thread of that runtime halts every task on it, including the one
@@ -296,14 +298,21 @@ pub fn block_on_sync<F: Future>(fut: F) -> Result<F::Output, NotBlockable> {
 /// Run `f`, which may block the calling thread, without holding up the tasks
 /// queued on it.
 ///
-/// On a multi-thread runtime worker this is [`tokio::task::block_in_place`]:
+/// On a multi-thread runtime's worker this is [`tokio::task::block_in_place`]:
 /// the worker's queue moves to a sibling before `f` runs, and what `f` wakes
 /// is queued there too. Otherwise a task woken just before `f` sits in the
-/// worker's LIFO slot, which no sibling steals, until `f` returns. Off a
-/// runtime, or on a current-thread one, `f` runs inline.
+/// worker's LIFO slot, which no sibling steals, until `f` returns. No other
+/// thread has a queue a sibling could take, so there `f` runs inline, still
+/// inside the runtime if one is entered: `f` may park the thread, but only
+/// [`block_on_sync`] may enter a runtime in it.
 pub fn run_blocking<R>(f: impl FnOnce() -> R) -> R {
     match RuntimeHandle::try_current() {
-        Ok(handle) if handle.runtime_flavor() != RuntimeFlavor::CurrentThread => {
+        // The flavor alone does not tell a worker from the `block_on` thread,
+        // where `block_in_place` panics inside a `LocalSet`.
+        Ok(handle)
+            if handle.runtime_flavor() != RuntimeFlavor::CurrentThread
+                && tokio::runtime::worker_index().is_some() =>
+        {
             tokio::task::block_in_place(f)
         }
         _ => f(),
@@ -4041,11 +4050,11 @@ where
     spawn_entered(InheritedRuntime::capture(), name, priority, stack.into(), f)
 }
 
-/// [`spawn_dedicated_thread`] for a permanent worker that runs jobs from many
-/// callers: the thread enters no runtime of its own, because each job brings
-/// the one it was submitted from (see [`InheritedRuntime`]).
+/// [`spawn_dedicated_thread`] for a thread that outlives the caller's runtime,
+/// so it must not enter it: a worker whose jobs each bring their own, or a
+/// body whose blocking work must not hold up that runtime's end.
 #[cfg(tokio_backend)]
-pub(crate) fn spawn_pool_worker<F>(
+pub fn spawn_thread_without_runtime<F>(
     name: String,
     priority: ThreadPriority,
     stack: StackSizeClass,
@@ -4257,9 +4266,9 @@ where
         })
 }
 
-/// RTEMS: no thread enters a runtime, so a pool worker is a dedicated thread.
+/// RTEMS: no thread enters a runtime, so this is [`spawn_dedicated_thread`].
 #[cfg(exec_backend)]
-pub(crate) fn spawn_pool_worker<F>(
+pub fn spawn_thread_without_runtime<F>(
     name: String,
     priority: ThreadPriority,
     stack: StackSizeClass,

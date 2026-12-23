@@ -12,13 +12,15 @@
 //! `ca_context_create`; any other goes to the network.
 
 use std::future::Future;
+use std::pin::pin;
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::{
-    BlockingBridge, ThreadPriority, apply_to_current_thread, timeout,
+    BlockingBridge, ThreadDrive, ThreadPriority, apply_to_current_thread, run_blocking, timeout,
 };
 use epics_base_rs::server::builtin_devices::timestamp::epics_time_to_strftime;
 use epics_base_rs::server::database::{
@@ -581,13 +583,34 @@ pub fn save_data_init(fname: &str, macros: &str, ctx: CaClientContext, bridge: B
     let _ = done_rx.recv();
 }
 
+/// `epicsMessageQueueSend` on any thread but the task's: whether `msg` was
+/// queued. Panics on the thread that drives a current-thread runtime, as that
+/// may be the runtime the task's own calls need.
+fn send(tx: &mpsc::Sender<Msg>, msg: Msg) -> bool {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    if Handle::try_current().is_ok_and(|rt| rt.runtime_flavor() == RuntimeFlavor::CurrentThread) {
+        // Refuses that one thread, and waits on the others of the runtime.
+        return tx.blocking_send(msg).is_ok();
+    }
+    // Past its coop budget a tokio task's poll wakes only through the
+    // scheduler this wait holds up.
+    let mut sent = pin!(tokio::task::unconstrained(tx.send(msg)));
+    let drive = ThreadDrive::enter();
+    let mut cx = Context::from_waker(drive.waker());
+    loop {
+        if let Poll::Ready(sent) = sent.as_mut().poll(&mut cx) {
+            return sent.is_ok();
+        }
+        drive.park(None);
+    }
+}
+
 /// Ask the task for text and wait for it.
 fn ask(name: Option<&str>) -> Option<String> {
     let tx = TASK.get()?;
     let (reply, rx) = std::sync::mpsc::channel();
-    tx.blocking_send(Msg::Info(name.map(str::to_string), reply))
-        .ok()?;
-    rx.recv().ok()
+    let msg = Msg::Info(name.map(str::to_string), reply);
+    run_blocking(|| send(tx, msg).then(|| rx.recv().ok())).flatten()
 }
 
 /// `saveData_PrintScanInfo`.
@@ -603,7 +626,7 @@ pub fn save_data_info() -> String {
 /// `saveData_Priority`: the task applies it when it takes the request.
 pub fn save_data_priority(p: i32) {
     if let Some(tx) = TASK.get() {
-        let _ = tx.blocking_send(Msg::Priority(p.max(0) as u32));
+        run_blocking(|| send(tx, Msg::Priority(p.max(0) as u32)));
     }
 }
 
@@ -2677,6 +2700,51 @@ mod tests {
         assert_eq!(extra_dbr_type(DbFieldType::Enum), DBR_STRING);
         assert_eq!(extra_dbr_type(DbFieldType::UShort), DBR_CTRL_LONG);
         assert_eq!(extra_dbr_type(DbFieldType::Int64), DBR_CTRL_DOUBLE);
+    }
+
+    /// `saveData_Info` and `saveData_Priority` wait for the task on any
+    /// thread that calls them, also with the queue full, but the one that
+    /// drives a current-thread runtime: the task may need that runtime.
+    #[test]
+    fn a_request_waits_for_the_task_on_a_runtime_s_thread() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (tx, mut rx) = mpsc::channel(1);
+        assert!(TASK.set(tx).is_ok());
+        let (took, priorities) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while let Some(msg) = rx.blocking_recv() {
+                match msg {
+                    Msg::Info(None, reply) => reply.send("the scans".into()).unwrap(),
+                    Msg::Priority(p) => took.send(p).unwrap(),
+                    _ => unreachable!(),
+                }
+            }
+        });
+        let requests = || {
+            for p in 1..=10 {
+                save_data_priority(p);
+            }
+            save_data_info()
+        };
+
+        let multi = tokio::runtime::Runtime::new().unwrap();
+        let one = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let got = [
+            requests(),
+            multi.block_on(async { requests() }),
+            multi.block_on(async { tokio::spawn(async move { requests() }).await.unwrap() }),
+            one.block_on(async { tokio::task::spawn_blocking(requests).await.unwrap() }),
+        ];
+        assert_eq!(got, ["the scans"; 4]);
+        let each: Vec<u32> = (1..=10).collect();
+        assert_eq!(priorities.try_iter().collect::<Vec<_>>(), each.repeat(4));
+
+        let refused = one.block_on(async { tokio::spawn(async move { requests() }).await });
+        assert!(refused.unwrap_err().is_panic());
     }
 
     /// The task thread drops a monitor whose value waits for room in the

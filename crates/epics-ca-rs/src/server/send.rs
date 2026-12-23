@@ -1,20 +1,19 @@
-//! The per-client send path's transient-failure policy — the one place a CA
-//! server decides whether a failed write means "this client is gone" or "the
+//! A client socket's transient-failure policy — the one place a CA server
+//! decides whether a failed read or write means "this client is gone" or "the
 //! host ran out of network buffers for a moment".
 //!
-//! The receive side's counterpart is [`super::recv`]: that module owns how
-//! bytes coming *off* a client socket may grow memory, this one owns how bytes
-//! going *onto* one may fail.
+//! [`super::recv`] owns how bytes coming *off* a client socket may grow
+//! memory; this module owns how moving bytes either way may fail.
 //!
 //! # Invariant
 //!
-//! **A transient send failure retries the same bytes; only a real error
-//! disconnects the client.**
+//! **A transient failure retries the same call; only a real error disconnects
+//! the client.**
 //!
-//! C states the same rule as a loop rather than a type. `cas_send_bs_msg`
+//! C states the same rule as two loops rather than a type. `cas_send_bs_msg`
 //! (`rsrv/caserverio.c:66-101`) keeps `send()`ing from `pclient->send.buf`
-//! until the frame is gone, and inside that loop exactly two errno values are
-//! *not* failures:
+//! until the frame is gone and `camsgtask` (`rsrv/camsgtask.c:41-117`) keeps
+//! `recv()`ing, and in both exactly two errno values are *not* failures:
 //!
 //! * `SOCK_EINTR` — `continue`, retry immediately;
 //! * `SOCK_ENOBUFS` — `errlogPrintf("CAS: Out of network buffers, retrying
@@ -40,12 +39,12 @@
 //! those two exactly as they were, and the next write site added would start
 //! out broken again.
 //!
-//! So the policy lives *under* every writer instead: [`RetryTransient`] and
-//! `RetryTransientAsync` wrap the socket itself, so `write_all`, `flush`,
-//! and `BufWriter`'s internal spill all inherit it and no call site carries a
-//! branch. Resumption is exact for the same reason C's is — the adapter sits
-//! at the `write`/`poll_write` level, where a retry re-offers only the bytes
-//! the kernel did not take.
+//! So the policy lives *under* every reader and writer instead:
+//! [`RetryTransient`] and `RetryTransientAsync` wrap the socket itself, so
+//! `read`, `write_all`, `flush`, and `BufWriter`'s internal spill all inherit
+//! it and no call site carries a branch. Resumption is exact for the same
+//! reason C's is — the adapter sits at the `write`/`poll_write` level, where a
+//! retry re-offers only the bytes the kernel did not take.
 //!
 //! (`RetryTransientAsync` is deliberately not an intra-doc link: it is
 //! `cfg(tokio_backend)`, so in a reactor-free build the link has no target and
@@ -54,10 +53,11 @@
 use std::io;
 use std::time::Duration;
 
-/// C `caserverio.c:99` — `epicsThreadSleep(15.0)` between ENOBUFS retries.
+/// C `caserverio.c:99`, `camsgtask.c:92` — `epicsThreadSleep(15.0)` between
+/// ENOBUFS retries.
 const OUT_OF_BUFFERS_RETRY: Duration = Duration::from_secs(15);
 
-/// This host's "out of network buffers" code for a socket send. On Unix that
+/// This host's "out of network buffers" code for a socket call. On Unix that
 /// is `ENOBUFS`; Winsock reports the same condition as `WSAENOBUFS` (10055),
 /// which is what `SOCKERRNO` resolves to in C's `#ifdef` for this branch.
 ///
@@ -70,37 +70,68 @@ pub(crate) const OUT_OF_BUFFERS: i32 = 10055;
 #[cfg(not(windows))]
 pub(crate) const OUT_OF_BUFFERS: i32 = libc::ENOBUFS;
 
-/// Did the host refuse this write for want of network buffers?
+/// Did the host refuse this call for want of network buffers?
 fn is_out_of_buffers(e: &io::Error) -> bool {
     e.raw_os_error() == Some(OUT_OF_BUFFERS)
 }
 
-/// One console record per retry, on C's sink and with C's wording
-/// (`caserverio.c:97-98`).
-fn announce_out_of_buffers() {
-    epics_base_rs::runtime::log::errlog_sev_printf(
-        epics_base_rs::runtime::log::ErrlogSevEnum::Major,
-        "CAS: Out of network buffers, retrying send in 15 seconds\n",
-    );
+/// Which way the bytes were to go, as C's console line names it.
+#[derive(Clone, Copy)]
+enum Way {
+    Send,
+    Receive,
 }
 
-/// A blocking writer that applies the module invariant: `EINTR` retries at
-/// once, `ENOBUFS` sleeps [`OUT_OF_BUFFERS_RETRY`] and retries, anything else
-/// is returned to the caller as the error it is.
-pub(crate) struct RetryTransient<W>(pub(crate) W);
+/// The module invariant: how long to wait before `result`'s call is made
+/// again, or `None` when the caller is to have it. An `ENOBUFS` puts one
+/// console record per retry on C's sink, with C's wording
+/// (`caserverio.c:97-98`).
+fn retry_after<T>(result: &io::Result<T>, way: Way) -> Option<Duration> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Some(Duration::ZERO),
+        Err(e) if is_out_of_buffers(e) => {
+            epics_base_rs::runtime::log::errlog_sev_printf(
+                epics_base_rs::runtime::log::ErrlogSevEnum::Major,
+                match way {
+                    Way::Send => "CAS: Out of network buffers, retrying send in 15 seconds\n",
+                    Way::Receive => "CAS: Out of network buffers, retrying receive in 15 seconds\n",
+                },
+            );
+            Some(OUT_OF_BUFFERS_RETRY)
+        }
+        _ => None,
+    }
+}
+
+/// A blocking socket that applies the module invariant, parking the thread
+/// that owns this client for the wait, as C does.
+pub(crate) struct RetryTransient<S>(pub(crate) S);
+
+impl<S> RetryTransient<S> {
+    fn retry<T>(
+        &mut self,
+        way: Way,
+        mut call: impl FnMut(&mut S) -> io::Result<T>,
+    ) -> io::Result<T> {
+        loop {
+            let result = call(&mut self.0);
+            match retry_after(&result, way) {
+                Some(wait) => std::thread::sleep(wait),
+                None => return result,
+            }
+        }
+    }
+}
+
+impl<R: io::Read> io::Read for RetryTransient<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.retry(Way::Receive, |sock| sock.read(buf))
+    }
+}
 
 impl<W: io::Write> io::Write for RetryTransient<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        loop {
-            match self.0.write(buf) {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if is_out_of_buffers(&e) => {
-                    announce_out_of_buffers();
-                    std::thread::sleep(OUT_OF_BUFFERS_RETRY);
-                }
-                other => return other,
-            }
-        }
+        self.retry(Way::Send, |sock| sock.write(buf))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -110,24 +141,61 @@ impl<W: io::Write> io::Write for RetryTransient<W> {
 
 /// The hosted driver's equivalent. The backoff is a `Sleep` held across polls
 /// rather than a blocking sleep, so a buffer-starved circuit parks its own
-/// task and leaves the rest of the reactor running — where the blocking
-/// driver, like C, parks the one thread that owns this client.
+/// task and leaves the rest of the reactor running.
 ///
 /// `Poll::Pending` is the whole trick: it consumes no bytes, so `BufWriter`
-/// and `write_all` above resume from exactly where the kernel stopped.
+/// and `write_all` above resume from exactly where the kernel stopped, and a
+/// read future dropped during the wait loses nothing.
 #[cfg(tokio_backend)]
-pub(crate) struct RetryTransientAsync<W> {
-    inner: W,
+pub(crate) struct RetryTransientAsync<S> {
+    inner: S,
     backoff: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
 }
 
 #[cfg(tokio_backend)]
-impl<W> RetryTransientAsync<W> {
-    pub(crate) fn new(inner: W) -> Self {
+impl<S: Unpin> RetryTransientAsync<S> {
+    pub(crate) fn new(inner: S) -> Self {
         Self {
             inner,
             backoff: None,
         }
+    }
+
+    fn poll_retry<T>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        way: Way,
+        mut poll: impl FnMut(
+            std::pin::Pin<&mut S>,
+            &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<T>>,
+    ) -> std::task::Poll<io::Result<T>> {
+        use std::future::Future;
+
+        loop {
+            if let Some(backoff) = self.backoff.as_mut() {
+                std::task::ready!(backoff.as_mut().poll(cx));
+                self.backoff = None;
+            }
+            let result = std::task::ready!(poll(std::pin::Pin::new(&mut self.inner), cx));
+            match retry_after(&result, way) {
+                Some(Duration::ZERO) => {}
+                Some(wait) => self.backoff = Some(Box::pin(tokio::time::sleep(wait))),
+                None => return std::task::Poll::Ready(result),
+            }
+        }
+    }
+}
+
+#[cfg(tokio_backend)]
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for RetryTransientAsync<R> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        self.get_mut()
+            .poll_retry(cx, Way::Receive, |sock, cx| sock.poll_read(cx, buf))
     }
 }
 
@@ -138,30 +206,8 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for RetryTransientA
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
-        use std::future::Future;
-        use std::pin::Pin;
-        use std::task::Poll;
-
-        let me = self.get_mut();
-        if let Some(backoff) = me.backoff.as_mut() {
-            std::task::ready!(backoff.as_mut().poll(cx));
-            me.backoff = None;
-        }
-        loop {
-            match Pin::new(&mut me.inner).poll_write(cx, buf) {
-                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Poll::Ready(Err(e)) if is_out_of_buffers(&e) => {
-                    announce_out_of_buffers();
-                    let mut backoff = Box::pin(tokio::time::sleep(OUT_OF_BUFFERS_RETRY));
-                    if backoff.as_mut().poll(cx).is_pending() {
-                        me.backoff = Some(backoff);
-                        return Poll::Pending;
-                    }
-                    // The delay was already over; retry without yielding.
-                }
-                other => return other,
-            }
-        }
+        self.get_mut()
+            .poll_retry(cx, Way::Send, |sock, cx| sock.poll_write(cx, buf))
     }
 
     fn poll_flush(
@@ -254,6 +300,34 @@ mod tests {
         let mut w = RetryTransient(flaky(3, Fail::Kind(io::ErrorKind::Interrupted), 64));
         w.write_all(b"hello").expect("EINTR must not surface");
         assert_eq!(w.0.accepted, b"hello");
+    }
+
+    /// The read half of the same rule, C `camsgtask.c:85-87`; an end of file
+    /// and a real error are the caller's.
+    #[test]
+    fn a_read_retries_eintr_and_returns_everything_else() {
+        struct Script(std::vec::IntoIter<io::Result<usize>>);
+        impl io::Read for Script {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                self.0.next().expect("no read past the script")
+            }
+        }
+        let error = |kind| Err(io::Error::from(kind));
+        let mut sock = RetryTransient(Script(
+            vec![
+                error(io::ErrorKind::Interrupted),
+                error(io::ErrorKind::Interrupted),
+                Ok(5),
+                error(io::ErrorKind::WouldBlock),
+                Ok(0),
+            ]
+            .into_iter(),
+        ));
+        let mut buf = [0; 8];
+        assert_eq!(io::Read::read(&mut sock, &mut buf).unwrap(), 5);
+        let timed_out = io::Read::read(&mut sock, &mut buf).expect_err("a receive timeout");
+        assert_eq!(timed_out.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(io::Read::read(&mut sock, &mut buf).unwrap(), 0);
     }
 
     /// A partial write followed by a retryable failure re-offers only the

@@ -7,13 +7,20 @@
 // RTEMS-EXEC-MODEL-ALLOW(2): both tests bind the server's tokio::net TCP
 // listener, which needs the reactor. These run and pass in the
 // exec-backend suite on the tokio driver.
+#[cfg(feature = "experimental-rust-tls")]
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::net::cas_server_port;
+use epics_base_rs::runtime::task::BlockingBridge;
 use epics_base_rs::server::record::Record;
 use epics_base_rs::types::EpicsValue;
+use parking_lot::Mutex;
 
+use super::acf_reload::{AcfReload, Load};
+#[cfg(feature = "experimental-rust-tls")]
+use super::server_tls::{ServerTls, TlsSlot};
 use super::stats::ServerStats;
 use super::{addr_list, beacon, tcp, udp};
 use epics_base_rs::server::database::PvDatabase;
@@ -37,16 +44,12 @@ pub struct CaServerBuilder {
     /// `port`. Lets the canonical UDP port stay at 5064 while each
     /// IOC binds a unique TCP port (epics-base PR #69).
     tcp_port: Option<u16>,
-    acf: Option<access_security::AccessSecurityConfig>,
-    /// Captured by `acf_file(path)` so the built server can later
-    /// `reload_acf()` from the same source. None when the ACF was
-    /// supplied in-memory via `acf(config)`.
-    acf_path: Option<String>,
-    /// Optional CA-over-TLS configuration. When set, accepted TCP
-    /// connections are wrapped in a `tokio_rustls::server::TlsStream`
-    /// before the CA handshake runs.
+    /// The policy, and the file it came from when `acf_file` gave it.
+    acf: Option<(Option<String>, access_security::AccessSecurityConfig)>,
+    /// The error of a config [`Self::with_tls`] cannot use is
+    /// [`Self::build`]'s to return.
     #[cfg(feature = "experimental-rust-tls")]
-    tls: Option<crate::tls::TlsConfig>,
+    tls: CaResult<ServerTls>,
     /// Optional mDNS instance name for service discovery. When set
     /// (and `discovery` feature is enabled), the server announces
     /// itself as `<instance>._epics-ca._tcp.local.` on the link-local
@@ -67,8 +70,8 @@ pub struct CaServerBuilder {
     drain_grace_secs: Option<u64>,
     /// Optional capability-token verifier. When set, the CLIENT_NAME
     /// payload is treated as a `cap:<token>` and verified before its
-    /// resolved subject is used for ACF matching. Unset = legacy
-    /// "trust the username string" behaviour.
+    /// resolved subject is used for ACF matching. Unset, such a payload
+    /// is the user `unverified`; a plain name is trusted either way.
     #[cfg(feature = "cap-tokens")]
     cap_token_verifier: Option<Arc<crate::cap_token::TokenVerifier>>,
     /// Sockets `iocInit` already bound ([`Self::bound`]); `None` binds in
@@ -123,9 +126,8 @@ impl CaServerBuilder {
             port: cas_server_port(),
             tcp_port: None,
             acf: None,
-            acf_path: None,
             #[cfg(feature = "experimental-rust-tls")]
-            tls: None,
+            tls: Ok(ServerTls::from_env()),
             mdns_instance: None,
             mdns_txt: Vec::new(),
             #[cfg(feature = "discovery-dns-update")]
@@ -196,11 +198,27 @@ impl CaServerBuilder {
         self
     }
 
-    /// Enable CA over TLS using the supplied server-side configuration.
-    /// Built with the `experimental-rust-tls` cargo feature.
+    /// Enable CA over TLS using the supplied server-side configuration;
+    /// the `EPICS_CAS_TLS_*` variables are then not read. Built with the
+    /// `experimental-rust-tls` cargo feature.
     #[cfg(feature = "experimental-rust-tls")]
     pub fn with_tls(mut self, tls: crate::tls::TlsConfig) -> Self {
-        self.tls = Some(tls);
+        self.tls = ServerTls::config(tls);
+        self
+    }
+
+    /// Take the files given over those of the environment, which supplies
+    /// each one not given ([`TlsPaths::or_env`]). They are read when the
+    /// server starts serving, so a startup script may still set a variable,
+    /// and again by [`CaServer::reload_tls`].
+    #[cfg(feature = "experimental-rust-tls")]
+    pub fn with_tls_files(
+        mut self,
+        cert: Option<PathBuf>,
+        key: Option<PathBuf>,
+        client_ca: Option<PathBuf>,
+    ) -> Self {
+        self.tls = Ok(ServerTls::files(cert, key, client_ca));
         self
     }
 
@@ -237,14 +255,13 @@ impl CaServerBuilder {
     /// retained so `CaServer::reload_acf()` can later re-read it.
     pub fn acf_file(mut self, path: &str) -> CaResult<Self> {
         let content = std::fs::read(path).map_err(CaError::Io)?;
-        self.acf = Some(access_security::parse_acf(&content)?);
-        self.acf_path = Some(path.to_string());
+        self.acf = Some((Some(path.into()), access_security::parse_acf(&content)?));
         Ok(self)
     }
 
     /// Set access security configuration directly.
     pub fn acf(mut self, config: access_security::AccessSecurityConfig) -> Self {
-        self.acf = Some(config);
+        self.acf = Some((None, config));
         self
     }
 
@@ -352,14 +369,12 @@ impl CaServerBuilder {
         let build_reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("CaServerBuilder::build is awaited on a runtime");
         #[cfg(feature = "experimental-rust-tls")]
-        let (tls, tls_paths) = resolve_tls(self.tls)
-            .map_err(|e| CaError::InvalidValue(format!("CA server TLS setup: {e}")))?;
+        let tls = Arc::new(self.tls?);
         // The one place a database becomes a served database, whichever
         // side it came from.
         let (db, autosave_config, autosave_manager) = match self.served {
             None => {
                 let (db, autosave_config) = self.ioc.build_served().await?;
-                epics_base_rs::server::access_security::serve_acf(&db, self.acf);
                 (db, autosave_config, None)
             }
             Some(AdoptedDatabase {
@@ -380,6 +395,17 @@ impl CaServerBuilder {
             Some(RsrvSockets { tcp, udp }) => (tcp, udp),
             None => bind_sockets(self.port, self.tcp_port.unwrap_or(self.port)).await?,
         };
+        // After the last failure: an adopted database's cell is shared, and a
+        // server that does not start leaves its policy alone.
+        let (path, policy) = self.acf.unzip();
+        let last = path.flatten().zip(policy.clone());
+        access_security::serve_acf(&db, policy);
+        let acf_reload = AcfReload::new(
+            db.clone(),
+            BlockingBridge::capture(),
+            acf_reload_tx.clone(),
+            last.map(|(path, policy)| Load { path, policy }),
+        );
         let server = CaServer {
             db,
             port: udp.port(),
@@ -387,15 +413,13 @@ impl CaServerBuilder {
             tcp,
             udp,
             stats: Arc::new(ServerStats::default()),
-            acf_source_path: std::sync::Mutex::new(self.acf_path),
+            acf_reload,
             acf_reload_tx,
             autosave_config,
             autosave_manager,
             conn_events: Some(conn_tx),
             #[cfg(feature = "experimental-rust-tls")]
             tls,
-            #[cfg(feature = "experimental-rust-tls")]
-            tls_paths: Arc::new(std::sync::Mutex::new(tls_paths)),
             mdns_instance: self.mdns_instance,
             mdns_txt: self.mdns_txt,
             #[cfg(feature = "discovery-dns-update")]
@@ -415,7 +439,12 @@ impl CaServerBuilder {
         // `dbsr` layer report empty on every `scope-ioc`-shaped IOC.
         crate::server::iocsh::publish_casr_source(
             server.stats(),
-            crate::server::casr_addrs(&server).unwrap_or_default(),
+            crate::server::casr_addrs(
+                server.udp.responders(),
+                server.port,
+                server.tcp_port,
+                &addr_list::from_env()?,
+            ),
         );
         Ok(server)
     }
@@ -439,10 +468,11 @@ impl CaServerBuilder {
     ///
     /// It enforces `db`'s own policy cell ([`PvDatabase::acf`]), so this
     /// server, the sibling PVA/QSRV servers and the iocsh `asInit` command
-    /// all gate on one cell. The database-building methods (`pv`, `record`, `db_file`,
+    /// all gate on one cell; [`Self::acf`] and [`Self::acf_file`] replace the
+    /// policy in it. The database-building methods (`pv`, `record`, `db_file`,
     /// `register_*`) belong to [`Self::new`]'s route and do nothing here;
-    /// every SERVER-side option — port, TLS, mDNS, DNS-UPDATE, audit,
-    /// introspection, drain — applies to both.
+    /// every SERVER-side option — port, access security, TLS, mDNS,
+    /// DNS-UPDATE, audit, introspection, drain — applies to both.
     pub fn serving(
         db: Arc<PvDatabase>,
         autosave_config: Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
@@ -553,14 +583,10 @@ pub struct CaServer {
     /// UDP search responders, bound at construction. See
     /// [`udp::BoundUdp`].
     udp: crate::server::udp::BoundUdp,
-    /// Shared stats counter — incremented by a task spawned in
-    /// `start()` that subscribes to `conn_events`. Surfaced via
+    /// Counted by each client's `ServedClient`. Surfaced via
     /// [`Self::stats`] and the `casr` iocsh command.
     stats: Arc<ServerStats>,
-    /// Path the ACF was originally loaded from, retained so the no-arg
-    /// `reload_acf()` knows which file to re-read. None when the server
-    /// was built via the in-memory `acf(config)` setter.
-    acf_source_path: std::sync::Mutex<Option<String>>,
+    acf_reload: AcfReload,
     /// Fan-out for ACF reload notifications. Each accepted TCP client
     /// subscribes; on `reload_acf*()` we send `()` so every active
     /// connection re-evaluates and re-pushes `CA_PROTO_ACCESS_RIGHTS`
@@ -575,21 +601,11 @@ pub struct CaServer {
     /// Optional broadcast channel for connection lifecycle events.
     /// Subscribers (e.g. ca-gateway) get one event per accept/disconnect.
     conn_events: Option<tokio::sync::broadcast::Sender<crate::server::tcp::ServerConnectionEvent>>,
-    /// Optional TLS configuration. When set, accepted TCP connections
-    /// are wrapped in a `tokio_rustls::server::TlsStream` before the
-    /// CA handshake runs. mTLS configurations additionally extract a
-    /// verified peer identity for ACF rule matching.
-    ///
-    /// Wrapped in `RwLock<Arc<...>>` (rather than just `Arc<...>`) so
-    /// `reload_tls()` can swap the active config in place — accepted
-    /// connections see the new config without restarting the listener.
+    /// Shared with the `POST /reload-tls` hook. A TLS connection is wrapped
+    /// in a `tokio_rustls::server::TlsStream` before the CA handshake runs,
+    /// and mTLS gives it a verified peer identity for ACF rule matching.
     #[cfg(feature = "experimental-rust-tls")]
-    tls: Option<Arc<std::sync::RwLock<Arc<tokio_rustls::rustls::ServerConfig>>>>,
-    /// Retained cert/key paths so `reload_tls()` knows what to re-read.
-    /// None when TLS was supplied via `with_tls(config)` rather than
-    /// path-based env config.
-    #[cfg(feature = "experimental-rust-tls")]
-    tls_paths: Arc<std::sync::Mutex<Option<TlsPaths>>>,
+    tls: Arc<ServerTls>,
     /// mDNS instance name to announce as. None disables announce.
     mdns_instance: Option<String>,
     /// Extra TXT key=value pairs for the mDNS announce.
@@ -697,108 +713,44 @@ impl CaServer {
         self.port
     }
 
-    /// Re-read the ACF file the server was originally configured with
-    /// and atomically swap in the new configuration. The new rules take
-    /// effect on the next access check (CREATE_CHAN, HOST_NAME, or
-    /// CLIENT_NAME message); already-allocated channel access bits stay
-    /// in place until re-evaluated.
+    /// Re-read the ACF file the policy in force was loaded from, and swap in
+    /// the new configuration. Connected clients get their new access rights.
     ///
-    /// Errors when no source path is registered. Use `reload_acf_from`
-    /// with an explicit path when the server was constructed via
-    /// `acf(config)` rather than `acf_file(path)`.
+    /// A policy this server loaded from no file, as `softioc-rs -a` and a
+    /// startup script have it, is reloaded by running `asInit`, which reads
+    /// the file `asSetFilename` named. Errors when there is no such file, or
+    /// no policy in force. Use [`Self::reload_acf_from`] with an explicit
+    /// path there.
     pub async fn reload_acf(&self) -> CaResult<()> {
-        let path = self
-            .acf_source_path
-            .lock()
-            .map_err(|_| CaError::InvalidValue("acf_source_path lock poisoned".into()))?
-            .clone();
-        match path {
-            Some(p) => self.reload_acf_from(&p).await,
-            None => Err(CaError::InvalidValue(
-                "no ACF source path registered; use reload_acf_from() with an explicit path".into(),
-            )),
-        }
+        self.acf_reload.reload(None).await
     }
 
     /// Re-read ACF from an arbitrary path. Use this when the source has
     /// moved or when the server was originally configured in-memory.
     pub async fn reload_acf_from(&self, path: &str) -> CaResult<()> {
-        Self::reload_acf_inner(path, self.db.acf(), &self.acf_reload_tx).await?;
-        if let Ok(mut p) = self.acf_source_path.lock() {
-            *p = Some(path.to_string());
-        }
-        Ok(())
+        self.acf_reload.reload(Some(path)).await
     }
 
-    /// Shared implementation of `reload_acf_from` factored so the
-    /// HAG-DNS-refresh task in `run()` can reload via cloned handles
-    /// without holding the full `&self` borrow.
-    pub(crate) async fn reload_acf_inner(
-        path: &str,
-        acf: &epics_base_rs::server::access_security::AcfCell,
-        reload_tx: &tokio::sync::broadcast::Sender<()>,
-    ) -> CaResult<()> {
-        // C never reads an ACF on a thread that is serving a CA client: RSRV
-        // is thread-per-client (`caservertask.c` `create_tcp_client`), and
-        // `asInit` parses inline on the iocsh thread. This front-end
-        // multiplexes every client onto a few workers, so an inline read here
-        // would stall clients on a slow NFS / FUSE mount — the offload is what
-        // preserves C's property, not a departure from it.
-        //
-        // `read_acf` offloads the parse too, which resolves HAG hosts.
-        let parsed = access_security::read_acf(path).await?;
-        Self::publish_acf(path, parsed, acf, reload_tx).await
-    }
-
-    /// Install a parsed ACF from `path` and push the access-rights refresh:
-    /// every reload, whoever asks for it, ends here.
-    async fn publish_acf(
-        path: &str,
-        parsed: access_security::AccessSecurityConfig,
-        acf: &epics_base_rs::server::access_security::AcfCell,
-        reload_tx: &tokio::sync::broadcast::Sender<()>,
-    ) -> CaResult<()> {
-        acf.install_async(parsed).await;
-        // Notify every active TCP client to recompute and push fresh
-        // CA_PROTO_ACCESS_RIGHTS for its open channels. Send-error
-        // (no live subscribers) is a normal transient state.
-        let notified = reload_tx.send(()).unwrap_or(0);
-        tracing::info!(
-            path = %path,
-            clients = notified,
-            "ACF reloaded; pushed access-rights refresh"
-        );
-        metrics::counter!("ca_server_acf_reloads_total").increment(1);
-        Ok(())
-    }
-
-    /// The POST /reload-acf hook. A bad file is the response, so the read and
-    /// parse run on the caller; the publish runs on `reactor`, since the hook
-    /// is called from an introspection handler task, not from `run`.
+    /// The POST /reload-acf hook. A bad file is the response, so the load
+    /// runs on the caller; the wait for the first readings runs on `reactor`,
+    /// since the hook is called from an introspection handler task, not from
+    /// `run`.
     fn reload_acf_hook(
-        path: Option<String>,
-        acf: epics_base_rs::server::access_security::AcfCell,
-        reload_tx: tokio::sync::broadcast::Sender<()>,
+        reload: AcfReload,
         reactor: tokio::runtime::Handle,
     ) -> Arc<dyn Fn() -> Result<(), String> + Send + Sync> {
         Arc::new(move || {
-            let path = path.clone().ok_or("no ACF source path registered")?;
-            let content = std::fs::read(&path).map_err(|e| format!("read {path}: {e}"))?;
-            let cfg =
-                access_security::parse_acf(&content).map_err(|e| format!("parse {path}: {e}"))?;
-            let (acf, reload_tx) = (acf.clone(), reload_tx.clone());
-            reactor.spawn(async move {
-                if let Err(e) = Self::publish_acf(&path, cfg, &acf, &reload_tx).await {
-                    tracing::warn!(error = %e, "POST /reload-acf: publish failed");
-                }
-            });
+            let path = reload.load(None).map_err(|e| e.to_string())?;
+            let reload = reload.clone();
+            reactor.spawn(async move { reload.announce(&path).await });
             Ok(())
         })
     }
 
-    /// Returns the path the ACF was loaded from, if any.
+    /// The file of this server's own that [`Self::reload_acf`] would read;
+    /// `None` when it would run `asInit`.
     pub fn acf_source_path(&self) -> Option<String> {
-        self.acf_source_path.lock().ok().and_then(|g| g.clone())
+        self.acf_reload.path()
     }
 
     /// Trigger `CA_PROTO_ACCESS_RIGHTS` re-notification for all connected
@@ -839,25 +791,19 @@ impl CaServer {
     /// via [`Self::from_parts`] (which can't accept a TLS config
     /// directly — `from_parts` is shared with non-TLS builds).
     /// Idempotent; replaces any previously set config, and forgets the
-    /// files that one was read from.
+    /// files that one was read from. The `EPICS_CAS_TLS_*` variables are then
+    /// not read.
     #[cfg(feature = "experimental-rust-tls")]
     pub fn set_tls(&mut self, tls: Arc<tokio_rustls::rustls::ServerConfig>) {
-        let replaced = self.tls.replace(Arc::new(std::sync::RwLock::new(tls)));
-        if replaced.is_some()
-            && let Ok(mut paths) = self.tls_paths.lock()
-        {
-            *paths = None;
-        }
+        self.tls.set(tls);
     }
 
     /// Record the cert/key/client-CA paths for later `reload_tls()`.
-    /// A server that took its TLS setup from the environment has them
-    /// already; call this only when overriding programmatically.
+    /// A server that took its TLS setup from files has them once it serves;
+    /// call this only when overriding programmatically.
     #[cfg(feature = "experimental-rust-tls")]
     pub fn set_tls_paths(&self, paths: TlsPaths) {
-        if let Ok(mut g) = self.tls_paths.lock() {
-            *g = Some(paths);
-        }
+        self.tls.set_paths(paths);
     }
 
     /// Re-read the files the TLS config was read from (or those of
@@ -867,15 +813,19 @@ impl CaServer {
     /// until they close. The most common use is rotating certs
     /// before expiry without restarting the IOC.
     ///
-    /// Errors if no `tls_paths` is registered or the new files don't
-    /// load. The active config is left untouched on error.
+    /// Errors if the server has no TLS config (one read from files is there
+    /// once it serves), if it has no files to read, or if they don't load.
+    /// The active config is left untouched on error.
     #[cfg(feature = "experimental-rust-tls")]
     pub fn reload_tls(&self) -> Result<(), String> {
-        let slot = self.tls.as_ref();
-        reload_tls_from(
-            slot.ok_or("TLS was never enabled on this server")?,
-            &self.tls_paths,
-        )
+        self.tls.reload()
+    }
+
+    /// Settle what this server serves with, once; the error of a setup that
+    /// cannot serve TLS.
+    #[cfg(feature = "experimental-rust-tls")]
+    pub(crate) fn resolve_tls(&self) -> CaResult<Option<TlsSlot>> {
+        self.tls.resolve()
     }
 
     /// Subscribe to connection lifecycle events. Returns a broadcast
@@ -902,8 +852,7 @@ impl CaServer {
     }
 
     /// Live connect/disconnect counters + uptime. Backs the `casr`
-    /// iocsh command. The counters update once `start()` has spawned
-    /// the connection-event subscriber; before that they read zero.
+    /// iocsh command.
     pub fn stats(&self) -> Arc<ServerStats> {
         self.stats.clone()
     }
@@ -913,10 +862,18 @@ impl CaServer {
     where
         F: FnOnce(&iocsh::IocShell) + Send + 'static,
     {
-        let db = self.db.clone();
-        let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
-
         let server = Arc::new(self);
+        server
+            .while_running(server.clone().serve_and_prompt(register_fn))
+            .await
+    }
+
+    async fn serve_and_prompt<F>(self: Arc<Self>, register_fn: F) -> CaResult<()>
+    where
+        F: FnOnce(&iocsh::IocShell) + Send + 'static,
+    {
+        let db = self.db.clone();
+        let bridge = BlockingBridge::capture();
 
         // C `rsrv_register_server` joins the `dbServer` list (`dbServer.c:30`)
         // and `iocRun` then flips the set to `running` (`:157-169`), which is
@@ -956,7 +913,6 @@ impl CaServer {
         // called at the application's head the way C's registrar is.
         let ca_cmds = crate::server::iocsh::ca_server_commands();
 
-        let server_clone = server.clone();
         let mark = epics_base_rs::server::db_server::serving_mark([crate::server::RSRV_SERVER]);
         // `run` drives `tokio::net` listeners, so it belongs on the tokio
         // runtime and nowhere else. `bridge.reactor()` used to place it, and
@@ -966,13 +922,23 @@ impl CaServer {
         // the outside as an IOC that announces its port and never answers.
         // The bridge itself stays — the shell thread below still needs it to
         // re-enter this runtime.
-        let mut server_handle = tokio::runtime::Handle::try_current()
-            .expect(
-                "CaServer::run_with_shell is awaited on the runtime its listeners bind sockets to",
-            )
-            .spawn(async move { server_clone.run().await });
-        let ended =
-            epics_base_rs::server::db_server::serving_or_ended(&mark, &mut server_handle).await;
+        let runtime = tokio::runtime::Handle::try_current().expect(
+            "CaServer::run_with_shell is awaited on the runtime its listeners bind sockets to",
+        );
+        // Dropped with this future too, so a caller that gives up on it stops
+        // the server as the shell's end does.
+        let (serving, stopped) = tokio::sync::oneshot::channel::<std::convert::Infallible>();
+        let mut server_handle = runtime.spawn(async move {
+            let stopped = async { drop(stopped.await) };
+            self.run_until(stopped).await
+        });
+        if let Some(ended) =
+            epics_base_rs::server::db_server::serving_or_ended(&mark, &mut server_handle).await
+        {
+            return ended.unwrap_or_else(|e| {
+                Err(CaError::InvalidValue(format!("CA server task failed: {e}")))
+            });
+        }
 
         // C runs `iocsh()` on the thread `epicsThreadInit` listed as `_main_`
         // (`osdThread.c:406-412`), after whatever `main` ran there first.
@@ -990,10 +956,8 @@ impl CaServer {
             Err(e) => Ok(Err(format!("could not start the _main_ thread: {e}"))),
         };
 
-        if ended.is_none() {
-            server_handle.abort();
-            let _ = server_handle.await;
-        }
+        drop(serving);
+        let _ = server_handle.await;
 
         match shell_result {
             Ok(Ok(())) => Ok(()),
@@ -1029,15 +993,42 @@ impl CaServer {
         self.db.get_pv(name)
     }
 
-    /// Run the server (UDP + TCP + beacon + scan scheduler).
-    /// This function runs indefinitely.
+    /// Run the server (UDP + TCP + beacon) until a part of it fails or the
+    /// process is asked to end.
     pub async fn run(&self) -> CaResult<()> {
-        // Every listener, poller and signal task below opens a socket or arms
-        // a timer, so all of them are reactor-bound. `run` is the entry the
-        // caller awaits on the runtime that owns them, which makes this the
-        // one place in the server that has to state the requirement — the
-        // sites themselves now take the capability instead of reading a
-        // thread-local each.
+        self.while_running(self.run_until(std::future::pending()))
+            .await
+    }
+
+    /// The one place either way of running starts and ends at: nothing runs
+    /// over a TLS setup that cannot serve, the save task lasts as long as
+    /// `runner`, and nothing returns to a `main` whose own end would replace
+    /// the status another thread is ending the process with.
+    async fn while_running(
+        &self,
+        runner: impl std::future::Future<Output = CaResult<()>>,
+    ) -> CaResult<()> {
+        let ended = async {
+            #[cfg(feature = "experimental-rust-tls")]
+            self.resolve_tls()?;
+            let (manager, config) = (self.autosave_manager.clone(), self.autosave_config.clone());
+            autosave::with_autosave(&self.db, manager, config, runner).await
+        }
+        .await;
+        if epics_base_rs::runtime::exit::exiting() {
+            std::future::pending::<()>().await;
+        }
+        ended
+    }
+
+    /// [`Self::run`] until `stop`. However the run ends, what it owes outside
+    /// the process is done by the time this returns; see [`Leaving`].
+    async fn run_until(&self, stop: impl std::future::Future<Output = ()>) -> CaResult<()> {
+        // Every listener and poller below opens a socket or arms a timer, so
+        // all of them are reactor-bound. `run` is the entry the caller awaits
+        // on the runtime that owns them, which makes this the one place in the
+        // server that has to state the requirement — the sites themselves now
+        // take the capability instead of reading a thread-local each.
         //
         // That runtime is tokio's, not the exec model's. `CaServer` is
         // `#[cfg(not(epics_embedded_target))]`, so nothing below ever compiles
@@ -1054,43 +1045,83 @@ impl CaServer {
         // `introspection::spawn_on_the_listeners_runtime` gives for its own
         // site: whatever runtime polls `run` is by definition the one that
         // will drive the sockets `run` starts.
-        let reactor = tokio::runtime::Handle::try_current()
+        let runtime = tokio::runtime::Handle::try_current()
             .expect("CaServer::run is awaited on the runtime its listeners bind sockets to");
-        // Autosave and the UDP responder take the backend-agnostic capability
-        // by signature. Neither is this file's to re-shape, and the tasks they
-        // start are the exec model's to place.
+        let (started, left_writes, exiting) = Started::new(runtime, self.audit.clone());
+        tokio::pin!(stop);
+
+        // Drain coordination — shared between the TCP listener
+        // (refuses new connections while set) and the introspection /drain
+        // admin route (sets when triggered).
+        let drain = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        // SIGTERM/SIGINT end the process as they end a C IOC, which has no
+        // handler, once the server is stopped and the exit callbacks have run:
+        // under an `IocApplication` that is its to do and nothing is installed
+        // here; run alone, this function does it. The rust-only drain is
+        // opt-in (`EPICS_CAS_DRAIN_GRACE_SECS` set): it takes SIGTERM from
+        // either owner, stops accepting, keeps the existing clients for the
+        // grace and then leaves the same way. The exit callbacks running are
+        // the one difference from C left (user decision 2026-10-17).
+        #[cfg(unix)]
+        use epics_base_rs::server::shutdown_signal::{self as sig, TerminateClaim};
+        // Held until the process ends, so a second SIGTERM cannot cut the
+        // exit callbacks short.
+        #[cfg(unix)]
+        let claim = self
+            .drain_grace_secs
+            .map(|grace| (TerminateClaim::new(), grace));
+        #[cfg(unix)]
+        let signal = exit_signal(!sig::application_owns(), claim.as_ref(), &drain);
+        #[cfg(not(unix))]
+        let signal = std::future::pending::<ExitSignal>();
+        tokio::pin!(signal);
+
+        let end = tokio::select! {
+            biased;
+            by = &mut signal => RunEnd::Signal(by),
+            () = &mut stop => RunEnd::Told,
+            _ = exiting => RunEnd::Exiting,
+            ended = self.serve(&started, left_writes, drain.clone()) => RunEnd::Ended(ended),
+        };
+        let end = match (started.stop().await, end) {
+            (true, end) => end,
+            (false, RunEnd::Ended(_)) => RunEnd::Exiting,
+            (false, end) => end,
+        };
+        match end {
+            RunEnd::Ended(ended) => ended,
+            RunEnd::Told => Ok(()),
+            // The exit callbacks stopped the server, which is no end of its
+            // own to report. The program may go on after them, and a signal
+            // still ends it.
+            RunEnd::Exiting => tokio::select! {
+                biased;
+                () = &mut stop => Ok(()),
+                by = &mut signal => exit_by(by).await,
+            },
+            RunEnd::Signal(by) => exit_by(by).await,
+        }
+    }
+
+    /// Serve until a serving part fails. Dropping the future and `started`
+    /// stops the server.
+    async fn serve(
+        &self,
+        started: &Started,
+        left_writes: tcp::LeftWrites,
+        drain: Arc<std::sync::atomic::AtomicBool>,
+    ) -> CaResult<()> {
+        let reactor = started.runtime.clone();
+        // The UDP responder takes the backend-agnostic capability by
+        // signature. It is not this file's to re-shape, and the tasks it
+        // starts are the exec model's to place.
         let seam_reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("CaServer::run is awaited on an executor");
 
         // Pin the started_at timestamp on first run() so subsequent
         // re-entries don't reset uptime accounting.
         let _ = self.stats.started_at.set(std::time::Instant::now());
-
-        // Spawn the connect/disconnect counter that backs `casr`.
-        // Subscribes to the always-on `conn_events` broadcast set up in
-        // the constructors. The receiver lives for as long as the
-        // server runs; on shutdown the broadcast sender drops and the
-        // task exits naturally.
-        if let Some(tx) = &self.conn_events {
-            let mut rx = tx.subscribe();
-            let stats_for_task = self.stats.clone();
-            reactor.spawn(async move {
-                while let Ok(evt) = rx.recv().await {
-                    use std::sync::atomic::Ordering::Relaxed;
-                    // Channel and subscription counts are the circuit
-                    // table's (`tcp::TableCount`), on both drivers.
-                    match evt {
-                        crate::server::tcp::ServerConnectionEvent::Connected(_) => {
-                            stats_for_task.connects_total.fetch_add(1, Relaxed);
-                        }
-                        crate::server::tcp::ServerConnectionEvent::Disconnected(_) => {
-                            stats_for_task.disconnects_total.fetch_add(1, Relaxed);
-                        }
-                        _ => {}
-                    }
-                }
-            });
-        }
 
         let db_udp = self.db.clone();
         let db_tcp = self.db.clone();
@@ -1111,23 +1142,6 @@ impl CaServer {
         // PINI, H3 drains the hooks after it, both before this server can
         // accept a client).
 
-        // Spawn autosave: prefer existing manager, otherwise build one from SaveSetConfig
-        let autosave_handle = if let Some(ref mgr) = self.autosave_manager {
-            let mgr = mgr.clone();
-            let db_save = self.db.clone();
-            mgr.start(db_save)
-        } else if let Some((cfg, method)) = self.autosave_config.clone() {
-            let builder = autosave::AutosaveBuilder::new().add_set(cfg, method);
-            // `build` cannot fail: a set it could not construct is reported
-            // on the error log and carried as that set's error status, so
-            // there is nothing left here to abandon the autosave task for.
-            let mgr = Arc::new(builder.build().await);
-            let db_save = self.db.clone();
-            mgr.start(db_save)
-        } else {
-            None
-        };
-
         // Use the externally-pulse-able handle held on the struct.
         // Bridge ca_gateway captures `beacon_anomaly_handle()` BEFORE
         // calling run() (which consumes self) and pulses it on
@@ -1137,9 +1151,11 @@ impl CaServer {
         let conn_events = self.conn_events.clone();
         let acf_reload_tx = self.acf_reload_tx.clone();
         #[cfg(feature = "experimental-rust-tls")]
-        let tls = self.tls.clone();
+        let tls = self.resolve_tls()?;
         #[cfg(feature = "experimental-rust-tls")]
-        if tls.is_some() {
+        let tls_on = tls.is_some();
+        #[cfg(feature = "experimental-rust-tls")]
+        if tls_on {
             tracing::warn!(
                 "═══════════════════════════════════════════════════════════════════════\n  \
                  CA-over-TLS ENABLED — non-standard, Rust-only extension.\n  \
@@ -1150,18 +1166,15 @@ impl CaServer {
             metrics::counter!("ca_server_tls_enabled_total").increment(1);
         }
         let audit_for_tcp = self.audit.clone();
-        // Drain coordination — shared between the TCP listener
-        // (refuses new connections while set) and the introspection /drain
-        // admin route (sets when triggered).
-        let drain = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let drain_for_tcp = drain.clone();
         #[cfg(feature = "cap-tokens")]
         let cap_token_verifier_for_tcp = self.cap_token_verifier.clone();
         let stats_for_tcp = Some(self.stats.clone());
-        let tcp_handle = reactor.spawn(async move {
+        let tcp_handle = started.spawn(async move {
             #[cfg(feature = "experimental-rust-tls")]
             {
-                tcp::run_tcp_listener(
+                tcp::serve_tcp(
+                    Arc::new(left_writes),
                     db_tcp,
                     bound_tcp,
                     acf_reload_tx,
@@ -1177,7 +1190,8 @@ impl CaServer {
             }
             #[cfg(not(feature = "experimental-rust-tls"))]
             {
-                tcp::run_tcp_listener(
+                tcp::serve_tcp(
+                    Arc::new(left_writes),
                     db_tcp,
                     bound_tcp,
                     acf_reload_tx,
@@ -1192,116 +1206,36 @@ impl CaServer {
             }
         });
 
-        // epics-base PR #862/#863 (DNS TTL refresh of HAG): when the
-        // operator sets `EPICS_RS_HAG_DNS_REFRESH_SECS=N`, periodically
-        // re-read the registered ACF source path and re-resolve every
-        // HAG hostname → IP set. This catches cases where a hostname's
-        // DNS A record changed (cluster failover, DHCP host renewal)
-        // without an operator-driven `/reload-acf`. N=0 (default) keeps
-        // the historic on-demand-only behaviour. The task is silently
-        // skipped when no ACF source path is registered (in-memory
-        // config has no file to re-read).
-        //
-        // We clone the small set of fields the task needs (acf,
-        // acf_reload_tx, path string) instead of cloning the whole
-        // `&self` borrow — `run` takes `&self` so no Arc<Self> is
-        // available, but the inner Arc-shared state already implements
-        // the necessary handle semantics.
-        let _hag_refresh_handle = {
-            let period = epics_base_rs::runtime::env::get_lossy("EPICS_RS_HAG_DNS_REFRESH_SECS")
+        // `EPICS_RS_HAG_DNS_REFRESH_SECS=N` looks the HAG host names up again
+        // every N seconds, so a host that changed its address keeps its rights
+        // without a reload (epics-base PR #862/#863). 0 or unset is off.
+        if let Some(period) =
+            epics_base_rs::runtime::env::get_lossy("EPICS_RS_HAG_DNS_REFRESH_SECS")
                 .and_then(|s| s.parse().ok())
-                .map(epics_base_rs::runtime::task::Period::from_secs);
-            let path = self.acf_source_path();
-            if let (Some(period), Some(path)) = (period, path) {
-                let acf = self.db.acf().clone();
-                let reload_tx = self.acf_reload_tx.clone();
-                Some(reactor.spawn(async move {
-                    let mut tick = epics_base_rs::runtime::task::interval(period);
-                    tick.tick().await; // skip immediate fire
-                    loop {
-                        tick.tick().await;
-                        match Self::reload_acf_inner(&path, &acf, &reload_tx).await {
-                            Ok(()) => tracing::trace!(
-                                target: "epics_ca_rs::server",
-                                "HAG DNS refresh tick: ACF re-read + re-resolved"
-                            ),
-                            Err(e) => tracing::debug!(
-                                target: "epics_ca_rs::server",
-                                error = %e,
-                                "HAG DNS refresh: ACF reload failed (non-fatal)"
-                            ),
-                        }
+                .map(epics_base_rs::runtime::task::Period::from_secs)
+        {
+            let reload = self.acf_reload.clone();
+            started.spawn(async move {
+                let mut tick = epics_base_rs::runtime::task::interval(period);
+                tick.tick().await; // skip immediate fire
+                loop {
+                    tick.tick().await;
+                    if let Err(e) = reload.refresh_hags().await {
+                        tracing::debug!(error = %e, "HAG DNS refresh failed (non-fatal)");
                     }
-                }))
-            } else {
-                None
-            }
-        };
-
-        // SIGTERM/SIGINT end the process as they end a C IOC, which has no
-        // handler, once the exit callbacks have run: under an `IocApplication` that is its to
-        // do and nothing is installed here; run alone, this task does it. The
-        // rust-only drain is opt-in (`EPICS_CAS_DRAIN_GRACE_SECS` set): it
-        // takes SIGTERM from either owner, stops accepting, keeps the existing
-        // clients for the grace and then leaves the same way. The exit
-        // callbacks running are the one difference from C left (user decision
-        // 2026-10-17).
-        #[cfg(unix)]
-        let signal_handle = {
-            use epics_base_rs::server::shutdown_signal::{
-                self as sig, ShutdownSignal, TerminateClaim,
-            };
-            let standalone = !sig::application_owns();
-            let drain_grace = self.drain_grace_secs;
-            // Taken before the spawn, so a SIGTERM racing the task's first
-            // poll is still the drain's.
-            let claim = drain_grace.map(|grace| (TerminateClaim::new(), grace));
-            let drain = drain.clone();
-            (standalone || claim.is_some()).then(|| {
-                reactor.spawn(async move {
-                    let drained = async {
-                        let Some((claim, grace)) = &claim else {
-                            return std::future::pending().await;
-                        };
-                        sig::recv_claimed(claim).await;
-                        tracing::info!(grace_secs = grace, "SIGTERM received; entering drain mode");
-                        drain.store(true, std::sync::atomic::Ordering::Release);
-                        metrics::counter!("ca_server_drain_total").increment(1);
-                        tokio::time::sleep(std::time::Duration::from_secs(*grace)).await;
-                        tracing::info!("drain grace expired; exiting");
-                        ShutdownSignal::Terminate
-                    };
-                    let direct = async {
-                        if !standalone {
-                            return std::future::pending().await;
-                        }
-                        tokio::select! {
-                            () = sig::recv(ShutdownSignal::Terminate) => ShutdownSignal::Terminate,
-                            () = sig::recv(ShutdownSignal::Interrupt) => ShutdownSignal::Interrupt,
-                        }
-                    };
-                    let by = tokio::select! {
-                        by = drained => by,
-                        by = direct => by,
-                    };
-                    sig::exit_by(by);
-                })
-            })
-        };
-        #[cfg(not(unix))]
-        let signal_handle: Option<tokio::task::JoinHandle<()>> = None;
-        let tcp_abort = tcp_handle.abort_handle();
+                }
+            });
+        }
 
         let udp_cfg = addr_list::from_env()?;
 
-        // mDNS announce: held for the lifetime of run(). Drops when
-        // the function returns, deregistering us from the network.
+        // mDNS announce, withdrawn when the run ends.
         // The announced port is the UDP search port: a client adds the
         // discovered address to its SEARCH destinations, so a TCP port
         // announced here is searched on a socket nothing listens on
         // whenever the two differ (`port(0)`, or a split configuration).
         #[cfg(feature = "discovery")]
-        let _mdns = if let Some(ref instance) = self.mdns_instance {
+        if let Some(ref instance) = self.mdns_instance {
             match crate::discovery::MdnsBackend::announce_helper(
                 instance,
                 self.port,
@@ -1311,16 +1245,15 @@ impl CaServer {
                     tracing::info!(instance = %instance, port = self.port,
                         "mDNS announce active");
                     metrics::counter!("ca_server_mdns_announces_total").increment(1);
-                    Some(announcer)
+                    if let Some(going) = &mut *started.going.lock() {
+                        going.mdns = Some(announcer);
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "mDNS announce failed; continuing without it");
-                    None
                 }
             }
-        } else {
-            None
-        };
+        }
         #[cfg(not(feature = "discovery"))]
         if self.mdns_instance.is_some() {
             tracing::warn!(
@@ -1329,10 +1262,9 @@ impl CaServer {
             );
         }
 
-        // RFC 2136 dynamic DNS UPDATE — held for run() lifetime.
-        // Drop sends DELETE updates to clean up the records.
+        // RFC 2136 dynamic DNS UPDATE, withdrawn when the run ends.
         #[cfg(feature = "discovery-dns-update")]
-        let _dns_updater = if let Some(ref reg) = self.dns_update {
+        if let Some(ref reg) = self.dns_update {
             // The configured port may differ from the actual listening
             // port (e.g. when binding 0 for ephemeral). Patch the
             // registration with the UDP search `port` before sending: a
@@ -1341,18 +1273,16 @@ impl CaServer {
             reg.port = self.port;
             match crate::discovery::DnsUpdater::register(reg).await {
                 Ok(updater) => {
-                    tracing::info!("RFC 2136 dynamic DNS registration active");
-                    Some(updater)
+                    if let Some(going) = &mut *started.going.lock() {
+                        going.leaving.dns = Some(updater);
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(error = %e,
                         "RFC 2136 dynamic DNS registration failed; continuing");
-                    None
                 }
             }
-        } else {
-            None
-        };
+        }
         #[cfg(not(feature = "discovery-dns-update"))]
         {
             // No-op when feature is off.
@@ -1373,47 +1303,43 @@ impl CaServer {
         // on the first connection exactly as introspection did on its first
         // read. With the capability above now the tokio runtime on both
         // backends, neither does, and the endpoint needs no arm of its own.
-        let introspection_handle = if let Some(addr) = self.introspection_addr {
-            let state = crate::server::introspection::IntrospectionState::new(tcp_port);
+        if let Some(addr) = self.introspection_addr {
+            let state = crate::server::introspection::IntrospectionState::new(tcp_port)
+                .with_stats(self.stats.clone());
             // Share the drain flag so POST /drain triggers the same
             // graceful-shutdown path as SIGTERM.
             let state = state.with_drain(drain.clone());
             let state = state.with_reload_acf(Self::reload_acf_hook(
-                self.acf_source_path(),
-                self.db.acf().clone(),
-                self.acf_reload_tx.clone(),
+                self.acf_reload.clone(),
                 reactor.clone(),
             ));
 
             #[cfg(feature = "experimental-rust-tls")]
-            let state = match self.tls.clone() {
-                Some(slot) => {
-                    let paths = self.tls_paths.clone();
-                    state.with_reload_tls(Arc::new(move || reload_tls_from(&slot, &paths)))
+            let state = match tls_on {
+                true => {
+                    let tls = self.tls.clone();
+                    state.with_reload_tls(Arc::new(move || tls.reload()))
                 }
-                None => state,
+                false => state,
             };
 
             let st = state.clone();
-            Some(reactor.spawn(async move {
+            started.spawn(async move {
                 if let Err(e) = crate::server::introspection::run_introspection(addr, st).await {
                     tracing::warn!(error = %e, "introspection HTTP exited");
                 }
-            }))
-        } else {
-            None
-        };
+            });
+        }
 
         // Spawn UDP responder as its own task so its waker isn't multiplexed
         // through a select! branch (which can drop/replace wakers between polls
         // and miss edge-triggered epoll events).
         let ignore_addrs = udp_cfg.ignore_addrs.clone();
         let udp_reactor = seam_reactor.clone();
-        let udp_handle = reactor.spawn(async move {
+        let udp_handle = started.spawn(async move {
             udp::run_udp_search_responder(&udp_reactor, db_udp, bound_udp, tcp_port, ignore_addrs)
                 .await
         });
-        let udp_abort = udp_handle.abort_handle();
 
         // C's `rsrv_run` returns having started the accept loop, so `iocRun`
         // — and with it the `iocInit` line of the startup script — cannot
@@ -1428,7 +1354,7 @@ impl CaServer {
         })?;
         epics_base_rs::server::db_server::announce_serving(crate::server::RSRV_SERVER);
 
-        let result = tokio::select! {
+        tokio::select! {
             r = udp_handle => {
                 epics_libcom_rs::stderr_println!("UDP responder exited: {r:?}");
                 match r {
@@ -1456,67 +1382,250 @@ impl CaServer {
                 #[cfg(feature = "cap-tokens")]
                 None,
             ) => match r {}
-        };
-
-        // Tear down spawned tasks whose JoinHandles were moved into the
-        // select!. Calling abort() on a handle whose task already finished
-        // is a no-op, so it's safe to call unconditionally.
-        udp_abort.abort();
-        tcp_abort.abort();
-        if let Some(h) = autosave_handle {
-            h.abort();
         }
-        if let Some(h) = introspection_handle {
-            h.abort();
-        }
-        if let Some(h) = signal_handle {
-            h.abort();
-        }
-        result
     }
+}
+
+#[cfg(unix)]
+type ExitSignal = epics_base_rs::server::shutdown_signal::ShutdownSignal;
+#[cfg(not(unix))]
+type ExitSignal = std::convert::Infallible;
+
+/// End the process by `signal`. Off the calling task: the exit callbacks may
+/// need its runtime to run.
+async fn exit_by(signal: ExitSignal) -> CaResult<()> {
+    #[cfg(unix)]
+    let end = move || epics_base_rs::server::shutdown_signal::exit_by(signal);
+    #[cfg(not(unix))]
+    let end = move || match signal {};
+    epics_base_rs::runtime::task::spawn_blocking(end)
+        .await
+        .map_err(|e| CaError::InvalidValue(format!("exit callbacks failed: {e}")))
+}
+
+/// Wait for the signal that ends the process: SIGTERM or SIGINT for a server
+/// run alone, and SIGTERM after its drain when one is configured.
+#[cfg(unix)]
+async fn exit_signal(
+    standalone: bool,
+    drain: Option<&(epics_base_rs::server::shutdown_signal::TerminateClaim, u64)>,
+    draining: &std::sync::atomic::AtomicBool,
+) -> ExitSignal {
+    use epics_base_rs::server::shutdown_signal::{self as sig, ShutdownSignal};
+    let drained = async {
+        let Some((claim, grace)) = drain else {
+            return std::future::pending().await;
+        };
+        sig::recv_claimed(claim).await;
+        tracing::info!(grace_secs = grace, "SIGTERM received; entering drain mode");
+        draining.store(true, std::sync::atomic::Ordering::Release);
+        metrics::counter!("ca_server_drain_total").increment(1);
+        tokio::time::sleep(std::time::Duration::from_secs(*grace)).await;
+        tracing::info!("drain grace expired; exiting");
+        ShutdownSignal::Terminate
+    };
+    let direct = async {
+        if !standalone {
+            return std::future::pending().await;
+        }
+        tokio::select! {
+            () = sig::recv(ShutdownSignal::Terminate) => ShutdownSignal::Terminate,
+            () = sig::recv(ShutdownSignal::Interrupt) => ShutdownSignal::Interrupt,
+        }
+    };
+    tokio::select! {
+        by = drained => by,
+        by = direct => by,
+    }
+}
+
+/// Everything one [`CaServer::run`] starts in the background. Dropping it
+/// stops all of it, so a run that ends, fails part-way or is itself dropped
+/// leaves no task behind. So do the exit callbacks of the process, which may
+/// run on the very task that polls the run.
+struct Started {
+    runtime: tokio::runtime::Handle,
+    /// `None` once the run has ended.
+    going: Arc<Mutex<Option<Going>>>,
+    /// Closes when [`Leaving`] is done.
+    left: tokio::sync::oneshot::Receiver<std::convert::Infallible>,
+}
+
+/// What a run has going, taken by whoever ends it.
+struct Going {
+    runtime: tokio::runtime::Handle,
+    /// Closes when the exit callbacks end the run, which may be going on in
+    /// another thread.
+    running: tokio::sync::oneshot::Sender<std::convert::Infallible>,
+    tasks: Vec<tokio::task::AbortHandle>,
+    #[cfg(feature = "discovery")]
+    mdns: Option<crate::discovery::MdnsAnnouncer>,
+    leaving: Leaving,
+}
+
+impl Going {
+    /// Stop it all. The leaving is a task of its own, so whoever gives up on
+    /// the run does not cut it short.
+    fn end(self) {
+        // Before the tasks, or the run would report them as failed.
+        drop(self.running);
+        for task in self.tasks {
+            task.abort();
+        }
+        #[cfg(feature = "discovery")]
+        drop(self.mdns);
+        self.runtime.spawn(self.leaving.finish());
+    }
+}
+
+impl Started {
+    /// The third value closes when the exit callbacks end the run.
+    fn new(
+        runtime: tokio::runtime::Handle,
+        audit: Option<crate::audit::AuditLogger>,
+    ) -> (
+        Self,
+        tcp::LeftWrites,
+        tokio::sync::oneshot::Receiver<std::convert::Infallible>,
+    ) {
+        let (left_writes, all_logged) = tcp::LeftWrites::new();
+        let (running, exiting) = tokio::sync::oneshot::channel();
+        let (left_at_exit, all_left) = std::sync::mpsc::channel();
+        let (left_run, left) = tokio::sync::oneshot::channel();
+        let going = Arc::new(Mutex::new(Some(Going {
+            runtime: runtime.clone(),
+            running,
+            tasks: Vec::new(),
+            #[cfg(feature = "discovery")]
+            mdns: None,
+            leaving: Leaving {
+                all_logged,
+                audit,
+                #[cfg(feature = "discovery-dns-update")]
+                dns: None,
+                _left: (left_at_exit, left_run),
+            },
+        })));
+        end_at_exit(&runtime, going.clone(), all_left);
+        let started = Self {
+            runtime,
+            going,
+            left,
+        };
+        (started, left_writes, exiting)
+    }
+
+    fn spawn<T: Send + 'static>(
+        &self,
+        task: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> tokio::task::JoinHandle<T> {
+        let handle = self.runtime.spawn(task);
+        match &mut *self.going.lock() {
+            Some(going) => going.tasks.push(handle.abort_handle()),
+            None => handle.abort(),
+        }
+        handle
+    }
+
+    /// Stop it all and wait until it has left. False when the exit callbacks
+    /// have ended the run.
+    async fn stop(mut self) -> bool {
+        let going = self.going.lock().take();
+        let by_this = going.is_some();
+        if let Some(going) = going {
+            going.end();
+        }
+        let _ = (&mut self.left).await;
+        by_this
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        let going = self.going.lock().take();
+        if let Some(going) = going {
+            going.end();
+        }
+    }
+}
+
+/// How a [`CaServer::run_until`] ended.
+enum RunEnd {
+    /// The server did.
+    Ended(CaResult<()>),
+    /// It was told to.
+    Told,
+    /// The exit callbacks are running; see [`end_at_exit`].
+    Exiting,
+    Signal(ExitSignal),
+}
+
+/// What a stopped run owes outside the process. The process must not end
+/// before it is done.
+struct Leaving {
+    /// See [`tcp::LeftWrites::new`].
+    all_logged: tokio::sync::mpsc::Receiver<std::convert::Infallible>,
+    audit: Option<crate::audit::AuditLogger>,
+    #[cfg(feature = "discovery-dns-update")]
+    dns: Option<crate::discovery::DnsUpdater>,
+    /// Close when this is done, for [`end_at_exit`] and [`Started::stop`].
+    _left: (
+        std::sync::mpsc::Sender<std::convert::Infallible>,
+        tokio::sync::oneshot::Sender<std::convert::Infallible>,
+    ),
+}
+
+impl Leaving {
+    /// How long clients may take to go and their last audit lines to be
+    /// written. A callback of the application, or a disk, can hold either.
+    const LOGGED_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+    async fn finish(mut self) {
+        #[cfg(feature = "discovery-dns-update")]
+        drop(self.dns.take());
+        let logged = async {
+            let _ = self.all_logged.recv().await;
+            if let Some(audit) = &self.audit {
+                audit.flush().await;
+            }
+        };
+        if tokio::time::timeout(Self::LOGGED_WITHIN, logged)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                "the CA server stopped, but its clients or its audit log did not finish within {:?}",
+                Self::LOGGED_WITHIN
+            );
+        }
+    }
+}
+
+/// Have the exit callbacks end the run if it is still `going`, and wait until
+/// `all_left` closes.
+fn end_at_exit(
+    runtime: &tokio::runtime::Handle,
+    going: Arc<Mutex<Option<Going>>>,
+    all_left: std::sync::mpsc::Receiver<std::convert::Infallible>,
+) {
+    let only_thread = (runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread)
+        .then(|| std::thread::current().id());
+    epics_base_rs::runtime::exit::at_exit("CA server", move || {
+        let going = going.lock().take();
+        if let Some(going) = going {
+            going.end();
+        }
+        // The only thread that gets the run any further cannot wait for it.
+        if only_thread != Some(std::thread::current().id()) {
+            epics_base_rs::runtime::task::run_blocking(|| {
+                let _ = all_left.recv_timeout(2 * Leaving::LOGGED_WITHIN);
+            });
+        }
+    });
 }
 
 #[cfg(feature = "experimental-rust-tls")]
 pub use crate::tls::TlsPaths;
-
-/// The config every accept reads; a reload swaps it.
-#[cfg(feature = "experimental-rust-tls")]
-type TlsSlot = Arc<std::sync::RwLock<Arc<tokio_rustls::rustls::ServerConfig>>>;
-
-/// The TLS this server serves: `given`, or else the environment's, with the
-/// files it was read from. `None` only when neither asks for TLS.
-#[cfg(feature = "experimental-rust-tls")]
-fn resolve_tls(
-    given: Option<crate::tls::TlsConfig>,
-) -> Result<(Option<TlsSlot>, Option<TlsPaths>), crate::tls::TlsError> {
-    let (config, paths) = match given {
-        Some(given) => (Some(given.into_server()?), None),
-        None => {
-            let paths = TlsPaths::from_env()?;
-            (paths.as_ref().map(TlsPaths::load).transpose()?, paths)
-        }
-    };
-    let slot = config.map(|c| Arc::new(std::sync::RwLock::new(c)));
-    Ok((slot, paths))
-}
-
-/// Read `paths` again into `slot`: `reload_tls` and POST /reload-tls.
-#[cfg(feature = "experimental-rust-tls")]
-fn reload_tls_from(
-    slot: &TlsSlot,
-    paths: &std::sync::Mutex<Option<TlsPaths>>,
-) -> Result<(), String> {
-    let paths = paths.lock().map_err(|e| e.to_string())?.clone();
-    let config = paths
-        .ok_or("no TLS source paths registered")?
-        .load()
-        .map_err(|e| e.to_string())?;
-    *slot
-        .write()
-        .map_err(|e| format!("tls slot poisoned: {e}"))? = config;
-    metrics::counter!("ca_server_tls_reload_total").increment(1);
-    Ok(())
-}
 
 /// Resolve an audit logger from environment variables. The default
 /// builders call this so every CaServer picks up site-wide audit
@@ -1531,16 +1640,10 @@ fn audit_from_env(
     if let Some(path) = epics_base_rs::runtime::env::get("EPICS_CAS_AUDIT_FILE") {
         if !path.is_empty() {
             // Opened synchronously because this runs during server
-            // construction, before any runtime is guaranteed. The handle stays
-            // a `std::fs::File`: `AuditSink` writes it through the filesystem
-            // seam, so no runtime is needed here or at any later write.
-            match std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-            {
-                Ok(f) => {
-                    let sink = crate::audit::AuditSink::File(crate::audit::AuditFile::from_std(f));
+            // construction, before any runtime is guaranteed.
+            match crate::audit::AuditFile::open(&path) {
+                Ok(file) => {
+                    let sink = crate::audit::AuditSink::File(file);
                     return Some(crate::audit::AuditLogger::new(reactor, sink));
                 }
                 Err(e) => {
@@ -1569,13 +1672,15 @@ fn introspection_from_env() -> Option<std::net::SocketAddr> {
         .and_then(|s| s.parse().ok())
 }
 
-/// Drain grace seconds from the env; `None` (no drain, as C) when unset.
+/// Drain grace seconds from the env; `None` (no drain, as C) when unset or
+/// empty.
 /// A value that does not parse keeps the former default of 30 — long
 /// enough for a rolling restart to finish active monitor batches, short
 /// enough that a Kubernetes terminationGracePeriodSeconds of 60 still
 /// leaves headroom for SIGKILL.
 fn drain_grace_from_env() -> Option<u64> {
     epics_base_rs::runtime::env::get_lossy("EPICS_CAS_DRAIN_GRACE_SECS")
+        .filter(|s| !s.is_empty())
         .map(|s| s.trim().parse().unwrap_or(30))
 }
 
@@ -1605,12 +1710,14 @@ mod reload_acf_hook_tests {
             r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#,
         )
         .unwrap();
-        let acf = epics_base_rs::server::access_security::serve_acf(&db, None);
+        let acf = access_security::serve_acf(&db, None);
         let (reload_tx, mut refreshed) = tokio::sync::broadcast::channel(4);
+        let last = Load {
+            path: path.to_string_lossy().into(),
+            policy: access_security::parse_acf("").unwrap(),
+        };
         let hook = CaServer::reload_acf_hook(
-            Some(path.to_string_lossy().into()),
-            acf.clone(),
-            reload_tx,
+            AcfReload::new(db.clone(), BlockingBridge::capture(), reload_tx, Some(last)),
             tokio::runtime::Handle::current(),
         );
         // Hold `rv`'s lock across the reload: the first reading is in place
@@ -1650,7 +1757,7 @@ mod reload_acf_hook_tests {
             r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#,
         )
         .unwrap();
-        let acf = epics_base_rs::server::access_security::serve_acf(&db, None);
+        let acf = access_security::serve_acf(&db, None);
         let (reload_tx, _refreshed) = tokio::sync::broadcast::channel(4);
         let (locked, held) = std::sync::mpsc::channel();
         let rec = db.get_record("rv").unwrap();
@@ -1660,10 +1767,10 @@ mod reload_acf_hook_tests {
             std::thread::sleep(std::time::Duration::from_millis(200));
         });
         held.recv().unwrap();
-        let cell = acf.clone();
+        let owner = AcfReload::new(db.clone(), BlockingBridge::capture(), reload_tx, None);
         let reload = epics_base_rs::runtime::task::spawn_background(
             epics_base_rs::runtime::task::CallbackPriority::Medium,
-            async move { CaServer::reload_acf_inner(&path.to_string_lossy(), &cell, &reload_tx).await },
+            async move { owner.reload(path.to_str()).await },
         );
         epics_base_rs::runtime::task::timeout(std::time::Duration::from_secs(5), reload)
             .await
@@ -1723,28 +1830,33 @@ mod access_notifier_tests {
 
 #[cfg(test)]
 mod acf_reload_needs_no_runtime {
-    //! `reload_acf_from` is public and `reload_acf_inner` is reached from
-    //! iocsh as well as from `run`, so it has to work on a thread that is not
-    //! inside any runtime. `tokio::task::spawn_blocking`, which the read went
-    //! through before `read_acf`, panics there.
+    //! `reload_acf_from` is public, so it has to work on a thread that is not
+    //! inside any runtime. `tokio::task::spawn_blocking`, which the read once
+    //! went through, panics there.
+
+    use super::*;
 
     #[test]
-    fn reload_acf_inner_completes_on_a_thread_with_no_runtime() {
+    fn a_reload_completes_on_a_thread_with_no_runtime() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("policy.acf");
         std::fs::write(&path, "ASG(DEFAULT) { RULE(1, WRITE) }").expect("write acf");
         let path = path.to_string_lossy().to_string();
 
-        let cell = epics_base_rs::server::access_security::new_acf_cell(None);
+        let db = Arc::new(PvDatabase::new());
         let (tx, _rx) = tokio::sync::broadcast::channel(4);
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let bridge = {
+            let _entered = runtime.enter();
+            BlockingBridge::capture()
+        };
 
         let loaded = std::thread::spawn(move || {
-            epics_base_rs::runtime::task::block_on_sync(super::CaServer::reload_acf_inner(
-                &path, &cell, &tx,
-            ))
-            .expect("a plain std::thread may block on async work")
-            .expect("the ACF parses");
-            cell.load_full().is_some()
+            let owner = super::AcfReload::new(db.clone(), bridge, tx, None);
+            epics_base_rs::runtime::task::block_on_sync(owner.reload(Some(&path)))
+                .expect("a plain std::thread may block on async work")
+                .expect("the ACF parses");
+            db.acf().load_full().is_some()
         })
         .join()
         .expect("the reload thread joins");
@@ -1861,6 +1973,71 @@ mod bind_sockets_tests {
         let (tcp, udp) = bind_sockets(0, 0).await.expect("127.0.0.1 serves");
         assert_eq!(udp.interfaces(), [std::net::Ipv4Addr::LOCALHOST]);
         assert_eq!(tcp.interfaces(), [std::net::Ipv4Addr::LOCALHOST]);
+    }
+}
+
+#[cfg(test)]
+#[cfg(tokio_backend)]
+mod told_to_stop_tests {
+    use super::*;
+    use crate::audit::{AuditEvent, AuditLogger, AuditSink, AuditWriter};
+    use epics_base_rs::server::db_server::{serving_mark, serving_or_ended};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Run `server`, and tell it to stop as the exit callbacks run.
+    async fn stop_at_exit(server: CaServerBuilder) {
+        let server = server.port(0).tcp_port(0).build().await;
+        let server = server.unwrap();
+        let mark = serving_mark([crate::server::RSRV_SERVER]);
+        let (serving, stopped) = tokio::sync::oneshot::channel::<std::convert::Infallible>();
+        let run = server.run_until(async { drop(stopped.await) });
+        let mut run = std::pin::pin!(run);
+        assert!(serving_or_ended(&mark, &mut run).await.is_none());
+        drop(serving);
+        epics_base_rs::runtime::exit::call_at_exits();
+        run.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn as_the_exit_callbacks_run_it_ends() {
+        if own_process::rerun_with_env(&[("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")]) {
+            return;
+        }
+        stop_at_exit(CaServer::builder()).await;
+    }
+
+    struct SlowDisk(Arc<AtomicBool>);
+
+    #[async_trait::async_trait]
+    impl AuditWriter for SlowDisk {
+        async fn write_line(&self, _line: &str) {
+            // not-a-wait: the time the disk takes
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn as_the_exit_callbacks_run_it_writes_its_audit_log() {
+        if own_process::rerun_with_env(&[("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")]) {
+            return;
+        }
+        let written = Arc::new(AtomicBool::new(false));
+        let audit = AuditLogger::new(
+            &epics_base_rs::runtime::task::Reactor::current().unwrap(),
+            AuditSink::Custom(Box::new(SlowDisk(written.clone()))),
+        );
+        audit.log(AuditEvent {
+            event: "caput",
+            peer: "",
+            user: "",
+            host: "",
+            pv: "",
+            value: "",
+            result: "",
+        });
+        stop_at_exit(CaServer::builder().audit(audit)).await;
+        assert!(written.load(Ordering::SeqCst));
     }
 }
 

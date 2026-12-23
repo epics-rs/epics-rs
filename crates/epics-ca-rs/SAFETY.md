@@ -51,7 +51,7 @@ cannot reach it. One test-side write does not use it:
 | `server::blocking::bind_udp_search_socket` (unix) | `mem::zeroed::<sockaddr_in>`, `bind` | All-zero is a valid `sockaddr_in`; the length passed is its size. |
 | `hostname::resolve_ptr` (unix and Windows) | `getnameinfo`, `CStr::from_ptr` | The `SockAddr` reports its own length; the buffer is 256 writable bytes; the name is read only after a 0 return, which leaves it NUL-terminated in the buffer. |
 | `repeater::spawn_detached` (Windows) | `mem::zeroed` of `STARTUPINFOW` and `PROCESS_INFORMATION`, `CreateProcessW`, `CloseHandle` | Both structs are valid all-zero; the application name and command line are NUL-terminated and outlive the call; each returned handle is closed once. |
-| `repeater::spawn_detached` (unix) | `sysconf`, `CommandExt::pre_exec` | The hook runs in the forked child and calls only `fcntl` and, on Linux, `sched_setscheduler` with a `sched_param` built before the fork: no allocation, no lock. |
+| `repeater::spawn_detached` (unix) | `CommandExt::pre_exec` | The hook runs in the forked child and calls only `fork`, `_exit`, `fcntl` on descriptors listed before the fork and, on Linux, `close_range` and `sched_setscheduler` with a `sched_param` built before the fork: no allocation, no lock. |
 | `bin/ca-repeater-rs.rs::detach_stdio` (unix) | `open`, `dup2`, `close` | The path is NUL-terminated; the fd `open` returned is the one duplicated onto 0, 1 and 2, and is closed unless it is one of them. Called from `main` before the runtime starts. |
 
 ## Category 3 — thread-local client pointers
@@ -70,9 +70,9 @@ the returned `String` before the closure ends.
 | `client::transport::circuit_keepalive_tests::keepalive_of` (Linux) | `BorrowedFd::borrow_raw` on each `/proc/self/fd` entry | Only getsockname, getpeername and getsockopt are issued; an fd closed during the scan fails them, a reused one fails the address match. The borrow is not kept. |
 | `tests/integration/the_ca_servers_set_tcp_nodelay_on_the_accepted_socket.rs::server_end_nodelay` | `BorrowedFd::borrow_raw` | Borrowed only for `try_clone_to_owned`; an fd that closed meanwhile fails the duplicate and is skipped. |
 | `repeater_clients::tests::sock_err_string_renders_what_c_strerror_renders` | `CStr::from_ptr(strerror(..))` | Copied before anything else can call `strerror`. |
-| `repeater::tests::a_detached_daemon_holds_no_descriptor_past_stdio` | `pipe`, `close`, `poll` | The test's own two fds and one `pollfd`. |
+| `repeater::tests::a_daemon_holds_a_pipe_from` | `pipe`, `fcntl(F_DUPFD)`, `close`, `poll`, `getrlimit`, `setrlimit` | The test's own fds and one `pollfd`. Lowers the soft `RLIMIT_NOFILE`, process-wide, in a process `own_process::rerun_with_env` started for the test alone. |
 | `repeater::tests::a_daemon_started_from_a_fifo_thread_runs_sched_other` | `mem::zeroed::<sched_param>`, `pthread_setschedparam` | The calling thread, with a stack-local param. |
-| `repeater::tests::a_client_runtime_keeps_running_while_the_daemon_starts` | `getrlimit`, `setrlimit` | Raises the soft `RLIMIT_NOFILE` to the hard one, process-wide, in a process `own_process::rerun_with_env` started for this test alone. |
+| `repeater::tests::a_client_runtime_keeps_running_while_the_daemon_starts` | `signal(SIGIO, SIG_IGN)`, `fcntl(F_SETLEASE)`, `fcntl(F_GETLEASE)` | A lease on a file the test owns, through its open `File`; the signal disposition is process-wide, in a process `own_process::rerun_with_env` started for this test alone. |
 | `server::blocking::tests::a_stop_with_no_descriptor_left_frees_the_port` | `setrlimit` | Lowers `RLIMIT_NOFILE` to 64 in a process `own_process::rerun_on_loopback` started for this test alone. |
 | `server::delivery_alloc_tests::Counting` | `unsafe impl GlobalAlloc` | Every call is forwarded to `System` unchanged; the per-thread counter is a const-initialised `Cell`, which never allocates. It is the lib test binary's `#[global_allocator]`. |
 | `tests/integration/ca_signal_exit.rs::spawn_child` and `::kill` | `CommandExt::pre_exec` running `signal(.., SIG_IGN)`; `kill` | `signal` is async-signal-safe; `kill` targets the test's own child. |

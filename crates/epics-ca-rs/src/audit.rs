@@ -21,9 +21,18 @@
 //! Event types: `connect`, `disconnect`, `create_chan`, `caget`,
 //! `caput`, `acf_deny`, `subscribe`, `unsubscribe`. Keep additions
 //! strictly additive — downstream log shippers parse the JSON.
+//!
+//! A `caput` is logged once its value is written or refused, so a put a
+//! gateway forwards is logged when upstream answers, `ok` or `fail`, even
+//! when the client has left by then. `unknown` means that the server stopped
+//! first: the value may have been written. A `disconnect` says why: `ok`
+//! when the client closed the circuit, else `idle`, `overflow`,
+//! `rate_limited`, `paused`, `shutdown` or `error`.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+
+use crate::log_file::LogFile;
 
 /// Where audit events go. The bundled implementations cover the two
 /// common cases (file with append-write, stderr) but a custom `Sink`
@@ -46,14 +55,22 @@ pub enum AuditSink {
 ///
 /// Holding the handle behind this type instead of exposing the mutex means a
 /// caller cannot put a runtime-bound handle back into the variant.
-pub struct AuditFile(Arc<Mutex<std::fs::File>>);
+pub struct AuditFile(Arc<Mutex<LogFile>>);
 
 impl AuditFile {
-    /// Adopt an already-open file. Synchronous, so a caller that opened the
-    /// file itself (`CaServer`'s `EPICS_CAS_AUDIT_FILE` handling) needs no
-    /// runtime to build the sink.
+    /// Append to the file at `path`, created if missing. Each event goes to
+    /// the file `path` names then, so `logrotate` needs no `postrotate` step.
+    /// Synchronous, so that a server under construction can build the sink.
+    pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        let file = LogFile::open("audit log", path.as_ref())?;
+        Ok(Self(Arc::new(Mutex::new(file))))
+    }
+
+    /// Adopt an already-open file. It has no path to follow: after a
+    /// rotation, events still go to the file that was moved. Use
+    /// [`Self::open`] for a file that is rotated.
     pub fn from_std(file: std::fs::File) -> Self {
-        Self(Arc::new(Mutex::new(file)))
+        Self(Arc::new(Mutex::new(LogFile::adopt("audit log", file))))
     }
 }
 
@@ -70,19 +87,13 @@ pub trait AuditWriter {
 }
 
 impl AuditSink {
-    /// Open a file in append mode. Each call appends; the file is
-    /// neither truncated nor rotated — pair with `logrotate` or
+    /// [`AuditFile::open`], off the calling task. The file is neither
+    /// truncated nor rotated here — pair with `logrotate` or
     /// systemd-journald via stderr.
     pub async fn file(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let f = epics_base_rs::runtime::fs::blocking(move || {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-        })
-        .await?;
-        Ok(AuditSink::File(AuditFile::from_std(f)))
+        let file = epics_base_rs::runtime::fs::blocking(move || AuditFile::open(path)).await?;
+        Ok(AuditSink::File(file))
     }
 
     pub async fn write(&self, line: &str) {
@@ -100,16 +111,15 @@ impl AuditSink {
                 // an await, so the "never interleave mid-line" invariant is
                 // unchanged: two concurrent events still serialise on this one
                 // mutex, now on the blocking worker instead of on the task.
-                let mut bytes = line.as_bytes().to_vec();
-                bytes.push(b'\n');
-                let handle = handle.clone();
-                let _ = epics_base_rs::runtime::fs::blocking(move || {
-                    use std::io::Write as _;
-                    let mut f = handle.lock().unwrap_or_else(|e| e.into_inner());
-                    f.write_all(&bytes)?;
-                    f.flush()
+                let (handle, line) = (handle.clone(), line.to_owned());
+                let written = epics_base_rs::runtime::fs::blocking(move || {
+                    let mut file = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    file.append(&line)
                 })
                 .await;
+                if written.is_err() {
+                    count_drop();
+                }
             }
             AuditSink::Stderr => {
                 epics_libcom_rs::stderr_println!("{line}");
@@ -133,7 +143,8 @@ pub struct AuditEvent<'a> {
     pub pv: &'a str,
     /// String rendering of the new value for `caput`. Empty otherwise.
     pub value: &'a str,
-    /// "ok", "denied", "fail", or empty.
+    /// "ok", "denied", "fail", "unknown", a disconnect's reason (see the
+    /// module documentation), or empty.
     pub result: &'a str,
 }
 
@@ -268,13 +279,20 @@ fn push_kv(s: &mut String, k: &str, v: &str) {
 /// Convenience handle. The server wraps this in an Arc and clones it
 /// to per-connection tasks. Internally a bounded mpsc decouples the
 /// hot caller path from the sink: a slow disk drops audit lines
-/// (counted in `ca_server_audit_drops_total`) instead of blocking the
-/// CA connection. The `Option` at the call sites lets the hot path
+/// instead of blocking the CA connection. `ca_server_audit_drops_total`
+/// counts those and the ones the file did not take. The `Option` at the call sites lets the hot path
 /// skip work when no logger is configured.
 #[derive(Clone)]
 pub struct AuditLogger {
-    tx: tokio::sync::mpsc::Sender<String>,
+    tx: tokio::sync::mpsc::Sender<Queued>,
     format: AuditFormat,
+}
+
+enum Queued {
+    Line(String),
+    /// Told once every line queued before it is on the sink.
+    #[cfg(tokio_backend)]
+    Flush(tokio::sync::oneshot::Sender<()>),
 }
 
 const AUDIT_QUEUE_CAPACITY: usize = 4096;
@@ -296,7 +314,7 @@ impl AuditLogger {
         sink: AuditSink,
         format: AuditFormat,
     ) -> Self {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(AUDIT_QUEUE_CAPACITY);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(AUDIT_QUEUE_CAPACITY);
         let sink = Arc::new(sink);
         // Takes the reactor rather than reading one off the calling thread:
         // this is the one task that ever touches the sink, so a logger built
@@ -304,8 +322,12 @@ impl AuditLogger {
         // nothing. `tokio::sync::mpsc` stays — it suspends on a
         // runtime-agnostic primitive and needs no reactor.
         reactor.spawn(async move {
-            while let Some(line) = rx.recv().await {
-                sink.write(&line).await;
+            while let Some(queued) = rx.recv().await {
+                match queued {
+                    Queued::Line(line) => sink.write(&line).await,
+                    #[cfg(tokio_backend)]
+                    Queued::Flush(done) => drop(done.send(())),
+                }
             }
         });
         Self { tx, format }
@@ -319,10 +341,23 @@ impl AuditLogger {
         // try_send: never block the caller. Drop on full queue and
         // count it — losing a line under sustained overload is
         // strictly better than pinning a CA connection.
-        if self.tx.try_send(line).is_err() {
-            metrics::counter!("ca_server_audit_drops_total").increment(1);
+        if self.tx.try_send(Queued::Line(line)).is_err() {
+            count_drop();
         }
     }
+
+    /// Wait until the lines logged so far are on the sink.
+    #[cfg(tokio_backend)]
+    pub(crate) async fn flush(&self) {
+        let (done, flushed) = tokio::sync::oneshot::channel();
+        if self.tx.send(Queued::Flush(done)).await.is_ok() {
+            let _ = flushed.await;
+        }
+    }
+}
+
+fn count_drop() {
+    metrics::counter!("ca_server_audit_drops_total").increment(1);
 }
 
 #[cfg(test)]

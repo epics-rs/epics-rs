@@ -235,8 +235,14 @@ requests get `ECA_ALLOCMEM`.
 
 Path to a JSON-Lines audit log. When set, the server appends one
 line per security-relevant event (connect, disconnect,
-create_chan, caput, ACF deny). Pair with `logrotate` for retention.
-Unset disables audit.
+create_chan, caput, ACF deny). Pair with `logrotate` for retention:
+each line goes to the file that has the path then, so no `postrotate`
+step is needed. The console says when lines cannot be written and when
+they can again, with the number lost; `ca_server_audit_drops_total`
+counts them. A put a gateway forwards is logged once upstream answers it,
+`ok` or `fail`, even when the client has left by then; `unknown` means that
+the server stopped first and the value may have been written. A disconnect
+the server decided names its reason. Unset disables audit.
 
 ### `EPICS_CAS_AUDIT` (rust-only)
 
@@ -268,7 +274,7 @@ mode).
 
 `host:port` to bind the HTTP introspection endpoint. When set, the
 server exposes `/healthz`, `/info`, `/clients`, `/queues` (GET) and
-`/drain`, `/reload-acf` (POST) for external supervisors (Kubernetes
+`/drain`, `/reload-acf`, `/reload-tls` (POST) for external supervisors (Kubernetes
 probes, oncall dashboards). Plain JSON, no auth — bind to
 `127.0.0.1:<port>` for IOC-local access or to a private interface
 for facility tooling.
@@ -277,7 +283,7 @@ for facility tooling.
 
 Opt-in SIGTERM drain. When set, a SIGTERM stops new CA connections
 and keeps the existing ones for this many seconds; the process then
-runs its exit callbacks and ends killed by SIGTERM. Unset (the
+runs its exit callbacks and ends killed by SIGTERM. Unset or empty (the
 default), SIGTERM ends the IOC at once, as it does a C IOC. A value
 that does not parse means 30. POST /drain only stops new connections.
 Set to bracket your Kubernetes `terminationGracePeriodSeconds`.

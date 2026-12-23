@@ -187,6 +187,14 @@ pub fn load_root_store(path: impl AsRef<Path>) -> io::Result<RootCertStore> {
     Ok(store)
 }
 
+/// The file `var` names. An empty variable is an unset one, as in C's
+/// `envGetConfigParamPtr`.
+#[cfg(feature = "experimental-rust-tls")]
+fn file_var(var: &str) -> Option<PathBuf> {
+    let value = epics_base_rs::runtime::env::get(var)?;
+    (!value.is_empty()).then(|| value.into())
+}
+
 /// The PEM files a server's TLS setup is read from. With a client CA the
 /// server requires a client certificate (mTLS).
 #[cfg(feature = "experimental-rust-tls")]
@@ -212,9 +220,7 @@ impl TlsPaths {
         key: Option<PathBuf>,
         client_ca: Option<PathBuf>,
     ) -> Result<Option<Self>, TlsError> {
-        let or_var = |given: Option<PathBuf>, var| {
-            given.or_else(|| epics_base_rs::runtime::env::get(var).map(PathBuf::from))
-        };
+        let or_var = |given: Option<PathBuf>, var| given.or_else(|| file_var(var));
         let cert = or_var(cert, "EPICS_CAS_TLS_CERT_FILE");
         let key = or_var(key, "EPICS_CAS_TLS_KEY_FILE");
         let client_ca = or_var(client_ca, "EPICS_CAS_TLS_CLIENT_CA_FILE");
@@ -273,15 +279,14 @@ pub fn server_from_env() -> Result<Option<TlsConfig>, TlsError> {
 /// - `EPICS_CA_TLS_CLIENT_KEY`    — client private key (required when CERT is set)
 ///
 /// Returns `Ok(None)` when none of them is set (TLS disabled). A client
-/// certificate or key without the roots is an error, so that a client asked
-/// for TLS never dials plaintext.
+/// certificate or key without the roots is an error, and so is a file that
+/// cannot be used; `CaClient::new` returns it rather than dial plaintext.
 #[cfg(feature = "experimental-rust-tls")]
 pub fn client_from_env() -> Result<Option<TlsConfig>, TlsError> {
-    use epics_base_rs::runtime::env::get;
     match (
-        get("EPICS_CA_TLS_ROOTS_FILE"),
-        get("EPICS_CA_TLS_CLIENT_CERT"),
-        get("EPICS_CA_TLS_CLIENT_KEY"),
+        file_var("EPICS_CA_TLS_ROOTS_FILE"),
+        file_var("EPICS_CA_TLS_CLIENT_CERT"),
+        file_var("EPICS_CA_TLS_CLIENT_KEY"),
     ) {
         (None, None, None) => Ok(None),
         (Some(roots), None, None) => {
@@ -420,24 +425,26 @@ fn reject_unusable_identity(s: String) -> Option<String> {
 /// back to a fingerprint identity.
 #[cfg(feature = "experimental-rust-tls")]
 fn parse_san_dns_or_cn(der: &[u8]) -> Option<String> {
+    use x509_parser::extensions::GeneralName;
     let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
 
-    // Prefer SAN dNSName / URI.
     if let Ok(Some(san_ext)) = cert.tbs_certificate.subject_alternative_name() {
-        for name in &san_ext.value.general_names {
-            match name {
-                x509_parser::extensions::GeneralName::DNSName(s)
-                | x509_parser::extensions::GeneralName::URI(s) => {
-                    // A NUL-bearing or empty name is not a usable
-                    // identity (CVE-2009-2408 vector / pvxs len<=0 rule);
-                    // skip this entry and let a later SAN entry or the
-                    // fingerprint fallback supply the identity.
-                    if let Some(name) = reject_unusable_identity(s.to_string()) {
-                        return Some(name);
-                    }
-                }
-                _ => continue,
-            }
+        let names = &san_ext.value.general_names;
+        let dns = names.iter().filter_map(|name| match name {
+            GeneralName::DNSName(s) => Some(*s),
+            _ => None,
+        });
+        let uris = names.iter().filter_map(|name| match name {
+            GeneralName::URI(s) => Some(*s),
+            _ => None,
+        });
+        // A NUL-bearing or empty name is not a usable identity
+        // (CVE-2009-2408 vector / pvxs len<=0 rule): the next one is tried.
+        if let Some(name) = dns
+            .chain(uris)
+            .find_map(|s| reject_unusable_identity(s.to_string()))
+        {
+            return Some(name);
         }
     }
 
@@ -523,6 +530,30 @@ mod nul_identity_tests {
             Some("operator-bob")
         );
         assert_eq!(identity_from_cert(&cert), "operator-bob");
+    }
+
+    /// A certificate lists its names in any order; the DNS name is the host
+    /// identity, a URI only without a usable one.
+    #[test]
+    fn identity_prefers_a_dns_name_to_a_uri_listed_before_it() {
+        let named = |names: &[rcgen::SanType]| {
+            let mut params = rcgen::CertificateParams::new(Vec::new()).expect("params");
+            params.subject_alt_names = names.to_vec();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, "the-cn");
+            let key = rcgen::KeyPair::generate().expect("key");
+            let cert = params.self_signed(&key).expect("self-signed");
+            identity_from_cert(&CertificateDer::from(cert.der().to_vec()))
+        };
+        let uri = rcgen::SanType::URI("spiffe://site/ioc".try_into().expect("a URI"));
+        let dns = |name: &str| rcgen::SanType::DnsName(name.try_into().expect("a DNS name"));
+        let host = dns("ioc.example.org");
+        assert_eq!(named(&[uri.clone(), host.clone()]), "ioc.example.org");
+        assert_eq!(named(&[host, uri.clone()]), "ioc.example.org");
+        assert_eq!(named(&[uri.clone(), dns("a\0.evil")]), "spiffe://site/ioc");
+        assert_eq!(named(&[uri]), "spiffe://site/ioc");
+        assert_eq!(named(&[]), "the-cn");
     }
 
     /// The issuer DN feeds the ACF `AUTHORITY()` clause; an embedded NUL

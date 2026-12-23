@@ -66,8 +66,10 @@ softioc-rs --pv MOTOR:X:VAL:double:0.0
 
 Set all of the files the server needs or none of them. A certificate
 without a key, a client CA without both, and a file that cannot be read
-or holds no certificate are startup errors: `CaServerBuilder::build()`
-fails, and no plaintext server starts. The blocking server of an
+or holds no certificate are startup errors: `CaServer::run()` returns
+one, and no plaintext server starts. The variables are read when the
+server starts serving, so the startup script may set them with
+`epicsEnvSet`. An empty one is an unset one. The blocking server of an
 `exec_backend` build has no TLS, so it refuses to start when any of the
 files is set. Adding `CLIENT_CA_FILE` enables mTLS:
 the server requires every client to present a certificate signed by
@@ -84,7 +86,11 @@ softioc-rs \
     --tls-client-ca /etc/epics/clients.pem    # optional, enables mTLS
 ```
 
-CLI flags take precedence over env vars. Without the
+Each CLI flag takes precedence over its env var, and a file not given on
+the command line still comes from the environment: `--tls-cert` and
+`--tls-key` beside `EPICS_CAS_TLS_CLIENT_CA_FILE` serve mTLS. The rules
+above apply to the resulting set, once the startup script has run; a flag
+whose file cannot be read is refused before it. Without the
 `experimental-rust-tls` feature, passing any `--tls-*` flag is an
 error.
 
@@ -100,11 +106,17 @@ let tls  = TlsConfig::server_from_pem(cert, key)?;
 
 let server = CaServer::builder()
     .pv("MOTOR:X:VAL", value)
-    .with_tls(tls)        // overrides env
+    .with_tls(tls)        // the environment is not read
     .build().await?;
 
 server.run().await?;
 ```
+
+`CaServer::set_tls(...)` gives a server already built its config, with the
+same effect. `with_tls_files(cert, key, client_ca)` names the files instead,
+each one not given coming from its variable, which lets `reload_tls()` and
+`POST /reload-tls` read them again. A server given a ready `TlsConfig` has
+no files to reload until `set_tls_paths(...)`.
 
 When the server starts with TLS active it logs a multi-line warning
 to draw attention to the non-standard nature.
@@ -115,12 +127,17 @@ to draw attention to the non-standard nature.
 EPICS_CA_TLS_ROOTS_FILE=/etc/epics/server-ca.pem    # required (server CA bundle)
 EPICS_CA_TLS_CLIENT_CERT=/etc/epics/me.crt          # optional → mTLS
 EPICS_CA_TLS_CLIENT_KEY=/etc/epics/me.key           # required when CERT is set
+EPICS_CA_TLS_SERVER_NAME=ioc.example.com            # optional: the name in the server certificate
 caget-rs MOTOR:X:VAL
 ```
 
 `CaClient::new()` reads these automatically. `CaClient::new_with_config(...)`
-takes precedence (the explicit code path). `client_from_env()` refuses a
-client certificate or key without `EPICS_CA_TLS_ROOTS_FILE`.
+takes precedence (the explicit code path). Set the roots or none of the
+variables above. Any of them without the roots, a certificate without its
+key, a file that cannot be read or holds no certificate, and a server name
+that is no DNS name or IP address are errors: `CaClient::new()` fails, and
+no plaintext client starts. An unusable `CaClientConfig` fails
+`new_with_config()` the same way.
 
 ### Client: programmatic API
 
@@ -143,8 +160,9 @@ To disable TLS again:
 - **Build-time**: drop the `experimental-rust-tls` feature.
 - **Runtime (server)**: unset all `EPICS_CAS_TLS_*` env vars and don't
   pass `--tls-*` flags. The server falls back to plaintext.
-- **Runtime (client)**: unset `EPICS_CA_TLS_ROOTS_FILE`. Without it,
-  the client doesn't attempt TLS regardless of what the server offers.
+- **Runtime (client)**: unset the four `EPICS_CA_TLS_*` variables above.
+  Without them the client doesn't attempt TLS regardless of what the
+  server offers.
 
 ## Goals
 
@@ -283,9 +301,9 @@ pub enum TlsConfig {
 }
 ```
 
-Server-side state: `CaServerBuilder::build()` resolves `with_tls(...)` or
-else the environment into the `Arc<ServerConfig>` every accept reads, with
-the files it came from; `reload_tls()` reads those files again. Client-side: `CaClient::new_with_config`
+Server-side state: `CaServer::run()` resolves the config it was given, or
+else the files and the environment, into the `Arc<ServerConfig>` every
+accept reads; `reload_tls()` reads those files again. Client-side: `CaClient::new_with_config`
 takes a `CaClientConfig { tls: Option<TlsConfig>, ... }`.
 
 ### Stream type

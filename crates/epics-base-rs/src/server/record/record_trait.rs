@@ -7514,9 +7514,11 @@ fn put_string_array_row<R: Record + ?Sized>(
         [first, ..] if !record.field_stores_array(field) => Some(first),
         _ => None,
     };
-    if let Some(first) = first
-        && target == DbFieldType::Enum
-    {
+    if target == DbFieldType::Enum {
+        // `putStringEnum` takes a field of one element (`dbConvert.c:1157`).
+        let first = first.ok_or_else(|| {
+            crate::error::CaError::TypeMismatch(format!("{field}: a DBF_ENUM array takes no text"))
+        })?;
         return super::resolve_put_string_enum(field, record, first)
             .map(|v| Ok(Converted::Stored(v)));
     }

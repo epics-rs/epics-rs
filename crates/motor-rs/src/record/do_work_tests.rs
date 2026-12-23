@@ -5,7 +5,9 @@ use crate::MotorRecord;
 use crate::device_state::{SharedDeviceState, StampedStatus, new_shared_state};
 use crate::flags::*;
 use asyn_rs::interfaces::motor::MotorStatus;
-use epics_base_rs::server::record::{CommonFields, LinkRead, LinkType, ProcessAction, Record};
+use epics_base_rs::server::record::{
+    CommonFields, EventMask, LinkRead, LinkType, ProcessAction, Record,
+};
 use epics_base_rs::types::EpicsValue;
 
 const STOP: i16 = 0;
@@ -274,6 +276,25 @@ fn a_held_button_starts_at_go() {
                 "{button} to {resume}"
             );
         }
+    }
+}
+
+/// C keeps both and jogs by JOGF; here the one written last wins, and the one
+/// it takes back reads 0 to a client too.
+#[test]
+fn a_jog_button_taken_back_is_posted() {
+    for (first, last) in [("JOGR", "JOGF"), ("JOGF", "JOGR")] {
+        let mut axis = Axis::new();
+        axis.rec.test_monitor(EventMask::NONE);
+        axis.set(first, 1);
+        axis.set(last, 1);
+        assert_eq!(axis.pass(), [Jog], "{first}, {last}");
+        let read = |field| axis.rec.get_field(field).unwrap().to_f64();
+        assert_eq!((read(first), read(last)), (Some(0.0), Some(1.0)));
+        let posts = axis.rec.test_monitor(EventMask::NONE);
+        let posted = |field| posts.iter().any(|(name, _)| *name == field);
+        assert!(posted(first), "{first} taken back by {last}: {posts:?}");
+        assert!(!posted(last), "{last} as written: {posts:?}");
     }
 }
 

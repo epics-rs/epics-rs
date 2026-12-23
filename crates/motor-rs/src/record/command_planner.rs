@@ -719,10 +719,13 @@ impl MotorRecord {
         if self.can_accept_command()
             && let Some(forward) = self.latent_jog_request(written)
         {
-            if forward {
-                self.ctrl.jogr = 0;
+            let (other, bit) = if forward {
+                (&mut self.ctrl.jogr, m::JOGR)
             } else {
-                self.ctrl.jogf = 0;
+                (&mut self.ctrl.jogf, m::JOGF)
+            };
+            if std::mem::take(other) != 0 {
+                self.mark(bit);
             }
             self.start_jog(forward, effects);
             return true;

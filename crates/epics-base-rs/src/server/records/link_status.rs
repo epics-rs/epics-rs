@@ -458,7 +458,10 @@ pub(crate) fn classify_parsed_link(
     // channel delivers, through its filters.
     let local = |db: &crate::server::record::DbLink| match handle.db_link_answer(db)? {
         DbLinkAnswer::Local(at) => Some(at.final_field_type),
-        DbLinkAnswer::Shadowed { field, .. } => Some(field.and_then(|f| f.final_field_type)),
+        DbLinkAnswer::SimplePv { pv, chain, .. } => Some(
+            crate::server::database::PvDatabase::simple_pv_out_target(db, &pv, chain.as_deref())
+                .final_field_type,
+        ),
         DbLinkAnswer::Absent { .. } | DbLinkAnswer::External => None,
     };
     let local = match parsed {

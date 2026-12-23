@@ -5178,7 +5178,8 @@ impl PvDatabase {
     }
 
     /// Resolve a link's target field [`DbFieldType`] for a LOCAL `DB_LINK`,
-    /// or `None` for a constant / external / unresolvable link.
+    /// a simple PV's for a link to one, or `None` for a constant / external /
+    /// unresolvable link.
     ///
     /// C `dbNameToAddr` → `pAddr->field_type`, no filter applied: a `DB_LINK`
     /// whose target record is on this IOC reports its addressed field's
@@ -5199,6 +5200,9 @@ impl PvDatabase {
         let crate::server::record::ParsedLink::Db(db) = link else {
             return None;
         };
+        if let Some(pv) = self.simple_pv_target(db) {
+            return Some(pv.db_field_type().dbf_code());
+        }
         // Through the split: a filtered link's raw halves name a record that
         // does not exist (`SRC.VAL[0]` whole, field `VAL`), so `get_record`
         // missed and every filtered DB link reported no type at all.

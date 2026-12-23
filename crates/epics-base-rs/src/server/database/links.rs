@@ -1367,16 +1367,10 @@ impl PvDatabase {
                 .map(|t| db.target().final_field_type_through(t, chain.as_deref()))
                 .and_then(crate::types::DbfCode::served_type)
         };
-        // A simple PV spelling the target shadows it, as in `put_pv` and
-        // `get_pv`.
-        if let Some(pv) = self.shadowing_pv(db) {
-            return DbLinkAnswer::Shadowed {
-                field: self.get_record(&db.target().record).map(|rec| {
-                    crate::server::record::ShadowedField {
-                        final_field_type: final_field_type(&rec),
-                        rec,
-                    }
-                }),
+        // Before the record, as in `put_pv` and `get_pv`.
+        if let Some(pv) = self.simple_pv_target(db) {
+            return DbLinkAnswer::SimplePv {
+                shadowed: self.get_record(&db.target().record),
                 pv,
                 chain,
             };
@@ -1451,10 +1445,9 @@ impl PvDatabase {
         match self.db_link_answer(db) {
             DbLinkAnswer::Local(at) => LinkTarget::Local(at.rec),
             DbLinkAnswer::External => LinkTarget::External,
-            DbLinkAnswer::Shadowed { field, .. } => field
-                .map_or(LinkTarget::LocalNotRecord, |field| {
-                    LinkTarget::Local(field.rec)
-                }),
+            DbLinkAnswer::SimplePv { shadowed, .. } => {
+                shadowed.map_or(LinkTarget::LocalNotRecord, LinkTarget::Local)
+            }
             DbLinkAnswer::Absent { .. } => self.link_target(&db.target().record),
         }
     }
@@ -1484,7 +1477,7 @@ impl PvDatabase {
             // target gone again by then has nothing readable this cycle.
             LinkTarget::Local(_) => match self.db_link_answer(db) {
                 DbLinkAnswer::Local(at) => self.target_value_of(&at, db),
-                DbLinkAnswer::Shadowed { pv, chain, .. } => {
+                DbLinkAnswer::SimplePv { pv, chain, .. } => {
                     TargetValue::NoRecord(Some(simple_pv_read(chain.as_deref(), &pv)))
                 }
                 DbLinkAnswer::Absent { .. } | DbLinkAnswer::External => TargetValue::NoRecord(None),
@@ -1494,7 +1487,7 @@ impl PvDatabase {
             LinkTarget::LocalNotRecord => {
                 let chain = match self.db_link_answer(db) {
                     DbLinkAnswer::Local(at) => at.chain,
-                    DbLinkAnswer::Shadowed { chain, .. } | DbLinkAnswer::Absent { chain } => chain,
+                    DbLinkAnswer::SimplePv { chain, .. } | DbLinkAnswer::Absent { chain } => chain,
                     DbLinkAnswer::External => None,
                 };
                 TargetValue::NoRecord(
@@ -1646,21 +1639,42 @@ impl PvDatabase {
         }
     }
 
-    /// `get_pv`'s own first question, and NOT redundant with the records
-    /// map: `check_name_free` keeps the three namespaces disjoint, so a name
-    /// the map answers cannot also be a simple PV — but a simple PV may be
-    /// registered under a name that SPELLS a record's field (`REC.FLD`), and
-    /// that one shadows the field. The `VAL` spelling, where the two names
-    /// are the same string, cannot. Asked once per name revision, by
-    /// [`Self::resolve_db_link`].
-    fn shadowing_pv(
+    /// The simple PV `db` addresses. It may have the name of a record's field
+    /// (`REC.FLD`) and then shadows it; `check_name_free` keeps it from having
+    /// a record's own. `PV$` names none: a simple PV has no `$` view.
+    pub(crate) fn simple_pv_target(
         &self,
         db: &crate::server::record::DbLink,
     ) -> Option<Arc<crate::server::pv::ProcessVariable>> {
-        if db.target_is_val() {
+        if db.target_is_val() && db.target().string_view {
             return None;
         }
         self.db_link_simple_pv(db)
+    }
+
+    /// What a link to a simple PV reports of it, as C's CA link reports of
+    /// the PV's channel: the type and count it has now, through the link's
+    /// filters where a record's are.
+    pub(crate) fn simple_pv_out_target(
+        db: &crate::server::record::DbLink,
+        pv: &crate::server::pv::ProcessVariable,
+        chain: Option<&super::filters::FilterChain>,
+    ) -> OutTarget {
+        let field_type = pv.db_field_type().dbf_code();
+        let no_elements = pv.no_elements().max(1);
+        let n = no_elements as usize;
+        let final_elements = chain.map_or(n, |chain| chain.final_element_count(n));
+        OutTarget {
+            field_type: Some(field_type),
+            final_field_type: db
+                .target()
+                .final_field_type_through(field_type, chain)
+                .served_type(),
+            no_elements: i64::from(no_elements),
+            final_elements: (final_elements as i64).max(1),
+            link_type: crate::server::record::LinkType::Db,
+            put_admitted: true,
+        }
     }
 
     /// The simple PV with the name `db` spells.
@@ -2650,7 +2664,7 @@ impl PvDatabase {
                 crate::server::record::DbLinkAnswer::Local(at) => {
                     return self.read_db_at(None, None, db, &at, render);
                 }
-                crate::server::record::DbLinkAnswer::Shadowed { pv, chain, .. } => {
+                crate::server::record::DbLinkAnswer::SimplePv { pv, chain, .. } => {
                     return (Some(simple_pv_read(chain.as_deref(), &pv)), None, None);
                 }
                 crate::server::record::DbLinkAnswer::External => {
@@ -2786,7 +2800,7 @@ impl PvDatabase {
         match link {
             ParsedLink::Calc(_) | ParsedLink::State(_) => true,
             ParsedLink::Db(db) => match self.db_link_answer(db) {
-                DbLinkAnswer::Local(_) | DbLinkAnswer::Shadowed { .. } => true,
+                DbLinkAnswer::Local(_) | DbLinkAnswer::SimplePv { .. } => true,
                 // Read by name ([`Self::read_db_target_by_name`]): typed
                 // whenever that name serves a channel.
                 DbLinkAnswer::Absent { .. } => {
@@ -2794,7 +2808,7 @@ impl PvDatabase {
                     match self.link_target(target.record.as_bytes()) {
                         LinkTarget::Local(_) => matches!(
                             self.db_link_answer(db),
-                            DbLinkAnswer::Local(_) | DbLinkAnswer::Shadowed { .. }
+                            DbLinkAnswer::Local(_) | DbLinkAnswer::SimplePv { .. }
                         ),
                         LinkTarget::LocalNotRecord => self.db_link_simple_pv(db).is_some(),
                         LinkTarget::External => false,
@@ -4371,7 +4385,7 @@ impl PvDatabase {
                     owned = at;
                     (Some(&owned), None)
                 }
-                DbLinkAnswer::Shadowed { pv, .. } => (None, Some(pv)),
+                DbLinkAnswer::SimplePv { pv, .. } => (None, Some(pv)),
                 DbLinkAnswer::Absent { .. } => (None, None),
                 DbLinkAnswer::External => {
                     return self.write_db_external(frame, db, src, src_out);
@@ -5005,10 +5019,9 @@ impl PvDatabase {
                     ),
                     // Non-local ⇒ CA link in C (`dbInitLink` locality).
                     DbLinkAnswer::External => return external(db.external(), LinkType::Ca),
-                    DbLinkAnswer::Shadowed { field, .. } => match field {
-                        Some(field) => (Some(field.rec), 1, field.final_field_type),
-                        None => return UNADDRESSED,
-                    },
+                    DbLinkAnswer::SimplePv { pv, chain, .. } => {
+                        return Self::simple_pv_out_target(db, &pv, chain.as_deref());
+                    }
                     DbLinkAnswer::Absent { .. } => (None, 1, None),
                 };
                 let target = match target {
@@ -5095,9 +5108,11 @@ impl PvDatabase {
                 DbLinkAnswer::Local(at) => Some(i64::from(at.final_no_elements)),
                 // Non-local ⇒ CA link in C (`dbInitLink` locality).
                 DbLinkAnswer::External => self.external_link_shape(db.external())?.element_count,
-                // No record field: a simple PV, or a name C's CA link never
-                // connects to.
-                DbLinkAnswer::Shadowed { .. } | DbLinkAnswer::Absent { .. } => None,
+                DbLinkAnswer::SimplePv { pv, chain, .. } => {
+                    Some(Self::simple_pv_out_target(db, &pv, chain.as_deref()).final_elements)
+                }
+                // A name C's CA link never connects to.
+                DbLinkAnswer::Absent { .. } => None,
             },
             // `dbCaGetNelements` (`dbCa.c:633-641`) reads `pca->nelements`;
             // pvxs `pvaGetElements` (`pvalink_lset.cpp:243-258`).

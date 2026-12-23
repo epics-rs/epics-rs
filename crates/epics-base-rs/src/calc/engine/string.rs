@@ -1235,10 +1235,30 @@ struct Spec {
     end: usize,
 }
 
-/// Parse the spec that starts at `fmt[i] == b'%'`. `None` when what follows is
-/// not a conversion C would render (`%z`, a trailing `%`), which `snprintf` then
-/// emits literally.
-fn parse_spec(fmt: &[u8], i: usize) -> Option<Spec> {
+/// What a `%` starts in a format.
+enum Directive {
+    Convert(Spec),
+    /// Not a conversion C would render (`%z`, a trailing `%`): `snprintf` emits
+    /// it as it stands.
+    Literal,
+    /// A width or precision over C's `int`: `snprintf` ends its output here
+    /// (`EOVERFLOW`).
+    Overflow,
+}
+
+/// The decimal number at `f[*j]`, 0 when there is none, with `*j` moved past
+/// it. `None` when C's `int` cannot hold it.
+fn take_int(f: &[u8], j: &mut usize) -> Option<usize> {
+    let mut n = Some(0i32);
+    while let Some(c) = f.get(*j).filter(|c| c.is_ascii_digit()) {
+        n = n.and_then(|n| n.checked_mul(10)?.checked_add(i32::from(c - b'0')));
+        *j += 1;
+    }
+    n.map(|n| n as usize)
+}
+
+/// Parse the spec that starts at `fmt[i] == b'%'`.
+fn parse_spec(fmt: &[u8], i: usize) -> Directive {
     let mut j = i + 1;
     let (mut minus, mut plus, mut space, mut zero, mut alt) = (false, false, false, false, false);
     while let Some(&c) = fmt.get(j) {
@@ -1252,26 +1272,16 @@ fn parse_spec(fmt: &[u8], i: usize) -> Option<Spec> {
         }
         j += 1;
     }
-    let mut width = 0usize;
-    while let Some(&c) = fmt.get(j) {
-        if !c.is_ascii_digit() {
-            break;
-        }
-        width = width * 10 + (c - b'0') as usize;
-        j += 1;
-    }
+    let Some(width) = take_int(fmt, &mut j) else {
+        return Directive::Overflow;
+    };
     let mut precision = None;
     if fmt.get(j) == Some(&b'.') {
         j += 1;
-        let mut p = 0usize;
-        while let Some(&c) = fmt.get(j) {
-            if !c.is_ascii_digit() {
-                break;
-            }
-            p = p * 10 + (c - b'0') as usize;
-            j += 1;
+        precision = take_int(fmt, &mut j);
+        if precision.is_none() {
+            return Directive::Overflow;
         }
-        precision = Some(p);
     }
     // Length modifiers: C passes a `long` or a `double` whatever the format says,
     // so these change nothing here.
@@ -1281,11 +1291,10 @@ fn parse_spec(fmt: &[u8], i: usize) -> Option<Spec> {
     ) {
         j += 1;
     }
-    let conv = *fmt.get(j)?;
-    if !b"cdiouxXeEfgGs".contains(&conv) {
-        return None;
-    }
-    Some(Spec {
+    let Some(&conv) = fmt.get(j).filter(|conv| b"cdiouxXeEfgGs".contains(conv)) else {
+        return Directive::Literal;
+    };
+    Directive::Convert(Spec {
         minus,
         plus,
         space,
@@ -1321,56 +1330,67 @@ fn c_snprintf(fmt: &[u8], val: &StackValue) -> Vec<u8> {
             continue;
         }
         match parse_spec(fmt, i) {
-            Some(spec) if !consumed => {
+            Directive::Convert(spec) if !consumed => {
                 consumed = true;
                 out.extend_from_slice(&render_spec(&spec, val));
                 i = spec.end;
             }
-            Some(spec) => {
+            Directive::Convert(spec) => {
                 out.extend_from_slice(&fmt[i..spec.end]);
                 i = spec.end;
             }
-            None => {
+            Directive::Literal => {
                 out.push(fmt[i]);
                 i += 1;
             }
+            Directive::Overflow => break,
         }
     }
     out
 }
 
+/// The digits after the point that write any `f64` exactly: a longer precision
+/// adds zeros.
+const EXACT_DIGITS: usize = 1074;
+
+/// The text of one directive, right for as far as an sCalc string reaches: a
+/// run of zeros or blanks stops at [`SCALC_STRING_SIZE`].
 fn render_spec(spec: &Spec, val: &StackValue) -> Vec<u8> {
-    let body = match spec.conv {
-        b's' => {
-            let text = val.clone().into_string_value();
-            let mut b = text.as_bytes().to_vec();
-            // `%.Ns` prints at most N bytes.
-            if let Some(p) = spec.precision {
-                b.truncate(p);
-            }
-            return pad(b, spec.width, spec.minus, false);
+    if spec.conv == b's' {
+        let text = val.clone().into_string_value();
+        let mut b = text.as_bytes().to_vec();
+        // `%.Ns` prints at most N bytes.
+        if let Some(p) = spec.precision {
+            b.truncate(p);
         }
+        return pad(b, 0, spec, false);
+    }
+    let d = val.to_double();
+    let (mut body, cut) = match spec.conv {
         // C `long l = myNINT(ps1->d)` and then a `%d`/`%x`/... conversion, which
         // reads an INT out of the vararg. `myNINT` has ALREADY cast to `int`, so
         // `l` is that 32-bit value sign-extended — never a 64-bit conversion of
         // the double. (`PRINTF("%d",3e9)` is C's `-2147483648`, the indefinite
         // value `cvttsd2si` yields, not `3e9`'s low 32 bits.)
         b'c' | b'd' | b'i' | b'o' | b'u' | b'x' | b'X' => {
-            let l = i64::from(my_nint(val.to_double()));
-            return pad(render_int(spec, l), spec.width, spec.minus, spec.zero);
+            let (body, cut) = render_int(spec, i64::from(my_nint(d)));
+            return pad(body, cut, spec, spec.zero);
         }
-        b'e' | b'E' | b'f' | b'g' | b'G' => cvt::format_float_conv(
-            spec.conv,
-            val.to_double(),
-            spec.precision.unwrap_or(6),
-            spec.alt,
-        ),
+        b'e' | b'E' | b'f' | b'g' | b'G' => {
+            let precision = spec.precision.unwrap_or(6);
+            let digits = precision.min(EXACT_DIGITS);
+            let zeros_kept = spec.alt || !matches!(spec.conv, b'g' | b'G');
+            let cut = if d.is_finite() && zeros_kept {
+                precision - digits
+            } else {
+                0
+            };
+            (cvt::format_float_conv(spec.conv, d, digits, spec.alt), cut)
+        }
         _ => unreachable!("parse_spec only returns C's conversion characters"),
     };
     // Float: the sign flags, then the padding. C does not zero-pad a non-finite
     // value.
-    let d = val.to_double();
-    let mut body = body;
     if d.is_sign_positive() && !body.starts_with('+') {
         if spec.plus {
             body.insert(0, '+');
@@ -1378,17 +1398,13 @@ fn render_spec(spec: &Spec, val: &StackValue) -> Vec<u8> {
             body.insert(0, ' ');
         }
     }
-    pad(
-        body.into_bytes(),
-        spec.width,
-        spec.minus,
-        spec.zero && d.is_finite(),
-    )
+    pad(body.into_bytes(), cut, spec, spec.zero && d.is_finite())
 }
 
-fn render_int(spec: &Spec, l: i64) -> Vec<u8> {
+/// The text, and the count of zeros left out of it.
+fn render_int(spec: &Spec, l: i64) -> (Vec<u8>, usize) {
     if spec.conv == b'c' {
-        return vec![l as u8];
+        return (vec![l as u8], 0);
     }
     let (mut prefix, digits) = match spec.conv {
         b'd' | b'i' => {
@@ -1432,22 +1448,25 @@ fn render_int(spec: &Spec, l: i64) -> Vec<u8> {
         _ => unreachable!("render_int only sees C's integer conversions"),
     };
     // `%.Nd` is a MINIMUM digit count, zero-filled, and it turns the `0` flag off.
-    let digits = match spec.precision {
-        Some(p) if digits.len() < p => format!("{}{digits}", "0".repeat(p - digits.len())),
-        _ => digits,
-    };
+    let zeros = spec.precision.unwrap_or(0).saturating_sub(digits.len());
+    let shown = zeros.min(SCALC_STRING_SIZE);
+    prefix.extend(std::iter::repeat_n('0', shown));
     prefix.push_str(&digits);
-    prefix.into_bytes()
+    (prefix.into_bytes(), zeros - shown)
 }
 
-/// The width field. `zero` pads with `0` after any sign or `0x` prefix, and is
-/// ignored when the value is left-justified (C: "the 0 flag is ignored with -").
-fn pad(body: Vec<u8>, width: usize, minus: bool, zero: bool) -> Vec<u8> {
-    if body.len() >= width {
+/// The width field, for a body with `cut` more bytes than it shows. `zero` pads
+/// with `0` after any sign or `0x` prefix, and is ignored when the value is
+/// left-justified (C: "the 0 flag is ignored with -").
+fn pad(body: Vec<u8>, cut: usize, spec: &Spec, zero: bool) -> Vec<u8> {
+    let fill = spec
+        .width
+        .saturating_sub(body.len() + cut)
+        .min(SCALC_STRING_SIZE);
+    if fill == 0 {
         return body;
     }
-    let fill = width - body.len();
-    if minus {
+    if spec.minus {
         let mut out = body;
         out.extend(std::iter::repeat_n(b' ', fill));
         return out;
@@ -1561,7 +1580,9 @@ fn bin_read(subject: &[u8], f: &[u8]) -> Result<f64, CalcError> {
     let raw = raw_from_escaped(subject);
     let skip = match find_byte(f, b'*') {
         // `s2 && s2 < s`: a suppressed conversion ahead of the live one.
-        Some(star) if star < conv => suppressed_skip_bytes(&f[star + 1..]),
+        Some(star) if star < conv => {
+            suppressed_skip_bytes(&f[star + 1..]).ok_or(CalcError::InvalidFormat)?
+        }
         _ => 0,
     };
 
@@ -1584,16 +1605,15 @@ fn bin_read(subject: &[u8], f: &[u8]) -> Result<f64, CalcError> {
 /// How many bytes a suppressed conversion (`%*2hd`, `%*2c`, `%*2`) covers.
 /// `tail` starts just after the `*`. C reads an optional repeat count and then
 /// scales it by the width the following conversion names (sCalcPerform.c:1717).
-fn suppressed_skip_bytes(tail: &[u8]) -> usize {
-    let digits = tail.iter().take_while(|b| b.is_ascii_digit()).count();
-    let count: usize = std::str::from_utf8(&tail[..digits])
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1);
+/// `None` for a count over C's `int`; one past the string's size skips all of it.
+fn suppressed_skip_bytes(tail: &[u8]) -> Option<usize> {
+    let mut digits = 0;
+    let count = take_int(tail, &mut digits)?.min(SCALC_STRING_SIZE);
+    let count = if digits == 0 { 1 } else { count };
     let rest = &tail[digits..];
     // C switches on the character right after the digits, so `%*2` with no
     // conversion at all skips `count` bare bytes.
-    match rest.first() {
+    Some(match rest.first() {
         Some(b'h') => count * 2,
         Some(b'l') => {
             if rest.iter().any(|b| b"diouxX".contains(b)) {
@@ -1605,7 +1625,7 @@ fn suppressed_skip_bytes(tail: &[u8]) -> usize {
         Some(b'd' | b'i' | b'o' | b'u' | b'x' | b'X') => count * 4,
         Some(b'e' | b'E' | b'f' | b'g' | b'G') => count * 4,
         _ => count,
-    }
+    })
 }
 
 fn find_byte(h: &[u8], n: u8) -> Option<usize> {
@@ -2104,6 +2124,107 @@ fn pop2_f64(stack: &mut Stack) -> Result<(f64, f64), CalcError> {
 mod parity_tests {
     //! C-parity regression tests for the string evaluator.
     use crate::calc::{StackValue, StringInputs, scalc};
+
+    fn printf(fmt: &str, value: f64) -> Vec<u8> {
+        let mut inp = StringInputs::new();
+        inp.str_vars[0] = fmt.into();
+        inp.num_vars[0] = value;
+        match scalc("PRINTF(AA,A)", &mut inp).unwrap() {
+            StackValue::Str(s) => s.as_bytes().to_vec(),
+            StackValue::Double(v) => panic!("expected a string, got {v}"),
+        }
+    }
+
+    /// What C keeps of `snprintf(tmpstr, TMPSTR_SIZE, fmt, value)`: 38 bytes, up
+    /// to a NUL.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn c_printf(fmt: &str, value: f64) -> Vec<u8> {
+        let mut buf = [0u8; 1000];
+        let c_fmt = std::ffi::CString::new(fmt).unwrap();
+        let out = buf.as_mut_ptr().cast();
+        unsafe {
+            if fmt.contains(['e', 'f', 'g']) {
+                libc::snprintf(out, buf.len(), c_fmt.as_ptr(), value);
+            } else {
+                libc::snprintf(out, buf.len(), c_fmt.as_ptr(), value as libc::c_long);
+            }
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap();
+        buf[..end.min(38)].to_vec()
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_width_and_a_precision_of_any_size_print_as_c_does() {
+        let sizes = [
+            "",
+            "0",
+            "5",
+            "36",
+            "37",
+            "38",
+            "39",
+            "41",
+            "1073",
+            "1075",
+            "1200",
+            "70000",
+            "2147483648",
+        ];
+        let ints = ("dxouc", &["", "-", "+"][..], &[7.0, -1.0, 123456.0][..]);
+        let floats = (
+            "efg",
+            &["", "-", "0", "#", "+"][..],
+            &[0.0, -1.5, 0.1, 9.9999999, 1e300, 5e-324][..],
+        );
+        for (convs, flags, values) in [ints, floats] {
+            for conv in convs.chars() {
+                for flag in flags {
+                    for width in sizes {
+                        for precision in sizes {
+                            let dot = if precision.is_empty() { "" } else { "." };
+                            let fmt = format!("a%{flag}{width}{dot}{precision}{conv}z");
+                            for &value in values {
+                                assert_eq!(
+                                    String::from_utf8_lossy(&printf(&fmt, value)),
+                                    String::from_utf8_lossy(&c_printf(&fmt, value)),
+                                    "{fmt} of {value}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The largest an `int` holds pads; one more ends the text at the `%`.
+    #[test]
+    fn a_width_over_an_int_ends_the_text() {
+        assert_eq!(
+            printf("ab%2147483647dz", 7.0),
+            format!("ab{:36}", "").into_bytes()
+        );
+        assert_eq!(printf("ab%2147483648dz", 7.0), b"ab");
+        assert_eq!(printf("ab%.2147483648fz", 7.0), b"ab");
+        assert_eq!(printf("ab%dc%99999999999dz", 7.0), b"ab7c");
+    }
+
+    #[test]
+    fn a_skip_count_of_any_size_is_read() {
+        let read = |fmt: &str| {
+            let mut inp = StringInputs::new();
+            inp.str_vars[0] = "abcdefgh".into();
+            inp.str_vars[1] = fmt.into();
+            scalc("READ(AA,BB)", &mut inp)
+        };
+        assert_eq!(read("%*2c%c"), Ok(StackValue::Double(f64::from(b'c'))));
+        assert_eq!(read("%*0c%c"), Ok(StackValue::Double(f64::from(b'a'))));
+        for count in ["8", "2147483647", "2147483648", "18446744073709551615"] {
+            assert!(read(&format!("%*{count}c%c")).is_err(), "{count}");
+            assert!(read(&format!("%*{count}ld%d")).is_err(), "{count}");
+        }
+    }
 
     fn run_num(expr: &str) -> f64 {
         let mut inp = StringInputs::new();

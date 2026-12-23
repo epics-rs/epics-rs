@@ -24,6 +24,7 @@ use crate::error::{ADError, ADResult};
 use crate::finalize::Finalize;
 use crate::ndarray::NDArray;
 use crate::ndarray_pool::NDArrayPool;
+use asyn_rs::request::{AsOf, ParamWrites};
 
 /// File write modes matching C++ NDFileMode_t.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -559,6 +560,23 @@ pub enum FlushStep<'a> {
     /// The buffer holds frames and the files are about to be opened
     /// (NDPluginFile.cpp:278-279).
     Start,
+    /// A file was named, or could not be, and its open comes next: what C has
+    /// set by then and posts with the next frame, or as the flush ends.
+    Opening {
+        /// FileNumber and FilePathExists as `createFileName` left them
+        /// (asynNDArrayDriver.cpp:203-219), and the FullFileName it made
+        /// (NDPluginFile.cpp:51).
+        file_number: i32,
+        file_path_exists: Option<bool>,
+        full_file_name: Option<&'a [u8]>,
+        /// FileName and AutoIncrement, if a frame's FilePluginFileName or
+        /// FilePluginFileNumber named the file (NDPluginFile.cpp:38-39,
+        /// :597-616).
+        file_name: Option<&'a [u8]>,
+        auto_increment: Option<bool>,
+        /// The port lock's section that set them.
+        as_of: &'a AsOf,
+    },
     /// One buffered frame is done, failed or not, with `num_captured` left,
     /// `elapsed` after it started; a multi-array file that never opened has
     /// none (:288-321).
@@ -569,17 +587,9 @@ pub enum FlushStep<'a> {
         /// The frame, when its write ran: C hands it to endProcessCallbacks
         /// (NDPluginFile.cpp:296-301).
         handed_on: Option<&'a Arc<NDArray>>,
-        /// FileNumber and FilePathExists once the frame's file was named
-        /// (asynNDArrayDriver.cpp:203-219), and FullFileName with the first
-        /// post after it was (NDPluginFile.cpp:51, :280, :321).
-        file_number: i32,
-        full_file_name: Option<&'a [u8]>,
-        file_path_exists: Option<bool>,
-        /// FileName and AutoIncrement once the frame's FilePluginFileName or
-        /// FilePluginFileNumber named its file (NDPluginFile.cpp:38-39,
-        /// :597-616).
-        file_name: Option<&'a [u8]>,
-        auto_increment: Option<bool>,
+        /// When the frame was done: C sets the rest after its write
+        /// (NDPluginFile.cpp:292-321).
+        as_of: &'a AsOf,
     },
 }
 
@@ -589,9 +599,9 @@ pub enum FrameStatus<'a> {
     /// A multi-array frame that wrote, or came after the failed one: C sets
     /// neither (NDPluginFile.cpp:294-313).
     Untouched,
-    /// A single-image frame whose open, write and close succeeded, each
-    /// setting OK (:41-42, :144-145).
-    Ok,
+    /// A single-image frame whose file was written and closed, and when C set
+    /// that OK: as the close began (:93-94).
+    Ok(&'a AsOf),
     /// The frame's failure, which C prints and sets as it happens.
     Failed(&'a ADError),
 }
@@ -626,6 +636,8 @@ pub struct NDPluginFileBase {
     /// start makes a new one, and a step that ran with the port lock let go
     /// changes them only if it is unchanged.
     capture_id: u64,
+    /// The params the port's writes have set, by the port lock's sections.
+    writes: Arc<ParamWrites>,
     /// The writer as whoever built the base stated it, rather than asked
     /// through `FileIo::io`, which lets the port lock go; `None` until
     /// stated.
@@ -722,6 +734,7 @@ impl NDPluginFileBase {
             num_capture: 1,
             num_captured: 0,
             capture_id: 0,
+            writes: Arc::default(),
             writer: None,
             is_open: false,
             mode: NDFileMode::Single,
@@ -826,6 +839,20 @@ impl NDPluginFileBase {
         let post = self.unposted_attr();
         self.attr_unposted = AttrSet::default();
         post
+    }
+
+    /// The [`FlushStep::Opening`] of a flush that has just named a file, in
+    /// the same section: a name or attribute set later is another open's.
+    fn post_opening(&mut self, posted: &mut dyn FnMut(FlushStep<'_>)) {
+        let attr = self.post_attr();
+        posted(FlushStep::Opening {
+            file_number: self.file_number,
+            file_path_exists: self.file_path_exists,
+            as_of: &self.as_of(),
+            full_file_name: self.post_name(),
+            file_name: attr.file_name.as_deref(),
+            auto_increment: attr.auto_increment,
+        });
     }
 
     /// Store a FilePath write. The port's `writeOctet` has just checked it
@@ -1266,25 +1293,20 @@ impl NDPluginFileBase {
         let frames = std::mem::take(&mut base.capture_buffer);
         let mut left = base.num_captured;
         base.num_captured = 0;
-        let mut count_down = |elapsed,
+        let writes = Arc::clone(&base.writes);
+        let mut count_down = |posted: &mut dyn FnMut(FlushStep<'_>),
+                              elapsed,
                               status: FrameStatus<'_>,
-                              handed_on: Option<&Arc<NDArray>>,
-                              (file_number, name, exists): (i32, Option<&[u8]>, Option<bool>),
-                              attr: AttrPost| {
+                              handed_on: Option<&Arc<NDArray>>| {
             left = left.saturating_sub(1);
             posted(FlushStep::Frame {
                 num_captured: left,
                 elapsed,
                 status,
                 handed_on,
-                file_number,
-                full_file_name: name,
-                file_path_exists: exists,
-                file_name: attr.file_name.as_deref(),
-                auto_increment: attr.auto_increment,
+                as_of: &writes.as_of(),
             });
         };
-        let named = |base: &mut Self| (base.file_number, base.file_path_exists);
         if !lock.base().one_frame_per_file() {
             // Multi-array format: open once, write all, close once.
             if let Some(first) = frames.first() {
@@ -1298,16 +1320,12 @@ impl NDPluginFileBase {
                 // (:566-567). None of that is copied.
                 lock.base().name_from_attributes(first);
             }
-            let (write_path, final_path) = match lock.base().write_path(out) {
+            let paths = lock.base().write_path(out);
+            lock.base().post_opening(posted);
+            let (write_path, final_path) = match paths {
                 Ok(paths) => paths,
                 Err(e) => return (Err(e), false),
             };
-            let (number, exists) = named(lock.base());
-            // Left unposted until a frame's post carries it: the writer's
-            // attributes read it first, and a failed open posts it at the
-            // callback's end.
-            let mut name = lock.base().unposted_name().map(<[u8]>::to_vec);
-            let mut attr = Some(lock.base().unposted_attr());
             let mut frame_failed = false;
             let written = lock.io(|w| {
                 write_one_file(
@@ -1321,21 +1339,14 @@ impl NDPluginFileBase {
                         // The write's failure is the one returned.
                         frame_failed |= failed.is_some();
                         count_down(
+                            posted,
                             elapsed,
                             failed.map_or(FrameStatus::Untouched, FrameStatus::Failed),
                             frame,
-                            (number, name.take().as_deref(), exists),
-                            attr.take().unwrap_or_default(),
                         )
                     },
                 )
             });
-            if name.is_none() {
-                lock.base().post_name();
-            }
-            if attr.is_none() {
-                lock.base().post_attr();
-            }
             let ok = written.is_ok();
             return (
                 written.map_err(|e| if frame_failed { e.without_lines() } else { e }),
@@ -1348,8 +1359,8 @@ impl NDPluginFileBase {
             let start = Instant::now();
             lock.base().name_from_attributes(arr);
             let paths = lock.base().write_path(arr);
-            let (number, exists) = named(lock.base());
-            let mut ran = false;
+            lock.base().post_opening(posted);
+            let (mut ran, mut closes) = (false, None);
             let written = paths.and_then(|(write_path, final_path)| {
                 lock.io(|w| {
                     write_one_file(
@@ -1359,22 +1370,19 @@ impl NDPluginFileBase {
                         &write_path,
                         final_path.as_deref(),
                         std::slice::from_ref(arr),
-                        &mut |_, frame, _| ran = frame.is_some(),
+                        &mut |_, frame, _| {
+                            ran = frame.is_some();
+                            closes = Some(writes.as_of());
+                        },
                     )
                 })
             });
             // Counted whether or not its file opened (:292-318).
-            let status = written
-                .as_ref()
-                .map_or_else(FrameStatus::Failed, |()| FrameStatus::Ok);
-            let attr = lock.base().post_attr();
-            count_down(
-                start.elapsed(),
-                status,
-                ran.then_some(arr),
-                (number, lock.base().post_name(), exists),
-                attr,
-            );
+            let status = match &written {
+                Err(e) => FrameStatus::Failed(e),
+                Ok(()) => FrameStatus::Ok(closes.get_or_insert_with(|| writes.as_of())),
+            };
+            count_down(posted, start.elapsed(), status, ran.then_some(arr));
             last = written;
         }
         let ok = last.is_ok();
@@ -1610,6 +1618,11 @@ impl NDPluginFileBase {
     /// The capture the last [`Self::begin_capture`] started.
     pub(crate) fn capture_id(&self) -> u64 {
         self.capture_id
+    }
+
+    /// The date of the port lock's section running now.
+    pub(crate) fn as_of(&self) -> AsOf {
+        self.writes.as_of()
     }
 
     /// C `isFrameValid` (NDPluginFile.cpp:665-705): the frame's bytes per

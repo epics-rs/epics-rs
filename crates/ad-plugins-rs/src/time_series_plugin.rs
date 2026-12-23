@@ -168,7 +168,7 @@ fn coalesce_updates(updates: Vec<ParamUpdate>) -> Vec<ParamUpdate> {
             | ParamUpdate::Float64 { reason, addr, .. }
             | ParamUpdate::Octet { reason, addr, .. }
             | ParamUpdate::Float64Array { reason, addr, .. } => Some((*reason, *addr)),
-            ParamUpdate::Callbacks { .. } => None,
+            ParamUpdate::Callbacks { .. } | ParamUpdate::AsOf(_) => None,
         }
     }
     let mut seen = std::collections::HashSet::new();

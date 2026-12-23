@@ -35,7 +35,7 @@
 use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use epics_libcom_rs::cfmt::CFloat;
@@ -237,6 +237,9 @@ pub struct StreamCoreLock<H: StreamCoreHooks> {
     me: Weak<Self>,
     core: ReentrantMutex<StreamCore<H>>,
     gate: Option<EntryGate<H>>,
+    driver_gate: Option<Arc<dyn DriverGate>>,
+    /// The core's, for a driver's thread, which does not wait for the core.
+    in_terminator_defined: Arc<AtomicBool>,
     owner: Arc<RunOwner>,
 }
 
@@ -375,12 +378,24 @@ enum Matching<P> {
 pub type EntryGate<H> =
     Box<dyn Fn(&StreamCoreLock<H>, RunId, Entry<'_>) -> Dispatch + Send + Sync + 'static>;
 
+/// How a bus driver's callback reaches the core. Its thread may hold the
+/// port, which the holder of the record or the core may be waiting for, so
+/// neither call waits for either.
+pub(crate) trait DriverGate: Send + Sync {
+    /// `interruptAccept`
+    fn interrupt_accept(&self) -> bool;
+    /// `callback`, for the record's next hold to run by
+    /// [`StreamCoreLock::dispatch_driver`]; given back with no record to
+    /// hold.
+    fn deliver(&self, callback: bus::DriverCallback) -> Option<bus::DriverCallback>;
+}
+
 impl<H: StreamCoreHooks> StreamCoreLock<H> {
     /// `StreamCore()` for the stream `name` (C's `streamname`, which the
     /// record layer sets to the record name). `hooks` is given the handle
     /// the record layer's timer and `exec` callbacks answer to.
     pub fn new(name: &str, hooks: impl FnOnce(&Weak<Self>) -> H) -> Arc<Self> {
-        Self::build(name, hooks, None)
+        Self::build(name, hooks, None, None)
     }
 
     /// [`Self::new`] with every [`Entry`] from another thread passed
@@ -390,20 +405,28 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
         hooks: impl FnOnce(&Weak<Self>) -> H,
         gate: EntryGate<H>,
     ) -> Arc<Self> {
-        Self::build(name, hooks, Some(gate))
+        Self::build(name, hooks, Some(gate), None)
     }
 
-    fn build(
+    /// `gate` for the entries of other threads, `driver_gate` for the bus
+    /// driver's callbacks among them.
+    pub(crate) fn build(
         name: &str,
         hooks: impl FnOnce(&Weak<Self>) -> H,
         gate: Option<EntryGate<H>>,
+        driver_gate: Option<Arc<dyn DriverGate>>,
     ) -> Arc<Self> {
         let owner = Arc::new(RunOwner::default());
-        Arc::new_cyclic(|me| Self {
-            me: me.clone(),
-            core: ReentrantMutex::new(StreamCore::new(name, hooks(me), owner.clone())),
-            gate,
-            owner,
+        Arc::new_cyclic(|me| {
+            let core = StreamCore::new(name, hooks(me), owner.clone());
+            Self {
+                me: me.clone(),
+                in_terminator_defined: core.in_terminator_defined.clone(),
+                core: ReentrantMutex::new(core),
+                gate,
+                driver_gate,
+                owner,
+            }
         })
     }
 
@@ -463,6 +486,37 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
             Entry::BusTimer(expire) => expire.run(),
         }
         Dispatch::Done(0)
+    }
+
+    /// What takes the place of lost input: a read that failed where it is
+    /// missing, so that nothing is matched across the gap.
+    pub(crate) fn overrun(&self) -> bus::DriverCallback {
+        let me = self.me.clone();
+        bus::DriverCallback::input(move || {
+            if let Some(me) = me.upgrade() {
+                stream_error(&cmsg!(
+                    bus::Client::name(&*me),
+                    b": Input lost, too much came while the record was locked\n"
+                ));
+                bus::Client::read_callback(
+                    &*me,
+                    StreamIoStatus::StreamIoFault,
+                    ReadInput::Bytes(&[]),
+                );
+            }
+            false
+        })
+    }
+
+    /// One step of a bus driver's callback on the core, put off by a
+    /// suspended one as [`Self::dispatch`] does an entry: `Done(1)` with
+    /// another left.
+    pub(crate) fn dispatch_driver(&self, driver: &mut bus::DriverCallback) -> Dispatch {
+        let core = self.lock();
+        if core.suspended() {
+            return Dispatch::Wait(self.owner.suspension());
+        }
+        Dispatch::Done(driver.run().into())
     }
 
     /// `MutexLock lock(this)`
@@ -527,6 +581,22 @@ impl<H: StreamCoreHooks> bus::Client for StreamCoreLock<H> {
         self.enter(Entry::BusTimer(expire));
     }
 
+    fn driver_callback(&self, callback: bus::DriverCallback) {
+        // A driver answering inside a request has the core already, C's
+        // recursive mutex.
+        let here = match &self.driver_gate {
+            Some(gate) if !self.in_entry() => gate.deliver(callback),
+            _ => Some(callback),
+        };
+        if let Some(mut callback) = here {
+            while callback.run() {}
+        }
+    }
+
+    fn in_entry(&self) -> bool {
+        self.driver_gate.is_none() || self.core.is_owned_by_current_thread()
+    }
+
     fn hold(&self, f: &mut dyn FnMut()) {
         let _core = self.lock();
         f()
@@ -566,8 +636,15 @@ impl<H: StreamCoreHooks> bus::Client for StreamCoreLock<H> {
     }
 
     fn interrupt_accept(&self) -> bool {
+        if let Some(gate) = &self.driver_gate {
+            return gate.interrupt_accept();
+        }
         let core = self.lock();
         core.hooks.interrupt_accept(&core)
+    }
+
+    fn in_terminator_defined(&self) -> bool {
+        self.in_terminator_defined.load(Ordering::Relaxed)
     }
 
     fn get_in_terminator(&self) -> Option<Vec<u8>> {
@@ -669,7 +746,7 @@ pub struct StreamCore<H: StreamCoreHooks> {
     pub read_timeout: Cell<u64>,
     pub poll_period: Cell<u64>,
     pub max_input: Cell<u64>,
-    in_terminator_defined: Cell<bool>,
+    in_terminator_defined: Arc<AtomicBool>,
     out_terminator_defined: Cell<bool>,
     pub in_terminator: RefCell<StreamBuffer>,
     pub out_terminator: RefCell<StreamBuffer>,
@@ -738,7 +815,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             read_timeout: Cell::new(0),
             poll_period: Cell::new(0),
             max_input: Cell::new(0),
-            in_terminator_defined: Cell::new(false),
+            in_terminator_defined: Arc::default(),
             out_terminator_defined: Cell::new(false),
             in_terminator: RefCell::new(StreamBuffer::new()),
             out_terminator: RefCell::new(StreamBuffer::new()),
@@ -1154,7 +1231,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             read_timeout: self.read_timeout.get(),
             poll_period: self.poll_period.get(),
             max_input: self.max_input.get(),
-            in_terminator_defined: self.in_terminator_defined.get(),
+            in_terminator_defined: self.in_terminator_defined.load(Ordering::Relaxed),
             out_terminator_defined: self.out_terminator_defined.get(),
             in_terminator: self.in_terminator.borrow().clone(),
             out_terminator: self.out_terminator.borrow().clone(),
@@ -1186,7 +1263,8 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         self.read_timeout.set(parsed.read_timeout);
         self.poll_period.set(parsed.poll_period);
         self.max_input.set(parsed.max_input);
-        self.in_terminator_defined.set(parsed.in_terminator_defined);
+        self.in_terminator_defined
+            .store(parsed.in_terminator_defined, Ordering::Relaxed);
         self.out_terminator_defined
             .set(parsed.out_terminator_defined);
         *self.in_terminator.borrow_mut() = parsed.in_terminator;
@@ -3257,7 +3335,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// `getInTerminator`: `None` when no terminator is defined.
     pub fn get_in_terminator(&self) -> Option<Vec<u8>> {
         self.in_terminator_defined
-            .get()
+            .load(Ordering::Relaxed)
             .then(|| self.in_terminator.borrow().bytes().to_vec())
     }
 

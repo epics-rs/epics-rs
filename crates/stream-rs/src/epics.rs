@@ -18,15 +18,18 @@
 //! [`HeldInstance`] to the hooks for the entry's run. The dset calls are
 //! lent it by the framework ([`DeviceSupport::lends_held`]) and lend it the
 //! same way; a bus answering inline, on the thread that holds the core,
-//! finds it lent. While `initRecord` waits for its `@init` run, it runs the
-//! entries itself. A `%(record.FIELD)` input's `dbPut`, `dbPutField` and
-//! `dbProcess` go through the hold, as C makes them from inside the
-//! callback, and answer at once: the records a protocol's formats name
-//! join the record's lock set before the hold that installs it
-//! ([`InitHold::set_lock_partners`]), so the hold covers them and no entry
-//! takes a second set.
+//! finds it lent. A bus driver's callback, whose thread may hold the port,
+//! takes no record lock: the record's next hold runs it
+//! ([`DriverGate::deliver`]). `initRecord` waits for its `@init` run holding
+//! nothing ([`Stream::init_wait`]). A `%(record.FIELD)` input's `dbPut`,
+//! `dbPutField` and `dbProcess` go through the hold, as C makes them from
+//! inside the callback, and answer at once: the records a protocol's
+//! formats name join the record's lock set before the hold that installs
+//! it ([`InitHold::set_lock_partners`]), so the hold covers them and no
+//! entry takes a second set.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -35,7 +38,7 @@ use std::thread::ThreadId;
 use std::time::Duration;
 
 use epics_base_rs::error::{CaError, CaResult};
-use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
+use epics_base_rs::runtime::background::{CallbackBody, CallbackCell, DEFAULT_QUEUE_SIZE};
 use epics_base_rs::runtime::task::{background_arm, start_cell_background};
 use epics_base_rs::server::builtin_devices::timestamp::epics_time_to_strftime;
 use epics_base_rs::server::database::{
@@ -43,8 +46,8 @@ use epics_base_rs::server::database::{
     ProcessCallback, RecordBand, UnheldLinkPut,
 };
 use epics_base_rs::server::device_support::{
-    DeviceInitOutcome, DevicePost, DeviceReadOutcome, DeviceSupport, IoIntrCmd, ReadStart,
-    WriteStart,
+    DeviceInitOutcome, DevicePost, DeviceReadOutcome, DeviceSupport, IoIntrAction, IoIntrCmd,
+    ReadStart, WriteStart,
 };
 use epics_base_rs::server::driver_support::{DriverSupport, register_driver_support};
 use epics_base_rs::server::ioc_app::{InitHookState, init_hook_register};
@@ -63,10 +66,10 @@ use epics_libcom_rs::cfmt::CFloat;
 use parking_lot::{Condvar, Mutex};
 
 use crate::StreamBuffer;
-use crate::bus::{Expiry, OwnedReadInput, Released, StreamIoStatus};
+use crate::bus::{DriverCallback, DriverCallbackKind, Released};
 use crate::core::{
-    ABORTED, ACCEPT_INPUT, Dispatch, Entry, INIT_RUN, Parsed, ProtocolResult, RunId, SCAN_TRIED,
-    StartMode, StreamCore, StreamCoreHooks, StreamCoreLock, ValueMatch,
+    ABORTED, ACCEPT_INPUT, Dispatch, DriverGate, Entry, INIT_RUN, Parsed, ProtocolResult, RunId,
+    SCAN_TRIED, StartMode, StreamCore, StreamCoreHooks, StreamCoreLock, ValueMatch,
 };
 use crate::error::{STREAM_ERROR, stream_debug_print, stream_error};
 use crate::format::{
@@ -476,56 +479,14 @@ impl RecordSlot {
     }
 }
 
-/// An [`Entry`] the `@init` waiter runs for the thread that sent it.
-struct Job {
-    run: RunId,
-    entry: OwnedEntry,
-    reply: mpsc::Sender<Dispatch>,
-}
+/// The callbacks of a bus driver kept while the record is held, C's bound on
+/// the callbacks waiting for a thread (`callbackQueueSize`).
+const INBOX_SIZE: usize = DEFAULT_QUEUE_SIZE;
 
-enum OwnedEntry {
-    Lock(StreamIoStatus),
-    Write(StreamIoStatus),
-    Read(StreamIoStatus, OwnedReadInput),
-    Event(StreamIoStatus),
-    Connect(StreamIoStatus),
-    Disconnect(StreamIoStatus),
-    Timer,
-    Exec(StreamIoStatus),
-    LinkPut(i32),
-    BusTimer(Expiry),
-}
-
-impl OwnedEntry {
-    fn of(entry: Entry<'_>) -> Self {
-        match entry {
-            Entry::Lock(s) => Self::Lock(s),
-            Entry::Write(s) => Self::Write(s),
-            Entry::Read(s, input) => Self::Read(s, input.to_owned()),
-            Entry::Event(s) => Self::Event(s),
-            Entry::Connect(s) => Self::Connect(s),
-            Entry::Disconnect(s) => Self::Disconnect(s),
-            Entry::Timer => Self::Timer,
-            Entry::Exec(s) => Self::Exec(s),
-            Entry::LinkPut(s) => Self::LinkPut(s),
-            Entry::BusTimer(expire) => Self::BusTimer(expire.clone()),
-        }
-    }
-
-    fn entry(&self) -> Entry<'_> {
-        match self {
-            Self::Lock(s) => Entry::Lock(*s),
-            Self::Write(s) => Entry::Write(*s),
-            Self::Read(s, input) => Entry::Read(*s, input.as_input()),
-            Self::Event(s) => Entry::Event(*s),
-            Self::Connect(s) => Entry::Connect(*s),
-            Self::Disconnect(s) => Entry::Disconnect(*s),
-            Self::Timer => Entry::Timer,
-            Self::Exec(s) => Entry::Exec(*s),
-            Self::LinkPut(s) => Entry::LinkPut(*s),
-            Self::BusTimer(expire) => Entry::BusTimer(expire),
-        }
-    }
+/// The `status` and `convert` an `@init` run ended with.
+struct InitEnd {
+    status: i64,
+    convert: i64,
 }
 
 /// What the gate and the device support share outside the core.
@@ -533,9 +494,6 @@ struct Shared {
     name: String,
     slot: RecordSlot,
     db: OnceLock<AsyncDbHandle>,
-    /// Set while `initRecord` waits for its `@init` run holding the record:
-    /// every entry goes to it.
-    init_waiter: Mutex<Option<mpsc::Sender<Job>>>,
     /// `record->prio`, which the bus reads from its own thread.
     band: RecordBand,
     /// The core, for the callbacks that enter it.
@@ -551,10 +509,11 @@ struct Shared {
     reprocess: OnceLock<ProcessCallback>,
     /// The `timer`, made with the stream: a start restarts it.
     timer: Arc<CallbackCell<TimerExpiry>>,
-    /// `initDone`, set once an `@init` run has finished and posted:
-    /// [`Self::signal_init_done`].
-    init_done: Mutex<bool>,
-    init_signal: Condvar,
+    /// The `initDone` of the `@init` run a thread waits for: told the run's
+    /// end ([`Self::signal_init_done`]), or dropped untold when another start
+    /// takes the run's place ([`Self::make_way`]). Held only while that run
+    /// is live.
+    init_done: Mutex<Option<mpsc::Sender<InitEnd>>>,
     /// Taken for a whole `streamInitRecord`, outside its holds: the lock
     /// partners [`Stream::install`] declares are those of the protocol it
     /// replaces and the one it installs, which another init would change.
@@ -571,6 +530,69 @@ struct Shared {
     /// The `db_post_events` calls of the record's `readData`, for whoever
     /// holds the record to post before it lets go.
     posts: Mutex<Vec<DevicePost>>,
+    inbox: Mutex<Inbox>,
+    /// The link puts of the runs a landing took on: made by the
+    /// `inbox_callback`, as the landing's thread holds the record.
+    landed_puts: Mutex<Vec<(UnheldLinkPut, RunId)>>,
+    inbox_callback: Arc<CallbackCell<InboxCallback>>,
+}
+
+/// The bus driver's callbacks, for the record's next hold to run. Each has
+/// its effect in the order they came in, and before any protocol the record
+/// starts after them ([`Shared::start_protocol`]).
+#[derive(Default)]
+struct Inbox {
+    /// While it holds any, a landing is owed and the
+    /// [`Shared::inbox_callback`] requested, or the first waits out a
+    /// suspension, whose [`Entry::LinkPut`] runs the rest.
+    waiting: VecDeque<DriverCallback>,
+    /// One is running: those waiting come after it.
+    running: bool,
+}
+
+/// [`Inbox::running`], until dropped.
+struct InboxRun<'a>(&'a Mutex<Inbox>);
+
+impl<'a> InboxRun<'a> {
+    /// `None` inside another, or with nothing to run.
+    fn open(inbox: &'a Mutex<Inbox>) -> Option<Self> {
+        let mut state = inbox.lock();
+        if state.running || state.waiting.is_empty() {
+            return None;
+        }
+        state.running = true;
+        Some(Self(inbox))
+    }
+}
+
+impl Drop for InboxRun<'_> {
+    fn drop(&mut self) {
+        self.0.lock().running = false;
+    }
+}
+
+impl DriverGate for Shared {
+    fn interrupt_accept(&self) -> bool {
+        self.db.get().is_some_and(AsyncDbHandle::interrupt_accept)
+    }
+
+    fn deliver(&self, callback: DriverCallback) -> Option<DriverCallback> {
+        let Some(db) = self.db.get() else {
+            return Some(callback);
+        };
+        if self.keep(callback) {
+            db.land_or_owe(&self.name);
+        }
+        let prio = self.band.priority();
+        if !self.inbox.lock().waiting.is_empty() && !db.request_callback(prio, &self.inbox_callback)
+        {
+            // an `@init` run of iocInit's may wait for it before the bands
+            // are up
+            background_arm();
+            db.request_callback(prio, &self.inbox_callback);
+        }
+        None
+    }
 }
 
 impl Shared {
@@ -588,9 +610,14 @@ impl Shared {
             (r, std::mem::take(&mut *self.posts.lock()), owed.close())
         })?;
         db.post_events(&self.name, posts);
-        // matchValue's dbPutField to a link field, made holding neither the
-        // record nor the core: its status takes the suspended run on
-        for (put, run) in owed.link_puts {
+        self.settle(owed, |puts| self.make_link_puts(db, puts));
+        Some(r)
+    }
+
+    /// matchValue's `dbPutField`s to a link field, made holding neither the
+    /// record nor the core: its status takes the suspended run on.
+    fn make_link_puts(&self, db: &AsyncDbHandle, puts: Vec<(UnheldLinkPut, RunId)>) {
+        for (put, run) in puts {
             let status = db
                 .put_unheld(put)
                 .map_or_else(|status| status.get(), |()| 0);
@@ -598,15 +625,110 @@ impl Shared {
                 lock.link_put_callback(run, status);
             }
         }
-        if owed.init_done {
-            self.issue_init_done();
+    }
+
+    /// `callback` put into the inbox, which stays within [`INBOX_SIZE`]: of
+    /// the input what fits is kept, in order, and the run it goes to ends
+    /// after it. Whether the inbox was empty.
+    fn keep(&self, callback: DriverCallback) -> bool {
+        let waiting = &mut self.inbox.lock().waiting;
+        let first = waiting.is_empty();
+        match callback.kind {
+            // the `@init` run of one is after the last reconnect
+            DriverCallbackKind::Connect
+                if waiting.iter().any(|kept| kept.kind == callback.kind) => {}
+            DriverCallbackKind::Input if waiting.len() >= INBOX_SIZE => {
+                let last = waiting
+                    .iter_mut()
+                    .rfind(|kept| kept.kind == DriverCallbackKind::Input);
+                let lock = self.lock.get().and_then(Weak::upgrade);
+                if let (Some(last), Some(lock)) = (last, lock) {
+                    *last = lock.overrun();
+                }
+            }
+            _ => waiting.push_back(callback),
         }
+        first
+    }
+
+    /// The bus driver's callbacks run, the record lent.
+    fn run_inbox(&self, lock: &StreamCoreLock<StreamHooks>) {
+        let Some(_running) = InboxRun::open(&self.inbox) else {
+            return;
+        };
+        loop {
+            let Some(mut callback) = self.inbox.lock().waiting.pop_front() else {
+                return;
+            };
+            match lock.dispatch_driver(&mut callback) {
+                Dispatch::Done(0) => {}
+                left => {
+                    self.inbox.lock().waiting.push_front(callback);
+                    if let Dispatch::Wait(_) = left {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Before a protocol starts, the record lent: what the bus's driver
+    /// called back goes to the run before it, and an `@init` run a thread
+    /// waits for ends unfinished. C starts over that run and leaves its
+    /// `initDone.wait()` waiting for good.
+    fn make_way(&self, lock: &StreamCoreLock<StreamHooks>) {
+        self.run_inbox(lock);
+        if self.init_done.lock().take().is_some() {
+            lock.lock().finish_protocol(ProtocolResult::Abort);
+        }
+    }
+
+    /// `startProtocol(startMode)`, the record lent.
+    fn start_protocol(&self, lock: &StreamCoreLock<StreamHooks>, start_mode: StartMode) -> bool {
+        self.make_way(lock);
+        lock.start_protocol(start_mode)
+    }
+
+    /// `startProtocol(StartInit)`, the record lent, for a caller that waits
+    /// for the run's end once it holds the record no more.
+    fn start_init(&self, lock: &StreamCoreLock<StreamHooks>) -> Option<mpsc::Receiver<InitEnd>> {
+        self.make_way(lock);
+        let (done, wait) = mpsc::channel();
+        *self.init_done.lock() = Some(done);
+        if lock.start_protocol(StartMode::StartInit) {
+            return Some(wait);
+        }
+        *self.init_done.lock() = None;
+        None
+    }
+
+    /// [`Self::run_inbox`] on a thread that holds the record and may not let
+    /// it go for the link puts. The posts are the caller's to make.
+    fn land_inbox(&self, held: &HeldInstance<'_>) {
+        let (Some(db), Some(lock)) = (self.db.get(), self.lock.get().and_then(Weak::upgrade))
+        else {
+            return;
+        };
+        let owed = OwedScope::open(self);
+        self.slot.lend(held, || self.run_inbox(&lock));
+        self.settle(owed.close(), |puts| {
+            if !puts.is_empty() {
+                self.landed_puts.lock().extend(puts);
+                db.request_callback(self.band.priority(), &self.inbox_callback);
+            }
+        });
+    }
+
+    /// What the outermost [`OwedScope`] left, `link_puts` given its link
+    /// puts.
+    fn settle(&self, mut owed: Owed, link_puts: impl FnOnce(Vec<(UnheldLinkPut, RunId)>)) {
+        link_puts(std::mem::take(&mut owed.link_puts));
+        owed.signal_init_done();
         // C's callback requests processCallback after its `dbPutField`s and
         // posts, which this hold makes once it lets the record go.
         if let Some(request) = owed.process {
             self.issue_process(request.get());
         }
-        Some(r)
     }
 
     /// `callbackRequest(&processCallback)`, once no [`Self::with_held`]
@@ -626,19 +748,13 @@ impl Shared {
     /// `initDone.signal()`, once no [`Self::with_held`] holds the record:
     /// C's `readData` posted before the finish signalling it, and a put
     /// the wait lets through must not post first.
-    fn signal_init_done(&self) {
+    fn signal_init_done(&self, done: mpsc::Sender<InitEnd>, end: InitEnd) {
         let mut owing = self.owed.lock();
         if owing.depth > 0 {
-            owing.owed.init_done = true;
+            owing.owed.init_done = Some((done, end));
         } else {
-            drop(owing);
-            self.issue_init_done();
+            let _ = done.send(end);
         }
-    }
-
-    fn issue_init_done(&self) {
-        *self.init_done.lock() = true;
-        self.init_signal.notify_all();
     }
 
     /// Owe `put` to the [`Self::with_held`] holding the record, for `run`
@@ -665,26 +781,17 @@ impl Shared {
 
     /// The gate: the record, then the core.
     fn enter(&self, lock: &StreamCoreLock<StreamHooks>, run: RunId, entry: Entry<'_>) -> Dispatch {
-        let waiter = self.init_waiter.lock().clone();
-        if let Some(waiter) = waiter {
-            let (reply, answer) = mpsc::channel();
-            let job = Job {
-                run,
-                entry: OwnedEntry::of(entry),
-                reply,
-            };
-            if waiter.send(job).is_ok()
-                && let Ok(r) = answer.recv()
-            {
-                return r;
-            }
-            // the wait ended before it took this one: the record is free
-        }
         let Some(db) = self.db.get() else {
             return lock.dispatch(run, entry);
         };
         self.with_held(db, |held| {
-            self.slot.lend(held, || lock.dispatch(run, entry))
+            self.slot.lend(held, || {
+                let dispatched = lock.dispatch(run, entry);
+                if let Entry::LinkPut(_) = entry {
+                    self.run_inbox(lock);
+                }
+                dispatched
+            })
         })
         .unwrap_or(Dispatch::Done(0))
     }
@@ -736,6 +843,8 @@ impl Shared {
             return self.complete(hooks);
         }
         debug!(format!("Stream::process({name}) start\n"));
+        // before the status is this run's
+        self.make_way(lock);
         hooks.status.set(NO_ALARM as i64);
         hooks.convert.set(OK);
         if tpro != 0 {
@@ -813,8 +922,16 @@ struct Owed {
     process: Option<NonZeroU64>,
     /// matchValue's link field puts, each with the run waiting for it.
     link_puts: Vec<(UnheldLinkPut, RunId)>,
-    /// An `@init` run finished: `initDone`, after the posts.
-    init_done: bool,
+    /// An `@init` run finished: its `initDone`, after the posts.
+    init_done: Option<(mpsc::Sender<InitEnd>, InitEnd)>,
+}
+
+impl Owed {
+    fn signal_init_done(&mut self) {
+        if let Some((done, end)) = self.init_done.take() {
+            let _ = done.send(end);
+        }
+    }
 }
 
 /// [`Shared::owed`]: the record's set keeps holds on other threads out,
@@ -860,12 +977,10 @@ impl Drop for OwedScope<'_> {
     /// it, the posts are dropped, and a link put, which must not be made
     /// there, is not made.
     fn drop(&mut self) {
-        let Some(owed) = self.restore() else {
+        let Some(mut owed) = self.restore() else {
             return;
         };
-        if owed.init_done {
-            self.shared.issue_init_done();
-        }
+        owed.signal_init_done();
         if let Some(request) = owed.process {
             self.shared.issue_process(request.get());
         }
@@ -960,11 +1075,32 @@ impl CallbackBody for RecordProcess {
                 debug!(format!(
                     "recordProcessCallback({name}) restart async protocol\n"
                 ));
-                if !lock.start_protocol(StartMode::StartAsync) {
+                if !shared.start_protocol(&lock, StartMode::StartAsync) {
                     stream_error(&cmsg!(name, b": Can't restart \"I/O Intr\" protocol\n"));
                 }
             }
         });
+    }
+}
+
+/// The hold that runs [`Shared::inbox`] when no other comes, and makes the
+/// link puts another's left.
+struct InboxCallback(Weak<Shared>);
+
+impl CallbackBody for InboxCallback {
+    fn run(&self) {
+        let Some(shared) = self.0.upgrade() else {
+            return;
+        };
+        let (Some(db), Some(lock)) = (shared.db.get(), shared.lock.get().and_then(Weak::upgrade))
+        else {
+            return;
+        };
+        shared.with_held(db, |held| {
+            shared.slot.lend(held, || shared.run_inbox(&lock));
+        });
+        let puts = std::mem::take(&mut *shared.landed_puts.lock());
+        shared.make_link_puts(db, puts);
     }
 }
 
@@ -1534,13 +1670,22 @@ impl StreamCoreHooks for StreamHooks {
             }
         };
         self.status.set(status as i64);
-        if flags & (INIT_RUN | ABORTED) == INIT_RUN && proc_field != 2 {
-            debug!(format!(
-                "Stream::protocolFinishHook {}: signalling init done\n",
-                core.name()
-            ));
-            self.shared.signal_init_done();
-            return;
+        if flags & (INIT_RUN | ABORTED) == INIT_RUN {
+            let waited = self.shared.init_done.lock().take();
+            // C tests `record->proc` alone, which a put to a disabled record
+            // leaves at 2 whatever run this is
+            if waited.is_some() || proc_field != 2 {
+                debug!(format!(
+                    "Stream::protocolFinishHook {}: signalling init done\n",
+                    core.name()
+                ));
+                if let Some(done) = waited {
+                    let (status, convert) = (self.status.get(), self.convert.get());
+                    self.shared
+                        .signal_init_done(done, InitEnd { status, convert });
+                }
+                return;
+            }
         }
         if result != ProtocolResult::Abort && io_intr {
             // re-enable early input
@@ -1706,10 +1851,7 @@ impl StreamCoreHooks for StreamHooks {
     }
 
     fn interrupt_accept(&self, _core: &StreamCore<Self>) -> bool {
-        self.shared
-            .db
-            .get()
-            .is_some_and(AsyncDbHandle::interrupt_accept)
+        self.shared.interrupt_accept()
     }
 }
 
@@ -1845,16 +1987,12 @@ fn init_hook(state: InitHookState) {
                 }
                 let name = shared.name.as_str();
                 debug!(format!("{name}: running @init handler\n"));
-                *shared.init_done.lock() = false;
-                if !shared
-                    .held(|_| lock.start_protocol(StartMode::StartInit))
-                    .unwrap_or(false)
-                {
-                    stream_error(&cmsg!(name, b": @init handler failed.\n"));
-                }
-                let mut done = shared.init_done.lock();
-                while !*done {
-                    shared.init_signal.wait(&mut done);
+                match shared.held(|_| shared.start_init(&lock)).flatten() {
+                    Some(wait) => {
+                        let _ = wait.recv();
+                    }
+                    // C goes on to wait for a run that never came to be
+                    None => stream_error(&cmsg!(name, b": @init handler failed.\n")),
                 }
             }
         }
@@ -1882,7 +2020,7 @@ fn init_hook(state: InitHookState) {
                     if scan == ScanType::IoIntr {
                         let name = shared.name.as_str();
                         debug!(format!("{name}: starting \"I/O Intr\"\n"));
-                        if !lock.start_protocol(StartMode::StartAsync) {
+                        if !shared.start_protocol(&lock, StartMode::StartAsync) {
                             stream_error(&cmsg!(name, b": Can't start \"I/O Intr\" protocol\n"));
                         }
                     }
@@ -2041,7 +2179,6 @@ impl Stream {
             name: name.to_string(),
             slot: RecordSlot::default(),
             db: OnceLock::new(),
-            init_waiter: Mutex::new(None),
             band,
             lock: OnceLock::new(),
             record_type: OnceLock::from(record_type),
@@ -2049,21 +2186,23 @@ impl Stream {
             process_callback: OnceLock::from(CallbackCell::new(RecordProcess(me.clone()))),
             reprocess: OnceLock::new(),
             timer: CallbackCell::new(TimerExpiry(me.clone())),
-            init_done: Mutex::new(false),
-            init_signal: Condvar::new(),
+            init_done: Mutex::new(None),
             init_pass: Mutex::new(()),
             process_requested: AtomicU64::new(0),
             process_served: Mutex::new(0),
             process_signal: Condvar::new(),
             owed: Mutex::new(Owing::default()),
             posts: Mutex::new(Vec::new()),
+            inbox: Mutex::default(),
+            landed_puts: Mutex::new(Vec::new()),
+            inbox_callback: CallbackCell::new(InboxCallback(me.clone())),
         });
         if let Some(db) = db {
             let _ = shared.reprocess.set(db.process_callback(name));
             let _ = shared.db.set(db);
         }
         let gate_shared = shared.clone();
-        let lock = StreamCoreLock::new_gated(
+        let lock = StreamCoreLock::build(
             name,
             |_| StreamHooks {
                 shared: shared.clone(),
@@ -2076,7 +2215,10 @@ impl Stream {
                 initialized: Cell::new(false),
                 run: Cell::new(Run::Idle),
             },
-            Box::new(move |lock, run, entry| gate_shared.enter(lock, run, entry)),
+            Some(Box::new(move |lock, run, entry| {
+                gate_shared.enter(lock, run, entry)
+            })),
+            Some(shared.clone()),
         );
         let _ = shared.lock.set(Arc::downgrade(&lock));
         streams().lock().push(Arc::downgrade(&lock));
@@ -2139,7 +2281,7 @@ impl Stream {
     /// record's lock set before it can run, beside those of the protocol it
     /// replaces; one hold stops a run of that one, installs `parsed` and
     /// starts it if it `compiled`; then the replaced protocol's records
-    /// leave the set.
+    /// leave the set, and its `@init` run is waited for.
     fn install(&self, hold: &mut InitHold<'_>, parsed: Parsed<DbAddr>, compiled: bool) -> i64 {
         let own = self.name().as_bytes();
         let targets = |parsed: &Parsed<DbAddr>| -> Vec<RecordName> {
@@ -2152,7 +2294,7 @@ impl Stream {
         let new = targets(&parsed);
         let old = targets(&self.lock.lock().installed());
         hold.set_lock_partners(old.into_iter().chain(new.iter().cloned()));
-        let status = hold.held(|held| {
+        let started = hold.held(|held| {
             self.shared.slot.lend(held, || {
                 let core = self.lock.lock();
                 if core.running() {
@@ -2164,12 +2306,12 @@ impl Stream {
                 if compiled {
                     self.init_start()
                 } else {
-                    S_DEV_NO_DEVICE
+                    Err(S_DEV_NO_DEVICE)
                 }
             })
         });
         hold.set_lock_partners(new);
-        self.init_done(status)
+        self.init_done(started.map_or_else(|status| status, |wait| self.init_wait(hold, &wait)))
     }
 
     /// `streamInitRecord`'s end, with the status `initRecord` returned.
@@ -2250,8 +2392,10 @@ impl Stream {
         Ok((parsed, compiled))
     }
 
-    /// `Stream::initRecord` from the parsed protocol on, the record lent.
-    fn init_start(&self) -> i64 {
+    /// `Stream::initRecord` from the parsed protocol to the start of its
+    /// `@init` run, the record lent: the run for [`Self::init_wait`], or the
+    /// status to return.
+    fn init_start(&self) -> Result<mpsc::Receiver<InitEnd>, i64> {
         let name = self.name();
         // record is ready to use
         let reload = {
@@ -2269,7 +2413,10 @@ impl Stream {
                 debug!(format!(
                     "Stream::initRecord {name}: restarting \"I/O Intr\" after reload\n"
                 ));
-                if !self.lock.start_protocol(StartMode::StartAsync) {
+                if !self
+                    .shared
+                    .start_protocol(&self.lock, StartMode::StartAsync)
+                {
                     stream_error(&cmsg!(name, b": Can't restart \"I/O Intr\" protocol\n"));
                 }
             }
@@ -2280,55 +2427,37 @@ impl Stream {
         }
         let has_init = self.lock.lock().on_init.borrow().is_set();
         if !has_init {
-            return DO_NOT_CONVERT; // no @init handler, keep DOL
+            return Err(DO_NOT_CONVERT); // no @init handler, keep DOL
         }
 
         // initialize the record from hardware
-        let (waiter, jobs) = mpsc::channel::<Job>();
-        *self.shared.init_waiter.lock() = Some(waiter);
-        *self.shared.init_done.lock() = false;
-        if !self.lock.start_protocol(StartMode::StartInit) {
-            self.end_init_wait(&jobs);
+        self.shared.start_init(&self.lock).ok_or_else(|| {
             stream_error(&cmsg!(name, b": Can't start @init handler\n"));
-            return ERROR;
-        }
-        debug!(format!("Stream::initRecord {name}: waiting for initDone\n"));
-        while !*self.shared.init_done.lock() {
-            let Ok(job) = jobs.recv() else { break };
-            let _ = job
-                .reply
-                .send(self.lock.dispatch(job.run, job.entry.entry()));
-        }
-        self.end_init_wait(&jobs);
-        debug!(format!("Stream::initRecord {name}: initDone\n"));
+            ERROR
+        })
+    }
 
-        // init run has set status and convert
-        let core = self.lock.lock();
-        let status = core.hooks.status.get();
+    /// `initDone.wait()` and the end of `Stream::initRecord`, the record
+    /// held for neither: what ends the run may need the record, or one of
+    /// its lock set, or a callback thread that waits for them.
+    fn init_wait(&self, hold: &mut InitHold<'_>, wait: &mpsc::Receiver<InitEnd>) -> i64 {
+        let name = self.name();
+        debug!(format!("Stream::initRecord {name}: waiting for initDone\n"));
+        let Ok(InitEnd { status, convert }) = wait.recv() else {
+            // the record goes on with the run that took its place
+            return DO_NOT_CONVERT;
+        };
+        debug!(format!("Stream::initRecord {name}: initDone\n"));
         if status != NO_ALARM as i64 {
-            self.shared
-                .slot
-                .with(|_, common| common.stat = status as u16);
+            hold.held(|held| held.with(|_, common| common.stat = status as u16));
             stream_error(&cmsg!(name, b": @init handler failed\n"));
             return ERROR;
         }
-        let convert = core.hooks.convert.get();
         debug!(format!(
             "Stream::initRecord {name}: initialized. {}\n",
             convert_text(convert)
         ));
         convert
-    }
-
-    /// Stop sending entries to the `@init` waiter, and run those it was
-    /// sent.
-    fn end_init_wait(&self, jobs: &mpsc::Receiver<Job>) {
-        *self.shared.init_waiter.lock() = None;
-        while let Ok(job) = jobs.try_recv() {
-            let _ = job
-                .reply
-                .send(self.lock.dispatch(job.run, job.entry.entry()));
-        }
     }
 
     /// `streamReadWrite(record)`, the dset's I/O entry.
@@ -2794,10 +2923,11 @@ impl DeviceSupport for StreamDevice {
         }
         debug!(format!("streamGetIointInfo({name}): start protocol\n"));
         // SCAN has been set to "I/O Intr"
-        let started = stream
-            .shared
-            .slot
-            .lend(held, || stream.lock.start_protocol(StartMode::StartAsync));
+        let started = stream.shared.slot.lend(held, || {
+            stream
+                .shared
+                .start_protocol(&stream.lock, StartMode::StartAsync)
+        });
         if !started {
             stream_error(&cmsg!(name, b": Can't start \"I/O Intr\" protocol\n"));
         }
@@ -2817,6 +2947,26 @@ impl DeviceSupport for StreamDevice {
         let (tx, rx) = epics_base_rs::runtime::sync::mpsc::channel(1);
         self.ioscanpvt = Some(tx);
         Some(rx)
+    }
+
+    fn land_callback(
+        &mut self,
+        _record: &mut dyn Record,
+        _common: &mut CommonFields,
+    ) -> Option<DevicePost> {
+        let shared = &self.stream.as_ref()?.shared;
+        if !shared.inbox.lock().waiting.is_empty() {
+            let landing = shared.clone();
+            // owed until this call has returned: a run takes a hold of its own
+            shared
+                .db
+                .get()?
+                .run_io_intr_callback_with(&shared.name, move |held| {
+                    landing.land_inbox(held);
+                    IoIntrAction::Skip
+                });
+        }
+        None
     }
 
     fn dtyp(&self) -> &str {
@@ -2876,14 +3026,24 @@ mod tests {
         assert_eq!(outer.close().process.map(NonZeroU64::get), Some(1));
     }
 
-    /// Whether `initHookAtIocRun`'s wait has ended.
-    fn init_wait_ended(stream: &Stream) -> bool {
-        *stream.shared.init_done.lock()
+    /// A device that reconnects again and again while the record is held does
+    /// not grow the inbox.
+    #[test]
+    fn the_inbox_keeps_one_reconnect() {
+        let stream = Stream::new("inbox", RecordBand::default(), None, Arc::new(NoRecordType));
+        for _ in 0..3 {
+            let connect = DriverCallback::connect(|| ());
+            stream.shared.keep(connect);
+        }
+        assert_eq!(stream.shared.inbox.lock().waiting.len(), 1);
     }
 
     /// The VAL an `init` longout's stream has posted once `hold`, which
-    /// runs the `@init` finish, has ended `initHookAtIocRun`'s wait.
-    fn posted_by_the_init_wait_end(hold: impl FnOnce(&Stream, &AsyncDbHandle)) -> Option<f64> {
+    /// runs the `@init` finish, has ended `initHookAtIocRun`'s wait: `hold`
+    /// is given whether it has.
+    fn posted_by_the_init_wait_end(
+        hold: impl FnOnce(&Stream, &AsyncDbHandle, &dyn Fn() -> bool),
+    ) -> Option<f64> {
         use epics_base_rs::server::database::PvDatabase;
         use epics_base_rs::server::database::db_access::DbSubscription;
         use epics_base_rs::server::records::longout::LongoutRecord;
@@ -2905,8 +3065,15 @@ mod tests {
                 Some(handle.clone()),
                 Arc::new(NoRecordType),
             );
-            hold(&stream, &handle);
-            assert!(init_wait_ended(&stream), "the wait never ended");
+            let (done, wait) = mpsc::channel();
+            *stream.shared.init_done.lock() = Some(done);
+            let ended = Cell::new(false);
+            let has_ended = || {
+                ended.set(ended.get() || wait.try_recv().is_ok());
+                ended.get()
+            };
+            hold(&stream, &handle, &has_ended);
+            assert!(has_ended(), "the wait never ended");
             let posted = sub.try_recv_event().ok()?;
             posted.value().as_value().and_then(|v| v.to_f64())
         })
@@ -2935,11 +3102,11 @@ mod tests {
     /// (`StreamEpics.cc:1026-1029`): a put after `iocRun` cannot post first.
     #[test]
     fn an_init_runs_wait_ends_after_its_posts() {
-        let posted = posted_by_the_init_wait_end(|stream, handle| {
+        let posted = posted_by_the_init_wait_end(|stream, handle, has_ended| {
             stream.shared.with_held(handle, |_| {
                 post_val(stream);
                 finish_init(stream);
-                assert!(!init_wait_ended(stream), "the wait ended under the hold");
+                assert!(!has_ended(), "the wait ended under the hold");
             });
         });
         assert_eq!(posted, Some(5.0));
@@ -2949,14 +3116,11 @@ mod tests {
     /// the wait only once the outer hold has let go and posted.
     #[test]
     fn a_nested_holds_init_finish_waits_for_the_outer_holds_posts() {
-        let posted = posted_by_the_init_wait_end(|stream, handle| {
+        let posted = posted_by_the_init_wait_end(|stream, handle, has_ended| {
             stream.shared.with_held(handle, |_| {
                 stream.shared.with_held(handle, |_| finish_init(stream));
                 post_val(stream);
-                assert!(
-                    !init_wait_ended(stream),
-                    "the wait ended under the outer hold"
-                );
+                assert!(!has_ended(), "the wait ended under the outer hold");
             });
         });
         assert_eq!(posted, Some(5.0));

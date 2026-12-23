@@ -4,6 +4,7 @@
 //! the port's announcements reach `Inner::exception_handler` through the
 //! guard [`DeviceUser::exception_callback_add`] returns.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once, OnceLock, Weak};
 use std::time::Duration;
 
@@ -25,7 +26,9 @@ use epics_libcom_rs::cfmt::CFloat;
 use parking_lot::Mutex;
 
 use crate::buffer::StreamBuffer;
-use crate::bus::{self, Client, ReadInput, Released, StreamBusInterface, StreamIoStatus};
+use crate::bus::{
+    self, Client, DriverCallback, ReadInput, Released, StreamBusInterface, StreamIoStatus,
+};
 use crate::error::stream_error;
 use crate::{cmsg, debug, debug2};
 
@@ -44,6 +47,14 @@ enum IoAction {
 }
 
 impl IoAction {
+    /// The run waits for input.
+    fn is_read(self) -> bool {
+        matches!(
+            self,
+            IoAction::Read | IoAction::AsyncRead | IoAction::AsyncReadMore
+        )
+    }
+
     fn to_str(self) -> &'static str {
         match self {
             IoAction::None => "None",
@@ -124,6 +135,19 @@ struct State {
     input_buffer: StreamBuffer,
     event_mask: u64,
     received_event: u64,
+    /// The `readRequest`s so far: a read made for an earlier one answers
+    /// nothing any more.
+    reads: u64,
+    /// Shared by every [`Input`] the record is not done with, which C's
+    /// driver's thread waits for.
+    landing: Arc<()>,
+}
+
+impl State {
+    /// The driver called back with input the record is not done with.
+    fn heard(&self) -> bool {
+        Arc::strong_count(&self.landing) > 1
+    }
 }
 
 /// The port [`Inner::connect_to_bus`] bound, and C's `pasynUser` on it as a
@@ -183,6 +207,23 @@ struct Inner {
     timer: Arc<CallbackCell<TimerExpiry>>,
     /// What the `timer`'s fire hands [`Client::timer_expired`].
     expiry: bus::Expiry,
+    /// Set by `release`, holding what every entry holds: a driver's callback
+    /// still to run is not run.
+    released: AtomicBool,
+}
+
+/// What the port calls back with, its terminator dealt with.
+struct Input {
+    buffer: Arc<[u8]>,
+    received: usize,
+    end: bool,
+    /// The terminator the port cut off, which the stream looks for: the
+    /// input's next, once `buffer` is taken.
+    terminator: Option<Vec<u8>>,
+    /// Whether a read waited for it, once it is with the record.
+    awaited: Option<bool>,
+    /// [`State::landing`]
+    _landing: Arc<()>,
 }
 
 /// The [`StreamBusInterface`] [`get_bus_interface`] hands out.
@@ -238,6 +279,8 @@ impl Inner {
                 input_buffer: StreamBuffer::new(),
                 event_mask: 0,
                 received_event: 0,
+                reads: 0,
+                landing: Arc::default(),
             }),
             events: Mutex::new(None),
             octet: Mutex::new(None),
@@ -253,11 +296,37 @@ impl Inner {
                     }
                 }
             }),
+            released: AtomicBool::new(false),
         }
     }
 
     fn client(&self) -> Option<Arc<dyn Client>> {
         self.client.upgrade()
+    }
+
+    /// The record has input to take which C's driver's thread, being this
+    /// one, has waited for it to take: what comes next is
+    /// [`Self::behind_input`]. Not where this thread is giving it some.
+    fn heard(&self) -> bool {
+        self.state.lock().heard() && self.client().is_some_and(|c| !c.in_entry())
+    }
+
+    /// `f` once the record is done with the input it has to take, for the
+    /// `reads`th `readRequest` if no later one came.
+    fn behind_input(
+        self: &Arc<Self>,
+        reads: u64,
+        mut f: impl FnMut(&Arc<Self>, &dyn Client) + Send + 'static,
+    ) {
+        if let Some(client) = self.client() {
+            client.driver_callback(DriverCallback::event(self.unless_released(
+                move |me, client| {
+                    if me.state.lock().reads == reads {
+                        f(me, client);
+                    }
+                },
+            )));
+        }
     }
 
     /// `connectToBus(portname, addr)`
@@ -306,9 +375,7 @@ impl Inner {
         }
 
         // Check if device knows EOS
-        if self
-            .client()
-            .is_some_and(|c| c.get_in_terminator().is_some())
+        if self.client().is_some_and(|c| c.in_terminator_defined())
             && handle
                 .get_input_eos(&AsynUser::new(0).with_addr(addr))
                 .is_err()
@@ -863,6 +930,7 @@ impl Inner {
             state.read_timeout_ms = read_timeout_ms;
             state.reply_timeout_ms = reply_timeout_ms;
             state.expected_length = expected_length;
+            state.reads += 1;
             // First poll for input (no timeout), later poll periodically if
             // no other input arrives from intrCallbackOctet()
             state.io_action = if async_ {
@@ -967,7 +1035,7 @@ impl Inner {
             oldeos = Some(old);
         }
 
-        let (mut bytes_to_read, buffersize, reply_timeout_ms, read_timeout_ms) = {
+        let (mut bytes_to_read, buffersize, reply_timeout_ms, read_timeout_ms, reads) = {
             let mut state = self.state.lock();
             let mut bytes_to_read = state.peeksize;
             let buffersize = if state.expected_length > 0 {
@@ -985,6 +1053,7 @@ impl Inner {
                 buffersize,
                 state.reply_timeout_ms,
                 state.read_timeout_ms,
+                state.reads,
             )
         };
         // A readMore larger than the buffer is read whole here; C reads it
@@ -1015,9 +1084,10 @@ impl Inner {
                 Ok(()) => (AsynStatus::Success, String::new()),
                 Err(e) => (e.status(), e.message()),
             };
-            let (io_action, connected) = {
+            let heard = self.heard();
+            let (io_action, connected, superseded) = {
                 let state = self.state.lock();
-                (state.io_action, state.connected)
+                (state.io_action, state.connected, state.reads != reads)
             };
             let received = buffer.len() as isize - taken_back as isize;
             if !(status == AsynStatus::Timeout && timeout == 0.0 && received == 0) {
@@ -1049,7 +1119,7 @@ impl Inner {
             }
             match status {
                 AsynStatus::Success => {
-                    if io_action != IoAction::Read {
+                    if io_action != IoAction::Read || heard || superseded {
                         debug!(
                             format!(
                                 "AsynDriverInterface::readHandler({}): AsyncRead poll: \
@@ -1103,6 +1173,17 @@ impl Inner {
                             },
                         );
                     }
+                }
+                AsynStatus::Timeout if superseded => {}
+                AsynStatus::Timeout if heard => {
+                    let status = if buffer.is_empty() && wait_for_reply {
+                        StreamIoStatus::StreamIoNoReply
+                    } else {
+                        StreamIoStatus::StreamIoTimeout
+                    };
+                    self.behind_input(reads, move |_, client| {
+                        client.read_callback(status, ReadInput::Bytes(&[]));
+                    });
                 }
                 AsynStatus::Timeout if buffer.is_empty() && wait_for_reply => {
                     // reply timeout
@@ -1368,67 +1449,114 @@ impl Inner {
         if !client.interrupt_accept() {
             return; // too early to process records
         }
-        self.asyn_read_handler(&*client, data, value.eom_reason);
-    }
-
-    /// `asynReadHandler(buffer, received, eomReason)`: get asynchronous
-    /// input.
-    fn asyn_read_handler(self: &Arc<Self>, client: &dyn Client, buffer: &[u8], eom: EomReason) {
-        let mut eom_reason = eom;
+        let (io_action, landing) = {
+            let state = self.state.lock();
+            (state.io_action, state.landing.clone())
+        };
         debug!(
             format!(
                 "AsynDriverInterface::asynReadHandler({}, buffer=\"",
                 self.client_name
             ),
-            StreamBuffer::from_bytes(buffer).expand(),
+            StreamBuffer::from_bytes(data).expand(),
             format!(
                 "\", received={} eomReason={}) ioAction={}\n",
-                buffer.len(),
-                eom_reason_str(eom_reason),
-                self.state.lock().io_action.to_str()
+                data.len(),
+                eom_reason_str(value.eom_reason),
+                io_action.to_str()
             )
         );
-        // The poll a timer may have queued is now useless: mark it obsolete
-        // (see handleRequest), as cancelRequest must not block here.
-        self.state.lock().io_action = IoAction::None;
-        let mut read_more: isize = 1;
-        if !buffer.is_empty() {
-            let bound = self.bound.get().expect("a live interface is bound");
-            let streameos = client.get_in_terminator();
-            let deveos;
-            let mut buffer = buffer;
-            if eom_reason.contains(EomReason::EOS) {
+        let mut input = Input {
+            buffer: data.clone(),
+            received: data.len(),
+            end: value.eom_reason.contains(EomReason::END),
+            terminator: None,
+            awaited: None,
+            _landing: landing,
+        };
+        if !data.is_empty() {
+            // Asked here, not where the callback runs: a read of another
+            // client sets its own terminator for as long as it lasts.
+            let deveos = || {
+                let bound = self.bound.get().expect("a live interface is bound");
+                bound.port.get_input_eos(&self.user_on_port()).ok()
+            };
+            if value.eom_reason.contains(EomReason::EOS) {
                 // Terminator was cut off.
-                if streameos.is_none() {
+                if client.in_terminator_defined() {
+                    input.terminator = deveos().filter(|eos| !eos.is_empty());
+                } else {
                     // Just handle eos as normal end condition.
-                    eom_reason |= EomReason::END;
-                } else if let Ok(eos) = bound.port.get_input_eos(&self.user_on_port()) {
-                    // We can't just append the terminator: first process
-                    // the received data, then add the terminator.
-                    deveos = eos;
-                    client.read_callback(StreamIoStatus::StreamIoSuccess, ReadInput::Bytes(buffer));
-                    buffer = &deveos;
+                    input.end = true;
                 }
-            } else if streameos.is_none()
-                && let Ok(eos) = bound.port.get_input_eos(&self.user_on_port())
+            } else if !client.in_terminator_defined()
+                && let Some(eos) = deveos()
+                && let Some(rest) = data.strip_suffix(eos.as_slice())
             {
                 // Terminator neither cut off nor set by stream: cut it off
                 // now.
-                deveos = eos;
-                if let Some(rest) = buffer.strip_suffix(deveos.as_slice()) {
-                    buffer = rest;
-                    eom_reason |= EomReason::END;
-                }
+                input.received = rest.len();
+                input.end = true;
             }
-            read_more = client.read_callback(
-                if eom_reason.contains(EomReason::END) {
+        }
+        client.driver_callback(DriverCallback::input(
+            self.unless_released(move |me, client| me.asyn_read_handler(client, &mut input)),
+        ));
+    }
+
+    /// `call` with the interface and its client, nothing once either is gone
+    /// or the client has released the interface.
+    fn unless_released<R: Default>(
+        self: &Arc<Self>,
+        mut call: impl FnMut(&Arc<Self>, &dyn Client) -> R + Send + 'static,
+    ) -> impl FnMut() -> R + Send + 'static {
+        let me = Arc::downgrade(self);
+        move || {
+            let Some(me) = me.upgrade() else {
+                return R::default();
+            };
+            match me.client() {
+                Some(client) if !me.released.load(Ordering::Relaxed) => call(&me, &*client),
+                _ => R::default(),
+            }
+        }
+    }
+
+    /// `asynReadHandler(buffer, received, eomReason)`: get asynchronous
+    /// input, `true` when `input` has another left.
+    fn asyn_read_handler(self: &Arc<Self>, client: &dyn Client, input: &mut Input) -> bool {
+        let awaited = *input.awaited.get_or_insert_with(|| {
+            // The read this input answers is now useless (see
+            // handleRequest), as cancelRequest must not block here. What
+            // else the run queued is not, though C forgets that too.
+            let mut state = self.state.lock();
+            let awaited = state.io_action.is_read();
+            if awaited {
+                state.io_action = IoAction::None;
+            }
+            awaited
+        });
+        let buffer = &input.buffer[..input.received];
+        if let Some(eos) = input.terminator.take() {
+            // We can't just append the terminator: first process the received
+            // data, then add the terminator.
+            client.read_callback(StreamIoStatus::StreamIoSuccess, ReadInput::Bytes(buffer));
+            input.received = eos.len();
+            input.buffer = eos.into();
+            return true;
+        }
+        let read_more = if input.buffer.is_empty() {
+            awaited.into()
+        } else {
+            client.read_callback(
+                if input.end {
                     StreamIoStatus::StreamIoEnd
                 } else {
                     StreamIoStatus::StreamIoSuccess
                 },
                 ReadInput::Bytes(buffer),
-            );
-        }
+            )
+        };
         if read_more != 0 {
             // wait for more input
             let read_timeout_ms = {
@@ -1443,6 +1571,7 @@ impl Inner {
             self.client_name,
             self.state.lock().io_action.to_str()
         ));
+        false
     }
 
     /// `acceptEvent(mask, replytimeout_ms)`: we want to receive an event.
@@ -1469,7 +1598,7 @@ impl Inner {
 
     /// `intrCallbackInt32(data)` and `intrCallbackUInt32(data)`, as C
     /// widens each to the `unsigned long` of the event mask.
-    fn intr_callback(&self, value: &ParamValue) {
+    fn intr_callback(self: &Arc<Self>, value: &ParamValue) {
         let (name, data, shown) = match *value {
             ParamValue::Int32(v) => ("intrCallbackInt32", v as i64 as u64, v as i64),
             ParamValue::UInt32Digital(v) => ("intrCallbackUInt32", v as u64, v as i64),
@@ -1492,7 +1621,9 @@ impl Inner {
             state.event_mask = 0;
         }
         if let Some(client) = self.client() {
-            client.event_callback(StreamIoStatus::StreamIoSuccess);
+            client.driver_callback(DriverCallback::event(self.unless_released(|_, client| {
+                client.event_callback(StreamIoStatus::StreamIoSuccess);
+            })));
         }
     }
 
@@ -1568,8 +1699,20 @@ impl Inner {
 
     /// `handleRequest()`: the `pasynUser`'s `processUser`.
     fn handle_request(self: &Arc<Self>, port: &mut dyn PortCalls) {
+        let (io_action, reads) = {
+            let state = self.state.lock();
+            (state.io_action, state.reads)
+        };
+        if (io_action == IoAction::None || io_action.is_read()) && self.heard() {
+            // at the head of its queue again, if the input leaves the run
+            // waiting for more; refused, the run's timer ends it
+            return self.behind_input(reads, |me, _| {
+                if me.state.lock().io_action == IoAction::AsyncReadMore {
+                    let _ = me.queue_request(QueuePriority::High, Duration::ZERO);
+                }
+            });
+        }
         self.cancel_timer();
-        let io_action = self.state.lock().io_action;
         debug2!(format!(
             "AsynDriverInterface::handleRequest({}) {}\n",
             self.client_name,
@@ -1604,6 +1747,8 @@ impl Inner {
             self.client_name
         ));
         match io_action {
+            // the input on its way answers it
+            _ if io_action.is_read() && self.heard() => {}
             IoAction::Lock => {
                 if let Some(client) = self.client() {
                     client.lock_callback(StreamIoStatus::StreamIoTimeout);
@@ -1647,7 +1792,7 @@ impl Inner {
     }
 
     /// `exceptionHandler(exception)`
-    fn exception_handler(&self, exception: AsynException) {
+    fn exception_handler(self: &Arc<Self>, exception: AsynException) {
         debug!(format!(
             "AsynDriverInterface::exceptionHandler({}, {})\n",
             self.client_name,
@@ -1657,6 +1802,7 @@ impl Inner {
             return;
         }
         let connected = self.user.lock().is_connected().unwrap_or(false);
+        let heard = self.heard();
         let io_action = {
             let mut state = self.state.lock();
             state.connected = connected;
@@ -1674,10 +1820,16 @@ impl Inner {
             io_action.to_str()
         ));
         if connected
-            && io_action == IoAction::None
+            && (io_action == IoAction::None || heard)
             && let Some(client) = self.client()
         {
-            client.async_connect_callback(StreamIoStatus::StreamIoSuccess);
+            client.driver_callback(DriverCallback::connect(self.unless_released(
+                |me, client| {
+                    if me.state.lock().io_action == IoAction::None {
+                        client.async_connect_callback(StreamIoStatus::StreamIoSuccess);
+                    }
+                },
+            )));
         }
     }
 }
@@ -1745,6 +1897,7 @@ impl StreamBusInterface for AsynDriverInterface {
     fn release(&self) -> Released {
         // the client releases holding what it holds for `cancel_timer`
         self.0.timer.cancel();
+        self.0.released.store(true, Ordering::Relaxed);
         let events = self.0.events.lock().take();
         let octet = self.0.octet.lock().take();
         let exception = self.0.exception.lock().take();

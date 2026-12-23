@@ -1338,6 +1338,19 @@ impl<'a> InitHold<'a> {
     }
 }
 
+fn hold_for<R>(
+    db: &PvDatabase,
+    rec: &Arc<RecordCell>,
+    f: impl FnOnce(&HeldInstance<'_>) -> R,
+) -> R {
+    let gate = FrameGate::of_instance(db, rec);
+    let frame = gate.frame(rec);
+    let mut visited = ProcStack::new();
+    let r = f(&HeldInstance::entry(db, frame, &mut visited));
+    super::field_io::emit_cycle_posts(&mut frame.write());
+    r
+}
+
 impl AsyncDbHandle {
     /// Upgrade to a temporary owning [`PvDatabase`], or `None` if the
     /// database has been dropped.
@@ -1814,28 +1827,38 @@ impl AsyncDbHandle {
         + Send
         + 'static,
     ) -> crate::server::device_support::IoIntrRun {
+        let db = self.db();
+        match db.as_ref().and_then(|db| db.get_record(name.as_ref())) {
+            Some(rec) => self.run_io_intr_callback_on(rec, f),
+            None => crate::server::device_support::IoIntrRun::Refused,
+        }
+    }
+
+    fn run_io_intr_callback_on(
+        &self,
+        rec: Arc<RecordCell>,
+        f: impl FnOnce(&HeldInstance<'_>) -> crate::server::device_support::IoIntrAction
+        + Send
+        + 'static,
+    ) -> crate::server::device_support::IoIntrRun {
         use crate::server::device_support::{IoIntrAction, IoIntrRun};
-        let name = name.as_ref();
         let Some(db) = self.db() else {
             return IoIntrRun::Refused;
         };
         if !db.scan_control().dev_sup_gate().is_open() {
             return IoIntrRun::Refused;
         }
-        if let Some(rec) = db.get_record(name)
-            && rec.busy_on_this_thread()
-        {
-            let handle = self.clone();
-            let name = name.to_vec();
+        if rec.busy_on_this_thread() {
+            let (handle, own) = (self.clone(), rec.clone());
             super::owe_callback(
                 &rec,
                 Box::new(move || {
-                    let _ = handle.run_io_intr_callback_with(name, f);
+                    let _ = handle.run_io_intr_callback_on(own, f);
                 }),
             );
             return IoIntrRun::Owed;
         }
-        let scan_once = self.with_held(name, |held| {
+        let scan_once = hold_for(&db, &rec, |held| {
             let action = f(held);
             {
                 let mut instance = held.rec.write();
@@ -1848,22 +1871,17 @@ impl AsyncDbHandle {
             }
             match action {
                 IoIntrAction::Process => {
-                    let _ = held.db_process(name);
+                    let _ = held.db_process(rec.name());
                     false
                 }
                 IoIntrAction::ScanOnce => true,
                 IoIntrAction::Skip => false,
             }
         });
-        match scan_once {
-            None => IoIntrRun::Refused,
-            Some(scan_once) => {
-                if scan_once {
-                    db.scan_once(name);
-                }
-                IoIntrRun::Ran
-            }
+        if scan_once {
+            db.scan_once(rec.name().as_ref());
         }
+        IoIntrRun::Ran
     }
 
     /// [`run_io_intr_callback_with`](Self::run_io_intr_callback_with) the
@@ -1887,11 +1905,24 @@ impl AsyncDbHandle {
     /// record's own dset call, once that returns. `false` if there is no such
     /// record.
     pub fn owe_landing(&self, name: impl AsRef<[u8]>) -> bool {
-        let Some(rec) = self.db().and_then(|db| db.get_record(name.as_ref())) else {
+        self.land(name.as_ref(), false)
+    }
+
+    /// [`Self::owe_landing`], the next hold being this thread's, before the
+    /// call returns, when no thread has the set.
+    pub fn land_or_owe(&self, name: impl AsRef<[u8]>) -> bool {
+        self.land(name.as_ref(), true)
+    }
+
+    fn land(&self, name: &[u8], if_free: bool) -> bool {
+        let Some(rec) = self.db().and_then(|db| db.get_record(name)) else {
             return false;
         };
         if !rec.lock_record().held_by_this_thread() {
             super::owe_fresh_hold(&rec);
+            if if_free {
+                drop(rec.lock_record().try_acquire());
+            }
         } else if rec.busy_on_this_thread() {
             let own = rec.clone();
             super::owe_callback(&rec, Box::new(move || own.land_callback()));
@@ -1914,12 +1945,7 @@ impl AsyncDbHandle {
     ) -> Option<R> {
         let db = self.db()?;
         let rec = db.get_record(name.as_ref())?;
-        let gate = FrameGate::of_instance(&db, &rec);
-        let frame = gate.frame(&rec);
-        let mut visited = ProcStack::new();
-        let r = f(&HeldInstance::entry(&db, frame, &mut visited));
-        super::field_io::emit_cycle_posts(&mut frame.write());
-        Some(r)
+        Some(hold_for(&db, &rec, f))
     }
 
     /// The rest of a link field's `dbPutField` an entry's hold handed back

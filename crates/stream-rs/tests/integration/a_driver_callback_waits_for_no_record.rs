@@ -1,0 +1,1143 @@
+//! A bus driver's callback, whose thread may hold the port, returns while
+//! another thread holds the record: that thread may be waiting for the port
+//! in a synchronous request. The record's next hold runs the callback.
+//! `initRecord` waiting for `@init` holds no record for the same reason.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Waker};
+use std::time::{Duration, Instant};
+
+use asyn_rs::error::{AsynError, AsynResult, AsynStatus};
+use asyn_rs::interfaces::{InterfaceMask, InterfaceType};
+use asyn_rs::interpose::eos::EosInterpose;
+use asyn_rs::interpose::{EomReason, OctetReadResult};
+use asyn_rs::interrupt::InterruptValue;
+use asyn_rs::manager::{PortManager, claim_port_driver};
+use asyn_rs::param::ParamValue;
+use asyn_rs::port::{PortDriver, PortDriverBase, PortFlags, QueuePriority};
+use asyn_rs::port_handle::PortHandle;
+use asyn_rs::request::{OctetReadOp, RequestOp};
+use asyn_rs::user::AsynUser;
+use epics_base_rs::runtime::task::{
+    CallbackPriority, background_arm, sleep, spawn_background, test_block_on,
+};
+use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::ioc_builder::IocBuilder;
+use epics_base_rs::types::EpicsValue;
+use fact_budget::FACT_BUDGET;
+
+const PORT: &str = "DEV";
+
+/// A port that calls `HELLO` back inside an asynInt32 write of 1, and by
+/// another thread inside the first of 2; `GOOD` inside every octet write of
+/// `?` but the first; `HELLO;` inside the read of its reply to `A;`. In its
+/// write of `R` every callback thread is given `REC` to take, and the read
+/// after a write of `B` lasts until `go`, if there is one. A write of `P12|3`
+/// gives the next two reads `12` and `3`, which call back as asynOctetBase's do
+/// from there on, the first after `go`.
+struct Dev {
+    db: Arc<PvDatabase>,
+    go: Arc<Mutex<Option<Receiver<()>>>>,
+    asked: bool,
+    base: PortDriverBase,
+    called_back: bool,
+    pieces: VecDeque<Vec<u8>>,
+    reads: Arc<AtomicUsize>,
+    reply: &'static [u8],
+    writes: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl PortDriver for Dev {
+    fn base(&self) -> &PortDriverBase {
+        &self.base
+    }
+    fn base_mut(&mut self) -> &mut PortDriverBase {
+        &mut self.base
+    }
+    fn write_octet(&mut self, _: &mut AsynUser, data: &[u8]) -> AsynResult<usize> {
+        let mut writes = self.writes.lock().unwrap();
+        writes.push(data.to_vec());
+        if data == b"?\n" && writes.len() > 1 {
+            self.base.interrupts.notify(octet("GOOD\n"));
+        }
+        if data.starts_with(b"R") {
+            bands_take_rec(&self.db);
+        }
+        if data == b"B\n" {
+            self.asked = true;
+        }
+        if let Some(pieces) = data.strip_prefix(b"P") {
+            self.base.octet_interrupt_process = true;
+            self.pieces = pieces.split(|c| *c == b'|').map(<[u8]>::to_vec).collect();
+        }
+        if data == b"A;" {
+            self.reply = b"DONE;";
+        }
+        Ok(data.len())
+    }
+    fn read_octet(&mut self, _: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        if let Some(piece) = self.pieces.pop_front() {
+            self.wait_to_go();
+            buf[..piece.len()].copy_from_slice(&piece);
+            return OctetReadResult::ok(piece.len(), EomReason::empty());
+        }
+        if std::mem::take(&mut self.asked) {
+            self.wait_to_go();
+            self.reply = b"HELLO\n";
+        }
+        if self.reply.len() == b"DONE;".len() {
+            self.base.interrupts.notify(octet("HELLO;"));
+        }
+        if !self.reply.is_empty() {
+            let (read, rest) = self.reply.split_at(buf.len().min(self.reply.len()));
+            buf[..read.len()].copy_from_slice(read);
+            self.reply = rest;
+            return OctetReadResult::ok(read.len(), EomReason::empty());
+        }
+        OctetReadResult::failed(AsynError::Status {
+            status: AsynStatus::Timeout,
+            message: "no input".into(),
+        })
+    }
+    fn write_int32(&mut self, _: &mut AsynUser, value: i32) -> AsynResult<()> {
+        if value == 1 {
+            self.base.interrupts.notify(octet("HELLO"));
+        } else if !std::mem::replace(&mut self.called_back, true) {
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    let whole = InterruptValue {
+                        eom_reason: EomReason::END,
+                        ..octet("HELLO")
+                    };
+                    self.base.interrupts.notify(whole)
+                });
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Dev {
+    fn wait_to_go(&self) {
+        let go = self.go.lock().unwrap().take();
+        if let Some(go) = go {
+            let _ = go.recv();
+        }
+    }
+}
+
+struct Ioc {
+    /// The protocol file's, which `streamReload` reads again.
+    dir: tempfile::TempDir,
+    db: Arc<PvDatabase>,
+    port: PortHandle,
+    go: Arc<Mutex<Option<Receiver<()>>>>,
+    reads: Arc<AtomicUsize>,
+    writes: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+/// Records on [`PORT`], `beside` called with the port before their
+/// iocInit.
+async fn ioc(
+    protocol: &str,
+    records: &str,
+    can_block: bool,
+    beside: impl FnOnce(&PortHandle),
+) -> Ioc {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("p.proto"), protocol).unwrap();
+    // SAFETY: this process runs this test alone, no other thread of it yet.
+    unsafe { own_process::set_in_own_process("STREAM_PROTOCOL_PATH", dir.path()) };
+    stream_rs::asyn::register();
+
+    let interfaces = InterfaceMask::OCTET_TRANSPORT | InterfaceMask::INT32;
+    let flags = PortFlags {
+        can_block,
+        ..PortFlags::default()
+    };
+    let interrupts = InterfaceMask::OCTET | InterfaceMask::INT32;
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let mut base = PortDriverBase::new(PORT, 1, flags, interfaces, interrupts);
+    base.install_octet_interpose(Box::new(EosInterpose::default()));
+    let db = Arc::new(PvDatabase::new());
+    let go = Arc::new(Mutex::new(None));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let dev = Dev {
+        db: db.clone(),
+        go: go.clone(),
+        asked: false,
+        base,
+        called_back: false,
+        pieces: VecDeque::new(),
+        reads: reads.clone(),
+        reply: b"",
+        writes: writes.clone(),
+    };
+    let manager = PortManager::new();
+    manager
+        .register_port(
+            claim_port_driver(PORT).unwrap(),
+            dev,
+            db.scan_control().interrupt_gate(),
+        )
+        .unwrap();
+    let port = manager.find_port_handle(PORT).unwrap();
+    port.submit_blocking(RequestOp::Connect, AsynUser::new(0))
+        .unwrap();
+    beside(&port);
+
+    let builder = asyn_rs::adapter::register_asyn_device_support_for_builder(IocBuilder::new());
+    let ioc = stream_rs::dev::register(builder)
+        .with_database(db.clone())
+        .db_string(records, &HashMap::new())
+        .unwrap()
+        .build_ioc()
+        .await
+        .unwrap();
+    assert!(ioc.run().await);
+    Ioc {
+        dir,
+        db,
+        port,
+        go,
+        reads,
+        writes,
+    }
+}
+
+impl Ioc {
+    /// `held` in one hold of `record`.
+    fn while_held(&self, record: &str, held: impl FnOnce()) {
+        let hold = self.db.lock_for_put(record, "PROC", &EpicsValue::Char(1));
+        held();
+        drop(hold);
+    }
+
+    /// `callback` made on a driver's thread.
+    fn driver(&self, callback: impl FnOnce(&PortHandle) + Send + 'static) {
+        let (done, returned) = channel();
+        let port = self.port.clone();
+        std::thread::spawn(move || {
+            callback(&port);
+            let _ = done.send(());
+        });
+        returned
+            .recv_timeout(FACT_BUDGET)
+            .expect("the driver's callback waits for the record");
+    }
+
+    fn put(&self, record: &str, field: &str, value: &str) {
+        let value = EpicsValue::String(value.into());
+        let hold = self.db.lock_for_put(record, field, &value);
+        drop(
+            self.db
+                .put_record_field_from_ca_already_locked(hold, value)
+                .unwrap(),
+        );
+    }
+
+    /// C `dbPut`, which waits for no cycle in progress as [`Self::put`] does.
+    fn db_put(&self, record: &str, field: &str, value: &str) {
+        let value = EpicsValue::String(value.into());
+        let hold = self.db.lock_for_put(record, field, &value);
+        self.db.put_pv_already_locked(hold, value).unwrap();
+    }
+
+    fn get(&self, pv: &str) -> String {
+        self.db.get_pv(pv).unwrap().text_g().to_string()
+    }
+
+    /// `streamReload(record)` with `protocol` in its file, on a thread of its
+    /// own, and its output once it is done; back when the record's report
+    /// shows `flag`.
+    fn reload(&self, record: &'static str, protocol: &str, flag: &str) -> Reload {
+        std::fs::write(self.dir.path().join("p.proto"), protocol).unwrap();
+        let (done, output) = channel();
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            stream_rs::epics::stream_reload(Some(record), &mut out);
+            let _ = done.send(String::from_utf8(out).unwrap());
+        });
+        wait_until(flag, || {
+            let mut report = Vec::new();
+            stream_rs::epics::stream_report_record(Some(record), &mut report);
+            String::from_utf8_lossy(&report).contains(flag)
+        });
+        Reload(output)
+    }
+
+    async fn until(&self, pv: &str, value: &str) {
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+        while self.get(pv) != value {
+            assert!(Instant::now() < deadline, "{pv} stays {}", self.get(pv));
+            sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+
+struct Reload(Receiver<String>);
+
+impl Reload {
+    fn output(self) -> String {
+        self.0
+            .recv_timeout(FACT_BUDGET)
+            .expect("streamReload hangs")
+    }
+}
+
+/// Until `met`, which [`FACT_BUDGET`] is for; `what` says what did not come.
+fn wait_until(what: &str, met: impl Fn() -> bool) {
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+    while !met() {
+        assert!(Instant::now() < deadline, "never came: {what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn octet(text: &str) -> InterruptValue {
+    InterruptValue {
+        value: ParamValue::Octet(text.as_bytes().into()),
+        iface: Some(InterfaceType::Octet),
+        eom_reason: EomReason::empty(),
+        ..Default::default()
+    }
+}
+
+/// asynGpib's SRQ on `ASYN_REASON_SIGNAL` (asynGpib.c:293-295).
+fn event(value: i32) -> InterruptValue {
+    InterruptValue {
+        reason: -1i32 as usize,
+        value: ParamValue::Int32(value),
+        iface: Some(InterfaceType::Int32),
+        ..Default::default()
+    }
+}
+
+/// `REC` on I/O Intr running protocol `p`, and `N` counting its cycles.
+const RECORDS: &str = r#"
+record(stringin, "REC") { field(DTYP, "stream") field(INP, "@p.proto p DEV 0")
+    field(SCAN, "I/O Intr") field(FLNK, "N") }
+record(calc, "N") { field(CALC, "VAL+1") }
+"#;
+
+/// Each piece of an input is taken in the order the driver gave it.
+#[test]
+fn input_in_pieces() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = ioc("Terminator = LF; p { in \"%s\"; }", RECORDS, false, |_| {}).await;
+        let pieces = |port: &PortHandle| {
+            port.interrupts().notify(octet("HEL"));
+            port.interrupts().notify(octet("LO\n"));
+        };
+        ioc.while_held("REC", || ioc.driver(pieces));
+        ioc.until("REC", "HELLO").await;
+        ioc.until("N", "1").await;
+    });
+}
+
+#[test]
+fn an_event() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = ioc("p { event(4); }", RECORDS, false, |_| {}).await;
+        ioc.while_held("REC", || {
+            ioc.driver(|port| port.interrupts().notify(event(4)))
+        });
+        ioc.until("N", "1").await;
+    });
+}
+
+/// The event a run waited for came before the start that replaces the run,
+/// SCAN put to I/O Intr over a run PROC started: it is not lost.
+#[test]
+fn an_event_before_a_restart() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let records = RECORDS.replace("field(SCAN, \"I/O Intr\") ", "");
+        let ioc = ioc("p { event(4); }", &records, false, |_| {}).await;
+        ioc.while_held("REC", || {
+            ioc.put("REC", "PROC", "1");
+            ioc.driver(|port| port.interrupts().notify(event(4)));
+            ioc.db_put("REC", "SCAN", "I/O Intr");
+        });
+        ioc.until("N", "1").await;
+    });
+}
+
+/// Input that no run waited for is not the reply of the next.
+#[test]
+fn input_before_a_start_is_not_its_reply() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let protocol = "Terminator = LF; p { out \"?\"; in \"%s\"; }";
+        let ioc = ioc(protocol, RECORDS, true, |_| {}).await;
+        // only a record that was on I/O Intr hears input it did not ask for
+        ioc.put("REC", "SCAN", "Passive");
+        ioc.until("N", "1").await;
+        ioc.put("REC", "PROC", "1");
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.get("REC"), "GOOD");
+        ioc.while_held("REC", || {
+            ioc.driver(|port| port.interrupts().notify(octet("STALE\n")));
+            ioc.put("REC", "PROC", "1");
+        });
+        ioc.until("N", "3").await;
+        assert_eq!(
+            (ioc.get("REC"), ioc.get("REC.SEVR")),
+            ("GOOD".into(), NO_ALARM.into())
+        );
+    });
+}
+
+/// Input behind the one whose match restarts the run comes after the start.
+#[test]
+fn input_behind_one_that_restarts_the_run() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let records = format!(
+            r#"{RECORDS}record(stringin, "S") {{ field(FLNK, "OFF") }}
+record(stringout, "OFF") {{ field(VAL, "Passive") field(OUT, "REC.SCAN") field(FLNK, "ON") }}
+record(stringout, "ON") {{ field(VAL, "I/O Intr") field(OUT, "REC.SCAN") field(FLNK, "NS") }}
+record(calc, "NS") {{ field(CALC, "VAL+1") }}
+"#
+        );
+        let protocol = "Terminator = LF; p { in \"%(S.VAL)s\"; }";
+        let ioc = ioc(protocol, &records, false, |_| {}).await;
+        ioc.while_held("REC", || {
+            ioc.driver(|port| {
+                port.interrupts().notify(octet("A\n"));
+                port.interrupts().notify(octet("B\n"));
+            })
+        });
+        ioc.until("NS", "2").await;
+        assert_eq!(ioc.get("S"), "B");
+    });
+}
+
+fn reconnect(port: &PortHandle) {
+    for op in [RequestOp::Disconnect, RequestOp::Connect] {
+        port.submit_blocking(op, AsynUser::new(0)).unwrap();
+    }
+}
+
+/// A reconnect belongs to no run: it starts the `@init` handler.
+#[test]
+fn a_reconnect() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let records = r#"
+record(stringout, "REC") { field(DTYP, "stream") field(OUT, "@p.proto p DEV 0") }
+"#;
+        let ioc = ioc(
+            "p { @init { out \"I\"; } out \"P\"; }",
+            records,
+            true,
+            |_| {},
+        )
+        .await;
+        assert_eq!(*ioc.writes.lock().unwrap(), [b"I"]);
+        ioc.while_held("REC", || ioc.driver(reconnect));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+        while ioc.writes.lock().unwrap().len() < 2 {
+            assert!(Instant::now() < deadline, "no @init");
+            sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(*ioc.writes.lock().unwrap(), [b"I", b"I"]);
+    });
+}
+
+/// Input whose run ended in the hold it waited out is dropped, as C's
+/// `readCallback` drops it once `finishProtocol` cleared `AcceptInput`: of
+/// the inputs 1 and 2, only 2 reaches the run started after 1 came.
+#[test]
+fn input_of_an_ended_run_is_dropped() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let records = format!("{RECORDS}record(calc, \"SUM\") {{ field(CALC, \"VAL+A\") }}\n");
+        let protocol = "Terminator = LF; p { in \"%(SUM.A)d\"; }";
+        let ioc = ioc(protocol, &records, false, |_| {}).await;
+        ioc.while_held("REC", || {
+            ioc.driver(|port| port.interrupts().notify(octet("1\n")));
+            ioc.put("REC", "SCAN", "Passive");
+            ioc.put("REC", "SCAN", "I/O Intr");
+        });
+        ioc.port.interrupts().notify(octet("2\n"));
+        ioc.until("SUM.A", "2").await;
+        ioc.until("SUM", "2").await;
+    });
+}
+
+/// Input that comes in the record's cycle, its run done and the next not
+/// started, is the next one's: the first of two messages in a row does not
+/// cost the second.
+#[test]
+fn input_before_the_next_run_is_kept() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let records = r#"
+record(stringin, "REC") { field(DTYP, "stream") field(INP, "@p.proto p DEV 0")
+    field(SCAN, "I/O Intr") field(FLNK, "N") }
+record(calc, "N") { field(CALC, "VAL+1") field(FLNK, "GO") }
+record(longout, "GO") { field(DTYP, "asynInt32") field(OUT, "@asyn(DEV,0)")
+    field(VAL, "2") }
+"#;
+        let ioc = ioc("p { in \"%5c\"; }", records, false, |_| {}).await;
+        ioc.port.interrupts().notify(octet("FIRST"));
+        ioc.until("REC", "HELLO").await;
+        ioc.until("N", "2").await;
+    });
+}
+
+/// `REC` counting in `N` as [`RECORDS`], of a number.
+const NUMBER: &str = r#"
+record(longin, "REC") { field(DTYP, "stream") field(INP, "@p.proto p DEV 0")
+    field(SCAN, "I/O Intr") field(FLNK, "N") }
+record(calc, "N") { field(CALC, "VAL+1") }
+"#;
+
+/// `SEVR` as [`Ioc::get`] reads it.
+const NO_ALARM: &str = "0";
+const INVALID: &str = "3";
+const UDF_ALARM: &str = "17";
+
+/// The callbacks kept for one run, C's `callbackQueueSize`.
+const KEPT: usize = epics_base_rs::runtime::background::DEFAULT_QUEUE_SIZE;
+
+/// `last` after so many zeros that the driver calls back `pieces` times.
+fn number(pieces: usize, last: &'static str) -> impl FnOnce(&PortHandle) {
+    move |port| {
+        for _ in 1..pieces {
+            port.interrupts().notify(octet("0"));
+        }
+        port.interrupts().notify(octet(last));
+    }
+}
+
+/// All the pieces kept for a run reach it.
+#[test]
+fn as_much_input_as_is_kept() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = ioc("Terminator = LF; p { in \"%d\"; }", NUMBER, false, |_| {}).await;
+        ioc.while_held("REC", || ioc.driver(number(KEPT, "7\n")));
+        ioc.until("N", "1").await;
+        assert_eq!(
+            (ioc.get("REC"), ioc.get("REC.SEVR")),
+            ("7".into(), NO_ALARM.into())
+        );
+    });
+}
+
+/// Input past what is kept ends the run as a failed read does: no value is
+/// made of what is left, and the next message is read whole.
+fn input_is_lost(pieces: usize) {
+    test_block_on(async {
+        let ioc = ioc("Terminator = LF; p { in \"%d\"; }", NUMBER, false, |_| {}).await;
+        ioc.while_held("REC", || ioc.driver(number(pieces, "7\n")));
+        ioc.until("N", "1").await;
+        assert_eq!(
+            (ioc.get("REC"), ioc.get("REC.SEVR")),
+            ("0".into(), INVALID.into())
+        );
+        ioc.port.interrupts().notify(octet("5\n"));
+        ioc.until("N", "2").await;
+        assert_eq!(
+            (ioc.get("REC"), ioc.get("REC.SEVR")),
+            ("5".into(), NO_ALARM.into())
+        );
+    });
+}
+
+#[test]
+fn one_input_more_than_is_kept() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    input_is_lost(KEPT + 1);
+}
+
+#[test]
+fn a_flood_of_input() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    input_is_lost(3 * KEPT);
+}
+
+/// Input that comes after an aborted run is not the next one's.
+#[test]
+fn input_after_an_abort_is_dropped() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let records = format!("{RECORDS}record(calc, \"SUM\") {{ field(CALC, \"VAL+A\") }}\n");
+        let protocol = "Terminator = LF; p { in \"%(SUM.A)d\"; }";
+        let ioc = ioc(protocol, &records, false, |_| {}).await;
+        ioc.while_held("REC", || {
+            ioc.put("REC", "SCAN", "Passive");
+            ioc.driver(|port| port.interrupts().notify(octet("1\n")));
+            ioc.put("REC", "SCAN", "I/O Intr");
+        });
+        ioc.port.interrupts().notify(octet("2\n"));
+        ioc.until("SUM.A", "2").await;
+        ioc.until("SUM", "2").await;
+    });
+}
+
+/// The input of a run that ended takes no room from the next run's.
+#[test]
+fn input_kept_for_a_run_that_ended() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = ioc("Terminator = LF; p { in \"%d\"; }", NUMBER, false, |_| {}).await;
+        ioc.while_held("REC", || {
+            ioc.driver(number(KEPT, "3\n"));
+            ioc.put("REC", "SCAN", "Passive");
+            ioc.put("REC", "SCAN", "I/O Intr");
+            ioc.driver(number(KEPT, "7\n"));
+        });
+        ioc.until("N", "1").await;
+        assert_eq!(
+            (ioc.get("REC"), ioc.get("REC.SEVR")),
+            ("7".into(), NO_ALARM.into())
+        );
+    });
+}
+
+/// Input that comes while the run waits for its put to a link field, whose
+/// target another thread holds, is taken once the put is made.
+#[test]
+fn input_during_a_link_put() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let records = format!("{RECORDS}record(ao, \"T\") {{ }}\nrecord(ao, \"TO\") {{ }}\n");
+        let protocol = "Terminator = LF; p { in \"%(T.FLNK)s\"; in \"%s\"; }";
+        let ioc = ioc(protocol, &records, false, |_| {}).await;
+        let both = |port: &PortHandle| {
+            port.interrupts().notify(octet("TO\n"));
+            port.interrupts().notify(octet("HELLO\n"));
+        };
+        ioc.while_held("T", || ioc.driver(both));
+        ioc.until("REC", "HELLO").await;
+        assert_eq!(ioc.get("T.FLNK"), "TO");
+        ioc.until("N", "1").await;
+    });
+}
+
+/// The driver's thread holds the record itself: `GO` writes to the port in
+/// the lock set `REC` is in.
+#[test]
+fn input_from_a_write_of_the_same_lock_set() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let records = format!(
+            r#"{RECORDS}record(longout, "GO") {{ field(DTYP, "asynInt32")
+    field(OUT, "@asyn(DEV,0)") field(FLNK, "N") }}
+"#
+        );
+        let ioc = ioc("p { in \"%5c\"; }", &records, false, |_| {}).await;
+        ioc.db
+            .put_record_field_from_ca_no_notify("GO", "VAL", EpicsValue::Long(1))
+            .await
+            .unwrap();
+        ioc.until("REC", "HELLO").await;
+        ioc.until("N", "2").await;
+    });
+}
+
+/// The next thing every callback thread does is take `REC`.
+fn bands_take_rec(db: &Arc<PvDatabase>) {
+    background_arm();
+    for band in [
+        CallbackPriority::Low,
+        CallbackPriority::Medium,
+        CallbackPriority::High,
+    ] {
+        let db = db.clone();
+        drop(spawn_background(band, async move {
+            drop(db.lock_for_put("REC", "PROC", &EpicsValue::Char(1)));
+        }));
+    }
+}
+
+/// `f`, whose thread waits for the end of an `@init` run.
+fn within_budget(f: impl FnOnce() + Send + 'static) {
+    let (done, is_done) = channel();
+    std::thread::spawn(move || {
+        f();
+        let _ = done.send(());
+    });
+    is_done
+        .recv_timeout(FACT_BUDGET)
+        .expect("iocInit waits for @init for good");
+}
+
+/// The wait for `@init` ends with the event it waits for, and lets the
+/// callback take the record.
+#[test]
+fn an_event_in_init() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let (built, is_built) = channel::<()>();
+    let signaller = Arc::new(Mutex::new(None));
+    let signals = signaller.clone();
+    within_budget(move || {
+        test_block_on(async {
+            let protocol = "p { @init { event(4); } event(4); }";
+            ioc(protocol, RECORDS, false, |port| {
+                let port = port.clone();
+                *signals.lock().unwrap() = Some(std::thread::spawn(move || {
+                    while let Err(TryRecvError::Empty) = is_built.try_recv() {
+                        port.interrupts().notify(event(4));
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }));
+            })
+            .await;
+        });
+    });
+    drop(built);
+    signaller.lock().unwrap().take().unwrap().join().unwrap();
+}
+
+/// The iocInit of `protocol`, whose `@init` writes `writes`, the first with
+/// every callback thread taking the record from there on.
+fn init_beside_the_bands(protocol: &'static str, writes: &'static [&'static [u8]]) {
+    within_budget(move || {
+        test_block_on(async {
+            let ioc = ioc(protocol, RECORDS, true, |_| {}).await;
+            assert_eq!(*ioc.writes.lock().unwrap(), writes);
+        });
+    });
+}
+
+/// The callback thread the timer of a `wait` needs may be taking the record.
+#[test]
+fn a_wait_in_init() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    init_beside_the_bands(
+        "p { @init { out \"R\"; wait 10; out \"I\"; } in \"%s\"; }",
+        &[b"R", b"I"],
+    );
+}
+
+/// So may the one the bus interface's timer needs, whose event never comes.
+#[test]
+fn an_event_timeout_in_init() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    init_beside_the_bands(
+        "p { @init { out \"R\"; event(4) 10; out \"I\"; } in \"%s\"; }",
+        &[b"R"],
+    );
+}
+
+/// `REC` passive, for the reloads.
+const PASSIVE: &str = r#"
+record(longout, "REC") { field(DTYP, "stream") field(OUT, "@p.proto p DEV 0") }
+"#;
+
+#[test]
+fn a_wait_in_the_init_of_a_reload() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = ioc("p { out \"%d\"; }", PASSIVE, true, |_| {}).await;
+        let protocol = "p { @init { out \"R\"; wait 10; } out \"%d\"; }";
+        let reload = ioc.reload("REC", protocol, "REC");
+        assert_eq!(reload.output(), "REC: Protocol reloaded\n");
+        assert_eq!(*ioc.writes.lock().unwrap(), [b"R"]);
+    });
+}
+
+/// `B`, in `A`'s lock set, has the port `A`'s `@init` waits for: `B`'s input
+/// takes the set, which the wait must not hold.
+#[test]
+fn a_neighbour_has_the_port_the_init_of_a_reload_waits_for() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let records = r#"
+record(stringin, "A") { field(DTYP, "stream") field(INP, "@p.proto a DEV 0") }
+record(stringin, "B") { field(DTYP, "stream") field(INP, "@p.proto b DEV 0")
+    field(FLNK, "A") }
+"#;
+        let protocol = "Terminator = LF; a { @init { out \"I\"; } in \"%s\"; }
+b { out \"B\"; in \"%s\"; }";
+        let ioc = ioc(protocol, records, true, |_| {}).await;
+        let (go, wait) = channel();
+        *ioc.go.lock().unwrap() = Some(wait);
+        ioc.put("B", "PROC", "1");
+        wait_until("B's write", || {
+            ioc.writes.lock().unwrap().last().unwrap() == b"B\n"
+        });
+        let reload = ioc.reload("A", protocol, "LockPending");
+        go.send(()).unwrap();
+        assert_eq!(reload.output(), "A: Protocol reloaded\n");
+        ioc.until("B", "HELLO").await;
+    });
+}
+
+/// The reloaded protocol of [`PASSIVE`]'s `REC`, whose `@init` waits for an
+/// event that comes only when a test makes it.
+const WAITS: &str = "p { @init { event(4); } out \"%d\"; }";
+
+/// A process takes the place of the `@init` run a reload waits for, as in C,
+/// where the reload then waits for good.
+#[test]
+fn a_process_in_the_init_of_a_reload() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = ioc("p { out \"%d\"; }", PASSIVE, true, |_| {}).await;
+        let reload = ioc.reload("REC", WAITS, "AcceptEvent");
+        ioc.put("REC", "VAL", "7");
+        assert_eq!(reload.output(), "REC: Protocol reloaded\n");
+        wait_until("REC's write", || *ioc.writes.lock().unwrap() == [b"7"]);
+        ioc.until("REC.SEVR", "0").await;
+    });
+}
+
+/// So does the run a put of SCAN to I/O Intr starts.
+#[test]
+fn scan_io_intr_in_the_init_of_a_reload() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let records = RECORDS.replace("field(SCAN, \"I/O Intr\")", "");
+        let ioc = ioc("p { in \"%5c\"; }", &records, false, |_| {}).await;
+        let protocol = "p { @init { event(4); } in \"%5c\"; }";
+        let reload = ioc.reload("REC", protocol, "AcceptEvent");
+        ioc.put("REC", "SCAN", "I/O Intr");
+        assert_eq!(reload.output(), "REC: Protocol reloaded\n");
+        ioc.driver(|port| port.interrupts().notify(octet("HELLO")));
+        ioc.until("REC", "HELLO").await;
+    });
+}
+
+/// A put of SCAN away from I/O Intr aborts the run, which fails the reload
+/// as in C.
+#[test]
+fn scan_passive_in_the_init_of_a_reload() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = ioc("p { in \"%5c\"; }", RECORDS, false, |_| {}).await;
+        let protocol = "p { @init { event(4); } in \"%5c\"; }";
+        let reload = ioc.reload("REC", protocol, "AcceptEvent");
+        ioc.put("REC", "SCAN", "Passive");
+        assert_eq!(reload.output(), "");
+        assert_eq!(ioc.get("REC.STAT"), UDF_ALARM);
+    });
+}
+
+/// PROC stays 2 in a disabled record, which the end of a waited `@init` run
+/// must not take for the end of a cycle's.
+#[test]
+fn proc_2_of_a_disabled_record_in_the_init_of_a_reload() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = ioc("p { out \"%d\"; }", PASSIVE, false, |_| {}).await;
+        ioc.put("REC", "DISV", "0");
+        let reload = ioc.reload("REC", WAITS, "AcceptEvent");
+        ioc.put("REC", "PROC", "2");
+        assert_eq!(ioc.get("REC.PROC"), "2");
+        ioc.driver(|port| port.interrupts().notify(event(4)));
+        assert_eq!(reload.output(), "REC: Protocol reloaded\n");
+    });
+}
+
+/// `A`'s read sets the port's terminator to its own as long as it lasts, and
+/// `B`, whose protocol sets none, ends its input at the terminator the port
+/// had when the input came, as C does by asking for it in the interrupt.
+#[test]
+fn input_ends_at_the_terminator_it_came_with() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let records = r#"
+record(stringin, "A") { field(DTYP, "stream") field(INP, "@p.proto a DEV 0") }
+record(stringin, "B") { field(DTYP, "stream") field(INP, "@p.proto b DEV 0")
+    field(SCAN, "I/O Intr") }
+"#;
+        let protocol = "a { Terminator = \";\"; out \"A\"; in \"%s\"; } b { in \"%s\"; }";
+        let ioc = ioc(protocol, records, true, |_| {}).await;
+        ioc.while_held("B", || {
+            ioc.put("A", "PROC", "1");
+            // A's read done, and the port's terminator restored behind it
+            let read = || {
+                let eos = ioc.port.get_input_eos(&AsynUser::new(0)).unwrap();
+                ioc.get("A") == "DONE" && eos.is_empty()
+            };
+            wait_until("A's reply", read);
+        });
+        ioc.until("B", "HELLO").await;
+    });
+}
+
+/// `REC` passive, of [`NUMBER`], its first input behind it: it still hears the
+/// port. The port has `pieces`, and the test ends its next read with what it
+/// is given.
+async fn hearing(commands: &str, pieces: &[u8]) -> (Ioc, Sender<()>) {
+    let protocol = format!(
+        "Terminator = LF; LockTimeout = 100000; ReplyTimeout = 100000; ReadTimeout = 100000;
+        p {{ {commands} }}"
+    );
+    let ioc = ioc(&protocol, NUMBER, true, |_| {}).await;
+    ioc.put("REC", "SCAN", "Passive");
+    // the end of the I/O Intr run processes it once more, as in C
+    ioc.until("N", "1").await;
+    let write = RequestOp::OctetWrite {
+        data: pieces.to_vec(),
+    };
+    ioc.port.submit_blocking(write, AsynUser::new(0)).unwrap();
+    let (go, wait) = channel();
+    *ioc.go.lock().unwrap() = Some(wait);
+    (ioc, go)
+}
+
+impl Ioc {
+    /// The port's queue is empty.
+    fn port_idle(port: &PortHandle) {
+        let last = AsynUser::new(0).with_priority(QueuePriority::Low);
+        port.submit_blocking(RequestOp::GetInputEos, last).unwrap();
+    }
+
+    /// `REC` processed while the port is in a read of another client.
+    fn process_behind_a_read(&self) {
+        let port = self.port.clone();
+        std::thread::spawn(move || {
+            port.submit_octet_read_blocking(OctetReadOp::Read { buf_size: 1 }, AsynUser::new(0))
+        });
+        self.in_a_read();
+        self.put("REC", "PROC", "1");
+    }
+
+    fn in_a_read(&self) {
+        wait_until("the port's read", || self.go.lock().unwrap().is_none());
+    }
+}
+
+/// `value` of what `REC` reads itself, held from before its first input until
+/// it has read all: C's readHandler ignores what the interrupt gave.
+fn own_input_is_taken_once(commands: &'static str, pieces: &'static [u8], value: &'static str) {
+    test_block_on(async {
+        let (ioc, go) = hearing(commands, pieces).await;
+        ioc.put("REC", "PROC", "1");
+        ioc.in_a_read();
+        ioc.while_held("REC", || {
+            go.send(()).unwrap();
+            ioc.driver(Ioc::port_idle);
+        });
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.get("REC"), value);
+        assert_eq!(ioc.get("REC.SEVR"), NO_ALARM);
+    });
+}
+
+#[test]
+fn own_input_in_pieces_is_taken_once() {
+    if !crate::common::ran_in_own_process() {
+        own_input_is_taken_once("in \"%d\";", b"P12|3\n", "123");
+    }
+}
+
+#[test]
+fn own_input_before_an_output_is_taken_once() {
+    if !crate::common::ran_in_own_process() {
+        own_input_is_taken_once("in \"%d\"; out \"P12\"; in \"%d\";", b"P5\n", "12");
+    }
+}
+
+/// Two replies in one read, of which the second `in` waits for the later.
+#[test]
+fn own_input_for_two_ins_is_taken_once() {
+    if !crate::common::ran_in_own_process() {
+        own_input_is_taken_once("in \"5\"; in \"%d\";", b"P5\n|6\n", "6");
+    }
+}
+
+/// The port finds the end of the input before `REC` is given the input.
+#[test]
+fn a_read_timeout_behind_a_piece_of_an_input() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let (ioc, go) = hearing("in \"%d\"; @readtimeout { out \"T\"; }", b"P12").await;
+        ioc.put("REC", "PROC", "1");
+        ioc.in_a_read();
+        ioc.while_held("REC", || {
+            go.send(()).unwrap();
+            ioc.driver(Ioc::port_idle);
+        });
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.writes.lock().unwrap().last().unwrap(), b"T\n");
+    });
+}
+
+/// The port is connected again before `REC` is given the input its run ends
+/// with: C's driver's thread has ended the run by then.
+#[test]
+fn a_reconnect_behind_the_last_input() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let (ioc, go) = hearing("@init { out \"I\"; } in \"%d\";", b"P5\n").await;
+        ioc.put("REC", "PROC", "1");
+        ioc.in_a_read();
+        ioc.while_held("REC", || {
+            go.send(()).unwrap();
+            ioc.driver(|port| {
+                Ioc::port_idle(port);
+                reconnect(port);
+            });
+        });
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.get("REC"), "5");
+        wait_until("@init", || {
+            ioc.writes.lock().unwrap().last().unwrap() == b"I\n"
+        });
+    });
+}
+
+/// The port serves `REC`'s read while `REC` has yet to be given what another
+/// client's read called back: `reads` in all until `REC` has `value`.
+fn a_read_behind_its_input(pieces: &'static [u8], value: &'static str, reads: usize) {
+    test_block_on(async {
+        let (ioc, go) = hearing("in \"%d\";", pieces).await;
+        let before = ioc.reads.load(Ordering::Relaxed);
+        ioc.process_behind_a_read();
+        ioc.while_held("REC", || {
+            go.send(()).unwrap();
+            ioc.driver(Ioc::port_idle);
+        });
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.get("REC"), value);
+        Ioc::port_idle(&ioc.port);
+        assert_eq!(ioc.reads.load(Ordering::Relaxed) - before, reads);
+    });
+}
+
+/// The read is of no more use.
+#[test]
+fn a_read_behind_all_of_its_input() {
+    if !crate::common::ran_in_own_process() {
+        a_read_behind_its_input(b"P5\n", "5", 1);
+    }
+}
+
+/// The read gets the rest, then finds that there is no more.
+#[test]
+fn a_read_behind_a_piece_of_its_input() {
+    if !crate::common::ran_in_own_process() {
+        a_read_behind_its_input(b"P1|2\n", "12", 3);
+    }
+}
+
+/// Another client's read gives the rest too, before `REC`'s is served.
+#[test]
+fn a_read_behind_two_pieces_of_its_input() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let (ioc, go) = hearing("in \"%d\";", b"P1|2\n").await;
+        ioc.process_behind_a_read();
+        let (rest, wait) = channel();
+        // the next read is another client's as well, and ends with `rest`
+        let user = AsynUser::new(0).with_priority(QueuePriority::High);
+        let read = OctetReadOp::Read { buf_size: 1 };
+        let mut next = pin!(ioc.port.submit_octet_read(read, user));
+        let mut unwoken = Context::from_waker(Waker::noop());
+        assert!(next.as_mut().poll(&mut unwoken).is_pending());
+        ioc.while_held("REC", || {
+            *ioc.go.lock().unwrap() = Some(wait);
+            go.send(()).unwrap();
+            ioc.in_a_read();
+        });
+        ioc.while_held("REC", || {
+            rest.send(()).unwrap();
+            ioc.driver(Ioc::port_idle);
+        });
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.get("REC"), "12");
+        assert_eq!(ioc.get("REC.SEVR"), NO_ALARM);
+    });
+}
+
+/// Input that comes while `REC` waits for the port to write takes nothing
+/// from it. C forgets the request, and the record stays active for good.
+fn an_output_behind_input(pieces: &'static [u8], value: &'static str) {
+    test_block_on(async {
+        // the read that got `X` empties the port of what follows it
+        let (ioc, go) = hearing("in \"X\"; out \"P7\"; in \"%d\";", pieces).await;
+        ioc.put("REC", "PROC", "1");
+        ioc.in_a_read();
+        go.send(()).unwrap();
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.get("REC"), value);
+        let writes = ioc.writes.lock().unwrap();
+        assert_eq!(writes.last().unwrap(), b"P7\n");
+    });
+}
+
+/// It is early input, as in C.
+#[test]
+fn an_output_behind_a_line() {
+    if !crate::common::ran_in_own_process() {
+        an_output_behind_input(b"PX\n|5\n", "5");
+    }
+}
+
+#[test]
+fn an_output_behind_an_empty_input() {
+    if !crate::common::ran_in_own_process() {
+        an_output_behind_input(b"PX\n|", "7");
+    }
+}

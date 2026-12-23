@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 
 use epics_base_rs::server::builtin_devices::timestamp::epics_time_to_strftime_in;
@@ -517,7 +517,7 @@ pub struct JsonLog {
     /// `threadId`, never cleared.
     thread: Mutex<Option<JoinHandle<()>>>,
     task_stopper: AtomicBool,
-    log_pv: Mutex<Option<LogPv>>,
+    log_pv: Mutex<Option<Arc<LogPv>>>,
     total_count: AtomicI32,
     metadata: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
     listener: PutLogAs,
@@ -785,12 +785,12 @@ impl JsonLog {
         if addr.char_view {
             field.push('$');
         }
-        *lock(&self.log_pv) = Some(LogPv {
+        *lock(&self.log_pv) = Some(Arc::new(LogPv {
             db: db.clone(),
             record: addr.record.as_bytes().to_vec(),
             field,
             chars: addr.field_type == DbfCode::Char,
-        });
+        }));
         CA_PUT_LOG_SUCCESS
     }
 
@@ -853,8 +853,8 @@ impl JsonLog {
     /// C `logToPV` (`caPutJsonLogTask.cpp:711-733`): a char PV takes the text
     /// without its NUL, any other one string.
     fn log_to_pv(&self, msg: &[u8]) {
-        let pv = lock(&self.log_pv);
-        let Some(pv) = pv.as_ref() else {
+        // Not held across the put, whose processing may initialize anew.
+        let Some(pv) = lock(&self.log_pv).clone() else {
             return;
         };
         let value = if pv.chars {
@@ -884,7 +884,6 @@ mod tests {
     use super::*;
     use crate::task::FieldId;
     use epics_base_rs::types::WallTime;
-    use std::sync::Arc;
 
     const T: (u64, u32) = (1_700_000_000, 123_456_789);
 
@@ -1315,6 +1314,65 @@ mod tests {
         // :242-251 and caPutLogAs.c:98-109.
         log.stop();
         errlog_flush_and_check(&errlog, "caPutLog: disabled\n");
+    }
+
+    /// The log PV's processing may configure the logger anew. Boundaries: it
+    /// sets a log PV, then none.
+    #[epics_base_rs::epics_test]
+    async fn the_log_pvs_processing_initializes_the_logger() {
+        if own_process::rerun_with_env(&[(EPICS_AS_PUT_JSON_LOG_PV, Some("CPJ:LOG"))]) {
+            return;
+        }
+        let server = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = format!("127.0.0.1:{}", server.local_addr().unwrap().port());
+        let clients: &'static Clients = Box::leak(Box::new(Clients::new()));
+        let log: &'static JsonLog = Box::leak(Box::new(JsonLog::new(clients).unwrap()));
+        let initialize =
+            move |db: &PvDatabase| log.initialize(db, Some(addr.as_bytes()), CA_PUT_LOG_ALL, 0.01);
+        let ioc = Arc::new(OnceLock::<Arc<PvDatabase>>::new());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let processed = AtomicI32::new(0);
+        let (its_ioc, again) = (Arc::clone(&ioc), initialize.clone());
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .register_subroutine("onPut", move |_| {
+                let _ = tx.send(match processed.fetch_add(1, Ordering::Relaxed) {
+                    0 => again(its_ioc.get().expect("started after")),
+                    _ => again(&PvDatabase::new()),
+                });
+                Ok(0)
+            })
+            .db_string(
+                r#"record(waveform, "CPJ:LOG") {
+                       field(FTVL, "CHAR") field(NELM, "1024") field(FLNK, "CPJ:SUB")
+                   }
+                   record(sub, "CPJ:SUB") { field(SNAM, "onPut") }"#,
+                &Default::default(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.acf().store(Some(Arc::new(
+            epics_base_rs::server::access_security::parse_acf(
+                "ASG(DEFAULT) { RULE(1, WRITE, TRAPWRITE) }",
+            )
+            .unwrap(),
+        )));
+        let _ = ioc.set(Arc::clone(&db));
+        let db2 = Arc::clone(&db);
+        let status = std::thread::spawn(move || initialize(&db2)).join().unwrap();
+        assert_eq!(status, CA_PUT_LOG_SUCCESS);
+
+        for what in ["a log PV", "none"] {
+            log.add_put_to_queue(put("REC", DbfCode::Double, double(1.0), double(2.5)));
+            assert_eq!(
+                rx.recv_timeout(fact_budget::FACT_BUDGET),
+                Ok(CA_PUT_LOG_SUCCESS),
+                "{what}"
+            );
+        }
+        assert!(lock(&log.log_pv).is_none());
+        log.stop();
     }
 
     /// C callocs the queue (`osdMessageQueue.cpp`), so a size is room the

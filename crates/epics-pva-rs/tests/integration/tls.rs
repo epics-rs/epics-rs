@@ -1382,7 +1382,7 @@ async fn every_interface_serves_tls_on_the_port_searches_name() {
 
         for &(interface, lease) in &interfaces {
             let reached = match interface {
-                ip if ip == any4 => vec![v4(1), v4(3)],
+                ip if ip == any4 => vec![v4(1), v4(2)],
                 ip if ip == any6 => vec![v4(1), v6],
                 ip => vec![ip],
             };

@@ -1276,6 +1276,15 @@ impl PortPost {
     pub fn throttled(&self, array: &NDArray) -> bool {
         self.hand_on.as_ref().is_some_and(|h| h.throttled(array))
     }
+
+    /// C `asynPrint` of `line` on the port, at once: for a thread of the
+    /// plugin's own, whose lines no frame or write carries.
+    #[track_caller]
+    pub fn print(&self, mask: TraceMask, line: &str) {
+        if let Some(port) = &self.port {
+            port.trace().output(port.port_name(), mask, line);
+        }
+    }
 }
 
 impl ParamPost for PortPost {

@@ -353,19 +353,36 @@ fn grid_tile(
 
 /// The one way the SWMR writer flushes: the grid chunks changed since the
 /// last flush are written first, so a reader never sees a grid lag its data.
-fn flush_swmr_writer(
+/// A failure carries the line C prints for each of `detectors`, the datasets
+/// it was asked to flush (`NDFileHDF5Dataset::flushDataset`,
+/// NDFileHDF5Dataset.cpp:395-400).
+fn flush_swmr_writer<'a>(
     attr_datasets: &mut [AttributeDataset],
     writer: &mut SwmrFileWriter,
+    detectors: impl Iterator<Item = &'a str>,
 ) -> ADResult<()> {
-    write_swmr_attribute_grids(attr_datasets, writer)?;
-    writer
+    let grids = write_swmr_attribute_grids(attr_datasets, writer);
+    let flushed = writer
         .flush()
-        .map_err(|e| ADError::UnsupportedConversion(format!("SWMR flush error: {e}")))
+        .map_err(|e| ADError::UnsupportedConversion(format!("SWMR flush error: {e}")));
+    grids.and(flushed).map_err(|e| ADError::Reported {
+        lines: detectors
+            .map(|name| {
+                format!(
+                    "NDFileHDF5Dataset::flushDataset ERROR Unable to flush the dataset [{name}]\n"
+                )
+            })
+            .collect(),
+        message: e.to_string(),
+        cause: Some(e.to_string()),
+    })
 }
 
-/// Write the attribute grid chunks changed since the last flush, and each
-/// grid's extent. A close needs no flush after them: finalizing the file
-/// writes every changed chunk index, syncing only by the close rule.
+/// Write the attribute grid chunks changed since they were last written, and
+/// each grid's extent. A chunk that fails stays changed, for the next flush
+/// or the close, and stops none of the others; the first failure is
+/// returned. A close needs no flush after them: finalizing the file writes
+/// every changed chunk index, syncing only by the close rule.
 fn write_swmr_attribute_grids(
     attr_datasets: &mut [AttributeDataset],
     writer: &mut SwmrFileWriter,
@@ -373,6 +390,7 @@ fn write_swmr_attribute_grids(
     let err = |e: rust_hdf5::Hdf5Error| {
         ADError::UnsupportedConversion(format!("SWMR attribute grid error: {e}"))
     };
+    let mut failure = None;
     for ad in attr_datasets.iter_mut() {
         let fill = ad.fill();
         let (
@@ -386,13 +404,22 @@ fn write_swmr_attribute_grids(
         else {
             continue;
         };
-        for coords in std::mem::take(dirty) {
-            let tile = grid_tile(cells, dims, chunk, &coords, &fill)?;
-            writer.write_chunk_at(*index, &coords, &tile).map_err(err)?;
+        let mut store = |coords: &[u64]| -> ADResult<()> {
+            let tile = grid_tile(cells, dims, chunk, coords, &fill)?;
+            writer.write_chunk_at(*index, coords, &tile).map_err(err)
+        };
+        dirty.retain(|coords| match store(coords) {
+            Ok(()) => false,
+            Err(e) => {
+                failure.get_or_insert(e);
+                true
+            }
+        });
+        if let Err(e) = writer.set_extent(*index, &ad.extent) {
+            failure.get_or_insert(err(e));
         }
-        writer.set_extent(*index, &ad.extent).map_err(err)?;
     }
-    Ok(())
+    failure.map_or(Ok(()), Err)
 }
 
 /// C `writeAttributeDataset(whenToSave, positionMode, offsets)`
@@ -2286,13 +2313,19 @@ impl Hdf5Writer {
         self.frame_count
     }
 
-    /// Trigger a SWMR flush. No-op if not in SWMR mode.
-    pub fn flush_swmr(&mut self) {
-        if let Some(Hdf5Handle::Swmr { ref mut writer, .. }) = self.handle {
-            if flush_swmr_writer(&mut self.attr_datasets, writer).is_ok() {
-                self.swmr_cb_counter += 1;
-            }
+    /// Trigger a SWMR flush of every dataset. No-op if not in SWMR mode.
+    pub fn flush_swmr(&mut self) -> ADResult<()> {
+        if let Some(Hdf5Handle::Swmr {
+            ref mut writer,
+            ref detectors,
+            ..
+        }) = self.handle
+        {
+            let names = detectors.datasets.iter().map(|d| d.name.as_str());
+            flush_swmr_writer(&mut self.attr_datasets, writer, names)?;
+            self.swmr_cb_counter += 1;
         }
+        Ok(())
     }
 
     /// Returns true if SWMR is currently active.
@@ -4489,19 +4522,9 @@ impl Hdf5Writer {
         let count = self.frame_count + 1; // will be incremented after return
         let flush = self.frame_cfg.flush_nth_frame();
         if flush > 0 && count % flush == 0 {
-            // C flushes the destination's dataset
-            // (`NDFileHDF5Dataset::flushDataset`, NDFileHDF5.cpp:1597-1600,
-            // NDFileHDF5Dataset.cpp:395-400).
-            flush_swmr_writer(&mut self.attr_datasets, writer).map_err(|e| {
-                FrameError::Flush(ADError::Reported {
-                    lines: vec![format!(
-                        "NDFileHDF5Dataset::flushDataset ERROR Unable to flush the dataset [{}]\n",
-                        det.name
-                    )],
-                    message: e.to_string(),
-                    cause: Some(e.to_string()),
-                })
-            })?;
+            // C flushes the destination's dataset (NDFileHDF5.cpp:1597-1600).
+            let name = std::iter::once(det.name.as_str());
+            flush_swmr_writer(&mut self.attr_datasets, writer, name).map_err(FrameError::Flush)?;
         }
         Ok(())
     }
@@ -6119,13 +6142,21 @@ impl Hdf5FileProcessor {
                     let Some(writer) = writer.upgrade() else {
                         continue;
                     };
-                    let sets = {
+                    let (flushed, sets) = {
                         let mut w = writer.lock();
-                        w.flush_swmr();
-                        flush_sets(&w, counter, request)
+                        (w.flush_swmr(), flush_sets(&w, counter, request))
                     };
                     drop(writer);
-                    PortPost::of(attributes.as_ref()).post(sets);
+                    let mut port = PortPost::of(attributes.as_ref());
+                    if let Err(e) = flushed {
+                        for line in e.lines() {
+                            port.print(TraceMask::ERROR, line);
+                        }
+                        if let Some(reason) = e.unstated() {
+                            epics_base_rs::stderr_println!("NDFileHDF5::flushTask: {reason}");
+                        }
+                    }
+                    port.post(sets);
                 }
             });
             wake
@@ -8070,6 +8101,156 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// Fails every write past `len` bytes of a file, `None` ends that.
+    #[cfg(target_os = "linux")]
+    fn limit_files_to(len: Option<u64>) {
+        own_process::assert_alone("a file size limit");
+        let limit = libc::rlimit {
+            rlim_cur: len.unwrap_or(libc::RLIM_INFINITY),
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: `limit` is live across the call; ignoring SIGXFSZ turns
+        // the refused write into EFBIG.
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+        }
+    }
+
+    /// A SWMR file of `HDF5_dimAttDatasets` grids of 3 x 2, `tile` frames of
+    /// the N axis to a chunk, holding frames 1 to 4 with nothing flushed
+    /// since the open.
+    #[cfg(target_os = "linux")]
+    fn unflushed_grids(w: &mut Hdf5Writer, path: &Path, tile: usize) {
+        w.set_swmr_mode(true);
+        w.set_store_attributes(true);
+        w.set_dim_att_datasets(true);
+        w.set_n_extra_dims(1);
+        w.set_extra_dim_size(0, 2);
+        w.set_extra_dim_size(1, 3);
+        w.set_flush_nth_frame(100);
+        w.set_ndattr_chunk(tile);
+        w.set_num_capture(6);
+        let frame = |i: i32| {
+            let mut arr = attr_frame(i);
+            arr.time_stamp = f64::from(i);
+            arr.timestamp.sec = i as u32;
+            arr.timestamp.nsec = i as u32;
+            arr
+        };
+        let multi = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+        w.open_file(path, multi, &frame(9)).unwrap();
+        for i in 1..=4 {
+            w.write_file(&Arc::new(frame(i))).unwrap();
+        }
+    }
+
+    /// An attribute grid chunk whose write is refused is written by the next
+    /// flush, or by the close when none comes, whichever of the grids and of
+    /// its chunks it is; the refused flush says so and counts no flush.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_attribute_grid_chunk_is_written_by_the_next_flush_or_the_close() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for tile in [0, 1] {
+            // The chunks that still fit: none, one, some of the first grid's.
+            for room in [0, 8, 20] {
+                for flush_again in [true, false] {
+                    let what = format!("tile={tile} room={room} flush_again={flush_again}");
+                    let path = dir.path().join(format!("{tile}_{room}_{flush_again}.h5"));
+                    let mut w = Hdf5Writer::new();
+                    unflushed_grids(&mut w, &path, tile);
+                    let counted = w.swmr_cb_counter;
+                    limit_files_to(Some(std::fs::metadata(&path).unwrap().len() + room));
+                    let refused = w.flush_swmr();
+                    limit_files_to(None);
+                    assert_eq!(
+                        refused.expect_err(&what).lines(),
+                        ["NDFileHDF5Dataset::flushDataset ERROR Unable to flush the \
+                             dataset [data]\n"],
+                        "{what}"
+                    );
+                    assert_eq!(w.swmr_cb_counter, counted, "{what}");
+                    if flush_again {
+                        w.flush_swmr().unwrap();
+                        assert_eq!(w.swmr_cb_counter, counted + 1, "{what}");
+                        let mut r = rust_hdf5::swmr::SwmrFileReader::open(&path).unwrap();
+                        let ids: Vec<i32> = r
+                            .read_dataset("entry/instrument/NDAttributes/NDArrayUniqueId")
+                            .unwrap();
+                        assert_eq!(ids, [1, 2, 3, 4], "{what}");
+                    }
+                    w.close_file().unwrap();
+                    let h5 = H5File::open(&path).unwrap();
+                    let read = |name: &str| {
+                        h5.dataset(&format!("entry/instrument/NDAttributes/{name}"))
+                            .unwrap()
+                    };
+                    let stamps = read("NDArrayTimeStamp").read_raw::<f64>().unwrap();
+                    assert_eq!(stamps, [1.0, 2.0, 3.0, 4.0], "{what}");
+                    for name in ["NDArrayEpicsTSSec", "NDArrayEpicsTSnSec"] {
+                        let ts = read(name).read_raw::<u32>().unwrap();
+                        assert_eq!(ts, [1, 2, 3, 4], "{what} {name}");
+                    }
+                    for name in ["A", "NDArrayUniqueId"] {
+                        let ids = read(name).read_raw::<i32>().unwrap();
+                        assert_eq!(ids, [1, 2, 3, 4], "{what} {name}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// C's flush thread prints `flushDataset`'s line (NDFileHDF5.cpp:357-361)
+    /// and ends the request whatever the flush came to.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_swmr_flush_now_prints_c_s_line() {
+        use crate::test_util::running;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flush_now.h5");
+        let proc = Hdf5FileProcessor::new();
+        let writer = Arc::clone(&proc.ctrl.lock().writer);
+        let (handle, _rx, _jh) = running("HDF5_FLUSH_REFUSED", proc);
+        let port = handle.port_runtime().port_handle();
+        let reason = |name: &str| {
+            port.drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new(name, 0))
+                .unwrap()
+                .reason
+        };
+        let log = dir.path().join("trace.log");
+        port.trace().set_trace_file(
+            Some("HDF5_FLUSH_REFUSED"),
+            asyn_rs::trace::TraceFile::File(Arc::new(std::sync::Mutex::new(
+                std::fs::File::create(&log).unwrap(),
+            ))),
+        );
+        let flush_now = reason("HDF5_SWMRFlushNow");
+        unflushed_grids(&mut writer.lock(), &path, 0);
+        limit_files_to(Some(std::fs::metadata(&path).unwrap().len()));
+        port.write_int32_blocking(flush_now, 0, 1).unwrap();
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while port.read_int32_blocking(flush_now, 0).unwrap() != 0 {
+            assert!(std::time::Instant::now() < deadline, "never cleared");
+            std::thread::yield_now();
+        }
+        limit_files_to(None);
+        let printed = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            printed.contains(
+                "NDFileHDF5Dataset::flushDataset ERROR Unable to flush the dataset [data]\n"
+            ),
+            "{printed:?}"
+        );
+        writer.lock().close_file().unwrap();
+    }
+
     /// C `openFile` runs `configureCompression` for a SWMR file as well
     /// (NDFileHDF5.cpp:279, :3890), so the frame's codec reaches the params.
     #[test]
@@ -8904,7 +9085,7 @@ mod tests {
         let writer = Arc::clone(&port.proc.ctrl.lock().writer);
         let flushed = || {
             let mut w = writer.lock();
-            w.flush_swmr();
+            w.flush_swmr().unwrap();
             flush_sets(&w, Some(counter), Some(request))
         };
 

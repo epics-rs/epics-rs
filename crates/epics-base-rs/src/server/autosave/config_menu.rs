@@ -32,7 +32,7 @@ pub struct ConfigFile {
 }
 
 /// C `findConfigFiles`: the `<config>_*.cfg` files in `dir`, in directory
-/// order, or `Err(-1)` when `dir` cannot be read.
+/// order, or `Err(-1)` when `dir` cannot be read, as on RTEMS.
 pub fn find_config_files(
     dir: Option<&Path>,
     config: &str,
@@ -124,7 +124,12 @@ pub fn find_config_files(
 /// which C traces, and they need not come first.
 #[cfg(unix)]
 fn dir_names(dir: &Path) -> Option<Vec<Vec<u8>>> {
+    use super::backup::lists_folders;
     use std::os::unix::ffi::OsStrExt;
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if !lists_folders(&SAID, "configMenu finds no config file") {
+        return None;
+    }
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     // SAFETY: `path` is NUL-terminated, each entry's name is copied before
     // the next `readdir`, and the stream is closed once.

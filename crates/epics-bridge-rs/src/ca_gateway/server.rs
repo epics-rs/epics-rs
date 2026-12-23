@@ -4928,9 +4928,17 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_gateway_that_ended_keeps_no_upstream_client() {
         use super::super::stats::open_fd_count;
-        if own_process::rerun_on_loopback() {
+        let Some([repeater]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], |[port]| {
+                vec![("EPICS_CA_REPEATER_PORT", port.to_string())]
+            })
+        else {
             return;
-        }
+        };
+        // A client that finds the port free starts a repeater in this process,
+        // which goes on opening descriptors of its own.
+        let _repeater =
+            std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, repeater)).unwrap();
         // The first gateway opens what the process keeps for good.
         drop(gateway_under(".* ALLOW\n", None, false).await);
         for ended in ["dropped", "start failed", "stopped", "cancelled"] {

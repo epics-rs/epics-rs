@@ -20,6 +20,7 @@ pub mod flush;
 use bitflags::bitflags;
 
 use crate::error::{AsynError, AsynResult};
+use crate::interfaces::InterfaceMask;
 use crate::user::AsynUser;
 
 bitflags! {
@@ -218,6 +219,13 @@ pub trait OctetInterpose: Send + Sync {
     /// The output twin of [`Self::input_eos`].
     fn output_eos(&self, _user: &AsynUser) -> Option<&[u8]> {
         None
+    }
+
+    /// The interfaces besides asynOctet that this layer gives a port without
+    /// them, as C's delay layer registers its asynOption
+    /// (asynInterposeDelay.c:203-204).
+    fn interfaces(&self) -> InterfaceMask {
+        InterfaceMask::NONE
     }
 
     /// The value of an option of this layer's own; `None` passes the key on.

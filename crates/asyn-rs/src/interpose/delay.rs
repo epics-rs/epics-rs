@@ -8,6 +8,7 @@ use epics_libcom_rs::runtime::scanf::sscanf;
 
 use crate::drivers::option_parse::is_option_key;
 use crate::error::{AsynError, AsynResult, AsynStatus};
+use crate::interfaces::InterfaceMask;
 use crate::interpose::{OctetInterpose, OctetNext, OctetReadResult};
 use crate::user::AsynUser;
 
@@ -95,6 +96,10 @@ impl OctetInterpose for DelayInterpose {
 
     fn flush(&mut self, user: &mut AsynUser, next: &mut dyn OctetNext) -> AsynResult<()> {
         next.flush(user)
+    }
+
+    fn interfaces(&self) -> InterfaceMask {
+        InterfaceMask::OPTION
     }
 
     fn get_option(&self, _user: &AsynUser, key: &str) -> Option<AsynResult<String>> {

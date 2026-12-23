@@ -416,7 +416,7 @@ pub fn port_get_address(space: AddressSpace, addr: i32) -> Result<i32, i32> {
 use crate::error::{AsynError, AsynResult, AsynStatus, QueueRefusal};
 use crate::exception::{AsynException, ExceptionCallbackGuard, ExceptionEvent, ExceptionManager};
 pub use crate::interfaces::InterfaceMask;
-use crate::interfaces::InterfaceType;
+use crate::interfaces::{InterfaceType, Registered};
 use crate::interpose::{
     EomReason, EosSet, OctetInterpose, OctetInterposeStack, OctetNext, OctetReadResult,
 };
@@ -625,7 +625,7 @@ pub struct PortDriverBase {
     pub flags: PortFlags,
     /// See [`GetAddress`].
     get_address: GetAddress,
-    interface_mask: InterfaceMask,
+    interfaces: Registered,
     interrupt_mask: InterfaceMask,
     pub params: ParamList,
     pub interrupts: InterruptManager,
@@ -923,7 +923,7 @@ impl PortDriverBase {
             max_addr,
             flags,
             get_address: port_get_address,
-            interface_mask,
+            interfaces: Registered::new(interface_mask),
             interrupt_mask,
             params: ParamList::new(max_addr),
             interrupts: InterruptManager::with_masks(interface_mask, interrupt_mask),
@@ -962,7 +962,11 @@ impl PortDriverBase {
 
     /// The interfaces this port registers (asynPortDriver.cpp:4055-4071).
     pub fn interface_mask(&self) -> InterfaceMask {
-        self.interface_mask
+        self.interfaces.mask()
+    }
+
+    pub(crate) fn registered_interfaces(&self) -> Registered {
+        self.interfaces.clone()
     }
 
     /// The interfaces that can generate interrupts (asynPortDriver.cpp:4074-4086).
@@ -977,7 +981,7 @@ impl PortDriverBase {
         gate: Arc<epics_libcom_rs::runtime::interrupt_accept::InterruptGate>,
     ) {
         self.interrupts =
-            InterruptManager::owned_by(gate, self.interface_mask, self.interrupt_mask);
+            InterruptManager::owned_by(gate, self.interface_mask(), self.interrupt_mask);
     }
 
     /// The EOS entry the given `asynUser` addr selects — see [`eos_device_key`].
@@ -2702,6 +2706,7 @@ impl PortDriverBase {
     /// (asynInterposeEcho.c:176, asynInterposeDelay.c:187,200). On a port that is
     /// not multi-device every addr resolves to the port itself.
     pub fn install_octet_interpose_addr(&mut self, addr: i32, layer: Box<dyn OctetInterpose>) {
+        self.interfaces.register(layer.interfaces());
         self.interpose_octet.install(addr, layer);
     }
 

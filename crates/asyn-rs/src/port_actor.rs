@@ -20,7 +20,7 @@ use epics_libcom_rs::runtime::task::block_on_thread_loop;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::{AsynError, AsynResult, AsynStatus};
-use crate::interfaces::{InterfaceMask, InterfaceType};
+use crate::interfaces::{InterfaceMask, InterfaceType, Registered};
 use crate::interpose::EomReason;
 use crate::interrupt::InterruptValue;
 use crate::param::ParamValue;
@@ -219,7 +219,7 @@ impl InputEos {
 #[derive(Clone)]
 pub(crate) struct ActorLink {
     pub(crate) id: ActorId,
-    pub(crate) interfaces: InterfaceMask,
+    pub(crate) interfaces: Registered,
     /// The queue the actor drains [`RequestCell`]s from.
     pub(crate) cells: Arc<CellQueue>,
     pub(crate) gate: QueueGate,
@@ -239,7 +239,7 @@ impl ActorLink {
         cells.close();
         Self {
             id: ActorId::new(),
-            interfaces: InterfaceMask::NONE,
+            interfaces: Registered::new(InterfaceMask::NONE),
             cells,
             gate: QueueGate::open(),
             devices: crate::port::DeviceTable::detached(),
@@ -1740,7 +1740,7 @@ impl PortActor {
     pub(crate) fn link(&self) -> ActorLink {
         ActorLink {
             id: self.id,
-            interfaces: self.driver.base().interface_mask(),
+            interfaces: self.driver.base().registered_interfaces(),
             cells: Arc::clone(&self.cells),
             gate: self.driver.base().queue_gate(),
             devices: self.driver.base().device_table(),

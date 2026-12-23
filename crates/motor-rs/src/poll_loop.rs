@@ -6319,6 +6319,80 @@ mod tests {
         }
     }
 
+    /// Once either lock is free, a newer reading or a command may take its
+    /// place in the queue.
+    #[test]
+    fn a_report_is_queued_before_its_locks_are_let_go() {
+        let motor = Arc::new(Mutex::new(crate::sim_motor::SimMotor::new()));
+        let mut controller = crate::builder::ControllerBuilder::new();
+        let user = TraceUser::Asyn {
+            port: "PLREPORTLOCKS".into(),
+            addr: 0,
+        };
+        let axis = controller.axis(motor.clone(), user).axis;
+        let reporter = axis.status_reporter(&motor).unwrap();
+        let poll_loop = controller.build(SCAN, SCAN, 0);
+        let requests = &poll_loop.requests.0;
+        let (read_tx, read) = std::sync::mpsc::channel();
+        let mut queue = requests.lock();
+        let driver = std::thread::spawn(move || {
+            reporter.report(|_| {
+                read_tx.send(()).unwrap();
+                Some(MotorStatus::default())
+            })
+        });
+        read.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        while queue.posts.is_empty() && !driver.is_finished() {
+            assert!(motor.try_lock().is_err(), "the axis is free");
+            let controller = poll_loop.controller_poll.lock.try_lock();
+            assert!(controller.is_err(), "the controller is free");
+            drop(queue);
+            std::thread::yield_now();
+            queue = requests.lock();
+        }
+        drop(queue);
+        assert!(driver.join().unwrap());
+    }
+
+    /// A record's init waits for the commands it queued, which nobody runs
+    /// once the poller ended in the one before them.
+    #[test]
+    fn an_init_queued_behind_a_driver_s_panic_is_let_go() {
+        let port = "PLINITBEHIND";
+        let gate = epics_base_rs::runtime::interrupt_accept::InterruptGate::new();
+        crate::devices::register_controller_port(&gate, port, 1, ()).unwrap();
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let motor: Arc<Mutex<dyn AsynMotor>> = Arc::new(Mutex::new(Racing {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+            own: 0,
+        }));
+        let mut controller = crate::builder::ControllerBuilder::new();
+        let user = TraceUser::Asyn {
+            port: port.into(),
+            addr: 0,
+        };
+        crate::devices::register_axis(controller.axis(motor, user).axis).unwrap();
+        let (mut moving, _support, _moves) = bind_motor_record(port, 0);
+        let (mut initialising, _init_support, _reads) = bind_motor_record(port, 0);
+        let poll_loop = controller.build(SCAN, SCAN, 0);
+        let requests = poll_loop.requests.0.clone();
+        let _poller = poll_loop.start();
+        moving.send_special(vec![move_to(1.0)]);
+        entered.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        let (ran_tx, ran) = std::sync::mpsc::channel();
+        std::thread::spawn(move || ran_tx.send(initialising.send_init(move_to(2.0))));
+        let give_up = deadline_from_now(fact_budget::FACT_BUDGET);
+        while requests.lock().waiting.is_empty() {
+            assert!(Instant::now() < give_up, "the init sent nothing");
+            std::thread::yield_now();
+        }
+        // The driver panics on the gone sender.
+        drop(release);
+        assert_eq!(ran.recv_timeout(fact_budget::FACT_BUDGET), Ok(false));
+    }
+
     /// A port poll that waits on the lock a poller's write holds runs after
     /// the write's sets land, as C's lock orders them.
     #[test]

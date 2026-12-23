@@ -8683,7 +8683,9 @@ pub(crate) mod tests {
             "swait" => CycleHooks::WRITE_POSTED
                 .union(CycleHooks::PUT_REPORT)
                 .union(CycleHooks::OUTPUT_HOOKS)
-                .union(CycleHooks::CONTEXT),
+                .union(CycleHooks::CONTEXT)
+                .union(CycleHooks::MONITOR_RESET)
+                .union(CycleHooks::STAMP_REQUEST),
             "mbbi" | "mbbo" | "lso" | "lsi" => CycleHooks::WRITE_POSTED,
             "transform" => CycleHooks::CYCLE_POSTED
                 .union(CycleHooks::WRITE_POSTED)

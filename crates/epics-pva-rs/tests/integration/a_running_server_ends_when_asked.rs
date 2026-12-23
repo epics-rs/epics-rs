@@ -175,3 +175,36 @@ async fn a_signal_ends_a_database_server_after_an_ioc() {
         assert_eq!(ended.signal(), Some(signal), "{ended:?}");
     }
 }
+
+/// One that waits for the signal itself, beside the server, ends as it likes.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_program_that_takes_the_signal_is_not_ended_by_its_database_server() {
+    use epics_base_rs::server::{db_server::announce_serving, ioc_app::IocApplication};
+    use tokio::signal::unix::{SignalKind, signal};
+
+    if own_process::is_child() {
+        let ended = IocApplication::new().port(0).run(|_config| async {
+            announce_serving("probe");
+            Ok(())
+        });
+        ended.await.unwrap();
+        let server = epics_pva_rs::server::PvaServer::builder().port(0);
+        let server = server.build().await.unwrap();
+        let mut interrupt = signal(SignalKind::interrupt()).unwrap();
+        // SAFETY: `raise` has no preconditions.
+        assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+        tokio::select! {
+            biased;
+            ended = server.run() => unreachable!("the server took it: {ended:?}"),
+            _ = interrupt.recv() => {}
+        }
+        // An exit the server began is under way after this, and the runtime's
+        // end waits for it.
+        return tokio::task::spawn_blocking(|| ()).await.unwrap();
+    }
+    let test = "a_program_that_takes_the_signal_is_not_ended_by_its_database_server";
+    let child = own_process::Child::new(&format!("a_running_server_ends_when_asked::{test}"));
+    let ended = child.output();
+    assert!(ended.status.success(), "{ended:?}");
+}

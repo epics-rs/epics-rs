@@ -225,6 +225,10 @@ impl PvaServer {
     /// the same way as the CA server. Callers that supply their own
     /// source via [`Self::run_with_source`] are responsible for
     /// installing ACF themselves.
+    ///
+    /// SIGTERM and SIGINT are left to their default action, which ends the
+    /// process. Once an `IocApplication` has caught and left them, this ends
+    /// the process by them instead, after the exit callbacks.
     pub async fn run(&self) -> CaResult<()> {
         self.run_reporting(None).await
     }
@@ -481,6 +485,11 @@ async fn exit_after_application() -> crate::error::PvaError {
     {
         use epics_base_rs::server::shutdown_signal::{exit_by, recv_after_application};
         let signal = recv_after_application().await;
+        // A caller that waits for the signal beside this run has its turn
+        // first, and drops the run: tokio tells every listener of a signal
+        // before the next timer, and the yield lets the caller look.
+        epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
         let end = epics_base_rs::runtime::task::spawn_blocking(move || exit_by(signal));
         match end.await {
             Ok(never) => never,

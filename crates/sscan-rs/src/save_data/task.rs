@@ -72,8 +72,6 @@ const PVNAME_STRINGSZ: usize = 61;
 const PREFIX_SIZE: usize = PVNAME_STRINGSZ / 2;
 /// `COMPONENT_STRING_SIZE`.
 const COMPONENT_STRING_SIZE: usize = 256;
-/// `FNAMELEN`.
-const FNAMELEN: usize = 512;
 /// `MAX_UNITS_SIZE`.
 const MAX_UNITS_SIZE: usize = 8;
 /// `HANDSHAKE_BUSY` / `HANDSHAKE_DONE`.
@@ -1832,22 +1830,15 @@ impl Task {
             }
             let counter = self.scans[scan].counter;
             let base = &self.basename;
-            let mut fname = bounded(&format!("{base}{counter:04}.mda"), FNAMELEN);
-            let mut ffname = bounded(&format!("{}{fname}", self.server_pathname), FNAMELEN);
+            let dir = &self.server_pathname;
             // An existing file gets '_nn' inserted.
+            let mut fname = format!("{base}{counter:04}.mda");
+            let mut ffname = format!("{dir}{fname}");
             let mut duplicate = 0;
-            while file_status(&ffname).is_ok() && duplicate < 99 {
+            while file_status(&ffname).is_ok() {
                 duplicate += 1;
-                ffname = bounded(
-                    &format!(
-                        "{}{base}{counter:04}_{duplicate:02}.mda",
-                        self.server_pathname
-                    ),
-                    FNAMELEN,
-                );
-            }
-            if duplicate != 0 {
-                fname = bounded(&format!("{base}{counter:04}_{duplicate:02}.mda"), FNAMELEN);
+                fname = format!("{base}{counter:04}_{duplicate:02}.mda");
+                ffname = format!("{dir}{fname}");
             }
             let mut msg = format!("Writing to {fname}");
             truncate_message(&mut msg);
@@ -3142,6 +3133,39 @@ mod tests {
             t.directory(dir.path());
             t.finish(1, 6.0);
             assert!(files(dir.path()) == before, "a finished file changed");
+        })
+        .await;
+    }
+
+    /// A scan whose number has files gets the first free `_nn`, however many
+    /// there are and however long the path.
+    #[epics_base_rs::epics_test]
+    async fn a_duplicate_name_overwrites_no_file() {
+        on_task_thread(|t| {
+            let dir = tempfile::tempdir().unwrap();
+            t.directory(dir.path());
+            let names = (0..=99).map(|n| match n {
+                0 => "t_0001.mda".to_string(),
+                n => format!("t_0001_{n:02}.mda"),
+            });
+            for name in names {
+                std::fs::write(dir.path().join(name), "kept").unwrap();
+            }
+            t.run(1, 1, 5.0);
+            t.run(1, 1, 6.0);
+            let mut after = files(dir.path());
+            assert_eq!(t.scans[1].fname, "t_0001_101.mda");
+            assert!(after.remove("t_0001_100.mda").is_some());
+            assert!(after.remove("t_0001_101.mda").is_some());
+            assert_eq!(after.len(), 100);
+            assert!(after.values().all(|v| v == b"kept"));
+
+            let long = ["a".repeat(200), "b".repeat(200)].join("/");
+            t.dispatch(Msg::FileSubdir(long.clone()));
+            t.basename = "c".repeat(120);
+            t.run(1, 1, 5.0);
+            t.run(1, 2, 6.0);
+            assert_eq!(files(&dir.path().join(long)).len(), 2);
         })
         .await;
     }

@@ -210,6 +210,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-bridge-rs",
+        "tests/integration/an_open_qsrv_monitor_ends_when_its_read_is_denied.rs",
+    ),
+    (
+        "epics-bridge-rs",
         "tests/integration/b106_transform_refusal_is_status_one.rs",
     ),
     (
@@ -733,6 +737,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     (
         "epics-pva-rs",
         "tests/integration/an_any_is_sent_as_its_declared_type.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/an_open_record_monitor_ends_when_its_read_is_denied.rs",
     ),
     (
         "epics-pva-rs",

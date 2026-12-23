@@ -225,10 +225,11 @@ pub(crate) fn catch(sig: ShutdownSignal) {
     let _ = sig;
 }
 
-async fn unclaimed() {
+/// Wait while a [`TerminateClaim`] keeps `sig` from [`recv`].
+async fn unclaimed(sig: ShutdownSignal) {
     loop {
         let freed = UNCLAIMED.notified();
-        if CLAIMS.load(Ordering::Acquire) == 0 {
+        if sig != ShutdownSignal::Terminate || CLAIMS.load(Ordering::Acquire) == 0 {
             return;
         }
         freed.await;
@@ -258,14 +259,13 @@ pub async fn recv(sig: ShutdownSignal) {
     answer(sig, before, ready(())).await;
 }
 
-/// Wait for the arrival of `sig` that follows the first `before`, for `turn`,
-/// and for the claims on it to go.
+/// Wait for the arrival of `sig` that follows the first `before`, for the
+/// claims on it to go, and then for `turn`, in which one may be made.
 async fn answer(sig: ShutdownSignal, before: usize, turn: impl Future<Output = ()>) {
     caught::arrived(sig, before).await;
+    unclaimed(sig).await;
     turn.await;
-    if sig == ShutdownSignal::Terminate {
-        unclaimed().await;
-    }
+    unclaimed(sig).await;
     answered(sig).fetch_max(before + 1, Ordering::AcqRel);
     RECEIVED.store(sig.number(), Ordering::Release);
 }
@@ -882,6 +882,28 @@ mod tests {
             }
         }
         ends(recv(Terminate), "the next wait, as nobody has answered it").await;
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn the_callers_turn_comes_after_a_claim_and_leaves_the_sigterm_to_a_new_one() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let first = TerminateClaim::new();
+        sigterm();
+        recv_claimed(&first).await;
+        let (made, mut making) = tokio::sync::oneshot::channel();
+        let turn = async { assert!(made.send(TerminateClaim::new()).is_ok()) };
+        let mut server = pin!(answer(Terminate, 0, turn));
+        assert!(is_waiting(&mut server).await);
+        assert!(making.try_recv().is_err(), "a turn while the drain has it");
+        drop(first);
+        assert!(is_waiting(&mut server).await, "the new claim's");
+        let second = making.await.unwrap();
+        ends(recv_claimed(&second), "the new claim").await;
+        assert!(is_waiting(&mut server).await, "the new claim's");
+        drop(second);
+        ends(server, "the server").await;
     }
 
     #[epics_macros_rs::epics_test]

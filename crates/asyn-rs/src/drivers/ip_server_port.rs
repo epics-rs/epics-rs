@@ -73,7 +73,7 @@ use crate::interpose::{EomReason, OctetReadResult};
 use crate::interrupt::{InterruptManager, InterruptValue, OctetFanOut};
 use crate::param::ParamValue;
 use crate::port::InterfaceMask;
-use crate::port::{ExceptionAnnouncer, PortDriver, PortDriverBase, PortFlags};
+use crate::port::{ExceptionAnnouncer, LinkEdges, PortDriver, PortDriverBase, PortFlags};
 use crate::port_handle::WeakPortHandle;
 use crate::trace::{TraceManager, TraceMask};
 use crate::user::AsynUser;
@@ -307,6 +307,8 @@ struct Client {
     /// transfer waits.
     stream: TcpStream,
     peer: SocketAddr,
+    /// The [`LinkEdges::count`] of the slot this client is connected at.
+    edges: u64,
 }
 
 /// The right to write to a slot and to change its client, one holder at a time,
@@ -329,12 +331,19 @@ impl SlotTurn<'_> {
         }
     }
 
-    fn assign(&self, client: Client) {
+    fn assign(&self, stream: TcpStream, peer: SocketAddr) {
+        // What the count will be once the slot is up.
+        let edges = self.slot.link.count() | 1;
+        let client = Client {
+            stream,
+            peer,
+            edges,
+        };
         *self.slot.client.lock() = Some(Arc::new(client));
         // Publish last: the client is in place before any observer (the child
         // port's actor, the parent's free-slot scan) can see the slot as
         // occupied.
-        self.slot.occupied.store(true, Ordering::Release);
+        self.slot.link.set(true);
         self.slot.wake_child();
     }
 
@@ -344,7 +353,7 @@ impl SlotTurn<'_> {
         let Some(client) = self.slot.client.lock().take() else {
             return;
         };
-        self.slot.occupied.store(false, Ordering::Release);
+        self.slot.link.set(false);
         let _ = client.stream.shutdown(Shutdown::Both);
         self.slot.wake_child();
     }
@@ -371,8 +380,8 @@ pub struct ClientSlot {
     /// on the child (drvAsynIPServerPort.c:358-360), and it is the child's own
     /// `isConnected` that the listener's free-slot scan then reads (:358-365).
     /// Assignment and connectivity are not allowed to disagree in C either.
-    occupied: Arc<AtomicBool>,
-    /// The child port's actor, which publishes every edge of `occupied`: the
+    link: Arc<LinkEdges>,
+    /// The child port's actor, which publishes every edge of `link`: the
     /// listener and the parent move the cell off that actor's thread, so each
     /// move wakes it. Weak, as C's listener holds the child by name only.
     child: Mutex<Option<WeakPortHandle>>,
@@ -389,7 +398,7 @@ impl ClientSlot {
         Self {
             client: Mutex::new(None),
             turn: Mutex::new(()),
-            occupied: Arc::new(AtomicBool::new(false)),
+            link: Arc::new(LinkEdges::new(false)),
             child: Mutex::new(None),
             disconnect_on_read_timeout: AtomicBool::new(false),
         }
@@ -406,12 +415,12 @@ impl ClientSlot {
     }
 
     fn is_occupied(&self) -> bool {
-        self.occupied.load(Ordering::Acquire)
+        self.link.is_up()
     }
 
     /// The cell the child port binds its `connected` flag to.
-    fn connection_cell(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.occupied)
+    fn connection_cell(&self) -> Arc<LinkEdges> {
+        Arc::clone(&self.link)
     }
 
     /// Put a live socket in this slot.
@@ -452,7 +461,7 @@ impl ClientSlot {
                 status: AsynStatus::Error,
                 message: nonblock_failure_text(device, &e),
             })?;
-        self.wait_turn().assign(Client { stream, peer });
+        self.wait_turn().assign(stream, peer);
         Ok(())
     }
 
@@ -499,7 +508,13 @@ impl ClientSlot {
     }
 
     fn connected_client(&self, device: &str) -> Result<Arc<Client>, SlotFailure> {
-        self.client().ok_or_else(|| {
+        self.client_since(None, device)
+    }
+
+    /// The slot's client, if it is the one connected at `edges`.
+    fn client_since(&self, edges: Option<u64>, device: &str) -> Result<Arc<Client>, SlotFailure> {
+        let known = |client: &Arc<Client>| edges.is_none_or(|edges| client.edges == edges);
+        self.client().filter(known).ok_or_else(|| {
             SlotFailure::kept(AsynError::Status {
                 status: AsynStatus::Disconnected,
                 message: format!("{device} has no client"),
@@ -551,10 +566,14 @@ impl ClientSlot {
     /// client whose socket died mid-read — `ECONNRESET`, `EPIPE`, a NAT drop —
     /// kept its slot forever, and once the table filled no client could
     /// reconnect.
+    ///
+    /// The child port reads from the client it has announced (`edges`): what it
+    /// keeps of the last one's input is dropped with the next announcement.
     fn read_or_close(
         &self,
         buf: &mut [u8],
         timeout: Option<Duration>,
+        edges: Option<u64>,
         device: &str,
     ) -> Result<SlotRead, SlotFailure> {
         // C readIt (drvAsynIPPort.c:787-791): reject maxchars == 0 before
@@ -563,7 +582,7 @@ impl ClientSlot {
         if buf.is_empty() {
             return Err(SlotFailure::kept(maxchars_zero_error()));
         }
-        let client = self.connected_client(device)?;
+        let client = self.client_since(edges, device)?;
         // C parity: the child `drvAsynIPPort`'s `readIt` floors a zero request
         // timeout to a 1 ms poll (drvAsynIPPort.c:792-794) and re-applies it on
         // every read; `socket_poll_timeout` is the shared owner of that mapping.
@@ -1690,7 +1709,7 @@ impl DrvAsynIPServerPort {
     ) -> AsynResult<(usize, EomReason)> {
         let arc = self.slot_arc(user.addr)?;
         let read = arc
-            .read_or_close(buf, user.timeout, &self.server_info)
+            .read_or_close(buf, user.timeout, None, &self.server_info)
             .map_err(|f| f.error)?;
         // C parity: CNT only when the requested count was reached; a short
         // read leaves the reason empty so the EOS interpose keeps reading.
@@ -2042,7 +2061,11 @@ impl PortDriver for DrvAsynIPSubport {
     /// A slot read moves bytes or fails having moved none; a peer's close
     /// is a read of none, and closes the slot as a failure can.
     fn io_read_octet(&mut self, user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
-        match self.slot.read_or_close(buf, user.timeout, &self.host_info) {
+        let edges = Some(self.base.announced_edges());
+        let read = self
+            .slot
+            .read_or_close(buf, user.timeout, edges, &self.host_info);
+        match read {
             Ok(read) => {
                 self.finish_slot_close(read.peer_closed);
                 OctetReadResult::ok(read.n, read.eom(buf.len()))
@@ -2631,6 +2654,7 @@ mod tests {
         let mut child = srv.make_subport(0).unwrap();
         let _client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         wait_for_slot(&srv, 0);
+        child.connect(&AsynUser::default()).unwrap();
         let user = AsynUser::default().with_timeout(Duration::from_millis(50));
         let err = child.io_read_octet(&user, &mut [0u8; 8]).unwrap_err();
         assert_eq!(
@@ -2667,6 +2691,7 @@ mod tests {
         // silent peer times out and keeps its slot.
         let _client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         wait_for_slot(&srv, 0);
+        child.connect(&AsynUser::default()).unwrap();
         let user = AsynUser::default().with_timeout(Duration::from_millis(50));
         let mut buf = [0u8; 64];
         let err = child.io_read_octet(&user, &mut buf).unwrap_err();
@@ -2948,6 +2973,57 @@ mod tests {
         drop(child_rt);
     }
 
+    /// C clears the EOS layer at each of the child's connects and disconnects
+    /// (asynInterposeEos.c:142-148), on the child's own thread.
+    #[test]
+    fn a_client_s_unfinished_line_does_not_begin_the_next_one_s() {
+        let user = AsynUser::default().with_timeout(FACT_BUDGET);
+        let line = |child: &mut DrvAsynIPSubport| {
+            let mut buf = [0u8; 64];
+            let (n, _) = crate::port::octet_read_chain(child, &user, &mut buf).unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        };
+        for heard_the_close in [true, false] {
+            let srv = DrvAsynIPServerPort::new("slot_line", "127.0.0.1:0").unwrap();
+            let mut child = srv.make_subport(0).unwrap();
+            child.set_input_eos(&AsynUser::default(), b"\n").unwrap();
+            let mut first = connect_client(&srv.slots[0]);
+            child.connect(&AsynUser::default()).unwrap();
+            first.write_all(b"one\nleft").unwrap();
+            assert_eq!(line(&mut child), "one");
+
+            srv.slots[0].clear();
+            if heard_the_close {
+                child.base_mut().sync_connection_edge();
+            }
+            let mut next = connect_client(&srv.slots[0]);
+            next.write_all(b"two\n").unwrap();
+            child.connect(&AsynUser::default()).unwrap();
+            assert_eq!(line(&mut child), "two");
+        }
+    }
+
+    /// The slot changes hands between the request's own look at the link and
+    /// its read, as C's cannot: the listener's connect waits for the port.
+    #[test]
+    fn a_read_let_in_for_one_client_takes_nothing_from_the_next() {
+        let srv = DrvAsynIPServerPort::new("slot_late_read", "127.0.0.1:0").unwrap();
+        let mut child = srv.make_subport(0).unwrap();
+        let _first = connect_client(&srv.slots[0]);
+        child.connect(&AsynUser::default()).unwrap();
+        srv.slots[0].clear();
+        let mut next = connect_client(&srv.slots[0]);
+        next.write_all(b"two").unwrap();
+
+        let user = AsynUser::default().with_timeout(FACT_BUDGET);
+        let mut buf = [0u8; 8];
+        let late = child.io_read_octet(&user, &mut buf).unwrap_err();
+        assert_eq!(late.status(), AsynStatus::Disconnected);
+        child.connect(&AsynUser::default()).unwrap();
+        let (n, _) = child.io_read_octet(&user, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"two");
+    }
+
     #[test]
     fn a_reused_client_slot_revives_the_child_subport() {
         use socket2::{Domain, Socket, Type};
@@ -3027,6 +3103,8 @@ mod tests {
         assert_eq!(&got, b"hello\n");
 
         client2.write_all(b"world\n").unwrap();
+        // As the child's actor does ahead of every request.
+        child.base_mut().sync_connection_edge();
         let n = child
             .io_read_octet(&read_user, &mut buf)
             .into_count()
@@ -4644,10 +4722,7 @@ mod tests {
 
             turn.close();
             let (server_side, mut next, peer) = loopback_pair();
-            turn.assign(Client {
-                stream: server_side,
-                peer,
-            });
+            turn.assign(server_side, peer);
             drop(turn);
             assert_eq!(writer.join().unwrap().unwrap(), 5);
             assert_got_hello(&mut next);
@@ -4685,7 +4760,7 @@ mod tests {
             let closing = Arc::clone(&slot);
             let closer = std::thread::spawn(move || {
                 if read {
-                    let ended = closing.read_or_close(&mut [0; 8], None, "test");
+                    let ended = closing.read_or_close(&mut [0; 8], None, None, "test");
                     assert!(ended.is_ok_and(|read| read.peer_closed));
                 } else {
                     closing.clear();
@@ -4699,10 +4774,7 @@ mod tests {
 
             turn.close();
             let (server_side, _next, peer) = loopback_pair();
-            turn.assign(Client {
-                stream: server_side,
-                peer,
-            });
+            turn.assign(server_side, peer);
             drop(turn);
             closer.join().unwrap();
             assert!(slot.is_occupied(), "read: {read}");

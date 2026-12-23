@@ -1,6 +1,8 @@
 //! orient reads motPut_Auto and motGet_Auto as C's monitored variables,
 //! written as each monitor arrives (orient_st.st:132, :142, no efflag).
 
+#[cfg(tokio_backend)]
+use crate::guarded_motor;
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::DbSubscription;
@@ -109,8 +111,8 @@ async fn boot_with_phi(
     boot_on(builder, preset, phi).await
 }
 
-/// [`boot`] with the motors on simulated axes.
-async fn boot_sim() -> (Arc<PvDatabase>, PvDatabase, Orient) {
+/// `builder` with `records`, of [`SIM_MOTORS`], on simulated axes.
+fn sim_motors(builder: IocBuilder, records: &str) -> IocBuilder {
     use motor_rs::builder::{AxisSetup, MotorBuilder};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -136,14 +138,19 @@ async fn boot_sim() -> (Arc<PvDatabase>, PvDatabase, Orient) {
         poll_loop.start();
     }
     let (name, factory) = motor_rs::motor_record_factory();
-    let builder = IocBuilder::new()
+    builder
         .register_record_type(name, factory)
         .register_dynamic_device_support(
             &motor_rs::devices::devices(),
             motor_rs::devices::device_support_factory(),
         )
-        .db_string(SIM_MOTORS, &HashMap::from([("PORT".to_string(), port)]))
-        .unwrap();
+        .db_string(records, &HashMap::from([("PORT".to_string(), port)]))
+        .unwrap()
+}
+
+/// [`boot`] with the motors on simulated axes.
+async fn boot_sim() -> (Arc<PvDatabase>, PvDatabase, Orient) {
+    let builder = sim_motors(IocBuilder::new(), SIM_MOTORS);
     let (ioc, db, prog) = boot_on(builder, &good_inputs(), "phi").await;
     wait_live(&ioc).await;
     (ioc, db, prog)
@@ -1048,6 +1055,9 @@ async fn a_second_drive_during_a_move_is_refused() {
     task::sleep(Duration::from_millis(500)).await;
     let tth = f64_of(&ioc, "X:m:tth").await;
     assert!((tth - 34.6923).abs() < 1e-3, "X:m:tth retargeted to {tth}");
+    // The refusal is seq's, not a motor's.
+    assert_eq!(f64_of(&ioc, &format!("{P}Alert")).await, 0.0);
+    assert_eq!(f64_of(&ioc, &format!("{P}motPut_Auto")).await, 1.0);
 }
 
 /// Drive H=4, K=4 with X:m:tth's `field` put to `v` first.
@@ -1101,58 +1111,50 @@ async fn a_drive_on_a_stopped_motor_waits_for_go() {
 
 /// A motor its CA server lets orient read but not write refuses pvPut at
 /// once: C raises no event for that, so its completion arms, which asked for
-/// efTest(motXXX_mon) beside pvPutComplete, left waiting4motPHI and Busy on.
+/// efTest(motXXX_mon) beside pvPutComplete, left waiting4motTTH and Busy on.
+/// The drive ends with an alert and in manual, the other motors sent as in
+/// C, and the same H put again drives again: C took the refused angle for
+/// the motor's own.
 #[cfg(tokio_backend)]
 #[epics_base_rs::epics_test]
 async fn a_drive_a_motor_refuses_at_once_is_done() {
-    let Some([port]) = named_port::rerun_holding_ports([named_port::HeldPort::udp], |[port]| {
-        own_process::ca_search([port])
-    }) else {
+    let Some(port) = guarded_motor::rerun() else {
         return;
     };
-    let acf = "ASG(DEFAULT) { RULE(1, READ) }";
-    let server = epics_ca_rs::server::CaServer::builder()
-        .port(port)
-        .tcp_port(0)
-        .register_record_type("motor", || Box::new(motor_rs::MotorRecord::new()))
-        .db_string(
-            r#"record(motor, "X:m:guarded") { field(HLM, "180") field(LLM, "-180") }"#,
-            &HashMap::new(),
-        )
-        .unwrap()
-        .acf(epics_base_rs::server::access_security::parse_acf(acf).unwrap())
-        .build()
-        .await
-        .unwrap();
-    let served = server.database().clone();
-    let serving = tokio::spawn(async move { server.run().await });
-    let reactor = task::Reactor::current().unwrap();
-    let builder = IocBuilder::new()
-        .register_record_type("motor", || Box::new(motor_rs::MotorRecord::new()))
-        .register_link_type("ca", move |db| {
-            epics_ca_rs::calink::calink_link_set_install(db, reactor)
-        })
-        .db_string(MOTORS, &HashMap::new())
-        .unwrap();
-    let (ioc, db, prog) = boot_on(builder, &good_inputs(), "guarded").await;
+    let served = guarded_motor::serve(port, MOTORS.trim().lines().next().unwrap()).await;
+    let (_tth, others) = SIM_MOTORS.trim().split_once('\n').unwrap();
+    let builder = sim_motors(guarded_motor::client(), others);
+    let (ioc, db, _orient) = boot_on(builder, &good_inputs(), "phi").await;
     wait_live(&ioc).await;
-    post(&db, &[(format!("{P}motPut_Auto"), EpicsValue::Enum(1))]);
-    let mut waiting = DbSubscription::subscribe(&db, format!("{P}waiting4motPHI"))
+    set_energy(&ioc, &db, 21.657).await;
+    let mut waiting = DbSubscription::subscribe(&db, format!("{P}waiting4motTTH"))
         .await
         .unwrap();
-    put(&db, "PHI", 10.0).await;
-    for want in [1.0, 0.0] {
-        while task::timeout(fact_budget::FACT_BUDGET, waiting.recv_f64())
-            .await
-            .unwrap_or_else(|_| panic!("waiting4motPHI did not go to {want}"))
-            .unwrap()
-            != want
-        {}
+    for _ in 0..2 {
+        post(&db, &[(format!("{P}motPut_Auto"), EpicsValue::Enum(1))]);
+        put(&db, "H", 4.0).await;
+        for want in [1.0, 0.0] {
+            while task::timeout(fact_budget::FACT_BUDGET, waiting.recv_f64())
+                .await
+                .unwrap_or_else(|_| panic!("waiting4motTTH did not go to {want}"))
+                .unwrap()
+                != want
+            {}
+        }
+        wait_for(&ioc, &format!("{P}Busy"), 0.0).await;
+        wait_for(&ioc, &format!("{P}Alert"), 1.0).await;
+        wait_for(&ioc, &format!("{P}motPut_Auto"), 0.0).await;
+        assert_eq!(
+            string_of(&ioc, &format!("{P}Msg")).await,
+            "Drive refused; motPut_Auto now Manual"
+        );
+        put(&db, "OperAck", 1.0).await;
+        wait_for(&ioc, &format!("{P}Alert"), 0.0).await;
     }
-    wait_for(&ioc, &format!("{P}Busy"), 0.0).await;
-    assert_eq!(f64_of(&served, "X:m:guarded").await, 0.0);
-    drop(prog);
-    serving.abort();
+    assert_eq!(f64_of(&served.db, "X:m:tth").await, 0.0);
+    let th = f64_of(&ioc, &format!("{P}TH")).await;
+    assert_ne!(th, 0.0);
+    wait_near(&ioc, "X:m:th", th).await;
 }
 
 /// a=0 live gives calc_A0 a NaN matrix, which invertArray's

@@ -492,6 +492,7 @@ monitor thetaMax;
 
 short  toggle;
 short  causedMove;
+int    refused;
 short  initSeq;
 short  initSeqDone;
 double hc;
@@ -1307,13 +1308,30 @@ ss hr_Ctl
 		when (autoMode || putVals) {
 			if (hrCtlDebug) %%printf("hrCtl:moveHR: putting to motors\n");
 			phi1MotCmd = phi1MotDesired;
+			refused = 0;
 			if (opMode == 0) {
-				pvPut(phi1MotCmd, ASYNC);
+				if (pvPut(phi1MotCmd, ASYNC) != pvStatOK) refused = 1;
 			} else if ((opMode == 1) || (opMode == 2)) {
 				phi2MotCmd = phi2MotDesired;
-				pvPut(phi2MotCmd, ASYNC);
-				pvPut(phi1MotCmd, ASYNC);
+				if (pvPut(phi2MotCmd, ASYNC) != pvStatOK) {
+					refused = 1;
+				} else if (pvPut(phi1MotCmd, ASYNC) != pvStatOK) {
+					refused = 1;
+					pvPut(phi2MotStop);
+				}
             }
+			/* C defect: the status went unread, and a move no motor took
+			 * was reported Done like any other. */
+			if (refused) {
+				sprintf(seqMsg1, "A motor refused the move");
+				pvPut(seqMsg1);
+				opAlert = 1;
+				pvPut(opAlert);
+				autoMode = 0;
+				pvPut(autoMode);
+				sprintf(seqMsg2, "Set to Manual Mode");
+				pvPut(seqMsg2);
+			}
 			putVals = 0;
 			pvPut(putVals);
 			causedMove = 1;

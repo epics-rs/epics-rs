@@ -88,6 +88,20 @@ option +r;	/* allow more than one copy of the program */
 #define PUTMSG(LINE1)  {strncpy(Msg, (LINE1), MSG_SIZE); pvPut(Msg); if (orientDebug) printf("orient: %s\n", Msg);}
 #define PUTALERT(LINE1)  {strncpy(Msg, (LINE1), MSG_SIZE); pvPut(Msg); PVPUT(Alert, 1); printf("orient: %s\n", Msg);}
 
+/*
+ * Drive a motor.  A refusal puts us in manual, and the motor's own value back in MOT.
+ * A pvPut that fails because our last drive of the motor is still under way is no
+ * refusal of the motor's: that drive goes on.
+ * C defect: the status went unread and MOT kept the refused angle, so the drive read
+ * as done and the same angle, put again, was not sent.
+ */
+#define DRIVE(MOT,ANGLE)  { \
+	(MOT) = (ANGLE); \
+	if ((pvPut(MOT, ASYNC) != pvStatOK) && pvPutComplete(MOT)) { \
+		pvGet(MOT); PVPUT(motPut_Auto, 0); \
+		PUTALERT("Drive refused; motPut_Auto now Manual"); \
+	}}
+
 char tmpstr[100];
 char *cp;
 
@@ -911,10 +925,10 @@ ss orient {
 		/* User says "Move" -- i.e., send trial-angle values to the motors */
 		when (motPut) {
 			if (orientDebug) {printf("orient: motPut==%d\n", motPut);}
-			PVPUT(weWrote_motTTH, 1); motTTH = TTH; PVPUT(waiting4motTTH, 1); pvPut(motTTH, ASYNC);
-			PVPUT(weWrote_motTH,  1); motTH  = TH;  PVPUT(waiting4motTH,  1); pvPut(motTH, ASYNC);
-			PVPUT(weWrote_motCHI, 1); motCHI = CHI; PVPUT(waiting4motCHI, 1); pvPut(motCHI, ASYNC);
-			PVPUT(weWrote_motPHI, 1); motPHI = PHI; PVPUT(waiting4motPHI, 1); pvPut(motPHI, ASYNC);
+			PVPUT(weWrote_motTTH, 1); PVPUT(waiting4motTTH, 1); DRIVE(motTTH, TTH);
+			PVPUT(weWrote_motTH,  1); PVPUT(waiting4motTH,  1); DRIVE(motTH, TH);
+			PVPUT(weWrote_motCHI, 1); PVPUT(waiting4motCHI, 1); DRIVE(motCHI, CHI);
+			PVPUT(weWrote_motPHI, 1); PVPUT(waiting4motPHI, 1); DRIVE(motPHI, PHI);
 			/* Write to motPut without triggering event flag or setting Busy */
 			motPut = 0; PVPUT(load_motPut, motPut);
 			PVPUT(waiting4Mot, 1);
@@ -1125,22 +1139,22 @@ ss orient {
 					if (DIFFERENT(motTTH, TTH)) {
 						if (orientDebug) printf("putAll:newMotors: TTH=%8.4f, motTTH=%8.4f\n", TTH, motTTH);
 						PVPUT(weWrote_motTTH, 1); PVPUT(waiting4motTTH, 1);
-						motTTH = TTH; pvPut(motTTH, ASYNC);
+						DRIVE(motTTH, TTH);
 					}
 					if (DIFFERENT(motTH, TH)) {
 						if (orientDebug) printf("putAll:newMotors:  TH=%8.4f,  motTH=%8.4f\n", TH, motTH);
 						PVPUT(weWrote_motTH,  1); PVPUT(waiting4motTH,  1);
-						motTH = TH; pvPut(motTH, ASYNC);
+						DRIVE(motTH, TH);
 					}
 					if (DIFFERENT(motCHI, CHI)) {
 						if (orientDebug) printf("putAll:newMotors: CHI=%8.4f, motCHI=%8.4f\n", CHI, motCHI);
 						PVPUT(weWrote_motCHI , 1); PVPUT(waiting4motCHI, 1);
-						motCHI = CHI; pvPut(motCHI, ASYNC);
+						DRIVE(motCHI, CHI);
 					}
 					if (DIFFERENT(motPHI, PHI)) {
 						if (orientDebug) printf("putAll:newMotors: PHI=%8.4f, motPHI=%8.4f\n", PHI, motPHI);
 						PVPUT(weWrote_motPHI, 1); PVPUT(waiting4motPHI, 1);
-						motPHI = PHI; pvPut(motPHI, ASYNC);
+						DRIVE(motPHI, PHI);
 					}
 					if (waiting4motTTH || waiting4motTH || waiting4motCHI || waiting4motPHI) {
 						PVPUT(waiting4Mot, 1);

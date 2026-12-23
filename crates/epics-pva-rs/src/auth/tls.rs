@@ -71,7 +71,9 @@ use rustls::crypto::{
     CryptoProvider, WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, TrustAnchor, UnixTime};
-use rustls::server::{ParsedCertificate, WebPkiClientVerifier};
+use rustls::server::{
+    ParsedCertificate, ResolvesServerCert, ResolvesServerCertUsingSni, WebPkiClientVerifier,
+};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig,
     SignatureScheme,
@@ -151,10 +153,42 @@ pub enum TlsConfigError {
 /// Server-side TLS configuration.
 pub struct TlsServerConfig {
     pub config: Arc<ServerConfig>,
+    /// Whether `config` refuses a client without a certificate. This must say
+    /// what `config` does: [`PvaServerConfig::with_tls_env`] goes by it where
+    /// the environment changes how clients are verified.
+    ///
+    /// [`PvaServerConfig::with_tls_env`]: crate::server_native::PvaServerConfig::with_tls_env
     pub require_client_cert: bool,
     /// The roots `config` verifies clients against. A client's `authority`
-    /// is the one its certificate leads to; with none here it stays empty.
+    /// is the one its certificate leads to; with none here it stays empty, and
+    /// the environment cannot change `require_client_cert`.
     pub trust_roots: Arc<RootCertStore>,
+}
+
+impl TlsServerConfig {
+    pub(crate) fn requires_client_cert(&self) -> bool {
+        self.require_client_cert
+    }
+
+    /// Whether [`plain_config`] and [`keep_settings`] can make `config` again.
+    /// rustls shows a verifier and the TLS versions only in its `Debug` text,
+    /// where a cache or a store reads differently while another thread uses
+    /// it. So whatever is carried over or left behind is not compared: `rest`
+    /// takes it from `plain`, which no other thread has.
+    fn is_plain(&self) -> Result<bool, TlsConfigError> {
+        let plain = plain_config(
+            self.config.crypto_provider().clone(),
+            Arc::new(ResolvesServerCertUsingSni::new()),
+            &self.trust_roots,
+            self.require_client_cert,
+        )?;
+        let mut rest = ServerConfig::clone(&self.config);
+        keep_settings(&mut rest, &plain);
+        rest.session_storage = plain.session_storage.clone();
+        rest.ticketer = plain.ticketer.clone();
+        rest.cert_resolver = plain.cert_resolver.clone();
+        Ok(format!("{plain:?}") == format!("{rest:?}"))
+    }
 }
 
 /// Client-side TLS configuration.
@@ -213,11 +247,36 @@ fn crypto_provider() -> Arc<CryptoProvider> {
 /// expired, unless they say that or `disable_plaintext=true`.
 pub fn load_server_config() -> Result<Option<TlsServerConfig>, TlsConfigError> {
     let options = ServerTlsOptions::from_env().map_err(TlsConfigError::Verifier)?;
-    load_server_config_with(&options)
+    load_server_config_with(None, options, options)
 }
 
+/// [`load_server_config`] over the `tls` a program set: `said` are the options
+/// of the environment, and `options` those with the program's where it says
+/// nothing. `Ok(None)` where the environment changes nothing about `in_code`.
 pub(crate) fn load_server_config_with(
-    options: &ServerTlsOptions,
+    in_code: Option<&TlsServerConfig>,
+    said: ServerTlsOptions,
+    options: ServerTlsOptions,
+) -> Result<Option<TlsServerConfig>, TlsConfigError> {
+    let named = load_server_keychain(in_code, said, options)?;
+    let require_client_cert = options.require_client_cert == Some(true);
+    match in_code {
+        Some(tls) if named.is_none() && tls.require_client_cert != require_client_cert => serve(
+            in_code,
+            tls.config.cert_resolver.clone(),
+            tls.trust_roots.clone(),
+            require_client_cert,
+            "the `trust_roots` set in code have no root CA certificate to verify a client with",
+        )
+        .map(Some),
+        _ => Ok(named),
+    }
+}
+
+fn load_server_keychain(
+    in_code: Option<&TlsServerConfig>,
+    said: ServerTlsOptions,
+    options: ServerTlsOptions,
 ) -> Result<Option<TlsServerConfig>, TlsConfigError> {
     // PVAS-priority fallback (pvxs `config.cpp:479`, `tls` `b3a10bf0`):
     // server reads `EPICS_PVAS_TLS_KEYCHAIN` first, then shared
@@ -229,17 +288,19 @@ pub(crate) fn load_server_config_with(
     };
     let (path, password) =
         keychain_spec(keychain, crate::config::env::server_tls_keychain_password);
-    let require_client_cert = options.require_client_cert == Some(true);
-    let plaintext_will_do = !require_client_cert && options.disable_plaintext != Some(true);
+    let asks_for_certs = said.require_client_cert == Some(true);
+    let plaintext_will_do = !asks_for_certs && options.disable_plaintext != Some(true);
 
-    match server_config(variable, &path, password.as_deref(), require_client_cert) {
+    let require_client_cert = options.require_client_cert == Some(true);
+    let password = password.as_deref();
+    match server_config(in_code, variable, &path, password, require_client_cert) {
         // The normal keychain of a host's clients, which must not keep the
         // IOC beside them from starting.
         Err(
             e @ (TlsConfigError::NoKey(_)
             | TlsConfigError::LeafIsCa(_)
             | TlsConfigError::LeafEkuForbidsRole { .. }),
-        ) if variable == SHARED_TLS_KEYCHAIN && !require_client_cert => {
+        ) if variable == SHARED_TLS_KEYCHAIN && !asks_for_certs => {
             pvxs_log::log(
                 pvxs_log::SERVER_SETUP,
                 pvxs_log::Level::Warn,
@@ -262,6 +323,7 @@ pub(crate) fn load_server_config_with(
 }
 
 fn server_config(
+    in_code: Option<&TlsServerConfig>,
     variable: &'static str,
     path: &Path,
     password: Option<&OsStr>,
@@ -273,22 +335,118 @@ fn server_config(
     validate_leaf_cert(&leaf, path, false)?;
     let ca_certs = CaCerts::sort(path, others);
     ca_certs.admit(&leaf, variable, path, pvxs_log::SERVER_SETUP)?;
-    if require_client_cert && ca_certs.roots.is_empty() {
-        return Err(TlsConfigError::Verifier(format!(
-            "client_cert=require, but {}",
-            ca_certs.no_root(path, "client")
-        )));
-    }
+    let no_root = ca_certs.no_root(path, "client");
     let CaCerts { all, roots, .. } = ca_certs;
-    let trust_roots = Arc::new(roots);
+    let trust_roots = match in_code {
+        Some(tls) if roots.is_empty() => tls.trust_roots.clone(),
+        _ => Arc::new(roots),
+    };
+    let chain = std::iter::once(leaf).chain(all).collect();
+    let cert_resolver = ServerConfig::builder_with_provider(provider_of(in_code))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)?
+        .cert_resolver;
+    serve(
+        in_code,
+        cert_resolver,
+        trust_roots,
+        require_client_cert,
+        &no_root,
+    )
+}
 
-    // As pvxs `ossl.cpp:346` (`tls` `b3a10bf0`), a client is always asked for
-    // a certificate and one it gives is verified; `require` only decides what
-    // happens to a client that gives none.
-    let provider = crypto_provider();
+fn provider_of(in_code: Option<&TlsServerConfig>) -> Arc<CryptoProvider> {
+    in_code.map_or_else(crypto_provider, |tls| tls.config.crypto_provider().clone())
+}
+
+/// Serves the certificate of `cert_resolver`, verifies clients against
+/// `trust_roots`, and leaves the rest as `in_code` has it.
+fn serve(
+    in_code: Option<&TlsServerConfig>,
+    cert_resolver: Arc<dyn ResolvesServerCert>,
+    trust_roots: Arc<RootCertStore>,
+    require_client_cert: bool,
+    no_root: &str,
+) -> Result<TlsServerConfig, TlsConfigError> {
+    let option = if require_client_cert {
+        "client_cert=require"
+    } else {
+        "client_cert=optional"
+    };
+    let required = in_code.is_some_and(|tls| tls.require_client_cert);
+    let mut config = match in_code {
+        Some(tls)
+            if required == require_client_cert && same_roots(&tls.trust_roots, &trust_roots) =>
+        {
+            let mut config = ServerConfig::clone(&tls.config);
+            config.cert_resolver = cert_resolver;
+            config
+        }
+        _ if trust_roots.is_empty() && required != require_client_cert => {
+            return Err(TlsConfigError::Verifier(format!("{option}, but {no_root}")));
+        }
+        _ => {
+            let provider = provider_of(in_code);
+            let mut config =
+                plain_config(provider, cert_resolver, &trust_roots, require_client_cert)?;
+            if let Some(tls) = in_code {
+                if !tls.is_plain()? {
+                    return Err(TlsConfigError::Verifier(format!(
+                        "{option} against {} root CA(s) would lose something set in code that \
+                         rustls does not let us copy: a client verifier of its own, such as one \
+                         with revocation lists, the TLS versions, max_tls13_tickets or \
+                         require_ems.  Set `tls` after the environment is read, or name a \
+                         keychain without a root CA and no other client_cert",
+                        trust_roots.len()
+                    )));
+                }
+                keep_settings(&mut config, &tls.config);
+                pvxs_log::log(
+                    pvxs_log::SERVER_SETUP,
+                    pvxs_log::Level::Warn,
+                    format_args!(
+                        "The environment changes how the TLS set in code verifies clients: \
+                         {option}, against {} root CA(s).  Its session tickets are not kept",
+                        trust_roots.len()
+                    ),
+                );
+            }
+            config
+        }
+    };
+    if let Some(key_log) = ssl_key_log() {
+        config.key_log = key_log;
+    }
+    Ok(TlsServerConfig {
+        config: Arc::new(config),
+        require_client_cert,
+        trust_roots,
+    })
+}
+
+fn same_roots(a: &RootCertStore, b: &RootCertStore) -> bool {
+    let holds = |all: &RootCertStore, of: &RootCertStore| {
+        of.roots.iter().all(|root| all.roots.contains(root))
+    };
+    holds(a, b) && holds(b, a)
+}
+
+fn plain_config(
+    provider: Arc<CryptoProvider>,
+    cert_resolver: Arc<dyn ResolvesServerCert>,
+    trust_roots: &Arc<RootCertStore>,
+    require_client_cert: bool,
+) -> Result<ServerConfig, TlsConfigError> {
     let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?;
-    let builder = if !trust_roots.is_empty() {
+    let builder = if trust_roots.is_empty() {
+        // Nothing could be verified, so nothing is asked for.
+        builder.with_no_client_auth()
+    } else {
+        // As pvxs `ossl.cpp:346` (`tls` `b3a10bf0`), a client is always asked
+        // for a certificate and one it gives is verified; `require` only
+        // decides what happens to a client that gives none.
         let verifier = WebPkiClientVerifier::builder_with_provider(trust_roots.clone(), provider);
         let verifier = if require_client_cert {
             verifier
@@ -300,21 +458,31 @@ fn server_config(
                 .build()
                 .map_err(|e| TlsConfigError::Verifier(e.to_string()))?,
         )
-    } else {
-        // Nothing could be verified, so nothing is asked for.
-        builder.with_no_client_auth()
     };
-    let chain = std::iter::once(leaf).chain(all).collect();
-    let mut config = builder.with_single_cert(chain, key)?;
-    if let Some(key_log) = ssl_key_log() {
-        config.key_log = key_log;
-    }
+    Ok(builder.with_cert_resolver(cert_resolver))
+}
 
-    Ok(TlsServerConfig {
-        config: Arc::new(config),
-        require_client_cert,
-        trust_roots,
-    })
+/// Takes over what `from` says of anything but certificates, except the two
+/// fields our oldest rustls or our features lack, `max_tls13_tickets` and
+/// `require_ems`: [`TlsServerConfig::is_plain`] finds those. Its sessions and
+/// tickets stay behind: rustls resumes one without asking for a certificate, so
+/// a client that began without one would pass a verifier that now requires it.
+fn keep_settings(config: &mut ServerConfig, from: &ServerConfig) {
+    config.ignore_client_order = from.ignore_client_order;
+    config.max_fragment_size = from.max_fragment_size;
+    config.alpn_protocols = from.alpn_protocols.clone();
+    config.key_log = from.key_log.clone();
+    config.enable_secret_extraction = from.enable_secret_extraction;
+    config.max_early_data_size = from.max_early_data_size;
+    config.send_half_rtt_data = from.send_half_rtt_data;
+    config.send_tls13_tickets = from.send_tls13_tickets;
+    config.time_provider = from.time_provider.clone();
+    config.cert_compressors = from.cert_compressors.clone();
+    config.cert_compression_cache = from.cert_compression_cache.clone();
+    config.cert_decompressors = from.cert_decompressors.clone();
+    if !from.session_storage.can_cache() {
+        config.session_storage = from.session_storage.clone();
+    }
 }
 
 /// The file a keychain variable names and the password to open it with.
@@ -1718,7 +1886,7 @@ fn der_sequence_wrap(content: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[cfg(feature = "pkcs12")]
     use super::pkcs12::{bmp_password, utf82uni_text};
     use super::*;
@@ -2654,9 +2822,9 @@ mod tests {
     // ─── What a keychain's certificates are trusted for ──────────────
 
     /// A certificate and its key, and the means to issue more under it.
-    struct Party {
-        cert: rcgen::Certificate,
-        key: rcgen::KeyPair,
+    pub(crate) struct Party {
+        pub(crate) cert: rcgen::Certificate,
+        pub(crate) key: rcgen::KeyPair,
     }
 
     fn server_config(
@@ -2664,7 +2832,13 @@ mod tests {
         password: Option<&OsStr>,
         require_client_cert: bool,
     ) -> Result<TlsServerConfig, TlsConfigError> {
-        super::server_config(SHARED_TLS_KEYCHAIN, path, password, require_client_cert)
+        super::server_config(
+            None,
+            SHARED_TLS_KEYCHAIN,
+            path,
+            password,
+            require_client_cert,
+        )
     }
 
     fn named(cn: &str, is_ca: rcgen::IsCa) -> rcgen::CertificateParams {
@@ -2681,7 +2855,7 @@ mod tests {
     const CA: rcgen::IsCa = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
 
     impl Party {
-        fn root(cn: &str) -> Self {
+        pub(crate) fn root(cn: &str) -> Self {
             let (cert, key) = make_ca(cn);
             Self { cert, key }
         }
@@ -2702,7 +2876,7 @@ mod tests {
             self.issue(named(cn, CA))
         }
 
-        fn leaf(&self, cn: &str) -> Self {
+        pub(crate) fn leaf(&self, cn: &str) -> Self {
             self.issue(named(cn, rcgen::IsCa::ExplicitNoCa))
         }
 
@@ -2713,11 +2887,38 @@ mod tests {
             Self { cert, key }
         }
 
-        fn der(&self) -> CertificateDer<'static> {
+        pub(crate) fn revocation_list(
+            &self,
+            revoked: &[&Party],
+        ) -> rustls::pki_types::CertificateRevocationListDer<'static> {
+            let revoked = revoked.iter().map(|party| {
+                let der = party.der();
+                let (_, cert) = x509_parser::parse_x509_certificate(&der).unwrap();
+                rcgen::RevokedCertParams {
+                    serial_number: rcgen::SerialNumber::from_slice(cert.raw_serial()),
+                    revocation_time: rcgen::date_time_ymd(2020, 1, 1),
+                    reason_code: None,
+                    invalidity_date: None,
+                }
+            });
+            rcgen::CertificateRevocationListParams {
+                this_update: rcgen::date_time_ymd(2020, 1, 1),
+                next_update: rcgen::date_time_ymd(2100, 1, 1),
+                crl_number: rcgen::SerialNumber::from(1),
+                issuing_distribution_point: None,
+                revoked_certs: revoked.collect(),
+                key_identifier_method: rcgen::KeyIdMethod::Sha256,
+            }
+            .signed_by(&self.cert, &self.key)
+            .unwrap()
+            .into()
+        }
+
+        pub(crate) fn der(&self) -> CertificateDer<'static> {
             self.cert.der().clone()
         }
 
-        fn private_key(&self) -> PrivateKeyDer<'static> {
+        pub(crate) fn private_key(&self) -> PrivateKeyDer<'static> {
             PrivateKeyDer::Pkcs8(self.key.serialize_der().into())
         }
     }
@@ -2959,7 +3160,11 @@ mod tests {
 
     /// A client that trusts `server_root` and answers a request for a
     /// certificate with `identity` and the certificates `sent_along`.
-    fn client_of(server_root: &Party, identity: &Party, sent_along: &[&Party]) -> ClientConfig {
+    pub(crate) fn client_of(
+        server_root: &Party,
+        identity: &Party,
+        sent_along: &[&Party],
+    ) -> ClientConfig {
         let mut roots = RootCertStore::empty();
         roots.add(server_root.der()).unwrap();
         let mut chain = vec![identity.der()];
@@ -2972,7 +3177,7 @@ mod tests {
 
     /// Shake hands in memory. `Ok` has the client certificate the server
     /// accepted, if it took one.
-    fn handshake(
+    pub(crate) fn handshake(
         server: &ServerConfig,
         client: ClientConfig,
     ) -> Result<Option<Vec<CertificateDer<'static>>>, rustls::Error> {

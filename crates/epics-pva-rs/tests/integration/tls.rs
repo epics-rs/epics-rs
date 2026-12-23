@@ -1877,6 +1877,23 @@ fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
+/// Why the server at `addr` ends the connection of `client`; a server that
+/// takes it says something else first.
+async fn refusal_of(client: &TlsClientConfig, addr: std::net::SocketAddr) -> String {
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let tls = tokio_rustls::TlsConnector::from(client.config.clone())
+        .connect(addr.ip().into(), tcp)
+        .await;
+    match tls {
+        // In TLS 1.3 the client is done before the server has judged it.
+        Ok(mut tls) => match tls.read_u8().await {
+            Ok(_) => "none: the server speaks PVA".into(),
+            Err(alert) => alert.to_string(),
+        },
+        Err(e) => e.to_string(),
+    }
+}
+
 #[test]
 fn the_server_environment_serves_tls_and_requires_client_certificates() {
     let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
@@ -1919,18 +1936,72 @@ fn the_server_environment_serves_tls_and_requires_client_certificates() {
             .build();
         assert_eq!(value_of(client.pvget("ENV:PV").await.unwrap()), 4.5);
 
-        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let alert = match tokio_rustls::TlsConnector::from(unknown.config)
-            .connect(addr.ip().into(), tcp)
-            .await
-        {
-            // In TLS 1.3 the client is done before the server has judged it.
-            Ok(mut tls) => tls.read_u8().await.unwrap_err(),
-            Err(e) => e,
-        };
-        assert!(alert.to_string().contains("CertificateRequired"), "{alert}");
+        let refused = refusal_of(&unknown, addr).await;
+        assert!(refused.contains("CertificateRequired"), "{refused}");
         server.stop();
     });
+}
+
+/// The keychain says nothing of client certificates, so what the program set
+/// counts.
+#[test]
+fn a_keychain_named_over_a_tls_that_requires_client_certificates_requires_them() {
+    let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+        return;
+    };
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (ca, ca_key) = make_ca("Env CA");
+    let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    params.is_ca = rcgen::IsCa::ExplicitNoCa;
+    let key = rcgen::KeyPair::generate().unwrap();
+    let leaf = params.signed_by(&key, &ca, &ca_key).unwrap();
+    let pems = [leaf.pem(), key.serialize_pem(), ca.pem()];
+
+    let trust_roots = roots_of(&[&ca]);
+    let verifier = rustls::server::WebPkiClientVerifier::builder(trust_roots.clone())
+        .build()
+        .unwrap();
+    let (cert, key) = make_leaf("in-code", &ca, &ca_key);
+    let in_code = Arc::new(TlsServerConfig {
+        config: Arc::new(
+            ServerConfig::builder()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(vec![cert], key)
+                .unwrap(),
+        ),
+        require_client_cert: true,
+        trust_roots,
+    });
+    let (cert, key) = make_leaf("alice", &ca, &ca_key);
+    let chain = vec![cert];
+    let known = Arc::new(client_config(&[&ca], Some(Identity { chain, key })));
+    let unknown = client_config(&[&ca], None);
+    // Once named, the server's own variable is the one that is read.
+    for variable in ["EPICS_PVA_TLS_KEYCHAIN", "EPICS_PVAS_TLS_KEYCHAIN"] {
+        name_keychain(variable, &dir, &pems);
+        runtime().block_on(async {
+            let source = Arc::new(StaticSource::new());
+            source.put("ENV:PV", 4.5).await;
+            let config = PvaServerConfig {
+                tls: Some(in_code.clone()),
+                ..PvaServerConfig::isolated()
+            };
+            let server = PvaServer::start(source, config.with_env().unwrap()).unwrap();
+            let addr = server.tls_addr().expect("a TLS listener");
+            let client = PvaClient::builder()
+                .timeout(FACT_BUDGET)
+                .server_addr(addr)
+                .with_tls(known.clone())
+                .build();
+            assert_eq!(value_of(client.pvget("ENV:PV").await.unwrap()), 4.5);
+            let refused = refusal_of(&unknown, addr).await;
+            assert!(
+                refused.contains("CertificateRequired"),
+                "{variable}: {refused}"
+            );
+            server.stop();
+        });
+    }
 }
 
 #[test]

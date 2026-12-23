@@ -1125,6 +1125,18 @@ pub(crate) struct ServerTlsOptions {
 }
 
 impl ServerTlsOptions {
+    /// Each option as `self` says, else as `in_code` does.
+    pub(crate) fn or(self, in_code: Self) -> Self {
+        let Self {
+            require_client_cert,
+            disable_plaintext,
+        } = self;
+        Self {
+            require_client_cert: require_client_cert.or(in_code.require_client_cert),
+            disable_plaintext: disable_plaintext.or(in_code.disable_plaintext),
+        }
+    }
+
     /// `parseTLSOptions` (`config.cpp:435-465`, `tls` `b3a10bf0`): `key=value`
     /// tokens between whitespace, the later of two counts, and a key it does
     /// not know is logged and ignored. A value it does not know pvxs ignores

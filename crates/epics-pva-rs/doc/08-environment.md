@@ -56,6 +56,12 @@ A client does likewise when the file loads but has no root CA to verify a server
 with, and `EPICS_PVA_TLS_CA_KEYCHAIN` names none. That variable is for root CAs
 alone, so a file without one is an error there.
 
+Each server setting is what the environment says, else what the program set in
+code, else the default below. A server does not start where the keychain's root
+CAs or `client_cert` would change how a `tls` set in code verifies clients and
+lose a part of it that cannot be copied, such as its revocation lists: name a
+keychain without a root CA then, and leave `client_cert` unset.
+
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `EPICS_PVA_TLS_KEYCHAIN` | unset | client: the root CAs to trust and, when the file holds a private key, the certificate to present, unless it is a CA's or its `extendedKeyUsage` is for servers only. Append `;password` for an encrypted PKCS#12 file |

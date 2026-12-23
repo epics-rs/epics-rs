@@ -597,18 +597,31 @@ impl PvaServerConfig {
     /// options, or a `tls` set by hand, ask for TLS. Else it is one of the start
     /// of a server that serves TLS, and not of a driver without it, which would
     /// not use the file ([`Self::shared_tls`]).
+    ///
+    /// Each setting the environment leaves unsaid stays as the program set it.
+    /// A `tls` that requires client certificates still does under a keychain
+    /// from the environment, until the options say `client_cert=optional`. The
+    /// keychain replaces the certificate and, if it holds a root CA, whom
+    /// clients are verified against. A warning says where that, or
+    /// `client_cert`, changes how a `tls` set in code verifies clients. It is an
+    /// error if that would lose something rustls does not let us copy: a
+    /// verifier of the program's own, such as one with revocation lists, its TLS
+    /// versions, `max_tls13_tickets` or `require_ems`.
     pub fn with_tls_env(mut self) -> std::io::Result<Self> {
         use crate::config::env;
-        let mut options = env::ServerTlsOptions::from_env().map_err(tls_error)?;
-        self.disable_plaintext = *options
-            .disable_plaintext
-            .get_or_insert(self.disable_plaintext);
+        let said = env::ServerTlsOptions::from_env().map_err(tls_error)?;
+        let options = said.or(env::ServerTlsOptions {
+            require_client_cert: self.tls.as_ref().map(|tls| tls.requires_client_cert()),
+            disable_plaintext: Some(self.disable_plaintext),
+        });
+        self.disable_plaintext = options.disable_plaintext == Some(true);
         let set_by_hand = self.tls.is_some() && !self.tls_is_shared();
         let may_be_left_out = !set_by_hand
-            && options.require_client_cert != Some(true)
+            && said.require_client_cert != Some(true)
             && env::server_tls_keychain_and_variable()
-                .is_some_and(|(_, variable)| variable == env::SHARED_TLS_KEYCHAIN);
-        if let Some(loaded) = crate::auth::load_server_config_with(&options).transpose() {
+                .is_none_or(|(_, variable)| variable == env::SHARED_TLS_KEYCHAIN);
+        let loaded = crate::auth::load_server_config_with(self.tls.as_deref(), said, options);
+        if let Some(loaded) = loaded.transpose() {
             let loaded = loaded.map(std::sync::Arc::new).map_err(std::sync::Arc::new);
             if let Err(e) = &loaded
                 && (!may_be_left_out || self.disable_plaintext)
@@ -1469,5 +1482,389 @@ mod tests {
             all_serve(start_tokio(&config));
             all_refuse(start_plain(&config), "plain TCP only");
         }
+    }
+
+    #[cfg(feature = "tls")]
+    use crate::auth::{
+        TlsServerConfig,
+        tls::tests::{Party, client_of, handshake},
+    };
+
+    /// A `tls` as a program sets it: a certificate from `site`, and clients
+    /// verified against `site`.
+    #[cfg(feature = "tls")]
+    fn tls_in_code(
+        site: &Party,
+        require_client_cert: bool,
+        provider: rustls::crypto::CryptoProvider,
+        revoked: &[&Party],
+    ) -> TlsServerConfig {
+        let mut trust_roots = rustls::RootCertStore::empty();
+        trust_roots.add(site.der()).unwrap();
+        let (trust_roots, provider) = (Arc::new(trust_roots), Arc::new(provider));
+        let mut verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            trust_roots.clone(),
+            provider.clone(),
+        );
+        if !require_client_cert {
+            verifier = verifier.allow_unauthenticated();
+        }
+        if !revoked.is_empty() {
+            verifier = verifier.with_crls([site.revocation_list(revoked)]);
+        }
+        let server = site.leaf("in-code");
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(verifier.build().unwrap())
+            .with_single_cert(vec![server.der()], server.private_key())
+            .unwrap();
+        TlsServerConfig {
+            config: Arc::new(config),
+            require_client_cert,
+            trust_roots,
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    fn keychain_of(server: &Party, roots: &[&Party]) -> Vec<String> {
+        let mut pems = vec![server.cert.pem(), server.key.serialize_pem()];
+        pems.extend(roots.iter().map(|root| root.cert.pem()));
+        pems
+    }
+
+    /// Whether `tls`, with a certificate from `site`, takes this client.
+    #[cfg(feature = "tls")]
+    fn takes(tls: &TlsServerConfig, site: &Party, client: Option<&Party>) -> bool {
+        let client = match client {
+            Some(client) => client_of(site, client, &[]),
+            None => {
+                let mut roots = rustls::RootCertStore::empty();
+                roots.add(site.der()).unwrap();
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth()
+            }
+        };
+        match handshake(&tls.config, client) {
+            Ok(_) => true,
+            Err(rustls::Error::NoCertificatesPresented | rustls::Error::InvalidCertificate(_)) => {
+                false
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn each_tls_option_is_the_environments_else_the_codes_else_off() {
+        let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+            return;
+        };
+        let [code, named] = ["Code Root", "Named Root"].map(Party::root);
+        let ring = rustls::crypto::ring::default_provider;
+        let in_code =
+            [false, true].map(|require| Arc::new(tls_in_code(&code, require, ring(), &[])));
+        let in_code = [None, Some(&in_code[0]), Some(&in_code[1])];
+        let pems = keychain_of(&named.leaf("named"), &[&named]);
+        let path = dir.join("keychain.pem");
+        std::fs::write(&path, pems.concat()).unwrap();
+
+        let cert_said = [
+            (None, ""),
+            (Some(false), "client_cert=optional"),
+            (Some(true), "client_cert=require"),
+        ];
+        let plain_said = [
+            (None, ""),
+            (Some(false), " disable_plaintext=false"),
+            (Some(true), " disable_plaintext=true"),
+        ];
+        // Once named, the server's own variable is the one that is read.
+        for variable in ["", "EPICS_PVA_TLS_KEYCHAIN", "EPICS_PVAS_TLS_KEYCHAIN"] {
+            let site = if variable.is_empty() { &code } else { &named };
+            let known = site.leaf("client");
+            if !variable.is_empty() {
+                // SAFETY: no other thread of this process reads the environment.
+                unsafe { own_process::set_in_own_process(variable, &path) };
+            }
+            for ((cert, cert_said), (plain, plain_said)) in cert_said
+                .into_iter()
+                .flat_map(|cert| plain_said.map(|plain| (cert, plain)))
+            {
+                let options = [cert_said, plain_said].concat();
+                // SAFETY: as above.
+                unsafe { own_process::set_in_own_process("EPICS_PVAS_TLS_OPTIONS", &options) };
+                for (tls, disable_plaintext) in in_code
+                    .into_iter()
+                    .flat_map(|tls| [false, true].map(|plain| (tls, plain)))
+                {
+                    let set = tls.map(|tls| tls.require_client_cert);
+                    let what = format!(
+                        "keychain `{variable}`, said `{options}`, set {set:?} {disable_plaintext}"
+                    );
+                    let once = PvaServerConfig {
+                        tls: tls.cloned(),
+                        disable_plaintext,
+                        ..PvaServerConfig::isolated()
+                    }
+                    .with_env()
+                    .unwrap();
+                    let twice = once.clone().with_env().unwrap();
+                    for config in [once, twice] {
+                        let plain = plain.unwrap_or(disable_plaintext);
+                        assert_eq!(config.disable_plaintext, plain, "{what}");
+                        let Some(tls) = config.tls else {
+                            assert!(variable.is_empty() && set.is_none(), "{what}");
+                            continue;
+                        };
+                        let require = cert.or(set).unwrap_or(false);
+                        assert_eq!(takes(&tls, site, None), !require, "{what}");
+                        assert_eq!(tls.require_client_cert, require, "{what}");
+                        assert!(takes(&tls, site, Some(&known)), "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Each start reads the text of the one config, whose locks read
+    /// differently while the other thread is at it.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn two_threads_start_servers_from_one_tls_set_by_hand() {
+        if own_process::rerun_with_env(&[("EPICS_PVAS_TLS_OPTIONS", "client_cert=require")]) {
+            return;
+        }
+        let ring = rustls::crypto::ring::default_provider();
+        let tls = tls_in_code(&Party::root("Code Root"), false, ring, &[]);
+        let by_hand = PvaServerConfig {
+            tls: Some(Arc::new(tls)),
+            ..PvaServerConfig::isolated()
+        };
+        let _errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+        let refused = || {
+            let starts = (0..1000).map(|_| by_hand.clone().with_env());
+            starts.filter_map(Result::err).collect::<Vec<_>>()
+        };
+        let refused = std::thread::scope(|scope| {
+            let other = scope.spawn(refused);
+            let mut all = refused();
+            all.extend(other.join().unwrap());
+            all
+        });
+        assert!(refused.is_empty(), "{} of 2000: {refused:?}", refused.len());
+    }
+
+    /// A keychain names a certificate and, if it holds a root CA, whom clients
+    /// are verified against. The rest is as the program set it.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_keychain_over_a_tls_set_by_hand_replaces_what_it_holds() {
+        let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+            return;
+        };
+        let [code, named] = ["Code Root", "Named Root"].map(Party::root);
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.cipher_suites.truncate(1);
+        let suite = provider.cipher_suites[0];
+        let mut tls = tls_in_code(&code, true, provider, &[]);
+        let config = Arc::get_mut(&mut tls.config).unwrap();
+        config.alpn_protocols = vec![b"pva".to_vec()];
+        config.max_fragment_size = Some(1024);
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        let by_hand = PvaServerConfig {
+            tls: Some(Arc::new(tls)),
+            ..PvaServerConfig::isolated()
+        };
+        let server = named.leaf("named");
+        for (roots, clients, others) in [(&[][..], &code, &named), (&[&named][..], &named, &code)] {
+            let path = dir.join("keychain.pem");
+            std::fs::write(&path, keychain_of(&server, roots).concat()).unwrap();
+            // SAFETY: no other thread of this process reads the environment.
+            unsafe { own_process::set_in_own_process("EPICS_PVAS_TLS_KEYCHAIN", &path) };
+            let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+            let once = by_hand.clone().with_env().unwrap();
+            let twice = once.clone().with_env().unwrap();
+            let said = errlog.finish();
+            for config in [once, twice] {
+                let tls = config.tls.unwrap();
+                assert!(tls.require_client_cert);
+                assert!(!takes(&tls, &named, None));
+                assert!(takes(&tls, &named, Some(&clients.leaf("known"))));
+                assert!(!takes(&tls, &named, Some(&others.leaf("unknown"))));
+                assert_eq!(tls.config.crypto_provider().cipher_suites, [suite]);
+                assert_eq!(tls.config.alpn_protocols, [b"pva"]);
+                assert_eq!(tls.config.max_fragment_size, Some(1024));
+                assert!(!tls.config.session_storage.can_cache());
+            }
+            // Only a new way to verify clients can lose something.
+            assert_eq!(said.len(), roots.len(), "{said:?}");
+            for line in said {
+                assert!(line.contains("client_cert=require,"), "{line}");
+            }
+        }
+    }
+
+    /// The keychain a server cannot use leaves the `tls` it was given, and
+    /// what that asks of clients.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_keychain_that_is_not_served_leaves_the_tls_set_by_hand() {
+        let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+            return;
+        };
+        let code = Party::root("Code Root");
+        let ring = rustls::crypto::ring::default_provider();
+        let by_hand = PvaServerConfig {
+            tls: Some(Arc::new(tls_in_code(&code, true, ring, &[]))),
+            ..PvaServerConfig::isolated()
+        };
+        for pems in [&ca_only()[..], &server_identity_of(2020)] {
+            let path = dir.join("keychain.pem");
+            std::fs::write(&path, pems.concat()).unwrap();
+            for (options, require) in [("", true), ("client_cert=optional", false)] {
+                // SAFETY: no other thread of this process reads the environment.
+                unsafe {
+                    own_process::set_in_own_process("EPICS_PVA_TLS_KEYCHAIN", &path);
+                    own_process::set_in_own_process("EPICS_PVAS_TLS_OPTIONS", options);
+                }
+                let tls = by_hand.clone().with_env().unwrap().tls.unwrap();
+                assert_eq!(tls.require_client_cert, require, "{options}");
+                assert_eq!(takes(&tls, &code, None), !require, "{options}");
+                assert!(takes(&tls, &code, Some(&code.leaf("client"))));
+            }
+        }
+    }
+
+    /// Without a root CA to verify clients with, `client_cert` cannot be
+    /// changed: `optional` would ask no client for a certificate.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn client_cert_over_a_tls_set_by_hand_needs_a_root_ca() {
+        let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+            return;
+        };
+        let code = Party::root("Code Root");
+        let path = dir.join("keychain.pem");
+        let named = Party::root("Named Root").leaf("named");
+        std::fs::write(&path, keychain_of(&named, &[]).concat()).unwrap();
+        for (keychain, names) in [
+            ("", "`trust_roots`"),
+            (path.to_str().unwrap(), "keychain.pem"),
+        ] {
+            for (option, set) in [
+                ("client_cert=optional", true),
+                ("client_cert=require", false),
+            ] {
+                let ring = rustls::crypto::ring::default_provider();
+                let mut tls = tls_in_code(&code, set, ring, &[]);
+                tls.trust_roots = Arc::new(rustls::RootCertStore::empty());
+                let by_hand = PvaServerConfig {
+                    tls: Some(Arc::new(tls)),
+                    ..PvaServerConfig::isolated()
+                };
+                // SAFETY: no other thread of this process reads the environment.
+                unsafe {
+                    own_process::set_in_own_process("EPICS_PVAS_TLS_KEYCHAIN", keychain);
+                    own_process::set_in_own_process("EPICS_PVAS_TLS_OPTIONS", option);
+                }
+                let what = by_hand.with_env().err().unwrap().to_string();
+                assert!(what.contains(option) && what.contains(names), "{what}");
+                assert!(what.contains("no root CA certificate"), "{what}");
+            }
+        }
+    }
+
+    /// What cannot be made again is not given up for a keychain or an option.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn revocation_lists_over_which_a_keychain_is_named_are_kept_or_an_error() {
+        let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+            return;
+        };
+        let [code, named] = ["Code Root", "Named Root"].map(Party::root);
+        let [known, revoked] = ["known", "revoked"].map(|cn| code.leaf(cn));
+        let ring = rustls::crypto::ring::default_provider();
+        let by_hand = PvaServerConfig {
+            tls: Some(Arc::new(tls_in_code(&code, true, ring, &[&revoked]))),
+            ..PvaServerConfig::isolated()
+        };
+        let path = dir.join("keychain.pem");
+        let server = named.leaf("named");
+        // Once named, the server's own variable is the one that is read.
+        for variable in ["EPICS_PVA_TLS_KEYCHAIN", "EPICS_PVAS_TLS_KEYCHAIN"] {
+            for (roots, options, kept) in [
+                (&[][..], "", true),
+                (&[&code], "", true),
+                (&[], "client_cert=optional", false),
+                (&[&named], "", false),
+            ] {
+                std::fs::write(&path, keychain_of(&server, roots).concat()).unwrap();
+                // SAFETY: no other thread of this process reads the environment.
+                unsafe {
+                    own_process::set_in_own_process(variable, &path);
+                    own_process::set_in_own_process("EPICS_PVAS_TLS_OPTIONS", options);
+                }
+                match by_hand.clone().with_env() {
+                    Ok(config) => {
+                        assert!(kept, "{variable} {options}");
+                        let tls = config.tls.unwrap();
+                        assert!(takes(&tls, &named, Some(&known)));
+                        assert!(!takes(&tls, &named, Some(&revoked)));
+                        assert!(!takes(&tls, &named, None));
+                    }
+                    Err(e) => assert!(!kept && e.to_string().contains("revocation lists"), "{e}"),
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_rustls_setting_that_cannot_be_copied_is_kept_or_an_error() {
+        let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+            return;
+        };
+        let [code, named] = ["Code Root", "Named Root"].map(Party::root);
+        let ring = rustls::crypto::ring::default_provider();
+        let mut tls = tls_in_code(&code, true, ring, &[]);
+        Arc::get_mut(&mut tls.config).unwrap().max_tls13_tickets = 4;
+        let by_hand = PvaServerConfig {
+            tls: Some(Arc::new(tls)),
+            ..PvaServerConfig::isolated()
+        };
+        let path = dir.join("keychain.pem");
+        let server = named.leaf("named");
+        // SAFETY: no other thread of this process reads the environment.
+        unsafe { own_process::set_in_own_process("EPICS_PVAS_TLS_KEYCHAIN", &path) };
+
+        std::fs::write(&path, keychain_of(&server, &[]).concat()).unwrap();
+        let config = by_hand.clone().with_env().unwrap();
+        assert_eq!(config.tls.unwrap().config.max_tls13_tickets, 4);
+
+        std::fs::write(&path, keychain_of(&server, &[&named]).concat()).unwrap();
+        let e = by_hand.with_env().err().unwrap().to_string();
+        assert!(e.contains("max_tls13_tickets"), "{e}");
+    }
+
+    /// A driver without TLS still leaves it out.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_shared_tls_that_an_option_changes_stays_shared() {
+        if own_process::rerun_with_env(&[("EPICS_PVA_TLS_OPTIONS", "client_cert=optional")]) {
+            return;
+        }
+        let code = Party::root("Code Root");
+        let ring = rustls::crypto::ring::default_provider();
+        let tls = Arc::new(tls_in_code(&code, true, ring, &[]));
+        let shared = PvaServerConfig {
+            tls: Some(tls.clone()),
+            shared_tls: Some(Ok(tls)),
+            ..PvaServerConfig::isolated()
+        };
+        let config = shared.with_env().unwrap();
+        assert!(config.tls_is_shared());
+        assert!(takes(&config.tls.unwrap(), &code, None));
     }
 }

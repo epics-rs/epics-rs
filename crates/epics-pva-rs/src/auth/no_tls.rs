@@ -17,6 +17,13 @@ use crate::pvxs_log;
 #[derive(Debug)]
 pub enum TlsServerConfig {}
 
+#[cfg(not(feature = "tls"))]
+impl TlsServerConfig {
+    pub(crate) fn requires_client_cert(&self) -> bool {
+        match *self {}
+    }
+}
+
 /// Client-side TLS configuration, uninhabited without the `tls` feature.
 /// See [`TlsServerConfig`].
 #[derive(Debug)]
@@ -35,17 +42,19 @@ pub fn load_server_config() -> Result<Option<TlsServerConfig>, TlsConfigError> {
         require_client_cert: Some(true),
         disable_plaintext: Some(true),
     });
-    load_server_config_with(&options)
+    load_server_config_with(None, options, options)
 }
 
 pub(crate) fn load_server_config_with(
-    options: &ServerTlsOptions,
+    _in_code: Option<&TlsServerConfig>,
+    said: ServerTlsOptions,
+    options: ServerTlsOptions,
 ) -> Result<Option<TlsServerConfig>, TlsConfigError> {
     let Some((keychain, variable)) = env::server_tls_keychain_and_variable() else {
         return Ok(None);
     };
     let asks_for_tls =
-        options.require_client_cert == Some(true) || options.disable_plaintext == Some(true);
+        said.require_client_cert == Some(true) || options.disable_plaintext == Some(true);
     match refuse(Some(keychain)) {
         Err(e) if variable == SHARED_TLS_KEYCHAIN && !asks_for_tls => {
             pvxs_log::log(

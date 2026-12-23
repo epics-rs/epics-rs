@@ -95,6 +95,15 @@ one, and `PvaClientBuilder::try_build` return the error, every operation of a
 client from `build()` fails with it, and the command-line tools print it and
 exit with 1.
 
+`with_env` takes each TLS setting from the environment, else from the code, else
+the default, so a `tls` that requires client certificates still does under a
+keychain that the environment names. It is an error where the keychain's root
+CAs or `client_cert` would change how that `tls` verifies clients and lose what
+rustls does not let us copy (a verifier of its own, such as one with revocation
+lists, its TLS versions, `max_tls13_tickets` or `require_ems`): set `tls` after
+`with_env` then, or name a keychain without a root CA and no other
+`client_cert`.
+
 The variable decides about a file that loads but has no certificate and key a
 server can use. In `EPICS_PVA_TLS_KEYCHAIN`, which clients share, it is a
 client's: `load_server_config()` logs a warning and gives `Ok(None)`, and the

@@ -5912,7 +5912,10 @@ impl PvDatabase {
     /// `LINK_ALARM` into this record), so it must not run under the caller's
     /// data guard — which is the whole reason C's single function is two here.
     fn read_tsel(&self, rec: InFrame<'_>, visited: &mut ProcStack) -> super::TselStamp {
-        match Self::tsel_link(&rec.read()) {
+        // Its own statement: the borrow ends before the read below, which
+        // writes this record.
+        let link = Self::tsel_link(&rec.read());
+        match link {
             None => super::TselStamp::None,
             Some(link) => self.read_tsel_link(rec, link, visited),
         }

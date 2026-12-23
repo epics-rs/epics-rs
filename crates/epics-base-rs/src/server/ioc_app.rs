@@ -562,12 +562,17 @@ pub struct GroupFile {
 
 impl GroupFile {
     /// The file's text, or what pvxs prints before it goes on without the
-    /// file (groupconfigprocessor.cpp:108-111).
+    /// file (groupconfigprocessor.cpp:108-111). A file with a byte outside its
+    /// comments that is not UTF-8 is no text and cannot be read.
     pub fn read(mut self) -> Result<String, String> {
-        let mut text = String::new();
-        std::io::Read::read_to_string(&mut self.file, &mut text)
-            .map_err(|_| format!("Error reading \"{}\"", self.request.filename))?;
-        Ok(text)
+        let filename = &self.request.filename;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut self.file, &mut bytes)
+            .map_err(|_| format!("Error reading \"{filename}\""))?;
+        crate::json5::text_from_bytes(&bytes).map_err(|at| {
+            let line = 1 + bytes[..at].iter().filter(|&&b| b == b'\n').count();
+            format!("Error reading \"{filename}\": line {line} is not UTF-8")
+        })
     }
 }
 

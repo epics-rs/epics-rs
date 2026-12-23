@@ -2860,8 +2860,9 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let write = |file: &str, group: &str| {
-            let json = format!(r#"{{ "{group}": {{ "a": {{ "+channel": "X.VAL" }} }} }}"#);
-            std::fs::write(dir.path().join(file), json).unwrap();
+            let json = format!(r#"C */ "{group}": {{ "a": {{ "+channel": "X.VAL" }} }} }}"#);
+            let bytes = [b"{ /* 5 \xb0", json.as_bytes()].concat();
+            std::fs::write(dir.path().join(file), bytes).unwrap();
         };
         write("gone.json", "Q:GONE");
         write("rewritten.json", "Q:FIRST");
@@ -2901,6 +2902,38 @@ mod tests {
         let mut names: Vec<String> = provider.groups().into_keys().collect();
         names.sort();
         assert_eq!(names, ["Q:AGAIN", "Q:GONE", "Q:OLD", "Q:SECOND"]);
+    }
+
+    /// A file that is no text is skipped, as one that cannot be opened is, and
+    /// the files after it load.
+    #[epics_base_rs::epics_test]
+    async fn a_group_file_that_is_not_text_does_not_end_the_ioc() {
+        // The dbLoadGroup queue is the process's one.
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        use epics_base_rs::server::database::PvDatabase;
+        use epics_base_rs::server::ioc_app::GroupLoadRequest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let files = [&b"Q:BYTE\xb0"[..], b"Q:SURROGATE\xed\xa0\x80", b"Q:TEXT"];
+        let requests: Vec<_> = (0..files.len())
+            .map(|n| {
+                let path = dir.path().join(format!("{n}.json"));
+                let member = br#"": { "a": { "+channel": "X.VAL" } } }"#;
+                std::fs::write(&path, [&b"{ \""[..], files[n], member].concat()).unwrap();
+                GroupLoadRequest {
+                    filename: path.to_str().unwrap().into(),
+                    macros: String::new(),
+                }
+            })
+            .collect();
+
+        let db = Arc::new(PvDatabase::new());
+        let provider = Arc::new(BridgeProvider::new(db.clone()));
+        load_qsrv_groups(&provider, &db, &requests).await;
+        let names: Vec<String> = provider.groups().into_keys().collect();
+        assert_eq!(names, ["Q:TEXT"]);
     }
 
     // RTEMS-EXEC-MODEL-ALLOW(1): checked - passes under EPICS_RS_BUILD_EXEC_BACKEND=thread.

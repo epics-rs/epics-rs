@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use asyn_rs::asyn_record::AsynRecord;
 use asyn_rs::drivers::ip_port::DrvAsynIPPort;
@@ -17,28 +17,80 @@ use asyn_rs::registry::open_owner;
 use asyn_rs::runtime::PortRuntimeHandle;
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::records::transform::TransformRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
 use epics_seq_rs::{ProgramVars, SeqProgram, SeqThreadId, seq, seq_stop};
+use fact_budget::FACT_BUDGET;
 
 use super::hsc1_mock::Hsc1;
 
 const DB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/db/");
 
+/// The exit status of a child whose run [`rerun`] repeats.
+const MISSED_REPLY: i32 = 75;
+
+/// [`own_process::rerun_with_env`] for a test on a [`Rig`]. Both programs
+/// give a reply 0.6 s or less, as in C, which a starved machine overruns; a
+/// child that fails after its program said it missed one is run again.
+#[must_use = "the test returns when this is true: its body already ran in the child"]
+pub fn rerun() -> bool {
+    if own_process::is_child() {
+        return false;
+    }
+    let start = Instant::now();
+    loop {
+        let out = own_process::Child::of_this_test().output();
+        if out.status.code() == Some(MISSED_REPLY) && start.elapsed() < FACT_BUDGET {
+            continue;
+        }
+        assert!(
+            out.status.success(),
+            "the child: {}\n{}{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return true;
+    }
+}
+
 pub struct Rig {
     pub db: Arc<PvDatabase>,
     pub hsc: Hsc1,
     task: SeqThreadId,
+    /// The posts of `error` while the mock answers every command.
+    errors: Option<DbSubscription>,
     _scan: ScanOwner,
     _port: PortRuntimeHandle,
+}
+
+impl Rig {
+    /// Stop answering: a missed reply is the test's own from here on.
+    pub fn silence(&mut self) {
+        self.exit_if_reply_missed();
+        self.errors = None;
+        self.hsc.set_silent(true);
+    }
+
+    fn exit_if_reply_missed(&mut self) {
+        while let Some(Ok(post)) = self.errors.as_mut().map(|e| e.try_recv_event()) {
+            if post.value().as_value().and_then(|v| v.to_f64()) == Some(18.0) {
+                std::process::exit(MISSED_REPLY);
+            }
+        }
+    }
 }
 
 impl Drop for Rig {
     fn drop(&mut self) {
         seq_stop(self.task);
+        if std::thread::panicking() {
+            self.exit_if_reply_missed();
+        }
     }
 }
 
@@ -86,11 +138,15 @@ pub async fn start<V: ProgramVars>(
     for (pv, v) in pre {
         put(&db, pv, v).await;
     }
+    let errors = DbSubscription::subscribe(&db, "T:hsc1:error")
+        .await
+        .unwrap();
     let task = seq(prog, "name=hsc1,P=T:,HSC=hsc1:,S=T:asyn", 0, &db).expect("program starts");
     Rig {
         db,
         hsc,
         task,
+        errors: Some(errors),
         _scan: scan,
         _port: rt,
     }

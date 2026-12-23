@@ -287,13 +287,20 @@ When `EPICS_CA_NAME_SERVERS` is set, `run_engine` spawns one
 Each task:
 
 1. Looks the entry's hostname up again, keeping the last address when
-   that fails or takes over 5 s, dials it with
-   `transport::dial_ca`, and after a failed dial or a retired circuit
-   waits `EPICS_CA_CONN_TMO` before the next attempt, as libca
-   `tcpRecvThread::connect` does
-2. Sends the VERSION, CLIENT_NAME, HOST_NAME handshake
+   that fails or takes over 5 s, and dials it with
+   `transport::dial_ca`: at the start, and, while a channel is
+   searching, after a pause whenever a dial failed or its circuit
+   ended. The pause is 1 s, doubles up to `EPICS_CA_CONN_TMO`, and
+   starts over once the name server answers (its unasked VERSION is no
+   answer)
+2. Sends the VERSION, CLIENT_NAME, HOST_NAME handshake, and an ECHO at
+   the name server's VERSION, so that a circuit nothing is searched on
+   gets an answer too
 3. Receives outgoing search bytes via mpsc, writes them to TCP; the
-   ones queued while no circuit is up are dropped
+   ones made during a dial, or since a circuit it answered on, wait for
+   the next circuit. The ones made in the pause after a dial without an
+   answer are dropped; at its next answer every waiting channel is
+   searched anew from the first early rung
 4. Reads incoming bytes, forwards them via `tcp_response_tx` to the
    main search loop, where `handle_tcp_response` reads them
 5. Retires the circuit through the data circuit's

@@ -571,10 +571,12 @@ mod tests {
     }
 
     /// ExposeDataTask (NDPluginAttrPlot.cpp:26-33): `AP_Data` posts every
-    /// second whether or not frames arrive.
+    /// second whether or not frames arrive. Timed from before the first: one
+    /// that arrives late brings the next arrival closer.
     #[test]
     fn ap_data_posts_every_second_with_no_frames() {
         let claim = asyn_rs::asyn_record::claim_port("ATTRPLOT_TICK").unwrap();
+        let started = std::time::Instant::now();
         let (handle, _jh) = ad_core_rs::plugin::runtime::create_plugin_runtime(
             &claim,
             AttrPlotProcessor::new(2, 10, 2),
@@ -610,13 +612,12 @@ mod tests {
                 },
             )
             .unwrap();
-        let first = rx
-            .recv_timeout(fact_budget::FACT_BUDGET)
+        rx.recv_timeout(fact_budget::FACT_BUDGET)
             .expect("an AP_Data post");
         let second = rx
             .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("the next one");
-        assert!(second - first >= ATTRPLOT_DATA_EXPOSURE_PERIOD.get());
+        assert!(second - started >= ATTRPLOT_DATA_EXPOSURE_PERIOD.get());
     }
 
     /// C `callback_selected` posts NONE for a selection it cannot bind

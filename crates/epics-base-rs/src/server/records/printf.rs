@@ -726,8 +726,8 @@ fn push_sign(out: &mut Vec<u8>, start: usize, sign: Option<u8>) {
 
 /// Pad `out[start..]` — the text one conversion just appended — to `width`
 /// characters, as far as VAL has `room` to show them: spaces after it when
-/// left-aligned, zeros between the sign and the digits when zero-filled,
-/// spaces before it otherwise.
+/// left-aligned, zeros between the sign or `0x` and the digits when
+/// zero-filled, spaces before it otherwise.
 fn pad_tail(
     out: &mut Vec<u8>,
     start: usize,
@@ -745,8 +745,12 @@ fn pad_tail(
         return;
     }
     let (at, ch) = if zero_pad {
-        let signed = matches!(out.get(start), Some(b'-' | b'+' | b' '));
-        (start + usize::from(signed), b'0')
+        let head = match out[start..] {
+            [b'-' | b'+' | b' ', ..] => 1,
+            [b'0', b'x' | b'X', ..] => 2,
+            _ => 0,
+        };
+        (start + head, b'0')
     } else {
         (start, b' ')
     };
@@ -2211,6 +2215,22 @@ mod tests {
             half("%#100005.99998g", "     0.50000000"),
             inf("%.99999f", "inf"),
             inf("%20.99999f", "               "),
+        ]);
+    }
+
+    #[test]
+    fn zeros_fill_a_hex_conversion_after_its_0x() {
+        let long = |fmt, want| (fmt, EpicsValue::Long(15), want);
+        assert_prints(&[
+            long("%#08x", "0x00000f"),
+            long("%#010X", "0X0000000F"),
+            long("%#04x", "0x0f"),
+            long("%#03x", "0xf"),
+            long("%#8x", "     0xf"),
+            long("%#-8x", "0xf     "),
+            long("%#018x", "0x0000000000000"),
+            long("%#08o", "00000017"),
+            ("%#08x", EpicsValue::Long(0), "00000000"),
         ]);
     }
 }

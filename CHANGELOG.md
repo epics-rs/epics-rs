@@ -31,6 +31,10 @@ Access rights
 - PVA gateway: a host name in a HAG stands for the IPv4 addresses of that host. Give an IPv6 client by its address.
 - PVA gateway: PUTs and RPCs of a client without an account go upstream as `anonymous`, not as the gateway. Where an upstream server grants only the gateway's account, grant the users themselves, or `anonymous`.
 - PVA gateway: `EPICS_PVA_GW_READONLY` takes YES/TRUE/1 and NO/FALSE/0; anything else, empty included, keeps the configured value with a warning, where it made the gateway writable. Write one of the six.
+- QSRV groups: the rights to a group are those to its members, as with pvxs, and no longer what the `DEFAULT` access group says. A client that may not read one member it would be shown gets no group at all, where it got every value; the console names the member. Give those clients READ on that record, or take the member out of the group.
+- QSRV groups: a put needs WRITE on the members it writes and on no others. `proc` members are processed by every put to the group, without a check of their records, as with pvxs: a `DEFAULT` without WRITE no longer prevents it. Take a `proc` member out of a group whose clients must not process that record.
+- QSRV programs with an `AccessControl` of their own: it is asked about the member records and never about a group's name, so one that guarded a group by its name no longer does. Refuse the members instead. If its answers change while the IOC runs, call `set_access_control` again.
+- PVA server and QSRV: an open monitor of a record or a group ends with an error when its client loses the right to read, by `asInit`, a put to `ASG` or a rule's `INP`; it went on.
 
 TLS
 
@@ -60,6 +64,11 @@ Puts
 - PVs a program serves without a record keep their type on every put, and refuse a value that does not convert. Programs that changed the type with a put call `PvDatabase::reopen_simple_pv`.
 - asyn record, `asynOctetCmdResponse` and `asynOctetWriteRead`: in a text sent to the device or a terminator, an unknown escape such as `\q`, or a backslash at the end of the text, loses its backslash, as in C. Write `\\` for a backslash the device needs.
 
+QSRV groups
+
+- A group that several records or files define is put together key by key, and the last value of a key wins, files after records, as with pvxs; the first definition of a member won. Look for members defined twice.
+- An `any` member on `VAL` of an lsi, lso or printf is a string; it was an array of bytes. Change clients that decode the bytes.
+
 Command lines
 
 - procserv-rs reads its options as C procServ does: they end at the first word that is none, or at `--`; an unknown one is refused, where it became the child's command; without `-P` or `--unixpath` the first word is the endpoint. Start each unit file's command line by hand once.
@@ -78,6 +87,7 @@ Command lines
 - Database: `CommonText`'s `flnk`, `inp`, `out`, `tsel` and `sdis` are methods and only read, and `RecordInstance::install_link_cache` is removed: change a link with a put to its field. `DbLink::new` takes the field's `LinkFieldType`.
 - Database: `IocBuilder::build` opens every link, as `iocInit` does. A link set registered after it no longer serves a link the build refused: give it to `register_link_type`. `PvDatabase::initialize_link_locality` opens only links no build opened.
 - Database: `ProcessCompletion::Async` holds a `PutCallback`, awaited as the receiver was; `DeferredNotify` and `DeferredNotifyPut` hold `notify` in place of `completion`. `PvDatabase::cancel_unanswerable_notify` is removed: dropping the `PutCallback` cancels the put, also one from `put_record_field_from_ca` that waits in a record's queue. A caller that does not wait uses `put_record_field_from_ca_no_notify`.
+- Database: `ioc_app::take_group_load_requests` returns `GroupFile`s, each the request with its opened file; `GroupFile::read` gives the text.
 - Access security: `InpEvent` gains `Pva { reading, number }`.
 - libcom: needs tokio 1.54 or later: `cargo update -p tokio`.
 - PVA data: `encode_pv_request_value`, `EncodePvRequest::encode_pv_request`, `encode_pv_field`, `encode_pv_field_with_bitset` and `RawPvRequest::encode` return a `Result`. `pvdata::encode::TypeCache` is a struct, and `CachedType` has no `height` and `nodes`. `ValueDescMismatch` gains `UntypedAny`.
@@ -89,6 +99,7 @@ Command lines
 - PVA gateway: `ChannelCache::lookup_with_request`, `subscribe` and `subscribe_raw` take an `Option<&PvRequest>`, and `ChannelContext::pv_request` is an `Option<PvRequest>`. `PvListSyntax` gains `channel_modifiers`.
 - CA gateway: a PV put into `GatewayServer::shadow_database()` under the statistics prefix is no longer served.
 - QSRV: `RecordPutKind::decide` takes no descriptor.
+- QSRV: `group_config::merge_group_defs` is removed: load the sources through `BridgeProvider`.
 - pvalink: `PvaLink`'s writes, `PvaLinkRegistry::attach_link` and `detach_link`, and `PvaLink::scan_forward` take the `LinkSerial` of the link that asks, `put_out_*` its `LinkRef`; `ChannelLink` gains `link`, `PvaLinkError` gains `Removed`.
 - pvalink: `PvaLinkResolver::open_link_for_record`, `open_json_link_for_record`, `open_out_link` and `open_json_out_link` take the `LinkRef` of the link they attach.
 - pvalink: PVA links start to receive when the IOC is built. For a `PvDatabase` that neither `IocBuilder` nor `IocApplication` built, call `LinkSet::ioc_built` on the resolver `install_pvalink_resolver` returns.
@@ -139,6 +150,15 @@ Command lines
 - PVA client with TLS required: pvxs servers are found by UDP search.
 - PVA TLS: a renewed certificate may follow the expired one in a PEM keychain. It takes the place of an expired one if it is valid now, is made for the same use, and comes from a root CA in the file or from the same issuer; the server fell back to plaintext.
 - QSRV: a put of an enum index above 65535 is refused, not cut to another state. A put of the alarm alone processes the record and leaves VAL as it is.
+- QSRV: a get, monitor or put of a group whose members allow it is no longer refused because `DEFAULT` does not.
+- QSRV: a tag or a group file that adds only `+trigger` or `+putorder` to a member defined elsewhere takes effect; it was ignored, and puts to that member were refused. A group with a value of the wrong type is served without that value, which a message names; the whole group was missing.
+- QSRV: `*` in a `+trigger` list, as in `"*,b"`, stands for every field; it was looked up as a field's name.
+- QSRV: a group with an `any`, `meta` or `proc` member on an input or output link, such as `X.INP`, is served; the whole group was missing. A put to that link through the group is refused.
+- QSRV: an `any` member on a string field with `$`, such as `X.DESC$`, carries the whole text as bytes; it carried the first character.
+- QSRV: a group monitor no longer grows the IOC without limit while one of its members has not delivered a value, as behind a closed `sync` filter.
+- QSRV: a field that changes while its group cannot be read reaches the group's monitors with the next update; it stayed old until it changed again.
+- QSRV: `dbLoadGroup` with a relative name finds its file although a `cd` follows before `iocInit`.
+- QSRV: a group file with a character that is not UTF-8 in a comment, such as a Latin-1 `µ`, is loaded; it was skipped. Anywhere else such a character still skips the file, and the message now names the line.
 - pvalink: a put to one field no longer writes its neighbours; a put made before the channel is up, or with `retry` over a disconnect, is sent when it is; a value the server has confirmed is not sent again over a later one; a forward link fires once.
 - Database: a record's links are opened, checked and removed as in C when their text changes, calc's inputs included. `transform` sees a value that its own outputs write back: optics' `2slit.db` did not move its blades after a size put. A database with such a loop may show other values at start than under 0.38.2, as C does: in optics' `SGM.db`, the wavelength and the grating angle are no longer 0.
 - Database: a CA link refuses a 64-bit or unsigned value that the target's CA type cannot hold; 2147483648 was stored as -2147483648 in a LONG.
@@ -169,7 +189,7 @@ Command lines
 
 - PVA: a structure or structure array whose members are in their type's order is written in one walk, a third less work for a structure array; a put or get that needs no wait takes about 1,170 instructions less.
 - CA server: UDP searches are read on a thread of their own, so a search storm takes no time from open circuits.
-- QSRV: a put takes about 4 % fewer instructions than before, and a group put as many, with the checks this release adds.
+- QSRV: a put takes about 4 % fewer instructions than before, a group get 2 to 6 % fewer, and a group put that writes one member as many; one that writes them all takes 3 to 4 % more for 4 members and about 6 % more for 20, mostly to match each value sent to its member. Under an access file a group put that writes one member takes 6 to 11 % fewer.
 - CA gateway: a search takes about 7 % fewer instructions than before and a connect about 13 % more, for the limits against floods.
 
 ### Records

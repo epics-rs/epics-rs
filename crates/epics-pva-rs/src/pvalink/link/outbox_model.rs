@@ -2287,7 +2287,7 @@ impl Driver {
             return false;
         }
         self.trace.push("monitor down".into());
-        let real = self.channel.down().expect("the channel was up");
+        let real = self.channel.down("PV").expect("the channel was up");
         let model = self.model.down();
         self.spawned(real, model, "monitor down");
         true
@@ -2295,7 +2295,7 @@ impl Driver {
 
     fn monitor_end(&mut self) {
         self.trace.push("monitor end".into());
-        let real = self.channel.ended();
+        let real = self.channel.ended("PV");
         let model = self.model.end_monitor();
         self.spawned(real, model, "monitor end");
     }
@@ -2304,7 +2304,7 @@ impl Driver {
     fn lost_early(&mut self) {
         self.trace.push("server looked at".into());
         let found = self.model.found;
-        let real = self.channel.lose_early(|| found);
+        let real = self.channel.lose_early("PV", || found);
         let model = self.model.lose_early();
         self.spawned(real, model, "server looked at");
     }

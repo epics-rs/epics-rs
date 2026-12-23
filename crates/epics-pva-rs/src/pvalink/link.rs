@@ -297,10 +297,12 @@ impl Connection {
     /// The op of `data` ended without its reply: a `retry` write in it is to
     /// send again and any other is over, whether or not the monitor, which
     /// may have had no value yet, tells of the loss ([`Self::down`]).
-    fn lost(self: &Arc<Self>, data: &Data) -> Option<Sending> {
+    fn lost(self: &Arc<Self>, data: &Data, pv_name: &str) -> Option<Sending> {
         let mut out = self.outbox.lock();
         out.unanswered.retain(|u| u.data.at != data.at);
-        out.drop_writes(|w, taken| !w.put.retry && taken.is_some_and(|t| t.sent_in(data.at)));
+        out.drop_writes(pv_name, |w, taken| {
+            !w.put.retry && taken.is_some_and(|t| t.sent_in(data.at))
+        });
         if out.put.is_some() && !out.owes() {
             return self.left(&mut out);
         }
@@ -321,36 +323,40 @@ impl Connection {
     /// The connection is lost: `None` when it was down already; else one
     /// disconnect counted, the channel's writes and put sorted
     /// ([`Outbox::lose_put`]), and the put [`Self::left`] starts.
-    pub(crate) fn down(self: &Arc<Self>) -> Option<Option<Sending>> {
+    pub(crate) fn down(self: &Arc<Self>, pv_name: &str) -> Option<Option<Sending>> {
         let mut out = self.outbox.lock();
         if !self.is_up() {
             return None;
         }
         self.see(Seen::Opening);
         self.disconnects.fetch_add(1, Ordering::Relaxed);
-        Some(self.lose(&mut out))
+        Some(self.lose(&mut out, pv_name))
     }
 
     /// The channel may have lost its server before a value came: a write
     /// taken since it was found goes as [`Self::down`]'s do.
-    fn lose_early(self: &Arc<Self>, found: impl FnOnce() -> bool) -> Option<Sending> {
+    fn lose_early(
+        self: &Arc<Self>,
+        pv_name: &str,
+        found: impl FnOnce() -> bool,
+    ) -> Option<Sending> {
         let mut out = self.outbox.lock();
         if self.takes_writes(found) {
             return None;
         }
-        self.lose(&mut out)
+        self.lose(&mut out, pv_name)
     }
 
     /// The monitor ended, whatever its channel: no write is taken for it
     /// until a value comes.
-    fn ended(self: &Arc<Self>) -> Option<Sending> {
+    fn ended(self: &Arc<Self>, pv_name: &str) -> Option<Sending> {
         let mut out = self.outbox.lock();
         self.see(Seen::Ended);
-        self.lose(&mut out)
+        self.lose(&mut out, pv_name)
     }
 
-    fn lose(self: &Arc<Self>, out: &mut Outbox) -> Option<Sending> {
-        out.lose_put();
+    fn lose(self: &Arc<Self>, out: &mut Outbox, pv_name: &str) -> Option<Sending> {
+        out.lose_put(pv_name);
         self.left(out)
     }
 
@@ -1393,8 +1399,8 @@ impl Outbox {
     /// (`pvxs/ioc/pvalink_link.cpp:75-81`, `pvalink_channel.cpp:368`). pvxs
     /// drops a retry link's too, its TODO at `pvalink_link.cpp:78`; we keep
     /// it, as `retry` is documented to (`pvalink.rst:99-100`).
-    fn lose_put(&mut self) {
-        self.drop_writes(|w, _| !w.put.retry);
+    fn lose_put(&mut self, pv_name: &str) {
+        self.drop_writes(pv_name, |w, _| !w.put.retry);
         if self.owes()
             && let Some(slot) = &self.put
         {
@@ -1402,14 +1408,20 @@ impl Outbox {
         }
     }
 
-    /// The staged and the taken writes `over` picks, their writers' waits
-    /// with them.
-    fn drop_writes(&mut self, over: impl Fn(&Write, Option<&Taken>) -> bool) {
+    /// The staged and the taken writes `over` picks are lost with the
+    /// connection, their writers' waits with them. One [`put_error`] line
+    /// tells of them, where pvxs says nothing: a write once taken raises no
+    /// alarm in its record.
+    fn drop_writes(&mut self, pv_name: &str, over: impl Fn(&Write, Option<&Taken>) -> bool) {
+        let mut lost = false;
         self.writes.retain(|_, w| {
-            w.staged.take_if(|w| over(w, None));
-            w.taken.take_if(|(w, taken)| over(w, Some(taken)));
+            lost |= w.staged.take_if(|w| over(w, None)).is_some();
+            lost |= w.taken.take_if(|(w, taken)| over(w, Some(taken))).is_some();
             !w.is_empty()
         });
+        if lost {
+            put_error(pv_name, &PvaError::Disconnected);
+        }
     }
 
     /// `link` left the channel, pvxs's `~pvaLink` erasing it from `links`
@@ -1704,7 +1716,7 @@ async fn send_put<C: PutClient>(client: &C, pv_name: &str, sending: Sending) {
             // once (`:267`).
             Attempt::Sent(sent, data) => match reply(&sending, sent, &data).await {
                 Some(Err(PvaError::Disconnected)) => {
-                    if let Some(next) = sending.channel.lost(&data) {
+                    if let Some(next) = sending.channel.lost(&data, pv_name) {
                         client.spawn_next(pv_name, next);
                     }
                 }
@@ -1839,7 +1851,7 @@ async fn inp_lose_early(
         match std::future::pending::<std::convert::Infallible>().await {}
     };
     let lost = || {
-        if let Some(next) = connected.lose_early(|| channel.is_found()) {
+        if let Some(next) = connected.lose_early(pv_name, || channel.is_found()) {
             spawn_put(reactor, client, pv_name, next);
         }
     };
@@ -1871,7 +1883,7 @@ fn inp_disconnect_scan(
     snaps: &Mutex<Snaps>,
     scans: &Arc<CallbackCell<OwedScans>>,
 ) {
-    let Some(next) = connected.down() else {
+    let Some(next) = connected.down(pv_name) else {
         return;
     };
     if let Some(next) = next {
@@ -2213,7 +2225,7 @@ impl PvaLink {
                     &snaps_task,
                     &scans_task,
                 );
-                if let Some(next) = connected_for_task.ended() {
+                if let Some(next) = connected_for_task.ended(&pv_name) {
                     spawn_put(&reactor_task, &client_clone, &pv_name, next);
                 }
                 match &result {
@@ -4288,7 +4300,7 @@ mod tests {
             .remote_alarm_snapshot("")
             .expect("connected monitor serves the snapshot");
         assert_eq!(snap.severity, 2);
-        flag.down();
+        flag.down("DOWN");
         assert!(
             link.remote_alarm_snapshot("").is_none(),
             "disconnected-stale monitor refuses the snapshot (CHECK_VALID)"
@@ -5163,7 +5175,7 @@ mod tests {
             channel.up();
             link.write(own(), "2").await.unwrap();
             assert_eq!(queued(&link), ["2"], "retry={retry}");
-            assert!(channel.down().is_some());
+            assert!(channel.down("DOWN").is_some());
             assert_eq!(link.put_in_flight(), retry, "retry={retry}");
             assert_eq!(queued(&link).len(), usize::from(retry), "retry={retry}");
         }
@@ -5200,7 +5212,7 @@ mod tests {
         link.put_out_str(new_link(), &retry_b, "9", false)
             .await
             .unwrap();
-        assert!(channel.down().is_some());
+        assert!(channel.down("DOWN").is_some());
         let r = tokio::time::timeout(fact_budget::FACT_BUDGET, waiter)
             .await
             .expect("the disconnect ends the wait")
@@ -5276,7 +5288,7 @@ mod tests {
         let (link, channel) = PvaLink::for_test_with_monitor_flag(out_cfg(false, true), None);
         channel.up();
         link.scan_forward(fwd(), true).await.unwrap();
-        assert!(channel.down().is_some());
+        assert!(channel.down("DOWN").is_some());
         assert!(link.put_in_flight(), "kept for the retry forward");
         let npp = PvaLinkConfig {
             proc: ProcMode::Npp,
@@ -5314,11 +5326,11 @@ mod tests {
     async fn a_disconnect_keeps_only_retry_staged_writes() {
         for retry in [false, true] {
             let (link, channel) = PvaLink::for_test_with_monitor_flag(out_cfg(true, retry), None);
-            assert!(channel.down().is_none(), "never up: no disconnect");
+            assert!(channel.down("DOWN").is_none(), "never up: no disconnect");
             channel.up();
             link.write(own(), "1").await.unwrap();
             assert!(!link.put_in_flight(), "a deferred write is not a put");
-            assert!(channel.down().is_some());
+            assert!(channel.down("DOWN").is_some());
             assert_eq!(link.staged_count(), usize::from(retry), "retry={retry}");
             assert_eq!(link.num_disconnect(), 1);
         }
@@ -5503,7 +5515,7 @@ mod tests {
         );
         let answered = Landing::Answered(data, Ok(()));
         assert!(channel.land(&newer.op, answered, "LATE:REPLY").is_none());
-        assert!(channel.down().is_some_and(|put| put.is_none()));
+        assert!(channel.down("DOWN").is_some_and(|put| put.is_none()));
         assert!(channel.connect().is_none(), "a done write goes out again");
     }
 
@@ -6348,11 +6360,12 @@ mod tests {
 
     #[cfg(tokio_backend)]
     /// A non-retry write is over with the circuit its DATA was on, its monitor
-    /// yet to tell of the loss, and the put it leaves nothing sends nothing:
-    /// no stale readback goes out.
+    /// yet to tell of the loss, in one line, and the put it leaves nothing
+    /// sends nothing: no stale readback goes out.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_non_retry_write_is_over_with_the_circuit_of_its_data() {
-        let (link, obs) = link_to_script(
+        let (link, obs) = link_to_script_pv(
+            "UP:LOST",
             ConnSwitchObs {
                 drop_put_datas: 1,
                 ..ConnSwitchObs::default()
@@ -6361,10 +6374,15 @@ mod tests {
         )
         .await;
         link.channel.up();
+        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
         link.write(own(), "3").await.unwrap();
         link.put_landed().await;
         assert!(link.is_connected(), "no monitor told of the loss");
         assert!(taken(&link).is_empty());
+        assert_eq!(
+            put_errors(&link, errlog),
+            ["UP:LOST PVA link put ERROR: channel disconnected\n"]
+        );
         let seen = obs.lock().unwrap();
         assert_eq!((seen.put_inits, seen.put_datas), (1, 1));
     }
@@ -6411,11 +6429,13 @@ mod tests {
 
     #[cfg(tokio_backend)]
     /// A non-retry write taken before the first value is dropped with the
-    /// server it was taken for: the next server gets no old value.
+    /// server it was taken for, in one line: the next server gets no old
+    /// value.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_non_retry_write_is_dropped_with_a_server_lost_before_a_value() {
         let release = Arc::new(tokio::sync::Notify::new());
-        let (link, obs) = link_to_script(
+        let (link, obs) = link_to_script_pv(
+            "EARLY:LOST",
             ConnSwitchObs {
                 drop_put_inits: 1,
                 release: Some(release.clone()),
@@ -6424,6 +6444,7 @@ mod tests {
             false,
         )
         .await;
+        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
         link.start_monitor(&crate::test_reactor());
         until_taken(&link).await;
         link.write(own(), "3").await.unwrap();
@@ -6435,9 +6456,54 @@ mod tests {
         until_taken(&link).await;
         link.write(own(), "4").await.unwrap();
         link.put_landed().await;
+        assert_eq!(
+            put_errors(&link, errlog),
+            ["EARLY:LOST PVA link put ERROR: channel disconnected\n"]
+        );
         let seen = obs.lock().unwrap();
         assert_eq!(seen.put_datas, 1);
         assert_eq!(data_value(&seen), 4.0);
+    }
+
+    #[cfg(tokio_backend)]
+    /// The writes that wait for the channel's first server reach it newest
+    /// last, and none is told lost: a `retry` link's from the start, any
+    /// other's from the server found on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_newest_write_before_the_first_value_is_the_last_sent() {
+        for (pv, retry) in [("EARLY:TWO", false), ("EARLY:KEPT", true)] {
+            let accept = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let (link, obs) = link_to_script_pv(
+                pv,
+                ConnSwitchObs {
+                    accept: Some(accept.clone()),
+                    hold_init_replies: 1,
+                    release: Some(release.clone()),
+                    ..ConnSwitchObs::default()
+                },
+                retry,
+            )
+            .await;
+            let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+            link.start_monitor(&crate::test_reactor());
+            if !retry {
+                accept.notify_one();
+                until_taken(&link).await;
+            }
+            link.write(own(), "3").await.unwrap();
+            link.write(own(), "4").await.unwrap();
+            accept.notify_one();
+            until_server_saw(&obs, |o| o.put_inits == 1).await;
+            link.write(own(), "5").await.unwrap();
+            release.notify_one();
+            link.put_landed().await;
+            assert!(!link.is_connected(), "the server sends no value");
+            assert_eq!(data_value(&obs.lock().unwrap()), 5.0, "retry {retry}");
+            assert!(taken(&link).is_empty() && link.staged_count() == 0);
+            let lines = put_errors(&link, errlog);
+            assert!(lines.is_empty(), "{lines:?}");
+        }
     }
 
     #[cfg(tokio_backend)]
@@ -7670,7 +7736,7 @@ mod tests {
 
         // Upstream subscription ends (IOC restart) → flag false, even
         // though `latest` still holds the stale cached value.
-        flag.down();
+        flag.down("DOWN");
         assert!(
             link.latest_value().is_some(),
             "stale value is still cached after disconnect"
@@ -7703,7 +7769,7 @@ mod tests {
         );
         // Connected once, then dropped.
         flag.up();
-        flag.down();
+        flag.down("DOWN");
 
         // Value reads refuse the stale cache.
         assert!(
@@ -7834,7 +7900,7 @@ mod tests {
 
         // Disconnected: both getters refuse the stale snapshot through
         // CHECK_VALID.
-        flag.down();
+        flag.down("DOWN");
         assert!(
             link.time_stamp("").is_none(),
             "disconnected monitor must not serve the stale latched timestamp"
@@ -7898,7 +7964,7 @@ mod tests {
 
         // Disconnected with a recorded drop time: adopt the drop time
         // (seconds/nanos), but keep the last value's userTag 0x55.
-        flag.down();
+        flag.down("DOWN");
         link.record_disconnect_time_for_test(1_800_000_500, 7);
         assert_eq!(
             link.snap_stamp(""),
@@ -8944,7 +9010,7 @@ mod tests {
             async move { link.put_out_str(own_link(), &out, "1", true).await }
         });
         wait_for_puts(&seen, 1).await;
-        assert!(link.channel.down().is_some());
+        assert!(link.channel.down("DOWN").is_some());
         assert!(!link.put_in_flight(), "the disconnect ends the put");
         let first = tokio::time::timeout(Duration::from_millis(500), first)
             .await

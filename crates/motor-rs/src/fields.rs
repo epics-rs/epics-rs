@@ -514,8 +514,9 @@ pub struct InternalFields {
     pub nmap: u32,
     /// `process_motor_info`'s UEIP post, made without a mark (3671-3675).
     pub ueip_posted: bool,
-    /// The last pass committed STAT = COMM_ALARM: what C `build_trans`
-    /// reads during the next pass's `do_work`, ahead of its `alarm_sub`.
+    /// The record's STAT is COMM_ALARM, as the last pass committed it and as
+    /// a put finds it: what C `build_trans` reads in `do_work`, ahead of
+    /// `alarm_sub`, and in `special()`.
     pub comm_alarm: bool,
     /// This pass reads that the port's queue refused the record's last
     /// commands.

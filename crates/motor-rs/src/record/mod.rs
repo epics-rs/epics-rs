@@ -17,6 +17,7 @@ mod scenario_tests;
 
 use epics_base_rs::error::CaResult;
 use epics_base_rs::server::device_support::DevicePost;
+use epics_base_rs::server::recgbl::alarm_status::COMM_ALARM;
 use epics_base_rs::server::record::{
     CycleMarks, CyclePostMask, EventMask, FieldDesc, FieldIx, InputLinkRequest, LinkRead,
     LinkReadAs, LinkType, ParsedLink, ProcessAction, ProcessActions, ProcessOutcome, Record,
@@ -26,7 +27,7 @@ use epics_base_rs::types::{DbFieldType, EpicsValue};
 
 use crate::coordinate;
 use crate::device_state::*;
-use crate::device_support::{DialLimitReset, EndTrans, LimitBuild};
+use crate::device_support::{BuildError, DialLimitReset, EndTrans, LimitBuild};
 use crate::fields::*;
 use crate::flags::*;
 
@@ -414,11 +415,11 @@ impl MotorRecord {
         if self.port.is_none() {
             return true;
         }
-        let Some(commands) = self.transaction(commands) else {
+        let Ok(commands) = self.transaction(commands, false) else {
             return false;
         };
         if let Some(port) = &self.port {
-            let end = port.send(commands, false);
+            let end = port.send(commands);
             if let Some(post) = self.end_trans(end) {
                 self.internal.put_post_values.push_back(post);
             }
@@ -434,7 +435,7 @@ impl MotorRecord {
         if self.port.is_none() {
             return false;
         }
-        let Some(commands) = self.transaction(vec![command]) else {
+        let Ok(commands) = self.transaction(vec![command], false) else {
             return false;
         };
         self.port
@@ -508,10 +509,16 @@ impl MotorRecord {
     /// motor_end_trans_com, :405-414), and a last command that deferred
     /// leaves the node INFO, which sends no message (motordrvCom.cc:441): a
     /// status query after them. A refused soft limit (devMM4000.cc:316-336)
-    /// may reset one dial limit and makes the call ERROR: `None`.
-    fn build(&mut self, commands: Vec<MotorCommand>) -> Option<Vec<MotorCommand>> {
-        let Some(port) = &self.port else {
-            return Some(commands);
+    /// may reset one dial limit and makes the call ERROR, as
+    /// [`CommandPort::build_trans`](crate::device_support::CommandPort::build_trans)
+    /// may.
+    fn build(
+        &mut self,
+        commands: Vec<MotorCommand>,
+        pact: bool,
+    ) -> Result<Vec<MotorCommand>, BuildError> {
+        let Some(port) = self.port.as_ref().filter(|_| !commands.is_empty()) else {
+            return Ok(commands);
         };
         let mut built = Vec::with_capacity(commands.len());
         let mut last_deferred = false;
@@ -527,14 +534,15 @@ impl MotorRecord {
                     Some(DialLimitReset::Dllm(dial)) => self.limits.dllm = dial,
                     None => {}
                 }
-                return None;
+                return Err(BuildError::Limit);
             }
             built.push(command);
         }
         if last_deferred {
             built.push(MotorCommand::Poll);
         }
-        Some(built)
+        port.build_trans(&built, pact, self.internal.comm_alarm)?;
+        Ok(built)
     }
 
     /// `commands` as C `build_trans` builds them from the record: led by
@@ -542,10 +550,13 @@ impl MotorRecord {
     /// preceded by the record's CDIR and by the PREM and POST it reads
     /// (devIM483PL.cc:191-205), when either is set; JOG_VELOCITY reads
     /// neither. A record's init, process
-    /// and `special()` puts all send through it. `None` is a refusal
-    /// ([`build`](Self::build)): nothing to send.
-    pub(crate) fn transaction(&mut self, commands: Vec<MotorCommand>) -> Option<Vec<MotorCommand>> {
-        let commands = self.build(commands)?;
+    /// and `special()` puts all send through it, process alone with `pact`.
+    pub(crate) fn transaction(
+        &mut self,
+        commands: Vec<MotorCommand>,
+        pact: bool,
+    ) -> Result<Vec<MotorCommand>, BuildError> {
+        let commands = self.build(commands, pact)?;
         let prem = &self.links.prem;
         // C `if (strlen(mr->post) != 0) postmsgptr = &mr->post`: the field,
         // not its text, so the device sends what POST holds when it is done.
@@ -561,7 +572,7 @@ impl MotorRecord {
             )
         };
         if !commands.iter().any(built) {
-            return Some(commands);
+            return Ok(commands);
         }
         let strings = !prem.is_empty() || post.is_some();
         let mut out = Vec::with_capacity(commands.len() + 3);
@@ -583,7 +594,7 @@ impl MotorRecord {
             }
             out.push(command);
         }
-        Some(out)
+        Ok(out)
     }
 
     /// C `init_record` got past the device init (motorRecord.cc:645-652),
@@ -947,7 +958,6 @@ impl Record for MotorRecord {
         if let Some(state) = self.device_state.clone() {
             let actions = self.effects_to_actions(&effects);
             if let Ok(mut ds) = state.lock() {
-                ds.set_comm_alarm(self.internal.comm_alarm);
                 match ds.pending_actions.take() {
                     Some(mut prev) => {
                         prev.merge_newer(actions);
@@ -1087,6 +1097,7 @@ impl Record for MotorRecord {
         if after {
             return Ok(());
         }
+        self.internal.comm_alarm = [common.stat, common.nsta].contains(&COMM_ALARM);
         field_access::check_loadpos(self, field)?;
         if common.disa == common.disv || common.disp != 0 {
             return Ok(());
@@ -1228,14 +1239,13 @@ impl Record for MotorRecord {
         self.alarm_sub(common);
         // No later alarm displaces an INVALID one: a COMM_ALARM nsta here
         // is the stat this pass commits.
-        self.internal.comm_alarm =
-            common.nsta == epics_base_rs::server::recgbl::alarm_status::COMM_ALARM;
+        self.internal.comm_alarm = common.nsta == COMM_ALARM;
         // Past `comm_alarm`: a refusal is over once the port is enabled, and
         // the next command must reach the port to find that out.
         if self.internal.refused {
             epics_base_rs::server::recgbl::rec_gbl_set_sevr(
                 common,
-                epics_base_rs::server::recgbl::alarm_status::COMM_ALARM,
+                COMM_ALARM,
                 epics_base_rs::server::record::AlarmSeverity::Invalid,
             );
         }

@@ -68,7 +68,7 @@ impl MotorRecord {
 
         DeviceActions {
             commands: self
-                .transaction(effects.commands.clone())
+                .transaction(effects.commands.clone(), true)
                 .unwrap_or_default(),
             force_poll: effects.request_poll,
             schedule_delay,

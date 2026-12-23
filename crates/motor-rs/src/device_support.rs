@@ -61,6 +61,15 @@ pub enum LimitBuild {
     Refused(Option<DialLimitReset>),
 }
 
+/// C `build_trans`'s ERROR on a batch, which sends nothing of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuildError {
+    /// The device refused a soft limit.
+    Limit,
+    /// The record's STAT is COMM_ALARM (devMotorAsyn.c:530-532).
+    CommAlarm,
+}
+
 /// The record dial limit a refusing device wrote, C `mr->dhlm` / `mr->dllm`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DialLimitReset {
@@ -747,12 +756,9 @@ impl MotorDeviceSupport {
     /// record that holds the signal sends one; it is no transaction of C's.
     pub(crate) fn send_out_parm(&self, parm: String) {
         if !parm.is_empty() && self.refusal.is_none() {
-            let _ = self.port.send(
-                vec![MotorCommand::OutParm {
-                    parm: PvString::from_bytes(parm),
-                }],
-                false,
-            );
+            let _ = self.port.send(vec![MotorCommand::OutParm {
+                parm: PvString::from_bytes(parm),
+            }]);
         }
     }
 
@@ -814,6 +820,27 @@ impl CommandPort {
         self.build_trans.as_ref().is_some_and(|d| d.defers(command))
     }
 
+    /// devMotorAsyn's `build_trans` on what the record built, `pact` being
+    /// the record's: set in process, clear in init_record and special.
+    /// motordevCom queues whatever STAT is.
+    pub(crate) fn build_trans(
+        &self,
+        commands: &[MotorCommand],
+        pact: bool,
+        comm_alarm: bool,
+    ) -> Result<(), BuildError> {
+        let comm_alarm = comm_alarm
+            && self
+                .device_state
+                .lock()
+                .is_ok_and(|ds| ds.refuses_in_comm_alarm());
+        crate::poll_loop::build_trans_flow(&self.trace, commands, pact, comm_alarm);
+        if comm_alarm {
+            return Err(BuildError::CommAlarm);
+        }
+        Ok(())
+    }
+
     /// Send the pass's commands one transaction at a time, as its INIT_MSG
     /// .. SEND_MSG pairs went out, handing each `motor_end_trans_com` to
     /// `end`; then manage the poll loop.
@@ -825,7 +852,7 @@ impl CommandPort {
                 .position(MotorCommand::ends_transaction)
                 .map_or(commands.len(), |at| at + 1);
             let rest = commands.split_off(len);
-            end(self.send(commands, true));
+            end(self.send(commands));
             commands = rest;
         }
 
@@ -839,11 +866,9 @@ impl CommandPort {
 
     /// Queue `commands` on the poller thread, or refuse them as the port
     /// does for a missing axis. Each move-class command is counted pending
-    /// first, as C `build_trans` does; a record in COMM_ALARM sends nothing.
-    /// `pact` is the record's while it sends: set in process, clear in
-    /// init_record and special.
-    pub(crate) fn send(&self, commands: Vec<MotorCommand>, pact: bool) -> EndTrans {
-        self.queue(commands, pact, None)
+    /// first, as C `build_trans` does.
+    pub(crate) fn send(&self, commands: Vec<MotorCommand>) -> EndTrans {
+        self.queue(commands, None)
     }
 
     /// C init_controller's pasynFloat64SyncIO writes (devMotorAsyn.c:190,
@@ -863,23 +888,18 @@ impl CommandPort {
         if !served {
             // init_record refuses a record with no card or signal before its
             // writes (motordevCom.cc:231-241), so none ends here.
-            let _ = self.queue(commands, false, None);
+            let _ = self.queue(commands, None);
             return false;
         }
         let (ran, done) = Ran::new();
-        let _ = self.queue(commands, false, Some(ran));
+        let _ = self.queue(commands, Some(ran));
         done.recv().is_ok()
     }
 
     /// [`Self::send`], telling `ran` once the poller has run the batch.
-    fn queue(&self, commands: Vec<MotorCommand>, pact: bool, ran: Option<Ran>) -> EndTrans {
+    fn queue(&self, commands: Vec<MotorCommand>, ran: Option<Ran>) -> EndTrans {
         let moves = commands.iter().filter(|c| c.is_move()).count();
         if let Ok(mut ds) = self.device_state.lock() {
-            let comm_alarm = ds.comm_alarm();
-            crate::poll_loop::build_trans_flow(&self.trace, &commands, pact, comm_alarm);
-            if comm_alarm {
-                return EndTrans::Passed;
-            }
             for _ in 0..moves {
                 ds.move_queued();
             }

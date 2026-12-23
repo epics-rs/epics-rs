@@ -128,8 +128,6 @@ pub struct Callbacks {
     move_request_pending: u32,
     /// devMotorAsyn's `dbScanLockOK`, here its database's `finishDevSup` gate.
     accepting: bool,
-    /// `pmr->stat == COMM_ALARM` as the record's last pass committed it.
-    comm_alarm: bool,
     dset: MotorDset,
     /// The record's database, which [`call_back`] locks it in.
     db: Option<RecordDb>,
@@ -478,27 +476,16 @@ impl MotorDeviceState {
         self.callbacks.accepting
     }
 
-    /// The record's `stat` as its passes before this batch committed it;
-    /// COMM_ALARM or not is all `build_trans` reads of it.
-    pub fn set_comm_alarm(&mut self, comm_alarm: bool) {
-        self.callbacks.comm_alarm = comm_alarm;
-    }
-
     /// The C device support the record's callbacks run as.
     pub fn set_dset(&mut self, dset: MotorDset) {
         self.callbacks.dset = dset;
     }
 
     /// Whether `build_trans` refuses a record whose stat is COMM_ALARM
-    /// (devMotorAsyn.c:529-532); motordevCom queues regardless.
+    /// (devMotorAsyn.c:529-532): it queues nothing, so counts no move pending
+    /// either. motordevCom queues regardless.
     pub(crate) fn refuses_in_comm_alarm(&self) -> bool {
         !self.callbacks.dset.is_drvset()
-    }
-
-    /// C `build_trans` refusing a record in COMM_ALARM: it queues nothing,
-    /// so counts no move pending either.
-    pub(crate) fn comm_alarm(&self) -> bool {
-        self.callbacks.comm_alarm && self.refuses_in_comm_alarm()
     }
 
     /// init_record_com's `initSem` and its swap to `motor_init_callback`

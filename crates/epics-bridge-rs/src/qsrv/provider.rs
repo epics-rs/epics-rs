@@ -20,7 +20,7 @@ use epics_base_rs::types::{DbFieldType, RecordName};
 use super::channel::BridgeChannel;
 use super::group::GroupChannel;
 use super::group_config::{GroupConfig, GroupPvDef, GroupSource};
-use super::pvif::NtType;
+use super::pvif::{FieldMapping, NtType};
 use crate::error::{BridgeError, BridgeResult};
 
 // ---------------------------------------------------------------------------
@@ -1174,8 +1174,8 @@ impl BridgeProvider {
     /// single creation gate: the same answer feeds the `processGroups`
     /// report and [`Self::group_serve`].
     fn group_creation_errors(&self, def: &GroupPvDef) -> [Option<String>; 2] {
-        // Channel-less members (Structure / Const / Proc mappings) never
-        // bind a dbChannel — pvxs skips them (`if(!def.channel.empty())`).
+        // Channel-less members (Structure / Const) never bind a dbChannel —
+        // pvxs skips them (`if(!def.channel.empty())`).
         let bound = || def.channels.iter().filter(|m| m.has_channel());
         for member in bound() {
             if let Err(e) = super::channel::resolve_db_channel(&self.db, member) {
@@ -1194,7 +1194,12 @@ impl BridgeProvider {
         // `DBF_FWDLINK` is deliberately outside that range and builds. The
         // single-record path passes `errOnLinks = false`
         // (singlesource.cpp:192), so `REC.INP` stays servable on its own.
-        for member in bound() {
+        // Only a scalar and a plain member ask (groupconfigprocessor.cpp:891,
+        // 962); an any, a meta and a proc are built without the channel's type.
+        let typed = |m: &&super::channel::MemberChannel| {
+            matches!(m.def.mapping, FieldMapping::Scalar | FieldMapping::Plain)
+        };
+        for member in bound().filter(typed) {
             if let Some(class) = super::channel::channel_link_class(&self.db, member)
                 && class != epics_base_rs::types::DbfLinkClass::FwdLink
             {
@@ -1719,9 +1724,11 @@ mod tests {
     ///   char-array view the single-record path uses
     ///   (`IOCSource::get` iocsource.cpp:133-136, reached from both
     ///   `groupsource.cpp:344,377` and `singlesource.cpp:59,289`)
-    /// - member bound to a DBF_INLINK field → group NOT created
+    /// - scalar or plain member on a DBF_INLINK field → group NOT created
     ///   (`IOCSource::getChannelValueType(chan, true)` throws
     ///   "Link fields not allowed in this context", iocsource.cpp:629-630)
+    /// - any, meta or proc member on a DBF_INLINK field → group created;
+    ///   none of them takes the channel's type
     /// - member bound to the DBF_FWDLINK FLNK → group created; that class
     ///   is outside the range the type builder refuses
     /// - a PARSEABLE `{json}` filter suffix → group created; `MemberChannel`
@@ -1767,6 +1774,10 @@ mod tests {
                     "G:dollarchar":   { "value": { "+channel": "G:wf.VAL$",    "+type": "plain" } },
                     "G:dollarstr":    { "value": { "+channel": "G:si.VAL$",    "+type": "plain" } },
                     "G:inlink":       { "value": { "+channel": "G:calc.INPA",  "+type": "plain" } },
+                    "G:inscalar":     { "value": { "+channel": "G:calc.INPA",  "+type": "scalar" } },
+                    "G:inany":        { "value": { "+channel": "G:calc.INPA",  "+type": "any" } },
+                    "G:inmeta":       { "value": { "+channel": "G:calc.INPA",  "+type": "meta" } },
+                    "G:inproc":       { "value": { "+channel": "G:calc.INPA",  "+type": "proc" } },
                     "G:fwdlink":      { "value": { "+channel": "G:calc.FLNK",  "+type": "plain" } },
                     "G:filtered":     { "value": { "+channel": "G:ai.VAL{\"dbnd\":{\"d\":0.5}}", "+type": "plain" } },
                     "G:badfilter":    { "value": { "+channel": "G:ai.VAL{\"nosuch\":{}}", "+type": "plain" } },
@@ -1775,20 +1786,24 @@ mod tests {
             )
             .unwrap();
 
-        // All seven are configured; only the creatable ones are created.
-        assert_eq!(provider.group_count(), 9, "all nine parse into the config");
+        assert_eq!(provider.group_count(), 13, "all parse into the config");
         assert_eq!(
             provider.process_groups().await,
-            4,
-            "`G:ok`, `G:dollarstr`, `G:fwdlink` and `G:filtered` bind a channel \
-             this server can serve"
+            7,
+            "`G:ok`, `G:dollarstr`, `G:fwdlink`, `G:filtered`, `G:inany`, \
+             `G:inmeta` and `G:inproc` can be served"
         );
+        for created in ["G:inany", "G:inmeta", "G:inproc"] {
+            let channel = provider.create_channel(created.as_bytes()).await;
+            assert!(matches!(channel, Ok(AnyChannel::Group(_))), "{created}");
+        }
 
         for refused in [
             "G:missingrec",
             "G:missingfield",
             "G:dollarchar",
             "G:inlink",
+            "G:inscalar",
             "G:badfilter",
         ] {
             assert!(
@@ -1839,8 +1854,8 @@ mod tests {
         let listed = provider.channel_list().await;
         assert_eq!(
             listed.iter().filter(|n| n.starts_with(b"G:")).count(),
-            13,
-            "the four records and all nine groups: {listed:?}"
+            17,
+            "the four records and all the groups: {listed:?}"
         );
         assert!(
             listed.iter().any(|n| n == "G:ok"),

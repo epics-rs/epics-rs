@@ -459,7 +459,7 @@ pub(crate) fn classify_parsed_link(
     let local = |db: &crate::server::record::DbLink| match handle.db_link_answer(db)? {
         DbLinkAnswer::Local(at) => Some(at.final_field_type),
         DbLinkAnswer::SimplePv { pv, chain, .. } => Some(
-            crate::server::database::PvDatabase::simple_pv_out_target(db, &pv, chain.as_deref())
+            crate::server::database::PvDatabase::simple_pv_out_target(&pv, chain.as_deref())
                 .final_field_type,
         ),
         DbLinkAnswer::Absent { .. } | DbLinkAnswer::External => None,

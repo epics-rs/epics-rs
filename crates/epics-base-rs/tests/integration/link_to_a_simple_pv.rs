@@ -348,7 +348,22 @@ async fn a_long_string_goes_to_a_simple_pv_under_a_field_name() {
         want: Held::Text.of_text("104").unwrap(),
         severity: Some(3.0),
     });
-    let pvs = [&pvs[..], &sseq_pvs[..]].concat();
+    // The `$` of a field's name that is a PV's is no view of it.
+    let dollar_pvs = [("DST.E", Held::Text), ("NOREC.C", Held::Text)];
+    for (pv, held) in dollar_pvs {
+        let writer = format!("W:{}", pv.replace('.', ":"));
+        records += &format!(
+            "record(sseq, \"{writer}\") {{ field(STR1, \"abc\") field(LNK1, \"{pv}$\") }}\n"
+        );
+        writes.push(Write {
+            writer,
+            text: None,
+            target: pv.into(),
+            want: held.of_text("abc").unwrap(),
+            severity: Some(0.0),
+        });
+    }
+    let pvs = [&pvs[..], &sseq_pvs[..], &dollar_pvs[..]].concat();
     let pvs: Vec<_> = (pvs.iter().map(|(pv, held)| (pv.to_string(), *held))).collect();
     let db = boot(&pvs, &records).await;
     assert_writes(&db, &writes).await;

@@ -1654,22 +1654,21 @@ impl PvDatabase {
 
     /// What a link to a simple PV reports of it, as C's CA link reports of
     /// the PV's channel: the type and count it has now, through the link's
-    /// filters where a record's are.
+    /// filters where a record's are. A `$` after the name of a PV that spells
+    /// a field changes neither, as its read and its put take no view.
     pub(crate) fn simple_pv_out_target(
-        db: &crate::server::record::DbLink,
         pv: &crate::server::pv::ProcessVariable,
         chain: Option<&super::filters::FilterChain>,
     ) -> OutTarget {
-        let field_type = pv.db_field_type().dbf_code();
+        let field_type = pv.db_field_type();
         let no_elements = pv.no_elements().max(1);
         let n = no_elements as usize;
         let final_elements = chain.map_or(n, |chain| chain.final_element_count(n));
         OutTarget {
-            field_type: Some(field_type),
-            final_field_type: db
-                .target()
-                .final_field_type_through(field_type, chain)
-                .served_type(),
+            field_type: Some(field_type.dbf_code()),
+            final_field_type: Some(
+                chain.map_or(field_type, |chain| chain.final_field_type(field_type)),
+            ),
             no_elements: i64::from(no_elements),
             final_elements: (final_elements as i64).max(1),
             link_type: crate::server::record::LinkType::Db,
@@ -5020,7 +5019,7 @@ impl PvDatabase {
                     // Non-local ⇒ CA link in C (`dbInitLink` locality).
                     DbLinkAnswer::External => return external(db.external(), LinkType::Ca),
                     DbLinkAnswer::SimplePv { pv, chain, .. } => {
-                        return Self::simple_pv_out_target(db, &pv, chain.as_deref());
+                        return Self::simple_pv_out_target(&pv, chain.as_deref());
                     }
                     DbLinkAnswer::Absent { .. } => (None, 1, None),
                 };
@@ -5109,7 +5108,7 @@ impl PvDatabase {
                 // Non-local ⇒ CA link in C (`dbInitLink` locality).
                 DbLinkAnswer::External => self.external_link_shape(db.external())?.element_count,
                 DbLinkAnswer::SimplePv { pv, chain, .. } => {
-                    Some(Self::simple_pv_out_target(db, &pv, chain.as_deref()).final_elements)
+                    Some(Self::simple_pv_out_target(&pv, chain.as_deref()).final_elements)
                 }
                 // A name C's CA link never connects to.
                 DbLinkAnswer::Absent { .. } => None,

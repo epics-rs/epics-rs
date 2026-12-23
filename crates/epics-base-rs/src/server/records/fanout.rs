@@ -20,6 +20,8 @@ use epics_macros_rs::EpicsRecord;
     constant_init = "SELL:SELN",
     link_read_as(SELL = UShort),
     monitor = fanout_monitor,
+    // The LNKs are walked at `fanoutRecord.c:118-143`, the stamp is `:145`.
+    stamp_point = AfterLinkWrites,
     spill()
 )]
 pub struct FanoutRecord {

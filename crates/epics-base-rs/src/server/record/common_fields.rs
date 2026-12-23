@@ -113,6 +113,11 @@ impl StampMode {
 
 /// [`CommonFields`]' strings. A link field's text is served and re-parsed
 /// on a put; the cycle reads the parse cached on the instance, never these.
+///
+/// `inp` and `out` of a record type that stores the field itself (scalcout,
+/// throttle, epid) are the text in its slot, moved in by the slot's one
+/// store, for device support to read here whatever the type.
+///
 /// The five link texts are read-only outside this crate, which writes each
 /// with its parse, by the link's set. A whole `CommonText` assigned over a
 /// record's (it is `Clone` and `Default`) brings its texts without their
@@ -164,6 +169,32 @@ impl CommonText {
 
     pub fn sdis(&self) -> &PvString {
         &self.sdis
+    }
+}
+
+impl CommonText {
+    /// Link field `field`'s text; `None` for a field that is not a
+    /// `dbCommon` link.
+    pub(super) fn link(&self, field: &str) -> Option<&PvString> {
+        Some(match field {
+            "INP" => &self.inp,
+            "OUT" => &self.out,
+            "TSEL" => &self.tsel,
+            "SDIS" => &self.sdis,
+            "FLNK" => &self.flnk,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn link_mut(&mut self, field: &str) -> Option<&mut PvString> {
+        Some(match field {
+            "INP" => &mut self.inp,
+            "OUT" => &mut self.out,
+            "TSEL" => &mut self.tsel,
+            "SDIS" => &mut self.sdis,
+            "FLNK" => &mut self.flnk,
+            _ => return None,
+        })
     }
 }
 

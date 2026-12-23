@@ -17,7 +17,7 @@
 //!
 //! No `SC.US` / `SC.SS` post follows the connect values. The record never
 //! leaves its init alarm until the first count completes: the count-start
-//! cycle skips the "done counting?" block (`:470`), so `monitor()` and the
+//! cycle skips the "done counting?" block (`:471`), so `monitor()` and the
 //! `recGblResetAlarms` it opens with (`:764`) do not run, and on the
 //! completion cycle `:372` posts `CNT` ahead of them.
 //!
@@ -54,7 +54,7 @@ static ASYN_SCALER: DevSup = DevSup {
 // RTEMS-EXEC-MODEL-ALLOW(2): checked, not waived — both ran on the exec backend
 // (`EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p scaler-rs --test
 // integration cnt_done_alarm:: --run-ignored all`): the first passed, the
-// ignored pin failed on the same :470 CNT post it fails on tokio. No CA server
+// ignored pin failed on the same :471 CNT post it fails on tokio. No CA server
 // is built; the reactor comes from `#[tokio::test]`, which the backend does not
 // remove.
 

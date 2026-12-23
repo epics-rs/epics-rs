@@ -157,6 +157,88 @@ async fn limit_dir_and_off_puts_post_their_marks_as_the_oracle_does() {
     }
 }
 
+/// What one put changes in the speed fields, SET and FOFF, each with the
+/// values oracleMotorIoc posted for it to `camonitor` (MRES 0.001, VELO 1,
+/// ACCL 0.2). `special()` posts what it derives itself; the clients of a
+/// field no put names hear of its change nowhere else.
+const DERIVED: [(&str, f64, &str); 21] = [
+    ("VMAX", 10.0, "SMAX 50, VMAX 10"),
+    ("VELO", 2.0, "ACCS 10, S 10, VELO 2"),
+    (
+        "VBAS",
+        1.0,
+        "SBAS 5, ACCS 5, BVEL 1, SBAK 5, HVEL 1, VBAS 1",
+    ),
+    ("S", 20.0, "VELO 4, ACCS 15, S 20"),
+    (
+        "SBAS",
+        10.0,
+        "VBAS 2, ACCS 10, BVEL 2, SBAK 10, JVEL 2, HVEL 2, SBAS 10",
+    ),
+    ("SMAX", 40.0, "VMAX 8, SMAX 40"),
+    ("ACCL", 0.5, "ACCS 4, ACCL 0.5"),
+    ("ACCS", 2.0, "ACCL 1, ACCS 2"),
+    ("BVEL", 100.0, "BVEL 8, SBAK 40, BVEL 8"),
+    ("SBAK", 15.0, "BVEL 3, SBAK 15"),
+    ("FOF", 1.0, "FOFF 1"),
+    ("VOF", 1.0, "FOFF 0"),
+    ("SSET", 1.0, "SET 1"),
+    ("SUSE", 1.0, "SET 0"),
+    ("UREV", 0.4, "BVEL 6, VMAX 16, UREV 0.4, VELO 8, VBAS 4"),
+    ("MRES", 0.001, "BVEL 3, VMAX 8, UREV 0.2, VELO 4, VBAS 2"),
+    (
+        "VBAS",
+        30.0,
+        "SBAS 150, ACCS 4, VMAX 30, SMAX 150, VELO 30, S 150, BVEL 30, SBAK 150, JVEL 30, HVEL 30, VBAS 30",
+    ),
+    ("VBAS", -1.0, "VBAS 0, SBAS 0, ACCS 30, VBAS 0"),
+    ("SBAS", -1.0, "SBAS 0, SBAS 0"),
+    (
+        "VMAX",
+        5.0,
+        "SMAX 25, VELO 5, S 25, BVEL 5, SBAK 25, JVEL 5, HVEL 5, VMAX 5",
+    ),
+    ("VELO", 50.0, "VELO 5, ACCS 5, VELO 5"),
+];
+
+#[tokio::test]
+async fn a_put_posts_every_speed_it_derives_as_the_oracle_does() {
+    let fx = MotorFixture::new(|rec| {
+        rec.put_field("VELO", EpicsValue::Double(1.0)).unwrap();
+        rec.put_field("ACCL", EpicsValue::Double(0.2)).unwrap();
+    })
+    .await;
+    let mut readers: Vec<_> = [
+        "VELO", "VBAS", "VMAX", "S", "SBAS", "SMAX", "ACCL", "ACCS", "BVEL", "SBAK", "HVEL",
+        "JVEL", "SET", "FOFF", "UREV",
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(field, sid)| {
+        let ty = match field {
+            "SET" | "FOFF" => DbFieldType::Enum,
+            _ => DbFieldType::Double,
+        };
+        (field, fx.subscribe(field, sid, ty, EventMask::VALUE))
+    })
+    .collect();
+    for (field, value, posts) in DERIVED {
+        put(&fx, field, value).await;
+        let mut got: Vec<String> = Vec::new();
+        for (field, rx) in &mut readers {
+            got.extend(drain(rx).into_iter().map(|v| match v {
+                EpicsValue::Double(v) => format!("{field} {v}"),
+                EpicsValue::Enum(v) => format!("{field} {v}"),
+                other => panic!("{field}: {other:?}"),
+            }));
+        }
+        let mut expected: Vec<&str> = posts.split(", ").collect();
+        got.sort();
+        expected.sort();
+        assert_eq!(got, expected, "{field} = {value}");
+    }
+}
+
 #[tokio::test]
 async fn a_set_mode_val_put_posts_the_blink_and_the_redefinition_as_the_oracle_does() {
     let fx = MotorFixture::new(|rec| rec.put_field("VELO", EpicsValue::Double(1.0)).unwrap()).await;

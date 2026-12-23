@@ -1254,6 +1254,7 @@ impl ChannelEntry {
     /// only on the record-field `EVENT_ADD` path (the prior gap).
     fn filter_chain(&self) -> epics_base_rs::server::database::filters::FilterChain {
         epics_base_rs::server::database::channel_io::filter_chain_of(self.filter_suffix.as_deref())
+            .open(self.field_element_count as usize)
     }
 }
 

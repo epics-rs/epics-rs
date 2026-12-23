@@ -58,8 +58,8 @@ use super::search::Claims;
 use super::search_engine::Transports;
 use super::shared_pv::{SealQueue, SquashTail};
 use super::source::{
-    ChannelControl, ChannelInvalidator, DynSource, FlatRead, MonitorGate, OpError, RightsChanges,
-    SourceRead, SubscriptionSeed,
+    ChannelControl, ChannelInvalidator, DynSource, FlatRead, MonitorGate, OpError, ReadJudge,
+    RightsChanges, SourceRead, SubscriptionSeed,
 };
 use super::update_queue::{QueueBudget, UpdateQueue};
 use crate::liveness_clock::LivenessClock;
@@ -797,6 +797,7 @@ struct Opening<T> {
     updates: OpStream<T>,
     on_start: Option<MonitorGate>,
     rights: RightsChanges,
+    judge: Option<ReadJudge>,
     taken: Vec<T>,
 }
 
@@ -808,6 +809,7 @@ impl<T: Send + 'static> Opening<T> {
             updates,
             on_start: seed.on_start,
             rights: seed.rights,
+            judge: seed.judge,
             taken: Vec::new(),
         };
         (opening, sealer)
@@ -1112,17 +1114,28 @@ impl Drop for Owed<'_> {
 struct ExecReply {
     frame: Vec<u8>,
     ok: bool,
+    /// Of a PUT or RPC, not of a read.
+    ran: bool,
 }
 
 impl ExecReply {
     fn done(frame: Vec<u8>) -> Self {
-        Self { frame, ok: true }
+        Self {
+            frame,
+            ok: true,
+            ran: false,
+        }
     }
 
     fn error(kind: OpKind, ioid: u32, subcmd: u8, status: Status, order: ByteOrder) -> Self {
         Self {
             frame: build_op_error_frame(kind, ioid, subcmd, status, order),
             ok: false,
+            ran: match kind {
+                OpKind::Put => subcmd & 0x40 == 0,
+                OpKind::Rpc => true,
+                OpKind::Get | OpKind::Monitor => false,
+            },
         }
     }
 
@@ -3727,13 +3740,26 @@ impl RawMonitorQueue {
 }
 
 /// A MONITOR subscriber's read right: the gate version it was last checked
-/// at, and how its source tells it of a later change.
+/// at, how its source tells it of a later change, and who judges it.
 struct ReadRight {
     checked_at: u64,
     changes: crate::server_native::source::RightsChanges,
+    judge: Option<crate::server_native::source::ReadJudge>,
 }
 
 impl ReadRight {
+    async fn allowed(
+        &self,
+        src: &DynSource,
+        pv_name: &RecordName,
+        ctx: &crate::server_native::source::ChannelContext,
+    ) -> bool {
+        match &self.judge {
+            Some(judge) => judge.allows().await,
+            None => src.revalidate_read(pv_name, ctx.clone()).await.is_some(),
+        }
+    }
+
     /// Whether read access holds with the gate at `at`, checked again only
     /// when the gate moved since the last check.
     async fn holds_at(
@@ -3746,7 +3772,7 @@ impl ReadRight {
         if at == self.checked_at {
             return true;
         }
-        if src.revalidate_read(pv_name, ctx.clone()).await.is_none() {
+        if !self.allowed(src, pv_name, ctx).await {
             return false;
         }
         self.checked_at = at;
@@ -3764,7 +3790,7 @@ impl ReadRight {
         use crate::server_native::source::RightsChanges;
         match self.changes {
             RightsChanges::InStream { stale_check } => {
-                !stale_check || src.revalidate_read(pv_name, ctx.clone()).await.is_some()
+                !stale_check || self.allowed(src, pv_name, ctx).await
             }
             RightsChanges::Polled => {
                 let at = src.access_gate().acl_version();
@@ -3784,7 +3810,7 @@ impl ReadRight {
     ) -> bool {
         use crate::server_native::source::RightsChanges;
         if rights_changed {
-            return src.revalidate_read(pv_name, ctx.clone()).await.is_some();
+            return self.allowed(src, pv_name, ctx).await;
         }
         match self.changes {
             RightsChanges::InStream { .. } => true,
@@ -4049,6 +4075,17 @@ impl MonitorEnv {
             ByteOrder::Little
         }
     }
+
+    /// The end of a monitor whose read right was withdrawn: an error, since
+    /// the client reads a FINISH with a success status as the stream's own end.
+    fn read_denied(&self) -> Vec<u8> {
+        let creds = &self.mon_ctx.creds;
+        let denied = format!(
+            "MONITOR denied by access security: '{}' from {}/{}/{}",
+            self.pv_name, creds.host, creds.account, creds.method,
+        );
+        build_monitor_error(self.ioid, &denied, self.order_now())
+    }
 }
 
 /// [`monitor_subscriber`]'s task body. It and each path's loop borrow what
@@ -4100,12 +4137,14 @@ async fn raw_monitor(
         initial,
         updates: rx_raw,
         rights,
+        judge,
         taken,
         ..
     } = opening;
     let mut right = ReadRight {
         checked_at,
         changes: *rights,
+        judge: judge.take(),
     };
     // Revalidate ACL before seeding (a reload between subscribe and here
     // could flip to NoAccess). Unlike the source-close FINISH in the loop
@@ -4116,8 +4155,7 @@ async fn raw_monitor(
     // backlog+finish until START. Do NOT "align" this to hold — that would
     // keep an ACL-revoked subscription alive.
     if !right.holds_at_start(src, pv_name, mon_ctx).await {
-        let finish = build_monitor_finish(ioid, env.order_now());
-        fin.refuse(tx, finish).await;
+        fin.refuse(tx, env.read_denied()).await;
         return;
     }
     let drains = rx_raw.drain_bound().is_some();
@@ -4183,8 +4221,7 @@ async fn raw_monitor(
             }
             let rights_changed = update.is_rights_change();
             if !right.holds_for(rights_changed, src, pv_name, mon_ctx).await {
-                let finish = build_monitor_finish(ioid, env.order_now());
-                fin.refuse(tx, finish).await;
+                fin.refuse(tx, env.read_denied()).await;
                 return;
             }
             if rights_changed {
@@ -4260,6 +4297,7 @@ async fn decoded_monitor(
         updates: rx,
         on_start,
         rights,
+        judge,
         taken,
     } = opening;
     let &MonitorEnv {
@@ -4283,6 +4321,7 @@ async fn decoded_monitor(
     let mut right = ReadRight {
         checked_at,
         changes: *rights,
+        judge: judge.take(),
     };
     rx.report_into(mon_stat);
     // The first application runs here, before the loop, so a STOP that
@@ -4316,8 +4355,7 @@ async fn decoded_monitor(
         // while Idle, unlike the lifecycle source-close FINISH which holds
         // backlog+finish until START.
         if !right.holds_at_start(src, pv_name, mon_ctx).await {
-            let finish = build_monitor_finish(ioid, env.order_now());
-            fin.refuse(tx, finish).await;
+            fin.refuse(tx, env.read_denied()).await;
             return;
         }
     }
@@ -4423,8 +4461,7 @@ async fn decoded_monitor(
                     .holds_for(value.rights_changed, src, pv_name, mon_ctx)
                     .await
                 {
-                    let finish = build_monitor_finish(ioid, env.order_now());
-                    fin.refuse(tx, finish).await;
+                    fin.refuse(tx, env.read_denied()).await;
                     return;
                 }
                 if value.rights_changed {
@@ -6351,14 +6388,14 @@ impl ChannelTx {
     /// reading hold one encoded reply between them beyond the writer's budget,
     /// as a monitor's updates do ([`SrvTx::turn`]).
     ///
-    /// There is no permit for an error on a channel its source has closed, as
-    /// in [`refuse_init`]. For a result there is: the client would run the PUT
-    /// or RPC again.
+    /// There is no permit for an error the client is to ask again for
+    /// ([`ChannelControl::tells_error`]), as in [`refuse_init`]. For a result
+    /// there is: the client would run the PUT or RPC again.
     async fn reserve_reply<E>(&self, reply: UnsentReply<E>) -> (bool, Option<TxPermit<'_>>)
     where
         E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
     {
-        let (ExecReply { frame, ok }, slot, _turn) = match self.reserve_reply_now(reply) {
+        let (ExecReply { frame, ok, ran }, slot, _turn) = match self.reserve_reply_now(reply) {
             Ok((reply, slot)) => (reply, Some(slot), None),
             Err(reply) => {
                 let mut owed = OwedReply { tx: self, reply };
@@ -6369,7 +6406,7 @@ impl ChannelTx {
             }
         };
         let permit = match slot {
-            Some(slot) if ok || !self.channel.ends_ops() => {
+            Some(slot) if ok || self.channel.tells_error(ran) => {
                 self.stat.add_tx(frame.len());
                 Some(TxPermit {
                     slot: TxSlot::Writer(slot),
@@ -15945,7 +15982,7 @@ mod tests {
 
     /// The raw seed honors the per-event ACL recheck. An ACL reload that
     /// revokes READ during the idle window must suppress the raw seed
-    /// (MONITOR FINISH, no seed DATA), symmetric with the decoded path where
+    /// (an error end, no seed DATA), symmetric with the decoded path where
     /// the seed is rechecked when sent.
     #[epics_macros_rs::epics_test]
     async fn pvx61_raw_seed_rechecks_acl_on_reload() {
@@ -15957,10 +15994,9 @@ mod tests {
         // Permissive at subscribe: the anonymous peer may READ.
         let permissive = parse_acf("ASG(DEFAULT) {\n    RULE(1, READ)\n}\n").expect("acf");
         let cell = epics_base_rs::server::access_security::new_acf_cell(Some(permissive));
-        let version = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let resolver: AsgAslResolver =
             std::sync::Arc::new(|_pv| Box::pin(async { ("DEFAULT".to_string(), 0u8) }));
-        let gate = AccessGate::required_with_version(cell.clone(), resolver, version.clone());
+        let gate = AccessGate::required(cell.clone(), resolver);
 
         let (_raw_tx, raw_rx) = mpsc::channel::<crate::server_native::RawMonitorEvent>(64);
         let flip = Arc::new(FlipRawSeedSource {
@@ -16010,7 +16046,7 @@ mod tests {
         })
         .await;
 
-        // ACL reload during the idle window: READ is revoked, version bumped.
+        // ACL reload during the idle window: READ is revoked.
         let deny = parse_acf(
             "UAG(ops) { alice }\n\
              ASG(DEFAULT) {\n\
@@ -16019,10 +16055,9 @@ mod tests {
         )
         .expect("acf");
         cell.store(Some(std::sync::Arc::new(deny)));
-        version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
-        // START: the raw seed emit rechecks ACL, sees the deny, and emits
-        // FINISH instead of the seed DATA frame.
+        // START: the raw seed emit rechecks ACL, sees the deny, and ends the
+        // monitor with it instead of sending the seed DATA frame.
         pvx61_drive(
             &pvx61_ctrl_frame(sid, ioid, 0x44, order),
             &tx,
@@ -16037,15 +16072,18 @@ mod tests {
         .await
         .expect("MONITOR START ok");
 
-        let (data, saw_finish) = pvx61_take_until_finish(&mut rx, &intro, order).await;
+        let reply = epics_base_rs::runtime::task::timeout(PVX61_WAIT, rx.recv())
+            .await
+            .expect("an answer to START")
+            .expect("reply channel open");
         assert!(
-            data.is_empty(),
-            "the raw seed must be suppressed once READ is revoked mid-window; \
-             got seed DATA {data:?}"
+            pvx61_is_finish(&reply, order),
+            "a revoked raw seed ends the monitor, with no seed frame before"
         );
+        let denied = b"MONITOR denied by access security: 'dut'";
         assert!(
-            saw_finish,
-            "a revoked raw seed must emit MONITOR FINISH, not the seed frame"
+            reply.windows(denied.len()).any(|w| w == denied),
+            "the end carries the denial"
         );
     }
 
@@ -23089,6 +23127,7 @@ mod tests {
                     },
                 )),
                 rights: crate::server_native::source::RightsChanges::Polled,
+                judge: None,
             }))
         }
     }
@@ -23210,6 +23249,7 @@ mod tests {
                 updates: updates.into(),
                 on_start: None,
                 rights: crate::server_native::source::RightsChanges::Polled,
+                judge: None,
             }))
         }
     }
@@ -26434,6 +26474,7 @@ mod bfr15_tests {
             let mut reply = std::pin::pin!(guard.reply(&chan_tx, move |_| ExecReply {
                 frame: vec![1u8],
                 ok,
+                ran: false,
             }));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(reply.as_mut().poll(&mut cx).is_pending());

@@ -4402,19 +4402,20 @@ fn reload_pvlist(gw: &PvaGateway, text: &str) {
 }
 
 /// A client of `gw` whose monitor of `name` has delivered its first value,
-/// and the events the monitor delivers from then on.
+/// that monitor, and the events it delivers from then on.
 async fn monitoring(
     gw: &PvaGateway,
     name: &'static str,
 ) -> (
     PvaClient,
+    tokio::task::JoinHandle<epics_pva_rs::PvaResult<()>>,
     tokio::sync::mpsc::UnboundedReceiver<MonitorEvent>,
 ) {
     let (seen, mut events) = tokio::sync::mpsc::unbounded_channel();
     let client = gw.client_config();
-    let monitor = client.clone();
-    tokio::spawn(async move {
-        monitor
+    let monitoring = client.clone();
+    let monitor = tokio::spawn(async move {
+        monitoring
             .pvmonitor_events(name, None, MonitorEventMask::default(), move |ev| {
                 let _ = seen.send(ev);
             })
@@ -4428,26 +4429,25 @@ async fn monitoring(
     })
     .await
     .expect("the monitor's first value");
-    (client, events)
+    (client, monitor, events)
 }
 
-/// The events up to and including the monitor's end.
-async fn until_ended(
-    events: &mut tokio::sync::mpsc::UnboundedReceiver<MonitorEvent>,
-) -> Vec<MonitorEvent> {
-    tokio::time::timeout(FACT_BUDGET, async {
-        let mut after = Vec::new();
-        while let Some(event) = events.recv().await {
-            let ended = matches!(event, MonitorEvent::Finished | MonitorEvent::Disconnected);
-            after.push(event);
-            if ended {
-                break;
-            }
-        }
-        after
-    })
-    .await
-    .expect("the monitor outlived the change")
+/// Asserts that `monitor` ends with the denial of `name`, and with no event
+/// before it.
+async fn assert_denied(
+    name: &str,
+    monitor: tokio::task::JoinHandle<epics_pva_rs::PvaResult<()>>,
+    mut events: tokio::sync::mpsc::UnboundedReceiver<MonitorEvent>,
+) {
+    let end = tokio::time::timeout(FACT_BUDGET, monitor)
+        .await
+        .expect("the monitor outlived the change")
+        .unwrap();
+    let error = end.expect_err("a denied monitor").to_string();
+    let denied = format!("MONITOR denied by access security: '{name}'");
+    assert!(error.contains(&denied), "{error}");
+    let after = events.recv().await;
+    assert!(after.is_none(), "{after:?}");
 }
 
 /// A reload that denies a name ends the monitor open on it at once, as a
@@ -4457,11 +4457,10 @@ async fn until_ended(
 async fn a_reload_denying_a_name_ends_its_quiet_monitor_and_refuses_its_get() {
     let (_us, us_addr, _pv) = spawn_upstream("US:LIVE", 3.5);
     let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\n").await;
-    let (client, mut events) = monitoring(&gw, "US:LIVE").await;
+    let (client, monitor, events) = monitoring(&gw, "US:LIVE").await;
 
     reload_pvlist(&gw, ".* ALLOW\nUS:LIVE DENY\n");
-    let after = until_ended(&mut events).await;
-    assert!(matches!(after[..], [MonitorEvent::Finished]), "{after:?}");
+    assert_denied("US:LIVE", monitor, events).await;
     client
         .pvget_full("US:LIVE")
         .await
@@ -4474,7 +4473,7 @@ async fn a_reload_denying_a_name_ends_its_quiet_monitor_and_refuses_its_get() {
 async fn an_acf_revoking_read_ends_a_quiet_monitor() {
     let (_us, us_addr, _pv) = spawn_upstream("US:QUIET", 1.5);
     let (gw, _dir) = gateway_with_pvlist(us_addr, ".* ALLOW\n").await;
-    let (_client, mut events) = monitoring(&gw, "US:QUIET").await;
+    let (_client, monitor, events) = monitoring(&gw, "US:QUIET").await;
 
     gw.source()
         .set_acf(Some(
@@ -4484,8 +4483,7 @@ async fn an_acf_revoking_read_ends_a_quiet_monitor() {
             .unwrap(),
         ))
         .await;
-    let after = until_ended(&mut events).await;
-    assert!(matches!(after[..], [MonitorEvent::Finished]), "{after:?}");
+    assert_denied("US:QUIET", monitor, events).await;
 }
 
 /// A reload that allows a name the gateway refused serves it. The client
@@ -4699,6 +4697,7 @@ impl ChannelSource for MonitorSetupSource {
                         updates: updates.into(),
                         on_start: None,
                         rights: epics_pva_rs::server_native::source::RightsChanges::Polled,
+                        judge: None,
                     },
                 ))
             }

@@ -38,6 +38,14 @@ record(compress, "CMP") { field(NSAM, "3") field(ALG, "Circular Buffer") field(B
 record(histogram,"HIS") { field(NELM, "3") }
 record(waveform, "WF")  { field(NELM, "3") field(FTVL, "DOUBLE") }
 record(printf,   "PRF") { field(SIZV, "40") field(FMT, "x") }
+record(waveform, "EWF") { field(NELM, "3") field(FTVL, "ENUM") }
+record(waveform, "EW1") { field(NELM, "1") field(FTVL, "ENUM") }
+record(aai,      "EAI") { field(NELM, "3") field(FTVL, "ENUM") }
+record(aao,      "EAO") { field(NELM, "3") field(FTVL, "ENUM") }
+record(subArray, "ESA") { field(NELM, "3") field(MALM, "3") field(FTVL, "ENUM") }
+record(aSub,     "EAS") { field(FTA, "ENUM") field(NOA, "3") }
+record(waveform, "UWF") { field(NELM, "4") field(FTVL, "ULONG") }
+record(stringout,"SO")  { field(VAL, "2") field(OUT, "EWF.VAL NPP") }
 "#;
 
 type Db = Arc<PvDatabase>;
@@ -178,4 +186,80 @@ async fn a_long_string_buffer_takes_the_text_not_a_parse() {
     let db = build().await;
     caput(&db, "PRF", "hello").await.expect("putStringString");
     caput(&db, "PRF", "7").await.expect("still a byte copy");
+}
+
+/// `putStringEnum` (`dbConvert.c:1149-1190`) takes one element of a record
+/// that has `put_enum_str`; no array record has it, so C refuses the text,
+/// a number's included.
+#[epics_macros_rs::epics_test]
+async fn a_text_put_to_an_enum_array_is_refused() {
+    let db = build().await;
+    let held = |rec: &str, field: &str| db.get_pv(format!("{rec}.{field}")).expect("array");
+    for (rec, field) in [
+        ("EWF", "VAL"),
+        ("EW1", "VAL"),
+        ("EAI", "VAL"),
+        ("EAO", "VAL"),
+        ("ESA", "VAL"),
+        ("EAS", "A"),
+    ] {
+        let put = |v: EpicsValue| db.put_record_field_from_ca_no_notify(rec, field, v);
+        put(EpicsValue::EnumArray(vec![5].into())).await.unwrap();
+        let before = held(rec, field);
+        for text in ["2", "on", ""] {
+            put(EpicsValue::String(text.into()))
+                .await
+                .expect_err(&format!("{rec}.{field} <- {text:?}"));
+        }
+        put(EpicsValue::StringArray(vec!["1".into(), "2".into()].into()))
+            .await
+            .expect_err(rec);
+        assert_eq!(held(rec, field), before, "{rec}.{field}");
+    }
+}
+
+/// The same row behind `dbPutLink`: the writer gets the link alarm.
+#[epics_macros_rs::epics_test]
+async fn a_text_out_link_to_an_enum_array_is_refused() {
+    let db = build().await;
+    db.put_record_field_from_ca_no_notify("EWF", "VAL", EpicsValue::EnumArray(vec![5].into()))
+        .await
+        .unwrap();
+    db.put_record_field_from_ca_no_notify("SO", "PROC", EpicsValue::Long(1))
+        .await
+        .expect_err("the process status is dbPutLink's");
+    assert_eq!(
+        db.get_pv("EWF.VAL").unwrap(),
+        EpicsValue::EnumArray(vec![5].into())
+    );
+    assert_eq!(field_f64(&db, "EWF", "NORD"), 1.0);
+    assert_eq!(db.get_pv("SO.SEVR").unwrap().to_f64(), Some(3.0));
+}
+
+/// `putStringUlong` (`dbConvert.c:1036-1067`) answers 0 without a store for a
+/// number outside `0..=UINT_MAX` with no leading digit, and goes on.
+#[epics_macros_rs::epics_test]
+async fn a_skipped_ulong_element_keeps_its_own_and_only_its_own_old_value() {
+    let db = build().await;
+    for rec in ["UWF", "HIS"] {
+        db.put_record_field_from_ca_no_notify(
+            rec,
+            "VAL",
+            EpicsValue::ULongArray(vec![1, 2, 3].into()),
+        )
+        .await
+        .unwrap();
+        caput_array(&db, rec, &["7", "nan", "9"]).await.unwrap();
+        assert_eq!(val(&db, rec), [7.0, 2.0, 9.0], "{rec}");
+        caput_array(&db, rec, &["inf", "abc"])
+            .await
+            .expect_err("a later element is refused all the same");
+        assert_eq!(val(&db, rec), [7.0, 2.0, 9.0], "{rec}");
+    }
+    caput_array(&db, "UWF", &["4", "-.5", "6", "-inf"])
+        .await
+        .unwrap();
+    assert_eq!(val(&db, "UWF"), [4.0, 2.0, 6.0, 0.0]);
+    caput(&db, "UWF", "nan").await.unwrap();
+    assert_eq!(val(&db, "UWF"), [4.0], "put_array_info saw one element");
 }

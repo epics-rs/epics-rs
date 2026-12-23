@@ -1075,8 +1075,8 @@ impl OutTarget {
 pub enum LinkReadAs {
     /// The source's NATIVE value, coerced (or preserved) by the target field's
     /// own `put_field_internal`. The framework default: every record whose C
-    /// `dbGetLink` request does not switch on the source class (epid, motor,
-    /// table) reads this way.
+    /// `dbGetLink` request does not switch on the source class (motor) reads
+    /// this way.
     Native,
     /// C `dbGetLink(..., DBR_STRING, ...)`. An `ENUM`/`MENU` source delivers its
     /// state LABEL (`dbConvert.c` `getEnumString` → the record's
@@ -2324,7 +2324,11 @@ pub enum ProcessAction {
     /// `reprocess_on_notify` primitive an out-of-band
     /// [`crate::server::database::AsyncDbHandle`] caller uses.
     ///
-    /// Executed before FLNK, like [`Self::WriteDbLink`].
+    /// Executed before FLNK, like [`Self::WriteDbLink`], and reported to
+    /// [`Record::set_out_link_write_status`] likewise. A put that failed
+    /// completes at once; a record that then waits for nothing, as C's after
+    /// a `dbCaPutLinkCallback` that returned -1, answers with
+    /// [`Self::CancelReprocess`].
     WriteDbLinkNotify {
         link_field: &'static str,
         value: EpicsValue,
@@ -2430,13 +2434,14 @@ pub enum StampPoint {
     /// `aoRecord.c:190`).
     #[default]
     BeforeAlarms,
-    /// After `checkAlarms`, before the outputs: calcout, scalcout and
-    /// acalcout (`calcoutRecord.c:244/249`), so a failed TSEL read's LINK
-    /// alarm loses an equal-severity tie to the record's own limit alarm.
+    /// After `checkAlarms`, before the outputs: calcout
+    /// (`calcoutRecord.c:244/249`), so a failed TSEL read's LINK alarm loses
+    /// an equal-severity tie to the record's own limit alarm.
     AfterAlarms,
-    /// After every link put of `process()`, before `monitor()`
-    /// (`tableRecord.c:594`, `scanparmRecord.c:263`). A cycle that returns a
-    /// failed put's status leaves before it and does not move TIME.
+    /// After every output of `process()`, the device write included, before
+    /// `monitor()` (`tableRecord.c:594`, `scanparmRecord.c:263`,
+    /// `sCalcoutRecord.c:439`). A cycle that returns a failed put's status,
+    /// or before its outputs, does not move TIME.
     AfterLinkWrites,
     /// After `monitor()` and `recGblFwdLink`: sseq's `asyncFinish`
     /// (`sseqRecord.c:474`, `:499`, `:501`), so the VAL event carries the
@@ -2575,9 +2580,9 @@ impl<'a> OwnRecord<'a> {
         self.frame.common
     }
 
-    /// C `prec->pact` for the record's own code
-    /// ([`super::record_instance::own_pact`]).
-    pub(crate) fn pact(self) -> bool {
+    /// C `prec->pact` as the record's own code reads it: TRUE for the whole of
+    /// its `process()`, the chains of its links included.
+    pub fn pact(self) -> bool {
         super::record_instance::own_pact(self.frame.pact, self.frame.cold.cell())
     }
 
@@ -2678,15 +2683,38 @@ impl CycleHooks {
     /// whose C `process()` keeps a field's entry value to compare on the way
     /// out (`waveformRecord.c:127`).
     pub const PROCESS_ENTRY: Self = Self(262144);
+    /// The type's C `process()` puts its output links ahead of
+    /// `recGblGetTimeStamp` and `checkAlarms` (`scalerRecord.c:457`/`:472`,
+    /// `motorRecord.cc:1495`/`:1505`, `transformRecord.c:608`/`:615`,
+    /// `devEpidSoft.c:221`/`epidRecord.c:209`): the cycle stamps
+    /// and evaluates the alarms after the outputs, whatever
+    /// [`Record::stamp_point`] says, and asks [`Record::before_outputs`] and
+    /// [`Record::after_outputs`]. Outside [`Self::ALL`].
+    pub const OUTPUTS_FIRST: Self = Self(524288);
+    /// [`Record::after_forward_link`]: outside [`Self::ALL`], declared by a
+    /// type whose C `process()` goes on past `recGblFwdLink`
+    /// (`scalerRecord.c:484-541`).
+    pub const AFTER_FORWARD_LINK: Self = Self(1048576);
+    /// The type's [`Record::multi_input_links`] and
+    /// [`Record::pre_input_link_actions`] are its device support's reads
+    /// (`devHistogramSoft.c:52`, `devEpidSoftCallback.c:116-149`): made on
+    /// every pass that reaches the device. Without it they are a record's own
+    /// inputs, read only by the pass that finds PACT clear.
+    pub const DEVICE_INPUTS: Self = Self(2097152);
     /// No hook acts: the stock record.
     pub const NONE: Self = Self(0);
     /// Every per-cycle hook is asked — the default, so a type that never says
     /// otherwise pays the call and never loses an action.
-    pub const ALL: Self = Self(31 | 64 | 2048 | 4096);
+    pub const ALL: Self = Self(31 | 64 | 2048 | 4096 | Self::DEVICE_INPUTS.0);
 
     /// Both sets together.
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+
+    /// These but `other`.
+    pub(crate) const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
     }
 
     /// Whether `hook` is among these.
@@ -2731,6 +2759,10 @@ const _: () = {
         CycleHooks::LINK_CHECK.0,
         CycleHooks::OWN_FRAME.0,
         CycleHooks::INP_NELEMENTS.0,
+        CycleHooks::PROCESS_ENTRY.0,
+        CycleHooks::OUTPUTS_FIRST.0,
+        CycleHooks::AFTER_FORWARD_LINK.0,
+        CycleHooks::DEVICE_INPUTS.0,
     ];
     let mut seen = 0;
     let mut i = 0;
@@ -4248,7 +4280,8 @@ pub trait Record: RecordAny + Send + Sync + 'static {
         Ok(())
     }
 
-    /// Hook called after a successful put_field.
+    /// Hook called after a successful put_field, and after a put that succeeds
+    /// with nothing to store: C's `dbPut` runs `special()` for that one too.
     fn on_put(&mut self, _field: &str) {}
 
     /// Whether a put to `field` names a subroutine that must resolve in the
@@ -4335,7 +4368,8 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     /// on `INP` itself), which is why C leaves a `field(INP,"5")` compress with
     /// an EMPTY circular buffer — the constant is loaded nowhere and delivers
     /// nothing at process (`dbConstGetValue`). Seeding it anyway put a phantom
-    /// sample in the buffer before the first scan.
+    /// sample in the buffer before the first scan. `epid` answers `false` as
+    /// well: its dsets read INP, but load nothing from it at init.
     fn input_read_by_device_support(&self) -> bool {
         true
     }
@@ -4695,7 +4729,7 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     /// `AsyncPendingNotify` answers `false` until its device round-trip is
     /// done. Default: true, the synchronous record that runs to its own tail.
     ///
-    /// Read by `finish_cycle`'s put-notify leave; see
+    /// Read by `end_process_cycle`'s put-notify leave; see
     /// [`Self::should_fire_forward_link`] for the call that leave belongs to.
     fn is_put_complete(&self) -> bool {
         true
@@ -4746,6 +4780,26 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     /// Where this type's cycle stamps TIME; see [`StampPoint`].
     fn stamp_point(&self) -> StampPoint {
         StampPoint::BeforeAlarms
+    }
+
+    /// What C raises or clears before its output puts, for a type with
+    /// [`CycleHooks::OUTPUTS_FIRST`]: the severity an MS output link carries
+    /// (`dbDbLink.c:382-383`). [`Self::check_alarms`] is asked after them.
+    fn before_outputs(&mut self, _common: &mut crate::server::record::CommonFields) {}
+
+    /// What C does between its output puts and `recGblGetTimeStamp`, for a
+    /// type with [`CycleHooks::OUTPUTS_FIRST`]; the record is as the outputs
+    /// and their chains left it. `Break` ends the cycle without stamp, alarms,
+    /// monitor and forward link (`scalerRecord.c:471`).
+    fn after_outputs(&mut self) -> std::ops::ControlFlow<()> {
+        std::ops::ControlFlow::Continue(())
+    }
+
+    /// What C does past `recGblFwdLink`, for a type with
+    /// [`CycleHooks::AFTER_FORWARD_LINK`]; also asked on a cycle
+    /// [`Self::after_outputs`] ended.
+    fn after_forward_link(&mut self) -> ProcessActions {
+        ProcessActions::new()
     }
 
     /// Whether this record's OUT link should be written after processing.
@@ -6563,8 +6617,19 @@ pub trait Record: RecordAny + Send + Sync + 'static {
         }
     }
 
-    /// Return multi-output link field pairs: (link_field, value_field).
-    /// Override in transform to return OUTA..OUTP → A..P mappings.
+    /// What C `writeValue` puts to SIOL under SIMM YES, where that is not
+    /// [`Self::output_link_value`].
+    fn simulated_output_value(&self) -> Option<EpicsValue> {
+        None
+    }
+
+    /// Return multi-output link field pairs: (link_field, value_field), in
+    /// the order C puts them.
+    ///
+    /// The pairs are walked by index, and each link and value is read when its
+    /// own put is due, because the chain of an earlier put may change them. So
+    /// lend a fixed table with the unset links in it — they are skipped — and
+    /// not a list a put to a link field can shift.
     fn multi_output_links(&self) -> &[(&'static str, &'static str)] {
         &[]
     }
@@ -6575,9 +6640,9 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     /// `multi_output_links` is a per-CYCLE answer: `scalcout` withholds its
     /// pair while its own put-callback is in flight, `aSub` while the
     /// subroutine returned non-zero, `acalcout` and `epid` while the cycle
-    /// computed nothing. Every one of them therefore answers `&[]` at
-    /// construction and on most cycles, so the engine cannot settle "does
-    /// this type have multi-outputs" by asking it. This is that settled
+    /// computed nothing. Such a type may answer `&[]` at construction and on
+    /// most cycles, so the engine cannot settle "does this type have
+    /// multi-outputs" by asking it. This is that settled
     /// answer, carried by `ProcessPlan`, so a record type with no such table
     /// never takes its own lock once a cycle to be told so.
     ///
@@ -6614,6 +6679,22 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     ) -> EpicsValue {
         let _ = (link_field, target);
         staged
+    }
+
+    /// Whether this pair's put is C's `dbCaPutLinkCallback`, so that the
+    /// record stays PACT until it completes: `WAIT` on a `CA_LINK`
+    /// (`devsCalcoutSoft.c:78`, `devaCalcoutSoft.c:89`). `process()` is not
+    /// called again for it. Asked only of a type that
+    /// [picks its buffer](Self::picks_multi_output_buffer).
+    fn multi_output_waits(&self, _link_field: &str, _target: &OutTarget) -> bool {
+        false
+    }
+
+    /// Whether [`Self::multi_output_buffer`] switches on the target at all,
+    /// asked once a type. A type that puts the staged value whatever the
+    /// target is answers `false`, and its puts look no target up first.
+    fn picks_multi_output_buffer(&self) -> bool {
+        true
     }
 
     /// The buffer to put on an OUT link the record drives itself, chosen from
@@ -6832,9 +6913,11 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     /// read `CVAL`. The trigger write therefore has to land before the
     /// `INP -> CVAL` fetch, in the same process pass.
     ///
-    /// Called once per cycle, while a record write lock is held; the
-    /// framework executes the returned actions (currently `WriteDbLink`
-    /// and `ReadDbLink`) and then performs the input-link fetch.
+    /// Called on every pass (on the one that finds PACT clear alone, for a type
+    /// that leaves [`CycleHooks::DEVICE_INPUTS`] out), while a record write
+    /// lock is held; the framework executes the returned actions
+    /// (currently `WriteDbLink` and `ReadDbLink`) and then performs the
+    /// input-link fetch.
     /// Default returns empty.
     fn pre_input_link_actions(
         &mut self,
@@ -6917,7 +7000,8 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     fn process_entry(&mut self) {}
 
     /// Called by the framework once for every [`ProcessAction::WriteDbLink`]
-    /// this record emitted, reporting the value it carried and the put's
+    /// and [`ProcessAction::WriteDbLinkNotify`] this record emitted, reporting
+    /// the value it carried and the put's
     /// status — the port's stand-in for the `dbPutLink` return C reads
     /// inline. `dpvt` is the record's, for a device support whose put decides
     /// it: `devEpidSoftCallback.c:136-145` sets PACT only for a CA trigger
@@ -6932,8 +7016,9 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     ///
     /// Called after the put, while the cycle's monitor snapshot is still
     /// ahead, so a field set here is posted by this cycle. Every emitted
-    /// action reports exactly once, an unresolvable link included (reported
-    /// as failed). Additive, framework-set-hook pattern (same shape as
+    /// action reports exactly once: a link that resolves to nothing as failed,
+    /// a blank or constant one as landed (`dbConstPutValue`). Additive,
+    /// framework-set-hook pattern (same shape as
     /// [`Record::set_process_context`]). Default: ignore — most records
     /// derive nothing from the put's result, as their C originals do not.
     ///
@@ -7415,9 +7500,11 @@ fn put_string_array_row<R: Record + ?Sized>(
         [first, ..] if !record.field_stores_array(field) => Some(first),
         _ => None,
     };
-    if let Some(first) = first
-        && target == DbFieldType::Enum
-    {
+    if target == DbFieldType::Enum {
+        // `putStringEnum` takes a field of one element (`dbConvert.c:1157`).
+        let first = first.ok_or_else(|| {
+            crate::error::CaError::TypeMismatch(format!("{field}: a DBF_ENUM array takes no text"))
+        })?;
         return super::resolve_put_string_enum(field, record, first)
             .map(|v| Ok(Converted::Stored(v)));
     }
@@ -7442,7 +7529,10 @@ fn put_string_array_row<R: Record + ?Sized>(
     };
     match first {
         Some(first) => c_parse::put_string_element(field, numeric, &first.as_str_lossy()).map(Ok),
-        None => c_parse::put_string_elements(field, numeric, texts).map(Ok),
+        None => {
+            c_parse::put_string_elements_over(field, numeric, texts, || record.get_field(field))
+                .map(Ok)
+        }
     }
 }
 
@@ -8613,7 +8703,9 @@ pub(crate) mod tests {
             "swait" => CycleHooks::WRITE_POSTED
                 .union(CycleHooks::PUT_REPORT)
                 .union(CycleHooks::OUTPUT_HOOKS)
-                .union(CycleHooks::CONTEXT),
+                .union(CycleHooks::CONTEXT)
+                .union(CycleHooks::MONITOR_RESET)
+                .union(CycleHooks::STAMP_REQUEST),
             "mbbi" | "mbbo" | "lso" | "lsi" => CycleHooks::WRITE_POSTED,
             "transform" => CycleHooks::CYCLE_POSTED
                 .union(CycleHooks::WRITE_POSTED)
@@ -8621,14 +8713,19 @@ pub(crate) mod tests {
                 .union(CycleHooks::PUT_REPORT)
                 .union(CycleHooks::INPUT_FETCH)
                 .union(CycleHooks::LINK_CHECK)
-                .union(CycleHooks::OWN_FRAME),
+                .union(CycleHooks::OWN_FRAME)
+                .union(CycleHooks::OUTPUTS_FIRST),
             "printf" => CycleHooks::INPUT_FETCH
                 .union(CycleHooks::CONTINUATION)
                 .union(CycleHooks::STAMP_REQUEST),
             "calc" | "sel" => CycleHooks::INPUT_FETCH,
             "longout" => CycleHooks::OUTPUT_HOOKS,
-            "sseq" => CycleHooks::ALL.union(CycleHooks::OWN_FRAME),
+            "histogram" => CycleHooks::DEVICE_INPUTS,
+            "sseq" => CycleHooks::ALL
+                .without(CycleHooks::DEVICE_INPUTS)
+                .union(CycleHooks::OWN_FRAME),
             "scalcout" => CycleHooks::ALL
+                .without(CycleHooks::DEVICE_INPUTS)
                 .union(CycleHooks::PUT_REPORT)
                 .union(CycleHooks::LINK_CHECK),
             _ => CycleHooks::NONE,
@@ -8659,6 +8756,12 @@ pub(crate) mod tests {
             if !hooks.has(CycleHooks::OUTPUT_HOOKS) {
                 assert!(r.should_output(), "{record_type}");
                 assert!(r.output_event().is_none(), "{record_type}");
+            }
+            if !hooks.has(CycleHooks::OUTPUTS_FIRST) {
+                assert!(r.after_outputs().is_continue(), "{record_type}");
+            }
+            if !hooks.has(CycleHooks::AFTER_FORWARD_LINK) {
+                assert!(r.after_forward_link().is_empty(), "{record_type}");
             }
             assert_eq!(
                 hooks.has(CycleHooks::LINK_CHECK),
@@ -9038,7 +9141,7 @@ pub(crate) mod tests {
                     ("MASK", EpicsValue::ULong(0x8000_0ff0)),
                 ],
             ],
-            "bo" => &[
+            "bo" | "busy" => &[
                 &[("RVAL", EpicsValue::ULong(u32::MAX))],
                 &[("RVAL", EpicsValue::ULong(0x8000_0001))],
             ],

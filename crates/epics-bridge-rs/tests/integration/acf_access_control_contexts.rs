@@ -18,7 +18,7 @@
 //! the target's own selection for no reason.
 #![cfg(feature = "qsrv-core")]
 
-// RTEMS-EXEC-MODEL-ALLOW(2): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(3): checked - these run and pass in the exec-backend
 // suite.
 
 use std::sync::Arc;
@@ -27,7 +27,7 @@ use epics_base_rs::server::access_security::parse_acf;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::records::ai::AiRecord;
 use epics_base_rs::types::EpicsValue;
-use epics_bridge_rs::qsrv::{AccessContext, AcfAccessControl, ClientCreds};
+use epics_bridge_rs::qsrv::{AccessContext, AccessControl, AcfAccessControl, ClientCreds};
 
 /// `DEFAULT` grants write to anyone; `RESTRICTED` grants read only. A record in
 /// `RESTRICTED` must therefore be read-only for our test client — and the only
@@ -96,4 +96,32 @@ async fn restricted_asg_denies_write_on_current_thread_runtime() {
         !ctx.write_grant(pv.as_bytes()).await.allowed,
         "a denied write must stay denied on a current-thread runtime"
     );
+}
+
+/// A record put in place of another under one name is checked by its own
+/// `ASG`, whatever a client was granted on the one before.
+#[tokio::test(flavor = "current_thread")]
+async fn a_grant_ends_with_the_record_it_was_made_on() {
+    use epics_base_rs::server::database::RecordLoad;
+
+    let db = Arc::new(PvDatabase::new());
+    db.acf().store(Some(Arc::new(parse_acf(ACF).unwrap())));
+    let acf = AcfAccessControl::new(db.clone());
+    db.add_record("SWAP:ai", Box::new(AiRecord::new(1.0)))
+        .await
+        .unwrap();
+    assert!(acf.can_write(b"SWAP:ai", b"operator", "h").await);
+
+    assert!(db.remove_record("SWAP:ai").await);
+    let asg = vec![("ASG".to_string(), EpicsValue::String("RESTRICTED".into()))];
+    db.add_loaded_record(
+        "SWAP:ai",
+        Box::new(AiRecord::new(1.0)),
+        RecordLoad::from_common_fields(asg),
+    )
+    .await
+    .unwrap();
+
+    assert!(!acf.can_write(b"SWAP:ai", b"operator", "h").await);
+    assert!(acf.can_read(b"SWAP:ai", b"operator", "h").await);
 }

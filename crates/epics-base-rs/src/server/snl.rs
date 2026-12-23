@@ -539,11 +539,7 @@ impl SeqPv {
     }
 
     pub async fn get_i16(&self) -> i16 {
-        self.get()
-            .await
-            .and_then(|v| v.to_f64())
-            .map(|f| f as i16)
-            .unwrap_or(0)
+        self.get().await.and_then(|v| v.to_dbf_i16()).unwrap_or(0)
     }
 
     /// See `DbChannel::get_i32` for why a non-`Long` goes through
@@ -895,6 +891,38 @@ mod tests {
         assert_eq!(&*q.completion().await, "B");
         assert!(b.put_complete());
         assert_eq!(b.put_async(EpicsValue::Short(1)), Ok(()));
+    }
+
+    /// `dbConvert.c`'s `getUshortShort`, `getLongShort` and their row: an
+    /// integer keeps its low 16 bits.
+    #[epics_macros_rs::epics_test]
+    async fn a_short_read_converts_by_the_type_of_its_source() {
+        use crate::server::database::db_access::DbChannel;
+        let db = PvDatabase::new();
+        let q = PutQueue::new(&db, "ss");
+        for (i, (value, want)) in [
+            (EpicsValue::Short(-5), -5),
+            (EpicsValue::UShort(0x7fff), 0x7fff),
+            (EpicsValue::UShort(0x8000), -0x8000),
+            (EpicsValue::UShort(0x8001), -0x7fff),
+            (EpicsValue::Long(0x8000), -0x8000),
+            (EpicsValue::Long(-0x8001), 0x7fff),
+            (EpicsValue::Long(70000), 4464),
+            (EpicsValue::ULong(u32::MAX), -1),
+            (EpicsValue::Double(40000.0), -25536),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("V:{i}");
+            db.add_pv(&name, value.clone()).await.unwrap();
+            assert_eq!(
+                DbChannel::new(&db, &name).get_i16().await,
+                want,
+                "{value:?}"
+            );
+            assert_eq!(q.pv("v", &name).get_i16().await, want, "{value:?}");
+        }
     }
 
     /// `check_pending` names the program variable and the PV apart

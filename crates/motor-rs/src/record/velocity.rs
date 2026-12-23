@@ -22,9 +22,9 @@ impl VelocityFields {
         if vbas_unsupported { 0.0 } else { self.vbas }
     }
 
-    /// Whether every speed and acceleration is finite. Destructured so a
-    /// new field cannot be left out.
-    fn is_finite(&self) -> bool {
+    /// Every speed and acceleration with the post `special()` makes when it
+    /// derives one. Destructured so a new field cannot be left out.
+    fn derived(&self) -> [(f64, u128); 14] {
         let VelocityFields {
             velo,
             vbas,
@@ -43,21 +43,38 @@ impl VelocityFields {
             sbak,
         } = self;
         [
-            velo, vbas, vmax, s, sbas, smax, accl, accs, bvel, bacc, hvel, jvel, jar, sbak,
+            (*velo, m::PUT_VELO),
+            (*vbas, m::PUT_VBAS),
+            (*vmax, m::PUT_VMAX),
+            (*s, m::PUT_S),
+            (*sbas, m::PUT_SBAS),
+            (*smax, m::PUT_SMAX),
+            (*accl, m::PUT_ACCL),
+            (*accs, m::PUT_ACCS),
+            (*bvel, m::PUT_BVEL),
+            (*bacc, m::PUT_BACC),
+            (*hvel, m::PUT_HVEL),
+            (*jvel, m::PUT_JVEL),
+            // C 3074-3078: a put of JAR derives it without a post.
+            (*jar, 0),
+            (*sbak, m::PUT_SBAK),
         ]
-        .iter()
-        .all(|x| x.is_finite())
+    }
+
+    fn is_finite(&self) -> bool {
+        self.derived().iter().all(|(x, _)| x.is_finite())
     }
 }
 
-/// A change to the velocity fields, worked on a copy with what C posts
-/// and marks along the way. It reaches the record only through
+/// A change to the velocity fields, worked on a copy with what C marks
+/// along the way. It reaches the record only through
 /// [`VelocityChange::admit`].
 pub(super) struct VelocityChange {
     vel: VelocityFields,
+    /// The fields with the put's value in, before anything is derived.
+    stored: VelocityFields,
     urev_abs: f64,
     vbas_unsupported: bool,
-    posted: u64,
     marks: u64,
 }
 
@@ -68,8 +85,8 @@ pub(super) struct FiniteVelocity(VelocityChange);
 impl FiniteVelocity {
     pub(super) fn commit(self, rec: &mut MotorRecord) {
         let change = self.0;
+        rec.internal.put_posted |= change.posts();
         rec.vel = change.vel;
-        rec.internal.put_posted |= change.posted;
         rec.mark(change.marks);
     }
 }
@@ -78,12 +95,39 @@ impl VelocityChange {
     /// A change starting from `vel` at a UREV of `urev`.
     pub(super) fn new(rec: &MotorRecord, vel: VelocityFields, urev: f64) -> Self {
         Self {
+            stored: vel.clone(),
             vel,
             urev_abs: urev.abs(),
             vbas_unsupported: rec.stat.vbas_unsupported,
-            posted: 0,
             marks: 0,
         }
+    }
+
+    /// The put's value, in its field.
+    fn store(&mut self, field: fn(&mut VelocityFields) -> &mut f64, v: f64) {
+        *field(&mut self.vel) = v;
+        *field(&mut self.stored) = v;
+    }
+
+    /// The posts of what this change derived. A marked field posts from
+    /// `monitor()` instead.
+    fn posts(&self) -> u128 {
+        let marked = [
+            (m::VELO, m::PUT_VELO),
+            (m::VBAS, m::PUT_VBAS),
+            (m::SBAS, m::PUT_SBAS),
+        ]
+        .iter()
+        .filter(|(mark, _)| self.marks & mark != 0)
+        .fold(0, |bits, (_, post)| bits | post);
+        let moved = self
+            .stored
+            .derived()
+            .iter()
+            .zip(self.vel.derived())
+            .filter(|((old, _), (new, _))| old != new)
+            .fold(0, |bits, (_, (_, post))| bits | post);
+        moved & !marked
     }
 
     pub(super) fn admit(self) -> Option<FiniteVelocity> {
@@ -145,10 +189,7 @@ impl VelocityChange {
     fn revalidate_velocities(&mut self) {
         let urev_abs = self.urev_abs;
         let vel = &mut self.vel;
-        // range_check posts what it clamps (4374-4378).
-        if range_check(&mut vel.velo, vel.vbas, vel.vmax) {
-            self.posted |= m::PUT_VELO;
-        }
+        range_check(&mut vel.velo, vel.vbas, vel.vmax);
         if urev_abs > 0.0 {
             vel.s = vel.velo / urev_abs;
         }
@@ -161,11 +202,9 @@ impl VelocityChange {
     }
 
     pub(super) fn velo(&mut self, v: f64) {
-        self.vel.velo = v;
+        self.store(|vel| &mut vel.velo, v);
         // C motorRecord.cc:2690: VELO is clamped into [VBAS, VMAX].
-        if range_check(&mut self.vel.velo, self.vel.vbas, self.vel.vmax) {
-            self.posted |= m::PUT_VELO;
-        }
+        range_check(&mut self.vel.velo, self.vel.vbas, self.vel.vmax);
         if self.urev_abs > 0.0 {
             self.vel.s = self.vel.velo / self.urev_abs;
         }
@@ -175,16 +214,14 @@ impl VelocityChange {
     }
 
     pub(super) fn vbas(&mut self, v: f64) {
-        self.vel.vbas = v;
+        self.store(|vel| &mut vel.vbas, v);
         // C motorRecord.cc:2628-2632: VBAS is forced non-negative.
         if self.vel.vbas < 0.0 {
             self.vel.vbas = 0.0;
-            self.posted |= m::PUT_VBAS;
         }
         let urev_abs = self.urev_abs;
-        if urev_abs > 0.0 && self.vel.sbas != self.vel.vbas / urev_abs {
+        if urev_abs > 0.0 {
             self.vel.sbas = self.vel.vbas / urev_abs;
-            self.posted |= m::PUT_SBAS;
         }
         self.apply_accu_cascade();
         // C motorRecord.cc:3121-3127: a VBAS raised above VMAX drags VMAX
@@ -197,7 +234,7 @@ impl VelocityChange {
     }
 
     pub(super) fn vmax(&mut self, v: f64) {
-        self.vel.vmax = v;
+        self.store(|vel| &mut vel.vmax, v);
         // C motorRecord.cc:2660-2664: VMAX is forced non-negative.
         if self.vel.vmax < 0.0 {
             self.vel.vmax = 0.0;
@@ -216,31 +253,25 @@ impl VelocityChange {
     }
 
     pub(super) fn s(&mut self, v: f64) {
-        self.vel.s = v;
+        self.store(|vel| &mut vel.s, v);
         // C motorRecord.cc:2702: S is clamped into [SBAS, SMAX].
         range_check(&mut self.vel.s, self.vel.sbas, self.vel.smax);
         let urev_abs = self.urev_abs;
-        if urev_abs > 0.0 && self.vel.velo != self.vel.s * urev_abs {
+        if urev_abs > 0.0 {
             self.vel.velo = self.vel.s * urev_abs;
-            self.posted |= m::PUT_VELO;
         }
         // C motorRecord.cc:2709: ACCL/ACCS follow the VELO change.
         self.apply_accu_cascade();
     }
 
     pub(super) fn sbas(&mut self, v: f64) {
-        self.vel.sbas = v;
+        self.store(|vel| &mut vel.sbas, v);
         // C motorRecord.cc:2644-2648: SBAS is forced non-negative.
         if self.vel.sbas < 0.0 {
             self.vel.sbas = 0.0;
-            self.posted |= m::PUT_SBAS;
         }
         // C 2650 has no UREV guard here.
-        let vbas = self.urev_abs * self.vel.sbas;
-        if self.vel.vbas != vbas {
-            self.vel.vbas = vbas;
-            self.posted |= m::PUT_VBAS;
-        }
+        self.vel.vbas = self.urev_abs * self.vel.sbas;
         // C motorRecord.cc:2655: ACCL/ACCS follow the VBAS change.
         self.apply_accu_cascade();
         // C motorRecord.cc:3121-3127 (shared VBAS/SBAS tail).
@@ -252,7 +283,7 @@ impl VelocityChange {
     }
 
     pub(super) fn smax(&mut self, v: f64) {
-        self.vel.smax = v;
+        self.store(|vel| &mut vel.smax, v);
         // C motorRecord.cc:2675-2679: SMAX is forced non-negative.
         if self.vel.smax < 0.0 {
             self.vel.smax = 0.0;
@@ -270,7 +301,7 @@ impl VelocityChange {
     }
 
     pub(super) fn accl(&mut self, v: f64) {
-        self.vel.accl = v;
+        self.store(|vel| &mut vel.accl, v);
         // C special() motorRecordACCL (motorRecord.cc:2735-2742): floor ACCL
         // to 0.1 if <= 0, then updateACCSfromACCL. ACCU is NOT touched —
         // 63bfe5d0 made ACCU a user/autosave control and dropped the
@@ -291,7 +322,7 @@ impl VelocityChange {
         // recomputes ACCL from ACCS (updateACCLfromACCS). ACCU is NOT touched
         // (63bfe5d0 dropped the 36177f7b auto-switch). Runtime-only, as for
         // ACCL.
-        self.vel.accs = v;
+        self.store(|vel| &mut vel.accs, v);
         if self.vel.accs <= 0.0 {
             self.update_accs_from_accl();
         }
@@ -299,7 +330,7 @@ impl VelocityChange {
     }
 
     pub(super) fn bvel(&mut self, v: f64) {
-        self.vel.bvel = v;
+        self.store(|vel| &mut vel.bvel, v);
         // C motorRecord.cc:2714: BVEL is clamped into [VBAS, VMAX].
         range_check(&mut self.vel.bvel, self.vel.vbas, self.vel.vmax);
         if self.urev_abs > 0.0 {
@@ -309,11 +340,14 @@ impl VelocityChange {
 
     pub(super) fn bacc(&mut self, v: f64) {
         // C: BACC must be > 0 (forces to 0.1 if <= 0)
-        self.vel.bacc = if v <= 0.0 { 0.1 } else { v };
+        self.store(|vel| &mut vel.bacc, v);
+        if v <= 0.0 {
+            self.vel.bacc = 0.1;
+        }
     }
 
     pub(super) fn hvel(&mut self, v: f64) {
-        self.vel.hvel = v;
+        self.store(|vel| &mut vel.hvel, v);
         // C motorRecord.cc:3081: HVEL is clamped into [VBAS, VMAX].
         range_check(&mut self.vel.hvel, self.vel.vbas, self.vel.vmax);
     }
@@ -321,13 +355,13 @@ impl VelocityChange {
     /// The clamp only; a JVEL landing on an active jog retunes it once
     /// stored (C 3059-3072, `motor_put_field`).
     pub(super) fn jvel(&mut self, v: f64) {
-        self.vel.jvel = v;
+        self.store(|vel| &mut vel.jvel, v);
         // C motorRecord.cc:3057: JVEL is clamped into [VBAS, VMAX].
         range_check(&mut self.vel.jvel, self.vel.vbas, self.vel.vmax);
     }
 
     pub(super) fn jar(&mut self, v: f64) {
-        self.vel.jar = v;
+        self.store(|vel| &mut vel.jar, v);
         // C motorRecord.cc:3074-3078: a non-positive JAR is replaced by
         // JVEL / 0.1. Runtime special() only — during load field() lands raw,
         // and an unconfigured JAR (== 0) is derived from VELO/ACCL at init.
@@ -337,7 +371,7 @@ impl VelocityChange {
     }
 
     pub(super) fn sbak(&mut self, v: f64) {
-        self.vel.sbak = v;
+        self.store(|vel| &mut vel.sbak, v);
         // C motorRecord.cc:2725: SBAK is clamped into [SBAS, SMAX].
         range_check(&mut self.vel.sbak, self.vel.sbas, self.vel.smax);
         if self.urev_abs > 0.0 {
@@ -447,20 +481,20 @@ impl VelocityChange {
         } else {
             range_check(&mut vel.hvel, vel.vbas, vel.vmax);
         }
+        // No client hears init_record's posts.
+        self.stored = self.vel.clone();
     }
 }
 
 /// C `range_check` (motorRecord.cc:4358): clamp `parm` up to `min`, and
 /// down to `max` unless `max` is 0 (no ceiling configured).
-fn range_check(parm: &mut f64, min: f64, max: f64) -> bool {
-    let old = *parm;
+fn range_check(parm: &mut f64, min: f64, max: f64) {
     if *parm < min {
         *parm = min;
     }
     if max != 0.0 && *parm > max {
         *parm = max;
     }
-    *parm != old
 }
 
 #[cfg(test)]

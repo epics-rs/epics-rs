@@ -447,7 +447,7 @@ pub mod m {
     pub const RHLS: u64 = 1 << 29;
     pub const RLLS: u64 = 1 << 30;
     /// `process_motor_info`'s own UEIP post (3671-3675), no `MARK`.
-    pub const UEIP_POSTED: u64 = 1 << 31;
+    pub const UEIP_POSTED: u128 = 1 << 31;
     pub const SBAS: u64 = 1 << 32;
     pub const SREV: u64 = 1 << 33;
     pub const UREV: u64 = 1 << 34;
@@ -467,33 +467,47 @@ pub mod m {
     /// What `monitor()` posts above its short circuit (3462-3549).
     pub const UPPER: u64 = RBV | RRBV | DRBV | DIFF | RDIF | MSTA;
     // `special()`'s literal posts, drained by the put.
-    pub const PUT_DMOV: u64 = 1 << 45;
-    pub const PUT_VBAS: u64 = 1 << 46;
-    pub const PUT_SBAS: u64 = 1 << 47;
-    pub const PUT_VELO: u64 = 1 << 48;
-    pub const PUT_DLLM: u64 = 1 << 49;
-    pub const PUT_DHLM: u64 = 1 << 50;
-    pub const PUT_HLM: u64 = 1 << 51;
-    pub const PUT_LLM: u64 = 1 << 52;
-    pub const PUT_STUP: u64 = 1 << 53;
+    pub const PUT_DMOV: u128 = 1 << 45;
+    pub const PUT_VBAS: u128 = 1 << 46;
+    pub const PUT_SBAS: u128 = 1 << 47;
+    pub const PUT_VELO: u128 = 1 << 48;
+    pub const PUT_DLLM: u128 = 1 << 49;
+    pub const PUT_DHLM: u128 = 1 << 50;
+    pub const PUT_HLM: u128 = 1 << 51;
+    pub const PUT_LLM: u128 = 1 << 52;
+    pub const PUT_STUP: u128 = 1 << 53;
     /// `monitor()`'s own CNEN post (3541-3548), raised and drained inside the
     /// take that derives it.
     pub const CNEN: u64 = 1 << 54;
     /// velcheckB's MRES<0 branch posts both user limits (2903-2905) ahead of
     /// the tail post every MRES put makes.
-    pub const PUT_HLM_SWAP: u64 = 1 << 55;
-    pub const PUT_LLM_SWAP: u64 = 1 << 56;
+    pub const PUT_HLM_SWAP: u128 = 1 << 55;
+    pub const PUT_LLM_SWAP: u128 = 1 << 56;
     // The literal posts made on the way to `monitor()`: devMotorAsyn's
     // update_values (devMotorAsyn.c:452-474), do_work's tweak and SYNC
     // releases (motorRecord.cc:2171-2180, 2544) and enforceMinRetryDeadband
     // (566).
-    pub const POST_RMP: u64 = 1 << 57;
-    pub const POST_REP: u64 = 1 << 58;
-    pub const POST_RVEL: u64 = 1 << 59;
-    pub const POST_TWF: u64 = 1 << 60;
-    pub const POST_TWR: u64 = 1 << 61;
-    pub const POST_SYNC: u64 = 1 << 62;
-    pub const POST_RDBD: u64 = 1 << 63;
+    pub const POST_RMP: u128 = 1 << 57;
+    pub const POST_REP: u128 = 1 << 58;
+    pub const POST_RVEL: u128 = 1 << 59;
+    pub const POST_TWF: u128 = 1 << 60;
+    pub const POST_TWR: u128 = 1 << 61;
+    pub const POST_SYNC: u128 = 1 << 62;
+    pub const POST_RDBD: u128 = 1 << 63;
+    // More of `special()`'s literal posts.
+    pub const PUT_VMAX: u128 = 1 << 64;
+    pub const PUT_S: u128 = 1 << 65;
+    pub const PUT_SMAX: u128 = 1 << 66;
+    pub const PUT_ACCL: u128 = 1 << 67;
+    pub const PUT_ACCS: u128 = 1 << 68;
+    pub const PUT_BVEL: u128 = 1 << 69;
+    pub const PUT_BACC: u128 = 1 << 70;
+    pub const PUT_HVEL: u128 = 1 << 71;
+    pub const PUT_JVEL: u128 = 1 << 72;
+    pub const PUT_SBAK: u128 = 1 << 73;
+    pub const PUT_SET: u128 = 1 << 74;
+    pub const PUT_FOFF: u128 = 1 << 75;
+    pub const PUT_URIP: u128 = 1 << 76;
 }
 
 /// Internal bookkeeping fields (not directly exposed as PVs).
@@ -512,15 +526,13 @@ pub struct InternalFields {
     /// by the cycle ([`m`] has the bits). A loaded word keeps all 32 bits.
     pub mmap: u32,
     pub nmap: u32,
-    /// `process_motor_info`'s UEIP post, made without a mark (3671-3675).
-    pub ueip_posted: bool,
     /// The last pass committed STAT = COMM_ALARM: what C `build_trans`
     /// reads during the next pass's `do_work`, ahead of its `alarm_sub`.
     pub comm_alarm: bool,
     /// The literal `DBE_VAL_LOG` posts `special()` and `process()` make
     /// themselves ([`m`]'s `PUT_*` and `POST_*` bits), drained by the put or
     /// the `monitor()` that follows.
-    pub put_posted: u64,
+    pub put_posted: u128,
     /// The posts a put's `special()` made with the value C's call copied:
     /// `motor_end_trans_com`'s DMOV, one per transaction, drained by the
     /// put after its marks.
@@ -576,16 +588,16 @@ pub struct InternalFields {
     /// return — by the next process pass. Like C's mmap marks, it never
     /// outlives that pass.
     pub res_reanchor: bool,
-    /// The device callback consumed this pass acknowledged a BUSY STUP
-    /// (C process_exit 1498-1502 returned it to OFF). One-pass mark: the
-    /// done branch applies the C 1345 gate — a GET_INFO acknowledgement
-    /// is not a motion completion — and the pass consumes it.
+    /// The device callback consumed this pass acknowledges a BUSY STUP, which
+    /// C process_exit (1498-1502) returns to OFF. The done branch applies the
+    /// C 1345 gate off it — a GET_INFO acknowledgement is not a motion
+    /// completion — and `after_outputs` consumes it.
     pub stup_ack: bool,
     /// Outcome of this cycle's closed-loop DOL read (C motorRecord.cc
     /// 1999-2005): `Some(true)` — the dbGetLink failed, VAL is
     /// undefined (C `udf = TRUE; return(ERROR)`); `Some(false)` — the
     /// read succeeded (C `udf = FALSE`). Latched by
-    /// `set_resolved_input_links`, consumed by `check_alarms`, which
+    /// `set_resolved_input_links`, consumed by `before_outputs`, which
     /// owns the framework `CommonFields.udf` handoff.
     pub dol_udf: Option<bool>,
 }

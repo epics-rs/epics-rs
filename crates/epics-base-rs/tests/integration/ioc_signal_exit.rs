@@ -135,11 +135,6 @@ fn ended(child: &mut Ioc, within: Duration) -> Option<ExitStatus> {
     None
 }
 
-fn rest(rx: &std::sync::mpsc::Receiver<String>) -> Vec<String> {
-    std::thread::sleep(Duration::from_millis(100));
-    rx.try_iter().collect()
-}
-
 /// The child: an IOC whose server never stops, with one exit callback.
 async fn child_ioc() {
     epics_base_rs::runtime::exit::at_exit("ioc_signal_exit", || println!("{AT_EXIT}"));
@@ -170,7 +165,8 @@ fn stopped_by(test: &str, sig: i32) {
     kill(&child, sig);
     let st = ended(&mut child, fact_budget::FACT_BUDGET).expect("the IOC outlived the signal");
     assert_eq!(st.signal(), Some(sig), "{st:?}");
-    let ran = rest(&rx).iter().any(|l| l.contains(AT_EXIT));
+    // Both readers of the ended child stop at its EOF, and with them `rx`.
+    let ran = rx.iter().any(|l| l.contains(AT_EXIT));
     assert_eq!(ran, cfg!(tokio_backend), "exit callbacks ran: {ran}");
 }
 

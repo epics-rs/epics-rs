@@ -24,7 +24,7 @@ use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::file_base::held_files::{self, HeldFile};
 use ad_core_rs::plugin::file_base::{NDFileOpenMode, NDFileWriter};
 use ad_core_rs::plugin::file_controller::{
-    FileControl, FilePluginController, SettingsStore, WriterSettings,
+    FileControl, FileEnd, FilePluginController, SettingsStore, WriterSettings,
 };
 use ad_core_rs::plugin::runtime::{NDPluginProcess, PluginAttributes, PluginPool, ProcessResult};
 use ad_core_rs::xml::{self, Content, Front, Token};
@@ -1132,6 +1132,10 @@ impl NDPluginProcess for NexusFileProcessor {
         let mut post = ad_core_rs::plugin::runtime::PortPost::of(self.attributes.as_ref());
         let mut ctrl = self.ctrl.lock();
         ctrl.process_array(array, &mut post)
+    }
+
+    fn file_end(&self) -> Option<&dyn FileEnd> {
+        Some(&self.ctrl)
     }
 
     fn bind_attributes(&mut self, attributes: PluginAttributes) {
@@ -2336,5 +2340,25 @@ mod tests {
 
             std::fs::remove_file(&path).ok();
         }
+    }
+
+    #[test]
+    fn an_exit_closes_a_stream_file() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.nxs");
+        let _plugin = crate::test_util::exit_while_streaming(
+            "NEXUS_EXIT",
+            NexusFileProcessor::new(),
+            &file,
+            &[],
+        );
+        let data = H5File::open(&file)
+            .unwrap()
+            .dataset("entry/instrument/detector/data")
+            .unwrap();
+        assert_eq!(data.shape().unwrap(), [3, 4, 4]);
     }
 }

@@ -184,7 +184,7 @@ impl PutCompletion {
                     } else {
                         band
                     };
-                    done.complete(band);
+                    done.complete_put(band);
                 }
             }
         }

@@ -1526,8 +1526,8 @@ impl NotifyInstall {
 /// The two differ only in what defers them, and that difference is why the
 /// entry test cannot live inside the install owner: a fresh arrival must not
 /// jump a queue, a replay IS the queue head.
-#[derive(Clone, Copy)]
-enum NotifyArrival {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotifyArrival {
     /// `dbProcessNotify` -> `processNotifyCommon(ppn, precord, 1)`: reaching
     /// the record for the first time.
     Fresh,
@@ -1553,6 +1553,15 @@ impl NotifyArrival {
             NotifyArrival::Replay => record.has_notify(),
         }
     }
+
+    /// C `if (first) precord->putf = TRUE;` (dbNotify.c:252-254): a replay
+    /// processes without PUTF, so a busy target of its chain is not asked to
+    /// process again (`processTarget`, dbDbLink.c:479-488).
+    pub(crate) fn raise_putf(self, common: &mut crate::server::record::CommonFields) {
+        if self == NotifyArrival::Fresh {
+            common.putf = true;
+        }
+    }
 }
 
 impl NotifyRequest<'_> {
@@ -1560,11 +1569,11 @@ impl NotifyRequest<'_> {
         !matches!(self, NotifyRequest::None(_))
     }
 
-    /// The put's PACT split, `None` for a put-notify ([`db_process_claim`]).
-    fn split(&self) -> Option<PutSplit> {
+    fn driver(&self) -> ProcessDriver {
         match self {
-            NotifyRequest::None(split) => Some(*split),
-            NotifyRequest::New | NotifyRequest::Deferred(_) => None,
+            NotifyRequest::None(split) => ProcessDriver::Put(*split),
+            NotifyRequest::New => ProcessDriver::Notify(NotifyArrival::Fresh),
+            NotifyRequest::Deferred(_) => ProcessDriver::Notify(NotifyArrival::Replay),
         }
     }
 
@@ -1686,14 +1695,14 @@ struct NotifyClaim<'a> {
     db: &'a PvDatabase,
     held: &'a GatedRecord,
     /// `None` once committed — the record processes under the set and owns its
-    /// release from then on (`finish_cycle`, C `dbNotifyCompletion`).
+    /// release from then on (`end_process_cycle`, C `dbNotifyCompletion`).
     set: Option<std::sync::Arc<NotifyWaitSet>>,
 }
 
 impl NotifyClaim<'_> {
     /// The put reached its process cycle: hand the wait-set over and stop
     /// releasing it. From here the record's completion owns it
-    /// (`finish_cycle`, C `dbNotifyCompletion`).
+    /// (`end_process_cycle`, C `dbNotifyCompletion`).
     fn commit(mut self) -> std::sync::Arc<NotifyWaitSet> {
         self.set
             .take()
@@ -2768,11 +2777,11 @@ impl PvDatabase {
         // CA from this put on, as at iocInit.
         let mut link = PreparedLink::for_put(rec.rdes().fields, &field, &value);
         if let Some(l) = link.as_mut() {
-            l.relink(|parsed, ftype| self.add_link(parsed, ftype));
+            l.relink(|parsed| self.relink(parsed));
         }
         let mut common = PreparedCommonLink::for_put(&field, &value);
         if let Some(l) = common.as_mut() {
-            l.relink(|parsed, ftype| self.add_link(parsed, ftype));
+            l.relink(|parsed| self.relink(parsed));
             l.ask_add_record(self, rec);
         }
         LinkPutParses {
@@ -2923,9 +2932,9 @@ impl PvDatabase {
         field: &str,
         value: Option<&EpicsValue>,
     ) -> PutGate {
-        if let Some(target) = value.and_then(|value| self.db_link_put_target(rec, field, value)) {
+        if let Some(link) = value.and_then(|value| self.link_put(rec, field, value)) {
             return PutGate::Many {
-                _held: self.lock_records([name.clone(), target]),
+                _held: self.lock_with_link_targets(name, std::iter::once(&link)),
                 #[cfg(test)]
                 _probe: crate::server::record::record_instance::put_gate_probe::Under::enter(),
             };
@@ -3058,16 +3067,14 @@ impl PvDatabase {
         }
     }
 
-    /// The local record a DB link field `field` of `rec` would reach with
-    /// `value` as its text — `dbPutFieldLink`'s second lock operand. The
-    /// locality rule is `db_link_targets`': only a link that resolves to a
-    /// record this IOC has merges lock sets, so only such a link is locked.
-    fn db_link_put_target(
+    /// The link a put of `value` to `rec.field` stores; `None` when the
+    /// field is no link field.
+    fn link_put(
         &self,
         rec: &std::sync::Arc<crate::server::record::RecordCell>,
         field: &str,
         value: &EpicsValue,
-    ) -> Option<RecordName> {
+    ) -> Option<crate::server::record::ParsedLink> {
         let EpicsValue::String(text) = value else {
             return None;
         };
@@ -3081,15 +3088,27 @@ impl PvDatabase {
             crate::types::DbfLinkClass::OutLink => crate::server::record::LinkFieldType::Out,
             crate::types::DbfLinkClass::FwdLink => crate::server::record::LinkFieldType::Fwd,
         };
-        match crate::server::record::parse_link_field(text.as_bytes(), ftype) {
-            crate::server::record::ParsedLink::Db(link) => {
-                let name = self
-                    .resolve_alias(&link.target().record)
-                    .unwrap_or_else(|| link.target().record.clone());
-                self.get_record_no_resolve(&name).map(|_| name)
-            }
-            _ => None,
-        }
+        Some(crate::server::record::parse_link_field(
+            text.as_bytes(),
+            ftype,
+        ))
+    }
+
+    /// The local record DB link `link` reaches, an alias resolved —
+    /// `dbPutFieldLink`'s second lock operand. The locality rule is
+    /// `db_link_targets`': only a link that resolves to a record this IOC has
+    /// merges lock sets, so only such a link is locked.
+    pub(super) fn local_link_target(
+        &self,
+        link: &crate::server::record::ParsedLink,
+    ) -> Option<RecordName> {
+        let crate::server::record::ParsedLink::Db(link) = link else {
+            return None;
+        };
+        let name = self
+            .resolve_alias(&link.target().record)
+            .unwrap_or_else(|| link.target().record.clone());
+        self.get_record_no_resolve(&name).map(|_| name)
     }
 
     /// C `IOCSource::doPreProcessing` gate (pvxs `ioc/iocsource.cpp:363-372`
@@ -3386,6 +3405,7 @@ impl PvDatabase {
                 if alarm {
                     set_empty_request_alarm(&mut instance);
                 }
+                instance.record.on_put(field);
                 Ok(())
             }
             Ok(PutRequest::Write(v)) => {
@@ -4264,7 +4284,7 @@ impl PvDatabase {
         // `dbProcessNotify` takes `dbScanLock(precord)` (dbNotify.c:355) and
         // `processNotifyCommon` assigns `precord->ppn` and calls `dbProcess`
         // before the matching `dbScanUnlock` (`:257-262`). Installing ahead of
-        // the gate let a gate-holding put's cycle reach `finish_cycle`
+        // the gate let a gate-holding put's cycle reach `end_process_cycle`
         // on a slot it did not fill, `take` this client's wait-set and `leave`
         // it -- firing a `block=true` completion for a cycle the client never
         // requested, and leaving this one to run unarmed.
@@ -4344,7 +4364,7 @@ impl PvDatabase {
         let Some(held) = self.gate_record(record_name.as_ref(), "", None) else {
             return Ok(());
         };
-        self.put_driven_process_split(&held.name, &held.rec, Some(split))
+        self.put_driven_process_by(&held.name, &held.rec, ProcessDriver::Put(split))
     }
 
     /// [`Self::put_driven_process`] for a caller that already owns the
@@ -4357,19 +4377,19 @@ impl PvDatabase {
         let Some((name, rec)) = self.lookup_record(record_name) else {
             return Ok(());
         };
-        self.put_driven_process_split(&name, &rec, Some(split))
+        self.put_driven_process_by(&name, &rec, ProcessDriver::Put(split))
     }
 
-    /// The body of both, with a put-notify's `None` split.
-    fn put_driven_process_split(
+    /// The body of both, and of a put-notify's process.
+    fn put_driven_process_by(
         &self,
         record_name: &[u8],
         rec: &RecordCell,
-        split: Option<PutSplit>,
+        driver: ProcessDriver,
     ) -> CaResult<()> {
         crate::runtime::task::run_blocking(|| {
             let gate = super::FrameGate::of_held(rec.lock_record());
-            if !db_process_claim(rec, gate.set(), split) {
+            if !db_process_claim(rec, gate.set(), driver) {
                 return Ok(());
             }
             let mut visited = crate::server::database::ProcStack::new();
@@ -4508,10 +4528,7 @@ impl PvDatabase {
                 Some(notify) => notify,
                 None => return Ok(NotifyInstall::Queued),
             };
-            // C `if (first) precord->putf = TRUE;` (dbNotify.c:252-255).
-            if matches!(arrival, NotifyArrival::Fresh) {
-                guard.common.putf = true;
-            }
+            arrival.raise_putf(&mut guard.common);
             notify
         };
         let mut visited = crate::server::database::ProcStack::new();
@@ -4557,13 +4574,14 @@ impl PvDatabase {
         &self,
         record_name: &[u8],
         rec: &RecordCell,
+        driver: ProcessDriver,
         claim: Option<(
             NotifyClaim<'_>,
             Option<crate::runtime::sync::oneshot::Receiver<()>>,
         )>,
     ) -> crate::server::record::ProcessCompletion {
         let parked = claim.map(|(c, rx)| (c.commit_refused(), rx));
-        let _ = self.put_driven_process_split(record_name, rec, None);
+        let _ = self.put_driven_process_by(record_name, rec, driver);
         parked.map_or(crate::server::record::ProcessCompletion::Sync, |parked| {
             self.parked_completion(parked)
         })
@@ -4599,7 +4617,7 @@ impl PvDatabase {
         tail: &mut PutTail,
     ) -> Result<crate::server::record::ProcessCompletion, PutRefused> {
         let want_notify = notify_request.wants_notify();
-        let split = notify_request.split();
+        let driver = notify_request.driver();
 
         // The canonical name and its cell, resolved once by the caller's
         // gate — alias-aware (epics-base PR #336) so a CA client that
@@ -4840,7 +4858,7 @@ impl PvDatabase {
                 // non-zero `dbPut` status (`dbAccess.c:1263-1264`), so it must NOT
                 // process. Either way the client is answered `ECA_PUTFAIL`.
                 let completion = if want_notify {
-                    self.process_refused_notify(record_name, rec, claim.take())
+                    self.process_refused_notify(record_name, rec, driver, claim.take())
                 } else {
                     crate::server::record::ProcessCompletion::Unprocessed
                 };
@@ -4866,7 +4884,7 @@ impl PvDatabase {
             // when `acquire_gate`, and the caller (an atomic group PUT) holds it
             // when not. The gate is not reentrant, so acquiring it again
             // here deadlocks every PROC put.
-            let processed = self.put_driven_process_split(record_name, rec, split);
+            let processed = self.put_driven_process_by(record_name, rec, driver);
             return self.put_answer(parked, processed);
         }
 
@@ -4901,7 +4919,7 @@ impl PvDatabase {
         report_add_record_refusal(common_link, record_name);
         if let Err(e) = put {
             let completion = if want_notify && refused_processes {
-                self.process_refused_notify(record_name, rec, claim.take())
+                self.process_refused_notify(record_name, rec, driver, claim.take())
             } else {
                 crate::server::record::ProcessCompletion::Unprocessed
             };
@@ -4992,7 +5010,7 @@ impl PvDatabase {
         // Process the record after field put — through the single owner of C's
         // `dbPutField:1268-1277` decision, so an async-active record takes the
         // RPRO deferral instead of a doomed re-entrant `dbProcess`.
-        let processed = self.put_driven_process_split(record_name, rec, split);
+        let processed = self.put_driven_process_by(record_name, rec, driver);
 
         self.put_answer(parked, processed)
     }
@@ -5478,7 +5496,7 @@ enum PutGate {
 }
 
 /// Whether a put gate just taken on `rec` holds the record its lookup found.
-/// `remove_record_entry` unregisters and destroys a record under its own
+/// `remove_record` unregisters and destroys a record under its own
 /// set: a live cell whose set this thread holds is still the one its name
 /// resolves to. Any other was removed after the lookup.
 #[inline(always)]
@@ -6283,8 +6301,7 @@ mod tests {
         );
         assert!(
             rec.read()
-                .notify
-                .as_ref()
+                .notify_set()
                 .is_some_and(|n| std::sync::Arc::ptr_eq(n, &owner)),
             "the owner's wait-set must survive the replay"
         );
@@ -6360,7 +6377,7 @@ mod tests {
             } else {
                 drop(claim);
             }
-            let owner = rec.read().notify.clone();
+            let owner = rec.read().notify_set().cloned();
             assert_eq!(
                 owner.as_ref().map(std::sync::Arc::as_ptr),
                 chain.as_ref().map(|(set, _)| std::sync::Arc::as_ptr(set)),
@@ -7495,22 +7512,30 @@ impl PutSplit {
     }
 }
 
+/// What a put-driven process is run for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProcessDriver {
+    Put(PutSplit),
+    Notify(NotifyArrival),
+}
+
 /// C `db_process`'s PACT split (`db_access.c:1046-1057`), shared by every
 /// put-driven process and every CA CP/CPP update (`dbCa.c:1255`): an active
-/// record takes RPRO and is not processed; an idle one takes PUTF. Returns
-/// whether the caller goes on to process it. `held` is the record's lock
-/// set, which C holds from the claim to the end of the process.
+/// record takes RPRO and is not processed; an idle one takes PUTF, but for a
+/// restarted put-notify ([`NotifyArrival::raise_putf`]). Returns whether the
+/// caller goes on to process it. `held` is the record's lock set, which C
+/// holds from the claim to the end of the process.
 ///
-/// `split` is `None` for a put-notify: `processNotifyCommon` waits out PACT
-/// before it processes (`dbNotify.c:225-232`), so it has no RPRO line.
+/// A put-notify has no RPRO line: `processNotifyCommon` waits out PACT before
+/// it processes (`dbNotify.c:225-232`).
 pub(crate) fn db_process_claim(
     rec: &crate::server::record::RecordCell,
     held: &super::SetGuard,
-    split: Option<PutSplit>,
+    driver: ProcessDriver,
 ) -> bool {
     let mut instance = rec.write_in(held);
     if instance.is_processing() {
-        if let Some(split) = split
+        if let ProcessDriver::Put(split) = driver
             && db_access_debug_putf() != 0
             && instance.common.tpro != 0
         {
@@ -7519,6 +7544,9 @@ pub(crate) fn db_process_claim(
         instance.common.rpro = 1;
         return false;
     }
-    instance.common.putf = true;
+    match driver {
+        ProcessDriver::Put(_) => instance.common.putf = true,
+        ProcessDriver::Notify(arrival) => arrival.raise_putf(&mut instance.common),
+    }
     true
 }

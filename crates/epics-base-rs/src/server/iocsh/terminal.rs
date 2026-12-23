@@ -3,7 +3,10 @@
 //! that ends under the prompt never sees. C registers `rlExit` for it
 //! (`gnuReadline.c:32-43`).
 
+use std::io::IsTerminal;
 use std::sync::{Mutex, MutexGuard};
+
+use crate::server::key_signals::Editing;
 
 /// Two hooks, because a death by a signal runs only the exit callbacks and a
 /// `main` that returns only libc's list.
@@ -148,32 +151,26 @@ impl Drop for Lent {
 /// reading in the middle of a line that arrives in one piece.
 pub(super) struct Prompt<'a> {
     text: (&'a str, &'a str),
-    caught: Option<libc::sigaction>,
+    keep_sigint: bool,
+    /// The editor leaves SIGINT alone when it does not write to a terminal.
+    editing: Option<Editing>,
 }
 
 impl<'a> Prompt<'a> {
     /// `text` is `(raw, styled)`; `keep_sigint` leaves SIGINT with whoever
     /// catches it.
     pub(super) fn new(text: (&'a str, &'a str), keep_sigint: bool) -> Self {
-        let mut action = std::mem::MaybeUninit::uninit();
-        // SAFETY: with no new action, sigaction only fills `action`, and has
-        // whenever it returns 0.
-        let action = unsafe {
-            (keep_sigint
-                && libc::sigaction(libc::SIGINT, std::ptr::null(), action.as_mut_ptr()) == 0)
-                .then(|| action.assume_init())
-        };
         Self {
             text,
-            caught: action.filter(|a| ![libc::SIG_DFL, libc::SIG_IGN].contains(&a.sa_sigaction)),
+            keep_sigint,
+            editing: std::io::stdout().is_terminal().then(Editing::begin),
         }
     }
 
     fn undo(&self) {
         terminal().give_back();
-        if let Some(caught) = &self.caught {
-            // SAFETY: `caught` is an action this process had in force.
-            unsafe { libc::sigaction(libc::SIGINT, caught, std::ptr::null_mut()) };
+        if let Some(editing) = &self.editing {
+            editing.taken(self.keep_sigint);
         }
     }
 }
@@ -207,6 +204,29 @@ mod tests {
 
     fn is_own() -> bool {
         mode().unwrap().c_lflag & libc::ICANON != 0
+    }
+
+    /// `ioc | tee log`: a handler set while the prompt waits stays.
+    #[test]
+    fn a_read_that_does_not_write_to_a_terminal_leaves_sigint_alone() {
+        extern "C" fn set_meanwhile(_: libc::c_int) {
+            // SAFETY: async-signal-safe, and ends the process.
+            unsafe { libc::_exit(7) };
+        }
+        let child = own_process::Child::of_this_test();
+        if own_process::is_child() {
+            let prompt = Prompt::new(("", ""), true);
+            // SAFETY: plain calls; the handler is a live function.
+            unsafe {
+                libc::signal(libc::SIGINT, set_meanwhile as *const () as _);
+                prompt.raw();
+                drop(prompt);
+                libc::raise(libc::SIGINT);
+            }
+            unreachable!("the handler ends it");
+        }
+        let ended = child.output();
+        assert_eq!(ended.status.code(), Some(7), "{ended:?}");
     }
 
     /// The process ends between the loan and the editor's first look at the

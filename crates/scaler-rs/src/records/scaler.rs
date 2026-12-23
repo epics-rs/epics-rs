@@ -9,9 +9,9 @@ use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::database::sync_driver_wait;
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::{
-    CycleMarks, CyclePostMask, DelayedCallback, DelayedCallbackOutcome, FieldDesc, FieldIx,
-    FieldMetadataOverride, PostTable, ProcessAction, ProcessOutcome, Record, declared_post_table,
-    declared_set,
+    CycleHooks, CycleMarks, CyclePostMask, DelayedCallback, DelayedCallbackOutcome, FieldDesc,
+    FieldIx, FieldMetadataOverride, PostTable, ProcessAction, ProcessActions, ProcessOutcome,
+    Record, declared_post_table, declared_set,
 };
 use epics_base_rs::types::{EpicsValue, PvString};
 
@@ -159,29 +159,26 @@ pub struct ScalerRecord {
     #[state]
     side_effect_posts: PostTable,
 
-    /// The forward-link decision C makes *inside* `process()`.
-    ///
-    /// C `scalerRecord.c:470-481` calls `recGblFwdLink(pscal)` while
-    /// still in the middle of process — after `updateCounts()`, guarded
-    /// by `ss==IDLE && pcnt==0 && us==IDLE`, and **before** the
-    /// auto-count block (`:484-541`) re-arms and drives `ss` to WAITING
-    /// or COUNTING. The framework calls `should_fire_forward_link()`
-    /// only *after* `process()` returns, so re-reading `ss`/`us`/`pcnt`
-    /// there answers a different question than C asked. `process()` is
-    /// the single owner: it clears this flag on entry and sets it at
-    /// exactly C's `recGblFwdLink` line; the hook only reports it.
+    /// C `prev_scaler_state == SCALER_STATE_COUNTING` (`scalerRecord.c:476`).
     #[state]
-    fire_fwd_link: bool,
+    was_counting: bool,
+
+    /// C `justFinishedUserCount`, a local of `process()`.
+    #[state]
+    just_finished_user_count: bool,
 
     /// The `db_post_events` C's `process()` and `updateCounts()` make ahead of
     /// `monitor()`, a bit per `PROCESS_POSTS` entry: CNT (`:372`), PR1/TP
-    /// (`:425-427`), FREQ (`:430`), `Sn` (`:582`), T (`:588`), and VAL
-    /// (`:478`), which C posts after it. Each
+    /// (`:425-427`), FREQ (`:430`), `Sn` (`:582`) and T (`:588`). Each
     /// carries the alarm `recGblResetAlarms` (`:764`) has not yet committed,
     /// and posts on a cycle that never reaches `monitor()` too. Set where C
     /// posts, taken by [`Record::take_process_posted_fields`].
     #[state]
     process_posts: u128,
+
+    /// The COUT put in flight is a finish edge's, so the COUTP put follows it.
+    #[state]
+    coutp_follows: bool,
 }
 
 impl ScalerRecord {
@@ -252,8 +249,10 @@ impl Default for ScalerRecord {
             reqstart_old_pr1: 0,
             special_actions: Vec::new(),
             side_effect_posts: &[],
-            fire_fwd_link: false,
+            was_counting: false,
+            just_finished_user_count: false,
             process_posts: 0,
+            coutp_follows: false,
         }
     }
 }
@@ -522,7 +521,7 @@ impl ScalerRecord {
     ///
     /// The `D` fields are the record's: C sets them here (`:525`) as it does
     /// at REQSTART (`:413`).
-    fn dset_start_autocount(&mut self, dset: Option<&mut dyn ScalerDriver>) -> Vec<ProcessAction> {
+    fn dset_start_autocount(&mut self, dset: Option<&mut dyn ScalerDriver>) -> ProcessActions {
         // C `scalerRecord.c:524-528` — below a millisecond, auto-count falls
         // back on the *user's* per-channel presets, so the gates decide which
         // channels count and the directions follow them. The `tp1 >= 1ms`
@@ -532,7 +531,7 @@ impl ScalerRecord {
         if self.tp1 < 1.0e-3 {
             self.copy_gates_to_directions();
         }
-        let mut actions = Vec::new();
+        let mut actions = ProcessActions::new();
         if let Some(dset) = dset {
             sync_driver_wait(|| self.start_autocount_on(dset, &mut actions));
         }
@@ -551,11 +550,7 @@ impl ScalerRecord {
         actions
     }
 
-    fn start_autocount_on(
-        &mut self,
-        dset: &mut dyn ScalerDriver,
-        actions: &mut Vec<ProcessAction>,
-    ) {
+    fn start_autocount_on(&mut self, dset: &mut dyn ScalerDriver, actions: &mut ProcessActions) {
         let old_pr1 = self.pr[0];
         let old_freq = self.freq;
         let _ = dset.reset();
@@ -583,7 +578,7 @@ impl ScalerRecord {
         if let Some(freq) = dset.actual_frequency() {
             self.freq = freq;
         }
-        // C:530, after the :470 epilogue.
+        // C:530, after the :471 epilogue.
         if old_freq != self.freq {
             static FREQ_POST: [(FieldIx, CyclePostMask); 1] = declared_post_table(
                 dbd_generated::SCALER_FIELDS,
@@ -613,8 +608,8 @@ impl ScalerRecord {
 ///
 /// `PROCESS_POSTS` — C's posts from a process cycle, each a literal
 /// `DBE_VALUE`, in C's order, which is the order the take posts them in: CNT
-/// (:372), PR1 (:425), TP (:427), FREQ (:430), `S1..S64` (:582), T (:588),
-/// VAL (:478). The autocount's FREQ (:530), which follows the epilogue, is a
+/// (:372), PR1 (:425), TP (:427), FREQ (:430), `S1..S64` (:582), T (:588).
+/// The autocount's FREQ (:530), which follows the epilogue, is a
 /// `PostAfterEpilogue` action instead.
 macro_rules! channel_tables {
     ($first:literal $($n:literal)*) => {
@@ -626,12 +621,12 @@ macro_rules! channel_tables {
         ];
         static PR_POSTS_NAMED: [[(&str, CyclePostMask); 1]; MAX_SCALER_CHANNELS] =
             [[(concat!("PR", $first), CyclePostMask::Value)] $(, [(concat!("PR", $n), CyclePostMask::Value)])*];
-        static PROCESS_POSTS_NAMED: [(&str, CyclePostMask); POST_VAL + 1] = [
+        static PROCESS_POSTS_NAMED: [(&str, CyclePostMask); POST_T + 1] = [
             ("CNT", CyclePostMask::Value), ("PR1", CyclePostMask::Value),
             ("TP", CyclePostMask::Value), ("FREQ", CyclePostMask::Value),
             (concat!("S", $first), CyclePostMask::Value)
             $(, (concat!("S", $n), CyclePostMask::Value))*,
-            ("T", CyclePostMask::Value), ("VAL", CyclePostMask::Value)
+            ("T", CyclePostMask::Value)
         ];
     };
 }
@@ -641,12 +636,12 @@ const POST_TP: usize = 2;
 const POST_FREQ: usize = 3;
 const POST_S1: usize = 4;
 const POST_T: usize = POST_S1 + MAX_SCALER_CHANNELS;
-const POST_VAL: usize = POST_T + 1;
 
 /// The tables a post or a declared-field set reads, resolved at compile time.
 static SN_SET: [FieldIx; MAX_SCALER_CHANNELS] =
     declared_set(dbd_generated::SCALER_FIELDS, SN_FIELD_NAMES);
-static PROCESS_POSTS: [(FieldIx, CyclePostMask); POST_VAL + 1] =
+static VAL_SET: [FieldIx; 1] = declared_set(dbd_generated::SCALER_FIELDS, ["VAL"]);
+static PROCESS_POSTS: [(FieldIx, CyclePostMask); POST_T + 1] =
     declared_post_table(dbd_generated::SCALER_FIELDS, PROCESS_POSTS_NAMED);
 static DG_POSTS_BY_CHANNEL: [[(FieldIx, CyclePostMask); 2]; MAX_SCALER_CHANNELS] = {
     let mut t = [[(FieldIx::UNDECLARED, CyclePostMask::Value); 2]; MAX_SCALER_CHANNELS];
@@ -691,15 +686,6 @@ static PR1_POSTS: [(FieldIx, CyclePostMask); 3] = declared_post_table(
 /// C `scalerRecord.c:735` writes the literal `*precision = 2` for `VERS`, the
 /// record-support version number.
 const SCALER_VERS_PRECISION: i16 = 2;
-
-/// The `scalerRecord.c:470` decision `process()` takes once per cycle.
-fn cycle_outcome(emit: bool, actions: Vec<ProcessAction>) -> ProcessOutcome {
-    if emit {
-        ProcessOutcome::complete_with(actions)
-    } else {
-        ProcessOutcome::complete_no_emit_with(actions)
-    }
-}
 
 impl ScalerRecord {
     /// The fields no member stores.
@@ -810,11 +796,7 @@ impl Record for ScalerRecord {
     }
 
     fn process(&mut self) -> CaResult<ProcessOutcome> {
-        let prev_scaler_state = self.ss;
-        // C fires the forward link (or does not) exactly once per
-        // process() cycle; every path that leaves process() without
-        // reaching `scalerRecord.c:480` leaves the link unfired.
-        self.fire_fwd_link = false;
+        self.was_counting = self.ss == SCALER_STATE_COUNTING;
 
         let mut just_finished_user_count = false;
         let mut just_started_user_count = false;
@@ -824,11 +806,6 @@ impl Record for ScalerRecord {
         let dset_cell = self.dset.clone();
         let mut dset_guard = dset_cell.as_ref().map(|d| d.lock().unwrap());
         let mut dset = dset_guard.as_deref_mut().map(|d| &mut **d);
-
-        // C scalerRecord.c:346 — dbPutNotify completions also force the
-        // long autocount hold time. The port has no putNotify plumbing
-        // yet, so this stays false; kept named for C-structure parity.
-        let put_notify_operation = false;
 
         // C scalerRecord.c:366 — the record asks device support whether
         // counting has finished (`(*pdset->done)(pscal)`) UNCONDITIONALLY,
@@ -899,7 +876,7 @@ impl Record for ScalerRecord {
         // C scalerRecord.c:453 — read and display scalers. updateCounts()
         // zeroes the display while us==WAITING, recomputes T from S1/FREQ,
         // and (while counting) schedules the next periodic update.
-        if let Some(refresh) = self.update_counts(dset.as_deref_mut()) {
+        if let Some(refresh) = self.update_counts(dset) {
             actions.push(ProcessAction::DelayedCallbackAfter(
                 refresh,
                 UPDATE_CALLBACK,
@@ -918,60 +895,82 @@ impl Record for ScalerRecord {
         // and `:463` after its `:371` store, so a `COUT`/`COUTP` target
         // processed inside the put sees the count already cleared. That is why
         // the `:371` store is NOT deferred the way `sseq`'s `busy` clear is —
-        // C makes it BEFORE these puts, not after them.
+        // C makes it BEFORE these puts, not after them. COUTP's is read once
+        // COUT's put is done, whose chain may have restarted the count.
         if just_started_user_count || just_finished_user_count {
+            self.coutp_follows = just_finished_user_count;
             actions.push(ProcessAction::WriteDbLink {
                 link_field: "COUT",
                 value: EpicsValue::Short(self.cnt),
             });
-            if just_finished_user_count {
-                actions.push(ProcessAction::WriteDbLink {
-                    link_field: "COUTP",
-                    value: EpicsValue::Short(self.cnt),
-                });
-            }
         }
 
-        // C scalerRecord.c:470-481 — "done counting?": the stamp, `do_alarm`,
-        // `monitor()` and FLNK run only on a cycle that gets here with ss IDLE;
-        // any other returns with PACT cleared and its `dbPutLink`s made, which
-        // is `CompleteNoEmit`. Decided HERE, before the auto-count block below
-        // re-arms `ss`.
-        let emit = self.ss == SCALER_STATE_IDLE;
-        if emit && self.pcnt == 0 && self.us == USER_STATE_IDLE {
-            if prev_scaler_state == SCALER_STATE_COUNTING {
-                self.val = self.t;
-                self.mark_post(POST_VAL);
-            }
-            self.fire_fwd_link = true;
-        }
+        self.just_finished_user_count = just_finished_user_count;
+        Ok(ProcessOutcome::complete_with(actions))
+    }
 
-        // AutoCount — C scalerRecord.c:484-541.
-        if self.us == USER_STATE_IDLE && self.cont != 0 && self.ss != SCALER_STATE_COUNTING {
-            // C:487-490 — `dly_sec = dly1`, but after a user count or a
-            // dbPutNotify operation the hold time is `MAX(dly1,
-            // scaler_wait_time)` so the scalers are not wiped immediately.
-            let mut dly_sec = self.dly1.max(0.0) as f64;
-            if just_finished_user_count || put_notify_operation {
-                dly_sec = dly_sec.max(SCALER_WAIT_TIME);
-            }
-            // C:492 — `if (dly_sec > 0 && ss != WAITING)`: schedule the
-            // restart. Otherwise (no delay, or this is the "next time" the
-            // WAITING note asked for, whoever processed) start now.
-            if dly_sec > 0.0 && self.ss != SCALER_STATE_WAITING {
-                self.ss = SCALER_STATE_WAITING;
-                actions.push(ProcessAction::DelayedCallbackAfter(
-                    epics_base_rs::runtime::time::duration_from_secs(dly_sec),
-                    AUTO_CALLBACK,
-                ));
-                return Ok(cycle_outcome(emit, actions));
-            } else {
-                actions.extend(self.dset_start_autocount(dset));
-                self.ss = SCALER_STATE_COUNTING;
-            }
-        }
+    fn cycle_hooks(&self) -> CycleHooks {
+        CycleHooks::ALL
+            .union(CycleHooks::OUTPUTS_FIRST)
+            .union(CycleHooks::AFTER_FORWARD_LINK)
+    }
 
-        Ok(cycle_outcome(emit, actions))
+    /// C `scalerRecord.c:471` — "done counting?".
+    fn after_outputs(&mut self) -> std::ops::ControlFlow<()> {
+        if self.ss == SCALER_STATE_IDLE {
+            std::ops::ControlFlow::Continue(())
+        } else {
+            std::ops::ControlFlow::Break(())
+        }
+    }
+
+    /// AutoCount — C `scalerRecord.c:484-541`.
+    fn after_forward_link(&mut self) -> ProcessActions {
+        if self.us != USER_STATE_IDLE || self.cont == 0 || self.ss == SCALER_STATE_COUNTING {
+            return ProcessActions::new();
+        }
+        // C:487-490 — `dly_sec = dly1`, but after a user count the hold time is
+        // `MAX(dly1, scaler_wait_time)` so the scalers are not wiped
+        // immediately. C asks the same after a `dbPutNotify` operation, which
+        // only a finished user count is.
+        let mut dly_sec = self.dly1.max(0.0) as f64;
+        if self.just_finished_user_count {
+            dly_sec = dly_sec.max(SCALER_WAIT_TIME);
+        }
+        // C:492 — `if (dly_sec > 0 && ss != WAITING)`: schedule the restart.
+        // Otherwise (no delay, or this is the "next time" the WAITING note
+        // asked for, whoever processed) start now.
+        if dly_sec > 0.0 && self.ss != SCALER_STATE_WAITING {
+            self.ss = SCALER_STATE_WAITING;
+            return vec![ProcessAction::DelayedCallbackAfter(
+                epics_base_rs::runtime::time::duration_from_secs(dly_sec),
+                AUTO_CALLBACK,
+            )]
+            .into();
+        }
+        let dset_cell = self.dset.clone();
+        let mut dset_guard = dset_cell.as_ref().map(|d| d.lock().unwrap());
+        let actions = self.dset_start_autocount(dset_guard.as_deref_mut().map(|d| &mut **d));
+        self.ss = SCALER_STATE_COUNTING;
+        actions
+    }
+
+    /// The finish edge's COUTP put, once COUT's is done (`scalerRecord.c:457-463`).
+    fn set_out_link_write_status(
+        &mut self,
+        link_field: &'static str,
+        _value: &EpicsValue,
+        _status: epics_base_rs::error::DbResult,
+        _dpvt: &mut epics_base_rs::server::device_support::Dpvt,
+    ) -> ProcessActions {
+        if link_field != "COUT" || !std::mem::take(&mut self.coutp_follows) {
+            return ProcessActions::new();
+        }
+        vec![ProcessAction::WriteDbLink {
+            link_field: "COUTP",
+            value: EpicsValue::Short(self.cnt),
+        }]
+        .into()
     }
 
     /// C's `special()` COUTP put (`scalerRecord.c:623-624`), handed to the
@@ -1158,12 +1157,9 @@ impl Record for ScalerRecord {
         Ok(())
     }
 
+    /// C `scalerRecord.c:475`, inside the arm [`Self::after_outputs`] gates.
     fn should_fire_forward_link(&self) -> bool {
-        // Report the decision `process()` captured at C's
-        // `recGblFwdLink` line; do NOT re-evaluate `ss`/`us`/`pcnt`
-        // here — under CONT=AutoCount the auto-count block has already
-        // moved `ss` to WAITING/COUNTING by the time the framework asks.
-        self.fire_fwd_link
+        self.pcnt == 0 && self.us == USER_STATE_IDLE
     }
 
     fn declared_fields(&self) -> &'static [FieldDesc] {
@@ -1179,10 +1175,11 @@ impl Record for ScalerRecord {
     }
 
     /// C `monitor()` (`scalerRecord.c:758-774`), run only on a cycle that
-    /// leaves `ss` IDLE (`:470-471`): every active channel `S1..Snch`, changed
+    /// leaves `ss` IDLE (`:471-482`): every active channel `S1..Snch`, changed
     /// or not, with a literal `DBE_LOG`. On the count-completion cycle that is
     /// the second post of an `Sn` `updateCounts()` already posted with
-    /// `DBE_VALUE` (`:582`).
+    /// `DBE_VALUE` (`:582`). Then the finished count's time as VAL
+    /// (`:475-478`).
     ///
     /// DEVIATION from C, deliberate — CBUG-B19: C computes `monitor_mask =
     /// recGblResetAlarms(pscal)` (`:764`) and never reads it, so a client
@@ -1192,6 +1189,10 @@ impl Record for ScalerRecord {
         let mask = m.alarm_mask() | EventMask::LOG;
         for &ix in self.swept() {
             m.post_ix(ix, mask);
+        }
+        if self.should_fire_forward_link() && self.was_counting {
+            self.val = self.t;
+            m.post_ix(VAL_SET[0], EventMask::VALUE);
         }
     }
 

@@ -383,7 +383,7 @@ impl Record for HistogramRecord {
     }
 
     fn cycle_hooks(&self) -> crate::server::record::CycleHooks {
-        crate::server::record::CycleHooks::NONE
+        crate::server::record::CycleHooks::DEVICE_INPUTS
     }
 
     /// C `histogramRecord.c:282-297`: MDEL is a count deadband, and this is

@@ -83,13 +83,13 @@ enum ProcReason {
 
 /// One row per [`m`] bit: C `monitor()`'s `monitor_mask | DBE_VAL_LOG`
 /// posts, then the literal `DBE_VAL_LOG` ones.
-static MONITOR_POSTS: [(FieldIx, CyclePostMask); 64] =
+static MONITOR_POSTS: [(FieldIx, CyclePostMask); 77] =
     epics_base_rs::server::record::declared_post_table(
         dbd_generated::MOTOR_FIELDS,
         MONITOR_POSTS_NAMED,
     );
 
-const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 64] = {
+const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 77] = {
     use CyclePostMask::{MonitorValueLog as M, ValueLog as L};
     [
         ("VAL", M),
@@ -156,6 +156,19 @@ const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 64] = {
         ("TWR", L),
         ("SYNC", L),
         ("RDBD", L),
+        ("VMAX", L),
+        ("S", L),
+        ("SMAX", L),
+        ("ACCL", L),
+        ("ACCS", L),
+        ("BVEL", L),
+        ("BACC", L),
+        ("HVEL", L),
+        ("JVEL", L),
+        ("SBAK", L),
+        ("SET", L),
+        ("FOFF", L),
+        ("URIP", L),
     ]
 };
 
@@ -714,6 +727,7 @@ impl MotorRecord {
         // The closing monitor() (747) moves MLST/ALST to the init readback.
         let _ = self.rbv_deadband();
         let _ = self.take_monitor_marks();
+        self.internal.put_posted = 0;
     }
 
     /// C `monitor()`'s RBV block (motorRecord.cc:3468-3507): the value and
@@ -753,9 +767,6 @@ impl MotorRecord {
         // UNMARKs (3510-3550).
         let lower = mmap & !(m::UPPER as u32) != 0 || nmap != 0;
         let mut bits = (u64::from(mmap) & m::MMAP | u64::from(nmap) << 32 & m::NMAP) & !m::RBV;
-        if std::mem::take(&mut self.internal.ueip_posted) {
-            bits |= m::UEIP_POSTED;
-        }
         let same = (self.conv.dir == MotorDir::POS) == (self.conv.mres >= 0.0);
         if bits & m::HLS != 0 {
             bits |= if same { m::RHLS } else { m::RLLS };
@@ -782,8 +793,8 @@ impl MotorRecord {
         let rbv_marked = self.internal.mmap & m::RBV as u32 != 0;
         let (value, archive) = self.rbv_deadband();
         let (marks, lower) = self.take_monitor_marks();
-        let literal = std::mem::take(&mut self.internal.put_posted) | marks & m::UEIP_POSTED;
-        for (ix, mask) in CycleMarks::of(&MONITOR_POSTS, u128::from(literal)) {
+        let literal = std::mem::take(&mut self.internal.put_posted);
+        for (ix, mask) in CycleMarks::of(&MONITOR_POSTS, literal) {
             debug_assert!(mask == CyclePostMask::ValueLog, "a literal post");
             post(ix, value_log);
         }
@@ -1005,7 +1016,7 @@ impl Record for MotorRecord {
         // failed read delivers no VAL); a successful read clears it.
         // The outcome is latched here — gated exactly like the
         // pre_process_actions request — and applied to the framework's
-        // CommonFields.udf in check_alarms (the C alarm_sub consumer).
+        // CommonFields.udf in before_outputs, ahead of alarm_sub.
         if self.stat.dmov != 0 && self.closed_loop_dol_collection() {
             self.internal.dol_udf = Some(!resolved.contains("DOL"));
         }
@@ -1135,7 +1146,7 @@ impl Record for MotorRecord {
     /// for `monitor()`.
     fn take_cycle_posted_fields(&mut self) -> CycleMarks {
         let bits = std::mem::take(&mut self.internal.put_posted);
-        CycleMarks::of(&MONITOR_POSTS, u128::from(bits))
+        CycleMarks::of(&MONITOR_POSTS, bits)
     }
 
     fn take_cycle_posted_value(&mut self) -> Option<(FieldIx, EventMask, EpicsValue)> {
@@ -1168,7 +1179,7 @@ impl Record for MotorRecord {
     /// divergence that both fabricates UDF on a transient NaN VAL and, on a
     /// no-DOL-read pass, clobbers the legitimate closed-loop DOL outcome.
     /// Opt out so motor UDF is owned solely by the DOL channel
-    /// (`dol_udf` → check_alarms) and the init clear in
+    /// (`dol_udf` → before_outputs) and the init clear in
     /// `post_init_finalize_undef`.
     fn clears_udf(&self) -> bool {
         false
@@ -1203,6 +1214,29 @@ impl Record for MotorRecord {
         self.initialized
     }
 
+    fn cycle_hooks(&self) -> epics_base_rs::server::record::CycleHooks {
+        use epics_base_rs::server::record::CycleHooks;
+        CycleHooks::ALL.union(CycleHooks::OUTPUTS_FIRST)
+    }
+
+    /// The DOL read's UDF (motorRecord.cc:1994-2005): do_work has set it by the
+    /// RLNK put. A pass without a DOL read leaves it as it is.
+    fn before_outputs(&mut self, common: &mut epics_base_rs::server::record::CommonFields) {
+        if let Some(undefined) = self.internal.dol_udf.take() {
+            common.udf = undefined as u8;
+        }
+    }
+
+    /// C process_exit (1498-1502): a CALLBACK_DATA pass returns a BUSY STUP to
+    /// OFF, past the RLNK put.
+    fn after_outputs(&mut self) -> std::ops::ControlFlow<()> {
+        if std::mem::take(&mut self.internal.stup_ack) && self.stat.stup == 2 {
+            self.stat.stup = 0;
+            self.mark(m::STUP);
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+
     /// C `alarm_sub()` (motorRecord.cc:3367-3406) — motor-specific alarm
     /// severities, raised into `nsta`/`nsev` before the framework's
     /// `evaluate_alarms`.
@@ -1219,15 +1253,6 @@ impl MotorRecord {
     fn alarm_sub(&mut self, common: &mut epics_base_rs::server::record::CommonFields) {
         use epics_base_rs::server::recgbl::{alarm_status, rec_gbl_set_sevr};
         use epics_base_rs::server::record::AlarmSeverity;
-
-        // C closed-loop DOL (1999-2005): the DOL read outcome drives
-        // UDF — a failed dbGetLink marks VAL undefined, a successful
-        // one clears it. Applied here because this hook is where the
-        // record sees CommonFields; a pass without a DOL read leaves
-        // udf as-is, like C falling through the collection block.
-        if let Some(undefined) = self.internal.dol_udf.take() {
-            common.udf = undefined as u8;
-        }
 
         // C 3372-3376: an undefined VAL short-circuits every other check.
         // C tests `udf == TRUE`, so a put byte of 2 or 255 is defined.
@@ -1557,19 +1582,19 @@ mod tests {
 
         // Failed read: the resolved report omits DOL.
         rec.set_resolved_input_links(ResolvedInputLinks::of_names(&[]));
-        rec.check_alarms(&mut common);
+        rec.before_outputs(&mut common);
         assert!(common.udf != 0, "failed DOL read marks VAL undefined");
 
         // Successful read clears it.
         rec.set_resolved_input_links(ResolvedInputLinks::of_names(&["DOL"]));
-        rec.check_alarms(&mut common);
+        rec.before_outputs(&mut common);
         assert!(common.udf == 0, "successful DOL read clears UDF");
 
         // Supervisory pass (no DOL request): udf stays as-is.
         common.udf = 1;
         rec.links.omsl = 0;
         rec.set_resolved_input_links(ResolvedInputLinks::of_names(&[]));
-        rec.check_alarms(&mut common);
+        rec.before_outputs(&mut common);
         assert!(
             common.udf != 0,
             "a pass without a DOL read leaves udf alone"

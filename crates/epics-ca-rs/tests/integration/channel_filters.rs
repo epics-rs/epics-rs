@@ -266,9 +266,8 @@ async fn ca_fr_8_simplepv_monitor_applies_arr() {
 /// `final_element_count` over the scalar's native count of 1, which a
 /// slicing config like `{"s":5}` collapses to 0, while READ delivered the
 /// untouched scalar — so the wire-advertised count and the value count
-/// disagreed. The fix makes the count/slice path no-op at length <= 1
-/// (matching `apply`'s scalar pass-through), so the channel resolves and
-/// the read returns the scalar unchanged.
+/// disagreed. A channel with room for one element leaves `arr` out, so it
+/// resolves and the read returns the scalar unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ca_fr_8_arr_on_scalar_channel_is_noop() {
     let Some([port]) =
@@ -304,6 +303,83 @@ async fn ca_fr_8_arr_on_scalar_channel_is_noop() {
             "arr on a scalar PV must pass the scalar through unchanged, not slice it away"
         ),
         other => panic!("expected the scalar Double unchanged, got {other:?}"),
+    }
+}
+
+/// `arr` slices what the channel holds now, one element or none included,
+/// when it has room for more (`arr.c:148` tests the channel's elements,
+/// `arr.c:104` slices the log's). The values are `softIoc`'s for `caget`
+/// and `camonitor`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn arr_slices_an_array_channel_that_holds_one_element() {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
+        return;
+    };
+    let array = |v: &[f64]| EpicsValue::DoubleArray(v.to_vec().into());
+    // A reply of one element is decoded as a scalar.
+    let elements = |v: &EpicsValue| match v {
+        EpicsValue::Double(one) => vec![*one],
+        array => doubles(array).to_vec(),
+    };
+    let server = CaServer::builder()
+        .port(port)
+        .tcp_port(0)
+        .record("ARRONE:WF", WaveformRecord::new(5, DbFieldType::Double))
+        .pv("ARRONE:PV", array(&[0.0; 5]))
+        .build()
+        .await
+        .expect("build CA server");
+    let _h = tokio::spawn(async move { server.run().await });
+    let client = CaClient::new().await.expect("client");
+
+    for record in ["ARRONE:WF", "ARRONE:PV"] {
+        let writer = client.create_channel(record);
+        writer
+            .wait_connected(fact_budget::FACT_BUDGET)
+            .await
+            .expect("connect the writer");
+        let put = async |held: &[f64]| {
+            writer
+                .put_with_timeout(&array(held), fact_budget::FACT_BUDGET)
+                .await
+                .expect("put");
+        };
+        for (json, of_one, of_five) in [
+            (r#"{"arr":{"s":1,"e":3}}"#, &[][..], &[2.0, 3.0, 4.0][..]),
+            (r#"{"arr":{"s":-2}}"#, &[7.0], &[4.0, 5.0]),
+            (r#"{"arr":{"i":2}}"#, &[7.0], &[1.0, 3.0, 5.0]),
+        ] {
+            let name = format!("{record}.{json}");
+            let get = async || {
+                let read = tokio::time::timeout(fact_budget::FACT_BUDGET, client.caget(&name));
+                read.await
+                    .expect("caget did not complete")
+                    .expect("caget")
+                    .1
+            };
+            // `caget` asks for the channel's count; the server fills it up
+            // with zeros.
+            let filled = |left: &[f64]| {
+                let mut all = left.to_vec();
+                all.resize(of_five.len(), 0.0);
+                all
+            };
+            put(&[7.0]).await;
+            assert_eq!(elements(&get().await), filled(of_one), "{name}");
+            let mut monitor = client
+                .create_channel(&name)
+                .subscribe()
+                .await
+                .expect("subscribe");
+            assert_eq!(elements(&recv_value(&mut monitor).await), of_one, "{name}");
+            for (held, left) in [(&[1.0, 2.0, 3.0, 4.0, 5.0][..], of_five), (&[7.0], of_one)] {
+                put(held).await;
+                assert_eq!(elements(&recv_value(&mut monitor).await), left, "{name}");
+                assert_eq!(elements(&get().await), filled(left), "{name}");
+            }
+        }
     }
 }
 

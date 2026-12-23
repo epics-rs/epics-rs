@@ -360,6 +360,8 @@ pub fn epics_test(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///   `fn(&mut Self) -> CycleMarks` (`CycleHooks::CYCLE_POSTED`)
 /// - `#[record(type = "longin", process_status = LONGIN_STATUS)]` —
 ///   `Record::process_status_rule` answers the named `ProcessStatusRule`
+/// - `#[record(type = "fanout", stamp_point = AfterLinkWrites)]` —
+///   `Record::stamp_point` answers the named `StampPoint` variant
 /// - `#[record(type = "longin", spill(INP, HIHI))]` — the declared fields the
 ///   record keeps no member for, which the framework stores; emits
 ///   `Record::declared_store`, so a declared field neither a member nor named
@@ -767,6 +769,8 @@ struct RecordAttrs {
     soft_input_read_as: Option<syn::Ident>,
     /// `#[record(process_status = SOME_RULE)]`.
     process_status: Option<syn::Path>,
+    /// `#[record(stamp_point = AfterLinkWrites)]` — a `StampPoint` variant.
+    stamp_point: Option<syn::Ident>,
     /// `#[record(spill(INP, HIHI, ...))]` — the declared fields the record
     /// keeps no member for, which the framework stores. Given, the derive
     /// emits `slot_map!`'s sectioned form, so every declared field must be a
@@ -1136,6 +1140,15 @@ fn impl_epics_record(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         None => quote! {},
     };
 
+    let stamp_point_method = match &attrs.stamp_point {
+        Some(variant) => quote! {
+            fn stamp_point(&self) -> #krate::server::record::StampPoint {
+                #krate::server::record::StampPoint::#variant
+            }
+        },
+        None => quote! {},
+    };
+
     // `#[record(soft_input_read_as = Variant)]` — emit
     // `Record::soft_input_request` answering that variant under every soft DTYP.
     let soft_input_request_method = match &attrs.soft_input_read_as {
@@ -1277,6 +1290,7 @@ fn impl_epics_record(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
             #seed_trackers_method
             #soft_input_request_method
             #process_status_method
+            #stamp_point_method
             #cycle_cell_methods
             #metadata_override_method
             #link_metadata_field_method
@@ -1338,6 +1352,7 @@ fn parse_record_attrs(input: &DeriveInput) -> syn::Result<RecordAttrs> {
     let mut seeds_trackers = false;
     let mut soft_input_read_as: Option<syn::Ident> = None;
     let mut process_status: Option<syn::Path> = None;
+    let mut stamp_point: Option<syn::Ident> = None;
     let mut spill: Option<Vec<syn::Ident>> = None;
 
     for attr in &input.attrs {
@@ -1411,6 +1426,9 @@ fn parse_record_attrs(input: &DeriveInput) -> syn::Result<RecordAttrs> {
                 } else if meta.path.is_ident("process_status") {
                     process_status = Some(meta.value()?.parse()?);
                     Ok(())
+                } else if meta.path.is_ident("stamp_point") {
+                    stamp_point = Some(meta.value()?.parse()?);
+                    Ok(())
                 } else if meta.path.is_ident("spill") {
                     // `spill()` is the sectioned form for a type with nothing
                     // to spill, which `parse_nested_meta` refuses.
@@ -1425,7 +1443,7 @@ fn parse_record_attrs(input: &DeriveInput) -> syn::Result<RecordAttrs> {
                          `metadata_override`, `link_metadata_field`, \
                          `monitor`, `take_cycle_posted_fields`, \
                          `dset_owns_udf_on_computed`, `seeds_trackers`, `soft_input_read_as`, \
-                         `process_status` or `spill`",
+                         `process_status`, `stamp_point` or `spill`",
                     ))
                 }
             })?;
@@ -1449,6 +1467,7 @@ fn parse_record_attrs(input: &DeriveInput) -> syn::Result<RecordAttrs> {
         seeds_trackers,
         soft_input_read_as,
         process_status,
+        stamp_point,
         spill,
     })
 }

@@ -308,6 +308,7 @@ pub(crate) fn motor_put_field(
             EpicsValue::Short(v) => {
                 rec.conv.fof = v;
                 rec.conv.foff = FreezeOffset::FROZEN;
+                rec.internal.put_posted |= m::PUT_FOFF;
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -316,6 +317,7 @@ pub(crate) fn motor_put_field(
             EpicsValue::Short(v) => {
                 rec.conv.vof = v;
                 rec.conv.foff = FreezeOffset::VARIABLE;
+                rec.internal.put_posted |= m::PUT_FOFF;
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -328,6 +330,7 @@ pub(crate) fn motor_put_field(
             EpicsValue::Short(v) => {
                 rec.conv.sset = v;
                 rec.conv.set = 1;
+                rec.internal.put_posted |= m::PUT_SET;
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -336,6 +339,7 @@ pub(crate) fn motor_put_field(
             EpicsValue::Short(v) => {
                 rec.conv.suse = v;
                 rec.conv.set = 0;
+                rec.internal.put_posted |= m::PUT_SET;
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -444,6 +448,7 @@ pub(crate) fn motor_put_field(
                     if rec.stat.msta.contains(MstaFlags::ENCODER_PRESENT) {
                         if rec.conv.urip == 1 {
                             rec.conv.urip = 0;
+                            rec.internal.put_posted |= m::PUT_URIP;
                         }
                     } else {
                         // No encoder available, cannot use UEIP.

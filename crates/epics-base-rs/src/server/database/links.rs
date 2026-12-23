@@ -77,7 +77,8 @@ fn simple_pv_read(
     match chain {
         Some(chain) => {
             let read = pv.snapshot();
-            filter_read(chain, crate::server::pv::LogHead::of(&read), read.value)
+            let chain = chain.clone().open(pv.no_elements() as usize);
+            filter_read(&chain, crate::server::pv::LogHead::of(&read), read.value)
         }
         None => pv.get(),
     }
@@ -646,6 +647,17 @@ fn inherited(
     }
 }
 
+/// The link fields a record's own post stores, held as `dbPutFieldLink` holds
+/// one (`dbAccess.c:1115-1123`): the record's set and every new target's taken
+/// together, the lock sets re-derived under them, and the link changes
+/// finished once they are down. Fields drop in that order; declare it above
+/// the record guard.
+pub(crate) struct PostedLinks<'a> {
+    _relink: Option<super::record_lock::LockSetEdit<'a>>,
+    _gate: Option<super::record_lock::ManyRecordWriteGuard>,
+    links: crate::server::record::PreparedLinks<'a>,
+}
+
 /// The source record's per-cycle state propagated to a DB OUT-link
 /// target, captured once from the source and threaded to every OUT-link
 /// write so all targets in one cycle see the same snapshot:
@@ -959,9 +971,10 @@ impl ProcessTargetGate {
     }
 }
 
-/// Typed multi-output payload — replaces the legacy `\0`-packed
-/// `Vec<String>` so a link string containing an embedded NUL can
-/// never mis-split (parity review 04-L3).
+/// Which kind of link group [`PvDatabase::dispatch_multi_output`] walks. It
+/// carries no link and no value: an output's chain may put the record's own
+/// fields, so each is read where its link is driven, as C hands `&prec->val`
+/// and the link's address to every `dbPutLink`.
 ///
 /// `sseq` is NOT a variant here: a `sseq` record drives its per-step
 /// `LNKn` writes itself, in `SseqRecord::process()`, through the async
@@ -972,74 +985,88 @@ pub(crate) enum MultiOut {
     /// dispatched, as `fanoutRecord.c` hands `&prec->lnk0 + i` to
     /// `dbScanFwdLink`.
     Fanout,
-    /// dfanout — the parse of each selected output link (OUTA..OUTP).
-    Dfanout(SelectedLinks),
-    /// seq — each selected group (DLYn, DOLn, DOn, LNKn) is read when its turn
-    /// comes, through the `linkGrp` pointer `seqRecord.c` keeps in
-    /// `pcb->grps[]`: a put during a delay counts.
-    Seq,
+    /// dfanout — the selected output links (OUTA..OUTP).
+    Dfanout,
+    /// seq — the indices of the groups to run, C's `pcb->grps[]`.
+    Seq(Vec<usize>),
 }
-
-/// The cached parse of each link a SELM selection picked, by link index; the
-/// rest stay `None`, so the cycle reads no link it does not drive.
-pub(crate) type SelectedLinks = [Option<Arc<crate::server::record::ParsedLink>>; 16];
 
 impl MultiOut {
     /// Number of link slots — the `count` passed to the SELM selector.
     fn len(&self) -> usize {
         match self {
             MultiOut::Fanout => LNK_LINK_FIELDS.len(),
-            MultiOut::Dfanout(v) => v.len(),
-            MultiOut::Seq => LNK_LINK_FIELDS.len(),
+            MultiOut::Dfanout => DFANOUT_LINK_FIELDS.len(),
+            MultiOut::Seq(_) => LNK_LINK_FIELDS.len(),
         }
     }
 }
 
-/// DLYn and DOn of a `seq`'s group `i`, as they stand.
-fn seq_group_dly_dov(instance: &RecordInstance, i: usize) -> (f64, f64) {
-    const DLY_FIELDS: [&str; 16] = [
-        "DLY0", "DLY1", "DLY2", "DLY3", "DLY4", "DLY5", "DLY6", "DLY7", "DLY8", "DLY9", "DLYA",
-        "DLYB", "DLYC", "DLYD", "DLYE", "DLYF",
-    ];
-    let by_name = |field| {
-        let value = instance.record.get_field(field);
-        value.and_then(|v| v.to_f64()).unwrap_or(0.0)
-    };
-    instance
-        .record
-        .seq_group_cells(i)
-        .unwrap_or_else(|| (by_name(DLY_FIELDS[i]), by_name(SEQ_DO_FIELDS[i])))
+/// A cycle's place in its record's
+/// [`multi_output_links`](crate::server::record::Record::multi_output_links).
+/// Each pair is read when its turn comes and not before: the chain of an
+/// earlier put may change the later links and values.
+struct OutPairWalk {
+    pair: usize,
+    slot: usize,
 }
 
-/// How long `processNextLink` waits before group `i` (`seqRecord.c:210-215`).
-fn seq_group_delay(instance: &RecordInstance, i: usize) -> std::time::Duration {
-    match seq_group_dly_dov(instance, i).0 {
-        dly if dly > 0.0 => crate::runtime::time::duration_from_secs(dly),
-        _ => std::time::Duration::ZERO,
+impl OutPairWalk {
+    /// The next pair whose link is set: its link field, link and value.
+    fn next(
+        &mut self,
+        instance: &RecordInstance,
+    ) -> Option<(
+        &'static str,
+        Arc<crate::server::record::ParsedLink>,
+        EpicsValue,
+    )> {
+        let pairs = instance.record.multi_output_links();
+        while let Some(&(link_field, val_field)) = pairs.get(self.pair) {
+            self.pair += 1;
+            let Some(link) = instance.stored_link_in_row(&mut self.slot, link_field) else {
+                continue;
+            };
+            if matches!(**link, crate::server::record::ParsedLink::None) {
+                continue;
+            }
+            if let Some(val) = instance.record.get_field(val_field) {
+                return Some((link_field, Arc::clone(link), val));
+            }
+        }
+        None
     }
 }
 
-/// The parse of each output-row link that `indices` selects
-/// ([`RecordInstance::out_row_link`]).
-fn selected_links(instance: &RecordInstance, sel: SelmResult) -> SelectedLinks {
-    let mut links: SelectedLinks = Default::default();
-    for i in sel.indices() {
-        links[i] = Some(instance.out_row_link(i).clone());
-    }
-    links
+/// The names of `seq`'s per-group delays, C `linkGrp.dly`.
+const SEQ_DLY_FIELDS: [&str; 16] = [
+    "DLY0", "DLY1", "DLY2", "DLY3", "DLY4", "DLY5", "DLY6", "DLY7", "DLY8", "DLY9", "DLYA", "DLYB",
+    "DLYC", "DLYD", "DLYE", "DLYF",
+];
+
+/// `(DLYn, DOn)` of seq group `i` as the record holds them now.
+fn seq_group_cells(instance: &RecordInstance, i: usize) -> (f64, f64) {
+    instance.record.seq_group_cells(i).unwrap_or_else(|| {
+        let by_name = |field| {
+            instance
+                .record
+                .get_field(field)
+                .and_then(|v| v.to_f64())
+                .unwrap_or(0.0)
+        };
+        (by_name(SEQ_DLY_FIELDS[i]), by_name(SEQ_DO_FIELDS[i]))
+    })
 }
 
 /// `rec`'s forward links, by field.
 fn forward_links(
-    rec: &crate::server::record::RecordCell,
-) -> Vec<(&'static str, Arc<crate::server::record::ParsedLink>)> {
-    let inst = rec.read();
+    inst: &crate::server::record::RecordInstance,
+) -> impl Iterator<Item = (&'static str, &Arc<crate::server::record::ParsedLink>)> {
     crate::server::record::declared_fields(inst.record.record_type())
         .filter(|desc| {
             crate::types::link_class_of(desc) == Some(crate::types::DbfLinkClass::FwdLink)
         })
-        .filter_map(|desc| Some((desc.name, inst.stored_link_shared(desc.name)?.clone())))
-        .collect()
+        .filter_map(|desc| Some((desc.name, inst.stored_link_shared(desc.name)?)))
 }
 
 /// `dbInitLink`'s warning for a CA forward link that will never forward
@@ -1378,6 +1405,8 @@ impl PvDatabase {
             let no_elements = rec.no_elements(field).map_or(1, |n| n as usize);
             (PutAddr::resolve_in(&rec, field), no_elements, false)
         };
+        let final_field_type = final_field_type(&rec);
+        let chain = chain.map(|chain| Arc::new(chain.as_ref().clone().open(no_elements)));
         let final_no_elements = chain
             .as_ref()
             .map_or(no_elements, |chain| chain.final_element_count(no_elements));
@@ -1406,7 +1435,7 @@ impl PvDatabase {
             f64_slot: (db.target_is_val() && chain.is_none())
                 .then(|| super::field_io::double_slot(put.field()))
                 .flatten(),
-            final_field_type: final_field_type(&rec),
+            final_field_type,
             rec,
             name,
             put,
@@ -1530,7 +1559,7 @@ impl PvDatabase {
             value = char_image_after_hold(instance, &target.field);
             render = None;
         } else {
-            value = self.read_field_at(&instance, &target.field, at.put.field());
+            value = self.read_field_through_link(&instance, &target.field, at.put.field());
             alarm = db_link_alarm(db, at, &instance);
             // A `$` source is a `DBF_CHAR` array, which renders with nothing
             // of the record's; a string renders as itself.
@@ -1583,13 +1612,38 @@ impl PvDatabase {
         let value = if addr.char_view() {
             char_image_after_hold(instance, &target.field)
         } else {
-            self.read_field_at(&instance, &target.field, addr)
+            self.read_field_through_link(&instance, &target.field, addr)
         };
         let value = match filter {
             Some((chain, head)) => value.map(|v| filter_read(chain, head, v)),
             None => value,
         };
         (value, alarm)
+    }
+
+    /// [`Self::read_field_at`] as `dbDbGetValue` reads it: a long string is
+    /// one `DBF_STRING` there (`cvt_dbaddr`), so a number is parsed from its
+    /// text and never taken from its first character. The one way a DB link
+    /// reads a field that is not a `$` view.
+    #[inline(always)]
+    pub(super) fn read_field_through_link(
+        &self,
+        instance: &crate::server::record::RecordInstance,
+        field: &str,
+        addr: crate::server::record::record_instance::FieldAddr,
+    ) -> Option<EpicsValue> {
+        match self.read_field_at(instance, field, addr) {
+            // printf's `cvt_dbaddr` keeps `SPC_DBADDR`: `dbGet` counts its
+            // LEN, and one element of an empty one is `S_db_onlyOne`.
+            Some(EpicsValue::CharArray(b))
+                if addr.is_long_string() && !(b.is_empty() && addr.is_dbaddr()) =>
+            {
+                Some(super::char_view::long_string_field_text(
+                    EpicsValue::CharArray(b),
+                ))
+            }
+            value => value,
+        }
     }
 
     /// `get_pv`'s own first question, and NOT redundant with the records
@@ -1891,6 +1945,11 @@ impl PvDatabase {
             None => {}
         }
         let link = link.parsed();
+        if let (LinkReadAs::Array { dbr, n_request }, EpicsValue::String(text)) = (read_as, &value)
+            && let Some(elems) = self.long_string_elements(held, link, n_request, text)
+        {
+            return self.array_read_of(link, dbr, n_request, elems, render, dest);
+        }
         let read = match read_as {
             LinkReadAs::Native => Some(value),
             // C `dbGetLink(..., DBR_DOUBLE, ...)`: an array source contributes
@@ -1917,6 +1976,11 @@ impl PvDatabase {
                 let value = if self.reads_through_db_ca(link) {
                     ca_array_read(DbFieldType::Char, max_elements, value, ReadDest::None)
                         .ok_or(None)?
+                } else if let EpicsValue::String(text) = &value
+                    && self.long_string_addr(link).is_some()
+                {
+                    // Its characters, where C parses a number.
+                    EpicsValue::CharArray(text.as_bytes().to_vec().into())
                 } else {
                     value
                 };
@@ -1941,6 +2005,43 @@ impl PvDatabase {
             },
         };
         read.ok_or(None)
+    }
+
+    fn long_string_addr(
+        &self,
+        link: &crate::server::record::ParsedLink,
+    ) -> Option<crate::server::record::record_instance::ResolvedTarget> {
+        let crate::server::record::ParsedLink::Db(db) = link else {
+            return None;
+        };
+        self.db_link_addr(db)
+            .filter(|at| at.put.field().is_long_string())
+    }
+
+    /// The elements of a long string's `text` where `dbGet` runs its array
+    /// convert on them (`dbAccess.c:982-1021`): it counts `LEN`
+    /// (`get_array_info`), and `cvt_dbaddr` allows one. `None` where one
+    /// element converts as a scalar.
+    fn long_string_elements(
+        &self,
+        held: Option<&crate::server::database::SetGuard>,
+        link: &crate::server::record::ParsedLink,
+        n_request: usize,
+        text: &PvString,
+    ) -> Option<EpicsValue> {
+        let at = self.long_string_addr(link)?;
+        if n_request == 1 && !at.put.field().is_dbaddr() {
+            return None;
+        }
+        let source = match held {
+            Some(set) => at.rec.read_in(set),
+            None => at.rec.read(),
+        };
+        match super::char_view::long_string_len(&*source) {
+            0 => Some(EpicsValue::StringArray(Vec::new().into())),
+            1 => None,
+            _ => Some(EpicsValue::StringArray(vec![text.clone()].into())),
+        }
     }
 
     /// [`LinkReadAs::Array`](crate::server::record::LinkReadAs::Array) of an array source: its first `n_request`
@@ -2794,6 +2895,7 @@ impl PvDatabase {
                 }
                 retired.push(link);
             }
+            self.bind_forwards(&inst);
         }
         drop((retired, removed, opens));
         converted
@@ -2802,9 +2904,8 @@ impl PvDatabase {
     /// `dbInitLink`'s answer for the link `name.field` holds
     /// (`dbLink.c:92-143`), `None` when it stays as held: the empty link for
     /// a type no lset serves (`dbJLink.c:262-266`), the CA view of its own
-    /// latch for a DB link whose `dbDbInitLink` fails, a CA forward link that
-    /// will never forward warned (`dbLink.c:135-140`), and, through
-    /// [`Self::add_link`], a local forward bound to its target.
+    /// latch for a DB link whose `dbDbInitLink` fails, and a CA forward link
+    /// that will never forward warned (`dbLink.c:135-140`).
     fn init_link(
         &self,
         name: &[u8],
@@ -2823,7 +2924,7 @@ impl PvDatabase {
                 refusal.report();
             }
         }
-        let next = self.add_link(link, ftype);
+        let next = self.relink(link);
         if let (Some(ParsedLink::None), Some(scheme)) = (&next, self.unserved_link_type(link)) {
             crate::runtime::log::errlog_vprintf(format_args!(
                 "dbJLinkInit: Link type '{scheme}' not found\n"
@@ -2842,16 +2943,14 @@ impl PvDatabase {
     /// the put's hold, after its `special()` pass 1 and before its posts.
     /// C `dbAddLink`'s change of the link `field` stores now, in place, for a
     /// static set after iocInit, whose store is the load's: what
-    /// [`Self::add_link`] makes of it. The link it replaced comes back, for
+    /// [`Self::relink`] makes of it. The link it replaced comes back, for
     /// the caller to drop after the hold.
     pub(crate) fn add_stored_link(
         &self,
         instance: &mut crate::server::record::RecordInstance,
         field: &str,
     ) -> Option<crate::server::record::RemovedLink> {
-        let class = crate::types::dbf_link_class(instance.record.record_type(), field)?;
-        let ftype = crate::server::record::LinkFieldType::for_class(class);
-        let next = self.add_link(instance.stored_link(field)?, ftype)?;
+        let next = self.relink(instance.stored_link(field)?)?;
         Some(self.change_stored_link(instance, field, Arc::new(next)))
     }
 
@@ -2887,8 +2986,9 @@ impl PvDatabase {
         instance.init_stored_link(field, next)
     }
 
-    /// A record whose links [`Self::open_record_links`] has not claimed opens
-    /// nothing here: that pass opens what the put stored. What an open its
+    /// A forward link is bound here ([`Self::bind_forward`]). A record whose
+    /// links [`Self::open_record_links`] has not claimed opens nothing: that
+    /// pass opens what the put stored. What an open its
     /// lset left with none takes off the record comes back, for the caller
     /// to drop once the hold is down.
     pub(crate) fn open_put_link(
@@ -2896,17 +2996,19 @@ impl PvDatabase {
         instance: &mut crate::server::record::RecordInstance,
         field: &str,
     ) -> crate::server::record::RemovedLink {
-        if !instance.links_opened() {
-            return Default::default();
-        }
-        let holder = super::LinkHolder::new(
-            instance.record.record_type(),
-            instance.name.as_bytes(),
-            field,
-        );
         let Some(link) = instance.stored_link_shared(field) else {
             return Default::default();
         };
+        let record_type = instance.record.record_type();
+        if crate::types::dbf_link_class(record_type, field)
+            == Some(crate::types::DbfLinkClass::FwdLink)
+        {
+            self.bind_forward(link);
+        }
+        if !instance.links_opened() {
+            return Default::default();
+        }
+        let holder = super::LinkHolder::new(record_type, instance.name.as_bytes(), field);
         self.open_db_link(link);
         match self.open_link(holder, link) {
             Some(open) => self.bind_opened(instance, field, open),
@@ -3116,34 +3218,42 @@ impl PvDatabase {
             let Some(mut inst) = rec.try_write() else {
                 continue;
             };
-            let mut locked = false;
-            let fields = Self::link_field_texts(&inst);
-            // Dropped after the hold, with what the removals take off.
-            let mut removed = Vec::with_capacity(fields.len());
-            for (field, _, _) in &fields {
-                let closes = inst
-                    .stored_link_shared(field)
-                    .is_some_and(|link| match &**link {
-                        ParsedLink::Db(_) => isolated || self.db_link_is_ca(link),
-                        link => matches!(
-                            link.link_type_after_init(),
-                            DbLinkType::CaLink | DbLinkType::JsonLink
-                        ),
-                    });
-                if !closes {
-                    continue;
-                }
-                locked = true;
-                removed.push(self.remove_link(&mut inst, field));
-            }
-            locked |= inst.close_device();
-            if locked {
+            // Dropped after the hold.
+            let removed = self.remove_links(&mut inst, |link| match link {
+                ParsedLink::Db(_) => isolated || self.db_link_is_ca(link),
+                link => matches!(
+                    link.link_type_after_init(),
+                    DbLinkType::CaLink | DbLinkType::JsonLink
+                ),
+            });
+            if inst.close_device() || !removed.is_empty() {
                 inst.enter_pact();
             }
-            inst.close_link_opens();
             drop(inst);
-            drop((removed, fields));
+            drop(removed);
         }
+    }
+
+    /// [`Self::remove_link`] of each link of `instance` that `closes` picks,
+    /// after which none of its links opens again. What the removals took off
+    /// comes back by field, for the caller to drop once the hold is down.
+    pub(super) fn remove_links(
+        &self,
+        instance: &mut crate::server::record::RecordInstance,
+        closes: impl Fn(&crate::server::record::ParsedLink) -> bool,
+    ) -> Vec<(String, crate::server::record::RemovedLink)> {
+        let mut removed = Vec::new();
+        for (field, _, _) in Self::link_field_texts(instance) {
+            if instance
+                .stored_link_shared(&field)
+                .is_some_and(|link| closes(link))
+            {
+                let link = self.remove_link(instance, &field);
+                removed.push((field, link));
+            }
+        }
+        instance.close_link_opens();
+        removed
     }
 
     /// A record's own post of `field` under its hold. C's `dbPut` refuses a
@@ -3158,9 +3268,9 @@ impl PvDatabase {
         at: usize,
         field: &str,
         value: EpicsValue,
-        links: &mut crate::server::record::PreparedLinks<'_>,
+        posted: &mut PostedLinks<'_>,
     ) -> crate::error::CaResult<()> {
-        let link = links.take(at);
+        let link = posted.links.take(at);
         let mut change = match &link {
             Some(link) => Some(self.begin_link_change(instance, link.field(), &value)?),
             None => None,
@@ -3170,9 +3280,31 @@ impl PvDatabase {
             if matches!(stored, Ok(Some(_))) {
                 change.add(self, instance);
             }
-            links.change(change);
+            posted.links.change(change);
         }
         stored.map(drop)
+    }
+
+    /// The links `puts`, a post of `rec`'s own, will store. A post with none
+    /// takes no set.
+    pub(crate) fn posted_links<'a, 'p>(
+        &'a self,
+        rec: &'a RecordCell,
+        puts: impl IntoIterator<Item = (&'p str, &'p EpicsValue)>,
+    ) -> PostedLinks<'a> {
+        let links = crate::server::record::PreparedLinks::for_puts(self, rec, puts);
+        let mut posted = PostedLinks {
+            _relink: None,
+            _gate: None,
+            links,
+        };
+        if posted.links.iter().next().is_some() {
+            let links = posted.links.iter().map(|link| link.parsed());
+            posted._gate = Some(self.lock_with_link_targets(rec.name(), links));
+            let fields = posted.links.iter().map(|link| link.field()).collect();
+            posted._relink = self.link_fields_post(rec.name(), fields);
+        }
+        posted
     }
 
     /// C `dbLinkOpen` (`dbLink.c:192-198`) of an init's or a put's `link`.
@@ -3909,7 +4041,7 @@ impl PvDatabase {
         };
         let (putf, notify) = src.map_or((false, None), |src| {
             let reader = src.read();
-            (reader.common.putf, reader.notify.clone())
+            (reader.common.putf, reader.notify_set().cloned())
         });
         let src = TargetSrc {
             rec: src,
@@ -4039,6 +4171,25 @@ impl PvDatabase {
         held: Option<&super::SetGuard>,
         visited: &mut ProcStack,
     ) -> DbResult {
+        // C's `claim_src`: a source with no frame on the chain, as in
+        // `notifyCallback`'s `recGblFwdLink`, is active to its targets too.
+        let claimed = src.rec.filter(|src| visited.claim(src));
+        let status = self.process_admitted_target(src, target_rec, gate, held, visited);
+        if let Some(src) = claimed {
+            visited.release(src);
+        }
+        status
+    }
+
+    #[inline(always)]
+    fn process_admitted_target(
+        &self,
+        src: TargetSrc<'_>,
+        target_rec: &Arc<crate::server::record::RecordCell>,
+        gate: ProcessTargetGate,
+        held: Option<&super::SetGuard>,
+        visited: &mut ProcStack,
+    ) -> DbResult {
         if !self.admit_target(src, target_rec, gate, held, visited) {
             return Ok(());
         }
@@ -4070,8 +4221,7 @@ impl PvDatabase {
             notify: src_notify,
         } = src;
         let mut tg = target_rec.write_under(held);
-        // A forward bound before the target was removed still reaches its
-        // cell (the record table keeps it); a removed record runs nothing.
+        // A removed record's cell outlives it; it runs nothing.
         if tg.is_destroyed() {
             return false;
         }
@@ -4467,7 +4617,7 @@ impl PvDatabase {
             && super::field_io::db_process_claim(
                 &rec,
                 frame.set(),
-                Some(super::field_io::PutSplit::DbPutField),
+                super::field_io::ProcessDriver::Put(super::field_io::PutSplit::DbPutField),
             )
         {
             return self
@@ -4977,18 +5127,24 @@ impl PvDatabase {
     /// gate — so the target is resolved first and the record re-read to
     /// make the pick, exactly as C's device support reads its own fields
     /// after `dbNameToAddr` / `dbCaGet*`.
+    ///
+    /// The second answer is
+    /// [`Record::multi_output_waits`](crate::server::record::Record::multi_output_waits).
     pub(crate) fn multi_out_buffer_choice(
         &self,
         rec: InFrame<'_>,
         link_field: &str,
         link: &crate::server::record::ParsedLink,
         staged: EpicsValue,
-    ) -> EpicsValue {
+    ) -> (EpicsValue, bool) {
         let target = self.resolve_out_target(link);
         let guard = rec.read();
-        guard
-            .record
-            .multi_output_buffer(link_field, staged, &target)
+        (
+            guard
+                .record
+                .multi_output_buffer(link_field, staged, &target),
+            guard.record.multi_output_waits(link_field, &target),
+        )
     }
 
     /// The record's generic multi-output OUT writes — scalcout / acalcout
@@ -5006,6 +5162,9 @@ impl PvDatabase {
     /// double-dispatched; the `multi_output_dispatch_owned` gate makes that
     /// structurally impossible rather than fixed at the record.
     ///
+    /// `true` when a pair's put waits for its callback: PACT is held for it
+    /// and the cycle ends here, with no tail.
+    ///
     /// Inline so the no-op answer of every type without pairs costs no call.
     #[inline(always)]
     pub(crate) fn dispatch_multi_output_values(
@@ -5015,7 +5174,7 @@ impl PvDatabase {
         skip_out: bool,
         plan: &crate::server::record::record_instance::ProcessPlan,
         visited: &mut ProcStack,
-    ) {
+    ) -> bool {
         // IVOA=Don't_drive veto (execOutput `nsev >= INVALID` → Don't_drive
         // `break`, sCalcoutRecord.c:794). `skip_out` is the decision the
         // cycle's single IVOA owner already made, on the severity
@@ -5034,9 +5193,19 @@ impl PvDatabase {
                 "a type whose multi_output_links can be non-empty must answer \
                  declares_multi_output_links(); otherwise its outputs vanish in release"
             );
-            return;
+            return false;
         }
-        self.write_multi_output_pairs(rec, src, visited);
+        let walk = {
+            let instance = rec.read();
+            if !instance.holds_a_pair_output() {
+                return false;
+            }
+            OutPairWalk {
+                pair: 0,
+                slot: instance.first_output_slot(),
+            }
+        };
+        self.write_multi_output_pairs(rec, src, walk, plan.picks_multi_output_buffer, visited)
     }
 
     /// [`Self::dispatch_multi_output_values`] past its gate, out of line so a
@@ -5045,31 +5214,21 @@ impl PvDatabase {
         &self,
         rec: InFrame<'_>,
         src: OutLinkSrc<'_>,
+        mut walk: OutPairWalk,
+        picks_buffer: bool,
         visited: &mut ProcStack,
-    ) {
-        let pairs = {
-            let instance = rec.read();
-            debug_assert!(
-                !multi_output_dispatch_owned(instance.record.record_type()),
-                "a fanout/dfanout/seq array is dispatch_multi_output's, not the generic block's"
-            );
-            let links = instance.record.multi_output_links();
-            let mut pairs = Vec::new();
-            for &(link_field, val_field) in links {
-                let link = match instance.stored_link_shared(link_field) {
-                    None => continue,
-                    Some(link) if matches!(**link, crate::server::record::ParsedLink::None) => {
-                        continue;
-                    }
-                    Some(link) => link,
-                };
-                if let Some(val) = instance.record.get_field(val_field) {
-                    pairs.push((link_field, Arc::clone(link), val));
-                }
-            }
-            pairs
-        };
-        for (link_field, parsed, val) in pairs {
+    ) -> bool {
+        debug_assert!(
+            !multi_output_dispatch_owned(rec.read().record.record_type()),
+            "a fanout/dfanout/seq array is dispatch_multi_output's, not the generic block's"
+        );
+        loop {
+            // Its own statement: the borrow ends before the put, whose chain
+            // may come back to this record.
+            let pair = walk.next(&rec.read());
+            let Some((link_field, parsed, val)) = pair else {
+                return false;
+            };
             // `multi_output_links` carries record OUT links (scalcout /
             // acalcout `OUT` — `DBF_OUTLINK`) driven via `dbPutLink` →
             // `dbDbPutValue` (`dbDbLink.c:388`): a bare DB link is NPP, the
@@ -5082,8 +5241,27 @@ impl PvDatabase {
             // type / element count decides which of the record's buffers C
             // would actually put (`devsCalcoutSoft.c:66-144`,
             // `devaCalcoutSoft.c:75-87`).
-            let val = self.multi_out_buffer_choice(rec, link_field, &parsed, val);
-            // scalcout, acalcout, aSub and epid return 0 past these puts.
+            let (val, waits) = if picks_buffer {
+                self.multi_out_buffer_choice(rec, link_field, &parsed, val)
+            } else {
+                (val, false)
+            };
+            if waits {
+                let mut instance = rec.write();
+                let val = super::PutSrc::Owned(val);
+                match self.put_link_async(rec, &mut instance, link_field, &parsed, val) {
+                    AsyncPutStatus::Taken => {
+                        instance.enter_pact_for_output();
+                        return true;
+                    }
+                    // `write_acalcout` returns the refusal, alarmed.
+                    AsyncPutStatus::Refused | AsyncPutStatus::Done | AsyncPutStatus::NoLset => {
+                        continue;
+                    }
+                }
+            }
+            // scalcout, acalcout, aSub, epid and transform return 0 past
+            // these puts.
             let _ = self.write_out_link_value(
                 rec,
                 parsed,
@@ -5242,27 +5420,44 @@ impl PvDatabase {
         instance: &mut crate::server::record::RecordInstance,
     ) -> AsyncPutStatus {
         let link = Arc::clone(instance.parsed_out.shared());
-        let Some(external) = self.external_view(&link) else {
+        let Some(src) = super::field_io::PutSrc::of_output_held(instance, true) else {
+            return AsyncPutStatus::Done;
+        };
+        self.put_link_async(rec, instance, "OUT", &link, src)
+    }
+
+    /// The put of `link_field` whose callback completes the record: C
+    /// `dbPutLinkAsync`, and `dbCaPutLinkCallback` with
+    /// `dbCaCallbackProcess`. On [`AsyncPutStatus::Taken`] the caller holds
+    /// PACT ([`RecordInstance::enter_pact_for_output`]) before it lets go of
+    /// the record's frame.
+    fn put_link_async(
+        &self,
+        rec: InFrame<'_>,
+        instance: &mut RecordInstance,
+        link_field: &'static str,
+        link: &crate::server::record::ParsedLink,
+        src: super::field_io::PutSrc<'_>,
+    ) -> AsyncPutStatus {
+        let Some(external) = self.external_view(link) else {
             return AsyncPutStatus::NoLset;
         };
-        if let crate::server::record::ParsedLink::Db(_) = &*link {
+        if let crate::server::record::ParsedLink::Db(_) = link {
             self.stage_external_link_open(external);
         }
-        let value = super::field_io::PutSrc::of_output_held(instance, true)
-            .and_then(|src| self.external_put_value(external, src));
-        let Some(value) = value else {
+        let Some(value) = self.external_put_value(external, src) else {
             return AsyncPutStatus::Done;
         };
         let done = instance.device_done.clone();
         let link_id = super::LinkId {
             rec: rec.unframed().index(),
-            field: "OUT",
+            field: link_field,
         };
         match self.write_external_pv(link_id, external, value, ExternalDone::Record(&done)) {
             Ok(()) => AsyncPutStatus::Taken,
             Err(refusal) => {
                 refusal.report(external.name);
-                crate::server::recgbl::rec_gbl_set_link_alarm(&mut instance.common, "OUT");
+                crate::server::recgbl::rec_gbl_set_link_alarm(&mut instance.common, link_field);
                 AsyncPutStatus::Refused
             }
         }
@@ -5637,7 +5832,7 @@ impl PvDatabase {
         // wait-set invariants (see write_db_link_value_in doc).
         let (src_putf, src_notify) = {
             let guard = rec.read();
-            (guard.common.putf, guard.notify.clone())
+            (guard.common.putf, guard.notify_set().cloned())
         };
         // One snapshot threaded to every OUT-link write below; each arm
         // overrides `field` with the link field it is driving (OUTn / LNKn),
@@ -5650,7 +5845,7 @@ impl PvDatabase {
 
         self.read_sell_into_seln(rec, SellPhase::OutputDispatch, visited);
 
-        let dispatch_info: Option<(SelmResult, MultiOut, Option<EpicsValue>)> = {
+        let dispatch_info: Option<(SelmResult, MultiOut)> = {
             let instance = rec.read();
             match instance.record.record_type() {
                 "fanout" => {
@@ -5662,7 +5857,7 @@ impl PvDatabase {
                     // LNK0..LNKF. LNK0 is the natural first slot.
                     // SELM resolution with OFFS/SHFT bias (fanoutRecord.c).
                     let sel = select_link_indices_ex(SelmKind::FanoutSeq, selm, seln, offs, shft);
-                    Some((sel, MultiOut::Fanout, None))
+                    Some((sel, MultiOut::Fanout))
                 }
                 "dfanout" => {
                     use crate::server::records::dfanout::DfanoutRecord;
@@ -5677,48 +5872,37 @@ impl PvDatabase {
                             Self::field_u16(&instance, "SELN"),
                         ),
                     };
-                    // C `push_values` pushes `prec->val` — nothing else
-                    // (`dfanoutRecord.c:311/323/332`: `dbPutLink(plink,
-                    // DBR_DOUBLE, &prec->val, 1)`). IVOA is not re-decided
-                    // here: the cycle's IVOA owner already ran
-                    //
-                    //     case menuIvoaSet_output_to_IVOV:
-                    //         prec->val = prec->ivov;      /* :137 */
-                    //         push_values(prec);
-                    //
-                    // through `Record::apply_invalid_output_value`, so VAL
-                    // already IS IVOV when that arm was taken — and VAL, not a
-                    // second read of IVOV, is what the record posts to its own
-                    // monitors. `skip_out` is the Don't_drive veto (`:139`,
-                    // `break` — no push) from that same decision.
-                    //
-                    // Reading `nsev` here instead would re-derive the decision
-                    // AFTER the record's other outputs ran, off an alarm they
-                    // may have raised themselves.
-                    let val = if skip_out {
-                        None
-                    } else {
-                        instance.record.val()
-                    };
                     // dfanout Specified is 1-based; Mask has no SHFT
                     // (dfanoutRecord.c:308-339).
                     let sel = select_link_indices_ex(SelmKind::Dfanout, selm, seln, 0, 0);
-                    let links = selected_links(&instance, sel);
-                    Some((sel, MultiOut::Dfanout(links), val))
+                    Some((sel, MultiOut::Dfanout))
                 }
                 "seq" => {
                     let selm = Self::field_i16(&instance, "SELM");
                     let seln = Self::field_u16(&instance, "SELN");
                     let offs = Self::field_i16(&instance, "OFFS");
                     let shft = Self::field_i16(&instance, "SHFT");
+                    // C parity (seqRecord.c:86): 16 link groups 0..F,
+                    // each DOLn / DOn (value storage) / DLYn / LNKn.
                     let sel = select_link_indices_ex(SelmKind::FanoutSeq, selm, seln, offs, shft);
-                    Some((sel, MultiOut::Seq, None))
+                    // C `seqRecord.c:182-189`: a group is processed iff its
+                    // LNKn OR DOLn is a real (non-constant) link. A DOL-only
+                    // group still reads back DOn and posts it, even though
+                    // nothing is driven.
+                    let groups: Vec<usize> = sel
+                        .indices()
+                        .filter(|&i| {
+                            Self::seq_link_is_real(instance.out_row_link(i))
+                                || Self::seq_link_is_real(instance.dol_row_link(i))
+                        })
+                        .collect();
+                    Some((sel, MultiOut::Seq(groups)))
                 }
                 _ => None,
             }
         };
 
-        let (sel, payload, val) = match dispatch_info {
+        let (sel, payload) = match dispatch_info {
             Some(info) => info,
             None => return MultiOutDispatch::default(),
         };
@@ -5795,16 +5979,23 @@ impl PvDatabase {
                     }
                 }
             }
-            MultiOut::Dfanout(mut links) => {
-                if let Some(val) = val {
+            MultiOut::Dfanout => {
+                // `skip_out` is IVOA's Don't_drive (`dfanoutRecord.c:139`); its
+                // IVOV arm has already stored IVOV in VAL (`:137`), so VAL is
+                // the value on every other cycle.
+                if !skip_out {
                     for idx in indices {
-                        // Taken, so the handle ends inside the put.
-                        let Some(parsed) = links[idx].take() else {
-                            continue;
+                        let (parsed, val) = {
+                            let instance = rec.read();
+                            let link = instance.out_row_link(idx);
+                            if matches!(**link, crate::server::record::ParsedLink::None) {
+                                continue;
+                            }
+                            let Some(val) = instance.record.val() else {
+                                continue;
+                            };
+                            (Arc::clone(link), val)
                         };
-                        if matches!(*parsed, crate::server::record::ParsedLink::None) {
-                            continue;
-                        }
                         // C `dfanoutRecord.c:323` drives each OUTn via
                         // `dbPutLink` → `dbDbPutValue`: an `DBF_OUTLINK`
                         // target is processed only when the link carries
@@ -5843,30 +6034,14 @@ impl PvDatabase {
                         {
                             link_failed = true;
                         }
+                        // VAL is a DBF_DOUBLE: nothing to free.
+                        val.release();
                     }
-                    // VAL is a DBF_DOUBLE: nothing to free.
-                    val.release();
                 }
             }
-            MultiOut::Seq => {
-                // C `dbLinkIsConstant` is true for empty and numeric-literal
-                // links; a real link is a DB/CA/PVA PV reference.
-                // C `seqRecord.c:182-189`: a group is processed iff its LNKn
-                // OR DOLn is a real (non-constant) link. When both are
-                // constant/empty the group is skipped entirely — so a DOL-only
-                // group (real DOLn, empty LNKn) still reads back DOn and posts
-                // it, even though nothing is driven. C builds this list into
-                // `pcb->grps[]` inside `process()` (`seqRecord.c:182-193`); the
-                // callback chain then walks it by `pcb->index`.
-                let active: Vec<usize> = {
-                    let instance = rec.read();
-                    indices
-                        .filter(|&i| {
-                            Self::seq_link_is_real(instance.out_row_link(i))
-                                || Self::seq_link_is_real(instance.dol_row_link(i))
-                        })
-                        .collect()
-                };
+            MultiOut::Seq(groups) => {
+                // The group LIST is `process()`'s (`seqRecord.c:182-193`); what
+                // a group holds is read when it runs.
                 // C `seqRecord.c:189-196`: an empty group list is the ONLY
                 // synchronous exit — `if (!i) return asyncFinish(prec)`. With
                 // one or more groups, `process` sets `prec->pact = TRUE`
@@ -5893,21 +6068,29 @@ impl PvDatabase {
                 // `process()` — "Set callback from PRIO",
                 // `callbackSetPriority(prec->prio, &pcb->callback)` — so the
                 // band is taken here, under the same write lock that sets PACT.
-                if let Some(&group) = active.first() {
+                if let Some(&first) = groups.first() {
                     let rec_name = RecordName::from(name);
-                    let (prio, first) = {
+                    let (prio, dly) = {
                         let instance = rec.write();
                         instance.enter_pact();
                         (
                             instance.common.callback_priority(),
-                            seq_group_delay(&instance, group),
+                            seq_group_cells(&instance, first).0,
                         )
                     };
                     let db = self.clone();
                     let rec = Arc::clone(rec.unframed());
+                    let group_delay = |dly: f64| {
+                        if dly > 0.0 {
+                            crate::runtime::time::duration_from_secs(dly)
+                        } else {
+                            std::time::Duration::ZERO
+                        }
+                    };
+                    let first = group_delay(dly);
                     let walk = move || async move {
                         let mut delay = first;
-                        for (index, &group) in active.iter().enumerate() {
+                        for (index, &idx) in groups.iter().enumerate() {
                             // The spawn is the first group's request; a later
                             // one's is `processNextLink`'s choice again.
                             if index > 0 {
@@ -5926,15 +6109,16 @@ impl PvDatabase {
                             // seq is claimed as `processTarget`'s source.
                             let mut visited = crate::server::database::ProcStack::new();
                             visited.claim(&rec);
+                            let next = groups.get(index + 1);
                             delay = db.with_frame(&rec, |frame| {
-                                db.seq_group_step(frame, group, &mut visited);
-                                match active.get(index + 1) {
-                                    Some(&next) => seq_group_delay(&frame.read(), next),
-                                    None => {
-                                        let _ = db.complete_async_in(rec_name.clone(), frame);
-                                        std::time::Duration::ZERO
-                                    }
+                                db.seq_group_step(frame, idx, &mut visited);
+                                if let Some(&next) = next {
+                                    // `processNextLink` reads the DLYn under
+                                    // the lock of the group before it.
+                                    return group_delay(seq_group_cells(&frame.read(), next).0);
                                 }
+                                let _ = db.complete_async_in(rec_name.clone(), frame);
+                                std::time::Duration::ZERO
                             });
                         }
                     };
@@ -5943,7 +6127,7 @@ impl PvDatabase {
                     self.spawn_callback_after(prio, first, walk());
                     return MultiOutDispatch::went_async();
                 }
-                // `active` is empty: C's `if (!i) return asyncFinish(prec)`
+                // `groups` is empty: C's `if (!i) return asyncFinish(prec)`
                 // (`seqRecord.c:189-190`). Nothing to walk, and the caller's
                 // own epilogue is `asyncFinish` — so fall through with PACT
                 // never set, exactly as C returns without arming a callback.
@@ -5998,26 +6182,31 @@ impl PvDatabase {
     /// — so a group whose LNKn put failed propagates that LINK_ALARM into the
     /// NEXT group's target.
     fn seq_group_step(&self, rec: InFrame<'_>, idx: usize, visited: &mut ProcStack) {
-        let (dol, dov) = {
+        let (old_dov, dol) = {
             let instance = rec.read();
             (
+                seq_group_cells(&instance, idx).1,
                 Arc::clone(instance.dol_row_link(idx)),
-                seq_group_dly_dov(&instance, idx).1,
             )
         };
         // C `seqRecord.c:259` `dbGetLink(&dol, DBR_DOUBLE, &dov)`: read DOLn
-        // into the DOn value field. A constant/empty DOL — or a failed read —
-        // leaves DOn at its previous value. Through the read owner, so a dead
-        // DOLn raises `setLinkAlarm` (LINK/INVALID, AMSG `field DOL0`) on the
-        // seq itself the way every other `dbGetLink` in the port does.
-        let new_dov = if Self::seq_link_is_real(&dol) {
-            self.db_get_link_in(rec, DOL_LINK_FIELDS[idx], &dol, visited)
+        // into the DOn value field, which is what LNKn's chain then sees. A
+        // constant/empty DOL — or a failed read — leaves DOn as it is.
+        // Through the read owner, so a dead DOLn raises `setLinkAlarm`
+        // (LINK/INVALID, AMSG `field DOL0`) on the seq itself the way every
+        // other `dbGetLink` in the port does.
+        if Self::seq_link_is_real(&dol)
+            && let Some(dov) = self
+                .db_get_link_in(rec, DOL_LINK_FIELDS[idx], &dol, visited)
                 .value()
                 .and_then(|v| v.to_f64())
-                .unwrap_or(dov)
-        } else {
-            dov
-        };
+        {
+            let mut inst = rec.write();
+            // By bits: -0.0 equals 0.0, and is not what LNKn is to send.
+            if seq_group_cells(&inst, idx).1.to_bits() != dov.to_bits() {
+                let _ = inst.put_internal_field(SEQ_DO_FIELDS[idx], EpicsValue::Double(dov));
+            }
+        }
         // C `seqRecord.c:261` `recGblGetTimeStamp(prec)`, between the DOLn
         // read and the LNKn put: `seq` restamps once PER GROUP, so a group
         // that waited out its `DLYn` drives its target with the time of ITS
@@ -6035,12 +6224,13 @@ impl PvDatabase {
         // DB link or an external CA or `{pva:…}` link — C `dbPutLink` routes
         // both through the link set's `putValue` (dbLink.c:432-446). Only a
         // real LNK does anything; a constant LNK is a no-op.
-        let (lnk, src_putf, src_notify) = {
-            let guard = rec.read();
+        let (lnk, dov, src_putf, src_notify) = {
+            let instance = rec.read();
             (
-                Arc::clone(guard.out_row_link(idx)),
-                guard.common.putf,
-                guard.notify.clone(),
+                Arc::clone(instance.out_row_link(idx)),
+                seq_group_cells(&instance, idx).1,
+                instance.common.putf,
+                instance.notify_set().cloned(),
             )
         };
         if Self::seq_link_is_real(&lnk) {
@@ -6050,7 +6240,7 @@ impl PvDatabase {
             let _ = self.write_out_link_value(
                 rec,
                 lnk,
-                super::PutSrc::Owned(EpicsValue::Double(new_dov)),
+                super::PutSrc::Owned(EpicsValue::Double(dov)),
                 OutLinkSrc {
                     putf: src_putf,
                     notify: OutNotify::chain(src_notify.as_ref()),
@@ -6059,22 +6249,14 @@ impl PvDatabase {
                 visited,
             );
         }
-        // C `seqRecord.c:266-268`: store DOn and post a DBE_VALUE|DBE_LOG
-        // monitor only when it changed against `odov`, the value this group
-        // started with. The field already holds that value, so an unchanged
-        // DOn is neither written nor posted.
-        if new_dov != dov {
-            let field = SEQ_DO_FIELDS[idx];
-            let mut inst = rec.write();
-            if inst
-                .put_internal_field(field, EpicsValue::Double(new_dov))
-                .is_ok()
-            {
-                inst.notify_field(
-                    field,
-                    crate::server::recgbl::EventMask::VALUE | crate::server::recgbl::EventMask::LOG,
-                );
-            }
+        // C `seqRecord.c:266-268`: `odov`, the value this group started with,
+        // against the DOn that LNKn's chain left.
+        let mut inst = rec.write();
+        if seq_group_cells(&inst, idx).1 != old_dov {
+            inst.notify_field(
+                SEQ_DO_FIELDS[idx],
+                crate::server::recgbl::EventMask::VALUE | crate::server::recgbl::EventMask::LOG,
+            );
         }
     }
 
@@ -6215,22 +6397,6 @@ impl PvDatabase {
             .map(crate::server::database::filters::ChannelCreateError::Filter)
     }
 
-    /// C `dbAddLink` (`dbLink.c:145-190`) for a link put: [`Self::relink`],
-    /// and a local forward that stays as parsed bound ([`Self::bind_forward`]).
-    /// An external one gets its handle from the put's open
-    /// ([`Self::open_put_link`]).
-    pub(crate) fn add_link(
-        &self,
-        parsed: &crate::server::record::ParsedLink,
-        ftype: crate::server::record::LinkFieldType,
-    ) -> Option<crate::server::record::ParsedLink> {
-        let next = self.relink(parsed);
-        if next.is_none() && ftype == crate::server::record::LinkFieldType::Fwd {
-            self.bind_forward(parsed, ftype);
-        }
-        next
-    }
-
     /// The lset's `scanForward` handle stored in an external forward link, so
     /// a dispatch only runs it. The one writer of a
     /// [`ForwardSlot`](crate::server::record::ForwardSlot), called only for a
@@ -6263,7 +6429,10 @@ impl PvDatabase {
             return;
         }
         for (_, rec) in self.iterate_records() {
-            for (field, link) in forward_links(&rec) {
+            let links: Vec<_> = forward_links(&rec.read())
+                .map(|(field, link)| (field, link.clone()))
+                .collect();
+            for (field, link) in links {
                 self.open_unopened_forward(&rec, field, &link);
             }
         }
@@ -6304,22 +6473,22 @@ impl PvDatabase {
         }
     }
 
-    /// C `dbDbInitLink`'s `precord` for a local forward link: the target's
-    /// record-table index, written into the link so a dispatch reads it and
-    /// resolves no name. Only [`Self::add_link`] calls it.
-    pub(crate) fn bind_forward(
-        &self,
-        parsed: &crate::server::record::ParsedLink,
-        ftype: crate::server::record::LinkFieldType,
-    ) {
-        if ftype != crate::server::record::LinkFieldType::Fwd {
-            return;
+    /// C `dbDbInitLink`'s `precord` for a local forward link: the
+    /// record-table index of the target its name reaches now, or none,
+    /// written into the link so a dispatch reads it and resolves no name.
+    /// Made under the hold of the record that stores the link, and made again
+    /// when a name changes ([`Self::bind_forwards`]), so a dispatch never
+    /// locks a record that left. A record still being added is none.
+    fn bind_forward(&self, link: &crate::server::record::ParsedLink) {
+        if let crate::server::record::ParsedLink::Db(db) = link {
+            db.bind_forward(self.db_link_addr(db).and_then(|at| at.rec.forward_index()));
         }
-        let crate::server::record::ParsedLink::Db(db) = parsed else {
-            return;
-        };
-        if let Some(index) = self.db_link_addr(db).and_then(|at| at.rec.index()) {
-            db.bind_forward(index);
+    }
+
+    /// [`Self::bind_forward`] of every forward link `inst` stores.
+    pub(super) fn bind_forwards(&self, inst: &crate::server::record::RecordInstance) {
+        for (_, link) in forward_links(inst) {
+            self.bind_forward(link);
         }
     }
 
@@ -7883,6 +8052,88 @@ mod db_link_addr_tests {
             .await
             .unwrap();
         assert_eq!(read(&db, &link), Some(EpicsValue::Double(7.0)));
+    }
+
+    /// A forward link follows its name: nothing runs while no record has it,
+    /// and the record re-added under it, or under an alias of it, runs once
+    /// its init has ended.
+    #[epics_macros_rs::epics_test]
+    async fn a_forward_link_reaches_the_record_its_name_has_now() {
+        use crate::server::records::{calc::CalcRecord, fanout::FanoutRecord};
+        let counter = || Box::new(CalcRecord::new("VAL+1"));
+        for (by, field) in [("AI", "FLNK"), ("FAN", "LNK1")] {
+            let db = PvDatabase::new();
+            let source: Box<dyn crate::server::record::Record> = match by {
+                "FAN" => Box::new(FanoutRecord::new()),
+                _ => Box::new(AiRecord::new(0.0)),
+            };
+            db.add_record(by, source).await.unwrap();
+            db.add_record("B", counter()).await.unwrap();
+            db.build_lock_sets();
+            db.initialize_link_locality().await;
+            let link = EpicsValue::String("B".into());
+            db.put_record_field_from_ca(by, field, link).await.unwrap();
+            let ran = async |name: &str| {
+                db.process_record(by).await.unwrap();
+                db.get_pv(name).unwrap()
+            };
+
+            let start = ran("B").await.to_f64().unwrap();
+            let old = db.get_record("B").unwrap();
+            assert!(db.remove_record("B").await);
+            db.process_record(by).await.unwrap();
+            assert_eq!(
+                old.read().resolve_field("VAL"),
+                Some(EpicsValue::Double(start))
+            );
+
+            let during_init = db.clone();
+            db.schedule_record_init(b"B", async move {
+                let link = EpicsValue::String("B".into());
+                let put = during_init.put_record_field_from_ca(by, field, link);
+                put.await.unwrap();
+                during_init.process_record(by).await.unwrap();
+            });
+            db.add_record("B", counter()).await.unwrap();
+            assert_eq!(ran("B").await, EpicsValue::Double(1.0), "{by}.{field}");
+
+            assert!(db.remove_record("B").await);
+            db.add_record("C", counter()).await.unwrap();
+            db.add_alias("B", "C").await.unwrap();
+            assert_eq!(ran("C").await, EpicsValue::Double(1.0), "{by}.{field}");
+        }
+    }
+
+    /// A link put parsed before its target was replaced forwards to the
+    /// replacement: the target is bound under the put's hold.
+    #[epics_macros_rs::epics_test]
+    async fn a_forward_link_put_prepared_before_a_re_add_binds_the_new_record() {
+        let db = PvDatabase::new();
+        let fanout = Box::new(crate::server::records::fanout::FanoutRecord::new());
+        db.add_record("A", fanout).await.unwrap();
+        db.add_record("B", Box::new(AiRecord::new(0.0)))
+            .await
+            .unwrap();
+        db.build_lock_sets();
+        db.initialize_link_locality().await;
+        let a = db.get_record("A").unwrap();
+        let link = EpicsValue::String("B".into());
+        let mut posted = super::PostedLinks {
+            _relink: None,
+            _gate: None,
+            links: crate::server::record::PreparedLinks::for_puts(&db, &a, [("LNK1", &link)]),
+        };
+        assert!(db.remove_record("B").await);
+        db.add_record("B", Box::new(AiRecord::new(0.0)))
+            .await
+            .unwrap();
+        db.put_internal_field_opening(&mut a.write(), 0, "LNK1", link, &mut posted)
+            .unwrap();
+        let bound = match a.read().stored_link("LNK1") {
+            Some(ParsedLink::Db(link)) => link.forward(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(bound, db.get_record("B").unwrap().index());
     }
 
     /// The read carries the source's alarm only for a link that inherits
@@ -9765,6 +10016,35 @@ mod one_link_per_field {
 
     fn serial(db: &PvDatabase) -> LinkSerial {
         inp(db).external().unwrap().open.serial()
+    }
+
+    /// The cell of a removed record stays for the IOC's life, so nothing
+    /// but the removal tells the lset its links are gone.
+    #[epics_macros_rs::epics_test]
+    async fn a_removed_record_has_its_links_removed() {
+        let lset = Arc::new(Ledger::default());
+        let installed = lset.clone();
+        let (db, _) = IocBuilder::new()
+            .register_link_type("pva", move |db| async move {
+                db.register_link_set("pva", installed).await;
+                Vec::new()
+            })
+            .db_string(
+                r#"record(bo, "R") {
+                    field(OUT, {pva:"A"}) field(SDIS, {pva:"B"}) field(FLNK, {pva:"C"})
+                }"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        assert!(db.remove_record("R").await);
+        let (mut opened, mut removed) = lset.calls();
+        assert_eq!(opened.len(), 3, "{opened:?}");
+        opened.sort_by_key(|serial| format!("{serial:?}"));
+        removed.sort_by_key(|serial| format!("{serial:?}"));
+        assert_eq!(removed, opened);
     }
 
     /// A link type no lset serves empties the field's whole link, named at

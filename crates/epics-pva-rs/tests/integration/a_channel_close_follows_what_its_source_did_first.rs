@@ -185,6 +185,7 @@ impl ChannelSource for Script {
             rights: RightsChanges::InStream {
                 stale_check: !checked.is_current(&self.gate),
             },
+            judge: None,
         }))
     }
 

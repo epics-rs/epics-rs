@@ -3,32 +3,16 @@ use std::any::Any;
 use std::time::Instant;
 
 use super::dbd_generated;
-use epics_base_rs::error::{CaError, CaResult};
-use epics_base_rs::server::device_support::Dpvt;
+use epics_base_rs::error::CaResult;
+use epics_base_rs::server::device_support::{Dpvt, SoftDtyp};
 use epics_base_rs::server::recgbl::{self, EventMask, alarm_status};
 use epics_base_rs::server::record::{
     AlarmSeverity, CommonFields, CycleHooks, CycleMarks, CyclePostMask, FieldDesc,
-    FieldMetadataOverride, LinkType, OutTarget, ProcessAction, ProcessActions, ProcessContext,
-    ProcessOutcome, Record, ResolvedInputLinks, parse_link_v2, parse_output_link_v2,
+    FieldMetadataOverride, InputFetchPolicy, InputLinkRequest, LinkRead, LinkReadAs, LinkType,
+    OutTarget, ProcessAction, ProcessActions, ProcessContext, ProcessOutcome, Record,
+    parse_link_v2, parse_output_link_v2,
 };
 use epics_base_rs::types::{EpicsValue, PvString};
-
-/// Record-specific `DBF_MENU` choice tables, in `.dbd` value order (the
-/// index↔string mapping is wire-visible to clients). Source: the C
-/// `epidRecord.dbd` menu definitions (std module). `FMOD` is
-/// `menu(epidFeedbackMode)`; `FBON`/`FBOP` are `menu(epidFeedbackState)`.
-/// The alarm severities are shared menus resolved by the base registry.
-/// `SMSL` ("Setpoint Mode Select", `epidRecord.dbd:17`) is `menu(menuOmsl)`,
-/// but its field *name* is record-specific — the base registry keys the
-/// shared `menuOmsl` table by the standard name `OMSL` — so it is mapped
-/// per record to [`epics_base_rs::server::record::dbd_generated::MENU_OMSL`].
-/// `ReadDbLink` target for the bumpless-transfer OUTL readback.
-///
-/// Deliberately NOT a `.dbd` field: it names the internal staging cell
-/// `EpidRecord::outl_seed`, not a CA-visible one. C reads OUTL inside
-/// `do_pid`, after the MDT gate, so the value must not be observable (nor
-/// monitor-posted) on a cycle C would have gated — see `pre_process_actions`.
-const OUTL_SEED_FIELD: &str = "__OUTL_SEED";
 
 /// Feedback mode for the epid record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -204,7 +188,7 @@ pub struct EpidRecord {
     /// (`if (pepid->inp.type == CONSTANT) recGblSetSevr(...,SOFT_ALARM,
     /// INVALID_ALARM)`): with a constant INP there is "nothing to
     /// control", so the PID compute is skipped and SOFT/INVALID is
-    /// raised. The framework `check_alarms` hook reads this flag and
+    /// raised. The `before_outputs` hook reads this flag and
     /// applies the severity via `recGblSetSevr`.
     #[state]
     pub inp_constant: bool,
@@ -249,32 +233,26 @@ pub struct EpidRecord {
     #[state]
     pub(crate) course: Option<Course>,
     /// `do_pid` met a C `recGblSetSevr(pepid,LINK_ALARM,INVALID_ALARM)` site;
-    /// `check_alarms` raises it.
+    /// `before_outputs` raises it.
     #[state]
     pub(crate) link_failed: bool,
-    /// The OUTL readback captured for THIS cycle's bumpless turn-on, or
-    /// `None` if OUTL was not read.
-    ///
-    /// C reads OUTL *inside* `do_pid`, after the `if (dt<pepid->mdt)
-    /// return(1);` gate (`devEpidSoft.c:125`), and lands the value straight in
-    /// `do_pid`'s local `i` / `oval` (`:150-158`, `:178-184`) — a sub-MDT (or
-    /// UDF-gated) cycle therefore never reads OUTL and never touches `.I` /
-    /// `.OVAL`. The framework's `ReadDbLink` can only run *before* `process()`,
-    /// so it lands here instead of in the CA-visible field: this cell is the
-    /// staging slot, written only by that pre-process read and consumed only
-    /// by `do_pid` at C's line. A gated cycle simply leaves it unconsumed —
-    /// no field write, no monitor, and FBOP stays 0 so the next full cycle
-    /// re-reads and seeds for real.
+    /// OUTL's value on the feedback-on edge, C's `i` / `oval` local
+    /// (`devEpidSoft.c:155,181`); `None` if this pass read none.
     #[state]
     pub(crate) outl_seed: Option<f64>,
-    /// Whether the record runs `devEpidSoftCallback` (`devEpidSoftCallback.c`,
-    /// which drives the TRIG readback link) rather than `devEpidSoft`
-    /// (`devEpidSoft.c`, no TRIG). Taken from the dset bound at init through
+    /// `do_pid`'s `epicsTimeGetCurrent(&ct)` (`devEpidSoft.c:122`), when this
+    /// pass took it ahead of the OUTL read: the read and the PID stand on one
+    /// answer to `dt < mdt`.
+    #[state]
+    pub(crate) pid_now: Option<Instant>,
+    /// The soft dset the record runs: `devEpidSoftCallback` for `Async` (the
+    /// one that drives TRIG), `devEpidSoft` for the rest, `None` for a device
+    /// of its own (`devEpidFast`). Taken from the dset bound at init through
     /// [`Record::set_process_context`]; a runtime DTYP put leaves it, as C
     /// leaves `prec->dset`.
     #[state]
-    async_callback: bool,
-    /// This cycle reached a C `udf = FALSE` site; the `check_alarms` hook,
+    soft: Option<SoftDtyp>,
+    /// This cycle reached a C `udf = FALSE` site; the `before_outputs` hook,
     /// sole owner of `common.udf` ([`Record::clears_udf`] is false), applies
     /// it. C clears `udf` only at init for a CONSTANT `STPL`
     /// ([`Record::post_init_finalize_undef`]) and on a closed-loop
@@ -282,11 +260,21 @@ pub struct EpidRecord {
     /// 2 included, stands.
     #[state]
     udf_cleared: bool,
-    /// TRIG's `plink->type` after `dbInitLink`, handed in by this cycle's
-    /// `ResolveOutTarget`: only the stored link knows a DB name this IOC
-    /// does not serve is a `CA_LINK`.
+    /// How this cycle puts TRIG, decided on its `ResolveOutTarget`: only the
+    /// stored link knows a DB name this IOC does not serve is a `CA_LINK`.
     #[state]
-    trig_type: LinkType,
+    trigger: Trigger,
+}
+
+/// The arms of `devEpidSoftCallback.c:112-147`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trigger {
+    /// A CONSTANT or empty TRIG: `dbPutLink` puts nothing.
+    None,
+    /// `dbPutLink`, whose target has processed when it returns.
+    Inline,
+    /// `dbCaPutLinkCallback`: the PID runs once the triggered chain is done.
+    Callback,
 }
 
 /// Where this cycle's `process()` goes, in the order C's `process()` and
@@ -369,15 +357,16 @@ impl Default for EpidRecord {
             inp_constant: false,
             pid_status: Ok(()),
             monitor_marks: 0,
-            async_callback: false,
+            soft: Some(SoftDtyp::Plain),
             udf: 1,
             udfs: AlarmSeverity::Invalid,
             outl_write: false,
             course: None,
             link_failed: false,
             outl_seed: None,
+            pid_now: None,
             udf_cleared: false,
-            trig_type: LinkType::Constant,
+            trigger: Trigger::None,
         }
     }
 }
@@ -454,7 +443,7 @@ impl EpidRecord {
     /// (`stdSupport.dbd:14`, DTYP `"Async Soft Channel"`) — the only epid
     /// device support that touches the TRIG readback link.
     /// The UDF gate, `epidRecord.c:189-201`, and its one owner: a closed-loop
-    /// `dbGetLink(stpl)` success clears UDF (applied by `check_alarms`), and
+    /// `dbGetLink(stpl)` success clears UDF (applied by `before_outputs`), and
     /// the cycle runs `do_pid` unless UDF is exactly TRUE.
     fn judge_gate(&mut self, stpl_read: bool) -> bool {
         self.udf_cleared = self.smsl == 1 && stpl_read;
@@ -462,7 +451,12 @@ impl EpidRecord {
     }
 
     pub fn is_async_callback_dtyp(&self) -> bool {
-        self.async_callback
+        self.soft == Some(SoftDtyp::Async)
+    }
+
+    /// `do_pid`'s `dt` at `now` (`devEpidSoft.c:121-124`).
+    pub(crate) fn dt_at(&self, now: Instant) -> f64 {
+        now.duration_since(self.ct).as_secs_f64()
     }
 
     /// Owner setter for `EpidRecord::outl_write`. Only `do_pid` calls
@@ -544,51 +538,32 @@ impl Record for EpidRecord {
             })
     }
 
-    /// Bumpless-transfer readback — C `devEpidSoft.c:153-158` (PID) and
-    /// `devEpidSoft.c:178-184` / `devEpidSoftCallback.c:214-220`
-    /// (MaxMin).
+    /// The feedback-on edge (`FBOP==0 && FBON!=0`) reads OUTL to start from:
+    /// into `I` for PID (`devEpidSoft.c:155`), into `OVAL` for Max/Min
+    /// (`:181`). `do_pid` takes it from `outl_seed`.
     ///
-    /// On the feedback OFF->ON edge (`FBOP==0 && FBON!=0`) C seeds the
-    /// turn-on state from the `OUTL` output link's *actual current
-    /// value* via `dbGetLink(&pepid->outl, DBR_DOUBLE, ...)`, guarded by
-    /// `outl.type != CONSTANT`. The seeded field differs by FMOD:
-    ///
-    ///   - PID (`fmod==0`), C `devEpidSoft.c:155`:
-    ///     `dbGetLink(&pepid->outl, DBR_DOUBLE, &i, ...)` — the OUTL
-    ///     readback lands in the integral term `I`.
-    ///   - MaxMin (`fmod==1`), C `devEpidSoft.c:181` /
-    ///     `devEpidSoftCallback.c:217`:
-    ///     `dbGetLink(&pepid->outl, DBR_DOUBLE, &oval, ...)` — the OUTL
-    ///     readback lands in the output value `OVAL`.
-    ///
-    /// The Rust framework's `ReadDbLink` pre-process action performs
-    /// exactly that synchronous read of the DB link's target value, but it
-    /// can only run BEFORE `process()` / `do_pid`, whereas C reads OUTL
-    /// *after* the `dt < MDT` gate (`devEpidSoft.c:125`) and the record's
-    /// UDF gate (`epidRecord.c:195`). So the read does NOT land in `.I` /
-    /// `.OVAL` here — it lands in `EpidRecord::outl_seed`, and `do_pid`
-    /// consumes it at C's line. A cycle that C would have gated leaves the
-    /// staged value unconsumed: no field write, no monitor, and FBOP stays
-    /// 0 so the next ungated cycle re-reads and seeds for real.
-    ///
-    /// `FBOP` still holds the *previous* cycle's `FBON` at this point
-    /// (it is committed at the end of `do_pid`), so the edge is
-    /// detectable here. The action is emitted only for a non-CONSTANT
-    /// `OUTL` link, mirroring C's `outl.type != CONSTANT` guard — for a
-    /// CONSTANT/empty `OUTL` nothing is staged and the seeded field keeps
-    /// its prior value.
+    /// The read processes a `PP` target and inherits its `MS` severity, so it
+    /// is asked for only on a pass that comes to C's line: past the UDF gate
+    /// (`epidRecord.c:195`), the TRIG and INP returns (`devEpidSoft.c:110-116`)
+    /// and `dt < mdt` (`:125`). `devEpidFast.c` has no such line.
     fn pre_process_actions(&mut self) -> ProcessActions {
-        // The staged readback is per-cycle: whatever a previous cycle left
-        // behind must not be mistaken for this cycle's OUTL value.
         self.outl_seed = None;
-        let edge = self.fbon != 0 && self.fbop == 0;
-        if edge && !parse_output_link_v2(&self.outl).is_constant_type() {
-            return ProcessActions::from(vec![ProcessAction::ReadDbLink {
-                link_field: "OUTL",
-                target_field: OUTL_SEED_FIELD,
-            }]);
+        self.pid_now = None;
+        let edge = self.fbon != 0 && self.fbop == 0 && matches!(self.fmod, 0 | 1);
+        if !edge
+            || self.soft.is_none()
+            || self.course != Some(Course::Run)
+            || parse_link_v2(&self.inp).is_constant_type()
+            || parse_output_link_v2(&self.outl).is_constant_type()
+        {
+            return ProcessActions::new();
         }
-        ProcessActions::new()
+        let now = Instant::now();
+        self.pid_now = Some(now);
+        if self.dt_at(now) < self.mdt {
+            return ProcessActions::new();
+        }
+        ProcessActions::from(vec![ProcessAction::GetLink { link_field: "OUTL" }])
     }
 
     fn process(&mut self) -> CaResult<ProcessOutcome> {
@@ -653,12 +628,11 @@ impl Record for EpidRecord {
         let status = std::mem::replace(&mut self.pid_status, Ok(()));
 
         // Alarm evaluation is NOT done here. The framework invokes the
-        // `Record::check_alarms` trait hook (below) after `process()`,
+        // `Record::check_alarms` trait hook (below) after the outputs,
         // which is where the computed severity is applied to SEVR/STAT
         // via `recGblSetSevr`. Calling the inherent `check_alarms` here
         // would advance `lalm` an extra time and double-step the
         // hysteresis state, so it is deliberately omitted.
-        self.update_monitors();
 
         // Device support actions are now merged by the framework
         let actions = Vec::new();
@@ -668,9 +642,33 @@ impl Record for EpidRecord {
         })
     }
 
+    /// What C has done to UDF and the pending severity by its OUTL put
+    /// (`devEpidSoft.c:221`).
+    fn before_outputs(&mut self, common: &mut CommonFields) {
+        if std::mem::take(&mut self.udf_cleared) {
+            common.udf = 0;
+        }
+        // C `devEpidSoft.c:110-112` / `devEpidSoftCallback.c:112-114`:
+        // a CONSTANT `INP` link means "nothing to control" — raise
+        // SOFT_ALARM/INVALID_ALARM. `do_pid` set `inp_constant` and
+        // skipped the compute.
+        if self.inp_constant {
+            recgbl::rec_gbl_set_sevr(common, alarm_status::SOFT_ALARM, AlarmSeverity::Invalid);
+        }
+        if std::mem::take(&mut self.link_failed) {
+            recgbl::rec_gbl_set_sevr(common, alarm_status::LINK_ALARM, AlarmSeverity::Invalid);
+        }
+    }
+
+    /// `monitor()` reads the record as the OUTL chain left it.
+    fn after_outputs(&mut self) -> std::ops::ControlFlow<()> {
+        self.update_monitors();
+        std::ops::ControlFlow::Continue(())
+    }
+
     /// Per-record alarm hook — C `epidRecord.c::checkAlarms`.
     ///
-    /// The framework calls this after `process()`; it computes the
+    /// The framework calls this after the outputs; it computes the
     /// HIHI/HIGH/LOW/LOLO condition (with `lalm` hysteresis) via the
     /// inherent [`EpidRecord::check_alarms`] and applies the result to
     /// the record's pending alarm state with `recGblSetSevr`. That
@@ -680,20 +678,6 @@ impl Record for EpidRecord {
     /// that stays inside the limits leaves the record un-alarmed and a
     /// held value does not re-fire.
     fn check_alarms(&mut self, common: &mut CommonFields) {
-        if std::mem::take(&mut self.udf_cleared) {
-            common.udf = 0;
-        }
-        // C `devEpidSoft.c:110-112` / `devEpidSoftCallback.c:112-114`:
-        // a CONSTANT `INP` link means "nothing to control" — raise
-        // SOFT_ALARM/INVALID_ALARM. `do_pid` set `inp_constant` and
-        // skipped the compute; apply the severity here (the framework
-        // calls this hook after `process()`).
-        if self.inp_constant {
-            recgbl::rec_gbl_set_sevr(common, alarm_status::SOFT_ALARM, AlarmSeverity::Invalid);
-        }
-        if std::mem::take(&mut self.link_failed) {
-            recgbl::rec_gbl_set_sevr(common, alarm_status::LINK_ALARM, AlarmSeverity::Invalid);
-        }
         // C `epidRecord.c:309` `if (pepid->udf == TRUE) return`: the UDF_ALARM
         // itself is raised by `rec_gbl_check_udf` (`udf_alarm_on_exact_one`).
         if common.udf == 1 {
@@ -751,7 +735,7 @@ impl Record for EpidRecord {
         Some(self)
     }
 
-    /// `common.udf` is the `check_alarms` hook's alone: C never re-derives
+    /// `common.udf` is the `before_outputs` hook's alone: C never re-derives
     /// it from VAL, so a byte of 2 put through a link stands.
     fn clears_udf(&self) -> bool {
         false
@@ -780,8 +764,7 @@ impl Record for EpidRecord {
     fn set_process_context(&mut self, ctx: &ProcessContext) {
         self.udf = ctx.udf;
         self.udfs = ctx.udfs;
-        self.async_callback =
-            ctx.soft == Some(epics_base_rs::server::device_support::SoftDtyp::Async);
+        self.soft = ctx.soft;
     }
 
     /// C `devEpidSoftCallback.c:120-132` — the DB-type TRIG readback
@@ -850,7 +833,9 @@ impl Record for EpidRecord {
     }
 
     fn cycle_hooks(&self) -> CycleHooks {
-        CycleHooks::ALL.union(CycleHooks::PRE_INPUT_GATE)
+        CycleHooks::ALL
+            .union(CycleHooks::PRE_INPUT_GATE)
+            .union(CycleHooks::OUTPUTS_FIRST)
     }
 
     fn gate_after_pre_input_reads(
@@ -872,21 +857,18 @@ impl Record for EpidRecord {
         // failed closed-loop STPL read) puts TRIG and runs the PID on a stale
         // CVAL; that C defect is not copied.
         //
-        // C `ptriglink->type` CONSTANT/empty: `dbPutLink` to a constant link
-        // is a no-op, and the PID runs in this pass. Every other type is put
-        // here, `dbPutLink` (`devEpidSoftCallback.c:117-125`) or
-        // `dbCaPutLinkCallback` (`:126-146`); `set_out_link_write_status`
-        // takes the outcome.
-        if !self.is_async_callback_dtyp()
-            || self.trig_type == LinkType::Constant
-            || parse_link_v2(&self.inp).is_constant_type()
-        {
+        if !self.is_async_callback_dtyp() || parse_link_v2(&self.inp).is_constant_type() {
             return Some(ProcessActions::new());
         }
-        Some(ProcessActions::from(vec![ProcessAction::WriteDbLink {
-            link_field: "TRIG",
-            value: EpicsValue::Double(self.tval),
-        }]))
+        let link_field = "TRIG";
+        let value = EpicsValue::Double(self.tval);
+        Some(match self.trigger {
+            Trigger::None => ProcessActions::new(),
+            Trigger::Inline => vec![ProcessAction::WriteDbLink { link_field, value }].into(),
+            Trigger::Callback => {
+                vec![ProcessAction::WriteDbLinkNotify { link_field, value }].into()
+            }
+        })
     }
 
     fn set_out_link_write_status(
@@ -899,24 +881,34 @@ impl Record for EpidRecord {
         if link_field != "TRIG" {
             return ProcessActions::new();
         }
-        match status {
-            Err(status) => self.course = Some(Course::TrigFailed(status)),
+        match (status, self.trigger) {
+            (Err(status), trigger) => {
+                self.course = Some(Course::TrigFailed(status));
+                if trigger == Trigger::Callback {
+                    return vec![ProcessAction::CancelReprocess].into();
+                }
+            }
             // `pepid->pact = TRUE`: the callback reprocesses the record.
-            Ok(()) if self.trig_type == LinkType::Ca => {
+            (Ok(()), Trigger::Callback) => {
                 *dpvt = Dpvt::Triggered;
                 self.course = Some(Course::Triggered);
-                return ProcessActions::from(vec![ProcessAction::ReprocessAfter(
-                    std::time::Duration::from_millis(1),
-                )]);
             }
-            Ok(()) => {}
+            (Ok(()), _) => {}
         }
         ProcessActions::new()
     }
 
     fn set_resolved_out_target(&mut self, link_field: &str, target: OutTarget) {
         if link_field == "TRIG" {
-            self.trig_type = target.link_type;
+            // A PV Access TRIG is C's `JSON_LINK`, put without a wait
+            // (`devEpidSoftCallback.c:117-125`); its target is as remote as a
+            // CA one, so it is waited on here.
+            self.trigger = match target.link_type {
+                LinkType::Constant => Trigger::None,
+                LinkType::Ca => Trigger::Callback,
+                _ if parse_output_link_v2(&self.trig).external().is_some() => Trigger::Callback,
+                _ => Trigger::Inline,
+            };
         }
     }
 
@@ -943,61 +935,18 @@ impl Record for EpidRecord {
         Ok(())
     }
 
-    fn put_field_internal(
-        &mut self,
-        name: &str,
-        value: EpicsValue,
-    ) -> epics_base_rs::error::CaResult<()> {
-        // Bypass read-only checks for framework-internal writes (ReadDbLink).
-        // This allows the framework to write to CVAL, OVAL, etc. from link resolution.
-        match name {
-            // The bumpless-transfer OUTL readback. Staged, not committed:
-            // `do_pid` moves it into `I` (PID) or `OVAL` (MaxMin) at C's line,
-            // after the MDT gate. See `OUTL_SEED_FIELD`.
-            OUTL_SEED_FIELD => match value {
-                EpicsValue::Double(v) => {
-                    self.outl_seed = Some(v);
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "CVAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.cval = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OVAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.oval = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "P" => match value {
-                EpicsValue::Double(v) => {
-                    self.p = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "D" => match value {
-                EpicsValue::Double(v) => {
-                    self.d = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ERR" => match value {
-                EpicsValue::Double(v) => {
-                    self.err = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            _ => self.put_field(name, value),
+    /// The OUTL readback `pre_process_actions` asked for.
+    fn link_read_result(&mut self, link_field: &'static str, read: LinkRead) -> ProcessActions {
+        if let ("OUTL", LinkRead::Value(v)) = (link_field, read) {
+            self.outl_seed = v.to_f64();
         }
+        ProcessActions::new()
+    }
+
+    /// STPL (`epidRecord.c:190`), INP and OUTL (`devEpidSoft.c:113,155,181`)
+    /// are all read at `DBR_DOUBLE`.
+    fn input_link_request(&self, _link_field: &str) -> InputLinkRequest {
+        InputLinkRequest::As(LinkReadAs::Double)
     }
 
     /// C `epidRecord.c:158-164`:
@@ -1013,14 +962,17 @@ impl Record for EpidRecord {
     /// `dbGetLink(&prec->stpl, ...)` delivers nothing (it returns success, so
     /// the closed-loop UDF clear at `:191` still fires), which is why an
     /// operator `caput REC.VAL` on a constant-STPL epid holds.
-    ///
-    /// INP is NOT seeded: a constant INP means "nothing to control" in C —
-    /// `devEpidSoft.c` raises SOFT/INVALID rather than reading a value.
     fn constant_init_links(&self) -> Vec<epics_base_rs::server::record::ConstantInitLink> {
         vec![
             epics_base_rs::server::record::ConstantInitLink::dol_to_val("STPL", "VAL")
                 .type_constant(),
         ]
+    }
+
+    /// INP is the controlled value, read by `do_pid` alone: both soft dsets'
+    /// `init_record` load nothing from it.
+    fn input_read_by_device_support(&self) -> bool {
+        false
     }
 
     /// C reads INP inside `do_pid` (`devEpidSoft.c:113`,
@@ -1038,11 +990,12 @@ impl Record for EpidRecord {
         matches!(self.course, Some(c) if c != Course::Run).then_some(&[])
     }
 
-    fn set_resolved_input_links(&mut self, resolved: ResolvedInputLinks<'_>) {
-        if self.course == Some(Course::Run)
-            && !resolved.contains("INP")
-            && !parse_link_v2(&self.inp).is_constant_type()
-        {
+    fn input_fetch_policy(&self) -> InputFetchPolicy {
+        InputFetchPolicy::AbortOnFirstFailure
+    }
+
+    fn set_fetch_gate_failed(&mut self, failed: bool) {
+        if failed && self.course == Some(Course::Run) {
             self.course = Some(Course::InpFailed);
         }
     }
@@ -1054,6 +1007,10 @@ impl Record for EpidRecord {
 
     fn declares_multi_output_links(&self) -> bool {
         true
+    }
+
+    fn picks_multi_output_buffer(&self) -> bool {
+        false
     }
 
     fn multi_output_links(&self) -> &[(&'static str, &'static str)] {

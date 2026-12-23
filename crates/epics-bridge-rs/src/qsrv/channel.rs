@@ -287,15 +287,30 @@ impl MemberChannel {
         View::of_addr(addr, &self.field, self.string_view, &self.value_filters)
     }
 
-    /// The value a read of this member serves: the field's value through
-    /// the member's own filter chain ([`View::read`]).
+    /// `filters`, one of this member's two chains, opened on the member's
+    /// address as pvxs opens its `Channel` (`ioc/channel.cpp:29-95`). The
+    /// filters in it are the member's own, so their state is shared.
+    pub(super) fn open(
+        &self,
+        filters: &epics_base_rs::server::database::filters::FilterChain,
+        addr: Option<&ChannelAddr>,
+    ) -> epics_base_rs::server::database::filters::FilterChain {
+        filters
+            .clone()
+            .open(addr.map_or(1, |addr| addr.channel_no_elements(self.string_view)))
+    }
+
+    /// The value a read of this member at `addr` serves: the field's value
+    /// through the member's own filter chain ([`View::read`]).
     pub(super) fn read_with(
         &self,
         instance: &epics_base_rs::server::record::RecordInstance,
+        addr: &ChannelAddr,
         view: View,
     ) -> Option<epics_base_rs::types::EpicsValue> {
         let raw = instance.channel_field_value(&self.field, false)?;
-        Some(view.read(instance.log_head(), raw, &self.value_filters))
+        let filters = self.open(&self.value_filters, Some(addr));
+        Some(view.read(instance.log_head(), raw, &filters))
     }
 
     /// [`Self::read_with`] with the field's full metadata attached — the
@@ -311,11 +326,13 @@ impl MemberChannel {
     pub(super) fn snapshot_in(
         &self,
         instance: &epics_base_rs::server::record::RecordInstance,
+        addr: &ChannelAddr,
         view: View,
         backing: epics_base_rs::server::database::LinkBacking<'_>,
     ) -> Option<epics_base_rs::server::snapshot::Snapshot> {
         let snap = instance.channel_snapshot_for_field(&self.field, false, backing)?;
-        Some(view.read_snapshot(snap, &self.value_filters))
+        let filters = self.open(&self.value_filters, Some(addr));
+        Some(view.read_snapshot(snap, &filters))
     }
 
     /// Serve a value event's `log` over this member's `snap`, as pvxs reads
@@ -487,7 +504,6 @@ impl BridgeChannel {
             })?
         };
         let parsed = value.name;
-        let channel_filters = std::sync::Arc::new(value.chain);
         // The `$` modifier (C `dbChannel.c:486-505`) is innermost in the
         // channel name (`REC.FIELD$[range]{json}`); `split_channel_name` has
         // already peeled `{json}` and `[range]`, and the parse peels the `$`.
@@ -509,10 +525,11 @@ impl BridgeChannel {
         // `Invalid PV:`, `ioc/channel.cpp:29-38`). Falling through used to
         // fabricate an NTScalar double prototype the client would connect to
         // and then fail every operation against (pvxs#193, server half).
-        let (addr, view) = ChannelAddr::of(&db, &rec, &field_upper)
+        let (addr, view, channel_filters) = ChannelAddr::of(&db, &rec, &field_upper)
             .and_then(|addr| {
-                let view = View::of_addr(&addr, &field_upper, string_view, &channel_filters)?;
-                Some((addr, view))
+                let filters = value.chain.open(addr.channel_no_elements(string_view));
+                let view = View::of_addr(&addr, &field_upper, string_view, &filters)?;
+                Some((addr, view, std::sync::Arc::new(filters)))
             })
             .ok_or_else(|| BridgeError::FieldNotFound {
                 record: String::from_utf8_lossy(record_name).into_owned(),
@@ -1009,8 +1026,12 @@ mod tests {
     /// with the parsed filter chain rather than rejected.
     #[tokio::test]
     async fn channel_filter_accepts_documented_json5_arr() {
-        let db = db_with_rec().await;
-        let ch = BridgeChannel::new(db, br#"REC.{"arr":{s:2,i:2,e:8}}"#)
+        use epics_base_rs::server::records::waveform::WaveformRecord;
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("WF", Box::new(WaveformRecord::new(10, DbFieldType::Double)))
+            .await
+            .unwrap();
+        let ch = BridgeChannel::new(db, br#"WF.{"arr":{s:2,i:2,e:8}}"#)
             .await
             .expect("documented JSON5 arr filter must create the channel");
         assert_eq!(ch.channel_filters.len(), 1);
@@ -1908,6 +1929,12 @@ record(ai, "linked") { field(INP, "ai.VAL CP") info(Q:form, "String") }
                         if !serves(&desc, &PvField::Structure(served.clone())) {
                             differ.push(format!("group {name}: {desc:?} serves {served:?}"));
                         }
+                        // A member is one value, bare or in an `any`.
+                        if !matches!(served.get_field("a"), Some(PvField::Variant(a))
+                            if Some(&a.value) == served.get_field("p"))
+                        {
+                            differ.push(format!("group {name}: any serves {served:?}"));
+                        }
                         checked += 1;
                     }
                 }
@@ -1915,6 +1942,80 @@ record(ai, "linked") { field(INP, "ai.VAL CP") info(Q:form, "String") }
         }
         assert!(checked > 1000, "{checked}");
         assert!(differ.is_empty(), "{}", differ.join("\n"));
+    }
+
+    /// A long string of no more than `MAX_STRING_SIZE + 1` stays the
+    /// `DBF_STRING` `cvt_dbaddr` made it (`ioc/channel.cpp:58-60`), so pvxs's
+    /// `any` carries a string; past it pvxs sends chars and this port the text.
+    #[epics_base_rs::epics_test]
+    async fn an_any_member_of_a_long_string_serves_a_string_and_takes_one() {
+        use super::super::group::GroupChannel;
+        let mut text = String::new();
+        for (rtyp, more) in [
+            ("lsi", ""),
+            ("lso", ""),
+            ("printf", r#"field(FMT, "hello")"#),
+        ] {
+            for sizv in [41, 42] {
+                text += &format!(
+                    "record({rtyp}, \"{rtyp}{sizv}\") {{ field(SIZV, \"{sizv}\") {more} }}\n"
+                );
+            }
+        }
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .db_string(&text, &std::collections::HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.ioc_init().await;
+        for name in ["lsi41", "lsi42", "lso41", "lso42", "printf41", "printf42"] {
+            let json = format!(
+                r#"{{"G:x": {{"a": {{"+channel": "{name}.VAL", "+type": "any", "+putorder": 0}}}}}}"#
+            );
+            let def = super::super::group_config::parse_group_config(&json)
+                .unwrap()
+                .remove(0);
+            let group = GroupChannel::new(db.clone(), def);
+            let value = PvField::Scalar(ScalarValue::String("hello".into()));
+            let desc = value.wire_descriptor();
+            let any =
+                PvField::Variant(Box::new(epics_pva_rs::pvdata::VariantValue { desc, value }));
+            let mut put = PvStructure::new("");
+            put.fields.push(("a".into(), any.clone()));
+            group.put(&put).await.unwrap();
+            let served = group.get(&PvStructure::new("")).await.unwrap();
+            assert_eq!(served.get_field("a"), Some(&any), "{name}");
+        }
+    }
+
+    /// pvxs makes an `any` member's payload `int8_t[]` for a `$` channel of
+    /// more than one element, and `int8_t` for one (`ioc/field.cpp:38-45`).
+    #[epics_base_rs::epics_test]
+    async fn an_any_member_of_a_dollar_channel_serves_its_chars() {
+        use super::super::group::GroupChannel;
+        let db = every_type().await;
+        db.put_record_field_from_ca_no_notify("ai", "DESC", EpicsValue::String("hello".into()))
+            .await
+            .unwrap();
+        for (name, want) in [
+            (
+                "ai.DESC$",
+                EpicsValue::CharArray(b"hello\0".to_vec().into()),
+            ),
+            (
+                r#"ai.DESC${"arr":{"s":1,"e":2}}"#,
+                EpicsValue::CharArray(b"e\0".to_vec().into()),
+            ),
+            (r#"ai.DESC${"arr":{"s":1,"e":1}}"#, EpicsValue::Char(b'e')),
+        ] {
+            let group = GroupChannel::new(db.clone(), group_on(name));
+            let served = group.get(&PvStructure::new("")).await.unwrap();
+            let Some(PvField::Variant(a)) = served.get_field("a") else {
+                panic!("{name}: {served:?}");
+            };
+            assert_eq!(a.value, crate::convert::epics_to_pv_field(&want), "{name}");
+        }
     }
 
     /// A one-element enum buffer is pvxs's NTEnum (`singlesource.cpp:200`),

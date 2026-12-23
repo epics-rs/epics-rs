@@ -216,21 +216,45 @@ pub fn put_string_element(field: &str, target: NumericField, s: &str) -> CaResul
 /// element refuses the whole `dbPut` (`dbAccess.c:1362` returns on a non-zero
 /// status), which is why the `?` propagates rather than substituting a value.
 ///
-/// A skipped element (`cvt_st_ul`'s via-double fallback landing outside the
-/// destination band) leaves the whole request unstored, as the one-element case
-/// already did: nothing is written and the put still succeeds.
+/// An element `putStringUlong` skips is 0 here; `put_string_elements_over`
+/// has the destination's own.
 pub fn put_string_elements(
     field: &str,
     target: NumericField,
     texts: &[crate::types::PvString],
 ) -> CaResult<Converted> {
+    put_string_elements_over(field, target, texts, || None)
+}
+
+/// [`put_string_elements`] into a destination that holds `held`: the element
+/// `putStringUlong` skips (`dbConvert.c:1055-1057`) keeps its old value and
+/// the elements after it are converted all the same.
+pub(crate) fn put_string_elements_over(
+    field: &str,
+    target: NumericField,
+    texts: &[crate::types::PvString],
+    held: impl FnOnce() -> Option<EpicsValue>,
+) -> CaResult<Converted> {
     macro_rules! pack {
         ($array:ident, $scalar:ident) => {{
             let mut out = Vec::with_capacity(texts.len());
-            for t in texts {
+            let mut skipped = Vec::new();
+            for (i, t) in texts.iter().enumerate() {
                 match put_string_element(field, target, &t.as_str_lossy())? {
                     Converted::Stored(EpicsValue::$scalar(v)) => out.push(v),
-                    _ => return Ok(Converted::Unchanged),
+                    _ => {
+                        skipped.push(i);
+                        out.push(Default::default());
+                    }
+                }
+            }
+            if !skipped.is_empty()
+                && let Some(EpicsValue::$array(old)) = held()
+            {
+                for i in skipped {
+                    if let Some(v) = old.get(i) {
+                        out[i] = *v;
+                    }
                 }
             }
             EpicsValue::$array(out.into())

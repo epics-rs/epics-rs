@@ -299,7 +299,7 @@ impl Drop for Driven {
 
 pub(super) fn driven_by(
     kind: crate::server_native::driver::DriverKind,
-) -> impl FnOnce(DynSource) -> (Driven, SocketAddr) {
+) -> impl Fn(DynSource) -> (Driven, SocketAddr) {
     move |source| driven_with(kind)(source, isolated_config())
 }
 

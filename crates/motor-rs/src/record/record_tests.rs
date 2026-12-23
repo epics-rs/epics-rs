@@ -2940,7 +2940,7 @@ fn test_stup_put_rejects_non_on_and_busy_retrigger() {
     );
 
     // The data callback returns BUSY to OFF (C process_exit 1498-1502,
-    // ported in determine_event); the field is writable again.
+    // ported in after_outputs); the field is writable again.
     rec.stat.stup = 0;
     rec.put_field("STUP", EpicsValue::Short(1)).unwrap();
     assert_eq!(rec.stat.stup, 1);
@@ -3286,11 +3286,11 @@ fn test_stup_busy_ack_callback_skips_completion() {
             .with_position(10.0)
             .with_encoder_position(10.0)
     };
-    // The ack pass: determine_event returned BUSY to OFF and latched
-    // the one-pass mark.
+    // The ack pass, as determine_event marks it.
     rec.internal.stup_ack = true;
     rec.set_event(MotorEvent::DeviceUpdate(done.clone()));
     rec.do_process();
+    let _ = rec.after_outputs();
     assert!(
         rec.stat.mip.contains(MipFlags::MOVE),
         "ack callback does not complete the motion"
@@ -6226,6 +6226,7 @@ fn live_pass(
         ds.latest_status = Some(crate::device_state::StampedStatus { seq, status });
     }
     rec.process().unwrap();
+    let _ = rec.after_outputs();
     state
         .lock()
         .unwrap()
@@ -8848,7 +8849,7 @@ const VELOCITY_FIELDS: [&str; 14] = [
     "JAR", "SBAK",
 ];
 
-fn velocity_state(r: &MotorRecord) -> ([f64; 14], AccsUsed, u64) {
+fn velocity_state(r: &MotorRecord) -> ([f64; 14], AccsUsed, u128) {
     let v = r.vel();
     (
         [
@@ -13240,6 +13241,7 @@ fn test_val_put_during_external_motion_parks_until_done() {
     };
     let pass = |rec: &mut MotorRecord| -> Vec<MotorCommand> {
         rec.process().unwrap();
+        let _ = rec.after_outputs();
         state
             .lock()
             .unwrap()

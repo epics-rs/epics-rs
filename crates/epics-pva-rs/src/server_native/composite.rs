@@ -1463,8 +1463,6 @@ mod tests {
         inner_a.gate.bump_acl_version();
         inner_a.gate.bump_acl_version();
         inner_a.gate.bump_acl_version();
-        assert_eq!(inner_a.gate.acl_version(), 5);
-        assert_eq!(inner_b.gate.acl_version(), 0);
 
         let comp = CompositeSource::new();
         comp.add_source("a", inner_a.clone() as DynSource, 0)

@@ -8,12 +8,13 @@
 // suite.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+use epics_base_rs::server::access_security::AccessGate;
 use epics_base_rs::server::database::char_view::ChannelAddr;
 use epics_base_rs::server::database::db_access::{DbAttachment, SubscriptionActivation};
-use epics_base_rs::server::database::{PutSplit, PvDatabase};
+use epics_base_rs::server::database::{ManyLock, ManyRecordWriteGuard, PutSplit, PvDatabase};
 use epics_base_rs::server::pv::{MonitorEvent, SubscribeRefused};
 use epics_base_rs::server::recgbl::EventMask as DbeMask;
 use epics_base_rs::server::snapshot::PropertySupport;
@@ -960,33 +961,27 @@ type GuardMap<'a> = HashMap<
     ),
 >;
 
-/// Collect the records backing a group's members, in sorted order to prevent
-/// deadlocks. Corresponds to C++ QSRV `DBManyLocker` (dbmanylocker.h). The
-/// caller acquires the per-record read guards synchronously from these handles:
-/// a `parking_lot` read guard is `!Send`, so it cannot be returned across this
-/// `async fn`'s `.await` boundary. The advisory gate the caller holds over the
-/// same record set keeps that synchronous acquisition uncontended and
-/// deadlock-free (no writer can hold any member's write guard meanwhile).
-async fn lock_group_records_read(
+/// A group's record locks (pvxs `DBManyLocker`) and the records behind them.
+/// A record is looked up under the locks, which keep every name leading where
+/// it led when they were taken: one looked up before them may by then be
+/// behind a set not held here, and reading it waits for that set out of order.
+fn lock_group_records<'a>(
     db: &PvDatabase,
-    members: &[MemberChannel],
-) -> Vec<(RecordName, Arc<epics_base_rs::server::record::RecordCell>)> {
-    // Collect unique record names and sort for deterministic lock order.
-    let mut record_names: Vec<RecordName> = members
+    lock: &'a ManyLock,
+) -> (
+    ManyRecordWriteGuard,
+    Vec<(
+        &'a RecordName,
+        Arc<epics_base_rs::server::record::RecordCell>,
+    )>,
+) {
+    let held = db.lock_many(lock);
+    let records = lock
+        .records()
         .iter()
-        .filter(|m| m.has_channel())
-        .map(|m| m.record.clone())
+        .filter_map(|name| Some((name, db.get_record(name)?)))
         .collect();
-    record_names.sort();
-    record_names.dedup();
-
-    let mut records = Vec::new();
-    for name in &record_names {
-        if let Some(rec) = db.get_record(name) {
-            records.push((name.clone(), rec));
-        }
-    }
-    records
+    (held, records)
 }
 
 // ---------------------------------------------------------------------------
@@ -1191,6 +1186,32 @@ pub struct GroupChannel {
     /// (tests) gets a private pump, which behaves identically with one
     /// group on it.
     pump: Arc<super::group_pump::GroupPump>,
+    read_right: Arc<ReadRight>,
+}
+
+/// The client's read right as [`GroupChannel::may_read`] last judged it, for a
+/// channel, its clones and its monitors. Kept only under the provider's gate,
+/// which moves with every change of the rules.
+#[derive(Default)]
+struct ReadRight {
+    gate: Option<AccessGate>,
+    judged: parking_lot::Mutex<Option<(u64, bool)>>,
+}
+
+/// The members the console has named as refusing a client the group, under the
+/// rules of the version kept beside them. Every channel of the group shares it.
+#[derive(Debug, Default)]
+pub(crate) struct ToldRefusals(parking_lot::Mutex<(u64, BTreeSet<usize>)>);
+
+impl ToldRefusals {
+    /// Whether `member` is still to be named under the rules of `version`.
+    fn first(&self, version: u64, member: usize) -> bool {
+        let mut told = self.0.lock();
+        if version > told.0 {
+            *told = (version, BTreeSet::new());
+        }
+        version == told.0 && told.1.insert(member)
+    }
 }
 
 #[cfg(test)]
@@ -1254,6 +1275,7 @@ impl GroupChannel {
             access: super::provider::AccessContext::allow_all(),
             stamp: OptionsStamp::Get,
             pump: super::group_pump::GroupPump::new(),
+            read_right: Arc::default(),
         }
     }
 
@@ -1276,6 +1298,16 @@ impl GroupChannel {
     /// Inject an access control context (for [`super::provider::BridgeProvider`]).
     pub fn with_access(mut self, access: super::provider::AccessContext) -> Self {
         self.access = access;
+        self.read_right = Arc::default();
+        self
+    }
+
+    /// Keep the read right this channel's access gives until `gate` moves.
+    pub(crate) fn with_read_gate(mut self, gate: AccessGate) -> Self {
+        self.read_right = Arc::new(ReadRight {
+            gate: Some(gate),
+            judged: Default::default(),
+        });
         self
     }
 
@@ -1305,11 +1337,10 @@ impl GroupChannel {
 
     /// Read all member values and compose into a single PvStructure.
     ///
-    /// The MONITOR snapshot entry point. `GroupMonitor::seed()` (the INIT
-    /// frame) and `GroupMonitor::poll()` (each value event) call this via the
-    /// cached monitor `group_channel`; `Channel::get()` bypasses it and calls
-    /// `read_group_atomic` directly with the operation atomicity. The access
-    /// read check is performed by `read_group_atomic` on entry.
+    /// The MONITOR snapshot entry point: `GroupMonitor::seed()` calls this
+    /// via the cached monitor `group_channel`, and the drain
+    /// [`Self::read_group_unjudged`] for each member event; `Channel::get()`
+    /// calls `read_group_atomic` with the operation atomicity.
     ///
     /// A monitor ALWAYS composes its snapshot atomically, independent of the
     /// group's `+atomic` setting. pvxs locks the fired field's entire
@@ -1325,12 +1356,14 @@ impl GroupChannel {
     /// truthful by construction. A `+atomic:false` group's non-atomic reads
     /// remain reachable only through GET's `read_group_atomic(false)`.
     pub(crate) async fn read_group(&self) -> BridgeResult<PvStructure> {
-        self.read_group_logged(None).await
+        self.check_read().await?;
+        self.read_group_unjudged(None).await
     }
 
     /// [`Self::read_group`] for a value event of member `log.0`, whose leaf
-    /// is served from the event's log.
-    pub(crate) async fn read_group_logged(
+    /// is served from the event's log, without asking whether the client may
+    /// read it: that is asked of an update as it is handed to the client.
+    pub(crate) async fn read_group_unjudged(
         &self,
         log: Option<(usize, &MonitorEvent)>,
     ) -> BridgeResult<PvStructure> {
@@ -1357,7 +1390,55 @@ impl GroupChannel {
     /// the group default. Used by `Channel::get` when the operation
     /// pvRequest carries `record._options.atomic`.
     pub(crate) async fn read_group_atomic(&self, atomic: bool) -> BridgeResult<PvStructure> {
+        self.check_read().await?;
         self.read_group_with(atomic, None).await
+    }
+
+    /// Whether the client may read the group. A group has no rights of its
+    /// own: each member whose value it shows must let the client read it.
+    pub(crate) async fn may_read(&self) -> bool {
+        let right = &self.read_right;
+        // Taken before judging, so a change meanwhile outdates the verdict.
+        let version = right.gate.as_ref().map(AccessGate::acl_version);
+        let judged = *right.judged.lock();
+        if let (Some(at), Some((judged_at, may))) = (version, judged)
+            && at == judged_at
+        {
+            return may;
+        }
+        let refusing = self.refusing_member().await;
+        if let Some(idx) = refusing
+            && self.def.told_refusals.first(version.unwrap_or(0), idx)
+        {
+            let member = &self.def.channels[idx];
+            epics_base_rs::runtime::log::errlog_vprintf(format_args!(
+                "group {}: not readable for a client without read access to member '{}' ({})\n",
+                self.def.name, member.def.field_name, member.pv_name
+            ));
+        }
+        let may = refusing.is_none();
+        *right.judged.lock() = version.map(|at| (at, may));
+        may
+    }
+
+    async fn refusing_member(&self) -> Option<usize> {
+        for (idx, member) in self.def.channels.iter().enumerate() {
+            let shown = member.has_channel() && member.def.mapping != FieldMapping::Proc;
+            if shown && !self.access.can_read(&member.pv_name).await {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    async fn check_read(&self) -> BridgeResult<()> {
+        if self.may_read().await {
+            return Ok(());
+        }
+        Err(BridgeError::PutRejected(format!(
+            "read denied for group {} (user='{}' host='{}')",
+            self.def.name, self.access.creds.user, self.access.creds.host
+        )))
     }
 
     async fn read_group_with(
@@ -1399,6 +1480,7 @@ impl GroupChannel {
             value: layout.template.clone(),
             fits: true,
         };
+        self.check_read().await?;
         self.compose_group(atomic, None, &mut sink).await?;
         if !sink.fits {
             return Err(BridgeError::TypeMismatch {
@@ -1418,66 +1500,15 @@ impl GroupChannel {
         #[cfg(test)]
         COMPOSED.set(COMPOSED.get() + 1);
         let log_of = |idx: usize| log.filter(|(at, _)| *at == idx).map(|(_, ev)| ev);
-        if !self.access.can_read(self.def.name.as_bytes()).await {
-            return Err(BridgeError::PutRejected(format!(
-                "read denied for group {} (user='{}' host='{}')",
-                self.def.name, self.access.creds.user, self.access.creds.host
-            )));
-        }
 
         // For atomic groups, hold all record locks simultaneously to
         // prevent intermediate states from being observed (pvxs `onGet`'s
         // `DBManyLocker G(group.value.lock)`, groupsource.cpp:490-503).
-        //
-        // CRITICAL: an atomic group MUST NOT re-lock a member record
-        // inside `read_member` — `lock_group_records_read` (this file,
-        // `:637-660`) only resolves each member to a bare
-        // `Arc<RecordCell>`; no guard is held
-        // yet at that point. The real `parking_lot::RwLockReadGuard`s
-        // are taken synchronously, all at once, in the loop below (this
-        // file, `:946-956`) into `guard_map`, with the advisory
-        // `_many_guard` gate already held to keep writers out for that
-        // window.
-        // parking_lot's `RwLock` is task-fair: a reader blocks if a
-        // writer is already waiting, even though the lock is logically
-        // free for reads, so recursively acquiring a read lock on a
-        // record already in `guard_map` can deadlock — a writer
-        // queued after that guard was taken would make a second
-        // `.read()` on the same record block behind the writer, which
-        // itself blocks behind the still-held first guard. So the
-        // atomic path resolves every member through
-        // `read_member_locked` against `guard_map` and never calls
-        // `.read()`/`.write()` on a member record a second time.
         if atomic {
-            // Resolve every member's backing record handle BEFORE the gate is
-            // taken. `lock_group_records_read` takes no per-record lock and
-            // reads nothing the gate protects: it looks the names up in the
-            // database's own `records`/`aliases` maps and clones the `Arc`s
-            // (`database/mod.rs:1801-1807`), which are mutated only under
-            // `registration_mutex` (`mod.rs:1411`, `:1547`), never under the
-            // per-record advisory gate. Hoisting it above the gate therefore
-            // leaves the gate-held region below with zero `.await`s, which is
-            // what lets that gate become a blocking priority-inheritance lock.
-            let member_guards = lock_group_records_read(&self.db, &self.def.channels).await;
-
-            // C-parity: pvxs's `onGet` takes `DBManyLocker G(group.value.lock)`
-            // — the SAME `DBManyLock` the atomic PUT holds
-            // (`groupsource.cpp:492` onGet vs `:621` onPutGroup). Take the
-            // `lock_records` advisory gate over every member record BEFORE the
-            // per-record read guards below, so this atomic GET is mutually
-            // exclusive with a concurrent atomic group PUT (which also takes
-            // `lock_records`, `group.rs:1460`) and with a plain single-record
-            // write (which takes the same per-record gate via `lock_record`,
-            // `field_io.rs:630`). Every writer takes the advisory gate before
-            // its `RwLock` write guard, so while this GET owns the gate set no
-            // writer can hold any member's write guard — the incremental
-            // read-guard acquisition below becomes uncontended and consistent.
-            // Without this gate that incremental acquisition left a window: a
-            // write-preferring writer could update
-            // a later-sorted member between this GET's read of an earlier one,
-            // yielding a torn snapshot (B updated, A stale) that defeats the
-            // `atomic` flag — the GET-side twin of the PUT-side BR-R15 gap.
-            let _many_guard = self.db.lock_many(self.def.record_locks.all());
+            // The same locks the atomic PUT holds (`groupsource.cpp:492` onGet,
+            // `:621` onPutGroup), and every other write to a member's record.
+            let (_many_guard, member_records) =
+                lock_group_records(&self.db, self.def.record_locks.all());
 
             // Every member's link-backed metadata, resolved while the gate is
             // held (so it is as consistent with the values as the atomic read
@@ -1487,7 +1518,7 @@ impl GroupChannel {
             let member_backings: HashMap<
                 &[u8],
                 std::collections::HashMap<String, epics_base_rs::server::database::LinkMetadata>,
-            > = member_guards
+            > = member_records
                 .iter()
                 .filter(|(name, rec)| {
                     self.def
@@ -1498,17 +1529,12 @@ impl GroupChannel {
                 .map(|(name, rec)| (&name[..], self.db.resolve_link_backed_metadata(rec)))
                 .collect();
 
-            // Acquire every backing record's read guard synchronously, in the
-            // sorted order `member_guards` already carries. The advisory
-            // `_many_guard` gate (held above over the same set) keeps every writer
-            // out of its write guard for this window, so this acquisition is
-            // uncontended and deadlock-free; the guards are consumed synchronously
-            // by `read_member_locked` below and never held across an await.
+            // Each of these re-enters a set `_many_guard` holds.
             let guards: Vec<(
                 &[u8],
                 &epics_base_rs::server::record::RecordCell,
                 epics_base_rs::server::record::RecordRef<'_>,
-            )> = member_guards
+            )> = member_records
                 .iter()
                 .map(|(name, rec)| (&name[..], &**rec, rec.read()))
                 .collect();
@@ -1587,9 +1613,8 @@ impl GroupChannel {
 
     /// Read a single member's value from the database. Used by the
     /// non-atomic `read_group` path: it locks the backing record
-    /// itself (no pre-held guard exists). The atomic path MUST use
-    /// [`Self::read_member_locked`] instead — see the deadlock note
-    /// in `read_group`.
+    /// itself (no pre-held guard exists). The atomic path uses
+    /// [`Self::read_member_locked`] instead.
     async fn read_member(
         &self,
         member: &MemberChannel,
@@ -1630,8 +1655,7 @@ impl GroupChannel {
 
     /// Read a single member's value against a record instance that the
     /// caller already holds a read guard on. The atomic `read_group`
-    /// path uses this so it never re-locks a record whose guard is
-    /// held by `lock_group_records_read` (recursive-read deadlock).
+    /// path uses this, on the records [`lock_group_records`] looked up.
     fn read_member_locked(
         &self,
         member: &MemberChannel,
@@ -1699,7 +1723,7 @@ impl GroupChannel {
         match member.def.mapping {
             FieldMapping::Scalar => {
                 let mut snapshot = member
-                    .snapshot_in(instance, view, backing)
+                    .snapshot_in(instance, &addr, view, backing)
                     .ok_or_else(not_found)?;
                 if let Some(log) = log {
                     member.write_log_over(&mut snapshot, log, view);
@@ -1717,17 +1741,17 @@ impl GroupChannel {
                     instance.qtime_nsec_mask(),
                 )))
             }
-            FieldMapping::Plain => {
+            FieldMapping::Plain | FieldMapping::Any => {
                 let value = log
                     .and_then(|log| member.log_value(log, view))
-                    .or_else(|| member.read_with(instance, view))
+                    .or_else(|| member.read_with(instance, &addr, view))
                     .ok_or_else(not_found)?;
                 // The bare leaf renders through the same classifier the
                 // introspection uses, so the value can never be a shape the
                 // advertised descriptor does not describe (R18-26: a
                 // long-string member shipped `ScalarArray(bytes)` under a
                 // `Scalar(Byte)` descriptor).
-                Ok(pvif::BareLeaf::of_channel(
+                let leaf = pvif::BareLeaf::of_channel(
                     &addr,
                     &member.field,
                     Some(&value),
@@ -1735,11 +1759,22 @@ impl GroupChannel {
                     view,
                     &member.value_filters,
                 )
-                .value(&value))
+                .value(&value);
+                if member.def.mapping == FieldMapping::Plain {
+                    return Ok(leaf);
+                }
+                // `anyType` (`ioc/field.cpp:38-45`) never asks for the
+                // format, so pvxs serves a text channel's `any` as
+                // `int8_t[]`; here it stays the string a plain member is.
+                let desc = leaf.wire_descriptor();
+                Ok(PvField::Variant(Box::new(VariantValue {
+                    desc,
+                    value: leaf,
+                })))
             }
             FieldMapping::Meta => {
                 let mut snapshot = member
-                    .snapshot_in(instance, view, backing)
+                    .snapshot_in(instance, &addr, view, backing)
                     .ok_or_else(not_found)?;
                 if let Some(log) = log {
                     member.write_log_over(&mut snapshot, log, view);
@@ -1760,30 +1795,6 @@ impl GroupChannel {
                     )),
                 ));
                 Ok(PvField::Structure(meta))
-            }
-            FieldMapping::Any => {
-                let value = log
-                    .and_then(|log| member.log_value(log, view))
-                    .or_else(|| member.read_with(instance, view))
-                    .ok_or_else(not_found)?;
-                // pvxs serves `+type:"any"` as a PVA `any` slot whose
-                // payload carries the concrete DB field type: `IOCSource::
-                // get` allocates `anyType.cloneEmpty()` and writes the
-                // scalar/array value into it (iocsource.cpp:335-349). Wrap
-                // the converted value in a Variant tagged with its own
-                // wire-faithful descriptor so the slot decodes as `any`,
-                // not a fixed scalar.
-                //
-                // `anyType` is settled by the SAME element-count predicate
-                // every other leaf takes (`ioc/field.cpp:38-45`), so it is
-                // asked of the classifier rather than read off the stored
-                // variant — a one-element array field's `any` payload is a
-                // scalar, exactly as its plain and scalar members are.
-                let pv =
-                    pvif::BareLeaf::any_payload_of_channel(&addr, &value, &member.value_filters)
-                        .value(&value);
-                let desc = pv.wire_descriptor();
-                Ok(PvField::Variant(Box::new(VariantValue { desc, value: pv })))
             }
             // Proc, Structure, Const handled by early return above
             FieldMapping::Proc | FieldMapping::Structure | FieldMapping::Const => unreachable!(),
@@ -2236,16 +2247,6 @@ impl GroupChannel {
         atomic_override: Option<bool>,
         log: &RemoteLog,
     ) -> BridgeResult<()> {
-        if !self.access.can_write(self.def.name.as_bytes()).await {
-            // Group-level ACF gate (the per-member gate below mirrors pvxs's
-            // per-field SecurityClient). Both are write-ACF denials, so both
-            // carry pvxs's `doFieldPreProcessing` text (iocsource.cpp:385).
-            return Err(super::put_status::put_not_permitted(&format!(
-                "write denied for group {} (user='{}' host='{}')",
-                self.def.name, self.access.creds.user, self.access.creds.host
-            )));
-        }
-
         // pvxs `putGroupField` (groupsource.cpp:554-561) computes
         // `marked && !putable` per group field and, when the client marked a
         // field the group cannot write (`+putorder` absent ⇒ `putOrder ==
@@ -2753,12 +2754,6 @@ impl super::provider::Channel for GroupChannel {
     }
 
     async fn get(&self, request: &PvStructure) -> BridgeResult<PvStructure> {
-        if !self.access.can_read(self.def.name.as_bytes()).await {
-            return Err(BridgeError::PutRejected(format!(
-                "read denied for group {} (user='{}' host='{}')",
-                self.def.name, self.access.creds.user, self.access.creds.host
-            )));
-        }
         // pvRequest can override the group default atomicity.
         let atomic = super::channel::atomic_from_pv_request(request).unwrap_or(self.def.atomic);
         let full = self.read_group_atomic(atomic).await?;
@@ -2904,15 +2899,12 @@ impl GroupChannel {
     pub async fn create_monitor(&self) -> BridgeResult<GroupMonitor> {
         // Read enforcement: deny monitor creation when the client lacks
         // read access. start() also re-checks defensively.
-        if !self.access.can_read(self.def.name.as_bytes()).await {
-            return Err(BridgeError::PutRejected(format!(
-                "monitor create denied for group {} (user='{}' host='{}')",
-                self.def.name, self.access.creds.user, self.access.creds.host
-            )));
-        }
-        Ok(GroupMonitor::new(self.db.clone(), self.def.clone())
+        self.check_read().await?;
+        let mut monitor = GroupMonitor::new(self.db.clone(), self.def.clone())
             .with_access(self.access.clone())
-            .with_pump(self.pump.clone()))
+            .with_pump(self.pump.clone());
+        monitor.read_right = self.read_right.clone();
+        Ok(monitor)
     }
 }
 
@@ -2965,8 +2957,12 @@ pub struct GroupMonitor {
     /// The ring the drain posts assembled updates into, until
     /// [`Self::take_updates`] hands it to the PVA server.
     updates: Option<MonitorRing<MonitorUpdate>>,
+    /// The update `poll` asks the read right for, kept here so that a caller
+    /// who gives up on the answer loses none.
+    judging: Option<MonitorUpdate>,
     /// Access control context propagated from the parent GroupChannel.
     access: super::provider::AccessContext,
+    read_right: Arc<ReadRight>,
     /// The NEGOTIATED monitor queue limit the PVA server resolved for this
     /// operation (`MonitorOptions::queue_size` == pvxs `stats.limitQueue`).
     /// Stamped into every monitor value's `record._options.queueSize` via
@@ -3001,7 +2997,9 @@ impl GroupMonitor {
             members: Vec::new(),
             delivery: None,
             updates: None,
+            judging: None,
             access: super::provider::AccessContext::allow_all(),
+            read_right: Arc::default(),
             queue_limit: epics_pva_rs::server_native::source::DEFAULT_MONITOR_QUEUE_LIMIT,
         }
     }
@@ -3017,6 +3015,7 @@ impl GroupMonitor {
     /// Inject an access control context. Called by `GroupChannel::create_monitor`.
     pub fn with_access(mut self, access: super::provider::AccessContext) -> Self {
         self.access = access;
+        self.read_right = Arc::default();
         self
     }
 
@@ -3239,14 +3238,23 @@ impl super::provider::PvaMonitor for GroupMonitor {
             return Ok(());
         }
 
+        // Create a reusable GroupChannel once (instead of per-event in the
+        // drain), under the client's access context.
+        //
+        // The monitor stamp carries the per-operation negotiated queue limit,
+        // so every monitor value stamps `record._options.queueSize` with the
+        // depth the subscription actually got (pvxs `groupsource.cpp:404`
+        // `stats.limitQueue`). The drain's delivery clones this channel, so
+        // the seed and every drained update share one stamping by
+        // construction.
+        let mut group_channel = GroupChannel::new(self.db.clone(), self.def.clone())
+            .with_access(self.access.clone())
+            .with_monitor_stamp(self.queue_limit);
+        group_channel.read_right = self.read_right.clone();
+
         // Read enforcement: refuse to spin up upstream subscriptions
         // for a client that lacks read permission on this group.
-        if !self.access.can_read(self.def.name.as_bytes()).await {
-            return Err(BridgeError::PutRejected(format!(
-                "monitor read denied for group {} (user='{}' host='{}')",
-                self.def.name, self.access.creds.user, self.access.creds.host
-            )));
-        }
+        group_channel.check_read().await?;
 
         // Resolve every member's property mask once, before the first event
         // can arrive — which leaves that member's channel actually supplies
@@ -3260,20 +3268,6 @@ impl super::provider::PvaMonitor for GroupMonitor {
             }
             props
         };
-
-        // Create a reusable GroupChannel once (instead of per-event in the
-        // drain). Propagate the same access context so any subsequent reads
-        // triggered by trigger evaluation also honor read enforcement.
-        //
-        // The monitor stamp carries the per-operation negotiated queue limit,
-        // so every monitor value stamps `record._options.queueSize` with the
-        // depth the subscription actually got (pvxs `groupsource.cpp:404`
-        // `stats.limitQueue`). The drain's delivery clones this channel, so
-        // the seed and every drained update share one stamping by
-        // construction.
-        let group_channel = GroupChannel::new(self.db.clone(), self.def.clone())
-            .with_access(self.access.clone())
-            .with_monitor_stamp(self.queue_limit);
 
         // The update ring's capacity is the negotiated queue limit; on
         // overflow the newest update replaces the tail in place (C monitor
@@ -3351,17 +3345,18 @@ impl super::provider::PvaMonitor for GroupMonitor {
             };
             // The member's `$` render runs on its entries as on a
             // single-record monitor's, so a value event's log is served as is.
-            let dollar = self
+            let addr = self
                 .db
                 .get_record(&member.record)
-                .and_then(|rec| member.addr(&self.db, &rec))
+                .and_then(|rec| member.addr(&self.db, &rec));
+            let dollar = addr
                 .and_then(|addr| member.view_in(&addr))
                 .and_then(pvif::View::dollar);
             match self.pump.attach(
                 &self.db,
                 &member.pv_name,
                 value_mask,
-                &member.value_filters,
+                &member.open(&member.value_filters, addr.as_ref()),
                 dollar,
                 super::group_pump::MemberDelivery {
                     group: delivery.clone(),
@@ -3395,7 +3390,7 @@ impl super::provider::PvaMonitor for GroupMonitor {
                     &self.db,
                     &member.pv_name,
                     prop_mask,
-                    &member.property_filters,
+                    &member.open(&member.property_filters, addr.as_ref()),
                     dollar,
                     super::group_pump::MemberDelivery {
                         group: delivery.clone(),
@@ -3441,8 +3436,17 @@ impl super::provider::PvaMonitor for GroupMonitor {
         // so `recv()` cannot read end-of-stream early — pvxs keeps an
         // all-const subscription open until the client cancels
         // (groupsource.cpp:241-298). `None` therefore means teardown
-        // (`stop()` / `take_updates()`) — never "no member events left".
-        let update = self.updates.as_mut()?.recv().await?;
+        // (`stop()` / `take_updates()` / a lost read right) — never "no
+        // member events left".
+        let updates = self.updates.as_mut()?;
+        if self.judging.is_none() {
+            self.judging = Some(updates.recv().await?);
+        }
+        if !self.group_channel.as_ref()?.may_read().await {
+            self.stop().await;
+            return None;
+        }
+        let update = self.judging.take()?;
         let PvField::Structure(value) = update.value.into_owned() else {
             unreachable!("the group drain posts the group structure");
         };
@@ -3461,6 +3465,7 @@ impl super::provider::PvaMonitor for GroupMonitor {
         // holds it. A later poll() sees `updates == None` and reports
         // teardown.
         self.updates = None;
+        self.judging = None;
         self.members.clear();
         self.delivery = None;
 
@@ -5839,8 +5844,7 @@ mod tests {
             "v": {"+type": "plain", "+channel": "MSG:rec.VAL", "+putorder": 0}
         } }"#;
 
-        // "Put not permitted" — per-member ACF denial (the group PV itself is
-        // writable, the member's backing channel is not).
+        // "Put not permitted" — per-member ACF denial.
         let member_denied = GroupChannel::new(db.clone(), group_of(putable)).with_access(
             AccessContext::with_identity(
                 Arc::new(DenyChannel("MSG:rec.VAL")),
@@ -5854,19 +5858,17 @@ mod tests {
             .expect_err("per-member ACF must reject");
         assert_eq!(wire_message(&err), "Put not permitted");
 
-        // "Put not permitted" — group-level ACF denial.
-        let group_denied = GroupChannel::new(db.clone(), group_of(putable)).with_access(
-            AccessContext::with_identity(
+        // A denial by the group's name refuses nothing: only members have
+        // rights.
+        GroupChannel::new(db.clone(), group_of(putable))
+            .with_access(AccessContext::with_identity(
                 Arc::new(DenyChannel("MSG:GRP")),
                 "alice".into(),
                 "host1".into(),
-            ),
-        );
-        let err = group_denied
+            ))
             .put(&v)
             .await
-            .expect_err("group-level ACF must reject");
-        assert_eq!(wire_message(&err), "Put not permitted");
+            .expect("a group has no write right of its own");
 
         // "Unable to put value: Field Disabled: S_db_putDisabled" — the
         // member's backing record is DISP-disabled (doPreProcessing).
@@ -5880,6 +5882,184 @@ mod tests {
             wire_message(&err),
             "Unable to put value: Field Disabled: S_db_putDisabled"
         );
+    }
+
+    /// Refuses the read of one channel name and counts what it is asked.
+    struct NoRead(&'static str, Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl super::super::provider::AccessControl for NoRead {
+        async fn can_read(&self, channel: &[u8], _: &[u8], _: &str) -> bool {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            channel != self.0.as_bytes()
+        }
+    }
+
+    /// `RR:G` shows `a` and the metadata of `m`, processes `p`, and has a
+    /// member without a channel.
+    async fn rights_group() -> super::super::provider::BridgeProvider {
+        use epics_base_rs::server::records::ai::AiRecord;
+
+        let db = Arc::new(PvDatabase::new());
+        for name in ["RR:a", "RR:m", "RR:p"] {
+            db.add_record(name, Box::new(AiRecord::new(1.0)))
+                .await
+                .unwrap();
+        }
+        let provider = super::super::provider::BridgeProvider::new(db);
+        provider
+            .load_group_config(
+                r#"{ "RR:G": {
+                    "a": {"+type": "plain", "+channel": "RR:a.VAL", "+putorder": 0},
+                    "":  {"+type": "meta", "+channel": "RR:m.VAL"},
+                    "p": {"+type": "proc", "+channel": "RR:p.VAL"},
+                    "s": {"+type": "structure", "+id": "some/id:1.0"}
+                } }"#,
+            )
+            .expect("load group");
+        assert_eq!(provider.process_groups().await, 1);
+        provider
+    }
+
+    async fn rights_channel(provider: &super::super::provider::BridgeProvider) -> GroupChannel {
+        provider
+            .create_group_channel_with_creds(b"RR:G", Default::default())
+            .await
+            .expect("RR:G")
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn a_group_is_read_by_the_right_of_every_shown_member() {
+        use super::super::provider::PvaMonitor;
+        use epics_pva_rs::pvdata::ScalarValue;
+
+        let provider = rights_group().await;
+        let request = PvStructure::new("");
+        let mut open = rights_channel(&provider)
+            .await
+            .create_monitor()
+            .await
+            .unwrap();
+        open.start().await.unwrap();
+        for (unreadable, refused) in [
+            ("RR:G", false),
+            ("RR:p.VAL", false),
+            ("RR:a.VAL", true),
+            ("RR:m.VAL", true),
+        ] {
+            provider.set_access_control(Arc::new(NoRead(unreadable, Default::default())));
+            let group = rights_channel(&provider).await;
+            let read = group.get(&request).await;
+            assert_eq!(read.is_err(), refused, "{unreadable}: {read:?}");
+            assert_eq!(group.read_flat(None).await.is_err(), refused);
+            assert_eq!(group.create_monitor().await.is_err(), refused);
+            assert_eq!(open.seed().await.is_none(), refused);
+            if let Err(e) = read {
+                assert!(!e.to_string().contains(unreadable), "{e}");
+            }
+
+            let mut v = PvStructure::new("structure");
+            v.set("a", PvField::Scalar(ScalarValue::Double(2.0)));
+            group.put(&v).await.expect("a put asks for no read right");
+        }
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn a_groups_name_is_in_no_access_security_group() {
+        use super::super::provider::AcfAccessControl;
+        use epics_base_rs::server::access_security::parse_acf;
+        use epics_base_rs::types::EpicsValue;
+        use epics_pva_rs::pvdata::ScalarValue;
+
+        let provider = rights_group().await;
+        let db = provider.database().clone();
+        for (record, asg) in [("RR:a", "OP"), ("RR:m", "RO")] {
+            db.put_record_field_from_ca(record, "ASG", EpicsValue::String(asg.into()))
+                .await
+                .unwrap();
+        }
+        provider.set_access_control(Arc::new(AcfAccessControl::new(db.clone())));
+        for default in ["NONE", "READ"] {
+            let acf = format!(
+                "ASG(DEFAULT) {{ RULE(1, {default}) }} \
+                 ASG(OP) {{ RULE(1, WRITE) }} ASG(RO) {{ RULE(1, READ) }}"
+            );
+            db.acf().store(Some(Arc::new(parse_acf(&acf).unwrap())));
+            let group = rights_channel(&provider).await;
+            group
+                .get(&PvStructure::new(""))
+                .await
+                .unwrap_or_else(|e| panic!("DEFAULT {default}: {e}"));
+            let mut v = PvStructure::new("structure");
+            v.set("a", PvField::Scalar(ScalarValue::Double(2.0)));
+            group
+                .put(&v)
+                .await
+                .unwrap_or_else(|e| panic!("DEFAULT {default}: {e}"));
+        }
+    }
+
+    /// The generation of the rules and the errlog are the process's.
+    #[epics_base_rs::epics_test]
+    async fn a_groups_read_right_is_judged_and_told_once_per_change() {
+        use super::super::provider::PvaMonitor;
+        use std::sync::atomic::Ordering;
+
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let provider = rights_group().await;
+        let request = PvStructure::new("");
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        provider.set_access_control(Arc::new(NoRead("", asked.clone())));
+        let group = rights_channel(&provider).await;
+        for _ in 0..3 {
+            group.get(&request).await.unwrap();
+        }
+        let mut monitor = group.create_monitor().await.unwrap();
+        monitor.start().await.unwrap();
+        assert_eq!(asked.load(Ordering::Relaxed), 2, "one question per member");
+
+        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+        for change in 1..=2 {
+            provider.set_access_control(Arc::new(NoRead("RR:a.VAL", asked.clone())));
+            asked.store(0, Ordering::Relaxed);
+            for _ in 0..3 {
+                group.get(&request).await.unwrap_err();
+            }
+            assert_eq!(asked.load(Ordering::Relaxed), 2, "change {change}");
+            rights_channel(&provider)
+                .await
+                .get(&request)
+                .await
+                .unwrap_err();
+        }
+        monitor.stop().await;
+        let line = "group RR:G: not readable for a client without read access \
+                    to member 'a' (RR:a.VAL)\n";
+        assert_eq!(errlog.finish(), [line, line]);
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn a_put_to_one_group_field_asks_for_its_members_write_right() {
+        use epics_base_rs::types::EpicsValue;
+
+        struct NoWrite(&'static str);
+        #[async_trait::async_trait]
+        impl super::super::provider::AccessControl for NoWrite {
+            async fn can_write(&self, channel: &[u8], _: &[u8], _: &str) -> bool {
+                channel != self.0.as_bytes()
+            }
+        }
+
+        let provider = rights_group().await;
+        for (unwritable, refused) in [("RR:G", false), ("RR:a.VAL", true)] {
+            provider.set_access_control(Arc::new(NoWrite(unwritable)));
+            let put = provider
+                .put_group_field("RR:G", "a", EpicsValue::Double(3.0), b"alice", "host1")
+                .await;
+            assert_eq!(put.is_err(), refused, "{unwritable}: {put:?}");
+        }
     }
 
     /// A NOMOD member is refused by `dbPut`, the put itself: pvxs's prep pass
@@ -6839,7 +7019,7 @@ mod tests {
     /// (`:621`). Holding one member's gate externally must block the atomic
     /// GET from entering its read loop, and the GET must complete once the
     /// gate is released. Pre-fix the atomic GET took only per-record `RwLock`
-    /// read guards incrementally via `lock_group_records_read` and never
+    /// read guards incrementally and never
     /// `lock_records`, so a concurrent writer could slip a later-sorted
     /// member write between this GET's read of an earlier one — the torn
     /// snapshot the `atomic` flag exists to prevent (GET-side twin of
@@ -6883,6 +7063,65 @@ mod tests {
                 assert_eq!(*v, 0.0)
             }
             other => panic!("member b: expected Double(0.0), got {other:?}"),
+        }
+    }
+
+    /// An atomic GET reads the record a member's name leads to once it has
+    /// the group's locks. The one it led to before is behind a set the GET
+    /// does not hold.
+    #[test]
+    fn an_atomic_get_reads_a_member_led_elsewhere_while_it_waited() {
+        use epics_base_rs::runtime::task::test_block_on;
+        use epics_base_rs::server::records::ai::AiRecord;
+        use epics_pva_rs::pvdata::ScalarValue::Double;
+
+        let ai = |val| Box::new(AiRecord::new(val));
+        let db = Arc::new(PvDatabase::new());
+        test_block_on(async {
+            for (name, val) in [("A", 0.0), ("R0", 0.0), ("R1", 1.0)] {
+                db.add_record(name, ai(val)).await.unwrap();
+            }
+            db.add_alias("M", "R0").await.unwrap();
+        });
+        let cfg = r#"{"MOVED:GRP": {"+atomic": true,
+            "a": {"+type": "plain", "+channel": "A.VAL"},
+            "m": {"+type": "plain", "+channel": "M.VAL"}}}"#;
+        let mut defs = super::super::group_config::parse_group_config(cfg).unwrap();
+        let def = defs.pop().unwrap();
+
+        // A GET that begins late looks M up after the move and passes either
+        // way, so the move is made more than once.
+        for round in 0..100 {
+            let (from, to) = (round % 2, (round + 1) % 2);
+            let from_name = format!("R{from}");
+            let a = db.lock_record("A");
+            let channel = GroupChannel::new(db.clone(), def.clone());
+            let (tell, told) = std::sync::mpsc::channel();
+            let get = std::thread::spawn(move || {
+                tell.send(None).unwrap();
+                tell.send(Some(test_block_on(channel.read_group())))
+                    .unwrap();
+            });
+            assert!(told.recv().unwrap().is_none());
+            test_block_on(async {
+                assert!(db.remove_record(&from_name).await);
+                db.add_record(&from_name, ai(f64::from(from)))
+                    .await
+                    .unwrap();
+                db.add_alias("M", format!("R{to}")).await.unwrap();
+            });
+            drop(a);
+            let read = told
+                .recv_timeout(fact_budget::FACT_BUDGET)
+                .expect("the GET never answered")
+                .unwrap()
+                .unwrap();
+            get.join().unwrap();
+            assert_eq!(
+                get_nested_field(&read, "m").as_deref(),
+                Some(&PvField::Scalar(Double(f64::from(to)))),
+                "round {round}"
+            );
         }
     }
 
@@ -7328,6 +7567,80 @@ mod tests {
                 "`[1:2]` must slice the member to 2 elements, got {v:?}"
             ),
             other => panic!("member 'w' must be a scalar array, got {other:?}"),
+        }
+    }
+
+    /// `arr` on a member goes by the elements its channel has room for, not
+    /// by the one its value holds (`arr.c:148`), in the group's get and in
+    /// its updates. `softIocPVX` serves the member empty.
+    #[epics_base_rs::epics_test]
+    async fn arr_slices_a_member_that_holds_one_element() {
+        use super::super::provider::PvaMonitor;
+        use epics_base_rs::server::records::waveform::WaveformRecord;
+        use epics_base_rs::types::EpicsValue;
+        use epics_pva_rs::ScalarValue;
+
+        let db = Arc::new(PvDatabase::new());
+        db.add_record(
+            "ONE:wf",
+            Box::new(WaveformRecord::new(8, DbFieldType::Double)),
+        )
+        .await
+        .unwrap();
+        let cfg = r#"{
+            "ONE:GRP": {
+                "w": {"+type": "plain", "+channel": "ONE:wf.VAL[1:2]"},
+                "one": {"+type": "plain", "+channel": "ONE:wf.VAL[-2:-1]"}
+            }
+        }"#;
+        let def = super::super::group_config::parse_group_config(cfg)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let members = |group: &PvStructure| {
+            ["w", "one"].map(|m| match get_nested_field(group, m).as_deref() {
+                Some(PvField::ScalarArrayTyped(v)) => {
+                    (0..v.len()).filter_map(|i| v.get(i)).collect::<Vec<_>>()
+                }
+                other => panic!("member '{m}' must be a scalar array, got {other:?}"),
+            })
+        };
+        let doubles = |v: &[f64]| {
+            v.iter()
+                .map(|d| ScalarValue::Double(*d))
+                .collect::<Vec<_>>()
+        };
+        let put = async |held: Vec<f64>| {
+            db.put_record_field_from_ca("ONE:wf", "VAL", EpicsValue::DoubleArray(held.into()))
+                .await
+                .unwrap();
+        };
+        put(vec![1.0, 2.0, 3.0]).await;
+        let full = [doubles(&[2.0, 3.0]), doubles(&[2.0, 3.0])];
+        let of_one = [doubles(&[]), doubles(&[7.0])];
+
+        let mut mon = GroupMonitor::new(db.clone(), def.clone());
+        mon.start().await.expect("the group monitor starts");
+        let channel = GroupChannel::new(db.clone(), def);
+        for (held, before, after) in [
+            (vec![7.0], &full, &of_one),
+            (vec![1.0, 2.0, 3.0], &of_one, &full),
+        ] {
+            put(held).await;
+            let read = channel.read_group().await.expect("group GET");
+            assert_eq!(&members(&read), after);
+            loop {
+                let update =
+                    epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, mon.poll())
+                        .await
+                        .expect("the put updates the group")
+                        .expect("an open monitor");
+                let update = members(&update.value);
+                if &update == after {
+                    break;
+                }
+                assert_eq!(&update, before);
+            }
         }
     }
 

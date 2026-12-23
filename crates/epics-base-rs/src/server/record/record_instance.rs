@@ -795,11 +795,8 @@ impl PactExit {
         PactExit { restart_pending }
     }
 
-    /// Fold two releases of the same cycle into one token.
-    ///
-    /// A simulated SDLY continuation releases PACT in its simulation arm and
-    /// again at the `is_continuation` arm; one restart check covers both, so
-    /// either half owing a restart makes the folded token owe one.
+    /// Fold two tokens of the same cycle into one: one restart check covers
+    /// both, so either half owing a restart makes the folded token owe one.
     pub(crate) fn merge(self, other: PactExit) -> PactExit {
         PactExit {
             restart_pending: self.restart_pending || other.restart_pending,
@@ -1191,9 +1188,11 @@ impl ProcessPlan {
         multi_input_is_db_get_link: true,
         multi_inputs_read_native: true,
         dispatches_generic_multi_output: false,
+        picks_multi_output_buffer: false,
         has_multi_input_links: false,
         narrows_input_links: false,
         output_stage: false,
+        outputs_are_pairs: false,
         fetches_dol_closed_loop: false,
         soft_channel_skips_convert: true,
         has_goto_continue: false,
@@ -1232,9 +1231,11 @@ impl ProcessPlan {
             multi_input_is_db_get_link,
             multi_inputs_read_native,
             dispatches_generic_multi_output,
+            picks_multi_output_buffer,
             has_multi_input_links,
             narrows_input_links,
             output_stage,
+            outputs_are_pairs,
             fetches_dol_closed_loop,
             soft_channel_skips_convert,
             has_goto_continue,
@@ -1267,9 +1268,11 @@ impl ProcessPlan {
             && multi_input_is_db_get_link == p.multi_input_is_db_get_link
             && multi_inputs_read_native == p.multi_inputs_read_native
             && dispatches_generic_multi_output == p.dispatches_generic_multi_output
+            && picks_multi_output_buffer == p.picks_multi_output_buffer
             && has_multi_input_links == p.has_multi_input_links
             && narrows_input_links == p.narrows_input_links
             && output_stage == p.output_stage
+            && outputs_are_pairs == p.outputs_are_pairs
             && fetches_dol_closed_loop == p.fetches_dol_closed_loop
             && soft_channel_skips_convert == p.soft_channel_skips_convert
             && has_goto_continue == p.has_goto_continue
@@ -1284,19 +1287,44 @@ impl ProcessPlan {
             && can_device_write == p.can_device_write
     }
 
+    /// The plan of a pass that finds PACT set: what C reads in `process()`'s
+    /// `if (!prec->pact)` arm (`fetch_values`, `checkLinks`, the closed-loop
+    /// DOL) belongs to the pass that started the cycle.
+    #[cold]
+    pub(crate) fn resumed(&self) -> Self {
+        use crate::server::record::CycleHooks;
+        Self {
+            sel_nvl: false,
+            string_input: false,
+            resolves_subroutine_from_link: false,
+            fetches_dol_closed_loop: false,
+            hooks: self
+                .hooks
+                .without(CycleHooks::PRE_INPUT.union(CycleHooks::LINK_CHECK)),
+            ..*self
+        }
+    }
+
     /// The answers, asked of the record type once. Pure in the record's
     /// type: every input is a `Record` method or a table keyed on its name,
     /// so the plan is the same whenever it is built.
     pub(crate) fn of(record: &dyn Record) -> Self {
+        use crate::server::record::{CycleHooks, StampPoint};
         let rtype = record.record_type();
+        let hooks = record.cycle_hooks();
+        let stamp_point = if hooks.has(CycleHooks::OUTPUTS_FIRST) {
+            StampPoint::AfterLinkWrites
+        } else {
+            record.stamp_point()
+        };
         let simm = field_desc_of(record, "SIMM")
             .is_some()
             .then(|| SimmBlock::of(record));
-        let output_stage = record.can_device_write()
+        let other_output = record.can_device_write()
             || field_desc_of(record, "OUT").is_some()
             || field_desc_of(record, "OEVT").is_some()
             || crate::server::database::multi_output_dispatch_owned(rtype)
-            || record.declares_multi_output_links()
+            || record.declares_output_time_input_links()
             // An INPUT type's simulation substitutes its read and
             // returns before the body; only an output type's SIOL write
             // reaches this stage.
@@ -1331,23 +1359,25 @@ impl ProcessPlan {
             dispatches_generic_multi_output: !crate::server::database::multi_output_dispatch_owned(
                 rtype,
             ) && record.declares_multi_output_links(),
+            picks_multi_output_buffer: record.declares_multi_output_links()
+                && record.picks_multi_output_buffer(),
             has_multi_input_links: !record.multi_input_links().is_empty(),
             narrows_input_links: record.narrows_input_links(),
-            output_stage,
+            output_stage: other_output || record.declares_multi_output_links(),
+            outputs_are_pairs: record.declares_multi_output_links()
+                && !other_output
+                && !record.redecides_after_output()
+                && field_desc_of(record, "IVOA").is_none(),
             fetches_dol_closed_loop: record.fetches_dol_closed_loop(),
             soft_channel_skips_convert: record.soft_channel_skips_convert(),
             has_goto_continue: record.has_goto_continue(),
             posts_output_event: field_desc_of(record, "OEVT").is_some(),
             reads_links_at_output: record.declares_output_time_input_links(),
-            stamp_point: record.stamp_point(),
-            stamps_before_alarms: record.stamp_point()
-                == crate::server::record::StampPoint::BeforeAlarms,
-            reads_tsel_out_of_line: record.cycle_hooks().withholds_cycle_stamp()
-                || record.stamp_point().is_late(),
-            works_before_monitor: record
-                .cycle_hooks()
-                .has(crate::server::record::CycleHooks::HAND_POSTED)
-                || record.stamp_point() == crate::server::record::StampPoint::AfterLinkWrites,
+            stamp_point,
+            stamps_before_alarms: stamp_point == StampPoint::BeforeAlarms,
+            reads_tsel_out_of_line: hooks.withholds_cycle_stamp() || stamp_point.is_late(),
+            works_before_monitor: hooks.has(CycleHooks::HAND_POSTED)
+                || stamp_point == StampPoint::AfterLinkWrites,
             clears_udf: record.clears_udf(),
             soft_read_clears_udf: record.soft_read_clears_udf(),
             can_device_write: record.can_device_write(),
@@ -1574,7 +1604,6 @@ mod link_cache {
     /// dropped after the hold.
     pub(crate) struct PreparedCommonLink {
         pub(super) field: &'static str,
-        ftype: LinkFieldType,
         pub(super) text: PvString,
         pub(super) parsed: Arc<ParsedLink>,
         /// `dbParseLink`'s answer, which [`Self::relink`] leaves alone.
@@ -1650,7 +1679,6 @@ mod link_cache {
                 .map(Arc::new);
             Some(PreparedCommonLink {
                 field,
-                ftype,
                 tsel_is_time: time_source.is_some(),
                 parsed: time_source.unwrap_or_else(|| Arc::clone(&as_parsed)),
                 as_parsed,
@@ -1668,11 +1696,8 @@ mod link_cache {
 
         /// C `dbAddLink`'s view of the parse: `relink` answers what the link
         /// becomes in this IOC, `None` for unchanged.
-        pub(crate) fn relink(
-            &mut self,
-            relink: impl FnOnce(&ParsedLink, LinkFieldType) -> Option<ParsedLink>,
-        ) {
-            if let Some(parsed) = relink(&self.parsed, self.ftype) {
+        pub(crate) fn relink(&mut self, relink: impl FnOnce(&ParsedLink) -> Option<ParsedLink>) {
+            if let Some(parsed) = relink(&self.parsed) {
                 self.parsed = Arc::new(parsed);
             }
         }
@@ -1796,7 +1821,7 @@ mod link_cache {
     /// `dbPutFieldLink` re-parses. Never filled by a read, so a reader needs
     /// only `&self` and the record's read lock.
     #[derive(Debug, Default)]
-    pub(crate) struct LinkSlots(Vec<LinkSlot>, SimlLset);
+    pub(crate) struct LinkSlots(Vec<LinkSlot>, SimlLset, OutputsSet);
 
     /// Whether SIML's slot holds a link with `dbConst_lset` — the steady
     /// cycle's one SIML question ([`super::RecordInstance::siml_has_const_lset`]),
@@ -1813,6 +1838,42 @@ mod link_cache {
             SimlLset {
                 slot: u8::MAX,
                 const_lset: true,
+            }
+        }
+    }
+
+    /// Which slots are output links and which of those hold one, a bit a slot,
+    /// kept as [`SimlLset`] is: a record with no output wired is told so
+    /// without its table of outputs being walked
+    /// ([`LinkSlots::holds_an_output`]).
+    #[derive(Debug, Default)]
+    struct OutputsSet {
+        outputs: u64,
+        set: u64,
+    }
+
+    impl OutputsSet {
+        /// An output past the last bit has none to follow it by, so its type
+        /// always reads as one with an output set.
+        fn add(&mut self, i: usize, link: &ParsedLink) {
+            match 1u64.checked_shl(i as u32) {
+                Some(bit) => {
+                    self.outputs |= bit;
+                    self.follow(i, link);
+                }
+                None => {
+                    self.outputs = 0;
+                    self.set = u64::MAX;
+                }
+            }
+        }
+
+        fn follow(&mut self, i: usize, link: &ParsedLink) {
+            let bit = 1u64.checked_shl(i as u32).unwrap_or(0) & self.outputs;
+            if matches!(link, ParsedLink::None) {
+                self.set &= !bit;
+            } else {
+                self.set |= bit;
             }
         }
     }
@@ -1847,15 +1908,31 @@ mod link_cache {
         text: PvString,
     }
 
-    /// The first eight bytes of a field name, zero-padded: with the length, a
-    /// name of eight bytes or fewer IS its key, and a longer one is also
-    /// compared by name on a key match.
+    /// Eight bytes of a field name, by loads of a fixed width that overlap in
+    /// a shorter one: with the length, a name of eight bytes or fewer IS its
+    /// key, and a longer one is also compared by name on a key match.
     #[inline(always)]
     fn field_key(field: &str) -> u64 {
-        let mut b = [0u8; 8];
-        let n = field.len().min(8);
-        b[..n].copy_from_slice(&field.as_bytes()[..n]);
-        u64::from_le_bytes(b)
+        let b = field.as_bytes();
+        if let Some(b) = b.first_chunk::<8>() {
+            u64::from_le_bytes(*b)
+        } else if let (Some(a), Some(z)) = (b.first_chunk::<4>(), b.last_chunk::<4>()) {
+            u64::from(u32::from_le_bytes(*a)) | u64::from(u32::from_le_bytes(*z)) << 32
+        } else if let (Some(a), Some(z)) = (b.first(), b.last()) {
+            u64::from(*a) | u64::from(b[b.len() / 2]) << 8 | u64::from(*z) << 16
+        } else {
+            0
+        }
+    }
+
+    impl LinkSlot {
+        /// Whether this is the slot of `field`, whose [`field_key`] is `key`.
+        #[inline(always)]
+        fn is(&self, key: u64, field: &str) -> bool {
+            self.key == key
+                && self.field.len() == field.len()
+                && (field.len() <= 8 || self.field == field)
+        }
     }
 
     /// An unset link — most declared links — shares one allocation, and a
@@ -1910,10 +1987,12 @@ mod link_cache {
     /// moves it in ([`super::RecordInstance::put_link_field`]).
     pub(crate) struct PreparedLink {
         field: &'static str,
-        ftype: LinkFieldType,
         parsed: Arc<ParsedLink>,
         /// [`PreparedCommonLink`]'s.
         as_parsed: Arc<ParsedLink>,
+        /// The text `dbCommon` takes with the slot, for one of its links the
+        /// record stores.
+        common_text: Option<PvString>,
         #[cfg(debug_assertions)]
         text: PvString,
     }
@@ -1943,9 +2022,9 @@ mod link_cache {
             let parsed = parse(text.as_bytes(), ftype);
             Some(PreparedLink {
                 field: desc.name,
-                ftype,
                 as_parsed: Arc::clone(&parsed),
                 parsed,
+                common_text: is_common_link(desc.name).then(|| text.clone()),
                 #[cfg(debug_assertions)]
                 text: text.clone(),
             })
@@ -1961,6 +2040,14 @@ mod link_cache {
             (self.field, self.parsed, from)
         }
 
+        pub(crate) fn parsed(&self) -> &ParsedLink {
+            &self.parsed
+        }
+
+        pub(super) fn take_common_text(&mut self) -> Option<PvString> {
+            self.common_text.take()
+        }
+
         /// The parse before [`Self::relink`]: what C `dbPutFieldLink`
         /// creates its channel from, ahead of `dbAddLink`.
         pub(crate) fn as_parsed(&self) -> &ParsedLink {
@@ -1968,11 +2055,8 @@ mod link_cache {
         }
 
         /// [`PreparedCommonLink::relink`].
-        pub(crate) fn relink(
-            &mut self,
-            relink: impl FnOnce(&ParsedLink, LinkFieldType) -> Option<ParsedLink>,
-        ) {
-            if let Some(parsed) = relink(&self.parsed, self.ftype) {
+        pub(crate) fn relink(&mut self, relink: impl FnOnce(&ParsedLink) -> Option<ParsedLink>) {
+            if let Some(parsed) = relink(&self.parsed) {
                 self.parsed = Arc::new(parsed);
             }
         }
@@ -2019,7 +2103,7 @@ mod link_cache {
 
     impl<'a> PreparedLinks<'a> {
         /// Each link put of the batch parsed and relinked as a field put is
-        /// ([`PvDatabase::add_link`](crate::server::database::PvDatabase)).
+        /// ([`PvDatabase::relink`](crate::server::database::PvDatabase)).
         pub(crate) fn for_puts<'v>(
             db: &'a crate::server::database::PvDatabase,
             holder: &'a super::RecordCell,
@@ -2029,7 +2113,7 @@ mod link_cache {
                 .into_iter()
                 .map(|(field, value)| {
                     let mut link = PreparedLink::for_put(holder.rdes().fields, field, value)?;
-                    link.relink(|parsed, ftype| db.add_link(parsed, ftype));
+                    link.relink(|parsed| db.relink(parsed));
                     Some(link)
                 })
                 .collect();
@@ -2040,6 +2124,10 @@ mod link_cache {
                 links,
                 changes,
             }
+        }
+
+        pub(crate) fn iter(&self) -> impl Iterator<Item = &PreparedLink> + Clone {
+            self.links.iter().flatten()
         }
 
         /// The parse prepared for the batch's put `at`, if it puts a link.
@@ -2076,10 +2164,14 @@ mod link_cache {
             let mut slots = LinkSlots::default();
             for (field, ftype) in fields {
                 let text = super::link_text_of(record, field).unwrap_or_default();
+                let parsed = parse(text.as_bytes(), ftype);
+                if ftype == LinkFieldType::Out {
+                    slots.2.add(slots.0.len(), &parsed);
+                }
                 slots.0.push(LinkSlot {
                     key: field_key(field),
                     field,
-                    parsed: parse(text.as_bytes(), ftype),
+                    parsed,
                     #[cfg(debug_assertions)]
                     text,
                 });
@@ -2100,8 +2192,22 @@ mod link_cache {
             if usize::from(self.1.slot) == i {
                 self.1.const_lset = has_const_lset(parsed);
             }
+            self.2.follow(i, parsed);
             std::mem::swap(&mut self.0[i].parsed, parsed);
             SlotWrite(i)
+        }
+
+        /// Whether any output link with a slot is set.
+        #[inline(always)]
+        pub(super) fn holds_an_output(&self) -> bool {
+            self.2.set != 0
+        }
+
+        /// The first slot of an output link; any other number is as good for
+        /// a type that has none.
+        #[inline(always)]
+        pub(super) fn first_output(&self) -> usize {
+            self.2.outputs.trailing_zeros() as usize
         }
 
         #[inline(always)]
@@ -2119,11 +2225,15 @@ mod link_cache {
         #[inline(always)]
         pub(super) fn position(&self, field: &str) -> Option<usize> {
             let key = field_key(field);
-            self.0.iter().position(|e| {
-                e.key == key
-                    && e.field.len() == field.len()
-                    && (field.len() <= 8 || e.field == field)
-            })
+            self.0.iter().position(|slot| slot.is(key, field))
+        }
+
+        /// [`Self::position`], trying slot `near` first.
+        pub(super) fn position_near(&self, near: usize, field: &str) -> Option<usize> {
+            match self.0.get(near) {
+                Some(slot) if slot.is(field_key(field), field) => Some(near),
+                _ => self.position(field),
+            }
         }
 
         pub(super) fn at(&self, i: usize) -> &Arc<ParsedLink> {
@@ -2233,12 +2343,99 @@ mod link_cache {
                     })
                     .into(),
                 SimlLset::default(),
+                OutputsSet::default(),
             );
             assert_eq!(slots.position("ABCDEFGH1"), Some(0));
             assert_eq!(slots.position("ABCDEFGH2"), Some(1));
             assert_eq!(slots.position("OUT"), Some(2));
             assert_eq!(slots.position("OUTA"), None);
             assert_eq!(slots.position("ABCDEFGH"), None);
+        }
+
+        #[test]
+        fn a_slot_is_found_by_its_own_name_at_every_length() {
+            let names = [
+                "A",
+                "B",
+                "AB",
+                "BA",
+                "ABA",
+                "ABB",
+                "ABCD",
+                "ABXCD",
+                "ABYCD",
+                "ABCDEF",
+                "ABCEDF",
+                "ABCDEFG",
+                "ABCEEFG",
+                "ABCDEFGH",
+                "ABCDEFGI",
+                "ABCDEFGHI",
+                "ABCDEFGHJ",
+            ];
+            let slots = LinkSlots(
+                names
+                    .map(|field| LinkSlot {
+                        key: field_key(field),
+                        field,
+                        parsed: parse(b"", LinkFieldType::In),
+                        #[cfg(debug_assertions)]
+                        text: PvString::new(),
+                    })
+                    .into(),
+                SimlLset::default(),
+                OutputsSet::default(),
+            );
+            for (i, name) in names.into_iter().enumerate() {
+                assert_eq!(slots.position(name), Some(i), "{name}");
+                assert_eq!(slots.position_near(i, name), Some(i), "{name}");
+                assert_eq!(slots.position_near(0, name), Some(i), "{name}");
+            }
+            for name in ["", "C", "AA", "AAA", "ABDD", "ABZCD", "ABCDEFGHK"] {
+                assert_eq!(slots.position(name), None, "{name}");
+            }
+        }
+
+        #[test]
+        fn the_outputs_set_follow_every_slot_write() {
+            use crate::server::record::Record as _;
+            let set_text = |text: &str| crate::types::EpicsValue::String(text.into());
+            let mut asub = crate::server::records::asub_record::ASubRecord::default();
+            asub.put_field("INPA", set_text("SRC")).unwrap();
+            asub.put_field("OUTA", set_text(" \t")).unwrap();
+            let mut slots = LinkSlots::of(&asub);
+            assert_eq!(slots.field(slots.first_output()), "OUTA");
+            assert!(!slots.holds_an_output(), "an input and a blank output");
+
+            let mut write = |field: &str, text: &[u8]| {
+                let ftype = match field.starts_with("OUT") {
+                    true => LinkFieldType::Out,
+                    false => LinkFieldType::In,
+                };
+                let i = slots.position(field).unwrap();
+                let _ = slots.swap(i, &mut parse(text, ftype));
+                slots.holds_an_output()
+            };
+            assert!(!write("INPB", b"SRC"), "an input");
+            assert!(write("OUTU", b"DST"));
+            assert!(write("OUTB", b"DST"));
+            assert!(write("OUTU", b""), "OUTB is still set");
+            assert!(!write("OUTB", b" "));
+            assert!(write("OUTU", b"DST"));
+            let i = slots.position("OUTU").unwrap();
+            let mut removed = removed(&slots.0[i].parsed).unwrap();
+            let _ = slots.swap(i, &mut removed);
+            assert!(slots.holds_an_output(), "a removed link is still one");
+        }
+
+        #[test]
+        fn an_output_past_the_last_bit_always_reads_as_set() {
+            let mut outputs = OutputsSet::default();
+            outputs.add(63, &ParsedLink::None);
+            assert_eq!(outputs.set, 0);
+            outputs.add(64, &ParsedLink::None);
+            outputs.follow(63, &ParsedLink::None);
+            assert_ne!(outputs.set, 0);
         }
 
         /// The SIML gate follows every slot write: a DB link is read, a
@@ -2274,6 +2471,7 @@ mod link_cache {
                     })
                     .into(),
                 SimlLset::default(),
+                OutputsSet::default(),
             );
             let cycle = slots.cycle_slots();
             assert_eq!(LinkSlots::cycle_slot(cycle, CycleLink::Dol), Some(1));
@@ -2437,7 +2635,7 @@ pub(crate) struct ProcessPlan {
     pub(crate) multi_inputs_read_native: bool,
     /// This type declares generic multi-output pairs
     /// ([`Record::multi_output_links`]) for the pre-commit output stage to
-    /// drive — scalcout, acalcout, aSub, epid. `false` makes
+    /// drive — scalcout, acalcout, aSub, epid, transform. `false` makes
     /// `dispatch_multi_output_values` and the record lock it takes disappear,
     /// rather than acquiring the lock to re-derive the answer from the
     /// record's type name every cycle.
@@ -2447,6 +2645,8 @@ pub(crate) struct ProcessPlan {
     /// `dispatch_multi_output`, and `multi_output_dispatch_owned` excludes
     /// them from the generic block, so no type can answer `true` to both.
     pub(crate) dispatches_generic_multi_output: bool,
+    /// [`Record::picks_multi_output_buffer`] of a type with such pairs.
+    pub(crate) picks_multi_output_buffer: bool,
     /// This type declares [`Record::multi_input_links`] at all. `false` — every
     /// type but calc, calcout, sel, sub, aSub and the sCalc/aCalc family — makes
     /// the cycle's read of which links are wired a constant instead of a
@@ -2463,6 +2663,11 @@ pub(crate) struct ProcessPlan {
     /// (`calcRecord.c` has no such lines): the cycle skips it, and with it the
     /// guard boundary the stage's link writes would need.
     pub(crate) output_stage: bool,
+    /// All the stage does for the type is put its
+    /// [`multi_output_links`](Record::multi_output_links) — no IVOV to store,
+    /// nothing decided after them — so a cycle with none of them wired
+    /// ([`RecordInstance::holds_a_pair_output`]) skips it too.
+    pub(crate) outputs_are_pairs: bool,
     /// Six per-type answers the cycle asked the record for through the
     /// vtable every process; each is a literal in every implementation, so
     /// they are read once here. See the `Record` method of the same name.
@@ -2637,6 +2842,9 @@ pub struct RecordCell {
     /// answer is the record's own, and the owed-ness cannot name a record
     /// that does not exist.
     init_owed: std::sync::atomic::AtomicBool,
+    /// Not while the record is being added. Written under every lock set once
+    /// they are built, read where a forward link is bound.
+    takes_forwards: AtomicBool,
     /// C `processTarget`'s `psrc->pact = TRUE` (`dbDbLink.c:457`, restored at
     /// `:514`): this record is the source of a PP or FLNK target being
     /// processed. Read as the PACT field (through `RecordCold::cell`), so a
@@ -2989,6 +3197,20 @@ impl FieldAddr {
     #[inline(always)]
     pub(crate) fn char_view(&self) -> bool {
         self.char_view
+    }
+
+    /// The plain address of a [`FieldDesc::long_string`] field.
+    #[inline(always)]
+    pub(crate) fn is_long_string(&self) -> bool {
+        !self.char_view && self.desc.is_some_and(|d| d.long_string)
+    }
+
+    /// Its `cvt_dbaddr` leaves `SPC_DBADDR` in place, so `dbGet` asks
+    /// `get_array_info` for its element count.
+    #[inline]
+    pub(crate) fn is_dbaddr(&self) -> bool {
+        self.desc
+            .is_some_and(|d| d.special == super::Special::DbAddr)
     }
 }
 
@@ -3574,6 +3796,7 @@ impl RecordCell {
             load_order,
             index: None,
             init_owed: std::sync::atomic::AtomicBool::new(init_owed),
+            takes_forwards: AtomicBool::new(true),
             chain_pact: AtomicBool::new(false),
             in_process: AtomicBool::new(false),
             once_queued: AtomicBool::new(false),
@@ -3617,6 +3840,19 @@ impl RecordCell {
     /// This record's record-table index; see [`Self::indexed`].
     pub(crate) fn index(&self) -> Option<crate::server::database::RecordIdx> {
         self.index
+    }
+
+    /// [`Self::index`] for a forward link, `None` while the record is added.
+    pub(crate) fn forward_index(&self) -> Option<crate::server::database::RecordIdx> {
+        self.index.filter(|_| {
+            self.takes_forwards
+                .load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+
+    pub(crate) fn set_takes_forwards(&self, takes: bool) {
+        self.takes_forwards
+            .store(takes, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Is this record's `init_record` still owed to `iocInit`?
@@ -5234,13 +5470,13 @@ pub struct RecordInstance {
     // (originating put target, or a FLNK/OUT PP target via `dbNotifyAdd`);
     // taken + `leave`d when the record's processing completes. `None`
     // outside any put-notify. See [`NotifyWaitSet`].
-    // Private to the crate: the two writers ([`RecordInstance::
-    // install_or_queue_notify`] and [`RecordInstance::join_put_notify`]) are
-    // the slot's only assignment sites, and a `pub` field made a third one
-    // constructible from outside. A set whose client left stays here until the
-    // record's cycle or its next owner takes the slot, and owns nothing: ask
-    // [`RecordInstance::live_notify`] whether the record is owned.
-    pub(crate) notify: Option<Arc<NotifyWaitSet>>,
+    // Private: [`RecordInstance::take_notify_slot`] is its one way in, and
+    // each way out owes the queue behind it a restart, which
+    // [`RecordInstance::leave_notify`] hands over as a token. A set whose
+    // client left stays here until the record's cycle or its next owner takes
+    // the slot, and owns nothing: ask [`RecordInstance::live_notify`] whether
+    // the record is owned.
+    notify: Option<Arc<NotifyWaitSet>>,
     /// C `precord->ppnr->restartList` — put-notifies waiting to take this
     /// record, oldest first.
     ///
@@ -5296,7 +5532,7 @@ pub struct RecordInstance {
     /// queued put-notifies are restarted. A `pact.store(false)` open-coded at
     /// a release site is what skipped that tail on the ODLY/SDLY paths; it is
     /// no longer expressible.
-    pact: AtomicBool,
+    pact: PactCell,
     pub parsed_sdis: LinkCache,
     // Link parse cache
     pub parsed_inp: LinkCache,
@@ -5892,7 +6128,6 @@ pub(crate) trait FieldMetaSource {
     fn build_metadata(&self, snap: &mut super::super::snapshot::Snapshot) -> (f64, f64, f64, f64) {
         self.populate_display_info(snap);
         self.populate_control_info(snap);
-        self.populate_enum_info(snap);
         self.explicit_alarm_limits()
     }
 
@@ -6033,27 +6268,43 @@ pub(crate) trait FieldMetaSource {
             .unwrap_or_default()
     }
 
-    /// Populate EnumInfo — C rset `get_enum_strs`.
+    /// The choice labels of `field`, C's `get_enum_strs` (`dbAccess.c:147-207`):
+    /// a menu or device field has its own list, the record's enum field
+    /// (`VAL`) the state table of its rset, any other field none, whatever
+    /// type the client asks for.
     ///
-    /// The table comes from [`Record::enum_state_strings`], the SAME slot the
-    /// string-put converter (`dbConvert.c::putStringEnum`) resolves against, so
-    /// the choice list a client reads and the names it may write are one table
-    /// by construction. It arrives already trimmed to C's `no_str` (bi/bo/busy
-    /// drop an empty ONAM behind a set ZNAM — `boRecord.c:342-352`; mbbi/mbbo
-    /// cut at the last non-empty state — `mbbiRecord.c:262-269`).
+    /// The state table comes from [`Record::enum_state_strings`], the SAME slot
+    /// the string-put converter (`dbConvert.c::putStringEnum`) resolves against,
+    /// so the choice list a client reads and the names it may write are one
+    /// table by construction. It arrives already trimmed to C's `no_str`
+    /// (bi/bo/busy drop an empty ONAM behind a set ZNAM — `boRecord.c:342-352`;
+    /// mbbi/mbbo cut at the last non-empty state — `mbbiRecord.c:262-269`).
     ///
     /// The `DBR_STRING` half of the same channel is the record's OTHER rset slot
     /// (`get_enum_str`), which is not this trimmed list — see
     /// [`EnumStringForm`]. A record that has no such slot (every record but
     /// bi/bo/busy/mbbi/mbbo, including the downstream crates' own enum records)
     /// renders from its label list, which is what C's absent slot amounts to.
-    fn populate_enum_info(&self, snap: &mut super::super::snapshot::Snapshot) {
-        if let Some(strings) = self.rec().enum_state_strings() {
-            snap.enums = Some(match self.rec().enum_slots().map(EnumSlots::form) {
-                Some(form) => super::super::snapshot::EnumInfo::with_string_form(strings, form),
-                None => super::super::snapshot::EnumInfo::new(strings),
-            });
+    /// For a menu or device field one list answers both halves
+    /// (C `getMenuString`/`getDeviceString`).
+    fn populate_enum_info(&self, field: &str, snap: &mut super::super::snapshot::Snapshot) {
+        use super::super::snapshot::EnumInfo;
+        // A menu field is served as an `Enum` on its declaration alone, by
+        // [`RecordInstance::project_to_declared_type`]; a `$` view is chars.
+        if !matches!(snap.value, EpicsValue::Enum(_)) {
+            return;
         }
+        let form = self.enum_string_form(field);
+        let states = field
+            .eq_ignore_ascii_case("VAL")
+            .then(|| self.rec().enum_state_strings())
+            .flatten();
+        snap.enums = match (states, form) {
+            (Some(states), Some(form)) => Some(EnumInfo::with_string_form(states, form)),
+            (Some(states), None) => Some(EnumInfo::new(states)),
+            (None, Some(form)) => Some(EnumInfo::with_string_form(form.slots.clone(), form)),
+            (None, None) => None,
+        };
     }
 
     /// The four limits C's `get_alarm_double` serves for the fields its rset
@@ -6113,14 +6364,7 @@ pub(crate) trait FieldMetaSource {
         // dbGetFieldIndex) patches the record-level metadata for this field.
         self.apply_field_metadata_override(field, ov, snap);
 
-        // DBF_MENU field (a shared menu such as `SCAN`/`OMSL`/`HHSV`/... or
-        // a record-specific menu such as `sel.SELM`): carry the menu index
-        // as DBR_ENUM and attach its `menu()` choice labels. See
-        // `attach_menu_enum`. This overrides any record VAL enum table
-        // built above, because a menu field
-        // carries its own menu's choices, not the record's VAL state
-        // strings.
-        self.attach_menu_enum(field, snap);
+        self.populate_enum_info(field, snap);
 
         // The metadata VALUES and the mask that says which of them this
         // channel actually supplies are assigned by the same owner, from the
@@ -6378,47 +6622,11 @@ pub(crate) trait FieldMetaSource {
         }
     }
 
-    /// Attach a `DBF_MENU` field's `menu()` choice labels to a built snapshot,
-    /// so the CA/PVA enum encoders present `"NO CONVERSION"` rather than `0`.
-    ///
-    /// The VALUE half of the `DBF_MENU` -> `DBR_ENUM` mapping is not here: the
-    /// `.dbd` declares a menu field `DBF_MENU`, the generator types that
-    /// `DbFieldType::Enum` (`mapDBFToDBR`), and
-    /// [`RecordInstance::project_to_declared_type`] — which every delivery path runs —
-    /// makes the served value an [`EpicsValue::Enum`] on that declaration
-    /// alone. So the label table is all that is left to attach, and it is
-    /// attached exactly when the served value came out an enum. A same-named
-    /// field that is NOT a menu index (`scalcout.OSV`, declared `DBF_STRING`,
-    /// shares a name with the alarm-severity menu) is served as its own
-    /// declared string and gets no choice table.
-    fn attach_menu_enum(&self, field: &str, snap: &mut super::super::snapshot::Snapshot) {
-        if !matches!(snap.value, EpicsValue::Enum(_)) {
-            return;
-        }
-        // `VAL` is the one field whose two rset slots differ: C's
-        // `get_enum_strs` (the `DBR_GR_ENUM` labels) is TRIMMED to `no_str`
-        // while `get_enum_str` (the DBR_STRING form) indexes the untrimmed
-        // state array. `populate_enum_info` owns that pair; every OTHER
-        // enum-valued field is a menu or a device, whose one choice list
-        // answers both (C `getMenuString`/`getDeviceString` index the same
-        // `papChoiceValue` the GR_ENUM reply carries).
-        if field.eq_ignore_ascii_case("VAL") {
-            return;
-        }
-        let Some(form) = self.enum_string_form(field) else {
-            return;
-        };
-        snap.enums = Some(super::super::snapshot::EnumInfo::with_string_form(
-            form.slots.clone(),
-            form,
-        ));
-    }
-
     /// Stamp a built snapshot with the property mask THIS channel supplies —
     /// [`Record::property_support`] narrowed to the addressed field by C's
     /// second gate ([`PropertySupport::narrowed_to_field`]). Called by both
     /// snapshot builders once the value has settled (after
-    /// [`RecordInstance::attach_menu_enum`] promoted a `DBF_MENU` field to its
+    /// [`RecordInstance::project_to_declared_type`] made a `DBF_MENU` field its
     /// `DBR_ENUM` form), so the mask is read off the same value the client
     /// receives and no consumer has to re-derive either gate.
     fn assign_property_support(&self, field: &str, snap: &mut super::super::snapshot::Snapshot) {
@@ -6654,6 +6862,53 @@ fn dtyp_index_of(record_type: &str, dtyp: &str) -> u16 {
         .iter()
         .position(|c| c.as_str_lossy() == dtyp)
         .unwrap_or(0) as u16
+}
+
+/// What a held PACT waits for, and so what the pass that ends the wait still
+/// owes. A type may wait for its own reasons ahead of its output (ODLY) and
+/// then for the output, so neither PACT nor the type tells the two apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PactWait {
+    /// The cycle's output: its `writeValue` has not run, its OEVT is not
+    /// posted.
+    Cycle,
+    /// The put or device write the cycle's `writeValue` started.
+    Output,
+}
+
+/// `prec->pact`, and what it waits for while it is held.
+struct PactCell {
+    held: AtomicBool,
+    output: AtomicBool,
+}
+
+impl PactCell {
+    const fn new() -> Self {
+        Self {
+            held: AtomicBool::new(false),
+            output: AtomicBool::new(false),
+        }
+    }
+
+    fn hold(&self, wait: PactWait) {
+        self.output
+            .store(wait == PactWait::Output, Ordering::Relaxed);
+        self.held.store(true, Ordering::Release);
+    }
+
+    fn release(&self) {
+        self.held.store(false, Ordering::Release);
+    }
+
+    fn wait(&self) -> Option<PactWait> {
+        if !self.held.load(Ordering::Acquire) {
+            None
+        } else if self.output.load(Ordering::Relaxed) {
+            Some(PactWait::Output)
+        } else {
+            Some(PactWait::Cycle)
+        }
+    }
 }
 
 /// The PACT field of the instance whose flag is `pact` and whose cell is
@@ -7025,9 +7280,11 @@ impl<'a> RecordLinks<'a> {
     /// The link stored in `field`; `None` for a field that is not one of
     /// the record's links.
     pub(crate) fn stored(self, field: &str) -> Option<&'a Arc<ParsedLink>> {
-        if let Some(link) = self.slots.parse_of(field) {
-            return Some(link);
-        }
+        self.slots.parse_of(field).or_else(|| self.common(field))
+    }
+
+    /// The parse of a `dbCommon` link the type keeps no slot for.
+    fn common(self, field: &str) -> Option<&'a Arc<ParsedLink>> {
         match field {
             "INP" => Some(self.inp.shared()),
             "OUT" => Some(self.out.shared()),
@@ -7341,14 +7598,21 @@ impl RecordInstance {
     /// The raw text of one `dbCommon` link field, or `None` for any
     /// other field name.
     pub fn common_link_text(&self, field: &str) -> Option<&[u8]> {
-        Some(match field {
-            "INP" => self.common.text.inp().as_bytes(),
-            "OUT" => self.common.text.out().as_bytes(),
-            "TSEL" => self.common.text.tsel().as_bytes(),
-            "SDIS" => self.common.text.sdis().as_bytes(),
-            "FLNK" => self.common.text.flnk().as_bytes(),
-            _ => return None,
-        })
+        self.common.text.link(field).map(PvString::as_bytes)
+    }
+
+    /// The text of the link `field` holds, from its one owner: the record for
+    /// a type that stores the field, `dbCommon` or the override store for one
+    /// it leaves to the framework. Empty when unset, `None` for a declared
+    /// field nobody holds.
+    pub(crate) fn link_field_text(&self, field: &str) -> Option<PvString> {
+        if let Some(text) = self.common.text.link(field)
+            && !self.record_declares_field(field)
+        {
+            return Some(text.clone());
+        }
+        self.link_text(field)
+            .or_else(|| self.record.get_field(field).map(|_| PvString::new()))
     }
 
     /// `dbInitLink`'s change of `field`'s stored link to `link`, in place:
@@ -7503,7 +7767,7 @@ impl RecordInstance {
         let own = crate::server::record::OwnFrame::new(
             self.name.as_bytes(),
             &self.common,
-            &self.pact,
+            &self.pact.held,
             &self.cold,
             record_links!(self),
             &self.dpvt,
@@ -7525,7 +7789,7 @@ impl RecordInstance {
             common: &mut self.common,
             links: record_links!(self),
             name: &self.name,
-            pact: &self.pact,
+            pact: &self.pact.held,
             cold: &self.cold,
             dpvt: &self.dpvt,
         };
@@ -7544,8 +7808,8 @@ impl RecordInstance {
 
     /// The drain of what a processing step posted: a type without
     /// `PROCESS_POSTED` pays this one bit test. Private: the callers are
-    /// [`Self::process_hooked`], [`Self::apply_invalid_output_value_and_drain`]
-    /// and [`Self::delayed_callback_fire_and_drain`].
+    /// [`Self::process_hooked`] and the `_and_drain` calls of the other hooks
+    /// that work for the record.
     #[inline(always)]
     fn drain_process_posts(&mut self) {
         if self
@@ -7583,6 +7847,20 @@ impl RecordInstance {
         let outcome = self.record.delayed_callback_fire(callback, pact);
         self.drain_process_posts();
         outcome
+    }
+
+    /// [`Record::after_outputs`] and the drain of what it posted.
+    pub(crate) fn after_outputs_and_drain(&mut self) -> std::ops::ControlFlow<()> {
+        let flow = self.record.after_outputs();
+        self.drain_process_posts();
+        flow
+    }
+
+    /// [`Record::after_forward_link`] and the drain of what it posted.
+    pub(crate) fn after_forward_link_and_drain(&mut self) -> crate::server::record::ProcessActions {
+        let actions = self.record.after_forward_link();
+        self.drain_process_posts();
+        actions
     }
 
     /// The table names are upper-case, so the read skips `resolve_field`'s
@@ -8051,9 +8329,8 @@ impl RecordInstance {
         self.invalidate_plan_for(field);
         match PreparedLink::for_put(self.record.field_list(), field, &value) {
             Some(link) => {
-                let (field, mut parsed, from) = link.into_parts();
-                self.record.load_field(field, value)?;
-                self.set_link(field, &mut parsed, from);
+                self.record.load_field(link.field(), value)?;
+                self.store_slot(link);
                 self.recount_after_store(field);
                 Ok(())
             }
@@ -8070,11 +8347,24 @@ impl RecordInstance {
     /// [`Self::put_declared_field`] for a link with a slot: the slot takes
     /// `link`, parsed before the hold, only once the record stored the text.
     pub(crate) fn put_link_field(&mut self, link: PreparedLink, value: EpicsValue) -> CaResult<()> {
-        let (field, mut parsed, from) = link.into_parts();
+        let field = link.field();
         self.invalidate_plan_for(field);
         self.record.put_field(field, value)?;
-        self.set_link(field, &mut parsed, from);
+        self.store_slot(link);
         Ok(())
+    }
+
+    /// [`Self::set_link`] of a link the record holds, once it took the text:
+    /// `dbCommon` takes the text of an INP/OUT with it, so what device support
+    /// reads there is the link in the slot.
+    fn store_slot(&mut self, mut link: PreparedLink) {
+        if let Some(text) = link.take_common_text()
+            && let Some(common) = self.common.text.link_mut(link.field())
+        {
+            *common = text;
+        }
+        let (field, mut parsed, from) = link.into_parts();
+        self.set_link(field, &mut parsed, from);
     }
 
     /// [`Self::put_internal_field`] for one put of a batch, with `link`, its
@@ -8090,10 +8380,10 @@ impl RecordInstance {
         let Some(link) = link else {
             return self.put_internal_field(field, value).map(|()| None);
         };
-        let (field, mut parsed, from) = link.into_parts();
+        let field = link.field();
         self.invalidate_plan_for(field);
         self.record.put_field_internal(field, value)?;
-        self.set_link(field, &mut parsed, from);
+        self.store_slot(link);
         self.recount_after_store(field);
         Ok(Some(field))
     }
@@ -8156,8 +8446,9 @@ impl RecordInstance {
             return None;
         }
         let flnk = match self.parsed_flnk.link() {
-            // Unbound only before `iocInit`, when C's link is still a
-            // PV_LINK with no lset to forward through.
+            // Unbound before `iocInit`, when C's link is still a PV_LINK
+            // with no lset to forward through, and while no record has the
+            // name.
             ParsedLink::Db(l) => match l.forward() {
                 Some(target) => ForwardTarget::Db {
                     target,
@@ -8333,6 +8624,50 @@ impl RecordInstance {
         self.record_links().stored(field)
     }
 
+    /// [`Self::stored_link_shared`] for a walk along a row of link fields:
+    /// `next` is the slot the field is expected in, and is left at the one
+    /// after it.
+    pub(crate) fn stored_link_in_row(
+        &self,
+        next: &mut usize,
+        field: &str,
+    ) -> Option<&Arc<ParsedLink>> {
+        let links = self.record_links();
+        match links.slots.position_near(*next, field) {
+            Some(slot) => {
+                *next = slot + 1;
+                Some(links.slots.at(slot))
+            }
+            None => links.common(field),
+        }
+    }
+
+    /// Whether any link a
+    /// [`multi_output_links`](Record::multi_output_links) pair can name takes
+    /// a put: an output with a slot, or the `OUT` a type leaves to the
+    /// framework, where a constant one does nothing with it.
+    #[inline(always)]
+    pub(crate) fn holds_a_pair_output(&self) -> bool {
+        let holds = self.link_slots.holds_an_output() || !self.parsed_out.is_constant();
+        debug_assert!(
+            holds
+                || self.record.multi_output_links().iter().all(|(field, _)| {
+                    self.stored_link(field)
+                        .is_none_or(crate::server::recgbl::simm::is_constant)
+                }),
+            "{}: a multi_output_links pair names a set link that is no output",
+            self.name
+        );
+        holds
+    }
+
+    /// The first output link's slot, where a walk along the outputs starts to
+    /// look ([`Self::stored_link_in_row`]).
+    #[inline]
+    pub(crate) fn first_output_slot(&self) -> usize {
+        self.link_slots.first_output()
+    }
+
     pub(crate) fn record_links(&self) -> RecordLinks<'_> {
         record_links!(self)
     }
@@ -8486,6 +8821,9 @@ impl RecordInstance {
         let link_slots = LinkSlots::of(record.as_ref());
         for (field, link) in link_slots.fields_and_links() {
             record.set_link_type(field, link.link_type());
+            if let Some(common) = common.text.link_mut(field) {
+                *common = link_text_of(&*record, field).unwrap_or_default();
+            }
         }
         let cycle_links = link_slots.cycle_slots();
         let dol_mode = (
@@ -8525,7 +8863,7 @@ impl RecordInstance {
             dpvt: Default::default(),
             subroutine: None,
             dset_init: crate::server::device_support::DsetInit::Ok,
-            pact: AtomicBool::new(false),
+            pact: PactCell::new(),
             notify: None,
             notify_restart_list: std::collections::VecDeque::new(),
             udf_alarm,
@@ -9110,7 +9448,12 @@ impl RecordInstance {
 
     /// Check if the record is currently processing (PACT equivalent).
     pub fn is_processing(&self) -> bool {
-        self.pact.load(std::sync::atomic::Ordering::Acquire)
+        self.pact.held.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// What PACT is held for; `None` while it is clear.
+    pub(crate) fn pact_wait(&self) -> Option<PactWait> {
+        self.pact.wait()
     }
 
     /// [`Record::set_process_continuation`], handed this instance's PACT.
@@ -9119,7 +9462,7 @@ impl RecordInstance {
         if self.has_hook(crate::server::record::CycleHooks::CONTINUATION) {
             self.record.set_process_continuation(
                 continuation,
-                crate::server::record::Pact::new(&self.pact),
+                crate::server::record::Pact::new(&self.pact.held),
             );
         }
     }
@@ -9177,7 +9520,13 @@ impl RecordInstance {
     /// C `prec->pact = TRUE` — the record goes busy for an async device
     /// round-trip, an SDLY simulation defer, or an ODLY reprocess window.
     pub fn enter_pact(&self) {
-        self.pact.store(true, std::sync::atomic::Ordering::Release);
+        self.pact.hold(PactWait::Cycle);
+    }
+
+    /// [`Self::enter_pact`] for the put or device write the cycle's
+    /// `writeValue` started.
+    pub(crate) fn enter_pact_for_output(&self) {
+        self.pact.hold(PactWait::Output);
     }
 
     /// C `prec->pact = FALSE` — the ONLY release of PACT.
@@ -9193,7 +9542,7 @@ impl RecordInstance {
     /// `processing::CycleEndGuard`, whose `Drop` pays the tail for every exit
     /// that did not.
     pub fn leave_pact(&mut self) -> PactExit {
-        self.pact.store(false, std::sync::atomic::Ordering::Release);
+        self.pact.release();
         PactExit::new(self.notify_restart_pending())
     }
 
@@ -9314,15 +9663,24 @@ impl RecordInstance {
         self.notify.as_ref().filter(|ws| ws.is_live())
     }
 
+    /// C `dbNotifyCompletion` (`dbNotify.c:445-475`): the record leaves the
+    /// wait-set in its slot, if any. The token is C's `restartCheck` there:
+    /// whoever queued behind the set takes the record next.
+    pub(crate) fn leave_notify(&mut self) -> PactExit {
+        if let Some(ws) = self.notify.take() {
+            ws.leave();
+        }
+        self.pact_exit_without_release()
+    }
+
     /// Drop this record's claim on `dead`: C `restartCheck`'s
     /// `precord->ppn = 0` (`dbNotify.c:157`) as a put that drives no process
     /// reaches it (`:263-264`).
     ///
-    /// NOT a completion. `finish_cycle` (C `dbNotifyCompletion`) `leave`s the
-    /// wait-set because the record contributed a cycle to it; an abandoned
-    /// put contributed nothing, so the set is dropped whole. Its `pending`
-    /// never reaches zero, and the client's receiver wakes on the dropped
-    /// sender.
+    /// NOT a completion. [`Self::leave_notify`] `leave`s the wait-set because
+    /// the record contributed a cycle to it; an abandoned put contributed
+    /// nothing, so the set is dropped whole. Its `pending` never reaches zero,
+    /// and the client's receiver wakes on the dropped sender.
     ///
     /// The record's own slot is the authority on membership, so this is
     /// `Arc::ptr_eq`-gated: a record that has since completed, or was
@@ -9348,14 +9706,21 @@ impl RecordInstance {
         self.live_notify().is_some()
     }
 
+    /// The wait-set in this record's slot, whether or not its client still
+    /// waits: what the record's own puts pass on, and its completion leaves.
+    pub(crate) fn notify_set(&self) -> Option<&Arc<NotifyWaitSet>> {
+        self.notify.as_ref()
+    }
+
     /// Whether a restarted put-notify waits behind this record — C
     /// `precord->ppnr != NULL`, what `dbpr` prints as `PPNR`.
     pub(crate) fn has_notify_restart(&self) -> bool {
         self.notify_restart_pending()
     }
 
-    /// Queue `put` behind the record's owner. It is dropped, nothing written
-    /// or processed, once nobody waits for its `notify`.
+    /// Queue `put` behind the record's owner, or behind the cycle of it the
+    /// caller is in: the end of either restarts it. It is dropped, nothing
+    /// written or processed, once nobody waits for its `notify`.
     ///
     /// The owner may be gone by now: a client leaves without this record's
     /// lock. The restart check its cancel owes the record waits for that lock,
@@ -10130,7 +10495,7 @@ impl RecordInstance {
     fn common_field(&self, field: CommonField) -> Option<EpicsValue> {
         match field {
             CommonField::Pact => Some(EpicsValue::Char(
-                pact_field(&self.pact, &self.cold.cell) as u8
+                pact_field(&self.pact.held, &self.cold.cell) as u8,
             )),
             field => common_field_of(&*self.record, &self.common, field),
         }
@@ -10141,13 +10506,13 @@ impl RecordInstance {
     /// hangs off it.
     ///
     /// This separates the two meanings a link field carries. `common.text.inp` /
-    /// `common.text.out` is the link *text* — always the value the `.db` file
-    /// wrote, for every record type, because C device support reads
-    /// `prec->inp` / `prec->out` at `init_record` no matter which layer owns
-    /// the field ([`crate::server::db_loader::apply_fields`] keeps it
-    /// populated). `parsed_inp` / `parsed_out` is the *framework's* dispatch
-    /// of that link, and is armed only for a record type that does NOT
-    /// declare the field: a record that declares it drives the link itself
+    /// `common.text.out` is the link *text*, for every record type, because C
+    /// device support reads `prec->inp` / `prec->out` no matter which layer
+    /// owns the field; for a type that declares the field it follows the slot
+    /// ([`Self::store_slot`]). `parsed_inp` / `parsed_out` is the
+    /// *framework's* dispatch of that link, and is armed only for a record
+    /// type that does NOT declare the field: a record that declares it drives
+    /// the link itself
     /// (`multi_output_links` for `acalcout`/`scalcout`, device support for
     /// `motorRecord`/`scalerRecord`, or its own `process`). Arming the
     /// framework path for those too would write the link twice per cycle.
@@ -11136,12 +11501,24 @@ impl RecordInstance {
                     self.set_link("FLNK", &mut link.parsed, ParsedFrom::default());
                 }
             }
+            // The record stores it. The loader has given it this text
+            // already, a `RecordLoad` built by hand may not have.
+            "INP" | "OUT" if self.record_declares_field(&name) => {
+                if let Some(link) = link
+                    && self.common_link_text(&name) != Some(link.text.as_bytes())
+                {
+                    if self.link_slots.position(&name).is_some() {
+                        self.put_merged_field(&name, value)?;
+                    } else if let Some(text) = self.common.text.link_mut(&name) {
+                        // Declared a plain string: no slot brings the text.
+                        std::mem::swap(text, &mut link.text);
+                    }
+                }
+            }
             "INP" => {
                 if let Some(link) = link {
                     std::mem::swap(&mut self.common.text.inp, &mut link.text);
-                    if !self.record_declares_field("INP") {
-                        self.set_link("INP", &mut link.parsed, ParsedFrom::default());
-                    }
+                    self.set_link("INP", &mut link.parsed, ParsedFrom::default());
                 }
             }
             "OUT" => {
@@ -11152,9 +11529,7 @@ impl RecordInstance {
                     // ` PP` token (or a `.PROC` destination). A bare
                     // OUT link is NPP — the `Out` parse downgrades the
                     // modifier-less `ProcessPassive` default.
-                    if !self.record_declares_field("OUT") {
-                        self.set_link("OUT", &mut link.parsed, ParsedFrom::default());
-                    }
+                    self.set_link("OUT", &mut link.parsed, ParsedFrom::default());
                     // `special(OUT, true)` (longout's OOCH hook among them)
                     // is the tail's, once the link has moved.
                 }
@@ -11833,13 +12208,14 @@ impl RecordInstance {
         use crate::server::recgbl::{self, EventMask};
         const MAX_LOCK: i16 = 10;
 
-        // The increment is in C's test, so every refused entry counts.
+        // C's `lcnt++` is the second operand of the test: a refusal that finds
+        // the alarm still up is not counted.
+        if self.common.stat == recgbl::alarm_status::SCAN_ALARM {
+            return None;
+        }
         let lcnt = self.common.lcnt;
         self.common.lcnt = lcnt.saturating_add(1);
-        if self.common.stat == recgbl::alarm_status::SCAN_ALARM
-            || lcnt < MAX_LOCK
-            || self.common.sevr >= AlarmSeverity::Invalid
-        {
+        if lcnt < MAX_LOCK || self.common.sevr >= AlarmSeverity::Invalid {
             return None;
         }
         recgbl::rec_gbl_set_sevr_msg(
@@ -13102,6 +13478,7 @@ mod record_cell_layout_tests {
             name,
             // Not read by a process cycle from here on.
             init_owed,
+            takes_forwards,
             chain_pact,
             in_process,
             once_queued,
@@ -13930,8 +14307,6 @@ mod metadata_tests {
         // `process` leaves VAL at 0 (already 0), settling the monitor gate.
         e.process().await;
         assert_eq!(e.inst().record.get_field("VAL"), Some(EpicsValue::Long(0)));
-        // VAL is the status; with no OUTx wired there is no pair to drive.
-        assert!(e.inst().record.multi_output_links().is_empty());
 
         // A client caput lands on VAL (DBF_LONG, not process-passive: it posts
         // but does not itself process, leaving VAL non-zero — exactly how the

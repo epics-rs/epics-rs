@@ -194,6 +194,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-bridge-rs",
+        "tests/integration/a_group_channel_ends_with_a_member_s_name.rs",
+    ),
+    (
+        "epics-bridge-rs",
         "tests/integration/a_put_its_client_gave_up_leaves_the_record.rs",
     ),
     (
@@ -207,6 +211,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     (
         "epics-bridge-rs",
         "tests/integration/a_qsrv_put_reply_follows_its_update.rs",
+    ),
+    (
+        "epics-bridge-rs",
+        "tests/integration/an_open_qsrv_monitor_ends_when_its_read_is_denied.rs",
     ),
     (
         "epics-bridge-rs",
@@ -733,6 +741,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     (
         "epics-pva-rs",
         "tests/integration/an_any_is_sent_as_its_declared_type.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/an_open_record_monitor_ends_when_its_read_is_denied.rs",
     ),
     (
         "epics-pva-rs",

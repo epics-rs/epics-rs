@@ -166,6 +166,7 @@ fn since([terminate, interrupt]: Before) -> Option<ShutdownSignal> {
 pub fn restore_default_action() {
     #[cfg(all(unix, tokio_backend))]
     for sig in [ShutdownSignal::Terminate, ShutdownSignal::Interrupt] {
+        let _own = super::key_signals::own_action(sig.number());
         // SAFETY: a query into a local, and a disposition that runs no code
         // of ours.
         unsafe {
@@ -700,6 +701,7 @@ mod caught {
     pub(super) fn install(sig: ShutdownSignal) {
         let mut state = catch(sig);
         if let Catch::Untouched = *state {
+            let _own = crate::server::key_signals::own_action(sig.number());
             if super::disposition(sig.number()) == Some(libc::SIG_IGN) {
                 *state = Catch::Ignored;
             } else if let Ok(stream) = open(sig).inspect_err(

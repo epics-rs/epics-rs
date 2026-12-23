@@ -6056,6 +6056,7 @@ mod tests {
                     updates: rx.into(),
                     on_start: None,
                     rights: epics_pva_rs::server_native::source::RightsChanges::Polled,
+                    judge: None,
                 },
             ))
         }

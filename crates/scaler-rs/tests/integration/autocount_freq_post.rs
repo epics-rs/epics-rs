@@ -1,4 +1,4 @@
-//! C's autocount block (`scalerRecord.c:508-535`) runs after the `:470`
+//! C's autocount block (`scalerRecord.c:508-535`) runs after the `:471`
 //! epilogue — `monitor()` (`:473`) and its `recGblResetAlarms`, VAL (`:478`),
 //! the FLNK (`:480`) — so the FREQ it posts when the driver changed the clock
 //! (`:530`) carries the committed alarm and follows SEVR, any VAL and the FLNK
@@ -215,7 +215,7 @@ async fn a_count_start_freq_post_is_not_repeated_by_the_walk() {
 }
 
 /// DLY1 0.2: the idle cycle commits NO_ALARM and arms the restart; the
-/// restart cycle is WAITING at `:470`, so it skips the epilogue, and the
+/// restart cycle is WAITING at `:471`, so it skips the epilogue, and the
 /// autocount start still posts FREQ once with the committed alarm.
 #[tokio::test]
 async fn a_waiting_restart_posts_freq_once_with_the_committed_alarm() {

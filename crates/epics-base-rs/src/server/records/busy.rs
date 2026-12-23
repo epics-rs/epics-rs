@@ -1,9 +1,9 @@
 use crate::error::{CaError, CaResult};
+use crate::server::record::{CycleValue, OutView, RecordFields, record_impl};
 use crate::server::record::{
     DelayedCallback, DelayedCallbackOutcome, FieldMetadataOverride, MENU_YES_NO, ProcessAction,
     ProcessOutcome, Record,
 };
-use crate::server::record::{RecordFields, record_impl};
 use crate::types::{EpicsValue, PvString};
 
 /// EPICS busy record implementation.
@@ -442,21 +442,9 @@ impl Record for BusyRecord {
         true
     }
 
-    /// C `boRecord.c::process` IVOA=set_to_IVOV: `val = ivov` then
-    /// `rval = (epicsUInt32)val` (busy shares boRecord's process).
-    /// OVAL is the *saved previous* VAL and is NOT overwritten by the
-    /// C `busyRecord.c:235-243` (module `busy` at `R1-7-4-6-g2dfe92d`) is
-    /// `boRecord.c:230-238` transcribed: `prec->val = prec->ivov;` then the
-    /// record's OWN `/* convert val to rval */` block, so RVAL is IVOV run
-    /// through the MASK rule, never IVOV itself.
-    ///
-    /// The hand-rolled `RVAL = IVOV` this replaces made the arm a complete
-    /// no-op: `get_field("IVOV")` returns the native `UShort` (`:389`), which
-    /// fell to the `other => other.clone()` default and hit `put_field("RVAL",
-    /// UShort)`'s `TypeMismatch` (RVAL is DBF_ULONG), so the `?` aborted
-    /// before VAL was written and an INVALID `busy` at IVOA=Set_output_to_IVOV
-    /// drove its stale value instead of IVOV. The framework's IVOA owner
-    /// discarded that error until `c00e980e` gave it a `debug_assert`.
+    /// C `busyRecord.c:235-243` (module `busy` at `R1-7-4-6-g2dfe92d`):
+    /// `prec->val = prec->ivov;`, then the record's own VAL-to-RVAL rule. OVAL
+    /// keeps the VAL `process()` saved.
     fn apply_invalid_output_value(&mut self, ivov: EpicsValue) -> CaResult<()> {
         // IVOV is DBF_USHORT (`busyRecord.dbd:154`); VAL is the binary enum.
         let v: u16 = match &ivov {
@@ -468,6 +456,26 @@ impl Record for BusyRecord {
         self.put_field("VAL", EpicsValue::Enum(v))?;
         self.convert_val_to_rval();
         Ok(())
+    }
+
+    /// VAL, not the default's OVAL: `devBusySoft.c:64` and SIOL
+    /// (`busyRecord.c:408`) put `&prec->val`, and OVAL is the VAL of before
+    /// IVOV.
+    fn output_link_value(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::UShort(self.val))
+    }
+
+    fn output_view(&self) -> Option<OutView<'_>> {
+        Some(OutView::Num(CycleValue::UShort(self.val)))
+    }
+
+    /// `devBusySoftRaw.c:35`.
+    fn raw_soft_output_value(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::Long(self.rval as i32))
+    }
+
+    fn raw_soft_output_view(&self) -> Option<OutView<'_>> {
+        Some(OutView::Num(CycleValue::Long(self.rval as i32)))
     }
 
     fn process(&mut self) -> CaResult<ProcessOutcome> {
@@ -514,6 +522,10 @@ impl Record for BusyRecord {
 
     fn acts_after_write(&self) -> bool {
         true
+    }
+
+    fn stamp_point(&self) -> crate::server::record::StampPoint {
+        crate::server::record::StampPoint::AfterLinkWrites
     }
 
     /// C `busyRecord.c::myCallbackFunc` (:107-124), boRecord's verbatim — the
@@ -1257,7 +1269,7 @@ mod tests {
         rec.val = 1;
         rec.rval = 1;
         rec.apply_invalid_output_value(EpicsValue::Enum(0)).unwrap();
-        // IVOA=SetOutputToIvov path: VAL/OVAL/RVAL all become IVOV.
+        // IVOA=SetOutputToIvov path: VAL and RVAL become IVOV; OVAL stays.
         assert_eq!(rec.val, 0);
         assert_eq!(rec.oval, 0);
         assert_eq!(rec.rval, 0);

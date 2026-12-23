@@ -21,9 +21,10 @@
 //! }
 //! ```
 
+use epics_base_rs::json5::{self, Number, Value};
+use epics_pva_rs::pvdata::PvField;
 use epics_pva_rs::pvdata::convert::parse_to_i64;
-use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use super::pvif::FieldMapping;
 use crate::error::{BridgeError, BridgeResult};
@@ -35,13 +36,10 @@ pub struct GroupPvDef {
     pub struct_id: Option<String>,
     /// Resolved runtime atomicity. pvxs builds the group with
     /// `atomicPutGet = (tristate != False)` (groupconfigprocessor.cpp:436),
-    /// so an unspecified `+atomic` resolves to atomic (`true`) — the
-    /// default is applied here at materialization, not during parse/merge.
+    /// so an unspecified `+atomic` resolves to atomic (`true`).
     pub atomic: bool,
-    /// pvxs `atomicIsSet` presence bit (groupconfig.h:25). `true` iff some
-    /// fragment explicitly carried `+atomic`. Used only by
-    /// [`merge_group_defs`] so a later `+atomic`-less fragment cannot
-    /// overwrite an earlier explicit setting; not consumed at runtime.
+    /// pvxs `atomicIsSet` presence bit (groupconfig.h:25): `true` iff some
+    /// source said `+atomic`. Not consumed at runtime.
     pub atomic_is_set: bool,
     pub members: Vec<GroupMember>,
     /// Serializes concurrent PUTs to the same `atomic` group so an
@@ -100,6 +98,8 @@ pub struct GroupPvDef {
     /// The group's flat GET layout, which every channel of the group shares,
     /// begun empty by [`Self::finalize`] for the members it binds.
     pub(crate) read_layout: std::sync::Arc<super::group::LayoutCache>,
+    /// What the console was told of members that refuse a client the group.
+    pub(crate) told_refusals: std::sync::Arc<super::group::ToldRefusals>,
 }
 
 /// pvxs's `DBManyLock` over a group's member records, built once per group
@@ -155,7 +155,7 @@ impl GroupRecordLocks {
 }
 
 /// A single member within a group PV.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GroupMember {
     /// Field path within the group structure (e.g., "temperature").
     pub field_name: String,
@@ -189,6 +189,12 @@ pub struct GroupMember {
 }
 
 impl GroupPvDef {
+    /// The names a GET and a PUT of the group find its members by.
+    pub(crate) fn channel_names(&self) -> impl Iterator<Item = &[u8]> {
+        let bound = self.channels.iter().filter(|m| m.has_channel());
+        bound.map(|m| m.pv_name.as_bytes())
+    }
+
     /// true iff this is a *pure self-trigger* group — every
     /// member with a backing channel uses the default `+trigger`
     /// (self-trigger, [`TriggerDef::SelfOnly`]) or explicit silence
@@ -212,32 +218,12 @@ impl GroupPvDef {
         })
     }
 
-    /// resolve the provisional self-trigger default with
-    /// group-level context, mirroring pvxs `resolveTriggerReferences`
-    /// (`groupconfigprocessor.cpp:317-339`). pvxs applies the self-trigger
-    /// fallback to every channeled field ONLY when the whole group
-    /// declares no triggers (`!hasTriggers`); when any member carries an
-    /// explicit `+trigger` (`"*"`/named), a member without one keeps an
-    /// EMPTY trigger set (`defineTriggers`, `:300-309`) and posts nothing
-    /// on its own change.
-    ///
-    /// `parse_member` cannot make this decision — it sees one member at a
-    /// time. Resolve it here so a `SelfOnly` member can exist only in a
-    /// pure self-trigger group (invariant held by construction), instead
-    /// of leaking the dual meaning into the monitor mark path.
-    ///
-    /// Idempotent and monotonic: a group only gains members via
-    /// [`merge_group_defs`], so "has an explicit trigger" never reverts;
-    /// re-running after a merge can only demote more `SelfOnly` members.
     /// Close this def after a mutation of [`Self::members`]: resolve the
     /// group-level `+trigger` default, then re-bind [`Self::channels`].
     ///
-    /// THE single owner of both derived states. `raw_to_group_def` calls it
-    /// once the members of a single source are known, and
-    /// [`merge_group_defs`] calls it again after a second source's members
-    /// have been appended and re-sorted — the two points where `members`
-    /// stops changing. Binding here rather than at each use site is what
-    /// makes a member's filter state per channel instead of per operation
+    /// THE single owner of both derived states. Binding here rather than at
+    /// each use site is what makes a member's filter state per channel
+    /// instead of per operation
     /// (see [`MemberChannel`](super::channel::MemberChannel)).
     pub fn finalize(&mut self) {
         self.resolve_self_trigger_default();
@@ -250,6 +236,29 @@ impl GroupPvDef {
         );
         self.record_locks = std::sync::Arc::new(GroupRecordLocks::of(&self.channels));
         self.read_layout = Default::default();
+        self.told_refusals = Default::default();
+    }
+
+    /// Whether `other` came of the same configuration, whatever each is bound
+    /// to.
+    pub(crate) fn same_config(&self, other: &Self) -> bool {
+        let Self {
+            name,
+            struct_id,
+            atomic,
+            atomic_is_set,
+            members,
+            atomic_write_lock: _,
+            channels: _,
+            record_locks: _,
+            read_layout: _,
+            told_refusals: _,
+        } = self;
+        *name == other.name
+            && *struct_id == other.struct_id
+            && *atomic == other.atomic
+            && *atomic_is_set == other.atomic_is_set
+            && *members == other.members
     }
 
     /// pvxs's `hasTriggers`: some member names a non-empty `+trigger`
@@ -260,6 +269,19 @@ impl GroupPvDef {
             .any(|m| matches!(m.triggers, TriggerDef::All | TriggerDef::Fields(_)))
     }
 
+    /// Resolve the provisional self-trigger default with
+    /// group-level context, mirroring pvxs `resolveTriggerReferences`
+    /// (`groupconfigprocessor.cpp:317-339`). pvxs applies the self-trigger
+    /// fallback to every channeled field ONLY when the whole group
+    /// declares no triggers (`!hasTriggers`); when any member carries an
+    /// explicit `+trigger` (`"*"`/named), a member without one keeps an
+    /// EMPTY trigger set (`defineTriggers`, `:300-309`) and posts nothing
+    /// on its own change.
+    ///
+    /// `parse_member` cannot make this decision — it sees one member at a
+    /// time. Resolve it here so a `SelfOnly` member can exist only in a
+    /// pure self-trigger group (invariant held by construction), instead
+    /// of leaking the dual meaning into the monitor mark path.
     fn resolve_self_trigger_default(&mut self) {
         if self.has_triggers() {
             for m in &mut self.members {
@@ -317,9 +339,9 @@ impl GroupPvDef {
 }
 
 /// Defines which group fields are updated when a member's source record changes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TriggerDef {
-    /// `"*"` — update all fields in the group.
+    /// `"*"`, alone or in a list — update all fields in the group.
     All,
     /// Named fields — update only these fields.
     Fields(Vec<String>),
@@ -335,46 +357,249 @@ pub enum TriggerDef {
     None,
 }
 
-/// Normalize a QSRV group body from EPICS's relaxed-JSON dialect into the
-/// strict JSON `serde_json` requires, through the single owner of that
-/// dialect.
-///
-/// Group bodies are not a dialect of their own: pvxs parses them with the very
-/// same `yajl_alloc` handle the `.db` link parser uses
-/// (`ioc/groupconfigprocessor.cpp:825-828`, whose `yajl_config(...,
-/// yajl_allow_comments, 1)` is redundant because `yajl.c:77` already set
-/// `yajl_allow_json5 | yajl_allow_comments`). This crate used to carry a second
-/// partial reader that handled comments but not bare identifier keys, while
-/// `epics_base_rs::json5` handled bare identifier keys but not comments, so each
-/// rejected text the other accepted and both rejected text C accepts.
-fn relaxed_group_json(src: &str) -> BridgeResult<String> {
-    epics_base_rs::json5::relaxed_to_strict(src)
-        .map_err(|e| BridgeError::GroupConfigError(format!("{e} in QSRV group JSON")))
+/// One parsed group definition text. It is not judged: another source can
+/// still complete its groups.
+pub(crate) struct GroupSource {
+    /// What a message names as the source: the file, or the record's tag.
+    origin: String,
+    /// pvxs's `channelPrefix`: `"REC."` for a record's `info(Q:group)`, empty
+    /// for a group file.
+    channel_prefix: Vec<u8>,
+    groups: Vec<(String, Value)>,
+}
+
+impl GroupSource {
+    pub(crate) fn file(name: &str, json: &str) -> BridgeResult<Self> {
+        Self::parse(name.to_string(), Vec::new(), json)
+    }
+
+    /// pvxs prefixes EVERY `+channel` in a record's info(Q:group) with
+    /// `"{record}."`, including ones that already hold ':' or '.'
+    /// (groupprocessorcontext.cpp:65-66, groupconfigprocessor.cpp:810-818).
+    pub(crate) fn info_tag(record_name: &[u8], json: &str) -> BridgeResult<Self> {
+        let origin = format!("{} info(Q:group)", String::from_utf8_lossy(record_name));
+        Self::parse(origin, [record_name, b"."].concat(), json)
+    }
+
+    /// Group bodies are not a dialect of their own: pvxs parses them with the
+    /// very same `yajl_alloc` handle the `.db` link parser uses
+    /// (`ioc/groupconfigprocessor.cpp:825-828`), so [`json5`] owns it here too.
+    fn parse(origin: String, channel_prefix: Vec<u8>, json: &str) -> BridgeResult<Self> {
+        let error = |e: String| BridgeError::GroupConfigError(format!("{e} in QSRV group JSON"));
+        match json5::parse(json) {
+            Ok(Value::Object(groups)) => Ok(Self {
+                origin,
+                channel_prefix,
+                groups,
+            }),
+            Ok(other) => Err(error(format!("{other} where an object is expected"))),
+            Err(e) => Err(error(e.to_string())),
+        }
+    }
+}
+
+/// The group configuration all sources assign to: pvxs's `groupConfigMap`
+/// and `GroupProcessorContext::assign` (groupprocessorcontext.cpp:25-88).
+/// One value per key, the last one assigned; a value that does not convert to
+/// its key's type is reported and assigns nothing. A group is judged when
+/// every source is in ([`Self::build`]).
+#[derive(Default)]
+pub(crate) struct GroupConfig {
+    groups: BTreeMap<String, RawGroup>,
+    messages: Vec<String>,
+}
+
+#[derive(Default)]
+struct RawGroup {
+    id: Option<String>,
+    atomic: Option<bool>,
+    fields: BTreeMap<String, RawField>,
+}
+
+#[derive(Default)]
+struct RawField {
+    mapping: Option<FieldMapping>,
+    /// With the prefix of the source it came from.
+    channel: Option<Vec<u8>>,
+    trigger: Option<String>,
+    put_order: Option<i64>,
+    id: Option<String>,
+    constant: Option<PvField>,
+    /// `+value`, which older drafts of this crate read for `+const`.
+    legacy_constant: Option<PvField>,
+}
+
+/// Where a value stands, for the message about it.
+struct Site<'a> {
+    messages: &'a mut Vec<String>,
+    /// `source: group` or `source: group.field`.
+    name: String,
+}
+
+impl Site<'_> {
+    fn warn(&mut self, what: std::fmt::Arguments<'_>) {
+        self.messages
+            .push(format!("Warning: {}: {what}", self.name));
+    }
+
+    /// `value` as its key's type. pvxs's parser has no array callback
+    /// (groupconfigprocessor.cpp:778-790): the elements come one by one, and
+    /// the first that converts is the key's value.
+    fn read<T>(
+        &mut self,
+        key: &str,
+        value: &Value,
+        convert: impl Fn(&Value) -> Option<T>,
+    ) -> Option<T> {
+        let mut elements = Vec::new();
+        flatten(value, &mut elements);
+        let read = elements.iter().copied().find_map(convert);
+        if read.is_none() {
+            self.warn(format_args!("{key}:{value} does not convert, ignored"));
+        } else if elements.len() > 1 {
+            self.warn(format_args!(
+                "{key}:{value} is a list, one value of it used"
+            ));
+        }
+        read
+    }
+}
+
+fn flatten<'v>(value: &'v Value, into: &mut Vec<&'v Value>) {
+    match value {
+        Value::Array(items) => items.iter().for_each(|item| flatten(item, into)),
+        one => into.push(one),
+    }
+}
+
+impl GroupConfig {
+    pub(crate) fn add(&mut self, source: &GroupSource) {
+        for (group_name, body) in &source.groups {
+            let mut site = Site {
+                messages: &mut self.messages,
+                name: format!("{}: {group_name}", source.origin),
+            };
+            let Some(body) = body.as_object() else {
+                site.warn(format_args!("{body} is not an object, group ignored"));
+                continue;
+            };
+            let group = self.groups.entry(group_name.clone()).or_default();
+            for (key, value) in body {
+                match (key.as_str(), value) {
+                    ("+id", _) => {
+                        if let Some(id) = site.read(key, value, json_value_as_string) {
+                            group.id = Some(id);
+                        }
+                    }
+                    ("+atomic", _) => {
+                        if let Some(atomic) = site.read(key, value, json_value_as_bool) {
+                            group.atomic = Some(atomic);
+                        }
+                    }
+                    (field_name, Value::Object(keys)) if !field_name.starts_with('+') => {
+                        if keys.is_empty() {
+                            continue;
+                        }
+                        let mut site = Site {
+                            name: format!("{}.{field_name}", site.name),
+                            messages: &mut *site.messages,
+                        };
+                        let field = group.fields.entry(field_name.to_string()).or_default();
+                        for (key, value) in keys {
+                            field.assign(&mut site, &source.channel_prefix, key, value);
+                        }
+                    }
+                    (option, _) => {
+                        site.warn(format_args!("Unknown group option: \"{option}\""));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The groups these sources define, sorted by name, and what the operator
+    /// is to be told of them, a line each.
+    ///
+    /// pvxs validates groups one by one and catches per-group exceptions,
+    /// printing "ignoring invalid group" while preserving sibling groups
+    /// (ioc/groupconfigprocessor.cpp:128-163, :170-201).
+    pub(crate) fn build(self) -> (Vec<GroupPvDef>, Vec<String>) {
+        let Self {
+            groups,
+            mut messages,
+        } = self;
+        let mut defs = Vec::with_capacity(groups.len());
+        for (name, raw) in groups {
+            match raw_to_group_def(name.clone(), raw, &mut messages) {
+                Ok(def) => defs.push(def),
+                Err(why) => messages.push(format!("Error: ignoring invalid group {name} : {why}")),
+            }
+        }
+        (defs, messages)
+    }
+
+    /// [`Self::build`] of one source alone.
+    fn of(source: GroupSource) -> Vec<GroupPvDef> {
+        let mut config = Self::default();
+        config.add(&source);
+        let (defs, messages) = config.build();
+        for line in messages {
+            epics_base_rs::stderr_println!("{line}");
+        }
+        defs
+    }
+}
+
+impl RawField {
+    fn assign(&mut self, site: &mut Site<'_>, channel_prefix: &[u8], key: &str, value: &Value) {
+        fn set<T>(slot: &mut Option<T>, read: Option<T>) {
+            if read.is_some() {
+                *slot = read;
+            }
+        }
+        match key {
+            "+type" => {
+                if let Some(name) = site.read(key, value, json_value_as_string) {
+                    match mapping_by_name(&name) {
+                        Some(mapping) => self.mapping = Some(mapping),
+                        None => {
+                            site.warn(format_args!("Unknown mapping +type:\"{name}\" ignored"));
+                        }
+                    }
+                }
+            }
+            "+channel" => set(
+                &mut self.channel,
+                site.read(key, value, |v| {
+                    json_value_as_string(v).map(|c| [channel_prefix, c.as_bytes()].concat())
+                }),
+            ),
+            "+id" => set(&mut self.id, site.read(key, value, json_value_as_string)),
+            "+trigger" => set(
+                &mut self.trigger,
+                site.read(key, value, json_value_as_string),
+            ),
+            "+putorder" => set(
+                &mut self.put_order,
+                site.read(key, value, json_value_as_putorder),
+            ),
+            "+const" => set(&mut self.constant, site.read(key, value, json_to_const)),
+            "+value" => set(
+                &mut self.legacy_constant,
+                site.read(key, value, json_to_const),
+            ),
+            _ => site.warn(format_args!("Unknown group field option: \"{key}\"")),
+        }
+    }
 }
 
 /// Parse group definitions from a JSON string.
 ///
-/// The JSON is a top-level object where each key is a group name.
+/// The JSON is a top-level object where each key is a group name. A group
+/// that other sources complete too is loaded through
+/// [`BridgeProvider`](super::provider::BridgeProvider).
 pub fn parse_group_config(json: &str) -> BridgeResult<Vec<GroupPvDef>> {
-    let normalized = relaxed_group_json(json)?;
-    let root: HashMap<String, RawGroupDef> = serde_json::from_str(&normalized)
-        .map_err(|e| BridgeError::GroupConfigError(e.to_string()))?;
-
-    let mut groups = Vec::new();
-    for (name, raw) in root {
-        // pvxs validates groups one by one and catches per-group
-        // exceptions, printing "ignoring invalid group" while preserving
-        // sibling groups (ioc/groupconfigprocessor.cpp:128-163, :170-201).
-        // A semantic error in one group must not hide valid siblings in
-        // the same file; the JSON *syntax* error above still rejects the
-        // whole file (matching the strict-parse boundary).
-        match raw_to_group_def(name.clone(), raw, b"") {
-            Ok(def) => groups.push(def),
-            Err(e) => tracing::warn!(group = %name, error = %e, "ignoring invalid QSRV group"),
-        }
-    }
-    groups.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(groups)
+    GroupSource::file("parse_group_config", json).map(GroupConfig::of)
 }
 
 /// Parse group definitions from a record's `info(Q:group, ...)` tag.
@@ -390,146 +615,28 @@ pub fn parse_group_config(json: &str) -> BridgeResult<Vec<GroupPvDef>> {
 /// }
 /// ```
 pub fn parse_info_group(record_name: &[u8], json: &str) -> BridgeResult<Vec<GroupPvDef>> {
-    let normalized = relaxed_group_json(json)?;
-    let root: HashMap<String, RawGroupDef> = serde_json::from_str(&normalized)
-        .map_err(|e| BridgeError::GroupConfigError(e.to_string()))?;
-
-    let mut groups = Vec::new();
-    for (name, raw) in root {
-        // Per-group recovery, as in `parse_group_config` — one invalid
-        // group in an info(Q:group) body must not drop its siblings
-        // (pvxs groupconfigprocessor.cpp:128-163). pvxs prefixes EVERY `+channel` in a record's info(Q:group) with
-        // `"{record}."`, including ones that already hold ':' or '.'
-        // (groupprocessorcontext.cpp:65-66, groupconfigprocessor.cpp:810-818).
-        let def = match raw_to_group_def(name.clone(), raw, &[record_name, b"."].concat()) {
-            Ok(d) => d,
-            Err(e) => {
-                tracing::warn!(group = %name, error = %e, "ignoring invalid QSRV info(Q:group) group");
-                continue;
-            }
-        };
-        groups.push(def);
-    }
-    groups.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(groups)
+    GroupSource::info_tag(record_name, json).map(GroupConfig::of)
 }
 
-/// Merge additional group definitions into an existing set.
-///
-/// Members are appended to existing groups; new groups are created.
-/// This supports the C++ pattern where multiple records contribute
-/// members to the same group via separate info(Q:group) tags.
-pub fn merge_group_defs(existing: &mut HashMap<String, GroupPvDef>, new_defs: Vec<GroupPvDef>) {
-    for def in new_defs {
-        if let Some(existing_def) = existing.get_mut(&def.name) {
-            // Merge members, keyed by group field name. pvxs holds one
-            // field per group field name (`groupDefinition.fieldMap`,
-            // groupdefinition.h:36-37); when a later fragment maps a field
-            // name already defined, `defineFields` warns "ignoring
-            // duplicate mapping" and skips it (groupconfigprocessor.cpp:
-            // 221-225) — first definition wins. A blind `extend` instead
-            // kept BOTH members, so GET composed the field twice and an
-            // atomic PUT could drive two backing writes for one client
-            // field. Skip duplicates here so the runtime group has exactly
-            // one member per field name, matching pvxs.
-            let mut seen: std::collections::HashSet<String> = existing_def
-                .members
-                .iter()
-                .map(|m| m.field_name.clone())
-                .collect();
-            for member in def.members {
-                if !seen.insert(member.field_name.clone()) {
-                    epics_base_rs::stderr_println!(
-                        "warning: group '{}': ignoring duplicate mapping for field '{}'",
-                        def.name,
-                        member.field_name
-                    );
-                    continue;
-                }
-                existing_def.members.push(member);
-            }
-            // re-sort the combined member list — the merge appends
-            // a second source's members, so the canonical (put_order,
-            // field_name) order must be re-established over the union.
-            sort_members_canonical(&mut existing_def.members);
-            // the merge may have turned a previously pure
-            // self-trigger group into a mixed-trigger group (a new member
-            // carries `+trigger`). Re-resolve so any `SelfOnly` member is
-            // demoted to silent, matching pvxs's group-level resolution.
-            existing_def.finalize();
-            // Update struct_id if newly specified (last wins)
-            if def.struct_id.is_some() {
-                existing_def.struct_id = def.struct_id;
-            }
-            // atomic: pvxs runs `defineAtomicity` ONLY when the incoming
-            // fragment explicitly set `+atomic` (groupconfigprocessor.cpp:
-            // 194 gates on `atomicIsSet`); a fragment that omits `+atomic`
-            // leaves the merged TriState untouched. The conflict warning
-            // fires only when the group's atomicity was ALREADY explicitly
-            // set and the new explicit value differs (`atomic != Unset &&
-            // atomic != atomicity`, :279). A plain last-wins assignment let
-            // an `+atomic`-less later fragment revert an earlier explicit
-            // `+atomic:false`.
-            if def.atomic_is_set {
-                if existing_def.atomic_is_set && existing_def.atomic != def.atomic {
-                    epics_base_rs::stderr_println!(
-                        "warning: group '{}' atomic setting inconsistent, using latest ({})",
-                        def.name,
-                        def.atomic
-                    );
-                }
-                existing_def.atomic = def.atomic;
-                existing_def.atomic_is_set = true;
-            }
-        } else {
-            existing.insert(def.name.clone(), def);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Internal JSON deserialization types
-// ---------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct RawGroupDef {
-    // pvxs assigns `+id` with `value.as<std::string>()`
-    // (groupprocessorcontext.cpp:33), which coerces a bool / integer /
-    // real / string JSON scalar to its string form (data.cpp:402-461).
-    // Capturing the raw `serde_json::Value` (not `Option<String>`) keeps a
-    // non-string `+id` from failing the whole-file `serde_json::from_str`;
-    // the `as<string>` coercion runs in `raw_to_group_def` (a non-coercible
-    // value drops this group — stricter than pvxs, see the annotation-coercion
-    // divergence note).
-    #[serde(rename = "+id", default)]
-    id: Option<serde_json::Value>,
-    // pvxs tracks `+atomic` as a value plus a presence bit
-    // (`groupconfig.h:24-31`: `atomic` defaults true, `atomicIsSet`
-    // defaults false; groupprocessorcontext.cpp:27-30 sets the bit only
-    // when the JSON actually carries `+atomic`) and assigns it with
-    // `value.as<bool>()`, coercing bool / integer / unsigned / real
-    // (nonzero ⇒ true) and the exact strings "true"/"false"
-    // (data.cpp:402-461). Capturing the raw `serde_json::Value` (not
-    // `Option<bool>`) keeps a numeric/real/string `+atomic` from failing
-    // the whole-file parse and preserves the presence bit: `None` == not
-    // specified by THIS fragment, so a later fragment that omits `+atomic`
-    // must not clobber an earlier explicit setting during merge. The
-    // `as<bool>` coercion runs in `raw_to_group_def` (a non-coercible value
-    // drops this group — stricter than pvxs, see the annotation-coercion
-    // divergence note).
-    #[serde(rename = "+atomic", default)]
-    atomic: Option<serde_json::Value>,
-    #[serde(flatten)]
-    fields: HashMap<String, serde_json::Value>,
+/// pvxs's `+type` names (groupprocessorcontext.cpp:43-63).
+fn mapping_by_name(name: &str) -> Option<FieldMapping> {
+    Some(match name {
+        "scalar" => FieldMapping::Scalar,
+        "plain" => FieldMapping::Plain,
+        "meta" => FieldMapping::Meta,
+        "any" => FieldMapping::Any,
+        "proc" => FieldMapping::Proc,
+        "structure" => FieldMapping::Structure,
+        "const" => FieldMapping::Const,
+        _ => return None,
+    })
 }
 
 /// canonical group-member ordering — `put_order` primary,
 /// `field_name` secondary. `put_order` is `Option<i64>`; `None`
 /// (no `+putorder`, "not putable") sorts before any `Some`, matching
 /// pvxs's `i64::MIN` sentinel ordering (`fieldconfig.h:37`). The
-/// field-name tiebreak makes the order a pure function of the config,
-/// independent of the HashMap iteration order the members were collected
-/// in.
+/// field-name tiebreak makes the order a pure function of the config.
 fn sort_members_canonical(members: &mut [GroupMember]) {
     members.sort_by(|a, b| {
         a.put_order
@@ -538,55 +645,17 @@ fn sort_members_canonical(members: &mut [GroupMember]) {
     });
 }
 
-// ---------------------------------------------------------------------------
-// Annotation coercion vs. pvxs — an INTENTIONAL, stricter-than-pvxs divergence.
-//
-// pvxs coerces each `+`-annotation with `Value::as<T>()` inside a yajl SAX
-// callback. When `as<T>()` raises `NoConvert` (a non-string/number scalar, an
-// array/object, or an unparsable string), the callback wrapper `yajlProcess`
-// (groupconfigprocessor.cpp:1048-1059) stores the message and returns -1 — but
-// yajl's `_CC_CHK` (`libcom/yajl/yajl_parser.c:175-181`) cancels the parse ONLY
-// on a FALSY (0) return, so a -1 does NOT cancel. The coercion error is
-// therefore SILENTLY SWALLOWED and the group is built and served with the
-// annotation left at its default. (Arrays are worse still: pvxs registers no
-// array callbacks, so `+id:[1,2]` decomposes into scalar callbacks and `+id`
-// keeps the FIRST element → `structureId = "1"`.)
-//
-// The `json_value_as_{bool,string,i64}` helpers below return `None` on a
-// non-coercible value, and their callers turn that into a per-group SKIP. That
-// is deliberately STRICTER than pvxs: we surface a malformed annotation as a
-// dropped group instead of copying pvxs's swallow-and-serve (a `_CC_CHK`
-// return-value bug), per the campaign rule to match pvxs without copying its
-// bugs. Net divergence (degenerate config only): a group whose annotation fails
-// to coerce is dropped in Rust where pvxs would serve it with the annotation
-// defaulted. This is NOT a parity match — do not describe it as one.
-// ---------------------------------------------------------------------------
+// pvxs's `Value::as<T>()` of a parsed group value (data.cpp:402-461). `None`
+// is its `NoConvert`, which leaves the key as it was.
 
-/// Coerce a JSON `+atomic` value to a bool exactly as pvxs
-/// `Value::as<bool>` coerces the parsed group-config scalar
-/// (groupprocessorcontext.cpp:29 → data.cpp:402-461): a JSON bool maps
-/// directly; a JSON number is true when nonzero (integer and real alike,
-/// matching `copyOutScalar`'s `bool(src)` cast); a JSON string accepts
-/// only the exact tokens `"true"`/`"false"` (no trim, case-sensitive).
-/// Any other value (other string, array, object, null) is unconvertible
-/// — `None` → the caller SKIPS this group (stricter than pvxs, which swallows
-/// the `as<bool>` NoConvert and serves the group; see the annotation-coercion
-/// divergence note above). JSON-value sibling of [`crate::qsrv::channel`]'s
-/// `scalar_as_bool`, which applies the same `as<bool>` rule to a runtime
-/// pvRequest `ScalarValue`.
-fn json_value_as_bool(v: &serde_json::Value) -> Option<bool> {
+/// `as<bool>`: a string only as the exact `"true"`/`"false"`. JSON-value
+/// sibling of [`crate::qsrv::channel`]'s `scalar_as_bool`.
+fn json_value_as_bool(v: &Value) -> Option<bool> {
     match v {
-        serde_json::Value::Bool(b) => Some(*b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Some(i != 0)
-            } else if let Some(u) = n.as_u64() {
-                Some(u != 0)
-            } else {
-                n.as_f64().map(|f| f != 0.0)
-            }
-        }
-        serde_json::Value::String(s) => match s.as_str() {
+        Value::Bool(b) => Some(*b),
+        Value::Number(Number::Int(i)) => Some(*i != 0),
+        Value::Number(Number::Float(f)) => Some(*f != 0.0),
+        Value::String(s) => match s.as_str() {
             "true" => Some(true),
             "false" => Some(false),
             _ => None,
@@ -595,62 +664,55 @@ fn json_value_as_bool(v: &serde_json::Value) -> Option<bool> {
     }
 }
 
-/// Coerce a JSON `+id` value to a string exactly as pvxs
-/// `Value::as<std::string>()` coerces the parsed scalar
-/// (groupprocessorcontext.cpp:33 → data.cpp:402-461): a JSON string maps
-/// directly; a JSON bool becomes `"true"`/`"false"` (the Bool→String
-/// store branch, data.cpp:436); a JSON number becomes its base-10 form
-/// (`copyOutScalar`'s `SB()<<src`, data.cpp:409). Any other value (array,
-/// object, null) is unconvertible — `None` → the caller SKIPS this group
-/// (stricter than pvxs, which swallows the `as<std::string>` NoConvert and
-/// serves the group; see the annotation-coercion divergence note above).
-fn json_value_as_string(v: &serde_json::Value) -> Option<String> {
+/// `as<std::string>`: a bool or a number in its printed form.
+fn json_value_as_string(v: &Value) -> Option<String> {
     match v {
-        serde_json::Value::String(s) => Some(s.clone()),
-        serde_json::Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
-        serde_json::Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => Some(s.clone()),
+        Value::Bool(_) | Value::Number(_) => Some(v.to_string()),
         _ => None,
     }
 }
 
-/// Coerce a JSON `+putorder` value to an `i64` exactly as pvxs
-/// `Value::as<int64_t>()` coerces the parsed scalar
-/// (groupprocessorcontext.cpp:75 → data.cpp:426/448): a JSON integer maps
-/// directly; a JSON real truncates toward zero (`copyOutScalar` static_cast);
-/// a JSON bool becomes 1/0; a JSON string is parsed via
-/// [`parse_to_i64`] (pvxs `parseTo<int64_t>`). Any other value (array,
-/// object, null) or an unparsable string is unconvertible — `None` → the caller
-/// SKIPS this group (stricter than pvxs, which swallows the `as<int64_t>`
-/// NoConvert and serves the group; see the annotation-coercion divergence note
-/// above).
-fn json_value_as_i64(v: &serde_json::Value) -> Option<i64> {
+/// `as<int64_t>`: a real truncates, a string is [`parse_to_i64`].
+fn json_value_as_i64(v: &Value) -> Option<i64> {
     match v {
-        serde_json::Value::Number(n) => n
-            .as_i64()
-            .or_else(|| n.as_u64().map(|u| u as i64))
-            .or_else(|| n.as_f64().map(|f| f as i64)),
-        serde_json::Value::Bool(b) => Some(*b as i64),
-        serde_json::Value::String(s) => parse_to_i64(s).ok(),
+        Value::Number(Number::Int(i)) => Some(*i),
+        Value::Number(Number::Float(f)) => Some(*f as i64),
+        Value::Bool(b) => Some(*b as i64),
+        Value::String(s) => parse_to_i64(s).ok(),
         _ => None,
     }
 }
 
-/// `channel_prefix` is pvxs's `channelPrefix`: `"REC."` for a record's
-/// info(Q:group), empty for a group file.
+/// `i64::MIN` is pvxs's "no +putorder", so it bumps a given one by one
+/// (groupprocessorcontext.cpp:74-78).
+fn json_value_as_putorder(v: &Value) -> Option<i64> {
+    json_value_as_i64(v).map(|n| n.max(i64::MIN + 1))
+}
+
+/// `+const` keeps the value's own type, `null` too: a PVA `long` for an
+/// integer (groupconfigprocessor.cpp:680-688).
+fn json_to_const(v: &Value) -> Option<PvField> {
+    use epics_pva_rs::pvdata::ScalarValue;
+    Some(match v {
+        Value::Bool(b) => PvField::Scalar(ScalarValue::Boolean(*b)),
+        Value::Number(Number::Int(i)) => PvField::Scalar(ScalarValue::Long(*i)),
+        Value::Number(Number::Float(f)) => PvField::Scalar(ScalarValue::Double(*f)),
+        Value::String(s) => PvField::Scalar(ScalarValue::String(s.clone().into())),
+        Value::Null => PvField::Null,
+        Value::Array(_) | Value::Object(_) => return None,
+    })
+}
+
 fn raw_to_group_def(
     name: String,
-    raw: RawGroupDef,
-    channel_prefix: &[u8],
-) -> BridgeResult<GroupPvDef> {
+    raw: RawGroup,
+    messages: &mut Vec<String>,
+) -> Result<GroupPvDef, String> {
     let mut members = Vec::new();
 
-    for (field_name, value) in &raw.fields {
-        // Skip meta-keys (already extracted via named fields)
-        if field_name.starts_with('+') {
-            continue;
-        }
-
-        let member = parse_member(field_name, value, channel_prefix)?;
+    for (field_name, field) in raw.fields {
+        let member = parse_member(field_name, field, messages)?;
         // pvxs `defineFields` only permits an empty top-level field name
         // for a metadata mapping: `+type:"meta"` merges alarm/timeStamp at
         // the struct root, every other mapping must be named
@@ -661,24 +723,18 @@ fn raw_to_group_def(
         // (group.rs) and silently produced no runtime value AND no
         // descriptor member — a misconfigured group that loaded clean.
         if member.field_name.is_empty() && member.mapping != FieldMapping::Meta {
-            epics_base_rs::stderr_println!(
+            messages.push(format!(
                 "warning: group '{}': only +type:\"meta\" can be mapped at struct top; ignoring empty-named field with mapping {:?}",
                 name,
                 member.mapping
-            );
+            ));
             continue;
         }
         members.push(member);
     }
 
-    // total (put_order, field_name) order. The `fields` source is
-    // a `#[serde(flatten)]` HashMap (randomized iteration), so a
-    // put_order-only stable sort left equal-put_order members (the common
-    // case — only writable members carry +putorder) in arbitrary order,
-    // making the wire field/bit layout non-deterministic. pvxs derives a
-    // deterministic putOrder-then-name order from a name-sorted std::map +
-    // stable_sort (groupconfig.h:28, groupconfigprocessor.cpp:253-263); the
-    // field-name tiebreak reproduces it independent of HashMap order.
+    // pvxs derives the same order from a name-sorted std::map + stable_sort
+    // (groupconfig.h:28, groupconfigprocessor.cpp:253-263).
     sort_members_canonical(&mut members);
 
     // Validate trigger field references against actual member field names.
@@ -702,75 +758,35 @@ fn raw_to_group_def(
                     // every sibling group still load. Do NOT fail the
                     // whole config. The unknown ref is then filtered out
                     // at runtime in `value_event_mark`.
-                    epics_base_rs::stderr_println!(
+                    messages.push(format!(
                         "Error: group '{}': member '{}' defines trigger to nonexistent field '{}' (ignored)",
                         name,
                         member.field_name,
                         target
-                    );
+                    ));
                     continue;
                 }
                 // A channel-less target (Structure/Const) is dropped too —
                 // pvxs ignores these (groupconfigprocessor.cpp:405-407).
                 if !channeled_names.contains(target.as_str()) {
-                    epics_base_rs::stderr_println!(
+                    messages.push(format!(
                         "warning: group '{}': trigger '{}' on member '{}' targets a field without a channel (ignored)",
                         name,
                         target,
                         member.field_name
-                    );
+                    ));
                 }
             }
         }
     }
 
-    // pvxs assigns `+atomic` via `value.as<bool>()` and `+id` via
-    // `value.as<std::string>()` (groupprocessorcontext.cpp:29,33). Capturing
-    // the raw `serde_json::Value` and coercing here (not in the whole-file
-    // `serde_json::from_str`) lets a numeric/real/string `+atomic` or a
-    // non-string `+id` coerce like pvxs instead of failing the whole file. A
-    // value that cannot coerce returns `Err` → this group is dropped. That skip
-    // is deliberately STRICTER than pvxs: pvxs's `as<T>()` raises NoConvert
-    // inside the yajl callback, which swallows it (returns -1, `_CC_CHK` does
-    // not cancel) and serves the group with the annotation defaulted — we do
-    // NOT copy that swallow. See the annotation-coercion divergence note above.
-    let (atomic, atomic_is_set) = match &raw.atomic {
-        // Unset: pvxs's runtime rule `atomic != False`
-        // (groupconfigprocessor.cpp:436) resolves atomic (`true`) but
-        // leaves the presence bit clear.
-        None => (true, false),
-        Some(v) => match json_value_as_bool(v) {
-            Some(b) => (b, true),
-            None => {
-                return Err(BridgeError::GroupConfigError(format!(
-                    "group '{name}': +atomic value {v} is not a bool, number, or \"true\"/\"false\""
-                )));
-            }
-        },
-    };
-    let struct_id = match &raw.id {
-        None => None,
-        Some(v) => match json_value_as_string(v) {
-            // pvxs merges `+id` into the group definition only when the
-            // coerced string is non-empty (groupconfigprocessor.cpp:187-189:
-            // `if (!groupConfig.structureId.empty()) groupDefinitionMap[...]
-            // .structureId = groupConfig.structureId`). So an empty `+id`
-            // never sets the group's structure ID, and on a later fragment
-            // never clears a previously set one. Collapse an empty string to
-            // `None` at this sole construction site so `GroupPvDef.struct_id`
-            // carries one meaning on every path (`Some` ⟹ a real non-empty
-            // ID); the last-wins merge in `merge_group_defs` then keeps the
-            // last NON-EMPTY id and leaves a prior id intact when a later
-            // fragment supplies an empty `+id`, matching pvxs.
-            Some(s) if s.is_empty() => None,
-            Some(s) => Some(s),
-            None => {
-                return Err(BridgeError::GroupConfigError(format!(
-                    "group '{name}': +id value {v} is not a string, number, or bool"
-                )));
-            }
-        },
-    };
+    // Unset: pvxs's runtime rule `atomic != False`
+    // (groupconfigprocessor.cpp:436) resolves atomic (`true`) but leaves the
+    // presence bit clear.
+    let atomic = raw.atomic.unwrap_or(true);
+    let atomic_is_set = raw.atomic.is_some();
+    // An empty `+id` is no structure ID (groupconfigprocessor.cpp:187-189).
+    let struct_id = raw.id.filter(|id| !id.is_empty());
 
     let mut def = GroupPvDef {
         name,
@@ -785,9 +801,8 @@ fn raw_to_group_def(
         channels: std::sync::Arc::new(Vec::new()),
         record_locks: std::sync::Arc::new(GroupRecordLocks::of(&[])),
         read_layout: Default::default(),
+        told_refusals: Default::default(),
     };
-    // resolve the per-member self-trigger default now that every
-    // member of this (single-source) group is known. Re-run after merge.
     def.finalize();
     Ok(def)
 }
@@ -800,129 +815,59 @@ fn raw_to_group_def(
 /// the `createGroups` per-group `try` (`groupconfigprocessor.cpp:431-465`),
 /// so either aborts just that group's build (logged, group not created)
 /// while siblings still load. Here the error
-/// propagates out of `parse_member` → `raw_to_group_def`, whose caller already
-/// implements the same per-group recovery (`tracing::warn!("ignoring invalid
-/// QSRV group")`). The grammar itself lives in one place — the canonical
+/// propagates out of `parse_member` → `raw_to_group_def` to the same per-group
+/// recovery in [`GroupConfig::build`]. The grammar itself lives in one place — the canonical
 /// `super::group::parse_field_path_checked`, which the navigation parser also
 /// uses — so build-time validation and runtime navigation can never diverge.
-fn validate_field_name(field_name: &str) -> BridgeResult<()> {
-    super::group::parse_field_path_checked(field_name)
-        .map(|_| ())
-        .map_err(BridgeError::GroupConfigError)
+fn validate_field_name(field_name: &str) -> Result<(), String> {
+    super::group::parse_field_path_checked(field_name).map(|_| ())
 }
 
 fn parse_member(
-    field_name: &str,
-    value: &serde_json::Value,
-    channel_prefix: &[u8],
-) -> BridgeResult<GroupMember> {
+    field_name: String,
+    field: RawField,
+    messages: &mut Vec<String>,
+) -> Result<GroupMember, String> {
     // pvxs constructs `FieldName(def.name)` before anything else in the field
     // definition; a malformed path throws and aborts this group's build.
-    validate_field_name(field_name)?;
+    validate_field_name(&field_name)?;
 
-    let obj = value.as_object().ok_or_else(|| {
-        BridgeError::GroupConfigError(format!("field '{field_name}' must be an object"))
-    })?;
-
-    // pvxs reads `+type` via `value.as<std::string>()`
-    // (groupprocessorcontext.cpp:44), coercing bool/number to a string like
-    // every other member annotation; a non-coercible array/object returns
-    // `None` → this group is dropped (stricter than pvxs — see the
-    // annotation-coercion divergence note). Absent → the default Scalar mapping.
-    let mapping = match obj.get("+type") {
-        None => FieldMapping::Scalar,
-        Some(v) => match json_value_as_string(v).as_deref() {
-            Some("scalar") => FieldMapping::Scalar,
-            Some("plain") => FieldMapping::Plain,
-            Some("meta") => FieldMapping::Meta,
-            Some("any") => FieldMapping::Any,
-            Some("proc") => FieldMapping::Proc,
-            Some("structure") => FieldMapping::Structure,
-            Some("const") => FieldMapping::Const,
-            Some(other) => {
-                // pvxs logs an unknown mapping +type and keeps the default
-                // (scalar) mapping rather than rejecting the config
-                // (ioc/groupprocessorcontext.cpp:43-63; the default mapping
-                // type is Scalar, fieldconfig.h:24-37). Warn and fall back to
-                // Scalar — the normal +channel validation below then decides
-                // whether the member (and so the group) is usable.
-                tracing::warn!(
-                    field = field_name,
-                    bad_type = other,
-                    "unknown QSRV group member +type; defaulting to scalar"
-                );
-                FieldMapping::Scalar
-            }
-            None => {
-                return Err(BridgeError::GroupConfigError(format!(
-                    "field '{field_name}': +type value {v} is not a string, number, or bool"
-                )));
-            }
-        },
-    };
+    let mapping = field.mapping.unwrap_or(FieldMapping::Scalar);
 
     // Structure and Const mappings have no backing channel.
     // Warn and ignore +channel if present (pvxs groupconfigprocessor.cpp:148-155).
     let channel = match mapping {
         FieldMapping::Structure | FieldMapping::Const => {
-            if obj.get("+channel").is_some() {
-                epics_base_rs::stderr_println!(
+            if field.channel.is_some() {
+                messages.push(format!(
                     "warning: field '{field_name}' has +type={:?}, ignoring +channel",
-                    if mapping == FieldMapping::Structure {
-                        "structure"
-                    } else {
-                        "const"
-                    }
-                );
+                    mapping.pvxs_name()
+                ));
             }
             Vec::new()
         }
-        _ => {
-            // pvxs reads `+channel` via `value.as<std::string>()`
-            // (groupprocessorcontext.cpp:66), coercing bool/number; a
-            // non-coercible array/object returns `None` → this group is dropped
-            // (stricter than pvxs — see the annotation-coercion divergence
-            // note). Distinguish an absent +channel (missing) from a
-            // present-but-non-coercible one.
-            let v = obj.get("+channel").ok_or_else(|| {
-                BridgeError::GroupConfigError(format!("field '{field_name}' missing +channel"))
-            })?;
-            let channel = json_value_as_string(v).ok_or_else(|| {
-                BridgeError::GroupConfigError(format!(
-                    "field '{field_name}': +channel value {v} is not a string, number, or bool"
-                ))
-            })?;
-            [channel_prefix, channel.as_bytes()].concat()
-        }
+        _ => field
+            .channel
+            .filter(|channel| !channel.is_empty())
+            .ok_or_else(|| format!("field '{field_name}' missing required +channel"))?,
     };
 
-    // Parse constant value for Const mapping.
-    //
-    // pvxs uses `+const` (test/qgroup.json:1, test/const.db:2);
-    // older Rust drafts accepted only `+value`. Accept both spellings
-    // so pvxs-authored configs load without rewriting. When both
-    // keys are present `+const` wins (matches pvxs's authoritative
-    // key); a deprecation warning surfaces so operators know to
-    // migrate.
     let const_value = if mapping == FieldMapping::Const {
-        let val = match (obj.get("+const"), obj.get("+value")) {
+        let value = match (field.constant, field.legacy_constant) {
             (Some(v), _) => v,
             (None, Some(v)) => {
-                tracing::warn!(
-                    field = field_name,
-                    "+value for const mapping is deprecated; use `+const` for pvxs parity"
-                );
+                messages.push(format!(
+                    "warning: field '{field_name}': +value for const mapping is deprecated; use +const"
+                ));
                 v
             }
             (None, None) => {
-                return Err(BridgeError::GroupConfigError(format!(
+                return Err(format!(
                     "field '{field_name}': +type=const requires +const (or legacy +value)"
-                )));
+                ));
             }
         };
-        Some(json_to_pv_field(val).map_err(|e| {
-            BridgeError::GroupConfigError(format!("field '{field_name}': invalid const value: {e}"))
-        })?)
+        Some(value)
     } else {
         None
     };
@@ -932,219 +877,75 @@ fn parse_member(
     let triggers = if mapping == FieldMapping::Structure || mapping == FieldMapping::Const {
         TriggerDef::None
     } else {
-        // pvxs reads `+trigger` via `value.as<std::string>()`
-        // (groupprocessorcontext.cpp:72), coercing bool/number; a non-coercible
-        // array/object returns `None` → this group is dropped (stricter than
-        // pvxs — see the annotation-coercion divergence note). An absent key is
-        // the provisional self-trigger default.
-        match obj.get("+trigger") {
-            None => TriggerDef::SelfOnly,
-            Some(v) => match json_value_as_string(v).as_deref() {
-                Some("*") => TriggerDef::All,
-                // pvxs groupconfigprocessor.cpp:327-338 defaults a
-                // missing `+trigger` to self-trigger (only this member's
-                // own field re-emits in the group), not All. The Rust
-                // path treated None as All and emitted a full-group
-                // changed bitset on every member event — distinct from
-                // pvxs's narrow self-trigger delta visible in
-                // testqgroup.cpp:220 (NTEnum group: only `value.index`
-                // bit set on a VAL update).
-                // this per-member default is only provisional. pvxs
-                // applies the self-trigger fallback at the GROUP level and only
-                // when the whole group declares no triggers
-                // (`groupconfigprocessor.cpp:317-339`). In a group where any
-                // member has an explicit `+trigger`, a no-`+trigger` member is
-                // silent. `GroupPvDef::resolve_self_trigger_default` demotes
-                // `SelfOnly` → `None` for such mixed groups after all members
-                // are assembled.
-                // An explicit `+trigger:""` is NOT distinct from a missing
-                // `+trigger`: pvxs stores both as the empty string
-                // (`fieldconfig.h:50-54`) and sets `hasTriggers` only for a
-                // NON-empty trigger string (`groupconfigprocessor.cpp:297-310`).
-                // So an empty trigger gets the same provisional self-trigger
-                // default and is resolved at group scope — a one-member
-                // `"+trigger":""` group, or an all-empty group, still
-                // self-triggers (`:317-339`). Materializing `None` here made an
-                // explicit `""` permanent silence even with no non-empty sibling
-                // trigger, diverging from pvxs. `None` (silence) is produced
-                // only by `resolve_self_trigger_default` (mixed groups) and for
-                // channel-less Structure/Const members above.
-                Some("") => TriggerDef::SelfOnly,
-                // pvxs `defineTriggers` (groupconfigprocessor.cpp:299-309)
-                // splits a non-empty `+trigger` with `std::getline(.,',')` and
-                // inserts each substring VERBATIM — it does not trim whitespace.
-                // Trigger resolution (`:394-408`) then looks each name up exactly
-                // in `fieldMap`, so `"a, b"` keeps the target `" b"` and reports
-                // it as a nonexistent field rather than triggering `b`. Trimming
-                // here would make Rust trigger `b`, diverging from pvxs and
-                // changing the group's changed-bitset/monitor fanout.
-                Some(s) => TriggerDef::Fields(s.split(',').map(|f| f.to_string()).collect()),
-                None => {
-                    return Err(BridgeError::GroupConfigError(format!(
-                        "field '{field_name}': +trigger value {v} is not a string, number, or bool"
-                    )));
-                }
-            },
+        match field.trigger.as_deref() {
+            // An element among others too (groupconfigprocessor.cpp:385).
+            Some(s) if s.split(',').any(|name| name == "*") => TriggerDef::All,
+            // pvxs groupconfigprocessor.cpp:327-338 defaults a
+            // missing `+trigger` to self-trigger (only this member's
+            // own field re-emits in the group), not All. The Rust
+            // path treated None as All and emitted a full-group
+            // changed bitset on every member event — distinct from
+            // pvxs's narrow self-trigger delta visible in
+            // testqgroup.cpp:220 (NTEnum group: only `value.index`
+            // bit set on a VAL update).
+            // this per-member default is only provisional. pvxs
+            // applies the self-trigger fallback at the GROUP level and only
+            // when the whole group declares no triggers
+            // (`groupconfigprocessor.cpp:317-339`). In a group where any
+            // member has an explicit `+trigger`, a no-`+trigger` member is
+            // silent. `GroupPvDef::resolve_self_trigger_default` demotes
+            // `SelfOnly` → `None` for such mixed groups after all members
+            // are assembled.
+            // An explicit `+trigger:""` is NOT distinct from a missing
+            // `+trigger`: pvxs stores both as the empty string
+            // (`fieldconfig.h:50-54`) and sets `hasTriggers` only for a
+            // NON-empty trigger string (`groupconfigprocessor.cpp:297-310`).
+            // So an empty trigger gets the same provisional self-trigger
+            // default and is resolved at group scope — a one-member
+            // `"+trigger":""` group, or an all-empty group, still
+            // self-triggers (`:317-339`). Materializing `None` here made an
+            // explicit `""` permanent silence even with no non-empty sibling
+            // trigger, diverging from pvxs. `None` (silence) is produced
+            // only by `resolve_self_trigger_default` (mixed groups) and for
+            // channel-less Structure/Const members above.
+            None | Some("") => TriggerDef::SelfOnly,
+            // pvxs `defineTriggers` (groupconfigprocessor.cpp:299-309)
+            // splits a non-empty `+trigger` with `std::getline(.,',')` and
+            // inserts each substring VERBATIM — it does not trim whitespace.
+            // Trigger resolution (`:394-408`) then looks each name up exactly
+            // in `fieldMap`, so `"a, b"` keeps the target `" b"` and reports
+            // it as a nonexistent field rather than triggering `b`. Trimming
+            // here would make Rust trigger `b`, diverging from pvxs and
+            // changing the group's changed-bitset/monitor fanout.
+            Some(s) => TriggerDef::Fields(s.split(',').map(|f| f.to_string()).collect()),
         }
-    };
-
-    // pvxs reads `+putorder` via `value.as<int64_t>()`
-    // (groupprocessorcontext.cpp:74-78), coercing bool/real/string; a
-    // non-coercible array/object (or unparsable string) returns `None` → this
-    // group is dropped (stricter than pvxs — see the annotation-coercion
-    // divergence note). When the coerced value
-    // equals the absent-sentinel `i64::MIN` it increments to `i64::MIN + 1`
-    // so an explicit minimum order is never confused with "no +putorder".
-    // We keep the value at full width and apply the same sentinel bump.
-    let put_order = match obj.get("+putorder") {
-        None => None,
-        Some(v) => match json_value_as_i64(v) {
-            Some(n) => Some(if n == i64::MIN { i64::MIN + 1 } else { n }),
-            None => {
-                return Err(BridgeError::GroupConfigError(format!(
-                    "field '{field_name}': +putorder value {v} is not an integer, bool, or numeric string"
-                )));
-            }
-        },
-    };
-
-    // pvxs reads member `+id` via `value.as<std::string>()`
-    // (groupprocessorcontext.cpp:69), coercing bool/number; a non-coercible
-    // array/object returns `None` → this group is dropped (stricter than pvxs —
-    // see the annotation-coercion divergence note). Unlike the group-level
-    // `+id`, the member-level assignment does not collapse an empty string, so a
-    // coerced `""` is preserved as an (anonymous) struct id.
-    let struct_id = match obj.get("+id") {
-        None => None,
-        Some(v) => match json_value_as_string(v) {
-            Some(s) => Some(s),
-            None => {
-                return Err(BridgeError::GroupConfigError(format!(
-                    "field '{field_name}': +id value {v} is not a string, number, or bool"
-                )));
-            }
-        },
     };
 
     Ok(GroupMember {
-        field_name: field_name.to_string(),
+        field_name,
         channel,
         mapping,
         triggers,
-        put_order,
-        struct_id,
+        put_order: field.put_order,
+        // An empty one stays, unlike the group's.
+        struct_id: field.id,
         const_value,
     })
-}
-
-/// `+const` JSON value that is itself a JSON object: pvxs's
-/// `parserCallbackStartBlock` increments the parser depth past 3 and throws
-/// "Group field def. can't contain Object (too deep)"
-/// (groupconfigprocessor.cpp:733-739).
-const CONST_OBJECT_TOO_DEEP: &str = "group +const cannot contain a nested object: pvxs rejects object nesting below a \
-     field definition (groupconfigprocessor.cpp:733-739)";
-
-/// Convert a JSON value to a PvField for a Const mapping.
-///
-/// pvxs's group JSON parser drives a yajl SAX walk. It assigns the parsed
-/// scalar/null to `groupField.info.cval` when `key == "+const"`
-/// (groupprocessorcontext.cpp:80-86), then clears `key` so a later scalar
-/// in the same value falls through to the unknown-field-option warning.
-/// Crucially it registers NO array callbacks (`start_array`/`end_array` are
-/// `nullptr`, groupconfigprocessor.cpp:778-790), so array brackets never
-/// change the parser depth: every array element is processed at the
-/// field-definition depth in document order, and the FIRST scalar/null wins
-/// while the rest are ignored. An object anywhere starts a block, pushing
-/// depth past 3 and throwing "too deep" (:733-739), which rejects the whole
-/// group even if a scalar was already assigned. The const template then
-/// builds a `TypeDef` directly from the assigned scalar/null `Value`
-/// (:596-604).
-///
-/// The earlier Rust port accepted the full recursive pvData space
-/// (scalar/structure/variant arrays and nested objects); the previous fix
-/// then over-corrected and rejected EVERY array, dropping groups pvxs loads.
-/// Mirror pvxs's callback semantics instead:
-///
-/// * Scalars (`bool`/number/string) map to [`epics_pva_rs::pvdata::PvField::Scalar`].
-/// * `null` maps to [`epics_pva_rs::pvdata::PvField::Null`] (pvxs accepts an empty/unset const).
-/// * An array yields its first scalar/null element ([`const_from_array`]),
-///   nested arrays being transparent like pvxs; an object anywhere in it is
-///   a hard error so the group is skipped (per-group recovery).
-/// * A nested object value is a hard error for the same reason.
-fn json_to_pv_field(v: &serde_json::Value) -> Result<epics_pva_rs::pvdata::PvField, String> {
-    use epics_pva_rs::pvdata::{PvField, ScalarValue};
-    match v {
-        serde_json::Value::Bool(b) => Ok(PvField::Scalar(ScalarValue::Boolean(*b))),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                // pvxs builds a JSON integer const as `TypeDef(TypeCode::
-                // Int64)` and assigns the full `int64_t`
-                // (groupconfigprocessor.cpp:680-688); the group field
-                // descriptor is then derived from that const's type
-                // (596-603), so a JSON integer const is a PVA `long`, not
-                // `int`. The prior `i as i32` truncated large constants
-                // (version IDs, table labels) and advertised the wrong
-                // field type. Keep the full width as `Long`.
-                Ok(PvField::Scalar(ScalarValue::Long(i)))
-            } else if let Some(f) = n.as_f64() {
-                Ok(PvField::Scalar(ScalarValue::Double(f)))
-            } else {
-                Err(format!("unsupported number: {n}"))
-            }
-        }
-        serde_json::Value::String(s) => Ok(PvField::Scalar(ScalarValue::String(s.clone().into()))),
-        serde_json::Value::Null => Ok(PvField::Null),
-        serde_json::Value::Array(items) => const_from_array(items),
-        serde_json::Value::Object(_) => Err(CONST_OBJECT_TOO_DEEP.to_string()),
-    }
-}
-
-/// Resolve a `+const` JSON array the way pvxs's yajl parser does.
-///
-/// Because pvxs registers no array callbacks (groupconfigprocessor.cpp:
-/// 778-790), array brackets are invisible to the parser: elements are
-/// processed at the field-definition depth in document order, so the FIRST
-/// scalar/null is assigned to `cval` and every later element is ignored
-/// (groupprocessorcontext.cpp:80-86). Nested arrays are transparent the same
-/// way, so `[[1,2],[3,4]]` yields the first flattened scalar `1`. An object
-/// anywhere starts a block that pushes the depth past 3 and throws "too
-/// deep" (groupconfigprocessor.cpp:733-739), which rejects the group
-/// regardless of whether a scalar was already assigned — so a single
-/// document-order scan both captures the first scalar/null and fails on the
-/// first object it meets. An array with no scalar/null element (e.g. `[]`)
-/// leaves `cval` at pvxs's empty default, which the const template builds as
-/// a null const (groupconfigprocessor.cpp:596-604).
-fn const_from_array(items: &[serde_json::Value]) -> Result<epics_pva_rs::pvdata::PvField, String> {
-    use epics_pva_rs::pvdata::PvField;
-
-    fn walk(items: &[serde_json::Value], first: &mut Option<PvField>) -> Result<(), String> {
-        for item in items {
-            match item {
-                // An object pushes the parser depth too deep — reject the
-                // group even if an earlier element already set the const.
-                serde_json::Value::Object(_) => return Err(CONST_OBJECT_TOO_DEEP.to_string()),
-                // Arrays are transparent: descend without consuming depth.
-                serde_json::Value::Array(inner) => walk(inner, first)?,
-                // Scalar/null: the first one wins; the rest are ignored.
-                scalar => {
-                    let value = json_to_pv_field(scalar)?;
-                    if first.is_none() {
-                        *first = Some(value);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    let mut first = None;
-    walk(items, &mut first)?;
-    Ok(first.unwrap_or(PvField::Null))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The groups the info tags of the records `R0`, `R1`, ... define, and
+    /// what is reported of them.
+    fn build(tags: &[&str]) -> (Vec<GroupPvDef>, Vec<String>) {
+        let mut config = GroupConfig::default();
+        for (i, json) in tags.iter().enumerate() {
+            config.add(&GroupSource::info_tag(format!("R{i}").as_bytes(), json).unwrap());
+        }
+        config.build()
+    }
 
     /// pvxs lists no lock per group, so a parsed group adds no entry to
     /// `epicsMutexShowAll`'s list.
@@ -1681,34 +1482,15 @@ mod tests {
         );
     }
 
-    /// the same demotion must happen when a group is assembled
-    /// across multiple sources via `merge_group_defs` — a later source
-    /// adding an explicit-trigger member demotes the earlier no-trigger
-    /// member.
+    /// The self-trigger default is of the whole group: a later source with an
+    /// explicit trigger silences the member of an earlier one.
     #[test]
     fn br_r58_merge_demotes_self_to_silent() {
-        let mut existing = std::collections::HashMap::new();
-        let first = parse_group_config(r#"{ "GRP:m": { "a": {"+channel": "R:a"} } }"#).unwrap();
-        merge_group_defs(&mut existing, first);
-        // After the first (pure) source, `a` is self-trigger.
-        assert!(matches!(
-            existing["GRP:m"].members[0].triggers,
-            TriggerDef::SelfOnly
-        ));
-
-        let second =
-            parse_group_config(r#"{ "GRP:m": { "b": {"+channel": "R:b", "+trigger": "*"} } }"#)
-                .unwrap();
-        merge_group_defs(&mut existing, second);
-        let a = existing["GRP:m"]
-            .members
-            .iter()
-            .find(|m| m.field_name == "a")
-            .unwrap();
-        assert!(
-            matches!(a.triggers, TriggerDef::None),
-            "merge that introduces an explicit-trigger member must demote the earlier no-trigger member to silent"
-        );
+        let first = r#"{ "GRP:m": { "a": {"+channel": "a"} } }"#;
+        let second = r#"{ "GRP:m": { "b": {"+channel": "b", "+trigger": "*"} } }"#;
+        let a = |tags: &[&str]| build(tags).0[0].members[0].triggers.clone();
+        assert!(matches!(a(&[first]), TriggerDef::SelfOnly));
+        assert!(matches!(a(&[first, second]), TriggerDef::None));
     }
 
     /// An unspecified `+atomic` resolves to atomic (`true`) but leaves
@@ -1732,7 +1514,7 @@ mod tests {
     /// `+atomic` with `value.as<bool>()` (groupprocessorcontext.cpp:29),
     /// so a numeric, real, or `"true"`/`"false"` scalar sets atomicity by
     /// nonzero truthiness (data.cpp:402-461). A numeric `+atomic` must
-    /// parse, not fail the whole-file `serde_json::from_str`.
+    /// parse, not fail the whole-file `parse_group_config`.
     #[test]
     fn config_atomic_numeric_and_string_coerce_like_as_bool() {
         // integer 0 / 1, real 0.0, exact strings "true"/"false".
@@ -1776,23 +1558,109 @@ mod tests {
         }
     }
 
-    /// A `+atomic` value that `as<bool>` cannot coerce (a non-`"true"`/`"false"`
-    /// string, array, object, null) makes Rust DROP that one group while its
-    /// valid siblings survive, and never fail the whole file. This is stricter
-    /// than pvxs: pvxs's `as<bool>` NoConvert is swallowed inside the yajl
-    /// callback (returns -1, `_CC_CHK` does not cancel) and the group is served
-    /// with `+atomic` defaulted — we deliberately do NOT copy that swallow (see
-    /// the annotation-coercion divergence note). This test pins the stricter
-    /// Rust drop, not a pvxs match.
+    /// A tag of the group `G`, its options and those of its member `x`.
+    fn tag_of_g(options: &str, member: &str) -> String {
+        format!(r#"{{"G":{{{options}"x":{{{member}}}}}}}"#)
+    }
+
+    const PLAIN: &str = r#""+type":"plain","+channel":"VAL","#;
+
+    /// The one group of `tags` as text, and what was said.
+    fn read_g(tags: &[&str]) -> (String, Vec<String>) {
+        let (defs, messages) = build(tags);
+        let [g] = &defs[..] else {
+            panic!("{tags:?}: {messages:?}");
+        };
+        let read = format!(
+            "{} {} {:?} {:?}",
+            g.atomic, g.atomic_is_set, g.struct_id, g.members
+        );
+        (read, messages)
+    }
+
+    /// As softIocPVX 1.5 serves them: a value that does not convert leaves its
+    /// key as it was, alone and over an earlier source's value.
     #[test]
-    fn config_bad_atomic_skips_only_that_group() {
-        let json = r#"{
-            "G:bad":  { "+atomic": "yes", "a": { "+channel": "R.A" } },
-            "G:good": { "b": { "+channel": "R.B" } }
-        }"#;
-        let groups = parse_group_config(json).expect("whole file must still parse");
-        assert_eq!(groups.len(), 1, "only the valid sibling survives");
-        assert_eq!(groups[0].name, "G:good", "the bad +atomic group is dropped");
+    fn a_value_that_does_not_convert_counts_as_not_given() {
+        for (site, key, good, bad) in [
+            ("G", "+atomic", "false", r#""yes""#),
+            ("G", "+atomic", "false", "null"),
+            ("G", "+id", r#""g""#, "null"),
+            ("G.x", "+type", r#""any""#, "null"),
+            ("G.x", "+channel", r#""HOPR""#, "null"),
+            ("G.x", "+trigger", r#""*""#, "null"),
+            ("G.x", "+putorder", "1", r#""abc""#),
+            ("G.x", "+putorder", "1", "null"),
+            ("G.x", "+putorder", "1", "[]"),
+            ("G.x", "+putorder", "1", r#"{"a":1}"#),
+            ("G.x", "+id", r#""m""#, "null"),
+        ] {
+            let tag = |value: &str, member: &str| {
+                let given = format!(r#""{key}":{value},"#);
+                match site {
+                    "G" => tag_of_g(&given, member),
+                    _ => tag_of_g("", &format!("{member}{given}")),
+                }
+            };
+            let said = |record: &str| {
+                format!(
+                    "Warning: {record} info(Q:group): {site}: {key}:{bad} does not convert, ignored"
+                )
+            };
+            let without = read_g(&[&tag_of_g("", PLAIN)]).0;
+            let given = read_g(&[&tag(good, PLAIN)]).0;
+            assert_ne!(given, without, "{key}");
+            assert_eq!(
+                read_g(&[&tag(bad, PLAIN)]),
+                (without, vec![said("R0")]),
+                "{key}:{bad} alone"
+            );
+            assert_eq!(
+                read_g(&[&tag(good, PLAIN), &tag(bad, "")]),
+                (given, vec![said("R1")]),
+                "{key}:{bad} over a given one"
+            );
+        }
+    }
+
+    /// pvxs writes a member only by its `+putorder`.
+    #[test]
+    fn a_skipped_putorder_leaves_its_member_read_only() {
+        let bad = tag_of_g("", &format!(r#"{PLAIN}"+putorder":"abc""#));
+        assert_eq!(build(&[&bad]).0[0].members[0].put_order, None);
+    }
+
+    /// pvxs's parser gives the elements of a list one by one, and the first
+    /// that converts is the key's value.
+    #[test]
+    fn a_list_gives_its_first_value_that_converts() {
+        for (options, member, same_as) in [
+            (
+                r#""+atomic":["yes",false,true],"#,
+                "",
+                [r#""+atomic":false,"#, ""],
+            ),
+            (r#""+id":[1,2],"#, "", [r#""+id":"1","#, ""]),
+            ("", r#""+type":["any","meta"]"#, ["", r#""+type":"any""#]),
+            (
+                "",
+                r#""+channel":["HOPR","LOPR"]"#,
+                ["", r#""+channel":"HOPR""#],
+            ),
+            ("", r#""+trigger":["x","*"]"#, ["", r#""+trigger":"x""#]),
+            ("", r#""+putorder":["abc",[3,1]]"#, ["", r#""+putorder":3"#]),
+            ("", r#""+id":[3,4]"#, ["", r#""+id":"3""#]),
+        ] {
+            let list = tag_of_g(options, &format!("{PLAIN}{member}"));
+            let one = tag_of_g(same_as[0], &format!("{PLAIN}{}", same_as[1]));
+            let (read, said) = read_g(&[&list]);
+            assert_eq!((read, vec![]), read_g(&[&one]), "{list}");
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(
+                said[0].ends_with("is a list, one value of it used"),
+                "{said:?}"
+            );
+        }
     }
 
     /// Same defect family as `+atomic` coercion, applied to
@@ -1811,120 +1679,11 @@ mod tests {
         );
     }
 
-    /// Same defect family as `+atomic` coercion, applied to `+id`. A `+id` that
-    /// `as<std::string>` cannot coerce (array, object, null) makes Rust drop
-    /// that one group, not fail the whole file — stricter than pvxs, which
-    /// swallows the NoConvert and serves the group (and for an array `+id:[1,2]`
-    /// even keeps the first element `"1"`; see the annotation-coercion
-    /// divergence note). This test pins the stricter Rust drop.
     #[test]
-    fn config_bad_id_skips_only_that_group() {
-        let json = r#"{
-            "G:bad":  { "+id": [1, 2], "a": { "+channel": "R.A" } },
-            "G:good": { "b": { "+channel": "R.B" } }
-        }"#;
-        let groups = parse_group_config(json).expect("whole file must still parse");
-        assert_eq!(groups.len(), 1, "only the valid sibling survives");
-        assert_eq!(groups[0].name, "G:good", "the bad +id group is dropped");
-    }
-
-    /// pvxs merges `+id`
-    /// into the group definition only when the coerced string is non-empty
-    /// (groupconfigprocessor.cpp:187-189), so a later fragment that supplies
-    /// an empty `+id` must NOT clear an earlier non-empty structure ID, while
-    /// a non-empty `+id` still wins last. The Rust port collapses an empty
-    /// `+id` to `None` at the sole construction site, giving
-    /// `GroupPvDef.struct_id` one meaning (`Some` ⟹ a real non-empty ID) so
-    /// the last-wins merge keeps the last NON-EMPTY id. Tested by invariant
-    /// boundary: lone-empty at construction, empty-second-must-not-clear (the
-    /// bug), and non-empty-second-wins.
-    #[test]
-    fn br_group_empty_id_merge_keeps_last_nonempty() {
-        use std::collections::HashMap;
-
-        // Boundary 1: a lone empty `+id` normalizes to `None` at the sole
-        // construction site (not `Some("")`) — the structural invariant.
-        let empty_only =
+    fn an_empty_id_is_no_structure_id() {
+        let groups =
             parse_group_config(r#"{ "G:e": { "+id": "", "a": { "+channel": "R.A" } } }"#).unwrap();
-        assert_eq!(
-            empty_only[0].struct_id, None,
-            "an empty +id must normalize to None, not Some(\"\")"
-        );
-
-        // Boundary 2 (the bug): non-empty first, empty `+id` second — the
-        // empty fragment must NOT clear the established structure ID.
-        let first = parse_group_config(
-            r#"{ "G:m": { "+id": "epics:nt/NTScalar:1.0", "a": { "+channel": "R.A" } } }"#,
-        )
-        .unwrap();
-        let empty_second =
-            parse_group_config(r#"{ "G:m": { "+id": "", "b": { "+channel": "R.B" } } }"#).unwrap();
-        let mut map: HashMap<String, GroupPvDef> =
-            first.iter().cloned().map(|d| (d.name.clone(), d)).collect();
-        merge_group_defs(&mut map, empty_second);
-        assert_eq!(
-            map["G:m"].struct_id.as_deref(),
-            Some("epics:nt/NTScalar:1.0"),
-            "an empty +id second fragment must not clear the prior non-empty ID"
-        );
-
-        // Boundary 3: a non-empty `+id` second fragment still wins last
-        // (last-non-empty-wins).
-        let nonempty_second = parse_group_config(
-            r#"{ "G:m": { "+id": "epics:nt/NTTable:1.0", "c": { "+channel": "R.C" } } }"#,
-        )
-        .unwrap();
-        merge_group_defs(&mut map, nonempty_second);
-        assert_eq!(
-            map["G:m"].struct_id.as_deref(),
-            Some("epics:nt/NTTable:1.0"),
-            "a later non-empty +id wins last"
-        );
-    }
-
-    /// A later `info(Q:group)` fragment that omits `+atomic` must not
-    /// revert an earlier explicit `+atomic:false`. pvxs only runs
-    /// `defineAtomicity` when the incoming fragment set `atomicIsSet`
-    /// (groupconfigprocessor.cpp:194); an omitting fragment leaves the
-    /// merged TriState untouched. Verified in both merge orders.
-    #[test]
-    fn br_63_omitted_atomic_preserves_explicit_false() {
-        use std::collections::HashMap;
-        let explicit_false = parse_group_config(
-            r#"{ "G:split": { "+atomic": false, "a": { "+channel": "R.A" } } }"#,
-        )
-        .unwrap();
-        let omits_atomic =
-            parse_group_config(r#"{ "G:split": { "b": { "+channel": "R.B" } } }"#).unwrap();
-
-        // Order 1: explicit-false first, omitting fragment merged on top.
-        let mut map: HashMap<String, GroupPvDef> = explicit_false
-            .iter()
-            .cloned()
-            .map(|d| (d.name.clone(), d))
-            .collect();
-        merge_group_defs(&mut map, omits_atomic.clone());
-        assert!(
-            !map["G:split"].atomic,
-            "omitted +atomic must not revert explicit +atomic:false (explicit-first)"
-        );
-
-        // Order 2: omitting fragment first (resolves to default atomic),
-        // explicit-false merged on top — the explicit setting wins.
-        let mut map2: HashMap<String, GroupPvDef> = omits_atomic
-            .iter()
-            .cloned()
-            .map(|d| (d.name.clone(), d))
-            .collect();
-        merge_group_defs(&mut map2, explicit_false.clone());
-        assert!(
-            !map2["G:split"].atomic,
-            "explicit +atomic:false must win over an earlier default (omit-first)"
-        );
-        assert!(
-            map2["G:split"].atomic_is_set,
-            "presence bit set after an explicit +atomic merges in"
-        );
+        assert_eq!(groups[0].struct_id, None);
     }
 
     /// member order must be a deterministic (put_order,
@@ -1953,28 +1712,6 @@ mod tests {
         assert_eq!(order, vec!["alpha", "zebra", "first", "mid"]);
     }
 
-    /// the canonical order is re-established over the union after
-    /// a cross-source merge (members appended, then re-sorted).
-    #[test]
-    fn br_r59_merge_reestablishes_canonical_order() {
-        let mut existing = std::collections::HashMap::new();
-        merge_group_defs(
-            &mut existing,
-            parse_group_config(r#"{ "GRP:mo": { "yankee": {"+channel": "R:y"} } }"#).unwrap(),
-        );
-        merge_group_defs(
-            &mut existing,
-            parse_group_config(r#"{ "GRP:mo": { "bravo": {"+channel": "R:b"} } }"#).unwrap(),
-        );
-        let order: Vec<&str> = existing["GRP:mo"]
-            .members
-            .iter()
-            .map(|m| m.field_name.as_str())
-            .collect();
-        // Both no-put_order → name-sorted union: bravo before yankee.
-        assert_eq!(order, vec!["bravo", "yankee"]);
-    }
-
     /// an explicit `+trigger:"*"` is still parsed as `All`
     /// (distinct from the default self-trigger). Regression guard for
     /// the previous None→All collapse.
@@ -1991,6 +1728,28 @@ mod tests {
         let groups = parse_group_config(json).unwrap();
         let m = &groups[0].members[0];
         assert!(matches!(m.triggers, TriggerDef::All));
+    }
+
+    /// `*` as one element of a list expands as it does alone
+    /// (groupconfigprocessor.cpp:385); an element that only contains it is a
+    /// field name.
+    #[test]
+    fn a_star_in_a_trigger_list_is_every_field() {
+        let targets = |trigger: &str| {
+            let json = format!(
+                r#"{{ "G": {{ "a": {{ "+channel": "R:a", "+trigger": "{trigger}" }},
+                             "b": {{ "+channel": "R:b" }},
+                             "c": {{ "+channel": "R:c" }} }} }}"#
+            );
+            let group = parse_group_config(&json).unwrap().remove(0);
+            group.resolved_trigger_targets(0).join(",")
+        };
+        for star in ["*", "*,b", "b,*", "nosuch,*,b"] {
+            assert_eq!(targets(star), "a,b,c", "{star:?}");
+        }
+        for (names, want) in [("b, *", "b"), ("*b,c", "c")] {
+            assert_eq!(targets(names), want, "{names:?}");
+        }
     }
 
     #[test]
@@ -2160,62 +1919,60 @@ mod tests {
         assert_eq!(val.channel, b"TEMP:sensor.VAL");
     }
 
+    /// What is wrong with a group is known when all its sources are in, and is
+    /// said once.
     #[test]
-    fn merge_groups() {
-        let mut existing = HashMap::new();
-        let defs1 = parse_group_config(
-            r#"{
-            "GRP:a": {
-                "x": { "+channel": "R1:x" }
-            }
-        }"#,
-        )
-        .unwrap();
-        merge_group_defs(&mut existing, defs1);
-
-        let defs2 = parse_group_config(
-            r#"{
-            "GRP:a": {
-                "y": { "+channel": "R2:y" }
-            }
-        }"#,
-        )
-        .unwrap();
-        merge_group_defs(&mut existing, defs2);
-
-        let grp = existing.get("GRP:a").unwrap();
-        assert_eq!(grp.members.len(), 2);
+    fn a_group_is_judged_when_its_sources_are_in() {
+        let no_channel = r#"{"G":{"x":{"+trigger":"y"}}}"#;
+        let channels = r#"{"G":{"x":{"+channel":"A"},"y":{"+channel":"B"}}}"#;
+        let cases: [(&[&str], usize, &[&str]); 7] = [
+            (
+                &[no_channel],
+                0,
+                &["Error: ignoring invalid group G : field 'x' missing required +channel"],
+            ),
+            (&[no_channel, channels], 1, &[]),
+            (&[channels, no_channel], 1, &[]),
+            // C's words for a type and an option it does not know.
+            (
+                &[r#"{"G":{"x":{"+channel":"A","+nosuch":1}}}"#],
+                1,
+                &[r#"Warning: R0 info(Q:group): G.x: Unknown group field option: "+nosuch""#],
+            ),
+            (
+                &[r#"{"G":{"x":{"+channel":"A","+type":"nosuch"}}}"#],
+                1,
+                &[r#"Warning: R0 info(Q:group): G.x: Unknown mapping +type:"nosuch" ignored"#],
+            ),
+            (
+                &[r#"{"G":{"x":5,"+nosuch":{}}}"#],
+                1,
+                &[
+                    r#"Warning: R0 info(Q:group): G: Unknown group option: "x""#,
+                    r#"Warning: R0 info(Q:group): G: Unknown group option: "+nosuch""#,
+                ],
+            ),
+            // One group that is none leaves the others of its source.
+            (
+                &[r#"{"G":5,"H":{"x":{"+channel":"A"}}}"#],
+                1,
+                &["Warning: R0 info(Q:group): G: 5 is not an object, group ignored"],
+            ),
+        ];
+        for (tags, groups, messages) in cases {
+            let (defs, said) = build(tags);
+            assert_eq!(defs.len(), groups, "{tags:?}");
+            assert_eq!(said, messages, "{tags:?}");
+        }
     }
 
-    /// Two info(Q:group) fragments contributing the SAME group field
-    /// name collapse to one member — pvxs keeps one field per name
-    /// (`groupdefinition.h:36-37`) and `defineFields`
-    /// (groupconfigprocessor.cpp:221-225) skips the duplicate with
-    /// "ignoring duplicate mapping" (first definition wins). A blind
-    /// member append would compose the field twice on GET and double the
-    /// backing write on an atomic PUT.
+    /// A group file gives its channels whole, so an empty one is none; a tag's
+    /// is `REC.`, the record itself.
     #[test]
-    fn merge_collapses_duplicate_field_name_first_wins() {
-        let mut existing = HashMap::new();
-        let defs1 =
-            parse_group_config(r#"{ "GRP:d": { "x": { "+channel": "R1:x", "+putorder": 0 } } }"#)
-                .unwrap();
-        merge_group_defs(&mut existing, defs1);
-
-        // A second fragment maps the same field name `x` to a different
-        // channel — pvxs ignores it; the first definition stands.
-        let defs2 =
-            parse_group_config(r#"{ "GRP:d": { "x": { "+channel": "R2:x", "+putorder": 1 } } }"#)
-                .unwrap();
-        merge_group_defs(&mut existing, defs2);
-
-        let grp = existing.get("GRP:d").unwrap();
-        assert_eq!(grp.members.len(), 1, "duplicate field must collapse");
-        assert_eq!(grp.members[0].field_name, "x");
-        assert_eq!(
-            grp.members[0].channel, b"R1:x",
-            "first definition must win (pvxs ignores the duplicate)"
-        );
+    fn an_empty_channel_is_missing_from_a_group_file() {
+        let json = r#"{"G":{"x":{"+channel":""}}}"#;
+        assert!(parse_group_config(json).unwrap().is_empty());
+        assert_eq!(build(&[json]).0[0].members[0].channel, b"R0.");
     }
 
     #[test]
@@ -2509,9 +2266,7 @@ mod tests {
     /// the parser depth and a `+const` array is assigned its FIRST
     /// scalar/null element (groupprocessorcontext.cpp:80-86); later elements
     /// are ignored. Nested arrays are transparent, so the first flattened
-    /// scalar wins. An array with no scalar/null leaves the const at pvxs's
-    /// empty default (a null const). The previous Rust fix rejected every
-    /// array, dropping groups pvxs loads.
+    /// scalar wins, also over an object after it.
     #[test]
     fn const_array_takes_first_scalar_like_pvxs() {
         use epics_pva_rs::pvdata::{PvField, ScalarValue};
@@ -2570,41 +2325,36 @@ mod tests {
             ),
             "[[1,2],[3,4]] const must be Long(1)"
         );
-        // No scalar/null anywhere -> pvxs's empty default -> null const.
         assert!(
             matches!(
-                const_of(r#""empty": { "+type": "const", "+const": [] }"#),
-                Some(PvField::Null)
+                const_of(r#""tail": { "+type": "const", "+const": [1, {"a": 2}] }"#),
+                Some(PvField::Scalar(ScalarValue::Long(1)))
             ),
-            "[] const must be Null"
+            "[1,{{}}] const must be Long(1)"
         );
     }
 
-    /// A `+const` object — directly, or anywhere inside an array — starts a
-    /// block that pushes pvxs's parser depth past 3 and throws "too deep"
-    /// (groupconfigprocessor.cpp:733-739), so the group is skipped via
-    /// per-group recovery. The object rejects even when an earlier array
-    /// element already supplied a scalar.
+    /// An object and an empty list are no constant: alone they leave the group
+    /// without its `+const`, which pvxs does not create either, and over an
+    /// earlier source's constant they change nothing.
     #[test]
-    fn const_object_anywhere_rejects_group() {
-        for body in [
-            // Object elements in an array.
-            r#""rows": { "+type": "const", "+const": [{"a": 1}, {"a": 2}] }"#,
-            // Scalar first, object later: pvxs still throws on the object.
-            r#""tail": { "+type": "const", "+const": [1, {"a": 2}] }"#,
-            // An object nested through a transparent array.
-            r#""deep": { "+type": "const", "+const": [[{"a": 1}]] }"#,
-            // A directly-nested object value.
-            r#""cfg": { "+type": "const", "+const": {"limits": {"low": 0}} }"#,
-        ] {
-            let json = format!(r#"{{ "GRP:c": {{ {body} }} }}"#);
-            let groups =
-                parse_group_config(&json).expect("file still parses; the invalid group is skipped");
-            assert!(
-                groups.is_empty(),
-                "object const must be rejected (group skipped) for `{body}`, got {groups:?}"
-            );
+    fn a_const_that_is_no_scalar_counts_as_not_given() {
+        for bad in ["[]", r#"[{"a":1}]"#, r#"[[{"a":1}]]"#, r#"{"b":{"a":0}}"#] {
+            let tag = |value: &str| tag_of_g("", &format!(r#""+type":"const","+const":{value}"#));
+            let (defs, said) = build(&[&tag(bad)]);
+            assert!(defs.is_empty(), "{bad}");
+            assert_eq!(said.len(), 2, "{said:?}");
+            assert_eq!(read_g(&[&tag("7"), &tag(bad)]).0, read_g(&[&tag("7")]).0);
         }
+        // `null` is a value of its own, and replaces.
+        let (defs, _) = build(&[
+            &tag_of_g("", r#""+type":"const","+const":7"#),
+            &tag_of_g("", r#""+const":null"#),
+        ]);
+        assert!(matches!(
+            defs[0].members[0].const_value,
+            Some(PvField::Null)
+        ));
     }
 
     /// B8: JSON `null` is accepted as a const value (maps to
@@ -2765,7 +2515,7 @@ mod tests {
     /// base auto-detect, sign, C `isspace` around the number.
     #[test]
     fn a_string_annotation_is_pvxs_parse_to() {
-        let as_i64 = |s: &str| json_value_as_i64(&serde_json::Value::String(s.into()));
+        let as_i64 = |s: &str| json_value_as_i64(&Value::String(s.into()));
         assert_eq!(as_i64("2"), Some(2));
         assert_eq!(as_i64("-7"), Some(-7));
         assert_eq!(as_i64("+9"), Some(9));
@@ -2813,30 +2563,6 @@ mod tests {
             a.struct_id.as_deref(),
             Some("7"),
             "numeric +id coerces to \"7\""
-        );
-    }
-
-    /// A non-coercible member annotation (array/object) makes Rust drop that
-    /// one group while the sibling valid group still loads. This is stricter
-    /// than pvxs: pvxs's member `as<T>()` NoConvert is swallowed inside the yajl
-    /// callback (returns -1, `_CC_CHK` does not cancel), so pvxs would serve
-    /// `GRP:bad` with `+id` defaulted — and for `+id:[1,2]` it decomposes the
-    /// array into scalar callbacks and keeps the FIRST element (`structureId =
-    /// "1"`). We deliberately do NOT copy that swallow (see the
-    /// annotation-coercion divergence note). This test pins the stricter Rust
-    /// drop, not a pvxs match.
-    #[test]
-    fn member_noncoercible_annotation_skips_only_that_group() {
-        let json = r#"{
-            "GRP:bad": { "a": { "+channel": "R:a", "+id": [1, 2] } },
-            "GRP:ok":  { "b": { "+channel": "R:b" } }
-        }"#;
-        let groups = parse_group_config(json).unwrap();
-        let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec!["GRP:ok"],
-            "the array-valued +id group is skipped, sibling loads, got {names:?}"
         );
     }
 }

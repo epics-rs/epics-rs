@@ -329,6 +329,10 @@ pub struct SwaitRecord {
     output_wait: bool,
     #[state]
     pending_output: bool,
+    /// This pass ends an ODLY wait: `execOutput` alone, ahead of
+    /// `recGblGetTimeStamp` and `monitor()` (`swaitRecord.c:394-397`).
+    #[state]
+    delay_end: bool,
     /// The CLCV/CALC/CLCV posts owed by a CALC `special()`.
     #[state]
     calc_post: bool,
@@ -391,6 +395,7 @@ impl Default for SwaitRecord {
             cached_should_output: true,
             output_wait: false,
             pending_output: false,
+            delay_end: false,
             calc_post: false,
             input_changes: 0,
             dold_post: false,
@@ -1039,6 +1044,16 @@ impl Record for SwaitRecord {
             .union(crate::server::record::CycleHooks::PUT_REPORT)
             .union(crate::server::record::CycleHooks::OUTPUT_HOOKS)
             .union(crate::server::record::CycleHooks::CONTEXT)
+            .union(crate::server::record::CycleHooks::MONITOR_RESET)
+            .union(crate::server::record::CycleHooks::STAMP_REQUEST)
+    }
+
+    fn monitor_resets_alarms(&mut self) -> bool {
+        !self.delay_end
+    }
+
+    fn take_time_stamp_request(&mut self) -> bool {
+        !self.delay_end
     }
 
     fn set_process_context(&mut self, ctx: &crate::server::record::ProcessContext) {
@@ -1069,14 +1084,18 @@ impl Record for SwaitRecord {
             })
     }
 
-    /// C `swaitRecord.c:614-656`. The delay-end pass returns before it
-    /// (`:394-397`), so only its marks post there: [`Self::process`] keeps the
-    /// input compare on the passes that reach `monitor()`.
+    /// C `swaitRecord.c:614-656`; on the pass that ends a delay, the DOLD post
+    /// `execOutput` makes (`:769-770`).
     fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
         use crate::server::recgbl::{EventMask, check_open_coded_deadband};
         use crate::server::record::FieldSlot;
         use crate::server::record::dbd_generated::slots::swait;
         let mut mask = m.alarm_mask();
+        if self.delay_end {
+            let marks = self.take_cycle_posted_fields();
+            m.post_marks(marks, mask);
+            return;
+        }
         check_open_coded_deadband(
             &mut self.mlst,
             self.val,
@@ -1256,7 +1275,7 @@ impl Record for SwaitRecord {
         // `recGblSetSevr(pwait, READ_ALARM, INVALID_ALARM)`. This is what makes
         // swait's gate visible to a client even though VAL simply freezes; the
         // calc family raises nothing at all on the same failure.
-        if self.fetch_failed {
+        if std::mem::take(&mut self.fetch_failed) {
             recgbl::rec_gbl_set_sevr(common, alarm_status::READ_ALARM, AlarmSeverity::Invalid);
         }
 
@@ -1319,8 +1338,8 @@ impl Record for SwaitRecord {
         // scalcout's `dlya == 1` branch (swait has no DLYA field — the wait
         // state is the internal `output_wait` flag, as C uses
         // `cbStruct.outputWait`).
-        if self.output_wait {
-            self.output_wait = false;
+        self.delay_end = std::mem::take(&mut self.output_wait);
+        if self.delay_end {
             self.exec_output();
             self.cached_should_output = self.pending_output;
             self.pending_output = false;

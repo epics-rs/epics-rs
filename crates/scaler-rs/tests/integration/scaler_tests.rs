@@ -1,5 +1,5 @@
 #![allow(clippy::field_reassign_with_default)]
-use epics_base_rs::server::record::{ProcessAction, ProcessOutcome, Record, RecordProcessResult};
+use epics_base_rs::server::record::{ProcessAction, Record, RecordProcessResult};
 use epics_base_rs::types::EpicsValue;
 use scaler_rs::device_support::scaler_asyn::ScalerDriver;
 use scaler_rs::device_support::scaler_soft::SoftScalerDriver;
@@ -294,7 +294,7 @@ fn test_initial_state() {
 #[test]
 fn test_process_idle_no_change() {
     let mut rec = ScalerRecord::default();
-    rec.process().unwrap();
+    cycle(&mut rec);
     assert_eq!(rec.ss, 0);
     assert_eq!(rec.us, 0);
 }
@@ -306,28 +306,46 @@ fn name(ix: epics_base_rs::server::record::FieldIx) -> &'static str {
         .name
 }
 
-fn emits(outcome: &ProcessOutcome) -> bool {
-    match outcome.result {
-        RecordProcessResult::Complete => true,
-        // C's :470 skip raises no alarm.
-        RecordProcessResult::CompleteNoEmit { raise: None } => false,
-        ref other => panic!("scaler process() returned {other:?}"),
+/// What C's `process()` does in one cycle: `emits` is the `:471` arm,
+/// `forwards` its `:480` call.
+struct Cycle {
+    actions: Vec<ProcessAction>,
+    emits: bool,
+    forwards: bool,
+}
+
+/// One cycle in the framework's order, no link leading anywhere.
+fn cycle(rec: &mut ScalerRecord) -> Cycle {
+    let outcome = rec.process().unwrap();
+    assert!(
+        matches!(outcome.result, RecordProcessResult::Complete),
+        "{:?}",
+        outcome.result
+    );
+    let emits = rec.after_outputs().is_continue();
+    let forwards = emits && rec.should_fire_forward_link();
+    let mut actions: Vec<ProcessAction> = outcome.actions.into_iter().collect();
+    actions.extend(rec.after_forward_link());
+    Cycle {
+        actions,
+        emits,
+        forwards,
     }
 }
 
-// C `scalerRecord.c:470` — the stamp, alarm, `monitor()` and FLNK run only on
+// C `scalerRecord.c:471` — the stamp, alarm, `monitor()` and FLNK run only on
 // a cycle that reaches it with `ss` IDLE; one boundary per side.
 #[test]
-fn test_count_start_cycle_returns_no_emit_with_its_cout_write() {
+fn test_count_start_cycle_does_not_emit_and_writes_cout() {
     let mut rec = ScalerRecord::default();
     rec.freq = 1e7;
     rec.tp = 1.0;
     rec.init_record(1).unwrap();
     rec.cnt = 1;
     rec.special("CNT", true, &Default::default()).unwrap();
-    let outcome = rec.process().unwrap();
+    let outcome = cycle(&mut rec);
     assert_eq!(rec.ss, 2, "COUNTING");
-    assert!(!emits(&outcome), "ss COUNTING at :470");
+    assert!(!outcome.emits, "ss COUNTING at :471");
     assert!(
         outcome.actions.iter().any(|a| matches!(
             a,
@@ -339,7 +357,7 @@ fn test_count_start_cycle_returns_no_emit_with_its_cout_write() {
         "the :456 COUT put still runs: {:?}",
         outcome.actions
     );
-    assert!(!rec.should_fire_forward_link());
+    assert!(!outcome.forwards);
 }
 
 #[test]
@@ -351,18 +369,19 @@ fn test_count_done_cycle_emits() {
     rec.cnt = 1;
     rec.pcnt = 1;
     rec.set_done();
-    assert!(emits(&rec.process().unwrap()), "ss IDLE at :470");
-    assert!(rec.should_fire_forward_link());
+    let done = cycle(&mut rec);
+    assert!(done.emits, "ss IDLE at :471");
+    assert!(done.forwards);
 }
 
 #[test]
-fn test_autocount_waiting_cycle_returns_no_emit() {
+fn test_autocount_waiting_cycle_does_not_emit() {
     let mut rec = ScalerRecord::default();
     rec.freq = 1e7;
     rec.cont = 1;
     rec.ss = 1; // WAITING for the auto-count restart
-    assert!(!emits(&rec.process().unwrap()), "ss WAITING at :470");
-    assert_eq!(rec.ss, 2, "the auto-count started after :470");
+    assert!(!cycle(&mut rec).emits, "ss WAITING at :471");
+    assert_eq!(rec.ss, 2, "the auto-count started after :471");
 }
 
 #[test]
@@ -372,9 +391,9 @@ fn test_idle_cycle_that_starts_autocount_emits_and_sweeps() {
     rec.nch = 2;
     rec.cont = 1;
     rec.dly1 = 0.0;
-    let outcome = rec.process().unwrap();
-    assert_eq!(rec.ss, 2, "the auto-count block re-armed ss after :470");
-    assert!(emits(&outcome), "ss IDLE at :470");
+    let outcome = cycle(&mut rec);
+    assert_eq!(rec.ss, 2, "the auto-count block re-armed ss after :471");
+    assert!(outcome.emits, "ss IDLE at :471");
 }
 
 #[test]
@@ -390,7 +409,7 @@ fn test_count_start_via_special() {
     assert_eq!(rec.us, 2); // REQSTART
 
     // Process to actually start
-    rec.process().unwrap();
+    cycle(&mut rec);
     assert_eq!(rec.ss, 2); // COUNTING
     assert_eq!(rec.us, 3); // COUNTING
 }
@@ -405,7 +424,7 @@ fn test_count_stop() {
 
     // Stop counting
     rec.cnt = 0;
-    rec.process().unwrap();
+    cycle(&mut rec);
     assert_eq!(rec.ss, 0); // IDLE
     assert_eq!(rec.us, 0); // IDLE
 }
@@ -422,9 +441,10 @@ fn test_update_time() {
 /// C scalerRecord.c:367 — the record learns counting finished from
 /// device support's `done()` (here `done_flag`), NOT by inspecting
 /// presets itself. On a user count completing, process() sets CNT=0,
-/// us=IDLE, ss=IDLE and (scalerRecord.c:475-479) copies VAL = T.
+/// us=IDLE and ss=IDLE. VAL = T comes after the outputs
+/// (`decided_after_the_outputs.rs`).
 #[test]
-fn test_val_set_on_completion() {
+fn test_done_completes_the_user_count() {
     let mut rec = ScalerRecord::default();
     rec.freq = 1e7;
     rec.ss = 2; // COUNTING
@@ -436,16 +456,10 @@ fn test_val_set_on_completion() {
     // No dset bound: `set_done` stands in for `done()` returning true.
     rec.set_done();
 
-    rec.process().unwrap();
-    // process() detects done, finishes the user count, sets VAL = T.
+    cycle(&mut rec);
     assert_eq!(rec.ss, 0); // IDLE
     assert_eq!(rec.us, 0); // IDLE
     assert_eq!(rec.cnt, 0); // user count cleared
-    assert!(
-        (rec.val - 1.0).abs() < 1e-6,
-        "VAL should be ~1.0, got {}",
-        rec.val
-    );
 }
 
 // ============================================================
@@ -603,10 +617,10 @@ fn test_soft_driver_calls_back_once_per_arm() {
     assert!(!rig.fired(), "prevAcquiring was cleared by the callback");
 
     rig.rec.ss = 2; // COUNTING
-    rig.rec.process().unwrap();
+    cycle(&mut rig.rec);
     assert_eq!(rig.rec.ss, 0, "process() took the done latch");
     rig.rec.ss = 2;
-    rig.rec.process().unwrap();
+    cycle(&mut rig.rec);
     assert_eq!(rig.rec.ss, 2, "the latch was read and cleared");
 }
 
@@ -670,7 +684,7 @@ fn test_count_start_does_not_panic_when_nch_exceeds_max() {
     rec.special("CNT", true, &Default::default()).unwrap();
     // process() calls build_start_actions, which iterates 0..nch and indexes
     // g[i]/pr[i]. Must not panic with nch > MAX_SCALER_CHANNELS.
-    rec.process().unwrap();
+    cycle(&mut rec);
     assert_eq!(rec.ss, 2); // COUNTING — start sequence completed
 }
 
@@ -685,7 +699,7 @@ fn test_count_start_does_not_panic_when_nch_negative() {
     rec.nch = -1;
     rec.cnt = 1;
     rec.special("CNT", true, &Default::default()).unwrap();
-    rec.process().unwrap();
+    cycle(&mut rec);
     assert_eq!(rec.ss, 2); // COUNTING — no panic, loop bound clamped to 0
 }
 
@@ -701,7 +715,7 @@ fn test_autocount_start_does_not_panic_when_nch_exceeds_max() {
     rec.tp1 = 0.0;
     rec.cont = 1; // CONT mode triggers the auto-count path
 
-    rec.process().unwrap();
+    cycle(&mut rec);
     // No panic; build_autocount_actions iterated a clamped channel range.
 }
 
@@ -781,7 +795,7 @@ fn test_tp_to_pr1_special_truncates_process_rounds() {
     rec2.init_record(1).unwrap();
     rec2.cnt = 1;
     rec2.special("CNT", true, &Default::default()).unwrap();
-    rec2.process().unwrap();
+    cycle(&mut rec2);
     assert_eq!(
         rec2.pr[0], 10_000_001,
         "process() REQSTART must round-to-nearest (C:409-410)"
@@ -838,7 +852,7 @@ fn test_process_done_detection_unconditional() {
     rec.cnt = 1;
     rec.pcnt = 1;
     rec.set_done();
-    rec.process().unwrap();
+    cycle(&mut rec);
     assert_eq!(rec.ss, 0); // IDLE
     assert_eq!(rec.us, 0); // IDLE
     assert_eq!(rec.cnt, 0); // user count cleared (C:371)
@@ -855,7 +869,7 @@ fn test_process_done_during_autocount_does_not_clear_cnt() {
     rec.us = 0; // IDLE — this is an auto-count, not a user count
     rec.cnt = 0;
     rec.set_done();
-    rec.process().unwrap();
+    cycle(&mut rec);
     assert_eq!(rec.ss, 0); // IDLE
     assert_eq!(rec.cnt, 0); // unchanged
 }
@@ -875,7 +889,7 @@ fn test_process_zeroes_counts_while_waiting() {
     // Device support left stale counts in S1..; process() must zero them.
     rec.s[0] = 12_345;
     rec.s[3] = 999;
-    rec.process().unwrap();
+    cycle(&mut rec);
     assert_eq!(rec.s[0], 0, "S1 zeroed while WAITING");
     assert_eq!(rec.s[3], 0, "S4 zeroed while WAITING");
     assert_eq!(rec.t, 0.0, "T recomputed from zeroed S1");
@@ -894,7 +908,7 @@ fn test_waiting_cycle_marks_t_and_every_channel() {
     rec.special("CNT", true, &Default::default()).unwrap();
     rec.s = [1; MAX_SCALER_CHANNELS];
     rec.t = 1.0;
-    rec.process().unwrap();
+    cycle(&mut rec);
     let marked: Vec<&str> = rec
         .take_process_posted_fields()
         .map(|(f, _)| name(f))
@@ -924,7 +938,7 @@ fn test_autocount_uses_long_hold_after_user_count() {
 
     // User count completes this cycle.
     rec.set_done();
-    rec.process().unwrap();
+    cycle(&mut rec);
 
     // just_finished_user_count -> dly_sec = MAX(0, 10) = 10 -> WAITING.
     assert_eq!(
@@ -943,7 +957,7 @@ fn test_autocount_starts_immediately_when_no_delay() {
     rec.cont = 1;
     rec.dly1 = 0.0;
     rec.tp1 = 1.0;
-    rec.process().unwrap();
+    cycle(&mut rec);
     assert_eq!(rec.ss, 2, "auto-count starts immediately with DLY1=0");
 }
 
@@ -1060,7 +1074,7 @@ impl ScalerDriver for QuantizingDriver {
 }
 
 /// C scalerRecord.c:453, :508-535 — an idle cycle marks its counts update
-/// (Sn :582, T :588); the autocount's FREQ (:530) follows the `:470` epilogue,
+/// (Sn :582, T :588); the autocount's FREQ (:530) follows the `:471` epilogue,
 /// so it is no mark (its order: `autocount_freq_post.rs`).
 #[test]
 fn test_autocount_freq_is_not_a_process_mark() {
@@ -1074,7 +1088,7 @@ fn test_autocount_freq_is_not_a_process_mark() {
     rec.bind_dset(std::sync::Arc::new(std::sync::Mutex::new(Box::new(
         QuantizingDriver::new(),
     ))));
-    rec.process().unwrap();
+    cycle(&mut rec);
     assert_eq!(rec.ss, 2, "the auto-count started");
     let marked: Vec<&str> = rec
         .take_process_posted_fields()
@@ -1112,7 +1126,7 @@ fn test_reqstart_reconciles_pr1_tp_freq_with_adjusting_driver() {
     assert_eq!(rec.us, 2, "CNT request -> REQSTART");
 
     // process() runs the count start through the bound dset (C:391-433).
-    rec.process().unwrap();
+    cycle(&mut rec);
     assert_eq!(rec.ss, 2, "COUNTING");
     assert_eq!(rec.us, 3, "COUNTING");
 
@@ -1182,7 +1196,7 @@ fn test_autocount_restores_user_pr1_after_driver_adjustment() {
 
     rec.cont = 1; // CONT mode
     rec.dly1 = 0.0; // start immediately
-    rec.process().unwrap();
+    cycle(&mut rec);
     assert_eq!(rec.ss, 2, "auto-count COUNTING");
 
     // C:532 — user's channel-1 preset is restored.
@@ -1226,7 +1240,7 @@ fn test_reqstart_no_reconciliation_when_driver_does_not_adjust() {
 
     rec.cnt = 1;
     rec.special("CNT", true, &Default::default()).unwrap();
-    rec.process().unwrap();
+    cycle(&mut rec);
 
     // SoftScalerDriver returns the preset unchanged and reports no
     // clock, so PR1 stays NINT(1.0 * 1e7) and FREQ/TP are untouched.
@@ -1254,7 +1268,7 @@ fn test_autocount_start_schedules_periodic_update() {
     rec.cont = 1; // CONT mode triggers the autocount path
     rec.dly1 = 0.0; // no hold delay — autocount starts immediately
 
-    let outcome = rec.process().unwrap();
+    let outcome = cycle(&mut rec);
     assert_eq!(rec.ss, 2, "autocount must transition to COUNTING");
 
     let reprocess: Vec<_> = outcome
@@ -1290,7 +1304,7 @@ fn test_autocount_start_no_periodic_update_when_rat1_too_low() {
     rec.cont = 1;
     rec.dly1 = 0.0;
 
-    let outcome = rec.process().unwrap();
+    let outcome = cycle(&mut rec);
     assert_eq!(rec.ss, 2, "autocount must transition to COUNTING");
     assert!(
         !outcome
@@ -1331,7 +1345,7 @@ fn test_special_cnt_fires_coutp() {
 
     // The queue is consumed by the drain — the CNT-triggered process() does not
     // repeat it, and neither does any later cycle.
-    let outcome = rec.process().unwrap();
+    let outcome = cycle(&mut rec);
     assert!(
         !outcome.actions.iter().any(|a| matches!(
             a,
@@ -1399,11 +1413,11 @@ fn test_fwd_link_fires_on_completed_autocount_cycle() {
 
     // Device support reports the auto-count cycle finished.
     rec.set_done();
-    rec.process().unwrap();
+    let done = cycle(&mut rec);
 
     assert_eq!(rec.ss, 2, "auto-count immediately re-armed (COUNTING)");
     assert!(
-        rec.should_fire_forward_link(),
+        done.forwards,
         "FLNK must fire for the completed auto-count cycle even though \
          the auto-count block already re-armed ss to COUNTING"
     );
@@ -1425,16 +1439,16 @@ fn test_fwd_link_fires_on_completed_autocount_cycle_with_delay() {
     rec.pcnt = 0;
 
     rec.set_done();
-    rec.process().unwrap();
+    let done = cycle(&mut rec);
 
     assert_eq!(rec.ss, 1, "auto-count parked in WAITING");
     assert!(
-        rec.should_fire_forward_link(),
+        done.forwards,
         "FLNK must fire even though the auto-count block moved ss to WAITING"
     );
 }
 
-/// C `scalerRecord.c:470` — the `ss==IDLE` guard: a process cycle taken
+/// C `scalerRecord.c:471` — the `ss==IDLE` guard: a process cycle taken
 /// while the hardware is still counting fires nothing.
 #[test]
 fn test_fwd_link_does_not_fire_while_counting() {
@@ -1446,11 +1460,11 @@ fn test_fwd_link_does_not_fire_while_counting() {
     rec.cnt = 0;
     rec.pcnt = 0;
 
-    rec.process().unwrap();
+    let done = cycle(&mut rec);
 
     assert_eq!(rec.ss, 2);
     assert!(
-        !rec.should_fire_forward_link(),
+        !done.forwards,
         "no FLNK while the auto-count is still running"
     );
 }
@@ -1469,18 +1483,15 @@ fn test_fwd_link_fires_on_oneshot_completion() {
     rec.s[0] = 10_000_000;
 
     rec.set_done();
-    rec.process().unwrap();
+    let done = cycle(&mut rec);
 
     assert_eq!(rec.ss, 0);
     assert_eq!(rec.us, 0);
     assert_eq!(rec.pcnt, 0);
-    assert!(
-        rec.should_fire_forward_link(),
-        "OneShot completion still fires FLNK"
-    );
+    assert!(done.forwards, "OneShot completion still fires FLNK");
 }
 
-/// C `scalerRecord.c:470` — `us != IDLE` (a start request waiting out
+/// C `scalerRecord.c:471` — `us != IDLE` (a start request waiting out
 /// DLY) reaches no `recGblFwdLink`.
 #[test]
 fn test_fwd_link_does_not_fire_while_waiting_out_dly() {
@@ -1491,12 +1502,9 @@ fn test_fwd_link_does_not_fire_while_waiting_out_dly() {
     rec.special("CNT", true, &Default::default()).unwrap();
     assert_eq!(rec.us, 1); // USER_STATE_WAITING
 
-    rec.process().unwrap();
+    let done = cycle(&mut rec);
 
-    assert!(
-        !rec.should_fire_forward_link(),
-        "no FLNK on a cycle spent waiting out DLY"
-    );
+    assert!(!done.forwards, "no FLNK on a cycle spent waiting out DLY");
 }
 
 // ============================================================
@@ -1531,7 +1539,7 @@ fn test_count_start_copies_gates_to_directions_only_up_to_nch() {
 
     rec.cnt = 1;
     rec.special("CNT", true, &Default::default()).unwrap();
-    rec.process().unwrap();
+    cycle(&mut rec);
     assert_eq!(rec.ss, 2, "counting");
 
     // Active channels took their gate value.
@@ -1580,7 +1588,7 @@ fn test_autocount_sub_ms_copies_gates_to_directions() {
     // Beyond NCH: C's loop stops at nch, so these survive.
     rec.d[10] = 1;
 
-    rec.process().unwrap();
+    cycle(&mut rec);
     assert_eq!(rec.ss, 2, "auto-count armed");
 
     assert_eq!(
@@ -1612,7 +1620,7 @@ fn test_autocount_timed_branch_does_not_touch_directions() {
     rec.d[2] = 0;
     rec.d[3] = 1;
 
-    rec.process().unwrap();
+    cycle(&mut rec);
     assert_eq!(rec.ss, 2, "auto-count armed");
 
     assert_eq!(
@@ -1715,7 +1723,7 @@ fn completing_with_flaky_read() -> (
 #[test]
 fn test_asyn_read_error_raises_no_alarm() {
     let (_state, mut rec) = completing_with_flaky_read();
-    rec.process().unwrap();
+    cycle(&mut rec);
     assert_eq!(rec.s[0], 7, "a failed read must not publish counts");
     assert_eq!((rec.ss, rec.us, rec.cnt), (0, 0, 0), "the count completed");
 
@@ -1733,6 +1741,6 @@ fn test_asyn_read_error_raises_no_alarm() {
 #[test]
 fn test_asyn_read_error_still_completes_the_count() {
     let (_state, mut rec) = completing_with_flaky_read();
-    rec.process().unwrap();
+    cycle(&mut rec);
     assert_eq!((rec.ss, rec.us, rec.cnt), (0, 0, 0), "the count completed");
 }

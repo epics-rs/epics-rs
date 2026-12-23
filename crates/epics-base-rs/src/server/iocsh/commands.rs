@@ -5,9 +5,11 @@ use super::registry::*;
 use crate::calc::engine::string::escaped_from_raw;
 use crate::error::{CaError, CaResult};
 use crate::runtime::log::ERL_ERROR;
+use crate::server::database::channel_io::{DbAccessChannel, record_channel_create};
 use crate::server::database::char_view::{
     self, CharView, c_field_size, char_view, field_addr_types, long_string_len,
 };
+use crate::server::database::filters::db_channel_create;
 use crate::server::database::filters::sync::DbState;
 use crate::server::database::{DbNameParts, DbNode, parse_pv_name};
 use crate::server::db_loader;
@@ -1072,29 +1074,7 @@ fn name_to_addr(ctx: &CommandContext, pname: &[u8]) -> Option<DbAddr> {
                 Err(CaError::ChannelNotFound(_))
             )
         });
-    let addr = resolved.and_then(|rec| {
-        let fld_des = {
-            let inst = rec.read();
-            match inst.field_desc(field) {
-                Some(fd) => FldDes::Declared(fd),
-                None if rec.declares_name(field) => FldDes::NameOnly,
-                None => FldDes::Attribute(inst.attribute(field)?),
-            }
-        };
-        // `dbEntryToAddr`'s `cvt_dbaddr` runs before the `$` is judged.
-        ctx.db().resolve_addr(&rec, field);
-        let addr = DbAddr {
-            rec,
-            record: parts.record.to_vec(),
-            field: field.to_string(),
-            fld_des,
-            char_view: parts.tail.starts_with(b"$"),
-            find_field_ok: parts.tail.first().is_none_or(u8::is_ascii_whitespace),
-        };
-        // `dbAccess.c:697-699`: `$` on anything but a string or a link is
-        // `S_dbLib_fieldNotFound`.
-        (!addr.char_view || addr.char_view().is_some()).then_some(addr)
-    });
+    let addr = resolved.and_then(|rec| DbAddr::of(ctx, rec, &parts, field));
     if addr.is_none() {
         print_pv_not_found(ctx, pname);
     }
@@ -1151,7 +1131,87 @@ enum FldDes {
     Attribute(String),
 }
 
+/// What `dba`, `gft` and `pft` print of a `DBADDR`.
+struct AddrShape {
+    /// C's `field_type`.
+    field_type: DbfCode,
+    /// C's `dbr_field_type`.
+    dbr: DbfCode,
+    /// C's `no_elements`.
+    elements: u32,
+    /// C's `field_size`, or `None` where that number is a fact about a C
+    /// struct this port does not have (see [`c_field_size`]).
+    field_size: Option<u16>,
+}
+
 impl DbAddr {
+    /// `field` of `rec`, named by `parts`; `None` is `S_dbLib_fieldNotFound`.
+    fn of(
+        ctx: &CommandContext,
+        rec: Arc<crate::server::record::RecordCell>,
+        parts: &DbNameParts<'_>,
+        field: &str,
+    ) -> Option<Self> {
+        let fld_des = {
+            let inst = rec.read();
+            match inst.field_desc(field) {
+                Some(fd) => FldDes::Declared(fd),
+                None if rec.declares_name(field) => FldDes::NameOnly,
+                None => FldDes::Attribute(inst.attribute(field)?),
+            }
+        };
+        // `dbEntryToAddr`'s `cvt_dbaddr` runs before the `$` is judged.
+        ctx.db().resolve_addr(&rec, field);
+        let addr = Self {
+            rec,
+            record: parts.record.to_vec(),
+            field: field.to_string(),
+            fld_des,
+            char_view: parts.char_view(),
+            find_field_ok: parts.tail.first().is_none_or(u8::is_ascii_whitespace),
+        };
+        // `dbAccess.c:697-699`: `$` on anything but a string or a link is
+        // `S_dbLib_fieldNotFound`.
+        (!addr.char_view || addr.char_view().is_some()).then_some(addr)
+    }
+
+    /// The numbers of C's `DBADDR`, after the `$` modifier's re-typing
+    /// (`dbAccess.c:682-701`).
+    fn shape(&self) -> AddrShape {
+        if let Some(view) = self.char_view.then(|| self.char_view()).flatten() {
+            return AddrShape {
+                field_type: view.field_type,
+                dbr: DbfCode::Char,
+                elements: view.no_elements as _,
+                field_size: Some(1),
+            };
+        }
+        let inst = self.rec.read();
+        let field = self.field.as_str();
+        let (field_type, dbr) = self.types(inst.resolve_field(field).as_ref());
+        AddrShape {
+            field_type,
+            dbr,
+            // C: `no_elements = 1` (`dbAccess.c:635`), overwritten by
+            // `cvt_dbaddr` with the CAPACITY for an array,
+            // `paddr->no_elements = prec->nelm`
+            // (`waveformRecord.c::cvt_dbaddr`), never `NORD`.
+            elements: inst
+                .record
+                .field_native_count(field)
+                .or_else(|| inst.record.get_field(field).map(|v| v.count()))
+                .unwrap_or(1),
+            field_size: match self.fld_des {
+                FldDes::Declared(fd) => c_field_size(
+                    field_type,
+                    served_element_size(&*inst.record, fd, field_type),
+                ),
+                FldDes::NameOnly => None,
+                FldDes::Attribute(_) => Some(char_view::MAX_STRING_SIZE as u16),
+            },
+        }
+    }
+
     /// C's `paddr->field_type` and `paddr->dbr_field_type`.
     ///
     /// Every name-only row is declared `DBF_NOACCESS` in `dbCommon.dbd`, and
@@ -1257,37 +1317,13 @@ fn dbgf_failed(ctx: &CommandContext, addr: &DbAddr) {
 /// An attribute's Field Description is C's `dbCalloc`'d descriptor
 /// (`dbStaticLib.c:1265`); the port synthesises none, so it prints `(none)`.
 fn print_db_addr(ctx: &CommandContext, addr: &DbAddr) {
-    let view = addr.char_view.then(|| addr.char_view()).flatten();
+    let AddrShape {
+        field_type,
+        dbr,
+        elements,
+        field_size,
+    } = addr.shape();
     let inst = addr.rec.read();
-    let field = addr.field.as_str();
-    let value = inst.resolve_field(field);
-    let (mut field_type, mut dbr) = addr.types(value.as_ref());
-    // C: `no_elements = 1` (`dbAccess.c:635`), overwritten by `cvt_dbaddr`
-    // with the CAPACITY for an array — `paddr->no_elements = prec->nelm`
-    // (`waveformRecord.c::cvt_dbaddr`), never `NORD`. Reading the current
-    // element count instead printed `No Elements: 0` for an unwritten
-    // waveform where C prints its `NELM`. `field_native_count` is the same
-    // NELM-first rule `CaChannel::create` already applies for `gft`/`pft`.
-    let mut elements = inst
-        .record
-        .field_native_count(field)
-        .or_else(|| inst.record.get_field(field).map(|v| v.count()))
-        .unwrap_or(1);
-    let mut field_size = match addr.fld_des {
-        FldDes::Declared(fd) => c_field_size(
-            field_type,
-            served_element_size(&*inst.record, fd, field_type),
-        ),
-        FldDes::NameOnly => None,
-        FldDes::Attribute(_) => Some(char_view::MAX_STRING_SIZE as u16),
-    };
-    // The `$` modifier's re-typing (`dbAccess.c:682-701`).
-    if let Some(view) = view {
-        field_type = view.field_type;
-        dbr = DbfCode::Char;
-        elements = view.no_elements as _;
-        field_size = Some(1);
-    }
 
     match addr.fld_des {
         FldDes::Declared(fd) => ctx.println(&format!(
@@ -1470,10 +1506,11 @@ fn cmd_dbpf() -> CommandDef {
                     // TEXT goes to `dbPutField` unparsed — a byte waveform
                     // takes the characters plus their NUL, so `dbpf B:WS 65`
                     // stores `'6','5',0` and reads back `DBF_CHAR[3]: "65"`,
-                    // not the one byte 65 a JSON parse would have made.
+                    // not the one byte 65 a JSON parse would have made. A text
+                    // that fills the array leaves no room for the NUL.
                     let mut bytes = value_str.as_bytes().to_vec();
-                    bytes.truncate(capacity.saturating_sub(1));
                     bytes.push(0);
+                    bytes.truncate(capacity);
                     Some(match dbr {
                         DbFieldType::UChar => EpicsValue::UCharArray(bytes.into()),
                         _ => EpicsValue::CharArray(bytes.into()),
@@ -2705,8 +2742,10 @@ fn cmd_dbtgf() -> CommandDef {
             // `nameToAddr` already resolved: a name it accepted is never
             // re-tried against a second, narrower question here, which is what
             // made `dbtgf T:AI.RSET` answer not-found where C prints the block.
+            let snap = ctx
+                .db()
+                .channel_snapshot_for_field(&addr.rec, &addr.field, false);
             let inst = addr.rec.read();
-            let snap = inst.snapshot_for_field(&addr.field);
             let (class, native) = addr.types(snap.as_ref().map(|s| &s.value));
 
             for line in dbtgf_option_lines(&inst, class, snap.as_ref()) {
@@ -2791,8 +2830,10 @@ fn cmd_dbtgf() -> CommandDef {
 /// (`dbTest.c:527-591`).
 fn dbtgf_char_view(ctx: &CommandContext, addr: &DbAddr, view: &CharView) {
     {
+        let snap = ctx
+            .db()
+            .channel_snapshot_for_field(&addr.rec, &addr.field, false);
         let inst = addr.rec.read();
-        let snap = inst.snapshot_for_field(&addr.field);
         for line in dbtgf_option_lines(&inst, view.field_type, snap.as_ref()) {
             ctx.println(&line);
         }
@@ -2924,8 +2965,9 @@ fn cmd_dbtpf() -> CommandDef {
                 // through the same tab buffer, whose column count
                 // restarts after the un-tabbed prefix (`dbTest.c:690-696`).
                 let readback = {
+                    let snap = ctx.db().channel_snapshot_for_field(&addr.rec, field, false);
                     let inst = addr.rec.read();
-                    inst.snapshot_for_field(field).map(|snap| {
+                    snap.map(|snap| {
                         let dbr = inst.field_desc(field).map_or(DbfCode::String, |fd| {
                             field_addr_types(fd, Some(&snap.value)).1
                         });
@@ -2970,47 +3012,6 @@ const CA_MAX_ENUM_STRING_SIZE: usize = 26;
 /// waveform to before it starts asking for DBR types.
 const GFT_MAX_ELEMS: u32 = 10;
 
-/// C `dbChannel_get`'s zero fill (`db_access.c:127-136`): when the database
-/// returns fewer elements than were asked for, C pads the rest of the buffer
-/// before the caller reads it, so the caller always sees exactly the count it
-/// requested.
-///
-/// A reply shorter than one element per requested slot arrives here as a
-/// scalar; C's buffer makes no such distinction, so it becomes the one-element
-/// array plus the zeros.
-fn ca_zero_fill(value: EpicsValue, no_elements: usize) -> EpicsValue {
-    use EpicsValue as V;
-
-    fn pad<T: Default>(mut v: Vec<T>, n: usize) -> Vec<T> {
-        v.resize_with(n, T::default);
-        v
-    }
-
-    if no_elements <= 1 || value.count() as usize >= no_elements {
-        return value;
-    }
-    let n = no_elements;
-    match value {
-        V::ShortArray(v) => V::ShortArray(pad(v.to_vec(), n).into()),
-        V::FloatArray(v) => V::FloatArray(pad(v.to_vec(), n).into()),
-        V::EnumArray(v) => V::EnumArray(pad(v.to_vec(), n).into()),
-        V::DoubleArray(v) => V::DoubleArray(pad(v.to_vec(), n).into()),
-        V::LongArray(v) => V::LongArray(pad(v.to_vec(), n).into()),
-        V::CharArray(v) => V::CharArray(pad(v.to_vec(), n).into()),
-        V::StringArray(v) => V::StringArray(pad(v.to_vec(), n).into()),
-        V::Short(v) => V::ShortArray(pad(vec![v], n).into()),
-        V::Float(v) => V::FloatArray(pad(vec![v], n).into()),
-        V::Enum(v) => V::EnumArray(pad(vec![v], n).into()),
-        V::Double(v) => V::DoubleArray(pad(vec![v], n).into()),
-        V::Long(v) => V::LongArray(pad(vec![v], n).into()),
-        V::Char(v) => V::CharArray(pad(vec![v], n).into()),
-        V::String(v) => V::StringArray(pad(vec![v], n).into()),
-        // Not a family a CA request converts to, so there is no buffer of
-        // this shape for C to have filled.
-        other => other,
-    }
-}
-
 /// C's element loop, shared by every `ca_dump_dbr` branch that has one:
 ///
 /// ```c
@@ -3022,9 +3023,19 @@ fn ca_zero_fill(value: EpicsValue, no_elements: usize) -> EpicsValue {
 ///
 /// A newline BEFORE every `wrap`-th element and only for a non-scalar, plus
 /// one trailing space after every element including the last.
-fn ca_dump_elements(count: usize, wrap: usize, mut render: impl FnMut(usize) -> String) -> String {
+fn ca_dump_elements(count: usize, wrap: usize, render: impl FnMut(usize) -> String) -> String {
+    ca_dump_first(count, count, wrap, render)
+}
+
+/// [`ca_dump_elements`] of the first `shown` elements only.
+fn ca_dump_first(
+    shown: usize,
+    count: usize,
+    wrap: usize,
+    mut render: impl FnMut(usize) -> String,
+) -> String {
     let mut out = String::new();
-    for i in 0..count {
+    for i in 0..shown {
         if count != 1 && i % wrap == 0 {
             out.push('\n');
         }
@@ -3042,8 +3053,8 @@ fn ca_dump_ints(value: &EpicsValue) -> Vec<i64> {
         EpicsValue::ShortArray(v) => v.iter().map(|e| *e as i64).collect(),
         EpicsValue::Enum(v) => vec![*v as i64],
         EpicsValue::EnumArray(v) => v.iter().map(|e| *e as i64).collect(),
-        EpicsValue::Char(v) => vec![*v as i64],
-        EpicsValue::CharArray(v) => v.iter().map(|e| *e as i64).collect(),
+        EpicsValue::UChar(v) => vec![*v as i64],
+        EpicsValue::UCharArray(v) => v.iter().map(|e| *e as i64).collect(),
         EpicsValue::Long(v) => vec![*v as i64],
         EpicsValue::LongArray(v) => v.iter().map(|e| *e as i64).collect(),
         _ => Vec::new(),
@@ -3228,7 +3239,7 @@ fn ca_dump_dbr(dbr: u16, snap: &crate::server::snapshot::Snapshot) -> String {
                 .iter()
                 .position(|s| s.is_empty())
                 .unwrap_or(texts.len());
-            ca_dump_elements(stop, 5, |i| texts[i].clone())
+            ca_dump_first(stop, texts.len(), 5, |i| texts[i].clone())
         }
         DBR_SHORT | DBR_ENUM | DBR_CHAR | DBR_LONG => {
             ca_dump_elements(n_ints, 10, |i| ints[i].to_string())
@@ -3343,115 +3354,40 @@ fn ca_dump_dbr(dbr: u16, snap: &crate::server::snapshot::Snapshot) -> String {
     format!("{}\t{body}", dbr_type_to_text(dbr))
 }
 
-/// The value family a `DBR_*` request converts the field into.
-///
-/// `None` for the two `DBR_PUT_*` codes `dbChannel_get` refuses outright
-/// (`db_access.c:807-809`). `DBR_CLASS_NAME` is not a conversion of the field
-/// at all — C answers it from `dbGetRecordTypeName` (`:784-806`) — so it is
-/// the caller's job, not this table's.
-fn ca_request_family(dbr: u16) -> Option<crate::types::DbFieldType> {
-    use crate::types::DbFieldType as T;
-    use crate::types::{DBR_PUT_ACKS, DBR_PUT_ACKT, DBR_STSACK_STRING, LAST_BUFFER_TYPE};
-
-    if dbr == DBR_PUT_ACKT || dbr == DBR_PUT_ACKS || dbr > LAST_BUFFER_TYPE {
-        return None;
-    }
-    if dbr == DBR_STSACK_STRING {
-        return Some(T::String);
-    }
-    // The seven families repeat every seven codes, plain / STS / TIME / GR /
-    // CTRL: STRING SHORT FLOAT ENUM CHAR LONG DOUBLE.
-    Some(match dbr % 7 {
-        0 => T::String,
-        1 => T::Short,
-        2 => T::Float,
-        3 => T::Enum,
-        4 => T::Char,
-        5 => T::Long,
-        _ => T::Double,
-    })
+/// The name `gft`, `pft`, `tpn` and `dbtpn` hand `dbChannelCreate`: `pname`
+/// with its field spelled out, a lower-case one accepted too.
+fn channel_name(pname: &[u8]) -> Vec<u8> {
+    let parts = DbNameParts::of(pname);
+    let field = parts.field_or_val().to_ascii_uppercase();
+    [parts.record, b".", field.as_bytes(), parts.tail].concat()
 }
 
-/// What C's `dbChannel_create(pname)` hands `gft` and `pft`: the record, the
-/// field it addressed, and everything the two commands read off it.
-///
-/// The metadata snapshot is taken once at create time and reused for every
-/// request type, which is also what C does — `dbChannel_get` re-reads the
-/// record per type, but under `dbScanLock`, so nothing between two types can
-/// change it.
+/// What C's `dbChannel_create(pname)` hands `gft` and `pft`
+/// (`db_access.c:105-119`).
 struct CaChannel {
-    /// C `dbChannelRecord(chan)->name` — the RECORD's own name, so an alias
-    /// prints the record it resolves to.
-    record_name: RecordName,
-    /// C `dbGetRecordTypeName`, the answer `DBR_CLASS_NAME` carries.
-    record_type: String,
-    /// The channel's field, already defaulted to `VAL` and upper-cased —
-    /// C's `chan->addr.pfldDes->name`. Only `pft` needs it, to name the put
-    /// target and to re-read the field between two rungs of its ladder.
-    field: String,
-    /// C `dbChannelExportCAType(chan)`.
-    export_type: u16,
-    /// C `dbChannelElements(chan)`.
-    elements: u32,
-    /// Metadata plus the field's native value, the two halves every
-    /// [`ca_dump_dbr`] branch reads.
-    snap: crate::server::snapshot::Snapshot,
-    /// C `dbChannelRecord(chan)`, printed as `Record Address`.
-    address: usize,
-    /// C `dbChannelFieldSize(chan)`, or `(none)` where the C number is a fact
-    /// about a C struct this port does not have (see [`c_field_size`]).
-    field_size: Option<u16>,
+    chan: DbAccessChannel,
+    /// C's `chan->addr`: what the header prints, before any filter.
+    addr: DbAddr,
 }
 
 impl CaChannel {
-    /// C `dbChannel_create` (`db_access.c:105-119`) as `gft`/`pft` use it.
-    /// `None` is its NULL return, which both commands report as
+    /// `None` is C's NULL, which both commands report as
     /// `Channel couldn't be created`.
-    ///
-    /// C reads `ACKT`/`ACKS` out of `dbCommon` on the same `DBRstatus` option
-    /// every reply carries (`dbAccess.c:352-365`), so `DBR_STSACK_STRING` sees
-    /// them. The port's `Snapshot` leaves them `None` on the GET path, so they
-    /// are filled from the record here rather than defaulted to zero.
     fn create(ctx: &CommandContext, pname: &[u8]) -> Option<Self> {
-        let (base, field) = parse_pv_name(pname);
-        let field = if field.is_empty() {
-            "VAL".to_string()
-        } else {
-            field.to_ascii_uppercase()
-        };
-        let rec = ctx.db().get_record(base)?;
-        let inst = rec.read();
-        let fd = inst.field_desc(&field)?;
-        let mut snap = inst.snapshot_for_field(&field)?;
-        snap.alarm.ackt = Some(u16::from(inst.common.ackt));
-        snap.alarm.acks = Some(inst.common.acks as u16);
+        let name = channel_name(pname);
+        let chan = record_channel_create(ctx.db(), &name).ok()?;
+        let parts = DbNameParts::of(&name);
+        let rec = ctx.db().get_record(parts.record)?;
         Some(Self {
-            record_name: inst.name.clone(),
-            record_type: inst.record.record_type().to_string(),
-            field: field.clone(),
-            // All three of C's remaining header numbers are properties of the
-            // channel's FINAL field type, which `cvt_dbaddr` rewrites from
-            // `FTVL` for an array field and leaves at the declaration
-            // everywhere else. The value read back already carries that final
-            // type, so taking all three off `snap.value` is one uniform rule
-            // and needs no array special case: `dbChannelExportCAType` is
-            // `dbDBRnewToDBRold[final type]`, `dbChannelFieldSize` is the
-            // width of one element of it, and `dbChannelElements` is the
-            // DBADDR capacity (`NELM`) rather than the current valid length
-            // (`NORD`) that a GET would return.
-            export_type: snap.value.db_field_type().ca_wire_type(),
-            elements: inst
-                .record
-                .field_native_count(&field)
-                .or_else(|| inst.record.get_field(&field).map(|v| v.count()))
-                .unwrap_or(1),
-            field_size: {
-                let served = snap.value.db_field_type().dbf_code();
-                c_field_size(served, served_element_size(&*inst.record, fd, served))
-            },
-            address: Arc::as_ptr(&rec) as *const () as usize,
-            snap,
+            chan,
+            addr: DbAddr::of(ctx, rec, &parts, parts.field)?,
         })
+    }
+
+    /// C `dbChannelExportCAType(chan)`.
+    fn export_type(&self) -> u16 {
+        let served = self.addr.shape().dbr.served_type();
+        served.map_or(0, |served| served.ca_wire_type())
     }
 
     /// The six-line header `gft` and `pft` both open with (`db_test.c:58-63`,
@@ -3463,86 +3399,42 @@ impl CaChannel {
     /// `(none)` — the same answer, for the same reason, that `dba` gives (see
     /// [`print_db_addr`]).
     fn header(&self) -> Vec<String> {
+        let shape = self.addr.shape();
+        let record = String::from_utf8_lossy(self.addr.rec.name());
         vec![
-            format!("   Record Name: {}", self.record_name),
+            format!("   Record Name: {record}"),
             // C's format is `"Record Address: 0x%p\n"` (`db_test.c:59`) and
             // glibc's `%p` emits its own `0x`, so a C IOC really prints
             // `0x0x55f...` here. Not a typo to tidy: `dba` — whose C has no
             // literal prefix (`dbTest.c:800`) — prints ONE, and a user
             // diffing the two IOCs sees the doubled one only under `gft`
             // and `pft`.
-            format!("Record Address: 0x{:#x}", self.address),
-            format!("   Export Type: {}", self.export_type),
+            format!("Record Address: 0x{:p}", Arc::as_ptr(&self.addr.rec)),
+            format!("   Export Type: {}", self.export_type()),
             " Field Address: (none)".to_string(),
-            match self.field_size {
+            match shape.field_size {
                 Some(n) => format!("    Field Size: {n}"),
                 None => "    Field Size: (none)".to_string(),
             },
-            format!("   No Elements: {}", self.elements),
+            format!("   No Elements: {}", shape.elements),
         ]
     }
 
-    /// The reply `dbChannel_get(chan, dbr, pbuffer, no_elements, NULL)` would
-    /// build: this channel's metadata plus the value converted into `dbr`'s
-    /// family and padded with zeros out to `no_elements`
-    /// (`db_access.c:121-138`). `None` is C's negative status, which both
-    /// callers print as `Failed`.
-    ///
-    /// The pad is what makes an unprocessed waveform dump `NELM` zeros: the
-    /// database returns `NORD` elements, C fills the rest of the buffer, and
-    /// the caller prints the length it asked for. It belongs on this side of
-    /// the call, as it does in C, so that every reader of a reply sees one
-    /// length.
-    fn get(&self, dbr: u16, no_elements: usize) -> Option<crate::server::snapshot::Snapshot> {
-        use crate::types::{DBR_CLASS_NAME, DbFieldType};
-
-        let mut reply = self.snap.clone();
-        if dbr == DBR_CLASS_NAME {
-            reply.value = EpicsValue::String(self.record_type.as_str().into());
-            return Some(reply);
-        }
-        let family = ca_request_family(dbr)?;
-        // A float or double field's `DBR_STRING` row is rendered by the
-        // RECORD's precision, which a value-to-value conversion cannot see —
-        // see [`dbr_string_row`], which `dbtgf` reaches through the same door.
-        let precision_row = (family == DbFieldType::String)
-            .then(|| dbr_string_row(&self.snap))
-            .flatten();
-        let converted = match precision_row {
-            Some(texts) => {
-                EpicsValue::StringArray(texts.iter().map(|t| t.as_str().into()).collect())
-            }
-            None => self.snap.value.get_convert(family).ok()?,
-        };
-        reply.value = ca_zero_fill(converted, no_elements);
-        Some(reply)
+    /// C `dbChannel_get(chan, dbr, .., no_elements, NULL)`; `None` is its
+    /// negative status, which both callers print as `Failed`.
+    fn get(
+        &self,
+        ctx: &CommandContext,
+        dbr: u16,
+        no_elements: u32,
+    ) -> Option<crate::server::snapshot::Snapshot> {
+        self.chan.get(ctx.db(), dbr, no_elements)
     }
 
-    /// The channel addressed as a PV name, always `record.FIELD` — the form
-    /// the put and re-read below hand back to the database. Built from the
-    /// RECORD's own name, so an alias and its target share one channel.
-    fn pv_name(&self) -> Vec<u8> {
-        [self.record_name.as_bytes(), b".", self.field.as_bytes()].concat()
-    }
-
-    /// C `dbChannel_put(chan, ..., 1)` (`dbChannel.h:295`), which is `dbPut`:
-    /// it writes the field and runs its `special`, and it does NOT process the
-    /// record — that is `dbPutField`, and `pft` does not call it. `Err` is C's
-    /// negative status, which `pft` prints as its `failed` fragment.
+    /// C `dbChannel_put(chan, ..., 1)`; `false` is its negative status, which
+    /// `pft` prints as its `failed` fragment.
     fn put(&self, ctx: &CommandContext, value: EpicsValue) -> bool {
-        ctx.block_on(async { ctx.db().put_pv(&self.pv_name(), value).await })
-            .is_ok()
-    }
-
-    /// Re-read the field, so the next [`Self::get`] answers what C's next
-    /// `dbChannel_get` would after the put in between. C holds a pointer and
-    /// needs no such step; this port holds a snapshot, so the snapshot is the
-    /// thing that has to be refreshed — through the same constructor, so
-    /// there is one place that decides what a channel's reply is made of.
-    fn refresh(&mut self, ctx: &CommandContext) {
-        if let Some(fresh) = Self::create(ctx, &self.pv_name()) {
-            self.snap = fresh.snap;
-        }
+        ctx.block_on(self.chan.put(ctx.db(), value))
     }
 }
 
@@ -3588,11 +3480,12 @@ fn cmd_gft() -> CommandDef {
                 ctx.println(&line);
             }
 
-            let count = chan.elements.min(GFT_MAX_ELEMS) as usize;
+            let export_type = chan.export_type();
+            let count = chan.addr.shape().elements.min(GFT_MAX_ELEMS);
             for dbr in 0..=LAST_BUFFER_TYPE {
                 // C `db_test.c:69-74`: a channel that exports as `DBR_STRING`
                 // asks for the five STRING request types and nothing else.
-                if chan.export_type == DBR_STRING
+                if export_type == DBR_STRING
                     && !matches!(
                         dbr,
                         DBR_STRING
@@ -3604,7 +3497,7 @@ fn cmd_gft() -> CommandDef {
                 {
                     continue;
                 }
-                match chan.get(dbr, count) {
+                match chan.get(ctx, dbr, count) {
                     None => ctx.println(&format!("\t{} Failed", dbr_type_to_text(dbr))),
                     Some(reply) => ctx.println(&ca_dump_dbr(dbr, &reply)),
                 }
@@ -3700,12 +3593,8 @@ fn cmd_pft() -> CommandDef {
                 ctx.println("Usage: pft \"pv_name\", \"value\"");
                 return Ok(CommandOutcome::Failed);
             };
-            if name.is_empty() {
-                ctx.println("Usage: pft \"pv_name\", \"value\"");
-                return Ok(CommandOutcome::Failed);
-            }
             // C `db_test.c:104-108`, returning 1.
-            let Some(mut chan) = CaChannel::create(ctx, name) else {
+            let Some(chan) = CaChannel::create(ctx, name) else {
                 ctx.println("Channel couldn't be created");
                 return Ok(CommandOutcome::Failed);
             };
@@ -3718,7 +3607,6 @@ fn cmd_pft() -> CommandDef {
             // prints the value the field already held.
             let mut out = String::new();
             let rung = |out: &mut String,
-                        chan: &mut CaChannel,
                         dbr: u16,
                         put: EpicsValue,
                         put_failed: &str,
@@ -3726,10 +3614,9 @@ fn cmd_pft() -> CommandDef {
                 if !chan.put(ctx, put) {
                     out.push_str(put_failed);
                 }
-                chan.refresh(ctx);
                 // C `pft` asks for one element on every rung
                 // (`db_test.c:123-181`).
-                match chan.get(dbr, 1) {
+                match chan.get(ctx, dbr, 1) {
                     None => out.push_str(get_failed),
                     Some(reply) => {
                         out.push_str(&ca_dump_dbr(dbr, &reply));
@@ -3740,7 +3627,6 @@ fn cmd_pft() -> CommandDef {
 
             rung(
                 &mut out,
-                &mut chan,
                 DBR_STRING,
                 EpicsValue::String(value.as_bytes().into()),
                 "\n\t failed ",
@@ -3752,7 +3638,7 @@ fn cmd_pft() -> CommandDef {
             // C `db_test.c:127`: `type <= DBF_STRING || type == DBF_ENUM`,
             // testing the CA export type against the dbStatic codes, which
             // agree on 0 and 3. No closing newline on this path.
-            if chan.export_type == DBR_STRING || chan.export_type == DBR_ENUM {
+            if matches!(chan.export_type(), DBR_STRING | DBR_ENUM) {
                 print_c_stream(ctx, &out);
                 return Ok(CommandOutcome::Continue);
             }
@@ -3760,7 +3646,6 @@ fn cmd_pft() -> CommandDef {
             if let Some(v) = c_scan::<c_short>(value, b"%hd") {
                 rung(
                     &mut out,
-                    &mut chan,
                     DBR_SHORT,
                     EpicsValue::Short(v),
                     "\n\t SHORT failed ",
@@ -3772,7 +3657,6 @@ fn cmd_pft() -> CommandDef {
                 // bits of a 64-bit `long` on this ABI.
                 rung(
                     &mut out,
-                    &mut chan,
                     DBR_LONG,
                     EpicsValue::Long(v as i32),
                     "\n\t LONG failed ",
@@ -3789,7 +3673,6 @@ fn cmd_pft() -> CommandDef {
             if let Some(f) = scanned_float {
                 rung(
                     &mut out,
-                    &mut chan,
                     DBR_FLOAT,
                     EpicsValue::Float(f),
                     "\n\t FLOAT failed ",
@@ -3799,7 +3682,6 @@ fn cmd_pft() -> CommandDef {
                 // rung carries the float's rounding, not the argument's.
                 rung(
                     &mut out,
-                    &mut chan,
                     DBR_DOUBLE,
                     EpicsValue::Double(f as f64),
                     "\n\t DOUBLE failed ",
@@ -3813,7 +3695,6 @@ fn cmd_pft() -> CommandDef {
                 // `DbFieldType::ca_wire_type`).
                 rung(
                     &mut out,
-                    &mut chan,
                     DBR_CHAR,
                     EpicsValue::UChar(v as u8),
                     "\n\t CHAR failed ",
@@ -3823,7 +3704,6 @@ fn cmd_pft() -> CommandDef {
                 // argument arrives as its unsigned 16-bit reading.
                 rung(
                     &mut out,
-                    &mut chan,
                     DBR_ENUM,
                     EpicsValue::Enum(v as u16),
                     "\n\t ENUM failed ",
@@ -4288,10 +4168,18 @@ async fn dbtpn_lines(
         }
         // C `getCallback` -> `dbChannelGet(ppn->chan, DBR_STRING, ...)`
         // (`dbNotify.c:550-551`), printed unquoted.
-        let rendered = db.get_record(base).and_then(|rec| {
-            let inst = rec.read();
-            Some(dbr_string_text(inst.snapshot_for_field(&field)?))
-        });
+        let rendered = db
+            .get_record(base)
+            .and_then(|rec| match field.strip_suffix('$') {
+                Some(core) => {
+                    let view = char_view(&rec.read(), core)?;
+                    let first = view.get(crate::types::DbFieldType::String, 1)?;
+                    string_elements(&first)?.into_iter().next()
+                }
+                None => Some(dbr_string_text(
+                    db.channel_snapshot_for_field(&rec, &field, false)?,
+                )),
+            });
         match rendered {
             Some(text) => lines.push(format!("dbtpn:getCallback value {text}")),
             None => {
@@ -4332,15 +4220,41 @@ async fn dbtpn_lines(
 /// (`dbAccess.c:995-1018`).
 fn dbr_string_text(mut snap: crate::server::snapshot::Snapshot) -> String {
     snap.value.truncate(1);
-    let row = dbr_string_row(&snap).or_else(|| {
-        match snap.value.get_convert(crate::types::DbFieldType::String) {
-            Ok(EpicsValue::String(s)) => Some(vec![s.to_string()]),
-            Ok(EpicsValue::StringArray(a)) => Some(a.iter().map(|s| s.to_string()).collect()),
-            _ => None,
-        }
-    });
+    let row = dbr_string_row(&snap).or_else(|| string_elements(&snap.value));
     row.and_then(|row| row.into_iter().next())
         .unwrap_or_default()
+}
+
+/// The elements of `value` read as `DBR_STRING`.
+fn string_elements(value: &EpicsValue) -> Option<Vec<String>> {
+    match value.get_convert(crate::types::DbFieldType::String) {
+        Ok(EpicsValue::String(s)) => Some(vec![s.to_string()]),
+        Ok(EpicsValue::StringArray(a)) => Some(a.iter().map(|s| s.to_string()).collect()),
+        _ => None,
+    }
+}
+
+/// What `dbtpn` and `tpn` put to and read of the channel `name` they created:
+/// the field, with its `$`, of the record under its own name, which C prints
+/// (`dbNotify.c:566`, `db_test.c:206`) where `name` has an alias. A range and
+/// filters are not kept, as a put and an unlogged read go to the field.
+fn notify_target(ctx: &CommandContext, name: &[u8]) -> Option<Vec<u8>> {
+    let parts = DbNameParts::of(name);
+    let rec = ctx.db().get_record(parts.record)?;
+    let view = if parts.tail.starts_with(b"$") {
+        "$"
+    } else {
+        ""
+    };
+    Some(
+        [
+            rec.name().as_bytes(),
+            b".",
+            parts.field.as_bytes(),
+            view.as_bytes(),
+        ]
+        .concat(),
+    )
 }
 
 /// `dbtpn "name", "value"` — C `dbtpn` (`dbNotify.c:590-625`), registered at
@@ -4384,19 +4298,14 @@ fn cmd_dbtpn() -> CommandDef {
             };
             // C `dbChannelCreate` (`dbNotify.c:600-604`) resolves record AND
             // field; either missing is one message.
-            let (base, field) = parse_pv_name(name);
-            let known = ctx.db().get_record(base).is_some_and(|rec| {
-                let inst = rec.read();
-                inst.snapshot_for_field(&field.to_ascii_uppercase())
-                    .is_some()
-            });
-            if !known {
+            let name = channel_name(name);
+            let created = db_channel_create(ctx.db(), &name).ok();
+            let Some(name) = created.and_then(|_| notify_target(ctx, &name)) else {
                 ctx.console_println("dbtpn: No such channel");
                 return Ok(CommandOutcome::Failed);
-            }
+            };
 
             let db = ctx.db().clone();
-            let name = name.clone();
             let value = match &args[1] {
                 ArgValue::String(v) => Some(v.clone()),
                 _ => None,
@@ -4483,20 +4392,16 @@ fn cmd_tpn() -> CommandDef {
                 return Ok(CommandOutcome::Failed);
             };
             // C `dbChannel_create` (`db_test.c:239-243`) resolves record
-            // AND field; either missing is the one message.
-            let (base, field) = parse_pv_name(name);
-            let known = ctx.db().get_record(base).is_some_and(|rec| {
-                let inst = rec.read();
-                inst.snapshot_for_field(&field.to_ascii_uppercase())
-                    .is_some()
-            });
-            if !known {
+            // AND field; either missing is the one message, and so is a
+            // field with no DBR type (`db_access.c:112`).
+            let name = channel_name(name);
+            let created = record_channel_create(ctx.db(), &name).ok();
+            let Some(name) = created.and_then(|_| notify_target(ctx, &name)) else {
                 ctx.println("Channel couldn't be created");
                 return Ok(CommandOutcome::Failed);
-            }
+            };
 
             let db = ctx.db().clone();
-            let name = name.clone();
             let value = value.clone();
             ctx.bridge().spawn(async move {
                 for line in tpn_lines(&db, &name, value).await {
@@ -5357,13 +5262,6 @@ fn db_read_database(
 }
 
 /// [`db_read_database`] with C's `substitutions` string already parsed.
-///
-/// C only ever has the string — `dbLoadTemplate` builds `sub_collect` by
-/// `strcat` and hands the text to `dbLoadRecords` (`dbLoadTemplate.y:51`),
-/// which parses it again in `macParseDefns`. This port keeps a template
-/// row's substitutions in the structure the `.substitutions` parser already
-/// produced, so the round trip through a comma-joined string — and the
-/// quoting rules that make it lossless — never has to happen for real.
 fn db_read_database_macros(
     ctx: &CommandContext,
     file: &str,
@@ -5557,18 +5455,6 @@ fn open_substitutions_file(path: &str, search_path: &str) -> std::io::Result<std
     db_loader::db_open_file(path, &search).map(|opened| opened.file)
 }
 
-/// C's `sub_collect+1` — the substitution string `dbLoadTemplate` hands to
-/// `dbLoadRecords`, and the one `msiLoadRecords` echoes when a row fails
-/// (`dbLoadTemplate.y:53`). The command's own macro argument goes in first
-/// (`:387-389`), then every accumulated `global {}` definition and the row's
-/// own values in file order (`:301-323`), comma separated.
-///
-/// Built for the echo alone: the load itself takes the parsed macro set, so
-/// nothing depends on this string round-tripping. Which values wear quotes
-/// is not a property of the text — C has one grammar rule per token kind
-/// (`dbLoadTemplate.y:220-255`, `:301-323`) and always writes them back as
-/// `"` — so it is the token's own quotedness that decides, carried here on
-/// `RowMacro`.
 /// C `yyerror` (`dbLoadTemplate.y:330-338`) — every substitutions-file
 /// fault, lexer or grammar, is these two lines:
 ///
@@ -5586,24 +5472,33 @@ fn eprint_substitution_fault(ctx: &CommandContext, fault: &db_loader::Substituti
     ctx.console_eprintln(&format!("line {}: '{}'", fault.line, fault.yytext));
 }
 
-fn c_sub_collect(cmd_collect: &str, row: &[db_loader::RowMacro]) -> String {
-    let mut parts: Vec<String> = Vec::with_capacity(row.len() + 1);
-    if !cmd_collect.is_empty() {
-        parts.push(cmd_collect.to_owned());
-    }
-    for macro_ in row {
-        let db_loader::RowMacro { name, value, .. } = macro_;
-        let (name, value) = (
-            String::from_utf8_lossy(name),
-            String::from_utf8_lossy(value),
-        );
-        if macro_.quoted {
-            parts.push(format!("{name}=\"{value}\""));
-        } else {
-            parts.push(format!("{name}={value}"));
+/// C's `sub_collect+1` — the substitution string `dbLoadTemplate` hands to
+/// `dbLoadRecords`, and the one `msiLoadRecords` echoes when a row fails
+/// (`dbLoadTemplate.y:53`). The command's own macro argument goes in first
+/// (`:387-389`), then every accumulated `global {}` definition and the row's
+/// own values in file order (`:301-323`), comma separated.
+///
+/// Which values wear quotes is not a property of the text: C has one grammar
+/// rule per token kind (`dbLoadTemplate.y:220-255`, `:301-323`) and always
+/// writes them back as `"`, so a `'` inside a `QUOTE` is a character of the
+/// value to macLib.
+fn c_sub_collect(cmd_collect: &[u8], row: &[db_loader::RowMacro]) -> Vec<u8> {
+    let mut sub_collect = cmd_collect.to_vec();
+    for db_loader::RowMacro {
+        name,
+        value,
+        quoted,
+    } in row
+    {
+        if !sub_collect.is_empty() {
+            sub_collect.push(b',');
+        }
+        let quote: &[u8] = if *quoted { b"\"" } else { b"" };
+        for part in [name, b"=".as_slice(), quote, value, quote] {
+            sub_collect.extend_from_slice(part);
         }
     }
-    parts.join(",")
+    sub_collect
 }
 
 /// The iocsh load routes' side of [`db_loader::install_records`].
@@ -5766,24 +5661,18 @@ fn cmd_db_load_template() -> CommandDef {
                     }
                     db_loader::SubstitutionEvent::Load(load) => load,
                 };
-                // macLib is last-definition-wins and C builds `sub_collect`
-                // as `cmd_collect` then globals then the row's own values
-                // (`:301-323`, `:387-389`), so the row overrides a global
+                // macLib is last-definition-wins, so the row overrides a global
                 // and a global overrides the command's argument.
-                let mut merged = parse_macro_string(macros_str);
-                merged.extend(
-                    load.macros
-                        .iter()
-                        .map(|m| (m.name.clone(), m.value.clone())),
-                );
+                let sub_collect = c_sub_collect(macros_str, &load.macros);
+                let macros = parse_macro_string(&sub_collect);
+                let sub_collect = String::from_utf8_lossy(&sub_collect);
                 // Every row IS a `dbLoadRecords`, down to the `Can't open
                 // file` / `Failed to load` pair and the after-`iocInit`
                 // refusal, so it goes through the same owner rather than a
                 // second install path of its own — the `.dbd` side effects
                 // (`registrar`, `link`) included.
                 let mut faults = db_loader::DbFaults::default();
-                let sub_collect = c_sub_collect(&String::from_utf8_lossy(macros_str), &load.macros);
-                if db_load_records(ctx, &load.file, &sub_collect, merged, &mut faults).is_err() {
+                if db_load_records(ctx, &load.file, &sub_collect, macros, &mut faults).is_err() {
                     // C `msiLoadRecords` (`dbLoadTemplate.y:49-57`) names the
                     // row that failed, then `yyerror` + `YYABORT`: the rows
                     // after this one are never read, and `yyparse` fails the
@@ -7353,7 +7242,7 @@ mod tests {
             .unwrap()
             .write()
             .join_put_notify(Some(&ws));
-        db.get_record("N:A").unwrap().write().notify = None;
+        let _ = db.get_record("N:A").unwrap().write().leave_notify();
 
         assert_eq!(run_cmd(&ctx, "dbNotifyDump", &[]), "");
     }
@@ -9888,6 +9777,161 @@ record(lso, "SOD") { field(SIZV, "128") }
         assert!(out.ends_with("DBR_ENUM\t12 \n\n"), "got:\n{out}");
     }
 
+    /// C `dbChannel_put` is `dbPutField` for every type (`db_access.c:820`):
+    /// each rung on a `pp` field processes the record, one on another field
+    /// does not, and `DISP` refuses the put. As `softIoc` leaves the records.
+    #[test]
+    fn pft_processes_the_record_it_puts_to() {
+        let (db, ctx) = make_ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pft.db");
+        std::fs::write(
+            &path,
+            "record(ao, \"R:A\") { field(FLNK, \"R:N\") }\n\
+             record(calc, \"R:N\") { field(CALC, \"VAL+1\") }\n",
+        )
+        .unwrap();
+        run_cmd(&ctx, "dbLoadRecords", &[path.to_str().unwrap()]);
+        ctx.block_on(async { db.ioc_init().await });
+
+        let count = || db.get_pv("R:N").unwrap().to_f64();
+        run_cmd(&ctx, "pft", &["R:A", "5"]);
+        assert_eq!(count(), Some(7.0), "one process a rung");
+        run_cmd(&ctx, "pft", &["R:A.HIHI", "30"]);
+        assert_eq!(count(), Some(14.0), "HIHI is pp");
+        run_cmd(&ctx, "pft", &["R:A.HYST", "1"]);
+        assert_eq!(count(), Some(14.0), "HYST is not");
+
+        run_cmd(&ctx, "dbpf", &["R:A.DISP", "1"]);
+        let out = run_cmd(&ctx, "pft", &["R:A", "6"]);
+        assert_eq!(out.matches(" failed ").count(), 7, "got:\n{out}");
+        assert_eq!(count(), Some(14.0));
+        assert_eq!(db.get_pv("R:A").unwrap().to_f64(), Some(5.0));
+    }
+
+    /// `dbAccess.c:147-207` `get_enum_strs`: the state strings are the enum
+    /// field's, a menu's choices the menu field's, and no other field has any.
+    #[test]
+    fn gft_gives_the_state_strings_to_the_enum_field_alone() {
+        let (db, ctx) = make_ctx();
+        load_records(
+            &ctx,
+            "record(mbbo, \"R:M\") { field(ZRST, \"zero\") field(ONST, \"one\") \
+             field(ZRVL, \"4\") field(DESC, \"text\") }\n\
+             record(bo, \"R:B\") { field(ZNAM, \"off\") field(ONAM, \"on\") }\n",
+        )
+        .unwrap();
+        ctx.block_on(db.ioc_init());
+
+        let strings = |field: &str| {
+            let (out, failed) = run_cmd_outcome(&ctx, "gft", &[field]);
+            assert!(!failed, "{field}: {out}");
+            let (_, reply) = out.split_once("\nDBR_GR_ENUM").unwrap();
+            let (reply, _) = reply.split_once("\nDBR_").unwrap();
+            let lines = reply.lines().skip(1).map(str::trim);
+            lines.map(str::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(strings("R:M.VAL"), ["2", "zero", "one"]);
+        assert_eq!(strings("R:B"), ["2", "off", "on"]);
+        assert_eq!(strings("R:M.OMSL"), ["2", "supervisory", "closed_loop"]);
+        let none: [&str; 0] = [];
+        for field in [
+            "R:M.ZRVL",
+            "R:M.RVAL",
+            "R:M.DESC$",
+            "R:M.ZRST$",
+            "R:B.ZNAM$",
+        ] {
+            assert_eq!(strings(field), none, "{field}");
+        }
+    }
+
+    /// The names `dbChannelCreate` makes a channel of, their header and their
+    /// reads, as the C IOC prints them on the same database (but a link's
+    /// `(none)`, see `c_field_size`).
+    #[test]
+    fn gft_and_pft_take_the_names_dbchannelcreate_does() {
+        let (db, ctx) = make_ctx();
+        load_records(
+            &ctx,
+            "record(ai, \"R:SRC\") { field(VAL, \"2.5\") field(PREC, \"3\") }\n\
+             record(calcout, \"R:CO\") { field(INPB, \"R:SRC\") field(DESC, \"short\") alias(\"R:AL\") }\n\
+             record(waveform, \"R:WF\") { field(FTVL, \"DOUBLE\") field(NELM, \"5\") }\n\
+             record(waveform, \"R:WS\") { field(FTVL, \"STRING\") field(NELM, \"3\") }\n\
+             record(lso, \"R:L\") { field(SIZV, \"64\") }\n",
+        )
+        .unwrap();
+        ctx.block_on(db.ioc_init());
+        run_cmd(&ctx, "dbpf", &["R:WF", "[1,2,3,4,5]"]);
+        run_cmd(&ctx, "dbpf", &["R:WS", "[\"a\"]"]);
+        run_cmd(&ctx, "dbpf", &["R:L", "a long string"]);
+
+        let created = |cmd: &str, args: &[&str]| {
+            let (out, failed) = run_cmd_outcome(&ctx, cmd, args);
+            assert!(!failed, "{cmd} {args:?}: {out}");
+            out
+        };
+        let header = |out: &str| -> Vec<String> {
+            let values = out.lines().take(6).map(|l| l.split_once(": ").unwrap().1);
+            values.map(str::to_string).collect()
+        };
+        let shape = |cmd: &str, args: &[&str]| {
+            let head = header(&created(cmd, args));
+            [&head[0], &head[2], &head[4], &head[5]].map(|s| s.to_string())
+        };
+        assert_eq!(shape("gft", &["R:CO.DESC$"]), ["R:CO", "4", "1", "41"]);
+        assert_eq!(shape("gft", &["R:AL.INPB$"]), ["R:CO", "4", "1", "1024"]);
+        assert_eq!(shape("gft", &["R:CO.RTYP"]), ["R:CO", "0", "40", "1"]);
+        assert_eq!(shape("gft", &["R:CO.INPB"]), ["R:CO", "0", "(none)", "1"]);
+        assert_eq!(shape("gft", &["R:L"]), ["R:L", "0", "64", "1"]);
+        assert_eq!(shape("gft", &["R:WF.VAL[1:2]"]), ["R:WF", "6", "8", "5"]);
+
+        let doubles = |name: &str| {
+            let out = created("gft", &[name]);
+            let (_, rest) = out.split_once("\nDBR_DOUBLE\t").unwrap();
+            let (row, _) = rest.split_once("\nDBR_").unwrap();
+            row.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let rest = " 0.0000 0.0000 0.0000";
+        assert_eq!(doubles("R:WF.VAL[1:2]"), format!("2.0000 3.0000{rest}"));
+        assert_eq!(doubles("R:WF.[3:4]"), format!("4.0000 5.0000{rest}"));
+        assert_eq!(doubles("R:WF.VAL[-2:]"), format!("4.0000 5.0000{rest}"));
+        assert_eq!(doubles("R:SRC.{\"dec\":{\"n\":2}}"), "2.5000");
+
+        let long = created("gft", &["R:L"]);
+        assert_eq!(long.matches("a long string").count(), 5, "got:\n{long}");
+        assert!(!long.contains("DBR_SHORT"), "got:\n{long}");
+        // A row of strings breaks by the elements asked for, not by those shown.
+        assert!(created("gft", &["R:WS"]).contains("\nDBR_STRING\t\na \n"));
+
+        let out = created("pft", &["R:CO.DESC$", "65"]);
+        assert!(
+            out.contains("\nDBR_STRING\t65 \nDBR_SHORT\t65 \n"),
+            "got:\n{out}"
+        );
+        let out = created("pft", &["R:CO.INPB", "R:SRC.HOPR"]);
+        assert!(
+            out.ends_with("\nDBR_STRING\tR:SRC.HOPR NPP NMS \n"),
+            "got:\n{out}"
+        );
+        assert!(
+            created("pft", &["R:CO.RTYP", "x"]).ends_with("\n\t failed DBR_STRING\tcalcout \n")
+        );
+
+        for name in [
+            "R:CO.VAL$",
+            "R:CO.NOPE",
+            "R:WF[0:1]",
+            "R:SRC.TIME",
+            "R:SRC.VAL{\"nope\":{}}",
+            "",
+        ] {
+            let (out, failed) = run_cmd_outcome(&ctx, "pft", &[name, "1"]);
+            assert_eq!(out, "Channel couldn't be created\n", "{name}");
+            assert!(failed, "{name}");
+        }
+    }
+
     /// A put the database refuses prints C's un-terminated `"\n\t failed "`
     /// fragment and the GET that follows continues that same line
     /// (`db_test.c:122-125`).
@@ -10725,6 +10769,10 @@ BO_REC
         for (put, expected) in [
             ("65", "DBF_CHAR[3]:        \"65\""),
             ("ABC", "DBF_CHAR[4]:        \"ABC\""),
+            ("1234567", "DBF_CHAR[8]:        \"1234567\""),
+            // At `NELM` the NUL is what `dbPut` cuts, then the text.
+            ("12345678", "DBF_CHAR[8]:        \"12345678\""),
+            ("123456789", "DBF_CHAR[8]:        \"12345678\""),
             // An empty text is still one byte, so this is `printBuffer`'s
             // SCALAR row rather than a quoted empty string.
             ("", "DBF_CHAR:           0 = 0x0"),
@@ -13097,6 +13145,29 @@ record(ai, "A:BPT") {{ field(LINR, "zebra") }}
         assert!(!exists(&db, &ctx, "X:T"), "'#' deletes the record");
     }
 
+    /// softIoc on the same file: `dbgf A.DESC` is `one`, `dbgf AL.DESC` is
+    /// `two`.
+    #[test]
+    fn record_hash_deletes_an_alias_and_frees_its_name() {
+        let (db, ctx) = make_ctx();
+        load_records(
+            &ctx,
+            r##"
+record(ai, "A") { field(DESC, "one") alias("AL") }
+record("#", "AL") { }
+record(ai, "AL") { field(DESC, "two") }
+"##,
+        )
+        .expect("load");
+        for (name, desc) in [("A", "one"), ("AL", "two")] {
+            assert_eq!(
+                db.get_pv(format!("{name}.DESC")).unwrap(),
+                crate::types::EpicsValue::String(desc.into()),
+                "{name}"
+            );
+        }
+    }
+
     /// The two not-found halves are reported differently: C `yyerror`s the
     /// `*` miss and only warns on the `#` miss, so the second leaves the
     /// load's status clean. Either way the block's body is skipped and the
@@ -14024,6 +14095,144 @@ record(ai, "SIM:C") { field(VAL, "1") }
         assert_eq!(
             run_cmd(&ctx, "tpn", &[]),
             "Usage: tpn \"pv_name\", \"value\"\n"
+        );
+    }
+
+    /// A calcout's `B` is read through its `INPB`, by every command that makes
+    /// a channel of it.
+    #[test]
+    fn a_link_backed_field_answers_the_channel_commands() {
+        let (db, ctx) = make_ctx();
+        load_records(
+            &ctx,
+            "record(ai, \"R:SRC\") { field(VAL, \"2.5\") field(PREC, \"3\") } \
+             record(calcout, \"R:CO\") { field(INPB, \"R:SRC\") field(CALC, \"B\") }",
+        )
+        .unwrap();
+        ctx.block_on(db.ioc_init());
+
+        assert!(!run_cmd_outcome(&ctx, "dbtpn", &["R:CO.B"]).1);
+        assert!(!run_cmd_outcome(&ctx, "tpn", &["R:CO.B", "4"]).1);
+        assert_eq!(
+            ctx.block_on(dbtpn_lines(&db, b"R:CO.B", None)),
+            [
+                "dbtpn:getCallback value 2.500",
+                "dbtpnCallback: success record=R:CO"
+            ]
+        );
+        assert_eq!(
+            ctx.block_on(dbtpn_lines(&db, b"R:CO.B", Some("4".into()))),
+            ["dbtpnCallback: success record=R:CO"]
+        );
+        let shown = |cmd: &str, args: &[&str], line: &str| {
+            let out = run_cmd(&ctx, cmd, args);
+            assert!(out.lines().any(|l| l.trim_end() == line), "{cmd}: {out}");
+        };
+        shown("dbtgf", &["R:CO.B"], "DBF_DOUBLE:         2.5");
+        shown("gft", &["R:CO.B"], "DBR_DOUBLE\t2.5000");
+        shown("pft", &["R:CO.B", "4"], "DBR_DOUBLE\t2.5000");
+        shown(
+            "dbtpf",
+            &["R:CO.B", "4"],
+            "Put as DBR_DOUBLE Ok, result as DBF_DOUBLE:         2.5",
+        );
+    }
+
+    /// `dbtpn` takes the names `dbChannelCreate` does (`dbNotify.c:600`), and
+    /// `tpn` those of them whose field has a DBR type (`db_access.c:112`).
+    #[test]
+    fn dbtpn_and_tpn_take_the_names_dbchannelcreate_does() {
+        let (db, ctx) = make_ctx();
+        load_records(
+            &ctx,
+            "record(ai, \"R:SRC\") { field(VAL, \"2.5\") } \
+             record(calcout, \"R:CO\") { field(INPB, \"R:SRC\") field(CALC, \"B\") } \
+             record(waveform, \"R:WF\") { field(FTVL, \"DOUBLE\") field(NELM, \"3\") }",
+        )
+        .unwrap();
+        ctx.block_on(db.add_pv("R:SIMPLE", EpicsValue::Double(1.0)))
+            .unwrap();
+        ctx.block_on(db.ioc_init());
+
+        for (name, dbtpn, tpn) in [
+            ("R:CO", true, true),
+            ("R:CO.", true, true),
+            ("R:CO.VAL", true, true),
+            ("R:CO.b", true, true),
+            ("R:CO.RTYP", true, true),
+            ("R:CO.DESC$", true, true),
+            ("R:CO.INPB$", true, true),
+            ("R:WF[0:1]", false, false),
+            ("R:WF.VAL[0:1]", true, true),
+            ("R:WF.VAL{\"arr\":{\"s\":1}}", true, true),
+            ("R:CO.RSET", true, false),
+            ("R:CO.VAL$", false, false),
+            ("R:CO$", false, false),
+            ("R:CO.VAL x", false, false),
+            ("R:WF.VAL{\"arr\":", false, false),
+            ("R:CO.NOSUCH", false, false),
+            ("R:NOPE", false, false),
+            ("R:SIMPLE", false, false),
+        ] {
+            let taken = |cmd: &str| !run_cmd_outcome(&ctx, cmd, &[name, "1"]).1;
+            assert_eq!((taken("dbtpn"), taken("tpn")), (dbtpn, tpn), "{name}");
+        }
+    }
+
+    /// C's callbacks print `dbChannelRecord(chan)->name`, the record of an
+    /// alias, and the put and the read go to its field.
+    #[test]
+    fn dbtpn_and_tpn_of_an_alias_print_its_record() {
+        let (db, ctx) = make_ctx();
+        load_records(&ctx, "record(ai, \"R:AI\") { alias(\"R:AL\") }").unwrap();
+        ctx.block_on(db.ioc_init());
+
+        let target = |name: &[u8]| notify_target(&ctx, &channel_name(name)).unwrap();
+        assert_eq!(
+            ctx.block_on(tpn_lines(&db, &target(b"R:AL"), "3".into())),
+            ["tpnCallback 'R:AI': Success"]
+        );
+        assert_eq!(
+            ctx.block_on(dbtpn_lines(&db, &target(b"R:AL.val"), None)),
+            [
+                "dbtpn:getCallback value 3",
+                "dbtpnCallback: success record=R:AI"
+            ]
+        );
+        assert_eq!(
+            ctx.block_on(dbtpn_lines(&db, &target(b"R:AL.DESC$"), Some("65".into()))),
+            ["dbtpnCallback: success record=R:AI"]
+        );
+        assert_eq!(
+            db.get_pv("R:AI.DESC").unwrap(),
+            EpicsValue::String("A".into())
+        );
+    }
+
+    /// The `$` of a string field is an array of character codes, and `dbtpn`
+    /// puts and reads one element.
+    #[test]
+    fn dbtpn_of_a_long_string_puts_and_reads_one_character_code() {
+        let (db, ctx) = make_ctx();
+        load_records(&ctx, "record(ai, \"R:AI\") { field(DESC, \"old\") }").unwrap();
+        ctx.block_on(db.ioc_init());
+
+        assert_eq!(
+            ctx.block_on(dbtpn_lines(&db, b"R:AI.DESC$", Some("65".into()))),
+            ["dbtpnCallback: success record=R:AI"]
+        );
+        assert_eq!(
+            db.get_pv("R:AI.DESC").unwrap(),
+            EpicsValue::String("Ald".into())
+        );
+        assert_eq!(
+            ctx.block_on(dbtpn_lines(&db, b"R:AI.DESC$", None))
+                .remove(0),
+            "dbtpn:getCallback value 65"
+        );
+        assert_eq!(
+            ctx.block_on(dbtpn_lines(&db, b"R:AI.DESC$", Some("text".into()))),
+            ["R:AI dbtpnCallback processNotify.status 2"]
         );
     }
 
@@ -15252,6 +15461,69 @@ file "b.db" {
             9.0,
             "row 2 has no V, so the global V=9 applies"
         );
+    }
+
+    /// A row's values reach the template through the one string C hands to
+    /// `dbLoadRecords`, so macLib takes off the quotes C put around a `QUOTE`
+    /// and leaves the ones inside it. Each value measured on softIoc.
+    #[test]
+    fn db_load_template_reads_a_row_as_the_string_c_passes_on() {
+        let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
+            return;
+        };
+        write_file(
+            &dir,
+            "s.db",
+            r#"record(stringin, "R") { field(VAL, "$(D)") }"#,
+        );
+        let cases = [
+            (r#""it's""#, None, "it's"),
+            (r#""a,b""#, None, "a,b"),
+            (r#""a=b,c='x'""#, None, "a=b,c='x'"),
+            (r#""'x'""#, None, "'x'"),
+            (r#""back\\slash""#, None, "backslash"),
+            (r#"'x'"#, None, "x"),
+            ("x", Some("D='y'"), "x"),
+        ];
+        for (value, global, expected) in cases {
+            let (db, ctx) = make_ctx();
+            let subs = write_file(
+                &dir,
+                "s.substitutions",
+                &format!("file \"s.db\" {{ pattern {{ D }} {{ {value} }} }}\n"),
+            );
+            load_template(&ctx, &subs, global).unwrap_or_else(|e| panic!("{value}: {e}"));
+            assert_eq!(
+                db.get_record("R").unwrap().read().record.get_field("VAL"),
+                Some(EpicsValue::String(expected.into())),
+                "{value}"
+            );
+        }
+    }
+
+    /// A quoted JSON link of a row, its own strings in single quotes, loads,
+    /// and so does the row after it.
+    #[test]
+    fn db_load_template_takes_a_json_link_with_strings_in_it() {
+        let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
+            return;
+        };
+        let (db, ctx) = make_ctx();
+        write_file(&dir, "l.db", r#"record(ai, "$(P)") { field(INP, $(L)) }"#);
+        let subs = write_file(
+            &dir,
+            "l.substitutions",
+            r#"
+file "l.db" {
+    pattern { P, L }
+        { "ONE", "{calc:{expr:'A ? 7 : 8',args:[3]}}" }
+        { "TWO", "{const:5}" }
+}
+"#,
+        );
+
+        load_template(&ctx, &subs, None).expect("template load");
+        assert!(exists(&db, &ctx, "ONE") && exists(&db, &ctx, "TWO"));
     }
 
     /// Parity: records loaded by `dbLoadTemplate` are identical to the ones

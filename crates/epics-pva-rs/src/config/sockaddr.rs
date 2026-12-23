@@ -7,8 +7,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::pvdata::fmt::escape;
 
-/// `char scratch[INET6_ADDRSTRLEN+1]`.
+/// `char scratch[INET6_ADDRSTRLEN+1]`, on Windows with room for a scope that
+/// is an adapter's name, a GUID.
+#[cfg(not(windows))]
 const SCRATCH: usize = 46 + 1;
+#[cfg(windows)]
+const SCRATCH: usize = windows_sys::Win32::Networking::WinSock::INET6_ADDRSTRLEN as usize + 1;
 
 /// `name` as `[ipv6]:port`, `ipv6`, `[ipv6]`, `ipv4:port`, `ipv4` or a host
 /// name in place of either address, `defport` when it names no port. Beyond
@@ -134,11 +138,16 @@ fn get_addr_info(name: &str) -> Result<Vec<SocketAddr>, String> {
     Ok(out)
 }
 
-/// std's lookup is `getaddrinfo`, and its error is the WinSock code.
+/// std's lookup is `getaddrinfo`, and its error is the WinSock code. WinSock
+/// does not know the names this crate gives the interfaces, only their indexes.
 #[cfg(windows)]
 fn get_addr_info(name: &str) -> Result<Vec<SocketAddr>, String> {
     use std::net::ToSocketAddrs;
-    (name, 0)
+    let by_index = name.split_once('%').and_then(|(ip, iface)| {
+        let index = super::iface::index_of_name(iface)?;
+        Some(format!("{ip}%{index}"))
+    });
+    (by_index.as_deref().unwrap_or(name), 0)
         .to_socket_addrs()
         .map(Iterator::collect)
         .map_err(|e| match e.raw_os_error() {

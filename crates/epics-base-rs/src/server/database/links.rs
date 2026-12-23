@@ -5400,7 +5400,7 @@ impl PvDatabase {
                 let value = match value.value() {
                     Some(v) => v,
                     None => {
-                        owned = value.into_value();
+                        owned = value.into_value_for(|| false);
                         &owned
                     }
                 };
@@ -5637,7 +5637,7 @@ impl PvDatabase {
             crate::calc::eval(&compiled, &mut inputs).ok()
         };
         // C converts `pbuffer[0]` (`lnkCalc.c:672`).
-        let val = link_value_as_f64(value.into_value())
+        let val = link_value_as_f64(value.into_value_for(|| false))
             .and_then(|val| match &calc.expr {
                 Some(expr) => perform(expr, val),
                 None => Some(val),

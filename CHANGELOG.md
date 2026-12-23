@@ -88,6 +88,7 @@ Command lines
 - PVA TLS: `TlsConfigError` gains `NoRootCa`.
 - PVA gateway: `ChannelCache::lookup_with_request`, `subscribe` and `subscribe_raw` take an `Option<&PvRequest>`, and `ChannelContext::pv_request` is an `Option<PvRequest>`. `PvListSyntax` gains `channel_modifiers`.
 - CA gateway: a PV put into `GatewayServer::shadow_database()` under the statistics prefix is no longer served.
+- CA gateway: SIGTERM or SIGINT ends the process once the gateway has stopped, and `GatewayServer::run` does not return, as it did at SIGINT; a program with work to do after the gateway runs `GatewayServer::run_to_end`, which returns.
 - QSRV: `RecordPutKind::decide` takes no descriptor.
 - pvalink: `PvaLink`'s writes, `PvaLinkRegistry::attach_link` and `detach_link`, and `PvaLink::scan_forward` take the `LinkSerial` of the link that asks, `put_out_*` its `LinkRef`; `ChannelLink` gains `link`, `PvaLinkError` gains `Removed`.
 - pvalink: `PvaLinkResolver::open_link_for_record`, `open_json_link_for_record`, `open_out_link` and `open_json_out_link` take the `LinkRef` of the link they attach.
@@ -109,7 +110,7 @@ Command lines
 - IOC and gateways: a SIGTERM that arrives while another wait begins is no longer missed.
 - IOC: SIGTERM and SIGINT run the exit callbacks to their end, with autosave stopped in order; no further line of `st.cmd` runs after one. A terminal or log pipe that is gone no longer ends a thread of the CA server or softioc-rs that writes a message, and softioc-rs shows warnings and errors on the console.
 - IOC, gateways and servers go on when their terminal is gone: saveData stopped saving scans after the first file it could not write.
-- Programs that run several IOCs or servers, one after the other: a server started after an IOC ends on a signal of its own, and a second IOC beside a running one is refused and leaves that one alone; it ran its exit callbacks. A signal between two runs ends the next one.
+- Programs that run several IOCs or servers, one after the other: a server started after an IOC ends on a signal of its own, and a second IOC beside a running one is refused and leaves that one alone; it ran its exit callbacks. A signal between two runs ends the next one, or the process at once if a CA server has run before without an IOC. A SIGTERM or SIGINT also ends a program that holds the future of `CaServer::run` or of a gateway's run without polling it, 3 s after the signal (a gateway about 6 s) or 3 s after the end of a drain, also when the program has already taken that signal itself.
 - iocsh: of several lines pasted at the prompt, or typed while a command runs, every one is run; only the first was.
 - saveData: it reads its file system, directory and base name, which it took for empty, so that it saved no scan. An extra PV that is an array of characters is saved whole.
 - saveData: an extra PV that is an array of strings is saved with its first string; it was saved empty.

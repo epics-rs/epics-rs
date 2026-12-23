@@ -4834,7 +4834,7 @@ mod tests {
         pv.on_put({
             let seen = seen.clone();
             move |_, v| {
-                seen.lock().unwrap().push(struct_double(&v, "value"));
+                seen.lock().unwrap().push(struct_double(v.field(), "value"));
                 // The first put stays in flight until the gate opens, its
                 // worker handed off so the runtime's timers still run.
                 if let Some(gate) = gate.lock().unwrap().take() {
@@ -4907,7 +4907,7 @@ mod tests {
         pv.on_put({
             let seen = seen.clone();
             move |_, v| {
-                seen.lock().unwrap().push(struct_double(&v, "value"));
+                seen.lock().unwrap().push(struct_double(v.field(), "value"));
                 if let Some(gate) = gate.lock().unwrap().take() {
                     let _ = tokio::task::block_in_place(|| gate.recv());
                     if refuse_first {
@@ -4947,7 +4947,7 @@ mod tests {
         pv.on_put({
             let seen = seen.clone();
             move |_, v| {
-                seen.lock().unwrap().push(struct_double(&v, "value"));
+                seen.lock().unwrap().push(struct_double(v.field(), "value"));
                 tokio::task::block_in_place(|| answers.lock().unwrap().recv()).unwrap_or(Ok(()))
             }
         });

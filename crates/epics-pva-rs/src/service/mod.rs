@@ -85,7 +85,7 @@ pub struct ServiceMethod {
 /// ```ignore
 /// let args = Args::from_pv_field(&request);
 /// let target: f64 = args.get_named("target")?;
-/// let velocity: f64 = args.get_named_or("velocity", 1.0);
+/// let velocity: f64 = args.get_named_or("velocity", 1.0)?;
 /// ```
 pub struct Args {
     by_name: HashMap<String, PvField>,
@@ -109,22 +109,25 @@ impl Args {
         Self { by_name }
     }
 
-    /// Pull a named argument with full type checking. The
-    /// `#[pva_service]` macro emits this for every typed method
-    /// parameter.
+    /// The argument `name` as a `T`, converted as [`ServiceArg`] says. The
+    /// `#[pva_service]` macro emits this for every method parameter.
     pub fn get_named<T: ServiceArg>(&self, name: &str) -> Result<T, ServiceError> {
-        let raw = self
-            .by_name
-            .get(name)
-            .ok_or_else(|| ServiceError::MissingArg(name.into()))?;
-        T::from_pv_field(raw).map_err(|e| ServiceError::WrongArgType(name.into(), e.to_string()))
+        self.get(name)?
+            .ok_or_else(|| ServiceError::MissingArg(name.into()))
     }
 
-    pub fn get_named_or<T: ServiceArg>(&self, name: &str, default: T) -> T {
+    /// As [`Self::get_named`], with `default` for an argument the caller left
+    /// out. One it gave that is no `T` is still an error.
+    pub fn get_named_or<T: ServiceArg>(&self, name: &str, default: T) -> Result<T, ServiceError> {
+        Ok(self.get(name)?.unwrap_or(default))
+    }
+
+    fn get<T: ServiceArg>(&self, name: &str) -> Result<Option<T>, ServiceError> {
         self.by_name
             .get(name)
-            .and_then(|f| T::from_pv_field(f).ok())
-            .unwrap_or(default)
+            .map(T::from_pv_field)
+            .transpose()
+            .map_err(|e| ServiceError::WrongArgType(name.into(), e))
     }
 }
 

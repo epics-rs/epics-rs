@@ -1278,12 +1278,11 @@ struct PostedMeta {
 pub struct ProcessVariable {
     pub name: RecordName,
     /// The stored value. A synchronous `parking_lot::RwLock` (matching the
-    /// sibling `posted_meta` / `metadata` / hook locks): every access is a
-    /// single-expression read-or-write with no `.await` held across the
-    /// guard, so the value-read path (`get`, `snapshot`) is pure lock work
-    /// with no reactor dependency — the sans-io READ path. The write side
-    /// (`set` / `set_snapshot`) still `.await`s the monitor fan-out, but
-    /// drops this guard first.
+    /// sibling `posted_meta` / `metadata` / hook locks): no `.await` is held
+    /// across a guard, so the value-read path (`get`, `snapshot`) is pure
+    /// lock work with no reactor dependency — the sans-io READ path. Its
+    /// hold also orders `posted_meta` and the monitor posts: a writer keeps
+    /// it over all three, a reader over the value and the alarm it pairs.
     pub value: parking_lot::RwLock<EpicsValue>,
     /// Monitor fan-out list, C's `mlis` for this PV — every monitor under
     /// field 0. The post path walks a loaded map and takes no lock; only
@@ -1756,10 +1755,11 @@ impl ProcessVariable {
     /// onto a bare PV is [`Self::post_alarm`] (used by the gateway
     /// adapter to surface upstream disconnect).
     pub fn snapshot(&self) -> Snapshot {
-        self.snapshot_of(self.value.read().clone())
+        let value = self.value.read();
+        self.snapshot_of(value.clone())
     }
 
-    /// [`Self::snapshot`] around `value`, read by the caller.
+    /// [`Self::snapshot`] around `value`, in the caller's hold of it.
     fn snapshot_of(&self, value: EpicsValue) -> Snapshot {
         // Serve the sticky metadata of the last full-snapshot write if
         // one landed (pvxs mailbox parity: a posted full Value stays the
@@ -1767,9 +1767,8 @@ impl ProcessVariable {
         // default of NO_ALARM + wall-clock-now.
         let mut snap = match self.posted_meta.read().clone() {
             Some(m) => {
-                let mut s = Snapshot::new(value, m.alarm.status, m.alarm.severity, m.timestamp);
-                s.alarm.ackt = m.alarm.ackt;
-                s.alarm.acks = m.alarm.acks;
+                let mut s = Snapshot::new(value, 0, 0, m.timestamp);
+                s.alarm = m.alarm;
                 s.user_tag = m.user_tag;
                 s
             }
@@ -1783,7 +1782,12 @@ impl ProcessVariable {
     /// (`getOptions`, `dbAccess.c:336-414`), value, alarm, time and utag
     /// from the log.
     fn delivered(&self, event: &MonitorEvent) -> Snapshot {
-        let mut snap = Snapshot::new(EpicsValue::Long(0), 0, 0, std::time::SystemTime::UNIX_EPOCH);
+        // A by-reference log holds no value: the stored one is read here.
+        let value = match event.value() {
+            LogValue::Ref => self.get(),
+            _ => EpicsValue::Long(0),
+        };
+        let mut snap = Snapshot::new(value, 0, 0, std::time::SystemTime::UNIX_EPOCH);
         if let Some(m) = self.posted_meta.read().as_ref() {
             snap.alarm.ackt = m.alarm.ackt;
             snap.alarm.acks = m.alarm.acks;
@@ -1874,15 +1878,27 @@ impl ProcessVariable {
     /// `put_pv_and_post_with_origin` self-write contract. Origin 0 is the
     /// untagged default (never filtered).
     pub fn set_with_origin(&self, new_value: EpicsValue, origin: u64) {
-        {
-            let mut val = self.value.write();
-            *val = new_value.clone();
-        }
+        let mut value = self.value.write();
+        *value = new_value.clone();
         // A plain value write carries no explicit alarm/time — revert to
         // the bare-PV default so a stale full-snapshot's metadata does
         // not linger on a value the client never stamped.
         *self.posted_meta.write() = None;
         self.notify_subscribers(new_value, origin);
+    }
+
+    /// A put by anyone but the PV's owner: `value` in the type and shape the
+    /// PV has ([`Snapshot::put_value`]), with no alarm and the time now. On
+    /// `Err` the PV keeps what it holds and posts nothing. [`Self::set`] is the
+    /// owner's write, which defines the type.
+    pub fn put(&self, value: EpicsValue) -> crate::error::DbResult {
+        self.update_snapshot(|held| {
+            held.put_value(value)?;
+            held.alarm = Default::default();
+            held.timestamp = crate::runtime::time::now_wall();
+            held.user_tag = 0;
+            Ok(())
+        })
     }
 
     /// Set value from a full snapshot (value + alarm + timestamp) and post
@@ -1899,10 +1915,41 @@ impl ProcessVariable {
     /// alone, as C ca-gateway's `vcPostEvent(mask)` does: the gateway posts
     /// `DBE_ALARM` only on a status or severity change.
     pub fn set_snapshot_as(&self, snapshot: Snapshot, post: crate::server::recgbl::EventMask) {
-        {
-            let mut val = self.value.write();
-            *val = snapshot.value.clone();
+        self.store(self.value.write(), snapshot, post);
+    }
+
+    /// [`Self::set_snapshot`] of what `change` makes of the stored snapshot,
+    /// with no other write between the read and the store; alarm monitors get
+    /// it only when the alarm changed. On `Err` the PV keeps what it holds and
+    /// posts nothing. `change` runs under the PV's value lock, so it must not
+    /// reach for this PV.
+    pub fn update_snapshot<E>(
+        &self,
+        change: impl FnOnce(&mut Snapshot) -> Result<(), E>,
+    ) -> Result<(), E> {
+        use crate::server::recgbl::EventMask;
+        let value = self.value.write();
+        let mut snapshot = self.snapshot_of(value.clone());
+        let alarm = snapshot.alarm.clone();
+        change(&mut snapshot)?;
+        let mut post = EventMask::VALUE | EventMask::LOG;
+        if snapshot.alarm != alarm {
+            post |= EventMask::ALARM;
         }
+        self.store(value, snapshot, post);
+        Ok(())
+    }
+
+    /// Store `snapshot` and post it in one `value` hold, as every write of
+    /// this PV does: a read never pairs one write's value with another's
+    /// alarm, and a monitor's last event is the last write.
+    fn store(
+        &self,
+        mut value: parking_lot::RwLockWriteGuard<'_, EpicsValue>,
+        snapshot: Snapshot,
+        post: crate::server::recgbl::EventMask,
+    ) {
+        *value = snapshot.value.clone();
         // Persist the posted alarm/time/userTag so a later GET reflects
         // the full posted value, not just the live monitor fan-out.
         *self.posted_meta.write() = Some(PostedMeta {
@@ -1996,8 +2043,9 @@ impl ProcessVariable {
     /// alternative discussed in the C++ ca-gateway audit.
     pub fn post_alarm(&self, severity: u16, status: u16) {
         use crate::server::recgbl::EventMask;
-        let value = self.value.read().clone();
-        let snapshot = Snapshot::new(value, status, severity, crate::runtime::time::now_wall());
+        let value = self.value.read();
+        let now = crate::runtime::time::now_wall();
+        let snapshot = Snapshot::new(value.clone(), status, severity, now);
         // ALARM|LOG so DBE_LOG (archiver) subscribers receive alarm events.
         self.deliver(
             EventMask::ALARM | EventMask::LOG,
@@ -2478,6 +2526,152 @@ mod mask_gate_tests {
             after.timestamp, posted_time,
             "value set must restamp the timestamp, not keep the posted one"
         );
+    }
+
+    /// Two threads doing `each(i)` at once, `rounds` times; `after` checks
+    /// what each round left.
+    fn race(rounds: u16, each: [&(dyn Fn(u16) + Sync); 2], mut after: impl FnMut(u16)) {
+        let start = std::sync::Barrier::new(2);
+        for i in 1..=rounds {
+            std::thread::scope(|s| {
+                for f in each {
+                    let start = &start;
+                    s.spawn(move || {
+                        start.wait();
+                        f(i);
+                    });
+                }
+            });
+            after(i);
+        }
+    }
+
+    /// Two updates of different parts both stand, whichever stores last.
+    #[test]
+    fn concurrent_updates_of_different_parts_both_stand() {
+        let pv = pv();
+        let update = |change: &dyn Fn(&mut Snapshot)| {
+            let done: Result<(), ()> = pv.update_snapshot(|s| {
+                change(s);
+                Ok(())
+            });
+            done.unwrap();
+        };
+        race(
+            500,
+            [
+                &|i| update(&|s| s.value = EpicsValue::Double(f64::from(i))),
+                &|i| update(&|s| s.alarm.severity = i),
+            ],
+            |i| {
+                let got = pv.snapshot();
+                assert_eq!(got.value, EpicsValue::Double(f64::from(i)));
+                assert_eq!(got.alarm.severity, i);
+            },
+        );
+    }
+
+    /// A refused update leaves the PV and its monitors as they were.
+    #[epics_macros_rs::epics_test]
+    async fn a_refused_update_stores_and_posts_nothing() {
+        let pv = pv();
+        let mut sub = PvSubscription::subscribe(pv.clone()).await.unwrap();
+        pv.update_snapshot(|s| {
+            s.value = EpicsValue::Double(9.0);
+            Err("no")
+        })
+        .unwrap_err();
+        assert_eq!(pv.get(), EpicsValue::Double(0.0));
+        assert!(sub.try_recv_snapshot().is_err());
+    }
+
+    /// A put is stored and posted in the PV's type, to an alarm monitor only
+    /// when it clears an alarm; one that does not convert changes nothing.
+    #[test]
+    fn a_put_keeps_the_type_and_posts_an_alarm_it_changed() {
+        let pv = pv();
+        let mut values = pv
+            .add_subscriber(1, DbFieldType::Double, DBE_VALUE)
+            .unwrap();
+        let mut alarms = pv
+            .add_subscriber(2, DbFieldType::Double, DBE_ALARM)
+            .unwrap();
+        while values.try_recv().is_ok() {}
+        while alarms.try_recv().is_ok() {}
+
+        pv.put(EpicsValue::String("2.5".into())).unwrap();
+        assert_eq!(pv.get(), EpicsValue::Double(2.5));
+        let event = values.try_recv().expect("the put posts its value");
+        assert_eq!(event.value().as_value(), Some(&EpicsValue::Double(2.5)));
+        assert!(alarms.try_recv().is_err(), "no alarm changed");
+
+        pv.put(EpicsValue::String("abc".into())).unwrap_err();
+        assert_eq!(pv.get(), EpicsValue::Double(2.5));
+        assert!(values.try_recv().is_err(), "a refused put posts nothing");
+
+        let mut held = pv.snapshot();
+        held.alarm.severity = 2;
+        held.user_tag = 7;
+        held.timestamp = crate::types::WallTime::from_unix(1, 0);
+        pv.set_snapshot(held);
+        while alarms.try_recv().is_ok() {}
+        pv.put(EpicsValue::Long(4)).unwrap();
+        let after = pv.snapshot();
+        assert_eq!(after.value, EpicsValue::Double(4.0));
+        assert_eq!((after.alarm.severity, after.user_tag), (0, 0));
+        assert!(after.timestamp.unix_secs() > 1, "stamped by the put");
+        assert!(alarms.try_recv().is_ok(), "the put cleared the alarm");
+    }
+
+    /// The last event a monitor gets is what the PV holds, and a read never
+    /// pairs one write's value with the other's alarm.
+    #[test]
+    fn concurrent_writes_reach_monitors_in_store_order() {
+        let pv = pv();
+        let mut sub = pv
+            .add_subscriber(1, DbFieldType::Double, DBE_VALUE | DBE_LOG)
+            .expect("subscriber added");
+        let write = |n: u16| {
+            let time = std::time::SystemTime::UNIX_EPOCH;
+            pv.set_snapshot(Snapshot::new(EpicsValue::Double(n.into()), 0, n, time));
+            let got = pv.snapshot();
+            assert_eq!(got.value, EpicsValue::Double(got.alarm.severity.into()));
+        };
+        race(500, [&|i| write(2 * i), &|i| write(2 * i + 1)], |_| {
+            let last = std::iter::from_fn(|| sub.try_recv().ok()).last().unwrap();
+            assert_eq!(last.value().as_value(), Some(&pv.get()));
+        });
+    }
+
+    /// A stored full snapshot keeps its alarm message.
+    #[test]
+    fn set_snapshot_keeps_the_alarm_message() {
+        let pv = pv();
+        let mut snap = pv.snapshot();
+        snap.alarm.amsg = "hello".into();
+        pv.set_snapshot(snap);
+        assert_eq!(pv.snapshot().alarm.amsg, "hello");
+    }
+
+    /// A subscription delivers a value its log does not hold, one per
+    /// by-reference shape.
+    #[epics_macros_rs::epics_test]
+    async fn a_subscription_delivers_a_string_and_an_array() {
+        for (old, new) in [
+            (
+                EpicsValue::String("a".into()),
+                EpicsValue::String("b".into()),
+            ),
+            (
+                EpicsValue::DoubleArray(vec![1.0].into()),
+                EpicsValue::DoubleArray(vec![2.0, 3.0].into()),
+            ),
+        ] {
+            let pv = Arc::new(ProcessVariable::new("test:ref", old));
+            let mut sub = PvSubscription::subscribe(pv.clone()).await.unwrap();
+            pv.set(new.clone());
+            assert_eq!(sub.recv_snapshot().await.unwrap().value, new);
+        }
     }
 
     /// a `DBE_ALARM`-only subscriber must not receive a plain

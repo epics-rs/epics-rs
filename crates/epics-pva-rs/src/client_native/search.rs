@@ -58,8 +58,8 @@ fn auto_addr_list_enabled() -> bool {
 pub fn build_search_targets(extra: &[SocketAddr]) -> Vec<SocketAddr> {
     let mut seen = HashSet::new();
     search_endpoints(extra)
-        .into_iter()
-        .map(|e| e.addr)
+        .iter()
+        .map(Endpoint::scoped_addr)
         .filter(|a| seen.insert(*a))
         .collect()
 }
@@ -87,10 +87,9 @@ fn search_endpoints(extra: &[SocketAddr]) -> Vec<Endpoint> {
     crate::config::env::dedup_endpoints(targets)
 }
 
-/// Bind a per-NIC UDP socket bundle suitable for SEARCH: every NIC
-/// shares one ephemeral port so embedded `response_port` works
-/// regardless of which NIC delivers the IOC's reply. `Exclusive`: pvxs binds
-/// its search socket with no reuse options (`client.cpp:578-590`).
+/// Bind the SEARCH socket: `local_addrs().first()` is the wildcard one the
+/// replies come to, on any interface. `Exclusive`: pvxs binds its search
+/// socket with no reuse options (`client.cpp:578-590`).
 fn bind_broadcast_socket() -> PvaResult<AsyncUdpV4> {
     AsyncUdpV4::bind_ephemeral_same_port(PortUse::Exclusive, true)
         .map_err(|e| PvaError::ResourceExhausted(format!("cannot bind the SEARCH socket: {e}")))
@@ -137,8 +136,8 @@ pub async fn search(pv_name: &str, total_timeout: Duration) -> PvaResult<SocketA
             let target = ep.addr;
             // A multicast group is one send with its endpoint's TTL and
             // `@iface` (pvxs `mcast_prep_sendto`); the limited broadcast fans
-            // out per NIC. Per-subnet broadcast and unicast targets ride
-            // AsyncUdpV4's automatic NIC selection.
+            // out per NIC. Per-subnet broadcast and unicast targets go where
+            // the OS routes them.
             let result = match target {
                 SocketAddr::V4(v4) if v4.ip().is_multicast() => socket
                     .send_multicast_v4(&pkt, v4, ep.mcast_ttl(), ep.mcast_iface_v4(&ifmap))
@@ -205,6 +204,19 @@ mod tests {
         assert_eq!(v[0].port(), 5076);
         assert_eq!(v[1].port(), 5076);
         assert_eq!(v[1].ip(), IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_v6_group_on_two_interfaces_is_two_targets() {
+        let lo = crate::config::IfaceMap::current().index_of("lo");
+        let on = |scope| {
+            let group = std::net::Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0x42, 1);
+            SocketAddr::V6(std::net::SocketAddrV6::new(group, 5076, 0, scope))
+        };
+        let targets = build_search_targets(&[on(lo), on(0), on(lo)]);
+        assert_eq!(targets[..2], [on(lo), on(0)]);
+        assert!(!targets[2..].contains(&on(lo)), "{targets:?}");
     }
 
     #[test]

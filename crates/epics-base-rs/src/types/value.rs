@@ -841,6 +841,28 @@ impl EpicsValue {
         })
     }
 
+    /// `self` as the one-element buffer of its OWN element type. The element
+    /// type is the caller's `dbPutConvertRoutine` row, run over the request
+    /// afterwards, array to array. `None` for a buffer already, and for
+    /// `EnumWithChoices`, which is not a stored value.
+    pub(crate) fn one_element_buffer(&self) -> Option<EpicsValue> {
+        Some(match self {
+            Self::Short(v) => Self::ShortArray(vec![*v].into()),
+            Self::Float(v) => Self::FloatArray(vec![*v].into()),
+            Self::Enum(v) => Self::EnumArray(vec![*v].into()),
+            Self::Double(v) => Self::DoubleArray(vec![*v].into()),
+            Self::Long(v) => Self::LongArray(vec![*v].into()),
+            Self::Int64(v) => Self::Int64Array(vec![*v].into()),
+            Self::UInt64(v) => Self::UInt64Array(vec![*v].into()),
+            Self::UShort(v) => Self::UShortArray(vec![*v].into()),
+            Self::ULong(v) => Self::ULongArray(vec![*v].into()),
+            Self::UChar(v) => Self::UCharArray(vec![*v].into()),
+            Self::Char(v) => Self::CharArray(vec![*v].into()),
+            Self::String(v) => Self::StringArray(vec![v.clone()].into()),
+            _ => return None,
+        })
+    }
+
     /// A copy of at most the first `max` elements of an array value; a scalar
     /// is cloned whole. Unlike `clone` + [`truncate`](Self::truncate) the cost
     /// is the elements kept, not the elements held.

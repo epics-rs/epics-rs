@@ -406,8 +406,10 @@ fn wait_for(script: &Script, ready: impl Fn(&Held) -> bool) {
 #[derive(Clone, Copy, Debug)]
 enum Case {
     UpdateThenClose,
+    UpdatesThenClose,
     FinishThenClose,
     UpdateThenInvalidate,
+    UpdatesThenInvalidate,
     FinishThenInvalidate,
     PutThenClose,
     GetThenClose,
@@ -425,10 +427,12 @@ enum Case {
 const HOLD: Duration = Duration::from_millis(50);
 
 impl Case {
-    const ALL: [Case; 13] = [
+    const ALL: [Case; 15] = [
         Case::UpdateThenClose,
+        Case::UpdatesThenClose,
         Case::FinishThenClose,
         Case::UpdateThenInvalidate,
+        Case::UpdatesThenInvalidate,
         Case::FinishThenInvalidate,
         Case::PutThenClose,
         Case::GetThenClose,
@@ -446,6 +450,9 @@ impl Case {
         match self {
             Case::UpdateThenClose | Case::UpdateThenInvalidate => {
                 &[&[Seen::Update, Seen::Destroyed]]
+            }
+            Case::UpdatesThenClose | Case::UpdatesThenInvalidate => {
+                &[&[Seen::Update, Seen::Update, Seen::Update, Seen::Destroyed]]
             }
             Case::FinishThenClose | Case::FinishThenInvalidate => {
                 &[&[Seen::Finish, Seen::Destroyed]]
@@ -542,6 +549,12 @@ impl Case {
                 let monitor = held.monitor.as_ref().expect("monitor");
                 monitor.try_send(value(2.0).into()).expect("post");
             }
+            Case::UpdatesThenClose | Case::UpdatesThenInvalidate => {
+                let monitor = held.monitor.as_ref().expect("monitor");
+                for update in [2.0, 3.0, 4.0] {
+                    monitor.try_send(value(update).into()).expect("post");
+                }
+            }
             Case::UpdateThenRevoke => {
                 let monitor = held.monitor.as_ref().expect("monitor");
                 monitor.try_send(value(2.0).into()).expect("post");
@@ -558,12 +571,15 @@ impl Case {
             }
         }
         match self {
-            Case::UpdateThenInvalidate | Case::FinishThenInvalidate => held
+            Case::UpdateThenInvalidate
+            | Case::UpdatesThenInvalidate
+            | Case::FinishThenInvalidate => held
                 .invalidator
                 .as_ref()
                 .expect("invalidator")
                 .publish(Arc::from(vec![RecordName::from(PV)])),
             Case::UpdateThenClose
+            | Case::UpdatesThenClose
             | Case::FinishThenClose
             | Case::PutThenClose
             | Case::GetThenClose => held.control.as_ref().expect("control").close(),

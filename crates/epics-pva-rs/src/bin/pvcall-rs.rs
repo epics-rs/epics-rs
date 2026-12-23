@@ -150,9 +150,9 @@ async fn main() {
     // through `wait_timeout_duration` so a non-positive value maps to an
     // immediate (zero) operation timeout rather than the generic
     // `timeout_duration` 5 s clamp (tools/call.cpp:44-65,150-155).
-    let client = PvaClient::builder()
-        .timeout(epics_pva_rs::cli::wait_timeout_duration(args.timeout))
-        .build();
+    let client = epics_pva_rs::cli::client_or_exit(
+        PvaClient::builder().timeout(epics_pva_rs::cli::wait_timeout_duration(args.timeout)),
+    );
 
     // pvxs `-v` prints the context's effective config once, before the
     // RPC is issued (tools/call.cpp:123-126).

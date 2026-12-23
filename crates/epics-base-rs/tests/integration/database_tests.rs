@@ -1572,8 +1572,7 @@ async fn test_ao_ivoa_dont_drive() {
 /// shipped the pre-IVOA value instead of IVOV.
 /// `ASL` is a per-FIELD `.dbd` attribute in C (`asl(ASL0)`), never a record
 /// field, so `field(ASL,"1")` is `ERROR: ai record 'ASLT:HIGH' doesn't have a
-/// field 'ASL'` on softIoc @`R7.0.10`. The load-API route refuses it too and
-/// leaves the record-level `common.asl` at its default.
+/// field 'ASL'` on softIoc @`R7.0.10`. The load-API route refuses it too.
 #[epics_macros_rs::epics_test]
 async fn test_db_load_records_asl_field() {
     use epics_base_rs::server::db_loader;
@@ -1594,10 +1593,6 @@ async fn test_db_load_records_asl_field() {
             .add_loaded_record(name, record, RecordLoad::from_common_fields(common_fields))
             .await;
         assert_eq!(loaded.is_err(), name == "ASLT:HIGH", "{name}: {loaded:?}");
-    }
-
-    for name in ["ASLT:HIGH", "ASLT:LOW"] {
-        assert_eq!(db.get_record(name).unwrap().read().common.asl, 0, "{name}");
     }
 }
 

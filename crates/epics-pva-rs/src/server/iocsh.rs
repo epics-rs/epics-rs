@@ -1,6 +1,7 @@
-//! iocsh commands for the pvAccess server — currently `pvxsr`.
+//! iocsh commands for the pvAccess server: `pvxsr`, `pvxsi`,
+//! `pvxs_log_config` and `pvxs_log_clear`.
 //!
-//! Mirrors pvxs `pvxsr(int detail)` (`ioc/iochooks.cpp:188-195`), which
+//! `pvxsr` mirrors pvxs `pvxsr(int detail)` (`ioc/iochooks.cpp:188-195`), which
 //! streams the running `server()` through `operator<<(Server)` at the
 //! raw detail level (`src/server.cpp:281-379`). The detail thresholds
 //! follow that operator exactly:
@@ -107,10 +108,28 @@ pub enum AddPvRefused {
 pub fn register_pvxs_commands(app: IocApplication) -> IocApplication {
     app.register_startup_command(pvxsr_command())
         .register_shell_command(pvxsr_command())
+        .register_startup_command(pvxsi_command())
+        .register_shell_command(pvxsi_command())
         .register_startup_command(pvxs_log_config_command())
         .register_shell_command(pvxs_log_config_command())
         .register_startup_command(pvxs_log_clear_command())
         .register_shell_command(pvxs_log_clear_command())
+}
+
+/// `pvxsi` (`ioc/iochooks.cpp:477`). A report pvxs throws out of prints only
+/// its `Error:` line, the capture being lost (`:55-58`, `:210-214`).
+pub fn pvxsi_command() -> CommandDef {
+    CommandDef::new(
+        "pvxsi",
+        vec![],
+        "Show detailed server information",
+        |_: &[ArgValue], ctx: &CommandContext| {
+            let report = crate::describe::target_information_string()
+                .map_err(|(_, what)| format!("Error: {what}"))?;
+            ctx.print_bytes(report.as_bytes());
+            Ok(CommandOutcome::Continue)
+        },
+    )
 }
 
 /// `pvxs_log_config "KEY=VAL,…"` (`ioc/iochooks.cpp:478-480`).

@@ -17,33 +17,32 @@
 //! This matches pvxs semantics: slow subscribers converge to the latest
 //! posted state after congestion clears.
 //!
-//! Watermarks (low/high) are advisory hints stored on the SharedPV and
-//! consulted by op_monitor when it decides whether to acknowledge a
-//! pipeline window. We don't yet wire them into the wire-level
-//! ackCount but the API is in place for callers to set them.
+//! Watermarks (low/high) are levels of a pipelined monitor's window; see
+//! [`WatermarkFn`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::sync::{
-    Arc,
+    Arc, Weak,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
+use epics_base_rs::runtime::background::facility;
 use epics_base_rs::types::RecordName;
 use parking_lot::Mutex;
 use tokio::sync::mpsc::error::TryRecvError;
 
 use super::source::{Marks, MonitorStream, MonitorUpdate, ReadMarks, SourceRead};
+use super::update_queue::{Posted, QueueBudget, UpdateQueue, held_bytes};
 use crate::proto::BitSet;
-use crate::pvdata::{FieldDesc, PvField, RpcReply};
-use crate::server_native::source::{ChannelInvalidator, OpError};
+use crate::pvdata::{FieldDesc, PvField, RpcReply, Value};
+use crate::server_native::source::{ChannelControl, OpError};
 
-/// User-provided put handler. Mirrors pvxs `SharedPV::onPut`
-/// (sharedpv.cpp:329). Handler receives the new value; returning Err
-/// causes the server to reply with a non-success Status. Returning
-/// Ok(()) lets the server post the value to subscribers — handlers
-/// that want to coerce / transform should do so via [`SharedPV::try_post`]
-/// inside the closure and return Ok.
-pub type OnPutFn = Arc<dyn Fn(&SharedPV, PvField) -> Result<(), String> + Send + Sync>;
+/// User-provided put handler, installed with [`SharedPV::on_put`]. Mirrors
+/// pvxs `SharedPV::onPut` (sharedpv.cpp:329). Returning Err causes the
+/// server to reply with a non-success Status. Nothing is stored or posted
+/// unless the handler does it.
+pub type OnPutFn = Arc<dyn Fn(&SharedPV, Value) -> Result<(), String> + Send + Sync>;
 
 /// Per-PV PUT policy. Replaces the previous `Option<OnPutFn>` so the
 /// three pvxs behaviours each have one unambiguous meaning instead of
@@ -56,8 +55,8 @@ pub type OnPutFn = Arc<dyn Fn(&SharedPV, PvField) -> Result<(), String> + Send +
 ///   atomic read-merge-write invariant for concurrent disjoint PUTs.
 /// - [`PutPolicy::Readonly`] — explicit refusal with the pvxs
 ///   `"Read-only PV"` message (`sharedpv.cpp:135-144`).
-/// - [`PutPolicy::Custom`] — a user `onPut`. The merged value is handed
-///   to the handler outside the lock (handlers may re-enter the PV).
+/// - [`PutPolicy::Custom`] — a user `onPut`. It gets the client's value
+///   with its marks, outside the lock (handlers may re-enter the PV).
 #[derive(Clone)]
 enum PutPolicy {
     Reject,
@@ -101,22 +100,22 @@ pub type OnRpcAsyncFn = Arc<
 /// `SharedPV::onLastDisconnect` (sharedpv.cpp:303-323).
 pub type LifecycleFn = Arc<dyn Fn(&SharedPV) + Send + Sync>;
 
-/// Watermark-crossing callback fired when ANY of this SharedPV's
-/// monitor outboxes fills past `high_watermark` (transition into
-/// over-high) or drains back to empty (transition out of over-high
-/// — "low mark").
+/// Callback for a pipelined monitor's window, the number of updates that may
+/// still be sent before the client acknowledges some, crossing a watermark.
+/// The high mark means the client has room: an acknowledgement lifted the
+/// window above `high`. The low mark means it is falling behind: an update
+/// left the window at or below `low`. They alternate, starting with the low
+/// one, and both levels are held below the monitor's `ackAny`. A monitor
+/// without `record._options.pipeline` has no window and fires neither.
 ///
-/// Mirrors pvxs `MonitorControlOp::onHighMark` / `onLowMark`
-/// (sharedpv.cpp:354-371). Producers use these to throttle their
-/// post-rate when the consumer falls behind, instead of relying on
-/// the lossy default (drop or squash). Typical use:
+/// Mirrors pvxs `MonitorControlOp::onHighMark` / `onLowMark` (`source.h`
+/// `setWatermarks`), for any monitor of the PV:
 ///
 /// ```ignore
-/// shared.set_on_high_mark(Arc::new(|pv| {
-///     // Slow viewer detected — back off polling
+/// shared.set_on_low_mark(Arc::new(|_pv| {
 ///     PRODUCER_RATE.store(LOW_RATE, Ordering::Relaxed);
 /// }));
-/// shared.set_on_low_mark(Arc::new(|pv| {
+/// shared.set_on_high_mark(Arc::new(|_pv| {
 ///     PRODUCER_RATE.store(NORMAL_RATE, Ordering::Relaxed);
 /// }));
 /// ```
@@ -143,10 +142,14 @@ pub type OnStartFn = Arc<dyn Fn(&SharedPV, bool) + Send + Sync>;
 // ── Per-subscriber bounded queue with squash-to-tail semantics ──────────────
 
 struct MonitorQueueInner<T> {
-    items: VecDeque<T>,
+    items: UpdateQueue<T>,
     limit: usize,
-    /// True once the producer side (SharedPV) signals no more data.
+    /// True once the producer side (SharedPV) signals no more data. Never set
+    /// after `sealed`.
     producer_done: bool,
+    /// The op this queue serves ended: the producer adds nothing more, its
+    /// own end included.
+    sealed: bool,
     /// The op's request mask, once the server adopted this queue.
     admission: Option<Admission<T>>,
     seat: Seat<T>,
@@ -165,18 +168,21 @@ enum Seat<T> {
 }
 
 impl<T: SquashTail> MonitorQueueInner<T> {
-    /// [`post_to_queue`] on this ring, past a seat the reader holds.
+    /// [`UpdateQueue::post`] on this ring, past a seat the reader holds.
     fn post(&mut self, value: T, maybe: bool) -> Posted {
         let limit = self.limit;
         match &mut self.seat {
-            Seat::Free => post_to_queue(&mut self.items, limit, value, maybe),
+            Seat::Free => self.items.post(limit, value, maybe),
             Seat::Held { .. }
                 if limit > 1
                     || value.is_terminal()
                     || value.is_rights_change()
                     || !self.items.is_empty() =>
             {
-                post_to_queue(&mut self.items, limit - 1, value, maybe)
+                match self.items.post(limit - 1, value, maybe) {
+                    Posted::Queued(behind) => Posted::Queued(behind + 1),
+                    posted => posted,
+                }
             }
             Seat::Held { .. } if maybe => Posted::Dropped,
             Seat::Held { fold: Some(tail) } => {
@@ -226,6 +232,20 @@ struct MonitorQueueShared<T> {
     /// The MONITOR op this queue serves, which reports its depth and
     /// squashes (pvxs `maxQueue`/`nSquash`).
     stat: std::sync::OnceLock<Arc<super::peers::MonitorStat>>,
+}
+
+/// A monitor's queue, a ring's own or the whole op's, as whoever ends the op
+/// holds it.
+pub(crate) trait SealQueue: Send + Sync {
+    /// The op ended: queue nothing from now on. What is queued, the
+    /// producer's end included, stays for the reader.
+    fn seal(&self);
+}
+
+impl<T: Send> SealQueue for MonitorQueueShared<T> {
+    fn seal(&self) {
+        self.inner.lock().sealed = true;
+    }
 }
 
 /// Sender half of a per-subscriber queue. Held by `SharedPV::subscribers`.
@@ -287,12 +307,23 @@ pub trait SquashTail {
     fn is_rights_change(&self) -> bool {
         false
     }
+
+    /// The bytes this element holds while it is queued, counted against the
+    /// one bound over all the monitors of a connection. An element that owns
+    /// heap data has to add it.
+    fn queued_bytes(&self) -> usize {
+        size_of_val(self)
+    }
 }
 
 impl SquashTail for PvField {
     /// A `SharedPV` stores whole values, so the newest one is the state.
     fn squash(&mut self, newer: Self) {
         *self = newer;
+    }
+
+    fn queued_bytes(&self) -> usize {
+        held_bytes(self)
     }
 }
 
@@ -307,9 +338,13 @@ impl<T> MonitorRing<T> {
         make_monitor_queue(limit)
     }
 
-    /// This ring, owning `producers` until it drops.
+    /// This ring, owning `producers` until it drops, besides what it owns
+    /// already.
     pub fn holding(mut self, producers: impl Send + Sync + 'static) -> Self {
-        self._producers = Some(Box::new(producers));
+        self._producers = Some(match self._producers.take() {
+            Some(held) => Box::new((held, producers)),
+            None => Box::new(producers),
+        });
         self
     }
 
@@ -322,6 +357,18 @@ impl<T> MonitorRing<T> {
     /// come.
     pub(crate) fn producer_done(&self) -> bool {
         self.shared.inner.lock().producer_done
+    }
+
+    /// The elements queued now.
+    pub(crate) fn queued(&self) -> usize {
+        self.shared.inner.lock().items.len()
+    }
+
+    pub(crate) fn sealer(&self) -> Arc<dyn SealQueue>
+    where
+        T: Send + 'static,
+    {
+        self.shared.clone()
     }
 }
 
@@ -337,13 +384,23 @@ impl<T: SquashTail> MonitorRing<T> {
         inner.admission = Some(admission);
     }
 
+    /// Count what this ring holds, now and from now on, against the
+    /// connection's `budget`.
+    pub(crate) fn charge_to(&self, budget: &Arc<QueueBudget>) {
+        let mut inner = self.shared.inner.lock();
+        let held = inner.items.take();
+        inner.items = UpdateQueue::new(Some(Arc::clone(budget)));
+        self.requeue(&mut inner, held);
+    }
+
     /// Make `seed` the op's first post, ahead of what was posted since the
     /// ring was handed out. pvxs posts the connect-time value into the op's
     /// queue like any update (`servermon.cpp:273`), so it takes one of the
     /// `queueSize` slots, and what follows it queues and squashes behind it.
     pub(crate) fn put_first(&self, seed: T) {
         let mut inner = self.shared.inner.lock();
-        let behind = std::mem::replace(&mut inner.items, VecDeque::from([seed]));
+        let behind = inner.items.take();
+        inner.post(seed, false);
         self.requeue(&mut inner, behind);
         drop(inner);
         self.shared.reader.wake();
@@ -355,7 +412,7 @@ impl<T: SquashTail> MonitorRing<T> {
     pub(crate) fn hold_first(&self) {
         let mut inner = self.shared.inner.lock();
         inner.seat = Seat::Held { fold: None };
-        let behind = std::mem::take(&mut inner.items);
+        let behind = inner.items.take();
         self.requeue(&mut inner, behind);
     }
 
@@ -369,7 +426,7 @@ impl<T: SquashTail> MonitorRing<T> {
     }
 
     /// Post `behind` again, after the seed, as if posted after it.
-    fn requeue(&self, inner: &mut MonitorQueueInner<T>, behind: VecDeque<T>) {
+    fn requeue(&self, inner: &mut MonitorQueueInner<T>, behind: impl Iterator<Item = T>) {
         for value in behind {
             let posted = inner.post(value, false);
             if let Some(stat) = self.shared.stat.get() {
@@ -383,15 +440,10 @@ fn make_monitor_queue<T>(limit: usize) -> (MonitorOutbox<T>, MonitorRing<T>) {
     let limit = limit.max(1);
     let shared = Arc::new(MonitorQueueShared {
         inner: Mutex::new(MonitorQueueInner {
-            // Grow lazily. `limit` is the client-supplied queueSize (unbounded
-            // u32) and must never be pre-allocated — a single MONITOR INIT with
-            // an enormous queueSize would otherwise force a multi-GB reservation
-            // and abort the process. `post` bounds live length to `limit` via
-            // tail-squash, so lazy growth preserves the same semantics; pvxs
-            // likewise never pre-sizes its monitor deque.
-            items: VecDeque::new(),
+            items: UpdateQueue::new(None),
             limit,
             producer_done: false,
+            sealed: false,
             admission: None,
             seat: Seat::Free,
         }),
@@ -412,78 +464,16 @@ fn make_monitor_queue<T>(limit: usize) -> (MonitorOutbox<T>, MonitorRing<T>) {
     )
 }
 
-/// What [`post_to_queue`] did with a value.
-pub(crate) enum Posted {
-    /// Appended; the queue now holds this many.
-    Queued(usize),
-    /// Folded into the tail.
-    Squashed,
-    /// Dropped: full, and the post was a `maybe`.
-    Dropped,
-}
-
-impl Posted {
-    /// Count this post in the op's report (pvxs `maxQueue`/`nSquash`).
-    pub(crate) fn count_into(&self, stat: &super::peers::MonitorStat) {
-        match *self {
-            Self::Queued(len) => stat.queued(len),
-            Self::Squashed => stat.squashed(),
-            Self::Dropped => {}
-        }
-    }
-}
-
-/// pvxs `doPost`'s queue step (`servermon.cpp:273-287`), applied by every
-/// monitor queue: a source's ring, and the server's own queue for a stream
-/// that has none. A terminal is always appended; anything else is appended
-/// below `limit` and, at it, folded into the tail ([`SquashTail`],
-/// `queue.back().assign(val)`) or, for a `maybe` post, dropped.
-///
-/// A rights change is appended unless one is still queued: the server
-/// re-checks under the policy in force when it takes the first, so a second
-/// adds nothing. Nothing folds into a rights change, which would move a value
-/// across it; a value at `limit` behind one is appended, so a rights change
-/// holds at most itself and one value past `limit`.
-pub(crate) fn post_to_queue<T: SquashTail>(
-    items: &mut VecDeque<T>,
-    limit: usize,
-    value: T,
-    maybe: bool,
-) -> Posted {
-    if value.is_rights_change() {
-        if items.iter().any(T::is_rights_change) {
-            return Posted::Dropped;
-        }
-        items.push_back(value);
-        return Posted::Queued(items.len());
-    }
-    if items.len() < limit.max(1)
-        || value.is_terminal()
-        || items.back().is_some_and(T::is_rights_change)
-    {
-        items.push_back(value);
-        return Posted::Queued(items.len());
-    }
-    if maybe {
-        return Posted::Dropped;
-    }
-    items
-        .back_mut()
-        .expect("a queue at its limit of at least one has a tail")
-        .squash(value);
-    Posted::Squashed
-}
-
 impl<T: SquashTail> MonitorOutbox<T> {
     /// Post a value. `maybe=false`: full queue → squash tail (pvxs servermon.cpp:283-286,
     /// the element's [`SquashTail`] rule). `maybe=true`: full queue → drop silently.
     /// Returns `false` when the receiver has been dropped (caller should remove this outbox).
     pub fn post(&self, value: T, maybe: bool) -> bool {
-        if self.shared.receiver_dropped.load(Ordering::Relaxed) {
+        let mut inner = self.shared.inner.lock();
+        if self.is_closed() {
             return false;
         }
-        let mut inner = self.shared.inner.lock();
-        if inner.producer_done {
+        if inner.producer_done || inner.sealed {
             // Producer already closed; keep outbox alive so Drop delivers the signal.
             return true;
         }
@@ -498,7 +488,7 @@ impl<T: SquashTail> MonitorOutbox<T> {
         }
         drop(inner);
         self.shared.reader.wake();
-        !self.shared.receiver_dropped.load(Ordering::Relaxed)
+        !self.is_closed()
     }
 }
 
@@ -534,15 +524,23 @@ impl<T> Drop for MonitorOutbox<T> {
         // held in `SharedPV::subscribers` is still alive, so the
         // subscriber's inbox is not closed by an internal clone.
         if self.shared.producer_count.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.shared.inner.lock().producer_done = true;
+            let mut inner = self.shared.inner.lock();
+            inner.producer_done = !inner.sealed;
+            drop(inner);
             self.shared.reader.wake();
         }
     }
 }
 
 impl<T> Drop for MonitorRing<T> {
+    /// Closed under the ring's lock, so no post queues, or charges the
+    /// connection, behind what is dropped here.
     fn drop(&mut self) {
+        let mut inner = self.shared.inner.lock();
         self.shared.receiver_dropped.store(true, Ordering::Relaxed);
+        let queued = inner.items.take();
+        drop(inner);
+        drop(queued);
     }
 }
 
@@ -655,7 +653,8 @@ impl PostedMarks {
             return None;
         }
         if let Some((bits, set)) = &self.0
-            && bits == marks
+            // `==` tells apart equal sets whose storage differs in length.
+            && (bits == marks || bits.iter().eq(marks.iter()))
         {
             return Some(Marks::Shared(Arc::clone(set)));
         }
@@ -670,6 +669,27 @@ fn every_field() -> BitSet {
     let mut marks = BitSet::new();
     marks.set(0);
     marks
+}
+
+/// `marks` with every field under a marked node marked, so that a field can
+/// be asked for by its own path.
+fn mark_subtrees(desc: &FieldDesc, marks: &BitSet) -> BitSet {
+    fn walk(desc: &FieldDesc, bit: usize, marks: &BitSet, out: &mut BitSet) {
+        if marks.get(bit) {
+            for b in bit..bit + desc.total_bits() {
+                out.set(b);
+            }
+        } else if let FieldDesc::Structure { fields, .. } = desc {
+            let mut child_bit = bit + 1;
+            for (_, child) in fields {
+                walk(child, child_bit, marks, out);
+                child_bit += child.total_bits();
+            }
+        }
+    }
+    let mut out = BitSet::new();
+    walk(desc, 0, marks, &mut out);
+    out
 }
 
 /// `marks` as the server frames them: `None` for every field.
@@ -687,8 +707,7 @@ enum Subscriber {
 }
 
 impl Subscriber {
-    /// `false` once the reader is gone.
-    fn post(&self, value: &PvField, marked: Option<&Marks>) -> bool {
+    fn post(&self, value: &PvField, marked: Option<&Marks>) {
         match self {
             Self::Value(tx) => tx.post(value.clone(), false),
             Self::Marked(tx) => tx.post(
@@ -701,22 +720,110 @@ impl Subscriber {
                 },
                 false,
             ),
-        }
+        };
+    }
+}
+
+/// The monitors of a PV, in the order they subscribed. Each is here for as
+/// long as its reader holds the ring: the ring's [`Subscription`] takes it out.
+#[derive(Default)]
+struct Subscribers {
+    next_id: u64,
+    live: Vec<(u64, Subscriber)>,
+}
+
+impl Subscribers {
+    fn add(&mut self, subscriber: Subscriber) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.live.push((id, subscriber));
+        id
     }
 
-    fn is_closed(&self) -> bool {
-        match self {
-            Self::Value(tx) => tx.is_closed(),
-            Self::Marked(tx) => tx.is_closed(),
+    fn remove(&mut self, id: u64) -> Option<Subscriber> {
+        let at = self.live.binary_search_by_key(&id, |(id, _)| *id).ok()?;
+        Some(self.live.remove(at).1)
+    }
+
+    fn clear(&mut self) {
+        self.live.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.live.len()
+    }
+
+    /// Queue a post of `value`, which assigned `marked` (`None`: all of it),
+    /// on every subscriber. A full queue squashes its tail (pvxs
+    /// `servermon.cpp:283-286`).
+    fn deliver(&self, value: &PvField, marked: Option<Marks>) {
+        for (_, subscriber) in &self.live {
+            subscriber.post(value, marked.as_ref());
         }
     }
 }
 
-/// Queue a post of `value`, which assigned `marked` (`None`: all of it), on
-/// every subscriber, dropping those whose reader is gone. A full queue
-/// squashes its tail (pvxs `servermon.cpp:283-286`).
-fn deliver(subscribers: &mut Vec<Subscriber>, value: &PvField, marked: Option<Marks>) {
-    subscribers.retain(|s| s.post(value, marked.as_ref()));
+/// A ring's place in [`Subscribers`], given up when the ring drops (pvxs
+/// `sharedpv.cpp:84-88`).
+struct Subscription {
+    pv: Weak<Mutex<Inner>>,
+    id: u64,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        if let Some(pv) = self.pv.upgrade() {
+            let _gone = pv.lock().subscribers.remove(self.id);
+        }
+    }
+}
+
+/// The channels attached to a PV, as pvxs `impl->channels`.
+#[derive(Default)]
+struct AttachedChannels {
+    open: HashSet<ChannelControl>,
+    /// Closed by [`SharedPV::close`], teardown not reported yet.
+    closing: HashSet<ChannelControl>,
+}
+
+impl AttachedChannels {
+    /// Whether `channel` is the first. One that attaches after
+    /// [`Self::close`] is, whether or not the closed ones are gone yet:
+    /// pvxs `close()` moves its set out (`sharedpv.cpp:408`).
+    fn attach(&mut self, channel: &ChannelControl) -> bool {
+        let first = self.open.is_empty();
+        self.open.insert(channel.clone()) && first
+    }
+
+    /// Whether `channel` was the last.
+    fn detach(&mut self, channel: &ChannelControl) -> bool {
+        (self.open.remove(channel) || self.closing.remove(channel))
+            && self.open.is_empty()
+            && self.closing.is_empty()
+    }
+
+    /// Closes every channel, so that none open on this opening of the PV is
+    /// left when the lock that guards this set lets the next one in.
+    fn close(&mut self) {
+        for channel in self.open.drain() {
+            channel.close();
+            self.closing.insert(channel);
+        }
+    }
+}
+
+/// A change of [`AttachedChannels`] that has a callback.
+enum LifecycleEdge {
+    FirstConnect,
+    LastDisconnect,
+}
+
+/// The edges whose callbacks are still to run, in the order the channel set
+/// changed. One thread runs them at a time, as pvxs's one server worker does.
+#[derive(Default)]
+struct LifecycleEdges {
+    queued: VecDeque<LifecycleEdge>,
+    running: bool,
 }
 
 /// Per-PV state stored inside [`SharedPV`].
@@ -724,14 +831,9 @@ struct Inner {
     /// Published type + value, or `Closed`. Single source of truth for
     /// open-state (pvxs `impl->current`).
     state: PvState,
-    /// Open subscribers. Each slot holds a MonitorOutbox for squash-to-tail delivery.
-    subscribers: Vec<Subscriber>,
-    /// Optional flow-control watermark: monitor stream sends MORE
-    /// only when its outbox depth crosses below `low_watermark`.
-    /// Currently advisory; preserved here for op_monitor to consult.
+    subscribers: Subscribers,
+    /// See [`WatermarkFn`].
     pub low_watermark: usize,
-    /// Pause sending updates when the monitor outbox depth is at or
-    /// above `high_watermark`. Currently advisory.
     pub high_watermark: usize,
     /// PUT policy: reject / mailbox / read-only / custom handler. The
     /// single source of truth for both write dispatch and `is_writable`
@@ -745,54 +847,40 @@ struct Inner {
     /// (`#[pva_service]`) so dispatch can run on the calling task's
     /// own runtime without `block_in_place`/`block_on`.
     on_rpc_async: Option<OnRpcAsyncFn>,
-    /// Count of currently-attached client channels (pvxs
-    /// `impl->channels.size()`). Driven by [`SharedPV::attach_channel`] /
-    /// [`SharedPV::detach_channel`] from the server's CREATE_CHANNEL /
-    /// channel-teardown owner — NOT by monitor subscriptions. The
-    /// first/last-channel hooks key off its 0↔1 transitions.
-    channel_count: usize,
-    /// First-channel-attached hook (pvxs `onFirstConnect`). Fires on the
-    /// channel-count 0→1 transition, independent of monitor subscribers.
+    /// Driven by the server's CREATE_CHANNEL / channel-teardown owner, NOT
+    /// by monitor subscriptions.
+    channels: AttachedChannels,
+    lifecycle: LifecycleEdges,
+    /// First-channel-attached hook (pvxs `onFirstConnect`). Fires when
+    /// the first channel attaches, independent of monitor subscribers.
     on_first_connect: Option<LifecycleFn>,
-    /// Last-channel-detached hook (pvxs `onLastDisconnect`). Fires on the
-    /// channel-count 1→0 transition, independent of monitor subscribers.
+    /// Last-channel-detached hook (pvxs `onLastDisconnect`). Fires when
+    /// the last channel detaches, independent of monitor subscribers.
     on_last_disconnect: Option<LifecycleFn>,
-    /// Outbox crossed `high_watermark` going up. Producer throttle
-    /// hint. See [`WatermarkFn`].
     on_high_mark: Option<WatermarkFn>,
-    /// Outbox drained back to zero (or below `low_watermark`).
-    /// Producer un-throttle hint.
     on_low_mark: Option<WatermarkFn>,
     /// monitor start/stop hook (pvxs `onStart`). See
     /// [`OnStartFn`].
     on_start: Option<OnStartFn>,
-    /// Server channel-invalidators bound by the [`SharedSource`] this PV
-    /// is registered with, paired with the name it is registered under.
-    /// [`SharedPV::close`] publishes each name through its invalidator so the
-    /// per-connection read loop force-disconnects every attached server
-    /// channel for this PV — the second half of pvxs `SharedPV::close()`
-    /// (`sharedpv.cpp:411-414` closes every attached channel, not just the
-    /// value/type). Empty for a standalone (never-registered) PV.
-    invalidators: Vec<(ChannelInvalidator, RecordName)>,
 }
 
 impl Default for Inner {
     fn default() -> Self {
         Self {
             state: PvState::Closed,
-            subscribers: Vec::new(),
+            subscribers: Subscribers::default(),
             low_watermark: 4,
             high_watermark: 64,
             put_policy: PutPolicy::Reject,
             on_rpc: None,
             on_rpc_async: None,
-            channel_count: 0,
+            channels: AttachedChannels::default(),
+            lifecycle: LifecycleEdges::default(),
             on_first_connect: None,
             on_last_disconnect: None,
             on_high_mark: None,
             on_low_mark: None,
             on_start: None,
-            invalidators: Vec::new(),
         }
     }
 }
@@ -881,7 +969,7 @@ impl SharedPV {
     /// `initial`'s (`sharedpv.cpp:378`): only the marked fields reach a GET
     /// or a monitor's first update until a post assigns more. A value from
     /// `Value::create_from` marks nothing, as pvxs `TypeDef::create()`.
-    pub fn open_value(&self, initial: crate::pvdata::Value) -> crate::error::PvaResult<()> {
+    pub fn open_value(&self, initial: Value) -> crate::error::PvaResult<()> {
         let (desc, value, marks) = initial.into_parts();
         self.open_marked(desc, value, marks)
     }
@@ -951,16 +1039,6 @@ impl SharedPV {
         matches!(self.inner.lock().state, PvState::Open { .. })
     }
 
-    /// Bind a [`SharedSource`]'s server channel-invalidator and the name
-    /// this PV is registered under, so a later [`Self::close`] can
-    /// force-disconnect every attached server channel. Called by
-    /// [`SharedSource`] at registration time (and when the server installs
-    /// the invalidator). Multiple bindings accumulate: one PV registered
-    /// under several names / sources closes them all.
-    pub(crate) fn bind_invalidator(&self, invalidator: ChannelInvalidator, name: RecordName) {
-        self.inner.lock().invalidators.push((invalidator, name));
-    }
-
     /// Close the PV: clear its descriptor and value, drop all subscribers,
     /// AND force-disconnect every attached server channel. After close,
     /// `current()` / `introspection()` (and thus GET / GET_FIELD) return
@@ -968,29 +1046,17 @@ impl SharedPV {
     /// clears `impl->current`, which is what makes `fetch()` throw
     /// `"open() first"` afterwards (`:443-469`).
     ///
-    /// pvxs `sharedpv.cpp:407-414` ALSO moves out the attached-channel set
-    /// and calls `chan->close()` on each, sending a server-initiated
-    /// `DESTROY_CHANNEL`. We mirror that by publishing the registered name(s)
-    /// through the bound [`ChannelInvalidator`]: every per-connection read
-    /// loop tears down the channels it serves under that name through the
-    /// single teardown owner (`finalize_channel_destroy` →
-    /// `notify_channel_close` once + report close + `DESTROY_CHANNEL`). This
-    /// closes the close/reopen-with-new-descriptor hazard where a live
-    /// pre-close channel kept negotiating ops against the stale descriptor it
-    /// captured at CREATE_CHANNEL while the source served the reopened value.
+    /// The channels are the ones [`Self::attach_channel`] was given
+    /// (pvxs `sharedpv.cpp:407-414`), so none is served from two openings,
+    /// which may be of two types. A client that asks again reattaches:
+    /// withdraw the name with [`SharedSource::remove`] to keep it out.
     pub fn close(&self) {
-        // Snapshot the bindings under the lock, then publish after releasing
-        // it — `publish` only enqueues to per-connection mpsc queues, but
-        // keeping it off the PV lock avoids re-entrancy hazards.
-        let invalidations: Vec<(ChannelInvalidator, RecordName)> = {
-            let mut g = self.inner.lock();
-            g.state = PvState::Closed;
-            g.subscribers.clear();
-            g.invalidators.clone()
-        };
-        for (invalidator, name) in invalidations {
-            invalidator.publish(std::sync::Arc::from(vec![name]));
-        }
+        let mut g = self.inner.lock();
+        g.state = PvState::Closed;
+        // The channels first: a subscription dropped before its channel closes
+        // has ended, and the client takes its FINISH for good.
+        g.channels.close();
+        g.subscribers.clear();
     }
 
     /// Type descriptor (None while closed).
@@ -1061,7 +1127,7 @@ impl SharedPV {
                 "SharedPV::try_post: value does not fit opened descriptor ({e})"
             )));
         }
-        deliver(&mut inner.subscribers, &value, None);
+        inner.subscribers.deliver(&value, None);
         *cur = value;
         *marks = every_field();
         Ok(inner.subscribers.len())
@@ -1085,6 +1151,22 @@ impl SharedPV {
         marks: &crate::proto::BitSet,
         delta: &PvField,
     ) -> crate::error::PvaResult<usize> {
+        self.post_marked(None, marks, delta)
+    }
+
+    /// [`Self::post_delta`] of a value that carries its own type and marks,
+    /// such as the one an [`Self::on_put`] handler gets. `Err` when that
+    /// type is not the opened one (pvxs `sharedpv.cpp:428-429`).
+    pub fn post_value(&self, value: &Value) -> crate::error::PvaResult<usize> {
+        self.post_marked(Some(value.desc()), value.marks(), value.field())
+    }
+
+    fn post_marked(
+        &self,
+        of_type: Option<&FieldDesc>,
+        marks: &BitSet,
+        delta: &PvField,
+    ) -> crate::error::PvaResult<usize> {
         let mut g = self.inner.lock();
         let inner = &mut *g;
         let PvState::Open {
@@ -1098,6 +1180,11 @@ impl SharedPV {
                 "SharedPV not open".to_string(),
             ));
         };
+        if of_type.is_some_and(|t| t != desc) {
+            return Err(crate::error::PvaError::InvalidValue(
+                "SharedPV::post_value: not the opened type".to_string(),
+            ));
+        }
         crate::pvdata::apply_marked_delta(desc, marks, 0, delta, cur).map_err(|e| {
             crate::error::PvaError::InvalidValue(format!(
                 "SharedPV::post_delta: delta does not fit opened descriptor ({e})"
@@ -1105,7 +1192,7 @@ impl SharedPV {
         })?;
         assigned.union_with(marks);
         let marked = posted.marks(desc, marks);
-        deliver(&mut inner.subscribers, cur, marked);
+        inner.subscribers.deliver(cur, marked);
         Ok(inner.subscribers.len())
     }
 
@@ -1140,8 +1227,8 @@ impl SharedPV {
         let initial = value.clone();
         let (outbox, inbox) = make_monitor_queue(limit);
         outbox.post(initial, false);
-        g.subscribers.push(Subscriber::Value(outbox));
-        Some(inbox)
+        let id = g.subscribers.add(Subscriber::Value(outbox));
+        Some(inbox.holding(self.subscription(id)))
     }
 
     /// Add an **updates-only** subscriber and atomically capture the
@@ -1161,8 +1248,15 @@ impl SharedPV {
         let mut g = self.inner.lock();
         let initial = Self::read_open(&g.state)?;
         let (outbox, inbox) = make_monitor_queue(limit);
-        g.subscribers.push(Subscriber::Marked(outbox));
-        Some((initial, inbox))
+        let id = g.subscribers.add(Subscriber::Marked(outbox));
+        Some((initial, inbox.holding(self.subscription(id))))
+    }
+
+    fn subscription(&self, id: u64) -> Subscription {
+        Subscription {
+            pv: Arc::downgrade(&self.inner),
+            id,
+        }
     }
 
     /// The current value with the fields assigned into it (None while
@@ -1206,7 +1300,11 @@ impl SharedPV {
                 .try_post_checked(value)
                 .map(|_| ())
                 .map_err(|e| e.to_string()),
-            PutPolicy::Custom(f) => f(self, value),
+            PutPolicy::Custom(f) => {
+                let desc = self.introspection().ok_or("SharedPV not open")?;
+                let marks = mark_subtrees(&desc, &every_field());
+                f(self, Value::from_parts(desc, value, marks))
+            }
         }
     }
 
@@ -1230,9 +1328,8 @@ impl SharedPV {
     /// BitSet; `delta` is the decoded sparse value (unmarked leaves
     /// hold type defaults).
     ///
-    /// For PVs with an [`Self::on_put`] handler, the merge against
-    /// `current()` is still atomic, but the handler then owns any
-    /// further side-effects exactly as it does for [`Self::put`].
+    /// A PV with an [`Self::on_put`] handler merges nothing: the handler
+    /// gets `delta` and its marks, and [`Self::post_value`] is its merge.
     ///
     /// A PV with NO handler REJECTS the PUT (pvxs `sharedpv.cpp:209-227`
     /// — a plain `SharedPV` is not implicitly writable); the merged
@@ -1269,7 +1366,7 @@ impl SharedPV {
         // Only a CUSTOM handler is deferred OUTSIDE the lock (it may
         // re-enter the PV — post/close — so holding `inner` across it
         // would deadlock), exactly as `put` defers it.
-        let deferred = {
+        let handler = {
             let mut g = self.inner.lock();
             let inner = &mut *g;
             let policy = inner.put_policy.clone();
@@ -1311,26 +1408,21 @@ impl SharedPV {
                     // squash-to-tail for a normal post; retain drops
                     // receivers that have closed.
                     let marked = marked_paths(desc, &posted).map(|m| Marks::Shared(m.into()));
-                    deliver(&mut inner.subscribers, &merged, marked);
+                    inner.subscribers.deliver(&merged, marked);
                     *prior = merged;
                     marks.union_with(&posted);
                     return Ok(());
                 }
                 PutPolicy::Custom(handler) => {
-                    let PvState::Open { value: prior, .. } = &mut inner.state else {
+                    if matches!(inner.state, PvState::Closed) {
                         return Err("SharedPV not open".into());
-                    };
-                    let merged = crate::pvdata::encode::fill_unmarked_from_prior(
-                        desc, changed, 0, delta, prior,
-                    );
-                    (handler, merged)
+                    }
+                    handler
                 }
             }
         };
-        // A CUSTOM handler runs OUTSIDE the lock (it may re-enter the PV);
-        // it owns any re-post / close side-effects, exactly as for `put`.
-        let (handler, value) = deferred;
-        handler(self, value)
+        let marks = mark_subtrees(desc, changed);
+        handler(self, Value::from_parts(desc.clone(), delta, marks))
     }
 
     /// pvxs `SharedPV::buildMailbox` `onPut` timestamp-fill
@@ -1462,9 +1554,26 @@ impl SharedPV {
     /// (`is_writable() == true`); for an explicitly read-only PV use
     /// [`Self::build_readonly`] instead, which installs a refusing
     /// handler while keeping `is_writable() == false`.
+    ///
+    /// The handler gets what the client sent: `is_marked(path)` tells
+    /// whether the client wrote a field, and a field it did not write holds
+    /// its type's default, not the PV's current value. Store and post it
+    /// with [`Self::post_value`], which assigns the marked fields only, so
+    /// that puts of different fields handled at the same time all land.
+    ///
+    /// ```
+    /// # use epics_pva_rs::server_native::SharedPV;
+    /// let pv = SharedPV::new();
+    /// pv.on_put(|pv, value| {
+    ///     if value.is_marked("value") && value.get_as::<f64>("value").unwrap_or(0.0) < 0.0 {
+    ///         return Err("must not be negative".into());
+    ///     }
+    ///     pv.post_value(&value).map(drop).map_err(|e| e.to_string())
+    /// });
+    /// ```
     pub fn on_put<F>(&self, handler: F)
     where
-        F: Fn(&SharedPV, PvField) -> Result<(), String> + Send + Sync + 'static,
+        F: Fn(&SharedPV, Value) -> Result<(), String> + Send + Sync + 'static,
     {
         self.inner.lock().put_policy = PutPolicy::Custom(Arc::new(handler));
     }
@@ -1503,10 +1612,10 @@ impl SharedPV {
         self.inner.lock().on_rpc_async = Some(arc);
     }
 
-    /// Hook fired when the *first client channel* attaches (channel
-    /// count 0 → 1). Mirrors pvxs `SharedPV::onFirstConnect`
-    /// (`sharedpv.cpp:299-313`): applications hook here to open the PV /
-    /// start a producer on demand. Driven by [`Self::attach_channel`],
+    /// Hook fired when the *first client channel* attaches, and again for
+    /// the first one to attach after a [`Self::close`]. Mirrors pvxs
+    /// `SharedPV::onFirstConnect` (`sharedpv.cpp:299-313`): applications
+    /// hook here to open the PV / start a producer on demand. Driven by [`Self::attach_channel`],
     /// NOT by monitor subscriptions — a GET/PUT/RPC/GET_FIELD-only client
     /// triggers it just like a monitoring one.
     pub fn on_first_connect<F>(&self, handler: F)
@@ -1516,9 +1625,8 @@ impl SharedPV {
         self.inner.lock().on_first_connect = Some(Arc::new(handler));
     }
 
-    /// Hook fired when the *last client channel* detaches (channel count
-    /// N → 0). Mirrors pvxs `SharedPV::onLastDisconnect`
-    /// (`sharedpv.cpp:278-296`) — pair with `on_first_connect` to gate
+    /// Hook fired when the *last client channel* detaches. Mirrors pvxs
+    /// `SharedPV::onLastDisconnect` (`sharedpv.cpp:278-296`) — pair with `on_first_connect` to gate
     /// cost-of-production on actual channel interest. Driven by
     /// [`Self::detach_channel`], NOT by monitor subscriptions.
     pub fn on_last_disconnect<F>(&self, handler: F)
@@ -1528,51 +1636,70 @@ impl SharedPV {
         self.inner.lock().on_last_disconnect = Some(Arc::new(handler));
     }
 
-    /// Record that a client channel attached, firing `on_first_connect`
-    /// on the channel-count 0 → 1 transition. Called by the server's
-    /// CREATE_CHANNEL owner via `SharedSource::notify_channel_open`,
-    /// mirroring pvxs `SharedPV::attach` inserting into `impl->channels`
-    /// and running `onFirstConnect` on empty→non-empty
-    /// (`sharedpv.cpp:299-313`). The callback runs after the lock is
-    /// released so it may re-enter `open`/`post`/`current`.
-    pub fn attach_channel(&self) {
-        let cb = {
+    /// Record that `channel` attached, firing `on_first_connect` for the
+    /// first one (pvxs `SharedPV::attach`, `sharedpv.cpp:299-313`), and keep
+    /// it so [`Self::close`] can disconnect it. [`SharedSource`] calls this;
+    /// a source that wraps a `SharedPV` itself calls it from
+    /// [`ChannelSource::notify_channel_open`](super::source::ChannelSource::notify_channel_open).
+    ///
+    /// The callback may re-enter `open`/`post`/`current`/`close`. When an
+    /// `on_last_disconnect` is still running on another thread, that thread
+    /// runs this one after it, and this returns before it has run.
+    pub fn attach_channel(&self, channel: &ChannelControl) {
+        {
             let mut g = self.inner.lock();
-            g.channel_count += 1;
-            if g.channel_count == 1 {
-                g.on_first_connect.clone()
-            } else {
-                None
+            if !g.channels.attach(channel) {
+                return;
             }
-        };
-        if let Some(f) = cb {
-            f(self);
+            g.lifecycle.queued.push_back(LifecycleEdge::FirstConnect);
         }
+        self.run_lifecycle_callbacks();
     }
 
-    /// Record that a client channel detached, firing `on_last_disconnect`
-    /// on the channel-count 1 → 0 transition. Called by the server's
-    /// channel-teardown owner via `SharedSource::notify_channel_close`,
-    /// mirroring pvxs erasing from `impl->channels` and running
-    /// `onLastDisconnect` on the non-empty→empty edge
-    /// (`sharedpv.cpp:278-296`). Saturating so a stray close never
-    /// underflows the count.
-    pub fn detach_channel(&self) {
-        let cb = {
+    /// Record that `channel` is gone, firing `on_last_disconnect` for the
+    /// last one (`sharedpv.cpp:278-296`). The counterpart of
+    /// [`Self::attach_channel`], from
+    /// [`ChannelSource::notify_channel_close`](super::source::ChannelSource::notify_channel_close);
+    /// a channel that is not attached changes nothing.
+    pub fn detach_channel(&self, channel: &ChannelControl) {
+        {
             let mut g = self.inner.lock();
-            if g.channel_count == 0 {
-                None
-            } else {
-                g.channel_count -= 1;
-                if g.channel_count == 0 {
-                    g.on_last_disconnect.clone()
-                } else {
-                    None
-                }
+            if !g.channels.detach(channel) {
+                return;
             }
-        };
-        if let Some(f) = cb {
-            f(self);
+            g.lifecycle.queued.push_back(LifecycleEdge::LastDisconnect);
+        }
+        self.run_lifecycle_callbacks();
+    }
+
+    /// Run the queued edges' callbacks, unless another thread is: it takes
+    /// what is queued meanwhile. A callback's panic goes on once the queue is
+    /// empty, so it costs no other edge its callback.
+    fn run_lifecycle_callbacks(&self) {
+        if std::mem::replace(&mut self.inner.lock().lifecycle.running, true) {
+            return;
+        }
+        let mut panicked = None;
+        loop {
+            let callback = {
+                let mut g = self.inner.lock();
+                match g.lifecycle.queued.pop_front() {
+                    Some(LifecycleEdge::FirstConnect) => g.on_first_connect.clone(),
+                    Some(LifecycleEdge::LastDisconnect) => g.on_last_disconnect.clone(),
+                    None => {
+                        g.lifecycle.running = false;
+                        break;
+                    }
+                }
+            };
+            if let Some(callback) = callback
+                && let Err(panic) = facility::contain(AssertUnwindSafe(|| callback(self)))
+            {
+                panicked.get_or_insert(panic);
+            }
+        }
+        if let Some(panic) = panicked {
+            facility::resume(panic);
         }
     }
 
@@ -1591,49 +1718,41 @@ impl SharedPV {
         }
     }
 
-    /// Drop dead (closed-receiver) monitor subscribers so a long-idle PV
-    /// doesn't retain closed outboxes until the next `post()`. This is a
-    /// monitor-subscriber cleanup only: it does NOT fire
-    /// `on_last_disconnect`, which is a *channel*-lifecycle edge driven by
-    /// [`Self::detach_channel`] (pvxs keeps `subscribers` and
-    /// `impl->channels` separate, sharedpv.cpp:252-296).
-    pub fn prune_subscribers(&self) {
-        self.inner.lock().subscribers.retain(|s| !s.is_closed());
-    }
+    /// Does nothing: a subscriber leaves the PV as its reader is dropped.
+    #[deprecated(note = "a subscriber leaves the PV as its reader is dropped")]
+    pub fn prune_subscribers(&self) {}
 
     #[cfg(test)]
     pub(crate) fn subscriber_count(&self) -> usize {
         self.inner.lock().subscribers.len()
     }
 
-    /// Set the low watermark hint (advisory).
+    /// Set the window level at or below which [`Self::set_on_low_mark`]'s
+    /// callback fires, for monitors opened from now on.
     pub fn set_low_watermark(&self, low: usize) {
         self.inner.lock().low_watermark = low;
     }
 
-    /// Set the high watermark hint (advisory).
+    /// Set the window level above which [`Self::set_on_high_mark`]'s callback
+    /// fires, for monitors opened from now on.
     pub fn set_high_watermark(&self, high: usize) {
         self.inner.lock().high_watermark = high;
     }
 
-    /// Read the current watermark pair.
+    /// The watermarks, `(low, high)`.
     pub fn watermarks(&self) -> (usize, usize) {
         let g = self.inner.lock();
         (g.low_watermark, g.high_watermark)
     }
 
-    /// Install a high-mark callback. The callback fires when ANY
-    /// monitor outbox of this SharedPV transitions from below to
-    /// above `high_watermark`. Producers can use this to throttle
-    /// their `post()` rate when the slow consumer is falling
-    /// behind. See [`WatermarkFn`] for the typical pattern.
+    /// Install the callback for a client that has caught up: resume the
+    /// normal `post()` rate. See [`WatermarkFn`].
     pub fn set_on_high_mark(&self, cb: WatermarkFn) {
         self.inner.lock().on_high_mark = Some(cb);
     }
 
-    /// Install a low-mark callback (paired with `on_high_mark`).
-    /// Fires when an outbox drains back to empty after having
-    /// crossed `high_watermark`. Use to un-throttle the producer.
+    /// Install the callback for a client that is falling behind: throttle
+    /// `post()`. See [`WatermarkFn`].
     pub fn set_on_low_mark(&self, cb: WatermarkFn) {
         self.inner.lock().on_low_mark = Some(cb);
     }
@@ -1704,14 +1823,10 @@ pub struct SharedSource {
     /// within one beacon interval (when `list_pvs()` is unchanged
     /// before/after, e.g. remove+re-add of the same name).
     beacon_change: AtomicU64,
-    /// Server channel-invalidator, installed by the runtime via
-    /// [`ChannelSource::set_channel_invalidator`](super::source::ChannelSource::set_channel_invalidator)
-    /// before connections are accepted. `None` until then (e.g. before the
-    /// server runs, or in tests that never start one). Bound into every
-    /// registered [`SharedPV`] so [`SharedPV::close`] can force-disconnect
-    /// the PV's attached server channels (pvxs `SharedPV::close()` channel
-    /// teardown, `sharedpv.cpp:411-414`).
-    invalidator: Mutex<Option<super::source::ChannelInvalidator>>,
+    /// Every channel open on this source, with the name it was opened under
+    /// and the PV that name served then: the name may be removed, or serve
+    /// another PV, before the channel closes. Locked after `pvs`.
+    channels: Mutex<HashMap<ChannelControl, (RecordName, SharedPV)>>,
 }
 
 impl SharedSource {
@@ -1720,7 +1835,7 @@ impl SharedSource {
             pvs: Mutex::new(HashMap::new()),
             access_gate: std::sync::OnceLock::new(),
             beacon_change: AtomicU64::new(0),
-            invalidator: Mutex::new(None),
+            channels: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1750,20 +1865,10 @@ impl SharedSource {
     /// swap underneath in-flight operations holding the old `SharedPV`.
     pub fn try_add(&self, name: impl Into<RecordName>, pv: SharedPV) -> Result<(), AddPvError> {
         use std::collections::hash_map::Entry;
-        // Single lock-acquisition order across this and
-        // `set_channel_invalidator`: `pvs` first, then `invalidator`. The PV
-        // inner mutex (`bind_invalidator`) is a leaf, so no cycle exists.
         let mut pvs = self.pvs.lock();
         match pvs.entry(name.into()) {
             Entry::Occupied(e) => Err(AddPvError(e.key().clone())),
             Entry::Vacant(slot) => {
-                // If the server is already running, bind its invalidator now
-                // so `SharedPV::close()` force-disconnects this PV's channels.
-                // A PV added before the server starts is bound later, when the
-                // runtime calls `set_channel_invalidator`.
-                if let Some(invalidator) = self.invalidator.lock().clone() {
-                    pv.bind_invalidator(invalidator, slot.key().clone());
-                }
                 slot.insert(pv);
                 // pvxs `Server::addPV` bumps `beaconChange` only after the
                 // built-in `StaticSource::add` succeeds (it throws on a
@@ -1792,13 +1897,28 @@ impl SharedSource {
         }
     }
 
-    /// Remove a previously-added PV by name. Returns the removed
-    /// SharedPV when the name was present. Used by
+    /// Remove a previously-added PV by name and disconnect every client
+    /// channel opened under it (pvxs `StaticSource::remove`,
+    /// `sharedpv.cpp:584-604`). Returns the removed SharedPV when the name
+    /// was present. Unlike pvxs it is not closed: it keeps its value, and
+    /// the clients of any other name it serves, until its owner calls
+    /// [`SharedPV::close`]. Used by
     /// [`crate::service::remove_rpc_service`] to tear down an RPC
     /// service registered via `add_rpc_service`; also useful for
     /// dynamic IOC topologies where PVs come and go at runtime.
     pub fn remove(&self, name: impl AsRef<[u8]>) -> Option<SharedPV> {
-        let removed = self.pvs.lock().remove(name.as_ref());
+        let name = name.as_ref();
+        let removed = {
+            let mut pvs = self.pvs.lock();
+            // Under `pvs`, so that no channel of this PV is open once another
+            // takes the name.
+            for (channel, (opened, _)) in self.channels.lock().iter() {
+                if opened.as_bytes() == name {
+                    channel.close();
+                }
+            }
+            pvs.remove(name)
+        };
         // pvxs `Server::removePV` bumps `beaconChange` unconditionally
         // (src/server.cpp:188-189): the `StaticSource::remove` it delegates to
         // returns without throwing when the name is absent
@@ -1841,22 +1961,6 @@ impl super::source::ChannelSource for SharedSource {
     /// the single server `beaconChange` (`src/server.cpp:180,189`).
     fn beacon_change(&self) -> u64 {
         self.beacon_change.load(Ordering::Relaxed)
-    }
-
-    /// Store the server's channel-invalidator and bind it into every
-    /// already-registered [`SharedPV`], so `SharedPV::close()` can
-    /// force-disconnect that PV's attached server channels (the channel
-    /// half of pvxs `SharedPV::close()`, `sharedpv.cpp:411-414`). PVs added
-    /// after this call are bound by [`Self::try_add`]. Same lock order as
-    /// `try_add` — `pvs` first, then `invalidator` — so the two cannot
-    /// deadlock, and holding `pvs` across the install makes the
-    /// store-and-bind atomic against a concurrent `add`.
-    fn set_channel_invalidator(&self, invalidator: super::source::ChannelInvalidator) {
-        let pvs = self.pvs.lock();
-        *self.invalidator.lock() = Some(invalidator.clone());
-        for (name, pv) in pvs.iter() {
-            pv.bind_invalidator(invalidator.clone(), name.clone());
-        }
     }
 
     fn list_pvs(&self) -> Vec<RecordName> {
@@ -2061,9 +2165,7 @@ impl super::source::ChannelSource for SharedSource {
         }
     }
 
-    /// Override default no-op: fire the per-PV `on_high_mark` /
-    /// `on_low_mark` callback so the producer can throttle. Mirrors pvxs
-    /// `MonitorControlOp` pipeline-pause semantics.
+    /// Fires the PV's `on_high_mark` on `Resume` and `on_low_mark` on `Pause`.
     fn notify_watermark(
         &self,
         name: &[u8],
@@ -2111,37 +2213,42 @@ impl super::source::ChannelSource for SharedSource {
         }
     }
 
-    /// Override default no-op: route the channel-attach edge to the named
-    /// `SharedPV` so it can fire `on_first_connect` on the first channel.
-    /// This is the channel-lifecycle path pvxs drives through
-    /// `SharedPV::attach` (`sharedpv.cpp:299-313`), kept separate from
-    /// monitor subscription. A GET/PUT/RPC/GET_FIELD-only channel opens
-    /// the producer here, not only a monitoring one.
+    /// Override default no-op: attach the channel to the PV `name` serves
+    /// now. A GET/PUT/RPC/GET_FIELD-only channel opens the producer here, not
+    /// only a monitoring one. A name [`Self::remove`]d while the channel was
+    /// being created serves nothing, so the channel is closed.
     fn notify_channel_open(
         &self,
         name: &[u8],
         _ctx: &super::source::ChannelContext,
-        _channel: &super::source::ChannelControl,
+        channel: &ChannelControl,
     ) {
-        let pv = self.pvs.lock().get(name).cloned();
-        if let Some(p) = pv {
-            p.attach_channel();
+        let pv = {
+            let pvs = self.pvs.lock();
+            pvs.get_key_value(name).map(|(name, pv)| {
+                self.channels
+                    .lock()
+                    .insert(channel.clone(), (name.clone(), pv.clone()));
+                pv.clone()
+            })
+        };
+        match pv {
+            Some(pv) => pv.attach_channel(channel),
+            None => channel.close(),
         }
     }
 
-    /// Override default no-op: route the channel-detach edge to the named
-    /// `SharedPV` so it can fire `on_last_disconnect` on the last channel
-    /// leaving (pvxs `sharedpv.cpp:278-296`). Mirror of
-    /// [`super::source::ChannelSource::notify_channel_open`].
+    /// Override default no-op: detach the channel from the PV it was
+    /// attached to, whatever its name serves by now.
     fn notify_channel_close(
         &self,
-        name: &[u8],
+        _name: &[u8],
         _ctx: &super::source::ChannelContext,
-        _channel: &super::source::ChannelControl,
+        channel: &ChannelControl,
     ) {
-        let pv = self.pvs.lock().get(name).cloned();
-        if let Some(p) = pv {
-            p.detach_channel();
+        let opened = self.channels.lock().remove(channel);
+        if let Some((_, pv)) = opened {
+            pv.detach_channel(channel);
         }
     }
 
@@ -2157,6 +2264,7 @@ impl super::source::ChannelSource for SharedSource {
 mod tests {
     use super::*;
     use crate::pvdata::{ScalarType, ScalarValue};
+    use crate::server_native::source::{ChannelContext, ChannelSource};
 
     fn nt_scalar_int_desc() -> FieldDesc {
         FieldDesc::Structure {
@@ -2174,9 +2282,7 @@ mod tests {
 
     /// A client-supplied `queueSize` must never be eagerly pre-allocated: an INIT
     /// with a hostile queueSize would otherwise force a multi-GB reservation and
-    /// abort the process. `make_monitor_queue` grows lazily and `post` bounds live
-    /// length to `limit`, so the huge limit is honored logically without the
-    /// allocation.
+    /// abort the process. The queue allocates as it fills.
     #[test]
     fn make_monitor_queue_does_not_preallocate_client_limit() {
         let huge = 1_000_000_000usize;
@@ -2400,6 +2506,56 @@ mod tests {
     }
 
     #[test]
+    fn a_dropped_reader_leaves_the_pv_without_a_post() {
+        let pv = SharedPV::new();
+        pv.open(nt_scalar_int_desc(), nt_scalar_int_value(1))
+            .unwrap();
+        let first = pv.subscribe(4).unwrap();
+        let (_, dropped) = pv.subscribe_seeded(4).unwrap();
+        let mut last = pv.subscribe(4).unwrap();
+        drop(dropped);
+        assert_eq!(pv.subscriber_count(), 2);
+        drop(first);
+        assert_eq!(pv.subscriber_count(), 1);
+
+        assert_eq!(pv.try_post(nt_scalar_int_value(2)), 1);
+        assert_eq!(last.try_recv(), Ok(nt_scalar_int_value(1)));
+        assert_eq!(last.try_recv(), Ok(nt_scalar_int_value(2)));
+        drop(last);
+        assert_eq!(pv.subscriber_count(), 0);
+    }
+
+    #[test]
+    fn a_reader_from_before_close_takes_no_later_one_with_it() {
+        let pv = SharedPV::new();
+        pv.open(nt_scalar_int_desc(), nt_scalar_int_value(1))
+            .unwrap();
+        let before = pv.subscribe(4).unwrap();
+        pv.close();
+        pv.open(nt_scalar_int_desc(), nt_scalar_int_value(2))
+            .unwrap();
+        let _after = pv.subscribe(4).unwrap();
+        drop(before);
+        assert_eq!(pv.subscriber_count(), 1);
+    }
+
+    #[test]
+    fn a_ring_given_something_to_hold_stays_subscribed() {
+        let pv = SharedPV::new();
+        pv.open(nt_scalar_int_desc(), nt_scalar_int_value(1))
+            .unwrap();
+        let held = Arc::new(());
+        let mut ring = pv.subscribe(4).unwrap().holding(held.clone());
+        assert_eq!(pv.try_post(nt_scalar_int_value(2)), 1);
+        assert_eq!(ring.try_recv(), Ok(nt_scalar_int_value(1)));
+        assert_eq!(ring.try_recv(), Ok(nt_scalar_int_value(2)));
+        assert!(matches!(ring.try_recv(), Err(TryRecvError::Empty)));
+        drop(ring);
+        assert_eq!(Arc::strong_count(&held), 1);
+        assert_eq!(pv.subscriber_count(), 0);
+    }
+
+    #[test]
     fn shared_pv_close_drops_subscribers() {
         let pv = SharedPV::new();
         pv.open(nt_scalar_int_desc(), nt_scalar_int_value(0))
@@ -2410,58 +2566,66 @@ mod tests {
         assert_eq!(pv.try_post(nt_scalar_int_value(1)), 0);
     }
 
-    /// `SharedPV::close()` must publish the PV's registered name(s) through
-    /// the bound server invalidator so each per-connection read loop
-    /// force-disconnects the channels it serves under that name — the
-    /// channel half of pvxs `SharedPV::close()` (`sharedpv.cpp:411-414`).
-    /// Covers BOTH binding paths: a PV registered before the server
-    /// installs the invalidator (`set_channel_invalidator` injection) and a
-    /// PV registered after (`try_add` injection).
-    #[test]
-    fn close_publishes_registered_name_through_invalidator() {
-        use crate::server_native::source::{ChannelInvalidator, ChannelSource};
+    type Closes = tokio::sync::mpsc::UnboundedReceiver<ChannelControl>;
 
-        // Path 1: PV registered BEFORE the invalidator is installed.
-        let src = SharedSource::new();
-        let pv_before = SharedPV::build_mailbox();
-        pv_before
-            .open(nt_scalar_int_desc(), nt_scalar_int_value(0))
-            .unwrap();
-        src.add("before", pv_before.clone());
-
-        let invalidator = ChannelInvalidator::new();
-        let mut rx = invalidator.subscribe();
-        src.set_channel_invalidator(invalidator);
-
-        // Path 2: PV registered AFTER the invalidator is installed.
-        let pv_after = SharedPV::build_mailbox();
-        pv_after
-            .open(nt_scalar_int_desc(), nt_scalar_int_value(0))
-            .unwrap();
-        src.add("after", pv_after.clone());
-
-        pv_before.close();
-        let batch = rx.try_recv().expect("close() must publish a batch");
-        assert_eq!(
-            batch.as_ref(),
-            ["before".to_string()],
-            "close() publishes the pre-install-registered name"
-        );
-
-        pv_after.close();
-        let batch = rx.try_recv().expect("close() must publish a batch");
-        assert_eq!(
-            batch.as_ref(),
-            ["after".to_string()],
-            "close() publishes the post-install-registered name"
-        );
+    /// Channel `sid`, and the end its connection takes its closes from.
+    fn channel(sid: u32) -> (ChannelControl, Closes) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (ChannelControl::new(sid, tx), rx)
     }
 
-    /// A standalone `SharedPV` never registered with a source has no bound
-    /// invalidator: `close()` must still clear value/subscribers and must
-    /// not panic — there is simply no channel teardown to publish.
+    fn channel_context() -> ChannelContext {
+        ChannelContext {
+            peer: "127.0.0.1:5075".parse().unwrap(),
+            creds: std::sync::Arc::new(crate::server_native::config::ClientCredentials {
+                account: Default::default(),
+                method: "anonymous".into(),
+                host: String::new(),
+                authority: String::new(),
+                roles: Vec::new(),
+            }),
+            pv_request: None,
+            log: Default::default(),
+        }
+    }
+
+    /// An open int PV that counts its first-connects and last-disconnects.
+    fn counted_pv() -> (SharedPV, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let pv = SharedPV::build_mailbox();
+        pv.open(nt_scalar_int_desc(), nt_scalar_int_value(0))
+            .unwrap();
+        let (first, last) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (f, l) = (first.clone(), last.clone());
+        pv.on_first_connect(move |_| {
+            f.fetch_add(1, Ordering::SeqCst);
+        });
+        pv.on_last_disconnect(move |_| {
+            l.fetch_add(1, Ordering::SeqCst);
+        });
+        (pv, first, last)
+    }
+
     #[test]
-    fn close_without_invalidator_is_silent() {
+    fn close_closes_the_channels_attached_to_the_pv() {
+        let src = SharedSource::new();
+        let (a, _, _) = counted_pv();
+        let (b, _, _) = counted_pv();
+        src.add("a", a.clone());
+        src.add("b", b);
+        let ctx = channel_context();
+        let (ch_a, mut closed_a) = channel(1);
+        let (ch_b, mut closed_b) = channel(2);
+        src.notify_channel_open(b"a", &ctx, &ch_a);
+        src.notify_channel_open(b"b", &ctx, &ch_b);
+
+        a.close();
+
+        assert_eq!(closed_a.try_recv(), Ok(ch_a));
+        assert!(closed_b.try_recv().is_err(), "the other PV's channel stays");
+    }
+
+    #[test]
+    fn close_without_channels_withdraws_the_value() {
         let pv = SharedPV::new();
         pv.open(nt_scalar_int_desc(), nt_scalar_int_value(0))
             .unwrap();
@@ -2469,21 +2633,276 @@ mod tests {
         assert!(!pv.is_open());
     }
 
+    #[test]
+    fn the_first_channel_after_close_connects_again() {
+        let (pv, first, last) = counted_pv();
+        let (old, _closed) = channel(1);
+        let (new, _closed) = channel(2);
+        pv.attach_channel(&old);
+        pv.close();
+
+        pv.attach_channel(&new);
+        assert_eq!(first.load(Ordering::SeqCst), 2);
+
+        pv.detach_channel(&old);
+        assert_eq!(last.load(Ordering::SeqCst), 0, "`new` is still attached");
+        pv.detach_channel(&new);
+        assert_eq!(last.load(Ordering::SeqCst), 1);
+    }
+
+    /// A PV whose hooks open and close it, the last-disconnect one held in
+    /// between, and the log of what ran.
+    struct HeldDisconnect {
+        pv: SharedPV,
+        ran: Arc<Mutex<Vec<&'static str>>>,
+        entered: std::sync::mpsc::Receiver<()>,
+        go: std::sync::mpsc::Sender<()>,
+    }
+
+    fn held_disconnect(then: fn(&SharedPV)) -> HeldDisconnect {
+        let pv = SharedPV::new();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel();
+        let go_rx = Mutex::new(go_rx);
+        let log = ran.clone();
+        pv.on_first_connect(move |p| {
+            log.lock().push("first");
+            let _ = p.open(nt_scalar_int_desc(), nt_scalar_int_value(1));
+        });
+        let log = ran.clone();
+        pv.on_last_disconnect(move |p| {
+            entered_tx.send(()).unwrap();
+            go_rx.lock().recv().unwrap();
+            log.lock().push("last");
+            then(p);
+        });
+        HeldDisconnect {
+            pv,
+            ran,
+            entered,
+            go,
+        }
+    }
+
+    #[test]
+    fn a_channel_attached_during_last_disconnect_connects_after_it() {
+        let held = held_disconnect(SharedPV::close);
+        let (a, _closed) = channel(1);
+        let (b, _closed) = channel(2);
+        held.pv.attach_channel(&a);
+        std::thread::scope(|s| {
+            s.spawn(|| held.pv.detach_channel(&a));
+            held.entered.recv().unwrap();
+            held.pv.attach_channel(&b);
+            held.go.send(()).unwrap();
+        });
+        assert_eq!(*held.ran.lock(), ["first", "last", "first"]);
+        assert!(held.pv.is_open(), "`b` is attached to a closed PV");
+    }
+
+    #[test]
+    fn a_panicking_lifecycle_callback_costs_no_other_its_run() {
+        let held = held_disconnect(|p| {
+            p.close();
+            panic!("from the callback");
+        });
+        let (a, _closed) = channel(1);
+        let (b, _closed) = channel(2);
+        held.pv.attach_channel(&a);
+        std::thread::scope(|s| {
+            let detach = s.spawn(|| held.pv.detach_channel(&a));
+            held.entered.recv().unwrap();
+            held.pv.attach_channel(&b);
+            held.go.send(()).unwrap();
+            assert!(detach.join().is_err(), "the panic reaches the server");
+        });
+        assert_eq!(*held.ran.lock(), ["first", "last", "first"]);
+
+        held.go.send(()).unwrap();
+        let detached = facility::contain(AssertUnwindSafe(|| held.pv.detach_channel(&b)));
+        assert!(detached.is_err());
+        assert_eq!(*held.ran.lock(), ["first", "last", "first", "last"]);
+    }
+
+    #[test]
+    fn remove_closes_the_channels_opened_under_the_name() {
+        let src = SharedSource::new();
+        let (pv, _, last) = counted_pv();
+        src.add("gone", pv.clone());
+        src.add("alias", pv.clone());
+        let ctx = channel_context();
+        let (gone, mut closed_gone) = channel(1);
+        let (alias, mut closed_alias) = channel(2);
+        src.notify_channel_open(b"gone", &ctx, &gone);
+        src.notify_channel_open(b"alias", &ctx, &alias);
+
+        assert!(src.remove("gone").is_some());
+
+        assert_eq!(closed_gone.try_recv(), Ok(gone.clone()));
+        assert!(closed_alias.try_recv().is_err(), "`alias` is still served");
+        assert!(pv.is_open());
+        src.notify_channel_close(b"gone", &ctx, &gone);
+        assert_eq!(last.load(Ordering::SeqCst), 0);
+        src.notify_channel_close(b"alias", &ctx, &alias);
+        assert_eq!(last.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_channel_leaves_the_pv_it_was_opened_on() {
+        let src = SharedSource::new();
+        let ctx = channel_context();
+        let (old, _, old_last) = counted_pv();
+        let (new, new_first, new_last) = counted_pv();
+        let (ch_old, _closed) = channel(1);
+        let (ch_new, mut closed_new) = channel(2);
+        src.add("dut", old.clone());
+        src.notify_channel_open(b"dut", &ctx, &ch_old);
+        src.remove("dut");
+        src.add("dut", new);
+        src.notify_channel_open(b"dut", &ctx, &ch_new);
+        assert_eq!(new_first.load(Ordering::SeqCst), 1);
+
+        src.notify_channel_close(b"dut", &ctx, &ch_old);
+        assert_eq!(old_last.load(Ordering::SeqCst), 1);
+        assert_eq!(new_last.load(Ordering::SeqCst), 0);
+
+        old.close();
+        assert!(
+            closed_new.try_recv().is_err(),
+            "closing the removed PV reached the channel of the one that replaced it"
+        );
+    }
+
+    #[test]
+    fn a_channel_opened_on_a_removed_name_is_closed() {
+        let src = SharedSource::new();
+        let ctx = channel_context();
+        let (pv, first, _) = counted_pv();
+        src.add("dut", pv);
+        src.remove("dut");
+        let (ch, mut closed) = channel(1);
+        src.notify_channel_open(b"dut", &ctx, &ch);
+        assert_eq!(closed.try_recv(), Ok(ch));
+        assert_eq!(first.load(Ordering::SeqCst), 0);
+    }
+
+    /// In each round one thread withdraws the PV, another serves it again with
+    /// the other type as soon as it can, and by the time that type shows,
+    /// every channel attached before the round is marked closed. The channels
+    /// are many so that closing them takes a while.
+    fn another_type_shows_after_the_closed_mark(
+        withdraw: fn(&SharedSource),
+        serve: fn(&SharedSource, FieldDesc, PvField) -> bool,
+    ) {
+        const ROUNDS: usize = 200;
+        let types = [ScalarValue::Int(1), ScalarValue::Double(1.0)].map(nt_scalar);
+        let round = |n: usize| types[n % 2].clone();
+        let src = &SharedSource::new();
+        let (desc, value) = round(0);
+        let pv = SharedPV::build_mailbox();
+        pv.open(desc, value).unwrap();
+        src.add("dut", pv);
+        let ctx = channel_context();
+        let start = &std::sync::Barrier::new(3);
+        let unmarked: usize = std::thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 1..ROUNDS {
+                    start.wait();
+                    withdraw(src);
+                }
+            });
+            s.spawn(|| {
+                for (desc, value) in (1..ROUNDS).map(round) {
+                    start.wait();
+                    while !serve(src, desc.clone(), value.clone()) {}
+                }
+            });
+            let unmarked_after = |n| {
+                let channels: Vec<_> = (0..256).map(channel).collect();
+                for (ch, _) in &channels {
+                    src.notify_channel_open(b"dut", &ctx, ch);
+                }
+                start.wait();
+                let shown = || src.get("dut").and_then(|pv| pv.introspection());
+                while shown().as_ref() != Some(&round(n).0) {}
+                let unmarked = channels.iter().filter(|(ch, _)| !ch.is_closed()).count();
+                for (ch, _) in &channels {
+                    src.notify_channel_close(b"dut", &ctx, ch);
+                }
+                unmarked
+            };
+            (1..ROUNDS).map(unmarked_after).sum()
+        });
+        assert_eq!(unmarked, 0, "open channels whose name changed type");
+    }
+
+    #[test]
+    fn close_marks_the_channels_before_the_pv_can_open_again() {
+        another_type_shows_after_the_closed_mark(
+            |src| src.get("dut").unwrap().close(),
+            |src, desc, value| src.get("dut").unwrap().open(desc, value).is_ok(),
+        );
+    }
+
+    #[test]
+    fn remove_marks_the_channels_before_the_name_can_be_added_again() {
+        another_type_shows_after_the_closed_mark(
+            |src| drop(src.remove("dut")),
+            |src, desc, value| {
+                let pv = SharedPV::build_mailbox();
+                pv.open(desc, value).unwrap();
+                src.try_add("dut", pv).is_ok()
+            },
+        );
+    }
+
+    fn nt_scalar(value: ScalarValue) -> (FieldDesc, PvField) {
+        let id = "epics:nt/NTScalar:1.0";
+        let desc = FieldDesc::Structure {
+            struct_id: id.into(),
+            fields: vec![("value".into(), FieldDesc::Scalar(value.scalar_type()))].into(),
+        };
+        let mut s = crate::pvdata::PvStructure::new(id);
+        s.fields.push(("value".into(), PvField::Scalar(value)));
+        (desc, PvField::Structure(s))
+    }
+
+    #[test]
+    fn remove_rpc_service_closes_the_channels_of_its_methods() {
+        struct Ping;
+        impl crate::service::PvaService for Ping {
+            fn methods(self: Arc<Self>) -> Vec<crate::service::ServiceMethod> {
+                vec![crate::service::ServiceMethod {
+                    name: "ping".into(),
+                    dispatch: Arc::new(|_| Box::pin(async { panic!("not called") })),
+                }]
+            }
+        }
+        let src = SharedSource::new();
+        let names = crate::service::add_rpc_service(&src, "svc", Ping).unwrap();
+        let ctx = channel_context();
+        let (ch, mut closed) = channel(1);
+        src.notify_channel_open(b"svc:ping", &ctx, &ch);
+        crate::service::remove_rpc_service(&src, &names);
+        assert_eq!(closed.try_recv(), Ok(ch));
+    }
+
     /// Regression: pvxs runs `onFirstConnect`/`onLastDisconnect` off the
     /// *channel* set (`impl->channels`, sharedpv.cpp:278-313), which is
     /// tracked separately from monitor `subscribers` (`:252-275`). The
     /// Rust hooks previously fired off the monitor-subscriber count, so a
     /// GET/PUT/RPC/GET_FIELD-only client never opened a lazy PV and
-    /// `on_last_disconnect` (only reachable via the never-called
-    /// `prune_subscribers`) never fired at all. They must now key off
+    /// `on_last_disconnect` never fired at all. They must now key off
     /// `attach_channel`/`detach_channel` 0↔1 transitions, and a monitor
     /// `subscribe()` must NOT fire them.
     #[test]
     fn channel_lifecycle_hooks_track_channels_not_subscribers() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let first = Arc::new(AtomicUsize::new(0));
         let last = Arc::new(AtomicUsize::new(0));
         let pv = SharedPV::new();
+        let (a, _closed) = channel(1);
+        let (b, _closed) = channel(2);
         {
             let f = first.clone();
             pv.on_first_connect(move |p| {
@@ -2513,14 +2932,14 @@ mod tests {
         assert!(!pv.is_open());
 
         // First channel attach fires on_first_connect → lazy open.
-        pv.attach_channel();
+        pv.attach_channel(&a);
         assert_eq!(first.load(Ordering::SeqCst), 1);
         assert!(pv.is_open(), "on_first_connect opened the PV");
         // A GET-only client (no monitor) now sees the value.
         assert!(pv.current().is_some());
 
         // Second channel attach: no re-fire (only the 0→1 edge counts).
-        pv.attach_channel();
+        pv.attach_channel(&b);
         assert_eq!(
             first.load(Ordering::SeqCst),
             1,
@@ -2528,12 +2947,12 @@ mod tests {
         );
 
         // One detach with a channel still left: on_last must NOT fire.
-        pv.detach_channel();
+        pv.detach_channel(&a);
         assert_eq!(last.load(Ordering::SeqCst), 0);
         assert!(pv.is_open());
 
         // Last detach: on_last_disconnect fires and closes the PV.
-        pv.detach_channel();
+        pv.detach_channel(&b);
         assert_eq!(
             last.load(Ordering::SeqCst),
             1,
@@ -2541,12 +2960,12 @@ mod tests {
         );
         assert!(!pv.is_open());
 
-        // A stray extra detach must not underflow the count or re-fire.
-        pv.detach_channel();
+        // A stray extra detach must not re-fire.
+        pv.detach_channel(&b);
         assert_eq!(
             last.load(Ordering::SeqCst),
             1,
-            "saturating detach: no re-fire below zero"
+            "a channel already gone changes nothing"
         );
     }
 
@@ -2558,9 +2977,6 @@ mod tests {
     /// matching pvxs lazy GET/PUT/RPC/GET_FIELD coverage.
     #[epics_macros_rs::epics_test]
     async fn shared_source_channel_open_close_drives_lazy_lifecycle() {
-        use crate::server_native::source::{ChannelContext, ChannelSource};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         let src = SharedSource::new();
         let pv = SharedPV::new();
         let opened = Arc::new(AtomicUsize::new(0));
@@ -2575,26 +2991,14 @@ mod tests {
         pv.on_last_disconnect(|p| p.close());
         src.add("dut", pv);
 
-        let ctx = ChannelContext {
-            peer: "127.0.0.1:5075".parse().unwrap(),
-            creds: std::sync::Arc::new(crate::server_native::config::ClientCredentials {
-                account: Default::default(),
-                method: "anonymous".into(),
-                host: String::new(),
-                authority: String::new(),
-                roles: Vec::new(),
-            }),
-            pv_request: None,
-            log: Default::default(),
-        };
+        let ctx = channel_context();
 
         // No channel yet: a GET-only path sees a closed PV.
         assert!(src.get_value(b"dut").await.is_none());
 
         // Channel attach (the CREATE_CHANNEL owner's hook) drives lazy
         // open — no monitor subscription involved.
-        let channel =
-            super::super::source::ChannelControl::new(1, tokio::sync::mpsc::unbounded_channel().0);
+        let (channel, _closed) = channel(1);
         src.notify_channel_open(b"dut", &ctx, &channel);
         assert_eq!(opened.load(Ordering::SeqCst), 1);
         assert!(
@@ -2924,6 +3328,42 @@ mod tests {
         assert_eq!(src.monitor_watermarks(b"nope").await, None);
     }
 
+    #[epics_macros_rs::epics_test]
+    async fn the_low_mark_is_the_starved_client_and_the_high_mark_the_caught_up_one() {
+        use super::super::source::{WatermarkEvent, WatermarkKind};
+        let pv = SharedPV::new();
+        let fired = Arc::new(Mutex::new(Vec::new()));
+        for (install, mark) in [
+            (
+                SharedPV::set_on_low_mark as fn(&SharedPV, WatermarkFn),
+                "low",
+            ),
+            (SharedPV::set_on_high_mark, "high"),
+        ] {
+            let fired = fired.clone();
+            install(&pv, Arc::new(move |_| fired.lock().push(mark)));
+        }
+        let src = SharedSource::new();
+        src.add("wm:pv", pv);
+        for (seq, kind) in [
+            (2, WatermarkKind::Pause),
+            (3, WatermarkKind::Resume),
+            (0, WatermarkKind::Withdraw),
+        ] {
+            ChannelSource::notify_watermark(
+                &src,
+                b"wm:pv",
+                &channel_context(),
+                WatermarkEvent {
+                    op_id: 1,
+                    seq,
+                    kind,
+                },
+            );
+        }
+        assert_eq!(*fired.lock(), ["low", "high"]);
+    }
+
     /// Regression: consecutive `put_delta` writes to a writable
     /// (mailbox) `SharedPV` keep delivering to a live subscriber. The
     /// mailbox handler posts through `try_post_checked`, which retains
@@ -3113,6 +3553,89 @@ mod tests {
         );
         let err = ro.put(nt_scalar_int_value(1)).unwrap_err();
         assert_eq!(err, "Read-only PV");
+    }
+
+    /// A handler that posts what it got keeps a put of another field handled
+    /// while it ran.
+    #[test]
+    fn a_handler_posting_its_put_keeps_the_fields_of_a_concurrent_one() {
+        let pv = SharedPV::new();
+        pv.open(nt_scalar_ts_desc(), nt_scalar_ts_value(1, 100, 0))
+            .unwrap();
+        let (entered, in_handler) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (entered, released) = (Mutex::new(entered), Mutex::new(released));
+        pv.on_put(move |pv, v| {
+            if v.is_marked("value") {
+                entered.lock().send(()).unwrap();
+                released.lock().recv().unwrap();
+            }
+            pv.post_value(&v).map(drop).map_err(|e| e.to_string())
+        });
+
+        let desc = nt_scalar_ts_desc();
+        let value_put = {
+            let (pv, desc) = (pv.clone(), desc.clone());
+            std::thread::spawn(move || {
+                pv.put_delta(&desc, &bits(&[1]), nt_scalar_ts_value(2, 0, 0))
+            })
+        };
+        in_handler.recv().unwrap();
+        pv.put_delta(&desc, &bits(&[3]), nt_scalar_ts_value(0, 200, 0))
+            .unwrap();
+        release.send(()).unwrap();
+        value_put.join().unwrap().unwrap();
+
+        let cur = pv.current().unwrap();
+        assert_eq!((extract_int(&cur), extract_timestamp(&cur).0), (2, 200));
+    }
+
+    /// The handler sees which fields the client wrote: one leaf, a whole
+    /// substructure by its own bit, or everything.
+    #[test]
+    fn a_handler_gets_the_marks_of_the_put() {
+        let pv = SharedPV::new();
+        pv.open(nt_scalar_ts_desc(), nt_scalar_ts_value(7, 100, 0))
+            .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        pv.on_put({
+            let seen = seen.clone();
+            move |_, v| {
+                seen.lock().push((
+                    v.is_marked("value"),
+                    v.is_marked("timeStamp.secondsPastEpoch"),
+                    v.get_as::<i32>("value").unwrap(),
+                ));
+                Ok(())
+            }
+        });
+        let desc = nt_scalar_ts_desc();
+        let sent = nt_scalar_ts_value(0, 5, 0);
+        pv.put_delta(&desc, &bits(&[3]), sent.clone()).unwrap();
+        pv.put_delta(&desc, &bits(&[2]), sent.clone()).unwrap();
+        pv.put_delta(&desc, &bits(&[0]), sent.clone()).unwrap();
+        pv.put(sent).unwrap();
+        assert_eq!(
+            *seen.lock(),
+            [
+                (false, true, 0),
+                (false, true, 0),
+                (true, true, 0),
+                (true, true, 0)
+            ]
+        );
+    }
+
+    /// `post_value` refuses a value of another type, whose marks count other
+    /// fields.
+    #[test]
+    fn post_value_refuses_another_type() {
+        let pv = SharedPV::new();
+        pv.open(nt_scalar_int_desc(), nt_scalar_int_value(1))
+            .unwrap();
+        let other = Value::from_parts(nt_scalar_ts_desc(), nt_scalar_ts_value(2, 0, 0), bits(&[1]));
+        assert!(pv.post_value(&other).is_err());
+        assert_eq!(extract_int(&pv.current().unwrap()), 1);
     }
 
     /// explicit `close()` must still terminate the subscriber
@@ -3538,6 +4061,26 @@ mod tests {
         assert_eq!(sets[2], vec!["timeStamp.secondsPastEpoch".to_string()]);
     }
 
+    /// Marks are the same when the same bits are set, whatever was set and
+    /// cleared on the way.
+    #[test]
+    fn a_mark_set_and_cleared_leaves_the_set_shared() {
+        let pv = SharedPV::new();
+        pv.open(nt_scalar_ts_desc(), nt_scalar_ts_value(0, 0, 0))
+            .unwrap();
+        let (_, mut rx) = pv.subscribe_seeded(4).unwrap();
+        let mut cleared = bits(&[1, 40]);
+        cleared.clear(40);
+        for marks in [bits(&[1]), cleared, bits(&[1])] {
+            pv.post_delta(&marks, &nt_scalar_ts_value(5, 0, 0)).unwrap();
+        }
+        let sets: Vec<Marks> = (0..3)
+            .map(|_| rx.try_recv().unwrap().marked.unwrap())
+            .collect();
+        assert!(sets[0].same_set(&sets[1]));
+        assert!(sets[1].same_set(&sets[2]));
+    }
+
     /// The seed put first takes a slot, and what was posted before it queues
     /// and squashes behind it as if posted after it; a terminal stays last.
     #[test]
@@ -3558,6 +4101,43 @@ mod tests {
             });
         }
         assert_eq!(got, [0, 3, -1]);
+    }
+
+    /// A ring that a connection takes over holds no more than the connection
+    /// may, its backlog included, keeps the newest value, and holds nothing
+    /// once closed, whoever still posts.
+    #[test]
+    fn a_ring_charged_to_a_connection_keeps_to_its_budget() {
+        let update = |v: i32| MonitorUpdate::from(PvField::Scalar(ScalarValue::Int(v)));
+        let each = update(0).queued_bytes();
+        let drain = |rx: &mut MonitorRing<MonitorUpdate>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .map(|u| match &*u.value {
+                    PvField::Scalar(ScalarValue::Int(v)) => *v,
+                    other => panic!("not an int: {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let budget = Arc::new(QueueBudget::new(2 * each));
+        let (post, mut rx) = MonitorRing::<MonitorUpdate>::bounded(100);
+        for v in 1..=5 {
+            post.post(update(v), false);
+        }
+        rx.charge_to(&budget);
+        post.post(update(6), false);
+        assert_eq!(budget.used(), 2 * each);
+        rx.put_first(update(0));
+        assert_eq!(drain(&mut rx), [0, 1, 6]);
+        assert_eq!(budget.used(), 0);
+
+        for v in 1..=3 {
+            post.post(update(v), false);
+        }
+        assert_eq!(budget.used(), 2 * each);
+        drop(rx);
+        assert_eq!(budget.used(), 0);
+        assert!(!post.post(update(4), false));
+        assert_eq!(budget.used(), 0);
     }
 
     /// A ring the server adopts with a request mask drops what the mask
@@ -3634,5 +4214,289 @@ mod tests {
             update_marks(rx.try_recv().unwrap()),
             paths(&["value", "timeStamp.secondsPastEpoch"])
         );
+    }
+    /// One name and two PVs that serve it in turn, in any order of events,
+    /// against a model of what must follow.
+    mod walk {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Act {
+            Add(usize),
+            Remove,
+            Open(usize, ScalarType),
+            Close(usize),
+            Post(usize, ScalarType),
+            Subscribe(usize),
+            /// CREATE_CHANNEL finds the name.
+            Create,
+            /// The n-th channel, if it is a created one, attaches.
+            Attach(usize),
+            /// A client PUTs through the n-th channel, if it is open.
+            Put(usize),
+            /// The n-th channel is gone.
+            Drop(usize),
+        }
+
+        fn act() -> impl Strategy<Value = Act> {
+            let ty = || prop_oneof![Just(ScalarType::Int), Just(ScalarType::String)];
+            prop_oneof![
+                2 => (0..2usize).prop_map(Act::Add),
+                1 => Just(Act::Remove),
+                2 => (0..2usize, ty()).prop_map(|(k, ty)| Act::Open(k, ty)),
+                1 => (0..2usize).prop_map(Act::Close),
+                2 => (0..2usize, ty()).prop_map(|(k, ty)| Act::Post(k, ty)),
+                1 => (0..2usize).prop_map(Act::Subscribe),
+                3 => Just(Act::Create),
+                4 => (0..8usize).prop_map(Act::Attach),
+                2 => (0..8usize).prop_map(Act::Put),
+                1 => (0..8usize).prop_map(Act::Drop),
+            ]
+        }
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum Stage {
+            Created,
+            /// Attached to a PV; `open` until that PV closes.
+            Attached {
+                pv: usize,
+                open: bool,
+            },
+            Refused,
+        }
+
+        struct Channel {
+            control: ChannelControl,
+            closes: Closes,
+            told: bool,
+            stage: Stage,
+            must_be_closed: bool,
+            /// The type it read first.
+            ty: Option<FieldDesc>,
+        }
+
+        impl Channel {
+            fn attached(&self, k: usize) -> bool {
+                matches!(self.stage, Stage::Attached { pv, .. } if pv == k)
+            }
+            fn open_on(&self, k: usize) -> bool {
+                self.stage == Stage::Attached { pv: k, open: true }
+            }
+        }
+
+        #[derive(Default)]
+        struct Model {
+            served: Option<usize>,
+            value: [Option<ScalarValue>; 2],
+            subscriptions: [Vec<(MonitorRing<MonitorUpdate>, Vec<ScalarValue>)>; 2],
+            channels: Vec<Channel>,
+            callbacks: Vec<(usize, &'static str)>,
+        }
+
+        impl Model {
+            fn posted(&mut self, k: usize, value: &ScalarValue) {
+                self.value[k] = Some(value.clone());
+                for (_, want) in &mut self.subscriptions[k] {
+                    want.push(value.clone());
+                }
+            }
+
+            fn closed(&mut self, k: usize) {
+                self.value[k] = None;
+                for (mut ring, _) in self.subscriptions[k].drain(..) {
+                    assert!(matches!(ring.try_recv(), Err(TryRecvError::Disconnected)));
+                }
+                for ch in self.channels.iter_mut().filter(|ch| ch.open_on(k)) {
+                    ch.stage = Stage::Attached { pv: k, open: false };
+                    ch.must_be_closed = true;
+                }
+            }
+        }
+
+        fn scalar(ty: ScalarType, n: i32) -> ScalarValue {
+            match ty {
+                ScalarType::Int => ScalarValue::Int(n),
+                _ => ScalarValue::String(n.to_string().into()),
+            }
+        }
+
+        fn scalar_of(v: &PvField) -> ScalarValue {
+            match v {
+                PvField::Structure(s) => match s.get_field("value") {
+                    Some(PvField::Scalar(v)) => v.clone(),
+                    other => panic!("no scalar value: {other:?}"),
+                },
+                other => panic!("not a structure: {other:?}"),
+            }
+        }
+
+        type Callbacks = Arc<Mutex<Vec<(usize, &'static str)>>>;
+
+        /// A mailbox that opens for its first channel, if it is not open, and
+        /// closes after its last.
+        fn on_demand(k: usize, callbacks: &Callbacks) -> SharedPV {
+            let pv = SharedPV::build_mailbox();
+            let log = callbacks.clone();
+            pv.on_first_connect(move |p| {
+                log.lock().push((k, "first"));
+                let (desc, value) = nt_scalar(ScalarValue::Int(-1));
+                let _ = p.open(desc, value);
+            });
+            let log = callbacks.clone();
+            pv.on_last_disconnect(move |p| {
+                log.lock().push((k, "last"));
+                p.close();
+            });
+            pv
+        }
+
+        fn walk(acts: Vec<Act>) {
+            let src = SharedSource::new();
+            let ctx = channel_context();
+            let callbacks = Callbacks::default();
+            let pvs = [0, 1].map(|k| on_demand(k, &callbacks));
+            let mut m = Model::default();
+            for (n, act) in (1..).zip(acts) {
+                match act {
+                    Act::Add(k) => {
+                        let added = src.try_add("dut", pvs[k].clone()).is_ok();
+                        assert_eq!(added, m.served.is_none());
+                        m.served.get_or_insert(k);
+                    }
+                    Act::Remove => {
+                        assert_eq!(src.remove("dut").is_some(), m.served.is_some());
+                        if let Some(k) = m.served.take() {
+                            for ch in m.channels.iter_mut().filter(|ch| ch.attached(k)) {
+                                ch.must_be_closed = true;
+                            }
+                        }
+                    }
+                    Act::Open(k, ty) => {
+                        let (desc, value) = nt_scalar(scalar(ty, n));
+                        assert_eq!(pvs[k].open(desc, value).is_ok(), m.value[k].is_none());
+                        m.value[k].get_or_insert(scalar(ty, n));
+                    }
+                    Act::Close(k) => {
+                        pvs[k].close();
+                        m.closed(k);
+                    }
+                    Act::Post(k, ty) => {
+                        let fits = m.value[k].as_ref().is_some_and(|v| v.scalar_type() == ty);
+                        let posted = pvs[k].try_post_checked(nt_scalar(scalar(ty, n)).1);
+                        assert_eq!(posted.is_ok(), fits);
+                        if fits {
+                            m.posted(k, &scalar(ty, n));
+                        }
+                    }
+                    Act::Subscribe(k) => {
+                        let seeded = pvs[k].subscribe_seeded(1000);
+                        let seed = seeded.as_ref().map(|(seed, _)| scalar_of(&seed.value));
+                        assert_eq!(seed, m.value[k]);
+                        m.subscriptions[k].extend(seeded.map(|(_, ring)| (ring, vec![])));
+                    }
+                    Act::Create => {
+                        if src.get("dut").is_some() {
+                            let (control, closes) = channel(n as u32);
+                            m.channels.push(Channel {
+                                control,
+                                closes,
+                                told: false,
+                                stage: Stage::Created,
+                                must_be_closed: false,
+                                ty: None,
+                            });
+                        }
+                    }
+                    Act::Attach(at) => {
+                        let first = |k| !m.channels.iter().any(|ch| ch.open_on(k));
+                        let first = m.served.filter(|k| first(*k));
+                        let Some(ch) = m.channels.get_mut(at) else {
+                            continue;
+                        };
+                        if ch.stage != Stage::Created {
+                            continue;
+                        }
+                        src.notify_channel_open(b"dut", &ctx, &ch.control);
+                        ch.must_be_closed = m.served.is_none();
+                        ch.stage = match m.served {
+                            Some(pv) => Stage::Attached { pv, open: true },
+                            None => Stage::Refused,
+                        };
+                        if let Some(k) = first {
+                            m.callbacks.push((k, "first"));
+                            m.value[k].get_or_insert(ScalarValue::Int(-1));
+                        }
+                    }
+                    Act::Put(at) => {
+                        let Some(ch) = m.channels.get(at) else {
+                            continue;
+                        };
+                        let (Some(desc), false) = (&ch.ty, ch.must_be_closed) else {
+                            continue;
+                        };
+                        let k = m.served.expect("an open channel's name is served");
+                        let ty = m.value[k].as_ref().expect("its PV is open").scalar_type();
+                        let mut changed = crate::proto::BitSet::new();
+                        changed.set(desc.bit_for_path("value").unwrap());
+                        src.get("dut")
+                            .unwrap()
+                            .put_delta(desc, &changed, nt_scalar(scalar(ty, n)).1)
+                            .expect("a PUT of the channel's type");
+                        m.posted(k, &scalar(ty, n));
+                    }
+                    Act::Drop(at) => {
+                        if at >= m.channels.len() {
+                            continue;
+                        }
+                        let ch = m.channels.swap_remove(at);
+                        if ch.stage != Stage::Created {
+                            src.notify_channel_close(b"dut", &ctx, &ch.control);
+                        }
+                        if let Stage::Attached { pv: k, .. } = ch.stage
+                            && !m.channels.iter().any(|ch| ch.attached(k))
+                        {
+                            m.callbacks.push((k, "last"));
+                            m.closed(k);
+                        }
+                    }
+                }
+                check(&src, &pvs, &mut m);
+                assert_eq!(*callbacks.lock(), m.callbacks);
+            }
+        }
+
+        fn check(src: &SharedSource, pvs: &[SharedPV; 2], m: &mut Model) {
+            for (k, pv) in pvs.iter().enumerate() {
+                assert_eq!(pv.current().map(|v| scalar_of(&v)), m.value[k]);
+                assert_eq!(pv.subscriber_count(), m.subscriptions[k].len());
+                for (ring, want) in &mut m.subscriptions[k] {
+                    for want in want.drain(..) {
+                        assert_eq!(scalar_of(&ring.try_recv().unwrap().value), want);
+                    }
+                    assert!(matches!(ring.try_recv(), Err(TryRecvError::Empty)));
+                }
+            }
+            for ch in &mut m.channels {
+                ch.told |= ch.closes.try_recv().is_ok();
+                assert_eq!(ch.told, ch.must_be_closed);
+                assert_eq!(ch.control.is_closed(), ch.must_be_closed);
+                if let (Stage::Attached { .. }, false) = (ch.stage, ch.must_be_closed) {
+                    let now = src.get("dut").and_then(|pv| pv.introspection());
+                    let now = now.expect("an open channel has a type");
+                    assert_eq!(*ch.ty.get_or_insert_with(|| now.clone()), now);
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(512))]
+            /// A channel not told to close reads and writes one type from its
+            /// attach on.
+            #[test]
+            fn an_open_channel_keeps_one_type(acts in proptest::collection::vec(act(), 0..60)) {
+                walk(acts);
+            }
+        }
     }
 }

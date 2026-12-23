@@ -510,10 +510,10 @@ pub async fn put(
                     Ok(forward) => Ok(pv.forward_write(forward, notify).await?),
                     Err(status) => Ok(PutStarted::Failed(status)),
                 },
-                (None, PvWrite::Value(value)) => {
-                    pv.set(value);
-                    Ok(PutStarted::Started(ProcessCompletion::Unprocessed))
-                }
+                (None, PvWrite::Value(value)) => Ok(match pv.put(value) {
+                    Ok(()) => PutStarted::Started(ProcessCompletion::Unprocessed),
+                    Err(status) => PutStarted::Failed(status),
+                }),
                 // pcas's own `casPV::write` (casPV.cc:107-110).
                 (None, PvWrite::AlarmAck(..)) => Ok(PutStarted::Failed(
                     crate::error::DbStatus::CAS_APP_NO_SUPPORT,

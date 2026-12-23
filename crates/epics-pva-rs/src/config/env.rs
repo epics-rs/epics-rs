@@ -164,7 +164,8 @@ impl PvaConfigDefs {
 }
 
 /// Parse a `EPICS_PVA_ADDR_LIST`-style string into a list of
-/// `SocketAddr`, discarding any per-entry multicast modifiers. Entries are
+/// `SocketAddr`, discarding any per-entry multicast modifiers but a v6
+/// group's interface, which is its scope. Entries are
 /// **whitespace-separated** (pvxs `split_addr_into`, `config.cpp:151-183`);
 /// each is an `<addr>[,ttl][@iface]` [`Endpoint`] whose address is kept.
 /// Accepts plain IPs (gets `default_port` appended), `ip:port`, DNS
@@ -178,8 +179,8 @@ impl PvaConfigDefs {
 /// instead.
 pub fn parse_addr_list_with_port(env: &str, default_port: u16) -> Vec<SocketAddr> {
     parse_endpoints_with_port(env, default_port)
-        .into_iter()
-        .map(|e| e.addr)
+        .iter()
+        .map(Endpoint::scoped_addr)
         .collect()
 }
 
@@ -208,7 +209,8 @@ pub struct Endpoint {
     /// token names none. Applied only when `addr` is a multicast group.
     pub ttl: i32,
     /// Outgoing interface (`@name-or-ip` modifier), verbatim from the
-    /// token. `None` = OS default route. Applied only for multicast.
+    /// token, or the one a v6 group's `%scope` names. `None` = OS default
+    /// route. Applied only for multicast.
     pub iface: Option<String>,
 }
 
@@ -245,7 +247,43 @@ impl Endpoint {
             .map(|a| token[a + 1..].to_string())
             .filter(|i| !i.is_empty());
         let iface = iface.and_then(|i| super::IfaceMap::current().normalize(addr, Some(i)));
-        Ok(Endpoint { addr, ttl, iface })
+        Ok(Endpoint {
+            ttl,
+            ..Endpoint::on(addr, iface)
+        })
+    }
+
+    /// `addr` through `iface`. A v6 group's scope is its interface spelled
+    /// the other way, so it moves there: joins and sends read only `iface`.
+    fn on(mut addr: SocketAddr, mut iface: Option<String>) -> Endpoint {
+        if let SocketAddr::V6(group) = &mut addr
+            && group.ip().is_multicast()
+            && group.scope_id() != 0
+        {
+            if iface.is_none() {
+                iface = super::IfaceMap::current().name_of_index(group.scope_id());
+            }
+            if iface.is_some() {
+                group.set_scope_id(0);
+            }
+        }
+        Endpoint {
+            addr,
+            ttl: -1,
+            iface,
+        }
+    }
+
+    /// The endpoint for a caller that takes an address alone: a v6 group's
+    /// `iface` is its scope again, the reverse of [`Self::on`].
+    pub(crate) fn scoped_addr(&self) -> SocketAddr {
+        let mut addr = self.addr;
+        if let (SocketAddr::V6(group), Some(iface)) = (&mut addr, &self.iface)
+            && group.ip().is_multicast()
+        {
+            group.set_scope_id(super::IfaceMap::current().index_of(iface));
+        }
+        addr
     }
 
     /// The TTL / hop limit pvxs `mcast_prep_sendto` sets for this endpoint
@@ -276,16 +314,12 @@ impl Endpoint {
 
 impl From<SocketAddr> for Endpoint {
     /// A programmatically-supplied address carries no multicast modifiers
-    /// (a `SocketAddr` cannot express `,ttl`/`@iface`), so it maps to a
-    /// modifier-less endpoint. Lets callers that still build `Vec<SocketAddr>`
+    /// (a `SocketAddr` cannot express `,ttl`, and `@iface` only as a v6
+    /// scope), so it maps to a modifier-less endpoint. Lets callers that still build `Vec<SocketAddr>`
     /// (e.g. the gateway's own parser, test fixtures) feed the endpoint-typed
     /// beacon/destination lists with `.into()`.
     fn from(addr: SocketAddr) -> Self {
-        Endpoint {
-            addr,
-            ttl: -1,
-            iface: None,
-        }
+        Endpoint::on(addr, None)
     }
 }
 
@@ -830,11 +864,43 @@ pub fn server_tls_keychain_password() -> Option<OsString> {
 /// left such a server with TLS silently disabled. The client path stays
 /// `EPICS_PVA_TLS_KEYCHAIN`-only (pvxs `config.cpp:654`, `tls` `b3a10bf0`).
 /// `$(VAR)` / `${VAR}` refs are expanded (PVA-466 parity). Returns `None`
-/// when neither variable is set.
+/// when neither variable is set, or the one taken is empty: an empty
+/// `EPICS_PVAS_TLS_KEYCHAIN` keeps a server off the shared keychain. Like the
+/// client's two, it is also `None` while [`tls_disabled`].
 pub fn server_tls_keychain() -> Option<OsString> {
-    env::get("EPICS_PVAS_TLS_KEYCHAIN")
-        .or_else(|| env::get("EPICS_PVA_TLS_KEYCHAIN"))
-        .map(expand_dollar_vars)
+    named_keychain(&["EPICS_PVAS_TLS_KEYCHAIN", "EPICS_PVA_TLS_KEYCHAIN"])
+}
+
+/// `EPICS_PVA_TLS_KEYCHAIN`, the keychain of a client; `None` when unset or
+/// empty.
+pub fn client_tls_keychain() -> Option<OsString> {
+    named_keychain(&["EPICS_PVA_TLS_KEYCHAIN"])
+}
+
+/// `EPICS_PVA_TLS_CA_KEYCHAIN`, further root CAs for a client, which pvxs
+/// does not have; `None` when unset or empty.
+pub fn client_tls_ca_keychain() -> Option<OsString> {
+    named_keychain(&["EPICS_PVA_TLS_CA_KEYCHAIN"])
+}
+
+/// Whether `EPICS_PVA_TLS_DISABLE` is `YES`, `1` or `TRUE` in any case, which
+/// turns off the TLS the other variables configure, a server's included.
+pub fn tls_disabled() -> bool {
+    getenv("EPICS_PVA_TLS_DISABLE").is_some_and(|v| {
+        ["YES", "1", "TRUE"]
+            .iter()
+            .any(|on| v.trim().eq_ignore_ascii_case(on))
+    })
+}
+
+fn named_keychain(variables: &[&str]) -> Option<OsString> {
+    if tls_disabled() {
+        return None;
+    }
+    let value = variables.iter().find_map(env::get)?;
+    // Before the expansion: a reference to an unset variable names a keychain
+    // that cannot be loaded, not the absence of one.
+    (!value.is_empty()).then(|| expand_dollar_vars(value))
 }
 
 /// TLS option string for a server-side endpoint.
@@ -1082,9 +1148,10 @@ pub fn server_beacon_addr_list() -> Vec<SocketAddr> {
 /// Presence-aware [`server_beacon_addr_list`] — `None` when neither
 /// `EPICS_PVAS_BEACON_ADDR_LIST` nor `EPICS_PVA_ADDR_LIST` is set, so
 /// `with_env` preserves caller-supplied `beacon_destinations`. Address-only
-/// projection of [`server_beacon_endpoints_opt`].
+/// projection of [`server_beacon_endpoints_opt`], a v6 group's interface as
+/// its scope.
 pub fn server_beacon_addr_list_opt() -> Option<Vec<SocketAddr>> {
-    server_beacon_endpoints_opt().map(|eps| eps.into_iter().map(|e| e.addr).collect())
+    server_beacon_endpoints_opt().map(|eps| eps.iter().map(Endpoint::scoped_addr).collect())
 }
 
 /// Endpoint-preserving variant of [`server_beacon_addr_list_opt`]: keeps each
@@ -1854,6 +1921,82 @@ mod tests {
         assert_eq!(ported.iface.as_deref(), Some("eth0"));
     }
 
+    /// A v6 group's `%scope` names its interface as `@iface` does, which
+    /// wins when both do; a unicast address keeps its scope.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn endpoint_takes_a_v6_groups_scope_as_its_interface() {
+        let map = super::super::IfaceMap::current();
+        let lo = map.index_of("lo");
+        let at = Endpoint::parse("[ff02::1:77]:45990@lo", 5076).unwrap();
+        assert_eq!(at.mcast_iface_v6(&map), lo);
+        for token in ["[ff02::1:77%lo]:45990", "[ff02::1:77%lo]:45990@lo"] {
+            assert_eq!(Endpoint::parse(token, 5076).as_ref(), Ok(&at), "{token}");
+        }
+        let group = "ff02::1:77".parse().unwrap();
+        let scoped = std::net::SocketAddrV6::new(group, 45990, 0, lo);
+        assert_eq!(Endpoint::from(SocketAddr::V6(scoped)), at);
+
+        let other = Endpoint::parse("[ff02::1:77%lo]:45990@nosuch", 5076).unwrap();
+        assert_eq!(other.iface.as_deref(), Some("nosuch"));
+
+        let unicast = Endpoint::parse("[fe80::1%lo]:45990", 5076).unwrap();
+        assert_eq!(unicast.iface, None);
+        assert!(matches!(unicast.addr, SocketAddr::V6(a) if a.scope_id() == lo));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_addr_list_keeps_a_v6_groups_interface_as_its_scope() {
+        let lo = super::super::IfaceMap::current().index_of("lo");
+        let v6 = |ip: &str, scope| {
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                ip.parse().unwrap(),
+                5076,
+                0,
+                scope,
+            ))
+        };
+        for (entry, addr) in [
+            ("[ff02::42:1%lo]:5076", v6("ff02::42:1", lo)),
+            ("[ff02::42:1]:5076@lo", v6("ff02::42:1", lo)),
+            ("[ff02::42:1]:5076", v6("ff02::42:1", 0)),
+            ("[fe80::1%lo]:5076", v6("fe80::1", lo)),
+            ("[fe80::1]:5076@lo", v6("fe80::1", 0)),
+        ] {
+            assert_eq!(parse_addr_list_with_port(entry, 5076), [addr], "{entry}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn server_beacon_addr_list_keeps_a_v6_groups_interface_as_its_scope() {
+        if own_process::rerun_with_env(&[(
+            "EPICS_PVAS_BEACON_ADDR_LIST",
+            "[ff02::42:1%lo]:5076 [ff02::42:2]:5076@lo [ff02::42:3]:5076 [fe80::1%lo]:5076",
+        )]) {
+            return;
+        }
+        let lo = super::super::IfaceMap::current().index_of("lo");
+        let list = server_beacon_addr_list();
+        assert_eq!(server_beacon_addr_list_opt().as_ref(), Some(&list));
+        let mut got: Vec<_> = list
+            .iter()
+            .map(|a| match a {
+                SocketAddr::V6(a) => (a.ip().to_string(), a.scope_id()),
+                SocketAddr::V4(a) => panic!("{a}"),
+            })
+            .collect();
+        got.sort();
+        let want = [
+            ("fe80::1", lo),
+            ("ff02::42:1", lo),
+            ("ff02::42:2", lo),
+            ("ff02::42:3", 0),
+        ];
+        assert_eq!(got, want.map(|(ip, scope)| (ip.to_string(), scope)));
+    }
+
     /// A malformed entry fails with the `what()` pvxs's `SockEndpoint` throws.
     #[test]
     fn endpoint_parse_rejects_malformed() {
@@ -2462,6 +2605,16 @@ mod tests {
     #[test]
     fn server_tls_keychain_neither_set_is_none() {
         server_tls_keychain_is(None, None, None);
+    }
+
+    #[test]
+    fn an_empty_pvas_tls_keychain_keeps_the_server_off_the_shared_one() {
+        server_tls_keychain_is(Some(""), Some("/cli/client.p12"), None);
+    }
+
+    #[test]
+    fn a_tls_keychain_that_expands_to_nothing_is_still_named() {
+        server_tls_keychain_is(Some("$(EPICS_RS_AUDIT_UNSET)"), None, Some(""));
     }
 
     /// `split_keychain_spec` matches pvxs `ossl.cpp:223-229` (`tls`

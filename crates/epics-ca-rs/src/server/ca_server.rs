@@ -351,6 +351,9 @@ impl CaServerBuilder {
         // why the environment default moved down here.
         let build_reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("CaServerBuilder::build is awaited on a runtime");
+        #[cfg(feature = "experimental-rust-tls")]
+        let (tls, tls_paths) = resolve_tls(self.tls)
+            .map_err(|e| CaError::InvalidValue(format!("CA server TLS setup: {e}")))?;
         // The one place a database becomes a served database, whichever
         // side it came from.
         let (db, autosave_config, autosave_manager) = match self.served {
@@ -365,14 +368,6 @@ impl CaServerBuilder {
                 autosave_manager,
             }) => (db, autosave_config, autosave_manager),
         };
-        #[cfg(feature = "experimental-rust-tls")]
-        let tls = self.tls.and_then(|t| match t {
-            crate::tls::TlsConfig::Server(arc) => Some(Arc::new(std::sync::RwLock::new(arc))),
-            crate::tls::TlsConfig::Client(_) => {
-                tracing::warn!("client-side TlsConfig passed to CaServer; ignoring");
-                None
-            }
-        });
         let (conn_tx, _) = tokio::sync::broadcast::channel(64);
         let (acf_reload_tx, _) = tokio::sync::broadcast::channel(16);
         // C parity (caservertask.c:492-500): `ca_udp_port =
@@ -400,7 +395,7 @@ impl CaServerBuilder {
             #[cfg(feature = "experimental-rust-tls")]
             tls,
             #[cfg(feature = "experimental-rust-tls")]
-            tls_paths: std::sync::Mutex::new(tls_paths_from_env()),
+            tls_paths: Arc::new(std::sync::Mutex::new(tls_paths)),
             mdns_instance: self.mdns_instance,
             mdns_txt: self.mdns_txt,
             #[cfg(feature = "discovery-dns-update")]
@@ -594,7 +589,7 @@ pub struct CaServer {
     /// None when TLS was supplied via `with_tls(config)` rather than
     /// path-based env config.
     #[cfg(feature = "experimental-rust-tls")]
-    tls_paths: std::sync::Mutex<Option<TlsPaths>>,
+    tls_paths: Arc<std::sync::Mutex<Option<TlsPaths>>>,
     /// mDNS instance name to announce as. None disables announce.
     mdns_instance: Option<String>,
     /// Extra TXT key=value pairs for the mDNS announce.
@@ -843,15 +838,21 @@ impl CaServer {
     /// Install a TLS server config on a CaServer that was constructed
     /// via [`Self::from_parts`] (which can't accept a TLS config
     /// directly — `from_parts` is shared with non-TLS builds).
-    /// Idempotent; replaces any previously set config.
+    /// Idempotent; replaces any previously set config, and forgets the
+    /// files that one was read from.
     #[cfg(feature = "experimental-rust-tls")]
     pub fn set_tls(&mut self, tls: Arc<tokio_rustls::rustls::ServerConfig>) {
-        self.tls = Some(Arc::new(std::sync::RwLock::new(tls)));
+        let replaced = self.tls.replace(Arc::new(std::sync::RwLock::new(tls)));
+        if replaced.is_some()
+            && let Ok(mut paths) = self.tls_paths.lock()
+        {
+            *paths = None;
+        }
     }
 
     /// Record the cert/key/client-CA paths for later `reload_tls()`.
-    /// Builders that load via env (`tls_paths_from_env`) populate this
-    /// automatically; call this only when overriding programmatically.
+    /// A server that took its TLS setup from the environment has them
+    /// already; call this only when overriding programmatically.
     #[cfg(feature = "experimental-rust-tls")]
     pub fn set_tls_paths(&self, paths: TlsPaths) {
         if let Ok(mut g) = self.tls_paths.lock() {
@@ -859,8 +860,8 @@ impl CaServer {
         }
     }
 
-    /// Re-read the cert/key files registered via env or
-    /// `set_tls_paths`, build a fresh `ServerConfig`, and atomically
+    /// Re-read the files the TLS config was read from (or those of
+    /// `set_tls_paths`), build a fresh `ServerConfig`, and atomically
     /// swap it in. New TCP accepts use the fresh config immediately;
     /// already-handshaked connections keep their negotiated session
     /// until they close. The most common use is rotating certs
@@ -870,43 +871,11 @@ impl CaServer {
     /// load. The active config is left untouched on error.
     #[cfg(feature = "experimental-rust-tls")]
     pub fn reload_tls(&self) -> Result<(), String> {
-        let paths = {
-            let g = self.tls_paths.lock().map_err(|e| e.to_string())?;
-            g.clone()
-        };
-        let paths = paths.ok_or_else(|| "no TLS source paths registered".to_string())?;
-        let chain = crate::tls::load_certs(&paths.cert)
-            .map_err(|e| format!("loading {}: {e}", paths.cert.display()))?;
-        let key = crate::tls::load_private_key(&paths.key)
-            .map_err(|e| format!("loading {}: {e}", paths.key.display()))?;
-        let cfg = match paths.client_ca.as_ref() {
-            Some(ca) => {
-                let roots = crate::tls::load_root_store(ca)
-                    .map_err(|e| format!("loading client CA {}: {e}", ca.display()))?;
-                crate::tls::TlsConfig::server_mtls_from_pem(chain, key, roots)
-                    .map_err(|e| format!("mTLS server build: {e}"))?
-            }
-            None => crate::tls::TlsConfig::server_from_pem(chain, key)
-                .map_err(|e| format!("TLS server build: {e}"))?,
-        };
-        let new_arc = match cfg {
-            crate::tls::TlsConfig::Server(arc) => arc,
-            crate::tls::TlsConfig::Client(_) => {
-                return Err("expected server TlsConfig".into());
-            }
-        };
-        let slot = self
-            .tls
-            .as_ref()
-            .ok_or_else(|| "TLS was never enabled on this server".to_string())?;
-        match slot.write() {
-            Ok(mut w) => {
-                *w = new_arc;
-                metrics::counter!("ca_server_tls_reload_total").increment(1);
-                Ok(())
-            }
-            Err(e) => Err(format!("tls slot poisoned: {e}")),
-        }
+        let slot = self.tls.as_ref();
+        reload_tls_from(
+            slot.ok_or("TLS was never enabled on this server")?,
+            &self.tls_paths,
+        )
     }
 
     /// Subscribe to connection lifecycle events. Returns a broadcast
@@ -1168,24 +1137,7 @@ impl CaServer {
         let conn_events = self.conn_events.clone();
         let acf_reload_tx = self.acf_reload_tx.clone();
         #[cfg(feature = "experimental-rust-tls")]
-        let tls = match self.tls.clone() {
-            Some(slot) => Some(slot),
-            None => match crate::tls::server_from_env() {
-                Ok(Some(crate::tls::TlsConfig::Server(arc))) => {
-                    Some(Arc::new(std::sync::RwLock::new(arc)))
-                }
-                Ok(Some(crate::tls::TlsConfig::Client(_))) => {
-                    tracing::warn!("client-side TlsConfig produced by server_from_env; ignoring");
-                    None
-                }
-                Ok(None) => None,
-                Err(e) => {
-                    tracing::error!(error = %e,
-                        "EPICS_CAS_TLS_* configuration is invalid; starting in plaintext mode");
-                    None
-                }
-            },
-        };
+        let tls = self.tls.clone();
         #[cfg(feature = "experimental-rust-tls")]
         if tls.is_some() {
             tracing::warn!(
@@ -1433,47 +1385,13 @@ impl CaServer {
                 reactor.clone(),
             ));
 
-            // POST /reload-tls hook: re-read the cert/key paths and
-            // swap the inner ServerConfig Arc atomically. Available
-            // only when the server has TLS enabled and source paths.
             #[cfg(feature = "experimental-rust-tls")]
-            let state = if let (Some(slot), Some(paths)) = (
-                self.tls.clone(),
-                self.tls_paths.lock().ok().and_then(|g| g.clone()),
-            ) {
-                let paths = std::sync::Arc::new(paths);
-                let reload_tls_fn: Arc<dyn Fn() -> Result<(), String> + Send + Sync> =
-                    Arc::new(move || -> Result<(), String> {
-                        let chain = crate::tls::load_certs(&paths.cert)
-                            .map_err(|e| format!("loading {}: {e}", paths.cert.display()))?;
-                        let key = crate::tls::load_private_key(&paths.key)
-                            .map_err(|e| format!("loading {}: {e}", paths.key.display()))?;
-                        let cfg = match paths.client_ca.as_ref() {
-                            Some(ca) => {
-                                let roots = crate::tls::load_root_store(ca)
-                                    .map_err(|e| format!("loading {}: {e}", ca.display()))?;
-                                crate::tls::TlsConfig::server_mtls_from_pem(chain, key, roots)
-                                    .map_err(|e| format!("mTLS build: {e}"))?
-                            }
-                            None => crate::tls::TlsConfig::server_from_pem(chain, key)
-                                .map_err(|e| format!("TLS build: {e}"))?,
-                        };
-                        let new_arc = match cfg {
-                            crate::tls::TlsConfig::Server(arc) => arc,
-                            crate::tls::TlsConfig::Client(_) => {
-                                return Err("expected server TlsConfig".into());
-                            }
-                        };
-                        let mut w = slot
-                            .write()
-                            .map_err(|e| format!("tls slot poisoned: {e}"))?;
-                        *w = new_arc;
-                        metrics::counter!("ca_server_tls_reload_total").increment(1);
-                        Ok(())
-                    });
-                state.with_reload_tls(reload_tls_fn)
-            } else {
-                state
+            let state = match self.tls.clone() {
+                Some(slot) => {
+                    let paths = self.tls_paths.clone();
+                    state.with_reload_tls(Arc::new(move || reload_tls_from(&slot, &paths)))
+                }
+                None => state,
             };
 
             let st = state.clone();
@@ -1558,28 +1476,46 @@ impl CaServer {
     }
 }
 
-/// Cert / key / optional-client-CA paths retained on the server so
-/// `reload_tls()` can re-read them. Used internally; populated from
-/// the env-var path or via the (currently unused) builder hook.
 #[cfg(feature = "experimental-rust-tls")]
-#[derive(Debug, Clone)]
-pub struct TlsPaths {
-    pub cert: std::path::PathBuf,
-    pub key: std::path::PathBuf,
-    pub client_ca: Option<std::path::PathBuf>,
+pub use crate::tls::TlsPaths;
+
+/// The config every accept reads; a reload swaps it.
+#[cfg(feature = "experimental-rust-tls")]
+type TlsSlot = Arc<std::sync::RwLock<Arc<tokio_rustls::rustls::ServerConfig>>>;
+
+/// The TLS this server serves: `given`, or else the environment's, with the
+/// files it was read from. `None` only when neither asks for TLS.
+#[cfg(feature = "experimental-rust-tls")]
+fn resolve_tls(
+    given: Option<crate::tls::TlsConfig>,
+) -> Result<(Option<TlsSlot>, Option<TlsPaths>), crate::tls::TlsError> {
+    let (config, paths) = match given {
+        Some(given) => (Some(given.into_server()?), None),
+        None => {
+            let paths = TlsPaths::from_env()?;
+            (paths.as_ref().map(TlsPaths::load).transpose()?, paths)
+        }
+    };
+    let slot = config.map(|c| Arc::new(std::sync::RwLock::new(c)));
+    Ok((slot, paths))
 }
 
+/// Read `paths` again into `slot`: `reload_tls` and POST /reload-tls.
 #[cfg(feature = "experimental-rust-tls")]
-fn tls_paths_from_env() -> Option<TlsPaths> {
-    let cert = epics_base_rs::runtime::env::get("EPICS_CAS_TLS_CERT_FILE")?.into();
-    let key = epics_base_rs::runtime::env::get("EPICS_CAS_TLS_KEY_FILE")?.into();
-    let client_ca =
-        epics_base_rs::runtime::env::get("EPICS_CAS_TLS_CLIENT_CA_FILE").map(Into::into);
-    Some(TlsPaths {
-        cert,
-        key,
-        client_ca,
-    })
+fn reload_tls_from(
+    slot: &TlsSlot,
+    paths: &std::sync::Mutex<Option<TlsPaths>>,
+) -> Result<(), String> {
+    let paths = paths.lock().map_err(|e| e.to_string())?.clone();
+    let config = paths
+        .ok_or("no TLS source paths registered")?
+        .load()
+        .map_err(|e| e.to_string())?;
+    *slot
+        .write()
+        .map_err(|e| format!("tls slot poisoned: {e}"))? = config;
+    metrics::counter!("ca_server_tls_reload_total").increment(1);
+    Ok(())
 }
 
 /// Resolve an audit logger from environment variables. The default
@@ -1945,7 +1881,9 @@ mod tls_paths_tests {
             own_process::set_in_own_process("EPICS_CAS_TLS_CERT_FILE", cert);
             own_process::set_in_own_process("EPICS_CAS_TLS_KEY_FILE", key);
         }
-        let paths = tls_paths_from_env().expect("cert and key are set");
+        let paths = TlsPaths::from_env()
+            .expect("a complete setup")
+            .expect("cert and key are set");
         assert_eq!(paths.cert.as_os_str(), cert);
         assert_eq!(paths.key.as_os_str(), key);
         assert_eq!(paths.client_ca, None);

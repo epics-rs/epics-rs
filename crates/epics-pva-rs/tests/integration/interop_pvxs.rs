@@ -65,6 +65,9 @@ mod monitor_seed_mask;
 #[path = "interop_pvxs_mods/monitor_stream.rs"]
 mod monitor_stream;
 #[cfg(unix)]
+#[path = "interop_pvxs_mods/monitor_type_change.rs"]
+mod monitor_type_change;
+#[cfg(unix)]
 #[path = "interop_pvxs_mods/pipeline_r1.rs"]
 mod pipeline_r1;
 #[cfg(unix)]

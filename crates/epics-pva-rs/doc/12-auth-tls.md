@@ -17,11 +17,10 @@ PVA has a two-stage authentication model:
 
 | Module | Role |
 |--------|------|
-| `auth/mod.rs` | `ClientCredentials` types; `osd_get_roles()`, the server's group lookup |
+| `auth/mod.rs` | `osd_get_roles()`, the server's group lookup; `ClientTls`, what a client does about TLS |
 | `auth/tls.rs` | `TlsClientConfig` / `TlsServerConfig`, env-driven loaders |
-| `client_native/conn.rs` (legacy, deleted) — was the dev-time TLS test harness | removed in v0.10.5 |
 | `client_native/server_conn.rs::connect_tls` | client-side `pvas://` TCP wrapper |
-| `server_native/runtime.rs::PvaServerConfig::tls` | server-side TLS config slot |
+| `server_native/config.rs` | `ClientCredentials`; `PvaServerConfig::tls`, the server-side TLS config slot |
 
 ## CONNECTION_VALIDATION
 
@@ -55,59 +54,62 @@ For `"anonymous"`, no payload follows the method string. The server
 still gets the connection's peer-addr for logging.
 
 For `"x509"` (when mTLS is in effect), the payload is empty: the
-server-side identity comes from the verified client cert, surfaced
-on the TLS layer (`auth/tls.rs::identity_from_cert`).
+server-side identity comes from the verified client cert
+(`TlsServerConfig::peer_credentials`): the account is the CommonName of
+the client's certificate, the authority that of the root in
+`trust_roots` it was verified against.
 
 ## TLS (transport layer)
 
 | Direction | Knob |
 |-----------|------|
-| Client opt-in | `PvaClientBuilder::with_tls(Arc<TlsClientConfig>)` or `EPICS_PVA_TLS_CERT/KEY/CA` env vars |
-| Server opt-in | `PvaServerConfig::tls = Some(Arc<TlsServerConfig>)` or `EPICS_PVAS_TLS_CERT/KEY` |
-| mTLS policy | `EPICS_PVAS_TLS_CLIENT_CERT = none / optional / require` |
-| Disable | `EPICS_PVA_TLS_DISABLE=YES` (client-side override) |
+| Client, every connection | `PvaClientBuilder::with_tls(Arc<TlsClientConfig>)` |
+| Client, offered to servers that have it | `EPICS_PVA_TLS_KEYCHAIN`, `EPICS_PVA_TLS_CA_KEYCHAIN` |
+| Server opt-in | `PvaServerConfig::tls = Some(Arc<TlsServerConfig>)`, or `EPICS_PVAS_TLS_KEYCHAIN` with `PvaServerConfig::with_env` |
+| mTLS policy | `EPICS_PVAS_TLS_OPTIONS=client_cert=optional` or `client_cert=require` |
+| Refuse plaintext | `PvaServerConfig::disable_plaintext`, or `EPICS_PVAS_TLS_OPTIONS=disable_plaintext=true` |
+| Disable | `EPICS_PVA_TLS_DISABLE=YES`, server and client |
 
-When the server is configured with TLS, beacons advertise `proto =
-"tls"` and search responses set the same; clients that built without
-TLS skip these on search.
+A server with TLS answers a search that offers `tls` with `tls` and
+the TLS port, and one that offers only `tcp` with `tcp` and the
+plaintext port. A UDP search finds nothing when it offers neither, or
+only `tcp` to a server with `disable_plaintext`; the same search over
+a connection to the server is answered with the transport its beacons
+name. Beacons name the plaintext port, and the TLS port only when
+there is no plaintext one.
 
 ### Loading
 
-`auth/tls.rs::client_from_env()` and `server_from_env()` read the
-env vars, load the cert + key files (PEM), build a `rustls::*Config`,
-and return an `Arc`-wrapped handle. Failures are typed errors (not
-panics); CLIs surface them with `--verbose` traces.
-
-### Capability tokens (server-side, behind feature flag)
-
-When the `cap-tokens` feature is enabled on the downstream side, the
-client's `CLIENT_NAME` payload may begin with `cap:<token>`. The
-server's installed `TokenVerifier` validates the token and the
-resolved subject becomes the ACF-matched username. Unverifiable
-tokens are logged and replaced with an `unverified:` sentinel that
-ACF rules can deliberately deny. Plain (non-`cap:`) usernames pass
-through unchanged.
+`auth::load_client_config()` and `load_server_config()` read the
+[env vars](08-environment.md#tls), load the keychain (PEM or PKCS#12) and
+build a `rustls::*Config`; `Ok(None)` means none is named.
+`PvaClient::builder` and `PvaServerConfig::with_env` call them. A keychain
+that is named but cannot be loaded never means plaintext: `with_env` and
+`PvaClientBuilder::try_build` return the error, every operation of a client
+from `build()` fails with it, and the command-line tools print it and exit
+with 1.
 
 ## Threading
 
 TLS handshake is synchronous-async (`tokio_rustls::TlsConnector` /
 `TlsAcceptor`). Each accept spawns a task that runs the handshake
-before delegating to `handle_client`. Existing clients continue to
+before delegating to `handle_connection_io`. Existing clients continue to
 serve traffic while new TLS handshakes are in flight on other
 threads — the TLS handshake is per-accept, not per-server.
 
 ## Mixed environments
 
-`pva-rs` server can serve plaintext and TLS clients on different
-ports — bind two `PvaServer`s with the same `Arc<source>` and
-different `PvaServerConfig`s. The shared source means both hand out
-the same data; the config carries the bind / TLS independently.
+A server with TLS serves plaintext and TLS clients at once: both on
+`tcp_port`, which looks at a client's first byte to tell them apart,
+and TLS alone on `tls_port` when that is another port. An interface whose
+TCP port is `tls_port` serves both on that one port, so `tls_port = tcp_port`
+needs a single port open in a firewall. If `tls_port` is taken on any
+interface, the server logs a warning and serves TLS on one free port of every
+interface, which its search replies name. With `disable_plaintext` both ports serve
+TLS alone. A TLS-only port gives a client `tls_handshake_timeout` to
+complete its handshake; `tcp_port` takes one that has sent nothing for
+100 ms for a plaintext client. `PvaServerConfig::tcp_listeners` gives the
+addresses a server will ask for.
 
-## Reload
-
-`PvaServer::reload_tls_from_env()` (when wired up via
-`PvaServerConfig::tls_paths`) re-reads cert + key from disk and
-swaps the active `Arc<rustls::ServerConfig>` in place. Existing
-connections continue with their pinned config; only new accepts see
-the swap. Mirrors pvxs `Server::reloadTLS` at the swap-while-running
-granularity.
+A changed keychain takes effect when the server or client is started
+again.

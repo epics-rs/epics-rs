@@ -48,10 +48,17 @@ use crate::pvdata::encode::{
 };
 use crate::pvdata::{FieldDesc, NoConvert, PvField, RpcReply};
 
+use super::accepted::TxLimit;
 use super::config::PvaServerConfig;
+use super::monitor_filter::{Filtered, MonitorFilter};
 use super::monitor_turn::{MonitorTurn, Phase, Turn, TurnInput};
 use super::search::Claims;
-use super::source::{ChannelControl, ChannelInvalidator, DynSource, MonitorStream, OpError};
+use super::search_engine::{Transports, serves_plaintext};
+use super::shared_pv::{SealQueue, SquashTail};
+use super::source::{
+    ChannelControl, ChannelInvalidator, DynSource, FlatRead, MonitorStream, OpError,
+};
+use super::update_queue::{QueueBudget, UpdateQueue};
 use crate::liveness_clock::LivenessClock;
 
 // The accept loop moved to `super::accept` (RTEMS phase 6 item 7 stage A);
@@ -70,32 +77,13 @@ pub use super::accept::{run_tcp_server, run_tcp_server_on_listener, run_tcp_serv
 // `serverconn.h:141` `nextSID=0x07050301`, a per-connection counter.
 const FIRST_SID: u32 = 0x0705_0301;
 
+/// How many ended PUTs a connection keeps the type of (`EndedPuts`).
+const ENDED_PUTS_KEPT: usize = 1024;
+
 // serverChannelID sentinel in a CREATE_CHANNEL failure reply. pvxs
 // uses `sid = -1` (serverchan.cpp:273/338) and wires it as 0xFFFFFFFF.
-// `alloc_sid` never hands this value out, so it cannot alias a live id.
+// `ChannelTable::alloc_sid` never hands this value out, so it cannot alias a live id.
 const CREATE_CHANNEL_NO_SID: u32 = u32::MAX;
-
-/// Allocate the SID for a channel about to be inserted into `channels`:
-/// the next value of the connection's counter that is neither live nor the
-/// failure sentinel, or `None` when the table cannot hold another channel.
-/// pvxs `serverchan.cpp:285-293`: refuse with "Too many Server channels"
-/// when `chanBySID` is full, else `do { sid = nextSID++; } while` the SID
-/// is in use. Called by the read loop at insert time — the one owner of
-/// `channels` — so a SID is checked against the live set it will join.
-fn alloc_sid(next: &mut u32, channels: &ChannelTable) -> Option<u32> {
-    // Every value but the sentinel is a candidate; a table holding all of
-    // them has no free SID and the skip loop below would never end.
-    if channels.len() >= u32::MAX as usize {
-        return None;
-    }
-    loop {
-        let sid = *next;
-        *next = next.wrapping_add(1);
-        if sid != CREATE_CHANNEL_NO_SID && !channels.contains_key(&sid) {
-            return Some(sid);
-        }
-    }
-}
 
 /// A pvxs `ServerConn::logRemote()` diagnostic emitted during MONITOR
 /// INIT option negotiation (`servermon.cpp:529,542,567,572`) when an
@@ -304,208 +292,6 @@ fn clamp_watermarks(levels: Option<(usize, usize)>, ack_at: Option<u32>) -> Opti
     }
 }
 
-/// Wrap a PVA monitor event's `PvField` in the CA-side
-/// [`FilteredMonitorEvent`](epics_base_rs::server::database::filters::FilteredMonitorEvent) shape so it can flow through the shared
-/// channel filter framework. The CA filters operate on a Snapshot
-/// (value + STAT/SEVR + time); the PVA monitor stream carries a
-/// PvField tree that contains those same fields under nested
-/// `value`/`alarm`/`timeStamp` members (NTScalar / NTNDArray shape).
-///
-/// Currently extracts:
-/// * The value leaf as an `EpicsValue` — scalar OR array. Arrays are
-///   carried losslessly so the `arr` transformation filter
-///   sees the real array to slice. Returns `None` (fails closed) when
-///   the leaf has no faithful `EpicsValue` representation — the
-///   previous `Double(0.0)` fallback fabricated a stand-in value that
-///   corrupted the emitted frame (see below).
-/// * The mask is always set to `EventMask::VALUE` because PVA's
-///   monitor stream does not carry the CA-style ALARM/PROPERTY
-///   discriminator at this layer — the field bitset already encodes
-///   which subfields changed.
-///
-/// The transformed event is bridged back to the wire by
-/// [`apply_filter_transform`].
-///
-/// Returns `None` when the value leaf cannot be carried faithfully:
-/// PVA `Boolean`, signed `Byte`, `UShort`, and `UInt` (and their
-/// arrays) have no DBR-type counterpart in the `EpicsValue` model the
-/// filter engine operates on. The earlier `unwrap_or(Double(0.0))`
-/// turned that gap into silent corruption — a filtered
-/// `NTScalar<Boolean(true)>` was emitted as `false`, and a filtered
-/// `uint[]`/`ushort[]` monitor was coerced to an empty array. The
-/// single owner [`apply_monitor_filter_chain`] turns `None` into a
-/// monitor error rather than emit fabricated data.
-fn pv_field_to_filter_event(
-    value: &PvField,
-) -> Option<epics_base_rs::server::database::filters::FilteredMonitorEvent> {
-    use epics_base_rs::server::database::filters::FilteredMonitorEvent;
-    use epics_base_rs::server::pv::MonitorEvent;
-    use epics_base_rs::server::recgbl::EventMask;
-    use epics_base_rs::server::snapshot::Snapshot;
-    use std::time::SystemTime;
-
-    let val = crate::leaf_convert::pv_leaf_to_epics_value(value)?;
-    Some(FilteredMonitorEvent::new(MonitorEvent::read_log(
-        &mut Snapshot::new(val, 0, 0, SystemTime::UNIX_EPOCH),
-        EventMask::VALUE,
-    )))
-}
-
-/// bridge a filter-chain-transformed `FilteredMonitorEvent`
-/// back to the wire `PvField`. Substitutes the transformed value leaf
-/// into the original monitor `PvField` (looking through an NT-style
-/// `value` member) so transformation filters such as `arr` (array
-/// slice) and `ts` actually change the emitted payload.
-///
-/// Returns `None` when the transformed value cannot be represented
-/// in the original wire shape — the caller treats that as a filter
-/// incompatible with the negotiated monitor descriptor.
-fn apply_filter_transform(
-    original: &PvField,
-    transformed: &epics_base_rs::types::EpicsValue,
-) -> Option<PvField> {
-    let new_leaf = crate::leaf_convert::epics_value_to_pv_leaf(transformed);
-    substitute_value_leaf(original, new_leaf)
-}
-
-/// Outcome of running the server-side monitor filter chain on one value.
-///
-/// Centralises the three-way result so the **initial-snapshot path and
-/// the update loop apply the chain identically** — finding #2: the
-/// initial frame previously went straight to `build_monitor_payload`,
-/// so a `record._options._filter` (e.g. `arr`) sliced every update but
-/// not the first frame.
-enum MonitorFilterOutcome {
-    /// Empty chain, or a pass/drop-only filter that passed: emit the
-    /// value unchanged.
-    Pass,
-    /// A gating filter (`dbnd` / `dec` / `sync`) dropped this event.
-    Drop,
-    /// A transformation filter (`arr` / `ts`) produced a new value.
-    Transformed(PvField),
-    /// The filter cannot honor the negotiated monitor descriptor, for
-    /// one of two reasons: the inbound value leaf has no faithful
-    /// `EpicsValue` representation for the filter engine (forward
-    /// fail-closed — never fabricate a stand-in), or the filter
-    /// rewrote the leaf to a type that does not match the descriptor's
-    /// value-leaf type (backward fail-closed — never coerce a wrong
-    /// type onto the wire). Either way the subscription emits a monitor
-    /// error rather than a corrupted frame.
-    DescriptorMismatch,
-}
-
-/// Run the server-side channel-filter chain on one monitor value. The
-/// single owner of "apply the filter to an outbound frame", shared by
-/// every emission point so a frame is never emitted unfiltered while a
-/// sibling frame is filtered. An empty chain is a no-op pass-through.
-fn apply_monitor_filter_chain(
-    filters: &epics_base_rs::server::database::filters::FilterChain,
-    value: &PvField,
-    intro: &FieldDesc,
-) -> MonitorFilterOutcome {
-    if filters.is_empty() {
-        return MonitorFilterOutcome::Pass;
-    }
-    // Forward bridge: a value leaf the DBR filter engine cannot carry
-    // faithfully fails closed here — no `Double(0.0)` stand-in.
-    let Some(fev) = pv_field_to_filter_event(value) else {
-        return MonitorFilterOutcome::DescriptorMismatch;
-    };
-    match filters.apply(fev) {
-        None => MonitorFilterOutcome::Drop,
-        Some(transformed) => {
-            // Backward bridge: a filter may rewrite the value leaf to a
-            // different type (e.g. `ts` replaces the value with a
-            // timestamp `Int64`/`Double`/`String`). The substituted
-            // leaf MUST match the negotiated descriptor's value-leaf
-            // type EXACTLY — scalar type, or array element type. A
-            // struct_id-only check let a type-changed NT `value` member
-            // reach the encoder's coercing fallback.
-            let posted = transformed.event.value();
-            match posted
-                .as_value()
-                .and_then(|v| apply_filter_transform(value, v))
-            {
-                Some(tv) if transformed_leaf_fits_descriptor(&tv, intro) => {
-                    MonitorFilterOutcome::Transformed(tv)
-                }
-                _ => MonitorFilterOutcome::DescriptorMismatch,
-            }
-        }
-    }
-}
-
-/// Replace the value leaf of `original` with `new_leaf`. For an
-/// NT-style structure the `value` member is replaced in place;
-/// for a bare scalar/array the whole field is replaced.
-fn substitute_value_leaf(original: &PvField, new_leaf: PvField) -> Option<PvField> {
-    match original {
-        PvField::Scalar(_) | PvField::ScalarArray(_) | PvField::ScalarArrayTyped(_) => {
-            Some(new_leaf)
-        }
-        PvField::Structure(s) => {
-            let mut out = s.clone();
-            let slot = out.fields.iter_mut().find(|(k, _)| k == "value")?;
-            slot.1 = new_leaf;
-            Some(PvField::Structure(out))
-        }
-        _ => None,
-    }
-}
-
-/// The value leaf of a monitor value, looking through an NT-style
-/// structure's `value` member. Mirrors [`substitute_value_leaf`]'s
-/// notion of "the leaf a transformation filter replaces".
-fn value_leaf_of(field: &PvField) -> Option<&PvField> {
-    match field {
-        PvField::Scalar(_) | PvField::ScalarArray(_) | PvField::ScalarArrayTyped(_) => Some(field),
-        PvField::Structure(s) => s
-            .fields
-            .iter()
-            .find_map(|(k, v)| (k == "value").then_some(v)),
-        _ => None,
-    }
-}
-
-/// The value-leaf descriptor of a monitor descriptor, looking through
-/// an NT-style structure's `value` member — the descriptor-side mirror
-/// of [`value_leaf_of`].
-fn value_leaf_desc_of(desc: &FieldDesc) -> Option<&FieldDesc> {
-    match desc {
-        FieldDesc::Scalar(_) | FieldDesc::ScalarArray(_) => Some(desc),
-        FieldDesc::Structure { fields, .. } => {
-            fields.iter().find_map(|(k, d)| (k == "value").then_some(d))
-        }
-        _ => None,
-    }
-}
-
-/// True iff a filter-transformed value's leaf fits the negotiated
-/// monitor descriptor's value-leaf type EXACTLY (scalar type, or array
-/// element type). This is the gate that keeps a filter from emitting a
-/// frame whose value-leaf type differs from the descriptor the channel
-/// was opened with.
-///
-/// [`crate::pvdata::value_matches_descriptor`] compares only
-/// `struct_id` for an NT structure and only the array *shape* for an
-/// array, so a `ts` filter that rewrites an `NTScalar<Double>` value to
-/// an `Int64` timestamp passed that looser check and reached the
-/// encoder's coercing fallback. An empty array carries no element type
-/// and cannot corrupt data, so it always fits.
-fn transformed_leaf_fits_descriptor(value: &PvField, desc: &FieldDesc) -> bool {
-    let (Some(leaf), Some(leaf_desc)) = (value_leaf_of(value), value_leaf_desc_of(desc)) else {
-        return false;
-    };
-    match (leaf, leaf_desc) {
-        (PvField::Scalar(sv), FieldDesc::Scalar(st)) => sv.scalar_type() == *st,
-        (PvField::ScalarArray(items), FieldDesc::ScalarArray(st)) => {
-            items.iter().all(|it| it.scalar_type() == *st)
-        }
-        (PvField::ScalarArrayTyped(t), FieldDesc::ScalarArray(st)) => t.scalar_type() == *st,
-        _ => false,
-    }
-}
-
 /// Read `record._options._filter` from a decoded pvRequest. The value
 /// must be a string carrying the same channel-filter JSON syntax used
 /// on the CA side (e.g.
@@ -704,8 +490,8 @@ fn monitor_pipeline_options(
     // monitor got a spurious Warn plus the default depth (R10-32). A negative
     // or oversized integer WRAPS through the uint64 cast and the uint32
     // narrowing rather than being refused (`Int(-1)` → `0xFFFF_FFFF`), which is
-    // a valid — enormous — limit; the monitor queue grows lazily, so a hostile
-    // value costs no memory until the events actually arrive.
+    // a valid — enormous — limit; what the updates queued under it may hold is
+    // bounded in bytes ([`MONITOR_QUEUE_BYTES`](super::update_queue::MONITOR_QUEUE_BYTES)).
     let queue_size = queue_size_field.and_then(|v| crate::pvdata::convert::as_u32(v).ok());
     // pvxs `servermon.cpp:554` — `record._options.ackAny`. Parsed only
     // for an enabled pipeline (`ackAt` is meaningless without one).
@@ -790,43 +576,69 @@ impl std::fmt::Debug for ChannelState {
     }
 }
 
-/// One operation INIT not yet answered because a source has yet to answer
-/// it. See [`ChannelState::parked`].
+/// A request not yet answered because a source has yet to answer it. See
+/// [`ChannelState::parked`].
 #[derive(Debug)]
-struct ParkedOp {
-    parked_for: ParkedFor,
-    kind: OpKind,
-    /// INIT subcommand, kept for the refusal reply: a source that answers
-    /// "no descriptor, ever" still owes this op an error, and the reply
-    /// echoes the subcommand it arrived with.
-    subcmd: u8,
-    /// Ends the wait when this entry is dropped.
-    wait: Option<OpEnd>,
-}
-
-impl ParkedOp {
-    fn end_wait(&self) -> Option<OpEnded> {
-        self.wait.as_ref().map(OpEnd::end)
-    }
-}
-
-/// What a parked op waits for, and what it resumes from.
-#[derive(Debug)]
-enum ParkedFor {
-    /// Its channel's descriptor. The INIT frame verbatim, replayed through
-    /// its own handler once the descriptor lands — so the parked path
-    /// negotiates the pvRequest, the field mask and the op state through
-    /// exactly the same code the unparked path did, never a second
-    /// transcription of it.
-    Intro(Frame),
+enum ParkedOp {
+    /// It needs its channel's descriptor, which the channel has one
+    /// [`IntroWait`] for however many requests need it. They are answered in
+    /// `arrival` order.
+    Intro { arrival: u64, request: IntroRequest },
     /// Its source's open, `open_put` for a PUT and the subscription for a
     /// MONITOR: the op the INIT built, answered once the open finishes
     /// ([`answer_put_open`], [`answer_monitor_open`]).
-    Open(Box<OpState>),
+    Open {
+        op: Box<OpState>,
+        subcmd: u8,
+        /// Ends the open when this entry is dropped.
+        wait: OpEnd,
+    },
 }
 
-/// A parked op's wait finished, sent from the waiting task back to the read
-/// loop that owns the channel table.
+impl ParkedOp {
+    /// `None` for a descriptor wait, which is the channel's.
+    fn end_wait(&self) -> Option<OpEnded> {
+        match self {
+            Self::Intro { .. } => None,
+            Self::Open { wait, .. } => Some(wait.end()),
+        }
+    }
+}
+
+/// A request that needs its channel's descriptor, decoded in full when it
+/// arrives: a later one may refer to a type it defined.
+#[derive(Debug)]
+enum IntroRequest {
+    /// [`open_op`] goes on from it.
+    Init(OpInit),
+    GetField,
+}
+
+/// A channel's one wait for its descriptor, there only while a request is
+/// parked for it.
+#[derive(Debug)]
+struct IntroWait {
+    /// Tells this wait's answer from another's.
+    id: u64,
+    /// Ends the wait when dropped.
+    end: OpEnd,
+}
+
+/// An operation INIT, decoded in full when it arrives.
+#[derive(Debug)]
+struct OpInit {
+    kind: OpKind,
+    sid: u32,
+    ioid: u32,
+    subcmd: u8,
+    req_desc: Option<Arc<FieldDesc>>,
+    req_value: Option<Arc<PvField>>,
+    /// See [`parse_monitor_init_nack`].
+    initial_nack: Option<u32>,
+}
+
+/// A source's answer that parked requests wait for, sent from the waiting
+/// task back to the read loop that owns the channel table.
 #[derive(Debug)]
 enum ParkReady {
     Intro(IntroReady),
@@ -916,7 +728,41 @@ impl std::fmt::Debug for SubscribeOutcome {
 struct OpenedMonitor {
     /// The ACL version the open's access check was taken at.
     checked_at: u64,
+    /// The source's watermarks, clamped once here so the subscriber (LOW)
+    /// and the ACK dispatch (HIGH) read the same pair.
+    wm_levels: Option<(usize, usize)>,
+    end: Arc<MonitorOpEnd>,
     seed: MonitorSeed,
+}
+
+/// The one way a MONITOR op ends, whoever ends it: its channel's
+/// [`ChannelControl::close`] at the source's call, or [`MonitorStartControl`]
+/// for the read loop.
+struct MonitorOpEnd {
+    turn: Arc<MonitorTurn>,
+    /// The source's own queue, when the op sends from it directly.
+    queue: Option<Arc<dyn SealQueue>>,
+}
+
+impl MonitorOpEnd {
+    fn new(turn: Arc<MonitorTurn>, queue: Option<Arc<dyn SealQueue>>) -> Arc<Self> {
+        Arc::new(Self { turn, queue })
+    }
+
+    /// The queue is sealed first: an ended op still sends what its queue
+    /// holds, which must be what the source posted before the end.
+    fn end(&self, input: TurnInput) {
+        if let Some(queue) = &self.queue {
+            queue.seal();
+        }
+        self.turn.apply(input);
+    }
+}
+
+impl SealQueue for MonitorOpEnd {
+    fn seal(&self) {
+        self.end(TurnInput::End);
+    }
 }
 
 /// The raw path's subscription when the op takes whole frames and its
@@ -974,14 +820,13 @@ fn monitor_create_implied() -> OpError {
     OpError::failed("Monitor Create implied error")
 }
 
-/// A parked op's descriptor answer.
+/// The answer to a channel's [`IntroWait`].
 #[derive(Debug)]
 struct IntroReady {
     sid: u32,
-    ioid: u32,
-    /// `None` is the source's permanent answer — no descriptor will come —
-    /// and the parked op is refused. It is NOT "not yet": a source that
-    /// can publish later suspends inside `await_introspection` instead.
+    wait: u64,
+    /// `None` refuses the requests: no descriptor will come. A source that
+    /// can publish one later waits inside `await_introspection` instead.
     desc: Option<Arc<FieldDesc>>,
 }
 
@@ -999,8 +844,9 @@ impl Drop for AbortOnDrop {
 /// Ends an operation's producer — a hosted MONITOR subscriber, a data-phase
 /// body, a parked op's wait — when dropped: the producer gets one more poll
 /// and is then dropped ([`UntilEnd`]), and a frame that poll left waiting
-/// for the writer is sent ([`Owed`]); a subscriber's goes with it
-/// ([`SrvTx::reserve`]).
+/// for the writer is sent ([`Owed`]). A subscriber may have more than one
+/// left: it is polled on for as long as only the writer holds it up
+/// ([`SrvTx::turn`]).
 ///
 /// That last poll sends what its source finished before the end: a post, a
 /// closed stream's FINISH, a completed put. pvxs queues each of those on the
@@ -1011,19 +857,67 @@ struct OpEnd(Arc<OpEndState>);
 
 #[derive(Debug, Default)]
 struct OpEndState {
-    asked: std::sync::atomic::AtomicU8,
+    /// [`Self::LAST_POLL`], [`Self::DEAD`], [`Self::ADOPTED`] and
+    /// [`Self::ENDED`], each set once.
+    state: std::sync::atomic::AtomicU8,
     producer: futures_util::task::AtomicWaker,
-    ended: std::sync::atomic::AtomicBool,
     waiter: futures_util::task::AtomicWaker,
+    /// The producer's latest poll left it waiting for [`SrvTx::turn`].
+    needs_turn: std::sync::atomic::AtomicBool,
+    /// The producer queued a frame in this poll.
+    sent: std::sync::atomic::AtomicBool,
+    /// The writer's, when it runs the producer, and the producer's place
+    /// there once the writer adopted it.
+    host: Option<Arc<HostQueue>>,
+    seat: std::sync::OnceLock<SeatKey>,
 }
 
 impl OpEndState {
-    const RUNNING: u8 = 0;
     const LAST_POLL: u8 = 1;
     const DEAD: u8 = 2;
+    const ADOPTED: u8 = 4;
+    const ENDED: u8 = 8;
+
+    fn hosted(host: Arc<HostQueue>) -> Self {
+        Self {
+            host: Some(host),
+            ..Self::default()
+        }
+    }
+
+    fn is(&self, state: u8) -> bool {
+        self.state.load(Ordering::Acquire) & state != 0
+    }
+
+    /// The one writer of `state`: with it under the host's lock, a producer
+    /// joins [`HostedTurns::ended`] in the step that finds it adopted and
+    /// asked to end.
+    fn set(&self, state: u8) {
+        let Some(host) = &self.host else {
+            self.state.fetch_or(state, Ordering::AcqRel);
+            return;
+        };
+        let ending = |state: u8| {
+            state & Self::ADOPTED != 0
+                && state & (Self::LAST_POLL | Self::DEAD) != 0
+                && state & Self::ENDED == 0
+        };
+        let writer = {
+            let mut turns = host.lock();
+            let before = self.state.fetch_or(state, Ordering::AcqRel);
+            if ending(before) || !ending(before | state) {
+                return;
+            }
+            turns.ended.extend(self.seat.get());
+            turns.writer.take()
+        };
+        if let Some(writer) = writer {
+            writer.wake();
+        }
+    }
 
     fn ask(&self, how: u8) {
-        self.asked.fetch_max(how, Ordering::AcqRel);
+        self.set(how);
         self.producer.wake();
     }
 }
@@ -1080,7 +974,7 @@ impl std::future::Future for OpEnded {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<()> {
         self.0.waiter.register(cx.waker());
-        if self.0.ended.load(Ordering::Acquire) {
+        if self.0.is(OpEndState::ENDED) {
             std::task::Poll::Ready(())
         } else {
             std::task::Poll::Pending
@@ -1088,9 +982,9 @@ impl std::future::Future for OpEnded {
     }
 }
 
-/// `body` until it finishes or has had one poll after its [`OpEnd`] dropped,
-/// then the frames it was dropped holding ([`Owed`]); after
-/// [`OpEnd::kill`], neither.
+/// `body` until it finishes or, once its [`OpEnd`] dropped, a poll leaves it
+/// waiting for anything but the writer's room; then the frames it was dropped
+/// holding ([`Owed`], [`OwedReply`]). After [`OpEnd::kill`], neither.
 struct UntilEnd<F> {
     body: Option<F>,
     owed: Option<OwedSend>,
@@ -1120,12 +1014,12 @@ impl<F> UntilEnd<F> {
     }
 
     fn finish(&mut self) {
-        self.end.ended.store(true, Ordering::Release);
+        self.end.set(OpEndState::ENDED);
         self.end.waiter.wake();
     }
 }
 
-/// The rest of an [`Owed`] frame's send.
+/// The rest of an [`Owed`] or [`OwedReply`] frame's send.
 type OwedSend = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 thread_local! {
@@ -1133,14 +1027,26 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// While it lives, an [`Owed`] dropped on this thread hands its frame here
-/// instead of dropping it.
+/// While it lives, an [`Owed`] or [`OwedReply`] dropped on this thread hands
+/// its frame here instead of dropping it.
 struct Ending;
 
 impl Ending {
     fn begin() -> Self {
         ENDING.with(|ending| *ending.borrow_mut() = Some(Vec::new()));
         Self
+    }
+
+    /// Hand `send` to the [`Ending`] on this thread, if one lives.
+    fn owe<F>(send: impl FnOnce() -> F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let _ = ENDING.try_with(|ending| {
+            if let Some(owed) = ending.borrow_mut().as_mut() {
+                owed.push(Box::pin(send()));
+            }
+        });
     }
 
     fn owed(self) -> Vec<OwedSend> {
@@ -1177,12 +1083,115 @@ impl Owed<'_> {
 impl Drop for Owed<'_> {
     fn drop(&mut self) {
         if let Some(frame) = self.frame.take() {
-            let tx = self.tx.clone();
-            let _ = ENDING.try_with(|ending| {
-                if let Some(owed) = ending.borrow_mut().as_mut() {
-                    owed.push(Box::pin(async move {
-                        let _ = tx.send(frame).await;
-                    }));
+            Ending::owe(|| {
+                let tx = self.tx.clone();
+                async move {
+                    let _ = tx.send(frame).await;
+                }
+            });
+        }
+    }
+}
+
+/// The answer to one EXEC: the source's messages, then the reply, as one
+/// frame for the writer, so that neither can be sent without the other.
+struct ExecReply {
+    frame: Vec<u8>,
+    ok: bool,
+}
+
+impl ExecReply {
+    fn done(frame: Vec<u8>) -> Self {
+        Self { frame, ok: true }
+    }
+
+    fn error(kind: OpKind, ioid: u32, subcmd: u8, status: Status, order: ByteOrder) -> Self {
+        Self {
+            frame: build_op_error_frame(kind, ioid, subcmd, status, order),
+            ok: false,
+        }
+    }
+
+    /// `self` behind what the source logged while it served the EXEC
+    /// ([`message_frames`]).
+    fn after(
+        mut self,
+        log: &crate::server_native::source::RemoteLog,
+        ioid: u32,
+        order: ByteOrder,
+    ) -> Self {
+        let mut head = Vec::new();
+        for message in message_frames(log, ioid, order) {
+            head.extend_from_slice(&message);
+        }
+        if !head.is_empty() {
+            head.append(&mut self.frame);
+            self.frame = head;
+        }
+        self
+    }
+}
+
+/// [`Owed`] for an [`ExecReply`] ([`ChannelTx::reserve_reply`]).
+struct OwedReply<'a, E>
+where
+    E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
+{
+    tx: &'a ChannelTx,
+    reply: UnsentReply<E>,
+}
+
+enum UnsentReply<E> {
+    /// Waiting for the turn to encode.
+    Waiting(E),
+    /// Waiting for the writer's bounds; no other reply is encoded meanwhile.
+    Encoded(ExecReply, ReplyTurn),
+    Released,
+}
+
+impl<E> OwedReply<'_, E>
+where
+    E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
+{
+    /// Encode the reply, which has its turn from then on; its length.
+    async fn encode(&mut self) -> usize {
+        if let UnsentReply::Waiting(_) = self.reply {
+            let turn = self.tx.tx.reply_turn().await;
+            if let UnsentReply::Waiting(encode) =
+                std::mem::replace(&mut self.reply, UnsentReply::Released)
+            {
+                self.reply = UnsentReply::Encoded(encode(&self.tx.tx), turn);
+            }
+        }
+        match &self.reply {
+            UnsentReply::Encoded(reply, _) => reply.frame.len(),
+            UnsentReply::Waiting(_) | UnsentReply::Released => 0,
+        }
+    }
+
+    fn release(mut self) -> ExecReply {
+        match std::mem::replace(&mut self.reply, UnsentReply::Released) {
+            UnsentReply::Encoded(reply, _turn) => reply,
+            UnsentReply::Waiting(_) | UnsentReply::Released => {
+                unreachable!("an OwedReply is released once, by value, after encode")
+            }
+        }
+    }
+}
+
+impl<E> Drop for OwedReply<'_, E>
+where
+    E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
+{
+    fn drop(&mut self) {
+        let reply = std::mem::replace(&mut self.reply, UnsentReply::Released);
+        if !matches!(reply, UnsentReply::Released) {
+            Ending::owe(|| {
+                let tx = self.tx.clone();
+                async move {
+                    if let (_, Some(permit)) = tx.reserve_reply(reply).await {
+                        permit.send();
+                    }
                 }
             });
         }
@@ -1198,19 +1207,23 @@ impl<F: std::future::Future<Output = ()> + Unpin> std::future::Future for UntilE
     ) -> std::task::Poll<()> {
         let this = self.get_mut();
         if let Some(body) = this.body.as_mut() {
-            this.end.producer.register(cx.waker());
-            match this.end.asked.load(Ordering::Acquire) {
-                OpEndState::RUNNING => {
-                    if std::pin::Pin::new(body).poll(cx).is_pending() {
-                        return std::task::Poll::Pending;
-                    }
-                    this.end_body();
+            if this.end.host.is_none() {
+                this.end.producer.register(cx.waker());
+            }
+            if this.end.is(OpEndState::DEAD) {
+                this.body = None;
+            } else if this.end.is(OpEndState::LAST_POLL) {
+                this.end.needs_turn.store(false, Ordering::Relaxed);
+                let polled = poll_unbudgeted(cx, |cx| std::pin::Pin::new(&mut *body).poll(cx));
+                if polled.is_pending() && this.end.needs_turn.load(Ordering::Relaxed) {
+                    return std::task::Poll::Pending;
                 }
-                OpEndState::LAST_POLL => {
-                    let _ = poll_unbudgeted(cx, |cx| std::pin::Pin::new(&mut *body).poll(cx));
-                    this.end_body();
+                this.end_body();
+            } else {
+                if std::pin::Pin::new(body).poll(cx).is_pending() {
+                    return std::task::Poll::Pending;
                 }
-                _ => this.body = None,
+                this.end_body();
             }
         }
         if let Some(owed) = this.owed.as_mut() {
@@ -1247,15 +1260,13 @@ impl<F> Drop for UntilEnd<F> {
 /// backpressure) is handed to `spawn`, which schedules an immediate first
 /// poll that re-registers every waker the noop poll discarded.
 ///
-/// Returns the end handle when promoted, `None` when the body already
-/// ran to completion (nothing left to end). Either way the body's
-/// [`ExecFinishGuard`] has queued (or will queue) its `ExecFinished`, and
-/// the read loop drains that queue only after the caller's
-/// [`finish_exec_data_task`] bookkeeping ran, so the `last_request`
-/// disposition in [`apply_exec_finish`] is unchanged.
-fn poll_inline_or_spawn<F>(reactor: &epics_base_rs::runtime::task::Reactor, fut: F) -> Option<OpEnd>
+/// A body that finished here hands its [`ExecFinished`] back
+/// ([`ExecFinishGuard::reply`]); a promoted one queues it, and so does one
+/// that panicked. The caller passes the outcome to
+/// [`finish_exec_data_task`].
+fn poll_inline_or_spawn<F>(reactor: &epics_base_rs::runtime::task::Reactor, fut: F) -> ExecRun
 where
-    F: std::future::Future<Output = ()> + Send + 'static,
+    F: std::future::Future<Output = Option<ExecFinished>> + Send + 'static,
 {
     // Out of the slot for the poll, so a body that re-enters here boxes its own.
     let mut body = match take_inline_box::<F>() {
@@ -1265,26 +1276,44 @@ where
         }
         None => Box::pin(Some(fut)),
     };
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut cx = std::task::Context::from_waker(INLINE_POLL);
     // A panic on this poll ends the body as it would end its task: the body
     // drops with its guards, and the read loop goes on with the connection.
     let polled = contain(std::panic::AssertUnwindSafe(|| {
         poll_body(&mut body, &mut cx)
     }));
     match polled {
-        Ok(std::task::Poll::Ready(())) => {
+        Ok(std::task::Poll::Ready(fin)) => {
             body.set(None);
             put_inline_box(body);
-            None
+            ExecRun::Ended(fin)
         }
         Ok(std::task::Poll::Pending) => {
             let (end, state) = OpEnd::new();
-            let body = std::future::poll_fn(move |cx| poll_body(&mut body, cx));
+            let body = std::future::poll_fn(move |cx| poll_body(&mut body, cx).map(drop));
             reactor.spawn(UntilEnd::new(body, state));
-            Some(end)
+            ExecRun::Promoted(end)
         }
-        Err(_) => None,
+        Err(_) => ExecRun::Ended(None),
     }
+}
+
+/// The waker of [`poll_inline_or_spawn`]'s own poll. One static: `will_wake`
+/// compares addresses, and two calls of `Waker::noop` need not return one.
+static INLINE_POLL: &std::task::Waker = std::task::Waker::noop();
+
+/// Whether the poll in progress is [`poll_inline_or_spawn`]'s, and no task's:
+/// a task polled without a waker would never go on.
+async fn polled_inline() -> bool {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(cx.waker().will_wake(INLINE_POLL))).await
+}
+
+/// What [`poll_inline_or_spawn`] made of an EXEC body.
+enum ExecRun {
+    /// It is over; `None` when it queued its own end.
+    Ended(Option<ExecFinished>),
+    /// A task runs it.
+    Promoted(OpEnd),
 }
 
 /// Poll `fut` once on this thread; one that is not ready is finished on a
@@ -1340,13 +1369,13 @@ impl<T, D: FnOnce(Option<T>)> Drop for DeliverOnce<T, D> {
 }
 
 /// An emptied box is a finished body, so `None` is `Ready`.
-fn poll_body<F: std::future::Future<Output = ()>>(
+fn poll_body<T: Default, F: std::future::Future<Output = T>>(
     body: &mut std::pin::Pin<Box<Option<F>>>,
     cx: &mut std::task::Context<'_>,
-) -> std::task::Poll<()> {
+) -> std::task::Poll<T> {
     body.as_mut()
         .as_pin_mut()
-        .map_or(std::task::Poll::Ready(()), |f| f.poll(cx))
+        .map_or_else(|| std::task::Poll::Ready(T::default()), |f| f.poll(cx))
 }
 
 type InlineBox<F> = Option<std::pin::Pin<Box<Option<F>>>>;
@@ -1394,61 +1423,128 @@ struct ParkCtx<'a> {
     ready_tx: &'a mpsc::UnboundedSender<ParkReady>,
 }
 
-/// Hold an operation INIT that arrived before its channel had a
-/// descriptor, and start the wait for one.
+/// The descriptor of `ch`, asked of its source when the channel has none.
+/// `Pending` when the source has yet to answer: the caller parks its request
+/// ([`ParkedOp::Intro`]) for [`answer_intro_waiters`].
 ///
-/// The single owner of the port's `pending`/`mpending` (pvxs
-/// `sharedpv.cpp:239-249`, `:259-275`): every INIT that needs a prototype
-/// comes here when the channel has none, whatever the command, so a PV
-/// opened after a client connected serves GET, PUT and MONITOR
-/// alike — `SharedPV::open` completes them all at once
-/// (`:348-384`), and the search that let the client connect never
-/// consulted the open state either (`:478-488`).
-///
-/// A source with no descriptor to give answers `None` and the op is
-/// refused from the read loop, so "no such field" still fails fast; only
-/// a source that CAN publish later suspends. Dropping the returned entry
-/// cancels the wait, which is the whole of pvxs's `conn->onClose` erase.
-#[allow(clippy::too_many_arguments)] // the `reactor` capability is the 8th
-fn park_op_for_intro(
+/// The one place this server asks for a channel's type. It is the port's
+/// `pending`/`mpending` (pvxs `sharedpv.cpp:239-249`, `:259-275`): a PV
+/// opened after a client connected serves GET, PUT, MONITOR and GET_FIELD
+/// alike, as `SharedPV::open` completes them all at once (`:348-384`). The
+/// source is asked off the read loop, so one that is slow to answer holds up
+/// its own channel and no other, and only once the channel is in the table,
+/// so a PV that closes and opens with another type after this read finds the
+/// channel to invalidate.
+fn channel_intro(
     reactor: &epics_base_rs::runtime::task::Reactor,
     ch: &mut ChannelMut<'_>,
-    frame: &Frame,
-    kind: OpKind,
-    subcmd: u8,
-    sid: u32,
-    ioid: u32,
     ctx: &ParkCtx<'_>,
-) {
-    let name = ch.name.clone();
-    let source = ch.source.clone();
+) -> std::task::Poll<Option<Arc<FieldDesc>>> {
+    if ch.introspection.is_some() {
+        return std::task::Poll::Ready(ch.introspection.clone());
+    }
+    if ch.intro_wait.is_some() {
+        return std::task::Poll::Pending;
+    }
+    let (sid, id) = (ch.sid, next_op_id());
+    let (name, source) = (ch.name.clone(), ch.source.clone());
     // The wait runs under the connection's own credential, like every
     // other per-operation source call (pvxs builds each op from
     // `conn->cred`).
-    let wait_ctx = crate::server_native::source::ChannelContext {
-        peer: ctx.peer,
-        creds: ctx.cred.clone(),
-        pv_request: None,
-        log: Default::default(),
-    };
+    let wait_ctx = channel_lifecycle_ctx(ctx.peer, ctx.cred);
+    let wait = async move { source.await_introspection(&name, wait_ctx).await };
     let ready_tx = ctx.ready_tx.clone();
-    let wait = poll_inline_or_spawn(reactor, async move {
-        let desc = source.await_introspection(&name, wait_ctx).await;
+    let deliver = move |desc: Option<Option<FieldDesc>>| {
         let _ = ready_tx.send(ParkReady::Intro(IntroReady {
             sid,
-            ioid,
-            desc: desc.map(Arc::new),
+            wait: id,
+            desc: desc.flatten().map(Arc::new),
         }));
-    });
-    ch.park(
-        ioid,
-        ParkedOp {
-            parked_for: ParkedFor::Intro(frame.clone()),
-            kind,
-            subcmd,
-            wait,
-        },
-    );
+    };
+    match poll_once_or_spawn(reactor, wait, deliver) {
+        Ok(desc) => {
+            ch.introspection = desc.flatten().map(Arc::new);
+            std::task::Poll::Ready(ch.introspection.clone())
+        }
+        Err(end) => {
+            ch.intro_wait = Some(IntroWait { id, end });
+            std::task::Poll::Pending
+        }
+    }
+}
+
+/// Answer the requests parked for `ready`'s channel's descriptor, in the
+/// order they arrived.
+#[allow(clippy::too_many_arguments)]
+async fn answer_intro_waiters(
+    reactor: &epics_base_rs::runtime::task::Reactor,
+    channels: &mut ChannelTable,
+    ready: IntroReady,
+    tx: &SrvTx,
+    mut enc: ReplyEncoding<'_>,
+    out_order: &Arc<std::sync::atomic::AtomicBool>,
+    mon_fin_tx: &mpsc::UnboundedSender<MonitorFinished>,
+    park: &ParkCtx<'_>,
+) -> PvaResult<()> {
+    let IntroReady { sid, wait, desc } = ready;
+    let waiting = match channels.get_mut(&sid) {
+        Some(mut ch) => ch.end_intro_wait(wait, desc.clone()),
+        None => return Ok(()),
+    };
+    for (ioid, request) in waiting {
+        let Some(ch) = channels.get_mut(&sid) else {
+            break;
+        };
+        let chan_tx = ChannelTx::of(tx.clone(), &ch);
+        match (request, desc.clone()) {
+            (IntroRequest::GetField, desc) => {
+                reply_get_field(&ch, &chan_tx, ioid, desc.as_deref(), enc.order).await;
+            }
+            (IntroRequest::Init(init), Some(desc)) => {
+                open_op(
+                    reactor,
+                    init,
+                    desc,
+                    ch,
+                    &chan_tx,
+                    enc.reborrow(),
+                    out_order,
+                    mon_fin_tx,
+                    park,
+                )
+                .await?;
+            }
+            (IntroRequest::Init(init), None) => {
+                refuse_untyped_init(&ch, &chan_tx, &init, enc.order).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse an INIT whose source has no type for its channel, as pvxs answers
+/// an op its source never connected, from the setup op's destructor
+/// (servermon.cpp:394, serverget.cpp:179).
+async fn refuse_untyped_init(
+    ch: &ChannelMut<'_>,
+    chan_tx: &ChannelTx,
+    init: &OpInit,
+    order: ByteOrder,
+) -> PvaResult<()> {
+    let error = match init.kind {
+        OpKind::Monitor => monitor_create_implied(),
+        _ => OpError::failed("Op Create implied error"),
+    };
+    refuse_init(
+        ch,
+        chan_tx,
+        init.kind,
+        init.ioid,
+        init.subcmd,
+        error.wire_status(),
+        order,
+    )
+    .await
 }
 
 /// Apply the data-phase op continuation after a GET/PUT/RPC EXEC body
@@ -1466,9 +1562,9 @@ fn park_op_for_intro(
 /// The Rust EXEC handlers serialize their response from a body that
 /// cannot reach `ch.ops`, so the read-loop owner defers cleanup to
 /// [`apply_exec_finish`], which fires when the body's [`ExecFinishGuard`]
-/// signals completion (right after the reply is handed to the writer). Both
-/// branches therefore keep the op reserved and install the end guard; only
-/// the bookkeeping differs:
+/// signals completion (right after the reply is handed to the writer). A
+/// promoted body therefore keeps the op reserved and installs the end guard;
+/// only the bookkeeping differs:
 ///
 /// - last request (`subcmd & 0x10`): mark `last_request` so the completion
 ///   owner removes the op (matching pvxs `ServerOp::cleanup`) once the reply
@@ -1476,15 +1572,18 @@ fn park_op_for_intro(
 /// - otherwise: leave it `Executing`; the completion owner returns it to
 ///   `Idle` so a later explicit re-EXEC is accepted.
 ///
-/// `abort` is `None` when the body completed inline — there is no task to
-/// abort, and the op's guard slot is already `None` (an `Idle` op holds no
-/// guard, and `begin_exec` only admits `Idle` ops).
-fn finish_exec_data_task(ch: &mut ChannelState, ioid: u32, subcmd: u8, end: Option<OpEnd>) {
-    if let Some(op_mut) = ch.op_mut(&ioid) {
-        if subcmd & QosFlags::DESTROY != 0 {
-            op_mut.last_request = true;
-        }
-        op_mut.data_task_end = end.map(Arc::new);
+/// A body that completed inline is settled here and now: this loop polled it,
+/// so its frame is queued and it has no task to wait out.
+fn finish_exec_data_task(ch: &mut ChannelMut<'_>, ioid: u32, subcmd: u8, run: ExecRun) {
+    let last = subcmd & QosFlags::DESTROY != 0;
+    let end = match run {
+        ExecRun::Ended(Some(fin)) => return settle_exec(ch, fin, last),
+        ExecRun::Ended(None) => None,
+        ExecRun::Promoted(end) => Some(Arc::new(end)),
+    };
+    if let Some(op) = ch.op_mut(&ioid) {
+        op.last_request |= last;
+        op.data_task_end = end;
     }
 }
 
@@ -1552,23 +1651,36 @@ impl MonitorFinishGuard {
     /// be gone from `channels` before that INIT is dispatched. Signalling from
     /// `Drop` instead — after the frame is already with the writer — leaves the
     /// client's re-INIT racing the OS scheduler for the few instructions
-    /// between the two; `biased` in [`handle_connection_io`] orders the two
-    /// queues but cannot order a signal that has not been queued yet.
+    /// between the two; [`FinishedOps`] orders the two queues but cannot order
+    /// a signal that has not been queued yet.
     ///
     /// And [`apply_monitor_finish`] removes the op, dropping the
     /// `OpState::monitor_end` that ends this very task — so an await
     /// between the signal and the push would let the removal destroy the
     /// FINISH frame it was sent to announce.
     ///
-    /// Nothing is pushed once the op's turn is Dead, as for a reply
-    /// ([`SubscriberTurn::reply`]).
+    /// Nothing is pushed for an op whose turn was Dead before the signal, as
+    /// for a reply ([`SubscriberTurn::reply`]). The turn is not asked after
+    /// it: the removal the signal asks for makes it Dead too.
     async fn reply(&mut self, tx: &ChannelTx, buf: Vec<u8>) {
+        self.end(tx, buf, |_| true).await;
+    }
+
+    /// [`Self::reply`] for an end other than the stream's own: a panic, a
+    /// withdrawn read right, a filter that does not fit. Not
+    /// sent on a channel its source has closed, as in [`refuse_init`].
+    async fn refuse(&mut self, tx: &ChannelTx, buf: Vec<u8>) {
+        self.end(tx, buf, |channel| !channel.is_closed()).await;
+    }
+
+    async fn end(&mut self, tx: &ChannelTx, buf: Vec<u8>, sent: fn(&ChannelControl) -> bool) {
         let permit = tx.reserve(buf).await;
+        let sends = self.turn.get().phase() != Phase::Dead && sent(&tx.channel);
         if let Some(fin) = self.fin.take() {
             let _ = self.tx.send(fin);
         }
         if let Ok(permit) = permit
-            && self.turn.get().phase() != Phase::Dead
+            && sends
         {
             permit.send();
         }
@@ -1679,7 +1791,7 @@ struct ExecFinished {
 /// RAII finalizer held as a single local at the top of a data-phase
 /// task body, and the task's only route to the writer.
 ///
-/// [`Self::reply`] queues the completion signal ahead of the terminal frame;
+/// [`Self::reply`] gives the completion ahead of the terminal frame;
 /// `Drop` covers every exit that emits none — a panic, or an
 /// [`OpEnd`]-driven end (DESTROY / channel teardown /
 /// disconnect). Because it is one local that no path can step around, both
@@ -1688,8 +1800,9 @@ struct ExecFinished {
 /// (see CLAUDE.md "Strong state transitions").
 struct ExecFinishGuard {
     tx: mpsc::UnboundedSender<ExecFinished>,
-    /// `None` once the signal has been queued — by [`Self::reply`] ahead of a
-    /// terminal frame, or by `Drop` on a path that emits none.
+    /// `None` once the completion has been returned or queued — by
+    /// [`Self::reply`] ahead of a terminal frame, or by `Drop` on a path that
+    /// emits none.
     fin: Option<ExecFinished>,
 }
 
@@ -1719,8 +1832,8 @@ impl ExecFinishGuard {
     ///
     /// Here the body travels on the writer mpsc while the transition travels
     /// on `exec_fin_tx`, so the same order has to be built rather than
-    /// inherited: queue the transition first, and let the read loop drain that
-    /// queue ahead of the socket (`biased` in [`handle_connection_io`]).
+    /// inherited: queue the transition first, and let the read loop apply it
+    /// before it dispatches the client's next frame ([`FinishedOps`]).
     ///
     /// The reservation is what makes that safe to do from a *spawned* task.
     /// [`poll_inline_or_spawn`] promotes this body to a task the moment any
@@ -1739,42 +1852,45 @@ impl ExecFinishGuard {
     /// Taking `self` by value is what closes the family: a data-phase task
     /// reaches the writer through this method or not at all, so no site can
     /// enqueue a body while its own op is still marked `Executing`.
-    async fn reply(mut self, tx: &ChannelTx, buf: Vec<u8>, success: bool) {
-        let permit = tx.reserve(buf).await;
-        if let Some(mut fin) = self.fin.take() {
-            fin.success = success;
-            let _ = self.tx.send(fin);
+    ///
+    /// Under [`poll_inline_or_spawn`]'s own poll the read loop is this
+    /// thread and dispatches nothing until the body returns, so the signal is
+    /// returned to it rather than queued.
+    ///
+    /// `encode` runs once the reply has its turn
+    /// ([`ChannelTx::reserve_reply`]). An error it gives keeps a
+    /// `last_request` GPR op `Idle` with the marker preserved for a later
+    /// EXEC (pvxs `serverget.cpp:89-90`).
+    async fn reply<E>(mut self, tx: &ChannelTx, encode: E) -> Option<ExecFinished>
+    where
+        E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
+    {
+        let (ok, permit) = tx.reserve_reply(UnsentReply::Waiting(encode)).await;
+        if let Some(fin) = self.fin.as_mut() {
+            fin.success = ok;
         }
-        if let Ok(permit) = permit {
+        if !polled_inline().await {
+            self.signal();
+        }
+        if let Some(permit) = permit {
             permit.send();
         }
+        self.fin.take()
     }
 
-    /// [`Self::reply`] for the error frames a data-phase task emits instead of
-    /// its data reply. `success = false` keeps a `last_request` GPR op `Idle`
-    /// with the marker preserved for a later EXEC (pvxs `serverget.cpp:89-90`).
-    async fn reply_error(
-        self,
-        tx: &ChannelTx,
-        kind: OpKind,
-        ioid: u32,
-        subcmd: u8,
-        status: Status,
-        order: ByteOrder,
-    ) {
-        let buf = build_op_error_frame(kind, ioid, subcmd, status, order);
-        self.reply(tx, buf, false).await;
+    fn signal(&mut self) {
+        // Unbounded so `Drop` never loses the signal to a full channel; the
+        // only `send` failure is a closed receiver (the read loop already
+        // ended and dropped every op).
+        if let Some(fin) = self.fin.take() {
+            let _ = self.tx.send(fin);
+        }
     }
 }
 
 impl Drop for ExecFinishGuard {
     fn drop(&mut self) {
-        // Unbounded so this sync Drop never loses the signal to a full
-        // channel; the only `send` failure is a closed receiver (the read
-        // loop already ended and dropped every op).
-        if let Some(fin) = self.fin.take() {
-            let _ = self.tx.send(fin);
-        }
+        self.signal();
     }
 }
 
@@ -1791,11 +1907,6 @@ impl Drop for ExecFinishGuard {
 ///   returns the op to `Idle` (`:89-90`, `:114-115`) WITHOUT touching
 ///   `last_request` — the sticky marker survives an error for a later EXEC.
 ///   So removal requires `last_request && success`; otherwise return to Idle.
-/// - one-shot (`GetField`):
-///   `GET_FIELD` is a `ServerIntrospect` removed on EVERY terminal reply,
-///   success or error (`serverintrospect.cpp:47-49`; the Rust slow path always
-///   reserves it as `last_request`). It keeps the unconditional
-///   `last_request` rule and ignores `success`.
 ///
 /// The task is waited out before either: it queues the signal just ahead of
 /// its frame, from its own thread, so the frame may not be queued yet, and a
@@ -1807,6 +1918,20 @@ async fn apply_exec_finish(channels: &mut ChannelTable, fin: ExecFinished) {
     let Some(mut ch) = channels.get_mut(&fin.sid) else {
         return;
     };
+    let ends = ch
+        .ops()
+        .get(&fin.ioid)
+        .filter(|op| op.monitor_op_id == fin.op_id)
+        .map(|op| op.end_tasks().collect::<Vec<_>>());
+    // Its producer signalled after reserving its frame, or on ending with
+    // nothing owed, so this wait cannot depend on the writer.
+    all_ended(ends.unwrap_or_default()).await;
+    settle_exec(&mut ch, fin, false);
+}
+
+/// The disposition of [`apply_exec_finish`], for an EXEC with no task left;
+/// `last` when its own frame asked for the op's end.
+fn settle_exec(ch: &mut ChannelMut<'_>, fin: ExecFinished, last: bool) {
     // Return the PUT decode scratch to its channel before any op
     // disposition: the channel outlives the op (a pvput client destroys
     // its op per put), and even a stale-op_id signal carries a tree
@@ -1815,27 +1940,15 @@ async fn apply_exec_finish(channels: &mut ChannelTable, fin: ExecFinished) {
         ch.put_scratch = Some(s);
     }
     let Some(op) = ch
-        .ops()
-        .get(&fin.ioid)
+        .op_mut(&fin.ioid)
         .filter(|op| op.monitor_op_id == fin.op_id)
     else {
         return;
     };
-    let remove = match op.kind {
-        // GPR cleanup is gated on a
-        // successful reply; an error reply keeps the op Idle with the sticky
-        // last_request marker for a later EXEC.
-        OpKind::Get | OpKind::Put | OpKind::Rpc => op.last_request && fin.success,
-        // GET_FIELD one-shot: removed once
-        // the single reserved reply is out, regardless of status.
-        _ => op.last_request,
-    };
-    // Its producer signalled after reserving its frame, or on ending with
-    // nothing owed, so this wait cannot depend on the writer.
-    all_ended(op.end_tasks().collect()).await;
-    if remove {
+    op.last_request |= last;
+    if op.last_request && fin.success {
         ch.remove_op(fin.ioid);
-    } else if let Some(op) = ch.op_mut(&fin.ioid) {
+    } else {
         op.exec_state = ExecState::Idle;
         op.data_task_end = None;
     }
@@ -1862,12 +1975,13 @@ async fn apply_exec_finish(channels: &mut ChannelTable, fin: ExecFinished) {
 /// [`ChannelTable::insert`] / [`ChannelTable::remove`] /
 /// [`ChannelTable::drain`], which index or purge the channel's ops.
 mod chan_table {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::ops::{Deref, DerefMut};
 
     use super::{
-        Arc, ByteOrder, ChannelControl, ClientCredentials, DynSource, FieldDesc, InitRequestCache,
-        OpEnded, OpState, ParkedOp, PvField, RecordName,
+        Arc, ByteOrder, CREATE_CHANNEL_NO_SID, ChannelControl, ClientCredentials, DynSource,
+        ENDED_PUTS_KEPT, FIRST_SID, FieldDesc, InitRequestCache, IntroRequest, IntroWait, OpEnded,
+        OpKind, OpState, ParkedOp, PvField, RecordName, holds_any, next_op_id,
     };
 
     // Not `Clone`: `parked` owns the end handles for the descriptor waits
@@ -1913,21 +2027,23 @@ mod chan_table {
         pub(super) control: ChannelControl,
         /// ioid → (introspection negotiated for this op, kind)
         ops: ChannelOps,
-        /// ioid → an operation INIT held because the channel has no
-        /// descriptor YET.
+        /// ioid → a request held because its source has yet to answer: for
+        /// the channel's descriptor, or for the op's own open.
         ///
-        /// pvxs never answers such an INIT with an error: `SharedPV::onOp`
-        /// inserts the `ConnectOp` into `pending` (`sharedpv.cpp:239-249`),
+        /// pvxs never answers an INIT that came before the PV had a type
+        /// with an error: `SharedPV::onOp` inserts the `ConnectOp` into
+        /// `pending` (`sharedpv.cpp:239-249`),
         /// `onSubscribe` puts the `MonitorSetupOp` into `mpending`
         /// (`:259-275`), and `SharedPV::open` walks both sets running
         /// `connectOp`/`connectSub` (`:348-384`), so a client that connected
         /// before `open()` gets its INIT reply the moment the PV opens. This
         /// map is the connection's half of those two sets; the PV's half is
         /// the task suspended in [`SharedPV::wait_open`](crate::server_native::SharedPV::wait_open),
-        /// whose abort handle each entry owns. Dropping the entry — channel
-        /// teardown, DESTROY_REQUEST, connection end — cancels the wait, which
-        /// is exactly what pvxs's `conn->onClose` erase does.
+        /// which `intro_wait` ends.
         parked: ParkedOps,
+        /// The one wait for this channel's descriptor, there while the source
+        /// has yet to answer and `introspection` is `None`.
+        pub(super) intro_wait: Option<IntroWait>,
         /// Reusable PUT-delta decode scratch, keyed by the op intro it was
         /// built for (`Arc::ptr_eq`). A PUT EXEC takes it, decodes
         /// the marked fields in place ([`super::decode_pv_field_with_bitset_into`])
@@ -1951,6 +2067,9 @@ mod chan_table {
         /// The INIT pvRequest decode the channel's ops share, channel-level
         /// for the same reason as `put_scratch`.
         pub(super) init_request: InitRequestCache,
+        /// [`holds_any`] of the last type a PUT ended with, channel-level for
+        /// the same reason as `put_scratch`.
+        put_holds_any: Option<(Arc<FieldDesc>, bool)>,
     }
 
     /// What CREATE_CHANNEL knows about a channel at admission. Everything
@@ -1988,9 +2107,11 @@ mod chan_table {
                 control,
                 ops: ChannelOps::default(),
                 parked: ParkedOps::default(),
+                intro_wait: None,
                 put_scratch: None,
                 intro_wire: None,
                 init_request: InitRequestCache::default(),
+                put_holds_any: None,
             }
         }
 
@@ -2031,6 +2152,7 @@ mod chan_table {
                 .values()
                 .flat_map(OpState::end_tasks)
                 .chain(self.parked.values().filter_map(ParkedOp::end_wait))
+                .chain(self.intro_wait.as_ref().map(|w| w.end.end()))
                 .collect()
         }
 
@@ -2064,8 +2186,10 @@ mod chan_table {
                 control,
                 ops,
                 parked,
+                intro_wait,
                 ..
             } = self;
+            drop(intro_wait);
             drop(parked);
             drop(ops);
             (name, source, open_cred, control)
@@ -2092,8 +2216,8 @@ mod chan_table {
         }
     }
 
-    /// INITs parked on one channel until its descriptor lands. Membership
-    /// changes only through [`ChannelMut::park`] / [`ChannelMut::unpark`].
+    /// Requests parked on one channel until its source answers. Membership
+    /// changes only through [`ChannelMut`].
     #[derive(Debug, Default)]
     pub(super) struct ParkedOps(HashMap<u32, ParkedOp>);
 
@@ -2104,16 +2228,91 @@ mod chan_table {
         }
     }
 
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
+    /// `(SID, IOID, type)` of the PUTs last taken off a connection whose value
+    /// may define types, oldest first. A PUT is written in the type its sink
+    /// opened with, which need not be its channel's.
+    #[derive(Default)]
+    struct EndedPuts(VecDeque<(u32, u32, Arc<FieldDesc>)>);
+
+    impl EndedPuts {
+        fn keep(
+            &mut self,
+            sid: u32,
+            ioid: u32,
+            op: &OpState,
+            known: &mut Option<(Arc<FieldDesc>, bool)>,
+        ) {
+            if op.kind != OpKind::Put {
+                return;
+            }
+            let holds = match known {
+                Some((desc, holds)) if Arc::ptr_eq(desc, &op.intro) => *holds,
+                _ => known.insert((op.intro.clone(), holds_any(&op.intro))).1,
+            };
+            if holds {
+                if self.0.len() == ENDED_PUTS_KEPT {
+                    self.0.pop_front();
+                }
+                self.0.push_back((sid, ioid, op.intro.clone()));
+            }
+        }
+
+        fn type_of(&self, sid: u32, ioid: u32) -> Option<Arc<FieldDesc>> {
+            self.0
+                .iter()
+                .rev()
+                .find(|(s, i, _)| (*s, *i) == (sid, ioid))
+                .map(|(_, _, desc)| desc.clone())
+        }
+    }
+
     pub(super) struct ChannelTable {
         by_sid: HashMap<u32, ChannelState>,
         /// IOID → SID of the channel holding it in `ops` or `parked`.
         owner_by_ioid: HashMap<u32, u32>,
+        /// pvxs `ServerConn::nextSID` (`serverconn.h:141`).
+        next_sid: u32,
+        ended_puts: EndedPuts,
     }
 
     impl ChannelTable {
         pub(super) fn new() -> Self {
-            Self::default()
+            Self::starting_at(FIRST_SID)
+        }
+
+        pub(super) fn starting_at(next_sid: u32) -> Self {
+            Self {
+                by_sid: HashMap::new(),
+                owner_by_ioid: HashMap::new(),
+                next_sid,
+                ended_puts: EndedPuts::default(),
+            }
+        }
+
+        /// The SID for a channel about to be inserted: the counter's next
+        /// value that is neither live nor the failure sentinel, or `None`
+        /// when the table cannot hold another channel (pvxs
+        /// `serverchan.cpp:285-293`).
+        pub(super) fn alloc_sid(&mut self) -> Option<u32> {
+            // A table holding every value but the sentinel has no free SID,
+            // and the skip loop below would never end.
+            if self.by_sid.len() >= u32::MAX as usize {
+                return None;
+            }
+            loop {
+                let sid = self.next_sid;
+                self.next_sid = sid.wrapping_add(1);
+                if sid != CREATE_CHANNEL_NO_SID && !self.by_sid.contains_key(&sid) {
+                    return Some(sid);
+                }
+            }
+        }
+
+        /// Whether `sid` named a channel of this connection that is gone.
+        pub(super) fn sid_is_spent(&self, sid: u32) -> bool {
+            sid.wrapping_sub(FIRST_SID) < self.next_sid.wrapping_sub(FIRST_SID)
+                && !self.by_sid.contains_key(&sid)
         }
 
         /// Open `ch` under `sid`, indexing every op it already holds. A
@@ -2133,13 +2332,22 @@ mod chan_table {
         }
 
         pub(super) fn remove(&mut self, sid: &u32) -> Option<ChannelState> {
-            let ch = self.by_sid.remove(sid)?;
+            let mut ch = self.by_sid.remove(sid)?;
             for ioid in ch.ops.keys().chain(ch.parked.keys()) {
                 if self.owner_by_ioid.get(ioid) == Some(sid) {
                     self.owner_by_ioid.remove(ioid);
                 }
             }
+            for (ioid, op) in ch.ops.iter() {
+                self.ended_puts.keep(*sid, *ioid, op, &mut ch.put_holds_any);
+            }
             Some(ch)
+        }
+
+        /// The type of the PUT `ioid` that ended on channel `sid`, if its
+        /// value may define types.
+        pub(super) fn ended_put_type(&self, sid: u32, ioid: u32) -> Option<Arc<FieldDesc>> {
+            self.ended_puts.type_of(sid, ioid)
         }
 
         pub(super) fn drain(&mut self) -> std::collections::hash_map::Drain<'_, u32, ChannelState> {
@@ -2153,6 +2361,7 @@ mod chan_table {
                 sid: *sid,
                 ch,
                 owner_by_ioid: &mut self.owner_by_ioid,
+                ended_puts: &mut self.ended_puts,
             })
         }
 
@@ -2181,6 +2390,7 @@ mod chan_table {
         sid: u32,
         ch: &'a mut ChannelState,
         owner_by_ioid: &'a mut HashMap<u32, u32>,
+        ended_puts: &'a mut EndedPuts,
     }
 
     impl ChannelMut<'_> {
@@ -2195,10 +2405,19 @@ mod chan_table {
 
         pub(super) fn remove_op(&mut self, ioid: u32) -> Option<OpState> {
             let op = self.ch.ops.0.remove(&ioid);
+            if let Some(op) = &op {
+                self.ended_puts
+                    .keep(self.sid, ioid, op, &mut self.ch.put_holds_any);
+            }
             if !self.ch.parked.0.contains_key(&ioid) {
                 self.owner_by_ioid.remove(&ioid);
             }
             op
+        }
+
+        /// [`ChannelTable::ended_put_type`] on this channel.
+        pub(super) fn ended_put_type(&self, ioid: u32) -> Option<Arc<FieldDesc>> {
+            self.ended_puts.type_of(self.sid, ioid)
         }
 
         pub(super) fn park(&mut self, ioid: u32, parked: ParkedOp) -> Option<ParkedOp> {
@@ -2210,12 +2429,60 @@ mod chan_table {
             self.ch.parked.0.insert(ioid, parked)
         }
 
+        /// The descriptor wait ends with the last request parked for it.
         pub(super) fn unpark(&mut self, ioid: u32) -> Option<ParkedOp> {
             let parked = self.ch.parked.0.remove(&ioid);
+            if self.ch.intro_wait.is_some()
+                && !self
+                    .ch
+                    .parked
+                    .values()
+                    .any(|p| matches!(p, ParkedOp::Intro { .. }))
+            {
+                self.ch.intro_wait = None;
+            }
             if !self.ch.ops.0.contains_key(&ioid) {
                 self.owner_by_ioid.remove(&ioid);
             }
             parked
+        }
+
+        /// Hold a request until the channel's descriptor wait ends.
+        pub(super) fn park_for_intro(&mut self, ioid: u32, request: IntroRequest) {
+            let arrival = next_op_id();
+            self.park(ioid, ParkedOp::Intro { arrival, request });
+        }
+
+        /// End the descriptor wait `wait` with its answer, and take the
+        /// requests parked for it in the order they arrived. A wait this
+        /// channel is not on ends nothing.
+        pub(super) fn end_intro_wait(
+            &mut self,
+            wait: u64,
+            desc: Option<Arc<FieldDesc>>,
+        ) -> Vec<(u32, IntroRequest)> {
+            if self.ch.intro_wait.as_ref().map(|w| w.id) != Some(wait) {
+                return Vec::new();
+            }
+            self.ch.intro_wait = None;
+            self.ch.introspection = desc;
+            let mut waiting: Vec<(u64, u32)> = self
+                .ch
+                .parked
+                .iter()
+                .filter_map(|(ioid, parked)| match parked {
+                    ParkedOp::Intro { arrival, .. } => Some((*arrival, *ioid)),
+                    ParkedOp::Open { .. } => None,
+                })
+                .collect();
+            waiting.sort_unstable();
+            waiting
+                .into_iter()
+                .filter_map(|(_, ioid)| match self.unpark(ioid) {
+                    Some(ParkedOp::Intro { request, .. }) => Some((ioid, request)),
+                    _ => None,
+                })
+                .collect()
         }
     }
 
@@ -2268,24 +2535,35 @@ fn data_phase_owner_sid(
     }
 }
 
-/// await a user-supplied source handler so that a panic inside it
-/// becomes a recoverable `Err` instead of unwinding the spawned exec task.
-///
-/// Each data-phase exec task builds and sends its single client reply *after*
-/// awaiting the handler (GET/PUT/RPC). An uncaught panic would
-/// skip that reply: [`ExecFinishGuard`] still returns the op to `Idle`, but the
-/// client receives no response and waits out its full operation timeout. By
-/// mapping the panic to `Err`, the caller routes it into the same
-/// `Status::error` reply path a returned `Err` already uses, so every exec exit
-/// emits exactly one reply. The abort/cancel path (DESTROY / channel teardown)
-/// drops the future before this returns and so still sends nothing, which is
-/// the correct behavior for a destroyed op. Only the untrusted user handler is
-/// wrapped — a panic in internal code (access gate, encode) still propagates so
-/// it surfaces as a bug rather than a silenced client error.
-async fn catch_handler_panic<T>(fut: impl std::future::Future<Output = T>) -> Result<T, String> {
-    contain_future(std::panic::AssertUnwindSafe(fut))
+/// Await what an op asks of its source, so that a panic in it becomes the
+/// op's error reply: a body that unwinds past its reply leaves the client to
+/// wait out its timeout. The access check belongs in `fut` too, since a gate
+/// resolves a name's security group by the source's own function.
+fn catch_handler_panic<T>(
+    fut: impl std::future::Future<Output = T>,
+) -> impl std::future::Future<Output = Result<T, String>> {
+    futures_util::FutureExt::map(contain_future(std::panic::AssertUnwindSafe(fut)), |r| {
+        r.map_err(|_| "source handler panicked".to_string())
+    })
+}
+
+/// What the access gate of `src` grants `ctx`'s peer on `name`.
+async fn check_access(
+    src: &DynSource,
+    name: &RecordName,
+    ctx: &crate::server_native::source::ChannelContext,
+) -> crate::server_native::source::AccessChecked {
+    let creds = &ctx.creds;
+    src.access_gate()
+        .check_with_roles(
+            name,
+            &creds.host,
+            &creds.account,
+            &creds.roles,
+            &creds.method,
+            &creds.authority,
+        )
         .await
-        .map_err(|_| "source handler panicked".to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -2307,9 +2585,6 @@ struct OpState {
     /// spawned subscriber via `Arc<AtomicU32>` so ACK messages can
     /// refill from the per-conn dispatch path.
     monitor_window: Option<Arc<std::sync::atomic::AtomicU32>>,
-    /// Pulsed when `monitor_window` transitions from 0 → >0 so the
-    /// subscriber loop can wake up and resume emission.
-    monitor_window_notify: Option<Arc<tokio::sync::Notify>>,
     /// Per-PV pipeline-window watermark levels
     /// `(low, high)` for this monitor op (from
     /// [`crate::server_native::ChannelSource::monitor_watermarks`]), or
@@ -2414,6 +2689,23 @@ struct OpState {
 }
 
 impl OpState {
+    /// A MONITOR ACK's `count` added to the pipeline window, which gives the
+    /// subscriber its reply due again when the window was spent.
+    fn refill_window(&self, count: u32) {
+        use std::sync::atomic::Ordering;
+        let Some(w) = &self.monitor_window else {
+            return;
+        };
+        let before = w.update(Ordering::SeqCst, Ordering::Relaxed, |cur| {
+            cur.saturating_add(count)
+        });
+        if before == 0
+            && let Some(ctl) = &self.monitor_start_ctl
+        {
+            ctl.end.turn.apply(TurnInput::Refill);
+        }
+    }
+
     /// Take the monitor Executing → Idle; a reply its subscriber had due
     /// still goes out ([`MonitorTurn`]).
     fn pause_monitor(&self) {
@@ -2424,7 +2716,8 @@ impl OpState {
 
     /// The client ended this op (DESTROY_REQUEST, the destroy bit,
     /// DESTROY_CHANNEL): its subscriber goes with every frame it holds
-    /// ([`OpEnd::kill`]). Any other end leaves it the reply it had due.
+    /// ([`OpEnd::kill`]). After any other end it still sends what was queued
+    /// before it.
     fn destroy(&self) {
         if let Some(ctl) = &self.monitor_start_ctl {
             ctl.client_end();
@@ -2482,17 +2775,54 @@ impl std::fmt::Debug for OpPutSink {
 /// (pause) crossing.
 fn cross_watermark(state: &std::sync::atomic::AtomicU64, want_above: bool) -> Option<u64> {
     use std::sync::atomic::Ordering;
-    let mut cur = state.load(Ordering::Acquire);
+    let mut cur = state.load(Ordering::SeqCst);
     loop {
         let is_above = cur & 1 == 1;
         if is_above == want_above {
             return None;
         }
         let next = cur + 1;
-        match state.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+        match state.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
             Ok(_) => return Some(next),
             Err(observed) => cur = observed,
         }
+    }
+}
+
+/// Bring an op's watermark side ([`cross_watermark`]) in step with its
+/// `window`, handing `fire` each crossing. Whoever changes the window calls
+/// this after the change: the subscriber takes from it on one task and the
+/// ACK dispatch adds to it on another, so a side chosen from one reading of
+/// the window can be stale by the time it is stored. Reading the window again
+/// after every crossing leaves the side the last change calls for, and a
+/// source is never left paused over a refilled window.
+fn settle_watermark(
+    window: &std::sync::atomic::AtomicU32,
+    (low, high): (usize, usize),
+    seq: &std::sync::atomic::AtomicU64,
+    mut fire: impl FnMut(crate::server_native::source::WatermarkKind, u64),
+) {
+    use crate::server_native::source::WatermarkKind;
+    loop {
+        // SeqCst with the window's writers and `cross_watermark`: of two
+        // tasks that each change one of the pair and then read the other, one
+        // sees the other's change.
+        let w = window.load(std::sync::atomic::Ordering::SeqCst) as usize;
+        #[cfg(test)]
+        if let Some(race) = WATERMARK_RACE.take() {
+            race();
+        }
+        let (kind, above) = if w <= low {
+            (WatermarkKind::Pause, false)
+        } else if w > high {
+            (WatermarkKind::Resume, true)
+        } else {
+            return;
+        };
+        let Some(seq) = cross_watermark(seq, above) else {
+            return;
+        };
+        fire(kind, seq);
     }
 }
 
@@ -2514,7 +2844,6 @@ struct MonitorPipelineCredit<'a> {
     /// `None` for a non-pipeline monitor — [`Self::take`] is then a
     /// no-op (mpsc backpressure stays the only gate, as before).
     window: Option<&'a Arc<std::sync::atomic::AtomicU32>>,
-    window_notify: Option<&'a Arc<tokio::sync::Notify>>,
     /// INIT-clamped `(low, high)` watermark levels, or `None` when the
     /// source declares no pipeline watermarks.
     wm_levels: Option<(usize, usize)>,
@@ -2544,42 +2873,9 @@ impl MonitorPipelineCredit<'_> {
         let ok = w.load(std::sync::atomic::Ordering::Relaxed) > 0;
         #[cfg(test)]
         if !ok {
-            self.ack_after_window_read();
+            AFTER_SPENT_WINDOW_READ.run_for(self.pv_name);
         }
         ok
-    }
-
-    /// Register for the next ACK refill, BEFORE the caller reads the window.
-    ///
-    /// Ordering is load-bearing: the ACK path increments the window and then
-    /// calls `Notify::notify_waiters()`, which stores NO permit. A waiter
-    /// registered after the window read would miss a refill that landed in
-    /// between and park forever with credit in hand. `enable()` registers
-    /// eagerly (`Notified` does not register until first polled), so arming
-    /// first and reading the window second cannot lose the wake-up in either
-    /// interleaving.
-    ///
-    /// `None` for a non-pipeline monitor — it is never credit-blocked, so it
-    /// never waits on this.
-    fn arm_refill(&self) -> Option<std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>>> {
-        let n = self.window_notify?;
-        let mut notified = Box::pin(n.notified());
-        notified.as_mut().enable();
-        Some(notified)
-    }
-
-    /// Test seam on every empty-window read: lands the ACK a test queued for
-    /// this PV, the race a refill armed after the read loses.
-    #[cfg(test)]
-    fn ack_after_window_read(&self) {
-        let (Some(w), Some(n)) = (self.window, self.window_notify) else {
-            return;
-        };
-        let mut slot = ACK_AFTER_WINDOW_READ.lock().unwrap();
-        if let Some((_, count)) = slot.take_if(|(name, _)| *self.pv_name == *name) {
-            drop(slot);
-            refill_monitor_window(w, n, count);
-        }
     }
 
     /// Consume one credit for the DATA frame about to be sent and fire the LOW
@@ -2602,81 +2898,64 @@ impl MonitorPipelineCredit<'_> {
         // rust#135894, stable since 1.98). `fetch_sub` is not the answer:
         // it wraps to `u32::MAX` at zero, which would hand the emit gate
         // four billion credits at exactly the moment the window is empty.
-        if w.update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        if w.update(Ordering::SeqCst, Ordering::Relaxed, |cur| {
             cur.saturating_sub(1)
         }) == 0
         {
             return;
         }
-        // LOW fires when consuming this credit drained the
-        // window to `<= low` (pvxs `onLowMark`).
-        // `cross_watermark` checks-and-marks the above→below crossing AND
-        // mints the ordering token in one CAS, returning `Some(seq)`
-        // exactly on the edge so LOW fires once per crossing even though
-        // the companion HIGH lives on the ACK dispatch path.
-        if let Some((lo, _hi)) = self.wm_levels {
-            let w_after = w.load(Ordering::Relaxed) as usize;
-            if w_after <= lo
-                && let Some(seq) = cross_watermark(self.wm_seq, false)
-            {
+        // LOW fires when consuming this credit drained the window to `<= low`
+        // (pvxs `onLowMark`).
+        if let Some(levels) = self.wm_levels {
+            settle_watermark(w, levels, self.wm_seq, |kind, seq| {
                 self.src.notify_watermark(
                     self.pv_name,
                     self.mon_ctx,
                     crate::server_native::source::WatermarkEvent {
                         op_id: self.monitor_op_id,
                         seq,
-                        kind: crate::server_native::source::WatermarkKind::Pause,
+                        kind,
                     },
                 );
-            }
+            });
         }
     }
 }
 
-/// A MONITOR ACK's `count` added to the window, waking a credit-parked
-/// monitor when the window was empty. Returns the window now.
-fn refill_monitor_window(
-    w: &std::sync::atomic::AtomicU32,
-    n: &tokio::sync::Notify,
-    count: u32,
-) -> u32 {
-    let mut prev = w.load(std::sync::atomic::Ordering::Relaxed);
-    let w_now = loop {
-        let next = prev.saturating_add(count);
-        match w.compare_exchange_weak(
-            prev,
-            next,
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
-        ) {
-            Ok(_) => break next,
-            Err(observed) => prev = observed,
-        }
-    };
-    if prev == 0 {
-        n.notify_waiters();
-    }
-    w_now
-}
-
-/// The ACK a test lands between the emit gate's window read and the park,
-/// for the monitor on the named PV; taken by the first pass that reaches it.
+/// What a test lands between the subscriber's reading of a spent window and
+/// the end of that pass, for the monitor on the named PV; taken by the first
+/// pass that reaches it.
 #[cfg(test)]
-static ACK_AFTER_WINDOW_READ: std::sync::Mutex<Option<(&'static str, u32)>> =
-    std::sync::Mutex::new(None);
+struct AfterSpentWindowRead(std::sync::Mutex<Option<(RecordName, Box<dyn FnOnce() + Send>)>>);
 
-/// Await a pipeline-credit refill. Only ever polled from the emit loop's
-/// credit arm, which runs solely when the window is exhausted — and an
-/// exhausted window implies a pipeline monitor, so `refill` is `Some` there.
-/// A non-pipeline monitor is never credit-blocked; `pending()` makes that arm
-/// inert for it rather than spinning the loop.
-async fn wait_credit_refill(
-    refill: Option<std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>>>,
-) {
-    match refill {
-        Some(n) => n.await,
-        None => std::future::pending().await,
+#[cfg(test)]
+static AFTER_SPENT_WINDOW_READ: AfterSpentWindowRead =
+    AfterSpentWindowRead(std::sync::Mutex::new(None));
+
+#[cfg(test)]
+impl AfterSpentWindowRead {
+    fn set(&self, name: &str, lands: impl FnOnce() + Send + 'static) {
+        *self.0.lock().unwrap() = Some((name.into(), Box::new(lands)));
     }
+
+    fn run_for(&self, name: &RecordName) {
+        let taken = self.0.lock().unwrap().take_if(|(of, _)| of == name);
+        if let Some((_, lands)) = taken {
+            lands();
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The window change a test lands between [`settle_watermark`]'s reading
+    /// of the window and the crossing it chooses from it, on this thread.
+    static WATERMARK_RACE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Process-unique monitor-op id. A fanout gateway shares one upstream
@@ -2788,21 +3067,24 @@ impl SubscriberTurn {
         self.turn.apply(TurnInput::Took);
     }
 
-    fn holding(&self) {
-        self.turn.apply(TurnInput::Holds);
+    /// `sealed`: what was found is in a queue the op's end seals
+    /// ([`SealQueue`]), so it was there before that end.
+    fn holding(&self, sealed: bool) {
+        self.turn.apply(TurnInput::Holds { sealed });
     }
 
-    /// Check whether `rx` holds an update or its end, taking nothing.
+    /// Check whether `rx`, a [`MonitorStream::Ring`], holds an update or its
+    /// end, taking nothing.
     fn holds<T>(&self, rx: &MonitorStream<T>) -> bool {
         let holds = self.check(|cx| rx.poll_holds(cx));
         if holds {
-            self.holding();
+            self.holding(true);
         }
         holds
     }
 
-    fn ended(&self) {
-        self.turn.apply(TurnInput::Ended);
+    fn ended(&self, sealed: bool) {
+        self.turn.apply(TurnInput::Ended { sealed });
     }
 
     async fn nudged(&self) {
@@ -2842,15 +3124,26 @@ impl MonitorGateDriver {
         }
     }
 
-    async fn apply(&mut self, executing: bool) {
+    /// An ended op's gate is left as it is, a call to it that still waits
+    /// included: what the op has queued goes out without it.
+    async fn apply(&mut self, exec: &SubscriberTurn) {
         let Some(gate) = &self.gate else {
             return;
         };
-        if self.applied == Some(executing) {
+        let executing = exec.executing();
+        if self.applied == Some(executing) || exec.get().outlives_op() {
             return;
         }
         self.applied = Some(executing);
-        gate.set_active(executing).await;
+        let mut set = std::pin::pin!(gate.set_active(executing));
+        std::future::poll_fn(|cx| {
+            if exec.get().outlives_op() {
+                std::task::Poll::Ready(())
+            } else {
+                set.as_mut().poll(cx)
+            }
+        })
+        .await
     }
 }
 
@@ -2874,7 +3167,7 @@ impl MonitorGateDriver {
 /// believing it is still producing, and a DESTROY following a
 /// PAUSE/CANCEL does not double-fire `false`.
 ///
-/// The edge is the op's [`MonitorTurn`] phase changing, which is also what
+/// The edge follows the op's [`MonitorTurn`] phase, which is also what
 /// the subscriber's emit gate and its source's [`crate::server_native::
 /// source::MonitorGate`] (QSRV `db_event_enable`/`db_event_disable` on
 /// STOP/RESUME) follow, so the source-level pause vote and the per-op
@@ -2883,14 +3176,16 @@ struct MonitorStartControl {
     src: DynSource,
     pv_name: RecordName,
     ctx: crate::server_native::source::ChannelContext,
-    turn: Arc<MonitorTurn>,
+    end: Arc<MonitorOpEnd>,
+    /// The last `notify_monitor_start` told the source to start.
+    started: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for MonitorStartControl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MonitorStartControl")
             .field("pv_name", &self.pv_name)
-            .field("turn", &self.turn.get())
+            .field("turn", &self.end.turn.get())
             .finish_non_exhaustive()
     }
 }
@@ -2900,28 +3195,26 @@ impl MonitorStartControl {
         src: DynSource,
         pv_name: RecordName,
         ctx: crate::server_native::source::ChannelContext,
-        turn: Arc<MonitorTurn>,
+        end: Arc<MonitorOpEnd>,
     ) -> Self {
         Self {
             src,
             pv_name,
             ctx,
-            turn,
+            end,
+            started: false.into(),
         }
     }
 
-    /// START (`desired`) or STOP; `notify_monitor_start` only on a real edge.
+    /// START (`desired`) or STOP.
     fn set(&self, desired: bool) {
         let input = if desired {
             TurnInput::Start
         } else {
             TurnInput::Stop
         };
-        let (before, after) = self.turn.apply(input);
-        if before.phase() != after.phase() {
-            self.src
-                .notify_monitor_start(&self.pv_name, &self.ctx, desired);
-        }
+        let (_, after) = self.end.turn.apply(input);
+        self.tell_source(after.phase() == Phase::Executing);
     }
 
     /// The client ended the op: nothing more is sent for it.
@@ -2930,21 +3223,34 @@ impl MonitorStartControl {
     }
 
     fn end(&self, input: TurnInput) {
-        if self.turn.apply(input).0.phase() == Phase::Executing {
+        self.end.end(input);
+        self.tell_source(false);
+    }
+
+    /// `notify_monitor_start` on an edge only. The edge is of what the source
+    /// was last told: a close moves the op's turn at the source's own call,
+    /// where the source may hold its locks and is not called back.
+    fn tell_source(&self, started: bool) {
+        if self
+            .started
+            .swap(started, std::sync::atomic::Ordering::Relaxed)
+            != started
+        {
             self.src
-                .notify_monitor_start(&self.pv_name, &self.ctx, false);
+                .notify_monitor_start(&self.pv_name, &self.ctx, started);
         }
     }
 
     #[cfg(test)]
     fn is_executing(&self) -> bool {
-        self.turn.get().phase() == Phase::Executing
+        self.end.turn.get().phase() == Phase::Executing
     }
 }
 
 impl Drop for MonitorStartControl {
     /// An end the client did not ask for (a source's close, the
-    /// connection's) leaves the op the reply it had due.
+    /// connection's) leaves the op what its queue held then
+    /// ([`Turn::outlives_op`]).
     fn drop(&mut self) {
         self.end(TurnInput::End);
     }
@@ -2959,7 +3265,7 @@ struct QueuedUpdate {
     changed: Arc<BitSet>,
 }
 
-impl crate::server_native::shared_pv::SquashTail for QueuedUpdate {
+impl SquashTail for QueuedUpdate {
     /// The update's own squash. The wire bitset of the unioned marked sets is
     /// the union of the two wire bitsets: a marked path selects a subtree,
     /// the request mask intersects, and
@@ -2982,6 +3288,10 @@ impl crate::server_native::shared_pv::SquashTail for QueuedUpdate {
     fn is_rights_change(&self) -> bool {
         self.update.rights_changed
     }
+
+    fn queued_bytes(&self) -> usize {
+        size_of_val(&self.changed) + self.update.queued_bytes()
+    }
 }
 
 /// The op's queue (pvxs `MonitorOp::queue`) as the server holds it. For a
@@ -2990,24 +3300,27 @@ impl crate::server_native::shared_pv::SquashTail for QueuedUpdate {
 /// ([`MonitorStream::drain_bound`]) it is the op's queue: everything drained,
 /// squashed at the negotiated limit and counted in the op's report.
 struct OpQueue<T> {
-    items: VecDeque<T>,
+    items: UpdateQueue<T>,
     limit: usize,
     /// The op's report, when this is the op's queue.
     stat: Option<Arc<crate::server_native::peers::MonitorStat>>,
 }
 
-impl<T: crate::server_native::shared_pv::SquashTail> OpQueue<T> {
-    fn new(limit: usize, stat: Option<Arc<crate::server_native::peers::MonitorStat>>) -> Self {
+impl<T: SquashTail> OpQueue<T> {
+    fn new(
+        limit: usize,
+        stat: Option<Arc<crate::server_native::peers::MonitorStat>>,
+        budget: Arc<QueueBudget>,
+    ) -> Self {
         Self {
-            items: VecDeque::new(),
+            items: UpdateQueue::new(Some(budget)),
             limit,
             stat,
         }
     }
 
     fn push(&mut self, ev: T) {
-        let posted =
-            crate::server_native::shared_pv::post_to_queue(&mut self.items, self.limit, ev, false);
+        let posted = self.items.post(self.limit, ev, false);
         if let Some(stat) = &self.stat {
             posted.count_into(stat);
         }
@@ -3047,7 +3360,7 @@ fn drain_source<T>(
             Err(mpsc::error::TryRecvError::Empty) => break,
             Err(mpsc::error::TryRecvError::Disconnected) => {
                 *source_open = false;
-                turn.ended();
+                turn.ended(false);
                 return false;
             }
         }
@@ -3058,13 +3371,13 @@ fn drain_source<T>(
                 turn.took();
                 accrue(ev);
                 if rx.drain_bound().is_some_and(|held| held > 0) {
-                    turn.holding();
+                    turn.holding(false);
                     return true;
                 }
             }
             std::task::Poll::Ready(None) => {
                 *source_open = false;
-                turn.ended();
+                turn.ended(false);
                 return false;
             }
             std::task::Poll::Pending => return false,
@@ -3088,7 +3401,7 @@ fn take_ring<T>(
         }
         std::task::Poll::Ready(None) => {
             *source_open = false;
-            turn.ended();
+            turn.ended(true);
             false
         }
         std::task::Poll::Pending => false,
@@ -3304,19 +3617,68 @@ fn raw_marks_something(ev: &crate::server_native::RawMonitorEvent) -> bool {
         .is_none_or(|bits| bits.iter().any(|b| *b != 0))
 }
 
+/// An update of a raw monitor as its op's queue holds it.
+enum RawUpdate {
+    /// The op's first post, with what folded into it: a decoded snapshot the
+    /// source shares between its monitors, encoded only as it is sent
+    /// ([`raw_seed_event`]).
+    Seed {
+        initial: crate::server_native::source::SourceRead,
+        fold: Option<crate::server_native::RawMonitorEvent>,
+    },
+    Event(crate::server_native::RawMonitorEvent),
+}
+
+impl SquashTail for RawUpdate {
+    fn squash(&mut self, newer: Self) {
+        match (self, newer) {
+            (Self::Event(tail), Self::Event(newer))
+            | (
+                Self::Seed {
+                    fold: Some(tail), ..
+                },
+                Self::Event(newer),
+            ) => tail.squash(newer),
+            (Self::Seed { fold, .. }, Self::Event(newer)) => *fold = Some(newer),
+            (tail, seed @ Self::Seed { .. }) => *tail = seed,
+        }
+    }
+
+    fn is_terminal(&self) -> bool {
+        matches!(self, Self::Event(ev) if ev.is_terminal())
+    }
+
+    fn is_rights_change(&self) -> bool {
+        matches!(self, Self::Event(ev) if ev.is_rights_change())
+    }
+
+    fn queued_bytes(&self) -> usize {
+        match self {
+            Self::Seed { initial, fold } => {
+                crate::server_native::update_queue::held_bytes(&initial.value)
+                    + fold.as_ref().map_or(0, |ev| ev.queued_bytes())
+            }
+            Self::Event(ev) => ev.queued_bytes(),
+        }
+    }
+}
+
 /// The raw path's [`MonitorQueue`]: pvxs `doPost`'s admission under the full
 /// mask ([`raw_marks_something`]), then the queue step.
 struct RawMonitorQueue {
     /// pvxs `MonitorOp::first` — set until the first update is queued.
     first: bool,
-    queue: OpQueue<crate::server_native::RawMonitorEvent>,
+    queue: OpQueue<RawUpdate>,
 }
 
 impl RawMonitorQueue {
     /// [`MonitorQueue::seed`]: the first post, untested, in one of the slots.
-    fn seed(&mut self, ev: crate::server_native::RawMonitorEvent) {
+    fn seed(&mut self, initial: crate::server_native::source::SourceRead) {
         self.first = false;
-        self.queue.push(ev);
+        self.queue.push(RawUpdate::Seed {
+            initial,
+            fold: None,
+        });
     }
 
     fn push(&mut self, ev: crate::server_native::RawMonitorEvent) {
@@ -3325,7 +3687,7 @@ impl RawMonitorQueue {
             || ev.type_changed
             || raw_marks_something(&ev)
         {
-            self.queue.push(ev);
+            self.queue.push(RawUpdate::Event(ev));
         }
     }
 
@@ -3333,7 +3695,7 @@ impl RawMonitorQueue {
         self.queue.is_empty()
     }
 
-    fn pop(&mut self) -> Option<crate::server_native::RawMonitorEvent> {
+    fn pop(&mut self) -> Option<RawUpdate> {
         self.queue.pop()
     }
 }
@@ -3424,25 +3786,29 @@ struct MonitorSubscriberArgs {
     /// Credential + INIT-pvRequest context for subscribe / get / ACL.
     mon_ctx: crate::server_native::source::ChannelContext,
     window: Option<Arc<std::sync::atomic::AtomicU32>>,
-    window_notify: Option<Arc<tokio::sync::Notify>>,
     filters: Arc<epics_base_rs::server::database::filters::FilterChain>,
     monitor_options: crate::server_native::source::MonitorOptions,
     wm_seq: Arc<std::sync::atomic::AtomicU64>,
     monitor_op_id: u64,
-    wm_levels: Option<(usize, usize)>,
     mon_fin_tx: mpsc::UnboundedSender<MonitorFinished>,
     /// Connection's live outbound byte-order cell.
     out_order: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MonitorSubscriberArgs {
-    /// The open of this op's subscription, access check included, as the
-    /// future the read loop polls once and parks the op behind when it waits
-    /// ([`put_open`]'s counterpart). It opens the raw path when the op takes
-    /// whole frames (a 1:1 mask, no pipeline window, no server filter chain)
-    /// and the source offers one, else the decoded path; a subscription the
-    /// source did not open is pvxs's implied error.
-    fn open(&self) -> impl std::future::Future<Output = SubscribeOutcome> + Send + 'static {
+    /// The open of this op's subscription, as the future the read loop polls
+    /// once and parks the op behind when it waits ([`put_open`]'s
+    /// counterpart). Everything a MONITOR INIT asks its source is asked here:
+    /// the watermarks, capped by the pipeline's `ack_at`; the access check;
+    /// the source's own `record._options`; the subscription. It opens the raw
+    /// path when the op takes whole frames (a 1:1 mask, no pipeline window,
+    /// no server filter chain) and the source offers one, else the decoded
+    /// path; a subscription the source did not open is pvxs's implied error.
+    fn open(
+        &self,
+        control: &ChannelControl,
+        ack_at: Option<u32>,
+    ) -> impl std::future::Future<Output = SubscribeOutcome> + Send + 'static {
         let total_bits = self.intro.total_bits();
         let raw = self.mask.count() == total_bits
             && self.mask.size() >= total_bits
@@ -3451,22 +3817,21 @@ impl MonitorSubscriberArgs {
         let request = RequestMask::new(self.intro.clone(), Arc::new(self.mask.clone()));
         let (src, name) = (self.src.clone(), self.pv_name.clone());
         let (ctx, opts) = (self.mon_ctx.clone(), self.monitor_options.clone());
+        let budget = self.tx.tx.updates.clone();
         let log = ctx.log.clone();
+        let control = control.clone();
         let open = async move {
+            let wm_levels = clamp_watermarks(src.monitor_watermarks(&name).await, ack_at);
             // Version capture must precede the check (an older-or-equal
             // captured version => the subscriber re-checks after a reload).
             let checked_at = src.access_gate().acl_version();
-            let checked = src
-                .access_gate()
-                .check_with_roles(
-                    &name,
-                    &ctx.creds.host,
-                    &ctx.creds.account,
-                    &ctx.creds.roles,
-                    &ctx.creds.method,
-                    &ctx.creds.authority,
-                )
-                .await;
+            let checked = check_access(&src, &name, &ctx).await;
+            // CBUG-C2: pvxs QSRV leaves the `NoConvert` a malformed
+            // `record._options` raises uncaught (`singlesource.cpp:117-140`),
+            // which resets the circuit under every other channel on it
+            // (`conn.cpp:277-282`). Here it refuses this one INIT, as pvxs's
+            // own `SharedPV` does (`sharedpv.cpp:94-101`).
+            src.check_monitor_request(&checked, &ctx).await?;
             if raw {
                 if let Some(seed) = src
                     .subscribe_raw_seeded(checked.clone(), ctx.clone(), opts.clone())
@@ -3474,8 +3839,11 @@ impl MonitorSubscriberArgs {
                 {
                     seed.updates
                         .admit_only(seed.initial.is_none(), true, raw_marks_something);
+                    seed.updates.charge_to(&budget);
                     return Ok(OpenedMonitor {
                         checked_at,
+                        wm_levels,
+                        end: MonitorOpEnd::new(MonitorTurn::new(), seed.updates.sealer()),
                         seed: MonitorSeed::Raw(Opening::new(seed)),
                     });
                 }
@@ -3489,8 +3857,11 @@ impl MonitorSubscriberArgs {
                 .admit_only(seed.initial.is_none(), request.selects_wholly(), move |u| {
                     ring_mask.selects(u)
                 });
+            seed.updates.charge_to(&budget);
             Ok(OpenedMonitor {
                 checked_at,
+                wm_levels,
+                end: MonitorOpEnd::new(MonitorTurn::new(), seed.updates.sealer()),
                 seed: MonitorSeed::Decoded(Opening::new(seed)),
             })
         };
@@ -3499,6 +3870,9 @@ impl MonitorSubscriberArgs {
                 .await
                 .map_err(OpError::failed)
                 .and_then(|r| r);
+            if let Ok(monitor) = &opened {
+                control.adopt_monitor(monitor.end.clone());
+            }
             SubscribeOutcome { opened, log }
         }
     }
@@ -3510,8 +3884,9 @@ impl MonitorSubscriberArgs {
 /// install them into the op's `OpState`.
 ///
 /// Invariant — one bounded FIFO per monitor, sized by the negotiated
-/// `queueSize` and squashing into its tail once full: pvxs's `MonitorOp::queue`
-/// (`doPost`). A source's ring is that queue, and the subscriber takes an
+/// `queueSize` and by the bytes its connection may hold
+/// ([`MONITOR_QUEUE_BYTES`](super::update_queue::MONITOR_QUEUE_BYTES)), squashing into its tail once full: pvxs's
+/// `MonitorOp::queue` (`doPost`). A source's ring is that queue, and the subscriber takes an
 /// update from it only for the frame it sends next, ONLY while Executing
 /// (after a MONITOR START, not STOPped) and holding pipeline credit, so
 /// INIT->START and STOP->START accrue in the ring and a monitor that cannot
@@ -3546,12 +3921,10 @@ fn monitor_subscriber(
         src,
         mon_ctx,
         window,
-        window_notify,
         filters,
         monitor_options,
         wm_seq,
         monitor_op_id,
-        wm_levels,
         mon_fin_tx,
         out_order,
     } = args;
@@ -3564,12 +3937,12 @@ fn monitor_subscriber(
         ..mon_ctx.clone()
     };
 
-    let turn = MonitorTurn::new();
+    let turn = opened.end.turn.clone();
     let start_ctl = Arc::new(MonitorStartControl::new(
         src.clone(),
         pv_name.clone(),
         credential_ctx,
-        turn.clone(),
+        opened.end.clone(),
     ));
 
     let mut fin_guard = MonitorFinishGuard::new(
@@ -3590,12 +3963,11 @@ fn monitor_subscriber(
         src,
         mon_ctx,
         window,
-        window_notify,
         filters,
         monitor_options,
         wm_seq,
         monitor_op_id,
-        wm_levels,
+        wm_levels: opened.wm_levels,
         out_order,
     };
     let exec = SubscriberTurn::new(turn);
@@ -3612,7 +3984,7 @@ fn monitor_subscriber(
         if panicked {
             error!(pv = %env.pv_name, ioid, "MONITOR source panicked; ending the op");
             let err = build_monitor_error(ioid, "source handler panicked", env.order_now());
-            fin_guard.reply(&env.tx, err).await;
+            fin_guard.refuse(&env.tx, err).await;
         }
     };
 
@@ -3630,7 +4002,6 @@ struct MonitorEnv {
     src: DynSource,
     mon_ctx: crate::server_native::source::ChannelContext,
     window: Option<Arc<std::sync::atomic::AtomicU32>>,
-    window_notify: Option<Arc<tokio::sync::Notify>>,
     filters: Arc<epics_base_rs::server::database::filters::FilterChain>,
     monitor_options: crate::server_native::source::MonitorOptions,
     wm_seq: Arc<std::sync::atomic::AtomicU64>,
@@ -3710,7 +4081,7 @@ async fn raw_monitor(
     // keep an ACL-revoked subscription alive.
     if !right.holds_at_start(src, pv_name, mon_ctx).await {
         let finish = build_monitor_finish(ioid, env.order_now());
-        fin.reply(tx, finish).await;
+        fin.refuse(tx, finish).await;
         return;
     }
     let drains = rx_raw.drain_bound().is_some();
@@ -3719,17 +4090,14 @@ async fn raw_monitor(
         queue: OpQueue::new(
             monitor_options.queue_size as usize,
             drains.then(|| mon_stat.clone()),
+            tx.tx.updates.clone(),
         ),
     };
     let mut source_open = true;
     rx_raw.report_into(mon_stat);
-    // The connect-time seed is a decoded snapshot; encoded once
-    // here, it is the op's first raw event like any other.
     if let Some(initial) = seed.initial.take() {
-        let seed = raw_seed_event(intro, mask, &initial, env.order_now());
-        if let Err(seed) = rx_raw.seat_first(seed) {
-            pending.seed(seed);
-        }
+        rx_raw.hold_first();
+        pending.seed(initial);
     }
     taken.drain(..).for_each(|e| pending.push(e));
     loop {
@@ -3737,6 +4105,10 @@ async fn raw_monitor(
         if looked.phase() == Phase::Dead {
             return;
         }
+        if looked.outlives_op() {
+            rx_raw.close();
+        }
+        let turn = tx.has_turn();
         // A ring is taken from only for the frame sent next (see
         // `monitor_subscriber`).
         let held = if drains {
@@ -3744,7 +4116,7 @@ async fn raw_monitor(
                 pending.push(e)
             }))
         } else if looked.replies() && source_open {
-            Some(if pending.is_empty() {
+            Some(if turn && pending.is_empty() {
                 take_ring(exec, rx_raw, &mut source_open, |e| pending.push(e))
             } else {
                 exec.holds(rx_raw)
@@ -3755,7 +4127,12 @@ async fn raw_monitor(
         // Read after the checks: a STOP then a post during them leave no
         // reply due (`servermon.cpp:79-86`).
         let now = exec.get();
-        let replies = now.replies();
+        let replies = now.replies_after(held.is_some() || !source_open);
+        let owes = held == Some(true) || !pending.is_empty() || !source_open;
+        if replies && !turn && owes {
+            tx.turn().await;
+            continue;
+        }
         // Executing-gated terminal FINISH (see the decoded path): an
         // Idle/never-STARTed monitor holds the backlog and the finish
         // until a later START rather than emitting FINISH on source-close,
@@ -3767,19 +4144,29 @@ async fn raw_monitor(
             }
             return;
         }
-        if replies && let Some(ev) = pending.pop() {
-            if ev.type_changed
-                || !right
-                    .holds_for(ev.rights_changed, src, pv_name, mon_ctx)
-                    .await
-            {
+        if replies && let Some(update) = pending.pop() {
+            if update.is_terminal() {
+                break;
+            }
+            let rights_changed = update.is_rights_change();
+            if !right.holds_for(rights_changed, src, pv_name, mon_ctx).await {
                 let finish = build_monitor_finish(ioid, env.order_now());
-                fin.reply(tx, finish).await;
+                fin.refuse(tx, finish).await;
                 return;
             }
-            if ev.rights_changed {
+            if rights_changed {
                 continue;
             }
+            let ev = match update {
+                RawUpdate::Event(ev) => ev,
+                RawUpdate::Seed { initial, fold } => {
+                    let mut ev = raw_seed_event(intro, mask, &initial, env.order_now());
+                    for newer in fold.into_iter().chain(rx_raw.release_first()) {
+                        ev.squash(newer);
+                    }
+                    ev
+                }
+            };
             let payload = match raw_monitor_frame(ioid, intro, &ev, env.order_now()) {
                 RawMonitorFrame::Forward(p) => p,
                 RawMonitorFrame::Terminate { frame, reason } => {
@@ -3788,7 +4175,7 @@ async fn raw_monitor(
                         error = %reason,
                         "Raw monitor reencode failed — terminating monitor with error"
                     );
-                    fin.reply(tx, frame).await;
+                    fin.refuse(tx, frame).await;
                     return;
                 }
             };
@@ -3805,7 +4192,9 @@ async fn raw_monitor(
         }
         // The stream holds more than the pass took, and no post announces it.
         if drains && held == Some(true) {
-            epics_base_rs::runtime::task::yield_now().await;
+            if !now.outlives_op() {
+                epics_base_rs::runtime::task::yield_now().await;
+            }
             continue;
         }
         if let Some(held) = held {
@@ -3838,13 +4227,13 @@ async fn decoded_monitor(
         ref src,
         ref mon_ctx,
         ref window,
-        ref window_notify,
         ref filters,
         ref monitor_options,
         ref wm_seq,
         ..
     } = env;
     let request = RequestMask::new(intro.clone(), Arc::new(mask.clone()));
+    let mut filter = MonitorFilter::new(filters, intro, mask);
     let rx = &mut seed.updates;
     let mut right = ReadRight {
         checked_at,
@@ -3855,11 +4244,10 @@ async fn decoded_monitor(
     // fired before the subscription opened is not missed, and an edge
     // landing between here and the first iteration still nudges the loop.
     let mut gate_driver = MonitorGateDriver::new(seed.on_start.take());
-    gate_driver.apply(exec.executing()).await;
+    gate_driver.apply(exec).await;
     let mut frame_size = 0;
     let credit = MonitorPipelineCredit {
         window: window.as_ref(),
-        window_notify: window_notify.as_ref(),
         wm_levels,
         wm_seq,
         monitor_op_id,
@@ -3884,7 +4272,7 @@ async fn decoded_monitor(
         // backlog+finish until START.
         if !right.holds_at_start(src, pv_name, mon_ctx).await {
             let finish = build_monitor_finish(ioid, env.order_now());
-            fin.reply(tx, finish).await;
+            fin.refuse(tx, finish).await;
             return;
         }
     }
@@ -3901,6 +4289,7 @@ async fn decoded_monitor(
         OpQueue::new(
             monitor_options.queue_size as usize,
             drains.then(|| mon_stat.clone()),
+            tx.tx.updates.clone(),
         ),
     );
     if let Some(initial) = seed.initial.take() {
@@ -3925,7 +4314,10 @@ async fn decoded_monitor(
         // the loop, so this reaches the source's suspend/resume as promptly
         // as the driver task did — including while the loop waits for an
         // update that a suspended upstream will never send.
-        gate_driver.apply(exec.executing()).await;
+        gate_driver.apply(exec).await;
+        if looked.outlives_op() {
+            rx.close();
+        }
         // pvxs `post` reaches the op's queue whatever the client's state.
         let drained = drains.then(|| {
             drain_source(exec, rx, &mut source_open, |e| {
@@ -3947,15 +4339,11 @@ async fn decoded_monitor(
         // once finished, a reply already in progress sends the rest of
         // the queue and the FINISH without it (`servermon.cpp:143,212`).
         let free = finished && chained;
-        let mut refill = None;
-        if looked.replies() && !free && !credit.available() {
-            // Armed before the window is read again (see `arm_refill`).
-            refill = credit.arm_refill();
-        }
         let room = free || credit.available();
+        let turn = tx.has_turn();
         let held = drained.or_else(|| {
             (looked.replies() && source_open).then(|| {
-                if room && pending.is_empty() {
+                if room && turn && pending.is_empty() {
                     take_ring(exec, rx, &mut source_open, |e| {
                         pending.push(e);
                     })
@@ -3966,8 +4354,13 @@ async fn decoded_monitor(
         });
         // Read after the checks, as in `raw_monitor`.
         let now = exec.get();
-        let replies = now.replies();
+        let replies = now.replies_after(held.is_some() || !source_open);
         let sends = replies && room;
+        let owes = held == Some(true) || !pending.is_empty() || !source_open;
+        if sends && !turn && owes {
+            tx.turn().await;
+            continue;
+        }
         if sends {
             if pending.is_empty() {
                 if !source_open {
@@ -3981,36 +4374,36 @@ async fn decoded_monitor(
                     update: value,
                     changed,
                 } = pending.pop().expect("guarded non-empty");
-                // Subscription boundary (upstream descriptor change): emit
-                // MONITOR FINISH and end — the decoded counterpart of the raw
-                // path's `type_changed` branch. A read right the source
-                // withdrew ends it the same way.
-                if value.type_changed
-                    || !right
-                        .holds_for(value.rights_changed, src, pv_name, mon_ctx)
-                        .await
+                if value.type_changed {
+                    break;
+                }
+                if !right
+                    .holds_for(value.rights_changed, src, pv_name, mon_ctx)
+                    .await
                 {
                     let finish = build_monitor_finish(ioid, env.order_now());
-                    fin.reply(tx, finish).await;
+                    fin.refuse(tx, finish).await;
                     return;
                 }
                 if value.rights_changed {
                     continue;
                 }
-                let value = value.value;
                 // Server-side channel filters: skip when the chain drops this
                 // event (no wire frame => no credit consumed).
-                let value = match apply_monitor_filter_chain(filters, &value, intro) {
-                    MonitorFilterOutcome::Pass => value,
-                    MonitorFilterOutcome::Drop => continue,
-                    MonitorFilterOutcome::Transformed(tv) => tv.into(),
-                    MonitorFilterOutcome::DescriptorMismatch => {
+                let filtered = match &mut filter {
+                    Some(filter) => filter.run(value, changed),
+                    None => Filtered::Send(value.value, changed),
+                };
+                let (value, changed) = match filtered {
+                    Filtered::Send(value, changed) => (value, changed),
+                    Filtered::Dropped => continue,
+                    Filtered::Misfit => {
                         let err = build_monitor_error(
                             ioid,
                             "server-side filter transform does not fit the monitor descriptor",
                             env.order_now(),
                         );
-                        fin.reply(tx, err).await;
+                        fin.refuse(tx, err).await;
                         return;
                     }
                 };
@@ -4053,7 +4446,9 @@ async fn decoded_monitor(
         chained = false;
         // As in `raw_monitor`.
         if drained == Some(true) {
-            epics_base_rs::runtime::task::yield_now().await;
+            if !now.outlives_op() {
+                epics_base_rs::runtime::task::yield_now().await;
+            }
             continue;
         }
         if let Some(held) = held {
@@ -4062,15 +4457,21 @@ async fn decoded_monitor(
                 replies && !sends,
             );
         }
-        tokio::select! {
-            biased;
-            () = exec.nudged() => {}
-            _ = wait_credit_refill(refill) => {}
-        }
+        exec.nudged().await;
     }
     // Source closed — emit MONITOR FINISH (pvxs servermon.cpp:148-178).
     let finish = build_monitor_finish(ioid, env.order_now());
     fin.reply(tx, finish).await;
+}
+
+/// The subscription of a test's op, on an open channel.
+#[cfg(test)]
+async fn opened_monitor(args: &MonitorSubscriberArgs) -> OpenedMonitor {
+    let control = ChannelControl::new(args.sid, mpsc::unbounded_channel().0);
+    args.open(&control, None)
+        .await
+        .opened
+        .expect("the source opens the subscription")
 }
 
 /// [`monitor_subscriber`] on a task of its own, for tests that drive one
@@ -4083,11 +4484,7 @@ async fn spawn_monitor_subscriber(
     epics_base_rs::runtime::task::TaskHandle<()>,
     Arc<MonitorStartControl>,
 ) {
-    let opened = args
-        .open()
-        .await
-        .opened
-        .expect("the source opens the subscription");
+    let opened = opened_monitor(&args).await;
     let (task, start_ctl) = monitor_subscriber(args, opened);
     (reactor.spawn(task), start_ctl)
 }
@@ -4098,12 +4495,6 @@ enum OpKind {
     Put,
     Monitor,
     Rpc,
-    /// PVA `GET_FIELD` (cmd 17): one-shot introspection. pvxs models this
-    /// as a real `ServerIntrospect` op in `opByIOID`
-    /// (serverintrospect.cpp:141-178); the Rust slow path reserves its
-    /// IOID in `ch.ops` under this kind while the source introspection is
-    /// in flight.
-    GetField,
 }
 
 impl OpKind {
@@ -4114,7 +4505,6 @@ impl OpKind {
             OpKind::Put => Command::Put,
             OpKind::Monitor => Command::Monitor,
             OpKind::Rpc => Command::Rpc,
-            OpKind::GetField => Command::GetField,
         }
     }
 }
@@ -4532,19 +4922,6 @@ fn parse_client_credentials(
 /// and TLS-wrapped streams.
 type SrvRead = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
 pub(super) type SrvWrite = Box<dyn crate::frame_tx::CircuitWrite>;
-/// pvxs bounds a connection's queued TX by *bytes*, not frames:
-/// `tcp_tx_limit = SO_SNDBUF × tcp_tx_limit_mult` with
-/// `tcp_tx_limit_mult = 2` (`serverconn.cpp:20,61`), and monitor
-/// replies are deferred once the output buffer reaches that limit
-/// (`servermon.cpp:123`, pvxs#161). The multiplier is shared with the
-/// drivers that read `SO_SNDBUF` at accept time.
-pub(super) const TCP_TX_LIMIT_MULT: usize = 2;
-
-/// Byte limit used when `SO_SNDBUF` cannot be read at accept time.
-/// pvxs throws and refuses the connection there; serving under a
-/// conservative fixed budget (2 × 256 KiB) is the deliberate
-/// deviation — a failed `getsockopt` is not worth a lost client.
-pub(super) const TX_LIMIT_FALLBACK: usize = TCP_TX_LIMIT_MULT * 256 * 1024;
 
 /// Bytes the writer task gathers from already-queued frames into one
 /// vectored write ([`WireBatch`]). A monitor storm queues thousands of
@@ -4559,8 +4936,9 @@ const WRITER_COALESCE_BYTES: usize = 64 * 1024;
 /// stream lasted.
 const WRITER_PASS_FRAMES: usize = 64;
 
-/// Byte budget for one connection's writer queue — the port of pvxs
-/// `tcp_tx_limit`. Producers acquire `clamp(len, 1..=limit)` permits
+/// Byte budget for the replies in one connection's writer queue: pvxs
+/// `tcp_tx_limit`, less the share its hosted monitors fill by turns
+/// ([`HostQueue`]). Producers acquire `clamp(len, 1..=limit)` permits
 /// before a frame may enter the queue, and the frame carries them
 /// ([`TxBytes`]) until the writer task has written it.
 /// The clamp keeps a frame larger than the whole limit admissible —
@@ -4610,7 +4988,18 @@ impl TxBudget {
             .map(TxBytes)
             .map_err(|_closed| ())
     }
+
+    fn acquire_now(&self, len: usize) -> Option<TxBytes> {
+        self.sem
+            .clone()
+            .try_acquire_many_owned(self.charge(len))
+            .ok()
+            .map(TxBytes)
+    }
 }
+
+/// [`SrvTx::reply_turn`], given up when dropped.
+struct ReplyTurn(#[expect(dead_code)] tokio::sync::OwnedSemaphorePermit);
 
 /// Bytes of [`TxBudget`] held for one frame, from the producer's reservation
 /// until the writer has written it ([`WriteBatch::write_to`]); dropping them
@@ -4647,8 +5036,9 @@ impl From<Vec<u8>> for TxFrame {
     }
 }
 
-/// A frame in a writer queue and the [`TxBytes`] it holds.
-struct Queued(TxFrame, TxBytes);
+/// A frame in a writer queue and the [`TxBytes`] it holds; none for a hosted
+/// subscriber's, which [`HostedTurns::unwritten`] counts.
+struct Queued(TxFrame, Option<TxBytes>);
 
 /// Closes the budget when the writer task's future is dropped — whether
 /// the loop broke on a write error/timeout or `AbortOnDrop` cancelled it
@@ -4672,8 +5062,11 @@ impl Drop for TxBudgetCloseGuard {
 /// producers waiting for the lock. The channel is bounded twice —
 /// by frame count (`write_queue_depth`) and by bytes ([`TxBudget`],
 /// pvxs `tcp_tx_limit`) — and `await`-style sends propagate
-/// backpressure all the way back to the monitor subscribers / read
-/// loop, so memory cannot grow unbounded when the client is slow.
+/// backpressure all the way back to the read loop, so memory cannot
+/// grow unbounded when the client is slow. The frames of the monitors
+/// the writer hosts have a share of those bytes to themselves, and a
+/// monitor encodes an update only once there is room for it
+/// ([`HostQueue`]): what waits is in the monitor's own queue.
 /// The frame-count bound alone was the defect: 1024 queued frames of
 /// arbitrary size is not a memory bound at all. Errors on the write
 /// side drop the receiver and close the budget; subsequent sends fail
@@ -4683,9 +5076,13 @@ impl Drop for TxBudgetCloseGuard {
 struct SrvTx {
     tx: tokio::sync::mpsc::Sender<Outbound>,
     budget: TxBudget,
+    /// Held by the one reply that is encoded and not yet in `budget`.
+    replies: Arc<tokio::sync::Semaphore>,
     host: Arc<HostQueue>,
     sink: TxSink,
     bufs: Arc<FrameBufs>,
+    /// What this connection's monitors hold queued, one count over them all.
+    updates: Arc<QueueBudget>,
 }
 
 /// Frame buffers this connection's writer has written, for its next frames
@@ -4772,14 +5169,14 @@ const FRAME_BUF_CAPACITY: usize = 4 * 1024;
 const FRAME_BUFS_KEPT_BYTES: usize = 2 * FRAME_BUF_CAPACITY;
 
 /// Where a [`SrvTx`]'s frames go.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum TxSink {
     /// The writer's `rx`, whose push wakes the writer.
     Writer,
     /// The [`HostQueue`]: the producer is a subscriber the writer is
     /// polling right now, and the writer takes the frame when that poll
     /// returns.
-    Hosted,
+    Hosted(Arc<OpEndState>),
 }
 
 /// An entry in the writer's `rx`.
@@ -4821,23 +5218,24 @@ impl SrvTx {
         SubscriberSet,
     ) {
         let (tx, rx) = tokio::sync::mpsc::channel(depth);
-        let budget = TxBudget::new(tx_limit_bytes);
-        let host = Arc::new(HostQueue::default());
+        // Shares apart: a reply waiting for its bytes and a monitor waiting
+        // for its turn never wait for each other.
+        let updates = (tx_limit_bytes / 2).clamp(1, WRITER_COALESCE_BYTES);
+        let budget = TxBudget::new(tx_limit_bytes - updates.min(tx_limit_bytes));
+        let host = Arc::new(HostQueue::new(updates));
         (
             Self {
                 tx,
                 budget: budget.clone(),
+                replies: Arc::new(tokio::sync::Semaphore::new(1)),
                 host: host.clone(),
                 sink: TxSink::Writer,
                 bufs: Arc::default(),
+                updates: Arc::default(),
             },
             rx,
             budget,
-            SubscriberSet {
-                host,
-                live: futures_util::stream::FuturesUnordered::new(),
-                ready: VecDeque::new(),
-            },
+            SubscriberSet::new(host),
         )
     }
 
@@ -4869,19 +5267,20 @@ impl SrvTx {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
+        let end = Arc::new(OpEndState::hosted(self.host.clone()));
         let (task, ret) = make(SrvTx {
-            sink: TxSink::Hosted,
+            sink: TxSink::Hosted(end.clone()),
             ..self.clone()
         });
-        let (end, state) = OpEnd::new();
-        let task: HostedSubscriber = Box::pin(Contained(Some(Box::pin(UntilEnd::new(
-            Box::pin(task),
-            state,
-        )))));
+        let task = Box::pin(UntilEnd::new(Box::pin(task), end.clone()));
+        let subscriber = HostedSubscriber {
+            task: Box::pin(Contained(Some(task))),
+            end: end.clone(),
+        };
         if let Ok(slot) = self.reserve_rx(frame.len()).await {
-            slot.send(frame.into(), |queued| Outbound::Hosting(queued, task));
+            slot.send(frame.into(), |queued| Outbound::Hosting(queued, subscriber));
         }
-        (end, ret)
+        (OpEnd(end), ret)
     }
 
     /// Take both bounds for a frame of `len` bytes up front and hand back
@@ -4895,27 +5294,20 @@ impl SrvTx {
     /// therefore a cancellation point — after the signal, where the owner
     /// has already dropped the task's [`OpEnd`].
     ///
-    /// A hosted producer takes no queue slot: its frames are written
-    /// before the writer polls anything else, and one writer pass holds at
-    /// most one write of them ([`HostQueue::room`]). Its end is never waited
-    /// for, so a frame it is dropped waiting with goes with it: pvxs's
-    /// `doReply` deferred to the backlog finds the op Dead
-    /// (`servermon.cpp:115-127`).
+    /// A hosted producer waits for its turn alone ([`Self::turn`]), which it
+    /// has taken before it encoded an update.
     ///
     /// Any other producer's reservation holds `frame` while it waits
     /// ([`Owed`]); `Err` hands it back once the writer is gone.
     async fn reserve(&self, frame: TxFrame) -> Result<TxPermit<'_>, TxFrame> {
-        let len = frame.len();
-        if let TxSink::Hosted = self.sink {
-            self.host.room().await;
-            return match self.budget.acquire(len).await {
-                Ok(bytes) => Ok(TxPermit {
-                    slot: TxSlot::Hosted(&self.host, bytes),
-                    frame,
-                }),
-                Err(()) => Err(frame),
-            };
+        if let TxSink::Hosted(end) = &self.sink {
+            self.turn().await;
+            return Ok(TxPermit {
+                slot: TxSlot::Hosted(&self.host, end),
+                frame,
+            });
         }
+        let len = frame.len();
         let owed = Owed {
             tx: self,
             frame: Some(frame),
@@ -4931,11 +5323,54 @@ impl SrvTx {
         }
     }
 
+    /// Whether the producer may encode a frame now, with the certainty that
+    /// it can send it in the same poll. A hosted subscriber's turn is one
+    /// frame, and more only while nobody waits behind it.
+    fn has_turn(&self) -> bool {
+        match &self.sink {
+            TxSink::Writer => true,
+            TxSink::Hosted(end) => {
+                !end.sent.load(Ordering::Relaxed) || self.host.lock().goes_on(end.seat.get())
+            }
+        }
+    }
+
+    /// Wait for [`Self::has_turn`]: a hosted subscriber that had its turn
+    /// goes to the back of the line.
+    async fn turn(&self) {
+        std::future::poll_fn(|cx| {
+            let TxSink::Hosted(end) = &self.sink else {
+                return std::task::Poll::Ready(());
+            };
+            if self.has_turn() {
+                return std::task::Poll::Ready(());
+            }
+            end.needs_turn.store(true, Ordering::Relaxed);
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        })
+        .await
+    }
+
+    /// Wait to be the one reply that is encoded ahead of its room, in the
+    /// order of the calls.
+    async fn reply_turn(&self) -> ReplyTurn {
+        let permit = self.replies.clone().acquire_owned().await;
+        ReplyTurn(permit.expect("a connection's reply turn is never closed"))
+    }
+
     /// Both bounds for a `len`-byte entry in `rx`: the bytes, then a slot.
     async fn reserve_rx(&self, len: usize) -> Result<RxSlot<'_>, ()> {
         let bytes = self.budget.acquire(len).await?;
         let permit = self.tx.reserve().await.map_err(|_closed| ())?;
         Ok(RxSlot { bytes, permit })
+    }
+
+    /// [`Self::reserve_rx`], if neither bound has to be waited for.
+    fn reserve_rx_now(&self, len: usize) -> Option<RxSlot<'_>> {
+        let bytes = self.budget.acquire_now(len)?;
+        let permit = self.tx.try_reserve().ok()?;
+        Some(RxSlot { bytes, permit })
     }
 
     async fn send(
@@ -4964,13 +5399,19 @@ impl SrvTx {
     }
 }
 
-type HostedSubscriber = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+type HostedTask = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// A subscriber for the writer to run, and the end it runs under.
+struct HostedSubscriber {
+    task: HostedTask,
+    end: Arc<OpEndState>,
+}
 
 /// A hosted subscriber polled and dropped under `contain`: a panic in
 /// it, in what it drops as it ends, or in its drop when the writer exits,
 /// must end that subscriber alone, not unwind into the writer and every op
 /// on the connection.
-struct Contained(Option<HostedSubscriber>);
+struct Contained(Option<HostedTask>);
 
 impl std::future::Future for Contained {
     type Output = ();
@@ -4998,40 +5439,172 @@ impl Drop for Contained {
     }
 }
 
-/// The frames hosted subscribers queued while the writer polled them.
-#[derive(Default)]
-struct HostQueue {
-    frames: std::sync::Mutex<VecDeque<Queued>>,
+/// What the writer and the subscribers it hosts share: whose turn it is and
+/// what the turns queued.
+struct HostQueue(std::sync::Mutex<HostedTurns>);
+
+/// A hosted subscriber's place in [`Seats`]; `adoption` is never reused, so a
+/// key outliving its subscriber names nobody.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SeatKey {
+    at: usize,
+    adoption: u64,
+}
+
+struct HostedTurns {
+    /// The woken subscribers in the order they are polled, each once
+    /// ([`Seat::queued`]).
+    line: VecDeque<SeatKey>,
+    /// Subscribers whose op has ended and that may still send; polled ahead
+    /// of `line`.
+    ended: VecDeque<SeatKey>,
+    /// The frames queued since the writer last took them.
+    frames: VecDeque<Queued>,
+    /// Frames queued and not written yet, and their bytes.
+    unwritten: (usize, usize),
+    /// The bytes of `unwritten` that leave no room for another frame.
+    share: usize,
+    /// The writer's, while it waits with nobody in either line.
+    writer: Option<std::task::Waker>,
+}
+
+impl HostedTurns {
+    /// Room for one more frame, however large. A subscriber is polled, and
+    /// goes on to another update, only with room: what waits for the writer
+    /// is in its monitor's queue, unencoded, and squashes there.
+    fn has_room(&self) -> bool {
+        self.unwritten.0 < WRITER_PASS_FRAMES && self.unwritten.1 < self.share
+    }
+
+    /// Whom to poll next, and whether its op has ended; `None` with no room
+    /// or once `left` of the line have had their turn.
+    fn next(&mut self, left: &mut usize) -> Option<(SeatKey, bool)> {
+        if !self.has_room() {
+            return None;
+        }
+        if let Some(key) = self.ended.pop_front() {
+            return Some((key, true));
+        }
+        *left = left.checked_sub(1)?;
+        self.line.pop_front().map(|key| (key, false))
+    }
+
+    /// Whether `key`, being polled, has the next turn as well.
+    fn goes_on(&self, key: Option<&SeatKey>) -> bool {
+        let alone = match self.line.len() {
+            0 => true,
+            1 => self.line.front() == key,
+            _ => false,
+        };
+        alone && self.ended.is_empty() && self.has_room()
+    }
 }
 
 impl HostQueue {
-    fn frames(&self) -> std::sync::MutexGuard<'_, VecDeque<Queued>> {
-        self.frames.lock().unwrap_or_else(|e| e.into_inner())
+    fn new(share: usize) -> Self {
+        Self(std::sync::Mutex::new(HostedTurns {
+            line: VecDeque::new(),
+            ended: VecDeque::new(),
+            frames: VecDeque::new(),
+            unwritten: (0, 0),
+            share,
+            writer: None,
+        }))
     }
 
-    fn push(&self, frame: Queued) {
-        self.frames().push_back(frame);
+    fn lock(&self) -> std::sync::MutexGuard<'_, HostedTurns> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Ready while this writer pass's frames fit one write, by the bounds the
-    /// writer takes `rx` entries with; otherwise yields, and the writer takes
-    /// and writes them before it polls the subscriber again. A subscriber is
-    /// polled outside the coop budget ([`poll_unbudgeted`]), so without this a
-    /// source that refills faster than the subscriber encodes ran one poll to
-    /// the whole [`TxBudget`], seconds of frames held off the wire while every
-    /// other task on the worker waited.
-    async fn room(&self) {
-        std::future::poll_fn(|cx| {
-            let frames = self.frames();
-            let bytes: usize = frames.iter().map(|Queued(frame, _)| frame.len()).sum();
-            if frames.len() < WRITER_PASS_FRAMES && bytes < WRITER_COALESCE_BYTES {
-                std::task::Poll::Ready(())
-            } else {
-                cx.waker().wake_by_ref();
-                std::task::Poll::Pending
-            }
-        })
-        .await
+    fn push(&self, frame: TxFrame) {
+        let mut turns = self.lock();
+        turns.unwritten.0 += 1;
+        turns.unwritten.1 += frame.len();
+        turns.frames.push_back(Queued(frame, None));
+    }
+
+    /// `frames` frames of `bytes` in all have left for the socket.
+    fn written(&self, (frames, bytes): (usize, usize)) {
+        if frames > 0 {
+            let mut turns = self.lock();
+            turns.unwritten.0 -= frames;
+            turns.unwritten.1 -= bytes;
+        }
+    }
+}
+
+impl std::fmt::Debug for HostQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostQueue").finish_non_exhaustive()
+    }
+}
+
+/// A hosted subscriber's waker: puts it in [`HostedTurns::line`].
+struct Seat {
+    host: std::sync::Weak<HostQueue>,
+    key: SeatKey,
+    /// Whether `key` is in the line.
+    queued: std::sync::atomic::AtomicBool,
+}
+
+impl std::task::Wake for Seat {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if self.queued.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Some(host) = self.host.upgrade() else {
+            return;
+        };
+        let writer = {
+            let mut turns = host.lock();
+            turns.line.push_back(self.key);
+            turns.writer.take()
+        };
+        if let Some(writer) = writer {
+            writer.wake();
+        }
+    }
+}
+
+struct Seated {
+    task: HostedTask,
+    end: Arc<OpEndState>,
+    seat: Arc<Seat>,
+    waker: std::task::Waker,
+}
+
+/// The hosted subscribers, each at its [`SeatKey::at`].
+#[derive(Default)]
+struct Seats {
+    seated: Vec<Option<Seated>>,
+    free: Vec<usize>,
+    adoptions: u64,
+}
+
+impl Seats {
+    /// Poll the subscriber `key` names, if it is still here; whether that
+    /// ended it.
+    fn poll(&mut self, key: SeatKey, ended: bool) -> Option<std::task::Poll<()>> {
+        let place = &mut self.seated[key.at];
+        let seated = place.as_mut().filter(|seated| seated.seat.key == key)?;
+        if !ended {
+            // Ahead of the poll: a wake during it is for the next one.
+            seated.seat.queued.swap(false, Ordering::AcqRel);
+        }
+        seated.end.sent.store(false, Ordering::Relaxed);
+        let mut cx = std::task::Context::from_waker(&seated.waker);
+        let polled = seated.task.as_mut().poll(&mut cx);
+        if polled.is_ready() {
+            *place = None;
+            self.free.push(key.at);
+        }
+        Some(polled)
     }
 }
 
@@ -5039,46 +5612,136 @@ impl HostQueue {
 /// they produced that the writer has not taken yet.
 struct SubscriberSet {
     host: Arc<HostQueue>,
-    live: futures_util::stream::FuturesUnordered<HostedSubscriber>,
+    seats: Seats,
     ready: VecDeque<Queued>,
 }
 
 impl SubscriberSet {
-    /// The next frame a subscriber queued, if any.
+    fn new(host: Arc<HostQueue>) -> Self {
+        Self {
+            host,
+            seats: Seats::default(),
+            ready: VecDeque::new(),
+        }
+    }
+
+    /// The next frame a subscriber queued, if any. The writer owes a
+    /// [`HostQueue::written`] for it.
+    #[cfg(test)]
     fn take_frame(&mut self) -> Option<Queued> {
         self.ready.pop_front()
     }
 
-    /// Run `task` from the next poll on.
-    fn adopt(&mut self, task: HostedSubscriber) {
-        self.live.push(task);
+    /// Run `subscriber` from the next poll on.
+    fn adopt(&mut self, subscriber: HostedSubscriber) {
+        let Seats {
+            seated,
+            free,
+            adoptions,
+        } = &mut self.seats;
+        let at = free.pop().unwrap_or_else(|| {
+            seated.push(None);
+            seated.len() - 1
+        });
+        let key = SeatKey {
+            at,
+            adoption: *adoptions,
+        };
+        *adoptions += 1;
+        let seat = Arc::new(Seat {
+            host: Arc::downgrade(&self.host),
+            key,
+            queued: std::sync::atomic::AtomicBool::new(true),
+        });
+        let HostedSubscriber { task, end } = subscriber;
+        let _ = end.seat.set(key);
+        end.set(OpEndState::ADOPTED);
+        seated[at] = Some(Seated {
+            task,
+            end,
+            waker: seat.clone().into(),
+            seat,
+        });
+        self.host.lock().line.push_back(key);
     }
 
-    /// Poll every woken subscriber until none is ready and take the frames
-    /// they queued. Ready when one ended or a frame is queued, so the writer
-    /// then sends the frames ([`Self::take_frame`]) in one write.
-    fn poll_drive(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-        use futures_util::StreamExt;
-        let progressed = poll_unbudgeted(cx, |cx| {
-            let mut progressed = false;
-            while let std::task::Poll::Ready(Some(())) = self.live.poll_next_unpin(cx) {
-                progressed = true;
+    /// Whether the writer runs any subscriber. With none, a key in either line
+    /// names nobody and the next frame comes with an adoption, through `rx`, so
+    /// a connection without a monitor pays for no lock and no poll.
+    fn hosts_any(&self) -> bool {
+        self.seats.seated.len() > self.seats.free.len()
+    }
+
+    /// Whether a subscriber whose op has ended may still send.
+    fn ending(&self) -> bool {
+        self.hosts_any() && !self.host.lock().ended.is_empty()
+    }
+
+    /// Whether every subscriber that is due can have its turn.
+    fn has_room(&self) -> bool {
+        !self.hosts_any() || self.host.lock().has_room()
+    }
+
+    #[cfg(test)]
+    fn live(&self) -> usize {
+        self.seats.seated.iter().flatten().count()
+    }
+
+    /// Give the woken subscribers their turns for as long as there is room,
+    /// and take the frames they queued; whether one of them ended.
+    fn poll_woken(&mut self, cx: &mut std::task::Context<'_>) -> bool {
+        if !self.hosts_any() {
+            return false;
+        }
+        let Self { host, seats, ready } = self;
+        let ended = poll_unbudgeted(cx, |_| {
+            let mut one_ended = false;
+            let mut turns = host.lock();
+            turns.writer = None;
+            loop {
+                let (mut left, before) = (turns.line.len(), turns.frames.len());
+                while let Some((key, ended)) = turns.next(&mut left) {
+                    drop(turns);
+                    let polled = seats.poll(key, ended);
+                    one_ended |= polled.is_some_and(|polled| polled.is_ready());
+                    turns = host.lock();
+                    if ended && polled.is_some_and(|polled| polled.is_pending()) {
+                        turns.ended.push_back(key);
+                    }
+                }
+                // Subscribers that only woke themselves get their next turn
+                // in the writer's next poll.
+                if turns.line.is_empty() || turns.frames.len() == before || !turns.has_room() {
+                    break;
+                }
             }
-            std::task::Poll::Ready(progressed)
-        }) == std::task::Poll::Ready(true);
-        {
-            let mut frames = self.host.frames();
-            if self.ready.is_empty() {
-                std::mem::swap(&mut self.ready, &mut frames);
+            if ready.is_empty() {
+                std::mem::swap(ready, &mut turns.frames);
             } else {
-                self.ready.append(&mut frames);
+                ready.append(&mut turns.frames);
             }
+            std::task::Poll::Ready(one_ended)
+        });
+        ended == std::task::Poll::Ready(true)
+    }
+
+    /// Ready when a subscriber ended or a frame is queued, so the writer
+    /// then sends the frames in [`Self::ready`] in one write.
+    fn poll_drive(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        if self.poll_woken(cx) || !self.ready.is_empty() {
+            return std::task::Poll::Ready(());
         }
-        if progressed || !self.ready.is_empty() {
-            std::task::Poll::Ready(())
+        if !self.hosts_any() {
+            return std::task::Poll::Pending;
+        }
+        let mut turns = self.host.lock();
+        if turns.line.is_empty() && turns.ended.is_empty() {
+            turns.writer = Some(cx.waker().clone());
         } else {
-            std::task::Poll::Pending
+            drop(turns);
+            cx.waker().wake_by_ref();
         }
+        std::task::Poll::Pending
     }
 
     /// [`Self::poll_drive`] as a cancel-safe future.
@@ -5097,7 +5760,7 @@ impl SubscriberSet {
         mut adopt: tokio::sync::mpsc::UnboundedReceiver<HostedSubscriber>,
         out: tokio::sync::mpsc::WeakSender<Outbound>,
     ) {
-        while Arc::strong_count(&self.host) > 1 || !self.live.is_empty() {
+        while Arc::strong_count(&self.host) > 1 || self.live() > 0 {
             tokio::select! {
                 Some(task) = adopt.recv() => self.adopt(task),
                 _ = self.drive() => {}
@@ -5105,6 +5768,7 @@ impl SubscriberSet {
                 _ = epics_base_rs::runtime::task::sleep(Duration::from_millis(20)) => {}
             }
             while let Some(frame) = self.take_frame() {
+                self.host.written((1, frame.0.len()));
                 let Some(out) = out.upgrade() else { return };
                 if out.send(Outbound::Frame(frame)).await.is_err() {
                     return;
@@ -5144,6 +5808,10 @@ struct WriterQueues {
     held: VecDeque<Outbound>,
     /// Subscriber frames that go on the wire ahead of `held`.
     ahead: VecDeque<Queued>,
+    /// The subscribers had no turn since the last entry of `held` was taken.
+    unpolled: bool,
+    /// The subscriber frames of the batch filled last, and their bytes.
+    batched: (usize, usize),
 }
 
 impl WriterQueues {
@@ -5153,10 +5821,12 @@ impl WriterQueues {
             subscribers,
             held: VecDeque::new(),
             ahead: VecDeque::new(),
+            unpolled: false,
+            batched: (0, 0),
         }
     }
 
-    /// Fill `batch` for one write: `first` and at most
+    /// Fill `batch`, whose last content has been written, for one write: `first` and at most
     /// [`WRITER_PASS_FRAMES`] entries from `rx` in all, then — the
     /// subscribers polled once those are taken — the frames the subscribers
     /// queued. Each half stops at [`WRITER_COALESCE_BYTES`] of its own, so a
@@ -5167,12 +5837,18 @@ impl WriterQueues {
     /// update and an op's reply onto one loop in the order they happen
     /// (`servermon.cpp:84`, `serverget.cpp:290`), so a PUT whose source
     /// posted to a subscription (`sharedpv.cpp:127-129`) replies behind that
-    /// update; taking the reply first wrote it ahead.
+    /// update; taking the reply first wrote it ahead. It also waits for all
+    /// that a subscriber whose op has ended still sends, over as many writes
+    /// as that takes: the entry can be the DESTROY_CHANNEL of the close that
+    /// ended the op.
     ///
     /// A subscriber is adopted as its INIT reply is written and polled after
     /// it, so its first frames follow that reply in the same write and never
     /// precede it.
     async fn fill(&mut self, first: Option<Outbound>, batch: &mut WriteBatch) {
+        self.subscribers
+            .host
+            .written(std::mem::take(&mut self.batched));
         let held = self.held.len();
         self.held.extend(first);
         let mut held_bytes: usize = self.held.iter().map(Outbound::len).sum();
@@ -5183,47 +5859,62 @@ impl WriterQueues {
             held_bytes += next.len();
             self.held.push_back(next);
         }
-        if self.held.len() > held {
-            self.poll_subscribers().await;
-            self.ahead
-                .extend(std::iter::from_fn(|| self.subscribers.take_frame()));
+        self.unpolled |= self.held.len() > held;
+        if !self.held.is_empty() {
+            if (self.unpolled || self.subscribers.ending()) && self.subscribers.has_room() {
+                self.poll_subscribers().await;
+                self.unpolled = false;
+            }
+            self.ahead.append(&mut self.subscribers.ready);
         }
-        while batch.len() < WRITER_COALESCE_BYTES {
-            let Some(frame) = self.ahead.pop_front() else {
-                break;
-            };
-            batch.push(frame);
-        }
-        if !self.ahead.is_empty() {
+        Self::batch_frames(&mut self.ahead, batch, &mut self.batched);
+        // Without a turn yet for want of room, there is a frame in `batch`.
+        if !self.ahead.is_empty() || self.unpolled {
             return;
         }
         // With nothing held there is nothing new to adopt, and the
         // `select!` polls before the writer waits.
-        if !self.held.is_empty() {
-            for next in self.held.drain(..) {
+        while !self.held.is_empty() {
+            let mut ending = self.subscribers.ending();
+            while !ending && let Some(next) = self.held.pop_front() {
                 match next {
                     Outbound::Frame(frame) => batch.push(frame),
-                    Outbound::Hosting(frame, task) => {
+                    Outbound::Hosting(frame, subscriber) => {
                         batch.push(frame);
-                        self.subscribers.adopt(task);
+                        self.subscribers.adopt(subscriber);
+                        ending = self.subscribers.ending();
                     }
                 }
             }
             self.poll_subscribers().await;
+            if self.subscribers.ending() || !self.subscribers.ready.is_empty() {
+                break;
+            }
         }
-        let rx_bytes = batch.len();
-        while batch.len() - rx_bytes < WRITER_COALESCE_BYTES {
-            let Some(frame) = self.subscribers.take_frame() else {
+        Self::batch_frames(&mut self.subscribers.ready, batch, &mut self.batched);
+    }
+
+    /// Move `frames` into `batch` until they are [`WRITER_COALESCE_BYTES`].
+    fn batch_frames(
+        frames: &mut VecDeque<Queued>,
+        batch: &mut WriteBatch,
+        batched: &mut (usize, usize),
+    ) {
+        let before = batch.len();
+        while batch.len() - before < WRITER_COALESCE_BYTES {
+            let Some(frame) = frames.pop_front() else {
                 break;
             };
+            batched.0 += 1;
+            batched.1 += frame.0.len();
             batch.push(frame);
         }
     }
 
-    /// Poll every woken subscriber once, without waiting for one.
+    /// Give the woken subscribers their turns, without waiting for one.
     async fn poll_subscribers(&mut self) {
         std::future::poll_fn(|cx| {
-            let _ = self.subscribers.poll_drive(cx);
+            self.subscribers.poll_woken(cx);
             std::task::Poll::Ready(())
         })
         .await;
@@ -5271,8 +5962,9 @@ impl WriteBatch {
     }
 
     /// Write the frames to `w`, giving up once `stall_after`, when given,
-    /// passes with no byte taken; once they have left for the socket
-    /// buffer, and not before, return their bytes.
+    /// passes with no byte taken, or once a [`SinceProgress`] beneath `w`
+    /// does; once they have left for the socket buffer, and not before,
+    /// return their bytes.
     async fn write_to(
         &mut self,
         w: &mut (impl tokio::io::AsyncWrite + Unpin),
@@ -5280,31 +5972,23 @@ impl WriteBatch {
     ) -> Result<std::io::Result<()>, Stalled> {
         let res = match stall_after {
             None => self.wire.write_to(w).await,
-            Some(after) => {
-                let mut w = SinceProgress {
-                    w,
-                    after,
-                    stall: None,
-                    armed: false,
-                    stalled: false,
-                };
-                let res = self.wire.write_to(&mut w).await;
-                if w.stalled {
-                    return Err(Stalled);
-                }
-                res
-            }
+            Some(after) => self.wire.write_to(&mut SinceProgress::new(w, after)).await,
         };
-        if res.is_ok() {
-            self.held = None;
+        match res {
+            Ok(()) => {
+                self.held = None;
+                Ok(Ok(()))
+            }
+            Err(e) if e.get_ref().is_some_and(|e| e.is::<Stalled>()) => Err(Stalled),
+            Err(e) => Ok(Err(e)),
         }
-        Ok(res)
     }
 
     fn push(&mut self, Queued(frame, bytes): Queued) {
-        match &mut self.held {
-            Some(held) => held.0.merge(bytes.0),
-            None => self.held = Some(bytes),
+        match (&mut self.held, bytes) {
+            (Some(held), Some(bytes)) => held.0.merge(bytes.0),
+            (held @ None, bytes) => *held = bytes,
+            (Some(_), None) => {}
         }
         self.lens.push(frame.len());
         self.spent.extend(self.wire.push(frame.head, frame.body));
@@ -5328,28 +6012,48 @@ impl WriteBatch {
 #[derive(Debug)]
 struct Stalled;
 
-/// `w`, whose writes fail once `after` passes with none of them taking a
-/// byte: pvxs's bufferevent write timeout (`serverconn.cpp:85`) runs only
-/// while nothing leaves.
-struct SinceProgress<'a, W> {
-    w: &'a mut W,
+impl std::fmt::Display for Stalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the peer took nothing for the whole send timeout")
+    }
+}
+
+impl std::error::Error for Stalled {}
+
+/// `w`, whose writes and flush fail with [`Stalled`] once `after` passes with
+/// none of them getting on: pvxs's bufferevent write timeout
+/// (`serverconn.cpp:85`) runs only while nothing leaves.
+///
+/// It belongs where the bytes leave, so beneath TLS: a flush there moves
+/// ciphertext and still reports only that it is not done.
+pub(super) struct SinceProgress<W> {
+    w: W,
     after: Duration,
     stall: Option<epics_base_rs::runtime::task::Sleep>,
     /// Whether `stall` runs from the write that last found no room; a write
     /// that takes bytes stops it.
     armed: bool,
-    stalled: bool,
 }
 
-impl<W: tokio::io::AsyncWrite + Unpin> SinceProgress<'_, W> {
-    fn judge(
+impl<W> SinceProgress<W> {
+    pub(super) fn new(w: W, after: Duration) -> Self {
+        Self {
+            w,
+            after,
+            stall: None,
+            armed: false,
+        }
+    }
+
+    fn judge<T>(
         &mut self,
         cx: &mut std::task::Context<'_>,
-        polled: std::task::Poll<std::io::Result<usize>>,
-    ) -> std::task::Poll<std::io::Result<usize>> {
+        polled: std::task::Poll<std::io::Result<T>>,
+        progress: impl FnOnce(&T) -> bool,
+    ) -> std::task::Poll<std::io::Result<T>> {
         use std::task::Poll;
-        match polled {
-            Poll::Ready(Ok(n)) if n > 0 => self.armed = false,
+        match &polled {
+            Poll::Ready(Ok(done)) if progress(done) => self.armed = false,
             Poll::Pending => {
                 if !self.armed {
                     let at = epics_base_rs::runtime::task::deadline_from_now(self.after);
@@ -5361,8 +6065,11 @@ impl<W: tokio::io::AsyncWrite + Unpin> SinceProgress<'_, W> {
                 }
                 let stall = self.stall.as_mut().expect("armed above");
                 if std::pin::Pin::new(stall).poll(cx).is_ready() {
-                    self.stalled = true;
-                    return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
+                    self.armed = false;
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        Stalled,
+                    )));
                 }
             }
             Poll::Ready(_) => {}
@@ -5371,15 +6078,25 @@ impl<W: tokio::io::AsyncWrite + Unpin> SinceProgress<'_, W> {
     }
 }
 
-impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for SinceProgress<'_, W> {
+impl<W: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for SinceProgress<W> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().w).poll_read(cx, buf)
+    }
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for SinceProgress<W> {
     fn poll_write(
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        let polled = std::pin::Pin::new(&mut *this.w).poll_write(cx, buf);
-        this.judge(cx, polled)
+        let polled = std::pin::Pin::new(&mut this.w).poll_write(cx, buf);
+        this.judge(cx, polled, |n| *n > 0)
     }
 
     fn poll_write_vectored(
@@ -5388,8 +6105,8 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for SinceProgress<'
         bufs: &[std::io::IoSlice<'_>],
     ) -> std::task::Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        let polled = std::pin::Pin::new(&mut *this.w).poll_write_vectored(cx, bufs);
-        this.judge(cx, polled)
+        let polled = std::pin::Pin::new(&mut this.w).poll_write_vectored(cx, bufs);
+        this.judge(cx, polled, |n| *n > 0)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -5400,14 +6117,16 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for SinceProgress<'
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut *self.get_mut().w).poll_flush(cx)
+        let this = self.get_mut();
+        let polled = std::pin::Pin::new(&mut this.w).poll_flush(cx);
+        this.judge(cx, polled, |()| true)
     }
 
     fn poll_shutdown(
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut *self.get_mut().w).poll_shutdown(cx)
+        std::pin::Pin::new(&mut self.get_mut().w).poll_shutdown(cx)
     }
 }
 
@@ -5420,7 +6139,7 @@ struct RxSlot<'a> {
 
 impl RxSlot<'_> {
     fn send(self, frame: TxFrame, entry: impl FnOnce(Queued) -> Outbound) {
-        self.permit.send(entry(Queued(frame, self.bytes)));
+        self.permit.send(entry(Queued(frame, Some(self.bytes))));
     }
 }
 
@@ -5434,14 +6153,17 @@ struct TxPermit<'a> {
 
 enum TxSlot<'a> {
     Writer(RxSlot<'a>),
-    Hosted(&'a HostQueue, TxBytes),
+    Hosted(&'a HostQueue, &'a OpEndState),
 }
 
 impl TxPermit<'_> {
     fn send(self) {
         match self.slot {
             TxSlot::Writer(slot) => slot.send(self.frame, Outbound::Frame),
-            TxSlot::Hosted(host, bytes) => host.push(Queued(self.frame, bytes)),
+            TxSlot::Hosted(host, end) => {
+                end.sent.store(true, Ordering::Relaxed);
+                host.push(self.frame);
+            }
         }
     }
 }
@@ -5465,11 +6187,25 @@ impl TxPermit<'_> {
 struct ChannelTx {
     tx: SrvTx,
     stat: Arc<crate::server_native::peers::ChannelStat>,
+    channel: ChannelControl,
 }
 
 impl ChannelTx {
+    fn of(tx: SrvTx, ch: &ChannelState) -> Self {
+        Self {
+            tx,
+            stat: ch.stat.clone(),
+            channel: ch.control.clone(),
+        }
+    }
+
+    #[cfg(test)]
     fn new(tx: SrvTx, stat: Arc<crate::server_native::peers::ChannelStat>) -> Self {
-        Self { tx, stat }
+        Self {
+            tx,
+            stat,
+            channel: ChannelControl::new(0, mpsc::unbounded_channel().0),
+        }
     }
 
     /// Emit a per-channel frame, charging its length to the channel's
@@ -5492,6 +6228,59 @@ impl ChannelTx {
         self.tx.reserve(buf).await
     }
 
+    /// `reply` encoded and its room, if neither has to be waited for.
+    fn reserve_reply_now<E>(
+        &self,
+        reply: UnsentReply<E>,
+    ) -> Result<(ExecReply, RxSlot<'_>), UnsentReply<E>>
+    where
+        E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
+    {
+        let UnsentReply::Waiting(encode) = reply else {
+            return Err(reply);
+        };
+        let Ok(turn) = self.tx.replies.clone().try_acquire_owned() else {
+            return Err(UnsentReply::Waiting(encode));
+        };
+        let reply = encode(&self.tx);
+        match self.tx.reserve_rx_now(reply.frame.len()) {
+            Some(slot) => Ok((reply, slot)),
+            None => Err(UnsentReply::Encoded(reply, ReplyTurn(turn))),
+        }
+    }
+
+    /// [`SrvTx::reserve`] for the reply of an EXEC, and whether it is a
+    /// success. It is encoded at its turn ([`SrvTx::reply_turn`]) and holds the
+    /// turn until the writer has room, so the EXECs a client pipelines without
+    /// reading hold one encoded reply between them beyond the writer's budget,
+    /// as a monitor's updates do ([`SrvTx::turn`]).
+    ///
+    /// There is no permit for an error on a channel its source has closed, as
+    /// in [`refuse_init`]. For a result there is: the client would run the PUT
+    /// or RPC again.
+    async fn reserve_reply<E>(&self, reply: UnsentReply<E>) -> (bool, Option<TxPermit<'_>>)
+    where
+        E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
+    {
+        let (ExecReply { frame, ok }, slot) = match self.reserve_reply_now(reply) {
+            Ok((reply, slot)) => (reply, Some(slot)),
+            Err(reply) => {
+                let mut owed = OwedReply { tx: self, reply };
+                let len = owed.encode().await;
+                let slot = self.tx.reserve_rx(len).await;
+                (owed.release(), slot.ok())
+            }
+        };
+        let permit = slot.filter(|_| ok || !self.channel.ends_ops()).map(|slot| {
+            self.stat.add_tx(frame.len());
+            TxPermit {
+                slot: TxSlot::Writer(slot),
+                frame: frame.into(),
+            }
+        });
+        (ok, permit)
+    }
+
     /// [`SrvTx::send_hosting`] for a subscriber emitting on this channel;
     /// `frame` counts against the channel as [`Self::send`]'s does.
     async fn send_hosting<F, R>(
@@ -5504,12 +6293,20 @@ impl ChannelTx {
     {
         self.stat.add_tx(frame.len());
         self.tx
-            .send_hosting(frame, |tx| make(ChannelTx::new(tx, self.stat.clone())))
+            .send_hosting(frame, |tx| make(ChannelTx { tx, ..self.clone() }))
             .await
     }
 
     fn frame(&self) -> FrameBuf {
         self.tx.frame()
+    }
+
+    fn has_turn(&self) -> bool {
+        self.tx.has_turn()
+    }
+
+    async fn turn(&self) {
+        self.tx.turn().await
     }
 
     /// Register MONITOR `ioid` in this channel's report.
@@ -5534,19 +6331,18 @@ struct CreateChannelCompletion {
     /// not whatever the connection re-authenticated to while the resolver
     /// was still running (pvxs `serverchan.cpp:62`).
     open_cred: Arc<ClientCredentials>,
-    /// `Some` → PV was found; carries the negotiated descriptor and the
-    /// owner source bound into the channel. `None` → not found; emit an
-    /// error response and insert no channel. Folding "found" and "owner"
-    /// into one optional makes the invariant "a found channel always has
-    /// a bound owner" hold by construction — there is no `found == true`
-    /// state without an owner to bind.
+    /// `Some` → PV was found; carries the owner source bound into the
+    /// channel. `None` → not found; emit an error response and insert no
+    /// channel. Folding "found" and "owner" into one optional makes the
+    /// invariant "a found channel always has a bound owner" hold by
+    /// construction — there is no `found == true` state without an owner to
+    /// bind.
     resolved: Option<ResolvedChannel>,
 }
 
-/// Successful CREATE_CHANNEL resolution: the descriptor negotiated for
-/// the channel plus the owner source that accepted it.
+/// Successful CREATE_CHANNEL resolution. It names no type: the first request
+/// that needs one reads it ([`channel_intro`]).
 struct ResolvedChannel {
-    intro: Option<Arc<FieldDesc>>,
     owner: DynSource,
     /// Source-supplied contextual info for the report's per-channel
     /// `info` field, queried from the bound owner at resolution time —
@@ -5559,7 +6355,7 @@ type CcTx = mpsc::Sender<CreateChannelCompletion>;
 
 /// One `(cid, name)` pair from a CREATE_CHANNEL frame, waiting for one of
 /// the connection's resolver workers. It carries no SID: the read loop
-/// allocates one at insert time ([`alloc_sid`]), against the channels it
+/// allocates one at insert time ([`ChannelTable::alloc_sid`]), against the channels it
 /// will join. `open_cred` is the credential in force when the frame was
 /// dispatched (see [`CreateChannelCompletion::open_cred`]).
 struct CreateChannelRequest {
@@ -5578,14 +6374,11 @@ struct CreateChannelRequest {
 pub(super) const CREATE_CHANNEL_QUEUE_DEPTH: usize = 64;
 
 /// Resolver workers per connection: the most CREATE_CHANNEL names one
-/// connection can have inside the source (`has_pv` … `get_introspection`)
-/// at once. More than one because this server negotiates the channel's
-/// descriptor at CREATE_CHANNEL, where pvxs negotiates it per op
-/// (`serverget.cpp` / `servermon.cpp` INIT): a single worker would let one
-/// slow describe head-of-line block every sibling channel on the
-/// connection, which pvxs never does. Finite so that the in-flight work a
-/// peer can hold open is `CREATE_CHANNEL_RESOLVE_CONCURRENCY +
-/// CREATE_CHANNEL_QUEUE_DEPTH` names, not one per frame it manages to send.
+/// connection can have inside the source (`has_pv` … `channel_report_info`)
+/// at once. More than one so that a name slow to resolve, as a gateway's
+/// upstream search is, holds up no sibling channel. Finite so that the
+/// in-flight work a peer can hold open is bounded by this plus
+/// `CREATE_CHANNEL_QUEUE_DEPTH` names, not one per frame it manages to send.
 pub(super) const CREATE_CHANNEL_RESOLVE_CONCURRENCY: usize = 16;
 
 /// Per-connection context the accept loop establishes before handing the
@@ -5606,11 +6399,7 @@ pub(super) struct ConnInit {
     /// currently serves under that name with a server-initiated
     /// DESTROY_CHANNEL.
     pub(super) channel_invalidator: ChannelInvalidator,
-    /// Byte cap on this connection's queued-but-unwritten TX — pvxs
-    /// `tcp_tx_limit` (`serverconn.cpp:20,61`: `SO_SNDBUF ×`
-    /// [`TCP_TX_LIMIT_MULT`]). The driver reads the accepted socket's
-    /// `SO_SNDBUF` and multiplies; [`TX_LIMIT_FALLBACK`] when it cannot.
-    pub(super) tx_limit_bytes: usize,
+    pub(super) tx_limit: TxLimit,
     /// Where the connection's writer task runs: an executor of its own, so
     /// a queued frame reaches the socket without waiting for every monitor
     /// task queued ahead of it — pvxs writes on `PVXTCP` while `qsrvSingle`
@@ -5737,25 +6526,76 @@ impl ArmWakers {
     }
 }
 
+/// The end of an operation, queued by the task that sent its last reply.
+enum OpFinished {
+    Monitor(MonitorFinished),
+    Exec(ExecFinished),
+}
+
+impl OpFinished {
+    async fn apply(self, channels: &mut ChannelTable) {
+        match self {
+            Self::Monitor(fin) => apply_monitor_finish(channels, fin),
+            Self::Exec(fin) => apply_exec_finish(channels, fin).await,
+        }
+    }
+}
+
+/// The ends queued for the read loop, their only consumer.
+///
+/// Every end queued before a frame was read is applied before that frame is
+/// dispatched. A task's guard queues its op's end ahead of the reply
+/// ([`ExecFinishGuard::reply`]), so what a client sends on that reply finds
+/// the op idle, or its IOID free. Polling these queues ahead of the socket
+/// does not give that: a task on another thread can queue the end, and the
+/// client answer its reply, between the two polls of one pass.
+struct FinishedOps {
+    monitor: mpsc::UnboundedReceiver<MonitorFinished>,
+    exec: mpsc::UnboundedReceiver<ExecFinished>,
+}
+
+impl FinishedOps {
+    fn poll(&mut self, arms: &ArmWakers) -> std::task::Poll<OpFinished> {
+        use std::task::Poll::{Pending, Ready};
+        if let Ready(Some(fin)) = arms.poll(Arm::MonitorFinished, |cx| self.monitor.poll_recv(cx)) {
+            return Ready(OpFinished::Monitor(fin));
+        }
+        if let Ready(Some(fin)) = arms.poll(Arm::ExecFinished, |cx| self.exec.poll_recv(cx)) {
+            return Ready(OpFinished::Exec(fin));
+        }
+        Pending
+    }
+
+    /// Call between reading a frame and dispatching it.
+    async fn apply_queued(&mut self, channels: &mut ChannelTable) {
+        while let Ok(fin) = self.monitor.try_recv() {
+            OpFinished::Monitor(fin).apply(channels).await;
+        }
+        while let Ok(fin) = self.exec.try_recv() {
+            OpFinished::Exec(fin).apply(channels).await;
+        }
+    }
+}
+
 /// What ended one pass of the connection loop.
 enum LoopWake<'a> {
     WriterClosed,
     Created(Option<CreateChannelCompletion>),
-    MonitorFinished(Option<MonitorFinished>),
-    ExecFinished(Option<ExecFinished>),
+    Finished(OpFinished),
     ParkReady(Option<ParkReady>),
     Permit(Result<mpsc::Permit<'a, CreateChannelRequest>, mpsc::error::SendError<()>>),
     Invalidated(Option<Arc<[RecordName]>>),
     Closed(Option<ChannelControl>),
     Heartbeat,
     Deadline,
-    Frame(PvaResult<Frame>),
+    /// And when it was complete.
+    Frame(PvaResult<(Frame, u64)>),
 }
 
 pub(super) async fn handle_connection_io(
     reactor: epics_base_rs::runtime::task::Reactor,
     source: DynSource,
-    mut reader: SrvRead,
+    reader: SrvRead,
     mut writer_raw: SrvWrite,
     peer: SocketAddr,
     config: PvaServerConfig,
@@ -5765,17 +6605,22 @@ pub(super) async fn handle_connection_io(
         peer_entry,
         x509_identity,
         channel_invalidator,
-        tx_limit_bytes,
+        tx_limit,
         writer_reactor,
         liveness_clock,
         local_port,
         claims,
     } = init;
+    #[cfg(test)]
+    let reader: SrvRead = Box::new(super::read_race::RacedRead::new(peer, reader));
+    let mut reader = reader;
     let op_timeout = config.op_timeout;
     let idle_timeout = config.idle_timeout;
     // Peer liveness, shared because the deadline and the stamp have
-    // different owners: the read loop stamps it on every completed frame,
-    // the writer task enforces the inactivity deadline against it.
+    // different owners: the read loop stamps it on every read that brings
+    // bytes, as pvxs's bufferevent restarts its read timeout
+    // (`conn.cpp:137-139`), and the writer task enforces the inactivity
+    // deadline against it.
     //
     // It cannot be a local of the read loop. That loop parks on `tx`
     // whenever the peer stops draining, so a deadline evaluated there is
@@ -5785,9 +6630,10 @@ pub(super) async fn handle_connection_io(
     // that would have noticed. The client side never had this defect; its
     // heartbeat is a separate task reading a shared `last_rx`
     // (`client_native::server_conn`), which is the split restored here.
-    let last_rx = Arc::new(std::sync::atomic::AtomicU64::new(
-        liveness_clock.now_nanos(),
-    ));
+    let last_rx = LastRx::new(liveness_clock.clone());
+    // When the peer last completed a frame, or reads last resumed: what
+    // `op_timeout` bounds, a peer that trickles one frame forever.
+    let mut last_frame = liveness_clock.now_nanos();
     // Set while the read loop is deliberately not reading (a CREATE_CHANNEL
     // resolver pause). Peer silence during such a pause is this loop's
     // doing, not the peer's, and neither watchdog has ever counted it.
@@ -5807,16 +6653,17 @@ pub(super) async fn handle_connection_io(
     //    Where this task writes the socket itself, a write that takes no
     //    byte for `send_timeout` breaks the task, closes the mpsc, and
     //    fails fast; a reply that keeps moving is never cut off. Where a
-    //    driver's pump writes the socket, the pump judges the stall.
+    //    driver's pump writes the socket, the pump judges the stall, and
+    //    beneath TLS a `SinceProgress` does.
     let send_tmo = config.send_timeout;
     let stall_after = writer_raw.writer_owns_stall().then_some(send_tmo);
     let (tx, rx, writer_budget, subscribers) =
-        SrvTx::channel(config.write_queue_depth, tx_limit_bytes);
+        SrvTx::channel(config.write_queue_depth, tx_limit.bytes());
     let frame_bufs = tx.bufs.clone();
     let mut queues = WriterQueues::new(rx, subscribers);
     let writer_peer = peer;
     let peer_entry_writer = peer_entry.clone();
-    let last_rx_writer = last_rx.clone();
+    let last_rx_writer = last_rx.at.clone();
     let reads_paused_writer = reads_paused.clone();
     let writer_clock = liveness_clock.clone();
     let writer_task = writer_reactor.spawn(async move {
@@ -5921,19 +6768,17 @@ pub(super) async fn handle_connection_io(
     // loop (see `hb_tick` below), so it ends with the loop.
     let _writer_guard = AbortOnDrop(writer_task.abort_handle());
 
-    // `last_rx` (declared above, before the writer task that shares it) is
-    // stamped here and read by two watchdogs: the writer's inactivity
-    // deadline, and the read-stall arm below.
+    // Two watchdogs: the writer's inactivity deadline, on `last_rx`, and the
+    // read-stall arm below, on `last_frame`.
     //
-    // Both watchdogs measure peer silence *while this loop is reading*. A
+    // Both measure the peer *while this loop is reading*. A
     // CREATE_CHANNEL resolver pause (`!pending_creates.is_empty()`, the
     // gate on the socket arm) is the loop's own choice — the peer's frames
-    // sit unread in the socket — so neither counts it, and the stamp
-    // restarts when reads resume. One of the two now lives in the writer
-    // task and reads the gate from `reads_paused` instead of from
-    // `pending_creates` directly. libevent runs a bufferevent's read
-    // timeout only while `EV_READ` is enabled, which is the bound pvxs's
-    // connection timeout rides on.
+    // sit unread in the socket — so neither counts it, and both stamps
+    // restart when reads resume. The writer task reads the gate from
+    // `reads_paused`. libevent runs a bufferevent's read timeout only while
+    // `EV_READ` is enabled, which is the bound pvxs's connection timeout
+    // rides on.
 
     // Server-side echo heartbeat as a deadline arm of the read loop rather
     // than a per-connection task: send ECHO_REQUEST every 15 s, and stop
@@ -5960,7 +6805,7 @@ pub(super) async fn handle_connection_io(
     // it must keep watching after `hb_stopped`, or a connection whose
     // writer has gone and whose peer then wedges mid-frame would never be
     // reclaimed.
-    // On `liveness_clock`, as the `last_rx` stamps it compares are.
+    // On `liveness_clock`, as the `last_frame` stamps it compares are.
     let mut op_deadline_tick = liveness_clock.interval(Period::at_least(
         (op_timeout / 2).min(Duration::from_secs(15)),
         OP_DEADLINE_TICK_FLOOR,
@@ -6022,9 +6867,6 @@ pub(super) async fn handle_connection_io(
         table: ChannelTable::new(),
         peer,
     };
-    // pvxs `ServerConn::nextSID` (`serverconn.h:141`): SIDs are scoped to
-    // the connection, like the table they index.
-    let mut next_sid = FIRST_SID;
     // Receiver on the server-wide channel invalidator. A source publishes a
     // batch of PV names that must be force-disconnected out of band (PVA
     // gateway operator `:drop`/`:flush`); the read-loop arm below
@@ -6105,12 +6947,16 @@ pub(super) async fn handle_connection_io(
     // start-control / abort finalizers `DESTROY_REQUEST` runs. Unbounded
     // so the guard's sync `Drop` never loses a signal; the queue holds at
     // most one entry per live op.
-    let (mon_fin_tx, mut mon_fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
+    let (mon_fin_tx, mon_fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
     // a spawned GET/PUT/RPC data-phase task signals
     // here when its response is sent so the owner can return the op to `Idle`
     // (see [`ExecFinished`]/[`apply_exec_finish`]). Same unbounded-so-Drop-
     // never-loses rationale as `mon_fin_tx`.
-    let (exec_fin_tx, mut exec_fin_rx) = mpsc::unbounded_channel::<ExecFinished>();
+    let (exec_fin_tx, exec_fin_rx) = mpsc::unbounded_channel::<ExecFinished>();
+    let mut finished = FinishedOps {
+        monitor: mon_fin_rx,
+        exec: exec_fin_rx,
+    };
     // Descriptor answers for ops parked in `ChannelState::parked`, sent by
     // the waiting tasks back to this loop — the only owner of the channel
     // table, so the only place a parked INIT can be replayed or refused.
@@ -6165,18 +7011,10 @@ pub(super) async fn handle_connection_io(
             // for queue space, and new frames from the socket. Servicing
             // completions here rather than inline in the CREATE_CHANNEL
             // handler lets the read loop keep dispatching other frames while
-            // has_pv() / get_introspection() run in the background.
+            // has_pv() runs in the background.
             //
-            // Completions are polled ahead of the socket: a signal a task has
-            // already queued is APPLIED before the next frame is dispatched. It is
-            // the read-loop half of the ordering [`ExecFinishGuard::reply`] builds
-            // — the guard queues the transition before the reply that provokes the
-            // client's next frame, and this keeps a frame that is readable in the
-            // same poll from overtaking it. Without the pair, `begin_exec` sees an
-            // op still marked `Executing` and drops the frame with no reply at all
-            // (pvxs cannot: `doReply` transitions at `serverget.cpp:112-115` and
-            // enqueues at `:124`, on the loop that reads frames). Every completion
-            // source is finite per in-flight op, so the socket arm cannot starve.
+            // Completions are polled ahead of the socket. Each is finite per
+            // in-flight op, so the socket arm cannot starve.
             //
             // Publish whether the next park is this loop's own choice before
             // taking it: a CREATE_CHANNEL resolver pause leaves the peer's
@@ -6192,11 +7030,11 @@ pub(super) async fn handle_connection_io(
                 // does.
                 let mut reserve =
                     std::pin::pin!((!pending_creates.is_empty()).then(|| cc_req_tx.reserve()));
-                let mut read = std::pin::pin!(
-                    pending_creates
-                        .is_empty()
-                        .then(|| read_frame(&mut reader, &mut rx))
-                );
+                let mut read = std::pin::pin!(pending_creates.is_empty().then(|| read_frame(
+                    &mut reader,
+                    &mut rx,
+                    &last_rx
+                )));
                 let (inv_open, hb_live) = (!inv_closed, !hb_stopped);
                 std::future::poll_fn(|cx| {
                     use futures_util::Stream;
@@ -6211,14 +7049,8 @@ pub(super) async fn handle_connection_io(
                     if let Ready(cc) = arms.poll(Arm::Created, |cx| cc_rx.poll_recv(cx)) {
                         return Ready(LoopWake::Created(cc));
                     }
-                    if let Ready(fin) =
-                        arms.poll(Arm::MonitorFinished, |cx| mon_fin_rx.poll_recv(cx))
-                    {
-                        return Ready(LoopWake::MonitorFinished(fin));
-                    }
-                    if let Ready(fin) = arms.poll(Arm::ExecFinished, |cx| exec_fin_rx.poll_recv(cx))
-                    {
-                        return Ready(LoopWake::ExecFinished(fin));
+                    if let Ready(fin) = finished.poll(&arms) {
+                        return Ready(LoopWake::Finished(fin));
                     }
                     if let Ready(ready) =
                         arms.poll(Arm::ParkReady, |cx| park_ready_rx.poll_recv(cx))
@@ -6265,7 +7097,7 @@ pub(super) async fn handle_connection_io(
                 .await
             };
             arms.release();
-            let frame = match wake {
+            let (frame, frame_at) = match wake {
                 // The writer task is gone: it hit a write error, its
                 // `send_timeout`, or its inactivity deadline. Nothing produced
                 // after this point can reach the peer, so this outranks every
@@ -6288,7 +7120,7 @@ pub(super) async fn handle_connection_io(
                 LoopWake::Created(cc_opt) => {
                     // A worker finished one CREATE_CHANNEL entry. `None` means
                     // every resolver worker is gone (source panics inside
-                    // `has_pv` / `get_introspection`): every queued and future
+                    // `has_pv`): every queued and future
                     // CREATE_CHANNEL on this connection would go unanswered,
                     // and a closed receiver resolves `None` forever, so unwind
                     // the connection instead of spinning here.
@@ -6307,9 +7139,7 @@ pub(super) async fn handle_connection_io(
                         None;
                     // A resolved name still needs a SID, allocated here at the
                     // insert — the one place that hands them out.
-                    let admitted = cc
-                        .resolved
-                        .map(|resolved| (alloc_sid(&mut next_sid, &channels), resolved));
+                    let admitted = cc.resolved.map(|resolved| (channels.alloc_sid(), resolved));
                     match admitted {
                         Some((Some(sid), resolved)) => {
                             payload.put_u32(sid, order);
@@ -6334,7 +7164,7 @@ pub(super) async fn handle_connection_io(
                                         name: cc.name,
                                         cid: cc.cid,
                                         sid,
-                                        introspection: resolved.intro,
+                                        introspection: None,
                                         source: resolved.owner,
                                         stat: stat.clone(),
                                         open_cred: cc.open_cred,
@@ -6359,41 +7189,6 @@ pub(super) async fn handle_connection_io(
                                 // which identity the source sees the channel open under.
                                 let ctx = channel_lifecycle_ctx(peer, &ch.open_cred);
                                 ch.source.notify_channel_open(&ch.name, &ctx, &ch.control);
-                            }
-                            // The attach hook above can lazily open a SharedPV that
-                            // was still closed when the resolver snapshotted its
-                            // descriptor (`resolved.intro == None`), e.g.
-                            // `on_first_connect(|p| p.open(...))` (pvxs
-                            // `sharedpv.cpp:299-313` runs `onFirstConnect` on the
-                            // empty->non-empty channel edge). pvxs serves later
-                            // operations from the owner's post-open descriptor; bind
-                            // the owner, drive its open hook, THEN obtain and cache
-                            // the descriptor from that SAME owner — so a GET / PUT /
-                            // MONITOR INIT reads a real prototype straight away
-                            // instead of parking on a PV the hook just opened. This
-                            // is a cache warm, not a second gate: an INIT that still
-                            // finds no descriptor parks (`park_op_for_intro`) and is
-                            // replayed when one arrives, which is what covers an
-                            // ASYNCHRONOUS `open()` landing after CREATE_CHANNEL.
-                            // Only fires when the snapshot was absent; an
-                            // already-resolved descriptor (the common case) is left
-                            // untouched, so this adds no source round-trip for a PV
-                            // that was open at resolve time.
-                            let refresh = channels.get(&sid).and_then(|ch| {
-                                ch.introspection.is_none().then(|| {
-                                    (
-                                        ch.source.clone(),
-                                        ch.name.clone(),
-                                        channel_lifecycle_ctx(peer, &ch.open_cred),
-                                    )
-                                })
-                            });
-                            if let Some((owner, name, ctx)) = refresh
-                                && let Some(intro) =
-                                    owner.get_introspection_checked(&name, ctx).await
-                                && let Some(mut ch) = channels.get_mut(&sid)
-                            {
-                                ch.introspection = Some(Arc::new(intro));
                             }
                         }
                         Some((None, _)) => {
@@ -6445,33 +7240,8 @@ pub(super) async fn handle_connection_io(
                     let _ = tx.send(buf).await;
                     continue;
                 }
-                LoopWake::MonitorFinished(fin_opt) => {
-                    // a MONITOR subscriber task ended. Remove its op
-                    // through the owner — dropping the `OpState` fires
-                    // `monitor_start_ctl` (terminal `notify_monitor_start(false)`)
-                    // and `monitor_end` (already-ended task), identical to
-                    // DESTROY_REQUEST — gated on the op-instance id so a stale
-                    // signal cannot evict a re-INIT'd op that reused the ioid.
-                    //
-                    // Ordering: the guard enqueues this signal just before the
-                    // FINISH frame, so the op is already removed by the time any
-                    // legitimate re-INIT of the same ioid is read, and that
-                    // re-INIT is accepted as fresh rather than rejected on the
-                    // duplicate-INIT fatal path.
-                    if let Some(fin) = fin_opt {
-                        apply_monitor_finish(&mut channels, fin);
-                    }
-                    continue;
-                }
-                LoopWake::ExecFinished(exec_opt) => {
-                    // a GET/PUT/RPC data-phase task sent
-                    // its response and ended. Return the op to `Idle` through the
-                    // owner so a later explicit re-EXEC is accepted, gated on the
-                    // op-instance id so a stale signal cannot flip a re-INIT'd op
-                    // (a `lastRequest` op was already removed and is a no-op here).
-                    if let Some(fin) = exec_opt {
-                        apply_exec_finish(&mut channels, fin).await;
-                    }
+                LoopWake::Finished(fin) => {
+                    fin.apply(&mut channels).await;
                     continue;
                 }
                 LoopWake::ParkReady(None) => continue,
@@ -6485,7 +7255,7 @@ pub(super) async fn handle_connection_io(
                     else {
                         continue;
                     };
-                    let chan_tx = ChannelTx::new(tx.clone(), ch.stat.clone());
+                    let chan_tx = ChannelTx::of(tx.clone(), &ch);
                     answer_put_open(
                         &mut ch,
                         &chan_tx,
@@ -6514,7 +7284,7 @@ pub(super) async fn handle_connection_io(
                         continue;
                     };
                     let host = MonitorHost {
-                        chan_tx: ChannelTx::new(tx.clone(), ch.stat.clone()),
+                        chan_tx: ChannelTx::of(tx.clone(), &ch),
                         peer,
                         cred: &cred,
                         mon_fin_tx: &mon_fin_tx,
@@ -6537,67 +7307,18 @@ pub(super) async fn handle_connection_io(
                     continue;
                 }
                 LoopWake::ParkReady(Some(ParkReady::Intro(ready))) => {
-                    // A descriptor wait for a parked INIT finished. This loop
-                    // owns the channel table, so it is the only place the
-                    // parked frame can be replayed — and replaying the frame
-                    // through its own handler is what keeps the parked and
-                    // unparked paths one implementation.
-                    let Some(mut ch) = channels.get_mut(&ready.sid) else {
-                        continue;
-                    };
-                    if !matches!(
-                        ch.parked().get(&ready.ioid).map(|p| &p.parked_for),
-                        Some(ParkedFor::Intro(_))
-                    ) {
-                        continue;
-                    }
-                    let Some(parked) = ch.unpark(ready.ioid) else {
-                        continue;
-                    };
-                    let chan_tx = ChannelTx::new(tx.clone(), ch.stat.clone());
-                    let Some(desc) = ready.desc else {
-                        // The source has no descriptor for this channel and
-                        // never will — a park is not an indefinite hold. pvxs
-                        // answers an op its source never connected from the
-                        // setup op's destructor (servermon.cpp:394,
-                        // serverget.cpp:179).
-                        let text = match parked.kind {
-                            OpKind::Monitor => "Monitor Create implied error",
-                            _ => "Op Create implied error",
-                        };
-                        send_chan_op_error(
-                            &chan_tx,
-                            parked.kind,
-                            ready.ioid,
-                            parked.subcmd,
-                            Status::error(text),
-                            order,
-                        )
-                        .await?;
-                        continue;
-                    };
-                    // Cache it on the channel the way CREATE_CHANNEL would
-                    // have, so the replay — and every later op on this
-                    // channel — reads a real prototype.
-                    ch.introspection = Some(desc);
-                    let ParkedFor::Intro(frame) = parked.parked_for else {
-                        continue;
-                    };
-                    handle_op(
+                    answer_intro_waiters(
                         &reactor,
-                        &frame,
-                        &tx,
                         &mut channels,
-                        order,
+                        ready,
+                        &tx,
+                        ReplyEncoding {
+                            order,
+                            config: &config,
+                            types: &mut encode_type_cache,
+                        },
                         &out_order,
-                        parked.kind,
-                        &config,
-                        &mut encode_type_cache,
-                        &mut rx_type_cache,
-                        peer,
-                        &cred,
                         &mon_fin_tx,
-                        &exec_fin_tx,
                         &ParkCtx {
                             peer,
                             cred: &cred,
@@ -6625,7 +7346,7 @@ pub(super) async fn handle_connection_io(
                     if pending_creates.is_empty() {
                         // Reads resume. The pause was this loop's choice, not
                         // peer silence, so the watchdog clocks restart here.
-                        last_rx.store(liveness_clock.now_nanos(), Ordering::Relaxed);
+                        last_frame = last_rx.stamp();
                     }
                     continue;
                 }
@@ -6713,14 +7434,11 @@ pub(super) async fn handle_connection_io(
                 }
                 LoopWake::Deadline => {
                     // Read-stall bound, moved out of `read_frame` (see the
-                    // ticker's construction above). `last_rx` stamps every
-                    // completed frame, so this fires only when the peer has
-                    // sent no complete frame for `op_timeout` while the loop
-                    // was reading — a wedged or byte-trickling circuit, never
-                    // a resolver pause.
-                    let elapsed = liveness_clock
-                        .now_nanos()
-                        .saturating_sub(last_rx.load(Ordering::Relaxed));
+                    // ticker's construction above): the peer has sent no
+                    // complete frame for `op_timeout` while the loop was
+                    // reading — a wedged or byte-trickling circuit, never a
+                    // resolver pause.
+                    let elapsed = liveness_clock.now_nanos().saturating_sub(last_frame);
                     if pending_creates.is_empty() && Duration::from_nanos(elapsed) >= op_timeout {
                         return Err(PvaError::Timeout);
                     }
@@ -6732,10 +7450,11 @@ pub(super) async fn handle_connection_io(
                 // pvxs gets from resolving inline. Every other arm stays live.
                 LoopWake::Frame(frame_result) => frame_result?,
             };
+            finished.apply_queued(&mut channels).await;
             // bytes_in counter (header + payload). Drives
             // PvaServer::report() throughput diagnostics.
             peer_entry.touch_rx(PvaHeader::SIZE + frame.payload.len());
-            last_rx.store(liveness_clock.now_nanos(), Ordering::Relaxed);
+            last_frame = frame_at;
             if frame.header.flags.is_control() {
                 // A peer may re-negotiate the connection byte order mid-stream
                 // with another SET_BYTE_ORDER control frame. pvxs latches
@@ -6807,6 +7526,9 @@ pub(super) async fn handle_connection_io(
                 cred: &cred,
                 ready_tx: &park_ready_tx,
             };
+            if is_op_init(&frame) {
+                peer_entry.op_init();
+            }
             // Application messages
             match Command::from_code(frame.header.command) {
                 Some(Command::CreateChannel) => {
@@ -6832,7 +7554,6 @@ pub(super) async fn handle_connection_io(
                     handle_destroy_channel(&frame, &mut channels, &teardown).await?;
                 }
                 Some(Command::Get) => {
-                    peer_entry.op_init();
                     handle_op(
                         &reactor,
                         &frame,
@@ -6853,7 +7574,6 @@ pub(super) async fn handle_connection_io(
                     .await?;
                 }
                 Some(Command::Put) => {
-                    peer_entry.op_init();
                     handle_op(
                         &reactor,
                         &frame,
@@ -6874,7 +7594,6 @@ pub(super) async fn handle_connection_io(
                     .await?;
                 }
                 Some(Command::Monitor) => {
-                    peer_entry.op_init();
                     handle_op(
                         &reactor,
                         &frame,
@@ -6895,7 +7614,6 @@ pub(super) async fn handle_connection_io(
                     .await?;
                 }
                 Some(Command::Rpc) => {
-                    peer_entry.op_init();
                     handle_op(
                         &reactor,
                         &frame,
@@ -6916,23 +7634,7 @@ pub(super) async fn handle_connection_io(
                     .await?;
                 }
                 Some(Command::GetField) => {
-                    // GET_FIELD is a real IOID-keyed operation (pvxs models it as
-                    // `ServerIntrospect` in `opByIOID`, serverintrospect.cpp:141-178).
-                    // The slow path reserves its IOID in `ch.ops` before spawning
-                    // the introspection task and releases it through the same
-                    // `ExecFinished` completion owner GET/PUT/RPC use, so duplicate
-                    // IOIDs, DESTROY_REQUEST, and teardown are handled uniformly.
-                    handle_get_field(
-                        &reactor,
-                        &frame,
-                        &tx,
-                        &mut channels,
-                        order,
-                        peer,
-                        &cred,
-                        &exec_fin_tx,
-                    )
-                    .await?;
+                    handle_get_field(&reactor, &frame, &tx, &mut channels, order, &park).await?;
                 }
                 Some(Command::Search) => {
                     // TCP-circuit SEARCH (pvxs
@@ -7013,6 +7715,18 @@ pub(super) async fn handle_connection_io(
     }
     .await;
     conn_result
+}
+
+/// True for a frame that opens an operation: a GET, PUT, MONITOR or RPC with
+/// the INIT bit in the subcommand behind its SID and IOID.
+fn is_op_init(frame: &Frame) -> bool {
+    matches!(
+        Command::from_code(frame.header.command),
+        Some(Command::Get | Command::Put | Command::Monitor | Command::Rpc)
+    ) && frame
+        .payload
+        .get(8)
+        .is_some_and(|subcmd| subcmd & 0x08 != 0)
 }
 
 /// The connection's channel table. Dropping it closes every channel still
@@ -7236,6 +7950,7 @@ fn decode_rpc_exec_arg(
 /// Build a minimal [`OpState`] for non-MONITOR ops (GET / PUT /
 /// RPC). The monitor-specific fields are all defaulted
 /// to inert values — these ops never spawn a subscriber task.
+#[cfg(test)]
 fn non_monitor_op_state(intro: Arc<FieldDesc>, kind: OpKind, mask: BitSet) -> OpState {
     OpState {
         intro,
@@ -7244,7 +7959,6 @@ fn non_monitor_op_state(intro: Arc<FieldDesc>, kind: OpKind, mask: BitSet) -> Op
         monitor_end: None,
         mask,
         monitor_window: None,
-        monitor_window_notify: None,
         monitor_wm: None,
         monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         monitor_op_id: next_op_id(),
@@ -7259,10 +7973,33 @@ fn non_monitor_op_state(intro: Arc<FieldDesc>, kind: OpKind, mask: BitSet) -> Op
     }
 }
 
+/// When the peer last sent bytes, on `clock`.
+struct LastRx {
+    clock: crate::liveness_clock::LivenessClock,
+    at: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl LastRx {
+    fn new(clock: crate::liveness_clock::LivenessClock) -> Self {
+        let at = Arc::new(std::sync::atomic::AtomicU64::new(clock.now_nanos()));
+        Self { clock, at }
+    }
+
+    /// The time stamped.
+    fn stamp(&self) -> u64 {
+        let now = self.clock.now_nanos();
+        self.at.store(now, Ordering::Relaxed);
+        now
+    }
+}
+
+/// The next frame, and when it was complete here.
 async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     rx: &mut FrameRx,
-) -> PvaResult<Frame> {
+    last_rx: &LastRx,
+) -> PvaResult<(Frame, u64)> {
+    let mut read_at = None;
     loop {
         // Role-aware parse (`rx` was built for `PeerRole::Server`): a
         // server's inbound frames must have the Server direction bit CLEAR
@@ -7270,7 +8007,8 @@ async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
         // A header announcing more than `max_message_size` is refused before
         // any of its body is buffered.
         if let Some(frame) = rx.next_frame()? {
-            return Ok(frame);
+            let at = read_at.unwrap_or_else(|| last_rx.clock.now_nanos());
+            return Ok((frame, at));
         }
         // No per-read timer: wrapping every read in `timeout()` minted
         // and cancelled a timer-wheel entry per pending read — pure
@@ -7280,6 +8018,7 @@ async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
         if rx.read_from(reader).await?.is_none() {
             return Err(PvaError::Protocol("client closed".into()));
         }
+        read_at = Some(last_rx.stamp());
     }
 }
 
@@ -7365,10 +8104,9 @@ fn decode_create_channel(
 
 /// Spawn this connection's CREATE_CHANNEL resolver workers,
 /// [`CREATE_CHANNEL_RESOLVE_CONCURRENCY`] of them sharing `requests`. Each
-/// takes one request at a time and runs `has_pv_checked` → `resolve_owner`
-/// → `get_introspection_checked` → `channel_report_info` under that
-/// request's snapshotted credential, then streams the
-/// [`CreateChannelCompletion`] back through `cc_tx`. The fixed pool over a
+/// takes one request at a time and runs `resolve_owner` →
+/// `channel_report_info` under that request's snapshotted credential, then
+/// streams the [`CreateChannelCompletion`] back through `cc_tx`. The fixed pool over a
 /// bounded queue is what bounds the resolution a peer can hold open; the
 /// returned guards abort every worker when the read loop ends.
 fn spawn_create_channel_resolvers(
@@ -7406,10 +8144,10 @@ fn spawn_create_channel_resolvers(
         .collect()
 }
 
-/// Resolve one CREATE_CHANNEL request against `source`: existence, owner
-/// binding, descriptor negotiation and report info, all under the
-/// downstream connection's identity so a gateway opens upstream state
-/// under THIS peer's credentials, not the shared identity (pvxs builds
+/// Resolve one CREATE_CHANNEL request against `source`: its owner, in one
+/// lookup, and report info, all under the downstream connection's identity
+/// so a gateway opens upstream state under THIS peer's credentials, not the
+/// shared identity (pvxs builds
 /// `ServerChannelControl` with `conn->cred`, `serverchan.cpp:62`).
 /// `pv_request` is `None` — CREATE_CHANNEL carries no per-op pvRequest.
 /// The context is built from the request's snapshot, so resolution and the
@@ -7420,32 +8158,16 @@ async fn resolve_create_channel(
     req: CreateChannelRequest,
 ) -> CreateChannelCompletion {
     let conn_ctx = channel_lifecycle_ctx(peer, &req.open_cred);
-    let resolved = if source.has_pv_checked(&req.name, conn_ctx.clone()).await {
-        // Bind the owner that accepted this channel so every
-        // later op dispatches there, never re-resolving the
-        // registry (pvxs serverchan.cpp:70-112). A leaf source
-        // is its own owner (`resolve_owner` returns `None`);
-        // a composite returns the matched inner.
-        let owner = match source.resolve_owner(&req.name, conn_ctx.clone()).await {
-            Some(inner) => inner,
-            None => source.clone(),
-        };
-        // Negotiate the descriptor through the bound owner, so
-        // it matches the source that will serve the operations.
-        let intro = owner
-            .get_introspection_checked(&req.name, conn_ctx.clone())
-            .await
-            .map(Arc::new);
+    // Bind the owner that accepted this channel so every later op dispatches
+    // there, never re-resolving the registry (pvxs serverchan.cpp:70-112).
+    let resolved = if let Some(owner) = source.resolve_owner(&req.name, conn_ctx.clone()).await {
+        let owner = owner.of(source.clone());
         // Capture the owner's per-channel report info once at
         // admission — pvxs lets a Source stash a `ReportInfo`
         // on the channel control during onCreate
         // (`source.h:192`), surfaced later in `Report::Channel`.
         let report_info = owner.channel_report_info(&req.name, conn_ctx.clone()).await;
-        Some(ResolvedChannel {
-            intro,
-            owner,
-            report_info,
-        })
+        Some(ResolvedChannel { owner, report_info })
     } else {
         None
     };
@@ -7539,11 +8261,11 @@ enum DestroyCause {
 /// read loop's invalidation arm) — funnels through here, so the ordering
 /// and the report bookkeeping cannot drift between callers. In one place it:
 ///
-/// 1. removes `sid` from the connection table,
-/// 2. ends the channel's data-phase tasks and waits for each one's last
+/// 1. ends the channel's data-phase tasks and waits for each one's last
 ///    poll ([`OpEnd`]), so a frame its source finished before the teardown
 ///    goes out ahead of DESTROY_CHANNEL, as a MONITOR subscriber's does by
 ///    the writer's order ([`WriterQueues::fill`]),
+/// 2. removes `sid` from the connection table,
 /// 3. runs [`close_channel`] (dropping every `OpState`, which releases
 ///    source-side subscriptions, then the bound source's `onClose`, pvxs
 ///    `ServerChan::cleanup` serverchan.cpp:43-60),
@@ -7569,6 +8291,15 @@ async fn finalize_channel_destroy(
     channels: &mut ChannelTable,
     ctx: &ChannelTeardownCtx<'_>,
 ) -> bool {
+    let Some(ch) = channels.get(&sid) else {
+        return false;
+    };
+    if cause == DestroyCause::ClientInitiated {
+        ch.ops().values().for_each(OpState::destroy);
+    }
+    // The channel stays in the table over this wait: a connection dropped
+    // during it closes the channels the table holds ([`ConnChannels`]).
+    all_ended(ch.end_tasks()).await;
     // Removing the channel drops every OpState in `ops`, which ends the
     // associated subscriber and data-phase tasks — preventing orphaned spawns
     // from holding the source's broadcast subscription. `close_channel` does
@@ -7579,13 +8310,9 @@ async fn finalize_channel_destroy(
     // Capture the channel's stat before `close_channel` consumes the
     // state, so the server-initiated path can charge the reply below.
     let stat = ch.stat.clone();
-    if cause == DestroyCause::ClientInitiated {
-        ch.ops().values().for_each(OpState::destroy);
-    }
     // `close_channel` delivers `onClose` with the channel's stored
     // open-time credential, not `ctx.cred` (the connection's current
     // identity) — pinned.
-    all_ended(ch.end_tasks()).await;
     close_channel(ch, ctx.peer);
 
     // Client-initiated DESTROY: pvxs `handle_DESTROY_CHANNEL()` erases the
@@ -7766,10 +8493,19 @@ async fn handle_cancel_request(frame: &Frame, channels: &mut ChannelTable) -> Pv
             all_ended(op.end_tasks().collect()).await;
         }
     }
-    if let Some(mut ch) = channels.get_mut(&osid)
-        && let Some(op) = ch.op_mut(&ioid)
-    {
-        if op.exec_state == ExecState::Executing {
+    if let Some(mut ch) = channels.get_mut(&osid) {
+        // A cancelled GET_FIELD never answers (`serverintrospect.cpp:26-27`),
+        // which leaves its one-shot op nothing to do.
+        if let Some(ParkedOp::Intro {
+            request: IntroRequest::GetField,
+            ..
+        }) = ch.parked().get(&ioid)
+        {
+            ch.unpark(ioid);
+        }
+        if let Some(op) = ch.op_mut(&ioid)
+            && op.exec_state == ExecState::Executing
+        {
             // Non-monitor (GET/PUT/RPC) in flight. pvxs
             // sets the op `Idle`, after which a late reply is dropped
             // because the op is no longer Executing (`serverget.cpp:37-49`
@@ -7892,9 +8628,8 @@ async fn handle_destroy_request(frame: &Frame, channels: &mut ChannelTable) -> P
     }
     if let Some(mut ch) = channels.get_mut(&osid) {
         ch.remove_op(ioid);
-        // A DESTROY on an op still parked for its descriptor cancels the
-        // wait — pvxs's `conn->onClose` erasing it from `pending` /
-        // `mpending` (`sharedpv.cpp:231-237`, `:263-270`).
+        // One still parked is erased as pvxs's `conn->onClose` erases it from
+        // `pending` / `mpending` (`sharedpv.cpp:231-237`, `:263-270`).
         ch.unpark(ioid);
     }
     Ok(())
@@ -7942,29 +8677,23 @@ async fn handle_tcp_search(
         ));
     };
 
-    // Default protocol on TCP is "tcp" (or "tls" when TLS is in use); it
-    // names the transport advertised back in the SEARCH_RESPONSE.
-    let protocol: &'static str = if config.tls.is_some() { "tls" } else { "tcp" };
-    // Port advertised for `protocol`: a TLS server steers the client to its
-    // TLS listener (`config.tls_port`, stamped to the bound port at start()),
-    // as pvxs-tls does; plain TCP names the port this connection came in on,
-    // as pvxs 1.5.3 does (`iface->bind_addr.port()`, serverchan.cpp:241).
-    let advertised_port = if config.tls.is_some() {
-        config.tls_port
-    } else {
+    // Plaintext is on the port this connection came in on, as pvxs names it
+    // (`iface->bind_addr.port()`, serverchan.cpp:241), unless that is the TLS
+    // listener.
+    let tcp_port = if serves_plaintext(config, local_port) {
         local_port
+    } else {
+        config.tcp_port
     };
-    // Match WITHOUT the UDP protocol gate. pvxs `handle_SEARCH` parses the
-    // SEARCH protocol strings into `foundtcp` but never consults it before
-    // calling every source's `onSearch` (serverchan.cpp:184-244): on an
-    // established circuit the transport was already negotiated at connect
-    // time, so a SEARCH payload's protocol list (e.g. `["tls"]` arriving on
-    // a plaintext TCP circuit) must NOT suppress matches. The byte-exact
-    // protocol gate stays on the v4/v6 UDP responders (a broadcast SEARCH
-    // must not pull `found=1` from a server that does not speak the
-    // requested transport). pvxs fills `Search::source` from the TCP peer
-    // (serverchan.cpp:197-222), so a source can still scope advertisement
-    // by the established peer endpoint.
+    let transports = Transports::of(config, tcp_port);
+    // A circuit already has its transport, so a SEARCH on it that offers none
+    // of the server's still learns of its names, unlike a broadcast one:
+    // pvxs reads `foundtcp` and calls every `onSearch` all the same
+    // (serverchan.cpp:184-244). It fills `Search::source` from the TCP peer
+    // (serverchan.cpp:197-222).
+    let transport = transports
+        .answer(&req.protocols)
+        .unwrap_or(transports.announced());
     let matched = claims.of(&req, peer, reactor);
     // pvxs `serverchan.cpp:230-231`: emit the response only when
     // there's a match OR MustReply was set. Skip otherwise to
@@ -7973,10 +8702,10 @@ async fn handle_tcp_search(
         let response = super::search::build_search_response_proto(
             config.guid,
             req.seq,
-            advertised_port,
+            transport.port,
             &matched,
             req.byte_order,
-            protocol,
+            transport.protocol,
         );
         let _ = tx.send(response).await;
     }
@@ -7989,6 +8718,36 @@ struct ReplyEncoding<'a> {
     order: ByteOrder,
     config: &'a PvaServerConfig,
     types: &'a mut EncodeTypeCache,
+}
+
+impl ReplyEncoding<'_> {
+    fn reborrow(&mut self) -> ReplyEncoding<'_> {
+        ReplyEncoding {
+            order: self.order,
+            config: self.config,
+            types: self.types,
+        }
+    }
+}
+
+/// Create the op an INIT asked for on `ch` and give the reply that says so,
+/// or neither on a channel its source has closed ([`refuse_init`]).
+fn accept_init(
+    ch: &mut ChannelMut<'_>,
+    payload: FrameBuf,
+    op: OpState,
+    ioid: u32,
+    subcmd: u8,
+    enc: &mut ReplyEncoding<'_>,
+) -> Option<Vec<u8>> {
+    if ch.control.is_closed() {
+        return None;
+    }
+    let (kind, intro) = (op.kind, op.intro.clone());
+    ch.insert_op(ioid, op);
+    Some(init_reply_frame(
+        payload, ch, kind, ioid, subcmd, &intro, enc,
+    ))
 }
 
 fn init_reply_frame(
@@ -8067,19 +8826,13 @@ async fn put_open(
     req_desc: Option<Arc<FieldDesc>>,
     ctx: crate::server_native::source::ChannelContext,
 ) -> PutOpen {
-    let checked = source
-        .access_gate()
-        .check_with_roles(
-            &name,
-            &ctx.creds.host,
-            &ctx.creds.account,
-            &ctx.creds.roles,
-            &ctx.creds.method,
-            &ctx.creds.authority,
-        )
-        .await;
     let log = ctx.log.clone();
-    let opened = catch_handler_panic(source.open_put(checked, intro.clone(), ctx))
+    let desc = intro.clone();
+    let open = async {
+        let checked = check_access(&source, &name, &ctx).await;
+        source.open_put(checked, desc, ctx).await
+    };
+    let opened = catch_handler_panic(open)
         .await
         .map_err(OpError::failed)
         .and_then(|r| r)
@@ -8107,7 +8860,8 @@ async fn answer_put_open(
     flush_remote_log(&opened.log, ioid, enc.order, chan_tx).await;
     match opened.opened {
         Err(e) => {
-            send_chan_op_error(
+            refuse_init(
+                ch,
                 chan_tx,
                 OpKind::Put,
                 ioid,
@@ -8121,18 +8875,9 @@ async fn answer_put_open(
             op.intro = intro;
             op.mask = mask;
             op.put_sink = sink.map(OpPutSink::new);
-            let intro = op.intro.clone();
-            ch.insert_op(ioid, op);
-            let buf = init_reply_frame(
-                chan_tx.frame(),
-                ch,
-                OpKind::Put,
-                ioid,
-                subcmd,
-                &intro,
-                &mut enc,
-            );
-            let _ = chan_tx.send(buf).await;
+            if let Some(buf) = accept_init(ch, chan_tx.frame(), op, ioid, subcmd, &mut enc) {
+                let _ = chan_tx.send(buf).await;
+            }
             Ok(())
         }
     }
@@ -8143,18 +8888,14 @@ async fn answer_put_open(
 /// the ioid).
 fn unpark_opened(ch: &mut ChannelMut<'_>, ioid: u32, op_id: u64) -> Option<(OpState, u8)> {
     let current = matches!(
-        ch.parked().get(&ioid).map(|p| &p.parked_for),
-        Some(ParkedFor::Open(op)) if op.monitor_op_id == op_id
+        ch.parked().get(&ioid),
+        Some(ParkedOp::Open { op, .. }) if op.monitor_op_id == op_id
     );
     if !current {
         return None;
     }
     match ch.unpark(ioid) {
-        Some(ParkedOp {
-            parked_for: ParkedFor::Open(op),
-            subcmd,
-            ..
-        }) => Some((*op, subcmd)),
+        Some(ParkedOp::Open { op, subcmd, .. }) => Some((*op, subcmd)),
         _ => None,
     }
 }
@@ -8195,12 +8936,10 @@ impl MonitorHost<'_> {
                 log: Default::default(),
             },
             window: op.monitor_window.clone(),
-            window_notify: op.monitor_window_notify.clone(),
             filters: op.monitor_filters.clone(),
             monitor_options: op.monitor_options.clone(),
             wm_seq: op.monitor_wm_seq.clone(),
             monitor_op_id: op.monitor_op_id,
-            wm_levels: op.monitor_wm,
             mon_fin_tx: self.mon_fin_tx.clone(),
             out_order: self.out_order.clone(),
         }
@@ -8224,7 +8963,8 @@ async fn answer_monitor_open(
     let opened = match outcome.opened {
         Ok(opened) => opened,
         Err(e) => {
-            return send_chan_op_error(
+            return refuse_init(
+                ch,
                 &chan_tx,
                 OpKind::Monitor,
                 ioid,
@@ -8235,17 +8975,13 @@ async fn answer_monitor_open(
             .await;
         }
     };
-    let intro = op.intro.clone();
-    ch.insert_op(ioid, op);
-    let buf = init_reply_frame(
-        chan_tx.frame(),
-        ch,
-        OpKind::Monitor,
-        ioid,
-        subcmd,
-        &intro,
-        &mut enc,
-    );
+    let op = OpState {
+        monitor_wm: opened.wm_levels,
+        ..op
+    };
+    let Some(buf) = accept_init(ch, chan_tx.frame(), op, ioid, subcmd, &mut enc) else {
+        return Ok(());
+    };
     // The subscriber rides `rx` behind its INIT reply. Install the end guard
     // + start-control in the same synchronous step as the hand-off (teardown
     // invariant: task-hosted <=> end-installed), so a DESTROY-before-START
@@ -8259,6 +8995,479 @@ async fn answer_monitor_open(
         s.monitor_started = true;
         s.monitor_end = Some(Arc::new(end));
         s.monitor_start_ctl = Some(start_ctl);
+    }
+    Ok(())
+}
+
+/// Whether a value of type `desc` can carry a type of its own.
+fn holds_any(desc: &FieldDesc) -> bool {
+    match desc {
+        FieldDesc::Variant | FieldDesc::VariantArray => true,
+        FieldDesc::Structure { fields, .. } | FieldDesc::StructureArray { fields, .. } => {
+            fields.iter().any(|(_, field)| holds_any(field))
+        }
+        FieldDesc::Union { variants, .. } | FieldDesc::UnionArray { variants, .. } => {
+            variants.iter().any(|(_, variant)| holds_any(variant))
+        }
+        FieldDesc::Scalar(_) | FieldDesc::ScalarArray(_) => false,
+    }
+}
+
+/// Take a data-phase frame no live op owns off the circuit. The types it
+/// defines are the connection's, and the peer may refer to them later: an
+/// RPC's argument brings its own, a PUT's value does inside an `any`.
+/// `put_type` is the type of the PUT the frame names.
+fn drop_unowned_exec(
+    kind: OpKind,
+    subcmd: u8,
+    put_type: Option<Arc<FieldDesc>>,
+    cur: &mut std::io::Cursor<&[u8]>,
+    order: ByteOrder,
+    decode_cache: &mut TypeCache,
+) -> PvaResult<()> {
+    match kind {
+        OpKind::Rpc => {
+            decode_rpc_exec_arg(cur, order, decode_cache).map_err(PvaError::Decode)?;
+        }
+        OpKind::Put if subcmd & 0x40 == 0 => {
+            if let Some(desc) = put_type {
+                let mut dropped = crate::pvdata::encode::default_value_for(&desc);
+                decode_put_exec(&mut dropped, &desc, cur, order, decode_cache)?;
+            }
+        }
+        OpKind::Put | OpKind::Get | OpKind::Monitor => {}
+    }
+    Ok(())
+}
+
+/// Decode the members a PUT EXEC sends into `delta`, a value of type `desc`,
+/// and return which they are.
+fn decode_put_exec(
+    delta: &mut PvField,
+    desc: &FieldDesc,
+    cur: &mut std::io::Cursor<&[u8]>,
+    order: ByteOrder,
+    decode_cache: &mut TypeCache,
+) -> PvaResult<BitSet> {
+    let changed = BitSet::decode(cur, order).map_err(|e| PvaError::Decode(e.to_string()))?;
+    decode_pv_field_with_bitset_into(delta, desc, &changed, 0, cur, order, decode_cache)
+        .map_err(|e| PvaError::Decode(format!("PUT requires a value payload: {e}")))?;
+    Ok(changed)
+}
+
+/// Open the op a decoded INIT asks for on `ch`, whose type is `intro`, and
+/// answer it.
+#[allow(clippy::too_many_arguments)]
+async fn open_op(
+    reactor: &epics_base_rs::runtime::task::Reactor,
+    init: OpInit,
+    intro: Arc<FieldDesc>,
+    mut ch: ChannelMut<'_>,
+    chan_tx: &ChannelTx,
+    mut enc: ReplyEncoding<'_>,
+    out_order: &Arc<std::sync::atomic::AtomicBool>,
+    mon_fin_tx: &mpsc::UnboundedSender<MonitorFinished>,
+    park: &ParkCtx<'_>,
+) -> PvaResult<()> {
+    let OpInit {
+        kind,
+        sid,
+        ioid,
+        subcmd,
+        req_desc,
+        req_value,
+        initial_nack,
+    } = init;
+    let (order, config) = (enc.order, enc.config);
+    let ParkCtx { peer, cred, .. } = *park;
+    let source = ch.source.clone();
+    // An RPC is never masked. pvxs `serverget.cpp:402` connects it with a
+    // default-constructed (falsy) prototype — `ctrl->connect(Value())` —
+    // so `ServerGPRConnect::connect`'s `if(prototype)` arm
+    // (`serverget.cpp:198-201`) never runs and `request2mask()` is not
+    // invoked for CMD_RPC at all. The reply is written whole
+    // (`to_wire(R, desc(value)) + to_wire_full(R, value)`,
+    // `serverget.cpp:105-109`), never through `pvMask`, so the op carries
+    // no selection mask. Running `request_to_mask` here rejected every
+    // RPC whose pvRequest named a field (`RPCBuilder::pvRequest("field(
+    // value)")`, or a gateway forwarding a downstream pvRequest) with
+    // `EmptyMask` — the RPC prototype is `FieldDesc::Variant`, which
+    // matches no named selector — where pvxs answers `Status{}` and runs
+    // the call.
+    // A PUT is masked once, in `put_open`, against the type its source
+    // gives the op.
+    let mask = if matches!(kind, OpKind::Rpc | OpKind::Put) {
+        crate::proto::BitSet::new()
+    } else {
+        match crate::pv_request::request_to_mask(&intro, req_desc.as_deref()) {
+            Ok(m) => m,
+            Err(e) => {
+                // The only variant today is `EmptyMask`: pvRequest
+                // selected no field that exists in the value
+                // descriptor (e.g. `field(noSuch)`). pvxs raises it
+                // as `throw std::runtime_error("pvRequest must select
+                // at least one field")` (`pvrequest.cpp:61-62`), from
+                // inside `request2mask()` — which runs in
+                // `Server{GPR,Monitor}Setup::connect()`
+                // (`serverget.cpp:200`, `servermon.cpp:402`), i.e.
+                // inside the *source's* connect callback, never in the
+                // protocol handler. Who catches it is therefore the
+                // source's choice, and pvxs's own hosting API catches
+                // it on both legs:
+                //   GET/PUT — `serverget.cpp:406-412` wraps
+                //     `chan->onOp(...)` in try/catch and signals a
+                //     remote *op* error.
+                //   MONITOR — `servermon.cpp:591-592` calls
+                //     `chan->onSubscribe(...)` UNGUARDED, but the only
+                //     library source, `SharedPV::Impl::connectSub`
+                //     (`sharedpv.cpp:76,94-101`), catches around
+                //     `conn->connect()` and calls `conn->error(msg)`
+                //     ("not re-throwing for consistency") — an op-level
+                //     Status reply with the circuit left up. pvxs's own
+                //     regression for this throw (`test/testget.cpp:
+                //     380-393`, SharedPV mailbox, `.field("invalid")`)
+                //     asserts exactly that remote error.
+                // So an op-level Status is the parity behaviour and this
+                // is deliberately NOT a fatal `PvaError`. The circuit
+                // reset one can observe against a C QSRV IOC comes from
+                // QSRV's sources alone (`ioc/singlesource.cpp:147`,
+                // `ioc/groupsource.cpp:399` call `connect()` bare, so the
+                // throw unwinds through `servermon.cpp:592` into
+                // `conn.cpp:277-282`'s `bev.reset()`): one client's typo'd
+                // pvRequest drops the shared TCP circuit carrying every
+                // other channel on it. That is an upstream C++ defect, not
+                // a contract to port.
+                //
+                // Pre-fix Rust silently fell back to all-fields, leaking
+                // fields the client didn't request.
+                refuse_init(
+                    &ch,
+                    chan_tx,
+                    kind,
+                    ioid,
+                    subcmd,
+                    Status::error(e.to_string()),
+                    order,
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+    };
+
+    // Pipeline flow control is opt-in via pvRequest:
+    // `record[pipeline=true,queueSize=N]`. pvxs only enables the
+    // credit/ACK window when the client explicitly sets it;
+    // applying it unconditionally produced a 5-event-then-stall
+    // bug for default `pvmonitor` callers (initial snapshot + 4
+    // window credits). Without pipeline=true we don't gate the
+    // emit loop — mpsc backpressure remains the only limiter.
+    //
+    // pvxs reads `record._options.{pipeline,queueSize,ackAny}` only inside
+    // `handle_MONITOR` (`servermon.cpp:523-582`); GET/PUT/RPC never
+    // look at them. Parse them for MONITOR only, so every outcome of the
+    // reader — including the `NoConvert` throw below — is scoped to the one
+    // command pvxs parses them for.
+    //
+    // That throw is pvxs's third outcome, and the only one that is not a
+    // reply: `:556` runs `ackAny.as<std::string>()`, which no `copyOut` arm
+    // satisfies for an array / struct / unselected-union `ackAny`. Nothing
+    // catches between there and `conn.cpp:277-282`, which logs and calls
+    // `bev.reset()` — the circuit is dropped, with no INIT reply and no
+    // monitor. A fatal `PvaError` out of this read loop IS that reset. The
+    // port used to log a Crit CMD_MESSAGE and serve the monitor on with
+    // `ackAt = 1` (R9-33).
+    let pipeline_req = match req_value.as_deref().filter(|_| kind == OpKind::Monitor) {
+        Some(v) => Some(
+            monitor_pipeline_options(v, config.monitor_queue_limit()).map_err(|e| {
+                PvaError::Decode(format!(
+                    "MONITOR INIT: record._options.ackAny is not convertible: {e}"
+                ))
+            })?,
+        ),
+        None => None,
+    };
+    // The ONE negotiated per-op queue limit (pvxs `op->limit`): the
+    // server's per-op default unless a valid `record._options.queueSize`
+    // replaced it, whether or not pipeline flow control is enabled
+    // (`op->limit = qSize` sits outside `if(op->pipeline)`,
+    // servermon.cpp:533-543). Captured before `pipeline_req` is consumed
+    // by the move below — and read from the Options REGARDLESS of
+    // `enabled`, because the limit is not a pipeline property.
+    let negotiated_limit = match &pipeline_req {
+        Some(MonitorPipelineRequest::Options(o)) => o.queue_size,
+        _ => config.monitor_queue_limit(),
+    };
+    // pvxs `servermon.cpp:537-540`: a MONITOR pipeline request whose
+    // PRESENT `queueSize` is invalid (`<2` or unconvertible) is a
+    // negotiation error — reject the INIT (`ctrl->error(...)` +
+    // `return`) instead of silently downgrading to a non-pipeline
+    // monitor. GET/PUT/RPC never negotiate pipeline (pvxs
+    // `serverget` ignores these options), so the reject is
+    // monitor-only. The text is pvxs's, carrying the offending value;
+    // the port used to append an invented "(must be >= 2)" and to reach
+    // this path for values pvxs's conversion accepts (a real, a hex or
+    // octal string).
+    if kind == OpKind::Monitor
+        && let Some(MonitorPipelineRequest::Reject(msg)) = &pipeline_req
+    {
+        refuse_init(
+            &ch,
+            chan_tx,
+            kind,
+            ioid,
+            subcmd,
+            Status::error(msg.to_string()),
+            order,
+        )
+        .await?;
+        return Ok(());
+    }
+    // pvxs `servermon.cpp:529/542/567/572` — emit `ServerConn::logRemote()`
+    // diagnostics for PRESENT-but-invalid monitor options as IOID-tagged
+    // CMD_MESSAGE frames before continuing the INIT. MONITOR-only (GET/PUT/
+    // RPC never negotiate these options), and after the Reject early-return
+    // so a rejected pipeline INIT carries only its op-error (matching pvxs
+    // `ctrl->error()`, which emits no logRemote). Borrowed before the move
+    // below consumes `pipeline_req`.
+    if kind == OpKind::Monitor
+        && let Some(MonitorPipelineRequest::Options(o)) = &pipeline_req
+    {
+        for diag in &o.diagnostics {
+            let frame =
+                build_message_frame(chan_tx.frame(), ioid, diag.level, &diag.message, order);
+            let _ = chan_tx.send(frame).await;
+        }
+    }
+    let pipeline_opt = match pipeline_req {
+        Some(MonitorPipelineRequest::Options(o)) => Some(o),
+        _ => None,
+    }
+    .filter(|o| o.enabled);
+    let monitor_window = if kind == OpKind::Monitor
+        && let Some(opt) = pipeline_opt.as_ref()
+    {
+        // Match pvxs `nack = 0` default + `op->window = nack`: an
+        // absent 0x80 initial-nack rider seeds the window to 0 (stall
+        // until first MONITOR_ACK), never to `queueSize`.
+        let initial = initial_nack.unwrap_or(0);
+        if initial == 0 {
+            warn!(
+                ioid,
+                queue_size = opt.queue_size,
+                "pipeline monitor w/o initial nack incompatible (window starts at 0 until first MONITOR_ACK)"
+            );
+        }
+        debug!(
+            ioid,
+            queue_size = opt.queue_size,
+            initial_nack = initial,
+            "MONITOR INIT pipeline negotiated"
+        );
+        Some(Arc::new(std::sync::atomic::AtomicU32::new(initial)))
+    } else {
+        None
+    };
+
+    // Server-side channel filters (PR #205 follow-up): if the
+    // pvRequest carries `record._options._filter` as a JSON
+    // chain spec, parse it via the shared filter framework.
+    // MONITOR only — GET/PUT/RPC don't have a stream to filter.
+    let monitor_filters = if kind == OpKind::Monitor {
+        let chain_json = req_value.as_deref().and_then(monitor_filter_chain_json);
+        match chain_json {
+            Some(j) => {
+                // A `record._options._filter` that is syntactically
+                // present but unparseable rejects the MONITOR INIT,
+                // mirroring EPICS `dbChannelCreate()`
+                // (`dbChannel.c:513-529`) and pvxs filter setup.
+                // Fail-open to an unfiltered stream would silently
+                // drop the requested throttling/slicing semantics.
+                match epics_base_rs::server::database::filters::try_parse_filter_chain(&j) {
+                    Ok(chain) => Arc::new(chain),
+                    Err(e) => {
+                        refuse_init(
+                            &ch,
+                            chan_tx,
+                            kind,
+                            ioid,
+                            subcmd,
+                            Status::error(format!("invalid channel filter: {e}")),
+                            order,
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                }
+            }
+            None => Arc::new(epics_base_rs::server::database::filters::FilterChain::new()),
+        }
+    } else {
+        Arc::new(epics_base_rs::server::database::filters::FilterChain::new())
+    };
+
+    // Stash the INIT pvRequest so the data-phase
+    // dispatch can forward it through `ChannelContext.pv_request`.
+    // GET needs `record._options.atomic` and the field selection a
+    // gateway forwards upstream; PUT needs `record._options.process|
+    // block`; MONITOR needs `record._options.DBE` (and other per-op
+    // stream tuning that wasn't already consumed for mask/pipeline/
+    // filter parsing). RPC needs the create-time pvRequest preserved
+    // separately from the EXEC argument (pvxs serverget.cpp:388-391
+    // stores the INIT pvRequest and hands it to the operation
+    // controller) so a source — and a gateway forwarding
+    // `createChannelRPC(..., pvRequest)` — can inspect it.
+
+    // capture the event-affecting MONITOR pvRequest
+    // options for the source's `subscribe_*_seeded` open.
+    // `queue_size` carries the
+    // client-requested `queueSize` whether or not pipeline mode is
+    // enabled (pvxs `op->limit = qSize` is honoured for plain
+    // monitors too, servermon.cpp:533-543) — the subscriber reads it
+    // as the per-op squash threshold. `server_filter` reflects
+    // whether a non-empty `_filter` chain was present. `dbe` is the
+    // resolved `record._options.DBE` value-class mask, read here once
+    // so no source re-parses it.
+    let monitor_options = if kind == OpKind::Monitor {
+        crate::server_native::source::MonitorOptions {
+            pipeline: pipeline_opt.is_some(),
+            queue_size: negotiated_limit,
+            server_filter: !monitor_filters.is_empty(),
+            dbe: crate::server_native::source::MonitorOptions::resolve_dbe(req_value.as_deref()),
+        }
+    } else {
+        crate::server_native::source::MonitorOptions::default()
+    };
+
+    let op = OpState {
+        intro: intro.clone(),
+        kind,
+        monitor_started: false,
+        monitor_end: None,
+        mask,
+        monitor_window,
+        monitor_wm: None,
+        monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        monitor_op_id: next_op_id(),
+        monitor_filters,
+        pv_request: req_value,
+        monitor_options,
+        data_task_end: None,
+        monitor_start_ctl: None,
+        exec_state: ExecState::Idle,
+        last_request: false,
+        put_sink: None,
+    };
+
+    // A PUT's source may hold one target for every PUT of the op. Its
+    // open, access check included, runs off this loop: one that finishes
+    // on its first poll is answered here, one that waits parks the op
+    // until it finishes, so a slow source holds up no other op on the
+    // connection.
+    if kind == OpKind::Put {
+        let ctx = crate::server_native::source::ChannelContext {
+            peer,
+            creds: cred.clone(),
+            pv_request: op.pv_request.clone(),
+            log: Default::default(),
+        };
+        let open = put_open(
+            source.clone(),
+            ch.name.clone(),
+            intro.clone(),
+            req_desc,
+            ctx,
+        );
+        let (ready_tx, op_id) = (park.ready_tx.clone(), op.monitor_op_id);
+        let deliver = move |opened: Option<PutOpen>| {
+            let _ = ready_tx.send(ParkReady::PutOpen(PutOpened {
+                sid,
+                ioid,
+                op_id,
+                opened: opened.unwrap_or_else(PutOpen::unanswered),
+            }));
+        };
+        return match poll_once_or_spawn(reactor, open, deliver) {
+            Ok(opened) => {
+                answer_put_open(
+                    &mut ch,
+                    chan_tx,
+                    op,
+                    ioid,
+                    subcmd,
+                    opened.unwrap_or_else(PutOpen::unanswered),
+                    enc,
+                )
+                .await
+            }
+            Err(wait) => {
+                ch.park(
+                    ioid,
+                    ParkedOp::Open {
+                        op: Box::new(op),
+                        subcmd,
+                        wait,
+                    },
+                );
+                Ok(())
+            }
+        };
+    }
+
+    // Subscribe at INIT (pvxs `onSubscribe` registers the upstream at
+    // INIT, servermon.cpp:591), so posts arriving in the INIT->START window
+    // are accrued into the op's bounded FIFO rather than lost, and answer
+    // the INIT with how the open went. Like a PUT's open, one that waits
+    // parks the op until it finishes.
+    if kind == OpKind::Monitor {
+        let host = MonitorHost {
+            chan_tx: chan_tx.clone(),
+            peer,
+            cred,
+            mon_fin_tx,
+            out_order,
+        };
+        let args = host.subscriber_args(&ch, &op, ioid);
+        let (ready_tx, op_id) = (park.ready_tx.clone(), op.monitor_op_id);
+        let deliver = move |outcome: Option<SubscribeOutcome>| {
+            let _ = ready_tx.send(ParkReady::MonitorOpen(Box::new(MonitorOpened {
+                sid,
+                ioid,
+                op_id,
+                outcome: outcome.unwrap_or_else(SubscribeOutcome::unanswered),
+            })));
+        };
+        let open = args.open(&ch.control, pipeline_opt.as_ref().map(|p| p.ack_at));
+        return match poll_once_or_spawn(reactor, open, deliver) {
+            Ok(outcome) => {
+                answer_monitor_open(
+                    &mut ch,
+                    op,
+                    args,
+                    subcmd,
+                    outcome.unwrap_or_else(SubscribeOutcome::unanswered),
+                    enc,
+                )
+                .await
+            }
+            Err(wait) => {
+                ch.park(
+                    ioid,
+                    ParkedOp::Open {
+                        op: Box::new(op),
+                        subcmd,
+                        wait,
+                    },
+                );
+                Ok(())
+            }
+        };
+    }
+
+    // Attribute the op INIT reply to the channel (pvxs
+    // `chan->statTx += enqueueTxBody(cmd)`, serverget.cpp:124).
+    if let Some(buf) = accept_init(&mut ch, chan_tx.frame(), op, ioid, subcmd, &mut enc) {
+        let _ = chan_tx.send(buf).await;
     }
     Ok(())
 }
@@ -8296,8 +9505,7 @@ async fn handle_op(
     // GET/PUT/RPC data task installs an `ExecFinishGuard` cloned from this so
     // the owner returns the op to `Idle` when the response is sent.
     exec_fin_tx: &mpsc::UnboundedSender<ExecFinished>,
-    // Where an INIT goes when the channel has no descriptor yet — the
-    // port's `pending`/`mpending`. See [`park_op_for_intro`].
+    // Where an INIT waits for its source.
     park: &ParkCtx<'_>,
 ) -> PvaResult<()> {
     // Inbound payload decodes with the frame's own header order (pvxs
@@ -8333,19 +9541,28 @@ async fn handle_op(
         data_phase_owner_sid(channels, ioid, sid, kind == OpKind::Monitor)?.unwrap_or(sid)
     };
 
-    let mut ch = match channels.get_mut(&sid) {
-        Some(c) => c,
-        None => {
-            // unknown SID on INIT must be connection-fatal (pvxs serverget.cpp:378-384
-            // calls bev.reset()); on data-phase it should silently drop (pvxs
-            // serverget.cpp:423-428 just returns).
-            if subcmd & 0x08 != 0 {
-                return Err(PvaError::Decode(format!(
-                    "INIT on unknown channel SID {sid} (pvxs serverget.cpp:378-384 protocol error)"
-                )));
-            }
+    let Some(mut ch) = channels.get_mut(&sid) else {
+        if subcmd & 0x08 == 0 {
+            let put_type = channels.ended_put_type(sid, ioid);
+            return drop_unowned_exec(
+                kind,
+                subcmd,
+                put_type,
+                &mut cur,
+                inbound_order,
+                decode_cache,
+            );
+        }
+        // The client sent it before it read the DESTROY_CHANNEL that ends the
+        // op for it. The types its pvRequest defines are the connection's.
+        if channels.sid_is_spent(sid) {
+            decode_init_pv_request(&mut cur, inbound_order, decode_cache)
+                .map_err(|e| PvaError::Decode(format!("INIT pvRequest: {e}")))?;
             return Ok(());
         }
+        return Err(PvaError::Decode(format!(
+            "INIT on unknown channel SID {sid} (pvxs serverget.cpp:378-384 protocol error)"
+        )));
     };
 
     // Attribute this inbound op frame to the channel's report counter as
@@ -8356,7 +9573,7 @@ async fn handle_op(
     // frames go out through `chan_tx`, the single owner of `statTx`
     // accounting, so the outbound count cannot be skipped at any send site.
     ch.stat.add_op_rx(frame);
-    let chan_tx = ChannelTx::new(tx.clone(), ch.stat.clone());
+    let chan_tx = ChannelTx::of(tx.clone(), &ch);
 
     // Dispatch every operation to the source bound at CREATE_CHANNEL,
     // not the top-level registry. pvxs installs the accepting source's
@@ -8382,28 +9599,6 @@ async fn handle_op(
                 "duplicate INIT on live IOID {ioid} (pvxs serverget.cpp:378-384 protocol error)"
             )));
         }
-
-        // A non-RPC operation needs a prototype, and a channel that has
-        // none yet PARKS the INIT rather than refusing it — see
-        // [`park_op_for_intro`]. The refusal this replaced cited pvxs
-        // `serverget.cpp:182-193` as its authority, which that code is
-        // not: the `throw std::invalid_argument("Must provide prototype")`
-        // there guards an APPLICATION calling `ConnectOp::connect()` with
-        // an empty prototype, and `serverget.cpp:409-413` catches it and
-        // logs it, so the text never reaches the wire. pvxs has no path
-        // that answers a client "must provide prototype"; a closed
-        // `SharedPV` parks the op instead (`sharedpv.cpp:239-275`). RPC
-        // still proceeds without a prototype (descriptor-late), which is
-        // why it never parks.
-        let intro = match (kind, ch.introspection.clone()) {
-            (OpKind::Rpc, Some(d)) => d,
-            (OpKind::Rpc, None) => Arc::new(FieldDesc::Variant),
-            (_, Some(d)) => d,
-            (_, None) => {
-                park_op_for_intro(reactor, &mut ch, frame, kind, subcmd, sid, ioid, park);
-                return Ok(());
-            }
-        };
 
         // INIT — read pvRequest (`type + full value` per pvxs
         // clientget.cpp:351-352) and translate it to a field mask the
@@ -8438,167 +9633,6 @@ async fn handle_op(
                     return Err(PvaError::Decode(format!("INIT pvRequest: {e}")));
                 }
             };
-        // An RPC is never masked. pvxs `serverget.cpp:402` connects it with a
-        // default-constructed (falsy) prototype — `ctrl->connect(Value())` —
-        // so `ServerGPRConnect::connect`'s `if(prototype)` arm
-        // (`serverget.cpp:198-201`) never runs and `request2mask()` is not
-        // invoked for CMD_RPC at all. The reply is written whole
-        // (`to_wire(R, desc(value)) + to_wire_full(R, value)`,
-        // `serverget.cpp:105-109`), never through `pvMask`, so the op carries
-        // no selection mask. Running `request_to_mask` here rejected every
-        // RPC whose pvRequest named a field (`RPCBuilder::pvRequest("field(
-        // value)")`, or a gateway forwarding a downstream pvRequest) with
-        // `EmptyMask` — the RPC prototype is `FieldDesc::Variant`, which
-        // matches no named selector — where pvxs answers `Status{}` and runs
-        // the call.
-        // A PUT is masked once, in `put_open`, against the type its source
-        // gives the op.
-        let mask = if matches!(kind, OpKind::Rpc | OpKind::Put) {
-            crate::proto::BitSet::new()
-        } else {
-            match crate::pv_request::request_to_mask(&intro, req_desc.as_deref()) {
-                Ok(m) => m,
-                Err(e) => {
-                    // The only variant today is `EmptyMask`: pvRequest
-                    // selected no field that exists in the value
-                    // descriptor (e.g. `field(noSuch)`). pvxs raises it
-                    // as `throw std::runtime_error("pvRequest must select
-                    // at least one field")` (`pvrequest.cpp:61-62`), from
-                    // inside `request2mask()` — which runs in
-                    // `Server{GPR,Monitor}Setup::connect()`
-                    // (`serverget.cpp:200`, `servermon.cpp:402`), i.e.
-                    // inside the *source's* connect callback, never in the
-                    // protocol handler. Who catches it is therefore the
-                    // source's choice, and pvxs's own hosting API catches
-                    // it on both legs:
-                    //   GET/PUT — `serverget.cpp:406-412` wraps
-                    //     `chan->onOp(...)` in try/catch and signals a
-                    //     remote *op* error.
-                    //   MONITOR — `servermon.cpp:591-592` calls
-                    //     `chan->onSubscribe(...)` UNGUARDED, but the only
-                    //     library source, `SharedPV::Impl::connectSub`
-                    //     (`sharedpv.cpp:76,94-101`), catches around
-                    //     `conn->connect()` and calls `conn->error(msg)`
-                    //     ("not re-throwing for consistency") — an op-level
-                    //     Status reply with the circuit left up. pvxs's own
-                    //     regression for this throw (`test/testget.cpp:
-                    //     380-393`, SharedPV mailbox, `.field("invalid")`)
-                    //     asserts exactly that remote error.
-                    // So an op-level Status is the parity behaviour and this
-                    // is deliberately NOT a fatal `PvaError`. The circuit
-                    // reset one can observe against a C QSRV IOC comes from
-                    // QSRV's sources alone (`ioc/singlesource.cpp:147`,
-                    // `ioc/groupsource.cpp:399` call `connect()` bare, so the
-                    // throw unwinds through `servermon.cpp:592` into
-                    // `conn.cpp:277-282`'s `bev.reset()`): one client's typo'd
-                    // pvRequest drops the shared TCP circuit carrying every
-                    // other channel on it. That is an upstream C++ defect, not
-                    // a contract to port.
-                    //
-                    // Pre-fix Rust silently fell back to all-fields, leaking
-                    // fields the client didn't request.
-                    send_chan_op_error(
-                        &chan_tx,
-                        kind,
-                        ioid,
-                        subcmd,
-                        Status::error(e.to_string()),
-                        order,
-                    )
-                    .await?;
-                    return Ok(());
-                }
-            }
-        };
-
-        // Pipeline flow control is opt-in via pvRequest:
-        // `record[pipeline=true,queueSize=N]`. pvxs only enables the
-        // credit/ACK window when the client explicitly sets it;
-        // applying it unconditionally produced a 5-event-then-stall
-        // bug for default `pvmonitor` callers (initial snapshot + 4
-        // window credits). Without pipeline=true we don't gate the
-        // emit loop — mpsc backpressure remains the only limiter.
-        //
-        // pvxs reads `record._options.{pipeline,queueSize,ackAny}` only inside
-        // `handle_MONITOR` (`servermon.cpp:523-582`); GET/PUT/RPC never
-        // look at them. Parse them for MONITOR only, so every outcome of the
-        // reader — including the `NoConvert` throw below — is scoped to the one
-        // command pvxs parses them for.
-        //
-        // That throw is pvxs's third outcome, and the only one that is not a
-        // reply: `:556` runs `ackAny.as<std::string>()`, which no `copyOut` arm
-        // satisfies for an array / struct / unselected-union `ackAny`. Nothing
-        // catches between there and `conn.cpp:277-282`, which logs and calls
-        // `bev.reset()` — the circuit is dropped, with no INIT reply and no
-        // monitor. A fatal `PvaError` out of this read loop IS that reset. The
-        // port used to log a Crit CMD_MESSAGE and serve the monitor on with
-        // `ackAt = 1` (R9-33).
-        let pipeline_req = match req_value.as_deref().filter(|_| kind == OpKind::Monitor) {
-            Some(v) => Some(
-                monitor_pipeline_options(v, config.monitor_queue_limit()).map_err(|e| {
-                    PvaError::Decode(format!(
-                        "MONITOR INIT: record._options.ackAny is not convertible: {e}"
-                    ))
-                })?,
-            ),
-            None => None,
-        };
-        // The ONE negotiated per-op queue limit (pvxs `op->limit`): the
-        // server's per-op default unless a valid `record._options.queueSize`
-        // replaced it, whether or not pipeline flow control is enabled
-        // (`op->limit = qSize` sits outside `if(op->pipeline)`,
-        // servermon.cpp:533-543). Captured before `pipeline_req` is consumed
-        // by the move below — and read from the Options REGARDLESS of
-        // `enabled`, because the limit is not a pipeline property.
-        let negotiated_limit = match &pipeline_req {
-            Some(MonitorPipelineRequest::Options(o)) => o.queue_size,
-            _ => config.monitor_queue_limit(),
-        };
-        // pvxs `servermon.cpp:537-540`: a MONITOR pipeline request whose
-        // PRESENT `queueSize` is invalid (`<2` or unconvertible) is a
-        // negotiation error — reject the INIT (`ctrl->error(...)` +
-        // `return`) instead of silently downgrading to a non-pipeline
-        // monitor. GET/PUT/RPC never negotiate pipeline (pvxs
-        // `serverget` ignores these options), so the reject is
-        // monitor-only. The text is pvxs's, carrying the offending value;
-        // the port used to append an invented "(must be >= 2)" and to reach
-        // this path for values pvxs's conversion accepts (a real, a hex or
-        // octal string).
-        if kind == OpKind::Monitor
-            && let Some(MonitorPipelineRequest::Reject(msg)) = &pipeline_req
-        {
-            send_chan_op_error(
-                &chan_tx,
-                kind,
-                ioid,
-                subcmd,
-                Status::error(msg.to_string()),
-                order,
-            )
-            .await?;
-            return Ok(());
-        }
-        // pvxs `servermon.cpp:529/542/567/572` — emit `ServerConn::logRemote()`
-        // diagnostics for PRESENT-but-invalid monitor options as IOID-tagged
-        // CMD_MESSAGE frames before continuing the INIT. MONITOR-only (GET/PUT/
-        // RPC never negotiate these options), and after the Reject early-return
-        // so a rejected pipeline INIT carries only its op-error (matching pvxs
-        // `ctrl->error()`, which emits no logRemote). Borrowed before the move
-        // below consumes `pipeline_req`.
-        if kind == OpKind::Monitor
-            && let Some(MonitorPipelineRequest::Options(o)) = &pipeline_req
-        {
-            for diag in &o.diagnostics {
-                let frame =
-                    build_message_frame(chan_tx.frame(), ioid, diag.level, &diag.message, order);
-                let _ = chan_tx.send(frame).await;
-            }
-        }
-        let pipeline_opt = match pipeline_req {
-            Some(MonitorPipelineRequest::Options(o)) => Some(o),
-            _ => None,
-        }
-        .filter(|o| o.enabled);
         // pvxs `servermon.cpp:483-552` — when the client sets the
         // pipeline bit on MONITOR INIT (`subcmd & 0x80`) it appends a u32
         // `nack` (initial window credit) after the pvRequest. Read and
@@ -8616,329 +9650,50 @@ async fn handle_op(
         // on `!M.good()`, so propagating the decode error here tears down
         // the connection (matches `bev.reset()`). It is a framing
         // violation, not a legacy omission.
-        let pipeline_initial_nack = parse_monitor_init_nack(kind, subcmd, &mut cur, inbound_order)?;
-        let (monitor_window, monitor_window_notify) = if kind == OpKind::Monitor
-            && let Some(opt) = pipeline_opt.as_ref()
-        {
-            // Match pvxs `nack = 0` default + `op->window = nack`: an
-            // absent 0x80 initial-nack rider seeds the window to 0 (stall
-            // until first MONITOR_ACK), never to `queueSize`.
-            let initial = pipeline_initial_nack.unwrap_or(0);
-            if initial == 0 {
-                warn!(
-                    ioid,
-                    queue_size = opt.queue_size,
-                    "pipeline monitor w/o initial nack incompatible (window starts at 0 until first MONITOR_ACK)"
-                );
-            }
-            debug!(
-                ioid,
-                queue_size = opt.queue_size,
-                initial_nack = initial,
-                "MONITOR INIT pipeline negotiated"
-            );
-            (
-                Some(Arc::new(std::sync::atomic::AtomicU32::new(initial))),
-                Some(Arc::new(tokio::sync::Notify::new())),
-            )
-        } else {
-            (None, None)
-        };
-
-        // Server-side channel filters (PR #205 follow-up): if the
-        // pvRequest carries `record._options._filter` as a JSON
-        // chain spec, parse it via the shared filter framework.
-        // MONITOR only — GET/PUT/RPC don't have a stream to filter.
-        let monitor_filters = if kind == OpKind::Monitor {
-            let chain_json = req_value.as_deref().and_then(monitor_filter_chain_json);
-            match chain_json {
-                Some(j) => {
-                    // A `record._options._filter` that is syntactically
-                    // present but unparseable rejects the MONITOR INIT,
-                    // mirroring EPICS `dbChannelCreate()`
-                    // (`dbChannel.c:513-529`) and pvxs filter setup.
-                    // Fail-open to an unfiltered stream would silently
-                    // drop the requested throttling/slicing semantics.
-                    match epics_base_rs::server::database::filters::try_parse_filter_chain(&j) {
-                        Ok(chain) => Arc::new(chain),
-                        Err(e) => {
-                            send_chan_op_error(
-                                &chan_tx,
-                                kind,
-                                ioid,
-                                subcmd,
-                                Status::error(format!("invalid channel filter: {e}")),
-                                order,
-                            )
-                            .await?;
-                            return Ok(());
-                        }
-                    }
-                }
-                None => Arc::new(epics_base_rs::server::database::filters::FilterChain::new()),
-            }
-        } else {
-            Arc::new(epics_base_rs::server::database::filters::FilterChain::new())
-        };
-
-        // Stash the INIT pvRequest so the data-phase
-        // dispatch can forward it through `ChannelContext.pv_request`.
-        // GET needs `record._options.atomic` and the field selection a
-        // gateway forwards upstream; PUT needs `record._options.process|
-        // block`; MONITOR needs `record._options.DBE` (and other per-op
-        // stream tuning that wasn't already consumed for mask/pipeline/
-        // filter parsing). RPC needs the create-time pvRequest preserved
-        // separately from the EXEC argument (pvxs serverget.cpp:388-391
-        // stores the INIT pvRequest and hands it to the operation
-        // controller) so a source — and a gateway forwarding
-        // `createChannelRPC(..., pvRequest)` — can inspect it.
-
-        // capture the event-affecting MONITOR pvRequest
-        // options for the source's `subscribe_*_seeded` open.
-        // `queue_size` carries the
-        // client-requested `queueSize` whether or not pipeline mode is
-        // enabled (pvxs `op->limit = qSize` is honoured for plain
-        // monitors too, servermon.cpp:533-543) — the subscriber reads it
-        // as the per-op squash threshold. `server_filter` reflects
-        // whether a non-empty `_filter` chain was present. `dbe` is the
-        // resolved `record._options.DBE` value-class mask, read here once
-        // so no source re-parses it.
-        let monitor_options = if kind == OpKind::Monitor {
-            crate::server_native::source::MonitorOptions {
-                pipeline: pipeline_opt.is_some(),
-                queue_size: negotiated_limit,
-                server_filter: !monitor_filters.is_empty(),
-                dbe: crate::server_native::source::MonitorOptions::resolve_dbe(
-                    req_value.as_deref(),
-                ),
-            }
-        } else {
-            crate::server_native::source::MonitorOptions::default()
-        };
-
-        // Capture the source's pipeline-window
-        // watermark levels at INIT so the subscriber loop (LOW) and the
-        // ACK dispatch (HIGH) evaluate the same `(low, high)` against the
-        // shared hysteresis flag. pvxs `servermon.cpp:332-333`: the
-        // pipeline `ackAny`/`ackAt` threshold caps those levels at
-        // `ackAt - 1`. Clamping here, once, is what makes both crossings
-        // honor `ackAny` identically (the subscriber loop reads the
-        // value threaded out of this `OpState`, not a fresh source read).
-        let monitor_wm = if kind == OpKind::Monitor {
-            clamp_watermarks(
-                source.monitor_watermarks(&ch.name).await,
-                pipeline_opt.as_ref().map(|p| p.ack_at),
-            )
-        } else {
-            None
-        };
-
-        // pvxs runs the SOURCE's `record._options` read at the top of
-        // `onSubscribe` — before `connect()` emits the INIT reply — through the
-        // THROWING `Value::as<T>()` (`ioc/singlesource.cpp:117-140`). An option
-        // whose storage no `copyOut` arm converts raises `NoConvert`, nothing
-        // catches it on the way out of `handle_MONITOR`, and
-        // `conn.cpp:277-282` calls `bev.reset()`. That failing half of
-        // `onSubscribe` is its own hook here, `check_monitor_request`, run
-        // before the subscription opens. (R9-35.)
-        //
-        // DEVIATION from C++, deliberate — CBUG-C2. QSRV's `bev.reset()` is a
-        // per-operation failure escalated to a transport reset: one client's
-        // malformed `record._options` drops the shared TCP circuit, and with it
-        // every OTHER channel multiplexed on it. Through a gateway that is one
-        // user's field typo disconnecting every other user. So the hook's `Err`
-        // is an `OpError`, answered here the same way as the pvRequest-mask
-        // failure above: an INIT reply carrying an error `Status`, the op left
-        // unregistered, the circuit and its other channels untouched. This is
-        // also what pvxs's OWN library source does for the same throw
-        // (`sharedpv.cpp:94-101` catches around `connect()` and calls
-        // `conn->error(msg)`); only QSRV's sources leave it bare.
-        if kind == OpKind::Monitor {
-            let init_ctx = crate::server_native::source::ChannelContext {
-                peer,
-                creds: cred.clone(),
-                pv_request: req_value.clone(),
-                log: Default::default(),
-            };
-            let checked = source
-                .access_gate()
-                .check_with_roles(
-                    &ch.name,
-                    &init_ctx.creds.host,
-                    &init_ctx.creds.account,
-                    &init_ctx.creds.roles,
-                    &init_ctx.creds.method,
-                    &init_ctx.creds.authority,
-                )
-                .await;
-            if let Err(e) = source.check_monitor_request(&checked, &init_ctx).await {
-                send_chan_op_error(&chan_tx, kind, ioid, subcmd, e.wire_status(), order).await?;
-                return Ok(());
-            }
-            // R10-37: the source's `onSubscribe` diagnostics are INIT-time.
-            // pvxs records them INSIDE `onSubscribe` — `singlesource.cpp:129`'s
-            // `record._options.DBE=… selects empty mask` is written before
-            // `connect()` emits the INIT reply — so the client sees the
-            // CMD_MESSAGE ahead of that reply. Draining here, before the
-            // reply is built, is pvxs's order. Only on the Ok path: the failing
-            // DBE returns above with an error INIT reply, and pvxs's throw
-            // likewise happens before its logRemote, so it logs nothing either.
-            flush_remote_log(&init_ctx.log, ioid, order, &chan_tx).await;
-        }
-
-        let op = OpState {
-            intro: intro.clone(),
+        let initial_nack = parse_monitor_init_nack(kind, subcmd, &mut cur, inbound_order)?;
+        let init = OpInit {
             kind,
-            monitor_started: false,
-            monitor_end: None,
-            mask,
-            monitor_window,
-            monitor_window_notify,
-            monitor_wm,
-            monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            monitor_op_id: next_op_id(),
-            monitor_filters,
-            pv_request: req_value,
-            monitor_options,
-            data_task_end: None,
-            monitor_start_ctl: None,
-            exec_state: ExecState::Idle,
-            last_request: false,
-            put_sink: None,
-        };
-
-        // A PUT's source may hold one target for every PUT of the op. Its
-        // open, access check included, runs off this loop: one that finishes
-        // on its first poll is answered here, one that waits parks the op
-        // until it finishes, so a slow source holds up no other op on the
-        // connection.
-        if kind == OpKind::Put {
-            let ctx = crate::server_native::source::ChannelContext {
-                peer,
-                creds: cred.clone(),
-                pv_request: op.pv_request.clone(),
-                log: Default::default(),
-            };
-            let open = put_open(
-                source.clone(),
-                ch.name.clone(),
-                intro.clone(),
-                req_desc,
-                ctx,
-            );
-            let (ready_tx, op_id) = (park.ready_tx.clone(), op.monitor_op_id);
-            let deliver = move |opened: Option<PutOpen>| {
-                let _ = ready_tx.send(ParkReady::PutOpen(PutOpened {
-                    sid,
-                    ioid,
-                    op_id,
-                    opened: opened.unwrap_or_else(PutOpen::unanswered),
-                }));
-            };
-            return match poll_once_or_spawn(reactor, open, deliver) {
-                Ok(opened) => {
-                    answer_put_open(
-                        &mut ch,
-                        &chan_tx,
-                        op,
-                        ioid,
-                        subcmd,
-                        opened.unwrap_or_else(PutOpen::unanswered),
-                        ReplyEncoding {
-                            order,
-                            config,
-                            types: encode_cache,
-                        },
-                    )
-                    .await
-                }
-                Err(wait) => {
-                    ch.park(
-                        ioid,
-                        ParkedOp {
-                            parked_for: ParkedFor::Open(Box::new(op)),
-                            kind,
-                            subcmd,
-                            wait: Some(wait),
-                        },
-                    );
-                    Ok(())
-                }
-            };
-        }
-
-        // Subscribe at INIT (pvxs `onSubscribe` registers the upstream at
-        // INIT, servermon.cpp:591), so posts arriving in the INIT->START window
-        // are accrued into the op's bounded FIFO rather than lost, and answer
-        // the INIT with how the open went. Like a PUT's open, one that waits
-        // parks the op until it finishes.
-        if kind == OpKind::Monitor {
-            let host = MonitorHost {
-                chan_tx: chan_tx.clone(),
-                peer,
-                cred,
-                mon_fin_tx,
-                out_order,
-            };
-            let args = host.subscriber_args(&ch, &op, ioid);
-            let (ready_tx, op_id) = (park.ready_tx.clone(), op.monitor_op_id);
-            let deliver = move |outcome: Option<SubscribeOutcome>| {
-                let _ = ready_tx.send(ParkReady::MonitorOpen(Box::new(MonitorOpened {
-                    sid,
-                    ioid,
-                    op_id,
-                    outcome: outcome.unwrap_or_else(SubscribeOutcome::unanswered),
-                })));
-            };
-            return match poll_once_or_spawn(reactor, args.open(), deliver) {
-                Ok(outcome) => {
-                    answer_monitor_open(
-                        &mut ch,
-                        op,
-                        args,
-                        subcmd,
-                        outcome.unwrap_or_else(SubscribeOutcome::unanswered),
-                        ReplyEncoding {
-                            order,
-                            config,
-                            types: encode_cache,
-                        },
-                    )
-                    .await
-                }
-                Err(wait) => {
-                    ch.park(
-                        ioid,
-                        ParkedOp {
-                            parked_for: ParkedFor::Open(Box::new(op)),
-                            kind,
-                            subcmd,
-                            wait: Some(wait),
-                        },
-                    );
-                    Ok(())
-                }
-            };
-        }
-
-        ch.insert_op(ioid, op);
-        let buf = init_reply_frame(
-            chan_tx.frame(),
-            &mut ch,
-            kind,
+            sid,
             ioid,
             subcmd,
-            &intro,
-            &mut ReplyEncoding {
+            req_desc,
+            req_value,
+            initial_nack,
+        };
+
+        // An RPC needs no prototype (`serverget.cpp:402`), so it never waits
+        // for one.
+        let intro = if kind == OpKind::Rpc {
+            Arc::new(FieldDesc::Variant)
+        } else {
+            match channel_intro(reactor, &mut ch, park) {
+                std::task::Poll::Ready(Some(intro)) => intro,
+                std::task::Poll::Ready(None) => {
+                    return refuse_untyped_init(&ch, &chan_tx, &init, order).await;
+                }
+                std::task::Poll::Pending => {
+                    ch.park_for_intro(ioid, IntroRequest::Init(init));
+                    return Ok(());
+                }
+            }
+        };
+
+        return open_op(
+            reactor,
+            init,
+            intro,
+            ch,
+            &chan_tx,
+            ReplyEncoding {
                 order,
                 config,
                 types: encode_cache,
             },
-        );
-        // Attribute the op INIT reply to the channel (pvxs
-        // `chan->statTx += enqueueTxBody(cmd)`, serverget.cpp:124).
-        let _ = chan_tx.send(buf).await;
-        return Ok(());
+            out_order,
+            mon_fin_tx,
+            park,
+        )
+        .await;
     }
 
     // Data phase
@@ -8975,7 +9730,14 @@ async fn handle_op(
         None => {
             // silently drop — pvxs serverget.cpp:423-428 returns without reply here
             // to handle the DESTROY_REQUEST/in-flight-frame race.
-            return Ok(());
+            return drop_unowned_exec(
+                kind,
+                subcmd,
+                ch.ended_put_type(ioid),
+                &mut cur,
+                inbound_order,
+                decode_cache,
+            );
         }
     };
 
@@ -9012,7 +9774,7 @@ async fn handle_op(
                 scratch: None,
             };
             let exec_fin_tx_task = exec_fin_tx.clone();
-            let end = poll_inline_or_spawn(reactor, async move {
+            let run = poll_inline_or_spawn(reactor, async move {
                 // returns this op to `Idle` (via the read-loop owner)
                 // when the task ends, so a later explicit re-EXEC is accepted.
                 let exec_fin_guard = ExecFinishGuard::new(exec_fin_tx_task, exec_fin);
@@ -9022,98 +9784,39 @@ async fn handle_op(
                     pv_request: init_pv_request_t,
                     log: Default::default(),
                 };
-                let checked = src
-                    .access_gate()
-                    .check_with_roles(
-                        &pv_name,
-                        &ctx.creds.host,
-                        &ctx.creds.account,
-                        &ctx.creds.roles,
-                        &ctx.creds.method,
-                        &ctx.creds.authority,
-                    )
-                    .await;
-                // a panic in the user GET handler becomes a
-                // data-phase error reply instead of skipping the reply below.
                 let op_log = ctx.log.clone();
-                let got = match catch_handler_panic(src.try_read_flat_checked(checked, ctx)).await {
+                let read = async {
+                    let checked = check_access(&src, &pv_name, &ctx).await;
+                    src.try_read_flat_checked(checked, ctx).await
+                };
+                let got = match catch_handler_panic(read).await {
                     Ok(Ok(v)) => Ok(v),
                     Ok(Err(e)) => Err(e.wire_status()),
                     Err(msg) => Err(Status::error(msg.to_string())),
                 };
-                flush_remote_log(&op_log, ioid, order, &tx_clone).await;
-                let read = match got {
-                    Ok(v) => v,
-                    Err(status) => {
-                        exec_fin_guard
-                            .reply_error(&tx_clone, OpKind::Get, ioid, subcmd, status, order)
-                            .await;
-                        return;
-                    }
-                };
-                // source-side mismatch gate. A flat read the opened type
-                // does not fit is refused as its tree would be, by the tree
-                // gate.
-                use crate::server_native::source::FlatRead;
-                let read = match read {
-                    FlatRead::Flat(v) if v.fits(&intro_t) => FlatRead::Flat(v),
-                    other => FlatRead::Tree(other.into_tree()),
-                };
-                let mismatch = match &read {
-                    FlatRead::Flat(_) => None,
-                    FlatRead::Tree(read) => {
-                        crate::pvdata::value_matches_descriptor(&read.value, &intro_t).err()
-                    }
-                };
-                if let Some(e) = mismatch {
-                    exec_fin_guard
-                        .reply_error(
-                            &tx_clone,
-                            OpKind::Get,
-                            ioid,
-                            subcmd,
-                            Status::error(format!(
-                                "source value does not match opened descriptor: {e}"
-                            )),
-                            order,
+                exec_fin_guard
+                    .reply(&tx_clone, move |tx| {
+                        got.and_then(|read| {
+                            read_reply(
+                                tx,
+                                OpKind::Get,
+                                ioid,
+                                subcmd,
+                                &intro_t,
+                                &mask_t,
+                                read,
+                                order,
+                            )
+                        })
+                        .map_or_else(
+                            |status| ExecReply::error(OpKind::Get, ioid, subcmd, status, order),
+                            ExecReply::done,
                         )
-                        .await;
-                    return;
-                }
-                let mut payload = tx_clone.frame();
-                payload.put_u32(ioid, order);
-                payload.put_u8(subcmd);
-                Status::ok().write_into(order, &mut payload);
-                // pvxs `serverget.cpp:104`: `to_wire_valid(R, value, &pvMask)`
-                // — the leaves the source assigned into the reply value, not
-                // every leaf the request selected.
-                match &read {
-                    FlatRead::Flat(v) => {
-                        let changed = v.wire_changed(&mask_t);
-                        changed.write_into(order, &mut payload);
-                        v.encode_with_bitset(&changed, order, &mut payload);
-                    }
-                    FlatRead::Tree(read) => {
-                        let changed =
-                            source_read_changed_bitset(&intro_t, &mask_t, read.marked.as_ref());
-                        changed.write_into(order, &mut payload);
-                        crate::pvdata::encode::encode_pv_field_with_bitset(
-                            &read.value,
-                            &intro_t,
-                            &changed,
-                            0,
-                            order,
-                            &mut payload,
-                        );
-                    }
-                }
-                let buf = payload.seal(true, order, Command::Get.code());
-                // Successful GET data reply: a last_request op is cleaned up by
-                // the completion owner (pvxs serverget.cpp:112-114). Every
-                // error path above returned before reaching here.
-                exec_fin_guard.reply(&tx_clone, buf, true).await;
+                        .after(&op_log, ioid, order)
+                    })
+                    .await
             });
-            finish_exec_data_task(&mut ch, ioid, subcmd, end);
+            finish_exec_data_task(&mut ch, ioid, subcmd, run);
         }
         OpKind::Put => {
             // pvxs `serverget.cpp:364` derives `isput = cmd!=CMD_GET
@@ -9157,7 +9860,7 @@ async fn handle_op(
                     scratch: None,
                 };
                 let exec_fin_tx_task = exec_fin_tx.clone();
-                let end = poll_inline_or_spawn(reactor, async move {
+                let run = poll_inline_or_spawn(reactor, async move {
                     let exec_fin_guard = ExecFinishGuard::new(exec_fin_tx_task, exec_fin);
                     let ctx = crate::server_native::source::ChannelContext {
                         peer,
@@ -9165,69 +9868,48 @@ async fn handle_op(
                         pv_request: init_pv_request_t,
                         log: Default::default(),
                     };
-                    let checked = src
-                        .access_gate()
-                        .check_with_roles(
-                            &pv_name,
-                            &ctx.creds.host,
-                            &ctx.creds.account,
-                            &ctx.creds.roles,
-                            &ctx.creds.method,
-                            &ctx.creds.authority,
-                        )
-                        .await;
-                    // a panic in the user GET (PUT readback)
-                    // handler becomes a data-phase error reply instead of
-                    // skipping the reply below. An op with a sink reads back
-                    // through it, in the type it gave the op.
+                    // An op with a sink reads back through it, in the type it
+                    // gave the op.
                     let op_log = ctx.log.clone();
-                    let got = match put_sink {
-                        Some(sink) => {
-                            let mut sink = sink.0.lock_owned().await;
-                            match catch_handler_panic(sink.get(checked, ctx)).await {
-                                Ok(Ok(v)) => Ok(v),
-                                Ok(Err(e)) => Err(e.wire_status()),
-                                Err(msg) => Err(Status::error(msg.to_string())),
+                    let read = async {
+                        let checked = check_access(&src, &pv_name, &ctx).await;
+                        match put_sink {
+                            Some(sink) => {
+                                let mut sink = sink.0.lock_owned().await;
+                                sink.get(checked, ctx).await.map_err(|e| e.wire_status())
                             }
-                        }
-                        None => match catch_handler_panic(src.read_checked(checked, ctx)).await {
-                            Ok(Some(v)) => Ok(v),
-                            Ok(None) => Err(Status::error("PV not found")),
-                            Err(msg) => Err(Status::error(msg.to_string())),
-                        },
-                    };
-                    flush_remote_log(&op_log, ioid, order, &tx_clone).await;
-                    let read = match got {
-                        Ok(v) => v,
-                        Err(status) => {
-                            exec_fin_guard
-                                .reply_error(&tx_clone, OpKind::Put, ioid, subcmd, status, order)
-                                .await;
-                            return;
+                            None => src
+                                .read_checked(checked, ctx)
+                                .await
+                                .ok_or_else(|| Status::error("PV not found")),
                         }
                     };
-                    let mut payload = tx_clone.frame();
-                    payload.put_u32(ioid, order);
-                    payload.put_u8(subcmd);
-                    Status::ok().write_into(order, &mut payload);
-                    let changed =
-                        source_read_changed_bitset(&intro_t, &mask_t, read.marked.as_ref());
-                    changed.write_into(order, &mut payload);
-                    crate::pvdata::encode::encode_pv_field_with_bitset(
-                        &read.value,
-                        &intro_t,
-                        &changed,
-                        0,
-                        order,
-                        &mut payload,
-                    );
-                    let buf = payload.seal(true, order, Command::Put.code());
-                    // Successful PUT/Get readback reply (subcmd & 0x40): a
-                    // last_request op is cleaned up by the completion owner;
-                    // every error path above returned before reaching here.
-                    exec_fin_guard.reply(&tx_clone, buf, true).await;
+                    let got = catch_handler_panic(read)
+                        .await
+                        .unwrap_or_else(|msg| Err(Status::error(msg)));
+                    exec_fin_guard
+                        .reply(&tx_clone, move |tx| {
+                            got.and_then(|read| {
+                                read_reply(
+                                    tx,
+                                    OpKind::Put,
+                                    ioid,
+                                    subcmd,
+                                    &intro_t,
+                                    &mask_t,
+                                    FlatRead::Tree(read),
+                                    order,
+                                )
+                            })
+                            .map_or_else(
+                                |status| ExecReply::error(OpKind::Put, ioid, subcmd, status, order),
+                                ExecReply::done,
+                            )
+                            .after(&op_log, ioid, order)
+                        })
+                        .await
                 });
-                finish_exec_data_task(&mut ch, ioid, subcmd, end);
+                finish_exec_data_task(&mut ch, ioid, subcmd, run);
                 return Ok(());
             }
             // PUT EXEC (subcmd & 0x40 == 0): read bitset (which
@@ -9242,8 +9924,7 @@ async fn handle_op(
             // marked. Decode with the changed-BitSet so exactly the
             // present fields are consumed (pvData spec §5.4 bit
             // numbering).
-            let changed = BitSet::decode(&mut cur, inbound_order)
-                .map_err(|e| PvaError::Decode(e.to_string()))?;
+            //
             // pvxs `serverget.cpp:488-492` calls `onPut` immediately
             // on every CMD_PUT !init — the client's autoExec setting
             // is purely a client-side timing knob (clientget.cpp:213)
@@ -9258,16 +9939,8 @@ async fn handle_op(
                 Some((d, v)) if Arc::ptr_eq(&d, &intro) => v,
                 _ => crate::pvdata::encode::default_value_for(&intro),
             };
-            decode_pv_field_with_bitset_into(
-                &mut delta,
-                &intro,
-                &changed,
-                0,
-                &mut cur,
-                inbound_order,
-                decode_cache,
-            )
-            .map_err(|e| PvaError::Decode(format!("PUT requires a value payload: {e}")))?;
+            let changed =
+                decode_put_exec(&mut delta, &intro, &mut cur, inbound_order, decode_cache)?;
             let pv_name = ch.name.clone();
             // spawn PUT exec — put_delta_checked can be slow.
             // Decode frame data synchronously (above) so the cursor is
@@ -9294,7 +9967,7 @@ async fn handle_op(
                 scratch: None,
             };
             let exec_fin_tx_task = exec_fin_tx.clone();
-            let end = poll_inline_or_spawn(reactor, async move {
+            let run = poll_inline_or_spawn(reactor, async move {
                 let mut exec_fin_guard = ExecFinishGuard::new(exec_fin_tx_task, exec_fin);
                 let ctx = crate::server_native::source::ChannelContext {
                     peer,
@@ -9307,70 +9980,49 @@ async fn handle_op(
                 // `groupsource.cpp:560` / `iocsource.cpp:447` warn from
                 // inside the PUT and reply afterwards).
                 let op_log = ctx.log.clone();
-                let result = {
-                    let checked = src
-                        .access_gate()
-                        .check_with_roles(
-                            &pv_name,
-                            &ctx.creds.host,
-                            &ctx.creds.account,
-                            &ctx.creds.roles,
-                            &ctx.creds.method,
-                            &ctx.creds.authority,
-                        )
-                        .await;
-                    // a panic in the user PUT handler becomes an
-                    // error reply instead of skipping the reply below.
+                let put = async {
+                    let checked = check_access(&src, &pv_name, &ctx).await;
                     match put_sink {
                         Some(sink) => {
                             let mut sink = sink.0.lock_owned().await;
-                            catch_handler_panic(sink.put(checked, changed, &delta, ctx)).await
+                            sink.put(checked, changed, &delta, ctx).await
                         }
                         None => {
-                            catch_handler_panic(src.put_delta_checked(
-                                checked,
-                                intro_t.clone(),
-                                changed,
-                                &delta,
-                                ctx,
-                            ))
-                            .await
+                            src.put_delta_checked(checked, intro_t.clone(), changed, &delta, ctx)
+                                .await
                         }
                     }
-                    .map_err(|e| OpError::failed(e))
-                    .and_then(|r| r)
                 };
+                let result = catch_handler_panic(put)
+                    .await
+                    .map_err(OpError::failed)
+                    .and_then(|r| r);
                 // Source borrow released — send the scratch home with the
                 // completion signal (every later exit path goes through
                 // the guard's Drop).
                 exec_fin_guard.set_scratch((intro_t.clone(), delta));
-                flush_remote_log(&op_log, ioid, order, &tx_clone).await;
-                let mut payload = tx_clone.frame();
-                payload.put_u32(ioid, order);
-                payload.put_u8(subcmd);
-                // `replied_ok` mirrors the single status word written below:
-                // pvxs `ServerGPR::doReply` decides the op disposition from
-                // `sts.isSuccess()` (serverget.cpp:86-116). A successful
-                // last_request PUT is cleaned up by the completion
-                // owner; an error reply keeps the op Idle with the sticky
-                // marker for a later EXEC.
                 // This is the EXEC-only leg: the 0x40 readback returned at
                 // the top of the arm, so a PUT reply here is a bare status
                 // word and the readback has exactly one framing owner.
-                let replied_ok = match result {
-                    Ok(()) => {
-                        Status::ok().write_into(order, &mut payload);
-                        true
-                    }
-                    Err(e) => {
-                        e.wire_status().write_into(order, &mut payload);
-                        false
-                    }
-                };
-                let buf = payload.seal(true, order, Command::Put.code());
-                exec_fin_guard.reply(&tx_clone, buf, replied_ok).await;
+                exec_fin_guard
+                    .reply(&tx_clone, move |tx| {
+                        match result {
+                            Ok(()) => {
+                                let mut payload = tx.frame();
+                                payload.put_u32(ioid, order);
+                                payload.put_u8(subcmd);
+                                Status::ok().write_into(order, &mut payload);
+                                ExecReply::done(payload.seal(true, order, Command::Put.code()))
+                            }
+                            Err(e) => {
+                                ExecReply::error(OpKind::Put, ioid, subcmd, e.wire_status(), order)
+                            }
+                        }
+                        .after(&op_log, ioid, order)
+                    })
+                    .await
             });
-            finish_exec_data_task(&mut ch, ioid, subcmd, end);
+            finish_exec_data_task(&mut ch, ioid, subcmd, run);
         }
         OpKind::Monitor => {
             // pvxs `servermon.cpp:643-708` splits the data-phase MONITOR
@@ -9428,81 +10080,42 @@ async fn handle_op(
             // ACK refill — applied BEFORE START/STOP to match pvxs order
             // (servermon.cpp:643-689 applies ACK refill then START/STOP, so
             // `onHighMark` precedes `onStart` for a well-formed combined
-            // frame). The ACK count was validated above; here we add it to the
-            // pipeline window and pulse the notify so a paused subscriber wakes
-            // and resumes emission. ACKs can arrive before OR after the START —
-            // we always honour them.
+            // frame). The ACK count was validated above. ACKs can arrive
+            // before OR after the START — we always honour them.
             if let Some(ack_count) = ack_count {
-                // fire HIGH (resume) from the ACK path —
-                // pvxs `servermon.cpp:653-666` fires `onHighMark` when
-                // ACKs add enough credit. A gateway source that paused
-                // its single upstream monitor on LOW receives no further
-                // events while paused, so the event-loop HIGH check could
-                // never re-fire; the resume MUST be driven by the credit
-                // refill here. `fire_high` (the crossing's ordering
-                // token) is computed under the `op` borrow, then the
-                // callback runs after it is dropped so `source` can
-                // borrow `ch.name` freely.
-                let mut fire_high: Option<(u64, u64)> = None;
-                if let Some(op) = ch.ops().get(&ioid) {
-                    if let (Some(w), Some(n)) = (
-                        op.monitor_window.as_ref(),
-                        op.monitor_window_notify.as_ref(),
-                    ) {
-                        // pvxs `servermon.cpp:653` refills a `size_t`
-                        // window (`op->window += nack`) and tests that SAME
-                        // post-add value against `op->high`. Mirror it with
-                        // a SATURATING add: a raw `AtomicU32::fetch_add`
-                        // wraps past `u32::MAX`, leaving the stored credit
-                        // (which `acquire` decrements) far below the value
-                        // the HIGH-watermark check computed in `usize` — the
-                        // two then disagree on how much credit exists. An
-                        // un-acked window above `u32::MAX` is nonsensical
-                        // (it counts in-flight monitor updates), so capping
-                        // is strictly safer than wrapping and keeps the
-                        // stored window and the watermark decision derived
-                        // from one number.
-                        let w_now = refill_monitor_window(w, n, ack_count);
-                        // HIGH fires once per crossing: the refilled
-                        // window stands above `high`. `cross_watermark`
-                        // both checks-and-marks the crossing and mints the
-                        // ordering token in one CAS, returning `Some(seq)`
-                        // exactly on the below→above edge. The companion
-                        // LOW (event loop) crosses back when a DATA
-                        // emission drains to `<= low`. The check uses the
-                        // saturated `w_now` — the same value now stored —
-                        // so credit and watermark cannot diverge.
-                        if let Some((_lo, hi)) = op.monitor_wm {
-                            if w_now as usize > hi {
-                                fire_high = cross_watermark(&op.monitor_wm_seq, true)
-                                    .map(|seq| (seq, op.monitor_op_id));
-                            }
-                        }
+                // HIGH (resume) fires from the ACK path — pvxs
+                // `servermon.cpp:653-666` fires `onHighMark` when ACKs add
+                // enough credit. A gateway source that paused its single
+                // upstream monitor on LOW receives no further events while
+                // paused, so the subscriber could never fire it.
+                if let Some(op) = ch.ops().get(&ioid)
+                    && let Some(w) = op.monitor_window.as_ref()
+                {
+                    op.refill_window(ack_count);
+                    if let Some(levels) = op.monitor_wm {
+                        settle_watermark(w, levels, &op.monitor_wm_seq, |kind, seq| {
+                            // This connection's credential context, so a
+                            // gateway scopes the resume to the firing
+                            // credential's own upstream cache layer.
+                            // `pv_request` is irrelevant to cache selection,
+                            // so it is omitted.
+                            let wm_ctx = crate::server_native::source::ChannelContext {
+                                peer,
+                                creds: cred.clone(),
+                                pv_request: None,
+                                log: Default::default(),
+                            };
+                            source.notify_watermark(
+                                &ch.name,
+                                &wm_ctx,
+                                crate::server_native::source::WatermarkEvent {
+                                    op_id: op.monitor_op_id,
+                                    seq,
+                                    kind,
+                                },
+                            );
+                        });
                     }
-                }
-                if let Some((seq, op_id)) = fire_high {
-                    // thread this connection's
-                    // credential context so a gateway scopes the resume to
-                    // the firing credential's own upstream cache layer, the
-                    // crossing `seq` so it orders this op's transitions, and
-                    // `op_id` so it releases THIS op's pause vote (not a
-                    // co-subscriber's). `pv_request` is irrelevant to cache
-                    // selection, so it is omitted.
-                    let wm_ctx = crate::server_native::source::ChannelContext {
-                        peer,
-                        creds: cred.clone(),
-                        pv_request: None,
-                        log: Default::default(),
-                    };
-                    source.notify_watermark(
-                        &ch.name,
-                        &wm_ctx,
-                        crate::server_native::source::WatermarkEvent {
-                            op_id,
-                            seq,
-                            kind: crate::server_native::source::WatermarkKind::Resume,
-                        },
-                    );
                 }
             }
 
@@ -9588,99 +10201,73 @@ async fn handle_op(
                 scratch: None,
             };
             let exec_fin_tx_task = exec_fin_tx.clone();
-            let end = poll_inline_or_spawn(reactor, async move {
+            let run = poll_inline_or_spawn(reactor, async move {
                 let exec_fin_guard = ExecFinishGuard::new(exec_fin_tx_task, exec_fin);
-                let rpc_checked = src
-                    .access_gate()
-                    .check_with_roles(
-                        &pv_name,
-                        &rpc_ctx_val.creds.host,
-                        &rpc_ctx_val.creds.account,
-                        &rpc_ctx_val.creds.roles,
-                        &rpc_ctx_val.creds.method,
-                        &rpc_ctx_val.creds.authority,
-                    )
-                    .await;
-                // a panic in the user RPC handler becomes an error
-                // reply instead of skipping the reply below.
                 let op_log = rpc_ctx_val.log.clone();
-                let result = catch_handler_panic(src.rpc_checked(
-                    rpc_checked,
-                    req_desc,
-                    req_value,
-                    rpc_ctx_val,
-                ))
-                .await
-                .map_err(|e| OpError::failed(e))
-                .and_then(|r| r);
-                flush_remote_log(&op_log, ioid, order, &tx_clone).await;
-
-                let mut payload = tx_clone.frame();
-                payload.put_u32(ioid, order);
-                // pvxs `serverget.cpp:83` echoes the request subcmd.
-                payload.put_u8(subcmd);
-                // `replied_ok` mirrors the status word written below; pvxs
-                // `ServerGPR::doReply` cleans up a last_request RPC only after
-                // success and otherwise returns it to Idle (serverget.cpp:86-116).
-                let replied_ok = match result {
-                    // pvxs `serverget.cpp:105-109`:
-                    //     auto type = Value::Helper::desc(value);
-                    //     to_wire(R, type);
-                    //     if(value) to_wire_full(R, value);
-                    // — the descriptor is ALWAYS written, the value body only
-                    // when the reply carries one. `ExecOp::reply()` (the
-                    // no-argument overload, `srvcommon.h:108`) replies with a
-                    // default-constructed `Value`, so `desc()` is `nullptr`
-                    // and `to_wire(Buf&, const FieldDesc*)` writes the single
-                    // `0xFF` NULL type code (`dataencode.cpp:29-33`).
-                    Ok(RpcReply::Empty) => {
-                        Status::ok().write_into(order, &mut payload);
-                        payload.put_u8(crate::pvdata::encode::TAG_NULL);
-                        true
-                    }
-                    Ok(RpcReply::Value(resp_desc, resp_value)) => {
-                        Status::ok().write_into(order, &mut payload);
-                        // Spawned task cannot hold &mut EncodeTypeCache; use inline
-                        // encode_type_desc (no cache) for RPC responses.
-                        encode_type_desc(&resp_desc, order, &mut payload);
-                        encode_pv_field(&resp_value, &resp_desc, order, &mut payload);
-                        true
-                    }
-                    Err(e) => {
-                        e.wire_status().write_into(order, &mut payload);
-                        false
-                    }
+                let call = async {
+                    let checked = check_access(&src, &pv_name, &rpc_ctx_val).await;
+                    src.rpc_checked(checked, req_desc, req_value, rpc_ctx_val)
+                        .await
                 };
-                let buf = payload.seal(true, order, Command::Rpc.code());
-                exec_fin_guard.reply(&tx_clone, buf, replied_ok).await;
+                let result = catch_handler_panic(call)
+                    .await
+                    .map_err(OpError::failed)
+                    .and_then(|r| r);
+                exec_fin_guard
+                    .reply(&tx_clone, move |tx| {
+                        match result {
+                            Ok(reply) => {
+                                let mut payload = tx.frame();
+                                payload.put_u32(ioid, order);
+                                // pvxs `serverget.cpp:83` echoes the request subcmd.
+                                payload.put_u8(subcmd);
+                                Status::ok().write_into(order, &mut payload);
+                                // pvxs `serverget.cpp:105-109`:
+                                //     auto type = Value::Helper::desc(value);
+                                //     to_wire(R, type);
+                                //     if(value) to_wire_full(R, value);
+                                // — the descriptor is ALWAYS written, the value
+                                // body only when the reply carries one.
+                                // `ExecOp::reply()` (the no-argument overload,
+                                // `srvcommon.h:108`) replies with a
+                                // default-constructed `Value`, so `desc()` is
+                                // `nullptr` and `to_wire(Buf&, const FieldDesc*)`
+                                // writes the single `0xFF` NULL type code
+                                // (`dataencode.cpp:29-33`).
+                                match reply {
+                                    RpcReply::Empty => {
+                                        payload.put_u8(crate::pvdata::encode::TAG_NULL);
+                                    }
+                                    RpcReply::Value(desc, value) => {
+                                        // Inline, not through the connection's
+                                        // EncodeTypeCache: that is the read loop's.
+                                        encode_type_desc(&desc, order, &mut payload);
+                                        encode_pv_field(&value, &desc, order, &mut payload);
+                                    }
+                                }
+                                ExecReply::done(payload.seal(true, order, Command::Rpc.code()))
+                            }
+                            Err(e) => {
+                                ExecReply::error(OpKind::Rpc, ioid, subcmd, e.wire_status(), order)
+                            }
+                        }
+                        .after(&op_log, ioid, order)
+                    })
+                    .await
             });
-            finish_exec_data_task(&mut ch, ioid, subcmd, end);
-        }
-        // GET_FIELD has its own handler (`handle_get_field`) and is never
-        // dispatched into `handle_op`.
-        OpKind::GetField => {
-            unreachable!("GET_FIELD is routed to its own handler, not handle_op")
+            finish_exec_data_task(&mut ch, ioid, subcmd, run);
         }
     }
     Ok(())
 }
 
-/// Returns `Some(AbortOnDrop)` when a slow-path task was spawned so the
-/// caller can store it for connection-lifetime abort on teardown.
-#[allow(clippy::too_many_arguments)] // the `reactor` capability is the 8th
 async fn handle_get_field(
     reactor: &epics_base_rs::runtime::task::Reactor,
     frame: &Frame,
     tx: &SrvTx,
     channels: &mut ChannelTable,
     order: ByteOrder,
-    peer: SocketAddr,
-    cred: &Arc<ClientCredentials>,
-    // data-phase-completion sender (see [`handle_op`]). The slow-path
-    // introspection task installs an `ExecFinishGuard` so the read-loop
-    // owner releases the reserved GET_FIELD IOID once the reply is sent
-    // (or the task is aborted by DESTROY / teardown).
-    exec_fin_tx: &mpsc::UnboundedSender<ExecFinished>,
+    park: &ParkCtx<'_>,
 ) -> PvaResult<()> {
     // Inbound payload decodes with the frame's own header order (pvxs
     // latches `peerBE` per received message, conn.cpp:195-198); `order`
@@ -9711,18 +10298,7 @@ async fn handle_get_field(
     // unexpected traffic on a busy IOID, and (b) leave the original
     // op's state untouched but with the wire conversation polluted.
     // Match pvxs: reject IOID-reuse via the same silent path.
-    let chan = match channels.get(&sid) {
-        Some(c) => c,
-        None => {
-            debug!(sid, ioid, "GET_FIELD on unknown SID: dropping");
-            return Ok(());
-        }
-    };
-    // pvxs rejects GET_FIELD when the IOID is already live on the
-    // connection (`opByIOID.find(ioid)!=end()`, serverintrospect.cpp:157).
-    // A reserved slow-path GET_FIELD op lives in `ch.ops` too (below), so a
-    // duplicate GET_FIELD frame for an in-flight introspection is caught by
-    // this same check rather than spawning a second task that double-replies.
+    // A GET_FIELD waiting for its descriptor holds its IOID too.
     if channels.ioid_live(ioid) {
         debug!(
             sid,
@@ -9730,131 +10306,62 @@ async fn handle_get_field(
         );
         return Ok(());
     }
+    let Some(mut ch) = channels.get_mut(&sid) else {
+        debug!(sid, ioid, "GET_FIELD on unknown SID: dropping");
+        return Ok(());
+    };
     // Attribute the GET_FIELD request and its reply to the channel
     // (pvxs serverintrospect.cpp:164 `chan->statRx += rxlen`, :45
-    // `ch->statTx += enqueueTxBody(CMD_GET_FIELD)`); both the cached
-    // fast-path reply and the spawned slow-path reply go through
-    // `chan_tx`.
-    chan.stat.add_op_rx(frame);
-    let chan_tx = ChannelTx::new(tx.clone(), chan.stat.clone());
-    if let Some(intro) = chan.introspection.clone() {
-        // Fast path: introspection already cached on the channel; reply
-        // inline. This completes synchronously before returning to the read
-        // loop, so there is no async window for a duplicate IOID to race —
-        // pvxs inserts+removes the introspect op within one `doReply` here
-        // too. No reservation needed.
-        let mut payload = Vec::new();
-        payload.put_u32(ioid, order);
-        Status::ok().write_into(order, &mut payload);
-        encode_type_desc(&intro, order, &mut payload);
-        let h = PvaHeader::application(true, order, Command::GetField.code(), payload.len() as u32);
-        let mut buf = Vec::new();
-        h.write_into(&mut buf);
-        buf.extend_from_slice(&payload);
-        let _ = chan_tx.send(buf).await;
-        return Ok(());
-    }
-
-    // Slow path: introspection not yet cached; fetch from the
-    // CREATE_CHANNEL-bound owner without blocking the read loop — not the
-    // top-level registry (pvxs serverchan.cpp:70-112 / src/server.cpp:100-112;
-    // see `handle_op`).
-    let pv_name = chan.name.clone();
-    let src = chan.source.clone();
-    let tx_clone = chan_tx.clone();
-    // introspect under the downstream connection's identity. pvxs builds
-    // the GET_FIELD ConnectOp with `conn->cred` (`serverintrospect.cpp:66`);
-    // a gateway must resolve the upstream type against THIS peer's
-    // credentials. `pv_request` is `None` — GET_FIELD carries no pvRequest.
-    let conn_ctx = crate::server_native::source::ChannelContext {
-        peer,
-        creds: cred.clone(),
-        pv_request: None,
-        log: Default::default(),
-    };
-    // The immutable borrow of `chan` ends here (all needed values cloned),
-    // so we can take the mutable borrow to reserve the IOID.
-
-    // Reserve the IOID as a real GET_FIELD op before spawning, mirroring
-    // pvxs setting the `ServerIntrospect` op to Executing in `opByIOID`
-    // (serverintrospect.cpp:164-178). The op carries no descriptor yet
-    // (that is what the introspection fetches); `last_request = true` so the
-    // `ExecFinished` owner removes it once the single reply is out
-    // (apply_exec_finish), and `data_task_end` (installed below) lets
-    // DESTROY_REQUEST / channel teardown end the in-flight task by
-    // dropping the op — the same lifecycle GET/PUT/RPC use.
-    let mut reserve = non_monitor_op_state(
-        Arc::new(FieldDesc::Variant),
-        OpKind::GetField,
-        BitSet::with_capacity(0),
-    );
-    reserve.exec_state = ExecState::Executing;
-    reserve.last_request = true;
-    let op_id = reserve.monitor_op_id;
-    let mut chan_mut = channels.get_mut(&sid).expect("SID presence verified above");
-    chan_mut.insert_op(ioid, reserve);
-
-    let exec_fin = ExecFinished {
-        sid,
-        ioid,
-        op_id,
-        success: false,
-        scratch: None,
-    };
-    let exec_fin_tx_task = exec_fin_tx.clone();
-    let end = poll_inline_or_spawn(reactor, async move {
-        // terminal finalizer — releases the reserved IOID on EVERY exit
-        // (reply sent, panic, or abort), like the GET/PUT/RPC exec tasks.
-        let exec_fin_guard = ExecFinishGuard::new(exec_fin_tx_task, exec_fin);
-        // GET_FIELD parks like every other op: pvxs routes it through the
-        // channel's own `onOp` (`serverintrospect.cpp:174-176`), so a
-        // closed `SharedPV` puts this introspect in `pending` too and
-        // answers when `open()` runs. The reserved IOID's end guard
-        // ends the wait if the channel or connection goes away first.
-        let intro = src.await_introspection(&pv_name, conn_ctx).await;
-        let mut payload = Vec::new();
-        payload.put_u32(ioid, order);
-        match intro {
-            Some(desc) => {
-                // pvxs `serverintrospect.cpp:38-42`: `ioid + status`
-                // then the descriptor, written only when non-null.
-                Status::ok().write_into(order, &mut payload);
-                encode_type_desc(&desc, order, &mut payload);
-            }
-            None => {
-                // A source that cannot supply a descriptor must reply
-                // `Status::Error` with NO descriptor — pvxs
-                // `ServerIntrospectControl::error` →
-                // `doReply(nullptr, Status::Error)`
-                // (`serverintrospect.cpp:83-87`), and the `if(type)`
-                // guard at `:41-42` omits the type word. Fabricating a
-                // `Variant` here (the old `unwrap_or`) reported success
-                // and taught the client a wrong type tree, so a later
-                // GET/PUT/MONITOR would decode against the wrong shape.
-                // The text is `~ServerIntrospectControl`'s
-                // (`serverintrospect.cpp:70-72`).
-                Status::error("Implicit Cancel".to_string()).write_into(order, &mut payload);
-            }
+    // `ch->statTx += enqueueTxBody(CMD_GET_FIELD)`).
+    ch.stat.add_op_rx(frame);
+    let chan_tx = ChannelTx::of(tx.clone(), &ch);
+    match channel_intro(reactor, &mut ch, park) {
+        std::task::Poll::Ready(desc) => {
+            reply_get_field(&ch, &chan_tx, ioid, desc.as_deref(), order).await;
         }
-        let h = PvaHeader::application(true, order, Command::GetField.code(), payload.len() as u32);
-        let mut buf = Vec::new();
-        h.write_into(&mut buf);
-        buf.extend_from_slice(&payload);
-        // GET_FIELD is one-shot: the flag is unread.
-        exec_fin_guard.reply(&tx_clone, buf, false).await;
-    });
-    // Install the end guard on the reserved op so DESTROY_REQUEST /
-    // teardown (which drop the op) end this task. `subcmd` is irrelevant
-    // here — `last_request` is already set on the reserved op above.
-    finish_exec_data_task(&mut chan_mut, ioid, 0, end);
+        std::task::Poll::Pending => ch.park_for_intro(ioid, IntroRequest::GetField),
+    }
     Ok(())
 }
 
-/// Per-channel op error reply. pvxs charges every error reply to the
+/// Answer a GET_FIELD. A source without a descriptor is an error with no
+/// type word (pvxs `serverintrospect.cpp:38-42`, `:70-72`, `:83-87`): a
+/// made-up type would have the client decode later values against it. A
+/// closed channel gives none of these, as with an INIT ([`refuse_init`]).
+async fn reply_get_field(
+    ch: &ChannelState,
+    chan_tx: &ChannelTx,
+    ioid: u32,
+    desc: Option<&FieldDesc>,
+    order: ByteOrder,
+) {
+    if ch.control.is_closed() {
+        return;
+    }
+    let mut payload = chan_tx.frame();
+    payload.put_u32(ioid, order);
+    match desc {
+        Some(desc) => {
+            Status::ok().write_into(order, &mut payload);
+            encode_type_desc(desc, order, &mut payload);
+        }
+        None => {
+            Status::error("Implicit Cancel".to_string()).write_into(order, &mut payload);
+        }
+    }
+    let buf = payload.seal(true, order, Command::GetField.code());
+    let _ = chan_tx.send(buf).await;
+}
+
+/// Refuse an INIT on `ch`; [`accept_init`] is the other answer one can get.
+/// A channel its source has closed gives neither: the DESTROY_CHANNEL on its
+/// way makes the client connect and ask again, where an error would end its
+/// op for good. pvxs charges every error reply to the
 /// owning channel's counter too (the reply leaves via the same
 /// `enqueueTxBody` → `chan->statTx` primitive as the success reply),
 /// so any error path on a resolved channel must go through `chan_tx`.
-async fn send_chan_op_error(
+async fn refuse_init(
+    ch: &ChannelState,
     chan_tx: &ChannelTx,
     kind: OpKind,
     ioid: u32,
@@ -9862,14 +10369,16 @@ async fn send_chan_op_error(
     status: Status,
     order: ByteOrder,
 ) -> PvaResult<()> {
-    let buf = build_op_error_frame(kind, ioid, subcmd, status, order);
-    let _ = chan_tx.send(buf).await;
+    if !ch.control.is_closed() {
+        let buf = build_op_error_frame(kind, ioid, subcmd, status, order);
+        let _ = chan_tx.send(buf).await;
+    }
     Ok(())
 }
 
 /// Encode a single op error reply frame (`kind` command, `ioid`,
-/// `subcmd`, error `Status`), shared by [`send_chan_op_error`] and
-/// [`ExecFinishGuard::reply_error`] so the two cannot drift on framing.
+/// `subcmd`, error `Status`), shared by [`refuse_init`] and
+/// [`ExecReply::error`] so the two cannot drift on framing.
 fn build_op_error_frame(
     kind: OpKind,
     ioid: u32,
@@ -9917,33 +10426,38 @@ fn build_message_frame(
 /// diagnostics (`ioc/groupsource.cpp:560`, `ioc/singlesource.cpp:129`,
 /// `ioc/iocsource.cpp:447`).
 ///
-/// The single owner of that transition: a source records, the
-/// connection emits. Called immediately after EVERY `ChannelSource` op
-/// call that carries an IOID and BEFORE that op's reply frame is
-/// enqueued, so a diagnostic always precedes the reply it qualifies —
-/// the order pvxs produces, where `logRemote` runs inside the source
-/// callback and the reply is sent when it returns.
+/// Called immediately after every `ChannelSource` INIT call and before that
+/// INIT's reply is enqueued, so a diagnostic always precedes the reply it
+/// qualifies — the order pvxs produces, where `logRemote` runs inside the
+/// source callback and the reply is sent when it returns. An EXEC's
+/// diagnostics are part of its reply ([`ExecReply::after`]).
 async fn flush_remote_log(
     log: &crate::server_native::source::RemoteLog,
     ioid: u32,
     order: ByteOrder,
     tx: &ChannelTx,
 ) {
-    for m in log.take() {
-        if tx
-            .send(build_message_frame(
-                tx.frame(),
-                ioid,
-                m.level,
-                &m.message,
-                order,
-            ))
-            .await
-            .is_err()
-        {
+    for frame in message_frames(log, ioid, order) {
+        if tx.send(frame).await.is_err() {
             return;
         }
     }
+}
+
+fn message_frames(
+    log: &crate::server_native::source::RemoteLog,
+    ioid: u32,
+    order: ByteOrder,
+) -> impl Iterator<Item = Vec<u8>> {
+    log.take().into_iter().map(move |m| {
+        build_message_frame(
+            FrameBuf::reusing(Vec::new()),
+            ioid,
+            m.level,
+            &m.message,
+            order,
+        )
+    })
 }
 
 /// **The one wire changed-bitset rule**, shared by every framed value the
@@ -9997,6 +10511,62 @@ fn read_changed_bitset(intro: &FieldDesc, mask: &BitSet, marked: Option<&[String
         // wire form (`to_wire_valid`, dataencode.cpp:414-439).
         None => crate::pvdata::encode::canonical_changed_bitset(intro, mask),
     }
+}
+
+/// The success frame that carries a source's read: a GET's, and a PUT's
+/// readback (`subcmd & 0x40`), which pvxs sends through one call
+/// (`serverget.cpp:103-104`). `Err` is the refusal for a read the op's opened
+/// type does not fit, which the encoder would coerce or send as defaults.
+#[allow(clippy::too_many_arguments)]
+fn read_reply(
+    tx: &SrvTx,
+    kind: OpKind,
+    ioid: u32,
+    subcmd: u8,
+    intro: &Arc<FieldDesc>,
+    mask: &BitSet,
+    read: FlatRead,
+    order: ByteOrder,
+) -> Result<Vec<u8>, Status> {
+    let read = match read {
+        FlatRead::Flat(v) if v.fits(intro) => FlatRead::Flat(v),
+        other => {
+            let read = other.into_tree();
+            crate::pvdata::value_matches_descriptor(&read.value, intro).map_err(|e| {
+                Status::error(format!(
+                    "source value does not match opened descriptor: {e}"
+                ))
+            })?;
+            FlatRead::Tree(read)
+        }
+    };
+    let mut payload = tx.frame();
+    payload.put_u32(ioid, order);
+    payload.put_u8(subcmd);
+    Status::ok().write_into(order, &mut payload);
+    // pvxs `serverget.cpp:104`: `to_wire_valid(R, value, &pvMask)` — the
+    // leaves the source assigned into the reply value, not every leaf the
+    // request selected.
+    match &read {
+        FlatRead::Flat(v) => {
+            let changed = v.wire_changed(mask);
+            changed.write_into(order, &mut payload);
+            v.encode_with_bitset(&changed, order, &mut payload);
+        }
+        FlatRead::Tree(read) => {
+            let changed = source_read_changed_bitset(intro, mask, read.marked.as_ref());
+            changed.write_into(order, &mut payload);
+            crate::pvdata::encode::encode_pv_field_with_bitset(
+                &read.value,
+                intro,
+                &changed,
+                0,
+                order,
+                &mut payload,
+            );
+        }
+    }
+    Ok(payload.seal(true, order, kind.command().code()))
 }
 
 /// Build a complete MONITOR data frame (header + payload) for a single value
@@ -10433,12 +11003,8 @@ mod tests {
     }
 
     /// a throwaway data-phase-completion sender for handler calls in
-    /// tests that do not exercise the read-loop owner's `Idle`-return arm.
-    /// The receiver is dropped immediately, so the spawned task's
-    /// `ExecFinishGuard::drop` `send` is a harmless no-op (the op keeps its
-    /// `Executing` state, exactly as a single in-flight EXEC would, since
-    /// these tests never call [`apply_exec_finish`]). Tests that assert the
-    /// return-to-`Idle` build a real channel and keep the receiver.
+    /// tests in which no EXEC waits, or whose promoted EXEC need not end: its
+    /// signal is lost with the receiver, so its op stays `Executing`.
     fn discard_exec_fin() -> mpsc::UnboundedSender<ExecFinished> {
         mpsc::unbounded_channel().0
     }
@@ -10587,341 +11153,6 @@ mod tests {
         );
     }
 
-    /// a PVA `ulong[]` monitor value must reach the `arr`
-    /// server-side filter as `EpicsValue::UInt64Array`. Before the
-    /// fix `crate::leaf_convert::pv_leaf_to_epics_value`'s `array`
-    /// helper had no `ULong` arm, so a wire-decoded
-    /// `ScalarArrayTyped::ULong` fell through to `None`;
-    /// `pv_field_to_filter_event` then substituted a scalar
-    /// `Double(0.0)`, and a filtered `DBF_UINT64` waveform was
-    /// emitted as an empty `ulong[]` payload.
-    #[test]
-    fn pf_r1_ulong_array_monitor_value_reaches_filter_as_uint64array() {
-        use crate::pvdata::TypedScalarArray;
-        use epics_base_rs::types::EpicsValue;
-
-        let big = (i64::MAX as u64) + 5;
-        let typed = PvField::ScalarArrayTyped(TypedScalarArray::ULong(vec![big, 2u64].into()));
-        assert_eq!(
-            crate::leaf_convert::pv_leaf_to_epics_value(&typed),
-            Some(EpicsValue::UInt64Array(vec![big, 2].into())),
-            "ulong[] monitor value must convert to UInt64Array, not fall through to None",
-        );
-    }
-
-    /// Finding (High): the `_filter` bridge must never fabricate or
-    /// coerce a value-leaf whose type differs from the negotiated
-    /// monitor descriptor. Two fail-closed boundaries — forward
-    /// (inbound leaf has no faithful `EpicsValue`) and backward (a
-    /// filter rewrote the leaf to a different type) — both yield
-    /// `DescriptorMismatch` (monitor error) instead of corrupted data.
-    /// Tested by invariant boundary, not by scenario.
-    mod filter_bridge_fail_closed {
-        use super::*;
-        use crate::pvdata::TypedScalarArray;
-        use epics_base_rs::server::database::filters::{FilterChain, parse_filter_chain};
-
-        fn nt_scalar_value(sv: ScalarValue) -> PvField {
-            let mut s = PvStructure::new("epics:nt/NTScalar:1.0");
-            s.fields.push(("value".into(), PvField::Scalar(sv)));
-            PvField::Structure(s)
-        }
-
-        fn nt_scalar_desc(st: ScalarType) -> FieldDesc {
-            FieldDesc::Structure {
-                struct_id: "epics:nt/NTScalar:1.0".into(),
-                fields: vec![("value".into(), FieldDesc::Scalar(st))].into(),
-            }
-        }
-
-        fn is_mismatch(o: MonitorFilterOutcome) -> bool {
-            matches!(o, MonitorFilterOutcome::DescriptorMismatch)
-        }
-
-        // --- Forward fail-closed: unsupported scalar leaf -> None. ---
-
-        /// A PVA scalar type with no DBR `EpicsValue` counterpart must
-        /// fail closed at the forward bridge (None), not be substituted
-        /// with `Double(0.0)`. Only `boolean` qualifies: every other
-        /// scalar type is one the serve mapping emits.
-        #[test]
-        fn forward_unsupported_scalars_return_none() {
-            assert!(
-                pv_field_to_filter_event(&PvField::Scalar(ScalarValue::Boolean(true))).is_none(),
-                "boolean must fail closed (None), not fabricate a value",
-            );
-        }
-
-        /// Supported scalar types still convert (the fix must not
-        /// regress the faithful path).
-        #[test]
-        fn forward_supported_scalars_return_some() {
-            for sv in [
-                ScalarValue::Double(1.5),
-                ScalarValue::Float(2.0),
-                ScalarValue::Int(3),
-                ScalarValue::Long(4),
-                ScalarValue::ULong(5),
-                ScalarValue::Short(6),
-                ScalarValue::Byte(-56),
-                ScalarValue::UByte(7),
-                ScalarValue::UShort(8),
-                ScalarValue::UInt(9),
-                ScalarValue::String("x".into()),
-            ] {
-                assert!(
-                    pv_field_to_filter_event(&PvField::Scalar(sv.clone())).is_some(),
-                    "supported scalar {sv:?} must convert faithfully",
-                );
-            }
-        }
-
-        /// A `boolean[]` leaf, the one array type with no DBR
-        /// counterpart, fails closed at the forward bridge.
-        #[test]
-        fn forward_unsupported_arrays_return_none() {
-            assert!(
-                pv_field_to_filter_event(&PvField::ScalarArray(vec![ScalarValue::Boolean(true)]))
-                    .is_none(),
-                "boolean[] must fail closed (None)",
-            );
-        }
-
-        /// A filtered `NTScalar<uint>` (DBF_ULONG) under `ts` is served,
-        /// not a `DescriptorMismatch`: the forward bridge carries `uint`
-        /// as `EpicsValue::ULong` and the backward bridge re-emits `uint`.
-        #[test]
-        fn owner_uint_under_filter_is_served() {
-            let chain = parse_filter_chain(r#"{"ts":{}}"#);
-            let value = nt_scalar_value(ScalarValue::UInt(0xdead_beef));
-            let desc = nt_scalar_desc(ScalarType::UInt);
-            match apply_monitor_filter_chain(&chain, &value, &desc) {
-                MonitorFilterOutcome::DescriptorMismatch => {
-                    panic!("filtered NTScalar<uint> must not be a DescriptorMismatch");
-                }
-                MonitorFilterOutcome::Drop => panic!("ts must not drop the frame"),
-                MonitorFilterOutcome::Transformed(PvField::Structure(out)) => {
-                    let leaf = out
-                        .fields
-                        .iter()
-                        .find_map(|(k, v)| (k == "value").then_some(v))
-                        .expect("transformed frame keeps a value leaf");
-                    assert_eq!(leaf, &PvField::Scalar(ScalarValue::UInt(0xdead_beef)));
-                }
-                MonitorFilterOutcome::Transformed(other) => {
-                    panic!("transformed frame must stay an NT structure, got {other:?}");
-                }
-                MonitorFilterOutcome::Pass => {}
-            }
-        }
-
-        // --- End-to-end owner: forward fail-closed -> DescriptorMismatch. ---
-
-        /// `NTScalar<Boolean>` under a non-empty chain: the inbound
-        /// Boolean leaf has no `EpicsValue`, so the owner emits a
-        /// monitor error instead of a fabricated `false`.
-        #[test]
-        fn owner_boolean_under_filter_is_descriptor_mismatch() {
-            let chain = parse_filter_chain(r#"{"ts":{}}"#);
-            let value = nt_scalar_value(ScalarValue::Boolean(true));
-            let desc = nt_scalar_desc(ScalarType::Boolean);
-            assert!(
-                is_mismatch(apply_monitor_filter_chain(&chain, &value, &desc)),
-                "filtered NTScalar<Boolean> must be a DescriptorMismatch, not a coerced frame",
-            );
-        }
-
-        /// `NTScalarArray<uint[]>` (DBF_ULONG[]) under `arr`: the inbound
-        /// uint[] leaf carries as `EpicsValue::ULongArray`, is sliced, and
-        /// comes back as a `uint[]` leaf, not a `DescriptorMismatch` and
-        /// not an empty array.
-        #[test]
-        fn owner_uint_array_under_filter_is_sliced() {
-            let chain = parse_filter_chain(r#"{"arr":{"s":1}}"#);
-            let mut s = PvStructure::new("epics:nt/NTScalarArray:1.0");
-            s.fields.push((
-                "value".into(),
-                PvField::ScalarArray(vec![ScalarValue::UInt(1), ScalarValue::UInt(2)]),
-            ));
-            let value = PvField::Structure(s);
-            let desc = FieldDesc::Structure {
-                struct_id: "epics:nt/NTScalarArray:1.0".into(),
-                fields: vec![("value".into(), FieldDesc::ScalarArray(ScalarType::UInt))].into(),
-            };
-            let MonitorFilterOutcome::Transformed(PvField::Structure(out)) =
-                apply_monitor_filter_chain(&chain, &value, &desc)
-            else {
-                panic!("filtered uint[] monitor must be a transformed NT frame");
-            };
-            let leaf = out
-                .fields
-                .iter()
-                .find_map(|(k, v)| (k == "value").then_some(v))
-                .expect("transformed frame keeps a value leaf");
-            assert_eq!(
-                leaf,
-                &PvField::ScalarArrayTyped(TypedScalarArray::UInt(vec![2u32].into())),
-            );
-        }
-
-        // --- DBF_CHAR (signed byte) round-trips both bridge directions. ---
-        //
-        // The forward/backward leaf mapping (Byte<->Char signed,
-        // UByte<->UChar unsigned) is owned and unit-tested in
-        // `crate::leaf_convert` (`dbf_char_is_signed_dbf_uchar_is_unsigned_all_directions`,
-        // `forward_is_the_inverse_of_the_serve_backward_mapping`). The
-        // end-to-end test below covers the bridge wiring that consumes it.
-
-        /// End-to-end: a filtered DBF_CHAR array monitor must survive the
-        /// bridge. Before the Q52 completion an `arr` filter on a `byte[]`
-        /// value hit the forward bridge's missing `Byte` arm -> None ->
-        /// DescriptorMismatch, terminating the monitor. It must now pass or
-        /// transform, re-emitting a signed `byte[]` leaf that fits the
-        /// `byte[]` descriptor — never DescriptorMismatch.
-        #[test]
-        fn owner_char_array_under_arr_filter_is_not_descriptor_mismatch() {
-            let chain = parse_filter_chain(r#"{"arr":{}}"#);
-            let mut s = PvStructure::new("epics:nt/NTScalarArray:1.0");
-            s.fields.push((
-                "value".into(),
-                PvField::ScalarArray(vec![
-                    ScalarValue::Byte(10),
-                    ScalarValue::Byte(-56),
-                    ScalarValue::Byte(30),
-                ]),
-            ));
-            let value = PvField::Structure(s);
-            let desc = FieldDesc::Structure {
-                struct_id: "epics:nt/NTScalarArray:1.0".into(),
-                fields: vec![("value".into(), FieldDesc::ScalarArray(ScalarType::Byte))].into(),
-            };
-            match apply_monitor_filter_chain(&chain, &value, &desc) {
-                MonitorFilterOutcome::DescriptorMismatch => {
-                    panic!("filtered DBF_CHAR[] must not regress to DescriptorMismatch");
-                }
-                MonitorFilterOutcome::Drop => {
-                    panic!("an arr filter must not drop the frame");
-                }
-                MonitorFilterOutcome::Transformed(PvField::Structure(out)) => {
-                    let leaf = out
-                        .fields
-                        .iter()
-                        .find_map(|(k, v)| (k == "value").then_some(v))
-                        .expect("transformed frame keeps a value leaf");
-                    assert!(
-                        matches!(leaf, PvField::ScalarArrayTyped(TypedScalarArray::Byte(_))),
-                        "sliced DBF_CHAR[] must re-emit a signed byte[] leaf, got {leaf:?}",
-                    );
-                }
-                MonitorFilterOutcome::Transformed(other) => {
-                    panic!("transformed frame must stay an NT structure, got {other:?}");
-                }
-                MonitorFilterOutcome::Pass => {
-                    // Acceptable: an identity arr passed the frame unchanged;
-                    // the original leaf is already a signed byte[] fitting desc.
-                }
-            }
-        }
-
-        // --- Backward fail-closed: filter changes the leaf type. ---
-
-        /// `ts` in `Seconds` mode rewrites the value leaf to `Int64`.
-        /// On an `NTScalar<Double>` that no longer fits the descriptor,
-        /// so the owner emits a monitor error rather than coercing the
-        /// timestamp `Int64` onto the wire `Double` — the struct_id-only
-        /// check would have let it through.
-        #[test]
-        fn owner_ts_type_change_is_descriptor_mismatch() {
-            let chain = parse_filter_chain(r#"{"ts":{"num":"sec"}}"#);
-            let value = nt_scalar_value(ScalarValue::Double(42.5));
-            let desc = nt_scalar_desc(ScalarType::Double);
-            assert!(
-                is_mismatch(apply_monitor_filter_chain(&chain, &value, &desc)),
-                "ts seconds-mode on NTScalar<Double> must be a DescriptorMismatch",
-            );
-        }
-
-        /// `ts` in `Generate` mode leaves the value type untouched, so a
-        /// faithful `NTScalar<Double>` round-trips and is `Transformed`
-        /// (value preserved).
-        #[test]
-        fn owner_ts_generate_preserves_value() {
-            let chain = parse_filter_chain(r#"{"ts":{}}"#);
-            let value = nt_scalar_value(ScalarValue::Double(42.5));
-            let desc = nt_scalar_desc(ScalarType::Double);
-            match apply_monitor_filter_chain(&chain, &value, &desc) {
-                MonitorFilterOutcome::Transformed(PvField::Structure(s)) => {
-                    assert_eq!(
-                        s.get_field("value"),
-                        Some(&PvField::Scalar(ScalarValue::Double(42.5))),
-                        "value must be preserved through a non-type-changing filter",
-                    );
-                }
-                _ => panic!("expected Transformed(NTScalar<Double>), got a different outcome"),
-            }
-        }
-
-        /// An empty chain short-circuits to `Pass` even for a value type
-        /// the filter engine cannot represent — no conversion is
-        /// attempted, so no fail-closed error.
-        #[test]
-        fn owner_empty_chain_passes_unsupported_type() {
-            let chain = FilterChain::new();
-            let value = nt_scalar_value(ScalarValue::Boolean(true));
-            let desc = nt_scalar_desc(ScalarType::Boolean);
-            assert!(
-                matches!(
-                    apply_monitor_filter_chain(&chain, &value, &desc),
-                    MonitorFilterOutcome::Pass
-                ),
-                "empty chain must Pass without converting the value",
-            );
-        }
-
-        // --- Backward gate boundaries: transformed_leaf_fits_descriptor. ---
-
-        #[test]
-        fn leaf_gate_scalar_type_boundaries() {
-            // Matching scalar type fits; differing type does not.
-            assert!(transformed_leaf_fits_descriptor(
-                &nt_scalar_value(ScalarValue::Double(1.0)),
-                &nt_scalar_desc(ScalarType::Double),
-            ));
-            assert!(!transformed_leaf_fits_descriptor(
-                &nt_scalar_value(ScalarValue::Long(1)),
-                &nt_scalar_desc(ScalarType::Double),
-            ));
-        }
-
-        #[test]
-        fn leaf_gate_array_element_boundaries() {
-            let arr = |items: Vec<ScalarValue>| {
-                let mut s = PvStructure::new("epics:nt/NTScalarArray:1.0");
-                s.fields.push(("value".into(), PvField::ScalarArray(items)));
-                PvField::Structure(s)
-            };
-            let desc = |st| FieldDesc::Structure {
-                struct_id: "epics:nt/NTScalarArray:1.0".into(),
-                fields: vec![("value".into(), FieldDesc::ScalarArray(st))].into(),
-            };
-            // Element type matches descriptor.
-            assert!(transformed_leaf_fits_descriptor(
-                &arr(vec![ScalarValue::Double(1.0), ScalarValue::Double(2.0)]),
-                &desc(ScalarType::Double),
-            ));
-            // Element type differs from descriptor (ts Array-mode shape).
-            assert!(!transformed_leaf_fits_descriptor(
-                &arr(vec![ScalarValue::Long(1)]),
-                &desc(ScalarType::Double),
-            ));
-            // Empty array carries no element type -> always fits.
-            assert!(transformed_leaf_fits_descriptor(
-                &arr(vec![]),
-                &desc(ScalarType::Double),
-            ));
-        }
-    }
-
     /// R12-32 — the `testmask` gate. pvxs `doPost` decides `real` BEFORE
     /// touching the queue (`servermon.cpp:252-268`): the first post always
     /// goes through, every later one must have a marked leaf inside `pvMask`
@@ -10967,7 +11198,7 @@ mod tests {
         // mask test even though `alarm.severity` lies outside `field(value)`.
         let mut q = MonitorQueue::new(
             RequestMask::new(Arc::new(intro.clone()), Arc::new(mask.clone())),
-            OpQueue::new(4, None),
+            OpQueue::new(4, None, Arc::default()),
         );
         assert!(
             q.push(upd(1, &["alarm.severity"])),
@@ -10990,7 +11221,7 @@ mod tests {
         // event is already mask-tested.
         let mut q = MonitorQueue::new(
             RequestMask::new(Arc::new(intro.clone()), Arc::new(mask.clone())),
-            OpQueue::new(4, None),
+            OpQueue::new(4, None, Arc::default()),
         );
         q.seed(tag(0).into());
         assert_eq!(tags(&mut q), Some(tag(0)), "the seed is sent first");
@@ -11004,7 +11235,7 @@ mod tests {
         // selects at least one LEAF. `field(value)` does.
         let mut q = MonitorQueue::new(
             RequestMask::new(Arc::new(intro.clone()), Arc::new(mask.clone())),
-            OpQueue::new(4, None),
+            OpQueue::new(4, None, Arc::default()),
         );
         q.seed(tag(0).into());
         q.pop();
@@ -11023,7 +11254,7 @@ mod tests {
         // must be taken regardless of the mask, or the MONITOR FINISH is lost.
         let mut q = MonitorQueue::new(
             RequestMask::new(Arc::new(intro.clone()), Arc::new(mask.clone())),
-            OpQueue::new(4, None),
+            OpQueue::new(4, None, Arc::default()),
         );
         q.seed(tag(0).into());
         q.pop();
@@ -11122,7 +11353,7 @@ mod tests {
 
         let mut q = MonitorQueue::new(
             RequestMask::new(Arc::new(intro.clone()), Arc::new(bogus.clone())),
-            OpQueue::new(4, None),
+            OpQueue::new(4, None, Arc::default()),
         );
         q.seed(seed.clone().into());
         q.pop();
@@ -11147,7 +11378,7 @@ mod tests {
             .expect("a matched leaf selects it");
         let mut q = MonitorQueue::new(
             RequestMask::new(Arc::new(intro.clone()), Arc::new(real.clone())),
-            OpQueue::new(4, None),
+            OpQueue::new(4, None, Arc::default()),
         );
         q.seed(seed.clone().into());
         q.pop();
@@ -11181,7 +11412,7 @@ mod tests {
         };
         let mut q = MonitorQueue::new(
             RequestMask::new(Arc::new(intro.clone()), Arc::new(bogus.clone())),
-            OpQueue::new(4, None),
+            OpQueue::new(4, None, Arc::default()),
         );
         q.seed(seed.clone().into());
         q.pop();
@@ -11198,7 +11429,7 @@ mod tests {
         // frame carries that leaf — gate and wire stay one computation.
         let mut q = MonitorQueue::new(
             RequestMask::new(Arc::new(intro.clone()), Arc::new(real.clone())),
-            OpQueue::new(4, None),
+            OpQueue::new(4, None, Arc::default()),
         );
         q.seed(seed.into());
         q.pop();
@@ -11280,7 +11511,7 @@ mod tests {
         let all = BitSet::all_set(intro.total_bits());
         let mut q = MonitorQueue::new(
             RequestMask::new(Arc::new(intro.clone()), Arc::new(all.clone())),
-            OpQueue::new(4, None),
+            OpQueue::new(4, None, Arc::default()),
         );
         let bits: Vec<_> = [
             upd(Arc::clone(&value).into()),
@@ -13330,14 +13561,12 @@ mod tests {
     async fn monitor_pipeline_credit_take_decrements_window() {
         use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
         let window = Arc::new(AtomicU32::new(2));
-        let notify = Arc::new(tokio::sync::Notify::new());
         let wm_seq = Arc::new(AtomicU64::new(1));
         let src: DynSource = Arc::new(crate::server_native::SharedSource::new());
         let ctx = test_channel_ctx();
         let credit = MonitorPipelineCredit {
-            window: Some(&window),
-            window_notify: Some(&notify),
             wm_levels: None,
+            window: Some(&window),
             wm_seq: &wm_seq,
             monitor_op_id: 1,
             src: &src,
@@ -13356,71 +13585,8 @@ mod tests {
         );
     }
 
-    /// R12-33 — an exhausted window must SUPPRESS THE REPLY, not the drain.
-    /// pvxs `maybeReply` simply does not fire while `window == 0`
-    /// (`servermon.cpp:79-83`) and `doPost` goes on squashing into the
-    /// negotiated queue. So the credit primitive must be a non-blocking gate
-    /// (`available`) plus a wake-up (`arm_refill`) that the event loop can
-    /// select over alongside `rx.recv()` — never an await that parks the loop
-    /// and stops draining the source.
-    ///
-    /// Also pins the arm-before-read ordering: the ACK path adds credit and
-    /// calls `notify_waiters()`, which stores no permit, so a waiter armed
-    /// AFTER the window read would miss the refill and park forever.
-    #[epics_macros_rs::epics_test]
-    async fn monitor_pipeline_credit_refill_wakes_the_armed_waiter() {
-        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-        let window = Arc::new(AtomicU32::new(0));
-        let notify = Arc::new(tokio::sync::Notify::new());
-        let wm_seq = Arc::new(AtomicU64::new(1));
-        let src: DynSource = Arc::new(crate::server_native::SharedSource::new());
-        let ctx = test_channel_ctx();
-        let credit = MonitorPipelineCredit {
-            window: Some(&window),
-            window_notify: Some(&notify),
-            wm_levels: None,
-            wm_seq: &wm_seq,
-            monitor_op_id: 1,
-            src: &src,
-            pv_name: &RecordName::from("dut"),
-            mon_ctx: &ctx,
-        };
-
-        // Exhausted: the gate is shut and the refill waiter parks.
-        let refill = credit.arm_refill();
-        assert!(!credit.available(), "no credit → the emit gate is shut");
-        assert!(
-            epics_base_rs::runtime::task::timeout(
-                Duration::from_millis(50),
-                wait_credit_refill(refill)
-            )
-            .await
-            .is_err(),
-            "with no ACK the refill waiter must park"
-        );
-
-        // Arm, THEN let the ACK land: `notify_waiters()` leaves no permit, so
-        // only an already-registered waiter is woken. This is the ordering the
-        // emit loop relies on.
-        let refill = credit.arm_refill();
-        window.fetch_add(1, Ordering::Relaxed);
-        notify.notify_waiters();
-        assert!(
-            epics_base_rs::runtime::task::timeout(
-                Duration::from_millis(500),
-                wait_credit_refill(refill)
-            )
-            .await
-            .is_ok(),
-            "an ACK refill must wake the armed waiter"
-        );
-        assert!(credit.available(), "the refilled window re-opens the gate");
-        credit.take();
-        assert_eq!(window.load(Ordering::Relaxed), 0);
-    }
-
     /// Owner path: a non-pipeline monitor (no window) is always emit-eligible,
-    /// never waits, and touches no counter.
+    /// and touches no counter.
     #[epics_macros_rs::epics_test]
     async fn monitor_pipeline_credit_no_window_is_no_op() {
         use std::sync::atomic::AtomicU64;
@@ -13428,9 +13594,8 @@ mod tests {
         let src: DynSource = Arc::new(crate::server_native::SharedSource::new());
         let ctx = test_channel_ctx();
         let credit = MonitorPipelineCredit {
-            window: None,
-            window_notify: None,
             wm_levels: None,
+            window: None,
             wm_seq: &wm_seq,
             monitor_op_id: 1,
             src: &src,
@@ -13442,10 +13607,7 @@ mod tests {
             "a non-pipeline monitor is never credit-blocked"
         );
         credit.take();
-        assert!(
-            credit.arm_refill().is_none(),
-            "no window → nothing to wait on"
-        );
+        assert!(credit.available());
     }
 
     #[cfg(tokio_backend)]
@@ -13781,6 +13943,16 @@ mod tests {
             );
             epics_base_rs::runtime::task::sleep(Duration::from_millis(2)).await;
         }
+    }
+
+    /// The server has drained the source into the op's queue, squashing `n`
+    /// posts. A START ahead of that also delivers what the drain had reached.
+    #[cfg(test)]
+    async fn pvx61_until_squashed(stat: &crate::server_native::peers::ChannelStat, n: u64) {
+        pvx61_until("the drain of the source", || {
+            stat.report(false).monitors.iter().any(|m| m.n_squash == n)
+        })
+        .await;
     }
 
     /// Field-`a` of the DATA frames ahead of the `PVX61_END` marker, which
@@ -14603,6 +14775,8 @@ mod tests {
         for i in 1..=5 {
             pvx61_send_unblocked(&raw_tx, pvx61_raw_event(i, order)).await;
         }
+        let stat = channels.get(&sid).expect("the channel").stat.clone();
+        pvx61_until_squashed(&stat, 4).await;
 
         pvx61_drive(
             &pvx61_ctrl_frame(sid, ioid, 0x44, order),
@@ -14653,23 +14827,26 @@ mod tests {
             seed: three_field_value(0, 0, 0),
             raw_rx: std::sync::Mutex::new(Some(MonitorStream::Ring(ring))),
         });
-        let posts: [(DynSource, Box<dyn Fn(i32)>); 2] = [
+        let posts: [(DynSource, Box<dyn Fn(i32)>, bool); 2] = [
             (
                 chan,
                 Box::new(move |a| {
                     post.try_send(three_field_value(a, 0, 0))
                         .expect("the channel has room")
                 }),
+                true,
             ),
             (
                 raw,
                 Box::new(move |a| {
                     ring_post.post(pvx61_raw_event(a, order), false);
                 }),
+                false,
             ),
         ];
         let mut got = Vec::new();
-        for (sid, (source, post)) in (1u32..).zip(posts) {
+        for (sid, (source, post, drains)) in (1u32..).zip(posts) {
+            let stat = crate::server_native::peers::ChannelStat::new(String::new());
             let mut channels = ChannelTable::new();
             channels.insert(
                 sid,
@@ -14679,7 +14856,7 @@ mod tests {
                     sid,
                     introspection: Some(std::sync::Arc::new(intro.clone())),
                     source,
-                    stat: crate::server_native::peers::ChannelStat::new(String::new()),
+                    stat: stat.clone(),
                     open_cred: Arc::new(ClientCredentials::anonymous(TEST_PEER)),
                 }),
             );
@@ -14704,6 +14881,9 @@ mod tests {
             let _ = rx.recv().await.expect("INIT introspection reply");
             for a in 1..=5 {
                 post(a);
+            }
+            if drains {
+                pvx61_until_squashed(&stat, 4).await;
             }
             pvx61_drive(
                 &pvx61_ctrl_frame(sid, ioid, 0x44, order),
@@ -15005,6 +15185,7 @@ mod tests {
             seed: three_field_value(0, 0, 0),
             rx: std::sync::Mutex::new(Some(updates.into())),
         });
+        let stat = crate::server_native::peers::ChannelStat::new(String::new());
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
@@ -15014,7 +15195,7 @@ mod tests {
                 sid,
                 introspection: Some(std::sync::Arc::new(intro.clone())),
                 source,
-                stat: crate::server_native::peers::ChannelStat::new(String::new()),
+                stat: stat.clone(),
                 open_cred: Arc::new(ClientCredentials::anonymous(TEST_PEER)),
             }),
         );
@@ -15067,6 +15248,7 @@ mod tests {
         for i in 1..=8 {
             pvx61_send_unblocked(&post, three_field_value(i, 0, 0)).await;
         }
+        pvx61_until_squashed(&stat, 6).await;
         pvx61_drive(
             &pvx61_ctrl_frame(sid, ioid, 0x44, order),
             &tx,
@@ -15120,6 +15302,7 @@ mod tests {
             seed: three_field_value(0, 0, 0),
             rx: std::sync::Mutex::new(Some(MonitorStream::Upstream(updates))),
         });
+        let stat = crate::server_native::peers::ChannelStat::new(String::new());
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
@@ -15129,7 +15312,7 @@ mod tests {
                 sid,
                 introspection: Some(std::sync::Arc::new(intro.clone())),
                 source,
-                stat: crate::server_native::peers::ChannelStat::new(String::new()),
+                stat: stat.clone(),
                 open_cred: Arc::new(ClientCredentials::anonymous(TEST_PEER)),
             }),
         );
@@ -15179,6 +15362,7 @@ mod tests {
         for a in 1..=8 {
             pv.set(EpicsValue::Long(a));
         }
+        pvx61_until_squashed(&stat, 6).await;
         pvx61_drive(
             &pvx61_ctrl_frame(sid, ioid, 0x44, order),
             &tx,
@@ -15421,7 +15605,7 @@ mod tests {
     }
 
     /// An ACK landing between the emit gate's window read and the park still
-    /// wakes the credit-parked monitor: the refill is armed before the read.
+    /// wakes the credit-parked monitor.
     #[epics_macros_rs::epics_test]
     async fn pipeline_ack_between_window_read_and_park_wakes_the_monitor() {
         let order = ByteOrder::Little;
@@ -15468,13 +15652,22 @@ mod tests {
         crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut init);
         crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init);
         init.put_u32(1, order);
-        // The seed takes the only credit; the next pass reads an empty window
-        // with update 1 waiting, and the ACK lands right after that read.
-        *ACK_AFTER_WINDOW_READ.lock().unwrap() = Some(("lateack", 1));
-        post.send(three_field_value(1, 0, 0))
-            .await
-            .expect("update queued");
-        for frame in [op_frame(&init), op_frame(&[0x44])] {
+        for (frame, starts) in [(op_frame(&init), false), (op_frame(&[0x44]), true)] {
+            if starts {
+                // The seed takes the only credit; the next pass reads an empty
+                // window with update 1 waiting, and the ACK lands right after
+                // that read.
+                let op = &channels.get(&sid).expect("channel").ops()[&ioid];
+                let acked = OpState {
+                    monitor_window: op.monitor_window.clone(),
+                    monitor_start_ctl: op.monitor_start_ctl.clone(),
+                    ..non_monitor_op_state(op.intro.clone(), OpKind::Monitor, BitSet::new())
+                };
+                AFTER_SPENT_WINDOW_READ.set("lateack", move || acked.refill_window(1));
+                post.send(three_field_value(1, 0, 0))
+                    .await
+                    .expect("update queued");
+            }
             pvx61_drive(
                 &frame,
                 &tx,
@@ -15501,7 +15694,7 @@ mod tests {
             .expect("the ACK in the window wakes the parked monitor")
             .expect("reply channel open");
         assert!(
-            ACK_AFTER_WINDOW_READ.lock().unwrap().is_none(),
+            !AFTER_SPENT_WINDOW_READ.is_pending(),
             "the ACK landed after the window read"
         );
         assert_eq!(pvx61_decode_data_a(&buf, &intro, order), Some(1));
@@ -16426,7 +16619,6 @@ mod tests {
                 monitor_end: None,
                 mask: BitSet::new(),
                 monitor_window: Some(window),
-                monitor_window_notify: Some(Arc::new(tokio::sync::Notify::new())),
                 monitor_wm: None,
                 monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
                 monitor_op_id: next_op_id(),
@@ -16713,7 +16905,6 @@ mod tests {
         );
         op.monitor_started = true;
         op.monitor_window = Some(window);
-        op.monitor_window_notify = Some(Arc::new(tokio::sync::Notify::new()));
         op.monitor_wm = wm;
         // even parity = "below high" (a drained window awaiting refill), odd =
         // "above" (full window). `cross_watermark` fires HIGH only from the
@@ -16728,7 +16919,7 @@ mod tests {
             src.clone(),
             "dut".into(),
             bfr12_anon_ctx(),
-            MonitorTurn::new(),
+            MonitorOpEnd::new(MonitorTurn::new(), None),
         ));
         if executing {
             ctl.set(true); // Idle->Executing edge (records "start:true")
@@ -16760,6 +16951,121 @@ mod tests {
             .and_then(|op| op.monitor_start_ctl.as_ref())
             .expect("a MONITOR op with its start control")
             .is_executing()
+    }
+
+    /// The window is drained by the subscriber and refilled by the ACK
+    /// dispatch, on two tasks. Whichever change comes last decides whether
+    /// the source is left paused, also when it lands while the other task is
+    /// still acting on the window it read before.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn the_last_window_change_decides_whether_the_source_stays_paused() {
+        use std::sync::atomic::AtomicU32;
+
+        use futures_util::FutureExt;
+
+        const IDS: (u32, u32) = (3, 88);
+        const LEVELS: (usize, usize) = (1, 4);
+        const FULL: u32 = 8;
+
+        /// The op's window, and the two tasks that change it.
+        #[derive(Clone)]
+        struct Dut {
+            src: DynSource,
+            window: Arc<AtomicU32>,
+            wm_seq: Arc<std::sync::atomic::AtomicU64>,
+            channels: Arc<parking_lot::Mutex<ChannelTable>>,
+        }
+
+        impl Dut {
+            fn ack(&self, count: u32) {
+                let order = ByteOrder::Little;
+                let mut payload = Vec::new();
+                payload.put_u32(IDS.0, order);
+                payload.put_u32(IDS.1, order);
+                payload.put_u8(0x80);
+                payload.put_u32(count, order);
+                let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
+                let cred = Arc::new(ClientCredentials::anonymous(peer));
+                handle_op(
+                    &crate::test_reactor(),
+                    &synth_frame(Command::Monitor, order, payload),
+                    &test_srv_tx(8).0,
+                    &mut self.channels.lock(),
+                    order,
+                    &fixed_out_order(order),
+                    OpKind::Monitor,
+                    &crate::server_native::runtime::PvaServerConfig::default(),
+                    &mut crate::pvdata::encode::EncodeTypeCache::new(),
+                    &mut TypeCache::new(),
+                    peer,
+                    &cred,
+                    &discard_mon_fin(),
+                    &discard_exec_fin(),
+                    &ParkCtx {
+                        peer,
+                        cred: &cred,
+                        ready_tx: &discard_park_ready(),
+                    },
+                )
+                .now_or_never()
+                .expect("an ACK is applied without a wait")
+                .expect("a well-formed ACK");
+            }
+
+            fn send(&self, updates: u32) {
+                let credit = MonitorPipelineCredit {
+                    window: Some(&self.window),
+                    wm_levels: Some(LEVELS),
+                    wm_seq: &self.wm_seq,
+                    monitor_op_id: 1,
+                    src: &self.src,
+                    pv_name: &RecordName::from("dut"),
+                    mon_ctx: &test_channel_ctx(),
+                };
+                (0..updates).for_each(|_| credit.take());
+            }
+        }
+
+        // The last watermark `change` fires, with `race` landing between its
+        // reading of a window `sent` updates below full and the mark it makes.
+        let last_mark = |sent: u32, change: fn(&Dut), race: fn(&Dut)| {
+            let log = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+            let intro = three_field_intro();
+            let src: DynSource = Arc::new(AckOrderSource {
+                intro: intro.clone(),
+                value: three_field_value(0, 0, 0),
+                log: log.clone(),
+            });
+            let window = Arc::new(AtomicU32::new(0));
+            let channels =
+                ack_order_channels(IDS, true, window.clone(), Some(LEVELS), &src, &intro);
+            let dut = Dut {
+                src,
+                window,
+                wm_seq: channels[&IDS.0].ops()[&IDS.1].monitor_wm_seq.clone(),
+                channels: Arc::new(parking_lot::Mutex::new(channels)),
+            };
+            dut.ack(FULL);
+            dut.send(sent);
+            log.lock().clear();
+            let racer = dut.clone();
+            WATERMARK_RACE.set(Some(Box::new(move || race(&racer))));
+            change(&dut);
+            assert!(WATERMARK_RACE.take().is_none(), "the race landed");
+            log.lock().pop()
+        };
+
+        assert_eq!(
+            last_mark(FULL - 2, |dut| dut.send(1), |dut| dut.ack(FULL)).as_deref(),
+            Some("watermark:Resume"),
+            "refilled while the subscriber marked it drained"
+        );
+        assert_eq!(
+            last_mark(FULL, |dut| dut.ack(FULL), |dut| dut.send(FULL)).as_deref(),
+            Some("watermark:Pause"),
+            "drained while the ACK dispatch marked it refilled"
+        );
     }
 
     #[cfg(tokio_backend)]
@@ -17494,7 +17800,7 @@ mod tests {
             source.clone(),
             "dut".into(),
             bfr12_anon_ctx(),
-            MonitorTurn::new(),
+            MonitorOpEnd::new(MonitorTurn::new(), None),
         ));
         ctl.set(true);
         let mut channels = ChannelTable::new();
@@ -17508,7 +17814,6 @@ mod tests {
                 monitor_end: Some(abort.clone()),
                 mask: BitSet::new(),
                 monitor_window: None,
-                monitor_window_notify: None,
                 monitor_wm: None,
                 monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
                 monitor_op_id: next_op_id(),
@@ -18215,7 +18520,7 @@ mod tests {
         // emitter dispatches to `build_monitor_payload`.
         let mut q = MonitorQueue::new(
             RequestMask::new(Arc::new(intro.clone()), Arc::new(mask.clone())),
-            OpQueue::new(4, None),
+            OpQueue::new(4, None, Arc::default()),
         );
         q.seed(seed.clone().into());
         let ev = q.pop().expect("seed queued");
@@ -18858,15 +19163,14 @@ mod tests {
         // Mirrors the read loop's completion arm (tcp.rs ~2895-2922): the
         // channel stores the completion's open_cred and the open callback is
         // built from `ch.open_cred`, never the (now bob) connection credential.
-        let mut next_sid = FIRST_SID;
-        let sid = alloc_sid(&mut next_sid, &channels).expect("an empty table has a free SID");
+        let sid = channels.alloc_sid().expect("an empty table has a free SID");
         channels.insert(
             sid,
             ChannelState::detached(ChannelOpen {
                 name: completion.name.clone(),
                 cid: completion.cid,
                 sid,
-                introspection: resolved.intro,
+                introspection: None,
                 source: resolved.owner,
                 stat: crate::server_native::peers::ChannelStat::new(String::new()),
                 open_cred: completion.open_cred,
@@ -19818,7 +20122,11 @@ mod tests {
         // Last request: subcmd = 0x50 (0x40 | 0x10).
         let mut channels = make_channels();
         let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
-        let (tx, mut rx) = test_srv_tx(16);
+        // The writer has no room, so the reply waits for it on a task.
+        let (tx, mut rx) = test_srv_tx(1);
+        tx.send(vec![0u8])
+            .await
+            .expect("the filler takes the only slot");
         let (exec_fin_tx, mut exec_fin_rx) = mpsc::unbounded_channel::<ExecFinished>();
         handle_op(
             &crate::test_reactor(),
@@ -19858,6 +20166,7 @@ mod tests {
                 "the op is marked last_request so the completion owner frees it"
             );
         }
+        assert_eq!(rx.recv().await.as_deref(), Some(&[0u8][..]));
         // The response arrives — the task was not aborted by the deferral.
         let resp = rx.recv().await.expect("GET data response emitted");
         assert_eq!(
@@ -19882,7 +20191,8 @@ mod tests {
         );
 
         // Not the last request: subcmd = 0x00. The op is returned to Idle on
-        // completion, never removed.
+        // completion, never removed. The reply has room, so that is before the
+        // next frame, with no signal for the owner to wait for.
         let mut channels = make_channels();
         let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
         let (tx, mut rx) = test_srv_tx(16);
@@ -19911,11 +20221,10 @@ mod tests {
         .await
         .expect("GET EXEC (not last request) ok");
         let _ = rx.recv().await.expect("GET data response emitted");
-        let fin = exec_fin_rx
-            .recv()
-            .await
-            .expect("data task signals completion");
-        apply_exec_finish(&mut channels, fin).await;
+        assert!(
+            exec_fin_rx.try_recv().is_err(),
+            "an EXEC that waited for nothing leaves no signal behind"
+        );
         assert!(
             channels.get(&sid).unwrap().ops().contains_key(&ioid),
             "non-last-request GET EXEC keeps the op registered after completion"
@@ -19930,6 +20239,35 @@ mod tests {
                 .exec_state,
             ExecState::Idle,
             "a completed non-last-request EXEC returns the op to Idle"
+        );
+
+        handle_op(
+            &crate::test_reactor(),
+            &exec_frame(0x50),
+            &tx,
+            &mut channels,
+            order,
+            &fixed_out_order(order),
+            OpKind::Get,
+            &config,
+            &mut encode_cache,
+            &mut TypeCache::new(),
+            peer,
+            &cred,
+            &discard_mon_fin(),
+            &exec_fin_tx,
+            &ParkCtx {
+                peer,
+                cred: &Arc::new(ClientCredentials::anonymous(peer)),
+                ready_tx: &discard_park_ready(),
+            },
+        )
+        .await
+        .expect("GET EXEC (last request, with room) ok");
+        let _ = rx.recv().await.expect("GET data response emitted");
+        assert!(
+            !channels.get(&sid).unwrap().ops().contains_key(&ioid),
+            "a last-request GET answered at once frees its IOID at once"
         );
     }
 
@@ -21135,7 +21473,6 @@ mod tests {
                 monitor_end: None,
                 mask: BitSet::new(),
                 monitor_window: None,
-                monitor_window_notify: None,
                 monitor_wm: None,
                 monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
                 monitor_op_id: next_op_id(),
@@ -21182,9 +21519,11 @@ mod tests {
             &tx,
             &mut channels,
             order,
-            peer,
-            &cred,
-            &discard_exec_fin(),
+            &ParkCtx {
+                peer,
+                cred: &cred,
+                ready_tx: &discard_park_ready(),
+            },
         )
         .await
         .expect("handler returns Ok");
@@ -21240,9 +21579,11 @@ mod tests {
             &tx,
             &mut channels,
             order,
-            peer,
-            &cred,
-            &discard_exec_fin(),
+            &ParkCtx {
+                peer,
+                cred: &cred,
+                ready_tx: &discard_park_ready(),
+            },
         )
         .await
         .expect("handler returns Ok");
@@ -21308,9 +21649,11 @@ mod tests {
             &tx,
             &mut channels,
             order,
-            peer,
-            &cred,
-            &discard_exec_fin(),
+            &ParkCtx {
+                peer,
+                cred: &cred,
+                ready_tx: &discard_park_ready(),
+            },
         )
         .await
         .expect("handler returns Ok");
@@ -21438,8 +21781,7 @@ mod tests {
         }
     }
 
-    /// GET_FIELD slow path on a channel whose source returns no
-    /// descriptor must reply `Status::Error` with NO descriptor, matching
+    /// GET_FIELD on a channel whose source returns no descriptor must reply `Status::Error` with NO descriptor, matching
     /// pvxs `ServerIntrospectControl::error` → `doReply(nullptr, Status::
     /// Error)` (`serverintrospect.cpp:83-87`) and the `if(type)` guard at
     /// `:41-42`. The old `unwrap_or(FieldDesc::Variant)` reported success
@@ -21457,7 +21799,6 @@ mod tests {
         // SharedSource with no PV named "dut": get_introspection → None.
         let source: DynSource = Arc::new(SharedSource::new());
 
-        // Channel exists but introspection was never cached → slow path.
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
@@ -21481,24 +21822,22 @@ mod tests {
 
         let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
         let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
-        // The reserved GET_FIELD op (holding the task's end guard) lives
-        // in `channels`, which stays in scope until after the reply below,
-        // so the slow-path task is not ended before it replies.
         handle_get_field(
             &crate::test_reactor(),
             &frame,
             &tx,
             &mut channels,
             order,
-            peer,
-            &cred,
-            &discard_exec_fin(),
+            &ParkCtx {
+                peer,
+                cred: &cred,
+                ready_tx: &discard_park_ready(),
+            },
         )
         .await
         .expect("handler returns Ok");
 
-        // Slow path spawns the source call; await its reply.
-        let resp = rx.recv().await.expect("GET_FIELD slow-path reply emitted");
+        let resp = rx.recv().await.expect("GET_FIELD reply emitted");
         let (rframe, _) = try_parse_frame(&resp).unwrap().unwrap();
         let decoded = decode_get_field_response(&rframe).unwrap();
         assert_eq!(decoded.ioid, ioid);
@@ -21512,11 +21851,10 @@ mod tests {
         );
     }
 
-    /// Companion: a successful GET_FIELD slow path still returns the
-    /// exact descriptor the source provided (no regression from the
-    /// error-path fix).
+    /// Companion: a GET_FIELD on a channel without a cached type returns the
+    /// exact descriptor the source provides.
     #[epics_macros_rs::epics_test]
-    async fn get_field_slow_path_returns_source_descriptor() {
+    async fn get_field_without_a_cached_type_returns_the_source_descriptor() {
         use crate::decode::{decode_get_field_response, try_parse_frame};
         use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
         use crate::server_native::SharedSource;
@@ -21541,7 +21879,6 @@ mod tests {
         shared.add("dut", pv);
         let source: DynSource = Arc::new(shared);
 
-        // Channel introspection not cached → exercise the slow path.
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
@@ -21565,78 +21902,71 @@ mod tests {
 
         let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
         let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
-        // The reserved GET_FIELD op (holding the task's end guard) lives
-        // in `channels`, which stays in scope until after the reply below,
-        // so the slow-path task is not ended before it replies.
         handle_get_field(
             &crate::test_reactor(),
             &frame,
             &tx,
             &mut channels,
             order,
-            peer,
-            &cred,
-            &discard_exec_fin(),
+            &ParkCtx {
+                peer,
+                cred: &cred,
+                ready_tx: &discard_park_ready(),
+            },
         )
         .await
         .expect("handler returns Ok");
 
-        let resp = rx.recv().await.expect("GET_FIELD slow-path reply emitted");
+        let resp = rx.recv().await.expect("GET_FIELD reply emitted");
         let (rframe, _) = try_parse_frame(&resp).unwrap().unwrap();
         let decoded = decode_get_field_response(&rframe).unwrap();
         assert!(decoded.status.is_success(), "valid descriptor → Status::Ok");
         assert_eq!(
             decoded.introspection.as_ref(),
             Some(&intro),
-            "slow path must return the exact source descriptor"
+            "the reply must carry the exact source descriptor"
         );
     }
 
-    /// A slow GET_FIELD reserves its IOID before spawning the source
-    /// introspection, so a second GET_FIELD reusing the same `(sid, ioid)`
-    /// while the first is still in flight is dropped silently and never
-    /// spawns a second task — only one reply reaches the client. Mirrors
+    /// A source whose introspection waits for a permit, counting its calls.
+    struct GatedIntrospectSource {
+        gate: Arc<tokio::sync::Semaphore>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl crate::server_native::ChannelSource for GatedIntrospectSource {
+        fn list_pvs(&self) -> Vec<RecordName> {
+            vec!["dut".into()]
+        }
+        async fn has_pv(&self, name: &[u8]) -> bool {
+            name == b"dut"
+        }
+        async fn get_introspection(&self, _name: &[u8]) -> Option<FieldDesc> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _permit = self.gate.acquire().await.unwrap();
+            Some(three_field_intro())
+        }
+        async fn get_value(&self, _name: &[u8]) -> Option<PvField> {
+            None
+        }
+        async fn put_value(&self, _name: &[u8], _v: PvField) -> Result<(), OpError> {
+            Ok(())
+        }
+        async fn is_writable(&self, _name: &[u8]) -> bool {
+            false
+        }
+        async fn subscribe(&self, _name: &[u8]) -> Option<MonitorStream<PvField>> {
+            None
+        }
+    }
+
+    /// A GET_FIELD waiting for its descriptor holds its IOID, so a second one
+    /// reusing it is dropped silently: one reply, one introspection. Mirrors
     /// pvxs `opByIOID.find(ioid)!=end()` rejection (serverintrospect.cpp:157)
     /// once the introspect op is inserted Executing (:164-178).
     #[epics_macros_rs::epics_test]
     async fn slow_get_field_reserves_ioid_against_duplicate() {
-        use crate::pvdata::FieldDesc;
-        use crate::server_native::source::ChannelSource;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
-
-        // Source whose introspection blocks on a semaphore so the first
-        // GET_FIELD stays in flight while the duplicate arrives, and which
-        // counts how many times introspection is actually invoked.
-        struct GatedIntrospectSource {
-            gate: Arc<tokio::sync::Semaphore>,
-            calls: Arc<AtomicUsize>,
-        }
-        impl ChannelSource for GatedIntrospectSource {
-            fn list_pvs(&self) -> Vec<RecordName> {
-                vec!["dut".into()]
-            }
-            async fn has_pv(&self, name: &[u8]) -> bool {
-                name == b"dut"
-            }
-            async fn get_introspection(&self, _name: &[u8]) -> Option<FieldDesc> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                let _permit = self.gate.acquire().await.unwrap();
-                Some(FieldDesc::Variant)
-            }
-            async fn get_value(&self, _name: &[u8]) -> Option<PvField> {
-                None
-            }
-            async fn put_value(&self, _name: &[u8], _v: PvField) -> Result<(), OpError> {
-                Ok(())
-            }
-            async fn is_writable(&self, _name: &[u8]) -> bool {
-                false
-            }
-            async fn subscribe(&self, _name: &[u8]) -> Option<MonitorStream<PvField>> {
-                None
-            }
-        }
 
         let order = ByteOrder::Little;
         let sid: u32 = 7;
@@ -21673,7 +22003,12 @@ mod tests {
         let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
         let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
 
-        // First GET_FIELD: reserves the IOID and spawns the (blocked) task.
+        let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<ParkReady>();
+        let park = ParkCtx {
+            peer,
+            cred: &cred,
+            ready_tx: &ready_tx,
+        };
         let frame1 = build();
         handle_get_field(
             &crate::test_reactor(),
@@ -21681,15 +22016,13 @@ mod tests {
             &tx,
             &mut channels,
             order,
-            peer,
-            &cred,
-            &discard_exec_fin(),
+            &park,
         )
         .await
         .expect("first GET_FIELD Ok");
         assert!(
-            channels[&sid].ops().contains_key(&ioid),
-            "slow GET_FIELD must reserve its IOID in ch.ops"
+            channels.ioid_live(ioid),
+            "a waiting GET_FIELD must hold its IOID"
         );
 
         // Duplicate GET_FIELD on the same IOID while the first is in flight:
@@ -21701,18 +22034,34 @@ mod tests {
             &tx,
             &mut channels,
             order,
-            peer,
-            &cred,
-            &discard_exec_fin(),
+            &park,
         )
         .await
         .expect("duplicate GET_FIELD Ok (silently dropped)");
 
-        // Release the first task and let it reply.
         gate.add_permits(1);
-        let _first = rx.recv().await.expect("the one reserved GET_FIELD replies");
-        // No second reply: drain briefly and assert empty.
-        tokio::task::yield_now().await;
+        let Some(ParkReady::Intro(ready)) = ready_rx.recv().await else {
+            panic!("the descriptor wait reports back");
+        };
+        let config = PvaServerConfig::default();
+        answer_intro_waiters(
+            &crate::test_reactor(),
+            &mut channels,
+            ready,
+            &tx,
+            ReplyEncoding {
+                order,
+                config: &config,
+                types: &mut EncodeTypeCache::new(),
+            },
+            &fixed_out_order(order),
+            &discard_mon_fin(),
+            &park,
+        )
+        .await
+        .expect("the waiting GET_FIELD is answered");
+        let _first = rx.try_recv().expect("the waiting GET_FIELD replies");
+        assert!(!channels.ioid_live(ioid), "an answered GET_FIELD is gone");
         assert!(
             rx.try_recv().is_err(),
             "a duplicate-IOID GET_FIELD must not produce a second reply"
@@ -22087,7 +22436,12 @@ mod tests {
         }
 
         let src: DynSource = Arc::new(PanickingSource);
-        let ctl = MonitorStartControl::new(src, "dut".into(), bfr12_anon_ctx(), MonitorTurn::new());
+        let ctl = MonitorStartControl::new(
+            src,
+            "dut".into(),
+            bfr12_anon_ctx(),
+            MonitorOpEnd::new(MonitorTurn::new(), None),
+        );
         // The Idle->Executing edge, so the terminal edge has something to
         // undo and `drop` really calls the callback.
         ctl.set(true);
@@ -22136,7 +22490,7 @@ mod tests {
             src.clone(),
             "dut".into(),
             bfr12_anon_ctx(),
-            MonitorTurn::new(),
+            MonitorOpEnd::new(MonitorTurn::new(), None),
         ));
         ctl.set(true); // record the Idle→Executing edge
         op.monitor_start_ctl = Some(ctl); // op now holds the only Arc ref
@@ -22178,7 +22532,7 @@ mod tests {
             source,
             "dut".into(),
             bfr12_anon_ctx(),
-            turn.clone(),
+            MonitorOpEnd::new(turn.clone(), None),
         ));
         ctl.set(true);
         let (end, state) = OpEnd::new();
@@ -22193,7 +22547,7 @@ mod tests {
         drop(op);
         assert!(matches!(
             *at_end.1.lock().unwrap(),
-            Some(Phase::Closing | Phase::Dead)
+            Some(Phase::Draining | Phase::Closing | Phase::Dead)
         ));
     }
 
@@ -22229,20 +22583,14 @@ mod tests {
             src,
             mon_ctx: bfr12_anon_ctx(),
             window: None,
-            window_notify: None,
             filters: Arc::new(Default::default()),
             monitor_options: Default::default(),
             wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             monitor_op_id: 7,
-            wm_levels: None,
             mon_fin_tx,
             out_order: fixed_out_order(ByteOrder::Little),
         };
-        let opened = args
-            .open()
-            .await
-            .opened
-            .expect("the source opens the subscription");
+        let opened = opened_monitor(&args).await;
         let (task, start_ctl) = monitor_subscriber(args, opened);
         let (end, state) = OpEnd::new();
         let mut subscriber = UntilEnd::new(Box::pin(task), state);
@@ -22277,15 +22625,12 @@ mod tests {
         Next,
     }
 
-    /// A MONITOR subscriber builds an update while its writer's budget is
-    /// spent, and the op ends (`client`: a destroy, else its source's
-    /// close). The read loop, not waiting for the subscriber, then queues the
-    /// next frame for the ioid (a re-INIT's reply, or DESTROY_CHANNEL), and
-    /// the budget comes back that frame's size first. Returns what the writer
-    /// wrote after the INIT reply.
+    /// A MONITOR subscriber has an update while its writer has no room, and
+    /// the op ends (`client`: a destroy, else its source's close). The read
+    /// loop, not waiting for the subscriber, then queues the next frame for
+    /// the ioid (a re-INIT's reply, or DESTROY_CHANNEL). Returns what the
+    /// writer wrote after the INIT reply.
     async fn starved_end(client: bool) -> Vec<Starved> {
-        use futures_util::FutureExt;
-        const LIMIT: usize = 4096;
         const NEXT: usize = 8;
         let intro = three_field_intro();
         let (keep_tx, keep_rx) = mpsc::channel::<crate::server_native::MonitorUpdate>(16);
@@ -22297,7 +22642,8 @@ mod tests {
         });
         let mut mask = BitSet::with_capacity(intro.total_bits());
         (1..intro.total_bits()).for_each(|b| mask.set(b));
-        let (tx, rx, budget, subscribers) = SrvTx::channel(8, LIMIT);
+        let (tx, rx, _budget, subscribers) = SrvTx::channel(8, 4096);
+        let host = subscribers.host.clone();
         let mut queues = WriterQueues::new(rx, subscribers);
         let (mon_fin_tx, _mon_fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
         let chan_tx = ChannelTx::new(
@@ -22314,20 +22660,14 @@ mod tests {
             src,
             mon_ctx: bfr12_anon_ctx(),
             window: None,
-            window_notify: None,
             filters: Arc::new(Default::default()),
             monitor_options: Default::default(),
             wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             monitor_op_id: 7,
-            wm_levels: None,
             mon_fin_tx,
             out_order: fixed_out_order(ByteOrder::Little),
         };
-        let opened = args
-            .open()
-            .await
-            .opened
-            .expect("the source opens the subscription");
+        let opened = opened_monitor(&args).await;
         let (end, start_ctl) = chan_tx
             .send_hosting(vec![0xA0; NEXT], |tx| {
                 monitor_subscriber(MonitorSubscriberArgs { tx, ..args }, opened)
@@ -22346,38 +22686,26 @@ mod tests {
         op.monitor_start_ctl = Some(start_ctl);
         op.monitor_end = Some(Arc::new(end));
 
-        let next_bytes = budget.acquire(NEXT).await.expect("budget");
-        let probe = budget.acquire(1).await.expect("budget");
-        let rest = budget.acquire(LIMIT - NEXT - 1).await.expect("budget");
+        let unwritten = (1, 1 << 20);
+        host.lock().unwritten = unwritten;
         keep_tx
             .try_send(three_field_value(1, 1, 1).into())
             .expect("the subscriber holds the stream");
-        queues.poll_subscribers().await;
-        drop(probe);
-        assert_eq!(
-            budget.sem.available_permits(),
-            0,
-            "the update must be waiting for budget"
+        assert!(
+            pass(&mut queues).await.is_empty(),
+            "the update must be waiting for room"
         );
 
         if client {
             op.destroy();
         }
         drop(op);
-        let mut next = std::pin::pin!(tx.send(vec![0xEE; NEXT]).fuse());
-        assert!(
-            futures_util::future::poll_immediate(next.as_mut())
-                .await
-                .is_none()
-        );
-        queues.poll_subscribers().await;
-        let mut wire = Vec::new();
-        for back in [next_bytes, rest] {
-            drop(back);
-            let _ = futures_util::future::poll_immediate(next.as_mut()).await;
+        tx.send(vec![0xEE; NEXT]).await.expect("the next frame");
+        let mut wire = pass(&mut queues).await;
+        host.written(unwritten);
+        for _ in 0..2 {
             wire.extend(pass(&mut queues).await);
         }
-        wire.extend(pass(&mut queues).await);
         wire.into_iter()
             .map(|frame| match frame[..] {
                 [0xEE, ..] => Starved::Next,
@@ -22387,16 +22715,15 @@ mod tests {
             .collect()
     }
 
-    /// The update the subscriber was waiting to send goes with the op it was
-    /// built for, whoever ended it: nothing reaches the client after its
-    /// destroy, so the reply to a re-INIT of the ioid is not followed by an
-    /// update the client would decode against the new op, and nothing
-    /// follows DESTROY_CHANNEL. pvxs's `doReply` deferred to the backlog
-    /// finds the op Dead (`servermon.cpp:115-127`).
+    /// Nothing reaches the client after its destroy, so the reply to a
+    /// re-INIT of the ioid is not followed by an update the client would
+    /// decode against the new op. An update that waits as its source closes
+    /// goes ahead of the DESTROY_CHANNEL, without the bytes that frame may
+    /// hold.
     #[epics_macros_rs::epics_test]
-    async fn an_end_drops_the_update_waiting_for_budget() {
+    async fn only_a_client_end_drops_the_update_waiting_for_room() {
         assert_eq!(starved_end(true).await, [Starved::Next]);
-        assert_eq!(starved_end(false).await, [Starved::Next]);
+        assert_eq!(starved_end(false).await, [Starved::Update, Starved::Next]);
     }
 
     /// Per-op MONITOR gate wiring: `MonitorStartControl::set` publishes each
@@ -22432,17 +22759,21 @@ mod tests {
         // Stand-in for the subscriber loop, reduced to the two things that
         // matter here: it reads the executing state and applies the gate once
         // per iteration, and it wakes on every edge. The production loop does
-        // exactly this (`gate_driver.apply(exec.executing()).await` with an
+        // exactly this (`gate_driver.apply(exec).await` with an
         // `exec.nudged()` wait); `bfr12_gate_reaches_a_parked_monitor`
         // covers the same path end to end through a real MONITOR.
         let turn = MonitorTurn::new();
-        let ctl =
-            MonitorStartControl::new(src.clone(), "dut".into(), bfr12_anon_ctx(), turn.clone());
+        let ctl = MonitorStartControl::new(
+            src.clone(),
+            "dut".into(),
+            bfr12_anon_ctx(),
+            MonitorOpEnd::new(turn.clone(), None),
+        );
         let mut gate_driver = MonitorGateDriver::new(Some(gate));
         let exec = SubscriberTurn::new(turn);
         crate::test_reactor().spawn(async move {
             loop {
-                gate_driver.apply(exec.executing()).await;
+                gate_driver.apply(&exec).await;
                 if exec.get().phase() == Phase::Dead {
                     return;
                 }
@@ -22577,12 +22908,10 @@ mod tests {
                 src: src.clone(),
                 mon_ctx: bfr12_anon_ctx(),
                 window: None,
-                window_notify: None,
                 filters: Arc::new(Default::default()),
                 monitor_options: Default::default(),
                 wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 monitor_op_id: 7,
-                wm_levels: None,
                 mon_fin_tx,
                 out_order: fixed_out_order(ByteOrder::Little),
             },
@@ -22691,12 +23020,10 @@ mod tests {
                 src,
                 mon_ctx: bfr12_anon_ctx(),
                 window: None,
-                window_notify: None,
                 filters: Arc::new(Default::default()),
                 monitor_options: Default::default(),
                 wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 monitor_op_id: 7,
-                wm_levels: None,
                 mon_fin_tx,
                 out_order: fixed_out_order(ByteOrder::Little),
             },
@@ -22779,12 +23106,10 @@ mod tests {
                 src: src.clone(),
                 mon_ctx: bfr12_anon_ctx(),
                 window: None,
-                window_notify: None,
                 filters: Arc::new(Default::default()),
                 monitor_options: Default::default(),
                 wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 monitor_op_id: 7,
-                wm_levels: None,
                 mon_fin_tx,
                 out_order: fixed_out_order(ByteOrder::Little),
             },
@@ -22876,20 +23201,14 @@ mod tests {
             src: src.clone(),
             mon_ctx: bfr12_anon_ctx(),
             window: None,
-            window_notify: None,
             filters: Arc::new(Default::default()),
             monitor_options: Default::default(),
             wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             monitor_op_id: 7,
-            wm_levels: None,
             mon_fin_tx,
             out_order: fixed_out_order(ByteOrder::Little),
         };
-        let opened = args
-            .open()
-            .await
-            .opened
-            .expect("the source opens the subscription");
+        let opened = opened_monitor(&args).await;
         let (task, start_ctl) = monitor_subscriber(args, opened);
         let join = crate::test_reactor().spawn(
             task.with_subscriber(tracing_subscriber::registry().with(Capture(logged.clone()))),
@@ -23118,12 +23437,14 @@ mod tests {
     /// FINISH (`servermon.cpp:185`), so a client's re-INIT of the ioid never
     /// meets the old op. The port keeps that order: the owner's signal is
     /// queued before the frame, and at the instant it wakes the owner the
-    /// frame is not yet with the writer.
+    /// frame is not yet with the writer. An owner that removes the op at that
+    /// instant does not take the frame back.
     #[test]
     fn monitor_finish_signals_the_owner_before_queuing_its_frame() {
         struct Observe {
             frames: parking_lot::Mutex<tokio::sync::mpsc::Receiver<Outbound>>,
             frame_at_wake: parking_lot::Mutex<Option<bool>>,
+            turn: Arc<MonitorTurn>,
         }
         impl std::task::Wake for Observe {
             fn wake(self: Arc<Self>) {
@@ -23132,6 +23453,7 @@ mod tests {
             fn wake_by_ref(self: &Arc<Self>) {
                 let queued = self.frames.lock().try_recv().is_ok();
                 self.frame_at_wake.lock().get_or_insert(queued);
+                self.turn.apply(TurnInput::End);
             }
         }
 
@@ -23142,9 +23464,11 @@ mod tests {
             crate::server_native::peers::ChannelStat::new(String::new()),
         );
         let (fin_tx, mut fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
+        let turn = MonitorTurn::new();
         let observe = Arc::new(Observe {
             frames: parking_lot::Mutex::new(frames),
             frame_at_wake: parking_lot::Mutex::new(None),
+            turn: turn.clone(),
         });
         let waker = std::task::Waker::from(observe.clone());
         assert!(
@@ -23158,7 +23482,7 @@ mod tests {
             ioid: 2,
             op_id: 3,
         };
-        let mut guard = MonitorFinishGuard::new(fin_tx, fin, MonitorTurn::new());
+        let mut guard = MonitorFinishGuard::new(fin_tx, fin, turn);
         let reply = guard.reply(&tx, build_monitor_finish(2, ByteOrder::Little));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(std::pin::pin!(reply).poll(&mut cx).is_ready());
@@ -23556,10 +23880,16 @@ mod tests {
     #[test]
     fn alloc_sid_skips_a_live_sid_at_the_counter() {
         let source: DynSource = Arc::new(Bfr13FailSource);
-        let channels = two_channel_conn(source);
-        let mut next = 1u32;
-        assert_eq!(alloc_sid(&mut next, &channels), Some(3));
-        assert_eq!(next, 4, "the counter moves past the skipped SIDs too");
+        let mut channels = ChannelTable::starting_at(1);
+        for (sid, ch) in two_channel_conn(source).drain() {
+            channels.insert(sid, ch);
+        }
+        assert_eq!(channels.alloc_sid(), Some(3));
+        assert_eq!(
+            channels.alloc_sid(),
+            Some(4),
+            "the counter moves past the skipped SIDs too"
+        );
     }
 
     /// The counter wraps like pvxs's `nextSID++`, but the wrap must step
@@ -23567,21 +23897,22 @@ mod tests {
     /// sentinel and a live channel may never carry it.
     #[test]
     fn alloc_sid_never_hands_out_the_failure_sentinel() {
-        let channels = ChannelTable::new();
-        let mut next = CREATE_CHANNEL_NO_SID;
-        assert_eq!(alloc_sid(&mut next, &channels), Some(0));
+        let mut channels = ChannelTable::starting_at(CREATE_CHANNEL_NO_SID);
+        assert_eq!(channels.alloc_sid(), Some(0));
     }
 
     fn parked_probe(ioid: u32) -> ParkedOp {
-        ParkedOp {
-            parked_for: ParkedFor::Intro(synth_frame(
-                Command::Get,
-                ByteOrder::Little,
-                ioid.to_le_bytes().to_vec(),
-            )),
-            kind: OpKind::Get,
-            subcmd: 0x08,
-            wait: None,
+        ParkedOp::Intro {
+            arrival: 0,
+            request: IntroRequest::Init(OpInit {
+                kind: OpKind::Get,
+                sid: 1,
+                ioid,
+                subcmd: 0x08,
+                req_desc: None,
+                req_value: None,
+                initial_nack: None,
+            }),
         }
     }
 
@@ -23618,9 +23949,8 @@ mod tests {
         assert!(!channels.ioid_live(7));
     }
 
-    /// The slow GET_FIELD path holds one IOID in `ops` while a park for
-    /// the same IOID may still be pending: releasing one side must keep
-    /// the IOID live until the other side releases too.
+    /// Releasing an IOID held both in `ops` and in `parked` from one side
+    /// must keep it live until the other side releases too.
     #[test]
     fn channel_table_ioid_stays_live_while_ops_or_parked_still_hold_it() {
         let source: DynSource = Arc::new(Bfr13FailSource);
@@ -23686,6 +24016,62 @@ mod tests {
         assert!(!channels.ioid_live(7));
         channels.get_mut(&1).unwrap().insert_op(7, op_probe());
         assert_eq!(channels.ioid_owner(7), Some(1));
+    }
+
+    /// The types kept of ended PUTs, whether the op or its channel ended: only
+    /// those with an `any` in them, and the last `ENDED_PUTS_KEPT`.
+    #[test]
+    fn channel_table_keeps_the_types_of_the_last_puts_that_ended() {
+        let mut channels = two_channel_conn(Arc::new(Bfr13FailSource));
+        let any_in_a_union = Arc::new(FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![(
+                "choice".into(),
+                FieldDesc::Union {
+                    struct_id: String::new(),
+                    variants: vec![("any".into(), FieldDesc::VariantArray)],
+                },
+            )]
+            .into(),
+        });
+        let mut end = |ioid: u32, kind: OpKind, intro: &Arc<FieldDesc>| {
+            let mut ch = channels.get_mut(&1).unwrap();
+            let intro = intro.clone();
+            ch.insert_op(
+                ioid,
+                OpState {
+                    kind,
+                    intro,
+                    ..op_probe()
+                },
+            );
+            ch.remove_op(ioid);
+        };
+        end(1, OpKind::Put, &any_in_a_union);
+        end(2, OpKind::Put, &Arc::new(three_field_intro()));
+        end(3, OpKind::Get, &any_in_a_union);
+        let last = 4 + ENDED_PUTS_KEPT as u32;
+        (4..last).for_each(|ioid| end(ioid, OpKind::Put, &any_in_a_union));
+        let on_a_closed_channel = OpState {
+            kind: OpKind::Put,
+            intro: any_in_a_union.clone(),
+            ..op_probe()
+        };
+        let mut ch = channels.get_mut(&2).unwrap();
+        ch.insert_op(last, on_a_closed_channel);
+        channels.remove(&2);
+
+        for ioid in 1..=4 {
+            assert_eq!(channels.ended_put_type(1, ioid), None, "PUT {ioid}");
+        }
+        for (sid, ioid) in (5..last).map(|ioid| (1, ioid)).chain([(2, last)]) {
+            assert_eq!(
+                channels.ended_put_type(sid, ioid),
+                Some(any_in_a_union.clone()),
+                "PUT {ioid}"
+            );
+        }
+        assert_eq!(channels.ended_put_type(1, last), None);
     }
 
     #[test]
@@ -23984,7 +24370,7 @@ mod tests {
     /// inserts the `ConnectOp` into `pending` and `SharedPV::open`
     /// (`:348-384`) runs it later. Nothing goes on the wire, the ioid
     /// stays live on the channel, and the descriptor wait reports back
-    /// so the connection loop can replay the original frame.
+    /// so the connection loop can open the op.
     #[epics_macros_rs::epics_test]
     async fn bfr13_init_without_a_prototype_parks_instead_of_replying() {
         use crate::server_native::runtime::PvaServerConfig;
@@ -23992,7 +24378,11 @@ mod tests {
 
         let order = ByteOrder::Little;
         let (sid, ioid) = (1u32, 703u32);
-        let source: DynSource = Arc::new(Bfr13FailSource);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let source: DynSource = Arc::new(GatedIntrospectSource {
+            gate: gate.clone(),
+            calls: Arc::default(),
+        });
         let mut channels = bfr13_channels(None, source.clone());
         let (tx, mut rx) = test_srv_tx(16);
         let config = PvaServerConfig::default();
@@ -24042,16 +24432,17 @@ mod tests {
         );
         assert!(
             channels.ioid_live(ioid),
-            "the INIT frame is held on the channel until the descriptor arrives, \
+            "the INIT is held on the channel until the descriptor arrives, \
              so a re-used ioid is still refused as a duplicate"
         );
+        gate.add_permits(1);
         let Some(ParkReady::Intro(ready)) = ready_rx.recv().await else {
             panic!("descriptor wait reports back");
         };
-        assert_eq!((ready.sid, ready.ioid), (sid, ioid));
+        assert_eq!(ready.sid, sid);
         assert!(
             ready.desc.is_some(),
-            "the source resolved a prototype, so the replay carries one"
+            "the source resolved a prototype, so the wait carries one"
         );
     }
 
@@ -24394,13 +24785,14 @@ mod inline_body_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll};
 
-    use super::poll_inline_or_spawn;
+    use super::{ExecFinished, ExecRun, poll_inline_or_spawn};
     use crate::server_native::blocking::tests::harness_reactor;
 
-    async fn holding(held: Arc<()>, ran: Arc<AtomicUsize>) {
+    async fn holding(held: Arc<()>, ran: Arc<AtomicUsize>) -> Option<ExecFinished> {
         std::future::ready(()).await;
         std::hint::black_box(&held);
         ran.fetch_add(1, Ordering::Relaxed);
+        None
     }
 
     /// Bodies of two call sites alternating on one thread, as GET and PUT
@@ -24417,15 +24809,22 @@ mod inline_body_tests {
         };
         let small = || {
             let body = holding(held.clone(), ran.clone());
-            assert!(poll_inline_or_spawn(&reactor, body).is_none());
+            assert!(matches!(
+                poll_inline_or_spawn(&reactor, body),
+                ExecRun::Ended(None)
+            ));
         };
         let big = || {
             let (big, ran) = ([0u8; 4096], ran.clone());
             let body = async move {
                 std::hint::black_box(&big);
                 ran.fetch_add(1, Ordering::Relaxed);
+                None
             };
-            assert!(poll_inline_or_spawn(&reactor, body).is_none());
+            assert!(matches!(
+                poll_inline_or_spawn(&reactor, body),
+                ExecRun::Ended(None)
+            ));
         };
         allocs(&small);
         allocs(&big);
@@ -24449,10 +24848,10 @@ mod inline_body_tests {
     struct Holds(Arc<()>);
 
     impl Future for Holds {
-        type Output = ();
-        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        type Output = Option<ExecFinished>;
+        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
             std::hint::black_box(&self.0);
-            Poll::Ready(())
+            Poll::Ready(None)
         }
     }
 
@@ -24462,7 +24861,10 @@ mod inline_body_tests {
             let reactor = harness_reactor();
             let held = Arc::new(());
             for _ in 0..2 {
-                assert!(poll_inline_or_spawn(&reactor, Holds(held.clone())).is_none());
+                assert!(matches!(
+                    poll_inline_or_spawn(&reactor, Holds(held.clone())),
+                    ExecRun::Ended(None)
+                ));
                 assert_eq!(
                     Arc::strong_count(&held),
                     1,
@@ -24860,12 +25262,12 @@ mod r14_tests {
 mod flat_get_tests {
     //! The GET reply frames a flat read as it frames the same read as a
     //! tree, and refuses a flat read its opened type does not fit as it
-    //! refuses the tree.
+    //! refuses the tree. A PUT readback frames and refuses as a GET does.
 
     use super::*;
     use crate::pvdata::flat::{FlatType, FlatValue};
     use crate::pvdata::{FieldDesc, PvField, ScalarType, ScalarValue};
-    use crate::server_native::source::{FlatRead, SourceRead};
+    use crate::server_native::source::SourceRead;
     use std::collections::HashMap;
     use std::net::SocketAddr;
 
@@ -24944,6 +25346,15 @@ mod flat_get_tests {
 
     /// The reply frame one GET EXEC on `source` sends.
     async fn get_reply(source: FlatSource) -> Vec<u8> {
+        read_reply_of(OpKind::Get, 0x00, source).await
+    }
+
+    /// The reply frame one PUT readback on `source` sends.
+    async fn put_readback_reply(source: FlatSource) -> Vec<u8> {
+        read_reply_of(OpKind::Put, 0x40, source).await
+    }
+
+    async fn read_reply_of(kind: OpKind, subcmd: u8, source: FlatSource) -> Vec<u8> {
         let (order, sid, ioid) = (ByteOrder::Little, 1u32, 100u32);
         let peer: SocketAddr = "127.0.0.1:9001".parse().unwrap();
         let intro = Arc::new(source.intro.clone());
@@ -24951,7 +25362,7 @@ mod flat_get_tests {
         let source: DynSource = Arc::new(source);
         let mut channels = ChannelTable::new();
         let mut ops: HashMap<u32, OpState> = HashMap::new();
-        ops.insert(ioid, non_monitor_op_state(intro.clone(), OpKind::Get, mask));
+        ops.insert(ioid, non_monitor_op_state(intro.clone(), kind, mask));
         channels.insert(
             sid,
             ChannelState::detached(ChannelOpen {
@@ -24969,9 +25380,14 @@ mod flat_get_tests {
         let mut payload = Vec::new();
         payload.put_u32(sid, order);
         payload.put_u32(ioid, order);
-        payload.put_u8(0x00);
+        payload.put_u8(subcmd);
         let frame = Frame {
-            header: PvaHeader::application(false, order, Command::Get.code(), payload.len() as u32),
+            header: PvaHeader::application(
+                false,
+                order,
+                kind.command().code(),
+                payload.len() as u32,
+            ),
             payload: payload.into(),
         };
         let (mon_fin_tx, _mon_fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
@@ -24984,7 +25400,7 @@ mod flat_get_tests {
             &mut channels,
             order,
             &fixed_out_order(order),
-            OpKind::Get,
+            kind,
             &PvaServerConfig::default(),
             &mut crate::pvdata::encode::EncodeTypeCache::new(),
             &mut TypeCache::new(),
@@ -24999,8 +25415,8 @@ mod flat_get_tests {
             },
         )
         .await
-        .expect("GET EXEC ok");
-        rx.recv().await.expect("GET reply").to_vec()
+        .expect("EXEC ok");
+        rx.recv().await.expect("a reply").to_vec()
     }
 
     #[epics_macros_rs::epics_test]
@@ -25049,6 +25465,34 @@ mod flat_get_tests {
         .await;
         assert!(refused(&tree_reply), "{tree_reply:?}");
         assert_eq!(flat_reply, tree_reply);
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_put_readback_is_refused_and_framed_as_a_get_is() {
+        for (value, fits) in [
+            (ScalarValue::Double(2.5), true),
+            (ScalarValue::Int(2), false),
+        ] {
+            let mut read = FlatValue::new(FlatType::new(Arc::new(intro())));
+            read.set("value", PvField::Scalar(value));
+            let source = || FlatSource {
+                intro: intro(),
+                tree: SourceRead::from(read.to_tree()),
+                flat: None,
+            };
+            let get = get_reply(source()).await;
+            let readback = put_readback_reply(source()).await;
+            let status = |reply: &[u8]| {
+                let mut cur = std::io::Cursor::new(&reply[PvaHeader::SIZE + 5..]);
+                Status::decode(&mut cur, ByteOrder::Little).expect("a status")
+            };
+            assert_eq!(status(&readback).is_success(), fits, "{readback:?}");
+            assert_eq!(
+                readback[PvaHeader::SIZE + 5..],
+                get[PvaHeader::SIZE + 5..],
+                "the readback's status and body are the GET's"
+            );
+        }
     }
 }
 
@@ -25508,8 +25952,7 @@ mod bfr15_tests {
         );
     }
 
-    /// (d) A completed EXEC returns the op to `Idle` (through the read-loop
-    /// owner via `ExecFinished`/`apply_exec_finish`), so a later explicit
+    /// (d) A completed EXEC returns the op to `Idle`, so a later explicit
     /// re-EXEC is accepted as a fresh exec and runs a second source read.
     #[epics_macros_rs::epics_test]
     async fn bfr15_completed_exec_returns_op_to_idle_and_allows_reexec() {
@@ -25531,10 +25974,8 @@ mod bfr15_tests {
         let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
         let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
         let mon = mpsc::unbounded_channel::<MonitorFinished>().0;
-        let (exec_tx, mut exec_rx) = mpsc::unbounded_channel::<ExecFinished>();
+        let exec_tx = mpsc::unbounded_channel::<ExecFinished>().0;
 
-        // First EXEC completes; the task sends its response, then its
-        // ExecFinishGuard drops and signals the owner.
         handle_op(
             &crate::test_reactor(),
             &get_exec_frame(sid, ioid, order),
@@ -25560,9 +26001,6 @@ mod bfr15_tests {
         .expect("first GET EXEC ok");
         let _resp = rx.recv().await.expect("first GET response emitted");
 
-        // Owner applies the completion → op back to Idle, end guard cleared.
-        let fin = exec_rx.recv().await.expect("ExecFinished signalled");
-        apply_exec_finish(&mut channels, fin).await;
         assert_eq!(op_exec_state(&channels, sid, ioid), ExecState::Idle);
         assert!(!op_end_armed(&channels, sid, ioid));
         assert_eq!(get_calls.load(Ordering::SeqCst), 1);
@@ -25684,7 +26122,7 @@ mod bfr15_tests {
             },
         );
 
-        let mut reply = std::pin::pin!(guard.reply(&chan_tx, vec![1u8], true));
+        let mut reply = std::pin::pin!(guard.reply(&chan_tx, |_| ExecReply::done(vec![1u8])));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(
             reply.as_mut().poll(&mut cx).is_pending(),
@@ -25717,6 +26155,48 @@ mod bfr15_tests {
             fin_rx.try_recv().is_err(),
             "the guard signals exactly once, not again from Drop"
         );
+    }
+
+    /// Boundary: the channel closes while the reply waits for a full writer
+    /// queue.
+    #[epics_macros_rs::epics_test]
+    async fn a_waiting_exec_error_is_not_sent_once_its_channel_closed() {
+        for ok in [true, false] {
+            let (srv_tx, mut wire_rx, _budget, _subscribers) = SrvTx::channel(1, 1 << 20);
+            let chan_tx = ChannelTx::new(
+                srv_tx,
+                crate::server_native::peers::ChannelStat::new(String::new()),
+            );
+            chan_tx.send(vec![0u8]).await.expect("first frame fits");
+
+            let (fin_tx, mut fin_rx) = mpsc::unbounded_channel();
+            let guard = ExecFinishGuard::new(
+                fin_tx,
+                ExecFinished {
+                    sid: 1,
+                    ioid: 500,
+                    op_id: 7,
+                    success: false,
+                    scratch: None,
+                },
+            );
+            let mut reply = std::pin::pin!(guard.reply(&chan_tx, move |_| ExecReply {
+                frame: vec![1u8],
+                ok,
+            }));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(reply.as_mut().poll(&mut cx).is_pending());
+
+            chan_tx.channel.close();
+            wire_rx.recv().await.expect("the first frame");
+            reply.await;
+            assert_eq!(fin_rx.try_recv().expect("the op's end").success, ok);
+            if !ok {
+                chan_tx.send(vec![2u8]).await.expect("room");
+            }
+            let next = wire_rx.recv().await.map(Outbound::into_frame);
+            assert_eq!(next.as_deref(), Some(&[if ok { 1u8 } else { 2 }][..]));
+        }
     }
 
     /// The defect this reservation exists to close, end to end: the owner
@@ -25772,7 +26252,7 @@ mod bfr15_tests {
         let reply_tx = chan_tx.clone();
         let (end, state) = OpEnd::new();
         let reply = Box::pin(async move {
-            guard.reply(&reply_tx, vec![1u8], true).await;
+            guard.reply(&reply_tx, |_| ExecReply::done(vec![1u8])).await;
         });
         tokio::spawn(UntilEnd::new(reply, state));
         op.data_task_end = Some(Arc::new(end));
@@ -26016,62 +26496,6 @@ mod bfr15_tests {
             "a SUCCESSFUL last-request reply removes the op (serverget.cpp:111-114)"
         );
     }
-
-    /// GET_FIELD is a `ServerIntrospect` one-shot (serverintrospect.cpp:47-49):
-    /// it is removed on EVERY terminal reply — success OR error — unlike a GPR
-    /// op. The success-gating from that fix must apply
-    /// ONLY to GPR kinds; a naive `last_request && success` for all kinds would
-    /// leak a failed introspection's reserved IOID. Lock the kind distinction:
-    /// an error completion of a GET_FIELD op still frees it.
-    #[epics_macros_rs::epics_test]
-    async fn get_field_one_shot_removed_on_error_completion() {
-        let (sid, ioid) = (4u32, 90u32);
-        let source: DynSource = Arc::new(crate::server_native::SharedSource::new());
-        let mut op = non_monitor_op_state(
-            std::sync::Arc::new(FieldDesc::Variant),
-            OpKind::GetField,
-            BitSet::with_capacity(0),
-        );
-        op.exec_state = ExecState::Executing;
-        // The Rust slow path always reserves a GET_FIELD op as last_request.
-        op.last_request = true;
-        let op_id = op.monitor_op_id;
-
-        let mut channels = ChannelTable::new();
-        let mut ops = HashMap::new();
-        ops.insert(ioid, op);
-        channels.insert(
-            sid,
-            ChannelState::detached(ChannelOpen {
-                name: "dut".into(),
-                cid: 0,
-                sid,
-                introspection: Some(std::sync::Arc::new(FieldDesc::Variant)),
-                source,
-                stat: crate::server_native::peers::ChannelStat::new(String::new()),
-                open_cred: Arc::new(ClientCredentials::anonymous(TEST_PEER)),
-            })
-            .with_ops(ops),
-        );
-
-        // Error completion (success = false) of a one-shot GET_FIELD still
-        // removes it — the success gate does not reach this kind.
-        apply_exec_finish(
-            &mut channels,
-            ExecFinished {
-                sid,
-                ioid,
-                op_id,
-                success: false,
-                scratch: None,
-            },
-        )
-        .await;
-        assert!(
-            !channels[&sid].ops().contains_key(&ioid),
-            "GET_FIELD one-shot is removed on every terminal reply, even an error"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -26103,7 +26527,7 @@ mod inbound_message_cap_tests {
         let wire = header_announcing(DEFAULT_MAX_MESSAGE_SIZE as u32 + 1);
         let mut reader = std::io::Cursor::new(wire);
         let mut rx = FrameRx::new(PeerRole::Server, Some(DEFAULT_MAX_MESSAGE_SIZE));
-        let err = read_frame(&mut reader, &mut rx)
+        let err = read_frame(&mut reader, &mut rx, &LastRx::new(Default::default()))
             .await
             .expect_err("an over-cap header must be refused");
         let msg = err.to_string();
@@ -26126,7 +26550,7 @@ mod inbound_message_cap_tests {
         wire.extend_from_slice(&[0u8; 16]);
         let mut reader = std::io::Cursor::new(wire);
         let mut rx = FrameRx::new(PeerRole::Server, Some(cap));
-        let frame = read_frame(&mut reader, &mut rx)
+        let (frame, _) = read_frame(&mut reader, &mut rx, &LastRx::new(Default::default()))
             .await
             .expect("a message exactly at the cap must be admitted");
         assert_eq!(frame.payload.len(), cap);
@@ -26138,7 +26562,7 @@ mod inbound_message_cap_tests {
         let wire = header_announcing(cap as u32 + 1);
         let mut reader = std::io::Cursor::new(wire);
         let mut rx = FrameRx::new(PeerRole::Server, Some(cap));
-        let err = read_frame(&mut reader, &mut rx)
+        let err = read_frame(&mut reader, &mut rx, &LastRx::new(Default::default()))
             .await
             .expect_err("one byte over the cap must be refused");
         assert!(err.to_string().contains("exceeds max_message_size"));
@@ -26152,7 +26576,7 @@ mod inbound_message_cap_tests {
         let wire = header_announcing(DEFAULT_MAX_MESSAGE_SIZE as u32 + 1);
         let mut reader = std::io::Cursor::new(wire);
         let mut rx = FrameRx::new(PeerRole::Server, None);
-        let err = read_frame(&mut reader, &mut rx)
+        let err = read_frame(&mut reader, &mut rx, &LastRx::new(Default::default()))
             .await
             .expect_err("the stream ends after the header, so this cannot succeed");
         // The refusal must be the *stream ending*, not the cap.
@@ -26221,6 +26645,7 @@ mod tx_byte_budget_tests {
     #[epics_macros_rs::epics_test]
     async fn a_reservation_cancelled_before_its_slot_returns_its_bytes() {
         let (tx, _rx, budget, _subscribers) = SrvTx::channel(1, 1024);
+        let free = budget.sem.available_permits();
         tx.send(vec![0u8; 8]).await.expect("fill the only slot");
         let mut parked = Box::pin(tx.send(vec![0u8; 100]));
         assert!(
@@ -26229,9 +26654,9 @@ mod tx_byte_budget_tests {
                 .is_none(),
             "the sender must hold its bytes and wait for the slot"
         );
-        assert_eq!(budget.sem.available_permits(), 1024 - 8 - 100);
+        assert_eq!(budget.sem.available_permits(), free - 8 - 100);
         drop(parked);
-        assert_eq!(budget.sem.available_permits(), 1024 - 8);
+        assert_eq!(budget.sem.available_permits(), free - 8);
     }
 
     /// A hosted subscriber's frame holds its bytes until the writer has
@@ -26240,6 +26665,7 @@ mod tx_byte_budget_tests {
     async fn a_hosted_frame_holds_its_bytes_until_written() {
         let (tx, rx, budget, subscribers) = SrvTx::channel(4, 1024);
         let mut queues = WriterQueues::new(rx, subscribers);
+        let free = budget.sem.available_permits();
         let (_abort, ()) = tx
             .send_hosting(b"i".to_vec(), |tx| {
                 let task = async move {
@@ -26257,7 +26683,8 @@ mod tx_byte_budget_tests {
             2,
             "the INIT reply and the hosted frame"
         );
-        assert_eq!(budget.sem.available_permits(), 1024 - 1 - 10);
+        assert_eq!(budget.sem.available_permits(), free - 1);
+        assert_eq!(queues.subscribers.host.lock().unwritten, (1, 10));
     }
 
     /// The replies of a burst are encoded into the buffers of the last burst
@@ -26478,9 +26905,9 @@ mod tx_byte_budget_tests {
     #[epics_macros_rs::epics_test]
     async fn a_batch_holds_its_bytes_through_the_write() {
         use tokio::io::AsyncReadExt;
-        const LIMIT: usize = 1024;
-        let (tx, rx, budget, subscribers) = SrvTx::channel(8, LIMIT);
+        let (tx, rx, budget, subscribers) = SrvTx::channel(8, 1024);
         let mut queues = WriterQueues::new(rx, subscribers);
+        let free = budget.sem.available_permits();
         let (_abort, ()) = tx
             .send_hosting(vec![1u8; 30], |tx| {
                 let task = async move {
@@ -26492,13 +26919,16 @@ mod tx_byte_budget_tests {
             })
             .await;
         tx.send(vec![4u8; 40]).await.expect("an rx frame");
-        let sent = 30 + 50 + 70 + 40;
+        let replies = 30 + 40;
+        let sent = replies + 50 + 70;
+        let unwritten = |queues: &WriterQueues| queues.subscribers.host.lock().unwritten;
 
         let mut batch = WriteBatch::default();
         let first = queues.rx.try_recv().ok();
         queues.fill(first, &mut batch).await;
         assert_eq!(batch.frames().len(), 4);
-        assert_eq!(budget.sem.available_permits(), LIMIT - sent);
+        assert_eq!(budget.sem.available_permits(), free - replies);
+        assert_eq!(unwritten(&queues), (2, 50 + 70));
 
         // A socket that takes 16 bytes until the peer reads.
         let (mut sock, mut peer) = tokio::io::duplex(16);
@@ -26509,12 +26939,14 @@ mod tx_byte_budget_tests {
                 .is_none(),
             "the write must wait on the full socket"
         );
-        assert_eq!(budget.sem.available_permits(), LIMIT - sent);
+        assert_eq!(budget.sem.available_permits(), free - replies);
         let mut wire = vec![0u8; sent];
         let (done, read) = tokio::join!(write, peer.read_exact(&mut wire));
         assert!(matches!(done, Ok(Ok(()))));
         read.expect("the peer reads every frame");
-        assert_eq!(budget.sem.available_permits(), LIMIT);
+        assert_eq!(budget.sem.available_permits(), free);
+        queues.fill(None, &mut WriteBatch::default()).await;
+        assert_eq!(unwritten(&queues), (0, 0));
     }
 
     /// A write that keeps taking bytes is never stalled however long it
@@ -26579,6 +27011,107 @@ mod tx_byte_budget_tests {
         );
     }
 
+    /// A writer that takes every byte and hands none on, as TLS does in front
+    /// of a peer that stopped reading: the write stalls in its flush.
+    #[cfg(tokio_backend)]
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_that_gets_nowhere_stalls_the_write() {
+        struct Keeps;
+        impl tokio::io::AsyncWrite for Keeps {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        const STALL: Duration = Duration::from_millis(500);
+        let (tx, rx, budget, subscribers) = SrvTx::channel(8, 64);
+        tx.send(vec![7u8; 64]).await.expect("a frame");
+        let mut queues = WriterQueues::new(rx, subscribers);
+        let mut batch = WriteBatch::default();
+        let first = queues.rx.try_recv().ok();
+        queues.fill(first, &mut batch).await;
+        let done = tokio::time::timeout(4 * STALL, batch.write_to(&mut Keeps, Some(STALL))).await;
+        assert!(matches!(done, Ok(Err(Stalled))), "{done:?}");
+        assert_eq!(budget.sem.available_permits(), 0, "the bytes never left");
+    }
+
+    /// The same bound for a TLS peer, judged by the ciphertext that leaves:
+    /// the whole batch is in rustls after one write, and its flush says
+    /// nothing until the last of it is gone.
+    #[cfg(all(feature = "tls", tokio_backend))]
+    #[tokio::test(start_paused = true)]
+    async fn a_tls_write_stalls_only_while_no_ciphertext_leaves() {
+        use crate::frame_tx::CircuitWrite;
+        use tokio::io::AsyncReadExt;
+        const STALL: Duration = Duration::from_millis(500);
+        const CAP: usize = 1024;
+        // Taken CAP bytes per 50 ms, the frame takes four times STALL.
+        const LEN: usize = 40 * CAP;
+
+        for reads in [true, false] {
+            let (near, far) = tokio::io::duplex(CAP);
+            let (acceptor, connector, name) = crate::frame_tx::test_tls();
+            let (near, far) = tokio::join!(
+                acceptor.accept(SinceProgress::new(near, STALL)),
+                connector.connect(name, far)
+            );
+            let (read, mut write) = super::super::accept::split_tls(near.expect("accepted"));
+            let (mut wire, _) = far.expect("connected").into_inner();
+
+            let (tx, rx, _budget, subscribers) = SrvTx::channel(8, LEN);
+            tx.send(vec![7u8; LEN]).await.expect("a frame");
+            let mut queues = WriterQueues::new(rx, subscribers);
+            let mut batch = WriteBatch::default();
+            let first = queues.rx.try_recv().ok();
+            queues.fill(first, &mut batch).await;
+
+            let stall_after = write.writer_owns_stall().then_some(STALL);
+            let started = tokio::time::Instant::now();
+            // The circuit goes with the write, so its end ends the reader.
+            let write = async move {
+                let _read = read;
+                let write = batch.write_to(&mut write, stall_after);
+                let done = tokio::time::timeout(20 * STALL, write).await;
+                (done.expect("the write went on"), started.elapsed())
+            };
+            let reader = async {
+                let mut buf = [0u8; CAP];
+                while reads && wire.read(&mut buf).await.expect("read") != 0 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            let ((done, waited), ()) = tokio::join!(write, reader);
+            if reads {
+                assert!(matches!(done, Ok(Ok(()))), "{done:?} after {waited:?}");
+                assert!(
+                    waited > 3 * STALL,
+                    "the write outlasts STALL, or it proves nothing"
+                );
+            } else {
+                assert!(matches!(done, Err(Stalled)), "{done:?} after {waited:?}");
+                assert!(
+                    (STALL..STALL + Duration::from_millis(20)).contains(&waited),
+                    "stalled after {waited:?}"
+                );
+            }
+        }
+    }
+
     /// The writer-death path: closing the budget (what
     /// [`TxBudgetCloseGuard`] does when the writer task ends or is
     /// aborted) must fail a sender parked in `TxBudget::acquire` — the
@@ -26627,7 +27160,9 @@ mod tx_byte_budget_tests {
         let tx = tx.clone();
         let (end, state) = OpEnd::new();
         let body: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
-            Box::pin(async move { guard.reply(&tx, reply, true).await });
+            Box::pin(async move {
+                guard.reply(&tx, move |_| ExecReply::done(reply)).await;
+            });
         (UntilEnd::new(body, state), end)
     }
 
@@ -26735,7 +27270,9 @@ mod tx_byte_budget_tests {
         let reply_tx = tx.clone();
         let (end, state) = OpEnd::new();
         let body: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
-            Box::pin(async move { guard.reply(&reply_tx, vec![1u8], true).await });
+            Box::pin(async move {
+                guard.reply(&reply_tx, |_| ExecReply::done(vec![1u8])).await;
+            });
         let mut producer = std::pin::pin!(UntilEnd::new(body, state));
         op.data_task_end = Some(Arc::new(end));
         let mut channels = ChannelTable::new();
@@ -26794,13 +27331,12 @@ mod tx_byte_budget_tests {
     #[epics_macros_rs::epics_test]
     async fn a_monitor_finish_is_applied_while_the_client_reads_nothing() {
         let (sid, ioid) = (5u32, 77u32);
-        let (srv_tx, rx, _budget, subscribers) = SrvTx::channel(8, 64);
+        let (srv_tx, rx, _budget, subscribers) = SrvTx::channel(8, 1024);
         let mut queues = WriterQueues::new(rx, subscribers);
         let tx = ChannelTx::new(
             srv_tx,
             crate::server_native::peers::ChannelStat::new(String::new()),
         );
-        tx.send(vec![0u8; 60]).await.expect("most of the budget");
         let mut op = non_monitor_op_state(
             std::sync::Arc::new(FieldDesc::Variant),
             OpKind::Monitor,
@@ -26838,34 +27374,22 @@ mod tx_byte_budget_tests {
         let mut batch = WriteBatch::default();
         let first = queues.rx.try_recv().ok();
         queues.fill(first, &mut batch).await;
-        assert_eq!(batch.frames(), vec![vec![0u8; 60], b"i".to_vec()]);
-        let fin = match fin_rx.try_recv() {
-            Ok(fin) => fin,
-            Err(_) => {
-                drop(std::mem::take(&mut batch));
-                queues.poll_subscribers().await;
-                queues.fill(None, &mut batch).await;
-                assert_eq!(batch.frames(), vec![vec![2u8; 30]]);
-                fin_rx.try_recv().expect("the finish rides with the FINISH")
-            }
-        };
+        assert_eq!(batch.frames(), vec![b"i".to_vec(), vec![2u8; 30]]);
+        let fin = fin_rx.try_recv().expect("the finish rides with the FINISH");
         apply_monitor_finish(&mut channels, fin);
         assert!(channels[&sid].ops().get(&ioid).is_none());
     }
 
-    /// Unlike [`an_ended_reply_waits_for_room_in_a_full_writer_queue`], a
-    /// subscriber the writer hosts ends at its last poll, and the frame that
-    /// poll left waiting on the byte budget goes with it: pvxs's `doReply`
-    /// deferred to the backlog finds the op Dead (`servermon.cpp:115-127`).
-    #[epics_macros_rs::epics_test]
-    async fn an_ended_subscriber_drops_what_waits_for_budget() {
-        use futures_util::future::poll_immediate;
-        let (tx, rx, _budget, subscribers) = SrvTx::channel(8, 64);
+    /// A subscriber waits for room in the writer, and its op ends while a
+    /// write still holds the bytes; an entry is queued once they come back.
+    /// Returns the frames written from the end on.
+    async fn ends_waiting_for_room(end_op: impl FnOnce(&OpEnd)) -> Vec<Vec<u8>> {
+        let (tx, rx, _budget, subscribers) = SrvTx::channel(8, 256);
         let mut queues = WriterQueues::new(rx, subscribers);
-        tx.send(vec![0u8; 50]).await.expect("most of the budget");
         let (end, ()) = tx
             .send_hosting(b"i".to_vec(), |tx| {
                 let task = async move {
+                    let _ = tx.send(vec![0u8; 200]).await;
                     let _ = tx.send(vec![2u8; 30]).await;
                     std::future::pending::<()>().await
                 };
@@ -26875,19 +27399,63 @@ mod tx_byte_budget_tests {
         let mut batch = WriteBatch::default();
         let first = queues.rx.try_recv().ok();
         queues.fill(first, &mut batch).await;
-        assert_eq!(batch.frames(), vec![vec![0u8; 50], b"i".to_vec()]);
-        let mut ended = std::pin::pin!(end.end());
+        assert_eq!(batch.frames(), vec![b"i".to_vec(), vec![0u8; 200]]);
+        end_op(&end);
         queues.poll_subscribers().await;
-        assert!(
-            poll_immediate(ended.as_mut()).await.is_some(),
-            "a hosted subscriber ends at its last poll"
-        );
-        drop(batch);
-        tx.send(vec![3u8; 10]).await.expect("the returned budget");
+        tx.send(vec![3u8; 60]).await.expect("the replies' budget");
         let mut batch = WriteBatch::default();
         let next = queues.rx.try_recv().ok();
         queues.fill(next, &mut batch).await;
-        assert_eq!(batch.frames(), vec![vec![3u8; 10]]);
+        batch.frames()
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn an_ended_subscriber_sends_what_waits_for_room() {
+        assert_eq!(
+            ends_waiting_for_room(OpEnd::ask).await,
+            [vec![2u8; 30], vec![3u8; 60]]
+        );
+    }
+
+    /// pvxs's `doReply` deferred to the backlog finds the op Dead
+    /// (`servermon.cpp:115-127`).
+    #[epics_macros_rs::epics_test]
+    async fn a_destroyed_subscriber_drops_what_waits_for_room() {
+        assert_eq!(ends_waiting_for_room(OpEnd::kill).await, [vec![3u8; 60]]);
+    }
+
+    /// The end and the entry behind it can both be queued before the writer
+    /// has adopted the subscriber at all.
+    #[epics_macros_rs::epics_test]
+    async fn a_subscriber_ended_before_its_adoption_sends_ahead_of_the_next_entry() {
+        let (tx, rx, _budget, subscribers) = SrvTx::channel(8, 64);
+        let mut queues = WriterQueues::new(rx, subscribers);
+        let (end, ()) = tx
+            .send_hosting(b"init".to_vec(), |tx| {
+                let task = async move {
+                    for n in 1..=3 {
+                        let _ = tx.send(vec![n; 50]).await;
+                    }
+                };
+                (task, ())
+            })
+            .await;
+        end.ask();
+        tx.send(b"destroy".to_vec()).await.expect("queued");
+        let mut wire = Vec::new();
+        let mut batch = WriteBatch::default();
+        let first = queues.rx.try_recv().ok();
+        queues.fill(first, &mut batch).await;
+        wire.extend(batch.frames());
+        while wire.last().is_none_or(|last| last != b"destroy") {
+            let mut batch = WriteBatch::default();
+            queues.fill(None, &mut batch).await;
+            wire.extend(batch.frames());
+        }
+        assert_eq!(
+            wire,
+            [&b"init"[..], &[1; 50], &[2; 50], &[3; 50], b"destroy"].map(<[u8]>::to_vec)
+        );
     }
 }
 
@@ -27278,7 +27846,7 @@ mod hosted_subscriber_tests {
         end(doomed);
         go.try_send(()).expect("the live subscriber has room");
         std::future::poll_fn(|cx| queues.subscribers.poll_drive(cx)).await;
-        assert_eq!(queues.subscribers.live.len(), 1);
+        assert_eq!(queues.subscribers.live(), 1);
         assert_eq!(
             queues.subscribers.take_frame().map(|q| q.0.into_vec()),
             Some(b"s".to_vec())
@@ -27338,7 +27906,7 @@ mod hosted_subscriber_tests {
         let mut batch = WriteBatch::default();
         let first = queues.rx.try_recv().ok();
         queues.fill(first, &mut batch).await;
-        assert_eq!(queues.subscribers.live.len(), 2);
+        assert_eq!(queues.subscribers.live(), 2);
         drop(queues);
         assert!(ended.recv().is_err(), "every subscriber was dropped");
     }
@@ -27353,44 +27921,163 @@ mod hosted_subscriber_tests {
         assert_eq!(longest_rx_run(frame).await, 8);
     }
 
-    /// The sizes of the frames one writer pass takes from a hosted
-    /// subscriber that has `frames` frames of `len` bytes ready.
-    async fn one_hosted_pass(len: usize, frames: usize) -> Vec<usize> {
+    /// One hosted subscriber for each of `frames`, with that many frames of
+    /// `len` bytes ready.
+    async fn hosted(len: usize, frames: &[usize]) -> (Vec<super::OpEnd>, super::SubscriberSet) {
+        hosted_counting(len, frames, &Arc::default()).await
+    }
+
+    /// [`hosted`], with every poll of a subscriber counted into `polls`.
+    async fn hosted_counting(
+        len: usize,
+        frames: &[usize],
+        polls: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> (Vec<super::OpEnd>, super::SubscriberSet) {
         use super::{Outbound, SrvTx, TxBudget};
 
-        let (tx, mut rx, _budget, mut subscribers) = SrvTx::channel(4, TxBudget::MAX_CHARGE);
-        let (_abort, ()) = tx
-            .send_hosting(Vec::new(), |tx| {
-                let task = async move {
-                    for _ in 0..frames {
-                        if tx.send(vec![0u8; len]).await.is_err() {
-                            return;
+        let (tx, mut rx, _budget, mut subscribers) =
+            SrvTx::channel(frames.len(), TxBudget::MAX_CHARGE);
+        let mut ends = Vec::new();
+        for (mark, &frames) in frames.iter().enumerate() {
+            let (end, ()) = tx
+                .send_hosting(Vec::new(), |tx| {
+                    let task = async move {
+                        for _ in 0..frames {
+                            let _ = tx.send(vec![mark as u8; len]).await;
                         }
-                    }
-                    std::future::pending::<()>().await
-                };
-                (task, ())
-            })
-            .await;
-        let Ok(Outbound::Hosting(_, task)) = rx.try_recv() else {
-            panic!("the INIT reply carries its subscriber");
-        };
-        subscribers.adopt(task);
+                        std::future::pending::<()>().await
+                    };
+                    let mut task = Box::pin(task);
+                    let polls = polls.clone();
+                    let counted = std::future::poll_fn(move |cx| {
+                        polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        task.as_mut().poll(cx)
+                    });
+                    (counted, ())
+                })
+                .await;
+            let Ok(Outbound::Hosting(_, task)) = rx.try_recv() else {
+                panic!("the INIT reply carries its subscriber");
+            };
+            subscribers.adopt(task);
+            ends.push(end);
+        }
+        (ends, subscribers)
+    }
+
+    /// Whose frames the writer takes in its next pass.
+    async fn next_pass(subscribers: &mut super::SubscriberSet) -> Vec<u8> {
         std::future::poll_fn(|cx| {
             let _ = subscribers.poll_drive(cx);
             std::task::Poll::Ready(())
         })
         .await;
+        let host = subscribers.host.clone();
         std::iter::from_fn(|| subscribers.take_frame())
-            .map(|super::Queued(frame, _)| frame.len())
+            .map(|super::Queued(frame, _)| {
+                host.written((1, frame.len()));
+                frame.into_vec()[0]
+            })
             .collect()
+    }
+
+    /// Passes with nobody hosted, before the first subscriber and after the
+    /// last, take nothing from the one adopted next.
+    #[epics_macros_rs::epics_test]
+    async fn a_subscriber_adopted_after_idle_passes_has_its_turn() {
+        use super::{Outbound, SrvTx, TxBudget};
+
+        let (tx, mut rx, _budget, mut subscribers) = SrvTx::channel(1, TxBudget::MAX_CHARGE);
+        for mark in [1u8, 2] {
+            assert!(next_pass(&mut subscribers).await.is_empty());
+            assert!(subscribers.has_room() && !subscribers.ending());
+            let (_end, ()) = tx
+                .send_hosting(Vec::new(), |tx| {
+                    let task = async move {
+                        let _ = tx.send(vec![mark; 16]).await;
+                    };
+                    (task, ())
+                })
+                .await;
+            let Ok(Outbound::Hosting(_, task)) = rx.try_recv() else {
+                panic!("the INIT reply carries its subscriber");
+            };
+            subscribers.adopt(task);
+            assert_eq!(next_pass(&mut subscribers).await, [mark]);
+            assert_eq!(subscribers.live(), 0);
+        }
+    }
+
+    /// A frame costs its subscriber one poll, however many wait their turn.
+    #[epics_macros_rs::epics_test]
+    async fn a_frame_costs_one_poll_however_long_the_line() {
+        for subscribers in [10, 10_000] {
+            let polls = Arc::default();
+            let frames = vec![3; subscribers];
+            let (_ends, mut set) = hosted_counting(200, &frames, &polls).await;
+            let mut sent = 0;
+            while sent < 3 * subscribers {
+                sent += next_pass(&mut set).await.len();
+            }
+            let polls = polls.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(polls <= sent, "{polls} polls for {sent} frames");
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn subscribers_that_never_run_dry_take_turns() {
+        let (_ends, mut subscribers) = hosted(super::WRITER_COALESCE_BYTES, &[9; 4]).await;
+        // It is alone in line until the others are polled at all.
+        assert_eq!(next_pass(&mut subscribers).await, [0]);
+        let mut passes = Vec::new();
+        for _ in 0..12 {
+            passes.extend(next_pass(&mut subscribers).await);
+        }
+        assert_eq!(passes, [1, 2, 3, 0].repeat(3));
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn those_a_full_pass_left_out_fill_the_next() {
+        let limit = super::WRITER_PASS_FRAMES;
+        let (_ends, mut subscribers) = hosted(16, &vec![1; limit + 9]).await;
+        assert_eq!(next_pass(&mut subscribers).await.len(), limit);
+        let rest: Vec<u8> = (limit as u8..).take(9).collect();
+        assert_eq!(next_pass(&mut subscribers).await, rest);
+        assert!(next_pass(&mut subscribers).await.is_empty());
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_destroyed_subscriber_leaves_its_turn_to_the_next() {
+        let (ends, mut subscribers) = hosted(super::WRITER_COALESCE_BYTES, &[9; 4]).await;
+        assert_eq!(next_pass(&mut subscribers).await, [0]);
+        ends[1].kill();
+        ends[2].kill();
+        let mut passes = Vec::new();
+        for _ in 0..3 {
+            passes.extend(next_pass(&mut subscribers).await);
+        }
+        assert_eq!(passes, [3, 0, 3]);
+    }
+
+    /// Every `rx` entry waits for it.
+    #[epics_macros_rs::epics_test]
+    async fn an_ended_subscriber_has_the_turns_until_it_is_done() {
+        let (ends, mut subscribers) = hosted(super::WRITER_COALESCE_BYTES, &[9, 9, 9, 3]).await;
+        assert_eq!(next_pass(&mut subscribers).await, [0]);
+        ends[3].ask();
+        let mut passes = Vec::new();
+        while passes.len() < 6 {
+            passes.extend(next_pass(&mut subscribers).await);
+        }
+        assert_eq!(passes, [3, 3, 3, 1, 2, 0]);
     }
 
     /// A pass of small frames ends at [`WRITER_PASS_FRAMES`].
     #[epics_macros_rs::epics_test]
     async fn a_hosted_pass_stops_at_the_frame_limit() {
-        let pass = one_hosted_pass(16, 4 * super::WRITER_PASS_FRAMES).await;
-        assert_eq!(pass.len(), super::WRITER_PASS_FRAMES);
+        let limit = super::WRITER_PASS_FRAMES;
+        let (_ends, mut subscribers) = hosted(16, &[4 * limit]).await;
+        assert_eq!(next_pass(&mut subscribers).await.len(), limit);
     }
 
     /// A pass of large frames ends at [`WRITER_COALESCE_BYTES`], short of
@@ -27398,8 +28085,8 @@ mod hosted_subscriber_tests {
     #[epics_macros_rs::epics_test]
     async fn a_hosted_pass_stops_at_the_byte_limit() {
         let len = super::WRITER_COALESCE_BYTES / 8;
-        let pass = one_hosted_pass(len, 32).await;
-        assert_eq!(pass, [len; 8]);
+        let (_ends, mut subscribers) = hosted(len, &[32]).await;
+        assert_eq!(next_pass(&mut subscribers).await.len(), 8);
     }
 
     /// `dut` as an NTScalarArray of doubles, whose one subscription the test
@@ -27482,7 +28169,7 @@ mod hosted_subscriber_tests {
     /// half again as big sticks the writer once it is out, its client reading
     /// nothing through a window pinned small ([`connect_with_small_window`]),
     /// yet leaves room in the connection's byte budget, twice it
-    /// ([`super::TCP_TX_LIMIT_MULT`]), whose exhaustion stops the read loop
+    /// ([`TxLimit`]), whose exhaustion stops the read loop
     /// as pvxs's `tcp_tx_limit` does. Where in its bytes the writer sticks is
     /// the host's: Windows takes a whole send while its buffer has room.
     fn accepted_sndbuf() -> usize {
@@ -27782,6 +28469,41 @@ mod hosted_subscriber_tests {
             assert_eq!(get_replies(&mut stream), want, "every GET");
         }
 
+        /// The report's `ops_init` counts operations, not the frames they take.
+        #[cfg(tokio_backend)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_report_counts_an_operation_once_however_many_frames_it_takes() {
+            let (server, mut stream) = tokio_serve(Arc::new(LoopDut::default()), isolated_config());
+            let sid = create_channel(&mut stream);
+            let codec = PvaCodec::new();
+            let req = build_pv_request_value_only(false);
+            stream
+                .write_all(&codec.build_get_init(sid, 1, &req))
+                .unwrap();
+            next(&mut stream, Command::Get);
+            for _ in 0..3 {
+                stream.write_all(&codec.build_get(sid, 1)).unwrap();
+                next(&mut stream, Command::Get);
+            }
+            stream
+                .write_all(&codec.build_monitor_init(sid, 2, &req, None))
+                .unwrap();
+            next(&mut stream, Command::Monitor);
+            stream
+                .write_all(&codec.build_monitor_start(sid, 2))
+                .unwrap();
+            stream
+                .write_all(&codec.build_monitor_pause(sid, 2))
+                .unwrap();
+            stream.write_all(&codec.build_get(sid, 1)).unwrap();
+            next(&mut stream, Command::Get);
+            let report = server
+                .downcast_ref::<crate::server_native::PvaServer>()
+                .unwrap()
+                .report();
+            assert_eq!(report.peers[0].1.ops_init, 2, "one GET and one MONITOR");
+        }
+
         fn creates_written_together(driver: Driver) {
             let (_server, mut stream) = driver(Arc::default());
             // Past the handshake, so the batch meets an idle loop.
@@ -27890,14 +28612,15 @@ mod hosted_subscriber_tests {
         /// hold.
         const BIG: usize = 24 * 1024 * 1024;
 
-        /// A server for `big`, a [`BIG`]-byte array, under a 500 ms
-        /// `send_timeout`, with its GET reply begun: returns the server, the
-        /// stream positioned at the reply's body, and the body's length.
+        /// A server for `big`, a [`BIG`]-byte array, with its GET
+        /// reply begun: returns the server, the stream positioned at the
+        /// reply's body, and the body's length.
         fn big_get_begun(
             serve: fn(
                 Arc<crate::server_native::SharedSource>,
                 PvaServerConfig,
             ) -> (Server, TcpStream),
+            send_timeout: Duration,
         ) -> (Server, TcpStream, usize) {
             use crate::pvdata::TypedScalarArray;
             use crate::server_native::{SharedPV, SharedSource};
@@ -27921,7 +28644,7 @@ mod hosted_subscriber_tests {
             let source = SharedSource::new();
             source.add("dut", pv);
             let config = PvaServerConfig {
-                send_timeout: Duration::from_millis(500),
+                send_timeout,
                 ..isolated_config()
             };
             let (server, mut stream) = serve(Arc::new(source), config);
@@ -27950,27 +28673,18 @@ mod hosted_subscriber_tests {
             (server, stream, len)
         }
 
-        /// A reply still moving after `send_timeout` keeps its connection, as
-        /// pvxs's bufferevent write timeout (`serverconn.cpp:85`) runs only
-        /// while no byte leaves, and an echo after it is answered.
+        /// A reply several times what the socket buffers hold arrives whole,
+        /// and an echo after it is answered.
         ///
-        /// Nothing is queued behind the reply while it moves: the kernel may
-        /// take the reply's tail seconds before the reader does (Windows
-        /// grows its send backlog with a reader that keeps up), and a frame
-        /// behind it then waits that long with no byte leaving, which is a
-        /// stall by the rule.
-        ///
-        /// Linux only: macOS refused writes for 500 ms while the reader still
-        /// got bytes every 100 ms, as Windows does, so only Linux stalls the
-        /// writer solely for a reader that pauses.
+        /// Linux only: not tried on the other kernels.
         #[cfg(target_os = "linux")]
-        fn a_reply_that_keeps_moving_keeps_its_connection(
+        fn a_large_reply_arrives_whole(
             serve: fn(
                 Arc<crate::server_native::SharedSource>,
                 PvaServerConfig,
             ) -> (Server, TcpStream),
         ) {
-            let (_server, mut stream, len) = big_get_begun(serve);
+            let (_server, mut stream, len) = big_get_begun(serve, fact_budget::FACT_BUDGET);
             let mut echo = Vec::new();
             PvaHeader::control(
                 false,
@@ -27979,27 +28693,8 @@ mod hosted_subscriber_tests {
                 0,
             )
             .write_into(&mut echo);
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut got = 0;
-            // The reader's own longest pause: the server is right to stall
-            // once it reaches `send_timeout`.
-            let mut last = std::time::Instant::now();
-            let mut longest = Duration::ZERO;
-            while got < len {
-                std::thread::sleep(Duration::from_millis(10)); // not-a-wait: paces the drain
-                let read = stream.read(&mut buf[..(len - got).min(64 * 1024)]);
-                longest = longest.max(last.elapsed());
-                last = std::time::Instant::now();
-                match read {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => got += n,
-                }
-            }
-            assert_eq!(
-                got, len,
-                "the server gave up on a reply that kept moving; the reader's \
-                 longest pause was {longest:?}"
-            );
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).expect("the whole reply");
             stream.write_all(&echo).unwrap();
             loop {
                 let (hdr, _) = read_frame(&mut stream);
@@ -28021,7 +28716,7 @@ mod hosted_subscriber_tests {
             ) -> (Server, TcpStream),
             live: fn(&Server) -> usize,
         ) {
-            let (server, _stream, _len) = big_get_begun(serve);
+            let (server, _stream, _len) = big_get_begun(serve, Duration::from_millis(500));
             let deadline =
                 epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
             while live(&server) != 0 {
@@ -28078,6 +28773,65 @@ mod hosted_subscriber_tests {
             a_silent_peer_is_reaped_from_a_parked_loop(reactor_serve, reactor_live);
         }
 
+        /// A connection dropped while a DESTROY_CHANNEL waits for the
+        /// channel's last reply still closes that channel with its source.
+        #[epics_macros_rs::epics_test]
+        async fn a_channel_dropped_mid_destroy_is_closed_once() {
+            use std::collections::HashMap;
+            use std::net::SocketAddr;
+
+            use crate::server_native::tcp::{
+                BitSet, ChannelOpen, ChannelState, ChannelTable, ChannelTeardownCtx,
+                ClientCredentials, ConnChannels, DestroyCause, OpEnd, OpKind,
+                finalize_channel_destroy, non_monitor_op_state, test_srv_tx,
+            };
+
+            let (sid, ioid) = (3, 88);
+            let intro = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+            let source = Arc::new(LoopDut::default());
+            let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
+            let mut op = non_monitor_op_state(intro.clone(), OpKind::Get, BitSet::new());
+            let (end, unfinished) = OpEnd::new();
+            op.data_task_end = Some(Arc::new(end));
+            let mut table = ChannelTable::new();
+            table.insert(
+                sid,
+                ChannelState::detached(ChannelOpen {
+                    name: "dut".into(),
+                    cid: 1,
+                    sid,
+                    introspection: Some(intro),
+                    source: source.clone(),
+                    stat: crate::server_native::peers::ChannelStat::new(String::new()),
+                    open_cred: Arc::new(ClientCredentials::anonymous(peer)),
+                })
+                .with_ops(HashMap::from([(ioid, op)])),
+            );
+            let mut channels = ConnChannels { table, peer };
+            let peer_entry = crate::server_native::peers::PeerEntry::new(false);
+            let (tx, _rx) = test_srv_tx(4);
+            let ctx = ChannelTeardownCtx {
+                tx: &tx,
+                order: ByteOrder::Little,
+                peer,
+                peer_entry: &peer_entry,
+            };
+            let destroy = finalize_channel_destroy(
+                sid,
+                1,
+                DestroyCause::ClientInitiated,
+                &mut channels,
+                &ctx,
+            );
+            assert!(
+                futures_util::FutureExt::now_or_never(destroy).is_none(),
+                "the destroy waits for the op's task"
+            );
+            drop(channels);
+            drop(unfinished);
+            assert_eq!(source.1.load(Ordering::SeqCst), 1);
+        }
+
         #[cfg(tokio_backend)]
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_stop_closes_the_open_channels_on_the_tokio_driver() {
@@ -28093,20 +28847,20 @@ mod hosted_subscriber_tests {
         #[cfg(tokio_backend)]
         #[cfg(target_os = "linux")]
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_reply_that_keeps_moving_keeps_its_connection_on_the_tokio_driver() {
-            a_reply_that_keeps_moving_keeps_its_connection(tokio_serve);
+        async fn a_large_reply_arrives_whole_on_the_tokio_driver() {
+            a_large_reply_arrives_whole(tokio_serve);
         }
 
         #[cfg(target_os = "linux")]
         #[test]
-        fn a_reply_that_keeps_moving_keeps_its_connection_on_the_reactor_driver() {
-            a_reply_that_keeps_moving_keeps_its_connection(reactor_serve);
+        fn a_large_reply_arrives_whole_on_the_reactor_driver() {
+            a_large_reply_arrives_whole(reactor_serve);
         }
 
         #[cfg(target_os = "linux")]
         #[test]
-        fn a_reply_that_keeps_moving_keeps_its_connection_on_the_blocking_driver() {
-            a_reply_that_keeps_moving_keeps_its_connection(blocking_serve);
+        fn a_large_reply_arrives_whole_on_the_blocking_driver() {
+            a_large_reply_arrives_whole(blocking_serve);
         }
 
         #[cfg(tokio_backend)]

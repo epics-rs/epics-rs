@@ -369,9 +369,9 @@ impl Default for ClientSearchConfig {
 /// `EPICS_PVA_*` UDP knobs are resolved once at bind time rather than
 /// re-read from the process environment each tick.
 struct UdpTransport {
-    /// Ephemeral v4 SEARCH socket: sends SEARCH, receives the unicast
-    /// SEARCH_RESPONSE. All-NIC on the host, one wildcard socket on
-    /// `exec_backend`; either way one port, which is what
+    /// Ephemeral v4 SEARCH socket, bound to the wildcard: the routing table
+    /// picks the source of each SEARCH, and the unicast SEARCH_RESPONSE is
+    /// taken on any address of the host, at the port
     /// [`Self::response_port`] advertises.
     search_socket: Rebinding<SearchUdpSocket>,
     /// Optional v6 SEARCH socket, `None` when the host or target has no
@@ -391,8 +391,7 @@ struct SearchAddrList {
     /// multicast one with its own `,ttl`/`@iface`.
     extra_targets: Vec<Endpoint>,
     /// `EPICS_PVA_INTF_ADDR_LIST` (v4): constrains the auto-broadcast
-    /// expansion and the limited-broadcast fanout egress.
-    /// Empty = all-NIC default.
+    /// expansion. Empty = every interface.
     client_interfaces: Vec<Ipv4Addr>,
     /// `EPICS_PVA_BROADCAST_PORT` — the port SEARCH datagrams are sent to
     /// and beacons are received on (pvxs `udp_port`).
@@ -492,9 +491,7 @@ impl UdpTransport {
     }
 
     /// Response port stamped into every v4 SEARCH frame: the search
-    /// socket's, as bound now. All NICs share one ephemeral port
-    /// (`bind_ephemeral_same_port`), so any per-NIC socket gives the same
-    /// answer.
+    /// socket's, as bound now.
     fn response_port(&self) -> u16 {
         self.search_socket
             .current()
@@ -586,10 +583,7 @@ impl Beacons {
 enum SearchTransport {
     /// UDP SEARCH and beacon receive, alongside any TCP name servers.
     ///
-    /// Built on every backend. The `exec_backend` arm of [`SearchUdpSocket`]
-    /// is one wildcard socket with a receive pump instead of a per-NIC
-    /// reactor bundle, which is libca's own model and pvxs's beacon-listener
-    /// model (`udp_collector.cpp:140`).
+    /// Built on every backend.
     Udp(Box<UdpTransport>),
     /// No UDP socket is bound at all. Every SEARCH goes out over the
     /// configured TCP name servers (`ns_task`), and every UDP arm parks
@@ -609,14 +603,10 @@ impl SearchTransport {
     async fn bind_udp(config: &ClientSearchConfig, extra: Vec<SocketAddr>) -> PvaResult<Self> {
         // `EPICS_PVA_INTF_ADDR_LIST` (v4 entries) constrains the
         // auto-broadcast address expansion (in `search_targets`) to the
-        // listed interfaces. It does NOT reduce the active-search
-        // socket bundle: pvxs binds the search socket to wildcard
-        // (`src/client.cpp:578-590`) and applies `client::Config::interfaces`
-        // only to `expandAddrList` / `addGroups` (`config.cpp:624-651`)
-        // and beacon receive, sending every explicit `EPICS_PVA_ADDR_LIST`
-        // unicast target through the wildcard socket via the OS route.
-        // Constraining the bundle forced an explicit non-loopback target
-        // onto a loopback-only socket under `INTF_ADDR_LIST=127.0.0.1`.
+        // listed interfaces, not the search socket, as pvxs applies
+        // `client::Config::interfaces` only to `expandAddrList` / `addGroups`
+        // (`config.cpp:624-651`) and beacon receive: an explicit
+        // `EPICS_PVA_ADDR_LIST` target goes where the OS routes it.
         let mut client_interfaces: Vec<Ipv4Addr> = Vec::new();
         for ep in &config.interfaces {
             if let IpAddr::V4(v4) = ep.addr.ip()
@@ -1275,22 +1265,8 @@ const PVA_SEARCH_UDP_PRIORITY: epics_base_rs::runtime::task::ThreadPriority =
     super::server_conn::PVA_CLIENT_PRIORITY;
 
 async fn bind_ephemeral_udp() -> PvaResult<SearchUdpSocket> {
-    // SEARCH packets embed a `response_port` that IOCs reply unicast
-    // to. With per-NIC sockets we want every NIC's reply port to be
-    // identical so the IOC's response lands on the right
-    // logical socket regardless of which NIC delivered it back.
-    //
-    // The bundle is ALWAYS all-NIC, matching pvxs which binds the
-    // active-search socket to wildcard (`src/client.cpp:578-590`).
-    // `EPICS_PVA_INTF_ADDR_LIST` does NOT reduce this bundle: pvxs
-    // applies the interface list only to auto-broadcast expansion
-    // (`config.cpp:624-651`) and beacon receive, and sends every explicit
-    // `EPICS_PVA_ADDR_LIST` unicast target through the wildcard socket via
-    // the OS route. Reducing the bundle to the interface list would force an
-    // explicit non-loopback target onto a loopback-only socket under
-    // `INTF_ADDR_LIST=127.0.0.1`; the interface constraint lives only in
-    // `search_targets` (auto-broadcast generation) and `broadcast`'s
-    // limited-broadcast / multicast fanout egress.
+    // The wildcard, as pvxs `searchTx4` (`src/client.cpp:578-590`), whatever
+    // `EPICS_PVA_INTF_ADDR_LIST` says: that list is `search_targets`'s.
     #[cfg(all(exec_backend, unix))]
     let bound = super::server_conn::client_poller()
         .await
@@ -1783,7 +1759,7 @@ async fn run_engine(
     reactor: epics_base_rs::runtime::task::Reactor,
     mut cmd_rx: mpsc::Receiver<SearchCommand>,
     mut watch_rx: mpsc::UnboundedReceiver<Watch>,
-    // Either a bound UDP socket bundle plus its destination policy, or
+    // Either a bound UDP socket plus its destination policy, or
     // `NameServersOnly` — in which case every UDP arm below parks forever
     // and SEARCH leaves only over the TCP name-server connections.
     mut transport: SearchTransport,
@@ -7746,37 +7722,24 @@ mod tests {
         );
     }
 
-    /// `EPICS_PVA_INTF_ADDR_LIST` must NOT reduce the active-search socket
-    /// bundle. pvxs binds the search socket to wildcard
-    /// (`src/client.cpp:578-590`) and applies the interface list only to
-    /// auto-broadcast generation + beacon receive; explicit unicast
-    /// `EPICS_PVA_ADDR_LIST` targets route via the OS from the full bundle.
-    /// A loopback-only bundle would make `pick_nic` force an explicit
-    /// non-loopback target onto the loopback socket (last resort), where it
-    /// could never reach the IOC.
-    #[cfg(tokio_backend)]
+    /// A reply is taken on an address of the host that no interface listed
+    /// when the search socket was bound, as one an interface gains later.
+    #[cfg(target_os = "linux")]
     #[epics_macros_rs::epics_test]
-    async fn search_socket_bundle_not_reduced_by_intf_addr_list() {
-        // The defect can only manifest where the host actually has a
-        // non-loopback IPv4 NIC; on a loopback-only host the bundle is
-        // loopback-only whatever the interface list, so the boundary is absent.
-        let host_has_non_loopback = epics_base_rs::net::iface_v4::enumerate()
-            .map(|v| v.iter().any(|i| i.is_eligible()))
-            .unwrap_or(false);
-        if !host_has_non_loopback {
-            return;
-        }
-        // The interface list is irrelevant to the bundle — bind the
-        // search socket the way `spawn_inner` does and require a
-        // non-loopback bind addr to be present.
-        let sock = bind_ephemeral_udp().await.expect("search socket bind");
-        let addrs = sock.local_addrs();
-        assert!(
-            addrs.iter().any(|a| !a.ip().is_loopback()),
-            "active-search socket bundle was reduced to loopback only; an \
-             explicit non-loopback EPICS_PVA_ADDR_LIST target would be forced \
-             onto the loopback socket and never reach the IOC. Bound: {addrs:?}"
-        );
+    async fn a_reply_to_an_address_no_interface_listed_is_taken() {
+        // Linux takes all of 127/8 as the host's; `lo` lists 127.0.0.1.
+        let gained = Ipv4Addr::new(127, 0, 0, 2);
+        let socket = bind_ephemeral_udp().await.expect("search socket");
+        let port = socket.local_addrs()[0].port();
+        let server = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("server");
+        server.send_to(b"reply", (gained, port)).expect("reply");
+        let mut buf = [0u8; 16];
+        let got =
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, socket.recv(&mut buf))
+                .await
+                .expect("the reply was not taken")
+                .expect("recv");
+        assert_eq!(&buf[..got.n], b"reply");
     }
 
     /// EPICS_PVA_INTF_ADDR_LIST=127.0.0.1 with AUTO_ADDR_LIST=YES expands to

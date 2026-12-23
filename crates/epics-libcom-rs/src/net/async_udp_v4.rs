@@ -1,61 +1,54 @@
-//! Cross-platform per-NIC async IPv4 UDP socket (libca convention).
+//! Cross-platform async IPv4 UDP sockets, in two shapes.
 //!
-//! # Strategy
+//! # A fixed port: one socket per NIC
 //!
-//! Plain `tokio::net::UdpSocket` bound to `0.0.0.0` lets the OS routing
-//! table pick the egress NIC for outgoing packets. On a multi-NIC host
-//! that means `255.255.255.255` and multicast traffic only leaves via
-//! the default-route interface — IOCs reachable only via the secondary
-//! NIC never see the SEARCH burst.
+//! libca's server convention ([`AsyncUdpV4::bind`]): one socket per IPv4
+//! interface, each bound to that interface's IP, so the socket a datagram
+//! arrives on names the NIC. On receive all sockets are multiplexed.
 //!
-//! libca solves this with `osiSockDiscoverInterfaces`: one socket per
-//! up, non-loopback IPv4 interface, each `bind`ed to that interface's
-//! IP. The kernel routes outbound traffic according to the source IP,
-//! so each socket forces packets out its own NIC. Inbound traffic
-//! addressed to the NIC's IP / subnet broadcast / `255.255.255.255`
-//! lands on the matching socket; we multiplex all sockets on receive.
+//! # An ephemeral port: one wildcard socket plus the NIC senders
+//!
+//! A client's SEARCH socket ([`AsyncUdpV4::bind_ephemeral_same_port`]). A
+//! unicast goes from one socket on `0.0.0.0`, as libca binds it
+//! (`udpiiu.cpp:244-252`): the routing table picks the egress NIC *and* the
+//! source address for each datagram, so a destination no NIC's subnet
+//! contains is reached with an address it can answer, and an interface that
+//! appears or changes its address after the bind needs nothing here.
+//!
+//! The routing table sends `255.255.255.255` and multicast out one interface
+//! only, so an IOC behind another NIC would never see the SEARCH. Those go
+//! from one more socket per up, non-loopback NIC, each bound to that NIC's
+//! IP, and that set follows the interfaces (`NicSenders`).
 //!
 //! # API
 //!
-//! * [`AsyncUdpV4::bind`] — enumerate interfaces, create one
-//!   `tokio::net::UdpSocket` per up-non-loopback NIC + a loopback
-//!   socket. Configures `SO_REUSEADDR`, optional `SO_BROADCAST`, and
-//!   on Linux `IP_MULTICAST_ALL=0`.
-//! * [`AsyncUdpV4::send_to`] — pick the NIC whose subnet contains
-//!   `dest` (or fall back to a default).
-//! * [`AsyncUdpV4::send_via`] — explicit per-NIC send, by interface
-//!   IP. Used by SEARCH responders to reply via the same NIC the
-//!   request arrived on.
+//! * [`AsyncUdpV4::send_to`] — one unicast or subnet-broadcast send.
+//! * [`AsyncUdpV4::send_via`] — explicit per-NIC send, by interface IP.
 //! * [`AsyncUdpV4::fanout_to`] — send the same payload via every NIC.
 //!   For `255.255.255.255` and `IPv4` multicast destinations.
 //! * [`AsyncUdpV4::recv_with_meta`] — receive on whichever socket
-//!   becomes ready first. Synthesises [`RecvMeta::ifindex`] and
-//!   [`RecvMeta::dst_ip`] from the receiving socket's known NIC info.
-//!
-//! Each NIC's socket binds to a *separate* ephemeral port when
-//! `port = 0`. Use [`AsyncUdpV4::ifaces`] to inspect the resulting
-//! socket-per-NIC mapping (e.g. for diagnostics or NS-driven response
-//! correlation).
+//!   becomes ready first, with the destination and arrival interface in
+//!   [`RecvMeta`].
 
-// RTEMS-EXEC-MODEL-ALLOW(25): every test binds tokio::net UDP sockets, which
-// need a reactor the exec backend does not start; on the exec backend these
-// still run on the tokio driver `#[tokio::test]` builds, and pass. b3ab3ab8
-// added the three bundle-port tests without touching the count; all 17 were
-// re-run under `EPICS_RS_BUILD_EXEC_BACKEND=thread` before this bump. The
-// three fanout-holder tests do not build there: `net::async_udp_v4` is itself
-// `#[cfg(tokio_backend)]`. Each keeps its own attribute rather than sharing
-// a helper, so the count tracks the test count and the next addition fails
-// closed.
+// RTEMS-EXEC-MODEL-ALLOW(31): every test binds tokio::net UDP sockets, and this
+// module is itself `#[cfg(tokio_backend)]`, so none of them builds for the exec
+// backend. Each keeps its own attribute, so the next one has to be counted.
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
+use tokio::sync::watch;
 
 use super::fanout::PortOrigin;
 pub use super::fanout::PortUse;
 use super::iface_map::{IfaceInfo, IfaceMap};
+
+/// How old the interface list behind a fanout may be, pvxs `IfMapDaemon`'s
+/// period (`evhelper.cpp:715-758`).
+const IFACE_RECHECK: Duration = Duration::from_secs(15);
 
 /// Metadata returned by [`AsyncUdpV4::recv_with_meta`].
 #[derive(Debug, Clone, Copy)]
@@ -64,24 +57,27 @@ pub struct RecvMeta {
     pub n: usize,
     /// Source address as seen on the wire.
     pub src: SocketAddr,
-    /// Destination IP — the address the receiving socket is bound to, which
-    /// is the only one it takes datagrams for: the NIC's own, or for an
-    /// [`NicSocket::rx_only_bcast`] socket its broadcast.
+    /// Destination IP. On a socket bound to an address it is that address,
+    /// the only one it takes datagrams for: the NIC's own, or for an
+    /// [`NicSocket::rx_only_bcast`] socket its broadcast. On the wildcard
+    /// socket it is what the OS attached to the datagram, `None` if nothing.
     pub dst_ip: Option<Ipv4Addr>,
     /// Receiving interface index (kernel ifindex). `None` only if the
     /// platform did not surface an index for this interface.
     pub ifindex: Option<u32>,
-    /// IP address of the NIC that received the packet.
+    /// [`NicSocket::iface_ip`] of the receiving socket: the NIC's address,
+    /// or `0.0.0.0` for the wildcard socket.
     pub iface_ip: Ipv4Addr,
 }
 
-/// One bound per-NIC socket plus its NIC metadata.
+/// One bound socket plus its NIC metadata.
+#[derive(Clone)]
 pub struct NicSocket {
     pub sock: Arc<UdpSocket>,
     /// NIC's unicast IPv4 address (used for routing replies and
     /// per-NIC sends). For an [`Self::rx_only_bcast`] socket this is
     /// still the underlying NIC's unicast IP, NOT the broadcast it's
-    /// bound to.
+    /// bound to. `0.0.0.0` for the wildcard socket, which is no one NIC's.
     pub iface_ip: Ipv4Addr,
     /// Kernel interface index (0 = unknown, treat as sentinel).
     pub ifindex: u32,
@@ -89,7 +85,7 @@ pub struct NicSocket {
     pub netmask: Ipv4Addr,
     /// Subnet broadcast address (e.g. `10.0.0.255`), if reported.
     pub broadcast: Option<Ipv4Addr>,
-    /// Whether this is the loopback NIC.
+    /// Whether this is a loopback NIC, whatever its address.
     pub is_loopback: bool,
     /// True for an auxiliary socket bound to the NIC's broadcast
     /// address solely to receive subnet broadcasts (BSD/macOS oddity:
@@ -100,7 +96,12 @@ pub struct NicSocket {
 }
 
 impl NicSocket {
-    /// The destination of every datagram this socket receives.
+    fn is_wildcard(&self) -> bool {
+        self.iface_ip.is_unspecified()
+    }
+
+    /// The destination of every datagram a socket bound to an address
+    /// receives.
     fn dest(&self) -> Option<Ipv4Addr> {
         if self.rx_only_bcast {
             self.broadcast
@@ -109,17 +110,48 @@ impl NicSocket {
         }
     }
 
-    fn meta(&self, n: usize, src: SocketAddr) -> RecvMeta {
-        RecvMeta {
+    /// One read of the socket itself, or `WouldBlock`: the datagram and its
+    /// `SO_RXQ_OVFL` count, 0 off Linux. The reactor's readiness is neither
+    /// read nor cleared.
+    fn recv_now(&self, buf: &mut [u8]) -> io::Result<(RecvMeta, u32)> {
+        let (n, src, dst_ip, ifindex, drops) = if self.is_wildcard() {
+            let dg = super::udp_rx::recv(&*self.sock, buf)?;
+            let dest = dg.v4_pktinfo().map(|(dest, _)| dest);
+            (dg.len, dg.src, dest, dg.ifindex, dg.drops)
+        } else {
+            let (n, src, drops) = recv_now_with_drop_count(&self.sock, buf)?;
+            (n, src, self.dest(), self.ifindex, drops)
+        };
+        let meta = RecvMeta {
             n,
             src,
-            dst_ip: self.dest(),
-            ifindex: if self.ifindex == 0 {
-                None
-            } else {
-                Some(self.ifindex)
-            },
+            dst_ip,
+            ifindex: (ifindex != 0).then_some(ifindex),
             iface_ip: self.iface_ip,
+        };
+        Ok((meta, drops))
+    }
+
+    /// [`Self::recv_now`] through the reactor: `WouldBlock` clears the
+    /// socket's readiness.
+    fn try_recv(&self, buf: &mut [u8]) -> io::Result<(RecvMeta, u32)> {
+        self.sock
+            .try_io(tokio::io::Interest::READABLE, || self.recv_now(buf))
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut [u8],
+    ) -> std::task::Poll<io::Result<(RecvMeta, u32)>> {
+        loop {
+            std::task::ready!(self.sock.poll_recv_ready(cx))?;
+            match self.try_recv(buf) {
+                // Readiness was stale and is now cleared; the next
+                // `poll_recv_ready` registers the waker.
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                got => return std::task::Poll::Ready(got),
+            }
         }
     }
 }
@@ -145,10 +177,160 @@ impl std::fmt::Debug for NicSocket {
     }
 }
 
-/// Per-NIC UDP socket bundle. See module docs.
+/// The options a caller set on a bundle, for the sockets it has and the ones
+/// [`NicSenders`] binds later.
+#[derive(Clone, Copy, Default)]
+struct SocketOpts {
+    rcvbuf: Option<usize>,
+    mcast_ttl: Option<u32>,
+    rxq_ovfl: bool,
+}
+
+impl SocketOpts {
+    fn merge(&mut self, new: SocketOpts) {
+        self.rcvbuf = new.rcvbuf.or(self.rcvbuf);
+        self.mcast_ttl = new.mcast_ttl.or(self.mcast_ttl);
+        self.rxq_ovfl |= new.rxq_ovfl;
+    }
+
+    fn apply(&self, nic: &NicSocket) -> io::Result<()> {
+        let rcvbuf = self.rcvbuf.map_or(Ok(()), |size| {
+            socket_ref(&nic.sock).set_recv_buffer_size(size)
+        });
+        let ttl = self
+            .mcast_ttl
+            .map_or(Ok(()), |ttl| nic.sock.set_multicast_ttl_v4(ttl));
+        let ovfl = if self.rxq_ovfl {
+            enable_so_rxq_ovfl_for_socket(&nic.sock)
+        } else {
+            Ok(())
+        };
+        let applied = rcvbuf.and(ttl).and(ovfl);
+        if let Err(e) = &applied {
+            tracing::debug!(
+                target: "epics_base_rs::net",
+                iface_ip = %nic.iface_ip,
+                error = %e,
+                "UDP socket option failed"
+            );
+        }
+        applied
+    }
+}
+
+/// The sockets an ephemeral bundle fans out from: one per up, non-loopback
+/// NIC, bound to that NIC's address on a port of its own. Every send takes
+/// the set from [`Self::current`], which re-reads the interfaces first when
+/// the last look is [`IFACE_RECHECK`] old.
+struct NicSenders {
+    port_use: PortUse,
+    broadcast: bool,
+    map: IfaceMap,
+    state: parking_lot::Mutex<SendersState>,
+    /// Written under `state`; a receiver waiting on the old set is woken.
+    set: watch::Sender<Arc<Vec<NicSocket>>>,
+}
+
+struct SendersState {
+    read_at: Instant,
+    opts: SocketOpts,
+}
+
+impl NicSenders {
+    fn new(map: &IfaceMap, port_use: PortUse, broadcast: bool) -> Self {
+        let me = Self {
+            port_use,
+            broadcast,
+            map: map.clone(),
+            state: parking_lot::Mutex::new(SendersState {
+                read_at: Instant::now(),
+                opts: SocketOpts::default(),
+            }),
+            set: watch::Sender::new(Arc::new(Vec::new())),
+        };
+        me.follow_map(SocketOpts::default());
+        me
+    }
+
+    fn current(&self) -> Arc<Vec<NicSocket>> {
+        let mut state = self.state.lock();
+        if state.read_at.elapsed() >= IFACE_RECHECK {
+            state.read_at = Instant::now();
+            if let Err(e) = self.map.refresh() {
+                tracing::debug!(
+                    target: "epics_base_rs::net",
+                    error = %e,
+                    "interface list not read, keeping the previous one"
+                );
+            }
+            self.follow_map(state.opts);
+        }
+        self.bound()
+    }
+
+    /// The set as it stands, for the receive side: no interface read, so a
+    /// receiver polled for every datagram costs none.
+    fn bound(&self) -> Arc<Vec<NicSocket>> {
+        self.set.borrow().clone()
+    }
+
+    /// Bind what the map has gained and drop what it has lost. A NIC that
+    /// does not bind is left out until the next look.
+    fn follow_map(&self, opts: SocketOpts) {
+        let old = self.bound();
+        let new: Vec<NicSocket> = self
+            .map
+            .up_non_loopback()
+            .iter()
+            .filter_map(|info| {
+                let kept = old
+                    .iter()
+                    .find(|n| n.iface_ip == info.ip && n.ifindex == info.index);
+                kept.cloned().or_else(|| self.bind_nic(info, opts))
+            })
+            .collect();
+        let same = |(a, b): (&NicSocket, &NicSocket)| Arc::ptr_eq(&a.sock, &b.sock);
+        if new.len() != old.len() || !new.iter().zip(old.iter()).all(same) {
+            self.set.send_replace(Arc::new(new));
+        }
+    }
+
+    fn bind_nic(&self, info: &IfaceInfo, opts: SocketOpts) -> Option<NicSocket> {
+        let origin = PortOrigin::Chosen;
+        match bind_one_at(
+            info,
+            info.ip,
+            0,
+            self.port_use,
+            origin,
+            self.broadcast,
+            false,
+        ) {
+            Ok(nic) => {
+                let _ = opts.apply(&nic);
+                Some(nic)
+            }
+            Err(e) => {
+                tracing::debug!(
+                    target: "epics_base_rs::net",
+                    iface = %info.ip,
+                    error = %e,
+                    "no fanout socket on this NIC"
+                );
+                None
+            }
+        }
+    }
+}
+
+/// UDP socket bundle. See module docs.
 pub struct AsyncUdpV4 {
-    sockets: Vec<NicSocket>,
-    /// Admits one multi-NIC receive at a time: `poll_recv_ready` keeps a
+    /// Bound for the life of the bundle: one per NIC of a fixed-port bundle,
+    /// exactly the wildcard of an ephemeral one.
+    sockets: Arc<Vec<NicSocket>>,
+    /// `Some` for the wildcard shape, which fans out from these.
+    senders: Option<NicSenders>,
+    /// Admits one multi-socket receive at a time: `poll_recv_ready` keeps a
     /// single waker per socket, so a second concurrent receiver would
     /// take the first one's wakeup.
     rx_gate: tokio::sync::Mutex<()>,
@@ -157,7 +339,8 @@ pub struct AsyncUdpV4 {
 impl AsyncUdpV4 {
     fn from_sockets(sockets: Vec<NicSocket>) -> Self {
         Self {
-            sockets,
+            sockets: Arc::new(sockets),
+            senders: None,
             rx_gate: tokio::sync::Mutex::new(()),
         }
     }
@@ -252,57 +435,65 @@ impl AsyncUdpV4 {
         Ok(Self::from_sockets(sockets))
     }
 
-    /// Like [`Self::bind`] but every per-NIC socket binds to the *same*
-    /// ephemeral port. The first up-non-loopback NIC picks the port
-    /// (kernel-assigned via `port=0`); remaining NICs bind that number
-    /// (allowed without reuse options because each socket binds a different
-    /// IP). A NIC that fails the chosen port makes the whole bundle retry on
-    /// a fresh one.
+    /// One wildcard socket on an ephemeral port, whose number
+    /// [`Self::local_addrs`] gives first, plus the per-NIC sockets
+    /// [`Self::fanout_to`] sends from; see the module docs.
     ///
-    /// This is the right choice for protocols that embed the local
-    /// reply port inside outgoing packets (PVA SEARCH, CA repeater
-    /// register) — every NIC's reply port is identical, so an IOC
-    /// replying to the source IP+port reaches the same logical socket
-    /// regardless of which NIC it came back through.
+    /// Every NIC is reachable at the wildcard's port, so this is the right
+    /// choice for a protocol that names its reply port inside the packet (PVA
+    /// SEARCH). A protocol answered at the datagram's source (CA SEARCH) is
+    /// received on whichever socket sent it.
     pub fn bind_ephemeral_same_port(port_use: PortUse, broadcast: bool) -> io::Result<Self> {
         Self::bind_ephemeral_same_port_with_map(&IfaceMap::new()?, port_use, broadcast)
     }
 
     /// Like [`Self::bind_ephemeral_same_port`] but reuses a caller-
-    /// provided [`IfaceMap`].
+    /// provided [`IfaceMap`], which it refreshes.
     pub fn bind_ephemeral_same_port_with_map(
         map: &IfaceMap,
         port_use: PortUse,
         broadcast: bool,
     ) -> io::Result<Self> {
-        Self::bind_ephemeral_same_port_inner(map, port_use, broadcast, None)
+        let any = IfaceInfo {
+            index: 0,
+            name: String::new(),
+            ip: Ipv4Addr::UNSPECIFIED,
+            netmask: Ipv4Addr::UNSPECIFIED,
+            broadcast: None,
+            up_non_loopback: true,
+        };
+        let origin = PortOrigin::Chosen;
+        let wildcard = bind_one_at(&any, any.ip, 0, port_use, origin, broadcast, false)?;
+        if let Err(e) = super::udp_rx::enable(&*wildcard.sock, false) {
+            tracing::debug!(
+                target: "epics_base_rs::net",
+                error = %e,
+                "SEARCH replies will not name their arrival interface"
+            );
+        }
+        Ok(Self {
+            senders: Some(NicSenders::new(map, port_use, broadcast)),
+            ..Self::from_sockets(vec![wildcard])
+        })
     }
 
-    /// Like [`Self::bind_ephemeral_same_port`] but binds **only** the
-    /// interfaces whose unicast IPv4 address appears in `interfaces` —
-    /// the same-port-per-NIC bundle is restricted to exactly the
-    /// configured set rather than every discovered NIC, so a
-    /// loopback-only list binds a single loopback socket.
+    /// Like [`Self::bind`] but every socket is on the *same* ephemeral port,
+    /// and only the interfaces whose unicast IPv4 address appears in
+    /// `interfaces` are bound, so a loopback-only list binds a single
+    /// loopback socket and nothing on the wildcard. The first up-non-loopback
+    /// NIC picks the port (kernel-assigned via `port=0`); the rest bind that
+    /// number (allowed without reuse options because each socket binds a
+    /// different IP). A NIC that fails the chosen port makes the whole bundle
+    /// retry on a fresh one.
     ///
-    /// NOTE: the PVA client active-search socket does NOT bind through
-    /// this to apply `EPICS_PVA_INTF_ADDR_LIST`. pvxs binds the search
-    /// socket to wildcard (`client.cpp:578-590`) and applies the
-    /// interface list only to auto-broadcast expansion and fanout egress;
-    /// reducing the bundle here forced an explicit non-loopback
-    /// `EPICS_PVA_ADDR_LIST` target onto a loopback-only socket. This is a
-    /// general primitive for callers that genuinely need a bundle bound to
-    /// a fixed interface set.
+    /// The set is fixed: it does not follow the interfaces.
     pub fn bind_ephemeral_same_port_on_interfaces(
         interfaces: &[Ipv4Addr],
         port_use: PortUse,
         broadcast: bool,
     ) -> io::Result<Self> {
-        Self::bind_ephemeral_same_port_inner(
-            &IfaceMap::new()?,
-            port_use,
-            broadcast,
-            Some(interfaces),
-        )
+        let map = IfaceMap::new()?;
+        Self::bind_same_port(select_ifaces(&map, Some(interfaces)), port_use, broadcast)
     }
 
     /// How many distinct ephemeral ports the bundle will try before it accepts
@@ -311,13 +502,11 @@ impl AsyncUdpV4 {
     /// of accepting the first partial bundle was a channel that never connects.
     const BUNDLE_ATTEMPTS: usize = 8;
 
-    fn bind_ephemeral_same_port_inner(
-        map: &IfaceMap,
+    fn bind_same_port(
+        ifaces: Vec<IfaceInfo>,
         port_use: PortUse,
         broadcast: bool,
-        only: Option<&[Ipv4Addr]>,
     ) -> io::Result<Self> {
-        let ifaces = select_ifaces(map, only);
         let mut up_first: Vec<IfaceInfo> = Vec::with_capacity(ifaces.len());
         // Order matters: pick the port from a non-loopback NIC if one
         // exists, so the kernel assigns from a more meaningful pool
@@ -515,30 +704,41 @@ impl AsyncUdpV4 {
         Ok(Self::from_sockets(vec![nic]))
     }
 
-    /// Inspect the per-NIC sockets — diagnostics + response correlation.
+    /// The sockets bound for the life of the bundle: one per NIC, or only the
+    /// wildcard of an ephemeral bundle.
     pub fn ifaces(&self) -> &[NicSocket] {
         &self.sockets
     }
 
-    /// Local addresses, one per NIC socket. Different ephemeral ports
-    /// per socket when `bind(0, ..)` was used.
+    /// Every socket the bundle has now, [`Self::ifaces`] first.
+    fn all_sockets(&self) -> Vec<NicSocket> {
+        let senders = self.senders.as_ref().map(NicSenders::bound);
+        let senders = senders.iter().flat_map(|set| set.iter());
+        self.sockets.iter().chain(senders).cloned().collect()
+    }
+
+    /// The sockets a send through a particular NIC picks from.
+    fn per_nic(&self) -> Arc<Vec<NicSocket>> {
+        self.senders
+            .as_ref()
+            .map_or_else(|| self.sockets.clone(), NicSenders::current)
+    }
+
+    /// Local addresses, one per socket: of an ephemeral bundle the wildcard's
+    /// first, then the fanout sockets', each on a port of its own. The ports
+    /// of a fixed bundle differ when `bind(0, ..)` was used.
     pub fn local_addrs(&self) -> Vec<SocketAddr> {
-        self.sockets
+        self.all_sockets()
             .iter()
             .filter_map(|n| n.sock.local_addr().ok())
             .collect()
     }
 
-    /// Send to a unicast or per-subnet-broadcast destination via the
-    /// best-matching NIC. The selection rule:
-    ///
-    /// 1. If `dest` falls within a NIC's subnet → use that NIC.
-    /// 2. If `dest` equals a NIC's subnet broadcast → use that NIC.
-    /// 3. If `dest` is loopback (`127/8`) → use the loopback NIC.
-    /// 4. Otherwise pick the first up, non-loopback NIC.
+    /// Send to a unicast or per-subnet-broadcast destination from the socket
+    /// [`Self::pick_nic`] names.
     ///
     /// For `255.255.255.255` and IPv4 multicast destinations, prefer
-    /// [`Self::fanout_to`] — `send_to` will pick a single NIC, which
+    /// [`Self::fanout_to`] — `send_to` leaves by a single NIC, which
     /// is rarely what you want.
     pub async fn send_to(&self, buf: &[u8], dest: SocketAddr) -> io::Result<usize> {
         let v4 = match dest {
@@ -563,8 +763,8 @@ impl AsyncUdpV4 {
         dest: SocketAddr,
         iface_ip: Ipv4Addr,
     ) -> io::Result<usize> {
-        let nic = self
-            .sockets
+        let nics = self.per_nic();
+        let nic = nics
             .iter()
             .find(|n| n.iface_ip == iface_ip && !n.rx_only_bcast)
             .ok_or_else(|| {
@@ -588,8 +788,8 @@ impl AsyncUdpV4 {
         dest: SocketAddr,
         ifindex: u32,
     ) -> io::Result<usize> {
-        let nic = self
-            .sockets
+        let nics = self.per_nic();
+        let nic = nics
             .iter()
             .find(|n| n.ifindex == ifindex && n.ifindex != 0 && !n.rx_only_bcast)
             .ok_or_else(|| {
@@ -609,7 +809,7 @@ impl AsyncUdpV4 {
     pub async fn fanout_to(&self, buf: &[u8], dest: SocketAddr) -> io::Result<usize> {
         let mut ok_count = 0usize;
         let mut last_err: Option<io::Error> = None;
-        for nic in &self.sockets {
+        for nic in self.per_nic().iter() {
             if nic.is_loopback || nic.rx_only_bcast {
                 continue;
             }
@@ -642,12 +842,14 @@ impl AsyncUdpV4 {
     /// `searchTx4` (`client.cpp:1182-1194`): [`super::mcast_prep_v4`] with the
     /// endpoint's TTL and `@iface`, then one `sendto`.
     ///
-    /// The bundle has no wildcard socket, so the NIC socket transmits whose
-    /// address the egress interface owns: `iface` when the endpoint names
-    /// one, else the source the routing table picks for `dest` — the
+    /// A fixed-port bundle has no wildcard socket, so the NIC socket transmits
+    /// whose address the egress interface owns: `iface` when the endpoint
+    /// names one, else the source the routing table picks for `dest` — the
     /// interface a wildcard socket with `IP_MULTICAST_IF` `0.0.0.0` leaves
     /// through. A bound source alone selects the egress on Linux for
     /// multicast, so the two agree.
+    ///
+    /// An `iface` this host does not have is `AddrNotAvailable`.
     ///
     /// `IP_MULTICAST_TTL`/`_IF` are sticky per socket: the caller MUST be the
     /// sole multicast sender on this bundle, which the SEARCH engine's one
@@ -659,7 +861,9 @@ impl AsyncUdpV4 {
         ttl: u32,
         iface: Ipv4Addr,
     ) -> io::Result<usize> {
-        let src = if iface.is_unspecified() {
+        let src = if self.senders.is_some() {
+            Ipv4Addr::UNSPECIFIED
+        } else if iface.is_unspecified() {
             routed_source_v4(dest)?
         } else {
             iface
@@ -674,8 +878,12 @@ impl AsyncUdpV4 {
                     format!("AsyncUdpV4: no NIC socket bound to {src} for multicast {dest}"),
                 )
             })?;
-        // pvxs logs a failed option and sends anyway.
         if let Err(e) = super::mcast_prep_v4(&*nic.sock, ttl, iface) {
+            // The socket still names the previous endpoint's interface.
+            if e.kind() == io::ErrorKind::AddrNotAvailable {
+                return Err(e);
+            }
+            // pvxs logs a failed option and sends anyway.
             tracing::debug!(
                 target: "epics_base_rs::net",
                 iface_ip = %nic.iface_ip,
@@ -687,59 +895,12 @@ impl AsyncUdpV4 {
         nic.sock.send_to(buf, SocketAddr::V4(dest)).await
     }
 
-    /// Receive on whichever NIC's socket becomes ready first. Returns
-    /// [`RecvMeta`] with the receiving NIC info synthesised. A datagram
-    /// longer than `buf` is handled as `UdpSocket::recv_from` handles it
-    /// on the platform.
+    /// Receive on whichever socket becomes ready first. A datagram longer
+    /// than `buf` is handled as `UdpSocket::recv_from` handles it on the
+    /// platform.
     pub async fn recv_with_meta(&self, buf: &mut [u8]) -> io::Result<RecvMeta> {
-        let (meta, _) = self
-            .recv_first(buf, |sock, buf| {
-                sock.try_recv_from(buf).map(|(n, src)| (n, src, 0))
-            })
-            .await?;
+        let (meta, _) = self.recv_with_meta_with_drops(buf).await?;
         Ok(meta)
-    }
-
-    /// The receive behind [`Self::recv_with_meta`] and
-    /// [`Self::recv_with_meta_with_drops`]: the first NIC socket in index
-    /// order with a datagram queued is read by `try_recv` straight into
-    /// `buf`. Nothing is consumed unless this returns `Ready`, so dropping
-    /// the future loses no datagram.
-    async fn recv_first(
-        &self,
-        buf: &mut [u8],
-        try_recv: impl Fn(&UdpSocket, &mut [u8]) -> io::Result<(usize, SocketAddr, u32)>,
-    ) -> io::Result<(RecvMeta, u32)> {
-        use std::task::Poll;
-        if self.sockets.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "AsyncUdpV4: no NIC sockets",
-            ));
-        }
-        let _gate = self.rx_gate.lock().await;
-        std::future::poll_fn(|cx| {
-            for nic in &self.sockets {
-                loop {
-                    match nic.sock.poll_recv_ready(cx) {
-                        Poll::Ready(Ok(())) => {}
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => break,
-                    }
-                    match try_recv(&nic.sock, buf) {
-                        Ok((n, src, drops)) => {
-                            return Poll::Ready(Ok((nic.meta(n, src), drops)));
-                        }
-                        // Readiness was stale and is now cleared; the next
-                        // `poll_recv_ready` registers the waker.
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                        Err(e) => return Poll::Ready(Err(e)),
-                    }
-                }
-            }
-            Poll::Pending
-        })
-        .await
     }
 
     /// Convenience equivalent to `tokio::net::UdpSocket::recv_from`.
@@ -748,9 +909,15 @@ impl AsyncUdpV4 {
         Ok((m.n, m.src))
     }
 
-    /// Pick the NIC for a given destination IP using subnet/loopback
-    /// rules. Public for callers (e.g. SEARCH engine) that want to
-    /// preview the routing decision before sending.
+    /// The socket [`Self::send_to`] sends from for a given destination IP.
+    /// Public for callers (e.g. SEARCH engine) that want to preview the
+    /// routing decision before sending.
+    ///
+    /// An ephemeral bundle sends from its wildcard whatever the destination,
+    /// and the kernel routes. A fixed bundle has to name a NIC: the one whose
+    /// subnet or subnet broadcast `dest` is in, the loopback NIC for `127/8`,
+    /// a `/0` NIC, the NIC the routing table picks, then the first
+    /// non-loopback one.
     pub fn pick_nic(&self, dest: Ipv4Addr) -> io::Result<&NicSocket> {
         // RX-only broadcast sockets must never be used for sending.
         let send_eligible = || self.sockets.iter().filter(|n| !n.rx_only_bcast);
@@ -779,7 +946,13 @@ impl AsyncUdpV4 {
         if let Some(nic) = send_eligible().find(|n| !n.is_loopback && is_default_route(n.netmask)) {
             return Ok(nic);
         }
-        // (5) First non-loopback NIC.
+        // (5) The NIC the kernel would send from.
+        if let Ok(src) = routed_source_v4(SocketAddrV4::new(dest, 9)) {
+            if let Some(nic) = send_eligible().find(|n| n.iface_ip == src) {
+                return Ok(nic);
+            }
+        }
+        // (6) First non-loopback NIC.
         if let Some(nic) = send_eligible().find(|n| !n.is_loopback) {
             return Ok(nic);
         }
@@ -792,42 +965,36 @@ impl AsyncUdpV4 {
         })
     }
 
-    /// Apply `SO_RCVBUF` to every per-NIC socket. CA / PVA SEARCH
-    /// bursts can deliver hundreds of responses inside a few ms, so
-    /// callers typically bump this above the kernel default.
-    /// Per-NIC errors are logged at `debug`; the call returns Ok as
-    /// long as the request didn't fail on every NIC.
-    pub fn set_recv_buffer_size(&self, size: usize) -> io::Result<()> {
-        let mut ok = 0usize;
-        let mut last_err: Option<io::Error> = None;
-        for nic in &self.sockets {
-            let sref = socket_ref(&nic.sock);
-            match sref.set_recv_buffer_size(size) {
-                Ok(()) => ok += 1,
-                Err(e) => {
-                    tracing::debug!(
-                        target: "epics_base_rs::net",
-                        iface_ip = %nic.iface_ip,
-                        size,
-                        error = %e,
-                        "set_recv_buffer_size failed"
-                    );
-                    last_err = Some(e);
-                }
-            }
+    /// Set `opts` on every socket, and on the ones a changed interface adds
+    /// later. Fails only when no socket took them.
+    fn set_opts(&self, opts: SocketOpts) -> io::Result<()> {
+        // Held to the end, so a set bound meanwhile cannot miss the options.
+        let _state = self.senders.as_ref().map(|s| {
+            let mut state = s.state.lock();
+            state.opts.merge(opts);
+            state
+        });
+        let mut result = Err(io::ErrorKind::NotConnected.into());
+        for nic in self.all_sockets() {
+            let applied = opts.apply(&nic);
+            result = result.or(applied);
         }
-        if ok == 0 {
-            return Err(last_err.unwrap_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::Other,
-                    "AsyncUdpV4: set_recv_buffer_size had no eligible NICs",
-                )
-            }));
-        }
-        Ok(())
+        result
     }
 
-    /// Apply an `IP_MULTICAST_TTL` value to every underlying NIC socket.
+    /// Apply `SO_RCVBUF` to every socket. CA / PVA SEARCH
+    /// bursts can deliver hundreds of responses inside a few ms, so
+    /// callers typically bump this above the kernel default.
+    /// Per-socket errors are logged at `debug`; the call returns Ok as
+    /// long as the request didn't fail on every socket.
+    pub fn set_recv_buffer_size(&self, size: usize) -> io::Result<()> {
+        self.set_opts(SocketOpts {
+            rcvbuf: Some(size),
+            ..SocketOpts::default()
+        })
+    }
+
+    /// Apply an `IP_MULTICAST_TTL` value to every underlying socket.
     ///
     /// Mirrors epics-base 3.16 commit f2a1834d (`EPICS_CA_MCAST_TTL`):
     /// when the destination of a UDP send is a multicast group the OS
@@ -836,41 +1003,19 @@ impl AsyncUdpV4 {
     /// on every CA / PVA UDP socket — callers don't have to know whether
     /// any particular send will hit a multicast destination.
     ///
-    /// Errors on individual NICs are logged at `debug` and ignored; the
-    /// call returns `Err` only when every NIC fails (so the caller can
+    /// Errors on individual sockets are logged at `debug` and ignored; the
+    /// call returns `Err` only when every socket fails (so the caller can
     /// detect "TTL was applied nowhere"). `ttl` must already be in
     /// `1..=255` — pass `runtime::net::ca_mcast_ttl()` to honor the
     /// `EPICS_CA_MCAST_TTL` env var.
     pub fn set_multicast_ttl_v4(&self, ttl: u32) -> io::Result<()> {
-        let mut ok = 0usize;
-        let mut last_err: Option<io::Error> = None;
-        for nic in &self.sockets {
-            match nic.sock.set_multicast_ttl_v4(ttl) {
-                Ok(()) => ok += 1,
-                Err(e) => {
-                    tracing::debug!(
-                        target: "epics_base_rs::net",
-                        iface_ip = %nic.iface_ip,
-                        ttl,
-                        error = %e,
-                        "set_multicast_ttl_v4 failed"
-                    );
-                    last_err = Some(e);
-                }
-            }
-        }
-        if ok == 0 {
-            return Err(last_err.unwrap_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::Other,
-                    "AsyncUdpV4: set_multicast_ttl_v4 had no NICs",
-                )
-            }));
-        }
-        Ok(())
+        self.set_opts(SocketOpts {
+            mcast_ttl: Some(ttl),
+            ..SocketOpts::default()
+        })
     }
 
-    /// Opt every underlying NIC socket into the Linux `SO_RXQ_OVFL`
+    /// Opt every underlying socket into the Linux `SO_RXQ_OVFL`
     /// receive-queue overflow counter (commit pvxs `a064677e3625`).
     /// When enabled the kernel attaches a `SOL_SOCKET / SO_RXQ_OVFL`
     /// `cmsg` to every received packet carrying a 32-bit running
@@ -884,36 +1029,11 @@ impl AsyncUdpV4 {
     /// Pair with [`AsyncUdpV4::recv_from_with_drop_count`] to surface
     /// the counter value.
     pub fn enable_so_rxq_ovfl(&self) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            for nic in &self.sockets {
-                let fd = nic.sock.as_raw_fd();
-                let val: libc::c_int = 1;
-                // SAFETY: fd is owned by the tokio UdpSocket for the
-                // lifetime of `nic`; setsockopt on a non-blocking UDP
-                // socket is sound.
-                let r = unsafe {
-                    libc::setsockopt(
-                        fd,
-                        libc::SOL_SOCKET,
-                        libc::SO_RXQ_OVFL,
-                        &val as *const _ as *const libc::c_void,
-                        std::mem::size_of_val(&val) as libc::socklen_t,
-                    )
-                };
-                if r != 0 {
-                    let err = io::Error::last_os_error();
-                    tracing::debug!(
-                        target: "epics_base_rs::net",
-                        iface_ip = %nic.iface_ip,
-                        error = %err,
-                        "enable_so_rxq_ovfl failed"
-                    );
-                }
-            }
-        }
-        let _ = self;
+        // `apply` logged a refusal; the counter then reads 0.
+        let _ = self.set_opts(SocketOpts {
+            rxq_ovfl: true,
+            ..SocketOpts::default()
+        });
         Ok(())
     }
 
@@ -928,7 +1048,7 @@ impl AsyncUdpV4 {
     /// log only on transitions (`prev != current && current != 0`)
     /// to avoid spamming on every ordinary packet.
     ///
-    /// This receives on the FIRST NIC's socket only — designed for
+    /// This receives on the FIRST socket only — designed for
     /// the single-binding cases (e.g. PVA UDP collector). For the
     /// multi-NIC fan-in case, see [`Self::recv_with_meta_with_drops`].
     pub async fn recv_from_with_drop_count(
@@ -942,20 +1062,47 @@ impl AsyncUdpV4 {
         recv_from_with_drop_count_socket(&nic.sock, buf).await
     }
 
-    /// Multi-NIC `recv_with_meta` variant that also returns the
-    /// receiving NIC's `SO_RXQ_OVFL` drop counter at the moment this
-    /// packet arrived. Caller tracks deltas keyed by NIC `iface_ip`
-    /// (already exposed in [`RecvMeta::iface_ip`]) — a transition in
-    /// any NIC's counter signals that the kernel just dropped at
-    /// least one earlier datagram on that NIC because the per-socket
-    /// receive buffer was full.
+    /// [`Self::recv_with_meta`] that also returns the receiving socket's
+    /// `SO_RXQ_OVFL` drop counter at the moment this packet arrived. Caller
+    /// tracks deltas keyed by [`RecvMeta::iface_ip`] — a transition in any
+    /// socket's counter signals that the kernel just dropped at least one
+    /// earlier datagram on it because the per-socket receive buffer was full.
+    ///
+    /// The first socket in index order with a datagram queued is read straight
+    /// into `buf`. Nothing is consumed unless this returns, so dropping the
+    /// future loses no datagram.
     ///
     /// On non-Linux platforms `drop_count` is always 0.
     pub async fn recv_with_meta_with_drops(&self, buf: &mut [u8]) -> io::Result<(RecvMeta, u32)> {
-        self.recv_first(buf, try_recv_with_drop_count).await
+        use std::task::Poll;
+        let _gate = self.rx_gate.lock().await;
+        let mut senders = self.senders.as_ref().map(|s| s.set.subscribe());
+        loop {
+            let fanned = senders.as_mut().map(|rx| rx.borrow_and_update().clone());
+            let read = std::future::poll_fn(|cx| {
+                let fanned = fanned.iter().flat_map(|set| set.iter());
+                for nic in self.sockets.iter().chain(fanned) {
+                    if let Poll::Ready(got) = nic.poll_recv(cx, buf) {
+                        return Poll::Ready(got);
+                    }
+                }
+                Poll::Pending
+            });
+            let changed = async {
+                match senders.as_mut() {
+                    Some(rx) => rx.changed().await.is_ok(),
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                got = read => return got,
+                _ = changed => {}
+            }
+        }
     }
 
-    /// [`Self::recv_with_meta_with_drops`] without waiting: the first NIC
+    /// [`Self::recv_with_meta_with_drops`] without waiting: the first
     /// socket in index order with a datagram queued, or `WouldBlock`. Each
     /// socket is read itself, whatever the reactor last saw of its
     /// readiness, so a task that has not yielded still sees what arrived.
@@ -964,9 +1111,11 @@ impl AsyncUdpV4 {
     /// them has a datagram.
     pub fn recv_queued_with_drops(&self, buf: &mut [u8]) -> io::Result<(RecvMeta, u32)> {
         let mut failed = None;
-        for nic in &self.sockets {
-            match recv_now_with_drop_count(&nic.sock, buf) {
-                Ok((n, src, drops)) => return Ok((nic.meta(n, src), drops)),
+        let senders = self.senders.as_ref().map(NicSenders::bound);
+        let senders = senders.iter().flat_map(|set| set.iter());
+        for nic in self.sockets.iter().chain(senders) {
+            match nic.recv_now(buf) {
+                Ok(got) => return Ok(got),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => {
                     failed.get_or_insert(e);
@@ -1129,14 +1278,6 @@ fn recv_now_with_drop_count(
 
         Ok((n as usize, src, drops))
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn try_recv_with_drop_count(
-    sock: &UdpSocket,
-    buf: &mut [u8],
-) -> io::Result<(usize, SocketAddr, u32)> {
-    sock.try_recv_from(buf).map(|(n, src)| (n, src, 0))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1365,7 +1506,7 @@ fn bind_one_at(
         ifindex: info.index,
         netmask: info.netmask,
         broadcast: info.broadcast,
-        is_loopback: info.ip.is_loopback(),
+        is_loopback: !info.up_non_loopback,
         rx_only_bcast,
     })
 }
@@ -1421,6 +1562,13 @@ mod tests {
             }
         }
         bcasts
+    }
+
+    /// The one-port bundle on every interface of the host.
+    fn same_port_bundle(port_use: PortUse, broadcast: bool) -> io::Result<AsyncUdpV4> {
+        let map = IfaceMap::new().expect("iface map");
+        let every: Vec<Ipv4Addr> = map.all().iter().map(|i| i.ip).collect();
+        AsyncUdpV4::bind_ephemeral_same_port_on_interfaces(&every, port_use, broadcast)
     }
 
     /// A held NIC address fails a fixed-port bind rather than leaving that
@@ -1479,7 +1627,7 @@ mod tests {
             bcast_nics().len()
         );
         let seen = hold_bcast_bind(n);
-        let sock = AsyncUdpV4::bind_ephemeral_same_port(PortUse::Exclusive, true);
+        let sock = same_port_bundle(PortUse::Exclusive, true);
         BEFORE_BIND.take();
         let sock = sock.expect("bundle");
         let (bcast, held_port) = seen.borrow()[n - 1];
@@ -1543,7 +1691,7 @@ mod tests {
         at: impl FnMut(Ipv4Addr, u16, bool) -> Option<SocketAddr> + 'static,
     ) {
         let held_port = fanout_hold_at(at);
-        let sock = AsyncUdpV4::bind_ephemeral_same_port(PortUse::Shared, true);
+        let sock = same_port_bundle(PortUse::Shared, true);
         BEFORE_BIND.take();
         let sock = sock.expect("bundle");
         let held_port = held_port
@@ -1603,9 +1751,11 @@ mod tests {
     /// a bundle of unicast-bound sockets alone never sees it.
     #[tokio::test]
     async fn an_ephemeral_bundle_receives_a_subnet_broadcast() {
-        let bundle = AsyncUdpV4::bind_ephemeral_same_port(PortUse::Exclusive, true)
+        let wildcard = AsyncUdpV4::bind_ephemeral_same_port(PortUse::Exclusive, true)
             .expect("ephemeral bundle");
-        receives_subnet_broadcasts(&bundle).await;
+        receives_subnet_broadcasts(&wildcard).await;
+        let listed = same_port_bundle(PortUse::Exclusive, true).expect("listed bundle");
+        receives_subnet_broadcasts(&listed).await;
     }
 
     /// The configured-port half of the same rule: rsrv binds the broadcast
@@ -1716,26 +1866,25 @@ mod tests {
     /// bundle is the defect.
     #[tokio::test]
     async fn an_ephemeral_bundle_owns_its_port_on_every_nic() {
-        let sock = AsyncUdpV4::bind_ephemeral_same_port(PortUse::Exclusive, false)
-            .expect("bind same-port");
-        let nics = sock.ifaces();
-        assert!(!nics.is_empty(), "at least one bound NIC");
-        let port = nics[0].sock.local_addr().expect("local addr").port();
-
-        for n in nics {
-            let intruder =
-                Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).expect("socket");
-            intruder.set_reuse_address(true).expect("reuse addr");
-            #[cfg(unix)]
-            intruder.set_reuse_port(true).expect("reuse port");
-            let addr: SocketAddr = SocketAddr::V4(SocketAddrV4::new(n.iface_ip, port));
-            assert!(
-                intruder.bind(&addr.into()).is_err(),
-                "a stranger's fanout socket joined this bundle's port {port} on {}: \
-                 the bundle does not own it, and the kernel will split its \
-                 SEARCH replies between the two",
-                n.iface_ip
-            );
+        let map = IfaceMap::new().expect("iface map");
+        let wildcard = AsyncUdpV4::bind_ephemeral_same_port(PortUse::Exclusive, false);
+        for sock in [wildcard, same_port_bundle(PortUse::Exclusive, false)] {
+            let sock = sock.expect("bind");
+            let port = sock.local_addrs()[0].port();
+            for ip in map.all().iter().map(|i| i.ip) {
+                let intruder =
+                    Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).expect("socket");
+                intruder.set_reuse_address(true).expect("reuse addr");
+                #[cfg(unix)]
+                intruder.set_reuse_port(true).expect("reuse port");
+                let addr: SocketAddr = SocketAddr::V4(SocketAddrV4::new(ip, port));
+                assert!(
+                    intruder.bind(&addr.into()).is_err(),
+                    "a stranger's fanout socket joined this bundle's port {port} on {ip}: \
+                     the bundle does not own it, and the kernel will split its \
+                     SEARCH replies between the two"
+                );
+            }
         }
     }
 
@@ -1748,8 +1897,7 @@ mod tests {
     async fn a_bundle_binds_one_socket_per_selected_nic() {
         let map = IfaceMap::new().expect("iface map");
         let expected = select_ifaces(&map, None).len();
-        let sock = AsyncUdpV4::bind_ephemeral_same_port(PortUse::Exclusive, false)
-            .expect("bind same-port");
+        let sock = same_port_bundle(PortUse::Exclusive, false).expect("bind same-port");
         let covered = sock.ifaces().iter().filter(|n| !n.rx_only_bcast).count();
         assert_eq!(
             covered, expected,
@@ -1758,9 +1906,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bind_ephemeral_same_port_uses_one_port_across_nics() {
-        let sock = AsyncUdpV4::bind_ephemeral_same_port(PortUse::Exclusive, false)
-            .expect("bind same-port");
+    async fn the_same_port_bundle_uses_one_port_across_nics() {
+        let sock = same_port_bundle(PortUse::Exclusive, false).expect("bind same-port");
         let ports: Vec<u16> = sock
             .ifaces()
             .iter()
@@ -1828,16 +1975,25 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
     }
 
+    /// A fixed bundle, then an ephemeral one.
+    fn both_shapes() -> [AsyncUdpV4; 2] {
+        [
+            AsyncUdpV4::bind(0, PortUse::Exclusive, true).expect("fixed"),
+            AsyncUdpV4::bind_ephemeral_same_port(PortUse::Exclusive, true).expect("ephemeral"),
+        ]
+    }
+
     #[tokio::test]
     async fn send_multicast_v4_unknown_iface_returns_addr_not_available() {
-        let sock = AsyncUdpV4::bind(0, PortUse::Exclusive, true).expect("bind");
         let bogus = Ipv4Addr::new(203, 0, 113, 99);
         let group = SocketAddrV4::new(Ipv4Addr::new(239, 1, 2, 3), 9999);
-        let err = sock
-            .send_multicast_v4(b"x", group, 1, bogus)
-            .await
-            .expect_err("unknown iface must fail");
-        assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
+        for sock in both_shapes() {
+            let err = sock
+                .send_multicast_v4(b"x", group, 1, bogus)
+                .await
+                .expect_err("unknown iface must fail");
+            assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
+        }
     }
 
     /// A named `@iface` sends once, from that interface's socket, with the
@@ -1851,27 +2007,25 @@ mod tests {
             .unwrap();
         let dest = SocketAddrV4::new(group, rx.local_addr().unwrap().port());
 
-        let sock = AsyncUdpV4::bind(0, PortUse::Exclusive, true).expect("bind");
-        let n = sock
-            .send_multicast_v4(b"m", dest, 5, Ipv4Addr::LOCALHOST)
-            .await
-            .unwrap();
-        assert_eq!(n, 1);
-        let lo = sock
-            .ifaces()
-            .iter()
-            .find(|n| n.iface_ip == Ipv4Addr::LOCALHOST)
-            .unwrap();
-        let s = socket2::SockRef::from(&*lo.sock);
-        assert_eq!(s.multicast_ttl_v4().unwrap(), 5);
-        assert_eq!(s.multicast_if_v4().unwrap(), Ipv4Addr::LOCALHOST);
+        for sock in both_shapes() {
+            let n = sock
+                .send_multicast_v4(b"m", dest, 5, Ipv4Addr::LOCALHOST)
+                .await
+                .unwrap();
+            assert_eq!(n, 1);
+            let nic = sock.pick_nic(Ipv4Addr::LOCALHOST).unwrap();
+            let s = socket2::SockRef::from(&*nic.sock);
+            assert_eq!(s.multicast_ttl_v4().unwrap(), 5);
+            assert_eq!(s.multicast_if_v4().unwrap(), Ipv4Addr::LOCALHOST);
 
-        let mut buf = [0u8; 8];
-        let (n, from) = rx.recv_from(&mut buf).unwrap();
-        assert_eq!(&buf[..n], b"m");
-        assert_eq!(from.ip(), std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
-        rx.set_nonblocking(true).unwrap();
-        assert!(rx.recv_from(&mut buf).is_err(), "exactly one datagram");
+            let mut buf = [0u8; 8];
+            let (n, from) = rx.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"m");
+            assert_eq!(from, (Ipv4Addr::LOCALHOST, nic_port(nic)).into());
+            rx.set_nonblocking(true).unwrap();
+            assert!(rx.recv_from(&mut buf).is_err(), "exactly one datagram");
+            rx.set_nonblocking(false).unwrap();
+        }
     }
 
     #[tokio::test]
@@ -1918,6 +2072,195 @@ mod tests {
         let sock = AsyncUdpV4::bind(0, PortUse::Exclusive, false).expect("bind");
         sock.enable_so_rxq_ovfl()
             .expect("enable_so_rxq_ovfl must succeed on every platform");
+    }
+
+    fn nic_port(nic: &NicSocket) -> u16 {
+        nic.sock.local_addr().unwrap().port()
+    }
+
+    /// An interface table of `127/8` addresses posing as external NICs, for
+    /// this thread. Linux has every one of them; other hosts only `127.0.0.1`.
+    #[cfg(target_os = "linux")]
+    fn set_nics(last_octets: &[u8]) {
+        let nic = |&o: &u8| IfaceInfo {
+            index: u32::from(o),
+            name: format!("nic{o}"),
+            ip: Ipv4Addr::new(127, 0, 0, o),
+            netmask: Ipv4Addr::BROADCAST,
+            broadcast: None,
+            up_non_loopback: true,
+        };
+        let table = last_octets.iter().map(nic).collect();
+        crate::net::iface_map::TEST_IFACES.set(Some(table));
+    }
+
+    #[cfg(target_os = "linux")]
+    impl AsyncUdpV4 {
+        /// As if the last look at the interfaces were [`IFACE_RECHECK`] old.
+        fn age_interfaces(&self) {
+            let mut state = self.senders.as_ref().unwrap().state.lock();
+            state.read_at = Instant::now().checked_sub(IFACE_RECHECK).unwrap();
+        }
+    }
+
+    /// A loopback socket to send to, and its address.
+    #[cfg(target_os = "linux")]
+    fn peer() -> (std::net::UdpSocket, SocketAddr) {
+        let peer = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .unwrap();
+        let addr = peer.local_addr().unwrap();
+        (peer, addr)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn source_seen_by(peer: &std::net::UdpSocket) -> SocketAddr {
+        peer.recv_from(&mut [0u8; 8])
+            .expect("the peer's datagram")
+            .1
+    }
+
+    #[cfg(target_os = "linux")]
+    fn last_octet(addr: SocketAddr) -> u8 {
+        match addr {
+            SocketAddr::V4(a) => a.ip().octets()[3],
+            SocketAddr::V6(a) => panic!("{a}"),
+        }
+    }
+
+    /// A unicast leaves with the address the routing table picks for its
+    /// destination, not that of a NIC whose subnet the destination is not in,
+    /// which the peer may have no route to; the reply comes back to it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_ephemeral_unicast_leaves_from_the_routed_source() {
+        set_nics(&[2]);
+        let sock = AsyncUdpV4::bind_ephemeral_same_port(PortUse::Exclusive, true).unwrap();
+        let (peer, addr) = peer();
+        sock.send_to(b"q", addr).await.unwrap();
+        let src = source_seen_by(&peer);
+        let port = sock.local_addrs()[0].port();
+        assert_eq!(src, (Ipv4Addr::LOCALHOST, port).into());
+
+        peer.send_to(b"a", src).unwrap();
+        let mut buf = [0u8; 8];
+        let meta = tokio::time::timeout(fact_budget::FACT_BUDGET, sock.recv_with_meta(&mut buf))
+            .await
+            .expect("the reply")
+            .unwrap();
+        assert_eq!((&buf[..meta.n], meta.src), (&b"a"[..], addr));
+        assert_eq!(meta.dst_ip, Some(Ipv4Addr::LOCALHOST));
+    }
+
+    /// A fixed bundle has no wildcard, so it asks the routing table which of
+    /// its NICs an off-subnet destination leaves from.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_fixed_bundle_picks_the_routed_nic_for_an_off_subnet_destination() {
+        set_nics(&[2, 1]);
+        let sock = AsyncUdpV4::bind(0, PortUse::Exclusive, true).unwrap();
+        let nic = sock.pick_nic(Ipv4Addr::new(127, 0, 0, 9)).unwrap();
+        assert_eq!(nic.iface_ip, Ipv4Addr::LOCALHOST);
+    }
+
+    /// The fanout sockets are the NICs of the last look: the same set until
+    /// that look is old enough, then the new one, and a receive already
+    /// waiting takes what arrives on the new socket.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_fanout_follows_the_interfaces() {
+        set_nics(&[2]);
+        let sock = AsyncUdpV4::bind_ephemeral_same_port(PortUse::Exclusive, true).unwrap();
+        let sock = Arc::new(sock);
+        let (peer, addr) = peer();
+        sock.fanout_to(b"q", addr).await.unwrap();
+        assert_eq!(last_octet(source_seen_by(&peer)), 2);
+
+        let receiver = sock.clone();
+        let waiting = tokio::spawn(async move { receiver.recv_with_meta(&mut [0u8; 8]).await });
+        // One turn of this thread's runtime polls the receive to its wait.
+        tokio::task::yield_now().await;
+
+        set_nics(&[3]);
+        sock.fanout_to(b"q", addr).await.unwrap();
+        assert_eq!(last_octet(source_seen_by(&peer)), 2, "looked too early");
+
+        sock.age_interfaces();
+        assert_eq!(sock.fanout_to(b"q", addr).await.unwrap(), 1);
+        let src = source_seen_by(&peer);
+        assert_eq!(last_octet(src), 3);
+
+        peer.send_to(b"a", src).unwrap();
+        let meta = tokio::time::timeout(fact_budget::FACT_BUDGET, waiting)
+            .await
+            .expect("the reply on a socket bound after the receive began")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (meta.src, meta.iface_ip),
+            (addr, Ipv4Addr::new(127, 0, 0, 3))
+        );
+    }
+
+    /// An unchanged NIC keeps its socket, so the replies to a SEARCH already
+    /// sent from it still arrive.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_nic_that_stays_keeps_its_fanout_socket() {
+        set_nics(&[2]);
+        let sock = AsyncUdpV4::bind_ephemeral_same_port(PortUse::Exclusive, true).unwrap();
+        let (peer, addr) = peer();
+        sock.fanout_to(b"q", addr).await.unwrap();
+        let before = source_seen_by(&peer);
+
+        set_nics(&[3, 2]);
+        sock.age_interfaces();
+        assert_eq!(sock.fanout_to(b"q", addr).await.unwrap(), 2);
+        let sources = [source_seen_by(&peer), source_seen_by(&peer)];
+        assert!(sources.contains(&before), "{sources:?} lost {before}");
+
+        peer.send_to(b"a", before).unwrap();
+        let mut buf = [0u8; 8];
+        let (meta, _) = sock.recv_queued_with_drops(&mut buf).unwrap();
+        assert_eq!(meta.src, addr);
+    }
+
+    /// A host with no external NIC yet gets a socket that sends unicasts,
+    /// and whose later NICs carry the options set before they existed.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_bundle_made_before_any_nic_is_up_gains_them_with_its_options() {
+        set_nics(&[]);
+        let sock = AsyncUdpV4::bind_ephemeral_same_port(PortUse::Exclusive, true).unwrap();
+        sock.set_multicast_ttl_v4(7).unwrap();
+        sock.set_recv_buffer_size(50_000).unwrap();
+        let (peer, addr) = peer();
+        assert!(sock.fanout_to(b"q", addr).await.is_err());
+        sock.send_to(b"q", addr).await.unwrap();
+        assert_eq!(last_octet(source_seen_by(&peer)), 1);
+
+        set_nics(&[2]);
+        sock.age_interfaces();
+        assert_eq!(sock.fanout_to(b"q", addr).await.unwrap(), 1);
+        let nic = sock.per_nic()[0].clone();
+        let opts = socket2::SockRef::from(&*nic.sock);
+        assert_eq!(opts.multicast_ttl_v4().unwrap(), 7);
+        assert_eq!(opts.recv_buffer_size().unwrap(), 2 * 50_000);
+    }
+
+    /// A NIC whose address does not bind is left out of the fanout, not the
+    /// end of the bundle.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_nic_that_does_not_bind_is_left_out_of_the_fanout() {
+        set_nics(&[2, 3]);
+        crate::net::iface_map::TEST_IFACES.with_borrow_mut(|table| {
+            table.as_mut().unwrap()[0].ip = Ipv4Addr::new(203, 0, 113, 99);
+        });
+        let sock = AsyncUdpV4::bind_ephemeral_same_port(PortUse::Exclusive, true).unwrap();
+        let (peer, addr) = peer();
+        assert_eq!(sock.fanout_to(b"q", addr).await.unwrap(), 1);
+        assert_eq!(last_octet(source_seen_by(&peer)), 3);
     }
 
     /// A loopback socket labelled with `ifindex`, for a hand-built bundle.

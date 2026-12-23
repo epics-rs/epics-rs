@@ -422,11 +422,25 @@ impl PvaServerConfig {
     /// An invalid interface or ignore entry fails it with pvxs's `what()`,
     /// as `required=true` throws out of `Config::fromEnv`
     /// (`config.cpp:172-173`), so no server binds a configuration pvxs
-    /// refuses.
+    /// refuses. So does a TLS keychain that is named but cannot be loaded, or
+    /// that this build's server cannot use: pvxs goes on in plaintext there.
     pub fn with_env(mut self) -> std::io::Result<Self> {
         use crate::config::env;
+        let invalid = |what| std::io::Error::new(std::io::ErrorKind::InvalidInput, what);
         env::server_port_logged(env::SERVER_PORT_VARS, &mut self.tcp_port);
         env::server_port_logged(env::SERVER_BROADCAST_PORT_VARS, &mut self.udp_port);
+        if let Some(tls) = crate::auth::load_server_config()
+            .map_err(|e| invalid(format!("TLS configuration: {e}")))?
+        {
+            if cfg!(exec_backend) {
+                return Err(invalid(
+                    "TLS configuration: a keychain is named, but the server of this build \
+                     serves plain TCP only"
+                        .into(),
+                ));
+            }
+            self.tls = Some(std::sync::Arc::new(tls));
+        }
         // Server TLS listen port: EPICS_PVAS_TLS_PORT first, then the shared
         // EPICS_PVA_TLS_PORT (pvxs config.cpp:495-501 PickOne, `tls`
         // `b3a10bf0`). Only takes effect when `tls` is configured (see
@@ -467,7 +481,6 @@ impl PvaServerConfig {
         // pvxs reads the interfaces, the ignore list, then the beacons
         // (`config.cpp:418-432`), each appended to the caller's list, keyed
         // by this config's ports.
-        let invalid = |what| std::io::Error::new(std::io::ErrorKind::InvalidInput, what);
         if let Some(v) = env::server_intf_addr_list_opt().map_err(invalid)? {
             env::split_addr_into(&mut self.interfaces, v, self.tcp_port);
         }
@@ -572,4 +585,43 @@ pub struct ClientCredentials {
     /// any group-gated rule — an ACL bypass. Every constructor funnels
     /// through `with_server_derived`, so a wire value can never reach here.
     pub roles: Vec<epics_base_rs::types::PvString>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_named_keychain_that_cannot_be_loaded_is_an_error() {
+        let missing = "/no-such-dir/server.p12";
+        if own_process::rerun_with_env(&[("EPICS_PVAS_TLS_KEYCHAIN", missing)]) {
+            return;
+        }
+        let refused = PvaServerConfig::isolated().with_env().err().unwrap();
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
+        let what = refused.to_string();
+        assert!(what.contains("TLS configuration"), "{what}");
+        assert!(what.contains(missing), "{what}");
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_loaded_keychain_is_served_or_refused_never_dropped() {
+        let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+            return;
+        };
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let path = dir.join("server.pem");
+        std::fs::write(&path, cert.cert.pem() + &cert.key_pair.serialize_pem()).unwrap();
+        // SAFETY: no other thread of this process reads the environment.
+        unsafe { own_process::set_in_own_process("EPICS_PVAS_TLS_KEYCHAIN", &path) };
+
+        let config = PvaServerConfig::isolated().with_env();
+        if cfg!(exec_backend) {
+            let what = config.err().unwrap().to_string();
+            assert!(what.contains("plain TCP only"), "{what}");
+        } else {
+            assert!(config.unwrap().tls.is_some());
+        }
+    }
 }

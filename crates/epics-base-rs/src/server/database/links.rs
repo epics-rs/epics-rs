@@ -4224,10 +4224,7 @@ impl PvDatabase {
         let mut tail = super::field_io::PutTail::default();
         let failed = match shadow {
             // `put_pv_body`'s simple-PV arm, with the PV already settled.
-            Some(pv) => {
-                pv.set(src.into_value());
-                false
-            }
+            Some(pv) => pv.put(src.into_value()).is_err(),
             None => {
                 let mut chain = super::field_io::PutChain::root(&mut *out.visited);
                 let put = self.put_pv_body(&local_pv_name(target), src.into_value(), &mut chain);

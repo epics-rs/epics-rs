@@ -129,8 +129,8 @@ pub struct PvDatabaseSource {
     /// The type-state access gate is the only ACF
     /// surface on this source. The gate holds an `Arc` clone of
     /// the caller's `AcfCell` (so hot-swap via that cell is
-    /// visible) plus a per-name `(ASG, ASL)` resolver that reads
-    /// the live record's `common.text.asg` / `common.asl`. Wire-layer
+    /// visible) plus a per-name `(ASG, ASL)` resolver, which asks
+    /// `RecordCell::access_security` of the live record. Wire-layer
     /// `*_checked` ops cannot run without an `AccessChecked` minted
     /// here.
     gate: epics_base_rs::server::access_security::AccessGate,
@@ -335,7 +335,8 @@ impl PvDatabaseSource {
             // is what lets a read move `dbnd`'s baseline (see
             // [`NativeChannel`]).
             let ch = channel_for(&db, &cache, &name, peer)?;
-            let (snap, nsec_mask) = channel_snapshot(&db, &ch.cn, &ch.value_filters).await?;
+            let (snap, nsec_mask) =
+                channel_snapshot(&db, &ch.cn, &ch.value_filters, Some(peer)).await?;
             Some((ch, snap, nsec_mask))
         }
     }
@@ -369,11 +370,15 @@ impl PvDatabaseSource {
         let property_filters = &ch.property_filters;
         // A mailbox SharedPV posts a wholly-assigned value and has no
         // record events to classify — keep the unmarked default.
-        let PvEntry::Record(rec) = channel_entry(&db, cn).await? else {
-            return self
-                .subscribe_checked_opts(checked, ctx, opts)
-                .await
-                .map(|s| (crate::server_native::source::plain_monitor_updates(s), None));
+        let rec = match channel_entry(&db, cn, Some(peer)).await? {
+            PvEntry::Record(rec) => rec,
+            PvEntry::Simple(pv) => {
+                let updates = mailbox_updates(pv).await;
+                return Some((
+                    crate::server_native::source::plain_monitor_updates(updates),
+                    None,
+                ));
+            }
         };
         // The channel's shape is settled ONCE, here, exactly as pvxs
         // settles it once per `dbChannel`: every event this stream yields
@@ -486,15 +491,11 @@ impl PvDatabaseSource {
                 // so the name is resolved the same way every operation on
                 // it resolves it; a `$` or filter-suffixed name used to miss
                 // the record entirely and fall through to DEFAULT/ASL 0.
-                let base = match resolve_channel(&db, &pv_name) {
-                    Some((cn, _filters)) => cn.record,
-                    None => return ("DEFAULT".to_string(), 0u8),
-                };
-                if let Some(rec) = db.get_record(&base) {
-                    let inst = rec.read();
-                    return (inst.common.access_group().to_string(), inst.common.asl);
-                }
-                ("DEFAULT".to_string(), 0u8)
+                resolve_channel(&db, &pv_name)
+                    .and_then(|(cn, _filters)| {
+                        Some(db.get_record(&cn.record)?.access_security(&cn.field))
+                    })
+                    .unwrap_or_else(|| ("DEFAULT".to_string(), 0))
             })
         });
         match acl_version {
@@ -1224,6 +1225,20 @@ fn alarm_status_class(condition: u16) -> i32 {
     }
 }
 
+/// The condition a mailbox PV holds for a PVA status class it was PUT, one
+/// [`alarm_status_class`] maps back to that class. No condition has a class
+/// above DB, so the rest take the first code `alarm.h` leaves unnamed.
+fn alarm_condition_of_class(class: i64) -> u16 {
+    match class {
+        0 => alarm_status::NO_ALARM,
+        1 => alarm_status::READ_ALARM,
+        2 => alarm_status::COMM_ALARM,
+        3 => alarm_status::SOFT_ALARM,
+        4 => alarm_status::DISABLE_ALARM,
+        _ => alarm_status::WRITE_ACCESS_ALARM + 1,
+    }
+}
+
 /// The one place a served PVA `timeStamp` takes the `Q:time:tag` split:
 /// pvxs splits it while filling the reply (`iocsource.cpp:239-248`), after
 /// the chain read the whole nanoseconds.
@@ -1317,7 +1332,9 @@ fn resolve_channel(db: &PvDatabase, name: &[u8]) -> Option<(ChannelName, FilterC
     Some((channel.name, channel.chain))
 }
 
-/// The database entry a resolved channel addresses.
+/// The database entry a resolved channel addresses, for the client at
+/// `peer`, whom an existence gate or search resolver may refuse it. `None` is
+/// a request that names no client, which either answers as it likes.
 ///
 /// A mailbox [`PvEntry::Simple`] is the pvxs `SharedPV` server API: it has
 /// no `dbChannel`, no field log and no filter machinery, and pvxs finds it
@@ -1325,8 +1342,12 @@ fn resolve_channel(db: &PvDatabase, name: &[u8]) -> Option<(ChannelName, FilterC
 /// there. Refusing it here keeps that answer rather than peeling the
 /// suffix off and serving the mailbox raw under a name the client believes
 /// it filtered.
-async fn channel_entry(db: &PvDatabase, cn: &ChannelName) -> Option<PvEntry> {
-    let entry = db.find_entry(&cn.record_path).await?;
+async fn channel_entry(
+    db: &PvDatabase,
+    cn: &ChannelName,
+    peer: Option<SocketAddr>,
+) -> Option<PvEntry> {
+    let entry = db.find_entry_from(&cn.record_path, peer).await?;
     if cn.json_suffix.is_some() && matches!(entry, PvEntry::Simple(_)) {
         return None;
     }
@@ -1336,7 +1357,7 @@ async fn channel_entry(db: &PvDatabase, cn: &ChannelName) -> Option<PvEntry> {
 #[cfg(test)]
 async fn snapshot_for(db: &PvDatabase, name: &[u8]) -> Option<Snapshot> {
     let (cn, filters) = resolve_channel(db, name)?;
-    channel_snapshot(db, &cn, &filters)
+    channel_snapshot(db, &cn, &filters, None)
         .await
         .map(|(snap, _)| snap)
 }
@@ -1360,8 +1381,9 @@ async fn channel_snapshot(
     db: &PvDatabase,
     cn: &ChannelName,
     filters: &FilterChain,
+    peer: Option<SocketAddr>,
 ) -> Option<(Snapshot, u64)> {
-    let mut snap = match channel_entry(db, cn).await? {
+    let mut snap = match channel_entry(db, cn, peer).await? {
         // A mailbox SharedPV has no field to address; `$` re-views a
         // string as a character array, so it is the same value and only
         // the eligibility gate applies (C `dbChannel.c:486-505`).
@@ -1549,14 +1571,14 @@ fn record_channel_desc(
 /// What CREATE_CHANNEL answers for `name`: the descriptor its reads serve,
 /// or `None` where pvxs refuses the channel. A record channel is answered
 /// from its address and takes no lock, as `onCreate` takes none.
-async fn channel_desc(db: &PvDatabase, name: &[u8]) -> Option<FieldDesc> {
+async fn channel_desc(db: &PvDatabase, name: &[u8], peer: Option<SocketAddr>) -> Option<FieldDesc> {
     let (cn, filters) = resolve_channel(db, name)?;
-    if let PvEntry::Record(rec) = channel_entry(db, &cn).await? {
+    if let PvEntry::Record(rec) = channel_entry(db, &cn, peer).await? {
         let addr = ChannelAddr::of(db, &rec, &cn.field)?;
         let render = record_channel_render(&addr, &cn, &filters)?;
         return Some(record_channel_desc(&addr, render, &filters));
     }
-    let (snap, _) = channel_snapshot(db, &cn, &filters).await?;
+    let (snap, _) = channel_snapshot(db, &cn, &filters, peer).await?;
     Some(snapshot_to_field_desc(&snap))
 }
 
@@ -1635,7 +1657,17 @@ impl ChannelSource for PvDatabaseSource {
     fn has_pv(&self, name: &[u8]) -> impl std::future::Future<Output = bool> + Send {
         let db = self.db.clone();
         let name = RecordName::from(name);
-        async move { channel_desc(&db, &name).await.is_some() }
+        async move { channel_desc(&db, &name, None).await.is_some() }
+    }
+
+    fn has_pv_checked(
+        &self,
+        name: &[u8],
+        ctx: crate::server_native::ChannelContext,
+    ) -> impl std::future::Future<Output = bool> + Send {
+        let db = self.db.clone();
+        let name = RecordName::from(name);
+        async move { channel_desc(&db, &name, Some(ctx.peer)).await.is_some() }
     }
 
     /// Whether `name` is SEARCH-advertised — deliberately the looser,
@@ -1652,6 +1684,16 @@ impl ChannelSource for PvDatabaseSource {
         let db = self.db.clone();
         let name = RecordName::from(name);
         async move { db.has_name(&name).await }
+    }
+
+    fn searchable_from(
+        &self,
+        name: &[u8],
+        requester: SocketAddr,
+    ) -> impl std::future::Future<Output = bool> + Send {
+        let db = self.db.clone();
+        let name = RecordName::from(name);
+        async move { db.has_name_from(&name, Some(requester)).await }
     }
 
     /// [`Self::searchable`]'s answer on the spot, as pvxs `onSearch` answers:
@@ -1677,7 +1719,17 @@ impl ChannelSource for PvDatabaseSource {
     ) -> impl std::future::Future<Output = Option<FieldDesc>> + Send {
         let db = self.db.clone();
         let name = RecordName::from(name);
-        async move { channel_desc(&db, &name).await }
+        async move { channel_desc(&db, &name, None).await }
+    }
+
+    fn get_introspection_checked(
+        &self,
+        name: &[u8],
+        ctx: crate::server_native::ChannelContext,
+    ) -> impl std::future::Future<Output = Option<FieldDesc>> + Send {
+        let db = self.db.clone();
+        let name = RecordName::from(name);
+        async move { channel_desc(&db, &name, Some(ctx.peer)).await }
     }
 
     fn get_value(&self, name: &[u8]) -> impl std::future::Future<Output = Option<PvField>> + Send {
@@ -1685,7 +1737,7 @@ impl ChannelSource for PvDatabaseSource {
         let name = RecordName::from(name);
         async move {
             let (cn, filters) = resolve_channel(&db, &name)?;
-            let (snap, nsec_mask) = channel_snapshot(&db, &cn, &filters).await?;
+            let (snap, nsec_mask) = channel_snapshot(&db, &cn, &filters, None).await?;
             Some(snapshot_to_pv_field(&snap, nsec_mask))
         }
     }
@@ -1800,15 +1852,8 @@ impl ChannelSource for PvDatabaseSource {
             let Some((cn, filters)) = resolve_channel(&db, &name) else {
                 return Err(OpError::failed(format!("PUT: no such PV '{name}'")));
             };
-            match channel_entry(&db, &cn).await {
-                Some(PvEntry::Simple(pv)) => {
-                    let prior = pv.snapshot();
-                    let snap = pv_field_to_snapshot(&value, &prior).ok_or_else(|| {
-                        OpError::failed("PUT value not representable as EpicsValue")
-                    })?;
-                    pv.set_snapshot(snap);
-                    Ok(())
-                }
+            match channel_entry(&db, &cn, None).await {
+                Some(PvEntry::Simple(pv)) => pv.update_snapshot(|held| put_mailbox(held, &value)),
                 // A record-backed channel is an EXTERNAL client put, so it
                 // owes C `dbPutField` (`dbAccess.c:1242-1282`), not `dbPut`:
                 // the DISP/no-mod gates, the field write, the device write,
@@ -1880,11 +1925,14 @@ impl ChannelSource for PvDatabaseSource {
                 return Err(crate::server_native::source::put_denied(&checked, &ctx));
             }
             let name = checked.pv_name().clone();
-            let Some((cn, filters)) = resolve_channel(&db, &name) else {
-                return Err(OpError::failed(format!("PUT: no such PV '{name}'")));
-            };
-            let Some(PvEntry::Record(rec)) = channel_entry(&db, &cn).await else {
-                return self.put_value(&name, value).await;
+            let no_such_pv = || OpError::failed(format!("PUT: no such PV '{name}'"));
+            let (cn, filters) = resolve_channel(&db, &name).ok_or_else(no_such_pv)?;
+            let entry = channel_entry(&db, &cn, Some(ctx.peer)).await;
+            let rec = match entry.ok_or_else(no_such_pv)? {
+                PvEntry::Record(rec) => rec,
+                PvEntry::Simple(pv) => {
+                    return pv.update_snapshot(|held| put_mailbox(held, &value));
+                }
             };
             // pvxs reads `record._options.process` / `.block` off the INIT
             // pvRequest inside `onPut` (`singlesource.cpp:347-352`) and
@@ -1917,8 +1965,11 @@ impl ChannelSource for PvDatabaseSource {
     /// A blocking put whose `value` is unmarked is `processRequest`
     /// (`singlesource.cpp:363-364`), which `dbNotify.c:233-252` answers with
     /// neither a write nor a process; a non-blocking one whose unmarked
-    /// `value` is a numeric array writes nothing (`putArray` of a null array)
-    /// and still post-processes. A mailbox `SharedPV` keeps the merge.
+    /// `value` is an array writes nothing (`putArray` of a null array) and
+    /// still post-processes ([`RecordPutKind`]).
+    ///
+    /// A mailbox PV takes the marked fields alone, as `SharedPV::post`
+    /// assigns them (`sharedpv.cpp:417-431`).
     fn put_delta_checked(
         &self,
         checked: epics_base_rs::server::access_security::AccessChecked,
@@ -1927,25 +1978,23 @@ impl ChannelSource for PvDatabaseSource {
         delta: &PvField,
         ctx: crate::server_native::ChannelContext,
     ) -> impl std::future::Future<Output = Result<(), OpError>> + Send {
-        use crate::pvdata::encode::{default_value_for, fill_unmarked_from_prior};
+        use crate::pvdata::encode::{default_value_for, prune_to_marked};
         let db = self.db.clone();
         async move {
             if !checked.allows_write() {
                 return Err(crate::server_native::source::put_denied(&checked, &ctx));
             }
-            let entry = match resolve_channel(&db, checked.pv_name()) {
-                Some((cn, filters)) => channel_entry(&db, &cn).await.map(|e| (cn, e, filters)),
-                None => None,
-            };
-            let Some((cn, PvEntry::Record(rec), filters)) = entry else {
-                let prior = self.get_value_checked(checked.clone(), ctx.clone()).await;
-                let merged = match prior {
-                    Some(prior) => {
-                        fill_unmarked_from_prior(&desc, &changed, 0, delta.clone(), &prior)
-                    }
-                    None => delta.clone(),
-                };
-                return self.put_value_checked(checked, merged, ctx).await;
+            let name = checked.pv_name();
+            let no_such_pv = || OpError::failed(format!("PUT: no such PV '{name}'"));
+            let (cn, filters) = resolve_channel(&db, name).ok_or_else(no_such_pv)?;
+            let entry = channel_entry(&db, &cn, Some(ctx.peer)).await;
+            let rec = match entry.ok_or_else(no_such_pv)? {
+                PvEntry::Record(rec) => rec,
+                PvEntry::Simple(pv) => {
+                    let marked = prune_to_marked(&desc, &changed, 0, delta)
+                        .unwrap_or_else(|| PvField::Structure(PvStructure::new("")));
+                    return pv.update_snapshot(|held| put_mailbox(held, &marked));
+                }
             };
             let opts = put_options_from_ctx(&ctx);
             // `delta` is decoded against `desc`, so `value` is marked when any
@@ -2023,6 +2072,7 @@ impl ChannelSource for PvDatabaseSource {
         // The op's `RemoteLogger` sink — drained by the wire layer after
         // this hook returns Ok, before the INIT reply.
         let log = ctx.log.clone();
+        let peer = ctx.peer;
         async move {
             let Some(PvField::Structure(req)) = pv_request.as_deref() else {
                 return Ok(());
@@ -2030,7 +2080,8 @@ impl ChannelSource for PvDatabaseSource {
             let Some((cn, _filters)) = resolve_channel(&db, &name) else {
                 return Ok(());
             };
-            if !matches!(channel_entry(&db, &cn).await, Some(PvEntry::Record(_))) {
+            let entry = channel_entry(&db, &cn, Some(peer)).await;
+            if !matches!(entry, Some(PvEntry::Record(_))) {
                 return Ok(());
             }
             crate::server_native::source::dbe_mask_from_pv_request(req, &log)?;
@@ -2077,15 +2128,21 @@ impl ChannelSource for PvDatabaseSource {
         };
         // A record monitor's gate seeds it (see `open_monitor`); a mailbox
         // has no gate and is seeded by a read.
-        let initial = match on_start {
-            Some(_) => None,
-            None => self.read_checked(checked, ctx).await,
-        };
-        Ok(Some(crate::server_native::source::SubscriptionSeed {
-            initial,
-            updates,
-            on_start,
-            rights: crate::server_native::source::RightsChanges::Polled,
+        Ok(Some(match on_start {
+            Some(_) => crate::server_native::source::SubscriptionSeed {
+                initial: None,
+                updates,
+                on_start,
+                rights: crate::server_native::source::RightsChanges::Polled,
+            },
+            None => {
+                let read = self.read_checked(checked, ctx).await;
+                crate::server_native::source::SubscriptionSeed::read_after(
+                    updates,
+                    read,
+                    crate::server_native::source::SourceRead::fold,
+                )
+            }
         }))
     }
 
@@ -2093,45 +2150,36 @@ impl ChannelSource for PvDatabaseSource {
         &self,
         name: &[u8],
     ) -> impl std::future::Future<Output = Option<MonitorStream<PvField>>> + Send {
+        self.updates_for(name, None)
+    }
+
+    async fn subscribe_checked(
+        &self,
+        checked: epics_base_rs::server::access_security::AccessChecked,
+        ctx: crate::server_native::ChannelContext,
+    ) -> Option<MonitorStream<PvField>> {
+        if !checked.allows_read() {
+            return None;
+        }
+        self.updates_for(checked.pv_name(), Some(ctx.peer)).await
+    }
+}
+
+impl PvDatabaseSource {
+    /// The plain updates of `name`'s channel, for the client at `peer`.
+    fn updates_for(
+        &self,
+        name: &[u8],
+        peer: Option<SocketAddr>,
+    ) -> impl std::future::Future<Output = Option<MonitorStream<PvField>>> + Send {
         let db = self.db.clone();
         let events = self.events.clone();
         let name = RecordName::from(name);
         async move {
             let (cn, filters) = resolve_channel(&db, &name)?;
-            let entry = channel_entry(&db, &cn).await?;
+            let entry = channel_entry(&db, &cn, peer).await?;
             match entry {
-                PvEntry::Simple(pv) => {
-                    // Register the live subscriber BEFORE reading the
-                    // initial snapshot so a PUT racing between the two is
-                    // delivered through the stream, not missed. pvxs
-                    // `SharedPV::post()` fans every later value out to its
-                    // stored subscribers (`sharedpv.cpp:417-440`); the
-                    // simple-PV `PvSubscription` is the same mechanism —
-                    // `ProcessVariable::set` -> `notify_subscribers`.
-                    use epics_base_rs::server::pv::PvSubscription;
-                    match PvSubscription::subscribe(pv.clone()).await {
-                        Ok(sub) => {
-                            let initial = snapshot_to_pv_field(&pv.snapshot(), 0);
-                            // The seed rides on the stream and is handed out
-                            // ahead of the subscription's own events, exactly
-                            // as the bridge's `tx.send(initial)` did before it
-                            // entered the loop. Dropping the stream drops
-                            // `sub`, whose `Drop` removes the subscriber slot
-                            // from the ProcessVariable.
-                            Some(MonitorStream::Upstream(
-                                UpstreamMonitor::from_pv(sub, event_field).with_seed(initial),
-                            ))
-                        }
-                        Err(_) => {
-                            // Per-PV subscriber cap reached: still honour the
-                            // connect-time read so the client at least sees
-                            // the current value, then end the stream.
-                            let (tx, rx) = mpsc::channel::<PvField>(1);
-                            let _ = tx.send(snapshot_to_pv_field(&pv.snapshot(), 0)).await;
-                            Some(MonitorStream::Channel(rx))
-                        }
-                    }
-                }
+                PvEntry::Simple(pv) => Some(mailbox_updates(pv).await),
                 PvEntry::Record(rec) => {
                     let addr = ChannelAddr::of(&db, &rec, &cn.field)?;
                     let render = record_channel_render(&addr, &cn, &filters)?;
@@ -2180,6 +2228,21 @@ impl ChannelSource for PvDatabaseSource {
                 }
             }
         }
+    }
+}
+
+/// The updates after a subscribe to the mailbox `pv`: pvxs
+/// `SharedPV::post()` fans every later value out to its stored subscribers
+/// (`sharedpv.cpp:417-440`), and the simple PV's `PvSubscription` is the same
+/// mechanism (`ProcessVariable::set` -> `notify_subscribers`).
+async fn mailbox_updates(
+    pv: Arc<epics_base_rs::server::pv::ProcessVariable>,
+) -> MonitorStream<PvField> {
+    match epics_base_rs::server::pv::PvSubscription::subscribe(pv).await {
+        Ok(sub) => MonitorStream::Upstream(UpstreamMonitor::from_pv(sub, event_field)),
+        // Per-PV subscriber cap reached: a stream that has ended, so the
+        // client still gets the value the monitor is seeded with.
+        Err(_) => MonitorStream::Channel(mpsc::channel(1).1),
     }
 }
 
@@ -2944,50 +3007,73 @@ fn scalar_field_i64(s: &PvStructure, field: &str) -> Option<i64> {
     }
 }
 
-/// Build a full `Snapshot` from a mailbox PUT's NT structure: value plus
-/// any explicitly-supplied `alarm` (severity/status) and `timeStamp`
-/// (secondsPastEpoch/nanoseconds/userTag). Sub-fields the client did not
-/// supply carry over from `prior` (which, after the delta merge, already
-/// reflects the last posted value for unmarked members).
-fn pv_field_to_snapshot(value: &PvField, prior: &Snapshot) -> Option<Snapshot> {
-    let leaf = extract_put_value_leaf(value)?;
-    let epics = pv_field_to_epics(leaf)?;
-    let mut snap = prior.clone();
-    snap.value = epics;
-    if let PvField::Structure(s) = value {
-        if let Some(PvField::Structure(alarm)) = s.get_field("alarm") {
-            if let Some(sev) = scalar_field_i64(alarm, "severity") {
-                snap.alarm.severity = sev as u16;
-            }
-            if let Some(status) = scalar_field_i64(alarm, "status") {
-                snap.alarm.status = status as u16;
-            }
+/// Assign to a mailbox PV's `held` snapshot the fields present in `put`: the
+/// value, `alarm` and `timeStamp`. The rest stays, except that a PUT sending
+/// no time is stamped now (`sharedpv.cpp:113-121`).
+fn put_mailbox(held: &mut Snapshot, put: &PvField) -> Result<(), OpError> {
+    if let Some(leaf) = extract_put_value_leaf(put) {
+        put_held_value(held, leaf)?;
+    }
+    let part = |name| match put {
+        PvField::Structure(put) => put.get_field(name),
+        _ => None,
+    };
+    if let Some(PvField::Structure(alarm)) = part("alarm") {
+        if let Some(sev) = scalar_field_i64(alarm, "severity") {
+            held.alarm.severity = sev as u16;
         }
-        if let Some(PvField::Structure(ts)) = s.get_field("timeStamp") {
-            if let (Some(secs), nanos) = (
-                scalar_field_i64(ts, "secondsPastEpoch"),
-                scalar_field_i64(ts, "nanoseconds").unwrap_or(0),
-            ) {
-                if secs >= 0 {
-                    let nanos = nanos.clamp(0, 999_999_999) as u32;
-                    // Inject the exact wire integers; a `SystemTime` would
-                    // round `nanos` to 100 ns on Windows, dropping the low
-                    // nsec a PVA PUT's `timeStamp.nanoseconds` carries.
-                    snap.timestamp = WallTime::from_unix(secs as u64, nanos);
-                }
-            }
-            if let Some(tag) = scalar_field_i64(ts, "userTag") {
-                snap.user_tag = tag as i32;
-            }
+        // A class the held condition already has says nothing new about it.
+        if let Some(class) = scalar_field_i64(alarm, "status")
+            && class != i64::from(alarm_status_class(held.alarm.status))
+        {
+            held.alarm.status = alarm_condition_of_class(class);
+        }
+        if let Some(PvField::Scalar(ScalarValue::String(message))) = alarm.get_field("message") {
+            held.alarm.amsg = message.as_str_lossy().into_owned();
         }
     }
-    Some(snap)
+    let Some(PvField::Structure(ts)) = part("timeStamp") else {
+        held.timestamp = epics_base_rs::runtime::time::now_wall();
+        return Ok(());
+    };
+    let secs = scalar_field_i64(ts, "secondsPastEpoch");
+    let nanos = scalar_field_i64(ts, "nanoseconds");
+    // The exact wire integers: a `SystemTime` rounds `nanos` to 100 ns
+    // on Windows.
+    held.timestamp = WallTime::from_unix(
+        secs.map_or(held.timestamp.unix_secs(), |s| s.max(0) as u64),
+        nanos.map_or(held.timestamp.subsec_nanos(), |n| {
+            n.clamp(0, 999_999_999) as u32
+        }),
+    );
+    if let Some(tag) = scalar_field_i64(ts, "userTag") {
+        held.user_tag = tag as i32;
+    }
+    Ok(())
+}
+
+/// Assign `leaf` to `held`'s value in the type it has, as pvxs assigns into a
+/// posted value (`Value::assign`, `data.cpp`), which takes no scalar for an
+/// array nor an array for a scalar.
+fn put_held_value(held: &mut Snapshot, leaf: &PvField) -> Result<(), OpError> {
+    let no_convert = || OpError::failed("PUT value has no conversion to the PV's type");
+    let value = match leaf {
+        PvField::Scalar(b @ ScalarValue::Boolean(_)) => scalar_to_epics(b),
+        leaf => crate::leaf_convert::pv_leaf_to_epics_value(leaf).ok_or_else(no_convert)?,
+    };
+    if value.is_array() != held.value.is_array() {
+        return Err(no_convert());
+    }
+    held.put_value(value).map_err(|_| no_convert())
 }
 
 fn pv_field_to_epics(field: &PvField) -> Option<EpicsValue> {
     match field {
         PvField::Scalar(sv) => Some(scalar_to_epics(sv)),
-        PvField::ScalarArray(items) => scalar_array_to_epics(items),
+        PvField::ScalarArray(items) => {
+            let element = items.first()?.scalar_type();
+            TypedScalarArray::from_scalar_values(items, element).map(|t| typed_array_to_epics(&t))
+        }
         // the PVA wire decoder delivers a decoded scalar array
         // as the refcount-shared `ScalarArrayTyped` form, not the
         // generic `ScalarArray`. Convert it directly from the typed
@@ -3026,90 +3112,14 @@ fn typed_array_to_epics(t: &TypedScalarArray) -> EpicsValue {
         // PVA `ulong[]` → `UInt64Array` keeps the full unsigned 64-bit width.
         TypedScalarArray::ULong(a) => EpicsValue::UInt64Array(a.to_shared()),
         TypedScalarArray::Short(a) => EpicsValue::ShortArray(a.to_shared()),
-        // Byte/UByte → Char (bit-preserving), UShort/Boolean → Enum —
-        // the same element rules `scalar_to_epics` applies to the
-        // corresponding scalars.
+        // `Char` is the signed `epicsInt8`: 200 in it would be -56.
         TypedScalarArray::Byte(a) => EpicsValue::CharArray(a.iter().map(|x| *x as u8).collect()),
-        TypedScalarArray::UByte(a) => EpicsValue::CharArray(a.to_shared()),
+        TypedScalarArray::UByte(a) => EpicsValue::UCharArray(a.to_shared()),
         TypedScalarArray::UShort(a) => EpicsValue::EnumArray(a.to_shared()),
         TypedScalarArray::Boolean(a) => {
             EpicsValue::EnumArray(a.iter().map(|b| u16::from(*b)).collect())
         }
         TypedScalarArray::String(a) => EpicsValue::StringArray(a.to_shared()),
-    }
-}
-
-fn scalar_array_to_epics(items: &[ScalarValue]) -> Option<EpicsValue> {
-    if items.is_empty() {
-        return None;
-    }
-    match &items[0] {
-        ScalarValue::Double(_) => Some(EpicsValue::DoubleArray(
-            items
-                .iter()
-                .filter_map(|v| match v {
-                    ScalarValue::Double(x) => Some(*x),
-                    _ => None,
-                })
-                .collect(),
-        )),
-        ScalarValue::Int(_) => Some(EpicsValue::LongArray(
-            items
-                .iter()
-                .filter_map(|v| match v {
-                    ScalarValue::Int(x) => Some(*x),
-                    _ => None,
-                })
-                .collect(),
-        )),
-        ScalarValue::Long(_) => Some(EpicsValue::Int64Array(
-            items
-                .iter()
-                .filter_map(|v| match v {
-                    ScalarValue::Long(x) => Some(*x),
-                    _ => None,
-                })
-                .collect(),
-        )),
-        // PVA `uint[]` has no array arm here, so a `DBF_ULONG`
-        // waveform PUT fell through to `None` and was rejected as
-        // "PUT value not representable as EpicsValue". Mirror the
-        // scalar `UInt -> Int64` rule: `Int64Array` carries the full
-        // `epicsUInt32` range of every element losslessly.
-        ScalarValue::UInt(_) => Some(EpicsValue::Int64Array(
-            items
-                .iter()
-                .filter_map(|v| match v {
-                    ScalarValue::UInt(x) => Some(*x as i64),
-                    _ => None,
-                })
-                .collect(),
-        )),
-        ScalarValue::Float(_) => Some(EpicsValue::FloatArray(
-            items
-                .iter()
-                .filter_map(|v| match v {
-                    ScalarValue::Float(x) => Some(*x),
-                    _ => None,
-                })
-                .collect(),
-        )),
-        // PVA `ulong[]` has no array arm here, so a
-        // `DBF_UINT64` waveform PUT fell through to `None` and was
-        // rejected as "PUT value not representable as EpicsValue".
-        // Preserve the unsigned 64-bit elements as
-        // `EpicsValue::UInt64Array`; `convert_to(DBF_UINT64)` is
-        // then a no-op and any other array target still coerces.
-        ScalarValue::ULong(_) => Some(EpicsValue::UInt64Array(
-            items
-                .iter()
-                .filter_map(|v| match v {
-                    ScalarValue::ULong(x) => Some(*x),
-                    _ => None,
-                })
-                .collect(),
-        )),
-        _ => None,
     }
 }
 
@@ -3120,7 +3130,7 @@ fn scalar_to_epics(v: &ScalarValue) -> EpicsValue {
         ScalarValue::Short(x) => EpicsValue::Short(*x),
         ScalarValue::Int(x) => EpicsValue::Long(*x),
         ScalarValue::Long(x) => EpicsValue::Int64(*x),
-        ScalarValue::UByte(x) => EpicsValue::Char(*x),
+        ScalarValue::UByte(x) => EpicsValue::UChar(*x),
         ScalarValue::UShort(x) => EpicsValue::Enum(*x),
         // PVA `uint` is unsigned 32-bit. Casting it through `i32`
         // sign-flips `0x8000_0000..=0xffff_ffff` to negative before
@@ -3144,6 +3154,10 @@ fn scalar_to_epics(v: &ScalarValue) -> EpicsValue {
         ScalarValue::String(s) => EpicsValue::String(s.clone()),
     }
 }
+
+#[cfg(test)]
+#[path = "mailbox_put_tests.rs"]
+mod mailbox_put_tests;
 
 #[cfg(test)]
 #[path = "post_ring_alloc_tests.rs"]
@@ -4606,6 +4620,138 @@ mod tests {
         assert!(db.has_name_no_resolve(b"LAZY:PV"));
     }
 
+    /// The operations `src` serves the client at `peer` on `name`, a mailbox
+    /// PV, out of those a client opens and uses a channel with.
+    async fn served(src: &PvDatabaseSource, name: &[u8], peer: SocketAddr) -> Vec<&'static str> {
+        let mut ctx = make_ctx("lab-pc1", "op", "ca");
+        ctx.peer = peer;
+        let checked = check_as(src, name, &ctx).await;
+        let desc = Arc::new(FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+        });
+        let mut value = PvStructure::new("");
+        value
+            .fields
+            .push(("value".into(), PvField::Scalar(ScalarValue::Double(2.0))));
+        let value = PvField::Structure(value);
+        let mut marked = crate::proto::BitSet::new();
+        marked.set(1);
+        let answers = [
+            ("search", src.searchable_from(name, peer).await),
+            ("create", src.has_pv_checked(name, ctx.clone()).await),
+            (
+                "introspection",
+                src.get_introspection_checked(name, ctx.clone())
+                    .await
+                    .is_some(),
+            ),
+            (
+                "get",
+                src.read_flat_checked(checked.clone(), ctx.clone())
+                    .await
+                    .is_some(),
+            ),
+            (
+                "value",
+                src.get_value_checked(checked.clone(), ctx.clone())
+                    .await
+                    .is_some(),
+            ),
+            (
+                "put",
+                src.put_delta_checked(checked.clone(), desc, marked, &value, ctx.clone())
+                    .await
+                    .is_ok(),
+            ),
+            (
+                "whole put",
+                src.put_value_checked(checked.clone(), value, ctx.clone())
+                    .await
+                    .is_ok(),
+            ),
+            (
+                "monitor",
+                src.subscribe_seeded(checked.clone(), ctx.clone(), Default::default())
+                    .await
+                    .is_ok_and(|open| open.is_some()),
+            ),
+            (
+                "plain monitor",
+                src.subscribe_checked(checked, ctx).await.is_some(),
+            ),
+        ];
+        answers
+            .into_iter()
+            .filter_map(|(op, served)| served.then_some(op))
+            .collect()
+    }
+
+    /// The gate and the search resolver decide a channel for the client that
+    /// asks, from its search to every operation on it: a client that skips
+    /// the search gets no further than one that does not.
+    #[epics_macros_rs::epics_test]
+    async fn a_client_the_gate_or_resolver_refuses_is_served_nothing() {
+        use epics_base_rs::server::database::SearchResolver;
+        let refused: SocketAddr = "127.0.0.2:40000".parse().unwrap();
+        let served_one: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let every_op = [
+            "search",
+            "create",
+            "introspection",
+            "get",
+            "value",
+            "put",
+            "whole put",
+            "monitor",
+            "plain monitor",
+        ];
+
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("GATED:PV", EpicsValue::Double(1.0))
+            .await
+            .unwrap();
+        db.set_existence_gate(Arc::new(move |_, peer, _| {
+            Box::pin(async move { peer != Some(refused) })
+        }))
+        .await;
+        let src = PvDatabaseSource::new(db);
+        assert!(served(&src, b"GATED:PV", refused).await.is_empty());
+        assert_eq!(served(&src, b"GATED:PV", served_one).await, every_op);
+
+        let db = Arc::new(PvDatabase::new());
+        let resolver: SearchResolver = {
+            let db = db.clone();
+            Arc::new(move |name, peer, _| {
+                let db = db.clone();
+                Box::pin(async move {
+                    peer != Some(refused) && db.add_pv(name, EpicsValue::Double(1.0)).await.is_ok()
+                })
+            })
+        };
+        db.set_search_resolver(resolver).await;
+        let src = PvDatabaseSource::new(db);
+        assert!(served(&src, b"LAZY:PV", refused).await.is_empty());
+        assert_eq!(served(&src, b"LAZY:PV", served_one).await, every_op);
+    }
+
+    /// `src`'s access decision on `name` for the client in `ctx`.
+    async fn check_as(
+        src: &PvDatabaseSource,
+        name: &[u8],
+        ctx: &ChannelContext,
+    ) -> epics_base_rs::server::access_security::AccessChecked {
+        src.access()
+            .check(
+                RecordName::from(name),
+                &ctx.creds.host,
+                &ctx.creds.account,
+                &ctx.creds.method,
+                "",
+            )
+            .await
+    }
+
     /// An existence gate that answers after a yield.
     fn yielding_gate() -> epics_base_rs::server::database::ExistenceGate {
         Arc::new(|_, _, _| {
@@ -5035,10 +5181,6 @@ mod tests {
             .await
             .expect("subscribe to simple PV");
 
-        // Connect-time snapshot.
-        let first = rx.recv().await.expect("initial monitor snapshot");
-        assert_eq!(monitor_double(&first), Some(1.0));
-
         // A PVA PUT through the same source must reach the monitor.
         src.put_value_ctx(
             "SIMPLE:MON",
@@ -5056,7 +5198,7 @@ mod tests {
         assert_eq!(
             monitor_double(&updated),
             Some(2.0),
-            "simple-PV monitor must observe the PUT, not only the initial snapshot"
+            "simple-PV monitor must observe the PUT"
         );
     }
 
@@ -5076,7 +5218,6 @@ mod tests {
             .subscribe_ctx("SIMPLE:META", make_ctx("127.0.0.1", "anon", "ca"))
             .await
             .expect("subscribe to simple PV");
-        rx.recv().await.expect("initial monitor snapshot");
 
         db.find_pv("SIMPLE:META")
             .expect("the PV")
@@ -5821,7 +5962,7 @@ ASG(LOCKED) {
     }
 
     /// Regression: a native PVA `uint[]` PUT was rejected outright —
-    /// `scalar_array_to_epics` had no `ScalarValue::UInt` arm, so the
+    /// the untyped conversion had no `ScalarValue::UInt` arm, so the
     /// PUT fell through to `None` ("PUT value not representable as
     /// EpicsValue"). `Int64Array` carries every `epicsUInt32` element.
     #[epics_macros_rs::epics_test]
@@ -6107,83 +6248,39 @@ ASG(LOCKED) {
         let snap = snapshot_for(&db, b"MB:PV").await.unwrap();
         assert_eq!(snap.value, EpicsValue::Double(42.5), "value");
         assert_eq!(snap.alarm.severity, 2, "alarm.severity persisted");
-        assert_eq!(snap.alarm.status, 3, "alarm.status persisted");
+        assert_eq!(alarm_status_class(snap.alarm.status), 3, "alarm.status");
         assert_eq!(snap.user_tag, 7, "timeStamp.userTag persisted");
         let dur = snap.timestamp.since_unix_epoch();
         assert_eq!(dur.as_secs(), 1_600_000_000, "secondsPastEpoch persisted");
         assert_eq!(dur.subsec_nanos(), 123_456_789, "nanoseconds persisted");
     }
 
-    /// The per-record ASL must gate `RULE(N, …)`
-    /// rules. With `RULE(0, READ) RULE(1, WRITE)`, an ASL=0 record
-    /// must be read-only (the WRITE rule does NOT apply when
-    /// `record_asl < 1`), and an ASL=1 record must be writable.
-    /// Pre-fix every record was treated as ASL=0 by the PVA path,
-    /// so even an ASL=1 record fell under WRITE… but more subtly,
-    /// an ASL=0 record ALSO got WRITE because `record_asl=0 ≤
-    /// rule.level=1`. The fix doesn't change the equality bound;
-    /// it threads the real ASL so `RULE(N, …)` with `record_asl > N`
-    /// now skips the rule.
+    /// `RULE(0, WRITE)` reaches the fields declared `asl(ASL0)` and no
+    /// other: a channel is checked at its field's level.
     #[epics_macros_rs::epics_test]
-    async fn asl_gate_skips_rules_above_record_asl() {
-        use epics_base_rs::server::records::ai::AiRecord;
+    async fn a_put_is_checked_at_the_level_of_the_channel_s_field() {
+        use epics_base_rs::server::records::ao::AoRecord;
 
-        // RULE(2, WRITE) — only applies when record_asl ≤ 2.
-        // RULE(0, READ) — always applies.
-        let acf = parse_acf(
-            r#"
-ASG(DEFAULT) {
-    RULE(0, READ)
-    RULE(2, WRITE)
-}
-"#,
-        )
-        .unwrap();
-
+        let acf = parse_acf("ASG(DEFAULT) { RULE(1, READ) RULE(0, WRITE) }").unwrap();
         let db = Arc::new(PvDatabase::new());
-        // High-ASL record: should be locked out of WRITE because
-        // record_asl(3) > rule.level(2). Pre-fix the call site
-        // always passed 0 and the rule was always applicable.
-        db.add_record("AI:LOCKED", Box::new(AiRecord::new(0.0)))
+        db.add_record("T:AO", Box::new(AoRecord::new(0.0)))
             .await
             .unwrap();
-        // ASL is a u8; the parser clamps to 0/1 via put_common_field,
-        // but the underlying field accepts any u8 — set it directly
-        // for the test to exercise the gate above C's 0/1 range.
-        db.get_record("AI:LOCKED").unwrap().write().common.asl = 3;
-
-        db.add_record("AI:OPEN", Box::new(AiRecord::new(0.0)))
-            .await
-            .unwrap();
-        // OPEN keeps the default ASL=0; the WRITE rule applies.
-
         db.acf().store(Some(Arc::new(acf)));
         let source = PvDatabaseSource::new(db.clone());
+        let put = |name: &'static str| {
+            source.put_value_ctx(name, pv_double(77.0), make_ctx("h", "anyone", "anonymous"))
+        };
 
-        // Locked: WRITE rule skipped (record_asl 3 > rule.level 2),
-        // so only READ applies — PUT must be denied.
-        assert!(
-            source
-                .put_value_ctx(
-                    "AI:LOCKED",
-                    pv_double(1.0),
-                    make_ctx("h", "anyone", "anonymous")
-                )
-                .await
-                .is_err(),
-            "ASL=3 record must NOT match RULE(2, WRITE)",
-        );
-
-        // Open: WRITE rule applies (record_asl 0 ≤ rule.level 2),
-        // so PUT succeeds.
-        source
-            .put_value_ctx(
-                "AI:OPEN",
-                pv_double(2.0),
-                make_ctx("h", "anyone", "anonymous"),
-            )
-            .await
-            .expect("ASL=0 record must match RULE(2, WRITE)");
+        for name in ["T:AO", "T:AO.VAL"] {
+            put(name).await.expect(name);
+        }
+        for name in ["T:AO.HOPR", "T:AO.PHAS"] {
+            put(name).await.expect_err(name);
+        }
+        assert_eq!(db.get_pv("T:AO").unwrap(), EpicsValue::Double(77.0));
+        assert_eq!(db.get_pv("T:AO.HOPR").unwrap(), EpicsValue::Double(0.0));
+        assert_eq!(db.get_pv("T:AO.PHAS").unwrap(), EpicsValue::Short(0));
     }
 
     /// An external PVA PUT on a record-backed channel owes C `dbPutField`,
@@ -7089,11 +7186,9 @@ record(mbbi, "FL:MB") { field(ZRST, "zero") field(ONST, "one") field(VAL, "1") }
     // the seed ordering, the empty-mask filter, and Empty-vs-Disconnected
     // on the non-blocking path (the whole reason the adapters exist).
 
-    /// The `PvSubscription` bridge sent the connect-time snapshot before
-    /// entering its loop. The adapter must hand the same value out first —
-    /// and, unlike the task, without the consumer awaiting anything: this
-    /// is the property that lets an RTEMS operation thread drain a monitor
-    /// without a reactor.
+    /// The adapter hands its seed out first, without the consumer awaiting
+    /// anything: this is the property that lets an RTEMS operation thread
+    /// drain a monitor without a reactor.
     #[epics_macros_rs::epics_test]
     async fn the_upstream_seed_is_the_first_item_and_needs_no_await() {
         use tokio::sync::mpsc::error::TryRecvError;
@@ -7102,12 +7197,15 @@ record(mbbi, "FL:MB") { field(ZRST, "zero") field(ONST, "one") field(VAL, "1") }
         db.add_pv("SEED:MON", EpicsValue::Double(7.0))
             .await
             .unwrap();
-        let src = PvDatabaseSource::new(db.clone());
-
-        let mut rx = src
-            .subscribe_ctx("SEED:MON", make_ctx("127.0.0.1", "anon", "ca"))
+        let pv = db.find_pv("SEED:MON").expect("the PV");
+        let sub = epics_base_rs::server::pv::PvSubscription::subscribe(pv.clone())
             .await
             .expect("subscribe to simple PV");
+        let seed = snapshot_to_pv_field(&pv.snapshot(), 0);
+        let mut rx = MonitorStream::Upstream(
+            UpstreamMonitor::from_pv(sub, |snap| Some(snapshot_to_pv_field(&snap, 0)))
+                .with_seed(seed),
+        );
 
         let first = rx.try_recv().expect("the seed is available with no await");
         assert_eq!(
@@ -7352,6 +7450,128 @@ ASG(AUDIT) {
             "the written value must reach the log: {:?}",
             got[0].3
         );
+    }
+
+    /// A `ubyte` is `DBR_UCHAR` (`ioc/iocsource.cpp:558`): 200 is 200 in every
+    /// field that holds it, not the -56 its bits are as a `DBR_CHAR`.
+    #[epics_macros_rs::epics_test]
+    async fn a_ubyte_put_keeps_its_unsigned_value() {
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                r#"record(ao, "DOUBLE") {}
+record(longout, "LONG") {}
+record(int64out, "INT64") {}
+record(stringout, "STRING") {}
+record(mbbo, "ENUM") {}
+record(mbboDirect, "BITS") {}
+record(waveform, "WF:CHAR") { field(NELM, "2") field(FTVL, "CHAR") }
+record(waveform, "WF:UCHAR") { field(NELM, "2") field(FTVL, "UCHAR") }
+record(waveform, "WF:LONG") { field(NELM, "2") field(FTVL, "LONG") }
+record(waveform, "WF:DOUBLE") { field(NELM, "2") field(FTVL, "DOUBLE") }"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let source = PvDatabaseSource::new(db.clone());
+
+        let scalar = PvField::Scalar(ScalarValue::UByte(200));
+        let mut index = PvStructure::new("enum_t");
+        index.set("index", scalar.clone());
+        let mut nt_enum = PvStructure::new("epics:nt/NTEnum:1.0");
+        nt_enum.set("value", PvField::Structure(index));
+        let typed = PvField::ScalarArrayTyped(TypedScalarArray::UByte(vec![200, 7].into()));
+        let untyped = PvField::ScalarArray([200, 7].map(ScalarValue::UByte).to_vec());
+
+        for (name, put, want) in [
+            ("DOUBLE", &scalar, EpicsValue::Double(200.0)),
+            ("LONG", &scalar, EpicsValue::Long(200)),
+            ("INT64", &scalar, EpicsValue::Int64(200)),
+            ("STRING", &scalar, EpicsValue::String("200".into())),
+            ("LONG.TPRO", &scalar, EpicsValue::UChar(200)),
+            ("LONG.PROC", &scalar, EpicsValue::UChar(200)),
+            ("LONG.DISP", &scalar, EpicsValue::UChar(200)),
+            ("BITS", &scalar, EpicsValue::Long(200)),
+            ("BITS.B7", &scalar, EpicsValue::UChar(1)),
+            (
+                "ENUM",
+                &PvField::Structure(nt_enum),
+                EpicsValue::UShort(200),
+            ),
+            (
+                "WF:CHAR",
+                &typed,
+                EpicsValue::CharArray(vec![200, 7].into()),
+            ),
+            (
+                "WF:UCHAR",
+                &typed,
+                EpicsValue::UCharArray(vec![200, 7].into()),
+            ),
+            (
+                "WF:LONG",
+                &typed,
+                EpicsValue::LongArray(vec![200, 7].into()),
+            ),
+            (
+                "WF:DOUBLE",
+                &typed,
+                EpicsValue::DoubleArray(vec![200.0, 7.0].into()),
+            ),
+            (
+                "WF:DOUBLE",
+                &untyped,
+                EpicsValue::DoubleArray(vec![200.0, 7.0].into()),
+            ),
+        ] {
+            source
+                .put_value_ctx(name, put.clone(), make_ctx("h", "anyone", "anonymous"))
+                .await
+                .expect(name);
+            assert_eq!(db.get_pv(name).unwrap(), want, "{name}");
+        }
+    }
+
+    /// The put log names the value the client sent to a `DBF_UCHAR` field.
+    #[epics_macros_rs::epics_test]
+    async fn a_ubyte_put_is_logged_unsigned() {
+        use epics_base_rs::server::access_security::{TrapWriteOp, register_trap_write_listener};
+        use std::sync::Mutex;
+
+        let acf =
+            parse_acf("ASG(AUDIT) {\n RULE(1, READ)\n RULE(1, WRITE, TRAPWRITE)\n}\n").unwrap();
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                r#"record(waveform, "UB:T") { field(NELM, "2") field(FTVL, "UCHAR") field(ASG, "AUDIT") }"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.acf().store(Some(Arc::new(acf)));
+        let source = PvDatabaseSource::new(db);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let _handle = register_trap_write_listener(Arc::new(move |msg| {
+            if msg.op == TrapWriteOp::BeforeWrite && msg.pv_name.starts_with(b"UB:T") {
+                sink.lock().unwrap().push(msg.value_str.to_string());
+            }
+        }));
+        for (name, put) in [
+            ("UB:T.TPRO", PvField::Scalar(ScalarValue::UByte(200))),
+            (
+                "UB:T",
+                PvField::ScalarArrayTyped(TypedScalarArray::UByte(vec![200, 7].into())),
+            ),
+        ] {
+            source
+                .put_value_ctx(name, put, make_ctx("lab-pc1", "op", "ca"))
+                .await
+                .expect(name);
+        }
+        assert_eq!(*seen.lock().unwrap(), ["200", "[200, 7]"]);
     }
 
     /// pvxs's `SecurityLogger` logs `dbChannelFinalFieldType`
@@ -7749,27 +7969,26 @@ ASG(PLAIN) {
         assert!(has_processed(&db, "MB"));
     }
 
-    /// pvxs's `putArray` drops a null array before any `dbPut`
-    /// (`iocsource.cpp:542-543`) and `doPostProcessing` still runs, so a put
-    /// marking nothing leaves a waveform's elements and processes it.
-    #[epics_macros_rs::epics_test]
-    async fn unmarked_array_put_writes_nothing_and_processes() {
+    /// A put on the waveform `WF` that marks nothing, `ctx` carrying its
+    /// options.
+    async fn unmarked_waveform_put(
+        ftvl: &str,
+        held: EpicsValue,
+        ctx: ChannelContext,
+    ) -> Arc<PvDatabase> {
         let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
             .db_string(
-                r#"record(waveform, "WF") { field(FTVL, "DOUBLE") field(NELM, "4") }"#,
+                &format!(r#"record(waveform, "WF") {{ field(FTVL, "{ftvl}") field(NELM, "4") }}"#),
                 &std::collections::HashMap::new(),
             )
             .unwrap()
             .build()
             .await
             .unwrap();
-        db.put_pv("WF", EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0].into()))
-            .await
-            .unwrap();
+        db.put_pv("WF", held).await.unwrap();
         let source = PvDatabaseSource::new(db.clone());
         let desc = Arc::new(source.get_introspection(b"WF").await.expect("desc"));
         let delta = crate::pvdata::encode::default_value_for(&desc);
-        let ctx = make_ctx("lab-pc1", "op", "ca");
         let checked = source
             .access()
             .check(
@@ -7784,9 +8003,71 @@ ASG(PLAIN) {
             .put_delta_checked(checked, desc, crate::proto::BitSet::new(), &delta, ctx)
             .await
             .expect("PUT must succeed");
-        let val = db.get_record("WF").unwrap().read().resolve_field("VAL");
-        assert_eq!(val.map(|v| v.count()), Some(3), "elements untouched");
-        assert!(has_processed(&db, "WF"));
+        db
+    }
+
+    fn three_strings() -> EpicsValue {
+        EpicsValue::StringArray(["a", "b", "c"].map(Into::into).to_vec().into())
+    }
+
+    /// pvxs's `putArray` drops a null array before any `dbPut`
+    /// (`iocsource.cpp:542-543`) and `doPostProcessing` still runs, so a put
+    /// marking nothing leaves a waveform's elements and processes it.
+    #[epics_macros_rs::epics_test]
+    async fn unmarked_array_put_writes_nothing_and_processes() {
+        let doubles = EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0].into());
+        for (ftvl, held) in [("DOUBLE", doubles), ("STRING", three_strings())] {
+            let db =
+                unmarked_waveform_put(ftvl, held.clone(), make_ctx("lab-pc1", "op", "ca")).await;
+            let val = db.get_record("WF").unwrap().read().resolve_field("VAL");
+            assert_eq!(val, Some(held), "{ftvl} elements untouched");
+            assert!(has_processed(&db, "WF"), "{ftvl}");
+        }
+    }
+
+    /// `process=false` takes back the wait `block` asked for, so an unmarked
+    /// array is written no more than without either option.
+    #[epics_macros_rs::epics_test]
+    async fn unmarked_array_put_with_process_false_keeps_the_elements() {
+        for block in [false, true] {
+            let ctx = ctx_with_options(&[
+                ("block", PvField::Scalar(ScalarValue::Boolean(block))),
+                ("process", PvField::Scalar(ScalarValue::Boolean(false))),
+            ]);
+            let db = unmarked_waveform_put("STRING", three_strings(), ctx).await;
+            let val = db.get_record("WF").unwrap().read().resolve_field("VAL");
+            assert_eq!(val, Some(three_strings()), "block={block}");
+            assert!(!has_processed(&db, "WF"), "block={block}");
+        }
+    }
+
+    /// An untyped array converts as the typed one the wire decodes to, for
+    /// every element type.
+    #[test]
+    fn an_untyped_array_converts_as_its_typed_form() {
+        let arrays = [
+            TypedScalarArray::Boolean(vec![true, false].into()),
+            TypedScalarArray::Byte(vec![-1i8, 2].into()),
+            TypedScalarArray::UByte(vec![1u8, 255].into()),
+            TypedScalarArray::Short(vec![-1i16, 2].into()),
+            TypedScalarArray::UShort(vec![1u16, 2].into()),
+            TypedScalarArray::Int(vec![-1i32, 2].into()),
+            TypedScalarArray::UInt(vec![1u32, u32::MAX].into()),
+            TypedScalarArray::Long(vec![-1i64, 2].into()),
+            TypedScalarArray::ULong(vec![1u64, u64::MAX].into()),
+            TypedScalarArray::Float(vec![1.5f32, 2.0].into()),
+            TypedScalarArray::Double(vec![1.5f64, 2.0].into()),
+            TypedScalarArray::String(["a", "b"].map(Into::into).to_vec().into()),
+        ];
+        for typed in arrays {
+            let untyped = PvField::ScalarArray(typed.to_scalar_values());
+            let element = typed.scalar_type();
+            assert_eq!(
+                pv_field_to_epics(&untyped),
+                pv_field_to_epics(&PvField::ScalarArrayTyped(typed)),
+                "{element:?}"
+            );
+        }
     }
 
     /// `record[process=false]` — pvxs `setForceProcessingFlag` maps it to
@@ -9515,7 +9796,7 @@ record(ai, "linked") { field(INP, "ai.VAL CP") info(Q:form, "String") }
                 for dollar in ["", "$"] {
                     for chain in chains {
                         let name = format!("{rec}.{field}{dollar}{chain}");
-                        let free = channel_desc(&db, name.as_bytes()).await;
+                        let free = channel_desc(&db, name.as_bytes(), None).await;
                         let held = snapshot_for(&db, name.as_bytes())
                             .await
                             .map(|s| snapshot_to_field_desc(&s));

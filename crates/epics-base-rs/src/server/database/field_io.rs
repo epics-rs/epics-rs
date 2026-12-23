@@ -2626,10 +2626,7 @@ impl PvDatabase {
         // `put_pv_body`'s order: a simple PV of the whole name first.
         let simple = self.simple_pv_bytes(name);
         let put = match (simple, &held.target) {
-            (Some(pv), _) => {
-                pv.set(value);
-                Ok(())
-            }
+            (Some(pv), _) => put_simple_pv(&pv, value),
             (None, Some(target)) => {
                 self.put_resolved_pv_body(&target.name, &target.rec, field, value, &mut chain)
             }
@@ -3223,8 +3220,7 @@ impl PvDatabase {
         // `simple_pvs` field doc in `database/mod.rs`.
         let simple = self.simple_pv_bytes(name);
         if let Some(pv) = simple {
-            pv.set(value);
-            return Ok(());
+            return put_simple_pv(&pv, value);
         }
 
         let (base, field) = super::parse_pv_name(name);
@@ -5134,8 +5130,7 @@ impl PvDatabase {
 
         let simple = self.simple_pv_bytes(name);
         if let Some(pv) = simple {
-            pv.set(value);
-            return Ok(());
+            return put_simple_pv(&pv, value);
         }
 
         // Records — alias-aware (epics-base PR #336).
@@ -5539,6 +5534,12 @@ pub struct RestoreTarget {
     pub addr_type: crate::types::DbfCode,
     /// `dbNameToAddr`'s `field_size`, 0 where the port has no width.
     pub field_size: u16,
+}
+
+/// The simple-PV arm of every `dbPut` analogue here.
+fn put_simple_pv(pv: &crate::server::pv::ProcessVariable, value: EpicsValue) -> CaResult<()> {
+    pv.put(value)
+        .map_err(|_| CaError::TypeMismatch(pv.name.to_string()))
 }
 
 /// Project a decoded `DBR_CTRL_*` / `DBR_GR_*` snapshot's metadata fields
@@ -7049,6 +7050,33 @@ record(ai, "OTHER") {
         drop(gate);
 
         assert_eq!(ids(), before);
+    }
+
+    /// The `dbPut` analogues put a simple PV in the type it has; the driver's
+    /// `put_pv_and_post` is its owner's and sets the type.
+    #[epics_macros_rs::epics_test]
+    async fn a_put_of_a_simple_pv_keeps_its_type() {
+        let db = PvDatabase::new();
+        db.add_pv("P", EpicsValue::Double(0.0)).await.unwrap();
+        let text = |s: &str| EpicsValue::String(s.into());
+        db.put_pv("P", text("1.5")).await.unwrap();
+        assert_eq!(db.get_pv("P").unwrap(), EpicsValue::Double(1.5));
+        db.put_pv_no_process("P", EpicsValue::Long(3))
+            .await
+            .unwrap();
+        assert_eq!(db.get_pv("P").unwrap(), EpicsValue::Double(3.0));
+        for refused in [
+            db.put_pv("P", text("abc")).await,
+            db.put_pv_no_process("P", text("abc")).await,
+        ] {
+            assert!(matches!(
+                refused,
+                Err(crate::error::CaError::TypeMismatch(_))
+            ));
+        }
+        assert_eq!(db.get_pv("P").unwrap(), EpicsValue::Double(3.0));
+        db.put_pv_and_post("P", text("abc")).await.unwrap();
+        assert_eq!(db.get_pv("P").unwrap(), text("abc"));
     }
 
     /// The `dbPutField` routes accept link fields, but their DISP, request

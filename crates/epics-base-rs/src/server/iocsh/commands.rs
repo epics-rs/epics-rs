@@ -10340,6 +10340,41 @@ record(lso, "SOD") { field(SIZV, "128") }
         );
     }
 
+    /// `astac` takes a channel name (`dbNameToAddr`, `asDbLib.c:249`) and
+    /// checks it at that field's own level (`:262`).
+    #[test]
+    fn astac_reports_the_access_of_the_field_it_is_given() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (db, ctx) = make_ctx();
+        ctx.block_on(db.add_record("AC:ai", Box::new(AiRecord::new(1.0))))
+            .unwrap();
+        db.acf().store(Some(std::sync::Arc::new(
+            crate::server::access_security::parse_acf(
+                "ASG(DEFAULT) { RULE(1, READ) RULE(0, WRITE) }",
+            )
+            .unwrap(),
+        )));
+        for (name, want) in [
+            ("AC:ai", "ASL=0 u@h: ReadWrite"),
+            ("AC:ai.VAL", "ASL=0 u@h: ReadWrite"),
+            ("AC:ai.HOPR", "ASL=1 u@h: Read"),
+            ("AC:ai.DESC$", "ASL=1 u@h: Read"),
+            ("AC:ai.RTYP", "ASL=1 u@h: Read"),
+        ] {
+            assert_eq!(
+                run_cmd(&ctx, "astac", &[name, "u", "h"]),
+                format!("{name} ASG(DEFAULT) {want}\n")
+            );
+        }
+
+        let capture = crate::runtime::log::ErrlogCapture::start();
+        assert_eq!(run_cmd(&ctx, "astac", &["AC:ai.NOFLD", "u", "h"]), "");
+        let logged = capture.finish().concat();
+        assert!(logged.contains("Field Not Found filename=\""), "{logged:?}");
+    }
+
     /// C `dbl` (`dbTest.c:164-180`, registered with TWO args at
     /// `dbIocRegister.c:198`): `*` and `""` are the all-types sentinel,
     /// the field list is SPACE separated and printed inline by

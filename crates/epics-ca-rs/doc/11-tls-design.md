@@ -64,8 +64,12 @@ EPICS_CAS_TLS_CLIENT_CA_FILE=/etc/epics/clients.pem  # optional → mTLS
 softioc-rs --pv MOTOR:X:VAL:double:0.0
 ```
 
-Both `CERT_FILE` and `KEY_FILE` must be set (or both unset). Setting
-only one is a startup error. Adding `CLIENT_CA_FILE` enables mTLS:
+Set all of the files the server needs or none of them. A certificate
+without a key, a client CA without both, and a file that cannot be read
+or holds no certificate are startup errors: `CaServerBuilder::build()`
+fails, and no plaintext server starts. The blocking server of an
+`exec_backend` build has no TLS, so it refuses to start when any of the
+files is set. Adding `CLIENT_CA_FILE` enables mTLS:
 the server requires every client to present a certificate signed by
 that CA bundle, and the cert's identity (SAN dNSName / SAN URI / CN
 / SHA-256 fingerprint, in that order) becomes the ACF hostname.
@@ -115,7 +119,8 @@ caget-rs MOTOR:X:VAL
 ```
 
 `CaClient::new()` reads these automatically. `CaClient::new_with_config(...)`
-takes precedence (the explicit code path).
+takes precedence (the explicit code path). `client_from_env()` refuses a
+client certificate or key without `EPICS_CA_TLS_ROOTS_FILE`.
 
 ### Client: programmatic API
 
@@ -278,8 +283,9 @@ pub enum TlsConfig {
 }
 ```
 
-Server-side state: `CaServer` gains an `Option<Arc<ServerConfig>>`
-field set by `with_tls(...)`. Client-side: `CaClient::new_with_config`
+Server-side state: `CaServerBuilder::build()` resolves `with_tls(...)` or
+else the environment into the `Arc<ServerConfig>` every accept reads, with
+the files it came from; `reload_tls()` reads those files again. Client-side: `CaClient::new_with_config`
 takes a `CaClientConfig { tls: Option<TlsConfig>, ... }`.
 
 ### Stream type

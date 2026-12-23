@@ -170,6 +170,7 @@ mod the_ca_server_start_prints_rsrvs_bind_lines;
 mod the_ca_servers_set_tcp_nodelay_on_the_accepted_socket;
 mod tls_end_to_end;
 mod tls_helpers;
+mod tls_server_setup;
 mod tpro_names_the_ca_client;
 mod wire_golden;
 mod wire_golden_ext;

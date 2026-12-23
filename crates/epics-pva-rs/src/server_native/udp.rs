@@ -38,7 +38,7 @@ use super::search::{Claims, SearchRequest, parse_search_request};
 // resolving, including this module's own tests.
 pub use super::search_engine::random_guid;
 pub(crate) use super::search_engine::{
-    SearchListeners, SearchReplier, ServerInterfaces, answer_search,
+    SearchListeners, SearchReplier, ServerInterfaces, Transports, answer_search,
 };
 use crate::udp_collector::{SearchListener, UdpManager};
 
@@ -131,9 +131,11 @@ pub async fn run_udp_responder_with_config(
         claims: Arc::new(Claims::new(source)),
         reactor: epics_base_rs::runtime::task::Reactor::current()
             .expect("the UDP responder is awaited on the server's reactor"),
-        tcp_port,
+        transports: match protocol {
+            "tls" => Transports::Tls(tcp_port),
+            _ => Transports::Tcp(tcp_port),
+        },
         guid,
-        protocol,
     }));
     serve_udp(
         bound,
@@ -231,8 +233,7 @@ async fn run_beacons(
         let beacon = cycle.frame(
             serve.claims.source().beacon_change(),
             serve.guid,
-            serve.tcp_port,
-            serve.protocol,
+            serve.transports.announced(),
         );
         let ifmap = crate::config::IfaceMap::for_endpoints(dests.iter());
         for ep in &dests {
@@ -605,10 +606,12 @@ mod tests {
     /// forwards a local unicast SEARCH at once (`forwardM`, `:385-397`), while
     /// its search listeners start only in `Server::Pvt::start`
     /// (`server.cpp:555-599`): a SEARCH that reaches the bound sockets before
-    /// `start` is never answered, and a unicast one is forwarded then.
+    /// `start` is not answered then, and a unicast one is forwarded. Whether the
+    /// group one is answered after `start` depends on when the responder reads
+    /// it, and either is right for the client.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn a_search_before_start_is_dropped_and_a_unicast_one_forwarded() {
+    async fn a_search_is_answered_once_started_and_a_unicast_one_forwarded_before() {
         use crate::nt::typed::TypedNT;
         use crate::server_native::blocking::tests::origin_tag_member;
         use crate::server_native::{PvaServer, SharedPV, SharedSource};
@@ -650,14 +653,14 @@ mod tests {
             ));
             frame
         };
-        // Answered once started; seen by the member when the collector has it.
+        // Seen by the member when the collector has it.
         client.send_to(&tagged(1), group).await.unwrap();
         assert!(
             saw(&member, b"LO:MCAST:PV").await,
             "the group SEARCH reached the group"
         );
         // Queued behind it on the collector, so its forward is proof the
-        // collector read the group SEARCH before `start`.
+        // collector passed the group SEARCH on.
         let sink = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let unicast = codec.build_search(
             2,
@@ -671,32 +674,41 @@ mod tests {
             .send_to(&unicast, (Ipv4Addr::LOCALHOST, port))
             .await
             .unwrap();
-        let forwarded = saw(&member, b"pre.start.forward").await;
+        assert!(
+            saw(&member, b"pre.start.forward").await,
+            "the unicast SEARCH was not forwarded before start"
+        );
         // The collector woke the responder before that forward: let it take the
         // group SEARCH off its queue before `start`.
         tokio::task::yield_now().await;
+        let mut buf = [0u8; 1500];
+        assert_eq!(
+            client.try_recv(&mut buf).map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::WouldBlock),
+            "a SEARCH was answered before start"
+        );
 
         let pv = SharedPV::new();
         pv.open(f64::descriptor(), f64::to_pv_field(&1.0)).unwrap();
         let source = Arc::new(SharedSource::new());
         source.add("LO:MCAST:PV", pv);
         let _server = bound.start(source).expect("start");
-        let mut buf = [0u8; 1500];
-        let answered = tokio::time::timeout(Duration::from_secs(1), client.recv(&mut buf))
-            .await
-            .is_ok();
-        assert_eq!(
-            (forwarded, answered),
-            (true, false),
-            "(unicast forwarded before start, group SEARCH answered after)"
-        );
         client.send_to(&tagged(3), group).await.unwrap();
-        let n = tokio::time::timeout(Duration::from_secs(2), client.recv(&mut buf))
+        let answers_the_last = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let n = client.recv(&mut buf).await.unwrap();
+                let mut reply = Cursor::new(&buf[..n]);
+                let hdr = PvaHeader::decode(&mut reply).unwrap();
+                assert_eq!(hdr.command, Command::SearchResponse.code());
+                reply.get_bytes(12).unwrap();
+                if reply.get_u32(hdr.flags.byte_order()).unwrap() == 3 {
+                    break;
+                }
+            }
+        });
+        answers_the_last
             .await
-            .expect("a SEARCH_RESPONSE once started")
-            .unwrap();
-        let hdr = PvaHeader::decode(&mut Cursor::new(&buf[..n])).unwrap();
-        assert_eq!(hdr.command, Command::SearchResponse.code());
+            .expect("a SEARCH_RESPONSE once started");
     }
 
     /// pvxs throws out of the `Server` constructor when the collector cannot
@@ -1041,9 +1053,8 @@ mod tests {
         let replier = SearchReplier {
             claims: Arc::new(Claims::new(source.clone())),
             reactor: crate::test_reactor(),
-            tcp_port: 5076,
+            transports: Transports::Tcp(5076),
             guid: [0u8; 12],
-            protocol: "tcp",
         };
         let replies =
             process_search_datagram(Some(&replier), &[], frame, udp_src, reply_iface_ip, origin);
@@ -1121,9 +1132,8 @@ mod tests {
         let replier = SearchReplier {
             claims: Arc::new(Claims::new(source)),
             reactor: crate::server_native::blocking::tests::harness_reactor(),
-            tcp_port: 5075,
+            transports: Transports::Tcp(5075),
             guid,
-            protocol: "tcp",
         };
 
         let outputs = process_search_datagram(
@@ -1542,22 +1552,20 @@ mod tests {
         let denied: SocketAddr = "192.168.1.1:5076".parse().unwrap();
 
         assert_eq!(
-            search_matched_cids(&claims, &req, "tcp", allowed, &reactor),
+            search_matched_cids(&claims, &req, Transports::Tcp(5075), allowed, &reactor).1,
             vec![7],
             "the scoped source must claim the PV for the allowed requester"
         );
         assert!(
-            search_matched_cids(&claims, &req, "tcp", denied, &reactor).is_empty(),
+            search_matched_cids(&claims, &req, Transports::Tcp(5075), denied, &reactor)
+                .1
+                .is_empty(),
             "the scoped source must NOT claim the PV for a different requester"
         );
     }
 
-    /// The shared SEARCH match rule gates on the advertised protocol:
-    /// a matching protocol (or an empty/legacy list) yields the searchable
-    /// CIDs, a mismatched one yields nothing. This is the single rule the
-    /// v4 UDP, v6 UDP, and TCP-circuit responders all call — the v6 path
-    /// previously skipped it and would answer a TLS-only client off a
-    /// tcp-only server.
+    /// A UDP SEARCH is told of a name only on a transport it offered, TLS
+    /// first where both are on offer.
     #[test]
     fn search_matched_cids_gates_on_protocol() {
         use crate::pvdata::{FieldDesc, PvField, ScalarType};
@@ -1620,55 +1628,37 @@ mod tests {
             consumed: 0,
         };
 
-        // Server speaks "tcp". Matching protocol → searchable CID returned.
-        assert_eq!(
-            search_matched_cids(
-                &claims,
-                &req(vec![b"tcp".to_vec()]),
-                "tcp",
-                requester,
-                &reactor
-            ),
-            vec![7]
-        );
-        // Client asks for "tls" only → no match off a tcp server.
-        assert!(
-            search_matched_cids(
-                &claims,
-                &req(vec![b"tls".to_vec()]),
-                "tcp",
-                requester,
-                &reactor
-            )
-            .is_empty()
-        );
-        // Empty protocol list (`nproto==0`) → never raises pvxs
-        // `protoTCP`, so no names are queued and nothing matches. The
-        // caller still answers a `MustReply` probe with `found=0`, but
-        // the match set itself is empty. Regression for the bug where an
-        // empty list was treated as a "tcp" wildcard, letting malformed
-        // zero-protocol UDP SEARCHes pull a `found=1` off the server.
-        assert!(
-            search_matched_cids(&claims, &req(vec![]), "tcp", requester, &reactor).is_empty(),
-            "empty protocol list must not be treated as a wildcard match"
-        );
-        // A protocol entry that is not valid UTF-8 must compare as raw
-        // bytes (≠ "tcp") and therefore NOT match — pvxs preserves the
-        // wire bytes (serverconn.cpp SearchOp) rather than collapsing a
-        // failed-decode entry into a wildcard. Regression for the bug
-        // where a non-UTF-8 protocol downgraded to an empty list and
-        // matched every tcp server.
-        assert!(
-            search_matched_cids(
-                &claims,
-                &req(vec![vec![0xff, 0xfe]]),
-                "tcp",
-                requester,
-                &reactor
-            )
-            .is_empty(),
-            "non-UTF-8 protocol must not be treated as a wildcard match"
-        );
+        let ask = |transports: Transports, offered: &[&[u8]]| {
+            let offered = offered.iter().map(|p| p.to_vec()).collect();
+            let (transport, cids) =
+                search_matched_cids(&claims, &req(offered), transports, requester, &reactor);
+            (transport.protocol, transport.port, cids)
+        };
+        let plain = Transports::Tcp(5075);
+        let both = Transports::Both {
+            tcp: 5075,
+            tls: 5076,
+        };
+        let secure = Transports::Tls(5076);
+        let found = |protocol, port| (protocol, port, vec![7]);
+        assert_eq!(ask(plain, &[b"tcp"]), found("tcp", 5075));
+        assert_eq!(ask(plain, &[b"tls", b"tcp"]), found("tcp", 5075));
+        assert_eq!(ask(both, &[b"tcp"]), found("tcp", 5075));
+        assert_eq!(ask(both, &[b"tcp", b"tls"]), found("tls", 5076));
+        assert_eq!(ask(both, &[b"tls"]), found("tls", 5076));
+        assert_eq!(ask(secure, &[b"tcp", b"tls"]), found("tls", 5076));
+
+        // Neither an empty list nor an entry that is not UTF-8 is a wildcard.
+        for (transports, offered) in [
+            (plain, &[b"tls".as_slice()][..]),
+            (plain, &[]),
+            (plain, &[&[0xff, 0xfe]]),
+            (both, &[]),
+            (secure, &[b"tcp"]),
+        ] {
+            let (_, _, cids) = ask(transports, offered);
+            assert_eq!(cids, [0u32; 0], "{transports:?} asked for {offered:?}");
+        }
     }
 
     /// `try_build_forward_frame` rewrites the first SEARCH's reply

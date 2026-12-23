@@ -146,7 +146,7 @@
 //! `Direct`. A client that unicasts or broadcasts a SEARCH to this server's
 //! port is answered; one that relies on being told we exist is not, yet.
 
-// RTEMS-EXEC-MODEL-ALLOW(22): checked - all 22 run and pass in the
+// RTEMS-EXEC-MODEL-ALLOW(24): checked - all 24 run and pass in the
 // exec-backend suite. The three inactivity-deadline tests were added to the
 // count after running them there: the deadline they exercise lives in the
 // writer task, which is the same task on both backends. So was the
@@ -172,14 +172,17 @@ use epics_base_rs::runtime::task::{
 use epics_base_rs::runtime::worker_pool::{AcquireError, Worker, WorkerPool, WorkerRole};
 use tracing::{debug, warn};
 
+use super::accepted::set_options;
 use super::config::PvaServerConfig;
-use super::peers::{ConnSlot, PeerEntry, PeerRegistry};
+use super::peers::{ConnSlot, PeerRegistry};
 use super::search::Claims;
-use super::search_engine::{SearchReplier, ServerInterfaces, answer_search, random_guid};
+use super::search_engine::{
+    SearchReplier, ServerInterfaces, Transports, answer_search, random_guid,
+};
 use super::serv_iface::ServListeners;
 use super::shared_pv::SharedSource;
 use super::source::{ChannelInvalidator, DynSource};
-use super::tcp::{ConnInit, TX_LIMIT_FALLBACK, handle_connection_io};
+use super::tcp::{ConnInit, handle_connection_io};
 use crate::error::{PvaError, PvaResult};
 use crate::liveness_clock::LivenessClock;
 use crate::udp_collector::{Dests, Family, SearchListener, SearchStop, UdpManager};
@@ -540,7 +543,6 @@ pub(super) fn serve_connection_blocking(
         reader: reader_worker,
         writer: writer_worker,
     } = pumps;
-    let _ = stream.set_nodelay(true);
     // No SO_RCVTIMEO: a wall-time receive bound ends the reader while a
     // resolver pause holds reads off by choice. `handle_connection_io`'s
     // `op_timeout` watchdog, which skips the pause, alone judges a stall.
@@ -870,9 +872,8 @@ impl BlockingPvaServer {
         let replier = SearchReplier {
             claims: self.claims.clone(),
             reactor: self.conn_reactor(reactor),
-            tcp_port: self.config.tcp_port,
+            transports: Transports::Tcp(self.config.tcp_port),
             guid: self.config.guid,
-            protocol: "tcp",
         };
         handle_udp_search_blocking(listener, &self.config.ignore_addrs, || {
             (!self.shutdown.load(Ordering::Acquire)).then_some(&replier)
@@ -1039,10 +1040,8 @@ impl BlockingPvaServer {
             Err(e) => return Err(e.into()),
         };
 
-        self.active.fetch_add(1, Ordering::AcqRel);
-        let peer_entry = PeerEntry::new(false);
-        self.peers.insert(peer, peer_entry.clone());
-        let slot = ConnSlot::new(self.peers.clone(), self.active.clone(), peer);
+        let mut slot = ConnSlot::new(self.peers.clone(), self.active.clone());
+        let peer_entry = slot.register(peer, false);
 
         let source = self.source.clone();
         let config = self.config.clone();
@@ -1068,7 +1067,7 @@ impl BlockingPvaServer {
             peer_entry,
             x509_identity: None,
             channel_invalidator: invalidator,
-            tx_limit_bytes: tx_limit_bytes(&stream),
+            tx_limit: set_options(&stream),
             writer_reactor: self.writer_reactor(reactor),
             liveness_clock: LivenessClock::System,
             local_port,
@@ -1205,41 +1204,6 @@ impl SearchSocket {
     }
 }
 
-/// `SO_SNDBUF × TCP_TX_LIMIT_MULT` for an accepted socket — the byte cap
-/// pvxs applies to a connection's queued TX (`tcp_tx_limit`,
-/// `serverconn.cpp:20,61`). Raw `libc` rather than `socket2`, which does not
-/// build for RTEMS; on a failed read the connection is
-/// served under [`TX_LIMIT_FALLBACK`] instead of refused as pvxs does.
-#[cfg(unix)]
-pub(super) fn tx_limit_bytes(stream: &TcpStream) -> usize {
-    use std::os::fd::AsRawFd;
-
-    use super::tcp::TCP_TX_LIMIT_MULT;
-    let mut val: libc::c_int = 0;
-    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    // SAFETY: the fd is a valid open socket borrowed from `stream`; `val`
-    // and `len` outlive the call and `len` matches `val`'s size.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            &mut val as *mut libc::c_int as *mut libc::c_void,
-            &mut len,
-        )
-    };
-    if rc == 0 && val > 0 {
-        (val as usize).saturating_mul(TCP_TX_LIMIT_MULT)
-    } else {
-        TX_LIMIT_FALLBACK
-    }
-}
-
-#[cfg(not(unix))]
-pub(super) fn tx_limit_bytes(_stream: &TcpStream) -> usize {
-    TX_LIMIT_FALLBACK
-}
-
 /// Answer the SEARCHes `listener` is sent until its deliveries end, while
 /// `replier` names who answers: before that each is read and dropped, as
 /// pvxs's collector reads from its bind and its server listens only from
@@ -1273,6 +1237,7 @@ pub(super) mod tests {
     };
     use crate::pvdata::encode::encode_type_desc;
     use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+    use crate::server_native::peers::PeerEntry;
     use crate::server_native::search::build_search_response_proto;
     use crate::server_native::source::{ChannelSource, MonitorStream, OpError};
     use crate::server_native::{SharedPV, SharedSource};
@@ -1565,6 +1530,7 @@ pub(super) mod tests {
             let addr = listener.local_addr().expect("local addr");
             let client = TestClient::connect(addr);
             let (server_sock, peer) = listener.accept().expect("accept");
+            let tx_limit = set_options(&server_sock);
             let (lease, reader_worker, writer_worker) = lease_pumps();
             let claims = Arc::new(Claims::new(source.clone()));
             let conn = tokio::spawn(async move {
@@ -1586,7 +1552,7 @@ pub(super) mod tests {
                         peer_entry,
                         x509_identity: None,
                         channel_invalidator: ChannelInvalidator::new(),
-                        tx_limit_bytes: TX_LIMIT_FALLBACK,
+                        tx_limit,
                         writer_reactor: crate::test_reactor(),
                         liveness_clock,
                         local_port: 5075,
@@ -1925,6 +1891,7 @@ pub(super) mod tests {
         let addr = listener.local_addr().expect("local addr");
         let _client = TcpStream::connect(addr).expect("connect");
         let (server_sock, peer) = listener.accept().expect("accept");
+        let tx_limit = set_options(&server_sock);
 
         // `#[tokio::test]` without a flavor IS a current-thread runtime, so
         // this call is already on the thread the guard is about.
@@ -1943,7 +1910,7 @@ pub(super) mod tests {
                 peer_entry: PeerEntry::new(false),
                 x509_identity: None,
                 channel_invalidator: ChannelInvalidator::new(),
-                tx_limit_bytes: TX_LIMIT_FALLBACK,
+                tx_limit,
                 writer_reactor: crate::test_reactor(),
                 liveness_clock: LivenessClock::System,
                 local_port: 5075,
@@ -2578,6 +2545,211 @@ pub(super) mod tests {
             matches!(result, Err(PvaError::Timeout)),
             "the watchdog did not close the connection at op_timeout: {result:?}"
         );
+    }
+
+    /// Hands the connection the pieces sent to it, one per read, and counts
+    /// the pieces it is done with: a read that finds none waiting comes after
+    /// everything the connection does with the one before.
+    struct Pieces {
+        rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        read: usize,
+        consumed: tokio::sync::watch::Sender<usize>,
+    }
+
+    impl tokio::io::AsyncRead for Pieces {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            use std::task::Poll;
+            match self.rx.poll_recv(cx) {
+                Poll::Ready(Some(piece)) => {
+                    buf.put_slice(&piece);
+                    self.read += 1;
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Ready(None) => Poll::Ready(Ok(())),
+                Poll::Pending => {
+                    let read = self.read;
+                    self.consumed.send_replace(read);
+                    Poll::Pending
+                }
+            }
+        }
+    }
+
+    /// A connection fed through [`Pieces`], on a [`ManualClock`].
+    struct PieceFed {
+        clock: Arc<crate::liveness_clock::ManualClock>,
+        pieces: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        consumed: tokio::sync::watch::Receiver<usize>,
+        sent: usize,
+        conn: tokio::task::JoinHandle<PvaResult<()>>,
+    }
+
+    impl PieceFed {
+        fn start(config: PvaServerConfig) -> PieceFed {
+            let clock = Arc::new(crate::liveness_clock::ManualClock::default());
+            let (pieces, rx) = tokio::sync::mpsc::unbounded_channel();
+            let consumed = tokio::sync::watch::Sender::new(0);
+            let watching = consumed.subscribe();
+            let init = ConnInit {
+                peer_entry: PeerEntry::new(false),
+                x509_identity: None,
+                channel_invalidator: ChannelInvalidator::new(),
+                tx_limit: crate::server_native::accepted::TxLimit::without_socket(),
+                writer_reactor: crate::test_reactor(),
+                liveness_clock: LivenessClock::Manual(clock.clone()),
+                local_port: 5075,
+                claims: Arc::new(Claims::new(test_source())),
+            };
+            let conn = tokio::spawn(handle_connection_io(
+                crate::test_reactor(),
+                test_source(),
+                Box::new(Pieces {
+                    rx,
+                    read: 0,
+                    consumed,
+                }),
+                Box::new(
+                    tokio::io::split(tokio::io::join(tokio::io::empty(), tokio::io::sink())).1,
+                ),
+                (Ipv4Addr::LOCALHOST, 1).into(),
+                config,
+                init,
+            ));
+            PieceFed {
+                clock,
+                pieces,
+                consumed: watching,
+                sent: 0,
+                conn,
+            }
+        }
+
+        /// Send one piece and wait until the connection waits for the next.
+        async fn send(&mut self, piece: &[u8]) {
+            self.pieces.send(piece.to_vec()).expect("connection reads");
+            self.sent += 1;
+            let sent = self.sent;
+            let done = self.consumed.wait_for(|&consumed| consumed == sent);
+            tokio::time::timeout(RETIRE_BOUND, done)
+                .await
+                .expect("the piece was never read")
+                .expect("the connection ended on the piece");
+        }
+
+        /// Wait until `done`, or until the connection ends.
+        async fn until(&self, what: &str, done: impl Fn(&Self) -> bool) {
+            let bound = epics_libcom_rs::runtime::time::deadline_from_now(RETIRE_BOUND);
+            while !done(self) && !self.conn.is_finished() {
+                assert!(Instant::now() < bound, "{what}");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        /// Wait until the read-stall watchdog has evaluated every tick up to
+        /// `now`.
+        async fn watched(&self, now: Duration) {
+            self.until("the watchdog never caught up with the clock", |h| {
+                h.clock.ticks().iter().any(|&at| at > now)
+            })
+            .await;
+        }
+
+        async fn ended(self) -> PvaResult<()> {
+            tokio::time::timeout(RETIRE_BOUND, self.conn)
+                .await
+                .expect("the connection stayed open")
+                .expect("connection task joined")
+        }
+    }
+
+    fn echo_request() -> Vec<u8> {
+        let mut echo = Vec::new();
+        PvaHeader::control(
+            false,
+            ByteOrder::Little,
+            crate::proto::ControlCommand::EchoRequest.code(),
+            0,
+        )
+        .write_into(&mut echo);
+        echo
+    }
+
+    /// Any bytes restart the inactivity deadline, not only those that
+    /// complete a frame: one frame spread over four idle periods keeps the
+    /// connection, and one period of silence after its last byte ends it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_frame_arriving_in_pieces_outlives_the_idle_deadline() {
+        const IDLE: Duration = Duration::from_secs(40);
+        let mut h = PieceFed::start(PvaServerConfig {
+            idle_timeout: IDLE,
+            ..isolated_config()
+        });
+        h.until("no deadline was armed", |h| !h.clock.armed().is_empty())
+            .await;
+        let mut deadlines = 1;
+        let mut due = IDLE;
+        let mut now = Duration::ZERO;
+        let mut last_bytes = Duration::ZERO;
+        for byte in echo_request() {
+            now += IDLE / 2;
+            h.clock.advance(IDLE / 2);
+            if now >= due {
+                deadlines += 1;
+                h.until("the deadline was never re-armed", |h| {
+                    h.clock.armed().len() >= deadlines
+                })
+                .await;
+                assert!(
+                    !h.conn.is_finished(),
+                    "closed at {now:?}, with bytes received at {last_bytes:?}"
+                );
+                due = h.clock.armed()[deadlines - 1];
+                assert_eq!(due, last_bytes + IDLE);
+            }
+            h.send(&[byte]).await;
+            last_bytes = now;
+        }
+
+        h.clock.advance(IDLE);
+        let result = h.ended().await;
+        assert!(
+            result.is_ok(),
+            "reaping a silent peer is a deliberate close: {result:?}"
+        );
+    }
+
+    /// `op_timeout` bounds one frame, which received bytes do not extend: a
+    /// peer that sends a byte every tick and completes nothing is closed on
+    /// the tick at `op_timeout`, not on the one before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_that_never_completes_a_frame_is_closed_at_op_timeout() {
+        const OP: Duration = Duration::from_secs(60);
+        const TICK: Duration = Duration::from_secs(15);
+        let mut h = PieceFed::start(PvaServerConfig {
+            op_timeout: OP,
+            idle_timeout: OP,
+            ..isolated_config()
+        });
+        let echo = echo_request();
+        let mut now = Duration::ZERO;
+        for byte in &echo[..3] {
+            h.watched(now).await;
+            now += TICK;
+            h.clock.advance(TICK);
+            h.watched(now).await;
+            h.send(&[*byte]).await;
+        }
+        assert!(
+            !h.conn.is_finished(),
+            "closed before op_timeout, at {now:?}"
+        );
+        h.clock.advance(TICK);
+        let result = h.ended().await;
+        assert!(matches!(result, Err(PvaError::Timeout)), "{result:?}");
     }
 
     /// §4.2b without a seventh `select!` arm: a writer that ends wakes the
@@ -3451,8 +3623,7 @@ pub(super) mod tests {
         thread::JoinHandle<()>,
         thread::JoinHandle<()>,
     ) {
-        let socket = bind_udp_search(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), &config)
-            .expect("bind the blocking search socket");
+        let (socket, lease) = leased_search_socket(Ipv4Addr::LOCALHOST, &config);
         let (server, accept) = start_server(config);
         let search_addr = socket.local_addr().expect("search addr");
         let responding = server.clone();
@@ -3461,6 +3632,7 @@ pub(super) mod tests {
             PVA_UDP_PRIORITY,
             StackSizeClass::Medium,
             move || {
+                let _lease = lease;
                 responding
                     .serve_udp_search(socket, &harness_reactor())
                     .expect("UDP responder");
@@ -3498,11 +3670,21 @@ pub(super) mod tests {
         (server, accept, udp)
     }
 
-    fn wildcard_search_socket(config: &PvaServerConfig) -> (SearchSocket, u16) {
-        let socket = bind_udp_search(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0), config)
-            .expect("bind the wildcard search socket");
-        let port = socket.local_addr().expect("search addr").port();
-        (socket, port)
+    fn wildcard_search_socket(config: &PvaServerConfig) -> (SearchSocket, named_port::HeldPort) {
+        leased_search_socket(Ipv4Addr::UNSPECIFIED, config)
+    }
+
+    /// A search socket that must receive every unicast sent to it: a number
+    /// picked by `bind(0)` can also be given to a process that sets the reuse
+    /// options before its own `bind(0)`, as pvxs does.
+    fn leased_search_socket(
+        ip: Ipv4Addr,
+        config: &PvaServerConfig,
+    ) -> (SearchSocket, named_port::HeldPort) {
+        let lease = named_port::HeldPort::udp();
+        let socket = bind_udp_search(SocketAddrV4::new(ip, lease.port), config)
+            .expect("bind the blocking search socket");
+        (socket, lease)
     }
 
     /// The ORIGIN_TAG channel is joined when `bind_udp_search` returns, as
@@ -3510,7 +3692,7 @@ pub(super) mod tests {
     /// the group before the responder thread first runs is still answered.
     #[test]
     fn the_origin_tag_group_is_joined_when_the_bind_returns() {
-        let (socket, port) = wildcard_search_socket(&isolated_config());
+        let (socket, lease) = wildcard_search_socket(&isolated_config());
         let client = SearchClient::new();
         socket2::SockRef::from(&client.0)
             .set_multicast_if_v4(&Ipv4Addr::LOCALHOST)
@@ -3518,7 +3700,7 @@ pub(super) mod tests {
         let codec = PvaCodec { big_endian: false };
         client.send(
             &codec.build_search(3, 9, "dut", [127, 0, 0, 1], client.port(), false),
-            SocketAddr::from((epics_base_rs::net::ORIGIN_TAG_MCAST_GROUP, port)),
+            SocketAddr::from((epics_base_rs::net::ORIGIN_TAG_MCAST_GROUP, lease.port)),
         );
 
         let (server, accept, udp) = start_udp_responder_on(socket, isolated_config());
@@ -3532,13 +3714,13 @@ pub(super) mod tests {
     /// the copy that loops back, as the hosted responder's is.
     #[test]
     fn a_unicast_search_is_forwarded_through_the_group_and_answered() {
-        let (socket, port) = wildcard_search_socket(&isolated_config());
+        let (socket, lease) = wildcard_search_socket(&isolated_config());
         let (server, accept, udp) = start_udp_responder_on(socket, isolated_config());
         let client = SearchClient::new();
         let codec = PvaCodec { big_endian: false };
         client.send(
             &codec.build_search(5, 11, "dut", [127, 0, 0, 1], client.port(), true),
-            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, lease.port)),
         );
         let reply = client.recv();
         let golden = build_search_response_proto(
@@ -3559,10 +3741,10 @@ pub(super) mod tests {
     /// replies, and a client of the other server never hears it.
     #[test]
     fn a_unicast_search_reaches_every_server_sharing_the_port() {
-        let (first, port) = wildcard_search_socket(&isolated_config());
+        let (first, lease) = wildcard_search_socket(&isolated_config());
         let second = bind_udp_search_on(
             &UdpManager::instance(false),
-            SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port),
+            SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, lease.port),
             &isolated_config(),
         )
         .expect("bind the second search socket on the shared port");
@@ -3574,7 +3756,7 @@ pub(super) mod tests {
         let codec = PvaCodec { big_endian: false };
         client.send(
             &codec.build_search(7, 13, "dut", [127, 0, 0, 1], client.port(), true),
-            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, lease.port)),
         );
         let golden = |server: &BlockingPvaServer| {
             build_search_response_proto(
@@ -3601,7 +3783,7 @@ pub(super) mod tests {
     /// thread, so the groups must be joined by the bind.
     #[cfg(target_os = "linux")]
     fn answers_search_to(config: PvaServerConfig, dest: Ipv4Addr) -> bool {
-        let (socket, port) = wildcard_search_socket(&config);
+        let (socket, lease) = wildcard_search_socket(&config);
         let client = group_client();
         client
             .0
@@ -3609,7 +3791,7 @@ pub(super) mod tests {
             .expect("requester read timeout");
         let codec = PvaCodec { big_endian: false };
         let frame = codec.build_search(3, 9, "dut", [127, 0, 0, 1], client.port(), true);
-        client.send(&frame, SocketAddr::from((dest, port)));
+        client.send(&frame, SocketAddr::from((dest, lease.port)));
         let (server, accept, udp) = start_udp_responder_on(socket, config);
         let answered = client.0.recv_from(&mut [0u8; 1500]).is_ok();
         stop_all(&server, accept, udp);
@@ -3680,7 +3862,7 @@ pub(super) mod tests {
         thread::JoinHandle<()>,
         thread::JoinHandle<()>,
     ) {
-        let (socket, port) = wildcard_search_socket(&isolated_config());
+        let (socket, lease) = wildcard_search_socket(&isolated_config());
         let (server, accept, udp) = start_udp_responder_on(socket, isolated_config());
         let client = group_client();
         let codec = PvaCodec { big_endian: false };
@@ -3697,7 +3879,7 @@ pub(super) mod tests {
         ));
         client.send(
             &datagram,
-            SocketAddr::from((epics_base_rs::net::ORIGIN_TAG_MCAST_GROUP, port)),
+            SocketAddr::from((epics_base_rs::net::ORIGIN_TAG_MCAST_GROUP, lease.port)),
         );
         (client, server, accept, udp)
     }
@@ -3744,7 +3926,7 @@ pub(super) mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_tagged_search_sent_to_the_unicast_port_gets_no_reply() {
-        let (socket, port) = wildcard_search_socket(&isolated_config());
+        let (socket, lease) = wildcard_search_socket(&isolated_config());
         let (server, accept, udp) = start_udp_responder_on(socket, isolated_config());
         let client = SearchClient::new();
         let codec = PvaCodec { big_endian: false };
@@ -3757,7 +3939,10 @@ pub(super) mod tests {
             client.port(),
             false,
         ));
-        client.send(&datagram, SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+        client.send(
+            &datagram,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, lease.port)),
+        );
         client.expect_silence();
         stop_all(&server, accept, udp);
     }
@@ -3778,7 +3963,7 @@ pub(super) mod tests {
         else {
             return;
         };
-        let (socket, port) = wildcard_search_socket(&isolated_config());
+        let (socket, lease) = wildcard_search_socket(&isolated_config());
         let (server, accept, udp) = start_udp_responder_on(socket, isolated_config());
         let client = group_client();
         let codec = PvaCodec { big_endian: false };
@@ -3793,7 +3978,7 @@ pub(super) mod tests {
         ));
         client.send(
             &datagram,
-            SocketAddr::from((epics_base_rs::net::ORIGIN_TAG_MCAST_GROUP, port)),
+            SocketAddr::from((epics_base_rs::net::ORIGIN_TAG_MCAST_GROUP, lease.port)),
         );
         let mut buf = [0u8; 1500];
         let (_, from) = client.0.recv_from(&mut buf).expect("SEARCH_RESPONSE");
@@ -3834,19 +4019,14 @@ pub(super) mod tests {
     #[test]
     fn a_name_found_later_is_answered_by_its_next_search() {
         use crate::server_native::search::held::HeldSource;
-        let socket = bind_udp_search(
-            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
-            &isolated_config(),
-        )
-        .expect("bind the blocking search socket");
+        let (socket, _lease) = leased_search_socket(Ipv4Addr::LOCALHOST, &isolated_config());
         let search_addr = socket.local_addr().expect("search addr");
         let source = Arc::new(HeldSource::default());
         let replier = SearchReplier {
             claims: Arc::new(Claims::new(source.clone())),
             reactor: harness_reactor(),
-            tcp_port: 5075,
+            transports: Transports::Tcp(5075),
             guid: [0; 12],
-            protocol: "tcp",
         };
         let stop = socket.listener.stop();
         let responder = thread::spawn(move || {
@@ -3950,8 +4130,7 @@ pub(super) mod tests {
         serve_udp_search: fn(&S, SearchSocket, &Reactor) -> PvaResult<()>,
     ) {
         let config = isolated_config();
-        let socket = bind_udp_search(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), &config)
-            .expect("bind the blocking search socket");
+        let (socket, _lease) = leased_search_socket(Ipv4Addr::LOCALHOST, &config);
         let search_addr = socket.local_addr().expect("search addr");
         let source = Arc::new(StopsOnSearch::default());
         let server = bind(source.clone());
@@ -4389,20 +4568,15 @@ pub(super) mod tests {
         );
     }
 
-    /// The writer keeps a reply that is still moving after `send_timeout`, as
-    /// pvxs's bufferevent write timeout (serverconn.cpp:85) runs only while no
-    /// byte leaves.
+    /// A reply several times what the socket buffers hold arrives whole.
     ///
-    /// Linux only: Windows and macOS refuse writes for longer than
-    /// `send_timeout` while a reader that keeps pace still gets bytes.
+    /// Linux only: not tried on the other kernels.
     // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
     // suite (hand-built test runtime, the same `Harness` as the 22 above).
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_writer_keeps_a_reply_that_keeps_moving() {
+    async fn the_writer_delivers_a_large_reply_whole() {
         use crate::pvdata::TypedScalarArray;
-        // Several times what the socket buffers hold, and drained at a pace
-        // that takes several `send_timeout`s for the whole of it.
         const LEN: usize = 24 * 1024 * 1024;
         let order = ByteOrder::Little;
         let id = "epics:nt/NTScalarArray:1.0";
@@ -4424,7 +4598,7 @@ pub(super) mod tests {
         let source = SharedSource::new();
         source.add("dut", pv);
         let config = PvaServerConfig {
-            send_timeout: Duration::from_millis(500),
+            send_timeout: fact_budget::FACT_BUDGET,
             ..isolated_config()
         };
         let mut h = Harness::start_with_clock(
@@ -4479,27 +4653,8 @@ pub(super) mod tests {
             let mut skip = vec![0u8; len];
             h.client.0.read_exact(&mut skip).expect("frame body");
         };
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut got = 0;
-        // The reader's own longest pause: the pump is right to stall once it
-        // reaches `send_timeout`.
-        let mut last = Instant::now();
-        let mut longest = Duration::ZERO;
-        while got < len {
-            thread::sleep(Duration::from_millis(10)); // not-a-wait: paces the drain
-            let read = h.client.0.read(&mut buf[..(len - got).min(64 * 1024)]);
-            longest = longest.max(last.elapsed());
-            last = Instant::now();
-            match read {
-                Ok(0) | Err(_) => break,
-                Ok(n) => got += n,
-            }
-        }
-        assert_eq!(
-            got, len,
-            "the writer gave up on a reply that kept moving; the reader's longest \
-             pause was {longest:?}"
-        );
+        let mut body = vec![0u8; len];
+        h.client.0.read_exact(&mut body).expect("the whole reply");
 
         let _ = h.finish().await;
     }

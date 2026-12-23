@@ -1,7 +1,8 @@
+use crate::error::{DbResult, DbStatus};
 use crate::types::{DbFieldType, EpicsValue, PvString, WallTime};
 
 /// Alarm status and severity.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AlarmInfo {
     pub status: u16,
     pub severity: u16,
@@ -205,6 +206,25 @@ impl EnumInfo {
             string_form,
         }
     }
+
+    /// `put` with its text naming a state replaced by the state's index, as
+    /// pcas's `getStringAsDouble` (`aitConvert.cc:41`) tries the string table
+    /// before the number.
+    fn index_labels(&self, put: EpicsValue) -> EpicsValue {
+        let index = |text: &PvString| -> PvString {
+            match self.strings.iter().position(|label| label == text) {
+                Some(state) => state.to_string().into(),
+                None => text.clone(),
+            }
+        };
+        match put {
+            EpicsValue::String(text) => EpicsValue::String(index(&text)),
+            EpicsValue::StringArray(texts) => {
+                EpicsValue::StringArray(texts.iter().map(index).collect())
+            }
+            put => put,
+        }
+    }
 }
 
 /// Unified internal state representation for a PV read.
@@ -317,6 +337,29 @@ impl Snapshot {
             class_name: None,
             precision_seeded: false,
         }
+    }
+
+    /// Take `put` as the value, in the type and shape this snapshot has: those
+    /// a client opened the PV with. A scalar takes an array's first element, as
+    /// `dbPut` clamps the request (`dbAccess.c:1365-1366`). `Err`, pcas's
+    /// status, when it has no conversion; the value then stands.
+    pub fn put_value(&mut self, put: EpicsValue) -> DbResult {
+        let no_convert = DbStatus::CAS_NO_CONVERT;
+        let to = self.value.db_field_type();
+        let put = match put.is_array() && !self.value.is_array() {
+            true => put.first_element().ok_or(no_convert)?,
+            false => put,
+        };
+        let put = match &self.enums {
+            Some(states) if to == DbFieldType::Enum => states.index_labels(put),
+            _ => put,
+        };
+        let value = put.get_convert(to).map_err(|_| no_convert)?;
+        self.value = match self.value.is_array() {
+            true => value.one_element_buffer().unwrap_or(value),
+            false => value,
+        };
+        Ok(())
     }
 
     /// Engineering units, or `None` when the record type has no
@@ -629,6 +672,82 @@ mod tests {
         for t in 28..=34 {
             assert_eq!(DbrClass::from_dbr_type(t), Some(DbrClass::Ctrl));
         }
+    }
+
+    fn put(held: EpicsValue, put: EpicsValue) -> Result<EpicsValue, DbStatus> {
+        let mut snap = Snapshot::new(held, 0, 0, std::time::SystemTime::UNIX_EPOCH);
+        snap.put_value(put)?;
+        Ok(snap.value)
+    }
+
+    /// Whatever the put's type and shape, the value keeps its own.
+    #[test]
+    fn a_put_value_keeps_the_held_type_and_shape() {
+        let scalars = [
+            EpicsValue::String("1".into()),
+            EpicsValue::Short(1),
+            EpicsValue::Float(1.0),
+            EpicsValue::Enum(1),
+            EpicsValue::Char(1),
+            EpicsValue::UChar(1),
+            EpicsValue::Long(1),
+            EpicsValue::Double(1.0),
+            EpicsValue::Int64(1),
+            EpicsValue::UInt64(1),
+            EpicsValue::UShort(1),
+            EpicsValue::ULong(1),
+        ];
+        let arrays = scalars.each_ref().map(|v| v.one_element_buffer().unwrap());
+        for (one, many) in scalars.iter().zip(&arrays) {
+            for from in scalars.iter().chain(&arrays) {
+                for held in [one, many] {
+                    let got = put(held.clone(), from.clone()).unwrap();
+                    assert_eq!(
+                        (got.db_field_type(), got.count(), got.is_array()),
+                        (held.db_field_type(), 1, held.is_array()),
+                        "{from:?} to {held:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_put_value_is_converted_clamped_or_refused() {
+        use EpicsValue::{Double, DoubleArray, Long, String, StringArray};
+        let refused = Err(DbStatus::CAS_NO_CONVERT);
+        assert_eq!(put(Double(0.0), String("12.5".into())), Ok(Double(12.5)));
+        assert_eq!(put(Long(0), Double(2.0)), Ok(Long(2)));
+        assert_eq!(put(Double(0.0), String("abc".into())), refused);
+        let texts = |a: &[&str]| StringArray(a.iter().map(|&s| s.into()).collect());
+        assert_eq!(put(DoubleArray(vec![].into()), texts(&["1", "x"])), refused);
+
+        let two = DoubleArray(vec![3.0, 4.0].into());
+        assert_eq!(put(Long(0), two.clone()), Ok(Long(3)));
+        assert_eq!(put(DoubleArray(vec![1.0].into()), two.clone()), Ok(two));
+        let none = DoubleArray(vec![].into());
+        assert_eq!(put(Double(0.0), none.clone()), refused);
+        assert_eq!(
+            put(DoubleArray(vec![1.0].into()), none.clone()),
+            Ok(none),
+            "an empty array clears an array"
+        );
+    }
+
+    /// A state's label is its index before it is a number, and is only a
+    /// number without a state table.
+    #[test]
+    fn a_put_value_reads_an_enum_label() {
+        let mut snap = Snapshot::new(EpicsValue::Enum(0), 0, 0, std::time::SystemTime::UNIX_EPOCH);
+        let refused = Err(DbStatus::CAS_NO_CONVERT);
+        assert_eq!(snap.put_value(EpicsValue::String("On".into())), refused);
+        snap.enums = Some(EnumInfo::new(vec!["1".into(), "0".into(), "On".into()]));
+        for (text, index) in [("On", 2), ("1", 0), ("0", 1), ("2", 2)] {
+            snap.put_value(EpicsValue::String(text.into())).unwrap();
+            assert_eq!(snap.value, EpicsValue::Enum(index), "{text}");
+        }
+        assert_eq!(snap.put_value(EpicsValue::String("Off".into())), refused);
+        assert_eq!(snap.value, EpicsValue::Enum(2));
     }
 
     #[test]

@@ -3128,26 +3128,31 @@ mod tests {
     /// context and not with its operations (`client.cpp:1385-1393`).
     #[epics_macros_rs::epics_test]
     async fn a_closed_client_releases_its_threads_while_a_channel_is_held() {
-        let threads = || {
-            epics_base_rs::runtime::task::thread_report()
-                .into_iter()
-                .filter(|t| matches!(t.name(), "PVAC-cb" | "PVACTASK"))
-                .count()
+        const THREADS: &[&str] = if cfg!(exec_backend) {
+            &["PVAC-cb", "PVACTASK"]
+        } else {
+            &["PVAC-cb"]
         };
+        // A thread is in the report from when it runs, not from its start.
+        async fn until_running(count: usize, otherwise: &str) {
+            let start = std::time::Instant::now();
+            while epics_base_rs::runtime::task::thread_report()
+                .iter()
+                .filter(|t| THREADS.contains(&t.name()))
+                .count()
+                != count
+            {
+                assert!(start.elapsed() < fact_budget::FACT_BUDGET, "{otherwise}");
+                epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
         let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let client = quiet_client(&sink);
         let held = client.channel("HELD:CHANNEL:PV").await.unwrap();
-        assert!(threads() > 0, "the client started no thread");
+        until_running(THREADS.len(), "the client started no thread").await;
         client.close();
         drop(client);
-        let start = std::time::Instant::now();
-        while threads() > 0 {
-            assert!(
-                start.elapsed() < fact_budget::FACT_BUDGET,
-                "a held channel kept the closed client's threads"
-            );
-            epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        until_running(0, "a held channel kept the closed client's threads").await;
         drop(held);
     }
 

@@ -3,8 +3,8 @@
 //! answers with `connect()` or `error()`: a refusal is the INIT reply and
 //! nothing follows it, an open that waits holds up no other channel and is
 //! answered when it finishes, a source that opens nothing is refused with
-//! pvxs's implied error (`servermon.cpp:393-395`), and a DESTROY of the
-//! pending op drops its open.
+//! pvxs's implied error (`servermon.cpp:393-395`), a DESTROY of the pending op
+//! drops its open, and so does a close of its channel by the source.
 #![cfg(tokio_backend)]
 
 use std::io::{Cursor, ErrorKind, Read, Write};
@@ -22,7 +22,7 @@ use epics_pva_rs::server_native::source::{
     AccessChecked, ChannelContext, MonitorOpen, MonitorOptions, MonitorUpdate, OpError,
     RightsChanges, SubscriptionSeed,
 };
-use epics_pva_rs::server_native::{ChannelSource, MonitorStream, PvaServer};
+use epics_pva_rs::server_native::{ChannelControl, ChannelSource, MonitorStream, PvaServer};
 use fact_budget::{FACT_BUDGET, barrier};
 
 const ORDER: ByteOrder = ByteOrder::Little;
@@ -34,6 +34,10 @@ const GATED: &str = "MON:GATED";
 const STALL: &str = "MON:STALL";
 /// Opens no subscription.
 const NONE: &str = "MON:NONE";
+/// Its source closes the channel, then opens a monitor.
+const CLOSED: &str = "MON:CLOSED";
+/// As [`CLOSED`], after the test opens the gate.
+const CLOSED_LATE: &str = "MON:CLOSED:LATE";
 /// Serves GET.
 const OTHER: &str = "MON:OTHER";
 const MON_IOID: u32 = 0x10;
@@ -75,19 +79,18 @@ struct Source {
     events: std_mpsc::Sender<Event>,
     gate: Arc<tokio::sync::Notify>,
     updates: std::sync::Mutex<Vec<tokio::sync::mpsc::Sender<MonitorUpdate>>>,
+    /// The last channel opened.
+    channel: std::sync::Mutex<Option<ChannelControl>>,
 }
+
+const NAMES: [&str; 7] = [REFUSED, GATED, STALL, NONE, CLOSED, CLOSED_LATE, OTHER];
 
 impl ChannelSource for Source {
     fn list_pvs(&self) -> Vec<RecordName> {
-        [REFUSED, GATED, STALL, NONE, OTHER]
-            .iter()
-            .map(|n| RecordName::from(*n))
-            .collect()
+        NAMES.iter().map(|n| RecordName::from(*n)).collect()
     }
     async fn has_pv(&self, name: &[u8]) -> bool {
-        [REFUSED, GATED, STALL, NONE, OTHER]
-            .iter()
-            .any(|n| n.as_bytes() == name)
+        NAMES.iter().any(|n| n.as_bytes() == name)
     }
     async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
         Some(nt())
@@ -122,8 +125,16 @@ impl ChannelSource for Source {
             let _ = self.events.send(Event::Opened(STALL));
             return std::future::pending().await;
         }
-        let _ = self.events.send(Event::Opened(GATED));
-        self.gate.notified().await;
+        if name == GATED {
+            let _ = self.events.send(Event::Opened(GATED));
+        }
+        if name != CLOSED {
+            self.gate.notified().await;
+        }
+        if name != GATED {
+            let channel = self.channel.lock().expect("channel").take();
+            channel.expect("the monitor's channel").close();
+        }
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         self.updates.lock().expect("updates").push(tx);
         Ok(Some(SubscriptionSeed {
@@ -132,6 +143,9 @@ impl ChannelSource for Source {
             on_start: None,
             rights: RightsChanges::Polled,
         }))
+    }
+    fn notify_channel_open(&self, _: &[u8], _: &ChannelContext, channel: &ChannelControl) {
+        *self.channel.lock().expect("channel") = Some(channel.clone());
     }
 }
 
@@ -297,6 +311,7 @@ where
         events,
         gate: gate.clone(),
         updates: Default::default(),
+        channel: Default::default(),
     }))
     .expect("isolated test server must start");
     let addr = SocketAddr::from(([127, 0, 0, 1], server.report().tcp_port));
@@ -388,6 +403,29 @@ async fn destroy_drops_a_pending_open() {
         monitor_init(&mut sock, stall, MON_IOID);
         assert_eq!(event(&events), Event::Opened(STALL));
         get_while_pending(&mut sock, other, GET_IOID + 1);
+    })
+    .await;
+}
+
+/// An open that finishes on a channel its source has closed is dropped: the
+/// client reads the close, and no reply to its INIT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_on_a_closed_channel_is_not_answered() {
+    run(|addr, _events, gate| {
+        gate.notify_one();
+        for name in [CLOSED, CLOSED_LATE] {
+            let mut sock = TcpStream::connect(addr).expect("connect");
+            validate(&mut sock);
+            let sid = create_channel(&mut sock, 1, name);
+            monitor_init(&mut sock, sid, MON_IOID);
+            loop {
+                let (cmd, _) = read_open(&mut sock, FACT_BUDGET).expect("the channel's close");
+                assert_ne!(cmd, Command::Monitor.code(), "{name}: the INIT is answered");
+                if cmd == Command::DestroyChannel.code() {
+                    break;
+                }
+            }
+        }
     })
     .await;
 }

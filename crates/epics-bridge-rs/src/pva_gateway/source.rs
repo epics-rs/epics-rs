@@ -817,6 +817,16 @@ impl GatewayChannelSource {
             .is_ok()
     }
 
+    /// The type `upstream` gives, `None` once it refuses to. Unbounded in
+    /// time: the caller sets how long it waits.
+    async fn upstream_type(&self, upstream: &str) -> Option<FieldDesc> {
+        self.cache
+            .client()
+            .pvinfo_timeout(upstream, Duration::MAX)
+            .await
+            .ok()
+    }
+
     /// Install (or hot-swap) the gateway-side ACF policy. `None` disables
     /// gateway-level enforcement: PUTs and RPCs still reach the upstream
     /// under the peer's own identity, but reads go under the gateway's, so
@@ -1323,13 +1333,9 @@ impl ChannelSource for GatewayChannelSource {
         // (`p2pApp/channel.cpp:98-149`); `pvinfo` issues a one-shot
         // GET_FIELD that reuses the client's connection pool and no longer
         // waits on a first monitor event (see `has_pv`).
-        epics_base_rs::runtime::task::timeout(
-            self.connect_timeout,
-            self.cache.client().pvinfo(&name),
-        )
-        .await
-        .ok()?
-        .ok()
+        epics_base_rs::runtime::task::timeout(self.connect_timeout, self.upstream_type(&name))
+            .await
+            .ok()?
     }
 
     /// A downstream CREATE_CHANNEL, credentialed or not, resolves existence
@@ -1361,22 +1367,28 @@ impl ChannelSource for GatewayChannelSource {
         checked.allows_read().then_some(checked)
     }
 
-    /// Descriptor discovery (CREATE_CHANNEL GET-INIT / GET_FIELD) forwards
-    /// a one-shot upstream GET_FIELD through the shared client, as
-    /// `get_introspection` does.
+    /// [`Self::await_introspection`] for a caller that cannot wait: `None`
+    /// also when the upstream has not answered within `connect_timeout`.
     async fn get_introspection_checked(
         &self,
         name: &[u8],
         ctx: ChannelContext,
     ) -> Option<FieldDesc> {
-        let name = self.upstream_of(name, Some(ctx.peer))?;
         epics_base_rs::runtime::task::timeout(
             self.connect_timeout,
-            self.cache.client().pvinfo(&name),
+            self.await_introspection(name, ctx),
         )
         .await
         .ok()?
-        .ok()
+    }
+
+    /// The type a downstream channel's first operation needs, waited for
+    /// however late the upstream answers: a refusal here ends the client's
+    /// operation for good. Losing the upstream channel closes the downstream
+    /// one, which drops this wait.
+    async fn await_introspection(&self, name: &[u8], ctx: ChannelContext) -> Option<FieldDesc> {
+        let name = self.upstream_of(name, Some(ctx.peer))?;
+        self.upstream_type(&name).await
     }
 
     async fn get_value(&self, name: &[u8]) -> Option<PvField> {
@@ -2852,10 +2864,15 @@ ASG(LOCKED) {
             .collect()
     }
 
-    /// The GET, PUT, MONITOR and RPC frames the upstream has received.
+    /// The bytes of operation frames the upstream has received.
     #[cfg(tokio_backend)]
-    fn upstream_ops(us: &epics_pva_rs::server_native::PvaServer) -> u64 {
-        us.report().peers.iter().map(|(_, p)| p.ops_init).sum()
+    fn upstream_op_bytes(us: &epics_pva_rs::server_native::PvaServer) -> u64 {
+        us.report()
+            .peers
+            .iter()
+            .flat_map(|(_, p)| &p.channels_detail)
+            .map(|channel| channel.rx)
+            .sum()
     }
 
     /// A downstream server over `src`, and a client of it for `account`.
@@ -2915,7 +2932,7 @@ ASG(LOCKED) {
             .pvput_open("US:W", None)
             .await
             .expect("bob's PUT op opens");
-        let ops = upstream_ops(&us);
+        let before = upstream_op_bytes(&us);
         let (value, changed) = nt_double(5.0);
         let refused = op
             .put(&value, &changed)
@@ -2928,8 +2945,8 @@ ASG(LOCKED) {
             "{refused}"
         );
         assert_eq!(
-            upstream_ops(&us),
-            ops,
+            upstream_op_bytes(&us),
+            before,
             "bob's refused put reached the upstream"
         );
         assert!(

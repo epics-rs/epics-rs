@@ -1160,7 +1160,7 @@ async fn tls_over(
         .get_ref()
         .1
         .peer_certificates()
-        .and_then(crate::auth::x509_credentials_from_chain);
+        .and_then(|chain| tls.peer_credentials(chain));
     let (reader, writer) = tokio::io::split(tls_stream);
     Ok(Dialed {
         read: ReadSide {
@@ -7148,6 +7148,7 @@ pub(crate) mod tests {
                     .with_root_certificates(rustls::RootCertStore::empty())
                     .with_no_client_auth(),
             ),
+            trust_roots: Arc::new(rustls::RootCertStore::empty()),
         });
         let res = ServerConn::connect_tls(
             &crate::test_reactor(),
@@ -7178,12 +7179,14 @@ pub(crate) mod tests {
             .unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert_der).unwrap();
+        let trust_roots = Arc::new(roots);
         let client_cfg = crate::auth::TlsClientConfig {
             config: Arc::new(
                 rustls::ClientConfig::builder()
-                    .with_root_certificates(roots)
+                    .with_root_certificates(trust_roots.clone())
                     .with_no_client_auth(),
             ),
+            trust_roots,
         };
         (server_cfg, client_cfg)
     }

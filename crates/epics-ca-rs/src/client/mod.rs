@@ -12,7 +12,7 @@
 // whether the client has a repeater port, a name-server list or an address
 // list, and a site that needs one of those takes `feature = "client"` instead.
 // The second term is not redundant: the monitor's socket
-// (`AsyncUdpV4::bind_ephemeral_same_port`) and its repeater registration
+// (a `tokio::net::UdpSocket`) and its repeater registration
 // (`repeater::try_register`, a `tokio::net::UdpSocket`) both need a reactor,
 // and `run_beacon_monitor` is started through `runtime::task::spawn`, which on
 // `exec_backend` lands it on a callback-pool worker that has none. A hosted
@@ -28,6 +28,7 @@ mod circuit_breaker;
 #[cfg(exec_backend)]
 pub(crate) mod context;
 mod search;
+mod search_dests;
 mod state;
 mod subscription;
 mod sync_group;
@@ -472,8 +473,7 @@ pub struct CaClient {
     /// runtime thread.
     reactor: epics_base_rs::runtime::task::Reactor,
     /// The thread `reactor` runs this client's tasks on (exec backend).
-    /// `Drop` hands it to its drain, which drops it on that thread once the
-    /// tasks are stopped.
+    /// `Drop` keeps it until the transport manager has ended.
     #[cfg(exec_backend)]
     context_thread: Option<Arc<context::ContextThread>>,
     /// Runtime-mutable client identity (user + host) advertised on every
@@ -490,9 +490,11 @@ pub struct CaClient {
     // through `runtime::task::spawn`; under the hosted default this alias IS
     // `tokio::task::JoinHandle`, and under `exec_backend` it is
     // the executor's `JoinFuture`, so the field type follows the seam.
-    _coordinator: epics_base_rs::runtime::task::TaskHandle<()>,
     _search_task: epics_base_rs::runtime::task::TaskHandle<()>,
-    _transport_task: epics_base_rs::runtime::task::TaskHandle<()>,
+    /// Closed once the transport manager has ended, and every circuit with it.
+    circuits: tokio::sync::watch::Receiver<()>,
+    /// The `EPICS_CA_CONN_TMO` its circuits run on.
+    conn_tmo: std::time::Duration,
     #[cfg(ca_beacon_monitor)]
     _beacon_task: epics_base_rs::runtime::task::TaskHandle<()>,
     /// Discovery backends retained for their lifetime. mDNS's
@@ -595,10 +597,9 @@ enum CoordRequest {
         cid: u32,
         reply: oneshot::Sender<Option<u16>>,
     },
-    /// Graceful shutdown: clear all channels on their servers before exiting.
-    Shutdown {
-        reply: oneshot::Sender<()>,
-    },
+    /// End the coordinator, and with it the transport manager, which first
+    /// sends what the client queued.
+    Shutdown,
 }
 
 /// Optional configuration knobs for `CaClient::new_with_config`.
@@ -771,24 +772,17 @@ impl CaClient {
         #[cfg(all(feature = "client", not(ca_beacon_monitor)))]
         let _ = repeater_port;
 
-        // Build the address list with hostname
-        // info preserved so the search-engine refresh task can
-        // re-resolve entries whose DNS name maps to a different IP
-        // after IOC migration. Pre-fix `parse_addr_list()` returned
-        // bare `Vec<SocketAddr>` resolved exactly once at startup,
-        // permanently pinning the client to the first-resolved IPs.
         // `mut` only for the discovery merge below, which a `client-core` or
         // reactor-free build does not have — stated as two bindings rather
         // than one binding and a silenced lint.
         #[cfg(all(feature = "client", tokio_backend))]
-        let mut addr_list = parse_addr_list_with_hostnames()?;
+        let mut search_dests = search_dests::SearchDests::from_env();
         #[cfg(not(all(feature = "client", tokio_backend)))]
-        let addr_list = parse_addr_list_with_hostnames()?;
+        let search_dests = search_dests::SearchDests::from_env();
 
         // Service discovery: explicit config wins; otherwise honour
         // EPICS_CA_DISCOVERY env var. Custom `extra_backends` are then
-        // appended. Results are merged with addr_list (deduped by
-        // SocketAddr).
+        // appended. Results are merged with `search_dests`.
         #[cfg(all(feature = "client", tokio_backend))]
         let discovery_cfg = config.discovery.clone().or_else(crate::discovery::from_env);
         #[cfg(all(feature = "client", tokio_backend))]
@@ -798,8 +792,8 @@ impl CaClient {
         };
         #[cfg(all(feature = "client", tokio_backend))]
         backends.extend(config.extra_backends);
-        // The one-shot scan merges into `addr_list`, the UDP SEARCH
-        // destination list. The `subscribe()` wiring below carries this same
+        // The one-shot scan merges into `search_dests`, the UDP SEARCH
+        // destinations. The `subscribe()` wiring below carries this same
         // gate — it names `backends` and `DiscoveryEvent`, so it cannot
         // outlive the module. What it does *not* carry is the TRANSPORT
         // predicate: its deltas go to the search engine, which absorbs them
@@ -825,16 +819,7 @@ impl CaClient {
                 );
             }
             for addr in discovered {
-                if !addr_list.iter().any(|e| e.sock == addr) {
-                    let port = match addr {
-                        SocketAddr::V4(a) => a.port(),
-                        SocketAddr::V6(a) => a.port(),
-                    };
-                    // Backend-discovered addresses have no DNS name
-                    // attached — store them as IP literals (no
-                    // refresh).
-                    addr_list.push(AddrEntry::new(addr, None, port));
-                }
+                search_dests.add(addr);
             }
         }
 
@@ -896,7 +881,7 @@ impl CaClient {
         // gate — a target IOC's CA links now resolve the way a C IOC's do.
         let search_task = reactor.spawn(search::run_search_engine(
             reactor.clone(),
-            addr_list,
+            search_dests,
             nameserver_entries,
             search_rx,
             search_resp_tx,
@@ -989,10 +974,11 @@ impl CaClient {
         let exception_slot: types::CaExceptionSlot =
             Arc::new(types::ExceptionHook::new(lane.clone()));
 
-        let transport_task = {
+        let (circuits_live, circuits) = tokio::sync::watch::channel(());
+        let transport = {
             #[cfg(feature = "experimental-rust-tls")]
             {
-                reactor.spawn(transport::run_transport_manager(
+                transport::run_transport_manager(
                     reactor.clone(),
                     transport_rx,
                     transport_evt_tx,
@@ -1003,20 +989,24 @@ impl CaClient {
                     sni_overrides,
                     conn_tmo,
                     tls_handshake_tmo,
-                ))
+                )
             }
             #[cfg(not(feature = "experimental-rust-tls"))]
             {
-                reactor.spawn(transport::run_transport_manager(
+                transport::run_transport_manager(
                     reactor.clone(),
                     transport_rx,
                     transport_evt_tx,
                     lane.clone(),
                     client_identity.clone(),
                     conn_tmo,
-                ))
+                )
             }
         };
+        reactor.spawn(async move {
+            let _circuits_live = circuits_live;
+            transport.await
+        });
 
         let diagnostics = Arc::new(CaDiagnostics::default());
 
@@ -1024,7 +1014,7 @@ impl CaClient {
         let (beacon_ctrl_tx, beacon_ctrl_rx) =
             mpsc::unbounded_channel::<beacon_monitor::BeaconControl>();
 
-        let coordinator = reactor.spawn(run_coordinator(
+        reactor.spawn(run_coordinator(
             coord_rx,
             search_resp_rx,
             transport_evt_rx,
@@ -1063,9 +1053,9 @@ impl CaClient {
             #[cfg(exec_backend)]
             context_thread: Some(context_thread),
             callbacks: lane,
-            _coordinator: coordinator,
             _search_task: search_task,
-            _transport_task: transport_task,
+            circuits,
+            conn_tmo,
             #[cfg(ca_beacon_monitor)]
             _beacon_task: beacon_task,
             #[cfg(all(feature = "client", tokio_backend))]
@@ -1160,16 +1150,22 @@ impl CaClient {
         rx.await.unwrap_or(0)
     }
 
-    /// Graceful shutdown: send ClearChannel for all connected channels
-    /// so servers can release resources immediately.
+    /// End the client, and return once its circuits are gone. Each first sends
+    /// every put accepted on it, then closes its sending side and waits up to
+    /// 2 s for the server to close the other. One whose server takes no more
+    /// is given up, one already unresponsive at once:
+    /// [`Self::shutdown_bound`]. Requests made from now on fail.
     pub async fn shutdown(&self) {
-        let (tx, rx) = oneshot::channel();
-        let _ = self.coord_tx.send(CoordRequest::Shutdown { reply: tx });
-        // Wait briefly for the clear commands to be sent. Through the
-        // `runtime::task` seam: on the RTEMS target there is no tokio timer
-        // to drive `tokio::time::timeout`, and shutdown would panic instead
-        // of draining.
-        let _ = epics_base_rs::runtime::task::timeout(Duration::from_secs(2), rx).await;
+        let _ = self.coord_tx.send(CoordRequest::Shutdown);
+        let _ = self.circuits.clone().changed().await;
+    }
+
+    /// The longest [`Self::shutdown`] waits for servers that take no more data
+    /// or never close. One that goes on taking queued puts has the client's
+    /// `EPICS_CA_CONN_TMO` for each 16 KiB of them, and this counts from the
+    /// start of the last.
+    pub fn shutdown_bound(&self) -> std::time::Duration {
+        transport::finish_bound(self.conn_tmo)
     }
 
     /// Create a persistent channel. Returns immediately (starts searching in background).
@@ -1484,65 +1480,16 @@ impl CaClient {
     }
 }
 
-/// libca `cac::~cac` parity: best-effort graceful drain on drop.
-///
-/// libca's destructor walks every `tcpiiu` (per-circuit object) and
-/// signals shutdown — the send thread flushes pending writes
-/// (including the `ClearChannel` frames `ca_context_destroy` emits
-/// for every operational channel) before exit, then `pthread_join`
-/// waits for both per-circuit threads to actually finish. The result:
-/// servers learn their channels are gone *immediately* via wire
-/// `ClearChannel`, rather than discovering it via TCP RST + their
-/// own watchdog.
-///
-/// We approximate the same outcome despite the sync `Drop`, spawning a
-/// detached cleanup task through the `runtime::task` spawn seam that
-/// sends `CoordRequest::Shutdown` (the coordinator's handler at line
-/// ~2160 emits `ClearChannel` for every operational channel before
-/// returning) and awaits the reply with a 2-s ceiling. Once the reply
-/// lands, abort the four top-level tasks. Aborts cascade through the
-/// transport's `close::Circuits` → `ServerConnection` Drop → per-circuit
-/// read/write tasks.
-///
-/// The spawn goes through `epics_base_rs::runtime::task::spawn` like the
-/// client's other 17 production tasks, not a bare `tokio::spawn` behind a
-/// `Handle::try_current()` guard: under the RTEMS exec backend the guard
-/// would return `Err` and silently skip the whole cleanup, so the
-/// bounded coordinator shutdown would never run on target. The seam
-/// dispatches onto the callback-band executor there, so the drain runs on
-/// both backends (design doc §5.1, §6 Stage C3).
-///
-/// Residual differences from libca that this can't bridge in a sync
-/// `Drop` body:
-///   * Tokio's `JoinHandle::abort` is cooperative cancellation at the
-///     next `.await`, not pthread cancellation. Tasks blocked on a
-///     non-yielding system call (rare here — every loop has a recv
-///     await) would not unblock immediately. libca achieves the same
-///     by closing the socket; tokio's drop of the socket on cancel
-///     is functionally equivalent.
-///   * The detached cleanup task itself is at the runtime's mercy:
-///     if the runtime tears down before the cleanup task completes,
-///     it gets aborted mid-shutdown. Callers that need GUARANTEED
-///     graceful drain must still call `client.shutdown().await`
-///     before dropping; that path is bounded by the caller's own
-///     await and not by Drop's best effort.
-///   * `ServerConnection::Drop` aborts read/write per-circuit tasks
-///     immediately. We don't drain pending write_tx queues at
-///     per-circuit teardown — the `ClearChannel` frames are queued
-///     into `transport_tx` at the coord level and forwarded to
-///     write_loop, but we don't explicitly wait for write_loop to
-///     flush. This is the same trade-off libca's pre-`SO_LINGER`
-///     behaviour makes: the kernel send buffer + RST handles
-///     last-mile delivery from the server's perspective.
+/// Ends the client as [`CaClient::shutdown`] does, without waiting: its tasks
+/// go on sending what was queued, for as long as the runtime they were
+/// spawned on runs. A caller about to end the runtime or the process awaits
+/// `shutdown` first.
 impl Drop for CaClient {
     fn drop(&mut self) {
-        let coord_tx = self.coord_tx.clone();
-        let coord_abort = self._coordinator.abort_handle();
-        let search_abort = self._search_task.abort_handle();
-        let transport_abort = self._transport_task.abort_handle();
+        let _ = self.coord_tx.send(CoordRequest::Shutdown);
+        self._search_task.abort();
         #[cfg(ca_beacon_monitor)]
-        let beacon_abort = self._beacon_task.abort_handle();
-
+        self._beacon_task.abort();
         // Discovery forwarders hold a `search_tx` clone — abort them
         // so they don't outlive the client. The `_discovery_backends`
         // Vec drops with `self`, tearing down any `ServiceDaemon`.
@@ -1551,57 +1498,17 @@ impl Drop for CaClient {
             fwd.abort();
         }
 
-        // Drop must be infallible in ANY thread context. On the tokio
-        // backend `runtime::task::spawn` panics without an ambient
-        // reactor — which is exactly the state of a sync caller
-        // unwinding on its own thread, where the panic would mask the
-        // error that triggered the unwind. Without a reactor the
-        // graceful drain cannot be polled: send the shutdown request
-        // (unbounded, sync) and abort the tasks directly —
-        // `AbortHandle::abort` is thread-safe and runtime-free. The
-        // server reclaims the circuit on TCP close, the same path as a
-        // client that dies without `ca_context_destroy`. The guard is
-        // tokio-only: on the RTEMS exec backend the executor always
-        // exists, and design doc §5.1 forbids silently skipping the
-        // drain there.
-        #[cfg(tokio_backend)]
-        if tokio::runtime::Handle::try_current().is_err() {
-            let (tx, _rx) = oneshot::channel();
-            let _ = coord_tx.send(CoordRequest::Shutdown { reply: tx });
-            coord_abort.abort();
-            transport_abort.abort();
-            search_abort.abort();
-            #[cfg(ca_beacon_monitor)]
-            beacon_abort.abort();
-            return;
-        }
-
+        // Dropped on its own thread, which it does not join; when this is
+        // its last owner, the tasks still parked on it are cancelled then.
         #[cfg(exec_backend)]
-        let context_thread = self.context_thread.take();
-        // Spawn the graceful drain through the `runtime::task` seam so it
-        // runs on the RTEMS exec backend too — a bare `tokio::spawn`
-        // behind a `Handle::try_current()` guard silently skipped it on
-        // target (design doc §5.1).
-        self.reactor.spawn(async move {
-            let (tx, rx) = oneshot::channel();
-            if coord_tx.send(CoordRequest::Shutdown { reply: tx }).is_ok() {
-                // Bounded so a wedged coordinator doesn't keep
-                // the cleanup task alive indefinitely. The bound goes
-                // through the same seam as the `spawn` above: this future
-                // is polled on the RTEMS exec backend, where `tokio::time`
-                // has no timer and panics the band worker.
-                let _ = epics_base_rs::runtime::task::timeout(Duration::from_secs(2), rx).await;
-            }
-            coord_abort.abort();
-            transport_abort.abort();
-            search_abort.abort();
-            #[cfg(ca_beacon_monitor)]
-            beacon_abort.abort();
-            // Dropped on its own thread, which it does not join; when this is
-            // its last owner, the tasks still parked on it are cancelled here.
-            #[cfg(exec_backend)]
-            drop(context_thread);
-        });
+        {
+            let context_thread = self.context_thread.take();
+            let mut circuits = self.circuits.clone();
+            self.reactor.spawn(async move {
+                let _ = circuits.changed().await;
+                drop(context_thread);
+            });
+        }
     }
 }
 
@@ -4010,24 +3917,7 @@ async fn run_coordinator(
                             .map(|ch| (ch.state(), ch.server_addr, ch.priority));
                         let _ = reply.send(operational_circuit_count(states));
                     }
-                    CoordRequest::Shutdown { reply } => {
-                        // Send ClearChannel for all connected channels
-                        for ch in channels.values() {
-                            if let Some(circuit) = ch.link.circuit()
-                                && let Some(addr) = ch.server_addr
-                            {
-                                let _ = transport_tx.send(TransportCommand::ClearChannel {
-                                    cid: ch.cid,
-                                    sid: ch.sid,
-                                    server_addr: addr,
-                                    priority: ch.priority,
-                                    circuit: circuit.clone(),
-                                });
-                            }
-                        }
-                        let _ = reply.send(());
-                        return; // Exit coordinator loop
-                    }
+                    CoordRequest::Shutdown => return,
                     #[cfg(ca_beacon_monitor)]
                     CoordRequest::ForceRescanServer { server_addr, kind } => {
                         // FirstSighting is a per-client bookkeeping
@@ -5155,102 +5045,6 @@ impl AddrEntry {
     }
 }
 
-/// `parse_addr_list` variant that retains hostname per entry.
-/// This is the live caller from
-/// `new_with_config()`; the search engine periodically calls
-/// `AddrEntry::refresh_dns` on each entry so that an
-/// `EPICS_CA_ADDR_LIST` hostname whose DNS resolution changes
-/// (e.g. an IOC migrates between hosts) is picked up at runtime
-/// instead of permanently pinning the client to the first-resolved
-/// IP. Closes upstream epics-base#488.
-pub(crate) fn parse_addr_list_with_hostnames() -> CaResult<Vec<AddrEntry>> {
-    let mut addrs: Vec<AddrEntry> = Vec::new();
-    let default_port = epics_base_rs::runtime::net::ca_server_port();
-    // EPICS_RS_CLIENT_IGNORE — Rust-only client-side IP quarantine
-    // (NOT the C EPICS_IOC_IGNORE_SERVERS, which is server-side and
-    // operates on server NAMES, not IPs — see epics_rs_client_ignore
-    // docstring for the naming rationale).
-    let ignore_ips = epics_rs_client_ignore();
-
-    // C `configureChannelAccessAddressList` (`iocinf.cpp:195-227`) builds this
-    // list in ONE order: the auto-discovered broadcasts first (deduped among
-    // themselves, silently), the operator's `EPICS_CA_ADDR_LIST` appended
-    // after them, and a single `removeDuplicateAddresses(…, silent=0)` over the
-    // result. The port had the two halves the other way round, so an operator
-    // entry that names a broadcast address C would report as a duplicate would
-    // instead have silenced the auto entry.
-    // C `ca/src/client/iocinf.cpp:186-193` uses substring
-    // semantics: `yes = true; if (strstr(pstr,"no") || strstr(pstr,
-    // "NO")) yes = false`. Any value not containing "no"/"NO" keeps
-    // auto-discovery enabled — so `"1"`, `"true"`, `"on"`, `"bogus"`
-    // all enable on C. Pre-fix Rust used strict `eq_ignore_ascii_case
-    // ("YES")`, silently disabling auto-discovery on those values.
-    // Server-side `addr_list::from_env` keeps the strict semantic
-    // because the C server var uses `envGetBoolConfigParam` (strict);
-    // only the CLIENT var has the strstr quirk that Rust must mirror.
-    let auto_addr = epics_base_rs::runtime::env_table::EPICS_CA_AUTO_ADDR_LIST
-        .get()
-        .unwrap_or_default();
-    let auto_addr_enabled = !(auto_addr.contains("no") || auto_addr.contains("NO"));
-    if auto_addr_enabled {
-        let bcasts = crate::server::addr_list::discover_broadcast_addrs();
-        append_auto_addr_entries(&mut addrs, &bcasts, default_port);
-    }
-
-    if let Some(list) = epics_base_rs::runtime::env_table::EPICS_CA_ADDR_LIST.get() {
-        // C `iocinf.cpp:225`. The tokenizer owns the bad-token diagnostic; the
-        // only thing left to do here is the Rust-only IP quarantine.
-        for tok in crate::iocinf::add_addr_to_channel_access_address_list(
-            &list,
-            "EPICS_CA_ADDR_LIST",
-            default_port,
-        ) {
-            if let SocketAddr::V4(v4) = tok.sock {
-                if ignore_ips.contains(v4.ip()) {
-                    tracing::debug!(
-                        target: "epics_ca_rs::client",
-                        ip = %v4.ip(),
-                        "EPICS_RS_CLIENT_IGNORE: dropping ADDR_LIST entry"
-                    );
-                    continue;
-                }
-            }
-            addrs.push(AddrEntry::new(tok.sock, tok.hostname, tok.port));
-        }
-    }
-
-    // C `iocinf.cpp:227`: `removeDuplicateAddresses ( pList, &tmpList, 0 )`.
-    // The port kept every duplicate token, so `EPICS_CA_ADDR_LIST="A A"` sent
-    // two copies of every search datagram to A for the life of the client.
-    Ok(crate::iocinf::remove_duplicate_addresses(addrs, |e| e.sock))
-}
-
-/// AUTO_ADDR_LIST=YES expansion: append broadcast NICs, or the C-parity
-/// loopback fallback when bcast enumeration is empty. Extracted from
-/// `parse_addr_list_with_hostnames` so the bcast list can be injected
-/// in unit tests (real-NIC enumeration is environment-dependent).
-fn append_auto_addr_entries(addrs: &mut Vec<AddrEntry>, bcasts: &[Ipv4Addr], server_port: u16) {
-    for bcast in bcasts {
-        let sock = SocketAddr::V4(SocketAddrV4::new(*bcast, server_port));
-        if !addrs.iter().any(|e| e.sock == sock) {
-            addrs.push(AddrEntry::new(sock, None, server_port));
-        }
-    }
-    // C parity (libca `iocinf.cpp::configureChannelAccessAddressList`,
-    // lines 199-223): when AUTO=YES AND broadcast-interface
-    // enumeration returns nothing, add `INADDR_LOOPBACK` so a
-    // pure-localhost setup (CI container, single-NIC dev box, host
-    // with only `lo`) still surfaces an in-host IOC. Distinct from the
-    // explicit `EPICS_CA_ADDR_LIST` path above — that one already
-    // handles operators who name their loopback IOC explicitly.
-    if bcasts.is_empty() {
-        let loopback = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, server_port));
-        if !addrs.iter().any(|e| e.sock == loopback) {
-            addrs.push(AddrEntry::new(loopback, None, server_port));
-        }
-    }
-}
-
 #[cfg(test)]
 mod enum_readback_tests {
     use super::*;
@@ -5482,74 +5276,6 @@ mod ignore_servers_tests {
         assert!(v.contains(&Ipv4Addr::new(1, 2, 3, 4)));
         assert!(v.contains(&Ipv4Addr::new(5, 6, 7, 8)));
         assert_eq!(v.len(), 2);
-    }
-}
-
-// `tokio_backend`: `append_auto_addr_entries` and `AddrEntry` are the UDP
-// SEARCH destination surface, compiled out on `exec_backend`.
-#[cfg(all(test, tokio_backend))]
-mod auto_addr_list_tests {
-    use super::*;
-
-    fn sock(ip: Ipv4Addr, port: u16) -> SocketAddr {
-        SocketAddr::V4(SocketAddrV4::new(ip, port))
-    }
-
-    fn socks(addrs: &[AddrEntry]) -> Vec<SocketAddr> {
-        addrs.iter().map(|e| e.sock).collect()
-    }
-
-    /// C parity — `iocinf.cpp::configureChannelAccessAddressList`
-    /// lines 199-223 add INADDR_LOOPBACK, and only it, when broadcast
-    /// enumeration returns nothing.
-    #[test]
-    fn loopback_added_when_no_broadcasts() {
-        let mut addrs: Vec<AddrEntry> = Vec::new();
-        append_auto_addr_entries(&mut addrs, &[], 5064);
-        assert_eq!(socks(&addrs), [sock(Ipv4Addr::LOCALHOST, 5064)]);
-    }
-
-    /// When real broadcast NICs exist, the auto list is exactly their
-    /// broadcasts: no loopback (C's `if ellCount(&tmpList) == 0` gate) and
-    /// no limited broadcast, which C never adds and which would reach an
-    /// IOC on one of those subnets a second time.
-    #[test]
-    fn loopback_not_added_when_broadcasts_present() {
-        let mut addrs: Vec<AddrEntry> = Vec::new();
-        let bcasts = [
-            Ipv4Addr::new(192, 168, 1, 255),
-            Ipv4Addr::new(10, 0, 0, 255),
-        ];
-        append_auto_addr_entries(&mut addrs, &bcasts, 5064);
-        assert_eq!(
-            socks(&addrs),
-            [sock(bcasts[0], 5064), sock(bcasts[1], 5064)]
-        );
-    }
-
-    /// Dedup: pre-populated entries (e.g. explicit ADDR_LIST) are not
-    /// re-added even when AUTO=YES would otherwise propose them.
-    #[test]
-    fn does_not_duplicate_existing_entries() {
-        let mut addrs: Vec<AddrEntry> =
-            vec![AddrEntry::new(sock(Ipv4Addr::LOCALHOST, 5064), None, 5064)];
-        append_auto_addr_entries(&mut addrs, &[], 5064);
-        let count = addrs
-            .iter()
-            .filter(|e| e.sock == sock(Ipv4Addr::LOCALHOST, 5064))
-            .count();
-        assert_eq!(count, 1, "loopback must not be duplicated");
-    }
-
-    /// Custom EPICS_CA_SERVER_PORT carries into the synthesized entries.
-    #[test]
-    fn respects_custom_server_port() {
-        let mut addrs: Vec<AddrEntry> = Vec::new();
-        append_auto_addr_entries(&mut addrs, &[], 5066);
-        assert_eq!(socks(&addrs), [sock(Ipv4Addr::LOCALHOST, 5066)]);
-        let mut addrs: Vec<AddrEntry> = Vec::new();
-        append_auto_addr_entries(&mut addrs, &[Ipv4Addr::new(192, 168, 1, 255)], 5066);
-        assert_eq!(socks(&addrs), [sock(Ipv4Addr::new(192, 168, 1, 255), 5066)]);
     }
 }
 
@@ -5812,13 +5538,6 @@ pub(crate) fn parse_nameserver_list() -> Vec<AddrEntry> {
     // otherwise buys a second TCP circuit to that name server.
     crate::iocinf::remove_duplicate_addresses(out, |e| e.sock)
 }
-
-// Legacy `parse_addr_list() -> Vec<SocketAddr>`
-// removed. The hostname-preserving `parse_addr_list_with_hostnames()`
-// (line ~2944) is the only live caller — it carries DNS context
-// for the search engine's periodic refresh loop and matches the
-// legacy function's AUTO_ADDR_LIST + per-NIC broadcast + limited-
-// broadcast fallback semantics.
 
 /// Parse `EPICS_RS_CLIENT_IGNORE` — whitespace-separated IPv4
 /// literals or hostnames whose resolved addresses should be ignored

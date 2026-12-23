@@ -213,15 +213,6 @@ pub struct CommonFields {
     pub phas: i16,
     pub prio: i16,
     pub ackt: bool,
-    /// Access security level. C `dbCommon.ASL`
-    /// (0 or 1, default 0). Compared against `RULE(N, …)` levels
-    /// in [`crate::server::access_security::AccessSecurityConfig::check_access_method`] —
-    /// a rule with `RULE(M, …)` only applies when `ASL ≤ M`. The
-    /// earlier code hard-coded ASL=0 at every ACF call site
-    /// (CA tcp.rs, PVA native_source GET/PUT/MONITOR), so every
-    /// `RULE(N>0, WRITE)` was always considered "applicable" and
-    /// the per-record ASL gate was silently inert.
-    pub asl: u8,
     // DISP — disable putfield from CA. `DBF_UCHAR` in `dbCommon.dbd`: C
     // stores the raw put byte and serves it SIGNED as `DBR_CHAR`
     // (`caput DISP 255` → `caget` = -1). Raw `u8` like [`Self::tpro`];
@@ -420,7 +411,6 @@ impl Default for CommonFields {
             },
             utag: 0,
             analog_alarm: None,
-            asl: 0,
             phas: 0,
             prio: 0,
             disv: 1,

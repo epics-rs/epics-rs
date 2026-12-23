@@ -2037,10 +2037,10 @@ mod tests {
         pv.on_put({
             let seen = seen.clone();
             move |_, v| {
-                let PvField::Scalar(ScalarValue::Double(d)) = v else {
+                let PvField::Scalar(ScalarValue::Double(d)) = v.field() else {
                     panic!("expected a double, got {v:?}");
                 };
-                seen.lock().unwrap().push(d);
+                seen.lock().unwrap().push(*d);
                 Ok(())
             }
         });

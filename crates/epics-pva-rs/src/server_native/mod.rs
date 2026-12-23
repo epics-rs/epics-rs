@@ -30,6 +30,7 @@
 
 #[cfg(tokio_backend)]
 pub mod accept;
+mod accepted;
 // Beacon destinations, cycle and frame, shared by the tokio responder and
 // the native drivers' beacon thread.
 pub(crate) mod beacon;
@@ -47,6 +48,8 @@ pub mod driver;
 // it is not part of [`runtime`].
 pub mod config;
 pub mod monitor_control;
+// A MONITOR op's server-side channel filters, which `tcp`'s subscriber runs.
+mod monitor_filter;
 // A MONITOR op's reply turn, which `tcp`'s subscriber replies by.
 mod monitor_turn;
 pub mod op_handle;
@@ -64,9 +67,19 @@ pub mod runtime;
 // sockets, so it belongs to the I/O layer; host-compiled and host-tested for
 // the same reason `blocking` is. Gated as the readiness layer it sits on is:
 // `unix` only, so Windows keeps `accept` and `blocking`.
+#[cfg(test)]
+mod closed_errors;
+#[cfg(test)]
+mod crossed_exec;
+#[cfg(test)]
+mod monitor_ends;
 #[cfg(unix)]
 pub mod reactor;
+#[cfg(test)]
+mod read_race;
 pub mod search;
+#[cfg(test)]
+mod stopped_client;
 // One UDP datagram's worth of SEARCH decode on top of [`search`]: chained
 // message drain, ORIGIN_TAG forward decision, reply-destination resolution,
 // source filter. Returns the datagrams to send instead of sending them, so it
@@ -89,6 +102,7 @@ pub mod source;
 pub mod tcp;
 #[cfg(tokio_backend)]
 pub mod udp;
+mod update_queue;
 
 pub use composite::CompositeSource;
 pub use monitor_control::{MonitorControlOp, MonitorReceiver, PostError};
@@ -113,7 +127,8 @@ pub use server_info::{
 };
 pub use shared_pv::{AddPvError, MonitorOutbox, MonitorRing, SharedPV, SharedSource, SquashTail};
 pub use source::{
-    ChannelContext, ChannelControl, ChannelInvalidator, ChannelSource, ChannelSourceObj, DynSource,
-    Marks, MonitorOptions, MonitorStream, MonitorUpdate, OpError, OpErrorKind, PostValue, PutSink,
-    RawMonitorEvent, ReadMarks, RegistryEntry, SourceShow, UpstreamMonitor, plain_monitor_updates,
+    ChannelContext, ChannelControl, ChannelInvalidator, ChannelOwner, ChannelSource,
+    ChannelSourceObj, DynSource, Marks, MonitorOptions, MonitorStream, MonitorUpdate, OpError,
+    OpErrorKind, PostValue, PutSink, RawMonitorEvent, ReadMarks, RegistryEntry, SourceShow,
+    UpstreamMonitor, plain_monitor_updates,
 };

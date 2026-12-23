@@ -66,6 +66,10 @@ pub struct FilteredMonitorEvent {
     /// one-shot read is never consumed by the decimator counter nor
     /// gated by the sync state machine.
     pub read_context: bool,
+    /// What the poster of the event made it from. It stays with the event,
+    /// also in a filter that holds the event back (`sync`), so the poster
+    /// reads off a passed event which of its posts passed.
+    pub carried: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl FilteredMonitorEvent {
@@ -74,6 +78,15 @@ impl FilteredMonitorEvent {
         Self {
             event,
             read_context: false,
+            carried: None,
+        }
+    }
+
+    /// [`Self::new`] of a post made from `carried`.
+    pub fn carrying(event: MonitorEvent, carried: Arc<dyn std::any::Any + Send + Sync>) -> Self {
+        Self {
+            carried: Some(carried),
+            ..Self::new(event)
         }
     }
 
@@ -81,8 +94,8 @@ impl FilteredMonitorEvent {
     /// pass these through unchanged (C `dbfl_context_read`).
     pub fn new_read(event: MonitorEvent) -> Self {
         Self {
-            event,
             read_context: true,
+            ..Self::new(event)
         }
     }
 }

@@ -47,7 +47,7 @@
 use std::borrow::Cow;
 #[cfg(tokio_backend)]
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 #[cfg(tokio_backend)]
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -993,6 +993,14 @@ impl Shadow {
 
     fn holds(&self) -> bool {
         matches!(*self.0.lock(), Registered::Pv(_))
+    }
+
+    /// The PV registered here, none if there is none.
+    fn pv(&self) -> Weak<ProcessVariable> {
+        match &*self.0.lock() {
+            Registered::Pv(pv) => Arc::downgrade(pv),
+            Registered::Nothing | Registered::Ended => Weak::new(),
+        }
     }
 
     /// Remove the PV registered here if it is still the name's.
@@ -3212,6 +3220,7 @@ impl UpstreamManager {
             acl.clone(),
             self.write_env.clone(),
             self.reactor.clone(),
+            Arc::downgrade(&turn.shadow.0),
         );
         // install the read/write access hook alongside the
         // write hook, capturing the same ACF authority + this PV's
@@ -4075,7 +4084,8 @@ fn put_callback_ended(done: WriteDone, result: CaResult<()>) {
 ///
 /// A write [`ClientWrite::admit`] lets through goes upstream over the shared
 /// channel by the [`WriteForward`] returned, and [`ClientWrite::record`]
-/// takes its outcome.
+/// takes its outcome, or [`Unsent`] that it never went. `shadow` holds the PV
+/// the hook is on.
 fn build_write_hook(
     served_name: RecordName,
     pv_name: String,
@@ -4083,6 +4093,7 @@ fn build_write_hook(
     acl: PvAclCell,
     env: WriteHookEnv,
     reactor: epics_base_rs::runtime::task::Reactor,
+    shadow: Weak<parking_lot::Mutex<Registered>>,
 ) -> WriteHook {
     let target = Arc::new(WriteTarget {
         served_name,
@@ -4094,6 +4105,8 @@ fn build_write_hook(
         let target = target.clone();
         let channel = channel.clone();
         let reactor = reactor.clone();
+        let pv = shadow.upgrade().map(|held| Shadow(held).pv());
+        let pv = pv.unwrap_or_default();
         Box::pin(async move {
             let mut old_is_string = false;
             let old = async {
@@ -4112,7 +4125,14 @@ fn build_write_hook(
             // the field. Both wait out the upstream circuit's send backlog, as
             // libca's do, in the forward's future: the dispatch awaiting it is
             // held, not its thread.
+            let mut unsent = Unsent {
+                write: Some(client_write),
+                pv,
+                begun: false,
+                reactor: reactor.clone(),
+            };
             let forward: WriteForward = Box::new(move |done| {
+                unsent.begun = true;
                 Box::pin(async move {
                     let (dbr_type, value) = match &write {
                         PvWrite::Value(value) => (value.dbr_type() as u16, value),
@@ -4137,6 +4157,7 @@ fn build_write_hook(
                     let Some(done) = done else {
                         let sent = channel.put_as_dbr_nowait(dbr_type, value).await;
                         let ok = sent.is_ok();
+                        let client_write = unsent.end();
                         reactor.spawn(async move {
                             client_write.record(ok, replaced.await).await;
                         });
@@ -4146,12 +4167,14 @@ fn build_write_hook(
                     {
                         Ok(completion) => completion,
                         Err(e) => {
+                            let client_write = unsent.end();
                             reactor.spawn(async move {
                                 client_write.record(false, replaced.await).await;
                             });
                             return Err(e);
                         }
                     };
+                    let client_write = unsent.end();
                     reactor.spawn(async move {
                         let result = completion.await;
                         // The client waits, and a get the put has passed
@@ -4287,6 +4310,35 @@ impl ClientWrite {
             audit,
         )
         .await;
+    }
+}
+
+/// A write its [`WriteForward`] has yet to send. Let go before
+/// [`Self::end`], it is logged as failed, unless a PV still served let it go
+/// uncalled: that postponed it, and the CA server runs the request again.
+struct Unsent {
+    write: Option<ClientWrite>,
+    pv: Weak<ProcessVariable>,
+    begun: bool,
+    reactor: epics_base_rs::runtime::task::Reactor,
+}
+
+impl Unsent {
+    fn end(mut self) -> ClientWrite {
+        self.write.take().expect("only the end takes it")
+    }
+}
+
+impl Drop for Unsent {
+    fn drop(&mut self) {
+        let Some(write) = self.write.take() else {
+            return;
+        };
+        // Runs under the locks of the PV's removal: `is_destroyed` takes none.
+        if self.begun || self.pv.upgrade().is_none_or(|pv| pv.is_destroyed()) {
+            self.reactor
+                .spawn(async move { write.log(WriteAudit::Forwarded { ok: false }).await });
+        }
     }
 }
 
@@ -10613,6 +10665,134 @@ ASG(NewGroup) {
                 .ends_with(" 2 old=shut OK")
         );
         mgr.shutdown().await;
+    }
+
+    /// Every put to a PV not ready is logged once: those it holds with what
+    /// became of them, sent or let go when it is removed, and the one it
+    /// postpones when it is run again.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_put_the_pv_held_or_postponed_is_logged_once() {
+        use epics_base_rs::server::database::channel_io;
+        use epics_base_rs::server::pv::PutStarted;
+
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let server = CaServer::builder()
+            .port(port)
+            .tcp_port(0)
+            .pv("HELD:pv", EpicsValue::Double(0.0))
+            .build()
+            .await
+            .expect("CA server");
+        tokio::spawn(async move { server.run().await });
+        let dir = tempfile::tempdir().expect("a directory");
+        for readied in [true, false] {
+            let log = dir.path().join(format!("{readied}.log"));
+            let db = Arc::new(PvDatabase::new());
+            let mut mgr = pinned_manager(db.clone()).await;
+            mgr.write_env.putlog = Some(Arc::new(PutLog::new(log.clone())));
+            mgr.write_env.putlog_scope = PutLogScope::AllWrites;
+            let (release_value, release) = epics_base_rs::runtime::sync::oneshot::channel();
+            *mgr.value_gate.lock() = Some(release);
+            mgr.ensure_subscribed(b"HELD:pv", b"HELD:pv", None, 0)
+                .await
+                .expect("subscribes");
+            let pv = db.find_pv("HELD:pv").expect("shadow PV");
+            let target = channel_io::ChannelTarget::SimplePv(pv);
+            let put = async |n: i32| {
+                let started = channel_io::put(
+                    &db,
+                    &target,
+                    channel_io::LongStringMode::Plain,
+                    EpicsValue::Double(n.into()),
+                    n % 2 == 0,
+                    || WriteContext {
+                        peer: "127.0.0.1:40000".into(),
+                        ..Default::default()
+                    },
+                );
+                started.await.expect("the PV is served")
+            };
+            let mut held = Vec::new();
+            let postponed = loop {
+                match put(held.len() as i32).await {
+                    PutStarted::Posted(end) => held.push(end),
+                    PutStarted::Postponed(_) => break held.len(),
+                    _ => panic!("put {} was not held", held.len()),
+                }
+            };
+            let logged = || {
+                let log = std::fs::read_to_string(&log).unwrap_or_default();
+                let mut puts: Vec<_> = log
+                    .lines()
+                    .map(|line| line.split_once(" HELD:pv ").expect("its PV").1.to_owned())
+                    .collect();
+                puts.sort();
+                puts
+            };
+            let lines = |puts: usize, end: &str| {
+                let mut puts: Vec<_> = (0..puts).map(|n| format!("{n} old=? {end}")).collect();
+                puts.sort();
+                puts
+            };
+            if readied {
+                release_value.send(()).expect("the PV waits for its value");
+                until("the held puts are logged", || logged().len() == postponed).await;
+                assert_eq!(logged(), lines(postponed, "OK"));
+                put(postponed as i32).await;
+                until("the postponed put is logged", || logged().len() > postponed).await;
+                mgr.shutdown().await;
+                assert_eq!(logged().len(), postponed + 1, "{:?}", logged());
+            } else {
+                mgr.shutdown().await;
+                assert_eq!(logged(), lines(postponed, "FAILED"));
+            }
+        }
+    }
+
+    /// A put whose sending was begun and given up, as when the client's
+    /// circuit ends while upstream takes no more, is logged as failed.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_put_given_up_while_it_is_sent_is_logged() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let server = CaServer::builder()
+            .port(port)
+            .tcp_port(0)
+            .pv("GIVEN:pv", EpicsValue::Double(0.0))
+            .build()
+            .await
+            .expect("CA server");
+        tokio::spawn(async move { server.run().await });
+        let dir = tempfile::tempdir().expect("a directory");
+        let log = dir.path().join("put.log");
+        let db = Arc::new(PvDatabase::new());
+        let mut mgr = pinned_manager(db.clone()).await;
+        mgr.write_env.putlog = Some(Arc::new(PutLog::new(log.clone())));
+        mgr.write_env.putlog_scope = PutLogScope::AllWrites;
+        mgr.ensure_subscribed(b"GIVEN:pv", b"GIVEN:pv", None, 0)
+            .await
+            .expect("subscribes");
+        let hook = db.find_pv("GIVEN:pv").and_then(|pv| pv.write_hook());
+        let hook = hook.expect("the shadow PV has a write hook");
+        let ctx = WriteContext {
+            peer: "127.0.0.1:40000".into(),
+            ..Default::default()
+        };
+        let forward = hook(EpicsValue::Double(1.0).into(), ctx).await;
+        drop(forward.expect("admitted")(None));
+        mgr.shutdown().await;
+        let log = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.ends_with(" FAILED\n"), "{log}");
     }
 
     /// A read is answered with the units, limits and states upstream has now

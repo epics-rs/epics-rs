@@ -46,7 +46,9 @@ use crate::protocol::*;
 
 use super::circuit_breaker::CircuitBreakerRegistry;
 use super::search_dests::SearchDests;
-use super::types::{ReplySetUp, SearchAttempts, SearchReason, SearchRequest, SearchResponse};
+use super::types::{
+    ReplySetUp, ReportsUnderWay, SearchAttempts, SearchReason, SearchRequest, SearchResponse,
+};
 use epics_libcom_rs::cfmt::CFloat;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -862,6 +864,9 @@ struct SearchEngineState {
     /// after the connect handshake. Only `Cancel` clears it. Bounded at
     /// `MULTIPLY_DEFINED_RESOLVED_CAP` to cap memory.
     resolved: HashMap<u32, Resolved>,
+    /// Kept apart from `resolved`, which a reconnect clears while a report
+    /// may still wait for its callback.
+    reports_under_way: ReportsUnderWay,
     /// EPICS_CA_SERVER_PORT at engine start (C `udpiiu::serverPort`): the
     /// port a reply older than CA 4.5 is dialled at.
     server_port: u16,
@@ -882,7 +887,8 @@ struct Resolved {
     /// One IOC on several interfaces answers one search once per path;
     /// libca warns once for it, so each server is reported once. A server
     /// past [`MULTIPLY_DEFINED_REPORTED_CAP`] is reported on every reply,
-    /// as libca reports them all.
+    /// as libca reports them all. A reply that comes while the channel has a
+    /// report under way is only logged, and leaves its server unrecorded.
     reported: Vec<SocketAddr>,
 }
 
@@ -919,6 +925,7 @@ impl SearchEngineState {
             dgram_seq: 0,
             ignored_servers: super::epics_rs_client_ignore().into_iter().collect(),
             resolved: HashMap::new(),
+            reports_under_way: ReportsUnderWay::default(),
             server_port: epics_base_rs::runtime::net::ca_server_port(),
         }
     }
@@ -2108,7 +2115,6 @@ async fn serve_nameserver_circuit<R, W>(
     queue: &mut NameQueue,
     replies: &NameReplies,
     mut came_back: Option<std::sync::Arc<tokio::sync::Notify>>,
-    conn_tmo: Duration,
 ) -> NameserverCircuitEnd
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -2884,9 +2890,6 @@ fn handle_search_response(
                 // for the channel's connected lifetime.
                 if let Some(resolved) = state.resolved.get_mut(&cid) {
                     if resolved.server != server_addr && !resolved.reported.contains(&server_addr) {
-                        if resolved.reported.len() < MULTIPLY_DEFINED_REPORTED_CAP {
-                            resolved.reported.push(server_addr);
-                        }
                         let pv_name = resolved.pv_name.clone();
                         let prev_addr = resolved.server;
                         tracing::warn!(
@@ -2898,19 +2901,25 @@ fn handle_search_response(
                             "Channel multiply defined: PV is also hosted on a second server"
                         );
                         metrics::counter!("ca_client_multiply_defined_pv_total").increment(1);
-                        // dispatch ECA_DBLCHNL via the
-                        // exception-handler path so library users
-                        // who registered a `set_exception_handler`
-                        // (the documented analog of libca
-                        // `ca_add_exception_event`) see this
-                        // condition. The coordinator translates the
-                        // SearchResponse into a CaException of kind
-                        // ServerError with status=ECA_DBLCHNL.
-                        let _ = response_tx.send(SearchResponse::MultiplyDefined {
-                            pv_name,
-                            prev_addr,
-                            new_addr: server_addr,
-                        });
+                        if let Some(under_way) = state.reports_under_way.start(cid) {
+                            if resolved.reported.len() < MULTIPLY_DEFINED_REPORTED_CAP {
+                                resolved.reported.push(server_addr);
+                            }
+                            // dispatch ECA_DBLCHNL via the
+                            // exception-handler path so library users
+                            // who registered a `set_exception_handler`
+                            // (the documented analog of libca
+                            // `ca_add_exception_event`) see this
+                            // condition. The coordinator translates the
+                            // SearchResponse into a CaException of kind
+                            // ServerError with status=ECA_DBLCHNL.
+                            let _ = response_tx.send(SearchResponse::MultiplyDefined {
+                                pv_name,
+                                prev_addr,
+                                new_addr: server_addr,
+                                under_way,
+                            });
+                        }
                     }
                 }
 
@@ -6391,7 +6400,6 @@ mod tests {
                 &mut NameQueue::new(outgoing_rx),
                 &replies,
                 None,
-                conn_tmo,
             )
             .await
         });
@@ -6450,7 +6458,6 @@ mod tests {
                 &mut NameQueue::new(outgoing_rx),
                 &replies,
                 None,
-                conn_tmo,
             )
             .await
         });
@@ -6513,7 +6520,6 @@ mod tests {
                 &mut NameQueue::new(outgoing_rx),
                 &replies,
                 None,
-                conn_tmo,
             )
             .await;
             (end, Instant::now())
@@ -7185,7 +7191,6 @@ mod tests {
                 &mut NameQueue::new(outgoing_rx),
                 &replies,
                 None,
-                conn_tmo,
             )
             .await;
             (end, Instant::now())
@@ -7673,6 +7678,7 @@ mod tests {
         let mut state = SearchEngineState::new();
         let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<SearchResponse>();
         schedule_initial(&mut state, cid, "DBL:PV");
+        let mut reported = Vec::new();
         for server in [server_a, server_b, server_b, server_c, server_c, server_b] {
             handle_tcp_response(
                 &mut state,
@@ -7681,19 +7687,17 @@ mod tests {
                 circuit_up_now(),
                 &resp_tx,
             );
-        }
-        let mut reported = Vec::new();
-        while let Ok(response) = resp_rx.try_recv() {
-            match response {
-                SearchResponse::Found { server_addr, .. } => assert_eq!(server_addr, server_a),
-                SearchResponse::MultiplyDefined {
+            match resp_rx.try_recv() {
+                Ok(SearchResponse::Found { server_addr, .. }) => assert_eq!(server_addr, server_a),
+                Ok(SearchResponse::MultiplyDefined {
                     prev_addr,
                     new_addr,
                     ..
-                } => {
+                }) => {
                     assert_eq!(prev_addr, server_a);
                     reported.push(new_addr);
                 }
+                Err(_) => {}
             }
         }
         assert_eq!(reported, vec![server_b, server_c]);
@@ -7713,6 +7717,7 @@ mod tests {
         let replies = std::iter::once(server_a)
             .chain((0..1000).map(other))
             .chain([other(0), other(999)]);
+        let mut reported = Vec::new();
         for server in replies {
             handle_tcp_response(
                 &mut state,
@@ -7721,19 +7726,149 @@ mod tests {
                 circuit_up_now(),
                 &resp_tx,
             );
+            if let Ok(SearchResponse::MultiplyDefined { new_addr, .. }) = resp_rx.try_recv() {
+                reported.push(new_addr);
+            }
         }
         assert_eq!(
             state.resolved[&cid].reported.len(),
             MULTIPLY_DEFINED_REPORTED_CAP
         );
-        let mut reported = Vec::new();
-        while let Ok(response) = resp_rx.try_recv() {
-            if let SearchResponse::MultiplyDefined { new_addr, .. } = response {
-                reported.push(new_addr);
-            }
-        }
         let expected: Vec<_> = (0..1000).map(other).chain([other(999)]).collect();
         assert_eq!(reported, expected);
+    }
+
+    /// Counts the warnings of the thread that runs under it.
+    #[derive(Clone, Default)]
+    struct Warnings(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            *meta.level() == tracing::Level::WARN
+        }
+        fn event(&self, _: &tracing::Event<'_>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A channel's replies queue one report until its callback has run,
+    /// whatever servers they name and whether the channel reconnects
+    /// meanwhile; the others are logged, and reported when they answer again.
+    #[test]
+    fn a_channel_has_one_report_under_way() {
+        let warnings = Warnings::default();
+        // Two, because with one alone tracing turns a callsite off for good that
+        // the thread of another test reaches first.
+        let log = [(); 2].map(|()| tracing::Dispatch::new(warnings.clone()));
+        let server_a: SocketAddr = "10.0.0.1:5064".parse().unwrap();
+        let other = |i: u16| SocketAddr::from(([10, 1, (i >> 8) as u8, i as u8], 5064));
+        let mut state = SearchEngineState::new();
+        let mut reports_of = |found: Option<u32>, replies: &[(u32, SocketAddr)]| {
+            let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<SearchResponse>();
+            if let Some(cid) = found {
+                schedule_initial(&mut state, cid, "DBL:PV");
+            }
+            tracing::dispatcher::with_default(&log[0], || {
+                for &(cid, server) in found.map(|cid| (cid, server_a)).iter().chain(replies) {
+                    handle_tcp_response(
+                        &mut state,
+                        &search_reply(cid, server),
+                        server,
+                        circuit_up_now(),
+                        &resp_tx,
+                    );
+                }
+            });
+            let (mut servers, mut under_way) = (Vec::new(), Vec::new());
+            while let Ok(response) = resp_rx.try_recv() {
+                if let SearchResponse::MultiplyDefined {
+                    new_addr,
+                    under_way: report,
+                    ..
+                } = response
+                {
+                    servers.push(new_addr);
+                    under_way.push(report);
+                }
+            }
+            (servers, under_way)
+        };
+
+        let flood: Vec<_> = (0..1000).map(|i| (1, other(i))).collect();
+        let (servers, first) = reports_of(Some(1), &flood);
+        assert_eq!(servers, [other(0)]);
+        assert_eq!(warnings.0.load(std::sync::atomic::Ordering::Relaxed), 1000);
+        let (servers, _of_two) = reports_of(Some(2), &[(2, other(0))]);
+        assert_eq!(servers, [other(0)], "of another channel");
+        let (servers, _) = reports_of(Some(1), &[(1, other(0))]);
+        assert_eq!(servers, [], "reconnected, the callback still to run");
+        drop(first);
+        let (servers, _second) = reports_of(None, &[(1, other(0)), (1, other(5))]);
+        assert_eq!(servers, [other(0)]);
+    }
+
+    /// A burst of replies from two servers costs no channel its report, with
+    /// none of the callbacks run yet. Past [`MULTIPLY_DEFINED_RESOLVED_CAP`]
+    /// it is as many as the channels still on record when the second server
+    /// answers.
+    #[test]
+    fn a_burst_from_two_servers_is_reported_for_every_channel() {
+        type Answer =
+            fn(&mut SearchEngineState, &[u8], SocketAddr, &mpsc::UnboundedSender<SearchResponse>);
+        let over_tcp: Answer = |state, reply, server, responses| {
+            handle_tcp_response(state, reply, server, circuit_up_now(), responses);
+        };
+        let over_udp: Answer = |state, reply, server, responses| {
+            handle_udp_response(state, reply, server, responses);
+        };
+        let servers = ["10.0.0.1:5064", "10.0.0.2:5064"].map(|s| s.parse::<SocketAddr>().unwrap());
+        for (answer, channels, by_turns) in [over_tcp, over_udp]
+            .into_iter()
+            .flat_map(|answer| [(answer, 1000), (answer, 10_000)])
+            .flat_map(|(answer, channels)| [(answer, channels, true), (answer, channels, false)])
+        {
+            let mut state = SearchEngineState::new();
+            let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<SearchResponse>();
+            for cid in 0..channels {
+                schedule_initial(&mut state, cid, &format!("DBL:PV{cid}"));
+            }
+            let replies: Vec<_> = if by_turns {
+                (0..channels)
+                    .flat_map(|cid| servers.map(|server| (cid, server)))
+                    .collect()
+            } else {
+                servers
+                    .iter()
+                    .flat_map(|&server| (0..channels).map(move |cid| (cid, server)))
+                    .collect()
+            };
+            for (cid, server) in replies {
+                answer(&mut state, &search_reply(cid, server), server, &resp_tx);
+            }
+            let mut waiting = Vec::new();
+            while let Ok(response) = resp_rx.try_recv() {
+                if let SearchResponse::MultiplyDefined { .. } = response {
+                    waiting.push(response);
+                }
+            }
+            let expected = if by_turns {
+                channels as usize
+            } else {
+                MULTIPLY_DEFINED_RESOLVED_CAP.min(channels as usize)
+            };
+            assert_eq!(
+                waiting.len(),
+                expected,
+                "{channels} channels, by turns: {by_turns}"
+            );
+        }
     }
 
     /// A UDP SEARCH reply that arrives WITHOUT a

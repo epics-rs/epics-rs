@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -827,6 +827,16 @@ impl Default for ExceptionHook {
 /// ([`dispatch_circuit_exception`]).
 pub(crate) fn dispatch_exception(slot: &CaExceptionSlot, exc: CaException) {
     slot.lane.run(slot.raise(exc));
+}
+
+/// [`dispatch_exception`] for a multiply-defined report, which is
+/// `under_way` until its callback has run.
+pub(crate) fn dispatch_report(slot: &CaExceptionSlot, exc: CaException, under_way: ReportUnderWay) {
+    let raise = slot.raise(exc);
+    slot.lane.run(move || {
+        raise();
+        drop(under_way);
+    });
 }
 
 /// [`dispatch_exception`] for an exception circuit `queue` raises, after
@@ -2799,7 +2809,38 @@ pub(crate) enum SearchResponse {
         pv_name: PvString,
         prev_addr: SocketAddr,
         new_addr: SocketAddr,
+        under_way: ReportUnderWay,
     },
+}
+
+/// The channels with a multiply-defined report on its way from the search
+/// reply to its callback. libca raises the report in the thread that reads
+/// the replies, so its callback holds the next one back; here the reader
+/// goes on, and a server's replies would queue reports without end.
+#[derive(Clone, Default)]
+pub(crate) struct ReportsUnderWay(Arc<parking_lot::Mutex<HashSet<u32>>>);
+
+impl ReportsUnderWay {
+    /// Start the report of channel `cid`, unless it has one under way.
+    pub(crate) fn start(&self, cid: u32) -> Option<ReportUnderWay> {
+        self.0.lock().insert(cid).then(|| ReportUnderWay {
+            cid,
+            channels: self.clone(),
+        })
+    }
+}
+
+/// A channel's one report; dropped once its callback has run, or with the
+/// queue it waited in.
+pub(crate) struct ReportUnderWay {
+    cid: u32,
+    channels: ReportsUnderWay,
+}
+
+impl Drop for ReportUnderWay {
+    fn drop(&mut self) {
+        self.channels.0.lock().remove(&self.cid);
+    }
 }
 
 // --- Transport Manager messages ---
@@ -3295,5 +3336,29 @@ mod peer_name_tests {
         let a: SocketAddr = "192.0.2.9:5064".parse().unwrap();
         assert_eq!(peer_resolved_name(a).await, b"192.0.2.9:5064");
         assert_eq!(crate::hostname::NAME_LOOKUP.worker_count(), 1);
+    }
+
+    /// A channel's report is under way until its callback has run, if only to
+    /// a panic.
+    #[test]
+    fn a_report_is_under_way_until_its_callback_has_run() {
+        let addr: std::net::SocketAddr = "10.0.0.1:5064".parse().unwrap();
+        for panics in [false, true] {
+            let slot = CaExceptionSlot::default();
+            let reports = ReportsUnderWay::default();
+            let (free_tx, free_rx) = std::sync::mpsc::channel();
+            let seen = reports.clone();
+            slot.replace(Arc::new(move |_exc: &CaException| {
+                free_tx.send(seen.start(7).is_some()).unwrap();
+                assert!(!panics, "the handler's own");
+            }));
+            dispatch_report(
+                &slot,
+                multiply_defined_pv_exception("DBL:PV".into(), addr, addr),
+                reports.start(7).expect("the first report"),
+            );
+            assert_eq!(free_rx.try_recv(), Ok(false), "in its callback");
+            assert!(reports.start(7).is_some(), "after its callback");
+        }
     }
 }

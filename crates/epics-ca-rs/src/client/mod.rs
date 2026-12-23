@@ -4727,10 +4727,12 @@ async fn run_coordinator(
                         pv_name,
                         prev_addr,
                         new_addr,
+                        under_way,
                     } => {
-                        types::dispatch_exception(
+                        types::dispatch_report(
                             &exception_slot,
                             types::multiply_defined_pv_exception(pv_name, prev_addr, new_addr),
+                            under_way,
                         );
                     }
                 }
@@ -9889,6 +9891,7 @@ mod review_race_tests {
                     pv_name: PROBE_PV.into(),
                     prev_addr: addr(),
                     new_addr: addr(),
+                    under_way: types::ReportsUnderWay::default().start(PROBE).unwrap(),
                 })
                 .unwrap();
             self.event_tx

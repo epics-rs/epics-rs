@@ -23,6 +23,8 @@ Discovery and network
 Access rights
 
 - Field access levels (ASL) come from the `.dbd`, as in C; every field counted as ASL 0. An access file with only `RULE(0,WRITE)` no longer opens ASL 1 fields such as `HOPR`: add `RULE(1,WRITE)` where those puts are wanted.
+- An access rule with an empty `METHOD()` or `AUTHORITY()`, also one that a macro left empty, grants nothing, as in C, and a warning names it; it granted to every client. Name the method, or take the clause out.
+- An `INP` of an access file may name a PV of another IOC, an array, a subscript, `$` or a filter, as in C. Such an input stayed invalid, so its CALC rules never granted: read the file for rules that can hold now. A server without a CA client names each `INP` it cannot open.
 - CA gateway: its own PVs (`quitFlag`, `newAsFlag`, statistics) follow the pvlist's group and level. Without an access file, with a bare `gateway:.* ALLOW`, or with `--read-only`, puts to them are refused: give them a group, as in `gateway:.* ALLOW Operators 1`, that has WRITE in the access file.
 - CA gateway: `gateway.access` and `gateway.command` in the working directory are read by default, as `gateway.pvlist` was, and one that cannot be read stops the start. Start the gateway in a directory without stray files, or name the files.
 - CA gateway: at a reload, a broken or missing access file or pvlist refuses every client until both are good; the good one alone was served. Check both files before you reload.
@@ -79,6 +81,7 @@ Command lines
 - Database: `IocBuilder::build` opens every link, as `iocInit` does. A link set registered after it no longer serves a link the build refused: give it to `register_link_type`. `PvDatabase::initialize_link_locality` opens only links no build opened.
 - Database: `ProcessCompletion::Async` holds a `PutCallback`, awaited as the receiver was; `DeferredNotify` and `DeferredNotifyPut` hold `notify` in place of `completion`. `PvDatabase::cancel_unanswerable_notify` is removed: dropping the `PutCallback` cancels the put, also one from `put_record_field_from_ca` that waits in a record's queue. A caller that does not wait uses `put_record_field_from_ca_no_notify`.
 - Access security: `InpEvent` gains `Pva { reading, number }`.
+- Access security: `AccessRule::method` and `authority` are a `CredentialClause`, and `inp_link_target` is removed.
 - libcom: needs tokio 1.54 or later: `cargo update -p tokio`.
 - PVA data: `encode_pv_request_value`, `EncodePvRequest::encode_pv_request`, `encode_pv_field`, `encode_pv_field_with_bitset` and `RawPvRequest::encode` return a `Result`. `pvdata::encode::TypeCache` is a struct, and `CachedType` has no `height` and `nodes`. `ValueDescMismatch` gains `UntypedAny`.
 - PVA server: `SharedPV::on_put` handlers take a marked `pvdata::Value`: post it with `post_value`. `attach_channel` and `detach_channel` take a `ChannelControl`. After `SharedPV::close` a monitor is told Disconnected and connects again, where it was told Finished; `SharedSource::remove` disconnects clients.
@@ -146,6 +149,12 @@ Command lines
 - Database: a CHAR or UCHAR read through a CA link is signed, as in C: 200 reads as -56, where 0.38.2 read 200. Clients such as caget-rs and the gateway read it as before.
 - scalcout: `INAA`..`INLL` read a CHAR or UCHAR waveform of more than one element as text also when it holds one character: "h" over a CA link gave "104", and over a DB link a UCHAR gave nothing. One of NELM 1 still reads as its number, as in C.
 - Plain PVs without a record: two clients' puts to different fields of one PV no longer undo each other.
+- Access security: a client's rights under a name end when the record, alias or PV behind it is replaced; it kept the write access it had to the one before.
+- Database: `record("#","AL")` and `dbDeleteRecord AL` delete an alias, as in C. They did nothing, and a later `record(ai,"AL")` wrote its fields into the record behind the alias.
+- PVA server and QSRV: when an alias is deleted, the channels opened by it end, and so do those of a group when the record or alias of a member goes; a put that runs is answered first, also when it fails. Their monitors stayed on the old record while a put reached the new one. A group with a member that is gone answers no search until the name finds a record again.
+- iocsh: `dbLoadTemplate` keeps the quotes in a row's value, so a JSON link with strings in it loads; that row and all rows after it failed.
+- iocsh: `epicsEnvSet` with an empty name, or one with `=`, prints an error as in C and the script goes on; it ended the IOC. `iocshRun` uses its macros. ^C and ^\ while `system` runs a command end that command and not the IOC. On Windows, quotes in the line reach the command: `system 'dir "C:\Program Files"'`.
+- Sequencer programs and `DbChannel`: `get_i16` of a wider integer keeps its low 16 bits, as in C; 70000 and a USHORT of 0x8001 both gave 32767.
 - caputlog-rs and libcom: put log lines keep their order when the log is started anew, and a `scanOnce` request made while the worker stops is no longer lost.
 - Tools: camonitor-rs prints a PV's lines in order (tokio backend); a closed stdout ends a tool without a panic; values that are not UTF-8, hexadecimal indexes and rounded times print as in C. `softioc-rs -d=x.db` means what it does in C.
 - procserv-rs: `--oneshot`, `^T` and the hold-off follow one rule; a child has 0.5 s to act on `--killsig` before SIGKILL; `unix:` socket permissions are as in C; the TCP port is free after a restart although a grandchild lives; a terminal that does not read no longer stops the child's output; SIGHUP reopens the log file; the pid file is written once signals are handled.
@@ -162,8 +171,9 @@ Command lines
 - CA server: `CaServer::run_without_signals`, for a program that answers SIGTERM and SIGINT itself.
 - CA: `CaClient::shutdown_bound`, `GatewayServer::shutdown_bound` and `DnsUpdater::shutdown`.
 - Database: `PvDatabase::reopen_simple_pv` and `set_whole_name_resolver`.
+- PVA server: `server::Openings` and `PvDatabase::find_opening`, with which a source of your own ends a channel with the name it was opened by.
 - iocsh: `pvxsi`.
-- libcom: `iface_indexes`, `Getopt::options` and `install_console_subscriber_from`.
+- libcom: `iface_indexes`, `runtime::env::unset`, `Getopt::options` and `install_console_subscriber_from`.
 
 ### Performance
 

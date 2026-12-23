@@ -14,7 +14,7 @@ use std::task::Poll;
 
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::log::errlog_printf;
-use epics_base_rs::runtime::task::{CallbackPriority, spawn_background};
+use epics_base_rs::runtime::task::{CallbackPriority, requeue_background, spawn_background};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::event_queue::EventReader;
 use epics_base_rs::server::pv::{MonitorEvent, SubscribeRefused};
@@ -257,6 +257,9 @@ struct Delivery {
     readers: Vec<EventReader>,
     records: Vec<Arc<RecordCell>>,
     closed: [bool; MAX_SCALER_CHANNELS],
+    /// The input asked first, the one behind the last served: one that never
+    /// stops posting takes turns with the others.
+    first: usize,
     db: Arc<PvDatabase>,
 }
 
@@ -281,16 +284,20 @@ impl Delivery {
         let zero = self.inputs.zero.notified();
         let mut zero = std::pin::pin!(zero);
         let (readers, closed) = (&mut self.readers, &mut self.closed);
+        let first = &mut self.first;
         std::future::poll_fn(|cx| {
             if zero.as_mut().poll(cx).is_ready() {
                 return Poll::Ready(Next::Zero);
             }
-            for (i, reader) in readers.iter_mut().enumerate() {
+            for i in (*first..readers.len()).chain(0..*first) {
                 if closed[i] {
                     continue;
                 }
-                match reader.poll_recv(cx) {
-                    Poll::Ready(Some(ev)) => return Poll::Ready(Next::Event(i, ev)),
+                match readers[i].poll_recv(cx) {
+                    Poll::Ready(Some(ev)) => {
+                        *first = i + 1;
+                        return Poll::Ready(Next::Event(i, ev));
+                    }
                     Poll::Ready(None) => closed[i] = true,
                     Poll::Pending => {}
                 }
@@ -342,6 +349,8 @@ impl Delivery {
         self.inputs.delivered.send_modify(|n| *n += 1);
     }
 
+    /// One post a turn: C takes them on the CA client's thread, not on the
+    /// band the scaler's own callback runs on.
     async fn run(mut self) {
         loop {
             match self.next().await {
@@ -356,6 +365,7 @@ impl Delivery {
                     self.inputs.delivered.send_modify(|n| *n += 1);
                 }
             }
+            requeue_background().await;
         }
     }
 }
@@ -526,6 +536,7 @@ impl SoftScalerPorts {
                 readers: inputs,
                 records,
                 closed: [false; MAX_SCALER_CHANNELS],
+                first: 0,
                 db: Arc::clone(db),
             };
             spawn_background(CallbackPriority::Medium, delivery.run());

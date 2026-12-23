@@ -413,8 +413,9 @@ impl DeviceDone {
         band: RecordBand,
         generation: Arc<AtomicU64>,
     ) -> Self {
-        DeviceDone(crate::runtime::background::CallbackCell::new(
-            DeviceReentry {
+        DeviceDone(crate::runtime::background::CallbackCell::new_cyclic(
+            |cell| DeviceReentry {
+                cell: cell.clone(),
                 db,
                 name,
                 band,
@@ -459,7 +460,7 @@ impl DeviceDone {
     /// (`aoRecord.c:585`).
     pub(crate) fn complete_after(&self, delay: std::time::Duration) {
         let done = self.clone();
-        // The task is C's ProcessCallback, so it drains the pass itself.
+        // The task is C's ProcessCallback, so it runs the pass itself.
         self.database()
             .spawn_callback_after(self.priority(), delay, async move {
                 done.complete_now();
@@ -477,29 +478,22 @@ impl DeviceDone {
 
     /// One pass per request, in order, as C's asyn callback processes the
     /// record once per callback (devMcaAsyn.c:357-382). Only the first pass
-    /// owed to an idle cell requests a run, and that run drains every pass
-    /// owed until none is: one at a time on one worker, as C runs them on
-    /// the port thread, however many workers the band has.
+    /// owed to an idle cell requests a run, and each run requests the next
+    /// pass's: one at a time, as C runs them on the port thread, however many
+    /// workers the band has.
     fn owe(&self, priority: crate::runtime::task::CallbackPriority, completion: Completion) {
         let body = self.0.body();
-        // Judged before it is owed: a run already draining the cell takes
-        // what it finds owed, admitted or not.
-        if !admits_cell_request(&body.db) || !self.push(completion) {
-            return;
-        }
-        if crate::runtime::task::request_cell(priority, &self.0).is_err() {
-            // Only `NotInit`: no run will drain them, so the next pass owed
-            // requests afresh.
-            let mut owed = body.owed.lock().unwrap();
-            *owed = Owed::default();
-            body.pending.store(0, Ordering::Release);
+        // Judged before it is owed: the runs take what they find owed,
+        // admitted or not.
+        if admits_cell_request(&body.db) && self.push(completion) {
+            DeviceReentry::request(&self.0, priority);
         }
     }
 
     /// [`Self::complete`] on the calling thread, for a callback that runs
     /// the record's `process()` itself before it goes on (StreamEpics.cc
-    /// `recordProcessCallback`). The caller holds no lock set. A run already
-    /// draining the cell on another thread takes this pass after its own.
+    /// `recordProcessCallback`). The caller holds no lock set. A pass owed
+    /// already leaves this one to a run after its own, on the record's band.
     pub fn complete_now(&self) {
         use crate::runtime::background::CallbackBody;
         if self.push(Completion::Write) {
@@ -510,8 +504,8 @@ impl DeviceDone {
     /// [`Self::reprocess`] on the calling thread: C devMcaAsyn's port-thread
     /// callback, which runs `dbScanLock; process; dbScanUnlock` itself
     /// (devMcaAsyn.c:359-361, :381-383) and so never meets a full band. The
-    /// caller holds no lock set. A run already draining the cell on another
-    /// thread takes this pass after its own.
+    /// caller holds no lock set. A pass owed already leaves this one to a run
+    /// after its own, on the record's band.
     pub fn reprocess_now(&self) {
         use crate::runtime::background::CallbackBody;
         if self.push(Completion::Read) {
@@ -520,7 +514,7 @@ impl DeviceDone {
     }
 
     /// Owe `completion`; true when the cell was idle, so the caller owns
-    /// the run that drains it.
+    /// the run that takes it.
     fn push(&self, completion: Completion) -> bool {
         let body = self.0.body();
         let mut owed = body.owed.lock().unwrap();
@@ -667,6 +661,7 @@ impl<'a> DeviceDoneSource<'a> {
 
 /// The body of a [`DeviceDone`].
 struct DeviceReentry {
+    cell: std::sync::Weak<crate::runtime::background::CallbackCell<Self>>,
     db: std::sync::Weak<super::PvDatabaseInner>,
     name: RecordName,
     band: RecordBand,
@@ -676,8 +671,25 @@ struct DeviceReentry {
     epoch: AtomicU64,
     owed: std::sync::Mutex<Owed>,
     /// Passes owed and not yet run to their end, counted under `owed` after
-    /// the push: nonzero is the one run that drains them.
+    /// the push: nonzero is the one run that takes the oldest.
     pending: std::sync::atomic::AtomicUsize,
+}
+
+impl DeviceReentry {
+    /// Queue the run of the oldest pass owed.
+    fn request(
+        cell: &Arc<crate::runtime::background::CallbackCell<Self>>,
+        priority: crate::runtime::task::CallbackPriority,
+    ) {
+        if crate::runtime::task::request_cell(priority, cell).is_err() {
+            // Only `NotInit`: no run will take them, so the next pass owed
+            // requests afresh.
+            let body = cell.body();
+            let mut owed = body.owed.lock().unwrap();
+            *owed = Owed::default();
+            body.pending.store(0, Ordering::Release);
+        }
+    }
 }
 
 impl crate::runtime::background::CallbackBody for DeviceReentry {
@@ -686,28 +698,29 @@ impl crate::runtime::background::CallbackBody for DeviceReentry {
             return;
         };
         let db = PvDatabase { inner };
-        loop {
-            // Counted after it was pushed, so the run owed a pass finds it.
-            let completion = self.owed.lock().unwrap().pop().expect("a pass owed");
-            match completion {
-                Completion::Write => {
-                    let _ = db.complete_async_write(&self.name);
-                }
-                Completion::Put => db.complete_async_put(&self.name),
-                Completion::Read => {
-                    if let Some(rec) = db.get_record_no_resolve(&self.name) {
-                        let _ = db.reenter_if_current(
-                            ProcessTarget::Resolved(&self.name, &rec),
-                            &self.generation,
-                            self.epoch.load(Ordering::Acquire),
-                        );
-                    }
+        // Counted after it was pushed, so the run owed a pass finds it.
+        let completion = self.owed.lock().unwrap().pop().expect("a pass owed");
+        match completion {
+            Completion::Write => {
+                let _ = db.complete_async_write(&self.name);
+            }
+            Completion::Put => db.complete_async_put(&self.name),
+            Completion::Read => {
+                if let Some(rec) = db.get_record_no_resolve(&self.name) {
+                    let _ = db.reenter_if_current(
+                        ProcessTarget::Resolved(&self.name, &rec),
+                        &self.generation,
+                        self.epoch.load(Ordering::Acquire),
+                    );
                 }
             }
-            // A pass owed while this one ran requested no run: it is ours.
-            if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
-                return;
-            }
+        }
+        // A pass owed while this one ran requested no run: its run is ours
+        // to request.
+        if self.pending.fetch_sub(1, Ordering::AcqRel) != 1
+            && let Some(cell) = self.cell.upgrade()
+        {
+            Self::request(&cell, self.band.priority());
         }
     }
 }
@@ -14496,6 +14509,47 @@ mod write_done_prio_tests {
         let held = rec.write();
         assert_eq!(held.common.prio, 2);
         assert_eq!(cell.priority(), CallbackPriority::High);
+    }
+}
+
+#[cfg(test)]
+mod device_reentry_tests {
+    use std::sync::atomic::Ordering;
+
+    use crate::runtime::task::{CallbackPriority, spawn_background};
+    use crate::server::database::PvDatabase;
+    use crate::server::records::ao::AoRecord;
+
+    #[epics_macros_rs::epics_test]
+    async fn the_second_pass_owed_runs_behind_what_the_band_has_queued() {
+        crate::runtime::task::background_arm();
+        let db = PvDatabase::new();
+        db.add_record("P:AO", Box::new(AoRecord::new(0.0)))
+            .await
+            .unwrap();
+        db.scan_control().run();
+        let done = db.get_record("P:AO").unwrap().read().device_done.clone();
+        let band = done.priority();
+        let pending = |band: CallbackPriority| {
+            let done = done.clone();
+            spawn_background(band, async move {
+                done.0.body().pending.load(Ordering::Acquire)
+            })
+        };
+
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        drop(spawn_background(band, async move {
+            started_tx.send(()).unwrap();
+            let _ = held.recv();
+        }));
+        started.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        done.reprocess(band);
+        done.reprocess(band);
+        let behind = pending(band);
+        drop(release);
+        assert_eq!(behind.await.unwrap(), 1);
+        assert_eq!(pending(band).await.unwrap(), 0);
     }
 }
 

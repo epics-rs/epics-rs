@@ -465,10 +465,18 @@ pub struct CallbackCell<B> {
 impl<B: CallbackBody> CallbackCell<B> {
     /// A cell running `body`, idle. Allocated here, once, by its owner.
     pub fn new(body: B) -> Arc<Self> {
-        Arc::new(CallbackCell {
+        Self::new_cyclic(|_| body)
+    }
+
+    /// [`new`](Self::new) for a body that requests its own cell: a run serves
+    /// one of its waiting items and requests the next, which goes behind what
+    /// the band has queued meanwhile, as each item's own `callbackRequest`
+    /// does in C.
+    pub fn new_cyclic(body: impl FnOnce(&std::sync::Weak<Self>) -> B) -> Arc<Self> {
+        Arc::new_cyclic(|cell| CallbackCell {
             queued: AtomicBool::new(false),
             delayed: CellTimer::new(),
-            body,
+            body: body(cell),
         })
     }
 
@@ -3661,6 +3669,58 @@ mod tests {
             pool.stop();
             assert!(ran.load(Ordering::SeqCst), "{workers} workers");
         }
+    }
+
+    /// Takes one item a run and requests the next one's.
+    struct Turns {
+        cell: std::sync::Weak<CallbackCell<Turns>>,
+        band: CallbackHandle,
+        left: AtomicUsize,
+        order: mpsc::Sender<&'static str>,
+    }
+
+    impl CallbackBody for Turns {
+        fn run(&self) {
+            self.order.send("item").unwrap();
+            if self.left.fetch_sub(1, Ordering::SeqCst) > 1 {
+                let cell = self.cell.upgrade().unwrap();
+                self.band
+                    .request_cell(CallbackPriority::Low, &cell)
+                    .unwrap();
+            }
+        }
+    }
+
+    /// A cell that requests itself for each item left goes behind what the
+    /// band has queued, and every item runs before `callbackStop` returns.
+    #[test]
+    fn a_cell_taking_turns_alternates_with_the_band_and_ends_before_the_stop() {
+        let pool = CallbackPool::with_config(8, 1);
+        let gate = hold_worker(&pool);
+        let (order_tx, order) = mpsc::channel();
+        let turns = CallbackCell::new_cyclic(|cell| Turns {
+            cell: cell.clone(),
+            band: pool.handle(),
+            left: AtomicUsize::new(3),
+            order: order_tx.clone(),
+        });
+        pool.request_cell(CallbackPriority::Low, &turns).unwrap();
+        for _ in 0..2 {
+            let (handle, order) = (pool.handle(), order_tx.clone());
+            let again = Box::new(move || {
+                order.send("other").unwrap();
+                let last = Box::new(move || order.send("last").unwrap());
+                handle.request(CallbackPriority::Low, last).unwrap();
+            });
+            pool.request(CallbackPriority::Low, again).unwrap();
+        }
+        drop(gate);
+        pool.stop();
+        let ran: Vec<_> = order.try_iter().collect();
+        assert_eq!(
+            ran,
+            ["item", "other", "other", "item", "last", "last", "item"]
+        );
     }
 
     /// A band drained before another refuses what that one's callbacks still

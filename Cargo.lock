@@ -3943,6 +3943,7 @@ dependencies = [
  "ctor",
  "epics-base-rs",
  "epics-ca-rs",
+ "fact-budget",
  "own-process",
  "record-seam-gate",
  "tempfile",

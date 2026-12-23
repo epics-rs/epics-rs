@@ -2414,8 +2414,8 @@ mod tests {
     }
 
     /// Bind [`scan_pass`] for `monitor_key` to `link` on a pvxlink worker
-    /// and return once every scan `link` owes has run: a dropped executor
-    /// drains its queue before its worker exits.
+    /// and return once every scan `link` owes has run: each takes a turn of
+    /// its own, and a dropped executor ends the one that is running.
     fn run_owed_scans(
         link: &PvaLink,
         monitor_key: MonitorKey,
@@ -2429,6 +2429,20 @@ mod tests {
         )
         .unwrap();
         link.bind_scan_pass(scan_pass(worker.handle(), monitor_key, scan_targets, db));
+        while link.owes_scans_for_test() {
+            let (ran, turn) = std::sync::mpsc::channel();
+            let turn_over = Box::new(move || {
+                let _ = ran.send(());
+            });
+            worker
+                .handle()
+                .request(
+                    epics_base_rs::runtime::task::CallbackPriority::Medium,
+                    turn_over,
+                )
+                .unwrap();
+            turn.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        }
         drop(worker);
     }
 

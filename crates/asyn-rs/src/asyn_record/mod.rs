@@ -918,7 +918,7 @@ impl Default for AsynRecord {
             async_ctx: None,
             trace_name: String::new(),
             band: RecordBand::default(),
-            special_lane: CallbackCell::new(SpecialLane::default()),
+            special_lane: SpecialLane::cell(),
             special_cells: Vec::new(),
             process_job: Arc::new(ProcessJob::new(io_intr.slot().clone())),
             process_cell: None,
@@ -2540,85 +2540,78 @@ fn read_eos(port: &mut dyn PortCalls, user: &SpecialUser) -> (String, String) {
 /// The record half of the `asynCallbackSpecial` requests the record queued on
 /// a blocking port. C's port thread runs each callback whole, record fields
 /// included, in queue order (asynRecord.c:834-899). Here the port half runs on
-/// the port's actor ([`SpecialBody`]), which hands its result over, and one
-/// drain at a time applies the results under the record's hold in that order,
-/// on the record's band: the hold is never taken on the actor thread, since a
-/// record holding it may be waiting on that actor. The drain is a
-/// [`CallbackCell`], so a full band delays it and never drops it.
-#[derive(Default)]
+/// the port's actor ([`SpecialBody`]), which hands its result over, and a run
+/// of this cell takes the oldest under the record's hold, on the record's
+/// band, and requests the next one's: the hold is never taken on the actor
+/// thread, since a record holding it may be waiting on that actor. Being a
+/// [`CallbackCell`], a full band delays it and never drops it.
 struct SpecialLane {
-    done: parking_lot::Mutex<SpecialQueue>,
-    /// The record the drainer applies results to, set at `add_record`.
+    cell: std::sync::Weak<CallbackCell<Self>>,
+    /// The results not yet applied, oldest first, each with the band the
+    /// record's `PRIO` selected as it was queued.
+    done: parking_lot::Mutex<
+        std::collections::VecDeque<(
+            SpecialDone,
+            epics_libcom_rs::runtime::task::CallbackPriority,
+        )>,
+    >,
+    /// The record the runs apply results to, set at `add_record`.
     record: parking_lot::Mutex<Option<(epics_base_rs::types::RecordName, AsyncDbHandle)>>,
-    /// Held by a test to stop the drainer before it takes the next result.
+    /// Held by a test to stop a run before it takes the next result.
     #[cfg(test)]
     gate: parking_lot::Mutex<()>,
 }
 
-#[derive(Default)]
-struct SpecialQueue {
-    done: std::collections::VecDeque<SpecialDone>,
-    draining: bool,
-}
-
 impl SpecialLane {
-    /// From the port's actor, as the callback ends: queue the result, and
-    /// request the drain unless one is running.
+    fn cell() -> Arc<CallbackCell<Self>> {
+        CallbackCell::new_cyclic(|cell| Self {
+            cell: cell.clone(),
+            done: Default::default(),
+            record: Default::default(),
+            #[cfg(test)]
+            gate: Default::default(),
+        })
+    }
+
+    /// From the port's actor, as the callback ends.
     fn complete(
         lane: &Arc<CallbackCell<Self>>,
         done: SpecialDone,
         prio: epics_libcom_rs::runtime::task::CallbackPriority,
     ) {
-        let mut queue = lane.body().done.lock();
-        queue.done.push_back(done);
-        if std::mem::replace(&mut queue.draining, true) {
-            return;
-        }
-        drop(queue);
-        if epics_libcom_rs::runtime::task::request_cell(prio, lane).is_err() {
-            lane.body().done.lock().draining = false;
-        }
-    }
-
-    fn drain(&self) {
-        let record = self.record.lock().clone();
-        loop {
-            #[cfg(test)]
-            let _gate = self.gate.lock();
-            let done = {
-                let mut queue = self.done.lock();
-                match queue.done.pop_front() {
-                    Some(done) => done,
-                    None => {
-                        queue.draining = false;
-                        return;
-                    }
-                }
-            };
-            let Some((name, db)) = &record else {
-                continue;
-            };
-            db.with_record(name, |rec| {
-                if let Some(rec) = rec
-                    .as_any_mut()
-                    .and_then(|any| any.downcast_mut::<AsynRecord>())
-                {
-                    rec.complete_special(done);
-                }
-            });
-        }
-    }
-
-    /// No result is waiting or being applied.
-    #[cfg(test)]
-    fn is_idle(&self) -> bool {
-        !self.done.lock().draining
+        lane.body().done.lock().push_back((done, prio));
+        let _ = epics_libcom_rs::runtime::task::request_cell(prio, lane);
     }
 }
 
 impl CallbackBody for SpecialLane {
     fn run(&self) {
-        self.drain();
+        #[cfg(test)]
+        let _gate = self.gate.lock();
+        let record = self.record.lock().clone();
+        let applied = record.and_then(|(name, db)| {
+            db.with_own(name, |rec, _| {
+                let (done, next) = {
+                    let mut waiting = self.done.lock();
+                    let (done, _) = waiting.pop_front()?;
+                    (done, waiting.front().map(|&(_, prio)| prio))
+                };
+                rec.as_any_mut()?
+                    .downcast_mut::<AsynRecord>()?
+                    .complete_special(done);
+                next
+            })
+        });
+        match applied {
+            Some(Some(prio)) => {
+                if let Some(lane) = self.cell.upgrade() {
+                    let _ = epics_libcom_rs::runtime::task::request_cell(prio, &lane);
+                }
+            }
+            Some(None) => {}
+            // The record is gone, and what was queued for it with it.
+            None => self.done.lock().clear(),
+        }
     }
 }
 
@@ -3261,7 +3254,7 @@ impl AsynRecord {
     #[cfg(test)]
     fn specials_settled(&self) -> bool {
         self.special_cells.iter().all(|s| !s.cell.is_outstanding())
-            && self.special_lane.body().is_idle()
+            && self.special_lane.body().done.lock().is_empty()
     }
 
     fn queue_port_request(&mut self, handle: PortHandle, special: SpecialCell) {
@@ -11413,6 +11406,46 @@ mod tests {
         rec.special("PRTY", true, &Default::default()).unwrap();
         assert_eq!(rec.errs, "");
         assert_eq!(rec.special_cells.len(), 2, "released requests are reused");
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn the_second_special_result_is_applied_behind_what_the_band_has_queued() {
+        use epics_libcom_rs::runtime::task::spawn_background;
+        epics_libcom_rs::runtime::task::background_arm();
+        let db = epics_base_rs::server::database::PvDatabase::new();
+        db.add_record("A", Box::new(AsynRecord::default()))
+            .await
+            .unwrap();
+        let (lane, band) = db
+            .async_handle()
+            .with_own("A", |rec, _| {
+                let rec = rec
+                    .as_any_mut()
+                    .unwrap()
+                    .downcast_mut::<AsynRecord>()
+                    .unwrap();
+                (Arc::clone(&rec.special_lane), rec.band.priority())
+            })
+            .unwrap();
+        let waiting = || {
+            let lane = Arc::clone(&lane);
+            spawn_background(band, async move { lane.body().done.lock().len() })
+        };
+
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        drop(spawn_background(band, async move {
+            started_tx.send(()).unwrap();
+            let _ = held.recv();
+        }));
+        started.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        for _ in 0..2 {
+            SpecialLane::complete(&lane, SpecialDone::Ran(None, Readback::None), band);
+        }
+        let behind = waiting();
+        drop(release);
+        assert_eq!(behind.await.unwrap(), 1);
+        assert_eq!(waiting().await.unwrap(), 0);
     }
 
     /// Boundary: `AQR` (Abort Queue Request) that loses the race to the port

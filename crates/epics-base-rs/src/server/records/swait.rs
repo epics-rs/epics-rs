@@ -50,12 +50,26 @@ enum Cb {
 /// record's lock, applied under it from a callback worker. Each carries
 /// whether the `callbackRequest` its `inputChanged` makes would run then.
 #[derive(Default)]
-struct Inbox(Mutex<VecDeque<(usize, u64, LinkEvent, bool)>>);
+struct Inbox(Mutex<VecDeque<InboxEvent>>);
+
+type InboxEvent = (usize, u64, LinkEvent, bool);
+
+impl Inbox {
+    /// The oldest event, and whether more are queued behind it.
+    fn pop(&self) -> Option<(InboxEvent, bool)> {
+        let mut events = self.0.lock().unwrap();
+        let event = events.pop_front()?;
+        Some((event, !events.is_empty()))
+    }
+}
 
 /// The record's [`Inbox`] applied under its hold, as one cell per record: C
 /// runs each link callback on the `recDynLink` task (swaitRecord.c:818-926),
-/// and a full band here delays the events, never drops them.
+/// and a full band here delays the events, never drops them. A run takes one
+/// event and requests the next one's, as `inputChanged` makes one
+/// `callbackRequest` per input.
 struct LinkEvents {
+    cell: std::sync::Weak<CallbackCell<Self>>,
     name: crate::types::RecordName,
     h: AsyncDbHandle,
 }
@@ -63,29 +77,34 @@ struct LinkEvents {
 impl CallbackBody for LinkEvents {
     fn run(&self) {
         let name = &self.name;
-        self.h.with_held(name, |held| {
-            loop {
-                let next = held.with(|rec, common| {
-                    rec.as_any_mut()
-                        .and_then(|a| a.downcast_mut::<SwaitRecord>())
-                        .map_or(Drain::Done, |s| s.drain_inbox(common.scan))
-                });
-                match next {
-                    Drain::Done => break,
-                    Drain::Process => {
-                        let _ = held.db_process(name);
-                    }
-                    Drain::FwdLink => held.fwd_link(),
+        let next = self.h.with_held(name, |held| {
+            let (owes, next) = held.with(|rec, common| {
+                let swait = rec.as_any_mut()?.downcast_mut::<SwaitRecord>()?;
+                let (event, more) = swait.inbox.pop()?;
+                let owes = swait.apply_event(event, common.scan);
+                Some((owes, more.then(|| swait.band.priority())))
+            })?;
+            match owes {
+                Owes::Nothing => {}
+                Owes::Process => {
+                    let _ = held.db_process(name);
                 }
+                Owes::FwdLink => held.fwd_link(),
             }
+            next
         });
+        if let Some(priority) = next.flatten()
+            && let Some(cell) = self.cell.upgrade()
+        {
+            let _ = request_cell(priority, &cell);
+        }
     }
 }
 
-/// What a drained link event leaves the callback worker to do outside the
-/// record's borrow.
-enum Drain {
-    Done,
+/// What a link event leaves the callback worker to do outside the record's
+/// borrow.
+enum Owes {
+    Nothing,
     /// `ioIntProcess`'s `dbProcess`.
     Process,
     /// `notifyCallback`'s `recGblFwdLink`.
@@ -632,29 +651,26 @@ impl SwaitRecord {
         }
     }
 
-    /// Every queued link event, oldest first: `recDynLink` applies it, then
-    /// the callback C would call runs, up to the first that leaves the
-    /// record to be processed or forward-linked, the later events left
-    /// queued. An `ioIntProcess` requested after `callbackStop` never runs,
-    /// so its input is neither stored nor processed.
-    fn drain_inbox(&mut self, scan: ScanType) -> Drain {
-        loop {
-            let next = self.inbox.0.lock().unwrap().pop_front();
-            let Some((li, generation, event, admitted)) = next else {
-                return Drain::Done;
-            };
-            match self.links[li].apply(generation, event) {
-                Some(Cb::Search) => self.pv_search_callback(li),
-                Some(Cb::Input) if admitted && self.input_changed(li, scan) => {
-                    return Drain::Process;
-                }
-                Some(Cb::Notify) => {
-                    self.fwd_link = true;
-                    return Drain::FwdLink;
-                }
-                Some(Cb::Input) | None => {}
+    /// `recDynLink` applies the event, then the callback C would call runs.
+    /// An `ioIntProcess` requested after `callbackStop` never runs, so its
+    /// input is neither stored nor processed.
+    fn apply_event(
+        &mut self,
+        (li, generation, event, admitted): InboxEvent,
+        scan: ScanType,
+    ) -> Owes {
+        match self.links[li].apply(generation, event) {
+            Some(Cb::Search) => self.pv_search_callback(li),
+            Some(Cb::Input) if admitted && self.input_changed(li, scan) => {
+                return Owes::Process;
             }
+            Some(Cb::Notify) => {
+                self.fwd_link = true;
+                return Owes::FwdLink;
+            }
+            Some(Cb::Input) | None => {}
         }
+        Owes::Nothing
     }
 
     /// C `inputChanged` and the `ioIntProcess` it requests
@@ -1180,7 +1196,8 @@ impl Record for SwaitRecord {
     }
 
     fn set_async_context(&mut self, name: crate::types::RecordName, db: AsyncDbHandle) {
-        self.link_events = Some(CallbackCell::new(LinkEvents {
+        self.link_events = Some(CallbackCell::new_cyclic(|cell| LinkEvents {
+            cell: cell.clone(),
             name: name.clone(),
             h: db.clone(),
         }));
@@ -1546,5 +1563,56 @@ mod process_tests {
         assert_eq!(rec.val, 6.0);
         rec.process().unwrap();
         assert_eq!(rec.val, 6.0, "no VAL token: no accumulation");
+    }
+
+    /// C's second `inputChanged` queues its own callback (swaitRecord.c:852),
+    /// behind what the band has queued before it.
+    #[epics_macros_rs::epics_test]
+    async fn the_second_link_event_runs_behind_what_the_band_has_queued() {
+        use crate::runtime::task::spawn_background;
+        crate::runtime::task::background_arm();
+        let db = crate::server::database::PvDatabase::new();
+        db.add_record("W", Box::new(SwaitRecord::default()))
+            .await
+            .unwrap();
+        let (inbox, events, band) = db
+            .async_handle()
+            .with_own("W", |rec, _| {
+                let s = rec
+                    .as_any_mut()
+                    .unwrap()
+                    .downcast_mut::<SwaitRecord>()
+                    .unwrap();
+                (
+                    s.inbox.clone(),
+                    s.link_events.clone().unwrap(),
+                    s.band.priority(),
+                )
+            })
+            .unwrap();
+        let queued = || {
+            let inbox = inbox.clone();
+            spawn_background(band, async move { inbox.0.lock().unwrap().len() })
+        };
+
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        drop(spawn_background(band, async move {
+            started_tx.send(()).unwrap();
+            let _ = held.recv();
+        }));
+        started.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        for _ in 0..2 {
+            inbox
+                .0
+                .lock()
+                .unwrap()
+                .push_back((0, 0, LinkEvent::Down, true));
+            request_cell(band, &events).unwrap();
+        }
+        let behind = queued();
+        drop(release);
+        assert_eq!(behind.await.unwrap(), 1);
+        assert_eq!(queued().await.unwrap(), 0);
     }
 }

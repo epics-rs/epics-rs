@@ -392,6 +392,11 @@ async fn serve(
                 let _ = reply.send(());
             }
         }
+        // rsrv serves the circuit on a thread of its own: a program that puts
+        // without a pause takes turns with the band's callbacks.
+        if !rx.is_empty() {
+            crate::runtime::task::requeue_background().await;
+        }
     }
 }
 
@@ -770,6 +775,34 @@ mod tests {
         }
         q.flush().await;
         assert_eq!(f64_of(&db, "A"), 50.0);
+    }
+
+    /// rsrv serves the circuit on a thread of its own, so a program's second
+    /// put does not hold up what the band has queued after its first.
+    #[epics_macros_rs::epics_test]
+    async fn a_second_put_is_served_behind_what_the_band_has_queued() {
+        use crate::runtime::task::{CallbackPriority, spawn_background};
+        let (db, q) = circuit().await;
+        let a = q.pv("a", "A");
+        q.flush().await;
+        let read = || {
+            let db = db.clone();
+            spawn_background(CallbackPriority::Medium, async move { f64_of(&db, "A") })
+        };
+
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        drop(spawn_background(CallbackPriority::Medium, async move {
+            started_tx.send(()).unwrap();
+            let _ = held.recv();
+        }));
+        started.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        a.put(EpicsValue::Double(1.0)).unwrap();
+        a.put(EpicsValue::Double(2.0)).unwrap();
+        let behind = read();
+        drop(release);
+        assert_eq!(behind.await.unwrap(), 1.0);
+        assert_eq!(read().await.unwrap(), 2.0);
     }
 
     /// The state sets of a program share its circuit.

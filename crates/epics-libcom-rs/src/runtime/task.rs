@@ -616,16 +616,22 @@ fn background() -> &'static crate::runtime::background::BackgroundExecutor {
 /// second call before [`background_callback_cleanup`] prints C's warning and
 /// changes nothing (callback.c:292-295). The executor a lazy first use
 /// builds leaves the bands unarmed, refusing requests as C's do before
-/// `callbackInit`.
+/// `callbackInit`. The `scanOnce` ring takes its size here too: C's does in
+/// `scanInit`, later in the same `iocBuild`.
 pub fn background_init() {
-    background().callbacks().init();
+    let exec = background();
+    exec.callbacks().init();
+    exec.scan_once().fix_size();
 }
 
 /// Arm the callback bands if they are in `cbInit`, silently otherwise, for
 /// what needs them where no `iocBuild` has called `callbackInit`. It is not
 /// that call: a later [`background_init`] is still the first.
 pub fn background_arm() {
-    background().callbacks().arm();
+    let exec = background();
+    if exec.callbacks().arm() {
+        exec.scan_once().fix_size();
+    }
 }
 
 /// C `callbackStop` (callback.c:237-260), from `iocShutdown`: the queued
@@ -646,19 +652,22 @@ pub fn background_callback_cleanup() {
     }
 }
 
-/// Has the process-global background executor been built yet?
+/// Have the callback bands been armed yet?
 ///
 /// C's twin is `epicsAtomicGetIntT(&cbState) != cbInit` — the guard
 /// `callbackSetQueueSize` and `callbackParallelThreads` refuse on
-/// (`callback.c:107`, `:162`). Sizing knobs are read once, when the pool
-/// is constructed, so a write after this returns `true` changes nothing
-/// and has to be reported rather than silently accepted.
+/// (`callback.c:107`, `:162`). Sizing knobs are read once, when the bands
+/// are first armed, so a write after this returns `true` changes nothing
+/// and has to be reported rather than silently accepted. A spawned task or a
+/// timer wait builds the executor and leaves this `false`.
 pub fn background_started() -> bool {
-    BACKGROUND.get().is_some()
+    BACKGROUND
+        .get()
+        .is_some_and(|exec| exec.callbacks().is_sized())
 }
 
-/// Queue statistics for all three callback bands, or `None` when the
-/// background executor has not been built yet — C `callbackQueueStatus`
+/// Queue statistics for all three callback bands, or `None` until they are
+/// first armed — C `callbackQueueStatus`
 /// (`callback.c:115-141`), whose `-1` return is exactly this `None` and
 /// is what `callbackQueueShow` turns into its "not initialized, yet"
 /// diagnostic. `reset` puts every band's high-water mark back to the
@@ -673,7 +682,7 @@ pub fn background_callback_stats(
     [crate::runtime::background::CallbackQueueStats;
         crate::runtime::background::NUM_CALLBACK_PRIORITIES],
 > {
-    let exec = BACKGROUND.get()?;
+    let exec = BACKGROUND.get().filter(|_| background_started())?;
     Some(
         crate::runtime::background::CallbackPriority::ALL.map(|p| exec.callbacks().stats(p, reset)),
     )
@@ -728,13 +737,14 @@ pub fn background_scan_once_record(cb: crate::runtime::background::OnceCallback)
     background().scan_once().scan_once_record(cb)
 }
 
-/// Ring statistics for the `scanOnce` facility, or `None` before the
-/// background executor exists — C `scanOnceQueueStatus` (`dbScan.c:734-757`)
+/// Ring statistics for the `scanOnce` facility, or `None` before the bands
+/// are armed or its worker starts — C `scanOnceQueueStatus` (`dbScan.c:734-757`)
 /// and its `if (!onceQ) return -1` guard.
 pub fn background_scan_once_stats(
     reset: bool,
 ) -> Option<crate::runtime::background::ScanOnceQueueStats> {
-    Some(BACKGROUND.get()?.scan_once().stats(reset))
+    let stats = BACKGROUND.get()?.scan_once().stats(reset);
+    (stats.size != 0).then_some(stats)
 }
 
 /// Handle to a task spawned on the process-global background executor —

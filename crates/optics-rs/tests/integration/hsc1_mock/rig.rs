@@ -76,6 +76,12 @@ impl Rig {
         self.hsc.set_silent(true);
     }
 
+    /// Undo [`Self::silence`].
+    pub async fn answer(&mut self) {
+        self.errors = Some(errors(&self.db).await);
+        self.hsc.set_silent(false);
+    }
+
     /// The program's state.
     pub fn state(&self) -> Option<&'static str> {
         seq_current_state(self.task)
@@ -97,6 +103,10 @@ impl Drop for Rig {
             self.exit_if_reply_missed();
         }
     }
+}
+
+async fn errors(db: &PvDatabase) -> DbSubscription {
+    DbSubscription::subscribe(db, "T:hsc1:error").await.unwrap()
 }
 
 /// `prog` on `template` against modules `ids`. `setup` runs on the mock
@@ -143,9 +153,7 @@ pub async fn start<V: ProgramVars>(
     for (pv, v) in pre {
         put(&db, pv, v).await;
     }
-    let errors = DbSubscription::subscribe(&db, "T:hsc1:error")
-        .await
-        .unwrap();
+    let errors = errors(&db).await;
     let task = seq(prog, "name=hsc1,P=T:,HSC=hsc1:,S=T:asyn", 0, &db).expect("program starts");
     Rig {
         db,

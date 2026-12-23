@@ -603,7 +603,7 @@ async fn a_read_timeout_is_a_communications_error_until_init() {
     said(&rig, "communications error: 2").await;
     assert_eq!(v(&rig, "init"), 0.0);
     sent_only(&rig, &["!H-1 P"]).await;
-    rig.hsc.set_silent(false);
+    rig.answer().await;
     quiet().await;
     assert_eq!(v(&rig, "error"), 18.0);
     assert_eq!(after_boot(&rig), ["!H-1 P"]);

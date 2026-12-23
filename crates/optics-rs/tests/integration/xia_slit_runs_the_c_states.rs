@@ -803,7 +803,7 @@ async fn one_reply_clears_a_comm_error() {
     }
     assert!(eventually(|| v(&rig, "error") == 18.0).await);
     rig.hsc.reply_to("!ALL P", "%H-1 1600 2000 DONE;");
-    rig.hsc.set_silent(false);
+    rig.answer().await;
     locate(&rig).await;
     settled(&rig, &[("error", 0.0), ("lRB", 2.0), ("rRB", 3.0)]).await;
     said(&rig, "no error").await;

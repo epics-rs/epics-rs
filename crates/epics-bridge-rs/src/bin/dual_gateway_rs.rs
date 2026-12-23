@@ -1030,17 +1030,17 @@ const TEARDOWN_BOUND: Duration = Duration::from_secs(10);
 type HalfEnd = std::thread::Result<Result<(), String>>;
 
 /// Runs `body` to completion on its own thread and reports how it ended only
-/// after the runtime, and every task on it, has been dropped. The returned
-/// receiver disconnects once the thread is done.
+/// after the runtime, and every task on it, has been dropped. `alive` drops
+/// once the thread is done.
 #[cfg(tokio_backend)]
 fn spawn_half(
     name: &'static str,
     runtime: tokio::runtime::Runtime,
     body: HalfBody,
     stop: Stop,
+    alive: std::sync::mpsc::Sender<Infallible>,
     ended: tokio::sync::mpsc::UnboundedSender<(&'static str, HalfEnd)>,
-) -> std::io::Result<std::sync::mpsc::Receiver<Infallible>> {
-    let (alive, gone) = std::sync::mpsc::channel();
+) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name(format!("{}-gateway", name.to_ascii_lowercase()))
         .spawn(move || {
@@ -1051,7 +1051,7 @@ fn spawn_half(
             drop(runtime);
             let _ = ended.send((name, end));
         })
-        .map(|_| gone)
+        .map(drop)
 }
 
 #[cfg(tokio_backend)]
@@ -1129,17 +1129,18 @@ fn serve(
             break;
         }
         let stop = Stop::new(raised.clone());
-        match spawn_half(name, runtime, body, stop.clone(), ended_tx.clone()) {
-            Ok(gone) => {
-                if name == "PVA" {
-                    let (stop_tx, stop) = (stop_tx.clone(), stop.clone());
-                    epics_base_rs::runtime::exit::at_exit("dual-gateway PVA half", move || {
-                        stop_tx.send_replace(true);
-                        let _ = gone.recv_timeout(stop.bound());
-                    });
-                }
-                running.push((name, stop));
-            }
+        let (alive, gone) = std::sync::mpsc::channel();
+        if name == "PVA" {
+            // Before the thread, or an exit just after its start ends the
+            // process under it.
+            let (stop_tx, stop) = (stop_tx.clone(), stop.clone());
+            epics_base_rs::runtime::exit::at_exit("dual-gateway PVA half", move || {
+                stop_tx.send_replace(true);
+                let _ = gone.recv_timeout(stop.bound());
+            });
+        }
+        match spawn_half(name, runtime, body, stop.clone(), alive, ended_tx.clone()) {
+            Ok(()) => running.push((name, stop)),
             Err(e) => {
                 let e = setup_failed(format!("failed to start the {name} thread: {e}"));
                 verdict.failed = Some(e);

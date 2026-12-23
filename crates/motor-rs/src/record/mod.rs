@@ -1028,6 +1028,10 @@ impl Record for MotorRecord {
         field_access::motor_put_field(self, name, value)
     }
 
+    fn load_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+        field_access::motor_load_field(self, name, value)
+    }
+
     fn declared_fields(&self) -> &'static [FieldDesc] {
         dbd_generated::MOTOR_FIELDS
     }

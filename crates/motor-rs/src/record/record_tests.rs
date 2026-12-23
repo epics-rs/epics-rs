@@ -13950,3 +13950,45 @@ fn an_out_of_range_menu_put_is_stored_raw_and_read_as_c_reads_it() {
     rec.put_field("UEIP", EpicsValue::Short(7)).unwrap();
     assert!(rec.use_relative_moves(), "UEIP 7 is true in use_rel");
 }
+
+#[test]
+fn a_restore_after_init_stores_and_sends_nothing() {
+    let mut rec = MotorRecord::new();
+    rec.conv.mres = 1.0;
+    let state = live_axis(&mut rec);
+    live_pass(&mut rec, &state, Some(status_at(3.0, false)));
+    let position = (rec.pos.val, rec.pos.dval, rec.pos.rbv);
+    let _ = rec.take_cycle_posted_fields();
+
+    for (field, value) in [
+        ("DHLM", EpicsValue::Double(50.0)),
+        ("DLLM", EpicsValue::Double(-50.0)),
+        ("MRES", EpicsValue::Double(2.0)),
+        ("ERES", EpicsValue::Double(2.0)),
+        ("UEIP", EpicsValue::Short(1)),
+        ("OFF", EpicsValue::Double(4.0)),
+        ("RSTM", EpicsValue::Short(RestoreMode::ALWAYS.0)),
+    ] {
+        rec.load_field(field, value.clone()).unwrap();
+        assert_eq!(rec.get_field(field), Some(value), "{field}");
+    }
+    assert_eq!(
+        (rec.limits.dhlm, rec.limits.dllm),
+        (50.0, -50.0),
+        "no rescale by a later MRES"
+    );
+    assert_eq!((rec.pos.val, rec.pos.dval, rec.pos.rbv), position);
+    assert!(rec.take_cycle_posted_fields().is_empty());
+
+    let sent = live_pass(&mut rec, &state, None).commands;
+    let moves_or_loads = sent.iter().any(|c| {
+        matches!(
+            c,
+            MotorCommand::SetPosition { .. }
+                | MotorCommand::MoveAbsolute { .. }
+                | MotorCommand::MoveRelative { .. }
+        )
+    });
+    assert!(!moves_or_loads, "{sent:?}");
+    assert_eq!(rec.stat.dmov, 1);
+}

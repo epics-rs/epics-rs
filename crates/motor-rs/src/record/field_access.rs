@@ -182,7 +182,7 @@ pub(crate) fn motor_put_field(
     // C special() runs only on a database put: a dbLoadRecords field() is a
     // raw struct write, and init_record reconciles what it loaded.
     if !rec.internal.init_invariants_synced {
-        return motor_store_field(rec, name, value);
+        return motor_load_field(rec, name, value);
     }
     check_loadpos(rec, name)?;
     match name {
@@ -873,28 +873,36 @@ pub(crate) fn motor_put_field(
     }
 }
 
-/// A raw field write: the whole put at load, and the put of every field
-/// with no special() case at runtime.
+/// C's `dbPutString`, a `field()` of the load and autosave's restore in both
+/// passes: the raw write, with no special() after init either.
+pub(super) fn motor_load_field(
+    rec: &mut MotorRecord,
+    name: &str,
+    value: EpicsValue,
+) -> CaResult<()> {
+    motor_store_field(rec, name, value)?;
+    // was_position_restored reads the source, and the init readback drops it
+    // before any pass.
+    if !rec.internal.init_invariants_synced {
+        rec.last_write = match name {
+            "VAL" => Some(CommandSource::Val),
+            "DVAL" => Some(CommandSource::Dval),
+            "RVAL" => Some(CommandSource::Rval),
+            "RLV" => Some(CommandSource::Rlv),
+            _ => rec.last_write,
+        };
+    }
+    Ok(())
+}
+
+/// A raw field write: the whole of a load, and the put of every field with
+/// no special() case at runtime.
 fn motor_store_field(rec: &mut MotorRecord, name: &str, value: EpicsValue) -> CaResult<()> {
     match name {
-        // A position write keeps its source: was_position_restored reads
-        // it, and the init readback drops it before any pass.
-        "VAL" => as_f64(value, name).map(|v| {
-            rec.pos.val = v;
-            rec.last_write = Some(CommandSource::Val);
-        }),
-        "DVAL" => as_f64(value, name).map(|v| {
-            rec.pos.dval = v;
-            rec.last_write = Some(CommandSource::Dval);
-        }),
-        "RVAL" => as_long(value, name).map(|v| {
-            rec.pos.rval = v;
-            rec.last_write = Some(CommandSource::Rval);
-        }),
-        "RLV" => as_f64(value, name).map(|v| {
-            rec.pos.rlv = v;
-            rec.last_write = Some(CommandSource::Rlv);
-        }),
+        "VAL" => as_f64(value, name).map(|v| rec.pos.val = v),
+        "DVAL" => as_f64(value, name).map(|v| rec.pos.dval = v),
+        "RVAL" => as_long(value, name).map(|v| rec.pos.rval = v),
+        "RLV" => as_f64(value, name).map(|v| rec.pos.rlv = v),
         "OFF" => as_f64(value, name).map(|v| rec.pos.off = v),
         "DIR" => as_i16(value, name).map(|v| rec.conv.dir = MotorDir(v)),
         "FOF" => as_i16(value, name).map(|v| rec.conv.fof = v),

@@ -75,8 +75,8 @@ use epics_base_rs::types::{
     decode_dbr,
 };
 
+pub(crate) use state::ConnState;
 pub use state::{ChannelState, ConnectionEvent};
-pub(crate) use state::{ConnFold, ConnState};
 
 /// DBR type code to request for an ENUM field's *default* readback,
 /// mirroring the C CLI tools (`caget.c:177-182`, `camonitor.c:156-160`,
@@ -1159,23 +1159,24 @@ impl CaClient {
         )
     }
 
-    /// [`Self::create_channel_with_events`] for one of a database's links,
-    /// opened by `pass`. `observer` is there before the search starts, and is
-    /// called with every state the channel takes (see [`state::ConnObserver`]).
+    /// The channel of one of a database's links, opened by `pass`. `observer`
+    /// is there before the search starts, and is called with every state the
+    /// channel takes (see [`state::ConnObserver`]).
     pub(crate) fn create_link_channel(
         &self,
         name: impl AsRef<[u8]>,
         priority: u8,
         pass: Option<u64>,
-        observer: Option<state::ConnObserver>,
-    ) -> (CaChannel, broadcast::Receiver<ConnectionEvent>) {
+        observer: state::ConnObserver,
+    ) -> CaChannel {
         self.create_channel_expanded(
             expand_pv_name(name.as_ref()),
             priority,
             SearchReason::Link,
             pass,
-            observer,
+            Some(observer),
         )
+        .0
     }
 
     pub(crate) fn end_link_pass(&self, pass: u64) {
@@ -4159,25 +4160,6 @@ impl CaChannel {
             deadband,
             mask,
             subscription::SubscribeType::derived(enum_readback, float_as_string, req_count),
-            false,
-        )
-        .await
-    }
-
-    /// The monitor of a database link. One that `processes_record` waits for
-    /// the links opened or lost with this one ([`link_sets`]).
-    pub(crate) async fn subscribe_link(
-        &self,
-        mask: u16,
-        enum_readback: EnumReadback,
-        req_count: Option<u32>,
-        processes_record: bool,
-    ) -> CaResult<MonitorHandle> {
-        self.subscribe_handle(
-            0.0,
-            mask,
-            subscription::SubscribeType::derived(enum_readback, false, req_count),
-            processes_record,
         )
         .await
     }
@@ -4187,12 +4169,11 @@ impl CaChannel {
         deadband: f64,
         mask: u16,
         kind: subscription::SubscribeType,
-        processes_record: bool,
     ) -> CaResult<MonitorHandle> {
         let (tx, queue) = subscription::MonitorQueue::on(&self.conn_tx, monitor_queue_size());
         let consumer = subscription::Consumer::Handle(tx);
         let subid = self
-            .subscribe_consumer(deadband, mask, kind, consumer, processes_record)
+            .subscribe_consumer(deadband, mask, kind, consumer, false)
             .await?;
         Ok(MonitorHandle {
             subid,
@@ -4247,6 +4228,41 @@ impl CaChannel {
         kind: subscription::SubscribeType,
         callback: Box<dyn FnMut(CaResult<Snapshot>) + Send>,
     ) -> CaResult<CallbackMonitor> {
+        let (channel, capacity) = (&self.conn_tx, monitor_queue_size());
+        self.subscribe_calling(mask, kind, false, |gone| {
+            subscription::Consumer::callback(callback, gone, channel, capacity)
+        })
+        .await
+    }
+
+    /// Subscribe `sink`, called by the circuit's read loop with each update
+    /// in the place the circuit carries it, among every other subscription's
+    /// on the circuit: before anything read after it is delivered. Holds the
+    /// circuit while it runs, so it must neither block nor panic. One that
+    /// `processes_record` waits for the links opened or lost with this one
+    /// ([`link_sets`]).
+    pub(crate) async fn subscribe_direct(
+        &self,
+        mask: u16,
+        enum_readback: EnumReadback,
+        req_count: Option<u32>,
+        processes_record: bool,
+        sink: subscription::DirectSink,
+    ) -> CaResult<CallbackMonitor> {
+        let kind = subscription::SubscribeType::derived(enum_readback, false, req_count);
+        self.subscribe_calling(mask, kind, processes_record, |gone| {
+            subscription::Consumer::Direct(sink, gone)
+        })
+        .await
+    }
+
+    async fn subscribe_calling(
+        &self,
+        mask: u16,
+        kind: subscription::SubscribeType,
+        processes_record: bool,
+        consumer: impl FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> subscription::Consumer,
+    ) -> CaResult<CallbackMonitor> {
         // Built before the request, so a subscribe whose future is dropped
         // still marks its callback gone and the coordinator cancels it.
         let mut monitor = CallbackMonitor {
@@ -4255,14 +4271,9 @@ impl CaChannel {
             coord_tx: self.coord_tx.clone(),
             _channel: self.clone(),
         };
-        let consumer = subscription::Consumer::callback(
-            callback,
-            monitor.gone.clone(),
-            &self.conn_tx,
-            monitor_queue_size(),
-        );
+        let consumer = consumer(monitor.gone.clone());
         monitor.subid = self
-            .subscribe_consumer(0.0, mask, kind, consumer, false)
+            .subscribe_consumer(0.0, mask, kind, consumer, processes_record)
             .await?;
         Ok(monitor)
     }
@@ -4303,7 +4314,6 @@ impl CaChannel {
             0.0,
             mask,
             subscription::SubscribeType::Fixed { dbr_type, count },
-            false,
         )
         .await
     }
@@ -4353,37 +4363,6 @@ impl CaChannel {
     /// the disconnected state.
     pub fn connection_events(&self) -> broadcast::Receiver<ConnectionEvent> {
         self.conn_tx.subscribe()
-    }
-
-    /// The fold of every connection event this channel has sent — what a
-    /// receiver that lost nothing holds (see [`state::ConnFold`]).
-    pub(crate) fn conn_fold(&self) -> state::ConnFold {
-        self.conn_tx.fold()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn conn_view(&self) -> &state::ConnEventsView {
-        &self.conn_tx
-    }
-
-    /// Publishes a DOUBLE scalar's snapshot, as its connect does ahead of
-    /// what it tells the channel's receivers.
-    #[cfg(test)]
-    pub(crate) fn publish_double(&self, access_rights: AccessRights) {
-        let writer = DirectServerWriter::new(mpsc::unbounded_channel().0, types::CircuitIo::new());
-        self.snapshots.insert(
-            self.cid,
-            ChannelSnapshotPublic {
-                sid: 1,
-                native_type: DbFieldType::Double,
-                element_count: 1,
-                server_addr: "127.0.0.1:5064".parse().unwrap(),
-                access_rights,
-                state: ChannelState::Connected,
-                writer,
-                server_minor: 13,
-            },
-        );
     }
 
     /// The connection state this channel's receivers were last sent.

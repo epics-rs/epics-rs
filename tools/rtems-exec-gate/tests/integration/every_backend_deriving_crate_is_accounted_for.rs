@@ -371,6 +371,14 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-ca-rs",
+        "tests/integration/a_remote_ca_link_reads_char_signed.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/integration/a_remote_ca_link_reads_char_text_by_its_channel_count.rs",
+    ),
+    (
+        "epics-ca-rs",
         "tests/integration/a_remote_link_put_that_does_not_convert_alarms.rs",
     ),
     (

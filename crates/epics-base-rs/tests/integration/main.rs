@@ -939,6 +939,7 @@ mod scalcout_out_target_type;
 mod scalcout_postfix_number_follows_the_redirect;
 mod scalcout_povl_and_posv;
 mod scalcout_previous_value_pair;
+mod scalcout_reads_char_text_by_its_source_count;
 mod scalcout_snapshots_its_inputs;
 mod scalcout_string_input_links;
 mod scalcout_udf_and_calc_alarms;

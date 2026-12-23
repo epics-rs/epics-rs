@@ -159,24 +159,21 @@ fn truncate_string_field(s: PvString, max: usize) -> PvString {
     PvString::from_bytes(&bytes[..max])
 }
 
-/// The DBR_STRING view of a [`Record::string_input_links`](crate::server::record::Record::string_input_links) source, C
-/// `sCalcoutRecord.c::fetch_values` (895-937).
+/// The text of a [`Record::string_input_links`](crate::server::record::Record::string_input_links)
+/// source, C `sCalcoutRecord.c::fetch_values` (895-937).
 ///
-/// A `DBF_CHAR`/`DBF_UCHAR` source of more than one element is the one type C
-/// does NOT read as DBR_STRING (which would render element 0 as a number):
-/// it reads the array as text and escapes it with `epicsStrSnPrintEscaped`
-/// (`epicsString.c:230-261`), which is how a string longer than a DBR_STRING —
-/// or one carrying control characters — reaches a string calc. C caps the
-/// request at `STRING_SIZE-1` elements before the get and treats the result as
-/// a C string (`strlen(tmpstr)`), so the source is cut at 39 bytes and at the
-/// first NUL. Every other source type takes the plain `dbGetLink(DBR_STRING)`
-/// branch, i.e. the framework's own `DbFieldType::String` coercion.
+/// The record's request has told text from a number by the element count of
+/// the SOURCE, so char data here is text even at one element or none: the
+/// count received says nothing. C treats it as a C string (`strlen(tmpstr)`)
+/// in `STRING_SIZE-1` elements and escapes it with `epicsStrSnPrintEscaped`
+/// (`epicsString.c:230-261`), so it is cut at 39 bytes and at the first NUL.
 fn string_link_text(value: &EpicsValue) -> PvString {
-    let char_array_bytes = match value {
-        EpicsValue::CharArray(b) | EpicsValue::UCharArray(b) if b.len() > 1 => Some(b),
+    let char_bytes: Option<&[u8]> = match value {
+        EpicsValue::CharArray(b) | EpicsValue::UCharArray(b) => Some(b),
+        EpicsValue::Char(b) | EpicsValue::UChar(b) => Some(std::slice::from_ref(b)),
         _ => None,
     };
-    if let Some(bytes) = char_array_bytes {
+    if let Some(bytes) = char_bytes {
         let src = &bytes[..bytes.len().min(STRING_FIELD_MAX_LEN)];
         let src = &src[..src.iter().position(|&b| b == 0).unwrap_or(src.len())];
         let mut out = String::with_capacity(src.len());

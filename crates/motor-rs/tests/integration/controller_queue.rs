@@ -11,10 +11,13 @@ use std::time::Duration;
 
 use asyn_rs::error::AsynResult;
 use asyn_rs::interfaces::motor::{AsynMotor, MotorStatus, PollFailure, PortSets, StatusWrite};
+use asyn_rs::port_handle::PortHandle;
 use asyn_rs::registry::open_owner;
 use asyn_rs::user::AsynUser;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
+use epics_base_rs::server::recgbl::alarm_status::COMM_ALARM;
+use epics_base_rs::server::record::{AlarmSeverity, ProcessCompletion};
 use epics_base_rs::types::EpicsValue;
 use epics_libcom_rs::runtime::time::deadline_from_now;
 use motor_rs::builder::{ControllerAxis, ControllerBuilder};
@@ -110,6 +113,14 @@ impl Gate {
             if call.1 != Call::Poll {
                 return call;
             }
+        }
+    }
+
+    /// The first one since [`Self::hold`] that is no poll.
+    fn first_command(&self) -> (usize, Call) {
+        match self.nth(0) {
+            (_, Call::Poll) => self.next_command(),
+            command => command,
         }
     }
 }
@@ -313,6 +324,42 @@ impl Ioc {
         self.db
             .get_pv(format!("{}:{axis}.{field}", self.port))
             .unwrap()
+    }
+
+    /// `field` as a number.
+    fn number(&self, axis: usize, field: &str) -> f64 {
+        self.get(axis, field).to_f64().unwrap()
+    }
+
+    fn asyn(&self) -> PortHandle {
+        asyn_rs::asyn_record::get_port(self.port).unwrap().handle
+    }
+
+    /// A put with a callback, until that is made.
+    async fn put_and_wait(&self, axis: usize, field: &str, value: EpicsValue) {
+        let name = format!("{}:{axis}", self.port);
+        let completion = self.db.put_record_field_from_ca(&name, field, value);
+        if let ProcessCompletion::Async(done) = completion.await.unwrap() {
+            tokio::time::timeout(fact_budget::FACT_BUDGET, done)
+                .await
+                .expect("no put callback")
+                .unwrap();
+        }
+    }
+
+    /// STAT and SEVR of a command the port refused.
+    fn is_refused(&self, axis: usize) -> bool {
+        self.number(axis, "STAT") == f64::from(COMM_ALARM)
+            && self.number(axis, "SEVR") == f64::from(AlarmSeverity::Invalid as u16)
+    }
+
+    /// The first command the driver gets once `addr` is enabled again, which
+    /// now waits in it: no refused one is still on its way.
+    async fn first_command_after_the_enable(&self, addr: i32) -> (usize, Call) {
+        self.gate.hold();
+        self.asyn().set_enable(addr, true).unwrap();
+        self.power(0).await;
+        self.gate.first_command()
     }
 }
 
@@ -565,4 +612,109 @@ async fn a_refresh_shows_the_report_it_waited_for() {
     ioc.gate.open();
     let msta = ioc.msta_of_the_poll();
     assert!(msta.contains(MstaFlags::POSITION), "{msta:?}");
+}
+
+/// `addr` is an axis address, or -1 for the whole port.
+async fn a_move_of_a_disabled_axis_ends_unmoved(port: &'static str, addr: i32, retries: i16) {
+    let ioc = Ioc::new(port, 1, IDLE, |_| {}).await;
+    ioc.put(0, "RTRY", EpicsValue::Short(retries)).await;
+    ioc.asyn().set_enable(addr, false).unwrap();
+    for target in [50.0, 60.0] {
+        ioc.put_and_wait(0, "VAL", EpicsValue::Double(target)).await;
+        assert!(ioc.is_refused(0), "{target}");
+        let ended = ["DMOV", "MISS", "RCNT", "MIP", "VAL"].map(|field| ioc.number(0, field));
+        assert_eq!(ended, [1.0, 1.0, 0.0, 0.0, target]);
+    }
+    let first = ioc.first_command_after_the_enable(addr).await;
+    ioc.put(0, "VAL", EpicsValue::Double(70.0)).await;
+    let then = ioc.gate.next_command();
+    ioc.gate.open();
+    assert_eq!([first, then], [(0, Call::Power), (0, Call::Move)]);
+    assert!(wait_until_blocking(|| ioc.number(0, "MOVN") == 1.0));
+    assert_eq!(ioc.number(0, "SEVR"), 0.0);
+}
+
+/// C's record keeps DMOV 0: `build_trans` has the refusal, but nothing calls
+/// the record back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_ends_where_its_address_is_disabled() {
+    a_move_of_a_disabled_axis_ends_unmoved("CQOFFAXIS", 0, 10).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_ends_where_its_port_is_disabled() {
+    a_move_of_a_disabled_axis_ends_unmoved("CQOFFPORT", -1, 10).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_without_retries_ends_where_its_address_is_disabled() {
+    a_move_of_a_disabled_axis_ends_unmoved("CQOFFRTRY", 0, 0).await;
+}
+
+/// C passes over the one device's requests alone (asynManager.c:877).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disabled_axis_keeps_no_other_waiting() {
+    let ioc = Ioc::new("CQOFFONE", 2, IDLE, |_| {}).await;
+    ioc.gate.hold();
+    ioc.power(1).await;
+    assert_eq!(ioc.gate.nth(0), (1, Call::Power));
+    // The move was taken while its axis was still enabled.
+    ioc.put(0, "VAL", EpicsValue::Double(50.0)).await;
+    ioc.put(1, "STOP", EpicsValue::Short(1)).await;
+    ioc.asyn().set_enable(0, false).unwrap();
+    assert_eq!(ioc.gate.next_command(), (1, Call::Stop));
+    ioc.gate.open();
+    assert!(wait_until_blocking(|| ioc.number(0, "DMOV") == 1.0));
+    assert!(ioc.is_refused(0));
+    let first = ioc.first_command_after_the_enable(0).await;
+    ioc.gate.open();
+    assert_eq!(first, (0, Call::Power));
+}
+
+/// The axis moves on, so its record does too; a later STOP reaches it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_stop_leaves_the_axis_moving() {
+    let ioc = Ioc::new("CQOFFSTOP", 1, IDLE, |_| {}).await;
+    ioc.put(0, "VAL", EpicsValue::Double(50.0)).await;
+    assert!(wait_until_blocking(|| ioc.number(0, "MOVN") == 1.0));
+    ioc.asyn().set_enable(0, false).unwrap();
+    ioc.put(0, "STOP", EpicsValue::Short(1)).await;
+    assert!(wait_until_blocking(|| ioc.is_refused(0)));
+    assert_eq!(ioc.number(0, "DMOV"), 0.0);
+    ioc.gate.hold();
+    ioc.asyn().set_enable(0, true).unwrap();
+    ioc.put(0, "STOP", EpicsValue::Short(1)).await;
+    let first = ioc.gate.first_command();
+    ioc.gate.open();
+    assert_eq!(first, (0, Call::Stop));
+}
+
+/// A jog still asked for would be sent again by the pass that ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_jog_is_released() {
+    let ioc = Ioc::new("CQOFFJOG", 1, IDLE, |_| {}).await;
+    ioc.put(0, "JVEL", EpicsValue::Double(1.0)).await;
+    ioc.asyn().set_enable(0, false).unwrap();
+    ioc.put_and_wait(0, "JOGF", EpicsValue::Short(1)).await;
+    assert!(ioc.is_refused(0));
+    let ended = ["DMOV", "JOGF", "MIP", "VAL"].map(|field| ioc.number(0, field));
+    assert_eq!(ended, [1.0, 0.0, 0.0, 0.0]);
+    let first = ioc.first_command_after_the_enable(0).await;
+    ioc.gate.open();
+    assert_eq!(first, (0, Call::Power));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_refresh_is_over() {
+    let ioc = Ioc::new("CQOFFSTUP", 1, IDLE, |_| {}).await;
+    ioc.asyn().set_enable(0, false).unwrap();
+    ioc.put(0, "STUP", EpicsValue::Short(1)).await;
+    assert!(wait_until_blocking(|| ioc.is_refused(0)));
+    assert_eq!(ioc.number(0, "STUP"), 0.0);
+    ioc.gate.hold();
+    ioc.asyn().set_enable(0, true).unwrap();
+    ioc.put(0, "STUP", EpicsValue::Short(1)).await;
+    assert_eq!(ioc.gate.nth(0), (0, Call::Poll));
+    ioc.gate.open();
+    assert!(wait_until_blocking(|| ioc.number(0, "SEVR") == 0.0));
 }

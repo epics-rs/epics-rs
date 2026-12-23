@@ -220,6 +220,14 @@ impl MotorRecord {
             return self.retry_test(effects);
         }
 
+        if self.internal.refused
+            && !self.stat.mip.contains(MipFlags::JOG_STOP)
+            && (!self.stat.mip.is_empty() || self.stat.dmov == 0)
+        {
+            self.end_refused();
+            return BlockExit::DoWork;
+        }
+
         // C postProcess (815-1033) picks its branch from MIP; so does this
         // pass. MIP is the only record of what the axis was doing: a retry
         // that dispatched nothing leaves it DONE whatever the last leg was.
@@ -566,6 +574,33 @@ impl MotorRecord {
             self.finalize_motion();
         }
         BlockExit::DoWork
+    }
+
+    /// The port's queue refused the leg MIP names, so the axis is not going
+    /// to make it: the motion ends where the axis rests, with no retry and no
+    /// further leg. A move keeps its target, as at maybeRetry's give-up
+    /// (motorRecord.cc:1059-1073); anything else takes the readback, as in
+    /// postProcess (827-849). The buttons are released, or a held jog would
+    /// start again by itself. A target written meanwhile is do_work's.
+    fn end_refused(&mut self) {
+        const TARGETED: MipFlags = MipFlags::MOVE
+            .union(MipFlags::MOVE_BL)
+            .union(MipFlags::RETRY)
+            .union(MipFlags::JOG_BL1)
+            .union(MipFlags::JOG_BL2);
+        if self.stat.mip.intersects(TARGETED) {
+            if (self.pos.dval - self.pos.drbv).abs() >= self.retry.rdbd {
+                self.retry.miss = 1;
+                self.mark(m::MISS);
+            }
+        } else if self.pos.val == self.internal.lval {
+            self.postprocess_sync();
+        }
+        self.internal.pp = 0;
+        self.clear_buttons();
+        self.stat.mip = MipFlags::empty();
+        self.mark(m::MIP);
+        self.finalize_motion();
     }
 
     /// C "Do another update after LS error" (motorRecord.cc:1367-1380): a

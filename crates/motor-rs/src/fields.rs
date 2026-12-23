@@ -517,6 +517,9 @@ pub struct InternalFields {
     /// The last pass committed STAT = COMM_ALARM: what C `build_trans`
     /// reads during the next pass's `do_work`, ahead of its `alarm_sub`.
     pub comm_alarm: bool,
+    /// This pass reads that the port's queue refused the record's last
+    /// commands.
+    pub refused: bool,
     /// The literal `DBE_VAL_LOG` posts `special()` and `process()` make
     /// themselves ([`m`]'s `PUT_*` and `POST_*` bits), drained by the put or
     /// the `monitor()` that follows.

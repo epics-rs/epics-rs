@@ -355,6 +355,14 @@ impl std::future::Future for AsyncCompletionHandle {
     }
 }
 
+/// How [`PortHandle::submit_message`]'s request waits in the port's queue.
+type NewMessage = fn(
+    RequestOp,
+    AsynUser,
+    CancelToken,
+    oneshot::Sender<AsynResult<RequestResult>>,
+) -> ActorMessage;
+
 /// Cloneable async handle to a port actor.
 ///
 /// All methods construct the appropriate [`RequestOp`], send it to the actor,
@@ -894,6 +902,40 @@ impl PortHandle {
         )
     }
 
+    /// Whether a request at `addr` would run now rather than be refused or
+    /// wait for an enable: the port enabled and connected, the device enabled
+    /// (asynManager.c:1543-1554, :877). Read here, with no request queued.
+    pub fn check_enabled(&self, addr: i32) -> AsynResult<()> {
+        self.gate
+            .check(crate::user::ConnectCheck::Required)
+            .map_err(AsynError::from)?;
+        self.devices
+            .check_device_enabled(addr)
+            .map_err(AsynError::into_queue_refusal)
+    }
+
+    /// [`Self::submit_blocking`] for a thread that serves more than the
+    /// device at `addr`: where that would wait until the port or device is
+    /// enabled again (asynManager.c:808-810, :877), this returns
+    /// [`AsynError::QueueRefused`] and the request never runs. A device that
+    /// is only disconnected does not stop it, as in C for a user with no
+    /// `timeoutUser` (:886).
+    pub fn submit_blocking_or_refuse(
+        &self,
+        reason: usize,
+        addr: i32,
+        op: RequestOp,
+    ) -> AsynResult<RequestResult> {
+        let user = AsynUser::new(reason).with_addr(addr);
+        if self.lends(&op, &user) {
+            return self.submit_blocking(op, user);
+        }
+        self.blocking(
+            "submit_blocking_or_refuse",
+            self.submit_message(op, user, CancelToken::new(), ActorMessage::never_parked),
+        )
+    }
+
     /// [`Self::submit_blocking`] with `held` run on the outcome before the
     /// port is released, where C SyncIO prints its TRACEIO_DEVICE line
     /// (asynOctetSyncIO.c:194-200).
@@ -939,12 +981,23 @@ impl PortHandle {
         user: AsynUser,
         cancel: CancelToken,
     ) -> AsynResult<RequestResult> {
+        self.submit_message(op, user, cancel, ActorMessage::new)
+            .await
+    }
+
+    async fn submit_message(
+        &self,
+        op: RequestOp,
+        user: AsynUser,
+        cancel: CancelToken,
+        message: NewMessage,
+    ) -> AsynResult<RequestResult> {
         let lock_port = user.lock_port == Some(crate::user::LockPort::Queued);
         let result = async {
             crate::port_actor::queue_request_gate(&self.gate, &op, &user, self.multi_device)?;
             let queue_timeout = user.queue_timeout;
             let (reply_tx, reply_rx) = oneshot::channel();
-            self.send(ActorMessage::new(op, user, cancel.clone(), reply_tx))?;
+            self.send(message(op, user, cancel.clone(), reply_tx))?;
             self.await_reply(reply_rx, cancel, queue_timeout).await
         }
         .await;
@@ -4252,6 +4305,94 @@ mod tests {
         let err = handle.hold_driver_blocking::<Other>().err().unwrap();
         assert!(err.to_string().contains("Other"), "{err}");
         handle.write_int32_blocking(0, 0, 3).unwrap();
+    }
+
+    /// A two-device port whose requests queue for its thread, and that
+    /// thread's hold until the sender drops.
+    fn queueing_handle() -> PortHandle {
+        let mut driver = TestDriver::new();
+        driver.base = PortDriverBase::new(
+            "handle_test",
+            2,
+            PortFlags {
+                multi_device: true,
+                can_block: true,
+                ..PortFlags::default()
+            },
+            InterfaceMask::INT32,
+            InterfaceMask::NONE,
+        );
+        driver.base.create_param("VAL", ParamType::Int32).unwrap();
+        let mut handle = make_handle(driver);
+        handle.set_can_block(true);
+        handle
+    }
+
+    fn write_or_refuse(handle: &PortHandle, addr: i32) -> AsynResult<()> {
+        let write = RequestOp::Int32Write { value: 1 };
+        handle.submit_blocking_or_refuse(0, addr, write).map(|_| ())
+    }
+
+    /// The device's own address and the port's (-1) stop it; another
+    /// device's, or an address the port never saw, does not.
+    #[test]
+    fn a_write_to_a_disabled_device_is_refused_at_once() {
+        for (disabled, addr, message) in [
+            (1, 1, Some("port handle_test  or device 1 not enabled")),
+            (-1, 1, Some("port handle_test disabled")),
+            (0, 1, None),
+        ] {
+            let handle = queueing_handle();
+            handle.set_enable(disabled, false).unwrap();
+            for result in [handle.check_enabled(addr), write_or_refuse(&handle, addr)] {
+                let refused =
+                    result.map_err(|e| (e.is_queue_refused(), e.message_display().to_string()));
+                match message {
+                    Some(message) => assert_eq!(refused, Err((true, message.to_owned()))),
+                    None => assert_eq!(refused, Ok(())),
+                }
+            }
+            handle.set_enable(disabled, true).unwrap();
+            handle.check_enabled(addr).unwrap();
+            write_or_refuse(&handle, addr).unwrap();
+        }
+    }
+
+    /// Disabled between the caller's question and the port thread's turn; the
+    /// request behind it keeps its place, as C's does.
+    #[test]
+    fn a_queued_write_is_refused_when_its_device_is_disabled_first() {
+        for disabled in [1, -1] {
+            let handle = queueing_handle();
+            let (free, held) = std::sync::mpsc::channel::<()>();
+            let (entered, in_call) = std::sync::mpsc::channel();
+            let hold = DriverCall::new(move |_| {
+                entered.send(()).unwrap();
+                let _ = held.recv();
+            });
+            handle
+                .submit_unanswered(RequestOp::WithDriver(hold), AsynUser::default())
+                .unwrap();
+            in_call.recv().unwrap();
+            let mut context = Context::from_waker(Waker::noop());
+            let mut queue = |value, message: NewMessage| {
+                let write = RequestOp::Int32Write { value };
+                let user = AsynUser::new(0).with_addr(1);
+                let mut written =
+                    Box::pin(handle.submit_message(write, user, CancelToken::new(), message));
+                assert!(written.as_mut().poll(&mut context).is_pending());
+                written
+            };
+            let refused = queue(1, ActorMessage::never_parked);
+            let mut parked = queue(5, ActorMessage::new);
+            handle.set_enable(disabled, false).unwrap();
+            drop(free);
+            let error = block_on_prebounded_reply(refused).unwrap_err();
+            assert!(error.is_queue_refused(), "{disabled}: {error}");
+            assert!(parked.as_mut().poll(&mut context).is_pending());
+            handle.set_enable(disabled, true).unwrap();
+            block_on_prebounded_reply(parked).unwrap();
+        }
     }
 
     /// Boundary: a call with no closure — the second clone of a request — is

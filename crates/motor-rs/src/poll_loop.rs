@@ -1,10 +1,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use asyn_rs::error::{AsynError, AsynResult};
 use asyn_rs::interfaces::motor::{
     AsynMotor, Model1Motor, MotorStatus, PollFailure, PortSet, PortSets, Readback, StatusWrite,
 };
-use asyn_rs::port_handle::{ForbidBlocking, forbid_blocking};
+use asyn_rs::port_handle::{ForbidBlocking, PortHandle, forbid_blocking};
+use asyn_rs::request::RequestOp;
 use asyn_rs::trace::TraceMask;
 use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task::{
@@ -1220,17 +1222,23 @@ fn stale_data_max_delay(update_delay: Duration, quantum: Duration) -> Duration {
 
 /// The record's speed write `command` on an asynMotorController axis: the
 /// port's own `writeFloat64`, whose base stores the parameter the next
-/// move reads (asynMotorController.cpp:289, :297-300).
-fn write_controller_speed(trace: &MotorTrace, command: &MotorCommand) {
-    let Some(port) = crate::devices::controller_port_handle(trace.port()) else {
-        return;
-    };
-    let Some((function, WriteValue::Float64(value))) = c_write(command) else {
-        return;
-    };
-    if let Err(e) = port.write_float64_blocking(function as usize, trace.addr(), value) {
+/// move reads (asynMotorController.cpp:289, :297-300). `Err` is a write the
+/// port's queue refused.
+fn write_controller_speed(
+    port: Option<&PortHandle>,
+    trace: &MotorTrace,
+    command: &MotorCommand,
+) -> AsynResult<()> {
+    if let Some(port) = port
+        && let Some((function, value @ WriteValue::Float64(_))) = c_write(command)
+        && let Err(e) = write_port(port, trace, function, value)
+    {
+        if e.is_queue_refused() {
+            return Err(e);
+        }
         dev_motor_asyn_reply(trace, command, function, Some(&e.message_display()));
     }
+    Ok(())
 }
 
 /// `command` on the speeds an asynMotorController axis moves on: its
@@ -1258,6 +1266,8 @@ enum Speeds {
     Stored,
     /// A move or stop on the stored speeds.
     Resolved(MotorCommand),
+    /// A speed write the port's queue refused.
+    Refused(AsynError),
 }
 
 /// A `motorPoller` thread [`MotorPollLoop::start`] started; awaiting it
@@ -1591,15 +1601,17 @@ impl Axis {
         }
         let motor = self.driver.motor();
         let records = self.places[place].records().clone();
-        let drv_port = batch
-            .trace
-            .is_model2()
-            .then(|| crate::devices::drv_motor_asyn_port_handle(batch.trace.port()))
-            .flatten();
+        let queue = if batch.trace.is_model2() {
+            crate::devices::drv_motor_asyn_port_handle(batch.trace.port())
+        } else if batch.trace.is_controller() && batch.record.is_some() {
+            crate::devices::controller_port_handle(batch.trace.port())
+        } else {
+            None
+        };
         let port = PortCtx::of(&batch.trace);
         let sender = batch.record.map(|record| (place, record));
         let mut cdir = None;
-        for command in &batch.commands {
+        for (at, command) in batch.commands.iter().enumerate() {
             if let MotorCommand::MoveDirection { forward } = *command {
                 cdir = Some(forward);
                 continue;
@@ -1612,14 +1624,29 @@ impl Axis {
                 records.get_info(record);
                 continue;
             }
+            // C asks at `queueRequest`, and lets the axis's requests wait in
+            // the port's queue once it took them (asynManager.c:877). This
+            // thread serves every axis, so the whole rest is refused: a move
+            // must not run without the speeds before it.
+            if batch.record.is_some()
+                && let Some(Err(e)) = queue.as_ref().map(|q| q.check_enabled(batch.trace.addr()))
+            {
+                return refuse_queued(&records, batch, at, &e);
+            }
             if batch.record.is_some() {
                 async_callback_flow(&batch.trace, command);
             }
-            if let (Some(drv), Motor::Polled(motor)) = (&drv_port, &motor)
+            if let (Some(drv), true, Motor::Polled(motor)) =
+                (&queue, batch.trace.is_model2(), &motor)
                 && let Some(write) = drv_motor_asyn_write(command)
             {
                 // The port's write takes the axis lock itself.
-                let result = write_drv_motor_asyn(drv, &batch.trace, write);
+                let result = write_port(drv, &batch.trace, write.0, write.1);
+                if let Err(e) = &result
+                    && e.is_queue_refused()
+                {
+                    return refuse_queued(&records, batch, at, e);
+                }
                 let Ok(mut locked) = motor.lock() else {
                     return;
                 };
@@ -1648,9 +1675,10 @@ impl Axis {
             // The port route already moves on the port's own parameters.
             let command = match batch
                 .record
-                .and_then(|_| self.speeds_for(&batch.trace, command))
+                .and_then(|_| self.speeds_for(queue.as_ref(), &batch.trace, command))
             {
                 Some(Speeds::Stored) => continue,
+                Some(Speeds::Refused(e)) => return refuse_queued(&records, batch, at, &e),
                 Some(Speeds::Resolved(c)) => {
                     stored = c;
                     &stored
@@ -1754,11 +1782,18 @@ impl Axis {
     /// model-2 axis's are its port's. A model-1 driver keeps none: each
     /// SET_* reaches it in the record's order, as C's `build_trans` appends
     /// each to the message.
-    fn speeds_for(&mut self, trace: &MotorTrace, command: &MotorCommand) -> Option<Speeds> {
+    fn speeds_for(
+        &mut self,
+        port: Option<&PortHandle>,
+        trace: &MotorTrace,
+        command: &MotorCommand,
+    ) -> Option<Speeds> {
         if trace.is_controller() {
             if command.is_speed_write() {
-                write_controller_speed(trace, command);
-                return Some(Speeds::Stored);
+                return Some(match write_controller_speed(port, trace, command) {
+                    Ok(()) => Speeds::Stored,
+                    Err(e) => Speeds::Refused(e),
+                });
             }
             if !command.runs_on_speeds() {
                 return None;
@@ -2823,18 +2858,21 @@ fn drv_motor_asyn_write(cmd: &MotorCommand) -> Option<(i32, WriteValue)> {
     Some((drv_motor_asyn_reason(cmd)?, value))
 }
 
-/// devMotorAsyn's `pasynFloat64->write` / `pasynInt32->write` of `write` to
-/// the model-2 port on the record's axis (devMotorAsyn.c:689-708).
-fn write_drv_motor_asyn(
-    port: &asyn_rs::port_handle::PortHandle,
+/// devMotorAsyn's `pasynFloat64->write` / `pasynInt32->write` on the record's
+/// axis (devMotorAsyn.c:689-708). The controller's thread makes it for one
+/// axis while the others wait, so it never waits for an enable.
+fn write_port(
+    port: &PortHandle,
     trace: &MotorTrace,
-    (reason, value): (i32, WriteValue),
-) -> asyn_rs::error::AsynResult<()> {
-    let reason = reason as usize;
-    match value {
-        WriteValue::Float64(v) => port.write_float64_blocking(reason, trace.addr(), v),
-        WriteValue::Int32(v) => port.write_int32_blocking(reason, trace.addr(), v),
-    }
+    reason: i32,
+    value: WriteValue,
+) -> AsynResult<()> {
+    let op = match value {
+        WriteValue::Float64(value) => RequestOp::Float64Write { value },
+        WriteValue::Int32(value) => RequestOp::Int32Write { value },
+    };
+    port.submit_blocking_or_refuse(reason as usize, trace.addr(), op)
+        .map(|_| ())
 }
 
 /// The position a SET_POSITION or encoder-position write sets.
@@ -3916,6 +3954,45 @@ pub fn refuse_commands(trace: &MotorTrace, missing: MissingAxis, commands: &[Mot
     }
 }
 
+/// The commands of `batch` from `at` on, refused by their port's queue with
+/// `e`: C `build_trans`'s line for each (devMotorAsyn.c:641-647), and the
+/// record ends the motion they were for.
+///
+/// C defect, not copied: `build_trans` has counted the move and the record
+/// has cleared DMOV by then, so C's record waits for a callback that never
+/// comes.
+fn refuse_queued(records: &AxisSubscribers, batch: &CommandBatch, at: usize, e: &AsynError) {
+    let Some(record) = batch.record else {
+        return;
+    };
+    let trace = &batch.trace;
+    let (mut refused, mut moves) = (false, 0);
+    for command in &batch.commands[at..] {
+        match command {
+            MotorCommand::MoveDirection { .. } => {}
+            MotorCommand::InitEncoderRatio { .. } | MotorCommand::InitPosition { .. } => {
+                dev_motor_asyn_reply(trace, command, 0, Some(&e.message_display()));
+            }
+            _ => {
+                trace.print(
+                    TraceMask::ERROR,
+                    trace.update_status_reason(),
+                    format_args!(
+                        "devMotorAsyn::build_trans: {} error calling queueRequest, {}\n",
+                        trace.record(),
+                        e.message_display()
+                    ),
+                );
+                refused = true;
+                moves += u32::from(command.is_move());
+            }
+        }
+    }
+    if refused {
+        records.refused(record, moves);
+    }
+}
+
 /// devMotorAsyn's own line for a finished `cmd`: `init_controller`'s report
 /// of its two synchronous writes (devMotorAsyn.c:187-235), or `asynCallback`'s
 /// write failure (:700-707) carrying the driver's `errorMessage`.
@@ -4049,7 +4126,11 @@ pub(crate) mod drv_motor_asyn_stand_in {
             base: PortDriverBase::new(
                 port,
                 1,
-                PortFlags::default(),
+                PortFlags {
+                    multi_device: true,
+                    can_block: true,
+                    ..PortFlags::default()
+                },
                 asyn_rs::port::InterfaceMask::INT32
                     | asyn_rs::port::InterfaceMask::UINT32_DIGITAL
                     | asyn_rs::port::InterfaceMask::FLOAT64
@@ -4349,6 +4430,35 @@ mod tests {
         let controller_poll = poll_loop.controller_poll.clone();
         poll_loop.axes[0].execute(0, &batch, &controller_poll, Instant::now());
         assert_eq!(reads.take(), [Some(moving)]);
+    }
+
+    /// The poller serves the port's other axes too, so it does not wait
+    /// where C's port thread passes the one axis over.
+    #[test]
+    fn a_command_to_a_disabled_model2_axis_is_refused() {
+        let port = "PLM2DISABLED";
+        let (mut poll_loop, axis, _params) = model2_sim(port, Vec::new(), Vec::new());
+        let asyn = crate::devices::drv_motor_asyn_port_handle(port).unwrap();
+        let trace = Arc::new(MotorTrace::with_user(axis.address().clone()));
+        let (record, state, reads) = bind_accepting(&poll_loop, &trace);
+        let batch = CommandBatch {
+            trace,
+            record: Some(record),
+            commands: vec![MotorCommand::MoveAbsolute {
+                position: 2.0,
+                min_velocity: 0.1,
+                velocity: 1.0,
+                acceleration: 1.0,
+            }],
+        };
+        let controller_poll = poll_loop.controller_poll.clone();
+        for enabled in [false, true] {
+            asyn.set_enable(0, enabled).unwrap();
+            state.lock().unwrap().move_queued();
+            poll_loop.axes[0].execute(0, &batch, &controller_poll, Instant::now());
+            assert_eq!(reads.take().len(), 1);
+            assert_eq!(state.lock().unwrap().take_refused(), !enabled);
+        }
     }
 
     #[test]

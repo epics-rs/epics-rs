@@ -1212,6 +1212,15 @@ impl Record for MotorRecord {
         // is the stat this pass commits.
         self.internal.comm_alarm =
             common.nsta == epics_base_rs::server::recgbl::alarm_status::COMM_ALARM;
+        // Past `comm_alarm`: a refusal is over once the port is enabled, and
+        // the next command must reach the port to find that out.
+        if self.internal.refused {
+            epics_base_rs::server::recgbl::rec_gbl_set_sevr(
+                common,
+                epics_base_rs::server::recgbl::alarm_status::COMM_ALARM,
+                epics_base_rs::server::record::AlarmSeverity::Invalid,
+            );
+        }
     }
 }
 

@@ -22,14 +22,18 @@ impl MotorRecord {
     /// with `needUpdate`, the settle delay's expiry, a model-1 driver's
     /// `mr->cdir` — so the callback's own later pass reads nothing new.
     pub(crate) fn determine_event(&mut self) -> Option<MotorEvent> {
-        let (cdir, delay_id, update) = self.device_state.as_ref().and_then(|state| {
+        let (cdir, delay_id, update, refused) = self.device_state.as_ref().and_then(|state| {
             let mut ds = state.lock().ok()?;
+            let update = ds.update_values().map(MotorEvent::DeviceUpdate);
+            let refused = update.is_some() && ds.take_refused();
             Some((
                 ds.driver_cdir.take(),
                 ds.expired_delay_id.take(),
-                ds.update_values().map(MotorEvent::DeviceUpdate),
+                update,
+                refused,
             ))
         })?;
+        self.internal.refused = refused;
         if let Some(cdir) = cdir {
             self.stat.cdir = i16::from(cdir);
         }

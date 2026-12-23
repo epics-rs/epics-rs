@@ -98,6 +98,9 @@ pub struct MotorDeviceState {
     ///
     /// [`Model1Motor::poll_in_motion`]: asyn_rs::interfaces::motor::Model1Motor::poll_in_motion
     pub(crate) driver_cdir: Option<bool>,
+    /// The port's queue refused the record's last commands
+    /// ([`Self::take_refused`]).
+    refused: bool,
 
     // Record → DeviceSupport
     pub pending_actions: Option<DeviceActions>,
@@ -362,6 +365,17 @@ pub(crate) fn async_callback(
     });
 }
 
+/// The port's queue refused commands of `record`, `moves` of them
+/// move-class ([`MotorDeviceState::commands_refused`]).
+fn refused_callback(state: &SharedDeviceState, record: &str, moves: u32) {
+    call_back(
+        state,
+        record,
+        move |ds| ds.commands_refused(moves),
+        |ds| ds.move_ended(moves),
+    );
+}
+
 impl MotorDeviceState {
     /// C `statusCallback` (devMotorAsyn.c:755-762) under the record's lock
     /// (`call_back`): copy the post, and unless a move is pending process
@@ -404,13 +418,36 @@ impl MotorDeviceState {
     /// `async_callback`): the last move to finish processes the record
     /// with the last status posted.
     pub fn move_done(&mut self) -> IoIntrAction {
-        let callbacks = &mut self.callbacks;
-        callbacks.move_request_pending = callbacks.move_request_pending.saturating_sub(1);
-        if callbacks.move_request_pending > 0 {
+        self.refused = false;
+        self.end_moves(1)
+    }
+
+    /// Commands the port's queue refused, `moves` of them move-class: the
+    /// pass that ends a move, marked for the record to end it unmoved.
+    fn commands_refused(&mut self, moves: u32) -> IoIntrAction {
+        self.refused = true;
+        self.end_moves(moves)
+    }
+
+    /// Whether the record's last commands were refused, for its pass on the
+    /// status that ends them. With a later move still pending, what becomes
+    /// of that one decides.
+    pub(crate) fn take_refused(&mut self) -> bool {
+        self.callbacks.move_request_pending == 0 && std::mem::take(&mut self.refused)
+    }
+
+    fn end_moves(&mut self, moves: u32) -> IoIntrAction {
+        self.move_ended(moves);
+        if self.callbacks.move_request_pending > 0 {
             return IoIntrAction::Skip;
         }
         self.latest_status = Some(self.stamp(self.callbacks.status.clone()));
         IoIntrAction::Process
+    }
+
+    fn move_ended(&mut self, moves: u32) {
+        let pending = &mut self.callbacks.move_request_pending;
+        *pending = pending.saturating_sub(moves);
     }
 
     /// `asynCallback` before `dbScanLockOK` (devMotorAsyn.c:728-729): a
@@ -850,6 +887,19 @@ impl AxisSubscribers {
             return;
         };
         async_callback(&state, trace.record(), command);
+    }
+
+    /// The port's queue refused commands of `record`, `moves` of them
+    /// move-class.
+    pub(crate) fn refused(&self, record: RecordId, moves: u32) {
+        let bound = self
+            .lock()
+            .records
+            .get(record)
+            .map(|bound| (bound.device_state.clone(), bound.trace.clone()));
+        if let Some((state, trace)) = bound {
+            refused_callback(&state, trace.record(), moves);
+        }
     }
 }
 

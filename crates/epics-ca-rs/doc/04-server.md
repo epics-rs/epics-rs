@@ -57,7 +57,7 @@ pub struct CaServer {
     introspection_addr: Option<SocketAddr>,
     drain_grace_secs:   Option<u64>,
     beacon_reset:       Arc<Notify>,
-    // ... mDNS, dynamic DNS and capability-token settings
+    // ... dynamic DNS and capability-token settings
 }
 ```
 
@@ -88,7 +88,7 @@ delegate to the IOC builder. CA-specific knobs:
    future waits for that save too.
 3. Start the parts, each a task owned by `Started`: the TCP listeners, the
    optional HAG name refresh, the optional HTTP introspection endpoint, and
-   the UDP responders. mDNS and dynamic DNS are announced here too.
+   the UDP responders. The dynamic DNS registration is sent here too.
 4. Announce that the server is serving, which lets `iocInit` return, and run
    the beacon emitter.
 
@@ -96,16 +96,25 @@ delegate to the IOC builder. CA-specific knobs:
 SIGTERM or SIGINT when no `IocApplication` owns those signals, or when the
 process runs its exit callbacks. Each of these ways out, and dropping the
 future, goes through `Going::end`: it stops every part, closes the clients,
-starts to withdraw the announcements and writes the last audit lines, which the
-exit callbacks wait for. An exit called on the only thread of the
-current-thread runtime that runs the server cannot wait for work of that
-runtime: the last audit lines and the DNS withdrawal are lost. So they may be
-when a `main` drops the future and returns without running the exit callbacks.
+withdraws the announcements and writes the last audit lines. Each way out waits
+for the DNS withdrawal, which gives up after 2 seconds: it has a thread and a
+runtime of its own, `CAS-DNS`, started only for a server that registers. The
+exit callbacks and `run()` itself wait for the audit lines too, at the same
+time. Two ways out may lose the last audit lines: an exit called on the only
+thread of the current-thread runtime that runs the server, which cannot wait for
+work of that runtime, and a `main` that drops the future and returns without
+running the exit callbacks.
 
 Once a thread has called `runtime::exit::exit(status)`, neither `run()` nor
 `run_with_shell` returns, so `main` cannot end the process with another status
 or before the exit callbacks are done. A SIGTERM or SIGINT that comes while
 they run does not cut them short either.
+
+Once a SIGTERM or SIGINT has told an `IocApplication` to stop, its startup
+script, the lines queued by `afterIocRunning` and its prompt run no further
+line, also while a drain goes on. A line that is running goes on until the
+process ends. A shell that a program or an exit callback opens by itself is not
+held.
 
 Record scanning is not the server's: the IOC core runs it
 (`epics_base_rs::server::scan::ScanOwner`).
@@ -113,6 +122,12 @@ Record scanning is not the server's: the IOC core runs it
 `run_with_shell` is the same plus an iocsh REPL on a separate thread for
 interactive control. It ends with the shell, or with the server's error if
 the server ends before it is serving.
+
+The server reports through `tracing`, so a program without a subscriber shows
+none of it. `softioc-rs` prints WARN and ERROR on stderr. A client can cause
+some of these lines, so each place in the code that prints one has 200 lines at
+once and then one a second; the console says when lines are held back and how
+many.
 
 ## TCP listener (`tcp.rs::serve_tcp`)
 
@@ -312,19 +327,20 @@ goes straight to the outbox, as pcas answers on the stream.
 `EPICS_CAS_INTF_ADDR_LIST` (default: `0.0.0.0`): a socket on the
 interface's own address and, for a listed address, a second one on its
 broadcast address, except on Windows. Multicast groups in the list are
-joined on the interface sockets. `run_udp_search_responder` runs one task
-per responder, which answers SEARCH requests from either socket. A reply
-always leaves through the interface's own socket, as C's does
-(`cast_server.c:127`), so it carries an address the server listens on. The
-first responder to end ends the server.
+joined on the interface sockets. `run_udp_search_responder` runs one thread
+per socket, C's `CAS-UDP` and `CAS-UDP2`: a search storm then costs the
+circuits no worker of the runtime. A lookup that has to wait goes on as a
+task there and hands its answer back. A reply always leaves through the
+interface's own socket, as C's does (`cast_server.c:127`), so it carries an
+address the server listens on. The first thread to end ends the server.
 
 ```rust
 loop {
-    let (len, src) = socket.recv_from(&mut buf).await?;
+    let (len, src) = socket.recv_from(&mut buf)?;
     if ignore_addrs.contains(src.ip()) { continue; }
     for each framed CA_PROTO_SEARCH in buf {
         let pv_name = parse_payload(...);
-        if db.has_name(&pv_name).await {
+        if db.has_name(&pv_name) {
             send_search_reply(...);                  // VERSION + SEARCH + 8B
         } else if hdr.data_type == CA_DO_REPLY {
             send_not_found(...);                     // NOT_FOUND header

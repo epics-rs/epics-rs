@@ -30,7 +30,10 @@
 //! `rate_limited`, `paused`, `shutdown` or `error`.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+use epics_base_rs::runtime::log::{errlog_vprintf, queue_stderr_line};
 
 use crate::log_file::LogFile;
 
@@ -122,7 +125,9 @@ impl AuditSink {
                 }
             }
             AuditSink::Stderr => {
-                epics_libcom_rs::stderr_println!("{line}");
+                if !queue_stderr_line(format_args!("{line}")) {
+                    count_drop();
+                }
             }
             AuditSink::Custom(w) => {
                 w.write_line(line).await;
@@ -285,6 +290,8 @@ fn push_kv(s: &mut String, k: &str, v: &str) {
 #[derive(Clone)]
 pub struct AuditLogger {
     tx: tokio::sync::mpsc::Sender<Queued>,
+    /// Lines the full queue refused that errlog has not been told of.
+    refused: Arc<AtomicU64>,
     format: AuditFormat,
 }
 
@@ -315,7 +322,8 @@ impl AuditLogger {
         format: AuditFormat,
     ) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::channel(AUDIT_QUEUE_CAPACITY);
-        let sink = Arc::new(sink);
+        let refused = Arc::new(AtomicU64::new(0));
+        let to_say = Arc::clone(&refused);
         // Takes the reactor rather than reading one off the calling thread:
         // this is the one task that ever touches the sink, so a logger built
         // where no reactor is reachable is a logger that silently writes
@@ -328,9 +336,21 @@ impl AuditLogger {
                     #[cfg(tokio_backend)]
                     Queued::Flush(done) => drop(done.send(())),
                 }
+                if rx.len() <= AUDIT_QUEUE_CAPACITY / 2 {
+                    let lost = to_say.swap(0, Ordering::Relaxed);
+                    if lost > 0 {
+                        errlog_vprintf(format_args!(
+                            "audit log: {lost} records lost while its queue was full\n"
+                        ));
+                    }
+                }
             }
         });
-        Self { tx, format }
+        Self {
+            tx,
+            refused,
+            format,
+        }
     }
 
     pub fn log(&self, ev: AuditEvent<'_>) {
@@ -342,6 +362,7 @@ impl AuditLogger {
         // count it — losing a line under sustained overload is
         // strictly better than pinning a CA connection.
         if self.tx.try_send(Queued::Line(line)).is_err() {
+            self.refused.fetch_add(1, Ordering::Relaxed);
             count_drop();
         }
     }
@@ -394,6 +415,49 @@ mod tests {
         assert_eq!(
             body, "one\ntwo\n",
             "both lines landed, each terminated, in order"
+        );
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn records_a_full_queue_refuses_are_said_once_it_has_room() {
+        struct Stalled(tokio::sync::Semaphore);
+        #[async_trait::async_trait]
+        impl AuditWriter for Arc<Stalled> {
+            async fn write_line(&self, _: &str) {
+                self.0.acquire().await.unwrap().forget();
+            }
+        }
+        let sink = Arc::new(Stalled(tokio::sync::Semaphore::new(0)));
+        let logger = AuditLogger::new(
+            &epics_base_rs::runtime::task::Reactor::current().unwrap(),
+            AuditSink::Custom(Box::new(Arc::clone(&sink))),
+        );
+        let mut errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+        // One more may be with the writer already.
+        for _ in 0..AUDIT_QUEUE_CAPACITY + 101 {
+            logger.log(AuditEvent {
+                event: "connect",
+                peer: "10.0.0.5:1234",
+                user: "",
+                host: "",
+                pv: "",
+                value: "",
+                result: "",
+            });
+        }
+        let refused = logger.refused.load(Ordering::Relaxed);
+        assert!((100..=101).contains(&refused), "{refused}");
+        sink.0.add_permits(2 * AUDIT_QUEUE_CAPACITY);
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while errlog.lines().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "nothing is said");
+            epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            errlog.finish(),
+            [format!(
+                "audit log: {refused} records lost while its queue was full\n"
+            )]
         );
     }
 

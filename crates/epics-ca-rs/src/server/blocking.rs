@@ -43,9 +43,8 @@
 //! S1b adds the UDP name-search responder ([`BlockingCaServer::serve_udp_search`]),
 //! the analogue of C's `CAS-UDP` thread (`cast_server`, `cast_server.c:113`):
 //! a blocking `std::net::UdpSocket` `recv_from` loop that drives the shared
-//! `crate::server::udp::parse_search_datagram` decode on the thread (again
-//! via [`ParkToken::block_on`], taken once when it starts) and `sendto`s the
-//! reply, so a SEARCH
+//! `crate::server::udp::parse_search_datagram` decode on the thread, polls the
+//! lookups that wait between datagrams, and `sendto`s the reply, so a SEARCH
 //! reply is byte-identical to the async responder. The socket is bound with
 //! raw `libc` ([`bind_udp_search`]) so its `SO_REUSEADDR`/`SO_REUSEPORT`
 //! shared-port setup needs no `socket2`. The broadcast companion, the
@@ -71,7 +70,7 @@
 //! (`SEND_LOCK`, `server.h:221`), because two threads write it — the
 //! `camsgtask` command thread and the `CAS-event` monitor thread
 //! (`dbEvent.c:1016`). C's per-client send buffer (`client->send`) is the
-//! circuit's [`Outbox`] here, which the client thread appends command replies
+//! circuit's `Outbox` here, which the client thread appends command replies
 //! to and the per-client event thread (`run_event_task`) monitor updates.
 //! Either sends the whole buffer, under an `Arc<Mutex<SendBuf>>` that owns the
 //! socket: the two never interleave a frame, and a reply held for more input
@@ -148,6 +147,8 @@ use epics_base_rs::runtime::task::{
 };
 use epics_base_rs::runtime::worker_pool::{AcquireError, Worker, WorkerPool, WorkerRole};
 use epics_base_rs::server::database::PvDatabase;
+use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt, StreamExt};
 use tokio::sync::mpsc;
 
 use crate::protocol::{
@@ -161,13 +162,15 @@ use crate::server::recv::{Admit, Gate, RecvAccumulator};
 use crate::server::send::RetryTransient;
 use crate::server::stats::{ClientSlot, ServerStats};
 use crate::server::tcp::{
-    Blocked, CircuitActivity, ClientState, ClientTable, Dispatched, EventTaskControl, LeftWrites,
-    ReadStep, Resume, ServerCaps, SubscriptionDelivery, dispatch_message, finish_write,
-    is_peer_disconnect, log_circuit, on_event_add, on_event_cancel, on_read,
-    print_forcing_disconnect, report_gate_error, resume_write, run_event_task, serve_write_head,
-    start_reply_owner, write_end_queue,
+    Blocked, CircuitActivity, CircuitSearches, ClientState, ClientTable, Dispatched,
+    EventTaskControl, LeftWrites, ReadStep, Resume, ServerCaps, SubscriptionDelivery,
+    dispatch_message, finish_write, is_peer_disconnect, log_circuit, on_event_add, on_event_cancel,
+    on_read, print_forcing_disconnect, report_gate_error, resume_write, run_event_task,
+    serve_write_head, start_reply_owner, write_end_queue,
 };
-use crate::server::udp::{self, SearchReplyBatch};
+use crate::server::udp::{
+    self, Deferred, DeferredSearch, SearchReplyBatch, WaitingPlace, WaitingSearches,
+};
 
 /// The EPICS priority the TCP accept loop runs at.
 ///
@@ -195,7 +198,7 @@ const CAS_TCP_PRIORITY: ThreadPriority =
 /// traffic from every client on the subnet, and a search storm the server did
 /// not ask for must not be able to starve an accept, a command dispatch or a
 /// monitor send.
-const CAS_UDP_PRIORITY: ThreadPriority =
+pub(super) const CAS_UDP_PRIORITY: ThreadPriority =
     ThreadPriority::Custom(ThreadPriority::CaServerLow.value() - 4);
 
 /// The EPICS priority the `CAS-beacon` sender runs at: `threadPrios[3]`
@@ -431,6 +434,8 @@ pub(crate) struct RunControl {
     /// One per listener served under this run, opened with it, so the stop
     /// that ends the run opens nothing to wake its `accept`.
     wakers: Mutex<Vec<AcceptWaker>>,
+    /// Shared by its search threads and its circuits.
+    waiting: Arc<WaitingSearches>,
 }
 
 impl RunControl {
@@ -448,6 +453,7 @@ impl RunControl {
             state: Mutex::new(state),
             changed: Condvar::new(),
             wakers: Mutex::new(Vec::new()),
+            waiting: Arc::default(),
         }
     }
 
@@ -702,6 +708,7 @@ impl BlockingCaServer {
                     let caps = self.caps;
                     let stats = self.stats.clone();
                     let left_writes = left_writes.clone();
+                    let waiting = self.run.waiting.clone();
                     // The single admission point. A client costs two threads,
                     // and it borrows both *together* — a client that could take
                     // the receiver and then wait for the event sender would, at
@@ -749,6 +756,7 @@ impl BlockingCaServer {
                         let mut state =
                             ClientState::new(tcp_port, db.clone(), Some(stats.clone()), caps);
                         state.left_writes = left_writes;
+                        state.searches = CircuitSearches::new(waiting);
                         if let Err(e) =
                             handle_client_blocking(event_worker, stream, peer, state, db, stats)
                         {
@@ -1163,30 +1171,33 @@ fn handle_udp_search_blocking(
     tcp_port: u16,
     run: &RunControl,
 ) -> CaResult<()> {
-    // Every datagram parks this thread on the shared decode, and nothing here
-    // enters a runtime, so whether it may park is asked once, here.
-    let park = ParkToken::here().ok_or_else(|| {
-        CaError::Protocol("blocking UDP responder: thread is inside an async runtime".into())
-    })?;
+    if ParkToken::here().is_none() {
+        return Err(CaError::Protocol(
+            "blocking UDP responder: thread is inside an async runtime".into(),
+        ));
+    }
+    let answers_from = reply.local_addr();
     // C `cast_server` reaches the watchdog through `casAttachThreadToClient`
     // (`cast_server.c:151`), the same call its TCP siblings make — the UDP
     // name-search thread is a registered task there too. One entry per call
     // is C's one entry per `CAS-UDP`/`CAS-UDP2` thread, named by the
     // interface it answers from. Unbounded: the loop parks in `recv_from`.
     let _watched = epics_base_rs::runtime::taskwd::taskwd_insert(
-        match reply.local_addr() {
+        match &answers_from {
             Ok(a) => format!("{role} {}", a.ip()),
             Err(_) => role.to_string(),
         },
         epics_base_rs::runtime::taskwd::CheckIn::Unbounded,
         None,
     );
-    // Cap each blocking `recv_from` so the loop can observe a stop between
-    // datagrams. C `cast_server` blocks in `recvfrom` forever; this timeout is
-    // only a clean-stop seam and is otherwise transparent to the protocol.
-    socket
-        .set_read_timeout(Some(Duration::from_millis(200)))
-        .map_err(CaError::Io)?;
+    let mut deferred = Deferred::new(
+        run.waiting.clone(),
+        answers_from.map_or(std::net::Ipv4Addr::UNSPECIFIED.into(), |a| a.ip()),
+    );
+    // The lookups that wait. This thread is the only executor here, so it
+    // polls them between datagrams.
+    let mut lookups = FuturesUnordered::new();
+    let mut read_timeout = None;
     // 64 KB = IPv4 max datagram, matching the async responder's recv buffer.
     let mut buf = vec![0u8; 64 * 1024];
 
@@ -1199,6 +1210,26 @@ fn handle_udp_search_blocking(
     let mut batch_addr: Option<SocketAddr> = None;
 
     while !run.state().is_stopped() {
+        while !lookups.is_empty()
+            && let Some(Some(found)) = lookups.next().now_or_never()
+        {
+            if let Some((true, place)) = found {
+                let (peer, dg) = WaitingPlace::reply(&place, tcp_port);
+                send_udp_reply(reply, peer, &dg);
+            }
+        }
+        // Cap each blocking `recv_from` so the loop can observe a stop, and an
+        // answered lookup, between datagrams. C `cast_server` blocks in
+        // `recvfrom` forever; the timeout is otherwise transparent to the
+        // protocol.
+        let cap = Some(match lookups.is_empty() {
+            true => Duration::from_millis(200),
+            false => Duration::from_millis(10),
+        });
+        if read_timeout != cap {
+            socket.set_read_timeout(cap).map_err(CaError::Io)?;
+            read_timeout = cap;
+        }
         let (len, src) = match socket.recv_from(&mut buf) {
             Ok(v) => v,
             // Idle cap fired: the recv queue is drained, so flush any held
@@ -1238,7 +1269,6 @@ fn handle_udp_search_blocking(
             // datagram's source (C `cas_send_dg_msg` flushes each full batch as
             // it fills).
             let mut ready: Vec<Vec<u8>> = Vec::new();
-            let mut deferred = Vec::new();
             udp::parse_search_datagram(
                 &buf[..len],
                 &db,
@@ -1251,16 +1281,7 @@ fn handle_udp_search_blocking(
             for dg in &ready {
                 send_udp_reply(reply, src, dg);
             }
-            // This thread is the only executor here, so a lookup that waits is
-            // resolved on it, after the answers already found are sent.
-            if !deferred.is_empty() {
-                flush_held_batch(reply, &mut batch, &mut batch_addr);
-            }
-            for search in deferred {
-                if let Some((peer, dg)) = park.block_on(search.resolve()) {
-                    send_udp_reply(reply, peer, &dg);
-                }
-            }
+            lookups.extend(deferred.drain().map(DeferredSearch::resolve));
         }
 
         // FIONREAD batch-up gate (C `cast_server.c:268-281`): flush the held
@@ -3806,7 +3827,7 @@ mod tests {
             src,
             &mut batch,
             &mut ready,
-            &mut Vec::new(),
+            &mut Deferred::new(Arc::default(), src.ip()),
         );
         if let Some(dg) = batch.shape_trailing() {
             ready.push(dg);
@@ -3970,6 +3991,77 @@ mod tests {
 
         run.stop();
         udp_thread.join().unwrap().unwrap();
+    }
+
+    /// The blocking driver's server for [`udp::waiting_search_tests`].
+    fn serve_searches(
+        db: Arc<PvDatabase>,
+        waiting: Arc<WaitingSearches>,
+    ) -> udp::waiting_search_tests::Served {
+        let resp = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = resp.local_addr().unwrap();
+        let run = Arc::new(RunControl {
+            waiting,
+            ..RunControl::running()
+        });
+        let server = BlockingCaServer::with_run(
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+            db.clone(),
+            Arc::default(),
+            ServerCaps::from_env(),
+            run.clone(),
+        )
+        .unwrap();
+        let circuits = server.local_addr().unwrap();
+        let accept = thread::spawn(move || server.serve());
+        let ctl = run.clone();
+        let udp_thread = thread::spawn(move || {
+            handle_udp_search_blocking(&resp, &resp, "CAS-UDP", &[], db, 5064, &ctl)
+        });
+        udp::waiting_search_tests::Served {
+            target,
+            circuits,
+            stop: Box::new(move || {
+                run.stop();
+                udp_thread.join().unwrap().unwrap();
+                accept.join().unwrap().unwrap();
+            }),
+        }
+    }
+
+    #[test]
+    fn a_full_blocking_responder_drops_a_hosts_search() {
+        udp::waiting_search_tests::a_full_server_drops_a_hosts_search(serve_searches);
+    }
+
+    #[test]
+    fn ten_thousand_names_of_a_client_wait_at_a_blocking_responder() {
+        udp::waiting_search_tests::ten_thousand_names_of_a_client_wait(serve_searches);
+    }
+
+    #[test]
+    fn a_repeated_search_joins_the_one_that_waits_at_a_blocking_responder() {
+        udp::waiting_search_tests::a_repeated_search_joins_the_one_that_waits(serve_searches);
+    }
+
+    #[test]
+    fn a_hung_lookup_is_given_up_at_a_blocking_responder() {
+        udp::waiting_search_tests::a_hung_lookup_is_given_up(serve_searches);
+    }
+
+    #[test]
+    fn a_blocking_responder_stopped_while_full_ends_every_lookup() {
+        udp::waiting_search_tests::a_stop_while_full_ends_every_lookup(serve_searches);
+    }
+
+    #[test]
+    fn a_blocking_circuits_search_without_room_is_unanswered() {
+        udp::waiting_search_tests::a_circuits_search_without_room_is_unanswered(serve_searches);
+    }
+
+    #[test]
+    fn a_blocking_circuits_hung_lookup_is_given_up() {
+        udp::waiting_search_tests::a_circuits_hung_lookup_is_given_up(serve_searches);
     }
 
     /// No `ParkToken` is taken under a runtime, so a responder started inside
@@ -4196,7 +4288,7 @@ mod tests {
                 client_addr,
                 &mut batch,
                 &mut ready,
-                &mut Vec::new(),
+                &mut Deferred::new(Arc::default(), client_addr.ip()),
             );
             udp::parse_search_datagram(
                 &dg2,
@@ -4205,7 +4297,7 @@ mod tests {
                 client_addr,
                 &mut batch,
                 &mut ready,
-                &mut Vec::new(),
+                &mut Deferred::new(Arc::default(), client_addr.ip()),
             );
             assert!(
                 ready.is_empty(),

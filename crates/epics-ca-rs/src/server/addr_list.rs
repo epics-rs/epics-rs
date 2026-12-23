@@ -433,7 +433,7 @@ mod tests {
         // INADDR_LOOPBACK as the "broadcast") but `caservertask.c:678`
         // gates the secondary-bind path on `!= INADDR_ANY`. We collapse
         // both cases by returning None for unspecified and loopback
-        // inputs — the caller (`udp.rs::run_single_responder`) only
+        // inputs — the caller (`udp.rs::bind_single_responder`) only
         // ever opens a second responder when the result is `Some`.
         assert_eq!(broadcast_for_ip(Ipv4Addr::UNSPECIFIED), None);
         assert_eq!(broadcast_for_ip(Ipv4Addr::LOCALHOST), None);

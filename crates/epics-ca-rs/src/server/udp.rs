@@ -1,11 +1,17 @@
 // The responder binder below is the one both drivers serve from: it binds
 // `std::net` sockets through `runtime::socket`, which builds on every target.
-// The async front-end wraps them for its `tokio::net` recv loops; the blocking
-// driver (`server::blocking_serving`) runs a thread per socket. The
-// decode/shape logic (`SearchReplyBatch`, `parse_search_datagram`,
-// `shape_search_reply_dg`) further down is shared the same way.
-use std::net::{Ipv4Addr, SocketAddr};
+// Both run a thread per socket: the async driver the ones below, the blocking
+// driver its own (`server::blocking_serving`). The decode/shape logic
+// (`SearchReplyBatch`, `parse_search_datagram`, `shape_search_reply_dg`)
+// further down is shared the same way.
+#[cfg(tokio_backend)]
+use futures_util::StreamExt;
+use std::collections::HashSet;
+use std::collections::hash_map::{Entry, HashMap};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 #[cfg(tokio_backend)]
 use tokio::net::UdpSocket;
 
@@ -13,9 +19,13 @@ use crate::protocol::*;
 #[cfg(tokio_backend)]
 use crate::server::pause;
 use epics_base_rs::error::CaResult;
-use epics_base_rs::net::{PortOrigin, PortUse, port_held};
 #[cfg(tokio_backend)]
-use epics_base_rs::net::{enable_so_rxq_ovfl_for_socket, recv_from_with_drop_count_socket};
+use epics_base_rs::net::enable_so_rxq_ovfl_for_socket;
+#[cfg(all(tokio_backend, not(unix)))]
+use epics_base_rs::net::recv_from_with_drop_count_socket;
+#[cfg(all(tokio_backend, unix))]
+use epics_base_rs::net::udp_rx;
+use epics_base_rs::net::{PortOrigin, PortUse, port_held};
 use epics_base_rs::server::database::{NameSearch, PvDatabase};
 
 /// Decide the UDP responder sockets to open: one `(bind_ip,
@@ -308,8 +318,10 @@ fn bind_responder_set(
     Ok(SetBind::Bound(BoundUdp { responders, port }))
 }
 
-/// Run the recv loops of responders already bound by
-/// [`bind_udp_responders`].
+/// Serve the responders already bound by [`bind_udp_responders`], each socket on
+/// a thread of its own, until the call's future is dropped. As a task, the loop
+/// would hold a worker of `reactor` for as long as a search storm keeps the
+/// socket's queue from emptying, and with it circuits, timers and the exit.
 ///
 /// `ignore_addrs` filters out source addresses that should never receive
 /// search replies (EPICS_CAS_IGNORE_ADDR_LIST).
@@ -325,23 +337,45 @@ pub async fn run_udp_search_responder(
     tcp_port: u16,
     ignore_addrs: Vec<Ipv4Addr>,
 ) -> CaResult<()> {
-    // Every interface's responder, aborted with the call's future: C ends
-    // `cast_server` with the thread.
-    let mut responders = epics_base_rs::runtime::task::TaskSet::new();
-    for responder in bound.responders {
-        responders.spawn(
-            reactor,
-            run_single_responder(db.clone(), responder, tcp_port, ignore_addrs.clone()),
-        );
+    serve_searches(Arc::default(), reactor, db, bound, tcp_port, ignore_addrs).await
+}
+
+/// [`run_udp_search_responder`], with the searches that wait held in
+/// `waiting`.
+#[cfg(tokio_backend)]
+pub(crate) async fn serve_searches(
+    waiting: Arc<WaitingSearches>,
+    reactor: &epics_base_rs::runtime::task::Reactor,
+    db: Arc<PvDatabase>,
+    bound: BoundUdp,
+    tcp_port: u16,
+    ignore_addrs: Vec<Ipv4Addr>,
+) -> CaResult<()> {
+    let mut serving = futures_util::stream::FuturesUnordered::new();
+    for BoundResponder {
+        bind_ip,
+        socket,
+        bcast,
+    } in bound.responders
+    {
+        let responder = Arc::new(SearchResponder {
+            reply: socket.clone(),
+            db: db.clone(),
+            bind_ip,
+            tcp_port,
+            ignore_addrs: ignore_addrs.clone(),
+            udp_rl: UdpRateLimiter::from_env(),
+            waiting: waiting.clone(),
+            reactor: reactor.clone(),
+            runtime: tokio::runtime::Handle::current(),
+        });
+        serving.push(responder.clone().start(socket, "CAS-UDP")?);
+        if let Some(bcast) = bcast {
+            serving.push(responder.start(bcast, "CAS-UDP2")?);
+        }
     }
     // None returns while it serves, so the first to end has failed.
-    match responders.join_next().await {
-        Some(Ok(result)) => result,
-        Some(Err(e)) => Err(epics_base_rs::error::CaError::Io(std::io::Error::other(
-            e.to_string(),
-        ))),
-        None => Ok(()),
-    }
+    serving.next().await.unwrap_or(Ok(()))
 }
 
 /// What `rsrv_init` prints when an interface bound to a specific address has
@@ -508,76 +542,111 @@ fn bind_single_responder(
     })
 }
 
-#[cfg(tokio_backend)]
-async fn run_single_responder(
-    db: Arc<PvDatabase>,
-    responder: BoundResponder,
-    tcp_port: u16,
-    ignore_addrs: Vec<Ipv4Addr>,
-) -> CaResult<()> {
-    let BoundResponder {
-        bind_ip,
-        socket,
-        bcast,
-    } = responder;
-    let socket = reactor_socket(&socket, bind_ip)?;
-    let bcast = bcast.map(|b| reactor_socket(&b, bind_ip)).transpose()?;
-    let responder = SearchResponder {
-        reply: socket.clone(),
-        db,
-        bind_ip,
-        tcp_port,
-        ignore_addrs,
-        udp_rl: UdpRateLimiter::from_env(),
-    };
-    let primary = responder.recv_loop(&socket, "CAS-UDP");
-
-    match bcast {
-        Some(bsock) => {
-            let secondary = responder.recv_loop(&bsock, "CAS-UDP2");
-            // First task to error wins; the other is dropped when this
-            // future returns. tokio::try_join is `Drop` on cancel, so the
-            // surviving loop's recv() future cancels cleanly.
-            tokio::try_join!(primary, secondary).map(|_| ())
-        }
-        None => primary.await,
-    }
-}
-
 /// What the two receive loops of one interface share.
 #[cfg(tokio_backend)]
 struct SearchResponder {
     /// The interface's own socket, which answers whichever of the two was
     /// read (C `reply_sock = conf->udp`, `cast_server.c:127`).
-    reply: Arc<UdpSocket>,
+    reply: Arc<std::net::UdpSocket>,
     db: Arc<PvDatabase>,
     bind_ip: Ipv4Addr,
     tcp_port: u16,
     ignore_addrs: Vec<Ipv4Addr>,
     udp_rl: UdpRateLimiter,
+    waiting: Arc<WaitingSearches>,
+    /// The server's, for the lookups that wait.
+    reactor: epics_base_rs::runtime::task::Reactor,
+    /// The same, for what a lookup's first poll spawns or times.
+    runtime: tokio::runtime::Handle,
 }
 
-/// A bound responder socket on the reactor: a descriptor of its own, since
-/// `run` may start more than once over the same [`BoundUdp`].
+/// Where a search thread waits, on a runtime of its own. A wait ends with
+/// `None` once the service is over.
 #[cfg(tokio_backend)]
-fn reactor_socket(socket: &std::net::UdpSocket, bind_ip: Ipv4Addr) -> CaResult<Arc<UdpSocket>> {
-    let own = socket.try_clone()?;
-    own.set_nonblocking(true)?;
-    let socket = UdpSocket::from_std(own)?;
-    // pvxs `udp_collector.cpp::UDPCollector::UDPCollector` parity
-    // (commit a064677e3625): opt the kernel into SO_RXQ_OVFL so each
-    // recvmsg surfaces the per-socket dropped-datagram counter as a
-    // cmsg. No-op on non-Linux. Diagnostic-only; failure to enable
-    // is logged at trace and the responder continues normally.
-    if let Err(e) = enable_so_rxq_ovfl_for_socket(&socket) {
-        tracing::trace!(
-            target: "epics_ca_rs::server::udp",
-            %bind_ip,
-            error = %e,
-            "SO_RXQ_OVFL enable failed (non-fatal)"
-        );
+struct Waits {
+    runtime: tokio::runtime::Runtime,
+    over: tokio::sync::oneshot::Receiver<std::convert::Infallible>,
+}
+
+#[cfg(tokio_backend)]
+impl Waits {
+    fn on<T>(&mut self, work: impl Future<Output = T>) -> Option<T> {
+        self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = &mut self.over => None,
+                done = work => Some(done),
+            }
+        })
     }
-    Ok(Arc::new(socket))
+
+    fn unless_over(&mut self) -> Option<()> {
+        use tokio::sync::oneshot::error::TryRecvError;
+        matches!(self.over.try_recv(), Err(TryRecvError::Empty)).then_some(())
+    }
+}
+
+/// A responder socket as its search thread waits on it: for datagrams alone.
+/// The room a reply leaves behind is an event too, and tokio's socket asks for
+/// it, so that each reply would wake a thread for nothing.
+#[cfg(tokio_backend)]
+struct SearchSocket {
+    #[cfg(unix)]
+    socket: tokio::io::unix::AsyncFd<Arc<std::net::UdpSocket>>,
+    #[cfg(not(unix))]
+    socket: UdpSocket,
+}
+
+#[cfg(tokio_backend)]
+impl SearchSocket {
+    /// `socket`, which does not block, on the runtime this is called in.
+    fn new(socket: &Arc<std::net::UdpSocket>, bind_ip: Ipv4Addr) -> std::io::Result<Self> {
+        let own = UdpSocket::from_std(socket.try_clone()?)?;
+        // pvxs `udp_collector.cpp::UDPCollector::UDPCollector` parity
+        // (commit a064677e3625): opt the kernel into SO_RXQ_OVFL so each
+        // recvmsg surfaces the per-socket dropped-datagram counter as a
+        // cmsg. No-op on non-Linux. Diagnostic-only; failure to enable
+        // is logged at trace and the responder continues normally.
+        if let Err(e) = enable_so_rxq_ovfl_for_socket(&own) {
+            tracing::trace!(
+                target: "epics_ca_rs::server::udp",
+                %bind_ip,
+                error = %e,
+                "SO_RXQ_OVFL enable failed (non-fatal)"
+            );
+        }
+        #[cfg(unix)]
+        let own = {
+            let datagrams = tokio::io::Interest::READABLE;
+            // SAFETY: the `AsyncFd` holds the socket, so its descriptor stays
+            // open, and gives it out by `&` alone, so it stays the same one.
+            unsafe { tokio::io::unix::AsyncFd::register_with_interest(socket.clone(), datagrams) }?
+        };
+        Ok(Self { socket: own })
+    }
+
+    /// A datagram already queued.
+    fn queued(&self, buf: &mut [u8]) -> Option<(usize, SocketAddr)> {
+        #[cfg(unix)]
+        let read = |socket: &Arc<std::net::UdpSocket>| socket.recv_from(buf);
+        #[cfg(unix)]
+        let read = self.socket.try_io(tokio::io::Interest::READABLE, read);
+        #[cfg(not(unix))]
+        let read = self.socket.try_recv_from(buf);
+        read.ok()
+    }
+
+    /// The next datagram and the count of those the socket dropped.
+    async fn next(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr, u32)> {
+        #[cfg(unix)]
+        {
+            let read = |socket: &Arc<std::net::UdpSocket>| udp_rx::recv(socket, buf);
+            let datagram = self.socket.async_io(tokio::io::Interest::READABLE, read);
+            datagram.await.map(|d| (d.len, d.src, d.drops))
+        }
+        #[cfg(not(unix))]
+        recv_from_with_drop_count_socket(&self.socket, buf).await
+    }
 }
 
 /// Build and configure the per-bind UDP socket. Centralised so the
@@ -730,7 +799,7 @@ fn bind_responder_socket(
 // traffic and emitted duplicate replies. C `caservertask.c:634-666`
 // has no such per-group socket — it joins every `casMCastAddrList`
 // group on the single `conf->udp` socket of each interface entry.
-// `run_single_responder` now owns the joins for both specific and
+// `bind_single_responder` now owns the joins for both specific and
 // wildcard interfaces, matching C.
 
 /// Cross-datagram accumulator for the UDP SEARCH responder: the reply
@@ -759,21 +828,16 @@ impl SearchReplyBatch {
     /// Shape the trailing (post-last-flush) batch into its on-wire bytes,
     /// or `None` when empty. The blocking responder
     /// (`crate::server::blocking`) calls this to emit the final datagram
-    /// after [`parse_search_datagram`] returns; the async responder does the
-    /// equivalent through `flush_send_buf`. Encapsulates the private batch
+    /// after [`parse_search_datagram`] returns. Encapsulates the private batch
     /// fields so the shaping stays in one place.
     pub(crate) fn shape_trailing(&self) -> Option<Vec<u8>> {
         shape_search_reply_dg(&self.send_buf, self.last_version)
     }
 
     /// Shape the current batch into its on-wire datagram (or `None` when
-    /// empty), then reset the batch to empty. The blocking responder
-    /// (`crate::server::blocking`) calls this to flush at a coalescing-group
-    /// boundary — a recv-queue drain (FIONREAD == 0), a peer change, or
-    /// shutdown — which is byte-equivalent to the async responder's
-    /// `flush_send_buf` (shape + `send_buf.clear()`) followed by the
-    /// peer-change `last_version` reset (`recv_loop`,
-    /// udp.rs:846-849). Resetting the whole batch keeps the invariant "a
+    /// empty), then reset the batch to empty. Both responders call this to
+    /// flush at a coalescing-group boundary — a recv-queue drain, a peer change,
+    /// or shutdown. Resetting the whole batch keeps the invariant "a
     /// non-empty batch's `client_*` echo state belongs to its own replies"
     /// true by construction for the next group.
     pub(crate) fn take_reply(&mut self) -> Option<Vec<u8>> {
@@ -840,7 +904,7 @@ fn one_search_reply(tcp_port: u16, cid: u32, last_version: Option<(u16, u32)>) -
 
 /// The lookup's answer when it gives one without waiting. Unconstrained,
 /// since tokio's task budget would make a free lock look held to it.
-pub(crate) fn answer_now(lookup: impl std::future::Future<Output = bool>) -> Option<bool> {
+fn answer_now(lookup: impl std::future::Future<Output = bool>) -> Option<bool> {
     let mut lookup = std::pin::pin!(tokio::task::unconstrained(lookup));
     match lookup
         .as_mut()
@@ -851,29 +915,313 @@ pub(crate) fn answer_now(lookup: impl std::future::Future<Output = bool>) -> Opt
     }
 }
 
+/// The most bytes the searches that wait may hold, by [`Asked::cost`]. One
+/// client alone gets a third, some 15,000 names: more than one that starts
+/// 10,000 channels at once leaves unanswered.
+const SEARCHES_WAITING: usize = 48 << 20;
+
+/// How long a lookup may take, so that a hung one keeps its place, and every
+/// repeat of its search, no longer. The least that `EPICS_CA_MAX_SEARCH_PERIOD`
+/// can make libca's longest wait between two searches (`udpiiu.h:88`).
+const LONGEST_LOOKUP: Duration = Duration::from_secs(60);
+
+/// A client's search for `name`. All its answer is made from is here, so one
+/// that differs is another search.
+#[derive(PartialEq, Eq)]
+pub(crate) struct Asked {
+    pub(crate) over: Over,
+    pub(crate) peer: SocketAddr,
+    /// `m_available`.
+    pub(crate) cid: u32,
+    pub(crate) name: Box<[u8]>,
+}
+
+/// What a search came over, and its answer goes back over.
+#[derive(PartialEq, Eq)]
+pub(crate) enum Over {
+    Datagram {
+        bind_ip: IpAddr,
+    },
+    /// `echoed` is the rest of its header, `m_dataType`, `m_count` and
+    /// `m_cid`, which a NOT_FOUND repeats.
+    Circuit {
+        circuit: usize,
+        echoed: (u16, u32, u32),
+    },
+}
+
+/// In few writes, each a keyed round or more. It leaves out only the interface
+/// of a datagram, one of few.
+impl std::hash::Hash for Asked {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let mut header = (0, 0, 0);
+        if let Over::Circuit { circuit, echoed } = self.over {
+            state.write_usize(circuit);
+            header = echoed;
+        }
+        let (data_type, count, cid) = header;
+        let numbers = [
+            u32::from(data_type) << 16 | u32::from(self.peer.port()),
+            count,
+            cid,
+            self.cid,
+        ];
+        self.peer.ip().hash(state);
+        state.write_u128(numbers.iter().fold(0, |all, n| all << 32 | u128::from(*n)));
+        state.write(&self.name);
+    }
+}
+
+impl Asked {
+    /// About what it holds while it waits: the lookup and its task, and a
+    /// name each of them copies.
+    fn cost(&self) -> usize {
+        1024 + 4 * self.name.len()
+    }
+}
+
+/// One server's searches whose lookup waits. This owns what they hold,
+/// whatever the resolver does: a search repeated while it waits joins the
+/// first, and one past the bound is dropped as a full socket buffer drops it,
+/// its client searching again.
+pub(crate) struct WaitingSearches {
+    limit: usize,
+    longest: Duration,
+    circuits: AtomicUsize,
+    held: parking_lot::Mutex<Held>,
+}
+
+/// What the searches that wait hold, by client.
+#[derive(Default)]
+struct Held {
+    searches: HashSet<Arc<Asked>>,
+    all: usize,
+    hosts: HashMap<IpAddr, HeldByHost>,
+    circuits: HashMap<usize, usize>,
+}
+
+#[derive(Default)]
+struct HeldByHost {
+    all: usize,
+    datagrams: usize,
+}
+
+impl Held {
+    /// What all hold, what its host does and what its circuit or its host's
+    /// datagrams do, together, `asked` included.
+    fn add(&mut self, asked: &Asked) -> usize {
+        let cost = asked.cost();
+        self.all += cost;
+        let host = self.hosts.entry(asked.peer.ip()).or_default();
+        host.all += cost;
+        let asker = match asked.over {
+            Over::Datagram { .. } => &mut host.datagrams,
+            Over::Circuit { circuit, .. } => self.circuits.entry(circuit).or_default(),
+        };
+        *asker += cost;
+        self.all + host.all + *asker
+    }
+
+    fn subtract(&mut self, asked: &Asked) {
+        let cost = asked.cost();
+        self.all -= cost;
+        if let Entry::Occupied(mut host) = self.hosts.entry(asked.peer.ip()) {
+            host.get_mut().all -= cost;
+            if matches!(asked.over, Over::Datagram { .. }) {
+                host.get_mut().datagrams -= cost;
+            }
+            if host.get().all == 0 {
+                host.remove();
+            }
+        }
+        if let Over::Circuit { circuit, .. } = asked.over
+            && let Entry::Occupied(mut bytes) = self.circuits.entry(circuit)
+        {
+            *bytes.get_mut() -= cost;
+            if *bytes.get() == 0 {
+                bytes.remove();
+            }
+        }
+    }
+}
+
+impl Default for WaitingSearches {
+    fn default() -> Self {
+        Self {
+            limit: SEARCHES_WAITING,
+            longest: LONGEST_LOOKUP,
+            circuits: AtomicUsize::new(0),
+            held: parking_lot::Mutex::default(),
+        }
+    }
+}
+
+impl WaitingSearches {
+    /// A number for one more circuit, to ask under.
+    pub(crate) fn circuit(&self) -> usize {
+        self.circuits.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Whether `lookup` finds the name of `asked`, or its place if it must
+    /// wait. A resolver's first poll may start work that outlives the lookup,
+    /// so the place comes before it, but not before the gate's of a name the
+    /// server has, `known`.
+    pub(crate) fn look_up(
+        self: &Arc<Self>,
+        mut lookup: NameSearch,
+        known: bool,
+        asked: impl FnOnce() -> Asked,
+        version: Option<(u16, u32)>,
+    ) -> LookUp {
+        if known && let Some(found) = answer_now(&mut lookup) {
+            return LookUp::Answered(found);
+        }
+        let Some(place) = self.enter(asked(), version) else {
+            return LookUp::Dropped;
+        };
+        match answer_now(&mut lookup) {
+            Some(found) => LookUp::Answered(found),
+            None => LookUp::Waits(DeferredSearch { lookup, place }),
+        }
+    }
+
+    /// A place for `asked`; `None` where it waits already or finds no room.
+    /// What a circuit or a host's datagrams hold, what their host does and
+    /// what all do are within the limit together, so that whoever floods, the
+    /// next one finds room.
+    fn enter(self: &Arc<Self>, asked: Asked, version: Option<(u16, u32)>) -> Option<WaitingPlace> {
+        let asked = Arc::new(asked);
+        let mut held = self.held.lock();
+        let room = held.add(&asked) <= self.limit;
+        if room && held.searches.insert(asked.clone()) {
+            return Some(WaitingPlace {
+                waiting: self.clone(),
+                asked,
+                version,
+            });
+        }
+        held.subtract(&asked);
+        if !room && !held.searches.contains(&asked) {
+            drop(held);
+            match asked.over {
+                Over::Datagram { .. } => {
+                    metrics::counter!("ca_server_udp_searches_without_room_total")
+                }
+                Over::Circuit { .. } => {
+                    metrics::counter!("ca_server_tcp_searches_without_room_total")
+                }
+            }
+            .increment(1);
+        }
+        None
+    }
+}
+
+/// A search's place among the [`WaitingSearches`], given back when it drops.
+pub(crate) struct WaitingPlace {
+    waiting: Arc<WaitingSearches>,
+    asked: Arc<Asked>,
+    /// The VERSION before the search. A repeated one's would have the client
+    /// take the wait for a short round trip and search too often
+    /// (`searchTimer.cpp:335-346`).
+    version: Option<(u16, u32)>,
+}
+
+impl WaitingPlace {
+    /// The client and its reply, a datagram of a VERSION and the one answer,
+    /// as cas answers on completion (`casDGClient.cc:511-547`). The place is
+    /// to be kept until it is sent.
+    pub(crate) fn reply(&self, tcp_port: u16) -> (SocketAddr, Vec<u8>) {
+        let Asked { peer, cid, .. } = *self.asked;
+        (peer, one_search_reply(tcp_port, cid, self.version))
+    }
+}
+
+impl Drop for WaitingPlace {
+    fn drop(&mut self) {
+        let mut held = self.waiting.held.lock();
+        held.searches.remove(&self.asked);
+        held.subtract(&self.asked);
+    }
+}
+
+/// What [`WaitingSearches::look_up`] makes of a search.
+pub(crate) enum LookUp {
+    Answered(bool),
+    Waits(DeferredSearch),
+    /// It has no answer: one that waits will give it, or its client asks
+    /// again.
+    Dropped,
+}
+
 /// A SEARCH whose name lookup did not answer on its first poll, a gateway
 /// connecting the name upstream: cas's `pverAsyncCompletion`
-/// (`casDGClient.cc:197-235`). It is looked up again on its own and, if the
-/// name exists, answered with a datagram of a VERSION and its reply, as cas
-/// answers on completion (`casDGClient.cc:511-547`), the VERSION being the
-/// one the client sent before it (`casAsyncPVExistIOI.cpp:21-33`).
+/// (`casDGClient.cc:197-235`). It is looked up again on its own.
 pub(crate) struct DeferredSearch {
     lookup: NameSearch,
-    peer: SocketAddr,
-    reply: Vec<u8>,
+    place: WaitingPlace,
 }
 
 impl DeferredSearch {
-    /// Waits the lookup out: the client and its reply when the name exists.
-    pub(crate) async fn resolve(self) -> Option<(SocketAddr, Vec<u8>)> {
-        self.lookup.await.then_some((self.peer, self.reply))
+    /// Whether the name exists, once the lookup says so, and the place, to be
+    /// kept until that is sent. `None` after [`LONGEST_LOOKUP`].
+    pub(crate) async fn resolve(self) -> Option<(bool, WaitingPlace)> {
+        let longest = self.place.waiting.longest;
+        let found = epics_base_rs::runtime::task::timeout(longest, self.lookup).await;
+        Some((found.ok()?, self.place))
+    }
+}
+
+/// The searches read off one interface's sockets that wait, for the caller of
+/// [`parse_search_datagram`] to resolve.
+pub(crate) struct Deferred {
+    waiting: Arc<WaitingSearches>,
+    bind_ip: IpAddr,
+    searches: Vec<DeferredSearch>,
+}
+
+impl Deferred {
+    pub(crate) fn new(waiting: Arc<WaitingSearches>, bind_ip: IpAddr) -> Self {
+        Self {
+            waiting,
+            bind_ip,
+            searches: Vec::new(),
+        }
+    }
+
+    pub(crate) fn drain(&mut self) -> std::vec::Drain<'_, DeferredSearch> {
+        self.searches.drain(..)
+    }
+
+    /// Whether `lookup` finds the name now; one that must wait is kept if it
+    /// gets a place.
+    fn finds(
+        &mut self,
+        lookup: NameSearch,
+        known: bool,
+        (peer, cid, name): (SocketAddr, u32, &[u8]),
+        version: Option<(u16, u32)>,
+    ) -> bool {
+        let bind_ip = self.bind_ip;
+        let asked = || Asked {
+            over: Over::Datagram { bind_ip },
+            peer,
+            cid,
+            name: name.into(),
+        };
+        match self.waiting.look_up(lookup, known, asked, version) {
+            LookUp::Answered(found) => return found,
+            LookUp::Waits(search) => self.searches.push(search),
+            LookUp::Dropped => {}
+        }
+        false
     }
 }
 
 /// Parse one inbound UDP datagram's CA messages (VERSION + SEARCH),
 /// appending SEARCH-reply bytes to `batch`. This is the shared
 /// decode/respond core of the CA UDP name-search responder: the async
-/// reactor front-end (`recv_loop`) and the blocking thread-per-client
+/// driver (`SearchResponder::serve`) and the blocking thread-per-client
 /// front-end (`crate::server::blocking`, the embedded-target server) both
 /// call it, so a search reply is byte-identical on either path.
 ///
@@ -891,8 +1239,9 @@ impl DeferredSearch {
 ///
 /// A name whose lookup does not answer on its first poll goes to
 /// `deferred`, for the caller to resolve on its own ([`DeferredSearch`]),
-/// so it delays no other name. A local record answers at once, so the
-/// parse never waits and needs no runtime.
+/// so it delays no other name, or is dropped where [`WaitingSearches`] has no
+/// room. A local record answers at once, so the parse never waits and needs
+/// no runtime.
 ///
 /// C: `search_reply_udp` / `udp_version_action` (`rsrv/camessage.c`).
 pub(crate) fn parse_search_datagram(
@@ -902,7 +1251,7 @@ pub(crate) fn parse_search_datagram(
     lookup_src: SocketAddr,
     batch: &mut SearchReplyBatch,
     ready: &mut Vec<Vec<u8>>,
-    deferred: &mut Vec<DeferredSearch>,
+    deferred: &mut Deferred,
 ) {
     // match C's `MAX_UDP_SEND = 1024` (`caProto.h:66`).
     // `cas_copy_in_header` (`caserverio.c:280-294`) flushes when the next
@@ -1055,46 +1404,46 @@ pub(crate) fn parse_search_datagram(
                 // admission at search time (parity with C
                 // `pvExistTest` passing the client host to
                 // `gateAs::findEntry`).
-                let mut lookup = db.search(pv_name, Some(lookup_src));
-                match answer_now(&mut lookup) {
-                    Some(false) => {}
-                    None => deferred.push(DeferredSearch {
+                let found = match db.search(pv_name, Some(lookup_src)) {
+                    NameSearch::Answered(found) => found,
+                    lookup => deferred.finds(
                         lookup,
-                        peer: lookup_src,
-                        reply: one_search_reply(tcp_port, hdr.available, *last_version),
-                    }),
-                    Some(true) => {
-                        // accumulate into send_buf
-                        // and ALWAYS pre-seed a VERSION placeholder
-                        // at byte 0 of a fresh batch — matching
-                        // `rsrv_version_reply`'s up-front seed.
-                        // `cas_send_dg_msg` decides at flush time
-                        // whether to keep (CA_V411 peer) or strip
-                        // (pre-V4.11 peer) those 16 bytes. The
-                        // placeholder always being present means a
-                        // chained inbound that puts SEARCH before
-                        // VERSION still gets a VERSION-led reply.
-                        // Flush before append if the next reply
-                        // would push us over the MTU; the post-
-                        // flush re-seed (handled below) mirrors C's
-                        // per-flush re-seed.
-                        if !send_buf.is_empty()
-                            && send_buf.len() + SEARCH_REPLY_LEN > UDP_FLUSH_THRESHOLD
-                        {
-                            // Over the ~1 KB MTU: shape the current batch, hand it
-                            // to the caller to send, and begin a fresh batch. C
-                            // `cas_copy_in_header` flushes mid-build the same way
-                            // (`caserverio.c:280-294`).
-                            if let Some(dg) = shape_search_reply_dg(&send_buf[..], *last_version) {
-                                ready.push(dg);
-                            }
-                            send_buf.clear();
+                        db.has_name_no_resolve(pv_name),
+                        (lookup_src, hdr.available, pv_name),
+                        *last_version,
+                    ),
+                };
+                if found {
+                    // accumulate into send_buf
+                    // and ALWAYS pre-seed a VERSION placeholder
+                    // at byte 0 of a fresh batch — matching
+                    // `rsrv_version_reply`'s up-front seed.
+                    // `cas_send_dg_msg` decides at flush time
+                    // whether to keep (CA_V411 peer) or strip
+                    // (pre-V4.11 peer) those 16 bytes. The
+                    // placeholder always being present means a
+                    // chained inbound that puts SEARCH before
+                    // VERSION still gets a VERSION-led reply.
+                    // Flush before append if the next reply
+                    // would push us over the MTU; the post-
+                    // flush re-seed (handled below) mirrors C's
+                    // per-flush re-seed.
+                    if !send_buf.is_empty()
+                        && send_buf.len() + SEARCH_REPLY_LEN > UDP_FLUSH_THRESHOLD
+                    {
+                        // Over the ~1 KB MTU: shape the current batch, hand it
+                        // to the caller to send, and begin a fresh batch. C
+                        // `cas_copy_in_header` flushes mid-build the same way
+                        // (`caserverio.c:280-294`).
+                        if let Some(dg) = shape_search_reply_dg(&send_buf[..], *last_version) {
+                            ready.push(dg);
                         }
-                        if send_buf.is_empty() {
-                            send_buf.extend_from_slice(&version_placeholder());
-                        }
-                        send_buf.extend_from_slice(&search_reply(tcp_port, hdr.available));
+                        send_buf.clear();
                     }
+                    if send_buf.is_empty() {
+                        send_buf.extend_from_slice(&version_placeholder());
+                    }
+                    send_buf.extend_from_slice(&search_reply(tcp_port, hdr.available));
                 }
                 // C parity: `search_reply_udp` (rsrv/camessage.c:2167-2170)
                 // silently returns on `dbChannelTest` failure for ALL
@@ -1130,193 +1479,234 @@ impl SearchResponder {
         allowed
     }
 
-    /// `role` is C's own name for the thread this loop replaces: `CAS-UDP`
-    /// for an interface's primary socket, `CAS-UDP2` for its broadcast
-    /// secondary (`caservertask.c:723`, `:733`). It is the watchdog row's
-    /// name, so the two sockets of one interface are told apart in the report.
-    async fn recv_loop(&self, socket: &UdpSocket, role: &'static str) -> CaResult<()> {
-        let Self {
-            reply,
-            db,
-            bind_ip,
-            tcp_port,
-            ..
-        } = self;
+    /// Read `socket` on a thread of its own until the returned future is
+    /// dropped. The future ends when the thread does.
+    ///
+    /// `role` is C's own name for the thread: `CAS-UDP` for an interface's
+    /// primary socket, `CAS-UDP2` for its broadcast secondary
+    /// (`caservertask.c:723`, `:733`).
+    fn start(
+        self: Arc<Self>,
+        socket: Arc<std::net::UdpSocket>,
+        role: &'static str,
+    ) -> CaResult<impl Future<Output = CaResult<()>> + Send + use<>> {
+        use epics_base_rs::runtime::task::{StackSizeClass, spawn_thread_without_runtime};
+        let (stop, over) = tokio::sync::oneshot::channel();
+        let (ends, ended) = tokio::sync::oneshot::channel();
+        spawn_thread_without_runtime(
+            role.to_string(),
+            crate::server::blocking::CAS_UDP_PRIORITY,
+            StackSizeClass::Medium,
+            move || {
+                let _ = ends.send(self.serve(&socket, role, over));
+            },
+        )?;
+        Ok(async move {
+            let _stop: tokio::sync::oneshot::Sender<std::convert::Infallible> = stop;
+            ended.await.unwrap_or_else(|_| {
+                Err(epics_base_rs::error::CaError::Io(std::io::Error::other(
+                    format!("{role} thread panicked"),
+                )))
+            })
+        })
+    }
+
+    fn serve(
+        &self,
+        socket: &Arc<std::net::UdpSocket>,
+        role: &str,
+        over: tokio::sync::oneshot::Receiver<std::convert::Infallible>,
+    ) -> CaResult<()> {
         // C's UDP name-search thread registers with the watchdog through the same
         // `casAttachThreadToClient` its TCP siblings use — `cast_server.c:151`
         // builds a `client` for the datagram socket and attaches this thread to
         // it. Unbounded: the loop parks in `recv_from`, and an IOC nobody is
         // searching for is quiet rather than wedged.
         let _watched = epics_base_rs::runtime::taskwd::taskwd_insert(
-            format!("{role} {bind_ip}"),
+            format!("{role} {}", self.bind_ip),
             epics_base_rs::runtime::taskwd::CheckIn::Unbounded,
             None,
         );
-        // 64 KB receive buffer — IPv4 maximum datagram size. The previous
-        // 4 KB cap silently truncated bursts of multi-PV searches in
-        // active facilities (each search message is ~24 bytes inc. PV
-        // name; 4 KB held ~150 PVs while a typical site burst is many
-        // hundreds, especially during gateway restart storms). 64 KB
-        // matches the kernel ceiling without risking truncation.
-        // Heap-allocated because 64 KB on the per-task stack is large
-        // and the `Box<[u8]>` cost is amortized over the listener's
-        // lifetime — one allocation, reused on every recv.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        for used in [socket, &self.reply] {
+            used.set_nonblocking(true)?;
+        }
+        let socket = {
+            let _entered = runtime.enter();
+            SearchSocket::new(socket, self.bind_ip)?
+        };
+        match self.answer_searches(&socket, &mut Waits { runtime, over }) {
+            None => Ok(()),
+            Some(never) => match never {},
+        }
+    }
+
+    /// Reply to a search that waited, giving its place back after.
+    fn answer(&self, place: WaitingPlace, waits: &mut Waits) -> Option<()> {
+        let (peer, dg) = place.reply(self.tcp_port);
+        self.send(peer, &dg, waits)
+    }
+
+    /// Send a reply, waiting only where the socket has no room for it. On
+    /// failure, log at warn level instead of silently discarding
+    /// (`caserverio.c:214-222` `errlogPrintf` parity).
+    fn send(&self, peer: SocketAddr, dg: &[u8], waits: &mut Waits) -> Option<()> {
+        let mut sent = self.reply.send_to(dg, peer);
+        if matches!(&sent, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock) {
+            sent = waits.on(async {
+                let reply = UdpSocket::from_std(self.reply.try_clone()?)?;
+                reply.send_to(dg, peer).await
+            })?;
+        }
+        if let Err(e) = sent {
+            tracing::warn!(
+                target: "epics_ca_rs::server::udp",
+                bind_ip = %self.bind_ip,
+                dst = %peer,
+                payload_len = dg.len(),
+                error = %e,
+                "CA server UDP SEARCH-reply batch send failed"
+            );
+            metrics::counter!("ca_server_udp_search_reply_send_failures_total").increment(1);
+        }
+        Some(())
+    }
+
+    /// Ends with `None`, once the service is over.
+    fn answer_searches(
+        &self,
+        socket: &SearchSocket,
+        waits: &mut Waits,
+    ) -> Option<std::convert::Infallible> {
+        enum Next {
+            Datagram(std::io::Result<(usize, SocketAddr, u32)>),
+            Found(WaitingPlace),
+        }
+        let bind_ip = &self.bind_ip;
+        // IPv4's largest datagram, so that no burst of searches is cut.
         let mut buf = vec![0u8; 64 * 1024];
 
         // Tracks the previously-observed SO_RXQ_OVFL counter for this
         // socket. Logged on transitions only — pvxs `udp_collector.cpp:55-67`.
         let mut prev_drops: u32 = 0;
 
-        // secondary buffer for peek-and-drain across queued
-        // inbounds. Heap-allocated once and reused on every iteration.
-        let mut peek_buf = vec![0u8; 64 * 1024];
+        // C sends one datagram for all that a client asked in a row: it holds
+        // the replies until the queue is empty or another client's datagram
+        // comes (`cast_server.c:205-214`, `:266-281`).
+        let mut batch = SearchReplyBatch::default();
+        let mut held_for: Option<SocketAddr> = None;
 
-        // The searches resolving on their own ([`DeferredSearch`]), ended with
-        // this loop so none replies from a responder that stopped.
-        let mut resolving = tokio::task::JoinSet::new();
+        let mut ready: Vec<Vec<u8>> = Vec::new();
+        let mut deferred = Deferred::new(self.waiting.clone(), self.bind_ip.into());
+        // No longer than the places it holds.
+        let (found, mut answers) = tokio::sync::mpsc::unbounded_channel::<WaitingPlace>();
 
         loop {
-            while resolving.try_join_next().is_some() {}
-            // C `cast_server.c:171-179`: a UDP recv error never exits the cast
-            // server thread — it logs and sleeps 1 s, then keeps receiving. On
-            // Windows, `WSAECONNRESET` (os error 10054) surfaces here whenever an
-            // earlier send from this socket drew an ICMP port-unreachable
-            // (KB263823); on Linux a connected-socket ICMP shows as
-            // `ECONNREFUSED`. Propagating the error instead killed the SEARCH
-            // responder for the rest of the server's life.
-            let (len, src, drops) = match recv_from_with_drop_count_socket(socket, &mut buf).await {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!(
-                        target: "epics_ca_rs::server::udp",
-                        %bind_ip,
-                        "CAS: UDP recv error: {e}"
-                    );
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    continue;
+            // Here and not only in a wait: with datagrams queued there is none.
+            waits.unless_over()?;
+            while let Ok(place) = answers.try_recv() {
+                self.answer(place, waits)?;
+            }
+            let queued = socket.queued(&mut buf);
+            if let Some(peer) = held_for
+                && queued.is_none_or(|(_, src)| src != peer)
+            {
+                held_for = None;
+                if let Some(dg) = batch.take_reply() {
+                    self.send(peer, &dg, waits)?;
+                }
+            }
+            let (len, src) = match queued {
+                Some(datagram) => datagram,
+                None => {
+                    let next = waits.on(async {
+                        tokio::select! {
+                            biased;
+                            Some(place) = answers.recv() => Next::Found(place),
+                            datagram = socket.next(&mut buf) => Next::Datagram(datagram),
+                        }
+                    })?;
+                    match next {
+                        Next::Found(place) => {
+                            self.answer(place, waits)?;
+                            continue;
+                        }
+                        // C `cast_server.c:171-179`: a UDP recv error never exits
+                        // the cast server thread — it logs and sleeps 1 s, then
+                        // keeps receiving. On Windows, `WSAECONNRESET` (os error
+                        // 10054) surfaces here whenever an earlier send from this
+                        // socket drew an ICMP port-unreachable (KB263823); on
+                        // Linux a connected-socket ICMP shows as `ECONNREFUSED`.
+                        Next::Datagram(Err(e)) => {
+                            tracing::warn!(
+                                target: "epics_ca_rs::server::udp",
+                                %bind_ip,
+                                "CAS: UDP recv error: {e}"
+                            );
+                            waits.on(tokio::time::sleep(std::time::Duration::from_secs(1)))?;
+                            continue;
+                        }
+                        Next::Datagram(Ok((len, src, drops))) => {
+                            if drops != 0 && drops != prev_drops {
+                                tracing::debug!(
+                                    target: "epics_ca_rs::server::udp",
+                                    %bind_ip,
+                                    prev = prev_drops,
+                                    drops,
+                                    "CA server UDP search responder buffer overflow"
+                                );
+                            }
+                            prev_drops = drops;
+                            (len, src)
+                        }
+                    }
                 }
             };
-            if drops != 0 && drops != prev_drops {
-                tracing::debug!(
-                    target: "epics_ca_rs::server::udp",
-                    %bind_ip,
-                    prev = prev_drops,
-                    drops,
-                    "CA server UDP search responder buffer overflow"
-                );
-            }
-            prev_drops = drops;
-
             if !self.admits(&src) {
                 continue;
             }
-
-            // per-(src, batch) state that survives across queued
-            // same-src inbounds. Pre-fix Rust created a fresh send_buf
-            // per inbound and flushed immediately, so a search storm of
-            // N small datagrams from the same client yielded N reply
-            // datagrams. C `cast_server.c:266-281` only flushes when
-            // FIONREAD reports the recv queue is drained OR the peer
-            // changes. Mirror that: accumulate same-src replies across
-            // peeked inbounds; flush on peer change or queue drain.
-            let mut current_src = src;
-            // Owned copy of the current inbound so subsequent
-            // `try_recv_from(&mut peek_buf)` peeks don't conflict with
-            // the parse borrow. Reused via `clear()` + `extend_from_slice`.
-            let mut current_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
-            current_buf.extend_from_slice(&buf[..len]);
-            // Reply batch + per-datagram VERSION-echo state, persisted across
-            // this inbound and any same-source datagrams drained below, so a
-            // search storm of N same-peer datagrams yields ONE outbound — C
-            // `cast_server.c:266-281` accumulates into one `cas_send_dg_msg`.
-            let mut batch = SearchReplyBatch::default();
-            'parse: loop {
-                let mut ready: Vec<Vec<u8>> = Vec::new();
-                let mut deferred = Vec::new();
+            held_for = Some(src);
+            {
+                // Not in a wait: a lookup may block its thread, which a runtime
+                // allows only outside `block_on`.
+                let _entered = self.runtime.enter();
                 parse_search_datagram(
-                    &current_buf,
-                    db,
-                    *tcp_port,
-                    current_src,
+                    &buf[..len],
+                    &self.db,
+                    self.tcp_port,
+                    src,
                     &mut batch,
                     &mut ready,
                     &mut deferred,
                 );
-                // Send this datagram's over-threshold batches to its peer. C
-                // `cas_send_dg_msg` flushes each full batch as it is built
-                // (`caserverio.c:280-294`); the trailing partial batch is flushed
-                // by the peer-change / queue-drain logic below.
-                for dg in ready.drain(..) {
-                    send_reply_dg(reply, current_src, &dg, bind_ip).await;
-                }
-                for search in deferred {
-                    let (reply, bind_ip) = (reply.clone(), *bind_ip);
-                    resolving.spawn(async move {
-                        if let Some((peer, dg)) = search.resolve().await {
-                            send_reply_dg(&reply, peer, &dg, &bind_ip).await;
+            }
+            for dg in ready.drain(..) {
+                self.send(src, &dg, waits)?;
+            }
+            let waiting = deferred.drain().map(|search| {
+                let found = found.clone();
+                async move {
+                    tokio::select! {
+                        () = found.closed() => {}
+                        end = search.resolve() => if let Some((true, place)) = end {
+                            let _ = found.send(place);
                         }
-                    });
-                }
-                // peek for queued inbounds. C `cast_server.c:266-281`
-                // calls `socket_ioctl(FIONREAD, &nchars)` after each
-                // `camessage()` and ONLY flushes `cas_send_dg_msg` when
-                // `nchars == 0` or the peer changes. Mirror that — drain
-                // queued same-src inbounds into the same `send_buf` so a
-                // search storm of N small same-peer datagrams yields ONE
-                // outbound, not N. Different-src peeks flush the current
-                // batch and start a fresh one for the new src.
-                //
-                // a queued datagram that is rejected (ignore-list,
-                // rate limit) must NOT restart the parser
-                // over the *previous* datagram's bytes still sitting in
-                // `current_buf`, and must NOT leave `current_src` pointing
-                // at the rejected peer. C `cast_server.c` always overwrites
-                // `client->recv.buf` with `recvfrom` before `camessage()`
-                // runs, and an ignored datagram sets `status = -1` so the
-                // whole parse + `client->addr` update is skipped. Mirror
-                // that: drain-and-discard rejected datagrams in this inner
-                // loop without touching `current_src` / `current_buf`;
-                // only an accepted datagram performs the peer-change flush,
-                // replaces `current_buf`, and re-enters `'parse`.
-                let next_datagram = loop {
-                    match socket.try_recv_from(&mut peek_buf) {
-                        Ok((peek_len, peek_src)) => {
-                            // A rejection discards the datagram without
-                            // changing peer state — C skips `camessage()`
-                            // for `casIgnoreAddrs` hits via `status = -1`.
-                            if !self.admits(&peek_src) {
-                                continue;
-                            }
-                            break Some((peek_len, peek_src));
-                        }
-                        Err(_) => break None, // recv queue drained
                     }
-                };
-                match next_datagram {
-                    Some((peek_len, peek_src)) => {
-                        if peek_src != current_src {
-                            // Peer change: flush current batch to the old
-                            // src, then reset batch state for the new src.
-                            flush_send_buf(reply, current_src, &mut batch, bind_ip).await;
-                            current_src = peek_src;
-                            batch.last_version = None;
-                        }
-                        // Replace `current_buf` with the accepted
-                        // datagram's bytes BEFORE re-entering `'parse` so
-                        // the parser never reprocesses the previous
-                        // datagram under a new `current_src`.
-                        current_buf.clear();
-                        current_buf.extend_from_slice(&peek_buf[..peek_len]);
-                        continue 'parse;
-                    }
-                    None => break 'parse, // recv queue drained
                 }
-            } // 'parse
-            // flush the accumulated SEARCH replies as a single outbound
-            // datagram. `cas_send_dg_msg` does the same after each batch is
-            // fully parsed.
-            if !batch.send_buf.is_empty() {
-                flush_send_buf(reply, current_src, &mut batch, bind_ip).await;
+            });
+            let mut waiting = waiting.collect::<Vec<_>>().into_iter();
+            if let Some(first) = waiting.next() {
+                // One spawn from here, so that the reactor wakes once for a
+                // datagram and what its names ask for goes out together.
+                let reactor = self.reactor.clone();
+                self.reactor.spawn(async move {
+                    for search in waiting {
+                        reactor.spawn(search);
+                    }
+                    first.await;
+                });
             }
         }
     }
@@ -1324,9 +1714,8 @@ impl SearchResponder {
 
 /// Shape the final on-wire bytes of one accumulated SEARCH-reply batch —
 /// the pure, I/O-free core of `cas_send_dg_msg` (`caserverio.c:185-201`).
-/// Shared by the async responder (`flush_send_buf`) and the blocking
-/// thread-per-client responder (`crate::server::blocking`), so a reply is
-/// byte-identical on either front-end.
+/// Shared by the responders of both drivers, so a reply is byte-identical on
+/// either.
 ///
 /// If the last VERSION's minor is CA_V411, the seeded VERSION placeholder
 /// at bytes 0..16 is patched with the final header (cid = its `m_cid`,
@@ -1362,39 +1751,6 @@ pub(crate) fn shape_search_reply_dg(
     }
 }
 
-/// Send one already-shaped reply datagram to `src`. On failure, log at warn
-/// level instead of silently discarding (`caserverio.c:214-222`
-/// `errlogPrintf` parity).
-#[cfg(tokio_backend)]
-async fn send_reply_dg(socket: &UdpSocket, src: SocketAddr, payload: &[u8], bind_ip: &Ipv4Addr) {
-    if let Err(e) = socket.send_to(payload, src).await {
-        tracing::warn!(
-            target: "epics_ca_rs::server::udp",
-            %bind_ip,
-            dst = %src,
-            payload_len = payload.len(),
-            error = %e,
-            "CA server UDP SEARCH-reply batch send failed"
-        );
-        metrics::counter!("ca_server_udp_search_reply_send_failures_total").increment(1);
-    }
-}
-
-/// Shape the batch's trailing `send_buf` and send it as one datagram, then
-/// clear the batch buffer. The async responder's flush path.
-#[cfg(tokio_backend)]
-async fn flush_send_buf(
-    socket: &UdpSocket,
-    src: SocketAddr,
-    batch: &mut SearchReplyBatch,
-    bind_ip: &Ipv4Addr,
-) {
-    if let Some(payload) = shape_search_reply_dg(&batch.send_buf, batch.last_version) {
-        send_reply_dg(socket, src, &payload, bind_ip).await;
-    }
-    batch.send_buf.clear();
-}
-
 /// Per-source-IP cap on the UDP search responder. Mitigates
 /// amplification (a tiny SEARCH eliciting a much larger SEARCH_REPLY
 /// across many records) and absurd loops from misconfigured clients.
@@ -1414,7 +1770,7 @@ struct UdpRateLimiter {
 #[cfg(tokio_backend)]
 struct SearchWindow {
     since: std::time::Instant,
-    counts: std::collections::HashMap<std::net::IpAddr, u32>,
+    counts: HashMap<IpAddr, u32>,
 }
 
 #[cfg(tokio_backend)]
@@ -1456,6 +1812,7 @@ impl UdpRateLimiter {
 #[cfg(all(test, tokio_backend))]
 mod search_rate_limit_tests {
     use super::*;
+    use epics_base_rs::runtime::time::deadline_after;
     use std::net::IpAddr;
     use std::time::{Duration, Instant};
 
@@ -1468,8 +1825,8 @@ mod search_rate_limit_tests {
         assert!(limiter.allow_at(a, start));
         assert!(!limiter.allow_at(a, start));
         assert!(limiter.allow_at(b, start), "one source spent another's cap");
-        assert!(!limiter.allow_at(a, start + Duration::from_millis(999)));
-        assert!(limiter.allow_at(a, start + Duration::from_secs(1)));
+        assert!(!limiter.allow_at(a, deadline_after(start, Duration::from_millis(999))));
+        assert!(limiter.allow_at(a, deadline_after(start, Duration::from_secs(1))));
 
         let off = UdpRateLimiter::new(0);
         assert!((0..100).all(|_| off.allow(&SocketAddr::new(a, 1))));
@@ -1522,7 +1879,15 @@ mod per_datagram_minor_tests {
         let src = SocketAddr::from(([127, 0, 0, 1], 40000));
         let (mut batch, mut ready) = (SearchReplyBatch::default(), Vec::new());
         for dg in [[version.to_bytes().to_vec(), search(1)].concat(), search(2)] {
-            parse_search_datagram(&dg, &db, 5064, src, &mut batch, &mut ready, &mut Vec::new());
+            parse_search_datagram(
+                &dg,
+                &db,
+                5064,
+                src,
+                &mut batch,
+                &mut ready,
+                &mut Deferred::new(Arc::default(), src.ip()),
+            );
         }
         ready.extend(batch.take_reply());
         let mut replies = Vec::new();
@@ -1537,6 +1902,500 @@ mod per_datagram_minor_tests {
             }
         }
         assert_eq!(replies, [1]);
+    }
+}
+
+/// The searches that wait, on the wire. Each driver is served by its own
+/// `serve`; the scenarios are the same.
+#[cfg(test)]
+pub(in crate::server) mod waiting_search_tests {
+    use super::*;
+    use epics_base_rs::runtime::task::block_on_sync;
+    use epics_base_rs::server::database::SearchResolver;
+    use epics_base_rs::types::EpicsValue;
+    use fact_budget::FACT_BUDGET;
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, UdpSocket};
+    use std::sync::mpsc;
+    use tokio::sync::oneshot;
+
+    /// A server on loopback, which `stop` stops and waits out.
+    pub(in crate::server) struct Served {
+        pub(in crate::server) target: SocketAddr,
+        pub(in crate::server) circuits: SocketAddr,
+        pub(in crate::server) stop: Box<dyn FnOnce() + Send>,
+    }
+
+    /// Every lookup the resolver was asked for, each waiting until told.
+    #[derive(Default)]
+    struct Lookups(parking_lot::Mutex<Vec<(Vec<u8>, oneshot::Sender<bool>)>>);
+
+    impl Lookups {
+        fn resolver(self: &Arc<Self>) -> SearchResolver {
+            let lookups = self.clone();
+            Arc::new(move |name, _peer, _lookup| {
+                let lookups = lookups.clone();
+                Box::pin(async move {
+                    let (tell, told) = oneshot::channel();
+                    lookups.0.lock().push((name.as_bytes().to_vec(), tell));
+                    told.await.unwrap_or(false)
+                })
+            })
+        }
+
+        fn started(&self) -> usize {
+            self.0.lock().len()
+        }
+
+        fn waiting(&self) -> usize {
+            self.0.lock().iter().filter(|(_, l)| !l.is_closed()).count()
+        }
+
+        /// The name is there now: every lookup for it says so.
+        fn found(&self, db: &PvDatabase, name: &[u8]) {
+            block_on_sync(db.add_pv(name, EpicsValue::Long(0)))
+                .expect("no runtime on the test thread")
+                .expect("add_pv");
+            let (found, rest) = self.0.lock().drain(..).partition(|(n, _)| n == name);
+            *self.0.lock() = rest;
+            for (_, lookup) in found {
+                lookup.send(true).expect("a lookup that waits");
+            }
+        }
+    }
+
+    fn search_frame(cid: u32, name: &[u8], reply: u16) -> Vec<u8> {
+        let mut search = CaHeader::new(CA_PROTO_SEARCH);
+        let name = pad_bytes(name);
+        search.postsize = name.len() as u16;
+        (search.data_type, search.count) = (reply, CA_MINOR_VERSION);
+        (search.cid, search.available) = (cid, cid);
+        [&search.to_bytes()[..], &name].concat()
+    }
+
+    struct Client {
+        socket: UdpSocket,
+        target: SocketAddr,
+    }
+
+    impl Client {
+        fn on(ip: [u8; 4], target: SocketAddr) -> Self {
+            let socket = UdpSocket::bind(SocketAddr::from((ip, 0))).unwrap();
+            socket.set_read_timeout(Some(FACT_BUDGET)).unwrap();
+            Self { socket, target }
+        }
+
+        /// One datagram, numbered `seq`, of a search for each name.
+        fn search(&self, seq: u32, asked: &[(u32, &[u8])]) {
+            let mut version = CaHeader::new(CA_PROTO_VERSION);
+            (version.count, version.cid) = (CA_MINOR_VERSION, seq);
+            let mut dg = version.to_bytes().to_vec();
+            for (cid, name) in asked {
+                dg.extend(search_frame(*cid, name, 0));
+            }
+            self.socket.send_to(&dg, self.target).unwrap();
+        }
+
+        /// The next reply's `seq` and `cid`.
+        fn reply(&self) -> (u32, u32) {
+            let mut buf = [0; 1024];
+            let len = self.socket.recv(&mut buf).expect("a reply");
+            assert_eq!(len, CaHeader::SIZE + SEARCH_REPLY_LEN);
+            let (version, at) = CaHeader::from_bytes_extended(&buf[..len]).unwrap();
+            let (search, _) = CaHeader::from_bytes_extended(&buf[at..len]).unwrap();
+            assert_eq!(
+                (version.cmmd, search.cmmd),
+                (CA_PROTO_VERSION, CA_PROTO_SEARCH)
+            );
+            (version.cid, search.available)
+        }
+
+        /// All it asked was read, and nothing of it answered. The name it
+        /// asks by is one the server has, behind a gate as a gateway's is.
+        fn is_read(&self) {
+            self.search(KNOWN, &[(KNOWN, &long_name(KNOWN))]);
+            assert_eq!(self.reply(), (KNOWN, KNOWN));
+        }
+
+        /// Asks for its `n`th [`long_name`], to no answer.
+        fn asks(&self, n: u32) {
+            self.search(n, &[(n, &long_name(n))]);
+            self.is_read();
+        }
+    }
+
+    /// A client's circuit.
+    struct Circuit(TcpStream);
+
+    impl Circuit {
+        fn to(server: &Served) -> Self {
+            let mut circuit = TcpStream::connect(server.circuits).unwrap();
+            circuit.set_read_timeout(Some(FACT_BUDGET)).unwrap();
+            let mut version = CaHeader::new(CA_PROTO_VERSION);
+            version.count = CA_MINOR_VERSION;
+            circuit.write_all(&version.to_bytes()).unwrap();
+            Self(circuit)
+        }
+
+        /// A search that asks to be told if there is no such name.
+        fn search(&mut self, cid: u32, name: &[u8]) {
+            let search = search_frame(cid, name, CA_DO_REPLY);
+            self.0.write_all(&search).unwrap();
+        }
+
+        /// The next answer's command and `cid`.
+        fn answer(&mut self) -> (u16, u32) {
+            loop {
+                let mut frame = [0; CaHeader::SIZE];
+                self.0.read_exact(&mut frame).expect("an answer");
+                let (hdr, _) = CaHeader::from_bytes_extended(&frame).unwrap();
+                assert_eq!(hdr.postsize, 0);
+                if hdr.cmmd != CA_PROTO_VERSION {
+                    return (hdr.cmmd, hdr.available);
+                }
+            }
+        }
+
+        /// As [`Client::is_read`].
+        fn is_read(&mut self) {
+            self.search(KNOWN, &long_name(KNOWN));
+            assert_eq!(self.answer(), (CA_PROTO_SEARCH, KNOWN));
+        }
+
+        /// As [`Client::asks`].
+        #[cfg(tokio_backend)]
+        fn asks(&mut self, n: u32) {
+            self.search(n, &long_name(n));
+            self.is_read();
+        }
+    }
+
+    type Serve = fn(Arc<PvDatabase>, Arc<WaitingSearches>) -> Served;
+
+    fn served(serve: Serve, waiting: WaitingSearches) -> (Arc<PvDatabase>, Arc<Lookups>, Served) {
+        let (db, lookups) = (Arc::new(PvDatabase::new()), Arc::<Lookups>::default());
+        block_on_sync(async {
+            db.add_pv(long_name(KNOWN), EpicsValue::Long(0))
+                .await
+                .unwrap();
+            db.set_search_resolver(lookups.resolver()).await;
+            db.set_existence_gate(Arc::new(|_, _, _| Box::pin(std::future::ready(true))))
+                .await;
+        })
+        .expect("no runtime on the test thread");
+        let served = serve(db.clone(), Arc::new(waiting));
+        (db, lookups, served)
+    }
+
+    const KNOWN: u32 = u32::MAX;
+
+    /// Room for a few [`long_name`]s, which a name of any other length would
+    /// find too.
+    fn little_room() -> WaitingSearches {
+        WaitingSearches {
+            limit: 1 << 18,
+            ..WaitingSearches::default()
+        }
+    }
+
+    /// A search for it fits a datagram of macOS, 9216 bytes at most.
+    fn long_name(n: u32) -> Vec<u8> {
+        format!("{n:<4000}").into_bytes()
+    }
+
+    /// Asks for long names until one is not looked up: how many wait.
+    fn fill(mut asks: impl FnMut(u32), lookups: &Lookups) -> u32 {
+        for n in 0..100 {
+            asks(n);
+            if lookups.started() == n as usize {
+                return n;
+            }
+        }
+        panic!("{} searches wait", lookups.waiting());
+    }
+
+    /// Full: a search is dropped and starts nothing, those that wait stay, a
+    /// name the server has is still answered, and so is another host's search.
+    /// One below: it waits again.
+    pub(in crate::server) fn a_full_server_drops_a_hosts_search(serve: Serve) {
+        let (db, lookups, server) = served(serve, little_room());
+        let flood = Client::on([127, 0, 0, 1], server.target);
+        let full = fill(|n| flood.asks(n), &lookups);
+        assert_eq!(lookups.waiting(), full as usize);
+
+        let other = Client::on([127, 0, 0, 2], server.target);
+        other.search(1, &[(7, &long_name(1000))]);
+        other.is_read();
+        assert_eq!(lookups.waiting(), full as usize + 1);
+        lookups.found(&db, &long_name(1000));
+        assert_eq!(other.reply(), (1, 7));
+
+        lookups.found(&db, &long_name(0));
+        assert_eq!(flood.reply(), (0, 0));
+        assert_eq!(lookups.waiting(), full as usize - 1);
+        for n in [full, full + 1] {
+            flood.asks(n);
+            assert_eq!(lookups.waiting(), full as usize, "{n}");
+        }
+        (server.stop)();
+    }
+
+    /// One client's start of 10,000 channels finds room.
+    pub(in crate::server) fn ten_thousand_names_of_a_client_wait(serve: Serve) {
+        let (_db, lookups, server) = served(serve, WaitingSearches::default());
+        let client = Client::on([127, 0, 0, 1], server.target);
+        let names: Vec<_> = (0..10_000).map(|n| format!("{n:060}")).collect();
+        let asked: Vec<_> = (0..).zip(names.iter().map(|n| n.as_bytes())).collect();
+        for datagram in asked.chunks(100) {
+            client.search(0, datagram);
+            client.is_read();
+        }
+        assert_eq!(lookups.waiting(), 10_000);
+        (server.stop)();
+    }
+
+    /// Repeated while it waits, a search has one lookup and one reply, under
+    /// its first datagram's number. One under another `cid`, or by another
+    /// client, is its own.
+    pub(in crate::server) fn a_repeated_search_joins_the_one_that_waits(serve: Serve) {
+        let (db, lookups, server) = served(serve, WaitingSearches::default());
+        let client = Client::on([127, 0, 0, 1], server.target);
+        client.search(1, &[(5, b"LATE")]);
+        client.search(2, &[(5, b"LATE"), (5, b"LATE")]);
+        client.is_read();
+        assert_eq!(lookups.started(), 1);
+        client.search(3, &[(6, b"LATE")]);
+        client.is_read();
+        let other = Client::on([127, 0, 0, 1], server.target);
+        other.search(4, &[(5, b"LATE")]);
+        other.is_read();
+        assert_eq!(lookups.started(), 3);
+
+        lookups.found(&db, b"LATE");
+        let mut replies = [client.reply(), client.reply()];
+        replies.sort();
+        assert_eq!(replies, [(1, 5), (3, 6)]);
+        assert_eq!(other.reply(), (4, 5));
+        client.is_read();
+        (server.stop)();
+    }
+
+    /// Asked again once its lookup has taken too long, a name is looked up
+    /// anew.
+    pub(in crate::server) fn a_hung_lookup_is_given_up(serve: Serve) {
+        let waiting = WaitingSearches {
+            longest: Duration::from_millis(20),
+            ..WaitingSearches::default()
+        };
+        let (_db, lookups, server) = served(serve, waiting);
+        let client = Client::on([127, 0, 0, 1], server.target);
+        let asked = std::time::Instant::now();
+        while lookups.started() < 2 {
+            assert!(asked.elapsed() < FACT_BUDGET, "it waits for good");
+            client.search(1, &[(5, b"HUNG")]);
+            client.is_read();
+        }
+        (server.stop)();
+    }
+
+    /// A stop waits for no lookup, and ends them all.
+    pub(in crate::server) fn a_stop_while_full_ends_every_lookup(serve: Serve) {
+        let (_db, lookups, server) = served(serve, little_room());
+        let client = Client::on([127, 0, 0, 1], server.target);
+        fill(|n| client.asks(n), &lookups);
+        let (stopped, ends) = mpsc::channel();
+        std::thread::spawn(move || {
+            (server.stop)();
+            let _ = stopped.send(());
+        });
+        ends.recv_timeout(FACT_BUDGET).expect("the stop ends");
+        assert_eq!(lookups.waiting(), 0);
+    }
+
+    /// With no room for it, a circuit's search is looked up nowhere and has no
+    /// answer, a NOT_FOUND neither: its client asks again.
+    pub(in crate::server) fn a_circuits_search_without_room_is_unanswered(serve: Serve) {
+        let waiting = WaitingSearches {
+            limit: 0,
+            ..WaitingSearches::default()
+        };
+        let (_db, lookups, server) = served(serve, waiting);
+        let mut client = Circuit::to(&server);
+        client.search(5, b"LATE");
+        client.is_read();
+        assert_eq!(lookups.started(), 0);
+        (server.stop)();
+    }
+
+    /// [`a_hung_lookup_is_given_up`], on a circuit.
+    pub(in crate::server) fn a_circuits_hung_lookup_is_given_up(serve: Serve) {
+        let waiting = WaitingSearches {
+            longest: Duration::from_millis(20),
+            ..WaitingSearches::default()
+        };
+        let (_db, lookups, server) = served(serve, waiting);
+        let mut client = Circuit::to(&server);
+        let asked = std::time::Instant::now();
+        while lookups.started() < 2 {
+            assert!(asked.elapsed() < FACT_BUDGET, "it waits for good");
+            client.search(5, b"HUNG");
+            client.is_read();
+        }
+        (server.stop)();
+    }
+
+    /// The tokio driver's responder and circuits, sharing `waiting`.
+    #[cfg(tokio_backend)]
+    fn serve(db: Arc<PvDatabase>, waiting: Arc<WaitingSearches>) -> Served {
+        use crate::server::tcp;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let bound = bind_udp_responders_with(0, vec![Ipv4Addr::LOCALHOST], &[], 0, &|_| None)
+            .expect("bind");
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, bound.port()));
+        let bound_tcp = rt.block_on(tcp::BoundTcp::loopback());
+        let circuits = SocketAddr::from((Ipv4Addr::LOCALHOST, bound_tcp.port()));
+        let shared = tcp::ServerWide {
+            waiting: waiting.clone(),
+            ..Default::default()
+        };
+        let serving = rt.spawn(async move {
+            let reactor = epics_base_rs::runtime::task::Reactor::current().expect("in a runtime");
+            tokio::select! {
+                end = serve_searches(waiting, &reactor, db.clone(), bound, 5064, Vec::new()) => end,
+                end = tcp::serve_tcp(
+                    Arc::new(shared),
+                    db,
+                    bound_tcp,
+                    tokio::sync::broadcast::Sender::new(1),
+                    None,
+                    None,
+                    Arc::default(),
+                    None,
+                    #[cfg(feature = "experimental-rust-tls")]
+                    None,
+                    #[cfg(feature = "cap-tokens")]
+                    None,
+                ) => end,
+            }
+        });
+        Served {
+            target,
+            circuits,
+            stop: Box::new(move || {
+                serving.abort();
+                let ended = rt.block_on(serving).expect_err("aborted");
+                assert!(ended.is_cancelled(), "{ended}");
+                // Its lookups are tasks of the reactor.
+                while rt.metrics().num_alive_tasks() > 0 {
+                    std::thread::yield_now();
+                }
+            }),
+        }
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_full_responder_drops_a_hosts_search() {
+        a_full_server_drops_a_hosts_search(serve);
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn ten_thousand_names_of_a_client_wait_at_a_responder() {
+        ten_thousand_names_of_a_client_wait(serve);
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_repeated_search_joins_the_one_that_waits_at_a_responder() {
+        a_repeated_search_joins_the_one_that_waits(serve);
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_hung_lookup_is_given_up_at_a_responder() {
+        a_hung_lookup_is_given_up(serve);
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_responder_stopped_while_full_ends_every_lookup() {
+        a_stop_while_full_ends_every_lookup(serve);
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_circuits_search_without_room_is_unanswered_at_a_listener() {
+        a_circuits_search_without_room_is_unanswered(serve);
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_circuits_hung_lookup_is_given_up_at_a_listener() {
+        a_circuits_hung_lookup_is_given_up(serve);
+    }
+
+    /// Full: a circuit's search has no answer and those that wait stay. One
+    /// below: it waits again. Another circuit of that host, and its datagrams,
+    /// find room, and all it holds goes with the circuit.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_full_circuit_leaves_the_others_room() {
+        let (db, lookups, server) = served(serve, little_room());
+        let mut flood = Circuit::to(&server);
+        let full = fill(|n| flood.asks(n), &lookups);
+        assert_eq!(lookups.waiting(), full as usize);
+
+        lookups.found(&db, &long_name(0));
+        assert_eq!(flood.answer(), (CA_PROTO_SEARCH, 0));
+        assert_eq!(lookups.waiting(), full as usize - 1);
+        for n in [full, full + 1] {
+            flood.asks(n);
+            assert_eq!(lookups.waiting(), full as usize, "{n}");
+        }
+
+        let mut other = Circuit::to(&server);
+        other.asks(1000);
+        assert_eq!(lookups.waiting(), full as usize + 1);
+        let datagrams = Client::on([127, 0, 0, 1], server.target);
+        datagrams.asks(1001);
+        assert_eq!(lookups.waiting(), full as usize + 2);
+
+        drop(flood);
+        let closed = std::time::Instant::now();
+        while lookups.waiting() > 2 {
+            assert!(closed.elapsed() < FACT_BUDGET, "its lookups stay");
+            std::thread::yield_now();
+        }
+        lookups.found(&db, &long_name(1000));
+        assert_eq!(other.answer(), (CA_PROTO_SEARCH, 1000));
+        lookups.found(&db, &long_name(1001));
+        assert_eq!(datagrams.reply(), (1001, 1001));
+        (server.stop)();
+    }
+
+    /// [`a_repeated_search_joins_the_one_that_waits`], on a circuit.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_circuits_repeated_search_joins_the_one_that_waits() {
+        let (db, lookups, server) = served(serve, WaitingSearches::default());
+        let (mut client, mut other) = (Circuit::to(&server), Circuit::to(&server));
+        for cid in [5, 5, 6, 5] {
+            client.search(cid, b"LATE");
+        }
+        client.is_read();
+        assert_eq!(lookups.started(), 2);
+        other.search(5, b"LATE");
+        other.is_read();
+        assert_eq!(lookups.started(), 3);
+
+        lookups.found(&db, b"LATE");
+        let mut answers = [client.answer(), client.answer()];
+        answers.sort();
+        assert_eq!(answers, [(CA_PROTO_SEARCH, 5), (CA_PROTO_SEARCH, 6)]);
+        assert_eq!(other.answer(), (CA_PROTO_SEARCH, 5));
+        client.is_read();
+        (server.stop)();
     }
 }
 

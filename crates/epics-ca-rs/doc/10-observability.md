@@ -65,6 +65,7 @@ INFO  channel reconnected pv=MOTOR:X:VAL cid=1 sid=8 server=10.0.0.5:5064
 | `ca_server_accepts_total` | counter | TCP accept events |
 | `ca_server_disconnects_total` | counter | Per-client task exits |
 | `ca_server_clients_active` | gauge | Currently connected clients |
+| `ca_server_udp_searches_without_room_total`, `ca_server_tcp_searches_without_room_total` | counter | Searches left unanswered because too many wait for a resolver |
 
 More server-side metrics can be added as the stability work continues
 (per-PV monitor backlog, channel count per client, etc.).

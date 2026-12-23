@@ -4,9 +4,8 @@
 //! [`epics_base_rs::server::ioc_builder::IocBuilder`] and adds only
 //! CA-specific configuration (port, access security).
 
-// RTEMS-EXEC-MODEL-ALLOW(2): both tests bind the server's tokio::net TCP
-// listener, which needs the reactor. These run and pass in the
-// exec-backend suite on the tokio driver.
+// RTEMS-EXEC-MODEL-ALLOW(3): this file does not build on the exec backend —
+// `server/mod.rs` gates it on `tokio_backend`.
 #[cfg(feature = "experimental-rust-tls")]
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -190,7 +189,9 @@ impl CaServerBuilder {
     /// Self-register with a unicast DNS server via RFC 2136 Dynamic
     /// DNS UPDATE. The server adds SRV/PTR/TXT records on startup,
     /// refreshes them periodically (`reg.keepalive`), and removes
-    /// them on graceful shutdown. Requires the
+    /// them when it stops: at SIGTERM, SIGINT or the exit callbacks, or
+    /// when its `run` future is dropped. The process then waits for the
+    /// DNS server, for up to 2 seconds. Requires the
     /// `discovery-dns-update` cargo feature.
     #[cfg(feature = "discovery-dns-update")]
     pub fn register_dns_update(mut self, reg: crate::discovery::DnsRegistration) -> Self {
@@ -821,10 +822,17 @@ impl CaServer {
         self.tls.reload()
     }
 
-    /// Settle what this server serves with, once; the error of a setup that
-    /// cannot serve TLS.
+    /// The error of a TLS setup that this server cannot serve.
+    pub(crate) fn check_tls(&self) -> CaResult<()> {
+        #[cfg(feature = "experimental-rust-tls")]
+        return self.resolve_tls().map(drop);
+        #[cfg(not(feature = "experimental-rust-tls"))]
+        crate::tls::none_for_server("this build has no TLS (cargo feature experimental-rust-tls)")
+    }
+
+    /// Settle what this server serves with, once.
     #[cfg(feature = "experimental-rust-tls")]
-    pub(crate) fn resolve_tls(&self) -> CaResult<Option<TlsSlot>> {
+    fn resolve_tls(&self) -> CaResult<Option<TlsSlot>> {
         self.tls.resolve()
     }
 
@@ -1009,8 +1017,7 @@ impl CaServer {
         runner: impl std::future::Future<Output = CaResult<()>>,
     ) -> CaResult<()> {
         let ended = async {
-            #[cfg(feature = "experimental-rust-tls")]
-            self.resolve_tls()?;
+            self.check_tls()?;
             let (manager, config) = (self.autosave_manager.clone(), self.autosave_config.clone());
             autosave::with_autosave(&self.db, manager, config, runner).await
         }
@@ -1047,7 +1054,11 @@ impl CaServer {
         // will drive the sockets `run` starts.
         let runtime = tokio::runtime::Handle::try_current()
             .expect("CaServer::run is awaited on the runtime its listeners bind sockets to");
-        let (started, left_writes, exiting) = Started::new(runtime, self.audit.clone());
+        let (started, shared, exiting) = Started::new(runtime, self.audit.clone());
+        // The exit callbacks may have run without this run's own.
+        if epics_base_rs::runtime::exit::exiting() {
+            std::future::pending::<()>().await;
+        }
         tokio::pin!(stop);
 
         // Drain coordination — shared between the TCP listener
@@ -1082,7 +1093,7 @@ impl CaServer {
             by = &mut signal => RunEnd::Signal(by),
             () = &mut stop => RunEnd::Told,
             _ = exiting => RunEnd::Exiting,
-            ended = self.serve(&started, left_writes, drain.clone()) => RunEnd::Ended(ended),
+            ended = self.serve(&started, shared, drain.clone()) => RunEnd::Ended(ended),
         };
         let end = match (started.stop().await, end) {
             (true, end) => end,
@@ -1109,7 +1120,7 @@ impl CaServer {
     async fn serve(
         &self,
         started: &Started,
-        left_writes: tcp::LeftWrites,
+        shared: tcp::ServerWide,
         drain: Arc<std::sync::atomic::AtomicBool>,
     ) -> CaResult<()> {
         let reactor = started.runtime.clone();
@@ -1170,11 +1181,12 @@ impl CaServer {
         #[cfg(feature = "cap-tokens")]
         let cap_token_verifier_for_tcp = self.cap_token_verifier.clone();
         let stats_for_tcp = Some(self.stats.clone());
+        let waiting = shared.waiting.clone();
         let tcp_handle = started.spawn(async move {
             #[cfg(feature = "experimental-rust-tls")]
             {
                 tcp::serve_tcp(
-                    Arc::new(left_writes),
+                    Arc::new(shared),
                     db_tcp,
                     bound_tcp,
                     acf_reload_tx,
@@ -1191,7 +1203,7 @@ impl CaServer {
             #[cfg(not(feature = "experimental-rust-tls"))]
             {
                 tcp::serve_tcp(
-                    Arc::new(left_writes),
+                    Arc::new(shared),
                     db_tcp,
                     bound_tcp,
                     acf_reload_tx,
@@ -1271,17 +1283,7 @@ impl CaServer {
             // client searches the SRV port (see the mDNS announce above).
             let mut reg = reg.clone();
             reg.port = self.port;
-            match crate::discovery::DnsUpdater::register(reg).await {
-                Ok(updater) => {
-                    if let Some(going) = &mut *started.going.lock() {
-                        going.leaving.dns = Some(updater);
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e,
-                        "RFC 2136 dynamic DNS registration failed; continuing");
-                }
-            }
+            started.register_in_dns(reg).await;
         }
         #[cfg(not(feature = "discovery-dns-update"))]
         {
@@ -1331,14 +1333,18 @@ impl CaServer {
             });
         }
 
-        // Spawn UDP responder as its own task so its waker isn't multiplexed
-        // through a select! branch (which can drop/replace wakers between polls
-        // and miss edge-triggered epoll events).
         let ignore_addrs = udp_cfg.ignore_addrs.clone();
         let udp_reactor = seam_reactor.clone();
         let udp_handle = started.spawn(async move {
-            udp::run_udp_search_responder(&udp_reactor, db_udp, bound_udp, tcp_port, ignore_addrs)
-                .await
+            udp::serve_searches(
+                waiting,
+                &udp_reactor,
+                db_udp,
+                bound_udp,
+                tcp_port,
+                ignore_addrs,
+            )
+            .await
         });
 
         // C's `rsrv_run` returns having started the accept loop, so `iocRun`
@@ -1448,7 +1454,8 @@ struct Started {
     /// `None` once the run has ended.
     going: Arc<Mutex<Option<Going>>>,
     /// Closes when [`Leaving`] is done.
-    left: tokio::sync::oneshot::Receiver<std::convert::Infallible>,
+    left: tokio::sync::mpsc::Receiver<std::convert::Infallible>,
+    withdrawn: Withdrawn,
 }
 
 /// What a run has going, taken by whoever ends it.
@@ -1464,8 +1471,8 @@ struct Going {
 }
 
 impl Going {
-    /// Stop it all. The leaving is a task of its own, so whoever gives up on
-    /// the run does not cut it short.
+    /// Stop it all. The leaving goes on by itself, so whoever gives up on the
+    /// run does not cut it short.
     fn end(self) {
         // Before the tasks, or the run would report them as failed.
         drop(self.running);
@@ -1474,7 +1481,7 @@ impl Going {
         }
         #[cfg(feature = "discovery")]
         drop(self.mdns);
-        self.runtime.spawn(self.leaving.finish());
+        self.leaving.begin(&self.runtime);
     }
 }
 
@@ -1485,13 +1492,15 @@ impl Started {
         audit: Option<crate::audit::AuditLogger>,
     ) -> (
         Self,
-        tcp::LeftWrites,
+        tcp::ServerWide,
         tokio::sync::oneshot::Receiver<std::convert::Infallible>,
     ) {
-        let (left_writes, all_logged) = tcp::LeftWrites::new();
+        let (shared, circuits) = tcp::ServerWide::new();
         let (running, exiting) = tokio::sync::oneshot::channel();
-        let (left_at_exit, all_left) = std::sync::mpsc::channel();
-        let (left_run, left) = tokio::sync::oneshot::channel();
+        let (logged_at_exit, logged) = std::sync::mpsc::channel();
+        let (dns_withdrawn, withdrawn) = std::sync::mpsc::channel();
+        let withdrawn = Withdrawn(Arc::new(Mutex::new(withdrawn)));
+        let (left_run, left) = tokio::sync::mpsc::channel(1);
         let going = Arc::new(Mutex::new(Some(Going {
             runtime: runtime.clone(),
             running,
@@ -1499,20 +1508,24 @@ impl Started {
             #[cfg(feature = "discovery")]
             mdns: None,
             leaving: Leaving {
-                all_logged,
-                audit,
+                lines: LastLines {
+                    circuits,
+                    audit,
+                    _written: (logged_at_exit, left_run.clone()),
+                },
                 #[cfg(feature = "discovery-dns-update")]
                 dns: None,
-                _left: (left_at_exit, left_run),
+                withdrawn: (dns_withdrawn, left_run),
             },
         })));
-        end_at_exit(&runtime, going.clone(), all_left);
+        end_at_exit(&runtime, going.clone(), logged, withdrawn.clone());
         let started = Self {
             runtime,
             going,
             left,
+            withdrawn,
         };
-        (started, left_writes, exiting)
+        (started, shared, exiting)
     }
 
     fn spawn<T: Send + 'static>(
@@ -1527,6 +1540,39 @@ impl Started {
         handle
     }
 
+    /// Have [`keep_in_dns`] keep the run in the DNS, and wait for its first
+    /// attempt. A run that ends has it under the same lock, so also one that
+    /// ends during that attempt withdraws it.
+    #[cfg(feature = "discovery-dns-update")]
+    async fn register_in_dns(&self, reg: crate::discovery::DnsRegistration) {
+        use epics_base_rs::runtime::task::{
+            StackSizeClass, ThreadPriority, spawn_thread_without_runtime,
+        };
+        let (attempted, first_attempt) = tokio::sync::oneshot::channel();
+        if let Some(going) = &mut *self.going.lock() {
+            let (kept, ended) = tokio::sync::oneshot::channel();
+            let withdrawn = going.leaving.withdrawn.clone();
+            let spawned = spawn_thread_without_runtime(
+                "CAS-DNS".to_string(),
+                ThreadPriority::Low,
+                StackSizeClass::Big,
+                move || {
+                    let _withdrawn = withdrawn;
+                    if let Err(e) = keep_in_dns(reg, attempted, ended) {
+                        tracing::warn!(error = %e,
+                            "RFC 2136 dynamic DNS registration failed; continuing");
+                    }
+                },
+            );
+            match spawned {
+                Ok(_) => going.leaving.dns = Some(kept),
+                Err(e) => tracing::warn!(error = %e,
+                    "no thread for the RFC 2136 dynamic DNS registration; continuing"),
+            }
+        }
+        let _ = first_attempt.await;
+    }
+
     /// Stop it all and wait until it has left. False when the exit callbacks
     /// have ended the run.
     async fn stop(mut self) -> bool {
@@ -1535,7 +1581,7 @@ impl Started {
         if let Some(going) = going {
             going.end();
         }
-        let _ = (&mut self.left).await;
+        let _ = self.left.recv().await;
         by_this
     }
 }
@@ -1546,6 +1592,10 @@ impl Drop for Started {
         if let Some(going) = going {
             going.end();
         }
+        // The process may end right after this, with no exit callback.
+        epics_base_rs::runtime::task::run_blocking(|| {
+            self.withdrawn.wait_until(Withdrawn::deadline());
+        });
     }
 }
 
@@ -1563,50 +1613,114 @@ enum RunEnd {
 /// What a stopped run owes outside the process. The process must not end
 /// before it is done.
 struct Leaving {
-    /// See [`tcp::LeftWrites::new`].
-    all_logged: tokio::sync::mpsc::Receiver<std::convert::Infallible>,
-    audit: Option<crate::audit::AuditLogger>,
+    lines: LastLines,
+    /// Dropped, has [`keep_in_dns`] withdraw the run's records.
     #[cfg(feature = "discovery-dns-update")]
-    dns: Option<crate::discovery::DnsUpdater>,
-    /// Close when this is done, for [`end_at_exit`] and [`Started::stop`].
-    _left: (
+    dns: Option<tokio::sync::oneshot::Sender<std::convert::Infallible>>,
+    /// Close once those are withdrawn, or given up on, for [`Withdrawn`] and
+    /// [`Started::stop`].
+    withdrawn: (
         std::sync::mpsc::Sender<std::convert::Infallible>,
-        tokio::sync::oneshot::Sender<std::convert::Infallible>,
+        tokio::sync::mpsc::Sender<std::convert::Infallible>,
     ),
 }
 
 impl Leaving {
-    /// How long clients may take to go and their last audit lines to be
-    /// written. A callback of the application, or a disk, can hold either.
-    const LOGGED_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
-
-    async fn finish(mut self) {
+    /// Begin both parts, which go on side by side.
+    fn begin(self, runtime: &tokio::runtime::Handle) {
         #[cfg(feature = "discovery-dns-update")]
-        drop(self.dns.take());
+        drop(self.dns);
+        drop(self.withdrawn);
+        runtime.spawn(self.lines.write());
+    }
+}
+
+/// The last audit lines of a run, and the last bytes to its clients.
+pub(super) struct LastLines {
+    circuits: tcp::ServerLeaves,
+    audit: Option<crate::audit::AuditLogger>,
+    /// Close when both are written, for [`end_at_exit`] and
+    /// [`Started::stop`].
+    _written: (
+        std::sync::mpsc::Sender<std::convert::Infallible>,
+        tokio::sync::mpsc::Sender<std::convert::Infallible>,
+    ),
+}
+
+impl LastLines {
+    /// How long clients may take to go and to read what is staged for them,
+    /// and their last audit lines to be written. A callback of the
+    /// application, a peer, or a disk can hold each.
+    pub(super) const WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+    async fn write(mut self) {
+        let sent = self.circuits.all_sent.recv();
         let logged = async {
-            let _ = self.all_logged.recv().await;
+            let _ = self.circuits.all_logged.recv().await;
             if let Some(audit) = &self.audit {
                 audit.flush().await;
             }
         };
-        if tokio::time::timeout(Self::LOGGED_WITHIN, logged)
-            .await
-            .is_err()
-        {
+        // Side by side: a peer that reads nothing takes no audit line along.
+        let both = async { tokio::join!(sent, logged) };
+        if tokio::time::timeout(Self::WITHIN, both).await.is_err() {
             tracing::warn!(
                 "the CA server stopped, but its clients or its audit log did not finish within {:?}",
-                Self::LOGGED_WITHIN
+                Self::WITHIN
             );
         }
     }
 }
 
+/// Closes once the run's DNS records are withdrawn, or given up on.
+#[derive(Clone)]
+struct Withdrawn(Arc<Mutex<std::sync::mpsc::Receiver<std::convert::Infallible>>>);
+
+impl Withdrawn {
+    /// How long withdrawing may take from now: twice what it gives itself, so
+    /// that a wait for it does not cut it short.
+    fn deadline() -> std::time::Instant {
+        #[cfg(feature = "discovery-dns-update")]
+        let within = 2 * crate::discovery::DnsUpdater::SHUTDOWN_BOUND;
+        #[cfg(not(feature = "discovery-dns-update"))]
+        let within = std::time::Duration::ZERO;
+        epics_base_rs::runtime::time::deadline_from_now(within)
+    }
+
+    fn wait_until(&self, by: std::time::Instant) {
+        if let Some(open) = self.0.try_lock_until(by) {
+            let _ = open.recv_timeout(by.saturating_duration_since(std::time::Instant::now()));
+        }
+    }
+}
+
+/// Keep the run's records in the DNS until `ended` closes, then withdraw them.
+/// On a thread and a runtime of its own: the run's runtime may end with the
+/// run, and its only thread may be the one that waits for this.
+#[cfg(feature = "discovery-dns-update")]
+fn keep_in_dns(
+    reg: crate::discovery::DnsRegistration,
+    attempted: tokio::sync::oneshot::Sender<()>,
+    ended: tokio::sync::oneshot::Receiver<std::convert::Infallible>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let updater = crate::discovery::DnsUpdater::start(reg, attempted)?;
+        let _ = ended.await;
+        updater.shutdown().await;
+        Ok(())
+    })
+}
+
 /// Have the exit callbacks end the run if it is still `going`, and wait until
-/// `all_left` closes.
+/// it has left: until `logged` closes, and `withdrawn`.
 fn end_at_exit(
     runtime: &tokio::runtime::Handle,
     going: Arc<Mutex<Option<Going>>>,
-    all_left: std::sync::mpsc::Receiver<std::convert::Infallible>,
+    logged: std::sync::mpsc::Receiver<std::convert::Infallible>,
+    withdrawn: Withdrawn,
 ) {
     let only_thread = (runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread)
         .then(|| std::thread::current().id());
@@ -1615,12 +1729,15 @@ fn end_at_exit(
         if let Some(going) = going {
             going.end();
         }
-        // The only thread that gets the run any further cannot wait for it.
-        if only_thread != Some(std::thread::current().id()) {
-            epics_base_rs::runtime::task::run_blocking(|| {
-                let _ = all_left.recv_timeout(2 * Leaving::LOGGED_WITHIN);
-            });
-        }
+        let withdrawn_by = Withdrawn::deadline();
+        epics_base_rs::runtime::task::run_blocking(|| {
+            // Its last lines need the runtime, whose only thread cannot wait
+            // for them.
+            if only_thread != Some(std::thread::current().id()) {
+                let _ = logged.recv_timeout(2 * LastLines::WITHIN);
+            }
+            withdrawn.wait_until(withdrawn_by);
+        });
     });
 }
 
@@ -1869,75 +1986,6 @@ mod acf_reload_needs_no_runtime {
 }
 
 #[cfg(test)]
-mod listeners_need_the_tokio_runtime {
-    //! The measurement behind `run`'s capability mint.
-    //!
-    //! Under `exec_backend`, `runtime::task::Reactor::current()` is a ZST that
-    //! never fails and whose `spawn` is a callback band. Minting `run`'s
-    //! listener capability from it therefore compiled, passed its own
-    //! `expect`, and put the accept loop on `cbMedium` — where the
-    //! `tokio::net::TcpStream` minted for the first accepted client panics
-    //! with *"there is no reactor running"*. Nothing on the default backend
-    //! can see it: there the same capability already *is* the tokio handle.
-    //!
-    //! The case is `exec_backend`-only for that reason, and deliberately
-    //! end-to-end: the
-    //! defect lives between binding a socket (which succeeds on either
-    //! backend, at construction) and answering on it, so only a client that
-    //! actually connects can tell the two apart.
-
-    // RTEMS-EXEC-MODEL-ALLOW(1): the case exists to prove the CA server serves
-    // a client with the exec backend selected, so this site is ungated on
-    // purpose and is measured green in the exec-backend suite.
-    #[cfg(exec_backend)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_accepted_client_reads_a_value_on_the_exec_backend() {
-        let Some([tcp_port]) = named_port::rerun_holding_ports(
-            [named_port::HeldPort::tcp],
-            own_process::ca_name_servers,
-        ) else {
-            return;
-        };
-        let server = super::CaServer::builder()
-            .port(0)
-            .tcp_port(tcp_port)
-            .pv("EXEC:VAL", epics_base_rs::types::EpicsValue::Long(4242))
-            .build()
-            .await
-            .expect("build");
-
-        // `build()` bound both sockets, so there is no start-up race to wait
-        // out.
-        //
-        // Reached over `EPICS_CA_NAME_SERVERS` rather than a UDP search, and
-        // not for speed: this host runs other IOCs, and a broadcast search on
-        // 127.0.0.1 can be answered — or drowned — by any of them. A
-        // name-server entry dials one `host:port`, so the circuit under test
-        // is the one this test built.
-        let server = std::sync::Arc::new(server);
-        let serving = server.clone();
-        let server_task = tokio::spawn(async move {
-            let _ = serving.run().await;
-        });
-
-        let client = crate::client::CaClient::new()
-            .await
-            .expect("a client on this runtime");
-        let ch = client.create_channel("EXEC:VAL");
-        ch.wait_connected(std::time::Duration::from_secs(10))
-            .await
-            .expect("the accept loop answers on the exec backend");
-        let (_, value) = ch
-            .get_with_timeout(std::time::Duration::from_secs(10))
-            .await
-            .expect("a read completes over the accepted circuit");
-        assert_eq!(value.to_f64().unwrap_or(0.0) as i64, 4242);
-
-        server_task.abort();
-    }
-}
-
-#[cfg(test)]
 #[cfg(tokio_backend)]
 mod bind_sockets_tests {
     use super::*;
@@ -2006,6 +2054,22 @@ mod told_to_stop_tests {
         stop_at_exit(CaServer::builder()).await;
     }
 
+    #[cfg(feature = "discovery-dns-update")]
+    #[tokio::test]
+    async fn without_dns_records_it_waits_for_no_withdrawal() {
+        if own_process::rerun_with_env(&[("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")]) {
+            return;
+        }
+        let server = CaServer::builder().port(0).tcp_port(0).build().await;
+        let server = server.unwrap();
+        let mark = serving_mark([crate::server::RSRV_SERVER]);
+        let mut run = Box::pin(server.run());
+        assert!(serving_or_ended(&mark, &mut run).await.is_none());
+        let dropped = std::time::Instant::now();
+        drop(run);
+        assert!(dropped.elapsed() < crate::discovery::DnsUpdater::SHUTDOWN_BOUND);
+    }
+
     struct SlowDisk(Arc<AtomicBool>);
 
     #[async_trait::async_trait]
@@ -2038,6 +2102,116 @@ mod told_to_stop_tests {
         });
         stop_at_exit(CaServer::builder().audit(audit)).await;
         assert!(written.load(Ordering::SeqCst));
+    }
+
+    /// What the circuits have staged gets the time the last audit lines get,
+    /// and is cut off then.
+    #[tokio::test(start_paused = true)]
+    async fn its_circuits_have_so_long_to_send() {
+        for peer_reads in [true, false] {
+            let (shared, circuits) = tcp::ServerWide::new();
+            let sending = shared.sending.clone().unwrap();
+            drop(shared);
+            let lines = LastLines {
+                circuits,
+                audit: None,
+                _written: (
+                    std::sync::mpsc::channel().0,
+                    tokio::sync::mpsc::channel(1).0,
+                ),
+            };
+            let sends = async {
+                match peer_reads {
+                    // not-a-wait: the time the peer takes, on a paused clock.
+                    true => tokio::time::sleep(LastLines::WITHIN / 2).await,
+                    false => sending.closed().await,
+                }
+                drop(sending);
+            };
+            let told = tokio::time::Instant::now();
+            tokio::join!(lines.write(), sends);
+            let took = told.elapsed();
+            let limit = LastLines::WITHIN / if peer_reads { 2 } else { 1 };
+            assert_eq!(took, limit, "peer reads: {peer_reads}");
+        }
+    }
+
+    /// Peers that read nothing hold a stop up by its one limit, however many
+    /// there are.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn many_peers_that_read_nothing_do_not_hold_a_stop() {
+        use crate::protocol::{
+            CA_MINOR_VERSION, CA_PROTO_CREATE_CHAN, CA_PROTO_READ_NOTIFY, CA_PROTO_VERSION,
+            CaHeader,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const VALUES: usize = 12_500;
+        const READS: usize = 100;
+        // macOS lets a process have 256 descriptors.
+        const PEERS: usize = if cfg!(target_os = "macos") { 50 } else { 200 };
+        let env = [
+            ("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1"),
+            // So that only the stop's own limit can end a circuit in time.
+            ("EPICS_CAS_SEND_TMO", "86400"),
+        ];
+        if own_process::rerun_with_env(&env) {
+            return;
+        }
+        let big = EpicsValue::DoubleArray(vec![1.0; VALUES].into());
+        let server = CaServer::builder().port(0).tcp_port(0).pv("BIG", big);
+        let server = server.build().await.unwrap();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], server.tcp_port()));
+        let stats = server.stats();
+        let mark = serving_mark([crate::server::RSRV_SERVER]);
+        let (serving, stopped) = tokio::sync::oneshot::channel::<std::convert::Infallible>();
+        let mut run =
+            tokio::spawn(async move { server.run_until(async { drop(stopped.await) }).await });
+        assert!(serving_or_ended(&mark, &mut run).await.is_none());
+
+        let mut peers = tokio::task::JoinSet::new();
+        for _ in 0..PEERS {
+            peers.spawn(async move {
+                let socket = tokio::net::TcpSocket::new_v4().unwrap();
+                socket.set_recv_buffer_size(4096).unwrap();
+                let mut peer = socket.connect(addr).await.unwrap();
+                let mut version = CaHeader::new(CA_PROTO_VERSION);
+                version.count = CA_MINOR_VERSION;
+                let mut create = CaHeader::new(CA_PROTO_CREATE_CHAN);
+                create.postsize = 8;
+                create.cid = 1;
+                create.available = u32::from(CA_MINOR_VERSION);
+                let ask = [
+                    &version.to_bytes()[..],
+                    &create.to_bytes(),
+                    b"BIG\0\0\0\0\0",
+                ];
+                peer.write_all(&ask.concat()).await.unwrap();
+                // VERSION, ACCESS_RIGHTS, CREATE_CHAN.
+                let mut answers = [0; 3 * CaHeader::SIZE];
+                peer.read_exact(&mut answers).await.unwrap();
+                let sid = answers[answers.len() - 4..].try_into().unwrap();
+                let mut read = CaHeader::new(CA_PROTO_READ_NOTIFY);
+                read.data_type = epics_base_rs::types::DBR_DOUBLE;
+                read.cid = u32::from_be_bytes(sid);
+                read.set_payload_size(0, VALUES as u32, CA_MINOR_VERSION)
+                    .unwrap();
+                let reads = read.to_bytes_extended().repeat(READS);
+                peer.write_all(&reads).await.unwrap();
+                peer
+            });
+        }
+        let _peers = peers.join_all().await;
+        let mut sent = 0;
+        while sent != stats.bytes_out.load(Ordering::Relaxed) {
+            sent = stats.bytes_out.load(Ordering::Relaxed);
+            // not-a-wait: sampled until the server can send no more.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(sent < (PEERS * READS * VALUES * 8) as u64, "{sent}");
+
+        drop(serving);
+        let ended = tokio::time::timeout(fact_budget::FACT_BUDGET, run).await;
+        ended.expect("the stop has a limit").unwrap().unwrap();
     }
 }
 

@@ -1161,6 +1161,7 @@ fn init_tracing(verbose: u8) {
     };
     let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| level.to_string());
     let _ = tracing_subscriber::fmt()
+        .with_writer(epics_base_rs::runtime::log::queued_stdout)
         .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
         .try_init();
 }
@@ -1269,16 +1270,18 @@ fn main() -> ExitCode {
     let code = runtime.block_on(async {
         tokio::select! {
             biased;
-            () = shutdown_signal::recv(ShutdownSignal::Terminate) => {
-                tracing::info!("pva-gateway-rs: SIGTERM received");
-                ExitCode::SUCCESS
-            }
+            () = shutdown_signal::recv(ShutdownSignal::Terminate) => ExitCode::SUCCESS,
             code = async_main(args) => code,
         }
     });
+    // The server answers SIGTERM as well, so either arm may have ended the wait.
+    let terminated = shutdown_signal::received() == Some(ShutdownSignal::Terminate);
+    if terminated {
+        tracing::info!("pva-gateway-rs: SIGTERM received");
+    }
     runtime.shutdown_timeout(SHUTDOWN_BOUND);
     // SIGINT ends with 0, as p4p's gateway does.
-    if shutdown_signal::received() == Some(ShutdownSignal::Terminate) {
+    if terminated {
         shutdown_signal::exit_if_received();
     }
     code
@@ -2220,8 +2223,8 @@ mod tests {
     }
 
     /// The one TLS port the environment names goes to no server whose address
-    /// has it taken by another listener: a later entry's `serverport`, an
-    /// earlier entry's TLS or another of its own interfaces.
+    /// has it taken by another entry's listener: a later one's `serverport`
+    /// or an earlier one's TLS.
     #[test]
     fn a_tls_port_gives_way_to_the_config_s_other_listeners() {
         let keychain = concat!(
@@ -2271,7 +2274,8 @@ mod tests {
             (&[("127.0.0.1", 7000), ("0.0.0.0", 7001)], &[0, 7001]),
             (&[("127.0.0.1", 7000), ("127.0.0.1", 7002)], &[7001, 0]),
             (&[("127.0.0.1", 7000), ("127.0.0.2", 7002)], &[7001, 7001]),
-            (&[("127.0.0.1:7000 127.0.0.2:7001", 7000)], &[0]),
+            // A plaintext listener of the server's own serves TLS too.
+            (&[("127.0.0.1:7000 127.0.0.2:7001", 7000)], &[7001]),
             (&[("127.0.0.1:7001 127.0.0.2", 7000)], &[7001]),
             (
                 &[("127.0.0.1", 7000), ("127.0.0.1 127.0.0.2:7001", 7002)],
@@ -2283,13 +2287,13 @@ mod tests {
             // An entry without a port takes `serverport`, not its neighbour's.
             (
                 &[("127.0.0.2", 7000), ("127.0.0.1:7100 127.0.0.2", 7001)],
-                &[0, 0],
+                &[0, 7001],
             ),
             // A wildcard takes its neighbour's, not `serverport`.
             (&[("127.0.0.1:7001 0.0.0.0", 7000)], &[7001]),
             // A multicast entry listens on the wildcard or its interface.
             (&[("224.0.1.1", 7000), ("127.0.0.1", 7001)], &[0, 7001]),
-            (&[("127.0.0.2:7100 224.0.1.1@127.0.0.1", 7001)], &[0]),
+            (&[("127.0.0.2:7100 224.0.1.1@127.0.0.1", 7001)], &[7001]),
             (
                 &[("127.0.0.2", 7000), ("224.0.1.1@127.0.0.1", 7001)],
                 &[7001, 7001],

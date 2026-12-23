@@ -72,6 +72,7 @@ const RAN: &str = "OWN_PROCESS_RAN";
 pub struct Child {
     name: String,
     cmd: Command,
+    captured: bool,
     marks: tempfile::NamedTempFile,
 }
 
@@ -90,25 +91,25 @@ impl Child {
     pub fn at(program: impl AsRef<OsStr>, name: &str) -> Self {
         let marks = tempfile::NamedTempFile::new().expect("a file for the run mark");
         let mut cmd = on_loopback(program);
-        // `--nocapture`: the parent holds the child's streams already, and a test
-        // that reads its own fds 1 and 2 needs `print!` to reach them.
-        cmd.args([
-            "--exact",
-            name,
-            "--include-ignored",
-            "--test-threads=1",
-            "--nocapture",
-        ])
-        .env(CHILD, name)
-        .env(RAN, marks.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        cmd.args(["--exact", name, "--include-ignored", "--test-threads=1"])
+            .env(CHILD, name)
+            .env(RAN, marks.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         Self {
             name: name.to_owned(),
             cmd,
+            captured: false,
             marks,
         }
+    }
+
+    /// Leaves libtest's capture on: what the test writes with `print!` and
+    /// `eprint!` comes back in libtest's report, on the child's stdout.
+    pub fn captured(mut self) -> Self {
+        self.captured = true;
+        self
     }
 
     /// The calling test, by the name libtest gives the thread it runs on.
@@ -130,8 +131,15 @@ impl Child {
     /// stream left piped that the test does not read stops the child once
     /// the pipe is full: read it, or set it to inherit or null first.
     pub fn spawn(mut self) -> Running {
+        // `--nocapture`: the parent holds the child's streams already, and a test
+        // that reads its own fds 1 and 2 needs `print!` to reach them.
         let process = self
             .cmd
+            .arg(if self.captured {
+                "--show-output"
+            } else {
+                "--nocapture"
+            })
             .spawn()
             .unwrap_or_else(|e| panic!("spawn the child for {}: {e}", self.name));
         Running {

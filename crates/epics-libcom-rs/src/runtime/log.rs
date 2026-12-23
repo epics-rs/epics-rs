@@ -21,13 +21,24 @@
 //! errlog would print what C keeps off the console, behind a prefix C does not
 //! write. Readers of errlog are listeners ([`errlog_add_listener`],
 //! [`ErrlogCapture`]).
+//!
+//! errlog's worker also writes the lines of [`install_console_subscriber`],
+//! [`queued_stdout`] and [`queue_stderr_line`]: no thread that logs waits for a
+//! console. No listener hears those.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::runtime::background::facility::{panic_is_contained, run_isolated};
 use crate::runtime::sync::{CMutex, Event, EventWaiter, PriorityInheritanceMutex};
+use crate::runtime::time::{deadline_after, deadline_from_now};
 
-/// The one place errlog bytes become console bytes, and it adds nothing.
+mod call_site;
+mod lines;
+
+use lines::{LogLine, LogLines, LogStream};
+
+/// The one place a queued line becomes a stream's bytes, and it adds nothing.
 ///
 /// C's console writer is `fprintf(console, "%s", base+1u)` (`errlog.c:795`,
 /// and `:170` on the at-exit path): the caller's bytes and no terminator, so a
@@ -40,8 +51,7 @@ use crate::runtime::sync::{CMutex, Event, EventWaiter, PriorityInheritanceMutex}
 /// silently rescued.
 ///
 /// Framing only: which stream the bytes land on, and whether that stream has
-/// to be flushed afterwards, belong to [`Console`] — this is the step both of
-/// its arms share.
+/// to be flushed afterwards, belong to the caller.
 ///
 /// The bytes go out in one `write`. `write_fmt` on stderr writes each piece
 /// of the format separately, and a stdout line from another thread then lands
@@ -190,6 +200,7 @@ pub struct StagedStderr;
 
 impl std::io::Write for StagedStderr {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        queued_lines_first();
         let _ = raw_stderr().write_all(buf);
         Ok(buf.len())
     }
@@ -220,6 +231,7 @@ pub fn stderr_whole(line: std::fmt::Arguments<'_>) {
         }
     }
     let staged = StagedLine::of(line);
+    queued_lines_first();
     #[expect(
         clippy::disallowed_macros,
         reason = "the one `eprint!` the workspace keeps: its argument is a single staged `&str`"
@@ -260,57 +272,38 @@ macro_rules! stderr_println {
 /// as C does: the `isATTY` answer belongs to the stream it was taken from, and
 /// pairing them is what makes "escapes stripped against the stream they were
 /// not measured on" unrepresentable.
-struct Console {
-    sink: ConsoleSink,
-}
-
-/// Which stream, and — for a caller's — the `isATTY` answer taken when it was
-/// installed.
-enum ConsoleSink {
+#[derive(Clone)]
+enum Console {
     /// C `errlogInitPvt`'s `pvt.console = stderr` (`errlog.c:584-585`).
     Stderr,
     /// C `errlogSetConsole`'s argument (`errlog.c:478-487`).
-    Set {
-        stream: Box<dyn std::io::Write + Send>,
-        paints: bool,
-    },
+    Set(std::sync::Arc<SetConsole>),
 }
 
-/// The errlog console, and the lock that makes replacing it safe.
+/// A caller's stream, and the `isATTY` answer taken when it was installed.
 ///
-/// C calls `errlogSequence()` after the swap because its console writer is the
-/// errlog worker, which copies `pvt.console` under `msgQueueLock` and prints
-/// with the lock dropped (`errlog.c:761`, `:795`): a swap has to wait a whole
-/// worker pass out to know the previous stream is idle. Here the writer holds
-/// this lock for the write itself, so when [`errlog_set_console`] returns no
-/// thread can still be writing the stream it replaced — the guarantee C
-/// sequences for holds by construction.
-///
-/// A lock of its own, and not a field of [`ErrlogQueue`] where C keeps it,
-/// because admission must not wait behind console I/O. C does not pay that
-/// either: its print is outside `msgQueueLock`.
-///
-/// A caller's stream must not log. This lock is held across its `write`, so an
-/// `errlogPrintf` from inside one deadlocks; C's stream carries the same rule
-/// for the same reason, its `FILE` lock being held by `fprintf`.
-static CONSOLE: ErrlogLock<std::sync::Mutex<Console>> =
-    ErrlogLock::new(std::sync::Mutex::new(Console {
-        sink: ConsoleSink::Stderr,
-    }));
-
-/// The console, through a poisoning that must not be allowed to silence it.
-///
-/// A panic inside a caller's `write` poisons this lock. Refusing every later
-/// line over it would turn one bad stream into a mute IOC — the state
-/// [`install_console_subscriber`] exists to prevent — so the guard is taken
-/// either way. The next writer gets the same stream, unless the panic was
-/// [`errlog_worker`]'s ([`worker_console`]).
-fn console() -> Held<std::sync::MutexGuard<'static, Console>> {
-    CONSOLE.lock()
+/// The stream must not call `errlogPrintf`: its line would be written to it in
+/// turn, for good.
+struct SetConsole {
+    paints: bool,
+    stream: ErrlogLock<std::sync::Mutex<Box<dyn std::io::Write + Send>>>,
 }
 
-/// errlog's two locks, [`CONSOLE`] and the queue, reachable only through a
-/// guard that counts this thread as holding one.
+/// The console in force. The lock covers the choice and no write, as C reads
+/// `pvt.console` under `msgQueueLock` and prints with it dropped
+/// (`errlog.c:761`, `:795`): asking whether the console paints must not wait
+/// for a console that takes no output.
+static CONSOLE: std::sync::Mutex<Console> = std::sync::Mutex::new(Console::Stderr);
+
+fn console() -> Console {
+    CONSOLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// errlog's two locks, a caller's stream and the queue, reachable only
+/// through a guard that counts this thread as holding one.
 ///
 /// The count is for [`install_panic_hook`], which runs on the panicking thread
 /// before the unwind releases anything: a panic raised under either lock — in
@@ -342,7 +335,8 @@ mod errlog_lock {
     }
 
     impl<T> ErrlogLock<std::sync::Mutex<T>> {
-        /// Poisoning is ignored; see [`console`](super::console).
+        /// Poisoning is ignored: a stream that panicked once must not turn
+        /// into a mute IOC.
         pub(super) fn lock(&self) -> Held<std::sync::MutexGuard<'_, T>> {
             Held::new(
                 self.0
@@ -396,18 +390,25 @@ mod errlog_lock {
     }
 }
 
-use errlog_lock::{ErrlogLock, Held};
+use errlog_lock::ErrlogLock;
 
 impl Console {
-    /// One already-formatted errlog line to whichever stream is installed.
-    fn write<'a>(&mut self, line: impl Into<Message<'a>>) {
-        let line = line.into();
-        match &mut self.sink {
+    fn set(stream: impl std::io::Write + Send + 'static, paints: bool) -> Self {
+        Console::Set(std::sync::Arc::new(SetConsole {
+            paints,
+            stream: ErrlogLock::new(std::sync::Mutex::new(Box::new(stream))),
+        }))
+    }
+
+    /// One already-formatted line to whichever stream is installed.
+    fn write<'a>(&self, line: impl Into<Message<'a>>) {
+        match self {
             // stderr is unbuffered, so C's `fflush(console)` (`errlog.c:830`)
             // has nothing to do here.
-            ConsoleSink::Stderr => write_console(&mut raw_stderr().lock(), line),
-            ConsoleSink::Set { stream, .. } => {
-                write_console(stream, line);
+            Console::Stderr => write_console(&mut raw_stderr().lock(), line),
+            Console::Set(set) => {
+                let mut stream = set.stream.lock();
+                write_console(&mut *stream, line);
                 // A caller's stream may buffer, and a line sitting in a buffer
                 // has not reached the console. C flushes once per drain pass;
                 // this writer runs per line, so this is where it belongs.
@@ -419,15 +420,98 @@ impl Console {
     /// Whether an errlog line's ANSI escapes survive to this console — C's
     /// `pvt.ttyConsole`.
     fn paints(&self) -> bool {
-        match &self.sink {
+        match self {
             // Asked each time rather than latched as C latches it in
             // `errlogInitPvt` (`pvt.ttyConsole = isATTY(stderr)`,
             // `errlog.c:585`): this port answers at the call site, which can
             // run before any errlog entry point has, so there is no init pass
             // to latch it in.
-            ConsoleSink::Stderr => is_a_tty(&raw_stderr()),
-            ConsoleSink::Set { paints, .. } => *paints,
+            Console::Stderr => is_a_tty(&raw_stderr()),
+            Console::Set(set) => set.paints,
         }
+    }
+}
+
+fn write_line<'a>(to: LogStream, line: impl Into<Message<'a>>) {
+    match to {
+        LogStream::Console => console().write(line),
+        LogStream::Stderr => Console::Stderr.write(line),
+        LogStream::Stdout => {
+            let mut out = std::io::stdout().lock();
+            write_console(&mut out, line);
+            let _ = std::io::Write::flush(&mut out);
+        }
+    }
+}
+
+/// Queue a line for errlog's worker to write, so that the caller never waits
+/// for the stream. A thread that may block waits for its own line, as it does
+/// for an errlog message. `false` when the line is lost, which that stream is
+/// told once it takes output again: `errlog: lost N messages`.
+fn log_line(to: LogStream, text: String) -> bool {
+    // Raised while this thread formats an errlog message or writes to a
+    // caller's stream: the queue is its own, or the line would raise another.
+    if errlog_lock::held_here() {
+        write_line(LogStream::Stderr, format_args!("{text}"));
+        return true;
+    }
+    let errlog = errlog_pvt();
+    let ok_to_block = crate::runtime::task::thread_is_ok_to_block();
+    match errlog.queue_line(to, text) {
+        Ok(taken) => {
+            if taken && ok_to_block {
+                errlog_flush();
+            }
+            taken
+        }
+        Err(text) => ok_to_block && errlog.write_after_exit(to, format_args!("{text}")),
+    }
+}
+
+/// A line for stderr from a thread that must not wait for it: errlog's worker
+/// writes it, whole and in order with its other lines. No listener hears it
+/// and [`eltc`] does not silence it. `false` when it is lost, which stderr is
+/// told once it takes output again: `errlog: lost N messages`.
+pub fn queue_stderr_line(line: std::fmt::Arguments<'_>) -> bool {
+    log_line(LogStream::Stderr, format!("{line}\n"))
+}
+
+/// stdout for a `tracing_subscriber::fmt` of a process that serves:
+/// `.with_writer(queued_stdout)`. errlog's worker writes the lines, so a
+/// stdout that takes no output stops only itself.
+pub fn queued_stdout() -> QueuedStdout {
+    QueuedStdout
+}
+
+/// [`queued_stdout`]'s writer. Each `write` is one line.
+#[derive(Debug)]
+pub struct QueuedStdout;
+
+impl std::io::Write for QueuedStdout {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        log_line(
+            LogStream::Stdout,
+            String::from_utf8_lossy(line).into_owned(),
+        );
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Wait for the lines already queued before this thread writes to stdout or
+/// stderr itself, so that a command's output follows the lines raised for it.
+/// Only a thread that may block waits.
+pub(crate) fn queued_lines_first() {
+    if !crate::runtime::task::thread_is_ok_to_block() || errlog_lock::held_here() {
+        return;
+    }
+    if let Some(errlog) = ERRLOG.get()
+        && !errlog.queue.lock().is_idle()
+    {
+        errlog.flush(None);
     }
 }
 
@@ -443,7 +527,7 @@ fn is_a_tty(stream: &impl std::io::IsTerminal) -> bool {
     stream.is_terminal() && std::env::var_os("TERM").is_some_and(|t| !t.is_empty())
 }
 
-/// A `tracing` subscriber that writes events to the console and nothing else.
+/// A `tracing` subscriber that sends events to the console and nothing else.
 ///
 /// Deliberately not `tracing_subscriber::fmt`: that crate is an optional
 /// dependency here, it pulls a Prometheus exporter along with it in the
@@ -451,31 +535,69 @@ fn is_a_tty(stream: &impl std::io::IsTerminal) -> bool {
 /// filters, ANSI, timestamps off a clock that is quantised to whole seconds on
 /// RTEMS — is wanted on an IOC console. What is wanted is C's property: a
 /// diagnostic reaches the console.
-struct ConsoleSubscriber;
+struct ConsoleSubscriber {
+    level: tracing::Level,
+    call_sites: call_site::CallSites,
+}
+
+impl ConsoleSubscriber {
+    fn from_severity(least: ErrlogSevEnum) -> Self {
+        Self {
+            level: match least {
+                ErrlogSevEnum::Info => tracing::Level::INFO,
+                ErrlogSevEnum::Minor => tracing::Level::WARN,
+                ErrlogSevEnum::Major | ErrlogSevEnum::Fatal => tracing::Level::ERROR,
+            },
+            call_sites: call_site::CallSites::new(),
+        }
+    }
+}
 
 /// Renders one event as `LEVEL target: message key=value …`.
+///
+/// A line that begins at the margin is the start of an event, whatever a peer
+/// put into it: a control character becomes `\xNN`, and what follows a newline
+/// in a message is indented.
 struct ConsoleLine {
     out: String,
     wrote_message: bool,
 }
 
+impl ConsoleLine {
+    fn push(&mut self, c: char, in_message: bool) {
+        use std::fmt::Write;
+        if c == '\n' && in_message {
+            self.out.push_str("\n  ");
+        } else if c.is_control() {
+            let _ = write!(self.out, "\\x{:02x}", u32::from(c));
+        } else {
+            self.out.push(c);
+        }
+    }
+}
+
 impl tracing::field::Visit for ConsoleLine {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         use std::fmt::Write;
-        if field.name() == "message" {
-            // The message field arrives as `format_args!`, whose `Debug` is its
-            // `Display` — so this is the text, not a quoted rendering of it.
-            let _ = write!(self.out, "{value:?}");
-            self.wrote_message = true;
-        } else {
-            let _ = write!(
-                self.out,
-                "{}{}={value:?}",
-                if self.wrote_message { " " } else { "" },
-                field.name()
-            );
-            self.wrote_message = true;
+        struct Value<'a>(&'a mut ConsoleLine, bool);
+        impl Write for Value<'_> {
+            fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                text.chars().for_each(|c| self.0.push(c, self.1));
+                Ok(())
+            }
         }
+        let is_message = field.name() == "message";
+        if !is_message {
+            if self.wrote_message {
+                self.out.push(' ');
+            }
+            self.out.push_str(field.name());
+            self.out.push('=');
+        }
+        // The message field arrives as `format_args!`, whose `Debug` is its
+        // `Display` — so this is the text, not a quoted rendering of it.
+        let _ = write!(Value(self, is_message), "{value:?}");
+        self.wrote_message = true;
     }
 }
 
@@ -490,29 +612,51 @@ fn render_event(event: &tracing::Event<'_>) -> String {
     line.out
 }
 
+/// `LEVEL more from target held back …`, for the first line a call site has
+/// held back.
+fn render_notice(meta: &tracing::Metadata<'_>) -> String {
+    let file = meta.file().unwrap_or_default();
+    format!(
+        "{:<5} more from {} held back ({}:{}), one line a second goes on",
+        meta.level(),
+        meta.target(),
+        file.rsplit(['/', '\\']).next().unwrap_or_default(),
+        meta.line().unwrap_or_default(),
+    )
+}
+
 impl tracing::Subscriber for ConsoleSubscriber {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        *metadata.level() <= tracing::Level::INFO
+        *metadata.level() <= self.level
     }
 
     fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
-        Some(tracing::level_filters::LevelFilter::INFO)
+        Some(self.level.into())
     }
 
-    /// Through [`Console`], not `eprintln!`, so this subscriber's console is
-    /// the one [`errlog_set_console`] names.
+    /// Through errlog's worker and not from this thread, which may be the one
+    /// that serves every client: C's `errlogPrintf`, which these lines are in
+    /// the C servers, does not write the console on the caller either
+    /// (`errlog.c:790-796`). So they follow [`errlog_set_console`] and stand
+    /// in order with errlog's own. The subscriber frames the event, so the
+    /// newline is added here: C's `errlogPrintf` callers carry one in their
+    /// own format string.
     ///
-    /// These are the lines whose C originals are `errlogPrintf` calls in the
-    /// servers — `pvt.console`'s bytes there. An application that redirects
-    /// errlog to a file and then reads only errlog lines in it would otherwise
-    /// be missing half of what C puts there. The subscriber frames the event,
-    /// so the newline is added here: C's `errlogPrintf` callers carry one in
-    /// their own format string.
-    ///
-    /// `eltc` does not gate it, and that is C's line too: `pvt.toConsole`
-    /// gates messages that went through errlog's queue, and these did not.
+    /// `eltc` does not gate it, and no errlog listener hears it: `tracing` is
+    /// not errlog.
     fn event(&self, event: &tracing::Event<'_>) {
-        console().write(format_args!("{}\n", render_event(event)));
+        use call_site::Share;
+        let meta = event.metadata();
+        let line = match self.call_sites.admit(meta.callsite(), Instant::now()) {
+            Share::Line { held_back: 0 } => format!("{}\n", render_event(event)),
+            Share::Line { held_back } => format!(
+                "{} ({held_back} more held back before this)\n",
+                render_event(event)
+            ),
+            Share::Notice => format!("{}\n", render_notice(meta)),
+            Share::Nothing => return,
+        };
+        log_line(LogStream::Console, line);
     }
 
     // Spans are not rendered: this crate's diagnostics are events, and storing
@@ -543,8 +687,20 @@ impl tracing::Subscriber for ConsoleSubscriber {
 ///
 /// Returns `false` when a subscriber was already installed — the caller's own
 /// choice takes precedence and nothing is changed.
+///
+/// It prints INFO and above; [`install_console_subscriber_from`] takes the
+/// least severity. One call site prints at most 200 lines at once and then one
+/// a second, so neither a start nor a client fills the console: the first line
+/// held back is announced, and the next one printed carries the count.
+/// `errlog` lines are not held back.
 pub fn install_console_subscriber() -> bool {
-    tracing::subscriber::set_global_default(ConsoleSubscriber).is_ok()
+    install_console_subscriber_from(ErrlogSevEnum::Info)
+}
+
+/// [`install_console_subscriber`] for events of severity `least` and above:
+/// `Info` is INFO, `Minor` WARN, `Major` and `Fatal` ERROR.
+pub fn install_console_subscriber_from(least: ErrlogSevEnum) -> bool {
+    tracing::subscriber::set_global_default(ConsoleSubscriber::from_severity(least)).is_ok()
 }
 
 /// Set once by [`install_panic_hook`], so a second call cannot chain the hook
@@ -603,8 +759,8 @@ fn panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// Post the hook's line for a panic starting to unwind this thread from
-/// `location`, from this thread: it may be about to abort the process, and
-/// it may not wait for the worker.
+/// `location`. The worker writes it; this thread waits for that only when the
+/// process ends without an exit handler.
 fn announce_panic(contained: bool, location: &str, payload: &(dyn std::any::Any + Send)) {
     let thread = std::thread::current();
     let sevr = if contained {
@@ -614,17 +770,31 @@ fn announce_panic(contained: bool, location: &str, payload: &(dyn std::any::Any 
     };
     // Terminated by the caller, as every C errlog format string is: the
     // console writer appends nothing (see [`write_console`]).
+    let payload = panic_payload(payload);
     let line = format!(
         "sevr={} {}\n",
         sevr.as_str(),
-        panic_announcement(thread.name(), contained, location, &panic_payload(payload))
+        panic_announcement(thread.name(), contained, location, &payload)
     );
+    // `std` aborts after the hook on its own "panic in a function that cannot
+    // unwind" and "panic in a destructor during cleanup".
+    let aborts = cfg!(panic = "abort") || payload.starts_with("panic in a ");
     // On stderr when this thread holds an errlog lock, which the post would
-    // wait on.
-    if errlog_lock::held_here() {
+    // wait on, or is the worker and will not write it.
+    if errlog_lock::held_here() || (aborts && on_worker()) {
         write_console(&mut raw_stderr().lock(), format_args!("{line}"));
-    } else {
-        errlog_post(format_args!("{line}").into(), ConsoleEcho::Immediate);
+        return;
+    }
+    errlog_post(format_args!("{line}").into(), ConsoleEcho::No);
+    let errlog = errlog_pvt();
+    if errlog_to_console()
+        && let Err(line) = errlog.queue_line(LogStream::Console, line)
+    {
+        errlog.write_after_exit(LogStream::Console, format_args!("{line}"));
+    }
+    if aborts {
+        // Bounded, as a listener may want a lock this thread holds.
+        errlog.flush(Some(deadline_from_now(LAST_LINES)));
     }
 }
 
@@ -702,9 +872,10 @@ pub(crate) fn announce_resumed_panic(
 /// decision its catcher may still overrule. This hook only makes sure the
 /// operator can read it.
 ///
-/// A panic raised while its thread holds errlog's console or queue — inside a
-/// caller's stream, or a message argument's `Display` — is written to stderr
-/// instead, since posting it would wait on that thread's own lock.
+/// errlog's worker writes the line. A panic raised while its thread holds
+/// errlog's console or queue — inside a caller's stream, or a message
+/// argument's `Display` — is written to stderr instead, since posting it would
+/// wait on that thread's own lock.
 ///
 /// Returns `false` when it was already installed, having changed nothing.
 pub fn install_panic_hook() -> bool {
@@ -1127,6 +1298,8 @@ struct ErrlogQueue {
     max_msg_size: usize,
     log: ErrlogBuf,
     print: ErrlogBuf,
+    /// The lines that are not errlog's; see [`LogLines`].
+    lines: LogLines,
     n_lost: usize,
     /// C `pvt.atExit`: nothing more is admitted and no flusher waits. Set by
     /// the exit handler and, on any way out of the worker, by [`WorkerExit`].
@@ -1171,8 +1344,17 @@ struct Errlog {
     queue: ErrlogLock<PriorityInheritanceMutex<ErrlogQueue>>,
     /// C `pvt.waitForWork` (`errlog.c:93`) — one waiter, the worker.
     work: Event,
-    /// The worker has left its loop for good — the end of C's
-    /// `epicsThreadMustJoin(tid)` in `errlogExitHandler` (`errlog.c:530`).
+    started: std::sync::Once,
+    /// The [`os_thread_id`](crate::runtime::task::os_thread_id) of the thread
+    /// in `started`, else 0.
+    starting: AtomicU64,
+    /// When the worker's write in progress began. A write under way for
+    /// [`STALLED_AFTER`] is on a console that takes no output, and whoever
+    /// waits for the worker stops waiting.
+    write_began: parking_lot::Mutex<Option<Instant>>,
+    /// The worker has left its loop for good — what C's
+    /// `epicsThreadMustJoin(tid)` in `errlogExitHandler` waits for
+    /// (`errlog.c:530`), here with a limit.
     /// Only [`WorkerExit`] sets it, so an unwind sets it too.
     ///
     /// Not an [`Event`]: its waiter is the process `atexit` handler, and on
@@ -1182,8 +1364,14 @@ struct Errlog {
     stopped: parking_lot::Mutex<bool>,
     exited: parking_lot::Condvar,
     listeners: ErrlogListeners,
-    next_id: std::sync::atomic::AtomicU64,
+    next_id: AtomicU64,
 }
+
+/// How long one write may take before its console counts as stalled.
+const STALLED_AFTER: Duration = Duration::from_millis(500);
+
+/// The longest the end of the process waits for the worker's last lines.
+const LAST_LINES: Duration = Duration::from_secs(5);
 
 static ERRLOG: std::sync::OnceLock<&'static Errlog> = std::sync::OnceLock::new();
 
@@ -1209,9 +1397,9 @@ fn errlog_pvt() -> &'static Errlog {
 }
 
 fn errlog_pvt2(bufsize: usize, max_msg_size: usize) -> &'static Errlog {
-    ERRLOG.get_or_init(|| {
+    let errlog: &'static Errlog = ERRLOG.get_or_init(|| {
         let (buf_size, max_msg_size) = errlog_clamp_sizes(bufsize, max_msg_size);
-        let errlog: &'static Errlog = Box::leak(Box::new(Errlog {
+        Box::leak(Box::new(Errlog {
             queue: ErrlogLock::new(PriorityInheritanceMutex::new(
                 ErrlogQueue {
                     buf_size,
@@ -1220,6 +1408,7 @@ fn errlog_pvt2(bufsize: usize, max_msg_size: usize) -> &'static Errlog {
                     // nothing on the posting path allocates after this.
                     log: ErrlogBuf::new(buf_size),
                     print: ErrlogBuf::new(buf_size),
+                    lines: LogLines::default(),
                     n_lost: 0,
                     at_exit: false,
                     // C `errlogInitPvt`: `pvt.toConsole = TRUE`.
@@ -1231,11 +1420,38 @@ fn errlog_pvt2(bufsize: usize, max_msg_size: usize) -> &'static Errlog {
                 CMutex::ErrlogMsgQueue,
             )),
             work: Event::new(),
+            started: std::sync::Once::new(),
+            starting: AtomicU64::new(0),
+            write_began: parking_lot::Mutex::new(None),
             stopped: parking_lot::Mutex::new(false),
             exited: parking_lot::Condvar::new(),
             listeners: parking_lot::ReentrantMutex::new(std::cell::RefCell::new(Vec::new())),
-            next_id: std::sync::atomic::AtomicU64::new(1),
-        }));
+            next_id: AtomicU64::new(1),
+        }))
+    });
+    errlog.start();
+    errlog
+}
+
+impl Errlog {
+    /// Start the worker, once. A line raised by the start itself waits in the
+    /// queue for it.
+    fn start(&'static self) {
+        if self.started.is_completed() {
+            return;
+        }
+        let this = crate::runtime::task::os_thread_id();
+        if self.starting.load(Ordering::Relaxed) == this {
+            return;
+        }
+        self.started.call_once(|| {
+            self.starting.store(this, Ordering::Relaxed);
+            self.start_worker();
+            self.starting.store(0, Ordering::Relaxed);
+        });
+    }
+
+    fn start_worker(&'static self) {
         // C `epicsThreadCreateOpt("errlog", …)` at `epicsThreadPriorityLow`
         // with `epicsThreadStackSmall` (`errlog.c:568-574`).
         //
@@ -1255,54 +1471,114 @@ fn errlog_pvt2(bufsize: usize, max_msg_size: usize) -> &'static Errlog {
             crate::runtime::task::ThreadPriority::Low,
             crate::runtime::task::StackSizeClass::Small,
         )
-        .spawn(move || errlog_worker(errlog));
+        .spawn(move || errlog_worker(self));
         // C `epicsAtExit(errlogExitHandler, pvt.tid)` (`errlog.c:609`). A
         // process-level hook rather than `runtime::exit::at_exit`, because a
         // Rust IOC also ends by returning from `main`, which runs no
         // `epicsExit` list, and a queued line must not die with it.
-        #[cfg(unix)]
-        {
-            extern "C" fn on_exit() {
-                errlog_exit_handler();
-            }
-            // SAFETY: registers a plain `extern "C"` function with no state.
-            unsafe { libc::atexit(on_exit) };
+        extern "C" fn on_exit() {
+            errlog_exit_handler();
         }
+        // SAFETY: registers a plain `extern "C"` function with no state.
+        unsafe { libc::atexit(on_exit) };
+        // Windows' `std::process::exit` runs no `atexit` list.
         #[cfg(not(unix))]
         crate::runtime::exit::at_exit("errlog", errlog_exit_handler);
-        errlog
-    })
+    }
+
+    /// Give the worker a line, or the text back once nothing more is admitted.
+    /// `Ok(false)` when the line is lost.
+    fn queue_line(&self, to: LogStream, text: String) -> Result<bool, String> {
+        let text = text.into_boxed_str();
+        let mut q = self.queue.lock();
+        if q.at_exit {
+            return Err(text.into());
+        }
+        let was_empty = q.lines.lines.is_empty();
+        let after = q.posted;
+        let taken = q.lines.push(LogLine { after, to, text });
+        drop(q);
+        if was_empty {
+            self.work.signal();
+        }
+        Ok(taken)
+    }
+
+    /// C `msgbufCommit` after the exit handler (`errlog.c:166-170`): the
+    /// poster writes its own line, here once the worker has written its last.
+    /// Not after a worker that is stuck: the end of the process would be too.
+    fn write_after_exit<'a>(&self, to: LogStream, line: impl Into<Message<'a>>) -> bool {
+        let written = self.has_stopped();
+        if written {
+            write_line(to, line);
+        }
+        written
+    }
+
+    /// Mark the worker's write, for [`Errlog::patience`], until the guard goes.
+    fn writing(&self) -> impl Drop + '_ {
+        struct Written<'a>(&'a Errlog);
+        impl Drop for Written<'_> {
+            fn drop(&mut self) {
+                *self.0.write_began.lock() = None;
+            }
+        }
+        *self.write_began.lock() = Some(Instant::now());
+        Written(self)
+    }
+
+    /// Until when to wait for the worker before asking again; `None` when its
+    /// console has stalled, or at `give_up`.
+    fn patience(&self, give_up: Option<Instant>) -> Option<Instant> {
+        let now = Instant::now();
+        let began = self.write_began.lock().unwrap_or(now);
+        let until = deadline_after(began, STALLED_AFTER);
+        let until = give_up.map_or(until, |give_up| until.min(give_up));
+        (until > now).then_some(until)
+    }
+
+    /// Wait for the worker to have written its last line; `false` when it did
+    /// not within [`LAST_LINES`] or its console has stalled.
+    ///
+    /// Nothing here may touch `std` thread-local state that is set up lazily
+    /// or torn down (`thread::current`, `park`, a `thread_local!` with a
+    /// destructor): see [`Errlog::stopped`]. The queue lock's holder count is
+    /// neither.
+    fn has_stopped(&self) -> bool {
+        if on_worker() {
+            return false;
+        }
+        let give_up = Some(deadline_from_now(LAST_LINES));
+        let mut stopped = self.stopped.lock();
+        while !*stopped {
+            let Some(until) = self.patience(give_up) else {
+                return false;
+            };
+            self.exited.wait_until(&mut stopped, until);
+        }
+        true
+    }
 }
 
 /// The errlog worker's [`os_thread_id`](crate::runtime::task::os_thread_id),
-/// so the exit handler never waits for itself.
+/// so it never waits for itself.
 static WORKER: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
+fn on_worker() -> bool {
+    WORKER.get() == Some(&crate::runtime::task::os_thread_id())
+}
+
 /// C `errlogExitHandler` (`errlog.c:523-531`): stop admitting, and wait for
-/// the worker to write out what was already queued.
-///
-/// Nothing here may touch `std` thread-local state that is set up lazily or
-/// torn down (`thread::current`, `park`, a `thread_local!` with a destructor):
-/// see [`Errlog::stopped`]. The queue lock's holder count is neither.
-fn errlog_exit_handler() {
+/// the worker to write out what was already queued — not for good as C does,
+/// since a console that takes no output must not keep the process alive. For
+/// an end that runs no `atexit` list, too.
+pub(crate) fn errlog_exit_handler() {
     let Some(errlog) = ERRLOG.get() else {
         return;
     };
-    {
-        let mut q = errlog.queue.lock();
-        if q.at_exit {
-            return;
-        }
-        q.at_exit = true;
-    }
+    errlog.queue.lock().at_exit = true;
     errlog.work.signal();
-    if WORKER.get() == Some(&crate::runtime::task::os_thread_id()) {
-        return;
-    }
-    let mut stopped = errlog.stopped.lock();
-    while !*stopped {
-        errlog.exited.wait(&mut stopped);
-    }
+    errlog.has_stopped();
 }
 
 /// C `errlogThread` (`errlog.c:624-720`): swap the buffers, drain the snapshot
@@ -1326,7 +1602,7 @@ fn errlog_worker(errlog: &'static Errlog) {
             }
         }
 
-        if q.log.pos == 0 {
+        if q.is_empty() {
             if q.at_exit {
                 break;
             }
@@ -1339,7 +1615,7 @@ fn errlog_worker(errlog: &'static Errlog) {
             // of its pass answers the same question without the extra pass.
             parked.wait_until(|| {
                 let q = errlog.queue.lock();
-                q.log.pos != 0 || q.at_exit || q.flushers.iter().any(|f| f.start >= q.flush_seq)
+                !q.is_empty() || q.at_exit || q.flushers.iter().any(|f| f.start >= q.flush_seq)
             });
             q = errlog.queue.lock();
             continue;
@@ -1347,6 +1623,7 @@ fn errlog_worker(errlog: &'static Errlog) {
 
         let n_lost = std::mem::take(&mut q.n_lost);
         let to_console = q.to_console;
+        let mut lines = std::mem::take(&mut q.lines);
         // C swaps `pvt.log` and `pvt.print` so logging can continue while
         // this pass drains (`errlog.c:766-770`). The worker owns the drained
         // arena until it hands it back below; `q.print` is an empty
@@ -1356,14 +1633,21 @@ fn errlog_worker(errlog: &'static Errlog) {
         let mut print = std::mem::replace(&mut q.print, ErrlogBuf::new(0));
         drop(q);
 
+        let mut waiting = std::mem::take(&mut lines.lines).into_iter().peekable();
+        let mut write_lines = |delivered: u64| {
+            while let Some(line) = waiting.next_if(|line| line.after <= delivered) {
+                errlog.worker_write(line.to, format_args!("{}", line.text));
+            }
+        };
         print.drain(|echo, record| {
+            write_lines(delivered);
             // C writes the console first, from this thread, for a message
             // posted with local echo while `pvt.toConsole` holds, stripped
             // in the record unless the console is a terminal (`errlog.c:789-795`);
             // the listeners always get it stripped (`:798-799`).
             let mut len = None;
             if echo && to_console {
-                worker_console(|console| {
+                errlog.worker_console(|console| {
                     if !console.paints() {
                         len = Some(strip_ansi_in_place(record));
                     }
@@ -1378,13 +1662,19 @@ fn errlog_worker(errlog: &'static Errlog) {
         print.base.fill(0);
         print.pos = 0;
 
-        if n_lost > 0 && to_console {
-            // C `fprintf(console, "errlog: lost %zu messages\n", nLost)`
-            // (`errlog.c:826-827`). The stream is `pvt.console`, so this line
-            // follows [`errlog_set_console`] exactly as a message does.
-            worker_console(|console| {
-                console.write(format_args!("errlog: lost {n_lost} messages\n"));
-            });
+        write_lines(u64::MAX);
+
+        // C `fprintf(console, "errlog: lost %zu messages\n", nLost)`
+        // (`errlog.c:826-827`). The stream is `pvt.console`, so this line
+        // follows [`errlog_set_console`] exactly as a message does.
+        for to in [LogStream::Console, LogStream::Stderr, LogStream::Stdout] {
+            let mut lost = lines.lost(to);
+            if to == LogStream::Console && to_console {
+                lost += n_lost;
+            }
+            if lost > 0 {
+                errlog.worker_write(to, format_args!("errlog: lost {lost} messages\n"));
+            }
         }
 
         q = errlog.queue.lock();
@@ -1392,19 +1682,39 @@ fn errlog_worker(errlog: &'static Errlog) {
     }
 }
 
-/// A console write from [`errlog_worker`], one unwind boundary per write. A
-/// caller's stream that panics costs that line and is replaced by stderr, as
-/// [`deliver`] removes a listener that panics: kept, it would be handed the
-/// report of its own panic, and panic on that.
-fn worker_console(write: impl FnOnce(&mut Console)) {
-    // Held outside the boundary, so the stream replaced is the one that
-    // panicked and not one `errlog_set_console` installed after the unwind.
-    let mut console = console();
-    if !run_isolated("errlog", || write(&mut console)) {
-        let broken = std::mem::replace(&mut console.sink, ConsoleSink::Stderr);
-        drop(console);
-        // Its drop may flush into the same panic.
-        run_isolated("errlog", move || drop(broken));
+impl Errlog {
+    fn worker_write(&self, to: LogStream, line: std::fmt::Arguments<'_>) {
+        if to == LogStream::Console {
+            self.worker_console(|console| console.write(line));
+        } else {
+            let _writing = self.writing();
+            write_line(to, line);
+        }
+    }
+
+    /// A console write from [`errlog_worker`], one unwind boundary per write.
+    /// A caller's stream that panics costs that line and is replaced by
+    /// stderr, as [`deliver`] removes a listener that panics: kept, it would
+    /// be handed the report of its own panic, and panic on that.
+    fn worker_console(&self, write: impl FnOnce(&Console)) {
+        let console = console();
+        let _writing = self.writing();
+        if run_isolated("errlog", || write(&console)) {
+            return;
+        }
+        if let Console::Set(broken) = console {
+            {
+                let mut now = CONSOLE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Not a stream `errlog_set_console` installed meanwhile.
+                if matches!(&*now, Console::Set(set) if std::sync::Arc::ptr_eq(set, &broken)) {
+                    *now = Console::Stderr;
+                }
+            }
+            // Its drop may flush into the same panic.
+            run_isolated("errlog", move || drop(broken));
+        }
     }
 }
 
@@ -1493,10 +1803,6 @@ fn walk_listeners(
 enum ConsoleEcho {
     Yes,
     No,
-    /// The panic hook's line, which has no C original: written by the posting
-    /// thread before it returns, because that thread may never get to wait
-    /// for the worker and must not be made to.
-    Immediate,
 }
 
 /// C `msgbufAlloc`/`msgbufCommit` (`errlog.c:113-188`) as one step: admit the
@@ -1536,7 +1842,6 @@ fn errlog_post(message: Message<'_>, echo: ConsoleEcho) {
     let at_exit = q.at_exit;
     // One read of `eltc` per message, under the same lock that admits it.
     let local_echo = echo == ConsoleEcho::Yes && q.to_console;
-    let immediate = echo == ConsoleEcho::Immediate && q.to_console;
     let accepted = q.accept(message, local_echo);
     drop(q);
 
@@ -1545,8 +1850,8 @@ fn errlog_post(message: Message<'_>, echo: ConsoleEcho) {
     }
     // C `msgbufCommit` (`errlog.c:166-170`): with the worker gone, a poster
     // that may block prints its own line and the rest are dropped.
-    if immediate || (at_exit && local_echo && ok_to_block) {
-        console().write(message);
+    if at_exit && local_echo && ok_to_block {
+        errlog.write_after_exit(LogStream::Console, message);
     }
 
     // C `msgbufCommit`'s tail (`errlog.c:186-187`). `accepted` stands for C's
@@ -1599,6 +1904,15 @@ impl std::fmt::Write for ArenaText<'_> {
 }
 
 impl ErrlogQueue {
+    fn is_empty(&self) -> bool {
+        self.log.pos == 0 && self.lines.lines.is_empty()
+    }
+
+    /// Nothing is queued, and the worker has handed back the arena it drained.
+    fn is_idle(&self) -> bool {
+        self.is_empty() && !self.print.base.is_empty()
+    }
+
     /// The whole admission decision, in one place so it can be tested at its
     /// boundaries without a worker thread. `true` when the message was taken.
     fn accept<'a>(&mut self, message: impl Into<Message<'a>>, console: bool) -> bool {
@@ -1653,50 +1967,71 @@ fn errlog_clamp_sizes(bufsize: usize, max_msg_size: usize) -> (usize, usize) {
     (bufsize, max_msg_size)
 }
 
-/// C `errlogSequence` (`errlog.c:189-217`): block until the worker completes
-/// one pass of its loop.
-///
-/// The event is the caller's, not the facility's, so the worker needs no
-/// chain to pass a wake from one waiting producer to the next.
-fn errlog_sequence(errlog: &'static Errlog, mine: &std::sync::Arc<Event>, waiter: &EventWaiter) {
-    let start = {
-        let mut q = errlog.queue.lock();
-        if q.at_exit {
+impl Errlog {
+    /// C `errlogSequence` (`errlog.c:189-217`): block until the worker
+    /// completes one pass of its loop, but not on a console that has stalled
+    /// nor past `give_up`.
+    ///
+    /// The event is the caller's, not the facility's, so the worker needs no
+    /// chain to pass a wake from one waiting producer to the next.
+    fn sequence(
+        &self,
+        mine: &std::sync::Arc<Event>,
+        waiter: &EventWaiter,
+        give_up: Option<Instant>,
+    ) {
+        let start = {
+            let mut q = self.queue.lock();
+            if q.at_exit {
+                return;
+            }
+            let start = q.flush_seq;
+            q.flushers.push(Flusher {
+                start,
+                event: std::sync::Arc::clone(mine),
+            });
+            start
+        };
+        // C `errlog.c:209` — force the worker to wake and increment the sequence.
+        self.work.signal();
+        while let Some(until) = self.patience(give_up) {
+            if waiter.wait_until_deadline(until, || {
+                let q = self.queue.lock();
+                q.flush_seq != start || q.at_exit
+            }) {
+                break;
+            }
+        }
+        let mut q = self.queue.lock();
+        q.flushers
+            .retain(|f| !std::sync::Arc::ptr_eq(&f.event, mine));
+    }
+
+    /// TWO sequences, because it takes both buffers being handled to know
+    /// every message logged so far has been seen (`errlog.c:614-622`).
+    fn flush(&self, give_up: Option<Instant>) {
+        thread_local! {
+            // An `Event` has one waiter for life, so a thread's flushes share one.
+            static FLUSH: std::sync::Arc<Event> = std::sync::Arc::new(Event::new());
+        }
+        if on_worker() {
             return;
         }
-        let start = q.flush_seq;
-        q.flushers.push(Flusher {
-            start,
-            event: std::sync::Arc::clone(mine),
-        });
-        start
-    };
-    // C `errlog.c:209` — force the worker to wake and increment the sequence.
-    errlog.work.signal();
-    waiter.wait_until(|| {
-        let q = errlog.queue.lock();
-        q.flush_seq != start || q.at_exit
-    });
-    let mut q = errlog.queue.lock();
-    q.flushers
-        .retain(|f| !std::sync::Arc::ptr_eq(&f.event, mine));
+        // A thread already tearing its locals down flushes on an event of its own.
+        let mine = FLUSH
+            .try_with(std::sync::Arc::clone)
+            .unwrap_or_else(|_| std::sync::Arc::new(Event::new()));
+        let waiter = mine.waiter();
+        self.sequence(&mine, &waiter, give_up);
+        self.sequence(&mine, &waiter, give_up);
+    }
 }
 
-/// C `errlogFlush` (`errlog.c:614-622`): TWO sequences, because it takes both
-/// buffers being handled to know every message logged so far has been seen.
+/// C `errlogFlush` (`errlog.c:614-622`): wait until the worker has handled
+/// every message logged so far. A console that takes no output is not waited
+/// for: the messages stay queued.
 pub fn errlog_flush() {
-    thread_local! {
-        // An `Event` has one waiter for life, so a thread's flushes share one.
-        static FLUSH: std::sync::Arc<Event> = std::sync::Arc::new(Event::new());
-    }
-    let errlog = errlog_pvt();
-    // A thread already tearing its locals down flushes on an event of its own.
-    let mine = FLUSH
-        .try_with(std::sync::Arc::clone)
-        .unwrap_or_else(|_| std::sync::Arc::new(Event::new()));
-    let waiter = mine.waiter();
-    errlog_sequence(errlog, &mine, &waiter);
-    errlog_sequence(errlog, &mine, &waiter);
+    errlog_pvt().flush(None);
 }
 
 /// [`errlog_add_listener_bytes`] for a listener that wants text: a byte that
@@ -1937,15 +2272,17 @@ pub fn errlog_to_console() -> bool {
 /// demanding it: a line is flushed as it is written, so a buffered wrapper —
 /// which is what would not satisfy the bound — would have nothing to hold.
 ///
-/// Every byte this port writes to a console follows it: a message's echo, the
-/// worker's `errlog: lost N messages` line, and — while the subscriber
-/// [`install_console_subscriber`] installs is the one in place — the events it
-/// renders, whose C originals are `errlogPrintf` calls. An application that
+/// It takes a message's echo, the worker's `errlog: lost N messages` line, and
+/// — while the subscriber [`install_console_subscriber`] installs is the one in
+/// place — the events it renders, whose C originals are `errlogPrintf` calls. An application that
 /// installed a subscriber of its own keeps its own console, as it keeps its
 /// own formatting.
 ///
 /// C returns 0 unconditionally, so there is nothing to hand back.
 /// [`errlog_set_console_to_stderr`] is C's `NULL` argument.
+///
+/// When it returns, the previous stream is written no more, unless that stream
+/// takes no output: the line being written to it is not waited for.
 pub fn errlog_set_console<S>(stream: S)
 where
     S: std::io::Write + std::io::IsTerminal + Send + 'static,
@@ -1954,30 +2291,27 @@ where
     // console before logging anything has the drainer its first line needs.
     errlog_pvt();
     let paints = is_a_tty(&stream);
-    install_console(ConsoleSink::Set {
-        stream: Box::new(stream),
-        paints,
-    });
+    install_console(Console::set(stream, paints));
 }
 
 /// C `errlogSetConsole(NULL)` — back to `stderr`, the stream `errlogInitPvt`
 /// starts with (`errlog.c:482`, `:584`).
 pub fn errlog_set_console_to_stderr() {
     errlog_pvt();
-    install_console(ConsoleSink::Stderr);
+    install_console(Console::Stderr);
 }
 
-/// Install a console and leave the previous stream flushed.
-///
-/// The swap is under the console lock, which is what gives C's
-/// post-`errlogSetConsole` guarantee (see [`CONSOLE`]); the flush is outside
-/// it, because by then the stream is this thread's alone and holding the lock
-/// across it would stall writers on a stream nobody can reach any more.
-fn install_console(sink: ConsoleSink) {
-    let previous = std::mem::replace(&mut console().sink, sink);
-    if let ConsoleSink::Set { mut stream, .. } = previous {
-        let _ = stream.flush();
-    }
+/// Install a console and, as C's `errlogSequence()` after its swap does
+/// (`errlog.c:486`), wait for the worker to be done with the previous one.
+fn install_console(console: Console) {
+    let previous = std::mem::replace(
+        &mut *CONSOLE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        console,
+    );
+    errlog_flush();
+    drop(previous);
 }
 
 /// How many messages the buffer has refused since the last drain reported.
@@ -2052,12 +2386,21 @@ mod tests {
         use tracing::level_filters::LevelFilter;
         use tracing::subscriber::with_default;
 
-        let level = with_default(ConsoleSubscriber, LevelFilter::current);
-        assert_eq!(
-            level,
-            LevelFilter::INFO,
-            "the console takes INFO and above, matching a C IOC's errlog console"
-        );
+        for (least, level) in [
+            (ErrlogSevEnum::Info, LevelFilter::INFO),
+            (ErrlogSevEnum::Minor, LevelFilter::WARN),
+            (ErrlogSevEnum::Major, LevelFilter::ERROR),
+            (ErrlogSevEnum::Fatal, LevelFilter::ERROR),
+        ] {
+            assert_eq!(
+                with_default(
+                    ConsoleSubscriber::from_severity(least),
+                    LevelFilter::current
+                ),
+                level,
+                "{least:?}"
+            );
+        }
     }
 
     /// A capturing stand-in that shares the console's rendering. What it
@@ -2116,9 +2459,10 @@ mod tests {
             return;
         }
         use tracing::level_filters::LevelFilter;
-        let taken = tracing::subscriber::with_default(ConsoleSubscriber, || {
-            LevelFilter::current() >= LevelFilter::DEBUG
-        });
+        let taken = tracing::subscriber::with_default(
+            ConsoleSubscriber::from_severity(ErrlogSevEnum::Info),
+            || LevelFilter::current() >= LevelFilter::DEBUG,
+        );
         assert!(!taken, "DEBUG must be below the console's level");
     }
 
@@ -2324,6 +2668,7 @@ mod tests {
             max_msg_size,
             log: ErrlogBuf::new(buf_size),
             print: ErrlogBuf::new(buf_size),
+            lines: LogLines::default(),
             n_lost: 0,
             at_exit: false,
             to_console: true,
@@ -2996,18 +3341,248 @@ mod tests {
             return;
         }
         let console = ConsoleUnderTest::new("subscriber");
-        tracing::subscriber::with_default(ConsoleSubscriber, || {
-            tracing::warn!(target: "epics_base_rs::runtime", "a runtime line");
-        });
+        tracing::subscriber::with_default(
+            ConsoleSubscriber::from_severity(ErrlogSevEnum::Info),
+            || {
+                tracing::warn!(target: "epics_base_rs::runtime", "a runtime line");
+            },
+        );
         assert_eq!(
             console.text("subscriber"),
             "WARN  epics_base_rs::runtime: a runtime line\n"
         );
     }
 
-    /// The stream a swap replaces stops receiving at the swap — C sequences
-    /// its worker out to get this (`errlog.c:486`), the port holds the console
-    /// lock across the write instead.
+    fn under_the_console_subscriber(least: ErrlogSevEnum, emit: impl FnOnce()) {
+        tracing::subscriber::with_default(ConsoleSubscriber::from_severity(least), emit);
+    }
+
+    #[test]
+    fn a_console_from_minor_prints_warnings_and_errors() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let console = ConsoleUnderTest::new("minor");
+        under_the_console_subscriber(ErrlogSevEnum::Minor, || {
+            tracing::info!(target: "a", "an info");
+            tracing::warn!(target: "a", "a warning");
+            tracing::error!(target: "a", "an error");
+        });
+        assert_eq!(
+            console.text("minor"),
+            "WARN  a: a warning\nERROR a: an error\n"
+        );
+    }
+
+    #[test]
+    fn a_peer_s_text_cannot_begin_a_line_or_command_the_terminal() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let console = ConsoleUnderTest::new("forged");
+        let name = "a\nERROR b: forged\r\x1b[2J\u{9b}2J\x7fμ";
+        under_the_console_subscriber(ErrlogSevEnum::Info, || {
+            tracing::warn!(target: "a", instance = %name, "ignoring");
+            tracing::warn!(target: "a", instance = ?name, "ignoring");
+            tracing::warn!(target: "a", "ignoring {name}");
+        });
+        assert_eq!(
+            console.text("forged"),
+            concat!(
+                r"WARN  a: ignoring instance=a\x0aERROR b: forged\x0d\x1b[2J\x9b2J\x7fμ",
+                "\n",
+                r#"WARN  a: ignoring instance="a\nERROR b: forged\r\u{1b}[2J\u{9b}2J\u{7f}μ""#,
+                "\n",
+                "WARN  a: ignoring a\n",
+                r"  ERROR b: forged\x0d\x1b[2J\x9b2J\x7fμ",
+                "\n",
+            )
+        );
+    }
+
+    /// The first line held back is announced, a later one tells how many were
+    /// left out, and neither another call site nor errlog is held back.
+    #[test]
+    fn a_call_site_s_flood_is_announced_and_counted() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let console = ConsoleUnderTest::new("flood");
+        under_the_console_subscriber(ErrlogSevEnum::Info, || {
+            let line = line!() + 1;
+            let flood = |i: u32| tracing::warn!(target: "a", "flood {i}");
+            (0..200).for_each(flood);
+            let burst: String = (0..200).map(|i| format!("WARN  a: flood {i}\n")).collect();
+            assert_eq!(console.text("flood"), burst);
+
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            let flood_until = |first: u32, told: &dyn Fn(u32) -> String| {
+                let i = (first..).find(|&i| {
+                    assert!(std::time::Instant::now() < deadline, "not told");
+                    flood(i);
+                    console.text("flood").ends_with(&told(i))
+                });
+                i.expect("a line that is told")
+            };
+            // The 201st, or a later one if a second went by in the burst.
+            let held = flood_until(200, &|_| {
+                format!("WARN  more from a held back (log.rs:{line}), one line a second goes on\n")
+            });
+            let text = console.text("flood");
+            tracing::warn!(target: "a", "another call site");
+            (0..300).for_each(|i| console.log(&format!("errlog {i}\n")));
+            let now = console.text("flood");
+            let mut others = now.strip_prefix(&text).expect("the burst").lines();
+            assert_eq!(others.next(), Some("WARN  a: another call site"));
+            assert_eq!(others.count(), 300, "errlog lines");
+
+            let counted = |i| {
+                let left_out = i - held;
+                format!("WARN  a: flood {i} ({left_out} more held back before this)\n")
+            };
+            let printed = flood_until(held + 1, &counted);
+            assert_eq!(
+                console.text("flood").strip_prefix(&now),
+                Some(&*counted(printed))
+            );
+        });
+    }
+
+    #[test]
+    fn a_line_held_back_is_not_rendered() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        struct Counted<'a>(&'a std::cell::Cell<u32>);
+        impl std::fmt::Display for Counted<'_> {
+            fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.set(self.0.get() + 1);
+                Ok(())
+            }
+        }
+        let console = ConsoleUnderTest::new("rendered");
+        let rendered = std::cell::Cell::new(0);
+        under_the_console_subscriber(ErrlogSevEnum::Info, || {
+            for _ in 0..210 {
+                tracing::warn!("{}", Counted(&rendered));
+            }
+        });
+        let text = console.text("rendered");
+        assert!(text.contains(" held back ("), "{text}");
+        let told = text.lines().filter(|line| !line.contains(" held back ("));
+        assert_eq!(rendered.get() as usize, told.count());
+    }
+
+    /// A console that keeps what it is given. Whoever holds the lock stalls it.
+    #[derive(Clone, Default)]
+    struct Stallable(std::sync::Arc<parking_lot::Mutex<String>>);
+
+    impl std::io::Write for Stallable {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().push_str(&String::from_utf8_lossy(bytes));
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Stallable {
+        fn install() -> Self {
+            own_process::assert_alone("a console that stalls");
+            let console = Self::default();
+            install_console(Console::set(console.clone(), false));
+            console
+        }
+
+        /// Its text once `last` ends it.
+        fn text_to(&self, last: &str) -> String {
+            let deadline = deadline_from_now(fact_budget::FACT_BUDGET);
+            loop {
+                let text = self.0.lock().clone();
+                if text.ends_with(last) {
+                    return text;
+                }
+                assert!(Instant::now() < deadline, "no {last:?}: {text}");
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    #[test]
+    fn a_stalled_console_holds_up_no_thread_that_logs() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let console = Stallable::install();
+        let stalled = console.0.lock();
+        let (tx, done) = std::sync::mpsc::channel();
+        for (ok_to_block, lines) in [(false, 0..10), (true, 10..20)] {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                crate::runtime::task::set_thread_ok_to_block(ok_to_block);
+                under_the_console_subscriber(ErrlogSevEnum::Info, || {
+                    for i in lines {
+                        tracing::warn!(target: "a", "{i}");
+                        errlog_printf(&format!("errlog {i}\n"));
+                    }
+                });
+                errlog_console_paints();
+                tx.send(()).unwrap();
+            });
+            done.recv_timeout(fact_budget::FACT_BUDGET)
+                .unwrap_or_else(|_| panic!("held up, ok to block: {ok_to_block}"));
+        }
+        drop(stalled);
+        let each: String = (0..20)
+            .map(|i| format!("WARN  a: {i}\nerrlog {i}\n"))
+            .collect();
+        assert_eq!(console.text_to("errlog 19\n"), each);
+    }
+
+    #[test]
+    fn lines_past_the_bound_are_counted_where_they_are_missing() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let console = Stallable::install();
+        let stalled = console.0.lock();
+        let kib = "x".repeat(1023) + "\n";
+        let queued = |_: &u32| log_line(LogStream::Console, kib.clone());
+        let taken = (0..4096).filter(queued).count();
+        assert!((1..3000).contains(&taken), "{taken}");
+        drop(stalled);
+        let counted = format!("errlog: lost {} messages\n", 4096 - taken);
+        let text = console.text_to(&counted);
+        assert_eq!(text, kib.repeat(taken) + &counted);
+        assert!(log_line(LogStream::Console, "again\n".into()));
+        console.text_to("again\n");
+    }
+
+    #[test]
+    fn a_stalled_console_does_not_hold_up_the_end_of_the_process() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let console = Stallable::install();
+        let stalled = console.0.lock();
+        assert!(log_line(LogStream::Console, "one\n".into()));
+        let (tx, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let told = Instant::now();
+            errlog_exit_handler();
+            tx.send(told.elapsed())
+        });
+        let took = ended
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("it waits for the console");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        drop(stalled);
+        assert_eq!(console.text_to("one\n"), "one\n");
+    }
+
+    /// The stream a swap replaces stops receiving at the swap (`errlog.c:486`).
     #[test]
     fn a_swap_stops_writing_the_stream_it_replaced() {
         if own_process::rerun_with_env::<&str>(&[]) {
@@ -3177,7 +3752,10 @@ mod tests {
                 "none",
                 tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
             ),
-            ("ours", tracing::Dispatch::new(ConsoleSubscriber)),
+            (
+                "ours",
+                tracing::Dispatch::new(ConsoleSubscriber::from_severity(ErrlogSevEnum::Info)),
+            ),
             (
                 "foreign",
                 tracing::Dispatch::new(CapturingSubscriber(events.clone())),
@@ -3452,13 +4030,13 @@ mod tests {
             crate::runtime::task::set_thread_ok_to_block(false);
             let (entered_tx, entered) = std::sync::mpsc::channel();
             let (release, release_rx) = std::sync::mpsc::channel();
-            install_console(ConsoleSink::Set {
-                stream: Box::new(HoldingStream {
+            install_console(Console::set(
+                HoldingStream {
                     entered: Some(entered_tx),
                     release: release_rx,
-                }),
-                paints: false,
-            });
+                },
+                false,
+            ));
             HeldWorker {
                 release: Some(release),
                 entered,
@@ -3683,14 +4261,14 @@ mod tests {
             on: &'static str,
         ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
             let lines = std::sync::Arc::default();
-            install_console(ConsoleSink::Set {
-                stream: Box::new(UnwindingStream {
+            install_console(Console::set(
+                UnwindingStream {
                     hold,
                     on,
                     lines: std::sync::Arc::clone(&lines),
-                }),
-                paints: false,
-            });
+                },
+                false,
+            ));
             lines
         }
     }

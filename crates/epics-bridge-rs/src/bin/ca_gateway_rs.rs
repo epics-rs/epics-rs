@@ -401,6 +401,7 @@ async fn async_main(args: Args, workers: NonZeroUsize) -> ExitCode {
     // handler, conn-event dispatch) all emit via `tracing` so a
     // single env-filter governs the lot.
     let _ = tracing_subscriber::fmt()
+        .with_writer(epics_base_rs::runtime::log::queued_stdout)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),

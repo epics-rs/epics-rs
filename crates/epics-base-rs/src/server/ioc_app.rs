@@ -1099,6 +1099,7 @@ fn run_startup_phase(
     // (`osdThread.c:406`), and outside any `iocshBody`: their errlog lines
     // come out after the loader's own stderr. The script's scope raises it.
     for line in lines {
+        shell.hold_once_told_to_stop();
         shell
             .execute_line_reported(line)
             .map_err(|reason| IocRunFailure::StartupCommand {
@@ -1147,8 +1148,10 @@ fn soft_main_to_ioc_init(
     // must be visible to the script exactly as it is to a later script line.
     let has_script = startup_script.is_some();
     if has_script || !startup_lines.is_empty() {
-        let shell = iocsh::IocShell::new(db, bridge.clone());
-        if let Err(e) = run_startup_phase(&shell, startup_lines, startup_script) {
+        let shell = iocsh::IocShell::of_the_application(db, bridge.clone());
+        let ended = run_startup_phase(&shell, startup_lines, startup_script);
+        shell.hold_once_told_to_stop();
+        if let Err(e) = ended {
             return SoftMainEnd::Failed(e);
         }
     }
@@ -1359,9 +1362,73 @@ struct ProtocolStart {
     tcp_port: Option<u16>,
     autosave_config: Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
     runner: ProtocolRunner,
+    /// For [`told_to_stop`].
+    starting: crate::runtime::sync::oneshot::Sender<RunnerStop>,
 }
 
-/// The started protocol runner, and the only handle to it.
+/// Stops the runner wherever the lifecycle holds its [`ProtocolServer`]: an
+/// `iocInit` still waiting for the servers has it on the shell's thread. The
+/// runner runs only while this is held: with [`told_to_stop`] gone, as after a
+/// signal at the prompt the `iocInit` was typed at, it never starts.
+struct RunnerStop {
+    stop: crate::runtime::sync::oneshot::Sender<()>,
+    /// There once the call of the runner has returned, and closed once what it
+    /// returned has ended or been dropped. A call still under way is left like
+    /// any line already running: nothing can stop it, and what it returns
+    /// never starts.
+    gone: crate::runtime::sync::oneshot::Receiver<crate::runtime::sync::oneshot::Receiver<()>>,
+}
+
+/// Resolves once a SIGTERM or SIGINT that arrived after [`BuiltIoc::run`]
+/// began to start the runner has stopped it, also while a script or prompt is
+/// in its `iocInit` or goes on after it. With no runner it resolves on one that
+/// arrives once `prompt` is sent, for the prompt [`run_uninitialized_tail`]
+/// opens: a death by a signal gives the terminal back only from the exit
+/// callbacks. One that arrives earlier ends the process as it ends a C IOC.
+async fn told_to_stop(
+    starting: crate::runtime::sync::oneshot::Receiver<RunnerStop>,
+    prompt: crate::runtime::sync::oneshot::Receiver<()>,
+) -> RunOutcome {
+    use super::shutdown_signal::{ShutdownSignal, recv};
+    async fn told() {
+        tokio::select! {
+            biased;
+            () = recv(ShutdownSignal::Interrupt) => {}
+            () = recv(ShutdownSignal::Terminate) => {}
+        }
+        tracing::debug!(
+            target: "epics_base_rs::ioc_app",
+            signal = ?super::shutdown_signal::received(),
+            "shutting down IOC"
+        );
+    }
+    let runner = async {
+        match starting.await {
+            Ok(runner) => runner,
+            Err(_) => std::future::pending().await,
+        }
+    };
+    let told_at_prompt = async {
+        match prompt.await {
+            Ok(()) => told().await,
+            Err(_) => std::future::pending().await,
+        }
+    };
+    let RunnerStop { stop, mut gone } = tokio::select! {
+        biased;
+        runner = runner => runner,
+        () = told_at_prompt => return RunOutcome::NeverInitialised,
+    };
+    told().await;
+    let _ = stop.send(());
+    if let Ok(gone) = gone.try_recv() {
+        let _ = gone.await;
+    }
+    RunOutcome::Served
+}
+
+/// The started protocol runner, and the one owner of its outcome.
+/// [`told_to_stop`] can end the task as well, but takes no outcome.
 ///
 /// **Once the runner has been spawned, no path may leave
 /// [`IocApplication::run_to_completion`] without this value having joined or
@@ -1386,9 +1453,8 @@ struct ProtocolServer {
 }
 
 impl ProtocolServer {
-    /// The runner's own outcome. Cancel-safe: dropping this future (the signal
-    /// arms of the `select!` below) leaves `self.live` set, so the guard or
-    /// [`Self::shut_down`] still owns the task.
+    /// The runner's own outcome. Cancel-safe: dropping this future leaves
+    /// `self.live` set, so the guard or [`Self::shut_down`] still owns the task.
     async fn wait(&mut self) -> Result<(), IocRunFailure> {
         if let Some(collected) = self.finished.take() {
             return collected;
@@ -2220,7 +2286,11 @@ fn run_after_ioc_running(
     };
     let mut shell = None;
     db.drain_after_ioc_running(|line| {
-        let shell = shell.get_or_insert_with(|| iocsh::IocShell::new(db.clone(), bridge.clone()));
+        let shell = shell.get_or_insert_with(|| match caller {
+            Some(ctx) => iocsh::IocShell::nested_in(ctx),
+            None => iocsh::IocShell::of_the_application(db.clone(), bridge.clone()),
+        });
+        shell.hold_once_told_to_stop();
         out(&[
             format!("{ANSI_ESC_GREEN}afterIocRunning:{ANSI_ESC_RESET} ").as_bytes(),
             &line,
@@ -2435,6 +2505,7 @@ impl BuiltIoc {
             tcp_port,
             autosave_config,
             runner,
+            starting,
         } = protocol;
         let config = IocRunConfig {
             db,
@@ -2467,13 +2538,36 @@ impl BuiltIoc {
         // `dbInitServers()` started, since CA alone up left a `pvxsr` on the
         // next line without QSRV's sources.
         let mark = crate::server::db_server::serving_mark(config.servers.names());
-        let serve = runner(config);
+        {
+            use super::shutdown_signal::{ShutdownSignal, catch};
+            catch(ShutdownSignal::Terminate);
+            catch(ShutdownSignal::Interrupt);
+        }
+        let (stop, stopped) = crate::runtime::sync::oneshot::channel();
+        let (called, gone) = crate::runtime::sync::oneshot::channel();
+        // A runner may open its sockets in the call itself.
+        let held = starting.send(RunnerStop { stop, gone }).is_ok();
+        let serve = held.then(|| runner(config));
+        let (here, gone) = crate::runtime::sync::oneshot::channel::<()>();
+        let _ = called.send(gone);
+        let serve = async {
+            let Some(serve) = serve else {
+                return Ok(());
+            };
+            tokio::select! {
+                biased;
+                _ = stopped => Ok(()),
+                ended = serve => ended,
+            }
+        };
         let mut server = ProtocolServer {
             handle: bridge.spawn(async move {
                 // The task the first `create_*_set` started (save_restore.c:
                 // 2335-2351).
                 let task = || autosave_startup.as_ref()?.lock().unwrap().task();
-                autosave::run::saving_while(task, serve).await
+                let ended = autosave::run::saving_while(task, serve).await;
+                drop(here);
+                ended
             }),
             finished: None,
             live: true,
@@ -2869,7 +2963,8 @@ impl IocApplication {
     /// (`epicsExit.c:172-177`).
     ///
     /// A SIGTERM or SIGINT does not return: once the callbacks have run, the
-    /// process is killed by that signal, as a C IOC with no handler is.
+    /// process is killed by that signal, as a C IOC with no handler is. Before
+    /// the protocol runner starts it is killed at once, with no callback run.
     ///
     /// This wrapper is where that becomes structural rather than remembered:
     /// the whole lifecycle sits in `Self::run_to_completion`, whose every
@@ -3046,6 +3141,10 @@ impl IocApplication {
         // it. When the script never spells `iocInit`, only the gate's
         // `IocInitDecision::run` — or having no script at all — builds.
         let (cannot_proceed_tx, mut cannot_proceed_rx) = crate::runtime::sync::oneshot::channel();
+        let (starting, started) = crate::runtime::sync::oneshot::channel();
+        let (prompt, at_prompt) = crate::runtime::sync::oneshot::channel();
+        let told = told_to_stop(started, at_prompt);
+        tokio::pin!(told);
         arm_build(
             IocBuild {
                 db: db.clone(),
@@ -3069,6 +3168,7 @@ impl IocApplication {
                     tcp_port,
                     autosave_config,
                     runner: Box::new(move |config| Box::pin(protocol_runner(config))),
+                    starting,
                 },
             },
             cannot_proceed_tx,
@@ -3112,6 +3212,9 @@ impl IocApplication {
                 Some(IocLifecycle::Failed(e)) => return Err(e.into()),
                 _ => unreachable!("a shell signals only after putting its build error"),
             },
+            // The script is in its `iocInit` or past it, and goes on; the
+            // process does not.
+            outcome = &mut told => return Ok(outcome),
         };
         // Held as a live local across everything below: the runner is already
         // serving, and a `?` from here on must stop it. `ProtocolServer`'s
@@ -3120,8 +3223,16 @@ impl IocApplication {
         let mut server = match end {
             SoftMainEnd::Running(running) => running.server,
             SoftMainEnd::NotRunning { interactive } => {
-                let ended =
-                    run_uninitialized_tail(db, bridge, interactive, cannot_proceed_rx).await;
+                if interactive {
+                    use super::shutdown_signal::{ShutdownSignal, catch};
+                    catch(ShutdownSignal::Terminate);
+                    catch(ShutdownSignal::Interrupt);
+                    let _ = prompt.send(());
+                }
+                let ended = tokio::select! {
+                    ended = run_uninitialized_tail(db, bridge, interactive, cannot_proceed_rx) => ended,
+                    outcome = &mut told => return Ok(outcome),
+                };
                 // An `iocInit` typed at the prompt started a runner, which
                 // queues a prompt of its own; stopped and joined here, it can
                 // queue none after `_prompt` closes.
@@ -3146,37 +3257,14 @@ impl IocApplication {
         // Race it against SIGTERM/SIGINT so a `kill` stops the servers and
         // reaches the exit callbacks; `run_with_exits` then re-raises the signal so
         // the process ends killed by it, as a C IOC does.
-        use super::shutdown_signal::{ShutdownSignal, recv};
-        let sigterm = recv(ShutdownSignal::Terminate);
-        let ctrl_c = recv(ShutdownSignal::Interrupt);
-
-        let outcome = tokio::select! {
+        tokio::select! {
             biased;
             // Runner takes priority: if it completes naturally
             // before any signal arrives, propagate its result. This is the
             // one arm that is past C's `try` block, so it is the one arm
             // whose failure is not the catch block's.
-            res = server.wait() => Some(res),
-            _ = ctrl_c => {
-                tracing::debug!(target: "epics_base_rs::ioc_app", "SIGINT received, shutting down IOC");
-                None
-            }
-            _ = sigterm => {
-                tracing::debug!(target: "epics_base_rs::ioc_app", "SIGTERM received, shutting down IOC");
-                None
-            }
-        };
-        match outcome {
-            Some(res) => res.map(|()| RunOutcome::Served),
-            // The signal arms dropped `ProtocolServer::wait` without taking the
-            // outcome, so the task is still this value's to stop. Awaiting the
-            // abort — rather than letting `Drop` fire it — is what keeps the
-            // process's exit callbacks, which `run_with_exits` runs the moment this
-            // returns, from racing a server that is still on a socket.
-            None => {
-                server.shut_down().await;
-                Ok(RunOutcome::Served)
-            }
+            res = server.wait() => res.map(|()| RunOutcome::Served),
+            outcome = &mut told => Ok(outcome),
         }
     }
 }

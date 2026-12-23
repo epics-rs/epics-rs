@@ -134,6 +134,8 @@ fn submit_blocking_from_foreign_current_thread_runtime_succeeds() {
     .unwrap();
 }
 
+// RTEMS-EXEC-MODEL-ALLOW(1): checked, not waived — ran and passed under
+// `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p asyn-rs`.
 /// (a) A blocking write succeeds on every thread of a multi-thread runtime: a
 /// worker, the thread in `block_on`, and that thread inside a `LocalSet`.
 #[test]

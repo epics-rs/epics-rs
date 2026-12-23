@@ -161,7 +161,7 @@ impl Reloading {
 
 /// The status line of POST /reload-acf, once the endpoint listens.
 async fn post_reload(admin: u16) -> String {
-    let deadline = std::time::Instant::now() + fact_budget::FACT_BUDGET;
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     let mut http = loop {
         match tokio::net::TcpStream::connect(("127.0.0.1", admin)).await {
             Ok(http) => break http,
@@ -234,7 +234,7 @@ async fn a_hag_refresh_is_of_the_policy_in_force() {
     assert_eq!(ioc.granted(), AccessLevel::NoAccess);
 
     set_as_check_client_ip(true);
-    let deadline = std::time::Instant::now() + fact_budget::FACT_BUDGET;
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while ioc.granted() == AccessLevel::NoAccess {
         assert!(std::time::Instant::now() < deadline, "no refresh came");
         tokio::time::sleep(Duration::from_millis(5)).await;

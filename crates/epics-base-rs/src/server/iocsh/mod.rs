@@ -20,6 +20,8 @@ mod queue_commands;
 pub mod registry;
 mod registry_commands;
 mod rtems_commands;
+#[cfg(all(unix, not(epics_embedded_target)))]
+mod terminal;
 mod time_commands;
 /// The iocsh *variable* table — C `iocshRegisterVariable`
 /// (`iocsh.cpp:715-765`). Public because a knob registered this way can
@@ -461,6 +463,43 @@ impl IocShell {
             ctx,
             scopes: std::cell::RefCell::new(Vec::new()),
         }
+    }
+
+    /// A shell of `IocApplication`'s own.
+    pub(crate) fn of_the_application(
+        db: Arc<PvDatabase>,
+        bridge: crate::runtime::task::BlockingBridge,
+    ) -> Self {
+        let shell = Self::new(db, bridge);
+        shell.ctx.set_of_the_application(true);
+        shell
+    }
+
+    /// A shell for lines that belong to a command `caller`'s shell is running.
+    pub(crate) fn nested_in(caller: &CommandContext) -> Self {
+        let shell = Self::new(caller.db().clone(), caller.bridge().clone());
+        shell
+            .ctx
+            .set_of_the_application(caller.of_the_application());
+        shell
+    }
+
+    /// Park this thread for good if the IOC has been told to stop. C's signal
+    /// has killed the process by then, so nothing after it runs. The process
+    /// ends without waiting for the thread.
+    pub(crate) fn hold_once_told_to_stop(&self) {
+        if self.ctx.of_the_application() && crate::server::shutdown_signal::received().is_some() {
+            crate::runtime::task::ForeverPark::begin().park()
+        }
+    }
+
+    /// The one step in which a loop of this shell takes its next line. The
+    /// second look is for a signal that came while the read waited.
+    fn next_line<T>(&self, read: impl FnOnce() -> T) -> T {
+        self.hold_once_told_to_stop();
+        let line = read();
+        self.hold_once_told_to_stop();
+        line
     }
 
     /// Enter one `iocshBody`-equivalent scope.
@@ -1122,15 +1161,19 @@ impl IocShell {
         // C's `ret` (`iocsh.cpp:1037`): 0 until the error reaction runs a
         // Break or Halt arm, never merely because a line failed.
         let mut failed: Option<String> = None;
-        for (line_num, raw) in join_backslash_continuations(&content) {
+        let mut lines = join_backslash_continuations(&content).into_iter();
+        loop {
             // C runs the reaction at the TOP of the pass, BEFORE the line is
             // read (`iocsh.cpp:1122-1143`), against a `scope.errored` nothing
             // has reset. So it fires again for every line that dispatches
-            // nothing, and it fires for the last line too — see after the
-            // loop.
+            // nothing, and on the pass that reads the end of the file it fires
+            // for the last line too.
             if let Some(msg) = self.react_in_script().map_err(ScriptFailure::Reported)? {
                 failed = Some(msg);
             }
+            let Some((line_num, raw)) = self.next_line(|| lines.next()) else {
+                break;
+            };
 
             // C `iocsh.cpp:1157`: the counter moves before the comment
             // check, so every diagnostic this line raises — including one
@@ -1188,12 +1231,6 @@ impl IocShell {
             });
             self.record_line_result(failure, dispatch);
         }
-        // C reaches the top of one more pass before `epicsReadline` returns
-        // NULL and ends the loop, so a failure left by the LAST line gets its
-        // reaction as well.
-        if let Some(msg) = self.react_in_script().map_err(ScriptFailure::Reported)? {
-            failed = Some(msg);
-        }
         failed
             .map(|m| Err(ScriptFailure::Reported(m)))
             .unwrap_or(Ok(()))
@@ -1206,7 +1243,10 @@ impl IocShell {
             let mut prompt = MAIN_PROMPT.lock().unwrap_or_else(|e| e.into_inner());
             match *prompt {
                 MainPrompt::Opened => return Ok(()),
-                MainPrompt::Unopened => *prompt = MainPrompt::Opened,
+                MainPrompt::Unopened => {
+                    *prompt = MainPrompt::Opened;
+                    self.ctx.set_of_the_application(true);
+                }
                 MainPrompt::NoRun => {}
             }
         }
@@ -1215,11 +1255,12 @@ impl IocShell {
 
     /// Run the interactive REPL. Blocks until exit or EOF.
     ///
-    /// When stdin is not a terminal (piped input, `<script.cmd` shell
-    /// redirect, here-doc, ...) the rustyline line editor is skipped and
-    /// lines come straight off stdin. That is an editor choice only: the
-    /// PROMPT is not a terminal decoration in C and is not one here either,
-    /// see `Self::run_repl_piped`.
+    /// The rustyline line editor is skipped and lines come straight off stdin
+    /// when stdin is not a terminal (piped input, `<script.cmd` shell redirect,
+    /// here-doc, ...), when `IOCSH_HISTEDIT_DISABLE` is set, on a `TERM` the
+    /// editor cannot edit, and once it cannot read or draw. That is an editor
+    /// choice only: the PROMPT is not a terminal decoration in C and is not one
+    /// here either, see `Self::run_repl_piped`.
     pub fn run_repl(&self) -> Result<(), String> {
         // C `iocsh.cpp:1045-1050` sets `scope.interactive` from
         // `pathname == NULL` — reading stdin, terminal or not — so the
@@ -1239,10 +1280,20 @@ impl IocShell {
                 .get()
                 .is_some();
             if std::io::stdin().is_terminal() && !histedit_disabled {
-                return self.run_repl_interactive();
+                // rustyline's own list (`tty/mod.rs`). There it edits nothing
+                // and ends the read, and so the shell, on a byte that is not
+                // UTF-8.
+                let edits = std::env::var("TERM").map_or(true, |term| {
+                    let is = |t: &&str| term.eq_ignore_ascii_case(t);
+                    !["dumb", "cons25", "emacs"].iter().any(is)
+                });
+                if edits {
+                    return self.run_repl_interactive();
+                }
+                return self.run_repl_piped(&iocsh_prompt().0, false);
             }
         }
-        self.run_repl_piped()
+        self.run_repl_piped(&iocsh_prompt().1, false)
     }
 
     #[cfg(not(epics_embedded_target))]
@@ -1311,8 +1362,24 @@ impl IocShell {
         let (raw_prompt, styled_prompt) = iocsh_prompt_if(want_color);
         let prompt = (raw_prompt.as_str(), styled_prompt.as_str());
 
+        // The editor failed inside a line, and what is left of that line comes
+        // next: `#dbpf X 1` without its `#`, say.
+        let mut lost = false;
         loop {
-            match rl.readline(&prompt) {
+            let read = self.next_line(|| {
+                #[cfg(unix)]
+                let _lent = terminal::Lent::begin()?;
+                #[cfg(unix)]
+                let prompt = terminal::Prompt::new(prompt, self.ctx.of_the_application());
+                Some(rl.readline(&prompt))
+            });
+            let Some(read) = read else {
+                return self.run_repl_piped(&styled_prompt, lost);
+            };
+            let begun = rl.helper().is_some_and(|h| h.line_begun.take());
+            let rest = std::mem::take(&mut lost);
+            match read {
+                Ok(_) if rest => continue,
                 Ok(line) => {
                     let line = line.trim().to_string();
                     if line.is_empty() {
@@ -1332,8 +1399,21 @@ impl IocShell {
                 Err(rustyline::error::ReadlineError::Eof) => break,
                 Err(rustyline::error::ReadlineError::Interrupted) => continue,
                 Err(e) => {
-                    self.show_error(&format!("readline error: {e}"));
-                    break;
+                    // A byte that is not UTF-8 was taken from the line.
+                    let bad_byte = matches!(&e, rustyline::error::ReadlineError::Io(e)
+                        if e.kind() == std::io::ErrorKind::InvalidData);
+                    lost = rest || begun || bad_byte;
+                    let left = if lost {
+                        "; nothing is run up to the next line end"
+                    } else {
+                        ""
+                    };
+                    self.show_error(&format!("readline error: {e}{left}"));
+                    if !bad_byte {
+                        // Its prompt had no reader, say. Whether stdin has
+                        // ended is for the read without it to say.
+                        return self.run_repl_piped(&styled_prompt, lost);
+                    }
                 }
             }
         }
@@ -1341,7 +1421,9 @@ impl IocShell {
         Ok(())
     }
 
-    /// The same shell, reading a pipe instead of a line editor.
+    /// The same shell without the line editor: from a pipe, or from a terminal
+    /// [`Self::run_repl`] starts no editor on. `lost` is that of
+    /// `run_repl_interactive`.
     ///
     /// C prints the prompt from the READER, not from a terminal check:
     /// `epicsReadline.c:75-76` is `if (prompt) { fputs(prompt, stdout);
@@ -1354,22 +1436,29 @@ impl IocShell {
     ///
     /// Suppressing it here made every non-TTY run — which is how the tests
     /// drive this — differ from C on stdout from its first byte.
-    fn run_repl_piped(&self) -> Result<(), String> {
-        use std::io::{BufRead, Write};
-        let (_, prompt) = iocsh_prompt();
+    fn run_repl_piped(&self, prompt: &str, mut lost: bool) -> Result<(), String> {
+        use std::io::{BufRead, IsTerminal, Write};
         let stdin = std::io::stdin();
+        let typed = stdin.is_terminal();
         let mut line = Vec::new();
         loop {
-            print!("{prompt}");
-            let _ = std::io::stdout().flush();
             line.clear();
-            // Locked for the read only — a match scrutinee would keep the
-            // lock through the arms — so a command that reads stdin takes the
-            // next script line from the same buffer, as from C's one `FILE`.
-            let read = stdin.lock().read_until(b'\n', &mut line);
+            let read = self.next_line(|| {
+                let mut out = std::io::stdout();
+                let _ = out.write_all(prompt.as_bytes());
+                let _ = out.flush();
+                // Locked for the read only, so a command that reads stdin takes
+                // the next script line from the same buffer, as from C's one
+                // `FILE`.
+                stdin.lock().read_until(b'\n', &mut line)
+            });
             match read {
                 Ok(0) => break, // EOF
+                Ok(_) if std::mem::take(&mut lost) => continue,
                 Ok(_) => {
+                    if typed {
+                        erase_backspaces(&mut line);
+                    }
                     let trimmed = line.trim_ascii();
                     if trimmed.is_empty() {
                         continue;
@@ -1715,7 +1804,7 @@ pub fn use_ansi_color() -> bool {
 /// needs the *visible* text separately to compute the cursor column.
 ///
 /// Not host-only, for the same reason [`use_ansi_color`] is not: `IOCSH_PS1`
-/// is composed by [`iocsh_prompt_if`], which `run_repl_piped` calls, and that
+/// is composed by [`iocsh_prompt_if`], which `run_repl` calls, and that
 /// is the only REPL an embedded target has. This carried a
 /// `#[cfg(not(epics_embedded_target))]` and the comment "used only by the
 /// rustyline interactive editor" until `run_repl_piped` started printing the
@@ -1792,6 +1881,21 @@ enum ScriptFailure {
     Reported(String),
     /// Nobody has printed this yet.
     Unreported(String),
+}
+
+/// Take each `^H` out of a line typed at a terminal, with the character it
+/// erases. The terminal does so itself only for the one key that is its `erase`.
+fn erase_backspaces(line: &mut Vec<u8>) {
+    for byte in std::mem::take(line) {
+        if byte != b'\x08' {
+            line.push(byte);
+            continue;
+        }
+        let last = (1..=line.len().min(4))
+            .find(|n| std::str::from_utf8(&line[line.len() - n..]).is_ok())
+            .unwrap_or(1);
+        line.truncate(line.len().saturating_sub(last));
+    }
 }
 
 /// C `ANSI_RED(...)` (`errlog.h:290`, over `ANSI_ESC_RED` at `:281` and

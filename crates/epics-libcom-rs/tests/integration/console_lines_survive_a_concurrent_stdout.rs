@@ -41,6 +41,25 @@ fn writers(stderr_line: fn(usize)) {
     console.join().unwrap();
 }
 
+/// Lines one call site may print at once.
+const BURST: usize = 200;
+
+/// Print console line `n`, each run of [`BURST`] from a call site of its own.
+fn submit(n: usize) {
+    macro_rules! sites {
+        ($($site:literal)*) => {
+            match n / BURST {
+                $($site => tracing::info!(
+                    target: "epics_ca_rs::client::transport",
+                    "DIALPROBE submit n={n} target=127.0.0.1:40469 workers=1 queued=1 dialing=0"
+                ),)*
+                site => panic!("no call site {site}"),
+            }
+        };
+    }
+    sites!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14)
+}
+
 /// Run the calling test as a child with stdout and stderr on one file, and
 /// require every line both writers wrote to be whole in it.
 fn run_child() {
@@ -61,7 +80,7 @@ fn run_child() {
         .collect();
     assert!(
         missing.is_empty(),
-        "{} of {} lines torn, first {:?}",
+        "{} of {} lines lost or torn, first {:?}",
         missing.len(),
         2 * N,
         missing.first()
@@ -72,12 +91,7 @@ fn run_child() {
 fn console_lines_survive_a_concurrent_stdout_writer() {
     if own_process::is_child() {
         assert!(epics_libcom_rs::runtime::log::install_console_subscriber());
-        return writers(|n| {
-            tracing::info!(
-                target: "epics_ca_rs::client::transport",
-                "DIALPROBE submit n={n} target=127.0.0.1:40469 workers=1 queued=1 dialing=0"
-            )
-        });
+        return writers(submit);
     }
     run_child();
 }

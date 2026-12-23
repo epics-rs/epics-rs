@@ -102,19 +102,11 @@ impl BlockingRsrvSockets {
     /// unless `EPICS_CAS_SERVER_PORT` split them), with C's fallback to an
     /// OS-picked TCP port when it is taken.
     pub fn bind(udp_port: u16, tcp_port: u16) -> Result<Self, ServeError> {
-        #[cfg(feature = "experimental-rust-tls")]
-        match crate::tls::TlsPaths::from_env() {
-            Ok(None) => {}
-            Ok(Some(_)) => {
-                return Err(ServeError::Config(CaError::InvalidValue(
-                    "EPICS_CAS_TLS_CERT_FILE is set, but the blocking CA server has no TLS".into(),
-                )));
-            }
-            Err(e) => {
-                let e = format!("CA server TLS setup: {e}");
-                return Err(ServeError::Config(CaError::InvalidValue(e)));
-            }
-        }
+        crate::tls::none_for_server(
+            "the blocking CA server has no TLS, with or without the cargo feature \
+             experimental-rust-tls",
+        )
+        .map_err(ServeError::Config)?;
         epics_base_rs::server::event_queue::configure_events_per_que();
         let caps = tcp::ServerCaps::from_env();
         let requested_udp = udp_port;

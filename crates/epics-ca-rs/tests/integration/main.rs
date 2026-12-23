@@ -5,6 +5,7 @@
 mod a_bad_channel_name_is_refused_at_create;
 mod a_bad_native_type_refuses_only_its_channel;
 mod a_blocked_user_callback_leaves_other_clients_answering;
+mod a_build_without_tls_refuses_a_tls_setup;
 mod a_c_repeater_finds_a_live_client_alive;
 mod a_ca_forward_link_processes_the_remote_record;
 mod a_ca_link_waits_on_its_put_callback;
@@ -33,9 +34,11 @@ mod a_rejected_caput_raises_its_exception;
 mod a_remote_link_put_that_does_not_convert_alarms;
 mod a_reopened_pv_ends_its_ca_channels;
 mod a_request_behind_a_clear_channel_is_answered_after_it;
+mod a_search_flood_leaves_the_circuits_served;
 mod a_second_shell_s_as_init_reaches_the_ca_server;
 mod a_send_backlog_waits_for_its_circuit_to_drain;
 mod a_server_that_cannot_start_opens_no_prompt;
+mod a_shell_runs_no_line_once_told_to_stop;
 mod a_shutdown_ends_a_waiting_wait_connected;
 #[cfg(target_os = "linux")]
 mod a_signal_does_not_end_a_blocking_circuit;
@@ -174,6 +177,8 @@ mod softioc_outlives_its_terminal;
 mod softioc_pini_order;
 mod softioc_prompt_ioc_init_starts_the_ca_server;
 mod softioc_resolves_a_ca_link;
+mod softioc_serves_on_past_a_stalled_console;
+mod softioc_shows_its_warnings;
 mod softioc_spawn_verdict;
 mod softioc_undeclared_json_link_type;
 mod softioc_verbose_brackets_the_script_and_iocinit;

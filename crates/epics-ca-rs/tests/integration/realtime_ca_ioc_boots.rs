@@ -831,6 +831,84 @@ mod exec_model {
         }
     }
 
+    /// Its console a pipe of one page that nobody reads once it serves: more
+    /// refused clients than the page has room for, and the IOC still serves
+    /// and still ends.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn it_serves_and_ends_past_a_stalled_console() {
+        use std::os::fd::AsRawFd as _;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("one.db");
+        std::fs::write(&db, "record(ai, \"MIS:A\") {}\n").expect("write the db");
+        let (_lease, (mut ioc, _console, port)) = named_port::on_a_named_port(|port| {
+            let (mut console, writer) = std::io::pipe().unwrap();
+            // SAFETY: a pipe of this test's own.
+            let size = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
+            assert_eq!(size, 4096);
+            let mut cmd = own_process::command(env!("CARGO_BIN_EXE_realtime-ca-ioc"));
+            cmd.arg(format!("EPICS_CA_NAME_SERVERS=127.0.0.1:{}", closed_port()))
+                .arg(format!("EPICS_CA_SERVER_PORT={port}"))
+                .arg(format!("EPICS_CAS_SERVER_PORT={port}"))
+                .arg("EPICS_CAS_INTF_ADDR_LIST=127.0.0.1")
+                .arg("EPICS_CAS_BEACON_ADDR_LIST=127.0.0.1")
+                .arg("EPICS_CA_AUTO_ADDR_LIST=NO")
+                .arg(&db)
+                .stdin(Stdio::null())
+                .stdout(writer.try_clone().unwrap())
+                .stderr(writer);
+            let ioc = Killed(cmd.spawn().expect("spawn realtime-ca-ioc"));
+            drop(cmd);
+            let mut said = String::new();
+            let mut read = [0; 4096];
+            loop {
+                let n = console.read(&mut read).expect("read the console");
+                said.push_str(&String::from_utf8_lossy(&read[..n]));
+                if rs_ioc_port_was_taken(&said, port) {
+                    return None;
+                }
+                if boot_report(&said).is_some() {
+                    return Some((ioc, console, port));
+                }
+                assert_ne!(n, 0, "no start:\n{said}");
+            }
+        });
+
+        let connect = || {
+            let c = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            c.set_read_timeout(Some(fact_budget::FACT_BUDGET)).unwrap();
+            c
+        };
+        for nth in 0..300 {
+            use std::io::Write as _;
+            let mut bad = connect();
+            bad.write_all(&ca_hdr(0, 0, 100, 13, 0, 0)).unwrap();
+            if let Err(e) = bad.read_to_end(&mut Vec::new()) {
+                let kind = e.kind();
+                assert_eq!(kind, std::io::ErrorKind::ConnectionReset, "client {nth}");
+            }
+        }
+        {
+            use std::io::Write as _;
+            let mut good = connect();
+            let mut hello = ca_hdr(0, 0, 0, 13, 0, 0);
+            hello.extend(ca_hdr(18, 8, 0, 0, 1, 13));
+            hello.extend(b"MIS:A\0\0\0");
+            good.write_all(&hello).unwrap();
+            // VERSION, ACCESS_RIGHTS and CREATE_CHAN.
+            let mut answer = [0u8; 48];
+            good.read_exact(&mut answer).expect("the channel");
+            assert_eq!(answer[32..34], [0, 18]);
+        }
+
+        let told = Instant::now();
+        // SAFETY: the pid is of a child that has not been waited for.
+        assert_eq!(unsafe { libc::kill(ioc.0.id() as i32, libc::SIGTERM) }, 0);
+        ioc.0.wait().expect("wait for the IOC");
+        let took = told.elapsed();
+        assert!(took < Duration::from_secs(1), "{took:?}");
+    }
+
     /// `build_ioc`'s link passes open the external links at init, before
     /// anything processes: `setup_cp_links` warms the CP link of a Passive
     /// holder, whose monitor is then the only thing that processes it, and

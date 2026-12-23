@@ -239,8 +239,7 @@ impl RsrvServing {
                 .await?;
             // Before the task, so the caller learns of a setup that cannot
             // serve.
-            #[cfg(feature = "experimental-rust-tls")]
-            server.resolve_tls()?;
+            server.check_tls()?;
             // `CaServer::run` drives `tokio::net`, so the task goes on the
             // tokio runtime this is awaited on.
             let task = tokio::runtime::Handle::try_current()

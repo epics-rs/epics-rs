@@ -111,9 +111,6 @@ pub struct DnsRegistration {
 
 const DEFAULT_KEEPALIVE: Period = Period::from_secs(NonZeroU64::new(30).unwrap());
 
-/// Long enough for TCP to send a lost SYN again, which it does after 1 s.
-const SHUTDOWN_BOUND: Duration = Duration::from_secs(2);
-
 /// For the server to take a connection, and again to answer a message on it.
 const STEP_BOUND: Duration = Duration::from_secs(5);
 
@@ -170,6 +167,10 @@ pub struct DnsUpdater {
 }
 
 impl DnsUpdater {
+    /// The most that [`Self::shutdown`] takes. Long enough for TCP to send a lost
+    /// SYN again, which it does after 1 s.
+    pub(crate) const SHUTDOWN_BOUND: Duration = Duration::from_secs(2);
+
     /// Registers the IOC and keeps it registered until the returned guard
     /// drops.
     ///
@@ -178,17 +179,26 @@ impl DnsUpdater {
     /// [`keepalive`](DnsRegistration::keepalive). `Err` is a registration no
     /// server could take, such as an instance name of more than 63 bytes.
     pub async fn register(reg: DnsRegistration) -> Result<Self, ClientError> {
-        let registration = Registration::new(&reg)?;
-        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let (attempted_tx, attempted_rx) = tokio::sync::oneshot::channel();
         // Made before the wait, so that a caller that gives up on it
         // unregisters as well.
-        let updater = Self {
-            shutdown_tx,
-            task: tokio::spawn(run(registration, reg, attempted_tx, shutdown_rx)),
-        };
+        let updater = Self::start(reg, attempted_tx)?;
         let _ = attempted_rx.await;
         Ok(updater)
+    }
+
+    /// [`Self::register`] without the wait: `attempted` closes after the first
+    /// attempt.
+    pub(crate) fn start(
+        reg: DnsRegistration,
+        attempted: tokio::sync::oneshot::Sender<()>,
+    ) -> Result<Self, ClientError> {
+        let registration = Registration::new(&reg)?;
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        Ok(Self {
+            shutdown_tx,
+            task: tokio::spawn(run(registration, reg, attempted, shutdown_rx)),
+        })
     }
 
     /// Deletes the IOC's records, also while an attempt to register them is
@@ -198,7 +208,9 @@ impl DnsUpdater {
     /// Dropping the guard deletes them too, but without waiting, so a process
     /// that then exits may leave its records in the zone.
     pub async fn shutdown(self) {
-        let _ = self.shutdown_tx.send(deadline_from_now(SHUTDOWN_BOUND));
+        let _ = self
+            .shutdown_tx
+            .send(deadline_from_now(Self::SHUTDOWN_BOUND));
         let _ = self.task.await;
     }
 }
@@ -240,7 +252,7 @@ async fn run(
         Ok(()) => tracing::info!(zone = %reg.zone, instance = %reg.instance,
             "DNS UPDATE: unregistered on shutdown"),
         Err(e) => {
-            tracing::warn!(error = %e, "DNS UPDATE delete on shutdown failed");
+            tracing::info!(error = %e, "DNS UPDATE delete on shutdown failed");
             errlog_sev_vprintf(
                 ErrlogSevEnum::Major,
                 format_args!(
@@ -266,7 +278,8 @@ struct Open {
 }
 
 /// Every attempt to register is made here, so that only an UPDATE the server
-/// took is logged and counted as a registration.
+/// took is logged and counted as a registration. A failure is logged at INFO:
+/// [`Registration::register`] warns of it, once and not at every retry.
 async fn keep_registered(
     registration: &Registration,
     reg: &DnsRegistration,
@@ -287,11 +300,11 @@ async fn keep_registered(
                 }
             }
             Err(e) if registered_tx.is_none() => {
-                tracing::warn!(error = %e, "DNS UPDATE refresh failed");
+                tracing::info!(error = %e, "DNS UPDATE refresh failed");
                 metrics::counter!("ca_server_dns_update_refresh_failures_total").increment(1);
             }
             Err(e) => {
-                tracing::warn!(error = %e, retry_in = ?reg.keepalive.get(),
+                tracing::info!(error = %e, retry_in = ?reg.keepalive.get(),
                     "DNS UPDATE registration failed");
             }
         }

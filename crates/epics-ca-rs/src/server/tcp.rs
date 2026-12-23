@@ -334,7 +334,7 @@ pub enum ServerConnectionEvent {
 
 use super::LongStringMode;
 use crate::protocol::*;
-use crate::server::outbox::{Credit, FrameSink, Outbox};
+use crate::server::outbox::{Credit, FrameSink, LastSent, Outbox};
 pub(crate) use epics_base_rs::server::database::dbr_delivery::prepare_read;
 // The accumulator is shared with the blocking driver, but this file's only
 // user of it is the async `handle_client`; same gate as that fn, which is
@@ -349,6 +349,7 @@ use crate::server::frame::{FrameBuf, PooledFrame, size_dbr_reply};
 use crate::server::outbox::OutboxDrain;
 #[cfg(tokio_backend)]
 use crate::server::pause;
+use crate::server::udp::{Asked, LookUp, Over, WaitingSearches};
 use epics_base_rs::error::CaResult;
 #[cfg(tokio_backend)]
 use epics_base_rs::server::database::channel_io::get_read_snapshot;
@@ -363,7 +364,7 @@ use epics_base_rs::runtime::accept::AcceptBackoff;
 use epics_base_rs::runtime::time::deadline_after;
 use epics_base_rs::server::access_security::{AccessLevel, AccessSecurityConfig};
 use epics_base_rs::server::database::filters::ChannelCreateError;
-use epics_base_rs::server::database::{Lookup, PvDatabase};
+use epics_base_rs::server::database::{Lookup, NameSearch, PvDatabase};
 use epics_base_rs::server::pv::{IoBlocked, WriteEnd};
 use epics_base_rs::types::{DbFieldType, EpicsValue, encode_dbr_into, native_type_for_dbr};
 
@@ -587,7 +588,7 @@ impl Drop for LeftWrite {
 
 impl LeftWrites {
     /// With what closes when every circuit is gone and every write logged.
-    pub(crate) fn new() -> (Self, tokio::sync::mpsc::Receiver<std::convert::Infallible>) {
+    fn new() -> (Self, tokio::sync::mpsc::Receiver<std::convert::Infallible>) {
         let (owed, all_logged) = tokio::sync::mpsc::channel(1);
         let server = tokio::sync::watch::Sender::default();
         (Self { server, owed }, all_logged)
@@ -627,6 +628,46 @@ fn posted_status(status: Result<(), epics_base_rs::error::DbStatus>) -> u32 {
     match status {
         Ok(()) => ECA_NORMAL,
         Err(_) => ECA_PUTFAIL,
+    }
+}
+
+/// What the circuits of one server share.
+#[cfg(tokio_backend)]
+#[cfg_attr(test, derive(Default))]
+pub(crate) struct ServerWide {
+    pub(crate) left_writes: Arc<LeftWrites>,
+    /// Shared with the searches that come as datagrams.
+    pub(crate) waiting: Arc<WaitingSearches>,
+    /// Held by each circuit's writer while it runs; see
+    /// [`ServerLeaves::all_sent`]. `None` only in tests.
+    pub(crate) sending: Option<tokio::sync::mpsc::Sender<std::convert::Infallible>>,
+}
+
+/// What a server that stops waits for.
+#[cfg(tokio_backend)]
+pub(crate) struct ServerLeaves {
+    /// Closes when every circuit is gone and every write logged.
+    pub(crate) all_logged: tokio::sync::mpsc::Receiver<std::convert::Infallible>,
+    /// Closes when every circuit has sent what it had staged. Dropping it
+    /// cuts off, all at once, those whose peers have not taken it by then.
+    pub(crate) all_sent: tokio::sync::mpsc::Receiver<std::convert::Infallible>,
+}
+
+#[cfg(tokio_backend)]
+impl ServerWide {
+    pub(crate) fn new() -> (Self, ServerLeaves) {
+        let (left_writes, all_logged) = LeftWrites::new();
+        let (sending, all_sent) = tokio::sync::mpsc::channel(1);
+        let shared = Self {
+            left_writes: Arc::new(left_writes),
+            waiting: Arc::default(),
+            sending: Some(sending),
+        };
+        let leaves = ServerLeaves {
+            all_logged,
+            all_sent,
+        };
+        (shared, leaves)
     }
 }
 
@@ -1297,8 +1338,7 @@ pub(crate) struct ClientState {
     #[cfg(tokio_backend)]
     write_notify_queue: Option<WriteNotifyQueue>,
     /// This circuit's SEARCHes still resolving. See [`CircuitSearches`].
-    #[cfg(tokio_backend)]
-    searches: CircuitSearches,
+    pub(crate) searches: CircuitSearches,
     /// This circuit's GETs that could not answer at once. See
     /// [`ParkedReads`].
     parked_reads: ParkedReads,
@@ -1658,8 +1698,7 @@ impl ClientState {
             tls_channel_binding: None,
             #[cfg(tokio_backend)]
             write_notify_queue: None,
-            #[cfg(tokio_backend)]
-            searches: CircuitSearches::default(),
+            searches: CircuitSearches::new(Arc::default()),
             parked_reads: ParkedReads::default(),
             circuit_monitors: None,
             stats,
@@ -1938,6 +1977,18 @@ impl BoundTcp {
         self.port
     }
 
+    #[cfg(test)]
+    pub(in crate::server) async fn loopback() -> Self {
+        let (listeners, port) = bind_tcp_set(vec![std::net::Ipv4Addr::LOCALHOST], 0)
+            .await
+            .expect("bind");
+        Self {
+            listeners,
+            port,
+            caps: ServerCaps::from_env(),
+        }
+    }
+
     /// The interfaces this set listens on. `rsrv_grab_tcp` deletes an address
     /// that is no interface of this host from `casIntfAddrList`
     /// (`caservertask.c:225-226`), so this is the list the UDP responders take.
@@ -2152,8 +2203,21 @@ pub async fn run_tcp_listener(
     >,
     #[cfg(feature = "cap-tokens")] cap_token_verifier: Option<Arc<crate::cap_token::TokenVerifier>>,
 ) -> CaResult<()> {
+    let (shared, mut circuits) = ServerWide::new();
+    // Dropped with this future, starts the time its circuits have left.
+    let (_serving, stopped) = tokio::sync::oneshot::channel::<std::convert::Infallible>();
+    let reactor = epics_base_rs::runtime::task::Reactor::current()
+        .expect("run_tcp_listener needs a tokio runtime");
+    reactor.spawn(async move {
+        let _ = stopped.await;
+        let _ = tokio::time::timeout(
+            super::ca_server::LastLines::WITHIN,
+            circuits.all_sent.recv(),
+        )
+        .await;
+    });
     serve_tcp(
-        Arc::default(),
+        Arc::new(shared),
         db,
         bound,
         acf_reload_tx,
@@ -2169,12 +2233,11 @@ pub async fn run_tcp_listener(
     .await
 }
 
-/// [`run_tcp_listener`], with the writes its clients leave behind kept in
-/// `left_writes`.
+/// [`run_tcp_listener`], its circuits sharing `shared`.
 #[cfg(tokio_backend)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_tcp(
-    left_writes: Arc<LeftWrites>,
+    shared: Arc<ServerWide>,
     db: Arc<PvDatabase>,
     bound: BoundTcp,
     acf_reload_tx: broadcast::Sender<()>,
@@ -2260,7 +2323,7 @@ pub(crate) async fn serve_tcp(
         #[cfg(feature = "cap-tokens")]
         let cap_token_verifier_t = cap_token_verifier.clone();
         accept_tasks.spawn(accept_loop(
-            left_writes.clone(),
+            shared.clone(),
             listener,
             intf,
             actual_port,
@@ -2301,7 +2364,7 @@ pub(crate) async fn serve_tcp(
 #[cfg(tokio_backend)]
 #[allow(clippy::too_many_arguments)]
 async fn accept_loop(
-    left_writes: Arc<LeftWrites>,
+    shared: Arc<ServerWide>,
     listener: Arc<TcpListener>,
     intf: std::net::Ipv4Addr,
     actual_port: u16,
@@ -2385,7 +2448,7 @@ async fn accept_loop(
         let conn_events = conn_events.clone();
         let acf_reload_rx = acf_reload_tx.subscribe();
         let audit = audit.clone();
-        let left_writes = left_writes.clone();
+        let shared = shared.clone();
         let stats_for_client = stats.clone();
         // Read the latest server config under the RwLock so a
         // concurrent reload_tls() takes effect for the *next* accept
@@ -2448,14 +2511,10 @@ async fn accept_loop(
                             tokio::time::timeout(tls_handshake_timeout(), acceptor.accept(stream))
                                 .await;
                         match hs {
-                            Err(_) => {
-                                tracing::warn!(peer = %peer,
-                                    timeout = ?tls_handshake_timeout(),
-                                    "TLS handshake timed out");
-                                Err(epics_base_rs::error::CaError::Protocol(
-                                    "TLS handshake timeout".into(),
-                                ))
-                            }
+                            Err(_) => Err(epics_base_rs::error::CaError::Protocol(format!(
+                                "TLS handshake timed out after {:?}",
+                                tls_handshake_timeout()
+                            ))),
                             Ok(Ok(tls_stream)) => {
                                 // Extract verified peer identity + issuer
                                 // from the client certificate, if presented.
@@ -2493,7 +2552,7 @@ async fn accept_loop(
                                     );
                                 }
                                 handle_client(
-                                    left_writes,
+                                    shared,
                                     tls_stream,
                                     peer,
                                     db,
@@ -2512,15 +2571,13 @@ async fn accept_loop(
                                 )
                                 .await
                             }
-                            Ok(Err(e)) => {
-                                tracing::warn!(peer = %peer, error = %e,
-                                    "TLS handshake failed");
-                                Err(epics_base_rs::error::CaError::Io(e))
-                            }
+                            Ok(Err(e)) => Err(epics_base_rs::error::CaError::Io(
+                                std::io::Error::new(e.kind(), format!("TLS handshake failed: {e}")),
+                            )),
                         }
                     } else {
                         handle_client(
-                            left_writes,
+                            shared,
                             stream,
                             peer,
                             db,
@@ -2544,7 +2601,7 @@ async fn accept_loop(
                 #[cfg(not(feature = "experimental-rust-tls"))]
                 {
                     handle_client(
-                        left_writes,
+                        shared,
                         stream,
                         peer,
                         db,
@@ -2659,33 +2716,21 @@ pub(crate) fn is_peer_disconnect(kind: std::io::ErrorKind) -> bool {
 /// innermost writer is a [`crate::server::send::RetryTransientAsync`], so both
 /// inherit C's transient-failure handling without a branch.
 ///
-/// `stop` is looked at only between batches, and what is staged then still
-/// goes out, so a stopped writer leaves the wire on a frame boundary.
+/// Once the circuit is over it sends what is staged and shuts the socket
+/// down, which over TLS sends `close_notify` as the last thing.
 #[cfg(tokio_backend)]
 async fn run_circuit_writer<W: AsyncWrite + Unpin>(
     mut sock: W,
     mut drain: OutboxDrain,
-    mut stop: tokio::sync::oneshot::Receiver<()>,
 ) -> std::io::Result<()> {
-    loop {
-        let batch = tokio::select! {
-            biased;
-            _ = &mut stop => break,
-            batch = drain.next() => batch,
-        };
+    while let Some(batch) = drain.next().await {
         for piece in batch.pieces() {
             sock.write_all(piece).await?;
         }
         sock.flush().await?;
         batch.written();
     }
-    let batch = drain.take();
-    for piece in batch.pieces() {
-        sock.write_all(piece).await?;
-    }
-    sock.flush().await?;
-    batch.written();
-    Ok(())
+    sock.shutdown().await
 }
 
 /// The circuit's socket write half, reporting to the circuit's
@@ -2730,28 +2775,77 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CountedWrites<W> {
 /// `handle_client`'s handle on its [`run_circuit_writer`].
 #[cfg(tokio_backend)]
 enum CircuitWriter {
-    Running {
-        task: WriterTask,
-        stop: tokio::sync::oneshot::Sender<()>,
-    },
+    Running(WriterTask),
     /// The error the writer stopped on, which every later caller sees too.
     Failed(std::io::Error),
 }
 
-/// Dropping it stops the writer, so an aborted circuit leaves no task holding
-/// its socket.
+/// Dropping it ends the circuit as [`CircuitWriter::stop`] does, so one that is
+/// aborted still sends the replies it has staged.
 #[cfg(tokio_backend)]
-struct WriterTask(epics_base_rs::runtime::task::TaskHandle<std::io::Result<()>>);
+struct WriterTask {
+    task: epics_base_rs::runtime::task::TaskHandle<std::io::Result<()>>,
+    outbox: Outbox,
+    /// Dropped, starts the time the writer has left.
+    open: Option<tokio::sync::oneshot::Sender<std::convert::Infallible>>,
+}
+
+#[cfg(tokio_backend)]
+impl WriterTask {
+    fn end(&mut self) {
+        self.outbox.end();
+        self.open = None;
+    }
+}
 
 #[cfg(tokio_backend)]
 impl Drop for WriterTask {
     fn drop(&mut self) {
-        self.0.abort();
+        self.end();
     }
 }
 
 #[cfg(tokio_backend)]
 impl CircuitWriter {
+    /// Run the writer until its circuit is over. A peer that stopped reading
+    /// then gets the send timeout to take what is staged, or less when the
+    /// server stops, and the writer is cut off mid-frame. The task limits
+    /// itself, so it needs nobody once its circuit is gone.
+    fn start<W: AsyncWrite + Unpin + Send + 'static>(
+        reactor: &epics_base_rs::runtime::task::Reactor,
+        sock: W,
+        outbox: Outbox,
+        drain: OutboxDrain,
+        sending: Option<tokio::sync::mpsc::Sender<std::convert::Infallible>>,
+    ) -> Self {
+        let (open, over) = tokio::sync::oneshot::channel();
+        let task = reactor.spawn(async move {
+            let server_gives_up = async {
+                match &sending {
+                    Some(sending) => sending.closed().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let out_of_time = async {
+                let _ = over.await;
+                tokio::select! {
+                    () = tokio::time::sleep(send_timeout()) => {}
+                    () = server_gives_up => {}
+                }
+            };
+            tokio::select! {
+                biased;
+                ended = run_circuit_writer(sock, drain) => ended,
+                () = out_of_time => Err(std::io::ErrorKind::TimedOut.into()),
+            }
+        });
+        Self::Running(WriterTask {
+            task,
+            outbox,
+            open: Some(open),
+        })
+    }
+
     /// Wait until every frame queued in `outbox` before this call is on the
     /// wire.
     async fn flushed(&mut self, outbox: &Outbox) -> std::io::Result<()> {
@@ -2775,32 +2869,28 @@ impl CircuitWriter {
     async fn failed(&mut self) -> std::io::Error {
         let error = match self {
             CircuitWriter::Failed(error) => return copy_error(error),
-            CircuitWriter::Running { task, .. } => match (&mut task.0).await {
-                Ok(Err(e)) => e,
-                // The writer ends cleanly only on `stop`, which this handle
-                // still holds unsent.
-                Ok(Ok(())) => std::io::Error::other("the circuit writer ended on an open circuit"),
-                Err(join) => std::io::Error::other(join),
-            },
+            CircuitWriter::Running(writer) => {
+                match (&mut writer.task).await {
+                    Ok(Err(e)) => e,
+                    // The writer ends cleanly only once this handle has ended
+                    // the circuit.
+                    Ok(Ok(())) => {
+                        std::io::Error::other("the circuit writer ended on an open circuit")
+                    }
+                    Err(join) => std::io::Error::other(join),
+                }
+            }
         };
         let seen = copy_error(&error);
         *self = CircuitWriter::Failed(error);
         seen
     }
 
-    /// Stop the writer at its next frame boundary and wait until it has let
-    /// go of the socket. A peer that stopped reading gets the send timeout to
-    /// take the frame on the wire, then the writer is cut off mid-frame.
+    /// End the circuit and wait until the writer has let go of the socket.
     async fn stop(self) {
-        if let CircuitWriter::Running { mut task, stop } = self {
-            let _ = stop.send(());
-            if tokio::time::timeout(send_timeout(), &mut task.0)
-                .await
-                .is_err()
-            {
-                task.0.abort();
-                let _ = (&mut task.0).await;
-            }
+        if let CircuitWriter::Running(mut writer) = self {
+            writer.end();
+            let _ = (&mut writer.task).await;
         }
     }
 }
@@ -2844,7 +2934,7 @@ impl PostponedRequest {
 #[cfg(tokio_backend)]
 #[allow(clippy::too_many_arguments)]
 async fn handle_client<S>(
-    left_writes: Arc<LeftWrites>,
+    shared: Arc<ServerWide>,
     stream: S,
     peer: SocketAddr,
     db: Arc<PvDatabase>,
@@ -2925,7 +3015,8 @@ where
     // server front-ends derive identity identically. See `HostIdentity`.
     state.apply_connection_identity(peer, initial_hostname, tls_authority);
     state.audit = audit;
-    state.left_writes = left_writes;
+    state.left_writes = shared.left_writes.clone();
+    state.searches = CircuitSearches::new(shared.waiting.clone());
     state.audit("connect", "", "", "ok");
 
     // C `rsrv/caservertask.c::create_tcp_client:1525` calls
@@ -2947,11 +3038,13 @@ where
         sock.write_all(&hdr.to_bytes()).await?;
         sock.flush().await?;
     }
-    let (stop_writer, writer_stop) = tokio::sync::oneshot::channel();
-    let mut writer = CircuitWriter::Running {
-        task: WriterTask(conn_reactor.spawn(run_circuit_writer(sock, outbox_drain, writer_stop))),
-        stop: stop_writer,
-    };
+    let mut writer = CircuitWriter::start(
+        &conn_reactor,
+        sock,
+        outbox.clone(),
+        outbox_drain,
+        shared.sending.clone(),
+    );
 
     let mut buf = vec![0u8; 8192];
     let mut accumulated = RecvAccumulator::new();
@@ -4402,24 +4495,30 @@ pub(crate) async fn dispatch_message(
             // PV the pvlist forbids — parity with C `pvExistTest` passing
             // the client host to `gateAs::findEntry`.
             let (tcp_port, minor) = (state.tcp_port, state.client_minor_version());
-            let mut lookup = db.search(pv_name, Some(peer));
-            let found = match crate::server::udp::answer_now(&mut lookup) {
-                Some(found) => found,
-                None => {
-                    #[cfg(tokio_backend)]
-                    if let Some(reactor) = delivery.spawn_on() {
-                        let (outbox, hdr) = (writer.clone(), *hdr);
-                        state.searches.spawn(reactor, async move {
-                            let found = lookup.await;
-                            if let Some(frame) = search_answer_tcp(&hdr, found, tcp_port, minor) {
-                                let credit = outbox.reserve().await;
-                                outbox.push_with(frame, credit);
-                                outbox.flush();
+            let found = match db.search(pv_name, Some(peer)) {
+                NameSearch::Answered(found) => found,
+                lookup => {
+                    let known = db.has_name_no_resolve(pv_name);
+                    match state.searches.look_up(lookup, known, hdr, peer, pv_name) {
+                        LookUp::Answered(found) => found,
+                        LookUp::Waits(search) => {
+                            #[cfg(tokio_backend)]
+                            if let Some(reactor) = delivery.spawn_on() {
+                                let hdr = *hdr;
+                                let answer =
+                                    move |found| search_answer_tcp(&hdr, found, tcp_port, minor);
+                                state
+                                    .searches
+                                    .spawn(reactor, search, answer, writer.clone());
+                                return Ok(Dispatched::Done);
                             }
-                        });
-                        return Ok(Dispatched::Done);
+                            let Some((found, _)) = search.resolve().await else {
+                                return Ok(Dispatched::Done);
+                            };
+                            found
+                        }
+                        LookUp::Dropped => return Ok(Dispatched::Done),
                     }
-                    lookup.await
                 }
             };
             if let Some(frame) = search_answer_tcp(hdr, found, tcp_port, minor) {
@@ -7161,23 +7260,22 @@ fn set_monitor_active(
     }
 }
 
-/// Re-evaluate and re-send CA_PROTO_ACCESS_RIGHTS for all open channels.
-/// Called when hostname or username changes (e.g. ACF reload).
+/// Re-evaluate the rights of every open channel after a change of the ACF,
+/// host or user, as C `casAccessRightsCB` (`rsrv/camessage.c:1039-1107`).
 ///
-/// Tracks the *transition* per channel because the C behaviour is
-/// asymmetric: a read-access loss must push a single
-/// `no_read_access_event` frame and silence subsequent deliveries,
-/// while a read-access gain must re-enable deliveries and push one
-/// current snapshot. C `casAccessRightsCB`
-/// (`rsrv/camessage.c:1039-1107`) walks the channel's `eventq` and
-/// calls `db_event_disable` / `db_event_enable` plus
-/// `db_post_single_event` — the subscription itself is never
-/// removed. Pre-fix Rust permanently destroyed the subscription
-/// on a NoAccess transition (`state.subscriptions.remove +
-/// task.abort`), so a later ACF reload that restored read access
-/// left an orphaned camonitor: the C-equivalent re-arm never
-/// happened, and the subscriber's callback receiver went silent
-/// until the client noticed and re-subscribed manually.
+/// The client is sent `CA_PROTO_ACCESS_RIGHTS` for a channel whose rights are
+/// not the last ones sent, and the channel's monitors follow its read right:
+/// a loss posts one event, which goes out as `no_read_access_event`, and
+/// disables them; a gain enables them and posts the current value.
+///
+/// C runs on every change. This runs once for the changes since it last
+/// looked, so a revoke and its grant can both be over by now and the rights
+/// compare equal, with a delivery between the two that told the client "no
+/// read access". A monitor whose gate holds such a denial
+/// ([`MonitorGate::take_denial`]) is therefore posted the value whenever its
+/// channel may be read, changed rights or not.
+///
+/// [`MonitorGate::take_denial`]: crate::server::outbox::MonitorGate::take_denial
 fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()> {
     if state.channels.is_empty() {
         return Ok(());
@@ -7188,7 +7286,7 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()
         .map(|(&sid, entry)| (sid, entry.cid, entry.rights.clone()))
         .collect();
 
-    // (sid, old_level, new_level) — old defaults to NoAccess for a
+    // (sid, old_read, new_read) — old defaults to NoAccess for a
     // sid the access cache has not seen before (parity with the
     // pre-fix `insert`-without-comparison behaviour for freshly
     // created channels).
@@ -7202,17 +7300,17 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()
     // channel, generating an O(N) burst per connection on routine
     // reloads (typo fix, new UAG that doesn't intersect, etc.).
     // Mirror C: only emit on actual transition.
-    let mut transitions: Vec<(u32, AccessLevel, AccessLevel)> = Vec::new();
+    let mut reads: Vec<(u32, bool, bool)> = Vec::with_capacity(chan_info.len());
     for (sid, cid, rights) in chan_info {
         let new_level = rights.access().level();
         let old_level = state
             .advertised_access
             .insert(sid, new_level)
             .unwrap_or(AccessLevel::NoAccess);
+        reads.push((sid, has_read(old_level), has_read(new_level)));
         if old_level == new_level {
             continue;
         }
-        transitions.push((sid, old_level, new_level));
         // Each CA_PROTO_ACCESS_RIGHTS frame is a complete header; push it
         // into the outbox for the connection loop to drain and flush.
         let mut ar = CaHeader::new(CA_PROTO_ACCESS_RIGHTS);
@@ -7221,26 +7319,25 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()
         writer.push(ar.to_bytes().to_vec());
     }
 
-    for (sid, old_level, new_level) in transitions {
-        let old_read = has_read(old_level);
-        let new_read = has_read(new_level);
-        if old_read == new_read {
+    for (sid, old_read, new_read) in reads {
+        if !old_read && !new_read {
             continue;
         }
         let Some(entry) = state.channels.get(&sid) else {
             continue;
         };
-        if entry.subscriptions.is_empty() {
-            continue;
-        }
         // C `casAccessRightsCB` (`camessage.c:1083-1091`): a monitor losing
         // read access posts a single event, which `read_reply` answers with
         // `no_read_access_event`, and is then disabled; one regaining it is
         // enabled and then posts the current value. Both posts take the
         // monitor's pre-chain and ring like any update.
-        for monitor in &entry.subscriptions {
-            let id = monitor.id();
-            if new_read {
+        for sub in &entry.subscriptions {
+            let denial = new_read && sub.monitor.gate.take_denial();
+            if old_read == new_read && !denial {
+                continue;
+            }
+            let id = sub.id();
+            if new_read && !old_read {
                 set_monitor_active(&entry.target, id, true);
             }
             match &entry.target {
@@ -7459,7 +7556,12 @@ pub(crate) fn print_forcing_disconnect(peer: SocketAddr) {
 /// subscription's own count, so an autosize request is denied with count 0
 /// (`event_add_action` `camessage.c:1803-1805`, `no_read_access_event`
 /// `:468-470`), not read_reply's `no_elements`.
-pub(crate) fn send_denied_event(m: &CircuitMonitor, outbox: &impl FrameSink, minor: u16) {
+pub(crate) fn send_denied_event(
+    m: &CircuitMonitor,
+    outbox: &impl FrameSink,
+    minor: u16,
+    last: &mut LastSent,
+) {
     if refuse_unframeable_update(
         outbox,
         m.refusal_channel(),
@@ -7483,6 +7585,7 @@ pub(crate) fn send_denied_event(m: &CircuitMonitor, outbox: &impl FrameSink, min
         },
         m.reply(minor),
     );
+    *last = LastSent::Denied;
 }
 
 /// A delivery for a subscription already without read access: its
@@ -7491,11 +7594,11 @@ pub(crate) fn send_denied_event(m: &CircuitMonitor, outbox: &impl FrameSink, min
 /// update is the caller's to deliver.
 pub(crate) fn deliver_denied(m: &CircuitMonitor, outbox: &Outbox, minor: u16) -> bool {
     m.gate
-        .deliver(|| {
+        .deliver(|last| {
             outbox.with_send_lock(|sink| {
                 let denied = m.read_denied();
                 if denied {
-                    send_denied_event(m, sink, minor);
+                    send_denied_event(m, sink, minor, last);
                 }
                 denied
             })
@@ -8090,7 +8193,7 @@ async fn deliver_record_field_event(
     // follows a no-read `CA_PROTO_ACCESS_RIGHTS`.
     let delivered = m
         .gate
-        .deliver(|| append_event(m, outbox, prepared, credit, minor));
+        .deliver(|last| append_event(m, outbox, prepared, credit, minor, last));
     if delivered == Some(true) {
         // Frame handed to the outbox — PCAS
         // `subscriptionEventsProcessed` parity (gateway
@@ -8113,12 +8216,14 @@ pub(crate) fn append_event(
     prepared: Result<EventFrame, EventUnsent>,
     credit: Credit,
     minor: u16,
+    last: &mut LastSent,
 ) -> bool {
     outbox.with_send_lock(|sink| {
         if m.read_denied() {
-            send_denied_event(m, sink, minor);
+            send_denied_event(m, sink, minor, last);
             return false;
         }
+        *last = LastSent::Update;
         match prepared {
             Ok(EventFrame { frame, hdr }) => {
                 sink.push_with(frame.seal(&hdr), credit);
@@ -8250,7 +8355,12 @@ record(waveform, "W") { field(FTVL, "DOUBLE") field(NELM, "4") }"#,
                 };
                 let m = super::delivery_reads_options::monitor(&db, target, data_type);
                 let (outbox, mut drain) = crate::server::outbox::channel();
-                send_denied_event(&m, &outbox, crate::protocol::CA_MINOR_VERSION);
+                send_denied_event(
+                    &m,
+                    &outbox,
+                    crate::protocol::CA_MINOR_VERSION,
+                    &mut LastSent::Update,
+                );
                 let frame = drain.try_next().expect("one frame");
                 let word = |i: usize| u16::from_be_bytes([frame[i], frame[i + 1]]);
                 assert_eq!(
@@ -8791,31 +8901,74 @@ fn search_answer_tcp(hdr: &CaHeader, found: bool, tcp_port: u16, minor: u16) -> 
     }
 }
 
-/// A circuit's SEARCHes whose lookup did not answer at once, each resolving
-/// on a task of its own so it holds up no other request, and aborted with
-/// the circuit.
-#[cfg(tokio_backend)]
-#[derive(Default)]
-struct CircuitSearches(Vec<epics_base_rs::runtime::task::TaskAbortHandle>);
-
-#[cfg(tokio_backend)]
-impl CircuitSearches {
-    fn spawn(
-        &mut self,
-        reactor: &epics_base_rs::runtime::task::Reactor,
-        search: impl std::future::Future<Output = ()> + Send + 'static,
-    ) {
-        self.0.retain(|task| !task.is_finished());
-        self.0.push(reactor.spawn(search).abort_handle());
-    }
+/// A circuit's SEARCHes whose lookup did not answer at once, held in the
+/// server's [`WaitingSearches`]. Each resolves on a task of its own, so it
+/// holds up no other request, and ends with the circuit.
+pub(crate) struct CircuitSearches {
+    waiting: Arc<WaitingSearches>,
+    circuit: usize,
+    /// Closed with the circuit.
+    #[cfg(tokio_backend)]
+    open: tokio::sync::watch::Sender<()>,
 }
 
-#[cfg(tokio_backend)]
-impl Drop for CircuitSearches {
-    fn drop(&mut self) {
-        for task in &self.0 {
-            task.abort();
+impl CircuitSearches {
+    pub(crate) fn new(waiting: Arc<WaitingSearches>) -> Self {
+        Self {
+            circuit: waiting.circuit(),
+            waiting,
+            #[cfg(tokio_backend)]
+            open: tokio::sync::watch::Sender::default(),
         }
+    }
+
+    fn look_up(
+        &self,
+        lookup: NameSearch,
+        known: bool,
+        hdr: &CaHeader,
+        peer: SocketAddr,
+        name: &[u8],
+    ) -> LookUp {
+        let asked = || Asked {
+            over: Over::Circuit {
+                circuit: self.circuit,
+                echoed: (hdr.data_type, hdr.actual_count(), hdr.cid),
+            },
+            peer,
+            cid: hdr.available,
+            name: name.into(),
+        };
+        self.waiting.look_up(lookup, known, asked, None)
+    }
+
+    #[cfg(tokio_backend)]
+    fn spawn(
+        &self,
+        reactor: &epics_base_rs::runtime::task::Reactor,
+        search: crate::server::udp::DeferredSearch,
+        answer: impl FnOnce(bool) -> Option<Vec<u8>> + Send + 'static,
+        outbox: Outbox,
+    ) {
+        let mut open = self.open.subscribe();
+        reactor.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = open.changed() => {}
+                () = async {
+                    let Some((found, place)) = search.resolve().await else {
+                        return;
+                    };
+                    if let Some(frame) = answer(found) {
+                        let credit = outbox.reserve().await;
+                        // Before the answer, which the client may ask again on.
+                        drop(place);
+                        outbox.push_with(frame, credit);
+                        outbox.flush();
+                    }
+                } => {}
+            }
+        });
     }
 }
 
@@ -9081,7 +9234,7 @@ fn deliver_update(
     // every log still queued for a cancelled subscription
     // (`user_sub == NULL` under LOCKEVQUE), so dropping it is the
     // C answer, not an approximation of one.
-    m.gate.deliver(|| {
+    m.gate.deliver(|last| {
         // C `db_event_get_field`: one subscription update committed
         // this cycle (PCAS `subscriptionEventsPosted`), counted
         // before the read-access gate.
@@ -9091,9 +9244,9 @@ fn deliver_update(
         let to = StageNow::new(sink);
         let denied = m.read_denied();
         if denied {
-            send_denied_event(m, &to, client_minor);
+            send_denied_event(m, &to, client_minor, last);
         } else if let Some(update) = source {
-            super::monitor::send_event(
+            let sent = super::monitor::send_event(
                 m.refusal_channel(),
                 m.data_type,
                 m.data_count,
@@ -9105,7 +9258,11 @@ fn deliver_update(
                 client_minor,
                 &m.req_hdr,
             );
+            if sent {
+                *last = LastSent::Update;
+            }
         } else {
+            *last = LastSent::Update;
             send_get_fail_event(
                 &to,
                 m.refusal_channel(),
@@ -11340,6 +11497,88 @@ mod drain_tests {
 
 #[cfg(tokio_backend)]
 #[cfg(test)]
+mod aborted_listener_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Aborting the listener lets go of a peer that reads nothing, whatever
+    /// the send timeout.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_aborted_listener_lets_go_of_a_peer_that_reads_nothing() {
+        const VALUES: usize = 12_500;
+        const READS: usize = 100;
+        if own_process::rerun_with_env(&[("EPICS_CAS_SEND_TMO", "inf")]) {
+            return;
+        }
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("BIG", EpicsValue::DoubleArray(vec![1.0; VALUES].into()))
+            .await
+            .expect("add pv");
+        let bound = BoundTcp::loopback().await;
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], bound.port()));
+        let stats = Arc::new(super::super::stats::ServerStats::default());
+        let server = tokio::spawn(run_tcp_listener(
+            db,
+            bound,
+            broadcast::Sender::new(4),
+            None,
+            None,
+            Arc::default(),
+            Some(stats.clone()),
+            #[cfg(feature = "experimental-rust-tls")]
+            None,
+            #[cfg(feature = "cap-tokens")]
+            None,
+        ));
+
+        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+        socket.set_recv_buffer_size(4096).expect("SO_RCVBUF");
+        let mut peer = socket.connect(addr).await.expect("connect");
+        let mut version = CaHeader::new(CA_PROTO_VERSION);
+        version.count = CA_MINOR_VERSION;
+        let mut create = CaHeader::new(CA_PROTO_CREATE_CHAN);
+        create.postsize = 8;
+        create.available = u32::from(CA_MINOR_VERSION);
+        let ask = [
+            &version.to_bytes()[..],
+            &create.to_bytes(),
+            b"BIG\0\0\0\0\0",
+        ];
+        peer.write_all(&ask.concat()).await.expect("connect BIG");
+        // VERSION, ACCESS_RIGHTS, CREATE_CHAN.
+        let mut answers = [0; 3 * CaHeader::SIZE];
+        peer.read_exact(&mut answers).await.expect("connected");
+        let sid = answers[answers.len() - 4..].try_into().expect("a sid");
+        let mut read = CaHeader::new(CA_PROTO_READ_NOTIFY);
+        read.data_type = epics_base_rs::types::DBR_DOUBLE;
+        read.cid = u32::from_be_bytes(sid);
+        read.set_payload_size(0, VALUES as u32, CA_MINOR_VERSION)
+            .expect("a size");
+        let reads = read.to_bytes_extended().repeat(READS);
+        peer.write_all(&reads).await.expect("READ_NOTIFY");
+        let mut sent = 0;
+        while sent != stats.bytes_out.load(Ordering::Relaxed) {
+            sent = stats.bytes_out.load(Ordering::Relaxed);
+            // not-a-wait: sampled until the server can send no more.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(sent < (READS * VALUES * 8) as u64, "{sent}");
+
+        server.abort();
+        let refused = async {
+            while peer.write_all(&[0]).await.is_ok() {
+                // not-a-wait: written until nothing holds the server's end.
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(fact_budget::FACT_BUDGET, refused)
+            .await
+            .expect("the server closes the connection");
+    }
+}
+
+#[cfg(tokio_backend)]
+#[cfg(test)]
 mod pre_v49_peer_tests {
     //! R6-18 — the server must never speak the extended (24-byte) CA
     //! header to a peer that has not announced CA_V49, in either
@@ -12348,7 +12587,7 @@ mod non_graceful_disconnect_teardown_tests {
                 peer,
                 &mut batch,
                 &mut ready,
-                &mut Vec::new(),
+                &mut crate::server::udp::Deferred::new(Arc::default(), peer.ip()),
             );
             let replied = !ready.is_empty() || batch.shape_trailing().is_some();
             assert_eq!(replied, found, "UDP SEARCH {name:?}");
@@ -19549,6 +19788,330 @@ mod access_change_walk_tests {
         assert_eq!(statuses, [ECA_NORDACCESS]);
     }
 
+    /// The two ways a queued update reaches a client.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Driver {
+        Async,
+        Blocking,
+    }
+
+    /// What a client is sent, as it reads it.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Told {
+        Rights(u32),
+        Value(f64),
+        NoReadAccess,
+    }
+
+    /// One monitor on `pv`, with the three steps of an access change taken one
+    /// by one: the rights in force, the circuit's look at them and the
+    /// delivery of what is queued.
+    struct OneMonitor {
+        driver: Driver,
+        db: Arc<PvDatabase>,
+        pv: &'static str,
+        state: ClientState,
+        outbox: Outbox,
+        drain: crate::server::outbox::OutboxDrain,
+    }
+
+    const PVS: [&str; 2] = ["AR:SIMPLE", "AR:REC"];
+    const RIGHTS_ACF: &str = "UAG(ops) { ops }\nUAG(readers) { ops, reader }\nASG(DEFAULT) {\n    RULE(1, READ) { UAG(readers) }\n    RULE(1, WRITE) { UAG(ops) }\n}\n";
+
+    impl OneMonitor {
+        /// Subscribed as `ops`, who may read and write, with the first value
+        /// of 1.5 delivered.
+        async fn on(driver: Driver, pv: &'static str) -> Self {
+            use epics_base_rs::server::records::ai::AiRecord;
+            let db = Arc::new(PvDatabase::new());
+            db.add_pv("AR:SIMPLE", EpicsValue::Double(1.5))
+                .await
+                .unwrap();
+            db.add_record("AR:REC", Box::new(AiRecord::new(1.5)))
+                .await
+                .unwrap();
+            db.acf().store(Some(Arc::new(
+                epics_base_rs::server::access_security::parse_acf(RIGHTS_ACF).unwrap(),
+            )));
+            let (outbox, drain) = crate::server::outbox::channel();
+            let mut m = OneMonitor {
+                driver,
+                pv,
+                state: ClientState::new(5064, db.clone(), None, ServerCaps::from_env()),
+                db,
+                outbox,
+                drain,
+            };
+            m.user("ops");
+            let mut version = CaHeader::new(CA_PROTO_VERSION);
+            version.count = CA_MINOR_VERSION;
+            let name = pad_string(pv);
+            let mut create = CaHeader::new(CA_PROTO_CREATE_CHAN);
+            create.cid = 0x1234;
+            create.available = CA_MINOR_VERSION as u32;
+            create.postsize = name.len() as u16;
+            for (hdr, payload) in [(version, Vec::new()), (create, name)] {
+                dispatch_message(
+                    &hdr,
+                    &payload,
+                    &mut m.state,
+                    &m.db,
+                    &m.outbox,
+                    "127.0.0.1:55993".parse().unwrap(),
+                    None,
+                    SubscriptionDelivery::HandOff(&ended_event_thread()),
+                )
+                .await
+                .unwrap();
+            }
+            let mut add = CaHeader::new(CA_PROTO_EVENT_ADD);
+            add.data_type = epics_base_rs::types::DBR_DOUBLE;
+            add.count = 1;
+            add.cid = *m.state.channels.keys().next().unwrap();
+            add.available = 0xAB;
+            let mut mon_info = vec![0u8; 16];
+            mon_info[12..14].copy_from_slice(&5u16.to_be_bytes());
+            let Ok(SubscriptionOutcome::Installed { .. }) =
+                register_subscription(&add, &mon_info, &mut m.state, &m.outbox)
+            else {
+                panic!("EVENT_ADD refused");
+            };
+            let _ = frames(&mut m.drain);
+            m.deliver().await;
+            m
+        }
+
+        /// Puts `name`'s rights in force, which the circuit has yet to look at.
+        fn user(&mut self, name: &str) {
+            self.state
+                .update_identity(|id| id.user = UserIdentity::Claimed(name.into()));
+        }
+
+        fn look(&mut self) -> Vec<Told> {
+            reeval_access_rights(&mut self.state, &self.outbox).unwrap();
+            self.told()
+        }
+
+        fn told(&mut self) -> Vec<Told> {
+            let word = |f: &[u8], at: usize| u32::from_be_bytes(f[at..at + 4].try_into().unwrap());
+            frames(&mut self.drain)
+                .iter()
+                .map(|f| match u16::from_be_bytes([f[0], f[1]]) {
+                    CA_PROTO_ACCESS_RIGHTS => Told::Rights(word(f, 12)),
+                    CA_PROTO_EVENT_ADD if word(f, 8) == ECA_NORMAL => {
+                        Told::Value(f64::from_be_bytes(f[16..24].try_into().unwrap()))
+                    }
+                    CA_PROTO_EVENT_ADD if word(f, 8) == ECA_NORDACCESS => Told::NoReadAccess,
+                    _ => panic!("unexpected frame {f:?}"),
+                })
+                .collect()
+        }
+
+        async fn post(&self, value: f64) {
+            self.db
+                .put_pv_and_post(self.pv, EpicsValue::Double(value))
+                .await
+                .unwrap();
+        }
+
+        /// Delivers what is queued, as this driver does.
+        async fn deliver(&mut self) -> Vec<Told> {
+            let events = self.state.event_user();
+            let mut told = Vec::new();
+            while let Some(CircuitEvent::Event { context, event, .. }) =
+                std::future::poll_fn(|cx| events.poll_next(cx)).now_or_never()
+            {
+                let m = context
+                    .downcast_ref::<CircuitMonitor>()
+                    .expect("a CA monitor");
+                let minor = self.state.client_minor_version();
+                match (self.driver, &m.target) {
+                    (Driver::Blocking, _) => {
+                        let mut sent = Collected::default();
+                        deliver_update(m, std::borrow::Cow::Owned(event), &mut sent, minor);
+                        if !sent.0.is_empty() {
+                            self.outbox.push(sent.0);
+                        }
+                    }
+                    (Driver::Async, ChannelTarget::SimplePv(_)) => {
+                        crate::server::monitor::deliver_monitor_event(m, event, &self.outbox, minor)
+                            .await
+                    }
+                    (Driver::Async, ChannelTarget::RecordField { .. }) => {
+                        deliver_record_field_event(m, event, &self.outbox, minor).await
+                    }
+                }
+                told.extend(self.told());
+            }
+            told
+        }
+
+        /// Queues an update of 2.0 and delivers it while nobody may read, with
+        /// the circuit yet to look at the change.
+        async fn told_no_access(driver: Driver, pv: &'static str) -> Self {
+            let mut m = Self::on(driver, pv).await;
+            m.post(2.0).await;
+            m.user("nobody");
+            assert_eq!(m.deliver().await, [Told::NoReadAccess], "{driver:?} {pv}");
+            m
+        }
+
+        /// Looks and deliveries with nothing changed send nothing.
+        async fn quiet(&mut self) {
+            for _ in 0..2 {
+                assert_eq!(self.look(), [], "{:?} {}", self.driver, self.pv);
+                assert_eq!(self.deliver().await, [], "{:?} {}", self.driver, self.pv);
+            }
+        }
+    }
+
+    fn drivers_and_pvs() -> impl Iterator<Item = (Driver, &'static str)> {
+        [Driver::Async, Driver::Blocking]
+            .into_iter()
+            .flat_map(|driver| PVS.map(|pv| (driver, pv)))
+    }
+
+    /// C `casAccessRightsCB` runs on every change, so its grant posts the
+    /// value again however soon it follows the revoke. The circuit here looks
+    /// once, after both: the rights compare equal and only the denial the
+    /// delivery sent in between tells that the client is owed the value.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_told_no_access_between_a_revoke_and_its_grant_gets_the_value() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::told_no_access(driver, pv).await;
+            m.user("ops");
+            assert_eq!(m.look(), [], "the rights last sent are in force");
+            assert_eq!(m.look(), [], "a second look owes no second value");
+            assert_eq!(m.deliver().await, [Told::Value(2.0)], "{driver:?} {pv}");
+            m.quiet().await;
+        }
+    }
+
+    /// An update delivered after the grant has already told the client.
+    #[epics_macros_rs::epics_test]
+    async fn an_update_delivered_after_the_grant_leaves_nothing_owed() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::told_no_access(driver, pv).await;
+            m.user("ops");
+            m.post(3.0).await;
+            assert_eq!(m.deliver().await, [Told::Value(3.0)], "{driver:?} {pv}");
+            m.quiet().await;
+        }
+    }
+
+    /// The grant may leave the write right behind.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_told_no_access_gets_the_value_when_only_reading_comes_back() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::told_no_access(driver, pv).await;
+            m.user("reader");
+            assert_eq!(m.look(), [Told::Rights(1)], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::Value(2.0)], "{driver:?} {pv}");
+            m.quiet().await;
+        }
+    }
+
+    /// A revoke and grant over before the delivery told the client nothing, so
+    /// it is sent the queued update alone.
+    #[epics_macros_rs::epics_test]
+    async fn a_revoke_and_grant_before_the_delivery_send_only_the_update() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::on(driver, pv).await;
+            m.post(2.0).await;
+            m.user("nobody");
+            m.user("ops");
+            assert_eq!(m.look(), [], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::Value(2.0)], "{driver:?} {pv}");
+            m.quiet().await;
+        }
+    }
+
+    /// A grant the circuit sees apart from the revoke posts the value once,
+    /// not once for the rights and once for the denial.
+    #[epics_macros_rs::epics_test]
+    async fn a_grant_after_a_seen_revoke_sends_the_value_once() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::on(driver, pv).await;
+            m.quiet().await;
+            m.user("nobody");
+            assert_eq!(m.look(), [Told::Rights(0)], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::NoReadAccess], "{driver:?} {pv}");
+            m.quiet().await;
+            m.user("ops");
+            assert_eq!(m.look(), [Told::Rights(3)], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::Value(1.5)], "{driver:?} {pv}");
+            m.quiet().await;
+        }
+    }
+
+    /// A grant revoked before the circuit looked is no grant: the client gets
+    /// no value until the next one.
+    #[epics_macros_rs::epics_test]
+    async fn a_grant_revoked_at_once_sends_no_value() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::told_no_access(driver, pv).await;
+            m.user("ops");
+            m.user("nobody");
+            assert_eq!(m.look(), [Told::Rights(0)], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::NoReadAccess], "{driver:?} {pv}");
+            m.user("ops");
+            m.user("nobody");
+            m.quiet().await;
+            m.user("ops");
+            assert_eq!(m.look(), [Told::Rights(3)], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::Value(2.0)], "{driver:?} {pv}");
+            m.quiet().await;
+        }
+    }
+
+    /// The value posted for a grant is delivered after another revoke: the
+    /// client is told so again and is owed the value again.
+    #[epics_macros_rs::epics_test]
+    async fn a_value_owed_for_a_grant_stays_owed_through_another_revoke() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::told_no_access(driver, pv).await;
+            m.user("ops");
+            assert_eq!(m.look(), [], "{driver:?} {pv}");
+            m.user("nobody");
+            assert_eq!(m.deliver().await, [Told::NoReadAccess], "{driver:?} {pv}");
+            m.user("ops");
+            assert_eq!(m.look(), [], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::Value(2.0)], "{driver:?} {pv}");
+            m.quiet().await;
+        }
+    }
+
+    /// Under EVENTS_OFF the value waits in the monitor's queue with the rest,
+    /// and a queue already full of updates takes it in place of its last one.
+    #[epics_macros_rs::epics_test]
+    async fn the_value_owed_waits_for_events_on_and_for_a_full_queue() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::told_no_access(driver, pv).await;
+            m.state.event_user().flow_ctrl_on();
+            m.user("ops");
+            assert_eq!(m.look(), [], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [], "masked: {driver:?} {pv}");
+            m.state.event_user().flow_ctrl_off();
+            assert_eq!(m.deliver().await, [Told::Value(2.0)], "{driver:?} {pv}");
+            m.quiet().await;
+
+            let filled = |looks: bool| async move {
+                let mut m = OneMonitor::told_no_access(driver, pv).await;
+                for value in 0..1000 {
+                    m.post(f64::from(value)).await;
+                }
+                m.user("ops");
+                if looks {
+                    assert_eq!(m.look(), [], "{driver:?} {pv}");
+                }
+                m.deliver().await
+            };
+            let updates = filled(true).await;
+            assert_eq!(updates.last(), Some(&Told::Value(999.0)), "{driver:?} {pv}");
+            assert_eq!(updates, filled(false).await, "{driver:?} {pv}");
+        }
+    }
+
     /// `host_name_action` stores the HOST_NAME bytes as sent, and asCompute
     /// compares a HAG host with them byte for byte.
     #[tokio::test]
@@ -20563,7 +21126,7 @@ mod clear_channel_revoke_tests {
             panic!("EVENT_ADD refused");
         };
         let monitor = state.channels[&sid].subscriptions[0].monitor.clone();
-        assert!(monitor.gate.deliver(|| ()).is_some(), "a live monitor");
+        assert!(monitor.gate.deliver(|_| ()).is_some(), "a live monitor");
         while drain.try_next().is_some() {}
 
         let mut clear = CaHeader::new(CA_PROTO_CLEAR_CHANNEL);
@@ -20587,7 +21150,7 @@ mod clear_channel_revoke_tests {
             CA_PROTO_CLEAR_CHANNEL
         );
         assert!(
-            monitor.gate.deliver(|| ()).is_none(),
+            monitor.gate.deliver(|_| ()).is_none(),
             "a delivery after the echo was queued must not emit"
         );
     }
@@ -20802,6 +21365,8 @@ mod circuit_writer_tests {
         stats: Arc<super::super::stats::ServerStats>,
         /// The server's hold on what the circuit leaves behind.
         left_writes: Arc<super::LeftWrites>,
+        /// What the server waits for when it stops.
+        leaves: super::ServerLeaves,
         _acf_reload: broadcast::Sender<()>,
     }
 
@@ -20823,10 +21388,11 @@ mod circuit_writer_tests {
         );
         let (acf_reload, acf_reload_rx) = broadcast::channel::<()>(4);
         let stats = Arc::new(super::super::stats::ServerStats::default());
-        let left_writes = Arc::<super::LeftWrites>::default();
         let (client, server_io) = tokio::io::duplex(duplex);
+        let (shared, leaves) = super::ServerWide::new();
+        let left_writes = shared.left_writes.clone();
         let server = tokio::spawn(handle_client(
-            left_writes.clone(),
+            Arc::new(shared),
             Budgeted {
                 io: server_io,
                 budget: budget.clone(),
@@ -20857,6 +21423,7 @@ mod circuit_writer_tests {
             budget,
             stats,
             left_writes,
+            leaves,
             _acf_reload: acf_reload,
         }
     }
@@ -21201,6 +21768,175 @@ mod circuit_writer_tests {
         );
     }
 
+    /// A put may end the server, as one to a gateway's quit PV does. The
+    /// circuit cut under it still sends the put's answer.
+    #[tokio::test]
+    async fn a_put_that_ends_the_server_is_answered() {
+        use epics_base_rs::server::pv::forward_at_once;
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("QUIT", EpicsValue::Double(0.0))
+            .await
+            .expect("add pv");
+        let mut c = circuit(db.clone(), 8192);
+        let [sid] = connected(&mut c, ["QUIT"]).await;
+        let server = c.server.abort_handle();
+        db.find_pv("QUIT")
+            .expect("pv")
+            .set_write_hook(Arc::new(move |_value, _ctx| {
+                let server = server.clone();
+                Box::pin(async move {
+                    Ok(forward_at_once(move |done| {
+                        server.abort();
+                        done.expect("a put callback").succeed();
+                        Ok(())
+                    }))
+                })
+            }));
+        c.client
+            .write_all(&write_notify_frame(sid, 9, 1.0))
+            .await
+            .expect("write WRITE_NOTIFY");
+        let answered = answer(&mut c, CA_PROTO_WRITE_NOTIFY).await;
+        assert_eq!((answered.available, answered.cid), (9, ECA_NORMAL));
+        let mut rest = Vec::new();
+        tokio::time::timeout(FACT_BUDGET, c.client.read_to_end(&mut rest))
+            .await
+            .expect("the circuit closes within the budget")
+            .expect("read to the close");
+        assert!(rest.is_empty(), "{rest:?}");
+        assert!(c.server.await.expect_err("aborted").is_cancelled());
+    }
+
+    const BIG: usize = 2000;
+
+    fn big(value: f64) -> EpicsValue {
+        EpicsValue::DoubleArray(vec![value; BIG].into())
+    }
+
+    /// Until every task waits for something, on the paused clock.
+    async fn settled() {
+        // not-a-wait: this clock only advances once no task can run.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    /// A circuit whose writer is part way through the monitor frame of
+    /// `big(1.0)`, which its peer has read the header of.
+    async fn stuck_mid_frame() -> (Circuit, Arc<PvDatabase>) {
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("BIG", big(0.0)).await.expect("add pv");
+        let mut c = circuit(db.clone(), 1024);
+        monitoring(&mut c, "BIG", BIG as u32).await;
+        db.put_pv("BIG", big(1.0)).await.expect("post");
+        let mut head = [0u8; CaHeader::SIZE];
+        tokio::time::timeout(FACT_BUDGET, c.client.read_exact(&mut head))
+            .await
+            .expect("the monitor frame starts within the budget")
+            .expect("the monitor frame's header");
+        (c, db)
+    }
+
+    /// A circuit cut while its peer reads nothing lets go of the socket after
+    /// the send timeout.
+    #[tokio::test(start_paused = true)]
+    async fn a_circuit_cut_mid_frame_to_a_peer_that_stopped_reading_lets_go() {
+        let (mut c, _db) = stuck_mid_frame().await;
+        c.server.abort();
+        let cut = tokio::time::Instant::now();
+        assert!(c.leaves.all_sent.recv().await.is_none());
+        assert_eq!(cut.elapsed(), send_timeout());
+        c.client
+            .write_all(&[0])
+            .await
+            .expect_err("nothing holds the socket");
+    }
+
+    /// The server's stop waits for what a circuit has staged, but no longer
+    /// than the peer takes to read it or to go.
+    #[tokio::test(start_paused = true)]
+    async fn a_stopping_server_waits_for_what_a_circuit_has_staged() {
+        let (mut c, _db) = stuck_mid_frame().await;
+        c.server.abort();
+        let mut frame = vec![0; 8 * BIG];
+        c.client.read_exact(&mut frame).await.expect("the rest");
+        assert_eq!(c.client.read(&mut [0]).await.expect("the close"), 0);
+        assert!(c.leaves.all_sent.recv().await.is_none());
+
+        let (mut gone, _db) = stuck_mid_frame().await;
+        let cut = tokio::time::Instant::now();
+        gone.server.abort();
+        settled().await;
+        drop(gone.client);
+        assert!(gone.leaves.all_sent.recv().await.is_none());
+
+        let mut idle = circuit(Arc::new(PvDatabase::new()), 1024);
+        read_frame(&mut idle.client).await;
+        idle.server.abort();
+        assert!(idle.leaves.all_sent.recv().await.is_none());
+        assert!(cut.elapsed() < Duration::from_millis(10), "{cut:?}");
+    }
+
+    /// Once the server gives up on its circuits, each is cut at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_gives_up_cuts_a_circuit_short() {
+        let (mut c, _db) = stuck_mid_frame().await;
+        c.server.abort();
+        settled().await;
+        assert!(
+            c.leaves.all_sent.try_recv() == Err(mpsc::error::TryRecvError::Empty),
+            "the frame is not out yet"
+        );
+        let gave_up = tokio::time::Instant::now();
+        drop(c.leaves);
+        settled().await;
+        let mut rest = Vec::new();
+        c.client.read_to_end(&mut rest).await.expect("the close");
+        assert!(rest.len() < 8 * BIG, "{}", rest.len());
+        assert!(gave_up.elapsed() < Duration::from_millis(10));
+    }
+
+    /// Whoever ends a circuit, a value posted before still goes out, and one
+    /// posted after does not.
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_a_circuit_divides_its_events() {
+        use epics_base_rs::server::ioc_app::{InitHookState, init_hook_announce};
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        pause::follow_ioc();
+        enum By {
+            HangUp,
+            ServerStop,
+            IocPause,
+        }
+        // The pause last: the process stays paused.
+        for by in [By::HangUp, By::ServerStop, By::IocPause] {
+            let (mut c, db) = stuck_mid_frame().await;
+            db.put_pv("BIG", big(2.0)).await.expect("post");
+            settled().await;
+            match by {
+                By::HangUp => c.client.shutdown().await.expect("hang up"),
+                By::ServerStop => c.server.abort(),
+                By::IocPause => {
+                    init_hook_announce(InitHookState::AfterCaServerPaused);
+                    c.client.write_all(&[0]).await.expect("a byte to look at");
+                }
+            }
+            settled().await;
+            db.put_pv("BIG", big(3.0)).await.expect("post");
+            settled().await;
+
+            let mut frame = vec![0; 8 * BIG];
+            c.client.read_exact(&mut frame).await.expect("the rest");
+            assert_eq!(frame[..8], 1f64.to_be_bytes());
+            let (hdr, value) = read_frame(&mut c.client).await;
+            assert_eq!(hdr.cmmd, CA_PROTO_EVENT_ADD);
+            assert_eq!(value[..8], 2f64.to_be_bytes());
+            let mut after = Vec::new();
+            c.client.read_to_end(&mut after).await.expect("the close");
+            assert!(after.is_empty(), "{} bytes more", after.len());
+        }
+    }
+
     /// Bytes a write put on the wire before it failed count in `bytes_out`:
     /// the counter is what the peers got.
     #[tokio::test]
@@ -21343,7 +22079,7 @@ mod circuit_writer_tests {
 
     /// The write the PV has forwarded and not ended.
     async fn forwarded(open: &OpenWrites) -> epics_base_rs::server::pv::WriteDone {
-        let deadline = std::time::Instant::now() + FACT_BUDGET;
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
         loop {
             if let Some(done) = open.lock().unwrap().pop() {
                 return done;
@@ -21766,7 +22502,7 @@ mod circuit_writer_tests {
         let received = c.stats.bytes_in.load(Ordering::Relaxed);
         let batch = [write_notify_frame(rec, 2, 2.0), plain_write(side, 7.0)].concat();
         c.client.write_all(&batch).await.expect("request");
-        let deadline = std::time::Instant::now() + FACT_BUDGET;
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
         while c.stats.bytes_in.load(Ordering::Relaxed) < received + batch.len() as u64 {
             assert!(std::time::Instant::now() < deadline, "never received");
             tokio::time::sleep(Duration::from_millis(5)).await;

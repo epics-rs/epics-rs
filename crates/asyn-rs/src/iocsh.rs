@@ -31,6 +31,7 @@ use epics_base_rs::server::iocsh::registry::{
     ArgDesc, ArgType, ArgValue, CommandContext, CommandDef, CommandOutcome, CommandResult, dval,
     ival, sval,
 };
+use epics_libcom_rs::runtime::epics_string::raw_from_escaped_bytes;
 
 use crate::drivers::ftdi::DrvAsynFtdiPort;
 use crate::drivers::ip_port::DrvAsynIPPort;
@@ -134,78 +135,8 @@ fn arg_str(args: &[ArgValue], i: usize) -> Result<Option<String>, String> {
         .transpose()
 }
 
-/// Rust port of EPICS `epicsStrnRawFromEscaped` (libcom `epicsString.c`):
-/// decode C-style escape sequences in `src` to raw bytes. The EOS iocsh
-/// commands escape-decode their `eos` argument through this so a literal
-/// `"\r\n"` typed in st.cmd becomes the two bytes CR LF — matching C
-/// `asynSetEos` (`asynShellCommands.c`), which calls the same function.
-///
-/// An unknown escape passes the escaped character through literally (C's
-/// `default:` arm). `\xXX` consumes up to two hex digits; a `\x` with no
-/// following hex digit emits nothing and the next character is reprocessed
-/// as ordinary input (C's `goto input`). A raw or `\0` NUL ends the scan.
-fn raw_from_escaped(src: &[u8]) -> Vec<u8> {
-    let b = src;
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        i += 1;
-        if c == 0 {
-            break;
-        }
-        if c != b'\\' {
-            out.push(c);
-            continue;
-        }
-        // Escape lead consumed; fetch the escaped character.
-        if i >= b.len() {
-            break;
-        }
-        let e = b[i];
-        i += 1;
-        if e == 0 {
-            break;
-        }
-        match e {
-            b'a' => out.push(0x07),
-            b'b' => out.push(0x08),
-            b'f' => out.push(0x0C),
-            b'n' => out.push(b'\n'),
-            b'r' => out.push(b'\r'),
-            b't' => out.push(b'\t'),
-            b'v' => out.push(0x0B),
-            b'\\' => out.push(b'\\'),
-            b'\'' => out.push(b'\''),
-            b'"' => out.push(b'"'),
-            b'0' => out.push(0),
-            b'x' => {
-                // \xXX: up to two hex digits. Peek (do not consume) so that a
-                // non-hex character stays available to be reprocessed as
-                // ordinary input on the next iteration (C `goto input`).
-                let mut u: u32 = 0;
-                let mut n = 0;
-                while n < 2
-                    && i < b.len()
-                    && b[i] != 0
-                    && let Some(d) = (b[i] as char).to_digit(16)
-                {
-                    u = (u << 4) | d;
-                    i += 1;
-                    n += 1;
-                }
-                if n > 0 {
-                    out.push(u as u8);
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
 // `escaped_from_raw` — EPICS `epicsStrnEscapedFromRaw` (libcom
-// `epicsString.c:120-160`), the inverse of `raw_from_escaped` above and what C
+// `epicsString.c:120-160`), the inverse of `raw_from_escaped_bytes` and what C
 // `asynShowEos` prints the terminator through (`asynShellCommands.c:305`) — is
 // imported from `crate::escape`, which is also where the report's
 // `epicsStrPrintEscaped` form lives. The two differ on the NUL byte alone, and a
@@ -340,7 +271,8 @@ fn asyn_set_eos(
         ctx.println("Missing EOS argument");
         return Ok(CommandOutcome::Continue);
     };
-    let eos = raw_from_escaped(arg);
+    let text = arg.as_bytes().split(|&b| b == 0).next().unwrap_or_default();
+    let eos = raw_from_escaped_bytes(text);
     // UPSTREAM DEFECT (asynShellCommands.c:231): epicsStrnRawFromEscaped
     // never counts past dstlen-1 (epicsString.c:57), so C's check cannot
     // fire and a long EOS is cut to 9 bytes; the refusal is what C means.
@@ -458,7 +390,7 @@ impl OctetDevice {
             self.trace_error(format_args!("Error writing, buffer too small\n"));
             return None;
         }
-        Some(raw_from_escaped(output))
+        Some(raw_from_escaped_bytes(output))
     }
 }
 
@@ -3681,30 +3613,6 @@ mod tests {
         assert!(!multi.is_auto_connect_blocking(-1).unwrap());
     }
 
-    /// `raw_from_escaped` decodes C-style escapes to raw bytes (parity with
-    /// EPICS `epicsStrnRawFromEscaped`), so `"\r\n"` becomes CR LF. The EOS
-    /// commands depend on this for st.cmd terminators.
-    #[test]
-    fn raw_from_escaped_decodes_c_escapes() {
-        assert_eq!(raw_from_escaped(br"\r\n"), vec![b'\r', b'\n']);
-        assert_eq!(raw_from_escaped(br"\t"), vec![b'\t']);
-        assert_eq!(raw_from_escaped(br"\\"), vec![b'\\']);
-        assert_eq!(raw_from_escaped(b"AB"), vec![b'A', b'B']);
-        // \xXX hex escape: two digits, then a single digit.
-        assert_eq!(raw_from_escaped(br"\x41"), vec![0x41]);
-        assert_eq!(raw_from_escaped(br"\x4"), vec![0x04]);
-        // Unknown escape → the escaped char passes through (C `default:`).
-        assert_eq!(raw_from_escaped(br"\z"), vec![b'z']);
-        // \0 → NUL byte.
-        assert_eq!(raw_from_escaped(br"\0"), vec![0]);
-        // Trailing lone backslash with no following char is dropped (C break).
-        assert_eq!(raw_from_escaped(br"a\"), vec![b'a']);
-        // \x with no hex digit emits nothing; the char is reprocessed as
-        // ordinary input (C `goto input`).
-        assert_eq!(raw_from_escaped(br"\xg"), vec![b'g']);
-        assert!(raw_from_escaped(b"").is_empty());
-    }
-
     /// The EOS shell commands hand their `asynUser` C's 2 s I/O deadline.
     ///
     /// C `asynSetEos` sets `pasynUser->timeout = 2` (asynShellCommands.c:238)
@@ -4511,7 +4419,7 @@ mod tests {
     /// `epicsStrnEscapedFromRaw` (asynShellCommands.c:305) — so an EOS set as
     /// `"\r\n"` reads back as `"\r\n"`, not as two invisible control bytes.
     #[test]
-    fn escaped_from_raw_is_the_inverse_of_raw_from_escaped() {
+    fn escaped_from_raw_is_the_inverse_of_raw_from_escaped_bytes() {
         let n = SHOW_EOS_BUF_SIZE;
         assert_eq!(escaped_from_raw(b"\r\n", n), r"\r\n");
         assert_eq!(escaped_from_raw(b"\x01", n), r"\x01");
@@ -4519,21 +4427,21 @@ mod tests {
         assert_eq!(escaped_from_raw(b"", n), "");
         for s in [r"\r\n", r"\t", r"\x1b", "ab"] {
             assert_eq!(
-                escaped_from_raw(&raw_from_escaped(s.as_bytes()), n),
+                escaped_from_raw(&raw_from_escaped_bytes(s.as_bytes()), n),
                 s,
                 "escape/unescape must round-trip"
             );
         }
 
         // CBUG-D4: both escapers now render NUL as `\0`; prove that survives the
-        // port's own decoder. EPICS has no octal escape — `raw_from_escaped`
+        // port's own decoder. EPICS has no octal escape — `raw_from_escaped_bytes`
         // decodes `\0` via C's `case '0'` (one NUL, following digits literal), so
         // `\0` is unambiguous and a NUL-then-digit round-trips exactly.
         assert_eq!(escaped_from_raw(b"\0", n), r"\0");
-        assert_eq!(raw_from_escaped(br"\0"), vec![0u8]); // `\0` in -> single NUL out
-        assert_eq!(raw_from_escaped(br"\x00"), vec![0u8]); // decoder also accepts `\x00`
+        assert_eq!(raw_from_escaped_bytes(br"\0"), vec![0u8]); // `\0` in -> single NUL out
+        assert_eq!(raw_from_escaped_bytes(br"\x00"), vec![0u8]); // decoder also accepts `\x00`
         assert_eq!(escaped_from_raw(b"\x001", n), r"\01"); // NUL then '1'
-        assert_eq!(raw_from_escaped(br"\01"), vec![0u8, b'1']); // no octal: NUL then '1'
+        assert_eq!(raw_from_escaped_bytes(br"\01"), vec![0u8, b'1']); // no octal: NUL then '1'
         // C sizes `cbuf` at 4 * sizeof(eos) + 2 precisely so the widest
         // terminator — 10 bytes, every one of them `\xNN` — still escapes whole
         // (40 chars, one under the bound).

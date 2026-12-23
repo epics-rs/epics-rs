@@ -2179,7 +2179,7 @@ impl WriteReadSource {
     /// failed `dbGet`. `own` is the record the caller holds.
     fn command(&self, own: Option<OwnRecord<'_>>) -> Option<Vec<u8>> {
         let raw = self.db.get()?.get_dbr_string(&self.pv, own)?;
-        let mut cmd = crate::asyn_record::translate_escape(&raw.as_str_lossy());
+        let mut cmd = crate::asyn_record::translate_escape(raw.as_bytes());
         if let Some(nul) = cmd.iter().position(|&b| b == 0) {
             cmd.truncate(nul);
         }

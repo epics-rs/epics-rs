@@ -188,3 +188,36 @@ async fn a_write_read_writes_its_command_record_and_reads_the_reply() {
     assert_eq!(rec.read().common.nsta, alarm_status::LINK_ALARM);
     assert_eq!(alarm(&db, "MISSING"), alarmed(alarm_status::UDF_ALARM, 3));
 }
+
+/// The db file's `\\` leaves the device support the escapes to read; a byte
+/// that is no character goes out as it stands.
+#[epics_base_rs::epics_test]
+async fn an_escape_in_a_db_file_reaches_the_driver_as_its_byte() {
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let db = Arc::new(PvDatabase::new());
+    let _port = port("WRHEX", false, &db, &writes);
+    let records = r#"
+        record(stringin, "RESPONSE") { field(DTYP, "asynOctetCmdResponse") field(INP, "@asyn(WRHEX,0,1)\\x02Q\\x03") }
+        record(stringin, "OCTAL") { field(DTYP, "asynOctetCmdResponse") field(INP, "@asyn(WRHEX,0,1)Q\\015") }
+        record(stringout, "CMD") { field(VAL, "\\x02R\\x03") }
+        record(stringin, "WRITE_READ") { field(DTYP, "asynOctetWriteRead") field(INP, "@asyn(WRHEX,0,1)CMD") }
+        record(stringout, "BYTES") { field(VAL, "\xb0\\x43") }
+        record(stringin, "WRITE_BYTES") { field(DTYP, "asynOctetWriteRead") field(INP, "@asyn(WRHEX,0,1)BYTES") }
+    "#;
+    let (db, _) = asyn_rs::adapter::register_asyn_device_support_for_builder(IocBuilder::new())
+        .with_database(db)
+        .db_string(records, &HashMap::new())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    db.scan_control().run();
+
+    for name in ["RESPONSE", "OCTAL", "WRITE_READ", "WRITE_BYTES"] {
+        processed(&db, name).await;
+    }
+    assert_eq!(
+        writes.lock().unwrap().as_slice(),
+        [&b"\x02Q\x03"[..], b"Q\r", b"\x02R\x03", b"\xb0C"]
+    );
+}

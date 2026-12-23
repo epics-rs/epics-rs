@@ -218,6 +218,25 @@ fn channel_native(channel: &CaChannel) -> Option<(DbFieldType, u32)> {
     }
 }
 
+/// What C's `strncpy` into `pca->pputNative` leaves of a string (`cvt_st_st`,
+/// `dbFastLinkConv.c:74-88`; `putStringString`, `dbConvert.c:916-937`): the
+/// bytes before the first NUL, at most 39. The client refuses a longer
+/// `DBR_STRING`; a local target takes the whole text and cuts to its own size.
+fn cut_to_dbr_string(value: &mut EpicsValue) {
+    fn cut(s: &[u8]) -> &[u8] {
+        let s = &s[..s.len().min(39)];
+        &s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())]
+    }
+    let fits = |s: &[u8]| cut(s).len() == s.len();
+    match value {
+        EpicsValue::String(s) if !fits(s.as_bytes()) => *s = cut(s.as_bytes()).into(),
+        EpicsValue::StringArray(a) if !a.iter().all(|s| fits(s.as_bytes())) => {
+            *a = a.iter().map(|s| cut(s.as_bytes()).into()).collect();
+        }
+        _ => {}
+    }
+}
+
 /// C `gotAttributes` and the attributes `getAttribEventCallback` stores
 /// (`dbCa.c:1104-1155`), kept per connection: every connect gets an empty
 /// slot, as `connectionCallback` clears `gotAttributes` (`dbCa.c:925`), and
@@ -1500,7 +1519,10 @@ impl LinkSet for CaLinkResolver {
         let issued = link.channel.put_link(|name, native, nelements| {
             let (value, op) = value.take()?;
             match link_put_convert(name, value, native, nelements) {
-                Ok(value) => Ok((value, op)),
+                Ok(mut value) => {
+                    cut_to_dbr_string(&mut value);
+                    Ok((value, op))
+                }
                 Err(e) => Err((LinkPutDone::Callback, Err(e))),
             }
         });
@@ -1602,6 +1624,38 @@ mod tests {
     use super::*;
     use crate::client::ConnectionEvent;
     use source_guard::{Comments, production};
+
+    /// Boundary: 39 bytes fit a `DBR_STRING`, of a scalar and of each array
+    /// element. Bytes are cut, not characters; a CHAR array keeps them all.
+    #[test]
+    fn cut_to_dbr_string_leaves_39_bytes() {
+        let cut = |mut v: EpicsValue| {
+            cut_to_dbr_string(&mut v);
+            v
+        };
+        let s = |b: &[u8]| EpicsValue::String(b.into());
+        let strings =
+            |bs: &[&[u8]]| EpicsValue::StringArray(bs.iter().map(|&b| b.into()).collect());
+        let x = [b'x'; 41];
+        let two_bytes_at_the_cut = [&x[..38], "é".as_bytes()].concat();
+        let cases: [(&[u8], &[u8]); 6] = [
+            (&x[..39], &x[..39]),
+            (&x[..40], &x[..39]),
+            (&x[..], &x[..39]),
+            (&two_bytes_at_the_cut, &two_bytes_at_the_cut[..39]),
+            (b"ab\0cd", b"ab"),
+            (b"", b""),
+        ];
+        for (sent, stored) in cases {
+            assert_eq!(cut(s(sent)), s(stored), "{sent:?}");
+            assert_eq!(
+                cut(strings(&[b"a", sent, b"c"])),
+                strings(&[b"a", stored, b"c"])
+            );
+        }
+        let chars = EpicsValue::CharArray(x.to_vec().into());
+        assert_eq!(cut(chars.clone()), chars);
+    }
 
     /// The CA record-link monitor mask matches C `dbCa`'s
     /// `ca_add_array_event` = `DBE_VALUE | DBE_ALARM` and EXCLUDES

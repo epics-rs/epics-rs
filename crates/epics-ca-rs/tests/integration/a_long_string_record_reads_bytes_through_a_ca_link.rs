@@ -90,5 +90,6 @@ async fn a_byte_array_is_text_and_a_scalar_byte_its_digits() {
         }
     }
     db.process_record("NUM").await.unwrap();
-    assert_eq!(text(&db, "NUM"), b"250");
+    // 250 as a CA link's signed CHAR, the digits a stringin reads there.
+    assert_eq!(text(&db, "NUM"), b"-6");
 }

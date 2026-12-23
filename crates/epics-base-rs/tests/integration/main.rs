@@ -31,6 +31,7 @@ mod a_bare_shell_s_ioc_init_runs_as_init;
 mod a_build_runs_driver_init_before_after_init_drv_sup;
 mod a_bus_entry_puts_a_link_field_after_its_hold;
 mod a_ca_array_read_ignores_a_failed_element_convert;
+mod a_ca_link_reads_char_signed;
 mod a_calc_child_with_no_lset_is_left_out;
 mod a_calc_childs_class_is_its_own;
 mod a_calc_link_answers_through_its_children;

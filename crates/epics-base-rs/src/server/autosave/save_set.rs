@@ -524,7 +524,6 @@ impl SaveSet {
                     pv_name: pv.clone(),
                     value: PvString::new(),
                     connected: false,
-                    array_fprintfs: Vec::new(),
                 },
                 value: None,
             }
@@ -552,7 +551,6 @@ impl SaveSet {
                                     .into(),
                                 pv_name: pv.clone(),
                                 connected: true,
-                                array_fprintfs: Vec::new(),
                             },
                             value: None,
                         }
@@ -576,13 +574,12 @@ impl SaveSet {
                             val.count()
                         );
                     }
-                    let (value, array_fprintfs) = save_file::save_text(&val);
+                    let value = save_file::value_to_save_str(&val);
                     Fetched {
                         entry: SaveEntry {
                             value: value.into(),
                             pv_name: pv.clone(),
                             connected: true,
-                            array_fprintfs,
                         },
                         value: Some(val),
                     }

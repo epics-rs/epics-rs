@@ -24,10 +24,6 @@ pub struct SaveEntry {
     /// `fgets` read, which need not be UTF-8.
     pub value: PvString,
     pub connected: bool,
-    /// Where each `fprintf` C `SR_write_array_data` writes an array with
-    /// ends in `value` (see [`save_text`]); empty for a value C writes
-    /// with one `fprintf`.
-    pub array_fprintfs: Vec<usize>,
 }
 
 /// Everything a `.sav` file body says. Every line that is not blank, a
@@ -144,13 +140,6 @@ pub async fn write_save_file_with_settings(
             content.extend_from_slice(entry.pv_name.as_bytes());
             content.push(b' ');
             pieces.push((content.len(), Fprintf::Name));
-            let start = content.len();
-            pieces.extend(
-                entry
-                    .array_fprintfs
-                    .iter()
-                    .map(|end| (start + end, Fprintf::Value)),
-            );
             content.extend_from_slice(entry.value.as_bytes());
         } else if entry.pv_name.as_bytes().ends_with(b"$") {
             // C `write_it` writes a `$` member from its char buffer, which
@@ -739,7 +728,6 @@ pub(super) fn parse_save_content(content: &[u8]) -> SaveFileContents {
                         pv_name: pv_name.into(),
                         value: PvString::new(),
                         connected: false,
-                        array_fprintfs: Vec::new(),
                     });
                 }
             }
@@ -760,7 +748,6 @@ pub(super) fn parse_save_content(content: &[u8]) -> SaveFileContents {
             pv_name: pv_name.into(),
             value: value.into(),
             connected: true,
-            array_fprintfs: Vec::new(),
         });
     }
 
@@ -965,78 +952,37 @@ fn float_text(v: f32) -> String {
 /// * Arrays use C's `@array@ { "v" "v" ... }` form, with every element
 ///   double-quoted and `"`/`\` escaped.
 pub fn value_to_save_str(value: &EpicsValue) -> String {
-    save_text(value).0
-}
-
-/// [`value_to_save_str`]'s text, and for an array where each of the
-/// `fprintf`s C `SR_write_array_data` writes it with ends, but its last
-/// (dbrestore.c:1385-1447).
-pub fn save_text(value: &EpicsValue) -> (String, Vec<usize>) {
-    /// The `fprintf`s of an element: one for an integer, the quotes and
-    /// the number for a float, and a string's every escape and byte.
-    #[derive(Clone, Copy)]
-    enum Element {
-        Integer,
-        Floating,
-        Text,
-    }
-    fn c_array<T, I>(kind: Element, iter: I) -> (String, Vec<usize>)
-    where
-        I: IntoIterator<Item = T>,
-        T: ToString,
-    {
+    fn c_array<T: std::fmt::Display>(iter: impl IntoIterator<Item = T>) -> String {
         let mut text = format!("{ARRAY_MARKER} {{ ");
-        let mut ends = vec![text.len()];
         for v in iter {
-            let v = v.to_string();
-            match kind {
-                Element::Integer => text.push_str(&format!("\"{v}\" ")),
-                Element::Floating => {
-                    text.push('"');
-                    ends.push(text.len());
-                    text.push_str(&v);
-                    ends.push(text.len());
-                    text.push_str("\" ");
-                }
-                // The DBF_STRING element (dbrestore.c:1391-1405). C counts
-                // each escape against the element's 39 characters, so an
-                // element that fills its field loses a character from its
-                // end per escape (oracle: `\"…XYZ` saved as `\"…XY`); a C
-                // defect, not copied.
-                Element::Text => {
-                    text.push('"');
-                    ends.push(text.len());
-                    for c in v.chars() {
-                        if matches!(c, '"' | '\\') {
-                            text.push('\\');
-                            ends.push(text.len());
-                        }
-                        match c {
-                            '\n' => text.push_str("\\n"),
-                            '\r' => text.push_str("\\r"),
-                            c => {
-                                ends.extend((1..c.len_utf8()).map(|i| text.len() + i));
-                                text.push(c);
-                            }
-                        }
-                        ends.push(text.len());
-                    }
-                    text.push_str("\" ");
-                }
-            }
-            ends.push(text.len());
+            text.push_str(&format!("\"{v}\" "));
         }
         text.push('}');
-        (text, ends)
+        text
     }
-    use Element::{Floating, Integer, Text};
+    // The DBF_STRING element (dbrestore.c:1391-1405). C counts each escape
+    // against the element's 39 characters, so an element that fills its
+    // field loses a character from its end per escape (oracle: `\"…XYZ`
+    // saved as `\"…XY`); a C defect, not copied.
+    fn c_element(v: &PvString) -> String {
+        let mut text = String::new();
+        for c in v.to_string().chars() {
+            match c {
+                '\n' => text.push_str("\\n"),
+                '\r' => text.push_str("\\r"),
+                '"' | '\\' => text.extend(['\\', c]),
+                c => text.push(c),
+            }
+        }
+        text
+    }
     // C `write_it` writes a member of at most one current element as a
     // scalar (save_restore.c:1853-1860): element 0, or for an empty array
     // what its get leaves. The `DBR_STRING` get of an empty string, LONG,
     // SHORT, CHAR or UCHAR array is "", as is a USHORT one's DBF_CHAR
     // branch (:1850); the others print the zero `ca_array_get` pads with.
     if value.is_array() && value.count() <= 1 {
-        let text = match value.first_element() {
+        return match value.first_element() {
             Some(first) => value_to_save_str(&first),
             None if matches!(
                 value,
@@ -1052,9 +998,8 @@ pub fn save_text(value: &EpicsValue) -> (String, Vec<usize>) {
             }
             None => "0".to_string(),
         };
-        return (text, Vec::new());
     }
-    let text = match value {
+    match value {
         // Scalars: plain printf form, a string through C `write_it`'s
         // `epicsStrPrintEscaped` (save_restore.c:1861).
         EpicsValue::String(s) => print_escaped(s.as_bytes()),
@@ -1075,31 +1020,26 @@ pub fn save_text(value: &EpicsValue) -> (String, Vec<usize>) {
         // as this array and a USHORT one as a string it cannot restore. A C
         // defect, not copied: every waveform of more than one element is
         // written as an array.
-        EpicsValue::DoubleArray(arr) => {
-            return c_array(Floating, arr.iter().map(|v| double_text(*v)));
-        }
-        EpicsValue::FloatArray(arr) => {
-            return c_array(Floating, arr.iter().map(|v| float_text(*v)));
-        }
-        EpicsValue::LongArray(arr) => return c_array(Integer, arr.iter()),
-        EpicsValue::CharArray(arr) => return c_array(Integer, arr.iter()),
-        EpicsValue::ShortArray(arr) => return c_array(Integer, arr.iter()),
-        EpicsValue::EnumArray(arr) => return c_array(Integer, arr.iter()),
+        EpicsValue::DoubleArray(arr) => c_array(arr.iter().map(|v| double_text(*v))),
+        EpicsValue::FloatArray(arr) => c_array(arr.iter().map(|v| float_text(*v))),
+        EpicsValue::LongArray(arr) => c_array(arr.iter()),
+        EpicsValue::CharArray(arr) => c_array(arr.iter()),
+        EpicsValue::ShortArray(arr) => c_array(arr.iter()),
+        EpicsValue::EnumArray(arr) => c_array(arr.iter()),
         // C's `SR_write_array_data` has no INT64 or UINT64 case: it writes
         // `@array@ { }` with a "field_type 7 not handled." line per element
         // (dbrestore.c:1445), losing the values; a C defect, not copied.
-        EpicsValue::Int64Array(arr) => return c_array(Integer, arr.iter()),
+        EpicsValue::Int64Array(arr) => c_array(arr.iter()),
         EpicsValue::UInt64(v) => v.to_string(),
-        EpicsValue::UInt64Array(arr) => return c_array(Integer, arr.iter()),
+        EpicsValue::UInt64Array(arr) => c_array(arr.iter()),
         EpicsValue::UShort(v) => v.to_string(),
         EpicsValue::ULong(v) => v.to_string(),
-        EpicsValue::UShortArray(arr) => return c_array(Integer, arr.iter()),
-        EpicsValue::ULongArray(arr) => return c_array(Integer, arr.iter()),
+        EpicsValue::UShortArray(arr) => c_array(arr.iter()),
+        EpicsValue::ULongArray(arr) => c_array(arr.iter()),
         EpicsValue::UChar(v) => v.to_string(),
-        EpicsValue::UCharArray(arr) => return c_array(Integer, arr.iter()),
-        EpicsValue::StringArray(arr) => return c_array(Text, arr.iter().cloned()),
-    };
-    (text, Vec::new())
+        EpicsValue::UCharArray(arr) => c_array(arr.iter()),
+        EpicsValue::StringArray(arr) => c_array(arr.iter().map(c_element)),
+    }
 }
 
 /// Parse a save file value string back to EpicsValue, using template for type.
@@ -1403,27 +1343,6 @@ mod tests {
         assert_eq!(file_time_difference(at(5.0), at(7.0)), Some(-2.0));
     }
 
-    /// `SR_write_array_data`'s `fprintf`s: one per integer element, three
-    /// per float, and a string's quote, escapes and bytes each.
-    #[test]
-    fn an_array_is_written_with_cs_fprintfs() {
-        let (text, ends) = save_text(&EpicsValue::DoubleArray(vec![1.5, 2.0].into()));
-        assert_eq!(text, "@array@ { \"1.5\" \"2\" }");
-        assert_eq!(ends, [10, 11, 14, 16, 17, 18, 20]);
-        let (_, ends) = save_text(&EpicsValue::LongArray(vec![1, 22].into()));
-        assert_eq!(ends, [10, 14, 19]);
-        let (text, ends) = save_text(&EpicsValue::StringArray(
-            vec!["a\"\n".into(), "é".into()].into(),
-        ));
-        assert_eq!(text, "@array@ { \"a\\\"\\n\" \"é\" }");
-        assert_eq!(ends, [10, 11, 12, 13, 14, 16, 18, 19, 20, 21, 23]);
-        assert!(
-            save_text(&EpicsValue::DoubleArray(vec![1.5].into()))
-                .1
-                .is_empty()
-        );
-    }
-
     /// M6: a C-format scalar string is written UNQUOTED (C autosave
     /// treats everything after the first space as the literal value).
     #[test]
@@ -1663,13 +1582,11 @@ mod tests {
                 pv_name: "PV:SCALAR".into(),
                 value: value_to_save_str(&EpicsValue::Long(42)).into(),
                 connected: true,
-                array_fprintfs: Vec::new(),
             },
             SaveEntry {
                 pv_name: "PV:ARRAY".into(),
                 value: value_to_save_str(&EpicsValue::LongArray(vec![10, 20].into())).into(),
                 connected: true,
-                array_fprintfs: Vec::new(),
             },
         ];
         write_save_file(&path, &entries).await.unwrap();

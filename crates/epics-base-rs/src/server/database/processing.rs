@@ -5348,8 +5348,9 @@ impl PvDatabase {
     }
 
     /// C `processNotifyCommon` for a first `processGetRequest`
-    /// (`dbNotify.c:207-271`): an owned or PACT target takes the request on
-    /// its restart list (`:213-231`), a Passive one is processed with PUTF
+    /// (`dbNotify.c:207-271`): an owned or PACT target, one with a cycle on
+    /// this chain included, takes the request on its restart list
+    /// (`:213-231`), a Passive one is processed with PUTF
     /// in the request's wait-set (`:243-262`), and any other completes at
     /// once (`:263-270`).
     fn process_get_notify(
@@ -5361,7 +5362,7 @@ impl PvDatabase {
         let (tx, rx) = crate::runtime::sync::oneshot::channel();
         let notify = {
             let mut tg = at.rec.write();
-            if tg.notify_put_is_owned() {
+            if tg.notify_put_is_owned() || visited.holds(&at.rec) {
                 tg.queue_notify_put(crate::server::record::DeferredNotify::ProcessGet {
                     completion: tx,
                     requester,
@@ -5608,14 +5609,15 @@ impl PvDatabase {
     /// `Ok(None)` is "this entry did not run"; `Err` is C's `S_db_notFound`.
     ///
     /// A non-run is not silent: the cycle guard goes through
-    /// [`Self::count_refused_active_entry`], which is C's already-active arm,
-    /// so it cannot be written as a bare `return Ok(None)` here. There is no
-    /// other non-run — C's `dbProcess` (`dbAccess.c:485`) has no link-depth
-    /// counter, and neither does the port.
+    /// [`Self::count_refused_active_entry`], which is C's already-active arm.
+    /// There is no other non-run — C's `dbProcess` (`dbAccess.c:485`) has no
+    /// link-depth counter, and neither does the port.
     ///
-    /// Every `Ok(None)` is built by [`Self::entry_did_not_run`], which is
-    /// also where the put-notify wait-set is released, so a non-run cannot
-    /// strand a CA `WRITE_NOTIFY`.
+    /// The record keeps its put-notify: C's arm goes to `all_done` without
+    /// `callNotifyCompletion` (`dbAccess.c:536-556`, `:619-622`), the
+    /// membership being the running cycle's to end. Nobody joins a record of
+    /// the chain for an entry that is refused here
+    /// ([`Self::admit_target`], [`Self::process_get_notify`]).
     ///
     /// A `Name` entry's lookup lands in the caller's `looked_up`, so both arms
     /// hand the frame a plain borrow: a resolved sweep entry pays no refcount
@@ -5689,7 +5691,7 @@ impl PvDatabase {
             // processes twice exactly as C's unconditional
             // `dbProcess(pdst)` (`dbDbLink.c:512`) does.
             self.with_frame(rec, |frame| self.count_refused_active_entry(frame));
-            return self.entry_did_not_run(Some(rec));
+            return Ok(None);
         }
 
         Ok(Some((name, rec)))
@@ -5725,50 +5727,6 @@ impl PvDatabase {
             let inst = rec.read();
             inst.notify_from_snapshot(&snapshot);
         }
-    }
-
-    /// The prelude's ONE "this entry did not run its cycle" exit — C
-    /// `dbProcess`'s `all_done` with `callNotifyCompletion = TRUE`.
-    ///
-    /// `join_put_notify` (C `dbNotifyAdd`) is called by the link dispatcher
-    /// on the will-process branch, *before* the recursion enters the prelude:
-    ///
-    /// ```text
-    /// links.rs:1561   let pact = tg.is_processing();
-    /// links.rs:1562   if !pact { tg.common.putf = src_putf;
-    /// links.rs:1564              tg.join_put_notify(src_notify); }   // ws.enter()
-    /// links.rs:1575   self.process_record_with_links_recursive(target, visited)
-    /// ```
-    ///
-    /// So by the time the cycle guard decides the entry will not run, the
-    /// target is already counted in the wait-set — and nothing
-    /// downstream will ever `leave` for it, because the only `leave`s are on
-    /// paths that ran a cycle. The set never drains, the completion oneshot
-    /// never fires, and the client's `CA_PROTO_WRITE_NOTIFY` gets no reply.
-    /// Only the first put strands a set: `join_put_notify`'s `notify.is_none()`
-    /// guard stops a record that already holds a stale set from joining a
-    /// live one, so every later put completes.
-    ///
-    /// C decides this per exit path with one flag and one finalizer
-    /// (`dbAccess.c:494` `callNotifyCompletion = FALSE`, `:576` disabled,
-    /// `:598` no RSET, `:619-622` `all_done`), and the pact branch
-    /// (`:551-555`) deliberately does NOT set it: a record whose own cycle is
-    /// running owns its completion. The same split holds here — hence the
-    /// `is_processing` test, which is C's `if (precord->pact)`, not a guard
-    /// bolted on.
-    fn entry_did_not_run<'a>(
-        &self,
-        rec: Option<&Arc<RecordCell>>,
-    ) -> CaResult<Option<(&'a [u8], &'a Arc<RecordCell>)>> {
-        if let Some(rec) = rec {
-            let mut instance = rec.write();
-            if !instance.is_processing() {
-                let exit = instance.leave_notify();
-                drop(instance);
-                self.apply_pact_exit(rec.name().as_bytes(), exit);
-            }
-        }
-        Ok(None)
     }
 
     /// Run `f` with the frame gate of `rec`, for code outside any frame that
@@ -9859,9 +9817,10 @@ impl PvDatabase {
         if rest.is_some() {
             let inst = guard.hold();
             inst.common.putf = false;
-            // The usual cycle has no wait-set, and never enters the frame the
-            // leave needs.
-            if inst.has_notify() {
+            // The usual cycle has neither, and never enters the frame the
+            // leave needs. A [`Self::process_get_notify`] from inside the
+            // cycle queues with no set in the slot.
+            if inst.has_notify() || inst.has_notify_restart() {
                 exit = exit.merge(Self::complete_put_notify(inst));
             }
         }

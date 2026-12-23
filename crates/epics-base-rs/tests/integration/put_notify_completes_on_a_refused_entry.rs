@@ -1,43 +1,10 @@
-//! A chain entry the port refuses must still leave the put-notify wait-set.
+//! A put-notify into a chain is answered whatever the chain's depth or shape:
+//! every record that joined its wait-set (C `dbNotifyAdd`) leaves it.
 //!
-//! `join_put_notify` (C `dbNotifyAdd`) runs in the link dispatcher on the
-//! will-process branch, *before* the recursion decides whether the entry may
-//! run:
-//!
-//! ```text
-//! links.rs   let pact = tg.is_processing();
-//! links.rs   if !pact { tg.common.putf = src_putf;
-//! links.rs              join_put_notify(&mut tg, src_notify); }   // ws.enter()
-//! links.rs   self.process_record_with_links_recursive(target, visited)
-//! ```
-//!
-//! so a target that is then stopped by the `visited` cycle guard — or, while
-//! the port still had one, refused by its 16-hop depth bound — was counted
-//! into the wait-set and never counted out. The set could not drain, the
-//! completion oneshot never fired, and a CA `WRITE_NOTIFY` driving that chain
-//! got no reply at all.
-//!
-//! C decides this with one flag and one finalizer. `callNotifyCompletion`
-//! starts FALSE (`dbAccess.c:494`) and is raised on the exits where the record
-//! will not run its cycle — disabled (`:577`) and no RSET (`:599`) — while the
-//! already-active branch (`:552-556`) deliberately leaves it FALSE, because a
-//! record whose own cycle is running owns its completion:
-//!
-//! ```c
-//! all_done:
-//!     if (set_trace)
-//!         *ptrace = 0;
-//!     if (callNotifyCompletion && precord->ppn)
-//!         dbNotifyCompletion(precord);
-//! ```
-//!
-//! The port's non-runs are the "will not run its cycle" shape, so they belong on
-//! C's `callNotifyCompletion = TRUE` side.
-//!
-//! The leak is one-shot per record, because
-//! `join_put_notify` skips a target whose `notify` is already `Some` — so the
-//! record that stranded the first wait-set silently declines to join every
-//! later one.
+//! The port once refused an entry past 16 hops after the link dispatcher had
+//! joined it, so the set never drained and a CA `WRITE_NOTIFY` got no reply;
+//! once per record, because `join_put_notify` skips a target that still holds
+//! a set.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -130,13 +97,8 @@ async fn a_put_notify_into_a_short_chain_completes() {
     assert!(matches!(completion, ProcessCompletion::Sync));
 }
 
-/// The one port-only non-run left: the `visited` cycle guard. Unlike the chain
-/// tests this one passes with or without the release, because a record
-/// re-reached inside one depth-first cascade is still `pact` — so the link
-/// dispatcher takes the RPRO branch and never joins it in the first place. It
-/// is here as the boundary that must NOT change: routing the silent guard
-/// through `entry_did_not_run` must not start completing a put-notify that
-/// the record's own live cycle still owns.
+/// A record re-reached inside one depth-first cascade is refused and joins
+/// nothing; its own cycle leaves the set.
 #[epics_macros_rs::epics_test]
 async fn a_put_notify_into_a_cycle_completes() {
     let db_text = "record(ao, \"H\") { field(FLNK,\"C0\") }\n\

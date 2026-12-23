@@ -8203,7 +8203,7 @@ impl RecordInstance {
     /// [`Self::put_declared_field`] for a link with a slot: the slot takes
     /// `link`, parsed before the hold, only once the record stored the text.
     pub(crate) fn put_link_field(&mut self, link: PreparedLink, value: EpicsValue) -> CaResult<()> {
-        let (field, mut parsed, from) = link.into_parts();
+        let field = link.field();
         self.invalidate_plan_for(field);
         self.record.put_field(field, value)?;
         self.store_slot(link);
@@ -8236,7 +8236,7 @@ impl RecordInstance {
         let Some(link) = link else {
             return self.put_internal_field(field, value).map(|()| None);
         };
-        let (field, mut parsed, from) = link.into_parts();
+        let field = link.field();
         self.invalidate_plan_for(field);
         self.record.put_field_internal(field, value)?;
         self.store_slot(link);
@@ -9621,12 +9621,9 @@ impl RecordInstance {
         !self.notify_restart_list.is_empty()
     }
 
+    /// Queue `put` behind the record's owner, or behind the cycle of it the
+    /// caller is in: the end of either restarts it.
     pub fn queue_notify_put(&mut self, put: DeferredNotify) {
-        debug_assert!(
-            self.notify_put_is_owned(),
-            "a put-notify is queued only when the record is owned; otherwise it \
-             takes the record directly"
-        );
         self.notify_restart_list.push_back(put);
     }
 

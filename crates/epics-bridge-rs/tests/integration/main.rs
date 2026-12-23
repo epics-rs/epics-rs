@@ -22,6 +22,7 @@ mod a_put_its_client_gave_up_leaves_the_record;
 mod a_pvalink_write_ends_a_waited_put;
 mod a_qsrv_put_refuses_an_index_no_enum_holds;
 mod a_qsrv_put_reply_follows_its_update;
+mod a_qsrv_text_array_put_is_cut_before_its_conversion;
 mod acf_access_control_contexts;
 mod an_open_qsrv_monitor_ends_when_its_read_is_denied;
 mod b106_transform_refusal_is_status_one;

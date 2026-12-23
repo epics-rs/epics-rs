@@ -7494,12 +7494,18 @@ fn put_string_array_row<R: Record + ?Sized>(
         };
         return Ok(Ok(Converted::Stored(value)));
     }
-    // A scalar-held destination has `no_elements` 1, so `dbPut` clamps the
-    // request to its first element (`dbAccess.c:1359`) and converts only that.
-    let first = match texts {
-        [first, ..] if !record.field_stores_array(field) => Some(first),
-        _ => None,
+    // `dbPut` clamps the request to `no_elements` ahead of the converter
+    // (`dbAccess.c:1359`), so text past what the field holds cannot refuse it.
+    let scalar = !record.field_stores_array(field);
+    let held = if scalar {
+        1
+    } else {
+        record
+            .dbaddr_count(field)
+            .map_or(usize::MAX, |n| n as usize)
     };
+    let texts = &texts[..texts.len().min(held)];
+    let first = texts.first().filter(|_| scalar);
     if target == DbFieldType::Enum {
         // `putStringEnum` takes a field of one element (`dbConvert.c:1157`).
         let first = first.ok_or_else(|| {
@@ -7517,6 +7523,7 @@ fn put_string_array_row<R: Record + ?Sized>(
                 }
                 EpicsValue::StringArray(a) => EpicsValue::StringArray(
                     a.iter()
+                        .take(held)
                         .map(|s| cap_string_to_field_size(record, field, s.clone()))
                         .collect::<Vec<_>>()
                         .into(),
@@ -7612,16 +7619,9 @@ fn coerce_put_value_in_row<R: Record + ?Sized>(
     value: EpicsValue,
     row: PutRow,
 ) -> CaResult<Converted> {
-    // The ARRAY row first, so both counts of the SAME C routine have one owner:
-    // a scalar `String` and a `StringArray` into an array destination are both
-    // `dbPutConvertRoutine[DBR_STRING][target]` over `nRequest` elements
-    // (`dbAccess.c:1350` takes that arm for every `special(SPC_DBADDR)` field,
-    // whatever the count). Menu/DTYP/enum fields are never array destinations,
-    // so nothing below is shadowed.
-    let value = match put_string_array_row(record, field, target, value, row)? {
-        Ok(converted) => return Ok(converted),
-        Err(value) => value,
-    };
+    // The field's own type picks the converter before the count does. A menu
+    // and a device field have one rule in both of C's tables (`putStringMenu`
+    // is `cvt_st_menu`), so they are asked first, whatever `row` says.
     if let EpicsValue::String(s) = &value {
         // A DBF_DEVICE field validates against the record type's FULL device
         // menu — static `device()` lines PLUS runtime-contributed device
@@ -7646,6 +7646,12 @@ fn coerce_put_value_in_row<R: Record + ?Sized>(
             return super::resolve_menu_field_string(field, choices, target, &s.as_str_lossy())
                 .map(Converted::Stored);
         }
+    }
+    let value = match put_string_array_row(record, field, target, value, row)? {
+        Ok(converted) => return Ok(converted),
+        Err(value) => value,
+    };
+    if let EpicsValue::String(s) = &value {
         if target == DbFieldType::Enum {
             return super::resolve_enum_state_string(field, record, s).map(Converted::Stored);
         }

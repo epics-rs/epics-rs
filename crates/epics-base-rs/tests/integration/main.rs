@@ -105,6 +105,7 @@ mod a_string_put_to_a_local_enum_link_selects_the_state;
 mod a_subscription_takes_its_name_filters;
 mod a_swait_delay_ends_with_its_output_alone;
 mod a_syntax_error_is_located_by_its_token;
+mod a_text_array_put_is_cut_before_its_conversion;
 mod a_type_that_stores_its_link_moves_its_lock_set;
 mod aai_monitor_posts_from_its_own_copies;
 mod aao_constant_dol;

@@ -930,6 +930,7 @@ impl CaLinkResolver {
             &pv_name,
             CA_PRIORITY_DB_LINKS,
             pass.as_ref().map(|pass| pass.id),
+            None,
         );
         let channel = Arc::new(channel);
         let events = Arc::new(LinkEvents::new());

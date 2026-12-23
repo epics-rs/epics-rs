@@ -3624,6 +3624,7 @@ impl TransportEvent {
             | Self::CircuitUnresponsive { applied, .. }
             | Self::CircuitResponsive { applied, .. } => applied,
             Self::AccessRightsChanged(update) => &mut update.applied,
+            Self::ChannelCreated(created) => &mut created.applied,
             _ => return,
         };
         std::mem::replace(applied, applying().0).done();
@@ -3674,6 +3675,7 @@ pub(crate) struct ChannelCreated {
     pub(crate) priority: u8,
     /// The circuit the channel is now installed on.
     pub(crate) writer: DirectServerWriter,
+    pub(crate) applied: Applied,
 }
 
 /// Boxed in its event: inline, its `circuit` cost each monitor update

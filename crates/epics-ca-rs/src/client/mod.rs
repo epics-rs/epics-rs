@@ -310,7 +310,7 @@ impl OneShotChannelCache {
 
         // Legacy one-shot API has no priority knob — default (0).
         let channel = client
-            .create_channel_expanded(pv_name.clone(), 0, SearchReason::Initial, None)
+            .create_channel_expanded(pv_name.clone(), 0, SearchReason::Initial, None, None)
             .0;
         self.channels.insert(pv_name.clone(), channel.clone());
         self.order.push_back(pv_name);
@@ -1155,22 +1155,26 @@ impl CaClient {
             priority.min(99),
             SearchReason::Initial,
             None,
+            None,
         )
     }
 
     /// [`Self::create_channel_with_events`] for one of a database's links,
-    /// opened by `pass`.
+    /// opened by `pass`. `observer` is there before the search starts, and is
+    /// called with every state the channel takes (see [`state::ConnObserver`]).
     pub(crate) fn create_link_channel(
         &self,
         name: impl AsRef<[u8]>,
         priority: u8,
         pass: Option<u64>,
+        observer: Option<state::ConnObserver>,
     ) -> (CaChannel, broadcast::Receiver<ConnectionEvent>) {
         self.create_channel_expanded(
             expand_pv_name(name.as_ref()),
             priority,
             SearchReason::Link,
             pass,
+            observer,
         )
     }
 
@@ -1199,12 +1203,14 @@ impl CaClient {
         priority: u8,
         search: SearchReason,
         pass: Option<u64>,
+        observer: Option<state::ConnObserver>,
     ) -> (CaChannel, broadcast::Receiver<ConnectionEvent>) {
         // reserve the cid against the live-set. Released by the
         // coordinator at `DropChannel` (the single channel-removal site).
         let cid = self.cid_alloc.allocate();
-        let (conn_tx, conn_rx) =
+        let (mut conn_tx, conn_rx) =
             state::ConnEvents::new(16, monitor_queue_size(), self.callbacks.clone());
+        conn_tx.observer = observer;
         let conn_view = conn_tx.view();
 
         // A name `ca_create_channel` refuses never reaches the wire. The
@@ -5040,7 +5046,7 @@ async fn run_coordinator(
                         tracing::debug!(cid = ev.cid, "ignored duplicate CREATE_CHAN response");
                     }
                     TransportEvent::ChannelCreated(ev) => {
-                        let types::ChannelCreated { cid, sid, native_type, element_count, access, server_addr, priority, writer } = *ev;
+                        let types::ChannelCreated { cid, sid, native_type, element_count, access, server_addr, priority, writer, applied } = *ev;
                         if let Some(ch) = channels.get_mut(&cid) {
                             let reconnected = ch.last_connected_at.is_some();
                             // epics-base `16877577` parity: detect native
@@ -5180,6 +5186,7 @@ async fn run_coordinator(
                                 circuit: writer.io,
                             });
                         }
+                        applied.done();
                     }
                     // libca throws from `nciu::connect` and drops the whole
                     // circuit with every channel on it (`tcpiiu.cpp:588`);
@@ -7739,6 +7746,7 @@ mod receive_watchdog_delay_tests {
                     server_addr: addr,
                     priority: 0,
                     writer: DirectServerWriter::new(mpsc::unbounded_channel().0, circuit.clone()),
+                    applied: types::applying().0,
                 },
             )))
             .unwrap();
@@ -8165,6 +8173,7 @@ mod disconnect_transition_tests {
                 server_addr: addr(),
                 priority: 0,
                 writer: DirectServerWriter::new(mpsc::unbounded_channel().0, io.clone()),
+                applied: types::applying().0,
             }))
         };
         let a = types::CircuitIo::new();
@@ -10819,6 +10828,7 @@ mod review_race_tests {
             server_addr: addr(),
             priority: 0,
             writer: DirectServerWriter::new(mpsc::unbounded_channel().0, io.clone()),
+            applied: types::applying().0,
         }))
     }
 

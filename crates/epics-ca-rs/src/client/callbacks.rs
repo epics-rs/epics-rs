@@ -1369,13 +1369,17 @@ impl ChannelLane {
         self.queue(pending, true);
     }
 
-    /// Queue the state `change` makes of the one announced last.
-    pub(crate) fn announce(self: &Arc<Self>, change: impl FnOnce(ConnState) -> ConnState) {
+    /// Queue the state `change` makes of the one announced last, and return
+    /// it; `None` if it is the same.
+    pub(crate) fn announce(
+        self: &Arc<Self>,
+        change: impl FnOnce(ConnState) -> ConnState,
+    ) -> Option<ConnState> {
         let mut pending = self.lock();
         let before = pending.announced;
         let target = change(before);
         if target == before {
-            return;
+            return None;
         }
         pending.announced = target;
         let generation = self.generation.load(Ordering::Relaxed) + 1;
@@ -1394,12 +1398,18 @@ impl ChannelLane {
             && let Some(mark) = pending.mark.and_then(|seq| pending.find(seq))
         {
             mark.item = conn;
-            return;
+            return Some(target);
         }
         let seq = pending.push(conn);
         pending.cut = seq;
         pending.mark = Some(seq);
         self.queue(pending, false);
+        Some(target)
+    }
+
+    /// The state announced last, which the receivers may not have been sent.
+    pub(crate) fn announced(&self) -> ConnState {
+        self.lock().announced
     }
 
     /// Answer `reply` once the channel is connected and its receivers were

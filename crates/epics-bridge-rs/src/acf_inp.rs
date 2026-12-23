@@ -616,6 +616,8 @@ pub(crate) mod recording {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "pva-gateway")]
+    use epics_base_rs::server::access_security::AccessLevel;
     use epics_base_rs::server::access_security::{InpReading, parse_acf};
     use epics_base_rs::server::record::AlarmSeverity;
 
@@ -846,6 +848,28 @@ mod tests {
         );
         let text = PvField::Scalar(ScalarValue::String("x".into()));
         assert_eq!(cs(&nt(text, Some(0))), None, "no number, no reading");
+    }
+
+    /// A rule granted by a string input's number stops granting when the
+    /// string no longer holds one, and grants again once it does.
+    #[cfg(feature = "pva-gateway")]
+    #[test]
+    fn a_grant_ends_when_its_pva_input_stops_being_a_number() {
+        use epics_pva_rs::pvdata::{PvField, ScalarValue};
+        let config = parse_acf(
+            "ASG(DEFAULT) { INPA(\"x\") RULE(1, READ) RULE(1, WRITE) { CALC(\"A=1\") } }",
+        )
+        .unwrap();
+        let level_after = |text: &str| {
+            let update = nt(PvField::Scalar(ScalarValue::String(text.into())), Some(0));
+            config.deliver_input(b"DEFAULT", 0, nt_event(&update).unwrap());
+            config.check_access_asl("DEFAULT", "h", "u", 1)
+        };
+        assert_eq!(level_after("0"), AccessLevel::Read);
+        assert_eq!(level_after("1"), AccessLevel::ReadWrite);
+        assert_eq!(level_after("off"), AccessLevel::Read);
+        assert_eq!(level_after("1"), AccessLevel::ReadWrite);
+        assert_eq!(level_after(""), AccessLevel::Read);
     }
 
     /// p4p's number is `float(value or 0.0)` of what its client makes of the

@@ -307,11 +307,12 @@ pub fn render_r3(
 /// Append a rendered report section to `path`, creating it if absent.
 /// Mirrors C's open-append-write-close per report (`gateServer.cc:689`).
 pub fn append_report(path: &Path, section: &str) -> std::io::Result<()> {
-    let mut file = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path)?;
-    file.write_all(section.as_bytes())
+        .open(path)
+        .and_then(|mut file| file.write_all(section.as_bytes()))
+        .map_err(|e| crate::error::file_error(path, e))
 }
 
 #[cfg(test)]
@@ -473,5 +474,21 @@ mod tests {
         );
         assert!(out.contains("access security rules are installed."));
         assert!(out.contains("(no UAG/HAG/ASG defined)"));
+    }
+
+    /// A report file that cannot be opened, or written once open, is named in
+    /// the error.
+    #[test]
+    fn a_report_file_that_cannot_be_written_is_named_in_the_error() {
+        let dir = tempfile::tempdir().expect("temp");
+        let mut unwritable = vec![dir.path().to_path_buf(), dir.path().join("absent/report")];
+        if cfg!(target_os = "linux") {
+            unwritable.push("/dev/full".into());
+        }
+        for path in unwritable {
+            let written = append_report(&path, "a report");
+            let error = written.expect_err("an unwritable report file").to_string();
+            assert!(error.contains(&path.display().to_string()), "{error}");
+        }
     }
 }

@@ -11,7 +11,7 @@
 //! search for an unknown name triggers an upstream subscription, and the
 //! PV is added to the shadow database only after the upstream IOC
 //! responds. This is implemented by `GatewayServer::install_search_resolver`
-//! (see `server.rs`), which installs a `PvDatabase::set_search_resolver`
+//! (see `server.rs`), which installs a `PvDatabase::set_whole_name_resolver`
 //! hook — the epics-rs equivalent of C++ ca-gateway's
 //! `gateServer::pvExistTest()`.
 //!

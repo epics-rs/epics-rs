@@ -8,8 +8,9 @@
 //! C's. The exit callbacks running are the one difference from C left (user
 //! decision 2026-10-17).
 //!
-//! One owner answers each signal. An [`IocApplication`] answers both; a
-//! server run without one answers them itself ([`application_owns`]). A
+//! One owner answers each signal. An [`IocApplication`] answers both, as does
+//! a program that calls [`set_application_owns`]; a server run without either
+//! answers them itself ([`application_owns`]). A
 //! SIGTERM drain, when configured, takes SIGTERM from either through a
 //! [`TerminateClaim`].
 //!
@@ -52,14 +53,35 @@ pub fn received() -> Option<ShutdownSignal> {
 
 static APPLICATION: AtomicBool = AtomicBool::new(false);
 
-/// Whether an `IocApplication` is answering SIGTERM and SIGINT, so a server
-/// it runs must install nothing for them.
+/// Whether the application is answering SIGTERM and SIGINT, so a server it
+/// runs must install nothing for them.
 pub fn application_owns() -> bool {
     APPLICATION.load(Ordering::Acquire)
 }
 
-pub(crate) fn set_application_owns() {
+/// Answer SIGTERM and SIGINT in the application from here on, with [`recv`]
+/// and then [`exit_if_received`].
+pub fn set_application_owns() {
     APPLICATION.store(true, Ordering::Release);
+}
+
+/// Give both signals their default action back, so that the next one ends the
+/// process at once. One that is ignored stays so. Does nothing on a target
+/// without POSIX signals.
+pub fn restore_default_action() {
+    #[cfg(all(unix, tokio_backend))]
+    for sig in [ShutdownSignal::Terminate, ShutdownSignal::Interrupt] {
+        // SAFETY: a query into a local, and a disposition that runs no code
+        // of ours.
+        unsafe {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig.number(), std::ptr::null(), &mut now) == 0
+                && now.sa_sigaction != libc::SIG_IGN
+            {
+                libc::signal(sig.number(), libc::SIG_DFL);
+            }
+        }
+    }
 }
 
 static CLAIMS: AtomicUsize = AtomicUsize::new(0);

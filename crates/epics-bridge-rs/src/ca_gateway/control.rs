@@ -27,7 +27,7 @@
 //! therefore collapse to a single action, and a burst of different flags
 //! runs in main-loop order, not client write order.
 
-// RTEMS-EXEC-MODEL-ALLOW(2): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(3): checked - these run and pass in the exec-backend
 // suite.
 
 use std::sync::Arc;
@@ -36,12 +36,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use epics_base_rs::error::DbStatus;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::pv::{PvWrite, WriteContext, WriteForward, WriteHook, forward_at_once};
-use epics_base_rs::types::EpicsValue;
+use epics_base_rs::types::{DbFieldType, EpicsValue};
 use tokio::sync::Notify;
 
 #[cfg(tokio_backend)]
 use super::command::CommandHandler;
 use super::command::GatewayCommand;
+use super::stats::{OwnPvInfo, publish_own_pv};
 
 /// The control action a flag PV triggers when written with a positive
 /// value. Mirrors C `gateServer::processStat`'s flag fan-out.
@@ -57,9 +58,21 @@ pub enum ControlTrigger {
     Report3,
     /// `newAsFlag` → reload access security + pvlist (C `newAs`).
     NewAs,
-    /// `quitFlag` → graceful gateway shutdown.
+    /// `quitFlag` → graceful gateway shutdown; a supervisor starts the next.
     Quit,
-    /// `quitServerFlag` → graceful gateway shutdown (server stop).
+    /// `quitServerFlag` → graceful gateway shutdown, the supervisor's too.
+    QuitServer,
+}
+
+/// How a gateway that ran without an error ended, for its supervisor
+/// (`GatewayServer::run_to_end`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunEnd {
+    /// This gateway ended, by `quitFlag` or of itself: C's parent forks the
+    /// next one.
+    Quit,
+    /// `quitServerFlag`, SIGTERM, SIGINT or a `ShutdownHandle` asked for the
+    /// end: no gateway follows.
     QuitServer,
 }
 
@@ -85,12 +98,16 @@ pub struct ControlFlags {
     report2: AtomicBool,
     report3: AtomicBool,
     new_as: AtomicBool,
-    quit: AtomicBool,
+    pub(super) quit: AtomicBool,
     quit_server: AtomicBool,
+    /// Whether the end the owner asked for is `quitServerFlag`'s.
+    ends_server: AtomicBool,
     /// Wakes the owner when any flag is raised. A `notify_one` permit is
     /// retained if the owner is not currently waiting, so no raise that
     /// lands mid-drain is lost — the owner re-drains on the next pass.
     wake: Notify,
+    /// Tells a reload the owner waits for that a quit was put.
+    quit_put: Notify,
 }
 
 impl ControlFlags {
@@ -104,7 +121,9 @@ impl ControlFlags {
             new_as: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             quit_server: AtomicBool::new(false),
+            ends_server: AtomicBool::new(false),
             wake: Notify::new(),
+            quit_put: Notify::new(),
         }
     }
 
@@ -128,6 +147,28 @@ impl ControlFlags {
     fn raise(&self, trigger: ControlTrigger) {
         self.cell(trigger).store(true, Ordering::Relaxed);
         self.wake.notify_one();
+        if matches!(trigger, ControlTrigger::Quit | ControlTrigger::QuitServer) {
+            self.quit_put.notify_waiters();
+        }
+    }
+
+    /// Returns once a quit is put, or at once with one the owner has yet to
+    /// take.
+    #[cfg(tokio_backend)]
+    pub(super) async fn quit_put(&self) {
+        let put = self.quit_put.notified();
+        if !self.quit.load(Ordering::Relaxed) && !self.quit_server.load(Ordering::Relaxed) {
+            put.await;
+        }
+    }
+
+    /// What the owner's shutdown signal asks for, once it was given.
+    pub(super) fn run_end(&self) -> RunEnd {
+        if self.ends_server.load(Ordering::Acquire) {
+            RunEnd::QuitServer
+        } else {
+            RunEnd::Quit
+        }
     }
 
     /// The full PV name for a control flag suffix under this prefix.
@@ -136,33 +177,30 @@ impl ControlFlags {
     }
 }
 
-/// Flag PV suffix → trigger mapping. The suffixes match C's stat PV base
+/// Flag PV suffix, description and trigger. The suffixes match C's stat PV base
 /// names (`gateServer.h:136-147`); published as `<prefix><suffix>`.
-const CONTROL_FLAGS: &[(&str, ControlTrigger)] = &[
-    ("commandFlag", ControlTrigger::CommandFile),
-    ("report1Flag", ControlTrigger::Report1),
-    ("report2Flag", ControlTrigger::Report2),
-    ("report3Flag", ControlTrigger::Report3),
-    ("newAsFlag", ControlTrigger::NewAs),
-    ("quitFlag", ControlTrigger::Quit),
-    ("quitServerFlag", ControlTrigger::QuitServer),
+const CONTROL_FLAGS: &[(&str, &str, ControlTrigger)] = &[
+    ("commandFlag", "Command Flag", ControlTrigger::CommandFile),
+    ("report1Flag", "Report 1 Flag", ControlTrigger::Report1),
+    ("report2Flag", "Report 2 Flag", ControlTrigger::Report2),
+    ("report3Flag", "Report 3 Flag", ControlTrigger::Report3),
+    ("newAsFlag", "New AS Flag", ControlTrigger::NewAs),
+    ("quitFlag", "Quit Flag", ControlTrigger::Quit),
+    (
+        "quitServerFlag",
+        "Quit Server Flag",
+        ControlTrigger::QuitServer,
+    ),
 ];
 
-/// Whether a written value is "positive" — the C trigger condition
-/// (`processStat` acts only on `val > 0`, `gateServer.cc:1838-1875`).
-/// A zero or negative write (including the owner's own reset to 0) is a
-/// no-op, so resetting the flag does not re-trigger.
-fn is_positive(v: &EpicsValue) -> bool {
-    match v {
-        EpicsValue::Short(n) => *n > 0,
-        EpicsValue::Long(n) => *n > 0,
-        EpicsValue::Char(n) => *n > 0,
-        EpicsValue::Enum(n) => *n > 0,
-        EpicsValue::Int64(n) => *n > 0,
-        EpicsValue::UInt64(n) => *n > 0,
-        EpicsValue::Float(x) => *x > 0.0,
-        EpicsValue::Double(x) => *x > 0.0,
-        _ => false,
+/// The number `value` puts to a flag PV, by the rule a scalar put to a
+/// DBF_DOUBLE field has (`c_parse::put_string`). C's gdd reads a string as hex
+/// where it is no decimal, so that "abc" raises a flag there.
+fn put_number(value: &EpicsValue) -> Option<f64> {
+    match value.head(1).get_convert(DbFieldType::Double).ok()? {
+        EpicsValue::Double(number) => Some(number),
+        EpicsValue::DoubleArray(numbers) => numbers.first().copied(),
+        _ => None,
     }
 }
 
@@ -172,15 +210,18 @@ fn is_positive(v: &EpicsValue) -> bool {
 /// re-raises.
 fn control_write_hook(trigger: ControlTrigger, flags: Arc<ControlFlags>) -> WriteHook {
     Arc::new(move |write: PvWrite, _ctx: WriteContext| {
-        let trigger = trigger;
         let flags = flags.clone();
         Box::pin(async move {
+            let number = match &write {
+                PvWrite::Value(value) => put_number(value).ok_or(DbStatus::CAS_BAD_TYPE)?,
+                PvWrite::AlarmAck(..) => 0.0,
+            };
             // `gateStat::write` completes at once (S_casApp_success). An
             // alarm acknowledgement is no value to it: `smartCopy` refuses the
             // ack gdd (gddAppTable.cc:532-538), so the stat is processed again
             // with the value it holds, which a flag PV here holds at zero.
             let raise: WriteForward = forward_at_once(move |done| {
-                if matches!(&write, PvWrite::Value(value) if is_positive(value)) {
+                if number > 0.0 {
                     flags.raise(trigger);
                 }
                 if let Some(done) = done {
@@ -198,16 +239,14 @@ fn control_write_hook(trigger: ControlTrigger, flags: Arc<ControlFlags>) -> Writ
 /// (stats disabled). Returns the shared [`ControlFlags`] the owner task
 /// drains (and the hooks raise into).
 ///
-/// Registered with a permissive (default) access decision, matching the
-/// other Rust stat PVs; site ACLs can still gate them through the
-/// `.pvlist`/ACF that governs every served name.
+/// They carry no access check of their own: a gateway's clients reach them
+/// through served PVs, which have it (`UpstreamManager::serve_own`).
 pub async fn publish_control_pvs(db: &PvDatabase, prefix: &str) -> Option<Arc<ControlFlags>> {
     if prefix.is_empty() {
         return None;
     }
     let flags = Arc::new(ControlFlags::new(prefix.to_string()));
-    for (suffix, trigger) in CONTROL_FLAGS {
-        let pv = format!("{prefix}{suffix}");
+    for (suffix, desc, trigger) in CONTROL_FLAGS {
         let hook = control_write_hook(*trigger, flags.clone());
         // C ca-gateway creates the control flag PVs (statCommandFlag /
         // statReport1..3Flag / statNewAsFlag / statQuitFlag /
@@ -217,16 +256,13 @@ pub async fn publish_control_pvs(db: &PvDatabase, prefix: &str) -> Option<Arc<Co
         // NOT the write-disabled string `gateStatDesc`. Register as Double
         // so the native type seen at CREATE_CHANNEL matches C (same
         // contract stats.rs:246-250 enforces for the gateStat aliases).
-        if let Err(e) = db
-            .add_pv_with_hooks(&pv, EpicsValue::Double(0.0), hook, None)
-            .await
-        {
-            tracing::warn!(
-                pv = %pv,
-                error = %e,
-                "ca_gateway control: pre-register skipped (name already in use)"
-            );
-        }
+        publish_own_pv(
+            db,
+            &format!("{prefix}{suffix}"),
+            EpicsValue::Double(0.0),
+            OwnPvInfo::count(desc),
+            hook,
+        );
     }
     Some(flags)
 }
@@ -242,8 +278,11 @@ pub async fn publish_control_pvs(db: &PvDatabase, prefix: &str) -> Option<Arc<Co
 /// Each `swap(false)` consumes-and-collapses the flag (duplicate writes
 /// that arrived before this pass become one action), and after each action
 /// the flag PV is reset to zero. `quit`/`quitServer` are checked LAST, so a
-/// quit raised in the same pass as a report/reload never pre-empts those
-/// earlier flags; once consumed it fires `shutdown` and the owner exits.
+/// quit raised in the same pass as a report never pre-empts it; once consumed
+/// it fires `shutdown` and the owner exits. A reload is given up for a quit,
+/// one put in the same pass too: its lookups may take a name service any time,
+/// and the gateway ends. Of the two put in one pass `quitServerFlag` counts, so
+/// no gateway is started that was asked to stay away.
 pub fn spawn_control_owner(
     reactor: &epics_base_rs::runtime::task::Reactor,
     flags: Arc<ControlFlags>,
@@ -252,6 +291,7 @@ pub fn spawn_control_owner(
     command_path: Option<std::path::PathBuf>,
     shutdown: Arc<Notify>,
 ) -> epics_base_rs::runtime::task::TaskHandle<()> {
+    let handler = handler.until_quit(flags.clone());
     reactor.spawn(async move {
         loop {
             flags.wake.notified().await;
@@ -296,6 +336,7 @@ pub fn spawn_control_owner(
                     quit_server,
                     "ca-gateway-rs: shutdown requested via control PV"
                 );
+                flags.ends_server.store(quit_server, Ordering::Release);
                 // The run loop performs the actual teardown.
                 shutdown.notify_one();
                 return;
@@ -368,18 +409,62 @@ mod tests {
         .await
     }
 
-    /// is_positive matches C's `val > 0` trigger condition across the
-    /// numeric DBR types, and a zero/negative write (the owner's reset)
-    /// is inert so it never re-triggers.
-    #[test]
-    fn positive_write_triggers_only_above_zero() {
-        assert!(is_positive(&EpicsValue::Long(1)));
-        assert!(is_positive(&EpicsValue::Double(0.5)));
-        assert!(is_positive(&EpicsValue::Short(2)));
-        assert!(!is_positive(&EpicsValue::Long(0)));
-        assert!(!is_positive(&EpicsValue::Long(-1)));
-        assert!(!is_positive(&EpicsValue::Double(0.0)));
-        assert!(!is_positive(&EpicsValue::String("1".into())));
+    /// A put to any flag PV raises its flag where it reads as a number above
+    /// zero, whatever type the client puts, the string of a plain `caput`
+    /// among them; one with no number to read is refused.
+    #[tokio::test]
+    async fn a_put_raises_its_flag_by_the_number_it_reads_as() {
+        use EpicsValue::*;
+        let db = PvDatabase::new();
+        let flags = publish_control_pvs(&db, "gw:").await.unwrap();
+        let raised = [
+            String("1".into()),
+            String(" 0.5".into()),
+            Short(2),
+            UShort(40_000),
+            Long(1),
+            ULong(3_000_000_000),
+            Int64(1),
+            UInt64(1),
+            Char(1),
+            UChar(200),
+            Enum(1),
+            Float(0.5),
+            Double(0.5),
+            DoubleArray(vec![1.0, 0.0].into()),
+            CharArray(vec![1, 0].into()),
+            StringArray(vec!["1".into(), "on".into()].into()),
+        ];
+        let inert = [
+            String("0".into()),
+            String("-1".into()),
+            String("".into()),
+            UShort(0),
+            Long(-1),
+            Double(0.0),
+            Double(f64::NAN),
+            DoubleArray(vec![0.0, 1.0].into()),
+        ];
+        let refused = [
+            String("on".into()),
+            String("abc".into()),
+            String(" ".into()),
+            DoubleArray(vec![].into()),
+        ];
+        for (suffix, _, trigger) in CONTROL_FLAGS {
+            let pv = db.find_pv(format!("gw:{suffix}")).unwrap();
+            for (values, want) in [
+                (&raised[..], (true, true)),
+                (&inert[..], (true, false)),
+                (&refused[..], (false, false)),
+            ] {
+                for value in values {
+                    let taken = fire(&pv, value.clone()).await.is_ok();
+                    let raised = flags.cell(*trigger).swap(false, Ordering::Relaxed);
+                    assert_eq!((taken, raised), want, "{suffix} {value:?}");
+                }
+            }
+        }
     }
 
     /// Every control flag PV is registered as DBR_DOUBLE, matching C
@@ -393,7 +478,7 @@ mod tests {
         publish_control_pvs(&db, "gw:")
             .await
             .expect("non-empty prefix publishes control PVs");
-        for (suffix, _) in CONTROL_FLAGS {
+        for (suffix, ..) in CONTROL_FLAGS {
             let name = format!("gw:{suffix}");
             assert!(
                 matches!(db.get_pv(&name), Ok(EpicsValue::Double(v)) if v == 0.0),
@@ -413,7 +498,7 @@ mod tests {
             .expect("non-empty prefix publishes control PVs");
 
         // Every flag PV is registered and readable (initial 0).
-        for (suffix, _) in CONTROL_FLAGS {
+        for (suffix, ..) in CONTROL_FLAGS {
             let name = format!("gw:{suffix}");
             assert!(
                 db.find_pv(&name).is_some(),
@@ -484,37 +569,45 @@ mod tests {
     }
 
     #[cfg(tokio_backend)]
-    /// a quit flag fires the shutdown Notify and stops the owner.
+    /// A quit flag fires the shutdown Notify and stops the owner; the
+    /// supervisor ends too only when `quitServerFlag` is among those put.
     #[tokio::test]
     async fn quit_trigger_signals_shutdown() {
-        let db = Arc::new(PvDatabase::new());
-        let flags = publish_control_pvs(&db, "gw:").await.unwrap();
+        for (put, end) in [
+            (vec!["gw:quitFlag"], RunEnd::Quit),
+            (vec!["gw:quitServerFlag"], RunEnd::QuitServer),
+            (vec!["gw:quitServerFlag", "gw:quitFlag"], RunEnd::QuitServer),
+        ] {
+            let db = Arc::new(PvDatabase::new());
+            let flags = publish_control_pvs(&db, "gw:").await.unwrap();
+            for name in &put {
+                let pv = db.find_pv(name).unwrap();
+                fire(&pv, EpicsValue::Long(1)).await.unwrap();
+            }
 
-        let cache = Arc::new(RwLock::new(PvCache::new()));
-        let pvlist = Arc::new(ArcSwap::from_pointee(PvList::new()));
-        let access = Arc::new(AccessSlot::new(AccessConfig::allow_all()));
-        let handler = CommandHandler::new(cache, pvlist, access, None, None);
-        let shutdown = Arc::new(Notify::new());
-        let owner = spawn_control_owner(
-            &crate::test_reactor(),
-            flags.clone(),
-            handler,
-            db.clone(),
-            None,
-            shutdown.clone(),
-        );
+            let cache = Arc::new(RwLock::new(PvCache::new()));
+            let pvlist = Arc::new(ArcSwap::from_pointee(PvList::new()));
+            let access = Arc::new(AccessSlot::new(AccessConfig::allow_all()));
+            let handler = CommandHandler::new(cache, pvlist, access, None, None);
+            let shutdown = Arc::new(Notify::new());
+            let owner = spawn_control_owner(
+                &crate::test_reactor(),
+                flags.clone(),
+                handler,
+                db.clone(),
+                None,
+                shutdown.clone(),
+            );
 
-        let pv = db.find_pv("gw:quitFlag").unwrap();
-        fire(&pv, EpicsValue::Long(1)).await.unwrap();
-
-        // shutdown must be notified within a bounded wait.
-        let notified = tokio::time::timeout(std::time::Duration::from_secs(2), shutdown.notified())
-            .await
-            .is_ok();
-        assert!(notified, "quit flag must fire the shutdown Notify");
-
-        // The owner task exits after a quit.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), owner).await;
+            tokio::time::timeout(fact_budget::FACT_BUDGET, shutdown.notified())
+                .await
+                .unwrap_or_else(|_| panic!("{put:?} must fire the shutdown Notify"));
+            assert_eq!(flags.run_end(), end, "{put:?}");
+            tokio::time::timeout(fact_budget::FACT_BUDGET, owner)
+                .await
+                .unwrap_or_else(|_| panic!("{put:?} must end the owner"))
+                .unwrap();
+        }
     }
 
     #[cfg(tokio_backend)]
@@ -675,5 +768,94 @@ mod tests {
 
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), owner).await;
         let _ = std::fs::remove_file(&report_path);
+    }
+
+    /// A quit waits for no reload that a name service holds, whether it looks
+    /// up an access file's hosts or a pvlist's, or waits for the reload of a
+    /// signal that does, and whether the quit is put with it or later. What is
+    /// given up is given up whole: no new pvlist under the old access rules.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_quit_waits_for_no_held_reload() {
+        use epics_base_rs::server::access_security::AS_OFFLOAD;
+        let dir = tempfile::tempdir().unwrap();
+        let (acf, pvlist) = (dir.path().join("gw.access"), dir.path().join("gw.pvlist"));
+        let commands = dir.path().join("gw.command");
+        std::fs::write(&acf, "ASG(DEFAULT) { RULE(1,READ) }").unwrap();
+        std::fs::write(&commands, "AS\n").unwrap();
+        for held in ["access file", "pvlist", "signal's reload"] {
+            // The host of a DENY FROM is what a pvlist's reload waits for.
+            let deny = if held == "pvlist" {
+                "OLD DENY FROM 192.0.2.1\n"
+            } else {
+                ""
+            };
+            std::fs::write(&pvlist, format!(".* ALLOW\n{deny}")).unwrap();
+            for trigger in [ControlTrigger::NewAs, ControlTrigger::CommandFile] {
+                for together in [true, false] {
+                    // One blocking thread, so a held one holds the read of a
+                    // pvlist and its host lookups.
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .max_blocking_threads(1)
+                        .build()
+                        .unwrap();
+                    let (release, wait) = std::sync::mpsc::channel::<()>();
+                    let wait = Arc::new(std::sync::Mutex::new(wait));
+                    let hold = move || {
+                        let _ = wait.lock().unwrap().recv();
+                    };
+                    runtime.block_on(async {
+                        if held == "pvlist" {
+                            tokio::task::spawn_blocking(hold);
+                        } else {
+                            for _ in 0..4 {
+                                AS_OFFLOAD.spawn(hold.clone()).unwrap();
+                            }
+                        }
+                        let db = Arc::new(PvDatabase::new());
+                        let flags = publish_control_pvs(&db, "gw:").await.unwrap();
+                        let served = Arc::new(ArcSwap::from_pointee(PvList::new()));
+                        let handler = CommandHandler::new(
+                            Arc::new(RwLock::new(PvCache::new())),
+                            served.clone(),
+                            Arc::new(AccessSlot::new(AccessConfig::allow_all())),
+                            Some(pvlist.clone()),
+                            Some(acf.clone()),
+                        );
+                        let by_signal = handler.clone();
+                        let mut by_signal =
+                            std::pin::pin!(by_signal.dispatch(GatewayCommand::ReloadAccess));
+                        if held == "signal's reload" {
+                            assert!(futures_util::poll!(&mut by_signal).is_pending());
+                        }
+                        let shutdown = Arc::new(Notify::new());
+                        let _owner = spawn_control_owner(
+                            &crate::test_reactor(),
+                            flags.clone(),
+                            handler,
+                            db,
+                            Some(commands.clone()),
+                            shutdown.clone(),
+                        );
+                        flags.raise(trigger);
+                        while !together && flags.cell(trigger).load(Ordering::Relaxed) {
+                            tokio::task::yield_now().await;
+                        }
+                        flags.raise(ControlTrigger::Quit);
+                        tokio::time::timeout(fact_budget::FACT_BUDGET, shutdown.notified())
+                            .await
+                            .unwrap_or_else(|_| {
+                                panic!("{held}, {trigger:?}, together {together}: no stop")
+                            });
+                        assert!(
+                            served.load().entries().is_empty(),
+                            "{held}, {trigger:?}, together {together}: half a reload"
+                        );
+                    });
+                    drop(release);
+                }
+            }
+        }
     }
 }

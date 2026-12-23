@@ -4,7 +4,7 @@
 use super::{
     ChannelName, FilterChain, FilterParseError, parse_channel_name, try_parse_filter_chain,
 };
-use crate::server::database::PvDatabase;
+use crate::server::database::{PvDatabase, PvEntry};
 use crate::types::{DbFieldType, EpicsValue};
 
 /// A channel `dbChannelCreate` returned non-NULL for.
@@ -109,16 +109,59 @@ pub(crate) fn db_channel_create_unreported(
     raw: &[u8],
 ) -> Result<DbChannel, ChannelCreateError> {
     let name = parse_channel_name(raw);
-    // An undotted `REC$` is the port's record-level long string, which C
-    // refuses (see `split_channel_name`); its `$` is the caller's to judge.
-    let probe = if name.string_view && !raw.contains(&b'.') {
-        name.record_path.as_slice()
+    let registered = db.simple_pv_bytes(raw);
+    if registered.as_ref().is_some_and(|pv| pv.has_whole_name()) {
+        return Ok(DbChannel {
+            name: ChannelName {
+                record: raw.into(),
+                record_path: raw.to_vec(),
+                string_view: false,
+                json_suffix: None,
+                ..name
+            },
+            chain: FilterChain::new(),
+        });
+    }
+    let resolved = if name.record_path.len() == raw.len() {
+        registered.is_some() || db.resolve_record_channel(raw)
+    } else if name.string_view && !raw.contains(&b'.') {
+        // An undotted `REC$` is the port's record-level long string, which C
+        // refuses (see `split_channel_name`); its `$` is the caller's to judge.
+        db.resolve_channel_create(&name.record_path)
     } else {
-        raw
+        db.resolve_channel_create(raw)
     };
-    if !db.resolve_channel_create(probe) {
+    if !resolved {
         return Err(ChannelCreateError::NotFound);
     }
+    with_filters(name)
+}
+
+/// [`db_channel_create`] of the channel `raw` a server found `entry` for,
+/// `name` being `raw` as that lookup read it.
+pub(crate) fn db_channel_create_at(
+    db: &PvDatabase,
+    raw: &[u8],
+    entry: &PvEntry,
+    name: ChannelName,
+) -> Result<DbChannel, ChannelCreateError> {
+    let resolved = match entry {
+        PvEntry::Simple(_) => true,
+        PvEntry::Record(_) if raw.contains(&b'.') => db.resolve_channel_create(raw),
+        // An undotted `REC$` is the port's record-level long string, as above.
+        PvEntry::Record(_) => db.resolve_record_channel(&name.record_path),
+    };
+    let channel = match resolved {
+        true => with_filters(name),
+        false => Err(ChannelCreateError::NotFound),
+    };
+    if let Err(e) = &channel {
+        e.report();
+    }
+    channel
+}
+
+fn with_filters(name: ChannelName) -> Result<DbChannel, ChannelCreateError> {
     let chain = match name.json_suffix.as_deref() {
         Some(json) => try_parse_filter_chain(json).map_err(ChannelCreateError::Filter)?,
         None => FilterChain::new(),

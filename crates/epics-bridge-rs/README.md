@@ -103,21 +103,29 @@ CLI options:
 
 | Option | Description |
 |--------|-------------|
-| `--pvlist <FILE>` | Path to `.pvlist` access list |
-| `--access <FILE>` | Path to `.access` ACF file |
+| `--pvlist <FILE>` | Path to `.pvlist` access list (default: `gateway.pvlist` in the working directory, if there is one) |
+| `--access <FILE>` | Path to `.access` ACF file (default: `gateway.access` in the working directory, if there is one), which governs the served PVs and the gateway's own stat and control PVs; without one every read is allowed and every put refused |
 | `--preload <FILE>` | Pre-subscribe upstream PVs (one per line) |
 | `--putlog <FILE>` | Put-event audit log file |
+| `--putlog-all` | Log every write attempt with its outcome; a client is told it may write each PV it may read, and a refused put ends `ECA_PUTFAIL` |
 | `--port <N>` | CA server port; omitted takes `EPICS_CAS_SERVER_PORT`, then `EPICS_CA_SERVER_PORT`, then 5064; 0 binds an ephemeral port |
-| `--read-only` | Reject all client puts |
+| `--read-only` | Reject all client puts, those to the control PVs too |
 | `--no-stats` | Disable `gateway:*` stats PVs |
 | `--stats-prefix <S>` | Stats PV namespace, `:` added (default the host name, falling back to `gateway`) |
 | `--heartbeat-interval <N>` | Heartbeat counter period (s; 0 = disable) |
 | `--cleanup-interval <N>` | Cache eviction sweep period (s) |
 | `--stats-interval <N>` | Stats refresh period (s) |
-| `--supervised` | Run under NRESTARTS auto-restart supervisor |
+| `--supervised` | Run under NRESTARTS auto-restart supervisor: a put to `quitFlag` starts the next gateway, `quitServerFlag` ends the supervisor too |
 | `--max-restarts <N>` | Max restarts in window (default 10) |
 | `--restart-window <N>` | Restart window in seconds (default 600) |
 | `--restart-delay <N>` | Delay between restarts in seconds (default 10) |
+
+Under `EVALUATION ORDER DENY, ALLOW` an `ALLOW` or `ALIAS` overrides a `DENY`
+if it matches the shortest spelling of the channel (`X.VAL`, `X.VAL$`,
+`X.VAL$[0:1]`) that the `DENY` matches, or a longer one, so `.* DENY` with
+`X\.VAL ALLOW` serves `X.VAL` and `X.VAL[0:1]`. A `DENY` of a longer spelling
+than any `ALLOW` or `ALIAS` matches keeps that one refused, and a name with a
+`$` always needs a rule that matches the `$`.
 
 ### Status
 
@@ -125,11 +133,12 @@ Working skeleton with:
 - ✅ Full `.pvlist` parser (ALLOW/DENY/ALIAS, regex backreferences)
 - ✅ ACF integration via `epics-base-rs`, including `INP`/`CALC` rules: startup
   and `AS` reloads wait until each input has its first reading or 4 s pass, as
-  `gateAsCa` does
+  `gateAsCa` does. `AS` puts the access file and the `.pvlist` in force as
+  one: with either unreadable or broken, both stay as they were
 - ✅ 5-state FSM PV cache with timeout-based cleanup
 - ✅ Upstream client (subscribe/get/put) wired to `epics-ca-rs`
 - ✅ Downstream server hosting a shadow `PvDatabase`
-- ✅ Lazy on-demand search resolution via `PvDatabase::set_search_resolver` hook (no preload required)
+- ✅ Lazy on-demand search resolution via `PvDatabase::set_whole_name_resolver` hook (no preload required)
 - ✅ Per-host connection tracking via `CaServer::connection_events` broadcast
 - ✅ SIGUSR1 signal handler for runtime command file processing (Unix)
 - ✅ Statistics PVs published by the gateway itself

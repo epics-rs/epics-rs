@@ -24,6 +24,7 @@ use std::hash::Hash;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU64;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,30 +32,35 @@ use arc_swap::ArcSwap;
 use epics_base_rs::runtime::task::{Period, Reactor};
 use epics_base_rs::server::database::{Lookup, PvDatabase};
 use epics_base_rs::types::RecordName;
+use futures_util::StreamExt;
 use tokio::sync::{RwLock, watch};
 
 use crate::error::BridgeResult;
 #[cfg(tokio_backend)]
 use crate::match_lane::MatchLane;
+#[cfg(tokio_backend)]
+use epics_ca_rs::client::channel_name_is_creatable;
 
 use super::access::{AccessConfig, AccessSlot};
 use super::beacon::BeaconAnomaly;
 use super::cache::{CacheTimeouts, PvCache};
-// `CommandHandler` (the control-PV command owner) is used on all targets;
-// `GatewayCommand` is referenced only by the cfg(unix) signal handler, so
-// importing it unconditionally is an unused import on non-Unix.
 #[cfg(tokio_backend)]
 use super::command::CommandHandler;
-#[cfg(unix)]
-use super::command::GatewayCommand;
+use super::control::RunEnd;
 #[cfg(tokio_backend)]
 use super::downstream::DownstreamServer;
 use super::putlog::{PutLog, PutLogScope};
 use super::pvlist::{PvList, PvListMatch};
 use super::stats::Stats;
 #[cfg(tokio_backend)]
+use super::upstream::AbortOnDrop;
+#[cfg(tokio_backend)]
 use super::upstream::UpstreamManager;
 use super::upstream::UpstreamManagerConfig;
+
+/// How many preload names are connected at once: each has its own connect
+/// timeout, which the searches of a longer list would use up.
+const PRELOAD_AT_ONCE: usize = 1000;
 
 /// Whether the gateway caches upstream values or forwards each read.
 ///
@@ -86,12 +92,24 @@ pub enum CacheMode {
     NoCache,
 }
 
-/// Each key's work while it runs, on a task of its own so a lookup that
+/// Each key's work until it ends, on a task of its own so a lookup that
 /// stops waiting for it does not end it, and joined by every lookup of the
 /// key meanwhile.
 struct Joined<K, T> {
-    running: parking_lot::Mutex<HashMap<K, watch::Receiver<Option<T>>>>,
+    running: parking_lot::Mutex<HashMap<K, JoinedWork<T>>>,
 }
+
+struct JoinedWork<T> {
+    /// Until one of its lookups starts it, which each does past its first
+    /// poll, so it waits for none that is not polled again.
+    unstarted: Option<Unstarted<T>>,
+    outcome: watch::Receiver<Option<T>>,
+}
+
+type Unstarted<T> = (
+    watch::Sender<Option<T>>,
+    Pin<Box<dyn Future<Output = T> + Send>>,
+);
 
 impl<K, T> Default for Joined<K, T> {
     fn default() -> Self {
@@ -106,22 +124,56 @@ where
     K: Hash + Eq + Clone + Send + 'static,
     T: Clone + Send + Sync + 'static,
 {
-    /// The outcome of the work already running for `key`, else of `work`,
-    /// spawned on `reactor`; `None` if its task ended without one.
-    async fn join(
+    /// The outcome of the work `key` has, else of what `work` gives, spawned
+    /// on `reactor`; `None` if it gives none, or its task ended without an
+    /// outcome.
+    ///
+    /// It is spawned past a lookup's first poll, or when one is dropped then:
+    /// that poll is on a search thread, whose spawn would wake the reactor for
+    /// each name of a datagram.
+    async fn join<F>(
         self: &Arc<Self>,
         reactor: &Reactor,
         key: K,
-        work: impl Future<Output = T> + Send + 'static,
-    ) -> Option<T> {
-        let (mut outcome, start) = match self.running.lock().entry(key.clone()) {
-            Entry::Occupied(running) => (running.get().clone(), None),
+        work: impl FnOnce() -> Option<F>,
+    ) -> Option<T>
+    where
+        F: Future<Output = T> + Send + 'static,
+    {
+        let (mut outcome, started) = match self.running.lock().entry(key.clone()) {
+            Entry::Occupied(joined) => {
+                let joined = joined.get();
+                (joined.outcome.clone(), joined.unstarted.is_none())
+            }
             Entry::Vacant(free) => {
-                let (tx, rx) = watch::channel(None);
-                (free.insert(rx).clone(), Some(tx))
+                let work = Box::pin(work()?);
+                let (tx, outcome) = watch::channel(None);
+                free.insert(JoinedWork {
+                    unstarted: Some((tx, work)),
+                    outcome: outcome.clone(),
+                });
+                (outcome, false)
             }
         };
-        if let Some(tx) = start {
+        if !started {
+            let start = RunByDrop(Some(|| self.start(reactor, key)));
+            epics_base_rs::runtime::task::yield_now().await;
+            drop(start);
+        }
+        outcome
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|outcome| outcome.clone())
+    }
+
+    /// Spawn `key`'s work on `reactor`, unless it has been.
+    fn start(self: &Arc<Self>, reactor: &Reactor, key: K) {
+        let unstarted = match self.running.lock().get_mut(&key) {
+            Some(joined) => joined.unstarted.take(),
+            None => None,
+        };
+        if let Some((tx, work)) = unstarted {
             let done = JoinedDone {
                 joined: self.clone(),
                 key,
@@ -131,11 +183,16 @@ where
                 done.tx.send_replace(Some(work.await));
             });
         }
-        outcome
-            .wait_for(Option::is_some)
-            .await
-            .ok()
-            .and_then(|outcome| outcome.clone())
+    }
+}
+
+struct RunByDrop<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Drop for RunByDrop<F> {
+    fn drop(&mut self) {
+        if let Some(run) = self.0.take() {
+            run();
+        }
     }
 }
 
@@ -201,19 +258,24 @@ impl Admission {
 /// A lookup's pvlist admission and the work its match leads to. A name the
 /// list has decided runs at once, so the search responder answers it on its
 /// first poll; any other is matched on the lane, and the whole runs on a task
-/// of its own, joined by every lookup of the admission meanwhile.
+/// of its own, joined by every lookup of the admission meanwhile. It keeps a
+/// [`UpstreamManager::match_place`] until it is matched, however long its
+/// lookup waits for that; with none left the name is not found.
 #[cfg(tokio_backend)]
 struct Admitting {
     matching: MatchLane,
+    /// Holds the database the hooks are installed in.
+    upstream: std::sync::Weak<UpstreamManager>,
     reactor: Reactor,
     running: Arc<Joined<Admission, bool>>,
 }
 
 #[cfg(tokio_backend)]
 impl Admitting {
-    fn new(matching: MatchLane, reactor: Reactor) -> Self {
+    fn new(matching: MatchLane, upstream: &Arc<UpstreamManager>, reactor: Reactor) -> Self {
         Self {
             matching,
+            upstream: Arc::downgrade(upstream),
             reactor,
             running: Arc::default(),
         }
@@ -234,13 +296,20 @@ impl Admitting {
         match MatchLane::decided(pvlist, name, peer) {
             Some(Some(m)) => then(m).await,
             Some(None) => false,
+            // The places count names, so none may be of any length.
+            None if !channel_name_is_creatable(name) => false,
             None => {
                 let (matching, pvlist, name) = (self.matching, pvlist.clone(), name.clone());
-                let admitted = async move {
-                    match matching.match_name(pvlist, &name, peer).await {
-                        Some(m) => then(m).await,
-                        None => false,
-                    }
+                let admitted = || {
+                    let place = self.upstream.upgrade()?.match_place(&name)?;
+                    Some(async move {
+                        let admitted = matching.match_name(pvlist, &name, peer).await;
+                        drop(place);
+                        match admitted {
+                            Some(m) => then(m).await,
+                            None => false,
+                        }
+                    })
                 };
                 self.running.join(&self.reactor, key, admitted).await == Some(true)
             }
@@ -264,11 +333,15 @@ impl CacheMode {
 /// The manual impl redacts the two TLS fields to a presence marker.
 #[derive(Clone)]
 pub struct GatewayConfig {
-    /// Path to `.pvlist` file.
+    /// Path to `.pvlist` file. When this and [`Self::pvlist_content`] are
+    /// both `None`, `gateway.pvlist` in the working directory if there is
+    /// one.
     pub pvlist_path: Option<PathBuf>,
     /// Inline pvlist content (alternative to file).
     pub pvlist_content: Option<String>,
-    /// Path to `.access` (ACF) file.
+    /// Path to `.access` (ACF) file. `None` reads `gateway.access` in the
+    /// working directory if there is one, and otherwise allows every read
+    /// and refuses every put.
     pub access_path: Option<PathBuf>,
     /// Optional path to put-event log file.
     pub putlog_path: Option<PathBuf>,
@@ -276,10 +349,13 @@ pub struct GatewayConfig {
     /// C ca-gateway contract — only granted writes whose matched ACF rule
     /// carries `TRAPWRITE` are logged (`gateVc.cc:236`).
     /// [`PutLogScope::AllWrites`] opts into the broader fail-loud audit
-    /// (every attempt, with outcome). Ignored when `putlog_path` is `None`.
+    /// (every attempt, with outcome), for which a client that may read a PV
+    /// is told it may write it. Ignored when `putlog_path` is `None`.
     pub putlog_scope: PutLogScope,
     /// Optional path to a command file processed on SIGUSR1 (Unix only).
-    /// Each non-comment line is a [`super::command::GatewayCommand`].
+    /// Each non-comment line is a [`super::command::GatewayCommand`]. `None`
+    /// reads `gateway.command` in the working directory if there is one when
+    /// the gateway starts.
     pub command_path: Option<PathBuf>,
     /// Path to the R1/R2/R3 report file. Defaults to `gateway.report`,
     /// matching C ca-gateway: its report file is initialised to
@@ -365,7 +441,8 @@ pub struct GatewayConfig {
     /// TLS connections. Forwarded to `CaClientConfig::tls_server_name`.
     /// When `None`, the upstream client falls back to the IOC's IP
     /// literal (which only validates IP-bound certs). Set this to the
-    /// DNS name embedded in the upstream IOC's server certificate.
+    /// DNS name embedded in the upstream IOC's server certificate; an
+    /// error without [`Self::upstream_tls`].
     /// Available with the `ca-gateway-tls` feature.
     #[cfg(feature = "ca-gateway-tls")]
     pub upstream_tls_server_name: Option<String>,
@@ -390,6 +467,65 @@ impl GatewayConfig {
         } else {
             explicit.or_else(|| Self::default().report_path)
         }
+    }
+
+    /// Name the default files in `dir` for what names none, as C
+    /// `gateResources::gateResources` does (gateResources.cc:313-327), so
+    /// that a reload reads what the start did. One is there when `dir` shows
+    /// an entry for it, so none is in a `dir` that cannot be searched. C also
+    /// passes over an entry it cannot read and then serves every name; here
+    /// that stops the start.
+    #[cfg(tokio_backend)]
+    fn with_default_files(mut self, dir: &std::path::Path) -> BridgeResult<Self> {
+        use crate::error::{file_error, read_file};
+        use std::io::{Error, ErrorKind};
+
+        let mut unsearched = Vec::new();
+        let mut refusal = None;
+        let mut present = |name: &'static str| -> std::io::Result<Option<PathBuf>> {
+            let path = dir.join(name);
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                    unsearched.push(name);
+                    refusal = Some(e);
+                    return Ok(None);
+                }
+                Err(e) => return Err(file_error(&path, e)),
+            }
+            let file = std::fs::metadata(&path).map_err(|e| file_error(&path, e))?;
+            // Its open would wait on a FIFO for a writer.
+            if !file.is_file() {
+                let error = Error::new(ErrorKind::InvalidInput, "not a regular file");
+                return Err(file_error(&path, error));
+            }
+            Ok(Some(path))
+        };
+        if self.pvlist_path.is_none() && self.pvlist_content.is_none() {
+            self.pvlist_path = present("gateway.pvlist")?;
+        }
+        if self.access_path.is_none() {
+            self.access_path = present("gateway.access")?;
+        }
+        if self.command_path.is_none() {
+            self.command_path = present("gateway.command")?;
+            // Nothing else reads it before the first command.
+            if let Some(path) = &self.command_path {
+                read_file(path)?;
+            }
+        }
+        if let Some(error) = refusal {
+            let dir = dir.join(".");
+            tracing::warn!(
+                dir = %std::path::absolute(&dir).unwrap_or(dir).display(),
+                files = unsearched.join(", "),
+                %error,
+                "ca-gateway-rs: the directory cannot be searched; starting \
+                 without looking for its default files"
+            );
+        }
+        Ok(self)
     }
 }
 
@@ -515,6 +651,19 @@ pub fn resolve_event_mask(spec: Option<&str>) -> u16 {
     }
 }
 
+/// Told by a run to the exit callback of [`GatewayServer::hold_exit`].
+#[cfg(tokio_backend)]
+struct Stopping;
+
+/// A run that is polled takes up a request to stop well within this.
+#[cfg(tokio_backend)]
+const TAKES_UP_A_STOP: Duration = Duration::from_secs(10);
+
+/// Signals this close together are one request: `timeout` signals its child
+/// and then the child's group.
+#[cfg(tokio_backend)]
+const ONE_REQUEST: Duration = Duration::from_secs(1);
+
 /// See [`GatewayServer::shutdown_handle`].
 #[cfg(tokio_backend)]
 #[derive(Clone)]
@@ -548,13 +697,17 @@ pub struct GatewayServer {
     access: Arc<AccessSlot>,
     cache: Arc<RwLock<PvCache>>,
     shadow_db: Arc<PvDatabase>,
+    /// The stat and control PVs, which `upstream` serves out of `shadow_db`
+    /// under the names the pvlist maps to them.
+    own_db: Arc<PvDatabase>,
     upstream: Arc<UpstreamManager>,
     downstream: Arc<DownstreamServer>,
     stats: Arc<Stats>,
     putlog: Option<Arc<PutLog>>,
     beacon_anomaly: Arc<BeaconAnomaly>,
-    /// Fired by a `quitFlag`/`quitServerFlag` control-PV write so the run
-    /// loop tears down gracefully — the CA-triggered analogue of SIGINT.
+    /// Cloned by whoever runs a command, so their reloads take turns.
+    commands: CommandHandler,
+    /// Fired by a [`ShutdownHandle`].
     shutdown: Arc<tokio::sync::Notify>,
     /// Shared control-PV flags, drained by the single control owner spawned
     /// in [`Self::run`]. The flag PV write hooks raise into this same
@@ -585,6 +738,19 @@ impl GatewayServer {
     /// constructs downstream CA server. Does not start any I/O — call
     /// [`GatewayServer::run`] for that.
     pub async fn build(config: GatewayConfig) -> BridgeResult<Self> {
+        Self::build_in(std::path::Path::new(""), config).await
+    }
+
+    /// [`Self::build`] with the default files looked for in `dir`.
+    async fn build_in(dir: &std::path::Path, config: GatewayConfig) -> BridgeResult<Self> {
+        let config = config.with_default_files(dir)?;
+        tracing::info!(
+            pvlist = ?config.pvlist_path,
+            access = ?config.access_path,
+            command = ?config.command_path,
+            "ca-gateway-rs: configuration files"
+        );
+
         // Load .pvlist
         let pvlist = if let Some(path) = &config.pvlist_path {
             let mut p = super::pvlist::parse_pvlist_file(path, super::PVLIST_SYNTAX)?;
@@ -600,41 +766,13 @@ impl GatewayServer {
             p.resolve_hosts().await?;
             p
         } else {
-            // No pvlist configured. C ca-gateway does NOT deny everything
-            // here: `gateResources.cc:318-321` auto-loads a `gateway.pvlist`
-            // from the working directory when present, and `gateAs.cc:430-445`
-            // otherwise installs an implicit `.* ALLOW` rule so every PV is
-            // served (documented at Gateway.html:742-745). Mirror that so a
-            // no-argument / default-file deployment is a pass-through gateway
-            // rather than a black hole that rejects every downstream search
-            // before any upstream lookup. An operator who genuinely wants
-            // deny-all sets `pvlist_content: Some(String::new())` (handled
-            // above), so the two intents stay distinct.
-            const DEFAULT_PVLIST_FILE: &str = "gateway.pvlist";
-            let default_path = std::path::Path::new(DEFAULT_PVLIST_FILE);
-            if default_path.is_file() {
-                tracing::info!(
-                    file = DEFAULT_PVLIST_FILE,
-                    "ca-gateway-rs: no pvlist configured; loading default \
-                     gateway.pvlist from the working directory \
-                     (parity with gateResources.cc:318-321)"
-                );
-                let mut p = super::pvlist::parse_pvlist_file(default_path, super::PVLIST_SYNTAX)?;
-                p.resolve_hosts().await?;
-                p
-            } else {
-                tracing::info!(
-                    "ca-gateway-rs: no pvlist configured and no default \
-                     gateway.pvlist found; installing implicit '.* ALLOW' rule \
-                     (parity with gateAs.cc:430-445)"
-                );
-                // Reuse the parser so the implicit rule is byte-for-byte the
-                // structure of a hand-written `.* ALLOW` line: an anchored
-                // `^.*$` regex, default ASG, and ca-gateway's default ASL 1.
-                // No host tokens, so `resolve_hosts()` is a no-op and is
-                // skipped.
-                super::pvlist::parse_pvlist(".* ALLOW", super::PVLIST_SYNTAX)?
-            }
+            // C ca-gateway does not deny everything here: gateAs.cc:430-445
+            // installs an implicit `.* ALLOW` (Gateway.html:742-745).
+            tracing::info!(
+                "ca-gateway-rs: no pvlist configured and no default \
+                 gateway.pvlist found; installing implicit '.* ALLOW' rule"
+            );
+            super::pvlist::parse_pvlist(".* ALLOW", super::PVLIST_SYNTAX)?
         };
         let pvlist = Arc::new(ArcSwap::from_pointee(pvlist));
 
@@ -782,7 +920,20 @@ impl GatewayServer {
         // and shutdown via `caput` — the cross-platform alternative to
         // SIGUSR1 (gateServer.cc:1877-2102). The receiver is drained by a
         // single control owner in `run()`; `None` when stats are disabled.
-        let control_flags = super::control::publish_control_pvs(&shadow_db, &stats_prefix).await;
+        let own_db = Arc::new(PvDatabase::new());
+        let control_flags = super::control::publish_control_pvs(&own_db, &stats_prefix).await;
+
+        let commands = CommandHandler::new(
+            cache.clone(),
+            pvlist.clone(),
+            access.clone(),
+            config.pvlist_path.clone(),
+            config.access_path.clone(),
+        )
+        .with_upstream(upstream.clone())
+        .with_beacon_anomaly(beacon_anomaly.clone())
+        .with_stats(stats.clone())
+        .with_report_path(config.report_path.clone());
 
         let server = Self {
             config,
@@ -791,19 +942,21 @@ impl GatewayServer {
             access,
             cache,
             shadow_db,
+            own_db,
             upstream,
             downstream,
             stats,
             putlog,
             beacon_anomaly,
+            commands,
             shutdown: Arc::new(tokio::sync::Notify::new()),
             control_flags,
             #[cfg(test)]
             lookup_gates: Arc::default(),
         };
 
-        // Pre-register stats PVs in shadow database so downstream can read them
-        server.stats.publish_initial(&server.shadow_db).await;
+        server.stats.publish_initial(&server.own_db).await;
+        server.upstream.serve_own(server.own_db.clone());
 
         // Install lazy search resolver: when an unknown name is searched
         // for, check the .pvlist and (if allowed) subscribe upstream.
@@ -823,7 +976,7 @@ impl GatewayServer {
     /// This implements the equivalent of C++ ca-gateway's
     /// `gateServer::pvExistTest()` (gateServer.cc:1484), but at a
     /// different layer: C++ overrides `caServer::pvExistTest`, while
-    /// epics-rs hooks `PvDatabase::set_search_resolver`. The effect is
+    /// epics-rs hooks `PvDatabase::set_whole_name_resolver`. The effect is
     /// the same — when a downstream client searches for an unknown
     /// name, the gateway is given a chance to consult the `.pvlist`,
     /// subscribe upstream, and report whether the name became
@@ -833,10 +986,11 @@ impl GatewayServer {
     async fn install_search_resolver(&self) {
         let pvlist = self.pvlist.clone();
         let matching = self.matching;
-        let upstream = self.upstream.clone();
+        // The upstream holds the database this resolver is installed in.
+        let upstream = Arc::downgrade(&self.upstream);
         let stats = self.stats.clone();
         let reactor = Reactor::current().expect("the CA gateway is built on its reactor");
-        let admitting = Arc::new(Admitting::new(matching, reactor.clone()));
+        let admitting = Arc::new(Admitting::new(matching, &self.upstream, reactor.clone()));
         let connecting = Arc::new(Joined::<Listed, Option<Arc<PvList>>>::default());
         #[cfg(test)]
         let gates = self.lookup_gates.clone();
@@ -883,12 +1037,15 @@ impl GatewayServer {
                     let connected = move |m| async move {
                         let connect = {
                             let Listed { name, pvlist } = listed.clone();
-                            async move {
-                                let subscribed = upstream.subscribe_admitted(&pvlist, &name, m);
-                                let served = subscribed.await.ok().flatten();
-                                #[cfg(test)]
-                                super::upstream::pause(&gates.served).await;
-                                served
+                            move || {
+                                Some(async move {
+                                    let upstream = upstream.upgrade()?;
+                                    let subscribed = upstream.subscribe_admitted(&pvlist, &name, m);
+                                    let served = subscribed.await.ok().flatten();
+                                    #[cfg(test)]
+                                    super::upstream::pause(&gates.served).await;
+                                    served
+                                })
                             }
                         };
                         // Joined by the name's requesters admitted on the same
@@ -910,7 +1067,7 @@ impl GatewayServer {
             },
         );
 
-        self.shadow_db.set_search_resolver(resolver).await;
+        self.shadow_db.set_whole_name_resolver(resolver).await;
     }
 
     /// Install the per-request existence gate into the shadow PvDatabase.
@@ -931,25 +1088,23 @@ impl GatewayServer {
     /// existent upstream connection state (`Inactive`/`Active`) — a
     /// disconnected shadow PV answers does-not-exist without being removed.
     ///
-    /// The host-scoped `.pvlist` admission (1) applies to the gateway's own
-    /// stat / heartbeat / control PVs too, not just cached shadow PVs: C
-    /// runs `findEntry` on every name before its stat-prefix branch
-    /// (gateServer.cc:1564-1573), so under a restrictive `.pvlist` that
-    /// omits the stat prefix those PVs answer does-not-exist as in C. They
-    /// skip only the connection-state check (2), having no upstream entry.
+    /// Both apply to the gateway's own stat / heartbeat / control PVs, served
+    /// by shadow PVs like any other: C runs `findEntry` on every name before
+    /// its stat-prefix branch (gateServer.cc:1564-1573), so under a
+    /// restrictive `.pvlist` that omits the stat prefix those PVs answer
+    /// does-not-exist as in C.
     ///
     /// Called once during build().
     async fn install_existence_gate(&self) {
         let pvlist = self.pvlist.clone();
         let stats = self.stats.clone();
         let matching = self.matching;
-        let cache = self.cache.clone();
-        let upstream = self.upstream.clone();
+        // The upstream holds the database this gate is installed in.
+        let upstream = Arc::downgrade(&self.upstream);
         #[cfg(test)]
         let gates = self.lookup_gates.clone();
-        let stat_prefix: Arc<[u8]> = self.stats.prefix().as_bytes().into();
         let reactor = Reactor::current().expect("the CA gateway is built on its reactor");
-        let admitting = Arc::new(Admitting::new(matching, reactor));
+        let admitting = Arc::new(Admitting::new(matching, &self.upstream, reactor));
 
         let gate: epics_base_rs::server::database::ExistenceGate = std::sync::Arc::new(
             move |name: epics_base_rs::types::RecordName,
@@ -960,10 +1115,8 @@ impl GatewayServer {
                     stats.record_exist_test();
                 }
                 let pvlist = pvlist.clone();
-                let cache = cache.clone();
                 let upstream = upstream.clone();
                 let admitting = admitting.clone();
-                let stat_prefix = stat_prefix.clone();
                 #[cfg(test)]
                 let gates = gates.clone();
                 Box::pin(async move {
@@ -980,39 +1133,34 @@ impl GatewayServer {
                     // `.pvlist` configured the implicit `.* ALLOW` admits
                     // everything, so a pass-through gateway still serves its
                     // stats.
-                    let key = Admission::now(&pvlist, name.clone(), peer);
-                    let admitted_on = key.listed.pvlist.clone();
-                    if !admitting
-                        .admit(key, peer, |_| std::future::ready(true))
-                        .await
-                    {
-                        return false;
+                    loop {
+                        let key = Admission::now(&pvlist, name.clone(), peer);
+                        let admitted_on = key.listed.pvlist.clone();
+                        if !admitting
+                            .admit(key, peer, |_| std::future::ready(true))
+                            .await
+                        {
+                            return false;
+                        }
+                        #[cfg(test)]
+                        super::upstream::pause(&gates.admitted).await;
+                        let Some(upstream) = upstream.upgrade() else {
+                            return false;
+                        };
+                        // Additionally require an existent upstream connection
+                        // state. C `pvExistTest`
+                        // replies `pverExistsHere` only for `gatePvInactive` /
+                        // `gatePvActive`; `gatePvDisconnect` (and Connecting /
+                        // Dead) reply `pverDoesNotExistHere`
+                        // (gateServer.cc:1618-1637). The shadow PV stays in the
+                        // database (its cached value remains for diagnostics),
+                        // but the gate hides it until the upstream monitor
+                        // reconnects and flips the state back to existent.
+                        // One that is gone the database looks up again.
+                        if let Some(served) = upstream.serves(&name, &admitted_on).await {
+                            return served;
+                        }
                     }
-                    #[cfg(test)]
-                    super::upstream::pause(&gates.admitted).await;
-                    upstream.conformed_after(&admitted_on).await;
-                    // Stat / heartbeat / control PVs are published straight
-                    // into the shadow DB under the stat prefix and never
-                    // enter the upstream cache. They carry no upstream
-                    // connection state, so once `.pvlist`-admitted they
-                    // exist unconditionally (C's stat branch returns
-                    // `pverExistsHere` directly once findEntry passes,
-                    // gateServer.cc:1586-1616). Any other PV without an
-                    // entry is one whose subscription is being retired.
-                    let Some(entry) = cache.read().await.get(&name) else {
-                        return !stat_prefix.is_empty()
-                            && name.as_bytes().starts_with(&stat_prefix);
-                    };
-                    // Gateway-managed shadow PV: additionally require an
-                    // existent upstream connection state. C `pvExistTest`
-                    // replies `pverExistsHere` only for `gatePvInactive` /
-                    // `gatePvActive`; `gatePvDisconnect` (and Connecting /
-                    // Dead) reply `pverDoesNotExistHere`
-                    // (gateServer.cc:1618-1637). The shadow PV stays in the
-                    // database (its cached value remains for diagnostics),
-                    // but the gate hides it until the upstream monitor
-                    // reconnects and flips the state back to existent.
-                    entry.read().await.state().is_existent()
                 })
             },
         );
@@ -1026,20 +1174,29 @@ impl GatewayServer {
             Some(p) => p,
             None => return Ok(0),
         };
-        let content = std::fs::read(path)?;
+        let content = crate::error::read_file(path)?;
+        let subscribing: Vec<_> = content
+            .split(|b| *b == b'\n')
+            .map(<[u8]>::trim_ascii)
+            .filter(|name| !name.is_empty() && !name.starts_with(b"#"))
+            .map(|name| {
+                let (upstream, name) = (self.upstream.clone(), name.to_vec());
+                async move {
+                    let subscribed = upstream.subscribe(&name).await;
+                    (name, subscribed)
+                }
+            })
+            .collect();
+        let mut subscribed =
+            futures_util::stream::iter(subscribing).buffer_unordered(PRELOAD_AT_ONCE);
+
         let mut count = 0;
-
-        for line in content.split(|b| *b == b'\n') {
-            let name = line.trim_ascii();
-            if name.is_empty() || name.starts_with(b"#") {
-                continue;
-            }
-
-            match self.upstream.subscribe(name).await {
+        while let Some((name, subscribed)) = subscribed.next().await {
+            match subscribed {
                 Ok(true) => count += 1,
                 Ok(false) => {}
                 Err(e) => tracing::warn!(
-                    pv = %String::from_utf8_lossy(name),
+                    pv = %String::from_utf8_lossy(&name),
                     error = %e,
                     "ca-gateway-rs: preload PV not subscribed; skipping it"
                 ),
@@ -1049,7 +1206,9 @@ impl GatewayServer {
         Ok(count)
     }
 
-    /// Access the shadow database (for stats publication, testing).
+    /// The database served downstream: the shadow PVs of the names clients
+    /// asked for and the pvlist admits. A stat or control PV is in it once a
+    /// client asked for it, and a PV put in it by other means is not served.
     pub fn shadow_database(&self) -> &Arc<PvDatabase> {
         &self.shadow_db
     }
@@ -1065,9 +1224,10 @@ impl GatewayServer {
     }
 
     /// Access the access-security config slot. SIGUSR1 `AS`
-    /// (RELOAD_ACCESS) `store`s a fresh policy here; in-flight puts that
-    /// already loaded the previous one continue with the old rules, while
-    /// later puts pick up the new ones.
+    /// (RELOAD_ACCESS) replaces the policy here and the list in
+    /// [`Self::pvlist`] in one step; in-flight puts that already loaded the
+    /// previous one continue with the old rules, while later puts pick up the
+    /// new ones.
     pub fn access(&self) -> &Arc<AccessSlot> {
         &self.access
     }
@@ -1099,8 +1259,8 @@ impl GatewayServer {
         self.downstream.tcp_port()
     }
 
-    /// A handle that asks [`Self::run`] for the teardown SIGINT gets, for an
-    /// embedder that owns the process's signals.
+    /// A handle that asks [`Self::run`] for the teardown SIGTERM and SIGINT
+    /// get, for an embedder that owns the process's signals.
     pub fn shutdown_handle(&self) -> ShutdownHandle {
         ShutdownHandle(self.shutdown.clone())
     }
@@ -1114,42 +1274,99 @@ impl GatewayServer {
 
     /// Run the gateway daemon. Blocks until shutdown.
     pub async fn run(self) -> BridgeResult<()> {
-        let started = async {
-            // `gateServer::mainLoop` runs `gateAsCa` before it serves a
-            // client (gateServer.cc:226).
-            self.access.served().await;
-            self.preload_pvs().await
-        };
-        let preloaded = tokio::select! {
-            r = started => r?,
-            () = self.shutdown.notified() => {
-                tracing::info!("ca-gateway-rs: shutdown requested before serving");
-                self.upstream.shutdown().await;
-                return Ok(());
+        self.run_to_end().await.map(|_| ())
+    }
+
+    /// [`Self::run`] for a supervisor, which starts the next gateway unless
+    /// the end was meant for it too.
+    pub async fn run_to_end(self) -> BridgeResult<RunEnd> {
+        // The gateway's run loop owns every long-lived task, so it is where
+        // the capability is taken; the signal handler gets it by parameter
+        // rather than re-deriving it from its own thread.
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("the CA gateway run loop is awaited on its reactor");
+        let running = self.hold_exit();
+        // The default action of either signal ends the process, so they are
+        // caught before a start that waits on an upstream.
+        let signals = self.spawn_signal_handler(&reactor).map(AbortOnDrop);
+        let ended = tokio::select! {
+            ended = self.serve(&reactor) => ended,
+            by = self.stop_asked() => {
+                tracing::info!("ca-gateway-rs: {by} — shutting down");
+                Ok(RunEnd::QuitServer)
             }
         };
+        let _ = running.send(Stopping);
+        drop(signals);
+        self.upstream.shutdown().await;
+        self.downstream.stop_connection_events().await;
+        ended
+    }
+
+    /// Wait for a [`ShutdownHandle`] to ask for the end, or a signal that is
+    /// not the application's.
+    async fn stop_asked(&self) -> &'static str {
+        use epics_base_rs::server::shutdown_signal::{ShutdownSignal, application_owns, recv};
+        let ours = !application_owns();
+        tokio::select! {
+            () = recv(ShutdownSignal::Terminate), if ours => "SIGTERM received",
+            () = recv(ShutdownSignal::Interrupt), if ours => "SIGINT received",
+            () = self.shutdown.notified() => "shutdown requested",
+        }
+    }
+
+    /// Until the sender returned drops, the exit callbacks ask this run for
+    /// its end and wait for that, so whoever ends the process, the CA server
+    /// after a drain too, does not cut the teardown short. The wait has no
+    /// bound, as [`Self::shutdown_bound`] is not one while an upstream goes on
+    /// taking puts; a further signal ends it, and the process.
+    fn hold_exit(&self) -> std::sync::mpsc::Sender<Stopping> {
+        use std::sync::mpsc::RecvTimeoutError;
+        let (running, run) = std::sync::mpsc::channel();
+        let stop = self.shutdown_handle();
+        let only_thread = tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread)
+            .then(|| std::thread::current().id());
+        epics_base_rs::runtime::exit::at_exit("CA gateway", move || {
+            stop.request();
+            // The run gets no further while its runtime's only thread waits.
+            if only_thread == Some(std::thread::current().id()) {
+                return;
+            }
+            epics_base_rs::runtime::task::run_blocking(|| {
+                // The caller may be the one task that polls the run.
+                if run.recv_timeout(TAKES_UP_A_STOP).is_err() {
+                    return;
+                }
+                if let Err(RecvTimeoutError::Timeout) = run.recv_timeout(ONE_REQUEST) {
+                    epics_base_rs::server::shutdown_signal::restore_default_action();
+                    let _ = run.recv();
+                }
+            });
+        });
+        running
+    }
+
+    async fn serve(&self, reactor: &epics_base_rs::runtime::task::Reactor) -> BridgeResult<RunEnd> {
+        // `gateServer::mainLoop` runs `gateAsCa` before it serves a client
+        // (gateServer.cc:226).
+        self.access.served().await;
+        let preloaded = self.preload_pvs().await?;
         tracing::info!(preloaded, "ca-gateway-rs: preloaded upstream PVs");
 
         let downstream = self.downstream.clone();
         let cache = self.cache.clone();
         let upstream = self.upstream.clone();
         let stats = self.stats.clone();
-        let shadow_db = self.shadow_db.clone();
         let timeouts = self.config.timeouts;
         let cleanup_interval = self.config.cleanup_interval;
         let stats_interval = self.config.stats_interval;
         let heartbeat_interval = self.config.heartbeat_interval;
 
-        // The gateway's run loop owns every long-lived task below, so it is
-        // where the capability is taken; the signal handler gets it by
-        // parameter rather than re-deriving it from its own thread.
-        let reactor = epics_base_rs::runtime::task::Reactor::current()
-            .expect("the CA gateway run loop is awaited on its reactor");
-
         // Cleanup task
         let upstream_for_cleanup = upstream.clone();
         let stats_for_cleanup = stats.clone();
-        let cleanup_handle = reactor.spawn(async move {
+        let _cleanup = AbortOnDrop(reactor.spawn(async move {
             let mut tick = epics_base_rs::runtime::task::interval(cleanup_interval);
             tick.tick().await; // first tick is immediate, skip
             loop {
@@ -1165,31 +1382,31 @@ impl GatewayServer {
                     tracing::info!(evicted = evicted.len(), "ca-gateway-rs: cache eviction");
                 }
             }
-        });
+        }));
 
         // Stats refresh task
         let cache_for_stats = cache.clone();
         let upstream_for_stats = upstream.clone();
         let stats_for_refresh = stats.clone();
-        let db_for_stats = shadow_db.clone();
-        let stats_handle = reactor.spawn(async move {
+        let db_for_stats = self.own_db.clone();
+        let _stats = AbortOnDrop(reactor.spawn(async move {
             let mut tick = epics_base_rs::runtime::task::interval(stats_interval);
             tick.tick().await;
             loop {
                 tick.tick().await;
-                let cache_size = cache_for_stats.read().await.len();
+                let cache_size = cache_for_stats.read().await.count_pvs().await;
                 let upstream_count = upstream_for_stats.subscription_count();
                 stats_for_refresh
                     .refresh(&cache_for_stats, &db_for_stats, cache_size, upstream_count)
                     .await;
             }
-        });
+        }));
 
         // Heartbeat task
-        let heartbeat_handle = if let Some(period) = heartbeat_interval {
+        let _heartbeat = heartbeat_interval.map(|period| {
             let stats_hb = stats.clone();
-            let db_hb = shadow_db.clone();
-            Some(reactor.spawn(async move {
+            let db_hb = self.own_db.clone();
+            AbortOnDrop(reactor.spawn(async move {
                 let mut tick = epics_base_rs::runtime::task::interval(period);
                 tick.tick().await;
                 loop {
@@ -1197,40 +1414,32 @@ impl GatewayServer {
                     stats_hb.heartbeat_tick(&db_hb).await;
                 }
             }))
-        } else {
-            None
-        };
-
-        // SIGUSR1 → command file processing (Unix only)
-        let signal_handle = self.spawn_signal_handler(&reactor);
+        });
 
         // Control-PV command owner: drains commandFlag/report*Flag/
         // newAsFlag/quitFlag writes and dispatches each through the SAME
         // CommandHandler the SIGUSR1 path uses — one command owner for
         // every trigger source (mirrors C routing all flags through the
-        // gateServer main loop). `quit*` fires `self.shutdown`.
-        let control_handle = {
-            self.control_flags.clone().map(|flags| {
-                let handler = CommandHandler::new(
-                    self.cache.clone(),
-                    self.pvlist.clone(),
-                    self.access.clone(),
-                    self.config.pvlist_path.clone(),
-                    self.config.access_path.clone(),
-                )
-                .with_upstream(self.upstream.clone())
-                .with_beacon_anomaly(self.beacon_anomaly.clone())
-                .with_stats(stats.clone())
-                .with_report_path(self.config.report_path.clone());
-                super::control::spawn_control_owner(
-                    &reactor,
-                    flags,
-                    handler,
-                    self.shadow_db.clone(),
-                    self.config.command_path.clone(),
-                    self.shutdown.clone(),
-                )
-            })
+        // gateServer main loop). `quit*` fires `quit`.
+        let quit = Arc::new(tokio::sync::Notify::new());
+        let _control = self.control_flags.clone().map(|flags| {
+            AbortOnDrop(super::control::spawn_control_owner(
+                reactor,
+                flags,
+                self.commands.clone(),
+                self.own_db.clone(),
+                self.config.command_path.clone(),
+                quit.clone(),
+            ))
+        });
+        let quit_put = async {
+            match &self.control_flags {
+                Some(flags) => {
+                    quit.notified().await;
+                    flags.run_end()
+                }
+                None => std::future::pending().await,
+            }
         };
 
         // Connection event subscriber: per-host stats (the C ca-gateway
@@ -1243,10 +1452,10 @@ impl GatewayServer {
         // missed events from a bounded ring buffer before resuming the live
         // stream. Any genuinely unrecoverable hole surfaces as
         // `ConnEventRecv::GapTruncated` and is logged.
-        let conn_rx = downstream.connection_events(&reactor).await;
-        let conn_handle = if let Some(mut rx) = conn_rx {
+        let conn_rx = downstream.connection_events(reactor).await;
+        let _connections = conn_rx.map(|mut rx| {
             let stats_for_conn = stats.clone();
-            Some(reactor.spawn(async move {
+            AbortOnDrop(reactor.spawn(async move {
                 use super::downstream::ConnEventRecv;
                 use epics_ca_rs::server::ServerConnectionEvent;
                 loop {
@@ -1274,59 +1483,12 @@ impl GatewayServer {
                     }
                 }
             }))
-        } else {
-            None
-        };
+        });
 
-        // Run downstream CaServer until either the server returns
-        // (fatal I/O) or SIGINT/SIGTERM arrives (graceful
-        // shutdown). On signal we tear down upstream subscriptions
-        // first so the upstream IOC sees a clean disconnect, then
-        // abort the auxiliary tasks.
-        let shutdown = self.shutdown.clone();
-        let downstream_result = {
-            let downstream_run = downstream.run();
-            tokio::pin!(downstream_run);
-            let ctrl_c = tokio::signal::ctrl_c();
-            tokio::pin!(ctrl_c);
-            tokio::select! {
-                r = &mut downstream_run => r,
-                _ = &mut ctrl_c => {
-                    tracing::info!("ca-gateway-rs: SIGINT received — shutting down");
-                    self.upstream.shutdown().await;
-                    Ok(())
-                }
-                // quitFlag/quitServerFlag control-PV write (a stored
-                // Notify permit is honored even if it fired before we
-                // reached this select). Same teardown as SIGINT.
-                _ = shutdown.notified() => {
-                    tracing::info!("ca-gateway-rs: shutdown requested via control PV");
-                    self.upstream.shutdown().await;
-                    Ok(())
-                }
-            }
-        };
-
-        // Cleanup
-        cleanup_handle.abort();
-        stats_handle.abort();
-        if let Some(h) = heartbeat_handle {
-            h.abort();
+        tokio::select! {
+            r = downstream.run() => r.map(|()| RunEnd::Quit),
+            end = quit_put => Ok(end),
         }
-        if let Some(h) = signal_handle {
-            h.abort();
-        }
-        if let Some(h) = control_handle {
-            h.abort();
-        }
-        if let Some(h) = conn_handle {
-            h.abort();
-        }
-        // B11: stop the connection-event forwarder task spawned by
-        // `connection_events()` so it does not outlive the server.
-        downstream.stop_connection_events().await;
-
-        downstream_result
     }
 
     /// Spawn the Unix signal watchers.
@@ -1337,49 +1499,33 @@ impl GatewayServer {
     ///   report (`report2_flag`, gateServer.cc:2403-2407): it runs `R2`
     ///   directly, so it works even without a command file.
     ///
-    /// Returns None only on non-Unix. On Unix the watcher is always armed
-    /// (SIGUSR2 needs no command file); the handle is aborted at shutdown.
+    /// Both are caught once this returns; `None` if they cannot be.
     #[cfg(unix)]
     fn spawn_signal_handler(
         &self,
         reactor: &epics_base_rs::runtime::task::Reactor,
     ) -> Option<epics_base_rs::runtime::task::TaskHandle<()>> {
+        use super::command::GatewayCommand;
+        use tokio::signal::unix::{SignalKind, signal};
+
         let cmd_path = self.config.command_path.clone();
-        let pvlist_path = self.config.pvlist_path.clone();
-        let access_path = self.config.access_path.clone();
-        let report_path = self.config.report_path.clone();
-        let cache = self.cache.clone();
-        let pvlist = self.pvlist.clone();
-        let access = self.access.clone();
-        let upstream = self.upstream.clone();
-        let beacon_anomaly = self.beacon_anomaly.clone();
-        let stats = self.stats.clone();
+        let handler = self.commands.clone();
+        let mut sigusr1 = signal(SignalKind::user_defined1())
+            .inspect_err(|e| {
+                tracing::error!(error = %e, "ca-gateway-rs: failed to install SIGUSR1 handler");
+            })
+            .ok()?;
+        let mut sigusr2 = signal(SignalKind::user_defined2())
+            .inspect_err(|e| {
+                tracing::error!(error = %e, "ca-gateway-rs: failed to install SIGUSR2 handler");
+            })
+            .ok()?;
+        tracing::info!(
+            command_file = ?cmd_path.as_ref().map(|p| p.display().to_string()),
+            "ca-gateway-rs: SIGUSR1/SIGUSR2 handlers armed"
+        );
 
         Some(reactor.spawn(async move {
-            use tokio::signal::unix::{SignalKind, signal};
-            let mut sigusr1 = match signal(SignalKind::user_defined1()) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::error!(error = %e, "ca-gateway-rs: failed to install SIGUSR1 handler");
-                    return;
-                }
-            };
-            let mut sigusr2 = match signal(SignalKind::user_defined2()) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::error!(error = %e, "ca-gateway-rs: failed to install SIGUSR2 handler");
-                    return;
-                }
-            };
-            let handler = CommandHandler::new(cache, pvlist, access, pvlist_path, access_path)
-                .with_upstream(upstream)
-                .with_beacon_anomaly(beacon_anomaly)
-                .with_stats(stats)
-                .with_report_path(report_path);
-            tracing::info!(
-                command_file = ?cmd_path.as_ref().map(|p| p.display().to_string()),
-                "ca-gateway-rs: SIGUSR1/SIGUSR2 handlers armed"
-            );
             loop {
                 tokio::select! {
                     r = sigusr1.recv() => {
@@ -1443,7 +1589,74 @@ impl GatewayServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(tokio_backend)]
+    use epics_ca_rs::protocol::{
+        CA_PROTO_CREATE_CH_FAIL, CA_PROTO_CREATE_CHAN, CA_PROTO_READ_NOTIFY, CA_PROTO_WRITE_NOTIFY,
+        ECA_NORMAL,
+    };
     use epics_ca_rs::protocol::{DBE_ALARM, DBE_LOG, DBE_PROPERTY, DBE_VALUE};
+
+    /// Lookups that ask before the work starts share one run of it, whichever
+    /// of them is polled again, however late the others are; one alone that
+    /// leaves by then leaves no entry. Joined on the thread a blocking server
+    /// parks, which has no scheduler to yield to.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - it builds a runtime on the tokio
+    // backend alone, and passes in the exec-backend suite.
+    #[test]
+    fn joins_before_the_work_starts_share_one_run_and_leave_no_entry() {
+        use epics_base_rs::runtime::task::block_on_sync;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::task::{Context, Poll, Waker};
+        #[cfg(tokio_backend)]
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        #[cfg(tokio_backend)]
+        let reactor = {
+            let _entered = runtime.enter();
+            Reactor::current().unwrap()
+        };
+        #[cfg(not(tokio_backend))]
+        let reactor = Reactor::current().unwrap();
+        let joined = Arc::new(Joined::<u32, u32>::default());
+        let (asked, runs) = (AtomicU32::new(0), Arc::new(AtomicU32::new(0)));
+        let join = |key| {
+            Box::pin(joined.join(&reactor, key, || {
+                asked.fetch_add(1, Ordering::Relaxed);
+                let runs = runs.clone();
+                Some(async move { runs.fetch_add(1, Ordering::Relaxed) })
+            }))
+        };
+        let until_none_runs = || {
+            let ended = std::time::Instant::now();
+            while !joined.running.lock().is_empty() {
+                assert!(
+                    ended.elapsed() < fact_budget::FACT_BUDGET,
+                    "its entry stays"
+                );
+                std::thread::yield_now();
+            }
+        };
+
+        let mut lookups = [join(1), join(1), join(1)];
+        let mut cx = Context::from_waker(Waker::noop());
+        for lookup in &mut lookups {
+            assert_eq!(lookup.as_mut().poll(&mut cx), Poll::Pending);
+        }
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        assert_eq!(runs.load(Ordering::Relaxed), 0, "started by a first poll");
+        let [first, second, third] = lookups;
+        assert_eq!(block_on_sync(second).unwrap(), Some(0));
+        until_none_runs();
+        assert_eq!(block_on_sync(third).unwrap(), Some(0));
+        assert_eq!(block_on_sync(first).unwrap(), Some(0));
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+
+        let mut leaves = join(2);
+        assert_eq!(leaves.as_mut().poll(&mut cx), Poll::Pending);
+        assert_eq!(joined.running.lock().len(), 1);
+        drop(leaves);
+        until_none_runs();
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn gateway_default_event_mask_is_value_alarm_without_log() {
@@ -1607,8 +1820,7 @@ mod tests {
         // No pvlist path AND no inline content: C ca-gateway serves every
         // PV through an implicit `.* ALLOW` rule (gateAs.cc:430-445), not a
         // deny-all. Assumes no `gateway.pvlist` exists in the crate's
-        // working directory (it does not) — the default-file probe is the
-        // thin `is_file()` branch above, exercised by `parse_pvlist_file`.
+        // working directory (it does not).
         let config = GatewayConfig {
             // Ephemeral bind — see `build_with_minimal_config`.
             server_port: Some(0),
@@ -1621,6 +1833,45 @@ mod tests {
             "no-pvlist gateway must serve all PVs via implicit .* ALLOW"
         );
         assert!(pvlist.match_name("another.unlikely.name").is_some());
+    }
+
+    /// The `gateway.pvlist` read for want of a configured one is read again
+    /// by a reload, and no other `gateway.pvlist` stands in for a pvlist
+    /// given inline.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_reload_rereads_the_default_pvlist_the_start_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gateway.pvlist");
+        for (inline, serves) in [
+            (None, ("OLD:x", "NEW:x")),
+            (
+                Some("INLINE:.* ALLOW\n".to_string()),
+                ("INLINE:x", "INLINE:x"),
+            ),
+        ] {
+            std::fs::write(&file, "OLD:.* ALLOW\n").unwrap();
+            let config = GatewayConfig {
+                server_port: Some(0),
+                pvlist_content: inline,
+                report_path: None,
+                ..Default::default()
+            };
+            let gw = GatewayServer::build_in(dir.path(), config).await.unwrap();
+            let served = |names: [&'static str; 3]| {
+                let pvlist = gw.pvlist().load_full();
+                names.map(|name| pvlist.match_name(name).is_some())
+            };
+            let names = ["OLD:x", "NEW:x", "INLINE:x"];
+            assert_eq!(served(names), names.map(|name| name == serves.0));
+
+            std::fs::write(&file, "NEW:.* ALLOW\n").unwrap();
+            gw.commands
+                .dispatch(crate::ca_gateway::command::GatewayCommand::ReloadAccess)
+                .await
+                .unwrap();
+            assert_eq!(served(names), names.map(|name| name == serves.1));
+        }
     }
 
     // Same reason as `build_with_minimal_config`: the gateway builds a name-servers-only
@@ -1853,16 +2104,235 @@ mod tests {
         behind: usize,
         work: impl std::future::Future<Output = T>,
     ) -> T {
-        let release = async move {
-            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
-                while lane.waiting() <= behind {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("the work's match reached the lane");
-        };
+        let release = async move { until_waiting(&lane, behind + 1).await };
         tokio::join!(work, release).0
+    }
+
+    #[cfg(tokio_backend)]
+    fn parsed(pvlist: &str) -> Arc<crate::pvlist::PvList> {
+        Arc::new(crate::pvlist::parse_pvlist(pvlist, super::super::PVLIST_SYNTAX).unwrap())
+    }
+
+    /// Until `matches` wait on `lane`.
+    #[cfg(tokio_backend)]
+    async fn until_waiting(lane: &crate::match_lane::Held, matches: usize) {
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while lane.waiting() < matches {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the work's match reached the lane");
+    }
+
+    /// The `gateway.access` and `gateway.command` in the working directory
+    /// are read when none is configured, as C's are
+    /// (gateResources.cc:313-327), and only then.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn the_default_access_and_command_files_are_read_unless_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, content: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            Some(path)
+        };
+        write("gateway.access", "ASG(DEFAULT) { RULE(1,WRITE) }");
+        let default_commands = write("gateway.command", "AS\n");
+        let denying = write("other.access", "ASG(DEFAULT) { RULE(1,NONE) }");
+        let other_commands = write("other.command", "R1\n");
+        for (access_path, command_path, rights, commands) in [
+            (None, None, (true, true), &default_commands),
+            (
+                denying,
+                other_commands.clone(),
+                (false, false),
+                &other_commands,
+            ),
+        ] {
+            let gw = GatewayServer::build_in(
+                dir.path(),
+                GatewayConfig {
+                    access_path,
+                    command_path,
+                    server_port: Some(0),
+                    report_path: None,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let access = gw.access.load();
+            assert_eq!(
+                (
+                    access.can_read(b"DEFAULT", 1, b"u", b"h"),
+                    access.can_write(b"DEFAULT", 1, b"u", b"h"),
+                ),
+                rights
+            );
+            assert_eq!(&gw.config.command_path, commands);
+        }
+    }
+
+    #[cfg(tokio_backend)]
+    const DEFAULT_FILES: [&str; 3] = ["gateway.pvlist", "gateway.access", "gateway.command"];
+
+    /// The configured files of a gateway built in `dir` with none named.
+    #[cfg(tokio_backend)]
+    async fn default_files_in(dir: &std::path::Path) -> Result<[Option<PathBuf>; 3], String> {
+        let config = GatewayConfig {
+            server_port: Some(0),
+            report_path: None,
+            ..Default::default()
+        };
+        let built = GatewayServer::build_in(dir, config).await;
+        let config = built.map_err(|e| e.to_string())?.config;
+        Ok([config.pvlist_path, config.access_path, config.command_path])
+    }
+
+    /// No gateway starts beside any one default file that `make` made, and
+    /// the error names that file.
+    #[cfg(tokio_backend)]
+    async fn each_default_file_refuses_the_start(make: impl Fn(&std::path::Path)) {
+        for name in DEFAULT_FILES {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(name);
+            make(&file);
+            let error = default_files_in(dir.path()).await.expect_err(name);
+            assert!(error.contains(file.to_str().unwrap()), "{name}: {error}");
+        }
+    }
+
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_default_file_with_no_directory_entry_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(default_files_in(dir.path()).await, Ok([None, None, None]));
+    }
+
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_regular_default_file_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = DEFAULT_FILES.map(|name| dir.path().join(name));
+        for file in &files {
+            std::fs::write(file, "").unwrap();
+        }
+        assert_eq!(default_files_in(dir.path()).await, Ok(files.map(Some)));
+    }
+
+    #[cfg(all(tokio_backend, unix))]
+    #[tokio::test]
+    async fn a_dangling_link_for_a_default_file_refuses_the_start() {
+        each_default_file_refuses_the_start(|file| {
+            std::os::unix::fs::symlink("unmounted/file", file).unwrap();
+        })
+        .await;
+    }
+
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_directory_for_a_default_file_refuses_the_start() {
+        each_default_file_refuses_the_start(|file| std::fs::create_dir(file).unwrap()).await;
+    }
+
+    #[cfg(all(tokio_backend, unix))]
+    #[tokio::test]
+    async fn a_link_to_a_regular_default_file_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file"), "").unwrap();
+        let files = DEFAULT_FILES.map(|name| dir.path().join(name));
+        for file in &files {
+            std::os::unix::fs::symlink("file", file).unwrap();
+        }
+        assert_eq!(default_files_in(dir.path()).await, Ok(files.map(Some)));
+    }
+
+    #[cfg(all(tokio_backend, unix))]
+    #[tokio::test]
+    async fn a_link_loop_for_a_default_file_refuses_the_start() {
+        each_default_file_refuses_the_start(|file| {
+            std::os::unix::fs::symlink(file, file).unwrap();
+        })
+        .await;
+    }
+
+    #[cfg(all(tokio_backend, unix))]
+    fn set_mode(path: &std::path::Path, mode: u32) {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(path, mode).unwrap();
+    }
+
+    /// Root reads every file and searches every directory.
+    #[cfg(all(tokio_backend, unix))]
+    fn skipped_as_root() -> bool {
+        // SAFETY: geteuid cannot fail.
+        let root = unsafe { libc::geteuid() } == 0;
+        if root {
+            epics_base_rs::stderr_println!("SKIPPED: file modes do not bind root");
+        }
+        root
+    }
+
+    #[cfg(all(tokio_backend, unix))]
+    #[tokio::test]
+    async fn an_unreadable_default_file_refuses_the_start() {
+        if skipped_as_root() {
+            return;
+        }
+        each_default_file_refuses_the_start(|file| {
+            std::fs::write(file, "").unwrap();
+            set_mode(file, 0o000);
+        })
+        .await;
+    }
+
+    #[cfg(all(tokio_backend, unix))]
+    #[tokio::test]
+    async fn a_link_into_an_unsearchable_directory_refuses_the_start() {
+        if skipped_as_root() {
+            return;
+        }
+        each_default_file_refuses_the_start(|file| {
+            let locked = file.with_file_name("locked");
+            std::fs::create_dir(&locked).unwrap();
+            std::os::unix::fs::symlink(locked.join("file"), file).unwrap();
+            // Readable, so that the temporary directory can be removed.
+            set_mode(&locked, 0o600);
+        })
+        .await;
+    }
+
+    /// Whether or not the directory can still be listed.
+    #[cfg(all(tokio_backend, unix))]
+    #[tokio::test]
+    async fn a_default_file_in_an_unsearchable_directory_is_absent() {
+        if skipped_as_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for name in DEFAULT_FILES {
+            std::fs::write(dir.path().join(name), "not looked at").unwrap();
+        }
+        for mode in [0o000, 0o600] {
+            set_mode(dir.path(), mode);
+            let files = default_files_in(dir.path()).await;
+            set_mode(dir.path(), 0o700);
+            assert_eq!(files, Ok([None, None, None]), "mode {mode:o}");
+        }
+    }
+
+    /// Only a refused permission passes over a default file: after another
+    /// error it may be there, and hold what no client is to reach.
+    #[cfg(all(tokio_backend, unix))]
+    #[tokio::test]
+    async fn a_failed_lookup_of_a_default_file_refuses_the_start() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let error = default_files_in(file.path())
+            .await
+            .expect_err("a file searched");
+        let pvlist = file.path().join("gateway.pvlist");
+        assert!(error.contains(pvlist.to_str().unwrap()), "{error}");
     }
 
     /// A reload matches the cached names on the pvlist's match lane, as a
@@ -1960,12 +2430,14 @@ mod tests {
         })
         .await
         .expect("the match reached the lane");
-        let out = past_the_lane(lane, 1, reload(&server, "PV.* ALLOW\nPV:x DENY\n")).await;
-        assert!(out.contains("(1 PVs pruned)"), "{out}");
+        // A reload's first step, before its prune.
+        server.pvlist.store(parsed("PV.* ALLOW\nPV:x DENY\n"));
+        drop(lane);
         assert!(
             create.await.unwrap().is_none(),
-            "handed out a PV the reload pruned"
+            "handed out a PV the served list denies"
         );
+        assert_eq!(holds(&server, "PV:x").await, (false, false, false));
         assert!(
             server
                 .shadow_db
@@ -1997,37 +2469,27 @@ mod tests {
             .expect("the lookup was admitted")
             .expect("the hold is kept");
 
-        let lane = MatchLane::ca_gateway().hold();
         let (waiting, conform) = server.upstream.hold_next_conform_wait();
-        let judged = async {
-            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
-                while lane.waiting() == 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("the reload stored its list and matches on the lane");
-            resume.send(()).unwrap();
-            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
-                tokio::select! {
-                    handed = &mut create => panic!(
-                        "the lookup was answered before the reload pruned: {}",
-                        if handed.unwrap().is_some() { "a PV" } else { "none" }
-                    ),
-                    reached = waiting => reached.expect("the hold is kept"),
-                }
-            })
-            .await
-            .expect("the lookup waited for the reload");
-            conform.send(()).unwrap();
-            drop(lane);
-        };
-        let (out, ()) = tokio::join!(reload(&server, "PV.* ALLOW\nPV:x DENY\n"), judged);
-        assert!(out.contains("(1 PVs pruned)"), "{out}");
+        // A reload's first step: its prune has not come.
+        server.pvlist.store(parsed("PV.* ALLOW\nPV:x DENY\n"));
+        resume.send(()).unwrap();
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            tokio::select! {
+                handed = &mut create => panic!(
+                    "the lookup was answered before the name was pruned: {}",
+                    if handed.unwrap().is_some() { "a PV" } else { "none" }
+                ),
+                reached = waiting => reached.expect("the hold is kept"),
+            }
+        })
+        .await
+        .expect("the lookup conforms the name to the list served");
+        conform.send(()).unwrap();
         assert!(
             create.await.unwrap().is_none(),
-            "handed out a PV the reload pruned"
+            "handed out a PV the served list denies"
         );
+        assert_eq!(holds(&server, "PV:x").await, (false, false, false));
     }
 
     /// A request made once a reload stored its list matches on the new one,
@@ -2055,29 +2517,19 @@ mod tests {
         })
         .await
         .expect("the first match reached the lane");
-        let asked = async {
-            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
-                while lane.waiting() < 2 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("the reload's match reached the lane");
-            let after = asking();
-            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
-                while !after.is_finished() && lane.waiting() < 3 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("the request made after the reload waits on the old list's match");
-            drop(lane);
-            after.await.unwrap()
-        };
-        let (_, answered) = tokio::join!(
-            reload(&server, "PV.* ALLOW\nPV:x DENY FROM 192.0.2.5\n"),
-            asked
-        );
+        server
+            .pvlist
+            .store(parsed("PV.* ALLOW\nPV:x DENY FROM 192.0.2.5\n"));
+        let after = asking();
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while !after.is_finished() && lane.waiting() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the request made after the reload waits on the old list's match");
+        drop(lane);
+        let answered = after.await.unwrap();
         assert!(!answered, "answered from the old list");
         before.await.unwrap();
     }
@@ -2135,10 +2587,7 @@ mod tests {
     /// gateway's own stat / heartbeat / control PVs too. C runs
     /// `gateAs::findEntry` (gateAs.h:270-276) on every name before its
     /// stat-prefix branch (gateServer.cc:1564-1573), so a stat PV not
-    /// admitted by `.pvlist` answers does-not-exist. Pre-fix the gate's
-    /// cache-miss path returned `true` unconditionally — stat PVs live in
-    /// `simple_pvs` and never in the upstream cache, so the gate always
-    /// cache-misses on them and leaked them past a restrictive pvlist.
+    /// admitted by `.pvlist` answers does-not-exist.
     // Same reason as `build_with_minimal_config`: the gateway builds a name-servers-only
     // upstream `CaClient` with no name server under this feature.
     #[cfg(tokio_backend)]
@@ -2149,9 +2598,8 @@ mod tests {
         let peer: SocketAddr = "192.0.2.5:5064".parse().unwrap();
 
         // Restrictive pvlist: only `PV.*` is allowed; the `gateway:` stat
-        // prefix is NOT. `build()` publishes the stat PVs into the shadow
-        // DB, so `gateway:heartbeat` is in `simple_pvs` but must not be
-        // advertised under this pvlist.
+        // prefix is NOT, so the `gateway:heartbeat` that `build()` publishes
+        // must not be advertised under this pvlist.
         let config = GatewayConfig {
             pvlist_content: Some("PV.* ALLOW\n".to_string()),
             stats_prefix: "gateway".to_string(),
@@ -2160,10 +2608,9 @@ mod tests {
             ..Default::default()
         };
         let server = GatewayServer::build(config).await.unwrap();
-        // Registered in the shadow DB (gate-independent lookup).
         assert!(
-            server.shadow_db.find_pv("gateway:heartbeat").is_some(),
-            "build() must register the stat PV in the shadow DB"
+            server.own_db.find_pv("gateway:heartbeat").is_some(),
+            "build() must publish the stat PV"
         );
         // But hidden by the restrictive pvlist that omits the stat prefix.
         assert!(
@@ -2224,6 +2671,24 @@ mod tests {
         pvlist: &str,
         connect_timeout: Duration,
     ) -> (GatewayServer, Arc<epics_ca_rs::server::CaServer>) {
+        let config = GatewayConfig {
+            pvlist_content: Some(pvlist.to_string()),
+            timeouts: CacheTimeouts {
+                connect_timeout,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        gateway_configured(port, hosted, config).await
+    }
+
+    /// [`gateway_over`], of `config` on ports of its own.
+    #[cfg(tokio_backend)]
+    async fn gateway_configured(
+        port: u16,
+        hosted: &[(&str, f64)],
+        config: GatewayConfig,
+    ) -> (GatewayServer, Arc<epics_ca_rs::server::CaServer>) {
         let mut upstream = epics_ca_rs::server::CaServer::builder()
             .port(port)
             .tcp_port(0);
@@ -2236,13 +2701,8 @@ mod tests {
             async move { upstream.run().await }
         });
         let gw = GatewayServer::build(GatewayConfig {
-            pvlist_content: Some(pvlist.to_string()),
             server_port: Some(0),
-            timeouts: CacheTimeouts {
-                connect_timeout,
-                ..Default::default()
-            },
-            ..Default::default()
+            ..config
         })
         .await
         .expect("gateway");
@@ -2256,7 +2716,8 @@ mod tests {
         if pv.is_pending() {
             return None;
         }
-        match pv.read_snapshot().await.ok()?.value {
+        let asked = epics_base_rs::types::DBR_TIME_DOUBLE;
+        match pv.read_snapshot(asked).await.ok()?.value {
             epics_base_rs::types::EpicsValue::Double(v) => Some(v),
             _ => None,
         }
@@ -2328,6 +2789,208 @@ mod tests {
 
         assert!(!search.await.unwrap(), "answered a name the reload denies");
         assert_eq!(holds(&gw, "GW:present").await, (false, false, false));
+    }
+
+    /// As many names wait for their pvlist match as may, one whose lookup
+    /// stopped waiting among them; past them a name is not found at once,
+    /// while one waiting is joined and one the list has decided is served.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_name_waits_for_its_match_past_the_places() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let hosted = [("GW:present", 1.0), ("GW:late", 2.0)];
+        let (gw, _upstream) = gateway_over(port, &hosted, "GW:.* ALLOW\n", Duration::MAX).await;
+        until_served(&gw, "GW:present", 1.0).await;
+        let place = || gw.upstream.match_place(b"GW:absent");
+        let mut others: Vec<_> = std::iter::from_fn(place).collect();
+        others.truncate(others.len() - 2);
+        let lane = MatchLane::ca_gateway().hold();
+        let search = |name: &'static str| {
+            let db = gw.shadow_db.clone();
+            tokio::spawn(async move { db.has_name_from(name, None).await })
+        };
+        let until_waiting = async |names: usize| {
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+                while lane.waiting() < names {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{names} names reached the lane"));
+        };
+        let answered = async |search: tokio::task::JoinHandle<bool>, what: &str| {
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, search)
+                .await
+                .unwrap_or_else(|_| panic!("{what} is answered"))
+                .unwrap()
+        };
+
+        let left = search("NO:left");
+        until_waiting(1).await;
+        left.abort();
+        assert!(left.await.unwrap_err().is_cancelled());
+        let waiting = search("NO:waiting");
+        until_waiting(2).await;
+
+        assert!(!answered(search("GW:late"), "a name past the places").await);
+        assert!(answered(search("GW:present"), "a decided name").await);
+        let mut joined = Box::pin(gw.shadow_db.has_name_from("NO:waiting", None));
+        let at_once = futures_util::FutureExt::now_or_never(&mut joined);
+        assert_eq!(at_once, None, "a waiting name is joined");
+        assert_eq!(lane.waiting(), 2, "names on the lane");
+
+        drop(lane);
+        assert!(!answered(waiting, "the waiting name").await);
+        assert!(!joined.await);
+        until_served(&gw, "GW:late", 2.0).await;
+
+        let connecting = search("GW:absent");
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while !holds(&gw, "GW:absent").await.1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the absent name is matched and connects");
+        let free = (place(), place());
+        assert!(free.0.is_some() && free.1.is_some(), "a connect keeps one");
+        connecting.abort();
+        drop(others);
+    }
+
+    /// A served name whose decision the list has forgotten is matched however
+    /// many others wait for theirs, filters on the gateway's own PVs among
+    /// them; those served that wait are counted too.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn names_waiting_for_their_match_keep_out_no_served_one() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let pvlist = "GW:.* ALLOW\ngateway:.* ALLOW\n";
+        let (gw, upstream) =
+            gateway_over(port, &[("GW:present", 1.0)], pvlist, Duration::MAX).await;
+        until_served(&gw, "GW:present", 1.0).await;
+        let found = async |name: &str| {
+            let search = gw.shadow_db.has_name_from(name, None);
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, search)
+                .await
+                .expect("the search is answered")
+        };
+        let forget = || {
+            let pvlist = gw.pvlist.load_full();
+            // Past what it remembers of the names it decided last.
+            for other in 0..2000 {
+                pvlist.match_name(format!("GW:{other:05000}").as_bytes());
+            }
+            assert!(MatchLane::decided(&pvlist, b"GW:present", None).is_none());
+        };
+        let own = r#"gateway:vctotal.{"dbnd":{"abs":1}}"#;
+        assert!(found("gateway:vctotal").await && found(own).await);
+        let _others: Vec<_> =
+            std::iter::from_fn(|| gw.upstream.match_place(b"GW:absent")).collect();
+        forget();
+        assert!(
+            found("GW:present").await,
+            "kept out by the names not served"
+        );
+        assert!(
+            !found(r#"gateway:vctotal.{"dbnd":{"abs":2}}"#).await,
+            "a filter on an own PV takes a place of the names served"
+        );
+
+        let served: Vec<_> =
+            std::iter::from_fn(|| gw.upstream.match_place(b"GW:present")).collect();
+        forget();
+        assert!(!found("GW:present").await, "waits past the places");
+        drop(served);
+        assert!(found("GW:present").await, "found once one is free");
+
+        assert!(
+            upstream
+                .database()
+                .remove_simple_pv("GW:present")
+                .await
+                .is_some()
+        );
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while gw.shadow_db.find_pv("GW:present").is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the name's upstream is seen down");
+        assert!(
+            gw.upstream.match_place(b"GW:present").is_none(),
+            "a name whose upstream is down takes a place of the names served"
+        );
+    }
+
+    /// However many lookups wait for a name's match, from the first poll of
+    /// the first they hold one place, and each other name holds one.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_lookups_of_a_name_hold_one_match_place() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let gw = gateway_over_upstream_hosting_present(port).await;
+        let free = || {
+            let taken: Vec<_> = std::iter::from_fn(|| gw.upstream.match_place(b"NO:any")).collect();
+            taken.len()
+        };
+        let all = free();
+        let lane = MatchLane::ca_gateway().hold();
+        let ask = |name: String| {
+            let db = gw.shadow_db.clone();
+            let mut lookup = Box::pin(async move { db.has_name_from(&name, None).await });
+            let at_once = futures_util::FutureExt::now_or_never(&mut lookup);
+            assert_eq!(at_once, None, "answered with the lane held");
+            lookup
+        };
+
+        let one: Vec<_> = (0..1000).map(|_| ask("NO:one".into())).collect();
+        assert_eq!(all - free(), 1, "places of one name");
+        let many: Vec<_> = (0..1000).map(|n| ask(format!("NO:{n}"))).collect();
+        assert_eq!(all - free(), 1001, "places of as many names");
+
+        drop((one, many, lane));
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while free() < all {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a matched name gives its place back");
+    }
+
+    /// A name no CA client can create a channel of is not found without a
+    /// match, up to 64 KB as a search may carry of it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_name_no_client_can_create_waits_for_no_match() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let gw = gateway_over_upstream_hosting_present(port).await;
+        let lane = MatchLane::ca_gateway().hold();
+        let long = format!("GW:{}", "X".repeat(60_000));
+        let found = epics_base_rs::runtime::task::timeout(
+            fact_budget::FACT_BUDGET,
+            gw.shadow_db.has_name_from(&long, None),
+        );
+        assert!(!found.await.expect("answered with the lane held"));
+        assert_eq!(lane.waiting(), 0, "names on the lane");
     }
 
     /// A search whose upstream subscribe is still running when a reload
@@ -2440,51 +3103,38 @@ mod tests {
         until_serving(&gw, "GW:alias", 2.0, true).await;
     }
 
-    /// A connect completing while the reaper is busy with another entry is
-    /// not demoted after it: the reaper decides and applies each entry's
-    /// transition under that entry's lock, so a create's `Connected` lands
-    /// before the decision or after the demotion, never between them.
+    /// A cleanup pass over a name still connecting past `connect_timeout`
+    /// leaves it its entry, which counts it once it connects.
     #[cfg(tokio_backend)]
-    #[tokio::test]
-    async fn a_connect_completing_during_a_cleanup_pass_is_not_demoted() {
-        let gw = GatewayServer::build(GatewayConfig {
-            server_port: Some(0),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        {
-            let mut cache = gw.cache.write().await;
-            cache.get_or_create("PV:a");
-            cache.get_or_create("PV:b");
-        }
-        let (connecting, busy) = {
-            let cache = gw.cache.read().await;
-            let order = cache.names();
-            (
-                cache.get(&order[0]).expect("first"),
-                cache.get(&order[1]).expect("second"),
-            )
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cleanup_pass_leaves_a_running_create_its_entry() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
         };
-        let held = busy.write().await;
-        let upstream = gw.upstream.clone();
-        let reaper = tokio::spawn(async move {
-            let timeouts = CacheTimeouts {
-                connect_timeout: Duration::ZERO,
-                ..Default::default()
-            };
-            upstream.cleanup(&timeouts).await
+        let (gw, upstream) = gateway_over(port, &[], "GW:.* ALLOW\n", Duration::MAX).await;
+        let search = tokio::spawn({
+            let db = gw.shadow_db.clone();
+            async move { db.has_name_from("GW:x", None).await }
         });
-        // The reaper takes the first entry and waits on the second.
-        tokio::task::yield_now().await;
-        connecting
-            .write()
+        until("the create runs", async || {
+            gw.cache.read().await.get("GW:x").is_some()
+        })
+        .await;
+        let past = CacheTimeouts {
+            connect_timeout: Duration::ZERO,
+            ..Default::default()
+        };
+        assert!(gw.upstream.cleanup(&past).await.is_empty());
+        upstream
+            .add_pv("GW:x", epics_base_rs::types::EpicsValue::Double(1.0))
             .await
-            .set_upstream(crate::ca_gateway::UpstreamState::Connected);
-        drop(held);
-        reaper.await.expect("the pass ends");
+            .unwrap();
+        assert!(search.await.expect("the search ends"), "GW:x is served");
+        let entry = gw.cache.read().await.get("GW:x").expect("its entry");
         assert_eq!(
-            connecting.read().await.state(),
+            entry.read().await.state(),
             crate::ca_gateway::PvState::Inactive
         );
     }
@@ -2565,49 +3215,90 @@ mod tests {
         );
     }
 
-    /// A name the reaper evicts is refused to a search and to a create from
-    /// its eviction on, though its shadow PV is still being withdrawn: no
-    /// client is handed a PV whose subscription is being retired. Once it is
-    /// gone, the next search subscribes the name anew.
+    /// A search and a create of a name whose shadow PV goes while the gate
+    /// decides on it, to the idle sweep or to a reload that sends the name to
+    /// another upstream PV, are answered with the PV the name has next, as
+    /// are those that come before its old subscription has ended.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_evicted_name_is_refused_while_its_pv_is_withdrawn() {
+    async fn a_lookup_across_the_end_of_a_pv_is_served_the_next_one() {
         let Some([port]) =
             named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
         else {
             return;
         };
-        let (gw, _upstream) =
-            gateway_over(port, &[("GW:x", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
-        until_served(&gw, "GW:x", 1.0).await;
-        let (arrived, release) = gw.upstream.hold_next_end();
-        let reaper = tokio::spawn({
-            let upstream = gw.upstream.clone();
-            async move {
-                let idle = CacheTimeouts {
-                    inactive_timeout: Duration::ZERO,
-                    ..Default::default()
-                };
-                upstream.cleanup(&idle).await
-            }
-        });
-        arrived.await.expect("the eviction ends the subscription");
-        assert!(
-            gw.shadow_db.find_pv("GW:x").is_some(),
-            "the shadow PV is still registered"
-        );
-        assert!(
-            !gw.shadow_db.has_name_from("GW:x", None).await,
-            "a search is answered"
-        );
-        assert!(
-            gw.shadow_db.find_entry_from("GW:x", None).await.is_none(),
-            "a create is handed the PV being retired"
-        );
-        let _ = release.send(());
-        let evicted = reaper.await.expect("the pass ends");
-        assert_eq!(evicted, ["GW:x"]);
-        until_served(&gw, "GW:x", 1.0).await;
+        let (gw, _upstream) = gateway_over(
+            port,
+            &[("GW:x", 1.0), ("GW:other", 2.0)],
+            "GW:.* ALLOW\n",
+            Duration::MAX,
+        )
+        .await;
+        let gw = Arc::new(gw);
+        for (searching, retargeted, want) in [
+            (true, false, 1.0),
+            (false, false, 1.0),
+            (true, true, 2.0),
+            (false, true, 1.0),
+        ] {
+            until(&format!("GW:x is served before {want}"), async || {
+                gw.shadow_db.has_name_from("GW:x", None).await
+            })
+            .await;
+            let old = gw.shadow_db.find_pv("GW:x").expect("the shadow PV");
+            let lookup = || {
+                let db = gw.shadow_db.clone();
+                tokio::spawn(async move {
+                    match searching {
+                        true => db.has_name_from("GW:x", None).await,
+                        false => match db.find_entry_from("GW:x", None).await {
+                            Some(epics_base_rs::server::database::PvEntry::Simple(pv)) => {
+                                !pv.is_destroyed()
+                            }
+                            _ => false,
+                        },
+                    }
+                })
+            };
+
+            let (admitted, resume) = super::super::upstream::Pause::arm(&gw.lookup_gates.admitted);
+            let across = lookup();
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, admitted)
+                .await
+                .expect("the gate admitted the lookup")
+                .expect("the hold is kept");
+            let (ending, end) = gw.upstream.hold_next_end();
+            let ended = tokio::spawn({
+                let gw = gw.clone();
+                async move {
+                    if retargeted {
+                        let to = if want == 2.0 {
+                            "ALIAS GW:other"
+                        } else {
+                            "ALLOW"
+                        };
+                        reload(&gw, &format!("GW:.* ALLOW\nGW:x {to}\n")).await;
+                    } else {
+                        let idle = CacheTimeouts {
+                            inactive_timeout: Duration::ZERO,
+                            ..Default::default()
+                        };
+                        assert_eq!(gw.upstream.cleanup(&idle).await, ["GW:x"]);
+                    }
+                }
+            });
+            ending.await.expect("the subscription ends");
+            assert!(old.is_destroyed(), "the shadow PV outlived its entry");
+            let _ = resume.send(());
+            let after = lookup();
+            let _ = end.send(());
+            ended.await.expect("the end ran");
+
+            let case = format!("searching {searching}, retargeted {retargeted}");
+            assert!(across.await.unwrap(), "refused across the end: {case}");
+            assert!(after.await.unwrap(), "refused after the end: {case}");
+            until_served(&gw, "GW:x", want).await;
+        }
     }
 
     /// A reload counts as pruned only the names whose subscriptions it
@@ -2655,12 +3346,72 @@ mod tests {
         let preload = dir.path().join("preload");
         std::fs::write(&preload, "GW:absent\nGW:a\n").expect("preload file");
         gw.config.preload_path = Some(preload);
-        let preloaded =
-            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, gw.preload_pvs())
-                .await
-                .expect("the preload ends");
-        assert_eq!(preloaded.ok(), Some(1));
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            // Its one try may end before a live upstream has connected.
+            while gw.preload_pvs().await.expect("the miss is skipped") != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the name after the miss is subscribed");
         until_serving(&gw, "GW:a", 1.0, false).await;
+    }
+
+    /// A preload file that cannot be read ends the start with an error that
+    /// names it.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_unreadable_preload_file_is_named_in_the_error() {
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("temp");
+        for unreadable in [dir.path().join("missing"), dir.path().to_path_buf()] {
+            let config = GatewayConfig {
+                preload_path: Some(unreadable.clone()),
+                ..Default::default()
+            };
+            let run = gateway_of(config, None).await.run().await;
+            let error = run.expect_err("an unreadable preload file").to_string();
+            let named = unreadable.display().to_string();
+            assert!(error.contains(&named), "{named}: {error}");
+        }
+    }
+
+    /// A preload name that is absent upstream holds up neither the names
+    /// after it nor, once it is given up, those past the names tried at once.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_absent_preload_name_holds_up_no_other() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("temp");
+        for (absent, connect_timeout) in [
+            (PRELOAD_AT_ONCE - 1, Duration::MAX),
+            (PRELOAD_AT_ONCE, Duration::from_secs(2)),
+        ] {
+            let (mut gw, _upstream) =
+                gateway_over(port, &[("GW:a", 1.0)], "GW:.* ALLOW\n", connect_timeout).await;
+            let preload = dir.path().join("preload");
+            let mut names: String = (0..absent).map(|i| format!("GW:absent{i}\n")).collect();
+            names.push_str("GW:a\n");
+            std::fs::write(&preload, names).expect("preload file");
+            gw.config.preload_path = Some(preload);
+            // A preload gives up `GW:a` too if it takes this long to connect.
+            let until_preloaded = async {
+                while gw.preload_pvs().await.expect("the misses are skipped") != 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                () = until_preloaded => {}
+                () = until_serving(&gw, "GW:a", 1.0, false) => {}
+            }
+            until_serving(&gw, "GW:a", 1.0, false).await;
+        }
     }
 
     /// A search for a name whose upstream went down is answered
@@ -2718,6 +3469,45 @@ mod tests {
         gw.beacon_anomaly.reset();
         until_served(&gw, "GW:a", 1.0).await;
         assert!(gw.beacon_anomaly.elapsed().is_none(), "raised an anomaly");
+    }
+
+    /// A lookup finds a name's shadow PV only once its state says that the
+    /// upstream is connected, so none landing as it connects is refused.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shadow_pv_is_not_found_while_its_name_is_connecting() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let (gw, upstream) = gateway_over(port, &[], "GW:.* ALLOW\n", Duration::MAX).await;
+        let create = tokio::spawn({
+            let db = gw.shadow_db.clone();
+            async move { db.find_entry_from("GW:a", None).await.is_some() }
+        });
+        until("the create is connecting", async || {
+            gw.cache.read().await.get("GW:a").is_some()
+        })
+        .await;
+        let entry = gw.cache.read().await.get("GW:a").expect("its entry");
+        let connecting = entry.read().await;
+        upstream
+            .database()
+            .add_pv("GW:a", epics_base_rs::types::EpicsValue::Double(1.0))
+            .await
+            .expect("the upstream hosts it");
+        until("the connect waits to change the state", async || {
+            entry.try_read().is_err()
+        })
+        .await;
+        assert!(
+            gw.shadow_db.find_pv("GW:a").is_none(),
+            "found while its name is {:?}",
+            connecting.state()
+        );
+        drop(connecting);
+        assert!(create.await.expect("the create ends"), "refused");
     }
 
     /// A PV whose upstream went down and comes back raises a beacon
@@ -2852,7 +3642,12 @@ mod tests {
         std::fs::write(&preload, "GW:a\n").expect("preload file");
         gw.config.preload_path = Some(preload);
         let lane = MatchLane::ca_gateway().hold();
-        let preloaded = past_the_lane(lane, 0, gw.preload_pvs()).await;
+        let preloaded = epics_base_rs::runtime::task::timeout(
+            fact_budget::FACT_BUDGET,
+            past_the_lane(lane, 0, gw.preload_pvs()),
+        )
+        .await
+        .expect("the preload ends");
         assert_eq!(preloaded.ok(), Some(1));
     }
 
@@ -2942,27 +3737,25 @@ mod tests {
             return;
         };
         let gw = gateway_over_upstream_hosting_present(port).await;
-        let until_waiting = async |lane: &crate::match_lane::Held, what: &str| {
-            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
-                while lane.waiting() == 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("{what} reached the lane"));
-        };
-        let admitting = MatchLane::ca_gateway().hold();
+        let (reached, subscribe) = gw.upstream.hold_watcher();
         let search = tokio::spawn({
             let db = gw.shadow_db.clone();
             async move { db.has_name_from("GW:present", None).await }
         });
-        until_waiting(&admitting, "the search's admission").await;
-        reload(&gw, "GW:.* ALLOW\nGW:present ALLOW First 1\n").await;
-        drop(admitting);
-        let conforming = MatchLane::ca_gateway().hold();
-        until_waiting(&conforming, "the subscribed search's re-match").await;
-        let second = reload(&gw, "GW:.* ALLOW\nGW:present ALLOW Second 1\n");
-        past_the_lane(conforming, 1, second).await;
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, reached)
+            .await
+            .expect("the subscribe reached its commit")
+            .expect("the hold is kept");
+        let lane = MatchLane::ca_gateway().hold();
+        let first = reload(&gw, "GW:.* ALLOW\nGW:present ALLOW First 1\n");
+        let then = async {
+            until_waiting(&lane, 1).await;
+            subscribe.send(()).unwrap();
+            until_waiting(&lane, 2).await;
+            let second = reload(&gw, "GW:.* ALLOW\nGW:present ALLOW Second 1\n");
+            past_the_lane(lane, 2, second).await;
+        };
+        tokio::join!(first, then);
 
         assert!(search.await.unwrap());
         assert_eq!(
@@ -3148,6 +3941,16 @@ mod tests {
             .await
             .expect("CA server");
         let upstream_pv = upstream.database().find_pv(name).expect("upstream PV");
+        // A PV without a time is served with that of each read, which would
+        // make the log monitor's first event a new one.
+        upstream_pv
+            .set_snapshot(epics_base_rs::server::snapshot::Snapshot::new(
+                epics_base_rs::types::EpicsValue::Double(0.0),
+                0,
+                0,
+                std::time::SystemTime::now(),
+            ))
+            .expect("a value of the PV's type");
         tokio::spawn(async move { upstream.run().await });
         let gw = GatewayServer::build(GatewayConfig {
             pvlist_content: Some("GW:.* ALLOW\n".to_string()),
@@ -3158,7 +3961,7 @@ mod tests {
         .await
         .expect("gateway");
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], gw.tcp_port()));
-        let cache = gw.cache.clone();
+        let (cache, shadow_db) = (gw.cache.clone(), gw.shadow_db.clone());
         let stop = gw.shutdown_handle();
         let served = tokio::spawn(gw.run());
 
@@ -3180,6 +3983,7 @@ mod tests {
             block_in_place(|| payload_double(&circuit.expect(CA_PROTO_EVENT_ADD, what)))
         };
 
+        block_in_place(|| find(&shadow_db, name));
         let (mut value, _) = monitor(DBE_VALUE);
         let (first_log, _) = monitor(DBE_LOG);
         until(
@@ -3254,7 +4058,7 @@ mod tests {
         names: &[String],
         channels: u32,
     ) -> (raw_ca::Circuit, Vec<u32>) {
-        use epics_ca_rs::protocol::CA_PROTO_CREATE_CHAN;
+        use epics_ca_rs::protocol::{CA_PROTO_CREATE_CH_FAIL, CA_PROTO_CREATE_CHAN};
         use raw_ca::{connect_and_handshake, create_chan_frame, event_add_frame_with_mask};
         let id = |frame: &[u8], at: usize| {
             u32::from_be_bytes(frame[at..at + 4].try_into().expect("four bytes"))
@@ -3266,7 +4070,11 @@ mod tests {
         circuit.send(&creates);
         let mut sids = vec![0; channels as usize];
         for _ in 0..channels {
-            let reply = circuit.expect(CA_PROTO_CREATE_CHAN, "a storm channel");
+            let reply = circuit.expect_absent_before(
+                |f| raw_ca::cmmd_of(f) == CA_PROTO_CREATE_CH_FAIL,
+                |f| raw_ca::cmmd_of(f) == CA_PROTO_CREATE_CHAN,
+                "a storm channel, none refused",
+            );
             sids[id(&reply, 8) as usize] = id(&reply, 12);
         }
         let monitors: Vec<u8> = (0..channels)
@@ -3279,7 +4087,7 @@ mod tests {
     /// Ten thousand channels, each with a monitor, opened by ten circuits at
     /// once and closed half by CLEAR_CHANNEL and half by the circuits' end:
     /// each PV counts exactly the channels and monitors open on it, so it is
-    /// `Active` while one is, and no-cache holds its upstream monitor open
+    /// `Active` while one is, and no-cache holds its upstream monitors open
     /// exactly as long. C counts a vc's channels as cas creates and destroys
     /// them (gateVc.cc `addChan` / `removeChan`); the connection-event
     /// broadcast these counts came from lost thousands of events a storm.
@@ -3358,9 +4166,10 @@ mod tests {
             vec![all; PVS],
             "every channel and monitor open"
         );
-        until("each PV's monitors hold its upstream monitor", async || {
-            upstream_monitors() == vec![1; PVS]
-        })
+        until(
+            "each PV's monitors hold its upstream monitors",
+            async || upstream_monitors() == vec![2; PVS],
+        )
         .await;
 
         let hard_closed = circuits.split_off(CIRCUITS as usize / 2);
@@ -3393,7 +4202,7 @@ mod tests {
             counts().await == vec![(PvState::Inactive, 0, 0); PVS]
         })
         .await;
-        until("no monitor holds an upstream monitor open", async || {
+        until("no monitor holds the upstream monitors open", async || {
             upstream_monitors() == vec![0; PVS]
         })
         .await;
@@ -3701,19 +4510,1838 @@ mod tests {
         else {
             return;
         };
-        let gw = gateway_over_upstream_hosting_present(port).await;
+        // Upstream hosts the name only once the lookup is given up, so the
+        // connect cannot end before.
+        let (gw, upstream) = gateway_over(port, &[], "GW:.* ALLOW\n", Duration::MAX).await;
         {
-            let lookup = gw.shadow_db.has_name_from("GW:present", None);
+            let lookup = gw.shadow_db.has_name_from("GW:late", None);
             let mut lookup = std::pin::pin!(lookup);
             let first = lookup
                 .as_mut()
                 .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
             assert!(first.is_pending(), "the name connects upstream first");
         }
-        let mut subscribed = gw.upstream.is_subscribed("GW:present");
-        while !subscribed {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            subscribed = gw.upstream.is_subscribed("GW:present");
+        upstream
+            .add_pv("GW:late", epics_base_rs::types::EpicsValue::Double(1.0))
+            .await
+            .expect("upstream gains the name");
+        until("the connect goes on without its lookup", async || {
+            gw.upstream.is_subscribed("GW:late")
+        })
+        .await;
+    }
+
+    const OPERATOR_ACF: &str = "UAG(Operators) { raw-e2e }\n\
+        ASG(DEFAULT) { RULE(1, READ) }\n\
+        ASG(Operators) { RULE(1, READ) RULE(1, WRITE) { UAG(Operators) } }\n\
+        ASG(Hidden) { RULE(1, NONE) }\n";
+
+    /// A gateway of no upstream PV under `acf`, none being no access file.
+    #[cfg(tokio_backend)]
+    async fn gateway_under(pvlist: &str, acf: Option<&str>, read_only: bool) -> GatewayServer {
+        let config = GatewayConfig {
+            pvlist_content: Some(pvlist.to_string()),
+            read_only,
+            ..Default::default()
+        };
+        gateway_of(config, acf).await
+    }
+
+    /// The gateway `config` describes, on ports of its own, under `acf`,
+    /// none being no access file.
+    #[cfg(tokio_backend)]
+    async fn gateway_of(config: GatewayConfig, acf: Option<&str>) -> GatewayServer {
+        let gw = GatewayServer::build(GatewayConfig {
+            server_port: Some(0),
+            report_path: None,
+            ..config
+        })
+        .await
+        .expect("gateway");
+        if let Some(acf) = acf {
+            let acf = AccessConfig::from_string(acf).expect("ACF parses");
+            gw.access.store(acf).await;
         }
+        gw
+    }
+
+    /// The access file and pvlist that keep every PV in `group`, which only
+    /// `op` may write; `guest` may write the PVs of no group of its own.
+    #[cfg(tokio_backend)]
+    fn both_files(group: &str) -> [String; 2] {
+        [
+            format!(
+                "UAG(ops) {{ op }} UAG(guests) {{ guest }}\n\
+                 ASG(DEFAULT) {{ RULE(1,READ) RULE(1,WRITE) {{ UAG(guests) }} }}\n\
+                 ASG({group}) {{ RULE(1,READ) RULE(1,WRITE) {{ UAG(ops) }} }}\n"
+            ),
+            format!("GW:.* ALLOW {group} 1\n"),
+        ]
+    }
+
+    /// `name` is served in `group` of [`both_files`], and judged so: what a
+    /// client is told, and what a put the group refuses comes to. One it takes
+    /// would match `name` on the list served, off the lane a test holds.
+    #[cfg(tokio_backend)]
+    async fn assert_judged_in(gw: &GatewayServer, name: &str, group: &str) {
+        use epics_base_rs::error::DbStatus;
+        use epics_base_rs::server::pv::WriteContext;
+        assert_eq!(
+            gw.upstream.asg_for(name.as_bytes()),
+            Some((Some(group.into()), 1)),
+            "{name}"
+        );
+        let pv = gw.shadow_db.find_pv(name).expect("a served PV");
+        let told = pv.access_hook().expect("an access check on every PV");
+        for (user, writes) in [("guest", false), ("op", true)] {
+            let told = told(user.as_bytes(), b"localhost");
+            assert_eq!((told.read, told.write), (true, writes), "{user} on {name}");
+        }
+        let put = pv.write_hook().expect("the shadow PV forwards puts")(
+            epics_base_rs::types::EpicsValue::Double(5.0).into(),
+            WriteContext {
+                user: b"guest".to_vec(),
+                host: b"localhost".to_vec(),
+                peer: "127.0.0.1:40000".to_string(),
+            },
+        );
+        assert_eq!(put.await.err(), Some(DbStatus::CAS_NO_WRITE), "{name}");
+    }
+
+    /// A gateway of [`both_files`] for the group `Old`, over an upstream
+    /// hosting `GW:a` and `GW:b`, the first of them served.
+    #[cfg(tokio_backend)]
+    async fn gateway_of_both_files(
+        port: u16,
+        dir: &std::path::Path,
+    ) -> (GatewayServer, Arc<epics_ca_rs::server::CaServer>) {
+        let (access, pvlist) = (dir.join("gw.access"), dir.join("gw.pvlist"));
+        let [acf, list] = both_files("Old");
+        std::fs::write(&access, acf).unwrap();
+        std::fs::write(&pvlist, list).unwrap();
+        let (gw, upstream) = gateway_configured(
+            port,
+            &[("GW:a", 1.0), ("GW:b", 1.0)],
+            GatewayConfig {
+                access_path: Some(access),
+                pvlist_path: Some(pvlist),
+                timeouts: CacheTimeouts {
+                    connect_timeout: Duration::MAX,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+        until_served(&gw, "GW:a", 1.0).await;
+        assert_judged_in(&gw, "GW:a", "Old").await;
+        (gw, upstream)
+    }
+
+    /// While the name service holds the pvlist of an `AS` whose access file
+    /// is read, every client is judged by the two files served before: on the
+    /// PV it has open and on one it searches meanwhile. Under the new access
+    /// file and the old pvlist a group renamed in both is `DEFAULT`, which
+    /// gives a write neither pair of files does.
+    #[cfg(all(unix, tokio_backend))]
+    #[test]
+    fn an_as_reload_waiting_for_a_host_judges_no_client_by_one_new_file() {
+        use super::super::command::GatewayCommand;
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        // One blocking thread, so a held one holds every host lookup.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (gw, _upstream) = gateway_of_both_files(port, dir.path()).await;
+
+            let [acf, list] = both_files("New");
+            std::fs::write(dir.path().join("gw.access"), acf).unwrap();
+            let slow = dir.path().join("gw.pvlist");
+            std::fs::remove_file(&slow).unwrap();
+            let fifo = std::ffi::CString::new(slow.to_str().unwrap()).unwrap();
+            // SAFETY: `fifo` is NUL-terminated.
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            let (opened_tx, opened) = tokio::sync::oneshot::channel();
+            let (content, contents) = std::sync::mpsc::channel::<String>();
+            let writer = std::thread::spawn(move || {
+                use std::io::Write;
+                let mut pipe = std::fs::File::options().write(true).open(slow).unwrap();
+                let _ = opened_tx.send(());
+                let content = contents.recv_timeout(fact_budget::FACT_BUDGET);
+                pipe.write_all(content.unwrap_or_default().as_bytes())
+                    .unwrap();
+            });
+            let reload = tokio::spawn({
+                let commands = gw.commands.clone();
+                async move { commands.dispatch(GatewayCommand::ReloadAccess).await }
+            });
+            opened
+                .await
+                .expect("the access file is read, then the pvlist");
+            // Behind the read of the pvlist, before its lookup.
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let (holding_tx, holding) = tokio::sync::oneshot::channel();
+            let hold = tokio::task::spawn_blocking(move || {
+                let _ = holding_tx.send(());
+                let _ = held.recv();
+            });
+            content
+                .send(format!("{list}GW:other DENY FROM 192.0.2.1\n"))
+                .unwrap();
+            holding.await.expect("the pvlist is read");
+            writer.join().unwrap();
+
+            assert_judged_in(&gw, "GW:a", "Old").await;
+            assert!(gw.shadow_db.has_name_from("GW:b", None).await);
+            assert_judged_in(&gw, "GW:b", "Old").await;
+            assert!(!reload.is_finished(), "the lookup is held");
+
+            release.send(()).unwrap();
+            hold.await.unwrap();
+            reload.await.unwrap().expect("the reload");
+            assert_judged_in(&gw, "GW:a", "New").await;
+            assert_judged_in(&gw, "GW:b", "New").await;
+        });
+    }
+
+    /// A PV that a reload of both files has not given them to is judged by the
+    /// two served before, and a lookup admitted on the new pvlist is answered
+    /// once its PV is judged by the two new ones.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_pv_goes_from_both_old_files_to_both_new_ones_at_once() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (gw, _upstream) = gateway_of_both_files(port, dir.path()).await;
+        assert!(gw.shadow_db.has_name_from("GW:b", None).await);
+
+        let [acf, list] = both_files("New");
+        let access = AccessConfig::from_string(&acf).expect("ACF parses");
+        gw.access()
+            .store_with(access, &gw.pvlist, parsed(&list))
+            .await;
+        for name in ["GW:a", "GW:b"] {
+            assert_judged_in(&gw, name, "Old").await;
+        }
+        for (looked_up, other, others_group) in [("GW:b", "GW:a", "Old"), ("GW:a", "GW:b", "New")] {
+            assert!(gw.shadow_db.has_name_from(looked_up, None).await);
+            assert_judged_in(&gw, looked_up, "New").await;
+            assert_judged_in(&gw, other, others_group).await;
+        }
+    }
+
+    /// No PV takes the two new files while the reload still matches another on
+    /// them: once it is through, each has.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_of_both_files_leaves_no_pv_behind_while_it_matches_another() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (gw, _upstream) = gateway_of_both_files(port, dir.path()).await;
+        assert!(gw.shadow_db.has_name_from("GW:b", None).await);
+
+        let [acf, list] = both_files("New");
+        let mut lane = MatchLane::ca_gateway().hold();
+        let reload = tokio::spawn({
+            let upstream = gw.upstream.clone();
+            let access = AccessConfig::from_string(&acf).expect("ACF parses");
+            async move { upstream.reload_with(access, parsed(&list)).await }
+        });
+        for matched in 0..2 {
+            if matched > 0 {
+                lane = lane.pass_waiting();
+            }
+            until_waiting(&lane, 1).await;
+            for name in ["GW:a", "GW:b"] {
+                assert_judged_in(&gw, name, "Old").await;
+            }
+        }
+        drop(lane);
+        reload.await.unwrap();
+        for name in ["GW:a", "GW:b"] {
+            assert_judged_in(&gw, name, "New").await;
+        }
+    }
+
+    /// A PV whose create a reload of both files overtakes is judged by the two
+    /// new ones, not by the policy of one and the group of the other.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pv_created_across_a_reload_of_both_files_is_judged_by_the_new_ones() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (gw, _upstream) = gateway_of_both_files(port, dir.path()).await;
+        let (reached, subscribe) = gw.upstream.hold_watcher();
+        let search = tokio::spawn({
+            let db = gw.shadow_db.clone();
+            async move { db.has_name_from("GW:b", None).await }
+        });
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, reached)
+            .await
+            .expect("the subscribe reached its commit")
+            .expect("the hold is kept");
+
+        let [acf, list] = both_files("New");
+        std::fs::write(dir.path().join("gw.access"), acf).unwrap();
+        std::fs::write(dir.path().join("gw.pvlist"), list).unwrap();
+        let reload = super::super::command::GatewayCommand::ReloadAccess;
+        gw.commands.dispatch(reload).await.expect("the reload");
+        subscribe.send(()).unwrap();
+        assert!(search.await.unwrap(), "a name both pvlists allow");
+        for name in ["GW:a", "GW:b"] {
+            assert_judged_in(&gw, name, "New").await;
+        }
+    }
+
+    /// SIGUSR1's reload and the control PVs' run on tasks of their own: the
+    /// file as the later one read it is what the gateway goes on serving,
+    /// also when the earlier one is still looking up a host.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_reload_replaces_no_later_one() {
+        use super::super::command::GatewayCommand;
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        // One blocking thread, so a held one holds every host lookup.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for command in [GatewayCommand::ReloadPvList, GatewayCommand::ReloadAccess] {
+            runtime.block_on(async {
+                let pvlist = dir.path().join("gw.pvlist");
+                std::fs::write(&pvlist, ".* ALLOW\n").unwrap();
+                let config = GatewayConfig {
+                    pvlist_path: Some(pvlist.clone()),
+                    ..Default::default()
+                };
+                let gw = gateway_of(config, None).await;
+                let (by_signal, by_put) = (gw.commands.clone(), gw.commands.clone());
+
+                std::fs::write(&pvlist, ".* ALLOW\nOLD DENY FROM 192.0.2.1\n").unwrap();
+                let (read, unread) = std::sync::mpsc::channel::<()>();
+                let reads = tokio::task::spawn_blocking(move || unread.recv());
+                let mut earlier = std::pin::pin!(by_signal.dispatch(command.clone()));
+                assert!(futures_util::poll!(&mut earlier).is_pending());
+                // Behind the read of the file, before its lookup.
+                let (release, held) = std::sync::mpsc::channel::<()>();
+                let (holding_tx, holding) = tokio::sync::oneshot::channel();
+                let lookups = tokio::task::spawn_blocking(move || {
+                    let _ = holding_tx.send(());
+                    held.recv()
+                });
+                read.send(()).unwrap();
+                reads.await.unwrap().unwrap();
+                holding.await.expect("the earlier file is read");
+                assert!(futures_util::poll!(&mut earlier).is_pending());
+                std::fs::write(&pvlist, ".* ALLOW\nSECRET DENY\n").unwrap();
+                let (later, _, earlier) = tokio::join!(
+                    by_put.dispatch(command.clone()),
+                    async { release.send(()) },
+                    earlier
+                );
+                earlier.expect("the earlier reload");
+                later.expect("the later reload");
+                lookups.await.unwrap().unwrap();
+                assert!(
+                    gw.pvlist.load().match_name("SECRET").is_none(),
+                    "{command:?}"
+                );
+            });
+        }
+    }
+
+    /// However a gateway ends, its upstream client ends with it, and the
+    /// descriptors of one that never served are closed.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_gateway_that_ended_keeps_no_upstream_client() {
+        use super::super::stats::open_fd_count;
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        // The first gateway opens what the process keeps for good.
+        drop(gateway_under(".* ALLOW\n", None, false).await);
+        for ended in ["dropped", "start failed", "stopped", "cancelled"] {
+            let before = open_fd_count();
+            let mut gw = gateway_under(".* ALLOW\n", None, false).await;
+            let client = Arc::downgrade(gw.upstream.client());
+            match ended {
+                "dropped" => drop(gw),
+                "start failed" => {
+                    gw.config.preload_path = Some("no such file".into());
+                    gw.run().await.expect_err("an unreadable preload file");
+                }
+                _ => {
+                    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], gw.tcp_port()));
+                    let stop = gw.shutdown_handle();
+                    let served = tokio::spawn(gw.run());
+                    tokio::task::block_in_place(|| drop(raw_ca::connect_and_handshake(addr)));
+                    if ended == "stopped" {
+                        stop.request();
+                        served.await.expect("no panic").expect("a clean end");
+                    } else {
+                        served.abort();
+                        served.await.expect_err("cancelled");
+                    }
+                }
+            }
+            until(&format!("{ended}: the client is dropped"), async || {
+                client.strong_count() == 0
+            })
+            .await;
+            if matches!(ended, "dropped" | "start failed") {
+                until(
+                    &format!("{ended}: its descriptors are closed"),
+                    async || open_fd_count() <= before,
+                )
+                .await;
+            }
+        }
+    }
+
+    /// The search and circuit of an upstream whose clients give up on it 1 s
+    /// after it stops answering.
+    #[cfg(tokio_backend)]
+    fn short_conn_tmo<const N: usize>(ports: [u16; N]) -> Vec<(&'static str, String)> {
+        let mut env = own_process::ca_search(ports);
+        env.push(("EPICS_CA_CONN_TMO", "1".into()));
+        env
+    }
+
+    /// How long `gw` went on after a request to stop, and its bound.
+    #[cfg(tokio_backend)]
+    async fn stopped(gw: GatewayServer) -> (Duration, Duration) {
+        let (stop, bound) = (gw.shutdown_handle(), gw.shutdown_bound());
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], gw.tcp_port()));
+        let served = tokio::spawn(gw.run());
+        tokio::task::block_in_place(|| drop(raw_ca::connect_and_handshake(addr)));
+        let asked = std::time::Instant::now();
+        stop.request();
+        tokio::time::timeout(bound + fact_budget::FACT_BUDGET, served)
+            .await
+            .expect("the gateway ends")
+            .expect("no panic")
+            .expect("a clean end");
+        (asked.elapsed(), bound)
+    }
+
+    /// The task that polls the run may be the one that ends the process: the
+    /// run then gets no further, and the exit does not wait for it for good.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_exit_goes_on_without_a_run_nobody_polls() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], short_conn_tmo)
+        else {
+            return;
+        };
+        let (gw, _upstream) =
+            gateway_over(port, &[("GW:x", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+        let mut run = std::pin::pin!(gw.run());
+        assert!(futures_util::poll!(&mut run).is_pending());
+        epics_base_rs::runtime::exit::call_at_exits();
+        run.await
+            .expect("the request the exit made is still taken up");
+    }
+
+    /// An upstream server stuck in a put reads no more of its circuit and
+    /// never closes it: a gateway with more puts queued to it than the kernel
+    /// takes still ends within its bound.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_gives_up_on_a_server_that_takes_no_more() {
+        use epics_base_rs::types::EpicsValue;
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], short_conn_tmo)
+        else {
+            return;
+        };
+        let (gw, upstream) =
+            gateway_over(port, &[("GW:x", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+        until_served(&gw, "GW:x", 1.0).await;
+        let array = EpicsValue::DoubleArray(vec![1.0; 2000].into());
+        upstream
+            .add_pv("GW:stuck", array.clone())
+            .await
+            .expect("upstream gains the array");
+        upstream
+            .database()
+            .find_pv("GW:stuck")
+            .expect("upstream PV")
+            .set_write_hook(Arc::new(|_, _| Box::pin(std::future::pending())));
+        let ch = gw.upstream.client().create_channel("GW:stuck");
+        ch.wait_connected(fact_budget::FACT_BUDGET)
+            .await
+            .expect("the array connects");
+        let mut queued = 0;
+        while let std::task::Poll::Ready(put) =
+            futures_util::poll!(std::pin::pin!(ch.put_nowait(&array)))
+        {
+            put.expect("a put on a live circuit");
+            queued += 1;
+            assert!(queued < 100_000, "the server goes on reading");
+        }
+
+        let (took, bound) = stopped(gw).await;
+        assert!(took <= bound, "{took:?} of {bound:?}, {queued} puts queued");
+    }
+
+    /// A subscription that does not end holds a stop up no longer than the
+    /// bound counts for it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_gives_up_on_a_subscription_that_does_not_end() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], short_conn_tmo)
+        else {
+            return;
+        };
+        let (gw, _upstream) =
+            gateway_over(port, &[("GW:x", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+        until_served(&gw, "GW:x", 1.0).await;
+        let (arrived, _held) = gw.upstream.hold_next_end();
+
+        let (took, bound) = stopped(gw).await;
+        assert!(took <= bound, "{took:?} of {bound:?}");
+        arrived.await.expect("the subscription was ending");
+    }
+
+    /// An exit from another current-thread runtime than the run's waits for
+    /// the run like any other.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_exit_on_another_runtime_waits_for_the_run() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], short_conn_tmo)
+        else {
+            return;
+        };
+        let (gw, _upstream) =
+            gateway_over(port, &[("GW:x", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+        until_served(&gw, "GW:x", 1.0).await;
+        let (_arrived, _held) = gw.upstream.hold_next_end();
+        let mut run = std::pin::pin!(gw.run());
+        assert!(futures_util::poll!(&mut run).is_pending());
+
+        let exit = tokio::task::spawn_blocking(|| {
+            let asked = std::time::Instant::now();
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(async { epics_base_rs::runtime::exit::call_at_exits() });
+            asked.elapsed()
+        });
+        run.await.expect("the run ends");
+        let took = exit.await.unwrap();
+        assert!(took >= super::super::upstream::ENDS_BOUND, "{took:?}");
+    }
+
+    /// `--putlog-all` records the put a read-only gateway or the access file
+    /// refuses, and counts it, as it records the one granted; the default
+    /// scope records neither, and the client is refused under both.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_put_log_of_every_write_records_the_refused_ones() {
+        use epics_ca_rs::protocol::{
+            CA_PROTO_WRITE_NOTIFY, ECA_NORMAL, ECA_NOWTACCESS, ECA_PUTFAIL,
+        };
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let refused = Some(("gateway:quitFlag 1 old=0 DENIED", 1));
+        let granted = Some(("gateway:quitFlag 1 old=0 OK", 0));
+        for (scope, asg, read_only, status, logged) in [
+            (
+                PutLogScope::AllWrites,
+                "Operators",
+                true,
+                ECA_PUTFAIL,
+                refused,
+            ),
+            (
+                PutLogScope::AllWrites,
+                "DEFAULT",
+                false,
+                ECA_PUTFAIL,
+                refused,
+            ),
+            (
+                PutLogScope::AllWrites,
+                "Operators",
+                false,
+                ECA_NORMAL,
+                granted,
+            ),
+            (
+                PutLogScope::TrapWrite,
+                "DEFAULT",
+                false,
+                ECA_NOWTACCESS,
+                None,
+            ),
+        ] {
+            let case = format!("{scope:?} {asg} read-only: {read_only}");
+            let dir = tempfile::tempdir().unwrap();
+            let putlog = dir.path().join("put.log");
+            let config = GatewayConfig {
+                pvlist_content: Some(format!("gateway:.* ALLOW {asg} 1\n")),
+                read_only,
+                putlog_path: Some(putlog.clone()),
+                putlog_scope: scope,
+                ..Default::default()
+            };
+            let gw = gateway_of(config, Some(OPERATOR_ACF)).await;
+            let stats = gw.stats.clone();
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], gw.tcp_port()));
+            let stop = gw.shutdown_handle();
+            let served = tokio::spawn(gw.run());
+            let answered = tokio::task::block_in_place(|| {
+                let mut circuit = raw_ca::connect_and_handshake(addr);
+                let sid = raw_ca::create_channel(&mut circuit, 1, "gateway:quitFlag");
+                circuit.send(&raw_ca::write_frame(CA_PROTO_WRITE_NOTIFY, sid, 7, 1.0));
+                let reply = circuit.expect(CA_PROTO_WRITE_NOTIFY, "the put's answer");
+                u32::from_be_bytes([reply[8], reply[9], reply[10], reply[11]])
+            });
+            stop.request();
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, served)
+                .await
+                .expect("the gateway stops")
+                .expect("run does not panic")
+                .expect("run ends cleanly");
+
+            assert_eq!(answered, status, "{case}");
+            let log = std::fs::read_to_string(&putlog).unwrap_or_default();
+            let rejects = stats
+                .read_only_rejects
+                .load(std::sync::atomic::Ordering::Relaxed);
+            match logged {
+                Some((line, counted)) => {
+                    assert!(log.trim_end().ends_with(line), "{case}: {log:?}");
+                    assert_eq!((log.lines().count(), rejects), (1, counted), "{case}");
+                }
+                None => assert_eq!(log, "", "{case}"),
+            }
+        }
+    }
+
+    /// An IOC on `port` whose string channels each have a long spelling.
+    #[cfg(tokio_backend)]
+    async fn ioc_of_strings(port: u16) -> Arc<epics_ca_rs::server::CaServer> {
+        const RECORDS: &str = r#"
+            record(stringout, "A:so") { field(VAL, "plain") field(DESC, "a text") }
+            record(stringout, "A:rev") { field(VAL, "plain") }
+            record(lso, "A:lso") { field(SIZV, "100") }
+            record(ai, "A:ai") { field(INP, "A:so CP") }
+            record(waveform, "A:wf") { field(FTVL, "LONG") field(NELM, "4") }
+        "#;
+        let ioc = epics_ca_rs::server::CaServer::builder()
+            .port(port)
+            .tcp_port(0)
+            .db_string(RECORDS, &std::collections::HashMap::new())
+            .expect("the records load");
+        let ioc = Arc::new(ioc.build().await.expect("CA server"));
+        tokio::spawn({
+            let ioc = ioc.clone();
+            async move { ioc.run().await }
+        });
+        ioc
+    }
+
+    /// Whether a client's search of `name` is answered, by a thread that may
+    /// block.
+    #[cfg(tokio_backend)]
+    fn searched(shadow_db: &PvDatabase, name: &str) -> bool {
+        tokio::runtime::Handle::current().block_on(shadow_db.has_name_from(name, None))
+    }
+
+    /// Search for `name` until answered, as a client does: the upstream may
+    /// connect only after the search that asked for it was given up.
+    #[cfg(tokio_backend)]
+    fn find(shadow_db: &PvDatabase, name: &str) {
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !searched(shadow_db, name) {
+            assert!(std::time::Instant::now() < deadline, "{name} is not found");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The type and count `name` is created with on `circuit`, and its value
+    /// as it is on the wire; `None` where the create is refused.
+    #[cfg(tokio_backend)]
+    fn channel_on(circuit: &mut raw_ca::Circuit, name: &str) -> Option<(u16, u16, Vec<u8>)> {
+        let (sid, dbr, count) = created_on(circuit, name)?;
+        Some((dbr, count, read_on(circuit, sid, dbr, count)[16..].to_vec()))
+    }
+
+    /// The reply to a get of `count` elements of the channel `sid`.
+    #[cfg(tokio_backend)]
+    fn read_on(circuit: &mut raw_ca::Circuit, sid: u32, dbr: u16, count: u16) -> Vec<u8> {
+        let mut read = epics_ca_rs::protocol::CaHeader::new(CA_PROTO_READ_NOTIFY);
+        (read.data_type, read.count, read.cid) = (dbr, count, sid);
+        circuit.send(&read.to_bytes());
+        circuit.expect(CA_PROTO_READ_NOTIFY, "a get")
+    }
+
+    /// The server id, type and count `name` is created with on `circuit`.
+    #[cfg(tokio_backend)]
+    fn created_on(circuit: &mut raw_ca::Circuit, name: &str) -> Option<(u32, u16, u16)> {
+        circuit.send(&raw_ca::create_chan_frame(1, name));
+        let answers = [CA_PROTO_CREATE_CHAN, CA_PROTO_CREATE_CH_FAIL];
+        let reply = circuit.expect_absent_before(
+            |_| false,
+            |frame| answers.contains(&raw_ca::cmmd_of(frame)),
+            name,
+        );
+        let half = |at: usize| u16::from_be_bytes([reply[at], reply[at + 1]]);
+        let sid = u32::from(half(12)) << 16 | u32::from(half(14));
+        (raw_ca::cmmd_of(&reply) == CA_PROTO_CREATE_CHAN).then(|| (sid, half(4), half(6)))
+    }
+
+    /// The status of a put of `text` as characters to `name` on `circuit`.
+    #[cfg(tokio_backend)]
+    fn put_text(circuit: &mut raw_ca::Circuit, name: &str, text: &str) -> u32 {
+        let (sid, ..) = created_on(circuit, name).expect(name);
+        let count = text.len() as u32 + 1;
+        let mut write = epics_ca_rs::protocol::CaHeader::new(CA_PROTO_WRITE_NOTIFY);
+        (write.data_type, write.cid) = (epics_base_rs::types::DbFieldType::Char as u16, sid);
+        let mut payload = text.as_bytes().to_vec();
+        payload.resize(epics_ca_rs::protocol::align8(count as usize), 0);
+        write
+            .set_payload_size(
+                payload.len(),
+                count,
+                epics_ca_rs::protocol::CA_MINOR_VERSION,
+            )
+            .expect("modern peer");
+        circuit.send(&[write.to_bytes().to_vec(), payload].concat());
+        let reply = circuit.expect(CA_PROTO_WRITE_NOTIFY, name);
+        u32::from_be_bytes([reply[8], reply[9], reply[10], reply[11]])
+    }
+
+    /// `run` with a circuit to a gateway of `config` over `ioc` and one to
+    /// `ioc` itself, the gateway stopped after.
+    #[cfg(tokio_backend)]
+    async fn beside_its_ioc(
+        config: GatewayConfig,
+        ioc: &epics_ca_rs::server::CaServer,
+        run: impl FnOnce(&PvDatabase, &mut raw_ca::Circuit, &mut raw_ca::Circuit),
+    ) {
+        let acf = "ASG(DEFAULT) { RULE(1, READ) RULE(1, WRITE) }\n\
+                   ASG(Look) { RULE(1, READ) }\n";
+        let gw = gateway_of(config, Some(acf)).await;
+        let shadow_db = gw.shadow_db.clone();
+        let [through, direct] = [gw.tcp_port(), ioc.tcp_port()]
+            .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+        let stop = gw.shutdown_handle();
+        let served = tokio::spawn(gw.run());
+        tokio::task::block_in_place(|| {
+            let mut through = raw_ca::connect_and_handshake(through);
+            let mut direct = raw_ca::connect_and_handshake(direct);
+            run(&shadow_db, &mut through, &mut direct);
+        });
+        stop.request();
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, served)
+            .await
+            .expect("the gateway stops")
+            .expect("run does not panic")
+            .expect("run ends cleanly");
+    }
+
+    /// `X.VAL`, `X.VAL$` and a filter on either are channels of their own
+    /// upstream (C passes the name on, gatePv.cc:300), so each is served with
+    /// the type, count and value the IOC gives it, whichever was opened
+    /// first; one the IOC refuses is refused.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_spelling_of_a_field_is_served_as_the_ioc_serves_it() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        const TEXT: u16 = epics_base_rs::types::DbFieldType::String as u16;
+        const CHARS: u16 = epics_base_rs::types::DbFieldType::Char as u16;
+        const LONG: u16 = epics_base_rs::types::DbFieldType::Long as u16;
+        let ioc = ioc_of_strings(port).await;
+        let long = "0123456789".repeat(6);
+        ioc.database()
+            .put_pv(
+                "A:lso.VAL",
+                epics_base_rs::types::EpicsValue::String(long.as_str().into()),
+            )
+            .await
+            .expect("the long text");
+        let mut names = vec![
+            ("A:so", Some((TEXT, 1))),
+            ("A:so.VAL", Some((TEXT, 1))),
+            ("A:so.VAL$", Some((CHARS, 40))),
+            ("A:so.VAL$[1:3]", Some((CHARS, 3))),
+            ("A:so.VAL{\"arr\":{\"s\":0}}", Some((TEXT, 1))),
+            ("A:so.DESC", Some((TEXT, 1))),
+            ("A:so.DESC$", Some((CHARS, 41))),
+            ("A:lso.VAL", Some((TEXT, 1))),
+            ("A:lso.VAL$", Some((CHARS, 100))),
+            ("A:ai.INP$", None),
+            ("A:ai.VAL", None),
+            ("A:ai.VAL$", None),
+            ("A:wf.VAL", Some((LONG, 4))),
+            ("A:wf.VAL[1:2]", Some((LONG, 2))),
+        ];
+        for reversed in [false, true] {
+            if reversed {
+                names.reverse();
+            }
+            let config = GatewayConfig {
+                pvlist_content: Some(".* ALLOW\n".into()),
+                ..Default::default()
+            };
+            beside_its_ioc(config, &ioc, |shadow_db, through, direct| {
+                for (name, shape) in &names {
+                    let expected = channel_on(direct, name);
+                    match expected {
+                        Some(_) => find(shadow_db, name),
+                        None => assert!(!searched(shadow_db, name), "{name}"),
+                    }
+                    let served = channel_on(through, name);
+                    assert_eq!(served, expected, "{name}, reversed: {reversed}");
+                    if let Some(shape) = shape {
+                        let served = served.map(|(dbr, count, _)| (dbr, count));
+                        assert_eq!(served, Some(*shape), "{name}");
+                    }
+                    if *name == "A:lso.VAL$" {
+                        let (.., value) = expected.expect("the IOC serves it");
+                        assert_eq!(&value[..61], format!("{long}\0").as_bytes());
+                    }
+                }
+            })
+            .await;
+        }
+    }
+
+    /// A text put as characters to `X.VAL$` is stored as the IOC stores it
+    /// when it comes straight, and logged under the name it has upstream.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_text_put_to_a_long_spelling_is_stored_whole() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let ioc = ioc_of_strings(port).await;
+        let long = "0123456789".repeat(6);
+        let dir = tempfile::tempdir().unwrap();
+        let putlog = dir.path().join("put.log");
+        let config = GatewayConfig {
+            pvlist_content: Some(".* ALLOW\nX:\\(.*\\) ALIAS A:\\1\n".into()),
+            putlog_path: Some(putlog.clone()),
+            putlog_scope: PutLogScope::AllWrites,
+            ..Default::default()
+        };
+        beside_its_ioc(config, &ioc, |shadow_db, through, direct| {
+            for (field, text) in [
+                ("so.VAL", ""),
+                ("so.VAL", "abc"),
+                ("so.DESC", ""),
+                ("so.DESC", "abc"),
+                ("lso.VAL", ""),
+                ("lso.VAL", long.as_str()),
+            ] {
+                for prefix in ["A", "X"] {
+                    let plain = format!("A:{field}$");
+                    assert_eq!(put_text(direct, &plain, "before"), ECA_NORMAL);
+                    let name = format!("{prefix}:{field}$");
+                    find(shadow_db, &name);
+                    assert_eq!(
+                        put_text(through, &name, text),
+                        ECA_NORMAL,
+                        "{name} {text:?}"
+                    );
+                    let (.., stored) = channel_on(direct, &plain).expect("served");
+                    let stored = stored.split(|byte| *byte == 0).next().unwrap();
+                    assert_eq!(stored, text.as_bytes(), "{name}");
+                    let log = std::fs::read_to_string(&putlog).unwrap();
+                    let last = log.lines().last().expect("the put is logged");
+                    assert!(last.contains(&format!(" {plain} ")), "{name}: {last}");
+                    assert!(last.ends_with(" OK"), "{name}: {last}");
+                }
+            }
+        })
+        .await;
+    }
+
+    /// The two spellings are two PVs of the gateway: each in its cache, its
+    /// report and its access rule, and a reload that denies one drops it
+    /// alone, unless the rule names the field, which is both.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_spellings_of_a_field_are_two_pvs_side_by_side() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let _ioc = ioc_of_strings(port).await;
+        let names = ["A:so.VAL", "A:so.VAL$"];
+        let both = (true, true, true);
+        let none = (false, false, false);
+        for (rule, plain, long) in [
+            ("A:so\\.VAL\\$ DENY\n", both, none),
+            ("A:so\\.VAL DENY\n", none, none),
+        ] {
+            let config = GatewayConfig {
+                pvlist_content: Some(".* ALLOW\nA:so\\.VAL\\$ ALLOW Text 1\n".into()),
+                ..Default::default()
+            };
+            let gw = gateway_of(config, None).await;
+            for name in names {
+                tokio::task::block_in_place(|| find(&gw.shadow_db, name));
+                assert_eq!(holds(&gw, name).await, both, "{name}");
+            }
+            let mut cached = gw.cache.read().await.names();
+            cached.sort();
+            assert_eq!(cached, names.map(RecordName::from));
+            let report = gw
+                .commands
+                .dispatch(crate::ca_gateway::command::GatewayCommand::ReportSummary)
+                .await
+                .expect("a report");
+            assert!(report.contains("A:so.VAL asg=DEFAULT level=1"), "{report}");
+            assert!(report.contains("A:so.VAL$ asg=Text level=1"), "{report}");
+
+            reload(&gw, &format!(".* ALLOW\n{rule}")).await;
+            assert_eq!(holds(&gw, names[0]).await, plain, "{rule}");
+            assert_eq!(holds(&gw, names[1]).await, long, "{rule}");
+            for (name, held) in names.into_iter().zip([plain, long]) {
+                let served = gw.shadow_db.has_name_from(name, None).await;
+                assert_eq!(served, held == both, "{rule}{name}: a search");
+                let entry = gw.shadow_db.find_entry_from(name, None).await;
+                assert_eq!(entry.is_some(), held == both, "{rule}{name}: a create");
+            }
+        }
+    }
+
+    /// Where the field and its long spelling each have a rule of their own, a
+    /// put to the long one needs the write from both, before a reload and
+    /// after it. Where only the long one has a rule, it decides alone, and the
+    /// field itself is not served.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_long_spelling_with_its_own_rule_is_written_where_both_rules_grant_it() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let ioc = ioc_of_strings(port).await;
+        let (yes, no) = (ECA_NORMAL, epics_ca_rs::protocol::ECA_NOWTACCESS);
+        for (field, long, want) in [
+            ("ALLOW", "ALLOW", [Some(yes), Some(yes)]),
+            ("ALLOW", "ALLOW Look 1", [Some(yes), Some(no)]),
+            ("ALLOW Look 1", "ALLOW", [Some(no), Some(no)]),
+            ("", "ALLOW", [None, Some(yes)]),
+            ("", "ALLOW Look 1", [None, Some(no)]),
+            ("", "ALIAS A:so.DESC$", [None, Some(yes)]),
+        ] {
+            let mut rules = format!("A:so\\.VAL\\$ {long}\n");
+            if !field.is_empty() {
+                rules.insert_str(0, &format!("A:so\\.VAL {field}\n"));
+            }
+            let config = GatewayConfig {
+                pvlist_content: Some(rules.clone()),
+                ..Default::default()
+            };
+            beside_its_ioc(config, &ioc, |shadow_db, through, _| {
+                for (name, want) in ["A:so.VAL", "A:so.VAL$"].into_iter().zip(want) {
+                    match want {
+                        Some(_) => find(shadow_db, name),
+                        None => assert!(!searched(shadow_db, name), "{rules}{name}"),
+                    }
+                    let served = created_on(through, name).is_some();
+                    let put = served.then(|| put_text(through, name, ""));
+                    assert_eq!(put, want, "{rules}{name}");
+                }
+            })
+            .await;
+        }
+    }
+
+    /// A range that holds no element is announced with the type and the count
+    /// of 0 its IOC announces, to the client that opens it first as to the
+    /// next one, and the elements a server posts there later arrive.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_channel_announced_empty_is_empty_to_its_first_client_too() {
+        use epics_base_rs::types::{DbFieldType, EpicsValue};
+        use epics_ca_rs::protocol::CA_PROTO_EVENT_ADD;
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let ioc = ioc_of_strings(port).await;
+        let empty = EpicsValue::DoubleArray(Vec::<f64>::new().into());
+        ioc.database().add_pv("A:late", empty).await.expect("add");
+        let config = GatewayConfig {
+            pvlist_content: Some(".* ALLOW\n".into()),
+            ..Default::default()
+        };
+        beside_its_ioc(config, &ioc, |shadow_db, through, direct| {
+            for name in ["A:wf.VAL[3:1]", "A:wf.VAL[9:9]", "A:so.VAL$[7:2]"] {
+                let of_ioc = channel_on(direct, name).expect(name);
+                assert_eq!(of_ioc.1, 0, "{name}");
+                find(shadow_db, name);
+                for client in ["first", "second"] {
+                    assert_eq!(
+                        channel_on(through, name).as_ref(),
+                        Some(&of_ioc),
+                        "{client} {name}"
+                    );
+                }
+            }
+
+            let subscribed = |circuit: &mut raw_ca::Circuit| {
+                let (sid, dbr, count) = created_on(circuit, "A:late").expect("A:late");
+                assert_eq!((dbr, count), (DbFieldType::Double as u16, 0));
+                let mut subscribe = raw_ca::event_add_frame_with_mask(sid, 7, DBE_VALUE);
+                // As many elements as the channel has at each event.
+                subscribe[6..8].fill(0);
+                circuit.send(&subscribe);
+                circuit.expect(CA_PROTO_EVENT_ADD, "the empty value").len()
+            };
+            find(shadow_db, "A:late");
+            assert_eq!([subscribed(direct), subscribed(through)], [16, 16]);
+            let late = EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0].into());
+            tokio::runtime::Handle::current()
+                .block_on(ioc.database().put_pv_and_post("A:late", late))
+                .expect("the server posts");
+            for circuit in [&mut *direct, &mut *through] {
+                let event = circuit.expect(CA_PROTO_EVENT_ADD, "the elements that came later");
+                assert_eq!(event.len(), 16 + 3 * 8);
+            }
+            for name in ["A:late", "A:late.[0:1]"] {
+                let of_ioc = channel_on(direct, name).expect(name);
+                assert_ne!(of_ioc.1, 0, "{name}");
+                find(shadow_db, name);
+                assert_eq!(channel_on(through, name), Some(of_ioc), "{name}");
+            }
+        })
+        .await;
+    }
+
+    /// Without the cache a get, whatever count it asks for, returns what the
+    /// IOC would: of a PV that has grown since the connect every element, of
+    /// an array filled in part no more than asked, and as many as it holds to
+    /// a get that asks for none.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_get_without_the_cache_returns_what_the_upstream_holds() {
+        use epics_base_rs::types::EpicsValue;
+        use epics_ca_rs::protocol::CA_PROTO_EVENT_ADD;
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let ioc = ioc_of_strings(port).await;
+        let held = |values: &[f64]| EpicsValue::DoubleArray(values.to_vec().into());
+        ioc.database()
+            .add_pv("A:grown", held(&[4.0, 5.0]))
+            .await
+            .expect("add");
+        let config = GatewayConfig {
+            pvlist_content: Some(".* ALLOW\n".into()),
+            cache_mode: CacheMode::NoCache,
+            ..Default::default()
+        };
+        beside_its_ioc(config, &ioc, |shadow_db, through, direct| {
+            let here = tokio::runtime::Handle::current();
+            for name in ["A:wf", "A:so.VAL$", "A:grown"] {
+                find(shadow_db, name);
+            }
+            for stored in [vec![], vec![1], vec![1, 2, 3], vec![1, 2, 3, 4]] {
+                let value = EpicsValue::LongArray(stored.clone().into());
+                here.block_on(ioc.database().put_pv("A:wf.VAL", value))
+                    .expect("the waveform takes them");
+                let [of_ioc, of_gateway] = [&mut *direct, &mut *through].map(|circuit| {
+                    let (sid, dbr, count) = created_on(circuit, "A:wf").expect("A:wf");
+                    [0, 1, 2, count].map(|asked| read_on(circuit, sid, dbr, asked))
+                });
+                assert_eq!(of_gateway, of_ioc, "{stored:?}");
+            }
+            let [of_ioc, of_gateway] = [&mut *direct, &mut *through].map(|circuit| {
+                let (sid, dbr, count) = created_on(circuit, "A:so.VAL$").expect("A:so.VAL$");
+                [0, count].map(|asked| read_on(circuit, sid, dbr, asked))
+            });
+            assert_eq!(of_gateway, of_ioc);
+
+            let monitored = |circuit: &mut raw_ca::Circuit| {
+                let (sid, _, count) = created_on(circuit, "A:grown").expect("A:grown");
+                assert_eq!(count, 2);
+                let mut subscribe = raw_ca::event_add_frame_with_mask(sid, 7, DBE_VALUE);
+                // As many elements as the channel has at each event.
+                subscribe[6..8].fill(0);
+                circuit.send(&subscribe);
+            };
+            monitored(direct);
+            monitored(through);
+            let grown = held(&[4.0, 5.0, 6.0, 7.0]);
+            here.block_on(ioc.database().put_pv_and_post("A:grown", grown))
+                .expect("the server posts");
+            for circuit in [&mut *direct, &mut *through] {
+                while circuit.expect(CA_PROTO_EVENT_ADD, "the grown value")[6..8] != [0, 4] {}
+            }
+            let of_ioc = channel_on(direct, "A:grown").expect("A:grown");
+            assert_eq!(of_ioc.1, 4);
+            assert_eq!(channel_on(through, "A:grown"), Some(of_ioc));
+        })
+        .await;
+    }
+
+    /// A get of a long string returns what the IOC returns to it, unless it
+    /// asks for no more than the text: the IOC puts a NUL over the last
+    /// character (dbAccess.c:1043), the C gateway copies its cached text into
+    /// a reply of that count (gateVc.cc:929), and so does this one.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_get_of_part_of_a_long_string_is_cut_as_the_c_gateway_cuts_it() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let ioc = ioc_of_strings(port).await;
+        for cache_mode in [CacheMode::Cached, CacheMode::NoCache] {
+            let config = GatewayConfig {
+                pvlist_content: Some(".* ALLOW\n".into()),
+                cache_mode,
+                ..Default::default()
+            };
+            beside_its_ioc(config, &ioc, |shadow_db, through, direct| {
+                let name = "A:so.VAL$";
+                find(shadow_db, name);
+                let [of_ioc, of_gateway] = [&mut *direct, &mut *through].map(|circuit| {
+                    let (sid, dbr, native) = created_on(circuit, name).expect(name);
+                    [0, 1, 2, 5, 6, 7, native].map(|count| {
+                        let reply = read_on(circuit, sid, dbr, count);
+                        let sent = usize::from(u16::from_be_bytes([reply[6], reply[7]]));
+                        reply[16..16 + sent].to_vec()
+                    })
+                });
+                let short = [&b"p"[..], b"pl", b"plain"];
+                assert_eq!(of_gateway[1..4], short, "{cache_mode:?}");
+                assert_eq!(of_ioc[1..4], [&b"\0"[..], b"p\0", b"plai\0"]);
+                assert_eq!(of_gateway[0], b"plain\0", "{cache_mode:?}");
+                assert_eq!(of_gateway[0], of_ioc[0], "{cache_mode:?}");
+                assert_eq!(of_gateway[4..], of_ioc[4..], "{cache_mode:?}");
+            })
+            .await;
+        }
+    }
+
+    /// A monitor's first value without the cache is the connect's read, as
+    /// long as the array is.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_event_without_the_cache_is_as_long_as_the_array() {
+        use epics_base_rs::types::EpicsValue;
+        use epics_ca_rs::protocol::CA_PROTO_EVENT_ADD;
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let ioc = ioc_of_strings(port).await;
+        ioc.database()
+            .put_pv("A:wf.VAL", EpicsValue::LongArray(vec![1, 2].into()))
+            .await
+            .expect("the waveform takes them");
+        let config = GatewayConfig {
+            pvlist_content: Some(".* ALLOW\n".into()),
+            cache_mode: CacheMode::NoCache,
+            ..Default::default()
+        };
+        // The next event of the subscription `mask` is the id of.
+        let next = |circuit: &mut raw_ca::Circuit, mask: u16| loop {
+            let event = circuit.expect(CA_PROTO_EVENT_ADD, "an event");
+            if event[12..16] == u32::from(mask).to_be_bytes() {
+                break event;
+            }
+        };
+        beside_its_ioc(config, &ioc, |shadow_db, through, direct| {
+            find(shadow_db, "A:wf");
+            for mask in [DBE_VALUE, DBE_PROPERTY] {
+                let [of_ioc, of_gateway] = [&mut *direct, &mut *through].map(|circuit| {
+                    let (sid, ..) = created_on(circuit, "A:wf").expect("A:wf");
+                    let mut subscribe = raw_ca::event_add_frame_with_mask(sid, mask.into(), mask);
+                    // As many elements as the channel has at each event.
+                    subscribe[6..8].fill(0);
+                    circuit.send(&subscribe);
+                    next(circuit, mask)
+                });
+                assert_eq!(of_gateway, of_ioc, "{mask}");
+            }
+            // A property event carries the value as well, once the gateway's
+            // own monitors, opened for this client's, are on the record too.
+            let here = tokio::runtime::Handle::current();
+            here.block_on(epics_base_rs::runtime::task::timeout(
+                fact_budget::FACT_BUDGET,
+                async {
+                    let record = ioc.database().get_record("A:wf").expect("A:wf");
+                    while record.read().subscriber_count("VAL") < 4 {
+                        tokio::task::yield_now().await;
+                    }
+                },
+            ))
+            .expect("the gateway monitors the values and the properties");
+            let egu = EpicsValue::String("mm".into());
+            here.block_on(ioc.database().put_record_field_from_ca("A:wf", "EGU", egu))
+                .expect("the units change");
+            let [of_ioc, of_gateway] =
+                [&mut *direct, &mut *through].map(|circuit| next(circuit, DBE_PROPERTY));
+            assert_eq!(of_gateway, of_ioc);
+        })
+        .await;
+    }
+
+    /// A monitor opened after its PV changed upstream comes to hold the event
+    /// the IOC gives a monitor opened there at the same time, whatever its
+    /// class, with the cache or without, and whether or not a get came
+    /// between.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_monitor_opened_after_a_change_holds_what_the_ioc_has() {
+        use epics_base_rs::types::{DbFieldType, EpicsValue};
+        use epics_ca_rs::protocol::{CA_PROTO_EVENT_ADD, DBE_ALARM};
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let time = DbFieldType::Long.time_dbr_type();
+        let ctrl = DbFieldType::Long.ctrl_dbr_type();
+        let classes = [
+            (DBE_VALUE, time),
+            (DBE_LOG, time),
+            (DBE_ALARM, time),
+            (DBE_PROPERTY, ctrl),
+        ];
+        let cases: Vec<_> = [(false, true), (true, true), (false, false), (true, false)]
+            .into_iter()
+            .flat_map(|(read, units)| classes.map(|(mask, dbr)| (read, units, mask, dbr)))
+            .enumerate()
+            .collect();
+        let modes = [
+            ("A:kept", CacheMode::Cached, false),
+            ("A:read", CacheMode::NoCache, false),
+            ("A:logged", CacheMode::NoCache, true),
+        ];
+        let names = |prefix| (0..cases.len()).map(move |n| format!("{prefix}{n}"));
+        let records: String = modes
+            .iter()
+            .flat_map(|(prefix, ..)| names(prefix))
+            .map(|name| {
+                format!(
+                    "record(longout, \"{name}\") {{ field(VAL, \"1\") field(PINI, \"YES\") \
+                         field(EGU, \"old\") field(HIGH, \"5\") field(HSV, \"MINOR\") }}\n"
+                )
+            })
+            .collect();
+        let ioc = epics_ca_rs::server::CaServer::builder()
+            .port(port)
+            .tcp_port(0)
+            .db_string(&records, &std::collections::HashMap::new())
+            .expect("the records load");
+        let ioc = Arc::new(ioc.build().await.expect("CA server"));
+        tokio::spawn({
+            let ioc = ioc.clone();
+            async move { ioc.run().await }
+        });
+        for (prefix, cache_mode, archive) in modes {
+            let config = GatewayConfig {
+                pvlist_content: Some(".* ALLOW\n".into()),
+                cache_mode,
+                archive,
+                ..Default::default()
+            };
+            beside_its_ioc(config, &ioc, |shadow_db, through, direct| {
+                let here = tokio::runtime::Handle::current();
+                for &(n, (read, units, mask, dbr)) in &cases {
+                    let name = format!("{prefix}{n}");
+                    let case = format!(
+                        "{cache_mode:?}, archive {archive}, get {read}, units {units}, {mask}"
+                    );
+                    find(shadow_db, &name);
+                    let sids = [&mut *direct, &mut *through].map(|circuit| {
+                        let (sid, ..) = created_on(circuit, &name).expect(&name);
+                        read_on(circuit, sid, time, 1);
+                        sid
+                    });
+                    let units = units.then(|| ("EGU", EpicsValue::String("new".into())));
+                    for (field, value) in units.into_iter().chain([("VAL", EpicsValue::Long(7))]) {
+                        here.block_on(ioc.database().put_record_field_from_ca(&name, field, value))
+                            .expect("the change");
+                    }
+                    if read {
+                        read_on(through, sids[1], time, 1);
+                    }
+                    if cache_mode == CacheMode::Cached && mask == DBE_PROPERTY {
+                        // Opened ahead of the value event it keeps the value
+                        // from before: no property event follows, here or from
+                        // the C gateway.
+                        let pv = shadow_db.find_pv(&name).expect(&name);
+                        let stored = async {
+                            while pv.snapshot().value != EpicsValue::Long(7) {
+                                tokio::time::sleep(Duration::from_millis(1)).await;
+                            }
+                        };
+                        here.block_on(tokio::time::timeout(fact_budget::FACT_BUDGET, stored))
+                            .expect(&case);
+                    }
+                    let mut subscribed = [&mut *direct, &mut *through].into_iter().zip(sids).map(
+                        |(circuit, sid)| {
+                            let mut add = raw_ca::event_add_frame_with_mask(sid, n as u32, mask);
+                            add[4..6].copy_from_slice(&dbr.to_be_bytes());
+                            circuit.send(&add);
+                            circuit
+                        },
+                    );
+                    let of_ioc = subscribed
+                        .next()
+                        .expect("direct")
+                        .expect(CA_PROTO_EVENT_ADD, &case);
+                    let through = subscribed.next().expect("through");
+                    while through.expect(CA_PROTO_EVENT_ADD, &case) != of_ioc {}
+                }
+            })
+            .await;
+        }
+    }
+
+    /// The gateway applies a filter to a PV of its own itself, whichever of
+    /// the two names is opened first, under an alias as well. An alias spelled
+    /// with a `$` serves the PV it names.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_filter_on_an_own_pv_needs_no_plain_channel_first() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        const DOUBLE: u16 = epics_base_rs::types::DbFieldType::Double as u16;
+        let ioc = ioc_of_strings(port).await;
+        let config = GatewayConfig {
+            pvlist_content: Some(
+                ".* ALLOW\nMY:\\(.*\\) ALIAS gateway:\\1\nMY:tot\\$ ALIAS gateway:vctotal\n".into(),
+            ),
+            stats_prefix: "gateway".into(),
+            ..Default::default()
+        };
+        beside_its_ioc(config, &ioc, |shadow_db, through, _| {
+            let mut double = |name: &str| {
+                find(shadow_db, name);
+                let (_, dbr, count) = created_on(through, name).expect(name);
+                assert_eq!((dbr, count), (DOUBLE, 1), "{name}");
+            };
+            for own in ["gateway:vctotal", "MY:vctotal", "gateway:pvtotal"] {
+                for filter in [".{\"dbnd\":{\"abs\":1}}", ".[0:0]", ""] {
+                    double(&format!("{own}{filter}"));
+                }
+            }
+            double("MY:tot$");
+        })
+        .await;
+    }
+
+    /// A rule on a filter over one of the gateway's own PVs holds whether or
+    /// not a client has the PV open, on a search and on a create.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_filter_on_an_own_pv_is_judged_by_its_own_name_while_the_pv_is_open() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let ioc = ioc_of_strings(port).await;
+        let config = GatewayConfig {
+            pvlist_content: Some(
+                ".* ALLOW\ngateway:.*\\.\\[.* DENY FROM 127.0.0.1\n\
+                 MY:\\(.*\\) ALIAS gateway:\\1\nMY:.*\\.{.* DENY FROM 127.0.0.1\n"
+                    .into(),
+            ),
+            stats_prefix: "gateway".into(),
+            ..Default::default()
+        };
+        let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
+        beside_its_ioc(config, &ioc, |shadow_db, through, _| {
+            let mut served = |name: &str| {
+                let handle = tokio::runtime::Handle::current();
+                let searched = handle.block_on(shadow_db.has_name_from(name, Some(peer)));
+                (searched, created_on(through, name).is_some())
+            };
+            for _ in ["before the PVs are open", "while they are"] {
+                assert_eq!(served("gateway:load.[0:0]"), (false, false));
+                assert_eq!(served("MY:load.{\"dbnd\":{\"abs\":1}}"), (false, false));
+                assert_eq!(served("gateway:load"), (true, true));
+                assert_eq!(served("MY:load"), (true, true));
+                assert_eq!(served("gateway:load.{\"dbnd\":{\"abs\":1}}"), (true, true));
+                assert_eq!(served("MY:load.[0:0]"), (true, true));
+            }
+        })
+        .await;
+    }
+
+    /// A client stops the gateway with `quitFlag` only where the access file
+    /// and pvlist grant it the write; refused, it is told so and the gateway
+    /// goes on serving.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_control_pv_takes_a_put_only_from_a_client_granted_write() {
+        use epics_ca_rs::protocol::{
+            CA_PROTO_ECHO, CA_PROTO_WRITE_NOTIFY, ECA_NORMAL, ECA_NOWTACCESS,
+        };
+        use tokio::task::block_in_place;
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let quit = async |pvlist: &str, acf: Option<&str>, read_only: bool| {
+            let gw = gateway_under(pvlist, acf, read_only).await;
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], gw.tcp_port()));
+            let stop = gw.shutdown_handle();
+            let served = tokio::spawn(gw.run());
+            let status = block_in_place(|| {
+                let mut circuit = raw_ca::connect_and_handshake(addr);
+                let sid = raw_ca::create_channel(&mut circuit, 1, "gateway:quitFlag");
+                circuit.send(&raw_ca::write_frame(CA_PROTO_WRITE_NOTIFY, sid, 7, 1.0));
+                let reply = circuit.expect(CA_PROTO_WRITE_NOTIFY, "the put's answer");
+                let status = u32::from_be_bytes([reply[8], reply[9], reply[10], reply[11]]);
+                if status != ECA_NORMAL {
+                    circuit.send(&epics_ca_rs::protocol::CaHeader::new(CA_PROTO_ECHO).to_bytes());
+                    circuit.expect(CA_PROTO_ECHO, "the gateway still serves");
+                }
+                status
+            });
+            if status != ECA_NORMAL {
+                assert!(!served.is_finished(), "a refused put stopped the gateway");
+                stop.request();
+            }
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, served)
+                .await
+                .expect("the gateway stops")
+                .expect("run does not panic")
+                .expect("run ends cleanly");
+            status
+        };
+        let operators = "gateway:.* ALLOW Operators 1\n";
+        let everyone = "gateway:.* ALLOW\n";
+
+        assert_eq!(quit(everyone, None, false).await, ECA_NOWTACCESS);
+        assert_eq!(
+            quit(everyone, Some(OPERATOR_ACF), false).await,
+            ECA_NOWTACCESS
+        );
+        assert_eq!(
+            quit(operators, Some(OPERATOR_ACF), true).await,
+            ECA_NOWTACCESS
+        );
+        assert_eq!(quit(operators, Some(OPERATOR_ACF), false).await, ECA_NORMAL);
+    }
+
+    /// Every PV the gateway publishes about itself is under the access file,
+    /// in the group the pvlist served gives it, before a reload and after.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn the_gateways_own_pvs_follow_the_access_rules_through_a_reload() {
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let gw = gateway_under("gateway:.* ALLOW Hidden 1\n", Some(OPERATOR_ACF), false).await;
+        for name in gw.own_db.all_simple_pv_names() {
+            assert!(gw.shadow_db.has_name_from(&name, None).await, "{name}");
+        }
+        let rights = |user: &[u8]| {
+            let mut all: Vec<(bool, bool)> = Vec::new();
+            for name in gw.own_db.all_simple_pv_names() {
+                let pv = gw.shadow_db.find_pv(&name).expect("a served PV");
+                let hook = pv.access_hook().expect("an access check on every PV");
+                let decision = hook(user, b"localhost");
+                all.push((decision.read, decision.write));
+            }
+            all.sort_unstable();
+            all.dedup();
+            all
+        };
+        assert_eq!(rights(b"raw-e2e"), [(false, false)]);
+
+        reload(&gw, "gateway:.* ALLOW Operators 1\n").await;
+        assert_eq!(rights(b"raw-e2e"), [(true, true)]);
+        assert_eq!(rights(b"someone"), [(true, false)]);
+
+        reload(&gw, "PV:.* ALLOW\n").await;
+        for name in gw.own_db.all_simple_pv_names() {
+            assert!(!gw.shadow_db.has_name_from(&name, None).await, "{name}");
+        }
+    }
+
+    /// A pvlist alias of one of the gateway's own PVs is that PV under the
+    /// alias's name and rights, as C attaches it to the stat
+    /// (gateServer.cc:1586-1616, 1747-1768).
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_alias_of_an_own_pv_serves_it_under_the_rights_of_the_alias() {
+        use epics_ca_rs::protocol::{CA_PROTO_EVENT_ADD, CA_PROTO_WRITE_NOTIFY, ECA_NORMAL};
+        use tokio::task::block_in_place;
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let pvlist = "gateway:.* ALLOW Hidden 1\n\
+            MY:TOTAL ALIAS gateway:vctotal\n\
+            MY:QUIT ALIAS gateway:quitFlag Operators 1\n";
+        let gw = gateway_under(pvlist, Some(OPERATOR_ACF), false).await;
+        let db = gw.own_db.clone();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], gw.tcp_port()));
+        let served = tokio::spawn(gw.run());
+
+        let mut circuit = block_in_place(|| {
+            let mut circuit = raw_ca::connect_and_handshake(addr);
+            let sid = raw_ca::create_channel(&mut circuit, 1, "MY:TOTAL");
+            circuit.send(&raw_ca::event_add_frame_with_mask(sid, 3, DBE_VALUE));
+            circuit.expect(CA_PROTO_EVENT_ADD, "the value the alias starts with");
+            circuit
+        });
+        let posted = "a value no count of this gateway reaches";
+        db.put_pv_and_post(
+            "gateway:vctotal",
+            epics_base_rs::types::EpicsValue::Double(4321.0),
+        )
+        .await
+        .unwrap();
+        let mut circuit = block_in_place(|| {
+            while raw_ca::payload_double(&circuit.expect(CA_PROTO_EVENT_ADD, posted)) != 4321.0 {}
+            circuit
+        });
+
+        let status = block_in_place(|| {
+            let sid = raw_ca::create_channel(&mut circuit, 2, "MY:QUIT");
+            circuit.send(&raw_ca::write_frame(CA_PROTO_WRITE_NOTIFY, sid, 7, 1.0));
+            let reply = circuit.expect(CA_PROTO_WRITE_NOTIFY, "the put's answer");
+            u32::from_be_bytes([reply[8], reply[9], reply[10], reply[11]])
+        });
+        assert_eq!(status, ECA_NORMAL);
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, served)
+            .await
+            .expect("the put through the alias stops the gateway")
+            .expect("run does not panic")
+            .expect("run ends cleanly");
+    }
+
+    /// An alias of one of the gateway's own PVs follows a reload and is
+    /// evicted when idle, as any served name; the PV itself stays.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_alias_of_an_own_pv_is_conformed_and_evicted_as_a_served_name() {
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let gw = gateway_under("MY:X ALIAS gateway:fd\n", Some(OPERATOR_ACF), false).await;
+        let set = async |name: &str, value: f64| {
+            let value = epics_base_rs::types::EpicsValue::Double(value);
+            gw.own_db.put_pv_and_post(name, value).await.unwrap();
+        };
+        set("gateway:fd", 7.0).await;
+        set("gateway:load", 0.5).await;
+        let rights = |user: &[u8]| {
+            let pv = gw.shadow_db.find_pv("MY:X").expect("the alias's PV");
+            let decision = pv.access_hook().expect("an access check")(user, b"localhost");
+            (decision.read, decision.write)
+        };
+        until_served(&gw, "MY:X", 7.0).await;
+        assert_eq!(rights(b"raw-e2e"), (true, false));
+        assert_eq!(
+            gw.upstream.subscription_count(),
+            0,
+            "an own PV has no upstream"
+        );
+
+        reload(&gw, "MY:X ALIAS gateway:fd Operators 1\n").await;
+        assert_eq!(rights(b"raw-e2e"), (true, true));
+
+        reload(&gw, "MY:X ALIAS gateway:load\n").await;
+        until_served(&gw, "MY:X", 0.5).await;
+
+        reload(&gw, "gateway:.* ALLOW\n").await;
+        assert!(!gw.shadow_db.has_name_from("MY:X", None).await);
+        assert_eq!(holds(&gw, "MY:X").await, (false, false, false));
+
+        reload(&gw, "MY:X ALIAS gateway:load\n").await;
+        until_served(&gw, "MY:X", 0.5).await;
+        let idle = CacheTimeouts {
+            inactive_timeout: Duration::ZERO,
+            ..Default::default()
+        };
+        assert_eq!(gw.upstream.cleanup(&idle).await, ["MY:X"]);
+        assert_eq!(holds(&gw, "MY:X").await, (false, false, false));
+        assert!(gw.own_db.find_pv("gateway:load").is_some());
+    }
+
+    /// A pvlist that maps the name of one of the gateway's own PVs elsewhere
+    /// is what a client of the name gets, as for any name: the value, and the
+    /// PV its put goes to (C looks the real name up among its stats,
+    /// gateServer.cc:1564-1586).
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_pv_name_the_pvlist_maps_elsewhere_serves_its_target() {
+        use epics_base_rs::types::EpicsValue;
+        use epics_ca_rs::protocol::{CA_PROTO_WRITE_NOTIFY, ECA_NORMAL};
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let plain = "gateway:.* ALLOW Operators 1\n";
+        let (gw, upstream) = gateway_over(port, &[("GW:present", 5.0)], plain, Duration::MAX).await;
+        let acf = AccessConfig::from_string(OPERATOR_ACF).expect("ACF parses");
+        gw.access.store(acf).await;
+        for (name, value) in [("gateway:active", 11.0), ("gateway:fd", 12.0)] {
+            let value = EpicsValue::Double(value);
+            gw.own_db.put_pv_and_post(name, value).await.unwrap();
+        }
+        let raised = || {
+            let flags = gw.control_flags.as_ref().expect("control PVs");
+            flags.quit.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let downstream = gw.downstream.clone();
+        tokio::spawn(async move { downstream.run().await });
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], gw.tcp_port()));
+        let put = |name: &str, value: f64| {
+            tokio::task::block_in_place(|| {
+                let mut circuit = raw_ca::connect_and_handshake(addr);
+                let sid = raw_ca::create_channel(&mut circuit, 1, name);
+                circuit.send(&raw_ca::write_frame(CA_PROTO_WRITE_NOTIFY, sid, 7, value));
+                let reply = circuit.expect(CA_PROTO_WRITE_NOTIFY, "the put's answer");
+                u32::from_be_bytes([reply[8], reply[9], reply[10], reply[11]])
+            })
+        };
+        until_served(&gw, "gateway:active", 11.0).await;
+
+        reload(
+            &gw,
+            "gateway:active ALIAS GW:present\n\
+             gateway:load ALIAS gateway:fd\n\
+             gateway:quitFlag ALIAS GW:present Operators 1\n",
+        )
+        .await;
+        until_served(&gw, "gateway:active", 5.0).await;
+        until_served(&gw, "gateway:load", 12.0).await;
+        until_served(&gw, "gateway:quitFlag", 5.0).await;
+        assert_eq!(put("gateway:quitFlag", 6.0), ECA_NORMAL);
+        assert_eq!(
+            upstream.get("GW:present").await.unwrap(),
+            EpicsValue::Double(6.0)
+        );
+        assert!(!raised(), "a put to another PV raised the flag");
+
+        reload(&gw, plain).await;
+        until_served(&gw, "gateway:active", 11.0).await;
+        until_served(&gw, "gateway:quitFlag", 0.0).await;
+        assert_eq!(put("gateway:quitFlag", 1.0), ECA_NORMAL);
+        assert!(raised(), "a put to the flag raises it");
+        assert_eq!(
+            upstream.get("GW:present").await.unwrap(),
+            EpicsValue::Double(6.0)
+        );
+    }
+
+    /// The gateway's statistics and reports are about the PVs it serves from
+    /// upstream, whatever clients watch of its own (C keeps its stats out of
+    /// `pv_list` and `vc_list`).
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn watching_the_gateways_own_pvs_changes_no_count_and_no_report() {
+        use crate::ca_gateway::command::GatewayCommand;
+        use epics_ca_rs::protocol::CA_PROTO_EVENT_ADD;
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let config = GatewayConfig {
+            pvlist_content: Some("gateway:.* ALLOW\nMY:FD ALIAS gateway:fd\n".to_string()),
+            stats_interval: Period::from_millis(NonZeroU64::new(20).unwrap()),
+            ..Default::default()
+        };
+        let gw = gateway_of(config, None).await;
+        let commands = gw.commands.clone();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], gw.tcp_port()));
+        let stop = gw.shutdown_handle();
+        let served = tokio::spawn(gw.run());
+        tokio::task::block_in_place(|| {
+            for name in [
+                "gateway:pvtotal",
+                "gateway:vctotal",
+                "gateway:active",
+                "gateway:inactive",
+            ] {
+                let mut circuit = raw_ca::connect_and_handshake(addr);
+                raw_ca::create_channel(&mut circuit, 1, "MY:FD");
+                let sid = raw_ca::create_channel(&mut circuit, 2, name);
+                circuit.send(&raw_ca::event_add_frame_with_mask(sid, 3, DBE_VALUE));
+                // The third is of a refresh begun with both channels open.
+                for _ in 0..3 {
+                    let event = circuit.expect(CA_PROTO_EVENT_ADD, name);
+                    assert_eq!(raw_ca::payload_double(&event), 0.0, "{name}");
+                }
+            }
+        });
+        for report in [GatewayCommand::ReportFull, GatewayCommand::ReportSummary] {
+            let report = commands.dispatch(report).await.expect("a report");
+            assert!(!report.contains("MY:FD"), "{report}");
+        }
+        stop.request();
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, served)
+            .await
+            .expect("the gateway stops")
+            .expect("run does not panic")
+            .expect("run ends cleanly");
+    }
+
+    /// A preload line may name one of the gateway's own PVs: it is served,
+    /// and nothing searches upstream for it.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_preload_of_an_own_pv_connects_nothing() {
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let gw = gateway_under(".* ALLOW\n", None, false).await;
+        assert!(gw.upstream.subscribe(b"gateway:heartbeat").await.unwrap());
+        assert_eq!(gw.upstream.subscription_count(), 0);
+        assert!(gw.shadow_db.has_name_from("gateway:heartbeat", None).await);
+    }
+
+    /// A client reads the units and the precision of the gateway's own PVs,
+    /// and the description of each as `<name>.DESC`, under its own name or an
+    /// alias; it writes no description.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_pv_describes_itself_to_a_client() {
+        use epics_base_rs::error::CaError;
+        use epics_base_rs::server::snapshot::DbrClass;
+        use epics_base_rs::types::EpicsValue;
+        use epics_ca_rs::protocol::ECA_PUTFAIL;
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let gw = gateway_under(
+            ".* ALLOW\n\
+             gateway:.* ALLOW Operators 1\n\
+             MY:RATE ALIAS gateway:clientEventRate\n\
+             MY:RATE.DESC ALIAS gateway:clientEventRate.DESC\n",
+            Some("ASG(DEFAULT) { RULE(1, READ) }\nASG(Operators) { RULE(1, WRITE) }\n"),
+            false,
+        )
+        .await;
+        let downstream = epics_ca_rs::server::CaServer::from_parts(
+            gw.shadow_db.clone(),
+            port,
+            Some(0),
+            None,
+            None,
+        )
+        .await
+        .expect("downstream CA server");
+        tokio::spawn(async move { downstream.run().await });
+        let client = epics_ca_rs::client::CaClient::new()
+            .await
+            .expect("CA client");
+        let read = async |name: &str| {
+            let channel = client.create_channel(name.as_bytes());
+            channel
+                .wait_connected(fact_budget::FACT_BUDGET)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let read = channel
+                .get_with_metadata(DbrClass::Ctrl, fact_budget::FACT_BUDGET)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            (channel, read)
+        };
+
+        for name in [
+            "gateway:totalPvs",
+            "gateway:clientEventRate",
+            "gateway:quitFlag",
+        ] {
+            assert!(gw.own_db.find_pv(name).is_some(), "{name}");
+        }
+        for name in gw.own_db.all_simple_pv_names() {
+            let name = name.to_string();
+            if !name.ends_with(".DESC") {
+                let (_, desc) = read(&format!("{name}.DESC")).await;
+                assert!(
+                    matches!(&desc.value, EpicsValue::String(desc) if !desc.is_empty()),
+                    "{name}.DESC: {:?}",
+                    desc.value
+                );
+            }
+        }
+        for (name, desc, units, precision) in [
+            ("gateway:vctotal", "Total VCs", "", 0),
+            ("gateway:clientEventRate", "Client Event Rate", "Hz", 2),
+            ("MY:RATE", "Client Event Rate", "Hz", 2),
+            ("gateway:load", "Load", "", 3),
+            ("gateway:quitFlag", "Quit Flag", "", 0),
+        ] {
+            let (_, value) = read(name).await;
+            let display = value.display.expect("display metadata");
+            assert_eq!(
+                (display.units.to_string().as_str(), display.precision),
+                (units, precision),
+                "{name}"
+            );
+            let desc_name = format!("{name}.DESC");
+            let (_, served) = read(&desc_name).await;
+            assert_eq!(served.value, EpicsValue::String(desc.into()), "{desc_name}");
+        }
+
+        let (channel, _) = read("gateway:quitFlag.DESC").await;
+        let put = channel
+            .put_with_timeout(&EpicsValue::String("1".into()), fact_budget::FACT_BUDGET)
+            .await;
+        assert!(
+            matches!(put, Err(CaError::WriteFailed(ECA_PUTFAIL))),
+            "a put to a description answered {put:?}"
+        );
+        assert_eq!(
+            read("gateway:quitFlag.DESC").await.1.value,
+            EpicsValue::String("Quit Flag".into())
+        );
     }
 }

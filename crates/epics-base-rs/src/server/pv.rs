@@ -448,18 +448,13 @@ pub type AccessHook = Arc<dyn Fn(&[u8], &[u8]) -> AccessDecision + Send + Sync>;
 /// `ca_array_get_callback()` to the IOC (`gateVc.cc:1361-1369`) rather
 /// than returning `vc->eventData()`.
 ///
-/// The hook returns a full [`Snapshot`], not a bare value: C `-no_cache`
-/// reads issue `ca_array_get_callback(eventType(), ...)` with `eventType()`
-/// a `DBR_TIME_*` class, and `getTimeCB` decodes the event's status,
-/// severity, and timestamp into `setEventData` before the GET completes
-/// (`gatePv.cc:976`, `:1789-1794`). The hook therefore owns producing the
-/// fresh value *together with* its upstream alarm/timestamp so the read
-/// path never synthesizes metadata by grafting a fresh value onto an
-/// unrelated cached snapshot. Property metadata (display/control/enum) is
-/// not carried by a `DBR_TIME_*` event in either C or here; the consumer
-/// overlays the shadow's last-known property metadata for those fields
-/// (a separate upstream path feeds them, as C splits value/time from the
-/// property monitor).
+/// The hook is given the DBR type the client asked for and returns a full
+/// [`Snapshot`] with all an answer of that type shows: the fresh value
+/// *together with* its upstream alarm, the timestamp for the types that carry
+/// one, and the display/control/enum metadata for a `DBR_GR_*` or
+/// `DBR_CTRL_*`, as C ca-gateway reads its control type for those and its
+/// time type for the others (`gatePv.cc:943-1000`). What the snapshot leaves
+/// `None` is filled from the PV's own metadata.
 ///
 /// The hook is async (it performs an upstream get) and fallible: on
 /// `Err` the server surfaces the failure to the client (`ECA_GETFAIL`)
@@ -472,7 +467,9 @@ pub type AccessHook = Arc<dyn Fn(&[u8], &[u8]) -> AccessDecision + Send + Sync>;
 /// `None` (the default) leaves the read path byte-for-byte unchanged for
 /// every record-backed and cached PV — the hook is purely additive.
 pub type ReadHook = Arc<
-    dyn Fn()
+    dyn Fn(
+            u16,
+        )
             -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Snapshot, CaError>> + Send>>
         + Send
         + Sync,
@@ -1264,6 +1261,13 @@ pub struct PvMetadata {
     pub enums: Option<EnumInfo>,
 }
 
+/// The [`PvMetadata`] a PV serves, and its [`Snapshot::precision_seeded`].
+#[derive(Clone, Default)]
+struct ShadowMetadata {
+    metadata: PvMetadata,
+    precision_seeded: bool,
+}
+
 /// Metadata of the most recent full-snapshot write to a bare PV:
 /// alarm + acquisition timestamp + userTag. A bare `ProcessVariable`
 /// has no alarm engine, so without this it would forget everything a
@@ -1310,7 +1314,7 @@ pub struct ProcessVariable {
     /// local PV. Stored under the same sync `parking_lot::RwLock` slot
     /// rationale as the hooks: every snapshot builder reads it without
     /// an `.await`. See [`PvMetadata`].
-    metadata: parking_lot::RwLock<PvMetadata>,
+    metadata: parking_lot::RwLock<ShadowMetadata>,
     /// Optional hook consulted on client-originated writes. When set,
     /// the CA TCP write path delegates to the hook instead of doing a
     /// local `pv.set()`. See [`WriteHook`].
@@ -1350,9 +1354,12 @@ pub struct ProcessVariable {
     /// The writes held, the put callbacks in flight, and the writes
     /// postponed on them.
     writes: Arc<WriteIo>,
-    /// The element count the PV was declared with; see [`Self::no_elements`].
-    declared_elements: u32,
-    /// The PV was built [`Self::with_no_elements`].
+    /// See [`Self::no_elements`].
+    elements: Elements,
+    /// See [`Self::under_whole_name`].
+    whole_name: bool,
+    /// The PV was built with a count of its own, [`Self::with_no_elements`] or
+    /// [`Self::announcing`].
     either_shape: bool,
 }
 
@@ -1416,15 +1423,23 @@ impl DeferredWrite {
     }
 }
 
+/// The element count a PV was declared with.
+enum Elements {
+    /// A value that holds more raises it.
+    AtLeast(u32),
+    Exactly(u32),
+}
+
 impl ProcessVariable {
     pub fn new(name: impl Into<RecordName>, initial: EpicsValue) -> Self {
         Self {
-            declared_elements: initial.count() as u32,
+            elements: Elements::AtLeast(initial.count() as u32),
+            whole_name: false,
             either_shape: false,
             name: name.into(),
             value: parking_lot::RwLock::new(initial),
             subscribers: SubscriberList::default(),
-            metadata: parking_lot::RwLock::new(PvMetadata::default()),
+            metadata: parking_lot::RwLock::new(ShadowMetadata::default()),
             posted_meta: parking_lot::RwLock::new(None),
             write_hook: parking_lot::RwLock::new(None),
             access_hook: parking_lot::RwLock::new(None),
@@ -1452,21 +1467,49 @@ impl ProcessVariable {
     }
 
     /// This PV declaring `n` elements, where the value it starts with holds
-    /// fewer: a ca-gateway shadow of a waveform whose `NORD` is below `NELM`.
-    /// Its value may be a scalar now and an array next, as CA counts its
-    /// elements and does not tell a scalar from an array of one.
+    /// fewer, as a waveform's does whose `NORD` is below `NELM`. Its value may
+    /// be a scalar now and an array next, as CA counts its elements and does
+    /// not tell a scalar from an array of one.
     pub fn with_no_elements(mut self, n: u32) -> Self {
-        self.declared_elements = n;
+        self.elements = Elements::AtLeast(n);
         self.either_shape = true;
         self
+    }
+
+    /// This PV announcing `n` elements whatever value it holds: a proxy's PV
+    /// for an upstream channel, whose count the upstream announced. Its value
+    /// may be a scalar or an array, as [`Self::with_no_elements`]'s.
+    pub fn announcing(mut self, n: u32) -> Self {
+        self.elements = Elements::Exactly(n);
+        self.either_shape = true;
+        self
+    }
+
+    /// This PV answering to its own name only, spelled whole: a proxy's PV for
+    /// the upstream channel `X.VAL$`, whose `$` or filter the upstream has
+    /// applied. None is applied to it here, and the PV `X.VAL` answers no
+    /// `X.VAL$` or `X.VAL[0:1]`, each a channel of its own upstream.
+    pub fn under_whole_name(mut self) -> Self {
+        self.whole_name = true;
+        self
+    }
+
+    /// Whether the PV answers to its whole name only
+    /// ([`Self::under_whole_name`]).
+    pub fn has_whole_name(&self) -> bool {
+        self.whole_name
     }
 
     /// C `dbAddr.no_elements`: what a channel to this PV advertises at create
     /// and clamps a request's count to. A shorter value does not lower it, so
     /// a fixed-count reply is zero-filled past the value as rsrv pads past
-    /// `NORD` (camessage.c:563-567); a longer value raises it.
+    /// `NORD` (camessage.c:563-567); a longer value raises it, unless the PV
+    /// is [`Self::announcing`] its count.
     pub fn no_elements(&self) -> u32 {
-        self.declared_elements.max(self.value.read().count() as u32)
+        match self.elements {
+            Elements::AtLeast(n) => n.max(self.value.read().count() as u32),
+            Elements::Exactly(n) => n,
+        }
     }
 
     /// The elements the value holds now.
@@ -1641,13 +1684,23 @@ impl ProcessVariable {
     /// [`PvMetadata`]. [`Self::refresh_property`] publishes the change to
     /// downstream property monitors too.
     pub fn set_metadata(&self, metadata: PvMetadata) {
-        *self.metadata.write() = metadata;
+        self.set_metadata_seeded(metadata, false);
+    }
+
+    /// [`Self::set_metadata`], where `precision_seeded` tells a real without a
+    /// precision, which a `DBR_CTRL_*` gives precision 0 and an IOC shows as
+    /// a `DBR_STRING` with 6 digits.
+    pub fn set_metadata_seeded(&self, metadata: PvMetadata, precision_seeded: bool) {
+        *self.metadata.write() = ShadowMetadata {
+            metadata,
+            precision_seeded,
+        };
     }
 
     /// Snapshot (clone) of the installed shadow metadata; empty
     /// (`Default`) for a plain local PV.
     pub fn metadata(&self) -> PvMetadata {
-        self.metadata.read().clone()
+        self.metadata.read().metadata.clone()
     }
 
     /// Fill any metadata field the snapshot leaves `None` from the
@@ -1657,9 +1710,11 @@ impl ProcessVariable {
     /// path serves the upstream metadata uniformly without clobbering a
     /// richer source.
     fn apply_metadata(&self, snap: &mut Snapshot) {
-        let meta = self.metadata.read();
+        let shadow = self.metadata.read();
+        let meta = &shadow.metadata;
         if snap.display.is_none() {
             snap.display = meta.display.clone();
+            snap.precision_seeded = shadow.precision_seeded;
         }
         if snap.control.is_none() {
             snap.control = meta.control.clone();
@@ -1815,10 +1870,9 @@ impl ProcessVariable {
     /// (`CA_PROTO_READ` / `CA_PROTO_READ_NOTIFY`).
     ///
     /// When a [`ReadHook`] is installed (the CA gateway's no-cache mode),
-    /// the snapshot is fetched fresh through the hook — value *and* its
-    /// upstream alarm status/severity and IOC timestamp together — and the
-    /// shadow's last-known property metadata (display/control/enum) is
-    /// overlaid for the fields a `DBR_TIME_*` event does not carry; on hook
+    /// the snapshot is fetched fresh through the hook, for the DBR type the
+    /// client asked for, and the shadow's last-known property metadata
+    /// (display/control/enum) is overlaid for what it does not carry; on hook
     /// error the failure propagates so the server can answer `ECA_GETFAIL`,
     /// matching C ca-gateway forwarding each read to the IOC under
     /// `-no_cache` (`gateVc.cc:1361-1369`, `gatePv.cc:976`/`:1789-1794`).
@@ -1833,23 +1887,13 @@ impl ProcessVariable {
     ///
     /// A [`Self::pending`] PV parks the read until [`Self::make_ready`], and
     /// fails it if the PV is destroyed first.
-    pub async fn read_snapshot(&self) -> Result<Snapshot, CaError> {
+    pub async fn read_snapshot(&self, dbr_type: u16) -> Result<Snapshot, CaError> {
         self.until_ready().await?;
         match self.read_hook() {
             Some(hook) => {
-                // The hook issues a metadata-bearing upstream GET
-                // (`DbrClass::Time`), so the returned snapshot already
-                // carries the fresh value WITH its upstream alarm
-                // status/severity and IOC timestamp — mirroring C
-                // `getTimeCB` decoding the `DBR_TIME_*` event before
-                // `setEventData`. A `DBR_TIME_*` event does not carry
-                // display/control/enum metadata, so overlay the shadow's
-                // last-known property metadata for those absent fields only
-                // (a separate upstream path feeds it, exactly as C splits
-                // the value/time path from the property monitor). Never
-                // graft the fresh value onto the stored snapshot's
+                // Never graft the fresh value onto the stored snapshot's
                 // alarm/time, which may be stale or the bare-PV default.
-                let mut snap = hook().await?;
+                let mut snap = hook(dbr_type).await?;
                 self.apply_metadata(&mut snap);
                 Ok(snap)
             }
@@ -1886,9 +1930,12 @@ impl ProcessVariable {
     fn fitted(&self, held: &EpicsValue, value: EpicsValue) -> Result<EpicsValue, DbStatus> {
         match self.conversion(held, &value) {
             None => Ok(value),
-            Some((to, shape)) => {
-                put_converted(value, to, shape, self.metadata.read().enums.as_ref())
-            }
+            Some((to, shape)) => put_converted(
+                value,
+                to,
+                shape,
+                self.metadata.read().metadata.enums.as_ref(),
+            ),
         }
     }
 
@@ -2135,15 +2182,28 @@ impl ProcessVariable {
     /// [`Self::set_metadata`] of `metadata` and [`Self::post_property`] of
     /// `snapshot`, whose enum label is one of `metadata`'s. On `Err` the value
     /// has no conversion and the PV keeps the metadata it had.
-    pub fn refresh_property(&self, metadata: PvMetadata, mut snapshot: Snapshot) -> DbResult {
-        let conversion = self.conversion(&self.value.read(), &snapshot.value);
-        if let Some((to, shape)) = conversion {
-            snapshot.value = put_converted(snapshot.value, to, shape, metadata.enums.as_ref())?;
-        }
+    pub fn refresh_property(&self, metadata: PvMetadata, snapshot: Snapshot) -> DbResult {
+        let snapshot = self.fitted_with(&metadata, snapshot)?;
         self.set_metadata(metadata);
         let post = crate::server::recgbl::EventMask::PROPERTY;
         self.deliver(post, snapshot, 0, Posted::Alone);
         Ok(())
+    }
+
+    /// `snapshot` as [`Self::set_snapshot`] would store it once the PV serves
+    /// `metadata`, one of whose labels a text put to an enum names. On `Err`
+    /// its value has no conversion: a caller asks before it installs the
+    /// metadata such a value came with.
+    pub fn fitted_with(
+        &self,
+        metadata: &PvMetadata,
+        mut snapshot: Snapshot,
+    ) -> Result<Snapshot, DbStatus> {
+        let conversion = self.conversion(&self.value.read(), &snapshot.value);
+        if let Some((to, shape)) = conversion {
+            snapshot.value = put_converted(snapshot.value, to, shape, metadata.enums.as_ref())?;
+        }
+        Ok(snapshot)
     }
 
     /// Notify all subscribers of a new value, tagged with the writer's
@@ -2380,11 +2440,14 @@ impl ProcessVariable {
         fill(fresh.access_hook.get_mut(), self.access_hook());
         fill(fresh.read_hook.get_mut(), self.read_hook());
         fill(fresh.attach_hook.get_mut(), self.attach_hook.read().clone());
-        let old = self.metadata();
+        let old = self.metadata.read().clone();
         let own = fresh.metadata.get_mut();
-        fill(&mut own.display, old.display);
-        fill(&mut own.control, old.control);
-        fill(&mut own.enums, old.enums);
+        if own.metadata.display.is_none() {
+            own.precision_seeded = old.precision_seeded;
+        }
+        fill(&mut own.metadata.display, old.metadata.display);
+        fill(&mut own.metadata.control, old.metadata.control);
+        fill(&mut own.metadata.enums, old.metadata.enums);
         fresh
     }
 }
@@ -3586,6 +3649,8 @@ mod metadata_tests {
 #[cfg(test)]
 mod read_hook_tests {
     use super::*;
+    use crate::server::snapshot::DbrClass;
+    use crate::types::DBR_TIME_DOUBLE;
 
     fn pv() -> Arc<ProcessVariable> {
         Arc::new(ProcessVariable::new("g:pv", EpicsValue::Double(1.0)))
@@ -3597,7 +3662,10 @@ mod read_hook_tests {
     #[epics_macros_rs::epics_test]
     async fn read_snapshot_without_hook_equals_snapshot() {
         let pv = pv();
-        let read = pv.read_snapshot().await.expect("no-hook read never errors");
+        let read = pv
+            .read_snapshot(DBR_TIME_DOUBLE)
+            .await
+            .expect("no-hook read never errors");
         let stored = pv.snapshot();
         assert_eq!(read.value, stored.value);
         assert_eq!(read.value, EpicsValue::Double(1.0));
@@ -3612,7 +3680,7 @@ mod read_hook_tests {
         // Stored shadow value is a sentinel the hook must override.
         pv.set(EpicsValue::Double(999.0))
             .expect("a value of the PV's type");
-        pv.set_read_hook(Arc::new(|| {
+        pv.set_read_hook(Arc::new(|_| {
             Box::pin(async {
                 Ok(Snapshot::new(
                     EpicsValue::Double(42.0),
@@ -3622,7 +3690,10 @@ mod read_hook_tests {
                 ))
             })
         }));
-        let read = pv.read_snapshot().await.expect("hook returns Ok");
+        let read = pv
+            .read_snapshot(DBR_TIME_DOUBLE)
+            .await
+            .expect("hook returns Ok");
         assert_eq!(
             read.value,
             EpicsValue::Double(42.0),
@@ -3630,13 +3701,49 @@ mod read_hook_tests {
         );
     }
 
+    /// The hook reads for the type asked, and what it brings of the metadata
+    /// wins over the PV's own.
+    #[epics_macros_rs::epics_test]
+    async fn read_snapshot_asks_the_hook_for_the_type_and_keeps_its_metadata() {
+        let pv = pv();
+        let units = |units: &str| {
+            Some(DisplayInfo {
+                units: units.into(),
+                ..Default::default()
+            })
+        };
+        pv.set_metadata(PvMetadata {
+            display: units("mm"),
+            ..Default::default()
+        });
+        pv.set_read_hook(Arc::new(move |dbr_type| {
+            Box::pin(async move {
+                let value = EpicsValue::Double(f64::from(dbr_type));
+                let mut snap = Snapshot::new(value, 0, 0, std::time::UNIX_EPOCH);
+                if DbrClass::from_dbr_type(dbr_type) == Some(DbrClass::Ctrl) {
+                    snap.display = units("cm");
+                }
+                Ok(snap)
+            })
+        }));
+        let ctrl_double = DbFieldType::Double.ctrl_dbr_type();
+        for (asked, shown) in [(DBR_TIME_DOUBLE, "mm"), (ctrl_double, "cm")] {
+            let read = pv.read_snapshot(asked).await.expect("hook returns Ok");
+            assert_eq!(read.value, EpicsValue::Double(f64::from(asked)));
+            assert_eq!(read.display.expect("metadata").units, shown);
+        }
+    }
+
     /// A hook failure propagates so the server can answer `ECA_GETFAIL`,
     /// matching C ca-gateway forwarding each read to the IOC.
     #[epics_macros_rs::epics_test]
     async fn read_snapshot_propagates_hook_error() {
         let pv = pv();
-        pv.set_read_hook(Arc::new(|| Box::pin(async { Err(CaError::Disconnected) })));
-        let err = pv.read_snapshot().await.expect_err("hook error propagates");
+        pv.set_read_hook(Arc::new(|_| Box::pin(async { Err(CaError::Disconnected) })));
+        let err = pv
+            .read_snapshot(DBR_TIME_DOUBLE)
+            .await
+            .expect_err("hook error propagates");
         assert!(matches!(err, CaError::Disconnected));
     }
 
@@ -3660,7 +3767,7 @@ mod read_hook_tests {
     #[test]
     fn read_snapshot_local_with_hook_is_none() {
         let pv = pv();
-        pv.set_read_hook(Arc::new(|| {
+        pv.set_read_hook(Arc::new(|_| {
             Box::pin(async {
                 Ok(Snapshot::new(
                     EpicsValue::Double(42.0),
@@ -3684,7 +3791,7 @@ mod read_hook_tests {
         let pv = pv();
         pv.set(EpicsValue::Double(7.0))
             .expect("a value of the PV's type");
-        pv.set_read_hook(Arc::new(|| {
+        pv.set_read_hook(Arc::new(|_| {
             Box::pin(async {
                 Ok(Snapshot::new(
                     EpicsValue::Double(42.0),
@@ -3719,7 +3826,7 @@ mod read_hook_tests {
         });
         // The hook returns a Time-class snapshot (value + alarm + time,
         // no display/control/enum), exactly as `get_with_metadata(Time)`.
-        pv.set_read_hook(Arc::new(|| {
+        pv.set_read_hook(Arc::new(|_| {
             Box::pin(async {
                 Ok(Snapshot::new(
                     EpicsValue::Double(5.0),
@@ -3729,7 +3836,10 @@ mod read_hook_tests {
                 ))
             })
         }));
-        let read = pv.read_snapshot().await.expect("hook returns Ok");
+        let read = pv
+            .read_snapshot(DBR_TIME_DOUBLE)
+            .await
+            .expect("hook returns Ok");
         assert_eq!(read.value, EpicsValue::Double(5.0));
         assert_eq!(
             read.display
@@ -3759,12 +3869,15 @@ mod read_hook_tests {
             .expect("a value of the PV's type");
         // The fresh upstream GET reports a different value, alarm, and time.
         let upstream_time = WallTime::from_unix(2_000, 0);
-        pv.set_read_hook(Arc::new(move || {
+        pv.set_read_hook(Arc::new(move |_| {
             Box::pin(
                 async move { Ok(Snapshot::new(EpicsValue::Double(5.0), 17, 2, upstream_time)) },
             )
         }));
-        let read = pv.read_snapshot().await.expect("hook returns Ok");
+        let read = pv
+            .read_snapshot(DBR_TIME_DOUBLE)
+            .await
+            .expect("hook returns Ok");
         assert_eq!(read.value, EpicsValue::Double(5.0), "fresh upstream value");
         assert_eq!(
             read.alarm.status, 17,
@@ -3838,7 +3951,7 @@ mod destruction_tests {
     }
 
     /// A shorter value keeps the declared count, from `new` or
-    /// `with_no_elements`; a longer one raises it.
+    /// `with_no_elements`; a longer one raises it, but not an announced one.
     #[test]
     fn no_elements_is_the_declared_count_unless_the_value_holds_more() {
         let pv = ProcessVariable::new("D:ne", EpicsValue::DoubleArray(vec![1.0; 4].into()));
@@ -3850,6 +3963,22 @@ mod destruction_tests {
         pv.set(EpicsValue::DoubleArray(vec![1.0; 12].into()))
             .expect("a value of the PV's type");
         assert_eq!(pv.no_elements(), 12);
+        assert_eq!(pv.announcing(0).no_elements(), 0);
+    }
+
+    /// A PV built with a count takes a value of either shape whole, whichever
+    /// it began with; one built without keeps its own shape.
+    #[test]
+    fn a_pv_with_a_count_of_its_own_takes_either_shape() {
+        let began = |name| ProcessVariable::new(name, EpicsValue::Char(0));
+        let text = || EpicsValue::CharArray(b"ab".to_vec().into());
+        let kept = |pv: ProcessVariable| {
+            pv.set(text()).expect("a value of the PV's type");
+            pv.get()
+        };
+        assert_eq!(kept(began("D:own")), EpicsValue::Char(b'a'));
+        assert_eq!(kept(began("D:least").with_no_elements(1)), text());
+        assert_eq!(kept(began("D:exact").announcing(1)), text());
     }
 
     #[epics_macros_rs::epics_test]
@@ -3865,7 +3994,7 @@ mod destruction_tests {
             read: true,
             write: false,
         }));
-        pv.set_read_hook(Arc::new(|| {
+        pv.set_read_hook(Arc::new(|_| {
             Box::pin(async {
                 Ok(Snapshot::new(
                     EpicsValue::Double(9.0),
@@ -3932,6 +4061,7 @@ mod destruction_tests {
 #[cfg(test)]
 mod pending_tests {
     use super::*;
+    use crate::types::DBR_TIME_DOUBLE;
     use std::future::Future;
     use std::task::Poll;
 
@@ -3966,7 +4096,7 @@ mod pending_tests {
     async fn a_get_waits_for_make_ready() {
         let pv = pending();
         assert!(pv.read_snapshot_local().is_none(), "no sync answer");
-        let mut read = std::pin::pin!(pv.read_snapshot());
+        let mut read = std::pin::pin!(pv.read_snapshot(DBR_TIME_DOUBLE));
         assert!(poll_once(read.as_mut()).await.is_pending());
 
         make_ready_sent(&pv, first(9.0)).await;
@@ -4387,7 +4517,7 @@ mod pending_tests {
     #[epics_macros_rs::epics_test]
     async fn a_destroy_ends_a_parked_get() {
         let pv = pending();
-        let mut read = std::pin::pin!(pv.read_snapshot());
+        let mut read = std::pin::pin!(pv.read_snapshot(DBR_TIME_DOUBLE));
         assert!(poll_once(read.as_mut()).await.is_pending());
 
         assert!(pv.destroy());

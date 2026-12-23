@@ -6229,7 +6229,7 @@ const MAX_CHANNEL_NAME_BYTES: usize = 1024 - 16;
 /// Whether `ca_create_channel` takes `name`: not empty (`cac.cpp:523-525`)
 /// and, with its NUL, within a search datagram's room (`nciu.cpp:53-58`).
 /// C refuses either with ECA_BADSTR.
-pub(crate) fn channel_name_is_creatable(name: &[u8]) -> bool {
+pub fn channel_name_is_creatable(name: &[u8]) -> bool {
     // C tests `strlen(name) + 1 > bound` because the NUL travels on the
     // wire with the name; the same bound without the NUL is `len < bound`.
     !name.is_empty() && name.len() < MAX_CHANNEL_NAME_BYTES

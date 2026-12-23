@@ -21,6 +21,7 @@
 //! [`IocApplication`]: crate::server::ioc_app::IocApplication
 
 use crate::runtime::sync::Notify;
+use std::future::{Future, ready};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{LazyLock, OnceLock};
 use tokio::sync::watch;
@@ -233,13 +234,14 @@ async fn unclaimed() {
 pub async fn recv(sig: ShutdownSignal) {
     let before = answered(sig).load(Ordering::Acquire);
     caught::install(sig);
-    answer(sig, before).await;
+    answer(sig, before, ready(())).await;
 }
 
-/// Wait for the arrival of `sig` that follows the first `before`, and for the
-/// claims on it to go.
-async fn answer(sig: ShutdownSignal, before: usize) {
+/// Wait for the arrival of `sig` that follows the first `before`, for `turn`,
+/// and for the claims on it to go.
+async fn answer(sig: ShutdownSignal, before: usize, turn: impl Future<Output = ()>) {
     caught::arrived(sig, before).await;
+    turn.await;
     if sig == ShutdownSignal::Terminate {
         unclaimed().await;
     }
@@ -258,9 +260,24 @@ pub async fn recv_claimed(claim: &TerminateClaim) {
     RECEIVED.store(ShutdownSignal::Terminate.number(), Ordering::Release);
 }
 
+/// The turn of a caller that waits for a signal itself, beside a server's run,
+/// and drops that run: tokio tells every listener of a signal before it fires
+/// the next timer, and the yield lets the caller look.
+async fn callers_turn() {
+    #[cfg(tokio_backend)]
+    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    crate::runtime::task::yield_now().await;
+}
+
 /// [`recv`] of either signal, for a server that ends by them when run alone:
-/// while there is an [`Application`] they are that one's.
+/// while there is an [`Application`] they are that one's. A caller that waits
+/// for the signal in the same task, by any means, can drop this first.
 pub async fn recv_alone() -> ShutdownSignal {
+    let recv = |sig| async move {
+        let before = answered(sig).load(Ordering::Acquire);
+        caught::install(sig);
+        answer(sig, before, callers_turn()).await;
+    };
     let mut held = HELD.subscribe();
     loop {
         // Its sender is a static.
@@ -308,8 +325,8 @@ impl ApplicationSignals {
         let [terminate, interrupt] = self.before;
         let sig = tokio::select! {
             biased;
-            () = answer(ShutdownSignal::Interrupt, interrupt) => ShutdownSignal::Interrupt,
-            () = answer(ShutdownSignal::Terminate, terminate) => ShutdownSignal::Terminate,
+            () = answer(ShutdownSignal::Interrupt, interrupt, ready(())) => ShutdownSignal::Interrupt,
+            () = answer(ShutdownSignal::Terminate, terminate, ready(())) => ShutdownSignal::Terminate,
         };
         *self.told.get_or_init(|| sig)
     }
@@ -823,6 +840,26 @@ mod tests {
         assert!(is_waiting(&mut server).await, "the application's");
         drop(application);
         ends(server, "the server").await;
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_caller_that_waits_beside_a_server_alone_takes_its_signal() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut own = signal(SignalKind::terminate()).unwrap();
+        {
+            let mut server = pin!(async { _ = recv_alone().await });
+            assert!(is_waiting(&mut server).await);
+            sigterm();
+            tokio::select! {
+                biased;
+                () = server => unreachable!("the server took it"),
+                _ = own.recv() => {}
+            }
+        }
+        ends(recv(Terminate), "the next wait, as nobody has answered it").await;
     }
 
     #[epics_macros_rs::epics_test]

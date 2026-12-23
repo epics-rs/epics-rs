@@ -338,7 +338,7 @@ impl ParamUpdate {
     }
 
     /// The param it stores, `(reason, addr)`.
-    fn param(&self) -> Option<(usize, i32)> {
+    pub fn param(&self) -> Option<(usize, i32)> {
         match self {
             Self::Int32 { reason, addr, .. }
             | Self::Float64 { reason, addr, .. }

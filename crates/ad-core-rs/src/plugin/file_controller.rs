@@ -2322,6 +2322,40 @@ mod tests {
             .last()
     }
 
+    /// Each setting put is recorded, so a frame's older set of it is dropped.
+    #[test]
+    fn a_setting_put_outranks_every_set_before_it() {
+        let mut c = write_port(0, NDFileMode::Single as i32);
+        let p = c.params;
+        for (name, reason) in [
+            ("FileNumber", p.file_number),
+            ("AutoIncrement", p.auto_increment),
+            ("AutoSave", p.auto_save),
+            ("WriteMode", p.write_mode),
+            ("NumCapture", p.num_capture),
+            ("LazyOpen", p.lazy_open),
+            ("DeleteDriverFile", p.delete_driver_file),
+        ] {
+            let (before, reason) = (c.file_base.as_of(), reason.unwrap());
+            assert!(before.stands(reason, 0), "{name}");
+            c.store_int32(reason, WriteVerdict::Accept(1).into());
+            assert!(!before.stands(reason, 0), "{name}");
+            assert!(c.file_base.as_of().stands(reason, 0), "{name}");
+        }
+        for (name, reason, sets) in [
+            ("FilePath", p.file_path, p.file_path),
+            ("FilePathExists", p.file_path, p.file_path_exists),
+            ("FileName", p.file_name, p.file_name),
+            ("FileTemplate", p.file_template, p.file_template),
+            ("TempSuffix", p.file_temp_suffix, p.file_temp_suffix),
+        ] {
+            let (before, sets) = (c.file_base.as_of(), sets.unwrap());
+            c.store_octet(reason.unwrap(), b"x");
+            assert!(!before.stands(sets, 0), "{name}");
+            assert!(c.file_base.as_of().stands(sets, 0), "{name}");
+        }
+    }
+
     /// `int_update` for the side params a write stores.
     fn side_int<T>(out: &WriteOutcome<T>, reason: usize) -> Option<i32> {
         out.side.iter().rev().find_map(|s| match s {

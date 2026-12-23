@@ -1620,6 +1620,12 @@ impl NDPluginFileBase {
         self.capture_id
     }
 
+    /// What dates the sets of this file's params, for a plugin that sets
+    /// params of its own beside them.
+    pub fn param_writes(&self) -> Arc<ParamWrites> {
+        Arc::clone(&self.writes)
+    }
+
     /// The date of the port lock's section running now.
     pub(crate) fn as_of(&self) -> AsOf {
         self.writes.as_of()

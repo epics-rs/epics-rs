@@ -382,7 +382,7 @@ mod v4_by_index {
         socket2::SockRef::from(socket).set_multicast_if_v4(&Ipv4Addr::from(index))
     }
 
-    #[cfg(not(any(target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd")))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     pub(super) fn set(
         socket: &std::net::UdpSocket,
         group: Ipv4Addr,
@@ -392,12 +392,10 @@ mod v4_by_index {
         let socket = socket2::SockRef::from(socket);
         let on = socket2::InterfaceIndexOrAddress::Index(index);
         if member {
-            return socket.join_multicast_v4_n(&group, &on);
+            socket.join_multicast_v4_n(&group, &on)
+        } else {
+            socket.leave_multicast_v4_n(&group, &on)
         }
-        #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
-        return leave(&socket, group, index);
-        #[cfg(not(any(target_vendor = "apple", target_os = "freebsd")))]
-        socket.leave_multicast_v4_n(&group, &on)
     }
 
     /// An interface address in `0.0.0.0/8` is an index (RFC 1724, 3.3).
@@ -481,7 +479,7 @@ mod v4_by_index {
         }
     }
 
-    /// `struct group_req`, which libc has for these systems, like the option
+    /// `struct group_req`, which libc has for these systems, like the options
     /// below, only in versions later than the `0.2` asked for.
     #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
     #[cfg_attr(target_os = "freebsd", repr(C))]
@@ -492,12 +490,20 @@ mod v4_by_index {
     }
 
     #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    const MCAST_JOIN_GROUP: libc::c_int = 80;
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
     const MCAST_LEAVE_GROUP: libc::c_int = 81;
 
     /// These kernels read no index in `IP_DROP_MEMBERSHIP` and end whichever
-    /// membership of the group comes first.
+    /// membership of the group comes first; XNU reads none in
+    /// `IP_ADD_MEMBERSHIP` either and joins where the group is routed.
     #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
-    fn leave(socket: &socket2::Socket, group: Ipv4Addr, index: u32) -> io::Result<()> {
+    pub(super) fn set(
+        socket: &std::net::UdpSocket,
+        group: Ipv4Addr,
+        index: u32,
+        member: bool,
+    ) -> io::Result<()> {
         let len = std::mem::size_of::<libc::sockaddr_in>();
         let addr = libc::sockaddr_in {
             sin_len: len as u8,
@@ -517,7 +523,12 @@ mod v4_by_index {
                 .cast::<libc::sockaddr_in>()
                 .write_unaligned(addr);
         }
-        option(socket, MCAST_LEAVE_GROUP, &req)
+        let name = if member {
+            MCAST_JOIN_GROUP
+        } else {
+            MCAST_LEAVE_GROUP
+        };
+        option(socket, name, &req)
     }
 }
 

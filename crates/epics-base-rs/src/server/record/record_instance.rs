@@ -11855,7 +11855,17 @@ impl RecordInstance {
             }
             _ => special?,
         }
-        Ok(ScanMove::Done(CommonFieldPutResult::NoChange))
+        // SPC_SCAN: the record leaves its event list and joins the one the
+        // stored EVNT and PRIO name, at the PHAS it has.
+        let (scan, phas) = (self.common.scan, self.common.phas);
+        Ok(ScanMove::Done(match &*name {
+            "EVNT" | "PRIO" if scan == ScanType::Event => CommonFieldPutResult::PhasChanged {
+                scan,
+                old_phas: phas,
+                new_phas: phas,
+            },
+            _ => CommonFieldPutResult::NoChange,
+        }))
     }
 
     /// The error C reports for a write to a field name that

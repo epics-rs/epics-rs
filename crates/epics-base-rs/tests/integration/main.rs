@@ -163,6 +163,7 @@ mod an_alarm_band_put_outlives_the_metadata_cache;
 mod an_array_read_as_one_element_is_its_element_0;
 mod an_attribute_reads_only_as_text;
 mod an_emptied_input_link_clears_the_fetch_gate;
+mod an_event_post_takes_a_callback_slot;
 mod an_invalid_cycle_sends_ivov;
 mod an_ioc_builder_builds_past_a_bad_save_file;
 mod an_mbbo_direct_sends_its_val_unsigned;

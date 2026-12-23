@@ -787,8 +787,9 @@ impl CpRegistry {
 /// record per scan cycle to decode — 6% of the server's cycles.
 ///
 /// `Ord`/`Eq` are the four sort fields alone — the handle is what the key
-/// names, not part of which key it is — so the ordering contract above is
-/// unchanged and a key built for a lookup need not carry one.
+/// names and the event list where its record is, not part of which key it
+/// is — so the ordering contract above is unchanged and a key built for a
+/// lookup need not carry them.
 #[derive(Clone)]
 struct ScanKey {
     phas: i16,
@@ -806,6 +807,10 @@ struct ScanKey {
     /// The instance `name` resolves to — see the type doc. `None` only for a
     /// key built before its record was registered, or for a lookup key.
     handle: Option<Arc<RecordCell>>,
+    /// The event list the record was put on, which its EVNT and PRIO may no
+    /// longer name until the put's own re-listing. `None` off the Event
+    /// bucket, for an EVNT that names no event, and for a lookup key.
+    event: Option<scan_index::EventList>,
 }
 
 impl ScanKey {
@@ -862,6 +867,7 @@ impl ScanKey {
             load_order,
             name: name.into(),
             handle,
+            event: None,
         }
     }
 }
@@ -4082,7 +4088,7 @@ impl PvDatabase {
         reached: bool,
         err: &dyn Fn(&str),
     ) {
-        let (scan, phas, record_type) = {
+        let (scan, phas, record_type, event) = {
             let mut guard = if reached {
                 self.run_init_pass1(rec_arc, &name.to_str_lossy(), err)
             } else {
@@ -4095,9 +4101,11 @@ impl PvDatabase {
                 instance.common.scan,
                 instance.common.phas,
                 instance.record.record_type(),
+                scan_index::EventList::of(instance),
             )
         };
-        self.add_to_scan_list(scan, phas, record_type, rec_arc.load_order(), name);
+        let load_order = rec_arc.load_order();
+        self.add_to_scan_list(scan, phas, record_type, load_order, name, event);
         self.rec_gbl_init_simm(rec_arc);
         self.arm_watchdog(name);
         // The tail both loaders ran right after `add_loaded_record`: C's

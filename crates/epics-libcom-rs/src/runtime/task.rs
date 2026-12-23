@@ -853,6 +853,17 @@ pub fn request_cell<B: crate::runtime::background::CallbackBody>(
     background().callbacks().request_cell(priority, cell)
 }
 
+/// Queue `f` on the process-global pool's `priority` band — C
+/// `callbackRequest` (`callback.c:341`). Unlike [`spawn_background`] it takes
+/// one of the band's ring slots: `Err` is `QueueFull`, which the band logs
+/// and counts once per episode, or `NotInit`, and `f` never runs.
+pub fn request_callback(
+    priority: CallbackPriority,
+    f: impl FnOnce() + Send + 'static,
+) -> Result<(), crate::runtime::background::CallbackError> {
+    background().callbacks().request(priority, Box::new(f))
+}
+
 /// Start `cell` on the process-global delayed-callback timer — C
 /// `callbackRequestDelayed` (`callback.c:410-419`) of a requester-owned
 /// cell. Cancel with [`CallbackCell::cancel`].

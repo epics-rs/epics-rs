@@ -1241,6 +1241,16 @@ impl<'a> HeldInstance<'a> {
         )
     }
 
+    /// C `dbPutLink(&prec->link, ...)` on this record's own link field, whose
+    /// failure raises LINK_ALARM on it. An unset link takes the value and
+    /// does nothing, as a CONSTANT one does in C.
+    pub fn put_link(&self, link_field: &'static str, value: EpicsValue) -> DbResult {
+        let visited = &mut **self.visited.borrow_mut();
+        self.db
+            .put_stored_link(self.rec, link_field, &value, visited)
+            .unwrap_or(Ok(()))
+    }
+
     /// C `dbPutField(&addr, ...)`: [`Self::db_put`] past `dbPutField`'s
     /// DISP refusal, then the record processed when the field is its `PROC`
     /// or a process-passive field of a Passive record. A link field is
@@ -10351,8 +10361,40 @@ impl PvDatabase {
         value: EpicsValue,
         visited: &mut ProcStack,
     ) -> ControlFlow<Returned, DbResult> {
-        // 1. Get the record's stored link for the field
-        // and the source PUTF for processTarget propagation.
+        let put = self.put_stored_link(rec, link_field, &value, visited);
+        // The record-owned half of the put's outcome. The alarm
+        // half was already raised by `write_out_link_value`; this
+        // is what lets a record keep a C-truthful status field
+        // (throttle STS) instead of committing its own intent. Every
+        // emitted action reports exactly once, an unset link's as a
+        // failure, so a record deriving a field from the result cannot
+        // be left holding a stale one.
+        let more = {
+            let mut inst = rec.write();
+            let inst = &mut *inst;
+            inst.record.set_out_link_write_status(
+                link_field,
+                &value,
+                put.unwrap_or(Err(DbStatus::FAILED)),
+                &mut inst.dpvt,
+            )
+        };
+        self.run_process_actions(record_name, rec, more, visited)?;
+        // The status, though, is an empty CONSTANT link's: 0
+        // (`dbConstPutValue`).
+        ControlFlow::Continue(put.unwrap_or(Ok(())))
+    }
+
+    /// C `dbPutLink` on the link `link_field` of `rec` stores, or `None` when
+    /// it stores none.
+    fn put_stored_link(
+        &self,
+        rec: InFrame<'_>,
+        link_field: &'static str,
+        value: &EpicsValue,
+        visited: &mut ProcStack,
+    ) -> Option<DbResult> {
+        // The stored link and the source PUTF for processTarget propagation.
         let (parsed, src_putf, src_notify) = {
             let instance = rec.read();
             let link = instance
@@ -10361,65 +10403,28 @@ impl PvDatabase {
                 .cloned();
             debug_assert!(
                 instance.stored_link(link_field).is_some(),
-                "WriteDbLink on {link_field}, which is not a link of the record"
+                "a put through {link_field}, which is not a link of the record"
             );
             (link, instance.common.putf, instance.notify.clone())
         };
-        let Some(parsed) = parsed else {
-            // No link to put through: C `dbPutLink` on an
-            // unresolved link is a failure, and the emitter is
-            // told so — every emitted action reports exactly once,
-            // so a record deriving a field from the result cannot
-            // be left holding a stale one.
-            let more = {
-                let mut inst = rec.write();
-                let inst = &mut *inst;
-                inst.record.set_out_link_write_status(
-                    link_field,
-                    &value,
-                    Err(DbStatus::FAILED),
-                    &mut inst.dpvt,
-                )
-            };
-            self.run_process_actions(record_name, rec, more, visited)?;
-            // The status, though, is an empty CONSTANT link's: 0
-            // (`dbConstPutValue`).
-            return ControlFlow::Continue(Ok(()));
-        };
-        // 2. Write to the linked PV — DB *or*
-        // external CA / pva. A record's `process()`
-        // emits `WriteDbLink` to drive an OUT-link field
-        // (transform `OUTn`, throttle/scaler `COUTP`, epid
-        // `TRIG`/`OUTL`); that field may resolve to a CA/PVA
-        // link, which C `dbPutLink` routes through the link
-        // set's `putValue` identically to a DB link
-        // (dbLink.c:432-446). The field is a `DBF_OUTLINK`, so its
-        // slot carries the OUT modifier mask
-        // (`dbStaticLib.c:2382-2387`); a removed one is
-        // `S_db_noLSET` with no alarm.
-        let status = self.write_out_link_value(
+        // The put goes to a DB *or* an external CA / pva link: a record's
+        // OUT-link field (transform `OUTn`, throttle/scaler `COUTP`, epid
+        // `TRIG`/`OUTL`) may resolve to a CA/PVA link, which C `dbPutLink`
+        // routes through the link set's `putValue` identically to a DB link
+        // (dbLink.c:432-446). The field is a `DBF_OUTLINK`, so its slot
+        // carries the OUT modifier mask (`dbStaticLib.c:2382-2387`); a
+        // removed one is `S_db_noLSET` with no alarm.
+        Some(self.write_out_link_value(
             rec,
-            parsed,
-            super::PutSrc::Value(&value),
+            parsed?,
+            super::PutSrc::Value(value),
             super::links::OutLinkSrc {
                 putf: src_putf,
                 notify: super::links::OutNotify::chain(src_notify.as_ref()),
                 field: link_field,
             },
             visited,
-        );
-        // The record-owned half of the put's outcome. The alarm
-        // half was already raised by `write_out_link_value`; this
-        // is what lets a record keep a C-truthful status field
-        // (throttle STS) instead of committing its own intent.
-        let more = {
-            let mut inst = rec.write();
-            let inst = &mut *inst;
-            inst.record
-                .set_out_link_write_status(link_field, &value, status, &mut inst.dpvt)
-        };
-        self.run_process_actions(record_name, rec, more, visited)?;
-        ControlFlow::Continue(status)
+        ))
     }
 
     /// [`Self::execute_process_actions_in`] for the actions a record's

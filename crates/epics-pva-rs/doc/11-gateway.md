@@ -100,6 +100,12 @@ p2pApp `MonitorCacheEntry` / `MonitorUser` fan-out.
 3. Calls `client.pvput(name, value_str)` — reuses the existing
    upstream channel, no fresh CREATE_CHAN.
 
+Named users' PUTs and RPCs go upstream on connections of their own, for all
+users together at most half the process's soft open-file limit (512 of
+1024; `ulimit -n` or systemd's `LimitNOFILE` raises it). At that number the
+user idle longest loses theirs, and if none is idle the PUT or RPC fails at
+once with "no upstream connection to spare for this user".
+
 ## Cache cleanup
 
 A 30s tick (matches p2pApp `cacheClean`) scans every entry:

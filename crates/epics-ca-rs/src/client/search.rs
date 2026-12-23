@@ -52,7 +52,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Search replies off a name-service circuit, the address it was dialled at,
 /// and the circuit as it was when they arrived. Feeds `handle_tcp_response`.
-type ParsedDatagram = (Vec<u8>, SocketAddr, NameCircuit);
+type ParsedDatagram = (Vec<u8>, SocketAddr, NameCircuit, Unhandled);
 
 /// What the replies of a name-service circuit are read by.
 #[derive(Clone, Copy)]
@@ -1790,7 +1790,7 @@ async fn run_engine(
             }
 
             tcp_dgram = tcp_response_rx.recv() => {
-                let Some((bytes, src, circuit)) = tcp_dgram else { continue };
+                let Some((bytes, src, circuit, _unhandled)) = tcp_dgram else { continue };
                 // same ordering guarantee as the UDP arm — drain
                 // queued `SearchRequest`s (notably `Schedule{Reconnect}`)
                 // so a stale `resolved` entry cannot survive into the
@@ -1849,6 +1849,47 @@ struct EngineLink {
 
 const FIRST_REDIAL_PAUSE: Duration = Duration::from_secs(1);
 
+/// One name server's replies on their way to the engine. Its circuit is not
+/// read while the engine has any left to handle, so TCP holds a server back
+/// that answers faster, as C's receive thread does by handling what it read
+/// before it reads on.
+#[derive(Clone)]
+struct NameReplies {
+    engine: mpsc::UnboundedSender<ParsedDatagram>,
+    unhandled: tokio::sync::watch::Sender<()>,
+}
+
+/// Held with a batch of replies until the engine has handled it.
+type Unhandled = tokio::sync::watch::Receiver<()>;
+
+impl NameReplies {
+    fn new(engine: mpsc::UnboundedSender<ParsedDatagram>) -> Self {
+        Self {
+            engine,
+            unhandled: tokio::sync::watch::Sender::new(()),
+        }
+    }
+
+    /// Give the engine a batch of whole messages. `false` once it is gone.
+    fn hand_on(&self, batch: &[u8], addr: SocketAddr, circuit: NameCircuit) -> bool {
+        batch.is_empty()
+            || self
+                .engine
+                .send((batch.to_vec(), addr, circuit, self.unhandled.subscribe()))
+                .is_ok()
+    }
+
+    /// Whether the engine has replies left to handle, C
+    /// `tcpiiu::receiveThreadIsBusy`.
+    fn waiting(&self) -> bool {
+        !self.unhandled.is_closed()
+    }
+
+    async fn handled(&self) {
+        self.unhandled.closed().await;
+    }
+}
+
 /// Whether a server sends `cmmd` only as an answer: not VERSION, which it
 /// sends to every circuit unasked, nor what a peer that speaks no CA sends.
 fn answers(cmmd: u16) -> bool {
@@ -1903,6 +1944,7 @@ async fn run_nameserver_connection(
     conn_tmo: Duration,
 ) {
     let mut queue = NameQueue::new(outgoing_rx);
+    let replies = NameReplies::new(response_tx);
     // The last pause taken since the name server answered.
     let mut paused: Option<Duration> = None;
     // Whether the last dial went unanswered. The searches made in the pause are
@@ -2110,7 +2152,6 @@ where
         return NameserverCircuitEnd::Unanswered;
     }
 
-    let resp_tx = response_tx.clone();
     // The watchdog lives with the reader and the writer lives with the
     // pump, so the probe crosses between them. That is the shape
     // `read_loop` already has — it holds the watchdog and pushes the echo
@@ -2123,8 +2164,16 @@ where
     let (reader_alive, mut reader_gone) = tokio::sync::oneshot::channel::<()>();
     let answered = std::sync::Arc::new(std::sync::OnceLock::new());
     let first_answer = answered.clone();
-    let read_task = reactor.spawn(async move {
+    let to_engine = replies.clone();
+    let mut read_task = reactor.spawn(async move {
         let _reader_alive = reader_alive;
+        // Since when the engine has replies left to handle: none is read then.
+        let mut held_since = Some(epics_base_rs::runtime::task::Instant::now());
+        // The end of the watchdog's period, and for how long in that period
+        // the circuit was not read. That time does not count: the answer may
+        // be behind the replies not read yet. C restarts a period that ends
+        // while its receive thread is busy (`tcpRecvWatchdog.cpp:54-57`).
+        let mut not_read = (watchdog.expiry(), Duration::ZERO);
         let mut accumulated = BytesMut::new();
         // What the message at the head of `accumulated` still lacks, as on
         // the data circuit.
@@ -2152,6 +2201,18 @@ where
                 break;
             }
             tokio::select! {
+                // In this order: a deadline is acted on only when there was
+                // nothing to read, since the probe's answer may be in it.
+                biased;
+                () = to_engine.handled(), if held_since.is_some() => {
+                    if not_read.0 != watchdog.expiry() {
+                        not_read = (watchdog.expiry(), Duration::ZERO);
+                    }
+                    if let Some(since) = held_since.take() {
+                        not_read.1 = not_read.1.saturating_add(since.elapsed());
+                    }
+                    continue;
+                }
                 // C `recvDog.sendTimeoutNotify` (`tcpRecvWatchdog.cpp:
                 // 200-214`), as on the data circuit, but without the
                 // transition's cancel: this circuit is retired on the
@@ -2161,16 +2222,35 @@ where
                     match notice {
                         PumpNotice::Stalled => {
                             let frame = super::transport::ProbeFrame::for_minor(circuit.minor);
-                            if watchdog.send_timeout(frame) && echo_tx.send(frame).is_err() {
-                                break;
+                            if watchdog.send_timeout(frame) {
+                                let _ = echo_tx.send(frame);
                             }
                         }
                         PumpNotice::BacklogMoved => watchdog.send_backlog_progress(),
                     }
                     continue;
                 }
-                () = watchdog.due(), if watchdog.is_armed() =>
-                {
+                // Rebuilt each iteration like the data circuit's, and safe
+                // for the same reason: nothing lives in the read future
+                // between polls, and rustls hands back buffered plaintext
+                // even when the socket poll is `Pending`. See the matching
+                // note in `transport.rs::read_loop` for the two sources.
+                read_result = reader.read_buf(&mut accumulated), if held_since.is_none() => {
+                    if let Ok(0) | Err(_) = read_result {
+                        break;
+                    }
+                }
+                () = async {
+                    watchdog.due().await;
+                    if let (Some(end), not_read) = not_read
+                        && watchdog.expiry() == Some(end)
+                    {
+                        epics_base_rs::runtime::task::sleep_until(
+                            epics_base_rs::runtime::task::deadline_after(end, not_read),
+                        )
+                        .await;
+                    }
+                }, if watchdog.is_armed() && held_since.is_none() => {
                     let frame = super::transport::ProbeFrame::for_minor(circuit.minor);
                     match watchdog.expired(frame) {
                         super::transport::WatchdogExpiry::SendEcho {
@@ -2210,17 +2290,8 @@ where
                         }
                     }
                 }
-                // Rebuilt each iteration like the data circuit's, and safe
-                // for the same reason: nothing lives in the read future
-                // between polls, and rustls hands back buffered plaintext
-                // even when the socket poll is `Pending`. See the matching
-                // note in `transport.rs::read_loop` for the two sources.
-                read_result = reader.read_buf(&mut accumulated) => {
-                    if let Ok(0) | Err(_) = read_result {
-                        break;
-                    }
-                }
             }
+            held_since = Some(epics_base_rs::runtime::task::Instant::now());
             watchdog.message_arrived();
             // Bytes owed to an already-refused oversize message are
             // consumed before framing resumes.
@@ -2278,12 +2349,11 @@ where
                         // then drop the message (across reads if its
                         // body is still arriving).
                         let Some(msg_size) = body_policy.admit(addr, body_len, len) else {
-                            if consumed > 0 {
-                                let frame_bytes = accumulated[..consumed].to_vec();
-                                let _ = resp_tx.send((frame_bytes, addr, circuit));
-                                accumulated.advance(consumed);
-                                consumed = 0;
+                            if !to_engine.hand_on(&accumulated[..consumed], addr, circuit) {
+                                return;
                             }
+                            accumulated.advance(consumed);
+                            consumed = 0;
                             accumulated.advance(body_policy.refuse(len, accumulated.len()));
                             if body_policy.draining() {
                                 break;
@@ -2309,12 +2379,11 @@ where
                         // replies before this VERSION go out under the old
                         // minor, so each batch carries one minor.
                         if hdr.cmmd == CA_PROTO_VERSION {
-                            if consumed > 0 {
-                                let frame_bytes = accumulated[..consumed].to_vec();
-                                let _ = resp_tx.send((frame_bytes, addr, circuit));
-                                accumulated.advance(consumed);
-                                consumed = 0;
+                            if !to_engine.hand_on(&accumulated[..consumed], addr, circuit) {
+                                return;
                             }
+                            accumulated.advance(consumed);
+                            consumed = 0;
                             circuit.minor = declared_minor(&hdr);
                             // A server that drops every circuit greets too:
                             // ask it for an answer. Without one a circuit that
@@ -2328,15 +2397,12 @@ where
                     }
                 }
             }
-            if consumed > 0 {
-                let frame_bytes = accumulated[..consumed].to_vec();
-                let _ = resp_tx.send((frame_bytes, addr, circuit));
-                accumulated.advance(consumed);
+            if !to_engine.hand_on(&accumulated[..consumed], addr, circuit) {
+                return;
             }
-            if let Some(frame) = probe
-                && echo_tx.send(frame).is_err()
-            {
-                break;
+            accumulated.advance(consumed);
+            if let Some(frame) = probe {
+                let _ = echo_tx.send(frame);
             }
             if let Some(reason) = bad_frame {
                 tracing::warn!(
@@ -2362,6 +2428,7 @@ where
     let mut watch = PumpWatch {
         addr,
         notices: &stall_tx,
+        replies,
         stall_warned: false,
     };
     'pump: loop {
@@ -2451,11 +2518,17 @@ enum PumpNotice {
 struct PumpWatch<'a> {
     addr: SocketAddr,
     notices: &'a mpsc::UnboundedSender<PumpNotice>,
+    replies: &'a NameReplies,
     stall_warned: bool,
 }
 
 impl super::transport::SendWatch for PumpWatch<'_> {
     fn stalled(&mut self) -> super::transport::OnStall {
+        // C `tcpSendWatchdog::expire` (`tcpSendWatchdog.cpp:46-50`): it is
+        // our reader that holds the name server back.
+        if self.replies.waiting() {
+            return super::transport::OnStall::Resume;
+        }
         let _ = self.notices.send(PumpNotice::Stalled);
         if !self.stall_warned {
             self.stall_warned = true;
@@ -6302,7 +6375,7 @@ mod tests {
         }
         let reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("the test driver enters an executor");
-        let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
+        let replies = NameReplies::new(idle_engine(&reactor));
         let circuit_reactor = reactor.clone();
         let _circuit = reactor.spawn(async move {
             let (stream, _probe) = crate::client::transport::dial_ca(ns_addr, conn_tmo)
@@ -6361,7 +6434,7 @@ mod tests {
                 .expect("preload fits the channel");
         }
         let reactor = Reactor::current().expect("the test driver enters an executor");
-        let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
+        let replies = NameReplies::new(idle_engine(&reactor));
         let circuit_reactor = reactor.clone();
         let circuit = reactor.spawn(async move {
             let (stream, _probe) = crate::client::transport::dial_ca(ns_addr, conn_tmo)
@@ -6424,7 +6497,7 @@ mod tests {
                 .expect("preload fits the channel");
         }
         let reactor = Reactor::current().expect("the test driver enters an executor");
-        let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
+        let replies = NameReplies::new(idle_engine(&reactor));
         let circuit_reactor = reactor.clone();
         let circuit = reactor.spawn(async move {
             let (stream, _probe) = crate::client::transport::dial_ca(ns_addr, conn_tmo)
@@ -7095,7 +7168,7 @@ mod tests {
         let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
         let (outgoing_tx, outgoing_rx) = mpsc::channel(1);
         let reactor = Reactor::current().expect("the test driver enters an executor");
-        let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
+        let replies = NameReplies::new(idle_engine(&reactor));
         let start = Instant::now();
         let bound = crate::client::transport::CircuitWatchdog::retire_bound(conn_tmo);
         let answer_until = deadline_after(start, bound + Duration::from_secs(2));

@@ -1136,11 +1136,13 @@ impl InterruptFifo {
 }
 
 impl AsynDeviceSupport {
-    /// Whether this devAsyn file defers a driver callback that arrives
-    /// while a queued write holds the record (`numDeferredOutputCallbacks`):
-    /// every one with output callbacks but `devAsynXXXArray`.
-    fn defers_output_callbacks(&self) -> bool {
-        self.asyn_readback && self.dset != Dset::Array
+    /// Whether driver callbacks process this output, each by a pass of its
+    /// own that takes the value and writes nothing. One that comes while a
+    /// queued write holds the record waits for its end
+    /// (`numDeferredOutputCallbacks`). C's arrays have neither rule: the next
+    /// process, a put's too, takes the value in place of its write.
+    fn takes_output_callbacks(&self) -> bool {
+        self.asyn_readback || self.output && self.dset == Dset::Array
     }
 
     /// The bottom of C's `processXxx`: the cycle is over, and a callback
@@ -4066,13 +4068,7 @@ impl AsynDeviceSupport {
         // A blocking port ran the read or write queued by `read_begin`, or the
         // queue refused it there.
         let ran = self.take_ran();
-        // An array's callback value replaces the write (devAsynXXXArray.cpp:288-298),
-        // unless this pass found none and its queued write was refused.
-        if self.write_only
-            && !(self.dset == Dset::Array
-                && !matches!(&ran, Some(Err(e)) if e.is_queue_refused())
-                && self.callback_value_waiting())
-        {
+        if self.write_only && !self.output_callback_pending {
             // Any port that did not queue the write writes now.
             let ran = match ran {
                 Some(ran) => {
@@ -4091,6 +4087,7 @@ impl AsynDeviceSupport {
                         self.output_alarm(write_alarm(&ran));
                 }
             }
+            self.end_processing();
             return Ok(DeviceReadOutcome::ok());
         }
 
@@ -4254,7 +4251,7 @@ impl AsynDeviceSupport {
             // nothing here. An input with an empty ring — PINI before the first
             // callback — reads as a polled record does: C `if
             // (!getCallbackValue(pPvt) && !pr->pact) queueRequest`.
-            if self.asyn_readback {
+            if self.takes_output_callbacks() {
                 return Ok(DeviceReadOutcome::failed());
             }
         }
@@ -4943,7 +4940,7 @@ impl DeviceSupport for AsynDeviceSupport {
 
         self.arm_reentry(done);
         let user = self.process_user();
-        if self.defers_output_callbacks() {
+        if self.takes_output_callbacks() {
             self.interrupt_fifo.lock().unwrap().processing_async = true;
         }
         if let Err(e) = self.queue(op, user, Finish::Complete) {
@@ -5034,8 +5031,11 @@ impl DeviceSupport for AsynDeviceSupport {
             || !self.reason_set
             || !self.handle.can_block()
             || self.time_series.is_some()
-            || (!self.write_only && (self.average.is_some() || self.asyn_readback))
-            || self.callback_value_waiting()
+            || if self.write_only {
+                self.output_callback_pending
+            } else {
+                self.average.is_some() || self.asyn_readback || self.callback_value_waiting()
+            }
         {
             return Ok(ReadStart::Synchronous);
         }
@@ -5049,6 +5049,9 @@ impl DeviceSupport for AsynDeviceSupport {
         };
         self.arm_reentry(done);
         let user = self.process_user();
+        if self.write_only && self.takes_output_callbacks() {
+            self.interrupt_fifo.lock().unwrap().processing_async = true;
+        }
         match self.queue(op, user, Finish::Reprocess) {
             Ok(()) => Ok(ReadStart::Pending),
             // C `reportQueueRequestStatus`: this pass applies the refusal.
@@ -5193,12 +5196,12 @@ impl DeviceSupport for AsynDeviceSupport {
     fn arm_readback_callback(&mut self) -> DeviceUdf {
         // C `devAsynInt32.c::outputCallbackCallback` sets
         // `newOutputCallbackValue = 1` immediately before `dbProcess`. Only
-        // the output-readback path (asyn:READBACK, PRs #60 / #208) carries
-        // the C `newOutputCallbackValue` contract; input I/O-Intr records use
+        // an output's callbacks (asyn:READBACK, PRs #60 / #208, and an
+        // array's on I/O Intr) carry that contract; input I/O-Intr records use
         // the scan/RPRO reprocess model (`processCommon`), never the discard
         // fallback, so they are left unarmed and `reconcile` is a no-op there.
+        self.output_callback_pending = self.takes_output_callbacks();
         if self.asyn_readback {
-            self.output_callback_pending = true;
             // ...and `pr->udf = 0` with it (devAsynInt32.c:631 and its twins),
             // so a failed readback raises WRITE_ALARM, not UDF_ALARM.
             return DeviceUdf::Defined;
@@ -11347,7 +11350,7 @@ mod tests {
         assert_eq!(tag.downcast_ref::<String>().unwrap(), "INT16");
     }
 
-    // RTEMS-EXEC-MODEL-ALLOW(21): the file-level marker's sites resume
+    // RTEMS-EXEC-MODEL-ALLOW(22): the file-level marker's sites resume
     // here; checked as it says.
     /// R11-48. C device support calls `drvUser->create` only when the port
     /// registered asynDrvUser **and** the record named a userParam
@@ -14237,6 +14240,52 @@ mod tests {
             )),
             "a write failure on an output record must raise WRITE_ALARM, not be swallowed or READ_ALARM"
         );
+    }
+
+    /// A put crosses a driver update: the put's pass writes although the ring
+    /// holds the update, which stays there for its own pass (C
+    /// `newOutputCallbackValue && getRingBufferValue`, devAsynOctet.c:748).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_put_ahead_of_a_waiting_callback_writes_an_octet_waveform() {
+        use epics_base_rs::server::records::waveform::WaveformRecord;
+        use epics_base_rs::types::DbFieldType;
+
+        let (handle, writes) = spawn_binary_write_port("octet_put_ahead");
+        let link = AsynLink {
+            port_name: "octet_put_ahead".into(),
+            addr: 0,
+            timeout: Some(Duration::from_secs(1)),
+            drv_info: "REG".into(),
+        };
+        let mut ads = AsynDeviceSupport::from_handle(handle, link, "asynOctet");
+        ads.write_only = true;
+        ads.reason_set = true;
+        ads.set_asyn_readback(true);
+        ads.interrupt_fifo
+            .lock()
+            .unwrap()
+            .push_with_overflow(CachedInterrupt {
+                value: crate::param::ParamValue::Octet(b"new".as_slice().into()),
+                timestamp: SystemTime::UNIX_EPOCH,
+                alarm_status: 0,
+                alarm_severity: 0,
+                aux_status: crate::error::AsynStatus::Success,
+                octet_nul: false,
+            });
+        let bytes = |s: &[u8]| EpicsValue::CharArray(s.to_vec().into());
+        let mut rec = WaveformRecord::new(64, DbFieldType::Char);
+        rec.put_field("VAL", bytes(b"put")).unwrap();
+
+        ads.read(&mut rec).unwrap();
+        assert_eq!(*writes.lock().unwrap(), [b"put".to_vec()]);
+        assert_eq!(rec.val(), Some(bytes(b"put")));
+
+        ads.arm_readback_callback();
+        ads.read(&mut rec).unwrap();
+        ads.reconcile_readback_callback();
+        assert_eq!(rec.val(), Some(bytes(b"new")));
+        assert_eq!(writes.lock().unwrap().len(), 1, "the callback writes none");
+        assert!(!ads.callback_value_waiting());
     }
 
     /// Mock octet port for asynOctetCmdResponse: records every write payload and

@@ -15,6 +15,8 @@ mod a_special_applies_past_a_full_band;
 mod a_special_follows_a_prio_put;
 mod an_array_output_reads_nothing_at_init;
 mod an_array_output_takes_its_driver_callback_without_writing;
+mod an_array_output_writes_in_its_own_passes_only;
+mod an_octet_write_waveform_reads_back_without_writing;
 mod an_output_on_io_intr_without_readback_is_not_processed;
 mod an_unbounded_connect_retry_keeps_the_port;
 #[cfg(feature = "epics")]

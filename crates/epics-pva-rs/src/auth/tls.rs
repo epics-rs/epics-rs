@@ -34,7 +34,8 @@
 //! and a PEM bundle, in whatever order, is split the same way:
 //!
 //! - the certificate for the private key is the leaf, presented on the wire;
-//!   of several for that key it is the one with the key's `localKeyID`;
+//!   of several for that key it is the one with the key's `localKeyID`, else
+//!   the first, unless that is not valid now and another one can be shown;
 //! - of the others, as in `ossl_setup_common`, a self-signed CA is
 //!   *trusted* (added to the verifier root store), any other CA is only
 //!   sent along so that a peer can build the path to the leaf, and a
@@ -66,6 +67,7 @@
 //! here — that work belongs in `client_native::server_conn` / `server_native::accept`,
 //! which can decide per-target whether to upgrade the socket.
 
+use std::cmp::Reverse;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Read;
@@ -382,7 +384,7 @@ fn server_config(
     password: Option<&OsStr>,
     require_client_cert: bool,
 ) -> Result<TlsServerConfig, TlsConfigError> {
-    let Keychain { identity, others } = load_keychain(path, password)?;
+    let Keychain { identity, others } = load_keychain(path, password, false)?;
     let Identity { leaf, key } =
         identity.ok_or_else(|| TlsConfigError::NoKey(path.to_path_buf()))?;
     validate_leaf_cert(&leaf, path, false)?;
@@ -596,7 +598,7 @@ fn client_config(
         let Keychain {
             identity: own,
             mut others,
-        } = load_keychain(&path, password.as_deref())?;
+        } = load_keychain(&path, password.as_deref(), true)?;
         let mut not_shown = None;
         if let Some(own) = own {
             match validate_leaf_cert(&own.leaf, &path, true) {
@@ -794,14 +796,20 @@ struct Contents {
 }
 
 impl Contents {
-    fn into_keychain(self, path: &Path) -> Result<Keychain, TlsConfigError> {
+    fn into_keychain(self, path: &Path, is_client: bool) -> Result<Keychain, TlsConfigError> {
         let Contents { certs, key } = self;
         if certs.is_empty() {
             return Err(TlsConfigError::NoCert(path.to_path_buf()));
         }
         let leaf = match &key {
             Some((key, id)) => {
-                let leaf = leaf_index(&certs, &public_key(key)?, id);
+                // rustls makes no configuration with one that it cannot parse,
+                // such as one of X.509 version 1.
+                let usable = |cert: &CertificateDer<'_>| {
+                    validate_leaf_cert(cert, path, is_client).is_ok()
+                        && ParsedCertificate::try_from(cert).is_ok()
+                };
+                let leaf = leaf_index(&certs, &public_key(key)?, id, usable, unix_now());
                 Some(leaf.ok_or_else(|| TlsConfigError::LeafInvalid {
                     path: path.to_path_buf(),
                     reason: "no certificate is for its private key".to_string(),
@@ -829,20 +837,53 @@ fn public_key(key: &PrivateKeyDer<'static>) -> Result<Vec<u8>, rustls::Error> {
 }
 
 /// The first certificate for the public key, as `PKCS12_parse` takes it
-/// (`X509_check_private_key`), unless another one for that key has the
-/// key's `localKeyID`.
+/// (`X509_check_private_key`), unless another one for that key has the key's
+/// `localKeyID`.
+///
+/// If that one has expired at `now`, another takes its place that is valid, as
+/// after a renewal: one that is `usable` and leads to a root in the file or,
+/// since who trusted the first one trusts it, has the same issuer. Of several,
+/// one that leads to a root, then one with the key's `localKeyID`, then the one
+/// that ends last. One that is not valid yet keeps its place: `now` may be
+/// behind, and the choice lasts beyond it.
 fn leaf_index(
     certs: &[(CertificateDer<'static>, LocalKeyId)],
     public_key: &[u8],
     key_id: &LocalKeyId,
+    usable: impl Fn(&CertificateDer<'_>) -> bool,
+    now: i64,
 ) -> Option<usize> {
-    let certifies = |cert: &CertificateDer<'_>| {
-        X509Certificate::from_der(cert).is_ok_and(|(_, cert)| cert.public_key().raw == public_key)
-    };
-    certs
+    let parsed = |index: usize| Some(X509Certificate::from_der(&certs[index].0).ok()?.1);
+    let has_id = |index: usize| key_id.is_some() && certs[index].1 == *key_id;
+    let for_key: Vec<_> = (0..certs.len())
+        .filter_map(|index| Some((index, parsed(index)?)))
+        .filter(|(_, cert)| cert.public_key().raw == public_key)
+        .collect();
+    let (first, cert) = for_key
         .iter()
-        .position(|(cert, id)| key_id.is_some() && id == key_id && certifies(cert))
-        .or_else(|| certs.iter().position(|(cert, _)| certifies(cert)))
+        .find(|(index, _)| has_id(*index))
+        .or(for_key.first())?;
+    if expired_on(cert, now).is_none() {
+        return Some(*first);
+    }
+    let renewed = for_key.iter().filter_map(|(index, renewed)| {
+        let is_valid =
+            expired_on(renewed, now).is_none() && not_valid_before(renewed, now).is_none();
+        if !is_valid || !usable(&certs[*index].0) {
+            return None;
+        }
+        let cas: Vec<_> = (0..certs.len())
+            .filter(|ca| ca != index)
+            .filter_map(parsed)
+            .filter(|ca| is_ca(ca, is_self_signed(ca)))
+            .collect();
+        let has_root = Chain::of(renewed, &cas, now).root;
+        let end = renewed.validity().not_after.timestamp();
+        (has_root || have_one_issuer(renewed, cert))
+            .then(|| (has_root, has_id(*index), end, Reverse(*index)))
+    });
+    let renewed = renewed.max().map(|(.., Reverse(index))| index);
+    Some(renewed.unwrap_or(*first))
 }
 
 /// The certificates a keychain holds beside its leaf, sorted as pvxs
@@ -1085,20 +1126,25 @@ fn is_self_signed(cert: &X509Certificate<'_>) -> bool {
 /// OpenSSL's `X509_check_issued`, less its key usage: by the names and, where
 /// both certificates have one, the key id.
 fn may_have_issued(issuer: &X509Certificate<'_>, cert: &X509Certificate<'_>) -> bool {
-    fn id_of<'a>(cert: &'a X509Certificate<'_>, oid: &Oid<'_>) -> Option<&'a [u8]> {
-        let ext = cert.get_extension_unique(oid).ok().flatten()?;
-        match ext.parsed_extension() {
-            ParsedExtension::SubjectKeyIdentifier(id) => Some(id.0),
-            ParsedExtension::AuthorityKeyIdentifier(id) => {
-                id.key_identifier.as_ref().map(|id| id.0)
-            }
-            _ => None,
-        }
-    }
-    let own = id_of(issuer, &OID_X509_EXT_SUBJECT_KEY_IDENTIFIER);
-    let signer = id_of(cert, &OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER);
+    let own = key_id(issuer, &OID_X509_EXT_SUBJECT_KEY_IDENTIFIER);
+    let signer = key_id(cert, &OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER);
     issuer.subject().as_raw() == cert.issuer().as_raw()
         && (own.is_none() || signer.is_none() || own == signer)
+}
+
+/// By the name and, where both certificates have one, the key id.
+fn have_one_issuer(a: &X509Certificate<'_>, b: &X509Certificate<'_>) -> bool {
+    let [of_a, of_b] = [a, b].map(|cert| key_id(cert, &OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER));
+    a.issuer().as_raw() == b.issuer().as_raw() && (of_a.is_none() || of_b.is_none() || of_a == of_b)
+}
+
+fn key_id<'a>(cert: &'a X509Certificate<'_>, oid: &Oid<'_>) -> Option<&'a [u8]> {
+    let ext = cert.get_extension_unique(oid).ok().flatten()?;
+    match ext.parsed_extension() {
+        ParsedExtension::SubjectKeyIdentifier(id) => Some(id.0),
+        ParsedExtension::AuthorityKeyIdentifier(id) => id.key_identifier.as_ref().map(|id| id.0),
+        _ => None,
+    }
 }
 
 /// OpenSSL's `X509_check_ca`, less its Netscape extension.
@@ -1115,8 +1161,13 @@ fn is_ca(cert: &X509Certificate<'_>, self_signed: bool) -> bool {
     }
 }
 
-fn load_keychain(path: &Path, password: Option<&OsStr>) -> Result<Keychain, TlsConfigError> {
-    read_keychain(path, password, true)?.into_keychain(path)
+/// `is_client` says whom the keychain is to identify.
+fn load_keychain(
+    path: &Path,
+    password: Option<&OsStr>,
+    is_client: bool,
+) -> Result<Keychain, TlsConfigError> {
+    read_keychain(path, password, true)?.into_keychain(path, is_client)
 }
 
 /// The certificates of a keychain that identifies nobody.
@@ -2260,6 +2311,56 @@ pub(crate) mod tests {
         assert_eq!(&keychain.identity.unwrap().leaf, new.der());
     }
 
+    #[test]
+    fn another_certificate_for_the_key_is_taken_only_for_one_that_has_expired() {
+        let root = Party::root("root");
+        let key = rcgen::KeyPair::generate().unwrap();
+        let start_of = |year| rcgen::date_time_ymd(year, 1, 1);
+        let of_years = |(from, to)| {
+            let mut params = named("ioc", rcgen::IsCa::ExplicitNoCa);
+            (params.not_before, params.not_after) = (start_of(from), start_of(to));
+            let cert = params.signed_by(&key, &root.cert, &root.key).unwrap();
+            cert.der().clone()
+        };
+        let taken = |year, with_id: &[usize], years: &[(i32, i32)]| {
+            let id = Some(b"id".to_vec());
+            let mut certs = vec![(root.der(), None)];
+            certs.extend(years.iter().map(|&years| (of_years(years), None)));
+            for index in with_id {
+                certs[index + 1].1 = id.clone();
+            }
+            let now = start_of(year).unix_timestamp();
+            leaf_index(&certs, &key.public_key_der(), &id, |_| true, now).unwrap() - 1
+        };
+        let (old, renewal, later) = ((2020, 2021), (2021, 2100), (2100, 2200));
+        for with_id in [&[][..], &[0], &[1], &[0, 1]] {
+            assert_eq!(taken(2026, with_id, &[old, renewal]), 1);
+            assert_eq!(taken(2026, with_id, &[renewal, old]), 0);
+            // Neither has expired, so the clock makes no difference.
+            let first = usize::from(with_id == [1]);
+            assert_eq!(taken(2026, with_id, &[renewal, later]), first);
+            assert_eq!(taken(2026, with_id, &[later, renewal]), first);
+            assert_eq!(taken(2020, with_id, &[renewal, old]), first);
+            assert_eq!(taken(2020, with_id, &[old, renewal]), first);
+        }
+        // While the first one is valid, no other takes its place.
+        assert_eq!(taken(2026, &[], &[(2020, 2030), renewal]), 0);
+        assert_eq!(taken(2026, &[1], &[renewal, (2020, 2030)]), 1);
+        let three = [old, (2020, 2030), renewal];
+        assert_eq!(taken(2026, &[], &three), 2);
+        assert_eq!(taken(2026, &[0], &three), 2);
+        assert_eq!(taken(2026, &[0, 1], &three), 1);
+        assert_eq!(taken(2026, &[], &[old, renewal, renewal]), 1);
+        // None is valid: the first one, also where the clock is not set.
+        assert_eq!(taken(2026, &[], &[old, (2020, 2022)]), 0);
+        assert_eq!(taken(2026, &[], &[old, later]), 0);
+        assert_eq!(taken(2026, &[], &[later, old]), 0);
+        for years in [[old, renewal], [renewal, old], [renewal, later]] {
+            assert_eq!(taken(1970, &[], &years), 0);
+            assert_eq!(taken(1970, &[1], &years), 1);
+        }
+    }
+
     /// No password and an empty one are two passwords to the KDF, and the
     /// MAC tells which the file was written with.
     #[cfg(feature = "pkcs12")]
@@ -2889,6 +2990,10 @@ pub(crate) mod tests {
         )
     }
 
+    fn load_keychain(path: &Path, password: Option<&OsStr>) -> Result<Keychain, TlsConfigError> {
+        super::load_keychain(path, password, false)
+    }
+
     fn named(cn: &str, is_ca: rcgen::IsCa) -> rcgen::CertificateParams {
         let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
         params.distinguished_name = rcgen::DistinguishedName::new();
@@ -3516,6 +3621,215 @@ pub(crate) mod tests {
         not_shown(&leaf, &[&Party::root("Other Root")], &site, &words);
         let issuing = site.issue(expired(named("Issuing CA", CA)));
         not_shown(&issuing.issue(dated), &[&issuing, &site], &site, &words);
+    }
+
+    const EXPIRED: [&str; 1] = ["its certificate CN=ioc expired on Fri, 01 Jan 2021"];
+
+    #[test]
+    fn a_renewed_certificate_is_shown_before_or_after_the_expired_one() {
+        let site = Party::root("Site Root");
+        let ioc = || named("ioc", rcgen::IsCa::ExplicitNoCa);
+        let old = site.issue(expired(ioc()));
+        let renewed = site.certify(&old, ioc());
+        shown_in_silence(&old, &[&renewed, &site], &[&site]);
+        shown_in_silence(&renewed, &[&old, &site], &[&site]);
+        // Without a root in the file, the peers have it.
+        shown_in_silence(&old, &[&renewed], &[&site]);
+
+        let next = site.certify(&old, not_yet_valid(ioc()));
+        not_shown(&old, &[&next, &site], &site, &EXPIRED);
+        shown_in_silence(&renewed, &[&next, &site], &[&site]);
+    }
+
+    /// A clock that is behind makes the old one look valid.
+    #[test]
+    fn a_certificate_that_is_not_valid_yet_keeps_its_place_before_an_older_one() {
+        let site = Party::root("Site Root");
+        let ioc = || named("ioc", rcgen::IsCa::ExplicitNoCa);
+        let current = site.issue(not_yet_valid(ioc()));
+        let mut dated = ioc();
+        dated.not_after = rcgen::date_time_ymd(2100, 1, 1);
+        let old = site.certify(&current, dated);
+        let start = rcgen::date_time_ymd(2200, 1, 1).unix_timestamp();
+        let words = ["its certificate CN=ioc is not valid before Wed, 01 Jan 2200"];
+        for others in [&[&old, &site][..], &[&old]] {
+            shown_with_an_error_at(start, &current, others, &[&site], &words);
+        }
+    }
+
+    #[test]
+    fn a_renewed_certificate_of_the_same_issuer_is_shown_without_its_root() {
+        let [site, other] = ["Site Root", "Other Root"].map(Party::root);
+        let ioc = || named("ioc", rcgen::IsCa::ExplicitNoCa);
+        let old = site.issue(expired(ioc()));
+        let renewed = site.certify(&old, ioc());
+        let words = ["to no root in the file", "of CN=Site Root"];
+        shown_with_an_error(&old, &[&renewed, &other], &[&site], &words);
+        let mut dated = ioc();
+        dated.not_after = rcgen::date_time_ymd(2100, 1, 1);
+        let rooted = other.certify(&old, dated);
+        shown_in_silence(&old, &[&renewed, &rooted, &other], &[&other]);
+
+        // Another CA of the same name, told apart only by the key id.
+        let site_2 = Party::root("Site Root");
+        let renewed = site_2.certify(&old, ioc());
+        not_shown(&old, &[&renewed], &site, &EXPIRED);
+        shown_in_silence(&old, &[&renewed, &site_2], &[&site_2]);
+        let mut without_key_id = ioc();
+        without_key_id.use_authority_key_identifier_extension = false;
+        let renewed = site_2.certify(&old, without_key_id);
+        shown_in_silence(&old, &[&renewed], &[&site_2]);
+
+        // The CA was renewed too, but the file has its expired certificate.
+        let old_root = Party::self_signed(expired(named("Site Root", CA)));
+        let key = rcgen::KeyPair::try_from(old_root.key.serialize_der()).unwrap();
+        let cert = named("Site Root", CA).self_signed(&key).unwrap();
+        let new_root = Party { cert, key };
+        let old = old_root.issue(expired(ioc()));
+        let renewed = new_root.certify(&old, ioc());
+        let words = ["leads to CN=Site Root", "expired"];
+        shown_with_an_error(&old, &[&renewed, &old_root], &[&new_root], &words);
+    }
+
+    /// Certificates for the key of `ioc` that peers of `site` refuse, or that
+    /// identify no server and no client. All end in 4096, as rcgen has it.
+    fn not_to_be_shown(ioc: &Party) -> [Party; 4] {
+        let no_ca = rcgen::IsCa::ExplicitNoCa;
+        let self_signed = |is_ca| {
+            let key = rcgen::KeyPair::try_from(ioc.key.serialize_der()).unwrap();
+            let cert = named("ioc", is_ca).self_signed(&key).unwrap();
+            Party { cert, key }
+        };
+        let other = Party::root("Other Root");
+        [
+            self_signed(CA),
+            self_signed(no_ca.clone()),
+            other.certify(ioc, named("ioc", no_ca.clone())),
+            other
+                .intermediate("Other CA")
+                .certify(ioc, named("ioc", no_ca)),
+        ]
+    }
+
+    #[test]
+    fn a_later_certificate_for_the_key_takes_no_place_that_it_cannot_fill() {
+        let site = Party::root("Site Root");
+        let mut dated = named("ioc", rcgen::IsCa::ExplicitNoCa);
+        dated.not_after = rcgen::date_time_ymd(2100, 1, 1);
+        let ioc = site.issue(dated.clone());
+        for later in &not_to_be_shown(&ioc) {
+            shown_in_silence(&ioc, &[later, &site], &[&site]);
+        }
+        let old = site.issue(expired(dated.clone()));
+        let renewed = site.certify(&old, dated);
+        for later in &not_to_be_shown(&old) {
+            not_shown(&old, &[later, &site], &site, &EXPIRED);
+            shown_in_silence(&old, &[later, &renewed, &site], &[&site]);
+        }
+        let [a_ca, no_cas @ ..] = &not_to_be_shown(&old);
+        not_shown(&old, &[a_ca], &site, &EXPIRED);
+        for later in no_cas {
+            not_shown(&old, &[later], &site, &EXPIRED);
+            shown_in_silence(&old, &[later, &renewed], &[&site]);
+        }
+        // Most peers refuse one that leads to an expired root, or to its root
+        // through an expired intermediate.
+        let old_root = Party::self_signed(expired(named("Site Root", CA)));
+        let renewed = old_root.certify(&old, named("ioc", rcgen::IsCa::ExplicitNoCa));
+        not_shown(&old, &[&renewed, &old_root], &old_root, &EXPIRED);
+        let issuing = site.issue(expired(named("Issuing CA", CA)));
+        let renewed = issuing.certify(&old, named("ioc", rcgen::IsCa::ExplicitNoCa));
+        for others in [&[&renewed, &issuing, &site][..], &[&renewed, &issuing]] {
+            not_shown(&old, others, &site, &EXPIRED);
+        }
+    }
+
+    /// `cert` as `openssl x509 -req` makes it without `-extfile`.
+    fn of_version_1(cert: &CertificateDer<'_>, issuer: &Party) -> CertificateDer<'static> {
+        const VERSION_3: [u8; 5] = [0xA0, 3, 2, 1, 2];
+        const ECDSA_WITH_SHA256: [u8; 12] = [0x30, 10, 6, 8, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 4, 3, 2];
+        let (_, cert) = X509Certificate::from_der(cert).unwrap();
+        let (tbs, key) = (cert.tbs_certificate.as_ref(), cert.public_key().raw);
+        let at = |part: &[u8]| tbs.windows(part.len()).position(|at| at == part).unwrap();
+        let tbs = der_sequence_wrap(&tbs[at(&VERSION_3) + VERSION_3.len()..at(key) + key.len()]);
+        let provider = ServerConfig::builder().crypto_provider().clone();
+        let signer = provider.key_provider.load_private_key(issuer.private_key());
+        let signer = signer.unwrap();
+        let signer = signer.choose_scheme(&[rustls::SignatureScheme::ECDSA_NISTP256_SHA256]);
+        let signature = signer.unwrap().sign(&tbs).unwrap();
+        let bits = [&[3, signature.len() as u8 + 1, 0], &signature[..]].concat();
+        der_sequence_wrap(&[&tbs[..], &ECDSA_WITH_SHA256, &bits].concat()).into()
+    }
+
+    /// rustls makes no configuration with a certificate of version 1.
+    #[test]
+    fn a_renewed_certificate_of_version_1_does_not_take_the_place_of_the_expired_one() {
+        let site = Party::root("Site Root");
+        let ioc = || named("ioc", rcgen::IsCa::ExplicitNoCa);
+        let old = site.issue(expired(ioc()));
+        let renewed = of_version_1(&site.certify(&old, ioc()).der(), &site);
+        for is_client in [false, true] {
+            let contents = Contents {
+                certs: [old.der(), renewed.clone(), site.der()]
+                    .map(|cert| (cert, None))
+                    .into(),
+                key: Some((old.private_key(), None)),
+            };
+            let keychain = contents.into_keychain(Path::new("keychain"), is_client);
+            assert_eq!(keychain.unwrap().identity.unwrap().leaf, old.der());
+        }
+    }
+
+    /// Two certificates for one key, one for servers and one for clients.
+    #[test]
+    fn a_certificate_for_the_other_role_does_not_take_the_place_of_an_expired_one() {
+        use rcgen::ExtendedKeyUsagePurpose::{ClientAuth, ServerAuth};
+        let site = Party::root("Site Root");
+        let of_role = |role| {
+            let mut params = named("ioc", rcgen::IsCa::ExplicitNoCa);
+            params.extended_key_usages = vec![role];
+            params
+        };
+        let peer = site.leaf("peer");
+        let (_dir, peer) = keychains(&peer, &[&site]).remove(0);
+        // Whether a server serves TLS and whether a client shows a certificate.
+        let shown = |first: &Party, second: &Party| {
+            let shown: Vec<_> = keychains(first, &[second, &site])
+                .into_iter()
+                .map(|(_dir, path)| {
+                    let client = client_config(Some((path.clone(), None)), None);
+                    let client = (*client.unwrap().unwrap().config).clone();
+                    let by = server_config(&peer, None, false).unwrap();
+                    let is_shown = handshake(&by.config, client).unwrap().is_some();
+                    let server = server_config(&path, None, false).map(|server| {
+                        let client = client_config(Some((peer.clone(), None)), None);
+                        let client = (*client.unwrap().unwrap().config).clone();
+                        handshake(&server.config, client).unwrap();
+                    });
+                    let server = server.map_err(|e| match e {
+                        TlsConfigError::OutOfDate { .. } => "expired",
+                        TlsConfigError::LeafEkuForbidsRole { .. } => "for clients",
+                        e => panic!("{e}"),
+                    });
+                    (server, is_shown)
+                })
+                .collect();
+            assert!(shown.iter().all(|each| *each == shown[0]), "{shown:?}");
+            shown.into_iter().next().unwrap()
+        };
+
+        let (server, client) = (of_role(ServerAuth), of_role(ClientAuth));
+        let own = site.issue(server.clone());
+        let second = site.certify(&own, client.clone());
+        assert_eq!(shown(&own, &second), (Ok(()), false));
+        assert_eq!(shown(&second, &own), (Err("for clients"), true));
+
+        let old = site.issue(expired(server.clone()));
+        let second = site.certify(&old, client.clone());
+        assert_eq!(shown(&old, &second), (Err("expired"), true));
+        let old = site.issue(expired(client));
+        let second = site.certify(&old, server);
+        assert_eq!(shown(&old, &second), (Ok(()), false));
     }
 
     /// The clock of this host may be the wrong one, whatever else it makes

@@ -444,7 +444,9 @@ impl DrvAsynPrologixPort {
             // C adds a chunk's count only on asynSuccess (drvPrologixGPIB.c:299-303).
             let read = self.inner.io_read_octet(&ru, &mut chunk);
             match read.status.map(|()| read.nbytes_transferred) {
-                Ok(0) => break,
+                Ok(0) if at_eot => break,
+                // Closed inside the reply: C's next read is refused by the manager.
+                Ok(0) => self.inner.base().check_ready()?,
                 Ok(n) => {
                     acc.extend_from_slice(&chunk[..n]);
                     if let Some(&last) = acc.last() {
@@ -467,20 +469,12 @@ impl DrvAsynPrologixPort {
                     ..
                 }) if at_eot => break,
                 Err(e) => {
-                    // C `prologixRead` (drvPrologixGPIB.c:297-303): a failed
-                    // chunk read `return status` *without* touching
-                    // `pdpvt->bufCount`, which line 303 has already advanced
-                    // over every chunk that did arrive. Those bytes stay in
-                    // `pdpvt->buf`, and because the accumulate block is gated on
-                    // `bufCount == 0` (:250) the next `prologixRead` skips the
-                    // bridge entirely and delivers them. The retention is
-                    // deliberate: the resize-failure path two lines up (:288-290)
-                    // *does* reset `bufCount = 0` before returning.
-                    //
-                    // The bytes are staged verbatim — C's `bufCount--` that drops
-                    // the EOT marker (:330-331) is below the loop and never runs
-                    // on this path, so a marker already in `acc` is served as data.
-                    if !acc.is_empty() {
+                    // C `prologixRead` keeps `bufCount` over a failed chunk read
+                    // (drvPrologixGPIB.c:301-303), so its next call delivers what
+                    // had arrived, a marker included, without asking the bridge
+                    // (:250). Only while the link is up: the rest of a cut-off
+                    // reply never comes.
+                    if self.inner.base().is_connected() {
                         self.stage_read_carry(acc);
                     }
                     return Err(e);
@@ -1185,10 +1179,12 @@ mod tests {
                 let mut buf = [0u8; 4096];
                 let mut seen = Vec::new();
                 for (command, answer) in [
-                    (&b"++ver\n"[..], &b"Prologix Test 1.0\r\n"[..]),
-                    (b"++read eoi\n", reply),
+                    (&b"++ver"[..], &b"Prologix Test 1.0\r\n"[..]),
+                    (b"++read", reply),
                 ] {
-                    while !seen.ends_with(command) {
+                    while !(seen.ends_with(b"\n")
+                        && seen.windows(command.len()).any(|w| w == command))
+                    {
                         match stream.read(&mut buf) {
                             Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
                             _ => return,
@@ -1201,11 +1197,11 @@ mod tests {
         (host, links)
     }
 
-    /// The bytes that arrived before the link went away reach their reader, and
-    /// then the port goes down.
+    /// A complete reply that arrived before the link went away reaches its
+    /// reader, and then the port goes down.
     #[test]
-    fn a_reply_cut_off_by_the_close_is_read_to_its_end() {
-        let (host, links) = start_bridge_that_closes_after(b"REPLY");
+    fn a_reply_the_close_follows_is_read_to_its_end() {
+        let (host, links) = start_bridge_that_closes_after(b"REPLY\xEF");
         let drv = DrvAsynPrologixPort::new("PLX_CUT", &host, false).unwrap();
         let (rt, _jh) = create_port_runtime_unclaimed(drv, RuntimeConfig::default()).unwrap();
         let io = device_7(rt.port_handle());
@@ -1219,6 +1215,30 @@ mod tests {
             assert_eq!(data, part);
         }
         within_budget("a second link", || links.load(Ordering::SeqCst) == 2);
+    }
+
+    /// Only the marker or the EOS byte says that a reply is complete; the close
+    /// never does.
+    #[test]
+    fn a_reply_cut_off_by_the_close_is_an_error() {
+        for (eos, reply) in [
+            (None, &b""[..]),
+            (None, b"1.2"),
+            (None, b"1\xEF.2"),
+            (Some(b'\n'), b""),
+            (Some(b'\n'), b"1.2"),
+        ] {
+            let (host, _links) = start_bridge_that_closes_after(reply);
+            let mut drv = DrvAsynPrologixPort::new("p", &host, false).unwrap();
+            drv.connect(&AsynUser::default().with_addr(-1)).unwrap();
+            drv.set_eos(eos).unwrap();
+            let user = AsynUser::default().with_addr(7).with_timeout(FACT_BUDGET);
+            for read in ["the cut-off reply", "the read after it"] {
+                let err = drv.io_read_octet(&user, &mut [0u8; 64]).unwrap_err();
+                assert_eq!(err.status(), AsynStatus::Disconnected, "{read}: {reply:?}");
+            }
+            assert!(!drv.base.is_connected(), "{reply:?}");
+        }
     }
 
     /// What gives the unread bytes up also gives the lost link up.
@@ -1235,7 +1255,7 @@ mod tests {
             ("flush", |drv, user| drop(drv.io_flush(user))),
         ];
         for (what, transfer) in transfers {
-            let (host, _links) = start_bridge_that_closes_after(b"REPLY");
+            let (host, _links) = start_bridge_that_closes_after(b"REPLY\xEF");
             let mut drv = DrvAsynPrologixPort::new("p", &host, false).unwrap();
             drv.connect(&AsynUser::default().with_addr(-1)).unwrap();
             let mut user = AsynUser::default().with_addr(7).with_timeout(FACT_BUDGET);
@@ -1254,7 +1274,7 @@ mod tests {
     fn a_connect_over_unread_bytes_announces_the_old_link_and_the_new_one() {
         for bridge_is_back in [true, false] {
             let links = if bridge_is_back { 2 } else { 1 };
-            let (host, _links) = start_bridge_for_links(links, b"REPLY");
+            let (host, _links) = start_bridge_for_links(links, b"REPLY\xEF");
             let mut drv = DrvAsynPrologixPort::new("p", &host, false).unwrap();
             let everyone = AsynUser::default().with_addr(-1);
             drv.connect(&everyone).unwrap();
@@ -1278,7 +1298,7 @@ mod tests {
 
     #[test]
     fn an_eos_set_with_unread_bytes_on_a_lost_link_is_kept() {
-        let (host, _links) = start_bridge_that_closes_after(b"REPLY");
+        let (host, _links) = start_bridge_that_closes_after(b"REPLY\xEF");
         let mut drv = DrvAsynPrologixPort::new("p", &host, false).unwrap();
         drv.connect(&AsynUser::default().with_addr(-1)).unwrap();
         let user = AsynUser::default().with_addr(7).with_timeout(FACT_BUDGET);

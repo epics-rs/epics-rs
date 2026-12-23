@@ -50,6 +50,9 @@ let client = CaClient::new_with_config(CaClientConfig {
 }).await?;
 ```
 
+Only IPv4 addresses (`A` records) are looked up: the client does not search
+over IPv6.
+
 ## DNS-SD setup (BIND example)
 
 For multi-subnet deployments, drop a snippet like this into your

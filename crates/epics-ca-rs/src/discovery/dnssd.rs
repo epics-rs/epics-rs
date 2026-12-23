@@ -7,8 +7,9 @@
 //! 2. **SRV** query on each `<instance>._epics-ca._tcp.<zone>` — yields
 //!    the target host and the port a SEARCH is sent to for that instance (the
 //!    server's UDP search port, equal to its TCP port in the default setup).
-//! 3. **A/AAAA** query on each SRV record's own `target()` hostname —
-//!    yields the IP addresses for *that* instance only.
+//! 3. **A** query on each SRV record's own `target()` hostname — yields the
+//!    IPv4 addresses for *that* instance only; the client sends no SEARCH
+//!    over IPv6.
 //!
 //! This layout matches the records emitted by `zone.rs`
 //! (`ZoneSnippet`) and `dns_update.rs` (`DnsUpdater`) in this crate:
@@ -34,18 +35,18 @@ use super::Backend;
 
 /// Cap on service instances processed from a single PTR answer. A
 /// hostile or misconfigured zone could return thousands; each instance
-/// costs an SRV + A + AAAA round-trip, so an uncapped count turns
+/// costs an SRV + A round-trip, so an uncapped count turns
 /// `discover()` into a DNS-amplification stall during client startup.
 const MAX_INSTANCES: usize = 256;
 
 /// Aggregate wall-clock budget for the whole of `discover()` — the PTR
-/// query plus every per-instance SRV/A/AAAA lookup. `discover()` runs
+/// query plus every per-instance SRV/A lookup. `discover()` runs
 /// during `CaClient::new()`; this bounds how long an untrusted zone can
 /// delay client construction regardless of instance count or per-query
 /// latency.
 const RESOLVE_BUDGET: Duration = Duration::from_secs(10);
 
-/// Per-lookup timeout, so one unresponsive PTR/SRV/A/AAAA query cannot
+/// Per-lookup timeout, so one unresponsive PTR/SRV/A query cannot
 /// consume the entire `RESOLVE_BUDGET` by itself.
 const PER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -95,7 +96,7 @@ impl Backend for DnsSdBackend {
         let svc = self.service_fqdn();
 
         // The whole of `discover()` — the PTR query plus the per-instance
-        // SRV/A/AAAA lookups — is hard-bounded by the aggregate
+        // SRV/A lookups — is hard-bounded by the aggregate
         // `RESOLVE_BUDGET` deadline: every individual lookup is timed out
         // at `min(PER_LOOKUP_TIMEOUT, remaining budget)`, so total wall
         // time cannot exceed `RESOLVE_BUDGET` plus the latency of at most
@@ -158,7 +159,7 @@ impl Backend for DnsSdBackend {
         }
 
         // Step 2+3: for each instance, SRV-resolve to (target host,
-        // port), then A/AAAA-resolve that SRV's *own* target. Pairing
+        // port), then A-resolve that SRV's *own* target. Pairing
         // each IP with that SRV's port avoids the cartesian-product
         // bug where two IOCs on ports 5064/5066 would each be emitted
         // with both ports. Shares the `deadline`/`lookup_timeout` bound
@@ -201,20 +202,6 @@ impl Backend for DnsSdBackend {
                 {
                     for ip in v4.iter() {
                         let addr = SocketAddr::new(std::net::IpAddr::V4(**ip), port);
-                        if out_set.insert(addr) {
-                            out.push(addr);
-                        }
-                    }
-                }
-                // AAAA records.
-                if let Ok(Ok(v6)) = tokio::time::timeout(
-                    lookup_timeout(),
-                    ask_until_answered(|| self.resolver.ipv6_lookup(target.clone())),
-                )
-                .await
-                {
-                    for ip in v6.iter() {
-                        let addr = SocketAddr::new(std::net::IpAddr::V6(**ip), port);
                         if out_set.insert(addr) {
                             out.push(addr);
                         }
@@ -338,6 +325,10 @@ mod tests {
         Some(ResponseCode::NoError)
     }
 
+    fn is_silent(_: &Query) -> Option<ResponseCode> {
+        None
+    }
+
     /// A datagram that gets lost costs a question, not the lookup.
     #[tokio::test(start_paused = true)]
     async fn a_lost_datagram_does_not_fail_a_lookup() {
@@ -357,6 +348,17 @@ mod tests {
         let delay = ASK_AGAIN * 3 / 2;
         let dns = serve_after(delay, zone("test", &[b"motor"]), answers).await;
         assert_eq!(backend(&[dns]).discover().await, [ioc(5000)]);
+    }
+
+    /// One of two DNS servers is silent: every IOC the other one lists is
+    /// found at the start all the same.
+    #[tokio::test]
+    async fn a_silent_dns_server_delays_no_ioc() {
+        let silent = serve(Vec::new(), is_silent).await;
+        let instances: [&[u8]; 20] = std::array::from_fn(|i| &b"abcdefghijklmnopqrst"[i..=i]);
+        let dns = serve(zone("test", &instances), answers).await;
+        let backend = backend(&[silent, dns]);
+        assert_eq!(backend.discover().await.len(), instances.len());
     }
 
     /// An instance is found whatever bytes its name and its host's are made

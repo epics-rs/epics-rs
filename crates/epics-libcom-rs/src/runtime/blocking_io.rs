@@ -646,7 +646,8 @@ impl WriteRoom {
 }
 
 /// `AsyncWrite` over a channel of frames — the blocking stand-in for a socket
-/// write half.
+/// write half. A frame of the channel is what one write took, at most
+/// `WRITE_PIECE` bytes.
 ///
 /// Holds a [`mpsc::WeakSender`], never a strong one, and that is load-bearing
 /// rather than tidiness. This adapter is typically owned by a task that is
@@ -719,6 +720,12 @@ impl ChannelWriter {
     }
 }
 
+/// The most bytes one write hands the pump. A writer counts its frames as
+/// sent once they are taken here, so what the pump and its queue hold is
+/// memory nobody accounts for: it is bounded in bytes, not in frames of
+/// whatever size.
+const WRITE_PIECE: usize = 256 * 1024;
+
 fn write_closed() -> io::Error {
     io::Error::new(
         io::ErrorKind::BrokenPipe,
@@ -739,13 +746,19 @@ impl tokio::io::AsyncWrite for ChannelWriter {
             return Poll::Ready(Err(write_closed()));
         };
         // Register interest BEFORE trying, so a take that happens between the
-        // try and the return cannot be missed: either `try_send` sees the room
-        // that take created, or the take's `wake()` finds this waker.
+        // try and the return cannot be missed: either `try_reserve` sees the
+        // room that take created, or the take's `wake()` finds this waker.
         self.room.park(cx);
-        match tx.try_send(buf.to_vec()) {
-            Ok(()) => Poll::Ready(Ok(buf.len())),
-            Err(mpsc::error::TrySendError::Full(_)) => Poll::Pending,
-            Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(write_closed())),
+        match tx.try_reserve() {
+            Ok(room) => {
+                // Equal pieces: a last one of a few bytes would cost a whole
+                // hand-over to the pump.
+                let taken = buf.len().div_ceil(buf.len().div_ceil(WRITE_PIECE));
+                room.send(buf[..taken].to_vec());
+                Poll::Ready(Ok(taken))
+            }
+            Err(mpsc::error::TrySendError::Full(())) => Poll::Pending,
+            Err(mpsc::error::TrySendError::Closed(())) => Poll::Ready(Err(write_closed())),
         }
         // `tx` drops here. Nothing in this adapter holds a strong sender across
         // a suspension, which is what makes the gate's decisive.
@@ -761,8 +774,8 @@ impl tokio::io::AsyncWrite for ChannelWriter {
     /// the socket. The peer may still send, and [`ReaderPumpGuard`] ends the
     /// socket.
     ///
-    /// Bounded by the pump's `send_timeout` for each queued frame, whoever the
-    /// [`SendStallOwner`]; a frame that misses it, or a pump that is lost, is
+    /// Bounded by the pump's `send_timeout` for each queued piece, whoever the
+    /// [`SendStallOwner`]; a piece that misses it, or a pump that is lost, is
     /// an `Err`.
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
@@ -1568,9 +1581,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::net::{TcpListener, TcpStream as StdTcpStream};
     use std::thread;
-    #[cfg(unix)]
-    use tokio::io::AsyncWrite;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
     // The workspace's one production-slice rule. `Strip` because both guards
     // below forbid *code* from naming something, and this module's docs name
     // those things at length — explaining why they are forbidden is the point.
@@ -1760,6 +1771,28 @@ mod tests {
         let client = StdTcpStream::connect(addr).expect("connect");
         let (server, _) = listener.accept().expect("accept");
         (client, server)
+    }
+
+    /// A [`socket_pair`] whose kernel buffers hold less than one
+    /// [`WRITE_PIECE`]. Set before the connect, so that no host grows them.
+    fn narrow_pair() -> (StdTcpStream, StdTcpStream) {
+        let narrow = || {
+            let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+                .expect("socket");
+            socket.set_send_buffer_size(4096).expect("SO_SNDBUF");
+            socket.set_recv_buffer_size(4096).expect("SO_RCVBUF");
+            socket
+        };
+        let listener = narrow();
+        let any = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+        listener.bind(&any.into()).expect("bind");
+        listener.listen(1).expect("listen");
+        let client = narrow();
+        client
+            .connect(&listener.local_addr().expect("addr"))
+            .expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        (client.into(), server.into())
     }
 
     /// A peer that never reads must not hold the writer pump past the deadline.
@@ -2144,6 +2177,45 @@ mod tests {
         );
     }
 
+    /// What the pump and its queue hold is bounded in bytes, whatever the size
+    /// of the write.
+    #[test]
+    fn a_write_hands_over_no_more_than_a_piece() {
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(1);
+        let (_ended, end) = oneshot::channel();
+        let mut writer = ChannelWriter {
+            tx: tx.downgrade(),
+            gate: FrameGate::new(tx),
+            room: Arc::new(WriteRoom::default()),
+            stall: SendStallOwner::Pump,
+            end: PumpEnd::Awaited(end),
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        for (frame, pieces) in [
+            (1, 1),
+            (WRITE_PIECE, 1),
+            (WRITE_PIECE + 1, 2),
+            (4 * WRITE_PIECE + 88, 5),
+        ] {
+            let frame: Vec<u8> = (0..frame).map(|i| i as u8).collect();
+            let (mut wire, mut sizes) = (Vec::new(), Vec::new());
+            while wire.len() < frame.len() {
+                let left = &frame[wire.len()..];
+                let took = Pin::new(&mut writer).poll_write(&mut cx, left);
+                let more = Pin::new(&mut writer).poll_write(&mut cx, left);
+                assert!(more.is_pending(), "the queue holds one piece: {more:?}");
+                let piece = rx.try_recv().expect("the piece");
+                assert!(matches!(took, Poll::Ready(Ok(n)) if n == piece.len()));
+                sizes.push(piece.len());
+                wire.extend(piece);
+            }
+            assert_eq!(wire, frame);
+            assert_eq!(sizes.len(), pieces, "{sizes:?}");
+            assert!(sizes[0] <= WRITE_PIECE, "{sizes:?}");
+            assert!(sizes[0] - sizes[pieces - 1] < pieces, "{sizes:?}");
+        }
+    }
+
     // ── the writer's shutdown ───────────────────────────────────────────
 
     fn driven(
@@ -2151,7 +2223,7 @@ mod tests {
         stall_owner: SendStallOwner,
         queue_depth: usize,
     ) -> (GuardedReader, GuardedWriter, StdTcpStream) {
-        let (client, peer) = socket_pair();
+        let (client, peer) = narrow_pair();
         peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
             .expect("rcvtimeo");
         let (reader, writer) = drive_socket_blocking(
@@ -2180,17 +2252,15 @@ mod tests {
         fut.poll(&mut Context::from_waker(Waker::noop()))
     }
 
-    /// `DEPTH + 1` frames of `BIG` bytes, one more than a loopback stream
-    /// holds of each, fill the pump and its queue while the peer reads nothing.
+    /// `DEPTH + 1` pieces, each more than a [`narrow_pair`] holds, fill the
+    /// pump and its queue while the peer reads nothing.
     #[cfg(unix)]
     const DEPTH: usize = 2;
-    #[cfg(unix)]
-    const BIG: usize = 32 << 20;
 
     #[cfg(unix)]
     async fn fill_the_queue(writer: &mut GuardedWriter) {
         for i in 0..=DEPTH {
-            in_budget("a slot", writer.write_all(&vec![i as u8; BIG]))
+            in_budget("a slot", writer.write_all(&vec![i as u8; WRITE_PIECE]))
                 .await
                 .expect("queued");
         }
@@ -2201,9 +2271,9 @@ mod tests {
 
     #[cfg(unix)]
     fn is_the_whole_queue(got: &[u8]) -> bool {
-        got.len() == (DEPTH + 1) * BIG
+        got.len() == (DEPTH + 1) * WRITE_PIECE
             && got
-                .chunks(BIG)
+                .chunks(WRITE_PIECE)
                 .enumerate()
                 .all(|(i, frame)| frame.iter().all(|b| *b == i as u8))
     }
@@ -2314,7 +2384,7 @@ mod tests {
             SendStallOwner::Caller,
         ] {
             let (_reader, mut writer, _peer) = driven(Duration::from_millis(200), stall, 1);
-            in_budget("a slot", writer.write_all(&vec![0u8; BIG]))
+            in_budget("a slot", writer.write_all(&vec![0u8; WRITE_PIECE]))
                 .await
                 .expect("queued");
             let ended = in_budget("the shutdown", writer.shutdown()).await;
@@ -2336,7 +2406,7 @@ mod tests {
     async fn a_shutdown_after_the_pump_failed_is_an_error() {
         let (_reader, mut writer, _peer) =
             driven(Duration::from_millis(200), SendStallOwner::Pump, 1);
-        let frame = vec![0u8; BIG];
+        let frame = vec![0u8; WRITE_PIECE];
         while in_budget("the pump to fail", writer.write_all(&frame))
             .await
             .is_ok()
@@ -2438,7 +2508,7 @@ mod tests {
         stall: SendStallOwner,
         queue_depth: usize,
     ) -> (SetLease, ChannelWriter, WriterPumpGuard, StdTcpStream) {
-        let (client, peer) = socket_pair();
+        let (client, peer) = narrow_pair();
         own_blocking_mode(&client).expect("blocking mode");
         let (lease, _reader_worker, writer_worker) = lease_pair();
         let (writer, guard) = spawn_writer_pump(
@@ -2463,7 +2533,7 @@ mod tests {
             let (_lease, mut writer, guard, mut peer) =
                 pumped(fact_budget::FACT_BUDGET, stall, DEPTH);
             for i in 0..=DEPTH {
-                in_budget("a slot", writer.write_all(&vec![i as u8; BIG]))
+                in_budget("a slot", writer.write_all(&vec![i as u8; WRITE_PIECE]))
                     .await
                     .expect("queued");
             }
@@ -2491,7 +2561,7 @@ mod tests {
             SendStallOwner::Caller,
         ] {
             let (_lease, mut writer, guard, _peer) = pumped(Duration::from_millis(200), stall, 1);
-            in_budget("a slot", writer.write_all(&vec![0u8; BIG]))
+            in_budget("a slot", writer.write_all(&vec![0u8; WRITE_PIECE]))
                 .await
                 .expect("queued");
             let started = Instant::now();

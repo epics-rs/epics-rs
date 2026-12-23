@@ -1417,7 +1417,10 @@ pub(super) mod tests {
 
     impl TestClient {
         pub(crate) fn connect(addr: SocketAddr) -> TestClient {
-            let sock = TcpStream::connect(addr).expect("connect");
+            Self::over(TcpStream::connect(addr).expect("connect"))
+        }
+
+        fn over(sock: TcpStream) -> TestClient {
             sock.set_read_timeout(Some(Duration::from_secs(10)))
                 .expect("client read timeout");
             TestClient(sock)
@@ -1504,10 +1507,25 @@ pub(super) mod tests {
             source: DynSource,
             peer_entry: Arc<PeerEntry>,
         ) -> Harness {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback");
-            let addr = listener.local_addr().expect("local addr");
-            let client = TestClient::connect(addr);
-            let (server_sock, peer) = listener.accept().expect("accept");
+            Self::start_over(
+                socket_pair(),
+                config,
+                registry,
+                liveness_clock,
+                source,
+                peer_entry,
+            )
+        }
+
+        fn start_over(
+            (client, server_sock, peer): (TcpStream, TcpStream, SocketAddr),
+            config: PvaServerConfig,
+            registry: Arc<ConnRegistry>,
+            liveness_clock: LivenessClock,
+            source: DynSource,
+            peer_entry: Arc<PeerEntry>,
+        ) -> Harness {
+            let client = TestClient::over(client);
             let tx_limit = set_options(&server_sock);
             let (lease, reader_worker, writer_worker) = lease_pumps();
             let claims = Arc::new(Claims::new(source.clone()));
@@ -1945,6 +1963,34 @@ pub(super) mod tests {
         (client, server, peer)
     }
 
+    /// More than a [`narrow_pair`] holds, and no more than the pump takes in
+    /// one write.
+    const STALLS: usize = 128 * 1024;
+
+    /// A [`socket_pair`] whose kernel buffers are small, so that [`STALLS`]
+    /// bytes to a peer that does not read stall the pump. Set before the
+    /// connect, so that no host grows them.
+    fn narrow_pair() -> (TcpStream, TcpStream, SocketAddr) {
+        let narrow = || {
+            let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+                .expect("socket");
+            socket.set_send_buffer_size(4096).expect("SO_SNDBUF");
+            socket.set_recv_buffer_size(4096).expect("SO_RCVBUF");
+            socket
+        };
+        let listener = narrow();
+        let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        listener.bind(&any.into()).expect("bind loopback");
+        listener.listen(1).expect("listen");
+        let client = narrow();
+        client
+            .connect(&listener.local_addr().expect("local addr"))
+            .expect("connect");
+        let (server, peer) = listener.accept().expect("accept");
+        let peer = peer.as_socket().expect("an IP peer");
+        (client.into(), server.into(), peer)
+    }
+
     /// One non-blocking `poll_write` on a writer adapter, from a plain `#[test]`
     /// with no runtime.
     ///
@@ -2020,7 +2066,7 @@ pub(super) mod tests {
     fn stop_wakes_a_writer_parked_in_the_deadline_loop() {
         // Kept alive and deliberately never read from: this is the stuck-peer
         // case, so the socket buffers fill and the writer blocks.
-        let (_client, server, peer) = socket_pair();
+        let (_client, server, peer) = narrow_pair();
 
         let registry = ConnRegistry::new();
         let server = Arc::new(server);
@@ -2043,12 +2089,11 @@ pub(super) mod tests {
             FRAME_QUEUE_DEPTH,
         );
 
-        // Bigger than any socket buffer, so the writer really is parked mid
-        // frame rather than done before `stop` runs. The depth-1 queue takes
-        // the whole buffer in one `poll_write`.
+        // Bigger than the socket buffers, so the writer really is parked mid
+        // frame rather than done before `stop` runs.
         assert!(
             matches!(
-                poll_write_once(&mut adapter, &vec![0xA5u8; 8 * 1024 * 1024]),
+                poll_write_once(&mut adapter, &vec![0xA5u8; STALLS]),
                 Poll::Ready(Ok(_))
             ),
             "the first frame must fit the empty queue without parking"
@@ -2755,7 +2800,7 @@ pub(super) mod tests {
     fn a_writer_that_ends_wakes_a_reader_parked_on_the_socket() {
         // The client stays connected and silent, so the only thing that can
         // return the reader's `read` is a shutdown from this side.
-        let (_client, server, peer) = socket_pair();
+        let (_client, server, peer) = narrow_pair();
         let server = Arc::new(server);
         // An effectively-infinite receive bound: only the shutdown can end the
         // pump.
@@ -2791,7 +2836,7 @@ pub(super) mod tests {
         // the reader.
         assert!(
             matches!(
-                poll_write_once(&mut writer_adapter, &vec![0xA5u8; 32 << 20]),
+                poll_write_once(&mut writer_adapter, &vec![0xA5u8; STALLS]),
                 Poll::Ready(Ok(_))
             ),
             "the first frame must fit the empty queue without parking"
@@ -2832,10 +2877,9 @@ pub(super) mod tests {
     async fn a_connection_that_ends_delivers_the_frames_it_queued() {
         let order = ByteOrder::Little;
         let peer_entry = PeerEntry::new(false);
-        let mut config = isolated_config();
-        config.max_message_size = None;
-        let mut h = Harness::start_with_clock(
-            config,
+        let mut h = Harness::start_over(
+            narrow_pair(),
+            isolated_config(),
             Arc::new(ConnRegistry::new()),
             LivenessClock::System,
             test_source(),
@@ -2857,8 +2901,7 @@ pub(super) mod tests {
         };
 
         let sent = || peer_entry.bytes_out.load(Ordering::Relaxed) as usize;
-        // More than the socket buffers hold.
-        let echo = vec![0xA5u8; 32 << 20];
+        let echo = vec![0xA5u8; STALLS];
         h.client
             .send(&app_frame(Command::Echo, order, echo.clone()));
         let ids = [&created[4..8], &created[..4]].concat();

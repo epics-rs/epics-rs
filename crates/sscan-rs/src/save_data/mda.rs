@@ -8,12 +8,15 @@
 //! LP64, so a failed `getpos` went on to write at offset -1; here it fails
 //! the write.
 
+use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
+use epics_base_rs::types::PvString;
 use epics_libcom_rs::runtime::crt_errno;
 #[cfg(not(test))]
 use epics_libcom_rs::runtime::fs::close as close_file;
@@ -61,16 +64,16 @@ pub(crate) use debug;
 #[derive(Debug, Clone)]
 pub struct Positioner {
     pub pxnv: i16,
-    pub pxpv: String,
-    pub pxds: String,
-    pub pxsm: String,
+    pub pxpv: PvString,
+    pub pxds: PvString,
+    pub pxsm: PvString,
     /// `pxeu.units`.
-    pub pxeu: String,
+    pub pxeu: PvString,
     pub rxnv: i16,
-    pub rxpv: String,
-    pub rxds: String,
+    pub rxpv: PvString,
+    pub rxds: PvString,
     /// `rxeu.units`.
-    pub rxeu: String,
+    pub rxeu: PvString,
     /// `pxra`: the readback array, `mpts` long once allocated.
     pub pxra: Vec<f64>,
     pub pxra_fpos: i64,
@@ -81,14 +84,14 @@ impl Default for Positioner {
     fn default() -> Self {
         Self {
             pxnv: XXNV_NOPV,
-            pxpv: String::new(),
-            pxds: String::new(),
-            pxsm: String::new(),
-            pxeu: String::new(),
+            pxpv: PvString::new(),
+            pxds: PvString::new(),
+            pxsm: PvString::new(),
+            pxeu: PvString::new(),
             rxnv: XXNV_NOPV,
-            rxpv: String::new(),
-            rxds: String::new(),
-            rxeu: String::new(),
+            rxpv: PvString::new(),
+            rxds: PvString::new(),
+            rxeu: PvString::new(),
             pxra: Vec::new(),
             pxra_fpos: 0,
             rxcv: 0.0,
@@ -107,10 +110,10 @@ impl Positioner {
 #[derive(Debug, Clone)]
 pub struct Detector {
     pub dxnv: i16,
-    pub dxpv: String,
-    pub dxds: String,
+    pub dxpv: PvString,
+    pub dxds: PvString,
     /// `dxeu.units`.
-    pub dxeu: String,
+    pub dxeu: PvString,
     /// `dxda`, allocated `mpts` long once the detector is valid.
     pub dxda: Option<Vec<f32>>,
     pub dxda_fpos: i64,
@@ -121,9 +124,9 @@ impl Default for Detector {
     fn default() -> Self {
         Self {
             dxnv: XXNV_NOPV,
-            dxpv: String::new(),
-            dxds: String::new(),
-            dxeu: String::new(),
+            dxpv: PvString::new(),
+            dxds: PvString::new(),
+            dxeu: PvString::new(),
             dxda: None,
             dxda_fpos: 0,
             dxcv: 0.0,
@@ -137,9 +140,9 @@ pub struct Trigger {
     pub txnv: i16,
     /// 0 when the trigger is another sscan record's `.EXSC`.
     pub txsc: i16,
-    pub txpv: String,
+    pub txpv: PvString,
     pub txcd: f32,
-    pub txpv_rec: String,
+    pub txpv_rec: PvString,
 }
 
 impl Default for Trigger {
@@ -147,9 +150,9 @@ impl Default for Trigger {
         Self {
             txnv: XXNV_NOPV,
             txsc: 1,
-            txpv: String::new(),
+            txpv: PvString::new(),
             txcd: 0.0,
-            txpv_rec: String::new(),
+            txpv_rec: PvString::new(),
         }
     }
 }
@@ -157,10 +160,10 @@ impl Default for Trigger {
 /// C `SCAN` without its channels.
 #[derive(Debug, Clone)]
 pub struct Scan {
-    pub name: String,
+    pub name: PvString,
     pub scan_dim: i16,
-    pub fname: String,
-    pub ffname: String,
+    pub fname: PvString,
+    pub ffname: PvString,
     pub header: Header,
     /// The scan this run is an inner one of; none for the outermost of a file.
     pub outer: Option<usize>,
@@ -203,12 +206,12 @@ pub struct Scan {
 
 impl Scan {
     /// `connectScan`'s initial state.
-    pub fn new(name: &str) -> Self {
+    pub fn new(name: impl Into<PvString>) -> Self {
         Self {
-            name: name.to_string(),
+            name: name.into(),
             scan_dim: 1,
-            fname: String::new(),
-            ffname: String::new(),
+            fname: PvString::new(),
+            ffname: PvString::new(),
             header: Header::Unsaved,
             outer: None,
             slot: 0,
@@ -305,12 +308,12 @@ pub fn end(scans: &mut [Scan], i: usize) {
 /// (`PV_NODE.pval`, `count`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExtraValue {
-    String(String),
-    Char { units: String, value: Vec<u8> },
-    Short { units: String, value: Vec<i16> },
-    Long { units: String, value: Vec<i32> },
-    Float { units: String, value: Vec<f32> },
-    Double { units: String, value: Vec<f64> },
+    String(PvString),
+    Char { units: PvString, value: Vec<u8> },
+    Short { units: PvString, value: Vec<i16> },
+    Long { units: PvString, value: Vec<i32> },
+    Float { units: PvString, value: Vec<f32> },
+    Double { units: PvString, value: Vec<f64> },
 }
 
 impl ExtraValue {
@@ -342,13 +345,13 @@ impl ExtraValue {
 /// under the node's lock.
 #[derive(Debug)]
 pub struct ExtraPv {
-    pub name: String,
+    pub name: PvString,
     pub state: Mutex<ExtraPvState>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExtraPvState {
-    pub desc: String,
+    pub desc: PvString,
     pub value: ExtraValue,
 }
 
@@ -359,29 +362,47 @@ pub trait Env {
     /// `save_status = status`, then the put to the `[status]` PV.
     fn set_save_status(&mut self, status: i16);
     /// `sendUserMessage`.
-    fn user_message(&mut self, msg: &str);
+    fn user_message(&mut self, msg: PvString);
     fn extra_pvs(&self) -> &[Arc<ExtraPv>];
 }
 
-/// `msg[MAX_STRING_SIZE-1] = '\0'`.
-pub fn truncate_message(msg: &mut String) {
-    let mut end = msg.len().min(MAX_STRING_SIZE - 1);
-    while !msg.is_char_boundary(end) {
-        end -= 1;
+/// `strncpy(dst, s, max - 1)`.
+pub(super) fn bounded(s: impl AsRef<[u8]>, max: usize) -> PvString {
+    let s = s.as_ref();
+    s[..s.len().min(max - 1)].into()
+}
+
+/// `text` and `name` as a `DBR_STRING` holds them.
+pub(super) fn message(text: &str, name: &PvString) -> PvString {
+    bounded([text.as_bytes(), name.as_bytes()].concat(), MAX_STRING_SIZE)
+}
+
+/// The file C opens by `name`; Windows has names of UTF-8 only.
+pub(super) fn path(name: &[u8]) -> Cow<'_, Path> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Path::new(std::ffi::OsStr::from_bytes(name)).into()
     }
-    msg.truncate(end);
+    #[cfg(not(unix))]
+    match String::from_utf8_lossy(name) {
+        Cow::Borrowed(name) => Path::new(name).into(),
+        Cow::Owned(name) => std::path::PathBuf::from(name).into(),
+    }
 }
 
 /// C `fileStatus`: `stat`, a trailing `/` or `\` ignored.
-pub fn file_status(fname: &str) -> std::io::Result<()> {
+pub fn file_status(fname: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let fname = fname.as_ref();
     let local = fname
-        .strip_suffix('/')
-        .or_else(|| fname.strip_suffix('\\'))
+        .strip_suffix(b"/")
+        .or_else(|| fname.strip_suffix(b"\\"))
         .unwrap_or(fname);
-    std::fs::metadata(local).map(|_| ()).inspect_err(|e| {
+    std::fs::metadata(path(local)).map(|_| ()).inspect_err(|e| {
         if DEBUG_SAVE_DATA.load(Ordering::Relaxed) != 0 {
             epics_base_rs::stdout_println!(
-                "saveData: stat returned -1 for filename '{local}'; errno={}",
+                "saveData: stat returned -1 for filename '{}'; errno={}",
+                String::from_utf8_lossy(local),
                 crt_errno::errno(e).unwrap_or(0)
             );
         }
@@ -398,7 +419,7 @@ fn errno_text(e: &std::io::Error) -> (i32, String) {
 /// data, which no caller may say before. C's retry calls `fclose` on the
 /// stream it already closed; this retries the flush, and a failed close is
 /// for the caller's whole write to retry.
-fn close(fd: MdaFile, who: &str, ffname: &str) -> bool {
+fn close(fd: MdaFile, who: &str, ffname: &PvString) -> bool {
     let failed = |retry: &str, e: std::io::Error| {
         let (errno, text) = errno_text(&e);
         epics_base_rs::stdout_println!(
@@ -416,7 +437,8 @@ fn close(fd: MdaFile, who: &str, ffname: &str) -> bool {
     flushed.is_ok() && closed.is_ok()
 }
 
-fn open(ffname: &str, create: bool) -> std::io::Result<MdaFile> {
+fn open(ffname: &PvString, create: bool) -> std::io::Result<MdaFile> {
+    let ffname = path(ffname.as_bytes());
     let file = if create {
         OpenOptions::new()
             .read(true)
@@ -525,9 +547,7 @@ fn write_scan_rec_in_progress(
                 "saveData:writeScanRecInProgress({}): can't open data file!!",
                 scans[i].name
             );
-            let mut msg = format!("!! Can't open file {}", scans[i].fname);
-            truncate_message(&mut msg);
-            env.user_message(&msg);
+            env.user_message(message("!! Can't open file ", &scans[i].fname));
             env.set_save_status(STATUS_ERROR);
             return false;
         }
@@ -574,11 +594,9 @@ fn write_scan_rec_in_progress(
             "saveData:writeScanRecInProgress({}): retry succeeded",
             scans[i].name
         );
-        let mut msg = format!("Retry succeeded for {}", scans[i].fname);
-        truncate_message(&mut msg);
-        env.user_message(&msg);
+        env.user_message(message("Retry succeeded for ", &scans[i].fname));
     } else {
-        env.user_message(&format!("Wrote data to {}", scans[i].fname));
+        env.user_message(message("Wrote data to ", &scans[i].fname));
     }
     true
 }
@@ -795,9 +813,7 @@ pub fn write_scan_rec_completed(
                 "saveData:writeScanRecCompleted({}): can't open data file!!",
                 scan.name
             );
-            let mut msg = format!("!! Can't open file {}", scan.fname);
-            truncate_message(&mut msg);
-            env.user_message(&msg);
+            env.user_message(message("!! Can't open file ", &scan.fname));
             env.set_save_status(STATUS_ERROR);
             return false;
         }
@@ -824,9 +840,8 @@ pub fn write_scan_rec_completed(
                     scan.name,
                     n + 1
                 );
-                let mut msg = format!("Allocated mem for {}.D{:02}DA", scan.name, n + 1);
-                truncate_message(&mut msg);
-                env.user_message(&msg);
+                let msg = format!("Allocated mem for {}.D{:02}DA", scan.name, n + 1);
+                env.user_message(bounded(msg, MAX_STRING_SIZE));
             }
         }
     }
@@ -854,7 +869,7 @@ pub fn write_scan_rec_completed(
             3,
             "saveData:writeScanRecCompleted: unable to get all valid arrays \n"
         );
-        env.user_message("!! Can't get data");
+        env.user_message("!! Can't get data".into());
         return false;
     }
 
@@ -863,7 +878,7 @@ pub fn write_scan_rec_completed(
         return false;
     }
     if scan.outer.is_none() {
-        env.user_message(&format!("Done writing {}", scan.fname));
+        env.user_message(message("Done writing ", &scan.fname));
     }
     if env.save_status() == STATUS_ERROR {
         env.set_save_status(STATUS_ACTIVE_OK);
@@ -873,11 +888,10 @@ pub fn write_scan_rec_completed(
             "saveData:writeScanRecCompleted({}): retry succeeded",
             scan.name
         );
-        let mut msg = format!("Retry succeeded for '{}'", scan.name);
-        truncate_message(&mut msg);
-        env.user_message(&msg);
+        let msg = format!("Retry succeeded for '{}'", scan.name);
+        env.user_message(bounded(msg, MAX_STRING_SIZE));
     } else {
-        env.user_message(&format!("Wrote data to {}", scan.fname));
+        env.user_message(message("Wrote data to ", &scan.fname));
     }
     true
 }
@@ -967,18 +981,14 @@ pub fn write_cpt(scan: &Scan, env: &mut impl Env) {
                 "saveData:proc_scan_cpt({}): can't open data file!!",
                 scan.name
             );
-            let mut msg = format!("!! Can't open file {}", scan.fname);
-            truncate_message(&mut msg);
-            env.user_message(&msg);
+            env.user_message(message("!! Can't open file ", &scan.fname));
             env.set_save_status(STATUS_ERROR);
             return;
         }
     };
     let ok = write_cpt_body(scan, &mut fd);
     if close(fd, "proc_scan_cpt", &scan.ffname) && ok && env.save_status() == STATUS_ERROR {
-        let mut msg = format!("Wrote data to {}", scan.fname);
-        truncate_message(&mut msg);
-        env.user_message(&msg);
+        env.user_message(message("Wrote data to ", &scan.fname));
         env.set_save_status(STATUS_ACTIVE_OK);
     }
 }
@@ -1037,7 +1047,7 @@ mod tests {
 
     struct TestEnv {
         status: i16,
-        messages: Vec<String>,
+        messages: Vec<PvString>,
         extra: Vec<Arc<ExtraPv>>,
     }
 
@@ -1048,8 +1058,8 @@ mod tests {
         fn set_save_status(&mut self, status: i16) {
             self.status = status;
         }
-        fn user_message(&mut self, msg: &str) {
-            self.messages.push(msg.to_string());
+        fn user_message(&mut self, msg: PvString) {
+            self.messages.push(msg);
         }
         fn extra_pvs(&self) -> &[Arc<ExtraPv>] {
             &self.extra
@@ -1068,7 +1078,7 @@ mod tests {
 
     /// `extra_pvs()` of `tests/fixtures/save_data/mda.c`.
     fn env() -> TestEnv {
-        let units = |u: &str| u.to_string();
+        let units = |u: &str| u.into();
         TestEnv {
             status: STATUS_ACTIVE_OK,
             messages: Vec::new(),
@@ -1130,13 +1140,13 @@ mod tests {
         let mpts = s.mpts as usize;
         s.pos[i] = Positioner {
             pxnv,
-            pxpv: format!("{tag}:m{n}"),
-            pxds: format!("motor {n}"),
+            pxpv: format!("{tag}:m{n}").into(),
+            pxds: format!("motor {n}").into(),
             pxsm: "LINEAR".into(),
             pxeu: "mm".into(),
             rxnv,
-            rxpv: format!("{tag}:m{n}.RBV"),
-            rxds: format!("readback {n}"),
+            rxpv: format!("{tag}:m{n}.RBV").into(),
+            rxds: format!("readback {n}").into(),
             rxeu: if rxnv == XXNV_OK { "um" } else { "" }.into(),
             pxra: (0..mpts)
                 .map(|j| n as f64 * 100.0 + j as f64 * 0.5)
@@ -1150,8 +1160,8 @@ mod tests {
         let mpts = s.mpts as usize;
         s.det[i] = Detector {
             dxnv: XXNV_OK,
-            dxpv: format!("{tag}:det{n}"),
-            dxds: format!("detector {n}"),
+            dxpv: format!("{tag}:det{n}").into(),
+            dxds: format!("detector {n}").into(),
             dxeu: "cts".into(),
             dxda: alloc.then(|| {
                 (0..mpts)
@@ -1254,7 +1264,7 @@ mod tests {
         }
         end(&mut scans, 0, 3, Retry::No, &mut env);
         assert_eq!(
-            std::fs::read(&scans[0].ffname).unwrap(),
+            std::fs::read(path(scans[0].ffname.as_bytes())).unwrap(),
             include_bytes!("../../tests/fixtures/save_data/mda1d.mda")
         );
         assert_eq!(
@@ -1302,7 +1312,10 @@ mod tests {
             point(&mut scans[0], k, &mut env);
         }
         end(&mut scans, 0, 3, outer_end, &mut env);
-        (env, std::fs::read(&scans[0].ffname).unwrap())
+        (
+            env,
+            std::fs::read(path(scans[0].ffname.as_bytes())).unwrap(),
+        )
     }
 
     #[test]

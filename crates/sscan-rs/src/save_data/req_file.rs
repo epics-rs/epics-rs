@@ -7,7 +7,9 @@
 //! last section with no trailing newline lost that byte; here a section
 //! bound is the position of the current char, the file length at its end.
 
-use std::path::Path;
+use epics_base_rs::types::PvString;
+
+use super::mda::path;
 
 /// C `isspace` in the C locale.
 fn is_space(c: u8) -> bool {
@@ -86,7 +88,7 @@ pub struct ReqFile {
     cur_pos: usize,
     cur: Option<u8>,
     list_macros: Vec<Macro>,
-    file_name: String,
+    file_name: PvString,
     sect_name: String,
     sect_start: usize,
     sect_end: Option<usize>,
@@ -94,17 +96,16 @@ pub struct ReqFile {
 
 impl ReqFile {
     /// `req_open_file`: `None` when the file cannot be read.
-    pub fn open(name: &str, macro_: Option<&str>) -> Option<Self> {
-        let data = std::fs::read(Path::new(name)).ok()?;
+    pub fn open(name: impl AsRef<[u8]>, macros: impl AsRef<[u8]>) -> Option<Self> {
+        let name = name.as_ref();
+        let data = std::fs::read(path(name)).ok()?;
         let mut rf = Self {
             data,
             pos: 0,
             cur_pos: 0,
             cur: None,
-            list_macros: macro_
-                .map(|m| init_macros(m.as_bytes()))
-                .unwrap_or_default(),
-            file_name: name.to_string(),
+            list_macros: init_macros(macros.as_ref()),
+            file_name: name.into(),
             sect_name: String::new(),
             sect_start: 0,
             sect_end: None,
@@ -334,7 +335,7 @@ impl ReqFile {
     /// `req_readMacId`: `req_readId` with `$(name)` substituted. `None` is C's
     /// -1, a macro that is not defined; C callers that test `== 0` take it
     /// for a name.
-    pub fn read_mac_id(&mut self, max: usize) -> Option<String> {
+    pub fn read_mac_id(&mut self, max: usize) -> Option<PvString> {
         let max = max.saturating_sub(1);
         let mut dest = Vec::new();
         self.skip_comment();
@@ -352,17 +353,17 @@ impl ReqFile {
             }
         }
         self.skip_comment();
-        Some(String::from_utf8_lossy(&dest).into_owned())
+        Some(dest.into())
     }
 
     /// `req_readString`: a quoted string, at most `max - 1` chars; empty when
     /// the current char is not `"`.
-    pub fn read_string(&mut self, max: usize) -> String {
+    pub fn read_string(&mut self, max: usize) -> PvString {
         let max = max.saturating_sub(1);
         let mut dest = Vec::new();
         self.skip_comment();
         if self.cur != Some(b'"') {
-            return String::new();
+            return PvString::new();
         }
         self.read_char();
         while let Some(c) = self.cur {
@@ -376,7 +377,7 @@ impl ReqFile {
             self.read_char();
         }
         self.skip_comment();
-        String::from_utf8_lossy(&dest).into_owned()
+        dest.into()
     }
 }
 
@@ -392,7 +393,7 @@ mod tests {
     }
 
     /// C's count: -1 for a missing macro, else the length.
-    fn count(id: &Option<String>) -> i64 {
+    fn count(id: &Option<PvString>) -> i64 {
         id.as_ref().map_or(-1, |s| s.len() as i64)
     }
 
@@ -408,7 +409,7 @@ mod tests {
     /// The walk `tests/fixtures/save_data/req_file.c` prints.
     fn walk(file: &str, macros: &str) -> String {
         let mut out = String::new();
-        let mut rf = ReqFile::open(file, Some(macros)).unwrap();
+        let mut rf = ReqFile::open(file, macros).unwrap();
         out += &rf.info_macro().replace(&format!("{FIXTURES}/"), "");
         for s in [
             "prefix",
@@ -513,28 +514,37 @@ mod tests {
     /// section with no trailing newline.
     #[test]
     fn last_section_keeps_its_last_byte() {
-        let mut rf = ReqFile::open(&scratch("nonl.req", b"[a]\nscan1"), None).unwrap();
+        let mut rf = ReqFile::open(scratch("nonl.req", b"[a]\nscan1"), "").unwrap();
         assert!(rf.goto_section("a"));
-        assert_eq!(rf.read_mac_id(61).as_deref(), Some("scan1"));
+        assert_eq!(rf.read_mac_id(61), Some("scan1".into()));
         assert!(rf.eos());
     }
 
     /// A 0xFF byte is a char, not C's `EOF`.
     #[test]
     fn byte_ff_does_not_end_the_section() {
-        let mut rf = ReqFile::open(&scratch("ff.req", b"[a]\n\xffx\nscan1\n"), None).unwrap();
+        let mut rf = ReqFile::open(scratch("ff.req", b"[a]\n\xffx\nscan1\n"), "").unwrap();
         assert!(rf.goto_section("a"));
-        assert_eq!(rf.read_mac_id(61).as_deref(), Some(""));
+        assert_eq!(rf.read_mac_id(61), Some(PvString::new()));
         assert_eq!(rf.current(), Some(0xff));
     }
 
     /// A macro with no `=` ends the list (C read past the string's NUL).
     #[test]
     fn macro_without_equals_ends_the_list() {
-        let rf = ReqFile::open(&scratch("m.req", b"x\n"), Some("A=1,B")).unwrap();
+        let rf = ReqFile::open(scratch("m.req", b"x\n"), "A=1,B").unwrap();
         assert_eq!(
             rf.info_macro().lines().skip(2).collect::<Vec<_>>(),
             [" $(A)= 1"]
         );
+    }
+
+    /// A macro's Latin-1, and a description cut inside a UTF-8 character.
+    #[test]
+    fn text_is_taken_byte_for_byte() {
+        let path = scratch("raw.req", "$(P)x \"5 µm\"".as_bytes());
+        let mut rf = ReqFile::open(path, b"P=\xb5").unwrap();
+        assert_eq!(rf.read_mac_id(61).unwrap().as_bytes(), b"\xb5x");
+        assert_eq!(rf.read_string(4).as_bytes(), b"5 \xc2");
     }
 }

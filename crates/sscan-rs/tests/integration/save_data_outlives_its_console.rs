@@ -152,7 +152,7 @@ async fn scans_are_saved_after_a_failed_write_nobody_can_read_of() {
     let _console = FdRedirect::new(1, slave);
     let (ctx, bridge) = (db.ca_client(), BlockingBridge::capture());
     let init = std::thread::spawn(move || {
-        sscan_rs::save_data::task::save_data_init("saveData.req", &format!("P={P}"), ctx, bridge)
+        sscan_rs::save_data::task::save_data_init("saveData.req", format!("P={P}"), ctx, bridge)
     });
     until("saveData_Init returns", || init.is_finished()).await;
     init.join().unwrap();

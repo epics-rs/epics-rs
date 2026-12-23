@@ -45,7 +45,7 @@ use parking_lot::Mutex;
 use super::mda::{
     self, DEBUG_SAVE_DATA_MSG, Env, ExtraPv, ExtraPvState, ExtraValue, Header, MAX_STRING_SIZE,
     SCAN_NBD, SCAN_NBP, SCAN_NBT, STATUS_ACTIVE_FS_ERROR, STATUS_ACTIVE_OK, STATUS_INACTIVE, Scan,
-    XXNV_OK, debug, file_status, truncate_message,
+    XXNV_OK, bounded, debug, file_status, message, path,
 };
 use super::req_file::ReqFile;
 
@@ -95,32 +95,21 @@ macro_rules! debug_msg {
 fn cpt_wait_time() -> f64 {
     f64::from_bits(CPT_WAIT_TIME.load(Ordering::Relaxed))
 }
-
-/// The bytes before `max - 1`, as C's `strncpy` into a `max` buffer with
-/// the last byte forced to NUL leaves them.
-fn bounded(s: &str, max: usize) -> String {
-    let mut end = s.len().min(max - 1);
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_string()
-}
-
 /// A C string out of a CA value: a `DBR_STRING`, or a `DBR_CHAR` array
 /// (a `.$` long string) up to its NUL.
-fn value_string(v: &EpicsValue) -> String {
+fn value_string(v: &EpicsValue) -> PvString {
     match v {
-        EpicsValue::String(s) => s.as_str_lossy().into_owned(),
+        EpicsValue::String(s) => s.clone(),
         EpicsValue::CharArray(a) | EpicsValue::UCharArray(a) => {
             let b = a.as_slice();
             let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-            String::from_utf8_lossy(&b[..end]).into_owned()
+            b[..end].into()
         }
-        EpicsValue::Char(0) | EpicsValue::UChar(0) => String::new(),
+        EpicsValue::Char(0) | EpicsValue::UChar(0) => PvString::new(),
         // Every read here asks for DBR_STRING; a number is that conversion.
         other => match other.convert_to(epics_base_rs::types::DbFieldType::String) {
-            EpicsValue::String(s) => s.as_str_lossy().into_owned(),
-            _ => String::new(),
+            EpicsValue::String(s) => s,
+            _ => PvString::new(),
         },
     }
 }
@@ -142,9 +131,9 @@ fn elements(v: &EpicsValue) -> Vec<f64> {
     }
 }
 
-fn units(s: &Snapshot) -> String {
+fn units(s: &Snapshot) -> PvString {
     s.units()
-        .map(|u| bounded(&u.as_str_lossy(), MAX_UNITS_SIZE))
+        .map(|u| bounded(u, MAX_UNITS_SIZE))
         .unwrap_or_default()
 }
 
@@ -169,7 +158,7 @@ fn extra_value(dbr_type: u16, s: &Snapshot) -> ExtraValue {
     let units = units(s);
     let v = elements(&s.value);
     match dbr_type {
-        DBR_STRING => ExtraValue::String(bounded(&value_string(&s.value), MAX_STRING_SIZE)),
+        DBR_STRING => ExtraValue::String(bounded(value_string(&s.value), MAX_STRING_SIZE)),
         DBR_CTRL_CHAR => ExtraValue::Char {
             units,
             value: v.iter().map(|&x| x as i64 as u8).collect(),
@@ -264,11 +253,11 @@ enum Msg {
     /// `MSG_DESC` and `MSG_SCAN_PXSM`.
     Text {
         dest: Dest,
-        val: String,
+        val: PvString,
     },
-    FileSystem(String),
-    FileSubdir(String),
-    FileBasename(String),
+    FileSystem(PvString),
+    FileSubdir(PvString),
+    FileBasename(PvString),
     RealTime1D(i32),
     /// `saveData_Info` / `saveData_PrintScanInfo`: the text, sent back.
     Info(Option<String>, std::sync::mpsc::Sender<String>),
@@ -290,8 +279,8 @@ impl Ca {
     }
 
     /// `ca_search`: `None` for an empty name (`ECA_EMPTYSTR`) or no context.
-    fn search(&self, name: &str) -> Option<Chan> {
-        if name.is_empty() {
+    fn search(&self, name: impl AsRef<[u8]>) -> Option<Chan> {
+        if name.as_ref().is_empty() {
             return None;
         }
         self.run(self.ctx.create_channel(name))
@@ -309,7 +298,7 @@ impl Ca {
 
     /// `ca_search` + `ca_pend_io(secs)`: the channel, connected or not, and
     /// whether it connected.
-    fn connect(&self, name: &str, secs: f64) -> (Option<Chan>, bool) {
+    fn connect(&self, name: impl AsRef<[u8]>, secs: f64) -> (Option<Chan>, bool) {
         let ch = self.search(name);
         let up = self.pend(&[ch.as_ref()], secs)[0];
         (ch, up)
@@ -510,11 +499,8 @@ impl Env for Io<'_> {
         self.ca.put(self.status_ch, EpicsValue::Short(status));
     }
 
-    fn user_message(&mut self, msg: &str) {
-        let mut msg = msg.to_string();
-        truncate_message(&mut msg);
-        self.ca
-            .put(self.message_ch, EpicsValue::String(PvString::from(msg)));
+    fn user_message(&mut self, msg: PvString) {
+        self.ca.put(self.message_ch, EpicsValue::String(msg));
     }
 
     fn extra_pvs(&self) -> &[Arc<ExtraPv>] {
@@ -524,8 +510,8 @@ impl Env for Io<'_> {
 
 struct Task {
     ca: Ca,
-    req_file: String,
-    req_macros: String,
+    req_file: PvString,
+    req_macros: PvString,
     scans: Vec<Scan>,
     chans: Vec<ScanChans>,
     extra: Vec<Arc<ExtraPv>>,
@@ -544,13 +530,13 @@ struct Task {
     mounted: bool,
     /// `server_pathname`, and where its subdirectory starts
     /// (`server_subdir`).
-    server_pathname: String,
+    server_pathname: Vec<u8>,
     server_subdir: usize,
     /// `local_subdir`: the subdirectory as last set.
-    local_subdir: String,
+    local_subdir: Vec<u8>,
     real_time_1d: i32,
-    ioc_prefix: String,
-    basename: String,
+    ioc_prefix: PvString,
+    basename: PvString,
     nb_scan_running: i32,
     curr_retries: i64,
     total_retries: i64,
@@ -559,7 +545,7 @@ struct Task {
 }
 
 impl Task {
-    fn new(ca: Ca, req_file: String, req_macros: String) -> Task {
+    fn new(ca: Ca, req_file: PvString, req_macros: PvString) -> Task {
         Task {
             ca,
             req_file,
@@ -579,12 +565,12 @@ impl Task {
             total_retries_ch: None,
             abandoned_writes_ch: None,
             mounted: false,
-            server_pathname: String::new(),
+            server_pathname: Vec::new(),
             server_subdir: 0,
-            local_subdir: String::new(),
+            local_subdir: Vec::new(),
             real_time_1d: 1,
-            ioc_prefix: String::new(),
-            basename: String::new(),
+            ioc_prefix: PvString::new(),
+            basename: PvString::new(),
             nb_scan_running: 0,
             curr_retries: 0,
             total_retries: 0,
@@ -600,7 +586,12 @@ static TASK: OnceLock<mpsc::Sender<Msg>> = OnceLock::new();
 /// `saveData_Init`: start the task on `fname` with `macros`, and return
 /// once it has configured itself or given up (C suspends the caller until
 /// then).
-pub fn save_data_init(fname: &str, macros: &str, ctx: CaClientContext, bridge: BlockingBridge) {
+pub fn save_data_init(
+    fname: impl AsRef<[u8]>,
+    macros: impl AsRef<[u8]>,
+    ctx: CaClientContext,
+    bridge: BlockingBridge,
+) {
     let (tx, rx) = mpsc::channel(MAX_MSG);
     if TASK.set(tx.clone()).is_err() {
         epics_base_rs::epics_println!("saveData already initialized");
@@ -683,8 +674,8 @@ pub fn save_data_set_cpt_wait_ms(ms: i32) {
 /// `saveDataTask`.
 fn save_data_task(
     ca: Ca,
-    req_file: String,
-    req_macros: String,
+    req_file: PvString,
+    req_macros: PvString,
     mut rx: mpsc::Receiver<Msg>,
     done: std::sync::mpsc::Sender<()>,
 ) {
@@ -709,16 +700,28 @@ fn save_data_task(
 
 /// `req_readMacId` as C's callers see it: the length, -1 for an undefined
 /// macro, and the name (empty then).
-fn mac_id(rf: &mut ReqFile, max: usize) -> (i32, String) {
+fn mac_id(rf: &mut ReqFile, max: usize) -> (i32, PvString) {
     match rf.read_mac_id(max) {
         Some(s) => (s.len() as i32, s),
-        None => (-1, String::new()),
+        None => (-1, PvString::new()),
     }
 }
 
 /// `strcspn(s, ".")`.
-fn record_part(s: &str) -> &str {
-    &s[..s.find('.').unwrap_or(s.len())]
+fn record_part(s: &PvString) -> &[u8] {
+    s.as_bytes()
+        .split(|&c| c == b'.')
+        .next()
+        .unwrap_or_default()
+}
+
+fn joined(name: &PvString, suffix: &str) -> PvString {
+    [name.as_bytes(), suffix.as_bytes()].concat().into()
+}
+
+/// The name of `pv`'s `.DESC`.
+fn desc_name(pv: &PvString) -> PvString {
+    bounded([record_part(pv), b".DESC"].concat(), PVNAME_STRINGSZ)
 }
 
 impl Task {
@@ -736,11 +739,9 @@ impl Task {
         )
     }
 
-    fn send_user_message(&self, msg: &str) {
-        self.ca.put(
-            self.message_ch.as_ref(),
-            EpicsValue::String(PvString::from(msg)),
-        );
+    fn send_user_message(&self, msg: impl Into<PvString>) {
+        self.ca
+            .put(self.message_ch.as_ref(), EpicsValue::String(msg.into()));
     }
 
     fn put_status(&self) {
@@ -755,7 +756,7 @@ impl Task {
     }
 
     fn put_full_pathname(&self) {
-        let mut bytes = self.server_pathname.as_bytes().to_vec();
+        let mut bytes = self.server_pathname.clone();
         bytes.push(0);
         self.ca.put(
             self.full_pathname_ch.as_ref(),
@@ -763,14 +764,14 @@ impl Task {
         );
     }
 
-    fn search_scan(&self, name: &str) -> Option<usize> {
+    fn search_scan(&self, name: &PvString) -> Option<usize> {
         debug!(2, "searchScan '{name}'\n");
-        self.scans.iter().position(|s| s.name == name)
+        self.scans.iter().position(|s| s.name == *name)
     }
 
     /// `initSaveDataTask`.
     fn init(&mut self) -> Result<(), ()> {
-        let Some(mut rf) = ReqFile::open(&self.req_file, Some(&self.req_macros)) else {
+        let Some(mut rf) = ReqFile::open(&self.req_file, &self.req_macros) else {
             epics_base_rs::stdout_println!(
                 "Unable to open \"{}\". saveDataTask aborted",
                 self.req_file
@@ -786,9 +787,11 @@ impl Task {
         // punctuation to '_', so the prefix can name a file
         self.ioc_prefix = self
             .ioc_prefix
-            .chars()
-            .map(|c| if c.is_ascii_punctuation() { '_' } else { c })
-            .collect();
+            .as_bytes()
+            .iter()
+            .map(|&c| if c.is_ascii_punctuation() { b'_' } else { c })
+            .collect::<Vec<u8>>()
+            .into();
 
         if !rf.goto_section("status") {
             epics_base_rs::stdout_println!("saveData: section [status] not found");
@@ -837,7 +840,7 @@ impl Task {
             epics_base_rs::stdout_println!("saveData: fileSystem pv name not defined");
             return Err(());
         }
-        let name = format!("{name}.$");
+        let name = joined(&name, ".$");
         if self
             .connect_long_string(&name, true, Msg::FileSystem)
             .is_none()
@@ -855,7 +858,7 @@ impl Task {
             epics_base_rs::stdout_println!("saveData: subDir pv name not defined");
             return Err(());
         }
-        let name = format!("{name}.$");
+        let name = joined(&name, ".$");
         match self.connect_long_string(&name, true, Msg::FileSubdir) {
             Some(ch) => self.file_subdir_ch = Some(ch),
             None => {
@@ -872,7 +875,7 @@ impl Task {
             if n == 0 {
                 epics_base_rs::stdout_println!("saveData: baseName pv name not defined");
             } else {
-                self.connect_long_string(&format!("{name}.$"), false, Msg::FileBasename);
+                self.connect_long_string(&joined(&name, ".$"), false, Msg::FileBasename);
             }
         }
 
@@ -893,8 +896,8 @@ impl Task {
                         "saveData: handshake PV '{hs}' ignored.  Using '{name}.AWAIT'"
                     );
                 }
-                let hand_shake = bounded(&format!("{name}.AWAIT"), PVNAME_STRINGSZ);
-                let auto = bounded(&format!("{name}.AAWAIT"), PVNAME_STRINGSZ);
+                let hand_shake = bounded(joined(&name, ".AWAIT"), PVNAME_STRINGSZ);
+                let auto = bounded(joined(&name, ".AAWAIT"), PVNAME_STRINGSZ);
                 debug!(2, "saveData: call connectScan({name},{hand_shake})\n");
                 self.connect_scan(&name, &hand_shake, &auto);
             }
@@ -906,7 +909,7 @@ impl Task {
                 let desc = if rf.current() == Some(b'"') {
                     rf.read_string(PVNAME_STRINGSZ)
                 } else {
-                    String::new()
+                    PvString::new()
                 };
                 if n == 0 && desc.is_empty() {
                     // The same endless loop as [scanRecord] in C.
@@ -951,7 +954,7 @@ impl Task {
             return None;
         }
         self.ca
-            .connect(&bounded(&format!("{name}{suffix}"), PVNAME_STRINGSZ), 0.5)
+            .connect(bounded(joined(&name, suffix), PVNAME_STRINGSZ), 0.5)
             .0
     }
 
@@ -960,9 +963,9 @@ impl Task {
     /// connect or cannot be monitored; `required` picks C's messages.
     fn connect_long_string(
         &mut self,
-        name: &str,
+        name: &PvString,
         required: bool,
-        msg: fn(String) -> Msg,
+        msg: fn(PvString) -> Msg,
     ) -> Option<Chan> {
         let (ch, up) = self.ca.connect(name, 0.5);
         if !up {
@@ -983,7 +986,7 @@ impl Task {
             DBE_VALUE,
             move |s| {
                 Some((
-                    msg(bounded(&value_string(&s.value), COMPONENT_STRING_SIZE)),
+                    msg(bounded(value_string(&s.value), COMPONENT_STRING_SIZE)),
                     true,
                 ))
             },
@@ -1005,7 +1008,7 @@ impl Task {
     }
 
     /// `connectRealTime1D`.
-    fn connect_real_time_1d(&mut self, name: &str) {
+    fn connect_real_time_1d(&mut self, name: &PvString) {
         let (ch, up) = self.ca.connect(name, 0.5);
         let Some(ch) = ch.filter(|_| up) else {
             epics_base_rs::stdout_println!("saveData: Unable to connect {name}");
@@ -1034,10 +1037,7 @@ impl Task {
         ];
         let chans: Vec<Option<Chan>> = names
             .iter()
-            .map(|n| {
-                self.ca
-                    .search(&bounded(&format!("{prefix}{n}"), PVNAME_STRINGSZ))
-            })
+            .map(|n| self.ca.search(bounded(joined(&prefix, n), PVNAME_STRINGSZ)))
             .collect();
         let up = self
             .ca
@@ -1095,7 +1095,7 @@ impl Task {
     }
 
     /// `connectPV`.
-    fn connect_pv(&mut self, pv: &str, desc: &str) {
+    fn connect_pv(&mut self, pv: &PvString, desc: &PvString) {
         let (ch, up) = self.ca.connect(pv, 10.0);
         let Some(ch) = ch.filter(|_| up) else {
             epics_base_rs::stdout_println!("saveData: Unable to connect to {pv}");
@@ -1108,25 +1108,25 @@ impl Task {
         let count = extra_count(&ch, dbr_type) as usize;
         // `pval` zeroed at `count` elements until the first get lands.
         let value = match dbr_type {
-            DBR_STRING => ExtraValue::String(String::new()),
+            DBR_STRING => ExtraValue::String(PvString::new()),
             DBR_CTRL_CHAR => ExtraValue::Char {
-                units: String::new(),
+                units: PvString::new(),
                 value: vec![0; count],
             },
             DBR_CTRL_SHORT => ExtraValue::Short {
-                units: String::new(),
+                units: PvString::new(),
                 value: vec![0; count],
             },
             DBR_CTRL_LONG => ExtraValue::Long {
-                units: String::new(),
+                units: PvString::new(),
                 value: vec![0; count],
             },
             DBR_CTRL_FLOAT => ExtraValue::Float {
-                units: String::new(),
+                units: PvString::new(),
                 value: vec![0.0; count],
             },
             _ => ExtraValue::Double {
-                units: String::new(),
+                units: PvString::new(),
                 value: vec![0.0; count],
             },
         };
@@ -1147,7 +1147,7 @@ impl Task {
 
         if desc.is_empty() {
             // The req file gave no description: the record's DESC.
-            let name = bounded(&format!("{}.DESC", record_part(pv)), PVNAME_STRINGSZ);
+            let name = desc_name(pv);
             let (dch, up) = self.ca.connect(&name, 10.0);
             match dch.filter(|_| up) {
                 None => epics_base_rs::stdout_println!("saveData: Unable to connect to {name}"),
@@ -1157,7 +1157,7 @@ impl Task {
                     self.ca.ctx.spawn(async move {
                         if let Ok(s) = dch.get(DBR_STRING, 1).await {
                             node.state.lock().desc =
-                                bounded(&value_string(&s.value), MAX_STRING_SIZE);
+                                bounded(value_string(&s.value), MAX_STRING_SIZE);
                         }
                     });
                 }
@@ -1186,10 +1186,10 @@ impl Task {
     }
 
     /// `connectScan`.
-    fn connect_scan(&mut self, name: &str, hand_shake: &str, auto_hand_shake: &str) {
+    fn connect_scan(&mut self, name: &PvString, hand_shake: &PvString, auto_hand_shake: &PvString) {
         debug!(1, "connectScan({name})...\n");
         let ca = &self.ca;
-        let mut scan = Scan::new(&bounded(name, PVNAME_STRINGSZ));
+        let mut scan = Scan::new(bounded(name, PVNAME_STRINGSZ));
         let mut c = ScanChans::new();
 
         c.hand_shake = ca.search(hand_shake);
@@ -1198,7 +1198,7 @@ impl Task {
         ca.pend(&[c.auto_hand_shake.as_ref()], 1.0);
         ca.put(c.auto_hand_shake.as_ref(), EpicsValue::Short(1));
 
-        let field = |f: &str| ca.search(&format!("{}.{f}", scan.name));
+        let field = |f: &str| ca.search(joined(&scan.name, &format!(".{f}")));
         c.data = field("DATA");
         c.mpts = field("MPTS");
         c.npts = field("NPTS");
@@ -1272,9 +1272,9 @@ impl Task {
             ] {
                 *ch = None;
             }
-            scan.pos[i].pxpv.clear();
-            scan.pos[i].pxsm.clear();
-            scan.pos[i].rxpv.clear();
+            scan.pos[i].pxpv = PvString::new();
+            scan.pos[i].pxsm = PvString::new();
+            scan.pos[i].rxpv = PvString::new();
         }
         if nc > 0 {
             epics_base_rs::stdout_println!(
@@ -1292,7 +1292,7 @@ impl Task {
             ] {
                 *ch = None;
             }
-            scan.det[i].dxpv.clear();
+            scan.det[i].dxpv = PvString::new();
         }
         if nc > 0 {
             epics_base_rs::stdout_println!(
@@ -1305,8 +1305,8 @@ impl Task {
             for ch in [&mut c.txnv[i], &mut c.txpv[i], &mut c.txcd[i]] {
                 *ch = None;
             }
-            scan.trg[i].txpv.clear();
-            scan.trg[i].txpv_rec.clear();
+            scan.trg[i].txpv = PvString::new();
+            scan.trg[i].txpv_rec = PvString::new();
         }
         if nc > 0 {
             epics_base_rs::stdout_println!(
@@ -1620,7 +1620,7 @@ impl Task {
             }
             Msg::Text { dest, val } => {
                 // proc_desc / proc_scan_pxsm
-                let val = bounded(&val, MAX_STRING_SIZE);
+                let val = bounded(val, MAX_STRING_SIZE);
                 match dest {
                     Dest::Pxds(s, i) => self.scans[s].pos[i].pxds = val,
                     Dest::Rxds(s, i) => self.scans[s].pos[i].rxds = val,
@@ -1629,14 +1629,14 @@ impl Task {
                 }
             }
             Msg::FileSystem(fs) => {
-                let fs = bounded(&fs, MAX_STRING_SIZE);
+                let fs = bounded(fs, MAX_STRING_SIZE);
                 debug_msg!(2, "MSG_FILE_SYSTEM({fs})\n");
                 self.remount_file_system(&fs);
             }
             Msg::FileSubdir(sd) => self.proc_file_subdir(&sd),
             Msg::FileBasename(bn) => {
-                self.basename = bounded(&bn, COMPONENT_STRING_SIZE);
                 debug_msg!(2, "MSG_FILE_BASENAME({bn})\n");
+                self.basename = bounded(bn, COMPONENT_STRING_SIZE);
             }
             Msg::RealTime1D(val) => {
                 if self.real_time_1d != val {
@@ -1647,7 +1647,7 @@ impl Task {
             Msg::Info(name, reply) => {
                 let text = match name {
                     Some(name) => self
-                        .search_scan(&name)
+                        .search_scan(&name.into())
                         .map(|i| self.info_scan(i))
                         .unwrap_or_default(),
                     None => self.info(),
@@ -1852,24 +1852,20 @@ impl Task {
                 self.basename = bounded(&self.ioc_prefix, COMPONENT_STRING_SIZE);
             }
             let counter = self.scans[scan].counter;
-            let base = &self.basename;
-            let dir = &self.server_pathname;
+            let (base, dir) = (self.basename.as_bytes(), &self.server_pathname);
             // An existing file gets '_nn' inserted.
-            let mut fname = format!("{base}{counter:04}.mda");
-            let mut ffname = format!("{dir}{fname}");
+            let mut fname = [base, format!("{counter:04}.mda").as_bytes()].concat();
             let mut duplicate = 0;
-            while file_status(&ffname).is_ok() {
+            while file_status([dir, fname.as_slice()].concat()).is_ok() {
                 duplicate += 1;
-                fname = format!("{base}{counter:04}_{duplicate:02}.mda");
-                ffname = format!("{dir}{fname}");
+                let nn = format!("{counter:04}_{duplicate:02}.mda");
+                fname = [base, nn.as_bytes()].concat();
             }
-            let mut msg = format!("Writing to {fname}");
-            truncate_message(&mut msg);
-            self.send_user_message(&msg);
-            self.ca.put(
-                self.filename_ch.as_ref(),
-                EpicsValue::String(PvString::from(fname.as_str())),
-            );
+            let ffname = [dir, fname.as_slice()].concat().into();
+            let fname = PvString::from(fname);
+            self.send_user_message(message("Writing to ", &fname));
+            self.ca
+                .put(self.filename_ch.as_ref(), EpicsValue::String(fname.clone()));
             self.put_long(self.counter_ch.as_ref(), counter + 1);
             let s = &mut self.scans[scan];
             s.fname = fname;
@@ -1975,15 +1971,15 @@ impl Task {
     /// `ca_search` + `ca_pend_io(2.0)` of `<record>.DESC`: its value, and a
     /// monitor of the later ones into `dest`. The start that had the name
     /// read again is next in the queue, ahead of what a monitor sends first.
-    fn watch_desc(&self, pv: &str, dest: Dest) -> (Option<Watched>, Option<String>) {
-        let name = bounded(&format!("{}.DESC", record_part(pv)), PVNAME_STRINGSZ);
+    fn watch_desc(&self, pv: &PvString, dest: Dest) -> (Option<Watched>, Option<PvString>) {
+        let name = desc_name(pv);
         let (ch, up) = self.ca.connect(&name, 2.0);
         let Some(ch) = ch.filter(|_| up) else {
             debug!(2, "Unable to connect {name}\n");
             return (None, None);
         };
         let desc = self.ca.get(&ch, DBR_STRING, 1, 2.0);
-        let desc = desc.map(|s| bounded(&value_string(&s.value), MAX_STRING_SIZE));
+        let desc = desc.map(|s| bounded(value_string(&s.value), MAX_STRING_SIZE));
         let sub = self.ca.monitor(&ch, DBR_STRING, 1, DBE_DEFAULT, move |s| {
             Some((
                 Msg::Text {
@@ -1998,7 +1994,7 @@ impl Task {
 
     /// `ca_search` + `ca_pend_io(2.0)` of the PV itself, and a
     /// `DBR_CTRL_*` get for its units.
-    fn connect_eu(&self, pv: &str, dbr_type: u16) -> (Option<Chan>, Option<String>) {
+    fn connect_eu(&self, pv: &PvString, dbr_type: u16) -> (Option<Chan>, Option<PvString>) {
         let (ch, up) = self.ca.connect(pv, 2.0);
         let Some(ch) = ch.filter(|_| up) else {
             debug!(2, "Unable to connect {pv}\n");
@@ -2009,20 +2005,20 @@ impl Task {
     }
 
     /// A `.xxPV` name: the string, or `ERROR` when it cannot be read.
-    fn get_name(&self, ch: &Option<Chan>, secs: f64) -> Option<String> {
+    fn get_name(&self, ch: &Option<Chan>, secs: f64) -> Option<PvString> {
         let ch = ch.as_ref()?;
         self.ca
             .get(ch, DBR_STRING, 1, secs)
-            .map(|s| bounded(&value_string(&s.value), PVNAME_STRINGSZ))
+            .map(|s| bounded(value_string(&s.value), PVNAME_STRINGSZ))
     }
 
     /// `proc_scan_pxnv`.
     fn proc_scan_pxnv(&mut self, scan: usize, i: usize, val: i16) {
         let p = &mut self.scans[scan].pos[i];
         p.pxnv = val;
-        p.pxpv.clear();
-        p.pxds.clear();
-        p.pxeu.clear();
+        p.pxpv = PvString::new();
+        p.pxds = PvString::new();
+        p.pxeu = PvString::new();
         self.chans[scan].pxds[i] = None;
         self.chans[scan].pxeu[i] = None;
         if val == XXNV_OK {
@@ -2050,9 +2046,9 @@ impl Task {
     fn proc_scan_rxnv(&mut self, scan: usize, i: usize, val: i16) {
         let p = &mut self.scans[scan].pos[i];
         p.rxnv = val;
-        p.rxpv.clear();
-        p.rxds.clear();
-        p.rxeu.clear();
+        p.rxpv = PvString::new();
+        p.rxds = PvString::new();
+        p.rxeu = PvString::new();
         self.chans[scan].rxds[i] = None;
         self.chans[scan].rxeu[i] = None;
         match self.get_name(&self.chans[scan].rxpv[i], 0.5) {
@@ -2087,9 +2083,9 @@ impl Task {
         let mpts = self.scans[scan].mpts.max(0) as usize;
         let d = &mut self.scans[scan].det[i];
         d.dxnv = val;
-        d.dxpv.clear();
-        d.dxds.clear();
-        d.dxeu.clear();
+        d.dxpv = PvString::new();
+        d.dxds = PvString::new();
+        d.dxeu = PvString::new();
         self.chans[scan].dxds[i] = None;
         self.chans[scan].dxeu[i] = None;
         if val == XXNV_OK {
@@ -2127,16 +2123,16 @@ impl Task {
         // presume NOT linked to another sscan record
         t.txsc = 1;
         t.txnv = val;
-        t.txpv.clear();
-        t.txpv_rec.clear();
+        t.txpv = PvString::new();
+        t.txpv_rec = PvString::new();
         if val == XXNV_OK {
             match self.get_name(&self.chans[scan].txpv[i], 2.0) {
                 None => debug!(2, "Unable to get {}.T{}PV\n", self.scans[scan].name, i + 1),
                 Some(pv) => {
                     let t = &mut self.scans[scan].trg[i];
-                    let rec = record_part(&pv).to_string();
-                    t.txsc = i16::from(&pv[rec.len()..] != ".EXSC");
-                    t.txpv_rec = rec;
+                    let rec = record_part(&pv);
+                    t.txsc = i16::from(&pv.as_bytes()[rec.len()..] != b".EXSC");
+                    t.txpv_rec = rec.into();
                     t.txpv = pv;
                 }
             }
@@ -2146,7 +2142,7 @@ impl Task {
     }
 
     /// `remount_file_system` (the non-vxWorks branch: nothing to mount).
-    fn remount_file_system(&mut self, filesystem: &str) {
+    fn remount_file_system(&mut self, filesystem: &PvString) {
         self.mounted = false;
         self.save_status = STATUS_ACTIVE_FS_ERROR;
         // reset the subdirectory to ""
@@ -2158,7 +2154,8 @@ impl Task {
             );
         }
         self.mounted = true;
-        self.server_pathname = bounded(&format!("{filesystem}/"), COMPONENT_STRING_SIZE);
+        self.server_pathname = [filesystem.as_bytes(), b"/"].concat();
+        self.server_pathname.truncate(COMPONENT_STRING_SIZE - 1);
         self.server_subdir = self.server_pathname.len();
         let msg = if !check_rw_permission(&self.server_pathname) {
             "RW permission denied !!!"
@@ -2172,9 +2169,10 @@ impl Task {
     }
 
     /// `proc_file_subdir`.
-    fn proc_file_subdir(&mut self, subdir: &str) {
+    fn proc_file_subdir(&mut self, subdir: &PvString) {
         if self.mounted {
             // the new directory differs from the previous one
+            let subdir = subdir.as_bytes();
             if subdir == self.local_subdir {
                 return;
             }
@@ -2182,13 +2180,13 @@ impl Task {
             self.save_status = STATUS_ACTIVE_FS_ERROR;
             self.server_pathname.truncate(self.server_subdir);
             self.local_subdir.clear();
-            for part in subdir.split('/').filter(|p| !p.is_empty()) {
-                let part = part.replace(' ', "_");
-                self.server_pathname.push_str(&part);
-                self.local_subdir.push_str(&part);
+            for part in subdir.split(|&c| c == b'/').filter(|p| !p.is_empty()) {
+                let part = part.iter().map(|&c| if c == b' ' { b'_' } else { c });
+                self.server_pathname.extend(part.clone());
+                self.local_subdir.extend(part);
                 let _ = mkdir_0775(&self.server_pathname);
-                self.server_pathname.push('/');
-                self.local_subdir.push('/');
+                self.server_pathname.push(b'/');
+                self.local_subdir.push(b'/');
             }
             let path = self.server_pathname.clone();
             let msg = if file_status(&path).is_err() {
@@ -2217,7 +2215,7 @@ impl Task {
             let mut chain = Vec::new();
             let mut cur = Some(i);
             while let Some(c) = cur {
-                chain.push(self.scans[c].name.as_str());
+                chain.push(self.scans[c].name.as_str_lossy());
                 cur = self.scans[c].nxt;
             }
             out += &format!("scan   : {}\n", s.name);
@@ -2478,21 +2476,22 @@ fn fetch_arrays(ca: &Ca, c: &ScanChans, s: &mut Scan) -> bool {
 }
 
 /// `mkdir(path, 0775)`.
-fn mkdir_0775(path: &str) -> std::io::Result<()> {
+fn mkdir_0775(name: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().mode(0o775).create(path)
+        std::fs::DirBuilder::new().mode(0o775).create(path(name))
     }
     #[cfg(not(unix))]
-    std::fs::DirBuilder::new().create(path)
+    std::fs::DirBuilder::new().create(path(name))
 }
 
-/// `checkRWpermission`: create and remove a `rix_` file in `path`.
-fn check_rw_permission(path: &str) -> bool {
-    let mut tmp = bounded(&format!("{path}/rix_"), 100);
+/// `checkRWpermission`: create and remove a `rix_` file in `dir`.
+fn check_rw_permission(dir: &[u8]) -> bool {
+    let mut tmp = [dir, b"/rix_"].concat();
+    tmp.truncate(99);
     while file_status(&tmp).is_ok() && tmp.len() < 100 {
-        tmp.push('_');
+        tmp.push(b'_');
     }
     if file_status(&tmp).is_ok() {
         return false;
@@ -2502,19 +2501,19 @@ fn check_rw_permission(path: &str) -> bool {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(&tmp);
+        .open(path(&tmp));
     if created.is_err() || file_status(&tmp).is_err() {
         return false;
     }
-    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(path(&tmp));
     true
 }
 
 /// The `[scanRecord]` and `[extraPV]` entries of a req file, as
 /// `initSaveDataTask` reads them.
 #[cfg(test)]
-fn req_entries(path: &str, macros: &str) -> (Vec<String>, Vec<(String, String)>) {
-    let mut rf = ReqFile::open(path, Some(macros)).unwrap();
+fn req_entries(path: &str, macros: &str) -> (Vec<PvString>, Vec<(PvString, PvString)>) {
+    let mut rf = ReqFile::open(path, macros).unwrap();
     let mut scans = Vec::new();
     let mut extra = Vec::new();
     if rf.goto_section("scanRecord") {
@@ -2538,7 +2537,7 @@ fn req_entries(path: &str, macros: &str) -> (Vec<String>, Vec<(String, String)>)
             let desc = if rf.current() == Some(b'"') {
                 rf.read_string(PVNAME_STRINGSZ)
             } else {
-                String::new()
+                PvString::new()
             };
             if n == 0 && desc.is_empty() {
                 rf.read_char();
@@ -2551,8 +2550,8 @@ fn req_entries(path: &str, macros: &str) -> (Vec<String>, Vec<(String, String)>)
     (scans, extra)
 }
 
-fn arg_str(args: &[ArgValue], i: usize) -> String {
-    sval(args, i).map_or_else(String::new, |s| s.to_str_lossy().into_owned())
+fn arg_str(args: &[ArgValue], i: usize) -> PvString {
+    sval(args, i).map_or_else(PvString::new, |s| s.as_bytes().into())
 }
 
 /// `saveDataRegistrar`: the seven commands and three variables.
@@ -2571,8 +2570,8 @@ pub fn register_save_data() {
         "",
         |args: &[ArgValue], ctx: &CommandContext| -> CommandResult {
             save_data_init(
-                &arg_str(args, 0),
-                &arg_str(args, 1),
+                arg_str(args, 0),
+                arg_str(args, 1),
                 ctx.db().ca_client(),
                 ctx.bridge().clone(),
             );
@@ -2584,7 +2583,7 @@ pub fn register_save_data() {
         vec![s("name")],
         "",
         |args: &[ArgValue], ctx: &CommandContext| -> CommandResult {
-            ctx.print_bytes(save_data_print_scan_info(&arg_str(args, 0)).as_bytes());
+            ctx.print_bytes(save_data_print_scan_info(&arg_str(args, 0).as_str_lossy()).as_bytes());
             Ok(CommandOutcome::Continue)
         },
     ));
@@ -2675,8 +2674,8 @@ mod tests {
         assert_eq!(
             extra,
             [
-                ("x:a".to_string(), "desc a".to_string()),
-                ("x:b".to_string(), String::new())
+                ("x:a".into(), "desc a".into()),
+                ("x:b".into(), PvString::new())
             ]
         );
     }
@@ -2696,10 +2695,10 @@ mod tests {
     #[test]
     fn rw_permission_leaves_no_file() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(check_rw_permission(dir.path().to_str().unwrap()));
+        assert!(check_rw_permission(dir.path().to_str().unwrap().as_bytes()));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         assert!(!check_rw_permission(
-            dir.path().join("missing").to_str().unwrap()
+            dir.path().join("missing").to_str().unwrap().as_bytes()
         ));
     }
 
@@ -2988,7 +2987,10 @@ mod tests {
         use epics_base_rs::server::ioc_builder::IocBuilder;
 
         let (db, _) = IocBuilder::new()
-            .db_string("record(ao, \"X\") {}\n", &std::collections::HashMap::new())
+            .db_string(
+                "record(ao, \"X\") {}\nrecord(stringin, \"N\") {}\n",
+                &std::collections::HashMap::new(),
+            )
             .unwrap()
             .build()
             .await
@@ -3002,7 +3004,7 @@ mod tests {
         let (done, ran) = oneshot::channel::<()>();
         let thread = std::thread::spawn(move || {
             let _done = done;
-            let mut t = Task::new(ca, String::new(), String::new());
+            let mut t = Task::new(ca, PvString::new(), PvString::new());
             t.basename = "t_".into();
             for name in ["outer", "inner"] {
                 let mut s = Scan::new(name);
@@ -3180,8 +3182,8 @@ mod tests {
             assert!(after.values().all(|v| v == b"kept"));
 
             let long = ["a".repeat(200), "b".repeat(200)].join("/");
-            t.dispatch(Msg::FileSubdir(long.clone()));
-            t.basename = "c".repeat(120);
+            t.dispatch(Msg::FileSubdir(long.as_str().into()));
+            t.basename = "c".repeat(120).into();
             t.run(1, 1, 5.0);
             t.run(1, 2, 6.0);
             assert_eq!(files(&dir.path().join(long)).len(), 2);
@@ -3361,6 +3363,56 @@ mod tests {
             assert_eq!([&p.pxpv, &p.pxds, &p.pxeu], ["X", "the x", "X"]);
             assert_eq!([&p.rxpv, &p.rxds, &p.rxeu], ["X", "the x", "X"]);
             assert_eq!([&d.dxpv, &d.dxds, &d.dxeu], ["X", "the x", "X"]);
+        })
+        .await;
+    }
+
+    /// Latin-1, as a C IOC's screens and files have it, is not UTF-8.
+    #[epics_base_rs::epics_test]
+    async fn text_is_saved_byte_for_byte() {
+        on_task_thread(|t| {
+            let chan = |t: &Task, name: &str| {
+                let ch = t.ca.search(name);
+                t.ca.pend(&[ch.as_ref()], 5.0);
+                ch
+            };
+            let put = |t: &Task, ch: &Option<Chan>, text: &[u8]| {
+                t.ca.put(ch.as_ref(), EpicsValue::String(PvString::from_bytes(text)));
+            };
+            let name = chan(t, "N");
+            put(t, &name, b"X");
+            put(t, &chan(t, "X.DESC"), b"moved 5 \xb5m");
+            put(t, &chan(t, "X.EGU"), b"\xb5m");
+            t.chans[1].pxpv[0] = name.clone();
+            t.filename_ch = name.clone();
+            let (scan, i, val) = (1, 0, XXNV_OK);
+            t.dispatch(Msg::Pxnv { scan, i, val });
+
+            let dir = tempfile::tempdir().unwrap();
+            t.directory(dir.path());
+            // as the monitor of [basename] gives it, "p_" for a file system
+            // that takes UTF-8 names only
+            let base = if cfg!(target_os = "linux") {
+                b"\xb5_"
+            } else {
+                b"p_"
+            };
+            let text = EpicsValue::CharArray([base.as_slice(), b"\0"].concat().into());
+            let text = bounded(value_string(&text), COMPONENT_STRING_SIZE);
+            t.dispatch(Msg::FileBasename(text));
+            t.run(1, 7, 1.0);
+
+            let fname = [base.as_slice(), b"0007.mda"].concat();
+            let file = std::fs::read_dir(dir.path()).unwrap().next().unwrap();
+            let file = file.unwrap();
+            assert_eq!(file.file_name().as_encoded_bytes(), fname);
+            let v = t.ca.get(name.as_ref().unwrap(), DBR_STRING, 1, 5.0);
+            assert_eq!(v.unwrap().value, EpicsValue::String(fname.into()));
+            let mda = std::fs::read(file.path()).unwrap();
+            for text in [b"moved 5 \xb5m".as_slice(), b"\0\0\0\x02\xb5m"] {
+                let found = mda.windows(text.len()).any(|w| w == text);
+                assert!(found, "{}", text.escape_ascii());
+            }
         })
         .await;
     }

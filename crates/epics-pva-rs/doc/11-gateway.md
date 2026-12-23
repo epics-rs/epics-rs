@@ -178,8 +178,9 @@ parser refuses (a bad escape, an octal escape past `\377`, a group name
 no grant defines) loads, as in p4p, which raises expanding it: a name its
 rule wins is refused, with a warning naming the line when the file loads.
 p4p then also bans the client's host for a while; this gateway bans
-nothing. A line without an ASL gets 0, and a malformed line refuses the file, as in
-p4p. So does a pattern the `regex` crate cannot match as Python does:
+nothing. A line without an ASL gets 0, and an ACF rule of a lower level than
+its name's grants nothing, as in C; p4p compares no levels. A malformed line
+refuses the file, as in p4p. So does a pattern the `regex` crate cannot match as Python does:
 lookaround, backreferences, conditional and atomic
 groups, possessive repeats, `\N{...}`, `\b`/`\B` outside `(?a:...)`,
 `(?a:...)` ignoring case, a global `(?flags)` (p4p's joined pattern
@@ -223,13 +224,76 @@ p4p loads it, as the `regex` crate cannot match it as Python does. Search
 and channel
 creation match against the client's address, so `DENY FROM host`
 withholds a name from that host only; host names resolve when the file
-loads. `ALIAS` maps the downstream name to the upstream name for every
+loads. A name there stands for the first IPv4 address `gethostbyname`
+gives, as in p4p: a client on another IPv4 address of that host or over
+IPv6 is not refused, and an IPv6 address there refuses the file. To keep
+every address of a host out, let in the hosts you want by a `HAG` in the
+ACF instead. `ALIAS` maps the downstream name to the upstream name for every
 operation, and the upstream cache is keyed by the upstream name. A
 refused name never opens an upstream channel. Before any pvlist reads a
 name, with a pvlist or without, the gateway refuses an empty name and one
 holding a newline, a deliberate deviation: no EPICS name carries either,
 and p4p's answers for them turn on its regex quirks (the pattern it joins
 from no `DENY`, a single grant's empty match, `$` before a final newline).
+
+The ACF is C's, and its rules also take p4p's words:
+
+| rule | grants |
+|------|--------|
+| `READ` | GET and MONITOR |
+| `PUT` | PUT, and reads |
+| `RPC` | RPC, and reads |
+| `WRITE` | PUT and RPC, and reads |
+| `UNCACHED` | nothing by itself: `asTest` reports it, but `record._options.cache` false still shares the upstream subscription |
+
+What the matching rules grant adds up. The `control_acf` takes the same
+words, a control RPC needing `RPC` or `WRITE`. Every other server and the
+CA gateway ignore a rule with `PUT`, `RPC` or `UNCACHED`, as C does.
+
+In a rule with `PUT`, `RPC` or `UNCACHED` every clause must hold, as in
+p4p: `UAG(ops) UAG(beamline)` asks for a user in both groups,
+`UAG(ops,beamline)` for one in either. A rule with one of C's words takes
+the names of all its `UAG`s as one list, and so of its `HAG`s, and only
+its last `CALC`, as C does.
+
+A `CALC` in a rule with `PUT`, `RPC` or `UNCACHED` is a Python expression,
+as in p4p, and holds from 0.5 up; `CALC("0<A<10")` is true between the two.
+It may have numbers, `A` to `U`, `+ - * / // % **`, `& | ^ ~ << >>`,
+comparisons, `and`, `or`, `not`, parentheses, `True`, `False`, `abs`, `min`,
+`max` and `round` of one number. One with anything else, C's `&&` and `=`
+among them, or longer than 4096 bytes grants nothing and is logged; so does
+one for which Python would raise or whose whole numbers pass 64 bits,
+unlogged. An input counts with its
+last value whatever its alarm, and as 0 while it is not connected or its
+value is no number. In a rule with one of C's words `CALC` is C's: a result
+of 1 holds, and an input that is `INVALID`, not connected or no number makes
+it false.
+
+A `UAG` or `HAG` must be defined above a rule with one of C's words that
+names it, as in C. A rule with `PUT`, `RPC` or `UNCACHED` takes groups from
+anywhere in the file, as p4p does; one that is defined nowhere has no
+members, which is logged.
+
+A `HAG` lists hosts by address or by name, and a client matches by the
+address it connects from, never by a name it claims. The gateway resolves
+the names when it loads the file, at start and at `<prefix>:reload`, and not
+again until the next load, as p4p does. A name stands for the host's IPv4
+addresses alone, as in p4p and C, and matches each of them. To let in a
+client that connects over IPv6, write its address in the `HAG`. The load
+waits 10 s for the names; one without an IPv4 address by then matches
+nobody, which is logged, and the file still loads.
+
+Reads differ from p4p, whose gateway lets every client read each name the
+pvlist admits and accepts `READ` for compatibility alone. Here a client no
+rule lets read gets no GET or MONITOR, as from an IOC with that ACF. To
+have p4p's reads, add this line to each ASG:
+
+```text
+RULE(1,READ)
+```
+
+A load logs one line naming the groups without a rule that lets every
+client read.
 
 A PUT granted by an ACF `TRAPWRITE` rule writes one line in p4p's
 format (`pvxs_gw.cpp`) before it is forwarded, with `-> value` when the
@@ -245,7 +309,8 @@ operation. A new load reaches the access check only once every input has
 its first reading or 4 s have passed, as C `gateAsCa` waits. Until then
 searches and channel creations wait and existing channels keep the
 previous policy, so no client is refused by a `CALC` rule over an input
-not yet read.
+not yet read. A `control_acf` has no client: no `CALC` that reads an input
+holds there.
 
 `<prefix>:reload`, writable when `control_acf` is set, re-reads the ACF
 and the pvlist together; a `path` argument replaces the ACF path. Both

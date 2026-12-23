@@ -26,8 +26,9 @@
 //! `autoaddrlist` / `serverport` / `bcastport`), and a `servers` array
 //! (each selecting named `clients`, with `interface` / `addrlist` /
 //! `autoaddrlist` / `serverport` / `bcastport` / `control_prefix`).
-//! A server also takes p4p's `access` (ACF) and `pvlist` files and a
-//! `putlog` file, each relative to the config file; `-C` reads them too.
+//! A server also takes p4p's `access` (ACF) and `pvlist` files, a `putlog`
+//! file, and the control PVs' `control_acf` and `control_reload_acf`, each
+//! relative to the config file; `-C` reads every one startup reads.
 //! Clients and servers take p4p's `EPICS_PVA*` keys as pvxs settings and a
 //! server p4p's `ignoreaddr`; every key that configures nothing warns.
 //! Its p4p `statusprefix` serves the gateway's status PVs under that prefix,
@@ -63,6 +64,17 @@
 //! extension. p4p's version 2 also takes a JSON list of such strings
 //! (`gw.py:563-587`); the entries join into one list for one server,
 //! where p4p starts one server per entry.
+//!
+//! In both modes the TLS settings come from the environment, as those of any
+//! other PVA server and client: `EPICS_PVAS_TLS_KEYCHAIN`,
+//! `EPICS_PVAS_TLS_PORT` and `EPICS_PVAS_TLS_OPTIONS` for the downstream
+//! servers, `EPICS_PVA_TLS_KEYCHAIN` for the upstream clients. A server
+//! variable that is unset takes its `EPICS_PVA_TLS_*` form, so a client
+//! keychain with a server certificate also turns the servers' TLS on; an
+//! empty `EPICS_PVAS_TLS_KEYCHAIN` keeps it off. A keychain that does not
+//! load, or `disable_plaintext=true` on a server without one, fails startup
+//! and `-C`. Of several servers on one address the first gets the TLS port,
+//! unless an entry's own port is the same, and each other a free one.
 
 // On `exec_backend` this program's `main` refuses instead of running, so
 // everything below it is unreachable in that configuration by construction.
@@ -72,7 +84,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -85,13 +97,15 @@ use serde::Deserialize;
 #[cfg(tokio_backend)]
 use epics_base_rs::runtime::task::Period;
 #[cfg(tokio_backend)]
+use epics_base_rs::server::shutdown_signal::{self, ShutdownSignal};
+#[cfg(tokio_backend)]
 use epics_bridge_rs::putlog::PutLog;
 #[cfg(tokio_backend)]
 use epics_bridge_rs::pva_gateway::{
     GatewayPolicy, MultiTenantPvaGateway, MultiTenantPvaGatewayBuilder, PolicyFiles, PvaGateway,
     PvaGatewayConfig,
 };
-use epics_pva_rs::client::{PvaClient, PvaClientBuilder};
+use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::server_native::PvaServerConfig;
 
 #[derive(Parser, Debug)]
@@ -195,8 +209,8 @@ struct ClientSpec {
     provider: String,
     addrlist: Option<String>,
     autoaddrlist: Option<bool>,
-    serverport: Option<u16>,
-    bcastport: Option<u16>,
+    serverport: Option<Port>,
+    bcastport: Option<Port>,
     #[serde(flatten)]
     other: BTreeMap<String, serde_json::Value>,
 }
@@ -211,14 +225,14 @@ struct ServerSpec {
     autoaddrlist: Option<bool>,
     /// p4p: the peers whose searches and connections are dropped.
     ignoreaddr: Option<AddrList>,
-    serverport: Option<u16>,
-    bcastport: Option<u16>,
+    serverport: Option<Port>,
+    bcastport: Option<Port>,
     #[serde(default)]
     control_prefix: Option<String>,
     /// B6 (gateway-rs extension): ACF file gating the writable control
     /// RPCs (`<prefix>:flush` / `:drop` / `:reload`). Absent ⇒ the
     /// writable control surface stays closed; destructive controls are
-    /// opt-in. Only meaningful with `control_prefix`.
+    /// opt-in. Read only with `control_prefix`.
     #[serde(default)]
     control_acf: Option<String>,
     /// B6 (gateway-rs extension): default ACF path the `:reload` RPC
@@ -283,7 +297,7 @@ const SERVER_SETTINGS: &[&[&str]] = &[
 ];
 
 /// pvxs client `_fromDefs` settings (`config.cpp:556-599`) but
-/// `EPICS_PVA_INTF_ADDR_LIST`, which `PvaClientBuilder` cannot take.
+/// `EPICS_PVA_INTF_ADDR_LIST`, which `PvaClient::builder` cannot take.
 const CLIENT_BCAST_PORT: &[&str] = &["EPICS_PVA_BROADCAST_PORT"];
 const CLIENT_SERVER_PORT: &[&str] = &["EPICS_PVA_SERVER_PORT", "EPICS_PVAS_SERVER_PORT"];
 const CLIENT_ADDR_LIST: &[&str] = &["EPICS_PVA_ADDR_LIST"];
@@ -422,7 +436,6 @@ fn omitted_autoaddrlist(version: u32) -> &'static str {
 /// port is left to the environment, as p4p's client reads it.
 fn client_defs(c: &ClientSpec, version: u32) -> Defs {
     let v1 = |port| (version != 2).then_some(port);
-    let port = |p: Option<u16>| p.map(|p| p.to_string());
     let mut d = Defs::default();
     d.set(
         "EPICS_PVA_ADDR_LIST",
@@ -438,9 +451,9 @@ fn client_defs(c: &ClientSpec, version: u32) -> Defs {
         auto,
         auto_default,
     );
-    let bcast = port(c.bcastport);
+    let bcast = c.bcastport.map(Port::text);
     d.set("EPICS_PVA_BROADCAST_PORT", "bcastport", bcast, v1("5076"));
-    let server = port(c.serverport);
+    let server = c.serverport.map(Port::text);
     d.set("EPICS_PVA_SERVER_PORT", "serverport", server, v1("5075"));
     d.pass_through(&c.other, CLIENT_PASS_THROUGH);
     d
@@ -448,7 +461,6 @@ fn client_defs(c: &ClientSpec, version: u32) -> Defs {
 
 /// p4p's server settings (`gw.py:610-622`).
 fn server_defs(s: &ServerSpec, version: u32) -> Defs {
-    let port = |p: Option<u16>| p.map(|p| p.to_string());
     let mut d = Defs::default();
     // One server for every entry, where p4p starts one per entry and drops
     // `addrlist`: one GUID keeps beacons to `addrlist` from flapping.
@@ -478,13 +490,13 @@ fn server_defs(s: &ServerSpec, version: u32) -> Defs {
     d.set(
         "EPICS_PVAS_BROADCAST_PORT",
         "bcastport",
-        port(s.bcastport),
+        s.bcastport.map(Port::text),
         None,
     );
     d.set(
         "EPICS_PVAS_SERVER_PORT",
         "serverport",
-        port(s.serverport),
+        s.serverport.map(Port::text),
         None,
     );
     d.pass_through(&s.other, SERVER_PASS_THROUGH);
@@ -502,6 +514,42 @@ fn other_key_warnings(
         .filter(|key| !pass_through.is_some_and(|p| key.starts_with(p)))
         .map(|key| format!("Warning: {entry}unknown key '{key}', ignored"))
         .collect()
+}
+
+/// A port key: a number, or the text p4p's `str(..)` accepts in its place.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(try_from = "PortKey")]
+struct Port(u16);
+
+#[derive(Deserialize)]
+#[serde(untagged, expecting = "a port number, or one in a string")]
+enum PortKey {
+    Number(u64),
+    Text(String),
+}
+
+impl TryFrom<PortKey> for Port {
+    type Error = String;
+
+    fn try_from(key: PortKey) -> Result<Self, String> {
+        let (port, given) = match key {
+            PortKey::Number(port) => (port, port.to_string()),
+            PortKey::Text(text) => {
+                let port = epics_pva_rs::pvdata::convert::parse_to_u64(&text)
+                    .map_err(|e| format!("port '{text}': {e}"))?;
+                (port, text)
+            }
+        };
+        u16::try_from(port)
+            .map(Self)
+            .map_err(|_| format!("port '{given}' is not in 0 to 65535"))
+    }
+}
+
+impl Port {
+    fn text(self) -> String {
+        self.0.to_string()
+    }
 }
 
 /// A server's `interface` or `ignoreaddr`: one address list string, or a
@@ -701,30 +749,76 @@ fn validate(cfg: &GatewayConfigFile) -> Result<(), String> {
     Ok(())
 }
 
-/// A valid config and what it starts, in its order: each client's builder
-/// and each server's config, refused here exactly as startup would refuse
-/// them.
+/// A valid config and what it starts, in its order: each client, which
+/// opens no socket until it is used, and each server's config, refused here
+/// exactly as startup would refuse them.
 struct Plan<'a> {
     cfg: &'a GatewayConfigFile,
-    clients: Vec<PvaClientBuilder>,
+    clients: Vec<PvaClient>,
     servers: Vec<PvaServerConfig>,
 }
 
 fn plan(cfg: &GatewayConfigFile) -> Result<Plan<'_>, String> {
     validate(cfg)?;
+    let clients = cfg
+        .clients
+        .iter()
+        .map(|c| upstream_client(c, cfg.version))
+        .collect::<Result<_, _>>()?;
+    let mut servers = cfg
+        .servers
+        .iter()
+        .map(|s| downstream_config(s, cfg.version))
+        .collect::<Result<Vec<_>, _>>()?;
+    give_way_with_tls_ports(&cfg.servers, &mut servers)?;
     Ok(Plan {
         cfg,
-        clients: cfg
-            .clients
-            .iter()
-            .map(|c| upstream_client(c, cfg.version))
-            .collect::<Result<_, _>>()?,
-        servers: cfg
-            .servers
-            .iter()
-            .map(|s| downstream_config(s, cfg.version))
-            .collect::<Result<_, _>>()?,
+        clients,
+        servers,
     })
+}
+
+/// Give each server whose TLS port another listener of `servers` has, on an
+/// address they share, port 0 instead: one the system picks and its search
+/// replies name. The environment has one TLS port for all of them, and
+/// without this the server started first takes it, even where it is the port
+/// a later entry asks for, whose clients then reach the wrong server.
+fn give_way_with_tls_ports(
+    entries: &[ServerSpec],
+    servers: &mut [PvaServerConfig],
+) -> Result<(), String> {
+    let shared = |a: &SocketAddr, b: &SocketAddr| {
+        let wildcard = a.ip().is_unspecified() || b.ip().is_unspecified();
+        a.port() != 0 && a.port() == b.port() && (a.ip() == b.ip() || wildcard)
+    };
+    let mut taken = Vec::new();
+    let mut tls = Vec::new();
+    for (entry, config) in entries.iter().zip(&*servers) {
+        let listeners = |config: &PvaServerConfig| {
+            config
+                .tcp_listeners()
+                .map_err(|e| format!("server '{}': {e}", entry.name))
+        };
+        let plaintext = listeners(&PvaServerConfig {
+            tls: None,
+            ..config.clone()
+        })?;
+        tls.push(listeners(config)?.split_off(plaintext.len()));
+        taken.extend(plaintext);
+    }
+    for ((entry, config), tls) in entries.iter().zip(servers).zip(tls) {
+        if tls.iter().any(|a| taken.iter().any(|b| shared(a, b))) {
+            config.tls_port = 0;
+            epics_base_rs::stderr_println!(
+                "Warning: server '{}': another listener of this config has its TLS port, \
+                 so it serves TLS on a free one",
+                entry.name
+            );
+        } else {
+            taken.extend(tls);
+        }
+    }
+    Ok(())
 }
 
 /// pvxs takes every definition as text, and p4p fails on any other.
@@ -744,8 +838,9 @@ fn pass_through_is_text(
 
 /// The downstream server config for one `servers` entry: its
 /// [`server_defs`] read as pvxs server `_fromDefs` reads them
-/// (`config.cpp:398-436`), without the environment, as p4p's gateway
-/// server (`useenv=False`). `EPICS_PVAS_INTF_ADDR_LIST` is a single IPv4
+/// (`config.cpp:398-436`), without the environment but for the TLS
+/// settings, which no key gives; p4p's gateway server (`useenv=False`)
+/// takes none of it. `EPICS_PVAS_INTF_ADDR_LIST` is a single IPv4
 /// address in pva2pva's pvAccessCPP (`serverContext.cpp:122-128`), a list
 /// here as in pvxs, resolved, sorted and refused exactly as the env list
 /// is. An invalid port, bool or timeout is refused where pvxs logs it and
@@ -781,6 +876,9 @@ fn downstream_config(s: &ServerSpec, version: u32) -> Result<PvaServerConfig, St
         config.idle_timeout = timeout;
         config.send_timeout = timeout;
     }
+    let tls = |e: std::io::Error| err(e.to_string());
+    let config = config.with_tls_env().map_err(tls)?;
+    config.check_tls_is_served(true).map_err(tls)?;
     Ok(config)
 }
 
@@ -790,7 +888,7 @@ fn downstream_config(s: &ServerSpec, version: u32) -> Result<PvaServerConfig, St
 /// `addrlist` is the UDP SEARCH destination list on the broadcast port,
 /// not TCP name servers (`gwmain.cpp:141-144`, `search_engine.rs`
 /// `ClientSearchConfig`).
-fn upstream_client(c: &ClientSpec, version: u32) -> Result<PvaClientBuilder, String> {
+fn upstream_client(c: &ClientSpec, version: u32) -> Result<PvaClient, String> {
     let err = |e: String| format!("client '{}': {e}", c.name);
     let defs = client_defs(c, version);
     let mut builder = PvaClient::builder();
@@ -824,7 +922,7 @@ fn upstream_client(c: &ClientSpec, version: u32) -> Result<PvaClientBuilder, Str
     if let Some(timeout) = defs.timeout(CONN_TMO).map_err(err)? {
         builder = builder.tcp_timeout(timeout);
     }
-    Ok(builder)
+    builder.try_build().map_err(|e| err(e.to_string()))
 }
 
 /// A file key's path: absent or empty is no file, and a relative path is
@@ -836,13 +934,23 @@ fn server_file(key: &Option<String>, config_dir: &Path) -> Option<PathBuf> {
         .map(|p| config_dir.join(p))
 }
 
-/// Read every server's `access` and `pvlist` files and open its put log,
-/// in `cfg.servers` order. Servers naming one put log path share one writer.
+/// What one server's file keys name, resolved by [`server_file`].
 #[cfg(tokio_backend)]
-async fn load_server_policies(
+struct ServerFiles {
+    policy: GatewayPolicy,
+    putlog: Option<Arc<PutLog>>,
+    control_acf: Option<String>,
+    control_reload_acf: Option<String>,
+}
+
+/// Read every server's `access`, `pvlist` and `control_acf` files and open
+/// its put log, in `cfg.servers` order. Servers naming one put log path share
+/// one writer.
+#[cfg(tokio_backend)]
+async fn load_server_files(
     cfg: &GatewayConfigFile,
     config_dir: &Path,
-) -> Result<Vec<(GatewayPolicy, Option<Arc<PutLog>>)>, String> {
+) -> Result<Vec<ServerFiles>, String> {
     let mut putlogs: std::collections::HashMap<PathBuf, Arc<PutLog>> =
         std::collections::HashMap::new();
     let mut out = Vec::with_capacity(cfg.servers.len());
@@ -854,13 +962,32 @@ async fn load_server_policies(
                 s.name
             );
         }
+        let err = |e: &dyn std::fmt::Display| format!("server '{}': {e}", s.name);
         let files = PolicyFiles {
             access: server_file(&s.access, config_dir),
             pvlist: server_file(&s.pvlist, config_dir),
         };
-        let policy = GatewayPolicy::load(files)
-            .await
-            .map_err(|e| format!("server '{}': {e}", s.name))?;
+        let policy = GatewayPolicy::load(files).await.map_err(|e| err(&e))?;
+        let control_file = |key: &Option<String>| {
+            server_file(key, config_dir)
+                .filter(|_| control_prefix(s).is_some())
+                .map(|path| {
+                    path.into_os_string()
+                        .into_string()
+                        .map_err(|path| err(&format!("path {path:?} is not UTF-8")))
+                })
+                .transpose()
+        };
+        let control_acf = control_file(&s.control_acf)?;
+        if let Some(path) = &control_acf {
+            let files = PolicyFiles {
+                access: Some(path.into()),
+                pvlist: None,
+            };
+            GatewayPolicy::load(files)
+                .await
+                .map_err(|e| err(&format!("control_acf: {e}")))?;
+        }
         let putlog = server_file(&s.putlog, config_dir).map(|path| {
             Arc::clone(
                 putlogs
@@ -868,13 +995,24 @@ async fn load_server_policies(
                     .or_insert_with(|| Arc::new(PutLog::new(path))),
             )
         });
-        out.push((policy, putlog));
+        out.push(ServerFiles {
+            policy,
+            putlog,
+            control_acf,
+            control_reload_acf: control_file(&s.control_reload_acf)?,
+        });
     }
     Ok(out)
 }
 
+/// The prefix of the control PVs `server` serves, if it serves them.
+#[cfg(tokio_backend)]
+fn control_prefix(server: &ServerSpec) -> Option<&str> {
+    server.control_prefix.as_deref().filter(|p| !p.is_empty())
+}
+
 /// Build (but do not run) the multi-tenant gateway `plan` describes, with
-/// `policies` from [`load_server_policies`].
+/// `files` from [`load_server_files`].
 ///
 /// `cleanup` / `connect` / `max_cache_entries` / `max_subscribers` are the
 /// gateway-rs knobs absent from the pva2pva JSON schema; they arrive already
@@ -888,7 +1026,7 @@ fn build_gateway(
     connect: Duration,
     max_cache_entries: usize,
     max_subscribers: usize,
-    policies: Vec<(GatewayPolicy, Option<Arc<PutLog>>)>,
+    files: Vec<ServerFiles>,
 ) -> Result<MultiTenantPvaGateway, String> {
     let mut builder = MultiTenantPvaGatewayBuilder::new()
         .cleanup_interval(cleanup)
@@ -901,25 +1039,17 @@ fn build_gateway(
     }
 
     for (c, client) in cfg.clients.iter().zip(plan.clients) {
-        builder = builder.add_upstream(c.name.clone(), Arc::new(client.build()));
+        builder = builder.add_upstream(c.name.clone(), Arc::new(client));
     }
 
-    for ((s, server_config), (policy, putlog)) in cfg.servers.iter().zip(plan.servers).zip(policies)
-    {
+    for ((s, server_config), files) in cfg.servers.iter().zip(plan.servers).zip(files) {
         let upstream_refs: Vec<&str> = s.clients.iter().map(String::as_str).collect();
-        let control_prefix = s.control_prefix.as_ref().filter(|p| !p.is_empty()).cloned();
-        let control_acf = s.control_acf.as_ref().filter(|p| !p.is_empty()).cloned();
-        let control_reload_acf = s
-            .control_reload_acf
-            .as_ref()
-            .filter(|p| !p.is_empty())
-            .cloned();
         builder = builder
             .add_downstream(
                 s.name.clone(),
                 server_config,
                 &upstream_refs,
-                control_prefix,
+                control_prefix(s).map(str::to_string),
             )
             // Top-level readOnly applies to every downstream (gwmain.cpp
             // sets the global `p2pReadOnly` at :117). No ACL / audit from
@@ -927,9 +1057,9 @@ fn build_gateway(
             .downstream_access(None, cfg.read_only, None)
             // B6: gate the writable control RPCs through the configured
             // control ACF (closed when absent); wire the `:reload`
-            // default path. Parse errors surface at `builder.start()`.
-            .downstream_control_acf(control_acf, control_reload_acf)
-            .downstream_policy(policy, putlog)
+            // default path.
+            .downstream_control_acf(files.control_acf, files.control_reload_acf)
+            .downstream_policy(files.policy, files.putlog)
             .downstream_get_holdoff(epics_base_rs::runtime::time::duration_from_secs(
                 s.getholdoff.unwrap_or(0.0).max(0.0),
             ));
@@ -981,7 +1111,7 @@ async fn run_from_config(
         }
     };
     let config_dir = path.parent().unwrap_or(Path::new(""));
-    let policies = match load_server_policies(&cfg, config_dir).await {
+    let files = match load_server_files(&cfg, config_dir).await {
         Ok(p) => p,
         Err(e) => {
             epics_base_rs::stderr_println!("pva-gateway-rs: {e}");
@@ -1002,7 +1132,7 @@ async fn run_from_config(
         connect,
         max_cache_entries,
         max_subscribers,
-        policies,
+        files,
     ) {
         Ok(g) => g,
         Err(e) => {
@@ -1076,8 +1206,8 @@ impl ResolvedConfig {
     /// CLI-derived downstream `server_config` and the env/CLI timeouts.
     /// `server_config` keeps `..PvaServerConfig::default()` (not the
     /// base's server config) so the existing flag-mode server defaults
-    /// are unchanged by this resolution.
-    fn into_flag_config(self, args: &Args) -> PvaGatewayConfig {
+    /// are unchanged by this resolution, but for the TLS settings.
+    fn into_flag_config(self, args: &Args) -> std::io::Result<PvaGatewayConfig> {
         // epics-base PR #205 IPv6 Stage 1: `PvaServerConfig::bind_ip` is
         // `IpAddr` so v4 and v6 bind addresses pass through unchanged.
         //
@@ -1093,15 +1223,21 @@ impl ResolvedConfig {
                 .unwrap_or_else(epics_pva_rs::config::env::server_broadcast_port),
             bind_ip: args.bind,
             ..PvaServerConfig::default()
-        };
-        PvaGatewayConfig {
+        }
+        .with_tls_env()?;
+        Ok(PvaGatewayConfig {
             server_config,
             cleanup_interval: self.cleanup,
             connect_timeout: self.connect,
             ..self.base
-        }
+        })
     }
 }
+
+/// How long the end of the process waits for a blocking call, such as a put
+/// log write, that has started.
+#[cfg(tokio_backend)]
+const SHUTDOWN_BOUND: Duration = Duration::from_secs(10);
 
 #[cfg(tokio_backend)]
 fn main() -> ExitCode {
@@ -1130,7 +1266,22 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(async_main(args))
+    let code = runtime.block_on(async {
+        tokio::select! {
+            biased;
+            () = shutdown_signal::recv(ShutdownSignal::Terminate) => {
+                tracing::info!("pva-gateway-rs: SIGTERM received");
+                ExitCode::SUCCESS
+            }
+            code = async_main(args) => code,
+        }
+    });
+    runtime.shutdown_timeout(SHUTDOWN_BOUND);
+    // SIGINT ends with 0, as p4p's gateway does.
+    if shutdown_signal::received() == Some(ShutdownSignal::Terminate) {
+        shutdown_signal::exit_if_received();
+    }
+    code
 }
 
 #[cfg(tokio_backend)]
@@ -1161,7 +1312,13 @@ async fn async_main(args: Args) -> ExitCode {
     }
 
     // Flag mode: one upstream client, one downstream server.
-    let cfg = resolved.into_flag_config(&args);
+    let cfg = match resolved.into_flag_config(&args) {
+        Ok(c) => c,
+        Err(e) => {
+            epics_base_rs::stderr_println!("pva-gateway-rs: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let reactor = epics_base_rs::runtime::task::Reactor::current()
         .expect("main is awaited on the daemon's runtime");
@@ -1235,7 +1392,7 @@ mod tests {
         assert!(!cfg.read_only);
         assert_eq!(cfg.clients.len(), 1);
         assert_eq!(cfg.servers.len(), 1);
-        assert_eq!(cfg.clients[0].serverport, Some(5085));
+        assert_eq!(cfg.clients[0].serverport, Some(Port(5085)));
         assert_eq!(cfg.servers[0].clients, vec!["theclient".to_string()]);
         validate(&cfg).expect("loopback.conf must validate");
     }
@@ -1515,7 +1672,7 @@ mod tests {
         for (version, ports) in [(1, (5076, 5075)), (2, (5196, 5195))] {
             let cfg = with_version(version);
             let client = upstream_client(&cfg.clients[0], version).unwrap();
-            let config = client.build().config();
+            let config = client.config();
             assert_eq!(
                 (config.udp_port, config.tcp_port),
                 ports,
@@ -1637,7 +1794,6 @@ mod tests {
         assert!(config_warnings(&cfg).is_empty());
         let config = upstream_client(&cfg.clients[0], cfg.version)
             .unwrap()
-            .build()
             .config();
         assert_eq!(
             config.name_servers,
@@ -1698,7 +1854,7 @@ mod tests {
         // Explicit --connect-timeout-secs: CLI overrides env/default.
         let args = Args::parse_from(["pva-gateway-rs", "--connect-timeout-secs", "9"]);
         let resolved = ResolvedConfig::from_args(&args);
-        let cfg = resolved.into_flag_config(&args);
+        let cfg = resolved.into_flag_config(&args).unwrap();
 
         assert!(
             cfg.read_only,
@@ -1746,7 +1902,6 @@ mod tests {
         let cfg = parse_config(LOOPBACK).expect("parse");
         let config = upstream_client(&cfg.clients[0], cfg.version)
             .unwrap()
-            .build()
             .config();
         assert_eq!((config.udp_port, config.tcp_port), (5086, 5085));
         assert_eq!(config.address_list, vec![interface_ep("127.0.0.1:5086")]);
@@ -1864,9 +2019,9 @@ mod tests {
         for s in &mut cfg.servers {
             s.interface = Some(AddrList::One("127.0.0.1".to_owned()));
             s.addrlist = None;
-            (s.serverport, s.bcastport) = (Some(0), Some(0));
+            (s.serverport, s.bcastport) = (Some(Port(0)), Some(Port(0)));
         }
-        let policies = load_server_policies(&cfg, Path::new("/nonexistent"))
+        let files = load_server_files(&cfg, Path::new("/nonexistent"))
             .await
             .expect("no policy file is named");
         let base = PvaGatewayConfig::default();
@@ -1877,7 +2032,7 @@ mod tests {
             base.connect_timeout,
             base.max_cache_entries,
             base.max_subscribers,
-            policies,
+            files,
         )
         .expect("gateway starts");
         let client = PvaClient::builder()
@@ -1936,12 +2091,12 @@ mod tests {
         let cfg = parse_config(LOOPBACK).expect("parse");
         let s = &cfg.servers[0];
         assert_eq!((&s.access, &s.pvlist, &s.putlog), (&None, &None, &None));
-        let policies = load_server_policies(&cfg, Path::new("/nonexistent"))
+        let files = load_server_files(&cfg, Path::new("/nonexistent"))
             .await
             .expect("no file is read");
-        assert_eq!(policies.len(), 1);
-        assert_eq!(policies[0].0.files(), &PolicyFiles::default());
-        assert!(policies[0].1.is_none());
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].policy.files(), &PolicyFiles::default());
+        assert!(files[0].putlog.is_none());
     }
 
     /// `-C` reads every client's and server's settings as startup does, so
@@ -1956,6 +2111,17 @@ mod tests {
             ("", "", ExitCode::SUCCESS),
             ("", r#","EPICS_PVA_CONN_TMO":"soon""#, ExitCode::FAILURE),
             ("", r#","EPICS_PVAS_SERVER_PORT":"x""#, ExitCode::FAILURE),
+            ("", r#","serverport":"x""#, ExitCode::FAILURE),
+            (r#","bcastport":70000"#, "", ExitCode::FAILURE),
+            (r#","bcastport":"70000""#, "", ExitCode::FAILURE),
+            ("", r#","serverport":"65536""#, ExitCode::FAILURE),
+            ("", r#","serverport":"65535""#, ExitCode::SUCCESS),
+            ("", r#","serverport":"-1""#, ExitCode::FAILURE),
+            (
+                r#","bcastport":"5086""#,
+                r#","serverport":"5085""#,
+                ExitCode::SUCCESS,
+            ),
             (
                 r#","EPICS_PVA_AUTO_ADDR_LIST":"maybe""#,
                 "",
@@ -1974,6 +2140,176 @@ mod tests {
             let checked = run_from_config(&path, true, period, Duration::from_secs(5), 1, 1);
             assert_eq!(checked.await, exit, "client {client:?} server {server:?}");
         }
+    }
+
+    /// Clients take their TLS from the environment, and one whose keychain
+    /// does not load could reach nothing: `-C` and startup refuse it.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn check_config_refuses_a_client_keychain_that_does_not_load() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_TLS_KEYCHAIN", "/no-such-dir/client.p12"),
+            ("EPICS_PVAS_TLS_KEYCHAIN", ""),
+        ]) {
+            return;
+        }
+        let cfg = with_server(r#""serverport":0"#);
+        let refused = plan(&cfg).err().expect("the plan is refused");
+        assert!(refused.starts_with("client 'c': "), "{refused}");
+        assert!(refused.contains("/no-such-dir/client.p12"), "{refused}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gw.json");
+        std::fs::write(&path, LOOPBACK).unwrap();
+        let period = Period::new(Duration::from_secs(30)).unwrap();
+        let checked = run_from_config(&path, true, period, Duration::from_secs(5), 1, 1);
+        assert_eq!(checked.await, ExitCode::FAILURE);
+    }
+
+    /// What `--tcp-port 0 --udp-port 0` and the keys saying the same serve,
+    /// with `tls_port` for TLS: nothing of the environment's addresses and
+    /// timeouts.
+    #[cfg(tokio_backend)]
+    fn assert_servers_are_configured_but_for(tls_port: u16) {
+        let args = Args::parse_from(["pva-gateway-rs", "--tcp-port", "0", "--udp-port", "0"]);
+        let flags = ResolvedConfig::from_args(&args).into_flag_config(&args);
+        let json = with_server(r#""serverport":0,"bcastport":0"#);
+        let json = downstream_config(&json.servers[0], json.version).unwrap();
+        let default = PvaServerConfig::default();
+        for (config, interfaces) in [
+            (flags.unwrap().server_config, vec![]),
+            (json, vec![IpAddr::from([0, 0, 0, 0])]),
+        ] {
+            assert!(config.tls.is_none());
+            assert_eq!(config.tls_port, tls_port);
+            assert!(!config.disable_plaintext);
+            assert_eq!(config.tls_handshake_timeout, default.tls_handshake_timeout);
+            assert_eq!((config.tcp_port, config.udp_port), (0, 0));
+            assert_eq!(config.bind_ip, default.bind_ip);
+            let on: Vec<_> = config.interfaces.iter().map(|e| e.addr.ip()).collect();
+            assert_eq!(on, interfaces);
+            assert_eq!(config.ignore_addrs, default.ignore_addrs);
+            assert_eq!(config.beacon_destinations, default.beacon_destinations);
+            assert_eq!(config.idle_timeout, default.idle_timeout);
+        }
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn without_a_tls_variable_a_server_is_what_its_config_says() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_IGNORE_ADDR_LIST", "127.0.0.9"),
+            ("EPICS_PVA_CONN_TMO", "77"),
+        ]) {
+            return;
+        }
+        assert_servers_are_configured_but_for(PvaServerConfig::default().tls_port);
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_server_takes_only_its_tls_from_the_environment() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_TLS_PORT", "7001"),
+            ("EPICS_PVAS_IGNORE_ADDR_LIST", "127.0.0.9"),
+            ("EPICS_PVA_CONN_TMO", "77"),
+        ]) {
+            return;
+        }
+        assert_servers_are_configured_but_for(7001);
+    }
+
+    /// The one TLS port the environment names goes to no server whose address
+    /// has it taken by another listener: a later entry's `serverport`, an
+    /// earlier entry's TLS or another of its own interfaces.
+    #[test]
+    fn a_tls_port_gives_way_to_the_config_s_other_listeners() {
+        let keychain = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../epics-pva-rs/tests/fixtures/pkcs12/aes-sha384.p12;pw"
+        );
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_TLS_KEYCHAIN", keychain),
+            ("EPICS_PVAS_TLS_PORT", "7001"),
+        ]) {
+            return;
+        }
+        let tls_ports = |servers: &[(&str, u16)]| -> Vec<u16> {
+            let servers: Vec<_> = servers
+                .iter()
+                .enumerate()
+                .map(|(i, (interface, port))| {
+                    format!(
+                        r#"{{"name":"s{i}","clients":["c"],"interface":"{interface}",
+                            "serverport":{port}}}"#
+                    )
+                })
+                .collect();
+            let cfg = parse_config(&format!(
+                r#"{{"version":2,"clients":[{{"name":"c","provider":"pva"}}],
+                    "servers":[{}]}}"#,
+                servers.join(",")
+            ))
+            .expect("parse");
+            let plan = plan(&cfg).expect("plan");
+            assert!(plan.servers.iter().all(|s| s.tls.is_some()));
+            let asked: Vec<_> = cfg.servers.iter().map(|s| s.serverport).collect();
+            let given: Vec<_> = plan.servers.iter().map(|s| s.tcp_port).collect();
+            assert_eq!(
+                given,
+                asked.into_iter().map(|p| p.unwrap().0).collect::<Vec<_>>()
+            );
+            plan.servers.iter().map(|s| s.tls_port).collect()
+        };
+        for (servers, expected) in [
+            (&[("127.0.0.1", 7000)][..], &[7001][..]),
+            (&[("127.0.0.1", 7001)], &[7001]),
+            (&[("127.0.0.1", 7000), ("127.0.0.1", 7001)], &[0, 7001]),
+            (&[("127.0.0.1", 7001), ("127.0.0.1", 7000)], &[7001, 0]),
+            (&[("127.0.0.1", 7000), ("127.0.0.2", 7001)], &[7001, 7001]),
+            (&[("0.0.0.0", 7000), ("127.0.0.2", 7001)], &[0, 7001]),
+            (&[("127.0.0.1", 7000), ("0.0.0.0", 7001)], &[0, 7001]),
+            (&[("127.0.0.1", 7000), ("127.0.0.1", 7002)], &[7001, 0]),
+            (&[("127.0.0.1", 7000), ("127.0.0.2", 7002)], &[7001, 7001]),
+            (&[("127.0.0.1:7000 127.0.0.2:7001", 7000)], &[0]),
+            (&[("127.0.0.1:7001 127.0.0.2", 7000)], &[7001]),
+            (
+                &[("127.0.0.1", 7000), ("127.0.0.1 127.0.0.2:7001", 7002)],
+                &[7001, 0],
+            ),
+            // A wildcard's own port is not used.
+            (&[("0.0.0.0:7001", 7000), ("127.0.0.1", 7001)], &[0, 7001]),
+            (&[("0.0.0.0:7002", 7001)], &[7001]),
+            // An entry without a port takes `serverport`, not its neighbour's.
+            (
+                &[("127.0.0.2", 7000), ("127.0.0.1:7100 127.0.0.2", 7001)],
+                &[0, 0],
+            ),
+            // A wildcard takes its neighbour's, not `serverport`.
+            (&[("127.0.0.1:7001 0.0.0.0", 7000)], &[7001]),
+            // A multicast entry listens on the wildcard or its interface.
+            (&[("224.0.1.1", 7000), ("127.0.0.1", 7001)], &[0, 7001]),
+            (&[("127.0.0.2:7100 224.0.1.1@127.0.0.1", 7001)], &[0]),
+            (
+                &[("127.0.0.2", 7000), ("224.0.1.1@127.0.0.1", 7001)],
+                &[7001, 7001],
+            ),
+        ] {
+            assert_eq!(tls_ports(servers), expected, "{servers:?}");
+        }
+    }
+
+    /// The check refuses an interface that startup cannot listen on.
+    #[test]
+    fn plan_refuses_a_multicast_interface_this_host_does_not_have() {
+        let cfg = parse_config(
+            r#"{"version":2,"clients":[{"name":"c","provider":"pva"}],
+                "servers":[{"name":"s","clients":["c"],
+                    "interface":"224.0.1.1@no-such-nic"}]}"#,
+        )
+        .expect("parse");
+        let refused = plan(&cfg).err().expect("refused");
+        assert!(refused.starts_with("server 's': "), "{refused}");
     }
 
     /// Policy files resolve from the config file's directory, and servers
@@ -1996,18 +2332,92 @@ mod tests {
                   {"name":"b","clients":["c"],"access":"","putlog":"put.log"}]}"#,
         )
         .expect("parse");
-        let policies = load_server_policies(&cfg, dir.path()).await.expect("load");
+        let files = load_server_files(&cfg, dir.path()).await.expect("load");
         assert_eq!(
-            policies[0].0.files(),
+            files[0].policy.files(),
             &PolicyFiles {
                 access: Some(dir.path().join("gw.acf")),
                 pvlist: Some(dir.path().join("gw.pvlist")),
             }
         );
-        assert_eq!(policies[1].0.files(), &PolicyFiles::default());
-        let (a, b) = (policies[0].1.as_ref(), policies[1].1.as_ref());
+        assert_eq!(files[1].policy.files(), &PolicyFiles::default());
+        let (a, b) = (files[0].putlog.as_ref(), files[1].putlog.as_ref());
         assert!(Arc::ptr_eq(a.unwrap(), b.unwrap()));
         assert_eq!(a.unwrap().path(), &dir.path().join("put.log"));
+    }
+
+    /// `-C` and startup read a relative `control_acf` from the config file's
+    /// directory, and refuse one that is missing or does not parse. Neither
+    /// reads it for a server without control PVs.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn check_config_reads_the_control_acf_startup_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let acf = "ASG(DEFAULT) {\n RULE(1, WRITE)\n}\n";
+        std::fs::write(dir.path().join("control.acf"), acf).unwrap();
+        std::fs::write(dir.path().join("broken.acf"), "ASG(DEFAULT) {").unwrap();
+        let path = dir.path().join("gw.json");
+        let period = Period::new(Duration::from_secs(30)).unwrap();
+        for (keys, accepted) in [
+            (r#""control_prefix":"gw","control_acf":"control.acf""#, true),
+            (
+                r#""control_prefix":"gw","control_acf":"missing.acf""#,
+                false,
+            ),
+            (r#""control_prefix":"gw","control_acf":"broken.acf""#, false),
+            (r#""control_acf":"missing.acf""#, true),
+        ] {
+            let text = format!(
+                r#"{{"version":1,"clients":[{{"name":"c","provider":"pva","addrlist":"127.0.0.1",
+                    "autoaddrlist":false}}],"servers":[{{"name":"s","clients":["c"],
+                    "interface":"127.0.0.1","addrlist":"127.0.0.1","autoaddrlist":false,
+                    "serverport":0,"bcastport":0,{keys}}}]}}"#
+            );
+            std::fs::write(&path, &text).unwrap();
+            let checked = run_from_config(&path, true, period, Duration::from_secs(5), 1, 1).await;
+            assert_eq!(checked == ExitCode::SUCCESS, accepted, "-C with {keys}");
+
+            let cfg = parse_config(&text).unwrap();
+            let started = match load_server_files(&cfg, dir.path()).await {
+                Ok(files) => build_gateway(
+                    &epics_base_rs::runtime::task::Reactor::current().unwrap(),
+                    plan(&cfg).unwrap(),
+                    period,
+                    Duration::from_secs(5),
+                    1,
+                    1,
+                    files,
+                )
+                .map(|gw| gw.stop_all()),
+                Err(e) => Err(e),
+            };
+            assert_eq!(started.is_ok(), accepted, "start with {keys}: {started:?}");
+        }
+    }
+
+    /// The `:reload` RPC's default ACF path resolves as `access` does.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn control_reload_acf_resolves_from_the_config_dir() {
+        let cfg = parse_config(
+            r#"{"version":1,
+                "clients":[{"name":"c","provider":"pva"}],
+                "servers":[
+                  {"name":"a","clients":["c"],"control_prefix":"gw","control_reload_acf":"r.acf"},
+                  {"name":"b","clients":["c"],"control_prefix":"gw","control_reload_acf":"/r.acf"},
+                  {"name":"c","clients":["c"],"control_prefix":"gw","control_reload_acf":""}]}"#,
+        )
+        .expect("parse");
+        let files = load_server_files(&cfg, Path::new("/etc/gw")).await;
+        let reload: Vec<Option<String>> = files
+            .expect("load")
+            .into_iter()
+            .map(|f| f.control_reload_acf)
+            .collect();
+        assert_eq!(
+            reload,
+            [Some("/etc/gw/r.acf".into()), Some("/r.acf".into()), None]
+        );
     }
 
     /// p4p serves the status PVs whenever a server has `statusprefix`, so

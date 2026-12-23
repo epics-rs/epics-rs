@@ -48,7 +48,7 @@ use epics_bridge_rs::pva_gateway::{
 };
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::pvdata::{
-    FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, TypedScalarArray, UnionItem,
+    FieldDesc, PvField, PvStructure, RpcReply, ScalarType, ScalarValue, TypedScalarArray, UnionItem,
 };
 use epics_pva_rs::server_native::source::{AccessChecked, ChannelContext, OpError, SourceRead};
 use epics_pva_rs::server_native::{
@@ -383,6 +383,22 @@ async fn wait_until(what: &str, cond: impl Fn() -> bool) {
         assert!(tokio::time::Instant::now() < deadline, "{what}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Ends `upstream` and waits until its port can be bound again:
+/// `PvaServer::wait` returns before the listener is closed, and a server
+/// started meanwhile falls back to another port.
+async fn end_upstream(upstream: PvaServer) {
+    let addr = upstream.tcp_addr();
+    upstream.stop();
+    upstream.wait().await.expect("the upstream ends");
+    wait_until("the ended upstream still holds its port", || {
+        let probe = tokio::net::TcpSocket::new_v4().unwrap();
+        #[cfg(unix)]
+        probe.set_reuseaddr(true).unwrap();
+        probe.bind(addr).is_ok()
+    })
+    .await;
 }
 
 /// when `control_prefix` is set, downstream clients should be
@@ -1258,6 +1274,498 @@ async fn a_put_session_is_refused_for_a_user_the_acf_denies() {
     assert_eq!(tag_of(&us_pv.current().unwrap()).as_deref(), Some("alice"));
 }
 
+/// A put op opened while the ACF refused its user forwards, once a reload
+/// grants it, exactly the leaves each PUT marks: a leaf it did not mark keeps
+/// its upstream value, also when the gateway itself may not read the PV.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_put_granted_after_its_op_opened_forwards_only_its_marked_leaves() {
+    use epics_base_rs::server::access_security::{AccessGate, new_acf_cell, parse_acf};
+    let refused = "ASG(DEFAULT) {\n RULE(1, READ)\n}\n";
+    let granted = "ASG(DEFAULT) {\n RULE(1, WRITE)\n}\n";
+    let alice_only = "UAG(ops) {alice}\nASG(DEFAULT) {\n RULE(1, WRITE) { UAG(ops) }\n}\n";
+    for upstream_acf in [granted, alice_only] {
+        let pv = SharedPV::build_mailbox();
+        pv.open(tagged_desc(), tagged(42.0, "a")).unwrap();
+        let source = SharedSource::new();
+        source.add("GW:LATE:PV", pv.clone());
+        let gate = AccessGate::required(
+            new_acf_cell(Some(parse_acf(upstream_acf).unwrap())),
+            Arc::new(|_| Box::pin(async { ("DEFAULT".to_string(), 1) })),
+        );
+        assert!(source.set_access_gate(gate).is_ok());
+        let (_us, us_addr) = spawn_upstream_source(source);
+        let upstream = Arc::new(
+            PvaClient::builder()
+                .server_addr(us_addr)
+                .user("gateway")
+                .timeout(FACT_BUDGET)
+                .build(),
+        );
+        let gw = PvaGateway::start(&test_reactor(), gateway_cfg(upstream)).expect("gateway start");
+        gw.source().set_acf(Some(parse_acf(refused).unwrap())).await;
+        let alice = peer(
+            SocketAddr::from(([127, 0, 0, 1], gw.report().tcp_port)),
+            "alice",
+        );
+        let mut session = alice
+            .pvput_open("GW:LATE:PV", None)
+            .await
+            .expect("the put op opens");
+        session
+            .put(&tagged(0.0, "refused"), &marks("tag"))
+            .await
+            .expect_err("no rule grants WRITE yet");
+        assert_eq!(pv.current(), Some(tagged(42.0, "a")));
+
+        gw.source().set_acf(Some(parse_acf(granted).unwrap())).await;
+        session
+            .put(&tagged(0.0, "b"), &marks("tag"))
+            .await
+            .expect("the rule grants it now");
+        assert_eq!(
+            pv.current(),
+            Some(tagged(42.0, "b")),
+            "upstream ACF: {upstream_acf}"
+        );
+    }
+}
+
+/// A put of the alarm alone reaches the upstream's put handler as that: the
+/// `value` its client did not send arrives unmarked, on an op whose first put
+/// was granted and on one a later ACF granted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_alarm_only_put_reaches_the_upstream_without_a_value() {
+    use epics_base_rs::server::access_security::parse_acf;
+    const PV: &str = "GW:ALARM:PV";
+    let desc = || FieldDesc::Structure {
+        struct_id: "epics:nt/NTScalar:1.0".into(),
+        fields: vec![
+            ("value".into(), FieldDesc::Scalar(ScalarType::Double)),
+            (
+                "alarm".into(),
+                FieldDesc::Structure {
+                    struct_id: "alarm_t".into(),
+                    fields: vec![
+                        ("severity".into(), FieldDesc::Scalar(ScalarType::Int)),
+                        ("status".into(), FieldDesc::Scalar(ScalarType::Int)),
+                        ("message".into(), FieldDesc::Scalar(ScalarType::String)),
+                    ]
+                    .into(),
+                },
+            ),
+        ]
+        .into(),
+    };
+    let reading = |value: f64, severity: i32, message: &str| {
+        let mut alarm = PvStructure::new("alarm_t");
+        alarm.set("severity", PvField::Scalar(ScalarValue::Int(severity)));
+        alarm.set("status", PvField::Scalar(ScalarValue::Int(0)));
+        alarm.set(
+            "message",
+            PvField::Scalar(ScalarValue::String(message.into())),
+        );
+        let mut s = PvStructure::new("epics:nt/NTScalar:1.0");
+        s.set("value", PvField::Scalar(ScalarValue::Double(value)));
+        s.set("alarm", PvField::Structure(alarm));
+        PvField::Structure(s)
+    };
+    let refused = "ASG(DEFAULT) {\n RULE(1, READ)\n}\n";
+    let granted = "ASG(DEFAULT) {\n RULE(1, WRITE)\n}\n";
+
+    let pv = SharedPV::new();
+    pv.open(desc(), reading(42.0, 0, "")).unwrap();
+    let (sent, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+    pv.on_put(move |_, put| {
+        let marked: Vec<&str> = ["value", "alarm.severity", "alarm.status", "alarm.message"]
+            .into_iter()
+            .filter(|path| put.is_marked(path))
+            .collect();
+        let _ = sent.send((marked, put.get_as::<i32>("alarm.severity").ok()));
+        Ok(())
+    });
+    let source = SharedSource::new();
+    source.add(PV, pv);
+    let (_us, us_addr) = spawn_upstream_source(source);
+    let upstream = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let gw = PvaGateway::start(&test_reactor(), gateway_cfg(upstream)).expect("gateway start");
+    let alice = peer(
+        SocketAddr::from(([127, 0, 0, 1], gw.report().tcp_port)),
+        "alice",
+    );
+    let mut alarm = epics_pva_rs::proto::BitSet::new();
+    for leaf in ["alarm.severity", "alarm.message"] {
+        alarm.set(desc().bit_for_path(leaf).unwrap());
+    }
+    for (severity, opened_under) in [(1, granted), (2, refused)] {
+        gw.source()
+            .set_acf(Some(parse_acf(opened_under).unwrap()))
+            .await;
+        let mut session = alice.pvput_open(PV, None).await.expect("the put op opens");
+        gw.source().set_acf(Some(parse_acf(granted).unwrap())).await;
+        session
+            .put(&reading(0.0, severity, "from alice"), &alarm)
+            .await
+            .expect("the put is granted");
+        assert_eq!(
+            tokio::time::timeout(FACT_BUDGET, arrived.recv()).await,
+            Ok(Some((
+                vec!["alarm.severity", "alarm.message"],
+                Some(severity)
+            ))),
+            "opened under {opened_under}"
+        );
+    }
+}
+
+/// An upstream enum with a tag beside it that refuses every read and takes
+/// every put, handing on the leaves each one marks.
+struct UnreadableUpstream(tokio::sync::mpsc::UnboundedSender<Vec<&'static str>>);
+
+impl UnreadableUpstream {
+    const PV: &'static str = "GW:UNREADABLE:PV";
+    const LEAVES: [&'static str; 3] = ["value.index", "value.choices", "tag"];
+
+    fn desc() -> FieldDesc {
+        let value = FieldDesc::Structure {
+            struct_id: "enum_t".into(),
+            fields: vec![
+                ("index".into(), FieldDesc::Scalar(ScalarType::Int)),
+                ("choices".into(), FieldDesc::ScalarArray(ScalarType::String)),
+            ]
+            .into(),
+        };
+        FieldDesc::Structure {
+            struct_id: "test:enum/1.0".into(),
+            fields: vec![
+                ("value".into(), value),
+                ("tag".into(), FieldDesc::Scalar(ScalarType::String)),
+            ]
+            .into(),
+        }
+    }
+}
+
+impl ChannelSource for UnreadableUpstream {
+    fn list_pvs(&self) -> Vec<RecordName> {
+        vec![Self::PV.into()]
+    }
+    async fn has_pv(&self, n: &[u8]) -> bool {
+        n == Self::PV.as_bytes()
+    }
+    async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
+        Some(Self::desc())
+    }
+    async fn get_value(&self, _: &[u8]) -> Option<PvField> {
+        None
+    }
+    async fn is_writable(&self, _: &[u8]) -> bool {
+        true
+    }
+    async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
+        Err(OpError::failed("a PUT arrives with its marks"))
+    }
+    async fn put_delta_checked(
+        &self,
+        _: AccessChecked,
+        desc: Arc<FieldDesc>,
+        changed: epics_pva_rs::proto::BitSet,
+        _: &PvField,
+        _: ChannelContext,
+    ) -> Result<(), OpError> {
+        let covers = |path: &str| {
+            let above = path.match_indices('.').map(|(end, _)| &path[..end]);
+            changed.get(0)
+                || (above.chain([path])).any(|at| changed.get(desc.bit_for_path(at).unwrap()))
+        };
+        let _ = (self.0).send(
+            Self::LEAVES
+                .into_iter()
+                .filter(|leaf| covers(leaf))
+                .collect(),
+        );
+        Ok(())
+    }
+    async fn subscribe(
+        &self,
+        _: &[u8],
+    ) -> Option<epics_pva_rs::server_native::MonitorStream<PvField>> {
+        None
+    }
+}
+
+/// Every way a put goes through the gateway writes the leaves its client sent
+/// and no other, over an upstream whose value nobody can read to fill in the
+/// rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_put_to_an_unreadable_upstream_writes_only_what_its_client_sent() {
+    use epics_base_rs::server::access_security::parse_acf;
+    const PV: &str = UnreadableUpstream::PV;
+    let (sent, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+    let (_us, us_addr) = spawn_upstream_source(UnreadableUpstream(sent));
+    let upstream = PvaClient::builder()
+        .server_addr(us_addr)
+        .timeout(FACT_BUDGET)
+        .build();
+    let gw = PvaGateway::start(&test_reactor(), gateway_cfg(Arc::new(upstream))).unwrap();
+    let alice = peer(
+        SocketAddr::from(([127, 0, 0, 1], gw.report().tcp_port)),
+        "alice",
+    );
+    alice.pvget(PV).await.expect_err("nobody reads this PV");
+
+    let source = gw.source();
+    let set_acf = async |right: &str| {
+        let acf = format!("ASG(DEFAULT) {{\n RULE(1, {right})\n}}\n");
+        source.set_acf(Some(parse_acf(&acf).unwrap())).await;
+    };
+    let mut index = PvStructure::new("enum_t");
+    index.set("index", PvField::Scalar(ScalarValue::Int(2)));
+    let mut whole = PvStructure::new("test:enum/1.0");
+    whole.set("value", PvField::Structure(index));
+    let whole = PvField::Structure(whole);
+    let mut index_alone = epics_pva_rs::proto::BitSet::new();
+    index_alone.set(
+        UnreadableUpstream::desc()
+            .bit_for_path("value.index")
+            .unwrap(),
+    );
+
+    let mut arrives = async |way: &str| {
+        assert_eq!(
+            tokio::time::timeout(FACT_BUDGET, arrived.recv()).await,
+            Ok(Some(vec!["value.index"])),
+            "{way}"
+        );
+    };
+    for opened_with in ["WRITE", "READ"] {
+        set_acf(opened_with).await;
+        let mut op = alice.pvput_open(PV, None).await.expect("the put op opens");
+        set_acf("WRITE").await;
+        op.put(&whole, &index_alone).await.expect("a put on an op");
+        arrives(&format!("a put on an op opened with {opened_with}")).await;
+    }
+    let ctx = alice_with(None);
+    let checked = (source.access())
+        .check(PV, &ctx.creds.host, "alice", &ctx.creds.method, "")
+        .await;
+    let put = source.put_value_checked(checked, whole.clone(), ctx);
+    put.await.expect("a one-shot put of alice");
+    arrives("a one-shot put of alice").await;
+    let put = source.put_value(PV.as_bytes(), whole);
+    put.await.expect("a one-shot put of nobody");
+    arrives("a one-shot put of nobody").await;
+}
+
+/// A gateway source whose own upstream user is `gateway`, over an upstream
+/// serving [`IDENTITY_PV`] with `acf`; the PV takes a PUT and answers an RPC.
+async fn source_of_user_gateway(acf: Option<&str>) -> (PvaServer, SharedPV, GatewayChannelSource) {
+    use epics_base_rs::server::access_security::{AccessGate, new_acf_cell, parse_acf};
+    let pv = SharedPV::build_mailbox();
+    pv.open(nt_double_desc(), nt_double_value(0.0)).unwrap();
+    pv.on_rpc(|_, desc, value| Ok::<_, String>((desc, value)));
+    let upstream = SharedSource::new();
+    upstream.add(IDENTITY_PV, pv.clone());
+    if let Some(acf) = acf {
+        let gate = AccessGate::required(
+            new_acf_cell(Some(parse_acf(acf).unwrap())),
+            Arc::new(|_| Box::pin(async { ("DEFAULT".to_string(), 1) })),
+        );
+        assert!(upstream.set_access_gate(gate).is_ok());
+    }
+    let (us, us_addr) = spawn_upstream_source(upstream);
+    let client = PvaClient::builder()
+        .server_addr(us_addr)
+        .user("gateway")
+        .timeout(FACT_BUDGET)
+        .build();
+    let cache = ChannelCache::new(
+        test_reactor(),
+        Arc::new(client),
+        Period::new(FACT_BUDGET).unwrap(),
+    );
+    (us, pv, GatewayChannelSource::new(cache))
+}
+
+const IDENTITY_PV: &str = "GW:IDENTITY:PV";
+
+async fn checked_for(source: &GatewayChannelSource, ctx: &ChannelContext) -> AccessChecked {
+    let creds = &ctx.creds;
+    source
+        .access()
+        .check(IDENTITY_PV, &creds.host, &creds.account, &creds.method, "")
+        .await
+}
+
+/// What a peer without an account of its own, or a call without a peer,
+/// puts or calls goes upstream as `anonymous`: an upstream that grants the
+/// right to the gateway's user alone refuses it, and one without an ACF takes
+/// it. The upstream asks READ for an RPC, so that needs an ACF of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_anonymous_put_or_rpc_goes_upstream_without_the_gateways_rights() {
+    let gateway_writes = "UAG(gw) {gateway}\n\
+                          ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE) { UAG(gw) }\n}\n";
+    let gateway_only = "UAG(gw) {gateway}\nASG(DEFAULT) {\n RULE(1, WRITE) { UAG(gw) }\n}\n";
+    for (acf, puts, rpcs) in [
+        (Some(gateway_writes), false, true),
+        (Some(gateway_only), false, false),
+        (None, true, true),
+    ] {
+        let (us, pv, source) = source_of_user_gateway(acf).await;
+        let name = IDENTITY_PV.as_bytes();
+        let mut next = 0.0;
+        let mut value = || {
+            next += 1.0;
+            nt_double_value(next)
+        };
+        let mut outcomes: Vec<(String, bool, bool)> = Vec::new();
+
+        let sent = value();
+        let put = source.put_value(name, sent.clone()).await.is_ok();
+        assert_eq!(pv.current() == Some(sent), put, "ACF {acf:?}: put, no peer");
+        outcomes.push(("put, no peer".into(), put, puts));
+        let rpc = source.rpc(name, nt_double_desc(), value()).await.is_ok();
+        outcomes.push(("rpc, no peer".into(), rpc, rpcs));
+
+        for (account, method) in [("anonymous", "anonymous"), ("", "anonymous"), ("", "ca")] {
+            let who = format!("{account:?} by {method}");
+            let ctx = ctx_from("127.0.0.1:1234", account, method);
+            let checked = checked_for(&source, &ctx).await;
+
+            let sent = value();
+            let put = source
+                .put_value_checked(checked.clone(), sent.clone(), ctx.clone())
+                .await
+                .is_ok();
+            assert_eq!(pv.current() == Some(sent), put, "ACF {acf:?}: put, {who}");
+            outcomes.push((format!("put, {who}"), put, puts));
+
+            let sent = value();
+            let op = source
+                .open_put(checked.clone(), Arc::new(nt_double_desc()), ctx.clone())
+                .await;
+            let put = match op {
+                Ok(sink) => sink
+                    .expect("the gateway has no ACF, so the peer gets an op")
+                    .put(checked.clone(), whole(), &sent, ctx.clone())
+                    .await
+                    .is_ok(),
+                Err(_) => false,
+            };
+            assert_eq!(pv.current() == Some(sent), put, "ACF {acf:?}: op, {who}");
+            outcomes.push((format!("put op, {who}"), put, puts));
+
+            let rpc = source
+                .rpc_checked(checked, nt_double_desc(), value(), ctx)
+                .await
+                .is_ok();
+            outcomes.push((format!("rpc, {who}"), rpc, rpcs));
+        }
+        assert!(
+            outcomes.iter().all(|(_, taken, due)| taken == due),
+            "ACF {acf:?}, (what, taken, must be): {outcomes:?}"
+        );
+        let accounts = upstream_accounts(&us);
+        assert!(
+            accounts
+                .iter()
+                .all(|(account, method, ..)| account == "anonymous" && method == "anonymous"),
+            "ACF {acf:?}: {accounts:?}"
+        );
+        assert_eq!(accounts.len(), 1, "anonymous peers share one connection");
+    }
+}
+
+/// Over the wire: a client that logs in at the gateway as `anonymous` puts
+/// and calls upstream as `anonymous`, and what it reads the gateway reads on
+/// its own connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_anonymous_client_reaches_the_upstream_as_anonymous() {
+    let gateway_writes = "UAG(gw) {gateway}\n\
+                          ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE) { UAG(gw) }\n}\n";
+    for (acf, written) in [(Some(gateway_writes), 0.0), (None, 5.0)] {
+        let (us, pv, source) = source_of_user_gateway(acf).await;
+        let (_gw, gw_addr) = spawn_upstream_source(source);
+        let client = PvaClient::builder()
+            .server_addr(gw_addr)
+            .timeout(FACT_BUDGET)
+            .build()
+            .with_anonymous_identity(epics_pva_rs::client::AssertedIdentity {
+                downstream_method: "anonymous".into(),
+                downstream_authority: String::new(),
+            });
+
+        client.pvget(IDENTITY_PV).await.expect("READ is granted");
+        let logins = || {
+            let mut logins: Vec<(String, String)> = upstream_accounts(&us)
+                .into_iter()
+                .map(|(account, method, ..)| (account, method))
+                .collect();
+            logins.sort();
+            logins
+        };
+        let gateways = ("gateway".to_string(), "ca".to_string());
+        assert_eq!(logins(), std::slice::from_ref(&gateways), "ACF {acf:?}");
+
+        let put = client.pvput(IDENTITY_PV, "5").await;
+        assert_eq!(put.is_ok(), acf.is_none(), "ACF {acf:?}: {put:?}");
+        let value = pv.current();
+        assert_eq!(value, Some(nt_double_value(written)), "ACF {acf:?}");
+        client
+            .pvrpc(IDENTITY_PV, &nt_double_desc(), &nt_double_value(1.0))
+            .await
+            .expect("the upstream asks READ for an RPC");
+        let anonymous = ("anonymous".to_string(), "anonymous".to_string());
+        assert_eq!(logins(), [anonymous, gateways], "ACF {acf:?}");
+    }
+}
+
+/// The changed bitset marking a whole value.
+fn whole() -> epics_pva_rs::proto::BitSet {
+    let mut changed = epics_pva_rs::proto::BitSet::new();
+    changed.set(0);
+    changed
+}
+
+/// A peer that logs in as another user on its open connection puts as that
+/// user on an op it opened before: the upstream grants WRITE to alice alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_put_op_puts_as_the_user_its_peer_is_logged_in_as() {
+    let alice_only = "UAG(ops) {alice}\n\
+                      ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE) { UAG(ops) }\n}\n";
+    let (_us, pv, source) = source_of_user_gateway(Some(alice_only)).await;
+    let alice = ctx_from("127.0.0.1:1234", "alice", "ca");
+    let mut op = source
+        .open_put(
+            checked_for(&source, &alice).await,
+            Arc::new(nt_double_desc()),
+            alice.clone(),
+        )
+        .await
+        .expect("alice's op opens")
+        .expect("the gateway has no ACF, so alice gets an op");
+    let mut put = async |ctx: &ChannelContext, v: f64| {
+        let checked = checked_for(&source, ctx).await;
+        op.put(checked, whole(), &nt_double_value(v), ctx.clone())
+            .await
+    };
+
+    put(&alice, 1.0).await.expect("alice may write");
+    for (account, method) in [("bob", "ca"), ("", "anonymous")] {
+        let other = ctx_from("127.0.0.1:1234", account, method);
+        put(&other, 2.0)
+            .await
+            .expect_err("the upstream grants this user no WRITE");
+        assert_eq!(pv.current(), Some(nt_double_value(1.0)), "{account:?}");
+    }
+    put(&alice, 3.0).await.expect("alice, logged in again, may");
+    assert_eq!(pv.current(), Some(nt_double_value(3.0)));
+}
+
 /// Every PUT on a put op through an audited gateway records its row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_put_session_audits_every_put() {
@@ -1951,8 +2459,9 @@ async fn every_monitor_resumes_after_an_upstream_restart() {
         .await
         .expect("the gateway source serves a monitor");
 
-    drop(us);
-    let _us = serve(on_held(), 2.0);
+    end_upstream(us).await;
+    let us = serve(on_held(), 2.0);
+    assert_eq!(us.tcp_addr(), us_addr, "the restarted upstream moved");
 
     let first = tokio::time::timeout(FACT_BUDGET, stream.recv())
         .await
@@ -2744,14 +3253,15 @@ async fn an_upstream_restart_closes_a_put_session_and_a_reopened_one_reaches_it(
         .unwrap_or_else(|_| panic!("{what}"));
     };
     edge(true, "the downstream channel never connected").await;
-    drop(us);
+    end_upstream(us).await;
     edge(
         false,
         "the upstream loss never closed the downstream channel",
     )
     .await;
 
-    let (_us, pv) = start();
+    let (us, pv) = start();
+    assert_eq!(us.tcp_addr(), us_addr, "the restarted upstream moved");
     edge(true, "the downstream channel never reconnected").await;
 
     let closed = session.put(&nt_double_value(4.0), &changed).await;
@@ -2895,6 +3405,58 @@ impl ChannelSource for SwallowingUpstream {
     }
 }
 
+/// A PUT its client abandons after it reached the upstream still leaves its
+/// audit row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_put_abandoned_before_its_reply_is_audited() {
+    let (seen, mut data) = tokio::sync::mpsc::unbounded_channel();
+    let (_us, us_addr) = spawn_upstream_source(SwallowingUpstream {
+        puts: Default::default(),
+        seen,
+    });
+    let upstream_client = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let (row, mut rows) = tokio::sync::mpsc::unbounded_channel();
+    let mut cfg = gateway_cfg(upstream_client);
+    cfg.audit = Some(Arc::new(epics_bridge_rs::pva_gateway::ClosureAudit(
+        move |ev| {
+            let _ = row.send(ev);
+        },
+    )));
+    let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
+    let alice = peer(
+        SocketAddr::from(([127, 0, 0, 1], gw.report().tcp_port)),
+        "alice",
+    );
+    let put = tokio::spawn(async move {
+        let mut session = alice
+            .pvput_open(SwallowingUpstream::PV, None)
+            .await
+            .expect("put op opens");
+        let mut changed = epics_pva_rs::proto::BitSet::new();
+        changed.set(nt_double_desc().bit_for_path("value").unwrap());
+        session.put(&nt_double_value(2.0), &changed).await
+    });
+    tokio::time::timeout(FACT_BUDGET, data.recv())
+        .await
+        .expect("the DATA reaches the upstream");
+    put.abort();
+    let row = tokio::time::timeout(FACT_BUDGET, rows.recv())
+        .await
+        .expect("the abandoned PUT's row")
+        .expect("the sink is alive");
+    assert_eq!(row.pv, SwallowingUpstream::PV);
+    assert_eq!(row.user, "alice");
+    assert_eq!(
+        row.result,
+        epics_bridge_rs::pva_gateway::AuditResult::Failed
+    );
+}
+
 /// A put whose DATA went out is never made again: the upstream circuit
 /// drops before the upstream answers, the upstream saw exactly one DATA,
 /// and the downstream put fails.
@@ -2934,6 +3496,102 @@ async fn a_put_lost_after_its_data_went_out_is_not_retried() {
         .unwrap();
     assert!(result.is_err(), "{result:?}");
     assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A structure array whose every element holds the type's 1 MiB id, so that
+/// `elements` of them decode to as many MiB from a message of about 3 MiB. A
+/// server decodes no message from a client to more than 256 MiB.
+fn long_ids(elements: usize) -> (FieldDesc, PvField) {
+    let id = "i".repeat(1 << 20);
+    let desc = FieldDesc::Structure {
+        struct_id: String::new(),
+        fields: vec![(
+            "value".into(),
+            FieldDesc::StructureArray {
+                struct_id: id.clone(),
+                fields: vec![("s".into(), FieldDesc::Scalar(ScalarType::String))].into(),
+            },
+        )]
+        .into(),
+    };
+    // A decode may take 256 bytes for each of its message.
+    let texts = std::iter::once("p".repeat(2 << 20)).chain(std::iter::repeat(String::new()));
+    let items = texts.take(elements).map(|text| {
+        let mut item = PvStructure::new(&id);
+        item.set("s", PvField::Scalar(ScalarValue::String(text.into())));
+        Some(item)
+    });
+    let mut value = PvStructure::new("");
+    value.set("value", PvField::StructureArray(items.collect()));
+    (desc, PvField::Structure(value))
+}
+
+fn elements(value: &PvField) -> Option<usize> {
+    let PvField::Structure(value) = value else {
+        return None;
+    };
+    match value.get_field("value") {
+        Some(PvField::StructureArray(items)) => Some(items.len()),
+        _ => None,
+    }
+}
+
+const PAST_A_SERVERS_CEILING: usize = 257;
+
+fn long_ids_gateway(pv_name: &str, held: usize) -> (PvaServer, SharedPV, PvaGateway) {
+    let pv = SharedPV::build_mailbox();
+    let (desc, value) = long_ids(held);
+    pv.open(desc, value).unwrap();
+    let source = SharedSource::new();
+    source.add(pv_name, pv.clone());
+    let us = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).expect("upstream");
+    let upstream = Arc::new(peer(us.tcp_addr(), "gateway"));
+    let gw = PvaGateway::start(&test_reactor(), gateway_cfg(upstream)).expect("gateway start");
+    (us, pv, gw)
+}
+
+/// What the gateway reads upstream it reads as a client, which holds no value
+/// to a server's ceiling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upstream_value_past_a_servers_ceiling_is_read_and_monitored() {
+    let (_us, _pv, gw) = long_ids_gateway("GW:LONG:PV", PAST_A_SERVERS_CEILING);
+    let client = gw.client_config();
+    let read = client.pvget("GW:LONG:PV").await.expect("GET");
+    assert_eq!(elements(&read), Some(PAST_A_SERVERS_CEILING));
+
+    let (seen, mut values) = tokio::sync::mpsc::unbounded_channel();
+    let monitor = client.clone();
+    tokio::spawn(async move {
+        monitor
+            .pvmonitor_events("GW:LONG:PV", None, MonitorEventMask::default(), move |ev| {
+                if let MonitorEvent::Data { value, .. } = ev {
+                    let _ = seen.send(elements(&value));
+                }
+            })
+            .await
+    });
+    let first = tokio::time::timeout(FACT_BUDGET, values.recv())
+        .await
+        .expect("the monitor's first value");
+    assert_eq!(first, Some(Some(PAST_A_SERVERS_CEILING)));
+}
+
+/// What a downstream client sends stays under the ceiling of the gateway's
+/// server: the same value is refused as a PUT, and a short one is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_downstream_put_past_the_servers_ceiling_is_refused() {
+    let (_us, pv, gw) = long_ids_gateway("GW:LONG:PUT", 1);
+    let client = gw.client_config();
+    for (sent, held) in [(PAST_A_SERVERS_CEILING, 1), (2, 2)] {
+        let mut session = client
+            .pvput_open("GW:LONG:PUT", None)
+            .await
+            .expect("put op");
+        let result = session.put(&long_ids(sent).1, &whole()).await;
+        assert_eq!(result.is_ok(), sent == held, "{sent} elements: {result:?}");
+        let current = pv.current().expect("upstream value");
+        assert_eq!(elements(&current), Some(held), "after {sent}");
+    }
 }
 
 /// An upstream that answers a PUT INIT whose pvRequest selects fields with
@@ -3065,8 +3723,8 @@ async fn a_put_op_takes_the_type_its_upstream_projects() {
     assert_eq!(*puts.lock().unwrap(), [4.0]);
 }
 
-/// An upstream that records the pvRequest of every PUT and MONITOR it is
-/// opened with.
+/// An upstream that records the pvRequest of every PUT, RPC and MONITOR it
+/// is opened with.
 struct RecordingUpstream {
     seen: tokio::sync::mpsc::UnboundedSender<Option<PvField>>,
     /// Keeps each monitor's stream open.
@@ -3111,6 +3769,16 @@ impl ChannelSource for RecordingUpstream {
         self.saw(&ctx);
         Ok(())
     }
+    async fn rpc_checked(
+        &self,
+        _: AccessChecked,
+        desc: FieldDesc,
+        value: PvField,
+        ctx: ChannelContext,
+    ) -> Result<RpcReply, OpError> {
+        self.saw(&ctx);
+        Ok(RpcReply::from((desc, value)))
+    }
     async fn subscribe(
         &self,
         _: &[u8],
@@ -3138,9 +3806,9 @@ fn picking(pick: PvField) -> PvField {
     PvField::Structure(req)
 }
 
-/// The gateway hands on the union a downstream request holds, on a PUT and
-/// on a MONITOR, and gives each request that holds another its own upstream
-/// monitor.
+/// The gateway hands on the union a downstream request holds, on a PUT, an
+/// RPC and a MONITOR, and gives each request that holds another its own
+/// upstream monitor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_union_in_a_request_reaches_the_upstream() {
     let int = |v| PvField::Scalar(ScalarValue::Int(v));
@@ -3195,6 +3863,20 @@ async fn a_union_in_a_request_reaches_the_upstream() {
             tokio::time::timeout(FACT_BUDGET, seen.recv()).await,
             Ok(Some(want.clone()))
         );
+        client
+            .pvrpc_with_request_value(
+                RecordingUpstream::PV,
+                &sent,
+                &nt_double_desc(),
+                &nt_double_value(1.0),
+                FACT_BUDGET,
+            )
+            .await
+            .expect("the RPC reaches the upstream");
+        assert_eq!(
+            tokio::time::timeout(FACT_BUDGET, seen.recv()).await,
+            Ok(Some(want.clone()))
+        );
         monitors.push(
             client
                 .pvmonitor_raw_frames_handle_with_request(
@@ -3211,6 +3893,91 @@ async fn a_union_in_a_request_reaches_the_upstream() {
             Ok(Some(want))
         );
     }
+}
+
+/// A downstream that declares every member of its request's union picks one
+/// past the first: every op's upstream request picks the same member, and two
+/// monitors share an upstream one only if they pick the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_union_member_past_the_first_is_the_one_the_upstream_is_asked_for() {
+    const PV: &str = RecordingUpstream::PV;
+    let union = |selector, name: &str| {
+        picking(PvField::Union {
+            selector,
+            variant_name: name.into(),
+            value: Box::new(PvField::Scalar(ScalarValue::Int(1))),
+        })
+    };
+    let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let (_us, us_addr) = spawn_upstream_source(RecordingUpstream {
+        seen: seen_tx,
+        posts: Default::default(),
+    });
+    let upstream = PvaClient::builder()
+        .server_addr(us_addr)
+        .timeout(FACT_BUDGET)
+        .build();
+    let source = GatewayChannelSource::new(ChannelCache::new(
+        test_reactor(),
+        Arc::new(upstream),
+        Period::new(FACT_BUDGET).unwrap(),
+    ));
+    let checked = || source.access().check(PV, "127.0.0.1", "alice", "ca", "");
+    let mut asked_for = async |op: &str, name: &str| {
+        let request = tokio::time::timeout(FACT_BUDGET, seen.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{op}: no upstream request"));
+        // The request sent on lists only the member it holds.
+        assert_eq!(request, Some(Some(union(0, name))), "{op}");
+    };
+    let second = || alice_with(Some(union(1, "b")));
+
+    let desc = Arc::new(nt_double_desc());
+    let mut changed = epics_pva_rs::proto::BitSet::new();
+    changed.set(desc.bit_for_path("value").unwrap());
+    let mut put = source
+        .open_put(checked().await, desc.clone(), second())
+        .await
+        .expect("the put op opens")
+        .expect("the gateway keeps a put op");
+    put.put(checked().await, changed, &nt_double_value(2.0), second())
+        .await
+        .expect("put on its op");
+    asked_for("a put on its op", "b").await;
+    source
+        .put_value_checked(checked().await, nt_double_value(2.0), second())
+        .await
+        .expect("one put");
+    asked_for("one put", "b").await;
+
+    source
+        .rpc_checked(
+            checked().await,
+            nt_double_desc(),
+            nt_double_value(1.0),
+            second(),
+        )
+        .await
+        .expect("RPC");
+    asked_for("an RPC", "b").await;
+
+    let monitor = async |request| {
+        source
+            .subscribe_seeded(
+                checked().await,
+                alice_with(Some(request)),
+                epics_pva_rs::server_native::MonitorOptions::default(),
+            )
+            .await
+            .expect("the monitor is let in")
+            .expect("the monitor starts")
+    };
+    let _second = monitor(union(1, "b")).await;
+    asked_for("a monitor", "b").await;
+    // It opens none upstream: the next request seen is the third monitor's.
+    let _the_same = monitor(union(1, "b")).await;
+    let _first = monitor(union(0, "a")).await;
+    asked_for("a monitor that picks another member", "a").await;
 }
 
 /// An upstream IOC that refuses every read and write with a `Status` of its
@@ -4005,4 +4772,444 @@ async fn a_monitor_whose_upstream_finishes_at_once_is_finished() {
         let events = events.lock().unwrap();
         assert!(matches!(events[..], [MonitorEvent::Finished]), "{events:?}");
     }
+}
+
+/// An op of alice's whose INIT brought `pv_request`.
+fn alice_with(pv_request: Option<PvField>) -> ChannelContext {
+    ChannelContext {
+        peer: SocketAddr::from(([127, 0, 0, 1], 0)),
+        creds: Arc::new(epics_pva_rs::server_native::config::ClientCredentials {
+            account: "alice".into(),
+            method: "ca".into(),
+            host: "127.0.0.1".into(),
+            authority: String::new(),
+            roles: Vec::new(),
+        }),
+        pv_request: pv_request.map(Arc::new),
+        log: Default::default(),
+    }
+}
+
+/// Every way an RPC goes through a [`GatewayChannelSource`]: from a
+/// downstream client, through the audit layer too, and without a peer.
+struct RpcPaths {
+    source: GatewayChannelSource,
+    clients: [(&'static str, PvaClient); 2],
+    _servers: [PvaServer; 2],
+    audited: Arc<std::sync::Mutex<Vec<epics_bridge_rs::pva_gateway::AuditEvent>>>,
+}
+
+impl RpcPaths {
+    const ALL: [&'static str; 3] = ["unaudited", "audited", "no peer"];
+
+    fn new(upstream: PvaClient, rpc_timeout: Duration) -> Self {
+        use epics_bridge_rs::pva_gateway::ClosureAudit;
+        use epics_bridge_rs::pva_gateway::middleware::{AuditLayer, Layer};
+        let cache = ChannelCache::new(
+            test_reactor(),
+            Arc::new(upstream),
+            Period::new(FACT_BUDGET).unwrap(),
+        );
+        let mut source = GatewayChannelSource::new(cache);
+        source.rpc_timeout = rpc_timeout;
+        let audited = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rows = audited.clone();
+        let audit =
+            AuditLayer::new(ClosureAudit(move |ev| rows.lock().unwrap().push(ev))).with_rpc();
+        let servers = [
+            PvaServer::start(Arc::new(source.clone()), PvaServerConfig::isolated()).unwrap(),
+            PvaServer::start(
+                Arc::new(audit.layer(source.clone())),
+                PvaServerConfig::isolated(),
+            )
+            .unwrap(),
+        ];
+        let client = |server: &PvaServer| {
+            PvaClient::builder()
+                .server_addr(server.tcp_addr())
+                .timeout(FACT_BUDGET)
+                .build()
+        };
+        Self {
+            source,
+            clients: [
+                ("unaudited", client(&servers[0])),
+                ("audited", client(&servers[1])),
+            ],
+            _servers: servers,
+            audited,
+        }
+    }
+
+    async fn call(&self, path: &str, pv: &str) -> Result<RpcReply, String> {
+        let (desc, value) = (nt_double_desc(), nt_double_value(1.0));
+        match self.clients.iter().find(|(name, _)| *name == path) {
+            Some((_, client)) => client
+                .pvrpc(pv, &desc, &value)
+                .await
+                .map_err(|e| e.to_string()),
+            None => self
+                .source
+                .rpc(pv.as_bytes(), desc, value)
+                .await
+                .map_err(|e| e.message),
+        }
+    }
+
+    /// `SLOW_RPC` for a peer whose RPC INIT brought `pv_request`.
+    async fn call_as_alice(
+        &self,
+        pv_request: Option<PvField>,
+        desc: FieldDesc,
+        value: PvField,
+    ) -> Result<RpcReply, String> {
+        let checked = self
+            .source
+            .access()
+            .check(SLOW_RPC, "127.0.0.1", "alice", "ca", "")
+            .await;
+        self.source
+            .rpc_checked(checked, desc, value, alice_with(pv_request))
+            .await
+            .map_err(|e| e.message)
+    }
+}
+
+const SLOW_RPC: &str = "GW:RPC:SLOW";
+const SILENT_RPC: &str = "GW:RPC:SILENT";
+
+/// An upstream whose `GW:RPC:SLOW` reports each call and answers it once
+/// `answer` lets it, and whose `GW:RPC:SILENT` never answers.
+fn rpc_upstream() -> (
+    PvaServer,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    Arc<tokio::sync::Notify>,
+) {
+    let source = SharedSource::new();
+    let answer = Arc::new(tokio::sync::Notify::new());
+    let (called, calls) = tokio::sync::mpsc::unbounded_channel();
+    let slow = SharedPV::new();
+    slow.open(nt_double_desc(), nt_double_value(0.0)).unwrap();
+    let answered = answer.clone();
+    slow.on_rpc_async(move |_, desc, value| {
+        let (called, answered) = (called.clone(), answered.clone());
+        async move {
+            let _ = called.send(());
+            answered.notified().await;
+            Ok((desc, value))
+        }
+    });
+    source.add(SLOW_RPC, slow);
+    let silent = SharedPV::new();
+    silent.open(nt_double_desc(), nt_double_value(0.0)).unwrap();
+    silent.on_rpc_async(|_, _, _| std::future::pending::<Result<RpcReply, String>>());
+    source.add(SILENT_RPC, silent);
+    let server = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).unwrap();
+    (server, calls, answer)
+}
+
+/// An audit sink that opts into more than PUTs gets the rows of both gateways'
+/// other operations, with the peer that asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_audits_the_operations_its_sink_asks_for() {
+    use epics_bridge_rs::pva_gateway::{AuditEvent, AuditEventKind, AuditSink};
+
+    struct GetsAndRpcs(tokio::sync::mpsc::UnboundedSender<AuditEvent>);
+    impl AuditSink for GetsAndRpcs {
+        fn record(&self, event: AuditEvent) {
+            let _ = self.0.send(event);
+        }
+        fn audits(&self, event: AuditEventKind) -> bool {
+            matches!(event, AuditEventKind::Get | AuditEventKind::Rpc)
+        }
+    }
+
+    let source = SharedSource::new();
+    let pv = SharedPV::build_mailbox();
+    pv.open(nt_double_desc(), nt_double_value(1.0)).unwrap();
+    pv.on_rpc(|_, desc, value| Ok((desc, value)));
+    source.add("AUDITED:PV", pv);
+    let (us, us_addr) = spawn_upstream_source(source);
+    let upstream = || {
+        Arc::new(
+            PvaClient::builder()
+                .server_addr(us_addr)
+                .timeout(FACT_BUDGET)
+                .build(),
+        )
+    };
+    let (sent, mut rows) = tokio::sync::mpsc::unbounded_channel();
+    let sink: Arc<dyn AuditSink> = Arc::new(GetsAndRpcs(sent));
+
+    let mut cfg = gateway_cfg(upstream());
+    cfg.audit = Some(sink.clone());
+    let single = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
+    let multi = MultiTenantPvaGatewayBuilder::new()
+        .add_upstream("U", upstream())
+        .add_downstream("d", PvaServerConfig::isolated(), &["U"], None)
+        .downstream_access(None, false, Some(sink))
+        .connect_timeout(FACT_BUDGET)
+        .start(&test_reactor())
+        .expect("multi-tenant start");
+
+    for (label, port) in [
+        ("single-tenant", single.report().tcp_port),
+        (
+            "multi-tenant",
+            multi.downstream("d").unwrap().tcp_addr().port(),
+        ),
+    ] {
+        let alice = peer(SocketAddr::from(([127, 0, 0, 1], port)), "alice");
+        alice.pvget("AUDITED:PV").await.expect("GET");
+        alice.pvput("AUDITED:PV", "2").await.expect("PUT");
+        alice
+            .pvrpc("AUDITED:PV", &nt_double_desc(), &nt_double_value(3.0))
+            .await
+            .expect("RPC");
+        // The RPC is the last operation, so its row ends the ones to expect;
+        // the client's own readback before a PUT may add a GET.
+        let mut kinds = Vec::new();
+        while kinds.last() != Some(&AuditEventKind::Rpc) {
+            let row = tokio::time::timeout(FACT_BUDGET, rows.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{label}: no RPC row after {kinds:?}"))
+                .expect("the sink lives");
+            assert_eq!(row.pv, "AUDITED:PV", "{label}");
+            assert_eq!(row.user, "alice", "{label}");
+            kinds.push(row.event);
+        }
+        for kind in [AuditEventKind::Get, AuditEventKind::Put] {
+            assert!(kinds.contains(&kind), "{label}: no {kind:?} in {kinds:?}");
+        }
+    }
+    drop(us);
+}
+
+/// An RPC that outlasts the upstream client's own operation timeout is
+/// answered: `rpc_timeout` is its only limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_rpc_slower_than_the_upstream_clients_timeout_is_answered() {
+    let (us, mut calls, answer) = rpc_upstream();
+    let upstream = || {
+        PvaClient::builder()
+            .server_addr(us.tcp_addr())
+            // not-a-wait: the client timeout the RPC has to outlast.
+            .timeout(Duration::from_millis(300))
+            .build()
+    };
+    let paths = Arc::new(RpcPaths::new(upstream(), FACT_BUDGET));
+    let witness = upstream();
+    for path in RpcPaths::ALL {
+        let caller = paths.clone();
+        let call = tokio::spawn(async move { caller.call(path, SLOW_RPC).await });
+        tokio::time::timeout(FACT_BUDGET, calls.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{path}: the RPC reaches the upstream"));
+        // An op started after this one times out, so this one has outlived
+        // the client's own timeout.
+        let expired = witness
+            .pvrpc(SILENT_RPC, &nt_double_desc(), &nt_double_value(1.0))
+            .await;
+        assert!(
+            matches!(expired, Err(epics_pva_rs::error::PvaError::Timeout)),
+            "{expired:?}"
+        );
+        answer.notify_one();
+        let reply = call.await.unwrap();
+        assert!(
+            matches!(&reply, Ok(epics_pva_rs::pvdata::RpcReply::Value(_, value)) if *value == nt_double_value(1.0)),
+            "{path}: {reply:?}"
+        );
+    }
+    let audited = paths.audited.lock().unwrap();
+    assert!(
+        audited
+            .iter()
+            .all(|ev| ev.result == epics_bridge_rs::pva_gateway::AuditResult::Ok)
+            && audited.len() == 1,
+        "{audited:?}"
+    );
+}
+
+/// An unanswered RPC is refused at `rpc_timeout`, which the upstream
+/// client's longer timeout does not extend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_rpc_past_rpc_timeout_is_refused() {
+    let (us, _calls, _answer) = rpc_upstream();
+    let upstream = PvaClient::builder()
+        .server_addr(us.tcp_addr())
+        .timeout(FACT_BUDGET * 2)
+        .build();
+    let paths = RpcPaths::new(upstream, Duration::from_millis(300));
+    let refusal = format!("upstream rpc timeout for {SILENT_RPC}");
+    for path in RpcPaths::ALL {
+        let reply = tokio::time::timeout(FACT_BUDGET, paths.call(path, SILENT_RPC))
+            .await
+            .unwrap_or_else(|_| panic!("{path}: refused at rpc_timeout"));
+        assert!(
+            matches!(&reply, Err(message) if message.contains(&refusal)),
+            "{path}: {reply:?}"
+        );
+    }
+    let audited = paths.audited.lock().unwrap();
+    assert!(
+        matches!(&audited[..], [ev] if ev.result
+            == epics_bridge_rs::pva_gateway::AuditResult::Failed
+            && ev.error == refusal),
+        "{audited:?}"
+    );
+}
+
+/// The time an RPC's upstream channel takes to connect counts in
+/// `rpc_timeout`: a server that never speaks holds the RPC no longer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_rpc_on_an_upstream_that_never_connects_ends_at_rpc_timeout() {
+    let mute = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = PvaClient::builder()
+        .server_addr(mute.local_addr().unwrap())
+        .timeout(FACT_BUDGET * 2)
+        .build();
+    let paths = RpcPaths::new(upstream, Duration::from_millis(300));
+    let reply = tokio::time::timeout(FACT_BUDGET, paths.call("no peer", SILENT_RPC))
+        .await
+        .expect("refused at rpc_timeout");
+    assert_eq!(
+        reply.err(),
+        Some(format!("upstream rpc timeout for {SILENT_RPC}"))
+    );
+}
+
+/// Forwards connections to `upstream` and reports the pvRequest bytes of
+/// each RPC INIT a client sends over them.
+async fn rpc_init_recorder(
+    upstream: SocketAddr,
+) -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+    use epics_pva_rs::proto::Command;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (init, inits) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((down, _)) = listener.accept().await {
+            let init = init.clone();
+            tokio::spawn(async move {
+                let up = tokio::net::TcpStream::connect(upstream).await.unwrap();
+                let (mut from_up, mut to_up) = up.into_split();
+                let (mut from_down, mut to_down) = down.into_split();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut from_up, &mut to_down).await;
+                });
+                let mut header = [0u8; 8];
+                while from_down.read_exact(&mut header).await.is_ok() {
+                    let size: [u8; 4] = header[4..].try_into().unwrap();
+                    let (control, big_endian) = (header[2] & 0x01 != 0, header[2] & 0x80 != 0);
+                    let size = match (control, big_endian) {
+                        (true, _) => 0,
+                        (false, true) => u32::from_be_bytes(size),
+                        (false, false) => u32::from_le_bytes(size),
+                    };
+                    let mut payload = vec![0u8; size as usize];
+                    from_down.read_exact(&mut payload).await.unwrap();
+                    // sid, ioid, subcommand, then an INIT's pvRequest.
+                    if !control && header[3] == Command::Rpc.code() && payload[8] & 0x08 != 0 {
+                        let _ = init.send(payload[9..].to_vec());
+                    }
+                    to_up.write_all(&header).await.unwrap();
+                    to_up.write_all(&payload).await.unwrap();
+                }
+            });
+        }
+    });
+    (addr, inits)
+}
+
+/// An RPC whose downstream sent no pvRequest goes upstream with the very
+/// pvRequest bytes a plain `pvrpc` sends, with a peer and without one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_rpc_without_a_pv_request_sends_what_pvrpc_sends() {
+    let (us, _calls, answer) = rpc_upstream();
+    let (addr, mut inits) = rpc_init_recorder(us.tcp_addr()).await;
+    let upstream = || {
+        PvaClient::builder()
+            .server_addr(addr)
+            .timeout(FACT_BUDGET)
+            .build()
+    };
+    let (desc, value) = (nt_double_desc(), nt_double_value(1.0));
+    answer.notify_one();
+    upstream().pvrpc(SLOW_RPC, &desc, &value).await.unwrap();
+    let plain = inits.recv().await.unwrap();
+
+    let paths = RpcPaths::new(upstream(), FACT_BUDGET);
+    answer.notify_one();
+    paths.call("no peer", SLOW_RPC).await.unwrap();
+    assert_eq!(inits.recv().await.unwrap(), plain, "without a peer");
+
+    answer.notify_one();
+    paths.call_as_alice(None, desc, value).await.unwrap();
+    assert_eq!(inits.recv().await.unwrap(), plain, "for a peer");
+}
+
+/// A pvRequest or argument whose value is not of the type it declares is
+/// refused at the gateway, not sent as that type's default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_rpc_value_not_of_its_declared_type_is_refused() {
+    let (us, mut calls, answer) = rpc_upstream();
+    let upstream = PvaClient::builder()
+        .server_addr(us.tcp_addr())
+        .timeout(FACT_BUDGET)
+        .build();
+    let paths = RpcPaths::new(upstream, FACT_BUDGET);
+    let string = PvField::Scalar(ScalarValue::String("abc".into()));
+    let mut not_a_double = PvStructure::new("");
+    not_a_double.set(
+        "arg",
+        PvField::Variant(Box::new(epics_pva_rs::pvdata::VariantValue {
+            desc: Some(FieldDesc::Scalar(ScalarType::Double)),
+            value: string.clone(),
+        })),
+    );
+    let mut request = PvStructure::new("");
+    request.set("arg", string.clone());
+    let (desc, value) = (nt_double_desc(), nt_double_value(1.0));
+    let double = FieldDesc::Scalar(ScalarType::Double);
+
+    let mut refused = |what: &str, reply: Result<RpcReply, String>| {
+        assert!(
+            matches!(&reply, Err(message) if message.contains(what)),
+            "{what}: {reply:?}"
+        );
+        assert!(calls.try_recv().is_err(), "{what} reached the upstream");
+    };
+
+    // One forwarded by mistake is answered, not waited on.
+    answer.notify_one();
+    let bad = Some(PvField::Structure(not_a_double));
+    let reply = paths.call_as_alice(bad, desc.clone(), value.clone()).await;
+    refused("pvRequest", reply);
+    let reply = paths
+        .call_as_alice(None, double.clone(), string.clone())
+        .await;
+    refused("argument", reply);
+    let reply = paths.source.rpc(SLOW_RPC.as_bytes(), double, string).await;
+    refused("argument", reply.map_err(|e| e.message));
+    paths
+        .call_as_alice(Some(PvField::Structure(request)), desc, value)
+        .await
+        .expect("a pvRequest of its own type is forwarded");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_gateway_ends_at_its_interrupter() {
+    let us = PvaServer::isolated(Arc::new(SharedSource::new())).expect("upstream");
+    let upstream = PvaClient::builder().server_addr(us.tcp_addr()).build();
+    let gw = PvaGateway::start(&test_reactor(), gateway_cfg(Arc::new(upstream))).expect("gateway");
+    let interrupter = gw.interrupter();
+    let run = tokio::spawn(gw.run());
+    interrupter.interrupt();
+    tokio::time::timeout(FACT_BUDGET, run)
+        .await
+        .expect("run ends")
+        .unwrap()
+        .expect("run");
 }

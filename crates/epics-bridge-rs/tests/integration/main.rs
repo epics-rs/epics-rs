@@ -9,7 +9,9 @@ mod common;
 mod qsrv_named_ports;
 
 mod a_bare_ca_link_opens_no_pva_channel;
+mod a_channel_the_gateway_ends_answers_its_puts;
 mod a_compress_pva_inp_of_an_empty_array_keeps_its_ring;
+mod a_gateway_monitor_waits_for_a_late_upstream;
 mod a_gateway_peer_sees_one_order_at_any_worker_count;
 mod a_gateway_waits_for_a_late_upstream_type;
 mod a_group_put_refuses_a_link_member;
@@ -20,6 +22,8 @@ mod b106_transform_refusal_is_status_one;
 mod dbjlr_prints_the_pvxs_pva_report;
 mod dbpvar_prints_the_pvxs_channel_report;
 mod dual_ioc_rs_resolves_a_pva_link;
+mod gateways_end_by_the_signal_that_stopped_them;
+mod gateways_refuse_tls_they_cannot_serve;
 mod gw_upstream_unresponsive_window;
 mod pva_gateway;
 mod pva_gateway_hold_downstream;

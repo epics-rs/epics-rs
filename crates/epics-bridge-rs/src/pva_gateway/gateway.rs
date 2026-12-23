@@ -15,12 +15,12 @@ use std::time::Duration;
 
 use epics_base_rs::runtime::task::Period;
 use epics_base_rs::runtime::time::duration_from_secs;
-use epics_base_rs::server::access_security::{AccessSecurityConfig, parse_acf};
+use epics_base_rs::server::access_security::AccessSecurityConfig;
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::config::env as pva_env;
 use epics_pva_rs::server_native::source::{ChannelSource, DynSource};
 use epics_pva_rs::server_native::{
-    CompositeSource, PvaServer, PvaServerConfig, runtime::ServerReport,
+    CompositeSource, PvaServer, PvaServerConfig, ServerInterrupter, runtime::ServerReport,
 };
 
 use super::channel_cache::{ChannelCache, DEFAULT_CLEANUP_INTERVAL};
@@ -29,7 +29,7 @@ use super::error::{GwError, GwResult};
 use super::middleware::{
     AclConfig, AclLayer, AuditLayer, AuditSink, Layer, NoopAudit, ReadOnlyLayer,
 };
-use super::policy::{GatewayPolicy, PolicyFiles};
+use super::policy::{GatewayPolicy, PolicyFiles, read_acf};
 use super::source::GatewayChannelSource;
 use crate::acf_inp::{InpClient, PvaInpClient};
 use crate::putlog::PutLog;
@@ -39,9 +39,7 @@ use crate::putlog::PutLog;
 /// control ACF fails the gateway at startup instead of silently leaving
 /// the writable control surface closed.
 pub(super) fn load_acf_file(path: &str) -> GwResult<AccessSecurityConfig> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| GwError::Other(format!("control ACF '{path}': {e}")))?;
-    parse_acf(&content).map_err(|e| GwError::Other(format!("control ACF '{path}': {e}")))
+    read_acf(path.as_ref()).map_err(|e| GwError::Other(format!("control {e}")))
 }
 
 /// p4p's `ignoreByGUID` (`gw.py:703-708`): the upstream client of every one
@@ -62,8 +60,8 @@ pub(super) fn ignore_own_servers<'a>(
 /// you need.
 pub struct PvaGatewayConfig {
     /// Upstream PvaClient to use. When `None`, the gateway builds one
-    /// with `PvaClient::builder().build()` so it picks up the
-    /// `EPICS_PVA_*` environment defaults.
+    /// from the `EPICS_PVA_*` environment with `PvaClient::new`, and does
+    /// not start if that fails.
     pub upstream_client: Option<Arc<PvaClient>>,
     /// Downstream server bind config. Use [`PvaServerConfig::isolated`]
     /// for tests that should not pollute the real network.
@@ -71,13 +69,15 @@ pub struct PvaGatewayConfig {
     /// How often the cache prunes idle entries. Pass
     /// [`DEFAULT_CLEANUP_INTERVAL`] (30 s) to match pvxs.
     pub cleanup_interval: Period,
-    /// Per-PV connect timeout: the maximum time `has_pv` /
-    /// `get_value` / `subscribe` wait for the upstream IOC to deliver
-    /// a first monitor event. Default 5 s.
+    /// How long a downstream channel creation waits for its upstream channel
+    /// to connect, and [`PvaGateway::prefetch`] for each name. A monitor waits
+    /// for its upstream's answer as long as its client does. Default 5 s.
     pub connect_timeout: Duration,
-    /// Hard cap on the number of cached upstream entries. Past this,
+    /// Hard cap on the number of cached upstream channels. Past this,
     /// new lookups return `GwError::CacheFull` instead of growing the
-    /// cache further (DoS defence). Default 50 000.
+    /// cache further (DoS defence). It also caps the upstream monitors kept
+    /// for returning clients once no downstream monitor uses them; past it the
+    /// longest unused one goes. Default 50 000.
     pub max_cache_entries: usize,
     /// Hard cap on simultaneous downstream subscriber bridge tasks
     /// across all peers. Default 100 000.
@@ -100,7 +100,8 @@ pub struct PvaGatewayConfig {
     /// [`ReadOnlyLayer`] before it can reach the upstream — a
     /// read-only proxy deployment. Pre-fix the `read_only` intent had
     /// no config surface at all and the middleware was dead code.
-    /// Override via `EPICS_PVA_GW_READONLY` (`YES`/`1`/`true`).
+    /// Override via `EPICS_PVA_GW_READONLY` (`YES`/`TRUE`/`1` or
+    /// `NO`/`FALSE`/`0`, in any case).
     pub read_only: bool,
 
     /// optional pattern-matched access control. When
@@ -110,10 +111,10 @@ pub struct PvaGatewayConfig {
     /// they reach the upstream proxy. `None` installs no ACL layer.
     pub acl: Option<AclConfig>,
 
-    /// optional PUT (and, if the sink opts in, GET /
+    /// optional PUT (and, if the sink [opts in](AuditSink::audits), GET /
     /// MONITOR / RPC) audit sink. When `Some`, an [`AuditLayer`]
     /// emits a structured [`super::middleware::AuditEvent`] for every
-    /// PUT, carrying the downstream peer's credentials and the
+    /// audited operation, carrying the downstream peer's credentials and the
     /// outcome. `None` installs no audit layer.
     pub audit: Option<Arc<dyn AuditSink>>,
 
@@ -186,13 +187,16 @@ impl PvaGatewayConfig {
     /// - `EPICS_PVA_GW_MAX_CACHE_ENTRIES` (usize)
     /// - `EPICS_PVA_GW_MAX_SUBSCRIBERS` (usize)
     /// - `EPICS_PVA_GW_CONTROL_PREFIX` (string)
-    /// - `EPICS_PVA_GW_READONLY` (`YES`/`TRUE`/`1`)
+    /// - `EPICS_PVA_GW_READONLY` (`YES`/`TRUE`/`1` or `NO`/`FALSE`/`0`)
     /// - `EPICS_PVA_GW_CONTROL_ACF` (path — control-RPC authorization)
     /// - `EPICS_PVA_GW_CONTROL_RELOAD_ACF` (path — `:reload` default)
     ///
+    /// A value a variable does not take leaves the configured one.
+    ///
     /// The underlying `PvaServerConfig` is left untouched — call
     /// `.with_env()` on it separately if you also want
-    /// `EPICS_PVA[S]_*` applied to the downstream server.
+    /// `EPICS_PVA[S]_*` applied to the downstream server, or
+    /// `.with_tls_env()` for its TLS settings alone.
     pub fn with_env(mut self) -> Self {
         // Both timeout doubles go through the PVA env resolver (pvxs
         // `parse_timeout`): an out-of-range value such as `1e300` is finite
@@ -238,9 +242,15 @@ impl PvaGatewayConfig {
         // env in containerised gateways; `acl` / `audit` carry
         // structured state and stay programmatic-only.
         if let Ok(s) = std::env::var("EPICS_PVA_GW_READONLY") {
-            let t = s.trim();
-            self.read_only =
-                t.eq_ignore_ascii_case("YES") || t.eq_ignore_ascii_case("TRUE") || t == "1";
+            match s.trim().to_ascii_uppercase().as_str() {
+                "YES" | "TRUE" | "1" => self.read_only = true,
+                "NO" | "FALSE" | "0" => self.read_only = false,
+                _ => tracing::warn!(
+                    value = %s,
+                    read_only = self.read_only,
+                    "EPICS_PVA_GW_READONLY takes YES/TRUE/1 or NO/FALSE/0; keeping the configured value"
+                ),
+            }
         }
         if let Ok(s) = std::env::var("EPICS_PVA_GW_CONTROL_ACF") {
             let trimmed = s.trim();
@@ -309,9 +319,10 @@ impl PvaGateway {
         reactor: &epics_base_rs::runtime::task::Reactor,
         config: PvaGatewayConfig,
     ) -> GwResult<Self> {
-        let client = config
-            .upstream_client
-            .unwrap_or_else(|| Arc::new(PvaClient::builder().build()));
+        let client = match config.upstream_client {
+            Some(client) => client,
+            None => Arc::new(PvaClient::new().map_err(GwError::Upstream)?),
+        };
         let inputs = config
             .inp_client
             .unwrap_or_else(|| Arc::new(PvaInpClient::new(PvaClient::clone(&client))));
@@ -466,10 +477,14 @@ impl PvaGateway {
         self.server.report()
     }
 
-    /// Programmatic interrupt — trips `run()` from another task /
-    /// thread. Mirrors pvxs `Server::interrupt`.
+    /// See [`PvaServer::interrupt`]: ends the coming [`Self::run`].
     pub fn interrupt(&self) {
         self.server.interrupt();
+    }
+
+    /// A handle that ends [`Self::run`] from any task, before or during it.
+    pub fn interrupter(&self) -> ServerInterrupter {
+        self.server.interrupter()
     }
 
     /// Build a `PvaClient` pre-pointed at the gateway's downstream
@@ -511,6 +526,24 @@ mod tests {
             server_config: PvaServerConfig::isolated(),
             ..PvaGatewayConfig::default()
         }
+    }
+
+    /// A client keychain that does not load ends the start: a gateway that
+    /// came up without one could reach no upstream.
+    #[epics_base_rs::epics_test]
+    async fn a_client_keychain_that_does_not_load_refuses_the_start() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_TLS_KEYCHAIN", "/no-such-dir/client.p12"),
+            ("EPICS_PVAS_TLS_KEYCHAIN", ""),
+        ]) {
+            return;
+        }
+        let refused = PvaGateway::start(&crate::test_reactor(), isolated_cfg())
+            .err()
+            .expect("the start is refused");
+        assert!(matches!(refused, GwError::Upstream(_)), "{refused}");
+        let text = refused.to_string();
+        assert!(text.contains("/no-such-dir/client.p12"), "{text}");
     }
 
     /// R16-32: `EPICS_PVA_GW_*` timeout doubles are finite and positive at
@@ -564,6 +597,38 @@ mod tests {
             unsafe { own_process::set_in_own_process(N, raw) };
             let cfg = PvaGatewayConfig::default().with_env();
             assert_eq!(cfg.cleanup_interval.get(), want, "{raw}");
+        }
+    }
+
+    /// `EPICS_PVA_GW_READONLY` replaces the configured read-only only with a
+    /// value it takes.
+    #[test]
+    fn gw_readonly_env_it_does_not_take_keeps_the_configured_value() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        for (raw, takes) in [
+            ("YES", Some(true)),
+            (" true ", Some(true)),
+            ("1", Some(true)),
+            ("no", Some(false)),
+            ("FALSE", Some(false)),
+            ("0", Some(false)),
+            ("on", None),
+            ("y", None),
+            ("", None),
+            ("2", None),
+        ] {
+            // SAFETY: the one test of its process; no other thread exists.
+            unsafe { own_process::set_in_own_process("EPICS_PVA_GW_READONLY", raw) };
+            for read_only in [false, true] {
+                let cfg = PvaGatewayConfig {
+                    read_only,
+                    ..isolated_cfg()
+                }
+                .with_env();
+                assert_eq!(cfg.read_only, takes.unwrap_or(read_only), "{raw:?}");
+            }
         }
     }
 

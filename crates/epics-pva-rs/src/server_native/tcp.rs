@@ -1731,10 +1731,14 @@ enum ExecState {
 /// `Idle` (now transitioned to `Executing`) and the caller may spawn the
 /// task, or `None` to IGNORE this EXEC — either the op is already
 /// `Executing` (pvxs `serverget.cpp:511-514`: log + drop, do NOT abort the
-/// in-flight task) or the op no longer exists. The returned `op_id`
+/// in-flight task), the op no longer exists, or the source ended the channel:
+/// the client sends the EXEC again on its next one. The returned `op_id`
 /// (`OpState::monitor_op_id`, minted per op at INIT) tags this exec instance
 /// for the [`ExecFinished`] ABA guard.
 fn begin_exec(ch: &mut ChannelState, ioid: u32) -> Option<u64> {
+    if ch.control.is_closed() {
+        return None;
+    }
     match ch.op_mut(&ioid) {
         Some(op) if op.exec_state == ExecState::Executing => None,
         Some(op) => {
@@ -1980,8 +1984,8 @@ mod chan_table {
 
     use super::{
         Arc, ByteOrder, CREATE_CHANNEL_NO_SID, ChannelControl, ClientCredentials, DynSource,
-        ENDED_PUTS_KEPT, FIRST_SID, FieldDesc, InitRequestCache, IntroRequest, IntroWait, OpEnded,
-        OpKind, OpState, ParkedOp, PvField, RecordName, holds_any, next_op_id,
+        ENDED_PUTS_KEPT, ExecState, FIRST_SID, FieldDesc, InitRequestCache, IntroRequest,
+        IntroWait, OpEnded, OpKind, OpState, ParkedOp, PvField, RecordName, holds_any, next_op_id,
     };
 
     // Not `Clone`: `parked` owns the end handles for the descriptor waits
@@ -2164,6 +2168,16 @@ mod chan_table {
                 .flat_map(OpState::end_tasks)
                 .chain(self.parked.get(&ioid).and_then(ParkedOp::end_wait))
                 .collect()
+        }
+
+        /// Whether the source's close of the channel waits for a PUT or RPC
+        /// still running on it ([`ChannelControl::close_when_answered`]).
+        pub(super) fn awaits_answers(&self) -> bool {
+            self.control.is_answering()
+                && self.ops.values().any(|op| {
+                    op.exec_state == ExecState::Executing
+                        && matches!(op.kind, OpKind::Put | OpKind::Rpc)
+                })
         }
 
         /// Take the channel apart for its close callback. The parked waits
@@ -2365,6 +2379,30 @@ mod chan_table {
             })
         }
 
+        /// The channel `control` is of, while it is open.
+        pub(super) fn controlled(&self, control: &ChannelControl) -> Option<&ChannelState> {
+            self.by_sid
+                .get(&control.sid())
+                .filter(|ch| ch.control == *control)
+        }
+
+        /// End the monitors of the channel `control` is of. Each still sends
+        /// what was queued before this.
+        pub(super) fn end_monitors(&mut self, control: &ChannelControl) {
+            let monitors: Vec<u32> = self
+                .controlled(control)
+                .into_iter()
+                .flat_map(|ch| ch.ops.iter())
+                .filter(|(_, op)| op.kind == OpKind::Monitor)
+                .map(|(&ioid, _)| ioid)
+                .collect();
+            if let Some(mut ch) = self.get_mut(&control.sid()) {
+                for ioid in monitors {
+                    ch.remove_op(ioid);
+                }
+            }
+        }
+
         /// SID of the channel that owns the operation `ioid`, if any.
         pub(super) fn ioid_owner(&self, ioid: u32) -> Option<u32> {
             self.owner_by_ioid.get(&ioid).copied()
@@ -2547,14 +2585,18 @@ fn catch_handler_panic<T>(
     })
 }
 
-/// What the access gate of `src` grants `ctx`'s peer on `name`.
+/// What the access gate of `src` grants `ctx`'s peer for an operation of
+/// `channel` on `name`; `None` once `src` has ended the channel, when the
+/// operation neither reaches `src` nor is answered.
 async fn check_access(
     src: &DynSource,
     name: &RecordName,
     ctx: &crate::server_native::source::ChannelContext,
-) -> crate::server_native::source::AccessChecked {
+    channel: &ChannelControl,
+) -> Option<crate::server_native::source::AccessChecked> {
     let creds = &ctx.creds;
-    src.access_gate()
+    let checked = src
+        .access_gate()
         .check_with_roles(
             name,
             &creds.host,
@@ -2563,7 +2605,9 @@ async fn check_access(
             &creds.method,
             &creds.authority,
         )
-        .await
+        .await;
+    src.notify_channel_operation(name.as_bytes(), ctx, channel);
+    (!channel.is_closed()).then_some(checked)
 }
 
 #[derive(Debug, Clone)]
@@ -3820,12 +3864,15 @@ impl MonitorSubscriberArgs {
         let budget = self.tx.tx.updates.clone();
         let log = ctx.log.clone();
         let control = control.clone();
+        let channel = control.clone();
         let open = async move {
             let wm_levels = clamp_watermarks(src.monitor_watermarks(&name).await, ack_at);
             // Version capture must precede the check (an older-or-equal
             // captured version => the subscriber re-checks after a reload).
             let checked_at = src.access_gate().acl_version();
-            let checked = check_access(&src, &name, &ctx).await;
+            let checked = check_access(&src, &name, &ctx, &channel)
+                .await
+                .ok_or_else(channel_ended)?;
             // CBUG-C2: pvxs QSRV leaves the `NoConvert` a malformed
             // `record._options` raises uncaught (`singlesource.cpp:117-140`),
             // which resets the circuit under every other channel on it
@@ -4160,7 +4207,14 @@ async fn raw_monitor(
             let ev = match update {
                 RawUpdate::Event(ev) => ev,
                 RawUpdate::Seed { initial, fold } => {
-                    let mut ev = raw_seed_event(intro, mask, &initial, env.order_now());
+                    let mut ev = match raw_seed_event(intro, mask, &initial, env.order_now()) {
+                        Ok(ev) => ev,
+                        Err(e) => {
+                            let err = build_monitor_error(ioid, &unsendable(&e), env.order_now());
+                            fin.refuse(tx, err).await;
+                            return;
+                        }
+                    };
                     for newer in fold.into_iter().chain(rx_raw.release_first()) {
                         ev.squash(newer);
                     }
@@ -4433,7 +4487,7 @@ async fn decoded_monitor(
                     Ok(payload) => payload,
                     Err(e) => {
                         let err = build_monitor_error(ioid, &unsendable(&e), env.order_now());
-                        fin.reply(tx, err).await;
+                        fin.refuse(tx, err).await;
                         return;
                     }
                 };
@@ -6935,6 +6989,9 @@ pub(super) async fn handle_connection_io(
     // This connection keeps a sender to mint controls with, so the arm
     // never sees the queue end.
     let (close_tx, mut close_rx) = mpsc::unbounded_channel::<ChannelControl>();
+    // The channels their source closed, until [`ChannelState::awaits_answers`]
+    // lets each go.
+    let mut closing: Vec<ChannelControl> = Vec::new();
     let mut handshake_complete = false;
     // Client identity carried for the rest of the connection lifetime.
     //
@@ -7054,6 +7111,32 @@ pub(super) async fn handle_connection_io(
             // below, which is the only one of the two that can wake it.
             if tx.is_closed() {
                 return Ok(());
+            }
+            while let Some(due) = closing.iter().position(|control| {
+                !channels
+                    .controlled(control)
+                    .is_some_and(ChannelState::awaits_answers)
+            }) {
+                // A source closed one channel through its control (pvxs
+                // `ServerChannelControl::close`, serverchan.cpp:130-157).
+                // A control outliving its channel matches nothing here.
+                let control = closing.swap_remove(due);
+                if let Some(cid) = channels.controlled(&control).map(|ch| ch.cid) {
+                    let teardown = ChannelTeardownCtx {
+                        tx: &tx,
+                        order,
+                        peer,
+                        peer_entry: &peer_entry,
+                    };
+                    finalize_channel_destroy(
+                        control.sid(),
+                        cid,
+                        DestroyCause::ServerInitiated,
+                        &mut channels,
+                        &teardown,
+                    )
+                    .await;
+                }
             }
             // Wait on CREATE_CHANNEL completions (from the
             // connection's resolver workers), CREATE_CHANNEL requests waiting
@@ -7438,29 +7521,11 @@ pub(super) async fn handle_connection_io(
                     continue;
                 }
                 LoopWake::Closed(control) => {
-                    // A source closed one channel through its control (pvxs
-                    // `ServerChannelControl::close`, serverchan.cpp:130-157).
-                    // A control outliving its channel matches nothing here.
-                    if let Some(control) = control
-                        && let Some(cid) = channels
-                            .get(&control.sid())
-                            .filter(|ch| ch.control == control)
-                            .map(|ch| ch.cid)
-                    {
-                        let teardown = ChannelTeardownCtx {
-                            tx: &tx,
-                            order,
-                            peer,
-                            peer_entry: &peer_entry,
-                        };
-                        finalize_channel_destroy(
-                            control.sid(),
-                            cid,
-                            DestroyCause::ServerInitiated,
-                            &mut channels,
-                            &teardown,
-                        )
-                        .await;
+                    if let Some(control) = control {
+                        if control.is_answering() {
+                            channels.end_monitors(&control);
+                        }
+                        closing.push(control);
                     }
                     continue;
                 }
@@ -8838,6 +8903,12 @@ fn init_reply_frame(
     payload.seal(true, order, cmd.code())
 }
 
+/// Why an INIT whose channel its source has ended fails; [`refuse_init`]
+/// sends nothing on such a channel.
+fn channel_ended() -> OpError {
+    OpError::failed("the source ended the channel")
+}
+
 /// A PUT op's `open_put`, access check included, as the future the read
 /// loop polls once and parks the op behind when it waits. The op's
 /// pvRequest mask is taken here and only here, against the type the op
@@ -8850,11 +8921,14 @@ async fn put_open(
     intro: Arc<FieldDesc>,
     req_desc: Option<Arc<FieldDesc>>,
     ctx: crate::server_native::source::ChannelContext,
+    channel: ChannelControl,
 ) -> PutOpen {
     let log = ctx.log.clone();
     let desc = intro.clone();
     let open = async {
-        let checked = check_access(&source, &name, &ctx).await;
+        let checked = check_access(&source, &name, &ctx, &channel)
+            .await
+            .ok_or_else(channel_ended)?;
         source.open_put(checked, desc, ctx).await
     };
     let opened = catch_handler_panic(open)
@@ -9402,6 +9476,7 @@ async fn open_op(
             intro.clone(),
             req_desc,
             ctx,
+            ch.control.clone(),
         );
         let (ready_tx, op_id) = (park.ready_tx.clone(), op.monitor_op_id);
         let deliver = move |opened: Option<PutOpen>| {
@@ -9799,6 +9874,7 @@ async fn handle_op(
                 scratch: None,
             };
             let exec_fin_tx_task = exec_fin_tx.clone();
+            let channel = ch.control.clone();
             let run = poll_inline_or_spawn(reactor, async move {
                 // returns this op to `Idle` (via the read-loop owner)
                 // when the task ends, so a later explicit re-EXEC is accepted.
@@ -9811,12 +9887,13 @@ async fn handle_op(
                 };
                 let op_log = ctx.log.clone();
                 let read = async {
-                    let checked = check_access(&src, &pv_name, &ctx).await;
-                    src.try_read_flat_checked(checked, ctx).await
+                    let checked = check_access(&src, &pv_name, &ctx, &channel).await?;
+                    Some(src.try_read_flat_checked(checked, ctx).await)
                 };
                 let got = match catch_handler_panic(read).await {
-                    Ok(Ok(v)) => Ok(v),
-                    Ok(Err(e)) => Err(e.wire_status()),
+                    Ok(None) => return None,
+                    Ok(Some(Ok(v))) => Ok(v),
+                    Ok(Some(Err(e))) => Err(e.wire_status()),
                     Err(msg) => Err(Status::error(msg.to_string())),
                 };
                 exec_fin_guard
@@ -9885,6 +9962,7 @@ async fn handle_op(
                     scratch: None,
                 };
                 let exec_fin_tx_task = exec_fin_tx.clone();
+                let channel = ch.control.clone();
                 let run = poll_inline_or_spawn(reactor, async move {
                     let exec_fin_guard = ExecFinishGuard::new(exec_fin_tx_task, exec_fin);
                     let ctx = crate::server_native::source::ChannelContext {
@@ -9897,8 +9975,8 @@ async fn handle_op(
                     // gave the op.
                     let op_log = ctx.log.clone();
                     let read = async {
-                        let checked = check_access(&src, &pv_name, &ctx).await;
-                        match put_sink {
+                        let checked = check_access(&src, &pv_name, &ctx, &channel).await?;
+                        Some(match put_sink {
                             Some(sink) => {
                                 let mut sink = sink.0.lock_owned().await;
                                 sink.get(checked, ctx).await.map_err(|e| e.wire_status())
@@ -9907,11 +9985,13 @@ async fn handle_op(
                                 .read_checked(checked, ctx)
                                 .await
                                 .ok_or_else(|| Status::error("PV not found")),
-                        }
+                        })
                     };
-                    let got = catch_handler_panic(read)
-                        .await
-                        .unwrap_or_else(|msg| Err(Status::error(msg)));
+                    let got = match catch_handler_panic(read).await {
+                        Ok(None) => return None,
+                        Ok(Some(got)) => got,
+                        Err(msg) => Err(Status::error(msg)),
+                    };
                     exec_fin_guard
                         .reply(&tx_clone, move |tx| {
                             got.and_then(|read| {
@@ -9992,6 +10072,7 @@ async fn handle_op(
                 scratch: None,
             };
             let exec_fin_tx_task = exec_fin_tx.clone();
+            let channel = ch.control.clone();
             let run = poll_inline_or_spawn(reactor, async move {
                 let mut exec_fin_guard = ExecFinishGuard::new(exec_fin_tx_task, exec_fin);
                 let ctx = crate::server_native::source::ChannelContext {
@@ -10006,8 +10087,8 @@ async fn handle_op(
                 // inside the PUT and reply afterwards).
                 let op_log = ctx.log.clone();
                 let put = async {
-                    let checked = check_access(&src, &pv_name, &ctx).await;
-                    match put_sink {
+                    let checked = check_access(&src, &pv_name, &ctx, &channel).await?;
+                    Some(match put_sink {
                         Some(sink) => {
                             let mut sink = sink.0.lock_owned().await;
                             sink.put(checked, changed, &delta, ctx).await
@@ -10016,16 +10097,16 @@ async fn handle_op(
                             src.put_delta_checked(checked, intro_t.clone(), changed, &delta, ctx)
                                 .await
                         }
-                    }
+                    })
                 };
                 let result = catch_handler_panic(put)
                     .await
-                    .map_err(OpError::failed)
-                    .and_then(|r| r);
+                    .unwrap_or_else(|msg| Some(Err(OpError::failed(msg))));
                 // Source borrow released — send the scratch home with the
                 // completion signal (every later exit path goes through
                 // the guard's Drop).
                 exec_fin_guard.set_scratch((intro_t.clone(), delta));
+                let result = result?;
                 // This is the EXEC-only leg: the 0x40 readback returned at
                 // the top of the arm, so a PUT reply here is a bare status
                 // word and the readback has exactly one framing owner.
@@ -10226,15 +10307,76 @@ async fn handle_op(
                 scratch: None,
             };
             let exec_fin_tx_task = exec_fin_tx.clone();
+            let channel = ch.control.clone();
             let run = poll_inline_or_spawn(reactor, async move {
                 let exec_fin_guard = ExecFinishGuard::new(exec_fin_tx_task, exec_fin);
                 let op_log = rpc_ctx_val.log.clone();
                 let call = async {
-                    let checked = check_access(&src, &pv_name, &rpc_ctx_val).await;
-                    src.rpc_checked(checked, req_desc, req_value, rpc_ctx_val)
-                        .await
+                    let checked = check_access(&src, &pv_name, &rpc_ctx_val, &channel).await?;
+                    Some(
+                        src.rpc_checked(checked, req_desc, req_value, rpc_ctx_val)
+                            .await,
+                    )
                 };
-                let result = catch_handler_panic(call)
+                let result = match catch_handler_panic(call).await {
+                    Ok(None) => return None,
+                    Ok(Some(result)) => result,
+                    Err(msg) => Err(OpError::failed(msg)),
+                };
+                exec_fin_guard
+                    .reply(&tx_clone, move |tx| {
+                        match result {
+                            Ok(reply) => {
+                                let mut payload = tx.frame();
+                                payload.put_u32(ioid, order);
+                                // pvxs `serverget.cpp:83` echoes the request subcmd.
+                                payload.put_u8(subcmd);
+                                Status::ok().write_into(order, &mut payload);
+                                // pvxs `serverget.cpp:105-109`:
+                                //     auto type = Value::Helper::desc(value);
+                                //     to_wire(R, type);
+                                //     if(value) to_wire_full(R, value);
+                                // — the descriptor is ALWAYS written, the value
+                                // body only when the reply carries one.
+                                // `ExecOp::reply()` (the no-argument overload,
+                                // `srvcommon.h:108`) replies with a
+                                // default-constructed `Value`, so `desc()` is
+                                // `nullptr` and `to_wire(Buf&, const FieldDesc*)`
+                                // writes the single `0xFF` NULL type code
+                                // (`dataencode.cpp:29-33`).
+                                match reply {
+                                    RpcReply::Empty => {
+                                        payload.put_u8(crate::pvdata::encode::TAG_NULL);
+                                    }
+                                    RpcReply::Value(desc, value) => {
+                                        // Inline, not through the connection's
+                                        // EncodeTypeCache: that is the read loop's.
+                                        encode_type_desc(&desc, order, &mut payload);
+                                        if let Err(e) =
+                                            encode_pv_field(&value, &desc, order, &mut payload)
+                                        {
+                                            let status = Status::error(format!(
+                                                "RPC reply does not match its type: {e}"
+                                            ));
+                                            return ExecReply::error(
+                                                OpKind::Rpc,
+                                                ioid,
+                                                subcmd,
+                                                status,
+                                                order,
+                                            )
+                                            .after(&op_log, ioid, order);
+                                        }
+                                    }
+                                }
+                                ExecReply::done(payload.seal(true, order, Command::Rpc.code()))
+                            }
+                            Err(e) => {
+                                ExecReply::error(OpKind::Rpc, ioid, subcmd, e.wire_status(), order)
+                            }
+                        }
+                        .after(&op_log, ioid, order)
+                    })
                     .await
             });
             finish_exec_data_task(&mut ch, ioid, subcmd, run);

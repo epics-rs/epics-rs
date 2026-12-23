@@ -38,6 +38,7 @@ use epics_base_rs::runtime::sync::oneshot;
 use epics_base_rs::runtime::task::{Instant, Reactor};
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, RpcReply};
+use epics_pva_rs::server_native::config::ClientCredentials;
 use epics_pva_rs::server_native::{ChannelContext, SearchContext};
 
 use super::source::GatewayChannelSource;
@@ -343,6 +344,14 @@ impl<S: ChannelSource> ChannelSource for ReadOnly<S> {
     ) {
         self.inner.notify_channel_close(name, ctx, channel);
     }
+    fn notify_channel_operation(
+        &self,
+        name: &[u8],
+        ctx: &ChannelContext,
+        channel: &epics_pva_rs::server_native::ChannelControl,
+    ) {
+        self.inner.notify_channel_operation(name, ctx, channel);
+    }
     // R17-33: the delegation contract of a transparent layer — EVERY
     // trait method whose behaviour an inner source can override must be
     // forwarded, or the trait default silently replaces the inner's
@@ -403,7 +412,9 @@ impl<S: ChannelSource> ChannelSource for ReadOnly<S> {
 ///   [`regex`]-crate regular expression, **anchored** at both ends
 ///   (the matcher wraps it as `^(?:pattern)$`) so `BL10C:.*`
 ///   matches the same names a `BL10C:*` glob would, and a bare
-///   `MOTOR:VAL` regex matches only that exact name. Regexes are
+///   `MOTOR:VAL` regex matches only that exact name. In a name that
+///   is not valid UTF-8, a class that takes `U+FFFD`, such as `.` or
+///   `[^:]`, also takes an undecodable byte. Regexes are
 ///   compiled once at config-build time, not per PV check.
 ///
 /// A name is allowed iff it matches **no** deny pattern (glob or
@@ -417,10 +428,10 @@ pub struct AclConfig {
     pub allow_only: Vec<String>,
     /// B7: compiled regex deny patterns. Built via
     /// [`AclConfig::deny_regex`]; anchored at both ends.
-    deny_re: Vec<regex::bytes::Regex>,
+    deny_re: Vec<AclRegex>,
     /// B7: compiled regex allow-only patterns. Built via
     /// [`AclConfig::allow_regex`]; anchored at both ends.
-    allow_re: Vec<regex::bytes::Regex>,
+    allow_re: Vec<AclRegex>,
 }
 
 impl AclConfig {
@@ -476,9 +487,32 @@ impl AclConfig {
 /// letting it consume unbounded memory at compile time.
 const ACL_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 
-/// B7: compile `pattern` as a both-ends-anchored regex so a regex
+/// The limit of [`AclRegex::undecodable`], which is up to 5.7 times the size
+/// of the pattern it is made from: a repeated undecodable byte's.
+const ACL_UNDECODABLE_SIZE_LIMIT: usize = 6 * ACL_REGEX_SIZE_LIMIT;
+
+/// B7: a pattern compiled as a both-ends-anchored regex so a regex
 /// ACL entry matches whole PV names, mirroring glob semantics
-/// (`BL10C:*` ≡ `BL10C:.*`, bare token ≡ exact match). Wrapping in a
+/// (`BL10C:*` ≡ `BL10C:.*`, bare token ≡ exact match).
+#[derive(Clone, Debug)]
+struct AclRegex {
+    pattern: regex::bytes::Regex,
+    /// For a name that is not valid UTF-8, as [`mark_undecodable`] spells it:
+    /// [`taking_undecodable`] of the pattern. `None` if it takes no
+    /// undecodable byte.
+    undecodable: Option<regex::bytes::Regex>,
+}
+
+impl AclRegex {
+    fn is_match(&self, name: &[u8]) -> bool {
+        match &self.undecodable {
+            Some(re) if std::str::from_utf8(name).is_err() => re.is_match(&mark_undecodable(name)),
+            _ => self.pattern.is_match(name),
+        }
+    }
+}
+
+/// Wrapping `pattern` in a
 /// non-capturing group keeps top-level alternation (`a|b`) anchored
 /// as `^(?:a|b)$` rather than `^a|b$`.
 ///
@@ -486,11 +520,100 @@ const ACL_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 /// and `dfa_size_limit` so an operator-supplied pathological pattern
 /// fails fast with a bounded `regex::Error` rather than compiling
 /// with the crate defaults (which allow far larger programs).
-fn compile_anchored(pattern: &str) -> Result<regex::bytes::Regex, regex::Error> {
-    regex::bytes::RegexBuilder::new(&format!("^(?:{pattern})$"))
-        .size_limit(ACL_REGEX_SIZE_LIMIT)
-        .dfa_size_limit(ACL_REGEX_SIZE_LIMIT)
+fn compile_anchored(pattern: &str) -> Result<AclRegex, regex::Error> {
+    let compile = |pattern: &str, limit: usize| {
+        regex::bytes::RegexBuilder::new(pattern)
+            .size_limit(limit)
+            .dfa_size_limit(limit)
+            .build()
+    };
+    let anchored = format!("^(?:{pattern})$");
+    let pattern = compile(&anchored, ACL_REGEX_SIZE_LIMIT)?;
+    let hir = regex_syntax::ParserBuilder::new()
+        .utf8(false)
         .build()
+        .parse(&anchored)
+        .map_err(|e| regex::Error::Syntax(e.to_string()))?;
+    let widened = taking_undecodable(&hir);
+    let undecodable = (widened != hir)
+        .then(|| compile(&widened.to_string(), ACL_UNDECODABLE_SIZE_LIMIT))
+        .transpose()?;
+    Ok(AclRegex {
+        pattern,
+        undecodable,
+    })
+}
+
+/// Stands before each undecodable byte in [`mark_undecodable`]: a byte that is
+/// in no character's UTF-8, so what follows it is not a character's either.
+const UNDECODABLE: u8 = 0xFF;
+
+fn mark_undecodable(name: &[u8]) -> Vec<u8> {
+    let mut marked = Vec::with_capacity(2 * name.len());
+    for chunk in name.utf8_chunks() {
+        marked.extend_from_slice(chunk.valid().as_bytes());
+        for byte in chunk.invalid() {
+            marked.extend([UNDECODABLE, *byte]);
+        }
+    }
+    marked
+}
+
+/// `hir` for a name spelled by [`mark_undecodable`]. What names bytes takes
+/// them marked too, and so does every class that takes U+FFFD, the character
+/// a lossy decode puts for an undecodable byte.
+fn taking_undecodable(hir: &regex_syntax::hir::Hir) -> regex_syntax::hir::Hir {
+    use regex_syntax::hir::{Capture, Class, ClassBytes, ClassBytesRange, Hir, HirKind};
+    let bytes = |start, end| ClassBytes::new([ClassBytesRange::new(start, end)]);
+    let or_marked = |unmarked: Hir, marked: ClassBytes| {
+        let marked = Hir::class(Class::Bytes(marked));
+        Hir::alternation(vec![
+            unmarked,
+            Hir::concat(vec![Hir::literal([UNDECODABLE]), marked]),
+        ])
+    };
+    let bytes_or_marked = |class: &ClassBytes| {
+        let mut marked = class.clone();
+        marked.intersect(&bytes(0x80, 0xFF));
+        let mut unmarked = class.clone();
+        unmarked.difference(&bytes(UNDECODABLE, UNDECODABLE));
+        or_marked(Hir::class(Class::Bytes(unmarked)), marked)
+    };
+    let all = |subs: &[Hir]| subs.iter().map(taking_undecodable).collect();
+    match hir.kind() {
+        HirKind::Class(Class::Unicode(class))
+            if class.iter().any(|range| {
+                (range.start()..=range.end()).contains(&char::REPLACEMENT_CHARACTER)
+            }) =>
+        {
+            or_marked(hir.clone(), bytes(0x80, 0xFF))
+        }
+        HirKind::Class(Class::Bytes(class)) if !class.is_ascii() => bytes_or_marked(class),
+        HirKind::Literal(literal) if std::str::from_utf8(&literal.0).is_err() => {
+            let mut parts = Vec::new();
+            for chunk in literal.0.utf8_chunks() {
+                parts.push(Hir::literal(chunk.valid().as_bytes()));
+                parts.extend(
+                    chunk
+                        .invalid()
+                        .iter()
+                        .map(|byte| bytes_or_marked(&bytes(*byte, *byte))),
+                );
+            }
+            Hir::concat(parts)
+        }
+        HirKind::Repetition(repetition) => {
+            Hir::repetition(repetition.with(taking_undecodable(&repetition.sub)))
+        }
+        HirKind::Capture(capture) => Hir::capture(Capture {
+            index: capture.index,
+            name: capture.name.clone(),
+            sub: Box::new(taking_undecodable(&capture.sub)),
+        }),
+        HirKind::Concat(subs) => Hir::concat(all(subs)),
+        HirKind::Alternation(subs) => Hir::alternation(all(subs)),
+        HirKind::Empty | HirKind::Literal(_) | HirKind::Class(_) | HirKind::Look(_) => hir.clone(),
+    }
 }
 
 /// Match `name` against a glob `pattern` where each `*` matches any
@@ -990,6 +1113,14 @@ impl<S: ChannelSource> ChannelSource for Acl<S> {
     ) {
         self.inner.notify_channel_close(name, ctx, channel);
     }
+    fn notify_channel_operation(
+        &self,
+        name: &[u8],
+        ctx: &ChannelContext,
+        channel: &epics_pva_rs::server_native::ChannelControl,
+    ) {
+        self.inner.notify_channel_operation(name, ctx, channel);
+    }
     // R17-33 (see `ReadOnly`): forward every method whose inner override
     // the trait default would mask — applying this layer's deny-list where
     // the method is a READ gate, so forwarding never widens access.
@@ -1031,14 +1162,15 @@ impl<S: ChannelSource> ChannelSource for Acl<S> {
 
 // ── AuditLayer ───────────────────────────────────────────────────
 
-/// Hook fired on every PUT. Ops typically wire this into a file
+/// Hook fired on every PUT, and on the other operations the sink
+/// [audits](Self::audits). Ops typically wire this into a file
 /// sink (line-based JSON, libca-asLib text, etc.) — the layer
 /// stays format-agnostic.
 ///
 /// **Implementation contract**: `record` is called synchronously
-/// from inside the `put_value` async path. Any blocking I/O the
+/// from inside the operation's async path. Any blocking I/O the
 /// implementation does (file write, network send) blocks the
-/// calling tokio worker thread for the duration of the PUT, so
+/// calling tokio worker thread for the duration of the record, so
 /// real-world implementations should either:
 /// - keep `record` purely in-memory (counter increment, mpsc
 ///   try_send into a background drain task), or
@@ -1048,6 +1180,40 @@ impl<S: ChannelSource> ChannelSource for Acl<S> {
 /// The default `ClosureAudit` is fine for tests and counters.
 pub trait AuditSink: Send + Sync + 'static {
     fn record(&self, event: AuditEvent);
+
+    /// Whether a layer over this sink also audits operations of `event`'s
+    /// kind. Asked once, when the layer is built; a PUT is audited whatever
+    /// the answer.
+    fn audits(&self, event: AuditEventKind) -> bool {
+        event == AuditEventKind::Put
+    }
+}
+
+/// The kinds of operation a layer audits. A PUT always is.
+#[derive(Clone, Copy)]
+struct AuditedKinds {
+    get: bool,
+    subscribe: bool,
+    rpc: bool,
+}
+
+impl AuditedKinds {
+    fn of(sink: &impl AuditSink) -> Self {
+        Self {
+            get: sink.audits(AuditEventKind::Get),
+            subscribe: sink.audits(AuditEventKind::Subscribe),
+            rpc: sink.audits(AuditEventKind::Rpc),
+        }
+    }
+
+    fn contains(self, event: AuditEventKind) -> bool {
+        match event {
+            AuditEventKind::Put => true,
+            AuditEventKind::Get => self.get,
+            AuditEventKind::Subscribe => self.subscribe,
+            AuditEventKind::Rpc => self.rpc,
+        }
+    }
 }
 
 /// Default no-op sink — useful when wiring a layer chain in tests.
@@ -1065,6 +1231,9 @@ impl<A: AuditSink + ?Sized> AuditSink for Arc<A> {
     fn record(&self, event: AuditEvent) {
         (**self).record(event);
     }
+    fn audits(&self, event: AuditEventKind) -> bool {
+        (**self).audits(event)
+    }
 }
 
 /// Boxed-closure audit sink — convenient for inline tests +
@@ -1077,8 +1246,8 @@ impl<F: Fn(AuditEvent) + Send + Sync + 'static> AuditSink for ClosureAudit<F> {
     }
 }
 
-/// Bounded-mpsc adapter that drains audit events on a background
-/// task. Use this when the underlying sink does blocking I/O
+/// Bounded-mpsc adapter that hands audit events to the runtime's
+/// blocking pool, one at a time. Use this when the underlying sink does blocking I/O
 /// (file write, network send, syslog) — the AuditLayer's
 /// `record()` becomes a non-blocking `try_send` that drops on
 /// queue overflow rather than stalling the PUT path.
@@ -1099,24 +1268,33 @@ pub struct MpscAuditSink {
     /// sustained overload is strictly better than pinning a
     /// downstream PUT.
     drops: Arc<std::sync::atomic::AtomicU64>,
+    /// What the wrapped sink audits.
+    audits: AuditedKinds,
 }
 
 impl MpscAuditSink {
     /// Wrap a blocking sink (anything that impls AuditSink) in a
     /// bounded queue. `capacity` is the max in-flight events; past
     /// that the layer's `record()` becomes a no-op + drop counter
-    /// increment. `inner` runs on the spawned drainer task — its
-    /// `record()` is allowed to block.
+    /// increment. `inner` runs on the blocking pool, so its `record()`
+    /// is allowed to block; one that panics loses only its own event.
     pub fn wrap<A: AuditSink>(reactor: &Reactor, capacity: usize, inner: A) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<AuditEvent>(capacity.max(1));
+        let audits = AuditedKinds::of(&inner);
+        let inner = Arc::new(inner);
+        let blocking = reactor.clone();
         reactor.spawn(async move {
             while let Some(ev) = rx.recv().await {
-                inner.record(ev);
+                let sink = inner.clone();
+                if let Err(e) = blocking.spawn_blocking(move || sink.record(ev)).await {
+                    tracing::error!(error = %e, "the audit sink failed to record an event");
+                }
             }
         });
         Self {
             tx,
             drops: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            audits,
         }
     }
 
@@ -1136,15 +1314,16 @@ impl AuditSink for MpscAuditSink {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
+    fn audits(&self, event: AuditEventKind) -> bool {
+        self.audits.contains(event)
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct AuditEvent {
     /// PV name the operation targeted.
     pub pv: String,
-    /// Operation type. Currently only PUT triggers the layer; new
-    /// variants will be additive when other op types start
-    /// auditing.
+    /// Operation type.
     pub event: AuditEventKind,
     /// Authenticated user from the downstream peer's
     /// `ChannelContext`. Empty for `put_value` (non-credentialed)
@@ -1167,15 +1346,17 @@ pub struct AuditEvent {
 pub enum AuditEventKind {
     /// PUT operation — the layer always audits these.
     Put,
-    /// GET operation. Audited only when [`AuditLayer::with_get`]
+    /// GET operation. Audited only when the sink
+    /// [audits](AuditSink::audits) it or [`AuditLayer::with_get`]
     /// is enabled; defaults off because GET frequency is
     /// typically much higher than PUT.
     Get,
-    /// Subscribe / monitor INIT. Logged when an audit-enabled
-    /// layer wraps a source whose `subscribe` returns a fresh
-    /// receiver. Distinct from individual update events.
+    /// Subscribe / monitor INIT, distinct from individual update
+    /// events. Audited only when the sink audits it or
+    /// [`AuditLayer::with_subscribe`] is enabled.
     Subscribe,
-    /// RPC dispatch.
+    /// RPC dispatch. Audited only when the sink audits it or
+    /// [`AuditLayer::with_rpc`] is enabled.
     Rpc,
 }
 
@@ -1183,6 +1364,8 @@ pub enum AuditEventKind {
 pub enum AuditResult {
     Ok,
     Denied,
+    /// Failed, or cancelled by its client before the gateway learned its
+    /// outcome: a cancelled PUT or RPC may have been applied upstream.
     Failed,
 }
 
@@ -1196,6 +1379,7 @@ pub enum AuditResult {
 /// classified `Failed`, because only a gateway access decision sets
 /// the `Denied` kind.
 fn make_audit_event(
+    event: AuditEventKind,
     name: impl AsRef<[u8]>,
     user: impl AsRef<[u8]>,
     host: &str,
@@ -1214,7 +1398,7 @@ fn make_audit_event(
     AuditEvent {
         // The gateway audit record is Rust-only and text.
         pv: String::from_utf8_lossy(name.as_ref()).into_owned(),
-        event: AuditEventKind::Put,
+        event,
         user: String::from_utf8_lossy(user.as_ref()).into_owned(),
         host: host.to_string(),
         result: kind,
@@ -1223,27 +1407,98 @@ fn make_audit_event(
     }
 }
 
+/// The error of a row whose operation was cancelled.
+const CANCELLED: &str = "cancelled before the gateway learned its outcome";
+
+/// The one row an audited operation leaves, recorded when this drops: with
+/// the outcome given to [`Self::end`], or as an operation whose outcome the
+/// gateway never learned, because the client cancelled it or closed its
+/// connection. A cancelled PUT or RPC may have been applied upstream.
+struct AuditRow<'a, A: AuditSink> {
+    sink: &'a A,
+    event: AuditEventKind,
+    pv: RecordName,
+    /// `None` on the ctx-less paths, which have no peer.
+    creds: Option<Arc<ClientCredentials>>,
+    outcome: Result<(), OpError>,
+}
+
+impl<'a, A: AuditSink> AuditRow<'a, A> {
+    fn open(
+        sink: &'a A,
+        event: AuditEventKind,
+        pv: RecordName,
+        creds: Option<Arc<ClientCredentials>>,
+    ) -> Self {
+        Self {
+            sink,
+            event,
+            pv,
+            creds,
+            outcome: Err(OpError::failed(CANCELLED)),
+        }
+    }
+
+    fn end(mut self, outcome: Result<(), OpError>) {
+        self.outcome = outcome;
+    }
+}
+
+impl<A: AuditSink> Drop for AuditRow<'_, A> {
+    fn drop(&mut self) {
+        let (user, host) = match &self.creds {
+            Some(creds) => (creds.account.as_bytes(), creds.host.as_str()),
+            None => (&b""[..], ""),
+        };
+        let row = make_audit_event(self.event, &self.pv, user, host, &self.outcome);
+        // A panic here would end an operation already done, or the process
+        // when the operation itself is unwinding.
+        let recorded = epics_base_rs::runtime::background::facility::contain(
+            std::panic::AssertUnwindSafe(|| self.sink.record(row)),
+        );
+        if recorded.is_err() {
+            tracing::error!(pv = %self.pv, "the audit sink panicked on an event");
+        }
+    }
+}
+
+/// A result's audited outcome.
+fn outcome<T>(result: &Result<T, OpError>) -> Result<(), OpError> {
+    result.as_ref().map(drop).map_err(OpError::clone)
+}
+
+/// The audited outcome of an operation that answers only whether it was
+/// served: a miss is `Failed`, since the read gate refuses a denied peer
+/// before the operation.
+fn served<T>(result: &Option<T>, pv: impl AsRef<[u8]>, unserved: &str) -> Result<(), OpError> {
+    match result {
+        Some(_) => Ok(()),
+        None => Err(OpError::failed(format!(
+            "PV '{}' {unserved}",
+            String::from_utf8_lossy(pv.as_ref())
+        ))),
+    }
+}
+
 pub struct AuditLayer<A: AuditSink> {
     sink: Arc<A>,
-    audit_get: bool,
-    audit_subscribe: bool,
-    audit_rpc: bool,
+    audits: AuditedKinds,
 }
 
 impl<A: AuditSink> AuditLayer<A> {
-    /// New layer that audits PUT only (high-signal events).
+    /// New layer that audits every PUT and the other operations `sink`
+    /// [audits](AuditSink::audits), by default none.
     ///
-    /// **Note**: `sink.record()` runs synchronously inside the PUT
+    /// **Note**: `sink.record()` runs synchronously inside the operation's
     /// path. If your sink does blocking I/O (file write, syslog,
     /// HTTP), wrap it with [`MpscAuditSink::wrap`] first or use the
     /// [`AuditLayer::with_blocking_sink`] convenience constructor —
-    /// otherwise gateway worker threads stall under sustained load.
+    /// otherwise gateway worker threads stall under sustained load. A
+    /// `record()` that panics loses only its own event.
     pub fn new(sink: A) -> Self {
         Self {
+            audits: AuditedKinds::of(&sink),
             sink: Arc::new(sink),
-            audit_get: false,
-            audit_subscribe: false,
-            audit_rpc: false,
         }
     }
 }
@@ -1252,16 +1507,11 @@ impl AuditLayer<MpscAuditSink> {
     /// Construct an audit layer where the user-supplied sink may
     /// block (file write, syslog, etc.). Wraps `inner` in an
     /// [`MpscAuditSink`] of `capacity`; the layer's `record()`
-    /// becomes a non-blocking try_send and a background drainer task
-    /// services the blocking I/O. Audit events past `capacity` are
+    /// becomes a non-blocking try_send and the runtime's blocking pool
+    /// services the I/O. Audit events past `capacity` are
     /// dropped (counted via [`MpscAuditSink::drops`]).
     pub fn with_blocking_sink<I: AuditSink>(reactor: &Reactor, capacity: usize, inner: I) -> Self {
-        Self {
-            sink: Arc::new(MpscAuditSink::wrap(reactor, capacity, inner)),
-            audit_get: false,
-            audit_subscribe: false,
-            audit_rpc: false,
-        }
+        Self::new(MpscAuditSink::wrap(reactor, capacity, inner))
     }
 }
 
@@ -1270,20 +1520,20 @@ impl<A: AuditSink> AuditLayer<A> {
     /// because GET frequency dominates real workloads (a Phoebus
     /// dashboard polls dozens per second).
     pub fn with_get(mut self) -> Self {
-        self.audit_get = true;
+        self.audits.get = true;
         self
     }
 
     /// Also audit subscribe (monitor INIT). One event per
     /// subscriber connect — distinct from per-update events.
     pub fn with_subscribe(mut self) -> Self {
-        self.audit_subscribe = true;
+        self.audits.subscribe = true;
         self
     }
 
     /// Also audit RPC dispatch.
     pub fn with_rpc(mut self) -> Self {
-        self.audit_rpc = true;
+        self.audits.rpc = true;
         self
     }
 }
@@ -1291,9 +1541,7 @@ impl<A: AuditSink> AuditLayer<A> {
 pub struct Audited<S, A> {
     inner: Arc<S>,
     sink: Arc<A>,
-    audit_get: bool,
-    audit_subscribe: bool,
-    audit_rpc: bool,
+    audits: AuditedKinds,
 }
 
 /// The inner source's PUT sink behind an [`Audited`]: every put records the
@@ -1316,18 +1564,20 @@ impl<A: AuditSink> PutSink for AuditedPutSink<A> {
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SourceRead, OpError>> + Send + 'a>>
     {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let row = self.audit_get.then(|| {
+            let pv = checked.pv_name().clone();
+            AuditRow::open(
+                &*self.audit,
+                AuditEventKind::Get,
+                pv,
+                Some(ctx.creds.clone()),
+            )
+        });
         let get = self.inner.get(checked, ctx);
-        let (audit, audit_get) = (&self.audit, self.audit_get);
         Box::pin(async move {
             let result = get.await;
-            if audit_get {
-                let outcome = result.as_ref().map(drop).map_err(Clone::clone);
-                let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-                ev.event = AuditEventKind::Get;
-                audit.record(ev);
+            if let Some(row) = row {
+                row.end(outcome(&result));
             }
             result
         })
@@ -1340,14 +1590,16 @@ impl<A: AuditSink> PutSink for AuditedPutSink<A> {
         delta: &'a PvField,
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OpError>> + Send + 'a>> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let row = AuditRow::open(
+            &*self.audit,
+            AuditEventKind::Put,
+            checked.pv_name().clone(),
+            Some(ctx.creds.clone()),
+        );
         let put = self.inner.put(checked, changed, delta, ctx);
-        let audit = &self.audit;
         Box::pin(async move {
             let result = put.await;
-            audit.record(make_audit_event(&pv, &user, &host, &result));
+            row.end(result.clone());
             result
         })
     }
@@ -1359,10 +1611,22 @@ impl<S: ChannelSource, A: AuditSink> Layer<S> for AuditLayer<A> {
         Audited {
             inner: Arc::new(inner),
             sink: self.sink,
-            audit_get: self.audit_get,
-            audit_subscribe: self.audit_subscribe,
-            audit_rpc: self.audit_rpc,
+            audits: self.audits,
         }
+    }
+}
+
+impl<S, A: AuditSink> Audited<S, A> {
+    /// The row of an operation of `event`'s kind, if this layer audits it.
+    fn row(
+        &self,
+        event: AuditEventKind,
+        pv: impl Into<RecordName>,
+        creds: Option<&Arc<ClientCredentials>>,
+    ) -> Option<AuditRow<'_, A>> {
+        self.audits
+            .contains(event)
+            .then(|| AuditRow::open(&*self.sink, event, pv.into(), creds.cloned()))
     }
 }
 
@@ -1402,27 +1666,19 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         self.inner.await_introspection(name, ctx).await
     }
     async fn get_value(&self, name: &[u8]) -> Option<PvField> {
+        let row = self.row(AuditEventKind::Get, name, None);
         let result = self.inner.get_value(name).await;
-        if self.audit_get {
-            // GET has no error path here — None means "missing" not
-            // "denied" — so we model it as Ok with empty error.
-            let outcome: Result<(), OpError> = if result.is_some() {
-                Ok(())
-            } else {
-                Err(OpError::failed(format!(
-                    "PV '{}' not found",
-                    String::from_utf8_lossy(name)
-                )))
-            };
-            let mut ev = make_audit_event(name, "", "", &outcome);
-            ev.event = AuditEventKind::Get;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(served(&result, name, "not found"));
         }
         result
     }
     async fn put_value(&self, name: &[u8], value: PvField) -> Result<(), OpError> {
+        let row = self.row(AuditEventKind::Put, name, None);
         let result = self.inner.put_value(name, value).await;
-        self.sink.record(make_audit_event(name, "", "", &result));
+        if let Some(row) = row {
+            row.end(result.clone());
+        }
         result
     }
     // typed PUT — emits a credential-aware audit row and
@@ -1433,12 +1689,15 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         value: PvField,
         ctx: ChannelContext,
     ) -> Result<(), OpError> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let row = self.row(
+            AuditEventKind::Put,
+            checked.pv_name().clone(),
+            Some(&ctx.creds),
+        );
         let result = self.inner.put_value_checked(checked, value, ctx).await;
-        self.sink
-            .record(make_audit_event(&pv, &user, &host, &result));
+        if let Some(row) = row {
+            row.end(result.clone());
+        }
         result
     }
     // A BitSet-delta PUT records the same audit row shape as
@@ -1457,15 +1716,18 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         delta: &PvField,
         ctx: ChannelContext,
     ) -> Result<(), OpError> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let row = self.row(
+            AuditEventKind::Put,
+            checked.pv_name().clone(),
+            Some(&ctx.creds),
+        );
         let result = self
             .inner
             .put_delta_checked(checked, desc, changed, delta, ctx)
             .await;
-        self.sink
-            .record(make_audit_event(&pv, &user, &host, &result));
+        if let Some(row) = row {
+            row.end(result.clone());
+        }
         result
     }
     async fn open_put(
@@ -1474,12 +1736,21 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         desc: std::sync::Arc<FieldDesc>,
         ctx: ChannelContext,
     ) -> Result<Option<Box<dyn PutSink>>, OpError> {
-        let sink = self.inner.open_put(checked, desc, ctx).await?;
-        Ok(sink.map(|inner| {
+        let pv = checked.pv_name().clone();
+        let creds = ctx.creds.clone();
+        let opened = self.inner.open_put(checked, desc, ctx).await;
+        // The op a refused INIT would have opened never comes to a PUT, so
+        // the refusal is the PUT's outcome.
+        if let Err(e) = &opened
+            && let Some(row) = self.row(AuditEventKind::Put, pv, Some(&creds))
+        {
+            row.end(Err(e.clone()));
+        }
+        Ok(opened?.map(|inner| {
             Box::new(AuditedPutSink {
                 inner,
                 audit: self.sink.clone(),
-                audit_get: self.audit_get,
+                audit_get: self.audits.get,
             }) as Box<dyn PutSink>
         }))
     }
@@ -1488,24 +1759,11 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         checked: epics_pva_rs::server_native::source::AccessChecked,
         ctx: ChannelContext,
     ) -> Option<PvField> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let pv = checked.pv_name().clone();
+        let row = self.row(AuditEventKind::Get, pv.clone(), Some(&ctx.creds));
         let result = self.inner.get_value_checked(checked, ctx).await;
-        if self.audit_get {
-            // GET returns Option, which cannot distinguish "not found"
-            // from "read-denied" — the read gate enforces denial upstream
-            // by refusing to mint a readable token, so a None reaching
-            // here (after a permitted read) is operationally a miss
-            // (Failed), not an access denial.
-            let outcome: Result<(), OpError> = if result.is_some() {
-                Ok(())
-            } else {
-                Err(OpError::failed(format!("PV '{pv}' not found")))
-            };
-            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-            ev.event = AuditEventKind::Get;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(served(&result, &pv, "not found"));
         }
         result
     }
@@ -1519,19 +1777,11 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         checked: epics_pva_rs::server_native::source::AccessChecked,
         ctx: ChannelContext,
     ) -> Option<SourceRead> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let pv = checked.pv_name().clone();
+        let row = self.row(AuditEventKind::Get, pv.clone(), Some(&ctx.creds));
         let result = self.inner.read_checked(checked, ctx).await;
-        if self.audit_get {
-            let outcome: Result<(), OpError> = if result.is_some() {
-                Ok(())
-            } else {
-                Err(OpError::failed(format!("PV '{pv}' not found")))
-            };
-            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-            ev.event = AuditEventKind::Get;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(served(&result, &pv, "not found"));
         }
         result
     }
@@ -1541,15 +1791,14 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         checked: epics_pva_rs::server_native::source::AccessChecked,
         ctx: ChannelContext,
     ) -> Result<FlatRead, OpError> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let row = self.row(
+            AuditEventKind::Get,
+            checked.pv_name().clone(),
+            Some(&ctx.creds),
+        );
         let result = self.inner.try_read_flat_checked(checked, ctx).await;
-        if self.audit_get {
-            let outcome = result.as_ref().map(|_| ()).map_err(OpError::clone);
-            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-            ev.event = AuditEventKind::Get;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(outcome(&result));
         }
         result
     }
@@ -1558,19 +1807,11 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         checked: epics_pva_rs::server_native::source::AccessChecked,
         ctx: ChannelContext,
     ) -> Option<MonitorStream<PvField>> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let pv = checked.pv_name().clone();
+        let row = self.row(AuditEventKind::Subscribe, pv.clone(), Some(&ctx.creds));
         let result = self.inner.subscribe_checked(checked, ctx).await;
-        if self.audit_subscribe {
-            let outcome: Result<(), OpError> = if result.is_some() {
-                Ok(())
-            } else {
-                Err(OpError::failed(format!("PV '{pv}' not subscribable")))
-            };
-            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-            ev.event = AuditEventKind::Subscribe;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(served(&result, &pv, "not subscribable"));
         }
         result
     }
@@ -1578,39 +1819,18 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         self.inner.is_writable(name).await
     }
     async fn subscribe(&self, name: &[u8]) -> Option<MonitorStream<PvField>> {
+        let row = self.row(AuditEventKind::Subscribe, name, None);
         let result = self.inner.subscribe(name).await;
-        if self.audit_subscribe {
-            let outcome: Result<(), OpError> = if result.is_some() {
-                Ok(())
-            } else {
-                Err(OpError::failed(format!(
-                    "PV '{}' not subscribable",
-                    String::from_utf8_lossy(name)
-                )))
-            };
-            let mut ev = make_audit_event(name, "", "", &outcome);
-            ev.event = AuditEventKind::Subscribe;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(served(&result, name, "not subscribable"));
         }
         result
     }
     async fn subscribe_raw(&self, name: &[u8]) -> Option<MonitorStream<RawMonitorEvent>> {
-        // Audit on subscribe_raw too, since the zero-copy
-        // path bypasses the typed `subscribe` and would otherwise
-        // miss the audit event entirely.
+        let row = self.row(AuditEventKind::Subscribe, name, None);
         let result = self.inner.subscribe_raw(name).await;
-        if self.audit_subscribe {
-            let outcome: Result<(), OpError> = if result.is_some() {
-                Ok(())
-            } else {
-                Err(OpError::failed(format!(
-                    "PV '{}' not subscribable (raw)",
-                    String::from_utf8_lossy(name)
-                )))
-            };
-            let mut ev = make_audit_event(name, "", "", &outcome);
-            ev.event = AuditEventKind::Subscribe;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(served(&result, name, "not subscribable (raw)"));
         }
         result
     }
@@ -1622,19 +1842,11 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         checked: epics_pva_rs::server_native::source::AccessChecked,
         ctx: epics_pva_rs::server_native::source::ChannelContext,
     ) -> Option<MonitorStream<RawMonitorEvent>> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let pv = checked.pv_name().clone();
+        let row = self.row(AuditEventKind::Subscribe, pv.clone(), Some(&ctx.creds));
         let result = self.inner.subscribe_raw_checked(checked, ctx).await;
-        if self.audit_subscribe {
-            let outcome: Result<(), OpError> = if result.is_some() {
-                Ok(())
-            } else {
-                Err(OpError::failed(format!("PV '{pv}' not subscribable (raw)")))
-            };
-            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-            ev.event = AuditEventKind::Subscribe;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(served(&result, &pv, "not subscribable (raw)"));
         }
         result
     }
@@ -1649,22 +1861,14 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
     ) -> Option<MonitorStream<epics_pva_rs::server_native::MonitorUpdate>> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let pv = checked.pv_name().clone();
+        let row = self.row(AuditEventKind::Subscribe, pv.clone(), Some(&ctx.creds));
         let result = self
             .inner
             .subscribe_checked_opts_marked(checked, ctx, opts)
             .await;
-        if self.audit_subscribe {
-            let outcome: Result<(), OpError> = if result.is_some() {
-                Ok(())
-            } else {
-                Err(OpError::failed(format!("PV '{pv}' not subscribable")))
-            };
-            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-            ev.event = AuditEventKind::Subscribe;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(served(&result, &pv, "not subscribable"));
         }
         result
     }
@@ -1674,22 +1878,14 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
     ) -> Option<MonitorStream<RawMonitorEvent>> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let pv = checked.pv_name().clone();
+        let row = self.row(AuditEventKind::Subscribe, pv.clone(), Some(&ctx.creds));
         let result = self
             .inner
             .subscribe_raw_checked_opts(checked, ctx, opts)
             .await;
-        if self.audit_subscribe {
-            let outcome: Result<(), OpError> = if result.is_some() {
-                Ok(())
-            } else {
-                Err(OpError::failed(format!("PV '{pv}' not subscribable (raw)")))
-            };
-            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-            ev.event = AuditEventKind::Subscribe;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(served(&result, &pv, "not subscribable (raw)"));
         }
         result
     }
@@ -1706,19 +1902,14 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
     ) -> epics_pva_rs::server_native::source::MonitorOpen<
         epics_pva_rs::server_native::source::MonitorUpdate,
     > {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let pv = checked.pv_name().clone();
+        let row = self.row(AuditEventKind::Subscribe, pv.clone(), Some(&ctx.creds));
         let result = self.inner.subscribe_seeded(checked, ctx, opts).await;
-        if self.audit_subscribe {
-            let outcome: Result<(), OpError> = match &result {
-                Ok(Some(_)) => Ok(()),
-                Ok(None) => Err(OpError::failed(format!("PV '{pv}' not subscribable"))),
+        if let Some(row) = row {
+            row.end(match &result {
+                Ok(open) => served(open, &pv, "not subscribable"),
                 Err(e) => Err(e.clone()),
-            };
-            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-            ev.event = AuditEventKind::Subscribe;
-            self.sink.record(ev);
+            });
         }
         result
     }
@@ -1728,19 +1919,14 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
     ) -> epics_pva_rs::server_native::source::MonitorOpen<RawMonitorEvent> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let pv = checked.pv_name().clone();
+        let row = self.row(AuditEventKind::Subscribe, pv.clone(), Some(&ctx.creds));
         let result = self.inner.subscribe_raw_seeded(checked, ctx, opts).await;
-        if self.audit_subscribe {
-            let outcome: Result<(), OpError> = match &result {
-                Ok(Some(_)) => Ok(()),
-                Ok(None) => Err(OpError::failed(format!("PV '{pv}' not subscribable (raw)"))),
+        if let Some(row) = row {
+            row.end(match &result {
+                Ok(open) => served(open, &pv, "not subscribable (raw)"),
                 Err(e) => Err(e.clone()),
-            };
-            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-            ev.event = AuditEventKind::Subscribe;
-            self.sink.record(ev);
+            });
         }
         result
     }
@@ -1750,15 +1936,10 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         request_desc: FieldDesc,
         request_value: PvField,
     ) -> Result<RpcReply, OpError> {
+        let row = self.row(AuditEventKind::Rpc, name, None);
         let result = self.inner.rpc(name, request_desc, request_value).await;
-        if self.audit_rpc {
-            let outcome: Result<(), OpError> = match &result {
-                Ok(_) => Ok(()),
-                Err(e) => Err(e.clone()),
-            };
-            let mut ev = make_audit_event(name, "", "", &outcome);
-            ev.event = AuditEventKind::Rpc;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(outcome(&result));
         }
         result
     }
@@ -1772,21 +1953,17 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         request_value: PvField,
         ctx: epics_pva_rs::server_native::source::ChannelContext,
     ) -> Result<RpcReply, OpError> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let row = self.row(
+            AuditEventKind::Rpc,
+            checked.pv_name().clone(),
+            Some(&ctx.creds),
+        );
         let result = self
             .inner
             .rpc_checked(checked, request_desc, request_value, ctx)
             .await;
-        if self.audit_rpc {
-            let outcome: Result<(), OpError> = match &result {
-                Ok(_) => Ok(()),
-                Err(e) => Err(e.clone()),
-            };
-            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-            ev.event = AuditEventKind::Rpc;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(outcome(&result));
         }
         result
     }
@@ -1859,6 +2036,14 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
     ) {
         self.inner.notify_channel_close(name, ctx, channel);
     }
+    fn notify_channel_operation(
+        &self,
+        name: &[u8],
+        ctx: &ChannelContext,
+        channel: &epics_pva_rs::server_native::ChannelControl,
+    ) {
+        self.inner.notify_channel_operation(name, ctx, channel);
+    }
     // R17-33 (see `ReadOnly`): forward every method whose inner override
     // the trait default would mask; the subscribe path keeps recording its
     // audit row, so forwarding never loses an event.
@@ -1888,19 +2073,11 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
     ) -> Option<MonitorStream<PvField>> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let pv = checked.pv_name().clone();
+        let row = self.row(AuditEventKind::Subscribe, pv.clone(), Some(&ctx.creds));
         let result = self.inner.subscribe_checked_opts(checked, ctx, opts).await;
-        if self.audit_subscribe {
-            let outcome: Result<(), OpError> = if result.is_some() {
-                Ok(())
-            } else {
-                Err(OpError::failed(format!("PV '{pv}' not subscribable")))
-            };
-            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-            ev.event = AuditEventKind::Subscribe;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(served(&result, &pv, "not subscribable"));
         }
         result
     }
@@ -1929,6 +2106,17 @@ pub trait HeldUpstream: Send + Sync {
     /// The upstream PV `name` forwards to for `peer`, or `None` when it is
     /// not served to that peer.
     fn upstream_name(&self, name: &[u8], peer: SocketAddr) -> Option<RecordName>;
+
+    /// [`Self::upstream_name`] of the PV of `checked`, as it was when
+    /// `checked` was made: an upstream whose ACF and names change together
+    /// must not answer one by the old and the other by the new.
+    fn upstream_name_checked(
+        &self,
+        checked: &epics_pva_rs::server_native::source::AccessChecked,
+        peer: SocketAddr,
+    ) -> Option<RecordName> {
+        self.upstream_name(checked.pv_name().as_bytes(), peer)
+    }
 
     /// One GET of upstream PV `name`.
     fn read(&self, name: RecordName) -> UpstreamRead;
@@ -1988,11 +2176,11 @@ impl<S: ChannelSource> GetHoldoff<S> {
     /// The upstream PV a GET of `name` by `ctx`'s peer reads, if the inner
     /// source admits that GET now.
     async fn admit(&self, name: &RecordName, ctx: &ChannelContext) -> Option<RecordName> {
-        let upstream = self.upstream.upstream_name(name.as_bytes(), ctx.peer)?;
-        self.inner
+        let checked = self
+            .inner
             .revalidate_read(name.as_bytes(), ctx.clone())
             .await?;
-        Some(upstream)
+        self.upstream.upstream_name_checked(&checked, ctx.peer)
     }
 
     /// The upstream GET a GET joins or issues, answered only while the inner
@@ -2360,6 +2548,14 @@ impl<S: ChannelSource> ChannelSource for GetHoldoff<S> {
     ) {
         self.inner.notify_channel_close(name, ctx, channel);
     }
+    fn notify_channel_operation(
+        &self,
+        name: &[u8],
+        ctx: &ChannelContext,
+        channel: &epics_pva_rs::server_native::ChannelControl,
+    ) {
+        self.inner.notify_channel_operation(name, ctx, channel);
+    }
     fn set_channel_invalidator(
         &self,
         invalidator: epics_pva_rs::server_native::source::ChannelInvalidator,
@@ -2470,6 +2666,100 @@ mod tests {
         let cfg = AclConfig::default().deny_regex(r"(?-u:M\xB5):.*").unwrap();
         assert!(!cfg.allowed(b"M\xb5:VAL"));
         assert!(cfg.allowed("M\u{b5}:VAL".as_bytes()));
+    }
+
+    /// `(pattern, name, whether the pattern matches it)`, for a deny and an
+    /// allow list alike.
+    #[test]
+    fn a_regex_takes_an_undecodable_byte_where_it_takes_any_character() {
+        let latin1 = b"BL10C:\xb5".as_slice();
+        let cases: [(&str, &[u8], bool); 34] = [
+            // As the glob `BL10C:*` does.
+            ("BL10C:.*", latin1, true),
+            ("BL10C:.", latin1, true),
+            ("BL10C:[^:]+", latin1, true),
+            (r"BL10C:\W", latin1, true),
+            (r"(BL\d+C):(?:x|(?P<rest>.)){1,2}", latin1, true),
+            // Beside a byte the pattern names.
+            (r"(?-u:BL10C:\xB5).*", b"BL10C:\xb5:\xb6", true),
+            (r"BL10C:.(?-u:\xB6)", b"BL10C:\xb5\xb6", true),
+            // Beside a character that does decode.
+            ("M.:.", b"M\xc2\xb5:\xb5", true),
+            // A class, literal or byte that does not take any character.
+            (r"BL10C:\w", latin1, false),
+            ("BL10C:[a-z]*", latin1, false),
+            ("BL10C:\u{fffd}", latin1, false),
+            ("BL10C:\u{b5}", latin1, false),
+            (r"BL10C:(?-u:\xB6)", latin1, false),
+            // The anchors, and the line end `.` does not take.
+            ("L10C:.*", latin1, false),
+            ("BL10C:.*", b"BL10C:\n\xb5", false),
+            // A name that decodes is matched by its characters alone.
+            ("BL10C:.", "BL10C:\u{b5}".as_bytes(), true),
+            ("BL10C:..", "BL10C:\u{b5}".as_bytes(), false),
+            ("BL10C:.*", b"BL10C:VAL", true),
+            // A character that decodes is not taken by its bytes, whatever
+            // else the name holds.
+            ("BL10C:[^\u{b5}]*", b"BL10C:\xc2\xb5\xff", false),
+            ("BL10C:[^\u{b5}]*", b"BL10C:\xff\xc2\xb5", false),
+            ("BL10C:[^\u{b5}]*", b"BL10C:\xc2\xb6\xff\xb5", true),
+            ("BL10C:..", b"BL10C:\xc2\xb5\xff", true),
+            ("BL10C:...", b"BL10C:\xc2\xb5\xff", false),
+            // Each byte of a character cut short is one that does not decode.
+            ("BL10C:..", b"BL10C:\xe2\x82", true),
+            ("BL10C:.", b"BL10C:\xe2\x82", false),
+            // Bytes are taken whether they decode or not, 0xFF among them.
+            (r"BL10C:(?-u:\xC2\xB5).", b"BL10C:\xc2\xb5\xff", true),
+            (r"BL10C:(?-u:\xC2(?:x|\xB5)).", b"BL10C:\xc2\xb5\xff", true),
+            (r"BL10C:(?-u:\xB5\xC2\xB5)", b"BL10C:\xb5\xc2\xb5", true),
+            (r"BL10C:(?-u:[\x80-\xFE]{2})\W", b"BL10C:\xc2\xb5\xff", true),
+            (r"BL10C:(?-u:[^a]{3})", b"BL10C:\xc2\xb5\xff", true),
+            (r"BL10C:(?-u:[^a]{4})", b"BL10C:\xc2\xb5\xff", false),
+            (r"BL10C:(?-u:\xFF)", b"BL10C:\xff", true),
+            (r"BL10C:(?-u:\xFF)", b"BL10C:\xfe", false),
+            (r"BL10C:(?-u:\xFF\xB5)", b"BL10C:\xb5", false),
+        ];
+        for (pattern, name, matches) in cases {
+            let shown = name.escape_ascii();
+            let deny = AclConfig::default().deny_regex(pattern).unwrap();
+            assert_eq!(!deny.allowed(name), matches, "deny {pattern} {shown}");
+            let allow = AclConfig::default().allow_regex(pattern).unwrap();
+            assert_eq!(allow.allowed(name), matches, "allow {pattern} {shown}");
+        }
+    }
+
+    /// Whatever pattern the size limit takes is still taken now that it is
+    /// compiled a second time: the smallest class, one byte, grows the most.
+    #[test]
+    fn a_pattern_at_the_size_limit_compiles_for_undecodable_names() {
+        for class in [
+            ".",
+            "[^:]",
+            "[a\u{fffd}]",
+            r"\W",
+            r"(?-u:\xB5)",
+            r"(?-u:[\x80-\xFF])",
+        ] {
+            let pattern = |n: usize| format!("{class}{{{n}}}");
+            let fits = |n: usize| {
+                regex::bytes::RegexBuilder::new(&format!("^(?:{})$", pattern(n)))
+                    .size_limit(ACL_REGEX_SIZE_LIMIT)
+                    .dfa_size_limit(ACL_REGEX_SIZE_LIMIT)
+                    .build()
+                    .is_ok()
+            };
+            let (mut low, mut high) = (1, 1 << 16);
+            while high - low > 1 {
+                let mid = (low + high) / 2;
+                if fits(mid) { low = mid } else { high = mid }
+            }
+            let largest = compile_anchored(&pattern(low)).map(|re| re.undecodable.is_some());
+            assert_eq!(largest, Ok(true), "{class}{{{low}}}");
+            assert!(
+                compile_anchored(&pattern(high)).is_err(),
+                "{class}{{{high}}}"
+            );
+        }
     }
 
     #[test]
@@ -2746,6 +3036,7 @@ mod tests {
     #[test]
     fn audit_event_classifies_results() {
         let denied = make_audit_event(
+            AuditEventKind::Put,
             "MOTOR:VAL",
             "alice",
             "host1",
@@ -2755,6 +3046,7 @@ mod tests {
         assert!(!denied.error.is_empty());
 
         let read_only = make_audit_event(
+            AuditEventKind::Put,
             "MOTOR:VAL",
             "",
             "",
@@ -2763,6 +3055,7 @@ mod tests {
         assert_eq!(read_only.result, AuditResult::Denied);
 
         let failed = make_audit_event(
+            AuditEventKind::Put,
             "MOTOR:VAL",
             "alice",
             "host1",
@@ -2770,7 +3063,7 @@ mod tests {
         );
         assert_eq!(failed.result, AuditResult::Failed);
 
-        let ok = make_audit_event("MOTOR:VAL", "alice", "host1", &Ok(()));
+        let ok = make_audit_event(AuditEventKind::Put, "MOTOR:VAL", "alice", "host1", &Ok(()));
         assert_eq!(ok.result, AuditResult::Ok);
         assert!(ok.error.is_empty());
     }
@@ -2975,6 +3268,321 @@ mod tests {
         assert_eq!(recorded[0].host, "host1");
     }
 
+    /// An upstream that never answers a PUT or an RPC.
+    struct UnansweringSource;
+
+    struct UnansweringPut;
+
+    impl PutSink for UnansweringPut {
+        fn desc(&self) -> Arc<FieldDesc> {
+            Arc::new(FieldDesc::Scalar(ScalarType::Double))
+        }
+        fn get<'a>(
+            &'a mut self,
+            _checked: AccessChecked,
+            _ctx: ChannelContext,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<SourceRead, OpError>> + Send + 'a>,
+        > {
+            Box::pin(std::future::pending())
+        }
+        fn put<'a>(
+            &'a mut self,
+            _checked: AccessChecked,
+            _changed: epics_pva_rs::proto::BitSet,
+            _delta: &'a PvField,
+            _ctx: ChannelContext,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OpError>> + Send + 'a>>
+        {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    impl ChannelSource for UnansweringSource {
+        fn list_pvs(&self) -> Vec<RecordName> {
+            vec!["X".into()]
+        }
+        async fn has_pv(&self, _name: &[u8]) -> bool {
+            true
+        }
+        async fn get_introspection(&self, _name: &[u8]) -> Option<FieldDesc> {
+            Some(FieldDesc::Scalar(ScalarType::Double))
+        }
+        async fn get_value(&self, _name: &[u8]) -> Option<PvField> {
+            std::future::pending().await
+        }
+        async fn put_value(&self, _name: &[u8], _value: PvField) -> Result<(), OpError> {
+            std::future::pending().await
+        }
+        async fn open_put(
+            &self,
+            _checked: AccessChecked,
+            _desc: Arc<FieldDesc>,
+            _ctx: ChannelContext,
+        ) -> Result<Option<Box<dyn PutSink>>, OpError> {
+            Ok(Some(Box::new(UnansweringPut)))
+        }
+        async fn rpc(
+            &self,
+            _name: &[u8],
+            _desc: FieldDesc,
+            _value: PvField,
+        ) -> Result<RpcReply, OpError> {
+            std::future::pending().await
+        }
+        async fn is_writable(&self, _name: &[u8]) -> bool {
+            true
+        }
+        async fn subscribe(&self, _name: &[u8]) -> Option<MonitorStream<PvField>> {
+            std::future::pending().await
+        }
+    }
+
+    /// Records the kinds of operation it is handed, and audits every one.
+    struct EveryKind(Arc<parking_lot::Mutex<Vec<AuditEventKind>>>);
+
+    impl AuditSink for EveryKind {
+        fn record(&self, event: AuditEvent) {
+            self.0.lock().push(event.event);
+        }
+        fn audits(&self, _event: AuditEventKind) -> bool {
+            true
+        }
+    }
+
+    /// A gateway's chain takes its sink type-erased, so the sink is what
+    /// says which operations it audits, a buffered one for the sink it wraps.
+    #[epics_base_rs::epics_test]
+    async fn a_sink_names_the_operations_its_layer_audits() {
+        use AuditEventKind::{Get, Put, Rpc, Subscribe};
+        let every = [Put, Get, Subscribe, Rpc].as_slice();
+        let rows = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (buffered, by_default) = (rows.clone(), rows.clone());
+        let sinks: [(&str, Arc<dyn AuditSink>, &[AuditEventKind]); 3] = [
+            ("direct", Arc::new(EveryKind(rows.clone())), every),
+            (
+                "buffered",
+                Arc::new(MpscAuditSink::wrap(
+                    &crate::test_reactor(),
+                    8,
+                    EveryKind(buffered),
+                )),
+                every,
+            ),
+            (
+                "default",
+                Arc::new(ClosureAudit(move |ev| by_default.lock().push(ev.event))),
+                &[Put],
+            ),
+        ];
+        for (label, sink, audited) in sinks {
+            let desc = FieldDesc::Scalar(ScalarType::Double);
+            let value = PvField::Scalar(ScalarValue::Double(1.0));
+            let pv = epics_pva_rs::server_native::SharedPV::new();
+            pv.open(desc.clone(), value.clone()).unwrap();
+            pv.on_put(|_, _| Ok(()));
+            pv.on_rpc(|_, desc, value| Ok((desc, value)));
+            let source = epics_pva_rs::server_native::SharedSource::new();
+            source.add("X", pv);
+            let layered = layer_access_control(
+                source,
+                AclConfig::default(),
+                false,
+                GetHoldoffLayer::new(
+                    Duration::ZERO,
+                    crate::test_reactor(),
+                    Arc::new(CountingUpstream::new()),
+                ),
+                sink,
+            );
+            layered.put_value(b"X", value.clone()).await.expect("PUT");
+            layered.get_value(b"X").await.expect("GET");
+            drop(layered.subscribe(b"X").await.expect("MONITOR"));
+            layered.rpc(b"X", desc, value).await.expect("RPC");
+            let deadline =
+                epics_base_rs::runtime::task::deadline_from_now(fact_budget::FACT_BUDGET);
+            while rows.lock().len() < audited.len() {
+                assert!(
+                    epics_base_rs::runtime::task::Instant::now() < deadline,
+                    "{label}: {rows:?}"
+                );
+                epics_base_rs::runtime::task::sleep(Duration::from_millis(2)).await;
+            }
+            assert_eq!(std::mem::take(&mut *rows.lock()), audited, "{label}");
+        }
+    }
+
+    fn put_row(pv: &str) -> AuditEvent {
+        AuditEvent {
+            pv: pv.to_string(),
+            event: AuditEventKind::Put,
+            user: String::new(),
+            host: String::new(),
+            result: AuditResult::Ok,
+            timestamp: std::time::SystemTime::now(),
+            error: String::new(),
+        }
+    }
+
+    /// The runtime's one thread goes on while a buffered sink blocks: it is
+    /// that thread which lets the sink go.
+    #[epics_base_rs::epics_test]
+    async fn a_blocking_sink_leaves_the_runtime_running() {
+        let (entered, mut recording) = tokio::sync::mpsc::unbounded_channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = parking_lot::Mutex::new(released);
+        let (ended, mut end) = tokio::sync::mpsc::unbounded_channel();
+        let sink = MpscAuditSink::wrap(
+            &crate::test_reactor(),
+            8,
+            ClosureAudit(move |ev: AuditEvent| {
+                let _ = entered.send(());
+                let let_go = released.lock().recv_timeout(fact_budget::FACT_BUDGET);
+                let _ = ended.send((ev.pv, let_go.is_ok()));
+            }),
+        );
+        sink.record(put_row("A"));
+        recording.recv().await.expect("the sink is called");
+        let _ = release.send(());
+        assert_eq!(end.recv().await, Some(("A".to_string(), true)));
+        assert_eq!(sink.drops(), 0);
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn a_sink_that_panics_records_the_next_event() {
+        let (recorded, mut rows) = tokio::sync::mpsc::unbounded_channel();
+        let sink = MpscAuditSink::wrap(
+            &crate::test_reactor(),
+            8,
+            ClosureAudit(move |ev: AuditEvent| {
+                assert_ne!(ev.pv, "BAD", "the sink cannot take this one");
+                let _ = recorded.send(ev.pv);
+            }),
+        );
+        for pv in ["BAD", "GOOD"] {
+            sink.record(put_row(pv));
+        }
+        let next = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, rows.recv());
+        assert_eq!(next.await.expect("a row"), Some("GOOD".to_string()));
+    }
+
+    /// A sink that panics costs its row alone: the operation keeps its
+    /// outcome, and one that panics itself still unwinds.
+    #[epics_base_rs::epics_test]
+    async fn a_sink_that_panics_leaves_the_operation_its_outcome() {
+        use epics_base_rs::runtime::background::facility::contain;
+        let refusing = || ClosureAudit(|ev: AuditEvent| panic!("no room for {}", ev.pv));
+        let pv = epics_pva_rs::server_native::SharedPV::build_mailbox();
+        let value = PvField::Scalar(ScalarValue::Double(1.0));
+        pv.open(FieldDesc::Scalar(ScalarType::Double), value.clone())
+            .expect("open");
+        let source = epics_pva_rs::server_native::SharedSource::new();
+        source.add("X", pv.clone());
+        let audited = AuditLayer::new(refusing()).layer(source);
+        let written = PvField::Scalar(ScalarValue::Double(2.0));
+        audited
+            .put_value(b"X", written.clone())
+            .await
+            .expect("the PUT was applied");
+        assert_eq!(pv.current(), Some(written));
+
+        let sink = refusing();
+        let unwound = contain(std::panic::AssertUnwindSafe(|| {
+            let _row = AuditRow::open(&sink, AuditEventKind::Put, "X".into(), None);
+            panic!("the operation");
+        }));
+        let payload = unwound.expect_err("the operation panicked");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"the operation"));
+    }
+
+    /// Every operation an audit layer audits leaves one row when it is
+    /// cancelled before the upstream answers, naming its PV and its peer.
+    #[epics_base_rs::epics_test]
+    async fn a_cancelled_operation_leaves_its_row() {
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let audited = AuditLayer::new(ClosureAudit(move |ev| recorded.lock().push(ev)))
+            .with_get()
+            .with_subscribe()
+            .with_rpc()
+            .layer(UnansweringSource);
+        let desc = || FieldDesc::Scalar(ScalarType::Double);
+        let value = || PvField::Scalar(ScalarValue::Double(1.0));
+        let marked = || {
+            let mut changed = epics_pva_rs::proto::BitSet::new();
+            changed.set(0);
+            changed
+        };
+        let checked = checked_for("X").await;
+        let mut sink = audited
+            .open_put(checked.clone(), Arc::new(desc()), test_ctx())
+            .await
+            .expect("PUT INIT")
+            .expect("a sink");
+        assert!(events.lock().is_empty(), "an opened op is no operation yet");
+
+        let expect_row = |op: &str, event: AuditEventKind, user: &str, pending: bool| {
+            assert!(pending, "{op} is waiting for the upstream");
+            let rows = std::mem::take(&mut *events.lock());
+            assert_eq!(rows.len(), 1, "{op}: {rows:?}");
+            assert_eq!(rows[0].pv, "X", "{op}");
+            assert_eq!(rows[0].event, event, "{op}");
+            assert_eq!(rows[0].user, user, "{op}");
+            assert_eq!(rows[0].result, AuditResult::Failed, "{op}");
+            assert_eq!(rows[0].error, CANCELLED, "{op}");
+        };
+        macro_rules! cancelled {
+            ($event:ident, $user:literal, $op:expr) => {
+                expect_row(
+                    stringify!($op),
+                    AuditEventKind::$event,
+                    $user,
+                    futures_util::FutureExt::now_or_never($op).is_none(),
+                )
+            };
+        }
+        let delta = value();
+        cancelled!(
+            Put,
+            "alice",
+            sink.put(checked.clone(), marked(), &delta, test_ctx())
+        );
+        cancelled!(Get, "alice", sink.get(checked.clone(), test_ctx()));
+        cancelled!(Put, "", audited.put_value(b"X", value()));
+        cancelled!(
+            Put,
+            "alice",
+            audited.put_value_checked(checked.clone(), value(), test_ctx())
+        );
+        cancelled!(
+            Put,
+            "alice",
+            audited.put_delta_checked(
+                checked.clone(),
+                Arc::new(desc()),
+                marked(),
+                &delta,
+                test_ctx()
+            )
+        );
+        cancelled!(Rpc, "", audited.rpc(b"X", desc(), value()));
+        cancelled!(
+            Rpc,
+            "alice",
+            audited.rpc_checked(checked.clone(), desc(), value(), test_ctx())
+        );
+        cancelled!(
+            Get,
+            "alice",
+            audited.read_checked(checked.clone(), test_ctx())
+        );
+        cancelled!(
+            Subscribe,
+            "alice",
+            audited.subscribe_checked(checked, test_ctx())
+        );
+    }
+
     /// A delta PUT through the `ReadOnly` wrapper must be rejected
     /// at the layer and never reach the inner source.
     #[tokio::test]
@@ -3161,7 +3769,8 @@ mod tests {
     /// A source's descriptive / advertisement / channel-lifecycle methods
     /// must survive the full `Audited<ReadOnly<Acl<S>>>` wrapper stack.
     /// `channel_report_info`, `searchable`/`searchable_from`,
-    /// `beacon_change`, and `notify_channel_open`/`notify_channel_close`
+    /// `beacon_change`, and
+    /// `notify_channel_open`/`notify_channel_close`/`notify_channel_operation`
     /// are all queried or fired on the BOUND OWNER — the wrapper itself,
     /// since `resolve_owner` stays the default `None`. Without the per-layer
     /// forwarders each wrapper returns the trait default (None / has_pv / 0
@@ -3170,6 +3779,7 @@ mod tests {
     struct ReportInfoSource {
         opened: Arc<AtomicBool>,
         closed: Arc<AtomicBool>,
+        operated: Arc<AtomicBool>,
     }
     impl ChannelSource for ReportInfoSource {
         fn list_pvs(&self) -> Vec<RecordName> {
@@ -3227,15 +3837,25 @@ mod tests {
         ) {
             self.closed.store(true, Ordering::SeqCst);
         }
+        fn notify_channel_operation(
+            &self,
+            _name: &[u8],
+            _ctx: &ChannelContext,
+            _channel: &epics_pva_rs::server_native::ChannelControl,
+        ) {
+            self.operated.store(true, Ordering::SeqCst);
+        }
     }
 
     #[tokio::test]
     async fn wrapper_stack_forwards_channel_report_info_and_lifecycle_family() {
         let opened = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicBool::new(false));
+        let operated = Arc::new(AtomicBool::new(false));
         let inner = ReportInfoSource {
             opened: opened.clone(),
             closed: closed.clone(),
+            operated: operated.clone(),
         };
         let stack = GetHoldoffLayer::new(
             Duration::ZERO,
@@ -3281,6 +3901,7 @@ mod tests {
             tokio::sync::mpsc::unbounded_channel().0,
         );
         stack.notify_channel_open(b"X", &test_ctx(), &channel);
+        stack.notify_channel_operation(b"X", &test_ctx(), &channel);
         stack.notify_channel_close(b"X", &test_ctx(), &channel);
         assert!(
             opened.load(Ordering::SeqCst),
@@ -3290,6 +3911,74 @@ mod tests {
             closed.load(Ordering::SeqCst),
             "notify_channel_close must reach the inner through every wrapper"
         );
+        assert!(
+            operated.load(Ordering::SeqCst),
+            "notify_channel_operation must reach the inner through every wrapper"
+        );
+    }
+
+    /// A PUT refused at its INIT leaves one row, whether the upstream refused
+    /// it or the `Acl` did; one whose sink opens leaves none until it puts.
+    #[epics_base_rs::epics_test]
+    async fn a_put_refused_at_its_init_leaves_its_row() {
+        struct RefusingInit;
+        impl ChannelSource for RefusingInit {
+            fn list_pvs(&self) -> Vec<RecordName> {
+                vec!["X".into()]
+            }
+            async fn has_pv(&self, _name: &[u8]) -> bool {
+                true
+            }
+            async fn get_introspection(&self, _name: &[u8]) -> Option<FieldDesc> {
+                Some(FieldDesc::Scalar(ScalarType::Double))
+            }
+            async fn get_value(&self, _name: &[u8]) -> Option<PvField> {
+                None
+            }
+            async fn put_value(&self, _name: &[u8], _value: PvField) -> Result<(), OpError> {
+                Ok(())
+            }
+            async fn open_put(
+                &self,
+                _checked: AccessChecked,
+                _desc: Arc<FieldDesc>,
+                _ctx: ChannelContext,
+            ) -> Result<Option<Box<dyn PutSink>>, OpError> {
+                Err(OpError::failed("the upstream refused the INIT"))
+            }
+            async fn is_writable(&self, _name: &[u8]) -> bool {
+                true
+            }
+            async fn subscribe(&self, _name: &[u8]) -> Option<MonitorStream<PvField>> {
+                None
+            }
+        }
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let acl = AclConfig {
+            deny: vec!["DENIED".to_string()],
+            ..AclConfig::default()
+        };
+        let audited = AuditLayer::new(ClosureAudit(move |ev| recorded.lock().push(ev)))
+            .layer(AclLayer::new(acl).layer(RefusingInit));
+        for (pv, result, error) in [
+            ("X", AuditResult::Failed, "the upstream refused the INIT"),
+            ("DENIED", AuditResult::Denied, "ACL: PV 'DENIED' denied"),
+        ] {
+            let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+            let opened = audited
+                .open_put(checked_for(pv).await, desc, test_ctx())
+                .await;
+            assert_eq!(opened.err().expect("refused").message, error);
+            let rows = std::mem::take(&mut *events.lock());
+            assert_eq!(rows.len(), 1, "{pv}: {rows:?}");
+            assert_eq!(rows[0].event, AuditEventKind::Put, "{pv}");
+            assert_eq!(rows[0].pv, pv);
+            assert_eq!(rows[0].user, "alice", "{pv}");
+            assert_eq!(rows[0].result, result, "{pv}");
+            assert_eq!(rows[0].error, error, "{pv}");
+        }
     }
 
     /// An operation on a PV its source has not opened yet waits through every
@@ -3564,7 +4253,7 @@ mod tests {
 
     // ── GetHoldoff ───────────────────────────────────────────────────
 
-    // RTEMS-EXEC-MODEL-ALLOW(12): checked to pass on the exec backend under
+    // RTEMS-EXEC-MODEL-ALLOW(13): checked to pass on the exec backend under
     // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
     // --features pva-gateway`.
 
@@ -3837,6 +4526,99 @@ mod tests {
         );
         assert_eq!((a, b, c), (Some(2.0), Some(2.0), Some(2.0)));
         assert_eq!(reads(&layer, "PV"), 2);
+    }
+
+    /// A gateway source whose pvlist is replaced before and after each check
+    /// it makes, over counted upstream reads.
+    #[derive(Clone)]
+    struct Reloading {
+        src: GatewayChannelSource,
+        upstream: CountingUpstream,
+    }
+
+    impl Reloading {
+        fn send_gw_n_to(&self, ioc: &str) {
+            let list = format!(".* ALLOW\nGW:N ALIAS {ioc}\n");
+            let list = crate::pvlist::parse_pvlist(list, crate::pvlist::PvListSyntax::P4P).unwrap();
+            self.src.set_pvlist(Some(Arc::new(list)));
+        }
+    }
+
+    impl HeldUpstream for Reloading {
+        fn upstream_name(&self, name: &[u8], peer: SocketAddr) -> Option<RecordName> {
+            HeldUpstream::upstream_name(&self.src, name, peer)
+        }
+
+        fn upstream_name_checked(
+            &self,
+            checked: &AccessChecked,
+            peer: SocketAddr,
+        ) -> Option<RecordName> {
+            self.src.upstream_name_checked(checked, peer)
+        }
+
+        fn read(&self, name: RecordName) -> UpstreamRead {
+            self.upstream.read(name)
+        }
+    }
+
+    impl ChannelSource for Reloading {
+        fn list_pvs(&self) -> Vec<RecordName> {
+            self.upstream.list_pvs()
+        }
+        async fn has_pv(&self, name: &[u8]) -> bool {
+            self.upstream.has_pv(name).await
+        }
+        async fn get_introspection(&self, name: &[u8]) -> Option<FieldDesc> {
+            self.upstream.get_introspection(name).await
+        }
+        async fn get_value(&self, name: &[u8]) -> Option<PvField> {
+            self.upstream.get_value(name).await
+        }
+        async fn put_value(&self, name: &[u8], value: PvField) -> Result<(), OpError> {
+            self.upstream.put_value(name, value).await
+        }
+        async fn is_writable(&self, name: &[u8]) -> bool {
+            self.upstream.is_writable(name).await
+        }
+        async fn subscribe(&self, name: &[u8]) -> Option<MonitorStream<PvField>> {
+            self.upstream.subscribe(name).await
+        }
+        async fn revalidate_read(&self, name: &[u8], ctx: ChannelContext) -> Option<AccessChecked> {
+            self.send_gw_n_to("US:CHECKED");
+            let checked = self.src.revalidate_read(name, ctx).await;
+            self.send_gw_n_to("US:AFTER");
+            checked
+        }
+    }
+
+    /// A GET reads the upstream PV of the pvlist that admitted it, not of the
+    /// one a reload put in force just before or after.
+    #[tokio::test]
+    async fn a_held_get_reads_what_the_pvlist_of_its_check_names() {
+        use crate::pva_gateway::ChannelCache;
+        use epics_base_rs::runtime::task::Period;
+
+        let client = Arc::new(epics_pva_rs::client::PvaClient::builder().build());
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            client,
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        let source = Reloading {
+            src: GatewayChannelSource::new(cache),
+            upstream: CountingUpstream::new(),
+        };
+        source.send_gw_n_to("US:BEFORE");
+        let layer = GetHoldoffLayer::new(
+            Duration::ZERO,
+            crate::test_reactor(),
+            Arc::new(source.clone()),
+        )
+        .layer(source.clone());
+        assert_eq!(get_from(&layer, "GW:N", test_ctx()).await, Some(1.0));
+        let reads = source.upstream.reads.lock().clone();
+        assert_eq!(reads, HashMap::from([(RecordName::from("US:CHECKED"), 1)]));
     }
 
     #[tokio::test]

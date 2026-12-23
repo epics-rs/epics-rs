@@ -852,11 +852,6 @@ impl ChannelInvalidator {
         Self::default()
     }
 
-    /// Whether both are clones of one invalidator.
-    pub(crate) fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.subscribers, &other.subscribers)
-    }
-
     /// Register a per-connection receiver. Closed subscribers (their
     /// receiver dropped) are pruned here so a high connection-churn
     /// workload cannot grow the registry between publishes.
@@ -900,6 +895,8 @@ struct ChannelControlInner {
 enum ChannelMonitors {
     /// The channel's monitors.
     Open(Vec<Weak<dyn SealQueue>>),
+    /// Ended by [`ChannelControl::close_when_answered`].
+    Answering,
     Closed,
 }
 
@@ -944,22 +941,44 @@ impl ChannelControl {
     /// after its channel closed is dropped unanswered, and the client gets the
     /// new type on the channel it connects next.
     pub fn close(&self) {
-        let mut monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
-        if let ChannelMonitors::Open(queues) =
-            std::mem::replace(&mut *monitors, ChannelMonitors::Closed)
-        {
-            for queue in queues.iter().filter_map(Weak::upgrade) {
-                queue.seal();
-            }
-            let _ = self.0.close.send(self.clone());
-        }
+        self.end(ChannelMonitors::Closed);
     }
 
-    /// Whether [`Self::close`] was called: the channel's DESTROY_CHANNEL is
-    /// queued or sent.
+    /// [`Self::close`], put off until each PUT and RPC running on the channel
+    /// has its answer queued to the client, which would send an unanswered one
+    /// again on its next channel. The channel's monitors end now and it takes
+    /// no new operation; its DESTROY_CHANNEL waits for as long as the source
+    /// takes to answer, unless [`Self::close`] is called meanwhile.
+    pub fn close_when_answered(&self) {
+        self.end(ChannelMonitors::Answering);
+    }
+
+    fn end(&self, to: ChannelMonitors) {
+        let mut monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
+        match (&*monitors, &to) {
+            (ChannelMonitors::Open(queues), _) => {
+                for queue in queues.iter().filter_map(Weak::upgrade) {
+                    queue.seal();
+                }
+            }
+            (ChannelMonitors::Answering, ChannelMonitors::Closed) => {}
+            _ => return,
+        }
+        *monitors = to;
+        let _ = self.0.close.send(self.clone());
+    }
+
+    /// Whether the source ended the channel, by [`Self::close`] or
+    /// [`Self::close_when_answered`]: its DESTROY_CHANNEL is due or sent.
     pub(crate) fn is_closed(&self) -> bool {
         let monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
-        matches!(*monitors, ChannelMonitors::Closed)
+        !matches!(*monitors, ChannelMonitors::Open(_))
+    }
+
+    /// Whether the channel's DESTROY_CHANNEL waits for its answers.
+    pub(crate) fn is_answering(&self) -> bool {
+        let monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(*monitors, ChannelMonitors::Answering)
     }
 
     /// Whether the channel's DESTROY_CHANNEL is what ends its operations, so
@@ -967,7 +986,7 @@ impl ChannelControl {
     /// last word, and asks again after a destroyed channel.
     pub(crate) fn ends_ops(&self) -> bool {
         match *self.0.monitors.lock().unwrap_or_else(|e| e.into_inner()) {
-            ChannelMonitors::Open(_) => false,
+            ChannelMonitors::Open(_) | ChannelMonitors::Answering => false,
             ChannelMonitors::Closed => true,
         }
     }
@@ -1952,6 +1971,22 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// one [`Self::notify_channel_open`] was handed. Default impl ignores
     /// it.
     fn notify_channel_close(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl) {
+        let _ = (name, ctx, channel);
+    }
+
+    /// An operation of `channel` is about to reach this source: a GET, a PUT
+    /// or its readback, an RPC, or the open of a MONITOR or a PUT, its access
+    /// checked just before under `ctx`. A source that has to end the channel
+    /// before it serves another operation there, as a name it now serves from
+    /// elsewhere, ends it here with [`ChannelControl::close_when_answered`]:
+    /// the operation is then dropped unanswered, and the client sends it again
+    /// on the channel it connects next. Default impl ignores it.
+    fn notify_channel_operation(
+        &self,
+        name: &[u8],
+        ctx: &ChannelContext,
+        channel: &ChannelControl,
+    ) {
         let _ = (name, ctx, channel);
     }
 
@@ -3720,6 +3755,7 @@ pub trait ChannelSourceObj: Send + Sync {
     fn notify_monitor_start(&self, name: &[u8], ctx: &ChannelContext, start: bool);
     fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl);
     fn notify_channel_close(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl);
+    fn notify_channel_operation(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl);
     fn set_channel_invalidator(&self, invalidator: ChannelInvalidator);
     fn monitor_watermarks<'a>(
         &'a self,
@@ -4109,6 +4145,16 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
             <Self as ChannelSource>::notify_channel_close(self, name, ctx, channel)
         });
     }
+    fn notify_channel_operation(
+        &self,
+        name: &[u8],
+        ctx: &ChannelContext,
+        channel: &ChannelControl,
+    ) {
+        contained::<T, _>("notify_channel_operation", name, || {
+            <Self as ChannelSource>::notify_channel_operation(self, name, ctx, channel)
+        });
+    }
     fn set_channel_invalidator(&self, invalidator: ChannelInvalidator) {
         contained::<T, _>("set_channel_invalidator", b"", || {
             <Self as ChannelSource>::set_channel_invalidator(self, invalidator)
@@ -4214,6 +4260,18 @@ mod tests {
                 self.seen.lock().expect("seen").push("notify_channel_close");
                 panic!("notify_channel_close");
             }
+            fn notify_channel_operation(
+                &self,
+                _n: &[u8],
+                _c: &ChannelContext,
+                _ch: &ChannelControl,
+            ) {
+                self.seen
+                    .lock()
+                    .expect("seen")
+                    .push("notify_channel_operation");
+                panic!("notify_channel_operation");
+            }
         }
 
         let src = Arc::new(PanickyLifecycle::default());
@@ -4234,6 +4292,7 @@ mod tests {
         let channel = ChannelControl::new(1, mpsc::unbounded_channel().0);
         // Each call must return; reaching the line after it IS the assertion.
         dyn_src.notify_channel_open(b"dut", &ctx, &channel);
+        dyn_src.notify_channel_operation(b"dut", &ctx, &channel);
         dyn_src.notify_monitor_start(b"dut", &ctx, true);
         dyn_src.notify_watermark(
             b"dut",
@@ -4250,6 +4309,7 @@ mod tests {
             *src.seen.lock().expect("seen"),
             vec![
                 "notify_channel_open",
+                "notify_channel_operation",
                 "notify_monitor_start",
                 "notify_watermark",
                 "notify_channel_close",

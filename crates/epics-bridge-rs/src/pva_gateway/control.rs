@@ -59,17 +59,21 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use epics_base_rs::runtime::offload::MAX_OFFLOAD_WORKERS;
 use epics_base_rs::server::access_security::{AccessGate, AccessSecurityConfig, AsgAslResolver};
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::nt::NTScalar;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, RpcReply, ScalarType, ScalarValue};
 use epics_pva_rs::server::native_source::AcfCell;
 use epics_pva_rs::server_native::source::{
-    AccessChecked, ChannelContext, ChannelSource, MonitorStream, OpError,
+    AccessChecked, ChannelContext, ChannelSource, MonitorOpen, MonitorOptions, MonitorStream,
+    MonitorUpdate, OpError, RightsChanges, SubscriptionSeed, plain_monitor_updates,
 };
 use tokio::sync::mpsc;
 
-use super::policy::{GatewayPolicy, PolicyFiles};
+use super::error::GwResult;
+use super::lookups::{Caller, Lane};
+use super::policy::{GatewayPolicy, PolicyFiles, Reloads};
 use super::source::GatewayChannelSource;
 use super::source::ServerPolicy;
 
@@ -114,6 +118,7 @@ pub struct ControlSource {
     /// `access` for that call; with neither file nor argument, `reload`
     /// fails.
     policy_files: PolicyFiles,
+    reloads: Arc<Reloads>,
     /// The executor the diagnostic-refresh task in `subscribe` is spawned
     /// through. Taken from the first registered `GatewayChannelSource`, so
     /// the control surface and the namespace it administers spawn on one
@@ -121,6 +126,11 @@ pub struct ControlSource {
     /// cannot take the capability as a parameter.
     reactor: epics_base_rs::runtime::task::Reactor,
 }
+
+/// The `<prefix>:reload`s of the process at once: reading their files, and
+/// waiting to.
+const RELOADS: usize = 16;
+static LOADS: Lane = Lane::new("reloads", RELOADS, MAX_OFFLOAD_WORKERS);
 
 /// ASG every writable control PV resolves to under the control gate.
 /// A dedicated control ACF file is expected to grant WRITE here (its
@@ -156,6 +166,7 @@ impl ControlSource {
             // surface denies every caller (see `control_gate`).
             control_gate: None,
             policy_files: PolicyFiles::default(),
+            reloads: Arc::default(),
         }
     }
 
@@ -352,34 +363,26 @@ impl ControlSource {
         self.is_diag(name) || self.is_control(name)
     }
 
-    /// B6: pull a string argument out of an NTURI-style RPC request
-    /// value. The request is a structure whose `query` sub-structure
-    /// holds the named args; a bare top-level field is also accepted
-    /// so `pvcall <pv> pv=X` and hand-built requests both work.
-    fn rpc_string_arg(request_value: &PvField, arg: &str) -> Option<String> {
-        fn scalar_string(f: &PvField) -> Option<String> {
-            match f {
-                PvField::Scalar(ScalarValue::String(s)) => Some(s.to_string()),
-                _ => None,
-            }
-        }
-        let PvField::Structure(root) = request_value else {
+    /// The arguments of an RPC request: an NTURI's `query`, as its own `path`
+    /// names the PV called, or the members of a plain structure.
+    fn rpc_args(request: &PvField) -> Option<&PvStructure> {
+        let PvField::Structure(root) = request else {
             return None;
         };
-        // NTURI: look inside `query` first.
-        if let Some((_, PvField::Structure(query))) = root.fields.iter().find(|(n, _)| n == "query")
-        {
-            if let Some((_, f)) = query.fields.iter().find(|(n, _)| n == arg) {
-                if let Some(s) = scalar_string(f) {
-                    return Some(s);
-                }
-            }
+        match root.get_field("query") {
+            Some(PvField::Structure(query)) => Some(query),
+            _ if root.struct_id.starts_with("epics:nt/NTURI:") => None,
+            _ => Some(root),
         }
-        // Fallback: bare top-level field.
-        root.fields
-            .iter()
-            .find(|(n, _)| n == arg)
-            .and_then(|(_, f)| scalar_string(f))
+    }
+
+    /// The string argument `arg` of an RPC request, `None` when it has none.
+    fn rpc_string_arg(request: &PvField, arg: &str) -> Result<Option<String>, String> {
+        match Self::rpc_args(request).and_then(|args| args.get_field(arg)) {
+            None => Ok(None),
+            Some(PvField::Scalar(ScalarValue::String(s))) => Ok(Some(s.to_string())),
+            Some(_) => Err(format!("argument '{arg}' must be a string")),
+        }
     }
 
     /// B6: execute one writable control RPC. `name` is the control PV
@@ -408,7 +411,7 @@ impl ControlSource {
             ))
         } else if *name == names[1] {
             // <prefix>:drop — drop one entry by name.
-            let target = Self::rpc_string_arg(request_value, "pv").ok_or_else(|| {
+            let target = Self::rpc_string_arg(request_value, "pv")?.ok_or_else(|| {
                 "drop RPC requires a string 'pv' argument naming the cache entry".to_string()
             })?;
             if target.is_empty() {
@@ -439,7 +442,7 @@ impl ControlSource {
             // <prefix>:reload — re-read the ACF and pvlist, then swap both.
             let mut files = self.policy_files.clone();
             if let Some(path) =
-                Self::rpc_string_arg(request_value, "path").filter(|p| !p.is_empty())
+                Self::rpc_string_arg(request_value, "path")?.filter(|p| !p.is_empty())
             {
                 files.access = Some(PathBuf::from(path));
             }
@@ -450,25 +453,82 @@ impl ControlSource {
             }
             // Both files load before either is swapped in: an unreadable
             // pvlist must not leave a new ACF running over the old pvlist.
-            let policy = GatewayPolicy::load(files)
+            let reload = self.reloads.ask();
+            let caller = LOADS.enter().map_err(|e| format!("reload: {e}"))?;
+            // A task of its own: the files are installed although a name
+            // server took longer than the caller waits.
+            let reloading = self.clone().reload(name.clone(), reload, files, caller);
+            let msg = self
+                .reactor
+                .spawn(reloading)
                 .await
+                .map_err(|e| e.to_string())
+                .and_then(|reloaded| reloaded.map_err(|e| e.to_string()))
                 .map_err(|e| format!("reload: {e}"))?;
-            for server in &self.policies {
-                policy.install_on(server).await;
-            }
-            let files = policy.files();
-            let shown = |p: &Option<PathBuf>| {
-                p.as_ref()
-                    .map_or_else(|| "-".to_string(), |p| format!("'{}'", p.display()))
-            };
-            let msg = format!(
-                "reloaded ACF policy from {} and pvlist from {}",
-                shown(&files.access),
-                shown(&files.pvlist)
-            );
-            tracing::info!(gateway_control = %name, "pva-gateway: operator {msg} via RPC");
             Ok((Self::control_reply_desc(), Self::control_reply(0, msg)))
         }
+    }
+
+    async fn reload(
+        self,
+        name: RecordName,
+        reload: u64,
+        files: PolicyFiles,
+        caller: Caller,
+    ) -> GwResult<String> {
+        let turn = caller.turn().await;
+        let policy = GatewayPolicy::load(files).await?;
+        drop(turn);
+        for server in self.reloads.install(reload, &policy, &self.policies) {
+            server.await;
+        }
+        let files = policy.files();
+        let (acf_stands, pvlist_stands) = self.reloads.stands(reload);
+        let shown = |path: &Option<PathBuf>, stands| match path {
+            None => "-".to_string(),
+            Some(p) if stands => format!("'{}'", p.display()),
+            Some(p) => format!("'{}' (replaced by a later reload's)", p.display()),
+        };
+        let msg = format!(
+            "reloaded ACF policy from {} and pvlist from {}",
+            shown(&files.access, acf_stands),
+            shown(&files.pvlist, pvlist_stands)
+        );
+        tracing::info!(gateway_control = %name, "pva-gateway: operator {msg} via RPC");
+        Ok(msg)
+    }
+}
+
+impl ControlSource {
+    /// The values a diagnostic PV takes after `last`, read once a second
+    /// until the monitor is dropped, whether or not one changes. The stream
+    /// stays open while none does: the server ends a monitor whose stream
+    /// closes, and pvxs then reconnects in a loop.
+    fn changes_after(&self, name: &[u8], mut last: PvField) -> MonitorStream<PvField> {
+        let (tx, rx) = mpsc::channel::<PvField>(4);
+        let me = self.clone();
+        let pv_name = name.to_vec();
+        self.reactor.spawn(async move {
+            let mut tick = epics_base_rs::runtime::task::interval(
+                epics_base_rs::runtime::task::Period::from_secs(std::num::NonZeroU64::MIN),
+            );
+            tick.tick().await; // the first is immediate
+            loop {
+                tokio::select! {
+                    () = tx.closed() => break,
+                    _ = tick.tick() => {}
+                }
+                if let Some(value) = me.get_value(&pv_name).await
+                    && value != last
+                {
+                    if tx.send(value.clone()).await.is_err() {
+                        break;
+                    }
+                    last = value;
+                }
+            }
+        });
+        MonitorStream::Channel(rx)
     }
 }
 
@@ -616,11 +676,11 @@ impl ChannelSource for ControlSource {
         // Authorization: the writable control surface is gated by the
         // configured control ACF. No policy configured ⇒ closed (the
         // safe default; reproduces the original deny-all). With a
-        // policy, the caller must hold WRITE under the control ASG —
+        // policy, the caller must hold WRITE or RPC under the control ASG —
         // evaluated through the same AccessGate the proxied namespace
         // uses, so there is no bespoke host/account allow-list. The
         // passed `checked` was minted by this source's permissive
-        // (diagnostic) gate, so it is NOT consulted for the WRITE
+        // (diagnostic) gate, so it is NOT consulted for this
         // decision; the control gate is the sole authority.
         let granted = match &self.control_gate {
             None => false,
@@ -634,7 +694,7 @@ impl ChannelSource for ControlSource {
                     &ctx.creds.authority,
                 )
                 .await
-                .allows_write(),
+                .allows_rpc(),
         };
         if !granted {
             tracing::warn!(
@@ -642,11 +702,11 @@ impl ChannelSource for ControlSource {
                 account = %ctx.creds.account,
                 method = %ctx.creds.method,
                 host = %ctx.creds.host,
-                "pva-gateway: control RPC denied — no WRITE grant under the control ACF"
+                "pva-gateway: control RPC denied — no WRITE or RPC grant under the control ACF"
             );
             return Err(OpError::denied(format!(
                 "control RPC '{name}' denied: {account}/{method} from {host} \
-                 holds no WRITE grant under the gateway control ACF",
+                 holds no WRITE or RPC grant under the gateway control ACF",
                 account = ctx.creds.account,
                 method = ctx.creds.method,
                 host = ctx.creds.host,
@@ -667,42 +727,31 @@ impl ChannelSource for ControlSource {
         if !self.is_diag(name) {
             return None;
         }
-        // Control PVs are snapshots, but a `pvmonitor` against one of
-        // them needs a live channel — without one the server emits
-        // the initial value, sees rx close, and sends MONITOR FINISH
-        // (subcmd 0x10), which pvxs interprets as "channel closed"
-        // and reconnect-spins. Spawn a 1 Hz refresh task that holds
-        // the tx alive and pushes the latest snapshot whenever a
-        // counter changes. The task exits when the receiver is
-        // dropped (downstream client unsubscribed).
-        let (tx, rx) = mpsc::channel::<PvField>(4);
-        let me = self.clone();
-        let pv_name = name.to_vec();
-        self.reactor.spawn(async move {
-            let mut tick = epics_base_rs::runtime::task::interval(
-                epics_base_rs::runtime::task::Period::from_secs(std::num::NonZeroU64::MIN),
-            );
-            tick.tick().await; // skip the immediate fire — server emits
-            // initial via get_value.
-            let mut last: Option<PvField> = None;
-            loop {
-                tick.tick().await;
-                let snapshot = me.get_value(&pv_name).await;
-                if let Some(value) = snapshot {
-                    let changed = match &last {
-                        Some(prev) => prev != &value,
-                        None => true,
-                    };
-                    if changed {
-                        if tx.send(value.clone()).await.is_err() {
-                            break;
-                        }
-                        last = Some(value);
-                    }
-                }
-            }
-        });
-        Some(MonitorStream::Channel(rx))
+        let current = self.get_value(name).await?;
+        Some(self.changes_after(name, current))
+    }
+
+    /// One read is both the monitor's initial value and what its updates
+    /// change from.
+    async fn subscribe_seeded(
+        &self,
+        checked: AccessChecked,
+        _ctx: ChannelContext,
+        _opts: MonitorOptions,
+    ) -> MonitorOpen<MonitorUpdate> {
+        let name = checked.pv_name();
+        if !self.is_diag(name) || !checked.allows_read() {
+            return Ok(None);
+        }
+        let Some(current) = self.get_value(name).await else {
+            return Ok(None);
+        };
+        Ok(Some(SubscriptionSeed {
+            updates: plain_monitor_updates(self.changes_after(name, current.clone())),
+            initial: Some(current.into()),
+            on_start: None,
+            rights: RightsChanges::Polled,
+        }))
     }
 }
 
@@ -710,10 +759,10 @@ impl ChannelSource for ControlSource {
 mod tests {
     use super::*;
     use crate::pva_gateway::channel_cache::{ChannelCache, DEFAULT_CLEANUP_INTERVAL};
-    #[cfg(tokio_backend)]
-    use epics_base_rs::server::access_security::AccessLevel;
+    use epics_base_rs::server::access_security::{AS_OFFLOAD, AccessLevel};
     use epics_pva_rs::client::PvaClient;
     use epics_pva_rs::server_native::source::OpErrorKind;
+    use fact_budget::FACT_BUDGET;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     fn make_source() -> GatewayChannelSource {
@@ -741,6 +790,68 @@ mod tests {
             "UAG(operators) { ops }\nASG(DEFAULT) {\n  RULE(1, READ)\n  RULE(1, WRITE) { UAG(operators) }\n}\n",
         )
         .unwrap()
+    }
+
+    /// A monitor on a diagnostic PV that has settled leaves nothing running
+    /// once its client is gone.
+    #[epics_base_rs::epics_test]
+    async fn a_dropped_monitor_of_a_steady_diagnostic_stops_its_refresh() {
+        // No sweep moves the counter again while the test waits.
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(PvaClient::builder().build()),
+            epics_base_rs::runtime::task::Period::new(FACT_BUDGET * 10).unwrap(),
+        );
+        let ctrl = ControlSource::new("gw", GatewayChannelSource::new(cache.clone()));
+        let unwatched = Arc::strong_count(&cache);
+        let mut updates = ctrl.subscribe(b"gw:cacheSize").await.expect("a stream");
+        cache.insert_test_connection("US:PV").await;
+        let update = epics_base_rs::runtime::task::timeout(FACT_BUDGET, updates.recv())
+            .await
+            .expect("no update of a moved counter")
+            .expect("the stream ended");
+        assert_eq!(reply_value(&update), 1);
+        assert!(Arc::strong_count(&cache) > unwatched);
+        drop(updates);
+        let deadline = epics_base_rs::runtime::task::deadline_from_now(FACT_BUDGET);
+        while Arc::strong_count(&cache) > unwatched {
+            assert!(
+                epics_base_rs::runtime::task::Instant::now() < deadline,
+                "{} refresh tasks outlive their monitors",
+                Arc::strong_count(&cache) - unwatched
+            );
+            epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A monitor's first update is the first change after its initial value,
+    /// however many refreshes found none.
+    #[cfg(tokio_backend)]
+    #[tokio::test(start_paused = true)]
+    async fn a_diagnostic_monitor_does_not_repeat_its_initial_value() {
+        let cache = make_cache();
+        let ctrl = ControlSource::new("gw", GatewayChannelSource::new(cache.clone()));
+        let opts = MonitorOptions::default();
+        let seeded = ctrl
+            .subscribe_seeded(checked("gw:cacheSize").await, ctx("ops", "ca"), opts)
+            .await
+            .expect("opened")
+            .expect("a diagnostic PV");
+        assert_eq!(
+            reply_value(&seeded.initial.expect("an initial value").value),
+            0
+        );
+        let mut seeded = seeded.updates;
+        let mut plain = ctrl.subscribe(b"gw:cacheSize").await.expect("a stream");
+        // not-a-wait: virtual time, three refreshes.
+        tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+        cache.insert_test_connection("US:PV").await;
+        let first = seeded.recv().await.expect("the stream ended");
+        assert_eq!(reply_value(&first.value), 1);
+        assert_eq!(
+            reply_value(&plain.recv().await.expect("the stream ended")),
+            1
+        );
     }
 
     fn ctx(account: &str, method: &str) -> ChannelContext {
@@ -962,8 +1073,37 @@ mod tests {
         );
         assert!(
             err.message
-                .contains("no WRITE grant under the gateway control ACF")
+                .contains("no WRITE or RPC grant under the gateway control ACF")
         );
+    }
+
+    /// A control RPC needs an RPC's right: WRITE or p4p's RPC, and not PUT.
+    #[epics_base_rs::epics_test]
+    async fn a_control_rpc_takes_a_rule_granting_rpc() {
+        for (word, runs) in [
+            ("WRITE", true),
+            ("RPC", true),
+            ("PUT", false),
+            ("READ", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let acf = dir.path().join("control.acf");
+            std::fs::write(&acf, format!("ASG(DEFAULT) {{ RULE(1, {word}) }}\n")).unwrap();
+            let acf = super::super::policy::read_acf(&acf).unwrap();
+            let ctrl = ControlSource::new("gw", make_source()).with_control_acf(acf);
+            let ran = ctrl
+                .rpc_checked(
+                    checked("gw:flush").await,
+                    FieldDesc::Structure {
+                        struct_id: String::new(),
+                        fields: vec![].into(),
+                    },
+                    PvField::Structure(PvStructure::new("")),
+                    ctx("ops", "ca"),
+                )
+                .await;
+            assert_eq!(ran.is_ok(), runs, "{word}");
+        }
     }
 
     #[tokio::test]
@@ -1149,7 +1289,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    #[cfg(tokio_backend)]
     fn empty_request() -> (FieldDesc, PvField) {
         (
             FieldDesc::Structure {
@@ -1160,7 +1299,6 @@ mod tests {
         )
     }
 
-    #[cfg(tokio_backend)]
     async fn proxied_level(src: &GatewayChannelSource, pv: &str) -> AccessLevel {
         src.access()
             .check(pv, "localhost", "ops", "ca", "")
@@ -1203,6 +1341,126 @@ mod tests {
             .await
             .expect("reload of a valid ACF and pvlist must succeed");
         assert_eq!(proxied_level(&gw, "X").await, AccessLevel::ReadWrite);
+    }
+
+    /// The request pvxcall, p4p and `pvcall-rs` send for a call without
+    /// arguments names the PV in the NTURI's `path`.
+    #[epics_base_rs::epics_test]
+    async fn reload_rpc_without_arguments_rereads_the_configured_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let pvlist = write("gw.pvlist", "OLD ALLOW\n");
+        let acf = write("gw.acf", "ASG(DEFAULT) { RULE(1,READ) }");
+        for access in [None, Some(acf)] {
+            let files = PolicyFiles {
+                access,
+                pvlist: Some(pvlist.clone()),
+            };
+            let gw = make_source();
+            let ctrl = ControlSource::new("gw", gw.clone())
+                .with_control_acf(allow_all_acf())
+                .with_policy_files(&files, None);
+            for name in ["OLD", "NEW"] {
+                write("gw.pvlist", &format!("{name} ALLOW\n"));
+                let (desc, request) = epics_pva_rs::nt::NTURI::request("pva", "gw:reload", &[]);
+                ctrl.rpc_checked(checked("gw:reload").await, desc, request, ctx("ops", "ca"))
+                    .await
+                    .unwrap_or_else(|e| panic!("{:?}: {e}", files.access));
+                for asked in ["OLD", "NEW"] {
+                    assert_eq!(
+                        gw.upstream_name(asked.as_bytes(), None).is_some(),
+                        asked == name,
+                        "{:?}: {asked} under a list of {name}",
+                        files.access
+                    );
+                }
+            }
+        }
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn reload_rpc_refuses_a_path_that_is_no_string() {
+        let dir = tempfile::tempdir().unwrap();
+        let pvlist = dir.path().join("gw.pvlist");
+        std::fs::write(&pvlist, "NEW ALLOW\n").unwrap();
+        let gw = make_source();
+        let ctrl = ControlSource::new("gw", gw.clone())
+            .with_control_acf(allow_all_acf())
+            .with_policy_files(
+                &PolicyFiles {
+                    access: None,
+                    pvlist: Some(pvlist),
+                },
+                None,
+            );
+        let (desc, _) = empty_request();
+        let path = [("path".to_string(), ScalarValue::Int(5))];
+        let request = epics_pva_rs::nt::NTURI::request("pva", "gw:reload", &path).1;
+        ctrl.rpc_checked(checked("gw:reload").await, desc, request, ctx("ops", "ca"))
+            .await
+            .expect_err("a number is no path");
+        assert!(gw.upstream_name(b"OLD", None).is_some(), "nothing reloaded");
+    }
+
+    #[test]
+    fn an_nturi_gives_the_arguments_of_its_query_and_a_plain_structure_its_own() {
+        let text = |s: &str| PvField::Scalar(ScalarValue::String(s.into()));
+        let number = || PvField::Scalar(ScalarValue::Int(5));
+        let of = |id: &str, fields: Vec<(&str, PvField)>| {
+            let mut s = PvStructure::new(id);
+            s.fields
+                .extend(fields.into_iter().map(|(n, v)| (n.into(), v)));
+            PvField::Structure(s)
+        };
+        let nturi = "epics:nt/NTURI:1.0";
+        for (request, want) in [
+            (of("", vec![("path", text("f"))]), Ok(Some("f"))),
+            (
+                of("", vec![("path", text("f")), ("query", text("q"))]),
+                Ok(Some("f")),
+            ),
+            (of("", vec![]), Ok(None)),
+            (of(nturi, vec![("path", text("gw:reload"))]), Ok(None)),
+            (
+                of(
+                    nturi,
+                    vec![("path", text("gw:reload")), ("query", of("", vec![]))],
+                ),
+                Ok(None),
+            ),
+            (
+                of(
+                    nturi,
+                    vec![
+                        ("path", text("gw:reload")),
+                        ("query", of("", vec![("path", text("f"))])),
+                    ],
+                ),
+                Ok(Some("f")),
+            ),
+            (text("f"), Ok(None)),
+            (of("", vec![("path", number())]), Err(())),
+            (
+                of(
+                    nturi,
+                    vec![
+                        ("path", text("gw:reload")),
+                        ("query", of("", vec![("path", number())])),
+                    ],
+                ),
+                Err(()),
+            ),
+        ] {
+            assert_eq!(
+                ControlSource::rpc_string_arg(&request, "path").map_err(drop),
+                want.map(|path| path.map(str::to_string)),
+                "{request:?}"
+            );
+        }
     }
 
     /// Both files load before either is swapped in: a pvlist that cannot be
@@ -1274,6 +1532,239 @@ mod tests {
         );
         reloaded.expect("reload of a valid ACF must succeed");
         assert_eq!(client.watched(), ["x", "y", "x", "z"]);
+    }
+
+    #[cfg(tokio_backend)]
+    async fn reload(ctrl: ControlSource, request: PvField) -> String {
+        let (desc, _) = empty_request();
+        let (_, reply) = ctrl
+            .rpc_checked(checked("gw:reload").await, desc, request, ctx("ops", "ca"))
+            .await
+            .expect("reload of a valid ACF must succeed")
+            .into_value()
+            .expect("value reply");
+        reply_message(&reply)
+    }
+
+    #[cfg(tokio_backend)]
+    fn reloaded(acf: &std::path::Path, note: &str) -> String {
+        let acf = acf.display();
+        format!("reloaded ACF policy from '{acf}'{note} and pvlist from -")
+    }
+
+    #[cfg(tokio_backend)]
+    const REPLACED: &str = " (replaced by a later reload's)";
+
+    #[cfg(tokio_backend)]
+    const READ_ONLY: &str = "ASG(DEFAULT) {\n RULE(1, READ)\n}\n";
+    #[cfg(tokio_backend)]
+    const READ_WRITE: &str = "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE)\n}\n";
+
+    /// A reload still waiting for one server's `INP*` inputs has already
+    /// handed its policy to the servers after it, so a later reload is the
+    /// one every server ends up enforcing, and the earlier one's reply says so.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_later_reload_stands_on_every_server() {
+        use crate::acf_inp::recording::Recording;
+        let dir = tempfile::tempdir().unwrap();
+        let acf = dir.path().join("gw.acf");
+        let files = PolicyFiles {
+            access: Some(acf.clone()),
+            pvlist: None,
+        };
+        let client = Recording::new();
+        let waiting = GatewayPolicy::default().source(make_cache(), Some(client.clone()));
+        let other = make_source();
+        let ctrl = ControlSource::new("gw", waiting.clone())
+            .with_source(other.clone())
+            .with_control_acf(allow_all_acf())
+            .with_policy_files(&files, None);
+        let request = || empty_request().1;
+
+        std::fs::write(&acf, "ASG(DEFAULT) { INPA(x) RULE(1,READ) }").unwrap();
+        let mut older = std::pin::pin!(reload(ctrl.clone(), request()));
+        tokio::select! {
+            biased;
+            _ = &mut older => panic!("the reload did not wait for its input"),
+            () = client.live_until(&["x"]) => {}
+        }
+        std::fs::write(&acf, READ_WRITE).unwrap();
+        assert_eq!(reload(ctrl, request()).await, reloaded(&acf, ""));
+        assert_eq!(older.await, reloaded(&acf, REPLACED));
+        for (server, src) in [("waiting", &waiting), ("other", &other)] {
+            assert_eq!(
+                proxied_level(src, "X").await,
+                AccessLevel::ReadWrite,
+                "{server}"
+            );
+        }
+    }
+
+    /// A reload slow to read its files neither holds up one asked for after
+    /// it nor installs them over that one's, and its reply says so.
+    #[cfg(all(tokio_backend, unix))]
+    #[tokio::test]
+    async fn a_reload_slow_to_read_its_files_does_not_land_over_a_later_one() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let acf = dir.path().join("gw.acf");
+        std::fs::write(&acf, READ_WRITE).unwrap();
+        let slow = dir.path().join("slow.acf");
+        let path = std::ffi::CString::new(slow.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let gw = make_source();
+        let ctrl = ControlSource::new("gw", gw.clone())
+            .with_control_acf(allow_all_acf())
+            .with_acf_path(acf.to_str().unwrap());
+
+        let older = tokio::spawn(reload(
+            ctrl.clone(),
+            nturi_with_arg("path", slow.to_str().unwrap()),
+        ));
+        // Opening the write end returns once the reload has the read end.
+        let pipe = slow.clone();
+        let write_end = tokio::task::spawn_blocking(move || {
+            std::fs::File::options().write(true).open(pipe).unwrap()
+        })
+        .await
+        .unwrap();
+        let later = tokio::time::timeout(fact_budget::FACT_BUDGET, reload(ctrl, empty_request().1))
+            .await
+            .expect("the later reload waits for the earlier one's file");
+        assert_eq!(later, reloaded(&acf, ""));
+        tokio::task::spawn_blocking(move || {
+            std::io::Write::write_all(&mut { write_end }, READ_ONLY.as_bytes()).unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(older.await.unwrap(), reloaded(&slow, REPLACED));
+        assert_eq!(proxied_level(&gw, "X").await, AccessLevel::ReadWrite);
+    }
+
+    /// Every thread a policy's files are read on, kept busy until the senders
+    /// are dropped.
+    fn policy_threads_busy() -> Vec<std::sync::mpsc::Sender<()>> {
+        let (started, running) = std::sync::mpsc::channel();
+        let hold = |_| {
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let started = started.clone();
+            let job = move || {
+                started.send(()).unwrap();
+                _ = held.recv();
+            };
+            AS_OFFLOAD.spawn(job).expect("a policy thread");
+            release
+        };
+        let held: Vec<_> = (0..MAX_OFFLOAD_WORKERS).map(hold).collect();
+        for _ in &held {
+            running.recv().unwrap();
+        }
+        held
+    }
+
+    async fn comes_true(what: impl Fn() -> bool) {
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while !what() {
+                epics_base_rs::runtime::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("it never came true");
+    }
+
+    async fn policy_jobs_waiting(jobs: usize) {
+        comes_true(|| AS_OFFLOAD.queue_depth().0 == jobs).await;
+    }
+
+    /// Reading the files and looking up the hosts they name takes none of the
+    /// threads that serve, and until all of it is done the old ACF and the
+    /// old pvlist stand, both.
+    #[epics_base_rs::epics_test]
+    async fn the_old_policy_stands_whole_until_a_slow_reload_is_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = PolicyFiles {
+            access: Some(dir.path().join("gw.acf")),
+            pvlist: Some(dir.path().join("gw.pvlist")),
+        };
+        let write = |acf: &str, pvlist: &str| {
+            std::fs::write(files.access.as_ref().unwrap(), acf).unwrap();
+            std::fs::write(files.pvlist.as_ref().unwrap(), pvlist).unwrap();
+        };
+        write(
+            "ASG(DEFAULT) { RULE(1,WRITE) } ASG(RO) { RULE(1,READ) }",
+            "X ALLOW RO\nY ALLOW\n",
+        );
+        let gw = make_source();
+        let policy = GatewayPolicy::load(files.clone()).await.unwrap();
+        policy.install(&gw).await;
+        let ctrl = ControlSource::new("gw", gw.clone())
+            .with_control_acf(allow_all_acf())
+            .with_policy_files(&files, None);
+        write(
+            "ASG(DEFAULT) { RULE(1,READ) } ASG(RO) { RULE(1,WRITE) }",
+            "X ALLOW RO\nY ALLOW RO\n",
+        );
+        let rights = async || (proxied_level(&gw, "X").await, proxied_level(&gw, "Y").await);
+        let old = (AccessLevel::Read, AccessLevel::ReadWrite);
+
+        let busy = policy_threads_busy();
+        let (desc, request) = empty_request();
+        let gate = checked("gw:reload").await;
+        let mut reload = std::pin::pin!(ctrl.rpc_checked(gate, desc, request, ctx("ops", "ca")));
+        tokio::select! {
+            biased;
+            _ = &mut reload => panic!("the reload did its reading on a thread that serves"),
+            () = policy_jobs_waiting(1) => {}
+        }
+        assert_eq!(rights().await, old);
+        drop(busy);
+        reload.await.expect("a valid ACF and pvlist");
+        assert_eq!(
+            rights().await,
+            (AccessLevel::ReadWrite, AccessLevel::ReadWrite)
+        );
+    }
+
+    /// Reloads wait for each other up to a bound, and one over it fails at
+    /// once. One whose caller left, as a caller does whose timeout a name
+    /// server outlasts, keeps its place and is installed.
+    #[epics_base_rs::epics_test]
+    async fn reloads_are_bounded_and_one_whose_caller_left_is_installed() {
+        use futures_util::FutureExt;
+        let dir = tempfile::tempdir().unwrap();
+        let acf = dir.path().join("gw.acf");
+        std::fs::write(&acf, "ASG(DEFAULT) { RULE(1,READ) }").unwrap();
+        let gw = make_source();
+        let ctrl = ControlSource::new("gw", gw.clone())
+            .with_control_acf(allow_all_acf())
+            .with_acf_path(acf.to_str().unwrap());
+        let reload = async || {
+            let (desc, request) = empty_request();
+            let gate = checked("gw:reload").await;
+            let reply = ctrl.rpc_checked(gate, desc, request, ctx("ops", "ca"));
+            reply.await.map(|_| ()).map_err(|e| e.to_string())
+        };
+
+        let busy = policy_threads_busy();
+        let mut reloads: Vec<_> = (0..RELOADS).map(|_| Box::pin(reload())).collect();
+        for reload in &mut reloads {
+            assert_eq!(reload.now_or_never(), None);
+        }
+        policy_jobs_waiting(MAX_OFFLOAD_WORKERS).await;
+        reloads.clear();
+        let refused = reload().now_or_never().expect("at once").unwrap_err();
+        assert!(
+            refused.contains("reload: too many reloads in progress"),
+            "{refused}"
+        );
+        assert_eq!(LOADS.free_turns(), 0);
+        assert_eq!(proxied_level(&gw, "X").await, AccessLevel::ReadWrite);
+        drop(busy);
+        comes_true(|| LOADS.free_places() == RELOADS).await;
+        assert_eq!(LOADS.free_turns(), MAX_OFFLOAD_WORKERS);
+        assert_eq!(proxied_level(&gw, "X").await, AccessLevel::Read);
     }
 
     #[tokio::test]

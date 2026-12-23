@@ -8,7 +8,7 @@
 //! through a per-entry tokio broadcast channel so multiple downstream
 //! clients share one upstream subscription.
 
-// RTEMS-EXEC-MODEL-ALLOW(24): checked to pass on the exec backend under
+// RTEMS-EXEC-MODEL-ALLOW(25): checked to pass on the exec backend under
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
 // --features pva-gateway` (the gateway's spawns/timers ride the runtime::task
 // seam; 678 run, 678 passed on this tree). The default exec-backend gate omits
@@ -17,30 +17,34 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwapOption;
+use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 
-use epics_base_rs::runtime::task::Reactor;
-use epics_base_rs::server::access_security::AccessSecurityConfig;
+use epics_base_rs::runtime::task::{Reactor, TaskHandle};
+use epics_base_rs::server::access_security::{AccessSecurityConfig, AcfPairCell, AsgMap};
 // `AccessLevel` is referenced only by the `#[cfg(test)]` `acl_level`
 // introspection helper, so the import is gated to match.
 #[cfg(test)]
 use epics_base_rs::server::access_security::AccessLevel;
 use epics_pva_rs::client::{AssertedIdentity, MarkedRead, PvaClient};
-use epics_pva_rs::client_native::ops_v2::PutError;
+use epics_pva_rs::client_native::ops_v2::{PutError, PutSession, RpcArg, RpcError};
 use epics_pva_rs::error::PvaError;
-use epics_pva_rs::pvdata::{FieldDesc, PvField, RpcReply};
-use epics_pva_rs::server::native_source::AcfCell;
+use epics_pva_rs::proto::BitSet;
+use epics_pva_rs::pv_request::PvRequestBuilder;
+use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, RpcReply};
 use epics_pva_rs::server_native::source::{
     AccessChecked, ChannelContext, ChannelControl, ChannelSource, FlatRead, MonitorStream, OpError,
     PutSink, SourceRead,
 };
 
-use super::channel_cache::{ChannelCache, Subscribed};
+use super::channel_cache::{ChannelCache, Subscribed, Wait};
+use super::descriptors::{Descriptors, Opening, Share};
 use super::error::GwError;
 use crate::acf_inp::{InpClient, PolicyPublisher};
 use crate::match_lane::{LaneSearch, SearchLane};
@@ -73,83 +77,158 @@ async fn get_upstream(client: &PvaClient, name: &str) -> Result<SourceRead, OpEr
         .map_err(upstream_op_error)
 }
 
-/// The ASG and ASL the gateway's ACF check uses for `name`. With no pvlist,
-/// and for a name the pvlist refuses, that is p4p's implicit `.* ALLOW`: the
-/// `DEFAULT` group at the pvlist's default level. The group is text, as
-/// p4p's syntax keeps no word that is not UTF-8.
-fn asg_asl(pvlist: Option<&PvList>, name: &[u8]) -> (String, u8) {
-    let m = pvlist
-        .and_then(|list| list.match_name(name))
-        .unwrap_or_else(|| PvListMatch {
-            resolved_name: name.into(),
-            asg: None,
-            asl: super::policy::PVLIST_SYNTAX.default_asl,
-            is_alias: false,
-        });
-    let asl = m.asl.clamp(0, u8::MAX.into()) as u8;
-    let asg = m.asg.map_or_else(
-        || "DEFAULT".to_string(),
-        |g| String::from_utf8_lossy(&g).into_owned(),
-    );
-    (asg, asl)
+/// The pvlist (p4p's per-server `pvlist`): which names each peer is answered
+/// for, the upstream name each forwards to, and the ASG/ASL of its ACF check.
+/// No list serves every name unchanged.
+struct ServedNames {
+    list: Option<Arc<PvList>>,
+    /// Which of the policy's lists it is, in the order they came in force.
+    number: u64,
 }
 
-/// identity key for the per-credential upstream `PvaClient` pool.
-///
-/// Every field that the gateway forwards into the asserted upstream
-/// identity must be part of this key. `UpstreamIdentities::client_for` builds the
-/// upstream client from `account` + `host` and records `method` +
-/// `authority` in the `AssertedIdentity`. Keying only on
-/// `(account, method)` let two downstream peers with the same account
-/// and method but different `host` / `authority` share the first
-/// peer's upstream client — the upstream IOC would then see stale host /
-/// certificate-authority data for audit and ACF.
-///
-/// Invariant: a pool entry is reused for a `ChannelContext` only when
-/// every upstream-identity field matches. Adding a new identity field
-/// to the asserted upstream credential MUST add it here too.
+impl AsgMap for ServedNames {
+    /// With no pvlist, and for a name the pvlist refuses, this is p4p's
+    /// implicit `.* ALLOW`: the `DEFAULT` group at the pvlist's default level.
+    /// The group is text, as p4p's syntax keeps no word that is not UTF-8.
+    fn asg_asl(&self, name: &[u8]) -> (String, u8) {
+        let m = self
+            .list
+            .as_ref()
+            .and_then(|list| list.match_name(name))
+            .unwrap_or_else(|| PvListMatch {
+                resolved_name: name.into(),
+                asg: None,
+                asl: super::policy::PVLIST_SYNTAX.default_asl,
+                is_alias: false,
+            });
+        let asl = m.asl.clamp(0, u8::MAX.into()) as u8;
+        let asg = m.asg.map_or_else(
+            || "DEFAULT".to_string(),
+            |g| String::from_utf8_lossy(&g).into_owned(),
+        );
+        (asg, asl)
+    }
+}
+
+/// Who a downstream PUT or RPC is to the upstream.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum UpstreamIdentity {
+    /// Every peer without an account of its own, and a call without a peer.
+    Anonymous,
+    Named(NamedIdentity),
+}
+
+/// A downstream user. A pooled client serves one of these, so it holds
+/// every field the client asserts.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-struct UpstreamIdentityKey {
+struct NamedIdentity {
     account: epics_base_rs::types::PvString,
     method: String,
     host: String,
     authority: String,
 }
 
-impl UpstreamIdentityKey {
+impl UpstreamIdentity {
     fn from_ctx(ctx: &ChannelContext) -> Self {
-        Self {
+        if ctx.creds.account.is_empty() || ctx.creds.method == "anonymous" {
+            return Self::Anonymous;
+        }
+        Self::Named(NamedIdentity {
             account: ctx.creds.account.clone(),
             method: ctx.creds.method.clone(),
             host: ctx.creds.host.clone(),
             authority: ctx.creds.authority.clone(),
-        }
+        })
     }
 }
 
-/// One identity's upstream client, and the token each lease of it holds.
+impl NamedIdentity {
+    /// A client with this identity that reaches `base`'s upstream.
+    ///
+    /// The wire carries `ca` (a user and a host) and `anonymous` and nothing
+    /// else a client could name (pvxs `clientconn.cpp:217-305`), so a peer
+    /// that logged in by any other method goes upstream as `ca` too.
+    fn client(&self, base: &PvaClient) -> PvaClient {
+        let Self {
+            account,
+            method,
+            host,
+            authority,
+        } = self;
+        if method != "ca" {
+            tracing::info!(
+                downstream_account = %account,
+                downstream_method = %method,
+                downstream_authority = %authority,
+                downstream_host = %host,
+                "PVA gateway asserting downstream identity upstream as CA-style \
+                 credentials: the pvAccess wire cannot forward this auth method/authority",
+            );
+        }
+        base.with_asserted_identity(
+            account.clone(),
+            host.clone(),
+            AssertedIdentity {
+                downstream_method: method.clone(),
+                downstream_authority: authority.clone(),
+            },
+        )
+    }
+}
+
+/// One named identity's upstream client.
 struct IdentitySlot {
     client: Arc<PvaClient>,
-    in_flight: Arc<()>,
-    used: Instant,
+    user: Arc<User>,
+}
+
+/// What each lease of a slot holds.
+struct User {
+    /// When a lease last began or ended.
+    used: Mutex<Instant>,
+    share: Share,
+    /// Each PUT op of the identity holds it while it is open.
+    put_ops: Arc<()>,
 }
 
 impl IdentitySlot {
     fn idle(&self) -> bool {
-        Arc::strong_count(&self.in_flight) == 1
+        Arc::strong_count(&self.user) == 1
+    }
+
+    /// Since when no lease holds it, if none does.
+    fn idle_since(&self) -> Option<Instant> {
+        self.idle().then(|| *self.user.used.lock())
+    }
+
+    fn count(&self) {
+        let connected = || {
+            let connections = self.client.report_zeroed(false).connections;
+            let alive = connections.iter().filter(|c| c.alive);
+            alive.map(|c| c.peer).collect()
+        };
+        self.user.share.count(connected);
     }
 }
 
-/// At most `max` identity clients. A new identity takes the slot of the
-/// least recently used idle one; a slot with a lease alive is never
+/// How long after its last request, and with no PUT op open, an identity's
+/// client is closed.
+const GONE_AFTER: Duration = Duration::from_secs(30);
+
+/// At most `max` named identities' clients. A new identity takes the slot
+/// of the least recently used idle one; a slot with a lease alive is never
 /// evicted, so a pool whose every slot is leased admits no new identity.
 ///
 /// Bounds remote-controllable resource growth: a downstream client that
 /// presents distinct identity keys on every connection can force at most
-/// `max` upstream connections rather than an unlimited number.
+/// `max` upstream clients rather than an unlimited number.
 struct IdentityPool {
-    slots: HashMap<UpstreamIdentityKey, IdentitySlot>,
+    slots: HashMap<NamedIdentity, IdentitySlot>,
     max: usize,
+    /// [`GONE_AFTER`].
+    gone_after: Duration,
+    /// Whether a task runs [`Self::sweep`]: one does while there are slots.
+    swept: bool,
 }
 
 impl IdentityPool {
@@ -157,6 +236,8 @@ impl IdentityPool {
         Self {
             slots: HashMap::new(),
             max: max.max(1),
+            gone_after: GONE_AFTER,
+            swept: false,
         }
     }
 
@@ -165,13 +246,7 @@ impl IdentityPool {
     /// leased slots alone are that many.
     fn evict_idle(&mut self, below: usize, evicted: &mut Vec<Arc<PvaClient>>) -> bool {
         while self.slots.len() >= below {
-            let Some(lru) = self
-                .slots
-                .iter()
-                .filter(|(_, slot)| slot.idle())
-                .min_by_key(|(_, slot)| slot.used)
-                .map(|(key, _)| key.clone())
-            else {
+            let Some((_, lru)) = self.longest_idle(|_| true) else {
                 return false;
             };
             evicted.extend(self.slots.remove(&lru).map(|slot| slot.client));
@@ -179,11 +254,56 @@ impl IdentityPool {
         true
     }
 
+    fn longest_idle(&self, of: fn(&IdentitySlot) -> bool) -> Option<(Instant, NamedIdentity)> {
+        let slots = self.slots.iter().filter(|(_, slot)| of(slot));
+        slots
+            .filter_map(|(key, slot)| Some((slot.idle_since()?, key)))
+            .min_by_key(|(since, _)| *since)
+            .map(|(since, key)| (since, key.clone()))
+    }
+
     /// The idle slots over `max`.
     fn trim(&mut self) -> Vec<Arc<PvaClient>> {
         let mut evicted = Vec::new();
         self.evict_idle(self.max + 1, &mut evicted);
         evicted
+    }
+
+    /// Takes out the clients whose identity is gone by `now`, and counts the
+    /// connections of the others.
+    fn sweep(&mut self, now: Instant) -> Vec<Arc<PvaClient>> {
+        let gone = |slot: &IdentitySlot| {
+            Arc::strong_count(&slot.user.put_ops) == 1
+                && (slot.idle_since())
+                    .is_some_and(|since| now.saturating_duration_since(since) >= self.gone_after)
+        };
+        let gone = self.slots.extract_if(|_, slot| gone(slot));
+        let gone = gone.map(|(_, slot)| slot.client).collect();
+        self.slots.values().for_each(IdentitySlot::count);
+        gone
+    }
+}
+
+/// Runs [`IdentityPool::sweep`] until the pool is empty or gone.
+async fn sweep_identities(pool: Weak<Mutex<IdentityPool>>) {
+    loop {
+        let Some(every) = pool.upgrade().map(|pool| pool.lock().gone_after / 3) else {
+            return;
+        };
+        epics_base_rs::runtime::task::sleep(every).await;
+        let Some(pool) = pool.upgrade() else {
+            return;
+        };
+        let (gone, swept) = {
+            let mut pool = pool.lock();
+            let gone = pool.sweep(Instant::now());
+            pool.swept = !pool.slots.is_empty();
+            (gone, pool.swept)
+        };
+        close_evicted(gone);
+        if !swept {
+            return;
+        }
     }
 }
 
@@ -193,13 +313,104 @@ fn close_evicted(evicted: Vec<Arc<PvaClient>>) {
     }
 }
 
-/// One request's use of an upstream client, held while the request is in
-/// flight. A lease of a pooled identity keeps that identity's slot from
-/// eviction, so no request is ended by another identity's arrival.
+/// The connections that the users of several pools have, and those pools.
+struct Users {
+    descriptors: Descriptors,
+    pools: Mutex<Vec<Weak<Mutex<IdentityPool>>>>,
+    /// When everybody's were counted last for one who needs a connection.
+    all_counted: Mutex<Option<Instant>>,
+}
+
+/// How often everybody's connections are counted at the limit: often enough
+/// to find those a server took with it, and not at each refused request.
+const COUNT_ALL_EVERY: Duration = Duration::from_secs(1);
+
+/// The process's: every gateway in it opens from one descriptor table.
+static USERS: Users = Users::new(Descriptors::of_the_process());
+
+impl Users {
+    const fn new(descriptors: Descriptors) -> Self {
+        Self {
+            descriptors,
+            pools: Mutex::new(Vec::new()),
+            all_counted: Mutex::new(None),
+        }
+    }
+
+    fn pool(&self, max: usize) -> Arc<Mutex<IdentityPool>> {
+        let pool = Arc::new(Mutex::new(IdentityPool::new(max)));
+        let mut pools = self.pools.lock();
+        pools.retain(|pool| pool.strong_count() > 0);
+        pools.push(Arc::downgrade(&pool));
+        pool
+    }
+
+    fn pools(&self) -> Vec<Arc<Mutex<IdentityPool>>> {
+        self.pools.lock().iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// Counts the connections of the users who opened ops since they were
+    /// counted last, and at times everybody's, some of which may be lost.
+    fn count(&self) {
+        let now = Instant::now();
+        let all = {
+            let mut last = self.all_counted.lock();
+            let recent = |last| now.saturating_duration_since(last) < COUNT_ALL_EVERY;
+            let due = !last.is_some_and(recent);
+            if due {
+                *last = Some(now);
+            }
+            due
+        };
+        for pool in self.pools() {
+            let pool = pool.lock();
+            let slots = pool.slots.values();
+            slots
+                .filter(|slot| all || slot.user.share.uncounted())
+                .for_each(IdentitySlot::count);
+        }
+    }
+
+    /// Closes the client of the user idle the longest of those who have a
+    /// connection. False when there is none.
+    fn close_longest_idle(&self) -> bool {
+        let connected = |slot: &IdentitySlot| slot.user.share.held() > 0;
+        loop {
+            let pools = self.pools();
+            let idle = pools.iter().filter_map(|pool| {
+                let (since, user) = pool.lock().longest_idle(connected)?;
+                Some((since, user, pool))
+            });
+            let Some((_, user, pool)) = idle.min_by_key(|(since, ..)| *since) else {
+                return false;
+            };
+            let closed = {
+                let mut pool = pool.lock();
+                let idle = pool.slots.get(&user).is_some_and(IdentitySlot::idle);
+                idle.then(|| pool.slots.remove(&user)).flatten()
+            };
+            if let Some(slot) = closed {
+                slot.client.close();
+                return true;
+            }
+        }
+    }
+}
+
+/// One request's use of an identity's upstream client, held while the
+/// request is in flight.
 struct UpstreamLease {
     client: Arc<PvaClient>,
-    /// The slot's token and its pool; `None` for the gateway's own client.
-    slot: Option<(Arc<()>, Arc<Mutex<IdentityPool>>)>,
+    /// A named identity's hold on its slot.
+    slot: Option<SlotHold>,
+}
+
+/// Keeps a slot of the pool from eviction, so no request is ended by
+/// another identity's arrival.
+struct SlotHold {
+    /// Taken when the hold ends.
+    user: Option<Arc<User>>,
+    of: UpstreamIdentities,
 }
 
 impl std::ops::Deref for UpstreamLease {
@@ -210,34 +421,108 @@ impl std::ops::Deref for UpstreamLease {
     }
 }
 
-impl Drop for UpstreamLease {
-    /// A slot left over `max` by a shrink goes when its last lease ends.
-    fn drop(&mut self) {
-        if let Some((in_flight, pool)) = self.slot.take() {
-            drop(in_flight);
-            let evicted = pool.lock().trim();
-            close_evicted(evicted);
+impl UpstreamLease {
+    fn user(&self) -> Option<&User> {
+        self.slot.as_ref()?.user.as_deref()
+    }
+
+    /// What `open` gives, which opens an op on `name`, once there is room for
+    /// the connection it may make.
+    async fn opened<T>(
+        &self,
+        name: &str,
+        open: impl Future<Output = Result<T, PvaError>>,
+    ) -> Result<T, OpError> {
+        let room = self.room(name)?;
+        let opened = open.await;
+        if let Some(room) = room
+            && !matches!(opened, Err(PvaError::Timeout))
+        {
+            room.ended();
         }
+        opened.map_err(upstream_op_error)
+    }
+
+    /// Room for the connection that an op on `name` may make, to be held
+    /// until the op is open. `None` for the anonymous client's. The clients
+    /// of idle users are closed for it; when none is idle the op is refused
+    /// at once.
+    fn room(&self, name: &str) -> Result<Option<Opening<'_>>, OpError> {
+        let (Some(user), Some(slot)) = (self.user(), &self.slot) else {
+            return Ok(None);
+        };
+        let gateways = slot.of.cache.server_of(name);
+        if let Some(opening) = user.share.open(gateways) {
+            return Ok(Some(opening));
+        }
+        let users = slot.of.users;
+        users.count();
+        let to = self.connected_to(name).or(gateways);
+        loop {
+            if let Some(opening) = user.share.open(to) {
+                return Ok(Some(opening));
+            }
+            if !users.close_longest_idle() {
+                return Err(OpError::failed(format!(
+                    "no upstream connection to spare for this user: the gateway may have {} \
+                     for its users, and each one is in use",
+                    users.descriptors.limit().unwrap_or(usize::MAX)
+                )));
+            }
+        }
+    }
+
+    /// The server its own client has the channel `name` on.
+    fn connected_to(&self, name: &str) -> Option<SocketAddr> {
+        let connections = self.client.report_zeroed(false).connections;
+        let mut alive = connections.iter().filter(|c| c.alive);
+        let has = alive.find(|c| c.channels.iter().any(|channel| channel.name == name));
+        has.map(|c| c.peer)
     }
 }
 
-/// The per-identity upstream clients PUTs and RPCs go through, at most the
-/// pool's capacity of them. The pool is their only owner and closes a
-/// client only once it evicts it, which it does only to an idle one: a
-/// PUT op whose session that ends reopens through the pool.
+impl Drop for SlotHold {
+    /// A slot left over `max` by a shrink goes when its last hold ends.
+    fn drop(&mut self) {
+        if let Some(user) = self.user.take() {
+            *user.used.lock() = Instant::now();
+        }
+        let evicted = self.of.pool.lock().trim();
+        close_evicted(evicted);
+    }
+}
+
+/// The per-identity upstream clients every PUT and RPC goes through: the
+/// anonymous one, and at most the pool's capacity of named ones, whose
+/// connections are limited by [`Descriptors`]. The pool is the named ones'
+/// only owner and closes a client only once it took it out, which it does
+/// only to an idle one: a PUT op whose session that ends reopens through the
+/// pool.
 #[derive(Clone)]
 struct UpstreamIdentities {
-    /// The gateway's own client, which every identity client derives from
-    /// and which anonymous peers use.
-    base: Arc<PvaClient>,
+    /// Its client is the gateway's own, which every identity client derives
+    /// from. That carries the gateway's rights, so no PUT or RPC goes through
+    /// it.
+    cache: Arc<ChannelCache>,
+    /// The one client of [`UpstreamIdentity::Anonymous`], built at its first
+    /// use and kept: outside the pool, so named users with requests in
+    /// flight cannot shut an anonymous one out.
+    anonymous: Arc<OnceLock<Arc<PvaClient>>>,
     pool: Arc<Mutex<IdentityPool>>,
+    users: &'static Users,
+    /// The longest a client makes a connection: its TCP timeout to connect,
+    /// and the same for the server's first answer.
+    dial: Duration,
 }
 
 impl UpstreamIdentities {
-    fn new(base: Arc<PvaClient>) -> Self {
+    fn new(cache: Arc<ChannelCache>, users: &'static Users) -> Self {
         Self {
-            base,
-            pool: Arc::new(Mutex::new(IdentityPool::new(256))),
+            dial: 2 * cache.client().config().enforced_tcp_timeout(),
+            cache,
+            anonymous: Arc::default(),
+            pool: users.pool(256),
+            users,
         }
     }
 
@@ -256,98 +541,90 @@ impl UpstreamIdentities {
         self.pool.lock().max
     }
 
-    /// Look up (or lazily build) the upstream client a PUT or RPC from
-    /// these downstream credentials goes through. Each identity gets its
-    /// own connection so the upstream ACF checks writes against the real
-    /// user; reads, GETs and monitors use the shared cache under the
-    /// gateway's own identity instead. Empty/anonymous credentials fall
-    /// through to the cache's shared client (no new connection allocated).
-    ///
-    /// the pvAccess CONNECTION_VALIDATION handshake carries
-    /// only the `ca` / `anonymous` auth methods, and the `ca`
-    /// credential carries solely `user` + `host` (pvxs
-    /// `clientconn.cpp:217-305` — `handle_CONNECTION_VALIDATION`
-    /// selects only `"ca"` / `"anonymous"`; the `ca` cred sets only
-    /// `cred["user"]` and `cred["host"]`). There is no wire method
-    /// that forwards an `x509` downstream method or its certificate
-    /// `AUTHORITY` upstream, so a PVA-to-PVA gateway *cannot* be
-    /// transparent for non-`ca` methods — it converts the downstream
-    /// identity into a CA-style assertion.
-    ///
-    /// To make that conversion explicit rather than silently
-    /// indistinguishable from a first-party `ca` login, the upstream
-    /// client is built with [`AssertedIdentity`] recording the real
-    /// downstream `method` + certificate `authority`, and a non-`ca`
-    /// downstream method is logged at `info` so the gateway's
-    /// identity-assertion trust boundary is visible in audit output.
-    ///
+    /// The client a PUT or RPC from this peer goes through.
+    fn client_for(&self, ctx: &ChannelContext) -> Result<UpstreamLease, OpError> {
+        match UpstreamIdentity::from_ctx(ctx) {
+            UpstreamIdentity::Anonymous => Ok(self.anonymous()),
+            UpstreamIdentity::Named(identity) => self.named(identity),
+        }
+    }
+
+    /// [`Self::client_for`] `ctx`'s peer, or for a call without one.
+    fn lease(&self, ctx: Option<&ChannelContext>) -> Result<UpstreamLease, OpError> {
+        ctx.map_or_else(|| Ok(self.anonymous()), |ctx| self.client_for(ctx))
+    }
+
+    /// The client a PUT or RPC without a peer goes through.
+    fn anonymous(&self) -> UpstreamLease {
+        let client = self.anonymous.get_or_init(|| {
+            Arc::new(
+                self.cache
+                    .client()
+                    .with_anonymous_identity(AssertedIdentity {
+                        downstream_method: "anonymous".to_string(),
+                        downstream_authority: String::new(),
+                    }),
+            )
+        });
+        UpstreamLease {
+            client: client.clone(),
+            slot: None,
+        }
+    }
+
+    /// Every client built, the gateway's own first.
+    #[cfg(tokio_backend)]
+    fn clients(&self) -> Vec<Arc<PvaClient>> {
+        let pool = self.pool.lock();
+        std::iter::once(self.cache.client())
+            .chain(self.anonymous.get())
+            .chain(pool.slots.values().map(|slot| &slot.client))
+            .cloned()
+            .collect()
+    }
+
     /// A new identity at a full pool whose every identity has a request in
     /// flight is refused at once.
-    fn client_for(&self, ctx: &ChannelContext) -> Result<UpstreamLease, OpError> {
-        if ctx.creds.account.is_empty() || ctx.creds.method == "anonymous" {
-            return Ok(UpstreamLease {
-                client: self.base.clone(),
-                slot: None,
-            });
-        }
-        let key = UpstreamIdentityKey::from_ctx(ctx);
+    fn named(&self, identity: NamedIdentity) -> Result<UpstreamLease, OpError> {
         let mut evicted = Vec::new();
         let leased = {
             let mut pool = self.pool.lock();
             let max = pool.max;
-            if let Some(slot) = pool.slots.get_mut(&key) {
-                slot.used = Instant::now();
-                Ok((slot.client.clone(), slot.in_flight.clone()))
+            if let Some(slot) = pool.slots.get(&identity) {
+                *slot.user.used.lock() = Instant::now();
+                Ok((slot.client.clone(), slot.user.clone()))
             } else if !pool.evict_idle(max, &mut evicted) {
                 Err(OpError::failed(format!(
                     "upstream identity pool full: each of its {max} identities has a \
                      request in flight"
                 )))
             } else {
-                // a downstream method other than `ca` cannot be
-                // forwarded verbatim — the upstream `ca` credential is a
-                // gateway assertion. Make that explicit in audit output.
-                if ctx.creds.method != "ca" {
-                    tracing::info!(
-                        downstream_account = %ctx.creds.account,
-                        downstream_method = %ctx.creds.method,
-                        downstream_authority = %ctx.creds.authority,
-                        downstream_host = %ctx.creds.host,
-                        "PVA gateway asserting downstream identity upstream as CA-style \
-                         credentials: the pvAccess wire cannot forward this auth method/authority",
-                    );
+                let client = Arc::new(identity.client(self.cache.client()));
+                let user = Arc::new(User {
+                    used: Mutex::new(Instant::now()),
+                    share: Share::new(&self.users.descriptors, self.dial),
+                    put_ops: Arc::default(),
+                });
+                let slot = IdentitySlot {
+                    client: client.clone(),
+                    user: user.clone(),
+                };
+                pool.slots.insert(identity, slot);
+                if !std::mem::replace(&mut pool.swept, true) {
+                    let sweeping = sweep_identities(Arc::downgrade(&self.pool));
+                    drop(self.cache.reactor().spawn(sweeping));
                 }
-                // Derive the per-credential client from the gateway's base
-                // upstream client so it reaches the SAME upstream server /
-                // transport — only the asserted identity differs. Building a
-                // bare `PvaClient::builder()` here would drop the gateway's
-                // `server_addr` and the client would fall back to UDP search,
-                // never reaching a pinned or discovery-isolated upstream.
-                let client = Arc::new(self.base.with_asserted_identity(
-                    ctx.creds.account.clone(),
-                    ctx.creds.host.clone(),
-                    AssertedIdentity {
-                        downstream_method: ctx.creds.method.clone(),
-                        downstream_authority: ctx.creds.authority.clone(),
-                    },
-                ));
-                let in_flight = Arc::new(());
-                pool.slots.insert(
-                    key,
-                    IdentitySlot {
-                        client: client.clone(),
-                        in_flight: in_flight.clone(),
-                        used: Instant::now(),
-                    },
-                );
-                Ok((client, in_flight))
+                Ok((client, user))
             }
         };
         close_evicted(evicted);
-        let (client, in_flight) = leased?;
+        let (client, user) = leased?;
         Ok(UpstreamLease {
             client,
-            slot: Some((in_flight, self.pool.clone())),
+            slot: Some(SlotHold {
+                user: Some(user),
+                of: self.clone(),
+            }),
         })
     }
 }
@@ -357,12 +634,13 @@ impl UpstreamIdentities {
 #[derive(Clone)]
 pub struct GatewayChannelSource {
     cache: Arc<ChannelCache>,
-    /// How long a downstream channel creation or monitor waits for its
-    /// upstream channel to connect or answer the monitor's INIT.
+    /// How long a downstream channel creation waits for its upstream channel
+    /// to connect. A monitor waits for its upstream's INIT answer as long as
+    /// its client does.
     pub connect_timeout: Duration,
-    /// Per-call timeout for forwarded RPC requests. Configurable so
-    /// long-running channelArchiver-style RPCs don't get cut off at
-    /// an arbitrary 30 s ceiling. Default 30 s (matches pvxs).
+    /// The only limit on a forwarded RPC, connecting its upstream channel
+    /// included; the upstream client's own operation timeout does not apply.
+    /// Default 30 s.
     pub rpc_timeout: Duration,
     /// Hard cap on simultaneous live subscribe-bridge tasks across all
     /// downstream peers. The PvaServer has no per-connection channel or
@@ -379,22 +657,15 @@ pub struct GatewayChannelSource {
     /// the count across the multiple `Arc<dyn ChannelSourceObj>`
     /// handles the runtime holds.
     subscriber_count: Arc<AtomicUsize>,
-    /// Per-`UpstreamIdentityKey` upstream PvaClient pool for PUTs and
-    /// RPCs. When the downstream peer authenticates as `(alice, ca)` from a
-    /// given host/authority the gateway reuses (or builds) a client
-    /// whose CONNECTION_VALIDATION to upstream advertises that same
-    /// identity, so upstream ASG rules and audit logs see the *real*
-    /// client identity on a write. Reads, introspection and monitors go
-    /// through the cache's shared client under the gateway's identity, as
-    /// p4p's do. Anonymous / empty-account peers write through the shared
-    /// client too.
+    /// The upstream clients PUTs and RPCs go through, one per
+    /// [`UpstreamIdentity`]: the upstream's ASG rules and audit logs see the
+    /// downstream user on a write, an anonymous one as `anonymous`, and
+    /// never the gateway. Reads, introspection and monitors go through the
+    /// cache's shared client under the gateway's identity, as p4p's do.
     ///
-    /// keyed by account, method, host, AND authority — see
-    /// [`UpstreamIdentityKey`].
-    ///
-    /// bounded via `IdentityPool` at `max_upstream_identities`, so a
-    /// downstream client that presents unbounded distinct accounts cannot
-    /// exhaust memory.
+    /// The named ones are bounded via `IdentityPool` at
+    /// `max_upstream_identities`, so a downstream client that presents
+    /// unbounded distinct accounts cannot exhaust memory.
     identities: UpstreamIdentities,
     /// The ACF and pvlist this source enforces, shared with every source
     /// serving the same downstream ([`Self::share_policy`]).
@@ -483,28 +754,108 @@ fn monitor_refusal(error: GwError) -> OpError {
 /// serving one downstream share one, as p4p's handlers for a server share
 /// its access engine, so one watcher and one gate version cover them all.
 struct SourcePolicy {
-    /// Gateway-side ACF. When set, every downstream GET / PUT / MONITOR is
-    /// gated through it BEFORE the upstream forward. `None` gates nothing
-    /// here, and the upstream IOC's ACF sees each peer only on a PUT or
-    /// RPC: reads reach it under the gateway's identity, so it cannot
-    /// refuse one peer a read it grants the gateway.
-    acf: AcfCell,
-    /// The pvlist (p4p's per-server `pvlist`): which names each peer is
-    /// answered for, the upstream name each forwards to, and the ASG/ASL
-    /// of its ACF check. `None` serves every name unchanged.
-    pvlist: Arc<ArcSwapOption<PvList>>,
-    /// Where SEARCH and CREATE_CHANNEL admission match `pvlist`.
+    /// Gateway-side ACF, with the pvlist it is enforced with. When set, every
+    /// downstream GET / PUT / MONITOR is gated through the ACF BEFORE the
+    /// upstream forward. `None` gates nothing here, and the upstream IOC's
+    /// ACF sees each peer only on a PUT or RPC: reads reach it under the
+    /// gateway's identity, so it cannot refuse one peer a read it grants the
+    /// gateway. An operation takes both from one load of the cell.
+    access: AcfPairCell<ServedNames>,
+    /// Where SEARCH and CREATE_CHANNEL admission match the pvlist.
     matching: SearchLane,
     /// Upstream names never forwarded: the gateway's own status PVs, which
     /// p4p bans on its clients so they never search for them (`gw.py:674-676`).
     banned: BannedNames,
-    /// Type-state-enforced access gate over `acf`, resolving ASG/ASL
-    /// through `pvlist` on every check.
+    /// Type-state-enforced access gate over `access`.
     gate: epics_base_rs::server::access_security::AccessGate,
-    /// Every ACF reaches the `INP*` watcher here before `acf` takes it.
+    /// Every ACF reaches the `INP*` watcher here before `access` takes it.
     publisher: PolicyPublisher,
+    /// The pvlists of the stores not yet in force, each under its store's
+    /// number: [`Self::enforce`] takes them.
+    waiting_pvlists: Mutex<Vec<(u64, Arc<PvList>)>>,
+    /// The number of the last [`Self::store`]. Held while one hands over, so
+    /// that ACFs are published in the order of their stores' numbers.
+    stores: Mutex<u64>,
     /// Where every change to what `gate` decides is announced.
     rights: Arc<PolicyRights>,
+    /// The open channels of the sources enforcing this policy. A pvlist put
+    /// in force closes each one whose name it forwards elsewhere.
+    channels: Mutex<HashMap<ChannelControl, Arc<OpenChannel>>>,
+    /// The pvlists put in force whose [`Self::close_moved`] is not through:
+    /// [`Self::end_if_moved`] checks an operation's channel against them.
+    unsettled: ArcSwap<Vec<Arc<ServedNames>>>,
+    /// Runs a [`Self::store`] waiting for its ACF's first readings, and
+    /// [`Self::close_moved`].
+    reactor: Reactor,
+}
+
+/// An open downstream channel, and the upstream name the pvlist forwarded
+/// it to as it opened.
+struct OpenChannel {
+    name: Box<[u8]>,
+    peer: SocketAddr,
+    upstream: Box<str>,
+    /// That pvlist's [`ServedNames::number`].
+    opened_by: u64,
+}
+
+impl OpenChannel {
+    /// Whether `to`, where a pvlist forwards its name, is another upstream
+    /// name. One the list no longer serves is not moved.
+    fn moved(&self, to: Option<Cow<'_, str>>) -> bool {
+        to.is_some_and(|to| *to != *self.upstream)
+    }
+}
+
+/// What an operation needs of the ACF, and how it is refused.
+#[derive(Clone, Copy)]
+enum Right {
+    Get,
+    Readback,
+    Put,
+    Rpc,
+}
+
+impl Right {
+    fn given_by(self, checked: &AccessChecked) -> bool {
+        match self {
+            Self::Get | Self::Readback => checked.allows_read(),
+            Self::Put => checked.allows_put(),
+            Self::Rpc => checked.allows_rpc(),
+        }
+    }
+
+    /// The answer to one `checked` does not give it to, or whose name the
+    /// policy does not serve.
+    fn refusal(self, checked: &AccessChecked, ctx: Option<&ChannelContext>) -> OpError {
+        let (op, denied) = match self {
+            Self::Get => return OpError::not_found(),
+            Self::Readback => ("GET", OpError::denied("Get permission denied by gateway")),
+            Self::Put => ("PUT", super::error::put_denied()),
+            Self::Rpc => ("RPC", super::error::rpc_denied()),
+        };
+        if self.given_by(checked) {
+            return not_served(checked.pv_name().as_bytes());
+        }
+        tracing::debug!(
+            pv = %checked.pv_name(),
+            account = ctx.map(|ctx| tracing::field::display(&ctx.creds.account)),
+            method = ctx.map(|ctx| tracing::field::display(&ctx.creds.method)),
+            "pva-gateway: {op} denied by gateway ACF"
+        );
+        denied
+    }
+}
+
+/// A downstream operation the policy lets go upstream, by its last check: the
+/// server's, or the one a policy change since then made due.
+struct Forward<'a> {
+    checked: AccessChecked,
+    /// `None` for a call without a peer, which is checked as anonymous.
+    ctx: Option<&'a ChannelContext>,
+    right: Right,
+    /// The upstream name `checked` sends it to.
+    upstream: String,
 }
 
 /// The ACF and pvlist one downstream server enforces (p4p's per-server
@@ -520,10 +871,12 @@ pub(crate) struct ServerPolicy {
 /// version moves first, so a check made after the change misses the gate's
 /// cache, then every cache the policy serves marks the change in its
 /// fan-outs' streams, where a downstream monitor re-checks read access in
-/// order with the frames published around it.
+/// order with the frames published around it, then what still waits for its
+/// upstream ([`Self::while_allowed`]), which has no such stream yet.
 struct PolicyRights {
     gate: epics_base_rs::server::access_security::AccessGate,
-    caches: parking_lot::Mutex<Vec<std::sync::Weak<ChannelCache>>>,
+    caches: parking_lot::Mutex<Vec<Weak<ChannelCache>>>,
+    changes: tokio::sync::watch::Sender<()>,
 }
 
 impl PolicyRights {
@@ -536,6 +889,28 @@ impl PolicyRights {
             }
             None => false,
         });
+        self.changes.send_replace(());
+    }
+
+    /// What `waited` gives, or `None` once a change has `allowed` say no.
+    async fn while_allowed<T, F: Future<Output = bool>>(
+        &self,
+        waited: impl Future<Output = T>,
+        allowed: impl Fn() -> F,
+    ) -> Option<T> {
+        let refused = async {
+            let mut changes = self.changes.subscribe();
+            while allowed().await {
+                if changes.changed().await.is_err() {
+                    return std::future::pending().await;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = refused => None,
+            given = waited => Some(given),
+        }
     }
 
     /// Announce the policy's changes on `cache` from now on.
@@ -549,6 +924,10 @@ impl PolicyRights {
         }
     }
 }
+
+/// The rest of a [`SourcePolicy::store`]: done once the policy is enforced
+/// or superseded.
+pub(crate) type Installing = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// The upstream names a server's policy never forwards.
 pub(crate) type BannedNames = Arc<HashSet<Box<str>>>;
@@ -564,14 +943,17 @@ impl SourcePolicy {
         inputs: Option<Arc<dyn InpClient>>,
         banned: BannedNames,
     ) -> Self {
-        let cell: AcfCell = epics_base_rs::server::access_security::new_acf_cell(None);
-        cell.store(acf.clone());
-        let pvlist = Arc::new(ArcSwapOption::new(pvlist));
-        let gate = Self::build_gate(cell.clone(), Arc::clone(&pvlist));
+        let names = ServedNames {
+            list: pvlist,
+            number: 0,
+        };
+        let access = AcfPairCell::new(acf.clone(), Arc::new(names));
+        let gate = epics_base_rs::server::access_security::AccessGate::paired(&access);
         let publisher = PolicyPublisher::new(acf);
         let rights = Arc::new(PolicyRights {
             gate: gate.clone(),
             caches: parking_lot::Mutex::default(),
+            changes: Default::default(),
         });
         if let Some(client) = inputs {
             let rights = rights.clone();
@@ -580,51 +962,374 @@ impl SourcePolicy {
             });
         }
         Self {
-            acf: cell,
-            pvlist,
+            access,
             matching: SearchLane::pva_gateway(),
             banned,
             gate,
             publisher,
+            waiting_pvlists: Mutex::default(),
+            stores: Mutex::default(),
             rights,
+            channels: Mutex::default(),
+            unsettled: ArcSwap::default(),
+            reactor: reactor.clone(),
         }
-    }
-
-    fn build_gate(
-        acf: AcfCell,
-        pvlist: Arc<ArcSwapOption<PvList>>,
-    ) -> epics_base_rs::server::access_security::AccessGate {
-        use epics_base_rs::server::access_security::{AccessGate, AsgAslResolver};
-        let resolver: AsgAslResolver = Arc::new(move |pv_name| {
-            let resolved = asg_asl(pvlist.load().as_deref(), &pv_name);
-            Box::pin(async move { resolved })
-        });
-        AccessGate::required(acf, resolver)
     }
 
     /// Hand `acf`, with `pvlist` when given, to the gate once `acf`'s
     /// `INP*` inputs hold their first readings or 4 s pass. Until then the
     /// gate keeps the pair it has, as C serves the old groups until
-    /// `gateAsCa` ends, so no CALC rule reads a not-yet-connected input. A
-    /// later store supersedes one still waiting.
-    async fn store(&self, acf: Option<Arc<AccessSecurityConfig>>, pvlist: Option<Arc<PvList>>) {
-        let committed = self
-            .publisher
-            .publish(acf.clone(), || {
-                self.acf.store(acf);
-                if let Some(pvlist) = pvlist {
-                    self.pvlist.store(Some(pvlist));
-                }
-            })
-            .await;
-        if committed {
-            self.rights.changed();
+    /// `gateAsCa` ends, so no CALC rule reads a not-yet-connected input.
+    ///
+    /// Stores take the order of their calls, not of their first polls: a
+    /// later one supersedes the ACF of one still waiting, and a later
+    /// pvlist, [`Self::set_pvlist`]'s included, supersedes its pvlist. A
+    /// store runs to its end though its caller is gone: the watcher serves
+    /// the inputs of the published ACF alone, so the one in force would
+    /// keep the readings it had.
+    fn store(
+        self: &Arc<Self>,
+        acf: Option<Arc<AccessSecurityConfig>>,
+        pvlist: Option<Arc<PvList>>,
+    ) -> Installing {
+        let mut stores = self.stores.lock();
+        *stores += 1;
+        let store = *stores;
+        if let Some(pvlist) = pvlist {
+            self.waiting_pvlists.lock().push((store, pvlist));
+        }
+        let policy = Arc::clone(self);
+        let mut installing: Installing = Box::pin(async move {
+            let enforce = || policy.enforce(store, acf.clone());
+            if policy.publisher.publish(acf.clone(), enforce).await {
+                policy.rights.changed();
+            }
+        });
+        // The first poll publishes the ACF.
+        match installing
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(()) => Box::pin(std::future::ready(())),
+            Poll::Pending => {
+                let installed = self.reactor.spawn(installing);
+                Box::pin(async move {
+                    let _ = installed.await;
+                })
+            }
         }
     }
 
-    fn set_pvlist(&self, pvlist: Option<Arc<PvList>>) {
-        self.pvlist.store(pvlist);
+    /// Put the ACF of the store numbered `store` in force, with the newest
+    /// pvlist that came with it or with a store it superseded. One that came
+    /// with a later store waits for that store's ACF. The lock orders the
+    /// pvlists put in force here and in [`Self::set_pvlist`].
+    fn enforce(self: &Arc<Self>, store: u64, acf: Option<Arc<AccessSecurityConfig>>) {
+        let mut waiting = self.waiting_pvlists.lock();
+        let due = waiting.partition_point(|(of, _)| *of <= store);
+        match waiting.drain(..due).next_back() {
+            Some((_, pvlist)) => {
+                self.put_in_force(Some(pvlist), |names| self.access.store(acf, names))
+            }
+            None => self.access.acf().store(acf),
+        }
+    }
+
+    fn set_pvlist(self: &Arc<Self>, pvlist: Option<Arc<PvList>>) {
+        {
+            let mut waiting = self.waiting_pvlists.lock();
+            waiting.clear();
+            self.put_in_force(pvlist, |names| self.access.store_map(names));
+        }
         self.rights.changed();
+    }
+
+    /// Have `store` put `pvlist` in force, and close the channels it moves:
+    /// unsettled first, so that no operation is checked against a list that
+    /// is neither unsettled nor through. Called with [`Self::waiting_pvlists`]
+    /// locked, which numbers the lists in the order they come in force.
+    fn put_in_force(
+        self: &Arc<Self>,
+        pvlist: Option<Arc<PvList>>,
+        store: impl FnOnce(Arc<ServedNames>),
+    ) {
+        let names = Arc::new(ServedNames {
+            list: pvlist,
+            number: self.access.load().map().number + 1,
+        });
+        self.unsettled
+            .rcu(|lists| [lists.as_slice(), std::slice::from_ref(&names)].concat());
+        store(names.clone());
+        self.close_moved(names);
+    }
+
+    /// Close the channels open now whose name `names`, just put in force,
+    /// forwards to another upstream name than they opened on: their monitors
+    /// are on the old one, and the peer's next open goes to the new. A put or
+    /// RPC running on one is answered first, as its client would send it again
+    /// on the new. One the list no longer serves stays, its monitors ending in
+    /// their streams.
+    fn close_moved(self: &Arc<Self>, names: Arc<ServedNames>) {
+        let open: Vec<_> = {
+            let channels = self.channels.lock();
+            channels
+                .iter()
+                .map(|(c, o)| (c.clone(), o.clone()))
+                .collect()
+        };
+        if open.is_empty() {
+            self.settled(names.number);
+            return;
+        }
+        let policy = Arc::clone(self);
+        self.reactor.spawn(async move {
+            for (channel, open) in open {
+                let to = policy
+                    .admit_by(names.list.clone(), &open.name, Some(open.peer))
+                    .await;
+                if open.moved(to) {
+                    channel.close_when_answered();
+                }
+            }
+            policy.settled(names.number);
+        });
+    }
+
+    fn settled(&self, number: u64) {
+        self.unsettled.rcu(|lists| {
+            let left = lists.iter().filter(|names| names.number != number);
+            left.cloned().collect::<Vec<_>>()
+        });
+    }
+
+    /// Close `channel`, ahead of its next operation, when a pvlist put in
+    /// force since it opened moves it and [`Self::close_moved`] has not come
+    /// to it yet: the client knows the operation by the type of the upstream
+    /// the channel is on.
+    fn end_if_moved(&self, channel: &ChannelControl) {
+        let unsettled = self.unsettled.load();
+        if unsettled.is_empty() {
+            return;
+        }
+        let Some(open) = self.channels.lock().get(channel).cloned() else {
+            return;
+        };
+        let host = PolicyHost::from_peer(open.peer);
+        let moved = unsettled
+            .iter()
+            .filter(|names| names.number > open.opened_by)
+            .any(|names| open.moved(self.upstream_in(names, &open.name, Some(&host))));
+        if moved {
+            channel.close_when_answered();
+        }
+    }
+
+    /// The upstream name `channel`, just opened by `peer` as `name`, is on
+    /// until it closes; `None` when the pvlist does not serve it, or gave way
+    /// to another meanwhile, whose [`Self::close_moved`] may have missed it.
+    fn channel_opened<'a>(
+        &self,
+        name: &'a [u8],
+        peer: SocketAddr,
+        channel: &ChannelControl,
+    ) -> Option<Cow<'a, str>> {
+        let access = self.access.load();
+        let upstream = self.upstream_in(access.map(), name, Some(&PolicyHost::from_peer(peer)))?;
+        let open = OpenChannel {
+            name: name.into(),
+            peer,
+            upstream: upstream.as_ref().into(),
+            opened_by: access.map().number,
+        };
+        self.channels.lock().insert(channel.clone(), Arc::new(open));
+        (access.map().number == self.access.load().map().number).then_some(upstream)
+    }
+
+    fn channel_closed(&self, channel: &ChannelControl) {
+        self.channels.lock().remove(channel);
+    }
+
+    /// The check of `name` by the policy in force for `ctx`'s peer, or for an
+    /// anonymous one.
+    async fn check(&self, name: &[u8], ctx: Option<&ChannelContext>) -> AccessChecked {
+        let Some(creds) = ctx.map(|ctx| &ctx.creds) else {
+            return self.gate.check(name, "", "", "anonymous", "").await;
+        };
+        self.gate
+            .check_with_roles(
+                name,
+                &creds.host,
+                &creds.account,
+                &creds.roles,
+                &creds.method,
+                &creds.authority,
+            )
+            .await
+    }
+
+    /// The check of `name` for `ctx`'s peer by the policy in force, or `None`
+    /// when that does not give it the right `allows` tests, or the name.
+    async fn granted(
+        &self,
+        name: &[u8],
+        ctx: &ChannelContext,
+        allows: impl Fn(&AccessChecked) -> bool,
+    ) -> Option<AccessChecked> {
+        let checked = self.check(name, Some(ctx)).await;
+        if !allows(&checked) {
+            return None;
+        }
+        self.upstream_of_check(&checked, Some(ctx.peer))?;
+        Some(checked)
+    }
+
+    /// What `waited` gives, or `None` once the policy no longer gives the
+    /// peer `checked` was made for what `allows` tests: the upstream may take
+    /// any time to answer.
+    async fn while_granted<T>(
+        &self,
+        checked: &AccessChecked,
+        ctx: &ChannelContext,
+        allows: impl Fn(&AccessChecked) -> bool,
+        waited: impl Future<Output = T>,
+    ) -> Option<T> {
+        let name = checked.pv_name().as_bytes();
+        self.rights
+            .while_allowed(waited, || async {
+                checked.is_current(&self.gate) || self.granted(name, ctx, &allows).await.is_some()
+            })
+            .await
+    }
+
+    /// The operation `checked` lets go upstream, or its refusal.
+    fn forward<'a>(
+        &self,
+        checked: AccessChecked,
+        ctx: Option<&'a ChannelContext>,
+        right: Right,
+    ) -> Result<Forward<'a>, OpError> {
+        let upstream = self
+            .target(&checked, ctx, right)
+            .ok_or_else(|| right.refusal(&checked, ctx))?
+            .into_owned();
+        Ok(Forward {
+            checked,
+            ctx,
+            right,
+            upstream,
+        })
+    }
+
+    /// The upstream name `checked` sends an operation needing `right` to.
+    fn target<'a>(
+        &self,
+        checked: &'a AccessChecked,
+        ctx: Option<&ChannelContext>,
+        right: Right,
+    ) -> Option<Cow<'a, str>> {
+        if !right.given_by(checked) {
+            return None;
+        }
+        self.upstream_of_check(checked, ctx.map(|ctx| ctx.peer))
+    }
+
+    /// What `waited` gives, `None` once the policy sends `call` to another
+    /// upstream name, `call`'s from then on, or `call`'s refusal once it lets
+    /// it go to none. The policy in force as this returns has checked `call`:
+    /// a request sent at its first poll, made next, is one it lets go.
+    async fn while_forwarded<T>(
+        &self,
+        call: &mut Forward<'_>,
+        waited: impl Future<Output = T>,
+    ) -> Result<Option<T>, OpError> {
+        let (ctx, right) = (call.ctx, call.right);
+        let (made, upstream) = (&call.checked, &*call.upstream);
+        let name = made.pv_name().clone();
+        let given = self
+            .rights
+            .while_allowed(waited, || async {
+                made.is_current(&self.gate)
+                    || self
+                        .target(&self.check(name.as_bytes(), ctx).await, ctx, right)
+                        .is_some_and(|to| to == upstream)
+            })
+            .await;
+        if call.checked.is_current(&self.gate) {
+            return Ok(given);
+        }
+        let to = loop {
+            call.checked = self.check(name.as_bytes(), ctx).await;
+            let to = self.target(&call.checked, ctx, right);
+            if call.checked.is_current(&self.gate) {
+                break to.map(Cow::into_owned);
+            }
+        };
+        let Some(to) = to else {
+            return Err(right.refusal(&call.checked, ctx));
+        };
+        if to == call.upstream {
+            return Ok(given);
+        }
+        call.upstream = to;
+        Ok(None)
+    }
+
+    /// What `waited` gives for the upstream name `call` goes to, waited for
+    /// anew at another one a policy change names in the meantime, or `call`'s
+    /// refusal.
+    async fn follow<T, F: Future<Output = Result<T, OpError>>>(
+        &self,
+        call: &mut Forward<'_>,
+        waited: impl Fn(String) -> F,
+    ) -> Result<T, OpError> {
+        loop {
+            let waited = waited(call.upstream.clone());
+            if let Some(given) = self.while_forwarded(call, waited).await? {
+                return given;
+            }
+        }
+    }
+
+    /// What `waited` gives for the upstream name `name` forwards to, or
+    /// `None` once the pvlist does not serve it to `peer`. A pvlist that
+    /// moves the name has the new upstream name waited for in place of the
+    /// old.
+    async fn while_served<T, F: Future<Output = Option<T>>>(
+        &self,
+        name: &[u8],
+        peer: Option<SocketAddr>,
+        waited: impl Fn(String) -> F,
+    ) -> Option<T> {
+        let in_force = || self.access.load().map().number;
+        // A match is awaited, so the list can be replaced under it.
+        let forwards_to = async || loop {
+            let served_by = in_force();
+            let upstream = self.admit(name, peer).await.map(Cow::into_owned);
+            if served_by == in_force() {
+                return (served_by, upstream);
+            }
+        };
+        let (mut served_by, mut upstream) = forwards_to().await;
+        while let Some(to) = upstream.clone() {
+            let given = self
+                .rights
+                .while_allowed(waited(to), || async {
+                    served_by == in_force() || forwards_to().await.1 == upstream
+                })
+                .await;
+            let now = if served_by == in_force() {
+                (served_by, upstream.clone())
+            } else {
+                forwards_to().await
+            };
+            if let Some(given) = given
+                && now.1 == upstream
+            {
+                return given;
+            }
+            (served_by, upstream) = now;
+        }
+        None
     }
 
     /// The upstream name `name` forwards to, or `None` when the gateway or
@@ -634,13 +1339,36 @@ impl SourcePolicy {
         self.upstream_for(name, peer.map(PolicyHost::from_peer).as_ref())
     }
 
-    /// [`Self::upstream_of`] for `host`, matched on one load of the pvlist.
+    /// [`Self::upstream_of`] for `host`.
     fn upstream_for<'a>(&self, name: &'a [u8], host: Option<&PolicyHost>) -> Option<Cow<'a, str>> {
+        self.upstream_in(self.access.load().map(), name, host)
+    }
+
+    /// The upstream name the PV of `checked` forwards to for `peer`, by the
+    /// pvlist of the pair `checked` was made with: a reload since then must
+    /// not send what the old ACF granted to a name of the new pvlist.
+    fn upstream_of_check<'a>(
+        &self,
+        checked: &'a AccessChecked,
+        peer: Option<SocketAddr>,
+    ) -> Option<Cow<'a, str>> {
+        self.upstream_in(
+            self.access.pair_of(checked).map(),
+            checked.pv_name().as_bytes(),
+            peer.map(PolicyHost::from_peer).as_ref(),
+        )
+    }
+
+    fn upstream_in<'a>(
+        &self,
+        names: &ServedNames,
+        name: &'a [u8],
+        host: Option<&PolicyHost>,
+    ) -> Option<Cow<'a, str>> {
         if !answerable(name) {
             return None;
         }
-        let pvlist = self.pvlist.load();
-        let Some(list) = pvlist.as_deref() else {
+        let Some(list) = &names.list else {
             return self.unlisted(name);
         };
         let m = match host {
@@ -655,7 +1383,8 @@ impl SourcePolicy {
         if !self.publisher.is_served() || !answerable(name) {
             return Searched::Refused;
         }
-        let Some(list) = self.pvlist.load_full() else {
+        let access = self.access.load();
+        let Some(list) = &access.map().list else {
             return self
                 .unlisted(name)
                 .map_or(Searched::Refused, Searched::Upstream);
@@ -671,10 +1400,21 @@ impl SourcePolicy {
 
     /// [`Self::upstream_of`], matched on [`SearchLane`].
     async fn admit<'a>(&self, name: &'a [u8], peer: Option<SocketAddr>) -> Option<Cow<'a, str>> {
+        let pvlist = self.access.load().map().list.clone();
+        self.admit_by(pvlist, name, peer).await
+    }
+
+    /// [`Self::admit`] by `pvlist`.
+    async fn admit_by<'a>(
+        &self,
+        pvlist: Option<Arc<PvList>>,
+        name: &'a [u8],
+        peer: Option<SocketAddr>,
+    ) -> Option<Cow<'a, str>> {
         if !answerable(name) {
             return None;
         }
-        let Some(list) = self.pvlist.load_full() else {
+        let Some(list) = pvlist else {
             return self.unlisted(name);
         };
         self.forwarded(&self.matching.match_name(list, name, peer).await?)
@@ -693,20 +1433,16 @@ impl SourcePolicy {
     fn unbanned<'a>(&self, upstream: Cow<'a, str>) -> Option<Cow<'a, str>> {
         (!self.banned.contains(upstream.as_ref())).then_some(upstream)
     }
+}
 
-    fn upstream_of_op<'a>(
-        &self,
-        name: &'a [u8],
-        peer: Option<SocketAddr>,
-    ) -> Result<Cow<'a, str>, OpError> {
-        upstream_name_op(name)?;
-        self.upstream_of(name, peer).ok_or_else(|| {
-            OpError::denied(format!(
-                "PV '{}' is not served by this gateway",
-                String::from_utf8_lossy(name)
-            ))
-        })
-    }
+/// The refusal of a name the policy forwards to no upstream name.
+fn not_served(name: &[u8]) -> OpError {
+    upstream_name_op(name).err().unwrap_or_else(|| {
+        OpError::denied(format!(
+            "PV '{}' is not served by this gateway",
+            String::from_utf8_lossy(name)
+        ))
+    })
 }
 
 impl GatewayChannelSource {
@@ -731,7 +1467,7 @@ impl GatewayChannelSource {
     pub(crate) fn under(cache: Arc<ChannelCache>, policy: &ServerPolicy) -> Self {
         let policy = Arc::clone(&policy.policy);
         policy.rights.serve(&cache);
-        let identities = UpstreamIdentities::new(cache.client().clone());
+        let identities = UpstreamIdentities::new(cache.clone(), &USERS);
         let searching = LaneHold::new(&policy, &cache);
         Self {
             cache,
@@ -767,37 +1503,21 @@ impl GatewayChannelSource {
         self.policy.upstream_of(name, peer)
     }
 
-    /// [`SourcePolicy::admit`] once the ACF's `INP*` inputs hold their first
-    /// readings (or 4 s pass). C serves no client before `gateAsCa` ends; a
-    /// channel admitted earlier would meet CALC rules reading inputs not
-    /// yet read, and be refused what the first readings grant.
-    async fn admitted<'a>(&self, name: &'a [u8], peer: Option<SocketAddr>) -> Option<Cow<'a, str>> {
-        self.policy.publisher.served().await;
-        self.policy.admit(name, peer).await
-    }
-
-    fn upstream_of_op<'a>(
-        &self,
-        name: &'a [u8],
-        peer: Option<SocketAddr>,
-    ) -> Result<Cow<'a, str>, OpError> {
-        self.policy.upstream_of_op(name, peer)
-    }
-
     /// The upstream GET a downstream GET forwards to, failing with the
-    /// upstream's error.
+    /// upstream's error. The answer of an upstream the policy no longer sends
+    /// the peer to is not given: a GET reads nothing the peer may not see.
     async fn forward_get(
         &self,
         checked: AccessChecked,
         ctx: ChannelContext,
     ) -> Result<SourceRead, OpError> {
-        let name = self
-            .upstream_of(checked.pv_name(), Some(ctx.peer))
-            .ok_or_else(OpError::not_found)?;
-        if !checked.allows_read() {
-            return Err(OpError::not_found());
-        }
-        get_upstream(self.cache.client(), &name).await
+        let client = self.cache.client();
+        let mut call = self.policy.forward(checked, Some(&ctx), Right::Get)?;
+        self.policy
+            .follow(&mut call, |upstream| async move {
+                get_upstream(client, &upstream).await
+            })
+            .await
     }
 
     /// Whether `name`, admitted for `peer`, connects upstream within
@@ -806,15 +1526,21 @@ impl GatewayChannelSource {
     /// never creates a monitor, and gating on the monitor cache made a
     /// connectable PV that is slow to (or never does) produce a monitor event
     /// look "not found". The cache holds the upstream channel, so the
-    /// GET/PUT/RPC that follow reuse it.
+    /// GET/PUT/RPC that follow reuse it. A pvlist that moves the name while
+    /// it waits has its new upstream waited for, for that one's window.
+    ///
+    /// None is admitted before the ACF's `INP*` inputs hold their first
+    /// readings (or 4 s pass). C serves no client before `gateAsCa` ends; a
+    /// channel admitted earlier would meet CALC rules reading inputs not
+    /// yet read, and be refused what the first readings grant.
     async fn connects(&self, name: &[u8], peer: Option<SocketAddr>) -> bool {
-        let Some(name) = self.admitted(name, peer).await else {
-            return false;
+        self.policy.publisher.served().await;
+        let connected = |upstream: String| async move {
+            let admitted = self.cache.admit_connection(&upstream, self.connect_timeout);
+            admitted.await.ok()
         };
-        self.cache
-            .admit_connection(&name, self.connect_timeout)
-            .await
-            .is_ok()
+        let connected = self.policy.while_served(name, peer, connected);
+        connected.await.is_some()
     }
 
     /// The type `upstream` gives, `None` once it refuses to. Unbounded in
@@ -837,7 +1563,7 @@ impl GatewayChannelSource {
         self.policy.store(cfg.map(Arc::new), None).await;
     }
 
-    // No accessor hands out the `AcfCell`: a direct cell write would skip
+    // No accessor hands out the policy's cell: a direct write would skip
     // `PolicyRights::changed` and the INP publisher, leaving monitors on
     // the old policy and the watcher serving inputs the gate no longer
     // reads. Every policy mutation flows through `SourcePolicy::store` or
@@ -856,10 +1582,11 @@ impl GatewayChannelSource {
     /// in a non-test build is the policy's gate.
     #[cfg(test)]
     async fn acl_level(&self, pv: &str, ctx: &ChannelContext) -> AccessLevel {
-        match self.policy.acf.load_full() {
+        let access = self.policy.access.load();
+        match access.acf() {
             None => AccessLevel::ReadWrite,
             Some(cfg) => {
-                let (asg, asl) = asg_asl(self.policy.pvlist.load().as_deref(), pv.as_bytes());
+                let (asg, asl) = access.map().asg_asl(pv.as_bytes());
                 cfg.check_access_method(
                     &asg,
                     &ctx.creds.host,
@@ -879,6 +1606,98 @@ impl GatewayChannelSource {
         self.cache.reactor()
     }
 
+    fn put_sink(
+        &self,
+        desc: Arc<FieldDesc>,
+        pv_request: Option<Arc<PvField>>,
+        session: Option<OpenPut>,
+    ) -> GatewayPutSink {
+        GatewayPutSink {
+            identities: self.identities.clone(),
+            policy: Arc::clone(&self.policy),
+            pv_request,
+            desc,
+            session,
+            putlog: self.putlog.clone(),
+        }
+    }
+
+    /// One upstream RPC under the peer's own identity, or as anonymous,
+    /// limited by [`Self::rpc_timeout`] alone. The policy in force as the
+    /// argument is sent decides whether and where it goes; one that was sent
+    /// is not taken back. A lost channel has it opened and sent again, as
+    /// pvxs re-queues its one-call RPC, and each sending asks the policy.
+    async fn forward_rpc(
+        &self,
+        checked: AccessChecked,
+        ctx: Option<&ChannelContext>,
+        desc: &FieldDesc,
+        value: &PvField,
+    ) -> Result<RpcReply, OpError> {
+        let name = checked.pv_name().clone();
+        let mut call = self.policy.forward(checked, ctx, Right::Rpc)?;
+        let client = self.identities.lease(ctx)?;
+        let pv_request = ctx.and_then(|ctx| ctx.pv_request.as_deref());
+        let answered = async {
+            loop {
+                let opened = |upstream: String| {
+                    let client = &client;
+                    async move {
+                        let open = client.pvrpc_open(&upstream, pv_request, Duration::MAX);
+                        client.opened(&upstream, open).await
+                    }
+                };
+                let op = self.policy.follow(&mut call, opened).await?;
+                match op.execute(RpcArg::Typed { desc, value }).await {
+                    Err(
+                        RpcError::NotSent(PvaError::Disconnected)
+                        | RpcError::Sent(PvaError::Disconnected),
+                    ) => {}
+                    answer => return answer.map_err(|e| upstream_op_error(e.into())),
+                }
+            }
+        };
+        epics_base_rs::runtime::task::timeout(self.rpc_timeout, answered)
+            .await
+            .unwrap_or_else(|_| Err(OpError::failed(format!("upstream rpc timeout for {name}"))))
+    }
+
+    /// A sink on the upstream PUT op `call` opens, under the peer's own
+    /// identity or as anonymous.
+    async fn opened_put(
+        &self,
+        call: &mut Forward<'_>,
+        pv_request: Option<Arc<PvField>>,
+    ) -> Result<GatewayPutSink, OpError> {
+        let lease = &self.identities.lease(call.ctx)?;
+        let request = pv_request.as_deref();
+        let open = self
+            .policy
+            .follow(call, |upstream| OpenPut::open(lease, upstream, request))
+            .await?;
+        Ok(self.put_sink(open.session.introspection().clone(), pv_request, Some(open)))
+    }
+
+    /// One PUT of `value`, whole or the bare one of its `value` member, on an
+    /// upstream op of its own. The client's timeout bounds the op's opening;
+    /// a sent put lasts until the upstream answers it or is lost. Without a
+    /// downstream pvRequest it sends `field(value)`.
+    async fn put_once(
+        &self,
+        checked: AccessChecked,
+        ctx: Option<&ChannelContext>,
+        value: PvField,
+    ) -> Result<(), OpError> {
+        let mut call = self.policy.forward(checked, ctx, Right::Put)?;
+        let pv_request = match ctx.and_then(|ctx| ctx.pv_request.clone()) {
+            Some(request) => request,
+            None => Arc::new(PvRequestBuilder::new().field("value").build().to_pv_field()),
+        };
+        let mut sink = self.opened_put(&mut call, Some(pv_request)).await?;
+        let (delta, changed) = whole_value_delta(&sink.desc, value)?;
+        sink.send(call, &changed, &delta).await
+    }
+
     /// The policy of the server this source proxies for.
     pub(crate) fn server_policy(&self) -> ServerPolicy {
         ServerPolicy {
@@ -893,7 +1712,8 @@ impl GatewayChannelSource {
 
     /// Update the upstream-identity pool cap. Takes effect immediately:
     /// identities over it are evicted, idle ones at once and one with a
-    /// request in flight when that request ends.
+    /// request in flight when that request ends. The one client all
+    /// anonymous peers share is not counted in it and never evicted.
     /// All clones of this `GatewayChannelSource` share the same pools and
     /// will see the new cap.
     pub fn set_max_upstream_identities(&self, n: usize) {
@@ -939,6 +1759,20 @@ impl GatewayChannelSource {
         }
     }
 
+    /// What `open` gives, or `None`, a refusal like one at the start, once
+    /// the peer may no longer read the PV.
+    async fn open_while_readable<T>(
+        &self,
+        checked: &AccessChecked,
+        ctx: &ChannelContext,
+        open: impl Future<Output = Result<Option<T>, OpError>>,
+    ) -> Result<Option<T>, OpError> {
+        self.policy
+            .while_granted(checked, ctx, AccessChecked::allows_read, open)
+            .await
+            .unwrap_or(Ok(None))
+    }
+
     /// Internal raw-subscribe helper behind `subscribe_raw` and the
     /// `_checked` / `_seeded` raw monitors.
     async fn subscribe_raw_inner(
@@ -971,10 +1805,16 @@ impl GatewayChannelSource {
         // once on start(); `subscribe_raw` takes the seed and registers the
         // queue together, so no event is in both.
         let Subscribed { seed, updates } = cache
-            .subscribe_raw(name, pv_request, self.connect_timeout, queue_size as usize)
+            .subscribe_raw_holding(
+                name,
+                pv_request,
+                Wait::WhileAwaited(self.connect_timeout),
+                queue_size as usize,
+                slot,
+            )
             .await
             .map_err(monitor_refusal)?;
-        Ok(Some((seed, updates.holding(slot))))
+        Ok(Some((seed, updates)))
     }
 
     /// Internal typed-subscribe helper. Routes `subscribe`,
@@ -996,16 +1836,17 @@ impl GatewayChannelSource {
             return Ok(None);
         };
         let Subscribed { seed, updates } = cache
-            .subscribe(
+            .subscribe_holding(
                 name,
                 pv_request,
-                self.connect_timeout,
+                Wait::WhileAwaited(self.connect_timeout),
                 queue_size as usize,
                 item,
+                slot,
             )
             .await
             .map_err(monitor_refusal)?;
-        Ok(Some((seed, updates.holding(slot))))
+        Ok(Some((seed, updates)))
     }
 }
 
@@ -1030,8 +1871,6 @@ fn plain_value(update: epics_pva_rs::server_native::MonitorUpdate) -> Option<PvF
     (!update.type_changed && !update.rights_changed).then(|| update.value.into_owned())
 }
 
-/// Upstream `PvaClient` names are text: a downstream name that is not UTF-8
-/// has no upstream counterpart and is refused here, as the CA gateway does.
 /// p4p's put audit line (`pvxs_gw.cpp` `GWSource::auditPush`):
 /// `<local time> <method>/<account>@<peer> <dsname> as <usname>`, then
 /// ` -> <value>` when the PUT carries a non-compound `value`, shown as pvxs
@@ -1068,9 +1907,13 @@ fn audit_line(
 /// (`p2pApp/channel.cpp:117-127`). Each put sends exactly the leaves the
 /// downstream marked, after the checks `put_value_checked` makes, and a
 /// readback reads the upstream op. A session an upstream disconnect spent,
-/// or one for a name the pvlist no longer routes to, is replaced; a call
-/// that found its session spent before sending anything is made once more
-/// on the replacement, and one that was sent never is.
+/// one for a name the pvlist no longer routes to, or one on a client other
+/// than the one the call leased, is replaced; a call that found its session
+/// spent before sending anything is made once more on the replacement, and
+/// one that was sent never is. A call waits for its session, and for the
+/// answer an earlier call left on it, only while the policy sends it to that
+/// upstream: one the policy refuses by then is refused, and one a pvlist
+/// moves starts over under that list, with the client it leased.
 struct GatewayPutSink {
     /// Where each session's client comes from: the sink holds none, so the
     /// pool's bound covers the identities its ops use.
@@ -1078,52 +1921,82 @@ struct GatewayPutSink {
     policy: Arc<SourcePolicy>,
     pv_request: Option<Arc<PvField>>,
     /// The op's type: the upstream PUT op's, as the session opened at the
-    /// downstream INIT gave it.
+    /// downstream INIT gave it, or the channel's when the ACF refused the
+    /// peer WRITE then and no session was opened.
     desc: Arc<FieldDesc>,
-    /// The upstream name the session was opened for, and the session.
-    session: Option<(String, epics_pva_rs::client_native::ops_v2::PutSession)>,
+    session: Option<OpenPut>,
     putlog: Option<Arc<PutLog>>,
 }
 
-impl GatewayPutSink {
-    async fn open(
-        client: &PvaClient,
-        name: &str,
-        pv_request: Option<&PvField>,
-    ) -> Result<epics_pva_rs::client_native::ops_v2::PutSession, OpError> {
-        client
-            .pvput_open(name, pv_request)
-            .await
-            .map_err(upstream_op_error)
-    }
+/// An upstream PUT op, with the name and the client it was opened under. An
+/// identity has a new client once the pool gave up its last one, which is
+/// closed a moment later.
+struct OpenPut {
+    name: String,
+    client: Weak<PvaClient>,
+    session: PutSession,
+    /// A named identity's [`User::put_ops`].
+    _op: Option<Arc<()>>,
+}
 
-    /// The session for upstream `name`: the open one, unless it was spent or
-    /// opened for another name. The downstream's changed bits are numbered
-    /// against the op's type, so a reopened session must have that type.
+impl OpenPut {
+    async fn open(
+        lease: &UpstreamLease,
+        name: String,
+        pv_request: Option<&PvField>,
+    ) -> Result<Self, OpError> {
+        let open = lease.pvput_open(&name, pv_request);
+        let session = lease.opened(&name, open).await?;
+        Ok(Self {
+            name,
+            client: Arc::downgrade(&lease.client),
+            session,
+            _op: lease.user().map(|user| user.put_ops.clone()),
+        })
+    }
+}
+
+impl GatewayPutSink {
+    /// The session on the upstream `call` goes to as `lease`'s identity, whose
+    /// next request is sent at its first poll: the open one, unless it was
+    /// spent or opened for another name or on another client. The
+    /// downstream's changed bits are numbered against the op's type, so a
+    /// reopened session must have that type.
     async fn session(
         &mut self,
-        name: Cow<'_, str>,
-        client: &PvaClient,
-    ) -> Result<&mut epics_pva_rs::client_native::ops_v2::PutSession, OpError> {
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|(open, _)| *open != *name)
-        {
-            self.session = None;
-        }
-        match &mut self.session {
-            Some((_, session)) => Ok(session),
-            slot @ None => {
-                let session = Self::open(client, &name, self.pv_request.as_deref()).await?;
-                if **session.introspection() != *self.desc {
+        lease: &UpstreamLease,
+        call: &mut Forward<'_>,
+    ) -> Result<&mut OpenPut, OpError> {
+        loop {
+            self.session.take_if(|open| {
+                open.name != call.upstream || open.client.as_ptr() != Arc::as_ptr(&lease.client)
+            });
+            if let Some(open) = &mut self.session {
+                if !open.session.is_unanswered() && call.checked.is_current(&self.policy.gate) {
+                    break;
+                }
+                let answered = open.session.read_past_unanswered();
+                match self.policy.while_forwarded(call, answered).await? {
+                    Some(Ok(())) => break,
+                    Some(Err(_)) => self.session = None,
+                    None => {}
+                }
+                continue;
+            }
+            let open = OpenPut::open(lease, call.upstream.clone(), self.pv_request.as_deref());
+            if let Some(open) = self.policy.while_forwarded(call, open).await? {
+                let open = open?;
+                if **open.session.introspection() != *self.desc {
                     return Err(OpError::failed(format!(
-                        "upstream PUT type of '{name}' changed since the op opened"
+                        "upstream PUT type of '{}' is not this op's; reopen the put",
+                        open.name
                     )));
                 }
-                Ok(&mut slot.insert((name.into_owned(), session)).1)
+                self.session = Some(open);
+                break;
             }
         }
+        Ok(self.session.as_mut().expect("the loop ends on an open one"))
     }
 
     /// A session call's result, ending the session it found spent or whose
@@ -1133,6 +2006,38 @@ impl GatewayPutSink {
             self.session = None;
         }
         result.map_err(|e| upstream_op_error(e.into()))
+    }
+
+    /// Sends `call`, the put of the leaves `changed` marks in `delta`. A put
+    /// of a peer under a trapwrite rule is in the put log once sent.
+    async fn send(
+        &mut self,
+        mut call: Forward<'_>,
+        changed: &BitSet,
+        delta: &PvField,
+    ) -> Result<(), OpError> {
+        let lease = self.identities.lease(call.ctx)?;
+        let (putlog, reactor) = (self.putlog.clone(), self.policy.reactor.clone());
+        let value_marked =
+            (self.desc.bit_for_path("value")).is_some_and(|bit| changed.get(bit) || changed.get(0));
+        let mut reopened = false;
+        loop {
+            let open = self.session(&lease, &mut call).await?;
+            let logged = || {
+                let ctx = call.ctx?;
+                let putlog = putlog.clone().filter(|_| call.checked.rule_was_trap())?;
+                let value = value_marked.then_some(delta);
+                let line = audit_line(call.checked.pv_name(), &open.name, value, ctx);
+                Some(write_put_log(&reactor, putlog, line))
+            };
+            match put_and_log(&mut open.session, delta, changed, logged).await {
+                Err(PutError::NotSent(_)) if !reopened => {
+                    self.session = None;
+                    reopened = true;
+                }
+                result => return self.settle(result),
+            }
+        }
     }
 }
 
@@ -1148,21 +2053,19 @@ impl PutSink for GatewayPutSink {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SourceRead, OpError>> + Send + 'a>>
     {
         Box::pin(async move {
-            if !checked.allows_read() {
-                return Err(OpError::denied("Get permission denied by gateway"));
-            }
-            let name = self
-                .policy
-                .upstream_of_op(checked.pv_name().as_bytes(), Some(ctx.peer))?;
-            let lease = self.identities.client_for(&ctx)?;
-            let result = match self.session(name.clone(), &lease).await?.get().await {
-                Err(PutError::NotSent(_)) => {
-                    self.session = None;
-                    self.session(name, &lease).await?.get().await
+            let mut call = self.policy.forward(checked, Some(&ctx), Right::Readback)?;
+            let lease = self.identities.lease(call.ctx)?;
+            let mut reopened = false;
+            let (value, marked) = loop {
+                let open = self.session(&lease, &mut call).await?;
+                match open.session.get().await {
+                    Err(PutError::NotSent(_)) if !reopened => {
+                        self.session = None;
+                        reopened = true;
+                    }
+                    result => break self.settle(result)?,
                 }
-                result => result,
             };
-            let (value, marked) = self.settle(result)?;
             Ok(if marked.get(0) {
                 SourceRead::from(value)
             } else {
@@ -1174,61 +2077,130 @@ impl PutSink for GatewayPutSink {
     fn put<'a>(
         &'a mut self,
         checked: AccessChecked,
-        changed: epics_pva_rs::proto::BitSet,
+        changed: BitSet,
         delta: &'a PvField,
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OpError>> + Send + 'a>> {
         Box::pin(async move {
-            refuse_unwritable(&checked, &ctx)?;
-            let name = self
-                .policy
-                .upstream_of_op(checked.pv_name().as_bytes(), Some(ctx.peer))?;
-            let lease = self.identities.client_for(&ctx)?;
-            if let Some(putlog) = self.putlog.as_ref().filter(|_| checked.rule_was_trap()) {
-                let value_marked = self
-                    .desc
-                    .bit_for_path("value")
-                    .is_some_and(|bit| changed.get(bit) || changed.get(0));
-                let line = audit_line(
-                    checked.pv_name(),
-                    &name,
-                    value_marked.then_some(delta),
-                    &ctx,
-                );
-                if let Err(e) = putlog.write_record(line.as_bytes()).await {
-                    tracing::warn!(path = %putlog.path().display(), error = %e, "pva-gateway: put log write failed");
-                }
-            }
-            let result = match self
-                .session(name.clone(), &lease)
-                .await?
-                .put(delta, &changed)
-                .await
-            {
-                Err(PutError::NotSent(_)) => {
-                    self.session = None;
-                    self.session(name, &lease).await?.put(delta, &changed).await
-                }
-                result => result,
-            };
-            self.settle(result)
+            let call = self.policy.forward(checked, Some(&ctx), Right::Put)?;
+            self.send(call, &changed, delta).await
         })
     }
 }
 
-/// The gateway ACF's write gate, which every PUT passes before anything of
-/// it goes upstream.
-fn refuse_unwritable(checked: &AccessChecked, ctx: &ChannelContext) -> Result<(), OpError> {
-    if checked.allows_write() {
+/// `value`, whole or the bare one of its `value` member, as a put on an op of
+/// type `desc`: only the leaves it holds are marked. An op without a `value`
+/// member takes `value` as its own.
+fn whole_value_delta(desc: &FieldDesc, value: PvField) -> Result<(PvField, BitSet), OpError> {
+    let mut delta = if desc.bit_for_path("value").is_none() {
+        value
+    } else {
+        let value = match value {
+            PvField::Structure(mut s) => {
+                let at = s.fields.iter().position(|(name, _)| name == "value");
+                let at = at.ok_or_else(|| {
+                    OpError::failed("whole-value PUT structure has no 'value' member")
+                })?;
+                s.fields.swap_remove(at).1
+            }
+            bare => bare,
+        };
+        let mut whole = PvStructure::new("");
+        whole.fields.push(("value".into(), value));
+        PvField::Structure(whole)
+    };
+    let mut changed = BitSet::new();
+    mark_leaves(desc, &mut delta, 0, &mut changed)?;
+    Ok((delta, changed))
+}
+
+/// Marks each leaf `value` holds of the type `desc`, whose first bit is
+/// `bit`. A scalar field takes an array's first element, and an array field a
+/// scalar as its one element; any other conversion is the client's.
+fn mark_leaves(
+    desc: &FieldDesc,
+    value: &mut PvField,
+    bit: usize,
+    changed: &mut BitSet,
+) -> Result<(), OpError> {
+    if let FieldDesc::Structure { fields, .. } = desc {
+        let PvField::Structure(held) = value else {
+            let given = value.descriptor();
+            return Err(OpError::failed(format!(
+                "Unable to assign struct with {given}"
+            )));
+        };
+        if let Some((name, _)) =
+            (held.fields.iter()).find(|(name, _)| !fields.iter().any(|(member, _)| member == name))
+        {
+            return Err(OpError::failed(format!(
+                "field '{name}' not present in target structure"
+            )));
+        }
+        let mut child_bit = bit + 1;
+        for (name, child) in fields {
+            if let Some((_, value)) = held.fields.iter_mut().find(|(member, _)| member == name) {
+                mark_leaves(child, value, child_bit, changed)?;
+            }
+            child_bit += child.total_bits();
+        }
         return Ok(());
     }
-    tracing::debug!(
-        pv = %checked.pv_name(),
-        account = %ctx.creds.account,
-        method = %ctx.creds.method,
-        "pva-gateway: PUT denied by gateway ACF"
-    );
-    Err(super::error::put_denied())
+    let taken = match (desc, &*value) {
+        (FieldDesc::Scalar(_), PvField::ScalarArray(items)) => {
+            items.first().cloned().map(PvField::Scalar)
+        }
+        (FieldDesc::Scalar(_), PvField::ScalarArrayTyped(items)) => {
+            items.get(0).map(PvField::Scalar)
+        }
+        (FieldDesc::ScalarArray(_), PvField::Scalar(one)) => {
+            Some(PvField::ScalarArray(vec![one.clone()]))
+        }
+        _ => {
+            changed.set(bit);
+            return Ok(());
+        }
+    };
+    if let Some(taken) = taken {
+        *value = taken;
+        changed.set(bit);
+    }
+    Ok(())
+}
+
+/// Puts `delta` on `session`; `logged` starts the put log's line once the put
+/// is sent, and the line is written when this returns.
+async fn put_and_log(
+    session: &mut PutSession,
+    delta: &PvField,
+    changed: &BitSet,
+    logged: impl FnOnce() -> Option<TaskHandle<()>>,
+) -> Result<(), PutError> {
+    let mut put = std::pin::pin!(session.put(delta, changed));
+    // The first poll sends the put or fails.
+    let first = std::future::poll_fn(|cx| Poll::Ready(put.as_mut().poll(cx))).await;
+    let line = match first {
+        Poll::Ready(Err(PutError::NotSent(_) | PutError::FixValue(_))) => None,
+        _ => logged(),
+    };
+    let result = match first {
+        Poll::Ready(result) => result,
+        Poll::Pending => put.await,
+    };
+    if let Some(line) = line {
+        let _ = line.await;
+    }
+    result
+}
+
+/// Writes `line` in a task of its own: a put the client gives up while it is
+/// written was sent all the same.
+fn write_put_log(reactor: &Reactor, putlog: Arc<PutLog>, line: String) -> TaskHandle<()> {
+    reactor.spawn(async move {
+        if let Err(e) = putlog.write_record(line.as_bytes()).await {
+            tracing::warn!(path = %putlog.path().display(), error = %e, "pva-gateway: put log write failed");
+        }
+    })
 }
 
 /// No EPICS name is empty or holds a newline, and p4p's answers for such
@@ -1237,6 +2209,8 @@ fn answerable(name: &[u8]) -> bool {
     !name.is_empty() && !name.contains(&b'\n')
 }
 
+/// Upstream `PvaClient` names are text: a downstream name that is not UTF-8
+/// has no upstream counterpart and is refused here, as the CA gateway does.
 fn upstream_name(name: &[u8]) -> Option<&str> {
     std::str::from_utf8(name).ok()
 }
@@ -1258,13 +2232,23 @@ impl ChannelSource for GatewayChannelSource {
     /// A channel the pvlist no longer serves to its peer, after a reload
     /// since its admission, is closed instead of attached.
     fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl) {
-        match self.upstream_of(name, Some(ctx.peer)) {
+        match self.policy.channel_opened(name, ctx.peer, channel) {
             Some(upstream) => self.cache.attach_downstream(&upstream, channel),
-            None => channel.close(),
+            None => channel.close_when_answered(),
         }
     }
 
+    fn notify_channel_operation(
+        &self,
+        _name: &[u8],
+        _ctx: &ChannelContext,
+        channel: &ChannelControl,
+    ) {
+        self.policy.end_if_moved(channel);
+    }
+
     fn notify_channel_close(&self, _name: &[u8], _ctx: &ChannelContext, channel: &ChannelControl) {
+        self.policy.channel_closed(channel);
         self.cache.detach_downstream(channel);
     }
 
@@ -1326,14 +2310,15 @@ impl ChannelSource for GatewayChannelSource {
     }
 
     async fn get_introspection(&self, name: &[u8]) -> Option<FieldDesc> {
-        let name = self.upstream_of(name, None)?;
         // Forward a real upstream GET_FIELD rather than reading the monitor
         // cache descriptor. pva2pva forwards introspection through the
         // connected channel independently of monitor setup
         // (`p2pApp/channel.cpp:98-149`); `pvinfo` issues a one-shot
         // GET_FIELD that reuses the client's connection pool and no longer
         // waits on a first monitor event (see `has_pv`).
-        epics_base_rs::runtime::task::timeout(self.connect_timeout, self.upstream_type(&name))
+        let typed = |upstream: String| async move { self.upstream_type(&upstream).await };
+        let typed = self.policy.while_served(name, None, typed);
+        epics_base_rs::runtime::task::timeout(self.connect_timeout, typed)
             .await
             .ok()?
     }
@@ -1351,20 +2336,9 @@ impl ChannelSource for GatewayChannelSource {
     /// fails the per-event ACL re-check, so its monitors end like a revoked
     /// READ.
     async fn revalidate_read(&self, pv_name: &[u8], ctx: ChannelContext) -> Option<AccessChecked> {
-        self.upstream_of(pv_name, Some(ctx.peer))?;
-        let checked = self
-            .policy
-            .gate
-            .check_with_roles(
-                pv_name,
-                &ctx.creds.host,
-                &ctx.creds.account,
-                &ctx.creds.roles,
-                &ctx.creds.method,
-                &ctx.creds.authority,
-            )
-            .await;
-        checked.allows_read().then_some(checked)
+        self.policy
+            .granted(pv_name, &ctx, AccessChecked::allows_read)
+            .await
     }
 
     /// [`Self::await_introspection`] for a caller that cannot wait: `None`
@@ -1385,14 +2359,18 @@ impl ChannelSource for GatewayChannelSource {
     /// The type a downstream channel's first operation needs, waited for
     /// however late the upstream answers: a refusal here ends the client's
     /// operation for good. Losing the upstream channel closes the downstream
-    /// one, which drops this wait.
+    /// one, which drops this wait. A pvlist that no longer serves the name to
+    /// the peer ends it refused; one that moves it also closes the channel,
+    /// and the old upstream's type is no answer from then on.
     async fn await_introspection(&self, name: &[u8], ctx: ChannelContext) -> Option<FieldDesc> {
-        let name = self.upstream_of(name, Some(ctx.peer))?;
-        self.upstream_type(&name).await
+        self.policy
+            .while_served(name, Some(ctx.peer), |upstream| async move {
+                self.upstream_type(&upstream).await
+            })
+            .await
     }
 
     async fn get_value(&self, name: &[u8]) -> Option<PvField> {
-        let name = self.upstream_of(name, None)?;
         // Forward a real upstream ChannelGet rather than serving the cached
         // monitor snapshot. pva2pva `p2pApp/channel.cpp:109-115` implements
         // GET as `entry->channel->createChannelGet(channelGetRequester,
@@ -1402,7 +2380,9 @@ impl ChannelSource for GatewayChannelSource {
         // any upstream GET-side processing, and forced non-monitorable PVs
         // through the monitor path. `pvget` issues a one-shot GET that reuses
         // the client's connection pool, so no extra upstream search is paid.
-        self.cache.client().pvget(&name).await.ok()
+        let client = self.cache.client();
+        let read = |upstream: String| async move { client.pvget(&upstream).await.ok() };
+        self.policy.while_served(name, None, read).await
     }
 
     /// Ctx-less PUT (no downstream credentials). BUG 3: this path
@@ -1414,39 +2394,21 @@ impl ChannelSource for GatewayChannelSource {
     /// on this path); when no ACF is installed the gate returns
     /// `ReadWrite`, preserving the legacy pass-through.
     async fn put_value(&self, name: &[u8], value: PvField) -> Result<(), OpError> {
-        let checked = self.policy.gate.check(name, "", "", "anonymous", "").await;
-        if !checked.allows_write() {
-            tracing::debug!(
-                pv = %String::from_utf8_lossy(name),
-                "pva-gateway: ctx-less PUT denied by gateway ACF"
-            );
-            return Err(super::error::put_denied());
-        }
-        let name = self.upstream_of_op(name, None)?;
-        // No monitor-gated preflight. The PUT forwards through the shared
+        let checked = self.policy.check(name, None).await;
+        // No monitor-gated preflight. The PUT forwards through the anonymous
         // client, which connects on demand and surfaces the upstream error
         // itself — exactly as `put_value_checked` does. pva2pva forwards
         // PUT through the connected upstream channel independently of
         // monitor setup (`p2pApp/channel.cpp:98-149`); a monitor-cache
         // lookup here made a write wait on a first monitor event (see
         // `has_pv`).
-        // typed pass-through — forward the PvField as-is without
-        // re-encoding through string form. pvxs serialises the PUT value
-        // with to_wire_valid(R, temp) (pvxs/src/clientget.cpp:305) — no
-        // string round-trip in the reference implementation.
-        self.cache
-            .client()
-            .pvput_pv_field(&name, &value)
-            .await
-            .map_err(upstream_op_error)
+        self.put_once(checked, None, value).await
     }
 
     /// Credential-aware PUT — migration to the
-    /// type-state API. Routes the put through a per-(account,
-    /// method) upstream PvaClient so the upstream IOC's ASG rules
-    /// see the real downstream identity instead of the gateway's.
-    /// Anonymous / empty-account peers fall back to the shared
-    /// client. The AccessChecked token gates entry — `NoAccess` or
+    /// type-state API. Routes the put through the peer's own upstream
+    /// identity, so the upstream IOC's ASG rules see the downstream user
+    /// and never the gateway. The AccessChecked token gates entry — `NoAccess` or
     /// `Read`-only peers receive the same gateway-identifying error
     /// the default put_value_checked would produce.
     async fn put_value_checked(
@@ -1455,80 +2417,35 @@ impl ChannelSource for GatewayChannelSource {
         value: PvField,
         ctx: ChannelContext,
     ) -> Result<(), OpError> {
-        refuse_unwritable(&checked, &ctx)?;
-        let name = self.upstream_of_op(checked.pv_name(), Some(ctx.peer))?;
         // no shared-cache preflight. The earlier
         // `self.cache.lookup(...)` confirmed existence but warmed the
         // *shared* client's pool and opened an upstream monitor under
         // the gateway/shared identity — yet the PUT below runs through
-        // the per-credential `identities.client_for(&ctx)` client, so the
-        // preflight warmed the wrong pool and leaked a shared-identity
-        // monitor as a side effect of a credentialed write. Let the
-        // per-credential client resolve existence and surface the
-        // upstream error itself.
-        let client = self.identities.client_for(&ctx)?;
-        if let Some(putlog) = self.putlog.as_ref().filter(|_| checked.rule_was_trap())
-            && let Err(e) = putlog
-                .write_record(audit_line(checked.pv_name(), &name, Some(&value), &ctx).as_bytes())
-                .await
-        {
-            tracing::warn!(path = %putlog.path().display(), error = %e, "pva-gateway: put log write failed");
-        }
-        tracing::debug!(
-            pv = %name,
-            account = %ctx.creds.account,
-            method = %ctx.creds.method,
-            "pva-gateway: forwarding PUT with downstream credentials"
-        );
-        // Forward the downstream PUT INIT pvRequest — preserved into
-        // `ctx.pv_request` (PUT INIT stash) — so upstream
-        // `record._options.process`/`block` are honored. pva2pva forwards
-        // `createChannelPut(..., pvRequest)` verbatim
-        // (p2pApp/channel.cpp:117-127); the prior `pvput_pv_field` reissued
-        // the gateway default request, dropping process/block. The data leg
-        // still targets the `value` bit (typed pass-through, see put_value).
-        // Falls back to the default request when the downstream sent none.
-        let result = match ctx.pv_request.as_deref() {
-            Some(req) => {
-                client
-                    .pvput_pv_field_with_request_value(&name, req, &value)
-                    .await
-            }
-            None => client.pvput_pv_field(&name, &value).await,
-        };
-        result.map_err(upstream_op_error)
+        // the per-credential client, so the preflight warmed the wrong pool
+        // and leaked a shared-identity monitor as a side effect of a
+        // credentialed write. Let the per-credential client resolve
+        // existence and surface the upstream error itself.
+        self.put_once(checked, Some(&ctx), value).await
     }
 
-    /// A put on an op `open_put` opened nothing upstream for. The write gate
-    /// comes before the trait default's read of the prior, so a peer the
-    /// ACF does not let write reaches nothing upstream; one a rule has
-    /// granted since merges and writes as that default does.
+    /// A put on an op `open_put` opened nothing upstream for, because the
+    /// ACF refused its peer then: refused still, or forwarded as
+    /// `GatewayPutSink::put` forwards any put, on an upstream op of its
+    /// own, once a rule grants it.
     async fn put_delta_checked(
         &self,
         checked: AccessChecked,
         desc: Arc<FieldDesc>,
-        changed: epics_pva_rs::proto::BitSet,
+        changed: BitSet,
         delta: &PvField,
         ctx: ChannelContext,
     ) -> Result<(), OpError> {
-        refuse_unwritable(&checked, &ctx)?;
-        let merged = match self.get_value_checked(checked.clone(), ctx.clone()).await {
-            Some(prior) => epics_pva_rs::pvdata::encode::fill_unmarked_from_prior(
-                &desc,
-                &changed,
-                0,
-                delta.clone(),
-                &prior,
-            ),
-            None => delta.clone(),
-        };
-        self.put_value_checked(checked, merged, ctx).await
+        self.put_sink(desc, ctx.pv_request.clone(), None)
+            .put(checked, changed, delta, ctx)
+            .await
     }
 
     async fn is_writable(&self, name: &[u8]) -> bool {
-        let Some(name) = self.upstream_of(name, None) else {
-            return false;
-        };
         // Proxy the UPSTREAM channel's connection state, not the local cache.
         //
         // pva2pva `GWChannel::getAccessRights` delegates to the connected
@@ -1549,10 +2466,7 @@ impl ChannelSource for GatewayChannelSource {
         // charged against the admission cap, and is reachable by
         // `:drop`/`:flush`, so repeated probes reuse the one cached channel
         // rather than opening an untracked connection per call.
-        self.cache
-            .admit_connection(&name, self.connect_timeout)
-            .await
-            .is_ok()
+        self.connects(name, None).await
     }
 
     /// Forward an RPC request through the upstream client. The default
@@ -1566,56 +2480,42 @@ impl ChannelSource for GatewayChannelSource {
         request_desc: FieldDesc,
         request_value: PvField,
     ) -> Result<RpcReply, OpError> {
-        let name = self.upstream_of_op(name, None)?;
+        let checked = self.policy.check(name, None).await;
         // No monitor-gated preflight (see `put_value`): the RPC forwards
-        // through the shared client, which connects on demand and surfaces
-        // the upstream error itself.
-        let result = epics_base_rs::runtime::task::timeout(
-            self.rpc_timeout,
-            self.cache
-                .client()
-                .pvrpc(&name, &request_desc, &request_value),
-        )
-        .await;
-        match result {
-            Ok(Ok(pair)) => Ok(pair),
-            Ok(Err(e)) => Err(upstream_op_error(e)),
-            Err(_) => Err(OpError::failed(format!("upstream rpc timeout for {name}"))),
-        }
+        // through the anonymous client, which connects on demand and
+        // surfaces the upstream error itself.
+        self.forward_rpc(checked, None, &request_desc, &request_value)
+            .await
     }
 
     /// One upstream PUT op per downstream PUT op, under the downstream
     /// peer's identity like `put_value_checked`, whose type the downstream
     /// op takes; every put on it is gated by the gateway ACF in
     /// `GatewayPutSink::put`. A peer the ACF does not let write gets no
-    /// upstream op: its op keeps the channel's type and each put is refused
-    /// in `put_value_checked`, or forwarded there once a rule grants it.
+    /// upstream op: its op keeps the channel's type and each put goes to
+    /// `put_delta_checked`.
     async fn open_put(
         &self,
         checked: AccessChecked,
         _desc: Arc<FieldDesc>,
         ctx: ChannelContext,
     ) -> Result<Option<Box<dyn PutSink>>, OpError> {
-        let name = self
-            .upstream_of_op(checked.pv_name(), Some(ctx.peer))?
-            .into_owned();
-        if !checked.allows_write() {
-            return Ok(None);
+        if !checked.allows_put() {
+            return match self.policy.upstream_of_check(&checked, Some(ctx.peer)) {
+                Some(_) => Ok(None),
+                None => Err(not_served(checked.pv_name().as_bytes())),
+            };
         }
-        let client = self.identities.client_for(&ctx)?;
-        let session = GatewayPutSink::open(&client, &name, ctx.pv_request.as_deref()).await?;
-        Ok(Some(Box::new(GatewayPutSink {
-            identities: self.identities.clone(),
-            policy: Arc::clone(&self.policy),
-            pv_request: ctx.pv_request,
-            desc: session.introspection().clone(),
-            session: Some((name, session)),
-            putlog: self.putlog.clone(),
-        })))
+        let mut call = self.policy.forward(checked, Some(&ctx), Right::Put)?;
+        match self.opened_put(&mut call, ctx.pv_request.clone()).await {
+            Ok(sink) => Ok(Some(Box::new(sink))),
+            Err(_) if !call.checked.allows_put() => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Credential-aware RPC. RPC is treated as WRITE-class for ACF: a
-    /// peer without write access is refused at the gateway with a
+    /// peer with neither WRITE nor RPC is refused at the gateway with a
     /// gateway-identifying error (so an unauthorised caller cannot
     /// trigger archiver-control / state-change RPCs on the upstream
     /// IOC). pva2pva classifies `createChannelRPC` write-class — it
@@ -1623,10 +2523,10 @@ impl ChannelSource for GatewayChannelSource {
     /// (`p2pApp/channel.cpp:140-149`) — and pvxs `sharedpv.cpp:162-179` has no
     /// built-in read-class RPC gate, so the prior READ-class gating let
     /// a read-only peer drive state-changing RPCs. On allow, the request
-    /// is forwarded through the per-(account, method) upstream client
-    /// pool — the same identity-preserving routing `put_value_checked`
-    /// uses — so the upstream IOC's ASG rules and audit logs see the
-    /// real downstream identity instead of the gateway's.
+    /// is forwarded through the per-identity upstream client pool — the
+    /// same identity-preserving routing `put_value_checked` uses — so the
+    /// upstream IOC's ASG rules and audit logs see the real downstream
+    /// identity instead of the gateway's.
     async fn rpc_checked(
         &self,
         checked: AccessChecked,
@@ -1634,84 +2534,62 @@ impl ChannelSource for GatewayChannelSource {
         request_value: PvField,
         ctx: ChannelContext,
     ) -> Result<RpcReply, OpError> {
-        if !checked.allows_write() {
-            tracing::debug!(
-                pv = %checked.pv_name(),
-                account = %ctx.creds.account,
-                method = %ctx.creds.method,
-                "pva-gateway: RPC denied by gateway ACF"
-            );
-            return Err(super::error::rpc_denied());
-        }
-        let name = self.upstream_of_op(checked.pv_name(), Some(ctx.peer))?;
         // no shared-cache preflight (see put_value_checked).
         // The RPC runs through the per-credential client, which resolves
         // existence and returns the upstream error itself.
-        let client = self.identities.client_for(&ctx)?;
-        // Forward the downstream RPC INIT pvRequest — captured into
-        // `ctx.pv_request` at RPC INIT — as the upstream
+        //
+        // `forward_rpc` forwards the downstream RPC INIT pvRequest — captured
+        // into `ctx.pv_request` at RPC INIT — as the upstream
         // create-time pvRequest, distinct from the EXEC argument
         // (`request_desc`/`request_value`). pva2pva forwards the original
         // create-time pvRequest into `createChannelRPC(..., pvRequest)`
         // (p2pApp/channel.cpp:140-149); the prior code reissued the
         // argument as the upstream INIT pvRequest, so a provider that
-        // interprets create-time fields saw the wrong request shape. Fall
-        // back to the default empty pvRequest when the downstream sent none.
-        let call = async {
-            match ctx.pv_request.as_deref() {
-                Some(req) => {
-                    let req_desc = req.descriptor();
-                    client
-                        .pvrpc_with_request(&name, &req_desc, req, &request_desc, &request_value)
-                        .await
-                }
-                None => client.pvrpc(&name, &request_desc, &request_value).await,
-            }
-        };
-        let result = epics_base_rs::runtime::task::timeout(self.rpc_timeout, call).await;
-        match result {
-            Ok(Ok(pair)) => Ok(pair),
-            Ok(Err(e)) => Err(upstream_op_error(e)),
-            Err(_) => Err(OpError::failed(format!("upstream rpc timeout for {name}"))),
-        }
+        // interprets create-time fields saw the wrong request shape.
+        self.forward_rpc(checked, Some(&ctx), &request_desc, &request_value)
+            .await
     }
 
     async fn subscribe_raw(
         &self,
         name: &[u8],
     ) -> Option<MonitorStream<epics_pva_rs::server_native::RawMonitorEvent>> {
-        let name = self.upstream_of(name, None)?;
         // legacy ctx-less path: updates-only, seed discarded (the
         // single-seed server path uses `subscribe_raw_seeded`).
-        self.subscribe_raw_inner(
-            self.cache.clone(),
-            &name,
-            None,
-            epics_pva_rs::server_native::source::DEFAULT_MONITOR_QUEUE_LIMIT,
-        )
-        .await
-        .ok()
-        .flatten()
-        .map(|(_initial, updates)| MonitorStream::Ring(updates))
+        let open = |upstream: String| async move {
+            self.subscribe_raw_inner(
+                self.cache.clone(),
+                &upstream,
+                None,
+                epics_pva_rs::server_native::source::DEFAULT_MONITOR_QUEUE_LIMIT,
+            )
+            .await
+            .ok()
+            .flatten()
+        };
+        let (_initial, updates) = self.policy.while_served(name, None, open).await?;
+        Some(MonitorStream::Ring(updates))
     }
 
     async fn subscribe(&self, name: &[u8]) -> Option<MonitorStream<PvField>> {
-        let name = self.upstream_of(name, None)?;
         // legacy ctx-less path: updates-only, seed discarded (the
         // single-seed server path uses `subscribe_seeded`). The internal
         // stream is `MonitorUpdate`; adapt to bare `PvField` for this
         // legacy signature (boundary dropped — not a wire-dispatch path).
-        self.subscribe_inner(
-            self.cache.clone(),
-            &name,
-            None,
-            epics_pva_rs::server_native::source::DEFAULT_MONITOR_QUEUE_LIMIT,
-            plain_value,
-        )
-        .await
-        .ok()
-        .flatten()
-        .map(|(_initial, updates)| MonitorStream::Ring(updates))
+        let open = |upstream: String| async move {
+            self.subscribe_inner(
+                self.cache.clone(),
+                &upstream,
+                None,
+                epics_pva_rs::server_native::source::DEFAULT_MONITOR_QUEUE_LIMIT,
+                plain_value,
+            )
+            .await
+            .ok()
+            .flatten()
+        };
+        let (_initial, updates) = self.policy.while_served(name, None, open).await?;
+        Some(MonitorStream::Ring(updates))
     }
 
     /// Forward GET through the shared upstream client. Pre-fix this
@@ -1758,16 +2636,13 @@ impl ChannelSource for GatewayChannelSource {
         checked: AccessChecked,
         ctx: ChannelContext,
     ) -> Option<PvField> {
-        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
-        if !checked.allows_read() {
-            return None;
-        }
         // Forward a real upstream ChannelGet so the upstream IOC owns GET
         // freshness. pva2pva `p2pApp/channel.cpp:109-115` forwards createChannelGet
         // rather than replaying the monitor cache; the snapshot path
         // returned stale cache state and never ran the upstream GET-side
         // handler. The request is the default one: see `read_checked`.
-        self.cache.client().pvget(&name).await.ok()
+        let read = self.forward_get(checked, ctx).await;
+        read.ok().map(|read| read.value)
     }
 
     async fn subscribe_checked(
@@ -1816,21 +2691,22 @@ impl ChannelSource for GatewayChannelSource {
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
     ) -> Option<MonitorStream<PvField>> {
-        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
+        let name = self.policy.upstream_of_check(&checked, Some(ctx.peer))?;
         if !checked.allows_read() {
             return None;
         }
-        self.subscribe_inner(
+        let open = self.subscribe_inner(
             self.cache.clone(),
             &name,
             ctx.pv_request.as_deref(),
             opts.queue_size,
             plain_value,
-        )
-        .await
-        .ok()
-        .flatten()
-        .map(|(_initial, updates)| MonitorStream::Ring(updates))
+        );
+        self.open_while_readable(&checked, &ctx, open)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_initial, updates)| MonitorStream::Ring(updates))
     }
 
     /// Raw-path counterpart of [`Self::subscribe_checked_opts`]. Same
@@ -1841,20 +2717,21 @@ impl ChannelSource for GatewayChannelSource {
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
     ) -> Option<MonitorStream<epics_pva_rs::server_native::RawMonitorEvent>> {
-        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
+        let name = self.policy.upstream_of_check(&checked, Some(ctx.peer))?;
         if !checked.allows_read() {
             return None;
         }
-        self.subscribe_raw_inner(
+        let open = self.subscribe_raw_inner(
             self.cache.clone(),
             &name,
             ctx.pv_request.as_deref(),
             opts.queue_size,
-        )
-        .await
-        .ok()
-        .flatten()
-        .map(|(_initial, updates)| MonitorStream::Ring(updates))
+        );
+        self.open_while_readable(&checked, &ctx, open)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_initial, updates)| MonitorStream::Ring(updates))
     }
 
     /// Single-seed MONITOR (the server's monitor START dispatch path).
@@ -1876,22 +2753,20 @@ impl ChannelSource for GatewayChannelSource {
     ) -> epics_pva_rs::server_native::source::MonitorOpen<
         epics_pva_rs::server_native::source::MonitorUpdate,
     > {
-        let Some(name) = self.upstream_of(checked.pv_name(), Some(ctx.peer)) else {
+        let Some(name) = self.policy.upstream_of_check(&checked, Some(ctx.peer)) else {
             return Ok(None);
         };
         if !checked.allows_read() {
             return Ok(None);
         }
-        let Some((initial, updates)) = self
-            .subscribe_inner(
-                self.cache.clone(),
-                &name,
-                ctx.pv_request.as_deref(),
-                opts.queue_size,
-                Some,
-            )
-            .await?
-        else {
+        let open = self.subscribe_inner(
+            self.cache.clone(),
+            &name,
+            ctx.pv_request.as_deref(),
+            opts.queue_size,
+            Some,
+        );
+        let Some((initial, updates)) = self.open_while_readable(&checked, &ctx, open).await? else {
             return Ok(None);
         };
         // `subscribe_inner` already yields a `MonitorUpdate` stream that
@@ -1933,21 +2808,19 @@ impl ChannelSource for GatewayChannelSource {
     ) -> epics_pva_rs::server_native::source::MonitorOpen<
         epics_pva_rs::server_native::RawMonitorEvent,
     > {
-        let Some(name) = self.upstream_of(checked.pv_name(), Some(ctx.peer)) else {
+        let Some(name) = self.policy.upstream_of_check(&checked, Some(ctx.peer)) else {
             return Ok(None);
         };
         if !checked.allows_read() {
             return Ok(None);
         }
-        let Some((initial, updates)) = self
-            .subscribe_raw_inner(
-                self.cache.clone(),
-                &name,
-                ctx.pv_request.as_deref(),
-                opts.queue_size,
-            )
-            .await?
-        else {
+        let open = self.subscribe_raw_inner(
+            self.cache.clone(),
+            &name,
+            ctx.pv_request.as_deref(),
+            opts.queue_size,
+        );
+        let Some((initial, updates)) = self.open_while_readable(&checked, &ctx, open).await? else {
             return Ok(None);
         };
         Ok(Some(
@@ -2003,12 +2876,12 @@ impl ChannelSource for GatewayChannelSource {
 
 impl ServerPolicy {
     /// [`SourcePolicy::store`].
-    pub(crate) async fn store(
+    pub(crate) fn store(
         &self,
         acf: Option<Arc<AccessSecurityConfig>>,
         pvlist: Option<Arc<PvList>>,
-    ) {
-        self.policy.store(acf, pvlist).await;
+    ) -> Installing {
+        self.policy.store(acf, pvlist)
     }
 
     /// [`SourcePolicy::set_pvlist`].
@@ -2043,27 +2916,27 @@ impl ServerPolicy {
     pub(crate) async fn access_test(
         &self,
         name: &[u8],
-        host: std::net::IpAddr,
+        host: &PolicyHost,
         user: &[u8],
         roles: &[epics_base_rs::types::PvString],
         method: &str,
         authority: &str,
     ) -> Option<AccessTest> {
-        self.policy
-            .upstream_of(name, Some(SocketAddr::new(host, 0)))?;
-        let (asg, asl) = asg_asl(self.policy.pvlist.load().as_deref(), name);
         let checked = self
             .policy
             .gate
-            .check_with_roles(name, &host.to_string(), user, roles, method, authority)
+            .check_with_roles(name, host.as_str(), user, roles, method, authority)
             .await;
+        let access = self.policy.access.pair_of(&checked);
+        self.policy.upstream_in(access.map(), name, Some(host))?;
+        let (asg, asl) = access.map().asg_asl(name);
         Some(AccessTest { asg, asl, checked })
     }
 
     /// The ACF the server enforces, read-only.
     #[cfg(tokio_backend)]
     pub(crate) fn acf(&self) -> Option<Arc<AccessSecurityConfig>> {
-        self.policy.acf.load_full()
+        self.policy.access.acf().load_full()
     }
 
     /// The gate the server checks every operation of its proxies with.
@@ -2103,6 +2976,16 @@ impl super::middleware::HeldUpstream for GatewayChannelSource {
         GatewayChannelSource::upstream_name(self, name, Some(peer))
     }
 
+    fn upstream_name_checked(
+        &self,
+        checked: &AccessChecked,
+        peer: SocketAddr,
+    ) -> Option<epics_base_rs::types::RecordName> {
+        self.policy
+            .upstream_of_check(checked, Some(peer))
+            .map(|n| epics_base_rs::types::RecordName::from(n.as_ref()))
+    }
+
     /// Through the gateway's own upstream client, under no peer's identity.
     fn read(&self, name: epics_base_rs::types::RecordName) -> super::middleware::UpstreamRead {
         let client = Arc::clone(self.cache.client());
@@ -2115,10 +2998,7 @@ impl GatewayChannelSource {
     /// from it.
     #[cfg(tokio_backend)]
     pub(crate) fn upstream_clients(&self) -> Vec<Arc<PvaClient>> {
-        let pool = self.identities.pool.lock();
-        std::iter::once(Arc::clone(&self.identities.base))
-            .chain(pool.slots.values().map(|slot| Arc::clone(&slot.client)))
-            .collect()
+        self.identities.clients()
     }
 }
 
@@ -2128,7 +3008,7 @@ mod tests {
     #[cfg(tokio_backend)]
     use crate::match_lane::MatchLane;
     use epics_base_rs::runtime::task::Period;
-    use epics_base_rs::server::access_security::parse_acf;
+    use epics_base_rs::server::access_security::{parse_acf, parse_p4p_acf};
     use epics_pva_rs::server_native::source::OpErrorKind;
 
     /// The upstream client names text, so a non-UTF-8 downstream name is
@@ -2187,6 +3067,69 @@ mod tests {
             .await
     }
 
+    /// A channel open on `upstream` as `name`, attached at `src`.
+    #[cfg(tokio_backend)]
+    fn open_channel(
+        src: &GatewayChannelSource,
+        sid: u32,
+        name: &str,
+        closes: &tokio::sync::mpsc::UnboundedSender<ChannelControl>,
+    ) -> ChannelControl {
+        let channel = ChannelControl::new(sid, closes.clone());
+        let ctx = make_ctx("", "", "anonymous");
+        src.notify_channel_open(name.as_bytes(), &ctx, &channel);
+        channel
+    }
+
+    /// The next channel closed by its source.
+    #[cfg(tokio_backend)]
+    async fn next_closed(
+        closed: &mut tokio::sync::mpsc::UnboundedReceiver<ChannelControl>,
+    ) -> ChannelControl {
+        tokio::time::timeout(fact_budget::FACT_BUDGET, closed.recv())
+            .await
+            .expect("no channel was closed")
+            .unwrap()
+    }
+
+    /// A pvlist put in force, alone or with an ACF, closes the channels whose
+    /// name it forwards to another upstream, and no other: not one it
+    /// forwards where it opened, by whatever rule, nor one it stops serving.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_new_pvlist_closes_the_channels_it_forwards_elsewhere() {
+        for with_acf in [false, true] {
+            let src = make_source();
+            for upstream in ["US:A", "US:B", "GW:SAME"] {
+                src.cache.insert_test_connection(upstream).await;
+            }
+            let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+            src.set_pvlist(pvlist(".* ALLOW\nGW:N ALIAS US:A\nGW:M ALIAS US:A\n"));
+            let moved = open_channel(&src, 1, "GW:N", &tx);
+            open_channel(&src, 2, "GW:M", &tx);
+            open_channel(&src, 3, "GW:SAME", &tx);
+            open_channel(&src, 4, "US:A", &tx);
+            let gone = open_channel(&src, 5, "GW:N", &tx);
+            src.notify_channel_close(b"GW:N", &make_ctx("", "", "anonymous"), &gone);
+            assert!(closed.try_recv().is_err(), "with_acf {with_acf}");
+
+            let list = pvlist(".* ALLOW\nGW:N ALIAS US:B\nGW:(M) ALIAS US:A\nUS:A DENY\n");
+            if with_acf {
+                src.server_policy().store(None, list).await;
+            } else {
+                src.set_pvlist(list);
+            }
+            assert_eq!(next_closed(&mut closed).await, moved, "with_acf {with_acf}");
+            let reopened = open_channel(&src, 6, "GW:N", &tx);
+            src.set_pvlist(pvlist(".* ALLOW\nGW:N ALIAS US:A\nGW:M ALIAS US:A\n"));
+            assert_eq!(
+                next_closed(&mut closed).await,
+                reopened,
+                "with_acf {with_acf}"
+            );
+        }
+    }
+
     /// One peer opens a name twice across a pvlist reload that remaps it: each
     /// channel stays credited to the upstream it opened on, so closing the
     /// first frees only the first upstream's hold, and a drop of the second
@@ -2195,26 +3138,208 @@ mod tests {
     #[tokio::test]
     async fn a_channel_reopened_across_a_reload_is_credited_to_its_own_upstream() {
         let src = make_source();
-        let ctx = make_ctx("", "", "anonymous");
         let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
-        let (first, second) = (
-            ChannelControl::new(1, tx.clone()),
-            ChannelControl::new(2, tx),
-        );
         src.cache.insert_test_connection("US:A").await;
         src.cache.insert_test_connection("US:B").await;
         src.set_pvlist(pvlist(".* ALLOW\nGW:N ALIAS US:A\n"));
-        src.notify_channel_open(b"GW:N", &ctx, &first);
+        let first = open_channel(&src, 1, "GW:N", &tx);
         src.set_pvlist(pvlist(".* ALLOW\nGW:N ALIAS US:B\n"));
-        src.notify_channel_open(b"GW:N", &ctx, &second);
+        let second = open_channel(&src, 2, "GW:N", &tx);
 
-        src.notify_channel_close(b"GW:N", &ctx, &first);
+        assert_eq!(next_closed(&mut closed).await, first);
+        src.notify_channel_close(b"GW:N", &make_ctx("", "", "anonymous"), &first);
         src.cache.cleanup_tick_for_test().await;
         src.cache.cleanup_tick_for_test().await;
         assert_eq!(src.cache.names().await, ["US:B"]);
         assert!(src.cache.drop_entry("US:B").await);
         assert_eq!(closed.try_recv().ok(), Some(second));
         assert!(closed.try_recv().is_err());
+    }
+
+    /// A channel opening while a reload moves its name to another upstream
+    /// ends up on the new one or closed.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_channel_opened_during_a_reload_stays_on_the_old_upstream() {
+        const RELOADS: usize = 60;
+        let src = Arc::new(make_source());
+        src.cache.insert_test_connection("US:0").await;
+        src.cache.insert_test_connection("US:1").await;
+        let rules: String = (0..20).map(|n| format!("OTHER{n}:.* ALLOW\n")).collect();
+        let list = |n: usize| pvlist(&format!(".* ALLOW\nGW:N ALIAS US:{}\n{rules}", n % 2));
+        src.set_pvlist(list(0));
+        let ctx = make_ctx("", "", "anonymous");
+        for n in 1..=RELOADS {
+            let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+            let next = list(n);
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let opening = std::thread::spawn({
+                let (src, start) = (src.clone(), start.clone());
+                move || {
+                    start.wait();
+                    open_channel(&src, 1, "GW:N", &tx)
+                }
+            });
+            start.wait();
+            src.set_pvlist(next);
+            let channel = opening.join().unwrap();
+            let on = src.policy.channels.lock()[&channel].upstream.clone();
+            if *on != *format!("US:{}", n % 2) {
+                assert_eq!(next_closed(&mut closed).await, channel);
+            }
+            src.notify_channel_close(b"GW:N", &ctx, &channel);
+        }
+    }
+
+    /// Until `close_moved` has gone through every list it still has to, the
+    /// operation itself finds a channel one of them moved, though a later one
+    /// moved it back, and ends it. Not one the lists leave where it opened,
+    /// nor one they stop serving, nor one opened by the newest of them.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_operation_ends_a_moved_channel_ahead_of_close_moved() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let src = make_source();
+        for upstream in ["US:A", "US:B"] {
+            src.cache.insert_test_connection(upstream).await;
+        }
+        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        let on_a = ".* ALLOW\nGW:N ALIAS US:A\nGW:M ALIAS US:A\n";
+        src.set_pvlist(pvlist(on_a));
+        let moved = open_channel(&src, 1, "GW:N", &tx);
+        let same = open_channel(&src, 2, "GW:M", &tx);
+        let gone = open_channel(&src, 3, "US:A", &tx);
+        let ctx = make_ctx("", "", "anonymous");
+        let mut ended_by_operation = |name: &str, channel: &ChannelControl| {
+            src.notify_channel_operation(name.as_bytes(), &ctx, channel);
+            closed.try_recv().ok()
+        };
+
+        let lane = MatchLane::pva_gateway().hold();
+        assert_eq!(ended_by_operation("GW:N", &moved), None, "before a reload");
+        src.set_pvlist(pvlist(
+            ".* ALLOW\nGW:N ALIAS US:B\nGW:(M) ALIAS US:A\nUS:A DENY\n",
+        ));
+        src.set_pvlist(pvlist(on_a));
+        let reopened = open_channel(&src, 4, "GW:N", &tx);
+        assert_eq!(ended_by_operation("GW:M", &same), None);
+        assert_eq!(ended_by_operation("US:A", &gone), None);
+        assert_eq!(ended_by_operation("GW:N", &reopened), None);
+        assert_eq!(ended_by_operation("GW:N", &moved), Some(moved.clone()));
+
+        drop(lane);
+        until("close_moved never went through its lists", || {
+            src.policy.unsettled.load().is_empty()
+        })
+        .await;
+        assert!(closed.try_recv().is_err(), "a second close, or another's");
+    }
+
+    /// A GET, a PUT, an RPC and a put on a held session that reach a channel
+    /// a reload moved, ahead of the reload's own close: the channel ends
+    /// instead of running them with the old PV's type, so the client's next
+    /// channel gives each the new PV's, once, and the held put runs nowhere.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_operation_ahead_of_a_moved_channels_close_runs_on_the_new_upstream() {
+        use epics_pva_rs::client_native::ops_v2::PutError;
+        use epics_pva_rs::pvdata::{ScalarType, ScalarValue};
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let typed = |ty, value| {
+            let mut s = PvStructure::new("epics:nt/NTScalar:1.0");
+            s.set("value", PvField::Scalar(value));
+            let desc = FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ty))].into(),
+            };
+            (desc, PvField::Structure(s))
+        };
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let source = SharedSource::new();
+        for (name, (desc, value)) in [
+            (
+                "US:OLD",
+                typed(ScalarType::Double, ScalarValue::Double(1.0)),
+            ),
+            (
+                "US:NEW",
+                typed(ScalarType::String, ScalarValue::String("new".into())),
+            ),
+        ] {
+            let pv = SharedPV::new();
+            let puts = ran.clone();
+            pv.on_put(move |_, _| {
+                puts.lock().push(format!("PUT {name}"));
+                Ok(())
+            });
+            let (rpcs, reply) = (ran.clone(), (desc.clone(), value.clone()));
+            pv.on_rpc(move |_, _, _| {
+                rpcs.lock().push(format!("RPC {name}"));
+                Ok(reply.clone())
+            });
+            pv.open(desc, value).unwrap();
+            source.add(name, pv);
+        }
+        let upstream = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).unwrap();
+        let value_in = |field: PvField| match field {
+            PvField::Structure(s) => s.get_field("value").cloned(),
+            _ => None,
+        };
+        let new = Some(PvField::Scalar(ScalarValue::String("new".into())));
+
+        for op in ["GET", "PUT", "RPC", "held PUT"] {
+            let src = Arc::new(source_pinned_at(upstream.tcp_addr()));
+            src.set_pvlist(pvlist("GW:N ALIAS US:OLD\n"));
+            let gateway = PvaServer::start(src.clone(), PvaServerConfig::isolated()).unwrap();
+            let ds = PvaClient::builder()
+                .server_addr(gateway.tcp_addr())
+                .timeout(fact_budget::FACT_BUDGET)
+                .build();
+            ds.pvget("GW:N").await.expect("a get of the old PV");
+            let mut held = ds.pvput_open("GW:N", None).await.expect("a session");
+
+            let lane = MatchLane::pva_gateway().hold();
+            src.set_pvlist(pvlist("GW:N ALIAS US:NEW\n"));
+            match op {
+                "GET" => {
+                    let got = ds.pvget("GW:N").await.expect("a get of the new PV");
+                    assert_eq!(value_in(got), new);
+                }
+                "PUT" => ds.pvput("GW:N", "text").await.expect("a put"),
+                "RPC" => {
+                    let (desc, arg) = typed(ScalarType::Double, ScalarValue::Double(3.0));
+                    let reply = ds.pvrpc("GW:N", &desc, &arg).await.expect("an RPC");
+                    assert_eq!(value_in(reply.into_value().unwrap().1), new);
+                }
+                _ => {
+                    let (delta, changed) = nt_double(3.0);
+                    let put =
+                        tokio::time::timeout(fact_budget::FACT_BUDGET, held.put(&delta, &changed));
+                    let put = put.await.expect("the held put never ended");
+                    assert!(
+                        matches!(put, Err(PutError::Sent(_) | PutError::NotSent(_))),
+                        "{put:?}"
+                    );
+                }
+            }
+            drop(lane);
+            until("close_moved never went through its list", || {
+                src.policy.unsettled.load().is_empty()
+            })
+            .await;
+            let got = ds.pvget("GW:N").await.expect("a get after the close");
+            assert_eq!(value_in(got), new, "{op}");
+            let want = match op {
+                "PUT" | "RPC" => vec![format!("{op} US:NEW")],
+                _ => Vec::new(),
+            };
+            assert_eq!(std::mem::take(&mut *ran.lock()), want, "{op}");
+        }
     }
 
     /// A channel opening on an upstream that is not connected by then is
@@ -2319,38 +3444,42 @@ mod tests {
     }
 
     /// A monitor checked before the gate's ACF was swapped re-checks read
-    /// access before its seed, though the swap moved no version.
+    /// access before its seed, though the swap moved no version: refused by
+    /// an ACF that denies it, and by one that does not still asked again for
+    /// the swap its open may have missed.
     #[epics_base_rs::epics_test]
     async fn a_monitor_checked_before_an_acf_swap_rechecks_before_its_seed() {
         use epics_pva_rs::server_native::MonitorOptions;
         use epics_pva_rs::server_native::source::RightsChanges;
-        let src = make_source();
-        src.set_acf(Some(
-            parse_acf("ASG(DEFAULT) {\n    RULE(1, READ)\n}\n").unwrap(),
-        ))
-        .await;
-        src.cache.insert_test_entry("SWAP:PV").await;
-        let ctx = make_ctx("h", "u", "anonymous");
-        let checked = check(&src, "SWAP:PV", &ctx).await;
-        src.policy
-            .acf
-            .store(Some(Arc::new(parse_acf("ASG(DEFAULT)\n").unwrap())));
+        const READS: &str = "ASG(DEFAULT) {\n    RULE(1, READ)\n}\n";
+        for (swapped, reads) in [("ASG(DEFAULT)\n", false), (READS, true)] {
+            let src = make_source();
+            src.set_acf(Some(parse_acf(READS).unwrap())).await;
+            src.cache.insert_test_entry("SWAP:PV").await;
+            let ctx = make_ctx("h", "u", "anonymous");
+            let checked = check(&src, "SWAP:PV", &ctx).await;
+            src.policy
+                .access
+                .acf()
+                .store(Some(Arc::new(parse_acf(swapped).unwrap())));
 
-        let decoded = src
-            .subscribe_seeded(checked.clone(), ctx.clone(), MonitorOptions::default())
-            .await
-            .expect("the decoded monitor opens")
-            .expect("and is seeded");
-        let raw = src
-            .subscribe_raw_seeded(checked, ctx, MonitorOptions::default())
-            .await
-            .expect("the raw monitor opens")
-            .expect("and is seeded");
-        for rights in [decoded.rights, raw.rights] {
-            assert!(
-                matches!(rights, RightsChanges::InStream { stale_check: true }),
-                "{rights:?}"
-            );
+            let decoded = src
+                .subscribe_seeded(checked.clone(), ctx.clone(), MonitorOptions::default())
+                .await
+                .expect("the decoded monitor's answer")
+                .map(|seed| seed.rights);
+            let raw = src
+                .subscribe_raw_seeded(checked, ctx, MonitorOptions::default())
+                .await
+                .expect("the raw monitor's answer")
+                .map(|seed| seed.rights);
+            for rights in [decoded, raw] {
+                match rights {
+                    None => assert!(!reads, "refused by {swapped}"),
+                    Some(RightsChanges::InStream { stale_check: true }) => assert!(reads),
+                    rights => panic!("{rights:?}"),
+                }
+            }
         }
     }
 
@@ -2616,6 +3745,38 @@ ASG(LOCKED) {
         }
     }
 
+    /// The same for a rule in p4p's words, whose `CALC` is Python's.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_inp_update_opens_and_closes_a_calc_put_rule() {
+        use epics_base_rs::server::access_security::{InpEvent, parse_p4p_acf};
+        let (src, client) = source_reading_inputs(ENABLE_GATED_WRITE);
+        let acf = "ASG(DEFAULT) { INPA(gw:level) RULE(1, PUT) { CALC(\"0<A<10\") } }";
+        let acf = parse_p4p_acf(acf, |_| Default::default()).unwrap();
+        let ctx = make_ctx("h", "alice", "ca");
+        let puts = async || check(&src, "GW:PV", &ctx).await.allows_put();
+        let first_reading = async {
+            client.live_until(&["gw:level"]).await;
+            client.sink("gw:level").post(InpEvent::Disconnected);
+        };
+        tokio::join!(src.set_acf(Some(acf)), first_reading);
+        assert!(!puts().await, "a level not connected is 0");
+
+        for (level, writable) in [(5.0, true), (50.0, false), (0.5, true)] {
+            client.sink("gw:level").post(InpEvent::Pva {
+                reading: None,
+                number: Some(level),
+            });
+            tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+                while puts().await != writable {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("a level of {level} never gave {writable}"));
+        }
+    }
+
     /// Nothing is found and no channel admitted before the ACF's first
     /// readings, as C serves no client before `gateAsCa` ends: a search is
     /// answered "not found" at once, and a creation waits for them. The
@@ -2651,7 +3812,6 @@ ASG(LOCKED) {
 
     /// A source whose upstream client is pinned at `upstream`, and whose
     /// channel admission would wait out a whole fact budget.
-    #[cfg(tokio_backend)]
     fn source_pinned_at(upstream: SocketAddr) -> GatewayChannelSource {
         let client = PvaClient::builder()
             .server_addr(upstream)
@@ -2833,25 +3993,42 @@ ASG(LOCKED) {
         epics_pva_rs::server_native::PvaServer,
         epics_pva_rs::server_native::SharedPV,
     ) {
-        use epics_pva_rs::pvdata::{PvStructure, ScalarType, ScalarValue};
-        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
-        let pv = SharedPV::build_mailbox();
-        let mut value = PvStructure::new("epics:nt/NTScalar:1.0");
-        value
-            .fields
-            .push(("value".into(), PvField::Scalar(ScalarValue::Double(1.0))));
-        pv.open(
-            FieldDesc::Structure {
-                struct_id: "epics:nt/NTScalar:1.0".into(),
-                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
-            },
-            PvField::Structure(value),
-        )
-        .unwrap();
-        let source = SharedSource::new();
-        source.add(name, pv.clone());
-        let server = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).unwrap();
+        let (server, [pv]) = writable_upstreams([name]);
         (server, pv)
+    }
+
+    /// The type of [`nt_double`]'s value.
+    #[cfg(tokio_backend)]
+    fn double_desc() -> Arc<FieldDesc> {
+        Arc::new(FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![(
+                "value".into(),
+                FieldDesc::Scalar(epics_pva_rs::pvdata::ScalarType::Double),
+            )]
+            .into(),
+        })
+    }
+
+    /// [`writable_upstream`] of each of `names`, each PV 1.0 at first.
+    #[cfg(tokio_backend)]
+    fn writable_upstreams<const N: usize>(
+        names: [&str; N],
+    ) -> (
+        epics_pva_rs::server_native::PvaServer,
+        [epics_pva_rs::server_native::SharedPV; N],
+    ) {
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+        let source = SharedSource::new();
+        let pvs = names.map(|name| {
+            let pv = SharedPV::build_mailbox();
+            pv.open(double_desc().as_ref().clone(), nt_double(1.0).0)
+                .unwrap();
+            source.add(name, pv.clone());
+            pv
+        });
+        let server = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).unwrap();
+        (server, pvs)
     }
 
     /// The accounts of the connections the upstream holds.
@@ -2996,14 +4173,732 @@ ASG(LOCKED) {
         );
     }
 
-    /// A request in flight on one identity outlives a new identity's
-    /// arrival at a full pool: with room for one identity, alice's RPC
-    /// waits on the upstream while carol's comes, and carol's is refused
-    /// rather than alice's client closed under it.
+    /// A put on an op whose client the pool has given up goes through the
+    /// user's new one, so closing the old one, which is done after the slot
+    /// is gone, does not cut it.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_full_pool_refuses_a_new_identity_rather_than_end_a_request_in_flight() {
+    async fn a_put_after_its_identitys_eviction_is_not_cut_by_the_close() {
         let (us, pv) = writable_upstream("US:W");
+        let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        pv.on_put(move |_pv, _value| {
+            let _ = started_tx.send(());
+            tokio::task::block_in_place(|| released.lock().recv()).map_err(|e| e.to_string())
+        });
+        let src = source_pinned_at(us.tcp_addr());
+        let ctx = make_ctx("h", "alice", "ca");
+        let checked = src.policy.gate.check("US:W", "h", "alice", "ca", "").await;
+        let mut op = src
+            .open_put(checked.clone(), double_desc(), ctx.clone())
+            .await
+            .expect("alice's op opens")
+            .expect("a session of its own");
+        let mut evicted = Vec::new();
+        src.identities.pool.lock().evict_idle(1, &mut evicted);
+        assert_eq!(evicted.len(), 1);
+
+        let put = tokio::spawn(async move {
+            let (value, changed) = nt_double(5.0);
+            op.put(checked, changed, &value, ctx).await
+        });
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, started.recv())
+            .await
+            .expect("the put never reached the upstream");
+        close_evicted(evicted);
+        release.send(()).unwrap();
+        put.await
+            .unwrap()
+            .expect("the put, running when the old client was closed");
+        assert!(started.try_recv().is_err(), "the put ran twice");
+    }
+
+    /// A writable upstream that waits for a permit of `answers` before it
+    /// opens a PUT op of a `LATE` PV, gives the type of `UNTYPED`, opens a
+    /// channel of `HELD`, or answers a put to or an RPC of `SLOW`; anything
+    /// else it answers at once. `asked` counts the waits, and `made` holds the
+    /// PV of each GET, put and RPC as it is made, `puts` each put's account and
+    /// value.
+    #[cfg(tokio_backend)]
+    #[derive(Clone)]
+    struct LateOps {
+        asked: tokio::sync::watch::Sender<usize>,
+        answers: Arc<tokio::sync::Semaphore>,
+        made: Arc<Mutex<Vec<String>>>,
+        puts: Arc<Mutex<Vec<(String, PvField)>>>,
+    }
+
+    #[cfg(tokio_backend)]
+    impl LateOps {
+        async fn make(&self, pv: &str) {
+            self.made.lock().push(pv.to_owned());
+            if pv == "SLOW" {
+                self.permit().await;
+            }
+        }
+
+        async fn permit(&self) {
+            self.permitted().await.forget();
+        }
+
+        async fn permitted(&self) -> tokio::sync::SemaphorePermit<'_> {
+            self.asked.send_modify(|n| *n += 1);
+            self.answers.acquire().await.unwrap()
+        }
+
+        async fn asked_reaches(&self, want: usize) {
+            let mut asked = self.asked.subscribe();
+            let reached = asked.wait_for(|n| *n >= want);
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, reached)
+                .await
+                .expect("the upstream is asked")
+                .unwrap();
+        }
+    }
+
+    /// A gateway source to a [`LateOps`] with `permits` answers to give.
+    #[cfg(tokio_backend)]
+    fn late_ops(
+        permits: usize,
+    ) -> (
+        Arc<LateOps>,
+        epics_pva_rs::server_native::PvaServer,
+        GatewayChannelSource,
+    ) {
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig};
+        let upstream = Arc::new(LateOps {
+            asked: Default::default(),
+            answers: Arc::new(tokio::sync::Semaphore::new(permits)),
+            made: Default::default(),
+            puts: Default::default(),
+        });
+        let us = PvaServer::start(upstream.clone(), PvaServerConfig::isolated()).unwrap();
+        let src = source_pinned_at(us.tcp_addr());
+        (upstream, us, src)
+    }
+
+    /// The type of a [`LateOps`] PV.
+    #[cfg(tokio_backend)]
+    fn late_desc(pv: &str) -> Arc<FieldDesc> {
+        match pv {
+            "TEXT" => Arc::new(FieldDesc::Scalar(epics_pva_rs::pvdata::ScalarType::String)),
+            _ => double_desc(),
+        }
+    }
+
+    /// The puts of one op on the named PV.
+    #[cfg(tokio_backend)]
+    struct NotedPuts(String, LateOps);
+
+    #[cfg(tokio_backend)]
+    impl PutSink for NotedPuts {
+        fn desc(&self) -> Arc<FieldDesc> {
+            late_desc(&self.0)
+        }
+        fn put<'a>(
+            &'a mut self,
+            _: AccessChecked,
+            _: epics_pva_rs::proto::BitSet,
+            value: &'a PvField,
+            ctx: ChannelContext,
+        ) -> Pin<Box<dyn Future<Output = Result<(), OpError>> + Send + 'a>> {
+            Box::pin(async move {
+                let put = (ctx.creds.account.to_string(), value.clone());
+                self.1.puts.lock().push(put);
+                self.1.make(&self.0).await;
+                Ok(())
+            })
+        }
+        fn get<'a>(
+            &'a mut self,
+            _: AccessChecked,
+            _: ChannelContext,
+        ) -> Pin<Box<dyn Future<Output = Result<SourceRead, OpError>> + Send + 'a>> {
+            Box::pin(std::future::ready(Ok(SourceRead::from(nt_double(1.0).0))))
+        }
+    }
+
+    #[cfg(tokio_backend)]
+    impl ChannelSource for LateOps {
+        fn list_pvs(&self) -> Vec<epics_base_rs::types::RecordName> {
+            Vec::new()
+        }
+        async fn has_pv(&self, pv: &[u8]) -> bool {
+            if pv == b"HELD" {
+                // A search and a create both ask, and one permit lets them.
+                drop(self.permitted().await);
+            }
+            true
+        }
+        async fn get_introspection(&self, pv: &[u8]) -> Option<FieldDesc> {
+            if pv == b"UNTYPED" {
+                self.permit().await;
+            }
+            Some(late_desc(std::str::from_utf8(pv).unwrap()).as_ref().clone())
+        }
+        async fn get_value(&self, pv: &[u8]) -> Option<PvField> {
+            self.make(std::str::from_utf8(pv).unwrap()).await;
+            Some(nt_double(1.0).0)
+        }
+        async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
+            Err(OpError::failed("a PUT here goes through its op"))
+        }
+        async fn rpc(
+            &self,
+            pv: &[u8],
+            desc: FieldDesc,
+            value: PvField,
+        ) -> Result<RpcReply, OpError> {
+            self.make(std::str::from_utf8(pv).unwrap()).await;
+            Ok((desc, value).into())
+        }
+        async fn is_writable(&self, _: &[u8]) -> bool {
+            true
+        }
+        async fn subscribe(&self, _: &[u8]) -> Option<MonitorStream<PvField>> {
+            None
+        }
+        async fn open_put(
+            &self,
+            checked: AccessChecked,
+            _: Arc<FieldDesc>,
+            _: ChannelContext,
+        ) -> Result<Option<Box<dyn PutSink>>, OpError> {
+            let pv = checked.pv_name().to_string();
+            if pv.starts_with("LATE") {
+                self.permit().await;
+            }
+            Ok(Some(Box::new(NotedPuts(pv, self.clone()))))
+        }
+    }
+
+    /// A put and a readback that wait for the upstream to open their op again
+    /// are refused at once by an ACF that takes their right meanwhile, and
+    /// the put is never made; one that leaves it lets them go on.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_call_waiting_for_its_reopened_put_op_ends_once_the_acf_refuses_it() {
+        const NOTHING: &str = "ASG(DEFAULT) {\n RULE(1, NONE)\n}\n";
+        const READ: &str = "ASG(DEFAULT) {\n RULE(1, READ)\n}\n";
+        const WRITE: &str = "ASG(DEFAULT) {\n RULE(1, WRITE)\n}\n";
+        let acf = |text: &str| Some(parse_acf(text).unwrap());
+        for (is_put, reloaded, refusal) in [
+            (true, READ, Some("Put permission denied by gateway")),
+            (true, WRITE, None),
+            (false, NOTHING, Some("Get permission denied by gateway")),
+            (false, READ, None),
+        ] {
+            let (upstream, _us, src) = late_ops(1);
+            src.set_acf(acf(WRITE)).await;
+            let ctx = make_ctx("h", "alice", "ca");
+            let checked = check(&src, "LATE", &ctx).await;
+            let mut op = src
+                .open_put(checked.clone(), double_desc(), ctx.clone())
+                .await
+                .expect("alice's op opens")
+                .expect("a session of its own");
+            let mut evicted = Vec::new();
+            src.identities.pool.lock().evict_idle(1, &mut evicted);
+            close_evicted(evicted);
+
+            let call = tokio::spawn(async move {
+                if is_put {
+                    let (value, changed) = nt_double(5.0);
+                    op.put(checked, changed, &value, ctx).await
+                } else {
+                    op.get(checked, ctx).await.map(drop)
+                }
+            });
+            upstream.asked_reaches(2).await;
+            src.set_acf(acf(reloaded)).await;
+            if refusal.is_none() {
+                upstream.answers.add_permits(1);
+            }
+            let ended = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET / 2, call)
+                .await
+                .expect("the call still waits")
+                .unwrap();
+            match refusal {
+                Some(refusal) => {
+                    let refused = ended.expect_err("the ACF refuses it");
+                    assert_eq!(refused.kind, OpErrorKind::Denied);
+                    assert_eq!(refused.message, refusal);
+                }
+                None => ended.expect("the ACF still lets it"),
+            }
+            let made = is_put && refusal.is_none();
+            assert_eq!(upstream.made.lock().len(), usize::from(made));
+        }
+    }
+
+    /// A put that waits for the upstream to open its op again is made once on
+    /// the upstream name a pvlist moves it to meanwhile, and never on the old
+    /// one; it is refused when that name is of another type. The put log names
+    /// the upstream it was sent to, and no other.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_put_waiting_for_its_reopened_op_follows_the_pvlist() {
+        for (moved_to, made) in [("NEW", true), ("TEXT", false)] {
+            let (upstream, _us, mut src) = late_ops(1);
+            let log = tempfile::NamedTempFile::new().unwrap();
+            src.putlog = Some(Arc::new(PutLog::new(log.path().to_owned())));
+            let trapped = "ASG(DEFAULT) {\n RULE(1, WRITE, TRAPWRITE)\n}\n";
+            src.set_acf(Some(parse_acf(trapped).unwrap())).await;
+            let list = |to: &str| pvlist(&format!("GW ALIAS {to}\n"));
+            src.set_pvlist(list("LATE"));
+            let ctx = make_ctx("h", "alice", "ca");
+            let checked = check(&src, "GW", &ctx).await;
+            let mut op = src
+                .open_put(checked.clone(), double_desc(), ctx.clone())
+                .await
+                .expect("alice's op opens")
+                .expect("a session of its own");
+            let mut evicted = Vec::new();
+            src.identities.pool.lock().evict_idle(1, &mut evicted);
+            close_evicted(evicted);
+
+            let call = tokio::spawn(async move {
+                let (value, changed) = nt_double(5.0);
+                op.put(checked, changed, &value, ctx).await
+            });
+            upstream.asked_reaches(2).await;
+            src.set_pvlist(list(moved_to));
+            let ended = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET / 2, call)
+                .await
+                .expect("the put still waits for the old upstream")
+                .unwrap();
+            if made {
+                ended.expect("the new upstream takes it");
+                assert_eq!(*upstream.made.lock(), [moved_to]);
+            } else {
+                let refused = ended.expect_err("the new upstream is of another type");
+                assert!(refused.message.contains("is not this op's"), "{refused:?}");
+                assert!(upstream.made.lock().is_empty());
+            }
+            let logged = std::fs::read_to_string(log.path()).unwrap();
+            let targets: Vec<_> = logged
+                .lines()
+                .map(|line| line.split_once(" GW as ").expect("a GW line").1)
+                .collect();
+            let sent: &[&str] = if made { &["NEW -> double = 5"] } else { &[] };
+            assert_eq!(targets, sent);
+        }
+    }
+
+    /// The operations a source sends upstream, each once.
+    #[cfg(tokio_backend)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Sent {
+        Get,
+        GetValue,
+        BareGet,
+        Put,
+        BarePut,
+        PutOp,
+        Rpc,
+        BareRpc,
+    }
+
+    #[cfg(tokio_backend)]
+    impl Sent {
+        async fn through(
+            self,
+            src: &GatewayChannelSource,
+            checked: AccessChecked,
+            ctx: ChannelContext,
+        ) -> Result<(), OpError> {
+            let name = checked.pv_name().clone();
+            let (value, changed) = nt_double(5.0);
+            let desc = value.descriptor();
+            match self {
+                Self::Get => src.try_read_flat_checked(checked, ctx).await.map(drop),
+                Self::GetValue => (src.get_value_checked(checked, ctx).await.map(drop))
+                    .ok_or_else(OpError::not_found),
+                Self::BareGet => {
+                    (src.get_value(name.as_bytes()).await.map(drop)).ok_or_else(OpError::not_found)
+                }
+                Self::Put => src.put_value_checked(checked, value, ctx).await,
+                Self::BarePut => src.put_value(name.as_bytes(), value).await,
+                Self::PutOp => {
+                    let op = src.open_put(checked.clone(), double_desc(), ctx.clone());
+                    match op.await? {
+                        Some(mut op) => op.put(checked, changed, &value, ctx).await,
+                        None => {
+                            let desc = double_desc();
+                            src.put_delta_checked(checked, desc, changed, &value, ctx)
+                                .await
+                        }
+                    }
+                }
+                Self::Rpc => (src.rpc_checked(checked, desc, value, ctx).await).map(drop),
+                Self::BareRpc => (src.rpc(name.as_bytes(), desc, value).await).map(drop),
+            }
+        }
+
+        fn reads(self) -> bool {
+            matches!(self, Self::Get | Self::GetValue | Self::BareGet)
+        }
+    }
+
+    /// A reload while an operation waits, and the upstream PV the operation
+    /// is then made on, if on any.
+    #[cfg(tokio_backend)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Reloaded {
+        Ungranted,
+        Granted,
+        Unserved,
+        Moved,
+    }
+
+    #[cfg(tokio_backend)]
+    impl Reloaded {
+        const ALL: [Self; 4] = [Self::Ungranted, Self::Granted, Self::Unserved, Self::Moved];
+
+        /// `src` serving `GW` as `upstream`, every put logged in `log`.
+        async fn before(src: &mut GatewayChannelSource, upstream: &str, log: &std::path::Path) {
+            src.putlog = Some(Arc::new(PutLog::new(log.to_owned())));
+            src.set_acf(Some(parse_acf(Self::WRITE).unwrap())).await;
+            src.set_pvlist(pvlist(&format!("GW ALIAS {upstream}\n")));
+        }
+
+        const WRITE: &str = "ASG(DEFAULT) {\n RULE(1, WRITE, TRAPWRITE)\n}\n";
+
+        async fn reload(self, src: &GatewayChannelSource) {
+            let acf = |text| src.set_acf(Some(parse_acf(text).unwrap()));
+            match self {
+                Self::Ungranted => acf("ASG(DEFAULT) {\n RULE(1, NONE)\n}\n").await,
+                Self::Granted => acf(Self::WRITE).await,
+                Self::Unserved => src.set_pvlist(pvlist("GW DENY\n")),
+                Self::Moved => src.set_pvlist(pvlist("GW ALIAS NEW\n")),
+            }
+        }
+
+        fn target(self, upstream: &'static str) -> Option<&'static str> {
+            match self {
+                Self::Ungranted | Self::Unserved => None,
+                Self::Granted => Some(upstream),
+                Self::Moved => Some("NEW"),
+            }
+        }
+    }
+
+    /// The upstream PVs the put log names.
+    #[cfg(tokio_backend)]
+    fn logged_targets(log: &std::path::Path) -> Vec<String> {
+        let logged = std::fs::read_to_string(log).unwrap();
+        logged
+            .lines()
+            .map(|line| {
+                let target = line.split_once(" GW as ").expect("a GW line").1;
+                target.split(' ').next().unwrap().to_owned()
+            })
+            .collect()
+    }
+
+    /// An operation that waits for its upstream channel is made by the policy
+    /// in force once the channel is there: on the name the pvlist gives then,
+    /// or on none, refused while it still waits, once the ACF or the pvlist
+    /// refuses it. The put log names the upstream that got the put.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_operation_waiting_for_its_upstream_goes_by_the_policy_in_force() {
+        use Sent::*;
+        for op in [Get, GetValue, BareGet, Put, BarePut, PutOp, Rpc, BareRpc] {
+            for reloaded in Reloaded::ALL {
+                if op == BareGet && reloaded == Reloaded::Ungranted {
+                    continue; // no ACF applies to it
+                }
+                let (upstream, _us, mut src) = late_ops(0);
+                let log = tempfile::NamedTempFile::new().unwrap();
+                Reloaded::before(&mut src, "HELD", log.path()).await;
+                let ctx = make_ctx("h", "alice", "ca");
+                let checked = check(&src, "GW", &ctx).await;
+                let src = Arc::new(src);
+                let call = tokio::spawn({
+                    let src = src.clone();
+                    async move { op.through(&src, checked, ctx).await }
+                });
+                upstream.asked_reaches(1).await;
+                reloaded.reload(&src).await;
+                let target = reloaded.target("HELD");
+                if target == Some("HELD") {
+                    upstream.answers.add_permits(1);
+                }
+                let ended = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, call)
+                    .await
+                    .expect("the call still waits")
+                    .unwrap();
+                match target {
+                    Some(_) => ended.unwrap_or_else(|e| panic!("{op:?}, {reloaded:?}: {e:?}")),
+                    None => {
+                        let refused = ended.expect_err("the policy refuses it");
+                        let as_told = match op.reads() {
+                            true => refused.message == OpError::not_found().message,
+                            false => refused.kind == OpErrorKind::Denied,
+                        };
+                        assert!(as_told, "{op:?}, {reloaded:?}: {refused:?}");
+                    }
+                }
+                let made = target.into_iter().collect::<Vec<_>>();
+                assert_eq!(*upstream.made.lock(), made, "{op:?}, {reloaded:?}");
+                let logged = match op {
+                    Put | PutOp => made,
+                    _ => Vec::new(),
+                };
+                assert_eq!(logged_targets(log.path()), logged, "{op:?}, {reloaded:?}");
+            }
+        }
+    }
+
+    /// A put or RPC the upstream runs is not taken back by a reload: its
+    /// client gets the upstream's answer, and it runs once.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sent_put_or_rpc_outlives_a_reload() {
+        use Sent::*;
+        for op in [Put, BarePut, PutOp, Rpc, BareRpc] {
+            for reloaded in Reloaded::ALL {
+                let (upstream, _us, mut src) = late_ops(0);
+                let log = tempfile::NamedTempFile::new().unwrap();
+                Reloaded::before(&mut src, "SLOW", log.path()).await;
+                let ctx = make_ctx("h", "alice", "ca");
+                let checked = check(&src, "GW", &ctx).await;
+                let src = Arc::new(src);
+                let call = tokio::spawn({
+                    let src = src.clone();
+                    async move { op.through(&src, checked, ctx).await }
+                });
+                upstream.asked_reaches(1).await;
+                reloaded.reload(&src).await;
+                upstream.answers.add_permits(1);
+                epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, call)
+                    .await
+                    .expect("the call still waits")
+                    .unwrap()
+                    .unwrap_or_else(|e| panic!("{op:?}, {reloaded:?}: {e:?}"));
+                assert_eq!(*upstream.made.lock(), ["SLOW"], "{op:?}, {reloaded:?}");
+            }
+        }
+    }
+
+    /// A one-shot put the upstream runs is not reported timed out, however
+    /// short the limit on a channel's creation: it is made all the same.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_one_shot_put_waits_for_its_answer_past_the_connect_timeout() {
+        for op in [Sent::Put, Sent::BarePut] {
+            let (upstream, _us, mut src) = late_ops(0);
+            src.connect_timeout = Duration::ZERO;
+            let ctx = make_ctx("h", "alice", "ca");
+            let checked = check(&src, "SLOW", &ctx).await;
+            let call = tokio::spawn(async move { op.through(&src, checked, ctx).await });
+            upstream.asked_reaches(1).await;
+            upstream.answers.add_permits(1);
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, call)
+                .await
+                .expect("the put still waits")
+                .unwrap()
+                .unwrap_or_else(|e| panic!("{op:?}: {e:?}"));
+            assert_eq!(*upstream.made.lock(), ["SLOW"], "{op:?}");
+        }
+    }
+
+    /// An RPC whose upstream is lost while it runs there is sent again only
+    /// while the policy lets it go.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lost_rpc_the_acf_refuses_by_then_is_not_sent_again() {
+        let (upstream, us, mut src) = late_ops(0);
+        let log = tempfile::NamedTempFile::new().unwrap();
+        Reloaded::before(&mut src, "SLOW", log.path()).await;
+        let ctx = make_ctx("h", "alice", "ca");
+        let checked = check(&src, "GW", &ctx).await;
+        let src = Arc::new(src);
+        let call = tokio::spawn({
+            let src = src.clone();
+            async move { Sent::Rpc.through(&src, checked, ctx).await }
+        });
+        upstream.asked_reaches(1).await;
+        Reloaded::Ungranted.reload(&src).await;
+        drop(us);
+        let ended = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, call)
+            .await
+            .expect("the RPC still waits")
+            .unwrap();
+        let refused = ended.expect_err("the ACF refuses it");
+        assert_eq!(refused.kind, OpErrorKind::Denied, "{refused:?}");
+    }
+
+    /// A put that waits for the answer an earlier, given-up put on its op
+    /// left there goes by the policy in force once its turn comes.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_put_behind_a_dropped_one_goes_by_the_policy_in_force() {
+        for reloaded in Reloaded::ALL {
+            let (upstream, _us, mut src) = late_ops(0);
+            let log = tempfile::NamedTempFile::new().unwrap();
+            Reloaded::before(&mut src, "SLOW", log.path()).await;
+            let ctx = make_ctx("h", "alice", "ca");
+            let checked = check(&src, "GW", &ctx).await;
+            let mut op = src
+                .open_put(checked.clone(), double_desc(), ctx.clone())
+                .await
+                .expect("alice's op opens")
+                .expect("a session of its own");
+            let (value, changed) = nt_double(5.0);
+            let mut dropped = op.put(checked.clone(), changed.clone(), &value, ctx.clone());
+            tokio::select! {
+                _ = &mut dropped => panic!("the upstream answered"),
+                () = upstream.asked_reaches(1) => {}
+            }
+            drop(dropped);
+
+            let mut put = op.put(checked, changed, &value, ctx);
+            let first = std::future::poll_fn(|cx| Poll::Ready(put.as_mut().poll(cx))).await;
+            assert!(first.is_pending(), "the earlier put is not answered yet");
+            reloaded.reload(&src).await;
+            let target = reloaded.target("SLOW");
+            if target == Some("SLOW") {
+                upstream.answers.add_permits(2);
+            }
+            let ended = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET / 2, put)
+                .await
+                .expect("the put still waits");
+            match target {
+                Some(_) => ended.unwrap_or_else(|e| panic!("{reloaded:?}: {e:?}")),
+                None => {
+                    let refused = ended.expect_err("the policy refuses it");
+                    assert_eq!(refused.kind, OpErrorKind::Denied, "{refused:?}");
+                }
+            }
+            let made: Vec<_> = Some("SLOW").into_iter().chain(target).collect();
+            assert_eq!(*upstream.made.lock(), made, "{reloaded:?}");
+        }
+    }
+
+    /// A put its client gives up as soon as it is sent is in the put log.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sent_put_its_client_drops_is_in_the_put_log() {
+        let (_upstream, _us, mut src) = late_ops(0);
+        let log = tempfile::NamedTempFile::new().unwrap();
+        src.putlog = Some(Arc::new(PutLog::new(log.path().to_owned())));
+        let trapped = "ASG(DEFAULT) {\n RULE(1, WRITE, TRAPWRITE)\n}\n";
+        src.set_acf(Some(parse_acf(trapped).unwrap())).await;
+        let ctx = make_ctx("h", "alice", "ca");
+        let checked = check(&src, "NEW", &ctx).await;
+        let mut op = src
+            .open_put(checked.clone(), double_desc(), ctx.clone())
+            .await
+            .expect("alice's op opens")
+            .expect("a session of its own");
+        let (value, changed) = nt_double(5.0);
+        let mut put = op.put(checked, changed, &value, ctx);
+        let first = std::future::poll_fn(|cx| Poll::Ready(put.as_mut().poll(cx))).await;
+        assert!(first.is_pending(), "the upstream's answer takes a turn");
+        drop(put);
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !std::fs::read_to_string(log.path())
+            .unwrap()
+            .ends_with("NEW as NEW -> double = 5\n")
+        {
+            assert!(Instant::now() < deadline, "the put is not in the log");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A put keeps its identity's place in a full pool however often a pvlist
+    /// moves it while it waits.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_put_a_pvlist_moves_keeps_its_place_in_the_identity_pool() {
+        const MOVES: usize = 200;
+        let (upstream, _us, src) = late_ops(1);
+        src.set_max_upstream_identities(1);
+        src.set_pvlist(pvlist("GW ALIAS LATE\n"));
+        let ctx = make_ctx("h", "alice", "ca");
+        let checked = check(&src, "GW", &ctx).await;
+        let mut op = src
+            .open_put(checked.clone(), double_desc(), ctx.clone())
+            .await
+            .expect("alice's op opens")
+            .expect("a session of its own");
+        let mut evicted = Vec::new();
+        src.identities.pool.lock().evict_idle(1, &mut evicted);
+        close_evicted(evicted);
+        let put = tokio::spawn(async move {
+            let (value, changed) = nt_double(5.0);
+            op.put(checked, changed, &value, ctx).await
+        });
+        upstream.asked_reaches(2).await;
+
+        let moved = std::sync::atomic::AtomicBool::new(false);
+        let carol = make_ctx("h", "carol", "ca");
+        let runtime = tokio::runtime::Handle::current();
+        let taken = tokio::task::block_in_place(|| {
+            std::thread::scope(|threads| {
+                let taking = threads.spawn(|| {
+                    let _in = runtime.enter();
+                    while !moved.load(std::sync::atomic::Ordering::Relaxed) {
+                        if let Ok(lease) = src.identities.client_for(&carol) {
+                            return Some(lease);
+                        }
+                    }
+                    None
+                });
+                for n in 1..=MOVES {
+                    src.set_pvlist(pvlist(&format!("GW ALIAS LATE{n}\n")));
+                    runtime.block_on(upstream.asked_reaches(2 + n));
+                }
+                moved.store(true, std::sync::atomic::Ordering::Relaxed);
+                taking.join().unwrap()
+            })
+        });
+        assert!(taken.is_none(), "carol got alice's place");
+        src.set_pvlist(pvlist("GW ALIAS NEW\n"));
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, put)
+            .await
+            .expect("the put is made")
+            .unwrap()
+            .expect("the new upstream takes it");
+        assert_eq!(*upstream.made.lock(), ["NEW"]);
+    }
+
+    /// A type awaited from the upstream a pvlist moves the name off is the
+    /// new upstream's, though the old one answers first after the move.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_awaited_type_is_that_of_the_upstream_the_pvlist_moves_it_to() {
+        let (upstream, _us, src) = late_ops(0);
+        let src = Arc::new(src);
+        let list = |to: &str| pvlist(&format!("GW ALIAS {to}\n"));
+        src.set_pvlist(list("UNTYPED"));
+        let ctx = make_ctx("h", "alice", "ca");
+        let waiting = tokio::spawn({
+            let src = src.clone();
+            async move { src.await_introspection(b"GW", ctx).await }
+        });
+        upstream.asked_reaches(1).await;
+        src.set_pvlist(list("TEXT"));
+        upstream.answers.add_permits(1);
+        let desc = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET / 2, waiting)
+            .await
+            .expect("the type is still awaited")
+            .unwrap();
+        assert_eq!(desc, Some(late_desc("TEXT").as_ref().clone()));
+    }
+
+    /// Makes `pv` answer its first RPC only once the returned sender is used
+    /// or dropped, and every other at once. The receiver hears of the first.
+    #[cfg(tokio_backend)]
+    fn hold_first_rpc(
+        pv: &epics_pva_rs::server_native::SharedPV,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
         let (started_tx, started) = tokio::sync::oneshot::channel::<()>();
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let held = Arc::new(Mutex::new(Some((started_tx, released))));
@@ -3017,11 +4912,27 @@ ASG(LOCKED) {
                 Ok((desc, value))
             }
         });
+        (started, release)
+    }
+
+    /// With room for one named identity and alice's RPC waiting on the
+    /// upstream, the pool is full of requests in flight: carol's RPC is
+    /// refused rather than alice's client closed under it, and an anonymous
+    /// peer still puts and calls. Alice's RPC completes.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pool_full_of_requests_in_flight_refuses_a_new_user_and_serves_anonymous() {
+        let (us, pv) = writable_upstream("US:W");
+        let (started, release) = hold_first_rpc(&pv);
         let src = source_pinned_at(us.tcp_addr());
         src.set_max_upstream_identities(1);
         let (_ds, client) = serve_downstream(src);
         let (alice, carol) = (client("alice"), client("carol"));
-        let (value, _) = nt_double(1.0);
+        let anonymous = client("nobody").with_anonymous_identity(AssertedIdentity {
+            downstream_method: "anonymous".into(),
+            downstream_authority: String::new(),
+        });
+        let (value, changed) = nt_double(5.0);
         let desc = value.descriptor();
         let alices = {
             let (desc, value) = (desc.clone(), value.clone());
@@ -3032,6 +4943,12 @@ ASG(LOCKED) {
             .expect("alice's RPC never reached the upstream")
             .unwrap();
         let carols = carol.pvrpc("US:W", &desc, &value).await;
+        let called = anonymous.pvrpc("US:W", &desc, &value).await;
+        let put = match anonymous.pvput_open("US:W", None).await {
+            Ok(mut op) => op.put(&value, &changed).await.map_err(PvaError::from),
+            Err(e) => Err(e),
+        };
+        let accounts = upstream_accounts(&us);
         let _ = release.send(());
         alices
             .await
@@ -3039,6 +4956,16 @@ ASG(LOCKED) {
             .expect("alice's RPC, in flight when carol's came, completes");
         let refused = carols.expect_err("carol's RPC is refused while every identity is busy");
         assert!(refused.to_string().contains("in flight"), "{refused}");
+        called.expect("an anonymous RPC while every named identity is busy");
+        put.expect("an anonymous put while every named identity is busy");
+        assert!(accounts.iter().any(|a| a == "anonymous"), "{accounts:?}");
+        let PvField::Structure(now) = pv.current().unwrap() else {
+            panic!("not a structure");
+        };
+        assert_eq!(
+            now.get_value(),
+            Some(&epics_pva_rs::pvdata::ScalarValue::Double(5.0))
+        );
     }
 
     /// Whether searches of `name` from `peer`, made again as a client makes
@@ -3218,6 +5145,338 @@ ASG(LOCKED) {
         };
         tokio::join!(reload, between);
         assert!(check(&src, "GW:PV", &ctx).await.allows_write());
+    }
+
+    /// The newest pvlist stands whatever became of the ACF it came with: a
+    /// store still waiting for its inputs does not put its own back over a
+    /// later one, and a superseded store's is not lost with its ACF.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn the_newest_pvlist_stands_over_a_store_still_waiting() {
+        const GATED: &str = "ASG(DEFAULT) {\n INPA(gw:enable)\n RULE(1, READ)\n}\n";
+        const OPEN: &str = "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE)\n}\n";
+        let acf = |text| Some(Arc::new(parse_acf(text).unwrap()));
+        let to = |ioc| pvlist(&format!(".* ALLOW\nGW:N ALIAS {ioc}\n"));
+        for (what, later_acf, later_pvlist, upstream, writable) in [
+            ("a pvlist alone", None, to("US:NEW"), "US:NEW", false),
+            ("an ACF alone", acf(OPEN), None, "US:OLD", true),
+            ("both", acf(OPEN), to("US:NEW"), "US:NEW", true),
+        ] {
+            let (src, client) = source_reading_inputs(ENABLE_GATED_WRITE);
+            client.live_until(&["gw:enable"]).await;
+            client.sink("gw:enable").post(reading(1.0));
+            src.policy.publisher.served().await;
+
+            let policy = src.server_policy();
+            let older = policy.store(acf(GATED), to("US:OLD"));
+            if later_acf.is_some() {
+                policy.store(later_acf, later_pvlist).await;
+            } else {
+                policy.set_pvlist(later_pvlist);
+                tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+                    while client.watched().len() < 2 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the older ACF's input is subscribed");
+                client.sink("gw:enable").post(reading(1.0));
+            }
+            older.await;
+            let peer = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            assert_eq!(
+                src.upstream_name(b"GW:N", peer),
+                Some(upstream.into()),
+                "{what}: the pvlist in force"
+            );
+            let ctx = make_ctx("h", "alice", "ca");
+            assert_eq!(
+                check(&src, "GW:N", &ctx).await.allows_write(),
+                writable,
+                "{what}: the ACF in force"
+            );
+        }
+    }
+
+    /// An ACF goes into force with its own pvlist, not with one whose ACF
+    /// is still to come: a later store may be handing over just then.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_acf_goes_into_force_without_a_later_stores_pvlist() {
+        const GATED: &str = "ASG(DEFAULT) {\n INPA(gw:enable)\n RULE(1, READ)\n}\n";
+        let to = |ioc| pvlist(&format!(".* ALLOW\nGW:N ALIAS {ioc}\n"));
+        let (src, client) = source_reading_inputs(ENABLE_GATED_WRITE);
+        client.live_until(&["gw:enable"]).await;
+        client.sink("gw:enable").post(reading(1.0));
+        src.policy.publisher.served().await;
+        let ctx = make_ctx("h", "alice", "ca");
+        let in_force = async || {
+            let peer = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            let upstream = src.upstream_name(b"GW:N", peer);
+            let writable = check(&src, "GW:N", &ctx).await.allows_write();
+            (upstream.expect("a listed name"), writable)
+        };
+
+        let first = src
+            .server_policy()
+            .store(Some(Arc::new(parse_acf(GATED).unwrap())), to("US:FIRST"));
+        let second = *src.policy.stores.lock() + 1;
+        let theirs = to("US:SECOND").expect("a pvlist");
+        src.policy.waiting_pvlists.lock().push((second, theirs));
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            while client.watched().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first store's input is subscribed");
+        client.sink("gw:enable").post(reading(1.0));
+        first.await;
+        assert_eq!(in_force().await, ("US:FIRST".into(), false));
+
+        let open = "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE)\n}\n";
+        src.set_acf(Some(parse_acf(open).unwrap())).await;
+        assert_eq!(in_force().await, ("US:SECOND".into(), true));
+    }
+
+    /// A reload whose client left while it waited for its inputs is still
+    /// enforced: its ACF is the one the `INP*` watcher serves.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_store_whose_caller_left_is_still_enforced() {
+        let (src, client) = source_reading_inputs(ENABLE_GATED_WRITE);
+        client.live_until(&["gw:enable"]).await;
+        client.sink("gw:enable").post(reading(0.0));
+        let ctx = make_ctx("h", "alice", "ca");
+        write_right_becomes(&src, "GW:PV", &ctx, false).await;
+
+        let mut reload = Box::pin(src.set_acf(Some(
+            parse_acf(ENABLE_GATED_WRITE.replace("gw:enable", "gw:other")).unwrap(),
+        )));
+        tokio::select! {
+            biased;
+            () = &mut reload => panic!("the reload did not wait for its input"),
+            () = client.live_until(&["gw:other"]) => {}
+        }
+        drop(reload);
+        client.sink("gw:other").post(reading(1.0));
+        write_right_becomes(&src, "GW:PV", &ctx, true).await;
+    }
+
+    /// An ACF and its pvlist, which puts every PV in `group`: `rule` is all
+    /// the ACF grants there, but anybody may write in `writable`.
+    #[cfg(tokio_backend)]
+    fn half_of_a_reload(
+        group: &str,
+        rule: &str,
+        writable: &str,
+    ) -> (Option<Arc<AccessSecurityConfig>>, Option<Arc<PvList>>) {
+        let acf = format!(
+            "ASG(DEFAULT)\nASG({group}) {{\n{rule}\n}}\n\
+             ASG({writable}) {{\n RULE(1, READ)\n RULE(1, WRITE)\n}}\n"
+        );
+        (
+            Some(Arc::new(parse_acf(&acf).unwrap())),
+            pvlist(&format!(".* ALLOW {group}\n")),
+        )
+    }
+
+    /// A check made while reloads of an ACF and its pvlist go into force is
+    /// one of the two pairs, never the ACF of one with the pvlist of the
+    /// other, which would let anybody write.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_check_racing_a_reload_never_sees_one_half_new() {
+        const RELOADS: usize = 5_000;
+        let pairs = [
+            half_of_a_reload("READS", " RULE(1, READ)", "NOTHING"),
+            half_of_a_reload("NOTHING", " RULE(1, NONE)", "READS"),
+        ];
+        let src = make_source();
+        let policy = src.server_policy();
+        let (acf, list) = pairs[0].clone();
+        policy.store(acf, list).await;
+        let reloading = src.server_policy();
+        let reloads = tokio::spawn(async move {
+            for (acf, list) in pairs.iter().cycle().skip(1).take(RELOADS) {
+                reloading.store(acf.clone(), list.clone()).await;
+            }
+        });
+
+        let ctx = make_ctx("h", "alice", "ca");
+        let host = PolicyHost::from_peer(ctx.peer);
+        while !reloads.is_finished() {
+            assert!(!check(&src, "GW:N", &ctx).await.allows_write());
+            let tested = policy
+                .access_test(b"GW:N", &host, b"alice", &[], "ca", "")
+                .await
+                .expect("a listed name");
+            let level = match tested.asg.as_str() {
+                "READS" => AccessLevel::Read,
+                _ => AccessLevel::NoAccess,
+            };
+            assert_eq!(tested.checked.level(), level, "in {}", tested.asg);
+        }
+        reloads.await.unwrap();
+    }
+
+    /// A put or readback on an op already open upstream goes by the policy in
+    /// force, not by the one its check was made under.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_open_ops_put_checked_before_a_reload_goes_by_the_new_policy() {
+        let to = |ioc| pvlist(&format!(".* ALLOW\nGW:N ALIAS {ioc}\n"));
+        let (us, [old, new]) = writable_upstreams(["US:OLD", "US:NEW"]);
+        let src = source_pinned_at(us.tcp_addr());
+        let acf = "ASG(DEFAULT) {\n RULE(1, WRITE)\n}\nASG(SHUT) {\n RULE(1, NONE)\n}\n";
+        src.set_acf(Some(parse_acf(acf).unwrap())).await;
+        let ctx = make_ctx("127.0.0.1", "alice", "ca");
+        let value_of = |field: Option<PvField>| match field {
+            Some(PvField::Structure(s)) => s.get_field("value").cloned(),
+            other => other,
+        };
+        let double = |v| {
+            Some(PvField::Scalar(epics_pva_rs::pvdata::ScalarValue::Double(
+                v,
+            )))
+        };
+
+        for (is_put, reloaded) in [
+            (true, "US:OLD SHUT 1"),
+            (false, "US:OLD SHUT 1"),
+            (true, "US:NEW"),
+            (false, "US:NEW"),
+        ] {
+            let what = format!("put {is_put}, {reloaded}");
+            old.put(nt_double(1.0).0).unwrap();
+            new.put(nt_double(2.0).0).unwrap();
+            src.set_pvlist(to("US:OLD"));
+            let checked = check(&src, "GW:N", &ctx).await;
+            let opened = src
+                .open_put(checked.clone(), double_desc(), ctx.clone())
+                .await;
+            let mut sink = opened.expect("a PUT op").expect("a sink");
+            src.set_pvlist(to(reloaded));
+            let given = if is_put {
+                let (value, changed) = nt_double(3.0);
+                let put = sink.put(checked, changed, &value, ctx.clone()).await;
+                put.map(|()| None)
+            } else {
+                let got = sink.get(checked, ctx.clone()).await;
+                got.map(|read| value_of(Some(read.value)))
+            };
+            let moved = reloaded == "US:NEW";
+            match given {
+                Ok(got) => {
+                    assert!(moved, "{what}: went to the upstream of the old list");
+                    assert_eq!(got, if is_put { None } else { double(2.0) }, "{what}");
+                }
+                Err(refused) => {
+                    assert!(!moved, "{what}: {refused:?}");
+                    assert_eq!(refused.kind, OpErrorKind::Denied, "{what}");
+                }
+            }
+            let written = if is_put && moved { 3.0 } else { 2.0 };
+            assert_eq!(value_of(old.current()), double(1.0), "{what}: old");
+            assert_eq!(value_of(new.current()), double(written), "{what}: new");
+        }
+    }
+
+    /// An operation checked before a reload goes by the policy the reload put
+    /// in force: to the upstream PV of the new pvlist when the new ACF grants
+    /// that one, and nowhere when it does not. A monitor is left to the
+    /// channel's close.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_op_checked_before_a_reload_goes_by_the_new_policy() {
+        let double = |v| PvField::Scalar(epics_pva_rs::pvdata::ScalarValue::Double(v));
+        let value_of = |field: PvField| match field {
+            PvField::Structure(s) => s.get_field("value").cloned(),
+            other => Some(other),
+        };
+        let to = |ioc| pvlist(&format!(".* ALLOW\nGW:N ALIAS {ioc}\n"));
+        let (us, [old, new]) = writable_upstreams(["US:OLD", "US:NEW"]);
+        new.put(nt_double(2.0).0).unwrap();
+        let src = source_pinned_at(us.tcp_addr());
+        let acf = "ASG(DEFAULT) {\n RULE(1, WRITE)\n}\nASG(SHUT) {\n RULE(1, NONE)\n}\n";
+        src.set_acf(Some(parse_acf(acf).unwrap())).await;
+        let ctx = make_ctx("127.0.0.1", "alice", "ca");
+        let checked_then_reloaded = async |new| {
+            src.set_pvlist(to("US:OLD"));
+            let checked = check(&src, "GW:N", &ctx).await;
+            src.set_pvlist(to(new));
+            checked
+        };
+
+        let read = src
+            .read_checked(checked_then_reloaded("US:NEW").await, ctx.clone())
+            .await
+            .expect("a GET");
+        assert_eq!(value_of(read.value), Some(double(2.0)), "GET");
+
+        let checked = checked_then_reloaded("US:NEW").await;
+        src.put_value_checked(checked, nt_double(3.0).0, ctx.clone())
+            .await
+            .expect("a PUT");
+        assert_eq!(value_of(new.current().unwrap()), Some(double(3.0)), "PUT");
+
+        let checked = checked_then_reloaded("US:NEW").await;
+        let opened = src.open_put(checked, double_desc(), ctx.clone()).await;
+        let mut sink = opened.expect("a PUT op").expect("a sink");
+        let read = sink
+            .get(checked_then_reloaded("US:NEW").await, ctx.clone())
+            .await
+            .expect("a PUT op's GET");
+        assert_eq!(value_of(read.value), Some(double(3.0)), "GET of a PUT op");
+        let (value, changed) = nt_double(4.0);
+        let checked = checked_then_reloaded("US:NEW").await;
+        sink.put(checked, changed.clone(), &value, ctx.clone())
+            .await
+            .expect("a PUT op's PUT");
+        assert_eq!(
+            value_of(new.current().unwrap()),
+            Some(double(4.0)),
+            "PUT op"
+        );
+
+        const SHUT: &str = "US:NEW SHUT 1";
+        let read = src.read_checked(checked_then_reloaded(SHUT).await, ctx.clone());
+        assert!(read.await.is_none(), "GET");
+        let (put, _) = nt_double(5.0);
+        let checked = checked_then_reloaded(SHUT).await;
+        let refused = src
+            .put_value_checked(checked, put.clone(), ctx.clone())
+            .await;
+        assert_eq!(refused.expect_err("PUT").kind, OpErrorKind::Denied);
+        let checked = checked_then_reloaded(SHUT).await;
+        let refused = sink.put(checked, changed, &put, ctx.clone()).await;
+        assert_eq!(refused.expect_err("PUT op").kind, OpErrorKind::Denied);
+        let checked = checked_then_reloaded(SHUT).await;
+        let refused = src.rpc_checked(checked, put.descriptor(), put, ctx.clone());
+        assert_eq!(refused.await.expect_err("RPC").kind, OpErrorKind::Denied);
+        assert_eq!(value_of(new.current().unwrap()), Some(double(4.0)));
+
+        let mut monitor = src
+            .subscribe_seeded(
+                checked_then_reloaded("US:NEW").await,
+                ctx.clone(),
+                Default::default(),
+            )
+            .await
+            .expect("a MONITOR")
+            .expect("an open monitor");
+        let first = match monitor.initial {
+            Some(seed) => seed.value,
+            None => loop {
+                let next = tokio::time::timeout(fact_budget::FACT_BUDGET, monitor.updates.recv());
+                let update = next.await.expect("the first event").expect("an update");
+                if !update.rights_changed {
+                    break update.value.into_owned();
+                }
+            },
+        };
+        assert_eq!(value_of(first), Some(double(1.0)), "MONITOR");
+        assert_eq!(value_of(old.current().unwrap()), Some(double(1.0)));
     }
 
     /// The pvlist must be hot-swappable after the gateway is wrapped
@@ -3576,7 +5835,7 @@ ASG(LOCKED) {
         assert!(list.match_name(b"US:A").is_some());
         let lane = MatchLane::pva_gateway().hold();
         flood_lane(&src, peer);
-        assert!(!claimed(&src, b"US:A", peer));
+        claimed(&src, b"US:A", peer);
         assert!(
             src.cache.held_up("US:A").is_some(),
             "the decided name is not held"
@@ -3659,10 +5918,8 @@ ASG(LOCKED) {
         assert!(!src.has_pv_checked(b"US:A", ctx).await);
     }
 
-    /// A match on the lane when a reload lands answers from the list it
-    /// began on, so the CREATE it serves is told the name exists; the
-    /// channel then opens under the new list, which closes it, and the
-    /// next CREATE is refused.
+    /// A CREATE whose match is on the lane when a reload lands is decided by
+    /// the new list, and a channel opened under it all the same is closed.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_match_in_flight_across_a_reload_opens_no_channel() {
@@ -3691,14 +5948,132 @@ ASG(LOCKED) {
             .await;
         drop(lane);
         assert!(
-            create.await.unwrap(),
-            "the match answered from the list it began on"
+            !create.await.unwrap(),
+            "admitted by the list the reload replaced"
         );
 
         let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
         src.notify_channel_open(b"US:A", &ctx, &ChannelControl::new(1, tx));
         assert_eq!(closed.try_recv().ok().map(|c| c.sid()), Some(1));
         assert!(!src.has_pv_checked(b"US:A", ctx).await);
+    }
+
+    /// A CREATE the pvlist refuses is admitted when a reload allows its name
+    /// while the match is on the lane.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refusal_in_flight_across_a_reload_goes_by_the_new_list() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (upstream, _pv) = writable_upstream("US:A");
+        let src = source_pinned_at(upstream.tcp_addr());
+        src.set_pvlist(pvlist(".* ALLOW\nUS:A DENY\n"));
+        let lane = MatchLane::pva_gateway().hold();
+        let create = tokio::spawn({
+            let src = src.clone();
+            async move {
+                src.has_pv_checked(b"US:A", make_ctx("", "", "anonymous"))
+                    .await
+            }
+        });
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while lane.waiting() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the match reached the lane");
+        src.set_pvlist(pvlist(".* ALLOW\n"));
+        drop(lane);
+        assert!(
+            create.await.unwrap(),
+            "refused by the list the reload replaced"
+        );
+    }
+
+    /// An upstream's answer that comes while a reloaded list has yet to match
+    /// the name goes to no peer the list refuses the name to, nor for the
+    /// upstream it moves the name off.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_ahead_of_a_reloads_match_goes_by_the_new_list() {
+        use fact_budget::FACT_BUDGET;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        for (reloaded, given) in [
+            (".* ALLOW\nGW:N DENY\n", None),
+            ("GW:N ALIAS US:NEW\n", Some("US:NEW")),
+            ("GW:N ALIAS US:OLD\n", Some("US:OLD")),
+        ] {
+            let src = make_source();
+            src.set_pvlist(pvlist("GW:N ALIAS US:OLD\n"));
+            let (answer, answered) = tokio::sync::watch::channel(false);
+            let (asked, mut asks) = tokio::sync::mpsc::unbounded_channel();
+            let served = tokio::spawn({
+                let src = src.clone();
+                async move {
+                    let upstream = |upstream: String| {
+                        let mut answered = answered.clone();
+                        asked.send(()).unwrap();
+                        async move {
+                            answered.wait_for(|up| *up).await.ok()?;
+                            Some(upstream)
+                        }
+                    };
+                    src.policy.while_served(b"GW:N", None, upstream).await
+                }
+            });
+            asks.recv().await.expect("asks the upstream");
+            let lane = MatchLane::pva_gateway().hold();
+            src.set_pvlist(pvlist(reloaded));
+            answer.send_replace(true);
+            epics_base_rs::runtime::task::timeout(FACT_BUDGET, async {
+                while lane.waiting() == 0 && !served.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the new list is asked");
+            drop(lane);
+            assert_eq!(served.await.unwrap().as_deref(), given, "{reloaded:?}");
+        }
+    }
+
+    /// A CREATE waiting for an upstream that is away is answered by the list
+    /// a reload puts in force: admitted at the upstream it moves the name to,
+    /// refused once it denies the name.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_create_waiting_for_an_absent_upstream_follows_a_reload() {
+        use fact_budget::FACT_BUDGET;
+        for (reloaded, served) in [
+            ("GW:N ALIAS US:HERE\n", true),
+            (".* ALLOW\nGW:N DENY\n", false),
+        ] {
+            let (upstream, _pv) = writable_upstream("US:HERE");
+            let mut src = source_pinned_at(upstream.tcp_addr());
+            src.connect_timeout = 2 * FACT_BUDGET;
+            src.set_pvlist(pvlist("GW:N ALIAS US:AWAY\n"));
+            let create = tokio::spawn({
+                let src = src.clone();
+                async move {
+                    src.has_pv_checked(b"GW:N", make_ctx("", "", "anonymous"))
+                        .await
+                }
+            });
+            let answered = epics_base_rs::runtime::task::timeout(FACT_BUDGET, async {
+                while src.cache.entry_count().await == 0 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(!create.is_finished(), "answered with its upstream away");
+                src.set_pvlist(pvlist(reloaded));
+                create.await.unwrap()
+            });
+            let answered = answered.await.expect("waits on for the old upstream");
+            assert_eq!(answered, served, "{reloaded:?}");
+        }
     }
 
     /// One must-reply SEARCH of `name` from `sock` to the server listening
@@ -3902,13 +6277,16 @@ ASG(LOCKED) {
                 assert_eq!(src.upstream_of(name, Some(peer)), None, "{name:?} {served}");
                 assert_eq!(src.upstream_of(name, None), None, "{name:?} {served}");
                 assert_eq!(
-                    src.admitted(name, Some(peer)).await,
+                    src.policy.admit(name, Some(peer)).await,
                     None,
                     "{name:?} {served}"
                 );
             }
             assert!(src.upstream_of(b"A", Some(peer)).is_some(), "{served}");
-            assert!(src.admitted(b"A", Some(peer)).await.is_some(), "{served}");
+            assert!(
+                src.policy.admit(b"A", Some(peer)).await.is_some(),
+                "{served}"
+            );
         }
     }
 
@@ -4006,6 +6384,85 @@ ASG(DEFAULT) {
         );
     }
 
+    /// p4p's PUT and RPC each give their own right and reads, WRITE both, and
+    /// UNCACHED neither; the operation not granted is refused here.
+    #[epics_base_rs::epics_test]
+    async fn p4ps_put_and_rpc_rules_give_one_right_each() {
+        let src = make_source();
+        let ctx = make_ctx("h", "alice", "ca");
+        for (rules, get, put, rpc) in [
+            ("RULE(1, PUT)", true, true, false),
+            ("RULE(1, RPC)", true, false, true),
+            ("RULE(1, WRITE)", true, true, true),
+            ("RULE(1, UNCACHED)", false, false, false),
+        ] {
+            let acf = format!("ASG(DEFAULT) {{ {rules} }}");
+            let acf = parse_p4p_acf(acf, |_| Default::default()).unwrap();
+            src.set_acf(Some(acf)).await;
+            let checked = check(&src, "PV", &ctx).await;
+            let given = [Right::Get, Right::Put, Right::Rpc].map(|r| r.given_by(&checked));
+            assert_eq!(given, [get, put, rpc], "{rules}");
+            assert_eq!(checked.allows_write(), put && rpc, "{rules}");
+            let value = PvField::Scalar(epics_pva_rs::pvdata::ScalarValue::Double(1.0));
+            if !put {
+                let opened = src
+                    .open_put(checked.clone(), Arc::new(FieldDesc::Variant), ctx.clone())
+                    .await;
+                assert!(opened.unwrap().is_none(), "{rules}");
+                let refused = src
+                    .put_value_checked(checked.clone(), value.clone(), ctx.clone())
+                    .await
+                    .expect_err(rules);
+                assert_eq!(refused.message, "Put permission denied by gateway");
+            }
+            if !rpc {
+                let refused = src
+                    .rpc_checked(checked, value.descriptor(), value, ctx.clone())
+                    .await
+                    .expect_err(rules);
+                assert_eq!(refused.message, "RPC permission denied by gateway");
+            }
+        }
+    }
+
+    /// A user with PUT alone puts and one with RPC alone calls, each upstream
+    /// under their own name, and the put `TRAPWRITE` marks is logged.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_put_rule_puts_and_an_rpc_rule_calls_upstream() {
+        let (us, pv) = writable_upstream("US:W");
+        pv.on_rpc_async(|_pv, desc, value| async move { Ok((desc, value)) });
+        let mut src = source_pinned_at(us.tcp_addr());
+        let log = tempfile::NamedTempFile::new().unwrap();
+        src.putlog = Some(Arc::new(PutLog::new(log.path().to_owned())));
+        let acf = "UAG(puts) { alice }\nUAG(calls) { bob }\nASG(DEFAULT) {\n \
+                   RULE(1, PUT, TRAPWRITE) { UAG(puts) }\n RULE(1, RPC) { UAG(calls) }\n}\n";
+        let acf = parse_p4p_acf(acf, |_| Default::default()).unwrap();
+        src.set_acf(Some(acf)).await;
+
+        let alice = make_ctx("h", "alice", "ca");
+        let checked = check(&src, "US:W", &alice).await;
+        let opened = src.open_put(checked.clone(), double_desc(), alice.clone());
+        let mut op = opened.await.expect("a PUT op").expect("a sink");
+        let (value, changed) = nt_double(5.0);
+        op.put(checked, changed, &value, alice)
+            .await
+            .expect("a PUT");
+        assert_eq!(pv.current(), Some(value.clone()));
+        let logged = std::fs::read_to_string(log.path()).unwrap();
+        assert_eq!(logged.lines().count(), 1, "{logged}");
+        assert!(logged.contains("ca/alice@"), "{logged}");
+
+        let bob = make_ctx("h", "bob", "ca");
+        let checked = check(&src, "US:W", &bob).await;
+        src.rpc_checked(checked, value.descriptor(), value, bob)
+            .await
+            .expect("an RPC");
+        let mut accounts = upstream_accounts(&us);
+        accounts.sort();
+        assert_eq!(accounts, ["alice", "bob"]);
+    }
+
     /// BUG 3 regression: the ctx-less `put_value` path must apply the
     /// gateway-side ACF gate, exactly like `put_value_checked`.
     /// Pre-fix `put_value` forwarded `pvput` unconditionally, so a
@@ -4032,6 +6489,30 @@ ASG(DEFAULT) {
             err.message, "Put permission denied by gateway",
             "denial must name the gateway as enforcer: {err:?}",
         );
+    }
+
+    /// An RPC without a peer is judged as the anonymous peer: an ACF that
+    /// gives it no WRITE refuses the call, which reaches no upstream, and one
+    /// that does lets it through.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_rpc_without_a_peer_needs_the_acfs_write() {
+        let (us, pv) = writable_upstream("US:W");
+        pv.on_rpc_async(|_pv, desc, value| async move { Ok((desc, value)) });
+        let src = source_pinned_at(us.tcp_addr());
+        let call = async || {
+            let value = nt_double(5.0).0;
+            src.rpc(b"US:W", value.descriptor(), value).await
+        };
+        src.set_acf(Some(parse_acf("ASG(DEFAULT) { RULE(1, READ) }").unwrap()))
+            .await;
+        let refused = call().await.expect_err("no WRITE");
+        assert_eq!(refused.kind, OpErrorKind::Denied);
+        assert_eq!(refused.message, "RPC permission denied by gateway");
+        assert_eq!(upstream_accounts(&us), [""; 0]);
+        src.set_acf(Some(parse_acf("ASG(DEFAULT) { RULE(1, WRITE) }").unwrap()))
+            .await;
+        call().await.expect("WRITE");
     }
 
     /// BUG 3: with no ACF installed (legacy pass-through), the ctx-less
@@ -4083,6 +6564,26 @@ ASG(DEFAULT) {
             rx.is_none(),
             "raw subscribe must be denied for a NoAccess peer"
         );
+    }
+
+    /// A monitor whose check a reload made stale before its open started to
+    /// wait: refused, and nothing asked of the upstream, on both paths.
+    #[epics_base_rs::epics_test]
+    async fn a_monitor_checked_before_a_reload_does_not_wait_for_what_it_denies() {
+        let src = make_source();
+        src.set_pvlist(pvlist(".* ALLOW\n"));
+        let ctx = make_ctx("", "", "anonymous");
+        let checked = check(&src, "PV", &ctx).await;
+        src.set_pvlist(pvlist(".* ALLOW\nPV DENY\n"));
+        let opened = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            let raw = src.subscribe_raw_seeded(checked.clone(), ctx.clone(), Default::default());
+            let raw = raw.await.unwrap().is_some();
+            let decoded = src.subscribe_seeded(checked, ctx, Default::default());
+            (raw, decoded.await.unwrap().is_some())
+        });
+        assert_eq!(opened.await.expect("it waits"), (false, false));
+        assert_eq!(src.cache.entry_count().await, 0);
+        assert_eq!(src.live_subscribers(), 0);
     }
 
     /// a downstream peer authenticating with `x509` cannot be
@@ -4256,26 +6757,7 @@ ASG(DEFAULT) {
             "pool must not exceed cap=2 after a third distinct identity; got {pool_len}"
         );
 
-        // bob (LRU) must be gone; alice and charlie must be present.
-        {
-            let pool = src.identities.pool.lock();
-            assert!(
-                !pool
-                    .slots
-                    .contains_key(&UpstreamIdentityKey::from_ctx(&bob)),
-                "bob (LRU) must be evicted"
-            );
-            assert!(
-                pool.slots
-                    .contains_key(&UpstreamIdentityKey::from_ctx(&alice)),
-                "alice (MRU) must be retained"
-            );
-            assert!(
-                pool.slots
-                    .contains_key(&UpstreamIdentityKey::from_ctx(&charlie)),
-                "charlie (newest) must be retained"
-            );
-        }
+        assert_eq!(pooled(&src), ["alice", "charlie"], "bob is the LRU");
     }
 
     /// Regression: the reported upstream-identity cap must
@@ -4319,7 +6801,7 @@ ASG(DEFAULT) {
         );
     }
 
-    /// The identities the pool holds.
+    /// The accounts the pool holds.
     fn pooled(src: &GatewayChannelSource) -> Vec<String> {
         let mut held: Vec<String> = src
             .identities
@@ -4327,7 +6809,7 @@ ASG(DEFAULT) {
             .lock()
             .slots
             .keys()
-            .map(|key| key.account.to_string())
+            .map(|identity| identity.account.to_string())
             .collect();
         held.sort();
         held
@@ -4357,9 +6839,344 @@ ASG(DEFAULT) {
         assert!(Arc::ptr_eq(&alice.client, &again.client));
     }
 
+    /// `src` with its users' connections counted by `users`.
+    fn counted_by(mut src: GatewayChannelSource, users: &'static Users) -> GatewayChannelSource {
+        src.identities = UpstreamIdentities::new(src.cache.clone(), users);
+        src
+    }
+
+    fn leased(src: &GatewayChannelSource, account: &str) -> UpstreamLease {
+        let user = make_ctx("h", account, "ca");
+        src.identities.client_for(&user).unwrap()
+    }
+
+    /// An identity's client goes once its last request ended [`GONE_AFTER`]
+    /// ago, not before, and not while a request or a PUT op of it is open.
+    #[epics_base_rs::epics_test]
+    async fn an_identity_is_gone_a_while_after_its_last_request() {
+        let src = make_source();
+        let _in_flight = leased(&src, "alice");
+        let op = leased(&src, "bob").user().unwrap().put_ops.clone();
+        let carol = leased(&src, "carol");
+        let begun = Instant::now();
+        while Instant::now() == begun {
+            std::hint::spin_loop();
+        }
+        drop(carol);
+        let sweep_gone_after = |since| {
+            let at = epics_base_rs::runtime::time::deadline_after(since, GONE_AFTER);
+            let gone = src.identities.pool.lock().sweep(at);
+            close_evicted(gone);
+            pooled(&src)
+        };
+        let ended = Instant::now();
+        assert_eq!(sweep_gone_after(begun), ["alice", "bob", "carol"]);
+        assert_eq!(sweep_gone_after(ended), ["alice", "bob"]);
+        drop(op);
+        assert_eq!(sweep_gone_after(ended), ["alice"]);
+    }
+
+    async fn all_gone(src: &GatewayChannelSource) {
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !pooled(src).is_empty() {
+            assert!(Instant::now() < deadline, "still held: {:?}", pooled(src));
+            epics_base_rs::runtime::task::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// The pool is swept while it has an identity, again after it was empty.
+    #[epics_base_rs::epics_test]
+    async fn identities_gone_are_closed_without_another_request() {
+        let src = make_source();
+        src.identities.pool.lock().gone_after = Duration::from_millis(15);
+        for _ in 0..2 {
+            drop((leased(&src, "alice"), leased(&src, "bob")));
+            all_gone(&src).await;
+        }
+    }
+
+    /// At the connection limit, which all pools share, a user's op closes the
+    /// client of the user idle the longest, passing over one without a
+    /// connection. When every one is in use the op is refused, and none of an
+    /// anonymous peer is. One user's ops to servers yet unknown count as one.
+    #[epics_base_rs::epics_test]
+    async fn a_user_over_the_connection_limit_takes_the_longest_idle_ones_or_is_refused() {
+        static TWO: Users = Users::new(Descriptors::limited(|| Some(2)));
+        let (one, other) = (
+            counted_by(make_source(), &TWO),
+            counted_by(make_source(), &TWO),
+        );
+        drop(leased(&other, "unconnected"));
+        let (alice, bob) = (leased(&other, "alice"), leased(&one, "bob"));
+        let alices = ["X", "Y", "Z"].map(|name| alice.room(name).unwrap());
+        let _bobs = bob.room("X").unwrap();
+        let carol = leased(&one, "carol");
+        let refused = carol.room("X").err().expect("each connection is in use");
+        assert!(
+            refused.to_string().contains("no upstream connection"),
+            "{refused}"
+        );
+        assert!(one.identities.anonymous().room("X").unwrap().is_none());
+
+        // Counted still, as the connection her op would have made.
+        std::mem::forget(alices);
+        drop(alice);
+        let _carols = carol.room("X").unwrap().expect("alice's");
+        assert_eq!(pooled(&other), ["unconnected"]);
+        assert_eq!(pooled(&one), ["bob", "carol"]);
+        assert!(leased(&other, "dave").room("X").is_err());
+    }
+
+    /// The connection a user's client goes on making for an op that gave up
+    /// counts until the client is closed: another user's op has it only then.
+    #[epics_base_rs::epics_test]
+    async fn a_connection_in_the_making_counts_after_its_op_gave_up() {
+        use futures_util::future::{Either, select};
+        static ONE: Users = Users::new(Descriptors::limited(|| Some(1)));
+        // It takes the connection and never speaks.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let src = counted_by(source_pinned_at(server.local_addr().unwrap()), &ONE);
+        let (alice, bob) = (leased(&src, "alice"), leased(&src, "bob"));
+        let dialed = async {
+            loop {
+                if let Ok((socket, _)) = server.accept() {
+                    return socket;
+                }
+                epics_base_rs::runtime::task::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        let open = OpenPut::open(&alice, "X".to_owned(), None);
+        let socket = match select(Box::pin(open), Box::pin(dialed)).await {
+            Either::Left((opened, _)) => panic!("opened: {:?}", opened.err()),
+            Either::Right((socket, _)) => socket,
+        };
+        assert!(bob.room("X").is_err(), "alice's is in the making");
+
+        drop(alice);
+        assert!(bob.room("X").unwrap().is_some());
+        socket.set_nonblocking(true).unwrap();
+        let mut said = [0; 512];
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !matches!(std::io::Read::read(&mut &socket, &mut said), Ok(0)) {
+            assert!(Instant::now() < deadline, "alice's client is closed");
+            epics_base_rs::runtime::task::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// A connection lost since it was counted is another user's to make,
+    /// though its user has a request running and no sweep has come.
+    #[epics_base_rs::epics_test]
+    async fn a_lost_connection_is_given_to_another_user() {
+        static ONE: Users = Users::new(Descriptors::limited(|| Some(1)));
+        let src = counted_by(make_source(), &ONE);
+        let (alice, bob) = (leased(&src, "alice"), leased(&src, "bob"));
+        alice.room("X").unwrap().unwrap().ended();
+        let lost = SocketAddr::from(([127, 0, 0, 1], 1));
+        alice.user().unwrap().share.count(|| vec![lost]);
+        assert!(bob.room("X").unwrap().is_some());
+    }
+
+    /// An op that failed leaves no connection in the making, one that timed
+    /// out may.
+    #[epics_base_rs::epics_test]
+    async fn only_an_op_that_timed_out_leaves_its_connection_in_the_making() {
+        static ONE: Users = Users::new(Descriptors::limited(|| Some(1)));
+        let src = counted_by(make_source(), &ONE);
+        let (alice, bob) = (leased(&src, "alice"), leased(&src, "bob"));
+        let failing = |with: PvaError| alice.opened("X", async { Err::<(), _>(with) });
+        failing(PvaError::Disconnected).await.unwrap_err();
+        bob.room("X").unwrap().unwrap().ended();
+        failing(PvaError::Timeout).await.unwrap_err();
+        assert!(bob.room("X").is_err());
+    }
+
+    /// The PUT ops of a user on their way to one server count as the one
+    /// connection they share, however many and whatever their PVs: another
+    /// user's idle client is not closed for them, and neither that user's ops
+    /// nor a third's are refused.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ops_of_one_user_to_one_server_count_as_one_connection() {
+        static THREE: Users = Users::new(Descriptors::limited(|| Some(3)));
+        const LATE: [&str; 5] = ["LATE:0", "LATE:1", "LATE:2", "LATE:3", "LATE:4"];
+        let (upstream, us, src) = late_ops(0);
+        let src = counted_by(src, &THREE);
+        for pv in LATE {
+            let admitted = src.cache.admit_connection(pv, fact_budget::FACT_BUDGET);
+            admitted.await.expect("the upstream has it");
+        }
+        let open = |user: &str, pv: &'static str| {
+            let (src, ctx) = (src.clone(), make_ctx("h", user, "ca"));
+            tokio::spawn(async move {
+                let checked = check(&src, pv, &ctx).await;
+                let opened = src.open_put(checked, double_desc(), ctx).await;
+                opened.map(|op| op.expect("a session of its own"))
+            })
+        };
+        drop(open("bob", "PV").await.unwrap().expect("bob's op"));
+        let alices = LATE.map(|pv| open("alice", pv));
+        upstream.asked_reaches(LATE.len()).await;
+        assert_eq!(pooled(&src), ["alice", "bob"]);
+        let _in_use = ["bob", "carol"].map(|user| leased(&src, user));
+        drop(open("bob", "PV").await.unwrap().expect("bob's next op"));
+        drop(open("carol", "PV").await.unwrap().expect("carol's op"));
+        assert!(open("dave", "PV").await.unwrap().is_err(), "a fourth user");
+        // The gateway has no channel to `PV` that tells its server.
+        drop(open("bob", "PV").await.unwrap().expect("bob's third op"));
+
+        upstream.answers.add_permits(LATE.len());
+        for opened in alices {
+            opened.await.unwrap().expect("each of alice's ops opens");
+        }
+        let of_alice = |account: &String| account == "alice";
+        let accounts = upstream_accounts(&us);
+        assert_eq!(accounts.iter().filter(|a| of_alice(a)).count(), 1);
+    }
+
+    /// A PUT op whose server restarted makes no connection of its own while
+    /// other users have all there are: its next put is refused unmade, and the
+    /// one after they left is made.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_put_op_whose_server_restarted_connects_only_when_there_is_room() {
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+        static ONE: Users = Users::new(Descriptors::limited(|| Some(1)));
+        let held = named_port::HeldPort::tcp();
+        let serve = || {
+            let (source, pv) = (SharedSource::new(), SharedPV::build_mailbox());
+            pv.open(double_desc().as_ref().clone(), nt_double(1.0).0)
+                .unwrap();
+            source.add("US:W", pv.clone());
+            let config = PvaServerConfig {
+                tcp_port: held.port,
+                ..PvaServerConfig::isolated()
+            };
+            (PvaServer::start(Arc::new(source), config).unwrap(), pv)
+        };
+        let addr = SocketAddr::from(([127, 0, 0, 1], held.port));
+        let src = counted_by(source_pinned_at(addr), &ONE);
+        // No sweep counts the connections for bob.
+        src.identities.pool.lock().gone_after = Duration::from_secs(3600);
+        let (first, _) = serve();
+        let ctx = make_ctx("h", "alice", "ca");
+        let checked = check(&src, "US:W", &ctx).await;
+        let opened = src.open_put(checked.clone(), double_desc(), ctx.clone());
+        let mut op = opened.await.unwrap().expect("a session of its own");
+        let (value, changed) = nt_double(5.0);
+        let (_alice_in_use, bob) = (leased(&src, "alice"), leased(&src, "bob"));
+        assert!(bob.room("US:W").is_err(), "alice has the connection");
+
+        drop(first);
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let bobs = loop {
+            match bob.room("US:W") {
+                Ok(bobs) => break bobs,
+                Err(e) => assert!(Instant::now() < deadline, "alice's is lost: {e}"),
+            }
+            epics_base_rs::runtime::task::sleep(Duration::from_millis(2)).await;
+        };
+        let (us, pv) = serve();
+        let admitted = (src.cache).admit_connection("US:W", fact_budget::FACT_BUDGET);
+        admitted.await.expect("the gateway finds the new server");
+        let refused = op
+            .put(checked.clone(), changed.clone(), &value, ctx.clone())
+            .await
+            .expect_err("a put without a connection");
+        assert!(
+            refused.to_string().contains("no upstream connection"),
+            "{refused}"
+        );
+        assert!(!upstream_accounts(&us).contains(&"alice".to_owned()));
+        assert_eq!(pv.current(), Some(nt_double(1.0).0));
+
+        bobs.unwrap().ended();
+        op.put(checked, changed, &value, ctx)
+            .await
+            .expect("alice's put once there is room");
+        assert_eq!(pv.current(), Some(value));
+    }
+
+    /// Two users with one connection between them, whose clients close all the
+    /// while: each put that was answered well reached the upstream once, in
+    /// order and as its user's, and no other did.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn puts_while_clients_close_are_made_once_and_as_their_user() {
+        static ONE: Users = Users::new(Descriptors::limited(|| Some(1)));
+        let (upstream, _us, src) = late_ops(0);
+        let src = counted_by(src, &ONE);
+        src.identities.pool.lock().gone_after = Duration::from_millis(3);
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let putting = ["alice", "bob"].map(|user| {
+            let src = src.clone();
+            tokio::spawn(async move {
+                let ctx = make_ctx("h", user, "ca");
+                let checked = check(&src, "PV", &ctx).await;
+                let mut made = Vec::new();
+                let mut refused = 0;
+                while made.len() < 60 {
+                    assert!(Instant::now() < deadline, "{user} made {}", made.len());
+                    let opened = src.open_put(checked.clone(), double_desc(), ctx.clone());
+                    let Ok(Some(mut op)) = opened.await else {
+                        refused += 1;
+                        tokio::task::yield_now().await;
+                        continue;
+                    };
+                    for _ in 0..3 {
+                        let (value, changed) = nt_double((made.len() + refused) as f64);
+                        match op.put(checked.clone(), changed, &value, ctx.clone()).await {
+                            Ok(()) => made.push((user.to_string(), value)),
+                            Err(_) => refused += 1,
+                        }
+                        // not-a-wait: pacing, so that clients expire between puts
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
+                made
+            })
+        });
+        for putting in putting {
+            let made = putting.await.unwrap();
+            let user = &made[0].0;
+            let mut arrived = upstream.puts.lock().clone();
+            arrived.retain(|(account, _)| account == user);
+            assert_eq!(arrived, made);
+        }
+        all_gone(&src).await;
+    }
+
+    /// A user who left gives their upstream connection back, one with a PUT
+    /// op open keeps it, and one who comes back has a new one.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_user_who_left_has_no_upstream_connection() {
+        let (us, _pv) = writable_upstream("US:W");
+        let src = source_pinned_at(us.tcp_addr());
+        src.identities.pool.lock().gone_after = Duration::from_millis(60);
+        let (_ds, client) = serve_downstream(src);
+        let bob = client("bob");
+        let mut bobs = bob.pvput_open("US:W", None).await.expect("bob's op");
+        for _ in 0..2 {
+            let (value, changed) = nt_double(5.0);
+            let alice = client("alice");
+            let mut op = alice.pvput_open("US:W", None).await.expect("alice's op");
+            op.put(&value, &changed).await.expect("alice's put");
+            assert!(upstream_accounts(&us).iter().any(|a| a == "alice"));
+            drop(op);
+            let deadline =
+                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while upstream_accounts(&us).iter().any(|a| a == "alice") {
+                assert!(Instant::now() < deadline, "alice's connection is kept");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(upstream_accounts(&us).iter().any(|a| a == "bob"));
+            bobs.put(&value, &changed).await.expect("bob's put");
+        }
+    }
+
     /// A full pool whose every identity has a lease alive refuses a new
-    /// identity at once and keeps the busy ones; an anonymous peer, which
-    /// takes no slot, is still served.
+    /// identity at once and keeps the busy ones.
     #[tokio::test]
     async fn a_full_pool_of_leased_identities_refuses_a_new_one_at_once() {
         let src = make_source();
@@ -4372,14 +7189,43 @@ ASG(DEFAULT) {
             .identities
             .client_for(&make_ctx("h", "carol", "ca"))
             .err()
-            .expect("carol is refused");
+            .expect("a new identity is refused");
         assert!(refused.to_string().contains("in flight"), "{refused}");
         assert_eq!(pooled(&src), ["alice"]);
-        let anonymous = src
-            .identities
-            .client_for(&make_ctx("h", "", "anonymous"))
-            .unwrap();
-        assert!(Arc::ptr_eq(&anonymous.client, &src.identities.base));
+    }
+
+    /// Every peer without an account of its own, from any host, and every
+    /// call without a peer share one client, which is not the gateway's own.
+    /// It takes no slot of the pool, and neither a full pool nor a shrunk
+    /// one replaces it.
+    #[tokio::test]
+    async fn anonymous_peers_share_one_client_that_is_not_the_gateways() {
+        let src = make_source();
+        let anonymous = src.identities.anonymous().client.clone();
+        assert!(!Arc::ptr_eq(&anonymous, src.identities.cache.client()));
+        for (host, account, method) in [
+            ("h1", "anonymous", "anonymous"),
+            ("h2", "", "anonymous"),
+            ("h3", "", "ca"),
+        ] {
+            let peer = src
+                .identities
+                .client_for(&make_ctx(host, account, method))
+                .unwrap();
+            assert!(
+                Arc::ptr_eq(&anonymous, &peer.client),
+                "{host} {account} {method}"
+            );
+        }
+        assert!(pooled(&src).is_empty());
+        for account in ["alice", "bob"] {
+            src.identities
+                .client_for(&make_ctx("h", account, "ca"))
+                .unwrap();
+        }
+        src.set_max_upstream_identities(1);
+        assert_eq!(pooled(&src), ["bob"]);
+        assert!(Arc::ptr_eq(&anonymous, &src.identities.anonymous().client));
     }
 
     /// An identity whose last lease ends is idle, and the next new identity
@@ -4554,7 +7400,8 @@ ASG(DEFAULT) {
 
         /// The list `src` enforces.
         fn list_of(src: &GatewayChannelSource) -> Arc<PvList> {
-            src.policy.pvlist.load_full().expect("the model's pvlist")
+            let access = src.policy.access.load();
+            access.map().list.clone().expect("the model's pvlist")
         }
 
         /// SEARCH every name searched so far from every requester, each

@@ -2198,6 +2198,12 @@ pub enum ProcessAction {
         value: EpicsValue,
     },
 
+    /// A [`Self::WriteDbLink`] of an external link that does not know its
+    /// target's type yet: the framework asks
+    /// [`Record::typed_output_buffer`] for every type the target can have,
+    /// and the put takes the one it meets.
+    WriteDbLinkByTarget { link_field: &'static str },
+
     /// A [`Self::WriteDbLink`] whose failure is C's `if (status) return
     /// status;`: `process()` returns the put's status there, and the cycle
     /// runs no further action, alarm commit, monitor or forward link. `pact`

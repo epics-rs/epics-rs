@@ -18,16 +18,19 @@ use crate::client::PvaClient;
 use crate::client_native::context::ConnectHandle;
 use crate::client_native::ops_v2::{
     MonitorEvent, MonitorEventMask, OpLife, PutLeaf, PutOp, PutSent, effective_typed_put_path,
+    field_desc_at_path,
 };
 use crate::error::{PvaError, PvaResult};
 use crate::proto::BitSet;
 use crate::pv_request::PvRequestExpr;
-use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarValue};
+use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 use epics_base_rs::runtime::background::{
     CallbackBody, CallbackCell, CallbackHandle, CallbackPriority,
 };
 use epics_base_rs::runtime::task::{self, TaskAbortHandle};
-use epics_base_rs::server::database::{LinkRead, LinkRef, LinkSerial, PutAdmission};
+use epics_base_rs::server::database::{
+    LinkDbfType, LinkRead, LinkRef, LinkSerial, LinkShape, PutAdmission, PutForms,
+};
 
 use super::config::{ProcMode, PvaLinkConfig};
 
@@ -698,9 +701,10 @@ impl Wrote {
         (!self.is_forward()).then(|| Place::of(intro, &self.field))?
     }
 
-    /// Assign it to `put` at its [`Self::place`] there: the bits assigned.
+    /// Assign it to `put` at its [`Self::place`] there: the bits assigned,
+    /// or `None` where its record puts nothing to a target of that type.
     fn assign(&self, at: &Place, put: &mut impl PutWire) -> Option<PvaResult<BitSet>> {
-        let leaf = self.put.value.leaf()?;
+        let leaf = self.put.value.leaf(put.intro(), &at.path)?;
         Some(put.assign(&at.path, &leaf))
     }
 }
@@ -910,8 +914,9 @@ struct Filled {
     forward: bool,
     /// A value goes back as the readback or another DATA has it.
     goes_back: bool,
-    /// The links whose own value did not convert, and why.
-    unconverted: Vec<(LinkSerial, PvaError)>,
+    /// The links with no value for the target: theirs did not convert, or
+    /// `Ok` where the record puts none.
+    unput: Vec<(LinkSerial, PvaResult<()>)>,
 }
 
 impl Next<'_> {
@@ -964,7 +969,7 @@ impl Next<'_> {
             c.lay(put);
             present.union_with(&c.bits);
         }
-        let (carries, unconverted) = assign_writes(&going, again(), put);
+        let (carries, unput) = assign_writes(&going, again(), put);
         let (mut writes, mut marks) = (BitSet::new(), BitSet::new());
         for c in &carries {
             writes.union_with(&c.bits);
@@ -988,7 +993,7 @@ impl Next<'_> {
             returns,
             forward,
             goes_back: !back.is_empty(),
-            unconverted,
+            unput,
         }
     }
 }
@@ -1273,12 +1278,14 @@ impl Outbox {
         };
         let filled = loop {
             let filled = next.fill(&target, &mut put);
-            if filled.unconverted.is_empty() {
+            if filled.unput.is_empty() {
                 break filled;
             }
-            for (link, why) in filled.unconverted {
-                put_error(pv_name, &why);
-                self.end_taken(&[link], Err(why));
+            for (link, end) in filled.unput {
+                if let Err(why) = &end {
+                    put_error(pv_name, why);
+                }
+                self.end_taken(&[link], end);
             }
             next = match self.next(op) {
                 Some(next) => next,
@@ -1554,23 +1561,24 @@ fn mark_members(desc: &FieldDesc, at: usize, marks: &mut BitSet) {
 
 /// Assign `going`, in write order, and beneath them what of `again` they
 /// leave to `put`: a newer one goes over what it has in common with an
-/// older. The values assigned, and the links of `going` whose own did not
-/// convert, but for one whose field a newer one took.
+/// older. The values assigned, and the links of `going` without one
+/// ([`Filled::unput`]), but for one whose field a newer one took.
 fn assign_writes<'a>(
     going: &[(LinkSerial, &Write, Place)],
     again: impl Iterator<Item = &'a Carried>,
     put: &mut impl PutWire,
-) -> (Vec<Carried>, Vec<(LinkSerial, PvaError)>) {
+) -> (Vec<Carried>, Vec<(LinkSerial, PvaResult<()>)>) {
     let mut laid: Vec<(Carried, bool)> = Vec::new();
-    let mut failed: Vec<(usize, LinkSerial, PvaError)> = Vec::new();
+    let mut unput: Vec<(usize, LinkSerial, PvaResult<()>)> = Vec::new();
     for (link, w, at) in going {
         match w.wrote.assign(at, put) {
             Some(Ok(bits)) if !bits.is_empty() => {
-                failed.retain(|(bit, ..)| *bit != at.bits.start);
+                unput.retain(|(bit, ..)| *bit != at.bits.start);
                 laid.push((Carried::new(w.wrote.clone(), bits), true));
             }
-            Some(Err(e)) => failed.push((at.bits.start, *link, e)),
-            _ => {}
+            Some(Ok(_)) => {}
+            Some(Err(e)) => unput.push((at.bits.start, *link, Err(e))),
+            None => unput.push((at.bits.start, *link, Ok(()))),
         }
     }
     laid.extend(again.map(|c| (c.clone(), false)));
@@ -1592,8 +1600,11 @@ fn assign_writes<'a>(
         }
     }
     let carries = laid.into_iter().map(|(c, _)| c).collect();
-    let unconverted = failed.into_iter().map(|(_, link, e)| (link, e)).collect();
-    (carries, unconverted)
+    let unput = unput
+        .into_iter()
+        .map(|(_, link, end)| (link, end))
+        .collect();
+    (carries, unput)
 }
 
 struct Slot {
@@ -2030,14 +2041,24 @@ enum QueuedPut {
     Str(String),
     /// From [`PvaLink::write_pv_field`] — assigned into the PUT verbatim.
     Field(PvField),
+    /// From [`PvaLink::put_out_forms`] — the one for the target's type is
+    /// assigned.
+    Forms(Arc<PutForms>),
     /// From [`PvaLink::scan_forward`]: no value, its PP the request.
     Forward,
 }
 
 impl QueuedPut {
-    fn leaf(&self) -> Option<PutLeaf> {
+    /// What goes to the field at `path` of a target of type `intro`.
+    fn leaf(&self, intro: &FieldDesc, path: &str) -> Option<PutLeaf> {
         match self {
             QueuedPut::Field(f) => Some(PutLeaf::Typed(f.clone())),
+            QueuedPut::Forms(forms) => {
+                let value = forms.for_target(Some(target_shape(intro, path)))?;
+                Some(PutLeaf::Typed(crate::epics_convert::epics_to_pv_field(
+                    value,
+                )))
+            }
             QueuedPut::Str(s) => Some(PutLeaf::Str(s.clone())),
             QueuedPut::Forward => None,
         }
@@ -2538,6 +2559,20 @@ impl PvaLink {
             QueuedPut::Field(value.clone()),
         )
         .await
+    }
+
+    /// [`Self::put_out_field`] of a record that has yet to learn the type
+    /// it writes to.
+    pub(crate) async fn put_out_forms(
+        &self,
+        link: LinkRef<'_>,
+        link_cfg: &PvaLinkConfig,
+        forms: PutForms,
+        block: bool,
+    ) -> PvaLinkResult<()> {
+        let value = QueuedPut::Forms(Arc::new(forms));
+        self.stage_and_flush(Writer::Link(link), link_cfg, block, value)
+            .await
     }
 
     /// Core OUT-write path: stage `value` as `link`'s write to its `field`
@@ -3183,10 +3218,7 @@ impl PvaLink {
 
     /// [`Self::link_metadata_with`]'s DBF type and element count alone,
     /// under the same gate, allocating nothing.
-    pub fn link_shape_with(
-        &self,
-        field: &str,
-    ) -> Option<epics_base_rs::server::database::LinkShape> {
+    pub fn link_shape_with(&self, field: &str) -> Option<LinkShape> {
         if self.monitor_disconnected_stale() {
             return None;
         }
@@ -3491,9 +3523,9 @@ static NULL_FIELD: PvField = PvField::Null;
 /// The DBF type and element count of the value `field` selects from `root`
 /// ([`select_link_value`]): pvxs `pvaGetDBFtype` / `pvaGetElements` read
 /// `fld_value` (`pvxs/ioc/pvalink_lset.cpp:199-258`).
-fn link_shape_of(root: &PvField, field: &str) -> epics_base_rs::server::database::LinkShape {
+fn link_shape_of(root: &PvField, field: &str) -> LinkShape {
     let value_field = select_link_value(root, field);
-    epics_base_rs::server::database::LinkShape {
+    LinkShape {
         dbf_type: link_dbf_type(value_field),
         element_count: link_element_count(value_field),
     }
@@ -3582,6 +3614,48 @@ fn scalar_value_to_f64(v: &ScalarValue) -> Option<f64> {
     })
 }
 
+/// The shape of the target field at `path`, an [`effective_typed_put_path`]
+/// of `intro`: [`link_shape_of`] of its value, but that an array is one at
+/// any length.
+fn target_shape(intro: &FieldDesc, path: &str) -> LinkShape {
+    let names: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
+    let of_enum = match names.split_last() {
+        Some((&"index", parent)) => matches!(
+            field_desc_at_path(intro, parent),
+            Some(FieldDesc::Structure { struct_id, .. }) if struct_id == "enum_t"
+        ),
+        _ => false,
+    };
+    let (dbf_type, count) = match field_desc_at_path(intro, &names) {
+        _ if of_enum => (LinkDbfType::Enum, 1),
+        Some(FieldDesc::Scalar(t)) => (scalar_dbf_type(*t), 1),
+        Some(FieldDesc::ScalarArray(t)) => (scalar_dbf_type(*t), i64::MAX),
+        _ => (LinkDbfType::Long, 1),
+    };
+    LinkShape {
+        dbf_type: Some(dbf_type),
+        element_count: Some(count),
+    }
+}
+
+fn scalar_dbf_type(t: ScalarType) -> LinkDbfType {
+    match t {
+        ScalarType::Byte => LinkDbfType::Char,
+        ScalarType::UByte => LinkDbfType::UChar,
+        ScalarType::Short => LinkDbfType::Short,
+        ScalarType::UShort => LinkDbfType::UShort,
+        ScalarType::Int => LinkDbfType::Long,
+        ScalarType::UInt => LinkDbfType::ULong,
+        ScalarType::Long => LinkDbfType::Int64,
+        ScalarType::ULong => LinkDbfType::UInt64,
+        ScalarType::Float => LinkDbfType::Float,
+        ScalarType::Double => LinkDbfType::Double,
+        ScalarType::String => LinkDbfType::String,
+        // No DBF type: the `default:` arm of pvxs's `pvaGetDBFtype`.
+        ScalarType::Boolean => LinkDbfType::Long,
+    }
+}
+
 /// Map the cached NT value at the link's field path to a DBF type,
 /// mirroring pvxs `pvaGetDBFtype` (`pvxs/ioc/pvalink_lset.cpp:199`).
 ///
@@ -3595,31 +3669,13 @@ fn scalar_value_to_f64(v: &ScalarValue) -> Option<f64> {
 /// disconnect/no-cache case and returns no metadata at all), so it
 /// never returns `None`: `None` from the lset means "not connected",
 /// `Some(Long)` means "connected but unmappable".
-fn link_dbf_type(value_field: &PvField) -> Option<epics_base_rs::server::database::LinkDbfType> {
-    use epics_base_rs::server::database::LinkDbfType;
-
+fn link_dbf_type(value_field: &PvField) -> Option<LinkDbfType> {
     // Follow a selected union / non-empty variant to its concrete member
     // first — pvxs reads `fld_value.lookup("->")` for an Any/Union value
     // (`pvxs/ioc/pvalink_lset.cpp:278-279`). Idempotent on plain scalars/arrays.
     let value_field = value_field.deref_selected();
 
-    let from_scalar = |sv: &ScalarValue| match sv {
-        ScalarValue::Byte(_) => Some(LinkDbfType::Char),
-        ScalarValue::UByte(_) => Some(LinkDbfType::UChar),
-        ScalarValue::Short(_) => Some(LinkDbfType::Short),
-        ScalarValue::UShort(_) => Some(LinkDbfType::UShort),
-        ScalarValue::Int(_) => Some(LinkDbfType::Long),
-        ScalarValue::UInt(_) => Some(LinkDbfType::ULong),
-        ScalarValue::Long(_) => Some(LinkDbfType::Int64),
-        ScalarValue::ULong(_) => Some(LinkDbfType::UInt64),
-        ScalarValue::Float(_) => Some(LinkDbfType::Float),
-        ScalarValue::Double(_) => Some(LinkDbfType::Double),
-        ScalarValue::String(_) => Some(LinkDbfType::String),
-        // pvxs maps a boolean value through `DBF_LONG` (the
-        // `default:` arm of the `pvaGetDBFtype` switch — booleans are
-        // not a DBF type).
-        ScalarValue::Boolean(_) => Some(LinkDbfType::Long),
-    };
+    let from_scalar = |sv: &ScalarValue| Some(scalar_dbf_type(sv.scalar_type()));
 
     match value_field {
         PvField::Scalar(sv) => from_scalar(sv),
@@ -3629,23 +3685,7 @@ fn link_dbf_type(value_field: &PvField) -> Option<epics_base_rs::server::databas
             .first()
             .and_then(from_scalar)
             .or(Some(LinkDbfType::Long)),
-        PvField::ScalarArrayTyped(arr) => {
-            use crate::pvdata::ScalarType;
-            Some(match arr.scalar_type() {
-                ScalarType::Byte => LinkDbfType::Char,
-                ScalarType::UByte => LinkDbfType::UChar,
-                ScalarType::Short => LinkDbfType::Short,
-                ScalarType::UShort => LinkDbfType::UShort,
-                ScalarType::Int => LinkDbfType::Long,
-                ScalarType::UInt => LinkDbfType::ULong,
-                ScalarType::Long => LinkDbfType::Int64,
-                ScalarType::ULong => LinkDbfType::UInt64,
-                ScalarType::Float => LinkDbfType::Float,
-                ScalarType::Double => LinkDbfType::Double,
-                ScalarType::String => LinkDbfType::String,
-                ScalarType::Boolean => LinkDbfType::Long,
-            })
-        }
+        PvField::ScalarArrayTyped(arr) => Some(scalar_dbf_type(arr.scalar_type())),
         PvField::Structure(s) => {
             // NTEnum: pvxs maps a struct with an integer `index` and a
             // `choices` string array to `DBF_ENUM`.
@@ -7704,6 +7744,7 @@ mod tests {
                 QueuedPut::Str(s) => s.clone(),
                 QueuedPut::Field(f) => format!("{f:?}"),
                 QueuedPut::Forward => "forward".into(),
+                QueuedPut::Forms(forms) => format!("{forms:?}"),
             })
             .collect();
         values.sort();
@@ -7749,6 +7790,7 @@ mod tests {
                 QueuedPut::Str(s) => s.clone(),
                 QueuedPut::Field(f) => format!("{f:?}"),
                 QueuedPut::Forward => "forward".into(),
+                QueuedPut::Forms(forms) => format!("{forms:?}"),
             })
             .collect()
     }

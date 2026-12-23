@@ -10,6 +10,7 @@ use crate::types::{DbFieldType, EpicsValue, PvString, RecordName};
 
 use super::filters::ChannelName;
 use super::link_set::LinkDbfType;
+use super::link_set::QueuedValue;
 use super::processing::ProcStack;
 use super::record_lock::InFrame;
 use super::{PvDatabase, SelmKind, SelmResult, select_link_indices_ex};
@@ -344,6 +345,51 @@ fn string_chars_read(
         }
         _ => None,
     }
+}
+
+/// An external link's [`OutTarget`] while its channel has `shape`.
+fn external_target(
+    shape: Option<super::LinkShape>,
+    link_type: crate::server::record::LinkType,
+    put_admitted: bool,
+) -> OutTarget {
+    match shape {
+        // A remote channel reports the DBR type its DBF class is served as
+        // (`dbCaGetLinkDBFtype` → the channel's type): a remote `DBF_MENU` or
+        // link field arrives as `DBF_ENUM` or `DBF_STRING`.
+        Some(m) => {
+            // `dbCaGetNelements` answers both counts.
+            let n = m.element_count.unwrap_or(1).max(1);
+            OutTarget {
+                field_type: m.dbf_type.map(|t| link_dbf_to_field_type(t).dbf_code()),
+                final_field_type: m.dbf_type.map(link_dbf_to_field_type),
+                no_elements: n,
+                final_elements: n,
+                link_type,
+                put_admitted,
+            }
+        }
+        None => OutTarget {
+            link_type,
+            put_admitted,
+            ..OutTarget::UNRESOLVED
+        },
+    }
+}
+
+/// `ask`, a record's buffer switch, answered for every type the external
+/// `target` can turn out to have.
+fn out_forms(
+    target: &OutTarget,
+    ask: impl Fn(&OutTarget) -> Option<EpicsValue>,
+) -> super::PutSrc<'static> {
+    super::PutSrc::ByTarget(Box::new(super::PutForms::of(|shape| {
+        ask(&external_target(
+            shape,
+            target.link_type,
+            target.put_admitted,
+        ))
+    })))
 }
 
 /// C `dbDBRoldToDBFnew[pca->dbrType]` (`dbCa.c:672`): the link set's cached
@@ -4355,24 +4401,13 @@ impl PvDatabase {
         // C's CA link is opened before any put reaches it (`dbCaAddLink`,
         // `dbCa.c:389-405`); this one opens at its first read or put.
         self.stage_external_link_open(external);
-        let failed = match self.external_put_value(external, src) {
-            None => false,
-            Some(value) => {
-                match self.write_external_pv(
-                    src_out.link_id(frame),
-                    external,
-                    value,
-                    src_out.external_done(),
-                ) {
-                    Ok(()) => false,
-                    Err(refusal) => {
-                        refusal.report(external.name);
-                        true
-                    }
-                }
-            }
-        };
-        DbLinkWrite::untargeted(failed)
+        let put = self.put_external(
+            src_out.link_id(frame),
+            external,
+            src,
+            src_out.external_done(),
+        );
+        DbLinkWrite::untargeted(put.is_err())
     }
 
     /// The `dbPut` of C `dbDbPutValue` (`dbDbLink.c:372-380`) through `link`,
@@ -4762,22 +4797,54 @@ impl PvDatabase {
     /// What an OUT put sends over an external link. A long string is C
     /// `dbPutLinkLS`'s (`dbLink.c:525-536`), whose `dbGetLinkDBFtype` is the
     /// channel's native type, or -1 while it is down (`pcaGetCheck`,
-    /// `dbCa.c:621-631`): then nothing is put and the status is 0. A
+    /// `dbCa.c:621-631`): then C puts nothing and the status is 0. A
     /// `DBF_CHAR`/`DBF_UCHAR` channel takes the characters; any other one
     /// `DBR_STRING`.
     fn external_put_value(
         &self,
         link: crate::server::record::ExternalRef<'_>,
         src: super::field_io::PutSrc<'_>,
-    ) -> Option<EpicsValue> {
-        let takes_chars = match src {
-            super::field_io::PutSrc::LongStr(_) => matches!(
-                self.external_link_shape(link)?.dbf_type?,
-                LinkDbfType::Char | LinkDbfType::UChar
-            ),
-            _ => true,
+    ) -> Option<QueuedValue> {
+        let super::PutSrc::LongStr(chars) = &src else {
+            return Some(match src {
+                super::PutSrc::ByTarget(forms) => QueuedValue::ByTarget(forms),
+                src => src.into_value().into(),
+            });
         };
-        Some(src.into_value_for(|| takes_chars))
+        let of = |shape: Option<super::LinkShape>| {
+            Some(match shape?.dbf_type? {
+                LinkDbfType::Char | LinkDbfType::UChar => EpicsValue::CharArray(chars.clone()),
+                _ => EpicsValue::String(PvString::from(super::char_view::long_string_field_bytes(
+                    chars,
+                ))),
+            })
+        };
+        match self.external_link_shape(link) {
+            None => Some(QueuedValue::ByTarget(Box::new(super::PutForms::of(of)))),
+            shape => of(shape).map(Into::into),
+        }
+    }
+
+    /// A record's put over an external link, refused with its report made.
+    /// `Ok(false)` is C's status 0 with no callback to come.
+    fn put_external(
+        &self,
+        link: super::LinkId,
+        external: crate::server::record::ExternalRef<'_>,
+        src: super::field_io::PutSrc<'_>,
+        done: ExternalDone<'_>,
+    ) -> Result<bool, ()> {
+        let Some(value) = self.external_put_value(external, src) else {
+            return Ok(false);
+        };
+        match self.write_external_pv(link, external, value, done) {
+            Ok(()) => Ok(true),
+            Err(ExternalPutRefusal::NoPut) => Ok(false),
+            Err(refusal) => {
+                refusal.report(external.name);
+                Err(())
+            }
+        }
     }
 
     /// Write a value to an external (CA / `{pva:…}`) OUT link
@@ -4830,6 +4897,9 @@ impl PvDatabase {
     ///   Nothing is awaited here — the record's advisory write gate is
     ///   released at the end of this cycle exactly as it is for a plain put.
     ///
+    /// A `value` still open for its target's type is settled here if the link
+    /// knows it by now, else staged as it is for the link set to settle.
+    ///
     /// `done` names who the completion is reported to, and so selects the
     /// flavour: [`ExternalDone::None`] is the plain put, a put-notify chain's
     /// included; an explicit `dbCaPutLinkCallback` and a
@@ -4839,33 +4909,52 @@ impl PvDatabase {
         &self,
         link: super::LinkId,
         external: crate::server::record::ExternalRef<'_>,
-        value: EpicsValue,
+        value: QueuedValue,
         done: ExternalDone<'_>,
     ) -> Result<(), ExternalPutRefusal> {
         use super::link_put_queue::{Channel, LinkKey, PutWaiter};
 
+        let put_untyped = value.put_untyped();
         let ExternalPutGate {
             scheme,
             lref,
             connected,
-        } = self.external_put_gate(external)?;
+        } = (self.external_put_gate(external)).map_err(|refusal| {
+            if put_untyped {
+                refusal
+            } else {
+                ExternalPutRefusal::NoPut
+            }
+        })?;
+        let value = match value {
+            QueuedValue::ByTarget(forms) => match self.external_link_shape(external) {
+                None => QueuedValue::ByTarget(forms),
+                shape => (forms.for_target(shape).cloned())
+                    .ok_or(ExternalPutRefusal::NoPut)?
+                    .into(),
+            },
+            value => value,
+        };
+        let connected = connected && value.put_untyped();
         let done = if connected { done } else { ExternalDone::None };
         // `dbCaPutLinkCallback` converts into `pputNative` on the record
         // thread and returns that status (`dbCa.c:560-579`). Only a string
         // can fail to convert, so only a string is converted here; the lset
         // converts any other value when it sends it.
-        let value = if matches!(value, EpicsValue::String(_) | EpicsValue::StringArray(_)) {
-            match super::link_put_queue::find_lset(&self.inner, scheme, |lset| {
-                lset.put_native(lref)
-            }) {
-                Some((native, nelements)) => {
-                    super::link_put_convert(lref.name, value, native, nelements)
-                        .map_err(ExternalPutRefusal::Unconvertible)?
+        let value = match value {
+            QueuedValue::Chosen(value @ (EpicsValue::String(_) | EpicsValue::StringArray(_))) => {
+                match super::link_put_queue::find_lset(&self.inner, scheme, |lset| {
+                    lset.put_native(lref)
+                }) {
+                    Some((native, nelements)) => {
+                        super::link_put_convert(lref.name, value, native, nelements)
+                            .map_err(ExternalPutRefusal::Unconvertible)?
+                    }
+                    None => value,
                 }
-                None => value,
+                .into()
             }
-        } else {
-            value
+            value => value,
         };
 
         let key = LinkKey {
@@ -4892,7 +4981,8 @@ impl PvDatabase {
             // `dbCaPutLink`: staged, signalled, returned (`dbCa.c:593-595`);
             // `dbCaPutAsync` the same, with the record's callback stored.
             None if connected => Ok(()),
-            None => Err(ExternalPutRefusal::NotConnected),
+            None if put_untyped => Err(ExternalPutRefusal::NotConnected),
+            None => Err(ExternalPutRefusal::NoPut),
             // `dbCaPutLinkCallback`: the completion route. C stores the
             // callback and returns (`dbCa.c:585-595`); `putComplete`
             // (`dbCa.c:994-1012`) fires it later from the CA task. The
@@ -4975,7 +5065,7 @@ impl PvDatabase {
                     let _ = self.write_external_pv(
                         link,
                         external,
-                        EpicsValue::Short(1),
+                        EpicsValue::Short(1).into(),
                         ExternalDone::None,
                     );
                 }
@@ -5016,29 +5106,7 @@ impl PvDatabase {
         use crate::server::record::LinkType;
         let external = |link: crate::server::record::ExternalRef<'_>, link_type: LinkType| {
             let put_admitted = self.external_put_admitted(link);
-            match self.external_link_shape(link) {
-                // A remote channel reports the DBR type its DBF class is
-                // served as (`dbCaGetLinkDBFtype` → the channel's type): a
-                // remote `DBF_MENU` or link field arrives as `DBF_ENUM` or
-                // `DBF_STRING`.
-                Some(m) => {
-                    // `dbCaGetNelements` answers both counts.
-                    let n = m.element_count.unwrap_or(1).max(1);
-                    OutTarget {
-                        field_type: m.dbf_type.map(|t| link_dbf_to_field_type(t).dbf_code()),
-                        final_field_type: m.dbf_type.map(link_dbf_to_field_type),
-                        no_elements: n,
-                        final_elements: n,
-                        link_type,
-                        put_admitted,
-                    }
-                }
-                None => OutTarget {
-                    link_type,
-                    put_admitted,
-                    ..OutTarget::UNRESOLVED
-                },
-            }
+            external_target(self.external_link_shape(link), link_type, put_admitted)
         };
         match link {
             crate::server::record::ParsedLink::Db(db) => {
@@ -5183,15 +5251,47 @@ impl PvDatabase {
         link_field: &str,
         link: &crate::server::record::ParsedLink,
         staged: EpicsValue,
-    ) -> (EpicsValue, bool) {
+    ) -> (super::PutSrc<'static>, bool) {
         let target = self.resolve_out_target(link);
         let guard = rec.read();
-        (
-            guard
-                .record
-                .multi_output_buffer(link_field, staged, &target),
-            guard.record.multi_output_waits(link_field, &target),
-        )
+        let waits = guard.record.multi_output_waits(link_field, &target);
+        let src = if self.untyped_external(link, &target) {
+            out_forms(&target, |target| {
+                Some((guard.record).multi_output_buffer(link_field, staged.clone(), target))
+            })
+        } else {
+            super::PutSrc::Owned((guard.record).multi_output_buffer(link_field, staged, &target))
+        };
+        (src, waits)
+    }
+
+    /// Whether `link`, resolved to `target`, is an external one that has yet
+    /// to learn its target's type.
+    fn untyped_external(
+        &self,
+        link: &crate::server::record::ParsedLink,
+        target: &OutTarget,
+    ) -> bool {
+        target.field_type.is_none() && self.external_view(link).is_some()
+    }
+
+    /// What [`ProcessAction::WriteDbLinkByTarget`](crate::server::record::ProcessAction::WriteDbLinkByTarget)
+    /// puts on `link`: the record's
+    /// [`typed_output_buffer`](crate::server::record::Record::typed_output_buffer).
+    pub(crate) fn typed_out_buffer(
+        &self,
+        rec: InFrame<'_>,
+        link_field: &str,
+        link: &crate::server::record::ParsedLink,
+    ) -> Option<super::PutSrc<'static>> {
+        let target = self.resolve_out_target(link);
+        let guard = rec.read();
+        let ask = |target: &OutTarget| guard.record.typed_output_buffer(link_field, target);
+        if self.untyped_external(link, &target) {
+            Some(out_forms(&target, ask))
+        } else {
+            ask(&target).map(super::PutSrc::Owned)
+        }
     }
 
     /// The record's generic multi-output OUT writes — scalcout / acalcout
@@ -5291,11 +5391,10 @@ impl PvDatabase {
             let (val, waits) = if picks_buffer {
                 self.multi_out_buffer_choice(rec, link_field, &parsed, val)
             } else {
-                (val, false)
+                (super::PutSrc::Owned(val), false)
             };
             if waits {
                 let mut instance = rec.write();
-                let val = super::PutSrc::Owned(val);
                 match self.put_link_async(rec, &mut instance, link_field, &parsed, val) {
                     AsyncPutStatus::Taken => {
                         instance.enter_pact_for_output();
@@ -5312,7 +5411,7 @@ impl PvDatabase {
             let _ = self.write_out_link_value(
                 rec,
                 parsed,
-                super::PutSrc::Owned(val),
+                val,
                 OutLinkSrc {
                     field: link_field,
                     ..src
@@ -5387,23 +5486,11 @@ impl PvDatabase {
                 let Some(external) = self.external_view(&link) else {
                     return Err(DbStatus::NO_LSET);
                 };
-                match self.external_put_value(external, value) {
-                    None => Ok(()),
-                    Some(value) => {
-                        match self.write_external_pv(
-                            src.link_id(Some(src_rec)),
-                            external,
-                            value,
-                            src.external_done(),
-                        ) {
-                            Ok(()) => Ok(()),
-                            // `dbCaPutLinkCallback`'s and pvalink's `-1`.
-                            Err(refusal) => {
-                                refusal.report(external.name);
-                                Err(DbStatus::FAILED)
-                            }
-                        }
-                    }
+                let link_id = src.link_id(Some(src_rec));
+                match self.put_external(link_id, external, value, src.external_done()) {
+                    Ok(_) => Ok(()),
+                    // `dbCaPutLinkCallback`'s and pvalink's `-1`.
+                    Err(()) => Err(DbStatus::FAILED),
                 }
             }
             // C `lnkState_putValue` (`lnkState.c:153-203`) drives the named
@@ -5492,18 +5579,15 @@ impl PvDatabase {
         if let crate::server::record::ParsedLink::Db(_) = link {
             self.stage_external_link_open(external);
         }
-        let Some(value) = self.external_put_value(external, src) else {
-            return AsyncPutStatus::Done;
-        };
         let done = instance.device_done.clone();
         let link_id = super::LinkId {
             rec: rec.unframed().index(),
             field: link_field,
         };
-        match self.write_external_pv(link_id, external, value, ExternalDone::Record(&done)) {
-            Ok(()) => AsyncPutStatus::Taken,
-            Err(refusal) => {
-                refusal.report(external.name);
+        match self.put_external(link_id, external, src, ExternalDone::Record(&done)) {
+            Ok(true) => AsyncPutStatus::Taken,
+            Ok(false) => AsyncPutStatus::Done,
+            Err(()) => {
                 crate::server::recgbl::rec_gbl_set_link_alarm(&mut instance.common, link_field);
                 AsyncPutStatus::Refused
             }
@@ -8741,6 +8825,9 @@ pub(crate) enum ExternalPutRefusal {
     /// The value does not convert to the channel's native type: the
     /// conversion status `dbCaPutLinkCallback` returns, with nothing logged.
     Unconvertible(String),
+    /// C makes no put for the target's type, or none while the link has no
+    /// type: its status is 0.
+    NoPut,
 }
 
 impl ExternalPutRefusal {
@@ -8750,7 +8837,7 @@ impl ExternalPutRefusal {
         let why = match self {
             Self::NoLinkSet(scheme) => format!("no '{scheme}' link set registered for '{name}'"),
             Self::NoReactor => format!("external link '{name}' refused the write: {self}"),
-            Self::NotConnected | Self::Unconvertible(_) => return,
+            Self::NotConnected | Self::Unconvertible(_) | Self::NoPut => return,
         };
         crate::runtime::log::errlog_vprintf(format_args!(
             "OUT-link write to external PV '{name}' failed: {why}\n"
@@ -8771,6 +8858,7 @@ impl std::fmt::Display for ExternalPutRefusal {
                  can reach the network",
             ),
             Self::Unconvertible(why) => f.write_str(why),
+            Self::NoPut => f.write_str("no put for the target's type"),
         }
     }
 }

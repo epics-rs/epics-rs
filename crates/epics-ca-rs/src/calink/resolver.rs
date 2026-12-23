@@ -1523,7 +1523,10 @@ impl LinkSet for CaLinkResolver {
             return (LinkPutDone::NotIssued, Err(reason));
         }
         let issued = link.channel.put_link(|name, native, nelements| {
-            let (value, op) = value.take()?;
+            let (value, op) = value.take(LinkShape {
+                dbf_type: Some(native.into()),
+                element_count: Some(i64::from(nelements)),
+            })?;
             match link_put_convert(name, value, native, nelements) {
                 Ok(mut value) => {
                     cut_to_dbr_string(&mut value);

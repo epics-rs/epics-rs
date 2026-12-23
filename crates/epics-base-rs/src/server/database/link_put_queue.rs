@@ -69,8 +69,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::Weak;
 
-use super::link_set::{DynLinkSet, HeldValue, LinkPutDone, LinkPutOp, LinkRef, StagedValue};
-use crate::types::EpicsValue;
+use super::link_set::{
+    DynLinkSet, HeldValue, LinkPutDone, LinkPutOp, LinkRef, QueuedValue, StagedValue,
+};
 
 /// The channel an external link addresses: the scheme of the one lset it
 /// belongs to, the name that lset is addressed with, and the link itself.
@@ -225,7 +226,7 @@ pub(crate) enum PutWaiter<'a> {
 /// One link's pending value — `pca->pputNative` plus the `putType` /
 /// `putCallback` pair that names its flavour (`dbCaPvt.h:81-84`).
 struct StagedPut {
-    value: EpicsValue,
+    value: QueuedValue,
     op: LinkPutOp,
     /// `Some` only for [`LinkPutOp::Async`] — C's `CA_PUT_CALLBACK`.
     completion: Option<PutCompletion>,
@@ -627,7 +628,7 @@ impl LinkPutQueue {
     pub(crate) fn stage_put(
         &self,
         key: LinkKey,
-        value: EpicsValue,
+        value: impl Into<QueuedValue>,
         waiter: PutWaiter<'_>,
     ) -> Option<tokio::sync::oneshot::Receiver<Result<(), String>>> {
         let (op, completion, rx) = match waiter {
@@ -647,7 +648,7 @@ impl LinkPutQueue {
             ),
         };
         let staged = StagedPut {
-            value,
+            value: value.into(),
             op,
             completion,
             renewed: true,
@@ -1137,7 +1138,7 @@ impl LinkPutQueue {
 impl HeldValue for LinkPutQueue {
     /// Off its link as the put is issued: one staged from here on is another.
     /// `None` for a link removed since its turn came.
-    fn take(&self, put: u64, waits: bool) -> Option<(EpicsValue, LinkPutOp)> {
+    fn take(&self, put: u64, waits: bool) -> Option<(QueuedValue, LinkPutOp)> {
         let inner = &mut *self.inner.lock();
         let put = inner.in_flight.get_mut(&put)?;
         if put.key.channel.removed() {
@@ -1263,7 +1264,7 @@ async fn owner_loop(
                                 // Each put callback goes out: its writer
                                 // waits for its own completion.
                                 Some(LinkPutOp::Async) => match queue.take(put.turn.number, true) {
-                                    Some((value, op)) => StagedValue::new(value, op),
+                                    Some((value, op)) => StagedValue::queued(value, op),
                                     None => held(),
                                 },
                             };
@@ -1576,6 +1577,7 @@ async fn run_put(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::EpicsValue;
 
     use std::future::Future;
     use std::task::{Context, Poll, Waker};
@@ -1639,7 +1641,7 @@ mod tests {
         let (key, turn) = q.take_ready()?;
         q.start(&key, &turn)?;
         let (value, _) = q.take(turn.number, true)?;
-        Some((key, turn, value))
+        Some((key, turn, value.for_target(None)?))
     }
 
     /// Read a completion out of its receiver with no runtime at all.
@@ -1920,7 +1922,7 @@ mod tests {
 
         q.start(&a, &turn).expect("A's turn");
         let (value, _) = q.take(turn.number, true).expect("A's value");
-        assert_eq!(value, EpicsValue::Long(3));
+        assert_eq!(value.for_target(None), Some(EpicsValue::Long(3)));
         assert_eq!(coalesced(&q, &a), 1);
         assert_eq!(issue(&q).expect("ready").0, key("B"));
         assert!(q.take_ready().is_none(), "A was enqueued once");
@@ -1934,7 +1936,9 @@ mod tests {
     }
 
     fn value_of(q: &LinkPutQueue, turn: &PutTurn) -> EpicsValue {
-        q.take(turn.number, true).expect("a value").0
+        q.take(turn.number, true)
+            .and_then(|(value, _)| value.for_target(None))
+            .expect("a value")
     }
 
     /// Boundary: a value staged after its link's put came to its turn and
@@ -2002,7 +2006,8 @@ mod tests {
                 .stage_put(key("A"), EpicsValue::Long(2), PutWaiter::Notify)
                 .expect("a completion");
             let (value, op) = q.take(turn.number, true).expect("a value");
-            assert_eq!((value, op), (EpicsValue::Long(2), LinkPutOp::Async));
+            assert_eq!(value.for_target(None), Some(EpicsValue::Long(2)));
+            assert_eq!(op, LinkPutOp::Async);
             put(&q, "A", 3);
             let (_, next, _) = issue(&q).expect("a put callback holds nothing");
             q.finish(&turn, written(unsent));

@@ -5863,7 +5863,7 @@ fn put_target<'a>(intro: &'a FieldDesc, path: &str) -> PvaResult<(usize, &'a Fie
 /// The descriptor at a dotted field path inside `desc`, or `None` when a
 /// segment is missing or a non-structure is traversed. The descriptor
 /// twin of [`value_at_path`].
-fn field_desc_at_path<'a>(desc: &'a FieldDesc, parts: &[&str]) -> Option<&'a FieldDesc> {
+pub(crate) fn field_desc_at_path<'a>(desc: &'a FieldDesc, parts: &[&str]) -> Option<&'a FieldDesc> {
     match parts.split_first() {
         None => Some(desc),
         Some((head, tail)) => {

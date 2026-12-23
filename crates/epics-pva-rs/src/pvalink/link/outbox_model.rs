@@ -1787,6 +1787,7 @@ impl Driver {
                     member => unreachable!("wrote {member:?}"),
                 },
                 QueuedPut::Field(_) => Some(EMPTY.into()),
+                QueuedPut::Forms(_) => unreachable!("the model stages chosen values"),
             };
             (w.order, w.field.clone(), value)
         };

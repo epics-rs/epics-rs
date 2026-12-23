@@ -589,7 +589,10 @@ impl LinkSet for CaLinks {
         }
         match self.open(link).await {
             Some(local) => match value.take_to_wait() {
-                Ok((value, op)) => local.write(name, holder, value, op).await,
+                Ok((value, op)) => match value.for_target(self.link_shape(link)) {
+                    Some(value) => local.write(name, holder, value, op).await,
+                    None => (LinkPutDone::Callback, Ok(())),
+                },
                 Err(removed) => removed,
             },
             None => match self.network() {

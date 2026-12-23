@@ -672,9 +672,15 @@ impl CollectorUdpSocket {
                 self.leave(membership)?;
                 self.add(membership)
             }
-            // What Windows says of an interface it does not have as well.
+            // WSAEINVAL over IPv4; over IPv6 not seen yet, so both. Windows
+            // gives them for a group no socket could take as well.
             #[cfg(windows)]
-            Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable && membership.is_open() => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::AddrNotAvailable
+                ) && membership.is_open() =>
+            {
                 Err(io::Error::new(io::ErrorKind::AddrInUse, e))
             }
             done => done,

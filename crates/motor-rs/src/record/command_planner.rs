@@ -27,12 +27,22 @@ impl MotorRecord {
         }
         // C 1994-2198: a closed loop with a DOL link reads neither the
         // buttons nor the relative and raw fields; they keep what was put.
-        if !self.closed_loop_dol_collection() {
+        if self.closed_loop_dol_collection() {
+            if self.dol_read == DolRead::Ahead {
+                self.dol_read = DolRead::Due(reason);
+                return;
+            }
+        } else {
             if self.button_sections(written, effects) {
                 return;
             }
             self.collect_relative_and_raw();
         }
+        self.finish_do_work(effects, reason);
+    }
+
+    /// do_work past its collection of the drive fields (2204-2546).
+    fn finish_do_work(&mut self, effects: &mut ProcessEffects, reason: ProcReason) {
         // C 2237: Stop and Pause end the pass after the collection, so what
         // it folded waits in VAL and DVAL for Go or Move.
         if self.pos.val != self.internal.lval && self.collect_val() {
@@ -48,6 +58,42 @@ impl MotorRecord {
             return;
         }
         self.chain_end(effects, reason);
+    }
+
+    /// C 1999-2005: DOL into VAL, and UDF by the read's status.
+    pub(super) fn take_dol(&mut self, read: LinkRead) {
+        let DolRead::Due(reason) = std::mem::take(&mut self.dol_read) else {
+            return;
+        };
+        let Some(mut effects) = self.opened.take() else {
+            return;
+        };
+        let failed = read == LinkRead::Failed;
+        self.internal.dol_udf = Some(failed);
+        if failed {
+            self.leave_at_failed_dol(&mut effects);
+        } else {
+            // #231: the VAL put's refusal, for the VAL a source gives.
+            if let LinkRead::Value(value) = read
+                && let Some(value) = value.to_f64()
+                && field_access::check_loadpos(self, "VAL").is_ok()
+            {
+                self.pos.val = value;
+            }
+            self.finish_do_work(&mut effects, reason);
+        }
+        self.opened = Some(effects);
+    }
+
+    /// C returns ERROR here (2004), with DMOV 0 for good where the pass was
+    /// to send a retry or to answer a put. The retry needs no DOL, and the
+    /// put has nothing to move to.
+    fn leave_at_failed_dol(&mut self, effects: &mut ProcessEffects) {
+        if self.stat.mip.is_empty() {
+            self.set_dmov(true);
+        } else if self.stat.mip == MipFlags::RETRY && self.can_accept_command() {
+            self.plan_absolute_move(effects);
+        }
     }
 
     /// Plan an absolute move to current DVAL: C do_work's move block,
@@ -815,14 +861,9 @@ impl MotorRecord {
         // #231: LOAD_POS blocked — refuse the Frozen-leg redefinition the
         // fold would make (C load_pos sends LOAD_POS unconditionally,
         // 3812), like the VAL put refusal.
-        if self.conv.set != 0
-            && self.conv.igset == 0
-            && self.conv.foff.is_frozen()
-            && self.conv.loadpos_blocked
-        {
-            return;
+        if field_access::check_loadpos(self, "VAL").is_ok() {
+            self.pos.val += delta;
         }
-        self.pos.val += delta;
     }
 
     /// Helper to emit either MoveRelative or MoveAbsolute.
@@ -1158,11 +1199,7 @@ impl MotorRecord {
     fn fold_rlv(&mut self) {
         // #231: LOAD_POS blocked — refuse the Frozen-leg
         // redefinition the fold would make; consume the RLV.
-        let refused = self.conv.set != 0
-            && self.conv.igset == 0
-            && self.conv.foff.is_frozen()
-            && self.conv.loadpos_blocked;
-        if !refused {
+        if field_access::check_loadpos(self, "VAL").is_ok() {
             self.pos.val += self.pos.rlv;
         }
         self.pos.rlv = 0.0;
@@ -1399,6 +1436,11 @@ impl MotorRecord {
                 self.check_completion()
             }
             Some(MotorEvent::DelayExpired) => {
+                // The callback block reads the status before the delay's ACK
+                // (C 1299, 1416).
+                if let Some(status) = self.delay_update.take() {
+                    self.process_motor_info(&status);
+                }
                 // C callbackFunc (motorRecord.cc:460-480): the delay
                 // watchdog may have been rescinded between arming and
                 // firing — a new move dispatched during the wait replaces
@@ -1442,7 +1484,7 @@ impl MotorRecord {
     /// Whether a put left do_work to this pass: the src a field put
     /// wrote, or the resolution re-anchor a pp(TRUE) MRES-family put
     /// marked.
-    fn put_rides(&self) -> bool {
+    pub(super) fn put_rides(&self) -> bool {
         self.last_write.is_some() || self.internal.res_reanchor
     }
 

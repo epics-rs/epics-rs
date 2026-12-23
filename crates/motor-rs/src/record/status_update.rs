@@ -24,7 +24,7 @@ impl MotorRecord {
     pub(crate) fn determine_event(&mut self) -> Option<MotorEvent> {
         let (cdir, delay_id, update, refused) = self.device_state.as_ref().and_then(|state| {
             let mut ds = state.lock().ok()?;
-            let update = ds.update_values().map(MotorEvent::DeviceUpdate);
+            let update = ds.update_values();
             let refused = update.is_some() && ds.take_refused();
             Some((
                 ds.driver_cdir.take(),
@@ -51,15 +51,11 @@ impl MotorRecord {
             self.internal.stup_ack = true;
         }
         if delay {
-            // The callback block reads the status before the delay's ACK
-            // (C 1299, 1416).
-            if let Some(MotorEvent::DeviceUpdate(status)) = &update {
-                self.process_motor_info(status);
-            }
+            self.delay_update = update;
             return Some(MotorEvent::DelayExpired);
         }
         // C process_reason == CALLBACK_DATA, whatever the record is doing.
-        update
+        update.map(MotorEvent::DeviceUpdate)
     }
 
     /// Convert ProcessEffects to DeviceActions for the shared mailbox.
@@ -185,8 +181,8 @@ impl MotorRecord {
         let high_limit = msta.contains(MstaFlags::PLUS_LS);
         let low_limit = msta.contains(MstaFlags::MINUS_LS);
         let problem = msta.contains(MstaFlags::PROBLEM);
-        let ls_active = (high_limit && self.stat.cdir != 0) || (low_limit && self.stat.cdir == 0);
-        self.stat.movn = i16::from(!(ls_active || msta.contains(MstaFlags::DONE) || problem));
+        let ls_active = self.limit_struck(msta);
+        self.stat.movn = i16::from(self.reports_motion(msta));
         if self.stat.movn != old_movn {
             self.mark(m::MOVN);
         }
@@ -260,6 +256,19 @@ impl MotorRecord {
             self.stat.movn = 0;
             self.mark(m::DMOV | m::MOVN);
         }
+    }
+
+    fn limit_struck(&self, msta: MstaFlags) -> bool {
+        msta.contains(if self.stat.cdir != 0 {
+            MstaFlags::PLUS_LS
+        } else {
+            MstaFlags::MINUS_LS
+        })
+    }
+
+    /// C's MOVN for a status (3741-3748).
+    pub(super) fn reports_motion(&self, msta: MstaFlags) -> bool {
+        !(self.limit_struck(msta) || msta.intersects(MstaFlags::DONE | MstaFlags::PROBLEM))
     }
 
     /// DIFF and RDIF from DVAL and DRBV (C 3764-3767, init_record

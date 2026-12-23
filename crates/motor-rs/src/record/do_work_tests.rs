@@ -5,7 +5,7 @@ use crate::MotorRecord;
 use crate::device_state::{SharedDeviceState, StampedStatus, new_shared_state};
 use crate::flags::*;
 use asyn_rs::interfaces::motor::MotorStatus;
-use epics_base_rs::server::record::{LinkType, Record};
+use epics_base_rs::server::record::{CommonFields, LinkRead, LinkType, ProcessAction, Record};
 use epics_base_rs::types::EpicsValue;
 
 const STOP: i16 = 0;
@@ -17,6 +17,10 @@ struct Axis {
     rec: MotorRecord,
     state: SharedDeviceState,
     seq: u64,
+    /// What a read of DOL gives, and how many there were.
+    dol: LinkRead,
+    dol_reads: u32,
+    rdbl: Option<f64>,
 }
 
 /// What a pass sent, in the user's units: MRES is 0.01.
@@ -51,7 +55,14 @@ impl Axis {
         rec.init_tail();
         let state = new_shared_state();
         rec.set_device_state(state.clone());
-        let mut axis = Self { rec, state, seq: 0 };
+        let mut axis = Self {
+            rec,
+            state,
+            seq: 0,
+            dol: LinkRead::Failed,
+            dol_reads: 0,
+            rdbl: None,
+        };
         axis.stopped(0.0);
         axis.set("SPMG", GO);
         assert_eq!(axis.pass(), []);
@@ -74,6 +85,17 @@ impl Axis {
     }
 
     fn pass(&mut self) -> Vec<Sent> {
+        let mut actions = self.rec.pre_process_actions();
+        while let Some(ProcessAction::GetLink { link_field }) = actions.first() {
+            let link_field = *link_field;
+            let read = if link_field == "DOL" {
+                self.dol_reads += 1;
+                self.dol.clone()
+            } else {
+                LinkRead::Value(EpicsValue::Double(self.rdbl.unwrap()))
+            };
+            actions = self.rec.link_read_result(link_field, read);
+        }
         self.rec.process().unwrap();
         let actions = self.state.lock().unwrap().pending_actions.take();
         let mres = self.rec.conv.mres;
@@ -131,6 +153,21 @@ impl Axis {
     fn close_the_loop(&mut self) {
         self.rec.set_link_type("DOL", LinkType::Db);
         self.set("OMSL", 1);
+        self.source(self.val());
+    }
+
+    fn source(&mut self, value: f64) {
+        self.dol = LinkRead::Value(EpicsValue::Double(value));
+    }
+
+    /// In a closed loop, on its way to 5, at 2.
+    fn led_to_five() -> Self {
+        let mut axis = Self::new();
+        axis.close_the_loop();
+        axis.source(5.0);
+        assert_eq!(axis.pass(), [Move(5.0)]);
+        assert_eq!(axis.moving(2.0), []);
+        axis
     }
 
     fn val(&self) -> f64 {
@@ -297,18 +334,182 @@ fn a_home_held_across_a_completion_starts_there() {
 
 #[test]
 fn a_stop_in_a_closed_loop_starts_nothing_later() {
-    let mut axis = Axis::new();
-    axis.close_the_loop();
-    axis.write("VAL", 5.0);
-    assert_eq!(axis.pass(), [Move(5.0)]);
-    assert_eq!(axis.moving(2.0), []);
-    axis.write("VAL", 9.0);
-    assert_eq!(axis.pass(), []);
+    let mut axis = Axis::led_to_five();
     axis.set("STOP", 1);
     assert_eq!(axis.pass(), [Stop]);
     assert_eq!(axis.stopped(2.5), []);
-    assert_eq!(axis.val(), 9.0, "the loop's target stays");
+    assert_eq!(axis.val(), 5.0, "the loop's target stays");
     assert_eq!(axis.pass(), []);
+}
+
+/// C 1487-1492: a poll of the moving axis does not come to do_work's DOL
+/// read; the callback that ends the move and every other pass do.
+#[test]
+fn a_closed_loop_reads_dol_on_every_pass_but_a_moving_poll() {
+    let mut axis = Axis::led_to_five();
+    axis.source(9.0);
+    axis.dol_reads = 0;
+    assert_eq!(axis.moving(3.0), []);
+    assert_eq!((axis.dol_reads, axis.val()), (0, 5.0));
+    assert_eq!(axis.stopped(5.0), [Move(9.0)]);
+    assert_eq!((axis.dol_reads, axis.val()), (1, 9.0));
+
+    let mut axis = Axis::led_to_five();
+    axis.source(9.0);
+    axis.dol_reads = 0;
+    axis.pass();
+    assert_eq!((axis.dol_reads, axis.val()), (1, 9.0));
+}
+
+/// The passes that end ahead of C 1999: a read there would process a PP
+/// source once too often and lose what it gave.
+#[test]
+fn a_pass_that_stops_short_of_dol_does_not_read_it() {
+    let mut settling = Axis::led_to_five();
+    settling.write("DLY", 1.0);
+    settling.dol_reads = 0;
+    assert_eq!(settling.stopped(5.0), []);
+    assert_eq!(settling.dol_reads, 0, "the settle delay starts");
+    let id = settling.rec.next_delay_id - 1;
+    settling.state.lock().unwrap().expired_delay_id = Some(id);
+    settling.source(9.0);
+    assert_eq!(settling.pass(), []);
+    assert_eq!(settling.dol_reads, 0, "it ends");
+    assert_eq!(settling.stopped(5.0), [Move(9.0)]);
+    assert_eq!(settling.dol_reads, 1, "the status asked for then");
+
+    let mut legs = Axis::new();
+    backlash(&mut legs);
+    legs.close_the_loop();
+    legs.source(5.0);
+    legs.pass();
+    legs.dol_reads = 0;
+    assert_eq!(legs.stopped(4.0), [Move(4.5)]);
+    assert_eq!(legs.dol_reads, 0, "a leg starts the next");
+
+    let mut scaled = Axis::led_to_five();
+    assert_eq!(scaled.stopped(5.0), []);
+    scaled.dol_reads = 0;
+    scaled.write("MRES", 0.02);
+    scaled.pass();
+    assert_eq!(scaled.dol_reads, 0, "a new resolution");
+}
+
+/// #231: the refusal of a VAL put holds for the VAL that DOL gives.
+#[test]
+fn a_dol_value_loads_no_position_where_a_put_is_refused() {
+    for (variable, loads) in [(0, false), (1, true)] {
+        let mut axis = Axis::led_to_five();
+        assert_eq!(axis.stopped(5.0), []);
+        axis.set("SET", 1);
+        axis.set("FOFF", 1 - variable);
+        axis.set("LOADPOS_BLOCK", 1);
+        axis.source(7.0);
+        assert_eq!(axis.pass(), [], "FOFF {}", 1 - variable);
+        assert_eq!(axis.val(), if loads { 7.0 } else { 5.0 });
+        assert_eq!(axis.rec.stat.dmov, 1);
+    }
+}
+
+/// Not C 2004, which returns with DMOV 0 and nothing under way.
+#[test]
+fn a_failed_dol_read_leaves_no_motion_unfinished() {
+    let mut retry = Axis::led_to_five();
+    retry.set("RTRY", 3);
+    retry.dol = LinkRead::Failed;
+    assert_eq!(retry.stopped(4.0), [Move(5.0)]);
+    assert_eq!(retry.rec.stat.dmov, 0);
+
+    let mut put = Axis::led_to_five();
+    assert_eq!(put.stopped(5.0), []);
+    put.dol = LinkRead::Failed;
+    put.rec
+        .special("VAL", false, &CommonFields::default())
+        .unwrap();
+    put.write("VAL", 7.0);
+    assert_eq!(put.rec.stat.dmov, 0);
+    assert_eq!(put.pass(), []);
+    assert_eq!(put.rec.stat.dmov, 1);
+}
+
+/// C 3687: a status is scaled by the RDBL read of its own pass, also when
+/// the settle delay runs out on that pass.
+#[test]
+fn a_status_with_the_delay_s_end_takes_this_pass_s_rdbl() {
+    let mut axis = Axis::led_to_five();
+    axis.rec.set_link_type("RDBL", LinkType::Db);
+    axis.rec
+        .put_field("RDBL", EpicsValue::String("enc".into()))
+        .unwrap();
+    axis.set("URIP", 1);
+    axis.write("RRES", 1.0);
+    axis.write("DLY", 1.0);
+    axis.rdbl = Some(5.0);
+    axis.pass();
+    axis.stopped(5.0);
+    let id = axis.rec.next_delay_id - 1;
+    axis.state.lock().unwrap().expired_delay_id = Some(id);
+    axis.rdbl = Some(4.0);
+    axis.stopped(5.0);
+    assert_eq!(axis.rec.pos.rbv, 4.0);
+}
+
+/// C 1999: DOL is read over whatever a put left in VAL.
+#[test]
+fn a_val_put_in_a_closed_loop_goes_to_dol() {
+    let mut axis = Axis::led_to_five();
+    assert_eq!(axis.stopped(5.0), []);
+    axis.write("VAL", 6.0);
+    assert_eq!(axis.pass(), []);
+    assert_eq!((axis.val(), axis.rec.stat.dmov), (5.0, 1));
+}
+
+#[test]
+fn a_dol_that_is_no_position_moves_nothing() {
+    for value in [f64::NAN, f64::INFINITY, 1e300] {
+        let mut axis = Axis::led_to_five();
+        assert_eq!(axis.stopped(5.0), []);
+        axis.source(value);
+        assert_eq!(axis.pass(), [], "{value}");
+        assert_eq!((axis.val(), axis.rec.stat.dmov), (5.0, 1), "{value}");
+    }
+}
+
+/// The top of do_work answers them before it reads DOL.
+#[test]
+fn a_stop_or_a_hold_ends_the_pass_before_the_dol_read() {
+    for (field, value) in [("STOP", 1), ("SPMG", STOP), ("SPMG", PAUSE)] {
+        let mut axis = Axis::led_to_five();
+        axis.source(9.0);
+        axis.dol_reads = 0;
+        axis.set(field, value);
+        assert_eq!(axis.pass(), [Stop], "{field} {value}");
+        assert_eq!((axis.dol_reads, axis.val()), (0, 5.0), "{field} {value}");
+    }
+}
+
+/// C 2000-2005.
+#[test]
+fn a_failed_dol_read_ends_the_pass_undefined() {
+    let mut axis = Axis::led_to_five();
+    assert_eq!(axis.stopped(5.0), []);
+    let udf_after = |axis: &mut Axis, before| {
+        axis.pass();
+        let mut common = CommonFields::default();
+        common.udf = before;
+        axis.rec.check_alarms(&mut common);
+        common.udf
+    };
+    axis.dol = LinkRead::Failed;
+    axis.write("DVAL", 7.0);
+    axis.dol_reads = 0;
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.dol_reads, 1);
+    assert_ne!(udf_after(&mut axis, 0), 0);
+    axis.source(5.0);
+    assert_eq!(udf_after(&mut axis, 1), 0);
+    axis.set("OMSL", 0);
+    assert_eq!(udf_after(&mut axis, 1), 1, "no read, UDF is left alone");
 }
 
 /// Stop and Go before the axis has stopped arm the end of the stop on the

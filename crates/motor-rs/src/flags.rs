@@ -694,7 +694,7 @@ impl MotorCommand {
 }
 
 /// Effects returned by process logic.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ProcessEffects {
     pub commands: Vec<MotorCommand>,
     pub schedule_delay: Option<std::time::Duration>,

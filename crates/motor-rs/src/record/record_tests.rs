@@ -5957,36 +5957,21 @@ fn test_urip_rdbl_error_at_the_dly_arming_callback_stops_after_the_delay() {
     assert_eq!(rec.get_field("STOP"), Some(EpicsValue::Short(0)));
 }
 
+/// C 3687-3698 goes by dbGetLink's status; an empty link succeeds with
+/// nothing read.
 #[test]
-fn test_rdbl_resolution_report_drives_rdbl_error() {
-    // The framework reports which requested link reads resolved
-    // (set_resolved_input_links) — the analogue of C inspecting
-    // RTN_SUCCESS(dbGetLink(&pmr->rdbl,...)) at motorRecord.cc:3687.
-    use epics_base_rs::server::record::Record;
+fn an_rdbl_read_sets_or_clears_rdbl_error() {
+    use epics_base_rs::server::record::LinkRead;
     let mut rec = MotorRecord::new();
-    rec.conv.urip = 1;
-    rec.links.rdbl = "ext_readback.RBV".into();
-
-    rec.set_resolved_input_links(epics_base_rs::server::record::ResolvedInputLinks::of_names(
-        &[],
-    ));
-    assert!(
-        rec.conv.rdbl_error,
-        "missing RDBL in the report = failed read"
-    );
-
-    rec.set_resolved_input_links(epics_base_rs::server::record::ResolvedInputLinks::of_names(
-        &["RDBL"],
-    ));
-    assert!(!rec.conv.rdbl_error, "resolved RDBL clears the error");
-
-    // UEIP=Yes wins the C else-if chain (3676): the RDBL read is not
-    // requested, so a stale report must not re-latch the error.
-    rec.conv.ueip = 1;
-    rec.set_resolved_input_links(epics_base_rs::server::record::ResolvedInputLinks::of_names(
-        &[],
-    ));
-    assert!(!rec.conv.rdbl_error, "no RDBL read under UEIP=Yes");
+    for (read, error, value) in [
+        (LinkRead::Value(EpicsValue::Double(3.0)), false, Some(3.0)),
+        (LinkRead::Failed, true, Some(3.0)),
+        (LinkRead::Succeeded, false, Some(3.0)),
+    ] {
+        let _ = rec.link_read_result("RDBL", read);
+        assert_eq!(rec.conv.rdbl_error, error);
+        assert_eq!(rec.conv.rdbl_value, value);
+    }
 }
 
 // --- MIP_EXTERNAL (C: ea063f5f, 2008-04) ---

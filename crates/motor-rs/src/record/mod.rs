@@ -18,9 +18,9 @@ mod scenario_tests;
 use epics_base_rs::error::CaResult;
 use epics_base_rs::server::device_support::DevicePost;
 use epics_base_rs::server::record::{
-    CycleMarks, CyclePostMask, EventMask, FieldDesc, FieldIx, LinkType, ParsedLink, ProcessAction,
-    ProcessActions, ProcessOutcome, Record, ResolvedInputLinks, load_constant_link_scalar,
-    parse_link_v2,
+    CycleMarks, CyclePostMask, EventMask, FieldDesc, FieldIx, InputLinkRequest, LinkRead,
+    LinkReadAs, LinkType, ParsedLink, ProcessAction, ProcessActions, ProcessOutcome, Record,
+    load_constant_link_scalar, parse_link_v2,
 };
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 
@@ -56,6 +56,11 @@ pub struct MotorRecord {
     pub(crate) alarm: AlarmFields,
     /// Pending event for next process() call
     pending_event: Option<MotorEvent>,
+    /// The status that came with a `DelayExpired`.
+    delay_update: Option<asyn_rs::interfaces::motor::MotorStatus>,
+    dol_read: DolRead,
+    /// What [`Self::open_pass`] did of this pass ahead of `process()`.
+    opened: Option<ProcessEffects>,
     /// The axis's asyn user, which also carries `pmr->name`.
     trace: std::sync::Arc<crate::trace::MotorTrace>,
     /// Track which field was last written (for process)
@@ -75,12 +80,24 @@ pub struct MotorRecord {
 }
 
 /// C `CALLBACK_VALUE`: why a pass reaches do_work.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProcReason {
     /// A put or scan with no device callback to read.
     NothingDone,
     /// A device callback, or the settle delay's ACK (C 1280-1293).
     CallbackData,
+}
+
+/// Where a closed loop's pass makes do_work's DOL read, which C makes within
+/// the pass (1999) and the framework only ahead of `process()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DolRead {
+    #[default]
+    None,
+    /// [`MotorRecord::open_pass`] runs: do_work ends where it would read.
+    Ahead,
+    /// do_work ended there and goes on with what the read gives.
+    Due(ProcReason),
 }
 
 /// One row per [`m`] bit: C `monitor()`'s `monitor_mask | DBE_VAL_LOG`
@@ -249,6 +266,9 @@ impl Default for MotorRecord {
             links: LinkFields::default(),
             alarm: AlarmFields::default(),
             pending_event: None,
+            delay_update: None,
+            dol_read: DolRead::None,
+            opened: None,
             trace: Default::default(),
             last_write: None,
             port: None,
@@ -582,6 +602,33 @@ impl MotorRecord {
         self.pending_event = Some(event);
     }
 
+    /// The pass up to its link write.
+    fn run_pass(&mut self) -> ProcessEffects {
+        // If wired to device state, determine event from shared mailbox;
+        // an injected event is not overwritten.
+        let event = match self.pending_event.take() {
+            None if self.device_state.is_some() => self.determine_event(),
+            injected => injected,
+        };
+        self.process_event(event)
+    }
+
+    /// Runs a closed loop's pass as far as do_work's DOL read, and asks for
+    /// the read if the pass comes to it: a read it has no use for would
+    /// process a PP source once too often.
+    fn open_pass(&mut self) -> ProcessActions {
+        if !self.closed_loop_dol_collection() {
+            return ProcessActions::new();
+        }
+        self.dol_read = DolRead::Ahead;
+        self.opened = Some(self.run_pass());
+        if self.dol_read == DolRead::Ahead {
+            self.dol_read = DolRead::None;
+            return ProcessActions::new();
+        }
+        vec![ProcessAction::GetLink { link_field: "DOL" }].into()
+    }
+
     /// C do_work collection gate (motorRecord.cc:1994): `omsl ==
     /// menuOmslclosed_loop && dol.type == DB_LINK`. While it holds, the
     /// entire button/tweak/relative/raw collection block (2008-2198) is
@@ -885,13 +932,10 @@ impl Record for MotorRecord {
     }
 
     fn process(&mut self) -> CaResult<ProcessOutcome> {
-        // If wired to device state, determine event from shared mailbox;
-        // an injected event is not overwritten.
-        let event = match self.pending_event.take() {
-            None if self.device_state.is_some() => self.determine_event(),
-            injected => injected,
+        let effects = match self.opened.take() {
+            Some(effects) => effects,
+            None => self.run_pass(),
         };
-        let effects = self.process_event(event);
 
         // Write effects to shared mailbox for DeviceSupport.write() to consume.
         // If a previous batch has not been consumed yet (two process() cycles
@@ -938,75 +982,50 @@ impl Record for MotorRecord {
     /// exactly the synchronous reads C `motorRecord.cc` performs inside
     /// `do_work`/`process_motor_info`.
     ///
-    /// - CLOSED_LOOP DOL → VAL (motorRecord.cc:1994), gated below.
     /// - URIP=Yes RDBL → RRBV: C `process_motor_info` (motorRecord.cc:3687)
     ///   does `dbGetLink(&pmr->rdbl, DBR_DOUBLE, &rdblvalue, ...)` and scales it
     ///   into RRBV (`rrbv = NINT(rdblvalue*rres/mres)`). The scaling lives in
-    ///   the status-update path; this just feeds it the raw link value through
-    ///   the `RDBL_VAL` carrier. C reads with `dbGetLink` regardless of link
+    ///   the status-update path. C reads with `dbGetLink` regardless of link
     ///   type, so any RDBL link form is read (the framework skips an empty
     ///   link).
+    /// - CLOSED_LOOP DOL (motorRecord.cc:1994), after it: the pass is run up
+    ///   to there, and goes by the readback.
     fn pre_process_actions(&mut self) -> ProcessActions {
-        let mut actions = Vec::new();
-
-        // CLOSED_LOOP: drive VAL from the DOL link (motorRecord.cc:1994-1999).
-        // C reads DOL into .val only when `omsl == closed_loop && dol.type ==
-        // DB_LINK`; a constant DOL is initialised once (recGblInitConstantLink,
-        // :680) and never re-read, and a CA one is never read, so gate on the
-        // resolved DB link. Writing VAL records a VAL command-source, so the
-        // following process() plans the move to the link value.
-        //
-        // Read only when DMOV (done): C calls do_work — the function holding
-        // the DOL read — for `pmr->dmov` or a non-callback process, but NOT on
-        // a CALLBACK_DATA poll mid-move (motorRecord.cc:1487-1492). Gating on
-        // DMOV mirrors that dominant condition and stops a device poll from
-        // re-reading DOL and clobbering the in-flight target every cycle.
-        if self.stat.dmov != 0 && self.closed_loop_dol_collection() {
-            actions.push(ProcessAction::ReadDbLink {
-                link_field: "DOL",
-                target_field: "VAL",
-            });
-        }
-
         // C process_motor_info (3676-3709) is an else-if chain: UEIP=Yes
         // takes the encoder and the RDBL dbGetLink never executes, so a
         // failed RDBL must not stop the axis while the encoder is in use.
         if self.rdbl_read_wanted() {
-            actions.push(ProcessAction::ReadDbLink {
-                link_field: "RDBL",
-                target_field: "RDBL_VAL",
-            });
+            return vec![ProcessAction::GetLink { link_field: "RDBL" }].into();
         }
-        actions.into()
+        self.open_pass()
     }
 
-    /// Framework report of which requested link reads produced a value
-    /// this cycle — the analogue of C inspecting
-    /// `RTN_SUCCESS(dbGetLink(&pmr->rdbl, ...))` in `process_motor_info`
-    /// (motorRecord.cc:3687-3698). A failed RDBL read latches
-    /// `rdbl_error`; while it is set, process_motor_info stops an
-    /// in-flight motion and the planner refuses new ones.
-    ///
-    /// The report is C's status, so every RDBL form C calls successful is
-    /// present in it — an empty link and a constant one included
-    /// (`dbConstGetValue` returns 0). The gate here is therefore exactly the
-    /// gate `pre_process_actions` requested the read under, and nothing more:
-    /// a second, local "is the link empty" test was the port re-deriving a rule
-    /// the framework owns, and it did not cover `field(RDBL,"5")`.
-    fn set_resolved_input_links(&mut self, resolved: ResolvedInputLinks<'_>) {
-        // C closed-loop DOL collection (motorRecord.cc:1994-2005): a
-        // failed dbGetLink on DOL sets `udf = TRUE` and aborts the pass
-        // (return ERROR — the motion side is inert anyway because the
-        // failed read delivers no VAL); a successful read clears it.
-        // The outcome is latched here — gated exactly like the
-        // pre_process_actions request — and applied to the framework's
-        // CommonFields.udf in check_alarms (the C alarm_sub consumer).
-        if self.stat.dmov != 0 && self.closed_loop_dol_collection() {
-            self.internal.dol_udf = Some(!resolved.contains("DOL"));
+    /// C's status goes with each read. A failed RDBL latches `rdbl_error`;
+    /// while it is set, process_motor_info stops an in-flight motion and the
+    /// planner refuses new ones (motorRecord.cc:3687-3698). An empty link and
+    /// a constant one are successful (`dbConstGetValue` returns 0).
+    fn link_read_result(&mut self, link_field: &'static str, read: LinkRead) -> ProcessActions {
+        match link_field {
+            "RDBL" => {
+                self.conv.rdbl_error = read == LinkRead::Failed;
+                if let LinkRead::Value(value) = read
+                    && let Some(value) = value.to_f64()
+                {
+                    self.conv.rdbl_value = Some(value);
+                }
+                self.open_pass()
+            }
+            "DOL" => {
+                self.take_dol(read);
+                ProcessActions::new()
+            }
+            _ => ProcessActions::new(),
         }
-        if self.rdbl_read_wanted() {
-            self.conv.rdbl_error = !resolved.contains("RDBL");
-        }
+    }
+
+    /// C reads DOL (1999) and RDBL (3687, 4431) at `DBR_DOUBLE`.
+    fn input_link_request(&self, _link_field: &str) -> InputLinkRequest {
+        InputLinkRequest::As(LinkReadAs::Double)
     }
 
     fn set_link_type(&mut self, link_field: &str, link_type: LinkType) {
@@ -1448,76 +1467,27 @@ mod tests {
         );
     }
 
-    // C motorRecord.cc:3687 — URIP=Yes pulls the readback from the RDBL link
-    // before process(); the status path then scales it into RRBV.
+    // C process_motor_info (3676-3709) is an else-if chain: UEIP=Yes takes the
+    // encoder and the RDBL dbGetLink never executes.
     #[test]
-    fn urip_pulls_rdbl_link_before_process() {
-        let mut rec = MotorRecord::new();
-        rec.conv.urip = 1;
-        rec.links.rdbl = "ext_readback.RBV".into();
-        let actions = rec.pre_process_actions();
-        assert!(
-            actions.iter().any(|a| matches!(
-                a,
-                ProcessAction::ReadDbLink {
-                    link_field: "RDBL",
-                    target_field: "RDBL_VAL",
-                }
-            )),
-            "URIP=Yes must request a pre-process read of RDBL into RDBL_VAL"
-        );
-    }
-
-    #[test]
-    fn no_rdbl_pull_when_urip_off() {
-        let mut rec = MotorRecord::new();
-        // Link configured, but URIP=No — C reads RRBV from the controller.
-        rec.conv.urip = 0;
-        rec.links.rdbl = "ext_readback.RBV".into();
-        let actions = rec.pre_process_actions();
-        assert!(
-            !actions.iter().any(|a| matches!(
-                a,
-                ProcessAction::ReadDbLink {
-                    link_field: "RDBL",
-                    ..
-                }
-            )),
-            "URIP=No must not read the RDBL link"
-        );
-    }
-
-    #[test]
-    fn no_rdbl_pull_when_ueip_wins() {
-        // C process_motor_info (3676-3709) else-if: UEIP=Yes takes the
-        // encoder and the RDBL dbGetLink never executes.
-        let mut rec = MotorRecord::new();
-        rec.conv.urip = 1;
-        rec.conv.ueip = 1;
-        rec.links.rdbl = "ext_readback.RBV".into();
-        let actions = rec.pre_process_actions();
-        assert!(
-            !actions.iter().any(|a| matches!(
-                a,
-                ProcessAction::ReadDbLink {
-                    link_field: "RDBL",
-                    ..
-                }
-            )),
-            "UEIP=Yes must suppress the RDBL read"
-        );
+    fn rdbl_is_read_with_urip_alone() {
+        for (urip, ueip, read) in [(1, 0, true), (0, 0, false), (1, 1, false)] {
+            let mut rec = MotorRecord::new();
+            rec.conv.urip = urip;
+            rec.conv.ueip = ueip;
+            rec.links.rdbl = "ext_readback.RBV".into();
+            let asked = rec
+                .pre_process_actions()
+                .iter()
+                .any(|a| matches!(a, ProcessAction::GetLink { link_field: "RDBL" }));
+            assert_eq!(asked, read, "URIP {urip}, UEIP {ueip}");
+        }
     }
 
     fn has_dol_read(actions: &[ProcessAction]) -> bool {
-        actions.iter().any(|a| {
-            matches!(
-                a,
-                ProcessAction::ReadDbLink {
-                    link_field: "DOL",
-                    target_field: "VAL",
-                }
-            )
-        })
+        actions
+            .iter()
+            .any(|a| matches!(a, ProcessAction::GetLink { link_field: "DOL" }))
     }
 
     // C motorRecord.cc:1994 — in CLOSED_LOOP mode VAL is driven by the DOL DB
@@ -1531,7 +1501,7 @@ mod tests {
         assert!(rec.stat.dmov != 0, "record starts done");
         assert!(
             has_dol_read(&rec.pre_process_actions()),
-            "CLOSED_LOOP with a DB DOL must read DOL into VAL"
+            "CLOSED_LOOP with a DB DOL must read DOL"
         );
     }
 
@@ -1544,40 +1514,6 @@ mod tests {
         assert!(
             !has_dol_read(&rec.pre_process_actions()),
             "supervisory OMSL must not read DOL"
-        );
-    }
-
-    // C closed-loop DOL collection (motorRecord.cc:1999-2005): a failed
-    // dbGetLink sets udf = TRUE (UDF/INVALID alarm); a successful read
-    // clears it. A pass without a DOL read leaves udf untouched.
-    #[test]
-    fn closed_loop_dol_read_failure_drives_udf() {
-        use epics_base_rs::server::record::CommonFields;
-        let mut rec = MotorRecord::new();
-        rec.links.omsl = 1; // closed_loop
-        rec.links.dol = "setpoint_src.VAL".into();
-        rec.set_link_type("DOL", LinkType::Db);
-        assert!(rec.stat.dmov != 0, "record starts done");
-        let mut common = CommonFields::default();
-
-        // Failed read: the resolved report omits DOL.
-        rec.set_resolved_input_links(ResolvedInputLinks::of_names(&[]));
-        rec.check_alarms(&mut common);
-        assert!(common.udf != 0, "failed DOL read marks VAL undefined");
-
-        // Successful read clears it.
-        rec.set_resolved_input_links(ResolvedInputLinks::of_names(&["DOL"]));
-        rec.check_alarms(&mut common);
-        assert!(common.udf == 0, "successful DOL read clears UDF");
-
-        // Supervisory pass (no DOL request): udf stays as-is.
-        common.udf = 1;
-        rec.links.omsl = 0;
-        rec.set_resolved_input_links(ResolvedInputLinks::of_names(&[]));
-        rec.check_alarms(&mut common);
-        assert!(
-            common.udf != 0,
-            "a pass without a DOL read leaves udf alone"
         );
     }
 
@@ -1733,21 +1669,6 @@ mod tests {
         assert!(
             !has_dol_read(&rec.pre_process_actions()),
             "a constant DOL must not be re-read each pass"
-        );
-    }
-
-    // C calls do_work (the DOL read) for pmr->dmov, not on a CALLBACK_DATA
-    // poll mid-move (motorRecord.cc:1487-1492).
-    #[test]
-    fn closed_loop_dol_not_read_mid_move() {
-        let mut rec = MotorRecord::new();
-        rec.links.omsl = 1;
-        rec.links.dol = "setpoint_src.VAL".into();
-        rec.set_link_type("DOL", LinkType::Db);
-        rec.stat.dmov = 0; // a move is in flight
-        assert!(
-            !has_dol_read(&rec.pre_process_actions()),
-            "DOL must not be re-read while a move is in flight"
         );
     }
 

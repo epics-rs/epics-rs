@@ -1,14 +1,25 @@
 //! What a client's [`ClientTls`] means on the wire: the one place that decides
-//! which protocols a SEARCH offers and which servers are dialled over TLS.
+//! which protocols a SEARCH offers, which replies are taken and which servers are
+//! dialled over TLS.
 
 use std::sync::Arc;
 
 use crate::auth::{ClientTls, TlsClientConfig};
 use crate::error::PvaError;
 
-/// The protocols a SEARCH offers, the preferred one first. A reply is taken
-/// for one of these only.
+/// The protocols a SEARCH offers, the preferred one first. `tcp` always, as
+/// pvxs `tls` drops the names of a UDP SEARCH without it
+/// (`udp_collector.cpp:443`).
 pub(super) fn offered(tls: &ClientTls) -> &'static [&'static str] {
+    match tls {
+        ClientTls::Off => &["tcp"],
+        ClientTls::Offered(_) | ClientTls::Required(_) => &["tls", "tcp"],
+    }
+}
+
+/// The protocols a SEARCH reply is taken for: without the `tcp` that is
+/// [`offered`] where every connection is TLS.
+pub(super) fn accepted(tls: &ClientTls) -> &'static [&'static str] {
     match tls {
         ClientTls::Off => &["tcp"],
         ClientTls::Offered(_) => &["tls", "tcp"],

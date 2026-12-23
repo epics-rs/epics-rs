@@ -98,14 +98,18 @@ a connection to the server is answered with the transport its beacons
 name. Beacons name the plaintext port, and the TLS port only when
 there is no plaintext one.
 A server with TLS names `tls` in its beacons and search replies. A client
-names in its SEARCH the protocols it takes, ignores a reply for any other,
-and dials what the reply names:
+dials what a search reply names, and ignores a reply for a protocol it does
+not take:
 
-| Client | SEARCH offers | Server given by address, name server |
-|--------|---------------|--------------------------------------|
-| without TLS | `tcp` | plaintext |
-| TLS offered | `tls`, `tcp` | plaintext, as nothing says it has TLS |
-| every connection | `tls` | TLS |
+| Client | SEARCH offers | Replies taken | Server given by address, name server |
+|--------|---------------|---------------|--------------------------------------|
+| without TLS | `tcp` | `tcp` | plaintext |
+| TLS offered | `tls`, `tcp` | `tls`, `tcp` | plaintext, as nothing says it has TLS |
+| every connection | `tls`, `tcp` | `tls` | TLS |
+
+The last one offers `tcp` because pvxs answers no UDP search without it. A
+server without TLS is never dialled for it: of two servers with one name, the
+one with TLS is used.
 
 A TLS connection that fails is not tried again in plaintext.
 

@@ -280,6 +280,7 @@ fn tls_soft_ioc_pvx(
 /// pvxs's certificates have a CommonName and no subjectAltName.
 #[test]
 fn interop_tls_an_environment_client_reads_a_pvxs_tls_server() {
+    use epics_pva_rs::config::Endpoint;
     use epics_pva_rs::pvdata::ScalarValue;
 
     let certs = pvxs_test_certificates();
@@ -291,22 +292,28 @@ fn interop_tls_an_environment_client_reads_a_pvxs_tls_server() {
     let dir = tempfile::tempdir().expect("tempdir");
     // One signed by an intermediate, one by the root.
     for server in ["server1.p12", "superserver1.p12"] {
-        let (_ioc, at, logs) = tls_soft_ioc_pvx(dir.path(), &certs, server);
-        let env = epics_pva_rs::auth::load_client_config().unwrap().unwrap();
-        let client = epics_pva_rs::client_native::context::PvaClient::builder()
-            .timeout(fact_budget::FACT_BUDGET)
-            .server_addr(at)
-            .with_tls(Arc::new(env))
-            .try_build()
-            .unwrap();
-        let got = tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(client.pvget("TLS:AI"))
-            .unwrap_or_else(|e| panic!("{server}: {e}\n{}", logs.text()));
-        let epics_pva_rs::pvdata::PvField::Structure(got) = got else {
-            panic!("{server}: {got:?}");
+        let (_ioc, at, search, logs) = tls_soft_ioc_pvx(dir.path(), &certs, server);
+        let builder = || {
+            let env = epics_pva_rs::auth::load_client_config().unwrap().unwrap();
+            epics_pva_rs::client_native::context::PvaClient::builder()
+                .timeout(fact_budget::FACT_BUDGET)
+                .auto_addr_list(false)
+                .with_tls(Arc::new(env))
         };
-        assert_eq!(got.get_value(), Some(&ScalarValue::Double(4.5)), "{server}");
+        let search = Endpoint::parse("127.0.0.1", search).unwrap();
+        for (found, client) in [
+            ("by its address", builder().server_addr(at)),
+            ("by UDP", builder().addr_list(vec![search])),
+        ] {
+            let got = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(client.try_build().unwrap().pvget("TLS:AI"))
+                .unwrap_or_else(|e| panic!("{server} {found}: {e}\n{}", logs.text()));
+            let epics_pva_rs::pvdata::PvField::Structure(got) = got else {
+                panic!("{server} {found}: {got:?}");
+            };
+            assert_eq!(got.get_value(), Some(&ScalarValue::Double(4.5)), "{server}");
+        }
     }
 }
 

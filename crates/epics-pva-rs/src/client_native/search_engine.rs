@@ -79,7 +79,7 @@ use super::server_conn::{
     answer_connection_validation, dial_circuit, heartbeat_timeout, read_handshake_init,
     wait_for_validated, within_progress,
 };
-use super::transport::{dial_with, offered};
+use super::transport::{accepted, dial_with, offered};
 use crate::auth::{ClientTls, TlsClientConfig};
 use crate::frame_rx::FrameRx;
 use crate::liveness_clock::LivenessClock;
@@ -271,8 +271,8 @@ pub struct SearchHit {
     pub server: SocketAddr,
     /// Server GUID decoded from this `SEARCH_RESPONSE`.
     pub guid: [u8; 12],
-    /// The protocol of the reply, one the SEARCH offered: `"tcp"`, or `"tls"`
-    /// for a client that uses TLS.
+    /// The protocol of the reply, one the client takes: `"tcp"`, or `"tls"` for
+    /// a client that uses TLS.
     pub proto: String,
     /// PVA header version of the reply frame (pvxs `peerVersion`).
     pub peer_version: u8,
@@ -1759,8 +1759,9 @@ async fn run_engine(
         ignore_guids,
         closed,
     } = shared;
+    let offers = offered(&tls);
     let taken = TakenReplies {
-        offered: offered(&tls),
+        protocols: accepted(&tls),
         ignore_guids,
     };
     // pvxs has no separate search counter: it reuses each channel's CID as
@@ -2166,6 +2167,7 @@ async fn run_engine(
                     send_searches(
                         &mut transport,
                         &mut search_frame,
+                        offers,
                         &entries,
                         &ns_senders,
                         &mut replies,
@@ -2283,6 +2285,7 @@ async fn run_engine(
                     send_searches(
                         &mut transport,
                         &mut search_frame,
+                        offers,
                         &to_send,
                         &ns_senders,
                         &mut replies,
@@ -2672,6 +2675,7 @@ impl Replies<'_> {
 async fn send_searches(
     transport: &mut SearchTransport,
     frame: &mut SearchFrame,
+    offers: &[&str],
     entries: &[(u32, String)],
     name_servers: &[NsHandle],
     replies: &mut Replies<'_>,
@@ -2682,7 +2686,7 @@ async fn send_searches(
         // pvxs stamps the fixed `search_seq` ("find") into every SEARCH
         // (src/client.cpp:1072); the searchSequenceID is redundant but must
         // match the contract.
-        frame.begin(SEARCH_SEQ, replies.taken.offered);
+        frame.begin(SEARCH_SEQ, offers);
         let packed = rest
             .iter()
             .take_while(|(cid, name)| frame.push(*cid, name, MAX_SEARCH_PAYLOAD))
@@ -3270,17 +3274,17 @@ pub(crate) type IgnoreGuids = Arc<parking_lot::RwLock<HashSet<[u8; 12]>>>;
 /// circuit judges a reply by it before the engine sees it.
 #[derive(Clone)]
 struct TakenReplies {
-    /// The protocols every SEARCH offers.
-    offered: &'static [&'static str],
+    /// The protocols the client has a use for.
+    protocols: &'static [&'static str],
     ignore_guids: IgnoreGuids,
 }
 
 impl TakenReplies {
-    /// A found reply must name a protocol the SEARCH offered, to the letter:
-    /// the client dials what the reply names, and an empty or unknown name
-    /// is no transport it has. A discovery pong may name any.
+    /// A found reply must name one of `protocols`, to the letter: the client
+    /// dials what the reply names, and an empty or unknown name is no
+    /// transport it has. A discovery pong may name any.
     fn takes(&self, resp: &SearchResponse) -> bool {
-        (!resp.found || self.offered.contains(&resp.protocol.as_str()))
+        (!resp.found || self.protocols.contains(&resp.protocol.as_str()))
             && !self.ignore_guids.read().contains(&resp.guid)
     }
 }
@@ -3677,7 +3681,7 @@ mod tests {
     /// The replies a client without TLS takes from any server but `ignored`.
     fn over_tcp(ignored: &[[u8; 12]]) -> TakenReplies {
         TakenReplies {
-            offered: offered(&ClientTls::Off),
+            protocols: accepted(&ClientTls::Off),
             ignore_guids: Arc::new(parking_lot::RwLock::new(ignored.iter().copied().collect())),
         }
     }
@@ -3724,17 +3728,18 @@ mod tests {
         }
     }
 
-    /// A SEARCH names what the client can dial, TLS first, and a reply for
-    /// anything else finds nothing.
+    /// A SEARCH offers `tcp` always, and `tls` first where the client has it. A
+    /// reply for what the client does not dial finds nothing.
     #[cfg(feature = "tls")]
     #[epics_macros_rs::epics_test]
-    async fn a_client_takes_only_the_protocols_its_tls_state_offers() {
+    async fn a_client_searches_and_takes_replies_as_its_tls_state_says() {
         use crate::server_native::search::{build_search_response_proto, parse_search_request};
         let config = Arc::new(crate::client_native::server_conn::tests::localhost_tls().1);
-        for (tls, protocols) in [
-            (ClientTls::Off, &["tcp"][..]),
-            (ClientTls::Offered(config.clone()), &["tls", "tcp"]),
-            (ClientTls::Required(config), &["tls"]),
+        let both = &["tls", "tcp"][..];
+        for (tls, offers, takes) in [
+            (ClientTls::Off, &["tcp"][..], &["tcp"][..]),
+            (ClientTls::Offered(config.clone()), both, both),
+            (ClientTls::Required(config), both, &["tls"]),
         ] {
             let server = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("server");
             server
@@ -3751,10 +3756,11 @@ mod tests {
                 destinations: unicast_to(server.local_addr().expect("server addr")),
             }));
             let mut state = ReplyState::new();
-            state.taken.offered = offered(&tls);
+            state.taken.protocols = accepted(&tls);
             send_searches(
                 &mut transport,
                 &mut SearchFrame::new(&PvaCodec::new()),
+                offered(&tls),
                 &[(1, "OFFERED:PV".into())],
                 &[],
                 &mut state.replies(),
@@ -3763,7 +3769,7 @@ mod tests {
             let mut buf = [0u8; 2048];
             let n = server.recv(&mut buf).expect("a SEARCH datagram");
             let request = parse_search_request(&buf[..n]).expect("a SEARCH");
-            let named: Vec<&[u8]> = protocols.iter().map(|p| p.as_bytes()).collect();
+            let named: Vec<&[u8]> = offers.iter().map(|p| p.as_bytes()).collect();
             assert_eq!(request.protocols, named);
 
             for protocol in ["tcp", "tls"] {
@@ -3797,7 +3803,7 @@ mod tests {
                 let found = rx.try_recv().ok().map(|hit| hit.proto);
                 assert_eq!(
                     found.as_deref(),
-                    protocols.contains(&protocol).then_some(protocol)
+                    takes.contains(&protocol).then_some(protocol)
                 );
             }
         }
@@ -3905,6 +3911,7 @@ mod tests {
         send_searches(
             &mut transport,
             &mut SearchFrame::new(&PvaCodec::new()),
+            offered(&ClientTls::Off),
             &entries,
             &[],
             &mut ReplyState::new().replies(),
@@ -8573,6 +8580,7 @@ mod tests {
         send_searches(
             &mut transport,
             &mut SearchFrame::new(&codec),
+            offered(&ClientTls::Off),
             &entries,
             std::slice::from_ref(&name_server),
             &mut ReplyState::new().replies(),
@@ -8722,6 +8730,7 @@ mod tests {
         send_searches(
             &mut transport,
             &mut SearchFrame::new(&PvaCodec::new()),
+            offered(&ClientTls::Off),
             &entries,
             &[],
             &mut state.replies(),

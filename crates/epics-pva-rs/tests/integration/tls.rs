@@ -34,7 +34,7 @@ use tokio::sync::Mutex;
 use epics_pva_rs::auth::{TlsClientConfig, TlsServerConfig};
 use epics_pva_rs::client_native::context::{AssertedIdentity, PvaClient};
 use epics_pva_rs::error::PvaError;
-use epics_pva_rs::proto::{Command, WriteExt, encode_string_into};
+use epics_pva_rs::proto::{Command, PvaHeader, WriteExt, encode_string_into};
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 use epics_pva_rs::server_native::PvaServer;
 use epics_pva_rs::server_native::{ChannelSource, OpError, PvaServerConfig};
@@ -2455,6 +2455,91 @@ fn a_client_requiring_tls_finds_a_tls_server() {
             assert_eq!(value_of(client.pvget("SECURE:PV").await.unwrap()), 1.5);
         }
         server.stop();
+    });
+}
+
+/// Of two servers with one name, `with_tls` takes the one that has TLS,
+/// whichever is asked first.
+#[test]
+fn a_client_requiring_tls_takes_the_server_that_has_it() {
+    let (ca, ca_key) = make_ca("Given CA");
+    runtime().block_on(async {
+        let secure = serve("BOTH:PV", 1.5, (&ca, &ca_key), false).await;
+        let plain = serve_from("BOTH:PV", 2.5, PvaServerConfig::isolated()).await;
+        for servers in [[&plain, &secure], [&secure, &plain]] {
+            let client = searching(&servers)
+                .with_tls(Arc::new(client_config(&[&ca], None)))
+                .build();
+            assert_eq!(value_of(client.pvget("BOTH:PV").await.unwrap()), 1.5);
+        }
+        secure.stop();
+        plain.stop();
+    });
+}
+
+/// The answer to the UDP `search` for one channel, `name`: it is served over
+/// `protocol` on `port` of the host that answers.
+fn search_reply(search: &[u8], name: &str, protocol: &str, port: u16) -> Vec<u8> {
+    let at = search
+        .windows(name.len())
+        .position(|w| w == name.as_bytes());
+    let id = at.expect("the name") - 5;
+    let mut p = vec![0xA5; 12];
+    p.extend_from_slice(&search[8..12]);
+    p.extend_from_slice(&[0; 16]);
+    p.put_u16(port, ORDER);
+    encode_string_into(protocol, ORDER, &mut p);
+    p.put_u8(1);
+    p.put_u16(1, ORDER);
+    p.extend_from_slice(&search[id..id + 4]);
+    let mut frame = Vec::new();
+    let command = Command::SearchResponse.code();
+    PvaHeader::application(true, ORDER, command, p.len() as u32).write_into(&mut frame);
+    frame.extend_from_slice(&p);
+    frame
+}
+
+/// `with_tls` never dials a server that answers for `tcp`, in plaintext or
+/// over TLS, and searches on until one answers for `tls`.
+#[test]
+fn a_client_requiring_tls_never_dials_a_server_without_it() {
+    let (ca, ca_key) = make_ca("Given CA");
+    runtime().block_on(async {
+        let secure = serve("LATE:PV", 1.5, (&ca, &ca_key), true).await;
+        let plain = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        plain.set_nonblocking(true).unwrap();
+        let responder = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = responder.local_addr().unwrap().port();
+        let client = PvaClient::builder()
+            .timeout(FACT_BUDGET)
+            .auto_addr_list(false)
+            .addr_list(vec![
+                epics_pva_rs::config::Endpoint::parse("127.0.0.1", port).unwrap(),
+            ])
+            .with_tls(Arc::new(client_config(&[&ca], None)))
+            .build();
+        let plain_port = plain.local_addr().unwrap().port();
+        let answers = async {
+            for (protocol, port) in [
+                ("tcp", plain_port),
+                ("tcp", plain_port),
+                ("tls", secure.report().tls_port),
+            ] {
+                let mut search = [0; 2048];
+                let (len, from) = responder.recv_from(&mut search).await.unwrap();
+                let reply = search_reply(&search[..len], "LATE:PV", protocol, port);
+                responder.send_to(&reply, from).await.unwrap();
+            }
+        };
+        let (got, ()) = tokio::join!(client.pvget("LATE:PV"), answers);
+        assert_eq!(value_of(got.unwrap()), 1.5);
+        let dialled = plain.accept().map(|(_, from)| from);
+        assert_eq!(
+            dialled.unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "dialled a server without TLS"
+        );
+        secure.stop();
     });
 }
 

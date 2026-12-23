@@ -1966,6 +1966,76 @@ pub enum RuleAccess {
     Write,
 }
 
+impl RuleAccess {
+    fn text(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::Read => "READ",
+            Self::Write => "WRITE",
+        }
+    }
+}
+
+/// The METHOD or the AUTHORITY clauses of a rule (epics-base PR #563, #618).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum CredentialClause {
+    /// Not written: the rule does not ask.
+    #[default]
+    Absent,
+    /// The client's own must be one of these, in any case.
+    OneOf(Vec<Vec<u8>>),
+    /// Written with no name, or with an empty one among these: the rule
+    /// grants nothing.
+    Void(Vec<Vec<u8>>),
+}
+
+impl CredentialClause {
+    fn written(names: Vec<Vec<u8>>) -> Self {
+        if names.is_empty() || names.iter().any(Vec::is_empty) {
+            Self::Void(names)
+        } else {
+            Self::OneOf(names)
+        }
+    }
+
+    /// One more clause of the rule: its names join those before it.
+    fn join(&mut self, clause: Self) {
+        *self = match (std::mem::take(self), clause) {
+            (Self::Absent, clause) | (clause, Self::Absent) => clause,
+            (Self::OneOf(before), Self::OneOf(names)) => Self::OneOf([before, names].concat()),
+            (before, clause) => Self::Void([before.names(), clause.names()].concat()),
+        };
+    }
+
+    fn holds(&self, of_client: &str) -> bool {
+        match self {
+            Self::Absent => true,
+            Self::OneOf(names) => names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(of_client.as_bytes())),
+            Self::Void(_) => false,
+        }
+    }
+
+    fn names(&self) -> &[Vec<u8>] {
+        match self {
+            Self::Absent => &[],
+            Self::OneOf(names) | Self::Void(names) => names,
+        }
+    }
+
+    /// A line per name, as `keyword("name")`. An empty clause gets its own, so
+    /// that the lines read back as the same rule.
+    fn dump(&self, keyword: &[u8], out: &mut Vec<u8>) {
+        if matches!(self, Self::Void(names) if !names.iter().any(Vec::is_empty)) {
+            push_all(out, &[b"\t\t", keyword, b"()\n"]);
+        }
+        for name in self.names() {
+            push_all(out, &[b"\t\t", keyword, b"(\"", name, b"\")\n"]);
+        }
+    }
+}
+
 /// A single access rule within an ASG.
 #[derive(Debug, Clone, Default)]
 pub struct AccessRule {
@@ -1976,17 +2046,12 @@ pub struct AccessRule {
     pub access: RuleAccess,
     pub uag: Vec<Vec<u8>>,
     pub hag: Vec<Vec<u8>>,
-    /// Authentication method scope (epics-base PR #563). When set,
-    /// the rule only applies when the requesting client authenticated
-    /// via one of the listed methods. Common values: `"anonymous"`,
-    /// `"ca"`, `"x509"`, `"cap-token"`. Empty vector means "any method".
-    pub method: Vec<Vec<u8>>,
-    /// Cert authority / issuer scope (epics-base PR #563 + #618).
-    /// When set, the rule only applies when the client's authenticator
-    /// was vouched by one of the listed authorities — e.g. an
-    /// X.509 issuer DN, or the cap-token issuer ID. Empty means "any
-    /// authority".
-    pub authority: Vec<Vec<u8>>,
+    /// The methods a client may have authenticated by. Common values:
+    /// `"anonymous"`, `"ca"`, `"x509"`, `"cap-token"`.
+    pub method: CredentialClause,
+    /// The authorities that may have vouched for the client: an X.509 issuer
+    /// DN, or the cap-token issuer ID.
+    pub authority: CredentialClause,
     /// Write-trap mask (epics-base `asLib.y:272-283` `rule_log_option`,
     /// `AS_TRAP_WRITE`). `true` when the RULE header carried the
     /// `TRAPWRITE` option, `false` for `NOTRAPWRITE` or no option.
@@ -2025,6 +2090,18 @@ pub struct AccessRule {
     /// `INP*` link resolution), so an un-evaluable conditional rule
     /// fails CLOSED instead of becoming unconditional.
     pub ignore: bool,
+}
+
+impl AccessRule {
+    /// `ASG(…) RULE(…)`, for a line about this rule of `asg`.
+    fn shown(&self, asg: &[u8]) -> String {
+        shown_rule(asg, self.level, self.access.text())
+    }
+}
+
+fn shown_rule(asg: &[u8], level: i32, access: &str) -> String {
+    let asg = String::from_utf8_lossy(asg);
+    format!("ASG({asg}) RULE({level},{access})")
 }
 
 /// The access a matching rule grants, with the `ignore` flag folded in
@@ -2205,9 +2282,9 @@ impl AccessSecurityGroup {
     /// Whether a rule lets every client read without a condition.
     pub fn lets_everyone_read(&self) -> bool {
         let cs = |rule: &AccessRule| {
-            let scoped = [&rule.uag, &rule.hag, &rule.method, &rule.authority]
-                .iter()
-                .any(|names| !names.is_empty());
+            let scoped = !(rule.uag.is_empty() && rule.hag.is_empty())
+                || rule.method != CredentialClause::Absent
+                || rule.authority != CredentialClause::Absent;
             rule_access(rule) != AccessLevel::NoAccess && !scoped && rule.calc.is_none()
         };
         let p4ps =
@@ -2441,11 +2518,7 @@ impl AccessSecurityConfig {
                 out.extend_from_slice(format!(" value={}\n", CFloat(value)).as_bytes());
             }
             for (index, rule) in asg.rules.iter().enumerate().filter(|(_, r)| !r.ignore) {
-                let access = match rule.access {
-                    RuleAccess::None => "NONE",
-                    RuleAccess::Read => "READ",
-                    RuleAccess::Write => "WRITE",
-                };
+                let access = rule.access.text();
                 let trap = if rule.trap {
                     "TRAPWRITE"
                 } else {
@@ -2455,8 +2528,8 @@ impl AccessSecurityConfig {
                 let braced = !rule.uag.is_empty()
                     || !rule.hag.is_empty()
                     || rule.calc.is_some()
-                    || !rule.method.is_empty()
-                    || !rule.authority.is_empty();
+                    || rule.method != CredentialClause::Absent
+                    || rule.authority != CredentialClause::Absent;
                 out.extend_from_slice(if braced { b" {\n" } else { b"\n" });
                 for (kw, names) in [(b"UAG", &rule.uag), (b"HAG", &rule.hag)] {
                     if !names.is_empty() {
@@ -2464,12 +2537,8 @@ impl AccessSecurityConfig {
                     }
                 }
                 // Not in C base, which disables a rule naming either keyword.
-                for m in &rule.method {
-                    push_all(out, &[b"\t\tMETHOD(\"", m, b"\")\n"]);
-                }
-                for a in &rule.authority {
-                    push_all(out, &[b"\t\tAUTHORITY(\"", a, b"\")\n"]);
-                }
+                rule.method.dump(b"METHOD", out);
+                rule.authority.dump(b"AUTHORITY", out);
                 if let Some(calc) = &rule.calc {
                     let result: &[u8] = if state.result(index) {
                         b"TRUE"
@@ -2508,11 +2577,9 @@ impl AccessSecurityConfig {
     }
 
     /// Method/authority-aware access check. Mirrors epics-base PR
-    /// #563 (METHOD/AUTHORITY) and PR #618 (cert-based ACF). When
-    /// `method` and `authority` are provided, rules with non-empty
-    /// `method`/`authority` lists are gated on a literal match.
-    /// Rules with empty `method`/`authority` ignore those scopes
-    /// (legacy behaviour preserved).
+    /// #563 (METHOD/AUTHORITY) and PR #618 (cert-based ACF): a rule with
+    /// either clause asks for a literal match, as [`CredentialClause`] says;
+    /// one without ignores `method` and `authority`.
     pub fn check_access_method(
         &self,
         asg_name: impl AsRef<[u8]>,
@@ -2683,20 +2750,7 @@ impl AccessSecurityConfig {
             if !rule.hag.is_empty() && !self.any_has_host(&rule.hag, host) {
                 continue;
             }
-            let method_match = rule.method.is_empty()
-                || rule
-                    .method
-                    .iter()
-                    .any(|m| m.eq_ignore_ascii_case(method.as_bytes()));
-            if !method_match {
-                continue;
-            }
-            let authority_match = rule.authority.is_empty()
-                || rule
-                    .authority
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case(authority.as_bytes()));
-            if !authority_match {
+            if !rule.method.holds(method) || !rule.authority.holds(authority) {
                 continue;
             }
             // C `asLibRoutines.c:1048`:
@@ -3615,13 +3669,10 @@ impl<'a> AcfScanner<'a> {
         self.warned = true;
     }
 
-    /// What a rule in p4p's words is short of, which C has no words for.
-    fn warn_of_rule(&mut self, asg: &[u8], rule: &p4p::Rule, what: String) {
-        self.said.push(format!(
-            "{} {}: {what}",
-            crate::runtime::log::ERL_WARNING,
-            rule.shown(asg),
-        ));
+    /// What the `shown` rule is short of, which C has no words for.
+    fn warn_of_rule(&mut self, shown: String, what: String) {
+        let warning = crate::runtime::log::ERL_WARNING;
+        self.said.push(format!("{warning} {shown}: {what}"));
     }
 
     /// asLib.y `yyerror(what)` at the current line: said, and the parse
@@ -4044,7 +4095,7 @@ fn warn_of_undefined_groups(sc: &mut AcfScanner, config: &AccessSecurityConfig) 
                     let name = String::from_utf8_lossy(name);
                     let what =
                         format!("no {kind} Access Group '{name}' defined: it has no members");
-                    sc.warn_of_rule(asg, rule, what);
+                    sc.warn_of_rule(rule.shown(asg), what);
                 }
             }
         }
@@ -4657,7 +4708,10 @@ fn parse_rule(
                             Ok(calc) => p4p::Condition::Calc(calc),
                             Err(why) => {
                                 let asg = asg.expect("the rule was made in it");
-                                sc.warn_of_rule(asg, rule, format!("{why}: it grants nothing"));
+                                sc.warn_of_rule(
+                                    rule.shown(asg),
+                                    format!("{why}: it grants nothing"),
+                                );
                                 p4p::Condition::Never
                             }
                         })
@@ -4677,17 +4731,29 @@ fn parse_rule(
                 if sc.peek() == Some(b'{') {
                     skip_generic_block(sc)?;
                 }
+                let clause = CredentialClause::written(items);
+                if let (CredentialClause::Void(_), Some(asg), Some(rule)) =
+                    (&clause, asg, target.rule(&mut config.asg))
+                {
+                    let shown = match rule {
+                        RuleMade::Cs(rule) => rule.shown(asg),
+                        RuleMade::P4ps(rule) => rule.shown(asg),
+                    };
+                    let kw = String::from_utf8_lossy(&kw);
+                    let what = format!("{kw} with an empty list or name: it grants nothing");
+                    sc.warn_of_rule(shown, what);
+                }
                 match target.rule(&mut config.asg) {
                     Some(RuleMade::Cs(rule)) => if kw == b"METHOD" {
                         &mut rule.method
                     } else {
                         &mut rule.authority
                     }
-                    .extend(items),
+                    .join(clause),
                     Some(RuleMade::P4ps(rule)) => rule.conditions.push(if kw == b"METHOD" {
-                        p4p::Condition::Method(items)
+                        p4p::Condition::Method(clause)
                     } else {
-                        p4p::Condition::Authority(items)
+                        p4p::Condition::Authority(clause)
                     }),
                     None if matches!(target, RuleTarget::Refused) => no_rule_to_disable(sc, &kw),
                     None => {}
@@ -5994,7 +6060,7 @@ ASG(G) {
         );
         assert_eq!(config.hag[b"h".as_slice()], [br"lab\-pc".to_vec()]);
         let rule = &config.asg[b"G".as_slice()].rules[1];
-        assert_eq!(rule.method, [br#"c\"a"#.to_vec()]);
+        assert_eq!(rule.method.names(), [br#"c\"a"#.to_vec()]);
         assert_eq!(
             config.check_access("G", "h", br#"op\"x"#),
             AccessLevel::ReadWrite
@@ -6184,8 +6250,8 @@ ASG(G) {
         )
         .unwrap();
         let rule = &config.asg[b"G".as_slice()].rules[0];
-        assert_eq!(rule.method, [b" ca ".to_vec(), b"x509".to_vec()]);
-        assert_eq!(rule.authority, [b" Root ".to_vec()]);
+        assert_eq!(rule.method.names(), [b" ca ".to_vec(), b"x509".to_vec()]);
+        assert_eq!(rule.authority.names(), [b" Root ".to_vec()]);
     }
 
     /// No record has a name that is not UTF-8, so such a link is a bad input;
@@ -6332,13 +6398,108 @@ ASG(SECURE) {
         let config = parse_acf(acf).unwrap();
         let asg = &config.asg[b"SECURE".as_slice()];
         assert_eq!(asg.rules.len(), 2);
-        assert_eq!(asg.rules[0].method, bs(&["ca", "x509"]));
-        assert_eq!(asg.rules[0].authority, bs(&["ANL CA"]));
-        assert!(
-            asg.rules[1].method.is_empty(),
+        assert_eq!(asg.rules[0].method.names(), bs(&["ca", "x509"]));
+        assert_eq!(asg.rules[0].authority.names(), bs(&["ANL CA"]));
+        assert_eq!(
+            asg.rules[1].method,
+            CredentialClause::Absent,
             "READ rule must not inherit METHOD list",
         );
-        assert!(asg.rules[1].authority.is_empty());
+        assert_eq!(asg.rules[1].authority, CredentialClause::Absent);
+    }
+
+    /// `ascheck` (R7.0.10) loads each and disables its RULE for the keyword.
+    /// This port reads the clause, and must not take an empty one, as a macro
+    /// without a value leaves it, for no clause.
+    #[test]
+    fn a_rule_with_an_empty_method_or_authority_grants_nothing_and_says_so() {
+        let one = |keyword: &str, clause: &str| clause.replace('K', keyword);
+        for (keyword, clause, dumped, p4ps) in ["METHOD", "AUTHORITY"].iter().flat_map(|keyword| {
+            [
+                ("K()", "\t\tK()\n", "\t\tK()\n"),
+                ("K(\"\")", "\t\tK(\"\")\n", "\t\tK()\n"),
+                ("K(){x}", "\t\tK()\n", "\t\tK()\n"),
+                ("K(ca,\"\")", "\t\tK(\"ca\")\n\t\tK(\"\")\n", "\t\tK(ca,)\n"),
+                (
+                    "K() K(ca)",
+                    "\t\tK()\n\t\tK(\"ca\")\n",
+                    "\t\tK()\n\t\tK(ca)\n",
+                ),
+                (
+                    "K(ca) K()",
+                    "\t\tK()\n\t\tK(\"ca\")\n",
+                    "\t\tK(ca)\n\t\tK()\n",
+                ),
+            ]
+            .map(|(clause, dumped, p4ps)| {
+                (
+                    keyword,
+                    one(keyword, clause),
+                    one(keyword, dumped),
+                    one(keyword, p4ps),
+                )
+            })
+        }) {
+            for (word, dumped) in [("WRITE", dumped), ("PUT", p4ps)] {
+                let acf = format!("ASG(DEFAULT) {{ RULE(1,{word}) {{ {clause} }} }}");
+                let config = parse_p4p_acf(&acf).unwrap();
+                for name in ["", "ca"] {
+                    for (method, authority) in [(name, ""), ("", name)] {
+                        let asker = p4p::Asker {
+                            host: b"h",
+                            user: b"u",
+                            roles: &[],
+                            asl: 0,
+                            method,
+                            authority,
+                        };
+                        let (rights, _) = config.rights_for(b"DEFAULT", &asker);
+                        assert!(!rights.allow(Rights::READ), "{acf} {method} {authority}");
+                    }
+                }
+                assert!(!config.asg[b"DEFAULT".as_slice()].lets_everyone_read());
+                let warning = format!(
+                    "WARNING ASG(DEFAULT) RULE(1,{word}): {keyword} with an empty list or \
+                     name: it grants nothing"
+                );
+                assert_eq!(p4p_said(&acf), [warning], "{acf}");
+                let dump = String::from_utf8(config.dump_rules(None)).unwrap();
+                let rule = format!("\tRULE(1,{word},NOTRAPWRITE) {{\n{dumped}\t}}\n");
+                assert_eq!(dump, format!("ASG(DEFAULT) {{\n{rule}}}\n"), "{acf}");
+            }
+        }
+    }
+
+    /// The other clauses with nothing in them: `ascheck` (R7.0.10) refuses
+    /// the file, and an INP without a name stays bad.
+    #[test]
+    fn no_empty_clause_reads_as_an_unwritten_one() {
+        for clause in [
+            "UAG()",
+            "UAG(\"\")",
+            "HAG()",
+            "HAG(\"\")",
+            "CALC()",
+            "CALC(\"\")",
+            "",
+        ] {
+            let acf = format!("ASG(DEFAULT) {{ RULE(1,WRITE) {{ {clause} }} }}");
+            assert!(parse_acf(&acf).is_err(), "{acf}");
+            let acf = acf.replace("WRITE", "PUT");
+            if let Ok(config) = parse_p4p_acf(&acf) {
+                assert_eq!(given(&config, b""), "----", "{acf}");
+                assert_eq!(p4p_said(&acf).len(), 1, "{acf}");
+            }
+        }
+        for group in ["UAG(G) {}", "HAG(G) {}", "ASG(G) {}", "ASG(G) { INPA() }"] {
+            assert!(parse_acf(group).is_err(), "{group}");
+        }
+        let config =
+            parse_acf("ASG(DEFAULT) { INPA(\"\") RULE(1,WRITE) { CALC(\"A=0\") } }").unwrap();
+        assert_eq!(
+            config.check_access("DEFAULT", "h", "u"),
+            AccessLevel::NoAccess
+        );
     }
 
     #[test]
@@ -6776,8 +6937,8 @@ ASG(DEFAULT) { RULE(1, READ) }
             let config =
                 parse_acf(format!("{acf}\n").as_bytes()).unwrap_or_else(|e| panic!("{acf}: {e}"));
             let rule = &config.asg[b"g".as_slice()].rules[0];
-            assert_eq!(rule.method, bs(&method), "{acf}");
-            assert_eq!(rule.authority, bs(&authority), "{acf}");
+            assert_eq!(rule.method.names(), bs(&method), "{acf}");
+            assert_eq!(rule.authority.names(), bs(&authority), "{acf}");
         }
         for acf in [
             "ASG(g){RULE(1,READ){METHOD}}",

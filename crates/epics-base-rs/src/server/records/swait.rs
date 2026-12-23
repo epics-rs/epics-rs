@@ -7,7 +7,7 @@ use super::link_status::{SWAIT_NO_PV, SWAIT_PV_NC, SWAIT_PV_OK, SWAIT_PV_STATUS_
 use crate::calc::NumericInputs;
 use crate::calc::{Rpcl, eval as calc_eval};
 use crate::error::{CaError, CaResult};
-use crate::runtime::background::{CallbackBody, CallbackCell};
+use crate::runtime::background::{CallbackPriority, QueueBody, QueueCell, QueueTurns};
 use crate::runtime::task::request_cell;
 use crate::server::database::AsyncDbHandle;
 use crate::server::rec_dyn_link::{
@@ -65,17 +65,20 @@ impl Inbox {
 
 /// The record's [`Inbox`] applied under its hold, as one cell per record: C
 /// runs each link callback on the `recDynLink` task (swaitRecord.c:818-926),
-/// and a full band here delays the events, never drops them. A run takes one
-/// event and requests the next one's, as `inputChanged` makes one
-/// `callbackRequest` per input.
+/// and a full band here delays the events, never drops them. Each is applied
+/// under a hold of its own, as each of C's callbacks takes `dbScanLock`.
 struct LinkEvents {
-    cell: std::sync::Weak<CallbackCell<Self>>,
     name: crate::types::RecordName,
     h: AsyncDbHandle,
+    inbox: Arc<Inbox>,
 }
 
-impl CallbackBody for LinkEvents {
-    fn run(&self) {
+impl QueueBody for LinkEvents {
+    fn queued(&self) -> usize {
+        self.inbox.0.lock().unwrap().len()
+    }
+
+    fn serve_oldest(&self) -> Option<CallbackPriority> {
         let name = &self.name;
         let next = self.h.with_held(name, |held| {
             let (owes, next) = held.with(|rec, common| {
@@ -93,11 +96,7 @@ impl CallbackBody for LinkEvents {
             }
             next
         });
-        if let Some(priority) = next.flatten()
-            && let Some(cell) = self.cell.upgrade()
-        {
-            let _ = request_cell(priority, &cell);
-        }
+        next.flatten()
     }
 }
 
@@ -321,7 +320,7 @@ pub struct SwaitRecord {
     #[state]
     async_ctx: Option<(crate::types::RecordName, AsyncDbHandle)>,
     #[state]
-    link_events: Option<Arc<CallbackCell<LinkEvents>>>,
+    link_events: Option<Arc<QueueCell<LinkEvents>>>,
     /// This cycle's SCAN is I/O Intr.
     #[state]
     io_intr: bool,
@@ -1196,10 +1195,10 @@ impl Record for SwaitRecord {
     }
 
     fn set_async_context(&mut self, name: crate::types::RecordName, db: AsyncDbHandle) {
-        self.link_events = Some(CallbackCell::new_cyclic(|cell| LinkEvents {
-            cell: cell.clone(),
+        self.link_events = Some(QueueTurns::cell(LinkEvents {
             name: name.clone(),
             h: db.clone(),
+            inbox: self.inbox.clone(),
         }));
         self.async_ctx = Some((name, db));
     }
@@ -1565,10 +1564,8 @@ mod process_tests {
         assert_eq!(rec.val, 6.0, "no VAL token: no accumulation");
     }
 
-    /// C's second `inputChanged` queues its own callback (swaitRecord.c:852),
-    /// behind what the band has queued before it.
     #[epics_macros_rs::epics_test]
-    async fn the_second_link_event_runs_behind_what_the_band_has_queued() {
+    async fn a_run_applies_all_the_link_events_waiting() {
         use crate::runtime::task::spawn_background;
         crate::runtime::task::background_arm();
         let db = crate::server::database::PvDatabase::new();
@@ -1602,7 +1599,7 @@ mod process_tests {
             let _ = held.recv();
         }));
         started.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
-        for _ in 0..2 {
+        for _ in 0..51 {
             inbox
                 .0
                 .lock()
@@ -1612,7 +1609,6 @@ mod process_tests {
         }
         let behind = queued();
         drop(release);
-        assert_eq!(behind.await.unwrap(), 1);
-        assert_eq!(queued().await.unwrap(), 0);
+        assert_eq!(behind.await.unwrap(), 0);
     }
 }

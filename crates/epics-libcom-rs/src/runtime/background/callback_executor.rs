@@ -471,7 +471,8 @@ impl<B: CallbackBody> CallbackCell<B> {
     /// [`new`](Self::new) for a body that requests its own cell: a run serves
     /// one of its waiting items and requests the next, which goes behind what
     /// the band has queued meanwhile, as each item's own `callbackRequest`
-    /// does in C.
+    /// does in C. For a queue without a limit see
+    /// [`QueueTurns`](super::QueueTurns).
     pub fn new_cyclic(body: impl FnOnce(&std::sync::Weak<Self>) -> B) -> Arc<Self> {
         Arc::new_cyclic(|cell| CallbackCell {
             queued: AtomicBool::new(false),

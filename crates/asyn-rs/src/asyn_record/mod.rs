@@ -38,8 +38,9 @@ use epics_base_rs::server::record::{
     FieldMetadataOverride, ProcessOutcome, Record, RecordProcessResult, ScanType,
 };
 use epics_base_rs::types::{DbFieldType, EpicsValue, PvString};
-use epics_libcom_rs::runtime::background::{CallbackBody, CallbackCell};
+use epics_libcom_rs::runtime::background::{CallbackPriority, QueueBody, QueueCell, QueueTurns};
 use epics_libcom_rs::runtime::epics_string::raw_from_escaped_into;
+use epics_libcom_rs::runtime::task::request_cell;
 
 use crate::drivers::option_parse::{is_option_key, option_key};
 use crate::error::{AsynError, AsynResult, AsynStatus};
@@ -518,7 +519,7 @@ pub struct AsynRecord {
     band: RecordBand,
     /// The `asynCallbackSpecial` requests queued on a blocking port.
     #[state]
-    special_lane: Arc<CallbackCell<SpecialLane>>,
+    special_lane: Arc<QueueCell<SpecialLane>>,
     /// The record's `asynCallbackSpecial` requests — see
     /// [`Self::special_request`].
     #[state]
@@ -2430,7 +2431,7 @@ impl SpecialRequest {
 /// request the record wrote. The result goes to the record's [`SpecialLane`]
 /// before the cell is released, so a put that reuses the cell never meets it.
 struct SpecialBody {
-    lane: Arc<CallbackCell<SpecialLane>>,
+    lane: Arc<QueueCell<SpecialLane>>,
     request: parking_lot::Mutex<SpecialRequest>,
     /// The result of a request that ran in place, for the put that ran it.
     ran_in_place: parking_lot::Mutex<Option<SpecialDone>>,
@@ -2541,20 +2542,14 @@ fn read_eos(port: &mut dyn PortCalls, user: &SpecialUser) -> (String, String) {
 /// a blocking port. C's port thread runs each callback whole, record fields
 /// included, in queue order (asynRecord.c:834-899). Here the port half runs on
 /// the port's actor ([`SpecialBody`]), which hands its result over, and a run
-/// of this cell takes the oldest under the record's hold, on the record's
-/// band, and requests the next one's: the hold is never taken on the actor
-/// thread, since a record holding it may be waiting on that actor. Being a
-/// [`CallbackCell`], a full band delays it and never drops it.
+/// of this cell applies those waiting, each under the record's hold, on the
+/// record's band: the hold is never taken on the actor thread, since a record
+/// holding it may be waiting on that actor. Being a [`QueueCell`], a full band
+/// delays it and never drops it.
 struct SpecialLane {
-    cell: std::sync::Weak<CallbackCell<Self>>,
     /// The results not yet applied, oldest first, each with the band the
     /// record's `PRIO` selected as it was queued.
-    done: parking_lot::Mutex<
-        std::collections::VecDeque<(
-            SpecialDone,
-            epics_libcom_rs::runtime::task::CallbackPriority,
-        )>,
-    >,
+    done: parking_lot::Mutex<std::collections::VecDeque<(SpecialDone, CallbackPriority)>>,
     /// The record the runs apply results to, set at `add_record`.
     record: parking_lot::Mutex<Option<(epics_base_rs::types::RecordName, AsyncDbHandle)>>,
     /// Held by a test to stop a run before it takes the next result.
@@ -2563,9 +2558,8 @@ struct SpecialLane {
 }
 
 impl SpecialLane {
-    fn cell() -> Arc<CallbackCell<Self>> {
-        CallbackCell::new_cyclic(|cell| Self {
-            cell: cell.clone(),
+    fn cell() -> Arc<QueueCell<Self>> {
+        QueueTurns::cell(Self {
             done: Default::default(),
             record: Default::default(),
             #[cfg(test)]
@@ -2574,23 +2568,23 @@ impl SpecialLane {
     }
 
     /// From the port's actor, as the callback ends.
-    fn complete(
-        lane: &Arc<CallbackCell<Self>>,
-        done: SpecialDone,
-        prio: epics_libcom_rs::runtime::task::CallbackPriority,
-    ) {
+    fn complete(lane: &Arc<QueueCell<Self>>, done: SpecialDone, prio: CallbackPriority) {
         lane.body().done.lock().push_back((done, prio));
-        let _ = epics_libcom_rs::runtime::task::request_cell(prio, lane);
+        let _ = request_cell(prio, lane);
     }
 }
 
-impl CallbackBody for SpecialLane {
-    fn run(&self) {
+impl QueueBody for SpecialLane {
+    fn queued(&self) -> usize {
+        self.done.lock().len()
+    }
+
+    fn serve_oldest(&self) -> Option<CallbackPriority> {
         #[cfg(test)]
         let _gate = self.gate.lock();
         let record = self.record.lock().clone();
         let applied = record.and_then(|(name, db)| {
-            db.with_own(name, |rec, _| {
+            db.with_own(&name, |rec, _| {
                 let (done, next) = {
                     let mut waiting = self.done.lock();
                     let (done, _) = waiting.pop_front()?;
@@ -2602,16 +2596,11 @@ impl CallbackBody for SpecialLane {
                 next
             })
         });
-        match applied {
-            Some(Some(prio)) => {
-                if let Some(lane) = self.cell.upgrade() {
-                    let _ = epics_libcom_rs::runtime::task::request_cell(prio, &lane);
-                }
-            }
-            Some(None) => {}
-            // The record is gone, and what was queued for it with it.
-            None => self.done.lock().clear(),
-        }
+        // The record is gone, and what was queued for it with it.
+        applied.unwrap_or_else(|| {
+            self.done.lock().clear();
+            None
+        })
     }
 }
 
@@ -11409,7 +11398,7 @@ mod tests {
     }
 
     #[epics_base_rs::epics_test]
-    async fn the_second_special_result_is_applied_behind_what_the_band_has_queued() {
+    async fn a_run_applies_all_the_special_results_waiting() {
         use epics_libcom_rs::runtime::task::spawn_background;
         epics_libcom_rs::runtime::task::background_arm();
         let db = epics_base_rs::server::database::PvDatabase::new();
@@ -11439,13 +11428,12 @@ mod tests {
             let _ = held.recv();
         }));
         started.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
-        for _ in 0..2 {
+        for _ in 0..51 {
             SpecialLane::complete(&lane, SpecialDone::Ran(None, Readback::None), band);
         }
         let behind = waiting();
         drop(release);
-        assert_eq!(behind.await.unwrap(), 1);
-        assert_eq!(waiting().await.unwrap(), 0);
+        assert_eq!(behind.await.unwrap(), 0);
     }
 
     /// Boundary: `AQR` (Abort Queue Request) that loses the race to the port

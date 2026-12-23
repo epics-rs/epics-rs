@@ -41,6 +41,7 @@ pub mod delayed_timer;
 // rather than restated in the crate above.
 pub mod facility;
 pub mod future_exec;
+pub mod queue_turns;
 pub mod scan_once;
 pub mod timer_sleep;
 
@@ -56,6 +57,7 @@ pub use future_exec::{
     AbortHandle, DEFAULT_SPAWN_PRIORITY, JoinError, JoinFuture, OnBand, spawn_blocking_offloaded,
     spawn_blocking_on, spawn_future, spawn_future_after,
 };
+pub use queue_turns::{QueueBody, QueueCell, QueueTurns, Turn};
 pub use timer_sleep::{Sleep, TimerInterval};
 
 pub use scan_once::{

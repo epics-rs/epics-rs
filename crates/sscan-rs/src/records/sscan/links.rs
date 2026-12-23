@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
+use epics_base_rs::runtime::background::{CallbackPriority, QueueBody};
 use epics_base_rs::runtime::task::request_cell;
 use epics_base_rs::runtime::time::deadline_from_now;
 use epics_base_rs::server::database::AsyncDbHandle;
@@ -61,36 +61,24 @@ impl Inbox {
 
 /// The record's [`Inbox`] applied under its lock, as one cell per record: C
 /// runs each link callback on its `recDynLink` thread, and a full band here
-/// delays the events, never drops them. A run takes one event and requests the
-/// next one's, so a PV that is never quiet takes turns with the band's other
-/// callbacks.
+/// delays the events, never drops them.
 pub(crate) struct LinkEvents {
-    cell: std::sync::Weak<CallbackCell<Self>>,
-    h: AsyncDbHandle,
-    name: String,
+    pub(crate) h: AsyncDbHandle,
+    pub(crate) name: String,
+    pub(crate) inbox: Arc<Inbox>,
 }
 
-impl LinkEvents {
-    pub(crate) fn cell(h: AsyncDbHandle, name: String) -> Arc<CallbackCell<Self>> {
-        CallbackCell::new_cyclic(|cell| Self {
-            cell: cell.clone(),
-            h,
-            name,
-        })
+impl QueueBody for LinkEvents {
+    fn queued(&self) -> usize {
+        self.inbox.events.lock().unwrap().len()
     }
-}
 
-impl CallbackBody for LinkEvents {
-    fn run(&self) {
+    fn serve_oldest(&self) -> Option<CallbackPriority> {
         let mut next = None;
         with_sscan(&self.h, &self.name, |s, own| {
             next = s.apply_event(own).then(|| s.band.priority());
         });
-        if let Some(priority) = next
-            && let Some(cell) = self.cell.upgrade()
-        {
-            let _ = request_cell(priority, &cell);
-        }
+        next
     }
 }
 
@@ -738,7 +726,7 @@ mod tests {
     }
 
     #[epics_base_rs::epics_test]
-    async fn the_second_link_event_runs_behind_what_the_band_has_queued() {
+    async fn a_run_applies_all_the_link_events_waiting() {
         use epics_base_rs::runtime::task::{request_cell, spawn_background};
         let (name, factory) = crate::sscan_record_factory();
         let (db, _) = IocBuilder::new()
@@ -769,14 +757,13 @@ mod tests {
             let _ = held.recv();
         }));
         started.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
-        for _ in 0..2 {
+        for _ in 0..51 {
             inbox.push(T1_OUT, 0, LinkEvent::Down);
             request_cell(band, &events).unwrap();
         }
         let behind = queued();
         drop(release);
-        assert_eq!(behind.await.unwrap(), 1);
-        assert_eq!(queued().await.unwrap(), 0);
+        assert_eq!(behind.await.unwrap(), 0);
     }
 
     /// C's `cv=%f` spells a NaN `nan`, and `-nan` when its sign bit is set.

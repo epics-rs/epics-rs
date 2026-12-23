@@ -50,17 +50,20 @@ fn pvget_and_pvmonitor_treat_no_pv_name_as_no_work() {
 #[test]
 fn an_env_filter_directive_in_pvxs_log_is_not_complained_of() {
     for (pvxs_log, want) in [
-        ("epics_pva_rs=debug", ""),
+        ("epics_pva_rs=debug", None),
         (
             "pvxs.*=debug",
-            "PVXS_LOG ignore invalid level: 'pvxs.*=debug'\n",
+            Some("PVXS_LOG ignore invalid level: 'pvxs.*=debug'"),
         ),
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_pvget-rs"))
             .env("PVXS_LOG", pvxs_log)
             .output()
             .expect("run CLI");
-        assert_eq!(String::from_utf8_lossy(&out.stderr), want, "{pvxs_log}");
+        // Beside it stands what the library says at debug level.
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let complaints = stderr.lines().filter(|line| line.contains("PVXS_LOG"));
+        assert!(complaints.eq(want), "{pvxs_log}: {stderr}");
     }
 }
 

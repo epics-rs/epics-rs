@@ -231,7 +231,9 @@ mod tests {
             assert_eq!(set_address(inside, 5076), Ok(sa), "{after}");
             assert!(matches!(sa, SocketAddr::V6(a) if a.scope_id() == 7), "{sa}");
         }
-        assert!(set_address("[fe80::1]%nosuch:9", 0).is_err());
+        // An error, but for Apple's getaddrinfo, which reads it as scope 0.
+        let [after, inside] = ["[fe80::1]%nosuch:9", "[fe80::1%nosuch]:9"];
+        assert_eq!(set_address(after, 0), set_address(inside, 0));
     }
 
     #[test]

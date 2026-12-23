@@ -432,7 +432,7 @@ mod with_another_run {
     use super::*;
 
     use epics_base_rs::error::CaError;
-    use epics_base_rs::server::shutdown_signal::{self, application_owns, recv_alone};
+    use epics_base_rs::server::shutdown_signal::{RunAlone, ShutdownSignal, application_owns};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const SIGNAL: &str = "IOC_SIGNAL_EXIT_SIGNAL";
@@ -468,10 +468,9 @@ mod with_another_run {
         }
         assert!(!application_owns());
         // As a server run alone does.
-        let by = recv_alone().await;
-        epics_base_rs::runtime::task::spawn_blocking(move || shutdown_signal::exit_by(by))
-            .await
-            .unwrap();
+        let alone = RunAlone::begin(ShutdownSignal::BOTH, ShutdownSignal::BOTH);
+        let by = alone.signal().await;
+        panic!("{}", alone.exit_by(by).await);
     }
 
     /// A signal that comes too late for the first IOC, in its exit callbacks,
@@ -735,7 +734,7 @@ mod with_another_run {
     #[cfg(tokio_backend)]
     #[epics_base_rs::epics_test]
     async fn an_ioc_refused_in_the_drain_of_another_waits_for_it() {
-        use shutdown_signal::{TerminateClaim, recv_claimed};
+        use epics_base_rs::server::shutdown_signal::{TerminateClaim, recv_claimed};
         const TEST: &str = "an_ioc_refused_in_the_drain_of_another_waits_for_it";
         if own_process::is_child() {
             let (drains, mut draining) = tokio::sync::oneshot::channel();
@@ -769,7 +768,9 @@ mod with_another_run {
     #[cfg(tokio_backend)]
     #[epics_base_rs::epics_test]
     async fn an_ioc_refused_by_one_that_answered_a_signal_and_goes_on_returns() {
-        use shutdown_signal::{Application, ShutdownSignal::Terminate, recv};
+        use epics_base_rs::server::shutdown_signal::{
+            Application, ShutdownSignal::Terminate, recv,
+        };
         const TEST: &str = "an_ioc_refused_by_one_that_answered_a_signal_and_goes_on_returns";
         if own_process::is_child() {
             let _first = Application::begin().unwrap();

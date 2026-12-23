@@ -391,7 +391,7 @@ impl PvaServer {
                 bound.start(source)?,
                 on_started,
             ) => ended,
-            failed = exit_after_application() => Err(failed),
+            failed = exit_by_a_caught_signal() => Err(failed),
         };
         #[cfg(exec_backend)]
         crate::server_native::serving::run_native_server_reporting(
@@ -476,23 +476,14 @@ impl PvaServer {
     }
 }
 
-/// End the process by a signal whose default action an application that has
-/// ended took away. Off the calling task: the exit callbacks may need its
-/// runtime to run.
+/// End the process by a signal that nobody answers, though its default action
+/// is gone: another server or an application has caught it.
 #[cfg(tokio_backend)]
-async fn exit_after_application() -> crate::error::PvaError {
-    #[cfg(unix)]
-    {
-        use epics_base_rs::server::shutdown_signal::{exit_by, recv_after_application};
-        let signal = recv_after_application().await;
-        let end = epics_base_rs::runtime::task::spawn_blocking(move || exit_by(signal));
-        match end.await {
-            Ok(never) => never,
-            Err(e) => std::io::Error::other(format!("exit callbacks failed: {e}")).into(),
-        }
-    }
-    #[cfg(not(unix))]
-    std::future::pending().await
+async fn exit_by_a_caught_signal() -> crate::error::PvaError {
+    use epics_base_rs::server::shutdown_signal::{RunAlone, ShutdownSignal};
+    let alone = RunAlone::begin(&[], ShutdownSignal::BOTH);
+    let by = alone.signal().await;
+    alone.exit_by(by).await.into()
 }
 
 // Every test here awaits a tokio server on `#[tokio::test]`.

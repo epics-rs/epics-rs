@@ -398,12 +398,16 @@ impl PvaServer {
     /// task panicked or exited abnormally, with the server's ports free.
     /// Under an `IocApplication` the signals are the application's.
     pub async fn run(mut self) -> PvaResult<()> {
+        use epics_base_rs::server::shutdown_signal::{RunAlone, ShutdownSignal};
         let interrupter = self.interrupter();
-        tokio::select! {
-            _ = epics_base_rs::server::shutdown_signal::recv_alone() => Ok(()),
+        let alone = RunAlone::begin(ShutdownSignal::BOTH, &[ShutdownSignal::Terminate]);
+        let ended = tokio::select! {
+            _ = alone.signal() => return Ok(()),
             _ = interrupter.0.notified() => Ok(()),
             res = self.ended() => res,
-        }
+        };
+        alone.over();
+        ended
     }
 
     /// End the coming [`Self::run`] as soon as it is called, as pvxs

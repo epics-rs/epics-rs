@@ -19,6 +19,8 @@
 //! primitives, prefer `tokio::sync::mpsc` / `parking_lot::Mutex`
 //! directly.
 
+#[cfg(tokio_backend)]
+use epics_base_rs::server::shutdown_signal::{RunAlone, ShutdownSignal};
 use std::fmt;
 
 /// Server identity emitted in BEACON / SEARCH_RESPONSE frames.
@@ -113,7 +115,8 @@ pub struct Detailed(pub bool);
 /// callers can `await` the first of them.
 ///
 /// Unlike pvxs's, dropping it does not restore the previous disposition:
-/// tokio's handler stays, so a later signal no longer ends the process.
+/// tokio's handler stays, so that neither a later SIGTERM nor a later SIGINT
+/// does anything unless the program answers it.
 ///
 /// `tokio_backend`, and structurally rather than by doc comment:
 /// [`SigInt::new`] spawns a task, so calling it with no reactor panics
@@ -126,6 +129,7 @@ pub struct Detailed(pub bool);
 pub struct SigInt {
     triggered: tokio_util::sync::CancellationToken,
     task: tokio::task::JoinHandle<()>,
+    _alone: RunAlone,
 }
 
 #[cfg(tokio_backend)]
@@ -135,6 +139,9 @@ impl SigInt {
 
         let triggered = tokio_util::sync::CancellationToken::new();
         let trigger = triggered.clone();
+        let alone = RunAlone::begin(ShutdownSignal::BOTH, &[]);
+        // Before the trap: one the process started with ignored is known by it.
+        alone.catch();
         let mut trap = Box::pin(
             async move {
                 trapped_signal().await;
@@ -145,7 +152,11 @@ impl SigInt {
         // The first poll sets the handlers.
         let _ = trap.as_mut().now_or_never();
         let task = tokio::spawn(trap);
-        std::sync::Arc::new(Self { triggered, task })
+        std::sync::Arc::new(Self {
+            triggered,
+            task,
+            _alone: alone,
+        })
     }
 
     /// Block until SIGINT or SIGTERM (Ctrl-C on Windows) is received; at

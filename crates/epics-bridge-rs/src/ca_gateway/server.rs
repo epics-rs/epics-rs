@@ -1285,17 +1285,27 @@ impl GatewayServer {
         // rather than re-deriving it from its own thread.
         let reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("the CA gateway run loop is awaited on its reactor");
+        use epics_base_rs::server::shutdown_signal::{RunAlone, ShutdownSignal};
         let running = self.hold_exit();
+        let alone = RunAlone::begin(ShutdownSignal::BOTH, ShutdownSignal::BOTH);
         // The default action of either signal ends the process, so they are
         // caught before a start that waits on an upstream.
         let signals = self.spawn_signal_handler(&reactor).map(AbortOnDrop);
         let ended = tokio::select! {
-            ended = self.serve(&reactor) => ended,
-            by = self.stop_asked() => {
+            ended = self.serve(&reactor) => {
+                match ended {
+                    Ok(_) => alone.over(),
+                    Err(_) => alone.failed(),
+                }
+                ended
+            }
+            by = self.stop_asked(&alone) => {
                 tracing::info!("ca-gateway-rs: {by} — shutting down");
                 Ok(RunEnd::QuitServer)
             }
         };
+        // A further signal does not wait for the rest.
+        drop(alone);
         let _ = running.send(Stopping);
         drop(signals);
         self.upstream.shutdown().await;
@@ -1305,10 +1315,13 @@ impl GatewayServer {
 
     /// Wait for a [`ShutdownHandle`] to ask for the end, or a signal that is
     /// not the application's.
-    async fn stop_asked(&self) -> &'static str {
-        use epics_base_rs::server::shutdown_signal::{ShutdownSignal, recv_alone};
+    async fn stop_asked(
+        &self,
+        alone: &epics_base_rs::server::shutdown_signal::RunAlone,
+    ) -> &'static str {
+        use epics_base_rs::server::shutdown_signal::ShutdownSignal;
         tokio::select! {
-            by = recv_alone() => match by {
+            by = alone.signal() => match by {
                 ShutdownSignal::Terminate => "SIGTERM received",
                 ShutdownSignal::Interrupt => "SIGINT received",
             },

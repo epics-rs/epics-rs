@@ -208,3 +208,153 @@ async fn a_program_that_takes_the_signal_is_not_ended_by_its_database_server() {
     let ended = child.output();
     assert!(ended.status.success(), "{ended:?}");
 }
+
+/// Once the run has gone SIGINT is the program's alone, and SIGTERM ends the
+/// process unless the caller dropped the run for it.
+#[cfg(unix)]
+mod once_the_run_has_gone {
+    use super::*;
+
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::{ChildStdout, Stdio};
+    use tokio::signal::unix::{SignalKind, signal};
+
+    const GONE: &str = "a-running-server: the run has gone";
+    const TAKEN: &str = "a-running-server: the program took it";
+    const HOW: &str = "A_RUNNING_SERVER_HOW";
+
+    type Lines = std::io::Lines<BufReader<ChildStdout>>;
+
+    /// This module's `test` as a child, once its run has gone.
+    fn gone(test: &str, how: &str) -> (own_process::Running, Lines) {
+        let name = format!("a_running_server_ends_when_asked::once_the_run_has_gone::{test}");
+        let mut child = own_process::Child::new(&name);
+        child.command().env(HOW, how).stdin(Stdio::piped());
+        let mut child = child.spawn();
+        let out = child.process().stdout.take().unwrap();
+        let mut lines = BufReader::new(out).lines();
+        says(&mut lines, GONE);
+        (child, lines)
+    }
+
+    fn says(lines: &mut Lines, what: &str) {
+        let mut lines = lines.map(Result::unwrap);
+        assert!(lines.any(|line| line.contains(what)), "never: {what}");
+    }
+
+    fn kill(child: &mut own_process::Running, signal: i32) {
+        let pid = child.process().id() as i32;
+        // SAFETY: a signal to our own child's pid.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    }
+
+    /// `run` as it is once it has been polled, and waits.
+    async fn begun(run: &mut (impl Future + Unpin)) {
+        assert!(run.now_or_never().is_none(), "run ended by itself");
+    }
+
+    #[tokio::test]
+    async fn a_sigterm_ends_the_process_and_a_sigint_does_not() {
+        const TEST: &str = "a_sigterm_ends_the_process_and_a_sigint_does_not";
+        if own_process::is_child() {
+            let mut interrupt = signal(SignalKind::interrupt()).unwrap();
+            let server = server();
+            let interrupter = server.interrupter();
+            let mut run = Box::pin(server.run());
+            match std::env::var(HOW).unwrap().as_str() {
+                "dropped" => {
+                    begun(&mut run).await;
+                    drop(run);
+                }
+                "aborted" => {
+                    let run = tokio::spawn(run);
+                    tokio::task::yield_now().await;
+                    assert!(!run.is_finished(), "run ended by itself");
+                    run.abort();
+                    assert!(run.await.unwrap_err().is_cancelled());
+                }
+                "returned" => {
+                    begun(&mut run).await;
+                    interrupter.interrupt();
+                    run.await.unwrap();
+                }
+                how => unreachable!("{how}"),
+            }
+            println!("{GONE}");
+            loop {
+                interrupt.recv().await;
+                println!("{TAKEN}");
+            }
+        }
+        std::thread::scope(|all| {
+            for how in ["dropped", "aborted", "returned"] {
+                all.spawn(move || {
+                    let (mut child, mut lines) = gone(TEST, how);
+                    for _ in 0..3 {
+                        kill(&mut child, libc::SIGINT);
+                        says(&mut lines, TAKEN);
+                    }
+                    kill(&mut child, libc::SIGTERM);
+                    let ended = child.process().wait().unwrap();
+                    assert_eq!(ended.signal(), Some(libc::SIGTERM), "{how}: {ended:?}");
+                });
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn the_signal_a_caller_dropped_it_for_is_the_callers() {
+        const TEST: &str = "the_signal_a_caller_dropped_it_for_is_the_callers";
+        if own_process::is_child() {
+            let kind = std::env::var(HOW).unwrap().parse().unwrap();
+            let mut own = signal(SignalKind::from_raw(kind)).unwrap();
+            // SAFETY: `raise` has no preconditions.
+            let raise = || assert_eq!(unsafe { libc::raise(kind) }, 0);
+            {
+                let mut run = Box::pin(server().run());
+                begun(&mut run).await;
+                raise();
+                tokio::select! {
+                    ended = &mut run => panic!("{ended:?}"),
+                    _ = own.recv() => {}
+                }
+            }
+            println!("{GONE}");
+            let line = || std::io::stdin().read_line(&mut String::new()).unwrap();
+            tokio::task::spawn_blocking(line).await.unwrap();
+            println!("{TAKEN}");
+            return;
+        }
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            let (mut child, mut lines) = gone(TEST, &signal.to_string());
+            // absence-window: a save, longer than any turn of ours.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            writeln!(child.process().stdin.as_mut().unwrap()).unwrap();
+            says(&mut lines, TAKEN);
+            let ended = child.process().wait().unwrap();
+            assert!(ended.success(), "{signal}: {ended:?}");
+        }
+    }
+
+    /// A handler of ours stays when its owner has gone, and the run alone would
+    /// leave the SIGTERM to nobody.
+    #[tokio::test]
+    async fn a_sigterm_that_was_caught_before_ends_the_process_too() {
+        use epics_base_rs::server::shutdown_signal::{Application, ShutdownSignal, recv};
+
+        const TEST: &str = "a_sigterm_that_was_caught_before_ends_the_process_too";
+        if own_process::is_child() {
+            let application = Application::begin().expect("the only one");
+            begun(&mut Box::pin(recv(ShutdownSignal::Terminate))).await;
+            drop(application);
+            begun(&mut Box::pin(server().run())).await;
+            println!("{GONE}");
+            return std::future::pending().await;
+        }
+        let (mut child, _lines) = gone(TEST, "");
+        kill(&mut child, libc::SIGTERM);
+        let ended = child.process().wait().unwrap();
+        assert_eq!(ended.signal(), Some(libc::SIGTERM), "{ended:?}");
+    }
+}

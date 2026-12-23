@@ -90,6 +90,8 @@ pub struct QsrvPvStore {
     /// evicted on `notify_channel_close`, which the wire layer fires
     /// for explicit DESTROY_CHANNEL and on connection teardown alike.
     channel_cache: ChannelCache,
+    /// [`BridgeProvider::read_gate`].
+    gate: epics_base_rs::server::access_security::AccessGate,
 }
 
 /// See [`QsrvPvStore::channel_cache`].
@@ -145,6 +147,7 @@ impl QsrvPvStore {
     ) -> Self {
         Self {
             reactor,
+            gate: provider.read_gate(),
             provider,
             channel_cache: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         }
@@ -330,6 +333,33 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
     // thread identity through the type-state
     // `_checked` overrides so every wire op runs against the
     // ACF policy with the correct user/host.
+
+    fn access(&self) -> &epics_base_rs::server::access_security::AccessGate {
+        &self.gate
+    }
+
+    async fn revalidate_read(
+        &self,
+        pv_name: &[u8],
+        ctx: epics_pva_rs::server_native::source::ChannelContext,
+    ) -> Option<epics_pva_rs::server_native::source::AccessChecked> {
+        let creds = ctx_to_creds(&ctx);
+        if !self.provider.can_read_creds(pv_name, &creds).await {
+            return None;
+        }
+        let checked = self
+            .gate
+            .check_with_roles(
+                RecordName::from(pv_name),
+                &creds.host,
+                &creds.user,
+                &creds.roles,
+                &creds.method,
+                &creds.authority,
+            )
+            .await;
+        Some(checked)
+    }
 
     /// Evict this peer's cached resolution of `name` (see the private
     /// `QsrvPvStore::channel_cache` field docs). The wire layer fires

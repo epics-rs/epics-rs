@@ -1346,13 +1346,22 @@ impl AccessGate {
     }
 
     /// Current ACL generation. Monitor / subscription tasks capture
-    /// this at spawn time and compare on each event. A bump (via
-    /// [`Self::bump_acl_version`]) signals "the underlying ACF
-    /// changed — re-check before forwarding the next event".
+    /// this at spawn time and compare on each event. A move signals
+    /// "the rights may have changed — re-check before forwarding the
+    /// next event".
+    ///
+    /// A gate with a policy counts every change a check can turn on: the
+    /// owner's [`Self::bump_acl_version`], and [`asg_change_generation`],
+    /// which an `asInit`, a put to a record's `ASG` and a changed `INP`
+    /// move with no owner to bump it.
     pub fn acl_version(&self) -> u64 {
-        match &self.acl_version {
+        let own = match &self.acl_version {
             AclVersionSource::Atomic(a) => a.load(std::sync::atomic::Ordering::Acquire),
             AclVersionSource::Aggregator(f) => f(),
+        };
+        match &self.inner {
+            AccessGateInner::Required { .. } => own.wrapping_add(asg_change_generation()),
+            AccessGateInner::Open => own,
         }
     }
 
@@ -1603,10 +1612,11 @@ ASG(DEFAULT) {
         );
     }
 
-    /// A check made before an ACF swap is not current after it, even when
-    /// the swap forgot to bump the version: the holder of the check re-checks.
+    /// An ACF swap moves the version of the gate over it with no bump by its
+    /// owner, and a check made before the swap is not current after it: the
+    /// holder of the check re-checks.
     #[epics_macros_rs::epics_test]
-    async fn a_check_is_not_current_after_an_acf_swap_without_version_bump() {
+    async fn an_acf_swap_moves_the_gate_version_without_a_bump() {
         let cell = crate::server::access_security::new_acf_cell(Some(
             parse_acf("ASG(DEFAULT)\n").unwrap(),
         ));
@@ -1615,11 +1625,12 @@ ASG(DEFAULT) {
         let gate = AccessGate::required(cell.clone(), resolver);
         let checked = gate.check("x", "h", "u", "anonymous", "").await;
         assert!(checked.is_current(&gate));
+        let before = gate.acl_version();
 
         cell.store(Some(Arc::new(
             parse_acf("ASG(DEFAULT) {\n    RULE(1, WRITE)\n}\n").unwrap(),
         )));
-        assert_eq!(gate.acl_version(), 0);
+        assert_ne!(gate.acl_version(), before);
         assert!(!checked.is_current(&gate));
         assert!(
             gate.check("x", "h", "u", "anonymous", "")

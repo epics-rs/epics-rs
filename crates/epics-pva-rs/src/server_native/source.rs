@@ -2092,9 +2092,10 @@ pub struct MonitorUpdate {
     /// When `true`, this event is the place in the stream at which the
     /// source's access rights changed, not a value: the server re-checks
     /// read access here, after what was posted before it and before what
-    /// is posted after it, and ends the monitor with `MONITOR FINISH` when
-    /// the check denies. `value`/`marked` are meaningless. Only a stream
-    /// whose seed declares [`RightsChanges::InStream`] carries one.
+    /// is posted after it, and ends the monitor with an error when the check
+    /// denies. `value`/`marked` are meaningless. A stream whose seed declares
+    /// [`RightsChanges::InStream`] carries one for every change; one that
+    /// declares [`RightsChanges::Polled`] may carry one as well.
     pub rights_changed: bool,
     /// Dot-separated field paths whose intermediate transitions were
     /// LOST before this event — the port's own loss accounting, NOT a
@@ -3335,7 +3336,7 @@ impl<T> SubscriptionSeed<T> {
 pub type MonitorOpen<T> = Result<Option<SubscriptionSeed<T>>, OpError>;
 
 /// How a subscription learns that its source's access rights changed
-/// ([`AccessGate::bump_acl_version`]).
+/// ([`AccessGate::acl_version`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightsChanges {
     /// The server re-checks read access as it takes an update, once the

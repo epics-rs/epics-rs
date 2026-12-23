@@ -21,6 +21,7 @@ mod a_pvalink_write_ends_a_waited_put;
 mod a_qsrv_put_refuses_an_index_no_enum_holds;
 mod a_qsrv_put_reply_follows_its_update;
 mod acf_access_control_contexts;
+mod an_open_qsrv_monitor_ends_when_its_read_is_denied;
 mod b106_transform_refusal_is_status_one;
 mod ca_gateway_keeps_its_own_tls;
 mod ca_gateway_rs_commands;

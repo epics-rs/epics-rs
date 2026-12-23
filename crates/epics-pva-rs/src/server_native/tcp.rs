@@ -4049,6 +4049,17 @@ impl MonitorEnv {
             ByteOrder::Little
         }
     }
+
+    /// The end of a monitor whose read right was withdrawn: an error, since
+    /// the client reads a FINISH with a success status as the stream's own end.
+    fn read_denied(&self) -> Vec<u8> {
+        let creds = &self.mon_ctx.creds;
+        let denied = format!(
+            "MONITOR denied by access security: '{}' from {}/{}/{}",
+            self.pv_name, creds.host, creds.account, creds.method,
+        );
+        build_monitor_error(self.ioid, &denied, self.order_now())
+    }
 }
 
 /// [`monitor_subscriber`]'s task body. It and each path's loop borrow what
@@ -4116,8 +4127,7 @@ async fn raw_monitor(
     // backlog+finish until START. Do NOT "align" this to hold — that would
     // keep an ACL-revoked subscription alive.
     if !right.holds_at_start(src, pv_name, mon_ctx).await {
-        let finish = build_monitor_finish(ioid, env.order_now());
-        fin.refuse(tx, finish).await;
+        fin.refuse(tx, env.read_denied()).await;
         return;
     }
     let drains = rx_raw.drain_bound().is_some();
@@ -4183,8 +4193,7 @@ async fn raw_monitor(
             }
             let rights_changed = update.is_rights_change();
             if !right.holds_for(rights_changed, src, pv_name, mon_ctx).await {
-                let finish = build_monitor_finish(ioid, env.order_now());
-                fin.refuse(tx, finish).await;
+                fin.refuse(tx, env.read_denied()).await;
                 return;
             }
             if rights_changed {
@@ -4316,8 +4325,7 @@ async fn decoded_monitor(
         // while Idle, unlike the lifecycle source-close FINISH which holds
         // backlog+finish until START.
         if !right.holds_at_start(src, pv_name, mon_ctx).await {
-            let finish = build_monitor_finish(ioid, env.order_now());
-            fin.refuse(tx, finish).await;
+            fin.refuse(tx, env.read_denied()).await;
             return;
         }
     }
@@ -4423,8 +4431,7 @@ async fn decoded_monitor(
                     .holds_for(value.rights_changed, src, pv_name, mon_ctx)
                     .await
                 {
-                    let finish = build_monitor_finish(ioid, env.order_now());
-                    fin.refuse(tx, finish).await;
+                    fin.refuse(tx, env.read_denied()).await;
                     return;
                 }
                 if value.rights_changed {
@@ -15933,7 +15940,7 @@ mod tests {
 
     /// The raw seed honors the per-event ACL recheck. An ACL reload that
     /// revokes READ during the idle window must suppress the raw seed
-    /// (MONITOR FINISH, no seed DATA), symmetric with the decoded path where
+    /// (an error end, no seed DATA), symmetric with the decoded path where
     /// the seed is rechecked when sent.
     #[epics_macros_rs::epics_test]
     async fn pvx61_raw_seed_rechecks_acl_on_reload() {
@@ -15945,10 +15952,9 @@ mod tests {
         // Permissive at subscribe: the anonymous peer may READ.
         let permissive = parse_acf("ASG(DEFAULT) {\n    RULE(1, READ)\n}\n").expect("acf");
         let cell = epics_base_rs::server::access_security::new_acf_cell(Some(permissive));
-        let version = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let resolver: AsgAslResolver =
             std::sync::Arc::new(|_pv| Box::pin(async { ("DEFAULT".to_string(), 0u8) }));
-        let gate = AccessGate::required_with_version(cell.clone(), resolver, version.clone());
+        let gate = AccessGate::required(cell.clone(), resolver);
 
         let (_raw_tx, raw_rx) = mpsc::channel::<crate::server_native::RawMonitorEvent>(64);
         let flip = Arc::new(FlipRawSeedSource {
@@ -15998,7 +16004,7 @@ mod tests {
         })
         .await;
 
-        // ACL reload during the idle window: READ is revoked, version bumped.
+        // ACL reload during the idle window: READ is revoked.
         let deny = parse_acf(
             "UAG(ops) { alice }\n\
              ASG(DEFAULT) {\n\
@@ -16007,10 +16013,9 @@ mod tests {
         )
         .expect("acf");
         cell.store(Some(std::sync::Arc::new(deny)));
-        version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
-        // START: the raw seed emit rechecks ACL, sees the deny, and emits
-        // FINISH instead of the seed DATA frame.
+        // START: the raw seed emit rechecks ACL, sees the deny, and ends the
+        // monitor with it instead of sending the seed DATA frame.
         pvx61_drive(
             &pvx61_ctrl_frame(sid, ioid, 0x44, order),
             &tx,
@@ -16025,15 +16030,18 @@ mod tests {
         .await
         .expect("MONITOR START ok");
 
-        let (data, saw_finish) = pvx61_take_until_finish(&mut rx, &intro, order).await;
+        let reply = epics_base_rs::runtime::task::timeout(PVX61_WAIT, rx.recv())
+            .await
+            .expect("an answer to START")
+            .expect("reply channel open");
         assert!(
-            data.is_empty(),
-            "the raw seed must be suppressed once READ is revoked mid-window; \
-             got seed DATA {data:?}"
+            pvx61_is_finish(&reply, order),
+            "a revoked raw seed ends the monitor, with no seed frame before"
         );
+        let denied = b"MONITOR denied by access security: 'dut'";
         assert!(
-            saw_finish,
-            "a revoked raw seed must emit MONITOR FINISH, not the seed frame"
+            reply.windows(denied.len()).any(|w| w == denied),
+            "the end carries the denial"
         );
     }
 

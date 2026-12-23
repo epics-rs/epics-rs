@@ -233,6 +233,11 @@ impl EventDelivery for MemberDelivery {
             matches!(self.kind, MemberEventKind::Value).then_some((self.member_index, &event));
         let value = match group.group_channel.read_group_logged(log).await {
             Ok(v) => v,
+            Err(_) if !group.group_channel.may_read().await => {
+                // The server asks for the right again and ends the monitor.
+                group.updates.post(MonitorUpdate::rights_change(), false);
+                return;
+            }
             Err(e) => {
                 // pvxs wraps each group refresh in a try/catch that logs and
                 // returns from the callback WITHOUT posting, leaving the

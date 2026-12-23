@@ -739,6 +739,9 @@ pub struct BridgeProvider {
     /// their *next* check (matches C++ QSRV — ACF reload takes effect
     /// without recreating channels).
     access_cell: Arc<parking_lot::RwLock<Arc<dyn AccessControl>>>,
+    /// Bumped by every `set_access_control`, after the swap: what an open
+    /// monitor's rights were checked under ([`Self::read_gate`]).
+    access_swaps: Arc<std::sync::atomic::AtomicU64>,
     /// "Base" group fragments that survive every `dbLoadGroup` file
     /// add/remove/clear: `info(Q:group)` record tags ([`Self::load_info_group`])
     /// and direct config loads ([`Self::load_group_config`]). pvxs rebuilds
@@ -829,6 +832,7 @@ impl BridgeProvider {
             group_verdicts: parking_lot::RwLock::new(HashMap::new()),
             record_cache: parking_lot::RwLock::new(HashMap::new()),
             access_cell: Arc::new(parking_lot::RwLock::new(Arc::new(AllowAllAccess))),
+            access_swaps: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             base_group_defs: parking_lot::RwLock::new(Vec::new()),
             group_files: parking_lot::RwLock::new(Vec::new()),
             group_generation: std::sync::atomic::AtomicU64::new(0),
@@ -880,12 +884,31 @@ impl BridgeProvider {
 impl BridgeProvider {
     /// Replace the current access-control policy. All AccessContexts
     /// vended from this provider — including those already attached to
-    /// existing channels — observe the swap on their next access check.
+    /// existing channels — observe the swap on their next access check, and
+    /// an open monitor is checked again at its next update. A policy whose
+    /// own rules change is set again for that.
     pub fn set_access_control(&self, access: Arc<dyn AccessControl>) {
         // Storage is `Arc<RwLock<Arc<dyn AccessControl>>>` so an
         // immutable receiver is correct — `&mut self` blocked
         // hot-reload through `Arc<BridgeProvider>`.
         *self.access_cell.write() = access;
+        self.access_swaps
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The gate a source over this provider answers with: open, since the
+    /// policy in [`Self::access_control`] decides each operation, and moving
+    /// with every change that policy can turn on, so the server asks
+    /// [`Self::can_read_creds`] again for a monitor opened before it.
+    pub(crate) fn read_gate(&self) -> epics_base_rs::server::access_security::AccessGate {
+        let swaps = self.access_swaps.clone();
+        epics_base_rs::server::access_security::AccessGate::open_with_aggregator(Arc::new(
+            move || {
+                swaps
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    .wrapping_add(epics_base_rs::server::access_security::asg_change_generation())
+            },
+        ))
     }
 
     /// Current group-registry generation (see the field doc). A cached
@@ -913,6 +936,11 @@ impl BridgeProvider {
     pub async fn can_write(&self, channel: &[u8], user: &[u8], host: &str) -> bool {
         let policy = self.access_cell.read().clone();
         policy.can_write(channel, user, host).await
+    }
+
+    /// [`Self::can_read`] by the client's full credentials.
+    pub(crate) async fn can_read_creds(&self, channel: &[u8], creds: &ClientCreds) -> bool {
+        self.access_control().can_read_creds(channel, creds).await
     }
 
     /// Check if a client can read from a channel.

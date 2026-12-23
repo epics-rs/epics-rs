@@ -1360,6 +1360,10 @@ impl GroupChannel {
         self.read_group_with(atomic, None).await
     }
 
+    pub(crate) async fn may_read(&self) -> bool {
+        self.access.can_read(self.def.name.as_bytes()).await
+    }
+
     async fn read_group_with(
         &self,
         atomic: bool,
@@ -1418,7 +1422,7 @@ impl GroupChannel {
         #[cfg(test)]
         COMPOSED.set(COMPOSED.get() + 1);
         let log_of = |idx: usize| log.filter(|(at, _)| *at == idx).map(|(_, ev)| ev);
-        if !self.access.can_read(self.def.name.as_bytes()).await {
+        if !self.may_read().await {
             return Err(BridgeError::PutRejected(format!(
                 "read denied for group {} (user='{}' host='{}')",
                 self.def.name, self.access.creds.user, self.access.creds.host
@@ -3443,7 +3447,14 @@ impl super::provider::PvaMonitor for GroupMonitor {
         // all-const subscription open until the client cancels
         // (groupsource.cpp:241-298). `None` therefore means teardown
         // (`stop()` / `take_updates()`) — never "no member events left".
-        let update = self.updates.as_mut()?.recv().await?;
+        let updates = self.updates.as_mut()?;
+        let update = loop {
+            let update = updates.recv().await?;
+            // For the server's read check, which `take_updates` feeds.
+            if !update.rights_changed {
+                break update;
+            }
+        };
         let PvField::Structure(value) = update.value.into_owned() else {
             unreachable!("the group drain posts the group structure");
         };

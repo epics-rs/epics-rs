@@ -64,6 +64,7 @@ mod an_init_ending_the_stream_without_a_type_finishes;
 mod an_init_is_decoded_when_it_arrives;
 mod an_init_that_crossed_a_close_is_dropped;
 mod an_op_timeout_bounds_every_phase;
+mod an_open_record_monitor_ends_when_its_read_is_denied;
 mod an_rpc_is_opened_first;
 mod an_unanswered_op_is_destroyed;
 mod an_untyped_any_goes_out_typed;

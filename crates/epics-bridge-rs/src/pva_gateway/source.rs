@@ -6364,7 +6364,8 @@ ASG(DEFAULT) {
             ("RULE(1, WRITE)", true, true, true),
             ("RULE(1, UNCACHED)", false, false, false),
         ] {
-            let acf = parse_p4p_acf(format!("ASG(DEFAULT) {{ {rules} }}")).unwrap();
+            let acf = format!("ASG(DEFAULT) {{ {rules} }}");
+            let acf = parse_p4p_acf(acf, |_| Default::default()).unwrap();
             src.set_acf(Some(acf)).await;
             let checked = check(&src, "PV", &ctx).await;
             let given = [Right::Get, Right::Put, Right::Rpc].map(|r| r.given_by(&checked));
@@ -6404,7 +6405,8 @@ ASG(DEFAULT) {
         src.putlog = Some(Arc::new(PutLog::new(log.path().to_owned())));
         let acf = "UAG(puts) { alice }\nUAG(calls) { bob }\nASG(DEFAULT) {\n \
                    RULE(1, PUT, TRAPWRITE) { UAG(puts) }\n RULE(1, RPC) { UAG(calls) }\n}\n";
-        src.set_acf(Some(parse_p4p_acf(acf).unwrap())).await;
+        let acf = parse_p4p_acf(acf, |_| Default::default()).unwrap();
+        src.set_acf(Some(acf)).await;
 
         let alice = make_ctx("h", "alice", "ca");
         let checked = check(&src, "US:W", &alice).await;

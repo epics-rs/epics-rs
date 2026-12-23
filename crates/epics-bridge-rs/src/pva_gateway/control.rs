@@ -71,7 +71,8 @@ use epics_pva_rs::server_native::source::{
 };
 use tokio::sync::mpsc;
 
-use super::lookups::Lane;
+use super::error::GwResult;
+use super::lookups::{Caller, Lane};
 use super::policy::{GatewayPolicy, PolicyFiles, Reloads};
 use super::source::GatewayChannelSource;
 use super::source::ServerPolicy;
@@ -462,35 +463,47 @@ impl ControlSource {
             // pvlist must not leave a new ACF running over the old pvlist.
             let reload = self.reloads.ask();
             let caller = LOADS.enter().map_err(|e| format!("reload: {e}"))?;
-            let turn = caller.turn().await;
-            // A task of its own: a load whose caller left still has its turn.
-            let load = self.reactor.spawn(async move {
-                let _turn = turn;
-                GatewayPolicy::load(files).await
-            });
-            let policy = load
+            // A task of its own: the files are installed although a name
+            // server took longer than the caller waits.
+            let reloading = self.clone().reload(name.clone(), reload, files, caller);
+            let msg = self
+                .reactor
+                .spawn(reloading)
                 .await
                 .map_err(|e| e.to_string())
-                .and_then(|loaded| loaded.map_err(|e| e.to_string()))
+                .and_then(|reloaded| reloaded.map_err(|e| e.to_string()))
                 .map_err(|e| format!("reload: {e}"))?;
-            for server in self.reloads.install(reload, &policy, &self.policies) {
-                server.await;
-            }
-            let files = policy.files();
-            let (acf_stands, pvlist_stands) = self.reloads.stands(reload);
-            let shown = |path: &Option<PathBuf>, stands| match path {
-                None => "-".to_string(),
-                Some(p) if stands => format!("'{}'", p.display()),
-                Some(p) => format!("'{}' (replaced by a later reload's)", p.display()),
-            };
-            let msg = format!(
-                "reloaded ACF policy from {} and pvlist from {}",
-                shown(&files.access, acf_stands),
-                shown(&files.pvlist, pvlist_stands)
-            );
-            tracing::info!(gateway_control = %name, "pva-gateway: operator {msg} via RPC");
             Ok((Self::control_reply_desc(), Self::control_reply(0, msg)))
         }
+    }
+
+    async fn reload(
+        self,
+        name: RecordName,
+        reload: u64,
+        files: PolicyFiles,
+        caller: Caller,
+    ) -> GwResult<String> {
+        let turn = caller.turn().await;
+        let policy = GatewayPolicy::load(files).await?;
+        drop(turn);
+        for server in self.reloads.install(reload, &policy, &self.policies) {
+            server.await;
+        }
+        let files = policy.files();
+        let (acf_stands, pvlist_stands) = self.reloads.stands(reload);
+        let shown = |path: &Option<PathBuf>, stands| match path {
+            None => "-".to_string(),
+            Some(p) if stands => format!("'{}'", p.display()),
+            Some(p) => format!("'{}' (replaced by a later reload's)", p.display()),
+        };
+        let msg = format!(
+            "reloaded ACF policy from {} and pvlist from {}",
+            shown(&files.access, acf_stands),
+            shown(&files.pvlist, pvlist_stands)
+        );
+        tracing::info!(gateway_control = %name, "pva-gateway: operator {msg} via RPC");
+        Ok(msg)
     }
 }
 
@@ -1521,13 +1534,22 @@ mod tests {
     /// Every thread a policy's files are read on, kept busy until the senders
     /// are dropped.
     fn policy_threads_busy() -> Vec<std::sync::mpsc::Sender<()>> {
+        let (started, running) = std::sync::mpsc::channel();
         let hold = |_| {
             let (release, held) = std::sync::mpsc::channel::<()>();
-            let job = move || _ = held.recv();
+            let started = started.clone();
+            let job = move || {
+                started.send(()).unwrap();
+                _ = held.recv();
+            };
             AS_OFFLOAD.spawn(job).expect("a policy thread");
             release
         };
-        (0..MAX_OFFLOAD_WORKERS).map(hold).collect()
+        let held: Vec<_> = (0..MAX_OFFLOAD_WORKERS).map(hold).collect();
+        for _ in &held {
+            running.recv().unwrap();
+        }
+        held
     }
 
     async fn comes_true(what: impl Fn() -> bool) {
@@ -1594,10 +1616,10 @@ mod tests {
     }
 
     /// Reloads wait for each other up to a bound, and one over it fails at
-    /// once. One whose caller left keeps its turn until its files are read,
-    /// and installs nothing.
+    /// once. One whose caller left, as a caller does whose timeout a name
+    /// server outlasts, keeps its place and is installed.
     #[epics_base_rs::epics_test]
-    async fn reloads_are_bounded_and_one_whose_caller_left_installs_nothing() {
+    async fn reloads_are_bounded_and_one_whose_caller_left_is_installed() {
         use futures_util::FutureExt;
         let dir = tempfile::tempdir().unwrap();
         let acf = dir.path().join("gw.acf");
@@ -1618,18 +1640,18 @@ mod tests {
         for reload in &mut reloads {
             assert_eq!(reload.now_or_never(), None);
         }
+        policy_jobs_waiting(MAX_OFFLOAD_WORKERS).await;
+        reloads.clear();
         let refused = reload().now_or_never().expect("at once").unwrap_err();
         assert!(
             refused.contains("reload: too many reloads in progress"),
             "{refused}"
         );
-        policy_jobs_waiting(MAX_OFFLOAD_WORKERS).await;
-        reloads.clear();
         assert_eq!(LOADS.free_turns(), 0);
-        drop(busy);
-        comes_true(|| LOADS.free_turns() == MAX_OFFLOAD_WORKERS).await;
         assert_eq!(proxied_level(&gw, "X").await, AccessLevel::ReadWrite);
-        assert_eq!(reload().await, Ok(()));
+        drop(busy);
+        comes_true(|| LOADS.free_places() == RELOADS).await;
+        assert_eq!(LOADS.free_turns(), MAX_OFFLOAD_WORKERS);
         assert_eq!(proxied_level(&gw, "X").await, AccessLevel::Read);
     }
 

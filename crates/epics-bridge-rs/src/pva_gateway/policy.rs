@@ -3,12 +3,14 @@
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use epics_base_rs::server::access_security::{AS_OFFLOAD, AccessSecurityConfig, parse_p4p_acf};
 use parking_lot::Mutex;
 
 use super::channel_cache::ChannelCache;
 use super::error::{GwError, GwResult};
+use super::lookups::HAG_NAMES;
 use super::source::{GatewayChannelSource, Installing, ServerPolicy};
 use crate::acf_inp::InpClient;
 use crate::pvlist::{PvList, PvListSyntax, parse_pvlist};
@@ -201,11 +203,15 @@ async fn off_thread<T: Send + 'static>(
         .await
 }
 
+/// How long the hosts the HAGs of one file name are looked up.
+const HAG_WAIT: Duration = Duration::from_secs(10);
+
+/// Blocks on the file, and on a name server for the hosts its HAGs name.
 pub(super) fn read_acf(path: &Path) -> GwResult<AccessSecurityConfig> {
     let fail = |e: &dyn Display| GwError::Other(format!("ACF '{}': {e}", path.display()));
     let text = std::fs::read(path).map_err(|e| fail(&e))?;
     let text = String::from_utf8(text).map_err(|e| fail(&e))?;
-    parse_p4p_acf(&text).map_err(|e| fail(&e))
+    parse_p4p_acf(&text, |names| HAG_NAMES.look_up(names, HAG_WAIT)).map_err(|e| fail(&e))
 }
 
 /// p4p lets every client read; here a group's rules decide. One line for the
@@ -246,12 +252,13 @@ fn pvlist_error(path: &Path) -> impl Fn(&dyn Display) -> GwError + use<> {
 mod tests {
     use super::*;
     use crate::logged;
+    use epics_base_rs::server::access_security::AccessLevel;
 
     fn cache() -> Arc<ChannelCache> {
         ChannelCache::new(
             crate::test_reactor(),
             Arc::new(epics_pva_rs::client::PvaClient::builder().build()),
-            epics_base_rs::runtime::task::Period::new(std::time::Duration::from_secs(60)).unwrap(),
+            epics_base_rs::runtime::task::Period::new(Duration::from_secs(60)).unwrap(),
         )
     }
 
@@ -268,7 +275,7 @@ mod tests {
         );
         let gated = GatewayPolicy {
             acf: Some(Arc::new(
-                parse_p4p_acf("ASG(DEFAULT) { RULE(1, READ) }").unwrap(),
+                parse_p4p_acf("ASG(DEFAULT) { RULE(1, READ) }", |_| Default::default()).unwrap(),
             )),
             ..Default::default()
         };
@@ -289,7 +296,9 @@ mod tests {
                 access: Some("gw.acf".into()),
                 pvlist: None,
             },
-            acf: Some(Arc::new(parse_p4p_acf(text).unwrap())),
+            acf: Some(Arc::new(
+                parse_p4p_acf(text, |_| Default::default()).unwrap(),
+            )),
             pvlist: None,
         };
         let reading = "ASG(DEFAULT) {\n INPA(gw:enable)\n RULE(1, READ)\n \
@@ -374,6 +383,22 @@ mod tests {
             };
             GatewayPolicy::load(files).await.expect(&acf);
         }
+    }
+
+    /// A HAG that names a host lets in who connects from its address, and not
+    /// who claims its name.
+    #[test]
+    fn a_hag_lets_in_a_host_by_the_address_its_name_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gw.acf");
+        let acf = "HAG(console) { LocalHost }\n\
+                   ASG(DEFAULT) { RULE(1, WRITE) { HAG(console) } }\n";
+        std::fs::write(&path, acf).unwrap();
+        let acf = read_acf(&path).unwrap();
+        let level = |host: &str| acf.check_access("DEFAULT", host, "alice");
+        assert_eq!(level("127.0.0.1"), AccessLevel::ReadWrite);
+        assert_eq!(level("localhost"), AccessLevel::NoAccess);
+        assert_eq!(level("10.0.0.1"), AccessLevel::NoAccess);
     }
 
     /// p4p's `readnproc` exits over a pvlist whose `DENY FROM` host does not

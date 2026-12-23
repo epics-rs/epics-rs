@@ -2,6 +2,15 @@
 //! server or a slow mount. Such work gets no thread of the runtime's blocking
 //! pool, which the put log and its puts need.
 
+use std::collections::{BTreeMap, HashMap};
+use std::net::Ipv4Addr;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use epics_base_rs::runtime::offload::OffloadPool;
+use epics_base_rs::runtime::task::ThreadPriority;
+use epics_base_rs::runtime::time::deadline_from_now;
+use parking_lot::Mutex;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 #[cfg(tokio_backend)]
@@ -43,6 +52,11 @@ impl Lane {
     pub(crate) fn free_turns(&self) -> usize {
         self.running.available_permits()
     }
+
+    #[cfg(test)]
+    pub(crate) fn free_places(&self) -> usize {
+        self.callers.available_permits()
+    }
 }
 
 impl Caller {
@@ -51,6 +65,282 @@ impl Caller {
     pub(crate) async fn turn(&self) -> SemaphorePermit<'static> {
         let turn = self.lane.running.acquire().await;
         turn.expect("a lane is never closed")
+    }
+}
+
+/// The host names in the HAGs of ACF files, looked up side by side, each once
+/// at a time: loads that ask for one a dead name server holds take no thread
+/// more.
+pub(crate) struct HagNames {
+    look_up: fn(&str) -> Vec<Ipv4Addr>,
+    pool: OffloadPool,
+    /// The names being looked up, each with the loads that ask for it.
+    asked: Mutex<BTreeMap<String, Vec<mpsc::Sender<Answered>>>>,
+}
+
+#[derive(Clone)]
+struct Answered {
+    name: String,
+    /// When its lookup began.
+    asked: Instant,
+    addresses: Vec<Ipv4Addr>,
+}
+
+pub(crate) static HAG_NAMES: HagNames = HagNames::new(addresses_of);
+
+/// The IPv4 addresses of `name`, asked for alone. A question for IPv6 ones too
+/// has no answer while a name server drops it, and where the host has none
+/// goes on through resolv.conf's `search` list to a host of another domain.
+#[cfg(all(unix, not(target_os = "rtems")))]
+fn addresses_of(name: &str) -> Vec<Ipv4Addr> {
+    let mut found = Vec::new();
+    let Ok(node) = std::ffi::CString::new(name) else {
+        return found;
+    };
+    // SAFETY: an all-zero `addrinfo` is a valid hint.
+    let mut hint: libc::addrinfo = unsafe { std::mem::zeroed() };
+    hint.ai_family = libc::AF_INET;
+    hint.ai_socktype = libc::SOCK_STREAM;
+    let mut result: *mut libc::addrinfo = std::ptr::null_mut();
+    // SAFETY: `node` is NUL-terminated, `hint` and `result` outlive the call.
+    if unsafe { libc::getaddrinfo(node.as_ptr(), std::ptr::null(), &hint, &mut result) } != 0 {
+        return found;
+    }
+    let mut next = result;
+    // SAFETY: `next` walks the list `getaddrinfo` returned, freed below.
+    while let Some(entry) = unsafe { next.as_ref() } {
+        next = entry.ai_next;
+        if entry.ai_family != libc::AF_INET || entry.ai_addr.is_null() {
+            continue;
+        }
+        // SAFETY: an `AF_INET` entry's `ai_addr` is a `sockaddr_in`.
+        let sin = unsafe { &*(entry.ai_addr as *const libc::sockaddr_in) };
+        let address = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+        if !found.contains(&address) {
+            found.push(address);
+        }
+    }
+    // SAFETY: `result` came from a successful `getaddrinfo` and is freed once.
+    unsafe { libc::freeaddrinfo(result) };
+    found
+}
+
+/// `std` has no lookup of one family.
+#[cfg(not(all(unix, not(target_os = "rtems"))))]
+fn addresses_of(name: &str) -> Vec<Ipv4Addr> {
+    use std::net::{SocketAddr, ToSocketAddrs};
+    let mut found = Vec::new();
+    for address in (name, 0).to_socket_addrs().into_iter().flatten() {
+        if let SocketAddr::V4(address) = address
+            && !found.contains(address.ip())
+        {
+            found.push(*address.ip());
+        }
+    }
+    found
+}
+
+impl HagNames {
+    pub(crate) const fn new(look_up: fn(&str) -> Vec<Ipv4Addr>) -> Self {
+        Self {
+            look_up,
+            pool: OffloadPool::with_max_workers("pvaGwHags", ThreadPriority::Low, 64),
+            asked: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// The addresses of `names`: blocks until each is looked up, for `wait` at
+    /// most. Addresses count from a lookup an earlier load began too; that
+    /// there are none does not, for the name server may have come back since.
+    pub(crate) fn look_up(
+        &'static self,
+        names: Vec<String>,
+        wait: Duration,
+    ) -> HashMap<String, Vec<Ipv4Addr>> {
+        let began = Instant::now();
+        let until = deadline_from_now(wait);
+        let (load, answers) = mpsc::channel();
+        let mut open = names.len();
+        for name in names {
+            self.ask(name, &load);
+        }
+        let mut found = HashMap::new();
+        while open > 0 {
+            let left = until.saturating_duration_since(Instant::now());
+            let Ok(answered) = answers.recv_timeout(left) else {
+                break;
+            };
+            if answered.addresses.is_empty() && answered.asked < began {
+                self.ask(answered.name, &load);
+            } else {
+                open -= 1;
+                found.insert(answered.name, answered.addresses);
+            }
+        }
+        found
+    }
+
+    fn ask(&'static self, name: String, load: &mpsc::Sender<Answered>) {
+        let mut asked = self.asked.lock();
+        if let Some(loads) = asked.get_mut(&name) {
+            loads.push(load.clone());
+            return;
+        }
+        asked.insert(name.clone(), vec![load.clone()]);
+        drop(asked);
+        let looked_up = name.clone();
+        let look_up = move || {
+            let asked = Instant::now();
+            let addresses = (self.look_up)(&looked_up);
+            self.answer(looked_up, asked, addresses);
+        };
+        if let Err(e) = self.pool.spawn(look_up) {
+            tracing::warn!("pva-gateway: no thread to look up host '{name}' on: {e}");
+            self.answer(name, Instant::now(), Vec::new());
+        }
+    }
+
+    fn answer(&self, name: String, asked: Instant, addresses: Vec<Ipv4Addr>) {
+        let loads = self.asked.lock().remove(&name);
+        let answered = Answered {
+            name,
+            asked,
+            addresses,
+        };
+        for load in loads.into_iter().flatten() {
+            let _ = load.send(answered.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod hag_tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use fact_budget::FACT_BUDGET;
+    use parking_lot::Condvar;
+
+    use super::*;
+
+    /// A name server that knows `h<n>` and answers for the others once it is
+    /// up.
+    struct Dns {
+        up: Mutex<bool>,
+        came_up: Condvar,
+        lookups: AtomicUsize,
+    }
+
+    const SLOW: Ipv4Addr = Ipv4Addr::new(10, 9, 9, 9);
+
+    impl Dns {
+        const fn new() -> Self {
+            Self {
+                up: Mutex::new(false),
+                came_up: Condvar::new(),
+                lookups: AtomicUsize::new(0),
+            }
+        }
+
+        fn look_up(&self, name: &str) -> Vec<Ipv4Addr> {
+            if let Some(n) = name.strip_prefix('h').and_then(|n| n.parse().ok()) {
+                return vec![[10, 0, 0, n].into(), [10, 0, 1, n].into()];
+            }
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            self.came_up.wait_while(&mut self.up.lock(), |up| !*up);
+            vec![SLOW]
+        }
+
+        fn comes_up(&self) {
+            *self.up.lock() = true;
+            self.came_up.notify_all();
+        }
+    }
+
+    fn come_true(what: impl Fn() -> bool) {
+        let until = deadline_from_now(FACT_BUDGET);
+        while !what() {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+    }
+
+    /// Names a name server says nothing of hold up neither the others in the
+    /// file nor its load for longer than the wait. The next load asks for none
+    /// of them twice, and has their addresses if the name server is back.
+    #[test]
+    fn dead_names_cost_a_load_its_wait_and_no_thread_more() {
+        static DNS: Dns = Dns::new();
+        static OF: HagNames = HagNames::new(|n| DNS.look_up(n));
+        let dead: Vec<_> = (0..40).map(|n| format!("dead{n}")).collect();
+        let with_known = |known: &str| dead.iter().cloned().chain([known.into()]).collect();
+
+        let found = OF.look_up(with_known("h1"), Duration::from_secs(1));
+        let h1 = vec![[10, 0, 0, 1].into(), [10, 0, 1, 1].into()];
+        assert_eq!(found, HashMap::from([("h1".to_string(), h1)]));
+        let found = OF.look_up(with_known("h2"), Duration::from_secs(1));
+        assert_eq!(found.keys().collect::<Vec<_>>(), ["h2"]);
+        come_true(|| DNS.lookups.load(Ordering::SeqCst) == 40);
+
+        let again = dead.clone();
+        let load = std::thread::spawn(|| OF.look_up(again, FACT_BUDGET));
+        come_true(|| OF.asked.lock().values().all(|loads| loads.len() == 3));
+        DNS.comes_up();
+        assert_eq!(load.join().unwrap().len(), 40);
+        assert_eq!(DNS.lookups.load(Ordering::SeqCst), 40);
+    }
+
+    /// Loads that name one host at the same time all get its addresses, from
+    /// one lookup.
+    #[test]
+    fn loads_share_the_lookup_of_a_name() {
+        static DNS: Dns = Dns::new();
+        static OF: HagNames = HagNames::new(|n| DNS.look_up(n));
+        let load = || std::thread::spawn(|| OF.look_up(vec!["slow".into()], FACT_BUDGET));
+        let loads = [load(), load(), load()];
+        come_true(|| OF.asked.lock().get("slow").is_some_and(|l| l.len() == 3));
+        DNS.comes_up();
+        for load in loads {
+            assert_eq!(load.join().unwrap()["slow"], [SLOW]);
+        }
+        assert_eq!(DNS.lookups.load(Ordering::SeqCst), 1);
+    }
+
+    /// A load that finds a name being looked up since before it began takes the
+    /// addresses that come of it, but asks again where none do: the name
+    /// server may have come back. Its own lookup's word is final.
+    #[test]
+    fn an_earlier_loads_lookup_does_not_tell_a_load_there_is_no_address() {
+        static DNS: Dns = Dns::new();
+        static KNOWS: AtomicBool = AtomicBool::new(false);
+        static OF: HagNames = HagNames::new(|n| {
+            let knows = KNOWS.load(Ordering::SeqCst);
+            let found = DNS.look_up(n);
+            if knows { found } else { Vec::new() }
+        });
+        let lookups = || DNS.lookups.load(Ordering::SeqCst);
+        let slow = || vec!["slow".to_string()];
+        assert!(OF.look_up(slow(), Duration::ZERO).is_empty());
+        come_true(|| lookups() == 1);
+        KNOWS.store(true, Ordering::SeqCst);
+        let load = std::thread::spawn(move || OF.look_up(slow(), FACT_BUDGET));
+        come_true(|| OF.asked.lock().get("slow").is_some_and(|l| l.len() == 2));
+        DNS.comes_up();
+        assert_eq!(load.join().unwrap()["slow"], [SLOW]);
+        assert_eq!(lookups(), 2);
+
+        KNOWS.store(false, Ordering::SeqCst);
+        assert!(OF.look_up(slow(), FACT_BUDGET)["slow"].is_empty());
+        assert_eq!(lookups(), 3);
+    }
+
+    /// The resolver itself: a host has its IPv4 addresses, each once, also
+    /// where /etc/hosts names it on two lines, and what is no host has none.
+    #[test]
+    fn a_host_has_each_of_its_ipv4_addresses_once() {
+        assert_eq!(addresses_of("localhost"), [Ipv4Addr::LOCALHOST]);
+        for no_host in ["::1", "a\0b"] {
+            assert!(addresses_of(no_host).is_empty(), "{no_host}");
+        }
     }
 }
 

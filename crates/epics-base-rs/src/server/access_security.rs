@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::net::{IpAddr, Ipv4Addr};
 
 use epics_libcom_rs::cfmt::CFloat;
 
@@ -2102,6 +2103,44 @@ pub struct AccessSecurityConfig {
 struct LoadId(std::sync::Arc<()>);
 
 impl AccessSecurityConfig {
+    /// Replaces every HAG member, as the file spells it, by its addresses.
+    fn hag_addresses(
+        &mut self,
+        look_up: impl FnOnce(Vec<String>) -> HashMap<String, Vec<Ipv4Addr>>,
+        report: &dyn Fn(&str),
+    ) {
+        let numeric = |name: &str| name.parse::<IpAddr>().ok();
+        let named: BTreeSet<String> = self
+            .hag
+            .values()
+            .flatten()
+            .map(|member| String::from_utf8_lossy(member).into_owned())
+            .filter(|name| numeric(name).is_none())
+            .collect();
+        let found = if named.is_empty() {
+            HashMap::new()
+        } else {
+            look_up(named.iter().cloned().collect())
+        };
+        let addresses = |name: &str| match numeric(name) {
+            Some(address) => vec![address],
+            None => {
+                let found = found.get(name).into_iter().flatten();
+                found.map(|&address| address.into()).collect()
+            }
+        };
+        for name in named.iter().filter(|name| addresses(name).is_empty()) {
+            report(&format!("ACF: Unable to resolve host '{name}'"));
+        }
+        for members in self.hag.values_mut() {
+            *members = members
+                .iter()
+                .flat_map(|member| addresses(&String::from_utf8_lossy(member)))
+                .map(|address| address.to_canonical().to_string().into_bytes())
+                .collect();
+        }
+    }
+
     /// Re-run `hag_members` — the single resolution owner — over the
     /// raw HAG spellings and return the refreshed config when any
     /// stored member changed, `None` when resolution is unchanged.
@@ -3612,10 +3651,30 @@ pub fn parse_acf(content: impl AsRef<[u8]>) -> CaResult<AccessSecurityConfig> {
 /// a rule never fails the load, as it does not fail C's: a group that the
 /// whole file does not define has no members, and a CALC that does not compile
 /// grants nothing.
-pub fn parse_p4p_acf(content: impl AsRef<[u8]>) -> CaResult<AccessSecurityConfig> {
-    let mut sc = AcfScanner::new(content.as_ref());
+///
+/// A HAG holds addresses alone, whatever [`as_check_client_ip`] says, for a
+/// PVA peer has no name but the one it claims. A name stands for its IPv4
+/// addresses, as p4p's and C's do: `look_up` is asked for them once, for every
+/// name in a file that parsed, and a name it has none for matches nobody.
+pub fn parse_p4p_acf(
+    content: impl AsRef<[u8]>,
+    look_up: impl FnOnce(Vec<String>) -> HashMap<String, Vec<Ipv4Addr>>,
+) -> CaResult<AccessSecurityConfig> {
+    parse_p4p_acf_reporting(content.as_ref(), look_up, &|line| {
+        crate::stderr_println!("{line}")
+    })
+}
+
+fn parse_p4p_acf_reporting(
+    content: &[u8],
+    look_up: impl FnOnce(Vec<String>) -> HashMap<String, Vec<Ipv4Addr>>,
+    report: &dyn Fn(&str),
+) -> CaResult<AccessSecurityConfig> {
+    let mut sc = AcfScanner::new(content);
     sc.p4p = true;
-    parse_scanned(sc, &|line| crate::stderr_println!("{line}"))
+    let mut config = parse_scanned(sc, report)?;
+    config.hag_addresses(look_up, report);
+    Ok(config)
 }
 
 /// [`parse_acf`] with asLib.y's `yyerror` and `yywarn` lines handed to
@@ -3721,7 +3780,13 @@ fn parse_acf_in(sc: &mut AcfScanner) -> Parse<AccessSecurityConfig> {
                 }
                 // C `asHagAddHost` reads `asCheckClientIP` at ACF-parse
                 // time and stores names or resolved IPs accordingly.
-                let hosts = hag_members(&members, true);
+                // A PVA gateway's file has its addresses looked up once it is
+                // read, all together.
+                let hosts = if sc.p4p {
+                    members.iter().map(|m| m.to_ascii_lowercase()).collect()
+                } else {
+                    hag_members(&members, true)
+                };
                 // C compares the stored form: lowercased, or the resolved IP.
                 for host in repeated(&hosts) {
                     sc.duplicated_hosts.push(format!(
@@ -4565,6 +4630,30 @@ mod tests {
         said
     }
 
+    /// A name server that knows `h` and `other`.
+    fn names(asked: Vec<String>) -> HashMap<String, Vec<Ipv4Addr>> {
+        let known = [
+            ("h", vec!["10.0.0.1", "10.0.0.2"]),
+            ("other", vec!["10.0.0.3"]),
+            ("empty", vec![]),
+        ];
+        let known = known
+            .into_iter()
+            .filter(|(name, _)| asked.iter().any(|a| a == name));
+        known
+            .map(|(name, found)| {
+                (
+                    name.into(),
+                    found.iter().map(|a| a.parse().unwrap()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn parse_p4p_acf(content: impl AsRef<[u8]>) -> CaResult<AccessSecurityConfig> {
+        super::parse_p4p_acf(content, names)
+    }
+
     /// Each word grants what p4p's does, and reads where it lets the client
     /// ask for anything; what the rules that match grant adds up, and a PUT is
     /// logged when one of p4p's words traps it.
@@ -4627,10 +4716,9 @@ mod tests {
 
     /// What the parse of `acf` for a PVA gateway said, once it loaded.
     fn p4p_said(acf: &str) -> Vec<String> {
-        let mut sc = AcfScanner::new(acf.as_bytes());
-        sc.p4p = true;
         let said = std::sync::Mutex::new(Vec::new());
-        parse_scanned(sc, &|line| said.lock().unwrap().push(line.to_owned())).unwrap();
+        let say = |line: &str| said.lock().unwrap().push(line.to_owned());
+        parse_p4p_acf_reporting(acf.as_bytes(), names, &say).unwrap();
         let plain = |line: String| line.replacen(crate::runtime::log::ERL_WARNING, "WARNING", 1);
         said.into_inner().unwrap().into_iter().map(plain).collect()
     }
@@ -4783,6 +4871,75 @@ mod tests {
             let cs = format!("ASG(G) {{ RULE(1, WRITE) {{ CALC(\"{calc}\") }} }}");
             assert!(parse_p4p_acf(&cs).is_err(), "{cs}");
         }
+    }
+
+    /// A HAG for a PVA gateway matches the addresses its members have, and no
+    /// name, which only the client could have claimed. A member without an
+    /// address matches nobody and leaves the rule as narrow as it was.
+    #[test]
+    fn a_hag_for_a_pva_gateway_matches_the_addresses_of_its_hosts() {
+        let hosts = [
+            "10.0.0.1",
+            "10.0.0.2",
+            "10.0.0.3",
+            "2001:db8::1",
+            "h",
+            "no.such",
+            "",
+        ];
+        for (members, matched) in [
+            ("h", vec!["10.0.0.1", "10.0.0.2"]),
+            ("H", vec!["10.0.0.1", "10.0.0.2"]),
+            ("other", vec!["10.0.0.3"]),
+            ("10.0.0.2", vec!["10.0.0.2"]),
+            ("\"::ffff:10.0.0.3\"", vec!["10.0.0.3"]),
+            ("\"2001:DB8:0::1\"", vec!["2001:db8::1"]),
+            ("no.such", vec![]),
+            ("empty", vec![]),
+            ("\"\"", vec![]),
+            ("no.such, other", vec!["10.0.0.3"]),
+        ] {
+            for word in ["WRITE", "PUT"] {
+                let acf = format!(
+                    "HAG(g) {{ {members} }} ASG(DEFAULT) {{ RULE(1, {word}) {{ HAG(g) }} }}"
+                );
+                let cfg = parse_p4p_acf(&acf).unwrap();
+                let let_in = |host: &&str| given_from(&cfg, host.as_bytes(), b"u") != "----";
+                let found: Vec<_> = hosts.into_iter().filter(let_in).collect();
+                assert_eq!(found, matched, "{acf}");
+            }
+        }
+    }
+
+    /// A file's names are looked up once, all together, after it parsed, and
+    /// one without an address has one line however often it is named.
+    #[test]
+    fn a_pva_gateways_file_has_its_names_looked_up_once_together() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let asked_for = |acf: &[u8]| {
+            let mut asked = Vec::new();
+            let look_up = |names_asked: Vec<String>| {
+                asked.push(names_asked.clone());
+                names(names_asked)
+            };
+            let loaded = super::parse_p4p_acf(acf, look_up).is_ok();
+            (loaded, asked)
+        };
+        let acf = "HAG(a) { h, no.such, 10.0.0.9 } HAG(b) { NO.SUCH, H, other }";
+        let all: Vec<String> = ["h", "no.such", "other"].map(Into::into).into();
+        for check_client_ip in [false, true] {
+            set_as_check_client_ip(check_client_ip);
+            let asked = asked_for(acf.as_bytes());
+            set_as_check_client_ip(false);
+            assert_eq!(asked, (true, vec![all.clone()]), "{check_client_ip}");
+        }
+        assert_eq!(p4p_said(acf), ["ACF: Unable to resolve host 'no.such'"]);
+
+        assert_eq!(asked_for(b"HAG(a) { 10.0.0.9 }"), (true, vec![]));
+        assert_eq!(asked_for(b"HAG(a) { h } ASG("), (false, vec![]));
+        assert!(asked_for(b"HAG(a) { \"h\xff\" }").0);
     }
 
     /// To C an ASG(DEFAULT) of rules in p4p's words alone is still empty, so a

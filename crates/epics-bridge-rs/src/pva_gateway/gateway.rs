@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use epics_base_rs::runtime::task::Period;
 use epics_base_rs::runtime::time::duration_from_secs;
-use epics_base_rs::server::access_security::{AccessSecurityConfig, parse_p4p_acf};
+use epics_base_rs::server::access_security::AccessSecurityConfig;
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::config::env as pva_env;
 use epics_pva_rs::server_native::source::{ChannelSource, DynSource};
@@ -29,7 +29,7 @@ use super::error::{GwError, GwResult};
 use super::middleware::{
     AclConfig, AclLayer, AuditLayer, AuditSink, Layer, NoopAudit, ReadOnlyLayer,
 };
-use super::policy::{GatewayPolicy, PolicyFiles};
+use super::policy::{GatewayPolicy, PolicyFiles, read_acf};
 use super::source::GatewayChannelSource;
 use crate::acf_inp::{InpClient, PvaInpClient};
 use crate::putlog::PutLog;
@@ -39,9 +39,7 @@ use crate::putlog::PutLog;
 /// control ACF fails the gateway at startup instead of silently leaving
 /// the writable control surface closed.
 pub(super) fn load_acf_file(path: &str) -> GwResult<AccessSecurityConfig> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| GwError::Other(format!("control ACF '{path}': {e}")))?;
-    parse_p4p_acf(&content).map_err(|e| GwError::Other(format!("control ACF '{path}': {e}")))
+    read_acf(path.as_ref()).map_err(|e| GwError::Other(format!("control {e}")))
 }
 
 /// p4p's `ignoreByGUID` (`gw.py:703-708`): the upstream client of every one

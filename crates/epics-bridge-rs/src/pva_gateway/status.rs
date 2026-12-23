@@ -1312,9 +1312,10 @@ mod tests {
             ("RULE(1, UNCACHED)", [false, false, true, false]),
             ("RULE(1, WRITE)", [true, true, false, false]),
         ] {
-            let acf = epics_base_rs::server::access_security::parse_p4p_acf(format!(
-                "ASG(DEFAULT) {{ {rules} }}"
-            ))
+            let acf = epics_base_rs::server::access_security::parse_p4p_acf(
+                format!("ASG(DEFAULT) {{ {rules} }}"),
+                |_| Default::default(),
+            )
             .unwrap();
             let cell = epics_base_rs::server::access_security::new_acf_cell(Some(acf));
             let gate = epics_base_rs::server::access_security::AccessGate::required(

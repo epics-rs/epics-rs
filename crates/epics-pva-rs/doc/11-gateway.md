@@ -256,6 +256,15 @@ names it, as in C. A rule with `PUT`, `RPC` or `UNCACHED` takes groups from
 anywhere in the file, as p4p does; one that is defined nowhere has no
 members, and a `CALC` that does not compile grants nothing. Each is logged.
 
+A `HAG` lists hosts by address or by name, and a client matches by the
+address it connects from, never by a name it claims. The gateway resolves
+the names when it loads the file, at start and at `<prefix>:reload`, and not
+again until the next load, as p4p does. A name stands for the host's IPv4
+addresses alone, as in p4p and C, and matches each of them. To let in a
+client that connects over IPv6, write its address in the `HAG`. The load
+waits 10 s for the names; one without an IPv4 address by then matches
+nobody, which is logged, and the file still loads.
+
 Reads differ from p4p, whose gateway lets every client read each name the
 pvlist admits and accepts `READ` for compatibility alone. Here a client no
 rule lets read gets no GET or MONITOR, as from an IOC with that ACF. To

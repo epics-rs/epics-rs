@@ -109,16 +109,6 @@ impl fmt::Display for Indented {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Detailed(pub bool);
 
-/// SIGTERM or SIGINT, whichever comes first.
-#[cfg(tokio_backend)]
-pub(crate) async fn stop_signal() {
-    use epics_base_rs::server::shutdown_signal::{ShutdownSignal, recv};
-    tokio::select! {
-        () = recv(ShutdownSignal::Terminate) => {}
-        () = recv(ShutdownSignal::Interrupt) => {}
-    }
-}
-
 /// Catches SIGINT and SIGTERM from its creation, as pvxs `SigInt` does, so
 /// callers can `await` the first of them.
 ///

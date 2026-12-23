@@ -1306,11 +1306,12 @@ impl GatewayServer {
     /// Wait for a [`ShutdownHandle`] to ask for the end, or a signal that is
     /// not the application's.
     async fn stop_asked(&self) -> &'static str {
-        use epics_base_rs::server::shutdown_signal::{ShutdownSignal, application_owns, recv};
-        let ours = !application_owns();
+        use epics_base_rs::server::shutdown_signal::{ShutdownSignal, recv_alone};
         tokio::select! {
-            () = recv(ShutdownSignal::Terminate), if ours => "SIGTERM received",
-            () = recv(ShutdownSignal::Interrupt), if ours => "SIGINT received",
+            by = recv_alone() => match by {
+                ShutdownSignal::Terminate => "SIGTERM received",
+                ShutdownSignal::Interrupt => "SIGINT received",
+            },
             () = self.shutdown.notified() => "shutdown requested",
         }
     }
@@ -4873,6 +4874,39 @@ mod tests {
                 );
             });
         }
+    }
+
+    /// Under an application the signals are that one's, and once it has ended
+    /// they are the gateway's again.
+    #[cfg(all(unix, tokio_backend))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sigterm_ends_a_gateway_once_the_application_has_ended() {
+        use epics_base_rs::server::shutdown_signal::{Application, ShutdownSignal, recv};
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let application = Application::begin().expect("the only one");
+        let gw = gateway_under(".* ALLOW\n", None, false).await;
+        let mut run = std::pin::pin!(gw.run_to_end());
+        assert!(futures_util::poll!(&mut run).is_pending());
+        {
+            let mut answers = std::pin::pin!(recv(ShutdownSignal::Terminate));
+            assert!(futures_util::poll!(&mut answers).is_pending());
+            // SAFETY: `raise` has no preconditions.
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+            let answered = tokio::time::timeout(fact_budget::FACT_BUDGET, answers).await;
+            answered.expect("the application saw no SIGTERM");
+        }
+        drop(application);
+        assert!(
+            futures_util::poll!(&mut run).is_pending(),
+            "the application's"
+        );
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        let ended = tokio::time::timeout(fact_budget::FACT_BUDGET, run).await;
+        let ended = ended.expect("still running").expect("a clean end");
+        assert!(matches!(ended, RunEnd::QuitServer));
     }
 
     /// However a gateway ends, its upstream client ends with it, and the

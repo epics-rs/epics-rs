@@ -99,3 +99,79 @@ async fn a_sigterm_that_a_drain_claimed_ends_no_server() {
     let ended = tokio::time::timeout(FACT_BUDGET, run).await;
     ended.expect("still running").expect("run");
 }
+
+/// Under an application the signals are that one's, and once it has ended
+/// they are the server's again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_sigterm_ends_a_server_once_the_application_has_ended() {
+    use epics_base_rs::server::shutdown_signal::{Application, ShutdownSignal, recv};
+
+    if own_process::rerun_on_loopback() {
+        return;
+    }
+    // SAFETY: as in `run_ends_on`.
+    unsafe { libc::signal(libc::SIGTERM, libc::SIG_DFL) };
+    let application = Application::begin().expect("the only one");
+    let run = server().run();
+    tokio::pin!(run);
+    assert!(run.as_mut().now_or_never().is_none(), "run ended by itself");
+    {
+        let answers = recv(ShutdownSignal::Terminate);
+        tokio::pin!(answers);
+        assert!(answers.as_mut().now_or_never().is_none(), "no signal yet");
+        // SAFETY: `raise` has no preconditions.
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        let answered = tokio::time::timeout(FACT_BUDGET, answers).await;
+        answered.expect("the application saw no SIGTERM");
+    }
+    drop(application);
+    assert!(run.as_mut().now_or_never().is_none(), "the application's");
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+    let ended = tokio::time::timeout(FACT_BUDGET, run).await;
+    ended.expect("still running").expect("run");
+}
+
+/// The database server leaves both signals to their default action, which an
+/// application that has ended has taken from them for good.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_signal_ends_a_database_server_after_an_ioc() {
+    use epics_base_rs::server::{db_server::announce_serving, ioc_app::IocApplication};
+    use std::io::{BufRead as _, BufReader};
+    use std::os::unix::process::ExitStatusExt as _;
+
+    const RETURNED: &str = "a-running-server: the IOC returned";
+    const AT_EXIT: &str = "a-running-server: at exit";
+
+    if own_process::is_child() {
+        let ended = IocApplication::new().port(0).run(|_config| async {
+            announce_serving("probe");
+            Ok(())
+        });
+        ended.await.unwrap();
+        epics_base_rs::runtime::exit::at_exit("a running server", || println!("{AT_EXIT}"));
+        println!("{RETURNED}");
+        let server = epics_pva_rs::server::PvaServer::builder().port(0);
+        server.build().await.unwrap().run().await.unwrap();
+        unreachable!("nothing ends the server");
+    }
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let mut child = own_process::Child::new(
+            "a_running_server_ends_when_asked::a_signal_ends_a_database_server_after_an_ioc",
+        )
+        .spawn();
+        let out = child.process().stdout.take().unwrap();
+        let mut lines = BufReader::new(out).lines().map(Result::unwrap);
+        assert!(lines.any(|line| line.contains(RETURNED)), "never returned");
+        // SAFETY: a signal to our own child's pid.
+        assert_eq!(
+            unsafe { libc::kill(child.process().id() as i32, signal) },
+            0
+        );
+        assert!(lines.any(|line| line.contains(AT_EXIT)), "no exit callback");
+        let ended = child.process().wait().unwrap();
+        assert_eq!(ended.signal(), Some(signal), "{ended:?}");
+    }
+}

@@ -160,6 +160,34 @@ async fn standalone_sigterm_without_drain_ends_at_once() {
     );
 }
 
+/// The IOC is over, and its handlers are not: only the server can answer.
+#[epics_base_rs::epics_test]
+async fn standalone_after_an_ioc_ends_at_once() {
+    const RETURNED: &str = "ca-signal-exit: the IOC returned";
+    if own_process::is_child() {
+        let ioc = epics_base_rs::server::ioc_app::IocApplication::new().port(0);
+        let ended = ioc.run(|_config| async {
+            epics_base_rs::server::db_server::announce_serving("probe");
+            Ok(())
+        });
+        ended.await.unwrap();
+        at_exit();
+        println!("{RETURNED}");
+        return standalone().await;
+    }
+    for sig in [libc::SIGTERM, libc::SIGINT] {
+        let (mut child, rx) = spawn_child(
+            "ca_signal_exit::standalone_after_an_ioc_ends_at_once",
+            None,
+            None,
+        );
+        while !rx.recv().expect("the child ended").contains(RETURNED) {}
+        wait_caught(&mut child, sig);
+        kill(&mut child, sig);
+        killed_by(child, &rx, sig, Duration::from_secs(5));
+    }
+}
+
 /// An empty variable is an unset one, not a value that does not parse.
 #[epics_base_rs::epics_test]
 async fn standalone_sigterm_with_an_empty_drain_ends_at_once() {

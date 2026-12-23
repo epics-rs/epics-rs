@@ -399,14 +399,8 @@ impl PvaServer {
     /// Under an `IocApplication` the signals are the application's.
     pub async fn run(mut self) -> PvaResult<()> {
         let interrupter = self.interrupter();
-        let signal = async {
-            if epics_base_rs::server::shutdown_signal::application_owns() {
-                std::future::pending::<()>().await;
-            }
-            crate::util::stop_signal().await;
-        };
         tokio::select! {
-            _ = signal => Ok(()),
+            _ = epics_base_rs::server::shutdown_signal::recv_alone() => Ok(()),
             _ = interrupter.0.notified() => Ok(()),
             res = self.ended() => res,
         }

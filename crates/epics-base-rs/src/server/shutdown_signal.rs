@@ -8,21 +8,22 @@
 //! C's. The exit callbacks running are the one difference from C left (user
 //! decision 2026-10-17).
 //!
-//! One owner answers each signal. An [`IocApplication`] answers both, as does
-//! a program that calls [`set_application_owns`]; a server run without either
-//! answers them itself ([`application_owns`]). A
-//! SIGTERM drain, when configured, takes SIGTERM from either through a
-//! [`TerminateClaim`].
+//! One owner answers each signal: the [`Application`] while there is one, as
+//! an [`IocApplication`] is from its beginning to its end, and otherwise the
+//! server run alone ([`recv_alone`]). A SIGTERM drain, when configured, takes
+//! SIGTERM from either through a [`TerminateClaim`].
 //!
-//! A process may answer one signal and go on, so [`received`] is for a `main`
-//! that waits as long as its process runs. An [`IocApplication`] goes by the
-//! signals that arrive once it has begun.
+//! Each arrival is answered once. A process may answer one and go on, so
+//! [`received`] is for a `main` that waits as long as its process runs. Whoever
+//! begins to wait begins at what has been answered: an arrival that nobody has
+//! answered is the next one's, whether an application's or a server's.
 //!
 //! [`IocApplication`]: crate::server::ioc_app::IocApplication
 
 use crate::runtime::sync::Notify;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::{LazyLock, OnceLock};
+use tokio::sync::watch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShutdownSignal {
@@ -56,18 +57,44 @@ pub fn received() -> Option<ShutdownSignal> {
     ShutdownSignal::from_number(RECEIVED.load(Ordering::Acquire))
 }
 
-static APPLICATION: AtomicBool = AtomicBool::new(false);
-
-/// Whether the application is answering SIGTERM and SIGINT, so a server it
-/// runs must install nothing for them.
-pub fn application_owns() -> bool {
-    APPLICATION.load(Ordering::Acquire)
+/// Whether this process has an [`Application`].
+#[derive(PartialEq)]
+enum Held {
+    NotYet,
+    Now,
+    NoLonger,
 }
 
-/// Answer SIGTERM and SIGINT in the application from here on, with [`recv`]
-/// and then [`exit_if_received`].
-pub fn set_application_owns() {
-    APPLICATION.store(true, Ordering::Release);
+static HELD: LazyLock<watch::Sender<Held>> = LazyLock::new(|| watch::Sender::new(Held::NotYet));
+
+/// The one application of this process, for as long as this is held: it
+/// answers SIGTERM and SIGINT for every server in the process, with [`recv`]
+/// and then [`exit_if_received`], and what else is the process's is its to end.
+#[must_use = "dropped at once, it is no application"]
+pub struct Application(());
+
+impl Application {
+    /// `None` while the process has one.
+    pub fn begin() -> Option<Self> {
+        HELD.send_if_modified(|held| {
+            let free = *held != Held::Now;
+            *held = Held::Now;
+            free
+        })
+        .then(|| Application(()))
+    }
+}
+
+impl Drop for Application {
+    fn drop(&mut self) {
+        HELD.send_replace(Held::NoLonger);
+    }
+}
+
+/// Whether an [`Application`] answers SIGTERM and SIGINT now, so that a server
+/// must leave them to it.
+pub fn application_owns() -> bool {
+    *HELD.borrow() == Held::Now
 }
 
 /// Give both signals their default action back, so that the next one ends the
@@ -203,28 +230,48 @@ pub async fn recv_claimed(claim: &TerminateClaim) {
     RECEIVED.store(ShutdownSignal::Terminate.number(), Ordering::Release);
 }
 
-/// The SIGTERM and SIGINT one [`IocApplication`] goes by: those that arrive
-/// once it has begun, whoever else in the process answers them too.
+/// [`recv`] of either signal, for a server that ends by them when run alone:
+/// while there is an [`Application`] they are that one's.
+pub async fn recv_alone() -> ShutdownSignal {
+    let mut held = HELD.subscribe();
+    loop {
+        // Its sender is a static.
+        let _ = held.wait_for(|held| *held != Held::Now).await;
+        tokio::select! {
+            biased;
+            _ = held.wait_for(|held| *held == Held::Now) => {}
+            () = recv(ShutdownSignal::Terminate) => return ShutdownSignal::Terminate,
+            () = recv(ShutdownSignal::Interrupt) => return ShutdownSignal::Interrupt,
+        }
+    }
+}
+
+/// [`recv_alone`], for a server that leaves both signals to their default
+/// action: that is gone for good once an [`Application`] has caught them, so
+/// this waits for the end of one first.
+pub async fn recv_after_application() -> ShutdownSignal {
+    let _ = HELD
+        .subscribe()
+        .wait_for(|held| *held == Held::NoLonger)
+        .await;
+    recv_alone().await
+}
+
+/// The SIGTERM and SIGINT one [`IocApplication`] goes by: those not answered
+/// when it begins, whoever else in the process answers them too.
 ///
 /// [`IocApplication`]: crate::server::ioc_app::IocApplication
 pub(crate) struct ApplicationSignals {
-    /// How often SIGTERM and SIGINT had arrived when it began.
+    /// How often SIGTERM and SIGINT had been answered when it began.
     before: [usize; 2],
     told: OnceLock<ShutdownSignal>,
 }
 
 impl ApplicationSignals {
-    /// The application begins. A signal that nobody has answered by now is
-    /// over as well, for it and for the servers it starts.
-    pub(crate) fn begin() -> Self {
-        set_application_owns();
-        let before = [ShutdownSignal::Terminate, ShutdownSignal::Interrupt].map(|sig| {
-            let before = caught::arrivals(sig);
-            answered(sig).fetch_max(before, Ordering::AcqRel);
-            before
-        });
+    pub(crate) fn of(_application: &Application) -> Self {
         ApplicationSignals {
-            before,
+            before: [ShutdownSignal::Terminate, ShutdownSignal::Interrupt]
+                .map(|sig| answered(sig).load(Ordering::Acquire)),
             told: OnceLock::new(),
         }
     }
@@ -241,14 +288,23 @@ impl ApplicationSignals {
         *self.told.get_or_init(|| sig)
     }
 
-    /// The signal the application ends by, once [`Self::told`] has returned
-    /// for it or a drain has taken it. A claim that goes without ending the
-    /// process leaves it to [`Self::told`].
+    /// The signal the application ends by, once [`Self::told`] or a wait of
+    /// its runner's has answered one or a drain has taken it. A claim that goes
+    /// without ending the process leaves it to [`Self::told`].
     pub(crate) fn ends_by(&self) -> Option<ShutdownSignal> {
-        let [terminate, _] = self.before;
-        let drains = CLAIMED.load(Ordering::Acquire) > terminate;
-        let told = self.told.get().copied();
-        told.or(drains.then_some(ShutdownSignal::Terminate))
+        let [terminate, interrupt] = self.before;
+        let since = |count: &AtomicUsize, before| count.load(Ordering::Acquire) > before;
+        if let Some(sig) = self.told.get() {
+            Some(*sig)
+        } else if since(answered(ShutdownSignal::Terminate), terminate)
+            || since(&CLAIMED, terminate)
+        {
+            Some(ShutdownSignal::Terminate)
+        } else if since(answered(ShutdownSignal::Interrupt), interrupt) {
+            Some(ShutdownSignal::Interrupt)
+        } else {
+            None
+        }
     }
 }
 
@@ -326,7 +382,7 @@ mod caught {
 
     /// How often `sig` has arrived since it was first caught, and
     /// [`ARRIVED`] is notified when that goes up.
-    pub(super) fn arrivals(sig: ShutdownSignal) -> usize {
+    fn arrivals(sig: ShutdownSignal) -> usize {
         let mut state = catch(sig);
         let Catch::Installed { stream, arrivals } = &mut *state else {
             return 0;
@@ -392,10 +448,6 @@ mod caught {
         }
     }
 
-    pub(super) fn arrivals(_sig: ShutdownSignal) -> usize {
-        0
-    }
-
     pub(super) async fn arrived(sig: ShutdownSignal, _before: usize) {
         if sig == ShutdownSignal::Interrupt {
             let _ = LEFT_ALONE.acquire().await;
@@ -412,10 +464,6 @@ mod caught {
     use super::ShutdownSignal;
 
     pub(super) fn install(_sig: ShutdownSignal) {}
-
-    pub(super) fn arrivals(_sig: ShutdownSignal) -> usize {
-        0
-    }
 
     pub(super) async fn arrived(_sig: ShutdownSignal, _before: usize) {
         std::future::pending().await
@@ -442,8 +490,9 @@ pub fn exit_by(sig: ShutdownSignal) -> ! {
 /// before the claim, between the claim and its first wait, and with a claim
 /// that goes without serving it. And of "it ends the present wait or the next,
 /// once": before a wait, between two, during several, and a second signal. And
-/// of "an application goes by the signals after its beginning": one answered or
-/// not before it, and one that a claim takes, serves or leaves.
+/// of "whoever begins to wait begins at what has been answered": an application
+/// after a signal answered or not, one whose signal its runner or a claim takes,
+/// and a server run alone before, beside and after an application.
 #[cfg(all(test, unix, tokio_backend))]
 mod tests {
     use super::ShutdownSignal::Terminate;
@@ -635,7 +684,7 @@ mod tests {
     }
 
     #[epics_macros_rs::epics_test]
-    async fn an_application_goes_by_no_sigterm_from_before_it() {
+    async fn an_application_ends_by_the_first_sigterm_nobody_has_answered() {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
@@ -646,14 +695,18 @@ mod tests {
             if answered {
                 ends(recv(Terminate), "a server's wait").await;
             }
-            let application = ApplicationSignals::begin();
-            let mut told = pin!(async { _ = application.told().await });
-            assert!(is_waiting(&mut told).await, "answered: {answered}");
-            assert_eq!(application.ends_by(), None, "answered: {answered}");
-            assert!(is_waiting(&mut pin!(recv(Terminate))).await);
-            sigterm();
-            ends(told, "the application").await;
-            assert_eq!(application.ends_by(), Some(Terminate));
+            let application = Application::begin().unwrap();
+            let signals = ApplicationSignals::of(&application);
+            let mut told = pin!(async { _ = signals.told().await });
+            assert_eq!(signals.ends_by(), None, "nobody has looked");
+            assert_eq!(is_waiting(&mut told).await, answered);
+            if answered {
+                assert_eq!(signals.ends_by(), None, "the server's");
+                sigterm();
+                ends(told, "the application").await;
+            }
+            assert_eq!(signals.ends_by(), Some(Terminate));
+            assert!(is_waiting(&mut pin!(recv(Terminate))).await, "answered");
         }
     }
 
@@ -662,23 +715,100 @@ mod tests {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let earlier = TerminateClaim::new();
+        for before_it in [true, false] {
+            let claim = TerminateClaim::new();
+            if before_it {
+                sigterm();
+                delivered().await;
+            }
+            let application = Application::begin().unwrap();
+            let signals = ApplicationSignals::of(&application);
+            let mut told = pin!(async { _ = signals.told().await });
+            if !before_it {
+                sigterm();
+                delivered().await;
+            }
+            assert!(is_waiting(&mut told).await, "the claim is held");
+            assert_eq!(signals.ends_by(), None, "nobody has taken it");
+            ends(recv_claimed(&claim), "the claim").await;
+            assert_eq!(signals.ends_by(), Some(Terminate));
+            assert!(is_waiting(&mut told).await, "the claim is held");
+            drop(claim);
+            ends(told, "the application").await;
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn an_application_ends_by_the_signal_its_runner_waits_for() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        for sig in [Terminate, ShutdownSignal::Interrupt] {
+            catch(sig);
+            let application = Application::begin().unwrap();
+            let signals = ApplicationSignals::of(&application);
+            // SAFETY: as in `sigterm`.
+            assert_eq!(unsafe { libc::raise(sig.number()) }, 0);
+            assert!(tokio::time::timeout(FACT_BUDGET, recv(sig)).await.is_ok());
+            assert_eq!(signals.ends_by(), Some(sig));
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_process_has_one_application_at_a_time() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        for _ in 0..2 {
+            assert!(!application_owns());
+            let application = Application::begin().unwrap();
+            assert!(Application::begin().is_none() && application_owns());
+            drop(application);
+        }
+        let panics = std::panic::catch_unwind(|| {
+            let _application = Application::begin().unwrap();
+            panic!("as a runner may");
+        });
+        assert!(panics.is_err() && !application_owns());
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_server_alone_leaves_the_sigterm_to_an_application_there_is() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let mut server = pin!(async { assert_eq!(recv_alone().await, Terminate) });
+        assert!(is_waiting(&mut server).await);
+        assert_ne!(disposition(libc::SIGTERM), Some(libc::SIG_DFL));
+        let application = Application::begin().unwrap();
         sigterm();
         delivered().await;
-        let application = ApplicationSignals::begin();
-        ends(recv_claimed(&earlier), "the earlier claim").await;
-        assert_eq!(application.ends_by(), None, "one from before it");
-        let claim = TerminateClaim::new();
-        let mut told = pin!(async { _ = application.told().await });
+        assert!(is_waiting(&mut server).await, "the application's");
+        let signals = ApplicationSignals::of(&application);
+        ends(async { _ = signals.told().await }, "the application").await;
+        assert!(is_waiting(&mut server).await, "the application's");
+        drop(application);
+        assert!(is_waiting(&mut server).await, "answered already");
+        sigterm();
+        ends(server, "the server").await;
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_sigterm_an_application_left_ends_the_server_alone_after_it() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let mut server = pin!(async { assert_eq!(recv_after_application().await, Terminate) });
+        assert!(is_waiting(&mut server).await);
+        let application = Application::begin().unwrap();
+        assert!(is_waiting(&mut server).await);
+        assert_eq!(disposition(libc::SIGTERM), Some(libc::SIG_DFL));
+        catch(Terminate);
         sigterm();
         delivered().await;
-        assert!(is_waiting(&mut told).await, "the claims are held");
-        assert_eq!(application.ends_by(), None, "nobody has taken it");
-        ends(recv_claimed(&claim), "the claim").await;
-        assert_eq!(application.ends_by(), Some(Terminate));
-        assert!(is_waiting(&mut told).await, "the claims are held");
-        drop((earlier, claim));
-        ends(told, "the application").await;
+        assert!(is_waiting(&mut server).await, "the application's");
+        drop(application);
+        ends(server, "the server").await;
     }
 
     #[epics_macros_rs::epics_test]
@@ -686,8 +816,9 @@ mod tests {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let application = ApplicationSignals::begin();
-        let mut told = pin!(async { _ = application.told().await });
+        let application = Application::begin().unwrap();
+        let signals = ApplicationSignals::of(&application);
+        let mut told = pin!(async { _ = signals.told().await });
         assert!(is_waiting(&mut told).await);
         assert_eq!(disposition(libc::SIGTERM), Some(libc::SIG_DFL));
         let sigterm_once_caught = async {

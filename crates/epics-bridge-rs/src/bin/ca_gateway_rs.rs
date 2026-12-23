@@ -22,9 +22,7 @@ use clap::Parser;
 #[cfg(tokio_backend)]
 use epics_base_rs::runtime::task::Period;
 #[cfg(tokio_backend)]
-use epics_base_rs::server::shutdown_signal::{
-    ShutdownSignal, exit_if_received, recv, set_application_owns,
-};
+use epics_base_rs::server::shutdown_signal::{Application, ShutdownSignal, exit_if_received, recv};
 #[cfg(tokio_backend)]
 use epics_bridge_rs::ca_gateway::{GatewayConfig, GatewayServer, RunEnd};
 use epics_bridge_rs::ca_gateway::{PutLogScope, RestartPolicy, supervise};
@@ -399,7 +397,7 @@ async fn run_supervised(
 /// [`GatewayServer::run_to_end`].
 #[cfg(tokio_backend)]
 fn until_signalled(gateways: impl Future<Output = ExitCode>) -> ExitCode {
-    set_application_owns();
+    let _application = Application::begin();
     let main = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

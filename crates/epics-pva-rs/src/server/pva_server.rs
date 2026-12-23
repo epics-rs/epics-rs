@@ -382,8 +382,13 @@ impl PvaServer {
         };
         // The one backend fork: which server the bound half serves as.
         #[cfg(tokio_backend)]
-        return crate::server_native::runtime::serve_reporting(bound.start(source)?, on_started)
-            .await;
+        return tokio::select! {
+            ended = crate::server_native::runtime::serve_reporting(
+                bound.start(source)?,
+                on_started,
+            ) => ended,
+            failed = exit_after_application() => Err(failed),
+        };
         #[cfg(exec_backend)]
         crate::server_native::serving::run_native_server_reporting(
             source as crate::server_native::source::DynSource,
@@ -465,6 +470,25 @@ impl PvaServer {
             }
         }
     }
+}
+
+/// End the process by a signal whose default action an application that has
+/// ended took away. Off the calling task: the exit callbacks may need its
+/// runtime to run.
+#[cfg(tokio_backend)]
+async fn exit_after_application() -> crate::error::PvaError {
+    #[cfg(unix)]
+    {
+        use epics_base_rs::server::shutdown_signal::{exit_by, recv_after_application};
+        let signal = recv_after_application().await;
+        let end = epics_base_rs::runtime::task::spawn_blocking(move || exit_by(signal));
+        match end.await {
+            Ok(never) => never,
+            Err(e) => std::io::Error::other(format!("exit callbacks failed: {e}")).into(),
+        }
+    }
+    #[cfg(not(unix))]
+    std::future::pending().await
 }
 
 // Every test here awaits a tokio server on `#[tokio::test]`.

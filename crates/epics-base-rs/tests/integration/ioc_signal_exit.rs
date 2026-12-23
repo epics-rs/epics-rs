@@ -10,7 +10,7 @@
 //! `/proc/<pid>/status`.
 #![cfg(target_os = "linux")]
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -235,9 +235,10 @@ async fn an_inherited_sig_ign_sigterm_is_kept() {
     );
 }
 
-/// The signals an application goes by are those that come once it has begun:
-/// one that a server run before it in the process has answered is over, and
-/// the next one ends the IOC wherever its script is, before or after `iocInit`.
+/// The signals an application goes by are those nobody has answered when it
+/// begins: one that a server run before it in the process has answered is over,
+/// and the next one ends the IOC wherever its script is, before or after
+/// `iocInit`.
 /// A server leaves its handler behind, so only the application can end it then.
 mod after_one_a_server_answered {
     use super::*;
@@ -418,5 +419,147 @@ mod after_one_a_server_answered {
                 assert!(dir.path().join(file).exists(), "after {sig}: {file}");
             }
         }
+    }
+}
+
+/// One IOC of a process that runs more than one, or a server after it.
+mod with_another_run {
+    use super::*;
+
+    use epics_base_rs::error::CaError;
+    use epics_base_rs::server::shutdown_signal::{self, application_owns, recv_alone};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const SIGNAL: &str = "IOC_SIGNAL_EXIT_SIGNAL";
+    const ENDS: &str = "IOC_SIGNAL_EXIT_ENDS";
+    const THEN: &str = "IOC_SIGNAL_EXIT_THEN";
+    const RETURNED: &str = "ioc-signal-exit: the first returned";
+    const REFUSED: &str = "ioc-signal-exit: refused";
+
+    fn raise(sig: i32) {
+        // SAFETY: `raise` has no preconditions.
+        assert_eq!(unsafe { libc::raise(sig) }, 0);
+    }
+
+    /// An IOC that ends in the way named.
+    async fn ends(how: &str) {
+        let how = how.to_string();
+        let failed = how == "by an error";
+        let ended = IocApplication::new().port(0).run(|config| async move {
+            epics_base_rs::server::db_server::announce_serving("probe");
+            match how.as_str() {
+                "by itself" => Ok(()),
+                "by an error" => Err(CaError::InvalidValue("as asked".into())),
+                _ => config.run_shell(Vec::new()).await,
+            }
+        });
+        assert_eq!(ended.await.is_err(), failed);
+        println!("{RETURNED}");
+    }
+
+    async fn runs_until_signalled(then: &str) {
+        if then == "an IOC" {
+            child_ioc().await;
+        }
+        assert!(!application_owns());
+        // As a server run alone does.
+        let by = recv_alone().await;
+        epics_base_rs::runtime::task::spawn_blocking(move || shutdown_signal::exit_by(by))
+            .await
+            .unwrap();
+    }
+
+    /// A signal that comes too late for the first IOC, in its exit callbacks,
+    /// is the next one's, and one that comes later is as well.
+    #[epics_base_rs::epics_test]
+    async fn a_signal_the_first_left_ends_the_next() {
+        const TEST: &str = "a_signal_the_first_left_ends_the_next";
+        if own_process::is_child() {
+            let [sig, how, then] = [SIGNAL, ENDS, THEN].map(|name| std::env::var(name).unwrap());
+            if let Some(sig) = sig.strip_prefix('-') {
+                let sig = sig.parse().unwrap();
+                epics_base_rs::runtime::exit::at_exit("too late", move || raise(sig));
+            }
+            ends(&how).await;
+            return runs_until_signalled(&then).await;
+        }
+        std::thread::scope(|all| {
+            for sig in [libc::SIGTERM, libc::SIGINT] {
+                for how in ["by itself", "by exit", "by an error"] {
+                    for then in ["an IOC", "a server"] {
+                        for in_the_callbacks in [true, false] {
+                            all.spawn(move || {
+                                let case = format!("{sig}, {how}, {then}, {in_the_callbacks}");
+                                let sent = if in_the_callbacks { -sig } else { sig };
+                                let name = format!("ioc_signal_exit::with_another_run::{TEST}");
+                                let mut child = own_process::Child::new(&name);
+                                child
+                                    .command()
+                                    .stdin(Stdio::piped())
+                                    .env(SIGNAL, sent.to_string())
+                                    .env(ENDS, how)
+                                    .env(THEN, then);
+                                let mut ioc = Ioc::of(child);
+                                let mut typed = ioc.process().stdin.take().unwrap();
+                                if how == "by exit" {
+                                    typed.write_all(b"exit\n").unwrap();
+                                }
+                                if !in_the_callbacks {
+                                    let out = ioc.process().stdout.take().unwrap();
+                                    let mut lines = BufReader::new(out).lines();
+                                    lines
+                                        .find(|line| line.as_ref().unwrap().contains(RETURNED))
+                                        .unwrap_or_else(|| panic!("{case}: never returned"))
+                                        .unwrap();
+                                    kill(&ioc, sig);
+                                }
+                                let ended = ended(&mut ioc, fact_budget::FACT_BUDGET)
+                                    .unwrap_or_else(|| panic!("{case}: outlived it"));
+                                assert_eq!(ended.signal(), Some(sig), "{case}: {ended:?}");
+                            });
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// The one that has the process goes on as if the other had not been.
+    #[epics_base_rs::epics_test]
+    async fn an_ioc_beside_a_running_one_is_refused_and_ends_nothing() {
+        if own_process::is_child() {
+            static ENDED: AtomicBool = AtomicBool::new(false);
+            epics_base_rs::runtime::exit::at_exit("ends the first", || {
+                ENDED.store(true, Ordering::Release);
+                println!("{AT_EXIT}");
+            });
+            let first = IocApplication::new().port(0).run(|_config| async {
+                epics_base_rs::server::db_server::announce_serving("probe");
+                let second = IocApplication::new().port(0);
+                let refused = second.run(|_config| async { panic!("the second runs") });
+                assert!(matches!(refused.await, Err(CaError::InvalidValue(_))));
+                assert!(!ENDED.load(Ordering::Acquire), "the exit callbacks ran");
+                assert!(application_owns());
+                println!("{REFUSED}");
+                std::future::pending().await
+            });
+            first.await.unwrap();
+            unreachable!("the runner never returns");
+        }
+        let name = "an_ioc_beside_a_running_one_is_refused_and_ends_nothing";
+        let mut ioc = spawn_child(&format!("ioc_signal_exit::with_another_run::{name}"), None);
+        let rx = wait_ready(&mut ioc);
+        let mut lines = rx.iter();
+        assert!(lines.any(|line| line.contains(REFUSED)), "never refused");
+        if cfg!(tokio_backend) {
+            wait_caught(&ioc, libc::SIGTERM);
+        }
+        kill(&ioc, libc::SIGTERM);
+        let ended = ended(&mut ioc, fact_budget::FACT_BUDGET).expect("the first outlived it");
+        assert_eq!(ended.signal(), Some(libc::SIGTERM), "{ended:?}");
+        assert_eq!(
+            lines.any(|line| line.contains(AT_EXIT)),
+            cfg!(tokio_backend)
+        );
     }
 }

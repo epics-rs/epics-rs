@@ -1047,7 +1047,7 @@ impl CaServer {
         // grace and then leaves the same way. The exit callbacks running are
         // the one difference from C left (user decision 2026-10-17).
         #[cfg(unix)]
-        use epics_base_rs::server::shutdown_signal::{self as sig, TerminateClaim};
+        use epics_base_rs::server::shutdown_signal::TerminateClaim;
         // Held until the process ends, so a second SIGTERM cannot cut the
         // exit callbacks short.
         #[cfg(unix)]
@@ -1055,7 +1055,7 @@ impl CaServer {
             .drain_grace_secs
             .map(|grace| (TerminateClaim::new(), grace));
         #[cfg(unix)]
-        let signal = exit_signal(!sig::application_owns(), claim.as_ref(), &drain);
+        let signal = exit_signal(claim.as_ref(), &drain);
         #[cfg(not(unix))]
         let signal = std::future::pending::<ExitSignal>();
         tokio::pin!(signal);
@@ -1353,7 +1353,6 @@ async fn exit_by(signal: ExitSignal) -> CaResult<()> {
 /// run alone, and SIGTERM after its drain when one is configured.
 #[cfg(unix)]
 async fn exit_signal(
-    standalone: bool,
     drain: Option<&(epics_base_rs::server::shutdown_signal::TerminateClaim, u64)>,
     draining: &std::sync::atomic::AtomicBool,
 ) -> ExitSignal {
@@ -1370,18 +1369,9 @@ async fn exit_signal(
         tracing::info!("drain grace expired; exiting");
         ShutdownSignal::Terminate
     };
-    let direct = async {
-        if !standalone {
-            return std::future::pending().await;
-        }
-        tokio::select! {
-            () = sig::recv(ShutdownSignal::Terminate) => ShutdownSignal::Terminate,
-            () = sig::recv(ShutdownSignal::Interrupt) => ShutdownSignal::Interrupt,
-        }
-    };
     tokio::select! {
         by = drained => by,
-        by = direct => by,
+        by = sig::recv_alone() => by,
     }
 }
 

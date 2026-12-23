@@ -33,7 +33,7 @@ use crate::server::record::{self, ContextSubroutineFn, Record, Subroutine};
 use crate::server::database::PvDatabase;
 use crate::server::device_support::DeviceSupport;
 use crate::server::iocsh::{self, registry::CommandDef};
-use crate::server::shutdown_signal::ApplicationSignals;
+use crate::server::shutdown_signal::{Application, ApplicationSignals};
 use crate::server::{DeviceSupportFactory, access_security, autosave};
 use autosave::startup::AutosaveStartupConfig;
 
@@ -2999,13 +2999,18 @@ impl IocApplication {
 
     /// The one entry to [`Self::run_to_completion`], so every public `run`
     /// runs the exit callbacks, and none returns to a `main` whose own end
-    /// would cut short the one another thread has begun.
+    /// would cut short the one another thread has begun. One that is not the
+    /// process's [`Application`] begins nothing, those callbacks neither.
     async fn run_with_exits<F, Fut>(self, protocol_runner: F) -> Result<RunOutcome, IocRunFailure>
     where
         F: FnOnce(IocRunConfig) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = CaResult<()>> + Send + 'static,
     {
-        let signals = Arc::new(ApplicationSignals::begin());
+        let Some(application) = Application::begin() else {
+            let refused = "another IocApplication is running in this process";
+            return Err(CaError::InvalidValue(refused.into()).into());
+        };
+        let signals = Arc::new(ApplicationSignals::of(&application));
         let result = self.run_to_completion(protocol_runner, &signals).await;
         crate::runtime::exit::call_at_exits();
         if crate::runtime::exit::exiting() {

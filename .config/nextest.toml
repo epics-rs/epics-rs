@@ -314,6 +314,13 @@ test-group = 'ioc_unthrottled'
 filter = 'package(seq-validate) & (test(=ioc::pv_get_async) | test(=ioc::pv_get_complete))'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# A cold `cargo check` of the generated crates and what they depend on: 30 s
+# on a quiet host, 114 s on a loaded one, where the default 120 s kill sits
+# too close.
+[[profile.default.overrides]]
+filter = 'package(epics-seq-rs) & test(=reference_gen_code::upstream_programs_type_check)'
+slow-timeout = { period = "60s", terminate-after = 10 }
+
 [test-groups]
 # PVA listener-binding tests serialise process-wide. With max-threads
 # higher than 1 we observed flakes in `stability` (auto-reconnect,

@@ -1,5 +1,176 @@
 # Changelog
 
+## v0.39.0 — unreleased
+
+Minor release after a line-by-line review of the CA and PVA servers,
+clients and gateways, access security, TLS, pvalink and procserv-rs
+against epics-base, pvxs, p4p and procServ. Puts are no longer lost,
+repeated or stored as another value without an error, and a client that
+floods a server or does not read from it no longer costs the other
+clients their service. TLS and access rules that a site has configured are
+now either in force or stop the start, where several were ignored without
+a word. mDNS is removed, and some configurations that 0.38.2 accepted no
+longer start: read the next section before you install it.
+
+### Before you upgrade
+
+Discovery and network
+
+- mDNS is gone: `EPICS_CA_DISCOVERY=mdns` is ignored with a warning, and IOCs no longer announce themselves. Use `EPICS_CA_ADDR_LIST`, `EPICS_CA_NAME_SERVERS` or `EPICS_CA_DISCOVERY=dnssd:<zone>`, and take `--mdns` and `--mdns-txt` out of softioc-rs command lines, where they are now an error.
+- softioc-rs DNS registration: a `--dns-update-*` option without server, zone and instance, an unusable host name (`localhost`, an address, empty), an over-long instance or a bad TTL stops the start. Complete the options or remove them all; a host name without a dot at its end gets the zone added.
+- mshim-rs: the default port is `EPICS_PVAS_BROADCAST_PORT`, then `EPICS_PVA_BROADCAST_PORT`; only the second was read. Unset the first if it names another port. `-L` forwards only what was sent to the address it names.
+
+Access rights
+
+- Field access levels (ASL) come from the `.dbd`, as in C; every field counted as ASL 0. An access file with only `RULE(0,WRITE)` no longer opens ASL 1 fields such as `HOPR`: add `RULE(1,WRITE)` where those puts are wanted.
+- CA gateway: its own PVs (`quitFlag`, `newAsFlag`, statistics) follow the pvlist's group and level. Without an access file, with a bare `gateway:.* ALLOW`, or with `--read-only`, puts to them are refused: give them a group, as in `gateway:.* ALLOW Operators 1`, that has WRITE in the access file.
+- CA gateway: `gateway.access` and `gateway.command` in the working directory are read by default, as `gateway.pvlist` was, and one that cannot be read stops the start. Start the gateway in a directory without stray files, or name the files.
+- CA gateway: at a reload, a broken or missing access file or pvlist refuses every client until both are good; the good one alone was served. Check both files before you reload.
+- PVA gateway: `RULE(n,PUT)`, `RPC` and `UNCACHED`, which were ignored, now grant what they say, and host names in a HAG are looked up. Read the access file for rules nobody expected to work.
+- PVA gateway: a CALC beside PUT, RPC or UNCACHED is read as p4p reads it, in Python: `0<A<10` is a range, a bare `A` holds from 0.5, and a text it cannot read, or one over 4096 bytes, grants nothing. Beside READ and WRITE it stays C's.
+- PVA gateway: a host name in a HAG stands for the IPv4 addresses of that host. Give an IPv6 client by its address.
+- PVA gateway: PUTs and RPCs of a client without an account go upstream as `anonymous`, not as the gateway. Where an upstream server grants only the gateway's account, grant the users themselves, or `anonymous`.
+- PVA gateway: `EPICS_PVA_GW_READONLY` takes YES/TRUE/1 and NO/FALSE/0; anything else, empty included, keeps the configured value with a warning, where it made the gateway writable. Write one of the six.
+
+TLS
+
+- PVA: `EPICS_PVA_TLS_KEYCHAIN` and `EPICS_PVAS_TLS_KEYCHAIN` are now read by servers, clients, tools and gateways; they had no effect. A named file that cannot be loaded stops a server and fails every client operation. Fix the file, unset the variable, or set `EPICS_PVA_TLS_DISABLE=YES`. A changed keychain is read at the next start.
+- PVA: an expired server certificate means plaintext with an error on the console, or no start with `client_cert=require` or `disable_plaintext=true`; an option value that cannot be read stops the start. Check the certificate's date and the spelling in `EPICS_PVAS_TLS_OPTIONS`.
+- PVA: `client_cert=require` without a keychain, and `require` or `optional` with a keychain that holds no root CA, ask no client for a certificate, and an error on the console says so. With `require` such a server is in plaintext, or with `disable_plaintext=true` does not start. Put the root CA into the server's keychain.
+- PVA gateway: before an upstream with `client_cert=require`, reads work and puts and RPCs fail, as the gateway cannot vouch for the user. Use `client_cert=optional` on that server if users write through the gateway.
+- CA client (tools, gateways, IOC links): a certificate file that cannot be loaded, a client certificate or `EPICS_CA_TLS_SERVER_NAME` without `EPICS_CA_TLS_ROOTS_FILE`, a certificate without its key, or any of these in a build without TLS is an error; the client went on in plaintext. Complete the set or unset it.
+- CA server: a client CA without certificate and key, a certificate without key, or an unreadable file stops the start. softioc-rs takes each file not on its command line from the environment, so `EPICS_CAS_TLS_CLIENT_CA_FILE` beside `--tls-cert` and `--tls-key` now demands client certificates: unset it if you do not want that.
+- CA gateway: `--tls-client-ca` without a certificate, and `--upstream-tls-client-cert`, `-key` or `--upstream-tls-server-name` without `--upstream-tls-roots`, are usage errors; they were ignored, in plaintext. Add the missing option, also where the roots are only in the environment.
+
+Start and stop
+
+- IOCs ignore SIGHUP from `iocInit` on, as C does: closing the terminal no longer ends one. Stop it with `exit` or SIGTERM.
+- `iocPause` stops the CA server: no search is answered and connected clients are dropped until `iocRun`. Do not use it on an IOC whose clients must stay connected.
+- CA gateway: SIGTERM and SIGINT wait until accepted puts have reached the upstream IOC; a second signal, a second or more later, ends the gateway. Give the service manager's stop timeout room for it.
+- CA gateway `--supervised`: `quitFlag` ends the gateway and the supervisor starts the next one; `quitServerFlag`, SIGINT or SIGTERM end both. Change scripts that stop a supervised gateway with `quitFlag`.
+- dual-gateway-rs: an unknown or misspelt key in the TOML file stops the start. Correct it; the message names it.
+
+Puts
+
+- CA client and caput-rs: text that is no number is refused for a numeric PV, where 0 was stored and success reported; a number that does not fit the PV's CA type (3e9 to a LONG) is refused, where another number was stored. Scripts that relied on either must send a value that fits.
+- caput-rs and pvput-rs: options end at the PV name, as in C. Put `-c`, `-w` and the others before it. pvput-rs refuses a number its PV's type cannot hold, with exit status 1.
+- CA client: an array of 410 or more numbers given as text goes out as numbers, as in 0.38.2, because an old IOC refuses so many texts. A field that cannot hold one of them then stores another number, as with C's caput, where a shorter array is refused. Check the values before such a put.
+- CA client programs: digits put as text, such as "5", to an ENUM PV without state strings (an mbbo with values alone, a waveform of ENUM) go out as text, which a C IOC refuses; 5 was stored. Put the number, as caput-rs does.
+- CA gateway: a plain put that the IOC refuses, such as a word to a numeric PV, is a line in the gateway's log and no error at the client, as with the C gateway. Use `caput -c` where the client has to know.
+- PVs a program serves without a record keep their type on every put, and refuse a value that does not convert. Programs that changed the type with a put call `PvDatabase::reopen_simple_pv`.
+- asyn record, `asynOctetCmdResponse` and `asynOctetWriteRead`: in a text sent to the device or a terminator, an unknown escape such as `\q`, or a backslash at the end of the text, loses its backslash, as in C. Write `\\` for a backslash the device needs.
+
+Command lines
+
+- procserv-rs reads its options as C procServ does: they end at the first word that is none, or at `--`; an unknown one is refused, where it became the child's command; without `-P` or `--unixpath` the first word is the endpoint. Start each unit file's command line by hand once.
+- procserv-rs `-e PROG cmd args` runs `PROG cmd args`; `cmd` was given only as the program's own name. Remove a program name you repeated because of that.
+- procserv-rs exit status: SIGTERM ends it with the status of the child that ended last, not always 0, and a port in use with the error number (98), not 1. Set `SuccessExitStatus=` in systemd units that need it.
+- procserv-rs `-d` alone stays in the foreground without a console: add `-f` for one. Its own messages go to stderr, from warnings up.
+- dual-gateway-rs with a CA half: SIGINT ends it with status 0, not 130, as it does without one. SIGTERM still gives 143. A script that looks for 130 must take 0.
+- pvlist-rs, pvcall-rs and mshim-rs end with status 1 on a usage error, not 2. softioc-rs ignores what follows `st.cmd`.
+
+### Breaking
+
+- CA client: `MdnsBackend` and `DiscoveryConfig::Mdns` are removed. A number of the wrong size for a channel and text that is no number are errors from every put.
+- CA server: `MdnsAnnouncer`, `CaServerBuilder::announce_mdns` and `announce_txt` are removed. `IntrospectionState` holds `stats: Arc<ServerStats>` in place of `clients_active`, `channels_active` and `peers`. `ServerStats` has a private field: start from `ServerStats::default()`.
+- Database: `ProcessVariable::set`, `set_with_origin`, `set_snapshot`, `set_snapshot_as`, `post_snapshot` and `post_property` return a `DbResult`, and its `value` is private; `PvDatabase::reopen_simple_pv` changes the type. `CommonFields::asl` is gone: use `FieldDesc::asl`. `FilteredMonitorEvent` gains `carried`.
+- Database: `ReadHook`, `ProcessVariable::read_snapshot` and `channel_io::get_read_snapshot` take the DBR type the client asked for.
+- Database: `CommonText`'s `flnk`, `inp`, `out`, `tsel` and `sdis` are methods and only read, and `RecordInstance::install_link_cache` is removed: change a link with a put to its field. `DbLink::new` takes the field's `LinkFieldType`.
+- Database: `IocBuilder::build` opens every link, as `iocInit` does. A link set registered after it no longer serves a link the build refused: give it to `register_link_type`. `PvDatabase::initialize_link_locality` opens only links no build opened.
+- Database: `ProcessCompletion::Async` holds a `PutCallback`, awaited as the receiver was; `DeferredNotify` and `DeferredNotifyPut` hold `notify` in place of `completion`. `PvDatabase::cancel_unanswerable_notify` is removed: dropping the `PutCallback` cancels the put, also one from `put_record_field_from_ca` that waits in a record's queue. A caller that does not wait uses `put_record_field_from_ca_no_notify`.
+- Access security: `InpEvent` gains `Pva { reading, number }`.
+- libcom: needs tokio 1.54 or later: `cargo update -p tokio`.
+- PVA data: `encode_pv_request_value`, `EncodePvRequest::encode_pv_request`, `encode_pv_field`, `encode_pv_field_with_bitset` and `RawPvRequest::encode` return a `Result`. `pvdata::encode::TypeCache` is a struct, and `CachedType` has no `height` and `nodes`. `ValueDescMismatch` gains `UntypedAny`.
+- PVA server: `SharedPV::on_put` handlers take a marked `pvdata::Value`: post it with `post_value`. `attach_channel` and `detach_channel` take a `ChannelControl`. After `SharedPV::close` a monitor is told Disconnected and connects again, where it was told Finished; `SharedSource::remove` disconnects clients.
+- PVA server: `ChannelSource::resolve_owner` returns `Option<ChannelOwner>`, `ChannelSource::put_value` of a PV that cannot be read gets only the fields sent, and `service::Args::get_named_or` returns a `Result`. `MonitorControlOp::note_consumed` is deprecated.
+- PVA server and client: `ignore_addrs`, `server_ignore_addr_list`, `server_ignore_addr_list_opt` and `udp::run_udp_responder_with_config` take a `config::Endpoint`. `Endpoint` gains `scoped` and `scoped_addr`, and its `mcast_iface_v4`, `mcast_iface_v6`, `IfaceMap::index_of` and `address_of_v4` return an `io::Result`; `Iface::v6` is a `Vec<Ipv6Addr>`. `Endpoint::iface` holds the address where the interface was given by address, not its name.
+- PVA TLS: `TlsClientConfig` and `TlsServerConfig` gain `trust_roots`, `PvaServerConfig` gains `shared_tls`, `TlsConfigError` gains `OutOfDate`; `peer_credentials` replaces `x509_credentials_from_chain` and its `_with_roots` form.
+- PVA TLS: `TlsConfigError` gains `NoRootCa`.
+- PVA gateway: `ChannelCache::lookup_with_request`, `subscribe` and `subscribe_raw` take an `Option<&PvRequest>`, and `ChannelContext::pv_request` is an `Option<PvRequest>`. `PvListSyntax` gains `channel_modifiers`.
+- CA gateway: a PV put into `GatewayServer::shadow_database()` under the statistics prefix is no longer served.
+- QSRV: `RecordPutKind::decide` takes no descriptor.
+- pvalink: `PvaLink`'s writes, `PvaLinkRegistry::attach_link` and `detach_link`, and `PvaLink::scan_forward` take the `LinkSerial` of the link that asks, `put_out_*` its `LinkRef`; `ChannelLink` gains `link`, `PvaLinkError` gains `Removed`.
+- pvalink: `PvaLinkResolver::open_link_for_record`, `open_json_link_for_record`, `open_out_link` and `open_json_out_link` take the `LinkRef` of the link they attach.
+- pvalink: PVA links start to receive when the IOC is built. For a `PvDatabase` that neither `IocBuilder` nor `IocApplication` built, call `LinkSet::ioc_built` on the resolver `install_pvalink_resolver` returns.
+- procserv: `ChildSpec::args` and `ChildConfig::args` are `Vec<OsString>`; `ProcServError::ListenerBind` has `role`, `endpoint` and `source`; `sidecar::LogFile::new` takes the `LoggingConfig` and replaces `open`, `reopen` is no longer async, and `write_chunk` takes `&mut self`; `WelcomeCtx` has `log` in place of `log_path`, `info_message1` takes an `Option<LogLine>`, and `daemon::fork_and_go` returns a `Launcher` for `ProcServ::with_launcher`.
+
+### Fixed
+
+- CA client: a put accepted before the program ends is sent before it ends; tools that put and exit at once lost it. Text goes to the server as text, so `1.5e3` and `0x10` store what C stores and not 1 and 0. A name server that answers without an address, as the C gateway does, is used.
+- CA client: a program held up in the middle of a large put no longer reports the IOC as unresponsive while the put goes on.
+- CA client: an IOC in `EPICS_CA_NAME_SERVERS` that restarts has its PVs back within seconds; they stayed away for 50 s. A lost name server is dialled again after 1, 2, 4 s, up to `EPICS_CA_CONN_TMO`, and from 1 s again once it has answered.
+- CA client: a name server that sends without end no longer grows the client without limit (up to 3.9 GB in 30 s).
+- CA client: `EPICS_CA_DISCOVERY=dnssd:<zone>` repeats a lookup that failed, with the host's DNS settings of that time. An IOC whose lookup failed, or every one if the host had no DNS server yet, was not searched until a restart.
+- CA server: a client that opens circuits, floods the search port or never reads its replies no longer holds the others or grows the server without limit; a flood of 20,000 searches a second made gets take 3.4 s.
+- CA server: an access hook that grants write but not read gives no access, where the client could read. Rights that return bring a monitor its value at once. A reload over HTTP or a host-name refresh keeps the policy in force instead of an older one.
+- CA server: a stop, SIGTERM or `iocPause` first sends the replies a client is owed, and ends a TLS connection in order; they were lost.
+- CA server: the audit file gets each put when it ends, and alarm acknowledgements are in the put log and the audit.
+- CA server and client TLS, PVA TLS: a session is never resumed, so a client whose certificate has expired no longer gets back in on an old session.
+- IOC and gateways: a SIGTERM that arrives while another wait begins is no longer missed.
+- IOC: SIGTERM and SIGINT run the exit callbacks to their end, with autosave stopped in order; no further line of `st.cmd` runs after one. A terminal or log pipe that is gone no longer ends a thread of the CA server or softioc-rs that writes a message, and softioc-rs shows warnings and errors on the console.
+- IOC, gateways and servers go on when their terminal is gone: saveData stopped saving scans after the first file it could not write.
+- Programs that run several IOCs or servers, one after the other: a server started after an IOC ends on a signal of its own, and a second IOC beside a running one is refused and leaves that one alone; it ran its exit callbacks. A signal between two runs ends the next one.
+- iocsh: of several lines pasted at the prompt, or typed while a command runs, every one is run; only the first was.
+- saveData: it reads its file system, directory and base name, which it took for empty, so that it saved no scan. An extra PV that is an array of characters is saved whole.
+- saveData: an extra PV that is an array of strings is saved with its first string; it was saved empty.
+- autosave: a name that ends at its dot, such as `xxx:saveData_fileSystem.$`, is restored; nothing was, and the next save wrote empty values over the `.sav` file.
+- asyn: a waveform of UCHAR sends its bytes to the device; it sent the text `[65, 66, ...]`.
+- asyn: `\x02` in AOUT, OEOS or IEOS of an asyn record, or in the command of `asynOctetCmdResponse` and `asynOctetWriteRead`, is the byte 2, as in C; it was taken as four characters.
+- mqtt: an IOC that ends while it is connecting to its broker sends the DISCONNECT too, so the broker does not take it for lost. If the broker does not answer, the exit takes up to half a second longer for each port.
+- seq: `seqChanShow` prints unsigned and long variables; it left the value out.
+- seq: `pvPut` and `pvGet` with SYNC or ASYNC return an error at once when the request is refused, for want of access or for too many elements; the program waited for an answer that never came.
+- optics: `hrCtl` and `orient` no longer stay Busy for good when a motor's answer comes late or the IOC refuses to move it. A refused motor raises the alert and sets the mode to Manual.
+- CA gateway: puts accepted before a stop reach the upstream and the put log, and `--putlog-all` logs refused puts too, as DENIED. A slow name service or a reload no longer holds clients.
+- CA gateway: a flood of searches for unknown names no longer grows it without limit (18 GB in a minute); at most 32,768 lookups, 32,768 missed names and 100,000 names no client uses are kept, and a search past that is answered when it is asked again.
+- CA gateway: without the cache, changed units, limits and state strings upstream reach every client. A real of precision 0 and a number without a state name are shown as the IOC shows them.
+- CA gateway: with `-no_cache` a client's first value is the IOC's, however long it takes; after 500 ms it was a 0 of the gateway's own.
+- CA gateway: a put goes to the IOC in the type the client sent, and only the IOC converts it, so it stores or refuses what it does without the gateway: "abc" was stored in an array of CHAR that refuses it, and an mbbo took 0 for a state's name.
+- CA gateway: a name with a filter or `$`, such as `X.{"arr":{}}` or `X.VAL$`, is a channel of its own upstream, as in C: it is found although no client has asked for `X`, and `""` put to `X.VAL$` no longer stores "0".
+- CA gateway: in a pvlist under `EVALUATION ORDER DENY, ALLOW`, a DENY gives way to an ALLOW of the same or a longer spelling, and a rule for `X.VAL$` serves it.
+- PVA gateway: the put log has a line only for a put that was sent. Puts and RPCs are not run twice at a reload, are audited when cancelled, and are limited by `rpc_timeout` alone; an access file and its pvlist come into force together. Upstream connections made for one user close 30 s after the last request, so many users no longer use up its file descriptors.
+- PVA gateway: every condition of a p4p rule must hold: `UAG(A) UAG(B)` asks for both.
+- PVA gateway: a string `INP` that goes from a number to a word no longer keeps for a rule's CALC what the number was.
+- PVA gateway: `<prefix>:reload` called without an argument by pvxcall, p4p or pvcall-rs reads the configured files again, with only a pvlist too; it took the PV's name for the ACF's path and failed.
+- PVA server: updates queued before a close reach the client, a monitor's first value comes once, filters apply to whole updates, and a large PUT on a slow line is not cut off. The ports of a server are free when its stop returns.
+- PVA server: a client that reads nothing, or a source slow to answer, no longer costs memory without limit or holds other clients. A burst of more than 128 connections is accepted; of 5,000 at once, 619 were never served.
+- PVA server: when an address of the host moves, replies leave from the new one within 15 s, where they failed until a restart; group and link-local addresses use the interface they name, and a search is answered only from an address the server listens on.
+- PVA client: a repeated `pvget` of a server that answers with changes only, as pvDatabase does, no longer reads 0 or empty for the rest. The typed readers read arrays and enums, which failed against every server, and report a member of another type instead of reading 0 (an alarm severity became NO_ALARM). An untyped array of mixed numbers is sent as a type that holds them all: `[1, 2.5]` went out as `1, 2`. A server that refused the first connection is asked again after 2 s.
+- PVA client with TLS required: pvxs servers are found by UDP search.
+- PVA TLS: a renewed certificate may follow the expired one in a PEM keychain. It takes the place of an expired one if it is valid now, is made for the same use, and comes from a root CA in the file or from the same issuer; the server fell back to plaintext.
+- QSRV: a put of an enum index above 65535 is refused, not cut to another state. A put of the alarm alone processes the record and leaves VAL as it is.
+- pvalink: a put to one field no longer writes its neighbours; a put made before the channel is up, or with `retry` over a disconnect, is sent when it is; a value the server has confirmed is not sent again over a later one; a forward link fires once.
+- Database: a record's links are opened, checked and removed as in C when their text changes, calc's inputs included. `transform` sees a value that its own outputs write back: optics' `2slit.db` did not move its blades after a size put. A database with such a loop may show other values at start than under 0.38.2, as C does: in optics' `SGM.db`, the wavelength and the grating angle are no longer 0.
+- Database: a CA link refuses a 64-bit or unsigned value that the target's CA type cannot hold; 2147483648 was stored as -2147483648 in a LONG.
+- Database: a `TSEL` that names a record's `.TIME` through a CA link (a record on another IOC, or `CA`, `CP` or `CPP`) takes that record's time, and one that names a simple PV of the same IOC takes that PV's; neither ever did.
+- Database: a CHAR or UCHAR read through a CA link is signed, as in C: 200 reads as -56, where 0.38.2 read 200. Clients such as caget-rs and the gateway read it as before.
+- scalcout: `INAA`..`INLL` read a CHAR or UCHAR waveform of more than one element as text also when it holds one character: "h" over a CA link gave "104", and over a DB link a UCHAR gave nothing. One of NELM 1 still reads as its number, as in C.
+- Plain PVs without a record: two clients' puts to different fields of one PV no longer undo each other.
+- caputlog-rs and libcom: put log lines keep their order when the log is started anew, and a `scanOnce` request made while the worker stops is no longer lost.
+- Tools: camonitor-rs prints a PV's lines in order (tokio backend); a closed stdout ends a tool without a panic; values that are not UTF-8, hexadecimal indexes and rounded times print as in C. `softioc-rs -d=x.db` means what it does in C.
+- procserv-rs: `--oneshot`, `^T` and the hold-off follow one rule; a child has 0.5 s to act on `--killsig` before SIGKILL; `unix:` socket permissions are as in C; the TCP port is free after a restart although a grandchild lives; a terminal that does not read no longer stops the child's output; SIGHUP reopens the log file; the pid file is written once signals are handled.
+- ad-plugins: SWMR frames go to the dataset their `destination` names.
+
+### New
+
+- PVA TLS for servers, clients, tools and gateways from pvxs's environment variables, and `PvaServerConfig::with_tls_env` for programs.
+- PVA gateway: p4p's PUT, RPC and UNCACHED rules and host names in a HAG. For programs: `access_security::parse_p4p_acf`, and `AccessChecked::allows_put`, `allows_rpc` and `allows_uncached`.
+- dual-gateway-rs: TOML keys `mask`, `archive` and `workers`, which were options of the command line only.
+- PVA gateway: `AuditSink::audits`, with which a sink asks for GET, MONITOR and RPC as well as PUT.
+- PVA client: `PvaClient::pvinfo_timeout`, `pvput_args_bytes`, `pvrpc_open`, `pvrpc_with_request_value` and `with_anonymous_identity`; `with_asserted_identity` shares its parent's search engine.
+- PVA server: `PvaServerConfig::tcp_listeners`, `ChannelSource::notify_channel_operation` and `ChannelControl::close_when_answered`.
+- CA server: `CaServer::run_without_signals`, for a program that answers SIGTERM and SIGINT itself.
+- CA: `CaClient::shutdown_bound`, `GatewayServer::shutdown_bound` and `DnsUpdater::shutdown`.
+- Database: `PvDatabase::reopen_simple_pv` and `set_whole_name_resolver`.
+- iocsh: `pvxsi`.
+- libcom: `iface_indexes`, `Getopt::options` and `install_console_subscriber_from`.
+
+### Performance
+
+- PVA: a structure or structure array whose members are in their type's order is written in one walk, a third less work for a structure array; a put or get that needs no wait takes about 1,170 instructions less.
+- CA server: UDP searches are read on a thread of their own, so a search storm takes no time from open circuits.
+- QSRV: a put takes about 4 % fewer instructions than before, and a group put as many, with the checks this release adds.
+- CA gateway: a search takes about 7 % fewer instructions than before and a connect about 13 % more, for the limits against floods.
+
 ## v0.38.2 — 2026-12-17
 
 Patch release with one fix; the pinned toolchain stays at 1.99.1 and no

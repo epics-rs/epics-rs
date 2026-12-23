@@ -332,12 +332,52 @@ pub fn register_iocsh_env_vars() {
 /// does both; a caller off that thread (a server publishing a port it has just
 /// bound) reaches only the environment, which is what it owns.
 ///
+/// A pair the environment cannot hold is reported as C reports it and
+/// skipped, where `std::env::set_var` panics.
+///
 /// # Safety
 /// Uses `std::env::set_var`, which is unsafe in multi-threaded programs. Call it
 /// from IOC startup or from a single known thread, not from arbitrary tasks.
 pub fn set(name: impl AsRef<std::ffi::OsStr>, value: impl AsRef<std::ffi::OsStr>) {
+    let (name, value) = (c_str(name.as_ref()), c_str(value.as_ref()));
+    if !is_name(name) {
+        let (name, value) = (name.as_encoded_bytes(), value.as_encoded_bytes());
+        super::log::errlog_printf_bytes(&[b"setenv(\"", name, b"\", \"", value, REFUSED]);
+        return;
+    }
     // SAFETY: as documented — startup or a single owning thread.
     unsafe { std::env::set_var(name, value) };
+}
+
+/// Remove an environment variable — the environment half of C `epicsEnvUnset`
+/// (`os/default/osdEnv.c:58-63`), with [`set`]'s split and refusal.
+///
+/// # Safety
+/// As [`set`].
+pub fn unset(name: impl AsRef<std::ffi::OsStr>) {
+    let name = c_str(name.as_ref());
+    if !is_name(name) {
+        super::log::errlog_printf_bytes(&[b"unsetenv(\"", name.as_encoded_bytes(), REFUSED]);
+        return;
+    }
+    // SAFETY: as documented — startup or a single owning thread.
+    unsafe { std::env::remove_var(name) };
+}
+
+/// How C ends its line about a refused name: 22 is EINVAL.
+const REFUSED: &[u8] = b"\") -> 22\n";
+
+/// What `setenv(3)` takes for a name.
+fn is_name(name: &std::ffi::OsStr) -> bool {
+    !name.is_empty() && !name.as_encoded_bytes().contains(&b'=')
+}
+
+/// `s` as C holds it: up to its first NUL.
+fn c_str(s: &std::ffi::OsStr) -> &std::ffi::OsStr {
+    let s = s.as_encoded_bytes();
+    let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+    // SAFETY: bytes of an `OsStr`, cut at an ASCII character.
+    unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&s[..end]) }
 }
 
 /// Set an environment variable only if it is not already set. A path a
@@ -348,8 +388,7 @@ pub fn set(name: impl AsRef<std::ffi::OsStr>, value: impl AsRef<std::ffi::OsStr>
 /// Call this early in main(), before spawning threads.
 pub fn set_default(name: &str, value: &str) {
     if std::env::var_os(name).is_none() {
-        // SAFETY: called during IOC startup, before multi-threaded operation.
-        unsafe { std::env::set_var(name, value) };
+        set(name, value);
     }
 }
 
@@ -926,6 +965,41 @@ mod tests {
                 "line {i}: C's iocshRegisterCommon publishes `{line}`"
             );
         }
+    }
+
+    #[test]
+    fn a_pair_the_environment_cannot_hold_is_reported_and_skipped() {
+        if own_process::rerun_with_env(&[(SCRATCH.name(), None::<&str>)]) {
+            return;
+        }
+        let before: Vec<_> = std::env::vars_os().collect();
+        let log = crate::runtime::log::ErrlogCapture::start();
+        super::set("", "x");
+        super::set("=A", "x");
+        super::set("A=B", "x");
+        super::set("\0A", "x\0y");
+        super::set_default("A=B", "x");
+        super::unset("");
+        super::unset("A=B");
+        assert_eq!(
+            log.finish(),
+            [
+                "setenv(\"\", \"x\") -> 22\n",
+                "setenv(\"=A\", \"x\") -> 22\n",
+                "setenv(\"A=B\", \"x\") -> 22\n",
+                "setenv(\"\", \"x\") -> 22\n",
+                "setenv(\"A=B\", \"x\") -> 22\n",
+                "unsetenv(\"\") -> 22\n",
+                "unsetenv(\"A=B\") -> 22\n",
+            ]
+        );
+        assert_eq!(std::env::vars_os().collect::<Vec<_>>(), before);
+
+        let cut = format!("{}\0Z", SCRATCH.name());
+        super::set(&cut, "v=w\0y");
+        assert_eq!(std::env::var(SCRATCH.name()).as_deref(), Ok("v=w"));
+        super::unset(&cut);
+        assert_eq!(std::env::var_os(SCRATCH.name()), None);
     }
 
     #[cfg(all(unix, not(epics_embedded_target)))]

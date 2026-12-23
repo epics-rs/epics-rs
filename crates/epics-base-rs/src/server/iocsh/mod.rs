@@ -1979,8 +1979,7 @@ fn set_startup_script_once(path: &[u8]) {
     if std::env::var_os("IOCSH_STARTUP_SCRIPT").is_none()
         && let Ok(path) = registry::bytes_path(path)
     {
-        // SAFETY: same single-threaded-shell rationale as `epicsEnvSet`.
-        unsafe { std::env::set_var("IOCSH_STARTUP_SCRIPT", path.as_os_str()) };
+        crate::runtime::env::set("IOCSH_STARTUP_SCRIPT", path.as_os_str());
     }
 }
 
@@ -2619,6 +2618,41 @@ mod tests {
         assert_eq!(seen, "fallback");
     }
 
+    /// `epicsEnvSet` and `epicsEnvUnset` are void in C: a refused name is an
+    /// errlog line, and `on error halt` does not see it.
+    #[test]
+    fn a_name_the_environment_refuses_leaves_the_script_running() {
+        if own_process::rerun_with_env(&[("EPICS_RS_AFTER", None::<&str>)]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("st.cmd");
+        std::fs::write(
+            &script,
+            "on error halt\n\
+             epicsEnvSet(\"\",\"x\")\n\
+             epicsEnvSet(\"C=D\",\"x\")\n\
+             epicsEnvUnset(\"\")\n\
+             epicsEnvUnset(\"C=D\")\n\
+             epicsEnvSet(\"EPICS_RS_AFTER\",\"ran\")\n",
+        )
+        .unwrap();
+        let log = crate::runtime::log::ErrlogCapture::start();
+        make_shell()
+            .execute_line(format!("iocshLoad({})", script_token(&script)))
+            .expect("the script runs to its end");
+        assert_eq!(
+            log.finish(),
+            [
+                "setenv(\"\", \"x\") -> 22\n",
+                "setenv(\"C=D\", \"x\") -> 22\n",
+                "unsetenv(\"\") -> 22\n",
+                "unsetenv(\"C=D\") -> 22\n",
+            ]
+        );
+        assert_eq!(std::env::var("EPICS_RS_AFTER").as_deref(), Ok("ran"));
+    }
+
     #[test]
     fn test_execute_line_help() {
         let shell = make_shell();
@@ -3173,6 +3207,20 @@ mod tests {
             Ok(outer_path.as_str()),
             "the outer script wins; the nested iocshLoad must not overwrite"
         );
+    }
+
+    /// A NUL ends the text of a C string, so the variable holds what comes
+    /// before it; the shell goes on.
+    #[test]
+    fn a_startup_script_path_with_a_nul_leaves_the_shell_running() {
+        if own_process::rerun_with_env(&[("IOCSH_STARTUP_SCRIPT", None::<&str>)]) {
+            return;
+        }
+        assert!(matches!(
+            make_shell().execute_line("iocshLoad \"a\0b.cmd\""),
+            Ok(CommandOutcome::Failed)
+        ));
+        assert_eq!(std::env::var("IOCSH_STARTUP_SCRIPT").as_deref(), Ok("a"));
     }
 
     /// epics-base#469: a value inherited from the parent environment is

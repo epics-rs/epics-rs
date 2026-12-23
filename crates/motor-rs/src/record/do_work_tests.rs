@@ -686,3 +686,29 @@ fn a_limit_put_that_a_jog_has_passed_stops_it_and_releases_the_button() {
         assert_eq!(axis.pass(), [], "{field}");
     }
 }
+
+/// C 725: init sets SPMG and LSPG to Go over what the db loaded; one restored
+/// after init is a change the first pass answers.
+#[test]
+fn init_starts_at_go_whatever_spmg_was_loaded() {
+    for (restored, sent) in [(None, vec![Move(5.0)]), (Some(PAUSE), vec![])] {
+        let mut axis = Axis::new();
+        axis.set("SPMG", PAUSE);
+        axis.rec.init_tail();
+        for field in ["SPMG", "LSPG"] {
+            assert_eq!(axis.rec.get_field(field), Some(EpicsValue::Short(GO)));
+        }
+        if let Some(mode) = restored {
+            axis.rec
+                .load_field("SPMG", EpicsValue::Short(mode))
+                .unwrap();
+        }
+        axis.write("VAL", 5.0);
+        let moves: Vec<_> = axis
+            .pass()
+            .into_iter()
+            .filter(|s| matches!(s, Move(_)))
+            .collect();
+        assert_eq!(moves, sent, "{restored:?}");
+    }
+}

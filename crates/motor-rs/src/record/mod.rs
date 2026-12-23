@@ -737,6 +737,9 @@ impl MotorRecord {
         // restore write to a drive field may have left behind.
         self.stat.dmov = 1;
         self.stat.movn = 0;
+        // C 725: a loaded SPMG does not hold the axis.
+        self.ctrl.spmg = SpmgMode::GO;
+        self.internal.lspg = SpmgMode::GO;
         self.mark(m::DMOV | m::MOVN | m::SPMG | m::DIFF | m::RDIF | m::MSTA);
         // C 734-743: LVIO starts clear; with soft limits enabled
         // (the dial pair not both 0), an initial dial readback

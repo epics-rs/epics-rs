@@ -3185,6 +3185,124 @@ pub(super) mod tests {
         server.shutdown();
     }
 
+    /// The most reads of an always readable peer a connection does while
+    /// another task waits for its worker.
+    #[cfg(exec_backend)]
+    fn reads_before_the_next_task(sent: Vec<u8>, per_read: usize) -> usize {
+        use epics_base_rs::runtime::background::{CallbackPool, CallbackPriority, spawn_future};
+        use epics_base_rs::runtime::task::{block_on_sync, yield_now};
+        use epics_base_rs::runtime::turn;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Peer {
+            sent: Cursor<Vec<u8>>,
+            per_read: usize,
+            reads: Arc<AtomicUsize>,
+        }
+        impl tokio::io::AsyncRead for Peer {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                turn::poll(cx, |_| {
+                    self.reads.fetch_add(1, Ordering::Relaxed);
+                    let most = self.per_read.min(buf.remaining());
+                    let read = self.sent.read(buf.initialize_unfilled_to(most))?;
+                    buf.advance(read);
+                    Poll::Ready(Ok(()))
+                })
+            }
+        }
+
+        const BAND: CallbackPriority = CallbackPriority::Medium;
+        let all = sent.len().div_ceil(per_read);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&reads);
+        let init = ConnInit {
+            peer_entry: PeerEntry::new(false),
+            x509_identity: None,
+            channel_invalidator: ChannelInvalidator::new(),
+            tx_limit: crate::server_native::accepted::TxLimit::without_socket(),
+            writer_reactor: harness_reactor(),
+            liveness_clock: LivenessClock::System,
+            tcp_port: 5075,
+            claims: Arc::new(Claims::new(test_source())),
+        };
+        let pool = CallbackPool::with_config(16, 1);
+        let connection = spawn_future(
+            &pool.handle(),
+            BAND,
+            handle_connection_io(
+                harness_reactor(),
+                test_source(),
+                Box::new(Peer {
+                    sent: Cursor::new(sent),
+                    per_read,
+                    reads,
+                }),
+                Box::new(
+                    tokio::io::split(tokio::io::join(tokio::io::empty(), tokio::io::sink())).1,
+                ),
+                (Ipv4Addr::LOCALHOST, 1).into(),
+                isolated_config(),
+                init,
+            ),
+        );
+        let next = spawn_future(&pool.handle(), BAND, async move {
+            let (mut before, mut most) = (0, 0);
+            loop {
+                let open = Arc::strong_count(&seen) > 1;
+                let now = seen.load(Ordering::Relaxed);
+                most = most.max(now - before);
+                before = now;
+                if !open {
+                    return (now, most);
+                }
+                yield_now().await;
+            }
+        });
+        let (read, most) = block_on_sync(next).unwrap().expect("next task");
+        let ended = block_on_sync(connection).unwrap().expect("connection");
+        assert!(read >= all, "{read} of {all} reads: {ended:?}");
+        most
+    }
+
+    #[cfg(exec_backend)]
+    #[test]
+    fn a_peer_that_never_stops_sending_does_not_keep_the_worker() {
+        use epics_base_rs::runtime::turn::UNITS;
+        let echo = echo_request();
+        let small = echo.repeat(10 * usize::from(UNITS));
+        // One unit for the read and one for the frame.
+        assert_eq!(
+            reads_before_the_next_task(small, echo.len()),
+            usize::from(UNITS / 2)
+        );
+    }
+
+    /// Reads that end no frame count too.
+    #[cfg(exec_backend)]
+    #[test]
+    fn one_large_frame_does_not_keep_the_worker() {
+        use epics_base_rs::runtime::turn::UNITS;
+        const PER_READ: usize = 4096;
+        let body = 10 * usize::from(UNITS) * PER_READ;
+        let mut large = Vec::new();
+        PvaHeader::application(
+            false,
+            ByteOrder::Little,
+            Command::Message.code(),
+            body as u32,
+        )
+        .write_into(&mut large);
+        large.resize(large.len() + body, 0);
+        assert_eq!(
+            reads_before_the_next_task(large, PER_READ),
+            usize::from(UNITS)
+        );
+    }
+
     /// A queued frame reaches the socket while the task executor is busy.
     /// One scan pass wakes a monitor task per subscription, and with the
     /// writer on the same FIFO worker the first frame of the burst waited

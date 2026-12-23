@@ -13,6 +13,7 @@ pub use tokio::runtime::Handle as RuntimeHandle;
 
 pub use crate::runtime::background::{CallbackPriority, OnBand};
 use crate::runtime::sync::Sleeper;
+use crate::runtime::turn;
 
 /// A synchronous caller asked to block on an async operation from a thread
 /// where blocking cannot be made sound.
@@ -1554,6 +1555,8 @@ struct FinalStretch {
     deadline: Instant,
     /// Built at the first pending poll, with the waker `pace` is polled with.
     handoff: Option<(Arc<Handoff>, Waker)>,
+    /// See [`turn::poll_due`].
+    put_off: bool,
 }
 
 #[cfg(tokio_backend)]
@@ -1562,6 +1565,7 @@ impl FinalStretch {
         Self {
             deadline,
             handoff: None,
+            put_off: false,
         }
     }
 
@@ -1593,6 +1597,7 @@ impl FinalStretch {
                 return Poll::Pending;
             }
         }
+        std::task::ready!(turn::poll_due(cx, &mut self.put_off));
         // A held `Sleep` stays armed past its wait: neither the wall-clock
         // entry nor the task's waker on `wheel` may wake the task again.
         if let Some((handoff, _)) = &self.handoff {
@@ -1875,15 +1880,11 @@ pub const SIGNIFICANT_DELAY: Duration = Duration::from_micros(1);
 /// expired budget in C decides on state alone; nothing races it. One poll of
 /// `fut` is that same "is the work already done" test, and the `Pending` arm is
 /// C's immediate `ECA_TIMEOUT`.
-async fn poll_once_then_expire<F: Future>(fut: F) -> Result<F::Output, Elapsed> {
-    let mut fut = std::pin::pin!(fut);
-    std::future::poll_fn(move |cx| {
-        Poll::Ready(match fut.as_mut().poll(cx) {
-            Poll::Ready(v) => Ok(v),
-            Poll::Pending => Err(Elapsed(())),
-        })
-    })
-    .await
+async fn poll_once_then_expire<F: Future>(
+    mut fut: std::pin::Pin<&mut F>,
+) -> Result<F::Output, Elapsed> {
+    let done = turn::look(|_| fut.as_mut().poll(&mut Context::from_waker(Waker::noop())));
+    done.await.ok_or(Elapsed(()))
 }
 
 /// Await `fut`, giving up after `duration` — the seam's only bounded wait.
@@ -1911,11 +1912,11 @@ async fn poll_once_then_expire<F: Future>(fut: F) -> Result<F::Output, Elapsed> 
 /// [`sleep`] now picks a timer the calling thread can reach, so the race below
 /// fires wherever it is polled.
 pub async fn timeout<F: Future>(duration: Duration, fut: F) -> Result<F::Output, Elapsed> {
+    let mut fut = std::pin::pin!(fut);
     if duration < SIGNIFICANT_DELAY {
         return poll_once_then_expire(fut).await;
     }
     let mut sleep = std::pin::pin!(sleep(duration));
-    let mut fut = std::pin::pin!(fut);
     std::future::poll_fn(move |cx| {
         if let Poll::Ready(v) = fut.as_mut().poll(cx) {
             return Poll::Ready(Ok(v));
@@ -1940,11 +1941,11 @@ pub async fn timeout<F: Future>(duration: Duration, fut: F) -> Result<F::Output,
 /// Raced against [`sleep_until`], the absolute-deadline twin of what
 /// [`timeout`] races against, and one body for the same reason.
 pub async fn timeout_at<F: Future>(deadline: Instant, fut: F) -> Result<F::Output, Elapsed> {
+    let mut fut = std::pin::pin!(fut);
     if deadline.saturating_duration_since(Instant::now()) < SIGNIFICANT_DELAY {
         return poll_once_then_expire(fut).await;
     }
     let mut sleep = std::pin::pin!(sleep_until(deadline));
-    let mut fut = std::pin::pin!(fut);
     std::future::poll_fn(move |cx| {
         if let Poll::Ready(v) = fut.as_mut().poll(cx) {
             return Poll::Ready(Ok(v));
@@ -7267,9 +7268,22 @@ mod tests {
         assert_eq!(r.ok(), Some(7));
     }
 
-    /// [`timeout_at`] carries the same rule against an absolute deadline: a
-    /// loop that re-uses one deadline reaches it already past, which is the
-    /// `pvlist-rs` receive loop's shape.
+    /// A wait holds what it bounds twice, as its argument and pinned: nested
+    /// waits would multiply a third copy.
+    #[test]
+    fn a_wait_holds_its_op_twice() {
+        let op = || async {
+            let held = std::hint::black_box([1u8; 4096]);
+            std::future::pending::<()>().await;
+            std::hint::black_box(&held);
+        };
+        let twice = 2 * std::mem::size_of_val(&op());
+        let least = |wait: usize| assert!(wait < twice + 1024, "{wait} of {twice}");
+        least(std::mem::size_of_val(&timeout(Duration::ZERO, op())));
+        least(std::mem::size_of_val(&timeout_at(Instant::now(), op())));
+    }
+
+    /// [`timeout_at`] carries the same rule against an absolute deadline.
     #[epics_macros_rs::epics_test]
     async fn a_deadline_already_in_the_past_expires_without_racing_the_work() {
         let past = Instant::now() - Duration::from_secs(1);

@@ -5,7 +5,7 @@
 //! The trait definitions here are temporary — they will move to `epics-pva-rs`
 //! once that crate's native PVA server exposes them directly.
 
-// RTEMS-EXEC-MODEL-ALLOW(21): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(22): checked - these run and pass in the exec-backend
 // suite.
 
 use std::collections::HashMap;
@@ -167,8 +167,8 @@ pub struct AcfAccessControl {
     /// channel object is rebuilt per operation, so the computed
     /// (level, trap) is cached here on the policy owner instead, keyed by
     /// (channel, full credential identity). Invalidation is by
-    /// generation: both an ACF (re)load (`AcfCell::store`) and a `dbPut
-    /// record.ASG` move
+    /// generation: an ACF (re)load (`AcfCell::store`), a `dbPut
+    /// record.ASG` and a name the database gains or loses move
     /// [`asg_change_generation`](epics_base_rs::server::access_security::asg_change_generation)
     /// which every entry
     /// snapshots. The rule walk here never evaluates CALC against live
@@ -282,10 +282,9 @@ impl AcfAccessControl {
     /// evaluates the wrong access group, which for a record in a read-only
     /// group means granting a write the ACF denies.
     /// The third element is whether the channel resolved to a known
-    /// record. Only a known-record resolution may be cached: an unknown
-    /// name's `DEFAULT` fallback would otherwise keep serving `DEFAULT`
-    /// after the record appears (post-init `dbLoadRecords`), with no
-    /// ASG-field put to move the invalidation generation.
+    /// record. Only a known-record resolution is cached: a client can ask
+    /// for any number of unknown names, and each would take a place of
+    /// [`GRANT_CACHE_CAP`] from a record.
     async fn resolve_asg_and_asl(&self, channel: &[u8]) -> (String, u8, bool) {
         let cn = epics_base_rs::server::database::filters::parse_channel_name(channel);
         if let Some(rec) = self.db.get_record(&cn.record) {
@@ -1458,9 +1457,17 @@ impl BridgeProvider {
     }
 
     /// pvxs `GroupSource::onSearch`: `name` is a group this provider claims,
-    /// built or not. A record of the same name shadows it.
+    /// built or not. A record of the same name shadows it. A built group with
+    /// a member whose name finds nothing now is not there, as its channels end
+    /// with that name.
     pub fn group_claimed(&self, name: &[u8]) -> bool {
-        self.claims_group(name)
+        match self.group_serve(name) {
+            GroupServe::Created(def) => def
+                .channel_names()
+                .all(|name| self.db.find_entry_no_resolve(name).is_some()),
+            GroupServe::NotCreated => true,
+            GroupServe::Shadowed | GroupServe::Absent => false,
+        }
     }
 
     /// pvxs `GroupSource::onList`: the claimed group names, sorted. A name
@@ -1981,6 +1988,43 @@ mod tests {
             provider.is_writable(b"SH:grp").await,
             "a real servable group is writable"
         );
+    }
+
+    #[tokio::test]
+    async fn a_group_with_a_missing_member_answers_no_search() {
+        use epics_base_rs::server::database::PvDatabase;
+        use epics_base_rs::server::records::ai::AiRecord;
+
+        let db = Arc::new(PvDatabase::new());
+        for name in ["MG:a", "MG:b"] {
+            db.add_record(name, Box::new(AiRecord::new(0.0)))
+                .await
+                .unwrap();
+        }
+        let provider = BridgeProvider::new(db.clone());
+        provider
+            .load_group_config(
+                r#"{
+                    "MG:both": {
+                        "a": { "+channel": "MG:a.VAL", "+type": "plain" },
+                        "b": { "+channel": "MG:b.VAL", "+type": "plain" }
+                    },
+                    "MG:one": {
+                        "a": { "+channel": "MG:a.VAL", "+type": "plain" },
+                        "s": { "+type": "structure", "+id": "x" }
+                    }
+                }"#,
+            )
+            .unwrap();
+        assert_eq!(provider.process_groups().await, 2);
+        let claimed =
+            || [b"MG:both".as_slice(), b"MG:one"].map(|name| provider.group_claimed(name));
+
+        assert_eq!(claimed(), [true, true]);
+        assert!(db.remove_record("MG:b").await);
+        assert_eq!(claimed(), [false, true]);
+        db.add_alias("MG:b", "MG:a").await.unwrap();
+        assert_eq!(claimed(), [true, true], "the name finds a record");
     }
 
     /// `dbLoadGroup` source identity: a tracked file load can later be

@@ -1,5 +1,6 @@
 //! What a channel that its source closes while it handles an operation tells
-//! the client, over every driver: a result, but no error.
+//! the client, over every driver: a result, but an error only of a PUT or RPC
+//! that the close waits for.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -24,6 +25,7 @@ use crate::server_native::source::{
 /// Closes the channel `<op>.<outcome>` from its handler of `<op>`, which then
 /// has that outcome.
 struct ClosesFirst {
+    close: fn(&ChannelControl),
     gate: AccessGate,
     channels: Mutex<HashMap<Vec<u8>, ChannelControl>>,
     updates: Mutex<HashMap<Vec<u8>, mpsc::Sender<PvField>>>,
@@ -32,7 +34,7 @@ struct ClosesFirst {
 impl ClosesFirst {
     /// Whether `name`'s handler has a result to give.
     fn close(&self, name: &[u8]) -> bool {
-        self.channels.lock()[name].close();
+        (self.close)(&self.channels.lock()[name]);
         let name = std::str::from_utf8(name).unwrap();
         assert!(!name.ends_with(".panic"), "{name}: a source that panics");
         name.ends_with(".ok")
@@ -95,10 +97,13 @@ const OPS: [(&str, Command); 5] = [
     ("MONITOR", Command::Monitor),
 ];
 
-fn a_channel_closed_in_a_handler_gives_no_error<S>(
-    serve: impl FnOnce(DynSource) -> (S, SocketAddr),
+fn a_channel_closed_in_a_handler_tells<S>(
+    serve: impl Fn(DynSource) -> (S, SocketAddr),
+    close: fn(&ChannelControl),
+    failed: &[&str],
 ) {
     let source = Arc::new(ClosesFirst {
+        close,
         gate: AccessGate::open(),
         channels: Mutex::default(),
         updates: Mutex::default(),
@@ -140,9 +145,9 @@ fn a_channel_closed_in_a_handler_gives_no_error<S>(
                 }
             }
             let mut told = client.next();
-            if outcome == "ok" {
-                assert_eq!(told.0, cmd.code(), "{pv}: the result first");
-                assert!(op_reply(&told.1).2, "{pv}");
+            if outcome == "ok" || failed.contains(&op) {
+                assert_eq!(told.0, cmd.code(), "{pv}: the answer first");
+                assert_eq!(op_reply(&told.1).2, outcome == "ok", "{pv}");
                 told = client.next();
             }
             let mut closed = sid.to_le_bytes().to_vec();
@@ -152,19 +157,25 @@ fn a_channel_closed_in_a_handler_gives_no_error<S>(
     }
 }
 
+fn a_driver_tells_no_error_that_is_asked_again<S>(serve: impl Fn(DynSource) -> (S, SocketAddr)) {
+    a_channel_closed_in_a_handler_tells(&serve, ChannelControl::close, &[]);
+    let answered = ChannelControl::close_when_answered;
+    a_channel_closed_in_a_handler_tells(&serve, answered, &["PUT", "RPC"]);
+}
+
 #[test]
-fn the_blocking_driver_gives_no_error_on_a_closed_channel() {
-    a_channel_closed_in_a_handler_gives_no_error(driven_by(DriverKind::Blocking));
+fn the_blocking_driver_tells_no_error_that_is_asked_again() {
+    a_driver_tells_no_error_that_is_asked_again(driven_by(DriverKind::Blocking));
 }
 
 #[cfg(unix)]
 #[test]
-fn the_reactor_driver_gives_no_error_on_a_closed_channel() {
-    a_channel_closed_in_a_handler_gives_no_error(driven_by(DriverKind::Reactor));
+fn the_reactor_driver_tells_no_error_that_is_asked_again() {
+    a_driver_tells_no_error_that_is_asked_again(driven_by(DriverKind::Reactor));
 }
 
 #[cfg(tokio_backend)]
 #[test]
-fn the_tokio_driver_gives_no_error_on_a_closed_channel() {
-    a_channel_closed_in_a_handler_gives_no_error(super::read_race::driven_by_tokio);
+fn the_tokio_driver_tells_no_error_that_is_asked_again() {
+    a_driver_tells_no_error_that_is_asked_again(super::read_race::driven_by_tokio);
 }

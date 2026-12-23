@@ -90,6 +90,7 @@ pub struct QsrvPvStore {
     /// evicted on `notify_channel_close`, which the wire layer fires
     /// for explicit DESTROY_CHANNEL and on connection teardown alike.
     channel_cache: ChannelCache,
+    openings: Arc<epics_pva_rs::server::Openings>,
     /// [`BridgeProvider::read_gate`].
     gate: epics_base_rs::server::access_security::AccessGate,
 }
@@ -147,6 +148,7 @@ impl QsrvPvStore {
     ) -> Self {
         Self {
             reactor,
+            openings: epics_pva_rs::server::Openings::watching(provider.database()),
             gate: provider.read_gate(),
             provider,
             channel_cache: Arc::new(parking_lot::Mutex::new(HashMap::new())),
@@ -332,6 +334,20 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
     // `_checked` overrides so every wire op runs against the
     // ACF policy with the correct user/host.
 
+    /// The channel ends with the name of any of the group's members: a monitor
+    /// holds the members' records, a GET and a PUT find them by name.
+    fn notify_channel_open(
+        &self,
+        name: &[u8],
+        _ctx: &epics_pva_rs::server_native::source::ChannelContext,
+        channel: &epics_pva_rs::server_native::ChannelControl,
+    ) {
+        if let Some(def) = self.provider.servable_group(name) {
+            let db = self.provider.database();
+            self.openings.open(db, def.channel_names(), channel);
+        }
+    }
+
     fn access(&self) -> &epics_base_rs::server::access_security::AccessGate {
         &self.gate
     }
@@ -374,8 +390,9 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
         &self,
         name: &[u8],
         ctx: &epics_pva_rs::server_native::source::ChannelContext,
-        _channel: &epics_pva_rs::server_native::ChannelControl,
+        channel: &epics_pva_rs::server_native::ChannelControl,
     ) {
+        self.openings.close(channel);
         let mut cache = self.channel_cache.lock();
         if let Some(by_name) = cache.get_mut(&ctx.peer) {
             by_name.remove(name);

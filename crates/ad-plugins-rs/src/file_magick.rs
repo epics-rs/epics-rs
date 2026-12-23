@@ -9,7 +9,7 @@ use ad_core_rs::ndarray::{NDArray, NDDataView};
 use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::file_base::{NDFileOpenMode, NDFileWriter};
 use ad_core_rs::plugin::file_controller::{
-    FileControl, FilePluginController, SettingsStore, WriterSettings,
+    FileControl, FileEnd, FilePluginController, SettingsStore, WriterSettings,
 };
 use ad_core_rs::plugin::runtime::{NDPluginProcess, ProcessResult};
 
@@ -858,6 +858,10 @@ impl NDPluginProcess for MagickFileProcessor {
         // which takes that lock in its writes.
         let mut post = ad_core_rs::plugin::runtime::PortPost::of(self.attributes.as_ref());
         self.ctrl.lock().process_array(array, &mut post)
+    }
+
+    fn file_end(&self) -> Option<&dyn FileEnd> {
+        Some(&self.ctrl)
     }
 
     fn bind_attributes(&mut self, attributes: ad_core_rs::plugin::runtime::PluginAttributes) {

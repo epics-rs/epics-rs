@@ -1,10 +1,18 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
 
 use epics_libcom_rs::cfmt::CFloat;
 
-use crate::error::{CaError, CaResult};
+use crate::error::{CaError, CaResult, eca};
+use crate::server::database::channel_io::{self, ChannelTarget, CreateRefusal, DbAccessChannel};
+use crate::server::database::dbr_delivery::{DeliveryStage, with_live_options};
+use crate::server::database::filters::ChannelCreateError;
+use crate::server::database::{CaClientContext, ClientChannel, ClientFuture, ClientSubscription};
 use crate::server::pv::SubscribeRefused;
+use crate::server::recgbl::EventMask;
+use crate::server::snapshot::Snapshot;
+use crate::types::{DBR_STS_DOUBLE, DbFieldType, dbr_buffer_size, decode_dbr};
 
 mod p4p;
 
@@ -148,9 +156,9 @@ impl AccessChecked {
 }
 
 /// What a check's result depends on besides its key: the gate's
-/// `acl_version`, the ASG-field-change generation ([`asg_change_generation`]
-/// — the resolver reads `record.ASG`, and the `INP*` watcher bumps it after
-/// publishing a state), and which phase of the cell it read (so a cell swap
+/// `acl_version`, the ASG-change generation ([`asg_change_generation`]
+/// — the resolver reads the `ASG` of the record the name leads to, and the
+/// `INP*` watcher bumps it after publishing a state), and which phase of the cell it read (so a cell swap
 /// that forgot to bump the version still differs), 0 with no cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PolicyStamp {
@@ -876,9 +884,10 @@ const ASG_INP_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 /// was open, and a client that connected while it was shut stayed read-only
 /// after it opened.
 ///
-/// This is that monitor, in-process: one `VALUE | ALARM` subscription per
-/// distinct link target, each post delivered into the [`AsgState`] of every
-/// input naming it, then [`notify_asg_field_changed`]. That is the signal
+/// This is that monitor: one `VALUE | ALARM` subscription per distinct channel
+/// name, in this database or through the IOC's CA client, each post delivered
+/// into the [`AsgState`] of every input naming it, then
+/// [`notify_asg_field_changed`]. That is the signal
 /// [`AcfCell::store`] already raises, so the CA server's `reeval_access_rights`
 /// and the QSRV grant cache need no new plumbing. Like C's `asComputeAsg` this
 /// re-evaluates every client rather than only the ASGs reading the changed
@@ -953,9 +962,10 @@ fn spawn_asg_inp_watcher(db: &std::sync::Arc<crate::server::database::PvDatabase
                     watch = config.as_deref().map(InpWatch::of).unwrap_or_default();
                 }
                 built_from = config;
-                let attached = built_from
-                    .as_ref()
-                    .is_some_and(|cfg| watch.attach(&db, cfg));
+                let attached = match &built_from {
+                    Some(cfg) => watch.attach(&db, cfg).await,
+                    None => false,
+                };
                 drop(db);
                 // C's `asComputeAllAsg` after the adds and before it signals
                 // `asCaTaskWait` (asCa.c:204-207): a waiter that wakes must
@@ -972,6 +982,7 @@ fn spawn_asg_inp_watcher(db: &std::sync::Arc<crate::server::database::PvDatabase
                         _ => Wake::Rebuild,
                     },
                     posted = drain_any_asg_inp(&watch.user) => Wake::Values(posted),
+                    never = run_searches(&mut watch.targets) => match never {},
                     () = crate::runtime::task::sleep_background(ASG_INP_RETRY) => Wake::Rebuild,
                 };
                 match wake {
@@ -1001,17 +1012,228 @@ enum Wake {
 }
 
 /// One subscription the watcher holds — C's channel per `ASGINP`, shared by
-/// every input naming the same `(record, field)`.
+/// every input naming the same channel.
 struct InpTarget {
-    record: String,
-    field: String,
+    name: String,
     /// `(ASG, INP index)` of each input reading this target.
     inputs: Vec<(Vec<u8>, u8)>,
-    /// `None` until attached, and again once the record goes away.
-    reader: Option<crate::server::event_queue::EventReader>,
+    channel: InpChannel,
     /// Whether a full subscriber cap has been reported: C's exception arrives
     /// once per `ca_add_event`.
     reported: bool,
+    /// When a missing CA client is reported, `None` once it was. Not at
+    /// once: a program can install the client only after the build that
+    /// starts the watcher.
+    no_client_due: Option<std::time::Instant>,
+}
+
+enum InpChannel {
+    /// Nowhere yet, or no longer: looked up again at every retry.
+    Missing,
+    /// `dbChannelCreate` stopped on the filter text and printed so. Nothing
+    /// that loads later makes the text parse, so it is not read again.
+    Refused,
+    Open(InpSubscription),
+    /// To be [`Self::Remote`], or [`Self::Missing`] again without one:
+    /// [`run_searches`] polls it.
+    Searching(ClientFuture<Option<RemoteInp>>),
+    /// Another IOC's, or nobody's: the search goes on until the database
+    /// serves the name itself.
+    Remote {
+        _held: RemoteInp,
+    },
+}
+
+impl InpChannel {
+    fn is_remote(&self) -> bool {
+        matches!(self, Self::Searching(_) | Self::Remote { .. })
+    }
+}
+
+struct RemoteInp {
+    _events: ClientSubscription,
+    _channel: std::sync::Arc<dyn ClientChannel>,
+}
+
+/// `ca_add_event(DBR_STS_DOUBLE, ...)` (`asCa.c:193`) on a channel of this
+/// database.
+struct InpSubscription {
+    reader: crate::server::event_queue::EventReader,
+    target: ChannelTarget,
+    stage: DeliveryStage,
+}
+
+impl InpTarget {
+    /// Open the channel and subscribe with `ca_add_event`'s default mask, on
+    /// the CA client where this database does not serve the name
+    /// (`dbContext::createChannel`). True when a record's or PV's first event
+    /// is queued on `user`, in the same hold, so no post falls between them. A
+    /// full subscriber cap frees again as clients disconnect.
+    async fn open(
+        &mut self,
+        db: &crate::server::database::PvDatabase,
+        user: &crate::server::event_queue::EventUser,
+        network: &mut Option<CaClientContext>,
+        sid: usize,
+        config: &std::sync::Arc<AccessSecurityConfig>,
+    ) -> bool {
+        let channel = match channel_io::channel_create(db, self.name.as_bytes(), None).await {
+            Ok(channel) => channel,
+            Err(CreateRefusal::Channel(ChannelCreateError::Filter(_))) => {
+                self.channel = InpChannel::Refused;
+                return false;
+            }
+            Err(_) => {
+                if let InpChannel::Missing = self.channel {
+                    let network = network.get_or_insert_with(|| db.ca_client());
+                    self.search(db, network, config);
+                }
+                return false;
+            }
+        };
+        self.channel = InpChannel::Missing;
+        let (pre, post) = channel.filter_chain().split();
+        let added = channel_io::add_event(
+            db,
+            &channel.target,
+            user,
+            sid as u32,
+            channel.native_type,
+            (EventMask::VALUE | EventMask::ALARM).bits(),
+            crate::server::event_queue::no_context(),
+            pre,
+        );
+        match added {
+            Ok(reader) => {
+                let stage = DeliveryStage::new(
+                    &channel.target,
+                    post,
+                    channel.long_string_mode,
+                    channel.field_element_count,
+                    DBR_STS_DOUBLE,
+                );
+                self.channel = InpChannel::Open(InpSubscription {
+                    reader,
+                    target: channel.target,
+                    stage,
+                });
+                true
+            }
+            Err(SubscribeRefused::CapReached) if !self.reported => {
+                self.reported = true;
+                report_asg_inp_refused(config, &self.name, &channel);
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Begin the name's search on the IOC's CA client, whose callback delivers
+    /// for itself. Nothing here waits for that client: the policy is served
+    /// first, and the program's one thread may be what waits for it. Without a
+    /// client the name stays [`InpChannel::Missing`].
+    fn search(
+        &mut self,
+        db: &crate::server::database::PvDatabase,
+        network: &CaClientContext,
+        config: &std::sync::Arc<AccessSecurityConfig>,
+    ) {
+        if db.lacks_ca_client() {
+            let due = |at: &mut _| *at <= std::time::Instant::now();
+            if self.no_client_due.take_if(due).is_some() {
+                self.report_no_client();
+            }
+            return;
+        }
+        let (network, config) = (network.clone(), config.clone());
+        let (name, inputs) = (self.name.clone(), self.inputs.clone());
+        self.channel = InpChannel::Searching(Box::pin(async move {
+            let channel = network.create_network(&name).await?;
+            let events = channel
+                .subscribe(
+                    DBR_STS_DOUBLE,
+                    1,
+                    (EventMask::VALUE | EventMask::ALARM).bits(),
+                    Box::new(move |update| {
+                        if let Some(event) = remote_inp_event(&name, update) {
+                            deliver_inp_event(&config, &inputs, event);
+                            notify_asg_field_changed();
+                        }
+                    }),
+                )
+                .await
+                .ok()?;
+            Some(RemoteInp {
+                _events: events,
+                _channel: channel,
+            })
+        }));
+    }
+
+    fn report_no_client(&self) {
+        for (asg, index) in &self.inputs {
+            crate::runtime::log::errlog_vprintf(format_args!(
+                "asCa: ASG({}) INP{}({}) is not in this server, which has no CA client: \
+                 its program must call epics_ca_rs::calink::install_calink_resolver\n",
+                String::from_utf8_lossy(asg),
+                char::from(b'A' + index),
+                self.name,
+            ));
+        }
+    }
+}
+
+fn deliver_inp_event(config: &AccessSecurityConfig, inputs: &[(Vec<u8>, u8)], event: InpEvent) {
+    for (asg, index) in inputs {
+        config.deliver_input(asg, *index, event);
+    }
+}
+
+/// `asCa.c` `eventCallback` for one callback of the CA client. A lost read
+/// access makes the input bad, as its `ca_read_access` test means to: C returns
+/// at the `ECA_NORDACCESS` rsrv sends for it and keeps the last value.
+fn remote_inp_event(name: &str, update: CaResult<Snapshot>) -> Option<InpEvent> {
+    let status = match update {
+        Ok(snapshot) => {
+            return Some(InpEvent::Reading(InpReading {
+                value: snapshot.value.to_f64()?,
+                severity: crate::server::record::AlarmSeverity::from_u16(snapshot.alarm.severity),
+            }));
+        }
+        Err(CaError::Disconnected) => return Some(InpEvent::Disconnected),
+        Err(e) => e.to_eca_status(crate::error::CaOp::Read),
+    };
+    crate::runtime::log::errlog_vprintf(format_args!(
+        "asCa: eventCallback error {} channel {name}\n",
+        eca::eca_message(status),
+    ));
+    (status == eca::ECA_NORDACCESS).then_some(InpEvent::Disconnected)
+}
+
+impl InpSubscription {
+    /// `event` as one `DBR_STS_DOUBLE`, `None` where the channel's filters
+    /// drop it or `dbGet` has no double for the field.
+    fn reading(
+        &self,
+        db: &crate::server::database::PvDatabase,
+        event: crate::server::pv::MonitorEvent,
+    ) -> Option<InpReading> {
+        let mut read = None;
+        let update = with_live_options(DBR_STS_DOUBLE, Cow::Owned(event), &mut read, || {
+            channel_io::get_full_snapshot(db, &self.target)
+        })?;
+        let mut log = None;
+        let delivery = update.prepare(&self.stage, 1, &mut log)?;
+        let mut buf = Vec::new();
+        delivery.encode_dbr_into(&mut buf, DBR_STS_DOUBLE).ok()?;
+        // An empty array answers a one-element request with 0.
+        buf.resize(dbr_buffer_size(DBR_STS_DOUBLE, DbFieldType::Double, 1), 0);
+        let snapshot = decode_dbr(DBR_STS_DOUBLE, &buf, 1).ok()?;
+        Some(InpReading {
+            value: snapshot.value.to_f64()?,
+            severity: crate::server::record::AlarmSeverity::from_u16(snapshot.alarm.severity),
+        })
+    }
 }
 
 /// Everything the watcher holds for one policy: C's CA context and its
@@ -1027,24 +1249,22 @@ struct InpWatch {
     /// `(ASG, INP index, target)` in `asCaTask`'s add order (`asCa.c:178-200`):
     /// ASGs by name, as `asAsgAdd` keeps them, inputs as the file lists them.
     order: Vec<(Vec<u8>, u8, usize)>,
+    /// The CA client's context, for the names other IOCs serve.
+    network: Option<CaClientContext>,
 }
 
 impl InpWatch {
     fn of(config: &AccessSecurityConfig) -> Self {
         let mut watch = Self::default();
         for input in config.inputs() {
-            let (record, field) = inp_link_target(input.link);
-            let found = watch
-                .targets
-                .iter()
-                .position(|t| t.record == record && t.field == field);
+            let found = watch.targets.iter().position(|t| t.name == input.link);
             let ix = found.unwrap_or_else(|| {
                 watch.targets.push(InpTarget {
-                    record: record.to_string(),
-                    field: field.to_string(),
+                    name: input.link.to_string(),
                     inputs: Vec::new(),
-                    reader: None,
+                    channel: InpChannel::Missing,
                     reported: false,
+                    no_client_due: Some(crate::runtime::time::deadline_from_now(ASG_INP_RETRY)),
                 });
                 watch.targets.len() - 1
             });
@@ -1056,42 +1276,45 @@ impl InpWatch {
         watch
     }
 
-    /// Add every unattached input in `asCaTask` order, each taking the
-    /// reading its `ca_add_event` delivers first. True when any attached.
-    fn attach(
+    /// Look up every name this database did not serve, then hand each input of
+    /// those it serves now the reading its `ca_add_event` delivers first, in
+    /// `asCaTask` order. True when any input took one, or lost its remote
+    /// channel.
+    async fn attach(
         &mut self,
         db: &crate::server::database::PvDatabase,
-        config: &AccessSecurityConfig,
+        config: &std::sync::Arc<AccessSecurityConfig>,
     ) -> bool {
         let mut fresh = vec![false; self.targets.len()];
-        for (asg, index, ix) in &self.order {
-            let target = &mut self.targets[*ix];
-            let reading = if target.reader.is_none() {
-                match attach_asg_inp(db, &self.user, *ix, &target.record, &target.field) {
-                    Ok((reader, initial)) => {
-                        target.reader = Some(reader);
-                        fresh[*ix] = true;
-                        initial
-                    }
-                    Err(SubscribeRefused::CapReached) if !target.reported => {
-                        target.reported = true;
-                        report_asg_inp_refused(db, Some(config), &target.record, &target.field);
-                        continue;
-                    }
-                    Err(_) => continue,
+        let mut first = vec![None; self.targets.len()];
+        for (ix, target) in self.targets.iter_mut().enumerate() {
+            let remote = target.channel.is_remote();
+            if remote || matches!(target.channel, InpChannel::Missing) {
+                fresh[ix] = target
+                    .open(db, &self.user, &mut self.network, ix, config)
+                    .await;
+                if remote && !target.channel.is_remote() {
+                    first[ix] = Some(InpEvent::Disconnected);
                 }
-            } else if fresh[*ix] {
-                // C's next channel to the same PV takes its own first event.
-                db.get_record(&target.record)
-                    .and_then(|rec| inp_reading(&rec.read(), &target.field))
-            } else {
-                continue;
-            };
-            if let Some(reading) = reading {
-                config.deliver_input(asg, *index, InpEvent::Reading(reading));
             }
         }
-        fresh.contains(&true)
+        if !fresh.contains(&true) && first.iter().all(Option::is_none) {
+            return false;
+        }
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for post in queued_asg_inp(&self.user, &mut cx) {
+            match take_inp_event(&mut self.targets, db, post) {
+                Some((ix, event)) if fresh[ix] => first[ix] = Some(event),
+                Some((ix, event)) => deliver_inp_event(config, &self.targets[ix].inputs, event),
+                None => {}
+            }
+        }
+        for (asg, index, ix) in &self.order {
+            if let Some(event) = first[*ix] {
+                config.deliver_input(asg, *index, event);
+            }
+        }
+        true
     }
 
     /// Events off the queue, in order, each into every input its target
@@ -1103,106 +1326,59 @@ impl InpWatch {
         posted: Vec<crate::server::event_queue::CircuitEvent>,
     ) {
         for post in posted {
-            self.deliver_one(db, config, post);
-        }
-    }
-
-    fn deliver_one(
-        &mut self,
-        db: &crate::server::database::PvDatabase,
-        config: &AccessSecurityConfig,
-        post: crate::server::event_queue::CircuitEvent,
-    ) {
-        use crate::server::event_queue::CircuitEvent;
-        let (ix, event) = match post {
-            CircuitEvent::Event { sid, event, .. } => {
-                let ix = sid as usize;
-                let Some(target) = self.targets.get(ix) else {
-                    return;
-                };
-                let value = event
-                    .value()
-                    .as_value()
-                    .and_then(|v| v.to_f64())
-                    .or_else(|| read_inp_value(db, &target.record, &target.field));
-                let Some(value) = value else { return };
-                let severity = crate::server::record::AlarmSeverity::from_u16(event.sevr());
-                (ix, InpEvent::Reading(InpReading { value, severity }))
+            if let Some((ix, event)) = take_inp_event(&mut self.targets, db, post) {
+                deliver_inp_event(config, &self.targets[ix].inputs, event);
             }
-            CircuitEvent::Ended(id) => {
-                let Some(ix) = self
-                    .targets
-                    .iter()
-                    .position(|t| t.reader.as_ref().is_some_and(|r| r.id() == id))
-                else {
-                    return;
-                };
-                self.targets[ix].reader = None;
-                (ix, InpEvent::Disconnected)
-            }
-            CircuitEvent::Reply { .. } => unreachable!("ASG inputs post no replies"),
-        };
-        for (asg, index) in &self.targets[ix].inputs {
-            config.deliver_input(asg, *index, event);
         }
     }
 }
 
-/// Subscribe one `INP*` target to its record's value and alarm events, the
-/// default mask of C's `ca_add_event(DBR_STS_DOUBLE, ...)` (`asCa.c:193`),
-/// and take the reading that call delivers first. Both happen under one
-/// record lock, so no post falls between them.
-/// Refused = not attached, retry later; the record is not in the database yet,
-/// or its subscriber cap is full (which frees again as clients disconnect).
-fn attach_asg_inp(
+/// The target `post` is for and what it says of its inputs.
+fn take_inp_event(
+    targets: &mut [InpTarget],
     db: &crate::server::database::PvDatabase,
-    user: &crate::server::event_queue::EventUser,
-    sid: usize,
-    record: &str,
-    field: &str,
-) -> Result<(crate::server::event_queue::EventReader, Option<InpReading>), SubscribeRefused> {
-    let rec = db.get_record(record).ok_or(SubscribeRefused::NoRecord)?;
-    let mut inst = rec.write();
-    let reader = inst.add_subscriber_on(
-        user,
-        field,
-        sid as u32,
-        crate::types::DbFieldType::Double,
-        (crate::server::recgbl::EventMask::VALUE | crate::server::recgbl::EventMask::ALARM).bits(),
-        crate::server::event_queue::no_context(),
-    )?;
-    Ok((reader, inp_reading(&inst, field)))
+    post: crate::server::event_queue::CircuitEvent,
+) -> Option<(usize, InpEvent)> {
+    use crate::server::event_queue::CircuitEvent;
+    match post {
+        CircuitEvent::Event { sid, event, .. } => {
+            let ix = sid as usize;
+            let InpChannel::Open(subscription) = &targets.get(ix)?.channel else {
+                return None;
+            };
+            let reading = subscription.reading(db, event)?;
+            Some((ix, InpEvent::Reading(reading)))
+        }
+        CircuitEvent::Ended(id) => {
+            let ix = targets.iter().position(
+                |t| matches!(&t.channel, InpChannel::Open(open) if open.reader.id() == id),
+            )?;
+            targets[ix].channel = InpChannel::Missing;
+            Some((ix, InpEvent::Disconnected))
+        }
+        CircuitEvent::Reply { .. } => unreachable!("ASG inputs post no replies"),
+    }
 }
 
 /// asCa.c:79's `exceptionCallback` line for an `ECA_ALLOCMEM` on
 /// `ca_add_event`, with rsrv's `send_err` context (camessage.c:1872) and the
 /// rights rsrv would grant asCa's own circuit.
-fn report_asg_inp_refused(
-    db: &crate::server::database::PvDatabase,
-    config: Option<&AccessSecurityConfig>,
-    record: &str,
-    field: &str,
-) {
-    let Some(rec) = db.get_record(record) else {
-        return;
+fn report_asg_inp_refused(config: &AccessSecurityConfig, name: &str, channel: &DbAccessChannel) {
+    let (asg, asl) = match &channel.target {
+        ChannelTarget::SimplePv(_) => ("DEFAULT".to_owned(), 0),
+        ChannelTarget::RecordField { record, field } => record.access_security(field),
     };
-    let native = rec.read().resolve_field(field);
-    let (asg, asl) = rec.access_security(field);
-    let level = config.map_or(AccessLevel::ReadWrite, |c| {
-        // asCa's libca circuit names itself as `cac.cpp:176-178` does.
-        let user = crate::runtime::env::user_name().unwrap_or_default();
-        c.check_access_asl(&asg, crate::runtime::env::ca_local_host_name(), &user, asl)
-    });
+    // asCa's libca circuit names itself as `cac.cpp:176-178` does.
+    let user = crate::runtime::env::user_name().unwrap_or_default();
+    let host = crate::runtime::env::ca_local_host_name();
+    let level = config.check_access_asl(&asg, host, &user, asl);
     crate::runtime::log::errlog_vprintf(format_args!(
         "dbCa:exceptionCallback stat \"Unable to allocate additional dynamic memory\" \
-         channel \"{record}.{field}\" context \"subscription install into record {record} failed\"\n \
+         channel \"{name}\" context \"subscription install into record {} failed\"\n \
          nativeType {} requestType DBR_STS_DOUBLE nativeCount {} requestCount 0 {} {}\n",
-        native
-            .as_ref()
-            .map_or("DBR_invalid", |v| crate::types::dbr_type_to_text(
-                v.dbr_type() as u16
-            )),
-        native.as_ref().map_or(0, |v| v.count()),
+        String::from_utf8_lossy(channel.target.rsrv_record_name()),
+        crate::types::dbr_type_to_text(channel.native_type as u16),
+        channel.final_element_count,
         if level == AccessLevel::NoAccess {
             "noReadAccess"
         } else {
@@ -1222,10 +1398,7 @@ async fn drain_any_asg_inp(
     user: &crate::server::event_queue::EventUser,
 ) -> Vec<crate::server::event_queue::CircuitEvent> {
     std::future::poll_fn(|cx| {
-        let mut posted = Vec::new();
-        while let std::task::Poll::Ready(event) = user.poll_next(cx) {
-            posted.push(event);
-        }
+        let posted = queued_asg_inp(user, cx);
         if posted.is_empty() {
             std::task::Poll::Pending
         } else {
@@ -1233,6 +1406,35 @@ async fn drain_any_asg_inp(
         }
     })
     .await
+}
+
+/// Run the searches [`InpTarget::search`] began. Never resolves: what a remote
+/// channel delivers is signalled by its callback.
+async fn run_searches(targets: &mut [InpTarget]) -> std::convert::Infallible {
+    std::future::poll_fn(|cx| {
+        for target in &mut *targets {
+            if let InpChannel::Searching(search) = &mut target.channel
+                && let std::task::Poll::Ready(found) = search.as_mut().poll(cx)
+            {
+                let remote = |held| InpChannel::Remote { _held: held };
+                target.channel = found.map_or(InpChannel::Missing, remote);
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+/// Every queued post, in post order.
+fn queued_asg_inp(
+    user: &crate::server::event_queue::EventUser,
+    cx: &mut std::task::Context<'_>,
+) -> Vec<crate::server::event_queue::CircuitEvent> {
+    let mut posted = Vec::new();
+    while let std::task::Poll::Ready(event) = user.poll_next(cx) {
+        posted.push(event);
+    }
+    posted
 }
 
 #[derive(Clone)]
@@ -1775,6 +1977,76 @@ pub enum RuleAccess {
     Write,
 }
 
+impl RuleAccess {
+    fn text(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::Read => "READ",
+            Self::Write => "WRITE",
+        }
+    }
+}
+
+/// The METHOD or the AUTHORITY clauses of a rule (epics-base PR #563, #618).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum CredentialClause {
+    /// Not written: the rule does not ask.
+    #[default]
+    Absent,
+    /// The client's own must be one of these, in any case.
+    OneOf(Vec<Vec<u8>>),
+    /// Written with no name, or with an empty one among these: the rule
+    /// grants nothing.
+    Void(Vec<Vec<u8>>),
+}
+
+impl CredentialClause {
+    fn written(names: Vec<Vec<u8>>) -> Self {
+        if names.is_empty() || names.iter().any(Vec::is_empty) {
+            Self::Void(names)
+        } else {
+            Self::OneOf(names)
+        }
+    }
+
+    /// One more clause of the rule: its names join those before it.
+    fn join(&mut self, clause: Self) {
+        *self = match (std::mem::take(self), clause) {
+            (Self::Absent, clause) | (clause, Self::Absent) => clause,
+            (Self::OneOf(before), Self::OneOf(names)) => Self::OneOf([before, names].concat()),
+            (before, clause) => Self::Void([before.names(), clause.names()].concat()),
+        };
+    }
+
+    fn holds(&self, of_client: &str) -> bool {
+        match self {
+            Self::Absent => true,
+            Self::OneOf(names) => names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(of_client.as_bytes())),
+            Self::Void(_) => false,
+        }
+    }
+
+    fn names(&self) -> &[Vec<u8>] {
+        match self {
+            Self::Absent => &[],
+            Self::OneOf(names) | Self::Void(names) => names,
+        }
+    }
+
+    /// A line per name, as `keyword("name")`. An empty clause gets its own, so
+    /// that the lines read back as the same rule.
+    fn dump(&self, keyword: &[u8], out: &mut Vec<u8>) {
+        if matches!(self, Self::Void(names) if !names.iter().any(Vec::is_empty)) {
+            push_all(out, &[b"\t\t", keyword, b"()\n"]);
+        }
+        for name in self.names() {
+            push_all(out, &[b"\t\t", keyword, b"(\"", name, b"\")\n"]);
+        }
+    }
+}
+
 /// A single access rule within an ASG.
 #[derive(Debug, Clone, Default)]
 pub struct AccessRule {
@@ -1785,17 +2057,12 @@ pub struct AccessRule {
     pub access: RuleAccess,
     pub uag: Vec<Vec<u8>>,
     pub hag: Vec<Vec<u8>>,
-    /// Authentication method scope (epics-base PR #563). When set,
-    /// the rule only applies when the requesting client authenticated
-    /// via one of the listed methods. Common values: `"anonymous"`,
-    /// `"ca"`, `"x509"`, `"cap-token"`. Empty vector means "any method".
-    pub method: Vec<Vec<u8>>,
-    /// Cert authority / issuer scope (epics-base PR #563 + #618).
-    /// When set, the rule only applies when the client's authenticator
-    /// was vouched by one of the listed authorities — e.g. an
-    /// X.509 issuer DN, or the cap-token issuer ID. Empty means "any
-    /// authority".
-    pub authority: Vec<Vec<u8>>,
+    /// The methods a client may have authenticated by. Common values:
+    /// `"anonymous"`, `"ca"`, `"x509"`, `"cap-token"`.
+    pub method: CredentialClause,
+    /// The authorities that may have vouched for the client: an X.509 issuer
+    /// DN, or the cap-token issuer ID.
+    pub authority: CredentialClause,
     /// Write-trap mask (epics-base `asLib.y:272-283` `rule_log_option`,
     /// `AS_TRAP_WRITE`). `true` when the RULE header carried the
     /// `TRAPWRITE` option, `false` for `NOTRAPWRITE` or no option.
@@ -1834,6 +2101,18 @@ pub struct AccessRule {
     /// `INP*` link resolution), so an un-evaluable conditional rule
     /// fails CLOSED instead of becoming unconditional.
     pub ignore: bool,
+}
+
+impl AccessRule {
+    /// `ASG(…) RULE(…)`, for a line about this rule of `asg`.
+    fn shown(&self, asg: &[u8]) -> String {
+        shown_rule(asg, self.level, self.access.text())
+    }
+}
+
+fn shown_rule(asg: &[u8], level: i32, access: &str) -> String {
+    let asg = String::from_utf8_lossy(asg);
+    format!("ASG({asg}) RULE({level},{access})")
 }
 
 /// The access a matching rule grants, with the `ignore` flag folded in
@@ -2014,9 +2293,9 @@ impl AccessSecurityGroup {
     /// Whether a rule lets every client read without a condition.
     pub fn lets_everyone_read(&self) -> bool {
         let cs = |rule: &AccessRule| {
-            let scoped = [&rule.uag, &rule.hag, &rule.method, &rule.authority]
-                .iter()
-                .any(|names| !names.is_empty());
+            let scoped = !(rule.uag.is_empty() && rule.hag.is_empty())
+                || rule.method != CredentialClause::Absent
+                || rule.authority != CredentialClause::Absent;
             rule_access(rule) != AccessLevel::NoAccess && !scoped && rule.calc.is_none()
         };
         let p4ps =
@@ -2079,38 +2358,6 @@ impl AsgInp {
     pub fn record_link(&self) -> Option<&str> {
         std::str::from_utf8(&self.link).ok()
     }
-}
-
-/// Split an ASG `INP*` link into the `(record, field)` it names — C's
-/// `dbNameToAddr` on the link string, with the `VAL` default a bare record
-/// name carries.
-///
-/// The single owner of that split. The resolvers that READ a link and the
-/// watcher that SUBSCRIBES to it must name the same field, or a value change
-/// fires no re-evaluation.
-pub fn inp_link_target(link: &str) -> (&str, &str) {
-    let (record, field) = crate::server::database::parse_pv_name(link);
-    // A prefix of `link` cut at an ASCII `.`, so still UTF-8.
-    let record = &link[..record.len()];
-    (record, if field.is_empty() { "VAL" } else { field })
-}
-
-/// `inst`'s `field` as a `DBR_STS_DOUBLE`.
-fn inp_reading(inst: &crate::server::record::RecordInstance, field: &str) -> Option<InpReading> {
-    let value = inst.resolve_field(field).and_then(|v| v.to_f64())?;
-    Some(InpReading {
-        value,
-        severity: inst.common.sevr,
-    })
-}
-
-/// `record.field` as a double, for a post whose log holds no value.
-fn read_inp_value(
-    db: &crate::server::database::PvDatabase,
-    record: &str,
-    field: &str,
-) -> Option<f64> {
-    db.get_record(record)?.read().resolve_field(field)?.to_f64()
 }
 
 /// Access Security Configuration parsed from an ACF file.
@@ -2282,11 +2529,7 @@ impl AccessSecurityConfig {
                 out.extend_from_slice(format!(" value={}\n", CFloat(value)).as_bytes());
             }
             for (index, rule) in asg.rules.iter().enumerate().filter(|(_, r)| !r.ignore) {
-                let access = match rule.access {
-                    RuleAccess::None => "NONE",
-                    RuleAccess::Read => "READ",
-                    RuleAccess::Write => "WRITE",
-                };
+                let access = rule.access.text();
                 let trap = if rule.trap {
                     "TRAPWRITE"
                 } else {
@@ -2296,8 +2539,8 @@ impl AccessSecurityConfig {
                 let braced = !rule.uag.is_empty()
                     || !rule.hag.is_empty()
                     || rule.calc.is_some()
-                    || !rule.method.is_empty()
-                    || !rule.authority.is_empty();
+                    || rule.method != CredentialClause::Absent
+                    || rule.authority != CredentialClause::Absent;
                 out.extend_from_slice(if braced { b" {\n" } else { b"\n" });
                 for (kw, names) in [(b"UAG", &rule.uag), (b"HAG", &rule.hag)] {
                     if !names.is_empty() {
@@ -2305,12 +2548,8 @@ impl AccessSecurityConfig {
                     }
                 }
                 // Not in C base, which disables a rule naming either keyword.
-                for m in &rule.method {
-                    push_all(out, &[b"\t\tMETHOD(\"", m, b"\")\n"]);
-                }
-                for a in &rule.authority {
-                    push_all(out, &[b"\t\tAUTHORITY(\"", a, b"\")\n"]);
-                }
+                rule.method.dump(b"METHOD", out);
+                rule.authority.dump(b"AUTHORITY", out);
                 if let Some(calc) = &rule.calc {
                     let result: &[u8] = if state.result(index) {
                         b"TRUE"
@@ -2349,11 +2588,9 @@ impl AccessSecurityConfig {
     }
 
     /// Method/authority-aware access check. Mirrors epics-base PR
-    /// #563 (METHOD/AUTHORITY) and PR #618 (cert-based ACF). When
-    /// `method` and `authority` are provided, rules with non-empty
-    /// `method`/`authority` lists are gated on a literal match.
-    /// Rules with empty `method`/`authority` ignore those scopes
-    /// (legacy behaviour preserved).
+    /// #563 (METHOD/AUTHORITY) and PR #618 (cert-based ACF): a rule with
+    /// either clause asks for a literal match, as [`CredentialClause`] says;
+    /// one without ignores `method` and `authority`.
     pub fn check_access_method(
         &self,
         asg_name: impl AsRef<[u8]>,
@@ -2524,20 +2761,7 @@ impl AccessSecurityConfig {
             if !rule.hag.is_empty() && !self.any_has_host(&rule.hag, host) {
                 continue;
             }
-            let method_match = rule.method.is_empty()
-                || rule
-                    .method
-                    .iter()
-                    .any(|m| m.eq_ignore_ascii_case(method.as_bytes()));
-            if !method_match {
-                continue;
-            }
-            let authority_match = rule.authority.is_empty()
-                || rule
-                    .authority
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case(authority.as_bytes()));
-            if !authority_match {
+            if !rule.method.holds(method) || !rule.authority.holds(authority) {
                 continue;
             }
             // C `asLibRoutines.c:1048`:
@@ -3317,7 +3541,7 @@ fn asg_change_broadcast() -> &'static tokio::sync::broadcast::Sender<()> {
     })
 }
 
-/// Monotonic count of ASG-field changes, for pull-style consumers
+/// Monotonic count of ASG changes, for pull-style consumers
 /// (see [`asg_change_generation`]) that cannot hold a broadcast
 /// receiver — e.g. a sync access-check cache that must know whether
 /// a cached (channel → ASG) resolution is still current.
@@ -3329,14 +3553,21 @@ static ASG_CHANGE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// wire re-eval is coarse and one missed beat is recovered by the
 /// downstream `oldaccess != access` filter).
 pub fn notify_asg_field_changed() {
-    ASG_CHANGE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+    end_kept_checks();
     let _ = asg_change_broadcast().send(());
 }
 
-/// Current ASG-field-change generation. A consumer that caches
-/// anything derived from a record's `ASG` field snapshots this before
-/// resolving and treats its entry as stale once the value moves —
-/// the pull-side counterpart of [`subscribe_asg_changes`]. C's
+/// Moves [`asg_change_generation`] and wakes no server: for a change that
+/// gives a name another `ASG` and leaves every open channel's as it was.
+pub(crate) fn end_kept_checks() {
+    ASG_CHANGE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// Current ASG-change generation: it moves with every
+/// [`notify_asg_field_changed`] and with every name a database gains or
+/// loses. A consumer that caches anything derived from the `ASG` a name
+/// leads to snapshots this before resolving and treats its entry as stale
+/// once the value moves — the pull side of [`subscribe_asg_changes`]. C's
 /// equivalent invalidation is `asChangeGroup` re-running
 /// `asComputePvt` for every `ASGCLIENT` on `dbPut record.ASG`.
 pub fn asg_change_generation() -> u64 {
@@ -3456,13 +3687,10 @@ impl<'a> AcfScanner<'a> {
         self.warned = true;
     }
 
-    /// What a rule in p4p's words is short of, which C has no words for.
-    fn warn_of_rule(&mut self, asg: &[u8], rule: &p4p::Rule, what: String) {
-        self.said.push(format!(
-            "{} {}: {what}",
-            crate::runtime::log::ERL_WARNING,
-            rule.shown(asg),
-        ));
+    /// What the `shown` rule is short of, which C has no words for.
+    fn warn_of_rule(&mut self, shown: String, what: String) {
+        let warning = crate::runtime::log::ERL_WARNING;
+        self.said.push(format!("{warning} {shown}: {what}"));
     }
 
     /// asLib.y `yyerror(what)` at the current line: said, and the parse
@@ -3885,7 +4113,7 @@ fn warn_of_undefined_groups(sc: &mut AcfScanner, config: &AccessSecurityConfig) 
                     let name = String::from_utf8_lossy(name);
                     let what =
                         format!("no {kind} Access Group '{name}' defined: it has no members");
-                    sc.warn_of_rule(asg, rule, what);
+                    sc.warn_of_rule(rule.shown(asg), what);
                 }
             }
         }
@@ -4498,7 +4726,10 @@ fn parse_rule(
                             Ok(calc) => p4p::Condition::Calc(calc),
                             Err(why) => {
                                 let asg = asg.expect("the rule was made in it");
-                                sc.warn_of_rule(asg, rule, format!("{why}: it grants nothing"));
+                                sc.warn_of_rule(
+                                    rule.shown(asg),
+                                    format!("{why}: it grants nothing"),
+                                );
                                 p4p::Condition::Never
                             }
                         })
@@ -4518,17 +4749,29 @@ fn parse_rule(
                 if sc.peek() == Some(b'{') {
                     skip_generic_block(sc)?;
                 }
+                let clause = CredentialClause::written(items);
+                if let (CredentialClause::Void(_), Some(asg), Some(rule)) =
+                    (&clause, asg, target.rule(&mut config.asg))
+                {
+                    let shown = match rule {
+                        RuleMade::Cs(rule) => rule.shown(asg),
+                        RuleMade::P4ps(rule) => rule.shown(asg),
+                    };
+                    let kw = String::from_utf8_lossy(&kw);
+                    let what = format!("{kw} with an empty list or name: it grants nothing");
+                    sc.warn_of_rule(shown, what);
+                }
                 match target.rule(&mut config.asg) {
                     Some(RuleMade::Cs(rule)) => if kw == b"METHOD" {
                         &mut rule.method
                     } else {
                         &mut rule.authority
                     }
-                    .extend(items),
+                    .join(clause),
                     Some(RuleMade::P4ps(rule)) => rule.conditions.push(if kw == b"METHOD" {
-                        p4p::Condition::Method(items)
+                        p4p::Condition::Method(clause)
                     } else {
-                        p4p::Condition::Authority(items)
+                        p4p::Condition::Authority(clause)
                     }),
                     None if matches!(target, RuleTarget::Refused) => no_rule_to_disable(sc, &kw),
                     None => {}
@@ -5304,7 +5547,7 @@ mod tests {
         for (asg, index, ix) in &watch.order {
             let target = &watch.targets[*ix];
             for (link, reading) in links {
-                if inp_link_target(link) == (target.record.as_str(), target.field.as_str()) {
+                if *link == target.name {
                     let event = reading.map_or(InpEvent::Disconnected, InpEvent::Reading);
                     cfg.deliver_input(asg, *index, event);
                 }
@@ -5835,7 +6078,7 @@ ASG(G) {
         );
         assert_eq!(config.hag[b"h".as_slice()], [br"lab\-pc".to_vec()]);
         let rule = &config.asg[b"G".as_slice()].rules[1];
-        assert_eq!(rule.method, [br#"c\"a"#.to_vec()]);
+        assert_eq!(rule.method.names(), [br#"c\"a"#.to_vec()]);
         assert_eq!(
             config.check_access("G", "h", br#"op\"x"#),
             AccessLevel::ReadWrite
@@ -6025,8 +6268,8 @@ ASG(G) {
         )
         .unwrap();
         let rule = &config.asg[b"G".as_slice()].rules[0];
-        assert_eq!(rule.method, [b" ca ".to_vec(), b"x509".to_vec()]);
-        assert_eq!(rule.authority, [b" Root ".to_vec()]);
+        assert_eq!(rule.method.names(), [b" ca ".to_vec(), b"x509".to_vec()]);
+        assert_eq!(rule.authority.names(), [b" Root ".to_vec()]);
     }
 
     /// No record has a name that is not UTF-8, so such a link is a bad input;
@@ -6173,13 +6416,108 @@ ASG(SECURE) {
         let config = parse_acf(acf).unwrap();
         let asg = &config.asg[b"SECURE".as_slice()];
         assert_eq!(asg.rules.len(), 2);
-        assert_eq!(asg.rules[0].method, bs(&["ca", "x509"]));
-        assert_eq!(asg.rules[0].authority, bs(&["ANL CA"]));
-        assert!(
-            asg.rules[1].method.is_empty(),
+        assert_eq!(asg.rules[0].method.names(), bs(&["ca", "x509"]));
+        assert_eq!(asg.rules[0].authority.names(), bs(&["ANL CA"]));
+        assert_eq!(
+            asg.rules[1].method,
+            CredentialClause::Absent,
             "READ rule must not inherit METHOD list",
         );
-        assert!(asg.rules[1].authority.is_empty());
+        assert_eq!(asg.rules[1].authority, CredentialClause::Absent);
+    }
+
+    /// `ascheck` (R7.0.10) loads each and disables its RULE for the keyword.
+    /// This port reads the clause, and must not take an empty one, as a macro
+    /// without a value leaves it, for no clause.
+    #[test]
+    fn a_rule_with_an_empty_method_or_authority_grants_nothing_and_says_so() {
+        let one = |keyword: &str, clause: &str| clause.replace('K', keyword);
+        for (keyword, clause, dumped, p4ps) in ["METHOD", "AUTHORITY"].iter().flat_map(|keyword| {
+            [
+                ("K()", "\t\tK()\n", "\t\tK()\n"),
+                ("K(\"\")", "\t\tK(\"\")\n", "\t\tK()\n"),
+                ("K(){x}", "\t\tK()\n", "\t\tK()\n"),
+                ("K(ca,\"\")", "\t\tK(\"ca\")\n\t\tK(\"\")\n", "\t\tK(ca,)\n"),
+                (
+                    "K() K(ca)",
+                    "\t\tK()\n\t\tK(\"ca\")\n",
+                    "\t\tK()\n\t\tK(ca)\n",
+                ),
+                (
+                    "K(ca) K()",
+                    "\t\tK()\n\t\tK(\"ca\")\n",
+                    "\t\tK(ca)\n\t\tK()\n",
+                ),
+            ]
+            .map(|(clause, dumped, p4ps)| {
+                (
+                    keyword,
+                    one(keyword, clause),
+                    one(keyword, dumped),
+                    one(keyword, p4ps),
+                )
+            })
+        }) {
+            for (word, dumped) in [("WRITE", dumped), ("PUT", p4ps)] {
+                let acf = format!("ASG(DEFAULT) {{ RULE(1,{word}) {{ {clause} }} }}");
+                let config = parse_p4p_acf(&acf).unwrap();
+                for name in ["", "ca"] {
+                    for (method, authority) in [(name, ""), ("", name)] {
+                        let asker = p4p::Asker {
+                            host: b"h",
+                            user: b"u",
+                            roles: &[],
+                            asl: 0,
+                            method,
+                            authority,
+                        };
+                        let (rights, _) = config.rights_for(b"DEFAULT", &asker);
+                        assert!(!rights.allow(Rights::READ), "{acf} {method} {authority}");
+                    }
+                }
+                assert!(!config.asg[b"DEFAULT".as_slice()].lets_everyone_read());
+                let warning = format!(
+                    "WARNING ASG(DEFAULT) RULE(1,{word}): {keyword} with an empty list or \
+                     name: it grants nothing"
+                );
+                assert_eq!(p4p_said(&acf), [warning], "{acf}");
+                let dump = String::from_utf8(config.dump_rules(None)).unwrap();
+                let rule = format!("\tRULE(1,{word},NOTRAPWRITE) {{\n{dumped}\t}}\n");
+                assert_eq!(dump, format!("ASG(DEFAULT) {{\n{rule}}}\n"), "{acf}");
+            }
+        }
+    }
+
+    /// The other clauses with nothing in them: `ascheck` (R7.0.10) refuses
+    /// the file, and an INP without a name stays bad.
+    #[test]
+    fn no_empty_clause_reads_as_an_unwritten_one() {
+        for clause in [
+            "UAG()",
+            "UAG(\"\")",
+            "HAG()",
+            "HAG(\"\")",
+            "CALC()",
+            "CALC(\"\")",
+            "",
+        ] {
+            let acf = format!("ASG(DEFAULT) {{ RULE(1,WRITE) {{ {clause} }} }}");
+            assert!(parse_acf(&acf).is_err(), "{acf}");
+            let acf = acf.replace("WRITE", "PUT");
+            if let Ok(config) = parse_p4p_acf(&acf) {
+                assert_eq!(given(&config, b""), "----", "{acf}");
+                assert_eq!(p4p_said(&acf).len(), 1, "{acf}");
+            }
+        }
+        for group in ["UAG(G) {}", "HAG(G) {}", "ASG(G) {}", "ASG(G) { INPA() }"] {
+            assert!(parse_acf(group).is_err(), "{group}");
+        }
+        let config =
+            parse_acf("ASG(DEFAULT) { INPA(\"\") RULE(1,WRITE) { CALC(\"A=0\") } }").unwrap();
+        assert_eq!(
+            config.check_access("DEFAULT", "h", "u"),
+            AccessLevel::NoAccess
+        );
     }
 
     #[test]
@@ -6617,8 +6955,8 @@ ASG(DEFAULT) { RULE(1, READ) }
             let config =
                 parse_acf(format!("{acf}\n").as_bytes()).unwrap_or_else(|e| panic!("{acf}: {e}"));
             let rule = &config.asg[b"g".as_slice()].rules[0];
-            assert_eq!(rule.method, bs(&method), "{acf}");
-            assert_eq!(rule.authority, bs(&authority), "{acf}");
+            assert_eq!(rule.method.names(), bs(&method), "{acf}");
+            assert_eq!(rule.authority.names(), bs(&authority), "{acf}");
         }
         for acf in [
             "ASG(g){RULE(1,READ){METHOD}}",
@@ -6978,11 +7316,9 @@ ASG(LOCKED)
         );
     }
 
-    /// The watch set the ASG `INP*` re-evaluation trigger builds: one entry
-    /// per distinct `(record, field)`, with the `VAL` default a bare record
-    /// name carries, and no duplicate when two ASGs read the same link.
+    /// One channel per distinct name, however many groups read it.
     #[test]
-    fn inp_link_targets_are_deduplicated_across_groups() {
+    fn an_input_name_is_one_channel_across_groups() {
         let cfg = parse_acf(
             r#"
             ASG(A) { INPA("gate") INPB("gate.RVAL") RULE(1, WRITE) { CALC("A") } }
@@ -6993,15 +7329,11 @@ ASG(LOCKED)
         let targets: Vec<_> = InpWatch::of(&cfg)
             .targets
             .into_iter()
-            .map(|t| (t.record, t.field))
+            .map(|t| t.name)
             .collect();
         assert_eq!(
             targets,
-            vec![
-                ("gate".to_string(), "VAL".to_string()),
-                ("gate".to_string(), "RVAL".to_string()),
-                ("other".to_string(), "SEVR".to_string()),
-            ],
+            ["gate", "gate.RVAL", "other.SEVR"],
             "`gate` is read by both groups but is one subscription"
         );
     }
@@ -7074,10 +7406,10 @@ ASG(LOCKED)
             .unwrap();
             db.get_record(name).unwrap().write().common.sevr = sevr;
         }
-        let cfg = parse_acf(acf).unwrap();
-        InpWatch::of(&cfg).attach(&db, &cfg);
+        let cfg = Arc::new(parse_acf(acf).unwrap());
+        InpWatch::of(&cfg).attach(&db, &cfg).await;
         let dump = String::from_utf8(cfg.dump_rules(None)).unwrap();
-        let cell = crate::server::access_security::new_acf_cell(Some(cfg));
+        let cell = AcfCell::holding(Some(cfg), None);
         let asg_resolver: AsgAslResolver =
             Arc::new(|_name| Box::pin(async { ("DEFAULT".to_string(), 0u8) }));
         let gate = AccessGate::required(cell, asg_resolver);
@@ -7230,12 +7562,12 @@ ASG(LOCKED)
         let cfg = cell.load_full().unwrap();
 
         assert!(!writes().await, "no delivery yet: INPA is bad");
-        serve(&cfg, &[("permit", Some(ok(1.0)))]);
+        serve(&cfg, &[("permit.VAL", Some(ok(1.0)))]);
         assert!(writes().await, "CALC A=1 with permit=1 grants WRITE");
-        serve(&cfg, &[("permit", Some(ok(0.0)))]);
+        serve(&cfg, &[("permit.VAL", Some(ok(0.0)))]);
         assert!(!writes().await, "CALC A=1 with permit=0 denies WRITE");
-        serve(&cfg, &[("permit", Some(ok(1.0)))]);
-        serve(&cfg, &[("permit", None)]);
+        serve(&cfg, &[("permit.VAL", Some(ok(1.0)))]);
+        serve(&cfg, &[("permit.VAL", None)]);
         assert!(!writes().await, "a disconnected INP denies the rule");
     }
 
@@ -7500,8 +7832,14 @@ ASG(G) {
 #[cfg(test)]
 mod as_ca_task_tests {
     use super::*;
-    use crate::server::database::PvDatabase;
+    use crate::error::eca;
+    use crate::server::database::{
+        CaClientService, ClientChannel, ClientSubscription, Connection, GetSlot, InProcessEvents,
+        IssuedGet, LinkRef, LinkSet, PutCompletion, PvDatabase,
+    };
+    use crate::server::record::Record as _;
     use crate::server::records::ai::AiRecord;
+    use crate::server::snapshot::Snapshot;
     use crate::types::EpicsValue;
     use std::sync::Arc;
 
@@ -7529,10 +7867,14 @@ mod as_ca_task_tests {
     }
 
     async fn add_rv(db: &PvDatabase, value: f64) {
-        db.add_record("rv", Box::new(AiRecord::new(value)))
+        add_processed(db, "rv", value).await;
+    }
+
+    async fn add_processed(db: &PvDatabase, name: &str, value: f64) {
+        db.add_record(name, Box::new(AiRecord::new(value)))
             .await
             .unwrap();
-        db.put_record_field_from_ca("rv", "VAL", EpicsValue::Double(value))
+        db.put_record_field_from_ca(name, "VAL", EpicsValue::Double(value))
             .await
             .unwrap();
     }
@@ -7830,6 +8172,120 @@ mod as_ca_task_tests {
         }
     }
 
+    /// `INPA(link)`'s state once the watcher serves it: its value, `None`
+    /// while it is bad.
+    async fn served_input(db: &Arc<PvDatabase>, link: &str) -> Option<f64> {
+        let cell = serve_acf(db, None);
+        let acf = format!(r#"ASG(G) {{ INPA("{link}") RULE(1,READ) {{ CALC("A") }} }}"#);
+        cell.install_async(parse_acf(&acf).unwrap()).await;
+        input_a(db)
+    }
+
+    fn input_a(db: &PvDatabase) -> Option<f64> {
+        let cfg = db.acf().load_full().unwrap();
+        let state = cfg.asg[b"G".as_slice()].state();
+        (state.good & 1 != 0).then(|| state.value(0))
+    }
+
+    /// `asCa.c:193` subscribes the channel the link names for one
+    /// `DBR_STS_DOUBLE`. softIoc R7.0.10 `ascar 2` and `asprules` on the same
+    /// links: a name no channel has stays INVALID, an empty array reads 0.
+    #[epics_macros_rs::epics_test]
+    async fn an_input_is_the_first_element_of_the_channel_it_names() {
+        use crate::server::records::{bo::BoRecord, waveform::WaveformRecord};
+        let db = Arc::new(PvDatabase::new());
+        let mut wf = WaveformRecord::new(3, crate::types::DbFieldType::Double);
+        wf.put_field("VAL", EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0].into()))
+            .unwrap();
+        db.add_record("wf", Box::new(wf)).await.unwrap();
+        let empty = WaveformRecord::new(3, crate::types::DbFieldType::Double);
+        db.add_record("empty", Box::new(empty)).await.unwrap();
+        let one = AiRecord::new(1.0);
+        db.add_record("one", Box::new(one)).await.unwrap();
+        db.add_record("bo", Box::new(BoRecord::new(1)))
+            .await
+            .unwrap();
+        db.add_record(
+            "str",
+            Box::new(crate::server::records::stringin::StringinRecord::new("12")),
+        )
+        .await
+        .unwrap();
+        db.add_pv("simple", EpicsValue::Double(6.0)).await.unwrap();
+        for name in ["wf", "empty", "one", "bo", "str"] {
+            db.get_record(name).unwrap().write().common.sevr =
+                crate::server::record::AlarmSeverity::NoAlarm;
+        }
+        for (link, want) in [
+            ("one", Some(1.0)),
+            ("one.SCAN", Some(0.0)),
+            ("bo", Some(1.0)),
+            ("str", Some(12.0)),
+            ("str.VAL$", Some(49.0)),
+            ("wf", Some(1.0)),
+            ("wf.VAL", Some(1.0)),
+            ("wf.VAL[1]", Some(2.0)),
+            ("wf.VAL{arr:{s:2}}", Some(3.0)),
+            ("empty", Some(0.0)),
+            ("one.VAL{dbnd:{abs:0}}", Some(1.0)),
+            ("simple", Some(6.0)),
+            ("one CP", None),
+            ("one.VAL ", None),
+            ("one.NOPE", None),
+            ("one.VAL{nope:{}}", None),
+        ] {
+            assert_eq!(served_input(&db, link).await, want, "{link}");
+        }
+    }
+
+    /// Later posts reach an input as its channel delivers them: an array's
+    /// first element, and through the filter the link names.
+    #[epics_macros_rs::epics_test]
+    async fn a_post_reaches_an_input_through_its_channel() {
+        let db = Arc::new(PvDatabase::new());
+        let wf = crate::server::records::waveform::WaveformRecord::new(
+            3,
+            crate::types::DbFieldType::Double,
+        );
+        db.add_record("wf", Box::new(wf)).await.unwrap();
+        db.add_record("one", Box::new(AiRecord::new(1.0)))
+            .await
+            .unwrap();
+        // Out of the UDF alarm first: an alarm change passes `dbnd`.
+        for (pv, value) in [
+            ("wf", EpicsValue::DoubleArray(vec![1.0].into())),
+            ("one", EpicsValue::Double(1.0)),
+        ] {
+            db.put_record_field_from_ca(pv, "VAL", value).await.unwrap();
+        }
+        let cell = serve_acf(&db, None);
+        let acf = r#"ASG(G) { INPA("one.VAL{dbnd:{abs:5}}") INPB("one") INPC("wf")
+            RULE(1,READ) { CALC("A") } }"#;
+        cell.install_async(parse_acf(acf).unwrap()).await;
+        let state = || db.acf().load_full().unwrap().asg[b"G".as_slice()].state();
+        for (pv, value, letter, want, filtered) in [
+            ("one", EpicsValue::Double(3.0), 1, 3.0, 1.0),
+            ("one", EpicsValue::Double(9.0), 1, 9.0, 9.0),
+            (
+                "wf",
+                EpicsValue::DoubleArray(vec![7.0, 8.0].into()),
+                2,
+                7.0,
+                9.0,
+            ),
+        ] {
+            db.put_record_field_from_ca(pv, "VAL", value).await.unwrap();
+            crate::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+                while state().value(letter) != want {
+                    crate::runtime::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{pv} never reached {want}"));
+            assert_eq!(state().value(0), filtered, "{pv} at {want}");
+        }
+    }
+
     /// Posts that queue up between two wakes are delivered in post order, so
     /// of two inputs on one letter the later post wins.
     #[epics_macros_rs::epics_test]
@@ -7844,8 +8300,9 @@ mod as_ca_task_tests {
             let cfg =
                 parse_acf(r#"ASG(DEFAULT) { INPA(a1) INPA(a2) RULE(1,READ) { CALC("A>1") } }"#)
                     .unwrap();
+            let cfg = Arc::new(cfg);
             let mut watch = InpWatch::of(&cfg);
-            assert!(watch.attach(&db, &cfg));
+            assert!(watch.attach(&db, &cfg).await);
             for name in [first, second] {
                 let value = if name == "a1" { 1.0 } else { 2.0 };
                 db.put_record_field_from_ca(name, "VAL", EpicsValue::Double(value))
@@ -7858,6 +8315,423 @@ mod as_ca_task_tests {
             let state = cfg.asg[b"DEFAULT".as_slice()].state();
             assert_eq!(state.value(0), want, "{second} posted last");
         }
+    }
+
+    /// `attach` signals no change when it opens nothing, so the posts queued
+    /// by then wait for the wake that does.
+    #[epics_macros_rs::epics_test]
+    async fn a_rebuild_that_opens_nothing_leaves_the_posts_queued() {
+        let db = rv_db(1.0).await;
+        let cfg = parse_acf(r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#).unwrap();
+        let cfg = Arc::new(cfg);
+        let mut watch = InpWatch::of(&cfg);
+        assert!(watch.attach(&db, &cfg).await);
+        db.put_record_field_from_ca("rv", "VAL", EpicsValue::Double(7.0))
+            .await
+            .unwrap();
+        assert!(!watch.attach(&db, &cfg).await);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert_ne!(queued_asg_inp(&watch.user, &mut cx).len(), 0);
+    }
+
+    type Monitor = Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>;
+
+    /// The PVs of other IOCs: `ca_create_channel`'s names, and the monitor on
+    /// each channel that is still open.
+    #[derive(Clone, Default)]
+    struct OtherIocs(Arc<parking_lot::Mutex<(Vec<String>, HashMap<String, Monitor>)>>);
+
+    impl OtherIocs {
+        fn opened(&self) -> Vec<String> {
+            self.0.lock().0.clone()
+        }
+
+        fn monitored(&self, name: &str) -> bool {
+            self.0.lock().1.contains_key(name)
+        }
+
+        async fn wait_monitored(&self, name: &str) {
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while !self.monitored(name) {
+                assert!(std::time::Instant::now() < deadline, "no search for {name}");
+                crate::runtime::task::sleep_background(std::time::Duration::from_millis(10)).await;
+            }
+        }
+
+        fn post(&self, name: &str, update: CaResult<Snapshot>) {
+            self.0.lock().1[name](update);
+        }
+    }
+
+    fn far(value: f64, severity: u16) -> CaResult<Snapshot> {
+        let at = std::time::SystemTime::UNIX_EPOCH;
+        Ok(Snapshot::new(EpicsValue::Double(value), 0, severity, at))
+    }
+
+    struct FarChannel {
+        name: String,
+        iocs: OtherIocs,
+    }
+
+    struct FarMonitor(String, OtherIocs);
+
+    impl Drop for FarMonitor {
+        fn drop(&mut self) {
+            self.1.0.lock().1.remove(&self.0);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ClientChannel for FarChannel {
+        fn native_type(&self) -> Option<DbFieldType> {
+            None
+        }
+
+        fn element_count(&self) -> Option<u32> {
+            None
+        }
+
+        fn access(&self) -> (bool, bool) {
+            (false, false)
+        }
+
+        fn subscribe_connection(
+            &self,
+            _: Box<dyn Fn(Connection) + Send + Sync>,
+        ) -> Result<ClientSubscription, String> {
+            unreachable!()
+        }
+
+        async fn issue_get<'s>(&self, _: u16, _: u32, _: &'s mut GetSlot) -> IssuedGet<'s> {
+            unreachable!()
+        }
+
+        async fn subscribe(
+            &self,
+            dbr_type: u16,
+            count: u32,
+            mask: u16,
+            monitor: Monitor,
+        ) -> Result<ClientSubscription, String> {
+            assert_eq!((dbr_type, count, mask), (DBR_STS_DOUBLE, 1, 5));
+            self.iocs.0.lock().1.insert(self.name.clone(), monitor);
+            let held = FarMonitor(self.name.clone(), self.iocs.clone());
+            Ok(ClientSubscription::new(held))
+        }
+
+        async fn put(&self, _: EpicsValue, _: bool) -> Result<Option<PutCompletion>, String> {
+            unreachable!()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CaClientService for OtherIocs {
+        async fn create_channel(
+            &self,
+            name: &[u8],
+            _: &InProcessEvents,
+        ) -> Option<Arc<dyn ClientChannel>> {
+            let name = String::from_utf8(name.to_vec()).unwrap();
+            self.0.lock().0.push(name.clone());
+            let iocs = self.clone();
+            Some(Arc::new(FarChannel { name, iocs }))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LinkSet for OtherIocs {
+        fn is_connected(&self, _: LinkRef<'_>) -> bool {
+            false
+        }
+
+        async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+            None
+        }
+
+        fn ca_client_service(&self) -> Option<Arc<dyn CaClientService>> {
+            Some(Arc::new(self.clone()))
+        }
+    }
+
+    fn poll_searches(watch: &mut InpWatch) {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let run = std::pin::pin!(run_searches(&mut watch.targets));
+        assert!(run.poll(&mut cx).is_pending());
+    }
+
+    /// The CA client of `iocs`, which has started once `started` has permits.
+    #[derive(Clone)]
+    struct StartingClient {
+        iocs: OtherIocs,
+        started: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait::async_trait]
+    impl CaClientService for StartingClient {
+        async fn create_channel(
+            &self,
+            name: &[u8],
+            events: &InProcessEvents,
+        ) -> Option<Arc<dyn ClientChannel>> {
+            let _started = self.started.acquire().await.unwrap();
+            self.iocs.create_channel(name, events).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LinkSet for StartingClient {
+        fn is_connected(&self, _: LinkRef<'_>) -> bool {
+            false
+        }
+
+        async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+            None
+        }
+
+        fn ca_client_service(&self) -> Option<Arc<dyn CaClientService>> {
+            Some(Arc::new(self.clone()))
+        }
+    }
+
+    /// `asCaStart` waits for the `ca_create_channel` calls, not for a channel:
+    /// the policy is in force with its remote inputs bad, and local ones run,
+    /// while the CA client still starts.
+    #[epics_macros_rs::epics_test]
+    async fn a_policy_is_served_while_the_ca_client_starts() {
+        let db = rv_db(5.0).await;
+        let iocs = OtherIocs::default();
+        let started = Arc::new(tokio::sync::Semaphore::new(0));
+        let client = StartingClient {
+            iocs: iocs.clone(),
+            started: started.clone(),
+        };
+        db.register_link_set("ca", Arc::new(client)).await;
+        let cell = serve_acf(&db, None);
+        let acf = r#"ASG(DEFAULT) { INPA(rv) INPB(late) INPC(far)
+            RULE(1,READ) { CALC("A>1") } RULE(1,WRITE) { CALC("C>1") } }"#;
+        let install = cell.install_async(parse_acf(acf).unwrap());
+        crate::runtime::task::timeout(fact_budget::FACT_BUDGET, install)
+            .await
+            .expect("the ACF waited for the CA client");
+        let level = || {
+            let cfg = cell.load_full().unwrap();
+            cfg.check_access("DEFAULT", "host", "user")
+        };
+        wait_state(&cell, |s| s.bad(0b111) == 0b110 && s.value(0) == 5.0).await;
+        assert_eq!(level(), AccessLevel::Read);
+
+        add_processed(&db, "late", 9.0).await;
+        notify_asg_field_changed();
+        wait_state(&cell, |s| s.bad(0b111) == 0b100 && s.value(1) == 9.0).await;
+
+        started.add_permits(1);
+        iocs.wait_monitored("far").await;
+        assert_eq!(iocs.opened(), ["far"], "a search for a name found here");
+        iocs.post("far", far(5.0, 0));
+        assert_eq!(level(), AccessLevel::ReadWrite);
+    }
+
+    /// `acf` in force on `db`, whose CA client reaches the returned IOCs.
+    async fn served_beside_others(db: &Arc<PvDatabase>, acf: &str) -> (AcfCell, OtherIocs) {
+        let iocs = OtherIocs::default();
+        db.register_link_set("ca", Arc::new(iocs.clone())).await;
+        let cell = serve_acf(db, None);
+        let served = cell.install_async(parse_acf(acf).unwrap());
+        crate::runtime::task::timeout(fact_budget::FACT_BUDGET, served)
+            .await
+            .expect("the ACF waited for another IOC");
+        (cell, iocs)
+    }
+
+    /// `asCa.c:149-151` and `connectCallback`, for a name another IOC serves:
+    /// the input is bad until its first good reading, bad again by an INVALID
+    /// one, a disconnect or a lost read access, and as it was on any other
+    /// failed update.
+    #[epics_macros_rs::epics_test]
+    async fn an_input_of_another_ioc_is_read_through_the_ca_client() {
+        let db = Arc::new(PvDatabase::new());
+        let acf = r#"ASG(DEFAULT) { INPA("far:permit") RULE(1,READ) { CALC("A>1") } }"#;
+        let (cell, iocs) = served_beside_others(&db, acf).await;
+        iocs.wait_monitored("far:permit").await;
+        assert_eq!(iocs.opened(), ["far:permit"]);
+        let read = || {
+            let state = cell.load_full().unwrap().asg[b"DEFAULT".as_slice()].state();
+            (state.bad(1) == 0, state.value(0), state.result(0))
+        };
+        assert_eq!(read(), (false, 0.0, false));
+
+        let failed = |status| Err(CaError::ServerError(status));
+        for (what, update, want) in [
+            ("connected", far(5.0, 0), (true, 5.0, true)),
+            ("MAJOR", far(6.0, 2), (true, 6.0, true)),
+            ("INVALID", far(7.0, 3), (false, 6.0, true)),
+            ("good again", far(0.0, 0), (true, 0.0, false)),
+            (
+                "disconnected",
+                Err(CaError::Disconnected),
+                (false, 0.0, false),
+            ),
+            ("reconnected", far(8.0, 0), (true, 8.0, true)),
+            ("a failed get", failed(eca::ECA_GETFAIL), (true, 8.0, true)),
+            (
+                "no read access",
+                failed(eca::ECA_NORDACCESS),
+                (false, 8.0, true),
+            ),
+        ] {
+            iocs.post("far:permit", update);
+            assert_eq!(read(), want, "{what}");
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_post_of_another_ioc_signals_the_change() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let db = Arc::new(PvDatabase::new());
+        let acf = r#"ASG(DEFAULT) { INPA("far:permit") RULE(1,READ) { CALC("A>1") } }"#;
+        let (_cell, iocs) = served_beside_others(&db, acf).await;
+        iocs.wait_monitored("far:permit").await;
+        for (update, signals) in [
+            (far(5.0, 0), 1),
+            (Err(CaError::ServerError(eca::ECA_GETFAIL)), 0),
+            (Err(CaError::Disconnected), 1),
+        ] {
+            let before = asg_change_generation();
+            iocs.post("far:permit", update);
+            assert_eq!(asg_change_generation() - before, signals);
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_name_of_another_ioc_has_one_channel_for_all_its_inputs() {
+        let db = Arc::new(PvDatabase::new());
+        let acf = r#"ASG(DEFAULT) { INPA(far) } ASG(B) { INPC(far) INPD(other) }"#;
+        let (cell, iocs) = served_beside_others(&db, acf).await;
+        iocs.wait_monitored("other").await;
+        assert_eq!(iocs.opened(), ["far", "other"]);
+        iocs.post("far", far(5.0, 0));
+        let cfg = cell.load_full().unwrap();
+        assert_eq!(cfg.asg[b"DEFAULT".as_slice()].inp_bad(), 0);
+        assert_eq!(cfg.asg[b"B".as_slice()].inp_bad(), 1 << 3);
+    }
+
+    /// What the database serves is its own, readable or not: a filter that
+    /// does not parse, or a record out of subscribers, is no search.
+    #[epics_macros_rs::epics_test]
+    async fn an_input_of_this_ioc_opens_no_channel() {
+        let db = rv_db(5.0).await;
+        db.add_record("full", Box::new(AiRecord::new(5.0)))
+            .await
+            .unwrap();
+        let full = db.get_record("full").unwrap();
+        let _held: Vec<_> = (1..)
+            .map_while(|sid| {
+                let mut full = full.write();
+                full.add_subscriber("VAL", sid, DbFieldType::Double, 1).ok()
+            })
+            .collect();
+        let acf = r#"ASG(DEFAULT) { INPA(rv) INPB("rv.{dbnd:") INPC(full) INPD(far) }"#;
+        let (cell, iocs) = served_beside_others(&db, acf).await;
+        let bad = cell.load_full().unwrap().asg[b"DEFAULT".as_slice()].inp_bad();
+        assert_eq!(bad, 0b1110);
+        iocs.wait_monitored("far").await;
+        assert_eq!(iocs.opened(), ["far"]);
+    }
+
+    /// `dbContext::createChannel` tries the database first.
+    #[epics_macros_rs::epics_test]
+    async fn a_record_loaded_later_takes_its_input_from_the_network() {
+        let db = Arc::new(PvDatabase::new());
+        let acf = r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#;
+        let (cell, iocs) = served_beside_others(&db, acf).await;
+        iocs.wait_monitored("rv").await;
+        iocs.post("rv", far(5.0, 0));
+
+        add_rv(&db, 9.0).await;
+        notify_asg_field_changed();
+        wait_state(&cell, |s| s.bad(1) == 0 && s.value(0) == 9.0).await;
+        assert!(!iocs.monitored("rv"));
+
+        assert!(db.remove_record("rv").await);
+        wait_state(&cell, |s| s.bad(1) == 1).await;
+        notify_asg_field_changed();
+        iocs.wait_monitored("rv").await;
+        iocs.post("rv", far(6.0, 0));
+        wait_state(&cell, |s| s.bad(1) == 0 && s.value(0) == 6.0).await;
+    }
+
+    /// The network's last value is not left standing for a record that cannot
+    /// be read.
+    #[epics_macros_rs::epics_test]
+    async fn a_record_loaded_later_and_unreadable_leaves_its_input_bad() {
+        let db = Arc::new(PvDatabase::new());
+        let iocs = OtherIocs::default();
+        db.register_link_set("ca", Arc::new(iocs.clone())).await;
+        let link = "rv.{dbnd:";
+        let cfg = Arc::new(parse_acf(r#"ASG(DEFAULT) { INPA("rv.{dbnd:") }"#).unwrap());
+        let mut watch = InpWatch::of(&cfg);
+        assert!(!watch.attach(&db, &cfg).await);
+        poll_searches(&mut watch);
+        iocs.post(link, far(5.0, 0));
+        assert_eq!(cfg.asg[b"DEFAULT".as_slice()].inp_bad(), 0);
+
+        add_rv(&db, 9.0).await;
+        assert!(watch.attach(&db, &cfg).await);
+        assert_eq!(cfg.asg[b"DEFAULT".as_slice()].inp_bad(), 1);
+        assert!(!iocs.monitored(link));
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_server_without_a_ca_client_is_told_once_per_remote_input() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        use crate::runtime::log::{errlog_add_listener, errlog_flush, errlog_remove_listener};
+        let heard = Arc::new(parking_lot::Mutex::new(String::new()));
+        let sink = heard.clone();
+        let listener = errlog_add_listener(move |m| sink.lock().push_str(m));
+        let acf = r#"ASG(DEFAULT) { INPA(far) INPB(rv) } ASG(G) { INPC(far) INPD(other) }"#;
+        let cfg = Arc::new(parse_acf(acf).unwrap());
+        let look = async |watch: &mut InpWatch, db: &Arc<PvDatabase>, due: bool| {
+            for target in watch.targets.iter_mut().filter(|_| due) {
+                if let Some(at) = &mut target.no_client_due {
+                    *at = std::time::Instant::now();
+                }
+            }
+            watch.attach(db, &cfg).await;
+            poll_searches(watch);
+            errlog_flush();
+            let said = std::mem::take(&mut *heard.lock());
+            let inputs = said.lines().map(|line| {
+                assert!(line.contains("calink::install_calink_resolver"), "{line}");
+                line.split(" is not").next().unwrap().to_owned()
+            });
+            inputs.collect::<Vec<_>>()
+        };
+
+        let db = rv_db(1.0).await;
+        let mut watch = InpWatch::of(&cfg);
+        assert_eq!(look(&mut watch, &db, false).await, [""; 0]);
+        let want = [
+            "asCa: ASG(DEFAULT) INPA(far)",
+            "asCa: ASG(G) INPC(far)",
+            "asCa: ASG(G) INPD(other)",
+        ];
+        assert_eq!(look(&mut watch, &db, true).await, want);
+        assert_eq!(look(&mut watch, &db, true).await, [""; 0]);
+
+        let iocs = OtherIocs::default();
+        db.register_link_set("ca", Arc::new(iocs.clone())).await;
+        assert_eq!(look(&mut watch, &db, true).await, [""; 0]);
+        assert_eq!(iocs.opened(), ["far", "other"]);
+
+        let isolated = rv_db(1.0).await;
+        isolated.ca_link_isolate();
+        let mut watch = InpWatch::of(&cfg);
+        assert_eq!(look(&mut watch, &isolated, true).await, [""; 0]);
+        errlog_remove_listener(listener);
     }
 
     /// `asComputeAsgPvt` passes the rule's previous result as `VAL`

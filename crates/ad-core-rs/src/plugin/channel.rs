@@ -346,21 +346,7 @@ fn try_send_arm(
 ) -> PublishOutcome {
     let tx = tx.read();
     match tx.try_reserve() {
-        Ok(slot) => {
-            // Counted on the array's driver only once the slot is held
-            // (NDPluginDriver.cpp:462), and before the receiver can see it.
-            let counter = Arc::clone(array.pool().owner().queued());
-            counter.increment();
-            slot.send(ArrayMessage {
-                array,
-                counter: Some(counter),
-                done_tx: None,
-                scope: SectionScope::default(),
-                params: admission.params_stamp(),
-            });
-            admission.depth_moved.notify_one();
-            PublishOutcome::Delivered
-        }
+        Ok(slot) => enqueue(slot, array, admission),
         Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
             admission.depth_moved.notify_one();
             if !ignore_queue_full {
@@ -371,6 +357,37 @@ fn try_send_arm(
         }
         Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => PublishOutcome::ChannelClosed,
     }
+}
+
+fn enqueue(
+    slot: tokio::sync::mpsc::Permit<'_, ArrayMessage>,
+    array: PublishedArray,
+    admission: &ArrayAdmission,
+) -> PublishOutcome {
+    // Counted on the array's driver only once the slot is held
+    // (NDPluginDriver.cpp:462), and before the receiver can see it.
+    let counter = Arc::clone(array.pool().owner().queued());
+    counter.increment();
+    slot.send(ArrayMessage {
+        array,
+        counter: Some(counter),
+        done_tx: None,
+        scope: SectionScope::default(),
+        params: admission.params_stamp(),
+    });
+    admission.depth_moved.notify_one();
+    PublishOutcome::Delivered
+}
+
+/// What becomes of an array published to a full queue.
+#[derive(Clone, Copy, PartialEq)]
+enum AtFullQueue {
+    /// Dropped and counted, as C's `trySend`.
+    Drop,
+    /// Dropped uncounted: the caller set `auxStatus` to `asynOverflow` (C :405).
+    PassOn,
+    /// It waits for a slot.
+    Wait,
 }
 
 /// Sender held by upstream.
@@ -426,7 +443,7 @@ impl NDArraySender {
     /// - `blocking_callbacks=1`: reliable `send().await` + awaits downstream
     ///   processing completion (explicit opt-in, never drops).
     pub async fn publish(&self, array: impl Into<PublishedArray>) -> PublishOutcome {
-        self.publish_inner(array.into(), SectionScope::current(), false)
+        self.publish_inner(array.into(), SectionScope::current(), AtFullQueue::Drop)
             .await
     }
 
@@ -448,16 +465,26 @@ impl NDArraySender {
         is_last: bool,
         scope: SectionScope,
     ) -> PublishOutcome {
-        self.publish_inner(array, scope, !is_last).await
+        let at_full = if is_last {
+            AtFullQueue::Drop
+        } else {
+            AtFullQueue::PassOn
+        };
+        self.publish_inner(array, scope, at_full).await
     }
 
-    /// Shared publish body; a blocking consumer runs in `scope`, and
-    /// `ignore_queue_full` is the `auxStatus` the caller set (C :405).
+    /// [`Self::publish`] that waits for a slot in a full queue.
+    pub(crate) async fn publish_waiting(&self, array: PublishedArray) -> PublishOutcome {
+        self.publish_inner(array, SectionScope::default(), AtFullQueue::Wait)
+            .await
+    }
+
+    /// Shared publish body; a blocking consumer runs in `scope`.
     async fn publish_inner(
         &self,
         array: PublishedArray,
         scope: SectionScope,
-        ignore_queue_full: bool,
+        at_full: AtFullQueue,
     ) -> PublishOutcome {
         if !self.enabled.load(Ordering::Acquire) {
             return PublishOutcome::Disabled;
@@ -478,12 +505,19 @@ impl NDArraySender {
 
         let blocking = self.blocking_mode.load(Ordering::Acquire);
 
+        if !blocking && at_full == AtFullQueue::Wait {
+            let tx = self.tx.read().clone();
+            return match tx.reserve().await {
+                Ok(slot) => enqueue(slot, array, &self.admission),
+                Err(_) => PublishOutcome::ChannelClosed,
+            };
+        }
         if !blocking {
             return try_send_arm(
                 &self.tx,
                 &self.dropped_arrays,
                 array,
-                ignore_queue_full,
+                at_full == AtFullQueue::PassOn,
                 &self.admission,
             );
         }
@@ -634,8 +668,13 @@ impl NDArrayReceiver {
         self.rx.recv().await
     }
 
+    /// Refuse every array not queued yet, a blocking publish's too; those
+    /// queued are still received, then `None`.
+    pub(crate) fn close(&mut self) {
+        self.rx.close();
+    }
+
     /// Take a buffered message without waiting.
-    #[cfg(test)]
     pub(crate) fn try_recv_msg(&mut self) -> Option<ArrayMessage> {
         self.rx.try_recv().ok()
     }
@@ -668,6 +707,14 @@ impl WeakNDArraySender {
             blocking_mode: self.blocking_mode.clone(),
             dropped_arrays: self.dropped_arrays.clone(),
             admission: self.admission.clone(),
+        })
+    }
+
+    /// How many arrays wait in the queue.
+    pub(crate) fn queued(&self) -> usize {
+        self.tx.upgrade().map_or(0, |tx| {
+            let tx = tx.read();
+            tx.max_capacity() - tx.capacity()
         })
     }
 }
@@ -705,8 +752,8 @@ pub(crate) struct SelfQueueHandle {
 
 impl SelfQueueHandle {
     /// Point every live sender at a fresh queue of `capacity` and return its
-    /// receiver. `None` once every sender is gone — there is then no producer
-    /// left to redirect, and the caller is already shutting down.
+    /// receiver. `None` once every sender is gone or the queue is closed: the
+    /// caller is then already shutting down.
     ///
     /// Publishes racing this land in one queue or the other and none is
     /// refused; the caller owns draining the old receiver until it closes,
@@ -715,8 +762,12 @@ impl SelfQueueHandle {
     /// queue to empty, losing whatever arrives in that window.
     pub(crate) fn replace_queue(&self, capacity: usize) -> Option<NDArrayReceiver> {
         let cell = self.tx.upgrade()?;
+        let mut current = cell.write();
+        if current.is_closed() {
+            return None;
+        }
         let (tx, rx) = tokio::sync::mpsc::channel(capacity.max(1));
-        *cell.write() = tx;
+        *current = tx;
         // The gate is a property of the plugin, not of the queue in front of
         // it: a QueueSize write must not reset MinCallbackTime's clock.
         Some(NDArrayReceiver {
@@ -787,15 +838,23 @@ pub fn ndarray_channel(port_name: &str, queue_size: usize) -> (NDArraySender, ND
 /// C `doCallbacksGenericPointer`: each registered plugin in turn, a blocking
 /// one processing the array before the next is called
 /// (asynPortDriver.cpp:3355-3368, NDPluginDriver.cpp:435). A drop is counted
-/// by the receiving plugin, so nothing is returned to count.
+/// by the receiving plugin; returned is how many had closed their input.
 pub(crate) async fn publish_each(
     senders: &[NDArraySender],
     array: PublishedArray,
     scope: SectionScope,
-) {
+) -> usize {
+    let mut closed = 0;
     for sender in senders {
-        sender.publish_inner(array.clone(), scope, false).await;
+        if sender
+            .publish_inner(array.clone(), scope, AtFullQueue::Drop)
+            .await
+            == PublishOutcome::ChannelClosed
+        {
+            closed += 1;
+        }
     }
+    closed
 }
 
 /// Fan-out: publishes arrays to multiple downstream receivers.
@@ -836,7 +895,7 @@ impl NDArrayOutput {
 
     /// Publish an array to every downstream receiver in turn.
     pub async fn publish(&self, array: impl Into<PublishedArray>) {
-        publish_each(&self.senders, array.into(), SectionScope::current()).await
+        publish_each(&self.senders, array.into(), SectionScope::current()).await;
     }
 
     /// Publish an array to a single downstream receiver by index (for scatter/round-robin).
@@ -890,7 +949,7 @@ impl ArrayPublisher {
     /// `driverCallback` does (NDPluginDriver.cpp:433-440).
     pub async fn publish(&self, array: impl Into<PublishedArray>) {
         let senders = self.output.lock().senders();
-        publish_each(&senders, array.into(), SectionScope::current()).await
+        publish_each(&senders, array.into(), SectionScope::current()).await;
     }
 }
 

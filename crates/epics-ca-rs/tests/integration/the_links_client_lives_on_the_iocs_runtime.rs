@@ -7,10 +7,12 @@
 #![cfg(tokio_backend)]
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::task::{Reactor, block_on_sync, timeout};
 use epics_base_rs::runtime::time::deadline_from_now;
+use epics_base_rs::server::access_security::{AccessLevel, parse_acf, serve_acf};
 use epics_base_rs::server::database::{LinkRef, LinkSet, PvDatabase};
 use epics_base_rs::server::record::OpenLatch;
 use epics_base_rs::types::EpicsValue;
@@ -33,7 +35,7 @@ struct Ioc {
     resolver: CaLinkResolver,
     db: PvDatabase,
     ioc: Runtime,
-    _far: Runtime,
+    far: Runtime,
 }
 
 /// `None` in the parent of the process the test runs in.
@@ -63,7 +65,7 @@ fn ioc() -> Option<Ioc> {
         resolver,
         db,
         ioc,
-        _far: far,
+        far,
     })
 }
 
@@ -166,4 +168,30 @@ fn an_open_after_the_iocs_runtime_has_ended_opens_nothing() {
             .connect_link(LinkRef::new(b"FAR:ONE", &one), None),
     );
     assert_eq!(ioc.resolver.link_count(), 0);
+}
+
+/// The access security watcher opens its inputs on cbMedium, no runtime of
+/// its own, and the input goes with the server.
+#[test]
+fn an_access_security_input_reads_another_ioc() {
+    let Some(ioc) = ioc() else { return };
+    let db = Arc::new(ioc.db.clone());
+    let acf = r#"ASG(DEFAULT) { INPA("FAR:ONE") RULE(1,READ) { CALC("A=1.5") } }"#;
+    let cell = serve_acf(&db, Some(parse_acf(acf).unwrap()));
+    let settles = |bad: u32, what: &str| {
+        let deadline = deadline_from_now(FACT_BUDGET);
+        while cell.load_full().unwrap().asg[b"DEFAULT".as_slice()].inp_bad() != bad {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let level = || {
+        let policy = cell.load_full().unwrap();
+        policy.check_access("DEFAULT", "127.0.0.1", "user")
+    };
+    settles(0, "the input read nothing");
+    assert_eq!(level(), AccessLevel::Read);
+    ioc.far.shutdown_background();
+    settles(1, "the input outlived its server");
+    assert_eq!(level(), AccessLevel::NoAccess);
 }

@@ -29,8 +29,8 @@ use epics_base_rs::server::database::filters::{
     ChannelName, DbChannel, FilterChain, db_channel_create_served, split_channel_name,
 };
 use epics_base_rs::server::database::{
-    ClientPutStarted, ExistenceGate, Lookup, OpeningHold, OpeningWatch, PvDatabase, PvEntry,
-    SearchResolver,
+    ChannelOpening, ClientPutStarted, ExistenceGate, Lookup, OpeningEnd, OpeningHold, OpeningWatch,
+    PvDatabase, PvEntry, SearchResolver,
 };
 use epics_base_rs::server::pv::MonitorEvent;
 use epics_base_rs::server::recgbl::{alarm_condition_string, alarm_status};
@@ -150,40 +150,70 @@ pub struct PvDatabaseSource {
     openings: Arc<Openings>,
 }
 
-/// The open channels with the PV or record each was opened on, so that a
-/// channel ends with it ([`PvDatabase::watch_openings`]): the operations find
-/// their target by name, and would go on with the next PV of that name.
+/// The open channels of a source with the PVs or records each was opened on, so
+/// that a channel ends with them ([`PvDatabase::watch_openings`]): the
+/// operations find their target by name, and would go on with what the name
+/// finds next.
 #[derive(Default)]
-struct Openings(parking_lot::Mutex<HashMap<ChannelControl, PvEntry>>);
+pub struct Openings(parking_lot::Mutex<HashMap<ChannelControl, Box<[ChannelOpening]>>>);
 
 impl Openings {
-    fn watching(db: &PvDatabase) -> Arc<Self> {
+    /// The channels of a source of `db`, none yet.
+    pub fn watching(db: &PvDatabase) -> Arc<Self> {
         let openings = Arc::new(Self::default());
         db.watch_openings(Arc::downgrade(&openings) as std::sync::Weak<dyn OpeningWatch>);
         openings
     }
 
-    /// `channel` was opened as `name`, or closes if `name` is gone since.
-    fn open(&self, db: &PvDatabase, name: &[u8], channel: &ChannelControl) {
+    /// `channel` was opened on what `names` find in `db`, or closes if one of
+    /// them finds nothing since.
+    pub fn open<'n>(
+        &self,
+        db: &PvDatabase,
+        names: impl IntoIterator<Item = &'n [u8]>,
+        channel: &ChannelControl,
+    ) {
         // Looked up under the lock, which the end of a target holds until no
         // name finds it: one found here is still to end, and takes `channel`
         // along.
         let mut open = self.0.lock();
-        match db.find_entry_no_resolve(name) {
-            Some(target) => {
-                open.insert(channel.clone(), target);
+        let targets = names.into_iter().map(|name| db.find_opening(name));
+        match targets.collect() {
+            Some(targets) => {
+                open.insert(channel.clone(), targets);
             }
             None => channel.close(),
         }
     }
+
+    /// `channel` is closed.
+    pub fn close(&self, channel: &ChannelControl) {
+        self.0.lock().remove(channel);
+    }
 }
 
 impl OpeningWatch for Openings {
-    fn end<'a>(&'a self, entry: &PvEntry) -> Box<dyn OpeningHold + 'a> {
+    fn end<'a>(&'a self, end: &OpeningEnd<'_>) -> Box<dyn OpeningHold + 'a> {
         let mut open = self.0.lock();
-        for (channel, _) in open.extract_if(|_, target| target.is(entry)) {
-            channel.close();
-        }
+        open.retain(|channel, on| {
+            if !on.iter().any(|o| o.ends_with(end)) {
+                return true;
+            }
+            match (end, &on[..]) {
+                (OpeningEnd::Entry(_), [_]) => {
+                    channel.close();
+                    false
+                }
+                // What runs goes on, in the target that lost its name or in the
+                // group's other ones, and the client would send it again to
+                // those the names find next. Until it is answered, the end of a
+                // target the channel has alone still closes it.
+                _ => {
+                    channel.close_when_answered();
+                    true
+                }
+            }
+        });
         Box::new(open)
     }
 }
@@ -1701,7 +1731,7 @@ impl ChannelSource for PvDatabaseSource {
         _ctx: &crate::server_native::ChannelContext,
         channel: &ChannelControl,
     ) {
-        self.openings.open(&self.db, name, channel);
+        self.openings.open(&self.db, [name], channel);
     }
 
     /// Drop this peer's channel object for `name`, so its filter state dies
@@ -1714,7 +1744,7 @@ impl ChannelSource for PvDatabaseSource {
         ctx: &crate::server_native::ChannelContext,
         channel: &ChannelControl,
     ) {
-        self.openings.0.lock().remove(channel);
+        self.openings.close(channel);
         let mut cache = self.channels.lock();
         if let Some(by_name) = cache.get_mut(&ctx.peer) {
             by_name.remove(name);
@@ -6312,14 +6342,14 @@ ASG(LOCKED) {
                 1,
                 tokio::sync::mpsc::unbounded_channel().0,
             );
-            openings.open(&db, b"PV", &channel);
+            openings.open(&db, [&b"PV"[..]], &channel);
             channel
         };
         let live = open();
         assert!(!live.is_closed());
 
         let old = db.find_entry_no_resolve(b"PV").unwrap();
-        let held = openings.end(&old);
+        let held = openings.end(&OpeningEnd::Entry(&old));
         assert!(live.is_closed(), "opened before the end");
         assert!(openings.0.try_lock().is_none(), "no channel opens");
         drop(held);
@@ -6327,12 +6357,32 @@ ASG(LOCKED) {
         db.reopen_simple_pv(ProcessVariable::new("PV", EpicsValue::String("new".into())))
             .unwrap();
         let next = open();
-        drop(openings.end(&old));
+        drop(openings.end(&OpeningEnd::Entry(&old)));
         assert!(!next.is_closed(), "opened on the PV that took the name");
 
         db.remove_simple_pv("PV").await.unwrap();
         assert!(next.is_closed());
         assert!(open().is_closed(), "the name finds nothing");
+        assert!(openings.0.lock().is_empty());
+    }
+
+    /// A channel opened on several PVs has what runs in it answered, however
+    /// many of them end: some of it may be written.
+    #[epics_macros_rs::epics_test]
+    async fn a_group_s_channel_waits_for_its_answers() {
+        let db = PvDatabase::new();
+        for name in ["A", "B"] {
+            db.add_pv(name, EpicsValue::Double(1.0)).await.unwrap();
+        }
+        let openings = Openings::watching(&db);
+        let channel =
+            crate::server_native::ChannelControl::new(1, tokio::sync::mpsc::unbounded_channel().0);
+        openings.open(&db, [&b"A"[..], b"B"], &channel);
+        for name in ["A", "B"] {
+            db.remove_simple_pv(name).await.unwrap();
+            assert!(channel.is_answering(), "{name}");
+        }
+        openings.close(&channel);
         assert!(openings.0.lock().is_empty());
     }
 

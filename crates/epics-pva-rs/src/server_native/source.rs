@@ -982,13 +982,14 @@ impl ChannelControl {
         matches!(*monitors, ChannelMonitors::Answering)
     }
 
-    /// Whether the channel's DESTROY_CHANNEL is what ends its operations, so
-    /// that none of them is told of an error: a client takes an error as the
-    /// last word, and asks again after a destroyed channel.
-    pub(crate) fn ends_ops(&self) -> bool {
+    /// Whether an operation's error reaches the client, which takes it as the
+    /// last word, where it asks again after a destroyed channel. `ran`: the
+    /// error is of a PUT or RPC that ran, and would run again.
+    pub(crate) fn tells_error(&self, ran: bool) -> bool {
         match *self.0.monitors.lock().unwrap_or_else(|e| e.into_inner()) {
-            ChannelMonitors::Open(_) | ChannelMonitors::Answering => false,
-            ChannelMonitors::Closed => true,
+            ChannelMonitors::Open(_) => true,
+            ChannelMonitors::Answering => ran,
+            ChannelMonitors::Closed => false,
         }
     }
 }

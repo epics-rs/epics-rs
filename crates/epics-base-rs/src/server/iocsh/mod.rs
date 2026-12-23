@@ -112,6 +112,7 @@ enum ErrorReaction {
 enum Call {
     IocshLoad,
     IocshCmd,
+    IocshRun,
     On,
     Help,
     Registered(CommandDef, Vec<ArgValue>),
@@ -894,7 +895,8 @@ impl IocShell {
         // conversion.
         match cmd_name.as_bytes() {
             b"iocshLoad" => return Ok(Call::IocshLoad),
-            b"iocshCmd" | b"iocshRun" => return Ok(Call::IocshCmd),
+            b"iocshCmd" => return Ok(Call::IocshCmd),
+            b"iocshRun" => return Ok(Call::IocshRun),
             b"on" => return Ok(Call::On),
             b"help" => return Ok(Call::Help),
             _ => {}
@@ -960,10 +962,7 @@ impl IocShell {
             // is cleared before they run and set again only from the
             // `iocshSetError` each one ends with.
             Call::IocshLoad => {
-                let macros = tokens
-                    .get(2)
-                    .map(|s| commands::parse_macro_string(s))
-                    .unwrap_or_default();
+                let macros = macros_argument(tokens);
                 // A NULL pathname skips the `IOCSH_STARTUP_SCRIPT`
                 // record and reaches `iocshBody(NULL, NULL, macros)`
                 // (`iocsh.cpp:1346-1352`), which is the stdin REPL —
@@ -984,26 +983,10 @@ impl IocShell {
                     Err(ScriptFailure::Unreported(msg)) => Err(msg),
                 })
             }
-            // `iocshCmd` and `iocshRun` are one entry point in C:
-            // `iocshCmd(cmd)` is literally `iocshRun(cmd, NULL)` and
-            // `iocshRun(cmd, macros)` is `iocshBody(NULL, cmd, macros)`
-            // (`iocsh.cpp:1335-1353` @R7.0.10). Both therefore run
-            // exactly ONE command line — `iocshBody` consumes the
-            // string in a single pass (`if (raw != NULL) break;`) and
-            // words are separated only by `" \t(),\r"`
-            // (`iocsh.cpp:271`). There is no `;` separator anywhere in
-            // that file, so `iocshRun("a; b")` looks up the single
-            // command `a;` and reports it unregistered.
-            Call::IocshCmd => {
-                // `iocshRun` returns 0 immediately for a NULL command
-                // (`iocsh.cpp:1354-1360`), and `iocshCmd` is that same
-                // call, so a line naming no command runs nothing and
-                // does not fail. Reporting a usage line here instead
-                // made `on error break` abandon the rest of the script.
-                let Some(cmd) = tokens.get(1) else {
-                    return (Ok(CommandOutcome::Continue), Dispatch::Ran);
-                };
-                self.command_ran(self.iocsh_cmd(cmd))
+            Call::IocshCmd => self.run_command_argument(tokens),
+            Call::IocshRun => {
+                let _scope = self.push_macro_scope(&macros_argument(tokens));
+                self.run_command_argument(tokens)
             }
             // `on error continue|break|halt|wait <delay>` — sets how the
             // running script reacts to a failing line. Mirrors C
@@ -1016,6 +999,19 @@ impl IocShell {
             }
             Call::Registered(def, args) => self.command_ran(def.handler.call(&args, &self.ctx)),
         }
+    }
+
+    /// The `command` argument of `iocshCmd` and `iocshRun`, one entry point in
+    /// C: `iocshCmd(cmd)` is `iocshRun(cmd, NULL)`, which is
+    /// `iocshBody(NULL, cmd, macros)` (`iocsh.cpp:1335-1360`). It runs exactly
+    /// ONE command line: there is no `;` separator, so `iocshRun("a; b")`
+    /// looks up the single command `a;` and reports it unregistered.
+    fn run_command_argument(&self, tokens: &[IocshString]) -> (CommandResult, Dispatch) {
+        // A NULL command returns 0, so the line runs nothing and does not fail.
+        let Some(cmd) = tokens.get(1) else {
+            return (Ok(CommandOutcome::Continue), Dispatch::Ran);
+        };
+        self.command_ran(self.iocsh_cmd(cmd))
     }
 
     /// The one rule for a line's diagnostic. C frames with `showError`
@@ -1969,6 +1965,14 @@ fn script_echo(line: &[u8], escape: &str, color: bool) -> Option<Vec<u8>> {
     })
 }
 
+/// The `macros` argument of `iocshLoad` and `iocshRun`.
+fn macros_argument(tokens: &[IocshString]) -> HashMap<Vec<u8>, Vec<u8>> {
+    tokens
+        .get(2)
+        .map(|s| commands::parse_macro_string(s))
+        .unwrap_or_default()
+}
+
 /// C `iocshLoad` (`iocsh.cpp:1341-1345`) records the loaded script in
 /// `IOCSH_STARTUP_SCRIPT` — since epics-base#469's fix only when the
 /// variable is not already set, so it permanently names the *first*
@@ -1979,8 +1983,7 @@ fn set_startup_script_once(path: &[u8]) {
     if std::env::var_os("IOCSH_STARTUP_SCRIPT").is_none()
         && let Ok(path) = registry::bytes_path(path)
     {
-        // SAFETY: same single-threaded-shell rationale as `epicsEnvSet`.
-        unsafe { std::env::set_var("IOCSH_STARTUP_SCRIPT", path.as_os_str()) };
+        crate::runtime::env::set("IOCSH_STARTUP_SCRIPT", path.as_os_str());
     }
 }
 
@@ -2619,6 +2622,41 @@ mod tests {
         assert_eq!(seen, "fallback");
     }
 
+    /// `epicsEnvSet` and `epicsEnvUnset` are void in C: a refused name is an
+    /// errlog line, and `on error halt` does not see it.
+    #[test]
+    fn a_name_the_environment_refuses_leaves_the_script_running() {
+        if own_process::rerun_with_env(&[("EPICS_RS_AFTER", None::<&str>)]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("st.cmd");
+        std::fs::write(
+            &script,
+            "on error halt\n\
+             epicsEnvSet(\"\",\"x\")\n\
+             epicsEnvSet(\"C=D\",\"x\")\n\
+             epicsEnvUnset(\"\")\n\
+             epicsEnvUnset(\"C=D\")\n\
+             epicsEnvSet(\"EPICS_RS_AFTER\",\"ran\")\n",
+        )
+        .unwrap();
+        let log = crate::runtime::log::ErrlogCapture::start();
+        make_shell()
+            .execute_line(format!("iocshLoad({})", script_token(&script)))
+            .expect("the script runs to its end");
+        assert_eq!(
+            log.finish(),
+            [
+                "setenv(\"\", \"x\") -> 22\n",
+                "setenv(\"C=D\", \"x\") -> 22\n",
+                "unsetenv(\"\") -> 22\n",
+                "unsetenv(\"C=D\") -> 22\n",
+            ]
+        );
+        assert_eq!(std::env::var("EPICS_RS_AFTER").as_deref(), Ok("ran"));
+    }
+
     #[test]
     fn test_execute_line_help() {
         let shell = make_shell();
@@ -3173,6 +3211,20 @@ mod tests {
             Ok(outer_path.as_str()),
             "the outer script wins; the nested iocshLoad must not overwrite"
         );
+    }
+
+    /// A NUL ends the text of a C string, so the variable holds what comes
+    /// before it; the shell goes on.
+    #[test]
+    fn a_startup_script_path_with_a_nul_leaves_the_shell_running() {
+        if own_process::rerun_with_env(&[("IOCSH_STARTUP_SCRIPT", None::<&str>)]) {
+            return;
+        }
+        assert!(matches!(
+            make_shell().execute_line("iocshLoad \"a\0b.cmd\""),
+            Ok(CommandOutcome::Failed)
+        ));
+        assert_eq!(std::env::var("IOCSH_STARTUP_SCRIPT").as_deref(), Ok("a"));
     }
 
     /// epics-base#469: a value inherited from the parent environment is
@@ -3992,6 +4044,32 @@ mod tests {
             ),
             "`;` is not a command separator in C, so `dbl;` must be unregistered"
         );
+    }
+
+    /// `iocshRun`'s macros reach the line it runs and nothing after it;
+    /// `iocshCmd` takes none.
+    #[test]
+    fn iocsh_run_expands_its_line_with_its_macros() {
+        if own_process::rerun_with_env(&[("EPICS_RS_RUN", None::<&str>), ("EPICS_RS_RUN_X", None)])
+        {
+            return;
+        }
+        let shell = make_shell();
+        let run = |line: &str| {
+            let ran = matches!(shell.execute_line(line), Ok(CommandOutcome::Continue));
+            (ran, std::env::var("EPICS_RS_RUN").unwrap_or_default())
+        };
+        let set = "'epicsEnvSet EPICS_RS_RUN $(EPICS_RS_RUN_X)-$(EPICS_RS_RUN_Y=dflt)'";
+        assert_eq!(
+            run(&format!("iocshRun {set} \"EPICS_RS_RUN_X=7\"")),
+            (true, "7-dflt".into())
+        );
+        for line in [
+            format!("iocshRun {set}"),
+            format!("iocshCmd {set} \"EPICS_RS_RUN_X=8\""),
+        ] {
+            assert_eq!(run(&line), (false, "7-dflt".into()));
+        }
     }
 
     /// core commands `echo`, `pwd`, `date` are registered so a

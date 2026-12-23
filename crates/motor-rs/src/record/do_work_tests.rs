@@ -393,3 +393,42 @@ fn a_target_put_during_a_jog_backlash_moves_at_the_end_of_that_leg() {
     assert_eq!(axis.pass(), []);
     assert_eq!(axis.stopped(2.5), [Move(7.0)]);
 }
+
+#[test]
+fn a_relative_put_ends_a_jog_and_moves_from_its_end() {
+    for request in [
+        |axis: &mut Axis| axis.write("RLV", -1.0),
+        |axis: &mut Axis| axis.set("TWR", 1),
+    ] {
+        let mut axis = Axis::new();
+        axis.rec.ctrl.twv = 1.0;
+        axis.set("JOGF", 1);
+        assert_eq!(axis.pass(), [Jog]);
+        assert_eq!(axis.moving(2.0), []);
+        request(&mut axis);
+        assert_eq!(axis.pass(), [Stop]);
+        assert_eq!(axis.moving(2.5), []);
+        assert_eq!(axis.stopped(3.0), [Move(2.0)]);
+    }
+}
+
+#[test]
+fn a_relative_put_pending_at_a_stop_goes_with_the_motion() {
+    for request in [
+        |axis: &mut Axis| axis.write("RLV", 1.0),
+        |axis: &mut Axis| axis.set("TWF", 1),
+    ] {
+        let mut axis = Axis::to_five();
+        axis.rec.ctrl.twv = 1.0;
+        axis.set("SPMG", STOP);
+        request(&mut axis);
+        assert_eq!(axis.pass(), [Stop]);
+        assert_eq!(axis.moving(2.5), []);
+        assert_eq!(axis.stopped(3.0), []);
+        assert_eq!(axis.val(), 3.0);
+        axis.set("SPMG", GO);
+        assert_eq!(axis.pass(), []);
+        assert_eq!(axis.stopped(3.0), []);
+        assert_eq!(axis.pass(), []);
+    }
+}

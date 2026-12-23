@@ -31,11 +31,14 @@ impl MotorRecord {
             if self.button_sections(written, effects) {
                 return;
             }
-            self.collect_tweak();
+            self.collect_relative_and_raw();
         }
         // C 2237: Stop and Pause end the pass after the collection, so what
         // it folded waits in VAL and DVAL for Go or Move.
-        if self.collect_drive_fields() || !self.can_accept_command() {
+        if self.pos.val != self.internal.lval && self.collect_val() {
+            return;
+        }
+        if !self.can_accept_command() {
             return;
         }
         // C 2241. A put to a drive field has dropped DMOV (2591-2620), so a
@@ -784,20 +787,9 @@ impl MotorRecord {
             .extend(home.after_speeds(SpeedWrites::MOVE));
     }
 
-    /// Handle tweak (TWF/TWR).
     /// C tweak collection (motorRecord.cc:2167-2181): fold the latched
     /// tweak button(s) into VAL — `val += twv * (twf ? 1 : -1)`, TWF wins
-    /// when both are latched — and release BOTH buttons. The fold acts on
-    /// latched button STATE, not on the src that triggered the pass, so a
-    /// bare TWF/TWR put overtaken in `last_write` still lands. The VAL
-    /// change it makes is collect_drive_fields' (2204-2235).
-    #[inline(always)]
-    fn collect_tweak(&mut self) {
-        if self.ctrl.twf != 0 || self.ctrl.twr != 0 {
-            self.fold_tweak();
-        }
-    }
-
+    /// when both are latched — and release BOTH buttons.
     fn fold_tweak(&mut self) {
         let forward = self.ctrl.twf != 0;
         if std::mem::take(&mut self.ctrl.twf) != 0 {
@@ -1148,24 +1140,19 @@ impl MotorRecord {
         self.mark(m::HLM | m::LLM);
     }
 
-    /// C do_work collection after the tweak fold (2182-2235), the single
-    /// place a drive-field put cascades: RLV folds into VAL and RVAL
-    /// propagates to DVAL inside the closed-loop-bypassed else (1994),
-    /// then a VAL change either redefines the offset (SET with a variable
-    /// offset, 2206-2227) or propagates to DVAL. Returns true when the
-    /// redefinition ended the pass (C 2227 return), which C runs ahead of
-    /// the stop_or_pause return (2237).
+    /// C do_work's collection of the puts that act through another field
+    /// (2163-2198): TWF, TWR and RLV fold into VAL, RVAL becomes DVAL.
     #[inline(always)]
-    pub(super) fn collect_drive_fields(&mut self) -> bool {
-        if !self.closed_loop_dol_collection() {
-            if self.pos.rlv != self.internal.lrlv {
-                self.fold_rlv();
-            }
-            if self.pos.rval != self.internal.lrvl {
-                self.pos.dval = coordinate::raw_to_dial(self.pos.rval, self.conv.mres);
-            }
+    fn collect_relative_and_raw(&mut self) {
+        if self.ctrl.twf != 0 || self.ctrl.twr != 0 {
+            self.fold_tweak();
         }
-        self.pos.val != self.internal.lval && self.collect_val()
+        if self.pos.rlv != self.internal.lrlv {
+            self.fold_rlv();
+        }
+        if self.pos.rval != self.internal.lrvl {
+            self.pos.dval = coordinate::raw_to_dial(self.pos.rval, self.conv.mres);
+        }
     }
 
     fn fold_rlv(&mut self) {
@@ -1183,6 +1170,9 @@ impl MotorRecord {
         self.internal.lrlv = self.pos.rlv;
     }
 
+    /// C do_work's VAL section (2204-2235): a changed VAL redefines the
+    /// offset (SET with a variable offset), which ends the pass ahead of the
+    /// Stop and Pause return, or becomes DVAL. Returns whether it redefined.
     fn collect_val(&mut self) -> bool {
         self.mark(m::VAL);
         if self.conv.set != 0 && self.conv.igset == 0 && !self.conv.foff.is_frozen() {
@@ -1198,7 +1188,7 @@ impl MotorRecord {
     /// untouched), retranslate the user limits and RBV, sync LVAL, and
     /// complete on the spot — mip = MIP_DONE, dmov = TRUE, no
     /// controller command (LOAD_POS belongs to the Frozen/DVAL/RVAL
-    /// redefinition paths). Called only from collect_drive_fields.
+    /// redefinition paths).
     pub(crate) fn set_mode_redefine_val(&mut self, new_val: f64) {
         match coordinate::cascade_from_val(
             new_val,

@@ -516,11 +516,17 @@ pub struct InternalFields {
     pub ueip_posted: bool,
     /// The record's STAT is COMM_ALARM, as the last pass committed it and as
     /// a put finds it: what C `build_trans` reads in `do_work`, ahead of
-    /// `alarm_sub`, and in `special()`.
+    /// `alarm_sub`, and in `special()`. Not the alarm of `port_refused`,
+    /// which says nothing about the controller.
     pub comm_alarm: bool,
     /// This pass reads that the port's queue refused the record's last
     /// commands.
     pub refused: bool,
+    /// asynManager refused what the last pass sent: the pass ended the move
+    /// and raised COMM_ALARM.
+    pub port_refused: bool,
+    /// OFF as the last `load_pos` found it.
+    pub off_before_load: f64,
     /// The literal `DBE_VAL_LOG` posts `special()` and `process()` make
     /// themselves ([`m`]'s `PUT_*` and `POST_*` bits), drained by the put or
     /// the `monitor()` that follows.

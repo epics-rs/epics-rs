@@ -430,10 +430,10 @@ impl MotorRecord {
     /// One of init_controller's writes, sent as [`Self::send_special`] sends
     /// and returning once it ran where its port runs it then
     /// ([`CommandPort::send_init`](crate::device_support::CommandPort::send_init)).
-    /// Whether it ran.
+    /// Whether it is yet to run, which a refused one never does.
     pub(crate) fn send_init(&mut self, command: MotorCommand) -> bool {
         if self.port.is_none() {
-            return false;
+            return true;
         }
         let Ok(commands) = self.transaction(vec![command], false) else {
             return false;
@@ -1097,7 +1097,8 @@ impl Record for MotorRecord {
         if after {
             return Ok(());
         }
-        self.internal.comm_alarm = [common.stat, common.nsta].contains(&COMM_ALARM);
+        self.internal.comm_alarm =
+            !self.internal.port_refused && [common.stat, common.nsta].contains(&COMM_ALARM);
         field_access::check_loadpos(self, field)?;
         if common.disa == common.disv || common.disp != 0 {
             return Ok(());
@@ -1239,7 +1240,7 @@ impl Record for MotorRecord {
         self.alarm_sub(common);
         // No later alarm displaces an INVALID one: a COMM_ALARM nsta here
         // is the stat this pass commits.
-        self.internal.comm_alarm = common.nsta == COMM_ALARM;
+        self.internal.comm_alarm = !self.internal.port_refused && common.nsta == COMM_ALARM;
         // Past `comm_alarm`: a refusal is over once the port is enabled, and
         // the next command must reach the port to find that out.
         if self.internal.refused {
@@ -1264,6 +1265,11 @@ impl MotorRecord {
         // udf as-is, like C falling through the collection block.
         if let Some(undefined) = self.internal.dol_udf.take() {
             common.udf = undefined as u8;
+        }
+
+        // Ahead of the checks that return, and INVALID, so none displaces it.
+        if self.internal.port_refused {
+            rec_gbl_set_sevr(common, COMM_ALARM, AlarmSeverity::Invalid);
         }
 
         // C 3372-3376: an undefined VAL short-circuits every other check.

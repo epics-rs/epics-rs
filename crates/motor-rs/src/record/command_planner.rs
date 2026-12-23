@@ -768,6 +768,21 @@ impl MotorRecord {
         }
     }
 
+    /// A home or a jog put in a motion sends only the STOP it needs first
+    /// (HOMF|STOP, JOGF|STOP). Without that STOP the put is as refused as one
+    /// at rest, and what is left is a STOP put.
+    pub(super) fn drop_button_behind_stop(&mut self) {
+        const BUTTONS: MipFlags = MipFlags::HOMF
+            .union(MipFlags::HOMR)
+            .union(MipFlags::JOGF)
+            .union(MipFlags::JOGR);
+        if self.stat.mip.contains(MipFlags::STOP) && self.stat.mip.intersects(BUTTONS) {
+            self.stat.mip.remove(BUTTONS);
+            self.internal.queued_motion = None;
+            self.clear_buttons();
+        }
+    }
+
     /// Start homing.
     fn start_home(&mut self, forward: bool, effects: &mut ProcessEffects) {
         // C: if motor is moving, stop first then queue home for after stop.
@@ -1080,6 +1095,7 @@ impl MotorRecord {
             self.pos.rval = rval;
         }
         self.internal.lrvl = self.pos.rval;
+        self.internal.off_before_load = self.pos.off;
         if let Some(off) = variable_off {
             // C 3792-3800: adjust the offset to keep VAL and retranslate
             // the user limits.
@@ -1107,6 +1123,18 @@ impl MotorRecord {
         });
         // C sends GET_INFO after LOAD_POS (motorRecord.cc:3814-3816).
         effects.commands.push(MotorCommand::Poll);
+    }
+
+    /// The controller never got the position load_pos redefined: OFF is what
+    /// it was, and the drive fields take the readback once the axis rests. C
+    /// keeps the new OFF, and every later move goes to the wrong dial position.
+    pub(super) fn undo_load_pos(&mut self) {
+        self.pos.off = self.internal.off_before_load;
+        self.mark(m::OFF);
+        self.set_userlimits();
+        self.pos.rbv = coordinate::dial_to_user(self.pos.drbv, self.conv.dir, self.pos.off);
+        self.mark(m::RBV);
+        self.internal.pp = 1;
     }
 
     /// C do_work resolution block (motorRecord.cc:1937-1991): a runtime

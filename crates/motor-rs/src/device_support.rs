@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 
 use std::sync::Mutex;
 
+use asyn_rs::error::QueueRefusal;
 use asyn_rs::interfaces::motor::{AsynMotor, MotorStatus};
 
 use crate::device_state::*;
@@ -68,6 +69,8 @@ pub(crate) enum BuildError {
     Limit,
     /// The record's STAT is COMM_ALARM (devMotorAsyn.c:530-532).
     CommAlarm,
+    /// asynManager's `queueRequest` refused it (devMotorAsyn.c:641-648).
+    Queue,
 }
 
 /// The record dial limit a refusing device wrote, C `mr->dhlm` / `mr->dllm`.
@@ -838,7 +841,37 @@ impl CommandPort {
         if comm_alarm {
             return Err(BuildError::CommAlarm);
         }
+        if let Some(refusal) = self.queue_refusal() {
+            crate::poll_loop::refuse_queue(&self.trace, commands, &refusal);
+            return Err(BuildError::Queue);
+        }
         Ok(())
+    }
+
+    /// What `queueRequest` has against the axis's port and address
+    /// (asynManager.c:1538-1579). C parks a request for a disabled address
+    /// of a port that can block, and runs it once the address is enabled;
+    /// here it is refused as well, so that no axis starts by itself then.
+    fn queue_refusal(&self) -> Option<String> {
+        let (name, addr) = (self.trace.port(), self.trace.addr());
+        if name.is_empty() {
+            return None;
+        }
+        let handle = if self.trace.is_model2() {
+            crate::devices::drv_motor_asyn_port_handle(name)
+        } else {
+            crate::devices::controller_port_handle(name)
+        }?;
+        let port = handle.dp_cells(-1);
+        if !port.enabled() {
+            Some(QueueRefusal::PortDisabled(name).to_string())
+        } else if !port.connected() {
+            Some(QueueRefusal::PortNotConnected(name).to_string())
+        } else if !handle.dp_cells(addr).enabled() {
+            Some(format!("port {name}  or device {addr} not enabled"))
+        } else {
+            None
+        }
     }
 
     /// Send the pass's commands one transaction at a time, as its INIT_MSG
@@ -877,7 +910,7 @@ impl CommandPort {
     /// poller's thread serves the axis: C's port thread runs them whatever
     /// the poller does. motordevCom's are only queued (motordevCom.cc:
     /// 327-343), as are the writes to a poller not yet started, which has
-    /// no thread to run them. Whether they ran.
+    /// no thread to run them. Whether they are yet to run.
     pub(crate) fn send_init(&self, commands: Vec<MotorCommand>) -> bool {
         let served = !self.trace.is_model1()
             && !self.trace.is_motor_interface()
@@ -889,11 +922,11 @@ impl CommandPort {
             // init_record refuses a record with no card or signal before its
             // writes (motordevCom.cc:231-241), so none ends here.
             let _ = self.queue(commands, None);
-            return false;
+            return true;
         }
         let (ran, done) = Ran::new();
         let _ = self.queue(commands, Some(ran));
-        done.recv().is_ok()
+        done.recv().is_err()
     }
 
     /// [`Self::send`], telling `ran` once the poller has run the batch.
@@ -1141,7 +1174,7 @@ impl DeviceSupport for MotorDeviceSupport {
                 loaded = load;
                 for command in commands {
                     let position = matches!(command, MotorCommand::InitPosition { .. });
-                    if rec.send_init(command) && position {
+                    if !rec.send_init(command) && position {
                         loaded = None;
                     }
                 }

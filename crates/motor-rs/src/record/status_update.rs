@@ -66,13 +66,69 @@ impl MotorRecord {
             DelayRequest { id, duration: dur }
         });
 
+        let commands = self.transaction(effects.commands.clone(), true);
+        self.internal.port_refused = commands == Err(BuildError::Queue);
+        if self.internal.port_refused {
+            self.end_port_refused(&effects.commands);
+            // A target nothing was sent for does not start by itself either.
+            self.save_lasts();
+        }
         DeviceActions {
-            commands: self
-                .transaction(effects.commands.clone(), true)
-                .unwrap_or_default(),
+            commands: commands.unwrap_or_default(),
             force_poll: effects.request_poll,
             schedule_delay,
         }
+    }
+
+    /// The port refused `commands`, so no callback of theirs will end what
+    /// they were to begin. C leaves such a record with DMOV FALSE for good.
+    /// An axis in motion ends it by coming to rest.
+    fn end_port_refused(&mut self, commands: &[MotorCommand]) {
+        let refused = |test: fn(&MotorCommand) -> bool| commands.iter().any(test);
+        let asked = refused(|c| matches!(c, MotorCommand::Poll));
+        if asked && self.stat.stup == 2 {
+            self.stat.stup = 0;
+            self.mark(m::STUP);
+        }
+        if refused(|c| matches!(c, MotorCommand::SetPosition { .. })) {
+            self.undo_load_pos();
+        }
+        if refused(|c| matches!(c, MotorCommand::Stop { .. })) {
+            self.drop_button_behind_stop();
+        }
+        // The update after a limit switch leaves the stop to post-process, the
+        // one after DLY its ACK.
+        let mip = self.stat.mip;
+        let waits = asked
+            && self.stat.dmov == 0
+            && (mip.is_empty() && self.internal.pp != 0 || mip.contains(MipFlags::DELAY_ACK));
+        if self.stat.movn == 0 && (waits || refused(MotorCommand::starts_motion)) {
+            self.end_where_the_axis_rests();
+        }
+    }
+
+    /// A move keeps its target, as where maybeRetry gives up (motorRecord.cc:
+    /// 1059-1073); anything else takes the readback, as in postProcess
+    /// (827-849). A held button would start again by itself.
+    fn end_where_the_axis_rests(&mut self) {
+        const TARGETED: MipFlags = MipFlags::MOVE
+            .union(MipFlags::MOVE_BL)
+            .union(MipFlags::RETRY)
+            .union(MipFlags::JOG_BL1)
+            .union(MipFlags::JOG_BL2);
+        if self.stat.mip.intersects(TARGETED) || self.pos.val != self.internal.lval {
+            if (self.pos.dval - self.pos.drbv).abs() >= self.retry.rdbd {
+                self.retry.miss = 1;
+                self.mark(m::MISS);
+            }
+        } else {
+            self.take_readback();
+        }
+        self.internal.pp = 0;
+        self.clear_buttons();
+        self.stat.mip = MipFlags::empty();
+        self.mark(m::MIP);
+        self.finalize_motion();
     }
 
     /// Update readback positions from driver status. The runtime poll path

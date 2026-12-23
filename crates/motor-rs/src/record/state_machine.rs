@@ -110,15 +110,22 @@ impl MotorRecord {
             .union(MipFlags::MOVE_BL)
             .union(MipFlags::JOG_BL1)
             .union(MipFlags::JOG_BL2);
-        if self.links.omsl != 1 && !self.stat.mip.intersects(ON_TARGET) {
-            self.sync_positions();
-            self.mark(m::DIFF | m::RDIF);
+        if !self.stat.mip.intersects(ON_TARGET) {
+            self.take_readback();
         }
         let leg = self.start_next_leg(effects);
         self.save_lasts();
         self.stat.mip.remove(MipFlags::STOP);
         self.mark(m::MIP);
         leg
+    }
+
+    /// The drive fields of a record DOL does not drive follow the axis.
+    pub(super) fn take_readback(&mut self) {
+        if self.links.omsl != 1 {
+            self.sync_positions();
+            self.mark(m::DIFF | m::RDIF);
+        }
     }
 
     fn start_next_leg(&mut self, effects: &mut ProcessEffects) -> bool {

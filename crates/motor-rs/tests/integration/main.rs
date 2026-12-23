@@ -21,6 +21,7 @@ mod database_gate;
 mod db_files;
 mod dbstatic_dumps_list_motor;
 mod declared_variant_float_unsigned;
+mod disabled_port;
 mod dmov_monitor_after_unwatched_move;
 mod dol_at_init;
 mod done_pass_forwards_the_putf;

@@ -1932,6 +1932,13 @@ impl PortHandle {
         self.devices.connect_user(addr)
     }
 
+    /// The cells [`Self::connect_device`] answers, read without binding a
+    /// user: an address none is bound to has the port's, whose `enabled` its
+    /// device will start with.
+    pub fn dp_cells(&self, addr: i32) -> crate::port::DpCells {
+        self.devices.cells(addr)
+    }
+
     /// The port's announcement owner, which its exception lists hang off.
     #[cfg(feature = "epics")]
     pub(crate) fn announcer(&self) -> crate::port::ExceptionAnnouncer {
@@ -3476,6 +3483,7 @@ mod tests {
         );
         let (done_tx, done) = std_mpsc::channel();
         std::thread::spawn(move || {
+            assert!(handle.dp_cells(5).enabled(), "the port's, nobody bound");
             let dp = handle.connect_device(3);
             done_tx.send((handle, dp.enabled())).unwrap();
         });

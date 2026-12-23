@@ -29,6 +29,7 @@ use motor_rs::devices::{
 use motor_rs::trace::TraceUser;
 use tokio::sync::mpsc;
 
+use crate::common::PortTrace;
 use crate::common::own::OwnProcess;
 
 static MODEL1: DevSup = model1_device("devTestModel1", "TestModel1");
@@ -115,46 +116,6 @@ fn unpolled(user: TraceUser, subscribers: AxisSubscribers) -> MotorAxis {
         cmd_tx,
         subscribers,
     )
-}
-
-/// `port`'s trace, written to a fresh file from now on.
-struct Capture(std::path::PathBuf);
-
-impl Capture {
-    fn of(port: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("motor-out-{port}-{}", std::process::id()));
-        let file = std::fs::File::create(&path).unwrap();
-        PortManager::global()
-            .trace_manager()
-            .set_trace_file(Some(port), TraceFile::File(Arc::new(Mutex::new(file))));
-        Capture(path)
-    }
-
-    fn text(&self) -> String {
-        std::fs::read_to_string(&self.0).unwrap()
-    }
-
-    fn lines(&self) -> Vec<String> {
-        self.text().lines().map(str::to_owned).collect()
-    }
-
-    /// The lines once one ends with `want`; the io_intr pass that prints it
-    /// runs after the boot returns.
-    async fn until(&self, want: &str) -> Vec<String> {
-        let mut lines = Vec::new();
-        crate::common::wait_until(|| {
-            lines = self.lines();
-            lines.iter().any(|l| l.ends_with(want))
-        })
-        .await;
-        lines
-    }
-}
-
-impl Drop for Capture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
 }
 
 fn asyn(port: &str, addr: i32) -> TraceUser {
@@ -793,7 +754,7 @@ record(motor, "G:m") { field(DTYP, "TestModel1") field(OUT, "@asyn(X,0)") }
 async fn an_asyn_record_on_a_live_port_without_its_axis_is_kept() {
     register_controller_port(&open_owner(), "HOLE", 2, ()).unwrap();
     axis(asyn("HOLE", 0), 5.0);
-    let trace = Capture::of("HOLE");
+    let trace = PortTrace::of("HOLE", &[]);
     let db = boot(
         r##"
 record(motor, "H:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(HOLE,1)") field(MRES, "1") }
@@ -842,7 +803,7 @@ record(motor, "H:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(HOLE,1)") fiel
 #[tokio::test]
 async fn an_asyn_record_past_the_ports_axis_count_dies_at_init() {
     register_controller_port(&open_owner(), "SHORT", 2, ()).unwrap();
-    let trace = Capture::of("SHORT");
+    let trace = PortTrace::of("SHORT", &[]);
     let db = boot(
         r##"
 record(motor, "I:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(SHORT,2)") }
@@ -896,7 +857,10 @@ async fn an_asyn_record_on_a_port_with_no_motor_axes_dies_where_c_s_init_stops()
         1,
         InterfaceMask::COMMON.or(InterfaceMask::OCTET),
     );
-    let (not_motor, octet) = (Capture::of("NOTMOTOR"), Capture::of("OCTETONLY"));
+    let (not_motor, octet) = (
+        PortTrace::of("NOTMOTOR", &[]),
+        PortTrace::of("OCTETONLY", &[]),
+    );
     let db = boot(
         r##"
 record(motor, "J:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(NOTMOTOR,0)") }
@@ -924,7 +888,7 @@ record(motor, "K:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(OCTETONLY,0)")
 #[tokio::test]
 async fn a_model2_record_on_a_missing_axis_is_kept_with_the_drivers_message() {
     register_drv_motor_asyn_port("DRV2", 2, axisless_port("DRV2", 2)).unwrap();
-    let trace = Capture::of("DRV2");
+    let trace = PortTrace::of("DRV2", &[]);
     let db = boot(
         r##"
 record(motor, "J:m0") { field(DTYP, "asynMotor") field(OUT, "@asyn(DRV2,1)") }
@@ -1019,7 +983,7 @@ record(motor, "K:b") { field(DTYP, "asynMotor") field(OUT, "@asyn(TWIN,0)") fiel
 #[tokio::test]
 async fn a_record_on_a_missing_axis_is_initialised_without_a_process() {
     register_drv_motor_asyn_port("NOPASS", 2, axisless_port("NOPASS", 2)).unwrap();
-    let trace = Capture::of("NOPASS");
+    let trace = PortTrace::of("NOPASS", &[]);
     PortManager::global()
         .trace_manager()
         .set_trace_info_mask(Some("NOPASS"), TraceInfoMask::empty());

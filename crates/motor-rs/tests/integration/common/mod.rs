@@ -31,6 +31,9 @@ use motor_rs::flags::MstaFlags;
 
 pub mod held_move;
 pub mod own;
+mod port_trace;
+
+pub use port_trace::PortTrace;
 
 /// Reports every commanded position as reached, with the status bits a test
 /// raises.

@@ -3248,6 +3248,36 @@ pub(crate) fn build_trans_flow(
     }
 }
 
+/// devMotorAsyn's line for each of `commands` that asynManager would not
+/// queue for `refusal`: `build_trans`'s (devMotorAsyn.c:641-648), or
+/// init_controller's for its SyncIO writes.
+pub(crate) fn refuse_queue(trace: &MotorTrace, commands: &[MotorCommand], refusal: &str) {
+    for command in commands {
+        let function = driver_reason(trace, command).unwrap_or(0);
+        if MotorAsynMessage::of(command).is_none() {
+            dev_motor_asyn_reply(trace, command, function, Some(&refusal));
+            continue;
+        }
+        trace.print(
+            TraceMask::ERROR,
+            function,
+            format_args!(
+                "devMotorAsyn::build_trans: {} error calling queueRequest, {refusal}\n",
+                trace.record()
+            ),
+        );
+    }
+}
+
+/// `driverReasons[command]`, the port's function `cmd` writes.
+fn driver_reason(trace: &MotorTrace, cmd: &MotorCommand) -> Option<i32> {
+    if trace.is_model2() {
+        drv_motor_asyn_reason(cmd)
+    } else {
+        c_write(cmd).map(|(function, _)| function)
+    }
+}
+
 /// C `asynCallback`'s opening line for a record's `cmd`
 /// (devMotorAsyn.c:668-674), on the reason the port's write carries.
 fn async_callback_flow(trace: &MotorTrace, cmd: &MotorCommand) {
@@ -3936,15 +3966,9 @@ impl MissingAxis {
 /// [`execute_commands`] for a [`MissingAxis`]: every write fails before the
 /// driver prints anything, and devMotorAsyn reports it as for any failure.
 pub fn refuse_commands(trace: &MotorTrace, missing: MissingAxis, commands: &[MotorCommand]) {
-    let model2 = trace.is_model2();
     for command in commands {
-        let c = c_write(command);
-        let function = if model2 {
-            drv_motor_asyn_reason(command)
-        } else {
-            c.map(|(function, _)| function)
-        };
-        let method = match c {
+        let function = driver_reason(trace, command);
+        let method = match c_write(command) {
             Some((_, WriteValue::Int32(_))) => "writeInt32",
             _ => "writeFloat64",
         };

@@ -500,6 +500,11 @@ impl MotorCommand {
         )
     }
 
+    /// A move that begins a motion of the record's; a new jog speed does not.
+    pub(crate) fn starts_motion(&self) -> bool {
+        self.is_move() && !matches!(self, Self::JogVelocity { .. })
+    }
+
     /// Whether this command closes its C transaction: every INIT_MSG ..
     /// SEND_MSG in motorRecord.cc, and each of motordevCom.cc's init
     /// transactions (:326-376), carries one such command, after the speed

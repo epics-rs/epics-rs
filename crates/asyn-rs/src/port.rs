@@ -195,6 +195,13 @@ impl DeviceTable {
         }
     }
 
+    /// See [`crate::port_handle::PortHandle::dp_cells`].
+    pub(crate) fn cells(&self, addr: i32) -> DpCells {
+        dp_common_key(self.multi_device, addr)
+            .and_then(|addr| Some(self.devices.lock().get(&addr)?.cells.clone()))
+            .unwrap_or_else(|| self.port.clone())
+    }
+
     /// See [`ExceptionAnnouncer::add_user`].
     pub(crate) fn exception_callback_add<F>(&self, addr: i32, callback: F) -> ExceptionCallbackGuard
     where

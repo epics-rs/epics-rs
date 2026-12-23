@@ -44,6 +44,7 @@
 // suite (the cache, and a bare broadcast channel; never the upstream client).
 // The others take gate (3); see the comment on `manager_construct`.
 
+use std::borrow::Cow;
 #[cfg(tokio_backend)]
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -322,7 +323,7 @@ async fn property_monitor(channel: &CaChannel) -> CaResult<MonitorHandle> {
 }
 
 /// The `.pvlist` access-security identity (group + level) resolved for
-/// one shadow PV. Held behind an `Arc<ArcSwap<_>>` ([`PvAclCell`]) so it
+/// one shadow PV. Held in its [`PvAclCell`] so it
 /// is *mutable per-shadow-PV gateway metadata* rather than a value
 /// captured permanently in the read/write hook closures: a SIGUSR1
 /// `AS`/`PVL` reload that moves a still-admitted PV from one ASG/ASL to
@@ -361,11 +362,20 @@ impl PvAcl {
     }
 }
 
+/// What judges one shadow PV's clients: the groups and level its pvlist gives
+/// it and, of the same configuration, the policy that defines them and the
+/// `DENY FROM` rows. A hook takes all of it by one load.
+#[derive(Clone)]
+struct PvJudge {
+    acl: PvAcl,
+    under: Configuration,
+}
+
 /// Shared, hot-swappable per-PV ACL. The subscription record owns one
 /// `Arc`; the read/write hook closures each capture a clone and `load()`
 /// the current value, so a reload that calls `UpstreamManager::update_acl`
 /// is observed by both hooks without rebuilding them.
-type PvAclCell = Arc<ArcSwap<PvAcl>>;
+type PvAclCell = Arc<ArcSwap<PvJudge>>;
 
 /// The upstream channel of a name whose connect missed `connect_timeout`,
 /// still searching while the name's cache entry lives, as C's dead PV keeps
@@ -396,8 +406,7 @@ struct UpstreamSubscription {
     acl: PvAclCell,
     /// The `PvTask`, the shadow PV's lives and its upstream monitors, or the
     /// task following the gateway's own PV.
-    /// Aborted on drop (when the subscription is removed via
-    /// `unsubscribe`).
+    /// Aborted on drop.
     task: AbortOnDrop,
     /// The shadow PV the task registered last.
     shadow: Shadow,
@@ -1057,18 +1066,30 @@ pub(crate) struct Reloaded {
     pub(crate) pruned: usize,
 }
 
+#[cfg(tokio_backend)]
+struct Admitted {
+    by: PvListMatch,
+    acl: PvAcl,
+}
+
+#[cfg(tokio_backend)]
+impl Admitted {
+    fn on(pvlist: &PvList, name: &[u8], by: PvListMatch) -> Self {
+        Self {
+            acl: PvAcl::of(pvlist, name, &by),
+            by,
+        }
+    }
+}
+
 /// What [`UpstreamManager::conform`] did to a served name.
 #[cfg(tokio_backend)]
 pub(crate) enum Conformed {
     /// The pvlist no longer admits it: it is no longer served, and `ended`
     /// says whether a subscription served it.
     Pruned { ended: bool },
-    /// The pvlist admits it as `admitted`, `access` the change to its
-    /// ASG/ASL if they moved.
-    Kept {
-        access: Option<AccessChange>,
-        admitted: PvListMatch,
-    },
+    /// The pvlist admits it so, and that judges it.
+    Kept(PvListMatch),
     /// The pvlist maps the subscribed name to another upstream PV, its
     /// match: its subscription to the old one is gone, and a request for it
     /// subscribes the new one.
@@ -1193,7 +1214,7 @@ struct WriteHookEnv {
     read_only: bool,
     /// Live access security config (hot-reloadable, lock-free reads).
     access: Arc<AccessSlot>,
-    /// Live pvlist (hot-reloadable). Used for `DENY FROM host` checks.
+    /// Live pvlist (hot-reloadable).
     pvlist: Arc<ArcSwap<PvList>>,
     /// Optional put-event log.
     putlog: Option<Arc<PutLog>>,
@@ -1220,10 +1241,14 @@ struct WriteHookEnv {
 }
 
 impl WriteHookEnv {
-    /// The permit the gateway's policy gives `user@host` to write a PV the
-    /// pvlist admits as `acl`. A read-only gateway gives none (C
-    /// `setWriteAccess`, gateVc.cc:1620-1626), and with rules loaded none to
-    /// a client that never sent `CLIENT_NAME`.
+    fn configuration(&self) -> Configuration {
+        self.access.paired(&self.pvlist)
+    }
+
+    /// The permit `access`, the policy that judges the PV, gives `user@host`
+    /// to write a PV the pvlist admits as `acl`. A read-only gateway gives
+    /// none (C `setWriteAccess`, gateVc.cc:1620-1626), and with rules loaded
+    /// none to a client that never sent `CLIENT_NAME`.
     fn permit(
         &self,
         access: &AccessConfig,
@@ -1254,8 +1279,8 @@ impl WriteHookEnv {
         self.putlog.is_some() && self.putlog_scope == PutLogScope::AllWrites
     }
 
-    /// The rights a client is told: the policy's to the PV admitted as `acl`,
-    /// and `source`'s, the ones what serves the PV has.
+    /// The rights a client is told: those `judge` gives it to the PV, and
+    /// `source`'s, the ones what serves the PV has.
     ///
     /// A client told it may not write sends no put, and the CA server hands
     /// none on, so under [`Self::audits_every_write`] one that may read is
@@ -1263,17 +1288,18 @@ impl WriteHookEnv {
     /// One that may not read is not, since the CA server lets a writer read.
     fn rights(
         &self,
-        acl: &PvAcl,
+        judge: &PvJudge,
         user: &[u8],
         host: &[u8],
         source: AccessRights,
     ) -> AccessDecision {
-        let access = self.access.load();
+        let access = judge.under.policy.load();
         let read = source.read
-            && acl
+            && judge
+                .acl
                 .groups()
                 .all(|(asg, asl)| access.can_read(asg, asl, user, host));
-        let write = source.write && self.permit(&access, acl, user, host).is_some();
+        let write = source.write && self.permit(&access, &judge.acl, user, host).is_some();
         AccessDecision {
             read,
             write: write || (read && self.audits_every_write()),
@@ -2759,11 +2785,6 @@ pub struct UpstreamManager {
     /// whose channel every PUT / GET reuses, the channel its missed connect
     /// kept, or its running end.
     slots: Arc<Slots>,
-    /// Held by [`Self::reload`] while it stores a pvlist and conforms every
-    /// cached name to it, and by `subscribe_admitted` while it
-    /// conforms its name to the served list, so neither applies a list the
-    /// other has replaced.
-    conforming: tokio::sync::Mutex<()>,
     /// The gateway's own PVs, a stat or a control flag each, set once by
     /// [`Self::serve_own`]. No server serves this database: a client reaches
     /// one of them only through the shadow PV that follows it.
@@ -2810,7 +2831,7 @@ pub struct UpstreamManager {
     /// Test-only hold on the next PV's value monitor, likewise.
     #[cfg(test)]
     value_gate: parking_lot::Mutex<Option<epics_base_rs::runtime::sync::oneshot::Receiver<()>>>,
-    /// Test-only hold on the next lookup that waits for a reload to conform.
+    /// Test-only hold on the next lookup that a reload has overtaken.
     #[cfg(test)]
     conform_gate: parking_lot::Mutex<Option<Pause>>,
     /// Detachable handle that re-pushes `CA_PROTO_ACCESS_RIGHTS` to
@@ -2912,7 +2933,6 @@ impl UpstreamManager {
                 beacon_anomaly: cfg.beacon_anomaly,
                 unlogged: Arc::default(),
             },
-            conforming: tokio::sync::Mutex::new(()),
             own: std::sync::OnceLock::new(),
             connect_timeout: cfg.connect_timeout,
             metadata_seed_timeout: Duration::from_millis(500),
@@ -2969,6 +2989,11 @@ impl UpstreamManager {
         self.write_env.pvlist.load_full()
     }
 
+    /// The access policy its hooks judge by.
+    pub(super) fn access(&self) -> &Arc<AccessSlot> {
+        &self.write_env.access
+    }
+
     /// Number of active upstream subscriptions.
     pub fn subscription_count(&self) -> usize {
         let slots = self.slots.map.lock();
@@ -3012,12 +3037,15 @@ impl UpstreamManager {
         asg: Option<Vec<u8>>,
         asl: i32,
     ) -> BridgeResult<()> {
-        let acl = PvAcl {
-            asg,
-            asl,
-            limits: Vec::new(),
+        let judge = PvJudge {
+            acl: PvAcl {
+                asg,
+                asl,
+                limits: Vec::new(),
+            },
+            under: self.write_env.configuration(),
         };
-        match self.create(served_name, upstream_name, acl).await? {
+        match self.create(served_name, upstream_name, judge).await? {
             Created::Served => Ok(()),
             Created::OtherUpstream => Err(BridgeError::PutRejected(format!(
                 "served from another upstream: {}",
@@ -3031,7 +3059,7 @@ impl UpstreamManager {
         &self,
         served_name: &[u8],
         upstream_name: &[u8],
-        acl: PvAcl,
+        judge: PvJudge,
     ) -> BridgeResult<Created> {
         // `Limits` counts names, so none may be of any length: a search carries
         // up to 64 KB, and a missed name is held several times.
@@ -3117,7 +3145,7 @@ impl UpstreamManager {
 
         if let Some(own) = own {
             return self
-                .follow_own(turn, served_name, own, acl, &entry, attachments)
+                .follow_own(turn, served_name, own, judge, &entry, attachments)
                 .await;
         }
 
@@ -3216,7 +3244,7 @@ impl UpstreamManager {
         // record, so an `AS`/`PVL` reload that re-resolves this PV to a
         // new ASG/ASL is observed by every later read/write without
         // rebuilding the closures.
-        let acl: PvAclCell = Arc::new(ArcSwap::from_pointee(acl));
+        let acl: PvAclCell = Arc::new(ArcSwap::from_pointee(judge));
         let hook = build_write_hook(
             served_name.into(),
             upstream_name.to_string(),
@@ -3365,7 +3393,7 @@ impl UpstreamManager {
         turn: CreateTurn,
         served_name: &[u8],
         own: Arc<ProcessVariable>,
-        acl: PvAcl,
+        judge: PvJudge,
         entry: &RwLock<GwPvEntry>,
         attachments: Arc<Attachments>,
     ) -> BridgeResult<Created> {
@@ -3385,7 +3413,7 @@ impl UpstreamManager {
             pv.under_whole_name()
         };
         pv.set_metadata(own.metadata());
-        let acl: PvAclCell = Arc::new(ArcSwap::from_pointee(acl));
+        let acl: PvAclCell = Arc::new(ArcSwap::from_pointee(judge));
         guard_own(&pv, &own, acl.clone(), &self.write_env);
         pv.set_attach_hook(attachments.hook());
         let pv = turn
@@ -3428,8 +3456,8 @@ impl UpstreamManager {
         (held, release)
     }
 
-    /// Hold the next lookup that waits for a reload to conform, before it
-    /// waits: its arrival, and its release.
+    /// Hold the next lookup that a reload has overtaken, before it conforms
+    /// its name: its arrival, and its release.
     #[cfg(test)]
     pub(crate) fn hold_next_conform_wait(
         &self,
@@ -3463,29 +3491,15 @@ impl UpstreamManager {
         ((), ())
     }
 
-    /// Remove an upstream subscription and abort its task. Also
-    /// drops the corresponding shadow PV from the database so its
-    /// (now-stale) `WriteHook` — which captures the soon-to-be-aborted
-    /// upstream channel — cannot be invoked by a downstream client
-    /// that opened the channel before the eviction landed, and the cache
-    /// entry with it ([`Self::retire`]).
-    /// Mirrors C ca-gateway's `gatePvData::deactivate` cleanup.
-    ///
-    /// keyed by the *served* name — both the name's slot and the
-    /// shadow PV are registered under the downstream-facing name (alias
-    /// or real), so the `.pvlist` reload prune passes the served name it
-    /// reads from the cache. Whether it ended a subscription.
-    async fn unsubscribe(&self, served_name: &[u8]) -> bool {
-        self.release(served_name, None).await
-    }
-
     /// Take `served_name` out of `cache` with what its slot holds of an
     /// upstream other than `keep`, or of any, in one step under the cache
     /// lock: an entry leaves the cache only with the subscription it counts,
     /// so no name is served without its entry, and none outlives the
     /// subscription it counted into the next. A name whose create runs keeps
     /// its entry, that create's own conform judging it, and one whose end
-    /// runs is left to it.
+    /// runs is left to it. The shadow PV goes with the subscription, so no
+    /// client that opened it before calls its `WriteHook` over a channel about
+    /// to end, as C `gatePvData::deactivate`.
     fn retire(&self, cache: &mut PvCache, served_name: &[u8], keep: Option<&[u8]>) -> Retired {
         match self.slots.transition(served_name, Event::Release(keep)) {
             Step::End(turn, sub) => {
@@ -3498,23 +3512,6 @@ impl UpstreamManager {
             }
             Step::Wait(running) => Retired::Busy(Some(running)),
             _ => Retired::Busy(None),
-        }
-    }
-
-    /// Retire what `served_name` holds of an upstream other than `keep`, or
-    /// of any, with its cache entry, once a running end is over: whether it
-    /// ended a subscription.
-    async fn release(&self, served_name: &[u8], keep: Option<&[u8]>) -> bool {
-        loop {
-            let retired = self.retire(&mut *self.cache.write().await, served_name, keep);
-            match retired {
-                Retired::Ending(end) => {
-                    let _ = end.await;
-                    return true;
-                }
-                Retired::Busy(Some(running)) => over(running).await,
-                Retired::Gone | Retired::Busy(None) => return false,
-            }
         }
     }
 
@@ -3574,67 +3571,92 @@ impl UpstreamManager {
     /// diagnostics.
     pub fn asg_for(&self, served_name: &[u8]) -> Option<(Option<Vec<u8>>, i32)> {
         self.slots.live(served_name, |s| {
-            let acl = s.acl.load();
+            let acl = &s.acl.load().acl;
             (acl.asg.clone(), acl.asl)
         })
     }
 
-    /// Replace the live ASG/ASL for the still-admitted shadow PV keyed by
-    /// `served_name`: the change, if the subscription exists and its
-    /// identity actually changed, which tells already-connected clients
-    /// their rights when dropped.
+    /// Replace what judges the still-admitted shadow PV keyed by
+    /// `served_name`: the change, if the subscription exists and its groups,
+    /// level or policy actually changed, which tells already-connected
+    /// clients their rights when dropped.
     ///
     /// This is the owner of the per-PV ACL transition during an
-    /// `AS`/`PVL` reload: it stores a new `PvAcl` into the shared cell so
+    /// `AS`/`PVL` reload: it stores a new `PvJudge` into the shared cell so
     /// the read and write hooks — which `load()` it on every access —
-    /// immediately enforce the new group/level. Mirrors C ca-gateway
+    /// immediately enforce the new configuration. Mirrors C ca-gateway
     /// `gateServer::newAs` reinstalling the new `gateAsEntry` on each
     /// still-allowed PV (gateServer.cc:603-630). A reload folds the changes
     /// of its walk into one, one `asComputeAllAsg`-style recompute pass per
     /// reload rather than one broadcast per mutated PV.
-    fn update_acl(&self, served_name: &[u8], next: PvAcl) -> Option<AccessChange> {
+    fn update_acl(&self, served_name: &[u8], next: PvJudge) -> Option<AccessChange> {
         self.slots.live(served_name, |sub| {
-            if **sub.acl.load() == next {
-                return None;
-            }
+            let was = sub.acl.load_full();
+            let changed =
+                was.acl != next.acl || !Arc::ptr_eq(&was.under.policy, &next.under.policy);
             sub.acl.store(Arc::new(next));
-            Some(AccessChange(Some(self.access_notifier.clone())))
+            changed.then(|| AccessChange(Some(self.access_notifier.clone())))
         })?
     }
 
-    /// Bring the served name in line with `admitted`, `pvlist`'s host-less
-    /// match of it, the one rule for what a name maps to after a reload: a
+    /// Bring the served name in line with `admitted`, its host-less match on
+    /// `on`, the one rule for what a name maps to after a reload: a
     /// name the list no longer admits loses its subscription, shadow PV and
     /// cache entry, as C `gateServer::newAs` kills a PV the new list denies;
-    /// one it maps to another upstream PV loses what it held of the old one;
-    /// one it admits as it is takes the list's ASG/ASL ([`Self::update_acl`]).
+    /// one it maps to another upstream PV loses what it held of the old one,
+    /// and its next search connects it anew; one it admits as it is takes the
+    /// list's ASG/ASL and the policy that came with the list. `None` once a
+    /// reload has replaced `on`: what a later list admits is not judged by it.
     async fn conform(
         &self,
         served_name: &[u8],
-        pvlist: &PvList,
+        on: &Arc<PvList>,
         admitted: Option<PvListMatch>,
-    ) -> Conformed {
-        let Some(m) = admitted else {
-            let ended = self.unsubscribe(served_name).await;
-            return Conformed::Pruned { ended };
+    ) -> Option<Conformed> {
+        let admitted = admitted.map(|m| Admitted::on(on, served_name, m));
+        let ended = loop {
+            let (retired, changed) = {
+                let mut cache = self.cache.write().await;
+                let served = self.served_on(on)?;
+                self.conform_step(&mut cache, served_name, &served, admitted.as_ref())
+            };
+            drop(changed);
+            match retired {
+                Retired::Ending(end) => {
+                    let _ = end.await;
+                    break true;
+                }
+                Retired::Busy(Some(running)) => over(running).await,
+                Retired::Gone | Retired::Busy(None) => break false,
+            }
         };
-        if self.release_other_than(served_name, &m.resolved_name).await {
-            return Conformed::Retargeted(m);
-        }
-        Conformed::Kept {
-            access: self.update_acl(served_name, PvAcl::of(pvlist, served_name, &m)),
-            admitted: m,
-        }
+        Some(match admitted {
+            None => Conformed::Pruned { ended },
+            Some(now) if ended => Conformed::Retargeted(now.by),
+            Some(now) => Conformed::Kept(now.by),
+        })
     }
 
-    /// Drop what `served_name` holds of an upstream other than
-    /// `upstream_name`, with its cache entry: its parked channel, or its
-    /// subscription with the task and shadow PV that serve it. Whether it
-    /// held a subscription: a
-    /// parked channel only searched, so the name's next search connects it
-    /// anew, and a reload subscribes nothing for it, as C `newAs` does not.
-    async fn release_other_than(&self, served_name: &[u8], upstream_name: &[u8]) -> bool {
-        self.release(served_name, Some(upstream_name)).await
+    /// [`Self::conform`]'s step on the name and its cache entry. `served` is read
+    /// under the lock held on `cache`: no PV is created or judged under a
+    /// later one before that is released.
+    fn conform_step(
+        &self,
+        cache: &mut PvCache,
+        served_name: &[u8],
+        served: &Configuration,
+        admitted: Option<&Admitted>,
+    ) -> (Retired, Option<AccessChange>) {
+        let keep = admitted.map(|now| &*now.by.resolved_name);
+        let retired = self.retire(cache, served_name, keep);
+        let changed = admitted.and_then(|now| {
+            let judge = PvJudge {
+                acl: now.acl.clone(),
+                under: served.clone(),
+            };
+            self.update_acl(served_name, judge)
+        });
+        (retired, changed)
     }
 
     /// Serve the stat and control PVs `own` holds under every name the pvlist
@@ -3658,27 +3680,98 @@ impl UpstreamManager {
     /// its next search subscribes the new one: like `newAs`, a reload
     /// subscribes nothing.
     pub(crate) async fn reload(&self, pvlist: Arc<PvList>) -> Reloaded {
-        let mut reloaded = Reloaded::default();
-        let mut access = None;
-        {
-            let _order = self.conforming.lock().await;
-            self.write_env.pvlist.store(pvlist.clone());
-            let cached = self.cache.read().await.names();
-            for name in cached {
-                let admitted = MatchLane::ca_gateway()
+        let behind = self.behind(&pvlist).await;
+        self.write_env.pvlist.store(pvlist.clone());
+        self.conform_all(pvlist, behind).await
+    }
+
+    /// [`Self::reload`] with `access` replacing the policy in the same step
+    /// ([`AccessSlot::store_with`]).
+    pub(crate) async fn reload_with(&self, access: AccessConfig, pvlist: Arc<PvList>) -> Reloaded {
+        let behind = self.behind(&pvlist).await;
+        self.write_env
+            .access
+            .store_with(access, &self.write_env.pvlist, pvlist.clone())
+            .await;
+        self.conform_all(pvlist, behind).await
+    }
+
+    /// The cached names whose PV another list than `pvlist` judges, each with
+    /// its match on `pvlist`.
+    async fn behind(&self, pvlist: &Arc<PvList>) -> Vec<(RecordName, Option<Admitted>)> {
+        let cached = self.cache.read().await.names();
+        let mut behind = Vec::new();
+        for name in cached {
+            if self
+                .judged_on(&name)
+                .is_some_and(|on| !Arc::ptr_eq(&on, pvlist))
+            {
+                let now = MatchLane::ca_gateway()
                     .match_name(pvlist.clone(), &name, None)
                     .await;
-                match self.conform(&name, &pvlist, admitted).await {
-                    Conformed::Pruned { ended } => reloaded.pruned += usize::from(ended),
-                    Conformed::Kept { access: change, .. } => {
-                        access = AccessChange::fold(access, change);
-                    }
-                    Conformed::Retargeted(_) => {}
+                let now = now.map(|m| Admitted::on(pvlist, &name, m));
+                behind.push((name, now));
+            }
+        }
+        behind
+    }
+
+    /// Conform every cached name to the configuration just stored: the PVs
+    /// `behind` it, matched on its list before it was stored, then those
+    /// created since. Then the names that have no PV.
+    async fn conform_all(
+        &self,
+        mut on: Arc<PvList>,
+        mut behind: Vec<(RecordName, Option<Admitted>)>,
+    ) -> Reloaded {
+        let mut reloaded = Reloaded::default();
+        loop {
+            reloaded.pruned += self.give(&on, behind).await;
+            on = self.pvlist();
+            behind = self.behind(&on).await;
+            if behind.is_empty() {
+                break;
+            }
+        }
+        let cached = self.cache.read().await.names();
+        for name in cached {
+            if self.judged_on(&name).is_none()
+                && let Conformed::Pruned { ended: true } = self.conform_to_served(&name).await.1
+            {
+                reloaded.pruned += 1;
+            }
+        }
+        reloaded
+    }
+
+    /// [`Self::conform`] the PVs `matched` on `on` in one step, so that rights
+    /// a reload takes away last on none of them while another is matched or
+    /// ends, and tell the clients. How many it pruned, once their
+    /// subscriptions have ended.
+    async fn give(&self, on: &Arc<PvList>, matched: Vec<(RecordName, Option<Admitted>)>) -> usize {
+        let mut access = None;
+        let mut ends = Vec::new();
+        let mut pruned = 0;
+        {
+            let mut cache = self.cache.write().await;
+            let Some(served) = self.served_on(on) else {
+                return 0;
+            };
+            for (name, admitted) in matched {
+                let (retired, changed) =
+                    self.conform_step(&mut cache, &name, &served, admitted.as_ref());
+                access = AccessChange::fold(access, changed);
+                if let Retired::Ending(end) = retired {
+                    pruned += usize::from(admitted.is_none());
+                    ends.push(end);
                 }
             }
         }
         drop(access);
-        reloaded
+        for end in ends {
+            let _ = end.await;
+        }
+        pruned
     }
 
     /// Subscribe `name` as the pvlist served admits it, the one way in from
@@ -3699,12 +3792,14 @@ impl UpstreamManager {
     }
 
     /// Subscribe `name` upstream as `admitted`, its match on `admitted_on`,
-    /// resolves it, then conform it to the pvlist served if a reload has
-    /// replaced `admitted_on`, as that reload's walk may have run before this
-    /// subscription was there to see, or if another upstream serves it, as
-    /// only the served list says which one it maps to. The list the name is
-    /// served under, on which a requester's own host decides whether it is
-    /// answered; `None` if the name is not served.
+    /// resolves it, or as the pvlist served does if a reload has replaced
+    /// `admitted_on`: it is judged by a whole configuration, and only the
+    /// served one is to be had. Then conform it if a reload has replaced that,
+    /// as the reload's walk may have run before this subscription was there to
+    /// see, if the walk is still to come to it, or if another upstream serves
+    /// it, as only the served list says which one it maps to. The list the
+    /// name is served under, on which a requester's own host decides whether
+    /// it is answered; `None` if the name is not served.
     pub(crate) async fn subscribe_admitted(
         &self,
         admitted_on: &Arc<PvList>,
@@ -3714,25 +3809,60 @@ impl UpstreamManager {
         let (mut admitted_on, mut admitted) = (admitted_on.clone(), admitted);
         let mut name = RecordName::from(name);
         loop {
+            let under = self.write_env.configuration();
+            if !Arc::ptr_eq(&under.pvlist, &admitted_on) {
+                let now = MatchLane::ca_gateway()
+                    .match_name(under.pvlist.clone(), &name, None)
+                    .await;
+                let Some(now) = now else {
+                    return Ok(None);
+                };
+                (admitted_on, admitted) = (under.pvlist.clone(), now);
+            }
             if let Some(plain) = self.plain_own(&admitted_on, &name, &admitted).await {
                 (name, admitted) = plain;
             }
             let name = &*name;
-            let acl = PvAcl::of(&admitted_on, name, &admitted);
-            let created = self.create(name, &admitted.resolved_name, acl).await;
+            let judge = PvJudge {
+                acl: PvAcl::of(&admitted_on, name, &admitted),
+                under,
+            };
+            let created = self.create(name, &admitted.resolved_name, judge).await;
             let elsewhere = matches!(created, Ok(Created::OtherUpstream));
             let subscribed = created.map(|_| ());
-            let (served, conformed) = self.conform_to_served(&admitted_on, name, elsewhere).await;
+            let behind = !self.is_served(&admitted_on)
+                || self
+                    .judged_on(name)
+                    .is_some_and(|on| !Arc::ptr_eq(&on, &admitted_on));
+            if !elsewhere && !behind {
+                return subscribed.map(|()| Some(admitted_on));
+            }
+            let (served, conformed) = self.conform_to_served(name).await;
             match conformed {
-                Some(Conformed::Pruned { .. }) => return subscribed.map(|()| None),
-                Some(Conformed::Retargeted(m)) => (admitted_on, admitted) = (served, m),
-                Some(Conformed::Kept { admitted: now, .. }) if elsewhere => {
+                Conformed::Pruned { .. } => return subscribed.map(|()| None),
+                Conformed::Retargeted(m) => (admitted_on, admitted) = (served, m),
+                Conformed::Kept(now) if elsewhere => {
                     (admitted_on, admitted) = (served, now);
                 }
-                Some(Conformed::Kept { .. }) => return subscribed.map(|()| Some(served)),
-                None => return subscribed.map(|()| Some(served)),
+                Conformed::Kept(_) => return subscribed.map(|()| Some(served)),
             }
         }
+    }
+
+    fn is_served(&self, pvlist: &Arc<PvList>) -> bool {
+        Arc::ptr_eq(&self.write_env.pvlist.load(), pvlist)
+    }
+
+    fn served_on(&self, pvlist: &Arc<PvList>) -> Option<Configuration> {
+        let served = self.write_env.configuration();
+        Arc::ptr_eq(&served.pvlist, pvlist).then_some(served)
+    }
+
+    /// The pvlist of the configuration that judges the PV `name` is served by,
+    /// if it is.
+    fn judged_on(&self, name: &[u8]) -> Option<Arc<PvList>> {
+        self.slots
+            .live(name, |sub| sub.acl.load().under.pvlist.clone())
     }
 
     /// `name` without its modifiers and `pvlist`'s match of that, if both
@@ -3756,53 +3886,57 @@ impl UpstreamManager {
             .map(|m| (plain.into(), m))
     }
 
-    /// The entry `name` is served from: its own, or that of the PV of the
-    /// gateway's own [`Self::plain_own`] serves it by.
-    pub(crate) async fn entry_serving(&self, name: &[u8]) -> Option<Arc<RwLock<GwPvEntry>>> {
+    /// The entry `name` is served from, and the name that has it: its own, or
+    /// that of the PV of the gateway's own [`Self::plain_own`] serves it by.
+    async fn entry_serving<'a>(
+        &self,
+        name: &'a [u8],
+    ) -> Option<(Cow<'a, [u8]>, Arc<RwLock<GwPvEntry>>)> {
         let cache = self.cache.read().await;
         if let Some(entry) = cache.get(name) {
-            return Some(entry);
+            return Some((name.into(), entry));
         }
-        let entry = cache.get(parse_channel_name(name).record_path)?;
+        let plain = parse_channel_name(name).record_path;
+        let entry = cache.get(&plain)?;
         drop(cache);
         let own = entry.read().await.follows_own;
-        own.then_some(entry)
+        own.then_some((plain.into(), entry))
     }
 
-    /// Conform `name` to the pvlist served, unless that is `admitted_on` and
-    /// the name is not served from `elsewhere`: the list, and what
-    /// conforming did, if it was done.
-    async fn conform_to_served(
-        &self,
-        admitted_on: &Arc<PvList>,
-        name: &[u8],
-        elsewhere: bool,
-    ) -> (Arc<PvList>, Option<Conformed>) {
-        loop {
-            let served = self.write_env.pvlist.load_full();
-            if !elsewhere && Arc::ptr_eq(&served, admitted_on) {
-                return (served, None);
-            }
-            let now = MatchLane::ca_gateway()
-                .match_name(served.clone(), name, None)
-                .await;
-            let _order = self.conforming.lock().await;
-            if Arc::ptr_eq(&self.write_env.pvlist.load(), &served) {
-                return (served.clone(), Some(self.conform(name, &served, now).await));
-            }
-        }
-    }
-
-    /// Wait out the reload that replaced `admitted_on`, if one did: it
-    /// stores its list and prunes under [`Self::conforming`], so a lookup
-    /// admitted on the replaced list judges the cache after the prune.
-    pub(crate) async fn conformed_after(&self, admitted_on: &Arc<PvList>) {
-        if Arc::ptr_eq(&self.write_env.pvlist.load(), admitted_on) {
-            return;
+    /// Whether `name`, admitted on `admitted_on`, is served by a PV judged by
+    /// that list's configuration and in an existent upstream state. `None`
+    /// when a reload has overtaken the lookup: `name` is then conformed to the
+    /// list served, on which it is to be admitted again.
+    pub(crate) async fn serves(&self, name: &[u8], admitted_on: &Arc<PvList>) -> Option<bool> {
+        let Some((name, entry)) = self.entry_serving(name).await else {
+            return Some(false);
+        };
+        // A name still being created is judged on none yet: its create conforms
+        // it (`subscribe_admitted`).
+        let judged_so = self
+            .judged_on(&name)
+            .is_none_or(|on| Arc::ptr_eq(&on, admitted_on));
+        if judged_so && self.is_served(admitted_on) {
+            return Some(entry.read().await.state().is_existent());
         }
         #[cfg(test)]
         pause(&self.conform_gate).await;
-        drop(self.conforming.lock().await);
+        self.conform_to_served(&name).await;
+        None
+    }
+
+    /// Conform `name` to the configuration served: its pvlist, and what
+    /// conforming did.
+    async fn conform_to_served(&self, name: &[u8]) -> (Arc<PvList>, Conformed) {
+        loop {
+            let served = self.pvlist();
+            let now = MatchLane::ca_gateway()
+                .match_name(served.clone(), name, None)
+                .await;
+            if let Some(conformed) = self.conform(name, &served, now).await {
+                return (served, conformed);
+            }
+        }
     }
 
     /// C `connectCleanup` + `inactiveDeadCleanup` (gateServer.cc): each
@@ -4118,16 +4252,15 @@ impl ClientWrite {
     }
 
     /// Refuse the write as C `write()`'s S_cas_noWrite (gateVc.cc:1463)
-    /// unless the pvlist's `DENY FROM` rows and [`WriteHookEnv::permit`]
-    /// allow it to the served name.
+    /// unless the `DENY FROM` rows and [`WriteHookEnv::permit`] of what
+    /// judges the PV allow it to the served name.
     async fn admit(&self) -> Result<(), DbStatus> {
         let WriteTarget { acl, env, .. } = &*self.target;
         let permit = {
-            // Before the rules: a reload stores it after them, and a new group
-            // unknown to the old rules would be judged as DEFAULT.
-            let acl = acl.load();
-            env.permit(&env.access.load(), &acl, &self.ctx.user, &self.ctx.host)
-                .filter(|_| !self.host_denied())
+            let judge = acl.load();
+            let (user, host) = (&self.ctx.user, &self.ctx.host);
+            env.permit(&judge.under.policy.load(), &judge.acl, user, host)
+                .filter(|_| !self.host_denied(&judge.under.pvlist))
         };
         let Some(permit) = permit else {
             env.stats.record_readonly_reject();
@@ -4139,12 +4272,14 @@ impl ClientWrite {
         Ok(())
     }
 
-    /// Whether a `DENY FROM` row bars the writer from the served name. The
-    /// identity is the socket, never `ctx.host`, which is what the client
-    /// claims in CA `HOST_NAME`, as C (`gateServer.cc:1523-1530`): a claimed
-    /// name would let a client pick the row applied to it. A blacklist cannot
-    /// be shown not to apply to a peer that does not parse, so it bars it.
-    fn host_denied(&self) -> bool {
+    /// Whether a `DENY FROM` row bars the writer from the served name: one of
+    /// `judging`, the list that judges the PV, or of a list served since that
+    /// is yet to reach it. The identity is the socket, never `ctx.host`,
+    /// which is what the client claims in CA `HOST_NAME`, as C
+    /// (`gateServer.cc:1523-1530`): a claimed name would let a client pick
+    /// the row applied to it. A blacklist cannot be shown not to apply to a
+    /// peer that does not parse, so it bars it.
+    fn host_denied(&self, judging: &Arc<PvList>) -> bool {
         let Some(policy_host) = PolicyHost::from_peer_str(&self.ctx.peer) else {
             tracing::warn!(
                 peer = %self.ctx.peer, pv = %self.target.pv_name,
@@ -4155,7 +4290,9 @@ impl ClientWrite {
         let WriteTarget {
             served_name, env, ..
         } = &*self.target;
-        env.pvlist.load().is_host_denied(served_name, &policy_host)
+        let served = env.pvlist.load();
+        judging.is_host_denied(served_name, &policy_host)
+            || (!Arc::ptr_eq(&served, judging) && served.is_host_denied(served_name, &policy_host))
     }
 
     /// The upstream outcome of the write, for the put log and the put count.
@@ -4658,6 +4795,14 @@ mod tests {
         }
     }
 
+    /// What judges a PV the pvlist of `env` admits as `acl`.
+    fn judged(env: &WriteHookEnv, acl: PvAcl) -> PvJudge {
+        PvJudge {
+            acl,
+            under: env.configuration(),
+        }
+    }
+
     /// Boundary coverage for the put-audit `old=` source
     /// ([`cached_old_for_audit`]): cache miss, entry-without-snapshot, and
     /// entry-with-snapshot. Mirrors C ca-gateway's `?` for a NULL
@@ -4870,14 +5015,15 @@ ASG(DEFAULT) {
         ));
         let upstream_write = Arc::new(AtomicBool::new(true));
         let upstream_read = Arc::new(AtomicBool::new(true));
-        let acl = Arc::new(ArcSwap::from_pointee(PvAcl {
+        let env = env_with(access);
+        let acl = PvAcl {
             asg: Some(b"DEFAULT".to_vec()),
             asl: 0,
             ..PvAcl::default()
-        }));
+        };
         let hook = build_access_hook(
-            acl,
-            env_with(access),
+            Arc::new(ArcSwap::from_pointee(judged(&env, acl))),
+            env,
             upstream_flags(&upstream_write, &upstream_read),
         );
 
@@ -4907,10 +5053,10 @@ ASG(DEFAULT) {
         let access = Arc::new(AccessSlot::new(AccessConfig::allow_all()));
         let upstream_write = Arc::new(AtomicBool::new(true));
         let upstream_read = Arc::new(AtomicBool::new(true));
-        let acl = Arc::new(ArcSwap::from_pointee(PvAcl::default()));
+        let env = env_with(access);
         let hook = build_access_hook(
-            acl,
-            env_with(access),
+            Arc::new(ArcSwap::from_pointee(judged(&env, PvAcl::default()))),
+            env,
             upstream_flags(&upstream_write, &upstream_read),
         );
         let d = hook(b"anyone", b"anywhere");
@@ -4947,7 +5093,7 @@ ASG(DEFAULT) {
                     putlog_scope: scope,
                     ..env_with(Arc::new(AccessSlot::new(access)))
                 };
-                let acl = Arc::new(ArcSwap::from_pointee(PvAcl::default()));
+                let acl = Arc::new(ArcSwap::from_pointee(judged(&env, PvAcl::default())));
                 let decision = build_access_hook(acl, env, move || upstream)(b"u", b"h");
                 assert_eq!(
                     (decision.read, decision.write),
@@ -4968,10 +5114,10 @@ ASG(DEFAULT) {
         let access = Arc::new(AccessSlot::new(AccessConfig::allow_all()));
         let upstream_write = Arc::new(AtomicBool::new(false));
         let upstream_read = Arc::new(AtomicBool::new(true));
-        let acl = Arc::new(ArcSwap::from_pointee(PvAcl::default()));
+        let env = env_with(access);
         let hook = build_access_hook(
-            acl,
-            env_with(access),
+            Arc::new(ArcSwap::from_pointee(judged(&env, PvAcl::default()))),
+            env,
             upstream_flags(&upstream_write, &upstream_read),
         );
 
@@ -4999,10 +5145,10 @@ ASG(DEFAULT) {
         let access = Arc::new(AccessSlot::new(AccessConfig::allow_all()));
         let upstream_write = Arc::new(AtomicBool::new(true));
         let upstream_read = Arc::new(AtomicBool::new(false));
-        let acl = Arc::new(ArcSwap::from_pointee(PvAcl::default()));
+        let env = env_with(access);
         let hook = build_access_hook(
-            acl,
-            env_with(access),
+            Arc::new(ArcSwap::from_pointee(judged(&env, PvAcl::default()))),
+            env,
             upstream_flags(&upstream_write, &upstream_read),
         );
 
@@ -5042,14 +5188,16 @@ ASG(NewGroup) {
         ));
         let upstream_write = Arc::new(AtomicBool::new(true));
         let upstream_read = Arc::new(AtomicBool::new(true));
-        let acl = Arc::new(ArcSwap::from_pointee(PvAcl {
-            asg: Some(b"OldGroup".to_vec()),
+        let env = env_with(access);
+        let group = |asg: &[u8]| PvAcl {
+            asg: Some(asg.to_vec()),
             asl: 1,
             ..PvAcl::default()
-        }));
+        };
+        let acl = Arc::new(ArcSwap::from_pointee(judged(&env, group(b"OldGroup"))));
         let hook = build_access_hook(
             acl.clone(),
-            env_with(access),
+            env.clone(),
             upstream_flags(&upstream_write, &upstream_read),
         );
 
@@ -5058,11 +5206,7 @@ ASG(NewGroup) {
         assert!(!hook(b"bob", b"h").read, "OldGroup denies bob READ");
 
         // Simulate the reload: swap the live ACL cell the hook holds.
-        acl.store(Arc::new(PvAcl {
-            asg: Some(b"NewGroup".to_vec()),
-            asl: 1,
-            ..PvAcl::default()
-        }));
+        acl.store(Arc::new(judged(&env, group(b"NewGroup"))));
 
         // The same hook now computes against NewGroup: rights flip.
         assert!(
@@ -5122,9 +5266,12 @@ ASG(NewGroup) {
         );
 
         // Reload moves the still-admitted PV to a new ASG/ASL.
-        let new_group = || PvAcl {
-            asg: Some(b"NewGroup".to_vec()),
-            ..PvAcl::default()
+        let new_group = || {
+            let acl = PvAcl {
+                asg: Some(b"NewGroup".to_vec()),
+                ..PvAcl::default()
+            };
+            judged(&mgr.write_env, acl)
         };
         assert!(
             mgr.update_acl(name.as_bytes(), new_group()).is_some(),
@@ -5742,6 +5889,167 @@ ASG(NewGroup) {
             (true, false),
             "the shut gate never revoked WRITE"
         );
+
+        mgr.shutdown().await;
+    }
+
+    /// A client already connected is told the rights a reload of both files
+    /// gives it, also when the pvlist leaves its PV in the group it was in.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reload_of_both_files_tells_a_connected_client_its_new_rights() {
+        let Some([up, down]) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
+            return;
+        };
+        let (_upstream, mgr, _client, _channel, mut events) = gateway_enforcing(
+            [up, down],
+            "ASG(DEFAULT) { RULE(1,READ) }",
+            &[("AS:pv", 1.0)],
+            "AS:pv",
+        )
+        .await;
+        assert_eq!(next_rights(&mut events).await, (true, false));
+
+        let list = || {
+            let list = "GW:served ALIAS AS:pv\n";
+            Arc::new(crate::pvlist::parse_pvlist(list, super::super::PVLIST_SYNTAX).unwrap())
+        };
+        mgr.reload(list()).await;
+        let group = mgr.asg_for(b"GW:served");
+        // The two steps of `reload_with`: the policy's watcher tells clients
+        // too, but maybe before the PV is given the new policy.
+        mgr.access()
+            .store_with(AccessConfig::allow_all(), &mgr.write_env.pvlist, list())
+            .await;
+        let under = mgr.write_env.configuration();
+        let admitted = under.pvlist.match_name("GW:served").expect("admitted");
+        let acl = PvAcl::of(&under.pvlist, b"GW:served", &admitted);
+        let told = mgr.update_acl(b"GW:served", PvJudge { acl, under });
+        assert!(told.is_some(), "the reload tells no client");
+        drop(told);
+        assert_eq!(mgr.asg_for(b"GW:served"), group);
+        while next_rights(&mut events).await != (true, true) {}
+
+        mgr.shutdown().await;
+    }
+
+    /// A right a reload takes from a PV is gone, and its client told, while the
+    /// reload still waits for the end of another it prunes; and a conform begun
+    /// on the list it replaced does not give it back.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_right_a_reload_takes_away_outlasts_neither_a_prune_nor_an_older_conform() {
+        let Some([up, down]) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
+            return;
+        };
+        let (_upstream, mgr, _client, _channel, mut events) = gateway_enforcing(
+            [up, down],
+            "ASG(DEFAULT) { RULE(1,WRITE) } ASG(Shown) { RULE(1,READ) }",
+            &[("AS:pv", 1.0), ("AS:gone", 1.0)],
+            "AS:pv",
+        )
+        .await;
+        assert_eq!(next_rights(&mut events).await, (true, true));
+        mgr.ensure_subscribed(b"GW:gone", b"AS:gone", None, 0)
+            .await
+            .expect("the upstream hosts it");
+        let list = |list: &str| {
+            Arc::new(crate::pvlist::parse_pvlist(list, super::super::PVLIST_SYNTAX).unwrap())
+        };
+        let both = list("GW:served ALIAS AS:pv\nGW:gone ALIAS AS:gone\n");
+        assert_eq!(mgr.reload(both).await.pruned, 0);
+        let older = mgr.pvlist();
+
+        let mgr = Arc::new(mgr);
+        let (ending, end) = mgr.hold_next_end();
+        let reload = tokio::spawn({
+            let mgr = mgr.clone();
+            let shown = list("GW:served ALIAS AS:pv Shown 1\n");
+            async move { mgr.reload(shown).await }
+        });
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, ending)
+            .await
+            .expect("the reload ends the PV it prunes")
+            .expect("the hold is kept");
+        assert_eq!(next_rights(&mut events).await, (true, false));
+        assert!(!reload.is_finished());
+        end.send(()).unwrap();
+        assert_eq!(reload.await.unwrap().pruned, 1);
+
+        let admitted = older.match_name("GW:served");
+        mgr.conform(b"GW:served", &older, admitted).await;
+        assert_eq!(
+            mgr.asg_for(b"GW:served"),
+            Some((Some(b"Shown".to_vec()), 1))
+        );
+
+        mgr.shutdown().await;
+    }
+
+    /// A conform to a list that denies a PV, overtaken by a reload that admits
+    /// it, ends no PV served under the later list: not from its wait for the
+    /// cache, nor from its wait for the end of the PV the first list denied.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conform_overtaken_by_a_reload_ends_no_pv_that_admits() {
+        let Some([up, down]) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
+            return;
+        };
+        let (_upstream, mgr, ..) = gateway_enforcing(
+            [up, down],
+            "ASG(DEFAULT) { RULE(1,WRITE) }",
+            &[("AS:pv", 1.0)],
+            "AS:pv",
+        )
+        .await;
+        let list = |list: &str| {
+            Arc::new(crate::pvlist::parse_pvlist(list, super::super::PVLIST_SYNTAX).unwrap())
+        };
+        let (denies, admits) = ("Other ALLOW\n", "GW:served ALIAS AS:pv\n");
+
+        mgr.write_env.pvlist.store(list(denies));
+        let served = mgr.pvlist();
+        let cache = mgr.cache.write().await;
+        let mut waiting = std::pin::pin!(mgr.conform(b"GW:served", &served, None));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        mgr.write_env.pvlist.store(list(admits));
+        drop(cache);
+        assert!(waiting.await.is_none());
+        let pruning = vec![(RecordName::from("GW:served"), None)];
+        assert_eq!(mgr.give(&served, pruning).await, 0);
+        assert!(mgr.asg_for(b"GW:served").is_some(), "the PV is gone");
+
+        let (ending, end) = mgr.hold_next_end();
+        let reload = async {
+            assert_eq!(mgr.reload(list(denies)).await.pruned, 1);
+        };
+        let overtaken = async {
+            ending.await.expect("the reload ends the PV it prunes");
+            let served = mgr.pvlist();
+            let mut waiting = Box::pin(mgr.conform(b"GW:served", &served, None));
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            mgr.write_env.pvlist.store(list(admits));
+            end.send(()).unwrap();
+            mgr.ensure_subscribed(b"GW:served", b"AS:pv", None, 0)
+                .await
+                .expect("the upstream hosts it");
+            assert!(waiting.await.is_none());
+        };
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            tokio::join!(reload, overtaken)
+        })
+        .await
+        .expect("neither waits for the other");
+        assert!(mgr.asg_for(b"GW:served").is_some(), "the PV is gone");
 
         mgr.shutdown().await;
     }
@@ -9332,7 +9640,15 @@ ASG(NewGroup) {
         let (arrived, release) = Pause::arm(&mgr.slots.end_gate);
         let releasing = tokio::spawn({
             let mgr = mgr.clone();
-            async move { mgr.release_other_than(b"Alias", b"New:pv").await }
+            async move {
+                let moved = PvListMatch {
+                    resolved_name: RecordName::from("New:pv"),
+                    asg: None,
+                    asl: 0,
+                    is_alias: true,
+                };
+                mgr.conform(b"Alias", &mgr.pvlist(), Some(moved)).await
+            }
         });
         arrived.await.expect("the old subscription's task ended");
         assert!(old.is_destroyed(), "the old shadow PV is still registered");
@@ -9345,7 +9661,10 @@ ASG(NewGroup) {
         })
         .await;
         let _ = release.send(());
-        assert!(releasing.await.expect("the release ran"), "it held one");
+        assert!(matches!(
+            releasing.await.expect("the release ran"),
+            Some(Conformed::Retargeted(_))
+        ));
         create
             .await
             .expect("the create ran")
@@ -9513,7 +9832,7 @@ ASG(NewGroup) {
         };
         assert!(matches!(
             mgr.conform(b"Alias", &mgr.pvlist(), Some(moved.clone())).await,
-            Conformed::Kept { access: None, admitted } if admitted == moved
+            Some(Conformed::Kept(admitted)) if admitted == moved
         ));
         assert!(
             mgr.slots.map.lock().is_empty(),
@@ -9625,9 +9944,10 @@ ASG(NewGroup) {
         )
         .expect("a pvlist");
         let moved = pvlist.match_name(b"GW:alias");
+        mgr.write_env.pvlist.store(Arc::new(pvlist));
         assert!(matches!(
-            mgr.conform(b"GW:alias", &pvlist, moved).await,
-            Conformed::Retargeted(_)
+            mgr.conform(b"GW:alias", &mgr.pvlist(), moved).await,
+            Some(Conformed::Retargeted(_))
         ));
         assert!(
             mgr.cache.read().await.get("GW:alias").is_none(),
@@ -12086,7 +12406,10 @@ ASG(NewGroup) {
                         let sub = UpstreamSubscription {
                             upstream: UPSTREAMS[upstream].into(),
                             channel: Some(channel),
-                            acl: Arc::new(ArcSwap::from_pointee(PvAcl::default())),
+                            acl: Arc::new(ArcSwap::from_pointee(judged(
+                                &dummy_env(),
+                                PvAcl::default(),
+                            ))),
                             task: AbortOnDrop(self.slots.reactor.spawn(std::future::pending())),
                             shadow: shadow.clone(),
                             attachments: self.attachments.clone(),

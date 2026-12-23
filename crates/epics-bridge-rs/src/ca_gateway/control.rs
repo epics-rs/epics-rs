@@ -793,8 +793,8 @@ mod tests {
             std::fs::write(&pvlist, format!(".* ALLOW\n{deny}")).unwrap();
             for trigger in [ControlTrigger::NewAs, ControlTrigger::CommandFile] {
                 for together in [true, false] {
-                    // One blocking thread, so a held one holds every host
-                    // lookup of a pvlist.
+                    // One blocking thread, so a held one holds the read of a
+                    // pvlist and its host lookups.
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .max_blocking_threads(1)

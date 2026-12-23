@@ -19,7 +19,9 @@ use std::sync::atomic::Ordering;
 
 use arc_swap::ArcSwap;
 #[cfg(tokio_backend)]
-use epics_base_rs::{error::CaError, server::access_security::read_acf};
+use epics_base_rs::{
+    error::CaError, runtime::background::facility, server::access_security::read_acf,
+};
 use tokio::sync::RwLock;
 
 #[cfg(tokio_backend)]
@@ -49,7 +51,8 @@ pub enum GatewayCommand {
     ReportAccess,
     /// Reload access security file (.access) AND the pvlist, evicting
     /// now-denied PVs — matches C `gateServer::newAs`'s
-    /// `reInitialize(accessFile, listFile)`.
+    /// `reInitialize(accessFile, listFile)`. The two take effect as one, and
+    /// with either unreadable or broken neither does.
     ReloadAccess,
     /// Reload PV list (.pvlist) only. Rust extension; C has no such
     /// standalone command (its `AS` reloads both).
@@ -134,13 +137,18 @@ struct Parts {
 #[cfg(tokio_backend)]
 impl Parts {
     fn add(&mut self, part: &str, done: BridgeResult<String>) {
-        match done {
-            Ok(output) => self.output.push_str(&output),
-            Err(e) => {
-                tracing::error!(part, error = %e, "ca-gateway-rs: command part failed");
-                self.failed.get_or_insert(e);
-            }
+        if let Some(output) = self.done(part, done) {
+            self.output.push_str(&output);
         }
+    }
+
+    /// What `part` came to, unless it failed.
+    fn done<T>(&mut self, part: &str, done: BridgeResult<T>) -> Option<T> {
+        done.map_err(|e| {
+            tracing::error!(part, error = %e, "ca-gateway-rs: command part failed");
+            self.failed.get_or_insert(e);
+        })
+        .ok()
     }
 
     /// The parts' output, or the first failure, the output then logged.
@@ -204,9 +212,10 @@ impl CommandHandler {
     /// Attach the upstream manager so ReloadPvList can prune
     /// subscriptions for removed PVs. Must be called before
     /// the handler is used; cache-stat commands work without it.
-    /// From then on the handler serves the upstream's pvlist, not the one it
-    /// was built with.
+    /// From then on the handler serves the upstream's pvlist and access
+    /// policy, not the ones it was built with.
     pub fn with_upstream(mut self, upstream: Arc<UpstreamManager>) -> Self {
+        self.access = upstream.access().clone();
         self.pvlist = Served::Upstream(upstream);
         self
     }
@@ -238,9 +247,7 @@ impl CommandHandler {
     }
 
     /// What `wait` comes to, or an error once a quit is put: a name service
-    /// may hold a reload for as long as it likes, and no stop. The quit comes
-    /// first, so no later part of a reload it ended goes on without the
-    /// earlier one: a new pvlist would serve its names under the old rules.
+    /// may hold a reload for as long as it likes, and no stop.
     async fn unless_quit<T>(&self, wait: impl Future<Output = T>) -> BridgeResult<T> {
         let Some(flags) = &self.quit else {
             return Ok(wait.await);
@@ -255,8 +262,9 @@ impl CommandHandler {
     }
 
     /// Dispatch a command, returning the formatted output to print. An `AS`
-    /// reloads each file whether or not the other could be: the first failure
-    /// is returned, and every one logged.
+    /// that cannot read or parse one of its files leaves the whole
+    /// configuration as it was: the first failure is returned, and every one
+    /// logged.
     pub async fn dispatch(&self, cmd: GatewayCommand) -> BridgeResult<String> {
         match cmd {
             GatewayCommand::Noop => Ok(String::new()),
@@ -296,12 +304,11 @@ impl CommandHandler {
             }
             GatewayCommand::ReloadPvList => {
                 let _reloading = self.unless_quit(self.reloading.lock()).await?;
-                match self.reload_pvlist_and_prune().await? {
-                    Some((count, pruned)) => {
+                match self.read_pvlist().await? {
+                    Some(pvlist) => {
+                        let served = self.serve(None, Some(pvlist)).await;
                         self.announce_reload();
-                        Ok(format!(
-                            "Reloaded pvlist: {count} rules ({pruned} PVs pruned)\n"
-                        ))
+                        Ok(served)
                     }
                     None => Ok("No pvlist path configured\n".to_string()),
                 }
@@ -315,17 +322,17 @@ impl CommandHandler {
                 // walks the PV lists evicting any now-denied PV. The
                 // single `AS` command must therefore reload both, not
                 // just the ACF — the pvlist-only `PVL` command is a Rust
-                // extension, not a substitute for this.
+                // extension, not a substitute for this. No client is served
+                // between the two in C, so neither is any here.
                 let mut parts = Parts::default();
-                parts.add("access file reload", self.reload_access().await);
-                parts.add(
-                    "pvlist reload",
-                    self.reload_pvlist_and_prune().await.map(|reloaded| {
-                        reloaded.map_or_else(String::new, |(count, pruned)| {
-                            format!("Reloaded pvlist: {count} rules ({pruned} PVs pruned)\n")
-                        })
-                    }),
-                );
+                let access = parts.done("access file reload", self.read_access().await);
+                let pvlist = parts.done("pvlist reload", self.read_pvlist().await);
+                if let (Some(access), Some(pvlist)) = (access, pvlist) {
+                    parts.output = self.serve(access, pvlist).await;
+                    if self.access_path.is_none() {
+                        parts.output.insert_str(0, "No access path configured\n");
+                    }
+                }
                 // `newAs` ends in one whatever files it read
                 // (gateServer.cc:684-686).
                 self.announce_reload();
@@ -414,11 +421,10 @@ impl CommandHandler {
         out
     }
 
-    /// Reload the access file. The rules served stay when it cannot be read
-    /// or parsed; a put that loaded them already continues under them.
-    async fn reload_access(&self) -> BridgeResult<String> {
+    /// The access file's rules, `None` with no file configured.
+    async fn read_access(&self) -> BridgeResult<Option<AccessConfig>> {
         let Some(path) = &self.access_path else {
-            return Ok("No access path configured\n".to_string());
+            return Ok(None);
         };
         let policy = self
             .unless_quit(read_acf(path))
@@ -427,37 +433,58 @@ impl CommandHandler {
                 CaError::Io(e) => BridgeError::Io(file_error(path, e)),
                 e => BridgeError::GroupConfigError(format!("ACF parse: {e}")),
             })?;
-        self.access.store(AccessConfig::from_config(policy)).await;
-        Ok(format!("Reloaded access file: {}\n", path.display()))
+        Ok(Some(AccessConfig::from_config(policy)))
     }
 
-    /// Reload the pvlist file and prune now-denied PVs. Returns
-    /// `Some((rule_count, pruned))` after a reload, or `None` if no
-    /// pvlist path is configured.
-    ///
-    /// Shared by the `PVL` command (pvlist-only reload, a Rust
-    /// extension) and the `AS` command, which — like C
-    /// `gateServer::newAs` → `gateAs::reInitialize(accessFile, listFile)`
-    /// — reloads both the access file and the pvlist.
-    async fn reload_pvlist_and_prune(&self) -> BridgeResult<Option<(usize, usize)>> {
-        let path = match &self.pvlist_path {
-            Some(p) => p,
-            None => return Ok(None),
+    /// The pvlist file's list, the hosts of its `DENY FROM` rows resolved;
+    /// `None` with no file configured.
+    async fn read_pvlist(&self) -> BridgeResult<Option<Arc<PvList>>> {
+        let Some(path) = self.pvlist_path.clone() else {
+            return Ok(None);
         };
-        let mut new = parse_pvlist_file(path, super::PVLIST_SYNTAX)?;
-        self.unless_quit(new.resolve_hosts()).await??;
-        let count = new.entries().len();
-        let new_arc = Arc::new(new);
-        let pruned = match &self.pvlist {
-            // The upstream stores the list and conforms every cached name
-            // to it, in order with each subscribe's own conform.
-            Served::Upstream(upstream) => upstream.reload(new_arc).await.pruned,
-            Served::Alone(pvlist) => {
-                pvlist.store(new_arc);
+        self.unless_quit(async {
+            // Not on `AS_OFFLOAD`, whose stack a deeply nested pattern
+            // overflows.
+            let read = move || parse_pvlist_file(&path, super::PVLIST_SYNTAX);
+            let mut list = match tokio::task::spawn_blocking(read).await {
+                Ok(list) => list?,
+                Err(e) => facility::resume(e.into_panic()),
+            };
+            list.resolve_hosts().await?;
+            Ok(Some(Arc::new(list)))
+        })
+        .await?
+    }
+
+    /// Serve what one reload read, in one step, and prune the PVs it denies:
+    /// the lines that report it.
+    async fn serve(&self, access: Option<AccessConfig>, pvlist: Option<Arc<PvList>>) -> String {
+        let mut output = String::new();
+        if let (Some(_), Some(path)) = (&access, &self.access_path) {
+            output = format!("Reloaded access file: {}\n", path.display());
+        }
+        let Some(pvlist) = pvlist else {
+            if let Some(access) = access {
+                self.access.store(access).await;
+            }
+            return output;
+        };
+        let count = pvlist.entries().len();
+        let pruned = match (&self.pvlist, access) {
+            (Served::Upstream(upstream), Some(access)) => {
+                upstream.reload_with(access, pvlist).await.pruned
+            }
+            (Served::Upstream(upstream), None) => upstream.reload(pvlist).await.pruned,
+            (Served::Alone(served), Some(access)) => {
+                self.access.store_with(access, served, pvlist).await;
+                0
+            }
+            (Served::Alone(served), None) => {
+                served.store(pvlist);
                 0
             }
         };
-        Ok(Some((count, pruned)))
+        output + &format!("Reloaded pvlist: {count} rules ({pruned} PVs pruned)\n")
     }
 
     /// A reload may admit names clients searched for in vain: a beacon
@@ -967,19 +994,18 @@ mod tests {
         (handler, pvlist, access, beacon)
     }
 
-    /// `AS` reloads each of its files whether or not the other could be, and
-    /// raises its beacon anomaly either way, as C `reInitialize` reads the
-    /// pvlist after an access file it could not (gateAs.cc:678-719). What
-    /// failed is returned, and what it would have replaced stays served.
+    /// An `AS` that cannot read or parse one of its files serves neither: the
+    /// failure is returned and the configuration stays whole. It raises its
+    /// beacon anomaly either way, as C `newAs` does (gateServer.cc:684-686).
     #[cfg(tokio_backend)]
     #[tokio::test]
-    async fn an_as_reload_reads_each_file_whatever_became_of_the_other() {
+    async fn an_as_reload_serves_both_its_files_or_neither() {
         const NO_WRITE: &str = "ASG(DEFAULT) { RULE(1,READ) }";
         for (acf, pvl, writable, rules) in [
             (Some(NO_WRITE), Some("Beam.* ALLOW\n"), false, 1),
-            (Some("ASG(DEFAULT) {"), Some("Beam.* ALLOW\n"), true, 1),
-            (None, Some("Beam.* ALLOW\n"), true, 1),
-            (Some(NO_WRITE), None, false, 0),
+            (Some("ASG(DEFAULT) {"), Some("Beam.* ALLOW\n"), true, 0),
+            (None, Some("Beam.* ALLOW\n"), true, 0),
+            (Some(NO_WRITE), None, true, 0),
             (None, None, true, 0),
         ] {
             let case = format!("{acf:?} {pvl:?}");
@@ -991,7 +1017,7 @@ mod tests {
             }
             let (handler, pvlist, access, beacon) = handler_reading(dir.path());
             let done = handler.dispatch(GatewayCommand::ReloadAccess).await;
-            assert_eq!(done.is_ok(), !writable && rules == 1, "{case}: {done:?}");
+            assert_eq!(done.is_ok(), rules == 1, "{case}: {done:?}");
             assert_eq!(
                 access.load().can_write(b"DEFAULT", 1, b"u", b"h"),
                 writable,

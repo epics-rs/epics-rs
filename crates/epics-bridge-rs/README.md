@@ -133,7 +133,8 @@ Working skeleton with:
 - ✅ Full `.pvlist` parser (ALLOW/DENY/ALIAS, regex backreferences)
 - ✅ ACF integration via `epics-base-rs`, including `INP`/`CALC` rules: startup
   and `AS` reloads wait until each input has its first reading or 4 s pass, as
-  `gateAsCa` does
+  `gateAsCa` does. `AS` puts the access file and the `.pvlist` in force as
+  one: with either unreadable or broken, both stay as they were
 - ✅ 5-state FSM PV cache with timeout-based cleanup
 - ✅ Upstream client (subscribe/get/put) wired to `epics-ca-rs`
 - ✅ Downstream server hosting a shadow `PvDatabase`

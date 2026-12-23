@@ -710,6 +710,10 @@ impl CharView {
                     }
                     CharWrite::Elements(_, v) => char_bytes(&v.convert_to(T::Char)),
                 };
+                // `dbput_request` answers an empty request from the field itself.
+                if chars.is_empty() {
+                    return Some(EpicsValue::CharArray(chars.into()));
+                }
                 let n = chars.len().min(self.no_elements);
                 let mut buf = self.bytes();
                 buf[..n].copy_from_slice(&chars[..n]);
@@ -718,8 +722,7 @@ impl CharView {
                         // waveform `put_array_info` makes NORD the count
                         // just written.
                         let mut elems: Vec<crate::types::PvString> = old.to_vec();
-                        elems.resize(n.max(1), crate::types::PvString::from_bytes(Vec::new()));
-                        elems.truncate(n);
+                        elems.resize(n, crate::types::PvString::from_bytes(Vec::new()));
                         if let Some(first) = elems.first_mut() {
                             *first = crate::types::PvString::from_bytes(nul_text(&buf));
                         }

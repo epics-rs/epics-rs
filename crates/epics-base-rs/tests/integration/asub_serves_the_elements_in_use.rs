@@ -308,6 +308,38 @@ async fn an_empty_put_empties_a_channel_of_any_capacity() {
     }
 }
 
+/// The `$` view of a `STRING` channel is the same `SPC_DBADDR` address.
+#[epics_macros_rs::epics_test]
+async fn an_empty_dollar_put_empties_a_string_channel_of_any_capacity() {
+    let db = empty_puts_ioc().await;
+    for rec in ["ONE", "TWO"] {
+        for (field, count) in [("B", "NEB"), ("VALB", "NEVB")] {
+            let (channel, count) = (format!("{rec}.{field}"), format!("{rec}.{count}"));
+            for empty in [
+                EpicsValue::CharArray(vec![].into()),
+                doubles(&[]),
+                EpicsValue::StringArray(vec![].into()),
+            ] {
+                db.put_record_field_from_ca(rec, field, EpicsValue::String("7".into()))
+                    .await
+                    .unwrap();
+                assert_eq!(get(&db, &channel).count(), 1, "{channel}");
+                db.put_record_field_from_ca(rec, &format!("{field}$"), empty)
+                    .await
+                    .unwrap();
+                assert_eq!(get(&db, &channel).count(), 0, "{channel}");
+                assert_eq!(get(&db, &channel).db_field_type(), DbFieldType::String);
+                assert_eq!(get(&db, &count), EpicsValue::ULong(0), "{count}");
+                let chars = db
+                    .async_handle()
+                    .db_get(format!("{channel}$"), DbFieldType::Char, 4, None)
+                    .unwrap();
+                assert_eq!(chars.value.count(), 0, "{channel}$");
+            }
+        }
+    }
+}
+
 #[epics_macros_rs::epics_test]
 async fn an_output_link_empties_a_one_element_channel() {
     let db = empty_puts_ioc().await;

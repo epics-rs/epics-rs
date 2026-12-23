@@ -2420,27 +2420,32 @@ impl Circuit {
     fn end(&self) {
         let _routing = self.route_gate.lock();
         self.outbox.close();
-        // Each channel's SID ends here as at any other end, so its waiters
-        // wake once, as pvxs runs every channel of a lost circuit through
-        // `Channel::disconnect` (clientconn.cpp:186-203). Nothing goes out.
-        // In the order the channels were made, whatever order their SIDs came
-        // in: each held one enters the search ring as its SID ends.
-        let mut held: Vec<(u32, u32)> = self
+        // Each channel ends here as at any other end, so its waiters wake
+        // once, as pvxs runs every channel of a lost circuit, created or not,
+        // through `Channel::disconnect` (clientconn.cpp:186-203). Nothing goes
+        // out. In the order the channels were made, whatever order the server
+        // answered them in: each held one enters the search ring in its turn.
+        let created = self
             .by_sid_close
             .iter()
-            .map(|e| (e.value().cid(), *e.key()))
-            .collect();
-        held.sort_unstable();
-        for taken in held
-            .into_iter()
-            .filter_map(|(_, sid)| self.by_sid_close.remove(&sid))
-        {
-            end_sid(taken, Vec::new(), |_| false, self);
+            .map(|e| (e.value().cid(), Some(*e.key())));
+        let creating = self.by_cid.iter().map(|e| (*e.key(), None));
+        let mut channels: Vec<(u32, Option<u32>)> = created.chain(creating).collect();
+        channels.sort_unstable();
+        for (cid, sid) in channels {
+            if let Some(sid) = sid {
+                if let Some(taken) = self.by_sid_close.remove(&sid) {
+                    end_sid(taken, Vec::new(), |_| false, self);
+                }
+            } else if let Some((_, waiter)) = self.by_cid.remove(&cid) {
+                waiter.close.end(&self.fence, || ());
+            }
         }
-        // Dropping the per-ioid and per-cid senders wakes every other waiter
-        // with a lost connection. Captured introspection goes with the
-        // circuit, and `chan_stats` empties as pvxs empties `chanBySID`; each
-        // channel keeps its own counters for the next circuit.
+        // Dropping the per-ioid senders, and the per-cid ones of requests made
+        // since, wakes every other waiter with a lost connection. Captured
+        // introspection goes with the circuit, and `chan_stats` empties as
+        // pvxs empties `chanBySID`; each channel keeps its own counters for
+        // the next circuit.
         self.by_ioid.clear();
         self.by_cid.clear();
         self.ioid_to_sid.clear();

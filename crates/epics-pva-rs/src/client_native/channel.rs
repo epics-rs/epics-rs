@@ -334,24 +334,27 @@ impl Binding {
 
 impl Link {
     /// `binding` ended: a late end of a SID the channel has since replaced
-    /// tells no one.
+    /// tells no one, and one the channel had not entered yet only puts it back
+    /// in its search.
     fn ended(&self, binding: &Binding, after: FencePoint) {
         {
             let mut c = self.connectors.lock();
-            if !c
-                .bound
+            let entered = c.bound.take();
+            if entered
                 .as_ref()
-                .is_some_and(|b| std::ptr::eq(b.as_ptr(), binding))
+                .is_some_and(|b| !std::ptr::eq(b.as_ptr(), binding))
             {
+                c.bound = entered;
                 return;
             }
-            c.bound = None;
             if !c.list.is_empty()
                 && let Some(ch) = c.channel.upgrade()
             {
-                for k in &c.list {
-                    if k.edge(false, after.clone()) {
-                        ch.deliver(k);
+                if entered.is_some() {
+                    for k in &c.list {
+                        if k.edge(false, after.clone()) {
+                            ch.deliver(k);
+                        }
                     }
                 }
                 c.resolve(&ch);
@@ -2077,30 +2080,21 @@ impl Channel {
         entry: Entry,
         op_waits: bool,
     ) -> bool {
-        let waiter = {
-            let mut slot = self.search.lock();
-            match &*slot {
-                Search::None if self.pool.is_shutdown() => return false,
-                Search::None => {
-                    let ticket = Arc::new(SearchTicket(Arc::downgrade(self)));
-                    let waiter = Arc::downgrade(&ticket);
-                    *slot = Search::Pending { ticket, op_waits };
-                    waiter
-                }
-                Search::Pending { .. } | Search::Found(..) => return true,
-                Search::Closed => return false,
-            }
-        };
-        let id = waiter.as_ptr();
-        if engine.watch(&self.pv_name, waiter, entry) {
-            return true;
-        }
         let mut slot = self.search.lock();
-        if matches!(&*slot, Search::Pending { ticket, .. } if std::ptr::addr_eq(Arc::as_ptr(ticket), id))
-        {
-            *slot = Search::None;
+        match &*slot {
+            Search::None if self.pool.is_shutdown() => return false,
+            Search::None => {}
+            Search::Pending { .. } | Search::Found(..) => return true,
+            Search::Closed => return false,
         }
-        false
+        let ticket: Arc<dyn SearchWaiter> = Arc::new(SearchTicket(Arc::downgrade(self)));
+        // Under the lock: whoever finds the search pending comes behind it in
+        // the ring.
+        if !engine.watch(&self.pv_name, Arc::downgrade(&ticket), entry) {
+            return false;
+        }
+        *slot = Search::Pending { ticket, op_waits };
+        true
     }
 
     /// Where the channel's next search enters the ring: as its first or a
@@ -3727,6 +3721,8 @@ mod tests {
     #[cfg(tokio_backend)]
     #[derive(Clone, Copy)]
     enum CreateAnswer {
+        /// With the channel's CID as its SID.
+        Accept,
         Refuse,
         /// Closes the circuit.
         Drop,
@@ -3802,17 +3798,17 @@ mod tests {
                                 let cid = u32_at(&payload, 2);
                                 let _ = seen_tx.send(cid);
                                 let answer = answers.lock().pop_front();
-                                match answer.unwrap_or(CreateAnswer::Never) {
-                                    CreateAnswer::Refuse => {
-                                        let mut p = Vec::new();
-                                        p.put_u32(cid, ORDER);
-                                        p.put_u32(0, ORDER);
-                                        Status::error("refused").write_into(ORDER, &mut p);
-                                        frame(Command::CreateChannel, p)
-                                    }
+                                let (sid, status) = match answer.unwrap_or(CreateAnswer::Never) {
+                                    CreateAnswer::Accept => (cid, Status::ok()),
+                                    CreateAnswer::Refuse => (0, Status::error("refused")),
                                     CreateAnswer::Drop => return,
                                     CreateAnswer::Never => continue,
-                                }
+                                };
+                                let mut p = Vec::new();
+                                p.put_u32(cid, ORDER);
+                                p.put_u32(sid, ORDER);
+                                status.write_into(ORDER, &mut p);
+                                frame(Command::CreateChannel, p)
                             } else {
                                 continue;
                             };
@@ -4138,6 +4134,59 @@ mod tests {
 
         server.stop();
         assert_eq!(searched_names(&sink, NAMES.len()).await, NAMES);
+    }
+
+    /// So are those whose CREATE_CHANNEL the server had not answered when the
+    /// circuit was lost, each at its place among the created ones.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_lost_circuits_creating_channels_are_searched_in_their_turn() {
+        use crate::client_native::search_engine::searched_names;
+        use CreateAnswer::{Accept, Drop, Never};
+        const NAMES: [&str; 9] = [
+            "HALF:H", "HALF:C", "HALF:F", "HALF:A", "HALF:G", "HALF:B", "HALF:E", "HALF:D",
+            "HALF:I",
+        ];
+        for answered in [
+            [Never; 8],
+            [Accept, Never, Never, Accept, Never, Accept, Accept, Never],
+            [Accept; 8],
+        ] {
+            // The channels are created last to first, and the last CREATE_CHANNEL
+            // read, the first channel's, ends the circuit.
+            let script = answered.iter().copied().chain([Drop]).collect();
+            let (addr, mut creates) = scripted_creates(script).await;
+            let hit = super::super::search_engine::SearchHit {
+                server: addr,
+                guid: [0; 12],
+                proto: "tcp".into(),
+                peer_version: crate::proto::PVA_VERSION,
+            };
+            let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let client = quiet_client(&sink);
+            let mut held = Vec::new();
+            for name in NAMES {
+                held.push(client.connect(name).exec().await.unwrap());
+            }
+            assert_eq!(searched_names(&sink, NAMES.len()).await, NAMES);
+            for (i, name) in NAMES.iter().rev().enumerate() {
+                let ch = client.channel(name).await.unwrap();
+                while sink.recv(&mut [0u8; 2048]).is_ok() {}
+                pending_ticket(&ch).found(hit.clone());
+                epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, creates.recv())
+                    .await
+                    .expect("no CREATE_CHANNEL came");
+                let start = std::time::Instant::now();
+                while matches!(answered.get(i), Some(Accept)) && !ch.is_active() {
+                    assert!(
+                        start.elapsed() < fact_budget::FACT_BUDGET,
+                        "{name} never connected"
+                    );
+                    epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+            assert_eq!(searched_names(&sink, NAMES.len()).await, NAMES);
+        }
     }
 
     /// A CREATE_CHANNEL waits for its reply, as pvxs leaves the channel

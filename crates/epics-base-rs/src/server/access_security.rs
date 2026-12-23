@@ -1,10 +1,16 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
 
 use epics_libcom_rs::cfmt::CFloat;
 
 use crate::error::{CaError, CaResult};
+use crate::server::database::channel_io::{self, ChannelTarget, CreateRefusal, DbAccessChannel};
+use crate::server::database::dbr_delivery::{DeliveryStage, with_live_options};
+use crate::server::database::filters::ChannelCreateError;
 use crate::server::pv::SubscribeRefused;
+use crate::server::recgbl::EventMask;
+use crate::types::{DBR_STS_DOUBLE, DbFieldType, dbr_buffer_size, decode_dbr};
 
 mod p4p;
 
@@ -877,7 +883,7 @@ const ASG_INP_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 /// after it opened.
 ///
 /// This is that monitor, in-process: one `VALUE | ALARM` subscription per
-/// distinct link target, each post delivered into the [`AsgState`] of every
+/// distinct channel name, each post delivered into the [`AsgState`] of every
 /// input naming it, then [`notify_asg_field_changed`]. That is the signal
 /// [`AcfCell::store`] already raises, so the CA server's `reeval_access_rights`
 /// and the QSRV grant cache need no new plumbing. Like C's `asComputeAsg` this
@@ -953,9 +959,10 @@ fn spawn_asg_inp_watcher(db: &std::sync::Arc<crate::server::database::PvDatabase
                     watch = config.as_deref().map(InpWatch::of).unwrap_or_default();
                 }
                 built_from = config;
-                let attached = built_from
-                    .as_ref()
-                    .is_some_and(|cfg| watch.attach(&db, cfg));
+                let attached = match &built_from {
+                    Some(cfg) => watch.attach(&db, cfg).await,
+                    None => false,
+                };
                 drop(db);
                 // C's `asComputeAllAsg` after the adds and before it signals
                 // `asCaTaskWait` (asCa.c:204-207): a waiter that wakes must
@@ -1001,17 +1008,122 @@ enum Wake {
 }
 
 /// One subscription the watcher holds — C's channel per `ASGINP`, shared by
-/// every input naming the same `(record, field)`.
+/// every input naming the same channel.
 struct InpTarget {
-    record: String,
-    field: String,
+    name: String,
     /// `(ASG, INP index)` of each input reading this target.
     inputs: Vec<(Vec<u8>, u8)>,
-    /// `None` until attached, and again once the record goes away.
-    reader: Option<crate::server::event_queue::EventReader>,
+    channel: InpChannel,
     /// Whether a full subscriber cap has been reported: C's exception arrives
     /// once per `ca_add_event`.
     reported: bool,
+}
+
+enum InpChannel {
+    /// Not in the database, or no longer: looked up again at every retry.
+    Missing,
+    /// `dbChannelCreate` stopped on the filter text and printed so. Nothing
+    /// that loads later makes the text parse, so it is not read again.
+    Refused,
+    Open(InpSubscription),
+}
+
+/// `ca_add_event(DBR_STS_DOUBLE, ...)` (`asCa.c:193`) on a channel of this
+/// database.
+struct InpSubscription {
+    reader: crate::server::event_queue::EventReader,
+    target: ChannelTarget,
+    stage: DeliveryStage,
+}
+
+impl InpTarget {
+    /// Open the channel and subscribe with `ca_add_event`'s default mask; its
+    /// first event is queued on `user` in the same hold, so no post falls
+    /// between them. False leaves nothing attached: the name is not in the
+    /// database yet, or its subscriber cap is full (which frees again as
+    /// clients disconnect).
+    async fn open(
+        &mut self,
+        db: &crate::server::database::PvDatabase,
+        user: &crate::server::event_queue::EventUser,
+        sid: usize,
+        config: &AccessSecurityConfig,
+    ) -> bool {
+        let channel = match channel_io::channel_create(db, self.name.as_bytes(), None).await {
+            Ok(channel) => channel,
+            Err(CreateRefusal::Channel(ChannelCreateError::Filter(_))) => {
+                self.channel = InpChannel::Refused;
+                return false;
+            }
+            Err(_) => return false,
+        };
+        let (pre, post) = channel.filter_chain().split();
+        let added = channel_io::add_event(
+            db,
+            &channel.target,
+            user,
+            sid as u32,
+            channel.native_type,
+            (EventMask::VALUE | EventMask::ALARM).bits(),
+            crate::server::event_queue::no_context(),
+            pre,
+        );
+        match added {
+            Ok(reader) => {
+                let stage = DeliveryStage::new(
+                    &channel.target,
+                    post,
+                    channel.long_string_mode,
+                    channel.field_element_count,
+                    DBR_STS_DOUBLE,
+                );
+                self.channel = InpChannel::Open(InpSubscription {
+                    reader,
+                    target: channel.target,
+                    stage,
+                });
+                true
+            }
+            Err(SubscribeRefused::CapReached) if !self.reported => {
+                self.reported = true;
+                report_asg_inp_refused(config, &self.name, &channel);
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn deliver(&self, config: &AccessSecurityConfig, event: InpEvent) {
+        for (asg, index) in &self.inputs {
+            config.deliver_input(asg, *index, event);
+        }
+    }
+}
+
+impl InpSubscription {
+    /// `event` as one `DBR_STS_DOUBLE`, `None` where the channel's filters
+    /// drop it or `dbGet` has no double for the field.
+    fn reading(
+        &self,
+        db: &crate::server::database::PvDatabase,
+        event: crate::server::pv::MonitorEvent,
+    ) -> Option<InpReading> {
+        let mut read = None;
+        let update = with_live_options(DBR_STS_DOUBLE, Cow::Owned(event), &mut read, || {
+            channel_io::get_full_snapshot(db, &self.target)
+        })?;
+        let mut log = None;
+        let delivery = update.prepare(&self.stage, 1, &mut log)?;
+        let mut buf = Vec::new();
+        delivery.encode_dbr_into(&mut buf, DBR_STS_DOUBLE).ok()?;
+        // An empty array answers a one-element request with 0.
+        buf.resize(dbr_buffer_size(DBR_STS_DOUBLE, DbFieldType::Double, 1), 0);
+        let snapshot = decode_dbr(DBR_STS_DOUBLE, &buf, 1).ok()?;
+        Some(InpReading {
+            value: snapshot.value.to_f64()?,
+            severity: crate::server::record::AlarmSeverity::from_u16(snapshot.alarm.severity),
+        })
+    }
 }
 
 /// Everything the watcher holds for one policy: C's CA context and its
@@ -1033,17 +1145,12 @@ impl InpWatch {
     fn of(config: &AccessSecurityConfig) -> Self {
         let mut watch = Self::default();
         for input in config.inputs() {
-            let (record, field) = inp_link_target(input.link);
-            let found = watch
-                .targets
-                .iter()
-                .position(|t| t.record == record && t.field == field);
+            let found = watch.targets.iter().position(|t| t.name == input.link);
             let ix = found.unwrap_or_else(|| {
                 watch.targets.push(InpTarget {
-                    record: record.to_string(),
-                    field: field.to_string(),
+                    name: input.link.to_string(),
                     inputs: Vec::new(),
-                    reader: None,
+                    channel: InpChannel::Missing,
                     reported: false,
                 });
                 watch.targets.len() - 1
@@ -1056,42 +1163,38 @@ impl InpWatch {
         watch
     }
 
-    /// Add every unattached input in `asCaTask` order, each taking the
-    /// reading its `ca_add_event` delivers first. True when any attached.
-    fn attach(
+    /// Open every channel still missing, then hand each input of those the
+    /// reading its `ca_add_event` delivers first, in `asCaTask` order. True
+    /// when any attached.
+    async fn attach(
         &mut self,
         db: &crate::server::database::PvDatabase,
         config: &AccessSecurityConfig,
     ) -> bool {
         let mut fresh = vec![false; self.targets.len()];
-        for (asg, index, ix) in &self.order {
-            let target = &mut self.targets[*ix];
-            let reading = if target.reader.is_none() {
-                match attach_asg_inp(db, &self.user, *ix, &target.record, &target.field) {
-                    Ok((reader, initial)) => {
-                        target.reader = Some(reader);
-                        fresh[*ix] = true;
-                        initial
-                    }
-                    Err(SubscribeRefused::CapReached) if !target.reported => {
-                        target.reported = true;
-                        report_asg_inp_refused(db, Some(config), &target.record, &target.field);
-                        continue;
-                    }
-                    Err(_) => continue,
-                }
-            } else if fresh[*ix] {
-                // C's next channel to the same PV takes its own first event.
-                db.get_record(&target.record)
-                    .and_then(|rec| inp_reading(&rec.read(), &target.field))
-            } else {
-                continue;
-            };
-            if let Some(reading) = reading {
-                config.deliver_input(asg, *index, InpEvent::Reading(reading));
+        for (ix, target) in self.targets.iter_mut().enumerate() {
+            if matches!(target.channel, InpChannel::Missing) {
+                fresh[ix] = target.open(db, &self.user, ix, config).await;
             }
         }
-        fresh.contains(&true)
+        if !fresh.contains(&true) {
+            return false;
+        }
+        let mut first = vec![None; self.targets.len()];
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for post in queued_asg_inp(&self.user, &mut cx) {
+            match take_inp_event(&mut self.targets, db, post) {
+                Some((ix, event)) if fresh[ix] => first[ix] = Some(event),
+                Some((ix, event)) => self.targets[ix].deliver(config, event),
+                None => {}
+            }
+        }
+        for (asg, index, ix) in &self.order {
+            if let Some(event) = first[*ix] {
+                config.deliver_input(asg, *index, event);
+            }
+        }
+        true
     }
 
     /// Events off the queue, in order, each into every input its target
@@ -1103,106 +1206,59 @@ impl InpWatch {
         posted: Vec<crate::server::event_queue::CircuitEvent>,
     ) {
         for post in posted {
-            self.deliver_one(db, config, post);
-        }
-    }
-
-    fn deliver_one(
-        &mut self,
-        db: &crate::server::database::PvDatabase,
-        config: &AccessSecurityConfig,
-        post: crate::server::event_queue::CircuitEvent,
-    ) {
-        use crate::server::event_queue::CircuitEvent;
-        let (ix, event) = match post {
-            CircuitEvent::Event { sid, event, .. } => {
-                let ix = sid as usize;
-                let Some(target) = self.targets.get(ix) else {
-                    return;
-                };
-                let value = event
-                    .value()
-                    .as_value()
-                    .and_then(|v| v.to_f64())
-                    .or_else(|| read_inp_value(db, &target.record, &target.field));
-                let Some(value) = value else { return };
-                let severity = crate::server::record::AlarmSeverity::from_u16(event.sevr());
-                (ix, InpEvent::Reading(InpReading { value, severity }))
+            if let Some((ix, event)) = take_inp_event(&mut self.targets, db, post) {
+                self.targets[ix].deliver(config, event);
             }
-            CircuitEvent::Ended(id) => {
-                let Some(ix) = self
-                    .targets
-                    .iter()
-                    .position(|t| t.reader.as_ref().is_some_and(|r| r.id() == id))
-                else {
-                    return;
-                };
-                self.targets[ix].reader = None;
-                (ix, InpEvent::Disconnected)
-            }
-            CircuitEvent::Reply { .. } => unreachable!("ASG inputs post no replies"),
-        };
-        for (asg, index) in &self.targets[ix].inputs {
-            config.deliver_input(asg, *index, event);
         }
     }
 }
 
-/// Subscribe one `INP*` target to its record's value and alarm events, the
-/// default mask of C's `ca_add_event(DBR_STS_DOUBLE, ...)` (`asCa.c:193`),
-/// and take the reading that call delivers first. Both happen under one
-/// record lock, so no post falls between them.
-/// Refused = not attached, retry later; the record is not in the database yet,
-/// or its subscriber cap is full (which frees again as clients disconnect).
-fn attach_asg_inp(
+/// The target `post` is for and what it says of its inputs.
+fn take_inp_event(
+    targets: &mut [InpTarget],
     db: &crate::server::database::PvDatabase,
-    user: &crate::server::event_queue::EventUser,
-    sid: usize,
-    record: &str,
-    field: &str,
-) -> Result<(crate::server::event_queue::EventReader, Option<InpReading>), SubscribeRefused> {
-    let rec = db.get_record(record).ok_or(SubscribeRefused::NoRecord)?;
-    let mut inst = rec.write();
-    let reader = inst.add_subscriber_on(
-        user,
-        field,
-        sid as u32,
-        crate::types::DbFieldType::Double,
-        (crate::server::recgbl::EventMask::VALUE | crate::server::recgbl::EventMask::ALARM).bits(),
-        crate::server::event_queue::no_context(),
-    )?;
-    Ok((reader, inp_reading(&inst, field)))
+    post: crate::server::event_queue::CircuitEvent,
+) -> Option<(usize, InpEvent)> {
+    use crate::server::event_queue::CircuitEvent;
+    match post {
+        CircuitEvent::Event { sid, event, .. } => {
+            let ix = sid as usize;
+            let InpChannel::Open(subscription) = &targets.get(ix)?.channel else {
+                return None;
+            };
+            let reading = subscription.reading(db, event)?;
+            Some((ix, InpEvent::Reading(reading)))
+        }
+        CircuitEvent::Ended(id) => {
+            let ix = targets.iter().position(
+                |t| matches!(&t.channel, InpChannel::Open(open) if open.reader.id() == id),
+            )?;
+            targets[ix].channel = InpChannel::Missing;
+            Some((ix, InpEvent::Disconnected))
+        }
+        CircuitEvent::Reply { .. } => unreachable!("ASG inputs post no replies"),
+    }
 }
 
 /// asCa.c:79's `exceptionCallback` line for an `ECA_ALLOCMEM` on
 /// `ca_add_event`, with rsrv's `send_err` context (camessage.c:1872) and the
 /// rights rsrv would grant asCa's own circuit.
-fn report_asg_inp_refused(
-    db: &crate::server::database::PvDatabase,
-    config: Option<&AccessSecurityConfig>,
-    record: &str,
-    field: &str,
-) {
-    let Some(rec) = db.get_record(record) else {
-        return;
+fn report_asg_inp_refused(config: &AccessSecurityConfig, name: &str, channel: &DbAccessChannel) {
+    let (asg, asl) = match &channel.target {
+        ChannelTarget::SimplePv(_) => ("DEFAULT".to_owned(), 0),
+        ChannelTarget::RecordField { record, field } => record.access_security(field),
     };
-    let native = rec.read().resolve_field(field);
-    let (asg, asl) = rec.access_security(field);
-    let level = config.map_or(AccessLevel::ReadWrite, |c| {
-        // asCa's libca circuit names itself as `cac.cpp:176-178` does.
-        let user = crate::runtime::env::user_name().unwrap_or_default();
-        c.check_access_asl(&asg, crate::runtime::env::ca_local_host_name(), &user, asl)
-    });
+    // asCa's libca circuit names itself as `cac.cpp:176-178` does.
+    let user = crate::runtime::env::user_name().unwrap_or_default();
+    let host = crate::runtime::env::ca_local_host_name();
+    let level = config.check_access_asl(&asg, host, &user, asl);
     crate::runtime::log::errlog_vprintf(format_args!(
         "dbCa:exceptionCallback stat \"Unable to allocate additional dynamic memory\" \
-         channel \"{record}.{field}\" context \"subscription install into record {record} failed\"\n \
+         channel \"{name}\" context \"subscription install into record {} failed\"\n \
          nativeType {} requestType DBR_STS_DOUBLE nativeCount {} requestCount 0 {} {}\n",
-        native
-            .as_ref()
-            .map_or("DBR_invalid", |v| crate::types::dbr_type_to_text(
-                v.dbr_type() as u16
-            )),
-        native.as_ref().map_or(0, |v| v.count()),
+        String::from_utf8_lossy(channel.target.rsrv_record_name()),
+        crate::types::dbr_type_to_text(channel.native_type as u16),
+        channel.final_element_count,
         if level == AccessLevel::NoAccess {
             "noReadAccess"
         } else {
@@ -1222,10 +1278,7 @@ async fn drain_any_asg_inp(
     user: &crate::server::event_queue::EventUser,
 ) -> Vec<crate::server::event_queue::CircuitEvent> {
     std::future::poll_fn(|cx| {
-        let mut posted = Vec::new();
-        while let std::task::Poll::Ready(event) = user.poll_next(cx) {
-            posted.push(event);
-        }
+        let posted = queued_asg_inp(user, cx);
         if posted.is_empty() {
             std::task::Poll::Pending
         } else {
@@ -1233,6 +1286,18 @@ async fn drain_any_asg_inp(
         }
     })
     .await
+}
+
+/// Every queued post, in post order.
+fn queued_asg_inp(
+    user: &crate::server::event_queue::EventUser,
+    cx: &mut std::task::Context<'_>,
+) -> Vec<crate::server::event_queue::CircuitEvent> {
+    let mut posted = Vec::new();
+    while let std::task::Poll::Ready(event) = user.poll_next(cx) {
+        posted.push(event);
+    }
+    posted
 }
 
 #[derive(Clone)]
@@ -2068,38 +2133,6 @@ impl AsgInp {
     pub fn record_link(&self) -> Option<&str> {
         std::str::from_utf8(&self.link).ok()
     }
-}
-
-/// Split an ASG `INP*` link into the `(record, field)` it names — C's
-/// `dbNameToAddr` on the link string, with the `VAL` default a bare record
-/// name carries.
-///
-/// The single owner of that split. The resolvers that READ a link and the
-/// watcher that SUBSCRIBES to it must name the same field, or a value change
-/// fires no re-evaluation.
-pub fn inp_link_target(link: &str) -> (&str, &str) {
-    let (record, field) = crate::server::database::parse_pv_name(link);
-    // A prefix of `link` cut at an ASCII `.`, so still UTF-8.
-    let record = &link[..record.len()];
-    (record, if field.is_empty() { "VAL" } else { field })
-}
-
-/// `inst`'s `field` as a `DBR_STS_DOUBLE`.
-fn inp_reading(inst: &crate::server::record::RecordInstance, field: &str) -> Option<InpReading> {
-    let value = inst.resolve_field(field).and_then(|v| v.to_f64())?;
-    Some(InpReading {
-        value,
-        severity: inst.common.sevr,
-    })
-}
-
-/// `record.field` as a double, for a post whose log holds no value.
-fn read_inp_value(
-    db: &crate::server::database::PvDatabase,
-    record: &str,
-    field: &str,
-) -> Option<f64> {
-    db.get_record(record)?.read().resolve_field(field)?.to_f64()
 }
 
 /// Access Security Configuration parsed from an ACF file.
@@ -5293,7 +5326,7 @@ mod tests {
         for (asg, index, ix) in &watch.order {
             let target = &watch.targets[*ix];
             for (link, reading) in links {
-                if inp_link_target(link) == (target.record.as_str(), target.field.as_str()) {
+                if *link == target.name {
                     let event = reading.map_or(InpEvent::Disconnected, InpEvent::Reading);
                     cfg.deliver_input(asg, *index, event);
                 }
@@ -6967,11 +7000,9 @@ ASG(LOCKED)
         );
     }
 
-    /// The watch set the ASG `INP*` re-evaluation trigger builds: one entry
-    /// per distinct `(record, field)`, with the `VAL` default a bare record
-    /// name carries, and no duplicate when two ASGs read the same link.
+    /// One channel per distinct name, however many groups read it.
     #[test]
-    fn inp_link_targets_are_deduplicated_across_groups() {
+    fn an_input_name_is_one_channel_across_groups() {
         let cfg = parse_acf(
             r#"
             ASG(A) { INPA("gate") INPB("gate.RVAL") RULE(1, WRITE) { CALC("A") } }
@@ -6982,15 +7013,11 @@ ASG(LOCKED)
         let targets: Vec<_> = InpWatch::of(&cfg)
             .targets
             .into_iter()
-            .map(|t| (t.record, t.field))
+            .map(|t| t.name)
             .collect();
         assert_eq!(
             targets,
-            vec![
-                ("gate".to_string(), "VAL".to_string()),
-                ("gate".to_string(), "RVAL".to_string()),
-                ("other".to_string(), "SEVR".to_string()),
-            ],
+            ["gate", "gate.RVAL", "other.SEVR"],
             "`gate` is read by both groups but is one subscription"
         );
     }
@@ -7064,7 +7091,7 @@ ASG(LOCKED)
             db.get_record(name).unwrap().write().common.sevr = sevr;
         }
         let cfg = parse_acf(acf).unwrap();
-        InpWatch::of(&cfg).attach(&db, &cfg);
+        InpWatch::of(&cfg).attach(&db, &cfg).await;
         let dump = String::from_utf8(cfg.dump_rules(None)).unwrap();
         let cell = crate::server::access_security::new_acf_cell(Some(cfg));
         let asg_resolver: AsgAslResolver =
@@ -7219,12 +7246,12 @@ ASG(LOCKED)
         let cfg = cell.load_full().unwrap();
 
         assert!(!writes().await, "no delivery yet: INPA is bad");
-        serve(&cfg, &[("permit", Some(ok(1.0)))]);
+        serve(&cfg, &[("permit.VAL", Some(ok(1.0)))]);
         assert!(writes().await, "CALC A=1 with permit=1 grants WRITE");
-        serve(&cfg, &[("permit", Some(ok(0.0)))]);
+        serve(&cfg, &[("permit.VAL", Some(ok(0.0)))]);
         assert!(!writes().await, "CALC A=1 with permit=0 denies WRITE");
-        serve(&cfg, &[("permit", Some(ok(1.0)))]);
-        serve(&cfg, &[("permit", None)]);
+        serve(&cfg, &[("permit.VAL", Some(ok(1.0)))]);
+        serve(&cfg, &[("permit.VAL", None)]);
         assert!(!writes().await, "a disconnected INP denies the rule");
     }
 
@@ -7490,6 +7517,7 @@ ASG(G) {
 mod as_ca_task_tests {
     use super::*;
     use crate::server::database::PvDatabase;
+    use crate::server::record::Record as _;
     use crate::server::records::ai::AiRecord;
     use crate::types::EpicsValue;
     use std::sync::Arc;
@@ -7819,6 +7847,120 @@ mod as_ca_task_tests {
         }
     }
 
+    /// `INPA(link)`'s state once the watcher serves it: its value, `None`
+    /// while it is bad.
+    async fn served_input(db: &Arc<PvDatabase>, link: &str) -> Option<f64> {
+        let cell = serve_acf(db, None);
+        let acf = format!(r#"ASG(G) {{ INPA("{link}") RULE(1,READ) {{ CALC("A") }} }}"#);
+        cell.install_async(parse_acf(&acf).unwrap()).await;
+        input_a(db)
+    }
+
+    fn input_a(db: &PvDatabase) -> Option<f64> {
+        let cfg = db.acf().load_full().unwrap();
+        let state = cfg.asg[b"G".as_slice()].state();
+        (state.good & 1 != 0).then(|| state.value(0))
+    }
+
+    /// `asCa.c:193` subscribes the channel the link names for one
+    /// `DBR_STS_DOUBLE`. softIoc R7.0.10 `ascar 2` and `asprules` on the same
+    /// links: a name no channel has stays INVALID, an empty array reads 0.
+    #[epics_macros_rs::epics_test]
+    async fn an_input_is_the_first_element_of_the_channel_it_names() {
+        use crate::server::records::{bo::BoRecord, waveform::WaveformRecord};
+        let db = Arc::new(PvDatabase::new());
+        let mut wf = WaveformRecord::new(3, crate::types::DbFieldType::Double);
+        wf.put_field("VAL", EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0].into()))
+            .unwrap();
+        db.add_record("wf", Box::new(wf)).await.unwrap();
+        let empty = WaveformRecord::new(3, crate::types::DbFieldType::Double);
+        db.add_record("empty", Box::new(empty)).await.unwrap();
+        let one = AiRecord::new(1.0);
+        db.add_record("one", Box::new(one)).await.unwrap();
+        db.add_record("bo", Box::new(BoRecord::new(1)))
+            .await
+            .unwrap();
+        db.add_record(
+            "str",
+            Box::new(crate::server::records::stringin::StringinRecord::new("12")),
+        )
+        .await
+        .unwrap();
+        db.add_pv("simple", EpicsValue::Double(6.0)).await.unwrap();
+        for name in ["wf", "empty", "one", "bo", "str"] {
+            db.get_record(name).unwrap().write().common.sevr =
+                crate::server::record::AlarmSeverity::NoAlarm;
+        }
+        for (link, want) in [
+            ("one", Some(1.0)),
+            ("one.SCAN", Some(0.0)),
+            ("bo", Some(1.0)),
+            ("str", Some(12.0)),
+            ("str.VAL$", Some(49.0)),
+            ("wf", Some(1.0)),
+            ("wf.VAL", Some(1.0)),
+            ("wf.VAL[1]", Some(2.0)),
+            ("wf.VAL{arr:{s:2}}", Some(3.0)),
+            ("empty", Some(0.0)),
+            ("one.VAL{dbnd:{abs:0}}", Some(1.0)),
+            ("simple", Some(6.0)),
+            ("one CP", None),
+            ("one.VAL ", None),
+            ("one.NOPE", None),
+            ("one.VAL{nope:{}}", None),
+        ] {
+            assert_eq!(served_input(&db, link).await, want, "{link}");
+        }
+    }
+
+    /// Later posts reach an input as its channel delivers them: an array's
+    /// first element, and through the filter the link names.
+    #[epics_macros_rs::epics_test]
+    async fn a_post_reaches_an_input_through_its_channel() {
+        let db = Arc::new(PvDatabase::new());
+        let wf = crate::server::records::waveform::WaveformRecord::new(
+            3,
+            crate::types::DbFieldType::Double,
+        );
+        db.add_record("wf", Box::new(wf)).await.unwrap();
+        db.add_record("one", Box::new(AiRecord::new(1.0)))
+            .await
+            .unwrap();
+        // Out of the UDF alarm first: an alarm change passes `dbnd`.
+        for (pv, value) in [
+            ("wf", EpicsValue::DoubleArray(vec![1.0].into())),
+            ("one", EpicsValue::Double(1.0)),
+        ] {
+            db.put_record_field_from_ca(pv, "VAL", value).await.unwrap();
+        }
+        let cell = serve_acf(&db, None);
+        let acf = r#"ASG(G) { INPA("one.VAL{dbnd:{abs:5}}") INPB("one") INPC("wf")
+            RULE(1,READ) { CALC("A") } }"#;
+        cell.install_async(parse_acf(acf).unwrap()).await;
+        let state = || db.acf().load_full().unwrap().asg[b"G".as_slice()].state();
+        for (pv, value, letter, want, filtered) in [
+            ("one", EpicsValue::Double(3.0), 1, 3.0, 1.0),
+            ("one", EpicsValue::Double(9.0), 1, 9.0, 9.0),
+            (
+                "wf",
+                EpicsValue::DoubleArray(vec![7.0, 8.0].into()),
+                2,
+                7.0,
+                9.0,
+            ),
+        ] {
+            db.put_record_field_from_ca(pv, "VAL", value).await.unwrap();
+            crate::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+                while state().value(letter) != want {
+                    crate::runtime::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{pv} never reached {want}"));
+            assert_eq!(state().value(0), filtered, "{pv} at {want}");
+        }
+    }
+
     /// Posts that queue up between two wakes are delivered in post order, so
     /// of two inputs on one letter the later post wins.
     #[epics_macros_rs::epics_test]
@@ -7834,7 +7976,7 @@ mod as_ca_task_tests {
                 parse_acf(r#"ASG(DEFAULT) { INPA(a1) INPA(a2) RULE(1,READ) { CALC("A>1") } }"#)
                     .unwrap();
             let mut watch = InpWatch::of(&cfg);
-            assert!(watch.attach(&db, &cfg));
+            assert!(watch.attach(&db, &cfg).await);
             for name in [first, second] {
                 let value = if name == "a1" { 1.0 } else { 2.0 };
                 db.put_record_field_from_ca(name, "VAL", EpicsValue::Double(value))
@@ -7847,6 +7989,22 @@ mod as_ca_task_tests {
             let state = cfg.asg[b"DEFAULT".as_slice()].state();
             assert_eq!(state.value(0), want, "{second} posted last");
         }
+    }
+
+    /// `attach` signals no change when it opens nothing, so the posts queued
+    /// by then wait for the wake that does.
+    #[epics_macros_rs::epics_test]
+    async fn a_rebuild_that_opens_nothing_leaves_the_posts_queued() {
+        let db = rv_db(1.0).await;
+        let cfg = parse_acf(r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#).unwrap();
+        let mut watch = InpWatch::of(&cfg);
+        assert!(watch.attach(&db, &cfg).await);
+        db.put_record_field_from_ca("rv", "VAL", EpicsValue::Double(7.0))
+            .await
+            .unwrap();
+        assert!(!watch.attach(&db, &cfg).await);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert_ne!(queued_asg_inp(&watch.user, &mut cx).len(), 0);
     }
 
     /// `asComputeAsgPvt` passes the rule's previous result as `VAL`

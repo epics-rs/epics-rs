@@ -604,19 +604,35 @@ impl Wrote {
         matches!(self.put.value, QueuedPut::Forward)
     }
 
-    /// The bits it may assign of a target of type `intro`, a forward none.
-    fn bits(&self, intro: &FieldDesc) -> Option<Range<usize>> {
-        (!self.is_forward()).then(|| field_bits(intro, &self.field))?
+    /// Where it goes in a target of type `intro`: `None` for a forward and
+    /// for a field the target lacks, left out unreported as `linkBuildPut`
+    /// skips it (`pvxs/ioc/pvalink_channel.cpp:145`).
+    fn place(&self, intro: &FieldDesc) -> Option<Place> {
+        (!self.is_forward()).then(|| Place::of(intro, &self.field))?
     }
 
-    /// Assign it to `put`: its field's own bit, and those assigned. `None`
-    /// for a forward and for a field the target lacks, left out unreported as
-    /// `linkBuildPut` skips it (`pvxs/ioc/pvalink_channel.cpp:145`).
-    fn assign(&self, put: &mut impl PutWire) -> Option<(usize, PvaResult<BitSet>)> {
-        let path = effective_typed_put_path(put.intro(), &self.field);
-        let at = put.intro().bit_for_path(&path)?;
+    /// Assign it to `put` at its [`Self::place`] there: the bits assigned.
+    fn assign(&self, at: &Place, put: &mut impl PutWire) -> Option<PvaResult<BitSet>> {
         let leaf = self.put.value.leaf()?;
-        Some((at, put.assign(&path, &leaf)))
+        Some(put.assign(&at.path, &leaf))
+    }
+}
+
+/// Where a write to a field goes in a target.
+struct Place {
+    path: String,
+    /// Those it may assign, its field's own first.
+    bits: Range<usize>,
+}
+
+impl Place {
+    fn of(intro: &FieldDesc, field: &str) -> Option<Self> {
+        let path = effective_typed_put_path(intro, field);
+        let (start, end) = intro.bit_span_for_path(&path)?;
+        Some(Self {
+            path,
+            bits: start..end,
+        })
     }
 }
 
@@ -759,15 +775,15 @@ impl Carried {
         if bits.is_empty() {
             return;
         }
-        let at = effective_typed_put_path(put.intro(), &self.wrote.field);
-        let has_members =
-            (put.intro().bit_span_for_path(&at)).is_some_and(|(bit, end)| end > bit + 1);
+        let Some(at) = self.wrote.place(put.intro()) else {
+            return;
+        };
         match &self.wrote.put.value {
-            QueuedPut::Field(PvField::Structure(s)) if has_members => {
-                members(s, &at, &bits, put);
+            QueuedPut::Field(PvField::Structure(s)) if at.bits.len() > 1 => {
+                members(s, &at.path, &bits, put);
             }
             _ => {
-                self.wrote.assign(put);
+                self.wrote.assign(&at, put);
             }
         }
     }
@@ -775,12 +791,6 @@ impl Carried {
 
 fn meet(a: &BitSet, b: &BitSet) -> bool {
     a.iter().any(|bit| b.get(bit))
-}
-
-/// The bits a write to `field` of a target may assign.
-fn field_bits(intro: &FieldDesc, field: &str) -> Option<Range<usize>> {
-    let (start, end) = intro.bit_span_for_path(&effective_typed_put_path(intro, field))?;
-    Some(start..end)
 }
 
 /// What a put's INIT asks, and the replies the [`Outbox`] had by then.
@@ -1038,7 +1048,9 @@ impl Outbox {
         });
         let going = self.going().map(|(link, w)| {
             let mut writes = BitSet::new();
-            (w.bits(intro).into_iter().flatten()).for_each(|bit| writes.set(bit));
+            (w.place(intro).into_iter())
+                .flat_map(|at| at.bits)
+                .for_each(|bit| writes.set(bit));
             let mut sends = if w.is_forward() {
                 BitSet::all_set(intro.total_bits())
             } else {
@@ -1344,7 +1356,9 @@ fn put_values(intro: &FieldDesc, marks: &BitSet) -> BitSet {
             return;
         }
         if is_record(desc, at != 0) {
-            (field_bits(desc, "").into_iter().flatten()).for_each(|bit| out.set(at + bit));
+            (Place::of(desc, "").into_iter())
+                .flat_map(|value| value.bits)
+                .for_each(|bit| out.set(at + bit));
         }
         let mut child = at + 1;
         for (_, desc) in fields {
@@ -1413,19 +1427,19 @@ fn mark_members(desc: &FieldDesc, at: usize, marks: &mut BitSet) {
 /// older. The values assigned, and the links of `going` whose own did not
 /// convert, but for one whose field a newer one took.
 fn assign_writes<'a>(
-    going: &[(LinkSerial, &Write)],
+    going: &[(LinkSerial, &Write, Place)],
     again: impl Iterator<Item = &'a Carried>,
     put: &mut impl PutWire,
 ) -> (Vec<Carried>, Vec<(LinkSerial, PvaError)>) {
     let mut laid: Vec<(Carried, bool)> = Vec::new();
     let mut failed: Vec<(usize, LinkSerial, PvaError)> = Vec::new();
-    for &(link, w) in going {
-        match w.wrote.assign(put) {
-            Some((at, Ok(bits))) if !bits.is_empty() => {
-                failed.retain(|(bit, ..)| *bit != at);
+    for (link, w, at) in going {
+        match w.wrote.assign(at, put) {
+            Some(Ok(bits)) if !bits.is_empty() => {
+                failed.retain(|(bit, ..)| *bit != at.bits.start);
                 laid.push((Carried::new(w.wrote.clone(), bits), true));
             }
-            Some((at, Err(e))) => failed.push((at, link, e)),
+            Some(Err(e)) => failed.push((at.bits.start, *link, e)),
             _ => {}
         }
     }

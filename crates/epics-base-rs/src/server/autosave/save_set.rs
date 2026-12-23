@@ -2614,11 +2614,7 @@ fn long_string_view(
         return None;
     }
     let rec = db.get_record(parts.record)?;
-    let field = rec.canonical_field(if parts.field.is_empty() {
-        "VAL"
-    } else {
-        parts.field
-    });
+    let field = rec.canonical_field(parts.field);
     crate::server::database::char_view::char_view(&rec.read(), &field)
 }
 

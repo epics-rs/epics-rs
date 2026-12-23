@@ -3873,8 +3873,10 @@ impl RecordCell {
     /// The field name a by-name entry works with: the declared spelling of
     /// the type's own field or a `dbCommon` one, matched without case (the
     /// port takes the lower-case names C's `dbNameToAddr` refuses), found
-    /// with no allocation. Any other name goes to [`upper_field`].
+    /// with no allocation. No name is `VAL`, as in `dbFindFieldPart`. Any
+    /// other name goes to [`upper_field`].
     pub(crate) fn canonical_field<'f>(&self, field: &'f str) -> Cow<'f, str> {
+        let field = if field.is_empty() { "VAL" } else { field };
         self.declaration(field)
             .map_or_else(|| upper_field(field), |d| d.name.into())
     }
@@ -3896,9 +3898,9 @@ impl RecordCell {
     /// field's `.dbd` `asl(...)`; a name nothing declares has the `.dbd`
     /// default, `ASL1`.
     pub fn access_security(&self, field: &str) -> (String, u8) {
-        let field = field.strip_suffix('$').unwrap_or(field);
+        let (field, _) = self.put_name(field);
         let asl = self
-            .declaration(field)
+            .declaration(&field)
             .map_or(super::Asl::Asl1, |desc| desc.asl);
         (self.read().common.access_group().to_string(), asl.level())
     }

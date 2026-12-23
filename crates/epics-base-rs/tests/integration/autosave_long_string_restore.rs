@@ -32,7 +32,10 @@ fn c_body() -> String {
          E.DESC$ \n\
          SO.DESC hello world\n\
          SO.VAL$ v1\n\
+         LS3.$ {}\n\
+         SO2.$ v2\n\
          <END>\n",
+        &long_value()[..199],
         &long_value()[..199]
     )
 }
@@ -45,6 +48,7 @@ record(calcout, "C") { field(CALC, "0") }
 record(ai, "A") { field(INP, "") }
 record(lsi, "LS") { field(SIZV, "300") }
 record(lsi, "LS2") { field(SIZV, "300") }
+record(lso, "LS3") { field(SIZV, "300") }
 record(stringout, "E") { field(DESC, "zz") }
 "#;
 
@@ -80,7 +84,8 @@ async fn child_restore() {
             assert_eq!(text("A.INP"), "SO.VAL NPP NMS");
             assert_eq!(text("E.DESC"), "");
             assert_eq!(text("SO.VAL"), "v1");
-            for ls in ["LS", "LS2"] {
+            assert_eq!(text("SO2.VAL"), "v2");
+            for ls in ["LS", "LS2", "LS3"] {
                 let len = db.get_pv(format!("{ls}.LEN")).unwrap().to_f64();
                 assert_eq!(len, Some(200.0), "{ls}");
                 let val = match db.get_pv(format!("{ls}.VAL")).unwrap() {
@@ -158,6 +163,8 @@ fn a_boot_restore_puts_the_long_string_back() {
         ("LS.VAL$", 300),
         ("E.DESC$", 41),
         ("SO.VAL$", 40),
+        ("LS3.$", 300),
+        ("SO2.$", 40),
         ("LS2.VAL$", 300),
     ] {
         pass.push(format!(
@@ -192,6 +199,8 @@ fn a_manual_restore_puts_the_long_string_back() {
         ("LS.VAL$", 300, &long[..191]),
         ("E.DESC$", 41, ""),
         ("SO.VAL$", 40, "v1"),
+        ("LS3.$", 300, &long[..193]),
+        ("SO2.$", 40, "v2"),
         ("LS2.VAL$", 300, &long[..190]),
     ] {
         expected.push(format!(

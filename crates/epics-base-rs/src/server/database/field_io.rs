@@ -5142,7 +5142,7 @@ impl PvDatabase {
             .field_target(parts.record, parts.field)
             .or_else(|| self.attribute_target(parts.record, parts.field))?;
         let rec = self.get_record(parts.record)?;
-        let (field, _) = rec.put_name(field_or_val(parts.field));
+        let (field, _) = rec.put_name(parts.field);
         // `dbEntryToAddr` runs the field's `cvt_dbaddr`; dbStatic's
         // `dbFindRecord` ([`Self::static_restore_target`]) does not.
         self.resolve_addr(&rec, &field);
@@ -5188,7 +5188,7 @@ impl PvDatabase {
         use crate::server::record::FieldDeclaration;
         use crate::server::record::dbd_generated::{DB_COMMON_FIELDS, DB_COMMON_NOACCESS};
         let rec = self.get_record(base)?;
-        let (field, _) = rec.put_name(field_or_val(field));
+        let (field, _) = rec.put_name(field);
         let inst = rec.read();
         let no_mod = inst.is_no_mod(&field);
         let desc = crate::server::record::record_instance::field_desc_of(&*inst.record, &field)
@@ -7521,9 +7521,4 @@ pub(crate) fn db_process_claim(
     }
     instance.common.putf = true;
     true
-}
-
-/// `dbFindFieldPart`'s absent field name: the record type's value field.
-fn field_or_val(field: &str) -> &str {
-    if field.is_empty() { "VAL" } else { field }
 }

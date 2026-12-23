@@ -45,6 +45,25 @@ fn pvget_and_pvmonitor_treat_no_pv_name_as_no_work() {
     }
 }
 
+/// `PVXS_LOG` also takes this port's `EnvFilter` directives, which are not
+/// pvxs entries with a bad level.
+#[test]
+fn an_env_filter_directive_in_pvxs_log_is_not_complained_of() {
+    for (pvxs_log, want) in [
+        ("epics_pva_rs=debug", ""),
+        (
+            "pvxs.*=debug",
+            "PVXS_LOG ignore invalid level: 'pvxs.*=debug'\n",
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_pvget-rs"))
+            .env("PVXS_LOG", pvxs_log)
+            .output()
+            .expect("run CLI");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), want, "{pvxs_log}");
+    }
+}
+
 #[test]
 fn pvput_pvcall_and_pvinfo_print_cs_own_missing_name_diagnostic() {
     for (exe, want) in [
@@ -103,4 +122,45 @@ fn help_still_exits_zero() {
         .expect("run CLI");
     assert_eq!(out.status.code(), Some(0));
     assert!(!out.stdout.is_empty());
+}
+
+/// So does a command line clap accepts and the tool itself refuses.
+#[test]
+fn arguments_the_tool_refuses_exit_one() {
+    for (exe, args, names) in [
+        (
+            env!("CARGO_BIN_EXE_pvlist-rs"),
+            &["-i"][..],
+            "-i requires at least one server address",
+        ),
+        (
+            env!("CARGO_BIN_EXE_pvcall-rs"),
+            &["TST:NOSUCHPV", "no-equals-sign"],
+            "no-equals-sign",
+        ),
+        (
+            env!("CARGO_BIN_EXE_mshim-rs"),
+            &["-p", "0", "-L", "127.0.0.1", "-F", "127.0.0.1"],
+            "non-zero port number required",
+        ),
+        (
+            env!("CARGO_BIN_EXE_mshim-rs"),
+            &["-L", "127.0.0.1:1", "-F", "not-an-ip:2"],
+            "not-an-ip",
+        ),
+        (
+            env!("CARGO_BIN_EXE_pvxvct-rs"),
+            &["-B", "not-an-ip"],
+            "not-an-ip",
+        ),
+        (
+            env!("CARGO_BIN_EXE_pvput-rs"),
+            &["-p", "nosuch", "TST:NOSUCHPV", "1"],
+            "nosuch",
+        ),
+    ] {
+        let (code, stderr) = run(exe, args);
+        assert_eq!(code, 1, "{exe} {args:?}; stderr: {stderr:?}");
+        assert!(stderr.contains(names), "{exe} {args:?}; stderr: {stderr:?}");
+    }
 }

@@ -1,4 +1,5 @@
 use clap::Parser;
+use epics_pva_rs::cli::OutputMode;
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::pv_request::PvRequestExpr;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure};
@@ -100,7 +101,7 @@ async fn main() {
     // pvxs `-V` prints version_information and exits before any client
     // setup (tools/put.cpp:55).
     if args.version {
-        print!("{}", cli::version_information());
+        epics_libcom_rs::epics_print!("{}", cli::version_information());
         return;
     }
 
@@ -111,24 +112,23 @@ async fn main() {
     // no-op `-d` that silently discarded the flag.
     epics_pva_rs::log::install_cli_logging(args.debug);
 
+    let mode = OutputMode::from_option(&args.mode);
+
     // Only the native PVA provider is implemented. pvAccessCPP would
     // route `-p ca` through its CA provider (pvput.cpp:368-399); we
     // cannot, so reject it instead of silently writing over PVA.
     if let Err(e) = check_provider(&args.provider) {
-        epics_libcom_rs::stderr_println!("pvput-rs: {e}");
-        std::process::exit(1);
+        cli::usage_error(format_args!("pvput-rs: {e}"));
     }
 
     // C's own two argument checks, in C's order and wording
     // (pvput.cpp:363-377). Both return 1; clap would have exited 2.
     let Some(pv_name) = args.pv_name else {
-        epics_libcom_rs::stderr_println!("No pv name specified. ('pvput -h' for help.)");
-        std::process::exit(1);
+        cli::usage_error("No pv name specified. ('pvput -h' for help.)");
     };
 
     if args.values.is_empty() {
-        epics_libcom_rs::stderr_println!("No value(s) specified. ('pvput -h' for help.)");
-        std::process::exit(1);
+        cli::usage_error("No value(s) specified. ('pvput -h' for help.)");
     }
 
     // Build the client with the parsed `-w` as the operation timeout,
@@ -163,11 +163,10 @@ async fn main() {
         match PvRequestExpr::parse_pvxs_compat(trimmed) {
             Ok(req) => Some(req),
             Err(e) => {
-                epics_libcom_rs::stderr_println!(
+                epics_pva_rs::cli::usage_error(format_args!(
                     "error: invalid pvRequest {:?}: {e}",
                     args.request
-                );
-                std::process::exit(1);
+                ));
             }
         }
     };
@@ -221,13 +220,12 @@ async fn main() {
     // effective-config diagnostic (pvxs put.cpp:109-110), not an
     // output-format switch, so the full structure is requested with
     // `-M raw`, not `-v`.
-    let mode = args.mode.as_str();
     let render = |label: &str, value: &PvField, desc: &FieldDesc| -> String {
         match mode {
-            "json" => format::format_json(label, value, None),
-            "raw" => format::format_raw(label, desc, value, None),
+            OutputMode::Json => format::format_json(label, value, None),
+            OutputMode::Raw => format::format_raw(label, desc, value, None),
             // Default `-M nt`: legacy compact `<label><ts>  <val>` shape.
-            _ => match value {
+            OutputMode::Nt => match value {
                 PvField::Structure(s) => format_old_new_line(label, s),
                 _ => format!("{label}(non-NT value)\n"),
             },
@@ -242,17 +240,19 @@ async fn main() {
         && let Some(old_get) = &old_get
     {
         match old_get {
-            Ok(r) => print!("{}", render("Old : ", &r.value, &r.introspection)),
-            Err(e) => println!("Old : *** {e}"),
+            Ok(r) => {
+                epics_libcom_rs::epics_print!("{}", render("Old : ", &r.value, &r.introspection))
+            }
+            Err(e) => epics_libcom_rs::epics_println!("Old : *** {e}"),
         }
     }
     let new_label = new_echo_label(args.quiet);
     match &new_get {
-        Ok(r) => print!("{}", render(new_label, &r.value, &r.introspection)),
+        Ok(r) => epics_libcom_rs::epics_print!("{}", render(new_label, &r.value, &r.introspection)),
         // A readback GET failure is not the PUT result (already checked);
         // report it to stderr so quiet's stdout stays value-only.
         Err(e) if args.quiet => epics_libcom_rs::stderr_println!("pvput-rs: readback failed: {e}"),
-        Err(e) => println!("New : *** {e}"),
+        Err(e) => epics_libcom_rs::epics_println!("New : *** {e}"),
     }
 }
 

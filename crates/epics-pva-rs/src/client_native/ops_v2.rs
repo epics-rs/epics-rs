@@ -47,6 +47,7 @@ use super::decode::{
     decode_op_response,
 };
 use super::monitor_queue::DeliveryTask;
+use super::pvput_text::{bracket_elements, parse_elements, parse_index, parse_to_pod};
 use super::server_conn::{CircuitId, Reply, ServerConn};
 
 /// Decode a one-shot GET/PUT/RPC op-response frame, closing the virtual
@@ -5141,18 +5142,21 @@ fn value_target_desc(intro: &FieldDesc) -> &FieldDesc {
 }
 
 /// Classify the legacy pvAccessCPP positional bare-token PUT form
-/// against the prototype and lower it to a full [`PvField`] via
-/// [`build_put_value`]. pvAccessCPP `pvtoolsSrc/pvput.cpp:144-178`:
+/// against the prototype and lower it to a full [`PvField`]. pvAccessCPP
+/// `pvtoolsSrc/pvput.cpp:144-178`:
 ///
-/// - a lone `[...]` token is `value=[...]` whatever `.value` is, parsed as
-///   JSON as pvxs `put.cpp:132-133` does, so `"a,b"` is one element and a
-///   union takes its member as `json.cpp:362-399` assigns one.
+/// - a lone `[...]` token is `value=[...]` whatever `.value` is: the
+///   elements of a number or bool array are texts ([`bracketed_numbers`]),
+///   any other is parsed as JSON as pvxs `put.cpp:132-133` does, so `"a,b"`
+///   is one element and a union takes its member as `json.cpp:362-399`
+///   assigns one.
 /// - scalar-array `.value`: the first token is the compatibility length
 ///   and is dropped (`bare.slice(1)`), the rest are the elements.
 /// - scalar `.value`: exactly one token (more than one is rejected,
 ///   matching upstream's "Can't assign multiple values to scalar").
-/// - any other shape: tokens are space-joined and lowered as-is; a
-///   structure refuses them (pvput.cpp:205-206).
+/// - any other shape: tokens are space-joined and lowered as the JSON they
+///   stand for ([`text_as_json`]); a structure refuses them
+///   (pvput.cpp:205-206).
 ///
 /// The decision needs the prototype, so this runs from inside the PUT
 /// op after INIT (see [`op_put_inner_build`]).
@@ -5164,8 +5168,11 @@ fn build_put_value_from_tokens<T: AsRef<[u8]>>(
     if let [token] = tokens
         && token.as_ref().starts_with(b"[")
     {
-        let json = parse_pvput_json(token.as_ref()).map_err(PvaError::InvalidValue)?;
         return with_value(intro, |desc| {
+            if let Some(numbers) = bracketed_numbers(desc, token) {
+                return numbers;
+            }
+            let json = parse_pvput_json(token.trim()).map_err(PvaError::InvalidValue)?;
             parse_json_into_field(desc, &json, 0, &mut BitSet::new())
         });
     }
@@ -5175,29 +5182,44 @@ fn build_put_value_from_tokens<T: AsRef<[u8]>>(
             // each one after it is an element, whole, as pvput.cpp:172-176
             // hands `bare` to putFrom: `a,b` is one string and ` a` keeps
             // its space.
-            let items = tokens
-                .iter()
-                .skip(1)
-                .map(|tok| match st {
-                    ScalarType::String => Ok(ScalarValue::String(tok.as_ref().into())),
-                    _ => ScalarValue::parse(*st, utf8(tok.as_ref())?.trim())
-                        .map_err(PvaError::InvalidValue),
-                })
-                .collect::<PvaResult<Vec<_>>>()?;
-            with_value(intro, |_| Ok(PvField::ScalarArray(items)))
+            let items = parse_elements(*st, tokens.iter().skip(1))?;
+            with_value(intro, |_| Ok(items))
         }
-        FieldDesc::Scalar(_) => {
-            if tokens.len() != 1 {
+        FieldDesc::Scalar(st) => {
+            let [token] = tokens else {
                 return Err(PvaError::InvalidValue(
                     "Can't assign multiple values to scalar".to_string(),
                 ));
+            };
+            let v = parse_to_pod(*st, token)?;
+            with_value(intro, |_| Ok(PvField::Scalar(v)))
+        }
+        _ => None,
+    }
+}
+
+/// The JSON a bare text stands for in a field of type `desc`, split as
+/// [`build_put_value`] splits it; a structure takes none.
+fn text_as_json(desc: &FieldDesc, text: &str) -> PvaResult<PutJson> {
+    let string = |text: &str| Ok(PutJson::String(text.to_string()));
+    let items = |separator: char, item: &dyn Fn(&str) -> PvaResult<PutJson>| {
+        let items = text.split(separator).map(str::trim);
+        let items: PvaResult<_> = items.filter(|s| !s.is_empty()).map(item).collect();
+        Ok(PutJson::Array(items?))
+    };
+    match desc {
+        FieldDesc::Scalar(_) | FieldDesc::Variant | FieldDesc::Union { .. } => string(text),
+        FieldDesc::ScalarArray(_) | FieldDesc::VariantArray => items(',', &string),
+        FieldDesc::UnionArray { .. } => items(';', &string),
+        FieldDesc::StructureArray { fields, .. } => items(';', &|text| {
+            let mut pairs = Vec::new();
+            if let Some(i) = struct_element_target(fields) {
+                let (name, member) = &fields[i];
+                pairs.push((name.clone(), text_as_json(member, text)?));
             }
-            plain_value(intro, tokens[0].as_ref())
-        }
-        _ => {
-            let tokens: Vec<&[u8]> = tokens.iter().map(AsRef::as_ref).collect();
-            plain_value(intro, &tokens.join(&b' '))
-        }
+            Ok(PutJson::Object(pairs))
+        }),
+        FieldDesc::Structure { .. } => Err(struct_refuses(&FieldDesc::Scalar(ScalarType::String))),
     }
 }
 
@@ -5296,17 +5318,13 @@ fn resolve_enum_index(token: &[u8], choices: Option<&[PvString]>) -> PvaResult<i
             return Ok(i as i32);
         }
     }
-    // `idxfld->putFrom(bare[0])`: pvData `parseToPOD` into the int32 index,
-    // base 0 and range checked.
+    // `idxfld->putFrom(bare[0])`.
     let token = String::from_utf8_lossy(token);
-    crate::pvdata::convert::parse_to_i64(&token)
-        .ok()
-        .and_then(|n| i32::try_from(n).ok())
-        .ok_or_else(|| {
-            PvaError::InvalidValue(format!(
-                "enum value '{token}' is neither a choice label nor an integer index"
-            ))
-        })
+    parse_index(&token).ok_or_else(|| {
+        PvaError::InvalidValue(format!(
+            "enum value '{token}' is neither a choice label nor an integer index"
+        ))
+    })
 }
 
 /// Build the `(value, changed-bits)` delta for a bare write to an `enum_t`
@@ -5700,47 +5718,67 @@ fn field_desc_at_path<'a>(desc: &'a FieldDesc, parts: &[&str]) -> Option<&'a Fie
     }
 }
 
-/// One JSON scalar into a field of type `st` as pvxs converts what
-/// `apply_ast` hands it: by `copyIn` into a scalar field (`data.cpp:536-603`),
-/// which refuses a real into a bool, and by `convertArr` into an array
-/// element (`json.cpp:415-431`); `side` says which. A JSON string is
-/// `Value::from(std::string)` (pvxs `json.cpp:375`).
-fn json_scalar_to_value(
-    st: ScalarType,
-    j: &PutJson,
-    side: crate::pvdata::ScalarCopy,
-) -> PvaResult<ScalarValue> {
-    if let PutJson::String(s) = j {
-        return crate::pvdata::convert::scalar_from_str(st, s)
-            .map_err(|e| PvaError::InvalidValue(e.to_string()));
+/// One JSON scalar into a field of type `st`: its text, as [`parse_to_pod`]
+/// reads any.
+fn json_scalar_to_value(st: ScalarType, j: &PutJson) -> PvaResult<ScalarValue> {
+    match j {
+        PutJson::Number(n) if st == ScalarType::String => {
+            Ok(ScalarValue::String(number_as_text(n).into()))
+        }
+        PutJson::Number(text) | PutJson::String(text) => parse_to_pod(st, text),
+        PutJson::Bool(b) => parse_to_pod(st, &b.to_string()),
+        _ => Err(PvaError::InvalidValue(format!(
+            "cannot assign JSON {j} to a {st:?} field"
+        ))),
     }
-    json_scalar(j)
-        .and_then(|v| crate::pvdata::coerce_scalar(&v, st, side))
-        .ok_or_else(|| PvaError::InvalidValue(format!("cannot assign JSON {j} to a {st:?} field")))
+}
+
+/// What a string field takes for a JSON number: pvxs's print of it
+/// (`data.cpp:602`), or as written when that, of six digits, is another
+/// number.
+fn number_as_text(written: &str) -> String {
+    use crate::pvdata::{ScalarCopy, coerce_scalar};
+    let double = |text: &str| parse_to_pod(ScalarType::Double, text).ok();
+    let st = json_number_type(written);
+    parse_to_pod(st, written)
+        .ok()
+        .and_then(|v| coerce_scalar(&v, ScalarType::String, ScalarCopy::In))
+        .map(|v| v.to_string())
+        .filter(|printed| printed == "nan" || double(printed) == double(written))
+        .unwrap_or_else(|| written.to_string())
+}
+
+/// The type yajl gives a JSON number by its spelling (`yajl_lex.c:497-523`).
+fn json_number_type(written: &str) -> ScalarType {
+    let digits = written.strip_prefix('-').unwrap_or(written);
+    if digits.bytes().all(|b| b.is_ascii_digit()) {
+        ScalarType::Long
+    } else {
+        ScalarType::Double
+    }
+}
+
+/// The type of a JSON scalar on its own.
+fn json_scalar_type(j: &PutJson) -> Option<ScalarType> {
+    match j {
+        PutJson::Bool(_) => Some(ScalarType::Boolean),
+        PutJson::Number(n) => Some(json_number_type(n)),
+        PutJson::String(_) => Some(ScalarType::String),
+        _ => None,
+    }
 }
 
 /// Infer an `any` (variant) value from a JSON scalar — narrowest type that
 /// holds it, mirroring pvData's variant-union assignment which wraps the
 /// JSON token's native scalar type (parseinto.cpp:99-104).
 fn json_to_variant(j: &PutJson) -> PvaResult<(FieldDesc, PvField)> {
-    let sv = json_scalar(j).ok_or_else(|| {
+    let st = json_scalar_type(j).ok_or_else(|| {
         PvaError::InvalidValue(
             "cannot infer an 'any' value from a JSON array, object, or null".to_string(),
         )
     })?;
-    Ok((FieldDesc::Scalar(sv.scalar_type()), PvField::Scalar(sv)))
-}
-
-/// A JSON bool, number or string as the scalar of its own type.
-fn json_scalar(j: &PutJson) -> Option<ScalarValue> {
-    use epics_base_rs::json5::Number as N;
-    Some(match j {
-        PutJson::Bool(b) => ScalarValue::Boolean(*b),
-        PutJson::Number(N::Int(v)) => ScalarValue::Long(*v),
-        PutJson::Number(N::Float(f)) => ScalarValue::Double(*f),
-        PutJson::String(s) => ScalarValue::String(s.clone().into()),
-        _ => return None,
-    })
+    let v = json_scalar_to_value(st, j)?;
+    Ok((FieldDesc::Scalar(st), PvField::Scalar(v)))
 }
 
 /// pvxs `type_from_ast` and `apply_ast` of a JSON value with no field type
@@ -5784,13 +5822,11 @@ fn json_infer(j: &PutJson) -> PvaResult<(FieldDesc, PvField)> {
             ))
         }
         PutJson::Array(items) => {
-            let mut elems = Vec::with_capacity(items.len());
             let mut widest = ScalarType::Double;
             for (i, e) in items.iter().enumerate() {
-                let Some(v) = json_scalar(e) else {
+                let Some(t) = json_scalar_type(e) else {
                     return untyped("an array of a null, an array or an object");
                 };
-                let t = v.scalar_type();
                 widest = match (i, widest, t) {
                     (0, _, t) => t,
                     (_, w, t) if w == t => w,
@@ -5801,15 +5837,11 @@ fn json_infer(j: &PutJson) -> PvaResult<(FieldDesc, PvField)> {
                     (_, ScalarType::Boolean, t) | (_, t, ScalarType::Boolean) => t,
                     (_, w, _) => w,
                 };
-                elems.push(v);
             }
-            let elems = elems
+            let elems = items
                 .iter()
-                .map(|v| crate::pvdata::coerce_scalar(v, widest, crate::pvdata::ScalarCopy::Array))
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| {
-                    PvaError::InvalidValue(format!("JSON {j} does not convert into {widest:?}[]"))
-                })?;
+                .map(|e| json_scalar_to_value(widest, e))
+                .collect::<PvaResult<_>>()?;
             Ok((FieldDesc::ScalarArray(widest), PvField::ScalarArray(elems)))
         }
         _ => json_to_variant(j),
@@ -5835,7 +5867,7 @@ fn parse_json_into_field(
 ) -> PvaResult<PvField> {
     match desc {
         FieldDesc::Scalar(st) => {
-            let v = json_scalar_to_value(*st, j, crate::pvdata::ScalarCopy::In)?;
+            let v = json_scalar_to_value(*st, j)?;
             changed.set(base_bit);
             Ok(PvField::Scalar(v))
         }
@@ -5847,11 +5879,7 @@ fn parse_json_into_field(
             })?;
             let mut items = Vec::with_capacity(arr.len());
             for e in arr {
-                items.push(json_scalar_to_value(
-                    *st,
-                    e,
-                    crate::pvdata::ScalarCopy::Array,
-                )?);
+                items.push(json_scalar_to_value(*st, e)?);
             }
             changed.set(base_bit);
             Ok(PvField::ScalarArray(items))
@@ -6050,7 +6078,7 @@ fn json_onto(
 /// unselects it, each key of an object selects that member, keeping what it
 /// held if it was selected, and assigns into it, so the last key stands, and
 /// a scalar goes into the selected member, or else the first member it
-/// converts into (`data.cpp:708-727`). An array assigns none.
+/// converts into (`data.cpp:708-727`) that holds it. An array assigns none.
 fn json_into_union(desc: &FieldDesc, j: &PutJson, cur: Option<&PvField>) -> PvaResult<PvField> {
     let FieldDesc::Union { variants, .. } = desc else {
         return Err(PvaError::InvalidValue(format!(
@@ -6084,8 +6112,41 @@ fn json_into_union(desc: &FieldDesc, j: &PutJson, cur: Option<&PvField>) -> PvaR
             "a JSON array assigns no member of a union, got {j}"
         ))),
         _ => {
-            let (src_ty, src) = json_to_variant(j)?;
-            crate::pvdata::copy_in_field(desc, cur, Some(&src_ty), &src)
+            let select = |selector: usize, value: PvField| PvField::Union {
+                selector: selector as i32,
+                variant_name: variants[selector].0.clone(),
+                value: Box::new(value),
+            };
+            if let Some(PvField::Union {
+                selector, value, ..
+            }) = cur
+                && let Ok(i) = usize::try_from(*selector)
+                && let Some((_, member)) = variants.get(i)
+            {
+                let held = Some((**value).clone());
+                return Ok(select(
+                    i,
+                    json_onto(member, j, held, 0, &mut BitSet::new())?,
+                ));
+            }
+            // A member that takes it only as another type's spelling (`1` for
+            // a bool, `1.0` for an integer) comes after those pvxs converts it
+            // into.
+            let own = json_to_variant(j).ok();
+            let converts = |member: &FieldDesc| {
+                own.as_ref().is_some_and(|(ty, v)| {
+                    crate::pvdata::copy_in_field(member, None, Some(ty), v).is_some()
+                })
+            };
+            variants
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (_, member))| {
+                    let value = parse_json_into_field(member, j, 0, &mut BitSet::new()).ok()?;
+                    Some((!converts(member), select(i, value)))
+                })
+                .min_by_key(|(respelled, _)| *respelled)
+                .map(|(_, u)| u)
                 .ok_or_else(|| PvaError::InvalidValue(format!("no member of the union takes {j}")))
         }
     }
@@ -6115,10 +6176,11 @@ fn json_into_union(desc: &FieldDesc, j: &PutJson, cur: Option<&PvField>) -> PvaR
 fn parse_pvput_json(raw: &[u8]) -> Result<PutJson, String> {
     let invalid = |e: &dyn std::fmt::Display| format!("invalid JSON value: {e}");
     let raw = std::str::from_utf8(raw).map_err(|e| invalid(&e))?;
-    epics_base_rs::json5::parse(raw.trim()).map_err(|e| invalid(&e))
+    epics_base_rs::json5::parse_as_written(raw.trim()).map_err(|e| invalid(&e))
 }
 
-type PutJson = epics_base_rs::json5::Value;
+/// Its numbers are text, for [`parse_to_pod`] to read.
+type PutJson = epics_base_rs::json5::Tree<String>;
 
 fn build_put_field_pairs(
     intro: &FieldDesc,
@@ -6129,23 +6191,28 @@ fn build_put_field_pairs(
     for (fname, raw) in pairs {
         let parts: Vec<&str> = fname.split('.').filter(|s| !s.is_empty()).collect();
         let (bit, desc) = put_target(intro, fname)?;
-        // pvput.cpp:222 tests the untrimmed first character: ` [1]` is a
-        // plain value.
-        if raw.starts_with(b"[") || raw.starts_with(b"{") {
+        let fv = if let Some(numbers) = bracketed_numbers(desc, raw) {
+            changed.set(bit);
+            numbers?
+        } else if raw.starts_with(b"[") || raw.starts_with(b"{") {
+            // pvput.cpp:222 tests the untrimmed first character: ` [1]` is a
+            // plain value.
             let json = parse_pvput_json(raw)
                 .map_err(|e| PvaError::InvalidValue(format!("{fname} : {e}")))?;
             // `parse_json_into_field` marks the assigned leaves (or the
             // array/leaf bit) — do not also blanket-mark the field bit.
-            let fv = parse_json_into_field(desc, &json, bit, &mut changed)?;
-            assign_at_path(&mut value, intro, &parts, fv);
-        } else if let FieldDesc::Scalar(_) = desc {
-            assign_at_path(&mut value, intro, &parts, build_put_bytes(desc, raw)?);
+            parse_json_into_field(desc, &json, bit, &mut changed)?
+        } else if let FieldDesc::Scalar(st) = desc {
+            let v = parse_to_pod(*st, raw)?;
             changed.set(bit);
+            PvField::Scalar(v)
         } else {
             // pvput.cpp:233-236: a plain value writes only a scalar field;
             // any other is reported and left out of the put.
             epics_libcom_rs::stderr_println!("{fname} : Error: need a scalar field");
-        }
+            continue;
+        };
+        assign_at_path(&mut value, intro, &parts, fv);
     }
     Ok((value, changed))
 }
@@ -6380,6 +6447,16 @@ fn build_put_variant(value_str: impl Into<PvString>) -> VariantValue {
     }
 }
 
+/// The member of a structure-array element that takes its text: one named
+/// `value`, else the first scalar or scalar array.
+fn struct_element_target(fields: &[(String, FieldDesc)]) -> Option<usize> {
+    fields.iter().position(|(n, _)| n == "value").or_else(|| {
+        fields
+            .iter()
+            .position(|(_, d)| matches!(d, FieldDesc::Scalar(_) | FieldDesc::ScalarArray(_)))
+    })
+}
+
 /// Build one element of a structure array. The token is routed
 /// into the element's `value` field if present, otherwise into its
 /// first scalar / scalar-array leaf; every other field is default-
@@ -6389,13 +6466,7 @@ fn build_put_struct_element(desc: &FieldDesc, value_str: &str) -> PvaResult<PvFi
     let FieldDesc::Structure { fields, struct_id } = desc else {
         return build_put_value(desc, value_str);
     };
-    // Prefer a field literally named "value"; else the first scalar or
-    // scalar-array leaf.
-    let target = member_named(fields, "value")?.or_else(|| {
-        fields
-            .iter()
-            .position(|(_, d)| matches!(d, FieldDesc::Scalar(_) | FieldDesc::ScalarArray(_)))
-    });
+    let target = struct_element_target(fields)?;
     let mut s = PvStructure::new(struct_id);
     for (idx, (name, child)) in fields.iter().enumerate() {
         if Some(idx) == target {
@@ -6635,14 +6706,21 @@ mod tests {
 
         #[test]
         fn field_pairs_mode_takes_the_same_dialect() {
+            let intro = FieldDesc::Structure {
+                struct_id: String::new(),
+                fields: vec![("m".to_string(), proto())].into(),
+            };
             for input in [
-                "value=[1.0,2.0]",
-                "value=[1.0,2.0] // two",
-                "value=[/* lead */1.0,2.0]",
+                r#"m={"value":[1.0,2.0]}"#,
+                "m={value:[1.0,2.0]} // two",
+                "m={/* lead */ value:[1.0,2.0]}",
             ] {
-                let (v, _) = build_put_from_args(&proto(), &tok(&[input]), None)
+                let (v, _) = build_put_from_args(&intro, &tok(&[input]), None)
                     .unwrap_or_else(|e| panic!("pvput accepts {input:?}, we must too: {e}"));
-                assert_eq!(elems(&v), vec![1.0, 2.0], "input {input:?}");
+                let PvField::Structure(top) = v else {
+                    panic!("expected Structure")
+                };
+                assert_eq!(elems(&top.fields[0].1), vec![1.0, 2.0], "input {input:?}");
             }
         }
     }
@@ -6859,7 +6937,7 @@ mod tests {
                 one(r#"[1, 2.5, "x", "7", {"ival":1,"sval":"z"}]"#),
                 [
                     Some((0, PvField::Scalar(S::Boolean(true)))),
-                    Some((1, PvField::Scalar(S::Int(2)))),
+                    Some((2, PvField::Scalar(S::String("2.5".into())))),
                     Some((2, PvField::Scalar(S::String("x".into())))),
                     Some((1, PvField::Scalar(S::Int(7)))),
                     Some((2, PvField::Scalar(S::String("z".into())))),
@@ -6967,99 +7045,199 @@ mod tests {
             }
         }
 
-        /// A JSON number goes into an integer as pvxs casts it, measured
-        /// against its `json::Parse().into()`: a scalar field through
-        /// `copyIn`'s 64-bit store (`data.cpp:536-578`), an array element
-        /// by `convertArr`'s direct cast (`sharedarray.cpp:161-167`); a real
-        /// into a bool field is refused (`data.cpp:579-593`).
-        #[test]
-        fn a_json_number_converts_as_pvxs_casts_it() {
-            use ScalarValue as S;
-            let one = |t: FieldDesc| FieldDesc::Structure {
+        fn value_struct(t: FieldDesc) -> FieldDesc {
+            FieldDesc::Structure {
                 struct_id: "s".to_string(),
                 fields: vec![("value".to_string(), t)].into(),
-            };
-            let value = |t: FieldDesc, tok: &str| -> PvaResult<PvField> {
-                let PvField::Structure(mut s) = build_put_from_args(&one(t), &t_(tok), None)?.0
-                else {
-                    panic!("expected Structure")
-                };
-                Ok(s.fields.remove(0).1)
-            };
-            fn t_(tok: &str) -> Vec<String> {
-                vec![tok.to_string()]
             }
-            let reals = "[1,Infinity,NaN,-Infinity,300.7,-1.5,1e10]";
-            let array = |t: ScalarType| value(FieldDesc::ScalarArray(t), reals).unwrap();
-            let min32 = S::Int(i32::MIN);
-            let min64 = S::Long(i64::MIN);
+        }
+
+        /// `.value` as `pvput` lowers `args` into a field of type `t`.
+        fn put(t: FieldDesc, args: &[&str]) -> PvaResult<PvField> {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let intro = value_struct(t);
+            let (whole, _) = build_put_from_args(&intro, &args, None)?;
+            // `pvput_tokens` takes the bare forms.
+            if !args[0].starts_with("value=") && !args[0].starts_with('{') {
+                let (tokens, _) =
+                    build_put_value_mode(&intro, PlainValue::Tokens(&args), None).unwrap();
+                assert_eq!(tokens, whole, "{args:?}");
+            }
+            let PvField::Structure(mut s) = whole else {
+                panic!("expected Structure")
+            };
+            Ok(s.fields.remove(0).1)
+        }
+
+        /// A number is stored or refused by what the field holds, not by the
+        /// form it is given in.
+        #[test]
+        fn a_number_is_held_or_refused_alike_in_every_form() {
+            use ScalarType as T;
+            use ScalarValue as S;
             let cases = [
+                (T::Boolean, "1", Some(S::Boolean(true))),
+                (T::Boolean, "0", Some(S::Boolean(false))),
+                (T::Boolean, "true", Some(S::Boolean(true))),
+                (T::Boolean, "2", None),
+                (T::Int, "1.0", Some(S::Int(1))),
+                (T::Int, "1e3", Some(S::Int(1000))),
+                (T::Int, "true", Some(S::Int(1))),
+                (T::Int, "0x10", Some(S::Int(16))),
+                (T::Int, "1.5", None),
+                (T::Int, "2147483648", None),
+                (T::Int, "Infinity", None),
+                (T::UByte, "255", Some(S::UByte(255))),
+                (T::UByte, "300", None),
+                (T::UByte, "-1", Some(S::UByte(255))),
+                (T::UByte, "-256", None),
+                (T::Long, "9007199254740993.0", Some(S::Long((1 << 53) + 1))),
+                (T::ULong, "18446744073709551615", Some(S::ULong(u64::MAX))),
+                (T::ULong, "18446744073709551616", None),
+                (T::Float, "1e-39", Some(S::Float(1e-39))),
+                (T::Float, "1e-46", None),
+                (T::Float, "1e39", None),
                 (
-                    array(ScalarType::Int),
-                    vec![
-                        S::Int(1),
-                        min32.clone(),
-                        min32.clone(),
-                        min32.clone(),
-                        S::Int(300),
-                        S::Int(-1),
-                        min32,
-                    ],
+                    T::Double,
+                    "18446744073709551616",
+                    Some(S::Double(2f64.powi(64))),
                 ),
-                (
-                    array(ScalarType::UByte),
-                    [1, 0, 0, 0, 44, 255, 0].map(S::UByte).to_vec(),
-                ),
-                (
-                    array(ScalarType::UInt),
-                    [1, 0, 0, 0, 300, u32::MAX, 1410065408]
-                        .map(S::UInt)
-                        .to_vec(),
-                ),
-                (
-                    array(ScalarType::Long),
-                    vec![
-                        S::Long(1),
-                        min64.clone(),
-                        min64.clone(),
-                        min64,
-                        S::Long(300),
-                        S::Long(-1),
-                        S::Long(10_000_000_000),
-                    ],
-                ),
-                (
-                    array(ScalarType::ULong),
-                    [1, 0, 1 << 63, 1 << 63, 300, u64::MAX, 10_000_000_000]
-                        .map(S::ULong)
-                        .to_vec(),
-                ),
-                (
-                    value(FieldDesc::ScalarArray(ScalarType::Boolean), "[2.5,0,NaN]").unwrap(),
-                    [true, false, true].map(S::Boolean).to_vec(),
-                ),
+                (T::Double, "Infinity", Some(S::Double(f64::INFINITY))),
+                (T::Double, "1e999", None),
+                (T::Double, "1e-400", None),
+                (T::Double, "null", None),
             ];
-            for (got, want) in cases {
-                assert_eq!(got, PvField::ScalarArray(want));
+            for (st, text, want) in cases {
+                let quoted = format!("\"{text}\"");
+                let scalars = [
+                    text.to_string(),
+                    format!("value={text}"),
+                    format!("{{\"value\":{text}}}"),
+                    format!("{{\"value\":{quoted}}}"),
+                ];
+                for arg in &scalars {
+                    let got = put(FieldDesc::Scalar(st), &[arg]).ok();
+                    assert_eq!(got, want.clone().map(PvField::Scalar), "{arg} into {st:?}");
+                }
+                let arrays = [
+                    vec!["1".to_string(), text.to_string()],
+                    vec![format!("[{text}]")],
+                    vec![format!("value=[ {quoted}, ]")],
+                    vec![format!("['{text}']")],
+                    vec![format!("[/* one */ {text}]")],
+                    vec![format!("{{\"value\":[{text}]}}")],
+                ];
+                for args in &arrays {
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    let got = put(FieldDesc::ScalarArray(st), &args).ok();
+                    let want = want.clone().map(|v| PvField::ScalarArray(vec![v]));
+                    assert_eq!(got, want, "{args:?} into {st:?}[]");
+                }
             }
-            let scalar = |t: ScalarType, json: &str| {
-                value(FieldDesc::Scalar(t), &format!(r#"{{"value":{json}}}"#))
+        }
+
+        /// A JSON number goes into a string as pvxs prints it, if that is the
+        /// same number.
+        #[test]
+        fn a_json_number_into_a_string_stays_the_number() {
+            for (json, text) in [
+                ("1e10", "1e+10"),
+                ("2.50", "2.5"),
+                ("-0", "0"),
+                ("NaN", "nan"),
+                ("true", "true"),
+                ("1.23456789", "1.23456789"),
+                ("18446744073709551615", "18446744073709551615"),
+                ("1e-400", "1e-400"),
+            ] {
+                let arg = format!("{{\"value\":{json}}}");
+                assert_eq!(
+                    put(FieldDesc::Scalar(ScalarType::String), &[&arg]).unwrap(),
+                    PvField::Scalar(ScalarValue::String(text.into())),
+                    "{json}"
+                );
+            }
+        }
+
+        /// A union takes a value into the first member pvxs converts it into
+        /// that holds it, and only then into one that takes another type's
+        /// spelling, in JSON and bare.
+        #[test]
+        fn a_union_member_is_one_that_holds_the_value() {
+            use ScalarType as T;
+            use ScalarValue as S;
+            let union = |members: &[FieldDesc]| FieldDesc::Union {
+                struct_id: String::new(),
+                variants: ('a'..)
+                    .zip(members)
+                    .map(|(n, m)| (n.to_string(), m.clone()))
+                    .collect(),
             };
-            let fields = [
-                (scalar(ScalarType::Int, "Infinity"), S::Int(0)),
-                (scalar(ScalarType::Int, "1e10"), S::Int(1410065408)),
-                (scalar(ScalarType::Long, "1e21"), S::Long(i64::MIN)),
-                (scalar(ScalarType::ULong, "NaN"), S::ULong(1 << 63)),
-                (scalar(ScalarType::UByte, "-1.5"), S::UByte(255)),
+            let pair = |a, b| union(&[FieldDesc::Scalar(a), FieldDesc::Scalar(b)]);
+            let cases = [
+                (T::Boolean, T::Int, r#"{"value":1}"#, 0, S::Boolean(true)),
+                (T::Boolean, T::Int, r#"{"value":1.0}"#, 1, S::Int(1)),
+                (T::Boolean, T::Int, r#"{"value":"1"}"#, 1, S::Int(1)),
+                (T::Boolean, T::Int, "1", 1, S::Int(1)),
+                (T::Boolean, T::Byte, "300", -1, S::Int(0)),
+                (T::Int, T::Boolean, r#"{"value":true}"#, 0, S::Int(1)),
+                (T::Int, T::Boolean, "true", 1, S::Boolean(true)),
+                (T::Int, T::Double, "1.0", 1, S::Double(1.0)),
+                (T::Int, T::Double, r#"{"value":1.5}"#, 1, S::Double(1.5)),
+                (T::Short, T::Double, "40000", 1, S::Double(40000.0)),
                 (
-                    scalar(ScalarType::String, "1e10"),
-                    S::String("1e+10".into()),
+                    T::Short,
+                    T::Double,
+                    r#"{"value":40000}"#,
+                    1,
+                    S::Double(40000.0),
                 ),
+                (T::Short, T::Byte, "1.0", 0, S::Short(1)),
             ];
-            for (got, want) in fields {
-                assert_eq!(got.unwrap(), PvField::Scalar(want));
+            for (a, b, arg, selector, want) in cases {
+                let got = put(pair(a, b), &[arg]);
+                if selector < 0 {
+                    got.unwrap_err();
+                    continue;
+                }
+                assert_eq!(
+                    got.unwrap(),
+                    PvField::Union {
+                        selector,
+                        variant_name: ["a", "b"][selector as usize].to_string(),
+                        value: Box::new(PvField::Scalar(want)),
+                    },
+                    "{arg} into {a:?}, {b:?}"
+                );
             }
-            scalar(ScalarType::Boolean, "2.5").unwrap_err();
+            let any = union(&[FieldDesc::Variant]);
+            let PvField::Union { selector: 0, .. } = put(any, &["text"]).unwrap() else {
+                panic!("a string goes into an `any` member")
+            };
+        }
+
+        /// A bare text into an array of unions or structures is held or
+        /// refused by the member that takes it.
+        #[test]
+        fn a_bare_text_is_not_cut_into_a_compound_array() {
+            let byte = || vec![("x".to_string(), FieldDesc::Scalar(ScalarType::Byte))];
+            let unions = FieldDesc::UnionArray {
+                struct_id: String::new(),
+                variants: byte(),
+            };
+            let structs = FieldDesc::StructureArray {
+                struct_id: String::new(),
+                fields: byte().into(),
+            };
+            for desc in [unions, structs] {
+                put(desc.clone(), &["1; 300"]).unwrap_err();
+                let len = match put(desc, &["1; 2.0"]).unwrap() {
+                    PvField::UnionArray(items) => items.len(),
+                    PvField::StructureArray(items) => items.len(),
+                    other => panic!("{other:?}"),
+                };
+                assert_eq!(len, 2);
+            }
         }
 
         /// A repeated JSON key assigns its field again, in document order,
@@ -7340,8 +7518,7 @@ mod tests {
             assert_eq!(scalar_at(&value, &["value", "index"]), &ScalarValue::Int(1));
         }
 
-        /// pvxs `put.cpp:135` parses the text with `parseTo` at base 0, and a
-        /// bool takes only "true" or "false".
+        /// pvxs `put.cpp:135` parses the text with `parseTo` at base 0.
         #[test]
         fn bare_token_parses_as_pvxs_put_does() {
             for (tok, want) in [("010", 8), ("0x10", 16), (" 5", 5)] {
@@ -7350,13 +7527,6 @@ mod tests {
                 assert_eq!(
                     scalar_at(&value, &["value"]),
                     &ScalarValue::Int(want),
-                    "{tok:?}"
-                );
-            }
-            for tok in ["1", "0"] {
-                let intro = nt(ScalarType::Boolean);
-                assert!(
-                    build_put_from_args(&intro, &t(&[tok]), None).is_err(),
                     "{tok:?}"
                 );
             }
@@ -7437,6 +7607,146 @@ mod tests {
             assert!(changed.get(intro.bit_for_path("alarm.severity").unwrap()));
             assert!(changed.get(intro.bit_for_path("alarm.status").unwrap()));
             assert!(!changed.get(intro.bit_for_path("value").unwrap()));
+        }
+
+        /// A quoted value goes to the first scalar member of a union that holds
+        /// it, and an array member is passed over, as C pvput answered.
+        #[test]
+        fn a_quoted_number_goes_to_the_union_member_that_holds_it() {
+            use ScalarType::{Boolean, Double, Short, String as Text, UShort};
+            use ScalarValue as V;
+            let member = |st| FieldDesc::Scalar(st);
+            let words = FieldDesc::ScalarArray(ScalarType::Int);
+            let cases = [
+                (
+                    vec![member(Short), member(Text)],
+                    "7",
+                    Some((0, V::Short(7))),
+                ),
+                (
+                    vec![member(Short), member(Text)],
+                    "40000",
+                    Some((1, V::String("40000".into()))),
+                ),
+                (
+                    vec![member(Short), member(Double)],
+                    "40000",
+                    Some((1, V::Double(40000.0))),
+                ),
+                (vec![words, member(Short)], "7", Some((1, V::Short(7)))),
+                (vec![member(Short)], "40000", None),
+                (vec![member(UShort), member(Boolean)], "5000000000", None),
+            ];
+            for (members, text, want) in cases {
+                let variants = (0..)
+                    .zip(members)
+                    .map(|(i, m)| (format!("m{i}"), m))
+                    .collect();
+                let intro = FieldDesc::Structure {
+                    struct_id: String::new(),
+                    fields: vec![(
+                        "value".to_string(),
+                        FieldDesc::Union {
+                            struct_id: String::new(),
+                            variants,
+                        },
+                    )]
+                    .into(),
+                };
+                let put =
+                    build_put_from_args(&intro, &t(&[&format!("{{\"value\":\"{text}\"}}")]), None);
+                let got = put.ok().map(|(v, _)| match v {
+                    PvField::Structure(s) => s.fields[0].1.clone(),
+                    other => panic!("expected a structure, got {other:?}"),
+                });
+                let want = want.map(|(selector, v)| PvField::Union {
+                    selector,
+                    variant_name: format!("m{selector}"),
+                    value: Box::new(PvField::Scalar(v)),
+                });
+                assert_eq!(got, want, "{text}");
+            }
+        }
+
+        /// Every integer type at its limits and one past them, in every form
+        /// pvput reads as text, as C pvput answered. An unsigned type takes a
+        /// negative whose magnitude it can hold, and wraps it.
+        #[test]
+        fn an_integer_the_type_cannot_hold_is_refused() {
+            use ScalarValue as V;
+            type Limits = (ScalarType, i128, i128, fn(i128) -> ScalarValue);
+            let types: [Limits; 8] = [
+                (ScalarType::Byte, i8::MIN.into(), i8::MAX.into(), |v| {
+                    V::Byte(v as i8)
+                }),
+                (ScalarType::Short, i16::MIN.into(), i16::MAX.into(), |v| {
+                    V::Short(v as i16)
+                }),
+                (ScalarType::Int, i32::MIN.into(), i32::MAX.into(), |v| {
+                    V::Int(v as i32)
+                }),
+                (ScalarType::Long, i64::MIN.into(), i64::MAX.into(), |v| {
+                    V::Long(v as i64)
+                }),
+                (ScalarType::UByte, 0, u8::MAX.into(), |v| V::UByte(v as u8)),
+                (ScalarType::UShort, 0, u16::MAX.into(), |v| {
+                    V::UShort(v as u16)
+                }),
+                (ScalarType::UInt, 0, u32::MAX.into(), |v| V::UInt(v as u32)),
+                (ScalarType::ULong, 0, u64::MAX.into(), |v| {
+                    V::ULong(v as u64)
+                }),
+            ];
+            let put = |field: FieldDesc, args: &[String]| {
+                let intro = FieldDesc::Structure {
+                    struct_id: String::new(),
+                    fields: vec![("value".to_string(), field)].into(),
+                };
+                build_put_from_args(&intro, args, None)
+                    .map(|(v, _)| match v {
+                        PvField::Structure(s) => s.fields[0].1.clone(),
+                        other => panic!("expected a structure, got {other:?}"),
+                    })
+                    .map_err(|e| e.to_string())
+            };
+            for (st, min, max, value) in types {
+                let lowest = if min == 0 { -max } else { min };
+                for v in [lowest - 1, lowest, -1, 0, 1, max, max + 1] {
+                    let answer = |ok: PvField, element: &str| match v {
+                        v if v < lowest || v > max => Err(format!(
+                            "invalid value: {element}parseToPOD: Too large to represent"
+                        )),
+                        _ => Ok(ok),
+                    };
+                    let scalar = PvField::Scalar(value(v));
+                    for arg in [
+                        format!("{v}"),
+                        format!("value={v}"),
+                        format!("{{\"value\":\"{v}\"}}"),
+                    ] {
+                        assert_eq!(
+                            put(FieldDesc::Scalar(st), &t(&[&arg])),
+                            answer(scalar.clone(), ""),
+                            "{st:?} {arg}"
+                        );
+                    }
+                    let v = v.to_string();
+                    let array = PvField::ScalarArray(vec![value(1), value(v.parse().unwrap())]);
+                    let element = "failed to parse element at index 1: ";
+                    for args in [
+                        t(&["2", "1", &v]),
+                        t(&[&format!("[1,{v}]")]),
+                        t(&[&format!("[\"1\",\"{v}\"]")]),
+                        t(&[&format!("value=[1,{v}]")]),
+                    ] {
+                        assert_eq!(
+                            put(FieldDesc::ScalarArray(st), &args),
+                            answer(array.clone(), element),
+                            "{st:?}[] {args:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 

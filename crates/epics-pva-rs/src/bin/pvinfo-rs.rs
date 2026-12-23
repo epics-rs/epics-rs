@@ -74,9 +74,9 @@ fn show_credentials_for(verbose: bool, show_credentials: bool) -> bool {
 /// (`tools/info.cpp:123-126`).
 fn target_information() {
     match target_information_string() {
-        Ok(s) => print!("{s}"),
+        Ok(s) => epics_libcom_rs::epics_print!("{s}"),
         Err((partial, what)) => {
-            print!("{partial}");
+            epics_libcom_rs::epics_print!("{partial}");
             epics_libcom_rs::stderr_println!("\x1b[31;1mERROR\x1b[0m: {what}");
             std::process::exit(1);
         }
@@ -90,7 +90,7 @@ async fn main() {
     // pvxs `-V` prints version_information and exits before any client
     // setup (tools/info.cpp `case 'V'`).
     if args.version {
-        print!("{}", cli::version_information());
+        epics_libcom_rs::epics_print!("{}", cli::version_information());
         return;
     }
 
@@ -113,8 +113,7 @@ async fn main() {
     // `(s)`, which pvput and pvcall do not have. It returns 1; a
     // clap-required argument would have exited 2.
     if args.pv_names.is_empty() {
-        epics_libcom_rs::stderr_println!("No pv name(s) specified. ('pvinfo -h' for help.)");
-        std::process::exit(1);
+        epics_pva_rs::cli::usage_error("No pv name(s) specified. ('pvinfo -h' for help.)");
     }
 
     // Build the client with the parsed `-w` as the operation timeout,
@@ -167,12 +166,17 @@ async fn main() {
                                 } else {
                                     format!(":{}", c.authority)
                                 };
-                                println!("# TLS x509{authority}/{}@{server_addr}", c.account);
+                                epics_libcom_rs::epics_println!(
+                                    "# TLS x509{authority}/{}@{server_addr}",
+                                    c.account
+                                );
                             }
                             None => {
                                 // Plain `pva://` TCP — no peer certificate,
                                 // so no X.509 identity to report.
-                                println!("# anonymous/anonymous@{server_addr}");
+                                epics_libcom_rs::epics_println!(
+                                    "# anonymous/anonymous@{server_addr}"
+                                );
                             }
                         }
                     }
@@ -181,7 +185,10 @@ async fn main() {
                     // Rust-specific `<pv>` / `Server:` / `Type:` label block; the
                     // `--show-credentials` `#` line above is a Rust-only
                     // diagnostic kept ahead of the pvxs-format block.
-                    print!("{}", format::format_info_value(pv_name, server_addr, &desc));
+                    epics_libcom_rs::epics_print!(
+                        "{}",
+                        format::format_info_value(pv_name, server_addr, &desc)
+                    );
                 }
                 // One Timeout line for the batch (tools/info.cpp:113-115).
                 Err(epics_pva_rs::error::PvaError::Timeout) => timed_out = true,

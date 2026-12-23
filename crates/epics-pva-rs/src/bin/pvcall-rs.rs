@@ -18,6 +18,7 @@
 //! coerce per its own schema.
 
 use clap::Parser;
+use epics_pva_rs::cli::OutputMode;
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, ScalarValue};
 
@@ -119,7 +120,7 @@ async fn main() {
     // pvxs `-V` prints version_information and exits before any client
     // setup (tools/call.cpp:55).
     if args.version {
-        print!("{}", epics_pva_rs::cli::version_information());
+        epics_libcom_rs::epics_print!("{}", epics_pva_rs::cli::version_information());
         return;
     }
 
@@ -128,18 +129,18 @@ async fn main() {
     // mirroring pvxs `logger_config_env()` + `-d` (tools/call.cpp:47-64).
     epics_pva_rs::log::install_cli_logging(args.debug);
 
+    let mode = OutputMode::from_option(&args.mode);
+
     // pvcall.cpp:172-174 prints the pvput wording, `pvput -h` and all;
     // this is a transcription, not a copy-paste slip.
     let Some(pv_name) = args.pv_name else {
-        epics_libcom_rs::stderr_println!("No pv name specified. ('pvput -h' for help.)");
-        std::process::exit(1);
+        epics_pva_rs::cli::usage_error("No pv name specified. ('pvput -h' for help.)");
     };
 
     let parsed_args: Vec<(String, ScalarValue)> = match collect_args(&args.args) {
         Ok(v) => v,
         Err(e) => {
-            epics_libcom_rs::stderr_println!("pvcall-rs: {e}");
-            std::process::exit(2);
+            epics_pva_rs::cli::usage_error(format_args!("pvcall-rs: {e}"));
         }
     };
 
@@ -166,23 +167,23 @@ async fn main() {
         // reply prints nothing and still exits 0.
         Ok(reply) => {
             if let Some((resp_desc, resp_value)) = reply.into_value() {
-                match args.mode.as_str() {
-                    "json" => {
+                match mode {
+                    OutputMode::Json => {
                         let s = epics_pva_rs::format::format_json(&pv_name, &resp_value, None);
-                        println!("{s}");
+                        epics_libcom_rs::epics_println!("{s}");
                     }
-                    "raw" => {
+                    OutputMode::Raw => {
                         let s = epics_pva_rs::format::format_raw(
                             &pv_name,
                             &resp_desc,
                             &resp_value,
                             None,
                         );
-                        println!("{s}");
+                        epics_libcom_rs::epics_println!("{s}");
                     }
-                    _ => {
+                    OutputMode::Nt => {
                         let s = epics_pva_rs::format::format_nt(&pv_name, &resp_desc, &resp_value);
-                        println!("{s}");
+                        epics_libcom_rs::epics_println!("{s}");
                     }
                 }
             }

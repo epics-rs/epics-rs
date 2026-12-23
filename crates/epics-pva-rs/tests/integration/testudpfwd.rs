@@ -283,10 +283,10 @@ fn mshim_rejects_invalid_listen_endpoint() {
         .arg("127.0.0.1:5076")
         .output()
         .expect("spawn");
-    // exit code 2 = parse error per our CLI contract.
+    // A usage error exits 1, as pvxmshim does.
     assert_eq!(
         out.status.code(),
-        Some(2),
+        Some(1),
         "stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );

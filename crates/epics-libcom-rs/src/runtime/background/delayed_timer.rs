@@ -332,7 +332,7 @@ fn timer_loop(inner: &Inner) {
                     // The request runs the body's `admits`, which may panic.
                     run_isolated(FACILITY, || {
                         cell.delayed().fire(inner, key.seq, || {
-                            inner.sink.request_dyn_cell(priority, &cell).ok().flatten()
+                            inner.sink.request_dyn_cell(priority, &cell).ok()
                         });
                     });
                 }
@@ -1396,7 +1396,6 @@ mod tests {
                     .sink()
                     .request_dyn_cell(CallbackPriority::Low, &dyn_cell)
                     .ok()
-                    .flatten()
             });
         };
         fire(&other.handle(), seq);

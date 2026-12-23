@@ -38,10 +38,11 @@ use c_ca_tools::{LineCollector, Reaped};
 ///
 /// The IOC TAKES its port by binding it (`--port 0`) and reports what it got;
 /// nothing probes a port and hands the number on.
-fn start_ioc() -> (Reaped, u16) {
+fn start_ioc(records: &[&str]) -> (Reaped, u16) {
     let mut ioc = Reaped(
         own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
-            .args(["-S", "--port", "0", "--pv", "TST:AI:double:1.0"])
+            .args(["-S", "--port", "0"])
+            .args(records)
             .env("EPICS_CAS_BEACON_ADDR_LIST", "127.0.0.1:1")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -86,7 +87,7 @@ fn start_ioc() -> (Reaped, u16) {
 /// window on every pass; C's `ipAddrToAsciiEngine` wins the same race only
 /// when given the same room.
 fn run_disconnect_scenario(resolver_grace: Duration) -> (String, String) {
-    let (mut ioc, port) = start_ioc();
+    let (mut ioc, port) = start_ioc(&["--pv", "TST:AI:double:1.0"]);
 
     let mut mon = Reaped(
         own_process::command(env!("CARGO_BIN_EXE_camonitor-rs"))
@@ -231,4 +232,64 @@ fn disconnect_pass(attempt: usize) -> String {
     let (stdout, stderr) = run_disconnect_scenario(grace);
     assert_disconnect_contract(&stdout, &stderr);
     stderr
+}
+
+/// The name column is padded to 30 by the element count of the PV's last
+/// value, on the disconnect line too: at most one element is padded
+/// (`tool_lib.c:517`), so an empty array is and a longer one is not.
+#[test]
+fn the_name_column_follows_the_last_element_count() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("pad.db");
+    std::fs::write(
+        &db,
+        r#"record(waveform, "PAD:NONE") { field(FTVL, "LONG") field(NELM, "4") }
+record(waveform, "PAD:TWO") { field(FTVL, "LONG") field(NELM, "4") field(INP, [7, 8]) }
+"#,
+    )
+    .expect("write db");
+    let (mut ioc, port) = start_ioc(&["-d", db.to_str().expect("UTF-8 path")]);
+
+    let mut mon = Reaped(
+        own_process::command(env!("CARGO_BIN_EXE_camonitor-rs"))
+            .args(["-w", &fact_budget::FACT_BUDGET.as_secs().to_string()])
+            .args(["-t", "n", "PAD:NONE", "PAD:TWO"])
+            .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"))
+            .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
+            .env("EPICS_CA_SERVER_PORT", port.to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn camonitor-rs"),
+    );
+    let lines = LineCollector::spawn(mon.0.stdout.take().expect("piped stdout"));
+    let seen = |n| move |text: &str| text.lines().count() == n;
+    assert!(
+        lines.wait_for(fact_budget::FACT_BUDGET, seen(2)),
+        "{:?}",
+        lines.text()
+    );
+    ioc.0.kill().expect("kill softioc-rs");
+    let _ = ioc.0.wait();
+    assert!(
+        lines.wait_for(fact_budget::FACT_BUDGET, seen(4)),
+        "{:?}",
+        lines.text()
+    );
+    mon.0.kill().expect("kill camonitor-rs");
+    let _ = mon.0.wait();
+
+    let text = lines.into_text();
+    let of = |pv: &str| -> Vec<String> {
+        let own = text.lines().filter(|l| l.starts_with(pv));
+        own.map(str::to_owned).collect()
+    };
+    let (none, two) = (of("PAD:NONE"), of("PAD:TWO"));
+    let padded = format!("{:<30} ", "PAD:NONE");
+    assert_eq!(none.len(), 2, "{text}");
+    assert!(none.iter().all(|l| l.starts_with(&padded)), "{text}");
+    assert!(none[1].ends_with(" *** disconnected"), "{text}");
+    assert!(two[0].starts_with("PAD:TWO  2 7 8 "), "{text}");
+    assert!(two[1].ends_with(" *** disconnected"), "{text}");
+    assert!(!two[1].starts_with("PAD:TWO  "), "{text}");
 }

@@ -147,7 +147,7 @@ impl SigInt {
         let trigger = triggered.clone();
         let mut trap = Box::pin(
             async move {
-                stop_signal().await;
+                trapped_signal().await;
                 trigger.cancel();
             }
             .fuse(),
@@ -169,6 +169,30 @@ impl SigInt {
 impl Drop for SigInt {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+/// SIGINT or SIGTERM, one the process inherited ignored too: pvxs traps both
+/// whatever their disposition was, so a tool that a script put in the
+/// background still ends on SIGINT.
+#[cfg(all(unix, tokio_backend))]
+async fn trapped_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let interrupt = signal(SignalKind::interrupt());
+    let terminate = signal(SignalKind::terminate());
+    let (Ok(mut interrupt), Ok(mut terminate)) = (interrupt, terminate) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = interrupt.recv() => {}
+        _ = terminate.recv() => {}
+    }
+}
+
+#[cfg(all(not(unix), tokio_backend))]
+async fn trapped_signal() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending().await
     }
 }
 
@@ -287,13 +311,13 @@ mod tests {
         if own_process::rerun_on_loopback() {
             return;
         }
-        let signals = [libc::SIGINT, libc::SIGTERM];
-        for signal in signals {
-            // SAFETY: this process runs this test alone. It may have
-            // inherited the signal ignored, which `SigInt` leaves ignored.
-            unsafe { libc::signal(signal, libc::SIG_DFL) };
+        // SAFETY: this process runs this test alone. A script's background
+        // job starts with SIGINT ignored.
+        unsafe {
+            libc::signal(libc::SIGINT, libc::SIG_IGN);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
         }
-        for signal in signals {
+        for signal in [libc::SIGINT, libc::SIGTERM] {
             let trap = SigInt::new();
             // SAFETY: `raise` has no preconditions.
             assert_eq!(unsafe { libc::raise(signal) }, 0);

@@ -1,8 +1,8 @@
 //! `mshim-rs` — beacon multicast shim mirroring pvxs `tools/mshim.cpp`.
 //!
 //! Listens on one or more `-L <ip[:port]>` endpoints and forwards
-//! every received UDP datagram to one or more `-F <ip[:port]>`
-//! destinations. Used to bridge IPv4 multicast to PVA clients /
+//! every SEARCH and BEACON sent to them to one or more
+//! `-F <ip[:port]>` destinations. Used to bridge IPv4 multicast to PVA clients /
 //! servers that don't speak multicast natively.
 //!
 //! ```text
@@ -21,32 +21,33 @@
 //! `@iface` accepts either an interface name (`eth0`) or that
 //! interface's IPv4 address; on the listen side it scopes the
 //! multicast group join, on the forward side it selects the outbound
-//! multicast interface. `,ttl#` sets `IP_MULTICAST_TTL` on forwarded
-//! multicast packets.
+//! multicast interface: while that one is down nothing is sent to the
+//! destination, where pvxs sends by another. `,ttl#` sets
+//! `IP_MULTICAST_TTL` on forwarded multicast packets.
 
 #[cfg(tokio_backend)]
 use std::collections::HashSet;
 #[cfg(tokio_backend)]
-use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 #[cfg(tokio_backend)]
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::sync::{Arc, Mutex, PoisonError};
 #[cfg(tokio_backend)]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(tokio_backend)]
-use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[cfg(tokio_backend)]
 use clap::Parser;
 #[cfg(tokio_backend)]
-use epics_base_rs::net::{IfaceMap, PortOrigin, PortUse};
+use epics_base_rs::net::IfaceMap;
 #[cfg(tokio_backend)]
 use epics_pva_rs::cli;
 #[cfg(tokio_backend)]
 use epics_pva_rs::server_native::udp::ForwardableDatagram;
 #[cfg(tokio_backend)]
-use socket2::{Domain, Protocol, SockRef, Socket, Type};
+use epics_pva_rs::udp_collector::{Dests, Family, Group, UdpManager};
 #[cfg(tokio_backend)]
-use tokio::net::UdpSocket;
+use epics_pva_rs::util::SigInt;
+#[cfg(tokio_backend)]
+use socket2::SockRef;
 
 #[derive(Parser)]
 #[command(
@@ -74,7 +75,8 @@ struct Args {
     #[arg(short = 'F', long = "forward", required_unless_present = "version")]
     forward: Vec<String>,
 
-    /// Default UDP port if a `-L` / `-F` entry omits one.
+    /// Default UDP port if a `-L` / `-F` entry omits one (otherwise
+    /// `$EPICS_PVAS_BROADCAST_PORT`, then `$EPICS_PVA_BROADCAST_PORT`).
     #[arg(short = 'p', long = "port")]
     port: Option<u16>,
 }
@@ -82,7 +84,7 @@ struct Args {
 #[derive(Debug)]
 #[cfg(tokio_backend)]
 struct Endpoint {
-    ip: IpAddr,
+    ip: Ipv4Addr,
     port: u16,
     /// `,ttl#` override — multicast TTL for forwarded packets.
     ttl: Option<u32>,
@@ -137,12 +139,16 @@ fn parse_endpoint(s: &str, default_port: u16) -> Result<Endpoint, String> {
     // resolver enforces AF_INET (a name with no IPv4 address fails); the
     // zero-port check stays here so a misconfigured `:0` fails at parse
     // time instead of surviving startup and then failing on every send.
-    let ip = IpAddr::V4(cli::resolve_host_ipv4(ip_str)?);
+    let ip = cli::resolve_host_ipv4(ip_str)?;
     if port == 0 {
         return Err("non-zero port number required".into());
     }
-    let iface =
-        epics_pva_rs::config::IfaceMap::current().normalize(SocketAddr::new(ip, port), iface);
+    // An address no interface holds stays, for `ForwardTarget` to refuse.
+    let iface = iface.map(|named| {
+        epics_pva_rs::config::IfaceMap::current()
+            .normalize((ip, port).into(), Some(named.clone()))
+            .unwrap_or(named)
+    });
     Ok(Endpoint {
         ip,
         port,
@@ -151,113 +157,168 @@ fn parse_endpoint(s: &str, default_port: u16) -> Result<Endpoint, String> {
     })
 }
 
+/// Forwards through `out` what is sent to `ep`, taken from the process's
+/// collector as pvxs's mshim does (`tools/mshim.cpp:236-242`): a datagram for
+/// another destination that reaches the port is not `ep`'s.
 #[cfg(tokio_backend)]
-fn bind_listen(ep: &Endpoint) -> std::io::Result<UdpSocket> {
-    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    sock.set_broadcast(true)?;
-    sock.set_nonblocking(true)?;
-    // Multicast groups must bind 0.0.0.0; unicast/broadcast bind to
-    // the actual address so packets only show up there.
-    let bind_addr = if matches!(ep.ip, IpAddr::V4(v4) if v4.is_multicast()) {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), ep.port)
-    } else {
-        SocketAddr::new(ep.ip, ep.port)
-    };
-    PortUse::Shared.bind(&sock, bind_addr, PortOrigin::Configured)?;
-    if let IpAddr::V4(v4) = ep.ip
-        && v4.is_multicast()
-    {
+fn listen(manager: &UdpManager, ep: &Endpoint, out: &Arc<Forwarder>) -> std::io::Result<()> {
+    let mut joins = Vec::new();
+    if ep.ip.is_multicast() {
         // pvxs `SockEndpoint::resolve`: the `@iface` interface's address,
         // the wildcard when it names none or none that resolves.
         let named = ep.iface.as_deref().and_then(|n| {
             let ifmap = epics_pva_rs::config::IfaceMap::current();
             ifmap.address_of_v4(n).ok()
         });
-        let join_iface = named.unwrap_or(Ipv4Addr::UNSPECIFIED);
-        sock.join_multicast_v4(&v4, &join_iface)?;
+        let iface = named.unwrap_or(Ipv4Addr::UNSPECIFIED);
+        // The collector only logs a join that fails.
+        UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?.join_multicast_v4(&ep.ip, &iface)?;
+        joins.push(Group::V4 {
+            group: ep.ip,
+            iface,
+        });
     }
-    let std_sock: StdUdpSocket = sock.into();
-    UdpSocket::from_std(std_sock)
+    let dests = if ep.ip.is_unspecified() {
+        Dests::Any
+    } else {
+        Dests::Only(vec![ep.ip.into()])
+    };
+    let mut searches = manager.on_search(Family::V4, ep.port, dests.clone(), &joins)?;
+    let (tx, mut beacons) = tokio::sync::mpsc::channel(256);
+    let held = manager.on_beacon(Family::V4, ep.port, dests, &joins, tx)?;
+    let to = Arc::clone(out);
+    std::thread::spawn(move || {
+        while let Some(search) = searches.blocking_recv() {
+            to.forward(&search.frame, search.src);
+        }
+    });
+    let to = Arc::clone(out);
+    std::thread::spawn(move || {
+        let _held = held;
+        while let Some(beacon) = beacons.blocking_recv() {
+            to.forward(&beacon.bytes, beacon.from);
+        }
+    });
+    Ok(())
 }
 
-/// A resolved forward destination plus its per-destination multicast
-/// settings (TTL, outbound interface).
+/// A resolved forward destination, and the socket only it is sent from: the
+/// multicast TTL and interface are the socket's, and the listeners forward at
+/// the same time.
 #[cfg(tokio_backend)]
 struct ForwardTarget {
     addr: SocketAddr,
     ttl: Option<u32>,
     iface: Option<String>,
-    /// The last send failed, and was reported.
-    failing: AtomicBool,
+    socket: UdpSocket,
+    egress: Mutex<Egress>,
+}
+
+#[cfg(tokio_backend)]
+struct Egress {
+    /// Of the interface named, `None` while it is down.
+    iface_v4: Option<Ipv4Addr>,
+    looked_up: Instant,
+    ttl_refused: Outage,
+    not_sent: Outage,
+}
+
+/// A failure that is told when it begins, not for each datagram.
+#[cfg(tokio_backend)]
+#[derive(Default)]
+struct Outage(bool);
+
+#[cfg(tokio_backend)]
+impl Outage {
+    fn note(&mut self, result: std::io::Result<()>, what: std::fmt::Arguments<'_>) {
+        let known = std::mem::replace(&mut self.0, result.is_err());
+        if let (Err(e), false) = (result, known) {
+            epics_libcom_rs::stderr_println!("mshim-rs: {what}: {e}");
+        }
+    }
+}
+
+/// How old pvxs lets its `IfaceMap` grow (`evhelper.cpp:757`).
+#[cfg(tokio_backend)]
+const IFACES_KEPT: Duration = Duration::from_secs(15);
+/// The same for a destination that nothing is sent to until its interface is
+/// back.
+#[cfg(tokio_backend)]
+const IFACES_KEPT_IN_OUTAGE: Duration = Duration::from_secs(1);
+
+/// `None` while the interface is down, an error when the interfaces cannot be
+/// read, which says nothing about it.
+#[cfg(tokio_backend)]
+fn iface_v4(named: &str) -> std::io::Result<Option<Ipv4Addr>> {
+    let ifmap = epics_pva_rs::config::IfaceMap::read()?;
+    Ok(ifmap.address_of_v4(named).ok())
 }
 
 #[cfg(tokio_backend)]
 impl ForwardTarget {
-    /// Send `frame` out of the interface this destination names or not at all.
-    /// One warning per outage.
-    fn forward(
-        &self,
-        sock: &Mutex<StdUdpSocket>,
-        frame: &[u8],
-        ifmap: &epics_pva_rs::config::IfaceMap,
-    ) {
-        let result = self.send(sock, frame, ifmap);
-        let failed = match &result {
-            Err(e) if e.kind() == ErrorKind::WouldBlock => return,
-            result => result.is_err(),
+    fn new(ep: &Endpoint) -> std::io::Result<Self> {
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        socket.set_broadcast(true)?;
+        Ok(Self {
+            addr: (ep.ip, ep.port).into(),
+            ttl: ep.ttl,
+            iface: ep.iface.clone(),
+            socket,
+            egress: Mutex::new(Egress {
+                iface_v4: ep.iface.as_deref().and_then(|n| iface_v4(n).ok()?),
+                looked_up: Instant::now(),
+                ttl_refused: Outage::default(),
+                not_sent: Outage::default(),
+            }),
+        })
+    }
+
+    /// The lock is held until the datagram is out: another listener's would
+    /// take the interface it sets.
+    fn send(&self, frame: &[u8]) {
+        let mut egress = self.egress.lock().unwrap_or_else(PoisonError::into_inner);
+        let sent = self
+            .prepare(&mut egress)
+            .and_then(|()| self.socket.send_to(frame, self.addr).map(drop));
+        egress
+            .not_sent
+            .note(sent, format_args!("forward to {}", self.addr));
+    }
+
+    /// Sets the multicast options every time, as pvxs `mcast_prep_sendto`
+    /// does: the interface may have gone and come back since. An error is the
+    /// interface's, and the datagram must not leave by another.
+    fn prepare(&self, egress: &mut Egress) -> std::io::Result<()> {
+        if !self.addr.ip().is_multicast() {
+            return Ok(());
+        }
+        let socket = SockRef::from(&self.socket);
+        egress.ttl_refused.note(
+            socket.set_multicast_ttl_v4(self.ttl.unwrap_or(1)),
+            format_args!("set multicast ttl for {}", self.addr),
+        );
+        let Some(named) = &self.iface else {
+            return Ok(());
         };
-        if let Err(e) = result
-            && !self.failing.load(Ordering::Relaxed)
-        {
-            let on = self.iface.iter().map(|i| format!("@{i}"));
-            let on: String = on.collect();
-            epics_libcom_rs::stderr_println!("mshim-rs: forward to {}{on}: {e}", self.addr);
+        let kept = if egress.not_sent.0 {
+            IFACES_KEPT_IN_OUTAGE
+        } else {
+            IFACES_KEPT
+        };
+        if egress.looked_up.elapsed() >= kept {
+            if let Ok(v4) = iface_v4(named) {
+                egress.iface_v4 = v4;
+            }
+            egress.looked_up = Instant::now();
         }
-        self.failing.store(failed, Ordering::Relaxed);
+        let refused = |why: &dyn std::fmt::Display| {
+            std::io::Error::other(format!("not by interface {named}: {why}"))
+        };
+        let v4 = egress
+            .iface_v4
+            .ok_or_else(|| refused(&"it is not up or has no IPv4 address"))?;
+        socket.set_multicast_if_v4(&v4).map_err(|e| refused(&e))
     }
-
-    fn send(
-        &self,
-        sock: &Mutex<StdUdpSocket>,
-        frame: &[u8],
-        ifmap: &epics_pva_rs::config::IfaceMap,
-    ) -> std::io::Result<()> {
-        // Held from the options to the send: every listener shares the socket.
-        let sock = sock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((ttl, iface)) = multicast_opts_for(self, ifmap)? {
-            let sref = SockRef::from(&*sock);
-            sref.set_multicast_ttl_v4(ttl)?;
-            sref.set_multicast_if_v4(&iface)?;
-        }
-        sock.send_to(frame, self.addr).map(|_| ())
-    }
-}
-
-/// The `IP_MULTICAST_TTL` / `IP_MULTICAST_IF` values to assert on the
-/// shared send socket before forwarding to `tgt`.
-///
-/// `None` for a unicast destination — no multicast setsockopt is
-/// needed. For a multicast destination it is always `Some`: the
-/// override when present, otherwise the platform defaults (TTL 1,
-/// interface `INADDR_ANY`). Returning the defaults rather than `None`
-/// is the fix — a multicast target WITHOUT overrides must still
-/// reset the shared socket so a prior destination's state cannot
-/// bleed through. Mirrors pvxs `mcast_prep_sendto`, which runs for
-/// every multicast destination. An error while the interface it names is
-/// not up.
-#[cfg(tokio_backend)]
-fn multicast_opts_for(
-    tgt: &ForwardTarget,
-    ifmap: &epics_pva_rs::config::IfaceMap,
-) -> std::io::Result<Option<(u32, Ipv4Addr)>> {
-    if !tgt.addr.ip().is_multicast() {
-        return Ok(None);
-    }
-    let iface = match &tgt.iface {
-        Some(name) => ifmap.address_of_v4(name)?,
-        None => Ipv4Addr::UNSPECIFIED,
-    };
-    Ok(Some((tgt.ttl.unwrap_or(1), iface)))
 }
 
 /// SEARCH `Unicast` flag classification for a forward destination,
@@ -295,6 +356,31 @@ fn host_broadcast_addrs() -> std::io::Result<HashSet<Ipv4Addr>> {
         .collect())
 }
 
+/// The `-F` destinations.
+#[cfg(tokio_backend)]
+struct Forwarder {
+    targets: Vec<ForwardTarget>,
+    host_broadcasts: HashSet<Ipv4Addr>,
+}
+
+#[cfg(tokio_backend)]
+impl Forwarder {
+    /// Send a SEARCH or BEACON from `source` to each destination, rebuilt for
+    /// it (`tools/mshim.cpp:95-229`): the SEARCH `Unicast` flag follows the
+    /// destination, and an unspecified reply or server address becomes the
+    /// source's. Only the first message of a datagram is, as pvxs decodes no
+    /// other, and one that does not decode is dropped.
+    fn forward(&self, datagram: &[u8], source: SocketAddr) {
+        let Some(message) = ForwardableDatagram::decode_first(datagram) else {
+            return;
+        };
+        for tgt in &self.targets {
+            let unicast = dest_is_unicast(tgt.addr, &self.host_broadcasts);
+            tgt.send(&message.rebuild_for(unicast, source));
+        }
+    }
+}
+
 #[cfg(tokio_backend)]
 #[tokio::main]
 async fn main() {
@@ -306,31 +392,26 @@ async fn main() {
     // pvxs `-V` prints version_information and exits before binding any
     // socket (mshim `case 'V'`).
     if args.version {
-        print!("{}", epics_pva_rs::cli::version_information());
+        epics_libcom_rs::epics_print!("{}", epics_pva_rs::cli::version_information());
         return;
     }
 
+    // The server's port, as pvxs reads it (`tools/mshim.cpp:240`).
     let default_port = args
         .port
-        .or_else(|| {
-            epics_base_rs::runtime::env::get_lossy("EPICS_PVA_BROADCAST_PORT")
-                // pvxs-compatible port parse (uint64 + low-16 truncate,
-                // whitespace-tolerant) instead of a strict u16 parse.
-                .and_then(|s| epics_pva_rs::config::env::parse_port_env(&s).ok())
-        })
-        .unwrap_or(5076);
+        .unwrap_or_else(epics_pva_rs::config::env::server_broadcast_port);
 
     // pvxs rejects a zero port for the fallback too — a 0 default
-    // (`-p 0` or `EPICS_PVA_BROADCAST_PORT=0`) cannot be a meaningful
+    // (`-p 0` or `EPICS_PVAS_BROADCAST_PORT=0`) cannot be a meaningful
     // PVA broadcast/search port (mshim.cpp:70-72).
     if default_port == 0 {
-        epics_libcom_rs::stderr_println!(
-            "mshim-rs: non-zero port number required (got -p/EPICS_PVA_BROADCAST_PORT 0)"
+        epics_pva_rs::cli::usage_error(
+            "mshim-rs: non-zero port number required (got 0 from -p, \
+             EPICS_PVAS_BROADCAST_PORT or EPICS_PVA_BROADCAST_PORT)",
         );
-        std::process::exit(2);
     }
 
-    let listen: Vec<Endpoint> = match args
+    let endpoints: Vec<Endpoint> = match args
         .listen
         .iter()
         .map(|s| parse_endpoint(s, default_port))
@@ -338,8 +419,7 @@ async fn main() {
     {
         Ok(v) => v,
         Err(e) => {
-            epics_libcom_rs::stderr_println!("mshim-rs: {e}");
-            std::process::exit(2);
+            epics_pva_rs::cli::usage_error(format_args!("mshim-rs: {e}"));
         }
     };
     let forward: Vec<Endpoint> = match args
@@ -350,54 +430,23 @@ async fn main() {
     {
         Ok(v) => v,
         Err(e) => {
-            epics_libcom_rs::stderr_println!("mshim-rs: {e}");
-            std::process::exit(2);
+            epics_pva_rs::cli::usage_error(format_args!("mshim-rs: {e}"));
         }
     };
 
-    let forward_targets: Vec<ForwardTarget> = forward
-        .iter()
-        .map(|e| ForwardTarget {
-            addr: SocketAddr::new(e.ip, e.port),
-            ttl: e.ttl,
-            iface: e.iface.clone(),
-            failing: AtomicBool::new(false),
-        })
-        .collect();
-
-    // Build the send socket via socket2 so we can set per-socket
-    // multicast options (TTL / outbound interface).
-    let send_socket = match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
-        Ok(s) => s,
+    let targets: Vec<ForwardTarget> = match forward.iter().map(ForwardTarget::new).collect() {
+        Ok(t) => t,
         Err(e) => {
-            epics_libcom_rs::stderr_println!("mshim-rs: create send socket: {e}");
+            epics_libcom_rs::stderr_println!("mshim-rs: open send socket: {e}");
             std::process::exit(1);
         }
     };
-    if let Err(e) = send_socket.bind(&SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0).into())
-    {
-        epics_libcom_rs::stderr_println!("mshim-rs: bind send socket: {e}");
-        std::process::exit(1);
-    }
-    if let Err(e) = send_socket.set_nonblocking(true) {
-        epics_libcom_rs::stderr_println!("mshim-rs: send socket set_nonblocking: {e}");
-        std::process::exit(1);
-    }
-    if let Err(e) = send_socket.set_broadcast(true) {
-        epics_libcom_rs::stderr_println!("mshim-rs: set_broadcast: {e}");
-    }
-    // mshim uses a single shared send socket. `IP_MULTICAST_TTL` /
-    // `IP_MULTICAST_IF` are setsockopt state on that socket, so the
-    // recv loop re-asserts both for every multicast destination before
-    // its send — overrides when present, platform defaults otherwise —
-    // so one destination's settings never bleed into another's.
-    let send_sock = Arc::new(Mutex::new(StdUdpSocket::from(send_socket)));
 
     // Snapshot the host's interface subnet-broadcast addresses once so a
     // SEARCH forwarded to e.g. `192.168.1.255` is classified broadcast,
     // not unicast — pvxs `IfaceMap::is_broadcast` parity (mshim.cpp:141).
     let host_broadcasts = match host_broadcast_addrs() {
-        Ok(a) => Arc::new(a),
+        Ok(a) => a,
         Err(e) => {
             // Without the snapshot every forwarded broadcast would be
             // misclassified as unicast, so this is fatal rather than an
@@ -407,13 +456,26 @@ async fn main() {
         }
     };
 
+    let forwarder = Arc::new(Forwarder {
+        targets,
+        host_broadcasts,
+    });
+    let manager = UdpManager::instance(true);
+    for ep in &endpoints {
+        if let Err(e) = listen(&manager, ep, &forwarder) {
+            epics_libcom_rs::stderr_println!("mshim-rs: bind {}:{}: {e}", ep.ip, ep.port);
+            std::process::exit(1);
+        }
+    }
+
+    let stop = SigInt::new();
     epics_libcom_rs::stderr_println!(
         "mshim-rs: listening on {} endpoint(s), forwarding to {} target(s)",
-        listen.len(),
+        endpoints.len(),
         forward.len()
     );
     let ifmap = epics_pva_rs::config::IfaceMap::current();
-    for ep in &listen {
+    for ep in &endpoints {
         let mut extras = Vec::new();
         if let Some(i) = &ep.iface {
             let holder = i.parse().ok().and_then(|ip| ifmap.name_of(ip));
@@ -430,112 +492,26 @@ async fn main() {
             );
         }
     }
-    for (ep, tgt) in forward.iter().zip(forward_targets.iter()) {
+    for tgt in &forwarder.targets {
         let mut extras = Vec::new();
         if let Some(t) = tgt.ttl {
             extras.push(format!("ttl={t}"));
         }
-        if let Some(name) = &tgt.iface {
-            let held = ifmap.address_of_v4(name);
-            let iface = held.map_or_else(|_| name.clone(), |ip| ip.to_string());
-            extras.push(format!("iface={iface}"));
+        if let Some(i) = &tgt.iface {
+            let i = ifmap
+                .address_of_v4(i)
+                .map_or_else(|_| i.clone(), |v4| v4.to_string());
+            extras.push(format!("iface={i}"));
         }
         if extras.is_empty() {
-            epics_libcom_rs::stderr_println!("  forward → {}:{}", ep.ip, ep.port);
+            epics_libcom_rs::stderr_println!("  forward → {}", tgt.addr);
         } else {
-            epics_libcom_rs::stderr_println!(
-                "  forward → {}:{} [{}]",
-                ep.ip,
-                ep.port,
-                extras.join(" ")
-            );
+            epics_libcom_rs::stderr_println!("  forward → {} [{}]", tgt.addr, extras.join(" "));
         }
     }
 
-    let forward_targets = Arc::new(forward_targets);
-    let mut handles = Vec::new();
-    for ep in listen {
-        let sock = match bind_listen(&ep) {
-            Ok(s) => s,
-            Err(e) => {
-                epics_libcom_rs::stderr_println!("mshim-rs: bind {}:{}: {e}", ep.ip, ep.port);
-                std::process::exit(1);
-            }
-        };
-        let targets = Arc::clone(&forward_targets);
-        let send_sock = send_sock.clone();
-        let host_broadcasts = host_broadcasts.clone();
-        let h = tokio::spawn(async move {
-            let mut buf = vec![0u8; 4096];
-            let mut ifmap = epics_pva_rs::config::IfaceMap::default();
-            loop {
-                match sock.recv_from(&mut buf).await {
-                    Ok((n, peer)) => {
-                        // pvxs `mshim` does NOT relay the raw datagram: it
-                        // decodes the SEARCH/BEACON, drops anything else,
-                        // and rebuilds a fresh wire body per destination —
-                        // toggling the SEARCH `Unicast` flag and resolving
-                        // an `isAny` reply/server address to the original
-                        // source (mshim.cpp:95-200). pvxs decodes only the
-                        // FIRST PVA header per datagram and ignores any
-                        // trailing bytes (`UDPCollector::process_one`,
-                        // udp_collector.cpp:329-352), so forward exactly
-                        // one rebuilt message — never amplify a chained
-                        // datagram into several forwarded packets.
-                        let Some(message) = ForwardableDatagram::decode_first(&buf[..n]) else {
-                            // Unrecognized / malformed: drop, never relay
-                            // raw bytes (pvxs forwards only decoded msgs).
-                            continue;
-                        };
-                        if targets.iter().any(|t| t.iface.is_some()) {
-                            ifmap.renew(epics_pva_rs::config::IfaceMap::read());
-                        }
-                        for tgt in targets.iter() {
-                            // Avoid an obvious feedback loop: don't
-                            // forward back to the source endpoint of
-                            // the same datagram.
-                            if tgt.addr == peer {
-                                continue;
-                            }
-                            // SEARCH `Unicast` flag: set for a unicast
-                            // destination, cleared for multicast/broadcast
-                            // (pvxs mshim.cpp:140-146). A subnet broadcast
-                            // (e.g. 192.168.1.255) is recognized via the
-                            // host interface map, not just 255.255.255.255.
-                            // BEACON ignores the flag.
-                            let dest_unicast = dest_is_unicast(tgt.addr, &host_broadcasts);
-                            let frame = message.rebuild_for(dest_unicast, peer);
-                            tgt.forward(&send_sock, &frame, &ifmap);
-                        }
-                    }
-                    Err(e) => {
-                        epics_libcom_rs::stderr_println!(
-                            "mshim-rs: recv on {}:{}: {e}",
-                            ep.ip,
-                            ep.port
-                        );
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    }
-                }
-            }
-        });
-        handles.push(h);
-    }
-
-    // Wait forever; tokio::signal::ctrl_c gives clean exit.
-    tokio::select! {
-        _ = futures_join_all(handles) => {}
-        _ = tokio::signal::ctrl_c() => {
-            epics_libcom_rs::stderr_println!("mshim-rs: shutting down");
-        }
-    }
-}
-
-#[cfg(tokio_backend)]
-async fn futures_join_all(handles: Vec<tokio::task::JoinHandle<()>>) {
-    for h in handles {
-        let _ = h.await;
-    }
+    stop.wait().await;
+    epics_libcom_rs::stderr_println!("mshim-rs: shutting down");
 }
 
 /// The `exec_backend` arm. The shim's whole job is forwarding UDP between
@@ -632,7 +608,7 @@ mod tests {
     fn parse_endpoint_resolves_hostname() {
         let ep = parse_endpoint("localhost:15076", 5076).expect("localhost resolves");
         assert!(
-            matches!(ep.ip, IpAddr::V4(v4) if v4.is_loopback()),
+            ep.ip.is_loopback(),
             "expected IPv4 loopback, got {:?}",
             ep.ip
         );
@@ -676,93 +652,70 @@ mod tests {
         assert!(parse_endpoint("224.1.1.1@", 5076).is_err());
     }
 
-    fn fwd(ip: &str, ttl: Option<u32>, iface: Option<&str>) -> ForwardTarget {
-        ForwardTarget {
-            addr: SocketAddr::new(ip.parse().unwrap(), 5076),
-            ttl,
-            iface: iface.map(str::to_string),
-            failing: AtomicBool::new(false),
+    /// Every host is in 224.0.0.1 on every interface, so `here` takes what
+    /// leaves by any of them, and a TTL of 0 keeps it on this host.
+    #[cfg(target_os = "linux")]
+    fn all_hosts(here: &UdpSocket, ttl: u32, iface: &str) -> ForwardTarget {
+        ForwardTarget::new(&Endpoint {
+            ip: Ipv4Addr::new(224, 0, 0, 1),
+            port: here.local_addr().unwrap().port(),
+            ttl: Some(ttl),
+            iface: Some(iface.to_owned()),
+        })
+        .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn next(here: &UdpSocket) -> Vec<u8> {
+        let mut frame = [0; 16];
+        let n = here.recv(&mut frame).unwrap();
+        frame[..n].to_vec()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_group_leaves_by_the_interface_named_or_not_at_all() {
+        let here = UdpSocket::bind(("224.0.0.1", 0)).unwrap();
+        here.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .unwrap();
+        for unknown in ["gone0", "192.0.2.7"] {
+            all_hosts(&here, 0, unknown).send(b"unknown");
         }
+        let lo = all_hosts(&here, 0, "lo");
+        lo.send(b"by name");
+        assert_eq!(next(&here), b"by name");
+        all_hosts(&here, 0, "127.0.0.1").send(b"by address");
+        assert_eq!(next(&here), b"by address");
+
+        // The interface has another address since it was looked up `ago`.
+        let changed = |ago| {
+            let mut egress = lo.egress.lock().unwrap();
+            egress.iface_v4 = Some(Ipv4Addr::new(192, 0, 2, 7));
+            egress.looked_up = Instant::now() - ago;
+        };
+        changed(IFACES_KEPT);
+        lo.send(b"in time");
+        assert_eq!(next(&here), b"in time");
+        changed(IFACES_KEPT_IN_OUTAGE);
+        lo.send(b"refused");
+        lo.egress.lock().unwrap().looked_up =
+            epics_base_rs::runtime::time::deadline_from_now(IFACES_KEPT);
+        lo.send(b"refused again");
+        changed(IFACES_KEPT_IN_OUTAGE);
+        lo.send(b"found again");
+        assert_eq!(next(&here), b"found again");
     }
 
-    fn opts_now(tgt: &ForwardTarget) -> Option<(u32, Ipv4Addr)> {
-        multicast_opts_for(tgt, &epics_pva_rs::config::IfaceMap::current()).unwrap()
-    }
-
-    /// A datagram for a group on an interface that is down goes nowhere, and
-    /// goes out again once the interface is there.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn a_group_on_an_interface_that_is_down_is_not_forwarded() {
-        let receiver = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
-        let group = Ipv4Addr::new(224, 0, 2, 77);
-        receiver
-            .join_multicast_v4(&group, &Ipv4Addr::LOCALHOST)
+    fn a_refused_ttl_alone_still_sends() {
+        let here = UdpSocket::bind(("224.0.0.1", 0)).unwrap();
+        here.set_read_timeout(Some(fact_budget::FACT_BUDGET))
             .unwrap();
-        receiver
-            .set_read_timeout(Some(fact_budget::FACT_BUDGET))
-            .unwrap();
-        let sender = Mutex::new(StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap());
-        let mut tgt = fwd("224.0.2.77", None, Some("127.0.0.1"));
-        tgt.addr.set_port(receiver.local_addr().unwrap().port());
-
-        tgt.forward(&sender, b"down", &Default::default());
-        assert!(tgt.failing.load(Ordering::Relaxed));
-        tgt.forward(&sender, b"up", &epics_pva_rs::config::IfaceMap::current());
-        assert!(!tgt.failing.load(Ordering::Relaxed));
-        let mut buf = [0; 8];
-        let n = receiver.recv(&mut buf).unwrap();
-        assert_eq!(&buf[..n], b"up");
-    }
-
-    /// a unicast destination needs no multicast setsockopt.
-    #[test]
-    fn multicast_opts_none_for_unicast() {
-        assert_eq!(opts_now(&fwd("192.168.1.10", None, None)), None);
-        // An override on a unicast target is still irrelevant.
-        assert_eq!(opts_now(&fwd("192.168.1.10", Some(64), None)), None);
-    }
-
-    /// a multicast destination WITH overrides reports them verbatim.
-    #[test]
-    fn multicast_opts_uses_override() {
-        assert_eq!(
-            opts_now(&fwd("224.1.1.1", Some(32), Some("127.0.0.1"))),
-            Some((32, Ipv4Addr::LOCALHOST))
-        );
-    }
-
-    /// Regression: a multicast destination WITHOUT overrides must
-    /// still report the platform defaults (TTL 1, INADDR_ANY) so the
-    /// shared send socket is reset — it must NOT report `None`, which
-    /// would let a prior destination's TTL/IF bleed through.
-    #[test]
-    fn multicast_opts_resets_to_defaults_without_override() {
-        assert_eq!(
-            opts_now(&fwd("224.1.1.1", None, None)),
-            Some((1, Ipv4Addr::UNSPECIFIED))
-        );
-    }
-
-    /// mixed targets — an override target followed by a bare
-    /// multicast target — each resolve to independent option sets, so
-    /// forwarding to the bare target after the override target resets
-    /// the socket instead of inheriting TTL 32 / the override iface.
-    #[test]
-    fn multicast_opts_mixed_targets_do_not_bleed() {
-        let iface = Ipv4Addr::LOCALHOST;
-        let with_override = fwd("239.0.0.1", Some(32), Some("127.0.0.1"));
-        let bare = fwd("239.0.0.2", None, None);
-
-        assert_eq!(
-            opts_now(&with_override),
-            Some((32, iface)),
-            "override target keeps its settings"
-        );
-        assert_eq!(
-            opts_now(&bare),
-            Some((1, Ipv4Addr::UNSPECIFIED)),
-            "bare target resets to defaults, not the prior target's 32/{iface}"
-        );
+        let lo = all_hosts(&here, 256, "lo");
+        lo.send(b"sent");
+        assert!(lo.egress.lock().unwrap().ttl_refused.0);
+        assert_eq!(next(&here), b"sent");
     }
 
     /// pvxs `mshim` clears the SEARCH `Unicast` flag for any destination

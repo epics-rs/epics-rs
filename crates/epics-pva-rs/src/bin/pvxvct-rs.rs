@@ -24,8 +24,9 @@ use std::time::SystemTime;
 
 use clap::Parser;
 
+use epics_libcom_rs::runtime::stdio::stdout_bytes_or_exit;
 use epics_pva_rs::config::{Endpoint, IfaceMap};
-use epics_pva_rs::decode::try_parse_frame;
+use epics_pva_rs::decode::{Frame, try_parse_frame};
 use epics_pva_rs::proto::{Command, ReadExt, decode_size_nonnull, decode_string, ip_from_bytes};
 
 #[derive(Parser)]
@@ -67,7 +68,8 @@ struct Args {
 
     /// Listen on the given interface(s). Repeatable; one listener per
     /// bind. Form `host[:port]` for a unicast/wildcard interface, or
-    /// `mcast[,ttl][@iface][:port]` to join a multicast group. pvxs
+    /// `mcast[:port][,ttl][@iface]` to join a multicast group; the port may
+    /// also come last, `mcast[,ttl][@iface][:port]`. pvxs
     /// `tools/pvxvct.cpp:152-153,171-173,235-241` accepts repeated `-B`
     /// and binds `0.0.0.0:5076` only when none is given. The socket is
     /// always the shared wildcard collector for the port (pvxs `UDPManager`,
@@ -213,35 +215,27 @@ fn parse_peer(spec: &str) -> Result<PeerFilter, String> {
 }
 
 /// Parse a `-B` value into a [`BindEndpoint`]. Grammar mirrors pvxs
-/// `SockEndpoint` (`tools/pvxvct.cpp:152-153`): `addr[,ttl][@iface][:port]`.
-/// The `ttl` is accepted for grammar compatibility but does not affect a
-/// pure listener, so it is validated and discarded. The body resolves via
-/// DNS (IPv4-preferred), and an `@iface` nobody has is warned about.
+/// `SockEndpoint` (`tools/pvxvct.cpp:152-153`): `addr[:port][,ttl][@iface]`,
+/// and also takes the port last. The `ttl` is accepted for grammar
+/// compatibility but does not affect a pure listener, so it is validated and
+/// discarded. An `@iface` nobody has is warned about.
 fn parse_bind(spec: &str, default_port: u16) -> Result<BindEndpoint, String> {
-    let mut rest = spec;
-    let mut port = default_port;
-    // `:port` — only consume the trailing colon segment if it parses as
-    // a port, so a bare address is left intact.
-    if let Some((head, tail)) = rest.rsplit_once(':')
-        && let Ok(p) = tail.parse::<u16>()
-    {
-        port = p;
-        rest = head;
-    }
-    let mut iface = None;
-    if let Some((head, tail)) = rest.rsplit_once('@') {
-        iface = Some(tail.to_string());
-        rest = head;
-    }
-    if let Some((head, tail)) = rest.rsplit_once(',') {
-        // Validate the TTL even though a listener does not use it.
-        tail.parse::<u32>()
-            .map_err(|_| format!("invalid ttl {tail:?} in -B {spec:?}"))?;
-        rest = head;
-    }
-    let addr = epics_pva_rs::cli::resolve_host_ipv4(rest)?;
-    let iface = IfaceMap::current().normalize(SocketAddr::new(IpAddr::V4(addr), port), iface);
-    Ok(BindEndpoint { addr, port, iface })
+    let (spec, default_port) = match spec.rsplit_once(':') {
+        Some((head, tail)) if head.contains([',', '@']) => match tail.parse() {
+            Ok(port) => (head, port),
+            Err(_) => (spec, default_port),
+        },
+        _ => (spec, default_port),
+    };
+    let ep = Endpoint::parse(spec, default_port)?;
+    let IpAddr::V4(addr) = ep.addr.ip() else {
+        return Err(format!("no IPv4 address for {spec:?}"));
+    };
+    Ok(BindEndpoint {
+        addr,
+        port: ep.addr.port(),
+        iface: ep.iface,
+    })
 }
 
 impl BindEndpoint {
@@ -277,17 +271,12 @@ impl BindEndpoint {
     }
 }
 
-fn now_iso() -> String {
-    let secs = SystemTime::now()
+fn fmt_time(now: SystemTime) -> String {
+    let t = now
         .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let frac_us = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.subsec_micros())
-        .unwrap_or(0);
+        .unwrap_or_default();
     // Cheap formatter: "Tssss.uuuuuu" — fine for a debug tool.
-    format!("T{secs}.{frac_us:06}")
+    format!("T{}.{:06}", t.as_secs(), t.subsec_micros())
 }
 
 fn fmt_guid(g: &[u8]) -> String {
@@ -297,6 +286,69 @@ fn fmt_guid(g: &[u8]) -> String {
         write!(&mut s, "{b:02X}").unwrap();
     }
     s
+}
+
+/// What is shown of a SEARCH.
+#[derive(Debug, PartialEq, Eq)]
+struct SearchText {
+    seq: u32,
+    reply: SocketAddr,
+    names: Vec<String>,
+}
+
+/// `None` for a frame that ends before what its counts announce, which pvxs
+/// drops too (`src/udp_collector.cpp:414-462`): a count alone is no reason to
+/// go on reading.
+fn decode_search(frame: &Frame) -> Option<SearchText> {
+    let order = frame.order();
+    let mut cur = frame.cursor();
+    let seq = cur.get_u32(order).ok()?;
+    cur.get_bytes(4).ok()?; // flags, reserved
+    let reply_ip = get_ip(&mut cur)?;
+    let reply_port = cur.get_u16(order).ok()?;
+    for _ in 0..decode_size_nonnull(&mut cur, order, "search protocol count").ok()? {
+        decode_string(&mut cur, order).ok()??;
+    }
+    let mut names = Vec::new();
+    for _ in 0..cur.get_u16(order).ok()? {
+        cur.get_u32(order).ok()?; // channel ID
+        names.push(decode_string(&mut cur, order).ok()??);
+    }
+    Some(SearchText {
+        seq,
+        reply: SocketAddr::new(reply_ip, reply_port),
+        names,
+    })
+}
+
+/// What is shown of a BEACON.
+#[derive(Debug, PartialEq, Eq)]
+struct BeaconText {
+    guid: Vec<u8>,
+    server: SocketAddr,
+    proto: String,
+}
+
+fn decode_beacon(frame: &Frame) -> Option<BeaconText> {
+    let order = frame.order();
+    let mut cur = frame.cursor();
+    let guid = cur.get_bytes(12).ok()?;
+    cur.get_bytes(4).ok()?; // flags, sequence, change count
+    let server_ip = get_ip(&mut cur)?;
+    let server_port = cur.get_u16(order).ok()?;
+    let proto = decode_string(&mut cur, order).ok()?;
+    Some(BeaconText {
+        guid,
+        server: SocketAddr::new(server_ip, server_port),
+        proto: proto.unwrap_or_else(|| "tcp".into()),
+    })
+}
+
+/// The next 16 bytes as an address, `0.0.0.0` for one that is none.
+fn get_ip(cur: &mut Cursor<&[u8]>) -> Option<IpAddr> {
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&cur.get_bytes(16).ok()?);
+    Some(ip_from_bytes(&bytes).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)))
 }
 
 /// Decode and print a SEARCH or BEACON the collector delivered for one `-B`
@@ -309,84 +361,44 @@ fn show(bytes: &[u8], peer: SocketAddr, filters: &Filters) {
     let Ok(Some((frame, _consumed))) = try_parse_frame(bytes) else {
         return;
     };
-    let cmd = Command::from_code(frame.header.command);
-    let order = frame.header.flags.byte_order();
-
-    match cmd {
+    match Command::from_code(frame.header.command) {
         Some(Command::Beacon) if !filters.client_only => {
-            // Re-decode the beacon body to surface the advertised
-            // server address + GUID + proto string.
-            let mut cur = Cursor::new(&frame.payload[..]);
-            let guid = cur.get_bytes(12).unwrap_or_default();
-            let _flags = cur.get_u8().unwrap_or(0);
-            let _seq = cur.get_u8().unwrap_or(0);
-            let _change = cur.get_u16(order).unwrap_or(0);
-            let addr = cur.get_bytes(16).unwrap_or_default();
-            let server_port = cur.get_u16(order).unwrap_or(0);
-            let proto = decode_string(&mut cur, order)
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| "tcp".into());
-
-            let mut addr_arr = [0u8; 16];
-            addr_arr[..addr.len().min(16)].copy_from_slice(&addr[..addr.len().min(16)]);
-            let server_ip = ip_from_bytes(&addr_arr).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-            let server_disp = if server_ip.is_unspecified() {
-                peer.ip()
-            } else {
-                server_ip
-            };
-            println!(
-                "{} BEACON   peer={peer:21} server={server_disp}:{server_port} proto={proto} guid={}",
-                now_iso(),
-                fmt_guid(&guid)
-            );
-        }
-        Some(Command::Search) if !filters.server_only => {
-            // Header + payload-tail decode: SEARCH carries
-            // (seq:u32, flags:u8, reserved:u24, response_addr:16,
-            // response_port:u16, n_protocols:u8, ...). For
-            // operational debug we just surface seq + reply
-            // address + first PV name.
-            let mut cur = Cursor::new(&frame.payload[..]);
-            let seq = cur.get_u32(order).unwrap_or(0);
-            let _flags = cur.get_u8().unwrap_or(0);
-            let _ = cur.get_bytes(3); // reserved
-            let resp_addr = cur.get_bytes(16).unwrap_or_default();
-            let resp_port = cur.get_u16(order).unwrap_or(0);
-            let mut addr_arr = [0u8; 16];
-            addr_arr[..resp_addr.len().min(16)]
-                .copy_from_slice(&resp_addr[..resp_addr.len().min(16)]);
-            let resp_ip = ip_from_bytes(&addr_arr).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-            // pvxs decodes the protocol count as a non-null Size
-            // (`allow_null=false`) and faults the whole SEARCH on `0xFF`.
-            // A null count here means the rest of the frame can't be
-            // parsed, so skip displaying this malformed frame rather
-            // than silently treating it as zero protocols.
-            let Ok(n_protos) = decode_size_nonnull(&mut cur, order, "search protocol count") else {
+            let Some(beacon) = decode_beacon(&frame) else {
                 return;
             };
-            for _ in 0..n_protos {
-                let _ = decode_string(&mut cur, order);
-            }
-            let n_search = cur.get_u16(order).unwrap_or(0);
-            let mut names = Vec::new();
-            for _ in 0..n_search {
-                let _cid = cur.get_u32(order).unwrap_or(0);
-                if let Ok(Some(name)) = decode_string(&mut cur, order) {
-                    names.push(name);
-                }
-            }
+            let server_ip = if beacon.server.ip().is_unspecified() {
+                peer.ip()
+            } else {
+                beacon.server.ip()
+            };
+            let line = format!(
+                "{} BEACON   peer={peer:21} server={server_ip}:{} proto={} guid={}\n",
+                fmt_time(SystemTime::now()),
+                beacon.server.port(),
+                beacon.proto,
+                fmt_guid(&beacon.guid)
+            );
+            stdout_bytes_or_exit(line.as_bytes());
+        }
+        Some(Command::Search) if !filters.server_only => {
+            let Some(search) = decode_search(&frame) else {
+                return;
+            };
             // `-P` gate (pvxs `searchCB`): a zero-name discovery
             // SEARCH is hidden when a filter is set, since no name
             // can match — see `pv_filter_allows`.
-            if !pv_filter_allows(&filters.pvnames, &names) {
+            if !pv_filter_allows(&filters.pvnames, &search.names) {
                 return;
             }
-            println!(
-                "{} SEARCH   peer={peer:21} seq={seq} reply={resp_ip}:{resp_port} pvs={names:?}",
-                now_iso()
+            let line = format!(
+                "{} SEARCH   peer={peer:21} seq={} reply={}:{} pvs={:?}\n",
+                fmt_time(SystemTime::now()),
+                search.seq,
+                search.reply.ip(),
+                search.reply.port(),
+                search.names
             );
+            stdout_bytes_or_exit(line.as_bytes());
         }
         _ => {}
     }
@@ -401,7 +413,7 @@ fn main() {
     // pvxs `-V` prints version_information and exits before binding any
     // sniffer socket (pvxvct `case 'V'`).
     if args.version {
-        print!("{}", epics_pva_rs::cli::version_information());
+        epics_libcom_rs::epics_print!("{}", epics_pva_rs::cli::version_information());
         return;
     }
 
@@ -418,8 +430,7 @@ fn main() {
     {
         Ok(p) => p,
         Err(e) => {
-            epics_libcom_rs::stderr_println!("pvxvct-rs: {e}");
-            std::process::exit(1);
+            epics_pva_rs::cli::usage_error(format_args!("pvxvct-rs: {e}"));
         }
     };
 
@@ -437,8 +448,7 @@ fn main() {
     {
         Ok(e) => e,
         Err(e) => {
-            epics_libcom_rs::stderr_println!("pvxvct-rs: {e}");
-            std::process::exit(1);
+            epics_pva_rs::cli::usage_error(format_args!("pvxvct-rs: {e}"));
         }
     };
 
@@ -539,6 +549,15 @@ fn sniff(endpoints: Vec<BindEndpoint>, filters: &Arc<Filters>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use epics_pva_rs::proto::{ByteOrder, PvaHeader};
+
+    #[test]
+    fn a_stamp_s_seconds_and_microseconds_are_of_one_clock_reading() {
+        let at =
+            |micros| fmt_time(SystemTime::UNIX_EPOCH + std::time::Duration::from_micros(micros));
+        assert_eq!(at(1_700_000_000_999_999), "T1700000000.999999");
+        assert_eq!(at(1_700_000_001_000_000), "T1700000001.000000");
+    }
 
     /// `-H` with no mask is an exact-host match (pvxs default
     /// `INADDR_BROADCAST`).
@@ -667,9 +686,25 @@ mod tests {
         }
     }
 
+    /// The order pvxvct takes the parts in, with and without each modifier.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_bind_multicast_port_before_its_modifiers() {
+        for (spec, iface) in [
+            ("224.0.0.128:45999,1@127.0.0.1", Some("127.0.0.1")),
+            ("224.0.0.128:45999@lo", Some("lo")),
+            ("224.0.0.128:45999,1", None),
+        ] {
+            let ep = parse_bind(spec, 5076).unwrap();
+            assert_eq!(ep.addr, Ipv4Addr::new(224, 0, 0, 128), "{spec}");
+            assert_eq!((ep.port, ep.iface.as_deref()), (45999, iface), "{spec}");
+        }
+    }
+
     #[test]
     fn parse_bind_rejects_bad_ttl() {
         assert!(parse_bind("224.0.1.1,abc", 5076).is_err());
+        assert!(parse_bind("224.0.1.1:5078,abc", 5076).is_err());
     }
 
     /// The multicast `@iface` suffix takes an interface name as given.
@@ -678,6 +713,65 @@ mod tests {
         let ep = parse_bind("224.0.1.1@lo", 5076).unwrap();
         assert_eq!(ep.addr, Ipv4Addr::new(224, 0, 1, 1));
         assert_eq!(ep.iface.as_deref(), Some("lo"));
+    }
+
+    fn frame(command: Command, payload: Vec<u8>) -> Frame {
+        let header = PvaHeader::application(
+            false,
+            ByteOrder::Little,
+            command.code(),
+            payload.len() as u32,
+        );
+        Frame {
+            header,
+            payload: payload.into(),
+        }
+    }
+
+    /// A SEARCH with one protocol and one name, under announced counts.
+    fn search(protocols: &[u8], names: u16) -> Frame {
+        let mut p = vec![7, 0, 0, 0, 0x81, 0, 0, 0];
+        p.extend([0; 10]);
+        p.extend([0xff, 0xff, 127, 0, 0, 1]);
+        p.extend(9u16.to_le_bytes());
+        p.extend(protocols);
+        p.extend(b"\x03tcp");
+        p.extend(names.to_le_bytes());
+        p.extend([1, 0, 0, 0]);
+        p.extend(b"\x04A:PV");
+        frame(Command::Search, p)
+    }
+
+    #[test]
+    fn a_search_shorter_than_its_counts_is_not_shown() {
+        let shown = SearchText {
+            seq: 7,
+            reply: "127.0.0.1:9".parse().unwrap(),
+            names: vec!["A:PV".into()],
+        };
+        assert_eq!(decode_search(&search(&[1], 1)), Some(shown));
+        assert_eq!(decode_search(&search(&[1], 2)), None);
+        assert_eq!(decode_search(&search(&[1], u16::MAX)), None);
+        assert_eq!(decode_search(&search(&[2], 1)), None);
+        let all = [0xfe, 0xff, 0xff, 0xff, 0xff];
+        assert_eq!(decode_search(&search(&all, 1)), None);
+    }
+
+    #[test]
+    fn a_beacon_shorter_than_its_fields_is_not_shown() {
+        let mut p = vec![0x11; 12];
+        p.extend([0; 4 + 10]);
+        p.extend([0xff, 0xff, 127, 0, 0, 1]);
+        p.extend(5075u16.to_le_bytes());
+        p.extend(b"\x03tcp");
+        let cut = p[..p.len() - 1].to_vec();
+        let shown = BeaconText {
+            guid: vec![0x11; 12],
+            server: "127.0.0.1:5075".parse().unwrap(),
+            proto: "tcp".into(),
+        };
+        assert_eq!(decode_beacon(&frame(Command::Beacon, p)), Some(shown));
+        assert_eq!(decode_beacon(&frame(Command::Beacon, cut)), None);
     }
 
     /// The bind default is the literal 5076 (pvxs `pvxvct` hard-codes it,

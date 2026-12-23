@@ -24,6 +24,8 @@ const DB: &str = r#"
 record(ao, "DENY:RO") { field(ASG, "RO") }
 record(ao, "DENY:NONE") { field(ASG, "NONE") }
 record(mbbo, "DENY:ENUM") { field(ASG, "NONE") field(ZRST, "Zero") field(ONST, "One") }
+record(waveform, "DENY:WF") { field(ASG, "NONE") field(FTVL, "LONG") field(NELM, "4") }
+record(waveform, "DENY:EMPTY") { field(FTVL, "LONG") field(NELM, "4") }
 record(ao, "DENY:OK") {}
 record(ai, "DENY:AI") {}
 "#;
@@ -86,6 +88,30 @@ async fn caget_marks_a_denied_read_without_claiming_a_timeout() {
         );
         assert_eq!(stderr, "", "caget {args:?}");
         assert_eq!(code, Some(0), "caget {args:?}");
+    }
+}
+
+/// `nElems <= 1` pads the name (`caget.c:265`). A plain get has the count
+/// before it is refused (`:213`), so an array's error line is not padded; a
+/// callback get has none until its value comes, and an empty array has 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn caget_pads_the_name_by_the_element_count() {
+    let port = serve().await;
+    let caget = env!("CARGO_BIN_EXE_caget-rs");
+    for (args, line) in [
+        (&["DENY:WF"][..], "DENY:WF *** no read access\n".to_owned()),
+        (
+            &["-c", "DENY:WF"],
+            format!("{:<30} *** no read access\n", "DENY:WF"),
+        ),
+        (&["-c", "DENY:EMPTY"], format!("{:<30} \n", "DENY:EMPTY")),
+    ] {
+        let (stdout, stderr, code) = text(&run(caget, port, args).await);
+        assert_eq!(
+            (stdout, stderr, code),
+            (line, String::new(), Some(0)),
+            "{args:?}"
+        );
     }
 }
 

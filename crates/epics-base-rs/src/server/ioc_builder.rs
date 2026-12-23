@@ -363,9 +363,10 @@ impl IocBuilder {
     /// nothing of `iocBuild` is said. Its links are opened between the
     /// `init_record` passes, as iocInit opens them, so a link set must be
     /// registered through [`Self::register_link_type`] to serve one; their
-    /// CA connects are left to the caller. An IOC process builds with
-    /// [`Self::build_ioc`] instead; a server over this database, with
-    /// [`Self::build_served`].
+    /// CA connects are left to the caller, as are PINI=YES and the periodic
+    /// scans, which [`ScanOwner::start`](super::scan::ScanOwner::start) runs.
+    /// An IOC process builds with [`Self::build_ioc`] instead; a server over
+    /// this database, with [`Self::build_served`].
     pub async fn build(
         self,
     ) -> CaResult<(
@@ -377,8 +378,10 @@ impl IocBuilder {
 
     /// [`Self::build`] with C `initDatabase`'s link pass, so every link a
     /// server's database holds is open when it returns, a local CP link
-    /// among them. The caller starts the `ScanOwner`, whose `dbCaRun`
-    /// releases those links' connect-time processing.
+    /// among them. The caller starts the
+    /// [`ScanOwner`](super::scan::ScanOwner::start), which runs PINI=YES, then
+    /// `dbCaRun`, releasing those links' connect-time processing, then the
+    /// periodic scans.
     pub async fn build_served(
         self,
     ) -> CaResult<(

@@ -3712,7 +3712,7 @@ impl std::task::Wake for IoIntrWake {
 
     fn wake_by_ref(self: &Arc<Self>) {
         if let Some(cell) = self.cell.upgrade() {
-            // `Err` is only `NotInit`, already logged as C's.
+            // `Err` is only `NotInit`, which the band has logged.
             let _ = crate::runtime::task::request_cell(self.band.priority(), &cell);
         }
     }

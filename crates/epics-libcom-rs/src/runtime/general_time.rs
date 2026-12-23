@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use crate::runtime::sync::{CMutex, PriorityInheritanceMutex};
-use crate::walltime::WallTime;
+use crate::walltime::{WallTime, nearest_fraction};
 use std::time::SystemTime;
 
 /// Priority the built-in OS clock is registered at. C parity:
@@ -546,7 +546,11 @@ pub fn event_provider_name() -> Option<String> {
 /// UTC — so this uses `chrono::Local` to match the C report output.
 fn format_time_sample(t: WallTime) -> String {
     let dt: chrono::DateTime<chrono::Local> = SystemTime::from(t).into();
-    dt.format("%Y-%m-%d %H:%M:%S.%6f").to_string()
+    format!(
+        "{}.{:06}",
+        dt.format("%Y-%m-%d %H:%M:%S"),
+        nearest_fraction(t.subsec_nanos(), 6)
+    )
 }
 
 /// When this process first touched the time registry — C's
@@ -1106,6 +1110,14 @@ mod tests {
             r.contains("\tCurrent Time is "),
             "level>0 report must print a per-provider time sample: {r:?}"
         );
+    }
+
+    #[test]
+    fn a_time_sample_has_the_nearest_microsecond_of_the_same_second() {
+        for (nsec, want) in [(499, ".000000"), (500, ".000001"), (999_999_600, ".999999")] {
+            let sample = format_time_sample(WallTime::from_unix(1_700_000_000, nsec));
+            assert!(sample.ends_with(&format!(":20{want}")), "{nsec}: {sample}");
+        }
     }
 
     /// L2 C-parity: the ratchet seeds at the EPICS epoch (1990-01-01),

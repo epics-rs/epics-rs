@@ -37,7 +37,7 @@ pub enum Level {
 
 impl Level {
     /// pvxs `name2lvl` (`log.cpp:161-171`): exact upper-case names only.
-    fn from_name(name: &str) -> Option<Level> {
+    pub(crate) fn from_name(name: &str) -> Option<Level> {
         Some(match name {
             "DEBUG" => Level::Debug,
             "INFO" => Level::Info,

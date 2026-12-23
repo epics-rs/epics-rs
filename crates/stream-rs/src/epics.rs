@@ -37,6 +37,7 @@ use std::time::Duration;
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
 use epics_base_rs::runtime::task::{background_arm, start_cell_background};
+use epics_base_rs::server::builtin_devices::timestamp::epics_time_to_strftime;
 use epics_base_rs::server::database::{
     AsyncDbHandle, DbAddr, DeviceDone, DeviceDoneSource, FieldPut, HeldInstance, InitHold,
     ProcessCallback, RecordBand, UnheldLinkPut,
@@ -1807,9 +1808,7 @@ fn drv_init() {
             protocol::path().as_deref().unwrap_or("(null)")
         ));
         crate::error::set_print_timestamp_function(|| {
-            chrono::Local::now()
-                .format("%Y/%m/%d %H:%M:%S%.6f")
-                .to_string()
+            epics_time_to_strftime("%Y/%m/%d %H:%M:%S.%06f", WallTime::now())
         });
         crate::error::set_get_thread_name_function(Some(|| {
             Some(epics_base_rs::runtime::task::thread_name_self())

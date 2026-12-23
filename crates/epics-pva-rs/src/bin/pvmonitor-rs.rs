@@ -1,4 +1,6 @@
 use clap::Parser;
+use epics_libcom_rs::runtime::stdio::stdout_bytes_or_exit;
+use epics_pva_rs::cli::OutputMode;
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
 use epics_pva_rs::pv_request::PvRequestExpr;
@@ -86,7 +88,7 @@ async fn main() {
     // pvxs `-V` prints version_information and exits before any client
     // setup (tools/monitor.cpp:63).
     if args.version {
-        print!("{}", cli::version_information());
+        epics_libcom_rs::epics_print!("{}", cli::version_information());
         return;
     }
 
@@ -94,6 +96,8 @@ async fn main() {
     // RUST_LOG) and apply `-d` as a DEBUG bump of the library namespace,
     // mirroring pvxs `logger_config_env()` + `-d` (tools/monitor.cpp:48-70).
     epics_pva_rs::log::install_cli_logging(args.debug);
+
+    let mode = OutputMode::from_option(&args.mode);
 
     // Parse the custom pvRequest once, up front, so an invalid string
     // exits before any subscription task is spawned. `None` means use
@@ -110,11 +114,10 @@ async fn main() {
             match PvRequestExpr::parse_pvxs_compat(trimmed) {
                 Ok(req) => Some(req),
                 Err(e) => {
-                    epics_libcom_rs::stderr_println!(
+                    epics_pva_rs::cli::usage_error(format_args!(
                         "error: invalid pvRequest {:?}: {e}",
                         args.request
-                    );
-                    std::process::exit(1);
+                    ));
                 }
             }
         }
@@ -142,7 +145,6 @@ async fn main() {
     let mut handles = Vec::new();
 
     for pv_name in args.pv_names {
-        let mode = args.mode.clone();
         let format_mode = args.format.clone();
         let array_limit = args.array_limit;
         let request = request.clone();
@@ -174,8 +176,7 @@ async fn main() {
                         // snapshot; `marked` carries this update's
                         // server-marked changed leaves so Delta prints only
                         // them (`Value::imarked()`, datafmt.cpp:112-120). It is
-                        // `None` on the first update (full snapshot) so the
-                        // first Delta shows every leaf, like pvxs.
+                        // `None` on the first update, which prints every leaf.
                         let fmt = format::ValueFmt {
                             format: vfmt,
                             array_limit,
@@ -192,13 +193,17 @@ async fn main() {
                         // what moved. The NT branch never reads
                         // `Formatter::xshow` (printer.cpp:414-452), so it
                         // stays a full summary line.
-                        match mode.as_str() {
-                            "json" => format::format_json(&pv_name, &value, marked.as_ref()),
-                            "raw" => format::format_raw(&pv_name, &intro, &value, marked.as_ref()),
-                            _ => format::format_nt(&pv_name, &intro, &value),
+                        match mode {
+                            OutputMode::Json => {
+                                format::format_json(&pv_name, &value, marked.as_ref())
+                            }
+                            OutputMode::Raw => {
+                                format::format_raw(&pv_name, &intro, &value, marked.as_ref())
+                            }
+                            OutputMode::Nt => format::format_nt(&pv_name, &intro, &value),
                         }
                     };
-                    print!("{output}");
+                    stdout_bytes_or_exit(output.as_bytes());
                 }
                 MonitorEvent::Connected { peer } => {
                     epics_libcom_rs::stderr_println!("{pv_name} Connected to {peer}");

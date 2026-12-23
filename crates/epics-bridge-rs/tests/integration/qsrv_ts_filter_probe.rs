@@ -13,19 +13,26 @@
 //! and a group `G` of `a` (sec, scalar), `b` (str epics, plain), `c` (ts,
 //! any), `d` (dbl, scalar): `a.value uint32_t`, `b string`, `c-> uint32_t[]
 //! = {2}`, `d.value double` with `d.display.precision`.
+//!
+//! On `record(ai, "U") { field(VAL, "1") }`, never processed, both `str`
+//! modes serve `value string = "<undefined>"`.
 
 #![cfg(feature = "qsrv")]
 #![cfg(tokio_backend)]
 
 use std::sync::Arc;
 
+use epics_base_rs::server::record::PiniMode;
 use epics_bridge_rs::qsrv::{BridgeProvider, QsrvMount, QsrvPvStore};
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::pvdata::{PvField, ScalarValue};
 use epics_pva_rs::server_native::{PvaServer, PvaServerConfig};
 use fact_budget::FACT_BUDGET;
 
-const DB: &str = r#"record(ai, "T") { field(VAL, "1") field(PINI, "YES") }"#;
+const DB: &str = r#"
+record(ai, "T") { field(VAL, "1") field(PINI, "YES") }
+record(ai, "U") { field(VAL, "1") }
+"#;
 
 const GROUP: &str = r#"{"G": {
     "a": {"+channel": "T.VAL{\"ts\":{\"num\":\"sec\"}}", "+type": "scalar"},
@@ -59,6 +66,8 @@ async fn a_ts_value_mode_serves_its_probe_type_and_options() {
         .build()
         .await
         .unwrap();
+    // `iocInit` runs this pass, not the builder: it stamps `T`.
+    db.pini_process(PiniMode::Yes).await;
     let provider = Arc::new(BridgeProvider::new(db.clone()));
     provider.load_group_config(GROUP).expect("load group");
     assert_eq!(provider.process_groups().await, 1);
@@ -95,6 +104,7 @@ async fn a_ts_value_mode_serves_its_probe_type_and_options() {
     let PvField::Scalar(ScalarValue::UInt(sec)) = *value_at(name, &value, "value") else {
         panic!("{name}: {value:?}");
     };
+    assert!(sec > 0, "PINI stamped T");
     assert!(matches!(
         value_at(name, &value, "display.limitLow"),
         PvField::Scalar(ScalarValue::UInt(_))
@@ -131,6 +141,17 @@ async fn a_ts_value_mode_serves_its_probe_type_and_options() {
         panic!("{name}: {value:?}");
     };
     assert_eq!(text.as_bytes()[10], b' ', "{name}: {text}");
+
+    for name in [
+        r#"U.VAL{"ts":{"str":"epics"}}"#,
+        r#"U.VAL{"ts":{"str":"iso"}}"#,
+    ] {
+        let (value, _) = get(name).await;
+        let PvField::Scalar(ScalarValue::String(text)) = value_at(name, &value, "value") else {
+            panic!("{name}: {value:?}");
+        };
+        assert_eq!(text.to_string(), "<undefined>", "{name}");
+    }
 
     let (value, marked) = get("G").await;
     assert!(

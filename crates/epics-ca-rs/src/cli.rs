@@ -7,6 +7,8 @@
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DbFieldType, EpicsValue, PvString, WallTime};
 use epics_libcom_rs::cfmt::CFloat;
+use epics_libcom_rs::runtime::stdio::stdout_bytes;
+use epics_libcom_rs::walltime::nearest_fraction;
 
 use crate::client::{CaChannel, CaClient, ConnectionEvent, channel_name_is_creatable};
 use epics_base_rs::runtime::sync::broadcast;
@@ -68,26 +70,19 @@ pub const EXPIRED_TIMEOUT: std::time::Duration = std::time::Duration::ZERO;
 ///
 /// A value of `0` means "wait forever" (see [`INDEFINITE_TIMEOUT`]) and a
 /// NEGATIVE value is an already-expired deadline ([`EXPIRED_TIMEOUT`], W10-B1);
-/// both are passed through to [`timeout_duration`]. Only the non-finite values
-/// stay held back to the default — the deliberate deviation `timeout_duration`
-/// documents (C's `nan` hangs forever), and C's own scan accepts them silently,
-/// so no warning is raised for them either.
+/// both are passed through to [`timeout_duration`], as is everything else the
+/// scan accepts.
 pub fn env_default_timeout() -> f64 {
     let Some(raw) = epics_base_rs::runtime::env::get_lossy("EPICS_CLI_TIMEOUT") else {
         return DEFAULT_CLI_TIMEOUT_SECS;
     };
-    let Some(secs) = crate::copt::scan_double(&raw) else {
+    crate::copt::scan_double(&raw).unwrap_or_else(|| {
         epics_libcom_rs::stderr_println!(
             "'{raw}' is not a valid timeout value (from 'EPICS_CLI_TIMEOUT' in the \
              environment) - ignored. (use '-h' for help.)"
         );
-        return DEFAULT_CLI_TIMEOUT_SECS;
-    };
-    if secs.is_finite() {
-        secs
-    } else {
         DEFAULT_CLI_TIMEOUT_SECS
-    }
+    })
 }
 
 /// Convert a user-supplied timeout (CLI `-w` or env var) into a
@@ -103,19 +98,13 @@ pub fn env_default_timeout() -> f64 {
 ///   the opposite outcome.
 /// * anything positive and finite is that many seconds.
 ///
-/// `Duration::from_secs_f64` panics on NaN and infinity, and clap hands those
-/// through literally, so the guard against them stays — they resolve to
-/// [`DEFAULT_CLI_TIMEOUT_SECS`]. That guard is NOT the whole panic,
-/// though: `-w 1e300` is finite and positive, passes every check above,
-/// and `from_secs_f64` still panics above `u64::MAX` seconds. Such a value,
-/// like any past [`INDEFINITE_TIMEOUT`], saturates to it, which is what C does with it in
-/// effect — `ca_pend_io(1e300)` returns when the I/O completes, never on
-/// the deadline.
+/// A value past [`INDEFINITE_TIMEOUT`], an infinite one included, saturates
+/// to it, which is what C does with it in effect — `ca_pend_io(1e300)`
+/// returns when the I/O completes, never on the deadline.
 ///
 /// DEVIATION, deliberate: C's `-w nan` reaches `ca_pend_io(nan)`, where every
 /// deadline comparison is false and the tool HANGS forever. We treat NaN as
-/// the default instead. An infinite `-w inf` is likewise treated as the
-/// default rather than as a ~forever wait.
+/// the default instead.
 pub fn timeout_duration(secs: f64) -> std::time::Duration {
     if secs == 0.0 {
         // Covers -0.0 too: C's `caTimeout == 0` test is numeric, and -0.0 is
@@ -125,10 +114,10 @@ pub fn timeout_duration(secs: f64) -> std::time::Duration {
     if secs < 0.0 {
         return EXPIRED_TIMEOUT;
     }
-    let s = if secs.is_finite() {
-        secs
-    } else {
+    let s = if secs.is_nan() {
         DEFAULT_CLI_TIMEOUT_SECS
+    } else {
+        secs
     };
     crate::estdlib::duration_from_secs(s)
 }
@@ -309,14 +298,25 @@ pub fn name_column(name: &[u8], pad: bool) -> Vec<u8> {
     col
 }
 
-/// `printf("%s...\n", name, ...)`: the name's bytes, then `rest`, in one
-/// stdout write.
-pub fn println_named(name: &[u8], rest: std::fmt::Arguments<'_>) {
+/// The name column of a line about `elems` elements, C's
+/// `pv->nElems <= 1 && fieldSeparator == ' '` (`tool_lib.c:517`): an empty
+/// array and a PV with no value yet are padded like a scalar.
+pub fn value_name_column(name: &[u8], elems: usize, separator: char) -> Vec<u8> {
+    name_column(name, elems <= 1 && separator == ' ')
+}
+
+/// `"%s...\n"` of `name` and `rest`: the name's bytes, then `rest`.
+pub fn named_line(name: &[u8], rest: std::fmt::Arguments<'_>) -> Vec<u8> {
     use std::io::Write as _;
     let mut line = name.to_vec();
     let _ = line.write_fmt(rest);
     line.push(b'\n');
-    let _ = std::io::stdout().lock().write_all(&line);
+    line
+}
+
+/// [`named_line`], in one stdout write.
+pub fn println_named(name: &[u8], rest: std::fmt::Arguments<'_>) {
+    stdout_bytes(&named_line(name, rest));
 }
 
 /// `epicsAlarmConditionStrings` (`libcom/src/misc/alarmString.c:27-50`) —
@@ -418,20 +418,7 @@ pub const EPICS_EPOCH_UNIX_SECS: u64 = 631_152_000;
 /// / `*** CA error` lines at `tool_lib.c:515-529`).
 ///
 /// This is the single owner of that rendering. The fractional field is NOT
-/// what `chrono`'s `%.6f` produces: C ROUNDS the nanoseconds into the
-/// requested width, and clamps so the rounding can never carry into the whole
-/// seconds (`epicsTime.cpp:233-238`, W10-B4):
-///
-/// ```c
-/// unsigned long frac = pTS->nsec + div[fracWid] / 2;   /* div[6] == 1000 */
-/// if (frac >= nSecPerSec)
-///     frac = nSecPerSec - 1;                           /* never carries */
-/// frac /= div[fracWid];
-/// ```
-///
-/// so `nsec = 1_500` prints `.000002` (chrono truncated it to `.000001`), and
-/// `nsec = 999_999_600` prints `.999999` on the SAME second rather than
-/// rolling the clock forward.
+/// what `chrono`'s `%.6f` produces, which truncates.
 pub fn format_time(ts: WallTime) -> String {
     use chrono::{DateTime, Local, TimeZone};
 
@@ -451,10 +438,7 @@ pub fn format_time(ts: WallTime) -> String {
         return "<undefined>".to_string();
     }
 
-    // Round to microseconds the way C does, then clamp: `frac` can reach
-    // 1e9 only by rounding up, and C refuses to let that touch the seconds.
-    let frac = u64::from(ts.subsec_nanos()) + 500;
-    let usec = frac.min(999_999_999) / 1_000;
+    let usec = nearest_fraction(ts.subsec_nanos(), 6);
 
     // The whole seconds are formatted from the stamp with a ZERO fraction:
     // C runs `strftime` on the `tm` and prints the fraction itself, so the
@@ -1628,22 +1612,17 @@ mod tests {
         // > 0 — that many seconds.
         assert_eq!(timeout_duration(2.5).as_secs_f64(), 2.5);
 
-        // `Duration::from_secs_f64` panics on NaN and +Inf and clap hands both
-        // through literally ("-w nan"), so the guard stays. DEVIATION: C's
-        // `-w nan` hangs forever inside `ca_pend_io`; we use the default.
+        // DEVIATION: C's `-w nan` hangs forever inside `ca_pend_io`; we use
+        // the default.
         assert_eq!(
             timeout_duration(f64::NAN).as_secs_f64(),
             DEFAULT_CLI_TIMEOUT_SECS
         );
-        assert_eq!(
-            timeout_duration(f64::INFINITY).as_secs_f64(),
-            DEFAULT_CLI_TIMEOUT_SECS
-        );
-        // Finite, positive, and past `u64::MAX` seconds — the case the
-        // `is_finite()` guard above does NOT catch and `from_secs_f64`
-        // panicked on. C's `ca_pend_io(1e300)` never reaches its deadline,
-        // so the saturated INDEFINITE_TIMEOUT is that outcome.
+        // Past `u64::MAX` seconds, which `from_secs_f64` panics on. C's
+        // `ca_pend_io(1e300)` never reaches its deadline, so the saturated
+        // INDEFINITE_TIMEOUT is that outcome.
         assert_eq!(timeout_duration(1e300), INDEFINITE_TIMEOUT);
+        assert_eq!(timeout_duration(f64::INFINITY), INDEFINITE_TIMEOUT);
         assert_eq!(timeout_duration(u64::MAX as f64), INDEFINITE_TIMEOUT);
         // Representable, but past the cap.
         assert_eq!(timeout_duration(1e19), INDEFINITE_TIMEOUT);
@@ -1684,19 +1663,19 @@ mod tests {
     /// `ca_pend_io` as an expired deadline exactly as `-w -1` does — observed
     /// on the compiled C: `EPICS_CLI_TIMEOUT=-1 caget TST:AO` prints
     /// `Channel connect timed out: 'TST:AO' not found.` and exits 1.
-    ///
-    /// Only NaN / inf are held back, and only because
-    /// `Duration::from_secs_f64` panics on them (see `timeout_duration`).
     #[test]
-    fn env_default_timeout_passes_negatives_through_and_holds_back_nan_inf() {
+    fn env_default_timeout_folds_as_the_option_does() {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
         // SAFETY: the only other thread is libtest's, waiting for this test.
         unsafe { own_process::set_in_own_process("EPICS_CLI_TIMEOUT", "NaN") };
-        assert_eq!(env_default_timeout(), DEFAULT_CLI_TIMEOUT_SECS);
+        assert_eq!(
+            timeout_duration(env_default_timeout()).as_secs_f64(),
+            DEFAULT_CLI_TIMEOUT_SECS
+        );
         unsafe { own_process::set_in_own_process("EPICS_CLI_TIMEOUT", "inf") };
-        assert_eq!(env_default_timeout(), DEFAULT_CLI_TIMEOUT_SECS);
+        assert_eq!(timeout_duration(env_default_timeout()), INDEFINITE_TIMEOUT);
         unsafe { own_process::set_in_own_process("EPICS_CLI_TIMEOUT", "-3") };
         assert_eq!(env_default_timeout(), -3.0, "C keeps the negative");
         assert_eq!(

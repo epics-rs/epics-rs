@@ -1331,22 +1331,7 @@ fn write_prefix(
     cfg: &TraceConfig,
 ) -> std::fmt::Result {
     if cfg.trace_info_mask.contains(TraceInfoMask::TIME) {
-        // C `printTime` (asynManager.c:3009-3028): `epicsTimeToStrftime` with
-        // `"%Y/%m/%d %H:%M:%S.%03f"`, which formats **local** time. Written
-        // field by field: chrono's `format` builds the offset name and the
-        // text in `String`s.
-        use chrono::{Datelike, Timelike};
-        let now = chrono::Local::now();
-        out.text(format_args!(
-            "{:04}/{:02}/{:02} {:02}:{:02}:{:02}.{:03} ",
-            now.year(),
-            now.month(),
-            now.day(),
-            now.hour(),
-            now.minute(),
-            now.second(),
-            now.nanosecond() % 1_000_000_000 / 1_000_000
-        ))?;
+        write_time(out, &chrono::Local::now())?;
     }
 
     if let (true, Some(port)) = (cfg.trace_info_mask.contains(TraceInfoMask::PORT), port) {
@@ -1370,6 +1355,26 @@ fn write_prefix(
     }
 
     Ok(())
+}
+
+/// C `printTime` (asynManager.c:3009-3028): `epicsTimeToStrftime` with
+/// `"%Y/%m/%d %H:%M:%S.%03f"`, which formats **local** time. Written field by
+/// field: chrono's `format` builds the offset name and the text in `String`s.
+fn write_time(
+    out: &mut Printer<'_, '_>,
+    now: &chrono::DateTime<chrono::Local>,
+) -> std::fmt::Result {
+    use chrono::{Datelike, Timelike};
+    out.text(format_args!(
+        "{:04}/{:02}/{:02} {:02}:{:02}:{:02}.{:03} ",
+        now.year(),
+        now.month(),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second(),
+        epics_libcom_rs::walltime::nearest_millis(now.nanosecond())
+    ))
 }
 
 /// C prints `epicsThreadGetIdSelf()` with `%p` — an opaque per-thread token,
@@ -1953,6 +1958,25 @@ mod tests {
         // other ports use global
         assert!(mgr.is_enabled("other", TraceMask::ERROR));
         assert!(!mgr.is_enabled("other", TraceMask::FLOW));
+    }
+
+    #[test]
+    fn the_time_prefix_has_the_nearest_millisecond_of_the_same_second() {
+        use chrono::TimeZone;
+        let at = |nsec| {
+            let whole = chrono::Local.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
+            let mut out = Vec::new();
+            stream(&mut out, |o| {
+                write_time(
+                    &mut Printer::Stream(o),
+                    &(whole + chrono::Duration::nanoseconds(nsec)),
+                )
+            });
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(at(499_999), "2026/01/02 03:04:05.000 ");
+        assert_eq!(at(500_000), "2026/01/02 03:04:05.001 ");
+        assert_eq!(at(999_600_000), "2026/01/02 03:04:05.999 ");
     }
 
     /// [`print_io_data`] on a stream sink.

@@ -683,16 +683,6 @@ impl LinkPutQueue {
         Some(staged.op)
     }
 
-    /// The put at `turn` waits in its lset.
-    fn hold(&self, turn: &PutTurn) {
-        let inner = &mut *self.inner.lock();
-        if let Some(put) = inner.in_flight.get(&turn.number)
-            && put.holds
-        {
-            inner.held.insert(put.key.clone(), false);
-        }
-    }
-
     /// The put at `turn` finished as `written` says: its completion is
     /// resolved unless [`Self::remove_link`] took it, and the value it held
     /// back takes its place in the line. A value it never took fails with it,
@@ -711,7 +701,7 @@ impl LinkPutQueue {
         else {
             return;
         };
-        let turn_came = holds && !inner.held.is_empty() && inner.held.remove(&key).unwrap_or(false);
+        let turn_came = holds && inner.held.remove(&key).unwrap_or(false);
         let removed = key.channel.removed();
         let mut dropped = None;
         let mut wake_work = turn_came && inner.links.contains_key(&key);
@@ -1082,6 +1072,9 @@ impl HeldValue for LinkPutQueue {
         put.op = Some(op);
         put.completion = completion;
         put.holds = waits && op == LinkPutOp::Plain;
+        if put.holds {
+            inner.held.insert(put.key.clone(), false);
+        }
         Some((value, op))
     }
 }
@@ -1195,7 +1188,6 @@ async fn owner_loop(
                             let written = match issued.await {
                                 std::task::Poll::Ready(written) => written,
                                 std::task::Poll::Pending => {
-                                    q2.hold(&turn);
                                     turn.pass();
                                     put.await
                                 }
@@ -1818,7 +1810,6 @@ mod tests {
         let q = LinkPutQueue::default();
         put(&q, "A", 1);
         let (_, first) = start(&q);
-        q.hold(&first);
         put(&q, "B", 2);
         put(&q, "A", 3);
         assert_eq!(coalesced(&q, &key("A")), 1);
@@ -1829,6 +1820,7 @@ mod tests {
         assert_eq!(value_of(&q, &first), EpicsValue::Long(3));
         put(&q, "A", 4);
         assert_eq!(coalesced(&q, &key("A")), 1, "3 is sent");
+        assert!(issue(&q).is_none(), "A is held");
         q.finish(&first, written(false));
         assert_eq!(value_of(&q, &behind), EpicsValue::Long(2));
         q.finish(&behind, written(false));
@@ -1876,7 +1868,6 @@ mod tests {
                 .expect("a completion");
             let (value, op) = q.take(turn.number, true).expect("a value");
             assert_eq!((value, op), (EpicsValue::Long(2), LinkPutOp::Async));
-            q.hold(&turn);
             put(&q, "A", 3);
             let (_, next, _) = issue(&q).expect("a put callback holds nothing");
             q.finish(&turn, written(unsent));
@@ -1918,7 +1909,6 @@ mod tests {
         let q = LinkPutQueue::default();
         put(&q, "A", 1);
         let (_, first, _) = issue(&q).expect("ready");
-        q.hold(&first);
         for (v, displaced) in [(2, 0), (3, 1)] {
             put(&q, "A", v);
             assert_eq!(coalesced(&q, &key("A")), displaced);

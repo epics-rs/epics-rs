@@ -4718,7 +4718,7 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     /// `AsyncPendingNotify` answers `false` until its device round-trip is
     /// done. Default: true, the synchronous record that runs to its own tail.
     ///
-    /// Read by `finish_cycle`'s put-notify leave; see
+    /// Read by `end_process_cycle`'s put-notify leave; see
     /// [`Self::should_fire_forward_link`] for the call that leave belongs to.
     fn is_put_complete(&self) -> bool {
         true

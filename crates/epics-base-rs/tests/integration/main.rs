@@ -610,6 +610,7 @@ mod event_names_post_like_softioc;
 mod event_reads_inp_as_dbr_string;
 mod event_reposts_an_unchanged_name;
 mod event_val_monitor_mask;
+mod every_queued_put_callback_is_answered;
 mod external_cp_access_alarm;
 mod external_cp_disconnect_alarm;
 mod external_cp_worker_wakeup;

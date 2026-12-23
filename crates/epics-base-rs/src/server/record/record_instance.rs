@@ -5327,11 +5327,11 @@ pub struct RecordInstance {
     // (originating put target, or a FLNK/OUT PP target via `dbNotifyAdd`);
     // taken + `leave`d when the record's processing completes. `None`
     // outside any put-notify. See [`NotifyWaitSet`].
-    // Private to the crate: the two writers ([`RecordInstance::
-    // install_or_queue_notify`] and [`RecordInstance::join_put_notify`]) are
-    // the slot's only assignment sites, and a `pub` field made a third one
-    // constructible from outside. Read it with [`RecordInstance::has_notify`].
-    pub(crate) notify: Option<Arc<NotifyWaitSet>>,
+    // Private: [`RecordInstance::take_notify_slot`] is its one way in, and
+    // each way out owes the queue behind it a restart, which
+    // [`RecordInstance::leave_notify`] hands over as a token. Read it with
+    // [`RecordInstance::notify_set`].
+    notify: Option<Arc<NotifyWaitSet>>,
     /// C `precord->ppnr->restartList` — put-notifies waiting to take this
     /// record, oldest first.
     ///
@@ -9503,9 +9503,19 @@ impl RecordInstance {
         }
     }
 
+    /// C `dbNotifyCompletion` (`dbNotify.c:445-475`): the record leaves the
+    /// wait-set in its slot, if any. The token is C's `restartCheck` there:
+    /// whoever queued behind the set takes the record next.
+    pub(crate) fn leave_notify(&mut self) -> PactExit {
+        if let Some(ws) = self.notify.take() {
+            ws.leave();
+        }
+        self.pact_exit_without_release()
+    }
+
     /// Give up a claim on the slot without ever having processed under it.
     ///
-    /// NOT a completion. `finish_cycle` (C `dbNotifyCompletion`) `leave`s the
+    /// NOT a completion. [`Self::leave_notify`] `leave`s the
     /// wait-set because the record
     /// contributed a cycle to it; an abandoned claim contributed nothing, so
     /// the set is dropped whole. Its `pending` never reaches zero, and the
@@ -9598,6 +9608,11 @@ impl RecordInstance {
     /// which is the accounting [`NotifyWaitSet`] exists to keep.
     pub fn has_notify(&self) -> bool {
         self.notify.is_some()
+    }
+
+    /// The wait-set in this record's slot, C `precord->ppn`.
+    pub(crate) fn notify_set(&self) -> Option<&Arc<NotifyWaitSet>> {
+        self.notify.as_ref()
     }
 
     /// Whether a restarted put-notify waits behind this record — C

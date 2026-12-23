@@ -219,3 +219,17 @@ async fn a_local_trigger_is_done_in_its_pass() {
         assert_eq!(r.puts(), [], "{trig}");
     }
 }
+
+/// `dbNotifyCompletion` at the end of each waited cycle starts the next.
+#[epics_base_rs::epics_test]
+async fn put_callbacks_queued_behind_a_trigger_are_all_answered() {
+    let r = rig("R:X CA", PutAdmission::Connected, false).await;
+    let mut queued = Vec::new();
+    for _ in 0..4 {
+        queued.push(r.process().await.expect("E waits"));
+    }
+    for answered in queued {
+        r.answered(answered).await;
+    }
+    assert_eq!((r.puts().len(), r.number("F")), (4, 4.0));
+}

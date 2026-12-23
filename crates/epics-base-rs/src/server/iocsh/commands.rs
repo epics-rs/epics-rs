@@ -2187,8 +2187,7 @@ fn dbpr_private_pointers(
             .on_scan_list
             .then(|| std::ptr::from_ref(&inst.common.scan) as usize),
         (_, "PPN") => inst
-            .notify
-            .as_ref()
+            .notify_set()
             .map(|n| std::sync::Arc::as_ptr(n) as *const u8 as usize),
         (_, "PPNR") => inst.has_notify_restart().then_some(record_addr),
         (_, "SIMPVT") => inst.simpvt.then_some(record_addr),
@@ -6312,7 +6311,7 @@ fn cmd_db_notify_dump() -> CommandDef {
                     let rec = ctx.db().get_record(&name)?;
                     let inst = rec.read();
                     Some(Row {
-                        notify: inst.notify.clone(),
+                        notify: inst.notify_set().cloned(),
                         pact: inst.is_processing(),
                         queued: inst.notify_restart_len(),
                         name,
@@ -7265,7 +7264,7 @@ mod tests {
             .unwrap()
             .write()
             .join_put_notify(Some(&ws));
-        db.get_record("N:A").unwrap().write().notify = None;
+        let _ = db.get_record("N:A").unwrap().write().leave_notify();
 
         assert_eq!(run_cmd(&ctx, "dbNotifyDump", &[]), "");
     }

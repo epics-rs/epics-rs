@@ -34,6 +34,7 @@ mod throttle_checks_its_out_link_on_accepted_cycles;
 mod throttle_link_put_leaves_the_other_status;
 mod throttle_never_posts_its_old_copies;
 mod throttle_out_refuses_a_hardware_link;
+mod throttle_queued_puts_are_all_sent;
 mod throttle_special_posts_like_the_oracle;
 mod throttle_sync_checks_an_unconnected_sinp;
 mod throttle_sync_posts_value_alone;

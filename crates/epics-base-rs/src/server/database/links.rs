@@ -4031,7 +4031,7 @@ impl PvDatabase {
         };
         let (putf, notify) = src.map_or((false, None), |src| {
             let reader = src.read();
-            (reader.common.putf, reader.notify.clone())
+            (reader.common.putf, reader.notify_set().cloned())
         });
         let src = TargetSrc {
             rec: src,
@@ -5825,7 +5825,7 @@ impl PvDatabase {
         // wait-set invariants (see write_db_link_value_in doc).
         let (src_putf, src_notify) = {
             let guard = rec.read();
-            (guard.common.putf, guard.notify.clone())
+            (guard.common.putf, guard.notify_set().cloned())
         };
         // One snapshot threaded to every OUT-link write below; each arm
         // overrides `field` with the link field it is driving (OUTn / LNKn),
@@ -6223,7 +6223,7 @@ impl PvDatabase {
                 Arc::clone(instance.out_row_link(idx)),
                 seq_group_cells(&instance, idx).1,
                 instance.common.putf,
-                instance.notify.clone(),
+                instance.notify_set().cloned(),
             )
         };
         if Self::seq_link_is_real(&lnk) {

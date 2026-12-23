@@ -1285,9 +1285,7 @@ impl<'a> HeldInstance<'a> {
     pub fn fwd_link(&self) {
         let name = self.rec.unframed().name().as_bytes();
         let visited = &mut **self.visited.borrow_mut();
-        let rest = self.db.run_forward_link_tail(name, self.rec, visited);
-        let exit = self.rec.read().pact_exit_without_release();
-        self.db.end_process_cycle(name, self.rec, exit, rest);
+        self.db.rec_gbl_fwd_link_in(name, self.rec, visited);
     }
 }
 
@@ -1961,41 +1959,6 @@ impl AsyncDbHandle {
             Some(db) => db.put_link_notify(record_name, link_field, value).await,
             None => None,
         }
-    }
-}
-
-/// C `recGblFwdLink`'s put-notify completion and PUTF clear
-/// (`recGbl.c:295`, `:302`), under the record's data lock, for a cycle that
-/// made the call: `FwdLinkRest` comes only from
-/// [`RecordInstance::fwd_link`], so a cycle whose record withheld it keeps
-/// both for the later call (busy at VAL=1, swait's put callback, motor's
-/// DMOV). The RPRO restart between them is [`PvDatabase::rpro_tail`].
-///
-/// The record `leave`s the wait-set only here, after its full
-/// OUT/FLNK/process-action tail has run — so every PP target it drove has
-/// already joined (`enter`ed). A record whose device took the write async
-/// ([`Record::is_put_complete`](crate::server::record::Record::is_put_complete))
-/// keeps its membership for the pass that completes it.
-///
-/// The SDIS-disable bail is C's other `dbNotifyCompletion` and PUTF clear
-/// (`dbAccess.c:575-577`), outside `recGblFwdLink`, and does not come here.
-#[cfg_attr(not(debug_assertions), inline(always))]
-fn finish_cycle(inst: &mut RecordInstance, _: FwdLinkRest) {
-    inst.common.putf = false;
-    // No wait-set, nothing to leave: the usual cycle ends on this test and
-    // never enters the frame the leave needs.
-    if inst.notify.is_some() {
-        leave_put_notify(inst);
-    }
-}
-
-#[inline(never)]
-fn leave_put_notify(inst: &mut RecordInstance) {
-    if !inst.record.is_put_complete() {
-        return;
-    }
-    if let Some(ws) = inst.notify.take() {
-        ws.leave();
     }
 }
 
@@ -4060,7 +4023,7 @@ impl LinkInputs {
 /// it through [`PvDatabase::process_disabled`].
 macro_rules! disabled_exit {
     ($db:expr, $name:ident, $guard:ident, $traced:ident) => {{
-        let (notify, exit) = {
+        let exit = {
             let instance = $guard.hold();
             // C `dbAccess.c:570-571`.
             if $traced {
@@ -4076,7 +4039,6 @@ macro_rules! disabled_exit {
             // wait-set here is its whole contribution.
             instance.common.rpro = 0;
             instance.common.putf = false;
-            let notify = instance.notify.take();
 
             // C `dbAccess.c:579-580` — a record already in DISABLE_ALARM
             // skips the transition and its NSTA/NSEV clear, so a LINK alarm
@@ -4101,18 +4063,10 @@ macro_rules! disabled_exit {
                 instance.notify_field("SEVR", EventMask::VALUE);
                 instance.notify_field("VAL", EventMask::VALUE | EventMask::ALARM);
             }
-            (notify, instance.pact_exit_without_release())
+            // C `dbAccess.c:622-623`, at `all_done`.
+            instance.leave_notify()
         };
         $guard.release();
-        // Fire dbNotifyCompletion outside the record lock —
-        // C `dbAccess.c:622-623` runs it at `all_done` after
-        // the disable bail. Without this, a CA WRITE_NOTIFY
-        // landing on a disabled record stalls until socket
-        // disconnect. `leave` fires the completion oneshot when
-        // this empties the wait-set.
-        if let Some(ws) = notify {
-            ws.leave();
-        }
         $db.apply_pact_exit($name, exit);
     }};
 }
@@ -5003,9 +4957,7 @@ impl PvDatabase {
         self.execute_process_actions_in(name, rec, actions, visited);
         super::field_io::emit_cycle_posts(&mut rec.write());
         // `recGblFwdLink` (`:578`) runs ahead of `valuePut`'s stamp and reset.
-        if let Some(rest) = self.run_forward_link_tail(name, rec, visited) {
-            finish_cycle(&mut rec.write(), rest);
-        }
+        self.rec_gbl_fwd_link_in(name, rec, visited);
         // `checkAlarms` (`:604`) on both arms, ahead of the reset; the stamp
         // the tail takes first reads no alarm state.
         {
@@ -5809,18 +5761,11 @@ impl PvDatabase {
         rec: Option<&Arc<RecordCell>>,
     ) -> CaResult<Option<(&'a [u8], &'a Arc<RecordCell>)>> {
         if let Some(rec) = rec {
-            let notify = {
-                let mut instance = rec.write();
-                if instance.is_processing() {
-                    None
-                } else {
-                    instance.notify.take()
-                }
-            };
-            // `leave` fires the completion oneshot when it empties the set, so
-            // it runs outside the record lock — same as the SDIS-disable bail.
-            if let Some(ws) = notify {
-                ws.leave();
+            let mut instance = rec.write();
+            if !instance.is_processing() {
+                let exit = instance.leave_notify();
+                drop(instance);
+                self.apply_pact_exit(rec.name().as_bytes(), exit);
             }
         }
         Ok(None)
@@ -7529,7 +7474,7 @@ impl PvDatabase {
                 }
             };
             if let Some(message) = refusal {
-                let notify = {
+                let exit = {
                     let instance = guard.hold();
                     cycle_end.hold_pact(instance);
                     // C returns from `process()` without reaching
@@ -7540,7 +7485,7 @@ impl PvDatabase {
                     // same reason: a CA WRITE_NOTIFY caller must not be held
                     // to a socket timeout by a record that has already decided
                     // not to run.
-                    instance.notify.take()
+                    instance.leave_notify()
                 };
                 guard.release();
                 crate::server::recgbl::rec_gbl_record_error(
@@ -7548,9 +7493,7 @@ impl PvDatabase {
                     &String::from_utf8_lossy(name),
                     message,
                 );
-                if let Some(ws) = notify {
-                    ws.leave();
-                }
+                self.apply_pact_exit(name, exit);
                 return Err(CaError::ProcessStatus(DbStatus::MISSING_SUP));
             }
         }
@@ -9232,7 +9175,7 @@ impl PvDatabase {
                     // PUTF / put-notify wait-set for every write of this cycle,
                     // captured under the Segment-D guard, which then closes.
                     let src_putf = instance.common.putf;
-                    let src_notify = instance.notify.clone();
+                    let src_notify = instance.notify_set().cloned();
                     (out_value, src_putf, src_notify)
                 };
 
@@ -9568,7 +9511,7 @@ impl PvDatabase {
         // keeps the originating record in the waitList until the
         // chain settles). The originating record instead `leave`s
         // the wait-set at the END of this function, after every PP
-        // target it drives has joined. See `finish_cycle` at the tail.
+        // target it drives has joined. See `end_process_cycle` at the tail.
 
         // 3. Notify subscribers, still under the segment's own guard.
         publish_cycle(instance, &cycle_snapshot, cycle_alarm_posts);
@@ -9627,7 +9570,7 @@ impl PvDatabase {
         {
             guard.release();
             let notify = if notify {
-                rec.read().notify.clone()
+                rec.read().notify_set().cloned()
             } else {
                 None
             };
@@ -9762,7 +9705,8 @@ impl PvDatabase {
                     // `run_forward_link_tail`'s own guard, dropped as it returns.
                     self.rpro_tail(name, &mut DataGuard::new(rec), rest);
                 }
-                self.end_process_cycle(name, rec, cycle_end.take(), rest);
+                let exit = cycle_end.take_in(guard);
+                self.end_process_cycle(name, guard, exit, rest);
                 status.frame_result(guard)
             }
             AfterFlnk::Full {
@@ -9800,7 +9744,8 @@ impl PvDatabase {
     ) -> CaResult<()> {
         let rec = guard.rec;
         let rest = self.run_forward_link_tail(name, rec, visited);
-        self.end_process_cycle(name, rec, cycle_end.take(), rest);
+        let exit = cycle_end.take_in(guard);
+        self.end_process_cycle(name, guard, exit, rest);
         status.frame_result(guard)
     }
 
@@ -9882,42 +9827,69 @@ impl PvDatabase {
             self.execute_process_actions_in(name, rec, std::mem::take(actions), visited);
         }
 
-        // 9. `recGblFwdLink`'s put-notify completion and PUTF clear, on a
-        // cycle that made the call.
-        // Taking the token here disarms the guard, so the restart check runs
-        // once whether the cycle reaches this line or leaves by one of the
-        // exits above.
+        // 9. Taking the token disarms the guard, so the cycle ends once
+        // whether it reaches this line or leaves by one of the exits above.
         // The fetch buffers back to the chain, from exactly the cycle that
         // took them — the gates are the same facts the takes were: an input
         // stage exists only past `fetch_input_stage`'s take, and a set-link
         // list has capacity only if `read_into` took the buffer.
-        if let Some(rest) = rest {
-            finish_cycle(guard.hold(), rest);
-        }
-        guard.release();
-        self.apply_pact_exit(name, cycle_end.take());
+        let exit = cycle_end.take_in(guard);
+        self.end_process_cycle(name, guard, exit, rest);
 
         status.frame_result(guard)
     }
 
-    /// The end of a process cycle outside the full tail: C `recGblFwdLink`'s
-    /// put-notify completion and PUTF clear ([`finish_cycle`]) when the cycle
-    /// made the call, then the restart check. Open-coded at the tail of
-    /// `process_record_with_links_inner` alone, the call's rest was jumped
-    /// over by the two simulation early-returns: a put-notify on a SIMM record
-    /// never left its wait-set (the callback never fired) and PUTF leaked into
-    /// the next scan.
+    /// The end of a process cycle, and of a `recGblFwdLink` outside one: C's
+    /// PUTF clear and put-notify completion (`recGbl.c:295`, `:302`) for a
+    /// cycle that made the call, then the restart check.
+    ///
+    /// `rest` comes only from [`RecordInstance::fwd_link`], so a cycle whose
+    /// record withheld the call keeps both for the later one (busy at VAL=1,
+    /// swait's put callback, motor's DMOV). It runs after the whole OUT/FLNK/
+    /// process-action tail, when every PP target the cycle drove has joined
+    /// the wait-set. The RPRO restart between them is [`Self::rpro_tail`].
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn end_process_cycle(
         &self,
         name: &[u8],
-        rec: InFrame<'_>,
-        exit: PactExit,
+        guard: &mut DataGuard<'_>,
+        mut exit: PactExit,
         rest: Option<FwdLinkRest>,
     ) {
-        if let Some(rest) = rest {
-            finish_cycle(&mut rec.write(), rest);
+        if rest.is_some() {
+            let inst = guard.hold();
+            inst.common.putf = false;
+            // The usual cycle has no wait-set, and never enters the frame the
+            // leave needs.
+            if inst.has_notify() {
+                exit = exit.merge(Self::complete_put_notify(inst));
+            }
         }
+        guard.release();
         self.apply_pact_exit(name, exit);
+    }
+
+    /// The leave of [`Self::end_process_cycle`]. A record whose device took
+    /// the write async
+    /// ([`Record::is_put_complete`](crate::server::record::Record::is_put_complete))
+    /// stays in the set for the pass that completes it.
+    #[inline(never)]
+    fn complete_put_notify(inst: &mut RecordInstance) -> PactExit {
+        if inst.record.is_put_complete() {
+            inst.leave_notify()
+        } else {
+            inst.pact_exit_without_release()
+        }
+    }
+
+    /// C `recGblFwdLink(precord)` outside a process, as swait's
+    /// `notifyCallback` (`swaitRecord.c:378-386`) and throttle's `valuePut`
+    /// (`throttleRecord.c:578`) call it: the forward link, the RPRO restart,
+    /// the PUTF clear and the put-notify completion with its restart check.
+    fn rec_gbl_fwd_link_in(&self, name: &[u8], rec: InFrame<'_>, visited: &mut ProcStack) {
+        let rest = self.run_forward_link_tail(name, rec, visited);
+        let exit = rec.read().pact_exit_without_release();
+        self.end_process_cycle(name, &mut DataGuard::new(rec), exit, rest);
     }
 
     /// C `restartCheck` (`dbNotify.c:149-170`), reached from
@@ -9927,7 +9899,7 @@ impl PvDatabase {
     /// **The single owner of the restart-list drain.** Every cycle end routes
     /// through it — including cycles that released no PACT, because a notify
     /// queued behind an in-flight wait-set on an idle record is freed by
-    /// [`finish_cycle`]'s leave, not by a PACT release.
+    /// [`Self::end_process_cycle`]'s leave, not by a PACT release.
     ///
     /// Queued, not recursed — the same `scanOnce` shape as the RPRO restart.
     /// The pop itself happens inside `restart_next_notify_put`, under the
@@ -10100,7 +10072,7 @@ impl PvDatabase {
             return;
         };
         let notify = if notify {
-            rec.read().notify.clone()
+            rec.read().notify_set().cloned()
         } else {
             None
         };
@@ -10458,7 +10430,7 @@ impl PvDatabase {
                 instance.stored_link(link_field).is_some(),
                 "WriteDbLink on {link_field}, which is not a link of the record"
             );
-            (link, instance.common.putf, instance.notify.clone())
+            (link, instance.common.putf, instance.notify_set().cloned())
         };
         let Some(parsed) = parsed else {
             // No link, no put to fail: C's is an empty CONSTANT link, whose
@@ -11101,7 +11073,7 @@ impl PvDatabase {
                 // cyclic OUT link would dead-lock on the non-reentrant gate);
                 // a fresh guard is re-taken below for the commit.
                 let src_putf = instance.common.putf;
-                let src_notify = instance.notify.clone();
+                let src_notify = instance.notify_set().cloned();
                 (
                     out_info,
                     skip_out,
@@ -11177,7 +11149,7 @@ impl PvDatabase {
             // firing now would report WRITE_NOTIFY done while that chain
             // still runs. The originating record `leave`s the wait-set at
             // the END of this function, after every PP target it drives
-            // has joined. See `finish_cycle` at the tail.
+            // has joined. See `end_process_cycle` at the tail.
 
             let call = instance.fwd_link();
 
@@ -11232,17 +11204,13 @@ impl PvDatabase {
         // device cycles leaves exactly once. A pass that withheld the call
         // (motor short of DMOV, mca still acquiring) keeps all three for the
         // pass that makes it.
-        if let Some(FwdLink { rest, .. }) = call {
-            self.rpro_tail(name, &mut DataGuard::new(rec), rest);
-            finish_cycle(&mut rec.write(), rest);
+        match call {
+            Some(FwdLink { rest, .. }) => {
+                self.rpro_tail(name, &mut DataGuard::new(rec), rest);
+                self.end_process_cycle(name, &mut DataGuard::new(rec), pact_exit, Some(rest));
+            }
+            None => self.apply_pact_exit(name, pact_exit),
         }
-
-        // C `dbNotifyCompletion` (dbNotify.c:459-473) → `restartCheck`: the
-        // put-notifies that arrived while this record was PACT wrote nothing and
-        // queued. PACT is clear and this cycle's wait-set has drained, so the
-        // record is now the idle record the queue head was meant to see — replay
-        // it whole (value + process + callback), through the single drain owner.
-        self.apply_pact_exit(name, pact_exit);
 
         // The unwind for the seed above: this frame is leaving the stack, so
         // its marker goes with it (C `dbDbLink.c:521-526`).
@@ -13564,6 +13532,14 @@ impl<'a> CycleEndGuard<'a> {
         }
     }
 
+    /// [`Self::take`] with the data guard at hand, held or not.
+    fn take_in(&mut self, guard: &mut DataGuard<'_>) -> PactExit {
+        if matches!(self.owes, Owes::Release) {
+            self.release_pact(guard.hold());
+        }
+        self.take()
+    }
+
     /// Disarm because this cycle is NOT ending: the async-output `write_begin`
     /// re-entered PACT and spawned the completion, so
     /// `complete_async_record_inner` owns the tail and mints its own token from
@@ -13581,7 +13557,8 @@ impl CycleEndGuard<'_> {
     fn end_armed(&mut self) {
         let exit = self.take();
         let rest = self.rec.read().fwd_link().map(|call| call.rest);
-        self.db.end_process_cycle(self.name, self.rec, exit, rest);
+        self.db
+            .end_process_cycle(self.name, &mut DataGuard::new(self.rec), exit, rest);
     }
 }
 

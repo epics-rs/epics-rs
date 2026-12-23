@@ -1548,7 +1548,7 @@ impl NotifyArrival {
     fn defers(self, record: &crate::server::record::RecordInstance) -> bool {
         match self {
             NotifyArrival::Fresh => record.notify_put_is_owned(),
-            NotifyArrival::Replay => record.notify.is_some(),
+            NotifyArrival::Replay => record.has_notify(),
         }
     }
 
@@ -1748,14 +1748,14 @@ impl Drop for ClientAwaitingNotify<'_> {
 struct NotifyClaim<'a> {
     rec: &'a std::sync::Arc<crate::server::record::RecordCell>,
     /// `None` once committed — the record processes under the set and owns its
-    /// release from then on (`finish_cycle`, C `dbNotifyCompletion`).
+    /// release from then on (`end_process_cycle`, C `dbNotifyCompletion`).
     set: Option<std::sync::Arc<crate::server::record::NotifyWaitSet>>,
 }
 
 impl NotifyClaim<'_> {
     /// The put reached its process cycle: hand the wait-set over and stop
     /// releasing it. From here the record's completion owns it
-    /// (`finish_cycle`, C `dbNotifyCompletion`).
+    /// (`end_process_cycle`, C `dbNotifyCompletion`).
     fn commit(mut self) -> std::sync::Arc<crate::server::record::NotifyWaitSet> {
         self.set
             .take()
@@ -4317,7 +4317,7 @@ impl PvDatabase {
         // `dbProcessNotify` takes `dbScanLock(precord)` (dbNotify.c:355) and
         // `processNotifyCommon` assigns `precord->ppn` and calls `dbProcess`
         // before the matching `dbScanUnlock` (`:257-262`). Installing ahead of
-        // the gate let a gate-holding put's cycle reach `finish_cycle`
+        // the gate let a gate-holding put's cycle reach `end_process_cycle`
         // on a slot it did not fill, `take` this client's wait-set and `leave`
         // it -- firing a `block=true` completion for a cycle the client never
         // requested, and leaving this one to run unarmed.
@@ -6335,8 +6335,7 @@ mod tests {
         );
         assert!(
             rec.read()
-                .notify
-                .as_ref()
+                .notify_set()
                 .is_some_and(|n| std::sync::Arc::ptr_eq(n, &owner)),
             "the owner's wait-set must survive the replay"
         );

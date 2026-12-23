@@ -624,6 +624,7 @@ impl ControllerBuilder {
 pub struct MotorTaskBuilder {
     scan: Duration,
     axes: Vec<Axis>,
+    poll: SharedControllerPoll,
 }
 
 impl MotorTaskBuilder {
@@ -632,6 +633,7 @@ impl MotorTaskBuilder {
         Self {
             scan,
             axes: Vec::new(),
+            poll: SharedControllerPoll::default(),
         }
     }
 
@@ -648,16 +650,16 @@ impl MotorTaskBuilder {
         timeout: Duration,
         capacity: usize,
     ) -> ControllerAxis {
-        let poll = SharedControllerPoll::default();
-        let (axis, place) = MotorAxis::placed(user, None, timeout, Arc::default(), &poll, capacity)
-            .expect("a new slot is no controller's");
+        let (axis, place) =
+            MotorAxis::placed(user, None, timeout, Arc::default(), &self.poll, capacity)
+                .expect("a new slot is no controller's");
         self.axes.push(Axis::task(place, motor));
         ControllerAxis::of(axis)
     }
 
     /// The task over the axes.
     pub fn build(self) -> MotorPollLoop {
-        MotorPollLoop::motor_task(self.axes, self.scan)
+        MotorPollLoop::motor_task(self.axes, self.scan, self.poll)
     }
 }
 

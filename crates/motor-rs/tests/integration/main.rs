@@ -16,6 +16,7 @@ mod card_is_derived_from_the_out_link;
 mod controller_lock;
 mod controller_poller;
 mod controller_port;
+mod controller_queue;
 mod database_gate;
 mod db_files;
 mod dbstatic_dumps_list_motor;

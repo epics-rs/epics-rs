@@ -117,6 +117,10 @@ impl SimMotorHolder {
                     .poll_interval(Duration::from_millis(poll_ms))
                     .build_axis();
 
+                let reporter = axis
+                    .status_reporter(&sim)
+                    .expect("the axis was built on sim");
+
                 crate::devices::register_controller_port(
                     ctx.db().scan_control().interrupt_gate(),
                     &port,
@@ -127,7 +131,7 @@ impl SimMotorHolder {
 
                 // The motorPoller thread, as C startPoller creates it.
                 poll_loop.start();
-                SimMotor::start_task(&sim, &poll_cmd_tx);
+                SimMotor::start_task(reporter);
 
                 holder
                     .poll_senders

@@ -1058,6 +1058,7 @@ mod sseq_loaded_do_keeps_its_value;
 mod sseq_monitor_posts_from_its_own_copies;
 mod sseq_refused_putcallback_aborts;
 mod sseq_start_posts_every_wtg;
+mod sseq_tries_a_link_it_has_lost;
 mod sseq_unresolved_lnk_no_wait;
 mod sseq_val_per_process_monitor;
 mod sseq_val_timestamp_lags_restamp;

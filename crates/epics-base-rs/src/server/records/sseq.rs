@@ -1,14 +1,14 @@
 use super::link_status::{
     CheckBand, DBF_NOACCESS, DBF_UNKNOWN, LINK_CON as LNKV_CON, LINK_EXT_NC as LNKV_EXT_NC,
     LINK_RECHECK, LINK_STATUS_CHOICES as SSEQ_LNKV_CHOICES, LinkCheckSpec, LinkCheckState,
-    LinkCheckTail, LinkRule, LinkStatusGen, classify_parsed_link,
+    LinkCheckTail, LinkRule, LinkStatusGen, classify_parsed_link, dbf_static_code,
 };
 use crate::error::{CaError, CaResult};
 use crate::server::database::{AsyncDbHandle, PostRule};
 use crate::server::record::CycleValue;
 use crate::server::record::{
-    CycleMarks, CyclePostMask, LinkReadAs, OutTarget, ParsedLink, PostStage, ProcessAction,
-    ProcessActions, ProcessOutcome, Record, RecordProcessResult, parse_link_v2,
+    CycleMarks, CyclePostMask, LinkReadAs, LinkType, OutTarget, ParsedLink, PostStage,
+    ProcessAction, ProcessActions, ProcessOutcome, Record, RecordProcessResult, parse_link_v2,
     parse_output_link_v2,
 };
 use crate::server::record::{RecordFields, record_impl};
@@ -311,14 +311,6 @@ struct SseqStep {
     // slot, so IXA can hold a client override the way C does.
     ix: i16,
     wait_err: i16, // WERRn — wait-config error (see refresh_link_status)
-    /// The `LNKn` TARGET as the framework resolved it for THIS cycle
-    /// (`ProcessAction::ResolveOutTarget`, requested in `pre_process_actions`
-    /// for the step about to fire) — C's `checkLinks`-cached `lnk_field_type`
-    /// plus the `dbGetNelements` C re-reads at fire time. `fire_current_step`
-    /// makes C's whole switch decision from it before anything is issued.
-    /// `UNRESOLVED` until the framework fills it, which is the same answer C's
-    /// `default:` arm acts on.
-    lnk_target: OutTarget,
 }
 
 impl SseqStep {
@@ -395,7 +387,6 @@ impl Default for SseqStep {
             // its own position.
             ix: 0,
             wait_err: 0,
-            lnk_target: OutTarget::UNRESOLVED,
         }
     }
 }
@@ -507,6 +498,16 @@ pub struct SseqRecord {
     /// `DBF_*`, -1 unknown).
     #[state]
     link_types: [i16; 2 * NUM_STEPS],
+    /// `link_types` with a lost link's last type kept until the link field is
+    /// put: a lost link is tried and fails, and only one that never resolved
+    /// is C's `default: break`.
+    #[state]
+    known_types: [i16; 2 * NUM_STEPS],
+    /// What each link names, at [`link_ix`], as of its step's last
+    /// [`ProcessAction::ResolveOutTarget`]; a lost link under its known type
+    /// and last count.
+    #[state]
+    targets: [OutTarget; 2 * NUM_STEPS],
     #[state]
     link_check: LinkCheckState,
 }
@@ -554,9 +555,21 @@ impl Default for SseqRecord {
                     DBF_UNKNOWN
                 }
             }),
+            known_types: [DBF_UNKNOWN; 2 * NUM_STEPS],
+            targets: [OutTarget::UNRESOLVED; 2 * NUM_STEPS],
             link_check: LinkCheckState::default(),
         }
     }
+}
+
+/// The inverse of [`dbf_static_code`].
+fn dbf_static_type(code: i16) -> Option<DbFieldType> {
+    use DbFieldType::*;
+    [
+        String, Char, UChar, Short, UShort, Long, ULong, Int64, UInt64, Float, Double, Enum,
+    ]
+    .into_iter()
+    .find(|t| dbf_static_code(*t) == code)
 }
 
 impl SseqRecord {
@@ -818,7 +831,7 @@ impl SseqRecord {
     /// put-callback (hence `waiting`) is issued at all — and its `default:`
     /// arm (:790) makes neither. So the buffer is decided FIRST, here, from the
     /// `LNKn` target this cycle's [`ProcessAction::ResolveOutTarget`] put in
-    /// `lnk_target`; `None` is C's `default: break` and the step does nothing:
+    /// `targets`; `None` is C's `default: break` and the step does nothing:
     /// no put, no `WTGn`, no `in_flight` entry to strand the sequence.
     ///
     /// Both put seams then carry the buffer this one decision produced — the
@@ -826,7 +839,8 @@ impl SseqRecord {
     /// possibly different, no-put call.
     fn fire_current_step(&mut self, live: &mut Vec<ProcessAction>) -> ProcessOutcome {
         let i = self.active[self.cursor];
-        let buffer = self.typed_output_buffer(LNK_FIELDS[i], &self.steps[i].lnk_target);
+        let target = self.targets[link_ix(i, true)];
+        let buffer = self.typed_output_buffer(LNK_FIELDS[i], &target);
         // C `processCallback` (sseqRecord.c:717,739,763) uses the
         // put-WITH-completion (`dbCaPutLinkCallback`, setting `waiting`) only
         // when `usePutCallback && (plinkGroup->lnk.type == CA_LINK)` — and only
@@ -836,8 +850,7 @@ impl SseqRecord {
         // :915-927). The type is the resolved link's, not `LNKnV`: a `CA` link
         // to a local record reads `Local PV` and waits, a PV Access link
         // (`JSON_LINK`) does not.
-        let waits = self.steps[i].wait != 0
-            && self.steps[i].lnk_target.link_type == crate::server::record::LinkType::Ca;
+        let waits = self.steps[i].wait != 0 && target.link_type == LinkType::Ca;
 
         if let Some(value) = buffer {
             if waits {
@@ -919,7 +932,7 @@ impl SseqRecord {
         value: EpicsValue,
         live: &mut Vec<ProcessAction>,
     ) -> bool {
-        if !self.steps[i].lnk_target.put_admitted {
+        if !self.targets[link_ix(i, true)].put_admitted {
             self.abort = 1;
             live.push(ProcessAction::PutInLinkStage {
                 field: "ABORT",
@@ -958,6 +971,15 @@ impl SseqRecord {
             });
         }
         true
+    }
+
+    /// Runs before anything resets a type in `link_types`.
+    fn keep_known_types(&mut self) {
+        for (known, &now) in self.known_types.iter_mut().zip(&self.link_types) {
+            if now != DBF_UNKNOWN {
+                *known = now;
+            }
+        }
     }
 
     /// Park a task on the per-sequence wake bridge that re-enters the
@@ -1108,6 +1130,12 @@ impl SseqRecord {
     /// type, and the put path posts the status, before the put returns, as C
     /// does (:1003-1018, :1044-1071); the task only arms the recheck.
     fn refresh_link_status(&mut self, trigger: LinkPass, put: Option<&ParsedLink>) {
+        if let LinkPass::Special { step, lnk } = trigger {
+            let ix = link_ix(step, lnk);
+            self.link_types[ix] = DBF_UNKNOWN;
+            self.known_types[ix] = DBF_UNKNOWN;
+            self.targets[ix] = OutTarget::UNRESOLVED;
+        }
         let Some((name, handle)) = &self.async_ctx else {
             return;
         };
@@ -1624,6 +1652,8 @@ impl Record for SseqRecord {
     }
 
     fn link_check(&mut self) -> Option<super::link_status::LinkCheck<'_>> {
+        // The pass this lends to sets a down link's type unknown.
+        self.keep_known_types();
         Some(super::link_status::LinkCheck {
             spec: &SSEQ_LINK_CHECK,
             statuses: &mut self.link_status,
@@ -1761,8 +1791,11 @@ impl Record for SseqRecord {
         // read is scoped to exactly that step here — not all steps up front.
         if self.phase == SeqPhase::Fire && !self.stopping {
             let i = self.active[self.cursor];
-            let mut actions = Vec::with_capacity(2);
+            let mut actions = Vec::with_capacity(3);
             if self.steps[i].reads_dol() {
+                actions.push(ProcessAction::ResolveOutTarget {
+                    link_field: DOL_FIELDS[i],
+                });
                 actions.push(ProcessAction::ReadDbLink {
                     link_field: DOL_FIELDS[i],
                     target_field: DO_FIELDS[i],
@@ -1782,10 +1815,28 @@ impl Record for SseqRecord {
         ProcessActions::new()
     }
 
-    fn set_resolved_out_target(&mut self, link_field: &str, target: OutTarget) {
-        if let Some((i, "LNK")) = Self::step_index_from_suffix(link_field) {
-            self.steps[i].lnk_target = target;
+    fn set_resolved_out_target(&mut self, link_field: &str, mut target: OutTarget) {
+        let ix = match Self::step_index_from_suffix(link_field) {
+            Some((i, "DOL")) => link_ix(i, false),
+            Some((i, "LNK")) => link_ix(i, true),
+            _ => return,
+        };
+        if matches!(target.link_type, LinkType::Ca | LinkType::Json) {
+            match target.final_field_type {
+                Some(t) => {
+                    self.link_types[ix] = dbf_static_code(t);
+                    self.known_types[ix] = self.link_types[ix];
+                }
+                None => {
+                    self.keep_known_types();
+                    target.final_field_type = dbf_static_type(self.known_types[ix]);
+                    if target.final_field_type == self.targets[ix].final_field_type {
+                        target.final_elements = self.targets[ix].final_elements;
+                    }
+                }
+            }
         }
+        self.targets[ix] = target;
     }
 
     /// `sseqRecord.c:501`, after the VAL post (`:474`) and `recGblFwdLink`
@@ -1889,32 +1940,41 @@ impl Record for SseqRecord {
         match Self::step_index_from_suffix(link_field) {
             // Only `DOLn` is read through the source-class switch; `SELL` and
             // every other link keep the framework's native read.
-            Some((_, "DOL")) => InputLinkRequest::FromSource,
+            Some((i, "DOL")) => {
+                let source = &self.targets[link_ix(i, false)];
+                // `dbGetLinkDBFtype` is a DBR type: `MENU`/`DEVICE` arrive as
+                // `ENUM`, the link classes as `STRING`.
+                match source.final_field_type {
+                    Some(DbFieldType::String | DbFieldType::Enum) => {
+                        InputLinkRequest::As(LinkReadAs::String)
+                    }
+                    Some(DbFieldType::Char | DbFieldType::UChar) => {
+                        InputLinkRequest::As(LinkReadAs::CharArrayAsString {
+                            // C `if (n_elements>40) n_elements=40` against
+                            // `char s[40]`.
+                            max_elements: source.final_elements.clamp(1, SSEQ_STRING_SIZE as i64)
+                                as usize,
+                        })
+                    }
+                    Some(
+                        DbFieldType::Short
+                        | DbFieldType::UShort
+                        | DbFieldType::Long
+                        | DbFieldType::ULong
+                        | DbFieldType::Float
+                        | DbFieldType::Double,
+                    ) => InputLinkRequest::As(LinkReadAs::Double),
+                    Some(DbFieldType::Int64 | DbFieldType::UInt64) | None => {
+                        InputLinkRequest::NotRead
+                    }
+                }
+            }
             _ => InputLinkRequest::As(LinkReadAs::Native),
         }
     }
 
-    fn input_link_read_as_from_source(
-        &self,
-        _link_field: &str,
-        source: &OutTarget,
-    ) -> Option<LinkReadAs> {
-        // `dbGetLinkDBFtype` is a DBR type: `MENU`/`DEVICE` arrive as `ENUM`,
-        // the link classes as `STRING`.
-        match source.final_field_type? {
-            DbFieldType::String | DbFieldType::Enum => Some(LinkReadAs::String),
-            DbFieldType::Char | DbFieldType::UChar => Some(LinkReadAs::CharArrayAsString {
-                // C `if (n_elements>40) n_elements=40` against `char s[40]`.
-                max_elements: source.final_elements.clamp(1, SSEQ_STRING_SIZE as i64) as usize,
-            }),
-            DbFieldType::Short
-            | DbFieldType::UShort
-            | DbFieldType::Long
-            | DbFieldType::ULong
-            | DbFieldType::Float
-            | DbFieldType::Double => Some(LinkReadAs::Double),
-            DbFieldType::Int64 | DbFieldType::UInt64 => None,
-        }
+    fn input_link_answers_fixed_at_type(&self) -> bool {
+        false
     }
 
     /// C `init_record` (sseqRecord.c:203-207): a CONSTANT `DOLn` is loaded ONCE,
@@ -1927,7 +1987,7 @@ impl Record for SseqRecord {
     ///
     /// The per-cycle read never sees a constant again — C pins its
     /// `dol_field_type` to `DBF_NOACCESS`, which falls to `processCallback`'s
-    /// `default: break` ([`Self::input_link_read_as_from_source`]).
+    /// `default: break` ([`Self::input_link_request`]).
     ///
     /// `SELL → SELN` is the other seed C declares (`sseqRecord.c:187-192`,
     /// `recGblInitConstantLink(&pR->sell, DBF_USHORT, &pR->seln)` — the same one
@@ -1965,8 +2025,8 @@ impl Record for SseqRecord {
     ///   40-byte `s` as a char array; a scalar `CHAR` target takes `DBR_DOUBLE`
     ///   from `dov`.
     /// - anything else (:793, `default: break`) — **no put at all**. That
-    ///   covers a `LNKn` whose type does not resolve (constant link,
-    ///   disconnected CA link: `dbGetLinkDBFtype` → `DBF_unknown`) and, in C
+    ///   covers a `LNKn` whose type never resolved (constant link, a CA link
+    ///   not connected yet: `dbGetLinkDBFtype` → `DBF_unknown`) and, in C
     ///   as here, `DBF_INT64`/`DBF_UINT64`: the switch has no case for the
     ///   64-bit integer classes, so an `int64out` destination is silently not
     ///   written. That is C's behaviour, reproduced rather than repaired.
@@ -2006,7 +2066,7 @@ impl Record for SseqRecord {
     fn put_field_internal(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
         // The framework's typed link read (`ProcessAction::ReadDbLink` →
         // `DOn`) delivers what C's `dbGetLink` delivered for the class the
-        // step's `DOLn` SOURCE resolved to (see `input_link_read_as`): a
+        // step's `DOLn` SOURCE resolved to (see `input_link_request`): a
         // `DBR_STRING` for the string-class and `CHAR`-array arms, a
         // `DBR_DOUBLE` for the numeric one. Both land in the step's value pair
         // through its two owners below — a string keeps its bytes and `dov`
@@ -2090,6 +2150,48 @@ mod tests {
             .name
     }
     use crate::server::record::FieldDeclaration;
+
+    #[test]
+    fn every_static_code_names_its_type() {
+        for code in 0..=11 {
+            assert_eq!(dbf_static_type(code).map(dbf_static_code), Some(code));
+        }
+        for code in [DBF_UNKNOWN, 12, DBF_NOACCESS] {
+            assert_eq!(dbf_static_type(code), None);
+        }
+    }
+
+    #[test]
+    fn a_lost_link_keeps_its_type_and_count_until_its_field_is_put() {
+        use crate::server::record::InputLinkRequest;
+        let live = OutTarget {
+            final_field_type: Some(DbFieldType::Char),
+            final_elements: 20,
+            link_type: LinkType::Ca,
+            ..OutTarget::UNRESOLVED
+        };
+        let lost = OutTarget {
+            link_type: LinkType::Ca,
+            put_admitted: false,
+            ..OutTarget::UNRESOLVED
+        };
+        let mut rec = SseqRecord::default();
+        for link in ["DOL2", "LNK2"] {
+            rec.set_resolved_out_target(link, live);
+            rec.set_resolved_out_target(link, lost);
+        }
+        let whole = InputLinkRequest::As(LinkReadAs::CharArrayAsString { max_elements: 20 });
+        assert_eq!(rec.input_link_request("DOL2"), whole);
+        let target = rec.targets[link_ix(1, true)];
+        assert_eq!((target.final_elements, target.put_admitted), (20, false));
+
+        for link in ["DOL2", "LNK2"] {
+            rec.special_put(link, true, None).unwrap();
+            rec.set_resolved_out_target(link, lost);
+        }
+        assert_eq!(rec.input_link_request("DOL2"), InputLinkRequest::NotRead);
+        assert_eq!(rec.targets[link_ix(1, true)], lost);
+    }
 
     #[test]
     fn test_sseq_default() {

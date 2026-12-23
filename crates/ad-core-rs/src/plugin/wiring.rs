@@ -158,6 +158,21 @@ impl WiringRegistry {
         self.state.lock().unwrap().resolve(port, addr)
     }
 
+    /// Every plugin input that takes arrays, as the port that feeds it and
+    /// the plugin's own.
+    pub(crate) fn feeds(&self) -> Vec<(String, String)> {
+        let state = self.state.lock().unwrap();
+        let mut feeds = Vec::new();
+        for (source, port) in &state.ports {
+            for output in port.outputs.values() {
+                for sender in output.lock().senders().iter().filter(|s| s.is_enabled()) {
+                    feeds.push((source.clone(), sender.port_name().to_string()));
+                }
+            }
+        }
+        feeds
+    }
+
     /// Connect `sender` to `(port, addr)`. It receives what is published
     /// there now or later. Refused for a port that publishes nothing (C's
     /// connectToArrayPort failure) and for the sender's own port.
@@ -233,6 +248,31 @@ mod tests {
 
         assert!(registry.output_at("DRV1", 0).is_some());
         assert!(registry.output_at("NONEXISTENT", 0).is_none());
+    }
+
+    #[test]
+    fn feeds_are_the_inputs_that_take_arrays() {
+        let registry = WiringRegistry::new();
+        for port in ["DRV", "ROI"] {
+            let output = Arc::new(parking_lot::Mutex::new(NDArrayOutput::new()));
+            registry.register_output(port, output);
+        }
+        for (port, source, enabled) in [
+            ("ROI", "DRV", true),
+            ("OFF", "DRV", false),
+            ("FILE", "ROI", true),
+        ] {
+            let (mut sender, _rx) = ndarray_channel(port, 10);
+            let flag = |on| Arc::new(std::sync::atomic::AtomicBool::new(on));
+            sender.set_mode_flags(flag(enabled), flag(false));
+            registry.subscribe(&sender, source, 0).unwrap();
+        }
+        let mut feeds = registry.feeds();
+        feeds.sort();
+        assert_eq!(
+            feeds,
+            [("DRV", "ROI"), ("ROI", "FILE")].map(|(a, b)| (a.to_string(), b.to_string()))
+        );
     }
 
     #[test]

@@ -750,6 +750,8 @@ async fn a_move_before_the_restore_echo_puts_its_own_speeds() {
     wait_near(&ioc, "M:th.VELO", th_speed(20.0)).await;
     // Done once the move's speed echo is in, as a real move would be.
     wait_near(&ioc, "M:ml_monoThetaVel", th_speed(20.0)).await;
+    // Z's VAL is the move's last motor put.
+    wait_near(&ioc, "M:z.VAL", z_of(20.0)).await;
     post_dmov(&ioc, true);
     wait_near(&ioc, "M:th.VELO", 1.0).await;
     // DMOV 0 during the restore's readback pass would hold it in updateRdbk.

@@ -46,7 +46,7 @@
 //! "what arrived last on the socket" cache.
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -57,13 +57,13 @@ use std::time::{Duration, Instant, SystemTime};
 // and take out the port (std::sync::Mutex would).
 use epics_libcom_rs::runtime::socket;
 use epics_libcom_rs::runtime::time::deadline_from_now;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 
 use crate::asyn_trace;
 use crate::drivers::errno_text;
 use crate::drivers::ip_port::{
-    BoundNextRead, DrvAsynIPPort, OWNED_NONBLOCKING, is_nonfatal_read_timeout, maxchars_zero_error,
-    nonblock_failure_text, socket_poll_timeout, write_with_retry,
+    DrvAsynIPPort, OWNED_NONBLOCKING, WritePass, is_nonfatal_read_timeout, maxchars_zero_error,
+    nonblock_failure_text, socket_poll_timeout, write_pass, write_timeout, write_with_retry,
 };
 use crate::drivers::option_parse::{parse_yn_option, sscanf_uint_prefix};
 use crate::error::{AsynError, AsynResult, AsynStatus};
@@ -301,6 +301,55 @@ impl SlotFailure {
     }
 }
 
+/// A connection in a [`ClientSlot`], shared with the reads in progress on it.
+struct Client {
+    /// Non-blocking since [`ClientSlot::assign`], so only the `poll` ahead of a
+    /// transfer waits.
+    stream: TcpStream,
+    peer: SocketAddr,
+}
+
+/// The right to write to a slot and to change its client, one holder at a time,
+/// so that a connection is never closed, replaced or written to in the middle of
+/// another one's write. A read needs it only to close: a write may be waiting for
+/// a client that reads nothing until it has been read.
+struct SlotTurn<'a> {
+    slot: &'a ClientSlot,
+    _held: MutexGuard<'a, ()>,
+}
+
+impl SlotTurn<'_> {
+    fn holds(&self, client: &Arc<Client>) -> bool {
+        matches!(&*self.slot.client.lock(), Some(held) if Arc::ptr_eq(held, client))
+    }
+
+    fn close_if_held(&self, client: &Arc<Client>) {
+        if self.holds(client) {
+            self.close();
+        }
+    }
+
+    fn assign(&self, client: Client) {
+        *self.slot.client.lock() = Some(Arc::new(client));
+        // Publish last: the client is in place before any observer (the child
+        // port's actor, the parent's free-slot scan) can see the slot as
+        // occupied.
+        self.slot.occupied.store(true, Ordering::Release);
+        self.slot.wake_child();
+    }
+
+    /// Free the slot. The shutdown ends the reads still waiting on its client,
+    /// which hold the socket open.
+    fn close(&self) {
+        let Some(client) = self.slot.client.lock().take() else {
+            return;
+        };
+        self.slot.occupied.store(false, Ordering::Release);
+        let _ = client.stream.shutdown(Shutdown::Both);
+        self.slot.wake_child();
+    }
+}
+
 /// Per-accepted-connection state.
 ///
 /// Each slot is pre-allocated and shared between the parent server
@@ -309,8 +358,9 @@ impl SlotFailure {
 /// same, creating `maxClients` child asyn ports up-front so external
 /// device support can address a specific client by port name.
 pub struct ClientSlot {
-    stream: Mutex<Option<TcpStream>>,
-    peer: Mutex<Option<SocketAddr>>,
+    /// Changed by the holder of `turn` only.
+    client: Mutex<Option<Arc<Client>>>,
+    turn: Mutex<()>,
     /// The slot's occupancy, and — because the child port shares this very cell
     /// ([`PortDriverBase::share_connection`]) — the child port's `connected` flag.
     /// They are one bit, so "the slot holds a live client while `parent:N` reports
@@ -337,8 +387,8 @@ pub struct ClientSlot {
 impl ClientSlot {
     fn new_empty() -> Self {
         Self {
-            stream: Mutex::new(None),
-            peer: Mutex::new(None),
+            client: Mutex::new(None),
+            turn: Mutex::new(()),
             occupied: Arc::new(AtomicBool::new(false)),
             child: Mutex::new(None),
             disconnect_on_read_timeout: AtomicBool::new(false),
@@ -402,21 +452,59 @@ impl ClientSlot {
                 status: AsynStatus::Error,
                 message: nonblock_failure_text(device, &e),
             })?;
-        *self.stream.lock() = Some(stream);
-        *self.peer.lock() = Some(peer);
-        // Publish last: the socket and the peer are in place before any observer
-        // (the child port's actor, the parent's free-slot scan) can see the slot
-        // as occupied.
-        self.occupied.store(true, Ordering::Release);
-        self.wake_child();
+        self.wait_turn().assign(Client { stream, peer });
         Ok(())
     }
 
+    /// Close the connection the slot holds now.
     fn clear(&self) {
-        *self.stream.lock() = None;
-        *self.peer.lock() = None;
-        self.occupied.store(false, Ordering::Release);
-        self.wake_child();
+        if let Some(client) = self.client() {
+            self.end(&client);
+        }
+    }
+
+    /// Close `client`. The shutdown ends the write in progress on it, which has
+    /// the turn.
+    fn end(&self, client: &Arc<Client>) {
+        let _ = client.stream.shutdown(Shutdown::Both);
+        self.wait_turn().close_if_held(client);
+    }
+
+    fn wait_turn(&self) -> SlotTurn<'_> {
+        SlotTurn {
+            slot: self,
+            _held: self.turn.lock(),
+        }
+    }
+
+    /// The slot's turn within `wait` (`None`: for ever).
+    fn turn(&self, wait: Option<Duration>, device: &str) -> Result<SlotTurn<'_>, SlotFailure> {
+        let Some(wait) = wait else {
+            return Ok(self.wait_turn());
+        };
+        let held = self.turn.try_lock_for(wait).ok_or_else(|| {
+            SlotFailure::kept(AsynError::Status {
+                status: AsynStatus::Timeout,
+                message: format!("{device} timeout: another write is in progress"),
+            })
+        })?;
+        Ok(SlotTurn {
+            slot: self,
+            _held: held,
+        })
+    }
+
+    fn client(&self) -> Option<Arc<Client>> {
+        self.client.lock().clone()
+    }
+
+    fn connected_client(&self, device: &str) -> Result<Arc<Client>, SlotFailure> {
+        self.client().ok_or_else(|| {
+            SlotFailure::kept(AsynError::Status {
+                status: AsynStatus::Disconnected,
+                message: format!("{device} has no client"),
+            })
+        })
     }
 
     fn bind_child(&self, child: WeakPortHandle) {
@@ -441,7 +529,7 @@ impl ClientSlot {
     }
 
     fn peer_addr(&self) -> Option<SocketAddr> {
-        *self.peer.lock()
+        self.client.lock().as_ref().map(|client| client.peer)
     }
 
     /// Read from this slot, applying C's failed-read rule and performing the
@@ -475,52 +563,49 @@ impl ClientSlot {
         if buf.is_empty() {
             return Err(SlotFailure::kept(maxchars_zero_error()));
         }
-        let mut guard = self.stream.lock();
-        let Some(stream) = guard.as_mut() else {
-            return Err(SlotFailure::kept(AsynError::Status {
-                status: AsynStatus::Disconnected,
-                message: format!("{device} has no client"),
-            }));
-        };
+        let client = self.connected_client(device)?;
         // C parity: the child `drvAsynIPPort`'s `readIt` floors a zero request
         // timeout to a 1 ms poll (drvAsynIPPort.c:792-794) and re-applies it on
-        // every read. `socket_poll_timeout` is the shared owner of that mapping;
-        // arming it unconditionally (rather than skipping on `timeout == 0`)
-        // keeps a poll request a 1 ms poll instead of blocking on the accept-time
-        // timeout.
-        //
-        // Through `BoundNextRead`, not `SO_RCVTIMEO`: the slot socket is in the
-        // mode this crate owns ([`OWNED_NONBLOCKING`]), which is C's
-        // `setNonBlock(fd, 1)` under USE_POLL (drvAsynIPPort.c:535-543), and on
-        // a non-blocking socket the option governs nothing. `BoundNextRead` is
-        // the same POLLIN wait the client port uses and the same one C's
-        // `readIt` uses (:810-827) — one bound for both drivers, on whichever
-        // mechanism the platform's mode makes real.
-        //
-        // It also keeps C's fall-through: a failed bound taints nothing and the
-        // read below still runs (C `readIt` records a failed
-        // setsockopt(SO_RCVTIMEO) and recv()s anyway, :795-808 then :844), which
-        // is load-bearing on macOS — setsockopt(SO_RCVTIMEO) returns EINVAL on a
-        // socket whose peer sent RST, and returning early there skipped the recv
-        // that sees ECONNRESET, `clear()`s the slot and issues the disconnect.
-        // The slot leaked on every abortive close and the table filled.
-        stream.bound_next_read(socket_poll_timeout(timeout));
-        let res = stream.read(buf);
-        // `clear()` re-locks the stream, so the read guard must go first.
-        drop(guard);
-        match res {
-            Ok(0) => {
-                self.clear();
-                Ok(SlotRead {
+        // every read; `socket_poll_timeout` is the shared owner of that mapping.
+        let deadline = socket_poll_timeout(timeout).map(deadline_from_now);
+        loop {
+            let left = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            let ready = socket::poll_ready(&client.stream, socket::Readiness::Readable, left());
+            let ended = match (&client.stream).read(buf) {
+                Ok(0) => Ok(SlotRead {
                     n: 0,
                     peer_closed: true,
-                })
+                }),
+                Ok(n) => {
+                    return Ok(SlotRead {
+                        n,
+                        peer_closed: false,
+                    });
+                }
+                // The parent's read or flush took what this read was woken for.
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && matches!(ready, Ok(true)) =>
+                {
+                    continue;
+                }
+                // A failed poll taints nothing (C `readIt`, :795-808 then :844):
+                // the read reports what the socket has.
+                Err(e) if is_nonfatal_read_timeout(e.kind()) => {
+                    Err(self.classify_read_error(e, device, timeout))
+                }
+                // The socket tells its error once, and takes no more of a write.
+                Err(e) => {
+                    self.end(&client);
+                    return Err(self.classify_read_error(e, device, timeout));
+                }
+            };
+            if matches!(&ended, Err(f) if !f.closed) {
+                return ended;
             }
-            Ok(n) => Ok(SlotRead {
-                n,
-                peer_closed: false,
-            }),
-            Err(e) => Err(self.classify_read_error(e, device, timeout)),
+            // End of input and silence are there for the next read too, if a
+            // write that still gets through outlasts this one.
+            self.turn(left(), device)?.close_if_held(&client);
+            return ended;
         }
     }
 
@@ -528,48 +613,32 @@ impl ClientSlot {
     /// `closeConnection(pasynUser, tty, "Write error")` on a fatal errno
     /// (drvAsynIPPort.c:741-748) and reports `asynTimeout` — socket intact — for
     /// the `EWOULDBLOCK`/`EINTR` class it retries (:710-721). Single owner of "a
-    /// client slot dies on a write", shared by the parent's addressed and
-    /// broadcast writes and the child port's.
-    /// Bounded by `timeout` through [`write_with_retry`] — the same owner the
+    /// client slot dies on a write", shared by the parent's addressed writes and the
+    /// child port's; [`write_to_every_client`] is the broadcast's.
+    /// Bounded through [`write_with_retry`] — the same owner the
     /// client port writes through, so the accepted-byte count rides out on the
     /// failure as C's `*nbytesTransferred` (drvAsynIPPort.c:727-749). This used
     /// to be a bare `write_all`, which parks forever against a peer that has
-    /// stopped reading: no `asynTimeout`, no record alarm, and a parent
-    /// broadcast wedged on whichever slot went silent first.
-    ///
-    /// The slot mutex is held across the whole bounded write on purpose. It is
-    /// what keeps two writers from interleaving bytes on one socket, the read
-    /// twin already holds it for its own timeout, and the hold is now bounded
-    /// by the caller's deadline — where before it had no bound at all.
+    /// stopped reading: no `asynTimeout`, no record alarm.
     ///
     /// `poll` is C's per-wait bound, re-armed on every pass inside
-    /// [`write_with_retry`]; `cap` is the optional budget for the whole call,
-    /// which the broadcast owns and an addressed write does not. The broadcast
-    /// fans one `pasynUser->timeout` out over every occupied slot, so a
-    /// per-slot restart of the clock would let N silent peers stretch a TMOT of
-    /// 1.0 into N seconds of PACT=1 with the port queue behind it: that budget
-    /// belongs to the call and is computed once by whoever owns it.
+    /// [`write_with_retry`]. The write before this one may run longer than that,
+    /// so the wait for it is C's for a busy port: `queueLockPort`'s
+    /// (asynManager.c:1894-1896) on the caller's own `port`.
     fn write_or_close(
         &self,
         data: &[u8],
         poll: Option<Duration>,
-        cap: Option<Instant>,
+        port: &PortDriverBase,
         device: &str,
     ) -> Result<usize, SlotFailure> {
-        let mut guard = self.stream.lock();
-        let Some(stream) = guard.as_mut() else {
-            return Err(SlotFailure::kept(AsynError::Status {
-                status: AsynStatus::Disconnected,
-                message: format!("{device} has no client"),
-            }));
-        };
-        let res = write_with_retry(&*stream, data, poll, cap);
-        // `clear()` re-locks the stream, so the write guard must go first.
-        drop(guard);
-        match res {
-            Ok(n) => Ok(n),
-            Err(f) => Err(self.classify_write_failure(f.into_error(), device)),
-        }
+        let busy_wait = || port.device_table().queue_lock_port_timeout();
+        let turn = self
+            .turn(Some(Duration::ZERO), device)
+            .or_else(|_| self.turn(poll.map(|t| t.max(busy_wait())), device))?;
+        let client = self.connected_client(device)?;
+        write_with_retry(&client.stream, data, poll)
+            .map_err(|f| Self::classify_write_failure(&turn, f.into_error(), device))
     }
 
     /// C's `should_disconnect` for a failed *read* on a slot, both disjuncts
@@ -608,7 +677,6 @@ impl ClientSlot {
                 message: format!("{device} timeout: {}", errno_text(&e)),
             });
         }
-        self.clear();
         SlotFailure::closed(AsynError::Status {
             status: AsynStatus::Error,
             message: format!("{device} read error: {}", errno_text(&e)),
@@ -626,11 +694,11 @@ impl ClientSlot {
     /// every octet driver, and it answers *through* the partial-write carrier,
     /// so a half-accepted write is classified on its cause instead of on having
     /// moved bytes.
-    fn classify_write_failure(&self, e: AsynError, device: &str) -> SlotFailure {
+    fn classify_write_failure(turn: &SlotTurn<'_>, e: AsynError, device: &str) -> SlotFailure {
         if !e.is_fatal_transport() {
             return SlotFailure::kept(e);
         }
-        self.clear();
+        turn.close();
         let closed = AsynError::Status {
             status: AsynStatus::Error,
             message: format!("{device} write error: {e}"),
@@ -655,28 +723,117 @@ impl ClientSlot {
     /// input so a flush-then-read returns only the new reply. No-op when
     /// the slot is unoccupied (C guards on `fd != INVALID_SOCKET`).
     fn drain_input(&self) {
-        let mut g = self.stream.lock();
-        let Some(stream) = g.as_mut() else { return };
-        // C toggles non-blocking around the drain (setNonBlock 1 then 0) because
-        // its flush runs on whatever mode the port is in; restore this crate's
-        // owned mode afterwards rather than a literal `false`, so the drain
-        // cannot hand the next read a socket the bound no longer applies to.
-        if stream.set_nonblocking(true).is_err() {
+        let Some(client) = self.client() else {
             return;
-        }
+        };
         let mut buf = [0u8; 512];
-        loop {
-            match stream.read(&mut buf) {
-                // EOF (peer closed) or any bytes tossed: C breaks on
-                // `numRecv <= 0` and keeps looping while > 0. Stop on 0,
-                // continue on >0.
-                Ok(0) => break,
-                Ok(_) => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
+        // C breaks on `numRecv <= 0`.
+        while matches!((&client.stream).read(&mut buf), Ok(n) if n > 0) {}
+    }
+}
+
+/// One slot's share of a [`write_to_every_client`].
+struct Offer<'a> {
+    addr: usize,
+    slot: &'a ClientSlot,
+    /// The slot's turn and its client, kept from the first byte to the last.
+    turn: Option<(SlotTurn<'a>, Arc<Client>)>,
+    sent: usize,
+}
+
+impl Offer<'_> {
+    /// Send what the client takes within `wait`. `true`: it has all of `data`.
+    fn pass(&mut self, data: &[u8], wait: Duration, device: &str) -> AsynResult<bool> {
+        if self.turn.is_none()
+            && let Ok(turn) = self.slot.turn(Some(wait), device)
+        {
+            let client = self.slot.connected_client(device).map_err(|f| f.error)?;
+            self.turn = Some((turn, client));
+        }
+        if let Some((turn, client)) = &self.turn
+            && self.sent < data.len()
+        {
+            let rest = &data[self.sent..];
+            match write_pass(&client.stream, rest, Some(deadline_from_now(wait))) {
+                Ok(WritePass::Took(n)) => self.sent += n,
+                Ok(WritePass::NoRoom) => {}
+                // `poll` did not wait: the socket is writable to it, not to `send`.
+                Ok(WritePass::Refused) => std::thread::sleep(wait),
+                Err(f) => {
+                    let e = f.into_error().with_partial_write(self.sent);
+                    let failure = ClientSlot::classify_write_failure(turn, e, device);
+                    return Err(failure.error);
+                }
             }
         }
-        let _ = stream.set_nonblocking(OWNED_NONBLOCKING);
+        Ok(self.sent == data.len())
+    }
+}
+
+/// How long one round of [`write_to_every_client`] waits: C's
+/// `SEND_RETRY_DELAY` (drvAsynIPPort.c:98).
+const BROADCAST_ROUND: Duration = Duration::from_millis(10);
+
+/// Write `data` to the clients of all `slots`, a part to each in every round, so
+/// that one that does not read holds up none of the others.
+///
+/// `timeout` bounds the whole call, not one wait as in [`write_with_retry`]: a
+/// client that keeps taking a few bytes would hold the server port without end.
+/// The first round waits for nothing. It fails if there are clients and none of
+/// them got the data, with the first client's failure.
+fn write_to_every_client(
+    slots: &[Arc<ClientSlot>],
+    data: &[u8],
+    timeout: Option<Duration>,
+    device: &str,
+) -> AsynResult<usize> {
+    let deadline = socket_poll_timeout(timeout).map(deadline_from_now);
+    let mut pending: Vec<_> = (0..)
+        .zip(slots)
+        .filter(|(_, slot)| slot.is_occupied())
+        .map(|(addr, slot)| Offer {
+            addr,
+            slot,
+            turn: None,
+            sent: 0,
+        })
+        .collect();
+    let mut reached_one = pending.is_empty();
+    let mut failed = None;
+    let mut fail = |addr: usize, error: AsynError| {
+        tracing::debug!(
+            target: "asyn_rs::ip_server_port",
+            addr,
+            error = %error,
+            "broadcast write to slot failed"
+        );
+        failed.get_or_insert(error);
+    };
+    let mut wait = Duration::ZERO;
+    while !pending.is_empty() {
+        pending.retain_mut(|offer| match offer.pass(data, wait, device) {
+            Ok(done) => {
+                reached_one |= done;
+                !done
+            }
+            Err(e) => {
+                fail(offer.addr, e);
+                false
+            }
+        });
+        let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        if left == Some(Duration::ZERO) {
+            for offer in pending.drain(..) {
+                fail(offer.addr, write_timeout().with_partial_write(offer.sent));
+            }
+        }
+        // `poll` counts in milliseconds.
+        wait = (BROADCAST_ROUND / pending.len().max(1) as u32).max(Duration::from_millis(1));
+        wait = left.map_or(wait, |left| wait.min(left));
+    }
+    match failed {
+        Some(e) if !reached_one => Err(e),
+        _ => Ok(data.len()),
     }
 }
 
@@ -1485,46 +1642,11 @@ impl PortDriver for DrvAsynIPServerPort {
             });
         }
         if user.addr < 0 {
-            // Broadcast: send to every connected slot. Errors per
-            // slot are logged but never abort the broadcast — a dead
-            // peer mustn't take out the rest.
-            // One budget for the whole broadcast: the caller stated a single
-            // timeout for the operation, so slot N+1 inherits what slot N left
-            // of it rather than starting the clock again. Within a slot the
-            // wait is still C's per-pass `writePollmsec`, whichever expires
-            // first.
-            let poll = socket_poll_timeout(user.timeout);
-            // A caller that asked to wait forever gets no budget either — its
-            // slots are bounded by nothing, exactly as C's negative timeout is.
-            let cap = user.timeout.map(deadline_from_now);
-            for (i, slot) in self.slots.iter().enumerate() {
-                if !slot.is_occupied() {
-                    continue;
-                }
-                if let Err(f) = slot.write_or_close(data, poll, cap, &self.server_info) {
-                    tracing::debug!(
-                        target: "asyn_rs::ip_server_port",
-                        addr = i,
-                        error = %f.error,
-                        "broadcast write to slot failed"
-                    );
-                    // The slot is torn down by `write_or_close` on exactly C's
-                    // fatal-errno branch (drvAsynIPPort.c:741-749) — and *only*
-                    // there: a send timeout is C's `asynTimeout` with the socket
-                    // intact (:710-721), so a slow peer no longer loses its slot.
-                }
-            }
-            return Ok(data.len());
+            return write_to_every_client(&self.slots, data, user.timeout, &self.server_info);
         }
         let arc = self.slot_arc(user.addr)?;
-        // An addressed write is one client's transfer and C bounds only its
-        // individual `poll(POLLOUT)`, so there is no outer budget here.
-        match arc.write_or_close(
-            data,
-            socket_poll_timeout(user.timeout),
-            None,
-            &self.server_info,
-        ) {
+        let poll = socket_poll_timeout(user.timeout);
+        match arc.write_or_close(data, poll, &self.base, &self.server_info) {
             Ok(n) => Ok(n),
             Err(f) => Err(f.error),
         }
@@ -1930,12 +2052,11 @@ impl PortDriver for DrvAsynIPSubport {
     }
 
     fn write_octet(&mut self, user: &mut AsynUser, data: &[u8]) -> AsynResult<usize> {
-        match self.slot.write_or_close(
-            data,
-            socket_poll_timeout(user.timeout),
-            None,
-            &self.host_info,
-        ) {
+        let poll = socket_poll_timeout(user.timeout);
+        match self
+            .slot
+            .write_or_close(data, poll, &self.base, &self.host_info)
+        {
             Ok(n) => Ok(n),
             Err(f) => Err(self.finish_slot_failure(f)),
         }
@@ -1955,6 +2076,7 @@ impl PortDriver for DrvAsynIPSubport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fact_budget::FACT_BUDGET;
 
     /// The listener thread is the only acceptor — C `connectionListener`
     /// (drvAsynIPServerPort.c:297-401) — so a test observes an accept by waiting
@@ -2036,10 +2158,9 @@ mod tests {
     ///   `recv()==0` EOF (`Ok(0)`). So accept either.
     ///
     /// Once the RST surfaces the read returns a fatal status, and by then
-    /// `read_or_close` has already `clear()`ed the slot on *this* thread — inside
-    /// `classify_read_error`, before `read_octet` returns — so the freed slot is
-    /// observed together with the status on every platform. The helper asserts
-    /// exactly that. (This is what the production fall-through fix restored: before
+    /// `read_or_close` has already closed the slot's client on *this* thread, so
+    /// the freed slot is observed together with the status on every platform. The
+    /// helper asserts exactly that. (This is what the production fall-through fix restored: before
     /// it, macOS `setsockopt(SO_RCVTIMEO)` failed `EINVAL` on the reset socket and
     /// `read_or_close` returned early on every read, so the RST was never `recv`ed
     /// and the slot never tore down — this loop then spun to its deadline.)
@@ -3844,12 +3965,9 @@ mod tests {
         wait_for_slot(&srv, 0);
 
         let nonblocking = || {
-            let guard = srv.slots[0].stream.lock();
-            let fd = guard
-                .as_ref()
-                .expect("the slot holds the socket")
-                .as_raw_fd();
-            // SAFETY: `fd` is the slot's live socket, held open by the guard;
+            let client = srv.slots[0].client().expect("the slot holds the socket");
+            let fd = client.stream.as_raw_fd();
+            // SAFETY: `fd` is the slot's live socket, held open by `client`;
             // `F_GETFL` only reads the descriptor's status flags.
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
             assert!(
@@ -3914,14 +4032,13 @@ mod tests {
     /// 200 ms in `poll` and then accepts a few bytes, the cumulative
     /// `retry_since` bound never arms because no `send` ever refuses, and this
     /// write ran past 30 s (macos-arm64, measured 2026-08-29). The budget the
-    /// server port states for a broadcast is what stops that, and this is the
-    /// slot path that carries it.
+    /// server port states for a broadcast is what stops that.
     ///
     /// The accepted-count half is not asserted here. A real socket cannot be
     /// brought to "full, but with room for a known partial write" on every
     /// kernel — Linux reports zero accepted, Darwin some — so
-    /// `a_caller_budget_still_caps_a_progressing_transfer` pins a non-zero
-    /// count against a stream whose acceptance this process decides.
+    /// `a_broadcast_ends_with_its_timeout_while_a_client_still_takes_bytes` pins
+    /// a non-zero count against a peer that this process reads from.
     #[cfg(unix)]
     #[test]
     fn a_slot_write_to_a_peer_that_never_reads_expires_without_closing_the_slot() {
@@ -3948,9 +4065,8 @@ mod tests {
         let writer = Arc::clone(&slot);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let started = Instant::now();
-        let cap = epics_libcom_rs::runtime::time::deadline_after(started, TMOT);
         std::thread::spawn(move || {
-            let res = writer.write_or_close(&payload, Some(TMOT), Some(cap), "srv:0");
+            let res = write_to_every_client(&[writer], &payload, Some(TMOT), "srv");
             let _ = done_tx.send((started.elapsed(), res));
         });
 
@@ -3985,25 +4101,19 @@ mod tests {
             "the deadline did not bound the write: {elapsed:?}, ending {}",
             match &res {
                 Ok(n) => format!("Ok({n})"),
-                Err(f) => format!("Err(closed={}, {})", f.closed, f.error),
+                Err(e) => format!("Err({e})"),
             }
         );
         let failure = res.expect_err("a pipe that is already refusing takes no more");
         assert_eq!(
-            failure.error.status(),
+            failure.status(),
             AsynStatus::Timeout,
-            "a stalled write is C's asynTimeout, not asynError: {}",
-            failure.error
+            "a stalled write is C's asynTimeout, not asynError: {failure}"
         );
         // C keeps the socket on the branch it retries (drvAsynIPPort.c:710-721):
         // the peer is alive, it is merely slow.
-        assert!(
-            !failure.closed,
-            "an asynTimeout must not tear the slot down"
-        );
         assert!(slot.is_occupied(), "the slot must survive a write timeout");
         let sent = failure
-            .error
             .partial_write()
             .expect("C reports *nbytesTransferred beside the asynTimeout");
         assert!(
@@ -4075,7 +4185,8 @@ mod tests {
         // whole broadcast; dropping earlier would end the writes as resets.
         drop(clients);
 
-        res.expect("a broadcast reports success; per-slot failures are logged");
+        let err = res.expect_err("not one client got the data");
+        assert_eq!(err.status(), AsynStatus::Timeout, "{err}");
         // 5x the budget is loose enough for a loaded box and still less than
         // a third of the 8 x 200 ms the per-slot deadline cost.
         assert!(
@@ -4115,5 +4226,486 @@ mod tests {
         let mut got = [0u8; 2];
         client.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"hi");
+    }
+
+    /// A server with `N` connected clients, assigned directly.
+    fn server_with_clients<const N: usize>(name: &str) -> (DrvAsynIPServerPort, [TcpStream; N]) {
+        let mut config = IpServerConfig::parse("127.0.0.1:0").unwrap();
+        config.max_clients = N;
+        let srv = DrvAsynIPServerPort::with_config(name, config).unwrap();
+        let clients = std::array::from_fn(|i| connect_client(&srv.slots[i]));
+        (srv, clients)
+    }
+
+    fn loopback_pair() -> (TcpStream, TcpStream, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(FACT_BUDGET)).unwrap();
+        let (server_side, peer) = listener.accept().unwrap();
+        (server_side, client, peer)
+    }
+
+    fn connect_client(slot: &ClientSlot) -> TcpStream {
+        let (server_side, client, peer) = loopback_pair();
+        slot.assign(server_side, peer, "test").unwrap();
+        client
+    }
+
+    fn broadcast(srv: &mut DrvAsynIPServerPort, timeout: Duration) -> AsynResult<usize> {
+        broadcast_all(srv, b"hello", timeout)
+    }
+
+    fn broadcast_all(
+        srv: &mut DrvAsynIPServerPort,
+        data: &[u8],
+        timeout: Duration,
+    ) -> AsynResult<usize> {
+        let mut everyone = AsynUser::default().with_addr(-1).with_timeout(timeout);
+        srv.write_octet(&mut everyone, data)
+    }
+
+    fn assert_got_hello(client: &mut TcpStream) {
+        let mut got = [0u8; 5];
+        client.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"hello");
+    }
+
+    /// A read without a deadline on the child port of slot 0, returned once it
+    /// has taken hold of the client.
+    fn read_forever_on_child(
+        srv: &DrvAsynIPServerPort,
+    ) -> JoinHandle<(AsynResult<usize>, DrvAsynIPSubport)> {
+        let mut child = srv.make_subport(0).unwrap();
+        let reader = std::thread::spawn(move || {
+            let user = AsynUser {
+                timeout: None,
+                ..AsynUser::default()
+            };
+            let read = child.io_read_octet(&user, &mut [0u8; 8]);
+            (read.into_count(), child)
+        });
+        let deadline = deadline_from_now(FACT_BUDGET);
+        while !in_transfer(&srv.slots[0]) {
+            assert!(Instant::now() < deadline, "the child never read");
+            std::thread::yield_now();
+        }
+        reader
+    }
+
+    fn in_transfer(slot: &ClientSlot) -> bool {
+        let client = slot.client.lock();
+        client.as_ref().is_some_and(|c| Arc::strong_count(c) > 1)
+    }
+
+    #[test]
+    fn a_broadcast_and_a_flush_do_not_wait_for_a_read_on_a_child_port() {
+        let (mut srv, mut clients) = server_with_clients::<2>("srv_bcast_read");
+        let reader = read_forever_on_child(&srv);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let wrote = broadcast(&mut srv, FACT_BUDGET);
+            let mut everyone = AsynUser {
+                addr: -1,
+                ..AsynUser::default()
+            };
+            srv.io_flush(&mut everyone).unwrap();
+            let _ = done_tx.send(wrote);
+        });
+        let wrote = done_rx
+            .recv_timeout(FACT_BUDGET)
+            .expect("the broadcast waited for the read");
+        assert_eq!(wrote.unwrap(), 5);
+        clients.iter_mut().for_each(assert_got_hello);
+
+        clients[0].write_all(b"x").unwrap();
+        assert_eq!(reader.join().unwrap().0.unwrap(), 1);
+    }
+
+    #[test]
+    fn a_broadcast_with_a_zero_timeout_reaches_every_client() {
+        let (mut srv, mut clients) = server_with_clients::<3>("srv_bcast_zero");
+        assert_eq!(broadcast(&mut srv, Duration::ZERO).unwrap(), 5);
+        clients.iter_mut().for_each(assert_got_hello);
+    }
+
+    #[test]
+    fn a_broadcast_reaches_the_clients_after_one_that_does_not_read() {
+        let (mut srv, mut clients) = server_with_clients::<3>("srv_bcast_stalled");
+        crate::drivers::ip_port::fill_until_refused(&srv.slots[0].client().unwrap().stream);
+
+        let sent = broadcast(&mut srv, Duration::from_millis(50));
+
+        assert_eq!(sent.unwrap(), 5);
+        clients[1..].iter_mut().for_each(assert_got_hello);
+        assert!(srv.slots[0].is_occupied());
+    }
+
+    #[test]
+    fn a_broadcast_without_a_client_is_a_success() {
+        let mut srv = DrvAsynIPServerPort::new("srv_bcast_none", "127.0.0.1:0").unwrap();
+        assert_eq!(broadcast(&mut srv, FACT_BUDGET).unwrap(), 5);
+    }
+
+    #[test]
+    fn a_read_ends_with_its_client_and_leaves_the_next_one_in_the_slot() {
+        let (mut srv, _clients) = server_with_clients::<1>("srv_replaced");
+        let reader = read_forever_on_child(&srv);
+
+        let slot = Arc::clone(&srv.slots[0]);
+        slot.clear();
+        let mut next = connect_client(&slot);
+
+        let deadline = deadline_from_now(FACT_BUDGET);
+        while !reader.is_finished() {
+            assert!(Instant::now() < deadline, "the read outlived its client");
+            std::thread::yield_now();
+        }
+        let (read, child) = reader.join().unwrap();
+        assert_eq!(read.unwrap(), 0, "the old client's read ends as its close");
+        assert!(child.base().is_connected());
+        assert_eq!(broadcast(&mut srv, FACT_BUDGET).unwrap(), 5);
+        assert_got_hello(&mut next);
+    }
+
+    /// `len` bytes the kernel cannot hold: whoever writes them waits for the
+    /// client to read.
+    #[cfg(unix)]
+    fn long_message(slot: &ClientSlot) -> Vec<u8> {
+        use std::os::fd::AsRawFd;
+
+        pin_buffer(slot.client().unwrap().stream.as_raw_fd(), libc::SO_SNDBUF);
+        (0..=u8::MAX).cycle().take(1 << 20).collect()
+    }
+
+    /// A write of `data` on the child port of slot 0, returned once the client
+    /// can see its first bytes.
+    fn write_long_on_child(
+        srv: &DrvAsynIPServerPort,
+        client: &TcpStream,
+        data: Vec<u8>,
+    ) -> JoinHandle<AsynResult<usize>> {
+        let mut child = srv.make_subport(0).unwrap();
+        let writer = std::thread::spawn(move || {
+            let mut user = AsynUser::default().with_timeout(FACT_BUDGET);
+            child.write_octet(&mut user, &data)
+        });
+        assert_eq!(client.peek(&mut [0]).unwrap(), 1);
+        writer
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broadcast_serves_a_client_while_another_one_stalls() {
+        let (mut srv, [stalled, mut reads]) = server_with_clients::<2>("srv_bcast_long");
+        crate::drivers::ip_port::fill_until_refused(&srv.slots[0].client().unwrap().stream);
+        let long = long_message(&srv.slots[1]);
+
+        let sent = long.clone();
+        let writer = std::thread::spawn(move || broadcast_all(&mut srv, &sent, FACT_BUDGET));
+        let mut got = vec![0; long.len()];
+        reads
+            .read_exact(&mut got)
+            .expect("the message arrives whole");
+        assert!(got == long);
+
+        drop(stalled);
+        assert_eq!(writer.join().unwrap().unwrap(), long.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broadcast_ends_with_its_timeout_while_a_client_still_takes_bytes() {
+        let (mut srv, [mut client]) = server_with_clients::<1>("srv_trickle");
+        let long = long_message(&srv.slots[0]).repeat(8);
+        let reader = std::thread::spawn(move || {
+            while client.read(&mut [0; 1024]).is_ok_and(|n| n > 0) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+
+        // not-a-wait: the timeout under test, 8 s of reading short of the end
+        let e = broadcast_all(&mut srv, &long, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(e.status(), AsynStatus::Timeout, "{e}");
+        let sent = e.partial_write().unwrap();
+        assert!(0 < sent && sent < long.len(), "{sent} bytes");
+        drop(srv);
+        reader.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_waits_for_the_one_before_it_whatever_its_own_timeout() {
+        let (mut srv, [mut client]) = server_with_clients::<1>("srv_turns");
+        let long = long_message(&srv.slots[0]);
+        let first = write_long_on_child(&srv, &client, long.clone());
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut user = AsynUser::default()
+                .with_addr(0)
+                .with_timeout(Duration::ZERO);
+            let _ = done_tx.send(srv.write_octet(&mut user, b"hello"));
+        });
+        // absence-window: the second write must not give up while the first one runs
+        let early = done_rx.recv_timeout(Duration::from_millis(100));
+        assert!(early.is_err(), "{early:?}");
+
+        let mut got = vec![0; long.len()];
+        client.read_exact(&mut got).unwrap();
+        assert!(got == long);
+        assert_got_hello(&mut client);
+        assert_eq!(first.join().unwrap().unwrap(), long.len());
+        assert_eq!(done_rx.recv_timeout(FACT_BUDGET).unwrap().unwrap(), 5);
+    }
+
+    /// A write without a timeout on the child port of slot 0 to a client that does
+    /// not read, returned once it is in progress.
+    #[cfg(unix)]
+    fn write_forever_on_child(
+        srv: &DrvAsynIPServerPort,
+        client: &TcpStream,
+    ) -> JoinHandle<AsynResult<usize>> {
+        let long = long_message(&srv.slots[0]).repeat(16);
+        let mut child = srv.make_subport(0).unwrap();
+        let writer = std::thread::spawn(move || {
+            let mut user = AsynUser {
+                timeout: None,
+                ..AsynUser::default()
+            };
+            child.write_octet(&mut user, &long)
+        });
+        assert_eq!(client.peek(&mut [0]).unwrap(), 1);
+        writer
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_behind_one_that_never_ends_times_out() {
+        let (mut srv, [client]) = server_with_clients::<1>("srv_stuck");
+        let stuck = write_forever_on_child(&srv, &client);
+        // not-a-wait: the value under test
+        let brief = Duration::from_millis(1);
+        srv.base().device_table().set_queue_lock_port_timeout(brief);
+
+        let started = Instant::now();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let slot = Arc::clone(&srv.slots[0]);
+        std::thread::spawn(move || {
+            let mut user = AsynUser::default()
+                .with_addr(0)
+                .with_timeout(Duration::ZERO);
+            let _ = done_tx.send(srv.write_octet(&mut user, b"hello"));
+        });
+        let e = done_rx.recv_timeout(FACT_BUDGET).unwrap().unwrap_err();
+        assert_eq!(e.status(), AsynStatus::Timeout, "{e}");
+        let took = started.elapsed();
+        assert!(took < crate::user::QUEUE_LOCK_PORT_TIMEOUT, "{took:?}");
+
+        assert!(slot.is_occupied());
+        slot.clear();
+        stuck.join().unwrap().unwrap_err();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_gets_what_arrives_while_a_write_waits_for_the_client() {
+        let (mut srv, [mut client]) = server_with_clients::<1>("srv_duplex");
+        let stuck = write_forever_on_child(&srv, &client);
+        client.write_all(b"ERR 5").unwrap();
+
+        let user = AsynUser::default().with_addr(0).with_timeout(FACT_BUDGET);
+        let mut buf = [0; 8];
+        let (n, _) = srv.io_read_octet(&user, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"ERR 5");
+
+        srv.slots[0].clear();
+        stuck.join().unwrap().unwrap_err();
+    }
+
+    /// Both ways a read closes its client, end of input and
+    /// `disconnectOnReadTimeout`: not under a write, but as the next read's
+    /// business after it.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_closes_no_client_in_the_middle_of_a_write() {
+        for end_of_input in [true, false] {
+            let (mut srv, [mut client]) = server_with_clients::<1>("srv_half_closed");
+            let long = long_message(&srv.slots[0]);
+            let writer = write_long_on_child(&srv, &client, long.clone());
+            if end_of_input {
+                client.shutdown(Shutdown::Write).unwrap();
+            } else {
+                srv.slots[0].set_disconnect_on_read_timeout(true);
+            }
+            let mut read = || {
+                // not-a-wait: the read under test, which ends with it
+                let brief = Duration::from_millis(1);
+                let user = AsynUser::default().with_addr(0).with_timeout(brief);
+                srv.io_read_octet(&user, &mut [0; 8]).into_count()
+            };
+
+            let e = read().unwrap_err();
+            assert_eq!(e.status(), AsynStatus::Timeout, "{e}");
+            let mut got = vec![0; long.len()];
+            client.read_exact(&mut got).unwrap();
+            assert!(got == long);
+            assert_eq!(writer.join().unwrap().unwrap(), long.len());
+
+            let ended = read();
+            assert_eq!(ended.is_ok(), end_of_input, "{ended:?}");
+            assert_eq!(client.read(&mut [0]).unwrap(), 0);
+            assert!(!srv.slots[0].is_occupied());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_read_reports_the_reset_it_met_during_a_write() {
+        for the_write_closes in [false, true] {
+            let (srv, [client]) = server_with_clients::<1>("srv_reset");
+            let slot = &srv.slots[0];
+            let turn = slot.wait_turn();
+            socket2::Socket::from(client)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            let held = slot.client().unwrap();
+            let reset = socket::Readiness::Readable;
+            assert!(socket::poll_ready(&held.stream, reset, Some(FACT_BUDGET)).unwrap());
+            drop(held);
+
+            let mut child = srv.make_subport(0).unwrap();
+            let reader = std::thread::spawn(move || {
+                // not-a-wait: the read under test, which ends with it
+                let user = AsynUser::default().with_timeout(Duration::from_millis(1));
+                child.io_read_octet(&user, &mut [0; 8]).into_count()
+            });
+            let deadline = deadline_from_now(FACT_BUDGET);
+            while !in_transfer(slot) && !reader.is_finished() {
+                assert!(Instant::now() < deadline, "the child never read");
+                std::thread::yield_now();
+            }
+            if the_write_closes {
+                turn.close();
+            }
+            drop(turn);
+
+            let e = reader.join().unwrap().unwrap_err();
+            assert_eq!(e.status(), AsynStatus::Error, "{e}");
+            assert!(!slot.is_occupied());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_client_closed_during_a_broadcast_sees_it_once_it_has_the_data() {
+        let (mut srv, [mut done, stalled]) = server_with_clients::<2>("srv_bcast_close");
+        let long = long_message(&srv.slots[1]);
+        let slots = srv.slots.clone();
+        let mut child = srv.make_subport(0).unwrap();
+        let sent = long.clone();
+        let broadcast = std::thread::spawn(move || {
+            let mut everyone = AsynUser {
+                addr: -1,
+                timeout: None,
+                ..AsynUser::default()
+            };
+            srv.write_octet(&mut everyone, &sent)
+        });
+        done.read_exact(&mut vec![0; long.len()]).unwrap();
+
+        done.shutdown(Shutdown::Write).unwrap();
+        let user = AsynUser::default().with_timeout(FACT_BUDGET);
+        let read = child.io_read_octet(&user, &mut [0; 8]).into_count();
+        assert_eq!(read.unwrap(), 0);
+        assert_eq!(done.read(&mut [0]).unwrap(), 0);
+
+        assert!(slots[1].is_occupied());
+        drop(stalled);
+        assert_eq!(broadcast.join().unwrap().unwrap(), long.len());
+    }
+
+    /// A write goes to the client that the slot holds when its turn comes.
+    #[test]
+    fn a_write_that_waited_reaches_the_client_of_its_turn() {
+        for addr in [0, -1] {
+            let (mut srv, [_first]) = server_with_clients::<1>("srv_moved_on");
+            let slot = Arc::clone(&srv.slots[0]);
+            let turn = slot.wait_turn();
+            let writer = std::thread::spawn(move || {
+                let mut user = AsynUser::default()
+                    .with_addr(addr)
+                    .with_timeout(FACT_BUDGET);
+                srv.write_octet(&mut user, b"hello")
+            });
+            // absence-window: the write must not go out before its turn
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!writer.is_finished());
+
+            turn.close();
+            let (server_side, mut next, peer) = loopback_pair();
+            turn.assign(Client {
+                stream: server_side,
+                peer,
+            });
+            drop(turn);
+            assert_eq!(writer.join().unwrap().unwrap(), 5);
+            assert_got_hello(&mut next);
+        }
+    }
+
+    #[test]
+    fn a_client_comes_and_goes_only_in_the_slot_s_turn() {
+        let slot = Arc::new(ClientSlot::new_empty());
+        let (server_side, _client, peer) = loopback_pair();
+        let change_in_turn = |change: Box<dyn FnOnce(&ClientSlot) + Send>| {
+            let before = slot.is_occupied();
+            let turn = slot.wait_turn();
+            let changing = Arc::clone(&slot);
+            let changer = std::thread::spawn(move || change(&changing));
+            // absence-window: nothing may change under the turn's holder
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(slot.is_occupied(), before);
+            drop(turn);
+            changer.join().unwrap();
+            assert_ne!(slot.is_occupied(), before);
+        };
+        change_in_turn(Box::new(move |slot| {
+            slot.assign(server_side, peer, "test").unwrap()
+        }));
+        change_in_turn(Box::new(ClientSlot::clear));
+    }
+
+    #[test]
+    fn a_close_that_waited_leaves_the_next_client_in_the_slot() {
+        for read in [true, false] {
+            let (srv, [_first]) = server_with_clients::<1>("srv_late_close");
+            let slot = Arc::clone(&srv.slots[0]);
+            let turn = slot.wait_turn();
+            let closing = Arc::clone(&slot);
+            let closer = std::thread::spawn(move || {
+                if read {
+                    let ended = closing.read_or_close(&mut [0; 8], None, "test");
+                    assert!(ended.is_ok_and(|read| read.peer_closed));
+                } else {
+                    closing.clear();
+                }
+            });
+            let deadline = deadline_from_now(FACT_BUDGET);
+            while !in_transfer(&slot) {
+                assert!(Instant::now() < deadline, "the close never began");
+                std::thread::yield_now();
+            }
+
+            turn.close();
+            let (server_side, _next, peer) = loopback_pair();
+            turn.assign(Client {
+                stream: server_side,
+                peer,
+            });
+            drop(turn);
+            closer.join().unwrap();
+            assert!(slot.is_occupied(), "read: {read}");
+        }
     }
 }

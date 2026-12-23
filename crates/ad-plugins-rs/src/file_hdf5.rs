@@ -1903,13 +1903,10 @@ pub struct Hdf5Writer {
     /// never syncs (NDFileHDF5.cpp:1545, :1607); `AD_HDF5_FSYNC_ON_CLOSE`
     /// opts in.
     fsync_on_close: bool,
-    pub total_runtime: f64,
-    pub total_bytes: u64,
-    /// Per-frame I/O timing rows for the `timestamp` performance dataset.
-    /// Each row is the 5 doubles C++ `writePerformanceDataset` records.
+    /// The open file's times.
+    times: Option<FileTimes>,
+    /// The rows of the `timestamp` performance dataset, [`FileTimes::row`].
     perf_rows: Vec<[f64; 5]>,
-    perf_prev: Option<std::time::Instant>,
-    perf_first: Option<std::time::Instant>,
     /// Open NDAttribute time-series datasets, keyed by attribute name.
     attr_datasets: Vec<AttributeDataset>,
     /// C `pFileAttributes` (NDFileHDF5.cpp:243, :1437): the writer's own
@@ -1958,11 +1955,8 @@ impl Hdf5Writer {
             num_capture: 1,
             swmr_cb_counter: 0,
             fsync_on_close: Self::env_fsync_on_close(),
-            total_runtime: 0.0,
-            total_bytes: 0,
+            times: None,
             perf_rows: Vec::new(),
-            perf_prev: None,
-            perf_first: None,
             attr_datasets: Vec::new(),
             file_attributes: FileAttributes::default(),
             plugin_attributes: NDAttributeList::new(),
@@ -4575,7 +4569,10 @@ impl Hdf5Writer {
             w.handle = None;
             w.current_path = None;
             if was_open {
-                w.open_posts.lock().push([OpenPost::SwmrRunning(false)]);
+                let times = w.times.take().filter(|_| closed);
+                let totals = times.map(|t| t.totals(w.frame_count));
+                let posts = [Some(OpenPost::SwmrRunning(false)), totals];
+                w.open_posts.lock().push(posts.into_iter().flatten());
             }
         });
         ending.run(|w| {
@@ -4742,26 +4739,66 @@ impl Hdf5Writer {
             ended
         })
     }
+}
 
-    /// Record one frame's I/O timing into the performance buffer.
-    fn record_performance(&mut self, write_duration: f64, frame_bytes: usize) {
+/// What C times a file by, for the rows of `timestamp` and the totals the
+/// close posts. The callers count the frames in the file: C's NumCaptured is
+/// one behind in a Stream mode row, and 0 at the close of a Capture mode file.
+struct FileTimes {
+    /// C `opents` (NDFileHDF5.cpp:232-233).
+    opened: std::time::Instant,
+    /// C `firstFrame` (:1411), the start of the first frame's write.
+    first: Option<std::time::Instant>,
+    /// C `prevts`, the end of the last frame's write, the open before one.
+    prev: std::time::Instant,
+    /// C `frameSize` (:236): the open's frame, uncompressed, in Mbit.
+    frame_mbit: f64,
+}
+
+impl FileTimes {
+    fn open(array: &NDArray) -> Self {
         let now = std::time::Instant::now();
-        let first = *self.perf_first.get_or_insert(now);
-        let runtime = now.duration_since(first).as_secs_f64();
-        let period = match self.perf_prev {
-            Some(prev) => now.duration_since(prev).as_secs_f64(),
-            None => write_duration,
-        };
-        self.perf_prev = Some(now);
-        let fb = frame_bytes as f64;
-        let inst_speed = if period > 0.0 { fb / period } else { 0.0 };
-        let avg_speed = if runtime > 0.0 {
-            (self.perf_rows.len() as f64 + 1.0) * fb / runtime
+        Self {
+            opened: now,
+            first: None,
+            prev: now,
+            frame_mbit: 8.0 * array.info().total_bytes as f64 / (1024.0 * 1024.0),
+        }
+    }
+
+    /// `frames` of the file in `secs`, in Mbit/s.
+    fn speed(&self, frames: usize, secs: f64) -> f64 {
+        if secs > 0.0 {
+            frames as f64 * self.frame_mbit / secs
         } else {
             0.0
-        };
-        self.perf_rows
-            .push([write_duration, period, runtime, inst_speed, avg_speed]);
+        }
+    }
+
+    /// The row of the file's frame `n`, counted from 1, whose write began at
+    /// `start` and ends now (NDFileHDF5.cpp:1579-1593): write time, period,
+    /// run time, and the speed over each of the last two.
+    fn row(&mut self, n: usize, start: std::time::Instant) -> [f64; 5] {
+        let now = std::time::Instant::now();
+        let since = |then| now.duration_since(then).as_secs_f64();
+        let period = since(std::mem::replace(&mut self.prev, now));
+        let runtime = since(*self.first.get_or_insert(start));
+        [
+            since(start),
+            period,
+            runtime,
+            self.speed(1, period),
+            self.speed(n, runtime),
+        ]
+    }
+
+    /// The numbers `closeFile` posts over a file of `frames` (:1744-1751).
+    fn totals(&self, frames: usize) -> OpenPost {
+        let runtime = self.opened.elapsed().as_secs_f64();
+        OpenPost::Totals {
+            runtime,
+            io_speed: self.speed(frames, runtime),
+        }
     }
 }
 
@@ -5653,11 +5690,8 @@ impl NDFileWriter for Hdf5Writer {
         self.multi_frame = mode.contains(NDFileOpenMode::MULTIPLE);
         let extra_dims = OpenExtraDims::of(&self.cfg, self.multi_frame);
         self.frame_count = 0;
-        self.total_runtime = 0.0;
-        self.total_bytes = 0;
+        self.times = Some(FileTimes::open(array));
         self.perf_rows.clear();
-        self.perf_prev = None;
-        self.perf_first = None;
         self.attr_datasets.clear();
         self.created_attrs = CreatedAttrs::default();
         // C `openFile` clears `pFileAttributes`, adds the default attributes,
@@ -5715,12 +5749,8 @@ impl NDFileWriter for Hdf5Writer {
         }
         self.frame_count += 1;
 
-        let elapsed = start.elapsed().as_secs_f64();
-        let frame_bytes = array.data().as_u8_slice().len();
-        if self.cfg.store_performance {
-            self.total_runtime += elapsed;
-            self.total_bytes += frame_bytes as u64;
-            self.record_performance(elapsed, frame_bytes);
+        if let Some(times) = self.times.as_mut().filter(|_| self.cfg.store_performance) {
+            self.perf_rows.push(times.row(self.frame_count, start));
         }
         Ok(())
     }
@@ -5990,6 +6020,12 @@ enum OpenPost {
     /// closed (:1549-1552 sets only Capture and WriteFile), a stale readback
     /// not copied.
     SwmrRunning(bool),
+    /// RunTime and IOSpeed, in s and Mbit/s, set by a close whether or not
+    /// StorePerform is on (:1744-1751), not by an abort.
+    Totals {
+        runtime: f64,
+        io_speed: f64,
+    },
 }
 
 impl OpenPost {
@@ -6060,6 +6096,10 @@ impl Hdf5FileProcessor {
             OpenPost::NFramesChunks(v) => [int(p.n_frames_chunks, v), None],
             OpenPost::FlushNthFrame(v) => [int(p.flush_nth_frame, v), None],
             OpenPost::SwmrRunning(on) => [int(p.swmr_running, on as i32), None],
+            OpenPost::Totals { runtime, io_speed } => {
+                [(p.total_runtime, runtime), (p.total_io_speed, io_speed)]
+                    .map(|(idx, v)| idx.map(|i| ParamUpdate::float64(i, v)))
+            }
         }
         .into_iter()
         .flatten()
@@ -6748,37 +6788,12 @@ impl NDPluginProcess for Hdf5FileProcessor {
         // reports.
         result.trace.splice(0..0, lines);
 
-        // One snapshot under one lock: the writer mutex is not reentrant, so
-        // a second `writer.lock()` inside the same statement (its first guard
-        // still live as a temporary) deadlocks this thread against itself —
-        // and, as it holds `ctrl`, the whole port with it.
-        let (flushed, perf) = {
+        let flushed = {
             let w = ctrl.writer.lock();
-            (
-                w.is_swmr_active()
-                    .then(|| flush_sets(&w, self.hdf5_params.swmr_cb_counter, None)),
-                w.cfg
-                    .store_performance
-                    .then(|| (w.as_of(), w.total_runtime, w.total_bytes)),
-            )
+            w.is_swmr_active()
+                .then(|| flush_sets(&w, self.hdf5_params.swmr_cb_counter, None))
         };
         result.param_updates.extend(flushed.into_iter().flatten());
-        if let Some((at, total_runtime, total_bytes)) = perf {
-            result.param_updates.push(ParamUpdate::AsOf(at));
-            if let Some(idx) = self.hdf5_params.total_runtime {
-                result
-                    .param_updates
-                    .push(ParamUpdate::float64(idx, total_runtime));
-            }
-            if let Some(idx) = self.hdf5_params.total_io_speed {
-                let speed = if total_runtime > 0.0 {
-                    total_bytes as f64 / total_runtime / 1_000_000.0
-                } else {
-                    0.0
-                };
-                result.param_updates.push(ParamUpdate::float64(idx, speed));
-            }
-        }
 
         result
     }
@@ -7021,6 +7036,7 @@ mod b41_gzip_layout;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ad_core_rs::plugin::runtime::SideParam;
 
     /// Each element's little-endian bytes, one at a time: the oracle
     /// `extend_le` is checked against.
@@ -7603,50 +7619,6 @@ mod tests {
         });
         assert_eq!(posted, Some(0), "ReadFile");
         assert_eq!(proc.ctrl.lock().writer.lock().swmr_cb_counter, 0);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// The template seeds HDF5_storePerformance = 1, so the performance
-    /// block runs on every IOC's first frame. It must take the writer lock
-    /// once: v0.32.0 took it twice in one statement and deadlocked the
-    /// worker against itself, with `ctrl` held, hanging the whole port.
-    #[test]
-    fn a_frame_with_store_performance_posts_io_speed() {
-        let (proc, mut base) = hdf5_port();
-        let dir = std::env::temp_dir().join(format!("h5perf_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for (name, v) in [
-            ("FILE_PATH", format!("{}/", dir.display())),
-            ("FILE_NAME", "p".to_owned()),
-            ("FILE_TEMPLATE", "%s%s.h5".to_owned()),
-        ] {
-            proc.validate_octet(
-                idx(&base, name),
-                0,
-                v.as_bytes(),
-                WriteVerdict::Accept(v.clone().into_bytes()),
-                &base,
-            );
-        }
-        let speed = idx(&base, "HDF5_totalIoSpeed");
-        let runtime = idx(&base, "HDF5_totalRuntime");
-        let mut int = |name: &str, v: i32| {
-            let mut port = ad_core_rs::plugin::runtime::WritePort::new(&mut base);
-            let reason = idx(&port, name);
-            proc.validate_int32(reason, 0, v, WriteVerdict::Accept(v), &mut port)
-        };
-        int("WRITE_MODE", 0);
-        int("AUTO_SAVE", 1);
-        int("HDF5_storePerformance", 1);
-        let out = proc.process_array(&Arc::new(ramp_u16(4, 5)), &NDArrayPool::new(0));
-        let posted = |want: usize| {
-            out.param_updates.iter().rev().find_map(|u| match u {
-                ParamUpdate::Float64 { reason, value, .. } if *reason == want => Some(*value),
-                _ => None,
-            })
-        };
-        assert!(posted(runtime).is_some(), "totalRuntime posted");
-        assert!(posted(speed).is_some(), "totalIoSpeed posted");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -8291,7 +8263,8 @@ mod tests {
     }
 
     /// An abort clears SWMRRunning as a close does: the file is closed. C
-    /// leaves it at 1 (NDFileHDF5.cpp:1519-1556 clears it nowhere).
+    /// leaves it at 1 (NDFileHDF5.cpp:1519-1556 clears it nowhere). RunTime
+    /// and IOSpeed are a close's alone, as C's.
     #[test]
     fn an_abort_clears_swmr_running() {
         let path = temp_path("hdf5_swmr_running_abort");
@@ -8343,8 +8316,6 @@ mod tests {
             writer
                 .open_file(&path, NDFileOpenMode::WRITE, &arr)
                 .unwrap();
-            writer.write_file(&Arc::new(arr)).unwrap();
-            writer.close_file().unwrap();
             assert_eq!(
                 posted(&writer),
                 [
@@ -8354,11 +8325,12 @@ mod tests {
                     OpenPost::ChunkSize(1, 4),
                     OpenPost::FlushNthFrame(1),
                     OpenPost::Compression(CompressionParam::NbitOffset, want.0),
-                    OpenPost::Compression(CompressionParam::NbitPrecision, want.1),
-                    OpenPost::SwmrRunning(false)
+                    OpenPost::Compression(CompressionParam::NbitPrecision, want.1)
                 ],
                 "{dt:?} precision {precision} offset {offset}"
             );
+            writer.write_file(&Arc::new(arr)).unwrap();
+            writer.close_file().unwrap();
             std::fs::remove_file(&path).ok();
         }
     }
@@ -8849,13 +8821,16 @@ mod tests {
             port
         }
 
-        fn put(&mut self, name: &str, value: i32) -> Option<i32> {
+        fn write(&mut self, name: &str, value: i32) -> WriteOutcome<i32> {
             let reason = idx(&self.base, name);
             let verdict = WriteVerdict::Accept(value);
             let mut port = WritePort::new(&mut self.base);
-            let out = self
-                .proc
-                .validate_int32(reason, 0, value, verdict, &mut port);
+            self.proc
+                .validate_int32(reason, 0, value, verdict, &mut port)
+        }
+
+        fn put(&mut self, name: &str, value: i32) -> Option<i32> {
+            let out = self.write(name, value);
             matches!(out.verdict, WriteVerdict::Accept(_)).then(|| out.verdict.kept())
         }
 
@@ -8956,16 +8931,11 @@ mod tests {
         assert_eq!(int_stored(&frame, valid), None);
     }
 
-    /// The totals are read after the write, whatever the date of the open's
-    /// posts before them.
+    /// The totals are the close's, whatever the date of the open's posts
+    /// before them.
     #[test]
-    fn a_frames_totals_stand_over_a_put_made_during_its_open() {
-        let port = FilePort::new(&[
-            ("HDF5_storePerformance", 1),
-            ("WRITE_MODE", 2),
-            ("NUM_CAPTURE", 0),
-            ("CAPTURE", 1),
-        ]);
+    fn a_closes_totals_stand_over_a_put_made_during_its_open() {
+        let port = FilePort::new(&[("WRITE_MODE", 2), ("NUM_CAPTURE", 1), ("CAPTURE", 1)]);
         let runtime = idx(&port.base, "HDF5_totalRuntime");
         let opened = [OpenPost::SwmrCbCounter(0)];
         port.proc.open_posts.lock().push(opened);
@@ -8977,6 +8947,134 @@ mod tests {
             last_stored(&frame, runtime),
             Some(ParamUpdate::Float64 { value, .. }) if *value > 0.0
         ));
+    }
+
+    /// `closeFile` posts RunTime, the time from the open to the close, and
+    /// IOSpeed, the Mbit of the file's frames over it, with StorePerform or
+    /// without (NDFileHDF5.cpp:1744-1751); a frame that leaves the file open
+    /// posts neither.
+    #[test]
+    fn every_close_posts_the_files_run_time_and_speed() {
+        type Settings<'a> = &'a [(&'a str, i32)];
+        // (what closes, its settings, the frames of the file, the put after them)
+        let closes: [(&str, Settings, usize, Option<(&str, i32)>); 5] = [
+            ("AutoSave", &[("WRITE_MODE", 0), ("AUTO_SAVE", 1)], 1, None),
+            (
+                "NumCapture",
+                &[("WRITE_MODE", 2), ("NUM_CAPTURE", 3), ("CAPTURE", 1)],
+                3,
+                None,
+            ),
+            (
+                "Capture 0",
+                &[("WRITE_MODE", 2), ("NUM_CAPTURE", 0), ("CAPTURE", 1)],
+                2,
+                Some(("CAPTURE", 0)),
+            ),
+            (
+                "Capture 0 of a SWMR file",
+                &[
+                    ("HDF5_SWMRMode", 1),
+                    ("WRITE_MODE", 2),
+                    ("NUM_CAPTURE", 0),
+                    ("CAPTURE", 1),
+                ],
+                2,
+                Some(("CAPTURE", 0)),
+            ),
+            (
+                "WriteFile",
+                &[("WRITE_MODE", 1), ("NUM_CAPTURE", 2), ("CAPTURE", 1)],
+                2,
+                Some(("WRITE_FILE", 1)),
+            ),
+        ];
+        for perform in [0, 1] {
+            for (what, settings, frames, put) in closes {
+                let mut port = FilePort::new(&[("HDF5_storePerformance", perform)]);
+                for (name, value) in settings {
+                    port.put(name, *value);
+                }
+                let names = ["HDF5_totalRuntime", "HDF5_totalIoSpeed"];
+                let totals = names.map(|name| idx(&port.base, name));
+                let posted = |sets: &[SideParam]| {
+                    totals.map(|total| {
+                        sets.iter().rev().find_map(|set| match set {
+                            SideParam::Float64 { reason, value, .. } if *reason == total => {
+                                Some(*value)
+                            }
+                            _ => None,
+                        })
+                    })
+                };
+                let mut steps = Vec::new();
+                for i in 0..frames {
+                    let sets = port.frame(&attr_frame(i as i32));
+                    let sets: Vec<_> = sets.into_iter().filter_map(SideParam::of).collect();
+                    steps.push(posted(&sets));
+                }
+                if let Some((name, value)) = put {
+                    steps.push(posted(&port.write(name, value).side));
+                }
+                let closed = steps.pop().unwrap();
+                assert!(steps.iter().all(|step| *step == [None; 2]), "{what}");
+                let [Some(runtime), Some(speed)] = closed else {
+                    panic!("StorePerform {perform}, {what}: {closed:?}");
+                };
+                let mbit = frames as f64 * 8.0 * 32.0 / (1024.0 * 1024.0);
+                assert!(
+                    runtime > 0.0 && (speed * runtime / mbit - 1.0).abs() < 1e-9,
+                    "StorePerform {perform}, {what}: {runtime} s, {speed} Mbit/s"
+                );
+            }
+        }
+    }
+
+    /// The columns of `timestamp` (NDFileHDF5.cpp:1579-1593): write time,
+    /// period since the frame before or the open, run time since the first
+    /// frame's start, and the speed over each of the two in Mbit/s of the
+    /// uncompressed frame.
+    #[test]
+    fn the_performance_columns_hold_c_s_units() {
+        let raw = ramp_u16(4, 5);
+        let zlib = crate::codec::compress_zlib(&raw, 4).unwrap();
+        for (swmr, frame) in [(false, &raw), (true, &raw), (false, &zlib), (true, &zlib)] {
+            let what = format!("swmr={swmr} codec={}", frame.codec.is_some());
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("columns.h5");
+            let mut w = Hdf5Writer::new();
+            w.set_swmr_mode(swmr);
+            w.set_num_capture(0);
+            w.set_store_performance(true);
+            let multi = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+            w.open_file(&path, multi, frame).unwrap();
+            for _ in 0..3 {
+                w.write_file(&Arc::new(frame.clone())).unwrap();
+            }
+            w.close_file().unwrap();
+            let rows: Vec<f64> = H5File::open(&path)
+                .unwrap()
+                .dataset("entry/instrument/performance/timestamp")
+                .unwrap()
+                .read_raw()
+                .unwrap();
+            let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+            let mbit = 8.0 * 40.0 / (1024.0 * 1024.0);
+            assert_eq!(rows.len(), 15, "{what}");
+            let mut run_before = None;
+            for (i, row) in rows.chunks(5).enumerate() {
+                let &[write, period, run, speed, mean] = row else {
+                    unreachable!()
+                };
+                assert!(write > 0.0 && period > write, "{what} {i}: {row:?}");
+                let run_wanted = run_before.map_or(write, |before| before + period);
+                assert!(close(run, run_wanted), "{what} {i}: {row:?}");
+                assert!(close(speed * period, mbit), "{what} {i}: {row:?}");
+                let sum = (i + 1) as f64 * mbit;
+                assert!(close(mean * run, sum), "{what} {i}: {row:?}");
+                run_before = Some(run);
+            }
+        }
     }
 
     /// A frame is held in the check of the layout file it opens with; the name

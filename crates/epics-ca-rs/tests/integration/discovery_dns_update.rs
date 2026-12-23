@@ -1,10 +1,9 @@
 //! What a server registers over RFC 2136, and what it says when the DNS
 //! server does not take it.
 //!
-//! A client turns the SRV port it discovers into a UDP SEARCH destination
-//! (`discovery_mdns` is the same contract over mDNS), so the registered port
-//! must be the UDP search port. With `port(0)` the UDP and TCP ports differ,
-//! which is where registering the TCP port goes wrong.
+//! A client turns the SRV port it discovers into a UDP SEARCH destination, so
+//! the registered port must be the UDP search port. With `port(0)` the UDP and
+//! TCP ports differ, which is where registering the TCP port goes wrong.
 
 #![cfg(all(feature = "discovery-dns-update", tokio_backend))]
 
@@ -1803,7 +1802,7 @@ async fn messages_that_are_no_answer_do_not_put_off_the_end_of_the_wait() {
             let took = begun.elapsed();
             tokio::time::resume();
 
-            let failed = seen.logged(&["WARN", "registration failed", "no answer in time"]);
+            let failed = seen.logged(&["INFO", "registration failed", "no answer in time"]);
             assert!(failed, "signed {}, {one}", key.is_some());
             // Connecting has a bound of its own.
             let bound = Duration::from_secs(5)..Duration::from_secs(6);
@@ -2021,7 +2020,7 @@ async fn a_delete_that_the_server_sends_back_is_not_a_deleted_record() {
     });
     tokio::time::resume();
 
-    assert!(seen.logged(&["WARN", "delete on shutdown failed", "no answer in time"]));
+    assert!(seen.logged(&["INFO", "delete on shutdown failed", "no answer in time"]));
     assert!(!seen.logged(&["unregistered on shutdown"]));
 }
 
@@ -2050,7 +2049,7 @@ async fn a_bad_answer_to_a_delete_is_none_to_the_update_before_it() {
 
     updater.unwrap().shutdown().await;
 
-    assert!(seen.logged(&["WARN", "delete on shutdown failed", "still unanswered"]));
+    assert!(seen.logged(&["INFO", "delete on shutdown failed", "still unanswered"]));
 }
 
 /// The lines about a DNS registration since the last call, without severity.

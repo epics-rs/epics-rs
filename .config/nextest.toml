@@ -101,7 +101,6 @@ default-filter = """
   (binary(integration) & test(/^wire_golden_pvxs::/)) |
   (binary(integration) & test(/^wire_golden_ext::/)) |
   (binary(integration) & test(/^interop_pvxs::/)) |
-  (binary(integration) & test(/^discovery_mdns::/)) |
   (binary(integration) & test(/^attributes_file_over_ca::/)) |
   (binary(integration) & test(/^stress_load::/)) |
   (binary(integration) & test(/^calink_rights_match_softioc::/)) |

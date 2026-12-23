@@ -131,18 +131,34 @@ impl Ioc {
         assert!(self.until(|l| l.contains("DBF_")).is_some(), "dbpf {pv}");
     }
 
-    /// The `dbgf` value of `pv`, after everything printed before it; `None`
-    /// when the IOC is gone or silent.
-    fn try_dbgf(&mut self, pv: &str) -> Option<String> {
+    /// The `dbgf` value of `pv`, after everything printed before it.
+    fn dbgf(&mut self, pv: &str) -> String {
         self.cmd(&format!("dbgf {pv}"));
-        let line = self.until(|l| l.contains("DBF_"))?;
+        let line = self
+            .until(|l| l.contains("DBF_"))
+            .unwrap_or_else(|| panic!("no dbgf reply for {pv}"));
         let value = line.split_once(':').unwrap().1;
-        Some(value.trim().trim_matches('"').trim().to_string())
+        value.trim().trim_matches('"').trim().to_string()
     }
 
-    fn dbgf(&mut self, pv: &str) -> String {
-        self.try_dbgf(pv)
-            .unwrap_or_else(|| panic!("no dbgf reply for {pv}"))
+    /// Waits until the `calc` `pv` has processed `n` times.
+    fn counts_to(&mut self, pv: &str, n: u32) {
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while self.dbgf(pv).parse::<f64>().unwrap() < f64::from(n) {
+            assert!(Instant::now() < deadline, "{pv} never processed {n} times");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Whether `dbcar` counts `links` CA links, all connected.
+    fn ca_links_connected(&mut self, links: usize) -> bool {
+        self.cmd("dbcar");
+        self.until(|l| l.contains(" not connected."))
+            .is_some_and(|l| {
+                l.contains(&format!(
+                    "Total {links} CA links; {links} connected, 0 not connected."
+                ))
+            })
     }
 }
 
@@ -212,75 +228,44 @@ fn forward_links_on(tgt: &std::path::Path, src: &std::path::Path, a_port: u16) -
     assert!(!a.boot.iter().any(|l| l.contains("Forward-link")));
 
     // dbPutFieldLink → dbAddLink: R2 is not in this IOC, so LNK1 is CA, and
-    // dbCaAddLink opens both channels now; softIoc's first forward a moment
-    // later already lands.
+    // dbCaAddLink opens both channels now.
     b.dbpf("FO2.LNK1", "\"R2.PROC\"");
     b.dbpf("FR.FLNK", "\"R1.PROC CA\"");
-    std::thread::sleep(Duration::from_secs(2));
-    for _ in 0..3 {
-        b.dbpf("FO2.PROC", "1");
-        b.dbpf("FR.PROC", "1");
-        std::thread::sleep(Duration::from_millis(300));
-    }
-
-    // softIoc's CA links connect while iocInit finishes; the port's open on
-    // first use, so the first source process must not race the connect.
-    // Process until the targets answer, then count three more from there.
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(20));
-    loop {
-        b.dbpf("FO.PROC", "1");
-        b.dbpf("FL.PROC", "1");
-        std::thread::sleep(Duration::from_millis(300));
-        let answered = ["X", "Y", "W"]
-            .iter()
-            .map(|r| a.try_dbgf(r))
-            .collect::<Vec<_>>();
-        if answered
-            .iter()
-            .all(|v| v.as_deref().is_some_and(|v| v != "0"))
-        {
-            break;
-        }
+    // dbCa drops a forward whose link has not connected.
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while !b.ca_links_connected(7) {
         if a.lost_its_port(a_port) || b.lost_its_port(b_port) {
             return None;
         }
         assert!(
-            answered.iter().all(Option::is_some) && Instant::now() < deadline,
-            "CA forward links never fired"
+            Instant::now() < deadline,
+            "CA forward links never connected"
         );
+        std::thread::sleep(Duration::from_millis(20));
     }
-    let (x0, y0): (f64, f64) = (a.dbgf("X").parse().unwrap(), a.dbgf("Y").parse().unwrap());
-    let w0: f64 = a.dbgf("W").parse().unwrap();
-    for _ in 0..3 {
-        b.dbpf("FO.PROC", "1");
-        b.dbpf("FL.PROC", "1");
-        std::thread::sleep(Duration::from_millis(300));
+    for n in 1..=3 {
+        for source in ["FO", "FL", "FO2", "FR"] {
+            b.dbpf(&format!("{source}.PROC"), "1");
+        }
+        for target in ["X", "Y", "W", "R2", "R1"] {
+            a.counts_to(target, n);
+        }
     }
+    // absence-window: a second forward of the last process would land in it.
     std::thread::sleep(Duration::from_millis(500));
-    let x: f64 = a.dbgf("X").parse().unwrap();
-    let y: f64 = a.dbgf("Y").parse().unwrap();
-    assert_eq!(
-        x - x0,
-        3.0,
-        "fanout LNK1 \"X.PROC CA\": X processes once per FO"
-    );
-    assert_eq!(y - y0, 3.0, "FLNK \"Y.PROC CA\": Y processes once per FL");
+    for (target, link) in [
+        ("X", "fanout LNK1 \"X.PROC CA\""),
+        ("Y", "FLNK \"Y.PROC CA\""),
+        ("W", "fanout LNK3 \"W.PROC\", made CA at iocInit"),
+        ("R2", "runtime FO2.LNK1 \"R2.PROC\", made CA by the put"),
+        ("R1", "runtime FR.FLNK \"R1.PROC CA\", open from the put"),
+    ] {
+        assert_eq!(a.dbgf(target), "3", "once per source process: {link}");
+    }
     assert_eq!(a.dbgf("Z"), "0", "LNK2 \"Z CA\" is not a PROC link");
-    let w: f64 = a.dbgf("W").parse().unwrap();
-    assert_eq!(w - w0, 3.0, "fanout LNK3 \"W.PROC\", made CA at iocInit");
     assert_eq!(a.dbgf("W2"), "0", "LNK4 \"W2\" is not a PROC link");
     assert_eq!(b.dbgf("FO.SEVR"), "NO_ALARM");
     assert_eq!(b.dbgf("FL.SEVR"), "NO_ALARM");
-    assert_eq!(
-        a.dbgf("R2"),
-        "3",
-        "runtime FO2.LNK1 \"R2.PROC\", made CA by the put"
-    );
-    assert_eq!(
-        a.dbgf("R1"),
-        "3",
-        "runtime FR.FLNK \"R1.PROC CA\", open from the put"
-    );
     assert_eq!(b.dbgf("FO2.SEVR"), "NO_ALARM");
     assert_eq!(b.dbgf("FR.SEVR"), "NO_ALARM");
     b.cmd("exit");

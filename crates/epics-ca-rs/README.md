@@ -56,8 +56,8 @@ epics-ca-rs implements the full Channel Access protocol used by C EPICS for over
 Subsystems with no C counterpart, each behind its own feature so a build that
 does not want one does not compile it:
 
-- **Service discovery** (`discovery`) — mDNS + DNS-SD announcement and
-  lookup, and RFC 2136 dynamic DNS registration with TSIG signing
+- **Service discovery** (`discovery`) — DNS-SD lookup and zone file
+  snippets, and RFC 2136 dynamic DNS registration with TSIG signing
   (`discovery-dns-update`). An IOC can register itself in site DNS instead of
   relying on broadcast search. See `doc/12-discovery.md`.
 - **CA over TLS** (`experimental-rust-tls`) — NOT part of the EPICS spec:
@@ -99,7 +99,7 @@ does not want one does not compile it:
 |---|---|
 | `client` (default) | the full client: `client-core` plus the host-only UDP discovery stack — beacon monitor, repeater registration, `discovery`, reverse-DNS peer names |
 | `client-core` | the client a record link needs and nothing else — search, virtual circuit, subscriptions, the CA link resolver. The configuration an RTEMS target builds |
-| `discovery` | mDNS + DNS-SD announcement and lookup |
+| `discovery` | DNS-SD lookup and zone file snippets |
 | `discovery-dns-update` | RFC 2136 dynamic DNS registration, TSIG-signed when a key is configured |
 | `experimental-rust-tls` | CA over TLS (not an EPICS protocol feature) |
 | `cap-tokens` | Ed25519 capability-token identity |
@@ -146,7 +146,7 @@ epics-ca-rs/src/
 │   ├── introspection.rs    # the admin HTTP endpoint
 │   └── stats.rs            # the counters casr and Prometheus both read
 ├── calink/                 # the network half of CA links (resolver + dbcaxr)
-├── discovery/              # mDNS, DNS-SD, DNS UPDATE, TSIG, zone files
+├── discovery/              # DNS-SD, DNS UPDATE, TSIG, zone files
 ├── tls/                    # CA over TLS (experimental)
 ├── cap_token.rs            # Ed25519 capability tokens
 ├── audit.rs                # structured audit log
@@ -243,7 +243,7 @@ Test coverage: header encode/decode (golden packets vs `caget`), DBR encoding fo
 - clap — the CLI tools
 - metrics, tracing — the facades the crate emits on with no exporter attached
 
-Everything else is feature-gated: mdns-sd and hickory-* for `discovery`,
+Everything else is feature-gated: hickory-* for `discovery`,
 tokio-rustls and x509-parser for `experimental-rust-tls`, ed25519-dalek for
 `cap-tokens`, the opentelemetry tree for `otlp`.
 

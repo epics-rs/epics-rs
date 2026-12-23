@@ -258,11 +258,16 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ("epics-ca-rs", "src/client/mod.rs"),
     ("epics-ca-rs", "src/client/sync_group.rs"),
     ("epics-ca-rs", "src/client/transport.rs"),
+    ("epics-ca-rs", "src/discovery/dnssd.rs"),
     ("epics-ca-rs", "src/server/ca_server.rs"),
     ("epics-ca-rs", "src/server/tcp.rs"),
     (
         "epics-ca-rs",
         "tests/integration/a_bad_native_type_refuses_only_its_channel.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/integration/a_ca_link_rides_the_db_link_priority.rs",
     ),
     (
         "epics-ca-rs",
@@ -379,6 +384,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
         "epics-ca-rs",
         "tests/integration/calink_out_put_clamps_to_element_count.rs",
     ),
+    (
+        "epics-ca-rs",
+        "tests/integration/camonitor_outlives_a_disconnect.rs",
+    ),
     ("epics-ca-rs", "tests/integration/caput_callback_timeout.rs"),
     (
         "epics-ca-rs",
@@ -414,7 +423,6 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ("epics-ca-rs", "tests/integration/dbput_ca_link_target.rs"),
     ("epics-ca-rs", "tests/integration/differential_libca.rs"),
     ("epics-ca-rs", "tests/integration/discovery_dns_update.rs"),
-    ("epics-ca-rs", "tests/integration/discovery_mdns.rs"),
     (
         "epics-ca-rs",
         "tests/integration/dollar_long_string_record.rs",

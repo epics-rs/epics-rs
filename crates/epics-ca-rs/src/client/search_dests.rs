@@ -1,13 +1,17 @@
 //! Where the UDP SEARCHes go.
 
+use std::future::poll_fn;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use epics_base_rs::net::iface_v4;
 use epics_base_rs::runtime::env_table::{EPICS_CA_ADDR_LIST, EPICS_CA_AUTO_ADDR_LIST};
 
 use super::{AddrEntry, epics_rs_client_ignore};
+#[cfg(all(feature = "client", tokio_backend))]
+use crate::discovery::DiscoveryEvent;
 
 /// How old the interfaces' broadcast addresses may be when a SEARCH is sent.
 const INTERFACE_RECHECK: Duration = Duration::from_secs(15);
@@ -21,8 +25,22 @@ pub(crate) struct SearchDests {
     interfaces: Option<InterfaceDests>,
     /// `EPICS_CA_ADDR_LIST` and the addresses the application gave.
     operator: Vec<AddrEntry>,
+    /// What each service discovery backend has now.
+    #[cfg(all(feature = "client", tokio_backend))]
+    discovered: Vec<Discovered>,
     /// Every address above once, in that order.
     union: Vec<SocketAddr>,
+}
+
+/// One backend's address. It leaves with the last instance the backend
+/// reported there, or at the first removal when only the startup scan gave
+/// it.
+#[cfg(all(feature = "client", tokio_backend))]
+#[derive(Debug)]
+struct Discovered {
+    backend: usize,
+    addr: SocketAddr,
+    instances: usize,
 }
 
 /// The broadcast address of every up, non-loopback interface, or loopback on
@@ -121,7 +139,7 @@ impl SearchDests {
         let mut dests = Self {
             interfaces,
             operator,
-            union: Vec::new(),
+            ..Self::default()
         };
         dests.union =
             crate::iocinf::remove_duplicate_addresses(dests.named().collect(), |addr| *addr);
@@ -142,18 +160,67 @@ impl SearchDests {
     /// The application's address: libca `addAddrToChannelAccessAddressList`
     /// (`iocinf.cpp:45`).
     pub(crate) fn add(&mut self, addr: SocketAddr) {
-        if !self.operator.iter().any(|e| e.sock == addr) {
+        // A host name that has `addr` now may move off it.
+        let has = |e: &AddrEntry| e.hostname.is_none() && e.sock == addr;
+        if !self.operator.iter().any(has) {
             self.operator.push(literal(addr));
             self.unite();
             tracing::info!(?addr, "ca-rs: addr_list += (programmatic)");
         }
     }
 
-    #[cfg(feature = "client")]
-    pub(crate) fn remove(&mut self, addr: SocketAddr) {
-        self.operator.retain(|e| e.sock != addr);
+    /// What `backend`'s startup scan found.
+    #[cfg(all(feature = "client", tokio_backend))]
+    pub(crate) fn scanned(&mut self, backend: usize, addrs: Vec<SocketAddr>) {
+        for addr in addrs {
+            self.discovered(backend, addr);
+        }
         self.unite();
-        tracing::info!(?addr, "ca-rs: addr_list -= (discovery removal)");
+    }
+
+    /// `backend`'s next live update.
+    #[cfg(all(feature = "client", tokio_backend))]
+    pub(crate) fn discovery(&mut self, backend: usize, event: &DiscoveryEvent) {
+        match *event {
+            DiscoveryEvent::Added { addr, .. } => {
+                let at = self.discovered(backend, addr);
+                self.discovered[at].instances += 1;
+                tracing::info!(?addr, "ca-rs: addr_list += (discovery)");
+            }
+            DiscoveryEvent::Removed { addr, .. } => {
+                let Some(at) = self.position(backend, addr) else {
+                    tracing::debug!(%addr, "discovery Removed for untracked address — ignored");
+                    return;
+                };
+                let instances = &mut self.discovered[at].instances;
+                *instances = instances.saturating_sub(1);
+                if *instances == 0 {
+                    self.discovered.remove(at);
+                    tracing::info!(?addr, "ca-rs: addr_list -= (discovery removal)");
+                }
+            }
+        }
+        self.unite();
+    }
+
+    #[cfg(all(feature = "client", tokio_backend))]
+    fn position(&self, backend: usize, addr: SocketAddr) -> Option<usize> {
+        self.discovered
+            .iter()
+            .position(|d| d.backend == backend && d.addr == addr)
+    }
+
+    /// Where `backend`'s `addr` is in the list, added if it was not.
+    #[cfg(all(feature = "client", tokio_backend))]
+    fn discovered(&mut self, backend: usize, addr: SocketAddr) -> usize {
+        self.position(backend, addr).unwrap_or_else(|| {
+            self.discovered.push(Discovered {
+                backend,
+                addr,
+                instances: 0,
+            });
+            self.discovered.len() - 1
+        })
     }
 
     /// Where a SEARCH sent now goes.
@@ -168,26 +235,30 @@ impl SearchDests {
         &self.union
     }
 
-    /// Resolve the operator's host names again.
-    pub(crate) fn refresh_dns(&mut self) {
+    /// Look the operator's host names up again. [`Self::looked_up`] takes the
+    /// answers; until then, or without one, a name keeps its last address.
+    pub(crate) fn look_up_hosts(&mut self) {
         for entry in &mut self.operator {
-            let old = entry.sock;
-            match entry.refresh_dns() {
-                Ok(new) if new != old => tracing::info!(
-                    hostname = ?entry.hostname,
-                    %old,
-                    %new,
-                    "ca-rs: EPICS_CA_ADDR_LIST entry re-resolved"
-                ),
-                Ok(_) => {}
-                Err(e) => tracing::debug!(
-                    hostname = ?entry.hostname,
-                    error = %e,
-                    "ca-rs: DNS refresh failed; keeping cached IP"
-                ),
-            }
+            entry.look_up();
         }
-        self.unite();
+    }
+
+    /// Until a lookup ends, whose answer is then in [`Self::current`]. Never,
+    /// while none is under way.
+    pub(crate) async fn looked_up(&mut self) {
+        poll_fn(|cx| {
+            let mut ended = false;
+            for entry in &mut self.operator {
+                ended |= entry.poll_lookup(cx).is_ready();
+            }
+            if ended {
+                self.unite();
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
     }
 
     fn named(&self) -> impl Iterator<Item = SocketAddr> {
@@ -195,7 +266,10 @@ impl SearchDests {
             let port = i.port;
             i.addrs.iter().map(move |ip| SocketAddr::from((*ip, port)))
         });
-        interfaces.chain(self.operator.iter().map(|e| e.sock))
+        let named = interfaces.chain(self.operator.iter().map(|e| e.sock));
+        #[cfg(all(feature = "client", tokio_backend))]
+        let named = named.chain(self.discovered.iter().map(|d| d.addr));
+        named
     }
 
     fn unite(&mut self) {
@@ -220,10 +294,16 @@ impl SearchDests {
         dests.set(list.to_vec());
         dests
     }
+
+    pub(crate) fn push_host(&mut self, entry: AddrEntry) {
+        self.operator.push(entry);
+        self.unite();
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::HeldResolver;
     use super::*;
     use std::cell::RefCell;
 
@@ -256,6 +336,7 @@ mod tests {
     }
 
     /// As if the last look at the interfaces were [`INTERFACE_RECHECK`] old.
+    #[cfg(unix)]
     fn age(dests: &mut SearchDests) {
         let interfaces = dests.interfaces.as_mut().unwrap();
         interfaces.read_at = Instant::now().checked_sub(INTERFACE_RECHECK).unwrap();
@@ -315,6 +396,109 @@ mod tests {
         ifaces(Some(&[NIC_B]));
         age(&mut dests);
         assert_eq!(dests.current(), [at(NIC_B), at(NIC_A)]);
+    }
+
+    #[cfg(all(feature = "client", tokio_backend))]
+    fn added(addr: SocketAddr) -> DiscoveryEvent {
+        DiscoveryEvent::Added {
+            instance: "ioc".into(),
+            addr,
+        }
+    }
+
+    #[cfg(all(feature = "client", tokio_backend))]
+    fn removed(addr: SocketAddr) -> DiscoveryEvent {
+        DiscoveryEvent::Removed {
+            instance: "ioc".into(),
+            addr,
+        }
+    }
+
+    /// An address leaves with the last source that named it: a removal ends
+    /// one instance of one backend.
+    #[cfg(all(feature = "client", tokio_backend))]
+    #[test]
+    fn a_discovered_address_leaves_with_its_last_source() {
+        let addr = at(NIC_A);
+        let mut dests = SearchDests::default();
+        dests.scanned(0, vec![addr]);
+        dests.discovery(0, &added(addr));
+        dests.discovery(0, &added(addr));
+        dests.discovery(1, &added(addr));
+        assert_eq!(dests.current(), [addr]);
+
+        dests.discovery(0, &removed(addr));
+        assert_eq!(dests.current(), [addr], "backend 0 has a second instance");
+        dests.discovery(0, &removed(addr));
+        assert_eq!(dests.current(), [addr], "backend 1 has it");
+        dests.discovery(0, &removed(addr));
+        assert_eq!(dests.current(), [addr], "backend 0 had no more to remove");
+        dests.discovery(1, &removed(addr));
+        assert_eq!(dests.current(), []);
+    }
+
+    /// No removal, whether of an address the backend had found or not, takes
+    /// one the operator or the application named.
+    #[cfg(all(feature = "client", tokio_backend))]
+    #[test]
+    fn a_removal_leaves_the_operators_address() {
+        let addr = at(NIC_A);
+        let mut dests = SearchDests::default();
+        dests.scanned(0, vec![addr]);
+        dests.add(addr);
+        dests.discovery(0, &added(addr));
+        assert_eq!(dests.current(), [addr]);
+        dests.discovery(0, &removed(addr));
+        assert_eq!(dests.current(), [addr]);
+        dests.discovery(0, &removed(addr));
+        assert_eq!(dests.current(), [addr]);
+    }
+
+    /// The application's address stays when a host name in
+    /// `EPICS_CA_ADDR_LIST` that was at it moves.
+    #[epics_macros_rs::epics_test]
+    async fn an_added_address_outlives_a_host_name_at_it() {
+        let host = AddrEntry::host("ioc", NIC_A, 5064, |_| Ok(NIC_B));
+        let mut dests = SearchDests {
+            operator: vec![host],
+            ..SearchDests::default()
+        };
+        dests.add(at(NIC_A));
+        dests.look_up_hosts();
+        dests.looked_up().await;
+        assert_eq!(dests.current(), [at(NIC_B), at(NIC_A)]);
+    }
+
+    /// A name whose DNS server is silent keeps its address and holds no other
+    /// name back.
+    #[epics_macros_rs::epics_test]
+    async fn a_silent_lookup_delays_no_other_host_name() {
+        static DNS: HeldResolver = HeldResolver::new();
+        let moved = Ipv4Addr::new(10, 0, 1, 255);
+        let mut dests = SearchDests {
+            operator: vec![
+                AddrEntry::host("silent", NIC_A, 5064, |_| DNS.resolve()),
+                AddrEntry::host("ioc", NIC_B, 5064, |_| Ok(Ipv4Addr::LOCALHOST)),
+            ],
+            ..SearchDests::default()
+        };
+        dests.look_up_hosts();
+        dests.looked_up().await;
+        assert_eq!(dests.current(), [at(NIC_A), at(Ipv4Addr::LOCALHOST)]);
+
+        DNS.answer(moved);
+        dests.looked_up().await;
+        assert_eq!(dests.current(), [at(moved), at(Ipv4Addr::LOCALHOST)]);
+    }
+
+    /// A push backend scans once and streams only what changes after.
+    #[cfg(all(feature = "client", tokio_backend))]
+    #[test]
+    fn a_removal_ends_an_address_only_the_scan_gave() {
+        let mut dests = SearchDests::default();
+        dests.scanned(0, vec![at(NIC_A), at(NIC_B)]);
+        dests.discovery(0, &removed(at(NIC_A)));
+        assert_eq!(dests.current(), [at(NIC_B)]);
     }
 
     /// A list the application set is the whole list from then on.

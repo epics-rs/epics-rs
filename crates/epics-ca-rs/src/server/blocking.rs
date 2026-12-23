@@ -3466,6 +3466,33 @@ mod tests {
         accept.join().unwrap().unwrap();
     }
 
+    /// The error a circuit is torn down with reaches the client before the end
+    /// of the stream does.
+    #[test]
+    fn a_misaligned_message_is_told_why_before_the_socket_closes() {
+        let db = seed_db(&[("BLK:MA", EpicsValue::Double(1.0))]);
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).unwrap());
+        let addr = server.local_addr().unwrap();
+        let srv = server.clone();
+        let accept = thread::spawn(move || srv.serve());
+
+        let (mut c, _sid) = connected_client(addr, "BLK:MA");
+        let mut bad = CaHeader::new(CA_PROTO_READ_NOTIFY);
+        bad.postsize = 5;
+        // Header only: a body the server left unread would reset the circuit.
+        c.write_all(&bad.to_bytes()).unwrap();
+
+        let err = read_until_cmmd(&mut c, crate::protocol::CA_PROTO_ERROR);
+        assert_eq!(
+            u32::from_be_bytes([err[12], err[13], err[14], err[15]]),
+            crate::protocol::ECA_INTERNAL
+        );
+        assert_eq!(c.read(&mut [0u8; 1]).expect("end of stream, no reset"), 0);
+
+        server.shutdown();
+        accept.join().unwrap().unwrap();
+    }
+
     /// The paired negative control: a declared body EXACTLY AT the ceiling is
     /// not refused, so the test above is proving a boundary and not merely
     /// "every extended header is rejected". With only the 24-byte header

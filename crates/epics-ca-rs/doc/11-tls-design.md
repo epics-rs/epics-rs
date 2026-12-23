@@ -134,11 +134,11 @@ caget-rs MOTOR:X:VAL
 
 `CaClient::new()` reads these automatically. `CaClient::new_with_config(...)`
 takes precedence (the explicit code path). Set the roots or none of the
-variables above. Any of them without the roots, a certificate without its
-key, a file that cannot be read or holds no certificate, and a server name
-that is no DNS name or IP address are errors: `CaClient::new()` fails, and
-no plaintext client starts. An unusable `CaClientConfig` fails
-`new_with_config()` the same way.
+variables above; an empty one is an unset one. Any of them without the
+roots, a certificate without its key, a file that cannot be read or holds
+no certificate, and a server name that is no DNS name or IP address are
+errors: `CaClient::new()` fails, and no plaintext client starts. An
+unusable `CaClientConfig` fails `new_with_config()` the same way.
 
 ### Client: programmatic API
 

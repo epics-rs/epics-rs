@@ -1705,7 +1705,7 @@ async fn dial_blocking(
     // side is the same: a stalled send is `send_on_circuit`'s to judge, which
     // marks the circuit unresponsive and probes without closing it, as C's
     // `tcpSendWatchdog::expire` does. `send_timeout` bounds only the drain
-    // after the circuit lets go of its writer.
+    // of a writer the circuit shuts down.
     let (reader, writer) = match drive_socket_blocking(
         &CA_CIRCUIT_POOL,
         stream,
@@ -3514,8 +3514,16 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
     // `read_loop`).
     let mut batch = Vec::with_capacity(4096);
     let mut lens = Vec::new();
-    let mut next = rx.recv().await;
-    while let Some(frame) = next.take() {
+    let mut next = None;
+    loop {
+        let frame = match next.take() {
+            Some(frame) => frame,
+            None if io.all_queued() && rx.is_empty() => break,
+            None => match rx.recv().await {
+                Some(frame) => frame,
+                None => break,
+            },
+        };
         lens.clear();
         lens.push(frame.len());
         let bytes = if frame.len() >= WRITE_BATCH {
@@ -3539,13 +3547,6 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
             SendEnd::Dead | SendEnd::Abandoned => return,
         }
         io.wrote(&lens);
-        if next.is_none() {
-            next = if io.is_finished() {
-                rx.try_recv().ok()
-            } else {
-                rx.recv().await
-            };
-        }
     }
     // The client is done and all it queued is sent. Closing now, with updates
     // unread, would reset the connection, and a server drops what it has yet
@@ -3560,21 +3561,23 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
     }
 }
 
-/// How long a finished circuit waits for the server to close its side, where
-/// C waits 30 s for its receive thread (`tcpiiu.cpp:205`).
-const CLOSE_LINGER: Duration = Duration::from_secs(2);
+/// How long a finished circuit waits for the server to close its side: as C
+/// for its receive thread (`tcpiiu.cpp:205`). A server busy for less than this
+/// still gets the puts it has not read.
+const CLOSE_LINGER: Duration = Duration::from_secs(30);
 
 /// How long `write_loop` waits for a finished circuit's send side to close.
 fn close_bound(conn_tmo: Duration) -> Duration {
     conn_tmo.saturating_mul(CLOSE_SENDS)
 }
 
-/// How long a finished circuit can last from the start of its last chunk: the
-/// chunk, the flush after it, which TLS sends in, the close and the linger,
-/// each as long as it may be.
+/// How long a finished circuit can last once it has a last chunk to send or
+/// waits for the states a put is held for: that wait, the chunk, the flush
+/// after it, which TLS sends in, the close and the linger, each as long as it
+/// may be.
 pub(super) fn finish_bound(conn_tmo: Duration) -> Duration {
     conn_tmo
-        .saturating_mul(2)
+        .saturating_mul(3)
         .saturating_add(close_bound(conn_tmo))
         .saturating_add(CLOSE_LINGER)
 }
@@ -4443,8 +4446,8 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             //
                             // `SubscriptionSink::status` is exactly that:
                             // delivers `Err(ServerError(status))` to the
-                            // subscriber without removing the registry
-                            // record.
+                            // subscriber, `ECA_DISCONN` excepted, without
+                            // removing the registry record.
                             deliver_update(io, &fence, &event_tx, ioid, |sink| {
                                 sink.status(eca_status)
                             });
@@ -4529,6 +4532,12 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         }
                     }));
                 }
+                // The server's last word on a channel the client cleared,
+                // which it names in `m_available` (`camessage.c:1966-1968`).
+                CA_PROTO_CLEAR_CHANNEL => {
+                    known_cids.remove(&hdr.available);
+                    pending_access.remove(&hdr.available);
+                }
                 // opcodes that C `libca/cac.cpp:60-89`
                 // dispatches through its TCP jump table but Rust
                 // didn't have a per-opcode arm for. Rust once made
@@ -4548,10 +4557,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 //     `cac::readRespAction`. Rust never sends
                 //     CA_PROTO_READ (only READ_NOTIFY), so any
                 //     reply on this opcode is informational.
-                //   * CA_PROTO_CLEAR_CHANNEL (12) — `cac.cpp:
-                //     1000-1003` `clearChannelRespAction` is
-                //     currently a documented no-op in C.
-                CA_PROTO_SEARCH | CA_PROTO_READ | CA_PROTO_CLEAR_CHANNEL => {
+                CA_PROTO_SEARCH | CA_PROTO_READ => {
                     tracing::trace!(
                         server = %server_addr,
                         cmd = hdr.cmmd,
@@ -7577,7 +7583,7 @@ mod circuit_send_tests {
             .expect("frame enqueue must succeed");
         drop(write_tx);
 
-        write_loop(
+        send_all(write_loop(
             writer,
             write_rx,
             io.clone(),
@@ -7588,8 +7594,7 @@ mod circuit_send_tests {
                 mpsc::unbounded_channel::<WatchdogNotice>().0,
             ),
             TEST_CONN_TMO,
-        )
-        .await;
+        ));
 
         assert_eq!(
             *socket.lock().unwrap(),
@@ -7610,6 +7615,13 @@ mod circuit_send_tests {
             event_rx.try_recv().is_err(),
             "a clean send emits no transport event"
         );
+    }
+
+    /// `ends`, a `write_loop` whose writer is always ready, up to its wait for
+    /// the server's close.
+    fn send_all(ends: impl Future<Output = ()>) {
+        let cx = &mut Context::from_waker(std::task::Waker::noop());
+        assert!(std::pin::pin!(ends).poll(cx).is_pending());
     }
 
     /// Takes every byte at once and records each write's length and the
@@ -7657,7 +7669,7 @@ mod circuit_send_tests {
             seen: seen.clone(),
         };
 
-        write_loop(
+        send_all(write_loop(
             writer,
             write_rx,
             io.clone(),
@@ -7668,8 +7680,7 @@ mod circuit_send_tests {
                 mpsc::unbounded_channel::<WatchdogNotice>().0,
             ),
             TEST_CONN_TMO,
-        )
-        .await;
+        ));
 
         let seen = seen.lock().unwrap();
         let written: usize = seen.iter().map(|(len, _)| len).sum();
@@ -8119,10 +8130,15 @@ mod write_loop_timeout_tests {
         step: &mut Option<Pin<Box<tokio::time::Sleep>>>,
         cx: &mut Context<'_>,
     ) -> Poll<()> {
-        // not-a-wait: the peer's own delay, on the paused clock.
-        step.get_or_insert_with(|| Box::pin(tokio::time::sleep(limit - MOMENT)))
+        let taken = step
+            // not-a-wait: the writer's own delay, on the paused clock.
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit - MOMENT)))
             .as_mut()
-            .poll(cx)
+            .poll(cx);
+        if taken.is_ready() {
+            *step = None;
+        }
+        taken
     }
 
     #[cfg(not(ca_blocking_client))]
@@ -8153,10 +8169,18 @@ mod write_loop_timeout_tests {
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let io = crate::client::types::CircuitIo::new();
         let client = DirectServerWriter::new(write_tx, io.clone());
-        client.send_frame(vec![0; 32]).expect("queued");
+        let held = io
+            .admit_and_queue(|admission| admission.hold(&client, 1))
+            .await
+            .expect("admitted");
         client.finish();
 
         let started = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            // not-a-wait: the states' own delay, on the paused clock.
+            tokio::time::sleep(TEST_CONN_TMO - MOMENT).await;
+            held.fill(vec![0; 32]).expect("held");
+        });
         write_loop(
             LastMomentWriter::default(),
             write_rx,
@@ -8171,7 +8195,50 @@ mod write_loop_timeout_tests {
         )
         .await;
 
-        assert_eq!(started.elapsed(), finish_bound(TEST_CONN_TMO) - 3 * MOMENT);
+        assert_eq!(started.elapsed(), finish_bound(TEST_CONN_TMO) - 4 * MOMENT);
+    }
+
+    /// The last put a finished circuit waits for may never be sent: its place
+    /// given up, or gone with its channel's requests.
+    #[cfg(not(ca_blocking_client))]
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_circuit_ends_without_a_held_put_that_is_given_up() {
+        for with_its_channel in [false, true] {
+            let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            let io = crate::client::types::CircuitIo::new();
+            let client = DirectServerWriter::new(write_tx, io.clone());
+            let held = io
+                .admit_and_queue(|admission| admission.hold(&client, 1))
+                .await
+                .expect("admitted");
+            client.finish();
+            let gate = Arc::new(UnresponsiveGate::new(io.clone()));
+            let watch = CircuitSendWatch::new(
+                (test_addr(), 0),
+                mpsc::unbounded_channel().0,
+                gate,
+                mpsc::unbounded_channel::<WatchdogNotice>().0,
+            );
+            let mut ends = Box::pin(write_loop(
+                Vec::new(),
+                write_rx,
+                io.clone(),
+                watch,
+                TEST_CONN_TMO,
+            ));
+            let cx = &mut Context::from_waker(std::task::Waker::noop());
+            assert!(ends.as_mut().poll(cx).is_pending());
+            if with_its_channel {
+                io.end_io_of(
+                    &std::collections::HashSet::from([1]),
+                    crate::client::FencePoint::none(),
+                );
+            }
+            drop(held);
+            tokio::time::timeout(finish_bound(TEST_CONN_TMO), ends)
+                .await
+                .expect("the circuit ends");
+        }
     }
 
     /// A peer that never drains must not park the sender forever.
@@ -10650,6 +10717,44 @@ mod reply_fence_tests {
             .expect("the write read after the update is answered")
             .expect("answered, not dropped");
         assert!(matches!(c.sub.rx.take_deliverable(), Some(Ok(_))));
+    }
+
+    /// A channel the client cleared is forgotten with the server's
+    /// confirmation: rights that name it later are no update of a channel.
+    #[tokio::test]
+    async fn a_cleared_channel_is_forgotten() {
+        let (mut c, mut event_rx) = circuit();
+        c.io.set_server_minor(crate::protocol::CA_MINOR_VERSION);
+        let named = |cmmd: u16, cid: u32, available: u32| {
+            let mut hdr = CaHeader::new(cmmd);
+            hdr.cid = cid;
+            hdr.available = available;
+            hdr.data_type = epics_base_rs::types::DBR_DOUBLE;
+            hdr.count = 1;
+            hdr.to_bytes().to_vec()
+        };
+        const SID: u32 = 70;
+        send(
+            &mut c.client,
+            &[
+                named(CA_PROTO_CREATE_CHAN, 1, SID),
+                named(CA_PROTO_CREATE_CHAN, 2, SID + 1),
+                named(CA_PROTO_CLEAR_CHANNEL, SID, 1),
+                named(CA_PROTO_ACCESS_RIGHTS, 1, 1),
+                named(CA_PROTO_ACCESS_RIGHTS, 2, 1),
+            ],
+        )
+        .await;
+        let mut rights = Vec::new();
+        while rights.is_empty() {
+            match tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv()).await {
+                Ok(Some(TransportEvent::AccessRightsChanged(update))) => rights.push(update.cid),
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("the circuit stays open"),
+                Err(_) => panic!("the installed channel's rights are handed on"),
+            }
+        }
+        assert_eq!(rights, [2]);
     }
 
     /// A reply with no update read before it waits for no callback.

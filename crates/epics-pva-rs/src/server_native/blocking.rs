@@ -146,7 +146,7 @@
 //! `Direct`. A client that unicasts or broadcasts a SEARCH to this server's
 //! port is answered; one that relies on being told we exist is not, yet.
 
-// RTEMS-EXEC-MODEL-ALLOW(24): checked - all 24 run and pass in the
+// RTEMS-EXEC-MODEL-ALLOW(25): checked - all 25 run and pass in the
 // exec-backend suite. The three inactivity-deadline tests were added to the
 // count after running them there: the deadline they exercise lives in the
 // writer task, which is the same task on both backends. So was the
@@ -613,12 +613,10 @@ pub(super) fn serve_connection_blocking(
     // DESTROY_CHANNEL) reach the wire before the socket is torn down. Then the
     // reader, which needs the socket shut to return its parked `read`.
     //
-    // These two drops are explicit only to pin that order at the point a
-    // reader would look for it. They are not what makes the teardown happen —
-    // the guards' own `Drop` is, which is why the `?` and panic paths above are
-    // covered too. Their declaration order (reader, then writer) already gives
-    // this same reverse-drop order if control never reaches here.
-    drop(writer);
+    // `drain` may hold this thread for a peer that is slow to take them: it is
+    // this connection's own. A panic never gets here: the guards' own `Drop`
+    // retires both threads then, and cuts what is still queued.
+    writer.drain();
     drop(reader);
     // Both threads are joined; the connection is no longer reachable and its
     // entry goes. This is the only removal path there is.
@@ -1155,6 +1153,7 @@ fn bind_udp_search_on(
             &config.beacon_destinations,
             config.auto_beacon,
         )?
+        .listening_on(config.bind_ip)
         .listen_v4(manager, addr.port())?
     } else {
         let dests = Dests::Only(vec![IpAddr::V4(*addr.ip())]);
@@ -2741,13 +2740,17 @@ pub(super) mod tests {
     /// wake is the pump's contract, not the socket's. On Windows the parked
     /// `recv` is never returned by the shutdown at all; it is the pump's wait
     /// cap that sees it (`runtime::blocking_io`), and a bare read asserted the
-    /// one thing that target does not do. The reader guard is held until the
-    /// assertion has been made, because its drop shuts the same socket and
-    /// would otherwise answer the question this test is asking.
+    /// one thing that target does not do. Both guards are held until the
+    /// assertion has been made, because the drop of either shuts the same
+    /// socket and would otherwise answer the question this test is asking.
     ///
     /// Mutation-checked: delete the socket shutdown at the end of
     /// `runtime::blocking_io`'s writer pump and the parked reader here is never
     /// released.
+    ///
+    /// unix-only: Windows loopback takes a frame of any size, so a peer that
+    /// does not read never stalls the pump.
+    #[cfg(unix)]
     #[test]
     fn a_writer_that_ends_wakes_a_reader_parked_on_the_socket() {
         // The client stays connected and silent, so the only thing that can
@@ -2774,19 +2777,25 @@ pub(super) mod tests {
         // The peer sends nothing, so the pump is parked in its read.
         thread::sleep(Duration::from_millis(200));
 
-        let (writer_adapter, writer_guard) = spawn_writer_pump(
+        let (mut writer_adapter, writer_guard) = spawn_writer_pump(
             writer_worker,
             server.clone(),
             &label,
-            Duration::from_secs(5),
+            Duration::from_millis(100),
             SendStallOwner::PumpSinceProgress,
             FRAME_QUEUE_DEPTH,
         );
 
-        // The pump's last strong sender goes with the guard: it ends, and on the
-        // way out it shuts the socket, waking the reader.
-        drop(writer_adapter);
-        drop(writer_guard);
+        // More than the socket buffers hold, to a peer that reads nothing: the
+        // pump gives up on it, and on the way out it shuts the socket, waking
+        // the reader.
+        assert!(
+            matches!(
+                poll_write_once(&mut writer_adapter, &vec![0xA5u8; 32 << 20]),
+                Poll::Ready(Ok(_))
+            ),
+            "the first frame must fit the empty queue without parking"
+        );
         let started = Instant::now();
         let mut buf = [0u8; 64];
         let n = loop {
@@ -2810,7 +2819,70 @@ pub(super) mod tests {
         };
         assert_eq!(n, 0, "the woken read must report end-of-stream");
 
+        drop(writer_guard);
         drop(reader_guard);
+    }
+
+    /// The peer has closed its half, which ends the connection, with replies
+    /// still queued behind a frame it has not finished reading.
+    ///
+    /// unix-only, as [`a_writer_that_ends_wakes_a_reader_parked_on_the_socket`].
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connection_that_ends_delivers_the_frames_it_queued() {
+        let order = ByteOrder::Little;
+        let peer_entry = PeerEntry::new(false);
+        let mut config = isolated_config();
+        config.max_message_size = None;
+        let mut h = Harness::start_with_clock(
+            config,
+            Arc::new(ConnRegistry::new()),
+            LivenessClock::System,
+            test_source(),
+            peer_entry.clone(),
+        );
+        h.client.send(&app_frame(
+            Command::CreateChannel,
+            order,
+            create_channel_payload(7, "dut", order),
+        ));
+        // `bytes_out` may not count a frame yet when the client has read it.
+        let mut before = 0;
+        let created = loop {
+            let (header, body) = h.client.read_frame();
+            before += PvaHeader::SIZE + body.len();
+            if !header.flags.is_control() && header.command == Command::CreateChannel.code() {
+                break body;
+            }
+        };
+
+        let sent = || peer_entry.bytes_out.load(Ordering::Relaxed) as usize;
+        // More than the socket buffers hold.
+        let echo = vec![0xA5u8; 32 << 20];
+        h.client
+            .send(&app_frame(Command::Echo, order, echo.clone()));
+        let ids = [&created[4..8], &created[..4]].concat();
+        h.client
+            .send(&app_frame(Command::DestroyChannel, order, ids.clone()));
+        let queued = before + 2 * PvaHeader::SIZE + echo.len() + ids.len();
+        let started = Instant::now();
+        while sent() < queued {
+            assert!(started.elapsed() < RETIRE_BOUND, "{} of {queued}", sent());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        h.client.0.shutdown(Shutdown::Write).expect("half-close");
+        let conn = h.conn.as_mut().expect("connection task present");
+        assert!(
+            // not-a-wait: how long a connection that cut them is given to end.
+            tokio::time::timeout(Duration::from_millis(200), conn)
+                .await
+                .is_err(),
+            "the connection ended with frames unsent"
+        );
+        assert!(h.client.read_until(Command::Echo) == echo);
+        assert_eq!(h.client.read_until(Command::DestroyChannel), ids);
+        let _ = h.wait_retired(RETIRE_BOUND).await;
     }
 
     /// F6: a connection that panics while holding the registry lock must not
@@ -4268,7 +4340,8 @@ pub(super) mod tests {
             &scalar_intro(),
             order,
             &mut exec,
-        );
+        )
+        .unwrap();
         client.send(&app_frame(Command::Put, order, exec));
     }
 

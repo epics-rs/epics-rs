@@ -58,9 +58,10 @@
 //! marked leaf sets unioned (pvxs's monitor FIFO squash). A post never
 //! blocks, so one slow subscriber cannot stall the drain for other groups.
 
-// RTEMS-EXEC-MODEL-ALLOW(9): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(10): checked - these run and pass in the exec-backend
 // suite.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use epics_base_rs::runtime::task::{StackSizeClass, ThreadPriority};
@@ -121,7 +122,7 @@ struct Unposted {
     /// At first what `onSubscribe` assigns before any event: the two
     /// `record._options` leaves and each member's assigned leaves
     /// (`:401-424`).
-    marked: Vec<String>,
+    marked: BTreeSet<String>,
 }
 
 impl Unposted {
@@ -145,10 +146,10 @@ impl GroupDelivery {
         group_channel: GroupChannel,
         updates: MonitorOutbox<MonitorUpdate>,
     ) -> Self {
-        let mut marked = vec![
+        let mut marked = BTreeSet::from([
             "record._options.queueSize".to_string(),
             "record._options.atomic".to_string(),
-        ];
+        ]);
         let seen: Vec<_> = def
             .channels
             .iter()
@@ -195,26 +196,24 @@ impl GroupDelivery {
     ) -> Option<Vec<String>> {
         let mut unposted = self.unposted.lock();
         unposted.saw(member_index, kind);
-        let mut marked = std::mem::take(&mut unposted.marked);
-        let merged = !marked.is_empty();
-        match mark {
-            EventMark::Marked(new) if merged => marked.extend(new),
-            EventMark::Marked(new) => marked = new,
-            EventMark::Skip => {}
-        }
-        if unposted.unprimed.is_some() {
-            unposted.marked = marked;
-            return None;
-        }
-        if merged {
-            marked.sort_unstable();
-            marked.dedup();
-        }
+        let new = match mark {
+            EventMark::Marked(new) => new,
+            EventMark::Skip => Vec::new(),
+        };
+        let marked = if unposted.unprimed.is_none() && unposted.marked.is_empty() {
+            new
+        } else {
+            unposted.marked.extend(new);
+            if unposted.unprimed.is_some() {
+                return None;
+            }
+            std::mem::take(&mut unposted.marked).into_iter().collect()
+        };
         (!marked.is_empty()).then_some(marked)
     }
 
     fn keep(&self, marked: Vec<String>) {
-        self.unposted.lock().marked = marked;
+        self.unposted.lock().marked.extend(marked);
     }
 }
 
@@ -725,6 +724,68 @@ mod tests {
 
         drop(mon);
         wait_drain_stopped(&pump).await;
+    }
+
+    /// Until every member has delivered, the marks of the others' posts wait
+    /// as pvxs keeps them, a bit per field of the one `currentValue`
+    /// (`groupsource.cpp:243-280`), so what waits is bounded by the group.
+    #[tokio::test]
+    async fn a_member_that_never_delivers_lets_no_marks_pile_up() {
+        use epics_base_rs::server::snapshot::Snapshot;
+        use epics_base_rs::types::EpicsValue;
+        use epics_pva_rs::server_native::MonitorRing;
+
+        let db = Arc::new(PvDatabase::new());
+        for rec in ["TW:a", "TW:b", "TW:late"] {
+            db.add_record(rec, Box::new(AiRecord::new(1.0)))
+                .await
+                .unwrap();
+        }
+        let cfg = r#"{ "TW:G": {
+            "a": {"+channel": "TW:a.VAL", "+type": "plain", "+trigger": "a,b"},
+            "b": {"+channel": "TW:b.VAL", "+type": "plain", "+trigger": "*"},
+            "late": {"+channel": "TW:late.VAL", "+type": "plain"}
+        } }"#;
+        let def = parse_group_config(cfg).unwrap().pop().unwrap();
+        let (updates, mut ring) = MonitorRing::bounded(4);
+        let group = Arc::new(GroupDelivery::new(
+            def.clone(),
+            vec![PropertySupport::default(); 3],
+            GroupChannel::new(db.clone(), def),
+            updates,
+        ));
+        let deliver = async |member_index| {
+            let one = Snapshot::new(EpicsValue::Double(1.0), 0, 0, std::time::SystemTime::now());
+            let post = MonitorEvent::post_log(&one, 0, EventMask::VALUE | EventMask::ALARM);
+            let member = MemberDelivery {
+                group: group.clone(),
+                member_index,
+                kind: MemberEventKind::Value,
+            };
+            member.deliver(post).await
+        };
+        deliver(0).await;
+        deliver(1).await;
+        let waiting = group.unposted.lock().marked.len();
+        for post in 0..10_000 {
+            deliver(post % 2).await;
+        }
+        assert_eq!(group.unposted.lock().marked.len(), waiting);
+
+        deliver(2).await;
+        let mut marks = ring.recv().await.unwrap().marked.unwrap().into_vec();
+        marks.sort_unstable();
+        assert_eq!(
+            marks,
+            [
+                "a",
+                "b",
+                "late",
+                "record._options.atomic",
+                "record._options.queueSize"
+            ]
+        );
+        assert!(group.unposted.lock().marked.is_empty());
     }
 
     /// softIocPVX 1.5.3's first update of `G` (`pvxmonitor -F delta G`, the

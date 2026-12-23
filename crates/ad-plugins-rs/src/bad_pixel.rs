@@ -328,7 +328,10 @@ impl BadPixelProcessor {
                         continue; // no valid neighbors
                     }
 
-                    neighbors.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    neighbors.sort_by(|a, b| {
+                        a.partial_cmp(b)
+                            .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+                    });
                     let mid = neighbors.len() / 2;
                     // C's `(epicsType)replaceValue` (NDPluginBadPixel.cpp:163).
                     T::c_cast_f64(if neighbors.len() % 2 == 0 {
@@ -1060,5 +1063,41 @@ mod tests {
         };
         assert_eq!(v.as_ptr(), ptr, "the second frame reuses the freed buffer");
         assert_eq!(pool.num_alloc_buffers(), 1);
+    }
+
+    /// `sort_by` may panic on an order that is not total, above 20 elements.
+    #[test]
+    fn test_median_sorts_nans_after_every_number() {
+        let median = |fill: &dyn Fn(usize) -> f64| {
+            let arr = make_2d_array(7, 7, |x, y| fill(y * 7 + x));
+            let proc = BadPixelProcessor::new(vec![BadPixel {
+                x: 3,
+                y: 3,
+                mode: BadPixelMode::Median {
+                    half_x: 3,
+                    half_y: 3,
+                },
+            }]);
+            let result = proc.process_array(&Arc::new(arr), &NDArrayPool::new(1_000_000));
+            get_pixel(&result.output_arrays[0], 3, 3, 7)
+        };
+        let number = |i: usize| ((i * 37) % 49) as f64;
+        for nan_every in [3, 7, 48] {
+            let fill = |i: usize| match i {
+                _ if i % nan_every != 0 => number(i),
+                _ if i % 2 == 0 => f64::NAN,
+                _ => -f64::NAN,
+            };
+            // The kernel is the image without its centre, element 24.
+            let mut numbers: Vec<f64> = (0..49)
+                .filter(|&i| i != 24)
+                .map(fill)
+                .filter(|v| !v.is_nan())
+                .collect();
+            numbers.sort_by(f64::total_cmp);
+            let want = (numbers[23] + numbers[24]) / 2.0;
+            assert_eq!(median(&fill), want, "one NaN in {nan_every}");
+        }
+        assert!(median(&|i| if i < 30 { f64::NAN } else { 1.0 }).is_nan());
     }
 }

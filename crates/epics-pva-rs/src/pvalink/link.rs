@@ -443,6 +443,8 @@ pub(crate) struct Outbox {
     unanswered: Vec<Unanswered>,
     /// The channel's one put, pvxs's `op_put`.
     put: Option<Slot>,
+    /// The type the last DATA that wrote a field went to.
+    target: Option<Arc<TargetType>>,
 }
 
 #[derive(Default)]
@@ -701,7 +703,7 @@ struct Data {
 struct Unanswered {
     data: Data,
     /// The type its INIT gave.
-    intro: Arc<FieldDesc>,
+    target: Arc<TargetType>,
     marks: BitSet,
     /// What it writes, in write order: its own values and those of the DATAs
     /// it replaced, but for those newer ones cover.
@@ -912,7 +914,7 @@ struct Part<'a> {
     of: Vec<(LinkSerial, &'a Write)>,
     /// What they write.
     writes: BitSet,
-    /// What a DATA of them sends, [`put_values`] and a forward's all with it,
+    /// What a DATA of them sends, [`TargetType::put_values`] and a forward's all with it,
     /// and what the unanswered ones they meet do.
     sends: BitSet,
 }
@@ -1032,14 +1034,14 @@ impl Outbox {
     /// a value older than a waiting one, and with those that meet the same
     /// one of `live`. None waits for a write to a field it does not send.
     fn parts(&self, live: &[&Unanswered]) -> Vec<Part<'_>> {
-        let Some(intro) = live.first().map(|u| &u.intro) else {
+        let Some(target) = live.first().map(|u| &u.target) else {
             return vec![Part {
                 of: self.going().collect(),
                 ..Part::default()
             }];
         };
         let datas = live.iter().map(|u| {
-            let mut sends = put_values(intro, &u.marks);
+            let mut sends = target.put_values(&u.marks);
             sends.union_with(&u.marks);
             Part {
                 sends,
@@ -1048,13 +1050,13 @@ impl Outbox {
         });
         let going = self.going().map(|(link, w)| {
             let mut writes = BitSet::new();
-            (w.place(intro).into_iter())
+            (w.place(&target.intro).into_iter())
                 .flat_map(|at| at.bits)
                 .for_each(|bit| writes.set(bit));
             let mut sends = if w.is_forward() {
-                BitSet::all_set(intro.total_bits())
+                BitSet::all_set(target.intro.total_bits())
             } else {
-                put_values(intro, &writes)
+                target.put_values(&writes)
             };
             sends.union_with(&writes);
             Part {
@@ -1158,7 +1160,7 @@ impl Outbox {
     /// (`tools/put.cpp:124-125`): pvxs's link sends them, its TODO, and so
     /// writes a value older than the DATA over another put's. Only a forward's,
     /// which writes no field and has a group process the ones it marks,
-    /// [`put_values`] and the [`Carried::stored`] of a DATA it replaces go
+    /// [`TargetType::put_values`] and the [`Carried::stored`] of a DATA it replaces go
     /// back. The DATA is queued under this lock, so the channel's DATAs reach
     /// the wire in build order.
     ///
@@ -1180,8 +1182,12 @@ impl Outbox {
         let Some(mut next) = self.next(op) else {
             return Build::Ended;
         };
+        let target = match &self.target {
+            Some(kept) if !next.is_forward() && *kept.intro == **put.intro() => kept.clone(),
+            _ => Arc::new(TargetType::new(put.intro().clone())),
+        };
         let filled = loop {
-            let filled = next.fill(&mut put);
+            let filled = next.fill(&target, &mut put);
             if filled.unconverted.is_empty() {
                 break filled;
             }
@@ -1207,7 +1213,9 @@ impl Outbox {
             on: put.life(),
             at: self.built + 1,
         };
-        let intro = put.intro().clone();
+        if !filled.forward {
+            self.target = Some(target.clone());
+        }
         let ending: Vec<OpLife> = superseded.iter().map(|s| s.on.clone()).collect();
         match put.send(&filled.marks, &ending) {
             Ok(sent) => {
@@ -1222,7 +1230,7 @@ impl Outbox {
                 (self.unanswered).retain(|u| superseded.iter().all(|s| s.at != u.data.at));
                 self.unanswered.push(Unanswered {
                     data: data.clone(),
-                    intro,
+                    target,
                     marks: filled.marks,
                     carries: filled.carries,
                     returns: filled.returns,
@@ -1341,34 +1349,59 @@ impl Outbox {
     }
 }
 
-/// The `value` each record of a target puts when a DATA marks `marks`. pvxs's
-/// QSRV up to 1.5.3 stores it whatever is marked, so a DATA without it would
-/// store a default: a single record's always (`onPut`,
-/// `pvxs/ioc/singlesource.cpp`), a group member's once anything of the member
-/// is (`putGroupField`, `pvxs/ioc/groupsource.cpp`). Ours stores a single
-/// scalar's so.
-fn put_values(intro: &FieldDesc, marks: &BitSet) -> BitSet {
-    fn walk(desc: &FieldDesc, at: usize, marks: &BitSet, out: &mut BitSet) {
-        let FieldDesc::Structure { fields, .. } = desc else {
-            return;
-        };
-        if at != 0 && !marks.any_in(at..at + desc.total_bits()) {
-            return;
-        }
-        if is_record(desc, at != 0) {
-            (Place::of(desc, "").into_iter())
-                .flat_map(|value| value.bits)
-                .for_each(|bit| out.set(at + bit));
-        }
-        let mut child = at + 1;
-        for (_, desc) in fields {
-            walk(desc, child, marks, out);
-            child += desc.total_bits();
+/// A target's type and what its puts need to know of it.
+struct TargetType {
+    intro: Arc<FieldDesc>,
+    /// The bits of each record in it and those of its `value`, the target's
+    /// own first. A forward needs none.
+    records: OnceLock<Vec<(Range<usize>, Range<usize>)>>,
+}
+
+impl TargetType {
+    fn new(intro: Arc<FieldDesc>) -> Self {
+        Self {
+            intro,
+            records: OnceLock::new(),
         }
     }
-    let mut out = BitSet::new();
-    walk(intro, 0, marks, &mut out);
-    out
+
+    /// The `value` each record of a target puts when a DATA marks `marks`.
+    /// pvxs's QSRV up to 1.5.3 stores it whatever is marked, so a DATA without
+    /// it would store a default: a single record's always (`onPut`,
+    /// `pvxs/ioc/singlesource.cpp`), a group member's once anything of the
+    /// member is (`putGroupField`, `pvxs/ioc/groupsource.cpp`). Ours stores a
+    /// single scalar's so.
+    fn put_values(&self, marks: &BitSet) -> BitSet {
+        let mut out = BitSet::new();
+        (self.records().iter())
+            .filter(|(record, _)| record.start == 0 || marks.any_in(record.clone()))
+            .flat_map(|(_, value)| value.clone())
+            .for_each(|bit| out.set(bit));
+        out
+    }
+
+    fn records(&self) -> &[(Range<usize>, Range<usize>)] {
+        fn walk(desc: &FieldDesc, at: usize, out: &mut Vec<(Range<usize>, Range<usize>)>) {
+            let FieldDesc::Structure { fields, .. } = desc else {
+                return;
+            };
+            if is_record(desc, at != 0)
+                && let Some(Place { bits, .. }) = Place::of(desc, "")
+            {
+                out.push((at..at + desc.total_bits(), at + bits.start..at + bits.end));
+            }
+            let mut child = at + 1;
+            for (_, desc) in fields {
+                walk(desc, child, out);
+                child += desc.total_bits();
+            }
+        }
+        self.records.get_or_init(|| {
+            let mut records = Vec::new();
+            walk(&self.intro, 0, &mut records);
+            records
+        })
+    }
 }
 
 /// Whether `desc` is a record as QSRV serves it (`pvxs/src/nt.cpp:37-150`).

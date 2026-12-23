@@ -899,6 +899,94 @@ async fn a_write_beside_a_records_value_sends_the_present_value() {
     }
 }
 
+/// A reconnect may give the target another type: a put marks what the type
+/// its own circuit gave makes it mark, whichever the puts before went to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_put_after_a_reconnect_goes_by_the_new_type() {
+    let double_t = || FieldDesc::Scalar(ScalarType::Double);
+    let string_t = || FieldDesc::Scalar(ScalarType::String);
+    let display = || {
+        let texts = [("description", string_t()), ("units", string_t())];
+        structure(
+            "",
+            [("limitLow", double_t())]
+                .into_iter()
+                .chain(texts)
+                .collect(),
+        )
+    };
+    let fields = |value| {
+        vec![
+            ("value", value),
+            ("alarm", double_t()),
+            ("timeStamp", double_t()),
+            ("display", display()),
+        ]
+    };
+    let choices = FieldDesc::ScalarArray(ScalarType::String);
+    let index = FieldDesc::Scalar(ScalarType::Int);
+    let enum_t = structure("enum_t", vec![("index", index), ("choices", choices)]);
+    let value_last = || {
+        let mut fields = fields(double_t());
+        fields.rotate_left(1);
+        fields
+    };
+    // A group's own `value`, and a record with another field in it.
+    let member = || {
+        let mut fields = fields(double_t());
+        fields.push(("limitLow", double_t()));
+        structure(NT_SCALAR, fields)
+    };
+    // What a write to `value`, and one to `display.limitLow`, marks of each.
+    let types: [(_, [&[&str]; 2]); 5] = [
+        (
+            structure(NT_SCALAR, fields(double_t())),
+            [&["value"], &["value", "display.limitLow"]],
+        ),
+        (
+            structure("", fields(double_t())),
+            [&["value"], &["display.limitLow"]],
+        ),
+        (
+            structure(NT_SCALAR, value_last()),
+            [&["value"], &["display.limitLow", "value"]],
+        ),
+        (
+            structure("epics:nt/NTEnum:1.0", fields(enum_t)),
+            [&["value.index"], &["value.index", "display.limitLow"]],
+        ),
+        (
+            structure(GROUP, vec![("value", double_t()), ("display", member())]),
+            [&["value"], &["display.value", "display.limitLow"]],
+        ),
+    ];
+    let to = |desc: &FieldDesc| Puts::to(desc.clone(), default_value_for(desc), true);
+    let writes = async |puts: &Puts, marked: [&[&str]; 2], case: &str| {
+        for (nth, field) in ["value", "display.limitLow"].into_iter().enumerate() {
+            puts.write(field, double(3.0)).await;
+            puts.until_read(nth + 1).await;
+            puts.assert_marked(marked[nth], &format!("{field} {case}"));
+            puts.finish(nth).await;
+            puts.until_unanswered(0).await;
+        }
+    };
+    for (i, (first, first_marked)) in types.iter().enumerate() {
+        for (j, (second, second_marked)) in types.iter().enumerate() {
+            let case = format!("type {i}, then {j}");
+            let old = to(first);
+            writes(&old, *first_marked, &case).await;
+            let mut new = to(second);
+            let mut link =
+                PvaLink::for_test_with_client(old.link.config().clone(), new.link.client.clone());
+            link.channel = old.link.channel.clone();
+            old.link.disconnect_for_test();
+            link.channel.up();
+            new.link = Arc::new(link);
+            writes(&new, *second_marked, &case).await;
+        }
+    }
+}
+
 /// A write marks what it converts to and nothing of the readback it went
 /// into: an enum's index, a union still on its selection, the members a
 /// structure has.

@@ -87,19 +87,19 @@ async fn holder_db(lset: Arc<CounterLset>) -> PvDatabase {
     db
 }
 
-/// `HOLDER`'s database with a worker for `UP:PV` on a thread of its own;
-/// The process of `HOLDER`'s INP link, the one its worker processes for.
-fn holder_process(db: &PvDatabase) -> ExternalCpProcess {
-    let (_, _, inp) = db.record_link_fields("HOLDER").remove(0);
+/// The process of `holder`'s INP link, the one its worker processes for.
+fn process_of(db: &PvDatabase, holder: &str) -> ExternalCpProcess {
+    let (_, _, inp) = db.record_link_fields(holder).remove(0);
     let inp = inp.external().unwrap();
     ExternalCpProcess::new(LinkRef::new(inp.name, inp.open))
 }
 
+/// `HOLDER`'s database with a worker for `UP:PV` on a thread of its own;
 /// the worker never returns, the test process ends it.
 fn holder_with_worker(lset: &Arc<CounterLset>) -> (PvDatabase, Arc<ExternalCpProcess>) {
     let db = epics_base_rs::runtime::task::block_on_sync(holder_db(lset.clone()))
         .expect("a plain test thread");
-    let process = Arc::new(holder_process(&db));
+    let process = Arc::new(process_of(&db, "HOLDER"));
     {
         let (process, db) = (process.clone(), db.clone());
         std::thread::spawn(move || {
@@ -224,7 +224,7 @@ async fn a_source_faster_than_its_holder_holds_no_put_and_loses_no_last_value() 
     db.initialize_link_locality().await;
     db.setup_cp_links().await;
     db.process_cp_links_on_connect().await;
-    let process = Arc::new(holder_process(&db));
+    let process = Arc::new(process_of(&db, "HOLDER"));
     assert!(lset.process.set(process.clone()).is_ok());
     let _worker = {
         let (process, db) = (process.clone(), db.clone());
@@ -242,4 +242,84 @@ async fn a_source_faster_than_its_holder_holds_no_put_and_loses_no_last_value() 
         || holder_reads(&db, lset.cur.load(Ordering::Acquire)),
         "the source's last value is processed",
     );
+}
+
+/// An lset that lists its reads. The third one makes the requests `during`.
+struct ListedReads {
+    reads: std::sync::Mutex<Vec<Vec<u8>>>,
+    during: std::sync::OnceLock<[Arc<ExternalCpProcess>; 2]>,
+}
+
+#[async_trait::async_trait]
+impl LinkSet for ListedReads {
+    fn is_connected(&self, _: LinkRef<'_>) -> bool {
+        true
+    }
+
+    async fn get_value(&self, link: LinkRef<'_>) -> Option<EpicsValue> {
+        self.get_cached_value(link)
+    }
+
+    fn get_cached_value(&self, link: LinkRef<'_>) -> Option<EpicsValue> {
+        let read = {
+            let mut reads = self.reads.lock().unwrap();
+            reads.push(link.name.to_vec());
+            reads.len()
+        };
+        if read == 3 {
+            self.during.get().unwrap().iter().for_each(|p| p.request());
+        }
+        Some(EpicsValue::Double(read as f64))
+    }
+
+    async fn connect_link(
+        &self,
+        _: LinkRef<'_>,
+        _: Option<epics_base_rs::server::database::CaLinkInit>,
+    ) {
+    }
+}
+
+/// Requests of two links made during a pass of one of them are served in the
+/// order they were made, as `workList` is.
+#[epics_macros_rs::epics_test]
+async fn requests_made_during_a_pass_are_served_in_their_order() {
+    const LINKS: [&[u8]; 2] = [b"UP:A", b"UP:B"];
+    for order in [[0, 1], [1, 0]] {
+        let lset = Arc::new(ListedReads {
+            reads: std::sync::Mutex::new(Vec::new()),
+            during: std::sync::OnceLock::new(),
+        });
+        let db = PvDatabase::new();
+        db.register_link_set("ca", lset.clone()).await;
+        for name in ["HA", "HB"] {
+            db.add_record(name, Box::new(AiRecord::new(-1.0)))
+                .await
+                .unwrap();
+        }
+        db.put_pv_static("HA.INP", "UP:A CP").await.unwrap();
+        db.put_pv_static("HB.INP", "UP:B CP").await.unwrap();
+        assert!(db.ca_link_init());
+        db.initialize_link_locality().await;
+        db.setup_cp_links().await;
+        db.process_cp_links_on_connect().await;
+        let links = ["HA", "HB"].map(|holder| Arc::new(process_of(&db, holder)));
+        assert!(lset.during.set(order.map(|i| links[i].clone())).is_ok());
+        let _workers = links.clone().map(|process| {
+            let db = db.clone();
+            db.clone()
+                .spawn_cp_worker(async move { process.run_worker(|| Some(db.clone())).await })
+        });
+        lset.reads.lock().unwrap().clear();
+        let read = |n| until(|| lset.reads.lock().unwrap().len() >= n, "the link is read");
+        for (n, i) in [0, 1, 0].into_iter().enumerate() {
+            links[i].request();
+            read(n + 1);
+        }
+        read(5);
+        assert_eq!(
+            lset.reads.lock().unwrap()[3..],
+            order.map(|i| LINKS[i].to_vec())
+        );
+    }
 }

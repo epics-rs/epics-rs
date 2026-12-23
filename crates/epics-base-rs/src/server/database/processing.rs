@@ -13529,25 +13529,21 @@ impl Drop for CycleEndGuard<'_> {
 /// let open = OpenLatch::ca(LinkProcessPolicy::ChannelProcess, LinkFieldType::In);
 /// let process = ExternalCpProcess::new(LinkRef::new(b"SRC", &open));
 /// process.request();
-/// process.run_pending(None);
+/// process.run_pending(todo!(), None);
 /// ```
 pub struct ExternalCpProcess {
-    /// Requests made, each recorded by its count: `dbCaSync`'s mark. A
-    /// request is pending while it is above `taken`.
-    requested: std::sync::atomic::AtomicU64,
-    /// The `requested` count the last pass took.
-    taken: std::sync::atomic::AtomicU64,
-    /// The `taken` of the last finished pass: every request up to it has
-    /// been served.
+    /// The requests and the place on `workList` under one lock, as under
+    /// `workListLock` (`dbCa.c:134-155`), so a wake queues the link for the
+    /// request it was sent for, and no other. The wake can preempt its
+    /// sender, so the lock inherits priority as C's does.
+    action: crate::runtime::sync::UnlistedPriorityInheritanceMutex<LinkAction>,
+    /// The [`Taken::through`] of the last finished pass: every request up to
+    /// it has been served.
     served: std::sync::atomic::AtomicU64,
     /// Signalled after each pass and each event handed in, for `dbCaSync`.
     settled: crate::runtime::sync::Notify,
-    /// C `CA_INIT_READY`: report the link ready after this pass.
-    init_ready: std::sync::atomic::AtomicBool,
     /// The `dbCaRun` waits riding on this channel's first event.
     init: parking_lot::Mutex<InitWait>,
-    /// The `workListEvent` signal (`dbCa.c:158`), sent on the 0→1 edge only.
-    wake: crate::runtime::sync::Notify,
     link: super::LinkSerial,
     /// A CP/CPP link: the only kind whose callbacks request a process.
     processes_holder: bool,
@@ -13555,6 +13551,54 @@ pub struct ExternalCpProcess {
     /// request. The pass looks again under this lock, so a join either
     /// sees the miss or precedes a look that finds the edge.
     missed: parking_lot::Mutex<bool>,
+}
+
+/// C `link_action`, and whether the link is on `workList`.
+#[derive(Default)]
+struct LinkAction {
+    /// Requests made: `dbCaSync`'s mark. Those above `taken` are pending.
+    requested: u64,
+    taken: u64,
+    /// C `CA_INIT_READY`: report the link ready after this pass.
+    init_ready: bool,
+    /// The worker's, while the link is not on the list.
+    worker: Option<std::task::Waker>,
+}
+
+/// What one pass serves.
+struct Taken {
+    through: u64,
+    process: bool,
+    init_ready: bool,
+}
+
+impl LinkAction {
+    fn queue(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.wake();
+        }
+    }
+
+    /// Wait for a request above `mark`, or a link to report ready.
+    fn poll_past(&mut self, mark: u64, cx: &std::task::Context<'_>) -> std::task::Poll<()> {
+        if self.requested > mark || self.init_ready {
+            return std::task::Poll::Ready(());
+        }
+        self.worker = Some(cx.waker().clone());
+        std::task::Poll::Pending
+    }
+
+    /// Everything pending, for one pass; what comes after it queues the link.
+    fn take(&mut self, cx: &std::task::Context<'_>) -> Option<Taken> {
+        self.worker = Some(cx.waker().clone());
+        let taken = Taken {
+            through: self.requested,
+            process: self.requested > self.taken,
+            init_ready: std::mem::take(&mut self.init_ready),
+        };
+        self.taken = self.requested;
+        (taken.process || taken.init_ready).then_some(taken)
+    }
 }
 
 /// Whether a link's first event has been processed, and the opens
@@ -13581,13 +13625,12 @@ impl ExternalCpProcess {
 
     fn with_init(link: super::LinkRef<'_>, init: InitWait) -> Self {
         Self {
-            requested: std::sync::atomic::AtomicU64::new(0),
-            taken: std::sync::atomic::AtomicU64::new(0),
+            action: crate::runtime::sync::UnlistedPriorityInheritanceMutex::new(
+                LinkAction::default(),
+            ),
             served: std::sync::atomic::AtomicU64::new(0),
             settled: crate::runtime::sync::Notify::new(),
-            init_ready: std::sync::atomic::AtomicBool::new(false),
             init: parking_lot::Mutex::new(init),
-            wake: crate::runtime::sync::Notify::new(),
             link: link.serial(),
             processes_holder: link.processes_holder(),
             missed: parking_lot::Mutex::new(false),
@@ -13607,14 +13650,9 @@ impl ExternalCpProcess {
         if !self.processes_holder {
             return;
         }
-        // Recorded and counted at once: a pass takes a request only by its
-        // count, so none is served without being counted.
-        let before = self.requested.fetch_add(1, Ordering::SeqCst);
-        #[cfg(test)]
-        seam(Seam::Requested);
-        if before == self.taken.load(Ordering::SeqCst) {
-            self.wake.notify_one();
-        }
+        let mut action = self.action.lock();
+        action.requested += 1;
+        action.queue();
     }
 
     /// The link's CP/CPP edge is published: a request a pass took before
@@ -13657,8 +13695,9 @@ impl ExternalCpProcess {
     /// here. Request the first event's process before this.
     pub fn request_init_ready(&self) {
         self.monitor_serviced();
-        self.init_ready.store(true, Ordering::Release);
-        self.wake.notify_one();
+        let mut action = self.action.lock();
+        action.init_ready = true;
+        action.queue();
     }
 
     /// The link's monitor ended with no event: no CP process waits for it
@@ -13684,7 +13723,12 @@ impl ExternalCpProcess {
     pub async fn run_worker(&self, db: impl Fn() -> Option<PvDatabase>) {
         // The word is for good, so it is asked for only until given.
         let word = loop {
-            self.wake.notified().await;
+            std::future::poll_fn(|cx| {
+                let mut action = self.action.lock();
+                let taken = action.taken;
+                action.poll_past(taken, cx)
+            })
+            .await;
             // The wait must not keep the database alive.
             let gate = db().map(|db| db.inner.ca_run.clone());
             if let Some(gate) = gate
@@ -13692,61 +13736,48 @@ impl ExternalCpProcess {
             {
                 break word;
             }
-            self.run_pending(None);
+            let mut passed = false;
+            std::future::poll_fn(|cx| {
+                if std::mem::replace(&mut passed, true) {
+                    return std::task::Poll::Ready(());
+                }
+                self.pass(cx, |taken| self.run_pending(taken, None));
+                std::task::Poll::Pending
+            })
+            .await;
         };
-        loop {
-            self.run_pending(db().as_ref().map(|db| (db, &word)));
-            self.next_wake().await;
-        }
-    }
-
-    /// The wake after a pass, never in the poll that ran the pass: a request
-    /// made meanwhile goes behind what the `dbCaLink` thread has queued, as
-    /// `addAction` does (`dbCa.c:130-159`). A source faster than its holder's
-    /// process would otherwise keep the thread.
-    async fn next_wake(&self) {
-        let mut wake = std::pin::pin!(self.wake.notified());
-        let (mut ran_pass, mut woken) = (true, false);
         std::future::poll_fn(|cx| {
-            let ran_pass = std::mem::take(&mut ran_pass);
-            woken = woken || wake.as_mut().poll(cx).is_ready();
-            if woken && !ran_pass {
-                return std::task::Poll::Ready(());
-            }
-            if woken {
-                cx.waker().wake_by_ref();
-            }
+            self.pass(cx, |taken| {
+                self.run_pending(taken, db().as_ref().map(|db| (db, &word)))
+            });
             std::task::Poll::Pending
         })
         .await
     }
 
+    /// One pass, if anything is pending. A request made while `run` runs puts
+    /// the link behind what the `dbCaLink` thread has queued by then, as
+    /// `addAction` does (`dbCa.c:130-159`), so the worker ends its poll here.
+    fn pass(&self, cx: &std::task::Context<'_>, run: impl FnOnce(Taken)) {
+        let taken = self.action.lock().take(cx);
+        if let Some(taken) = taken {
+            run(taken);
+        }
+    }
+
     /// Release the `dbCaRun` wait held here ahead of the process its first
     /// event requested.
     fn pass_init(&self) {
-        if self.init_ready.swap(false, Ordering::AcqRel) {
+        if std::mem::take(&mut self.action.lock().init_ready) {
             drop(std::mem::replace(&mut *self.init.lock(), InitWait::Passed));
         }
     }
 
-    /// Take the pending request and, if there was one, process the holder
-    /// in `db`.
-    fn run_pending(&self, db: Option<(&PvDatabase, &FirstEventsIn)>) {
-        // Taken before the count, so a ready seen here has its first event's
-        // request counted too.
-        let init_ready = self.init_ready.swap(false, Ordering::AcqRel);
-        let seen = self.requested.load(Ordering::SeqCst);
-        #[cfg(test)]
-        seam(Seam::Seen);
-        let took = self.taken.swap(seen, Ordering::SeqCst);
-        self.run_requests(db, seen > took, init_ready);
-        self.served.fetch_max(seen, Ordering::SeqCst);
+    /// Process the holder in `db` for what a pass took.
+    fn run_pending(&self, taken: Taken, db: Option<(&PvDatabase, &FirstEventsIn)>) {
+        self.run_requests(db, &taken);
+        self.served.fetch_max(taken.through, Ordering::SeqCst);
         self.settled.notify_waiters();
-        // A request counted after `seen` found an earlier one pending and
-        // sent no wake; this pass did not take it, so the next one does.
-        if self.requested.load(Ordering::SeqCst) != seen {
-            self.wake.notify_one();
-        }
     }
 
     /// Wake [`Self::until_settled`] waiters to re-check their condition.
@@ -13769,7 +13800,7 @@ impl ExternalCpProcess {
 
     /// The `dbCaSync` mark: every request made so far.
     pub(crate) fn request_mark(&self) -> u64 {
-        self.requested.load(Ordering::SeqCst)
+        self.action.lock().requested
     }
 
     /// Whether every request up to `mark` has been served.
@@ -13777,54 +13808,17 @@ impl ExternalCpProcess {
         self.served.load(Ordering::SeqCst) >= mark
     }
 
-    fn run_requests(
-        &self,
-        db: Option<(&PvDatabase, &FirstEventsIn)>,
-        pending: bool,
-        init_ready: bool,
-    ) {
+    fn run_requests(&self, db: Option<(&PvDatabase, &FirstEventsIn)>, taken: &Taken) {
         let Some((db, word)) = db else { return };
-        if pending {
+        if taken.process {
             // A holder that panics costs its pass, not the thread that runs
             // every link's.
             run_isolated("dbCaLink", || db.dispatch_external_cp_link(self, word));
         }
-        if init_ready {
+        if taken.init_ready {
             let held = std::mem::replace(&mut *self.init.lock(), InitWait::Passed);
             drop(held);
         }
-    }
-}
-
-/// A point in [`ExternalCpProcess`]'s request/pass handshake where a test
-/// runs the other side, forcing an interleaving two threads hit by chance.
-#[cfg(test)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Seam {
-    /// A request is recorded; whether it wakes the worker is not decided.
-    Requested,
-    /// A pass has read the count and taken nothing.
-    Seen,
-}
-
-#[cfg(test)]
-thread_local! {
-    static SEAM_STEP: std::cell::RefCell<Option<(Seam, Box<dyn FnOnce()>)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Run the step a test left at `at`, once.
-#[cfg(test)]
-fn seam(at: Seam) {
-    let step = SEAM_STEP.with_borrow_mut(|step| match step.take() {
-        Some((seam, run)) if seam == at => Some(run),
-        other => {
-            *step = other;
-            None
-        }
-    });
-    if let Some(run) = step {
-        run();
     }
 }
 
@@ -14042,18 +14036,16 @@ mod first_events {
                     continue;
                 }
                 // A request made meanwhile stays pending for the pass after.
-                let woken = process.wake.notified();
-                let mut woken = std::pin::pin!(woken);
+                let mark = process.request_mark();
                 if !self.holder_late(&db()?, process.link) {
                     return Some(FirstEventsIn(()));
                 }
                 process.pass_init();
                 std::future::poll_fn(|cx| {
-                    if settled.as_mut().poll(cx).is_ready() || woken.as_mut().poll(cx).is_ready() {
-                        std::task::Poll::Ready(())
-                    } else {
-                        std::task::Poll::Pending
+                    if settled.as_mut().poll(cx).is_ready() {
+                        return std::task::Poll::Ready(());
                     }
+                    process.action.lock().poll_past(mark, cx)
                 })
                 .await;
             }
@@ -15061,75 +15053,99 @@ record(sub, "B") { field(SNAM, "boom") }
 #[cfg(test)]
 mod external_cp_process_tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::{Context, Wake};
 
-    use super::{ExternalCpProcess, SEAM_STEP, Seam};
+    use super::{ExternalCpProcess, PvDatabase};
     use crate::server::database::LinkRef;
     use crate::server::record::{LinkFieldType, LinkProcessPolicy, OpenLatch};
 
-    fn cp_link() -> Arc<ExternalCpProcess> {
+    fn cp_link() -> ExternalCpProcess {
         let open = OpenLatch::ca(LinkProcessPolicy::ChannelProcess, LinkFieldType::In);
-        Arc::new(ExternalCpProcess::new(LinkRef::new(b"SRC", &open)))
+        ExternalCpProcess::new(LinkRef::new(b"SRC", &open))
     }
 
-    fn at(seam: Seam, step: impl FnOnce() + 'static) {
-        SEAM_STEP.with_borrow_mut(|s| *s = Some((seam, Box::new(step))));
-    }
+    struct Woken(AtomicBool);
 
-    /// One turn of `run_worker`, if it was sent a wake.
-    fn worker_turn(process: &ExternalCpProcess) -> bool {
-        let wake = process.wake.notified();
-        let mut wake = std::pin::pin!(wake);
-        let woken = wake.as_mut().enable();
-        if woken {
-            process.run_pending(None);
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
         }
-        woken
     }
 
-    /// `dbCaSync`'s wait, met once the worker has run every wake sent.
-    fn synced(process: &ExternalCpProcess) -> bool {
-        while worker_turn(process) {}
-        process.served_through(process.request_mark())
+    /// Polls `future` once: whether it was woken, during the poll included.
+    fn wakes(future: std::pin::Pin<&mut impl Future>) -> bool {
+        let woken = Arc::new(Woken(AtomicBool::new(false)));
+        let waker = woken.clone().into();
+        assert!(future.poll(&mut Context::from_waker(&waker)).is_pending());
+        woken.0.load(Ordering::Relaxed)
     }
 
-    #[test]
-    fn a_pass_inside_a_merged_request_counts_it() {
-        let process = cp_link();
+    async fn running_db() -> PvDatabase {
+        let (db, _) = crate::server::ioc_builder::IocBuilder::new()
+            .build()
+            .await
+            .unwrap();
+        db.process_cp_links_on_connect().await;
+        PvDatabase::clone(&db)
+    }
+
+    /// `run_worker` asks for the database once in each pass, after it has
+    /// taken the requests, and twice for the word before the first.
+    #[epics_macros_rs::epics_test]
+    async fn an_endless_source_gets_one_pass_a_poll() {
+        for db in [Some(running_db().await), None] {
+            let (process, asked) = (cp_link(), AtomicUsize::new(0));
+            let mut worker = std::pin::pin!(process.run_worker(|| {
+                if asked.fetch_add(1, Ordering::Relaxed) < 1000 {
+                    process.request_init_ready();
+                }
+                db.clone()
+            }));
+            for poll in 0..5 {
+                process.request();
+                let before = asked.load(Ordering::Relaxed);
+                let woken = wakes(worker.as_mut());
+                let asked = asked.load(Ordering::Relaxed) - before;
+                let word = if poll == 0 && db.is_some() { 2 } else { 0 };
+                assert_eq!(asked, word + 1);
+                assert_eq!(woken, db.is_some(), "requested in its pass");
+            }
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_wake_is_for_a_request_no_pass_has_taken() {
+        let (db, process) = (running_db().await, cp_link());
+        let mut worker = std::pin::pin!(process.run_worker(|| Some(db.clone())));
         process.request();
-        let worker = process.clone();
-        at(Seam::Requested, move || assert!(worker_turn(&worker)));
+        assert!(!wakes(worker.as_mut()), "the request before the pass");
         process.request();
-        assert!(synced(&process));
-    }
-
-    /// The pass runs on a wake sent with nothing requested.
-    #[test]
-    fn a_pass_inside_a_first_request_counts_it() {
-        let process = cp_link();
         process.request_init_ready();
+        assert!(!wakes(worker.as_mut()), "both are one pass");
+        assert!(process.served_through(process.request_mark()));
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn requests_beside_the_passes_are_all_served() {
+        let db = running_db().await;
+        let process = Arc::new(cp_link());
         let worker = process.clone();
-        at(Seam::Requested, move || assert!(worker_turn(&worker)));
-        process.request();
-        assert!(synced(&process));
-    }
-
-    #[test]
-    fn a_merged_request_inside_a_pass_gets_the_next() {
-        let process = cp_link();
-        process.request();
-        let requester = process.clone();
-        at(Seam::Seen, move || requester.request());
-        assert!(worker_turn(&process));
-        assert!(synced(&process));
-    }
-
-    #[test]
-    fn a_first_request_inside_a_pass_gets_the_next() {
-        let process = cp_link();
-        process.request_init_ready();
-        let requester = process.clone();
-        at(Seam::Seen, move || requester.request());
-        assert!(worker_turn(&process));
-        assert!(synced(&process));
+        let _worker = db
+            .inner
+            .link_puts
+            .spawn_cp_worker(async move { worker.run_worker(|| None).await });
+        for _ in 0..1000 {
+            let requests = || (0..20).for_each(|_| process.request());
+            std::thread::scope(|threads| {
+                threads.spawn(requests);
+                requests();
+            });
+            let mark = process.request_mark();
+            let served = process.until_settled(|| process.served_through(mark));
+            crate::runtime::task::timeout(fact_budget::FACT_BUDGET, served)
+                .await
+                .expect("a request got no pass");
+        }
     }
 }

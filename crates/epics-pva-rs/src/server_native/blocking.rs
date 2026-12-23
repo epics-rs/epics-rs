@@ -1507,24 +1507,7 @@ pub(super) mod tests {
             source: DynSource,
             peer_entry: Arc<PeerEntry>,
         ) -> Harness {
-            Self::start_over(
-                socket_pair(),
-                config,
-                registry,
-                liveness_clock,
-                source,
-                peer_entry,
-            )
-        }
-
-        fn start_over(
-            (client, server_sock, peer): (TcpStream, TcpStream, SocketAddr),
-            config: PvaServerConfig,
-            registry: Arc<ConnRegistry>,
-            liveness_clock: LivenessClock,
-            source: DynSource,
-            peer_entry: Arc<PeerEntry>,
-        ) -> Harness {
+            let (client, server_sock, peer) = socket_pair();
             let client = TestClient::over(client);
             let tx_limit = set_options(&server_sock);
             let (lease, reader_worker, writer_worker) = lease_pumps();
@@ -1963,32 +1946,15 @@ pub(super) mod tests {
         (client, server, peer)
     }
 
-    /// More than a [`narrow_pair`] holds, and no more than the pump takes in
-    /// one write.
-    const STALLS: usize = 128 * 1024;
+    /// A frame the pump takes in one write.
+    const FRAME: usize = 128 * 1024;
 
-    /// A [`socket_pair`] whose kernel buffers are small, so that [`STALLS`]
-    /// bytes to a peer that does not read stall the pump. Set before the
-    /// connect, so that no host grows them.
-    fn narrow_pair() -> (TcpStream, TcpStream, SocketAddr) {
-        let narrow = || {
-            let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
-                .expect("socket");
-            socket.set_send_buffer_size(4096).expect("SO_SNDBUF");
-            socket.set_recv_buffer_size(4096).expect("SO_RCVBUF");
-            socket
-        };
-        let listener = narrow();
-        let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-        listener.bind(&any.into()).expect("bind loopback");
-        listener.listen(1).expect("listen");
-        let client = narrow();
-        client
-            .connect(&listener.local_addr().expect("local addr"))
-            .expect("connect");
-        let (server, peer) = listener.accept().expect("accept");
-        let peer = peer.as_socket().expect("an IP peer");
-        (client.into(), server.into(), peer)
+    /// A [`socket_pair`] whose server end takes no byte more, the client having
+    /// read nothing.
+    fn stalled_pair() -> (TcpStream, TcpStream, SocketAddr) {
+        let (client, server, peer) = socket_pair();
+        fact_budget::fill_until_refused(&server);
+        (client, server, peer)
     }
 
     /// One non-blocking `poll_write` on a writer adapter, from a plain `#[test]`
@@ -2065,8 +2031,8 @@ pub(super) mod tests {
     #[test]
     fn stop_wakes_a_writer_parked_in_the_deadline_loop() {
         // Kept alive and deliberately never read from: this is the stuck-peer
-        // case, so the socket buffers fill and the writer blocks.
-        let (_client, server, peer) = narrow_pair();
+        // case, so the writer blocks.
+        let (_client, server, peer) = stalled_pair();
 
         let registry = ConnRegistry::new();
         let server = Arc::new(server);
@@ -2089,11 +2055,9 @@ pub(super) mod tests {
             FRAME_QUEUE_DEPTH,
         );
 
-        // Bigger than the socket buffers, so the writer really is parked mid
-        // frame rather than done before `stop` runs.
         assert!(
             matches!(
-                poll_write_once(&mut adapter, &vec![0xA5u8; STALLS]),
+                poll_write_once(&mut adapter, &vec![0xA5u8; FRAME]),
                 Poll::Ready(Ok(_))
             ),
             "the first frame must fit the empty queue without parking"
@@ -2793,14 +2757,14 @@ pub(super) mod tests {
     /// `runtime::blocking_io`'s writer pump and the parked reader here is never
     /// released.
     ///
-    /// unix-only: Windows loopback takes a frame of any size, so a peer that
-    /// does not read never stalls the pump.
+    /// unix-only, as the deadline tests of `runtime::blocking_io`: the backend
+    /// that needs this refuses Windows at compile time.
     #[cfg(unix)]
     #[test]
     fn a_writer_that_ends_wakes_a_reader_parked_on_the_socket() {
         // The client stays connected and silent, so the only thing that can
         // return the reader's `read` is a shutdown from this side.
-        let (_client, server, peer) = narrow_pair();
+        let (_client, server, peer) = stalled_pair();
         let server = Arc::new(server);
         // An effectively-infinite receive bound: only the shutdown can end the
         // pump.
@@ -2831,12 +2795,11 @@ pub(super) mod tests {
             FRAME_QUEUE_DEPTH,
         );
 
-        // More than the socket buffers hold, to a peer that reads nothing: the
-        // pump gives up on it, and on the way out it shuts the socket, waking
-        // the reader.
+        // The peer reads nothing: the pump gives up on it, and on the way out
+        // it shuts the socket, waking the reader.
         assert!(
             matches!(
-                poll_write_once(&mut writer_adapter, &vec![0xA5u8; STALLS]),
+                poll_write_once(&mut writer_adapter, &vec![0xA5u8; FRAME]),
                 Poll::Ready(Ok(_))
             ),
             "the first frame must fit the empty queue without parking"
@@ -2868,64 +2831,82 @@ pub(super) mod tests {
         drop(reader_guard);
     }
 
-    /// The peer has closed its half, which ends the connection, with replies
-    /// still queued behind a frame it has not finished reading.
+    /// The peer has closed its half, which ends the connection, with its replies
+    /// all in the socket or still queued behind one the socket does not take.
     ///
     /// unix-only, as [`a_writer_that_ends_wakes_a_reader_parked_on_the_socket`].
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_connection_that_ends_delivers_the_frames_it_queued() {
-        let order = ByteOrder::Little;
-        let peer_entry = PeerEntry::new(false);
-        let mut h = Harness::start_over(
-            narrow_pair(),
-            isolated_config(),
-            Arc::new(ConnRegistry::new()),
-            LivenessClock::System,
-            test_source(),
-            peer_entry.clone(),
-        );
-        h.client.send(&app_frame(
-            Command::CreateChannel,
-            order,
-            create_channel_payload(7, "dut", order),
-        ));
-        // `bytes_out` may not count a frame yet when the client has read it.
-        let mut before = 0;
-        let created = loop {
-            let (header, body) = h.client.read_frame();
-            before += PvaHeader::SIZE + body.len();
-            if !header.flags.is_control() && header.command == Command::CreateChannel.code() {
-                break body;
+        for stalled in [false, true] {
+            let order = ByteOrder::Little;
+            let peer_entry = PeerEntry::new(false);
+            let registry = Arc::new(ConnRegistry::new());
+            let mut h = Harness::start_with_clock(
+                isolated_config(),
+                registry.clone(),
+                LivenessClock::System,
+                test_source(),
+                peer_entry.clone(),
+            );
+            h.client.send(&app_frame(
+                Command::CreateChannel,
+                order,
+                create_channel_payload(7, "dut", order),
+            ));
+            // `bytes_out` may not count a frame yet when the client has read it.
+            let mut before = 0;
+            let created = loop {
+                let (header, body) = h.client.read_frame();
+                before += PvaHeader::SIZE + body.len();
+                if !header.flags.is_control() && header.command == Command::CreateChannel.code() {
+                    break body;
+                }
+            };
+            let held = if stalled {
+                let server_end = registry.state().conns.values().next().cloned();
+                fact_budget::fill_until_refused(&server_end.expect("the connection").0)
+            } else {
+                0
+            };
+
+            let sent = || peer_entry.bytes_out.load(Ordering::Relaxed) as usize;
+            let echo = vec![0xA5u8; FRAME];
+            h.client
+                .send(&app_frame(Command::Echo, order, echo.clone()));
+            let ids = [&created[4..8], &created[..4]].concat();
+            h.client
+                .send(&app_frame(Command::DestroyChannel, order, ids.clone()));
+            let queued = before + 2 * PvaHeader::SIZE + echo.len() + ids.len();
+            let started = Instant::now();
+            while sent() < queued {
+                assert!(started.elapsed() < RETIRE_BOUND, "{} of {queued}", sent());
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-        };
 
-        let sent = || peer_entry.bytes_out.load(Ordering::Relaxed) as usize;
-        let echo = vec![0xA5u8; STALLS];
-        h.client
-            .send(&app_frame(Command::Echo, order, echo.clone()));
-        let ids = [&created[4..8], &created[..4]].concat();
-        h.client
-            .send(&app_frame(Command::DestroyChannel, order, ids.clone()));
-        let queued = before + 2 * PvaHeader::SIZE + echo.len() + ids.len();
-        let started = Instant::now();
-        while sent() < queued {
-            assert!(started.elapsed() < RETIRE_BOUND, "{} of {queued}", sent());
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            h.client.0.shutdown(Shutdown::Write).expect("half-close");
+            let mut conn = h.conn.take().expect("connection task present");
+            if stalled {
+                assert!(
+                    // not-a-wait: how long a connection that cut them is given to end.
+                    tokio::time::timeout(Duration::from_millis(200), &mut conn)
+                        .await
+                        .is_err(),
+                    "the connection ended with frames unsent"
+                );
+                h.conn = Some(conn);
+            } else {
+                let _ = tokio::time::timeout(RETIRE_BOUND, conn)
+                    .await
+                    .expect("the socket took every frame");
+            }
+            h.client.0.read_exact(&mut vec![0; held]).expect("the fill");
+            assert!(h.client.read_until(Command::Echo) == echo);
+            assert_eq!(h.client.read_until(Command::DestroyChannel), ids);
+            if stalled {
+                let _ = h.wait_retired(RETIRE_BOUND).await;
+            }
         }
-
-        h.client.0.shutdown(Shutdown::Write).expect("half-close");
-        let conn = h.conn.as_mut().expect("connection task present");
-        assert!(
-            // not-a-wait: how long a connection that cut them is given to end.
-            tokio::time::timeout(Duration::from_millis(200), conn)
-                .await
-                .is_err(),
-            "the connection ended with frames unsent"
-        );
-        assert!(h.client.read_until(Command::Echo) == echo);
-        assert_eq!(h.client.read_until(Command::DestroyChannel), ids);
-        let _ = h.wait_retired(RETIRE_BOUND).await;
     }
 
     /// F6: a connection that panics while holding the registry lock must not

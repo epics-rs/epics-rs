@@ -1773,26 +1773,13 @@ mod tests {
         (client, server)
     }
 
-    /// A [`socket_pair`] whose kernel buffers hold less than one
-    /// [`WRITE_PIECE`]. Set before the connect, so that no host grows them.
-    fn narrow_pair() -> (StdTcpStream, StdTcpStream) {
-        let narrow = || {
-            let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
-                .expect("socket");
-            socket.set_send_buffer_size(4096).expect("SO_SNDBUF");
-            socket.set_recv_buffer_size(4096).expect("SO_RCVBUF");
-            socket
-        };
-        let listener = narrow();
-        let any = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
-        listener.bind(&any.into()).expect("bind");
-        listener.listen(1).expect("listen");
-        let client = narrow();
-        client
-            .connect(&listener.local_addr().expect("addr"))
-            .expect("connect");
-        let (server, _) = listener.accept().expect("accept");
-        (client.into(), server.into())
+    /// A [`socket_pair`] whose first end takes no byte more until the second has
+    /// read the ones returned, all of which come ahead of the pump's.
+    #[cfg(unix)]
+    fn stalled_pair() -> ((StdTcpStream, StdTcpStream), usize) {
+        let pair = socket_pair();
+        let held = fact_budget::fill_until_refused(&pair.0);
+        (pair, held)
     }
 
     /// A peer that never reads must not hold the writer pump past the deadline.
@@ -2219,11 +2206,11 @@ mod tests {
     // ── the writer's shutdown ───────────────────────────────────────────
 
     fn driven(
+        (client, peer): (StdTcpStream, StdTcpStream),
         send_timeout: Duration,
         stall_owner: SendStallOwner,
         queue_depth: usize,
     ) -> (GuardedReader, GuardedWriter, StdTcpStream) {
-        let (client, peer) = narrow_pair();
         peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
             .expect("rcvtimeo");
         let (reader, writer) = drive_socket_blocking(
@@ -2252,8 +2239,8 @@ mod tests {
         fut.poll(&mut Context::from_waker(Waker::noop()))
     }
 
-    /// `DEPTH + 1` pieces, each more than a [`narrow_pair`] holds, fill the
-    /// pump and its queue while the peer reads nothing.
+    /// `DEPTH + 1` pieces fill the pump and its queue while the peer of a
+    /// [`stalled_pair`] reads nothing.
     #[cfg(unix)]
     const DEPTH: usize = 2;
 
@@ -2270,7 +2257,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn is_the_whole_queue(got: &[u8]) -> bool {
+    fn is_the_whole_queue(got: &[u8], held: usize) -> bool {
+        let got = got.get(held..).unwrap_or_default();
         got.len() == (DEPTH + 1) * WRITE_PIECE
             && got
                 .chunks(WRITE_PIECE)
@@ -2281,8 +2269,12 @@ mod tests {
     /// With nothing queued, and with data still coming in afterwards.
     #[epics_macros_rs::epics_test]
     async fn a_shutdown_closes_our_half_and_the_reader_goes_on() {
-        let (mut reader, mut writer, mut peer) =
-            driven(fact_budget::FACT_BUDGET, SendStallOwner::Pump, 1);
+        let (mut reader, mut writer, mut peer) = driven(
+            socket_pair(),
+            fact_budget::FACT_BUDGET,
+            SendStallOwner::Pump,
+            1,
+        );
         in_budget("the shutdown", writer.shutdown())
             .await
             .expect("shut down");
@@ -2318,8 +2310,9 @@ mod tests {
     #[cfg(unix)]
     #[epics_macros_rs::epics_test]
     async fn a_shutdown_waits_for_a_full_queue_to_reach_the_peer() {
+        let (pair, held) = stalled_pair();
         let (_reader, mut writer, mut peer) =
-            driven(fact_budget::FACT_BUDGET, SendStallOwner::Pump, DEPTH);
+            driven(pair, fact_budget::FACT_BUDGET, SendStallOwner::Pump, DEPTH);
         fill_the_queue(&mut writer).await;
         {
             let mut shutdown = std::pin::pin!(writer.shutdown());
@@ -2332,7 +2325,11 @@ mod tests {
             });
             in_budget("the shutdown", shutdown).await.expect("drained");
             let got = peer.join().expect("peer").expect("read to our close");
-            assert!(is_the_whole_queue(&got), "{} bytes arrived", got.len());
+            assert!(
+                is_the_whole_queue(&got, held),
+                "{} bytes arrived",
+                got.len()
+            );
         }
     }
 
@@ -2340,13 +2337,18 @@ mod tests {
     #[cfg(unix)]
     #[epics_macros_rs::epics_test]
     async fn a_shutdown_waits_out_a_slow_peer() {
-        let (_reader, mut writer, mut peer) =
-            driven(fact_budget::FACT_BUDGET, SendStallOwner::Caller, DEPTH);
+        let (pair, held) = stalled_pair();
+        let (_reader, mut writer, mut peer) = driven(
+            pair,
+            fact_budget::FACT_BUDGET,
+            SendStallOwner::Caller,
+            DEPTH,
+        );
         fill_the_queue(&mut writer).await;
         let (block, blocks) = std::sync::mpsc::sync_channel::<()>(0);
         let peer = thread::spawn(move || {
             let mut got = Vec::new();
-            let mut buf = vec![0u8; 1 << 20];
+            let mut buf = vec![0u8; WRITE_PIECE / 4];
             loop {
                 let _ = blocks.recv();
                 match peer.read(&mut buf)? {
@@ -2371,7 +2373,11 @@ mod tests {
         let got = peer.join().expect("peer").expect("read to our close");
         ended.expect("drained");
         assert!(waited > 1, "ended with the peer {waited} blocks in");
-        assert!(is_the_whole_queue(&got), "{} bytes arrived", got.len());
+        assert!(
+            is_the_whole_queue(&got, held),
+            "{} bytes arrived",
+            got.len()
+        );
     }
 
     /// Whoever owns the stall, and however often it is asked.
@@ -2383,7 +2389,8 @@ mod tests {
             SendStallOwner::PumpSinceProgress,
             SendStallOwner::Caller,
         ] {
-            let (_reader, mut writer, _peer) = driven(Duration::from_millis(200), stall, 1);
+            let (_reader, mut writer, _peer) =
+                driven(stalled_pair().0, Duration::from_millis(200), stall, 1);
             in_budget("a slot", writer.write_all(&vec![0u8; WRITE_PIECE]))
                 .await
                 .expect("queued");
@@ -2404,8 +2411,12 @@ mod tests {
     #[cfg(unix)]
     #[epics_macros_rs::epics_test]
     async fn a_shutdown_after_the_pump_failed_is_an_error() {
-        let (_reader, mut writer, _peer) =
-            driven(Duration::from_millis(200), SendStallOwner::Pump, 1);
+        let (_reader, mut writer, _peer) = driven(
+            stalled_pair().0,
+            Duration::from_millis(200),
+            SendStallOwner::Pump,
+            1,
+        );
         let frame = vec![0u8; WRITE_PIECE];
         while in_budget("the pump to fail", writer.write_all(&frame))
             .await
@@ -2455,7 +2466,7 @@ mod tests {
         ] {
             for draining in [false, true] {
                 let (mut reader, mut writer, _peer) =
-                    driven(fact_budget::FACT_BUDGET, stall, DEPTH);
+                    driven(stalled_pair().0, fact_budget::FACT_BUDGET, stall, DEPTH);
                 fill_the_queue(&mut writer).await;
                 if draining {
                     let early = poll_once(std::pin::pin!(writer.shutdown()));
@@ -2483,8 +2494,12 @@ mod tests {
     /// down.
     #[epics_macros_rs::epics_test]
     async fn a_writer_dropped_after_its_shutdown_leaves_the_reader_open() {
-        let (mut reader, mut writer, mut peer) =
-            driven(fact_budget::FACT_BUDGET, SendStallOwner::Caller, 1);
+        let (mut reader, mut writer, mut peer) = driven(
+            socket_pair(),
+            fact_budget::FACT_BUDGET,
+            SendStallOwner::Caller,
+            1,
+        );
         writer.write_all(b"last").await.expect("queued");
         in_budget("the shutdown", writer.shutdown())
             .await
@@ -2504,11 +2519,11 @@ mod tests {
 
     #[cfg(unix)]
     fn pumped(
+        (client, peer): (StdTcpStream, StdTcpStream),
         send_timeout: Duration,
         stall: SendStallOwner,
         queue_depth: usize,
     ) -> (SetLease, ChannelWriter, WriterPumpGuard, StdTcpStream) {
-        let (client, peer) = narrow_pair();
         own_blocking_mode(&client).expect("blocking mode");
         let (lease, _reader_worker, writer_worker) = lease_pair();
         let (writer, guard) = spawn_writer_pump(
@@ -2530,8 +2545,9 @@ mod tests {
             SendStallOwner::PumpSinceProgress,
             SendStallOwner::Caller,
         ] {
+            let (pair, held) = stalled_pair();
             let (_lease, mut writer, guard, mut peer) =
-                pumped(fact_budget::FACT_BUDGET, stall, DEPTH);
+                pumped(pair, fact_budget::FACT_BUDGET, stall, DEPTH);
             for i in 0..=DEPTH {
                 in_budget("a slot", writer.write_all(&vec![i as u8; WRITE_PIECE]))
                     .await
@@ -2544,7 +2560,7 @@ mod tests {
             guard.drain();
             let got = peer.join().expect("peer").expect("read to our close");
             assert!(
-                is_the_whole_queue(&got),
+                is_the_whole_queue(&got, held),
                 "{stall:?}: {} bytes arrived",
                 got.len()
             );
@@ -2560,7 +2576,8 @@ mod tests {
             SendStallOwner::PumpSinceProgress,
             SendStallOwner::Caller,
         ] {
-            let (_lease, mut writer, guard, _peer) = pumped(Duration::from_millis(200), stall, 1);
+            let (_lease, mut writer, guard, _peer) =
+                pumped(stalled_pair().0, Duration::from_millis(200), stall, 1);
             in_budget("a slot", writer.write_all(&vec![0u8; WRITE_PIECE]))
                 .await
                 .expect("queued");

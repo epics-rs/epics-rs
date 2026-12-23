@@ -46,11 +46,44 @@
 //! *not* happen" used to be on it, and it was the one case where a duration
 //! could never be evidence — see [`barrier`].
 
-use std::time::Duration;
+use std::io::{ErrorKind, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
 
 /// Half of nextest's shortest terminate-after (30 s × 4 = 120 s) — see the
 /// module docs for the derivation and for what deliberately does not use it.
 pub const FACT_BUDGET: Duration = Duration::from_secs(60);
+
+/// Write to `sock` until the kernel refuses, and return how many bytes its peer
+/// now has to read before what is sent next. Leaves `sock` blocking.
+///
+/// A stall is a fact to make, not one to infer from a size: the macOS and
+/// Windows kernels take more for a peer that reads nothing than any buffer size
+/// a test asks for. A refusal counts once it has stood for 50 ms, since bytes
+/// still on their way to the peer make room after it.
+pub fn fill_until_refused(sock: &TcpStream) -> usize {
+    sock.set_nonblocking(true).expect("nonblocking");
+    let block = [0xEE; 64 * 1024];
+    let mut held = 0;
+    let mut refused: Option<Instant> = None;
+    while refused.is_none_or(|since| since.elapsed() < Duration::from_millis(50)) {
+        match (&*sock).write(&block) {
+            Ok(taken) => {
+                held += taken;
+                refused = None;
+                assert!(held < 256 << 20, "{held} bytes and no refusal");
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                refused.get_or_insert_with(Instant::now);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => panic!("filling the socket: {e}"),
+        }
+    }
+    sock.set_nonblocking(false).expect("blocking");
+    held
+}
 
 /// Absence closes on a causal barrier, never on a window.
 ///

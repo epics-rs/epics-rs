@@ -52,6 +52,12 @@ server runs without TLS, as if no keychain were named, and logs one warning.
 The same file is an error when `EPICS_PVAS_TLS_KEYCHAIN` names it or the server
 options say `client_cert=require`.
 
+A server needs a root CA in its keychain to ask clients for a certificate.
+Without one it serves TLS and asks none, or, with `client_cert=require`, serves
+plaintext; `client_cert=require` without a keychain does the same. An error on
+the console says so. With `disable_plaintext=true` a server that would serve
+plaintext does not start.
+
 A client does likewise when the file loads but has no root CA to verify a server
 with, and `EPICS_PVA_TLS_CA_KEYCHAIN` names none. That variable is for root CAs
 alone, so a file without one is an error there.

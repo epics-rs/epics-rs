@@ -36,7 +36,8 @@ pub struct TlsConfigError(PathBuf);
 /// `Ok(None)` when the environment names no server keychain, an error when it
 /// does. A shared `EPICS_PVA_TLS_KEYCHAIN` is an error only where the server
 /// options say `client_cert=require` or `disable_plaintext=true`, or cannot be
-/// read, and a warning else.
+/// read, and a warning else. `client_cert=require` without a keychain is an
+/// error on the console.
 pub fn load_server_config() -> Result<Option<TlsServerConfig>, TlsConfigError> {
     let options = ServerTlsOptions::from_env().unwrap_or(ServerTlsOptions {
         require_client_cert: Some(true),
@@ -51,6 +52,7 @@ pub(crate) fn load_server_config_with(
     options: ServerTlsOptions,
 ) -> Result<Option<TlsServerConfig>, TlsConfigError> {
     let Some((keychain, variable)) = env::server_tls_keychain_and_variable() else {
+        super::no_keychain_to_require_with(options);
         return Ok(None);
     };
     let asks_for_tls =
@@ -127,5 +129,17 @@ mod tests {
         refused(load_server_config().unwrap_err());
         set("EPICS_PVAS_TLS_KEYCHAIN", "");
         assert!(load_server_config().unwrap().is_none());
+
+        for (options, lines) in [("client_cert=require", 1), ("client_cert=optional", 0)] {
+            set("EPICS_PVAS_TLS_OPTIONS", options);
+            let errlog = ErrlogCapture::start();
+            assert!(load_server_config().unwrap().is_none());
+            let said = errlog.finish();
+            assert_eq!(said.len(), lines, "{said:?}");
+            for line in said {
+                assert!(line.contains("no client is asked for a certificate"));
+                assert!(line.contains("no keychain is named"), "{line}");
+            }
+        }
     }
 }

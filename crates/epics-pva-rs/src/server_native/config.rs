@@ -591,9 +591,10 @@ impl PvaServerConfig {
     /// A keychain that is named but cannot be loaded is an error, where pvxs
     /// goes on in plaintext. So do we only on a shared
     /// `EPICS_PVA_TLS_KEYCHAIN` that is fit for clients alone, with a warning,
-    /// and on a certificate that has expired, with an error on the console
-    /// ([`crate::auth::load_server_config`]). A TLS option whose value cannot
-    /// be read is an error too.
+    /// and, with an error on the console, on a certificate that has expired and
+    /// on `client_cert=require` where the keychain has no root CA, or none is
+    /// named ([`crate::auth::load_server_config`]). A TLS option whose value
+    /// cannot be read is an error too.
     ///
     /// A shared keychain that cannot be loaded is an error here only where the
     /// options, or a `tls` set by hand, ask for TLS. Else it is one of the start
@@ -1260,6 +1261,112 @@ mod tests {
     #[test]
     fn an_expired_certificate_of_the_host_is_not_served() {
         an_expired_certificate_is_not_served("EPICS_PVA_TLS_KEYCHAIN");
+    }
+
+    /// `client_cert=require` that cannot be kept: the server starts without
+    /// TLS and says so, or not at all where nobody gets in without TLS.
+    #[cfg(feature = "tls")]
+    fn required_in_vain(why: &str) {
+        for options in [
+            "client_cert=require",
+            "client_cert=require disable_plaintext=no",
+        ] {
+            // SAFETY: no other thread of this process reads the environment.
+            unsafe { own_process::set_in_own_process("EPICS_PVAS_TLS_OPTIONS", options) };
+            let said = epics_base_rs::runtime::log::ErrlogCapture::start();
+            let config = PvaServerConfig::isolated().with_env().unwrap();
+            let said = said.finish();
+            let [line] = &said[..] else {
+                panic!("{said:?}")
+            };
+            assert!(line.contains("Disabled for server"), "{line}");
+            assert!(line.contains("no client is asked for a certificate"));
+            assert!(line.contains("client_cert=require, but "), "{line}");
+            assert!(line.contains(why), "{line}");
+            assert!(config.tls.is_none());
+            all_serve(start_tokio(&config));
+            all_serve(start_plain(&config));
+        }
+        // SAFETY: as above.
+        let set = |options| unsafe {
+            own_process::set_in_own_process("EPICS_PVAS_TLS_OPTIONS", options);
+        };
+        for (options, disable_plaintext) in [
+            ("client_cert=require disable_plaintext=true", false),
+            ("client_cert=require", true),
+        ] {
+            set(options);
+            let said = epics_base_rs::runtime::log::ErrlogCapture::start();
+            let tls_only = PvaServerConfig {
+                disable_plaintext,
+                ..PvaServerConfig::isolated()
+            };
+            match tls_only.with_env() {
+                Ok(config) => no_server_starts(&config),
+                Err(e) => assert!(e.to_string().contains(why), "{e}"),
+            }
+            assert_eq!(said.finish(), [""; 0]);
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn requiring_client_certificates_without_a_keychain_is_an_error_on_the_console() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_TLS_KEYCHAIN", None::<&str>),
+            ("EPICS_PVA_TLS_KEYCHAIN", None),
+            ("EPICS_PVA_TLS_DISABLE", None),
+        ]) {
+            return;
+        }
+        required_in_vain("no keychain is named");
+        // SAFETY: no other thread of this process reads the environment.
+        let set = |variable, value| unsafe { own_process::set_in_own_process(variable, value) };
+        set("EPICS_PVA_TLS_KEYCHAIN", "/no-such-dir/host.p12");
+        set("EPICS_PVAS_TLS_KEYCHAIN", "");
+        required_in_vain("no keychain is named");
+        set("EPICS_PVA_TLS_DISABLE", "YES");
+        required_in_vain("EPICS_PVA_TLS_DISABLE");
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn requiring_client_certificates_without_a_root_ca_serves_no_tls() {
+        let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+            return;
+        };
+        for variable in ["EPICS_PVA_TLS_KEYCHAIN", "EPICS_PVAS_TLS_KEYCHAIN"] {
+            with_keychain(&dir, &server_identity(), variable);
+            required_in_vain("keychain.pem\" has no root CA certificate");
+            // SAFETY: no other thread of this process reads the environment.
+            unsafe { own_process::set_in_own_process("EPICS_PVAS_TLS_OPTIONS", "") };
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_keychain_without_a_root_ca_is_served_and_asks_no_client() {
+        let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+            return;
+        };
+        let site = Party::root("Site Root");
+        let pems = keychain_of(&site.leaf("ioc"), &[]);
+        for variable in ["EPICS_PVA_TLS_KEYCHAIN", "EPICS_PVAS_TLS_KEYCHAIN"] {
+            for options in ["", "client_cert=optional", "disable_plaintext=true"] {
+                // SAFETY: no other thread of this process reads the environment.
+                unsafe { own_process::set_in_own_process("EPICS_PVAS_TLS_OPTIONS", options) };
+                let said = epics_base_rs::runtime::log::ErrlogCapture::start();
+                let config = with_keychain(&dir, &pems, variable);
+                let said = said.finish();
+                let [line] = &said[..] else {
+                    panic!("{said:?}")
+                };
+                assert!(line.contains("No client is asked for a certificate"));
+                assert!(line.contains("keychain.pem\" has no root CA certificate"));
+                assert!(takes(config.tls.as_deref().unwrap(), &site, None));
+                all_serve(start_tokio(&config));
+            }
+        }
     }
 
     /// As on a board that starts before its clock is set.

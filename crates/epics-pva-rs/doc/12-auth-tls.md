@@ -117,6 +117,21 @@ client's: `load_server_config()` logs a warning and gives `Ok(None)`, and the
 server runs without TLS. In `EPICS_PVAS_TLS_KEYCHAIN`, or with
 `client_cert=require`, it is an error.
 
+A server asks its clients for a certificate only if it has a root CA to verify
+them with. If neither its keychain nor a `tls` set in code gives one, it starts,
+as pvxs does, and an error on the console says that no client is asked for a
+certificate, and why:
+
+- The keychain has no root CA: the server serves TLS to clients without a
+  certificate, and access rules that need one never match. pvxs serves plaintext
+  then.
+- `client_cert=require`, and the keychain has no root CA: the server serves
+  plaintext, because TLS would let in the clients that `require` keeps out.
+- `client_cert=require`, and no keychain is named, or `EPICS_PVA_TLS_DISABLE` is
+  on: the server serves plaintext.
+
+With `disable_plaintext=true` the last two do not start.
+
 `load_client_config()` does the same for an `EPICS_PVA_TLS_KEYCHAIN` that
 loads but leaves the client without a root CA to verify a server with: one
 warning, and a client without TLS. With a root, but a certificate of its own
@@ -205,8 +220,10 @@ inserted, dropped, changed or swapped with their neighbour, turn a part of it
 into the name, or if `plain` is in it. Options are separated by whitespace:
 `a=b,disable_plaintext=true` is one option, and is refused. `client_cert` and
 `disable_plaintext` are thus in force where they are written, or the server does
-not start. pvxs logs and ignores both kinds. Any other unknown option is logged
-and ignored here too, so that a newer pvxs's options do not stop this server.
+not start, or the console says why it asks no client for a certificate
+([Loading](#loading)). pvxs logs and ignores both kinds. Any other unknown option
+is logged and ignored here too, so that a newer pvxs's options do not stop this
+server.
 
 ## Threading
 

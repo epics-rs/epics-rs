@@ -126,6 +126,10 @@ pub enum TlsConfigError {
     Rustls(#[from] rustls::Error),
     #[error("verifier error: {0}")]
     Verifier(String),
+    /// What `client_cert` says of clients needs a root CA to verify them with,
+    /// and there is none.
+    #[error("{0}")]
+    NoRootCa(String),
     /// PKCS#12 keychain failed to parse or decrypt. Most commonly a
     /// wrong/missing `EPICS_PVA*_TLS_KEYCHAIN_PASSWORD`, or a MAC or bag
     /// encryption the [module](self) does not list.
@@ -300,6 +304,11 @@ fn crypto_provider() -> Arc<CryptoProvider> {
 /// server can use, unless the options say `client_cert=require`; and, with an
 /// error on the console, for a certificate from either variable that has
 /// expired, unless they say that or `disable_plaintext=true`.
+///
+/// Where no client will be asked for a certificate, though a keychain is named
+/// or the options say `client_cert=require`, an error on the console says why.
+/// `require` without a keychain gives `Ok(None)`, and so it does with one that
+/// has no root CA, unless the options say `disable_plaintext=true` too.
 pub fn load_server_config() -> Result<Option<TlsServerConfig>, TlsConfigError> {
     let options = ServerTlsOptions::from_env().map_err(TlsConfigError::Verifier)?;
     load_server_config_with(None, options, options)
@@ -339,6 +348,9 @@ fn load_server_keychain(
     // server configured with the shared keychain with TLS silently disabled.
     // `$(VAR)` is expanded inside the helper (PVA-466 parity).
     let Some((keychain, variable)) = crate::config::env::server_tls_keychain_and_variable() else {
+        if in_code.is_none() {
+            super::no_keychain_to_require_with(options);
+        }
         return Ok(None);
     };
     let (path, password) =
@@ -371,6 +383,13 @@ fn load_server_keychain(
                 pvxs_log::Level::Err,
                 format_args!("Unable to setup TLS.  Disabled for server : {e}"),
             );
+            Ok(None)
+        }
+        // As pvxs, and never TLS that lets in whom `require` keeps out.
+        Err(e @ TlsConfigError::NoRootCa(_))
+            if in_code.is_none() && options.disable_plaintext != Some(true) =>
+        {
+            super::requires_in_vain(&e);
             Ok(None)
         }
         loaded => loaded.map(Some),
@@ -439,7 +458,7 @@ fn serve(
             config
         }
         _ if trust_roots.is_empty() && required != require_client_cert => {
-            return Err(TlsConfigError::Verifier(format!("{option}, but {no_root}")));
+            return Err(TlsConfigError::NoRootCa(format!("{option}, but {no_root}")));
         }
         _ => {
             let provider = provider_of(in_code);
@@ -465,6 +484,12 @@ fn serve(
                          {option}, against {} root CA(s)",
                         trust_roots.len()
                     ),
+                );
+            } else if trust_roots.is_empty() {
+                pvxs_log::log(
+                    pvxs_log::SERVER_SETUP,
+                    pvxs_log::Level::Err,
+                    format_args!("No client is asked for a certificate : {no_root}"),
                 );
             }
             config
@@ -3436,7 +3461,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn requiring_client_certificates_without_a_root_is_refused() {
+    fn requiring_client_certificates_without_a_root_is_no_server_config() {
         let site = Party::root("Site Root");
         let issuing = site.intermediate("Site Issuing CA");
         let own = issuing.leaf("our-server");
@@ -3445,6 +3470,39 @@ pub(crate) mod tests {
                 panic!("no client could ever connect");
             };
             assert!(err.to_string().contains("no root CA certificate"), "{err}");
+        }
+    }
+
+    const NO_CLIENT_IS_ASKED: &str = "No client is asked for a certificate : ";
+
+    /// The one line on the console says it and names the file, unless the
+    /// clients are asked.
+    #[test]
+    fn a_server_that_asks_no_client_for_a_certificate_says_so() {
+        let site = Party::root("Site Root");
+        let issuing = site.intermediate("Site Issuing CA");
+        let own = issuing.leaf("our-server");
+        let alone = Party::self_signed(named("alone", rcgen::IsCa::ExplicitNoCa));
+        let why_none = "CN=Site Issuing CA is a CA certificate signed by CN=Site Root";
+        for (own, others, asked, why) in [
+            (&own, &[&issuing, &site][..], true, ""),
+            (&own, &[&issuing], false, why_none),
+            (&own, &[], false, ""),
+            (&alone, &[], false, ""),
+        ] {
+            for (_dir, path) in keychains(own, others) {
+                let said = epics_base_rs::runtime::log::ErrlogCapture::start();
+                let server = server_config(&path, None, false).unwrap();
+                let said = said.finish();
+                assert_eq!(server.trust_roots.is_empty(), !asked);
+                assert_eq!(said.len(), usize::from(!asked), "{said:?}");
+                for line in said {
+                    assert!(line.contains(NO_CLIENT_IS_ASKED), "{line}");
+                    assert!(line.contains(path.to_str().unwrap()), "{line}");
+                    assert!(line.contains("no root CA certificate"), "{line}");
+                    assert!(line.contains(why), "{line}");
+                }
+            }
         }
     }
 
@@ -3555,7 +3613,7 @@ pub(crate) mod tests {
             }
         }
         let mut said = said.finish();
-        said.retain(|line| !line.contains("CN=peer"));
+        said.retain(|line| !line.contains("CN=peer") && !line.contains(NO_CLIENT_IS_ASKED));
         said
     }
 
@@ -4021,7 +4079,8 @@ pub(crate) mod tests {
                 handshake(&server.config, client_of(&leaf, &other.leaf("peer"), &[])).unwrap();
             }
         }
-        let said = said.finish();
+        let mut said = said.finish();
+        said.retain(|line| !line.contains(NO_CLIENT_IS_ASKED));
         assert!(said.is_empty(), "{said:?}");
     }
 

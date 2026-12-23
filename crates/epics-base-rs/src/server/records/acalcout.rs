@@ -97,8 +97,9 @@
 use crate::error::{CaError, CaResult};
 use crate::server::record::{CycleCell, CycleValue};
 use crate::server::record::{
-    CycleMarks, CyclePostMask, InputFetchPolicy, InputLinkRequest, LinkReadAs, LinkType, OutTarget,
-    ProcessAction, ProcessOutcome, Record, RecordProcessResult,
+    CycleMarks, CyclePostMask, DbLinkType, InputFetchPolicy, InputLinkRequest, LinkFieldType,
+    LinkReadAs, LinkType, OutTarget, ProcessAction, ProcessOutcome, Record, RecordProcessResult,
+    parse_link_field,
 };
 use crate::server::record::{RecordFields, record_impl};
 use crate::types::{EpicsValue, PvString};
@@ -108,8 +109,8 @@ use crate::calc::{ArrayInputs, Rpcl, acalc_eval};
 // `LINK_CON` (= 3, the `Constant` link-status index) is the value C
 // `init_record` writes for an unconfigured link; shared with `calcout`.
 use super::link_status::{
-    CheckBand, LINK_CON, LINK_EXT_OK, LINK_LOC, LinkCheck, LinkCheckSpec, LinkCheckState, LinkRole,
-    LinkRule, LinkStatusGen, LinkStatusPosts, post_link_status,
+    CheckBand, LINK_CON, LINK_EXT_NC, LINK_EXT_OK, LINK_LOC, LinkCheck, LinkCheckSpec,
+    LinkCheckState, LinkRole, LinkRule, LinkStatusGen, LinkStatusPosts, post_link_status,
 };
 use crate::server::database::AsyncDbHandle;
 use crate::server::recgbl::PutReport;
@@ -2411,6 +2412,9 @@ impl Record for AcalcoutRecord {
     /// value, no LINK alarm, no gate. A link it does read fails as a scalar
     /// one does (`:1098-1099`).
     ///
+    /// A JSON link that is down is read all the same, for the alarm: C's
+    /// `checkLinks` never finds one connected, so it has no skip to keep.
+    ///
     /// Inside that gate and ahead of `dbGetLink`, C allocates the array field
     /// and the shared PAA compare buffer (`:1082-1094`), so a read that then
     /// fails has still paid for both. This answer is that seam: the fetch
@@ -2421,18 +2425,24 @@ impl Record for AcalcoutRecord {
         let Some(i) = Self::ina_index(link_field) else {
             return InputLinkRequest::As(LinkReadAs::Native);
         };
-        match self.link_status[ACALCOUT_NUMERIC_INPUTS + i] {
-            LINK_EXT_OK | LINK_LOC => {
-                // No post or PMEM here: `monitor()`'s tail closes the cycle.
-                self.mem.allocate(ArrayBuf::Arr(i), self.nelm);
-                self.mem.allocate(ArrayBuf::Paa, self.nelm);
-                InputLinkRequest::As(LinkReadAs::Array {
-                    dbr: crate::types::DbFieldType::Double,
-                    n_request: self.num_elements(),
-                })
+        let read = match self.link_status[ACALCOUT_NUMERIC_INPUTS + i] {
+            LINK_EXT_OK | LINK_LOC => true,
+            LINK_EXT_NC => {
+                parse_link_field(self.ina_links[i].as_bytes(), LinkFieldType::In).db_link_type()
+                    == DbLinkType::JsonLink
             }
-            _ => InputLinkRequest::NotRead,
+            _ => false,
+        };
+        if !read {
+            return InputLinkRequest::NotRead;
         }
+        // No post or PMEM here: `monitor()`'s tail closes the cycle.
+        self.mem.allocate(ArrayBuf::Arr(i), self.nelm);
+        self.mem.allocate(ArrayBuf::Paa, self.nelm);
+        InputLinkRequest::As(LinkReadAs::Array {
+            dbr: crate::types::DbFieldType::Double,
+            n_request: self.num_elements(),
+        })
     }
 
     /// The request above reads IAAV..ILLV and NUSE.

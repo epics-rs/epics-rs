@@ -49,6 +49,7 @@ record(transform, "T") { field(INPA, {pva:"X"}) }
 record(sseq, "Q") { field(DOL1, {pva:"X"}) field(LNK1, {pva:"X"}) }
 record(acalcout, "AC") { field(NELM, "4") field(CALC, "SUM(AA)") field(INAA, {calc:{expr:"5"}}) }
 record(acalcout, "AS") { field(NELM, "4") field(CALC, "SUM(AA)") field(INAA, {state:"jls"}) }
+record(acalcout, "AB") { field(NELM, "4") field(CALC, "SUM(AA)+7") field(INAA, "{b}w") }
 record(scalcout, "SK") { field(CALC, "A") }
 record(transform, "TK") { }
 "#;
@@ -128,7 +129,7 @@ async fn acalcout_reads_a_connected_pva_array_link() {
     process(&db, "A").await;
     assert_eq!(read(&db, "A.VAL"), 10.0);
 
-    // Down, the link is skipped as a CA link is: AA keeps its last value.
+    // Down, its read fails: AA keeps its last value.
     pva.connected.store(false, Ordering::Relaxed);
     process(&db, "A").await;
     settled(&db, "A.IAAV", EXT_NC).await;
@@ -173,4 +174,44 @@ async fn a_calc_link_connected_when_put_follows_a_later_drop() {
             epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
         }
     }
+}
+
+/// A CA array link that is down is skipped without an alarm
+/// (`aCalcoutRecord.c:1078`); C never reads a JSON one there, and its failed
+/// read is the only sign that AA is old.
+#[epics_macros_rs::epics_test]
+async fn a_json_array_link_that_is_down_raises_its_link_alarm() {
+    let (db, pva) = build(true).await;
+    let link = r#"{calc:{expr:"A",args:[{pva:"X"}]}}"#;
+    db.put_record_field_from_ca_no_notify("AC", "INAA", EpicsValue::String(link.into()))
+        .await
+        .unwrap();
+    settled(&db, "A.IAAV", EXT_OK).await;
+    for rec in ["A", "AC"] {
+        process(&db, rec).await;
+        assert_eq!(read(&db, &format!("{rec}.SEVR")), 0.0, "{rec}");
+    }
+    pva.connected.store(false, Ordering::Relaxed);
+    for rec in ["A", "AC"] {
+        for _ in 0..2 {
+            process(&db, rec).await;
+            assert_eq!(read(&db, &format!("{rec}.SEVR")), 3.0, "{rec}");
+            assert_eq!(read(&db, &format!("{rec}.IAAV")), EXT_NC, "{rec}");
+        }
+    }
+    pva.connected.store(true, Ordering::Relaxed);
+    for rec in ["A", "AC"] {
+        process(&db, rec).await;
+        assert_eq!(read(&db, &format!("{rec}.SEVR")), 0.0, "{rec}");
+    }
+}
+
+/// C takes a link for JSON by both of its braces (`dbStaticLib.c:2280-2287`).
+#[epics_macros_rs::epics_test]
+async fn a_ca_array_link_named_in_braces_is_skipped_while_it_is_down() {
+    let (db, _pva) = build(false).await;
+    assert_eq!(read(&db, "AB.IAAV"), EXT_NC);
+    process(&db, "AB").await;
+    assert_eq!(read(&db, "AB.SEVR"), 0.0);
+    assert_eq!(read(&db, "AB.VAL"), 7.0);
 }

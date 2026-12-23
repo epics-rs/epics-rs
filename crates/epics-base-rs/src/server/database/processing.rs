@@ -14224,7 +14224,7 @@ mod input_link_texts_tests {
             texts
                 .link_at(Some(1), &instance, "INPB")
                 .map(|l| pvname(&l)),
-            Some("SRC:ONE".to_string()),
+            Some("SRC:ONE.VAL".to_string()),
             "slot 1 is INPB, and an unread list must not answer it itself"
         );
         assert!(texts.link_at(Some(0), &instance, "INPA").is_none());
@@ -14243,7 +14243,7 @@ mod input_link_texts_tests {
             texts
                 .link_at(Some(1), &instance, "INPB")
                 .map(|l| pvname(&l)),
-            Some("SRC:ONE".to_string())
+            Some("SRC:ONE.VAL".to_string())
         );
         assert!(!texts.is_set(0), "INPA is unwired");
         assert!(!texts.is_set(links.len() - 1), "the last is too");
@@ -14304,12 +14304,12 @@ mod input_link_texts_tests {
             texts
                 .link_at(Some(1), &instance, "INPB")
                 .map(|l| pvname(&l)),
-            Some("SRC:TWO".to_string()),
+            Some("SRC:TWO.VAL".to_string()),
             "a stale cache entry is not handed out"
         );
         assert_eq!(
             parse(&mut instance).map(|l| pvname(&l)),
-            Some("SRC:TWO".to_string())
+            Some("SRC:TWO.VAL".to_string())
         );
         put(&mut instance, "");
         assert!(

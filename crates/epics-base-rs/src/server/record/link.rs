@@ -1522,8 +1522,7 @@ pub struct DbLink {
     /// Whether [`Self::target`] addresses `VAL`, whose local name is the
     /// record's own and so cannot be a simple PV shadowing the field.
     target_is_val: bool,
-    /// [`Self::pvname`], assembled once: a target that is not local is read
-    /// through it every cycle.
+    /// See [`Self::pvname`].
     pvname: crate::types::RecordName,
     /// The link field's type, which [`Self::ca_view`] takes its `pvlOptFWD`
     /// from (`dbLink.c:131-136`). Not part of the link's identity: the same
@@ -1536,15 +1535,6 @@ pub struct DbLink {
     /// link resolved to, so a read does no name work. Not part of the link's
     /// identity — a clone starts empty and equality ignores it.
     addr: DbAddrCell,
-}
-
-/// `record` for a default-`VAL` split, `record.FIELD` otherwise.
-fn reassemble<'a>(record: &'a [u8], field: &str) -> std::borrow::Cow<'a, [u8]> {
-    if field == "VAL" {
-        std::borrow::Cow::Borrowed(record)
-    } else {
-        std::borrow::Cow::Owned([record, b".", field.as_bytes()].concat())
-    }
 }
 
 /// What a [`DbLink`]'s target name answers at one name-map revision.
@@ -1962,20 +1952,14 @@ impl DbLink {
         monitor_switch: MonitorSwitch,
         ftype: LinkFieldType,
     ) -> Self {
-        let pvname = pvname.as_ref();
-        let (record, field) = match split_record_field(pvname) {
-            Some((record, field)) => (record, field),
-            None => (pvname, "VAL".to_string()),
+        let pvname = crate::types::RecordName::from(pvname.as_ref());
+        let (record, field) = match split_record_field(&pvname) {
+            Some((record, field)) => (record.into(), field),
+            None => (pvname.clone(), "VAL".to_string()),
         };
-        let record = crate::types::RecordName::from(record);
-        // From the REASSEMBLED name, not the caller's: `src.VAL` and `src`
-        // split alike but are not the same `record_path`, and `pvname` is
-        // what every reader of this link addresses.
-        let pvname: crate::types::RecordName = match reassemble(&record, &field) {
-            std::borrow::Cow::Borrowed(_) => record.clone(),
-            std::borrow::Cow::Owned(name) => name.into(),
-        };
-        let channel = crate::server::database::filters::parse_channel_name(&pvname);
+        // `src.VAL` and `src` are one address, whose `record_path` is `src`.
+        let address = if field == "VAL" { &record } else { &pvname };
+        let channel = crate::server::database::filters::parse_channel_name(address);
         let target_is_val = channel.field == "VAL";
         Self {
             record,
@@ -1991,17 +1975,13 @@ impl DbLink {
         }
     }
 
-    /// The UNSPLIT name, verbatim: `record` for a default-`VAL` link,
-    /// `record.FIELD` otherwise.
+    /// The name as the link's text spells it, `.VAL` included.
     ///
     /// This is the string C keeps in `plink->value.pv_link.pvname` and hands
     /// to `dbChannelCreate` (`dbDbLink.c:94`) and, when that fails, to
-    /// `dbCaAddLink` (`dbLink.c:128`) — so the DB-link target name and the
-    /// CA channel name a non-local target falls through to are the same
-    /// string by construction, not by two sites agreeing to build it alike.
-    /// Ask for it when the CA/PVA boundary is what you are feeding, or when
-    /// you want a per-link identity; ask [`Self::target`] for anything that
-    /// resolves against this IOC's record map.
+    /// `dbCaAddLink` (`dbLink.c:128`). Ask for it when the CA/PVA boundary is
+    /// what you are feeding; ask [`Self::target`] for anything that resolves
+    /// against this IOC's record map.
     pub fn pvname(&self) -> &crate::types::RecordName {
         &self.pvname
     }
@@ -4945,10 +4925,8 @@ fn parse_name_link(s: &[u8], ftype: LinkFieldType) -> ParsedLink {
 /// through to CA.
 ///
 /// Returns `None` when there is no `.` or the remainder is not a field name,
-/// which is C's "absent field name" case (the link addresses `VAL`). Keeping
-/// the whole string as the record name in that case is also what preserves a
-/// dotted *remote* PV name (`OTHER:PV.1:X`) for the CA-link fallback, which
-/// reconstructs the channel name from `record`/`field`.
+/// which is C's "absent field name" case (the link addresses `VAL`): the
+/// whole string is then the record name.
 fn split_record_field(link_part: &[u8]) -> Option<(&[u8], String)> {
     let dot = link_part.iter().position(|&b| b == b'.')?;
     let (rec, field) = (&link_part[..dot], &link_part[dot + 1..]);

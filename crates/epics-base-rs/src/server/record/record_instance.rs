@@ -14594,9 +14594,9 @@ mod metadata_tests {
         put_siol(&mut inst, "SRC.VAL");
         let first = inst.sim_link(SimLink::Siol).clone();
         assert!(Arc::ptr_eq(&first, inst.sim_link(SimLink::Siol)));
-        assert_eq!(db_link(&first).pvname(), "SRC");
+        assert_eq!(db_link(&first).pvname(), "SRC.VAL");
         put_siol(&mut inst, "OTHER.VAL");
-        assert_eq!(db_link(inst.sim_link(SimLink::Siol)).pvname(), "OTHER");
+        assert_eq!(db_link(inst.sim_link(SimLink::Siol)).pvname(), "OTHER.VAL");
     }
 
     /// SIOL's CP survives as `DBF_INLINK` (ai) and is discarded as

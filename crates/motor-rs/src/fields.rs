@@ -369,6 +369,9 @@ pub struct LinkFields {
     pub rlnk: PvString,
     pub stoo: PvString,
     pub dinp: PvString,
+    /// `menuYesNo`: a move DINP reports that is not the record's own is
+    /// ignored.
+    pub lock: i16,
     pub rinp: PvString,
     pub init: PvString,
     pub prem: PvString,

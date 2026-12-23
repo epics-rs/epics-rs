@@ -240,8 +240,10 @@ impl MultiTenantPvaGatewayBuilder {
     /// access control. The control/diagnostic source stays unwrapped
     /// (its PVs are read-only diagnostics).
     ///
-    /// `acl: None` ⇒ permissive; `audit: None` ⇒ no audit. Panics if
-    /// called before any [`Self::add_downstream`].
+    /// `acl: None` ⇒ permissive; `audit: None` ⇒ no audit. A sink is
+    /// handed every PUT, and the other operations it
+    /// [opts into](AuditSink::audits). Panics if called before any
+    /// [`Self::add_downstream`].
     pub fn downstream_access(
         mut self,
         acl: Option<AclConfig>,
@@ -544,7 +546,7 @@ impl MultiTenantPvaGatewayBuilder {
                     })?;
             }
             if let (Some(status), Some(prefix)) = (&status, &ds.status_prefix) {
-                for (name, source) in status.sources(prefix, &policy, ds.read_only, reactor) {
+                for (name, source) in status.sources(prefix, &policy, ds.read_only) {
                     composite.add_source(name, source, -100).map_err(|e| {
                         GwError::Other(format!(
                             "downstream '{}' status source registration: {e}",

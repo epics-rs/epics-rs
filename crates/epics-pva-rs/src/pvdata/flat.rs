@@ -7,8 +7,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use super::encode::{default_value_for, encode_pv_field};
-use super::{FieldDesc, PvField, PvStructure, value_matches_descriptor};
+use super::encode::{EncodeError, default_value_for, encode_pv_field};
+use super::value_check::Pairing;
+use super::{FieldDesc, PvField, PvStructure};
 use crate::proto::{BitSet, ByteOrder};
 
 struct Node {
@@ -19,8 +20,8 @@ struct Node {
     size: usize,
     /// Structure id of a structure node.
     id: String,
-    /// Member name in the parent; empty at the root.
-    name: String,
+    /// The name and index of each member of a structure node.
+    members: Vec<(String, usize)>,
 }
 
 /// The layout of one descriptor, shared by every [`FlatValue`] of it.
@@ -48,7 +49,6 @@ impl FlatType {
     pub fn new(desc: Arc<FieldDesc>) -> Arc<Self> {
         fn walk(
             d: &FieldDesc,
-            name: &str,
             path: &str,
             nodes: &mut Vec<Node>,
             lookup: &mut HashMap<String, usize>,
@@ -65,23 +65,26 @@ impl FlatType {
                 leaf,
                 size: 1,
                 id,
-                name: name.to_owned(),
+                members: Vec::new(),
             });
             if let FieldDesc::Structure { fields, .. } = d {
+                let mut members = Vec::with_capacity(fields.len());
                 for (n, c) in fields.iter() {
                     let p = if path.is_empty() {
                         n.clone()
                     } else {
                         format!("{path}.{n}")
                     };
-                    walk(c, n, &p, nodes, lookup);
+                    members.push((n.clone(), nodes.len()));
+                    walk(c, &p, nodes, lookup);
                 }
+                nodes[at].members = members;
             }
             nodes[at].size = nodes.len() - at;
         }
         let mut nodes = Vec::new();
         let mut lookup = HashMap::new();
-        walk(&desc, "", "", &mut nodes, &mut lookup);
+        walk(&desc, "", &mut nodes, &mut lookup);
         let defaults = nodes
             .iter()
             .map(|n| n.leaf.as_ref().map_or(PvField::Null, default_value_for))
@@ -132,20 +135,14 @@ impl FlatType {
         let FieldDesc::Structure { struct_id, fields } = desc else {
             return false;
         };
-        let mut children = 0;
-        let mut child = bit + 1;
-        while child < bit + node.size {
-            let name = &self.nodes[child].name;
-            let Some((_, sub)) = fields.iter().find(|(n, _)| n == name) else {
-                return false;
-            };
-            if !self.admits(child, sub) {
-                return false;
-            }
-            children += 1;
-            child += self.nodes[child].size;
-        }
-        *struct_id == node.id && children == fields.len()
+        let mut pairing = Pairing::default();
+        *struct_id == node.id
+            && fields.len() == node.members.len()
+            && (0..fields.len()).all(|i| {
+                pairing
+                    .find(&node.members, i, fields)
+                    .is_some_and(|at| self.admits(node.members[i].1, &fields[at].1))
+            })
     }
 
     /// The node at a dotted path; the empty path is the root.
@@ -269,7 +266,7 @@ impl FlatValue {
 
     /// Assign the node at `bit` from a value of its shape, leaving the marks
     /// as they are: a leaf takes `value` whole, a structure a structure of
-    /// its id with exactly its members, each assigned to the child of that
+    /// its id with exactly its members, each assigned to the child of its
     /// name. Returns `false`, the node partly assigned, when the server's
     /// tree gate would refuse `value` at that node for its shape.
     pub fn assign(&mut self, bit: usize, value: PvField) -> bool {
@@ -284,22 +281,16 @@ impl FlatValue {
             let PvField::Structure(mut s) = value else {
                 return false;
             };
-            if s.struct_id != node.id {
+            if s.struct_id != node.id || s.fields.len() != node.members.len() {
                 return false;
             }
-            let mut child = bit + 1;
-            while child < bit + node.size {
-                let name = &ty.nodes[child].name;
-                let Some(at) = s.fields.iter().position(|(n, _)| n == name) else {
-                    return false;
-                };
-                let (_, v) = s.fields.swap_remove(at);
-                if !assign_at(ty, slots, child, v) {
-                    return false;
-                }
-                child += ty.nodes[child].size;
-            }
-            s.fields.is_empty()
+            let mut pairing = Pairing::default();
+            (0..node.members.len()).all(|i| {
+                pairing.find(&node.members, i, &s.fields).is_some_and(|at| {
+                    let value = std::mem::replace(&mut s.fields[at].1, PvField::Null);
+                    assign_at(ty, slots, node.members[i].1, value)
+                })
+            })
         }
         assign_at(&self.ty, &mut self.slots, bit, value)
     }
@@ -324,15 +315,12 @@ impl FlatValue {
         if node.leaf.is_some() {
             return self.slots[i].clone();
         }
-        let mut fields = Vec::new();
-        let mut j = i + 1;
-        while j < i + node.size {
-            fields.push((self.ty.nodes[j].name.clone(), self.tree_at(j)));
-            j += self.ty.nodes[j].size;
-        }
+        let members = node.members.iter();
         PvField::Structure(PvStructure {
             struct_id: node.id.clone(),
-            fields,
+            fields: members
+                .map(|(name, at)| (name.clone(), self.tree_at(*at)))
+                .collect(),
         })
     }
 
@@ -355,16 +343,10 @@ impl FlatValue {
         self.slot_mut(i)
     }
 
-    /// Whether the server's tree gate,
-    /// [`value_matches_descriptor`]`(&self.to_tree(), desc)`, admits this
-    /// value: its type lays `desc` out and every leaf meets its descriptor.
-    pub(crate) fn fits(&self, desc: &Arc<FieldDesc>) -> bool {
+    /// Whether this value's type lays `desc` out, so that its changed bits
+    /// and slots are `desc`'s.
+    pub(crate) fn lays_out(&self, desc: &Arc<FieldDesc>) -> bool {
         self.ty.describes(desc)
-            && self.ty.nodes.iter().zip(&self.slots).all(|(n, v)| {
-                n.leaf
-                    .as_ref()
-                    .is_none_or(|leaf| value_matches_descriptor(v, leaf).is_ok())
-            })
     }
 
     pub(crate) fn wire_changed(&self, mask: &BitSet) -> BitSet {
@@ -372,11 +354,25 @@ impl FlatValue {
     }
 
     /// Serialize the leaves `bits` selects, the bytes
-    /// `encode_pv_field_with_bitset` writes for [`Self::to_tree`].
-    pub(crate) fn encode_with_bitset(&self, bits: &BitSet, order: ByteOrder, out: &mut Vec<u8>) {
+    /// `encode_pv_field_with_bitset` writes for [`Self::to_tree`], or its
+    /// error, with `out` as it was.
+    pub(crate) fn encode_with_bitset(
+        &self,
+        bits: &BitSet,
+        order: ByteOrder,
+        out: &mut Vec<u8>,
+    ) -> Result<(), EncodeError> {
+        let start = out.len();
         for (i, leaf) in self.ty.selected(bits) {
-            encode_pv_field(&self.slots[i], leaf, order, out);
+            encode_pv_field(&self.slots[i], leaf, order, out).map_err(|e| {
+                out.truncate(start);
+                match self.ty.lookup.iter().find(|(_, at)| **at == i) {
+                    Some((path, _)) => e.within(path),
+                    None => e,
+                }
+            })?;
         }
+        Ok(())
     }
 }
 
@@ -387,7 +383,7 @@ mod tests {
         canonical_changed_bitset, changed_bitset_paths, encode_pv_field_with_bitset,
         marked_wire_changed_bitset,
     };
-    use crate::pvdata::{ScalarType, ScalarValue};
+    use crate::pvdata::{ScalarType, ScalarValue, value_matches_descriptor};
 
     fn desc() -> Arc<FieldDesc> {
         Arc::new(FieldDesc::Structure {
@@ -511,7 +507,7 @@ mod tests {
         let d = desc();
         let ty = FlatType::new(d.clone());
         let mut flat = FlatValue::new(ty.clone());
-        assert!(flat.fits(&d));
+        assert!(flat.lays_out(&d));
         for (path, v) in [
             ("value", PvField::Scalar(ScalarValue::Double(2.5))),
             ("alarm.severity", PvField::Scalar(ScalarValue::Int(3))),
@@ -530,23 +526,39 @@ mod tests {
             for m in 0u32..(1 << ty.nodes.len()) {
                 let bs = bits(ty.nodes.len(), m);
                 let mut a = Vec::new();
-                encode_pv_field_with_bitset(&tree, &d, &bs, 0, o, &mut a);
+                encode_pv_field_with_bitset(&tree, &d, &bs, 0, o, &mut a).unwrap();
                 let mut b = Vec::new();
-                flat.encode_with_bitset(&bs, o, &mut b);
+                flat.encode_with_bitset(&bs, o, &mut b).unwrap();
                 assert_eq!(a, b, "bits {m:#b}");
             }
         }
     }
 
     #[test]
-    fn a_leaf_off_its_descriptor_does_not_fit() {
+    fn a_leaf_off_its_type_encodes_as_the_tree_does() {
         let d = desc();
-        let mut flat = FlatValue::new(FlatType::new(d.clone()));
-        assert!(flat.set("value", PvField::Scalar(ScalarValue::Int(1))));
-        assert!(!flat.fits(&d));
-        assert!(crate::pvdata::value_matches_descriptor(&flat.to_tree(), &d).is_err());
-        let other = FlatValue::new(FlatType::new(desc()));
-        assert!(other.fits(&d), "an equal descriptor in another Arc fits");
+        for (value, fails) in [
+            (PvField::Scalar(ScalarValue::Int(1)), false),
+            (PvField::Scalar(ScalarValue::String("abc".into())), true),
+            (PvField::Null, true),
+        ] {
+            let mut flat = FlatValue::new(FlatType::new(d.clone()));
+            assert!(flat.set("value", value));
+            let all = bits(flat.ty.nodes.len(), 1);
+            let (mut tree, mut out) = (vec![7u8], vec![7u8]);
+            let want = encode_pv_field_with_bitset(
+                &flat.to_tree(),
+                &d,
+                &all,
+                0,
+                ByteOrder::Big,
+                &mut tree,
+            );
+            let got = flat.encode_with_bitset(&all, ByteOrder::Big, &mut out);
+            assert_eq!(got.is_err(), fails, "{got:?}");
+            assert_eq!((got, &out), (want, &tree));
+            assert_eq!(out == [7], fails, "a failed encode leaves nothing behind");
+        }
     }
 
     #[test]
@@ -554,14 +566,55 @@ mod tests {
         let d = desc();
         let flat = FlatValue::new(FlatType::new(desc()));
         let unequal = Arc::new(FieldDesc::Scalar(ScalarType::Double));
-        assert!(flat.fits(&d));
-        assert!(!flat.fits(&unequal));
-        assert!(flat.fits(&d), "the proven Arc still fits");
+        assert!(flat.lays_out(&d));
+        assert!(!flat.lays_out(&unequal));
+        assert!(flat.lays_out(&d), "the proven Arc is still laid out");
         drop(d);
         assert!(
-            !flat.fits(&unequal),
+            !flat.lays_out(&unequal),
             "a dropped proven Arc admits nothing new"
         );
-        assert!(flat.fits(&desc()), "an equal descriptor is proven afresh");
+        assert!(
+            flat.lays_out(&desc()),
+            "an equal descriptor is proven afresh"
+        );
+    }
+
+    /// Members of one name each land in their own node.
+    #[test]
+    fn members_of_one_name_keep_their_places() {
+        let int = || FieldDesc::Scalar(ScalarType::Int);
+        let of = |fields: Vec<(String, FieldDesc)>| FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: fields.into(),
+        };
+        let desc = Arc::new(of(vec![
+            ("x".into(), int()),
+            ("y".into(), int()),
+            ("x".into(), int()),
+            ("x".into(), of(vec![("z".into(), int())])),
+            ("x".into(), int()),
+        ]));
+        let x = |i| PvField::Scalar(ScalarValue::Int(i));
+        let tree = |m: Vec<(&str, PvField)>| {
+            PvField::Structure(PvStructure {
+                struct_id: String::new(),
+                fields: m.into_iter().map(|(n, v)| (n.to_string(), v)).collect(),
+            })
+        };
+        let inner = tree(vec![("z", x(3))]);
+        let mut members = vec![("x", x(1)), ("y", x(0)), ("x", x(2)), ("x", inner)];
+        members.push(("x", x(4)));
+        let whole = tree(members.clone());
+        members.swap(0, 1);
+        let mut v = FlatValue::new(FlatType::new(desc.clone()));
+        for given in [whole.clone(), tree(members.clone())] {
+            assert!(v.ty().admits(0, &given.wire_descriptor().unwrap()));
+            assert!(v.assign(0, given));
+            assert_eq!(v.to_tree(), whole);
+            assert!(v.lays_out(&desc));
+        }
+        members[2].0 = "y";
+        assert!(!v.assign(0, tree(members)));
     }
 }

@@ -22,7 +22,7 @@ use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::nt::{NTScalar, NTTable};
 use epics_pva_rs::proto::BitSet;
 use epics_pva_rs::pvdata::{
-    FieldDesc, IntoScalarValue, PvField, RpcReply, ScalarType, ScalarValue, Value,
+    FieldDesc, IntoScalarValue, PvField, RpcReply, ScalarType, ScalarValue, TypedScalarArray, Value,
 };
 use epics_pva_rs::server_native::source::{
     AccessChecked, ChannelContext, ChannelSource, DynSource, MonitorOpen, MonitorOptions,
@@ -32,8 +32,10 @@ use epics_pva_rs::server_native::{PvaServer, SharedPV, SharedSource};
 use tokio::sync::{mpsc, oneshot};
 
 use super::channel_cache::ChannelCache;
+use super::lookups::Lookups;
 use super::middleware::{Layer, ReadOnlyLayer};
 use super::source::{GatewayChannelSource, ServerPolicy};
+use crate::pvlist::PolicyHost;
 
 /// p4p `App.run`'s period between two updates of the status PVs.
 pub(crate) const STATS_PERIOD: Period = Period::from_secs(NonZeroU64::new(30).unwrap());
@@ -742,13 +744,12 @@ impl GatewayStatus {
     /// registers it under: a [`SharedSource`] for the snapshot PVs, the
     /// [`StatusRpcSource`] for those that read the caller or `policy`'s
     /// pvlist and ACF, and the [`PokeSource`], read-only on a `read_only`
-    /// server. `asTest` resolves host names on `reactor`.
+    /// server.
     pub(crate) fn sources(
         &self,
         prefix: &str,
         policy: &ServerPolicy,
         read_only: bool,
-        reactor: &Reactor,
     ) -> [(&'static str, DynSource); 3] {
         let shared = SharedSource::new();
         for (suffix, pv) in self.pvs.entries() {
@@ -763,7 +764,7 @@ impl GatewayStatus {
             ("__gw_status", Arc::new(shared)),
             (
                 "__gw_status_rpc",
-                Arc::new(StatusRpcSource::new(prefix, policy.clone(), reactor)),
+                Arc::new(StatusRpcSource::new(prefix, policy.clone())),
             ),
             ("__gw_status_poke", poke),
         ]
@@ -871,11 +872,10 @@ pub(crate) struct StatusRpcSource {
     prefix: String,
     pvs: SharedSource,
     policy: ServerPolicy,
-    reactor: Reactor,
 }
 
 impl StatusRpcSource {
-    fn new(prefix: &str, policy: ServerPolicy, reactor: &Reactor) -> Self {
+    fn new(prefix: &str, policy: ServerPolicy) -> Self {
         let pvs = SharedSource::new();
         for suffix in RPC_PVS {
             pvs.add(
@@ -887,7 +887,6 @@ impl StatusRpcSource {
             prefix: prefix.to_owned(),
             pvs,
             policy,
-            reactor: reactor.clone(),
         }
     }
 
@@ -921,19 +920,20 @@ impl StatusRpcSource {
                 authority = ctx.creds.authority.clone();
             }
         }
-        let mut peer = query_string(args, "peer");
-        if peer.is_empty() {
-            peer = ctx.peer.ip().to_string();
-        }
-        if user.is_empty() || peer.is_empty() || pv.is_empty() {
+        if user.is_empty() || pv.is_empty() {
             return Err("Missing required arguments pv= user= and peer=".to_owned());
         }
-        let host = self.resolve(peer).await?;
+        let peer = query_string(args, "peer");
+        let host = PolicyHost::from_peer(if peer.is_empty() {
+            ctx.peer
+        } else {
+            Self::resolve(peer).await?
+        });
         let Some(test) = self
             .policy
             .access_test(
                 pv.as_bytes(),
-                host,
+                &host,
                 user.as_bytes(),
                 &roles,
                 &method,
@@ -946,7 +946,7 @@ impl StatusRpcSource {
         Ok(permission_value(
             &pv,
             &user,
-            host,
+            &host,
             &roles,
             &test.asg,
             test.asl,
@@ -955,29 +955,29 @@ impl StatusRpcSource {
     }
 
     /// p4p's `socket.gethostbyname(peer)`, which also takes a host:port here.
-    async fn resolve(&self, peer: String) -> Result<IpAddr, String> {
+    async fn resolve(peer: String) -> Result<SocketAddr, String> {
         if let Ok(ip) = peer.parse::<IpAddr>() {
-            return Ok(ip);
+            return Ok(SocketAddr::new(ip, 0));
         }
         if let Ok(addr) = peer.parse::<SocketAddr>() {
-            return Ok(addr.ip());
+            return Ok(addr);
         }
-        let lookup = self.reactor.spawn_blocking(move || {
-            let addrs: Vec<SocketAddr> = (peer.as_str(), 0)
-                .to_socket_addrs()
-                .map_err(|e| format!("cannot resolve '{peer}': {e}"))?
-                .collect();
-            addrs
-                .iter()
-                .find(|a| a.is_ipv4())
-                .or(addrs.first())
-                .map(SocketAddr::ip)
-                .ok_or_else(|| format!("cannot resolve '{peer}': no address"))
-        });
-        lookup
-            .await
-            .map_err(|e| format!("name lookup failed: {e}"))?
+        static LOOKUPS: Lookups = Lookups::new(address_of);
+        LOOKUPS.address_of(&peer).await
     }
+}
+
+fn address_of(peer: &str) -> Result<SocketAddr, String> {
+    let addrs: Vec<SocketAddr> = (peer, 0)
+        .to_socket_addrs()
+        .map_err(|e| format!("cannot resolve '{peer}': {e}"))?
+        .collect();
+    addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or(addrs.first())
+        .copied()
+        .ok_or_else(|| format!("cannot resolve '{peer}': no address"))
 }
 
 /// `poke` under one prefix. A PUT runs a full update, so it is checked as
@@ -1110,6 +1110,7 @@ fn query_strings(args: &PvField, name: &str) -> Vec<PvString> {
                 _ => None,
             })
             .collect(),
+        Some(PvField::ScalarArrayTyped(TypedScalarArray::String(items))) => items.to_vec(),
         _ => Vec::new(),
     }
 }
@@ -1142,12 +1143,12 @@ fn permission_desc() -> FieldDesc {
     }
 }
 
-/// The rights the gateway would grant: a PUT and an RPC each need WRITE
-/// here, and nothing bypasses the cache.
+/// The rights the ACF grants. `uncached` is the grant alone: reads here
+/// share an upstream subscription with it or without.
 fn permission_value(
     pv: &str,
     user: &str,
-    host: IpAddr,
+    host: &PolicyHost,
     roles: &[PvString],
     asg: &str,
     asl: u8,
@@ -1156,7 +1157,7 @@ fn permission_value(
     let mut v = Value::create_from(permission_desc());
     set(&mut v, "pv", pv);
     set(&mut v, "account", user);
-    set(&mut v, "peer", host.to_string());
+    set(&mut v, "peer", host.as_str());
     set_array(
         &mut v,
         "roles",
@@ -1167,9 +1168,9 @@ fn permission_value(
     );
     set(&mut v, "asg", asg);
     set(&mut v, "asl", i32::from(asl));
-    set(&mut v, "permission.put", checked.allows_write());
-    set(&mut v, "permission.rpc", checked.allows_write());
-    set(&mut v, "permission.uncached", false);
+    set(&mut v, "permission.put", checked.allows_put());
+    set(&mut v, "permission.rpc", checked.allows_rpc());
+    set(&mut v, "permission.uncached", checked.allows_uncached());
     set(&mut v, "permission.audit", checked.rule_was_trap());
     v
 }
@@ -1298,6 +1299,36 @@ mod tests {
             oprx: op / 2.0,
             trtx: tr,
             trrx: tr / 2.0,
+        }
+    }
+
+    /// `asTest` says what the ACF grants, each of p4p's words on its own.
+    #[epics_base_rs::epics_test]
+    async fn as_test_reports_each_of_p4ps_rights() {
+        let desc = |field: &str| format!("permission.{field}");
+        for (rules, granted) in [
+            ("RULE(1, PUT, TRAPWRITE)", [true, false, false, true]),
+            ("RULE(1, RPC)", [false, true, false, false]),
+            ("RULE(1, UNCACHED)", [false, false, true, false]),
+            ("RULE(1, WRITE)", [true, true, false, false]),
+        ] {
+            let acf = epics_base_rs::server::access_security::parse_p4p_acf(
+                format!("ASG(DEFAULT) {{ {rules} }}"),
+                |_| Default::default(),
+            )
+            .unwrap();
+            let cell = epics_base_rs::server::access_security::new_acf_cell(Some(acf));
+            let gate = epics_base_rs::server::access_security::AccessGate::required(
+                cell,
+                Arc::new(|_| Box::pin(async { ("DEFAULT".to_string(), 0u8) })),
+            );
+            let checked = gate.check("PV", "h", "u", "ca", "").await;
+            let host = PolicyHost::from_peer(([127, 0, 0, 1], 1).into());
+            let answer = permission_value("PV", "u", &host, &[], "DEFAULT", 0, &checked);
+            let said = ["put", "rpc", "uncached", "audit"].map(|field| {
+                answer.lookup(&desc(field)) == Some(&PvField::Scalar(ScalarValue::Boolean(true)))
+            });
+            assert_eq!(said, granted, "{rules}");
         }
     }
 

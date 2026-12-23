@@ -23,6 +23,7 @@
 //! on every emission.
 
 use super::{FilteredMonitorEvent, SubscriptionFilter};
+use crate::server::builtin_devices::timestamp::epics_time_to_strftime;
 use crate::types::{EpicsValue, WallTime};
 
 /// EPICS epoch (1990-01-01 00:00:00 UTC) offset from the Unix epoch.
@@ -106,39 +107,6 @@ fn ts_parts(t: WallTime, epoch: TsEpoch) -> (i64, u32) {
     (sec, nsec)
 }
 
-fn format_epics_string(t: WallTime) -> String {
-    use chrono::{DateTime, Local, Utc};
-    let unix_secs = t.since_unix_epoch().as_secs_f64();
-    let utc: DateTime<Utc> =
-        DateTime::from_timestamp(unix_secs.trunc() as i64, ((unix_secs.fract()) * 1e9) as u32)
-            .unwrap_or_else(Utc::now);
-    // C `tsStringEpics` formats through `epicsTimeToStrftime`, which
-    // converts via `epicsTime_localtime` -> `localtime_r` (ts.c:247,
-    // epicsTime.cpp:202 -> :318, osdTime.cpp:82): LOCAL wall-clock, same as
-    // `tsStringIso`. The two modes differ ONLY by the separator (space vs
-    // `T`) and the zoneless layout (no `%z`), never by timezone — so this
-    // mirrors `format_iso_string`'s `with_timezone(&Local)` rather than
-    // formatting UTC directly.
-    utc.with_timezone(&Local)
-        .format("%Y-%m-%d %H:%M:%S%.6f")
-        .to_string()
-}
-
-fn format_iso_string(t: WallTime) -> String {
-    use chrono::{DateTime, Local, Utc};
-    let unix_secs = t.since_unix_epoch().as_secs_f64();
-    let utc: DateTime<Utc> =
-        DateTime::from_timestamp(unix_secs.trunc() as i64, ((unix_secs.fract()) * 1e9) as u32)
-            .unwrap_or_else(Utc::now);
-    // C `tsStringIso` formats in LOCAL time (epicsTimeToStrftime ->
-    // epicsTime_localtime), so `%z` carries the real local-zone offset
-    // (ts.c:250). The `T` separator and `%z` suffix distinguish it from
-    // the space-separated, zoneless epics format (ts.c:247).
-    utc.with_timezone(&Local)
-        .format("%Y-%m-%dT%H:%M:%S%.6f%z")
-        .to_string()
-}
-
 impl SubscriptionFilter for TimestampFilter {
     fn name(&self) -> &'static str {
         "ts"
@@ -204,8 +172,12 @@ impl SubscriptionFilter for TimestampFilter {
                 let (sec, nsec) = ts_parts(time, self.epoch);
                 EpicsValue::ULongArray(vec![sec as u32, nsec].into())
             }
-            TsMode::StringEpics => EpicsValue::String(format_epics_string(time).into()),
-            TsMode::StringIso => EpicsValue::String(format_iso_string(time).into()),
+            TsMode::StringEpics => {
+                EpicsValue::String(epics_time_to_strftime("%Y-%m-%d %H:%M:%S.%06f", time).into())
+            }
+            TsMode::StringIso => {
+                EpicsValue::String(epics_time_to_strftime("%Y-%m-%dT%H:%M:%S.%06f%z", time).into())
+            }
         };
         // The options this type allows are narrowed where the log is read,
         // by `MonitorEvent::write_log_over` (`dbAccess.c:341-348,387-394`).
@@ -351,9 +323,8 @@ mod tests {
     }
 
     /// `str=epics` returns a formatted `YYYY-MM-DD HH:MM:SS.ffffff` string.
-    /// Timezone-independent structural assertions: `format_epics_string`
-    /// now renders LOCAL wall-clock (C `epicsTimeToStrftime`), so the date
-    /// and time fields depend on the host zone — pin only the shape
+    /// It is LOCAL wall-clock (C `epicsTimeToStrftime`), so the date and time
+    /// fields depend on the host zone — pin only the shape
     /// (`\d{4}-\d\d-\d\d \d\d:\d\d:\d\d.123456`, zoneless, no `T`), not a
     /// UTC-derived date.
     #[test]
@@ -391,6 +362,37 @@ mod tests {
         }
     }
 
+    fn string_of(mode: TsMode, ts: SystemTime) -> String {
+        let out = TimestampFilter::with_mode(mode).apply(make_event(ts));
+        match out.unwrap().event.value().as_value().cloned().unwrap() {
+            EpicsValue::String(s) => s.as_str_lossy().into_owned(),
+            other => panic!("expected String, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_string_has_the_nearest_microsecond_of_the_same_second() {
+        for (nsec, want) in [
+            (499, "56.000000"),
+            (500, "56.000001"),
+            (123_456_789, "56.123457"),
+            (999_999_600, "56.999999"),
+        ] {
+            let ts = SystemTime::UNIX_EPOCH + Duration::new(1_705_322_096, nsec);
+            let epics = string_of(TsMode::StringEpics, ts);
+            assert!(epics.ends_with(want), "{nsec}: {epics}");
+            let iso = string_of(TsMode::StringIso, ts);
+            assert!(iso[..iso.len() - 5].ends_with(want), "{nsec}: {iso}");
+        }
+    }
+
+    #[test]
+    fn a_stamp_never_set_is_undefined() {
+        let unset = SystemTime::UNIX_EPOCH + Duration::from_secs(EPICS_UNIX_EPOCH_OFFSET_SECS);
+        assert_eq!(string_of(TsMode::StringEpics, unset), "<undefined>");
+        assert_eq!(string_of(TsMode::StringIso, unset), "<undefined>");
+    }
+
     /// C `tsStringEpics` and `tsStringIso` BOTH format through
     /// `epicsTimeToStrftime` -> `epicsTime_localtime` -> `localtime_r`
     /// (ts.c:247/250, epicsTime.cpp:202 -> :318, osdTime.cpp:82): LOCAL
@@ -409,20 +411,8 @@ mod tests {
 
         // 2024-01-15 12:34:56.123456 UTC == 2024-01-15 21:34:56.123456 +0900
         let ts = SystemTime::UNIX_EPOCH + Duration::new(1_705_322_096, 123_456_000);
-        let extract = |mode| match TimestampFilter::with_mode(mode)
-            .apply(make_event(ts))
-            .unwrap()
-            .event
-            .value()
-            .as_value()
-            .cloned()
-            .unwrap()
-        {
-            EpicsValue::String(s) => s.as_str_lossy().into_owned(),
-            other => panic!("expected String, got {other:?}"),
-        };
-        let epics = extract(TsMode::StringEpics);
-        let iso = extract(TsMode::StringIso);
+        let epics = string_of(TsMode::StringEpics, ts);
+        let iso = string_of(TsMode::StringIso, ts);
 
         // iso normalized to the epics layout: T -> space, drop 5-char %z.
         let iso_norm = iso.replace('T', " ");
@@ -469,7 +459,7 @@ mod tests {
 
         assert!(iso.contains('T'), "ISO must use a T separator: {iso}");
         assert!(iso.contains(".123456"), "ISO must keep microseconds: {iso}");
-        // chrono `%z` appends a 5-char signed offset (`+HHMM` / `-HHMM`).
+        // `%z` appends a 5-char signed offset (`+HHMM` / `-HHMM`).
         let zone = &iso[iso.len() - 5..];
         assert!(
             (zone.starts_with('+') || zone.starts_with('-'))

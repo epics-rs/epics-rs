@@ -223,7 +223,7 @@ async fn a_closed_loop_dol_is_read_only_as_a_db_link() {
             assert_eq!(stat, alarm_status::UDF_ALARM);
             assert_eq!(num(db, "DL:db.VAL"), 1.0, "DOL read");
             assert_eq!(udf(db, "DL:db"), 0);
-            db.put_record_field_from_ca("DL:ca", "VAL", EpicsValue::Double(1.0))
+            db.put_record_field_from_ca_no_notify("DL:ca", "VAL", EpicsValue::Double(1.0))
                 .await
                 .unwrap();
             assert_eq!(num(db, "DL:ca.VAL"), 1.0);

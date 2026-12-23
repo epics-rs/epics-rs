@@ -15,33 +15,67 @@
 //! Empty sub-structures carry no value bytes — only the descriptor — so the
 //! caller need not append anything after the body.
 
-use crate::proto::ByteOrder;
-use crate::pvdata::encode::encode_type_desc;
-use crate::pvdata::{FieldDesc, PvField, ScalarValue};
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use crate::proto::{ByteOrder, encode_size_into, encode_string_into};
+use crate::pvdata::encode::{EncodeError, TAG_STRUCTURE, encode_scalar_value, encode_type_desc};
+use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarValue, VariantValue};
+
+/// A pvRequest's value, and the type it was read under where one is known.
+/// It dereferences to the value; a client sends [`Self::to_send`] on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PvRequest(Arc<PvField>);
+
+impl PvRequest {
+    pub fn typed(desc: FieldDesc, value: PvField) -> Self {
+        PvField::Variant(Box::new(VariantValue {
+            desc: Some(desc),
+            value,
+        }))
+        .into()
+    }
+
+    pub fn desc(&self) -> Option<&FieldDesc> {
+        match &*self.0 {
+            PvField::Variant(any) => any.desc.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// What a client sends this request on as, unchanged: an `any` that
+    /// declares the type, where it is known. The value alone does not tell
+    /// the members its unions could hold.
+    pub fn to_send(&self) -> &PvField {
+        &self.0
+    }
+}
+
+impl From<PvField> for PvRequest {
+    fn from(request: PvField) -> Self {
+        Self(Arc::new(request))
+    }
+}
+
+impl std::ops::Deref for PvRequest {
+    type Target = PvField;
+
+    fn deref(&self) -> &PvField {
+        value_of(&self.0)
+    }
+}
+
+/// The value of a request that may be an `any` declaring its type.
+pub(crate) fn value_of(request: &PvField) -> &PvField {
+    match request {
+        PvField::Variant(any) => &any.value,
+        value => value,
+    }
+}
 
 /// Build a pvRequest selecting `fields` at the top level of "field(...)".
 fn build(fields: &[&str], order: ByteOrder) -> Vec<u8> {
-    // Split dotted paths (`value.index`) into nested sub-structures via
-    // `build_nested` so the server's `request_to_mask` resolves them
-    // field-by-field. A flat member literally named `"value.index"`
-    // matches no top-level field, and a strict server rejects
-    // that as an empty mask ("pvRequest must select at least one field")
-    // instead of falling back to all-fields.
-    let owned: Vec<String> = fields.iter().map(|s| s.to_string()).collect();
-    let inner = FieldDesc::Structure {
-        struct_id: String::new(),
-        fields: build_nested(&owned).into(),
-    };
-    let pv_request = FieldDesc::Structure {
-        struct_id: String::new(),
-        fields: vec![("field".to_string(), inner)].into(),
-    };
-    // pvRequest wire format begins with the 0x80 type tag (the rest of the
-    // structure body follows). encode_type_desc emits both the tag and the
-    // body so the result is exactly what the wire expects.
-    let mut out = Vec::new();
-    encode_type_desc(&pv_request, order, &mut out);
-    out
+    Selector::request(fields.iter().copied(), &[], []).encode(order)
 }
 
 /// Build the standard pvRequest: `field(value,alarm,timeStamp)`.
@@ -96,90 +130,14 @@ pub fn build_pv_request_pipeline(fields: &[&str], queue_size: u32, big_endian: b
 }
 
 fn build_with_pipeline(fields: &[&str], queue_size: u32, order: ByteOrder) -> Vec<u8> {
-    use crate::pvdata::PvStructure;
-    use crate::pvdata::ScalarValue;
-    use crate::pvdata::encode::encode_pv_field;
-
-    // pvRequest type:
-    //   structure {
-    //     structure field { ...<fields>... }
-    //     structure record {
-    //       structure _options {
-    //         string pipeline
-    //         string queueSize
-    //       }
-    //     }
-    //   }
-    // Dotted paths must nest — see `build()`.
-    let owned: Vec<String> = fields.iter().map(|s| s.to_string()).collect();
-    let field_struct = FieldDesc::Structure {
-        struct_id: String::new(),
-        fields: build_nested(&owned).into(),
-    };
-    // Typed options, matching pvxs `.record("pipeline", true)` /
-    // `.record("queueSize", N)` (clientreq.cpp:312-323): `bool pipeline`
-    // and `uint queueSize`, not the string form a parsed `record[...]`
-    // would yield.
-    let options_struct = FieldDesc::Structure {
-        struct_id: String::new(),
-        fields: vec![
-            (
-                "pipeline".to_string(),
-                FieldDesc::Scalar(crate::pvdata::ScalarType::Boolean),
-            ),
-            (
-                "queueSize".to_string(),
-                FieldDesc::Scalar(crate::pvdata::ScalarType::UInt),
-            ),
-        ]
-        .into(),
-    };
-    let record_struct = FieldDesc::Structure {
-        struct_id: String::new(),
-        fields: vec![("_options".to_string(), options_struct.clone())].into(),
-    };
-    let pv_request_desc = FieldDesc::Structure {
-        struct_id: String::new(),
-        fields: vec![
-            ("field".to_string(), field_struct.clone()),
-            ("record".to_string(), record_struct),
-        ]
-        .into(),
-    };
-
-    // pvRequest value (descriptor + full value per
-    // `from_wire_type_value`). Mirror `field_struct` so a nested dotted
-    // path produces a matching nested value body.
-    let field_value = empty_struct_value(&field_struct);
-    let options_value = PvField::Structure(PvStructure {
-        struct_id: String::new(),
-        fields: vec![
-            (
-                "pipeline".to_string(),
-                PvField::Scalar(ScalarValue::Boolean(true)),
-            ),
-            (
-                "queueSize".to_string(),
-                PvField::Scalar(ScalarValue::UInt(queue_size)),
-            ),
-        ],
-    });
-    let record_value = PvField::Structure(PvStructure {
-        struct_id: String::new(),
-        fields: vec![("_options".to_string(), options_value)],
-    });
-    let pv_request_value = PvField::Structure(PvStructure {
-        struct_id: String::new(),
-        fields: vec![
-            ("field".to_string(), field_value),
-            ("record".to_string(), record_value),
-        ],
-    });
-
-    let mut out = Vec::new();
-    encode_type_desc(&pv_request_desc, order, &mut out);
-    encode_pv_field(&pv_request_value, &pv_request_desc, order, &mut out);
-    out
+    // Typed, as pvxs `.record("pipeline", true).record("queueSize", N)`
+    // sends them (clientreq.cpp:312-323), not the string form a parsed
+    // `record[...]` yields.
+    let options = [
+        ("pipeline", &ScalarValue::Boolean(true)),
+        ("queueSize", &ScalarValue::UInt(queue_size)),
+    ];
+    Selector::request(fields.iter().copied(), &[], options).encode(order)
 }
 
 /// Convert a pvRequest *structure* (rooted at `request_desc`) into a
@@ -393,15 +351,15 @@ impl PvRequestBuilder {
     /// `record("queueSize", 8u32)` emits `uint queueSize = 8`. pvxs
     /// `CommonBuilder::record<T>` (client.h:661-675). Distinct from the
     /// string-parser path ([`pv_request`](Self::pv_request)), where every
-    /// option value is a string.
+    /// option value is a string. An option set again keeps the later value.
     pub fn record(mut self, key: impl Into<String>, value: impl Into<ScalarValue>) -> Self {
-        self.expr.record_options.push((key.into(), value.into()));
+        set_option(&mut self.expr.record_options, key.into(), value.into());
         self
     }
 
-    /// Replace the builder state by parsing a pvRequest string in the
-    /// **strict pvxs grammar**, exactly as pvxs `RequestBuilder::pvRequest(str)`
-    /// does: pvxs always runs `PVRParser` via `CommonBase::_parse`
+    /// Add the fields and options of a pvRequest string in the
+    /// **strict pvxs grammar** to what the builder holds, exactly as pvxs
+    /// `RequestBuilder::pvRequest(str)` does: pvxs always runs `PVRParser` via `CommonBase::_parse`
     /// (clientreq.cpp:137-283), which accepts only `field(name,...)`,
     /// `record[name=value,...]`, and the bare-name shorthand. The lenient
     /// pvDataCPP `createRequest` extensions — brace member groups
@@ -411,19 +369,20 @@ impl PvRequestBuilder {
     /// pvxs. For the extended pvData filter grammar use
     /// [`pv_request_lenient`](Self::pv_request_lenient).
     pub fn pv_request(mut self, expr: &str) -> Result<Self, PvRequestParseError> {
-        self.expr = PvRequestExpr::parse_pvxs_compat(expr)?;
+        Parser::new_strict(expr).parse(&mut self.expr)?;
         Ok(self)
     }
 
-    /// Replace the builder state by parsing a pvRequest string in the lenient
+    /// Add the fields and options of a pvRequest string in the lenient
     /// pvDataCPP `createRequest` extension grammar (brace member groups,
-    /// per-field option brackets, quoted / `:`-bearing option values). This is
+    /// per-field option brackets, quoted / `:`-bearing option values) to what
+    /// the builder holds. This is
     /// a deliberate superset of pvxs `RequestBuilder::pvRequest(str)` and does
     /// **not** claim pvxs request-builder parity — use
     /// [`pv_request`](Self::pv_request) where strict pvxs acceptance is
     /// required (e.g. anything advertised as pvxs command-line compatible).
     pub fn pv_request_lenient(mut self, expr: &str) -> Result<Self, PvRequestParseError> {
-        self.expr = PvRequestExpr::parse(expr)?;
+        Parser::new(expr).parse(&mut self.expr)?;
         Ok(self)
     }
 
@@ -458,8 +417,8 @@ impl RawPvRequest {
 
     /// Encode to wire-format pvRequest bytes: the type descriptor
     /// followed by the full value, exactly as [`PvRequestExpr::encode`]
-    /// does for the assembled path.
-    pub fn encode(&self, big_endian: bool) -> Vec<u8> {
+    /// does for the assembled path. `Err` when the value is not of the type.
+    pub fn encode(&self, big_endian: bool) -> Result<Vec<u8>, EncodeError> {
         let order = if big_endian {
             ByteOrder::Big
         } else {
@@ -467,8 +426,8 @@ impl RawPvRequest {
         };
         let mut out = Vec::new();
         encode_type_desc(&self.desc, order, &mut out);
-        crate::pvdata::encode::encode_pv_field(&self.value, &self.desc, order, &mut out);
-        out
+        crate::pvdata::encode::encode_pv_field(&self.value, &self.desc, order, &mut out)?;
+        Ok(out)
     }
 }
 
@@ -496,6 +455,8 @@ pub struct PvRequestExpr {
     /// the string-parser path (`record[pipeline=true]`) instead yields
     /// `String("true")` so the typed-builder and parsed-text wire shapes
     /// stay distinct, exactly as pvxs `testpvreq.cpp:172-256` requires.
+    /// Of an option named twice the last value is sent, as
+    /// `CommonBase::_record` keeps it (clientreq.cpp:91).
     pub record_options: Vec<(String, ScalarValue)>,
     /// Per-field option brackets, mirroring pvDataCPP `createRequest`'s
     /// `field(value[deadband=abs:1.0])` / `field(value[array=1:3])`
@@ -523,9 +484,10 @@ impl PvRequestExpr {
     /// This rejects the lenient pvDataCPP extensions that [`parse`] accepts
     /// — brace member groups (`field(v{a,b})`), per-field option brackets
     /// (`field(v[deadband=abs:1.0])`), quoted option values, and option
-    /// values containing `:`/`-`/`+` — so a request string accepted here is
-    /// also accepted by pvxs `RequestBuilder::pvRequest()`. Use it on call
-    /// sites that advertise pvxs request-builder compatibility; use
+    /// values containing `:`/`-`/`+` or that are the words `field` or
+    /// `record` — so a request string accepted here is also accepted by pvxs
+    /// `RequestBuilder::pvRequest()`, unless it ends in a space, which only
+    /// pvxs refuses. Use it on call sites that advertise pvxs request-builder compatibility; use
     /// [`parse`] where the extended pvData filter syntax is intended.
     ///
     /// [`parse`]: Self::parse
@@ -539,7 +501,7 @@ impl PvRequestExpr {
     /// True iff the expression selects a specific subset of fields.
     /// (Empty fields list = select-all.)
     pub fn has_field_selectors(&self) -> bool {
-        !self.fields.is_empty()
+        self.fields.iter().any(|f| segments(f).next().is_some())
     }
 
     /// Just the top-level field names (first dotted segment) — useful
@@ -547,8 +509,7 @@ impl PvRequestExpr {
     /// selectors like `alarm.severity` are flattened to `alarm`.
     pub fn top_level_fields(&self) -> Vec<&str> {
         let mut out = Vec::new();
-        for f in &self.fields {
-            let head = f.split('.').next().unwrap_or(f);
+        for head in self.fields.iter().filter_map(|f| segments(f).next()) {
             if !out.contains(&head) {
                 out.push(head);
             }
@@ -560,63 +521,15 @@ impl PvRequestExpr {
     /// parsed expression. The resulting structure is what callers feed
     /// to [`encode_type_desc`].
     pub fn to_field_desc(&self) -> FieldDesc {
-        // A field may carry per-field options without otherwise being
-        // a selected path (`field(value[deadband=abs:1.0])` selects
-        // `value` *and* options it). Fold every field-option path into
-        // the selector set so the nested tree always has a node to
-        // hang the `_options` sub-structure off of.
-        let inner = if self.fields.is_empty() && self.field_options.is_empty() {
-            // empty `field {}` selects all
-            FieldDesc::Structure {
-                struct_id: String::new(),
-                fields: Vec::new().into(),
-            }
-        } else {
-            let mut paths = self.fields.clone();
-            for (path, _) in &self.field_options {
-                if !paths.contains(path) {
-                    paths.push(path.clone());
-                }
-            }
-            let mut tree = build_nested(&paths);
-            for (path, opts) in &self.field_options {
-                attach_field_options(&mut tree, path, opts);
-            }
-            FieldDesc::Structure {
-                struct_id: String::new(),
-                fields: tree.into(),
-            }
-        };
-        let mut top_fields: Vec<(String, FieldDesc)> = vec![("field".to_string(), inner)];
-        if !self.record_options.is_empty() {
-            // Each option's descriptor carries its *own* scalar type
-            // (pvxs `TypeDef(pair.second).as(pair.first)`,
-            // clientreq.cpp:312-316), so a typed `bool pipeline` stays a
-            // bool on the wire rather than collapsing to `string`.
-            let opts: Vec<(String, FieldDesc)> = self
-                .record_options
-                .iter()
-                .map(|(k, v)| (k.clone(), FieldDesc::Scalar(v.scalar_type())))
-                .collect();
-            top_fields.push((
-                "record".to_string(),
-                FieldDesc::Structure {
-                    struct_id: String::new(),
-                    fields: vec![(
-                        "_options".to_string(),
-                        FieldDesc::Structure {
-                            struct_id: String::new(),
-                            fields: opts.into(),
-                        },
-                    )]
-                    .into(),
-                },
-            ));
-        }
-        FieldDesc::Structure {
-            struct_id: String::new(),
-            fields: top_fields.into(),
-        }
+        self.request().tree().0
+    }
+
+    fn request(&self) -> Selector<'_> {
+        Selector::request(
+            self.fields.iter().map(String::as_str),
+            &self.field_options,
+            self.record_options.iter().map(|(k, v)| (k.as_str(), v)),
+        )
     }
 
     /// Encode this expression as a wire-format pvRequest body: the
@@ -636,12 +549,7 @@ impl PvRequestExpr {
         } else {
             ByteOrder::Little
         };
-        let desc = self.to_field_desc();
-        let value = self.to_pv_field();
-        let mut out = Vec::new();
-        encode_type_desc(&desc, order, &mut out);
-        crate::pvdata::encode::encode_pv_field(&value, &desc, order, &mut out);
-        out
+        self.request().encode(order)
     }
 
     /// Build a [`PvField`] tree matching [`Self::to_field_desc`],
@@ -651,211 +559,160 @@ impl PvRequestExpr {
     /// payload — `field(value[deadband=abs:1.0])` puts `"abs:1.0"`
     /// under `field.value._options.deadband`.
     pub fn to_pv_field(&self) -> PvField {
-        use crate::pvdata::{PvField, PvStructure, ScalarValue};
-        fn empty_nested(desc: &FieldDesc) -> PvField {
-            match desc {
-                FieldDesc::Structure { struct_id, fields } => {
-                    let mut s = PvStructure::new(struct_id);
-                    for (name, sub) in fields {
-                        s.fields.push((name.clone(), empty_nested(sub)));
-                    }
-                    PvField::Structure(s)
-                }
-                _ => PvField::Scalar(ScalarValue::String(String::new().into())),
+        self.request().tree().1
+    }
+}
+
+/// Set an option in a list that holds each name once: a later value replaces
+/// an earlier one. Two members of one name are a type pvData refuses
+/// (`FieldCreateFactory.cpp:540-545`), and a C server drops the connection.
+fn set_option<K: PartialEq, V>(options: &mut Vec<(K, V)>, key: K, value: V) {
+    match options.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, held)) => *held = value,
+        None => options.push((key, value)),
+    }
+}
+
+/// The member names of a dotted field path. An empty segment names nothing
+/// (pvxs `CommonBase::_field`, clientreq.cpp:48-54).
+fn segments(path: &str) -> impl Iterator<Item = &str> {
+    path.split('.').filter(|name| !name.is_empty())
+}
+
+/// A structure of a pvRequest: the members selected in it and the options of
+/// its `_options` member, each name once.
+#[derive(Default)]
+struct Selector<'a> {
+    members: Vec<(&'a str, Selector<'a>)>,
+    options: Vec<(&'a str, Cow<'a, ScalarValue>)>,
+}
+
+impl<'a> Selector<'a> {
+    /// The whole pvRequest.
+    fn request(
+        fields: impl IntoIterator<Item = &'a str>,
+        field_options: &'a [(String, Vec<(String, String)>)],
+        record_options: impl IntoIterator<Item = (&'a str, &'a ScalarValue)>,
+    ) -> Self {
+        let mut field = Self::default();
+        for path in fields {
+            field.at(path);
+        }
+        // An option selects its field as well: `field(value[deadband=abs:1.0])`.
+        for (path, options) in field_options {
+            let at = field.at(path);
+            for (key, value) in options {
+                let value = ScalarValue::String(value.clone().into());
+                set_option(&mut at.options, key, Cow::Owned(value));
             }
         }
-        // Fill the `field` subtree: empty structs everywhere, except an
-        // `_options` member carries the per-field option values. `path`
-        // is the dotted ancestry of `desc` below the `field` root, used
-        // to look the field's options up.
-        fn fill_field(desc: &FieldDesc, path: &str, expr: &PvRequestExpr) -> PvField {
-            match desc {
-                FieldDesc::Structure { struct_id, fields } => {
-                    let mut s = PvStructure::new(struct_id);
-                    for (name, sub) in fields {
-                        if name == "_options" {
-                            // The options belong to the *enclosing*
-                            // field, identified by `path`.
-                            let opts = expr
-                                .field_options
-                                .iter()
-                                .find(|(p, _)| p == path)
-                                .map(|(_, o)| o.as_slice())
-                                .unwrap_or(&[]);
-                            let mut opt_s = PvStructure::new("");
-                            for (k, v) in opts {
-                                opt_s.fields.push((
-                                    k.clone(),
-                                    PvField::Scalar(ScalarValue::String(v.clone().into())),
-                                ));
-                            }
-                            s.fields
-                                .push(("_options".to_string(), PvField::Structure(opt_s)));
-                        } else {
-                            let child_path = if path.is_empty() {
-                                name.clone()
-                            } else {
-                                format!("{path}.{name}")
-                            };
-                            s.fields
-                                .push((name.clone(), fill_field(sub, &child_path, expr)));
-                        }
-                    }
-                    PvField::Structure(s)
-                }
-                _ => PvField::Scalar(ScalarValue::String(String::new().into())),
-            }
+        let mut record = Self::default();
+        for (key, value) in record_options {
+            set_option(&mut record.options, key, Cow::Borrowed(value));
         }
-        let desc = self.to_field_desc();
-        let FieldDesc::Structure {
-            struct_id,
-            fields: top_fields,
-        } = desc
-        else {
-            // to_field_desc always returns a Structure; fall back to
-            // an empty structure for safety.
-            return PvField::Structure(PvStructure::new(""));
-        };
-        let mut top = PvStructure::new(&struct_id);
-        for (name, sub_desc) in &top_fields {
-            let sub_val = match name.as_str() {
-                "field" => fill_field(sub_desc, "", self),
-                "record" => {
-                    // record._options.{...} carries our string values.
-                    let mut record_s = PvStructure::new("");
-                    let mut options_s = PvStructure::new("");
-                    for (k, v) in &self.record_options {
-                        // The typed value goes on the wire verbatim,
-                        // matching the per-option descriptor emitted by
-                        // `to_field_desc` (pvxs `opt[name].assign(value)`,
-                        // clientreq.cpp:320-322).
-                        options_s
-                            .fields
-                            .push((k.clone(), PvField::Scalar(v.clone())));
-                    }
-                    record_s
-                        .fields
-                        .push(("_options".to_string(), PvField::Structure(options_s)));
-                    PvField::Structure(record_s)
+        let mut members = vec![("field", field)];
+        if !record.options.is_empty() {
+            members.push(("record", record));
+        }
+        Self {
+            members,
+            options: Vec::new(),
+        }
+    }
+
+    /// The structure at the dotted `path` below this one, selecting it.
+    fn at(&mut self, path: &'a str) -> &mut Self {
+        segments(path).fold(self, |node, name| {
+            let i = match node.members.iter().position(|(n, _)| *n == name) {
+                Some(i) => i,
+                None => {
+                    node.members.push((name, Self::default()));
+                    node.members.len() - 1
                 }
-                _ => empty_nested(sub_desc),
             };
-            top.fields.push((name.clone(), sub_val));
+            &mut node.members[i].1
+        })
+    }
+
+    /// The selected members, but for one whose name the options take.
+    fn selected(&self) -> impl Iterator<Item = &(&'a str, Self)> {
+        self.members
+            .iter()
+            .filter(|(name, _)| self.options.is_empty() || *name != "_options")
+    }
+
+    /// The type and the value of it, as [`Self::encode`] writes them.
+    fn tree(&self) -> (FieldDesc, PvField) {
+        let mut members: Vec<_> = self
+            .selected()
+            .map(|(name, sub)| (*name, sub.tree()))
+            .collect();
+        if !self.options.is_empty() {
+            let options = self.options.iter().map(|(name, value)| {
+                let desc = FieldDesc::Scalar(value.scalar_type());
+                (*name, (desc, PvField::Scalar(value.clone().into_owned())))
+            });
+            members.push(("_options", structure(options)));
         }
-        PvField::Structure(top)
+        structure(members)
+    }
+
+    fn encode(&self, order: ByteOrder) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64);
+        self.encode_type(order, &mut out);
+        self.encode_value(order, &mut out);
+        out
+    }
+
+    fn encode_type(&self, order: ByteOrder, out: &mut Vec<u8>) {
+        let options = usize::from(!self.options.is_empty());
+        encode_structure_head(self.selected().count() + options, order, out);
+        for (name, sub) in self.selected() {
+            encode_string_into(name, order, out);
+            sub.encode_type(order, out);
+        }
+        if !self.options.is_empty() {
+            encode_string_into("_options", order, out);
+            encode_structure_head(self.options.len(), order, out);
+            for (name, value) in &self.options {
+                encode_string_into(name, order, out);
+                out.push(value.scalar_type().type_code());
+            }
+        }
+    }
+
+    fn encode_value(&self, order: ByteOrder, out: &mut Vec<u8>) {
+        for (_, sub) in self.selected() {
+            sub.encode_value(order, out);
+        }
+        for (_, value) in &self.options {
+            encode_scalar_value(value, order, out);
+        }
     }
 }
 
-/// Mirror a [`FieldDesc`] into an all-empty value [`PvField`]: every
-/// `Structure` becomes an empty-membered `PvStructure` (recursively),
-/// every scalar an empty string. Used to build the pvRequest value body
-/// that must structurally match a generated descriptor.
-fn empty_struct_value(desc: &FieldDesc) -> crate::pvdata::PvField {
-    use crate::pvdata::{PvField, PvStructure, ScalarValue};
-    match desc {
-        FieldDesc::Structure { struct_id, fields } => {
-            let mut s = PvStructure::new(struct_id);
-            for (name, sub) in fields {
-                s.fields.push((name.clone(), empty_struct_value(sub)));
-            }
-            PvField::Structure(s)
-        }
-        _ => PvField::Scalar(ScalarValue::String(String::new().into())),
-    }
+/// The type of an id-less structure, up to its first member.
+fn encode_structure_head(members: usize, order: ByteOrder, out: &mut Vec<u8>) {
+    out.push(TAG_STRUCTURE);
+    encode_string_into("", order, out);
+    encode_size_into(members as u32, order, out);
 }
 
-/// Build a nested-empty-struct tree for a list of dotted field paths.
-fn build_nested(paths: &[String]) -> Vec<(String, FieldDesc)> {
-    use std::collections::BTreeMap;
-    // Group by first segment, recurse on tails. Preserve first-seen order
-    // by tracking order separately.
-    let mut order: Vec<String> = Vec::new();
-    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for path in paths {
-        let mut split = path.splitn(2, '.');
-        let head = split.next().unwrap_or("").to_string();
-        let tail = split.next().unwrap_or("").to_string();
-        if !groups.contains_key(&head) {
-            order.push(head.clone());
-        }
-        let entry = groups.entry(head).or_default();
-        if !tail.is_empty() {
-            entry.push(tail);
-        }
+/// An id-less structure of `members`, each a name with its type and value.
+fn structure<'a>(
+    members: impl IntoIterator<Item = (&'a str, (FieldDesc, PvField))>,
+) -> (FieldDesc, PvField) {
+    let mut value = PvStructure::new("");
+    let mut fields = Vec::new();
+    for (name, (desc, held)) in members {
+        fields.push((name.to_string(), desc));
+        value.fields.push((name.into(), held));
     }
-    let mut out: Vec<(String, FieldDesc)> = Vec::with_capacity(order.len());
-    for head in order {
-        let tails = groups.remove(&head).unwrap_or_default();
-        let child = if tails.is_empty() {
-            FieldDesc::Structure {
-                struct_id: String::new(),
-                fields: Vec::new().into(),
-            }
-        } else {
-            FieldDesc::Structure {
-                struct_id: String::new(),
-                fields: build_nested(&tails).into(),
-            }
-        };
-        out.push((head, child));
-    }
-    out
-}
-
-/// Attach a per-field `_options` sub-structure to the node at the
-/// dotted `path` inside an already-built nested field tree.
-///
-/// Mirrors pvDataCPP `createRequest`: `field(value[deadband=abs:1.0])`
-/// places the option under `field.value._options.deadband`. The node
-/// for `path` is guaranteed to exist because `to_field_desc` folds
-/// every field-option path into the selector set before building the
-/// tree. Each option is emitted as a `string` member carrying its
-/// (possibly non-identifier) value verbatim. An empty option list is
-/// a no-op.
-fn attach_field_options(tree: &mut [(String, FieldDesc)], path: &str, opts: &[(String, String)]) {
-    if opts.is_empty() {
-        return;
-    }
-    let mut split = path.splitn(2, '.');
-    let head = split.next().unwrap_or("");
-    let tail = split.next();
-
-    let Some((_, child)) = tree.iter_mut().find(|(n, _)| n == head) else {
-        // Unreachable in practice (the node was just built), but stay
-        // total rather than panic on a malformed call.
-        return;
+    let desc = FieldDesc::Structure {
+        struct_id: String::new(),
+        fields: fields.into(),
     };
-    let FieldDesc::Structure { fields, .. } = child else {
-        return;
-    };
-    // Rebuilt rather than edited: the new member changes the bit count of
-    // this structure and of every ancestor, each recomputed on the way out.
-    let mut members = std::mem::take(fields).into_vec();
-    match tail {
-        Some(rest) => attach_field_options(&mut members, rest, opts),
-        None => {
-            let opt_fields: Vec<(String, FieldDesc)> = opts
-                .iter()
-                .map(|(k, _)| {
-                    (
-                        k.clone(),
-                        FieldDesc::Scalar(crate::pvdata::ScalarType::String),
-                    )
-                })
-                .collect();
-            // Replace an existing `_options` (repeated bracket on the
-            // same field) rather than appending a duplicate member.
-            members.retain(|(n, _)| n != "_options");
-            members.push((
-                "_options".to_string(),
-                FieldDesc::Structure {
-                    struct_id: String::new(),
-                    fields: opt_fields.into(),
-                },
-            ));
-        }
-    }
-    *fields = members.into();
+    (desc, PvField::Structure(value))
 }
 
 /// Errors from [`PvRequestExpr::parse`].
@@ -999,7 +856,8 @@ impl<'a> Parser<'a> {
                 self.advance(1);
                 Ok(Token::Equal)
             }
-            _ if is_ident_start(c) => {
+            // A pvxs name may start with any character it may hold.
+            _ if is_ident_start(c) || (self.strict && is_ident(c)) => {
                 let start = self.pos;
                 while let Some(c) = self.peek_char() {
                     if is_ident(c) {
@@ -1110,6 +968,12 @@ impl<'a> Parser<'a> {
         prefix: &str,
         out: &mut PvRequestExpr,
     ) -> Result<(), PvRequestParseError> {
+        // pvxs `name_validate` (type.cpp:194-215).
+        if self.strict && segments(&name).any(|n| n.starts_with(|c: char| c.is_ascii_digit())) {
+            return Err(PvRequestParseError::InvalidIdent {
+                pos: self.pos - name.len(),
+            });
+        }
         let joined = join_path(prefix, &name);
         // Look ahead: a `{` opens a member group, a `[` opens a
         // per-field option bracket; anything else ends the entry.
@@ -1173,7 +1037,15 @@ impl<'a> Parser<'a> {
         field_path: &str,
         out: &mut PvRequestExpr,
     ) -> Result<(), PvRequestParseError> {
-        let mut opts: Vec<(String, String)> = Vec::new();
+        // One set per path: `field(value[a=1],value[b=2])` is one bracket.
+        let at = match out.field_options.iter().position(|(p, _)| p == field_path) {
+            Some(at) => at,
+            None => {
+                out.field_options.push((field_path.to_string(), Vec::new()));
+                out.field_options.len() - 1
+            }
+        };
+        let opts = &mut out.field_options[at].1;
         loop {
             let tok = self.lex()?;
             match tok {
@@ -1185,7 +1057,7 @@ impl<'a> Parser<'a> {
                 Token::Name(key) => {
                     self.expect(Token::Equal)?;
                     let val = self.lex_value()?;
-                    opts.push((key, val));
+                    set_option(opts, key, val);
                 }
                 other => {
                     return Err(PvRequestParseError::UnexpectedChar {
@@ -1195,12 +1067,8 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        // Merge into any existing option set for the same field path
-        // (`field(value[a=1],value[b=2])` is equivalent to one bracket).
-        if let Some((_, existing)) = out.field_options.iter_mut().find(|(p, _)| p == field_path) {
-            existing.extend(opts);
-        } else if !opts.is_empty() {
-            out.field_options.push((field_path.to_string(), opts));
+        if out.field_options[at].1.is_empty() {
+            out.field_options.remove(at);
         }
         Ok(())
     }
@@ -1229,9 +1097,16 @@ impl<'a> Parser<'a> {
         self.skip_whitespace();
         if self.strict {
             // pvxs `parse_options` (clientreq.cpp:255-268) requires the value
-            // to be a `name` token (`[A-Za-z0-9._]+`); quoted strings and
-            // `:`/`-`/`+`-bearing runs are outside its grammar.
-            return self.lex_value_strict();
+            // to be a `name` token, which `field` and `record` are not.
+            let pos = self.pos;
+            return match self.lex()? {
+                Token::Name(value) => Ok(value),
+                got => Err(PvRequestParseError::Expected {
+                    pos,
+                    want: "name option value (pvxs grammar)".into(),
+                    got: format!("{got:?}"),
+                }),
+            };
         }
         if self.peek_char() == Some('"') {
             return self.lex_quoted_value();
@@ -1248,33 +1123,6 @@ impl<'a> Parser<'a> {
             return Err(PvRequestParseError::Expected {
                 pos: self.pos,
                 want: "option value".into(),
-                got: self
-                    .peek_char()
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "EOF".into()),
-            });
-        }
-        Ok(self.input[start..self.pos].to_string())
-    }
-
-    /// Lex an option value under the strict pvxs grammar: a single `name`
-    /// token (`[A-Za-z0-9._]+`). Rejects quoted strings and any run that
-    /// stops on a non-`name` character (`:`, `-`, `+`), matching pvxs
-    /// `parse_options` requiring `lextok==name` for the value
-    /// (clientreq.cpp:262-263).
-    fn lex_value_strict(&mut self) -> Result<String, PvRequestParseError> {
-        let start = self.pos;
-        while let Some(c) = self.peek_char() {
-            if is_ident(c) {
-                self.advance(c.len_utf8());
-            } else {
-                break;
-            }
-        }
-        if self.pos == start {
-            return Err(PvRequestParseError::Expected {
-                pos: self.pos,
-                want: "name option value (pvxs grammar)".into(),
                 got: self
                     .peek_char()
                     .map(|c| c.to_string())
@@ -1401,8 +1249,8 @@ impl<'a> Parser<'a> {
                     // testpvreq.cpp:232-256) — only the typed builder
                     // carries bool/int.
                     let val = self.lex_value()?;
-                    out.record_options
-                        .push((key, ScalarValue::String(val.into())));
+                    let val = ScalarValue::String(val.into());
+                    set_option(&mut out.record_options, key, val);
                 }
                 other => {
                     return Err(PvRequestParseError::UnexpectedChar {
@@ -1443,13 +1291,11 @@ impl<'a> Parser<'a> {
                 }
                 Token::Name(key) if !after_pair => {
                     self.expect(Token::Equal)?;
-                    // Strict values are pvxs `name` tokens (lex_value routes
-                    // to lex_value_strict here); the parsed-text path is
-                    // always string-typed (pvxs PVRParser stores
+                    // The parsed-text path is always string-typed (pvxs PVRParser stores
                     // `string pipeline = "true"`, testpvreq.cpp:232-256).
                     let val = self.lex_value()?;
-                    out.record_options
-                        .push((key, ScalarValue::String(val.into())));
+                    let val = ScalarValue::String(val.into());
+                    set_option(&mut out.record_options, key, val);
                     after_pair = true;
                 }
                 Token::Eof => {
@@ -1688,6 +1534,26 @@ mod tests {
             PvRequestExpr::parse("field(a.b{c,d})").unwrap(),
             PvRequestExpr::parse("field(a.b.c,a.b.d)").unwrap()
         );
+    }
+
+    #[test]
+    fn an_empty_path_segment_selects_nothing() {
+        let expr = |path: &str| PvRequestExpr {
+            fields: vec![path.into()],
+            ..Default::default()
+        };
+        for (path, same) in [(".value", "value"), ("alarm..severity.", "alarm.severity")] {
+            let (got, want) = (expr(path), expr(same));
+            assert_eq!(got.to_field_desc(), want.to_field_desc(), "{path}");
+            assert_eq!(got.top_level_fields(), want.top_level_fields(), "{path}");
+            assert!(got.has_field_selectors(), "{path}");
+        }
+        for path in ["", "."] {
+            let (got, all) = (expr(path), PvRequestExpr::default());
+            assert_eq!(got.to_field_desc(), all.to_field_desc(), "{path:?}");
+            assert!(got.top_level_fields().is_empty(), "{path:?}");
+            assert!(!got.has_field_selectors(), "{path:?}");
+        }
     }
 
     #[test]
@@ -2032,7 +1898,7 @@ mod tests {
 
     #[test]
     fn brace_group_repeated_subfield_dedups_in_nested_tree() {
-        // `a{b,b.c}` → paths a.b and a.b.c; build_nested must merge them
+        // `a{b,b.c}` → paths a.b and a.b.c; the tree must merge them
         // under a single `a` → `b` node, same as the dotted spelling.
         let brace = PvRequestExpr::parse("field(a{b,b.c})").unwrap();
         let dotted = PvRequestExpr::parse("field(a.b,a.b.c)").unwrap();
@@ -2073,6 +1939,35 @@ mod tests {
             .expect("strict pvxs form parses")
             .build();
         assert_eq!(ok.fields, ["value", "alarm.severity"]);
+    }
+
+    #[test]
+    fn builder_pv_request_adds_to_what_the_builder_holds() {
+        let add = |b: PvRequestBuilder, lenient, text| {
+            if lenient {
+                b.pv_request_lenient(text)
+            } else {
+                b.pv_request(text)
+            }
+            .expect("parses")
+        };
+        for lenient in [false, true] {
+            let held = PvRequestBuilder::new()
+                .field("alarm")
+                .record("pipeline", true)
+                .record("queueSize", 4u32);
+            let added = add(held.clone(), lenient, "field(value)record[queueSize=8]").build();
+            assert_eq!(added.fields, ["alarm", "value"]);
+            assert_eq!(
+                option_values(&added),
+                [
+                    ("pipeline".to_string(), ScalarValue::Boolean(true)),
+                    ("queueSize".to_string(), ScalarValue::String("8".into())),
+                ],
+                "an option named again takes the later value"
+            );
+            assert_eq!(add(held.clone(), lenient, "").build(), held.build());
+        }
     }
 
     // ── typed builder vs parsed-text wire descriptor (pvxs
@@ -2393,6 +2288,143 @@ mod tests {
         );
     }
 
+    /// The bytes sent are the encoding of the type and value an expression
+    /// says it stands for.
+    #[test]
+    fn a_request_is_sent_as_its_type_and_value() {
+        let long = "n".repeat(300);
+        let mut exprs: Vec<PvRequestExpr> = [
+            "",
+            "field(value)",
+            "field(value,alarm.severity,alarm.status)record[pipeline=true]",
+            "field(value[a=1,b=2],value.x,value.y[c=3],value._options.d,_options.e)record[a=1,b=2,a=3]",
+            &format!("field({long}.{long})record[{long}={long}]"),
+        ]
+        .map(|text| PvRequestExpr::parse(text).unwrap())
+        .into();
+        exprs.push(
+            PvRequestBuilder::new()
+                .record("b", true)
+                .record("i", -2i32)
+                .record("d", 1.5f64)
+                .record("s", "text")
+                .build(),
+        );
+        for expr in exprs {
+            for order in [ByteOrder::Little, ByteOrder::Big] {
+                let whole = RawPvRequest::new(expr.to_field_desc(), expr.to_pv_field());
+                let big_endian = order == ByteOrder::Big;
+                assert_eq!(
+                    expr.encode(big_endian),
+                    whole.encode(big_endian).unwrap(),
+                    "{expr:?} {order:?}"
+                );
+            }
+        }
+    }
+
+    /// A C server refuses a request type with two members of one name and
+    /// drops the connection, so an option goes out once, at its last value.
+    #[test]
+    fn an_option_given_twice_is_sent_once_at_its_last_value() {
+        let text = |v: &str| ScalarValue::String(v.into());
+        let parse = |s| PvRequestExpr::parse(s).unwrap();
+        let strict = |s| PvRequestExpr::parse_pvxs_compat(s).unwrap();
+        let mut by_hand = strict("record[queueSize=4]");
+        by_hand
+            .record_options
+            .push(("queueSize".into(), 8u32.into()));
+        by_hand.field_options = vec![
+            ("value".into(), vec![("a".into(), "1".into())]),
+            ("value".into(), vec![("a".into(), "2".into())]),
+        ];
+        const RECORD: &str = "record._options";
+        const VALUE: &str = "field.value._options";
+        let cases = [
+            (
+                strict("record[queueSize=4,queueSize=8]field(value)"),
+                RECORD,
+                vec![("queueSize", text("8"))],
+            ),
+            (
+                parse("record[queueSize=4,pipeline=true,queueSize=8]"),
+                RECORD,
+                vec![("queueSize", text("8")), ("pipeline", text("true"))],
+            ),
+            (
+                strict("record[queueSize=4]record[queueSize=8]"),
+                RECORD,
+                vec![("queueSize", text("8"))],
+            ),
+            (
+                PvRequestBuilder::new()
+                    .record("queueSize", "4")
+                    .record("queueSize", 8u32)
+                    .build(),
+                RECORD,
+                vec![("queueSize", ScalarValue::UInt(8))],
+            ),
+            (
+                parse("field(value[a=1,a=2])"),
+                VALUE,
+                vec![("a", text("2"))],
+            ),
+            (
+                parse("field(value[a=1,b=1],value[a=2])"),
+                VALUE,
+                vec![("a", text("2")), ("b", text("1"))],
+            ),
+            (
+                parse("field(value._options.a,value[a=2])"),
+                VALUE,
+                vec![("a", text("2"))],
+            ),
+            (
+                by_hand.clone(),
+                RECORD,
+                vec![("queueSize", ScalarValue::UInt(8))],
+            ),
+            (by_hand, VALUE, vec![("a", text("2"))]),
+        ];
+        for (expr, options, want) in cases {
+            let sent = expr.encode(false);
+            let mut cur = std::io::Cursor::new(&sent[..]);
+            let desc =
+                crate::pvdata::encode::decode_type_desc(&mut cur, ByteOrder::Little).unwrap();
+            let value =
+                crate::pvdata::encode::decode_pv_field(&desc, &mut cur, ByteOrder::Little).unwrap();
+            assert_eq!(cur.position() as usize, sent.len(), "{expr:?}");
+            fn names_are_unique(desc: &FieldDesc) -> bool {
+                let FieldDesc::Structure { fields, .. } = desc else {
+                    return true;
+                };
+                fields.iter().enumerate().all(|(i, (name, sub))| {
+                    fields[..i].iter().all(|(n, _)| n != name) && names_are_unique(sub)
+                })
+            }
+            assert!(names_are_unique(&desc), "{expr:?}: {desc}");
+            let mut at = &value;
+            for name in options.split('.') {
+                let PvField::Structure(s) = at else {
+                    panic!("{expr:?}: {value}")
+                };
+                at = s.get_field(name).unwrap();
+            }
+            let PvField::Structure(held) = at else {
+                panic!("{expr:?}: {value}")
+            };
+            let held: Vec<_> = held
+                .fields
+                .iter()
+                .map(|(name, v)| match v {
+                    PvField::Scalar(v) => (name.as_ref(), v.clone()),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(held, want, "{expr:?}");
+        }
+    }
+
     #[test]
     fn field_options_round_trip_through_encode() {
         // The expression must encode to wire bytes without panicking
@@ -2551,6 +2583,66 @@ mod tests {
             "pvxs value is a name token; ':' ends it and the trailing run is a parse error"
         );
         assert!(PvRequestExpr::parse("record[deadband=abs:1.0]").is_ok());
+    }
+
+    /// pvxs lexes `field` and `record` as keywords wherever they stand
+    /// (clientreq.cpp:180-189), so neither is an option value.
+    #[test]
+    fn pvxs_compat_rejects_a_keyword_as_option_value() {
+        for word in ["field", "record"] {
+            for request in [
+                format!("record[a={word}]"),
+                format!("record[a= {word}]"),
+                format!("record[a=b,c={word}]"),
+                format!("record[{word}=a]"),
+                format!("field({word})"),
+            ] {
+                assert!(
+                    PvRequestExpr::parse_pvxs_compat(&request).is_err(),
+                    "pvxs refuses {request}"
+                );
+            }
+            assert!(PvRequestExpr::parse(&format!("record[a={word}]")).is_ok());
+        }
+    }
+
+    /// Names that only look like a keyword, or start with a digit or a dot,
+    /// are pvxs `name` tokens.
+    #[test]
+    fn pvxs_compat_accepts_every_name_as_option_value() {
+        for value in ["fields", "field.a", "_record", "Field", "4", ".5", "."] {
+            let request = format!("record[a={value}]");
+            let expr = PvRequestExpr::parse_pvxs_compat(&request).expect(&request);
+            assert_eq!(expr.record_options, [rec_s("a", value)]);
+        }
+        let dotted = PvRequestExpr::parse_pvxs_compat("field(.value)").unwrap();
+        let plain = PvRequestExpr::parse_pvxs_compat("field(value)").unwrap();
+        assert_eq!(dotted.to_field_desc(), plain.to_field_desc());
+    }
+
+    /// A field name does not start with a digit in pvxs; the key of an option
+    /// may (`pvxget -r` checked for each).
+    #[test]
+    fn pvxs_compat_refuses_a_field_name_that_starts_with_a_digit() {
+        for (request, pos) in [
+            ("1a", 0),
+            ("field(7)", 6),
+            ("field(value,2b)", 12),
+            ("field( a.1b)", 7),
+            ("field(.1a)", 6),
+        ] {
+            assert_eq!(
+                PvRequestExpr::parse_pvxs_compat(request),
+                Err(PvRequestParseError::InvalidIdent { pos }),
+                "{request}"
+            );
+        }
+        for request in ["_1", "field(a1.b2)", "field(a.)", "record[1a=2b]"] {
+            assert!(
+                PvRequestExpr::parse_pvxs_compat(request).is_ok(),
+                "{request}"
+            );
+        }
     }
 
     /// pvxs `PVRParser::lex` (clientreq.cpp:146-147) skips only the literal

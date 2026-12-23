@@ -37,9 +37,7 @@ const RESOLVE_CONCURRENCY: usize = 16;
 /// decoded and waiting for queue space.
 const MAX_CONSUMED_FRAMES: usize = 64 + RESOLVE_CONCURRENCY + 1;
 
-/// Every `has_pv` waits until `gate` is open. The server wraps the source in
-/// a composite whose `resolve_owner` runs `has_pv` a second time per name,
-/// so the gate is a level, not a count of admissions.
+/// Every `has_pv` waits until `gate` is open.
 struct GatedSource {
     gate: watch::Sender<bool>,
     in_has_pv: AtomicUsize,

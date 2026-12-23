@@ -8,7 +8,8 @@
 //!
 //! ## Exposed PVs
 //!
-//! All names use the configurable prefix (default `"gateway:"`).
+//! All names use the configurable prefix (default `"gateway:"`). Each has its
+//! description in a string PV of its own, `<prefix><name>.DESC`, as C's do.
 //!
 //! Native names:
 //!
@@ -24,7 +25,7 @@
 //! | `<prefix>totalEvents` | Long | Cumulative event count |
 //! | `<prefix>heartbeat` | Long | Incrementing heartbeat counter |
 //! | `<prefix>putCount` | Long | Cumulative put count (for putlog) |
-//! | `<prefix>readOnlyRejects` | Long | Puts rejected because read_only=true |
+//! | `<prefix>readOnlyRejects` | Long | Puts the access check refused after the client was granted the write (all of them under `--putlog-all`) |
 //! | `<prefix>perHostConnections` | Long | Distinct downstream client hosts |
 //!
 //! C++ ca-gateway compatibility aliases — kept so dashboards
@@ -89,7 +90,7 @@
 //! | `<prefix>postEventCount` | Long | Cumulative monitor posts fanned downstream |
 //! | `<prefix>loopCount` | Long | Cumulative gateway run-loop iterations |
 
-// RTEMS-EXEC-MODEL-ALLOW(10): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(11): checked - these run and pass in the exec-backend
 // suite.
 
 use std::collections::HashMap;
@@ -99,12 +100,91 @@ use std::time::Instant;
 
 use epics_base_rs::error::DbStatus;
 use epics_base_rs::server::database::PvDatabase;
-use epics_base_rs::server::pv::{WriteForward, WriteHook};
+use epics_base_rs::server::pv::{ProcessVariable, PvMetadata, WriteForward, WriteHook};
+use epics_base_rs::server::snapshot::DisplayInfo;
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::server::ServerStats;
 use tokio::sync::{Mutex, RwLock};
 
 use super::cache::PvCache;
+
+/// What one of the gateway's own PVs serves besides its value, an entry of
+/// C's stat table (`gateServer::initStats`, gateServer.cc:1900-2095).
+#[derive(Clone, Copy)]
+pub(super) struct OwnPvInfo {
+    pub(super) desc: &'static str,
+    pub(super) units: &'static str,
+    pub(super) precision: i16,
+}
+
+impl OwnPvInfo {
+    pub(super) const fn count(desc: &'static str) -> Self {
+        Self {
+            desc,
+            units: "",
+            precision: 0,
+        }
+    }
+
+    const fn rate(desc: &'static str) -> Self {
+        Self {
+            desc,
+            units: "Hz",
+            precision: 2,
+        }
+    }
+
+    const fn fraction(desc: &'static str) -> Self {
+        Self {
+            desc,
+            units: "",
+            precision: 3,
+        }
+    }
+}
+
+/// Refuse a client's write to a PV the gateway alone sets, as
+/// `gateServer::processStat` answers one to a stat `S_casApp_noSupport`
+/// (gateServer.cc:1864-1866). C has posted the written value by then
+/// (gateStat.cc:261-264); here it is never stored.
+fn refuse_write() -> WriteHook {
+    Arc::new(|_write, _ctx| {
+        Box::pin(async { Err::<WriteForward, _>(DbStatus::CAS_APP_NO_SUPPORT) })
+    })
+}
+
+/// Host the gateway's own PV `name`, whose client writes go to `write`, and
+/// its description as `<name>.DESC` (gateServer.cc:2097-2101).
+pub(super) fn publish_own_pv(
+    db: &PvDatabase,
+    name: &str,
+    init: EpicsValue,
+    info: OwnPvInfo,
+    write: WriteHook,
+) {
+    let pv = ProcessVariable::new(name, init);
+    pv.set_metadata(PvMetadata {
+        display: Some(DisplayInfo {
+            units: info.units.into(),
+            precision: info.precision,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    pv.set_write_hook(write);
+    let desc = ProcessVariable::new(format!("{name}.DESC"), EpicsValue::String(info.desc.into()));
+    desc.set_write_hook(refuse_write());
+    for pv in [pv, desc] {
+        let name = pv.name.clone();
+        if let Err(e) = db.add_simple_pv(pv) {
+            tracing::warn!(
+                pv = %name,
+                error = %e,
+                "ca_gateway: own PV not published (name already in use)"
+            );
+        }
+    }
+}
 
 /// Insert the C stat-PV namespace separator.
 ///
@@ -147,7 +227,7 @@ pub struct Stats {
     pub total_events: AtomicU64,
     /// Cumulative put count.
     pub put_count: AtomicU64,
-    /// Puts rejected because gateway is in read-only mode.
+    /// Puts [`Self::record_readonly_reject`] counted.
     pub read_only_rejects: AtomicU64,
     /// Heartbeat counter.
     pub heartbeat: AtomicU64,
@@ -279,7 +359,9 @@ impl Stats {
         self.loop_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Record a put that was rejected by read-only mode.
+    /// Record a put the access check refused: under a put log of every write
+    /// each one, else only one a reload refuses before its client has been
+    /// told of the change, as the CA server answers the others itself.
     pub fn record_readonly_reject(&self) {
         self.read_only_rejects.fetch_add(1, Ordering::Relaxed);
     }
@@ -311,34 +393,43 @@ impl Stats {
         self.per_host.lock().await.len()
     }
 
-    /// Pre-register all stats PVs in the shadow database with placeholder values.
-    /// Called once during gateway build.
+    /// Publish all stats PVs in `db` with placeholder values. Called once
+    /// during gateway build.
     pub async fn publish_initial(&self, db: &PvDatabase) {
         let p = &self.prefix;
         if p.is_empty() {
             return;
         }
-        // A client's write to a stat fails, as `gateServer::processStat`
-        // answers it `S_casApp_noSupport` (gateServer.cc:1864-1866). C has
-        // posted the written value by then (gateStat.cc:261-264); here it is
-        // never stored.
-        let refuse: WriteHook = Arc::new(|_write, _ctx| {
-            Box::pin(async { Err::<WriteForward, _>(DbStatus::CAS_APP_NO_SUPPORT) })
-        });
-
-        for (suffix, init) in [
-            ("totalPvs", EpicsValue::Long(0)),
-            ("upstreamCount", EpicsValue::Long(0)),
-            ("connectingCount", EpicsValue::Long(0)),
-            ("activeCount", EpicsValue::Long(0)),
-            ("inactiveCount", EpicsValue::Long(0)),
-            ("deadCount", EpicsValue::Long(0)),
-            ("eventRate", EpicsValue::Double(0.0)),
-            ("totalEvents", EpicsValue::Long(0)),
-            ("heartbeat", EpicsValue::Long(0)),
-            ("putCount", EpicsValue::Long(0)),
-            ("readOnlyRejects", EpicsValue::Long(0)),
-            ("perHostConnections", EpicsValue::Long(0)),
+        let (count, rate, fraction) = (OwnPvInfo::count, OwnPvInfo::rate, OwnPvInfo::fraction);
+        for (suffix, init, info) in [
+            ("totalPvs", EpicsValue::Long(0), count("Cached PVs")),
+            (
+                "upstreamCount",
+                EpicsValue::Long(0),
+                count("Upstream Subscriptions"),
+            ),
+            (
+                "connectingCount",
+                EpicsValue::Long(0),
+                count("Connecting PVs"),
+            ),
+            ("activeCount", EpicsValue::Long(0), count("Active PVs")),
+            ("inactiveCount", EpicsValue::Long(0), count("Inactive PVs")),
+            ("deadCount", EpicsValue::Long(0), count("Dead PVs")),
+            ("eventRate", EpicsValue::Double(0.0), rate("Event Rate")),
+            ("totalEvents", EpicsValue::Long(0), count("Total Events")),
+            ("heartbeat", EpicsValue::Long(0), count("Gateway heartbeat")),
+            ("putCount", EpicsValue::Long(0), count("Total Puts")),
+            (
+                "readOnlyRejects",
+                EpicsValue::Long(0),
+                count("Rejected Puts"),
+            ),
+            (
+                "perHostConnections",
+                EpicsValue::Long(0),
+                count("Client Hosts"),
+            ),
             // aliases matching C++ ca-gateway (gateServer.cc:
             // 1903-1965) so dashboards/scripts written against the C
             // names keep working. Connected = active + inactive
@@ -350,20 +441,40 @@ impl Stats {
             // = aitEnumFloat64, gateStat.cc:235-238). The C-name compat
             // aliases must therefore be Double, not Long, or a downstream
             // client sees a divergent native type at CREATE_CHANNEL.
-            ("vctotal", EpicsValue::Double(0.0)),
-            ("pvtotal", EpicsValue::Double(0.0)),
-            ("connected", EpicsValue::Double(0.0)),
-            ("active", EpicsValue::Double(0.0)),
-            ("inactive", EpicsValue::Double(0.0)),
-            ("unconnected", EpicsValue::Double(0.0)),
-            ("dead", EpicsValue::Double(0.0)),
-            ("connecting", EpicsValue::Double(0.0)),
-            ("disconnected", EpicsValue::Double(0.0)),
-            ("clientEventRate", EpicsValue::Double(0.0)),
+            ("vctotal", EpicsValue::Double(0.0), count("Total VCs")),
+            ("pvtotal", EpicsValue::Double(0.0), count("Total PVs")),
+            ("connected", EpicsValue::Double(0.0), count("Connected PVs")),
+            ("active", EpicsValue::Double(0.0), count("Active PVs")),
+            ("inactive", EpicsValue::Double(0.0), count("Inactive PVs")),
+            (
+                "unconnected",
+                EpicsValue::Double(0.0),
+                count("Unconnected PVs"),
+            ),
+            ("dead", EpicsValue::Double(0.0), count("Dead PVs")),
+            (
+                "connecting",
+                EpicsValue::Double(0.0),
+                count("Connecting PVs"),
+            ),
+            (
+                "disconnected",
+                EpicsValue::Double(0.0),
+                count("Disconnected PVs"),
+            ),
+            (
+                "clientEventRate",
+                EpicsValue::Double(0.0),
+                rate("Client Event Rate"),
+            ),
             // Downstream search-resolution rate. C ca-gateway exposes
             // `existTestRate` (gateServer.cc:1991) from a counter
             // separate from the upstream event counters.
-            ("existTestRate", EpicsValue::Double(0.0)),
+            (
+                "existTestRate",
+                EpicsValue::Double(0.0),
+                rate("Exist Test Rate"),
+            ),
             // The remaining C RATE_STATS / CAS_DIAGNOSTICS rate names.
             // Both build macros are default-on (CONFIG_SITE:60,69), so a
             // default C build's initStats (gateServer.cc:1976-2028)
@@ -378,12 +489,28 @@ impl Stats {
             // once a stats handle is installed, and stay 0.0 until then
             // (served, not absent). All are DBR_DOUBLE to match gateStat
             // STAT_DOUBLE.
-            ("clientPostRate", EpicsValue::Double(0.0)),
-            ("loopRate", EpicsValue::Double(0.0)),
-            ("cpuFract", EpicsValue::Double(0.0)),
-            ("load", EpicsValue::Double(0.0)),
-            ("serverEventRate", EpicsValue::Double(0.0)),
-            ("serverPostRate", EpicsValue::Double(0.0)),
+            (
+                "clientPostRate",
+                EpicsValue::Double(0.0),
+                rate("Client Post Rate"),
+            ),
+            ("loopRate", EpicsValue::Double(0.0), rate("Loop Rate")),
+            (
+                "cpuFract",
+                EpicsValue::Double(0.0),
+                fraction("CPU Fraction"),
+            ),
+            ("load", EpicsValue::Double(0.0), fraction("Load")),
+            (
+                "serverEventRate",
+                EpicsValue::Double(0.0),
+                rate("Server Event Rate"),
+            ),
+            (
+                "serverPostRate",
+                EpicsValue::Double(0.0),
+                rate("Server Post Rate"),
+            ),
             // B5: RATE_STATS internals — tokio-model equivalents of
             // the C++ ca-gateway gateServer counters. `fd` is Rust-native:
             // C's `statFd` is compiled in only under the non-default
@@ -394,19 +521,20 @@ impl Stats {
             // clientEventCount/postEventCount/loopCount have no C-name
             // counterpart (C exposes rates, not raw counts), so they
             // stay Long as a Rust-native API surface.
-            ("fd", EpicsValue::Double(0.0)),
-            ("clientEventCount", EpicsValue::Long(0)),
-            ("postEventCount", EpicsValue::Long(0)),
-            ("loopCount", EpicsValue::Long(0)),
+            ("fd", EpicsValue::Double(0.0), count("FDs")),
+            (
+                "clientEventCount",
+                EpicsValue::Long(0),
+                count("Total Client Events"),
+            ),
+            (
+                "postEventCount",
+                EpicsValue::Long(0),
+                count("Total Client Posts"),
+            ),
+            ("loopCount", EpicsValue::Long(0), count("Total Loops")),
         ] {
-            let pv = format!("{p}{suffix}");
-            if let Err(e) = db.add_pv_with_hook(&pv, init, refuse.clone()).await {
-                tracing::warn!(
-                    pv = %pv,
-                    error = %e,
-                    "ca_gateway stats: pre-register skipped (name already in use)"
-                );
-            }
+            publish_own_pv(db, &format!("{p}{suffix}"), init, info, refuse_write());
         }
     }
 
@@ -619,10 +747,10 @@ impl Stats {
             db.put_pv_and_post(&n_inactive, EpicsValue::Long(inactive as i32)),
             db.put_pv_and_post(&n_dead, EpicsValue::Long(dead as i32)),
             db.put_pv_and_post(&n_rate, EpicsValue::Double(event_rate)),
-            db.put_pv_and_post(&n_events, EpicsValue::Long(total_events as i32)),
-            db.put_pv_and_post(&n_heartbeat, EpicsValue::Long(heartbeat as i32)),
-            db.put_pv_and_post(&n_put, EpicsValue::Long(put_count as i32)),
-            db.put_pv_and_post(&n_readonly, EpicsValue::Long(readonly as i32)),
+            db.put_pv_and_post(&n_events, counted(total_events)),
+            db.put_pv_and_post(&n_heartbeat, counted(heartbeat)),
+            db.put_pv_and_post(&n_put, counted(put_count)),
+            db.put_pv_and_post(&n_readonly, counted(readonly)),
             db.put_pv_and_post(&n_hosts, EpicsValue::Long(host_count as i32)),
             // C-name compat aliases are served as DBR_DOUBLE to match C
             // ca-gateway (gateStat STAT_DOUBLE). `vctotal` counts only
@@ -643,15 +771,9 @@ impl Stats {
             db.put_pv_and_post(&n_client_event_rate, EpicsValue::Double(event_rate)),
             db.put_pv_and_post(&n_exist_test_rate, EpicsValue::Double(exist_test_rate)),
             // B5 RATE_STATS internals.
-            db.put_pv_and_post(
-                &n_client_event_count,
-                EpicsValue::Long(client_event_count as i32),
-            ),
-            db.put_pv_and_post(
-                &n_post_event_count,
-                EpicsValue::Long(post_event_count as i32),
-            ),
-            db.put_pv_and_post(&n_loop_count, EpicsValue::Long(loop_count as i32)),
+            db.put_pv_and_post(&n_client_event_count, counted(client_event_count),),
+            db.put_pv_and_post(&n_post_event_count, counted(post_event_count),),
+            db.put_pv_and_post(&n_loop_count, counted(loop_count)),
             // C RATE_STATS / CAS_DIAGNOSTICS rate PVs. clientPostRate and
             // loopRate carry the live rates computed above. cpuFract/load
             // are posted separately below (their procfs source can be
@@ -696,10 +818,7 @@ impl Stats {
         let n = self.heartbeat.fetch_add(1, Ordering::Relaxed) + 1;
         if !self.prefix.is_empty() {
             let _ = db
-                .put_pv_and_post(
-                    &format!("{}heartbeat", self.prefix),
-                    EpicsValue::Long(n as i32),
-                )
+                .put_pv_and_post(&format!("{}heartbeat", self.prefix), counted(n))
                 .await;
         }
     }
@@ -707,6 +826,12 @@ impl Stats {
     pub fn prefix(&self) -> &str {
         &self.prefix
     }
+}
+
+/// A counter as its `DBR_LONG` PV serves it: past `i32::MAX` it starts
+/// again at 0, never negative. The reports give the whole count.
+fn counted(n: u64) -> EpicsValue {
+    EpicsValue::Long((n & i32::MAX as u64) as i32)
 }
 
 /// Seconds per scheduler jiffy used to scale `/proc/<pid>/stat`
@@ -1056,6 +1181,53 @@ mod tests {
                 "{name} must be served (C default RATE_STATS/CAS_DIAGNOSTICS name)"
             );
         }
+    }
+
+    /// A counter that outgrew its `DBR_LONG` starts again at 0, and none
+    /// reads negative.
+    #[tokio::test]
+    async fn a_counter_past_a_long_is_never_negative() {
+        let stats = Stats::new("g:".into());
+        let db = PvDatabase::new();
+        stats.publish_initial(&db).await;
+        let cache = RwLock::new(PvCache::new());
+        const LAST: u64 = i32::MAX as u64;
+        for (count, served) in [
+            (LAST, i32::MAX),
+            (LAST + 1, 0),
+            (LAST + 8, 7),
+            (2 * LAST + 2, 0),
+        ] {
+            for counter in [
+                &stats.total_events,
+                &stats.heartbeat,
+                &stats.put_count,
+                &stats.read_only_rejects,
+                &stats.post_event_count,
+                &stats.loop_count,
+            ] {
+                counter.store(count, Ordering::Relaxed);
+            }
+            stats.refresh(&cache, &db, 0, 0).await;
+            for name in [
+                "g:totalEvents",
+                "g:heartbeat",
+                "g:putCount",
+                "g:readOnlyRejects",
+                "g:clientEventCount",
+                "g:postEventCount",
+                "g:loopCount",
+            ] {
+                assert_eq!(
+                    db.get_pv(name).unwrap(),
+                    EpicsValue::Long(served),
+                    "{name} at {count}"
+                );
+            }
+        }
+        stats.heartbeat.store(LAST, Ordering::Relaxed);
+        stats.heartbeat_tick(&db).await;
+        assert_eq!(db.get_pv("g:heartbeat").unwrap(), EpicsValue::Long(0));
     }
 
     #[tokio::test]

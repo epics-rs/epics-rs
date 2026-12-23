@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use crate::server::database::dbr_delivery::prepare_read;
 use crate::server::database::field_io::PutAt;
+use crate::server::database::filters::channel::db_channel_create_at;
 use crate::server::database::filters::{ChannelCreateError, ChannelName, FilterChain};
 use crate::server::database::{PvDatabase, PvEntry};
 use crate::server::event_queue::{DeliveryContext, EventReader, EventUser};
@@ -206,27 +207,11 @@ pub async fn channel_create(
     pv_name: &[u8],
     peer: Option<std::net::SocketAddr>,
 ) -> Result<DbAccessChannel, CreateRefusal> {
-    // epics-base 3.15.7 channel-filter suffix
-    // (`REC.{"dbnd":{"d":0.5}}`). Split the JSON suffix off
-    // for the record lookup, but keep `pv_name` verbatim so
-    // the audit log and `ChannelCreated`/`ChannelCleared`
-    // events still surface the literal string the client
-    // used. `filter_suffix` is stashed on the channel so
-    // EVENT_ADD can build a `FilterChain` from it later.
-    //
-    // The `$` long-string modifier (C dbChannel.c:486-505) is peeled
-    // there too, after the suffix and before the `record.FIELD`
-    // split — including for a bare `REC$` with no explicit `.FIELD`,
-    // which used to leave `$` on the record key so `find_entry_from`
-    // missed the record entirely. `long_string` makes every delivery
-    // path convert the value to DBR_CHAR with a NUL terminator.
-    let name = crate::server::database::filters::parse_channel_name(pv_name);
-
     // thread the connection peer into the search
     // resolver so the CA gateway applies host-scoped `.pvlist`
     // `DENY FROM host` admission on CREATE_CHANNEL (parity with C
     // `pvExistTest` → `gateAs::findEntry(pvname, hostname)`).
-    let Some(entry) = db.find_entry_from(&name.record_path, peer).await else {
+    let Some((entry, name)) = db.channel_entry_from(pv_name, peer).await else {
         return Err(CreateRefusal::NotFound);
     };
     open_channel(db, pv_name, name, entry)
@@ -251,18 +236,10 @@ fn open_channel(
     name: ChannelName,
     entry: PvEntry,
 ) -> Result<DbAccessChannel, CreateRefusal> {
-    let ChannelName {
-        field,
-        record_path,
-        string_view: long_string,
-        json_suffix: filter_suffix,
-        ..
-    } = name;
-
     // C `dbChannelCreate` returning NULL — a field or `$` the
     // record refuses, or a filter suffix `chf_parse` stops on —
     // is CREATE_CH_FAIL on the CA wire.
-    let channel = match crate::server::database::filters::db_channel_create(db, pv_name) {
+    let channel = match db_channel_create_at(db, pv_name, &entry, name) {
         Ok(channel) => channel,
         Err(e) => {
             tracing::debug!(
@@ -273,6 +250,12 @@ fn open_channel(
             return Err(CreateRefusal::Channel(e));
         }
     };
+    // As resolved, not as spelled: a `$` in the name of the PV served is no
+    // modifier to apply here.
+    let long_string = channel.name.string_view;
+    let record_path = channel.name.record_path.as_slice();
+    let field = channel.name.field.clone();
+    let filter_suffix = channel.name.json_suffix.clone();
 
     let (dbr_type, element_count, target, long_string_mode) = match entry {
         PvEntry::Simple(pv) => {
@@ -512,16 +495,18 @@ pub fn get_full_snapshot(db: &PvDatabase, target: &ChannelTarget) -> Option<Snap
 /// CA gateway's no-cache mode installs that hook to forward each
 /// downstream read to a fresh upstream fetch. For a PV without a read
 /// hook — every record-backed and cached PV — this is exactly
-/// `get_full_snapshot` wrapped in `Ok`. The `Err` propagates an upstream
+/// `get_full_snapshot` wrapped in `Ok`. The hook reads for `dbr_type`, the
+/// type the client asked for. The `Err` propagates an upstream
 /// get failure so the GET handler can answer `ECA_GETFAIL`, matching C
 /// ca-gateway forwarding the read to the IOC under `-no_cache`
 /// (`gateVc.cc:1361-1369`).
 pub async fn get_read_snapshot(
     db: &PvDatabase,
     target: &ChannelTarget,
+    dbr_type: u16,
 ) -> Result<Option<Snapshot>, crate::error::CaError> {
     match target {
-        ChannelTarget::SimplePv(pv) => pv.read_snapshot().await.map(Some),
+        ChannelTarget::SimplePv(pv) => pv.read_snapshot(dbr_type).await.map(Some),
         ChannelTarget::RecordField { record, field } => {
             Ok(record_field_snapshot_scan_locked(db, record, field, false))
         }
@@ -600,10 +585,10 @@ pub async fn put(
                     Ok(forward) => Ok(pv.forward_write(forward, notify).await?),
                     Err(status) => Ok(PutStarted::Failed(status)),
                 },
-                (None, PvWrite::Value(value)) => {
-                    pv.set(value);
-                    Ok(PutStarted::Started(ProcessCompletion::Unprocessed))
-                }
+                (None, PvWrite::Value(value)) => Ok(match pv.put(value) {
+                    Ok(()) => PutStarted::Started(ProcessCompletion::Unprocessed),
+                    Err(status) => PutStarted::Failed(status),
+                }),
                 // pcas's own `casPV::write` (casPV.cc:107-110).
                 (None, PvWrite::AlarmAck(..)) => Ok(PutStarted::Failed(
                     crate::error::DbStatus::CAS_APP_NO_SUPPORT,

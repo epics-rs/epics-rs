@@ -108,7 +108,7 @@ fn s(db: &PvDatabase, pv: &str) -> String {
 }
 
 async fn put(db: &PvDatabase, field: &str, value: f64) {
-    db.put_record_field_from_ca("P", field, EpicsValue::Double(value))
+    db.put_record_field_from_ca_no_notify("P", field, EpicsValue::Double(value))
         .await
         .unwrap();
 }
@@ -688,7 +688,7 @@ async fn process_neither_clears_udf_nor_alarms_on_it() {
     put(&db, "EP", 1.0).await;
     assert_eq!(f(&db, "P.STEP"), 1.0);
     assert_eq!((udf(&db), alarm(&db)), (1, (0, 0)));
-    db.put_record_field_from_ca("P", "UDF", EpicsValue::UChar(1))
+    db.put_record_field_from_ca_no_notify("P", "UDF", EpicsValue::UChar(1))
         .await
         .unwrap();
     assert_eq!((udf(&db), alarm(&db)), (1, (0, 0)));

@@ -495,6 +495,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "buffer-redux"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "431a9cc8d7efa49bc326729264537f5e60affce816c66edf434350778c9f4f54"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1224,6 +1233,7 @@ dependencies = [
  "parking_lot",
  "proptest",
  "raw-ca",
+ "rcgen",
  "regex",
  "regex-syntax",
  "rtems-exec-gate",
@@ -1266,7 +1276,6 @@ dependencies = [
  "hickory-proto",
  "hickory-resolver",
  "libc",
- "mdns-sd",
  "metrics",
  "metrics-exporter-prometheus",
  "named-port",
@@ -1311,6 +1320,7 @@ dependencies = [
  "fact-budget",
  "hostname",
  "libc",
+ "named-port",
  "own-process",
  "parking_lot",
  "parking_lot_core",
@@ -1402,9 +1412,9 @@ dependencies = [
  "rtems-exec-gate",
  "rustls",
  "rustls-pemfile",
+ "rustls-webpki",
  "serde_json",
  "serial_test",
- "sha1 0.10.7",
  "sha1 0.11.0",
  "sha2 0.11.3",
  "socket2 0.5.10",
@@ -1500,14 +1510,12 @@ dependencies = [
 name = "epics-tools-rs"
 version = "0.38.2"
 dependencies = [
- "chrono",
- "clap",
  "ctor",
  "epics-base-rs",
+ "fact-budget",
  "libc",
  "nix 0.29.0",
  "own-process",
- "parking_lot",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -1628,17 +1636,6 @@ dependencies = [
  "crc32fast",
  "miniz_oxide 0.9.1",
  "zlib-rs",
-]
-
-[[package]]
-name = "flume"
-version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da0e4dd2a88388a1f4ccc7c9ce104604dab68d9f408dc34cd45823d5a9069095"
-dependencies = [
- "futures-core",
- "futures-sink",
- "spin",
 ]
 
 [[package]]
@@ -2234,16 +2231,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "if-addrs"
-version = "0.13.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69b2eeee38fef3aa9b4cc5f1beea8a2444fc00e7377cafae396de3f5c2065e24"
-dependencies = [
- "libc",
- "windows-sys 0.59.0",
-]
-
-[[package]]
 name = "image"
 version = "0.25.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2528,19 +2515,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mdns-sd"
-version = "0.13.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "328f4e1041f7cfeb3affccb814ddbe2f004856a2ce769c8bf22080d74c5204c6"
-dependencies = [
- "fastrand",
- "flume 0.11.1",
- "if-addrs",
- "mio",
- "socket2 0.5.10",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2653,7 +2627,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1788edb87fdc09c7e26304471e2f5be8cdefb1b6930d6e3985fc02ff53bf86ee"
 dependencies = [
  "libc",
- "log",
  "wasi",
  "windows-sys 0.61.2",
 ]
@@ -3018,6 +2991,7 @@ dependencies = [
  "epics-seq-rs",
  "fact-budget",
  "motor-rs",
+ "named-port",
  "own-process",
  "record-seam-gate",
  "tokio",
@@ -3765,7 +3739,7 @@ checksum = "3dfa6ddcc7a7dd5688f9bf78d8f81cb94f367bce56c055d8d94cf81ecb0518bf"
 dependencies = [
  "bytes",
  "fixedbitset",
- "flume 0.12.0",
+ "flume",
  "futures-util",
  "log",
  "mqttbytes-core-next",
@@ -3928,6 +3902,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53f6a737db68eb1a8ccff86b584b2fc13eca6a7bb6f78ebc7c529547e3ab9684"
 dependencies = [
  "bitflags",
+ "buffer-redux",
  "cfg-if",
  "clipboard-win",
  "home",

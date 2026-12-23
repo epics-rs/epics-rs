@@ -921,7 +921,9 @@ impl SseqRecord {
                 value: CycleValue::Short(1),
                 post: PostStage::Output,
             });
-            println!("sseq:processCallback: dbCaPutLinkCallback for link {i} failed.  Aborting.");
+            crate::stdout_println!(
+                "sseq:processCallback: dbCaPutLinkCallback for link {i} failed.  Aborting."
+            );
             return false;
         }
         self.steps[i].waiting = 1;

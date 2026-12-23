@@ -484,23 +484,35 @@ impl ClientChannel for NetChannel {
         value: EpicsValue,
         callback: bool,
     ) -> Result<Option<PutCompletion>, String> {
-        if !callback {
-            return self
-                .channel
-                .put_nowait(&value)
+        // CA has no type for these: as doubles they lose digits, and 5 is
+        // "5.000000" to a string.
+        let typed = !matches!(
+            value.db_field_type(),
+            DbFieldType::Int64 | DbFieldType::UInt64 | DbFieldType::ULong
+        );
+        let dbr_type = value.dbr_type() as u16;
+        let channel = &self.channel;
+        let sent = match (callback, typed) {
+            (false, true) => channel
+                .put_as_dbr_nowait(dbr_type, &value)
                 .await
-                .map(|()| None)
-                .map_err(|e| e.to_string());
-        }
-        let done = self
-            .channel
-            .put_with_completion(&value)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(Some(Box::pin(async move {
-            done.await.map_err(|e| e.to_string())
-        })))
+                .map(|()| None),
+            (false, false) => channel.put_nowait(&value).await.map(|()| None),
+            (true, true) => channel
+                .put_as_dbr_with_completion(dbr_type, &value)
+                .await
+                .map(|done| Some(completion(done))),
+            (true, false) => channel
+                .put_with_completion(&value)
+                .await
+                .map(|done| Some(completion(done))),
+        };
+        sent.map_err(|e| e.to_string())
     }
+}
+
+fn completion(done: impl Future<Output = CaResult<()>> + Send + 'static) -> PutCompletion {
+    Box::pin(async move { done.await.map_err(|e| e.to_string()) })
 }
 
 #[cfg(test)]

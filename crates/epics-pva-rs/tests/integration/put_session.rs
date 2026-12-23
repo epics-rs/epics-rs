@@ -214,7 +214,8 @@ async fn serve_conn(
                         _ => (bits(&[]), value(0.0, 0)),
                     };
                     marked.write_into(ORDER, &mut p);
-                    encode_pv_field_with_bitset(&delta, &desc(), &marked, 0, ORDER, &mut p);
+                    encode_pv_field_with_bitset(&delta, &desc(), &marked, 0, ORDER, &mut p)
+                        .unwrap();
                 } else {
                     let mut cur = Cursor::new(&payload[9..]);
                     let changed = BitSet::decode(&mut cur, ORDER).expect("changed bitset");
@@ -286,7 +287,10 @@ async fn n_puts_on_one_session_ride_one_op() {
     let Seen::PutInit { ioid, pv_request } = next(&mut seen).await else {
         panic!("expected the PUT INIT first");
     };
-    assert_eq!(pv_request, encode_pv_request_value(&request, ORDER));
+    assert_eq!(
+        pv_request,
+        encode_pv_request_value(&request, ORDER).unwrap()
+    );
     for v in [1.0f64, 2.0, 3.0] {
         assert_eq!(
             next(&mut seen).await,
@@ -667,4 +671,104 @@ async fn a_put_dropped_while_its_reply_settles_does_not_stall_the_next() {
         .expect("put");
     drop(session);
     drop(client);
+}
+
+/// Serves a PV that is written and never read, and hands on what each PUT
+/// gave it.
+struct WriteOnly(FieldDesc, mpsc::UnboundedSender<PvField>);
+
+impl epics_pva_rs::server_native::ChannelSource for WriteOnly {
+    fn list_pvs(&self) -> Vec<epics_base_rs::types::RecordName> {
+        vec!["PS:WRITEONLY".into()]
+    }
+    async fn has_pv(&self, name: &[u8]) -> bool {
+        name == b"PS:WRITEONLY"
+    }
+    async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
+        Some(self.0.clone())
+    }
+    async fn get_value(&self, _: &[u8]) -> Option<PvField> {
+        None
+    }
+    async fn put_value(
+        &self,
+        _: &[u8],
+        value: PvField,
+    ) -> Result<(), epics_pva_rs::server_native::source::OpError> {
+        let _ = self.1.send(value);
+        Ok(())
+    }
+    async fn is_writable(&self, _: &[u8]) -> bool {
+        true
+    }
+    async fn subscribe(
+        &self,
+        _: &[u8],
+    ) -> Option<epics_pva_rs::server_native::MonitorStream<PvField>> {
+        None
+    }
+}
+
+/// A source with no value to read is given the fields a put sent and no
+/// others: neither a default nor what the put before it on the same op sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_to_a_source_without_a_value_carries_nothing_of_the_put_before() {
+    let (tx, mut puts) = mpsc::unbounded_channel();
+    let server = epics_pva_rs::server_native::PvaServer::isolated(std::sync::Arc::new(WriteOnly(
+        desc(),
+        tx,
+    )))
+    .expect("isolated server");
+    let client = server.client_config();
+    let mut session = client.pvput_open("PS:WRITEONLY", None).await.unwrap();
+
+    let given = |fields: Vec<(String, PvField)>| {
+        Some(PvField::Structure(PvStructure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields,
+        }))
+    };
+    let double = PvField::Scalar(ScalarValue::Double(7.0));
+    let mut severity = PvStructure::new("alarm_t");
+    severity.set("severity", PvField::Scalar(ScalarValue::Int(3)));
+    let severity = PvField::Structure(severity);
+
+    session.put(&value(7.0, 3), &bits(&[1])).await.unwrap();
+    assert_eq!(puts.recv().await, given(vec![("value".into(), double)]));
+    session.put(&value(9.0, 3), &bits(&[3])).await.unwrap();
+    assert_eq!(puts.recv().await, given(vec![("alarm".into(), severity)]));
+    session.put(&value(9.0, 4), &bits(&[])).await.unwrap();
+    assert_eq!(puts.recv().await, given(vec![]));
+    session.put(&value(9.0, 4), &bits(&[0])).await.unwrap();
+    assert_eq!(puts.recv().await, Some(value(9.0, 4)));
+}
+
+/// Two members of one name are told apart by their order, also when only the
+/// second was sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_of_the_second_of_two_equal_names_is_not_the_first_s() {
+    let int = |x| PvField::Scalar(ScalarValue::Int(x));
+    let twice = |a, b| {
+        PvField::Structure(PvStructure {
+            struct_id: String::new(),
+            fields: vec![("x".into(), a), ("x".into(), b)],
+        })
+    };
+    let member = || ("x".into(), FieldDesc::Scalar(ScalarType::Int));
+    let desc = FieldDesc::Structure {
+        struct_id: String::new(),
+        fields: vec![member(), member()].into(),
+    };
+    let (tx, mut puts) = mpsc::unbounded_channel();
+    let server =
+        epics_pva_rs::server_native::PvaServer::isolated(std::sync::Arc::new(WriteOnly(desc, tx)))
+            .expect("isolated server");
+    let client = server.client_config();
+    let mut session = client.pvput_open("PS:WRITEONLY", None).await.unwrap();
+
+    session
+        .put(&twice(int(1), int(2)), &bits(&[2]))
+        .await
+        .unwrap();
+    assert_eq!(puts.recv().await, Some(twice(PvField::Null, int(2))));
 }

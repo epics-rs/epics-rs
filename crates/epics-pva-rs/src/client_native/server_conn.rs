@@ -16,8 +16,8 @@
 //! handshake, are pvxs's bufferevent read and write timeouts
 //! (clientconn.cpp:71-72): each restarts on every byte that moves.
 //!
-//! When any task exits (read EOF, write error, or a timeout) the
-//! cancellation token fires and the connection is torn down. Channels
+//! When any task exits (read EOF, write error, or a timeout), or a sender's
+//! own write fails, the `Outbox` shuts and the connection is torn down. Channels
 //! holding an `Arc<ServerConn>` observe the closed state via [`ServerConn::is_alive`]
 //! and transition to "Reconnecting".
 
@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use dashmap::DashMap;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use tokio::io::AsyncWriteExt;
 // NOT `use tokio::net::TcpStream`. An unconditional import is resolved whether
 // or not anything reaches the item, so on `armv7-rtems-eabihf` — where
@@ -54,6 +54,7 @@ use super::channel::Binding;
 use super::decode::{
     Frame, PeerRole, decode_connection_validated, decode_connection_validation_request,
 };
+use super::login::{Account, Credential, Login};
 use super::monitor_queue::{DeliveryFence, FencePoint};
 use crate::frame_rx::FrameRx;
 use crate::frame_tx::CircuitWrite;
@@ -115,8 +116,10 @@ pub struct ConnConfig {
 /// `Monitor` — a BOUNDED, tail-squashing backlog.
 ///
 /// An entry holds its IOID from `claim_ioid` until the op's owner releases
-/// it (`forget_ioid`) or the circuit ends: the owner releases by number, so
-/// a number freed earlier could be claimed by a new op that release ends.
+/// it (`Circuit::forget_ioid`), or until [`RetiredOps`] does for an op
+/// released with a reply on its way, or the circuit ends: the owner releases
+/// by number, so a number freed earlier could be claimed by a new op that
+/// release ends.
 ///
 /// The bound belongs to MONITOR alone. Every other slot answers a request
 /// the client itself sent, so its frame count is fixed by the op; a
@@ -144,6 +147,22 @@ pub(crate) enum IoidSlot {
     /// An op its channel's end took (`end_sid`): routes nothing, as pvxs
     /// erases the op from `opByIOID` (`client.cpp:198-203`).
     Ended,
+    /// An op its owner released while a reply was on its way, in
+    /// [`RetiredOps`]: routes nothing either.
+    Retired,
+}
+
+impl IoidSlot {
+    /// Whether a reply may be on its way. For an `Ended` op nothing here
+    /// tells.
+    fn may_be_answered(&self) -> bool {
+        match self {
+            Self::Gpr(op) => !matches!(op.state, GprState::Idle | GprState::Done),
+            Self::Info(to) => to.is_some(),
+            Self::Monitor(_) | Self::Ended => true,
+            Self::Retired => false,
+        }
+    }
 }
 
 /// A GET, PUT or RPC op as its replies find it: pvxs `GPROp::state`
@@ -317,12 +336,7 @@ pub struct ServerConn {
     /// (single owner, on SET_BYTE_ORDER arrival); read by every op
     /// builder via [`ServerConn::byte_order`] and by the heartbeat task.
     out_order: Arc<AtomicBool>,
-    /// X.509 identity of the *server* peer, derived from the verified
-    /// TLS certificate chain (`pvas://` only — `None` for a plain
-    /// `pva://` TCP connection). Mirrors pvxs `Connected::cred`, which
-    /// `pvxinfo -v` prints as the server's credentials. Populated by
-    /// [`ServerConn::connect_tls`] before the TLS stream is split.
-    server_identity: Option<crate::auth::X509Credentials>,
+    transport: Transport,
     /// The routing state the reader shares, and its teardown.
     circuit: Arc<Circuit>,
     last_rx_nanos: Arc<AtomicU64>,
@@ -462,10 +476,10 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Progress<W> {
 /// socket, as pvxs times the socket's bufferevent (clientconn.cpp:71-72):
 /// TLS takes plaintext and sends ciphertext out of step with it.
 pub(super) struct WriteSide {
-    writer: Box<dyn CircuitWrite>,
-    written: Arc<AtomicU64>,
+    pub(super) writer: Box<dyn CircuitWrite>,
+    pub(super) written: Arc<AtomicU64>,
     /// False when a pump below the writer owns the stall.
-    owns_stall: bool,
+    pub(super) owns_stall: bool,
 }
 
 impl WriteSide {
@@ -490,13 +504,19 @@ impl WriteSide {
 /// later frame waits behind it.
 pub(super) struct Outbox {
     state: Mutex<Outgoing>,
+    /// Whether the circuit is up, and whether a frame is taken: one bit, so
+    /// no sender is refused on a circuit that still reads as alive. Cleared
+    /// only by [`Self::shut`], under `state`.
+    open: Arc<AtomicBool>,
+    /// Ends the circuit's tasks; cancelled only by [`Self::shut`].
+    ended: CancellationToken,
     /// Wakes the writer task for frames a sender left waiting.
     kick: tokio::sync::Notify,
     bytes_tx: Arc<AtomicU64>,
 }
 
 struct Outgoing {
-    /// Taken only by [`Outbox::retire`], which closes the queue with it.
+    /// Taken only by [`Outbox::retire`], which shuts the outbox with it.
     writer: Option<Box<dyn CircuitWrite>>,
     queue: Queue,
     /// Frames sent while the reader routes one read; see [`Outbox::hold`].
@@ -509,18 +529,13 @@ enum Put {
     Sent,
     /// The first to wait: the writer task must be woken for it.
     Wake,
-    /// The circuit is closed.
-    Refused,
-    /// The write failed, which closed the circuit; the writer task must be
-    /// woken to end it.
+    /// The write failed: the outbox must be shut.
     Failed,
 }
 
 impl Outgoing {
+    /// Puts `frame` to an open outbox.
     fn put(&mut self, frame: Vec<u8>, bytes_tx: &AtomicU64) -> Put {
-        if matches!(self.queue, Queue::Closed) {
-            return Put::Refused;
-        }
         if let Some(held) = &mut self.held {
             held.push(frame);
             return Put::Sent;
@@ -531,7 +546,7 @@ impl Outgoing {
                 return Put::Sent;
             }
             (Queue::Idle, Some(writer)) => writer,
-            _ => return Put::Refused,
+            (Queue::Idle, None) => return Put::Failed,
         };
         let head = match writer.try_write(&frame) {
             Ok(n) => {
@@ -542,10 +557,7 @@ impl Outgoing {
                 n
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
-            Err(_) => {
-                self.queue = Queue::Closed;
-                return Put::Failed;
-            }
+            Err(_) => return Put::Failed,
         };
         self.queue = Queue::Draining {
             frames: VecDeque::from([frame]),
@@ -564,8 +576,6 @@ enum Queue {
         frames: VecDeque<Vec<u8>>,
         head: usize,
     },
-    /// Nothing more goes out.
-    Closed,
 }
 
 /// At most this many frames go into one vectored write.
@@ -579,6 +589,8 @@ impl Outbox {
                 queue: Queue::Idle,
                 held: None,
             }),
+            open: Arc::new(AtomicBool::new(true)),
+            ended: CancellationToken::new(),
             kick: tokio::sync::Notify::new(),
             bytes_tx,
         }
@@ -587,19 +599,26 @@ impl Outbox {
     /// Sends `frame` behind every frame sent before it, written here if none
     /// waits. False once the circuit is closed.
     fn send(&self, frame: Vec<u8>) -> bool {
-        let put = self.state.lock().put(frame, &self.bytes_tx);
-        match put {
+        let mut out = self.state.lock();
+        if !self.is_open() {
+            return false;
+        }
+        match out.put(frame, &self.bytes_tx) {
             Put::Sent => true,
             Put::Wake => {
+                drop(out);
                 self.kick.notify_one();
                 true
             }
-            Put::Refused => false,
             Put::Failed => {
-                self.kick.notify_one();
+                self.shut(out);
                 false
             }
         }
+    }
+
+    fn is_open(&self) -> bool {
+        self.open.load(Ordering::SeqCst)
     }
 
     /// Holds every frame sent until [`Held::release`], so what routing one
@@ -622,11 +641,7 @@ impl Outbox {
             match out.put(frame, &self.bytes_tx) {
                 Put::Sent => {}
                 Put::Wake => wake = true,
-                Put::Refused => break,
-                Put::Failed => {
-                    wake = true;
-                    break;
-                }
+                Put::Failed => return self.shut(out),
             }
         }
         drop(out);
@@ -640,14 +655,14 @@ impl Outbox {
     fn poll_drain(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
         use std::task::{Poll, ready};
         let mut out = self.state.lock();
+        if !self.is_open() {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
         let Outgoing { writer, queue, .. } = &mut *out;
         loop {
             let (Queue::Draining { frames, head }, Some(writer)) = (&mut *queue, writer.as_mut())
             else {
-                return Poll::Ready(match queue {
-                    Queue::Idle => Ok(()),
-                    _ => Err(std::io::ErrorKind::BrokenPipe.into()),
-                });
+                return Poll::Ready(Ok(()));
             };
             if frames.is_empty() {
                 ready!(std::pin::Pin::new(&mut **writer).poll_flush(cx))?;
@@ -678,20 +693,30 @@ impl Outbox {
         }
     }
 
-    /// Ends sending: what waits is dropped, and nothing more goes out.
+    /// Ends the circuit: what waits is dropped, nothing more goes out, and
+    /// its tasks end.
     fn close(&self) {
-        let mut out = self.state.lock();
-        out.queue = Queue::Closed;
-        out.held = None;
+        self.shut(self.state.lock());
     }
 
     /// [`Self::close`], handing over the write half, whose drop shuts the
     /// socket.
     fn retire(&self) -> Option<Box<dyn CircuitWrite>> {
         let mut out = self.state.lock();
-        out.queue = Queue::Closed;
+        let writer = out.writer.take();
+        self.shut(out);
+        writer
+    }
+
+    /// The one way a circuit goes down. What its channels and ops hold on it
+    /// ends with its reader, in [`Circuit::end`], which a sender cannot run:
+    /// it may be the reader, routing.
+    fn shut(&self, mut out: MutexGuard<'_, Outgoing>) {
+        out.queue = Queue::Idle;
         out.held = None;
-        out.writer.take()
+        self.open.store(false, Ordering::SeqCst);
+        drop(out);
+        self.ended.cancel();
     }
 }
 
@@ -707,17 +732,11 @@ impl Held<'_> {
 
 /// The writer task's hold on its circuit: however the task ends, its write
 /// half is retired and dropped there, and the circuit ends.
-struct WriterEnd {
-    outbox: Arc<Outbox>,
-    alive: Arc<AtomicBool>,
-    cancel: CancellationToken,
-}
+struct WriterEnd(Arc<Outbox>);
 
 impl Drop for WriterEnd {
     fn drop(&mut self) {
-        drop(self.outbox.retire());
-        self.alive.store(false, Ordering::SeqCst);
-        self.cancel.cancel();
+        drop(self.0.retire());
     }
 }
 
@@ -784,12 +803,19 @@ async fn read_idle(clock: &LivenessClock, last_rx: &AtomicU64, tcp_timeout: Dura
     }
 }
 
-/// A dialed circuit before its handshake: its two sides and, over TLS, the
-/// server's identity from the verified chain.
-struct Dialed {
-    read: ReadSide,
-    write: WriteSide,
-    server_identity: Option<crate::auth::X509Credentials>,
+/// What a circuit runs over. A TLS server's identity comes from its verified
+/// chain, and is `None` when the certificate names no account.
+pub(super) enum Transport {
+    Plain,
+    #[cfg(feature = "tls")]
+    Tls(Option<crate::auth::X509Credentials>),
+}
+
+/// A dialed circuit before its handshake.
+pub(super) struct Dialed {
+    pub(super) read: ReadSide,
+    pub(super) write: WriteSide,
+    transport: Transport,
 }
 
 impl Dialed {
@@ -798,7 +824,7 @@ impl Dialed {
         Self {
             read: ReadSide::plain(reader, clock),
             write: WriteSide::plain(writer),
-            server_identity: None,
+            transport: Transport::Plain,
         }
     }
 }
@@ -1029,14 +1055,10 @@ async fn dial_ready(target: SocketAddr, tcp_timeout: Duration) -> PvaResult<(Dyn
     Ok((Box::new(reader), Box::new(writer)))
 }
 
-/// The circuit's two halves on two blocking pump threads.
-async fn dial_blocking(
-    target: SocketAddr,
-    tcp_timeout: Duration,
-) -> PvaResult<(DynRead, DynWrite)> {
-    use epics_base_rs::runtime::blocking_io::{PumpConfig, SendStallOwner, drive_socket_blocking};
+/// How [`dial_blocking`]'s two pumps time a circuit.
+fn circuit_pumps(tcp_timeout: Duration) -> epics_base_rs::runtime::blocking_io::PumpConfig {
+    use epics_base_rs::runtime::blocking_io::{PumpConfig, SendStallOwner};
 
-    let stream = dial_stream(target, tcp_timeout).await?;
     // `read_timeout` keeps `PumpConfig`'s effectively-infinite default, and
     // that is load-bearing rather than a default taken for lack of a better
     // value. `reader_pump` ends the connection when its `SO_RCVTIMEO` expires,
@@ -1048,15 +1070,24 @@ async fn dial_blocking(
     // parked reader here is `ReaderPumpGuard`'s `shutdown`, driven by the
     // cancellation token the reader task's own deadline fires — the same
     // mechanism the server driver relies on for the same reason.
-    let (reader, writer) = drive_socket_blocking(
+    PumpConfig {
+        send_timeout: tcp_timeout,
+        stall_owner: SendStallOwner::PumpSinceProgress,
+        ..PumpConfig::default()
+    }
+}
+
+/// The circuit's two halves on two blocking pump threads.
+async fn dial_blocking(
+    target: SocketAddr,
+    tcp_timeout: Duration,
+) -> PvaResult<(DynRead, DynWrite)> {
+    let stream = dial_stream(target, tcp_timeout).await?;
+    let (reader, writer) = epics_base_rs::runtime::blocking_io::drive_socket_blocking(
         &PVA_CIRCUIT_POOL,
         stream,
         &target.to_string(),
-        &PumpConfig {
-            send_timeout: tcp_timeout,
-            stall_owner: SendStallOwner::PumpSinceProgress,
-            ..PumpConfig::default()
-        },
+        &circuit_pumps(tcp_timeout),
     )
     .map_err(|e| cannot_dial(target, e))?;
     Ok((Box::new(reader), Box::new(writer)))
@@ -1064,10 +1095,10 @@ async fn dial_blocking(
 
 /// Dial `target` and return the connection's two byte halves.
 ///
-/// **This is the client's one TCP dial.** [`ServerConn::connect`] and the
-/// name-server connection in `search_engine` both come through it, so there is
-/// one place where "how does this client get bytes onto a socket" is decided
-/// and one place a new transport would have to be added.
+/// **This is the client's one TCP dial.** Every circuit, a name server's and
+/// one over TLS included, comes through it, so there is one place where "how
+/// does this client get bytes onto a socket" is decided and one place a new
+/// transport would have to be added.
 ///
 /// Three implementations, selected at compile time and never at runtime:
 ///
@@ -1129,6 +1160,43 @@ pub(crate) async fn dial_pva(
     }
 }
 
+/// Dials `target` as `tls` says ([`super::transport::dial_with`]): over TLS to
+/// a server whose certificate names its address, or in plaintext. A failed TLS
+/// dial is the caller's error and is never tried again in plaintext.
+pub(super) async fn dial_circuit(
+    target: SocketAddr,
+    tls: Option<&crate::auth::TlsClientConfig>,
+    tcp_timeout: Duration,
+    clock: &LivenessClock,
+) -> PvaResult<Dialed> {
+    match tls {
+        None => {
+            let (reader, writer) = dial_pva(target, tcp_timeout).await?;
+            Ok(Dialed::plain(reader, writer, clock))
+        }
+        #[cfg(feature = "tls")]
+        Some(tls) => dial_tls(target, &target.ip().to_string(), tls, tcp_timeout, clock).await,
+        #[cfg(not(feature = "tls"))]
+        Some(tls) => match *tls {},
+    }
+}
+
+/// [`dial_pva`], then TLS over it to a server whose certificate names
+/// `server_name`, as pvxs has one connect for both (clientconn.cpp:58-80).
+#[cfg(feature = "tls")]
+async fn dial_tls(
+    target: SocketAddr,
+    server_name: &str,
+    tls: &crate::auth::TlsClientConfig,
+    tcp_timeout: Duration,
+    clock: &LivenessClock,
+) -> PvaResult<Dialed> {
+    let server_name = rustls::pki_types::ServerName::try_from(server_name.to_string())
+        .map_err(|e| PvaError::Protocol(format!("invalid TLS server name: {e}")))?;
+    let (reader, writer) = dial_pva(target, tcp_timeout).await?;
+    tls_over(reader, writer, server_name, tls, tcp_timeout, clock).await
+}
+
 /// The TLS handshake over a dialed transport, returning the circuit's sides
 /// above TLS, each counted or stamped beneath it, and the server's identity
 /// from the verified chain (pvxs `Connected::cred`, which `pvxinfo -v`
@@ -1148,7 +1216,7 @@ async fn tls_over(
     let ReadSide {
         reader, last_rx, ..
     } = ReadSide::plain(reader, clock);
-    let connector = tokio_rustls::TlsConnector::from(tls.config.clone());
+    let connector = tls.connector();
     let tls_stream = tokio::select! {
         biased;
         res = connector.connect(server_name, tokio::io::join(reader, counted)) => {
@@ -1160,7 +1228,7 @@ async fn tls_over(
         .get_ref()
         .1
         .peer_certificates()
-        .and_then(crate::auth::x509_credentials_from_chain);
+        .and_then(|chain| tls.peer_credentials(chain));
     let (reader, writer) = tokio::io::split(tls_stream);
     Ok(Dialed {
         read: ReadSide {
@@ -1173,7 +1241,7 @@ async fn tls_over(
             written,
             owns_stall,
         },
-        server_identity,
+        transport: Transport::Tls(server_identity),
     })
 }
 
@@ -1199,17 +1267,25 @@ impl ServerConn {
         conn: ConnConfig,
         liveness_clock: LivenessClock,
     ) -> PvaResult<Arc<Self>> {
-        let (reader, writer) = dial_pva(target, conn.tcp_timeout).await?;
-        // Plain `pva://` TCP — no TLS, so no server X.509 identity.
-        Self::run_handshake_and_spawn(
-            reactor,
-            target,
-            Dialed::plain(reader, writer, &liveness_clock),
-            user,
-            host,
-            conn,
-        )
-        .await
+        let dialed = dial_circuit(target, None, conn.tcp_timeout, &liveness_clock).await?;
+        let login = Arc::new(Login::own(user, host));
+        Self::run_handshake_and_spawn(reactor, target, dialed, login, conn).await
+    }
+
+    /// Opens the connection `tls` asks for; see [`dial_circuit`].
+    pub(super) async fn connect_with(
+        reactor: &epics_base_rs::runtime::task::Reactor,
+        target: SocketAddr,
+        tls: Option<Arc<crate::auth::TlsClientConfig>>,
+        login: Arc<Login>,
+        conn: ConnConfig,
+    ) -> PvaResult<Arc<Self>> {
+        let clock = LivenessClock::System;
+        let connected = async {
+            let dialed = dial_circuit(target, tls.as_deref(), conn.tcp_timeout, &clock).await?;
+            Self::run_handshake_and_spawn(reactor, target, dialed, login.clone(), conn).await
+        };
+        connected.await.map_err(|e| login.dial_error(e))
     }
 
     /// Open a plain TCP connection driven by **two blocking threads** instead of
@@ -1247,8 +1323,7 @@ impl ServerConn {
             reactor,
             target,
             Dialed::plain(reader, writer, &LivenessClock::System),
-            user,
-            host,
+            Arc::new(Login::own(user, host)),
             conn,
         )
         .await
@@ -1256,9 +1331,8 @@ impl ServerConn {
 
     /// Open a TLS-wrapped connection (`pvas://`).
     ///
-    /// The only client entry point that names a rustls type, so it is the
-    /// only one gated on the `tls` feature; the `Option<Arc<TlsClientConfig>>`
-    /// plumbing that reaches it compiles either way (see [`crate::auth`]).
+    /// The only public constructor gated on the `tls` feature; the
+    /// `TlsClientConfig` plumbing compiles either way (see [`crate::auth`]).
     #[cfg(feature = "tls")]
     pub async fn connect_tls(
         reactor: &epics_base_rs::runtime::task::Reactor,
@@ -1269,32 +1343,20 @@ impl ServerConn {
         host: &[u8],
         conn: ConnConfig,
     ) -> PvaResult<Arc<Self>> {
-        let dnsname = rustls::pki_types::ServerName::try_from(server_name.to_string())
-            .map_err(|e| PvaError::Protocol(format!("invalid TLS server name: {e}")))?;
-        // The plain circuit's dial, which a build with no tokio reactor can
-        // run, as pvxs has one connect for both (clientconn.cpp:58-80).
-        let (reader, writer) = dial_pva(target, conn.tcp_timeout).await?;
-        let dialed = tls_over(
-            reader,
-            writer,
-            dnsname,
-            &tls,
-            conn.tcp_timeout,
-            &LivenessClock::System,
-        )
-        .await?;
-        Self::run_handshake_and_spawn(reactor, target, dialed, user, host, conn).await
+        let clock = LivenessClock::System;
+        let dialed = dial_tls(target, server_name, &tls, conn.tcp_timeout, &clock).await?;
+        let login = Arc::new(Login::own(user, host));
+        Self::run_handshake_and_spawn(reactor, target, dialed, login, conn).await
     }
 
     /// Internal: takes already-split read/write halves, runs the handshake,
-    /// then spawns the reader/writer/heartbeat tasks. Used by both
-    /// [`Self::connect`] and [`Self::connect_tls`].
+    /// then spawns the reader/writer/heartbeat tasks. Every constructor ends
+    /// here.
     async fn run_handshake_and_spawn(
         reactor: &epics_base_rs::runtime::task::Reactor,
         target: SocketAddr,
         dialed: Dialed,
-        user: &[u8],
-        host: &[u8],
+        login: Arc<Login>,
         conn: ConnConfig,
     ) -> PvaResult<Arc<Self>> {
         let ConnConfig {
@@ -1309,7 +1371,7 @@ impl ServerConn {
                     clock: liveness_clock,
                 },
             write,
-            server_identity,
+            transport,
         } = dialed;
         // Step 1+2: read handshake frames until we get CONNECTION_VALIDATION.
         let mut rx = FrameRx::new(PeerRole::Client, max_message_size);
@@ -1329,7 +1391,7 @@ impl ServerConn {
             owns_stall,
         } = write;
         let stall_after = owns_stall.then_some(tcp_timeout);
-        let reply = answer_connection_validation(target, &validation, byte_order, user, host)?;
+        let reply = answer_connection_validation(target, &validation, byte_order, &login)?;
         // Flushed, as every write here is: a TLS stream may keep ciphertext
         // its write accepted the plaintext for until a flush sends it.
         within_progress(&liveness_clock, &written, stall_after, async {
@@ -1352,7 +1414,6 @@ impl ServerConn {
         .await?;
 
         // Spawn background tasks.
-        let cancel = CancellationToken::new();
         // Outbound byte order as a shared, mutable per-connection cell,
         // seeded from the handshake SET_BYTE_ORDER. The reader task latches
         // a new value if the server sends another SET_BYTE_ORDER mid-stream
@@ -1360,7 +1421,6 @@ impl ServerConn {
         // read it at each send. `true` = Big. Single writer (reader task),
         // many readers.
         let out_order = Arc::new(AtomicBool::new(byte_order.is_big()));
-        let alive = Arc::new(AtomicBool::new(true));
         let bytes_rx = Arc::new(AtomicU64::new(0));
         let bytes_tx = Arc::new(AtomicU64::new(0));
         let outbox = Arc::new(Outbox::new(writer_owned, bytes_tx.clone()));
@@ -1374,32 +1434,29 @@ impl ServerConn {
         let chan_stats: Arc<DashMap<u32, Arc<ChanStat>>> = Arc::new(DashMap::new());
         let route_gate = Arc::new(Mutex::new(()));
 
-        // Writer task. Teardown (`cancel`) outranks queued frames and an
+        // Writer task. Teardown (`ended`) outranks queued frames and an
         // unfinished write: pvxs frees the bufferevent, output buffer and all,
         // and `BEV_OPT_CLOSE_ON_FREE` closes the socket (clientconn.cpp:64-65,
         // 183-184). Ending here drops the write half, which shuts the socket.
-        let writer_end = WriterEnd {
-            outbox: outbox.clone(),
-            alive: alive.clone(),
-            cancel: cancel.clone(),
-        };
+        let writer_end = WriterEnd(outbox.clone());
         let writer_clock = liveness_clock.clone();
         reactor.spawn(async move {
-            let end = writer_end;
+            let writer_end = writer_end;
+            let outbox = &writer_end.0;
             loop {
                 tokio::select! {
                     biased;
-                    _ = end.cancel.cancelled() => break,
-                    () = end.outbox.kick.notified() => {}
+                    _ = outbox.ended.cancelled() => break,
+                    () = outbox.kick.notified() => {}
                 }
                 let res = tokio::select! {
                     biased;
-                    _ = end.cancel.cancelled() => break,
+                    _ = outbox.ended.cancelled() => break,
                     res = within_progress(
                         &writer_clock,
                         &written,
                         stall_after,
-                        std::future::poll_fn(|cx| end.outbox.poll_drain(cx)),
+                        std::future::poll_fn(|cx| outbox.poll_drain(cx)),
                     ) => res,
                 };
                 match res {
@@ -1415,8 +1472,6 @@ impl ServerConn {
 
         // Reader task
         let shared = Arc::new(Circuit {
-            alive: alive.clone(),
-            cancel: cancel.clone(),
             outbox: outbox.clone(),
             route_gate,
             by_ioid,
@@ -1426,6 +1481,7 @@ impl ServerConn {
             ioid_to_cmd,
             op_introspection,
             chan_stats,
+            retired: Mutex::default(),
             fence: DeliveryFence::new(),
         });
         let circuit = ReaderCircuit(Arc::clone(&shared));
@@ -1433,7 +1489,6 @@ impl ServerConn {
         let reader_clock = liveness_clock.clone();
         let bytes_rx_reader = bytes_rx.clone();
         let out_order_reader = out_order.clone();
-        let (user_reader, host_reader) = (user.to_vec(), host.to_vec());
         reactor.spawn(async move {
             // A body local, so the teardown runs wherever the body ends.
             let circuit = circuit;
@@ -1454,7 +1509,7 @@ impl ServerConn {
             // `flatten_type_cache_markers`. The per-op tasks then decode
             // self-contained frames, so a 0xFE reference can never be
             // decoded before the 0xFD define that fills its slot.
-            let mut reader_type_cache = crate::pvdata::encode::TypeCache::new();
+            let mut reader_type_cache = crate::pvdata::encode::TypeCache::without_ceiling();
             // One sleep, re-armed only when it expires, for where the last
             // byte has moved the deadline since, so a busy circuit arms no
             // timer per read.
@@ -1465,7 +1520,7 @@ impl ServerConn {
                 // waiting: pvxs routes nothing once `cleanup` has run.
                 tokio::select! {
                     biased;
-                    _ = circuit.cancel.cancelled() => break,
+                    _ = circuit.outbox.ended.cancelled() => break,
                     res = rx.read_from(&mut reader) => match res {
                         Ok(None) => {
                             debug!("server closed");
@@ -1476,7 +1531,7 @@ impl ServerConn {
                             // thread: a read is routed before `close`
                             // returns or not at all.
                             let _routing = circuit.route_gate.lock();
-                            if circuit.cancel.is_cancelled() {
+                            if !circuit.outbox.is_open() {
                                 break;
                             }
                             let held = circuit.outbox.hold();
@@ -1527,16 +1582,7 @@ impl ServerConn {
                                         &circuit.op_introspection,
                                     )
                                 {
-                                    // Stored under the slot's guard: `forget_ioid`
-                                    // removes the slot before the descriptor, so a
-                                    // descriptor stored here is removed with it.
-                                    if circuit
-                                        .by_ioid
-                                        .get(&ioid)
-                                        .is_some_and(|slot| !matches!(*slot, IoidSlot::Ended))
-                                    {
-                                        circuit.op_introspection.insert(ioid, desc);
-                                    }
+                                    circuit.keep_introspection(ioid, desc);
                                 }
                                 let validation = handle_validation_frame(
                                     &dispatch_frame,
@@ -1546,8 +1592,7 @@ impl ServerConn {
                                     } else {
                                         ByteOrder::Little
                                     },
-                                    &user_reader,
-                                    &host_reader,
+                                    &login,
                                 );
                                 match validation {
                                     None => {}
@@ -1584,10 +1629,8 @@ impl ServerConn {
         });
 
         // Heartbeat task
-        let cancel_hb = cancel.clone();
-        let alive_hb = alive.clone();
         let hb_clock = liveness_clock.clone();
-        let outbox_hb = outbox;
+        let circuit_hb = Arc::clone(&shared);
         let out_order_hb = out_order.clone();
         reactor.spawn(async move {
             // pvxs clientconn.cpp:163-165: echo interval = max(1, min(15, tcpTimeout * 3/8))
@@ -1595,7 +1638,7 @@ impl ServerConn {
             tick.tick().await; // skip first immediate tick
             loop {
                 tokio::select! {
-                    _ = cancel_hb.cancelled() => break,
+                    _ = circuit_hb.outbox.ended.cancelled() => break,
                     _ = tick.tick() => {
                         // Heartbeat probe = application CMD_ECHO with an
                         // empty payload, matching pvxs clientconn.cpp:494
@@ -1613,24 +1656,19 @@ impl ServerConn {
                         } else {
                             ByteOrder::Little
                         };
-                        let h = PvaHeader::application(false, order_hb, Command::Echo.code(), 0);
-                        let mut bytes = Vec::with_capacity(8);
-                        h.write_into(&mut bytes);
-                        if !outbox_hb.send(bytes) {
+                        if !circuit_hb.send_echo(order_hb) {
                             break;
                         }
                     }
                 }
             }
-            alive_hb.store(false, Ordering::SeqCst);
-            cancel_hb.cancel();
         });
 
         Ok(Arc::new(Self {
             addr: target,
             id: CircuitId::next(),
             out_order,
-            server_identity,
+            transport,
             circuit: shared,
             last_rx_nanos,
             liveness_clock,
@@ -1645,7 +1683,13 @@ impl ServerConn {
     }
 
     pub fn is_alive(&self) -> bool {
-        self.circuit.alive.load(Ordering::SeqCst)
+        self.circuit.outbox.is_open()
+    }
+
+    /// What [`Self::is_alive`] reads, for a holder that must not keep the
+    /// circuit open: the last owner's drop closes it.
+    pub(crate) fn alive_flag(&self) -> Arc<AtomicBool> {
+        self.circuit.outbox.open.clone()
     }
 
     /// Current negotiated outbound byte order. Latched from the server's
@@ -1708,19 +1752,22 @@ impl ServerConn {
     }
 
     /// The server peer's verified X.509 identity, or `None` for a
-    /// plain `pva://` connection (or a `pvas://` server presenting no
-    /// usable certificate). Mirrors pvxs `Connected::cred` — the
+    /// plain `pva://` connection or a `pvas://` server whose certificate
+    /// has no common name. Mirrors pvxs `Connected::cred` — the
     /// `account` / `authority` `pvxinfo -v` prints as the server's
     /// credentials.
     pub fn server_identity(&self) -> Option<&crate::auth::X509Credentials> {
-        self.server_identity.as_ref()
+        match &self.transport {
+            Transport::Plain => None,
+            #[cfg(feature = "tls")]
+            Transport::Tls(identity) => identity.as_ref(),
+        }
     }
 
-    /// True iff this is a TLS (`pvas://`) connection. Inferred from a
-    /// present server X.509 identity — the identity is only populated
-    /// after a successful TLS handshake.
+    /// True iff this is a TLS (`pvas://`) connection, whatever its
+    /// [`Self::server_identity`].
     pub fn is_tls(&self) -> bool {
-        self.server_identity.is_some()
+        !matches!(self.transport, Transport::Plain)
     }
 
     pub fn close(&self) {
@@ -1784,12 +1831,20 @@ impl ServerConn {
         }
     }
 
+    /// [`Self::send_for_channel_sync`] for a frame about the op on `ioid`,
+    /// which is not queued once the server holds no such op.
+    pub(crate) fn send_for_op(&self, ioid: u32, frame: Vec<u8>) -> bool {
+        self.circuit
+            .ioid_to_sid
+            .sid_of(ioid)
+            .is_some_and(|sid| self.send_for_channel_sync(sid, frame).is_ok())
+    }
+
     /// Runs `send` with channel `sid`'s counters while the SID is live; a SID
     /// that is not is [`PvaError::Disconnected`]. A frame for a registered SID
-    /// is queued only in here or by `end_sid`: the entry is held across
-    /// `send`, and `end_sid` removes it before it queues DESTROY_CHANNEL or
-    /// wakes the SID's ops, so a frame goes out ahead of the SID's end or
-    /// not at all.
+    /// is queued only in here or by [`shut_sid_gate`]: the entry is held
+    /// across `send`, so a frame goes out ahead of the SID's DESTROY_CHANNEL
+    /// or, that queued, not at all.
     fn while_sid_live(
         &self,
         sid: u32,
@@ -2007,7 +2062,7 @@ impl ServerConn {
 
     pub fn unregister_ioid(&self, ioid: u32) {
         self.take_binding(ioid);
-        self.forget_ioid(ioid);
+        self.circuit.forget_ioid(ioid);
     }
 
     /// End the op on `ioid` on the server's last reply: forget it, and send
@@ -2017,7 +2072,7 @@ impl ServerConn {
         if let Some(sid) = self.take_binding(ioid) {
             let _ = self.send_for_channel_sync(sid, self.destroy_request(sid, ioid));
         }
-        self.forget_ioid(ioid);
+        self.circuit.forget_ioid(ioid);
     }
 
     /// End the op on `ioid` any other way: forget it, and send the
@@ -2027,26 +2082,15 @@ impl ServerConn {
         if let Some(sid) = self.take_binding(ioid) {
             let _ = self.while_sid_live(sid, |_| self.send_sync(self.destroy_request(sid, ioid)));
         }
-        self.forget_ioid(ioid);
+        self.circuit.forget_ioid(ioid);
     }
 
-    /// The SID `ioid` was still bound to, unbinding it: `None` once a
-    /// CMD_DESTROY_CHANNEL or the circuit's end took the server's op with
-    /// it. Both ends send only on `Some`: pvxs sends nothing for an op its
-    /// channel's destruction took (`GPROp::disconnected`,
-    /// `clientget.cpp:380-404`), and the first end takes the binding.
+    /// The SID `ioid` was still bound to, unbinding it: `None` once the
+    /// server holds no such op, its last reply received or its channel or
+    /// circuit gone (`clientmon.cpp:743-753`, `clientget.cpp:380-404`).
+    /// Both ends send only on `Some`, and the first end takes the binding.
     fn take_binding(&self, ioid: u32) -> Option<u32> {
         self.circuit.ioid_to_sid.take(ioid)
-    }
-
-    fn forget_ioid(&self, ioid: u32) {
-        self.circuit.by_ioid.remove(&ioid);
-        self.circuit.ioid_to_cmd.remove(&ioid);
-        // Drop the reader-captured introspection for this op. The reader is
-        // otherwise the only mutator (insert on INIT, remove on MONITOR
-        // FINISH); this covers GET/PUT/RPC and any op torn down before a
-        // FINISH so the map cannot leak across the op's lifetime.
-        self.circuit.op_introspection.remove(&ioid);
     }
 
     fn destroy_request(&self, sid: u32, ioid: u32) -> Vec<u8> {
@@ -2085,7 +2129,7 @@ impl ServerConn {
     /// Wait for the connection to terminate (returns when reader/writer/heartbeat
     /// all have stopped).
     pub async fn wait_closed(&self) {
-        self.circuit.cancel.cancelled().await;
+        self.circuit.outbox.ended.cancelled().await;
     }
 
     /// Time elapsed since the last incoming byte.
@@ -2121,23 +2165,6 @@ impl Drop for ServerConn {
 pub(super) const DEFAULT_BUFFER_SIZE: u32 = 0x10000;
 pub(super) const DEFAULT_REGISTRY_SIZE: u16 = 32_767;
 
-/// Select the client-side auth method from the server's advertised list,
-/// preferring `"ca"` when offered and falling back to `"anonymous"`. pvxs
-/// `Connection::handle_CONNECTION_VALIDATION` scans the advertised methods and
-/// selects `"ca"` when present (clientconn.cpp:238-246), with no name-server
-/// exception — so both the normal TCP path and the name-server path must use
-/// this same rule rather than a separate hard-coded policy. `None` is a list
-/// with neither method, which pvxs answers by forcing `anonymous`.
-pub(super) fn select_client_auth(auth_methods: &[String]) -> Option<&'static str> {
-    if auth_methods.iter().any(|m| m == "ca") {
-        Some("ca")
-    } else if auth_methods.iter().any(|m| m == "anonymous") {
-        Some("anonymous")
-    } else {
-        None
-    }
-}
-
 /// pvxs `Connection::handle_CONNECTION_VALIDATION` (clientconn.cpp:215-288),
 /// run for every CONNECTION_VALIDATION a server sends, at startup or on a
 /// live circuit: the reply frame, or the error that resets the circuit.
@@ -2145,8 +2172,7 @@ pub(super) fn answer_connection_validation(
     peer: SocketAddr,
     frame: &Frame,
     reply_order: ByteOrder,
-    user: &[u8],
-    host: &[u8],
+    login: &Login,
 ) -> PvaResult<Vec<u8>> {
     use crate::pvxs_log::{CLIENT_IO, Level, log};
     log(
@@ -2161,14 +2187,14 @@ pub(super) fn answer_connection_validation(
             format_args!("Server {peer} sends invalid CONNECTION_VALIDATION.  Disconnect..."),
         )
     })?;
-    let auth = match select_client_auth(&req.auth_methods) {
-        Some(auth) => {
+    let credential = match login.credential(&req.auth_methods) {
+        Some(credential) => {
             log(
                 CLIENT_IO,
                 Level::Debug,
-                format_args!("Server {peer} selecting auth '{auth}'"),
+                format_args!("Server {peer} selecting auth '{}'", credential.method()),
             );
-            auth
+            credential
         }
         None => {
             log(
@@ -2176,26 +2202,21 @@ pub(super) fn answer_connection_validation(
                 Level::Warn,
                 format_args!("Server {peer} no supported auth.  try to force 'anonymous'"),
             );
-            "anonymous"
+            Credential::Anonymous
         }
     };
-    if auth == "ca" {
+    if let Credential::Ca(Account { user, host }) = credential {
         log(
             CLIENT_IO,
             Level::Info,
             format_args!(
                 "Server {peer} 'ca' auth as {}@{}",
-                String::from_utf8_lossy(user),
-                String::from_utf8_lossy(host)
+                user.as_str_lossy(),
+                host.as_str_lossy()
             ),
         );
     }
-    Ok(build_client_connection_validation(
-        reply_order,
-        auth,
-        user,
-        host,
-    ))
+    Ok(build_client_connection_validation(reply_order, credential))
 }
 
 /// pvxs `Connection::handle_CONNECTION_VALIDATED` (clientconn.cpp:290-319),
@@ -2237,12 +2258,11 @@ fn handle_validation_frame(
     frame: &Frame,
     peer: SocketAddr,
     reply_order: ByteOrder,
-    user: &[u8],
-    host: &[u8],
+    login: &Login,
 ) -> Option<PvaResult<Option<Vec<u8>>>> {
     let cmd = frame.header.command;
     if cmd == Command::ConnectionValidation.code() {
-        Some(answer_connection_validation(peer, frame, reply_order, user, host).map(Some))
+        Some(answer_connection_validation(peer, frame, reply_order, login).map(Some))
     } else if cmd == Command::ConnectionValidated.code() {
         Some(accept_connection_validated(peer, frame).map(|()| None))
     } else {
@@ -2340,14 +2360,13 @@ fn handle_control_frame(frame: &Frame, out_order: &Arc<AtomicBool>) {
 /// [`Self::end`] is its one teardown, run by whichever ends the circuit first:
 /// [`ServerConn::close`] or the reader's end.
 struct Circuit {
-    cancel: CancellationToken,
-    /// Every frame of the circuit goes out through it.
+    /// Every frame of the circuit goes out through it, and it owns whether
+    /// the circuit is up.
     outbox: Arc<Outbox>,
     /// Held by the reader while it routes one read and by [`Self::end`]
     /// throughout, so nothing is routed once an end begins and a second end
     /// returns after the first.
     route_gate: Arc<Mutex<()>>,
-    alive: Arc<AtomicBool>,
     /// Per-IOID routing: DashMap for lock-free access.
     by_ioid: Arc<DashMap<u32, IoidSlot>>,
     /// CREATE_CHANNEL response routing by CID.
@@ -2371,8 +2390,8 @@ struct Circuit {
     /// INIT response (Get/Put/Monitor → the single descriptor). The reader consults it to value-flatten 0xFD/0xFE markers
     /// embedded in an `any` DATA value (see
     /// [`flatten_type_cache_markers`](crate::client_native::decode::flatten_type_cache_markers)).
-    /// Inserted on INIT, dropped on MONITOR FINISH and on
-    /// [`ServerConn::unregister_ioid`]. The connection's single 0xFD/0xFE type-
+    /// Inserted on INIT, dropped on MONITOR FINISH and with the op's slot
+    /// ([`Self::forget_ioid`], [`Self::retired`]). The connection's single 0xFD/0xFE type-
     /// cache lives reader-task-local (`reader_type_cache`) — there is no
     /// shared decode-time cache, so per-op decoders never race over it.
     op_introspection: Arc<DashMap<u32, crate::pvdata::FieldDesc>>,
@@ -2386,6 +2405,7 @@ struct Circuit {
     /// aggregate — the per-channel counters are a subset, exactly as pvxs
     /// keeps both `Connection::statTx` and `Channel::statTx`.
     chan_stats: Arc<DashMap<u32, Arc<ChanStat>>>,
+    retired: Mutex<RetiredOps>,
     /// Hands the monitor updates the reader routes to their subscriptions,
     /// and holds each reply until the updates routed before it are handed on.
     fence: Arc<DeliveryFence>,
@@ -2395,11 +2415,11 @@ impl Circuit {
     /// Fails every op in flight at once, each queue closed behind what it
     /// holds, and ends the writer, unsent frames discarded and the socket
     /// shut, as pvxs `Connection::cleanup` does (clientconn.cpp:176-205).
+    /// The reader may leave with entries its read queued and never flushed:
+    /// the fence is woken for them here, and no later frame can add one.
     fn end(&self) {
         let _routing = self.route_gate.lock();
         self.outbox.close();
-        self.alive.store(false, Ordering::SeqCst);
-        self.cancel.cancel();
         // Each channel's SID ends here as at any other end, so its waiters
         // wake once, as pvxs runs every channel of a lost circuit through
         // `Channel::disconnect` (clientconn.cpp:186-203). Nothing goes out.
@@ -2420,6 +2440,107 @@ impl Circuit {
         self.ioid_to_cmd.clear();
         self.op_introspection.clear();
         self.chan_stats.clear();
+        self.retired.lock().ops.clear();
+        self.fence.flush();
+    }
+
+    /// Keeps the type an op's INIT reply declared, for the op's owner to
+    /// release. Stored under the slot's guard, as [`Self::forget_ioid`]
+    /// removes it.
+    fn keep_introspection(&self, ioid: u32, desc: crate::pvdata::FieldDesc) {
+        if let Some(slot) = self.by_ioid.get(&ioid)
+            && !matches!(*slot, IoidSlot::Ended | IoidSlot::Retired)
+        {
+            self.op_introspection.insert(ioid, desc);
+        }
+    }
+
+    /// Release the op on `ioid` for its owner, whose DESTROY_REQUEST, or its
+    /// channel's DESTROY_CHANNEL, is queued by now. One that kept its type
+    /// and may be answered yet is retired.
+    fn forget_ioid(&self, ioid: u32) {
+        self.ioid_to_cmd.remove(&ioid);
+        let dashmap::Entry::Occupied(mut op) = self.by_ioid.entry(ioid) else {
+            return;
+        };
+        if matches!(op.get(), IoidSlot::Retired) {
+            return;
+        }
+        // Its waiter wakes with the table unlocked.
+        let _op = if op.get().may_be_answered() && self.op_introspection.contains_key(&ioid) {
+            let was = op.insert(IoidSlot::Retired);
+            drop(op);
+            let mut retired = self.retired.lock();
+            if let Some(oldest) = retired.push(ioid) {
+                self.release_retired(oldest);
+            }
+            was
+        } else {
+            self.op_introspection.remove(&ioid);
+            op.remove()
+        };
+    }
+
+    fn release_retired(&self, ioid: u32) {
+        self.op_introspection.remove(&ioid);
+        self.by_ioid.remove(&ioid);
+    }
+
+    /// Queue the heartbeat's ECHO. Counted first, so an op retired in
+    /// between waits for the next one's answer.
+    fn send_echo(&self, order: ByteOrder) -> bool {
+        self.retired.lock().echoes_sent += 1;
+        let mut echo = Vec::with_capacity(PvaHeader::SIZE);
+        PvaHeader::application(false, order, Command::Echo.code(), 0).write_into(&mut echo);
+        self.outbox.send(echo)
+    }
+
+    /// The server answered an ECHO, behind every reply it had queued.
+    fn echo_answered(&self) {
+        let mut retired = self.retired.lock();
+        if retired.echoes_answered < retired.echoes_sent {
+            retired.echoes_answered += 1;
+        }
+        while let Some(ioid) = retired.pop_answered() {
+            self.release_retired(ioid);
+        }
+    }
+}
+
+/// The ops released while a reply was on its way. That reply is read for the
+/// type definitions the circuit's later replies may name (`0xFD` in an `any`)
+/// and dropped, so each op keeps its type in `op_introspection`, and its slot
+/// with it, until the server answers an ECHO sent behind the op's
+/// DESTROY_REQUEST: what crossed that request came before this answer.
+#[derive(Default)]
+struct RetiredOps {
+    echoes_sent: u64,
+    echoes_answered: u64,
+    /// Oldest first, each with the ECHOs sent before its end.
+    ops: VecDeque<(u32, u64)>,
+}
+
+impl RetiredOps {
+    /// Also what ends an op on a server that answers no ECHO.
+    const BOUND: usize = 1024;
+
+    /// Adds an op, returning the one it takes the place of: the oldest,
+    /// whose reply has had the longest to arrive.
+    fn push(&mut self, ioid: u32) -> Option<u32> {
+        let oldest = if self.ops.len() == Self::BOUND {
+            self.ops.pop_front()
+        } else {
+            None
+        };
+        self.ops.push_back((ioid, self.echoes_sent));
+        oldest.map(|(ioid, _)| ioid)
+    }
+
+    fn pop_answered(&mut self) -> Option<u32> {
+        let answered = self.echoes_answered;
+        self.ops
+            .pop_front_if(|(_, sent_before)| *sent_before < answered)
+            .map(|(ioid, _)| ioid)
     }
 }
 
@@ -2463,6 +2584,7 @@ fn route_frame(frame: Frame, peer: SocketAddr, circuit: &Circuit) -> Result<(), 
         by_ioid,
         by_cid,
         by_sid_close,
+        ioid_to_sid,
         ioid_to_cmd,
         chan_stats,
         fence,
@@ -2580,6 +2702,9 @@ fn route_frame(frame: Frame, peer: SocketAddr, circuit: &Circuit) -> Result<(), 
     // validation commands have real handlers, which the reader runs
     // (`handle_validation_frame`) before a frame reaches this router.
     if !is_op_reply(cmd) {
+        if cmd == Command::Echo.code() {
+            circuit.echo_answered();
+        }
         let listed = matches!(
             Command::from_code(cmd),
             Some(
@@ -2635,7 +2760,7 @@ fn route_frame(frame: Frame, peer: SocketAddr, circuit: &Circuit) -> Result<(), 
     // Before the command check, as pvxs finds no op to check it against.
     match entry.value() {
         IoidSlot::Gpr(op) if op.state == GprState::Done => return Ok(()),
-        IoidSlot::Ended => return Ok(()),
+        IoidSlot::Ended | IoidSlot::Retired => return Ok(()),
         _ => {}
     }
     // verify the incoming frame's command matches the
@@ -2659,12 +2784,24 @@ fn route_frame(frame: Frame, peer: SocketAddr, circuit: &Circuit) -> Result<(), 
             Some((subcmd, ok)) if op.answer(ioid, subcmd, ok)? => op.recipient(),
             _ => None,
         },
-        IoidSlot::Info(slot) => slot.take().map(Recipient::Once),
+        IoidSlot::Info(slot) => {
+            ioid_to_sid.take(ioid);
+            slot.take().map(Recipient::Once)
+        }
         IoidSlot::Monitor(sink) => {
+            // FINISH, on an update, a status or the INIT reply. Unbound
+            // before the subscription can see the frame.
+            if frame
+                .payload
+                .get(4)
+                .is_some_and(|subcmd| subcmd & 0x10 != 0)
+            {
+                ioid_to_sid.take(ioid);
+            }
             sink.push(frame);
             return Ok(());
         }
-        IoidSlot::Ended => None,
+        IoidSlot::Ended | IoidSlot::Retired => None,
     };
     drop(entry);
     if let Some(to) = recipient {
@@ -2814,17 +2951,13 @@ impl Drop for CreatedSid {
         {
             return;
         }
-        let chan = owner.chan_stats.remove(&self.sid);
         let destroy = crate::codec::PvaCodec {
             big_endian: self.big_endian,
         }
         .build_destroy_channel(self.sid, self.cid);
-        let len = destroy.len() as u64;
-        if owner.outbox.send(destroy)
-            && let Some((_, chan)) = chan
-        {
-            chan.count_tx(len);
-        }
+        shut_sid_gate(&owner.chan_stats, self.sid, destroy, |frame| {
+            owner.outbox.send(frame)
+        });
     }
 }
 
@@ -2842,6 +2975,28 @@ fn register_channel(
 ) {
     chan_stats.insert(sid, Arc::clone(stats));
     by_sid_close.insert(sid, close);
+}
+
+/// Removes `sid`'s counters, its send gate, and queues `destroy_channel`
+/// through `send` in one step under the entry's guard: whoever finds the gate
+/// shut comes behind the DESTROY_CHANNEL. An op cancelled then would
+/// otherwise be retired ahead of it, and end on the answer to an ECHO sent
+/// in between, before its late reply ([`Circuit::forget_ioid`]).
+fn shut_sid_gate(
+    chan_stats: &DashMap<u32, Arc<ChanStat>>,
+    sid: u32,
+    destroy_channel: Vec<u8>,
+    send: impl FnOnce(Vec<u8>) -> bool,
+) {
+    let gate = chan_stats.entry(sid);
+    let len = destroy_channel.len() as u64;
+    let queued = send(destroy_channel);
+    if let dashmap::Entry::Occupied(chan) = gate {
+        let chan = chan.remove();
+        if queued {
+            chan.count_tx(len);
+        }
+    }
 }
 
 /// End `sid` for whoever took its close registration from `by_sid_close`:
@@ -2872,13 +3027,7 @@ fn end_sid(
         ..
     } = circuit;
     binding.end(fence, || {
-        let chan = chan_stats.remove(&sid);
-        let len = destroy_channel.len() as u64;
-        if send(destroy_channel)
-            && let Some((_, chan)) = chan
-        {
-            chan.count_tx(len);
-        }
+        shut_sid_gate(chan_stats, sid, destroy_channel, send);
         let detached = ioid_to_sid.detach(sid);
         for ioid in &detached {
             if let Some(mut slot) = by_ioid.get_mut(ioid) {
@@ -2891,8 +3040,10 @@ fn end_sid(
 }
 
 /// Each op's channel, both ways: the SID an IOID is bound to, and the IOIDs
-/// bound to each SID, so a channel's end visits only its own ops. Whoever
-/// removes an IOID's binding (`take`, `detach`) owns that op's end.
+/// bound to each SID, so a channel's end visits only its own ops. An op is
+/// bound for as long as the server may hold it: [`route_frame`] unbinds one
+/// on its last reply, whether or not its caller has taken that reply yet.
+/// Whoever removes an IOID's binding (`take`, `detach`) owns that op's end.
 #[derive(Default)]
 struct IoidBindings {
     sid: DashMap<u32, u32>,
@@ -2908,7 +3059,6 @@ impl IoidBindings {
         self.ioids.entry(sid).or_default().push(ioid);
     }
 
-    #[cfg(test)]
     fn sid_of(&self, ioid: u32) -> Option<u32> {
         self.sid.get(&ioid).map(|r| *r.value())
     }
@@ -2942,24 +3092,19 @@ impl IoidBindings {
     }
 }
 
-pub(super) fn build_client_connection_validation(
-    order: ByteOrder,
-    auth: &str,
-    user: &[u8],
-    host: &[u8],
-) -> Vec<u8> {
+fn build_client_connection_validation(order: ByteOrder, credential: Credential<'_>) -> Vec<u8> {
     let mut payload = Vec::new();
     payload.put_u32(DEFAULT_BUFFER_SIZE, order);
     payload.put_u16(DEFAULT_REGISTRY_SIZE, order);
     payload.put_u16(0, order); // qos
-    encode_string_into(auth, order, &mut payload);
+    encode_string_into(credential.method(), order, &mut payload);
 
     // pvxs always reads a Variant payload after the auth method string —
     // even for "anonymous". Send the null-variant marker (0xFF) for
     // anonymous, or for "ca" the inline structure pvxs `buildCAMethod`
     // builds (client.cpp:513-516): user and host, no groups, which a server
     // derives from the account itself.
-    if auth == "ca" {
+    if let Credential::Ca(Account { user, host }) = credential {
         payload.put_u8(0xFD);
         payload.put_u16(1, order);
         payload.put_u8(0x80);
@@ -2971,8 +3116,8 @@ pub(super) fn build_client_connection_validation(
         payload.put_u8(0x04);
         payload.extend_from_slice(b"host");
         payload.put_u8(0x60); // string
-        crate::proto::encode_string_bytes_into(user, order, &mut payload);
-        crate::proto::encode_string_bytes_into(host, order, &mut payload);
+        crate::proto::encode_string_bytes_into(user.as_bytes(), order, &mut payload);
+        crate::proto::encode_string_bytes_into(host.as_bytes(), order, &mut payload);
     } else {
         // Null variant — pvxs `readVariant` returns `Value()` for 0xFF.
         payload.put_u8(0xFF);
@@ -3001,8 +3146,11 @@ pub(crate) mod tests {
     /// bytes (client.cpp:519-533); both go on the wire as they are.
     #[test]
     fn a_non_utf8_user_and_host_are_sent_byte_for_byte() {
-        let reply =
-            build_client_connection_validation(ByteOrder::Little, "ca", b"op\xff", b"h\xfe");
+        let account = Account {
+            user: b"op\xff"[..].into(),
+            host: b"h\xfe"[..].into(),
+        };
+        let reply = build_client_connection_validation(ByteOrder::Little, Credential::Ca(&account));
         assert!(
             reply.windows(7).any(|w| w == b"\x03op\xff\x02h\xfe"),
             "{reply:?}"
@@ -3017,39 +3165,12 @@ pub(crate) mod tests {
         let (frame, _) = try_parse_frame_role(&request, PeerRole::Client)
             .unwrap()
             .unwrap();
+        let login = Login::own("op", "h");
         let reply =
-            answer_connection_validation(ROUTER_PEER, &frame, ByteOrder::Little, b"op", b"h")
-                .unwrap();
+            answer_connection_validation(ROUTER_PEER, &frame, ByteOrder::Little, &login).unwrap();
         assert!(
             reply.ends_with(b"\x02\x04user\x60\x04host\x60\x02op\x01h"),
             "{reply:?}"
-        );
-    }
-
-    // The auth-selection rule shared by the normal TCP connection path and the
-    // TCP name-server path (pvxs has no name-server auth exception): prefer "ca"
-    // when the server offers it, else "anonymous" when offered.
-    #[test]
-    fn select_client_auth_prefers_ca_when_offered() {
-        assert_eq!(
-            select_client_auth(&["anonymous".to_string(), "ca".to_string()]),
-            Some("ca"),
-            "must select ca when the server advertises anonymous, ca"
-        );
-        assert_eq!(
-            select_client_auth(&["ca".to_string()]),
-            Some("ca"),
-            "must select ca when it is the only method"
-        );
-        assert_eq!(
-            select_client_auth(&["anonymous".to_string()]),
-            Some("anonymous"),
-            "must fall back to anonymous when ca is not offered"
-        );
-        assert_eq!(
-            select_client_auth(&["x509".to_string()]),
-            None,
-            "a list with neither method is pvxs's forced-anonymous case"
         );
     }
 
@@ -3561,54 +3682,100 @@ pub(crate) mod tests {
         assert!(wire.take().is_empty());
     }
 
-    /// A sender's own write that fails refuses the frame and every later one,
-    /// and ends the writer task, which ends the circuit.
+    /// A socket its peer has reset.
+    struct Reset;
+
+    impl tokio::io::AsyncWrite for Reset {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl CircuitWrite for Reset {
+        fn writer_owns_stall(&self) -> bool {
+            true
+        }
+        fn try_write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::ConnectionReset.into())
+        }
+    }
+
+    /// A sender's own write that fails takes the circuit down before the
+    /// sender returns, so nobody is refused on one that reads as alive.
     #[test]
-    fn a_failed_send_ends_the_writer_task() {
-        struct Reset;
-        impl tokio::io::AsyncWrite for Reset {
-            fn poll_write(
-                self: std::pin::Pin<&mut Self>,
-                _cx: &mut std::task::Context<'_>,
-                _buf: &[u8],
-            ) -> std::task::Poll<std::io::Result<usize>> {
-                std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
-            }
-            fn poll_flush(
-                self: std::pin::Pin<&mut Self>,
-                _cx: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<std::io::Result<()>> {
-                std::task::Poll::Ready(Ok(()))
-            }
-            fn poll_shutdown(
-                self: std::pin::Pin<&mut Self>,
-                _cx: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<std::io::Result<()>> {
-                std::task::Poll::Ready(Ok(()))
-            }
-        }
-        impl CircuitWrite for Reset {
-            fn writer_owns_stall(&self) -> bool {
-                true
-            }
-            fn try_write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::ErrorKind::ConnectionReset.into())
-            }
-        }
+    fn a_failed_send_shuts_the_circuit() {
         let outbox = Outbox::new(Box::new(Reset), Arc::default());
+        assert!(outbox.is_open());
         assert!(!outbox.send(b"lost".to_vec()));
+        assert!(!outbox.is_open());
+        assert!(outbox.ended.is_cancelled());
         assert!(!outbox.send(b"after".to_vec()));
         assert!(matches!(drain(&outbox), std::task::Poll::Ready(Err(_))));
+    }
+
+    /// The same for a frame held while a read was routed.
+    #[test]
+    fn a_failed_release_shuts_the_circuit() {
+        let outbox = Outbox::new(Box::new(Reset), Arc::default());
+        let held = outbox.hold();
+        assert!(outbox.send(b"held".to_vec()));
+        assert!(outbox.is_open());
+        held.release();
+        assert!(!outbox.is_open());
+        assert!(outbox.ended.is_cancelled());
+    }
+
+    /// A GET whose circuit the peer reset, sent before the client's own tasks
+    /// have seen it, is answered over a new circuit.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn a_get_on_a_reset_circuit_is_answered_over_a_new_one() {
+        use crate::pvdata::{FieldDesc, PvField, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Scalar(ScalarType::Double),
+            PvField::Scalar(ScalarValue::Double(1.0)),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add("RESET:PV", pv);
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let client = server.client_config();
+        client.pvget("RESET:PV").await.expect("the first GET");
+        let channel = client.channel("RESET:PV").await.unwrap();
+        let (first, _) = channel.ensure_active().await.unwrap();
+
+        first.circuit.outbox.state.lock().writer = Some(Box::new(Reset));
+        let read = client.pvget("RESET:PV").await;
+        assert!(read.is_ok(), "{read:?}");
+        let (second, _) = channel.ensure_active().await.unwrap();
+        assert_ne!(first.id(), second.id());
     }
 
     /// A circuit with no tasks, and what its outbox writes.
     fn fresh_router() -> (Circuit, Wire) {
         let wire = Wire::default();
         let circuit = Circuit {
-            cancel: CancellationToken::new(),
             outbox: Arc::new(Outbox::new(Box::new(wire.clone()), Arc::default())),
             route_gate: Arc::default(),
-            alive: Arc::new(AtomicBool::new(true)),
             by_ioid: Arc::default(),
             by_cid: Arc::default(),
             by_sid_close: Arc::default(),
@@ -3616,6 +3783,7 @@ pub(crate) mod tests {
             ioid_to_cmd: Arc::default(),
             op_introspection: Arc::default(),
             chan_stats: Arc::default(),
+            retired: Mutex::default(),
             fence: DeliveryFence::new(),
         };
         (circuit, wire)
@@ -4626,7 +4794,7 @@ pub(crate) mod tests {
             assert!(
                 matches!(r, Ok(Err(_))),
                 "after a {what} the GET in flight still waits (circuit cancelled: {})",
-                conn.circuit.cancel.is_cancelled()
+                !conn.is_alive()
             );
         }
     }
@@ -4714,8 +4882,7 @@ pub(crate) mod tests {
                 Box::new(wr),
                 &LivenessClock::Manual(Arc::new(crate::liveness_clock::ManualClock::default())),
             ),
-            b"op",
-            b"box",
+            Arc::new(Login::own("op", "box")),
             ConnConfig {
                 tcp_timeout: Duration::from_secs(30),
                 max_message_size: None,
@@ -4739,45 +4906,40 @@ pub(crate) mod tests {
         }
     }
 
-    /// The blocking transport keeps a frame that is still moving after
-    /// `tcp_timeout`, as pvxs's bufferevent write timeout runs only while no
-    /// byte leaves.
-    ///
-    /// Linux only: Windows and macOS refuse writes for longer than
-    /// `tcp_timeout` while a reader that keeps pace still gets bytes.
-    #[cfg(target_os = "linux")]
+    /// The blocking transport ends a circuit only when no byte has left for
+    /// `tcp_timeout`, as pvxs's bufferevent write timeout does. The pump's own
+    /// tests in `blocking_io` hold what each rule does with a slow peer.
+    #[test]
+    fn the_blocking_writers_limit_runs_from_the_last_progress() {
+        use epics_base_rs::runtime::blocking_io::SendStallOwner;
+        let tcp_timeout = Duration::from_millis(1234);
+        let pumps = circuit_pumps(tcp_timeout);
+        assert_eq!(pumps.stall_owner, SendStallOwner::PumpSinceProgress);
+        assert_eq!(pumps.send_timeout, tcp_timeout);
+    }
+
+    /// A frame several times what the socket buffers hold leaves in as many
+    /// writes as it takes, whole and in order.
     #[epics_macros_rs::epics_test]
-    async fn the_blocking_writer_keeps_a_frame_that_keeps_moving() {
+    async fn the_blocking_writer_delivers_a_frame_its_socket_cannot_hold() {
         use std::io::Read;
         use tokio::io::AsyncWriteExt;
 
-        let tcp_timeout = Duration::from_millis(500);
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
-        let (_reader, mut writer) = dial_blocking(addr, tcp_timeout).await.unwrap();
+        let (_reader, mut writer) = dial_blocking(addr, fact_budget::FACT_BUDGET).await.unwrap();
         let (mut peer, _) = listener.accept().unwrap();
-        // Several times what the socket buffers hold, and drained at a pace
-        // that takes several `tcp_timeout`s for the whole of it.
-        let frame = vec![7u8; 24 * 1024 * 1024];
-        let len = frame.len();
-        let (drained_tx, drained) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut got = 0;
-            while got < len {
-                std::thread::sleep(Duration::from_millis(10)); // not-a-wait: paces the drain
-                match peer.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => got += n,
-                }
-            }
-            let _ = drained_tx.send(got);
+        let frame: Vec<u8> = (0..6u32 << 20).flat_map(u32::to_le_bytes).collect();
+        let drained = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            peer.read_to_end(&mut got).map(|_| got)
         });
         writer.write_all(&frame).await.unwrap();
-        let got = drained
-            .recv_timeout(fact_budget::FACT_BUDGET)
-            .expect("the drain ends");
-        assert_eq!(got, len, "the writer gave up on a frame that kept moving");
+        writer.shutdown().await.unwrap();
+        drop(writer);
+        let got = drained.join().unwrap().unwrap();
+        assert_eq!(got.len(), frame.len());
+        assert!(got == frame, "the frame arrived changed");
     }
 
     /// Each write a circuit makes reaches the wire without a later one
@@ -4861,8 +5023,7 @@ pub(crate) mod tests {
                 }),
                 &LivenessClock::Manual(Arc::new(crate::liveness_clock::ManualClock::default())),
             ),
-            b"op",
-            b"box",
+            Arc::new(Login::own("op", "box")),
             ConnConfig {
                 tcp_timeout: Duration::from_secs(30),
                 max_message_size: None,
@@ -5401,8 +5562,7 @@ pub(crate) mod tests {
                 half(writer),
                 &LivenessClock::Manual(clock.clone()),
             ),
-            b"op",
-            b"box",
+            Arc::new(Login::own("op", "box")),
             ConnConfig {
                 tcp_timeout: TCP_TIMEOUT,
                 max_message_size: None,
@@ -5525,6 +5685,7 @@ pub(crate) mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (go, gone) = oneshot::channel::<()>();
+        let (replied, reply) = oneshot::channel::<()>();
         tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             sock.write_all(&set_byte_order()).await.unwrap();
@@ -5533,6 +5694,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let _ = read_validation_reply(&mut sock).await;
+            let _ = replied.send(());
             // Never CONNECTION_VALIDATED.
             let mut sink = [0u8; 64];
             while sock.read(&mut sink).await.is_ok_and(|n| n > 0) {}
@@ -5564,6 +5726,12 @@ pub(crate) mod tests {
         .await;
         clock.advance(Duration::from_secs(30));
         go.send(()).unwrap();
+        // The byte order alone arms a deadline at 70 s when it is read after the
+        // advance, so only the reply says that the last byte has been read.
+        tokio::time::timeout(fact_budget::FACT_BUDGET, reply)
+            .await
+            .expect("the client never answered the validation request")
+            .unwrap();
         within_budget(
             "the handshake deadline never moved to the last byte",
             || clock.armed().contains(&Duration::from_secs(70)),
@@ -6455,6 +6623,204 @@ pub(crate) mod tests {
         }
     }
 
+    /// The type an op's INIT reply declares is stored with the op's slot
+    /// held, so an op released meanwhile leaves none behind.
+    #[test]
+    fn an_ops_type_is_kept_with_its_slot_held() {
+        use crate::pvdata::{FieldDesc, ScalarType};
+        const IOID: u32 = 5;
+        let (circuit, _) = fresh_router();
+        circuit
+            .by_ioid
+            .insert(IOID, IoidSlot::Gpr(GprOp::new(false, ReplyTo::Armed(None))));
+        std::thread::scope(|threads| {
+            // Holds the store up at its last step.
+            let store = circuit.op_introspection.entry(IOID);
+            threads.spawn(|| {
+                circuit.keep_introspection(IOID, FieldDesc::Scalar(ScalarType::Double));
+            });
+            // A lookup takes the slot for an instant; a hold lasts.
+            let (start, mut held) = (std::time::Instant::now(), 0);
+            while held < 100 && start.elapsed() < fact_budget::FACT_BUDGET {
+                let locked = circuit.by_ioid.try_get_mut(&IOID).is_locked();
+                held = if locked { held + 1 } else { 0 };
+                std::thread::yield_now();
+            }
+            drop(store);
+            assert_eq!(held, 100, "the type was stored with the op's slot free");
+        });
+        assert!(circuit.op_introspection.contains_key(&IOID));
+
+        circuit.op_introspection.clear();
+        circuit.by_ioid.insert(IOID, IoidSlot::Ended);
+        circuit.keep_introspection(IOID, FieldDesc::Scalar(ScalarType::Double));
+        assert!(
+            circuit.op_introspection.is_empty(),
+            "an ended op's was kept"
+        );
+    }
+
+    /// An op on `ioid` whose INIT reply declared an `any`.
+    fn hold_typed(circuit: &Circuit, ioid: u32, slot: IoidSlot) {
+        circuit.by_ioid.insert(ioid, slot);
+        circuit
+            .op_introspection
+            .insert(ioid, crate::pvdata::FieldDesc::Variant);
+    }
+
+    fn gpr_in(state: GprState) -> IoidSlot {
+        IoidSlot::Gpr(GprOp {
+            state,
+            ..GprOp::new(false, ReplyTo::Armed(None))
+        })
+    }
+
+    fn echo_answer(circuit: &Circuit) {
+        let header = PvaHeader::application(true, ByteOrder::Little, Command::Echo.code(), 0);
+        let payload = Vec::new().into();
+        route_frame(Frame { header, payload }, ROUTER_PEER, circuit).expect("an ECHO routes");
+    }
+
+    /// The IOIDs `circuit` holds, all of them with their op's type.
+    fn held_ioids(circuit: &Circuit) -> Vec<u32> {
+        let mut held: Vec<u32> = circuit.by_ioid.iter().map(|e| *e.key()).collect();
+        held.sort_unstable();
+        let mut typed: Vec<u32> = circuit.op_introspection.iter().map(|e| *e.key()).collect();
+        typed.sort_unstable();
+        assert_eq!(held, typed);
+        held
+    }
+
+    /// A released op is kept only if it holds a type and may be answered yet.
+    #[test]
+    fn only_an_op_that_may_be_answered_is_retired() {
+        let monitor = |circuit: &Circuit| {
+            let sink =
+                crate::client_native::monitor_queue::MonitorSink::new(1, false, &circuit.fence);
+            IoidSlot::Monitor(sink.0)
+        };
+        let (circuit, _) = fresh_router();
+        for (ioid, slot) in [
+            (1, gpr_in(GprState::Exec)),
+            (2, gpr_in(GprState::GetOPut)),
+            (3, monitor(&circuit)),
+            (4, IoidSlot::Ended),
+            (5, gpr_in(GprState::Idle)),
+            (6, gpr_in(GprState::Done)),
+        ] {
+            hold_typed(&circuit, ioid, slot);
+        }
+        circuit.by_ioid.insert(7, gpr_in(GprState::Exec));
+        circuit.by_ioid.insert(8, monitor(&circuit));
+        for ioid in 1..=8 {
+            circuit.forget_ioid(ioid);
+        }
+        assert_eq!(held_ioids(&circuit), [1, 2, 3, 4]);
+        circuit.forget_ioid(1);
+        assert_eq!(held_ioids(&circuit), [1, 2, 3, 4], "released twice");
+        circuit.end();
+        assert!(held_ioids(&circuit).is_empty());
+    }
+
+    /// An ECHO sent before an op's end says nothing of the replies sent
+    /// before the server read that end.
+    #[test]
+    fn a_retired_op_ends_on_the_answer_to_an_echo_behind_it() {
+        let (circuit, _) = fresh_router();
+        let retire = |ioid| {
+            hold_typed(&circuit, ioid, gpr_in(GprState::Exec));
+            circuit.forget_ioid(ioid);
+        };
+        echo_answer(&circuit);
+        retire(1);
+        assert!(circuit.send_echo(ByteOrder::Little));
+        retire(2);
+        retire(3);
+        assert!(circuit.send_echo(ByteOrder::Little));
+        retire(4);
+        assert_eq!(held_ioids(&circuit), [1, 2, 3, 4]);
+        echo_answer(&circuit);
+        assert_eq!(held_ioids(&circuit), [2, 3, 4]);
+        echo_answer(&circuit);
+        assert_eq!(held_ioids(&circuit), [4]);
+        echo_answer(&circuit);
+        assert_eq!(held_ioids(&circuit), [4], "an ECHO nobody asked for");
+        assert!(circuit.send_echo(ByteOrder::Little));
+        echo_answer(&circuit);
+        assert!(held_ioids(&circuit).is_empty());
+    }
+
+    /// A server that answers no ECHO makes the client keep no more than the
+    /// bound, the newest.
+    #[test]
+    fn the_oldest_retired_op_ends_past_the_bound() {
+        let (circuit, _) = fresh_router();
+        let bound = RetiredOps::BOUND as u32;
+        for ioid in 0..bound {
+            hold_typed(&circuit, ioid, gpr_in(GprState::Exec));
+            circuit.forget_ioid(ioid);
+        }
+        assert_eq!(held_ioids(&circuit), Vec::from_iter(0..bound));
+        hold_typed(&circuit, bound, gpr_in(GprState::Exec));
+        circuit.forget_ioid(bound);
+        assert_eq!(held_ioids(&circuit), Vec::from_iter(1..=bound));
+    }
+
+    /// On a live circuit the heartbeat's ECHO is the one that ends a retired
+    /// op, whose IOID no other op gets before.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn a_retired_op_holds_its_ioid_until_the_heartbeat_is_answered() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (conn, mut sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
+        let codec = crate::codec::PvaCodec { big_endian: false };
+        let (ioid, _replies) = conn.register_ioid_stream(1, Command::Get.code());
+        conn.send_for_channel_sync(1, codec.build_get(1, ioid))
+            .unwrap();
+        conn.circuit
+            .keep_introspection(ioid, crate::pvdata::FieldDesc::Variant);
+        conn.cancel_op(ioid);
+
+        let claim_again = || {
+            conn.next_ioid.store(ioid, Ordering::Relaxed);
+            let (next, _replies) = conn.register_ioid_stream(1, Command::Get.code());
+            conn.unregister_ioid(next);
+            next
+        };
+        assert_ne!(claim_again(), ioid);
+
+        let LivenessClock::Manual(clock) = &conn.liveness_clock else {
+            panic!("a validated circuit runs on a manual clock");
+        };
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            // The first tick is immediate, and skipped.
+            while clock.ticks().len() < 2 {
+                tokio::task::yield_now().await;
+            }
+            clock.advance(Duration::from_secs(15));
+            let mut header = [0u8; PvaHeader::SIZE];
+            loop {
+                sock.read_exact(&mut header).await.unwrap();
+                let len = u32::from_le_bytes(header[4..].try_into().unwrap());
+                sock.read_exact(&mut vec![0; len as usize]).await.unwrap();
+                if header[3] == Command::Echo.code() {
+                    break;
+                }
+            }
+            assert_ne!(claim_again(), ioid);
+            header[2] |= HeaderFlags::SERVER;
+            sock.write_all(&header).await.unwrap();
+            while claim_again() != ioid {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the answered heartbeat ended no retired op");
+        assert!(held_ioids(&conn.circuit).is_empty());
+    }
+
     /// A reply settles once the monitor frame its connection routed before
     /// it is handed on, as pvxs runs the update's and the reply's callbacks
     /// on one loop in wire order.
@@ -6614,17 +6980,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_frame_a_dead_circuit_refuses_is_not_counted() {
         let (conn, _sock) = validated_circuit().await;
-        register(&conn, 1, &ChanStat::new("PROBE"));
         conn.close();
-        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
-            while !conn.channel_reports(false).is_empty() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the reader did not exit after close");
-        // The reader empties the SID map as it exits; register after that
-        // so the map still holds the channel when the sends are refused.
+        // The reader ends every registered channel on its way out, under
+        // this gate.
+        let _routing = conn.circuit.route_gate.lock();
         let stats = ChanStat::new("DEAD:PV");
         register(&conn, 7, &stats);
 
@@ -6633,6 +6992,7 @@ pub(crate) mod tests {
             Err(PvaError::Disconnected)
         ));
         assert_eq!(stats.tx.load(Ordering::Relaxed), 0);
+        assert_eq!(conn.channel_reports(false).len(), 1, "refused by its SID");
     }
 
     /// pvxs counts the DESTROY_CHANNEL a channel's end enqueues in the
@@ -6854,6 +7214,122 @@ pub(crate) mod tests {
         assert!(
             sent.is_empty(),
             "the client destroyed an op the server had already taken: {sent:?}"
+        );
+    }
+
+    /// An op cancelled while its channel ends, still bound to the SID, defines
+    /// the types of a reply the server sent before it read DESTROY_CHANNEL,
+    /// though the client's ECHO comes at once behind the cancel.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn an_op_cancelled_as_its_channel_ends_defines_its_late_replys_types() {
+        use crate::pvdata::encode::{
+            EncodeTypeCache, encode_pv_field, encode_type_desc, encode_type_desc_cached,
+        };
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let order = ByteOrder::Little;
+        let (conn, mut sock) = validated_circuit().await;
+        let codec = crate::codec::PvaCodec { big_endian: false };
+        register(&conn, 1, &ChanStat::new("ENDS:PV"));
+        register(&conn, 2, &ChanStat::new("STAYS:PV"));
+        let (late, _replies) = conn.register_ioid_stream(1, Command::Get.code());
+        conn.send_for_channel_sync(1, codec.build_get(1, late))
+            .unwrap();
+        conn.circuit.keep_introspection(late, FieldDesc::Variant);
+        let (info, info_reply) = conn.register_ioid_oneshot(2, Command::GetField.code());
+
+        let cancel = || {
+            conn.cancel_op(late);
+            assert!(conn.circuit.send_echo(order));
+        };
+        let mut cancelled = false;
+        end_sid(
+            conn.circuit.by_sid_close.remove(&1).unwrap(),
+            codec.build_destroy_channel(1, 1),
+            |frame| {
+                // Where another thread's cancel can run, it does.
+                cancelled = !conn.circuit.chan_stats.try_get(&1).is_locked();
+                if cancelled {
+                    cancel();
+                }
+                conn.try_send(frame)
+            },
+            &conn.circuit,
+        );
+        if !cancelled {
+            cancel();
+        }
+
+        let ty = FieldDesc::Structure {
+            struct_id: "late".into(),
+            fields: vec![("n".into(), FieldDesc::Scalar(ScalarType::Int))].into(),
+        };
+        let reply = |cmd: Command, ioid: u32, body: &[u8]| {
+            let mut frame = Vec::new();
+            PvaHeader::application(true, order, cmd.code(), 4 + body.len() as u32)
+                .write_into(&mut frame);
+            frame.put_u32(ioid, order);
+            frame.extend_from_slice(body);
+            frame
+        };
+        let mut types = EncodeTypeCache::default();
+        let mut value = PvStructure::new("late");
+        value.set("n", PvField::Scalar(ScalarValue::Int(1)));
+        let mut data = vec![0x00];
+        Status::ok().write_into(order, &mut data);
+        let mut changed = crate::proto::BitSet::new();
+        changed.set(0);
+        data.extend_from_slice(&changed.encode(order));
+        encode_type_desc_cached(&ty, order, &mut types, &mut data);
+        encode_pv_field(&PvField::Structure(value), &ty, order, &mut data).unwrap();
+        let mut named = Vec::new();
+        Status::ok().write_into(order, &mut named);
+        let mut spelled = named.clone();
+        encode_type_desc_cached(&ty, order, &mut types, &mut named);
+        encode_type_desc(&ty, order, &mut spelled);
+
+        let answers = async {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                while let Ok(Some((frame, n))) = try_parse_frame_role(&buf, PeerRole::Server) {
+                    buf.drain(..n);
+                    let answer = match Command::from_code(frame.header.command) {
+                        _ if frame.header.flags.is_control() => continue,
+                        Some(Command::Echo) => {
+                            let mut echo = Vec::new();
+                            PvaHeader::application(true, order, Command::Echo.code(), 0)
+                                .write_into(&mut echo);
+                            echo
+                        }
+                        Some(Command::DestroyChannel) => {
+                            let mut both = reply(Command::Get, late, &data);
+                            both.extend(reply(Command::GetField, info, &named));
+                            both
+                        }
+                        _ => continue,
+                    };
+                    sock.write_all(&answer).await.unwrap();
+                }
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "the client closed the circuit");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+        };
+        let got = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            tokio::select! {
+                got = info_reply => got.expect("the circuit ended"),
+                never = answers => never,
+            }
+        })
+        .await
+        .expect("the GET_FIELD got no reply");
+        assert_eq!(
+            got.frame().payload[4..],
+            spelled,
+            "the type the late reply defined"
         );
     }
 
@@ -7148,6 +7624,7 @@ pub(crate) mod tests {
                     .with_root_certificates(rustls::RootCertStore::empty())
                     .with_no_client_auth(),
             ),
+            trust_roots: Arc::new(rustls::RootCertStore::empty()),
         });
         let res = ServerConn::connect_tls(
             &crate::test_reactor(),
@@ -7168,24 +7645,201 @@ pub(crate) mod tests {
 
     /// A self-signed `localhost` server, and a client that trusts it.
     #[cfg(feature = "tls")]
-    fn localhost_tls() -> (rustls::ServerConfig, crate::auth::TlsClientConfig) {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let cert_der = cert.cert.der().clone();
-        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+    pub(crate) fn localhost_tls() -> (rustls::ServerConfig, crate::auth::TlsClientConfig) {
+        let mut subject = rcgen::DistinguishedName::new();
+        subject.push(rcgen::DnType::CommonName, "ioc");
+        localhost_tls_named(subject)
+    }
+
+    /// [`localhost_tls`] with a certificate for `subject`.
+    #[cfg(feature = "tls")]
+    fn localhost_tls_named(
+        subject: rcgen::DistinguishedName,
+    ) -> (rustls::ServerConfig, crate::auth::TlsClientConfig) {
+        let mut params =
+            rcgen::CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+                .unwrap();
+        params.distinguished_name = subject;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert_der = params.self_signed(&key).unwrap().der().clone();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
         let server_cfg = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert_der.clone()], key.into())
             .unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert_der).unwrap();
+        let trust_roots = Arc::new(roots);
         let client_cfg = crate::auth::TlsClientConfig {
             config: Arc::new(
                 rustls::ClientConfig::builder()
-                    .with_root_certificates(roots)
+                    .with_root_certificates(trust_roots.clone())
                     .with_no_client_auth(),
             ),
+            trust_roots,
         };
         (server_cfg, client_cfg)
+    }
+
+    /// A circuit says it is TLS by what it runs over, not by whether the
+    /// server's certificate names an account.
+    #[cfg(feature = "tls")]
+    #[epics_macros_rs::epics_test]
+    async fn a_circuit_to_a_certificate_without_a_common_name_is_tls() {
+        use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+
+        async fn validate(mut io: impl AsyncRead + AsyncWrite + Unpin) {
+            let hello = [set_byte_order(), validation_request(&["anonymous"])].concat();
+            io.write_all(&hello).await.expect("hello");
+            io.flush().await.expect("flush");
+            read_validation_reply(&mut io).await;
+            io.write_all(&validated(&[0xFF])).await.expect("validated");
+            io.flush().await.expect("flush");
+        }
+
+        /// What the client says of a circuit: `is_tls`, and the account.
+        async fn seen(subject: Option<rcgen::DistinguishedName>) -> (bool, Option<String>) {
+            let clock = LivenessClock::System;
+            let conn = || ConnConfig {
+                tcp_timeout: fact_budget::FACT_BUDGET,
+                max_message_size: None,
+            };
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (rd, wr) = tokio::io::split(client_io);
+            let (rd, wr): (DynRead, DynWrite) = (Box::new(rd), Box::new(wr));
+            let client = async |dialed| {
+                ServerConn::run_handshake_and_spawn(
+                    &crate::test_reactor(),
+                    ROUTER_PEER,
+                    dialed,
+                    Arc::new(Login::own("op", "box")),
+                    conn(),
+                )
+                .await
+                .expect("circuit")
+            };
+            let circuit = match subject {
+                None => {
+                    let dialed = Dialed::plain(rd, wr, &clock);
+                    tokio::join!(client(dialed), validate(server_io)).0
+                }
+                Some(subject) => {
+                    let (server_cfg, client_cfg) = localhost_tls_named(subject);
+                    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+                    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+                    let dial = async {
+                        let budget = fact_budget::FACT_BUDGET;
+                        let dialed = tls_over(rd, wr, name, &client_cfg, budget, &clock).await;
+                        client(dialed.expect("TLS handshake")).await
+                    };
+                    let serve = async {
+                        validate(acceptor.accept(server_io).await.expect("accept")).await;
+                    };
+                    tokio::join!(dial, serve).0
+                }
+            };
+            let account = circuit.server_identity().map(|id| id.account.clone());
+            (circuit.is_tls(), account)
+        }
+
+        let mut ioc = rcgen::DistinguishedName::new();
+        ioc.push(rcgen::DnType::CommonName, "ioc");
+        assert_eq!(seen(Some(ioc)).await, (true, Some("ioc".into())));
+        let nameless = rcgen::DistinguishedName::new();
+        assert_eq!(seen(Some(nameless)).await, (true, None));
+        assert_eq!(seen(None).await, (false, None));
+    }
+
+    /// rustls resumes a session without asking its verifier, so a client that
+    /// kept one would take a server whose certificate has expired since.
+    #[cfg(feature = "tls")]
+    #[epics_macros_rs::epics_test]
+    async fn a_server_certificate_is_verified_for_every_circuit() {
+        use std::io::{Read as _, Write as _};
+
+        #[derive(Debug)]
+        struct Clock(AtomicU64);
+        impl rustls::time_provider::TimeProvider for Clock {
+            fn current_time(&self) -> Option<rustls::pki_types::UnixTime> {
+                let now = Duration::from_secs(self.0.load(Ordering::SeqCst));
+                Some(rustls::pki_types::UnixTime::since_unix_epoch(now))
+            }
+        }
+        let end = rcgen::date_time_ymd(2100, 1, 1);
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        params.not_after = end;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let end = end.unix_timestamp().unsigned_abs();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let roots = Arc::new(roots);
+
+        for version in rustls::ALL_VERSIONS {
+            let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+            let server_cfg = Arc::new(
+                rustls::ServerConfig::builder_with_protocol_versions(&[version])
+                    .with_no_client_auth()
+                    .with_single_cert(vec![cert.der().clone()], key.into())
+                    .unwrap(),
+            );
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let hello = [set_byte_order(), validation_request(&["anonymous"])].concat();
+                [(); 3].map(|()| {
+                    let (mut sock, _) = listener.accept().unwrap();
+                    let mut tls = rustls::ServerConnection::new(server_cfg.clone()).unwrap();
+                    let mut tls = rustls::Stream::new(&mut tls, &mut sock);
+                    // A client that ends the handshake ends this circuit.
+                    let served = tls
+                        .write_all(&hello)
+                        .and_then(|()| tls.read(&mut [0; 4096]))
+                        .and_then(|_| tls.write_all(&validated(&[0xFF])))
+                        .and_then(|()| tls.read_to_end(&mut Vec::new()));
+                    drop(served);
+                    tls.conn.handshake_kind()
+                })
+            });
+
+            let clock = Arc::new(Clock(AtomicU64::new(end - 5)));
+            let mut client_cfg = rustls::ClientConfig::builder()
+                .with_root_certificates(roots.clone())
+                .with_no_client_auth();
+            client_cfg.time_provider = clock.clone();
+            let tls = Arc::new(crate::auth::TlsClientConfig {
+                config: Arc::new(client_cfg),
+                trust_roots: roots.clone(),
+            });
+            let reactor = crate::test_reactor();
+            let connect = || {
+                ServerConn::connect_tls(
+                    &reactor,
+                    addr,
+                    "localhost",
+                    tls.clone(),
+                    b"op",
+                    b"box",
+                    ConnConfig {
+                        tcp_timeout: fact_budget::FACT_BUDGET,
+                        max_message_size: None,
+                    },
+                )
+            };
+            for _ in 0..2 {
+                connect().await.unwrap().close();
+            }
+            clock.0.store(end + 5, Ordering::SeqCst);
+            let refused = connect().await.err().map(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_some_and(|e| e.contains("certificate expired")),
+                "{version:?}: {refused:?}"
+            );
+            let full = Some(rustls::HandshakeKind::Full);
+            assert_eq!(server.join().unwrap()[..2], [full, full], "{version:?}");
+        }
     }
 
     /// Every read deadline of a `pvas://` circuit runs from the socket's last
@@ -7312,8 +7966,7 @@ pub(crate) mod tests {
                     &crate::test_reactor(),
                     ROUTER_PEER,
                     dialed,
-                    b"op",
-                    b"box",
+                    Arc::new(Login::own("op", "box")),
                     ConnConfig {
                         tcp_timeout: TCP_TIMEOUT,
                         max_message_size: None,
@@ -7575,5 +8228,263 @@ pub(crate) mod tests {
             Some(IoidSlot::Gpr(_))
         ));
         assert!(!conn.circuit.by_ioid.contains_key(&stale));
+    }
+
+    /// A bad frame ends the circuit in the read that queued an update for a
+    /// monitor dropped meanwhile: the reader leaves with that update in the
+    /// fence and nothing of the monitor left to wake it.
+    mod a_bad_frame_behind_a_dropped_monitors_update {
+        use super::*;
+        use crate::client_native::context::{ConnectHandle, PvaClient};
+        use crate::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
+        use crate::proto::BitSet;
+        use crate::pvdata::encode::{encode_pv_field_with_bitset, encode_type_desc};
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use epics_base_rs::runtime::task::{TaskHandle, sleep, thread_report};
+        use fact_budget::FACT_BUDGET;
+        use std::io::{Read, Write};
+
+        const ORDER: ByteOrder = ByteOrder::Little;
+        const UNCLAIMED: u32 = 0x7FFF_FFFF;
+
+        fn server_frame(cmd: Command, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            PvaHeader::application(true, ORDER, cmd.code(), payload.len() as u32)
+                .write_into(&mut out);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn intro() -> FieldDesc {
+            FieldDesc::Structure {
+                struct_id: String::new(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            }
+        }
+
+        fn structure(v: f64) -> PvField {
+            let mut s = PvStructure::new("");
+            s.set("value", PvField::Scalar(ScalarValue::Double(v)));
+            PvField::Structure(s)
+        }
+
+        /// The value `v` for the MONITOR or GET on `ioid`.
+        fn data(cmd: Command, ioid: u32, v: f64) -> Vec<u8> {
+            let mut p = Vec::new();
+            p.put_u32(ioid, ORDER);
+            p.put_u8(0);
+            if cmd == Command::Get {
+                Status::ok().write_into(ORDER, &mut p);
+            }
+            let mut changed = BitSet::new();
+            changed.set(1);
+            p.extend_from_slice(&changed.encode(ORDER));
+            encode_pv_field_with_bitset(&structure(v), &intro(), &changed, 0, ORDER, &mut p)
+                .unwrap();
+            if cmd == Command::Monitor {
+                p.extend_from_slice(&BitSet::new().encode(ORDER));
+            }
+            server_frame(cmd, &p)
+        }
+
+        /// An op the scripted server was asked to run.
+        enum Asked {
+            Monitor(u32, std::net::TcpStream),
+            Get(u32),
+        }
+
+        /// Answers everything but a GET, which the test answers.
+        fn serve(
+            mut sock: std::net::TcpStream,
+            asked: &mpsc::UnboundedSender<Asked>,
+        ) -> std::io::Result<()> {
+            sock.write_all(&[set_byte_order(), validation_request(&["anonymous"])].concat())?;
+            let (mut buf, mut chunk, mut sid) = (Vec::new(), [0; 4096], 0);
+            loop {
+                let n = sock.read(&mut chunk)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                while let Ok(Some((frame, n))) = try_parse_frame_role(&buf, PeerRole::Server) {
+                    buf.drain(..n);
+                    if frame.header.flags.is_control() {
+                        continue;
+                    }
+                    let word = |at| peek_u32(&frame.payload, at, ORDER).unwrap();
+                    let reply = match Command::from_code(frame.header.command).unwrap() {
+                        Command::ConnectionValidation => validated(&[0xFF]),
+                        Command::Echo => server_frame(Command::Echo, &frame.payload),
+                        Command::CreateChannel => {
+                            sid += 1;
+                            let mut p = Vec::new();
+                            p.put_u32(word(2), ORDER);
+                            p.put_u32(sid, ORDER);
+                            Status::ok().write_into(ORDER, &mut p);
+                            server_frame(Command::CreateChannel, &p)
+                        }
+                        cmd @ (Command::Monitor | Command::Get) => {
+                            let ioid = word(4);
+                            match (cmd, frame.payload[8]) {
+                                (_, 0x08) => {
+                                    let mut p = Vec::new();
+                                    p.put_u32(ioid, ORDER);
+                                    p.put_u8(0x08);
+                                    Status::ok().write_into(ORDER, &mut p);
+                                    encode_type_desc(&intro(), ORDER, &mut p);
+                                    server_frame(cmd, &p)
+                                }
+                                (Command::Monitor, 0x44) => {
+                                    let _ = asked.send(Asked::Monitor(ioid, sock.try_clone()?));
+                                    data(cmd, ioid, 1.0)
+                                }
+                                (Command::Get, _) => {
+                                    let _ = asked.send(Asked::Get(ioid));
+                                    continue;
+                                }
+                                _ => continue,
+                            }
+                        }
+                        _ => continue,
+                    };
+                    sock.write_all(&reply)?;
+                }
+            }
+        }
+
+        async fn within<F: Future>(what: &str, f: F) -> F::Output {
+            timeout(FACT_BUDGET, f)
+                .await
+                .unwrap_or_else(|_| panic!("{what}"))
+        }
+
+        /// What else was on the circuit.
+        struct Lost {
+            client: PvaClient,
+            watch: ConnectHandle,
+            edges: mpsc::UnboundedReceiver<&'static str>,
+            get: TaskHandle<PvaResult<PvField>>,
+        }
+
+        /// One read holds a monitor's update, a GET's reply and a bad frame,
+        /// and the monitor's future is dropped while the reader is between
+        /// them.
+        async fn lose_the_circuit() -> Lost {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (ask, mut asked) = mpsc::unbounded_channel();
+            std::thread::spawn(move || {
+                for sock in listener.incoming() {
+                    let ask = ask.clone();
+                    std::thread::spawn(move || serve(sock.unwrap(), &ask));
+                }
+            });
+            let client = PvaClient::builder()
+                .server_addr(addr)
+                .timeout(FACT_BUDGET)
+                .build();
+            let (edge, mut edges) = mpsc::unbounded_channel();
+            let up = edge.clone();
+            let watch = client
+                .connect("WATCHED")
+                .on_connect(move || up.send("up").unwrap_or(()))
+                .on_disconnect(move || edge.send("down").unwrap_or(()))
+                .exec()
+                .await
+                .unwrap();
+            while within("never connected", edges.recv()).await != Some("up") {}
+
+            let (update, mut updates) = mpsc::unbounded_channel();
+            let mut monitor = Box::pin({
+                let client = client.clone();
+                async move {
+                    let on_event = move |event| {
+                        if matches!(event, MonitorEvent::Data { .. }) {
+                            let _ = update.send(());
+                        }
+                    };
+                    client
+                        .pvmonitor_events("MONITORED", None, MonitorEventMask::default(), on_event)
+                        .await
+                }
+            });
+            tokio::select! {
+                end = &mut monitor => panic!("the monitor ended: {end:?}"),
+                first = within("no first update", updates.recv()) => first.unwrap(),
+            }
+            let get = crate::test_reactor().spawn({
+                let client = client.clone();
+                async move { client.pvget("READ").await }
+            });
+            let Some(Asked::Monitor(updated, mut peer)) = asked.recv().await else {
+                panic!("no monitor was started");
+            };
+            let Some(Asked::Get(read)) = within("no GET was sent", asked.recv()).await else {
+                panic!("a second monitor was started");
+            };
+            let watched = client.channel("WATCHED").await.unwrap();
+            let (conn, _) = watched.ensure_active().await.unwrap();
+
+            let bytes = [
+                data(Command::Monitor, updated, 2.0),
+                data(Command::Get, read, 3.0),
+                unclaimed_create_reply(UNCLAIMED),
+                server_frame(Command::Monitor, &[1]),
+            ]
+            .concat();
+            let dropped = std::thread::spawn(move || {
+                // Holds the reader at the CREATE_CHANNEL reply.
+                let held = conn.circuit.by_cid.entry(UNCLAIMED);
+                peer.write_all(&bytes).unwrap();
+                let start = std::time::Instant::now();
+                while conn.circuit.fence.point().is_reached() {
+                    assert!(start.elapsed() < FACT_BUDGET, "the update was never routed");
+                    std::thread::yield_now();
+                }
+                drop(monitor);
+                drop(held);
+            });
+            while !dropped.is_finished() {
+                sleep(Duration::from_millis(1)).await;
+            }
+            dropped.join().unwrap();
+            Lost {
+                client,
+                watch,
+                edges,
+                get,
+            }
+        }
+
+        #[epics_macros_rs::epics_test]
+        async fn another_channel_hears_of_the_loss_and_the_reconnect() {
+            let mut lost = lose_the_circuit().await;
+            for edge in ["down", "up"] {
+                assert_eq!(within(edge, lost.edges.recv()).await, Some(edge));
+            }
+        }
+
+        #[epics_macros_rs::epics_test]
+        async fn a_get_read_with_it_has_its_value() {
+            let lost = lose_the_circuit().await;
+            let read = within("the GET never ended", lost.get).await.unwrap();
+            assert_eq!(read.unwrap(), structure(3.0));
+        }
+
+        #[epics_macros_rs::epics_test]
+        async fn the_callback_thread_ends_with_the_client() {
+            let lost = lose_the_circuit().await;
+            lost.get.abort();
+            drop(lost.watch);
+            drop(lost.client);
+            let start = std::time::Instant::now();
+            while thread_report().iter().any(|t| t.name() == "PVAC-cb") {
+                assert!(
+                    start.elapsed() < FACT_BUDGET,
+                    "the callback thread outlived its client"
+                );
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
     }
 }

@@ -28,18 +28,27 @@ use crate::pvdata::{FieldDesc, PvField, RpcReply};
 use epics_base_rs::types::RecordName;
 
 use super::source::{
-    AccessChecked, ChannelInvalidator, ChannelSource, DynSource, MonitorStream, OpError,
-    RawMonitorEvent,
+    AccessChecked, ChannelInvalidator, ChannelOwner, ChannelSource, DynSource, MonitorStream,
+    OpError, RawMonitorEvent,
 };
 
-/// Multi-source registry. Wrap with `Arc` and feed to
-/// `PvaServer::start`.
-pub struct CompositeSource {
+/// Every source has been handed every invalidator: both are added under the
+/// one write lock that hands them over.
+#[derive(Default)]
+struct Registry {
     /// `(order, name) -> source`, ordered by construction: a
     /// `BTreeMap` iterates its keys ascending, so the consultation
     /// order pvxs gets from `std::map<std::pair<int, std::string>, ...>`
     /// cannot be lost by a caller forgetting to re-sort after an insert.
-    entries: Arc<parking_lot::RwLock<BTreeMap<(i32, String), DynSource>>>,
+    sources: BTreeMap<(i32, String), DynSource>,
+    /// One per server this composite is served by.
+    invalidators: Vec<ChannelInvalidator>,
+}
+
+/// Multi-source registry. Wrap with `Arc` and feed to
+/// `PvaServer::start`.
+pub struct CompositeSource {
+    entries: Arc<parking_lot::RwLock<Registry>>,
     /// The composite's gate is
     /// an aggregator whose `acl_version()` is the `wrapping_sum`
     /// of every inner gate's version (NOT `max(...)`: a
@@ -66,8 +75,7 @@ pub struct CompositeSource {
 impl Default for CompositeSource {
     fn default() -> Self {
         use epics_base_rs::server::access_security::AccessGate;
-        let entries: Arc<parking_lot::RwLock<BTreeMap<(i32, String), DynSource>>> =
-            Arc::new(parking_lot::RwLock::new(BTreeMap::new()));
+        let entries: Arc<parking_lot::RwLock<Registry>> = Arc::default();
         let entries_for_version = entries.clone();
         // the composite's aggregate
         // version is the `wrapping_sum` of every inner gate's
@@ -87,7 +95,7 @@ impl Default for CompositeSource {
         // triggers a re-check on the next event.
         let access_gate = AccessGate::open_with_aggregator(Arc::new(move || {
             let mut sum: u64 = 0;
-            for source in entries_for_version.read().values() {
+            for source in entries_for_version.read().sources.values() {
                 sum = sum.wrapping_add(source.access_gate().acl_version());
             }
             sum
@@ -131,9 +139,16 @@ impl CompositeSource {
         source: DynSource,
         order: i32,
     ) -> Result<(), String> {
-        match self.entries.write().entry((order, name.to_string())) {
+        let Registry {
+            sources,
+            invalidators,
+        } = &mut *self.entries.write();
+        match sources.entry((order, name.to_string())) {
             Entry::Occupied(_) => Err(format!("source ({name}, {order}) already registered")),
             Entry::Vacant(slot) => {
+                for invalidator in invalidators.iter() {
+                    source.set_channel_invalidator(invalidator.clone());
+                }
                 slot.insert(source);
                 Ok(())
             }
@@ -144,7 +159,7 @@ impl CompositeSource {
     /// (`name`, `order`) tuple. Returns `None` when not found.
     pub fn remove_source(&self, name: &str, order: i32) -> Option<DynSource> {
         let mut e = self.entries.write();
-        let removed = e.remove(&(order, name.to_string()));
+        let removed = e.sources.remove(&(order, name.to_string()));
         // pvxs `Server::removeSource` bumps `beaconChange` OUTSIDE the
         // `if(it!=pvt->sources.end())` that performs the erase
         // (src/server.cpp:109-113), so a remove naming an absent
@@ -184,7 +199,7 @@ impl CompositeSource {
         // to the local counter while holding the write lock.
         let entries = self.entries.read();
         let mut sum = self.beacon_change.load(Ordering::Relaxed);
-        for source in entries.values() {
+        for source in entries.sources.values() {
             sum = sum.wrapping_add(source.beacon_change());
         }
         sum
@@ -192,7 +207,11 @@ impl CompositeSource {
 
     /// Look up a previously added source by (name, order).
     pub fn get_source(&self, name: &str, order: i32) -> Option<DynSource> {
-        self.entries.read().get(&(order, name.to_string())).cloned()
+        self.entries
+            .read()
+            .sources
+            .get(&(order, name.to_string()))
+            .cloned()
     }
 
     /// (name, order) for every registered source, in consultation
@@ -200,13 +219,14 @@ impl CompositeSource {
     pub fn list_source(&self) -> Vec<(String, i32)> {
         self.entries
             .read()
+            .sources
             .keys()
             .map(|(order, name)| (name.clone(), *order))
             .collect()
     }
 
     fn snapshot(&self) -> Vec<DynSource> {
-        self.entries.read().values().cloned().collect()
+        self.entries.read().sources.values().cloned().collect()
     }
 
     /// single owner of credentialed inner-source selection
@@ -265,7 +285,7 @@ impl ChannelSource for CompositeSource {
     /// Each entry in consultation order, a nested composite's in its place.
     fn registry_entries(&self) -> Option<Vec<super::RegistryEntry>> {
         let mut out = Vec::new();
-        for ((order, name), source) in self.entries.read().iter() {
+        for ((order, name), source) in self.entries.read().sources.iter() {
             match source.registry_entries() {
                 Some(inner) => out.extend(inner),
                 None => out.push(super::RegistryEntry {
@@ -517,10 +537,9 @@ impl ChannelSource for CompositeSource {
     /// CREATE_CHANNEL owner binding: return the matched inner source so
     /// the channel dispatches every later operation to the source that
     /// accepted it, instead of re-resolving the registry per operation.
-    /// Selection uses `has_pv_checked` — the same credentialed find as
-    /// `Self::resolve_checked` — so the owner is chosen under the
-    /// downstream peer's identity. Descends through a nested composite
-    /// to its leaf owner so the bound source is always terminal.
+    /// Each source answers once, under the downstream peer's identity, for
+    /// itself or for a source behind it, so the bound source is always
+    /// terminal.
     ///
     /// pvxs binds the accepting source's callbacks into the `ServerChan`
     /// at CREATE_CHANNEL (`serverchan.cpp:295-322`, `serverchan.cpp:70-112`)
@@ -530,16 +549,13 @@ impl ChannelSource for CompositeSource {
         &self,
         name: &[u8],
         ctx: crate::server_native::source::ChannelContext,
-    ) -> impl std::future::Future<Output = Option<DynSource>> + Send {
+    ) -> impl std::future::Future<Output = Option<ChannelOwner>> + Send {
         let name = RecordName::from(name);
         let this = self.snapshot();
         async move {
             for src in this {
-                if src.has_pv_checked(&name, ctx.clone()).await {
-                    return Some(match src.resolve_owner(&name, ctx).await {
-                        Some(leaf) => leaf,
-                        None => src,
-                    });
+                if let Some(owner) = src.resolve_owner(&name, ctx.clone()).await {
+                    return Some(ChannelOwner::Source(owner.of(src)));
                 }
             }
             None
@@ -1005,9 +1021,11 @@ impl ChannelSource for CompositeSource {
         // again — so multi-tenant gateways (N `GatewayChannelSource`s under
         // one composite, `multi_gateway.rs`) all publish onto the one
         // server-wide invalidator the per-connection tasks subscribe to.
-        for src in self.snapshot() {
+        let mut registry = self.entries.write();
+        for src in registry.sources.values() {
             src.set_channel_invalidator(invalidator.clone());
         }
+        registry.invalidators.push(invalidator);
     }
 }
 
@@ -1877,7 +1895,8 @@ mod tests {
         let owner = comp
             .resolve_owner(b"pv", ctx.clone())
             .await
-            .expect("composite resolves an owner for a known PV");
+            .expect("composite resolves an owner for a known PV")
+            .of(comp.clone());
         assert!(
             matches!(
                 owner.get_value(b"pv").await,
@@ -1913,7 +1932,8 @@ mod tests {
         let fresh = comp
             .resolve_owner(b"pv", ctx)
             .await
-            .expect("composite resolves the new owner");
+            .expect("composite resolves the new owner")
+            .of(comp.clone());
         assert!(
             matches!(
                 fresh.get_value(b"pv").await,

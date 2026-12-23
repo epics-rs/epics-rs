@@ -84,7 +84,7 @@ fn pact(db: &Db, rec: &str) -> u8 {
 /// DROPPED without signalling — precisely what a lost `PactExit` does — so folding
 /// it into the `true` arm made every assertion in this file pass on the defect they
 /// exist to catch. It is also terminal, unlike `Empty`, so it gets its own exit.
-async fn settled(rx: epics_base_rs::runtime::sync::oneshot::Receiver<()>) -> bool {
+async fn settled(rx: epics_base_rs::server::record::PutCallback) -> bool {
     use epics_base_rs::runtime::sync::oneshot::error::TryRecvError;
     let mut rx = rx;
     let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
@@ -185,5 +185,5 @@ async fn a_put_queued_behind_a_succeeding_cycle_gets_its_restart_the_ordinary_wa
 async fn a_dropped_notify_sender_is_not_a_settlement() {
     let (tx, rx) = epics_base_rs::runtime::sync::oneshot::channel::<()>();
     drop(tx);
-    let _ = settled(rx).await;
+    let _ = settled(rx.into()).await;
 }

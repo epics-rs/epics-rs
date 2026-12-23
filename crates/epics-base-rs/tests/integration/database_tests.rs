@@ -713,7 +713,7 @@ async fn test_pva_out_link_put_notify_chain_puts_plain() {
             .unwrap();
         // Arm a put-notify wait-set: the source record is now in a
         // blocking-put chain.
-        inst.install_or_queue_notify(tx)
+        inst.install_or_queue_notify(epics_base_rs::server::record::NotifyWaitSet::new(tx))
             .expect("the record is free, so the wait-set installs");
     }
 
@@ -1122,7 +1122,7 @@ async fn test_putf_survives_async_round_trip_and_clears_on_completion() {
     // Drive a CA put. AsyncRecord returns AsyncPending, so the
     // process call returns with PACT=true; PUTF must stay TRUE.
     let _ = db
-        .put_record_field_from_ca("ASYNC_PUTF", "VAL", EpicsValue::Double(7.0))
+        .put_record_field_from_ca_no_notify("ASYNC_PUTF", "VAL", EpicsValue::Double(7.0))
         .await;
 
     {
@@ -1182,7 +1182,7 @@ async fn test_put_record_field_from_ca_clears_udf_on_primary_field_write() {
     }
 
     let _ = db
-        .put_record_field_from_ca("UDF_ASYNC", "VAL", EpicsValue::Double(7.0))
+        .put_record_field_from_ca_no_notify("UDF_ASYNC", "VAL", EpicsValue::Double(7.0))
         .await;
 
     // AsyncRecord returns AsyncPending; PACT is set, process bailed
@@ -1333,7 +1333,7 @@ async fn test_putf_propagates_mid_cycle_via_async_target_out_link() {
     // stays in flight — PUTF must be set on TGT before that return
     // and stay set until completion.
     let _ = db
-        .put_record_field_from_ca("PROP_SRC", "VAL", EpicsValue::Double(11.0))
+        .put_record_field_from_ca_no_notify("PROP_SRC", "VAL", EpicsValue::Double(11.0))
         .await;
 
     let tgt = db.get_record("PROP_TGT").unwrap();
@@ -1572,8 +1572,7 @@ async fn test_ao_ivoa_dont_drive() {
 /// shipped the pre-IVOA value instead of IVOV.
 /// `ASL` is a per-FIELD `.dbd` attribute in C (`asl(ASL0)`), never a record
 /// field, so `field(ASL,"1")` is `ERROR: ai record 'ASLT:HIGH' doesn't have a
-/// field 'ASL'` on softIoc @`R7.0.10`. The load-API route refuses it too and
-/// leaves the record-level `common.asl` at its default.
+/// field 'ASL'` on softIoc @`R7.0.10`. The load-API route refuses it too.
 #[epics_macros_rs::epics_test]
 async fn test_db_load_records_asl_field() {
     use epics_base_rs::server::db_loader;
@@ -1594,10 +1593,6 @@ async fn test_db_load_records_asl_field() {
             .add_loaded_record(name, record, RecordLoad::from_common_fields(common_fields))
             .await;
         assert_eq!(loaded.is_err(), name == "ASLT:HIGH", "{name}: {loaded:?}");
-    }
-
-    for name in ["ASLT:HIGH", "ASLT:LOW"] {
-        assert_eq!(db.get_record(name).unwrap().read().common.asl, 0, "{name}");
     }
 }
 
@@ -4103,7 +4098,7 @@ async fn test_sdis_disable_fires_put_notify_completion() {
     {
         let rec = db.get_record("DIS_NOT_TGT").unwrap();
         let mut inst = rec.write();
-        inst.install_or_queue_notify(tx)
+        inst.install_or_queue_notify(epics_base_rs::server::record::NotifyWaitSet::new(tx))
             .expect("the record is free, so the wait-set installs");
     }
 

@@ -12,6 +12,7 @@
 // itself, which the backend does not remove.
 
 use epics_libcom_rs::SharedArray;
+use epics_libcom_rs::runtime::task::run_blocking;
 use epics_libcom_rs::runtime::time::deadline_from_now;
 
 use crate::param::ParamValue;
@@ -22,7 +23,6 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant, SystemTime};
 
-use tokio::runtime::RuntimeFlavor;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::{AsynError, AsynResult, AsynStatus};
@@ -57,7 +57,8 @@ use crate::user::{AsynUser, QueueDeadline};
 ///   and the framework's own runtimes are not. Both `PortActor` (port_actor.rs)
 ///   and `ad_core_rs::runtime::run_thread_named` build `new_current_thread`
 ///   runtimes, so every blocking device-I/O call made from a driver's own task
-///   panicked that thread.
+///   panicked that thread. It panics on a multi-threaded one too, inside a
+///   `LocalSet` on its `block_on` thread ([`run_blocking`] knows both).
 ///
 /// The futures driven here are `tokio::sync` primitives (an mpsc send and a
 /// oneshot receive), which are documented as runtime-agnostic: polling them
@@ -96,15 +97,7 @@ fn park_on<F: Future>(fut: F, deadline: Option<Instant>) -> Option<F::Output> {
 /// that reasoning fails (the caller *is* the actor) is refused up front by
 /// [`guard_reentrant`], never reached here.
 fn block_on_reply<F: Future>(fut: F, deadline: Option<Instant>) -> Option<F::Output> {
-    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
-        // A multi-threaded worker: hand this worker's other tasks to a sibling
-        // before we park it. Purely a scheduling courtesy — correctness does
-        // not depend on it.
-        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(|| park_on(fut, deadline)),
-        // A current-thread runtime, or no runtime at all. `block_in_place` is
-        // unavailable here (it panics), and parking directly is correct.
-        _ => park_on(fut, deadline),
-    }
+    run_blocking(|| park_on(fut, deadline))
 }
 
 /// Block until `fut` resolves or `deadline` passes; `None` means it passed.

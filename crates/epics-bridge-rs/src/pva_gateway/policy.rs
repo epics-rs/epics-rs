@@ -1,15 +1,18 @@
 //! p4p's per-server `access` (ACF) and `pvlist` files, loaded together.
 
+use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use epics_base_rs::server::access_security::{AccessSecurityConfig, parse_acf};
+use epics_base_rs::server::access_security::{AS_OFFLOAD, AccessSecurityConfig, parse_p4p_acf};
+use parking_lot::Mutex;
 
 use super::channel_cache::ChannelCache;
 use super::error::{GwError, GwResult};
-use super::source::{GatewayChannelSource, ServerPolicy};
+use super::lookups::HAG_NAMES;
+use super::source::{GatewayChannelSource, Installing, ServerPolicy};
 use crate::acf_inp::InpClient;
-use crate::error::BridgeError;
 use crate::pvlist::{PvList, PvListSyntax, parse_pvlist};
 
 /// The PVA gateway reads p4p's pvlist files.
@@ -32,27 +35,77 @@ pub struct GatewayPolicy {
     pvlist: Option<Arc<PvList>>,
 }
 
+/// The order `<prefix>:reload`s take effect in, that of their asking: one
+/// slow to read its files neither holds up a later one nor replaces what
+/// that one installed.
+#[derive(Default)]
+pub(crate) struct Reloads(Mutex<ReloadNumbers>);
+
+/// The number of the last reload asked for, and of the ones the servers'
+/// ACF and pvlist come from.
+#[derive(Default)]
+struct ReloadNumbers {
+    asked: u64,
+    acf: u64,
+    pvlist: u64,
+}
+
+impl Reloads {
+    pub(crate) fn ask(&self) -> u64 {
+        let mut numbers = self.0.lock();
+        numbers.asked += 1;
+        numbers.asked
+    }
+
+    /// Hand the parts of `policy`, loaded by the reload numbered `reload`,
+    /// that no later reload has replaced to every one of `servers`.
+    pub(crate) fn install(
+        &self,
+        reload: u64,
+        policy: &GatewayPolicy,
+        servers: &[ServerPolicy],
+    ) -> Vec<Installing> {
+        fn newest<T>(part: &Option<Arc<T>>, installed: &mut u64, reload: u64) -> Option<Arc<T>> {
+            let part = part.clone().filter(|_| *installed < reload)?;
+            *installed = reload;
+            Some(part)
+        }
+        let mut numbers = self.0.lock();
+        let policy = GatewayPolicy {
+            files: policy.files.clone(),
+            acf: newest(&policy.acf, &mut numbers.acf, reload),
+            pvlist: newest(&policy.pvlist, &mut numbers.pvlist, reload),
+        };
+        servers.iter().map(|s| policy.install_on(s)).collect()
+    }
+
+    /// Whether the last ACF, and the last pvlist, handed to the servers are
+    /// those of the reload numbered `reload`.
+    pub(crate) fn stands(&self, reload: u64) -> (bool, bool) {
+        let numbers = self.0.lock();
+        (numbers.acf == reload, numbers.pvlist == reload)
+    }
+}
+
 impl GatewayPolicy {
-    /// Read and parse every given file, resolving `DENY FROM` hosts.
+    /// Read and parse every given file, resolving `DENY FROM` hosts. A slow
+    /// mount, or a name server slow to answer for a `HAG`'s host, holds none
+    /// of the threads that serve.
     pub async fn load(files: PolicyFiles) -> GwResult<Self> {
-        let acf = match &files.access {
+        let acf = match files.access.clone() {
             Some(path) => {
-                let fail = |e: &dyn std::fmt::Display| {
-                    GwError::Other(format!("ACF '{}': {e}", path.display()))
-                };
-                let text = String::from_utf8(read(path, "ACF").await?).map_err(|e| fail(&e))?;
-                let cfg = parse_acf(&text).map_err(|e| fail(&e))?;
-                Some(Arc::new(cfg))
+                let shown = path.display().to_string();
+                let acf = off_thread(move || read_acf(&path)).await?;
+                warn_of_closed_reads(&shown, &acf);
+                Some(Arc::new(acf))
             }
             None => None,
         };
-        let pvlist = match &files.pvlist {
+        let pvlist = match files.pvlist.clone() {
             Some(path) => {
-                let fail =
-                    |e: BridgeError| GwError::Other(format!("pvlist '{}': {e}", path.display()));
-                let mut list =
-                    parse_pvlist(read(path, "pvlist").await?, PVLIST_SYNTAX).map_err(fail)?;
-                list.resolve_hosts().await.map_err(fail)?;
+                let fail = pvlist_error(&path);
+                let mut list = off_thread(move || read_pvlist(&path)).await?;
+                list.resolve_hosts().await.map_err(|e| fail(&e))?;
                 Some(Arc::new(list))
             }
             None => None,
@@ -126,42 +179,86 @@ impl GatewayPolicy {
         self.install_on(&source.server_policy()).await;
     }
 
-    /// [`Self::install`] on one server's policy.
-    pub(crate) async fn install_on(&self, policy: &ServerPolicy) {
+    /// [`Self::install`] on one server's policy, handed over by the call
+    /// itself.
+    pub(crate) fn install_on(&self, policy: &ServerPolicy) -> Installing {
         match &self.acf {
-            Some(acf) => {
-                policy
-                    .store(Some(Arc::clone(acf)), self.pvlist.clone())
-                    .await
-            }
+            Some(acf) => policy.store(Some(Arc::clone(acf)), self.pvlist.clone()),
             None => {
                 if let Some(pvlist) = &self.pvlist {
                     policy.set_pvlist(Some(Arc::clone(pvlist)));
                 }
+                Box::pin(std::future::ready(()))
             }
         }
     }
 }
 
-async fn read(path: &Path, what: &str) -> GwResult<Vec<u8>> {
-    tokio::fs::read(path)
+async fn off_thread<T: Send + 'static>(
+    read: impl FnOnce() -> GwResult<T> + Send + 'static,
+) -> GwResult<T> {
+    AS_OFFLOAD
+        .run(read)
+        .map_err(|e| GwError::Other(format!("no thread to read the policy files on: {e}")))?
         .await
-        .map_err(|e| GwError::Other(format!("{what} '{}': {e}", path.display())))
 }
 
-// RTEMS-EXEC-MODEL-ALLOW(2): checked to pass on the exec backend under
+/// How long the hosts the HAGs of one file name are looked up.
+const HAG_WAIT: Duration = Duration::from_secs(10);
+
+/// Blocks on the file, and on a name server for the hosts its HAGs name.
+pub(super) fn read_acf(path: &Path) -> GwResult<AccessSecurityConfig> {
+    let fail = |e: &dyn Display| GwError::Other(format!("ACF '{}': {e}", path.display()));
+    let text = std::fs::read(path).map_err(|e| fail(&e))?;
+    let text = String::from_utf8(text).map_err(|e| fail(&e))?;
+    parse_p4p_acf(&text, |names| HAG_NAMES.look_up(names, HAG_WAIT)).map_err(|e| fail(&e))
+}
+
+/// p4p lets every client read; here a group's rules decide. One line for the
+/// whole file names the groups an ACF written for p4p may count on.
+fn warn_of_closed_reads(path: &str, acf: &AccessSecurityConfig) {
+    let mut closed: Vec<_> = acf
+        .asg
+        .iter()
+        .filter(|(_, group)| !group.lets_everyone_read())
+        .map(|(name, _)| String::from_utf8_lossy(name))
+        .collect();
+    if closed.is_empty() {
+        return;
+    }
+    closed.sort();
+    tracing::warn!(
+        "pva-gateway: in ACF '{path}', ASG {} have no rule that lets every client \
+         read, as p4p's gateway does without one; add RULE(1,READ) where all may",
+        closed.join(", ")
+    );
+}
+
+fn read_pvlist(path: &Path) -> GwResult<PvList> {
+    let fail = pvlist_error(path);
+    let list = std::fs::read(path).map_err(|e| fail(&e))?;
+    parse_pvlist(list, PVLIST_SYNTAX).map_err(|e| fail(&e))
+}
+
+fn pvlist_error(path: &Path) -> impl Fn(&dyn Display) -> GwError + use<> {
+    let path = path.to_owned();
+    move |e| GwError::Other(format!("pvlist '{}': {e}", path.display()))
+}
+
+// RTEMS-EXEC-MODEL-ALLOW(3): checked to pass on the exec backend under
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
 // --features pva-gateway`.
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::logged;
+    use epics_base_rs::server::access_security::AccessLevel;
 
     fn cache() -> Arc<ChannelCache> {
         ChannelCache::new(
             crate::test_reactor(),
             Arc::new(epics_pva_rs::client::PvaClient::builder().build()),
-            epics_base_rs::runtime::task::Period::new(std::time::Duration::from_secs(60)).unwrap(),
+            epics_base_rs::runtime::task::Period::new(Duration::from_secs(60)).unwrap(),
         )
     }
 
@@ -178,7 +275,7 @@ mod tests {
         );
         let gated = GatewayPolicy {
             acf: Some(Arc::new(
-                parse_acf("ASG(DEFAULT) { RULE(1, READ) }").unwrap(),
+                parse_p4p_acf("ASG(DEFAULT) { RULE(1, READ) }", |_| Default::default()).unwrap(),
             )),
             ..Default::default()
         };
@@ -199,7 +296,9 @@ mod tests {
                 access: Some("gw.acf".into()),
                 pvlist: None,
             },
-            acf: Some(Arc::new(parse_acf(text).unwrap())),
+            acf: Some(Arc::new(
+                parse_p4p_acf(text, |_| Default::default()).unwrap(),
+            )),
             pvlist: None,
         };
         let reading = "ASG(DEFAULT) {\n INPA(gw:enable)\n RULE(1, READ)\n \
@@ -225,6 +324,81 @@ mod tests {
             );
         });
         assert!(!none.contains("INP*"), "{none}");
+    }
+
+    /// A load says once which groups let nobody read without a condition, and
+    /// a file whose groups all do says nothing.
+    #[test]
+    fn a_load_names_the_groups_that_do_not_let_everybody_read_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gw.acf");
+        let said_loading = |acf: &str| {
+            std::fs::write(&path, acf).unwrap();
+            let files = PolicyFiles {
+                access: Some(path.clone()),
+                pvlist: None,
+            };
+            logged(|| {
+                let load = GatewayPolicy::load(files);
+                epics_base_rs::runtime::task::block_on_sync(load)
+                    .expect("a thread that may block")
+                    .expect("the ACF loads");
+            })
+        };
+        let closed = "UAG(ops) { alice }\nHAG(here) { h }\n\
+                      ASG(DEFAULT) { RULE(1, UNCACHED) }\n\
+                      ASG(HAGGED) { RULE(1, READ) { HAG(here) } }\n\
+                      ASG(CALCED) { INPA(x) RULE(1, READ) { CALC(\"A=1\") } }\n\
+                      ASG(PUTS) { RULE(1, PUT) }\n\
+                      ASG(READS) { RULE(1, READ) RULE(1, WRITE) { UAG(ops) } }\n\
+                      ASG(UAGGED) { RULE(1, WRITE) { UAG(ops) } }\n";
+        let said = said_loading(closed);
+        assert_eq!(said.lines().count(), 1, "{said}");
+        assert!(
+            said.contains("WARN")
+                && said.contains("gw.acf")
+                && said.contains("ASG CALCED, DEFAULT, HAGGED, UAGGED ")
+                && said.contains("RULE(1,READ)"),
+            "{said}"
+        );
+        let open = "ASG(DEFAULT) { RULE(1, RPC) }\nASG(RO) { RULE(0, READ) }\n";
+        assert_eq!(said_loading(open), "");
+    }
+
+    /// An ACF loads whose rule in p4p's words names a group defined later or
+    /// never, or has a CALC that does not compile.
+    #[tokio::test]
+    async fn a_file_written_for_p4p_does_not_stop_the_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gw.acf");
+        for rule in ["UAG(SPECIAL)", "UAG(NEVER)", "CALC(\"A=\")"] {
+            let acf = format!(
+                "ASG(DEFAULT) {{ RULE(1, READ) RULE(1, PUT) {{ {rule} }} }}\n\
+                 UAG(SPECIAL) {{ root }}\n"
+            );
+            std::fs::write(&path, &acf).unwrap();
+            let files = PolicyFiles {
+                access: Some(path.clone()),
+                pvlist: None,
+            };
+            GatewayPolicy::load(files).await.expect(&acf);
+        }
+    }
+
+    /// A HAG that names a host lets in who connects from its address, and not
+    /// who claims its name.
+    #[test]
+    fn a_hag_lets_in_a_host_by_the_address_its_name_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gw.acf");
+        let acf = "HAG(console) { LocalHost }\n\
+                   ASG(DEFAULT) { RULE(1, WRITE) { HAG(console) } }\n";
+        std::fs::write(&path, acf).unwrap();
+        let acf = read_acf(&path).unwrap();
+        let level = |host: &str| acf.check_access("DEFAULT", host, "alice");
+        assert_eq!(level("127.0.0.1"), AccessLevel::ReadWrite);
+        assert_eq!(level("localhost"), AccessLevel::NoAccess);
+        assert_eq!(level("10.0.0.1"), AccessLevel::NoAccess);
     }
 
     /// p4p's `readnproc` exits over a pvlist whose `DENY FROM` host does not

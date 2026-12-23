@@ -145,7 +145,7 @@ async fn a_short_octet_write_raises_write_minor() {
     // completes on the port's callback.
     for name in ["SO_S", "SO_B"] {
         for (put, want) in [("shorted", write_minor()), ("full", no_alarm())] {
-            db.put_record_field_from_ca(name, "VAL", EpicsValue::String(put.into()))
+            db.put_record_field_from_ca_no_notify(name, "VAL", EpicsValue::String(put.into()))
                 .await
                 .unwrap();
             idle(&db, name).await;

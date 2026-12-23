@@ -38,9 +38,10 @@
 //!   `asynPortDriver::report` prints the EOS pair with
 //!   (asynPortDriver.cpp:3687,3690).
 //!
-//! Every escaping caller in this crate names one of the two, so the table exists
-//! once. A private per-caller table is how the report came to escape `\r` and
-//! `\n` and write a `\x03` terminator raw into stdout (R16-48).
+//! Every escaping caller in this crate names one of the two, or `eos_text`
+//! over the first, so the table exists once. A private per-caller table is how
+//! the report came to escape `\r` and `\n` and write a `\x03` terminator raw into
+//! stdout (R16-48).
 
 /// C `epicsStrnEscapedFromRaw(dst, dstlen, src, srclen)` (epicsString.c:120-160)
 /// — NUL escapes as `\0` (C's deliberate `case '\0'`), and **the destination
@@ -56,6 +57,22 @@
 /// this function in C.
 pub(crate) fn escaped_from_raw(src: &[u8], dstlen: usize) -> String {
     escape(src, dstlen.saturating_sub(1))
+}
+
+/// A terminator as the record's IEOS and OEOS show it: [`escaped_from_raw`],
+/// but a NUL before an octal digit is `\x00`, since a put to the field reads
+/// `\0` and the digit as one octal escape.
+#[cfg(feature = "epics")]
+pub(crate) fn eos_text(eos: &[u8], dstlen: usize) -> String {
+    let mut out = String::new();
+    for (i, &byte) in eos.iter().enumerate() {
+        match (byte, eos.get(i + 1)) {
+            (0, Some(b'0'..=b'7')) => out.push_str("\\x00"),
+            _ => out.push_str(&escape(&[byte], usize::MAX)),
+        }
+    }
+    out.truncate(dstlen.saturating_sub(1));
+    out
 }
 
 /// C `epicsStrPrintEscaped` (epicsString.c:230-269) — the `FILE *` form. C's

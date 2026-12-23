@@ -58,7 +58,7 @@ async fn counter(server: &epics_ca_rs::server::CaServer) -> f64 {
 async fn put_cnt(server: &epics_ca_rs::server::CaServer, cnt: i16) {
     server
         .database()
-        .put_record_field_from_ca("SC", "CNT", EpicsValue::Short(cnt))
+        .put_record_field_from_ca_no_notify("SC", "CNT", EpicsValue::Short(cnt))
         .await
         .unwrap();
 }

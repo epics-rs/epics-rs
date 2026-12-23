@@ -1420,7 +1420,7 @@ fn served_db() -> &'static PvDatabase {
                 let db = PvDatabase::new();
                 for name in [
                     "rv:a", "rv:b", "rv:c", "rv:d", "rv:u", "rv:e", "rv:f", "rv:g", "rv:h", "rv:j",
-                    "rv:k", "rv:l", "rv:n", "rv:o", "rv:p", "rv:q", "rv:r", "rv:t",
+                    "rv:k", "rv:l", "rv:n", "rv:o", "rv:p", "rv:q", "rv:r", "rv:s", "rv:t",
                 ] {
                     db.add_record(
                         name,
@@ -1512,6 +1512,32 @@ fn e2e_sync_and_async_get_put_and_monitor() {
     assert_eq!(s.pv_count(W), 4);
 }
 
+/// libca refuses a request for more elements than the channel has with a
+/// warning, as it does one without access, and never calls back.
+#[test]
+fn e2e_a_request_refused_with_a_warning_fails_and_is_not_left_pending() {
+    let p = program_on(table(VarModel::Reentrant, 0, 1), served_db());
+    let s = ss(&p, 0);
+    assert_eq!(s.pv_assign(W, "rv:s"), PvStat::Ok);
+    until("connect", || s.pv_connected(W));
+    let refused = err(PvStat::Error, Some("Invalid element count requested"));
+    for comp in [CompType::Async, CompType::Sync] {
+        p.chans[W.index()].db_count.store(2, Ordering::Relaxed);
+        assert_eq!(s.pv_put_tmo(W, comp, 5.0), PvStat::Error, "{comp:?}");
+        assert_eq!(meta_of(&s, W), refused);
+        assert!(s.pv_put_complete(W, 1, false, None), "{comp:?}");
+        assert_eq!(s.pv_get_tmo(W, comp, 5.0), PvStat::Error, "{comp:?}");
+        assert_eq!(meta_of(&s, W), refused);
+        assert!(s.pv_get_complete(W), "{comp:?}");
+
+        p.chans[W.index()].db_count.store(1, Ordering::Relaxed);
+        assert_eq!(s.pv_put_tmo(W, comp, 5.0), PvStat::Ok, "{comp:?}");
+        until("put", || s.pv_put_complete(W, 1, false, None));
+        assert_eq!(s.pv_get_tmo(W, comp, 5.0), PvStat::Ok, "{comp:?}");
+        until("get", || s.pv_get_complete(W));
+    }
+}
+
 /// `-c`: `seq_connect` does not wait, yet an init reads a served record at
 /// once, as C's does: `dbChannelIO` connects inside `ca_create_channel`,
 /// which runs `seq_conn_handler` before it returns. `pvAssign` the same.
@@ -1594,8 +1620,8 @@ fn put_from_another_thread(name: &'static str, v: f64) {
 
 /// `dbPutNotifyBlocker`: a put callback behind one still in flight on the
 /// channel waits for it and, when that wait runs out, is refused with
-/// ECA_TIMEOUT, a warning `statFromCA` takes as OK, and never called back,
-/// as `ca_array_put_callback` answers the throw.
+/// ECA_TIMEOUT and never called back, as `ca_array_put_callback` answers
+/// the throw.
 #[test]
 fn e2e_a_put_callback_behind_one_in_flight_is_refused_with_eca_timeout() {
     let sys = PvSystem::create(served_db());
@@ -1614,7 +1640,7 @@ fn e2e_a_put_callback_behind_one_in_flight_is_refused_with_eca_timeout() {
     };
     assert_eq!(put(&called), PvStat::Ok);
     assert_eq!(pv.message(), None);
-    assert_eq!(put(&called), PvStat::Ok);
+    assert_eq!(put(&called), PvStat::Error);
     assert_eq!(
         pv.message().as_deref(),
         Some("User specified timeout on IO operation expired")

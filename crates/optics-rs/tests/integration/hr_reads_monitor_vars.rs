@@ -1,6 +1,8 @@
 //! hrCtl reads autoMode as C's monitored variable, written as the monitor
 //! arrives (hrCtl.st:64-66, no efflag).
 
+#[cfg(tokio_backend)]
+use crate::guarded_motor;
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::DbSubscription;
@@ -24,6 +26,11 @@ record(motor, "H:p2") { field(HLM, "1500000") field(LLM, "10000") }
 const SIM_MOTORS: &str = r#"
 record(motor, "H:p1") { field(DTYP, "asynMotor") field(OUT, "@asyn(HRSIM_p1,0)") field(MRES, "1") field(VELO, "1000000") field(ACCL, "0.01") field(DHLM, "1500000") field(DLLM, "10000") }
 record(motor, "H:p2") { field(DTYP, "asynMotor") field(OUT, "@asyn(HRSIM_p2,0)") field(MRES, "1") field(VELO, "1000000") field(ACCL, "0.01") field(DHLM, "1500000") field(DLLM, "10000") }
+"#;
+const SETTLE: &str = r#"
+record(motor, "H:p1") { field(FLNK, "H:settle") }
+record(seq, "H:settle") { field(DLY1, "1") field(DOL1, "H:p1.VAL") field(LNK1, "H:settled PP") }
+record(ao, "H:settled") { field(PREC, "6") }
 "#;
 
 async fn f64_of(ioc: &PvDatabase, pv: &str) -> f64 {
@@ -59,6 +66,21 @@ async fn boot() -> (Arc<PvDatabase>, ScanOwner) {
 /// [`boot`] with the motors on simulated axes, at the same positions, so a
 /// move ends and its put completes.
 async fn boot_sim() -> (Arc<PvDatabase>, ScanOwner) {
+    boot_sim_with("").await
+}
+
+/// [`boot_sim`] with `records` loaded after the motors.
+async fn boot_sim_with(records: &str) -> (Arc<PvDatabase>, ScanOwner) {
+    let builder = sim_axes(IocBuilder::new())
+        .db_string(SIM_MOTORS, &macros())
+        .unwrap()
+        .db_string(records, &macros())
+        .unwrap();
+    boot_on(builder, |_| {}).await
+}
+
+/// The axes [`SIM_MOTORS`] name, and the motor record's support, in `builder`.
+fn sim_axes(builder: IocBuilder) -> IocBuilder {
     use motor_rs::builder::{AxisSetup, MotorBuilder};
     use std::sync::Mutex;
     for m in ["p1", "p2"] {
@@ -83,15 +105,12 @@ async fn boot_sim() -> (Arc<PvDatabase>, ScanOwner) {
         poll_loop.start();
     }
     let (name, factory) = motor_rs::motor_record_factory();
-    let builder = IocBuilder::new()
+    builder
         .register_record_type(name, factory)
         .register_dynamic_device_support(
             &motor_rs::devices::devices(),
             motor_rs::devices::device_support_factory(),
         )
-        .db_string(SIM_MOTORS, &macros())
-        .unwrap();
-    boot_on(builder, |_| {}).await
 }
 
 fn macros() -> HashMap<String, String> {
@@ -441,6 +460,95 @@ async fn a_move_put_just_after_an_operator_ack_is_taken() {
     put_process(&ioc, "H:HR1_ModeBO", 1.0).await;
     put_process(&ioc, "H:HR1_OperAckBO", 1.0).await;
     moves_on_the_next_put(&ioc).await;
+}
+
+/// A move is Done though its put completes after the motors read done, here
+/// behind a phi1 forward link that settles for a second. updateRdbk read the
+/// completion in its entry only and stayed Busy for good (C defect).
+#[epics_base_rs::epics_test]
+async fn a_move_completing_after_dmov_is_done() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, _scan) = boot_sim_with(SETTLE).await;
+    let db = PvDatabase::clone(&ioc);
+    idle(&db, "H:HR1_OperAckBO", "H:HR1_SeqMsg1SI").await;
+    put_process(&ioc, "H:HR1_ModeBO", 1.0).await;
+    let mut moving = DbSubscription::subscribe(&db, "H:HR1_Moving")
+        .await
+        .unwrap();
+    put_process(&ioc, "H:HR1_Theta1AO", 20.0).await;
+    shows(&mut moving, 1.0).await;
+    shows(&mut moving, 0.0).await;
+    let (settled, want) = (f64_of(&ioc, "H:settled").await, desired(&ioc, 20.0).await);
+    assert!(
+        (settled - want).abs() < 1e-4,
+        "Done before the put completed: {settled}, want {want}"
+    );
+}
+
+/// Boot with `refusing` on a CA server that lets hrCtl only read it and the
+/// other motor on a slow simulated axis, and move both crystals: the move
+/// ends with an alert and in Manual. C stayed Busy, or, where the put failed
+/// before it was sent, was Done like any other move.
+#[cfg(tokio_backend)]
+async fn move_refused_by(port: u16, refusing: &str) -> (Arc<PvDatabase>, ScanOwner) {
+    let record = |db: &str| {
+        let of = |l: &&str| l.contains(&format!("\"{refusing}\""));
+        let (its, others): (Vec<_>, Vec<_>) = db.lines().partition(of);
+        (its.join("\n"), others.join("\n"))
+    };
+    let served = guarded_motor::serve(port, &record(MOTORS).0).await;
+    let rec = served.db.get_record(refusing).unwrap();
+    let rbv = EpicsValue::Double(200_000.0);
+    rec.write().record.put_field("RBV", rbv).unwrap();
+    let slow = record(SIM_MOTORS).1.replace("1000000", "10000");
+    let builder = sim_axes(guarded_motor::client())
+        .db_string(&slow, &macros())
+        .unwrap();
+    let (ioc, scan) = boot_on(builder, |_| {}).await;
+    let db = PvDatabase::clone(&ioc);
+    put_process(&ioc, "H:HR1_Mode2MO", 1.0).await;
+    idle(&db, "H:HR1_OperAckBO", "H:HR1_SeqMsg1SI").await;
+    put_process(&ioc, "H:HR1_ModeBO", 1.0).await;
+    let mut moving = DbSubscription::subscribe(&db, "H:HR1_Moving")
+        .await
+        .unwrap();
+    let e = f64_of(&ioc, "H:HR1_EAO").await;
+    put_process(&ioc, "H:HR1_EAO", e * 0.8).await;
+    shows(&mut moving, 1.0).await;
+    shows(&mut moving, 0.0).await;
+    wait_near(&ioc, "H:HR1_AlertBO", 1.0).await;
+    wait_near(&ioc, "H:HR1_ModeBO", 0.0).await;
+    assert_eq!(
+        string_of(&ioc, "H:HR1_SeqMsg1SI").await,
+        "A motor refused the move"
+    );
+    assert_eq!(f64_of(&served.db, refusing).await, 0.0);
+    (ioc, scan)
+}
+
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_move_phi1_refuses_stops_phi2() {
+    let Some(port) = guarded_motor::rerun() else {
+        return;
+    };
+    let (ioc, _scan) = move_refused_by(port, "H:p1").await;
+    let want = f64_of(&ioc, "H:HR1_phi2SetAO").await;
+    let at = f64_of(&ioc, "H:p2.RBV").await;
+    assert!((want - at).abs() > 50_000.0, "H:p2 ran on to {at}");
+}
+
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_move_phi2_refuses_leaves_phi1() {
+    let Some(port) = guarded_motor::rerun() else {
+        return;
+    };
+    let (ioc, _scan) = move_refused_by(port, "H:p2").await;
+    let at = f64_of(&ioc, "H:p1.RBV").await;
+    assert!((at - 200_000.0).abs() < 1.0, "H:p1 moved to {at}");
 }
 
 /// Put theta1 30 a client's reaction later, and find phi1 driven there and

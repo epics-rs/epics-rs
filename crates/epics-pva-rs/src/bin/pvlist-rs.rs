@@ -18,12 +18,13 @@
 //! `server_native::server_info::ServerInfoSource` — so the query works
 //! against all of them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::{SocketAddr, ToSocketAddrs};
 
 use clap::Parser;
 use futures_util::future::join_all;
 
+use epics_libcom_rs::runtime::stdio::stdout_bytes_or_exit;
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::client_native::search_engine::{Discovered, SearchEngine};
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarValue};
@@ -227,12 +228,10 @@ fn channel_names(value: &PvField) -> Vec<String> {
 }
 
 /// Query one server's `server` PV and print either its info or its
-/// hosted-channel list. A failing server reports the error to stderr
-/// but does NOT fail the command: pvxs `pvxlist` query mode catches the
-/// per-server exception, prints `From <server> : <error>`, and never
-/// updates the process return code (`tools/list.cpp:162-194`), returning
-/// 0 unconditionally after the wait (`:200-205`). Only invalid
-/// invocation (a parse error, handled in `main`) is a command failure.
+/// hosted-channel list. A failing server is reported on stderr and does NOT
+/// fail the command: pvxs `pvxlist` query mode catches the per-server
+/// exception, address parsing included, prints `From <server> : <error>`,
+/// and never updates the process return code (`tools/list.cpp:158-194`).
 async fn query_server(client: &PvaClient, raw: &str, addr: SocketAddr, info: bool, verbose: bool) {
     let op = if info { "info" } else { "channels" };
     let (desc, value) = build_server_query(op);
@@ -252,17 +251,17 @@ async fn query_server(client: &PvaClient, raw: &str, addr: SocketAddr, info: boo
                         line.push_str(&format!(" lang={l:?}"));
                     }
                 }
-                println!("{line}");
+                epics_libcom_rs::epics_println!("{line}");
             } else {
                 if verbose {
-                    println!("# From {raw}");
+                    epics_libcom_rs::epics_println!("# From {raw}");
                 }
                 let names = channel_names(&resp_value);
                 if names.is_empty() && verbose {
                     epics_libcom_rs::stderr_println!("# {raw}: server returned no channels");
                 }
                 for name in names {
-                    println!("{name}");
+                    epics_libcom_rs::epics_println!("{name}");
                 }
             }
         }
@@ -280,14 +279,14 @@ async fn query_server(client: &PvaClient, raw: &str, addr: SocketAddr, info: boo
 /// feeds straight back into query mode), prints one address per
 /// `(guid, proto)` even when a server is reachable through several
 /// interfaces (`:139-147`), and suppresses Timeout/offline events
-/// (`:138-139`). Verbose mode keeps the detailed `ONLINE`/`OFFLINE` status
-/// lines.
+/// (`:138-139`). Verbose mode prints a detailed `ONLINE`/`OFFLINE` status
+/// line for every event (`:132`): the engine reports only changes.
 struct DiscoveryPrinter {
     verbose: bool,
     /// Non-verbose dedup: one printed address per `(guid, proto)`.
     tcp_seen: HashSet<([u8; 12], String)>,
-    /// Verbose dedup + "servers seen" summary count, keyed `(server, guid)`.
-    online_seen: HashMap<(SocketAddr, [u8; 12]), ()>,
+    /// What the verbose summary line counts.
+    online_seen: HashSet<(SocketAddr, [u8; 12])>,
 }
 
 impl DiscoveryPrinter {
@@ -295,7 +294,7 @@ impl DiscoveryPrinter {
         Self {
             verbose,
             tcp_seen: HashSet::new(),
-            online_seen: HashMap::new(),
+            online_seen: HashSet::new(),
         }
     }
 
@@ -308,10 +307,7 @@ impl DiscoveryPrinter {
         proto: &str,
     ) -> Option<String> {
         if self.verbose {
-            // Detailed status line; dedup by (server, guid).
-            if self.online_seen.insert((server, guid), ()).is_some() {
-                return None;
-            }
+            self.online_seen.insert((server, guid));
             Some(format!(
                 "ONLINE   {server:24}  guid={}  proto={proto}  peer={peer}",
                 fmt_guid(&guid)
@@ -416,7 +412,7 @@ async fn discover_mode(args: &Args) {
                 proto,
             } => {
                 if let Some(line) = printer.on_online(server, guid, peer, &proto) {
-                    println!("{line}");
+                    stdout_bytes_or_exit(format!("{line}\n").as_bytes());
                 }
             }
             Discovered::Timeout {
@@ -426,14 +422,14 @@ async fn discover_mode(args: &Args) {
                 ..
             } => {
                 if let Some(line) = printer.on_timeout(server, guid, &proto) {
-                    println!("{line}");
+                    stdout_bytes_or_exit(format!("{line}\n").as_bytes());
                 }
             }
         }
     }
 
     if args.verbose && printer.seen_count() > 0 {
-        println!("\n{} server(s) seen.", printer.seen_count());
+        epics_libcom_rs::epics_println!("\n{} server(s) seen.", printer.seen_count());
     }
 }
 
@@ -444,7 +440,7 @@ async fn main() {
     // pvxs `-V` prints version_information and exits before discovery
     // (tools/list.cpp:75-82).
     if args.version {
-        print!("{}", epics_pva_rs::cli::version_information());
+        epics_libcom_rs::epics_print!("{}", epics_pva_rs::cli::version_information());
         return;
     }
 
@@ -455,8 +451,7 @@ async fn main() {
 
     if args.servers.is_empty() {
         if args.info {
-            epics_libcom_rs::stderr_println!("pvlist-rs: -i requires at least one server address");
-            std::process::exit(2);
+            epics_pva_rs::cli::usage_error("pvlist-rs: -i requires at least one server address");
         }
         discover_mode(&args).await;
         return;
@@ -464,25 +459,16 @@ async fn main() {
 
     // Query mode — enumerate hosted channels of each named server.
     let default_port = epics_pva_rs::config::server_port();
-    let mut addrs: Vec<(String, SocketAddr)> = Vec::with_capacity(args.servers.len());
-    for raw in &args.servers {
-        match parse_server_addr(raw, default_port) {
-            Ok(addr) => addrs.push((raw.clone(), addr)),
-            Err(e) => {
-                epics_libcom_rs::stderr_println!("pvlist-rs: {e}");
-                std::process::exit(2);
-            }
-        }
-    }
 
     // Query mode shares discovery's `-w` policy: `pvxlist -w 0 SERVER`
     // waits indefinitely for the server RPCs (`tools/list.cpp:154-203`),
     // it does not fall back to a finite per-RPC timeout. Route `-w`
     // through the same `TimeoutPolicy::wait_or_forever` so `-w 0` is a
     // no-deadline operation timeout here too, not a 5 s clamp.
-    let client = PvaClient::builder()
-        .timeout(epics_pva_rs::cli::TimeoutPolicy::wait_or_forever(args.timeout).op_timeout())
-        .build();
+    let client = epics_pva_rs::cli::client_or_exit(
+        PvaClient::builder()
+            .timeout(epics_pva_rs::cli::TimeoutPolicy::wait_or_forever(args.timeout).op_timeout()),
+    );
 
     // pvxs `tools/list.cpp:156-197` `exec()`s every server RPC before
     // waiting, then waits once on a shared event bounded by a single
@@ -492,15 +478,24 @@ async fn main() {
     // the shared `client` timeout bounds the whole batch to one wait
     // window instead of `N * -w`.
     //
-    // Per-server RPC failures are reported by `query_server` but do not
-    // fail the command — pvxs query mode returns 0 unconditionally
-    // (`:200-205`), so `pvlist-rs good bad` still prints `good`'s
-    // channels and exits 0. Only invalid invocation (the parse loop
-    // above, exit 2) is a command failure.
+    // A server that cannot be queried, or an argument that names none, is
+    // reported and does not fail the command — pvxs query mode returns 0
+    // unconditionally (`:200-205`), so `pvlist-rs good bad` still prints
+    // `good`'s channels and exits 0.
+    //
+    // Every name is resolved before the first query starts: the resolver
+    // blocks this task, and the time it takes would come out of `-w`.
+    let mut servers = Vec::with_capacity(args.servers.len());
+    for raw in &args.servers {
+        match parse_server_addr(raw, default_port) {
+            Ok(addr) => servers.push((raw, addr)),
+            Err(e) => epics_libcom_rs::stderr_println!("pvlist-rs: from {raw}: {e}"),
+        }
+    }
     join_all(
-        addrs
-            .iter()
-            .map(|(raw, addr)| query_server(&client, raw, *addr, args.info, args.verbose)),
+        servers
+            .into_iter()
+            .map(|(raw, addr)| query_server(&client, raw, addr, args.info, args.verbose)),
     )
     .await;
 }
@@ -769,6 +764,21 @@ mod tests {
     #[test]
     fn parse_addr_invalid_is_error() {
         assert!(parse_server_addr("[not-an-ip]", 5075).is_err());
+    }
+
+    /// Verbose mode shows a server that comes back, and each protocol of a
+    /// server that has two, but counts it once.
+    #[test]
+    fn verbose_prints_every_online_event() {
+        let mut p = DiscoveryPrinter::new(true);
+        let (server, guid, peer) = (addr("10.0.0.5:5075"), [4u8; 12], addr("10.0.0.5:1"));
+        assert!(p.on_online(server, guid, peer, "tcp").is_some());
+        assert!(p.on_timeout(server, guid, "tcp").is_some());
+        let again = p.on_online(server, guid, peer, "tcp");
+        assert!(again.is_some_and(|l| l.starts_with("ONLINE")));
+        let tls = p.on_online(server, guid, peer, "tls");
+        assert!(tls.is_some_and(|l| l.contains("proto=tls")));
+        assert_eq!(p.seen_count(), 1);
     }
 
     /// Verbose mode keeps the detailed ONLINE/OFFLINE status lines.

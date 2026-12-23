@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -71,14 +73,28 @@ impl DirectServerWriter {
     /// Every byte the circuit sends is queued here, so the circuit's backlog
     /// counts each of them once.
     pub(crate) fn send_frame(&self, frame: Vec<u8>) -> CaResult<()> {
+        self.io.send.queued(frame.len());
+        self.send_counted(frame)
+    }
+
+    /// [`Self::send_frame`] for a frame the backlog counts already.
+    #[inline(always)]
+    fn send_counted(&self, frame: Vec<u8>) -> CaResult<()> {
         let len = frame.len();
-        self.io.send.queued(len);
         if self.write_tx.send(frame).is_err() {
             // Nothing will drain it: the writer that would has ended.
             self.io.send.unqueued(&[len]);
             return Err(CaError::Disconnected);
         }
         Ok(())
+    }
+
+    /// The client is done with the circuit: admit no further request, and
+    /// have the writer end once it has sent every one admitted.
+    pub(crate) fn finish(&self) {
+        self.io.send.finish();
+        // Bytes of nothing, to wake a writer waiting for a frame.
+        let _ = self.send_frame(Vec::new());
     }
 }
 
@@ -97,12 +113,16 @@ pub(crate) struct SendBacklog {
     /// C `tcpiiu::unresponsiveCircuit`, which fails the wait
     /// (`tcpiiu.cpp:1727-1736`).
     unresponsive: AtomicBool,
+    /// The client is done with the circuit. Set under `admission`, so every
+    /// request admitted is queued by the time it reads `true`.
+    finished: AtomicBool,
     changed: epics_base_rs::runtime::sync::Notify,
     /// Held from a request's admission through its queuing, so no two
     /// requests are admitted on one reading of `bytes`: C decides and queues
     /// under the client mutex, each waiter re-checking as it leaves the wait
-    /// (`tcpiiu.cpp:1725-1741`).
-    admission: parking_lot::Mutex<()>,
+    /// (`tcpiiu.cpp:1725-1741`). It guards what the channels hold back too, so
+    /// a request joins the queue or its channel's holds in the order admitted.
+    admission: parking_lot::Mutex<RefCell<Holds>>,
 }
 
 impl SendBacklog {
@@ -112,9 +132,17 @@ impl SendBacklog {
             floor: crate::protocol::max_array_bytes_buffer(),
             long: Default::default(),
             unresponsive: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
             changed: Default::default(),
-            admission: parking_lot::Mutex::new(()),
+            admission: Default::default(),
         }
+    }
+
+    fn finish(&self) {
+        let admission = self.admission.lock();
+        self.finished.store(true, Ordering::SeqCst);
+        drop(admission);
+        self.changed.notify_waiters();
     }
 
     /// Queued bytes past which a request that cannot wait is refused with
@@ -133,11 +161,17 @@ impl SendBacklog {
             .saturating_mul(2)
     }
 
+    #[inline]
     fn queued(&self, len: usize) {
         if len > self.floor {
-            *self.long.lock().entry(len).or_default() += 1;
+            self.queued_long(len);
         }
         self.bytes.fetch_add(len, Ordering::SeqCst);
+    }
+
+    #[cold]
+    fn queued_long(&self, len: usize) {
+        *self.long.lock().entry(len).or_default() += 1;
     }
 
     /// The frames of these lengths, each joined by [`Self::queued`], have
@@ -155,6 +189,15 @@ impl SendBacklog {
         }
     }
 
+    /// These channels' requests go with them, unsent.
+    fn drop_held(&self, channels: impl Iterator<Item = (u32, VecDeque<Held>)>) {
+        for held in channels.flat_map(|(_, held)| held) {
+            if let Held::Frame(frame) = held {
+                self.unqueued(&[frame.len()]);
+            }
+        }
+    }
+
     fn drained(&self, bytes: usize) {
         let before = self.bytes.fetch_sub(bytes, Ordering::SeqCst);
         if before > SEND_BACKLOG_RESUME_AT && before - bytes <= SEND_BACKLOG_RESUME_AT {
@@ -166,7 +209,132 @@ impl SendBacklog {
 /// Proof that a circuit's send queue admitted the request being queued:
 /// only [`CircuitIo::admit_and_queue`] and its blocking form make one, for as
 /// long as their `enqueue` runs.
-pub(crate) struct Admission(());
+pub(crate) struct Admission<'a> {
+    holds: &'a RefCell<Holds>,
+}
+
+impl Admission<'_> {
+    /// Queue a request frame of channel `cid`, behind what the channel holds.
+    /// Every one but a [`HeldPlace`]'s own read goes through here, so the
+    /// channel's requests reach the circuit in the order they were made.
+    #[inline]
+    pub(crate) fn send(
+        &self,
+        writer: &DirectServerWriter,
+        cid: u32,
+        frame: Vec<u8>,
+    ) -> CaResult<()> {
+        if self.holds.borrow().channels.is_empty() {
+            return writer.send_frame(frame);
+        }
+        self.send_behind(writer, cid, frame)
+    }
+
+    #[cold]
+    fn send_behind(&self, writer: &DirectServerWriter, cid: u32, frame: Vec<u8>) -> CaResult<()> {
+        match self.holds.borrow_mut().channels.get_mut(&cid) {
+            Some(held) => {
+                writer.io.send.queued(frame.len());
+                held.push_back(Held::Frame(frame));
+                Ok(())
+            }
+            None => writer.send_frame(frame),
+        }
+    }
+
+    /// Whether channel `cid` holds requests back.
+    pub(crate) fn holds(&self, cid: u32) -> bool {
+        self.holds.borrow().channels.contains_key(&cid)
+    }
+
+    /// Take channel `cid`'s next place for a request whose frame is not known
+    /// yet. The place locks the admission as it goes, so it must outlive this.
+    pub(crate) fn hold(&self, writer: &DirectServerWriter, cid: u32) -> HeldPlace {
+        let mut holds = self.holds.borrow_mut();
+        let token = holds.next;
+        holds.next += 1;
+        let held = holds.channels.entry(cid).or_default();
+        held.push_back(Held::Place(token));
+        HeldPlace {
+            writer: writer.clone(),
+            cid,
+            token,
+        }
+    }
+}
+
+/// The requests held back on a circuit, by channel, each in the order made and
+/// from its first [`HeldPlace`] on; a channel that holds none has no entry.
+#[derive(Default)]
+struct Holds {
+    next: u64,
+    channels: HashMap<u32, VecDeque<Held>>,
+}
+
+enum Held {
+    /// The place of the [`HeldPlace`] of this token.
+    Place(u64),
+    /// A frame behind one, counted in the backlog.
+    Frame(Vec<u8>),
+}
+
+/// A request's place among its channel's, which every later one waits behind.
+/// It ends once, under the circuit's admission: filled, given up as this
+/// drops, or gone with the channel's circuit.
+pub(crate) struct HeldPlace {
+    writer: DirectServerWriter,
+    cid: u32,
+    token: u64,
+}
+
+impl HeldPlace {
+    /// Send the request in its place, `Disconnected` when that is gone.
+    pub(crate) fn fill(self, frame: Vec<u8>) -> CaResult<()> {
+        self.end(Some(frame))
+            .then_some(())
+            .ok_or(CaError::Disconnected)
+    }
+
+    fn end(&self, frame: Option<Vec<u8>>) -> bool {
+        let send = &self.writer.io.send;
+        let admission = send.admission.lock();
+        let channels = &mut admission.borrow_mut().channels;
+        let Some(held) = channels.get_mut(&self.cid) else {
+            return false;
+        };
+        let is_this = |h: &Held| matches!(h, Held::Place(token) if *token == self.token);
+        let Some(at) = held.iter().position(is_this) else {
+            return false;
+        };
+        match frame {
+            Some(frame) => {
+                send.queued(frame.len());
+                held[at] = Held::Frame(frame);
+            }
+            None => {
+                held.remove(at);
+            }
+        }
+        while let Some(Held::Frame(frame)) = held.front_mut() {
+            let _ = self.writer.send_counted(std::mem::take(frame));
+            held.pop_front();
+        }
+        if held.is_empty() {
+            channels.remove(&self.cid);
+        }
+        true
+    }
+}
+
+impl Drop for HeldPlace {
+    fn drop(&mut self) {
+        self.end(None);
+        if self.writer.io.all_queued() {
+            // Bytes of nothing, to wake a writer waiting for the last hold.
+            let _ = self.writer.send_frame(Vec::new());
+        }
+    }
+}
 
 /// Why a circuit's send queue refused a request, which nothing queued.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,6 +451,10 @@ pub enum CaExceptionKind {
     /// `Disconnected`; the handler additionally fires for callers
     /// who want a global notification stream.
     ServerDisconnect,
+    /// A put that `CaChannel::put_no_callback` took was not sent: its text
+    /// takes the states of the channel to tell a state from a number, and they
+    /// were not to be read, or have none for it. `message` is the reason.
+    PutNotSent,
 }
 
 /// The operation an exception is about — libca `CA_OP_*` (`cadef.h:150-160`).
@@ -454,9 +626,10 @@ pub(crate) const LIBCA_UNRESPONSIVE_SITE: ExceptionSite = ExceptionSite::At("../
 /// and `:1324` on the checkout.
 pub(crate) const LIBCA_MULTIPLY_DEFINED_SITE: ExceptionSite = ExceptionSite::At("../cac.cpp", 1323);
 
-/// The error a server's failure `status` for a request is. ECA_DISCONN is a
-/// disconnect whoever reports it, a gateway relaying its upstream's included,
-/// so a caller tests for [`CaError::Disconnected`] alone.
+/// The error a server's failure `status` for a get or a put is. ECA_DISCONN
+/// is a disconnect whoever reports it, a gateway relaying its upstream's
+/// included, so a caller tests for [`CaError::Disconnected`] alone. A
+/// subscription's status goes to `SubscriptionSink::status` instead.
 pub(crate) fn server_failure(status: u32, carried: fn(u32) -> CaError) -> CaError {
     if status == crate::protocol::ECA_DISCONN {
         CaError::Disconnected
@@ -518,6 +691,25 @@ pub(crate) fn unresponsive_circuit_exception(server_addr: SocketAddr) -> CaExcep
         data_type: None,
         count: None,
         source: LIBCA_UNRESPONSIVE_SITE,
+    }
+}
+
+/// The report of a put the client took and could not send.
+pub(crate) fn put_not_sent_exception(
+    pv_name: PvString,
+    server_addr: SocketAddr,
+    reason: &CaError,
+) -> CaException {
+    CaException {
+        kind: CaExceptionKind::PutNotSent,
+        message: reason.to_string().into_bytes(),
+        server_addr: Some(server_addr),
+        pv_name: Some(pv_name),
+        status: Some(crate::protocol::ECA_PUTFAIL),
+        op: CaOp::Put,
+        data_type: None,
+        count: None,
+        source: LIBCA_WRITE_EXCEPTION_SITE,
     }
 }
 
@@ -635,6 +827,16 @@ impl Default for ExceptionHook {
 /// ([`dispatch_circuit_exception`]).
 pub(crate) fn dispatch_exception(slot: &CaExceptionSlot, exc: CaException) {
     slot.lane.run(slot.raise(exc));
+}
+
+/// [`dispatch_exception`] for a multiply-defined report, which is
+/// `under_way` until its callback has run.
+pub(crate) fn dispatch_report(slot: &CaExceptionSlot, exc: CaException, under_way: ReportUnderWay) {
+    let raise = slot.raise(exc);
+    slot.lane.run(move || {
+        raise();
+        drop(under_way);
+    });
 }
 
 /// [`dispatch_exception`] for an exception circuit `queue` raises, after
@@ -880,6 +1082,11 @@ impl<T> Answer<T> {
         }
         self.result
     }
+
+    /// The result at once, for a caller that hands it to no user.
+    pub(crate) fn unsettled(self) -> CaResult<T> {
+        self.result
+    }
 }
 
 /// A circuit's subscription updates, counted as the read loop forwards them
@@ -1016,6 +1223,10 @@ pub(crate) enum ReadWaiter {
     /// A raw get answered by its circuit's read loop, in the circuit's
     /// order among the subscription updates.
     Ordered { cid: u32, done: OrderedRead },
+    /// The states a [`HeldPlace`]'s request waits for: it lasts as long as
+    /// the place, where a get of the channel's fails with an unresponsive
+    /// circuit.
+    States { cid: u32, reply_tx: ReadReplyTx },
 }
 
 /// The completion of a get answered in its channel's order: called once,
@@ -1067,15 +1278,16 @@ impl ReadWaiter {
             Self::OneShot { cid, .. } => *cid,
             Self::Warm { cid, .. } => *cid,
             Self::Ordered { cid, .. } => *cid,
+            Self::States { cid, .. } => *cid,
         }
     }
 
     /// Consume the waiter and signal `answer`. Used by the disconnect
-    /// paths ([`CircuitIo::close`], [`CircuitIo::fail_io_of`]) where we
+    /// paths ([`CircuitIo::close`], [`CircuitIo::end_io_of`]) where we
     /// want both `OneShot` and `Warm` waiters notified-and-evicted.
     pub(crate) fn send(self, answer: Answer<ReadReply>) {
         match self {
-            Self::OneShot { reply_tx, .. } => {
+            Self::OneShot { reply_tx, .. } | Self::States { reply_tx, .. } => {
                 let _ = reply_tx.send(answer);
             }
             Self::Warm { reply_tx, .. } => {
@@ -1259,14 +1471,17 @@ impl OpenIo {
         in_flight.alloc_ioid(|v| self.writes.contains_key(&v))
     }
 
-    /// Take out every IO of `cids`.
+    /// Take out every IO of `cids`, but not what a held request waits for if
+    /// it stays `held`.
     fn extract_of(
         &mut self,
         cids: &std::collections::HashSet<u32>,
+        held: bool,
     ) -> (Vec<ReadWaiter>, Vec<WriteReplyTx>) {
+        let stays = |io: &ReadIo| held && matches!(io, ReadIo::Get(ReadWaiter::States { .. }));
         let reads = self
             .reads
-            .extract_if(|_, io| cids.contains(&io.cid()))
+            .extract_if(|_, io| cids.contains(&io.cid()) && !stays(io))
             .filter_map(|(_, io)| io.into_get())
             .collect();
         let writes = self
@@ -1379,6 +1594,21 @@ impl CircuitIo {
         self.send.changed.notify_waiters();
     }
 
+    pub(crate) fn is_unresponsive(&self) -> bool {
+        self.send.unresponsive.load(Ordering::SeqCst)
+    }
+
+    /// [`DirectServerWriter::finish`] has run.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.send.finished.load(Ordering::SeqCst)
+    }
+
+    /// The client is done with the circuit, and every request admitted on it
+    /// is in its queue: none is held back.
+    pub(crate) fn all_queued(&self) -> bool {
+        self.is_finished() && self.send.admission.lock().borrow().channels.is_empty()
+    }
+
     /// C `ca_client_context::eliminateExcessiveSendBacklog`
     /// (`ca_client_context.cpp:798-820`) with `tcpiiu::flush`
     /// (`tcpiiu.cpp:1710-1744`), and the request's queuing: past
@@ -1392,7 +1622,7 @@ impl CircuitIo {
     /// once the queue is past its cap.
     pub(crate) async fn admit_and_queue<R>(
         &self,
-        enqueue: impl FnOnce(&Admission) -> R,
+        enqueue: impl FnOnce(&Admission<'_>) -> R,
     ) -> Result<R, Refused> {
         let mut enqueue = Some(enqueue);
         if super::callbacks::in_callback() {
@@ -1408,7 +1638,7 @@ impl CircuitIo {
     /// admitted at once, as on libca's callback thread.
     pub(crate) fn admit_and_queue_blocking<R>(
         &self,
-        enqueue: impl FnOnce(&Admission) -> R,
+        enqueue: impl FnOnce(&Admission<'_>) -> R,
     ) -> Result<R, Refused> {
         let mut enqueue = Some(enqueue);
         if !super::callbacks::in_callback() {
@@ -1431,12 +1661,12 @@ impl CircuitIo {
         if super::callbacks::in_callback() {
             return Ok(());
         }
-        self.admit_waiting(&mut Some(|_: &Admission| ())).await
+        self.admit_waiting(&mut Some(|_: &Admission<'_>| ())).await
     }
 
     async fn admit_waiting<R>(
         &self,
-        enqueue: &mut Option<impl FnOnce(&Admission) -> R>,
+        enqueue: &mut Option<impl FnOnce(&Admission<'_>) -> R>,
     ) -> Result<R, Refused> {
         let mut limit = SEND_BACKLOG_WAIT_ABOVE;
         loop {
@@ -1458,7 +1688,7 @@ impl CircuitIo {
     /// the cap before it, so a frame of any size is taken below it.
     fn admit_at_once<R>(
         &self,
-        enqueue: &mut Option<impl FnOnce(&Admission) -> R>,
+        enqueue: &mut Option<impl FnOnce(&Admission<'_>) -> R>,
     ) -> Result<R, Refused> {
         let queued = self.try_admit(self.send.cap(), enqueue);
         queued.ok_or_else(|| {
@@ -1473,7 +1703,7 @@ impl CircuitIo {
     /// The circuit can take no request until it recovers, if ever:
     /// `tcpiiu::flush`'s `notConnected` (`tcpiiu.cpp:1727-1736`).
     fn lost(&self) -> bool {
-        !self.is_open() || self.send.unresponsive.load(Ordering::SeqCst)
+        !self.is_open() || self.is_finished() || self.is_unresponsive()
     }
 
     /// `enqueue` run under the admission when at most `limit` bytes are
@@ -1481,14 +1711,14 @@ impl CircuitIo {
     fn try_admit<R>(
         &self,
         limit: usize,
-        enqueue: &mut Option<impl FnOnce(&Admission) -> R>,
+        enqueue: &mut Option<impl FnOnce(&Admission<'_>) -> R>,
     ) -> Option<R> {
-        let _admission = self.send.admission.lock();
-        if self.send.bytes.load(Ordering::SeqCst) > limit {
+        let admission = self.send.admission.lock();
+        if self.is_finished() || self.send.bytes.load(Ordering::SeqCst) > limit {
             return None;
         }
         let enqueue = enqueue.take().expect("a request is queued once");
-        Some(enqueue(&Admission(())))
+        Some(enqueue(&Admission { holds: &admission }))
     }
 
     /// A circuit whose server's minor is `CA_UKN_MINOR_VERSION`.
@@ -1516,6 +1746,11 @@ impl CircuitIo {
     /// Show the deadline the read loop's watchdog is waiting on.
     pub(crate) fn show_watchdog(&self, expiry: Option<epics_base_rs::runtime::task::Instant>) {
         *self.watchdog_expiry.lock() = expiry;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watchdog_expiry(&self) -> Option<epics_base_rs::runtime::task::Instant> {
+        *self.watchdog_expiry.lock()
     }
 
     /// Time left before the receive watchdog acts, zero once it is due,
@@ -1638,6 +1873,9 @@ impl CircuitIo {
             ReadIo::Get(ReadWaiter::OneShot { mode, reply_tx, .. }) => {
                 Some(ReadClaim::Get(mode, reply_tx))
             }
+            ReadIo::Get(ReadWaiter::States { reply_tx, .. }) => {
+                Some(ReadClaim::Get(ReadReplyMode::Raw, reply_tx))
+            }
             ReadIo::Get(ReadWaiter::Ordered { done, .. }) => Some(ReadClaim::Ordered(done)),
             ReadIo::SubscriptionUpdate { subid, .. } => Some(ReadClaim::Subscription(subid)),
             ReadIo::Get(ReadWaiter::Warm { .. }) => None,
@@ -1652,13 +1890,32 @@ impl CircuitIo {
         }
     }
 
-    /// Fail the IO of `cids` with `Disconnected`, settled at `after`; the
-    /// circuit stays up.
+    /// The circuit does not answer: fail the IO of `cids` with `Disconnected`,
+    /// settled at `after`. What they hold back stays, as what is queued does,
+    /// for the circuit to send once it answers.
     pub(crate) fn fail_io_of(&self, cids: &std::collections::HashSet<u32>, after: FencePoint) {
         let (reads, writes) = match &mut *self.table.lock() {
-            IoTable::Open(open) => open.extract_of(cids),
+            IoTable::Open(open) => open.extract_of(cids, true),
             IoTable::Closed => return,
         };
+        OpenIo::fail(reads, writes, after);
+    }
+
+    /// `cids` leave the circuit, which stays up: their IO fails as in
+    /// [`Self::fail_io_of`], and what they hold back goes with them.
+    pub(crate) fn end_io_of(&self, cids: &std::collections::HashSet<u32>, after: FencePoint) {
+        let admission = self.send.admission.lock();
+        self.send.drop_held(
+            admission
+                .borrow_mut()
+                .channels
+                .extract_if(|cid, _| cids.contains(cid)),
+        );
+        let (reads, writes) = match &mut *self.table.lock() {
+            IoTable::Open(open) => open.extract_of(cids, false),
+            IoTable::Closed => return,
+        };
+        drop(admission);
         OpenIo::fail(reads, writes, after);
     }
 
@@ -1674,6 +1931,8 @@ impl CircuitIo {
         else {
             return;
         };
+        self.send
+            .drop_held(self.send.admission.lock().borrow_mut().channels.drain());
         self.send.changed.notify_waiters();
         OpenIo::fail(
             open.reads.into_values().filter_map(ReadIo::into_get),
@@ -2492,28 +2751,19 @@ pub(crate) enum SearchRequest {
     /// neither does libca, whose `addAddrToChannelAccessAddressList`
     /// only fills a list and never touches a live `cac`.
     AddAddress(SocketAddr),
-    /// Remove a unicast address from the search engine's working
-    /// address list. Used when a discovery backend reports an IOC
-    /// went away (`DiscoveryEvent::Removed`). No-op if the address
-    /// isn't present. Already-pending searches against the removed
-    /// address run to their natural retry; only future search rounds
-    /// stop targeting it.
-    ///
-    /// `client` only: a `DiscoveryEvent::Removed` is the sole producer —
-    /// there is no `CaClient::remove_address` counterpart to
-    /// [`super::CaClient::add_address`], because libca has no
-    /// `removeAddrFromChannelAccessAddressList` either.
-    ///
-    /// That sole producer is `tokio_backend`-only (discovery awaits on
-    /// `mdns-sd`/`hickory` sockets), so on the reactor-free backend nothing
-    /// can construct this variant. The variant itself does NOT follow it: its
-    /// consumer — `SearchTransport::remove_address`, the UDP destination-list
-    /// mutation — is live on both backends and is covered on both by
-    /// `search::tests::add_then_remove_address_round_trip`. The `allow` is
-    /// scoped to the producer's absence, not to the code below it.
-    #[cfg(feature = "client")]
-    #[cfg_attr(exec_backend, allow(dead_code))]
-    RemoveAddress(SocketAddr),
+    /// What the startup scan of discovery backend `backend` found.
+    #[cfg(all(feature = "client", tokio_backend))]
+    Scanned {
+        backend: usize,
+        addrs: Vec<SocketAddr>,
+    },
+    /// A live update from discovery backend `backend`. Searches already
+    /// scheduled run to their natural retry; only later rounds follow it.
+    #[cfg(all(feature = "client", tokio_backend))]
+    Discovery {
+        backend: usize,
+        event: crate::discovery::DiscoveryEvent,
+    },
     /// Replace the entire working address list. Mirrors libca
     /// `configureChannelAccessAddressList` (iocinf.cpp:166). Use
     /// when the application has authoritative knowledge of the
@@ -2564,7 +2814,38 @@ pub(crate) enum SearchResponse {
         pv_name: PvString,
         prev_addr: SocketAddr,
         new_addr: SocketAddr,
+        under_way: ReportUnderWay,
     },
+}
+
+/// The channels with a multiply-defined report on its way from the search
+/// reply to its callback. libca raises the report in the thread that reads
+/// the replies, so its callback holds the next one back; here the reader
+/// goes on, and a server's replies would queue reports without end.
+#[derive(Clone, Default)]
+pub(crate) struct ReportsUnderWay(Arc<parking_lot::Mutex<HashSet<u32>>>);
+
+impl ReportsUnderWay {
+    /// Start the report of channel `cid`, unless it has one under way.
+    pub(crate) fn start(&self, cid: u32) -> Option<ReportUnderWay> {
+        self.0.lock().insert(cid).then(|| ReportUnderWay {
+            cid,
+            channels: self.clone(),
+        })
+    }
+}
+
+/// A channel's one report; dropped once its callback has run, or with the
+/// queue it waited in.
+pub(crate) struct ReportUnderWay {
+    cid: u32,
+    channels: ReportsUnderWay,
+}
+
+impl Drop for ReportUnderWay {
+    fn drop(&mut self) {
+        self.channels.0.lock().remove(&self.cid);
+    }
 }
 
 // --- Transport Manager messages ---
@@ -3060,5 +3341,29 @@ mod peer_name_tests {
         let a: SocketAddr = "192.0.2.9:5064".parse().unwrap();
         assert_eq!(peer_resolved_name(a).await, b"192.0.2.9:5064");
         assert_eq!(crate::hostname::NAME_LOOKUP.worker_count(), 1);
+    }
+
+    /// A channel's report is under way until its callback has run, if only to
+    /// a panic.
+    #[test]
+    fn a_report_is_under_way_until_its_callback_has_run() {
+        let addr: std::net::SocketAddr = "10.0.0.1:5064".parse().unwrap();
+        for panics in [false, true] {
+            let slot = CaExceptionSlot::default();
+            let reports = ReportsUnderWay::default();
+            let (free_tx, free_rx) = std::sync::mpsc::channel();
+            let seen = reports.clone();
+            slot.replace(Arc::new(move |_exc: &CaException| {
+                free_tx.send(seen.start(7).is_some()).unwrap();
+                assert!(!panics, "the handler's own");
+            }));
+            dispatch_report(
+                &slot,
+                multiply_defined_pv_exception("DBL:PV".into(), addr, addr),
+                reports.start(7).expect("the first report"),
+            );
+            assert_eq!(free_rx.try_recv(), Ok(false), "in its callback");
+            assert!(reports.start(7).is_some(), "after its callback");
+        }
     }
 }

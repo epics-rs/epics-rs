@@ -5,9 +5,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use epics_base_rs::runtime::{sync::oneshot, task};
+use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::{ProcStack, PvDatabase};
 use epics_base_rs::server::ioc_builder::IocBuilder;
+use epics_base_rs::server::record::PutCallback;
 use epics_base_rs::types::EpicsValue;
 
 async fn serve(records: &str) -> Arc<PvDatabase> {
@@ -24,7 +25,7 @@ async fn serve(records: &str) -> Arc<PvDatabase> {
 }
 
 /// `caput -c RECORD.PROC`.
-async fn put(db: &PvDatabase, record: &str) -> oneshot::Receiver<()> {
+async fn put(db: &PvDatabase, record: &str) -> PutCallback {
     db.put_record_field_from_ca(record, "PROC", EpicsValue::Char(1))
         .await
         .unwrap()
@@ -39,7 +40,7 @@ async fn end_delay(db: &PvDatabase, record: &str) {
         .unwrap();
 }
 
-async fn answered(what: &str, put: oneshot::Receiver<()>) {
+async fn answered(what: &str, put: PutCallback) {
     let answer = task::timeout(fact_budget::FACT_BUDGET, put).await;
     assert!(matches!(answer, Ok(Ok(_))), "{what}: answered");
 }

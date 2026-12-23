@@ -4,7 +4,7 @@
 //! SEARCH_RESPONSE messages naming our TCP endpoint. Beacons are emitted
 //! periodically to advertise our presence.
 
-// RTEMS-EXEC-MODEL-ALLOW(14): this file does not build on the exec backend -
+// RTEMS-EXEC-MODEL-ALLOW(15): this file does not build on the exec backend -
 // server_native/mod.rs declares it under #[cfg(tokio_backend)] pub mod udp;.
 use std::io::Cursor;
 use std::net::{IpAddr, SocketAddr};
@@ -14,6 +14,7 @@ use std::time::Duration;
 use tracing::debug;
 
 use crate::config::Endpoint;
+use crate::config::env::IgnoreList;
 use crate::error::{PvaError, PvaResult};
 use crate::proto::{
     ByteOrder, Command, PvaHeader, ReadExt, WriteExt, decode_size, encode_size_into, ip_from_bytes,
@@ -38,7 +39,7 @@ use super::search::{Claims, SearchRequest, parse_search_request};
 // resolving, including this module's own tests.
 pub use super::search_engine::random_guid;
 pub(crate) use super::search_engine::{
-    SearchListeners, SearchReplier, ServerInterfaces, answer_search,
+    SearchListeners, SearchReplier, ServerInterfaces, Transports, answer_search,
 };
 use crate::udp_collector::{SearchListener, UdpManager};
 
@@ -113,7 +114,7 @@ pub async fn run_udp_responder_with_config(
     beacon_burst_count: u8,
     destinations: Vec<Endpoint>,
     auto_beacon: bool,
-    ignore_addrs: Vec<(IpAddr, u16)>,
+    ignore_addrs: Vec<Endpoint>,
     // `EPICS_PVAS_INTF_ADDR_LIST`; empty = all-NIC default.
     interfaces: Vec<Endpoint>,
 ) -> PvaResult<()> {
@@ -131,9 +132,11 @@ pub async fn run_udp_responder_with_config(
         claims: Arc::new(Claims::new(source)),
         reactor: epics_base_rs::runtime::task::Reactor::current()
             .expect("the UDP responder is awaited on the server's reactor"),
-        tcp_port,
+        transports: match protocol {
+            "tls" => Transports::Tls(tcp_port),
+            _ => Transports::Tcp(tcp_port),
+        },
         guid,
-        protocol,
     }));
     serve_udp(
         bound,
@@ -164,7 +167,7 @@ pub(crate) type SearchStarted = tokio::sync::watch::Receiver<Option<SearchReplie
 /// and hands it here, so `bound.port` is always the real one.
 pub(crate) async fn serve_udp(
     bound: SearchListeners,
-    ignore_addrs: Vec<(IpAddr, u16)>,
+    ignore_addrs: Vec<Endpoint>,
     mut started: SearchStarted,
     beacons: Vec<Endpoint>,
     cycle: super::beacon::BeaconCycle,
@@ -227,43 +230,65 @@ async fn run_beacons(
         None
     };
     debug!(?dests, v6 = v6.is_some(), "beacon emitter config");
+    let mut dests: Vec<_> = dests
+        .into_iter()
+        .map(super::beacon::BeaconDest::from)
+        .collect();
+    let mut ifmap = crate::config::IfaceMap::default();
     loop {
         let beacon = cycle.frame(
             serve.claims.source().beacon_change(),
             serve.guid,
-            serve.tcp_port,
-            serve.protocol,
+            serve.transports.announced(),
         );
-        let ifmap = crate::config::IfaceMap::for_endpoints(dests.iter());
-        for ep in &dests {
-            let result = match ep.addr {
-                SocketAddr::V4(_) => {
-                    super::beacon::mcast_prep(&v4, ep, ep.addr, &ifmap);
-                    v4.send_to(&beacon, ep.addr).await.map(|_| ())
-                }
-                SocketAddr::V6(_) => match &v6 {
-                    Some(s6) => {
-                        super::beacon::mcast_prep(&**s6, ep, ep.addr, &ifmap);
-                        s6.send_to(&beacon, ep.addr).await.map(|_| ())
-                    }
-                    None => Err(super::beacon::no_v6_socket()),
-                },
-            };
-            cycle.sent(ep.addr, result);
-        }
+        let named = dests.iter().map(|d| &d.ep);
+        ifmap.renew(crate::config::IfaceMap::read_for(named));
+        send_beacon(&beacon, &v4, v6.as_deref(), &mut dests, &ifmap).await;
         tokio::time::sleep(cycle.period()).await;
     }
 }
 
+async fn send_beacon(
+    beacon: &[u8],
+    v4: &tokio::net::UdpSocket,
+    v6: Option<&tokio::net::UdpSocket>,
+    dests: &mut [super::beacon::BeaconDest],
+    ifmap: &crate::config::IfaceMap,
+) {
+    for dest in dests {
+        let sock = match dest.ep.addr {
+            SocketAddr::V4(_) => Ok(v4),
+            SocketAddr::V6(_) => v6.ok_or_else(super::beacon::no_v6_socket),
+        };
+        let to = sock.and_then(|s| Ok((s, super::beacon::egress(s, &dest.ep, ifmap)?)));
+        let sent = match to {
+            Ok((sock, to)) => sock.send_to(beacon, to).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        dest.sent(sent);
+    }
+}
+
+/// The bytes of SEARCH answered before the runtime's other tasks get their
+/// turn: tokio's own budget counts a SEARCH of thousands of names as one step.
+const SEARCH_TURN: usize = 1024;
+
 /// Answer what `listener` is sent, once `started` holds the replier.
 async fn answer_searches(
     mut listener: SearchListener,
-    ignore_addrs: Vec<(IpAddr, u16)>,
+    ignore_addrs: Vec<Endpoint>,
     started: SearchStarted,
 ) -> PvaResult<()> {
+    let mut ignored = IgnoreList::new(ignore_addrs);
+    let mut answered = 0;
     while let Some(search) = listener.recv().await {
         let replier = started.borrow().clone();
-        answer_search(&listener, &search, &ignore_addrs, replier.as_ref());
+        answer_search(&listener, &search, &mut ignored, replier.as_ref());
+        answered += search.frame.len();
+        if answered >= SEARCH_TURN {
+            answered = 0;
+            tokio::task::yield_now().await;
+        }
     }
     Ok(())
 }
@@ -605,10 +630,12 @@ mod tests {
     /// forwards a local unicast SEARCH at once (`forwardM`, `:385-397`), while
     /// its search listeners start only in `Server::Pvt::start`
     /// (`server.cpp:555-599`): a SEARCH that reaches the bound sockets before
-    /// `start` is never answered, and a unicast one is forwarded then.
+    /// `start` is not answered then, and a unicast one is forwarded. Whether the
+    /// group one is answered after `start` depends on when the responder reads
+    /// it, and either is right for the client.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn a_search_before_start_is_dropped_and_a_unicast_one_forwarded() {
+    async fn a_search_is_answered_once_started_and_a_unicast_one_forwarded_before() {
         use crate::nt::typed::TypedNT;
         use crate::server_native::blocking::tests::origin_tag_member;
         use crate::server_native::{PvaServer, SharedPV, SharedSource};
@@ -624,8 +651,13 @@ mod tests {
             }
             false
         }
-        let bound = PvaServer::bind(lo_mcast_server()).expect("bind");
-        let port = bound.report_handle().report().udp_port;
+        let lease = crate::udp_collector::tests::own_number();
+        let port = lease.port;
+        let bound = PvaServer::bind(crate::server_native::PvaServerConfig {
+            udp_port: port,
+            ..lo_mcast_server()
+        })
+        .expect("bind");
         let group = SocketAddr::from((epics_base_rs::net::ORIGIN_TAG_MCAST_GROUP, port));
         let member = origin_tag_member(port);
         member.set_nonblocking(true).unwrap();
@@ -650,14 +682,14 @@ mod tests {
             ));
             frame
         };
-        // Answered once started; seen by the member when the collector has it.
+        // Seen by the member when the collector has it.
         client.send_to(&tagged(1), group).await.unwrap();
         assert!(
             saw(&member, b"LO:MCAST:PV").await,
             "the group SEARCH reached the group"
         );
         // Queued behind it on the collector, so its forward is proof the
-        // collector read the group SEARCH before `start`.
+        // collector passed the group SEARCH on.
         let sink = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let unicast = codec.build_search(
             2,
@@ -671,32 +703,41 @@ mod tests {
             .send_to(&unicast, (Ipv4Addr::LOCALHOST, port))
             .await
             .unwrap();
-        let forwarded = saw(&member, b"pre.start.forward").await;
+        assert!(
+            saw(&member, b"pre.start.forward").await,
+            "the unicast SEARCH was not forwarded before start"
+        );
         // The collector woke the responder before that forward: let it take the
         // group SEARCH off its queue before `start`.
         tokio::task::yield_now().await;
+        let mut buf = [0u8; 1500];
+        assert_eq!(
+            client.try_recv(&mut buf).map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::WouldBlock),
+            "a SEARCH was answered before start"
+        );
 
         let pv = SharedPV::new();
         pv.open(f64::descriptor(), f64::to_pv_field(&1.0)).unwrap();
         let source = Arc::new(SharedSource::new());
         source.add("LO:MCAST:PV", pv);
         let _server = bound.start(source).expect("start");
-        let mut buf = [0u8; 1500];
-        let answered = tokio::time::timeout(Duration::from_secs(1), client.recv(&mut buf))
-            .await
-            .is_ok();
-        assert_eq!(
-            (forwarded, answered),
-            (true, false),
-            "(unicast forwarded before start, group SEARCH answered after)"
-        );
         client.send_to(&tagged(3), group).await.unwrap();
-        let n = tokio::time::timeout(Duration::from_secs(2), client.recv(&mut buf))
+        let answers_the_last = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            loop {
+                let n = client.recv(&mut buf).await.unwrap();
+                let mut reply = Cursor::new(&buf[..n]);
+                let hdr = PvaHeader::decode(&mut reply).unwrap();
+                assert_eq!(hdr.command, Command::SearchResponse.code());
+                reply.get_bytes(12).unwrap();
+                if reply.get_u32(hdr.flags.byte_order()).unwrap() == 3 {
+                    break;
+                }
+            }
+        });
+        answers_the_last
             .await
-            .expect("a SEARCH_RESPONSE once started")
-            .unwrap();
-        let hdr = PvaHeader::decode(&mut Cursor::new(&buf[..n])).unwrap();
-        assert_eq!(hdr.command, Command::SearchResponse.code());
+            .expect("a SEARCH_RESPONSE once started");
     }
 
     /// pvxs throws out of the `Server` constructor when the collector cannot
@@ -735,7 +776,7 @@ mod tests {
     /// destination whether to forward or answer.
     #[cfg(target_os = "linux")]
     async fn answers_search_to(
-        config: crate::server_native::PvaServerConfig,
+        mut config: crate::server_native::PvaServerConfig,
         dest: Ipv4Addr,
     ) -> bool {
         use crate::nt::typed::TypedNT;
@@ -744,8 +785,10 @@ mod tests {
         pv.open(f64::descriptor(), f64::to_pv_field(&1.0)).unwrap();
         let source = Arc::new(SharedSource::new());
         source.add("COLLECTOR:PV", pv);
-        let server = PvaServer::start(source, config).expect("start");
-        let port = server.report().udp_port;
+        let lease = crate::udp_collector::tests::own_number();
+        let port = lease.port;
+        config.udp_port = port;
+        let _server = PvaServer::start(source, config).expect("start");
         let client = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         socket2::SockRef::from(&client)
             .set_multicast_if_v4(&Ipv4Addr::LOCALHOST)
@@ -799,9 +842,8 @@ mod tests {
             !answers_search_to(config(false), group).await,
             "AUTO_BEACON=NO"
         );
-        // Answered from the arrival interface even when it is not listed: a
-        // group is pvxs `Broadcast`, which is never forwarded to a peer that
-        // would then find no listener for the interface.
+        // An address that no interface lists, but that the loopback one takes:
+        // the SEARCH is answered from there.
         let unlisted = crate::server_native::PvaServerConfig {
             interfaces: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 0).into()],
             ..config(true)
@@ -906,6 +948,18 @@ mod tests {
             ],
             ..Default::default()
         }
+    }
+
+    /// The tokio half of
+    /// `beacon::tests::a_beacon_whose_interface_is_refused_is_not_sent`.
+    #[cfg(unix)]
+    #[epics_macros_rs::epics_test]
+    async fn a_beacon_whose_interface_is_refused_is_not_sent() {
+        let to = crate::server_native::beacon::tests::Refused::new();
+        let v4 = bind_beacon_send_v4().expect("the beacon socket");
+        let mut dests: Vec<_> = to.dests.iter().cloned().map(Into::into).collect();
+        send_beacon(b"beacon", &v4, None, &mut dests, &to.ifmap).await;
+        to.check(b"beacon");
     }
 
     #[epics_macros_rs::epics_test]
@@ -1017,6 +1071,8 @@ mod tests {
     // under test: production `udp` has no forward-frame call of its own
     // any more, so a `pub(crate) use` at module scope would be an unused
     // import in a non-test build.
+    use crate::server_native::SharedSource;
+    use crate::server_native::search_engine::ReplyFrom;
     use crate::server_native::search_engine::try_build_forward_frame;
     use crate::server_native::source::OpError;
     use epics_base_rs::types::RecordName;
@@ -1041,12 +1097,17 @@ mod tests {
         let replier = SearchReplier {
             claims: Arc::new(Claims::new(source.clone())),
             reactor: crate::test_reactor(),
-            tcp_port: 5076,
+            transports: Transports::Tcp(5076),
             guid: [0u8; 12],
-            protocol: "tcp",
         };
-        let replies =
-            process_search_datagram(Some(&replier), &[], frame, udp_src, reply_iface_ip, origin);
+        let replies = process_search_datagram(
+            Some(&replier),
+            &[],
+            frame,
+            udp_src,
+            &reply_iface_ip.into(),
+            origin,
+        );
         for reply in replies {
             socket
                 .send_to(&reply.bytes, reply.dest)
@@ -1121,9 +1182,8 @@ mod tests {
         let replier = SearchReplier {
             claims: Arc::new(Claims::new(source)),
             reactor: crate::server_native::blocking::tests::harness_reactor(),
-            tcp_port: 5075,
+            transports: Transports::Tcp(5075),
             guid,
-            protocol: "tcp",
         };
 
         let outputs = process_search_datagram(
@@ -1131,7 +1191,7 @@ mod tests {
             &[],
             &frame,
             udp_src,
-            Ipv4Addr::new(192, 168, 9, 10), // NIC the SEARCH arrived on
+            &Ipv4Addr::new(192, 168, 9, 10).into(), // NIC the SEARCH arrived on
             Origin::Direct,
         );
 
@@ -1140,57 +1200,69 @@ mod tests {
             outputs,
             vec![SearchReply {
                 dest: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9999)),
-                iface_hint: Some(Ipv4Addr::new(192, 168, 9, 10)),
                 bytes: golden,
             }],
-            "the decoder must return the announced reply dest, the arrival NIC, \
-             and byte-identical SEARCH_RESPONSE bytes"
-        );
-
-        // The `reply_iface_ip = UNSPECIFIED` sentinel — set on ORIGIN_TAG
-        // packets whose peeled origDest was `isAny()` — must resolve to
-        // "no NIC pin" rather than travel on as an address.
-        let outputs = process_search_datagram(
-            Some(&replier),
-            &[],
-            &frame,
-            udp_src,
-            Ipv4Addr::UNSPECIFIED,
-            Origin::Direct,
-        );
-        assert!(
-            matches!(
-                outputs.as_slice(),
-                [SearchReply {
-                    iface_hint: None,
-                    ..
-                }]
-            ),
-            "the UNSPECIFIED sentinel must resolve to `iface_hint: None`, got {outputs:?}"
+            "the decoder must return the announced reply dest and byte-identical \
+             SEARCH_RESPONSE bytes"
         );
 
         // `ignore_addrs` reads the sender: a direct SEARCH's UDP source, a
         // forwarded one's body address, never the forwarder.
         let forwarder = SocketAddr::from((Ipv4Addr::LOCALHOST, 5076));
-        let body = (IpAddr::V4(Ipv4Addr::LOCALHOST), 9999);
-        let answered = |origin, src: SocketAddr, ignored: (IpAddr, u16)| {
+        let body = SocketAddr::from((Ipv4Addr::LOCALHOST, 9999));
+        let answered = |origin, src: SocketAddr, ignored: SocketAddr| {
             !process_search_datagram(
                 Some(&replier),
-                &[ignored],
+                &[ignored.into()],
                 &frame,
                 src,
-                Ipv4Addr::UNSPECIFIED,
+                &Ipv4Addr::UNSPECIFIED.into(),
                 origin,
             )
             .is_empty()
         };
-        assert!(!answered(Origin::Direct, udp_src, (udp_src.ip(), 0)));
+        let any_port = SocketAddr::new(udp_src.ip(), 0);
+        assert!(!answered(Origin::Direct, udp_src, any_port));
         assert!(!answered(Origin::Forwarded, forwarder, body));
-        assert!(answered(
-            Origin::Forwarded,
-            forwarder,
-            (forwarder.ip(), forwarder.port())
-        ));
+        assert!(answered(Origin::Forwarded, forwarder, forwarder));
+    }
+
+    /// A link-local peer is reached on one interface only: the sender's own,
+    /// or for an address the SEARCH announces the one it came in on. An
+    /// address of wider scope names none.
+    #[test]
+    fn a_reply_to_a_link_local_peer_names_its_interface() {
+        let replier = SearchReplier {
+            claims: Arc::new(Claims::new(Arc::new(SharedSource::new()) as DynSource)),
+            reactor: crate::server_native::blocking::tests::harness_reactor(),
+            transports: Transports::Tcp(5075),
+            guid: [0; 12],
+        };
+        let from = ReplyFrom {
+            ips: vec![std::net::Ipv6Addr::UNSPECIFIED.into()],
+            ifindex: 7,
+        };
+        for (announced, dest) in [
+            ("::", "[fe80::1%7]:9999"),
+            ("fe80::9", "[fe80::9%7]:9999"),
+            ("fd00::9", "[fd00::9]:9999"),
+        ] {
+            let mut frame =
+                PvaCodec { big_endian: false }.build_search(1, 1, "ANY:PV", [0; 4], 9999, true);
+            frame[PvaHeader::SIZE + 4] |= 0x01; // MustReply
+            let announced: std::net::Ipv6Addr = announced.parse().unwrap();
+            frame[PvaHeader::SIZE + 8..][..16].copy_from_slice(&announced.octets());
+            let replies = process_search_datagram(
+                Some(&replier),
+                &[],
+                &frame,
+                "[fe80::1%7]:40000".parse().unwrap(),
+                &from,
+                Origin::Direct,
+            );
+            let to: Vec<_> = replies.iter().map(|r| r.dest).collect();
+            assert_eq!(to, [dest.parse().unwrap()], "announced {announced}");
+        }
     }
 
     /// `FromOriginTag` origin + isAny() reply addr in the SEARCH
@@ -1542,22 +1614,20 @@ mod tests {
         let denied: SocketAddr = "192.168.1.1:5076".parse().unwrap();
 
         assert_eq!(
-            search_matched_cids(&claims, &req, "tcp", allowed, &reactor),
+            search_matched_cids(&claims, &req, Transports::Tcp(5075), allowed, &reactor).1,
             vec![7],
             "the scoped source must claim the PV for the allowed requester"
         );
         assert!(
-            search_matched_cids(&claims, &req, "tcp", denied, &reactor).is_empty(),
+            search_matched_cids(&claims, &req, Transports::Tcp(5075), denied, &reactor)
+                .1
+                .is_empty(),
             "the scoped source must NOT claim the PV for a different requester"
         );
     }
 
-    /// The shared SEARCH match rule gates on the advertised protocol:
-    /// a matching protocol (or an empty/legacy list) yields the searchable
-    /// CIDs, a mismatched one yields nothing. This is the single rule the
-    /// v4 UDP, v6 UDP, and TCP-circuit responders all call — the v6 path
-    /// previously skipped it and would answer a TLS-only client off a
-    /// tcp-only server.
+    /// A UDP SEARCH is told of a name only on a transport it offered, TLS
+    /// first where both are on offer.
     #[test]
     fn search_matched_cids_gates_on_protocol() {
         use crate::pvdata::{FieldDesc, PvField, ScalarType};
@@ -1620,55 +1690,37 @@ mod tests {
             consumed: 0,
         };
 
-        // Server speaks "tcp". Matching protocol → searchable CID returned.
-        assert_eq!(
-            search_matched_cids(
-                &claims,
-                &req(vec![b"tcp".to_vec()]),
-                "tcp",
-                requester,
-                &reactor
-            ),
-            vec![7]
-        );
-        // Client asks for "tls" only → no match off a tcp server.
-        assert!(
-            search_matched_cids(
-                &claims,
-                &req(vec![b"tls".to_vec()]),
-                "tcp",
-                requester,
-                &reactor
-            )
-            .is_empty()
-        );
-        // Empty protocol list (`nproto==0`) → never raises pvxs
-        // `protoTCP`, so no names are queued and nothing matches. The
-        // caller still answers a `MustReply` probe with `found=0`, but
-        // the match set itself is empty. Regression for the bug where an
-        // empty list was treated as a "tcp" wildcard, letting malformed
-        // zero-protocol UDP SEARCHes pull a `found=1` off the server.
-        assert!(
-            search_matched_cids(&claims, &req(vec![]), "tcp", requester, &reactor).is_empty(),
-            "empty protocol list must not be treated as a wildcard match"
-        );
-        // A protocol entry that is not valid UTF-8 must compare as raw
-        // bytes (≠ "tcp") and therefore NOT match — pvxs preserves the
-        // wire bytes (serverconn.cpp SearchOp) rather than collapsing a
-        // failed-decode entry into a wildcard. Regression for the bug
-        // where a non-UTF-8 protocol downgraded to an empty list and
-        // matched every tcp server.
-        assert!(
-            search_matched_cids(
-                &claims,
-                &req(vec![vec![0xff, 0xfe]]),
-                "tcp",
-                requester,
-                &reactor
-            )
-            .is_empty(),
-            "non-UTF-8 protocol must not be treated as a wildcard match"
-        );
+        let ask = |transports: Transports, offered: &[&[u8]]| {
+            let offered = offered.iter().map(|p| p.to_vec()).collect();
+            let (transport, cids) =
+                search_matched_cids(&claims, &req(offered), transports, requester, &reactor);
+            (transport.protocol, transport.port, cids)
+        };
+        let plain = Transports::Tcp(5075);
+        let both = Transports::Both {
+            tcp: 5075,
+            tls: 5076,
+        };
+        let secure = Transports::Tls(5076);
+        let found = |protocol, port| (protocol, port, vec![7]);
+        assert_eq!(ask(plain, &[b"tcp"]), found("tcp", 5075));
+        assert_eq!(ask(plain, &[b"tls", b"tcp"]), found("tcp", 5075));
+        assert_eq!(ask(both, &[b"tcp"]), found("tcp", 5075));
+        assert_eq!(ask(both, &[b"tcp", b"tls"]), found("tls", 5076));
+        assert_eq!(ask(both, &[b"tls"]), found("tls", 5076));
+        assert_eq!(ask(secure, &[b"tcp", b"tls"]), found("tls", 5076));
+
+        // Neither an empty list nor an entry that is not UTF-8 is a wildcard.
+        for (transports, offered) in [
+            (plain, &[b"tls".as_slice()][..]),
+            (plain, &[]),
+            (plain, &[&[0xff, 0xfe]]),
+            (both, &[]),
+            (secure, &[b"tcp"]),
+        ] {
+            let (_, _, cids) = ask(transports, offered);
+            assert_eq!(cids, [0u32; 0], "{transports:?} asked for {offered:?}");
+        }
     }
 
     /// `try_build_forward_frame` rewrites the first SEARCH's reply
@@ -1840,7 +1892,8 @@ mod tests {
     /// `serverconn.cpp` ignoreAddrs semantics.
     #[test]
     fn filter_inbound_drops_mcast_source_and_blocklist() {
-        let blocklist = vec![(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99)), 5076)];
+        let entry = |port| vec![SocketAddr::from(([10, 0, 0, 99], port)).into()];
+        let blocklist: Vec<Endpoint> = entry(5076);
         // Plain unicast peer passes.
         let ok = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 5076);
         assert!(filter_inbound(ok, &blocklist));
@@ -1862,8 +1915,7 @@ mod tests {
         let blocked_other_port = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99)), 6000);
         assert!(filter_inbound(blocked_other_port, &blocklist));
         // Wildcard-port (0) entry blocks all ports for the IP.
-        let any_port = vec![(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99)), 0u16)];
-        assert!(!filter_inbound(blocked_other_port, &any_port));
+        assert!(!filter_inbound(blocked_other_port, &entry(0)));
     }
 
     /// build_beacon writes the supplied sequence + change_count into
@@ -2217,40 +2269,43 @@ mod tests {
         );
     }
 
-    /// The groups [`ServerInterfaces`] joins for `dests` alone.
-    fn beacon_groups(dests: &[Endpoint], nics: &[Ipv4Addr]) -> Vec<(Ipv4Addr, Ipv4Addr)> {
-        let nics: Vec<_> = nics.iter().map(|&ip| (ip, 0)).collect();
-        ServerInterfaces::new(&[], dests, true, &crate::config::IfaceMap::of_v4(&nics))
-            .unwrap()
-            .groups
+    /// The groups [`ServerInterfaces`] joins for `dests` alone, as
+    /// `group` or `group@iface`.
+    fn beacon_groups(dests: &[Endpoint]) -> Vec<String> {
+        let map = crate::config::IfaceMap::default();
+        let interfaces = ServerInterfaces::new(&[], dests, true, &map).unwrap();
+        let groups = interfaces.groups.into_iter();
+        groups
+            .map(|g| match g.iface {
+                Some(iface) => format!("{}@{iface}", g.group),
+                None => g.group.to_string(),
+            })
+            .collect()
     }
 
-    /// The server's multicast SEARCH-listener joins are derived from its
-    /// effective beacon destinations (pvxs `addGroups`): only IPv4
-    /// multicast destinations become group joins. Broadcast, unicast, and
-    /// IPv6 destinations are dropped. A modifier-less destination is joined
-    /// on the (single) external NIC supplied here.
+    /// The groups joined are the multicast ones of the effective beacon
+    /// destinations (pvxs `addGroups`), each once, with the interface it was
+    /// asked for on; a unicast or broadcast destination is none.
     #[test]
-    fn multicast_join_plan_selects_only_v4_multicast_beacon_destinations() {
-        use std::net::{Ipv6Addr, SocketAddrV6};
-        let nics = [Ipv4Addr::new(10, 0, 0, 1)];
-        let dests: Vec<Endpoint> = vec![
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(224, 1, 1, 1)), 5076).into(), // mcast
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 255)), 5076).into(), // broadcast
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 5076).into(),  // unicast
-            SocketAddr::V6(SocketAddrV6::new(
-                Ipv6Addr::new(0xff0e, 0, 0, 0, 0, 0, 0, 0x400),
-                5076,
-                0,
-                0,
-            ))
-            .into(), // v6 mcast — not joinable on the v4 socket
+    fn multicast_joins_are_the_multicast_beacon_destinations() {
+        let on = |addr: &str, iface: Option<&str>| Endpoint {
+            iface: iface.map(String::from),
+            ..Endpoint::from(SocketAddr::new(addr.parse().unwrap(), 5076))
+        };
+        let dests = [
+            on("224.1.1.1", None),
+            on("192.168.1.255", None),
+            on("10.0.0.5", None),
+            on("ff0e::400", None),
+            on("224.0.2.9", Some("n1")),
+            on("224.1.1.1", Some("nosuch")),
+            on("224.1.1.1", None),
         ];
         assert_eq!(
-            beacon_groups(&dests, &nics),
-            vec![(Ipv4Addr::new(224, 1, 1, 1), Ipv4Addr::new(10, 0, 0, 1))]
+            beacon_groups(&dests),
+            ["224.1.1.1", "ff0e::400", "224.0.2.9@n1", "224.1.1.1@nosuch"]
         );
-        assert!(beacon_groups(&[], &nics).is_empty());
+        assert!(beacon_groups(&[]).is_empty());
     }
 
     /// PVA-33 regression: a server configured with
@@ -2269,90 +2324,7 @@ mod tests {
         }
         let dests =
             crate::config::env::server_beacon_endpoints_opt().expect("PVAS beacon list present");
-        let nics = [Ipv4Addr::new(10, 0, 0, 1)];
-        assert_eq!(
-            beacon_groups(&dests, &nics),
-            vec![(Ipv4Addr::new(224, 0, 7, 7), Ipv4Addr::new(10, 0, 0, 1))],
-            "PVAS_BEACON_ADDR_LIST multicast group must be joined even with PVA_ADDR_LIST unset"
-        );
-    }
-
-    /// PVA-33 regression: a programmatic `PvaServerConfig::beacon_destinations`
-    /// (no env at all) must also produce the multicast join — the old
-    /// env-only join ignored programmatic destinations entirely.
-    #[test]
-    fn programmatic_beacon_destinations_join_multicast() {
-        let dests: Vec<Endpoint> =
-            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 1, 2, 3)), 5076).into()];
-        let nics = [Ipv4Addr::new(10, 0, 0, 1)];
-        assert_eq!(
-            beacon_groups(&dests, &nics),
-            vec![(Ipv4Addr::new(239, 1, 2, 3), Ipv4Addr::new(10, 0, 0, 1))]
-        );
-    }
-
-    /// The join plan must honour
-    /// the `@iface` modifier exactly like pvxs `addGroups`
-    /// (`config.cpp:310-335`):
-    ///
-    /// * an explicit `@iface` multicast destination is joined on *that one*
-    ///   interface only — NOT fanned out across every NIC (the pre-fix
-    ///   `multicast_v4_groups` dropped the `@iface` and `join_multicast_v4`
-    ///   joined every NIC), and NOT expanded over the external-NIC set;
-    ///   one the map does not know joins on `INADDR_ANY`.
-    /// * a modifier-less multicast destination expands over *every* external
-    ///   NIC — one join target per NIC — even NICs outside
-    ///   `EPICS_PVAS_INTF_ADDR_LIST` (the `external_nics` argument is the
-    ///   full external set, not the bound interface set).
-    ///
-    /// `(group, iface)` pairs are deduplicated, first-appearance order kept.
-    #[test]
-    fn multicast_join_plan_respects_iface_modifier_and_expands_modifierless() {
-        let external = [Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 1, 1)];
-
-        // Explicit @iface: joined on that NIC alone.
-        let explicit = Endpoint {
-            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(224, 0, 2, 9)), 5076),
-            ttl: -1,
-            iface: Some("n1".to_string()),
-        };
-        assert_eq!(
-            beacon_groups(std::slice::from_ref(&explicit), &external),
-            vec![(Ipv4Addr::new(224, 0, 2, 9), Ipv4Addr::new(10, 0, 1, 1))],
-            "explicit @iface joins exactly that interface, not every NIC"
-        );
-        let unknown = Endpoint {
-            iface: Some("nosuch".to_string()),
-            ..explicit.clone()
-        };
-        assert_eq!(
-            beacon_groups(std::slice::from_ref(&unknown), &external),
-            vec![(Ipv4Addr::new(224, 0, 2, 9), Ipv4Addr::UNSPECIFIED)],
-        );
-
-        // Modifier-less: expands over every external NIC.
-        let wildcard: Endpoint =
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(224, 0, 3, 3)), 5076).into();
-        assert_eq!(
-            beacon_groups(std::slice::from_ref(&wildcard), &external),
-            vec![
-                (Ipv4Addr::new(224, 0, 3, 3), Ipv4Addr::new(10, 0, 0, 1)),
-                (Ipv4Addr::new(224, 0, 3, 3), Ipv4Addr::new(10, 0, 1, 1)),
-            ],
-            "modifier-less multicast joins every external NIC"
-        );
-
-        // Both together, plus a duplicate wildcard entry: dedup keeps each
-        // (group, iface) pair once, in first-appearance order.
-        let plan = beacon_groups(&[explicit.clone(), wildcard.clone(), wildcard], &external);
-        assert_eq!(
-            plan,
-            vec![
-                (Ipv4Addr::new(224, 0, 2, 9), Ipv4Addr::new(10, 0, 1, 1)),
-                (Ipv4Addr::new(224, 0, 3, 3), Ipv4Addr::new(10, 0, 0, 1)),
-                (Ipv4Addr::new(224, 0, 3, 3), Ipv4Addr::new(10, 0, 1, 1)),
-            ],
-        );
+        assert_eq!(beacon_groups(&dests), ["224.0.7.7"]);
     }
 
     /// A responder answers only what it can answer while handling a SEARCH:
@@ -2361,30 +2333,29 @@ mod tests {
     mod answered_on_the_spot {
         use super::*;
         use crate::server_native::search::held::HeldSource;
-        use std::collections::HashSet;
 
-        /// The quiet that ends a burst's replies.
-        const QUIET: Duration = Duration::from_millis(300);
-
-        /// A loopback server of a [`HeldSource`], its search port, and a
-        /// requester.
+        /// A loopback server of a [`HeldSource`], the lease of its search
+        /// port, and a requester.
         async fn held_server() -> (
             Arc<HeldSource>,
             crate::server_native::PvaServer,
-            u16,
+            named_port::HeldPort,
             Arc<tokio::net::UdpSocket>,
         ) {
             let source = Arc::new(HeldSource::default());
-            let server =
-                crate::server_native::PvaServer::start(source.clone(), lo_mcast_server()).unwrap();
-            let port = server.report().udp_port;
+            let lease = crate::udp_collector::tests::own_number();
+            let config = crate::server_native::PvaServerConfig {
+                udp_port: lease.port,
+                ..lo_mcast_server()
+            };
+            let server = crate::server_native::PvaServer::start(source.clone(), config).unwrap();
             let client = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
                 .await
                 .unwrap();
             socket2::SockRef::from(&client)
                 .set_multicast_if_v4(&Ipv4Addr::LOCALHOST)
                 .unwrap();
-            (source, server, port, Arc::new(client))
+            (source, server, lease, Arc::new(client))
         }
 
         fn search_frame(client: &tokio::net::UdpSocket, entries: &[(u32, &str)]) -> Vec<u8> {
@@ -2409,22 +2380,15 @@ mod tests {
             send(client, port, &search_frame(client, entries)).await;
         }
 
-        /// The CIDs of the next SEARCH_RESPONSE within `within`.
-        async fn reply_within(
-            client: &tokio::net::UdpSocket,
-            within: Duration,
-        ) -> Option<Vec<u32>> {
+        /// The CIDs of the next SEARCH_RESPONSE.
+        async fn next_reply(client: &tokio::net::UdpSocket) -> Vec<u32> {
             let mut buf = vec![0u8; 64 * 1024];
-            let (n, _) = tokio::time::timeout(within, client.recv_from(&mut buf))
+            let (n, _) = tokio::time::timeout(fact_budget::FACT_BUDGET, client.recv_from(&mut buf))
                 .await
-                .ok()?
+                .expect("no SEARCH_RESPONSE came")
                 .unwrap();
             let (frame, _) = crate::decode::try_parse_frame(&buf[..n]).unwrap().unwrap();
-            Some(crate::decode::decode_search_response(&frame).unwrap().cids)
-        }
-
-        async fn next_reply(client: &tokio::net::UdpSocket) -> Option<Vec<u32>> {
-            reply_within(client, Duration::from_secs(2)).await
+            crate::decode::decode_search_response(&frame).unwrap().cids
         }
 
         /// The names of a SEARCH found at once are answered in one reply, in
@@ -2432,13 +2396,13 @@ mod tests {
         /// is answered by the next SEARCH of it, which asks the source again.
         #[tokio::test]
         async fn a_name_found_later_is_answered_by_its_next_search() {
-            let (source, _server, port, client) = held_server().await;
-            search(&client, port, &[(1, "A"), (2, "HOLD:X"), (3, "B")]).await;
-            assert_eq!(next_reply(&client).await, Some(vec![1, 3]));
+            let (source, _server, lease, client) = held_server().await;
+            search(&client, lease.port, &[(1, "A"), (2, "HOLD:X"), (3, "B")]).await;
+            assert_eq!(next_reply(&client).await, [1, 3]);
             assert_eq!(source.waiting(), 0);
             source.release.send_replace(true);
-            search(&client, port, &[(2, "HOLD:X")]).await;
-            assert_eq!(next_reply(&client).await, Some(vec![2]));
+            search(&client, lease.port, &[(2, "HOLD:X")]).await;
+            assert_eq!(next_reply(&client).await, [2]);
             assert_eq!(source.asks(b"HOLD:X"), 2);
         }
 
@@ -2446,56 +2410,105 @@ mod tests {
         /// full, one reply per SEARCH: the responder does not wait for it.
         #[tokio::test]
         async fn a_burst_behind_a_name_not_found_yet_is_answered_in_full() {
-            const BURST: u32 = 1000;
-            let (_source, _server, port, client) = held_server().await;
-            let answered = tokio::spawn({
-                let client = client.clone();
-                async move {
-                    let mut replies = Vec::new();
-                    while let Some(cids) = reply_within(&client, QUIET).await {
-                        replies.push(cids);
-                    }
-                    replies
+            // What the sockets' receive buffers hold with room to spare.
+            const AT_ONCE: u32 = 25;
+            let (_source, _server, lease, client) = held_server().await;
+            search(&client, lease.port, &[(0, "HOLD:X")]).await;
+            for first in (1..=1000).step_by(AT_ONCE as usize) {
+                let cids = first..first + AT_ONCE;
+                for cid in cids.clone() {
+                    search(&client, lease.port, &[(cid, &format!("N:{cid}"))]).await;
                 }
-            });
-            search(&client, port, &[(0, "HOLD:X")]).await;
-            for cid in 1..=BURST {
-                search(&client, port, &[(cid, &format!("N:{cid}"))]).await;
-                if cid % 25 == 0 {
-                    // not-a-wait: pacing the burst within the socket's receive buffer.
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+                let mut replies = Vec::new();
+                for _ in cids.clone() {
+                    replies.push(next_reply(&client).await);
                 }
+                replies.sort();
+                assert_eq!(replies, cids.map(|cid| vec![cid]).collect::<Vec<_>>());
             }
-            let replies = answered.await.unwrap();
-            assert_eq!(replies.len(), BURST as usize);
-            let cids: HashSet<u32> = replies.into_iter().flatten().collect();
-            assert_eq!(cids, (1..=BURST).collect());
+            // A second reply to any of them would come before this one's.
+            search(&client, lease.port, &[(1001, "N:LAST")]).await;
+            assert_eq!(next_reply(&client).await, [1001]);
+        }
+
+        /// SEARCHes that wait in the queue are answered with a turn for the
+        /// runtime's other tasks in between, however many names each carries.
+        #[tokio::test]
+        async fn a_flood_of_searches_leaves_turns_to_the_other_tasks() {
+            const SEARCHES: usize = 50;
+            const NAMES: u32 = 100;
+            let lease = crate::udp_collector::tests::own_number();
+            let interfaces = ServerInterfaces {
+                addrs: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, lease.port))],
+                ..Default::default()
+            };
+            let listener = interfaces
+                .listen(&UdpManager::instance(false), lease.port)
+                .expect("bind")
+                .v4
+                .expect("the IPv4 listener");
+            let client = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let names: Vec<_> = (0..NAMES).map(|cid| (cid, format!("N:{cid}"))).collect();
+            let entries: Vec<_> = names.iter().map(|(cid, n)| (*cid, n.as_str())).collect();
+            for _ in 0..SEARCHES {
+                search(&client, lease.port, &entries).await;
+            }
+            let deadline =
+                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while listener.queued() < SEARCHES {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{} of {SEARCHES} queued",
+                    listener.queued()
+                );
+                tokio::task::yield_now().await;
+            }
+
+            let source = Arc::new(HeldSource::default());
+            let (_started, started) = tokio::sync::watch::channel(Some(SearchReplier {
+                claims: Arc::new(Claims::new(source.clone())),
+                reactor: epics_base_rs::runtime::task::Reactor::current().unwrap(),
+                transports: Transports::Tcp(1),
+                guid: [0; 12],
+            }));
+            let answering = tokio::spawn(answer_searches(listener, Vec::new(), started));
+            let (mut seen, mut longest) = (0, 0);
+            while seen < SEARCHES * NAMES as usize {
+                tokio::task::yield_now().await;
+                let asked = source.asks(b"");
+                longest = longest.max(asked - seen);
+                seen = asked;
+            }
+            answering.abort();
+            assert!(longest <= 2 * NAMES as usize, "{longest} names in one turn");
         }
 
         /// A MustReply SEARCH of a name not found yet is answered at once, with
         /// nothing found, and its next one with the name.
         #[tokio::test]
         async fn a_must_reply_search_is_answered_before_its_name_is_found() {
-            let (source, _server, port, client) = held_server().await;
+            let (source, _server, lease, client) = held_server().await;
             let mut frame = search_frame(&client, &[(1, "HOLD:X")]);
             frame[PvaHeader::SIZE + 4] |= 0x01;
-            send(&client, port, &frame).await;
-            assert_eq!(next_reply(&client).await, Some(vec![]));
+            send(&client, lease.port, &frame).await;
+            assert!(next_reply(&client).await.is_empty());
             source.release.send_replace(true);
-            send(&client, port, &frame).await;
-            assert_eq!(next_reply(&client).await, Some(vec![1]));
+            send(&client, lease.port, &frame).await;
+            assert_eq!(next_reply(&client).await, [1]);
         }
 
         /// Each SEARCH of a name not found yet asks the source again and
         /// leaves nothing waiting.
         #[tokio::test]
         async fn a_search_repeated_before_its_name_is_found_asks_each_time() {
-            let (source, _server, port, client) = held_server().await;
+            let (source, _server, lease, client) = held_server().await;
             for _ in 0..3 {
-                search(&client, port, &[(1, "HOLD:X")]).await;
+                search(&client, lease.port, &[(1, "HOLD:X")]).await;
             }
-            search(&client, port, &[(2, "A")]).await;
-            assert_eq!(next_reply(&client).await, Some(vec![2]));
+            search(&client, lease.port, &[(2, "A")]).await;
+            assert_eq!(next_reply(&client).await, [2]);
             assert_eq!(source.asks(b"HOLD:X"), 3);
             assert_eq!(source.waiting(), 0);
         }

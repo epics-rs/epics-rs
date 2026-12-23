@@ -57,6 +57,12 @@ pub fn raw_from_escaped(src: &str) -> Vec<u8> {
 /// [`raw_from_escaped`] on bytes — C takes a `char *`, and so does this.
 pub fn raw_from_escaped_bytes(src: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(src.len());
+    raw_from_escaped_into(src, &mut out);
+    out
+}
+
+/// [`raw_from_escaped_bytes`] appending to `out`, whose capacity it reuses.
+pub fn raw_from_escaped_into(src: &[u8], out: &mut Vec<u8>) {
     let mut i = 0;
 
     while i < src.len() {
@@ -110,8 +116,6 @@ pub fn raw_from_escaped_bytes(src: &[u8]) -> Vec<u8> {
             other => out.push(other),
         }
     }
-
-    out
 }
 
 /// Escape bytes for display — C `epicsStrPrintEscaped` (epicsString.c:230-262),
@@ -271,6 +275,9 @@ mod tests {
     #[test]
     fn trailing_backslash_is_dropped() {
         assert_eq!(raw_from_escaped("abc\\"), b"abc");
+        let mut out = b"kept ".to_vec();
+        super::raw_from_escaped_into(b"\\x41\\", &mut out);
+        assert_eq!(out, b"kept A");
     }
 
     #[test]

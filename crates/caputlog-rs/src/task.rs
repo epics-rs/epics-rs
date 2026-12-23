@@ -15,6 +15,7 @@ use epics_base_rs::server::record::RecordCell;
 use epics_base_rs::types::{DbfCode, EpicsValue, WallTime};
 use epics_libcom_rs::cfmt::CFloat;
 use epics_libcom_rs::runtime::log::{ErrlogSevEnum, errlog_sev_printf};
+use epics_libcom_rs::runtime::task::WorkerLine;
 use epics_libcom_rs::runtime::time::duration_from_secs;
 use epics_libcom_rs::{epics_print, epics_println};
 
@@ -616,9 +617,31 @@ struct Shared {
     overflow: AtomicBool,
     /// C `caPutLogTotalCount`.
     total_count: AtomicI32,
-    log_pv: Mutex<Option<LogPv>>,
+    log_pv: Mutex<Option<Arc<LogPv>>>,
     /// The `caPutLog` thread `epicsThreadGetId` finds.
-    thread: Mutex<Option<JoinHandle<()>>>,
+    worker: Mutex<Option<Worker>>,
+    workers: WorkerLine,
+    /// Set once the worker started last has ended. The next one waits for it:
+    /// the last line of the one is to be written before the first of the
+    /// other. Changed under `worker`.
+    last_ended: Mutex<Arc<OnceLock<()>>>,
+}
+
+/// Sets its cell when dropped.
+struct Ends(Arc<OnceLock<()>>);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        let _ = self.0.set(());
+    }
+}
+
+/// A started `caPutLog` thread.
+struct Worker {
+    /// Its own, so that one stopped by the log PV's processing still ends
+    /// when the task is started again before that returns.
+    stopped: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -642,8 +665,9 @@ impl Shared {
         let mut line = msg;
         line.push(b'\n');
         self.clients.send(&line);
-        let pv = lock(&self.log_pv);
-        if let Some(pv) = pv.as_ref() {
+        // Not held across the put, whose processing may start the task anew.
+        let pv = lock(&self.log_pv).clone();
+        if let Some(pv) = pv {
             // The newline becomes the NUL, sent with the text (`:358-359`).
             *line.last_mut().expect("newline") = 0;
             let put = pv.db.put_record_field_from_ca_no_notify(
@@ -667,9 +691,11 @@ impl Shared {
 }
 
 /// C `caPutLogTask` (`caPutLogTask.c:237-338`).
-fn task(shared: Arc<Shared>) {
+fn task(shared: Arc<Shared>, stopped: Arc<AtomicBool>) {
     let queue = shared.queue.get().expect("queue made before the thread");
-    let running = || shared.config.load(Ordering::Relaxed) != CA_PUT_LOG_NONE;
+    let running = || {
+        !stopped.load(Ordering::Relaxed) && shared.config.load(Ordering::Relaxed) != CA_PUT_LOG_NONE
+    };
 
     let mut first = None;
     while running() {
@@ -719,7 +745,9 @@ impl Task {
                 overflow: AtomicBool::new(false),
                 total_count: AtomicI32::new(0),
                 log_pv: Mutex::new(None),
-                thread: Mutex::new(None),
+                worker: Mutex::new(None),
+                workers: WorkerLine::new(),
+                last_ended: Mutex::new(Arc::new(OnceLock::from(()))),
             }),
         }
     }
@@ -765,11 +793,11 @@ impl Task {
                 if addr.char_view {
                     field.push('$');
                 }
-                Some(LogPv {
+                Some(Arc::new(LogPv {
                     db: db.clone(),
                     record: addr.record.as_bytes().to_vec(),
                     field,
-                })
+                }))
             }
             Some(_) => {
                 errlog_sev_printf(
@@ -789,22 +817,31 @@ impl Task {
         };
         s.burst_timeout.store(timeout.to_bits(), Ordering::Relaxed);
 
-        let mut thread = lock(&s.thread);
-        if thread.as_ref().is_some_and(|t| !t.is_finished()) {
+        let mut worker = lock(&s.worker);
+        if worker.as_ref().is_some_and(|w| !w.thread.is_finished()) {
             if debug() {
                 errlog_sev_printf(ErrlogSevEnum::Info, "caPutLog: task already running\n");
             }
             return CA_PUT_LOG_SUCCESS;
         }
-        let worker = Arc::clone(s);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (shared, told) = (Arc::clone(s), Arc::clone(&stopped));
+        let ended = Arc::new(OnceLock::new());
+        let mut last_ended = lock(&s.last_ended);
+        let (before, ends) = (Arc::clone(&last_ended), Ends(Arc::clone(&ended)));
         match epics_libcom_rs::runtime::task::spawn_dedicated_thread(
             "caPutLog".to_string(),
             epics_libcom_rs::runtime::task::ThreadPriority::Low,
             epics_libcom_rs::runtime::task::StackSizeClass::Small,
-            move || task(worker),
+            s.workers.worker(move || {
+                let _ends = ends;
+                before.wait();
+                task(shared, told)
+            }),
         ) {
-            Ok(handle) => {
-                *thread = Some(handle);
+            Ok(thread) => {
+                *worker = Some(Worker { stopped, thread });
+                *last_ended = ended;
                 CA_PUT_LOG_SUCCESS
             }
             Err(_) => {
@@ -819,9 +856,10 @@ impl Task {
     pub fn stop(&self) {
         self.shared.config.store(CA_PUT_LOG_NONE, Ordering::Relaxed);
         epics_println!("waiting for caPutLogTask to terminate");
-        let thread = lock(&self.shared.thread).take();
-        if let Some(thread) = thread {
-            let _ = thread.join();
+        let worker = lock(&self.shared.worker).take();
+        if let Some(Worker { stopped, thread }) = worker {
+            stopped.store(true, Ordering::Relaxed);
+            let _ = self.shared.workers.join(thread);
         }
     }
 
@@ -891,9 +929,9 @@ impl Task {
 
     /// Whether the `caPutLog` thread is running.
     pub fn is_running(&self) -> bool {
-        lock(&self.shared.thread)
+        lock(&self.shared.worker)
             .as_ref()
-            .is_some_and(|t| !t.is_finished())
+            .is_some_and(|w| !w.thread.is_finished())
     }
 }
 
@@ -1339,6 +1377,252 @@ mod tests {
             .copied()
             .collect::<Vec<_>>();
         assert_eq!(text, b"T h u REC new=2.5 old=1");
+    }
+
+    /// A started task whose log PV's processing calls `on_put` with it and
+    /// its database. The PV's processing runs on the `caPutLog` thread.
+    async fn task_whose_log_pv_calls(
+        on_put: impl Fn(&Task, &PvDatabase) + Send + Sync + 'static,
+    ) -> (Arc<Task>, Arc<PvDatabase>) {
+        let clients: &'static Clients = Box::leak(Box::new(Clients::new()));
+        let task = Arc::new(Task::new(clients));
+        let ioc = Arc::new(std::sync::OnceLock::<Arc<PvDatabase>>::new());
+        let (called, its_ioc) = (Arc::clone(&task), Arc::clone(&ioc));
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .register_subroutine("onPut", move |_| {
+                on_put(&called, its_ioc.get().expect("started after"));
+                Ok(0)
+            })
+            .db_string(
+                r#"record(waveform, "CPL:LOG") {
+                       field(FTVL, "CHAR") field(NELM, "256") field(FLNK, "CPL:SUB")
+                   }
+                   record(sub, "CPL:SUB") { field(SNAM, "onPut") }"#,
+                &Default::default(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.acf().store(Some(Arc::new(
+            epics_base_rs::server::access_security::parse_acf(
+                "ASG(DEFAULT) { RULE(1, WRITE, TRAPWRITE) }",
+            )
+            .unwrap(),
+        )));
+        let _ = ioc.set(db.clone());
+        let starter = Arc::clone(&task);
+        let db2 = db.clone();
+        let status = std::thread::spawn(move || starter.start(CA_PUT_LOG_ALL, 0.01, &db2))
+            .join()
+            .unwrap();
+        assert_eq!(status, CA_PUT_LOG_SUCCESS);
+        (task, db)
+    }
+
+    /// The log PV's processing may exit the IOC, this stop with it.
+    #[epics_base_rs::epics_test]
+    async fn the_log_pvs_processing_stops_the_task() {
+        if own_process::rerun_with_env(&[("EPICS_AS_PUT_LOG_PV", Some("CPL:LOG"))]) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (task, _db) = task_whose_log_pv_calls(move |task, _| {
+            task.stop();
+            let _ = tx.send(());
+        })
+        .await;
+        task.send(put("REC", DbfCode::Double, double(1.0), double(2.5)));
+        rx.recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the stop returned to the record");
+    }
+
+    /// `caPutLogReconf` from the log PV's processing returns to it.
+    #[epics_base_rs::epics_test]
+    async fn the_log_pvs_processing_reconfigures_the_task() {
+        if own_process::rerun_with_env(&[("EPICS_AS_PUT_LOG_PV", Some("CPL:LOG"))]) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (task, _db) = task_whose_log_pv_calls(move |task, db| {
+            let _ = tx.send(task.start(CA_PUT_LOG_ALL, 0.01, db));
+        })
+        .await;
+        task.send(put("REC", DbfCode::Double, double(1.0), double(2.5)));
+        assert_eq!(
+            rx.recv_timeout(fact_budget::FACT_BUDGET),
+            Ok(CA_PUT_LOG_SUCCESS)
+        );
+    }
+
+    /// Boundary: stopped and started before the processing returns. The
+    /// stopped thread ends, and the new one logs the next put.
+    #[epics_base_rs::epics_test]
+    async fn the_log_pvs_processing_restarts_the_task() {
+        if own_process::rerun_with_env(&[("EPICS_AS_PUT_LOG_PV", Some("CPL:LOG"))]) {
+            return;
+        }
+        let (exited, exits) = std::sync::mpsc::channel();
+        epics_libcom_rs::runtime::log::errlog_add_listener(move |m| {
+            if m.contains("log task exiting") {
+                let _ = exited.send(());
+            }
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let restarted = AtomicBool::new(false);
+        let (task, _db) = task_whose_log_pv_calls(move |task, db| {
+            if !restarted.swap(true, Ordering::Relaxed) {
+                task.stop();
+                assert_eq!(task.start(CA_PUT_LOG_ALL, 0.01, db), CA_PUT_LOG_SUCCESS);
+            }
+            let _ = tx.send(());
+        })
+        .await;
+        task.send(put("REC", DbfCode::Double, double(1.0), double(2.5)));
+        rx.recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the restart returned to the record");
+        exits
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the stopped thread ended");
+        task.send(put("REC", DbfCode::Double, double(2.5), double(3.5)));
+        rx.recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the new thread logs the next put");
+    }
+
+    /// A second task, for a test to let time pass by: what it writes takes
+    /// at least a burst timeout a line.
+    async fn another_task() -> (impl Fn() + Send + Sync, Arc<PvDatabase>) {
+        let (tx, written) = std::sync::mpsc::channel();
+        let written = Mutex::new(written);
+        let (task, db) = task_whose_log_pv_calls(move |_, _| {
+            let _ = tx.send(());
+        })
+        .await;
+        let writes_20_lines = move || {
+            for _ in 0..20 {
+                task.send(put("REC", DbfCode::Double, double(1.0), double(2.5)));
+                lock(&written)
+                    .recv_timeout(fact_budget::FACT_BUDGET)
+                    .expect("the other task writes");
+            }
+        };
+        (writes_20_lines, db)
+    }
+
+    /// Boundary: the same with the new thread stopped too before the
+    /// processing returns, when it has had time to want the log PV.
+    #[epics_base_rs::epics_test]
+    async fn the_log_pvs_processing_stops_the_task_it_restarted() {
+        if own_process::rerun_with_env(&[("EPICS_AS_PUT_LOG_PV", Some("CPL:LOG"))]) {
+            return;
+        }
+        let (another_writes, _another_db) = another_task().await;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (task, _db) = task_whose_log_pv_calls(move |task, db| {
+            task.stop();
+            assert_eq!(task.start(CA_PUT_LOG_ALL, 0.01, db), CA_PUT_LOG_SUCCESS);
+            task.send(put("REC", DbfCode::Double, double(2.5), double(3.5)));
+            another_writes();
+            task.stop();
+            let _ = tx.send(());
+        })
+        .await;
+        task.send(put("REC", DbfCode::Double, double(1.0), double(2.5)));
+        rx.recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the second stop returned to the record");
+    }
+
+    /// Boundary: a start beside a stop that is still waiting for its worker.
+    /// The one started takes no put before that worker has written its last
+    /// line.
+    #[epics_base_rs::epics_test]
+    async fn a_task_started_beside_a_stop_writes_after_the_one_stopped() {
+        if own_process::rerun_with_env(&[("EPICS_AS_PUT_LOG_PV", Some("CPL:LOG"))]) {
+            return;
+        }
+        let (tx, first) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let (task, db) = task_whose_log_pv_calls(move |_, _| {
+            let _ = tx.send(());
+            let _ = lock(&wait).recv();
+        })
+        .await;
+        let (another_writes, _another_db) = another_task().await;
+        task.send(put("REC", DbfCode::Double, double(1.0), double(2.5)));
+        first
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the first line is written");
+
+        let stopper = Arc::clone(&task);
+        let stop = std::thread::spawn(move || stopper.stop());
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while lock(&task.shared.worker).is_some() {
+            assert!(std::time::Instant::now() < deadline, "never stopped");
+            std::thread::yield_now();
+        }
+        let queue = task.shared.queue.get().expect("started");
+        let next = || put("REC", DbfCode::Double, double(2.5), double(3.5));
+        while queue.try_send(next()).is_ok() {}
+        let starter = Arc::clone(&task);
+        let status = std::thread::spawn(move || starter.start(CA_PUT_LOG_ALL, 0.01, &db))
+            .join()
+            .unwrap();
+        assert_eq!(status, CA_PUT_LOG_SUCCESS);
+        another_writes();
+        assert!(queue.try_send(next()).is_err(), "a put was taken");
+
+        drop(go);
+        stop.join().unwrap();
+        first
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the one started writes");
+    }
+
+    /// Boundary: a third start beside two stops. The second worker, told to
+    /// stop before it had its turn, has it before the third, which runs on.
+    #[epics_base_rs::epics_test]
+    async fn a_stop_does_not_wait_for_a_worker_started_after_it() {
+        if own_process::rerun_with_env(&[("EPICS_AS_PUT_LOG_PV", Some("CPL:LOG"))]) {
+            return;
+        }
+        let (tx, first) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let (task, db) = task_whose_log_pv_calls(move |_, _| {
+            let _ = tx.send(());
+            let _ = lock(&wait).recv();
+        })
+        .await;
+        task.send(put("REC", DbfCode::Double, double(1.0), double(2.5)));
+        first
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the first line is written");
+        let stopped = || {
+            let (tx, stopped) = std::sync::mpsc::channel();
+            let stopper = Arc::clone(&task);
+            std::thread::spawn(move || {
+                stopper.stop();
+                let _ = tx.send(());
+            });
+            let deadline =
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while lock(&task.shared.worker).is_some() {
+                assert!(std::time::Instant::now() < deadline, "never stopped");
+                std::thread::yield_now();
+            }
+            stopped
+        };
+        let one = stopped();
+        assert_eq!(task.start(CA_PUT_LOG_ALL, 0.01, &db), CA_PUT_LOG_SUCCESS);
+        let two = stopped();
+        assert_eq!(task.start(CA_PUT_LOG_ALL, 0.01, &db), CA_PUT_LOG_SUCCESS);
+        drop(go);
+        for stop in [one, two] {
+            stop.recv_timeout(fact_budget::FACT_BUDGET)
+                .expect("the stop returned");
+        }
+        assert!(task.is_running());
     }
 
     /// `dbPutField(pcaPutLogPV, DBR_CHAR, msg, len+1)` (`caPutLogTask.c:358`)

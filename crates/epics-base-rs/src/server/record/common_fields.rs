@@ -78,24 +78,35 @@ pub enum StampMode {
     FromTsel,
 }
 
-/// `TSE`, whether `TSEL` is a link, and the [`StampMode`] they decide, as
-/// one field whose own fields are private, so that only
-/// [`CommonFields::set_tse`] and [`CommonFields::set_tsel_link`] write them
-/// and each write recomputes the mode.
+/// `TSE`, what `TSEL` is, and the [`StampMode`] they decide, as one field
+/// whose own fields are private, so that only [`CommonFields::set_tse`],
+/// [`CommonFields::set_tsel_link`] and [`CommonFields::set_tsel_is_time`]
+/// write them and each write that can change the mode recomputes it.
 #[derive(Clone, Copy, Debug)]
 pub struct Stamp {
     tse: i16,
-    tsel_link: bool,
+    tsel: Tsel,
     mode: StampMode,
 }
 
+/// What `recGblGetTimeStampSimm` asks of `prec->tsel` (`recGbl.c:315-316`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tsel {
+    /// `dbLinkIsConstant`.
+    Constant,
+    /// A link that loads `TSE`.
+    Tse,
+    /// `DBLINK_FLAG_TSELisTIME`: a link whose source lends its time.
+    Time,
+}
+
 impl StampMode {
-    fn of(tse: i16, tsel_link: bool) -> Self {
-        match (tsel_link, tse) {
-            (true, _) => StampMode::FromTsel,
-            (false, 0) => StampMode::Plain,
-            (false, super::EPICS_TIME_EVENT_DEVICE_TIME) => StampMode::DeviceTime,
-            (false, _) => StampMode::Event,
+    fn of(tse: i16, tsel: Tsel) -> Self {
+        match (tsel, tse) {
+            (Tsel::Tse | Tsel::Time, _) => StampMode::FromTsel,
+            (Tsel::Constant, 0) => StampMode::Plain,
+            (Tsel::Constant, super::EPICS_TIME_EVENT_DEVICE_TIME) => StampMode::DeviceTime,
+            (Tsel::Constant, _) => StampMode::Event,
         }
     }
 }
@@ -244,15 +255,6 @@ pub struct CommonFields {
     pub phas: i16,
     pub prio: i16,
     pub ackt: bool,
-    /// Access security level. C `dbCommon.ASL`
-    /// (0 or 1, default 0). Compared against `RULE(N, …)` levels
-    /// in [`crate::server::access_security::AccessSecurityConfig::check_access_method`] —
-    /// a rule with `RULE(M, …)` only applies when `ASL ≤ M`. The
-    /// earlier code hard-coded ASL=0 at every ACF call site
-    /// (CA tcp.rs, PVA native_source GET/PUT/MONITOR), so every
-    /// `RULE(N>0, WRITE)` was always considered "applicable" and
-    /// the per-record ASL gate was silently inert.
-    pub asl: u8,
     // DISP — disable putfield from CA. `DBF_UCHAR` in `dbCommon.dbd`: C
     // stores the raw put byte and serves it SIGNED as `DBR_CHAR`
     // (`caput DISP 255` → `caget` = -1). Raw `u8` like [`Self::tpro`];
@@ -387,14 +389,33 @@ impl CommonFields {
     #[inline(always)]
     pub fn set_tse(&mut self, tse: i16) {
         self.stamp.tse = tse;
-        self.stamp.mode = StampMode::of(tse, self.stamp.tsel_link);
+        self.stamp.mode = StampMode::of(tse, self.stamp.tsel);
     }
 
     /// Record whether `TSEL` is a link rather than a constant
     /// (`recGbl.c:315` `!dbLinkIsConstant`), on every install of its parse.
+    /// A link installed over a link stays a time link, as C's flag outlives
+    /// `dbInitLink`'s change of the link.
     pub(crate) fn set_tsel_link(&mut self, is_link: bool) {
-        self.stamp.tsel_link = is_link;
-        self.stamp.mode = StampMode::of(self.stamp.tse, is_link);
+        self.stamp.tsel = match (is_link, self.stamp.tsel) {
+            (false, _) => Tsel::Constant,
+            (true, Tsel::Time) => Tsel::Time,
+            (true, _) => Tsel::Tse,
+        };
+        self.stamp.mode = StampMode::of(self.stamp.tse, self.stamp.tsel);
+    }
+
+    /// C `dbAddLink`'s and `TSEL_modified`'s write of
+    /// `DBLINK_FLAG_TSELisTIME` (`dbLink.c:85`, `:153`), for the text
+    /// just installed.
+    pub(crate) fn set_tsel_is_time(&mut self, is_time: bool) {
+        if self.stamp.tsel != Tsel::Constant {
+            self.stamp.tsel = if is_time { Tsel::Time } else { Tsel::Tse };
+        }
+    }
+
+    pub(crate) fn tsel_is_time(&self) -> bool {
+        self.stamp.tsel == Tsel::Time
     }
 
     /// The callback band this record's `PRIO` selects — C
@@ -446,12 +467,11 @@ impl Default for CommonFields {
             time_last: TimeLast::default(),
             stamp: Stamp {
                 tse: 0,
-                tsel_link: false,
+                tsel: Tsel::Constant,
                 mode: StampMode::Plain,
             },
             utag: 0,
             analog_alarm: None,
-            asl: 0,
             phas: 0,
             prio: 0,
             disv: 1,
@@ -499,5 +519,26 @@ mod stamp_mode_tests {
             c.set_tsel_link(false);
             assert_eq!(c.stamp_mode(), mode, "TSE {tse}");
         }
+    }
+
+    #[test]
+    fn a_time_link_stays_one_until_a_put_or_a_constant() {
+        let mut c = CommonFields::default();
+        c.set_tsel_is_time(true);
+        assert!(!c.tsel_is_time(), "a constant has no flag");
+        c.set_tsel_link(true);
+        assert!(!c.tsel_is_time());
+        c.set_tsel_is_time(true);
+        assert!(c.tsel_is_time());
+        assert_eq!(c.stamp_mode(), StampMode::FromTsel);
+        // iocInit's DB link that becomes a CA link.
+        c.set_tsel_link(true);
+        assert!(c.tsel_is_time());
+        c.set_tsel_is_time(false);
+        assert!(!c.tsel_is_time());
+        c.set_tsel_is_time(true);
+        c.set_tsel_link(false);
+        assert!(!c.tsel_is_time());
+        assert_eq!(c.stamp_mode(), StampMode::Plain);
     }
 }

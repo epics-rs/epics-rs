@@ -52,7 +52,7 @@ use crate::proto::PvaHeader;
 use crate::pvdata::FieldDesc;
 use crate::pvdata::monitor_squash::{MonitorBody, Squashed, squash_monitor_bodies};
 
-use super::channel::{Channel, ClientThread};
+use super::channel::{Channel, ClientThread, ThreadWork};
 
 /// Offset of the MONITOR body (`changed | value | overrun`) inside an
 /// application frame payload: `ioid` (4) + `subcmd` (1).
@@ -258,17 +258,17 @@ enum Next {
     Cancelled,
 }
 
-/// Bounded, tail-squashing backlog for one MONITOR IOID.
+/// Bounded, tail-squashing backlog for one MONITOR IOID. Its fence is held by
+/// its two ends, not here: the fence holds the backlogs it has entries for.
 pub(crate) struct MonitorBacklog {
     inner: Mutex<Inner>,
     /// Wakes the cycle's task while it waits for the INIT reply.
     notify: Notify,
     step: Mutex<Option<Box<dyn Deliver>>>,
-    fence: Arc<DeliveryFence>,
 }
 
 impl MonitorBacklog {
-    fn new(limit: usize, pipeline: bool, fence: &Arc<DeliveryFence>) -> Self {
+    fn new(limit: usize, pipeline: bool) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 q: VecDeque::new(),
@@ -280,7 +280,6 @@ impl MonitorBacklog {
             }),
             notify: Notify::new(),
             step: Mutex::new(None),
-            fence: Arc::clone(fence),
         }
     }
 
@@ -300,14 +299,14 @@ impl MonitorBacklog {
     /// frames all take places of their own: pvxs hands each update to its
     /// callback as it routes it (`clientmon.cpp:756`), so only a consumer
     /// still busy with earlier updates is behind.
-    fn push(self: &Arc<Self>, frame: Frame) {
+    fn push(self: &Arc<Self>, frame: Frame, fence: &DeliveryFence) {
         let mut g = self.inner.lock();
         if !matches!(g.life, Life::Open) {
             return;
         }
         match g.taker {
             Taker::Fence => {
-                let mut ready = self.fence.ready.lock();
+                let mut ready = fence.ready.lock();
                 if g.push(frame, ready.parked.is_some()) {
                     ready.append(Arc::clone(self));
                 }
@@ -331,7 +330,7 @@ impl MonitorBacklog {
 
     /// End of stream: the cycle's next [`Self::recv`] returns `None`, or,
     /// once a step is attached, the step is told after what is queued.
-    fn close(self: &Arc<Self>) {
+    fn close(self: &Arc<Self>, fence: &DeliveryFence) {
         let mut g = self.inner.lock();
         if !matches!(g.life, Life::Open) {
             return;
@@ -339,9 +338,9 @@ impl MonitorBacklog {
         g.life = Life::Closed;
         match g.taker {
             Taker::Fence => {
-                self.fence.append(Arc::clone(self));
+                fence.append(Arc::clone(self));
                 drop(g);
-                self.fence.flush();
+                fence.flush();
             }
             Taker::Cycle => {
                 drop(g);
@@ -353,7 +352,7 @@ impl MonitorBacklog {
     /// The subscriber stopped: what is queued is discarded, and the step is
     /// told after the frame the fence may be handing it now, so no update of
     /// the cycle reaches the subscriber after the end.
-    fn cancel(self: &Arc<Self>) {
+    fn cancel(self: &Arc<Self>, fence: &DeliveryFence) {
         let queued = {
             let mut g = self.inner.lock();
             if !matches!(g.life, Life::Open | Life::Closed) {
@@ -363,13 +362,13 @@ impl MonitorBacklog {
             let queued = std::mem::take(&mut g.q);
             g.publish_depth();
             match g.taker {
-                Taker::Fence => self.fence.append(Arc::clone(self)),
+                Taker::Fence => fence.append(Arc::clone(self)),
                 Taker::Cycle => self.notify.notify_one(),
             }
             queued
         };
         drop(queued);
-        self.fence.flush();
+        fence.flush();
     }
 
     /// The cycle is gone: what it never took, and what arrives later, is
@@ -391,18 +390,18 @@ impl MonitorBacklog {
     /// From now on the circuit's fence hands this backlog's frames to `step`,
     /// those already queued first. Called before START, so no update can have
     /// arrived for the cycle's task to take.
-    fn attach(self: &Arc<Self>, step: Box<dyn Deliver>) {
+    fn attach(self: &Arc<Self>, step: Box<dyn Deliver>, fence: &DeliveryFence) {
         *self.step.lock() = Some(step);
         let mut g = self.inner.lock();
         g.taker = Taker::Fence;
         for _ in 0..g.q.len() {
-            self.fence.append(Arc::clone(self));
+            fence.append(Arc::clone(self));
         }
         if matches!(g.life, Life::Closed) {
-            self.fence.append(Arc::clone(self));
+            fence.append(Arc::clone(self));
         }
         drop(g);
-        self.fence.flush();
+        fence.flush();
     }
 
     /// One ready entry: the oldest frame, handed to the step.
@@ -488,7 +487,10 @@ impl MonitorBacklog {
 /// backlog, so a slot removal — `unregister_ioid`, the channel-destroy
 /// sweep, or the circuit's end (`ServerConn::close` or its reader's exit) —
 /// ends the consumer exactly as dropping an `mpsc::UnboundedSender` did.
-pub(crate) struct MonitorSink(Arc<MonitorBacklog>);
+pub(crate) struct MonitorSink {
+    backlog: Arc<MonitorBacklog>,
+    fence: Arc<DeliveryFence>,
+}
 
 impl MonitorSink {
     /// A backlog whose frames `fence`, its circuit's, hands on once a step
@@ -498,42 +500,50 @@ impl MonitorSink {
         pipeline: bool,
         fence: &Arc<DeliveryFence>,
     ) -> (Self, MonitorStream) {
-        let q = Arc::new(MonitorBacklog::new(limit, pipeline, fence));
-        (Self(q.clone()), MonitorStream(q))
+        let backlog = Arc::new(MonitorBacklog::new(limit, pipeline));
+        let stream = MonitorStream {
+            backlog: Arc::clone(&backlog),
+            fence: Arc::clone(fence),
+        };
+        let fence = Arc::clone(fence);
+        (Self { backlog, fence }, stream)
     }
 
     pub(crate) fn push(&self, frame: Frame) {
-        self.0.push(frame);
+        self.backlog.push(frame, &self.fence);
     }
 }
 
 impl Drop for MonitorSink {
     fn drop(&mut self) {
-        self.0.close();
+        self.backlog.close(&self.fence);
     }
 }
 
 /// Consumer handle, owned by the subscription's cycle. Dropping it abandons
 /// the backlog, so a cycle that ends on any path leaves no step running and
 /// nothing queued for a reply to wait on.
-pub(crate) struct MonitorStream(Arc<MonitorBacklog>);
+pub(crate) struct MonitorStream {
+    backlog: Arc<MonitorBacklog>,
+    fence: Arc<DeliveryFence>,
+}
 
 impl MonitorStream {
     /// See [`MonitorBacklog::attach`]; `on` runs the circuit's fence, if it
     /// is not running yet.
     pub(crate) fn attach(&self, step: Box<dyn Deliver>, on: &DeliveryTask) {
-        on.run_fence(&self.0.fence);
-        self.0.attach(step);
+        on.run_fence(&self.fence);
+        self.backlog.attach(step, &self.fence);
     }
 
     /// See [`MonitorBacklog::cancel`].
     pub(crate) fn cancel(&self) {
-        self.0.cancel();
+        self.backlog.cancel(&self.fence);
     }
 
     #[cfg(test)]
     pub(crate) fn attach_unrun(&self, step: Box<dyn Deliver>) {
-        self.0.attach(step);
+        self.backlog.attach(step, &self.fence);
     }
 }
 
@@ -541,13 +551,13 @@ impl std::ops::Deref for MonitorStream {
     type Target = MonitorBacklog;
 
     fn deref(&self) -> &MonitorBacklog {
-        &self.0
+        &self.backlog
     }
 }
 
 impl Drop for MonitorStream {
     fn drop(&mut self) {
-        self.0.abandon();
+        self.backlog.abandon();
     }
 }
 
@@ -591,10 +601,8 @@ impl DeliveryTask {
         if std::mem::replace(&mut fence.ready.lock().started, true) {
             return;
         }
-        drop(
-            self.thread
-                .spawn(&self.reactor, deliver_ready(Arc::downgrade(fence))),
-        );
+        let task = deliver_ready(Arc::downgrade(fence), self.thread.work());
+        drop(self.thread.spawn_unawaited(&self.reactor, task));
     }
 }
 
@@ -687,11 +695,16 @@ impl DeliveryFence {
     /// One poll of the task: the entries appended so far handed on, then the
     /// task parked, or queued again behind the thread's other tasks when the
     /// reader appended more meanwhile.
-    fn hand_on_once(&self, batch: &mut VecDeque<Arc<MonitorBacklog>>, cx: &mut Context<'_>) {
+    fn hand_on_once(
+        &self,
+        batch: &mut VecDeque<Arc<MonitorBacklog>>,
+        work: &ThreadWork,
+        cx: &mut Context<'_>,
+    ) {
         if self.take(batch, cx).is_pending() {
             return;
         }
-        self.hand_on(batch);
+        self.hand_on(batch, work);
         let mut r = self.ready.lock();
         if r.entries.is_empty() {
             r.parked = Some(cx.waker().clone());
@@ -701,9 +714,10 @@ impl DeliveryFence {
         }
     }
 
-    fn hand_on(&self, batch: &mut VecDeque<Arc<MonitorBacklog>>) {
+    fn hand_on(&self, batch: &mut VecDeque<Arc<MonitorBacklog>>, work: &ThreadWork) {
         for backlog in batch.drain(..) {
             backlog.hand_on();
+            work.callback_returned();
             let handed = self.handed.fetch_add(1, Ordering::SeqCst) + 1;
             if handed >= self.awaited.load(Ordering::SeqCst) {
                 self.awaited.store(u64::MAX, Ordering::SeqCst);
@@ -716,7 +730,7 @@ impl DeliveryFence {
     #[cfg(test)]
     pub(crate) fn hand_on_ready(&self) {
         let mut batch = std::mem::take(&mut self.ready.lock().entries);
-        self.hand_on(&mut batch);
+        self.hand_on(&mut batch, &ThreadWork::default());
     }
 }
 
@@ -729,11 +743,11 @@ impl Drop for DeliveryFence {
     }
 }
 
-async fn deliver_ready(fence: Weak<DeliveryFence>) {
+async fn deliver_ready(fence: Weak<DeliveryFence>, work: Arc<ThreadWork>) {
     let mut batch = VecDeque::new();
     std::future::poll_fn(|cx| match fence.upgrade() {
         Some(f) => {
-            f.hand_on_once(&mut batch, cx);
+            f.hand_on_once(&mut batch, &work, cx);
             Poll::Pending
         }
         None => Poll::Ready(()),
@@ -825,7 +839,8 @@ mod tests {
         let changed = marked_changed_bitset(&d, &paths);
         let mut body = Vec::new();
         changed.write_into(ORDER, &mut body);
-        encode_pv_field_with_bitset(&value(v.0, v.1, v.2), &d, &changed, 0, ORDER, &mut body);
+        encode_pv_field_with_bitset(&value(v.0, v.1, v.2), &d, &changed, 0, ORDER, &mut body)
+            .unwrap();
         BitSet::new().write_into(ORDER, &mut body);
         frame(0x00, body)
     }
@@ -1296,7 +1311,7 @@ mod tests {
         }
         fence.flush();
         assert!(fence.take(&mut batch, &mut cx).is_ready());
-        fence.hand_on(&mut batch);
+        fence.hand_on(&mut batch, &ThreadWork::default());
         assert_eq!(log.taken(), ["q 100", "q 200", "q 300", "q 400", "q 500"]);
         assert_eq!(q.counters().0, 0);
     }
@@ -1319,7 +1334,7 @@ mod tests {
             sink.push(data(&["a"], (i, 0, 0)));
         }
         assert_eq!(q.counters(), (3, 2, 2));
-        fence.hand_on(&mut batch);
+        fence.hand_on(&mut batch, &ThreadWork::default());
         fence.hand_on_ready();
         assert_eq!(log.taken(), ["q 100", "q 500"]);
     }
@@ -1366,17 +1381,44 @@ mod tests {
             .expect("the other circuit's update is handed on");
         assert_eq!(log.taken(), ["q 200"]);
 
-        let (synced_tx, synced) = tokio::sync::oneshot::channel();
-        let closing = Arc::clone(&pool);
-        std::thread::spawn(move || {
-            closing.sync_callbacks();
-            let _ = synced_tx.send(());
-        });
-        epics_base_rs::runtime::task::timeout(FACT_BUDGET, synced)
-            .await
-            .expect("the close's sync returns")
-            .expect("synced");
+        drop(on.thread.spawn(&on.reactor, async {}));
+        assert!(
+            pool.sync_callbacks(FACT_BUDGET),
+            "the task queued behind the saturated circuit's never ended"
+        );
         drop(refeed.lock().take());
+    }
+
+    /// The close's sync does not give up between two callbacks of one batch,
+    /// however long the batch takes.
+    #[epics_macros_rs::epics_test]
+    async fn the_sync_waits_while_a_batch_is_handed_on() {
+        use super::super::channel::PacedCallbacks;
+
+        struct Slow(Arc<PacedCallbacks>);
+        impl Deliver for Slow {
+            fn deliver(&mut self, _: &Frame) -> bool {
+                self.0.callback();
+                true
+            }
+            fn closed(&mut self) {}
+            fn cancelled(&mut self) {}
+        }
+        let pool = super::super::channel::ConnectionPool::new();
+        let on = DeliveryTask {
+            thread: pool.callbacks().expect("callback thread"),
+            reactor: crate::test_reactor(),
+        };
+        let fence = DeliveryFence::new();
+        let (sink, q) = armed_on(&fence, PacedCallbacks::COUNT, false);
+        for v in 0..PacedCallbacks::COUNT as i32 {
+            sink.push(data(&["a"], (v, 0, 0)));
+        }
+        let paced = PacedCallbacks::new();
+        q.attach(Box::new(Slow(paced.clone())), &on);
+        drop(on.thread.spawn(&on.reactor, fence.point().reached()));
+        paced.sync(&pool, "a batch of updates");
+        assert!(fence.point().is_reached());
     }
 
     /// A fence nothing holds any more ends the task waiting on it.
@@ -1393,6 +1435,37 @@ mod tests {
         );
         drop(fence);
         assert_eq!(woken.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// An entry never handed on keeps its backlog, but not its fence, however
+    /// the monitor ended: dropped, stopped, or by its slot.
+    #[test]
+    fn a_queued_entry_keeps_no_fence_once_its_monitor_is_gone() {
+        type End = fn(MonitorSink, MonitorStream);
+        let ends: [(&str, End); 3] = [
+            ("dropped", |sink, q| {
+                drop(q);
+                drop(sink);
+            }),
+            ("stopped", |sink, q| {
+                q.cancel();
+                drop(q);
+                drop(sink);
+            }),
+            ("closed", |sink, q| {
+                drop(sink);
+                drop(q);
+            }),
+        ];
+        for (how, end) in ends {
+            let fence = DeliveryFence::new();
+            let (sink, q) = armed_on(&fence, 4, false);
+            q.attach_unrun(Log::default().step("q"));
+            sink.push(data(&["a"], (1, 0, 0)));
+            end(sink, q);
+            assert!(!fence.point().is_reached(), "{how}: nothing was queued");
+            assert!(Arc::into_inner(fence).is_some(), "{how}: it is still held");
+        }
     }
 
     #[derive(Default)]

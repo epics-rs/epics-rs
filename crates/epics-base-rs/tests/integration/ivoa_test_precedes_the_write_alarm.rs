@@ -165,8 +165,9 @@ async fn the_ivoa_test_reads_the_alarm_before_the_write() {
                     Invalid::Hihi => 20.0,
                     _ => 5.0,
                 };
-                db.put_record_field_from_ca(&rec, "VAL", EpicsValue::Double(put))
+                db.put_record_field_from_ca_no_notify(&rec, "VAL", EpicsValue::Double(put))
                     .await
+                    .or_else(CaError::unless_process_status)
                     .unwrap();
                 idle(&db, &rec).await;
 

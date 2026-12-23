@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::runtime::log::{StagedLine, write_whole};
 use crate::runtime::stdio;
 use crate::server::database::PvDatabase;
+use crate::server::shutdown_signal::ApplicationSignals;
 
 /// Argument type for a command parameter.
 #[derive(Debug, Clone)]
@@ -341,6 +342,9 @@ pub struct CommandContext {
     /// me" — and a handler that reaches it sees an empty command list rather
     /// than a stale or resurrected one.
     commands: std::cell::RefCell<std::sync::Weak<std::sync::RwLock<CommandRegistry>>>,
+    /// The `IocApplication` this shell is one of, by its signals: it runs no
+    /// further line once they end the IOC.
+    application: std::cell::RefCell<Option<Arc<ApplicationSignals>>>,
 }
 
 impl CommandContext {
@@ -348,10 +352,19 @@ impl CommandContext {
         Self {
             db,
             bridge,
-            console_out: std::cell::RefCell::new(Box::new(std::io::stdout())),
+            console_out: std::cell::RefCell::new(Box::new(crate::runtime::stdio::ProcessStdout)),
             console_err: std::cell::RefCell::new(Box::new(crate::runtime::log::StagedStderr)),
             commands: std::cell::RefCell::new(std::sync::Weak::new()),
+            application: std::cell::RefCell::new(None),
         }
+    }
+
+    pub(super) fn application(&self) -> Option<Arc<ApplicationSignals>> {
+        self.application.borrow().clone()
+    }
+
+    pub(super) fn set_application(&self, application: Option<Arc<ApplicationSignals>>) {
+        *self.application.borrow_mut() = application;
     }
 
     /// Attach the shell's live command table, so `registryDump` can print

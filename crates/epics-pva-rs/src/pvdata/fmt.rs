@@ -30,6 +30,7 @@
 
 use epics_libcom_rs::cfmt::CFloat;
 
+use super::own_type::nearest_element_type;
 use super::scalar::{ScalarType, ScalarValue};
 use super::structure::{PvField, PvStructure, UnionItem, VariantValue};
 use super::typed_array::TypedScalarArray;
@@ -216,9 +217,9 @@ fn show(f: &PvField, member: &str, level: usize, limit: usize, out: &mut String)
             out.push('\n');
         }
         PvField::ScalarArray(items) => {
-            match items.first() {
-                Some(first) => {
-                    out.push_str(scalar_type_name(first.scalar_type()));
+            match nearest_element_type(items) {
+                Some(element) => {
+                    out.push_str(scalar_type_name(element));
                     out.push_str("[]");
                 }
                 // No element, hence no type — see `render_value`.

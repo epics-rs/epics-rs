@@ -4,8 +4,10 @@
 //! deltas and `pvRequest` selectors.
 
 use std::fmt;
+use std::sync::Arc;
 
 use super::scalar::ScalarType;
+use super::structure::{PvField, VariantValue};
 
 /// Description of a field's type (introspection only — no values).
 ///
@@ -41,46 +43,69 @@ pub enum FieldDesc {
     VariantArray,
 }
 
-/// The members of a structure (or of a structure array's element), with
-/// the number of `BitSet` positions a structure of these members spans —
-/// its own bit plus every descendant's, pvxs `FieldDesc::size()`. The count
-/// is taken once here and the list cannot be changed afterwards, so it can
-/// never disagree with the members.
+/// The members of a structure (or of a structure array's element), shared:
+/// a clone copies no member. Beside the list it keeps the number of `BitSet`
+/// positions a structure of these members spans — its own bit plus every
+/// descendant's, pvxs `FieldDesc::size()`. It is taken once here and the list
+/// cannot be changed afterwards, so it can never disagree with the members.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StructFields {
-    fields: Vec<(String, FieldDesc)>,
+    /// `None` when there are no members, so an empty structure allocates
+    /// nothing.
+    fields: Option<Arc<[(String, FieldDesc)]>>,
     bits: usize,
 }
 
 impl StructFields {
     pub fn into_vec(self) -> Vec<(String, FieldDesc)> {
-        self.fields
+        self.to_vec()
+    }
+
+    /// [`FieldDesc::value_bytes`] of a structure `struct_id` of these members.
+    /// Reads every member, so it is asked for only where it is charged.
+    pub(crate) fn value_bytes(&self, struct_id: &str) -> usize {
+        self.iter().fold(struct_id.len(), |sum, (name, c)| {
+            sum.saturating_add(size_of::<(String, PvField)>())
+                .saturating_add(name.len())
+                .saturating_add(c.value_bytes())
+        })
     }
 }
 
 impl Default for StructFields {
     fn default() -> Self {
-        Vec::new().into()
+        Self {
+            fields: None,
+            bits: 1,
+        }
     }
 }
 
 impl From<Vec<(String, FieldDesc)>> for StructFields {
     fn from(fields: Vec<(String, FieldDesc)>) -> Self {
-        let bits = 1 + fields.iter().map(|(_, c)| c.total_bits()).sum::<usize>();
-        Self { fields, bits }
+        fields.into_iter().collect()
     }
 }
 
 impl FromIterator<(String, FieldDesc)> for StructFields {
     fn from_iter<I: IntoIterator<Item = (String, FieldDesc)>>(iter: I) -> Self {
-        Vec::from_iter(iter).into()
+        let iter = iter.into_iter();
+        if iter.size_hint().1 == Some(0) {
+            return Self::default();
+        }
+        let fields: Arc<[_]> = iter.collect();
+        let bits = 1 + fields.iter().map(|(_, c)| c.total_bits()).sum::<usize>();
+        Self {
+            fields: (!fields.is_empty()).then_some(fields),
+            bits,
+        }
     }
 }
 
 impl std::ops::Deref for StructFields {
     type Target = [(String, FieldDesc)];
     fn deref(&self) -> &Self::Target {
-        &self.fields
+        self.fields.as_deref().unwrap_or_default()
     }
 }
 
@@ -88,7 +113,7 @@ impl<'a> IntoIterator for &'a StructFields {
     type Item = &'a (String, FieldDesc);
     type IntoIter = std::slice::Iter<'a, (String, FieldDesc)>;
     fn into_iter(self) -> Self::IntoIter {
-        self.fields.iter()
+        self.iter()
     }
 }
 
@@ -96,7 +121,7 @@ impl IntoIterator for StructFields {
     type Item = (String, FieldDesc);
     type IntoIter = std::vec::IntoIter<(String, FieldDesc)>;
     fn into_iter(self) -> Self::IntoIter {
-        self.fields.into_iter()
+        self.into_vec().into_iter()
     }
 }
 
@@ -140,6 +165,18 @@ impl FieldDesc {
         }
     }
 
+    /// Heap memory a value of this type takes before anything variable in it
+    /// (array elements, string bytes, a union's or variant's content) is
+    /// filled in.
+    pub(crate) fn value_bytes(&self) -> usize {
+        match self {
+            FieldDesc::Structure { struct_id, fields } => fields.value_bytes(struct_id),
+            FieldDesc::Union { .. } => size_of::<PvField>(),
+            FieldDesc::Variant => size_of::<VariantValue>(),
+            _ => 0,
+        }
+    }
+
     /// Resolve a dotted field path (e.g. `"alarm.severity"`) to the bit index
     /// it occupies in a monitor `BitSet`. Returns `None` if any path segment
     /// is missing or the root descriptor is not a structure.
@@ -153,25 +190,32 @@ impl FieldDesc {
     /// bit. Returns `None` for a missing segment; the empty path is the
     /// root's full span.
     pub(crate) fn bit_span_for_path(&self, path: &str) -> Option<(usize, usize)> {
+        let names = (!path.is_empty()).then(|| path.split('.'));
+        self.bit_span_of(names.into_iter().flatten())
+    }
+
+    /// [`Self::bit_span_for_path`] of the member each of `names` leads to.
+    pub(crate) fn bit_span_of<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Option<(usize, usize)> {
         let mut desc = self;
         let mut base = 0;
-        if !path.is_empty() {
-            for head in path.split('.') {
-                let FieldDesc::Structure { fields, .. } = desc else {
-                    return None;
-                };
-                let mut offset = base + 1;
-                let mut found = None;
-                for (name, child) in fields {
-                    if name == head {
-                        found = Some(child);
-                        break;
-                    }
-                    offset += child.total_bits();
+        for head in names {
+            let FieldDesc::Structure { fields, .. } = desc else {
+                return None;
+            };
+            let mut offset = base + 1;
+            let mut found = None;
+            for (name, child) in fields {
+                if name == head {
+                    found = Some(child);
+                    break;
                 }
-                desc = found?;
-                base = offset;
+                offset += child.total_bits();
             }
+            desc = found?;
+            base = offset;
         }
         Some((base, base + desc.total_bits()))
     }

@@ -370,11 +370,9 @@ sync    phi2MotLoLim phi2MotLoLim_mon;
 
 double  phi1MotCmd;
 assign  phi1MotCmd to "{P}{M_PHI1}";
-int phi1PutComplete;
 
 double  phi2MotCmd;
 assign  phi2MotCmd to "{P}{M_PHI2}";
-int phi2PutComplete;
 
 double  phi1MotCmdMon;
 assign  phi1MotCmdMon to "{P}{M_PHI1}";
@@ -494,6 +492,7 @@ monitor thetaMax;
 
 short  toggle;
 short  causedMove;
+int    refused;
 short  initSeq;
 short  initSeqDone;
 double hc;
@@ -528,8 +527,6 @@ ss hr_Ctl
 			D2uR = 1000000*PI/180;
 			phi1MotStop = 1;
 			phi2MotStop = 1;
-			phi1PutComplete = 1;
-			phi2PutComplete = 1;
 			putVals = 0;
 			pvPut(putVals);
 			autoMode = 0;
@@ -936,11 +933,9 @@ ss hr_Ctl
 	state checkDone {
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:checkDone: entry\n");
-			if (!phi1PutComplete) phi1PutComplete = pvPutComplete(phi1MotCmd);
-			if (!phi2PutComplete) phi2PutComplete = pvPutComplete(phi2MotCmd);
 		}
 		/* when (phi1Dmov && phi2Dmov) { */
-		when (phi1PutComplete && phi2PutComplete) {
+		when (pvPutComplete(phi1MotCmd) && pvPutComplete(phi2MotCmd)) {
 			if (hrCtlDebug) %%printf("hrCtl:checkDone: done\n");
 			hr_Done = 1;
 		} state waitForCmndEnter
@@ -1313,16 +1308,30 @@ ss hr_Ctl
 		when (autoMode || putVals) {
 			if (hrCtlDebug) %%printf("hrCtl:moveHR: putting to motors\n");
 			phi1MotCmd = phi1MotDesired;
+			refused = 0;
 			if (opMode == 0) {
-				phi1PutComplete = 0;
-				pvPut(phi1MotCmd, ASYNC);
+				if (pvPut(phi1MotCmd, ASYNC) != pvStatOK) refused = 1;
 			} else if ((opMode == 1) || (opMode == 2)) {
 				phi2MotCmd = phi2MotDesired;
-				phi1PutComplete = 0;
-				phi2PutComplete = 0;
-				pvPut(phi2MotCmd, ASYNC);
-				pvPut(phi1MotCmd, ASYNC);
+				if (pvPut(phi2MotCmd, ASYNC) != pvStatOK) {
+					refused = 1;
+				} else if (pvPut(phi1MotCmd, ASYNC) != pvStatOK) {
+					refused = 1;
+					pvPut(phi2MotStop);
+				}
             }
+			/* C defect: the status went unread, and a move no motor took
+			 * was reported Done like any other. */
+			if (refused) {
+				sprintf(seqMsg1, "A motor refused the move");
+				pvPut(seqMsg1);
+				opAlert = 1;
+				pvPut(opAlert);
+				autoMode = 0;
+				pvPut(autoMode);
+				sprintf(seqMsg2, "Set to Manual Mode");
+				pvPut(seqMsg2);
+			}
 			putVals = 0;
 			pvPut(putVals);
 			causedMove = 1;
@@ -1333,11 +1342,12 @@ ss hr_Ctl
 		} state waitForCmndEnter
 	}
 
+	/* C defect: read pvPutComplete in entry only, so a completion landing
+	 * once both motors read done woke the state set to a stale "pending",
+	 * and Moving stayed Busy for good. */
 	state updateRdbk {
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:updateRdbk: entry\n");
-			if (!phi1PutComplete) phi1PutComplete = pvPutComplete(phi1MotCmd);
-			if (!phi2PutComplete) phi2PutComplete = pvPutComplete(phi2MotCmd);
 		}
 		when (phi1Hls || phi1Lls || phi2Hls || phi2Lls) {
 			if (phi1Hls || phi1Lls) {
@@ -1373,7 +1383,7 @@ ss hr_Ctl
 			pvPut(ERdbk);
 		} state updateRdbkAfterDelay
 
-		when (phi1PutComplete && phi2PutComplete) {
+		when (pvPutComplete(phi1MotCmd) && pvPutComplete(phi2MotCmd)) {
 			if (hrCtlDebug) %%printf("hrCtl:updateRdbk: motors stopped\n");
 			/* Calc and put readback values. */
 			%%hrCtl_calcReadback(pVar);        

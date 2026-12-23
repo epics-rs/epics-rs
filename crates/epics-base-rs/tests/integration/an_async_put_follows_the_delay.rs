@@ -305,7 +305,6 @@ async fn a_cancelled_put_callback_leaves_the_cycle_its_put() {
             .into_handle()
             .expect("C waits");
     drop(answered);
-    r.db.cancel_unanswerable_notify("C");
     assert!(r.busy(), "the delay goes on");
     r.expire().await;
     r.until("put", |r| !r.puts().is_empty()).await;

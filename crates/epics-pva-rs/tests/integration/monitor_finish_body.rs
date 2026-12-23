@@ -73,7 +73,8 @@ fn monitor_update_body(value: f64) -> Vec<u8> {
         0,
         ORDER,
         &mut body,
-    );
+    )
+    .unwrap();
 
     // A non-empty overrun bitset rides along, exactly as on a DATA frame.
     let mut overrun = BitSet::new();

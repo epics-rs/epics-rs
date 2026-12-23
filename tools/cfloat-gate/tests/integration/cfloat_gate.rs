@@ -66,6 +66,12 @@ const EXEMPT: &[(&str, &str, &str, &str)] = &[
         "x.abs()",
         "shortest digits of a finite nonzero magnitude, laid out as nlohmann's to_chars",
     ),
+    (
+        "crates/epics-ca-rs/src/client/mod.rs",
+        "{:.0}",
+        "number",
+        "every digit of a finite integer that is put, which strtod reads back",
+    ),
 ];
 
 #[test]

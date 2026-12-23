@@ -343,10 +343,10 @@ impl Record for ScanparmRecord {
         // C prints ACT only past its status check and MP ahead of it
         // (`scanparmRecord.c:137-146`).
         if debug() && link_field == "IACT" && ok {
-            println!("scanparm({}):process:act={}", self.name, self.act);
+            epics_base_rs::stdout_println!("scanparm({}):process:act={}", self.name, self.act);
         }
         if debug() && link_field == "IMP" {
-            println!("scanparm({}):process:mp={}", self.name, self.mp);
+            epics_base_rs::stdout_println!("scanparm({}):process:mp={}", self.name, self.mp);
         }
         if link_field == "IACT" && ok {
             return ProcessActions::from(vec![ProcessAction::GetLink { link_field: "IMP" }]);

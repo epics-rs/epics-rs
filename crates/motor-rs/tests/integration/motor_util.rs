@@ -120,14 +120,14 @@ alias("MU:m1", "MU:m1a")
     assert_eq!(db.get_pv("MU:moving").unwrap(), EpicsValue::Long(0));
 
     // The alias is not a second motor: one move counts one.
-    db.put_record_field_from_ca("MU:m1", "VAL", EpicsValue::Double(3.0))
+    db.put_record_field_from_ca_no_notify("MU:m1", "VAL", EpicsValue::Double(3.0))
         .await
         .unwrap();
     until(&db, "MU:moving", EpicsValue::Long(1)).await;
     until(&db, "MU:alldone", EpicsValue::Enum(0)).await;
     // movingDiff is put after alldone and moving (motorUtil.cc:322-348).
     until(&db, "MU:movingDiff", diff("+MU:m1")).await;
-    db.put_record_field_from_ca("MU:m2", "VAL", EpicsValue::Double(3.0))
+    db.put_record_field_from_ca_no_notify("MU:m2", "VAL", EpicsValue::Double(3.0))
         .await
         .unwrap();
     until(&db, "MU:moving", EpicsValue::Long(2)).await;
@@ -185,7 +185,7 @@ alias("MU:m1", "MU:m1a")
 
     // A move that lands on its target.
     let to = db.get_pv("MU:m1.DRBV").unwrap().to_f64().unwrap() + 0.3;
-    db.put_record_field_from_ca("MU:m1", "VAL", EpicsValue::Double(to))
+    db.put_record_field_from_ca_no_notify("MU:m1", "VAL", EpicsValue::Double(to))
         .await
         .unwrap();
     until(&db, "MU:moving", EpicsValue::Long(1)).await;

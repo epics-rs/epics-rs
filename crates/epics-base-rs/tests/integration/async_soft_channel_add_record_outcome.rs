@@ -49,7 +49,7 @@ async fn processed(names: &[&str]) -> (Arc<PvDatabase>, String) {
         .await
         .unwrap();
     for name in names {
-        db.put_record_field_from_ca(name, "PROC", EpicsValue::Char(1))
+        db.put_record_field_from_ca_no_notify(name, "PROC", EpicsValue::Char(1))
             .await
             .unwrap();
         settle(&db, name).await;

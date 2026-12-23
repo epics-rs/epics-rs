@@ -14,6 +14,8 @@
 //! | `caPutLog` | `R4.2` (`6f9eb3f`) |
 //! | `epics-base` | `R7.0.10` |
 
+#![warn(clippy::print_stdout)]
+
 pub mod client;
 pub mod iocsh;
 pub mod json;

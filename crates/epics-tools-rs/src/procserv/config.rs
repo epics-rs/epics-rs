@@ -4,6 +4,7 @@
 //! deployments can switch to `procserv-rs` with the same wrapper
 //! scripts. Defaults match C procServ's defaults.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -64,18 +65,16 @@ pub struct KeyBindings {
 pub struct ChildConfig {
     /// Executable name (display only; goes into welcome banner).
     pub name: String,
-    /// The positional command. Used as `argv[0]` presented to the child,
-    /// and as the exec target unless [`Self::child_exec`] overrides it.
+    /// The positional command: what is executed, unless
+    /// [`Self::child_exec`] names something else.
     pub program: PathBuf,
     /// Remaining argv.
-    pub args: Vec<String>,
-    /// Override executable to `exec` instead of [`Self::program`]
-    /// (`--exec`). `None` ⇒ exec `program` itself (the default). When
-    /// set, the child still sees `argv[0]` = `program`, so it runs a
-    /// different binary while presenting the original command line —
-    /// C `childExec` (`procServ.cc:62,295-296,459-462`). C's `argv[0]`
-    /// quirk (the token before the command) is not reproduced; `argv[0]`
-    /// is the command's arg0, matching the documented intent.
+    pub args: Vec<OsString>,
+    /// `--exec`: the executable to run with [`Self::program`] and
+    /// [`Self::args`] as its arguments, so that `--exec /bin/sh st.cmd`
+    /// is `/bin/sh st.cmd` (C `childExec`, procServ.cc:458-462). C leaves
+    /// `argv[0]` at whatever word precedes the command; here it is the
+    /// executable.
     pub child_exec: Option<PathBuf>,
     /// Working directory for the child (optional `--chdir`).
     pub cwd: Option<PathBuf>,

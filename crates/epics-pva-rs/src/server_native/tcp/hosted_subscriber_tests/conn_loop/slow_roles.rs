@@ -1,0 +1,436 @@
+//! A connection waits for its account's roles, and nothing else does.
+
+use std::sync::Mutex;
+use std::sync::mpsc;
+
+use epics_base_rs::server::access_security::{AccessGate, AsgAslResolver, new_acf_cell, parse_acf};
+
+use super::*;
+use crate::auth::staged::{Staged, stage};
+use crate::server_native::{SharedPV, SharedSource};
+
+type Serve = fn(Arc<SharedSource>, PvaServerConfig) -> (Server, TcpStream);
+
+/// A driver, and how a test stops it and counts its connections.
+struct Driver {
+    serve: Serve,
+    stop: fn(&Server),
+    live: fn(&Server) -> usize,
+}
+
+/// One runtime worker, as an IOC on a small machine has.
+#[cfg(tokio_backend)]
+fn one_worker() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime")
+    })
+}
+
+#[cfg(tokio_backend)]
+fn tokio_on_one_worker() -> Driver {
+    fn server(server: &Server) -> &crate::server_native::PvaServer {
+        server.downcast_ref().unwrap()
+    }
+    Driver {
+        serve: |source, config| {
+            let _in = one_worker().enter();
+            tokio_serve(source, config)
+        },
+        stop: |s| server(s).stop(),
+        live: tokio_live,
+    }
+}
+
+fn reactor_on_one_worker() -> Driver {
+    use crate::server_native::reactor::ReactorPvaServer;
+    fn serve(source: Arc<SharedSource>, config: PvaServerConfig) -> (Server, TcpStream) {
+        #[cfg(tokio_backend)]
+        let _in = one_worker().enter();
+        let reactor = crate::test_reactor();
+        let bound = ReactorPvaServer::bind((Ipv4Addr::LOCALHOST, 0), source, config);
+        let server = Arc::new(bound.expect("bind"));
+        let serving = server.clone();
+        spawn_dedicated_thread(
+            "test-PVAR-accept".into(),
+            crate::server_native::blocking::PVA_SERVER_PRIORITY,
+            StackSizeClass::Medium,
+            move || serving.serve(&reactor, || true).expect("accept threads"),
+        )
+        .expect("accept thread");
+        let stream = connect(server.local_addr().expect("addr"));
+        (Box::new(ReactorServed(server)), stream)
+    }
+    Driver {
+        serve,
+        stop: |s| s.downcast_ref::<ReactorServed>().unwrap().0.shutdown(),
+        live: reactor_live,
+    }
+}
+
+fn blocking() -> Driver {
+    fn server(server: &Server) -> &BlockingPvaServer {
+        &server.downcast_ref::<Served>().unwrap().0
+    }
+    Driver {
+        serve: |source, config| {
+            let (served, stream) = serve_with(source, config);
+            (Box::new(served), stream)
+        },
+        stop: |s| server(s).shutdown(),
+        live: |s| server(s).active_connections(),
+    }
+}
+
+/// An account whose lookup lasts until the test ends it.
+struct Slow {
+    asked: mpsc::Receiver<()>,
+    answered: Arc<Mutex<bool>>,
+    end: Option<mpsc::Sender<()>>,
+    _staged: Staged,
+}
+
+impl Slow {
+    fn stage(account: &str, roles: fn() -> Vec<&'static str>) -> Self {
+        let (ask, asked) = mpsc::channel();
+        let (end, ended) = mpsc::channel::<()>();
+        let ended = Mutex::new(ended);
+        let answered = Arc::new(Mutex::new(false));
+        let answers = answered.clone();
+        let staged = stage(account, move || {
+            let _ = ask.send(());
+            let _ = ended.lock().unwrap().recv_timeout(fact_budget::FACT_BUDGET);
+            *answers.lock().unwrap() = true;
+            roles().into_iter().map(Into::into).collect()
+        });
+        Self {
+            asked,
+            answered,
+            end: Some(end),
+            _staged: staged,
+        }
+    }
+
+    fn wait_asked(&self) {
+        self.asked
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the account is looked up");
+    }
+
+    fn assert_unanswered(&self, what: &str) {
+        assert!(
+            !*self.answered.lock().unwrap(),
+            "{what} waited for the lookup"
+        );
+    }
+
+    fn end(&mut self) {
+        self.end = None;
+    }
+}
+
+/// `f` holds before the lookup ends.
+fn during(slow: &Slow, what: &str, mut f: impl FnMut() -> bool) {
+    while !f() {
+        slow.assert_unanswered(what);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    slow.assert_unanswered(what);
+}
+
+/// The client's CONNECTION_VALIDATION as `account` under `method`.
+fn validation(method: &str, account: &str) -> Vec<u8> {
+    use crate::proto::{WriteExt, encode_string_into};
+    use crate::pvdata::encode::{encode_pv_field, encode_type_desc};
+    let order = ByteOrder::Little;
+    let desc = FieldDesc::Structure {
+        struct_id: String::new(),
+        fields: vec![("user".into(), FieldDesc::Scalar(ScalarType::String))].into(),
+    };
+    let mut auth = PvStructure::new("");
+    let user = PvField::Scalar(ScalarValue::String(account.into()));
+    auth.fields.push(("user".into(), user));
+    let mut p = Vec::new();
+    p.put_u32(0x10000, order);
+    p.put_u16(32_767, order);
+    p.put_u16(0, order);
+    encode_string_into(method, order, &mut p);
+    encode_type_desc(&desc, order, &mut p);
+    encode_pv_field(&PvField::Structure(auth), &desc, order, &mut p).unwrap();
+    let mut out = Vec::new();
+    let command = Command::ConnectionValidation.code();
+    PvaHeader::application(false, order, command, p.len() as u32).write_into(&mut out);
+    out.extend(p);
+    out
+}
+
+/// `dut`, for everybody.
+fn dut() -> SharedSource {
+    let pv = SharedPV::new();
+    let desc = FieldDesc::Structure {
+        struct_id: "epics:nt/NTScalar:1.0".into(),
+        fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+    };
+    pv.open(desc, nt_scalar(1.0)).expect("open pv");
+    let source = SharedSource::new();
+    source.add("dut", pv);
+    source
+}
+
+/// `dut`, for the group `op`.
+fn dut_for_op() -> SharedSource {
+    let acf = parse_acf(r#"UAG(ops) { "role/op" } ASG(DEFAULT) { RULE(1, READ) { UAG(ops) } }"#);
+    let asg: AsgAslResolver = Arc::new(|_| Box::pin(async { ("DEFAULT".to_string(), 0u8) }));
+    let source = dut();
+    let gate = AccessGate::required(new_acf_cell(Some(acf.expect("acf"))), asg);
+    source.set_access_gate(gate).expect("the first gate");
+    source
+}
+
+/// CREATE_CHANNEL `dut` in one write behind `first`.
+fn and_create(first: &[u8]) -> Vec<u8> {
+    [first, &PvaCodec::new().build_create_channel(1, "dut")].concat()
+}
+
+fn whole_get(sid: u32) -> Vec<u8> {
+    let codec = PvaCodec::new();
+    let init = codec.build_get_init(sid, 1, &build_pv_request_value_only(false));
+    [init, codec.build_get(sid, 1)].concat()
+}
+
+fn a_slow_lookup_holds_up_its_own_connection_alone(driver: Driver) {
+    let (_server, mut other) = (driver.serve)(Arc::new(dut()), isolated_config());
+    let sid = create_channel(&mut other);
+    let codec = PvaCodec::new();
+    let req = build_pv_request_value_only(false);
+    other
+        .write_all(&codec.build_get_init(sid, 1, &req))
+        .unwrap();
+    next(&mut other, Command::Get);
+
+    let mut slow = Slow::stage("slow-alone", || vec!["op"]);
+    let addr = other.peer_addr().unwrap();
+    let mut asking = connect(addr);
+    asking.write_all(&validation("ca", "slow-alone")).unwrap();
+    slow.wait_asked();
+
+    other.write_all(&codec.build_get(sid, 1)).unwrap();
+    let (hdr, body) = next(&mut other, Command::Get);
+    assert_eq!(op_reply(&hdr, &body), (Command::Get.code(), 1, 0, true));
+    slow.assert_unanswered("a GET on another connection");
+    create_channel(&mut connect(addr));
+    slow.assert_unanswered("a new connection");
+
+    slow.end();
+    next(&mut asking, Command::ConnectionValidated);
+}
+
+/// The first operation, on a channel asked for together with the identity, is
+/// judged by the roles of that identity; a lookup that fails gives none.
+fn a_rule_by_group_is_obeyed_on_the_first_operation(driver: Driver) {
+    type Case = (&'static str, fn() -> Vec<&'static str>, bool);
+    let cases: [Case; 3] = [
+        ("first-op", || vec!["users", "op"], true),
+        ("first-other", || vec!["users"], false),
+        ("first-failed", || panic!("the lookup fails"), false),
+    ];
+    for (account, roles, allowed) in cases {
+        let (_server, mut stream) = (driver.serve)(Arc::new(dut_for_op()), isolated_config());
+        let mut slow = Slow::stage(account, roles);
+        stream
+            .write_all(&and_create(&validation("ca", account)))
+            .unwrap();
+        slow.wait_asked();
+        slow.end();
+        let (hdr, body) = next(&mut stream, Command::CreateChannel);
+        stream
+            .write_all(&whole_get(u32_at(&hdr, &body, 4)))
+            .unwrap();
+        let read = loop {
+            let (hdr, body) = next(&mut stream, Command::Get);
+            match op_reply(&hdr, &body) {
+                (_, 1, 0x08, true) => {}
+                (_, 1, _, ok) => break ok,
+                other => panic!("{account}: {other:?}"),
+            }
+        };
+        assert_eq!(read, allowed, "{account}");
+    }
+}
+
+fn a_stop_during_the_lookup_is_prompt(driver: Driver) {
+    let (server, mut asking) = (driver.serve)(Arc::new(dut()), isolated_config());
+    let slow = Slow::stage("slow-stop", Vec::new);
+    asking.write_all(&validation("ca", "slow-stop")).unwrap();
+    slow.wait_asked();
+    assert_eq!((driver.live)(&server), 1);
+    (driver.stop)(&server);
+    during(&slow, "the stop", || (driver.live)(&server) == 0);
+    drop(server);
+    slow.assert_unanswered("the drop of the server");
+}
+
+fn a_peer_that_leaves_during_the_lookup_is_let_go(driver: Driver) {
+    let (server, mut asking) = (driver.serve)(Arc::new(dut()), isolated_config());
+    let slow = Slow::stage("slow-left", Vec::new);
+    // Frames past the identity are read, not answered, meanwhile.
+    asking
+        .write_all(&and_create(&validation("ca", "slow-left")))
+        .unwrap();
+    slow.wait_asked();
+    drop(asking);
+    during(&slow, "the end of a connection whose peer left", || {
+        (driver.live)(&server) == 0
+    });
+}
+
+/// An identity kept through a re-authentication, one that is refused or an
+/// anonymous one, keeps the roles it was given.
+#[test]
+fn an_identity_that_is_kept_keeps_its_roles() {
+    let (_server, mut stream) =
+        (reactor_on_one_worker().serve)(Arc::new(dut_for_op()), isolated_config());
+    let roles = Mutex::new(vec!["op"]);
+    let _staged = stage("kept", move || {
+        let roles = std::mem::take(&mut *roles.lock().unwrap());
+        roles.into_iter().map(Into::into).collect()
+    });
+    for (method, account, accepted) in [
+        ("ca", "kept", true),
+        ("unadvertised", "other", false),
+        ("anonymous", "other", true),
+    ] {
+        stream.write_all(&validation(method, account)).unwrap();
+        let (_, body) = next(&mut stream, Command::ConnectionValidated);
+        assert_eq!(body[0] == 0xff, accepted, "{method}");
+        let create = PvaCodec::new().build_create_channel(1, "dut");
+        stream.write_all(&create).unwrap();
+        let (hdr, body) = next(&mut stream, Command::CreateChannel);
+        let sid = u32_at(&hdr, &body, 4);
+        stream.write_all(&whole_get(sid)).unwrap();
+        for subcmd in [0x08, 0] {
+            let (hdr, body) = next(&mut stream, Command::Get);
+            let read = (Command::Get.code(), 1, subcmd, true);
+            assert_eq!(op_reply(&hdr, &body), read, "after {method}");
+        }
+        let destroy = PvaCodec::new().build_destroy_channel(sid, 1);
+        stream.write_all(&destroy).unwrap();
+        next(&mut stream, Command::DestroyChannel);
+    }
+}
+
+/// The certificate's identity waits as the claimed one does, whether or not
+/// the client sends a CONNECTION_VALIDATION before its first operation.
+#[epics_macros_rs::epics_test]
+async fn a_certificates_roles_are_there_on_the_first_operation() {
+    use tokio::io::AsyncWriteExt;
+
+    use crate::server_native::peers::PeerEntry;
+    use crate::server_native::tcp::{Claims, ConnInit, LivenessClock, handle_connection_io};
+
+    for (first, account) in [
+        (validation("x509", "ignored"), "cert-validated"),
+        (Vec::new(), "cert-direct"),
+    ] {
+        let mut slow = Slow::stage(account, || vec!["op"]);
+        let source: DynSource = Arc::new(dut_for_op());
+        let init = ConnInit {
+            peer_entry: PeerEntry::new(true),
+            x509_identity: Some(crate::auth::X509Credentials {
+                account: account.into(),
+                authority: "test-ca".into(),
+            }),
+            channel_invalidator: ChannelInvalidator::new(),
+            tx_limit: crate::server_native::accepted::TxLimit::without_socket(),
+            writer_reactor: crate::test_reactor(),
+            liveness_clock: LivenessClock::System,
+            tcp_port: 1,
+            claims: Arc::new(Claims::new(source.clone())),
+        };
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(server);
+        let conn = crate::test_reactor().spawn(handle_connection_io(
+            crate::test_reactor(),
+            source,
+            Box::new(reader),
+            Box::new(writer),
+            (Ipv4Addr::LOCALHOST, 1).into(),
+            isolated_config(),
+            init,
+        ));
+        let (mut from_server, mut to_server) = tokio::io::split(client);
+        to_server.write_all(&and_create(&first)).await.unwrap();
+        let mut rx = crate::frame_rx::FrameRx::new(crate::decode::PeerRole::Client, None);
+        let mut end = Some(());
+        let read = loop {
+            let Some(frame) = rx.next_frame().unwrap() else {
+                rx.read_from(&mut from_server)
+                    .await
+                    .unwrap()
+                    .expect("the connection stays");
+                continue;
+            };
+            if frame.header.command == Command::ConnectionValidation.code() && end.take().is_some()
+            {
+                slow.end();
+            }
+            if frame.header.command == Command::CreateChannel.code() {
+                let sid = u32_at(&frame.header, &frame.payload, 4);
+                to_server.write_all(&whole_get(sid)).await.unwrap();
+            }
+            if frame.header.command == Command::Get.code() && !frame.header.flags.is_control() {
+                match op_reply(&frame.header, &frame.payload) {
+                    (_, 1, 0x08, true) => {}
+                    (_, 1, _, ok) => break ok,
+                    other => panic!("{account}: {other:?}"),
+                }
+            }
+        };
+        assert!(read, "{account}");
+        drop((from_server, to_server));
+        let _ = conn.await;
+    }
+}
+
+macro_rules! on_every_driver {
+    ($($case:ident: $blocking:ident $reactor:ident $tokio:ident;)*) => {$(
+        #[test]
+        fn $blocking() {
+            $case(blocking());
+        }
+
+        #[test]
+        fn $reactor() {
+            $case(reactor_on_one_worker());
+        }
+
+        #[cfg(tokio_backend)]
+        #[test]
+        fn $tokio() {
+            $case(tokio_on_one_worker());
+        }
+    )*};
+}
+
+on_every_driver! {
+    a_slow_lookup_holds_up_its_own_connection_alone:
+        a_slow_lookup_holds_up_its_own_connection_alone_on_the_blocking_driver
+        a_slow_lookup_holds_up_its_own_connection_alone_on_the_reactor_driver
+        a_slow_lookup_holds_up_its_own_connection_alone_on_the_tokio_driver;
+    a_rule_by_group_is_obeyed_on_the_first_operation:
+        a_rule_by_group_is_obeyed_on_the_first_operation_on_the_blocking_driver
+        a_rule_by_group_is_obeyed_on_the_first_operation_on_the_reactor_driver
+        a_rule_by_group_is_obeyed_on_the_first_operation_on_the_tokio_driver;
+    a_stop_during_the_lookup_is_prompt:
+        a_stop_during_the_lookup_is_prompt_on_the_blocking_driver
+        a_stop_during_the_lookup_is_prompt_on_the_reactor_driver
+        a_stop_during_the_lookup_is_prompt_on_the_tokio_driver;
+    a_peer_that_leaves_during_the_lookup_is_let_go:
+        a_peer_that_leaves_during_the_lookup_is_let_go_on_the_blocking_driver
+        a_peer_that_leaves_during_the_lookup_is_let_go_on_the_reactor_driver
+        a_peer_that_leaves_during_the_lookup_is_let_go_on_the_tokio_driver;
+}

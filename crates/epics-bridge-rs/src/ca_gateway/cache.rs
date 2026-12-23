@@ -84,6 +84,17 @@ pub enum UpstreamState {
 pub struct Attachments {
     open: parking_lot::Mutex<Open>,
     changed: tokio::sync::Notify,
+    told: std::sync::OnceLock<UseTold>,
+}
+
+/// Told, with no attach or close landing until it returns, that the first
+/// channel opened (`true`) or the last one closed.
+struct UseTold(Box<dyn Fn(&Attachments, bool) + Send + Sync>);
+
+impl std::fmt::Debug for UseTold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UseTold")
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +140,13 @@ impl Attachments {
         f(&self.open.lock())
     }
 
+    /// Tell `told` from now on whether a channel is open, each time that
+    /// changes. The first one given stays.
+    #[cfg(tokio_backend)]
+    pub(crate) fn tell_use(&self, told: impl Fn(&Self, bool) + Send + Sync + 'static) {
+        let _ = self.told.set(UseTold(Box::new(told)));
+    }
+
     /// Resolves at the next change of whether monitors, property monitors or
     /// log monitors are open, or at once for one since the last wait.
     pub async fn interest_changed(&self) {
@@ -138,9 +156,15 @@ impl Attachments {
     fn apply(&self, counted: Counted, step: fn(&mut Open, Counted)) {
         let mut open = self.open.lock();
         let before = open.interest();
+        let used = open.channels > 0;
         step(&mut open, counted);
         if open.interest() != before {
             self.changed.notify_one();
+        }
+        if used != (open.channels > 0)
+            && let Some(UseTold(told)) = self.told.get()
+        {
+            told(self, !used);
         }
     }
 }
@@ -227,6 +251,10 @@ pub struct GwPvEntry {
     /// Upstream PV name (after alias resolution).
     pub name: RecordName,
     upstream: UpstreamState,
+    /// Whether the name is served from one of the gateway's own PVs, so there
+    /// is no PV upstream: no statistic counts it and no report lists it, as C
+    /// keeps its stats out of its `pv_list`.
+    pub(crate) follows_own: bool,
     pub attachments: Arc<Attachments>,
     /// The event data, C vc `event_data`: the current life's last value
     /// event, or the no-cache connect read before one. `None` before
@@ -252,6 +280,7 @@ impl GwPvEntry {
         Self {
             name: name.into(),
             upstream: UpstreamState::Connecting,
+            follows_own: false,
             attachments: Arc::default(),
             cached: None,
             state_since: Instant::now(),
@@ -362,31 +391,21 @@ impl GwPvEntry {
         since.elapsed()
     }
 
-    /// What the cache reaper does with the entry now, C `connectCleanup` +
-    /// `inactiveDeadCleanup`: a `Connecting` entry past `connect_timeout` is
-    /// demoted to `Dead`, so a later search can reuse the channel it kept
-    /// once the IOC appears, and evicted only after `dead_timeout`; an
-    /// `Inactive`, `Dead` or `Disconnect` one is evicted past its timeout.
-    /// An `Active` PV is never evicted. Decided on `open`, the counts
-    /// held ([`Attachments::hold`]) while what it decides is done.
-    pub(crate) fn expiry(&self, open: &Open, timeouts: &CacheTimeouts) -> Option<Expiry> {
-        let elapsed = self.time_in_state_with(open);
-        let (timeout, expiry) = match self.state_with(open) {
-            PvState::Connecting => (timeouts.connect_timeout, Expiry::ConnectTimedOut),
-            PvState::Inactive => (timeouts.inactive_timeout, Expiry::Evict),
-            PvState::Dead => (timeouts.dead_timeout, Expiry::Evict),
-            PvState::Disconnect => (timeouts.disconnect_timeout, Expiry::Evict),
-            PvState::Active => return None,
+    /// Whether the entry is past its state's timeout, C `connectCleanup` +
+    /// `inactiveDeadCleanup`; an `Active` PV never is. A create that misses
+    /// makes its entry `Dead` itself, so an expired `Connecting` one has its
+    /// create still running or ended without a miss. Decided on `open`, the
+    /// counts held ([`Attachments::hold`]) while what it decides is done.
+    pub(crate) fn expired(&self, open: &Open, timeouts: &CacheTimeouts) -> bool {
+        let timeout = match self.state_with(open) {
+            PvState::Connecting => timeouts.connect_timeout,
+            PvState::Inactive => timeouts.inactive_timeout,
+            PvState::Dead => timeouts.dead_timeout,
+            PvState::Disconnect => timeouts.disconnect_timeout,
+            PvState::Active => return false,
         };
-        (elapsed > timeout).then_some(expiry)
+        self.time_in_state_with(open) > timeout
     }
-}
-
-/// What has come due for a cache entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Expiry {
-    ConnectTimedOut,
-    Evict,
 }
 
 /// Timeout configuration for cache cleanup.
@@ -483,7 +502,8 @@ impl PvCache {
         self.entries.keys().cloned().collect()
     }
 
-    /// Count entries by state.
+    /// Count entries by state, but for the ones serving a PV of the gateway's
+    /// own.
     ///
     /// snapshots the per-entry Arcs first so the outer cache
     /// `&self` borrow (and therefore any caller-held outer
@@ -496,7 +516,8 @@ impl PvCache {
         let entries: Vec<Arc<RwLock<GwPvEntry>>> = self.entries.values().cloned().collect();
         let mut count = 0;
         for entry in entries {
-            if entry.read().await.state() == state {
+            let entry = entry.read().await;
+            if !entry.follows_own && entry.state() == state {
                 count += 1;
             }
         }
@@ -526,6 +547,9 @@ impl PvCache {
         let mut vc = 0;
         for entry in entries {
             let guard = entry.read().await;
+            if guard.follows_own {
+                continue;
+            }
             if guard.subscriber_count() > 0 {
                 vc += 1;
             }
@@ -538,6 +562,12 @@ impl PvCache {
             }
         }
         (connecting, active, inactive, dead, disconnect, vc)
+    }
+
+    /// How many entries [`Self::count_states`] counts.
+    pub(crate) async fn count_pvs(&self) -> usize {
+        let (connecting, active, inactive, dead, disconnect, _) = self.count_states().await;
+        connecting + active + inactive + dead + disconnect
     }
 }
 
@@ -728,21 +758,20 @@ mod tests {
             inactive_timeout: Duration::ZERO,
             ..CacheTimeouts::default()
         };
-        let expiry = |e: &GwPvEntry| e.attachments.hold(|open| e.expiry(open, &timeouts));
-        assert_eq!(expiry(&dead), Some(Expiry::Evict));
-        assert_eq!(expiry(&active), None);
+        let expired = |e: &GwPvEntry| e.attachments.hold(|open| e.expired(open, &timeouts));
+        assert!(expired(&dead));
+        assert!(!expired(&active));
     }
 
-    /// A `Connecting` entry past `connect_timeout` is demoted, not evicted.
     #[test]
-    fn a_connecting_entry_past_its_timeout_is_demoted() {
+    fn a_connecting_entry_expires_past_its_timeout() {
         let stuck = GwPvEntry::new_connecting("STUCK");
-        let demote = CacheTimeouts {
+        let past = CacheTimeouts {
             connect_timeout: Duration::ZERO,
             ..CacheTimeouts::default()
         };
         let open = stuck.attachments.open();
-        assert_eq!(stuck.expiry(&open, &demote), Some(Expiry::ConnectTimedOut));
-        assert_eq!(stuck.expiry(&open, &CacheTimeouts::default()), None);
+        assert!(stuck.expired(&open, &past));
+        assert!(!stuck.expired(&open, &CacheTimeouts::default()));
     }
 }

@@ -12,7 +12,7 @@
 // whether the client has a repeater port, a name-server list or an address
 // list, and a site that needs one of those takes `feature = "client"` instead.
 // The second term is not redundant: the monitor's socket
-// (`AsyncUdpV4::bind_ephemeral_same_port`) and its repeater registration
+// (a `tokio::net::UdpSocket`) and its repeater registration
 // (`repeater::try_register`, a `tokio::net::UdpSocket`) both need a reactor,
 // and `run_beacon_monitor` is started through `runtime::task::spawn`, which on
 // `exec_backend` lands it on a callback-pool worker that has none. A hosted
@@ -28,6 +28,7 @@ mod circuit_breaker;
 #[cfg(exec_backend)]
 pub(crate) mod context;
 mod search;
+mod search_dests;
 mod state;
 mod subscription;
 mod sync_group;
@@ -45,12 +46,17 @@ pub use transport::dial_attempts;
 
 pub use circuit_breaker::{BreakerConfig, BreakerState};
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use std::time::Duration;
 
+use epics_base_rs::runtime::offload::{OffloadPool, Offloaded};
+use epics_base_rs::runtime::stdlib::{c_isspace, strtod, strtoull, strtoull_errno};
 use epics_base_rs::runtime::sync::{broadcast, mpsc, oneshot};
+use epics_base_rs::runtime::task::ThreadPriority;
+use futures_util::{FutureExt, TryFutureExt};
 use parking_lot::Mutex;
 
 // `channel` is `pub(crate)`, but `CaChannel::info` and `CaClient::cainfo`
@@ -63,7 +69,8 @@ use crate::repeater;
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::snapshot::{DbrClass, Snapshot};
 use epics_base_rs::types::{
-    DBR_STRING, DBR_TIME_INT, DBR_TIME_STRING, DbFieldType, EpicsValue, PvString, decode_dbr,
+    DBR_GR_ENUM, DBR_STRING, DBR_TIME_INT, DBR_TIME_STRING, DbFieldType, EpicsValue, PvString,
+    decode_dbr,
 };
 
 pub use state::{ChannelState, ConnectionEvent};
@@ -472,8 +479,7 @@ pub struct CaClient {
     /// runtime thread.
     reactor: epics_base_rs::runtime::task::Reactor,
     /// The thread `reactor` runs this client's tasks on (exec backend).
-    /// `Drop` hands it to its drain, which drops it on that thread once the
-    /// tasks are stopped.
+    /// `Drop` keeps it until the transport manager has ended.
     #[cfg(exec_backend)]
     context_thread: Option<Arc<context::ContextThread>>,
     /// Runtime-mutable client identity (user + host) advertised on every
@@ -490,21 +496,21 @@ pub struct CaClient {
     // through `runtime::task::spawn`; under the hosted default this alias IS
     // `tokio::task::JoinHandle`, and under `exec_backend` it is
     // the executor's `JoinFuture`, so the field type follows the seam.
-    _coordinator: epics_base_rs::runtime::task::TaskHandle<()>,
     _search_task: epics_base_rs::runtime::task::TaskHandle<()>,
-    _transport_task: epics_base_rs::runtime::task::TaskHandle<()>,
+    /// Closed once the transport manager has ended, and every circuit with it.
+    circuits: tokio::sync::watch::Receiver<()>,
+    /// The `EPICS_CA_CONN_TMO` its circuits run on.
+    conn_tmo: std::time::Duration,
     #[cfg(ca_beacon_monitor)]
     _beacon_task: epics_base_rs::runtime::task::TaskHandle<()>,
-    /// Discovery backends retained for their lifetime. mDNS's
-    /// `MdnsBackend` owns an `mdns-sd` `ServiceDaemon` whose browse
-    /// runs only while the backend is alive — dropping it kills live
-    /// discovery. Held here so post-startup IOCs keep being found.
+    /// Discovery backends retained for the client's lifetime: one in
+    /// `CaClientConfig::extra_backends` may own what feeds its `subscribe()`
+    /// stream.
     #[cfg(all(feature = "client", tokio_backend))]
     _discovery_backends: Vec<Box<dyn crate::discovery::Backend>>,
     /// Per-backend forwarder tasks: drain each backend's
     /// `subscribe()` stream and feed `DiscoveryEvent`s into the
-    /// search engine as `AddAddress` / `RemoveAddress`. Aborted on
-    /// drop so they don't outlive the client.
+    /// search engine. Aborted on drop so they don't outlive the client.
     #[cfg(all(feature = "client", tokio_backend))]
     _discovery_forwarders: Vec<epics_base_rs::runtime::task::TaskHandle<()>>,
 }
@@ -595,10 +601,9 @@ enum CoordRequest {
         cid: u32,
         reply: oneshot::Sender<Option<u16>>,
     },
-    /// Graceful shutdown: clear all channels on their servers before exiting.
-    Shutdown {
-        reply: oneshot::Sender<()>,
-    },
+    /// End the coordinator, and with it the transport manager, which first
+    /// sends what the client queued.
+    Shutdown,
 }
 
 /// Optional configuration knobs for `CaClient::new_with_config`.
@@ -611,6 +616,7 @@ pub struct CaClientConfig {
     /// negotiated by the transport manager is wrapped in a
     /// `tokio_rustls::TlsStream` before the CA handshake. UDP search
     /// remains plaintext. Requires the `experimental-rust-tls` cargo feature.
+    /// A server's `TlsConfig` is an error.
     #[cfg(feature = "experimental-rust-tls")]
     pub tls: Option<crate::tls::TlsConfig>,
 
@@ -619,7 +625,8 @@ pub struct CaClientConfig {
     /// IP address (which only works for IP-bound certs / wildcard
     /// fallbacks). Set this to the DNS name embedded in the server
     /// certificate when verifying hostname-bound certs. Picked up
-    /// from `EPICS_CA_TLS_SERVER_NAME` by default.
+    /// from `EPICS_CA_TLS_SERVER_NAME` by default. A name that is no DNS
+    /// name or IP address, or one given without `tls`, is an error.
     #[cfg(feature = "experimental-rust-tls")]
     pub tls_server_name: Option<String>,
 
@@ -641,41 +648,34 @@ pub struct CaClientConfig {
 }
 
 impl CaClient {
+    /// A client configured by the environment. It is an error when a socket
+    /// cannot be opened, or when the `EPICS_CA_TLS_*` files or server name
+    /// cannot be used, as by a build without `experimental-rust-tls`: a
+    /// client asked for TLS dials only name servers in plaintext.
     pub async fn new() -> CaResult<Self> {
-        Self::new_with_config(Self::env_config()).await
+        Self::new_with_config(Self::env_config()?).await
     }
 
     /// [`Self::new`] on `context`'s thread rather than one of its own.
     #[cfg(exec_backend)]
     pub(crate) async fn new_in(context: Arc<context::ContextThread>) -> CaResult<Self> {
-        Self::start(Self::env_config(), Some(context)).await
+        Self::start(Self::env_config()?, Some(context)).await
     }
 
-    fn env_config() -> CaClientConfig {
-        // Default constructor: pick up TLS config from environment when
-        // `EPICS_CA_TLS_ROOTS_FILE` etc. are set, otherwise plaintext.
-        // `new_with_config(CaClientConfig::default())` skips this.
-        #[cfg(feature = "experimental-rust-tls")]
-        let cfg = {
-            let mut c = CaClientConfig::default();
-            match crate::tls::client_from_env() {
-                Ok(Some(tls)) => c.tls = Some(tls),
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::error!(error = %e,
-                        "EPICS_CA_TLS_* configuration is invalid; using plaintext");
-                }
-            }
-            // Pick up an explicit SNI / cert-hostname-verification name
-            // for hostname-bound certs. Without this, the SNI falls back
-            // to the server's IP literal — which only validates against
-            // IP-bound certs.
-            c.tls_server_name = epics_base_rs::runtime::env::get_lossy("EPICS_CA_TLS_SERVER_NAME");
-            c
-        };
+    /// `new_with_config(CaClientConfig::default())` skips this.
+    fn env_config() -> CaResult<CaClientConfig> {
         #[cfg(not(feature = "experimental-rust-tls"))]
-        let cfg = CaClientConfig::default();
-        cfg
+        no_tls_from_env()?;
+        Ok(CaClientConfig {
+            #[cfg(feature = "experimental-rust-tls")]
+            tls: crate::tls::client_from_env().map_err(tls_setup_error)?,
+            #[cfg(feature = "experimental-rust-tls")]
+            tls_server_name: epics_base_rs::runtime::env::get_lossy("EPICS_CA_TLS_SERVER_NAME"),
+            #[cfg(all(feature = "client", tokio_backend))]
+            discovery: None,
+            #[cfg(all(feature = "client", tokio_backend))]
+            extra_backends: Vec::new(),
+        })
     }
 
     /// Create a client with explicit configuration. Currently the only
@@ -707,7 +707,9 @@ impl CaClient {
         )))]
         let CaClientConfig {} = config;
         #[cfg(feature = "experimental-rust-tls")]
-        if config.tls.is_some() {
+        let tls = client_tls(&config)?;
+        #[cfg(feature = "experimental-rust-tls")]
+        if tls.is_some() {
             tracing::warn!(
                 "═══════════════════════════════════════════════════════════════════════\n  \
                  CA client TLS ENABLED — non-standard, Rust-only extension.\n  \
@@ -738,6 +740,17 @@ impl CaClient {
         };
         #[cfg(exec_backend)]
         let reactor = context_thread.reactor().clone();
+
+        // Bound before any task starts, so a client whose socket cannot be
+        // made is an error here, as C's `noSocket` is (`cac.cpp:156`), and
+        // not one whose every operation finds its tasks gone.
+        let search_transport =
+            search::SearchTransport::bind_udp(search_dests::SearchDests::from_env())
+                .map_err(|e| no_udp_socket("SEARCH", e))?;
+        #[cfg(ca_beacon_monitor)]
+        let beacon_socket = beacon_monitor::bind_beacon_socket()
+            .await
+            .map_err(|e| no_udp_socket("beacon", e))?;
 
         // C `udpiiu` resolves EPICS_CA_REPEATER_PORT once, in its constructor
         // (`udpiiu.cpp:168`), and hands the stored `repeaterPort` to every
@@ -771,24 +784,11 @@ impl CaClient {
         #[cfg(all(feature = "client", not(ca_beacon_monitor)))]
         let _ = repeater_port;
 
-        // Build the address list with hostname
-        // info preserved so the search-engine refresh task can
-        // re-resolve entries whose DNS name maps to a different IP
-        // after IOC migration. Pre-fix `parse_addr_list()` returned
-        // bare `Vec<SocketAddr>` resolved exactly once at startup,
-        // permanently pinning the client to the first-resolved IPs.
-        // `mut` only for the discovery merge below, which a `client-core` or
-        // reactor-free build does not have — stated as two bindings rather
-        // than one binding and a silenced lint.
-        #[cfg(all(feature = "client", tokio_backend))]
-        let mut addr_list = parse_addr_list_with_hostnames()?;
-        #[cfg(not(all(feature = "client", tokio_backend)))]
-        let addr_list = parse_addr_list_with_hostnames()?;
+        let (search_tx, search_rx) = mpsc::unbounded_channel();
 
         // Service discovery: explicit config wins; otherwise honour
         // EPICS_CA_DISCOVERY env var. Custom `extra_backends` are then
-        // appended. Results are merged with addr_list (deduped by
-        // SocketAddr).
+        // appended. Results are merged with the SEARCH destinations.
         #[cfg(all(feature = "client", tokio_backend))]
         let discovery_cfg = config.discovery.clone().or_else(crate::discovery::from_env);
         #[cfg(all(feature = "client", tokio_backend))]
@@ -798,50 +798,30 @@ impl CaClient {
         };
         #[cfg(all(feature = "client", tokio_backend))]
         backends.extend(config.extra_backends);
-        // The one-shot scan merges into `addr_list`, the UDP SEARCH
-        // destination list. The `subscribe()` wiring below carries this same
+        // The one-shot scan merges into the UDP SEARCH destinations by the
+        // request the `subscribe()` wiring below sends, and carries the same
         // gate — it names `backends` and `DiscoveryEvent`, so it cannot
         // outlive the module. What it does *not* carry is the TRANSPORT
-        // predicate: its deltas go to the search engine, which absorbs them
-        // on either transport (`SearchTransport::add_address` logs and drops
-        // them once, through `log_dropped_udp_mutation`, when no UDP socket
-        // is bound). That distinction survives the move — there is simply no
-        // delta to absorb in a build with no discovery backends.
+        // predicate: the search engine absorbs its requests on either
+        // transport (`SearchTransport::scanned` logs and drops them once,
+        // through `log_dropped_udp_mutation`, when no UDP socket is bound).
         #[cfg(all(feature = "client", tokio_backend))]
-        if !backends.is_empty() {
-            let mut discovered: Vec<SocketAddr> = Vec::new();
-            for b in &backends {
-                for addr in b.discover().await {
-                    if !discovered.contains(&addr) {
-                        discovered.push(addr);
-                    }
-                }
-            }
-            if !discovered.is_empty() {
+        for (backend, scan) in backends.iter().enumerate() {
+            let addrs = scan.discover().await;
+            if !addrs.is_empty() {
                 tracing::info!(
-                    count = discovered.len(),
+                    count = addrs.len(),
                     "discovered IOCs via service discovery: {:?}",
-                    discovered
+                    addrs
                 );
-            }
-            for addr in discovered {
-                if !addr_list.iter().any(|e| e.sock == addr) {
-                    let port = match addr {
-                        SocketAddr::V4(a) => a.port(),
-                        SocketAddr::V6(a) => a.port(),
-                    };
-                    // Backend-discovered addresses have no DNS name
-                    // attached — store them as IP literals (no
-                    // refresh).
-                    addr_list.push(AddrEntry::new(addr, None, port));
-                }
+                let _ = search_tx.send(SearchRequest::Scanned { backend, addrs });
             }
         }
 
         let nameserver_entries = parse_nameserver_list();
         // Build the per-address SNI registry. Two sources:
         // 1. EPICS_CA_NAME_SERVERS hostnames — live rows, re-keyed by
-        //    each entry's own `refresh_dns` so a nameserver that moves
+        //    each entry's own `poll_lookup` so a nameserver that moves
         //    behind a stable DNS name keeps its SNI override
         //    (epics-base#488 residual).
         // 2. EPICS_CA_TLS_SNI_MAP for IPs reached via UDP search
@@ -856,7 +836,9 @@ impl CaClient {
         // EPICS_CA_TLS_SERVER_NAME (config.tls_server_name).
         #[cfg(feature = "experimental-rust-tls")]
         let sni_overrides = std::sync::Arc::new(SniOverrides::new(
-            parse_tls_sni_map().into_iter().collect(),
+            epics_base_rs::runtime::env::get_lossy("EPICS_CA_TLS_SNI_MAP")
+                .map(|list| parse_tls_sni_map(&list).into_iter().collect())
+                .unwrap_or_default(),
             nameserver_entries
                 .iter()
                 .filter_map(|e| e.hostname.clone().map(|h| (h, e.sock))),
@@ -867,7 +849,6 @@ impl CaClient {
             .map(|e| e.with_sni(sni_overrides.clone()))
             .collect();
 
-        let (search_tx, search_rx) = mpsc::unbounded_channel();
         let (search_resp_tx, search_resp_rx) = mpsc::unbounded_channel();
 
         let (transport_tx, transport_rx) = mpsc::unbounded_channel();
@@ -876,8 +857,10 @@ impl CaClient {
         let (coord_tx, coord_rx) = mpsc::unbounded_channel();
 
         let search_attempts: types::SearchAttempts = Arc::new(dashmap::DashMap::new());
+        let client_identity: types::ClientIdentitySlot =
+            Arc::new(parking_lot::RwLock::new(types::ClientIdentity::from_os()));
         // Which search engine this client gets is a property of its
-        // *configuration*, and of nothing else. The ordinary engine binds the
+        // *configuration*, and of nothing else. The ordinary engine has the
         // UDP SEARCH socket and *additionally* uses any
         // `EPICS_CA_NAME_SERVERS` circuits; C's documented UDP-free mode
         // (`modules/ca/src/client/CAref.html:515-520`) stays an explicit entry
@@ -896,92 +879,38 @@ impl CaClient {
         // gate — a target IOC's CA links now resolve the way a C IOC's do.
         let search_task = reactor.spawn(search::run_search_engine(
             reactor.clone(),
-            addr_list,
-            nameserver_entries,
+            search_transport,
+            search::NameServers::new(nameserver_entries, client_identity.clone(), conn_tmo),
             search_rx,
             search_resp_tx,
             search_attempts.clone(),
-            conn_tmo,
         ));
 
         // Wire each discovery backend's live-update stream into the
         // search engine. `discover()` above was a one-shot scan;
-        // `subscribe()` (mDNS, watch-style DNS) pushes IOCs that come
-        // and go *after* startup. Without this, post-startup IOCs are
-        // never discovered. The `backends` Vec — and the `ServiceDaemon`
-        // an `MdnsBackend` owns — is retained on `CaClient` so the
-        // browse keeps running for the client's lifetime.
+        // `subscribe()` pushes IOCs that come and go *after* startup.
+        // Without this, post-startup IOCs are never discovered.
         #[cfg(all(feature = "client", tokio_backend))]
         let mut discovery_forwarders: Vec<epics_base_rs::runtime::task::TaskHandle<()>> =
             Vec::new();
         #[cfg(all(feature = "client", tokio_backend))]
-        for backend in &backends {
-            if let Some(mut rx) = backend.subscribe() {
+        for (backend, live) in backends.iter().enumerate() {
+            if let Some(mut rx) = live.subscribe() {
                 let fwd_search_tx = search_tx.clone();
                 discovery_forwarders.push(reactor.spawn(async move {
-                    // Ref-count each address by how many discovery deltas
-                    // currently back it. A backend emits one `Added` per
-                    // `(instance, address)` pair and a matching `Removed`
-                    // carrying that exact address — so a multi-homed IOC
-                    // contributes one ref per interface, two IOCs sharing
-                    // an address contribute two refs, and an instance
-                    // re-bind is a `Removed` of the old plus an `Added` of
-                    // the new. `AddAddress`/`RemoveAddress` are forwarded
-                    // only on the 0↔1 edge, so a shared address is
-                    // retracted from the search engine only once the last
-                    // backer is gone.
-                    let mut addr_refs: std::collections::HashMap<SocketAddr, usize> =
-                        std::collections::HashMap::new();
-                    while let Some(evt) = rx.recv().await {
-                        match evt {
-                            crate::discovery::DiscoveryEvent::Added { addr, .. } => {
-                                let n = addr_refs.entry(addr).or_insert(0);
-                                *n += 1;
-                                if *n == 1
-                                    && fwd_search_tx.send(SearchRequest::AddAddress(addr)).is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            crate::discovery::DiscoveryEvent::Removed { addr, .. } => {
-                                if let Some(n) = addr_refs.get_mut(&addr) {
-                                    *n -= 1;
-                                    if *n == 0 {
-                                        addr_refs.remove(&addr);
-                                        if fwd_search_tx
-                                            .send(SearchRequest::RemoveAddress(addr))
-                                            .is_err()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    tracing::debug!(
-                                        %addr,
-                                        "discovery Removed for untracked address — ignored"
-                                    );
-                                }
-                            }
+                    while let Some(event) = rx.recv().await {
+                        let update = SearchRequest::Discovery { backend, event };
+                        if fwd_search_tx.send(update).is_err() {
+                            break;
                         }
                     }
                 }));
             }
         }
 
-        #[cfg(feature = "experimental-rust-tls")]
-        let tls_arc = config.tls.as_ref().and_then(|t| match t {
-            crate::tls::TlsConfig::Client(arc) => Some(arc.clone()),
-            crate::tls::TlsConfig::Server(_) => {
-                tracing::warn!("server-side TlsConfig passed to CaClient; ignoring");
-                None
-            }
-        });
-
         let in_flight = InFlightOps::new();
         let cid_alloc = CidAllocator::new();
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
-        let client_identity: types::ClientIdentitySlot =
-            Arc::new(parking_lot::RwLock::new(types::ClientIdentity::from_os()));
         // The coordinator owns the thread, so its lane ends only after the
         // last callback the coordinator queues.
         let callback_thread = callbacks::CallbackThread::start(&reactor)?;
@@ -989,34 +918,39 @@ impl CaClient {
         let exception_slot: types::CaExceptionSlot =
             Arc::new(types::ExceptionHook::new(lane.clone()));
 
-        let transport_task = {
+        let (circuits_live, circuits) = tokio::sync::watch::channel(());
+        let transport = {
             #[cfg(feature = "experimental-rust-tls")]
             {
-                reactor.spawn(transport::run_transport_manager(
+                transport::run_transport_manager(
                     reactor.clone(),
                     transport_rx,
                     transport_evt_tx,
                     lane.clone(),
                     client_identity.clone(),
-                    tls_arc,
+                    tls,
                     config.tls_server_name.clone(),
                     sni_overrides,
                     conn_tmo,
                     tls_handshake_tmo,
-                ))
+                )
             }
             #[cfg(not(feature = "experimental-rust-tls"))]
             {
-                reactor.spawn(transport::run_transport_manager(
+                transport::run_transport_manager(
                     reactor.clone(),
                     transport_rx,
                     transport_evt_tx,
                     lane.clone(),
                     client_identity.clone(),
                     conn_tmo,
-                ))
+                )
             }
         };
+        reactor.spawn(async move {
+            let _circuits_live = circuits_live;
+            transport.await
+        });
 
         let diagnostics = Arc::new(CaDiagnostics::default());
 
@@ -1024,7 +958,7 @@ impl CaClient {
         let (beacon_ctrl_tx, beacon_ctrl_rx) =
             mpsc::unbounded_channel::<beacon_monitor::BeaconControl>();
 
-        let coordinator = reactor.spawn(run_coordinator(
+        reactor.spawn(run_coordinator(
             coord_rx,
             search_resp_rx,
             transport_evt_rx,
@@ -1043,6 +977,7 @@ impl CaClient {
 
         #[cfg(ca_beacon_monitor)]
         let beacon_task = reactor.spawn(beacon_monitor::run_beacon_monitor(
+            beacon_socket,
             coord_tx.clone(),
             beacon_ctrl_rx,
             repeater_port,
@@ -1063,9 +998,9 @@ impl CaClient {
             #[cfg(exec_backend)]
             context_thread: Some(context_thread),
             callbacks: lane,
-            _coordinator: coordinator,
             _search_task: search_task,
-            _transport_task: transport_task,
+            circuits,
+            conn_tmo,
             #[cfg(ca_beacon_monitor)]
             _beacon_task: beacon_task,
             #[cfg(all(feature = "client", tokio_backend))]
@@ -1090,6 +1025,8 @@ impl CaClient {
     ///   `CA_PROTO_ERROR` (cmd=11) for an op not routed to a callback.
     /// - `CaExceptionKind::ServerDisconnect` — server emitted
     ///   `CA_PROTO_SERVER_DISCONN` for a known channel.
+    /// - `CaExceptionKind::PutNotSent` — a put that
+    ///   [`CaChannel::put_no_callback`] had taken was not sent.
     ///
     /// Routine per-operation errors (timeouts, type mismatches) are
     /// returned through the operation's `Result` and do **not** fire
@@ -1160,16 +1097,24 @@ impl CaClient {
         rx.await.unwrap_or(0)
     }
 
-    /// Graceful shutdown: send ClearChannel for all connected channels
-    /// so servers can release resources immediately.
+    /// End the client, and return once its circuits are gone. Each first sends
+    /// every put accepted on it, one that waits for its channel's states
+    /// included, then closes its sending side and waits up to 30 s for the
+    /// server to close the other. One whose server takes no more
+    /// is given up, one already unresponsive at once:
+    /// [`Self::shutdown_bound`]. Requests made from now on fail.
     pub async fn shutdown(&self) {
-        let (tx, rx) = oneshot::channel();
-        let _ = self.coord_tx.send(CoordRequest::Shutdown { reply: tx });
-        // Wait briefly for the clear commands to be sent. Through the
-        // `runtime::task` seam: on the RTEMS target there is no tokio timer
-        // to drive `tokio::time::timeout`, and shutdown would panic instead
-        // of draining.
-        let _ = epics_base_rs::runtime::task::timeout(Duration::from_secs(2), rx).await;
+        let _ = self.coord_tx.send(CoordRequest::Shutdown);
+        let _ = self.circuits.clone().changed().await;
+    }
+
+    /// The longest [`Self::shutdown`] waits for servers that take no more data
+    /// or never close. One that goes on taking queued puts has the client's
+    /// `EPICS_CA_CONN_TMO` for each 16 KiB of them, and this counts from the
+    /// start of the last or, when that is later, of the last wait for an ENUM
+    /// channel's states ([`CaChannel::put_with_timeout`]).
+    pub fn shutdown_bound(&self) -> std::time::Duration {
+        transport::finish_bound(self.conn_tmo)
     }
 
     /// Create a persistent channel. Returns immediately (starts searching in background).
@@ -1243,14 +1188,6 @@ impl CaClient {
             conn_tx,
         });
 
-        if !refused {
-            let _ = self.search_tx.send(SearchRequest::Schedule {
-                cid,
-                pv_name: pv_name.clone(),
-                reason: SearchReason::Initial,
-            });
-        }
-
         let lifecycle = Arc::new(ChannelLifecycle {
             cid,
             coord_tx: self.coord_tx.clone(),
@@ -1268,6 +1205,8 @@ impl CaClient {
             user_data: Arc::new(Mutex::new(None)),
             _lifecycle: lifecycle,
             reactor: self.reactor.clone(),
+            exceptions: self.exception_slot.clone(),
+            conn_tmo: self.conn_tmo,
             refused,
         };
         (channel, conn_rx)
@@ -1465,7 +1404,10 @@ impl CaClient {
         info
     }
 
-    /// Monitor a PV with callback (legacy API).
+    /// Hand every value of a PV to `callback` until the client is shut
+    /// down, across the PV's disconnects, which the callback is not told of
+    /// ([`CaChannel::subscribe`] reports them). Any other subscription error
+    /// ends it and is returned.
     pub async fn camonitor<F>(&self, pv_name: impl AsRef<[u8]>, mut callback: F) -> CaResult<()>
     where
         F: FnMut(EpicsValue),
@@ -1476,6 +1418,7 @@ impl CaClient {
         while let Some(result) = monitor.recv().await {
             match result {
                 Ok(snap) => callback(snap.value),
+                Err(CaError::Disconnected) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -1484,124 +1427,34 @@ impl CaClient {
     }
 }
 
-/// libca `cac::~cac` parity: best-effort graceful drain on drop.
-///
-/// libca's destructor walks every `tcpiiu` (per-circuit object) and
-/// signals shutdown — the send thread flushes pending writes
-/// (including the `ClearChannel` frames `ca_context_destroy` emits
-/// for every operational channel) before exit, then `pthread_join`
-/// waits for both per-circuit threads to actually finish. The result:
-/// servers learn their channels are gone *immediately* via wire
-/// `ClearChannel`, rather than discovering it via TCP RST + their
-/// own watchdog.
-///
-/// We approximate the same outcome despite the sync `Drop`, spawning a
-/// detached cleanup task through the `runtime::task` spawn seam that
-/// sends `CoordRequest::Shutdown` (the coordinator's handler at line
-/// ~2160 emits `ClearChannel` for every operational channel before
-/// returning) and awaits the reply with a 2-s ceiling. Once the reply
-/// lands, abort the four top-level tasks. Aborts cascade through the
-/// transport's `close::Circuits` → `ServerConnection` Drop → per-circuit
-/// read/write tasks.
-///
-/// The spawn goes through `epics_base_rs::runtime::task::spawn` like the
-/// client's other 17 production tasks, not a bare `tokio::spawn` behind a
-/// `Handle::try_current()` guard: under the RTEMS exec backend the guard
-/// would return `Err` and silently skip the whole cleanup, so the
-/// bounded coordinator shutdown would never run on target. The seam
-/// dispatches onto the callback-band executor there, so the drain runs on
-/// both backends (design doc §5.1, §6 Stage C3).
-///
-/// Residual differences from libca that this can't bridge in a sync
-/// `Drop` body:
-///   * Tokio's `JoinHandle::abort` is cooperative cancellation at the
-///     next `.await`, not pthread cancellation. Tasks blocked on a
-///     non-yielding system call (rare here — every loop has a recv
-///     await) would not unblock immediately. libca achieves the same
-///     by closing the socket; tokio's drop of the socket on cancel
-///     is functionally equivalent.
-///   * The detached cleanup task itself is at the runtime's mercy:
-///     if the runtime tears down before the cleanup task completes,
-///     it gets aborted mid-shutdown. Callers that need GUARANTEED
-///     graceful drain must still call `client.shutdown().await`
-///     before dropping; that path is bounded by the caller's own
-///     await and not by Drop's best effort.
-///   * `ServerConnection::Drop` aborts read/write per-circuit tasks
-///     immediately. We don't drain pending write_tx queues at
-///     per-circuit teardown — the `ClearChannel` frames are queued
-///     into `transport_tx` at the coord level and forwarded to
-///     write_loop, but we don't explicitly wait for write_loop to
-///     flush. This is the same trade-off libca's pre-`SO_LINGER`
-///     behaviour makes: the kernel send buffer + RST handles
-///     last-mile delivery from the server's perspective.
+/// Ends the client as [`CaClient::shutdown`] does, without waiting: its tasks
+/// go on sending what was queued, for as long as the runtime they were
+/// spawned on runs. A caller about to end the runtime or the process awaits
+/// `shutdown` first.
 impl Drop for CaClient {
     fn drop(&mut self) {
-        let coord_tx = self.coord_tx.clone();
-        let coord_abort = self._coordinator.abort_handle();
-        let search_abort = self._search_task.abort_handle();
-        let transport_abort = self._transport_task.abort_handle();
+        let _ = self.coord_tx.send(CoordRequest::Shutdown);
+        self._search_task.abort();
         #[cfg(ca_beacon_monitor)]
-        let beacon_abort = self._beacon_task.abort_handle();
-
+        self._beacon_task.abort();
         // Discovery forwarders hold a `search_tx` clone — abort them
-        // so they don't outlive the client. The `_discovery_backends`
-        // Vec drops with `self`, tearing down any `ServiceDaemon`.
+        // so they don't outlive the client.
         #[cfg(all(feature = "client", tokio_backend))]
         for fwd in &self._discovery_forwarders {
             fwd.abort();
         }
 
-        // Drop must be infallible in ANY thread context. On the tokio
-        // backend `runtime::task::spawn` panics without an ambient
-        // reactor — which is exactly the state of a sync caller
-        // unwinding on its own thread, where the panic would mask the
-        // error that triggered the unwind. Without a reactor the
-        // graceful drain cannot be polled: send the shutdown request
-        // (unbounded, sync) and abort the tasks directly —
-        // `AbortHandle::abort` is thread-safe and runtime-free. The
-        // server reclaims the circuit on TCP close, the same path as a
-        // client that dies without `ca_context_destroy`. The guard is
-        // tokio-only: on the RTEMS exec backend the executor always
-        // exists, and design doc §5.1 forbids silently skipping the
-        // drain there.
-        #[cfg(tokio_backend)]
-        if tokio::runtime::Handle::try_current().is_err() {
-            let (tx, _rx) = oneshot::channel();
-            let _ = coord_tx.send(CoordRequest::Shutdown { reply: tx });
-            coord_abort.abort();
-            transport_abort.abort();
-            search_abort.abort();
-            #[cfg(ca_beacon_monitor)]
-            beacon_abort.abort();
-            return;
-        }
-
+        // Dropped on its own thread, which it does not join; when this is
+        // its last owner, the tasks still parked on it are cancelled then.
         #[cfg(exec_backend)]
-        let context_thread = self.context_thread.take();
-        // Spawn the graceful drain through the `runtime::task` seam so it
-        // runs on the RTEMS exec backend too — a bare `tokio::spawn`
-        // behind a `Handle::try_current()` guard silently skipped it on
-        // target (design doc §5.1).
-        self.reactor.spawn(async move {
-            let (tx, rx) = oneshot::channel();
-            if coord_tx.send(CoordRequest::Shutdown { reply: tx }).is_ok() {
-                // Bounded so a wedged coordinator doesn't keep
-                // the cleanup task alive indefinitely. The bound goes
-                // through the same seam as the `spawn` above: this future
-                // is polled on the RTEMS exec backend, where `tokio::time`
-                // has no timer and panics the band worker.
-                let _ = epics_base_rs::runtime::task::timeout(Duration::from_secs(2), rx).await;
-            }
-            coord_abort.abort();
-            transport_abort.abort();
-            search_abort.abort();
-            #[cfg(ca_beacon_monitor)]
-            beacon_abort.abort();
-            // Dropped on its own thread, which it does not join; when this is
-            // its last owner, the tasks still parked on it are cancelled here.
-            #[cfg(exec_backend)]
-            drop(context_thread);
-        });
+        {
+            let context_thread = self.context_thread.take();
+            let mut circuits = self.circuits.clone();
+            self.reactor.spawn(async move {
+                let _ = circuits.changed().await;
+                drop(context_thread);
+            });
+        }
     }
 }
 
@@ -1670,6 +1523,14 @@ impl PendingRead {
             .settle()
             .await
     }
+
+    /// [`Self::reply`] for the client's own use, which no callback waits on.
+    async fn unsettled(&mut self) -> CaResult<ReadReply> {
+        (&mut self.reply_rx)
+            .await
+            .map_err(|_| CaError::Shutdown)?
+            .unsettled()
+    }
 }
 
 impl Drop for PendingRead {
@@ -1707,12 +1568,220 @@ impl Drop for PendingWrite {
     }
 }
 
+/// A native-typed put callback in flight. One held back waits for its task,
+/// which starts once the admission it was issued under is released.
+struct IssuedPut {
+    write: PendingWrite,
+    held: Option<Box<HeldPut>>,
+    /// The text of a number put to an ENUM channel.
+    number: Option<Box<NumberText>>,
+}
+
+/// A number given as text, which a server takes for a state's string first and
+/// refuses with a bare ECA_PUTFAIL.
+struct NumberText {
+    pv_name: Arc<[u8]>,
+    text: PvString,
+}
+
+impl NumberText {
+    fn refused(&self) -> CaError {
+        CaError::InvalidValue(format!(
+            "{}: the record has no state {:?}, or takes no put; put a number as a number, not as text",
+            String::from_utf8_lossy(&self.pv_name),
+            self.text.as_str_lossy()
+        ))
+    }
+}
+
+impl IssuedPut {
+    /// The completion of a put its caller has handed over: it is sent whether
+    /// this is awaited or dropped.
+    fn accepted(self) -> impl std::future::Future<Output = CaResult<()>> + Send + 'static {
+        if let Some(held) = self.held {
+            held.start(HeldPutReport::Completion);
+        }
+        Self::reply(self.write, self.number)
+    }
+
+    fn reply(
+        write: PendingWrite,
+        number: Option<Box<NumberText>>,
+    ) -> impl std::future::Future<Output = CaResult<()>> + Send + 'static {
+        write.reply().map_err(move |e| match (number, e) {
+            (Some(number), CaError::WriteFailed(ECA_PUTFAIL)) => number.refused(),
+            (_, e) => e,
+        })
+    }
+
+    /// The completion, awaited by the put's own caller: a put still held as
+    /// this is dropped is not sent.
+    async fn awaited(self) -> CaResult<()> {
+        let _back = self.held.map(|held| {
+            let back = held.take_back();
+            held.start(HeldPutReport::Completion);
+            back
+        });
+        Self::reply(self.write, self.number).await
+    }
+}
+
+/// A put whose frame waits for its channel's states ([`StateText`]), read for
+/// it alone: it has its place among the channel's requests, and is sent there
+/// or, when the states do not come or have none for it, fails with the reason.
+struct HeldPut {
+    place: types::HeldPlace,
+    states: PendingRead,
+    deadline: epics_base_rs::runtime::task::Instant,
+    text: StateText,
+    /// `CA_PROTO_WRITE_NOTIFY` and its waiter's ioid, or `CA_PROTO_WRITE` and
+    /// the channel's cid.
+    cmd: u16,
+    id: u32,
+    sid: u32,
+    server_minor: u16,
+    server_addr: SocketAddr,
+    /// Last, so the channel's clear follows the put.
+    channel: CaChannel,
+}
+
+/// Where a held put's failure goes.
+enum HeldPutReport {
+    /// To its waiter.
+    Completion,
+    /// To the caller, which waits until the put is sent.
+    Caller(oneshot::Sender<CaResult<()>>),
+    /// To the client's exception handler: the caller has gone on.
+    Exception,
+}
+
+/// Takes a [`HeldPut`] back as it drops: with the read of the states gone, the
+/// put gives up its place.
+struct TakeBack {
+    io: Arc<CircuitIo>,
+    states: u32,
+}
+
+impl Drop for TakeBack {
+    fn drop(&mut self) {
+        self.io.remove_read(self.states);
+    }
+}
+
+impl HeldPut {
+    fn take_back(&self) -> TakeBack {
+        TakeBack {
+            io: self.states.io.clone(),
+            states: self.states.ioid,
+        }
+    }
+
+    /// Send it once its states are read, on a task of its own: a caller that
+    /// does not poll its completion would hold up the channel. Not to be
+    /// called under the admission, which its place takes as a runtime that has
+    /// ended drops the task here.
+    fn start(self: Box<Self>, report: HeldPutReport) {
+        let reactor = self.channel.reactor.clone();
+        reactor.spawn(self.run(report));
+    }
+
+    /// Send it, for a caller that waits until it is sent: dropped before, it
+    /// is not sent.
+    async fn sent(self: Box<Self>) -> CaResult<()> {
+        let _back = self.take_back();
+        let (tx, rx) = oneshot::channel();
+        self.start(HeldPutReport::Caller(tx));
+        rx.await.unwrap_or(Err(CaError::Shutdown))
+    }
+
+    async fn run(mut self: Box<Self>, report: HeldPutReport) {
+        let frame = self.frame().await;
+        let HeldPut {
+            place,
+            states,
+            id,
+            server_addr,
+            channel,
+            ..
+        } = *self;
+        let sent = match frame {
+            Ok(frame) => place.fill(frame),
+            Err(e) => {
+                drop(place);
+                Err(e)
+            }
+        };
+        match (report, sent) {
+            (HeldPutReport::Caller(tx), sent) => {
+                let _ = tx.send(sent);
+            }
+            (_, Ok(())) | (HeldPutReport::Exception, Err(CaError::Disconnected)) => {}
+            (HeldPutReport::Exception, Err(e)) => types::dispatch_exception(
+                &channel.exceptions,
+                types::put_not_sent_exception(
+                    PvString::from_bytes(&channel.pv_name[..]),
+                    server_addr,
+                    &e,
+                ),
+            ),
+            (HeldPutReport::Completion, Err(e)) => {
+                if let Some(tx) = states.io.claim_write(id) {
+                    let _ = tx.send(types::Answer::local(Err(e)));
+                }
+            }
+        }
+    }
+
+    /// Its frame, by the states the channel has now.
+    async fn frame(&mut self) -> CaResult<Vec<u8>> {
+        let reply =
+            epics_base_rs::runtime::task::timeout_at(self.deadline, self.states.unsettled())
+                .await
+                .unwrap_or(Err(CaError::Timeout));
+        let states = match reply.and_then(CaChannel::decode_raw_read_reply) {
+            Ok(read) => Ok(read.enums.map(|enums| enums.strings).unwrap_or_default()),
+            // Taken back, or the circuit is gone.
+            Err(CaError::Shutdown | CaError::Disconnected) => return Err(CaError::Disconnected),
+            Err(e) => Err(e),
+        };
+        let (dbr_type, value) = match states {
+            Ok(states) => self.text.resolve(&states).ok_or_else(|| {
+                CaError::InvalidValue(format!(
+                    "{}: {:?} is neither a state nor the number of one",
+                    String::from_utf8_lossy(&self.channel.pv_name),
+                    self.text.text.as_str_lossy()
+                ))
+            }),
+            Err(e) => (self.text.more.then(|| self.text.as_text()).flatten())
+                .ok_or_else(|| self.text.states_unread(&self.channel, &e)),
+        }?;
+        CaChannel::build_write_frame(
+            self.cmd,
+            self.sid,
+            dbr_type,
+            1,
+            Some(self.id),
+            value.to_bytes(),
+            self.server_minor,
+        )
+    }
+}
+
 /// A channel's snapshot on the circuit whose send queue admitted the request
 /// being queued: the request senders take one, so no request reaches a
 /// circuit's queue except through its admission.
 struct Admitted<'a> {
     snap: &'a ChannelSnapshotPublic,
-    _admission: &'a types::Admission,
+    cid: u32,
+    admission: &'a types::Admission<'a>,
+}
+
+impl Admitted<'_> {
+    /// Queue a request of the channel, behind what it holds back.
+    #[inline]
+    fn send(&self, frame: Vec<u8>) -> CaResult<()> {
+        self.admission.send(&self.snap.writer, self.cid, frame)
+    }
 }
 
 impl std::ops::Deref for Admitted<'_> {
@@ -1903,10 +1972,11 @@ mod admission {
         value: &EpicsValue,
     ) -> CaResult<WriteAdmit> {
         snap.permit_write()?;
-        validate_count(snap, value.count())?;
+        let count = value.count();
+        validate_count(snap, count)?;
         validate_put_strings(value)?;
         Ok(WriteAdmit {
-            count: value.count(),
+            count,
             payload: value.to_bytes(),
         })
     }
@@ -1929,6 +1999,10 @@ fn validate_count(snap: &ChannelSnapshotPublic, count: u32) -> CaResult<()> {
 /// `put_string()` could write a different value than the caller
 /// supplied. Validate up front so the call fails synchronously.
 const MAX_STRING_SIZE: usize = 40;
+/// What a DBR_GR_ENUM carries: this many states, each cut to this many bytes
+/// with the NUL.
+const MAX_ENUM_STATES: usize = 16;
+const MAX_ENUM_STRING_SIZE: usize = 26;
 fn validate_string_length(s: impl AsRef<[u8]>) -> CaResult<()> {
     // The CA cap is a byte cap (DBR_STRING is a fixed 40-byte field, 39 + NUL),
     // so measure the raw bytes — a lossy text view would mis-count non-UTF-8.
@@ -1938,6 +2012,353 @@ fn validate_string_length(s: impl AsRef<[u8]>) -> CaResult<()> {
         return Err(CaError::WriteFailed(ECA_BADSTR));
     }
     Ok(())
+}
+
+/// The number `text` spells, units after it dropped, in plain decimal digits:
+/// the one spelling every type of field reads whole. An integer field reads
+/// digits alone, so 1 in "1.5e3", and by `dbConvertBase` 0 or 8 in "0x10" and
+/// "010".
+fn plain_decimal(text: &[u8]) -> Option<String> {
+    let space = text.iter().take_while(|&&b| c_isspace(b.into())).count();
+    let text = &text[space..];
+    let read = strtod(text);
+    // "inf" is a number; an overflow only reads as one.
+    if read.len == 0 || (read.erange && read.value.is_infinite()) {
+        return None;
+    }
+    let signed = usize::from(matches!(text[0], b'-' | b'+'));
+    let (number, rest) = (&text[signed..read.len], &text[signed..]);
+    // "0x10" and "0b11", which base 10 leaves at the 0.
+    let end = strtoull(rest, 0).1;
+    let prefixed = end >= number.len() && end > strtoull(rest, 10).1;
+    let magnitude = match strtoull_errno(rest, 0) {
+        Some((n, _)) if prefixed => n.to_string(),
+        // Past 64 bits, and a double's reading stops short of it.
+        None if prefixed && end > number.len() => return None,
+        // Digits past a double's 53 bits stay as they are.
+        _ if number.iter().all(|b| matches!(b, b'0'..=b'9' | b'.')) => {
+            let digits = String::from_utf8_lossy(number);
+            let digits = digits.trim_start_matches('0');
+            let digits = if digits.contains('.') {
+                digits.trim_end_matches('0').trim_end_matches('.')
+            } else {
+                digits
+            };
+            let zero = if digits.starts_with(|c: char| c.is_ascii_digit()) {
+                ""
+            } else {
+                "0"
+            };
+            format!("{zero}{digits}")
+        }
+        _ => decimal_digits(read.value.abs()),
+    };
+    let sign = if text[0] == b'-' { "-" } else { "" };
+    Some(format!("{sign}{magnitude}"))
+}
+
+/// The most texts that fit in a message of 16 KiB, the smallest limit of a
+/// server. None tells its own, and the version does not either: R3.14.12, with
+/// 16 KiB by default, speaks CA 4.13 as R7.0 does, with none.
+const MAX_SURE_TEXTS: u32 =
+    ((crate::protocol::MAX_TCP - crate::protocol::CaHeader::SIZE) / MAX_STRING_SIZE) as u32;
+
+/// Whether `v`, the double nearest to the plain decimal `digits`, has another
+/// whole part, which a 64-bit integer field stores of the digits.
+fn rounds_whole_part(digits: &str, v: f64) -> bool {
+    let magnitude = digits.trim_start_matches('-');
+    let whole = magnitude.split('.').next().unwrap_or(magnitude);
+    whole
+        .parse::<u64>()
+        .is_ok_and(|n| v.abs() as u128 != n.into())
+}
+
+/// `number` in plain decimal digits, which `strtod` reads back as it.
+fn decimal_digits(number: f64) -> String {
+    // Every digit of an integer, whose shortest ones are padded with zeros.
+    if number.fract() == 0.0 {
+        format!("{:.0}", number)
+    } else {
+        number.to_string()
+    }
+}
+
+/// What a native-typed put sends.
+enum NativePut<'v> {
+    /// This value, as this type.
+    Value(DbFieldType, Cow<'v, EpicsValue>),
+    /// What the ENUM channel's states make of a text.
+    ByStates(StateText),
+}
+
+impl NativePut<'_> {
+    /// The numbers of `value` in the `native` type. The error is one that this
+    /// does not carry.
+    fn fitted(value: &EpicsValue, native: DbFieldType) -> Result<Self, Number> {
+        Number::try_each(value, |n| n.fit(native).is_some())?;
+        let numbers = native_numbers(value, native);
+        Ok(Self::Value(native, Cow::Owned(numbers)))
+    }
+}
+
+/// Whether the number `text` starts with is signed, its digits, and what is
+/// after them. "inf" and "nan" are no state's number on any reading.
+fn number_in(text: &[u8]) -> Option<(bool, &[u8], &[u8])> {
+    let space = text.iter().take_while(|&&b| c_isspace(b.into())).count();
+    let text = &text[space..];
+    let signed = matches!(text.first(), Some(b'-' | b'+'));
+    let (number, rest) = text.split_at(strtod(text).len);
+    let number = number.get(usize::from(signed)..)?;
+    matches!(number.first(), Some(b'0'..=b'9' | b'.')).then_some((signed, number, rest))
+}
+
+/// A text that spells a number otherwise than its server reads it: a server
+/// takes a text for a state's string, then for a number by
+/// `epicsParseUInt16(…, dbConvertBase, …)` (`dbConvert.c:1149-1230`), which
+/// reads 8 in "010", 1 in "1.2e1" and, on a menu, nothing in "1.0" or "5 mm".
+/// "010" is as good a state string as any, so only the states tell which it
+/// is.
+struct StateText {
+    text: PvString,
+    number: f64,
+    /// More than the number is there, as in "10 second": where the states do
+    /// not tell, it goes as it is, a state's string or refused by the server.
+    more: bool,
+}
+
+impl StateText {
+    /// `None` for a text its server reads as it is meant: a plain decimal, or
+    /// one that is no number and can only be a state's string.
+    fn new(text: &PvString) -> Option<Self> {
+        let (signed, number, rest) = number_in(text.as_bytes())?;
+        let plain = plain_decimal(text.as_bytes());
+        let more = !rest.iter().all(|&b| c_isspace(b.into()));
+        let as_meant = !signed
+            && plain.as_deref().map(str::as_bytes) == Some(number)
+            && number.iter().all(u8::is_ascii_digit)
+            && !more;
+        (!as_meant).then(|| StateText {
+            text: text.clone(),
+            number: plain.map_or(f64::INFINITY, |n| strtod(n.as_bytes()).value),
+            more,
+        })
+    }
+
+    fn as_text(&self) -> Option<(u16, EpicsValue)> {
+        validate_string_length(self.text.as_bytes()).ok()?;
+        Some((DBR_STRING, EpicsValue::String(self.text.clone())))
+    }
+
+    /// The DBR type and value it is sent as to a channel of these states, as
+    /// `caput` finds them (`caput.c:491-509`), but that its warning for a
+    /// number past them is the server's refusal here. A record of no states, as
+    /// an mbbo with its values alone or a waveform, has none to be past, and
+    /// stores any. `None` when no server takes it.
+    fn resolve(&self, states: &[PvString]) -> Option<(u16, EpicsValue)> {
+        let is_state = |text: &[u8]| states.iter().any(|s| s.as_bytes() == text);
+        // A menu may have more states than a read carries, and longer ones.
+        let is_cut = |state: &PvString| {
+            state.as_bytes().len() >= MAX_ENUM_STRING_SIZE - 1
+                && self.text.as_bytes().starts_with(state.as_bytes())
+        };
+        if is_state(self.text.as_bytes()) || states.iter().any(is_cut) {
+            return self.as_text();
+        }
+        let n = self.number.trunc();
+        let n = (0.0..=f64::from(u16::MAX)).contains(&n).then_some(n as u16);
+        if let Some(n) = n
+            && (states.is_empty() || usize::from(n) < states.len())
+        {
+            return Some((DbFieldType::Enum as u16, EpicsValue::Enum(n)));
+        }
+        // The server knows the states a read leaves out, and stores a
+        // DBR_ENUM of any number.
+        if self.more && states.len() >= MAX_ENUM_STATES {
+            return self.as_text();
+        }
+        let decimal = n?.to_string();
+        (!is_state(decimal.as_bytes()))
+            .then(|| (DBR_STRING, EpicsValue::String(decimal.as_str().into())))
+    }
+
+    fn states_unread(&self, channel: &CaChannel, e: &CaError) -> CaError {
+        CaError::InvalidValue(format!(
+            "{}: whether {:?} is a state or a number is not known, as reading the states failed: {e}",
+            String::from_utf8_lossy(&channel.pv_name),
+            self.text.as_str_lossy()
+        ))
+    }
+}
+
+/// How sure it is that a number sent in a channel's CA type is stored as it
+/// is: the type does not name the field's, and a server casts what the field
+/// cannot hold. A number goes in the CA type if that carries it, as libca's
+/// caller sends it; a text only if every field stores it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Fit {
+    /// Every type of field behind the CA type stores it.
+    Every,
+    /// Some do, and the CA type carries it, a DOUBLE as the nearest double.
+    Some,
+}
+
+/// The least and the largest integer that every type of field behind a channel
+/// of type `native` stores, as it does all between them and zero. An unsigned
+/// field takes "-1" for its largest number, and so each down to that number's
+/// negative (`epicsParseUInt32`).
+fn every_field(native: DbFieldType) -> (i64, i64) {
+    match native {
+        // CHAR or UCHAR.
+        DbFieldType::Char => (-128, 127),
+        DbFieldType::Short => (-0x8000, 0x7fff),
+        // ENUM; LONG or USHORT.
+        DbFieldType::Enum | DbFieldType::Long => (-0xffff, 0xffff),
+        // DOUBLE, ULONG, INT64 or UINT64.
+        DbFieldType::Double => (-0xffff_ffff, 0xffff_ffff),
+        _ => (i64::MIN, i64::MAX),
+    }
+}
+
+/// A number given to a native-typed put.
+#[derive(Clone, Copy)]
+enum Number {
+    Int(i128),
+    Real(f64),
+}
+
+impl Number {
+    /// Whether an integer field of this range, which has zero in it, stores it:
+    /// one drops the fraction.
+    fn within(self, (least, largest): (i64, i64)) -> bool {
+        match self {
+            Self::Int(n) => i128::from(least) <= n && n <= i128::from(largest),
+            Self::Real(v) => least as f64 - 1.0 < v && v < largest as f64 + 1.0,
+        }
+    }
+
+    /// Its [`Fit`] for a channel of type `native`, `None` when no field behind
+    /// that stores it.
+    fn fit(self, native: DbFieldType) -> Option<Fit> {
+        if self.within(every_field(native)) {
+            return Some(Fit::Every);
+        }
+        match native {
+            // A UCHAR reads "-255" as 1, which is its byte. A CHAR is given the
+            // same byte, as by a `ca_put` of a LONG: an old gateway stores a
+            // text as characters.
+            DbFieldType::Char => self.within((-255, 255)).then_some(Fit::Some),
+            DbFieldType::Short | DbFieldType::Enum => None,
+            DbFieldType::Long => self
+                .within((i32::MIN.into(), i32::MAX.into()))
+                .then_some(Fit::Some),
+            DbFieldType::Double => Some(Fit::Some),
+            DbFieldType::Float => {
+                let v = self.as_f64();
+                ((v as f32).is_finite() || !v.is_finite()).then_some(Fit::Every)
+            }
+            _ => Some(Fit::Every),
+        }
+    }
+
+    fn as_f64(self) -> f64 {
+        match self {
+            Self::Int(n) => n as f64,
+            Self::Real(v) => v,
+        }
+    }
+
+    /// `f` of each number of `value` up to the first it refuses, which is the
+    /// error; a text has none.
+    fn try_each(value: &EpicsValue, mut f: impl FnMut(Self) -> bool) -> Result<(), Self> {
+        fn each<T: Copy>(
+            numbers: &[T],
+            number: impl Fn(T) -> Number,
+            f: &mut impl FnMut(Number) -> bool,
+        ) -> Result<(), Number> {
+            numbers.iter().try_for_each(|&n| {
+                let n = number(n);
+                if f(n) { Ok(()) } else { Err(n) }
+            })
+        }
+        let f = &mut f;
+        // `Char` is C's signed epicsInt8, as in every conversion of it.
+        let signed = |n: u8| Self::Int((n as i8).into());
+        let double = |v: f32| Self::Real(v.into());
+        match value {
+            EpicsValue::Char(n) => each(&[*n], signed, f),
+            EpicsValue::CharArray(a) => each(a, signed, f),
+            EpicsValue::UChar(n) => each(&[*n], |n| Self::Int(n.into()), f),
+            EpicsValue::UCharArray(a) => each(a, |n| Self::Int(n.into()), f),
+            EpicsValue::Short(n) => each(&[*n], |n| Self::Int(n.into()), f),
+            EpicsValue::ShortArray(a) => each(a, |n| Self::Int(n.into()), f),
+            EpicsValue::UShort(n)
+            | EpicsValue::Enum(n)
+            | EpicsValue::EnumWithChoices { index: n, .. } => {
+                each(&[*n], |n| Self::Int(n.into()), f)
+            }
+            EpicsValue::UShortArray(a) | EpicsValue::EnumArray(a) => {
+                each(a, |n| Self::Int(n.into()), f)
+            }
+            EpicsValue::Long(n) => each(&[*n], |n| Self::Int(n.into()), f),
+            EpicsValue::LongArray(a) => each(a, |n| Self::Int(n.into()), f),
+            EpicsValue::ULong(n) => each(&[*n], |n| Self::Int(n.into()), f),
+            EpicsValue::ULongArray(a) => each(a, |n| Self::Int(n.into()), f),
+            EpicsValue::Int64(n) => each(&[*n], |n| Self::Int(n.into()), f),
+            EpicsValue::Int64Array(a) => each(a, |n| Self::Int(n.into()), f),
+            EpicsValue::UInt64(n) => each(&[*n], |n| Self::Int(n.into()), f),
+            EpicsValue::UInt64Array(a) => each(a, |n| Self::Int(n.into()), f),
+            EpicsValue::Float(v) => each(&[*v], double, f),
+            EpicsValue::FloatArray(a) => each(a, double, f),
+            EpicsValue::Double(v) => each(&[*v], Self::Real, f),
+            EpicsValue::DoubleArray(a) => each(a, Self::Real, f),
+            EpicsValue::String(_) | EpicsValue::StringArray(_) => Ok(()),
+        }
+    }
+}
+
+impl std::fmt::Display for Number {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Int(n) => write!(f, "{n}"),
+            Self::Real(v) => f.write_str(&fit_dbr_string(decimal_digits(*v))),
+        }
+    }
+}
+
+/// The number of the plain decimal `digits` in the length a DBR_STRING takes,
+/// so that a DOUBLE field still reads it, and an integer one its whole part or
+/// more digits than it takes.
+fn fit_dbr_string(digits: String) -> String {
+    const ROOM: usize = MAX_STRING_SIZE - 1;
+    if digits.len() <= ROOM {
+        return digits;
+    }
+    let (sign, magnitude) = match digits.strip_prefix('-') {
+        Some(magnitude) => ("-", magnitude),
+        None => ("", digits.as_str()),
+    };
+    let whole = magnitude.find('.').unwrap_or(magnitude.len());
+    if whole > 30 {
+        return format!("{sign}{}e{}", &magnitude[..30], whole - 30);
+    }
+    let Some(fraction) = magnitude.strip_prefix("0.") else {
+        return digits[..ROOM].to_string();
+    };
+    let digits = fraction.trim_start_matches('0');
+    let zeros = fraction.len() - digits.len();
+    format!("{sign}0.{}e-{zeros}", &digits[..digits.len().min(30)])
+}
+
+/// `value`, whose numbers fit a channel of type `native`, in that type.
+fn native_numbers(value: &EpicsValue, native: DbFieldType) -> EpicsValue {
+    match value {
+        // C's narrowing stores FLT_MIN for all that is smaller.
+        EpicsValue::Double(v) if native == DbFieldType::Float => EpicsValue::Float(*v as f32),
+        EpicsValue::DoubleArray(a) if native == DbFieldType::Float => {
+            EpicsValue::FloatArray(a.iter().map(|&v| v as f32).collect())
+        }
+        _ => value.convert_to(native),
+    }
 }
 
 /// Reject any DBR_STRING / DBR_STRING_ARRAY element in `value` that
@@ -1994,6 +2415,11 @@ pub struct CaChannel {
     /// channel's own tasks (`sync_group`) start from a thread that has
     /// entered no runtime.
     reactor: epics_base_rs::runtime::task::Reactor,
+    /// Where a put that [`Self::put_no_callback`] took and could not send is
+    /// reported.
+    exceptions: types::CaExceptionSlot,
+    /// `EPICS_CA_CONN_TMO`, the longest a put waits for its channel's states.
+    conn_tmo: Duration,
     /// Its name is one `ca_create_channel` refuses: every request answers
     /// ECA_BADSTR at once.
     refused: bool,
@@ -2079,6 +2505,8 @@ impl CaChannel {
             // one would be testing an object that cannot exist.
             reactor: epics_base_rs::runtime::task::Reactor::current()
                 .expect("`CaChannel::for_test` must be called from an async test body"),
+            exceptions: Default::default(),
+            conn_tmo: Duration::from_secs(30),
             refused: false,
         }
     }
@@ -2293,7 +2721,7 @@ impl CaChannel {
     fn on_circuit<R>(
         &self,
         io: &Arc<CircuitIo>,
-        admission: &types::Admission,
+        admission: &types::Admission<'_>,
         send: impl FnOnce(&Admitted<'_>) -> CaResult<R>,
     ) -> CaResult<R> {
         self.with_snapshot(|snap| {
@@ -2302,7 +2730,8 @@ impl CaChannel {
             }
             send(&Admitted {
                 snap,
-                _admission: admission,
+                cid: self.cid,
+                admission,
             })
         })
     }
@@ -2422,7 +2851,7 @@ impl CaChannel {
         // ECA_BADTYPE / ECA_BADCOUNT synchronously rather than sending.
         crate::protocol::check_write_request(admit.count(), data_type, snap.server_minor)?;
         let (count, payload) = admit.into_parts();
-        snap.writer.send_frame(Self::build_write_frame(
+        snap.send(Self::build_write_frame(
             CA_PROTO_WRITE,
             snap.sid,
             data_type,
@@ -2491,13 +2920,21 @@ impl CaChannel {
                     for &(index, ch) in &channels {
                         match ch.on_circuit(io, admission, |snap| ch.bulk_read(index, snap)) {
                             Ok((read, bytes)) => {
-                                frame.extend_from_slice(&bytes);
-                                reads.push(read);
+                                let queued = if admission.holds(ch.cid) {
+                                    admission.send(&writer, ch.cid, bytes)
+                                } else {
+                                    frame.extend_from_slice(&bytes);
+                                    Ok(())
+                                };
+                                match queued {
+                                    Ok(()) => reads.push(read),
+                                    Err(e) => settled.push((index, Some(Err(e)))),
+                                }
                             }
                             Err(e) => settled.push((index, Some(Err(e)))),
                         }
                     }
-                    if !reads.is_empty() && writer.send_frame(frame).is_err() {
+                    if !frame.is_empty() && writer.send_frame(frame).is_err() {
                         settled.extend(
                             reads
                                 .drain(..)
@@ -2868,7 +3305,7 @@ impl CaChannel {
                     }
                 };
                 let sent = Self::build_read_notify_frame(snap, &admit, ioid)
-                    .and_then(|frame| writer.send_frame(frame));
+                    .and_then(|frame| snap.send(frame));
                 Ok(sent
                     .err()
                     .and_then(|e| Some((e, writer.io.take_read(ioid)?))))
@@ -2905,7 +3342,24 @@ impl CaChannel {
         // Resolve the request mode (`Fixed(0)` → native count; `Autosize`
         // passes its count through, including the `0` autosize request).
         let admit = admit_read(snap, request_type, count.resolve(snap.element_count))?;
+        let cid = self.cid;
+        let waiter = |reply_tx| ReadWaiter::OneShot {
+            cid,
+            mode,
+            reply_tx,
+        };
+        let (read, frame) = self.register_read_notify(snap, &admit, waiter)?;
+        snap.send(frame)?;
+        Ok(read)
+    }
 
+    /// Register `admit`'s read waiter, and frame it.
+    fn register_read_notify(
+        &self,
+        snap: &Admitted<'_>,
+        admit: &ReadAdmit,
+        waiter: impl FnOnce(ReadReplyTx) -> ReadWaiter,
+    ) -> CaResult<(PendingRead, Vec<u8>)> {
         // The get registers in the table of the circuit that carries it, so
         // that circuit's death is what fails it — and one already gone
         // refuses it here rather than leaving it to its caller's timeout.
@@ -2913,22 +3367,15 @@ impl CaChannel {
         let (reply_tx, reply_rx) = oneshot::channel();
         let ioid = writer
             .io
-            .register_read(
-                &self.in_flight,
-                ReadWaiter::OneShot {
-                    cid: self.cid,
-                    mode,
-                    reply_tx,
-                },
-            )
+            .register_read(&self.in_flight, waiter(reply_tx))
             .map_err(|_| CaError::Disconnected)?;
         let read = PendingRead {
             io: writer.io.clone(),
             ioid,
             reply_rx,
         };
-        writer.send_frame(Self::build_read_notify_frame(snap, &admit, ioid)?)?;
-        Ok(read)
+        let frame = Self::build_read_notify_frame(snap, admit, ioid)?;
+        Ok((read, frame))
     }
 
     /// `ca_array_put_callback` of the native type, its completion awaited
@@ -2936,11 +3383,37 @@ impl CaChannel {
     /// `caTimeout` (`caput.c:546`, `:565`). [`Self::put_callback`] and
     /// [`Self::put_with_completion`] hand over the completion with no
     /// deadline.
+    ///
+    /// `value` is converted to the channel's type. A number that this carries
+    /// and the record's field does not hold is cast by the server, as from any
+    /// libca client: 70000 to a USHORT, whose channel is a LONG, stores 4464.
+    /// An integer goes to a DOUBLE channel, which an INT64 field's is too, as
+    /// the nearest double: past 2^53 only a string keeps every digit, and
+    /// `i64::MAX`, rounded up to 2^63, an INT64 field stores as `i64::MIN`.
+    /// One that neither takes is an error. A string stores the number
+    /// it spells: "1.5e3" is 1500 and "0x10" is 16 on an integer field too,
+    /// where [`Self::put_string`] leaves the reading to the server. One that is
+    /// no number of the channel's type is an error at once; an empty one is 0
+    /// on a scalar and fails the put on an array. One string on a CHAR array is
+    /// instead a long string's text.
+    ///
+    /// On an ENUM a string is a state's label first, then its number, and a
+    /// record that has no such state refuses it: one with no states at all, as
+    /// an mbbo with its values alone or a waveform, takes 5 and not "5". For a
+    /// number that is no plain decimal, as "010", "1.0" or "5 mm", the
+    /// channel's states are read first, as `caput` does, since it may as well
+    /// be a label, and where there are none it is stored. The put and the
+    /// channel's later requests wait for them, at most `EPICS_CA_CONN_TMO`;
+    /// when they cannot be read, the put fails. A text with more in it than the
+    /// number, as "10 second", is then left to the server.
     pub async fn put_with_timeout(&self, value: &EpicsValue, timeout: Duration) -> CaResult<()> {
-        self.within(timeout, |snap| {
-            Ok(self.issue_write_notify(snap, value)?.reply())
-        })
-        .await
+        let put = async {
+            let put = self.admitted(|snap| self.issue_write_notify(snap, value));
+            put.await?.awaited().await
+        };
+        epics_base_rs::runtime::task::timeout(timeout, put)
+            .await
+            .unwrap_or(Err(CaError::Timeout))
     }
 
     /// `ca_array_put_callback`: the request is sent when this returns, and
@@ -2948,11 +3421,14 @@ impl CaChannel {
     /// deadline, as libca has none; a disconnect resolves it with
     /// `CaError::Disconnected`. It waits out the send backlog as
     /// [`Self::get_callback`] does; [`Self::put_with_completion`] awaits it.
+    /// It does not wait for an ENUM's states where [`Self::put_with_timeout`]
+    /// reads them: the request is then sent, or fails, once they are there.
     pub fn put_callback(
         &self,
         value: &EpicsValue,
     ) -> CaResult<impl std::future::Future<Output = CaResult<()>> + Send + 'static> {
-        self.admitted_blocking(|snap| Ok(self.issue_write_notify(snap, value)?.reply()))
+        let put = self.admitted_blocking(|snap| self.issue_write_notify(snap, value))?;
+        Ok(put.accepted())
     }
 
     /// [`Self::put_callback`] for a caller that can await: it waits for the
@@ -2963,8 +3439,8 @@ impl CaChannel {
         &self,
         value: &EpicsValue,
     ) -> CaResult<impl std::future::Future<Output = CaResult<()>> + Send + 'static> {
-        self.admitted(|snap| Ok(self.issue_write_notify(snap, value)?.reply()))
-            .await
+        let put = self.admitted(|snap| self.issue_write_notify(snap, value));
+        Ok(put.await?.accepted())
     }
 
     /// [`Self::put_callback`] under an explicit DBR wire type, as
@@ -3007,77 +3483,267 @@ impl CaChannel {
         // `put_as_dbr_*` is answered locally instead of costing the circuit
         // the server would drop it on.
         crate::protocol::check_write_request(admit.count(), dbr_type, snap.server_minor)?;
-        // As a get does (`issue_read_notify`), the put registers in the table
-        // of the circuit that carries it.
-        let writer = &snap.writer;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let ioid = writer
-            .io
-            .register_write(&self.in_flight, self.cid, reply_tx)?;
-        let write = PendingWrite {
-            io: writer.io.clone(),
-            ioid,
-            reply_rx,
-        };
+        let write = self.register_write_notify(snap)?;
         let (count, payload) = admit.into_parts();
-        writer.send_frame(Self::build_write_frame(
+        snap.send(Self::build_write_frame(
             CA_PROTO_WRITE_NOTIFY,
             snap.sid,
             dbr_type,
             count,
-            Some(ioid),
+            Some(write.ioid),
             payload,
             snap.server_minor,
         )?)?;
         Ok(write)
     }
 
-    /// Send `value` as a native-typed `CA_PROTO_WRITE_NOTIFY`.
-    fn issue_write_notify(
-        &self,
-        snap: &Admitted<'_>,
-        value: &EpicsValue,
-    ) -> CaResult<PendingWrite> {
-        {
-            // The frame is stamped with the channel's NATIVE type below, so
-            // the payload must be the native encoding. A caller variant that
-            // differs (e.g. `Long` on an ENUM field) would otherwise ship a
-            // native-typed header over foreign bytes, and the server —
-            // which decodes strictly against the header type — would read
-            // the first two bytes of the big-endian i32 as the enum index:
-            // `Long(1)` landed as 0, silently. `convert_to` is the single
-            // value-coercion owner (C cast semantics), so the header/payload
-            // pairing holds for every variant. Menu labels still go through
-            // `put_string`, which the server resolves against its menu. The gate
-            // counts the converted value — the actual wire request, whose count
-            // conversion can change (String → CHAR-array on a CHAR field).
-            let value = value.convert_to(snap.native_type);
-            self.send_write_notify(snap, snap.native_type as u16, &value)
+    /// Register a put's waiter, as a get's ([`Self::register_read_notify`]) in
+    /// the table of the circuit that carries it.
+    fn register_write_notify(&self, snap: &Admitted<'_>) -> CaResult<PendingWrite> {
+        let io = &snap.writer.io;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let ioid = io.register_write(&self.in_flight, self.cid, reply_tx)?;
+        Ok(PendingWrite {
+            io: io.clone(),
+            ioid,
+            reply_rx,
+        })
+    }
+
+    /// Send `value` as a native-typed `CA_PROTO_WRITE_NOTIFY`. The gate
+    /// counts the converted value, whose count conversion can change (a
+    /// string on a CHAR channel).
+    fn issue_write_notify(&self, snap: &Admitted<'_>, value: &EpicsValue) -> CaResult<IssuedPut> {
+        let number = |text: &PvString| {
+            Box::new(NumberText {
+                pv_name: self.pv_name.clone(),
+                text: text.clone(),
+            })
+        };
+        match self.native_put(snap, value)? {
+            NativePut::Value(as_type, value) => Ok(IssuedPut {
+                write: self.send_write_notify(snap, as_type as u16, &value)?,
+                held: None,
+                number: match &*value {
+                    _ if snap.native_type != DbFieldType::Enum => None,
+                    EpicsValue::String(text) => Some(text),
+                    EpicsValue::StringArray(texts) => texts.first(),
+                    _ => None,
+                }
+                .filter(|text| number_in(text.as_bytes()).is_some())
+                .map(number),
+            }),
+            NativePut::ByStates(text) => {
+                snap.permit_write()?;
+                let write = self.register_write_notify(snap)?;
+                let number = number(&text.text);
+                let held = self.hold_put(snap, text, CA_PROTO_WRITE_NOTIFY, write.ioid)?;
+                Ok(IssuedPut {
+                    write,
+                    held: Some(held),
+                    number: Some(number),
+                })
+            }
         }
     }
 
+    /// Give a put of `text` its place among the channel's requests, and read
+    /// the states it is resolved by. That read goes out at once: everything it
+    /// is to follow is on the circuit or of this channel, and no put to an
+    /// ENUM channel changes the channel's states.
+    fn hold_put(
+        &self,
+        snap: &Admitted<'_>,
+        text: StateText,
+        cmd: u16,
+        id: u32,
+    ) -> CaResult<Box<HeldPut>> {
+        let admit = admit_read(snap, DBR_GR_ENUM, 1).map_err(|e| text.states_unread(self, &e))?;
+        let cid = self.cid;
+        let waiter = |reply_tx| ReadWaiter::States { cid, reply_tx };
+        let (states, frame) = self.register_read_notify(snap, &admit, waiter)?;
+        snap.writer.send_frame(frame)?;
+        Ok(Box::new(HeldPut {
+            place: snap.admission.hold(&snap.writer, self.cid),
+            states,
+            deadline: epics_base_rs::runtime::task::deadline_from_now(self.conn_tmo),
+            text,
+            cmd,
+            id,
+            sid: snap.sid,
+            server_minor: snap.server_minor,
+            server_addr: snap.server_addr,
+            channel: self.clone(),
+        }))
+    }
+
+    /// The DBR type and value a native-typed put sends for `value`, the one
+    /// conversion every such put goes through: the server decodes strictly
+    /// against the type, so the value must be in it.
+    ///
+    /// The CA type does not name the field's: a DOUBLE channel may be an INT64
+    /// and a LONG one a USHORT. A number that the CA type carries goes in it, as
+    /// from any libca client, and what a narrower field makes of it is the
+    /// server's; a CHAR channel's is its byte, down to the -255 that a UCHAR
+    /// takes for 1. An integer of which a double loses digits goes as the
+    /// nearest one, and as text only where it is given as text. Any other is
+    /// refused here.
+    ///
+    /// A text is the number it spells ([`plain_decimal`]), stored as that or
+    /// refused. On a channel of one element it goes as DBR_STRING whenever that
+    /// has room for it, but to a FLOAT field, which stores FLT_MAX from a number
+    /// and refuses it as text; in an array, only when not every field behind
+    /// the CA type stores its numbers, as the field refuses what it cannot hold.
+    /// One of more texts than every server takes ([`MAX_SURE_TEXTS`]) goes as
+    /// text only when that keeps digits that a number loses.
+    ///
+    /// An ENUM's text goes as it is, for the server to find the state, but one
+    /// that the server would misread by its states ([`StateText`]). Only the
+    /// field knows what the empty string is: 0 on a scalar and refused on an
+    /// array, of which one element may be either. One string on a CHAR array is
+    /// a long string's bytes.
+    #[inline(always)]
+    fn native_put<'v>(
+        &self,
+        snap: &ChannelSnapshotPublic,
+        value: &'v EpicsValue,
+    ) -> CaResult<NativePut<'v>> {
+        if value.db_field_type() == snap.native_type {
+            return Ok(NativePut::Value(snap.native_type, Cow::Borrowed(value)));
+        }
+        self.native_put_checked(snap, value)
+    }
+
+    /// [`Self::native_put`] of a value of another type than the channel's.
+    #[inline(never)]
+    fn native_put_checked<'v>(
+        &self,
+        snap: &ChannelSnapshotPublic,
+        value: &'v EpicsValue,
+    ) -> CaResult<NativePut<'v>> {
+        let native = snap.native_type;
+        let array = snap.element_count > 1;
+        let refused = |number: &dyn std::fmt::Debug| {
+            CaError::InvalidValue(format!(
+                "{}: {number:?} is no number a {native:?} channel takes",
+                String::from_utf8_lossy(&self.pv_name),
+            ))
+        };
+        let strings = match value {
+            EpicsValue::String(_) if native == DbFieldType::Char && array => None,
+            EpicsValue::String(s) => Some(std::slice::from_ref(s)),
+            EpicsValue::StringArray(a) => Some(&a[..]),
+            _ => None,
+        };
+        let Some(strings) = strings else {
+            return NativePut::fitted(value, native).map_err(|n| refused(&n.to_string()));
+        };
+        // A C server stores the first state that has no string.
+        if native == DbFieldType::Enum && !array && strings.is_empty() {
+            snap.permit_write()?;
+            return Err(CaError::BadCount);
+        }
+        if native == DbFieldType::Enum
+            && !array
+            && let [text] = strings
+            && let Some(text) = StateText::new(text)
+            && !(text.more && snap.permit_read().is_err())
+        {
+            return Ok(NativePut::ByStates(text));
+        }
+        if native == DbFieldType::String || (native == DbFieldType::Enum && !array) {
+            return Ok(NativePut::Value(DbFieldType::String, Cow::Borrowed(value)));
+        }
+        let mut numbers = Vec::with_capacity(strings.len());
+        let mut worst = Fit::Every;
+        // As text, a server refuses it for the underflow.
+        let mut subnormal = false;
+        let mut rounded = false;
+        for s in strings {
+            if s.as_bytes().is_empty() && !array {
+                numbers.push(String::new());
+                continue;
+            }
+            let number = plain_decimal(s.as_bytes()).and_then(|n| {
+                let v = strtod(n.as_bytes()).value;
+                // `epicsParseFloat` has none below zero.
+                let underflow =
+                    native == DbFieldType::Float && v > 0.0 && v < f32::MIN_POSITIVE.into();
+                let number = n.parse().map_or(Number::Real(v), Number::Int);
+                worst = worst.max(number.fit(native)?);
+                subnormal |= v.is_subnormal();
+                rounded |= rounds_whole_part(&n, v);
+                (!underflow).then_some(n)
+            });
+            numbers.push(number.ok_or_else(|| refused(&s.as_str_lossy()))?);
+        }
+        let has_room = |n: &String| {
+            n.is_empty() || (n.len() < MAX_STRING_SIZE && native != DbFieldType::Float)
+        };
+        let texts = numbers.len() as u32;
+        let sure = texts <= MAX_SURE_TEXTS
+            && crate::protocol::check_write_request(texts, DBR_STRING, snap.server_minor).is_ok();
+        let as_text = match worst {
+            Fit::Every => !array && numbers.iter().all(has_room),
+            Fit::Some => (sure || rounded) && !(subnormal && native == DbFieldType::Double),
+        };
+        if as_text {
+            let texts = numbers.into_iter().map(|n| fit_dbr_string(n).into());
+            let texts = Cow::Owned(EpicsValue::StringArray(texts.collect()));
+            return Ok(NativePut::Value(DbFieldType::String, texts));
+        }
+        let values: Vec<f64> = numbers.iter().map(|n| strtod(n.as_bytes()).value).collect();
+        let values = native_numbers(&EpicsValue::DoubleArray(values.into()), native);
+        Ok(NativePut::Value(native, Cow::Owned(values)))
+    }
+
     /// Put with no completion (CA_PROTO_WRITE): waits out the circuit's
-    /// send backlog, as libca's `ca_put` does, and never for the server's
+    /// send backlog, as libca's `ca_put` does, and an ENUM's states where
+    /// [`Self::put_with_timeout`] reads them, and never for the server's
     /// acknowledgement. Used by ophyd's EpicsMotor.set(), which monitors
     /// DMOV for completion instead.
+    ///
+    /// A string that [`Self::put_with_timeout`] refuses at once is an error
+    /// here. One that only the server refuses, as an ENUM channel's that names
+    /// no state, is reported only as a server exception
+    /// ([`CaClient::set_exception_handler`]).
     pub async fn put_nowait(&self, value: &EpicsValue) -> CaResult<()> {
-        self.admitted(|snap| self.write_native(snap, value)).await
+        match self.admitted(|snap| self.write_native(snap, value)).await? {
+            Some(held) => held.sent().await,
+            None => Ok(()),
+        }
     }
 
     /// `ca_array_put`: the request is sent when this returns, and nothing
     /// reports its completion. It waits out the send backlog as
     /// [`Self::get_callback`] does (`oldChannelNotify.cpp:498`);
-    /// [`Self::put_nowait`] awaits it.
+    /// [`Self::put_nowait`] awaits it, and reports what this does. One that
+    /// waits for an ENUM's states, as in [`Self::put_callback`], and fails
+    /// raises [`CaExceptionKind::PutNotSent`].
     pub fn put_no_callback(&self, value: &EpicsValue) -> CaResult<()> {
-        self.admitted_blocking(|snap| self.write_native(snap, value))
+        let held = self.admitted_blocking(|snap| self.write_native(snap, value))?;
+        if let Some(held) = held {
+            held.start(HeldPutReport::Exception);
+        }
+        Ok(())
     }
 
-    /// A native-typed `CA_PROTO_WRITE`, sent at once.
-    fn write_native(&self, snap: &Admitted<'_>, value: &EpicsValue) -> CaResult<()> {
-        // Native encoding to match the native-typed header; see
-        // `issue_write_notify`.
-        let value = value.convert_to(snap.native_type);
-        self.send_write_nowait_fast(snap, snap.native_type as u16, admit_write(snap, &value)?)
+    /// A native-typed `CA_PROTO_WRITE`, sent at once unless it is held.
+    fn write_native(
+        &self,
+        snap: &Admitted<'_>,
+        value: &EpicsValue,
+    ) -> CaResult<Option<Box<HeldPut>>> {
+        match self.native_put(snap, value)? {
+            NativePut::Value(as_type, value) => self
+                .send_write_nowait_fast(snap, as_type as u16, admit_write(snap, &value)?)
+                .map(|()| None),
+            NativePut::ByStates(text) => {
+                snap.permit_write()?;
+                self.hold_put(snap, text, CA_PROTO_WRITE, self.cid)
+                    .map(Some)
+            }
+        }
     }
 
     /// Write `value`'s payload under an explicit DBR wire type
@@ -3093,8 +3759,8 @@ impl CaChannel {
     /// `EpicsValue::String` writes one 40-byte `DBR_STRING` and an
     /// `EpicsValue::CharArray` writes `bytes.len()` `DBR_CHAR`.
     ///
-    /// Distinct from [`Self::put_with_timeout`], which forces the channel
-    /// native type and is the programmatic native-typed write API. Use
+    /// Distinct from [`Self::put_with_timeout`], which converts `value` to
+    /// the channel's native type and is the programmatic write API. Use
     /// this only for C-tool-parity paths that must control the wire type.
     ///
     /// A `dbr_type` past `LAST_BUFFER_TYPE` is refused here with
@@ -3306,12 +3972,13 @@ impl CaChannel {
     /// Like [`Self::subscribe_with_mask_readback`], but bounds the monitor
     /// to at most `req_count` array elements (`camonitor -#`); `None`
     /// requests the full native count. The cap is clamped to the channel's
-    /// native element count at connect-time — `reqElems > nElems` requests
-    /// `nElems`, mirroring C `camonitor.c:169` — and re-clamped on reconnect
-    /// against the fresh native count, so a large-waveform monitor transfers
-    /// and decodes only the requested slice on every event instead of the
-    /// whole array (C `camonitor.c:168-180` applies `reqElems` to the
-    /// `ca_create_subscription` count).
+    /// native element count at the first connect — `reqElems > nElems`
+    /// requests `nElems`, mirroring C `camonitor.c:169` — so a large-waveform
+    /// monitor transfers and decodes only the requested slice on every event
+    /// instead of the whole array (C `camonitor.c:168-180` applies `reqElems`
+    /// to the `ca_create_subscription` count). As in C it is clamped again
+    /// only for a PV that returns with another native type: one that returns
+    /// with more elements goes on sending as many as before.
     pub async fn subscribe_with_mask_readback_count(
         &self,
         deadband: f64,
@@ -3779,12 +4446,7 @@ async fn run_coordinator(
 ) {
     let lane = callback_thread.lane();
     let mut channels: HashMap<u32, ChannelInner> = HashMap::new();
-    let mut pending_wait_connected: HashMap<u32, Vec<oneshot::Sender<()>>> = HashMap::new();
-    let mut pending_found: HashMap<u32, (SocketAddr, types::ReplySetUp)> = HashMap::new();
     let mut subscriptions = SubscriptionRegistry::new();
-    // per-circuit flow control. EVENTS_OFF/ON is a per-tcpiiu
-    // CA message, so the outstanding-event count and the on/off gate
-    // are tracked per `(server_addr, priority)`.
 
     loop {
         tokio::select! {
@@ -3792,11 +4454,15 @@ async fn run_coordinator(
                 let Some(req) = req else { return };
                 match req {
                     CoordRequest::RegisterChannel { cid, pv_name, priority, conn_tx } => {
-                        // Drain any waiters that arrived before registration.
-                        for waiter in pending_wait_connected.remove(&cid).unwrap_or_default() {
-                            conn_tx.wait_connected(waiter);
-                        }
+                        // Searched for from here, after which its replies
+                        // find it registered; one that finds no channel is
+                        // of a channel dropped since.
                         let link = if channel_name_is_creatable(pv_name.as_bytes()) {
+                            let _ = search_tx.send(SearchRequest::Schedule {
+                                cid,
+                                pv_name: pv_name.clone(),
+                                reason: SearchReason::Initial,
+                            });
                             Link::Searching
                         } else {
                             Link::Refused
@@ -3814,12 +4480,6 @@ async fn run_coordinator(
                             conn_tx,
                             last_connected_at: None,
                         });
-                        // Process any Found response that arrived before registration.
-                        if let Some((server_addr, set_up)) = pending_found.remove(&cid)
-                            && let Some(ch) = channels.get_mut(&cid)
-                        {
-                            create_found(ch, server_addr, set_up, &transport_tx);
-                        }
                     }
                     CoordRequest::WaitConnected { cid, reply } => {
                         if let Some(ch) = channels.get(&cid) {
@@ -3827,13 +4487,6 @@ async fn run_coordinator(
                             // as libca's `ca_pend_io` wakes from the connect
                             // callback's path (`oldChannelNotify.cpp:80-97`).
                             ch.conn_tx.wait_connected(reply);
-                        } else {
-                            // Channel not yet registered — stash the waiter
-                            // so RegisterChannel can drain it when it arrives.
-                            pending_wait_connected
-                                .entry(cid)
-                                .or_default()
-                                .push(reply);
                         }
                     }
                     CoordRequest::Subscribe { cid, mask, deadband, consumer, kind, reply } => {
@@ -3853,13 +4506,6 @@ async fn run_coordinator(
                             let request = ch.link.circuit_and_type().map(|(native, circuit)| {
                                 (kind.connect(native, ch.element_count, false), circuit.clone())
                             });
-                            // C keeps the user's cap in `netSubscription::count`
-                            // and resolves the WIRE count per request via
-                            // `getCount(guard, CA_V413(minor))` (`netIO.h:241-251`)
-                            // — so the zero-count autosize contract is only used
-                            // with a peer that implements it.
-                            let peer_minor = ch.link.circuit().map_or(0, |c| c.server_minor());
-
                             // allocate the subid here, where the
                             // live subscription table lives, so the wrap
                             // probe sees every active subscription. The
@@ -3883,21 +4529,17 @@ async fn run_coordinator(
                             }
                             subscriptions.add(rec);
 
-                            if let Some(((data_type, count), circuit)) = request {
+                            if let Some((request, circuit)) = request {
                                 // C `tcpiiu::subscriptionRequest`
                                 // (`tcpiiu.cpp:1572-1585`): resolve the wire
                                 // count, then bound it against what the circuit
                                 // can carry. Past the bound the subscription is
                                 // never installed and `ca_create_subscription`
                                 // returns ECA_TOLARGE.
-                                let wire_count = crate::protocol::subscription_wire_count(
-                                    count,
-                                    ch.element_count,
-                                    data_type,
-                                    peer_minor,
-                                );
-                                let wire_count = match wire_count {
-                                    Ok(c) => c,
+                                let wire =
+                                    request.wire(ch.element_count, circuit.server_minor());
+                                let (data_type, count) = match wire {
+                                    Ok(wire) => wire,
                                     Err(e) => {
                                         subscriptions.remove(subid);
                                         let _ = reply.send(Err(e));
@@ -3907,7 +4549,7 @@ async fn run_coordinator(
                                 let _ = transport_tx.send(TransportCommand::Subscribe {
                                     sid: ch.sid,
                                     data_type,
-                                    count: wire_count,
+                                    count,
                                     subid,
                                     mask,
                                     server_addr,
@@ -3981,7 +4623,7 @@ async fn run_coordinator(
                         {
                             let view = ch.conn_tx.view();
                             let point = lane.point_of(circuit.queue(), [view.lane()]);
-                            circuit.fail_io_of(&affected, point);
+                            circuit.end_io_of(&affected, point);
                         }
                     }
                     CoordRequest::GetWatchdogDelay { cid, reply } => {
@@ -4010,24 +4652,7 @@ async fn run_coordinator(
                             .map(|ch| (ch.state(), ch.server_addr, ch.priority));
                         let _ = reply.send(operational_circuit_count(states));
                     }
-                    CoordRequest::Shutdown { reply } => {
-                        // Send ClearChannel for all connected channels
-                        for ch in channels.values() {
-                            if let Some(circuit) = ch.link.circuit()
-                                && let Some(addr) = ch.server_addr
-                            {
-                                let _ = transport_tx.send(TransportCommand::ClearChannel {
-                                    cid: ch.cid,
-                                    sid: ch.sid,
-                                    server_addr: addr,
-                                    priority: ch.priority,
-                                    circuit: circuit.clone(),
-                                });
-                            }
-                        }
-                        let _ = reply.send(());
-                        return; // Exit coordinator loop
-                    }
+                    CoordRequest::Shutdown => return,
                     #[cfg(ca_beacon_monitor)]
                     CoordRequest::ForceRescanServer { server_addr, kind } => {
                         // FirstSighting is a per-client bookkeeping
@@ -4113,10 +4738,6 @@ async fn run_coordinator(
                     SearchResponse::Found { cid, server_addr, set_up } => {
                         if let Some(ch) = channels.get_mut(&cid) {
                             create_found(ch, server_addr, set_up, &transport_tx);
-                        } else {
-                            // Channel not registered yet — stash the Found
-                            // response so RegisterChannel can process it.
-                            pending_found.insert(cid, (server_addr, set_up));
                         }
                     }
                     // deliver ECA_DBLCHNL via the registered
@@ -4129,10 +4750,12 @@ async fn run_coordinator(
                         pv_name,
                         prev_addr,
                         new_addr,
+                        under_way,
                     } => {
-                        types::dispatch_exception(
+                        types::dispatch_report(
                             &exception_slot,
                             types::multiply_defined_pv_exception(pv_name, prev_addr, new_addr),
+                            under_way,
                         );
                     }
                 }
@@ -4173,7 +4796,7 @@ async fn run_coordinator(
                     TransportEvent::ChannelCreated(ev) => {
                         let types::ChannelCreated { cid, sid, native_type, element_count, access, server_addr, priority, writer } = *ev;
                         if let Some(ch) = channels.get_mut(&cid) {
-                            let was_disconnected = matches!(ch.state(), ChannelState::Disconnected);
+                            let reconnected = ch.last_connected_at.is_some();
                             // epics-base `16877577` parity: detect native
                             // DBR type change across reconnects so consumers
                             // (camonitor, archiver) can rebuild their
@@ -4188,7 +4811,7 @@ async fn run_coordinator(
                             let circuit = writer.io.clone();
                             let server_minor = circuit.server_minor();
                             let sid = sid.unwrap_or(ch.sid);
-                            ch.link = Link::Connected(native_type, circuit.clone());
+                            ch.link = Link::connected(native_type, circuit.clone());
                             ch.sid = sid;
                             ch.last_native = Some(native_type);
                             ch.element_count = element_count;
@@ -4209,13 +4832,12 @@ async fn run_coordinator(
                                 server_minor,
                             };
 
-                            if was_disconnected {
+                            if reconnected {
                                 tracing::info!(pv = %ch.pv_name, cid, sid, server = %server_addr, "channel reconnected");
                             } else {
                                 tracing::info!(pv = %ch.pv_name, cid, sid, server = %server_addr, "channel connected");
                             }
                             metrics::counter!("ca_client_connections_total", "server" => server_addr.to_string()).increment(1);
-                            metrics::gauge!("ca_client_channels_connected").increment(1.0);
 
                             // Clear the diagnostic counter SYNCHRONOUSLY here,
                             // before any waiter wakes or Connected fires. The
@@ -4263,7 +4885,7 @@ async fn run_coordinator(
                             );
                             diag.connections.fetch_add(1, Ordering::Relaxed);
                             diag.record(DiagEvent::Connected { pv: ch.pv_name.to_string(), server: server_addr });
-                            if restored > 0 || stale > 0 {
+                            if reconnected {
                                 diag.reconnections.fetch_add(1, Ordering::Relaxed);
                                 diag.subscriptions_restored.fetch_add(restored as u64, Ordering::Relaxed);
                                 diag.subscriptions_stale.fetch_add(stale as u64, Ordering::Relaxed);
@@ -4407,7 +5029,7 @@ async fn run_coordinator(
                         // `connectedList.count()`) — and then walks each of
                         // them through `nciu::unresponsiveCircuitNotify`.
                         let connected_on =
-                            |ch: &ChannelInner| matches!(&ch.link, Link::Connected(_, on) if Arc::ptr_eq(on, &circuit));
+                            |ch: &ChannelInner| matches!(ch.link, Link::Connected(_)) && ch.link.installed_on(&circuit);
                         if channels.values().any(connected_on) {
                             types::dispatch_circuit_exception(
                                 &exception_slot,
@@ -4447,10 +5069,7 @@ async fn run_coordinator(
                         // changed during the gap remained invisible.
                         let mut recovered_cids: Vec<u32> = Vec::new();
                         for ch in channels.values_mut() {
-                            if let Link::Unresponsive(native, circuit) = &ch.link
-                                && Arc::ptr_eq(circuit, &io)
-                            {
-                                ch.link = Link::Connected(*native, circuit.clone());
+                            if ch.link.respond_on(&io) {
                                 // The down edge told the receiver no-rights;
                                 // C's connect handlers re-read the held
                                 // permits (`dbCa.c:875-876`,
@@ -4466,20 +5085,15 @@ async fn run_coordinator(
                         for cid in recovered_cids {
                             for sub_id in subscriptions.for_cid(cid) {
                                 if let Some(rec) = subscriptions.get(sub_id) {
-                                    if let Some((data_type, req_count)) = rec.kind.request() {
+                                    if let Some(request) = rec.kind.request() {
                                         if let Some(ch) = channels.get(&cid) {
                                             if let Some(addr) = ch.server_addr {
                                                 let peer_minor = ch
                                                     .link
                                                     .circuit()
                                                     .map_or(0, |c| c.server_minor());
-                                                match crate::protocol::read_notify_wire_count(
-                                                    req_count,
-                                                    ch.element_count,
-                                                    data_type,
-                                                    peer_minor,
-                                                ) {
-                                                    Ok(count) => {
+                                                match request.wire(ch.element_count, peer_minor) {
+                                                    Ok((data_type, count)) => {
                                                         // C issues this
                                                         // READ_NOTIFY under
                                                         // the subscription's
@@ -4581,9 +5195,7 @@ enum DisconnectKind {
 impl DisconnectKind {
     fn leave(self, link: Link) -> Link {
         match (self, link) {
-            (Self::Unresponsive, Link::Connected(native, circuit)) => {
-                Link::Unresponsive(native, circuit)
-            }
+            (Self::Unresponsive, Link::Connected(on)) => Link::Unresponsive(on),
             (Self::Unresponsive, other) => other,
             (Self::CircuitGone, _) => Link::Disconnected,
         }
@@ -4665,7 +5277,10 @@ fn disconnect_channels(
         .collect();
     for circuit in circuits {
         let point = lane.point_of(circuit.queue(), views.iter().map(|view| view.lane()));
-        circuit.fail_io_of(&affected_set, point);
+        match kind {
+            DisconnectKind::CircuitGone => circuit.end_io_of(&affected_set, point),
+            DisconnectKind::Unresponsive => circuit.fail_io_of(&affected_set, point),
+        }
     }
 
     for cid in &affected {
@@ -4935,7 +5550,6 @@ fn handle_disconnect(
         );
         metrics::counter!("ca_client_disconnections_total", "server" => server_addr.to_string())
             .increment(1);
-        metrics::gauge!("ca_client_channels_connected").decrement(affected_cids.len() as f64);
     }
 }
 
@@ -5043,23 +5657,15 @@ fn cancel_subscription(
     // while the circuit is unresponsive.
     if let Some(ch) = channels.get(&rec.cid)
         && let Some(circuit) = ch.link.circuit()
-        && let Some((data_type, req_count)) = rec.kind.request()
+        && let Some(request) = rec.kind.request()
     {
         let server_addr = ch.server_addr.unwrap();
-        // C `tcpiiu::subscriptionCancelRequest` (`tcpiiu.cpp:1659`)
-        // re-resolves the wire count through the same
-        // `getCount(CA_V413(minor))` gate the EVENT_ADD used, so the cancel
-        // echoes the count the server was given.
-        let peer_minor = circuit.server_minor();
+        let (data_type, count) = request.wire_cancel(ch.element_count, circuit.server_minor());
         let _ = transport_tx.send(TransportCommand::Unsubscribe {
             sid: ch.sid,
             subid,
             data_type,
-            count: crate::protocol::subscription_cancel_wire_count(
-                req_count,
-                ch.element_count,
-                peer_minor,
-            ),
+            count,
             server_addr,
             priority: ch.priority,
             circuit: circuit.clone(),
@@ -5067,40 +5673,29 @@ fn cancel_subscription(
     }
 }
 
-/// Resolve one `EPICS_CA_ADDR_LIST` SEARCH destination.
-/// `EPICS_CA_NAME_SERVERS` entries go through `parse_nameserver_list` instead.
-fn resolve_host(host: &str, port: u16) -> CaResult<SocketAddr> {
-    // Try direct IP parse first (fast path)
-    if let Ok(ip) = host.parse::<Ipv4Addr>() {
-        return Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)));
-    }
-    // DNS resolution — prefer IPv4 (CA protocol is IPv4-only)
-    use std::net::ToSocketAddrs;
-    let addr_str = format!("{host}:{port}");
-    let addrs: Vec<SocketAddr> = addr_str
-        .to_socket_addrs()
-        .map_err(|e| CaError::Protocol(format!("cannot resolve '{host}': {e}")))?
-        .collect();
-    addrs
-        .iter()
-        .find(|a| a.is_ipv4())
-        .or(addrs.first())
-        .copied()
-        .ok_or_else(|| CaError::Protocol(format!("no addresses for '{host}'")))
+fn no_udp_socket(which: &str, e: std::io::Error) -> CaError {
+    std::io::Error::new(
+        e.kind(),
+        format!("CA client: cannot open its UDP {which} socket: {e}"),
+    )
+    .into()
 }
 
-/// One entry in `EPICS_CA_ADDR_LIST` with its original DNS form
-/// retained — addresses the Launchpad #488 / GitHub #862/#863 family
-/// where startup-time-only DNS resolution leaves stale IPs after a
-/// peer restarts on a new IP.
-///
-/// `hostname == None` means the entry was a literal IPv4; nothing to
-/// re-resolve. `hostname == Some(name)` means the entry started life
-/// as a DNS name and a reconnection path may call `resolve_host`
-/// again to refresh `sock`.
-#[derive(Debug, Clone)]
+/// Runs the lookups of configured host names: one blocks its thread until the
+/// resolver gives up, which takes as long as the site's DNS is silent.
+static HOST_LOOKUPS: OffloadPool = OffloadPool::new("CAC-DNS", ThreadPriority::Low);
+
+/// How long the redial of a name server waits for its host name's address
+/// before it dials the last one.
+const HOST_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// One entry of `EPICS_CA_ADDR_LIST` or `EPICS_CA_NAME_SERVERS`. It keeps the
+/// host name it was given by, so that a peer which moves is followed
+/// (epics-base#488, #862, #863).
 pub(crate) struct AddrEntry {
+    /// The last address the host name had, or the literal.
     pub sock: SocketAddr,
+    /// `None` for an IP literal.
     pub hostname: Option<String>,
     pub port: u16,
     /// TLS-only: SNI registry this entry publishes fresh resolutions
@@ -5108,6 +5703,20 @@ pub(crate) struct AddrEntry {
     /// `EPICS_CA_NAME_SERVERS` entries; `None` for addr-list entries.
     #[cfg(feature = "experimental-rust-tls")]
     sni: Option<std::sync::Arc<SniOverrides>>,
+    resolve: fn(&str) -> std::io::Result<Ipv4Addr>,
+    /// One at a time, so that a name whose server is silent holds one thread
+    /// and not one per attempt.
+    lookup: Option<Offloaded<std::io::Result<Ipv4Addr>>>,
+}
+
+impl std::fmt::Debug for AddrEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.sock)?;
+        match &self.hostname {
+            Some(host) => write!(f, " ({host})"),
+            None => Ok(()),
+        }
+    }
 }
 
 impl AddrEntry {
@@ -5118,135 +5727,142 @@ impl AddrEntry {
             port,
             #[cfg(feature = "experimental-rust-tls")]
             sni: None,
+            resolve: epics_libcom_rs::runtime::socket::host_to_ip_addr,
+            lookup: None,
         }
     }
 
-    /// Publish this entry's future [`refresh_dns`](Self::refresh_dns)
-    /// resolutions into `sni`, so a TLS data circuit to the re-resolved
-    /// address still finds the operator-supplied hostname.
+    /// Publish this entry's later resolutions into `sni`, so a TLS data
+    /// circuit to the re-resolved address still finds the operator-supplied
+    /// hostname.
     #[cfg(feature = "experimental-rust-tls")]
     pub fn with_sni(mut self, sni: std::sync::Arc<SniOverrides>) -> Self {
         self.sni = Some(sni);
         self
     }
 
-    /// Re-resolve the hostname (if any) and return the freshened
-    /// SocketAddr. Returns `Ok(self.sock)` unchanged when there's
-    /// nothing to refresh (literal IP entry).
-    ///
-    /// Wired into the search engine's periodic
-    /// refresh task. The task runs every `EPICS_CA_DNS_REFRESH_SECS`
-    /// (default 60 s) and calls this on every `AddrEntry`; a
-    /// changed resolution updates `self.sock` so the next
-    /// `fire_searches` batch uses the fresh IP.
-    pub fn refresh_dns(&mut self) -> CaResult<SocketAddr> {
-        let Some(host) = self.hostname.as_deref() else {
-            return Ok(self.sock);
+    /// Look the host name up again, unless that is still under way. Returns
+    /// whether [`Self::poll_lookup`] has an answer to wait for.
+    pub fn look_up(&mut self) -> bool {
+        let Some(host) = &self.hostname else {
+            return false;
         };
-        let new_sock = resolve_host(host, self.port)?;
-        self.sock = new_sock;
-        // The one place a tracked hostname is ever resolved, so the SNI
-        // registry row can never lag the address actually being dialed.
-        #[cfg(feature = "experimental-rust-tls")]
-        if let Some(sni) = &self.sni {
-            sni.record_resolution(host, new_sock);
+        if self.lookup.is_some() {
+            tracing::debug!(entry = ?self, "ca-rs: host name still being looked up; keeping its address");
+            return true;
         }
-        Ok(new_sock)
-    }
-}
-
-/// `parse_addr_list` variant that retains hostname per entry.
-/// This is the live caller from
-/// `new_with_config()`; the search engine periodically calls
-/// `AddrEntry::refresh_dns` on each entry so that an
-/// `EPICS_CA_ADDR_LIST` hostname whose DNS resolution changes
-/// (e.g. an IOC migrates between hosts) is picked up at runtime
-/// instead of permanently pinning the client to the first-resolved
-/// IP. Closes upstream epics-base#488.
-pub(crate) fn parse_addr_list_with_hostnames() -> CaResult<Vec<AddrEntry>> {
-    let mut addrs: Vec<AddrEntry> = Vec::new();
-    let default_port = epics_base_rs::runtime::net::ca_server_port();
-    // EPICS_RS_CLIENT_IGNORE — Rust-only client-side IP quarantine
-    // (NOT the C EPICS_IOC_IGNORE_SERVERS, which is server-side and
-    // operates on server NAMES, not IPs — see epics_rs_client_ignore
-    // docstring for the naming rationale).
-    let ignore_ips = epics_rs_client_ignore();
-
-    // C `configureChannelAccessAddressList` (`iocinf.cpp:195-227`) builds this
-    // list in ONE order: the auto-discovered broadcasts first (deduped among
-    // themselves, silently), the operator's `EPICS_CA_ADDR_LIST` appended
-    // after them, and a single `removeDuplicateAddresses(…, silent=0)` over the
-    // result. The port had the two halves the other way round, so an operator
-    // entry that names a broadcast address C would report as a duplicate would
-    // instead have silenced the auto entry.
-    // C `ca/src/client/iocinf.cpp:186-193` uses substring
-    // semantics: `yes = true; if (strstr(pstr,"no") || strstr(pstr,
-    // "NO")) yes = false`. Any value not containing "no"/"NO" keeps
-    // auto-discovery enabled — so `"1"`, `"true"`, `"on"`, `"bogus"`
-    // all enable on C. Pre-fix Rust used strict `eq_ignore_ascii_case
-    // ("YES")`, silently disabling auto-discovery on those values.
-    // Server-side `addr_list::from_env` keeps the strict semantic
-    // because the C server var uses `envGetBoolConfigParam` (strict);
-    // only the CLIENT var has the strstr quirk that Rust must mirror.
-    let auto_addr = epics_base_rs::runtime::env_table::EPICS_CA_AUTO_ADDR_LIST
-        .get()
-        .unwrap_or_default();
-    let auto_addr_enabled = !(auto_addr.contains("no") || auto_addr.contains("NO"));
-    if auto_addr_enabled {
-        let bcasts = crate::server::addr_list::discover_broadcast_addrs();
-        append_auto_addr_entries(&mut addrs, &bcasts, default_port);
+        let (host, resolve) = (host.clone(), self.resolve);
+        match HOST_LOOKUPS.run(move || resolve(&host)) {
+            Ok(lookup) => self.lookup = Some(lookup),
+            Err(e) => {
+                tracing::debug!(entry = ?self, error = %e, "ca-rs: no thread to look a host name up; keeping its address");
+            }
+        }
+        self.lookup.is_some()
     }
 
-    if let Some(list) = epics_base_rs::runtime::env_table::EPICS_CA_ADDR_LIST.get() {
-        // C `iocinf.cpp:225`. The tokenizer owns the bad-token diagnostic; the
-        // only thing left to do here is the Rust-only IP quarantine.
-        for tok in crate::iocinf::add_addr_to_channel_access_address_list(
-            &list,
-            "EPICS_CA_ADDR_LIST",
-            default_port,
-        ) {
-            if let SocketAddr::V4(v4) = tok.sock {
-                if ignore_ips.contains(v4.ip()) {
-                    tracing::debug!(
-                        target: "epics_ca_rs::client",
-                        ip = %v4.ip(),
-                        "EPICS_RS_CLIENT_IGNORE: dropping ADDR_LIST entry"
-                    );
-                    continue;
+    /// Ready when the lookup under way has ended, its answer now
+    /// [`Self::sock`]; a failed one leaves the last address. Pending while
+    /// none is under way.
+    pub fn poll_lookup(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        let (Some(host), Some(lookup)) = (&self.hostname, &mut self.lookup) else {
+            return std::task::Poll::Pending;
+        };
+        let answer = std::task::ready!(std::pin::Pin::new(lookup).poll(cx));
+        self.lookup = None;
+        match answer {
+            Ok(ip) => {
+                let (old, new) = (self.sock, SocketAddr::from((ip, self.port)));
+                self.sock = new;
+                // The one place a tracked hostname gets a new address, so the
+                // SNI registry row can never lag the one being dialed.
+                #[cfg(feature = "experimental-rust-tls")]
+                if let Some(sni) = &self.sni {
+                    sni.record_resolution(host, new);
+                }
+                if new != old {
+                    tracing::info!(host, %old, %new, "ca-rs: host name has a new address");
                 }
             }
-            addrs.push(AddrEntry::new(tok.sock, tok.hostname, tok.port));
+            Err(e) => {
+                tracing::debug!(entry = ?self, error = %e, "ca-rs: host name lookup failed; keeping its address");
+            }
         }
+        std::task::Poll::Ready(())
     }
 
-    // C `iocinf.cpp:227`: `removeDuplicateAddresses ( pList, &tmpList, 0 )`.
-    // The port kept every duplicate token, so `EPICS_CA_ADDR_LIST="A A"` sent
-    // two copies of every search datagram to A for the life of the client.
-    Ok(crate::iocinf::remove_duplicate_addresses(addrs, |e| e.sock))
+    /// The address to dial now: the host name's present one, or its last when
+    /// the lookup fails or takes longer than [`HOST_LOOKUP_TIMEOUT`].
+    pub async fn dial_addr(&mut self) -> SocketAddr {
+        // An answer that came after the last call stopped waiting: the last
+        // good address, but as old as that call.
+        let _ = std::future::poll_fn(|cx| self.poll_lookup(cx)).now_or_never();
+        if self.look_up() {
+            let answered = std::future::poll_fn(|cx| self.poll_lookup(cx));
+            let _ = epics_base_rs::runtime::task::timeout(HOST_LOOKUP_TIMEOUT, answered).await;
+        }
+        self.sock
+    }
 }
 
-/// AUTO_ADDR_LIST=YES expansion: append broadcast NICs, or the C-parity
-/// loopback fallback when bcast enumeration is empty. Extracted from
-/// `parse_addr_list_with_hostnames` so the bcast list can be injected
-/// in unit tests (real-NIC enumeration is environment-dependent).
-fn append_auto_addr_entries(addrs: &mut Vec<AddrEntry>, bcasts: &[Ipv4Addr], server_port: u16) {
-    for bcast in bcasts {
-        let sock = SocketAddr::V4(SocketAddrV4::new(*bcast, server_port));
-        if !addrs.iter().any(|e| e.sock == sock) {
-            addrs.push(AddrEntry::new(sock, None, server_port));
+/// A resolver that answers when the test says so.
+#[cfg(test)]
+pub(crate) struct HeldResolver {
+    /// Lookups begun, and the answer once there is one.
+    state: Mutex<(usize, Option<Ipv4Addr>)>,
+    changed: parking_lot::Condvar,
+}
+
+#[cfg(test)]
+impl HeldResolver {
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: Mutex::new((0, None)),
+            changed: parking_lot::Condvar::new(),
         }
     }
-    // C parity (libca `iocinf.cpp::configureChannelAccessAddressList`,
-    // lines 199-223): when AUTO=YES AND broadcast-interface
-    // enumeration returns nothing, add `INADDR_LOOPBACK` so a
-    // pure-localhost setup (CI container, single-NIC dev box, host
-    // with only `lo`) still surfaces an in-host IOC. Distinct from the
-    // explicit `EPICS_CA_ADDR_LIST` path above — that one already
-    // handles operators who name their loopback IOC explicitly.
-    if bcasts.is_empty() {
-        let loopback = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, server_port));
-        if !addrs.iter().any(|e| e.sock == loopback) {
-            addrs.push(AddrEntry::new(loopback, None, server_port));
+
+    pub(crate) fn resolve(&self) -> std::io::Result<Ipv4Addr> {
+        let mut state = self.state.lock();
+        state.0 += 1;
+        self.changed.notify_all();
+        self.changed
+            .wait_while_for(&mut state, |s| s.1.is_none(), fact_budget::FACT_BUDGET);
+        state.1.ok_or_else(|| std::io::ErrorKind::TimedOut.into())
+    }
+
+    /// Lookups begun.
+    #[cfg(tokio_backend)]
+    pub(crate) fn begun(&self) -> usize {
+        self.state.lock().0
+    }
+
+    #[cfg(tokio_backend)]
+    pub(crate) fn wait_begun(&self) {
+        let mut state = self.state.lock();
+        self.changed
+            .wait_while_for(&mut state, |s| s.0 == 0, fact_budget::FACT_BUDGET);
+        assert_ne!(state.0, 0, "no lookup began");
+    }
+
+    pub(crate) fn answer(&self, ip: Ipv4Addr) {
+        self.state.lock().1 = Some(ip);
+        self.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+impl AddrEntry {
+    /// The host name `name` at `ip`, looked up by `resolve` from here on.
+    pub(crate) fn host(
+        name: &str,
+        ip: Ipv4Addr,
+        port: u16,
+        resolve: fn(&str) -> std::io::Result<Ipv4Addr>,
+    ) -> Self {
+        Self {
+            resolve,
+            ..Self::new(SocketAddr::from((ip, port)), Some(name.into()), port)
         }
     }
 }
@@ -5436,6 +6052,95 @@ mod expand_shell_vars_tests {
 }
 
 #[cfg(test)]
+mod fitted_tests {
+    use super::{DbFieldType, EpicsValue, NativePut};
+
+    /// The type and value `value` goes as, `None` when it is refused.
+    fn sent(value: EpicsValue, native: DbFieldType) -> Option<(DbFieldType, EpicsValue)> {
+        match NativePut::fitted(&value, native).ok()? {
+            NativePut::Value(as_type, value) => Some((as_type, value.into_owned())),
+            NativePut::ByStates(_) => unreachable!("a number waits for no state"),
+        }
+    }
+
+    /// 70000 to a LONG channel, whose field may be a USHORT, is in range too.
+    #[test]
+    fn an_integer_goes_in_the_ca_type_up_to_its_limits_and_is_refused_past_them() {
+        for (native, least, largest) in [
+            (DbFieldType::Char, -255, 255),
+            (DbFieldType::Short, -0x8000, 0x7fff),
+            (DbFieldType::Enum, -0xffff, 0xffff),
+            (DbFieldType::Long, i32::MIN.into(), i32::MAX.into()),
+        ] {
+            for (end, out) in [(least, -1), (largest, 1)] {
+                let end: i64 = end;
+                let as_sent = Some((native, EpicsValue::Int64(end).convert_to(native)));
+                assert_eq!(sent(EpicsValue::Int64(end), native), as_sent, "{end}");
+                let real = end as f64 + 0.9 * out as f64;
+                assert_eq!(sent(EpicsValue::Double(real), native), as_sent, "{real}");
+
+                let past = end + out;
+                let array = EpicsValue::Int64Array(vec![0, past, 0].into());
+                for refused in [
+                    EpicsValue::Int64(past),
+                    EpicsValue::Double(past as f64),
+                    array,
+                ] {
+                    assert_eq!(sent(refused, native), None, "{native:?} {past}");
+                }
+            }
+            for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert_eq!(sent(EpicsValue::Double(v), native), None, "{native:?} {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_integer_goes_to_a_double_channel_as_the_nearest_double() {
+        const TWO_53: i64 = 1 << 53;
+        let native = DbFieldType::Double;
+        let two_53 = TWO_53 as f64;
+        let two_63 = -(i64::MIN as f64);
+        for (n, nearest) in [
+            (0xffff_ffff, 4_294_967_295.0),
+            (TWO_53 - 1, two_53 - 1.0),
+            (TWO_53, two_53),
+            (TWO_53 + 1, two_53),
+            (TWO_53 + 2, two_53 + 2.0),
+            (i64::MAX, two_63),
+        ] {
+            for (n, nearest) in [(n, nearest), (-n, -nearest)] {
+                let as_sent = Some((native, EpicsValue::Double(nearest)));
+                assert_eq!(sent(EpicsValue::Int64(n), native), as_sent, "{n}");
+                let array = EpicsValue::Int64Array(vec![-1, n, 0].into());
+                let as_sent = EpicsValue::DoubleArray(vec![-1.0, nearest, 0.0].into());
+                assert_eq!(sent(array, native), Some((native, as_sent)), "[{n}]");
+            }
+        }
+        let least = sent(EpicsValue::Int64(i64::MIN), native);
+        assert_eq!(least, Some((native, EpicsValue::Double(-two_63))));
+        let largest = sent(EpicsValue::UInt64(u64::MAX), native);
+        assert_eq!(largest, Some((native, EpicsValue::Double(2.0 * two_63))));
+        let array = sent(EpicsValue::UInt64Array(vec![u64::MAX, 0].into()), native);
+        let as_sent = EpicsValue::DoubleArray(vec![2.0 * two_63, 0.0].into());
+        assert_eq!(array, Some((native, as_sent)));
+    }
+
+    #[test]
+    fn a_float_channel_takes_what_a_float_rounds() {
+        let native = DbFieldType::Float;
+        let max = f64::from(f32::MAX);
+        for (v, as_f32) in [(max, f32::MAX), (-max, -f32::MAX), (1e-46, 0.0)] {
+            let as_sent = Some((native, EpicsValue::Float(as_f32)));
+            assert_eq!(sent(EpicsValue::Double(v), native), as_sent, "{v}");
+        }
+        assert_eq!(sent(EpicsValue::Double(3.5e38), native), None);
+        let infinite = sent(EpicsValue::Double(f64::INFINITY), native);
+        assert_eq!(infinite, Some((native, EpicsValue::Float(f32::INFINITY))));
+    }
+}
+
+#[cfg(test)]
 mod ignore_servers_tests {
     use super::*;
 
@@ -5485,74 +6190,6 @@ mod ignore_servers_tests {
     }
 }
 
-// `tokio_backend`: `append_auto_addr_entries` and `AddrEntry` are the UDP
-// SEARCH destination surface, compiled out on `exec_backend`.
-#[cfg(all(test, tokio_backend))]
-mod auto_addr_list_tests {
-    use super::*;
-
-    fn sock(ip: Ipv4Addr, port: u16) -> SocketAddr {
-        SocketAddr::V4(SocketAddrV4::new(ip, port))
-    }
-
-    fn socks(addrs: &[AddrEntry]) -> Vec<SocketAddr> {
-        addrs.iter().map(|e| e.sock).collect()
-    }
-
-    /// C parity — `iocinf.cpp::configureChannelAccessAddressList`
-    /// lines 199-223 add INADDR_LOOPBACK, and only it, when broadcast
-    /// enumeration returns nothing.
-    #[test]
-    fn loopback_added_when_no_broadcasts() {
-        let mut addrs: Vec<AddrEntry> = Vec::new();
-        append_auto_addr_entries(&mut addrs, &[], 5064);
-        assert_eq!(socks(&addrs), [sock(Ipv4Addr::LOCALHOST, 5064)]);
-    }
-
-    /// When real broadcast NICs exist, the auto list is exactly their
-    /// broadcasts: no loopback (C's `if ellCount(&tmpList) == 0` gate) and
-    /// no limited broadcast, which C never adds and which would reach an
-    /// IOC on one of those subnets a second time.
-    #[test]
-    fn loopback_not_added_when_broadcasts_present() {
-        let mut addrs: Vec<AddrEntry> = Vec::new();
-        let bcasts = [
-            Ipv4Addr::new(192, 168, 1, 255),
-            Ipv4Addr::new(10, 0, 0, 255),
-        ];
-        append_auto_addr_entries(&mut addrs, &bcasts, 5064);
-        assert_eq!(
-            socks(&addrs),
-            [sock(bcasts[0], 5064), sock(bcasts[1], 5064)]
-        );
-    }
-
-    /// Dedup: pre-populated entries (e.g. explicit ADDR_LIST) are not
-    /// re-added even when AUTO=YES would otherwise propose them.
-    #[test]
-    fn does_not_duplicate_existing_entries() {
-        let mut addrs: Vec<AddrEntry> =
-            vec![AddrEntry::new(sock(Ipv4Addr::LOCALHOST, 5064), None, 5064)];
-        append_auto_addr_entries(&mut addrs, &[], 5064);
-        let count = addrs
-            .iter()
-            .filter(|e| e.sock == sock(Ipv4Addr::LOCALHOST, 5064))
-            .count();
-        assert_eq!(count, 1, "loopback must not be duplicated");
-    }
-
-    /// Custom EPICS_CA_SERVER_PORT carries into the synthesized entries.
-    #[test]
-    fn respects_custom_server_port() {
-        let mut addrs: Vec<AddrEntry> = Vec::new();
-        append_auto_addr_entries(&mut addrs, &[], 5066);
-        assert_eq!(socks(&addrs), [sock(Ipv4Addr::LOCALHOST, 5066)]);
-        let mut addrs: Vec<AddrEntry> = Vec::new();
-        append_auto_addr_entries(&mut addrs, &[Ipv4Addr::new(192, 168, 1, 255)], 5066);
-        assert_eq!(socks(&addrs), [sock(Ipv4Addr::new(192, 168, 1, 255), 5066)]);
-    }
-}
-
 // `tokio_backend`: `AddrEntry` is the UDP SEARCH destination type, compiled
 // out on `exec_backend`.
 #[cfg(all(test, tokio_backend))]
@@ -5570,11 +6207,40 @@ mod addr_entry_tests {
     }
 
     #[test]
-    fn refresh_noop_for_literal_ip() {
-        let original_sock = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 5064));
-        let mut entry = AddrEntry::new(original_sock, None, 5064);
-        let refreshed = entry.refresh_dns().expect("noop refresh succeeds");
-        assert_eq!(refreshed, original_sock);
+    fn a_literal_has_nothing_to_look_up() {
+        let sock = SocketAddr::from(([10, 0, 0, 1], 5064));
+        let mut entry = AddrEntry::new(sock, None, 5064);
+        assert!(!entry.look_up());
+        assert_eq!(entry.dial_addr().now_or_never(), Some(sock));
+    }
+
+    /// The name server's redial does not wait out a silent DNS server, and
+    /// takes the answer that came after it stopped waiting.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_waits_a_bounded_time_for_its_host_name() {
+        static DNS: HeldResolver = HeldResolver::new();
+        let last = Ipv4Addr::new(192, 0, 2, 1);
+        let moved = Ipv4Addr::new(192, 0, 2, 2);
+        let mut entry = AddrEntry::host("ns", last, 5064, |_| DNS.resolve());
+
+        assert_eq!(entry.dial_addr().await, SocketAddr::from((last, 5064)));
+        assert_eq!(entry.dial_addr().await, SocketAddr::from((last, 5064)));
+        DNS.wait_begun();
+        assert_eq!(DNS.begun(), 1, "one name has one lookup at a time");
+
+        DNS.answer(moved);
+        std::future::poll_fn(|cx| entry.poll_lookup(cx)).await;
+        assert_eq!(entry.sock, SocketAddr::from((moved, 5064)));
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_keeps_the_last_address() {
+        let last = Ipv4Addr::new(192, 0, 2, 1);
+        let mut entry = AddrEntry::host("ns", last, 5064, |_| {
+            Err(std::io::ErrorKind::NotFound.into())
+        });
+        assert_eq!(entry.dial_addr().await, SocketAddr::from((last, 5064)));
+        assert!(entry.look_up(), "the next dial looks it up again");
     }
 }
 
@@ -5586,7 +6252,7 @@ const MAX_CHANNEL_NAME_BYTES: usize = 1024 - 16;
 /// Whether `ca_create_channel` takes `name`: not empty (`cac.cpp:523-525`)
 /// and, with its NUL, within a search datagram's room (`nciu.cpp:53-58`).
 /// C refuses either with ECA_BADSTR.
-pub(crate) fn channel_name_is_creatable(name: &[u8]) -> bool {
+pub fn channel_name_is_creatable(name: &[u8]) -> bool {
     // C tests `strlen(name) + 1 > bound` because the NUL travels on the
     // wire with the name; the same bound without the NUL is `len < bound`.
     !name.is_empty() && name.len() < MAX_CHANNEL_NAME_BYTES
@@ -5645,9 +6311,57 @@ fn env_var_bytes(name: &[u8]) -> Option<Vec<u8>> {
     epics_base_rs::runtime::env::get(name).map(|v| v.into_encoded_bytes())
 }
 
+/// The variables a TLS build does not start plaintext with.
+#[cfg(not(feature = "experimental-rust-tls"))]
+fn no_tls_from_env() -> CaResult<()> {
+    for var in [
+        "EPICS_CA_TLS_ROOTS_FILE",
+        "EPICS_CA_TLS_CLIENT_CERT",
+        "EPICS_CA_TLS_CLIENT_KEY",
+        "EPICS_CA_TLS_SERVER_NAME",
+    ] {
+        if epics_base_rs::runtime::env::get(var).is_some_and(|value| !value.is_empty()) {
+            return Err(tls_setup_error(format!(
+                "{var} is set, but this build has no TLS (cargo feature experimental-rust-tls)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn tls_setup_error(why: impl std::fmt::Display) -> CaError {
+    CaError::InvalidValue(format!("CA client TLS setup: {why}"))
+}
+
+/// The TLS `config` asks for, or an error where no circuit could be made
+/// with it.
+#[cfg(feature = "experimental-rust-tls")]
+fn client_tls(
+    config: &CaClientConfig,
+) -> CaResult<Option<Arc<tokio_rustls::rustls::ClientConfig>>> {
+    use crate::tls::TlsConfig;
+    use tokio_rustls::rustls::pki_types::ServerName;
+
+    let name = config.tls_server_name.as_deref().filter(|n| !n.is_empty());
+    if let Some(name) = name {
+        ServerName::try_from(name)
+            .map_err(|e| tls_setup_error(format!("server name {name:?}: {e}")))?;
+    }
+    match (&config.tls, name) {
+        (Some(TlsConfig::Client(tls)), _) => Ok(Some(tls.clone())),
+        (Some(TlsConfig::Server(_)), _) => {
+            Err(tls_setup_error("a server TlsConfig was given to a client"))
+        }
+        (None, Some(name)) => Err(tls_setup_error(format!(
+            "server name {name:?} is set, but not the roots (EPICS_CA_TLS_ROOTS_FILE)"
+        ))),
+        (None, None) => Ok(None),
+    }
+}
+
 /// Live SNI / cert-verification-name registry, shared between the
 /// transport manager (reader, one [`SniOverrides::lookup`] per TLS
-/// connect) and every nameserver [`AddrEntry::refresh_dns`] (writer,
+/// connect) and every nameserver [`AddrEntry::poll_lookup`] (writer,
 /// one [`SniOverrides::record_resolution`] per successful re-resolve).
 ///
 /// Two layers, one meaning each:
@@ -5658,7 +6372,7 @@ fn env_var_bytes(name: &[u8]) -> Option<Vec<u8>> {
 ///   `EPICS_CA_NAME_SERVERS` entry given by name. Keyed by hostname,
 ///   not by resolved address, so a nameserver that moves behind a
 ///   stable DNS name cannot leave a stale address key behind: the same
-///   `refresh_dns` that redials the new address rewrites the row.
+///   lookup that gives the redial its new address rewrites the row.
 ///   (Replaces the startup-frozen `SocketAddr`-keyed snapshot — the
 ///   epics-base#488 residual that lost a moved nameserver's SNI
 ///   override until client restart.)
@@ -5686,7 +6400,7 @@ impl SniOverrides {
     /// then a nameserver whose current resolution is `addr`, then the
     /// wildcard (`port == 0`) map row.
     pub(crate) fn lookup(&self, addr: SocketAddr) -> Option<String> {
-        if let Some(h) = self.static_map.get(&addr) {
+        if let Some(h) = self.map_row(addr) {
             return Some(h.clone());
         }
         if let Some((host, _)) = self
@@ -5697,7 +6411,18 @@ impl SniOverrides {
         {
             return Some(host.clone());
         }
-        self.static_map.get(&SocketAddr::new(addr.ip(), 0)).cloned()
+        let mut any_port = addr;
+        any_port.set_port(0);
+        self.map_row(any_port).cloned()
+    }
+
+    /// The map row for `addr`: the one that names its scope, else the one
+    /// that names none, which holds on every interface.
+    fn map_row(&self, addr: SocketAddr) -> Option<&String> {
+        self.static_map.get(&addr).or_else(|| {
+            self.static_map
+                .get(&SocketAddr::new(addr.ip(), addr.port()))
+        })
     }
 
     fn record_resolution(&self, hostname: &str, sock: SocketAddr) {
@@ -5721,15 +6446,16 @@ impl SniOverrides {
 ///   `10.0.0.1=ioc1.lab.example.com`               (any port)
 ///   `10.0.0.1:5064=ioc1.lab.example.com`          (specific port)
 ///   `192.168.1.10:5064=ioc.example.com 10.0.0.2=other.example.com`
+///   `[fe80::1%eth0]:0=ioc.example.com`            (one interface, any port)
+///
+/// An IPv6 scope is an interface's index or its name, looked up as the
+/// client starts.
 ///
 /// Bad entries (missing `=`, unparseable IP) are silently skipped
 /// with a tracing warn — start-time misconfiguration shouldn't kill
 /// the client.
 #[cfg(feature = "experimental-rust-tls")]
-fn parse_tls_sni_map() -> Vec<(SocketAddr, String)> {
-    let Some(list) = epics_base_rs::runtime::env::get_lossy("EPICS_CA_TLS_SNI_MAP") else {
-        return Vec::new();
-    };
+fn parse_tls_sni_map(list: &str) -> Vec<(SocketAddr, String)> {
     let mut out = Vec::new();
     for entry in list.split_whitespace() {
         let Some((addr_part, host)) = entry.split_once('=') else {
@@ -5743,11 +6469,11 @@ fn parse_tls_sni_map() -> Vec<(SocketAddr, String)> {
             continue;
         }
         let addr = if addr_part.contains(':') {
-            match addr_part.parse::<SocketAddr>() {
-                Ok(a) => a,
-                Err(_) => {
+            match parse_scoped_addr(addr_part) {
+                Some(a) => a,
+                None => {
                     tracing::warn!(entry = %entry,
-                        "EPICS_CA_TLS_SNI_MAP entry has unparseable IP:port, skipping");
+                        "EPICS_CA_TLS_SNI_MAP entry has unparseable IP:port or no such interface, skipping");
                     continue;
                 }
             }
@@ -5767,6 +6493,32 @@ fn parse_tls_sni_map() -> Vec<(SocketAddr, String)> {
         out.push((addr, host.to_string()));
     }
     out
+}
+
+/// `ip:port`, where an IPv6 scope may also be an interface's name, which
+/// `SocketAddr` does not parse.
+#[cfg(feature = "experimental-rust-tls")]
+fn parse_scoped_addr(text: &str) -> Option<SocketAddr> {
+    text.parse().ok().or_else(|| {
+        let (ip, rest) = text.split_once('%')?;
+        let (iface, port) = rest.rsplit_once("]:")?;
+        let index = interface_index(iface)?;
+        format!("{ip}%{index}]:{port}").parse().ok()
+    })
+}
+
+#[cfg(feature = "experimental-rust-tls")]
+fn interface_index(name: &str) -> Option<u32> {
+    let name = std::ffi::CString::new(name).ok()?;
+    // SAFETY: a NUL-terminated string that outlives the call.
+    #[cfg(unix)]
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    // SAFETY: as above.
+    #[cfg(windows)]
+    let index = unsafe {
+        windows_sys::Win32::NetworkManagement::IpHelper::if_nametoindex(name.as_ptr().cast())
+    };
+    (index != 0).then_some(index)
 }
 
 /// Parse `EPICS_CA_NAME_SERVERS` — whitespace-separated `host[:port]` entries
@@ -5795,7 +6547,7 @@ pub(crate) fn parse_nameserver_list() -> Vec<AddrEntry> {
     // `AddrEntry`, not a bare `SocketAddr`: the hostname must survive to
     // the per-nameserver circuit so its redial path can re-resolve DNS
     // (the same Launchpad-#488 family `EPICS_CA_ADDR_LIST` already
-    // handles via `AddrEntry::refresh_dns`). The resolved port carries
+    // handles via `AddrEntry::look_up`). The resolved port carries
     // over — explicit `host:port` entries keep it, bare hostnames got
     // `default_server_port` above.
     let out: Vec<AddrEntry> = crate::iocinf::add_addr_to_channel_access_address_list(
@@ -5812,13 +6564,6 @@ pub(crate) fn parse_nameserver_list() -> Vec<AddrEntry> {
     // otherwise buys a second TCP circuit to that name server.
     crate::iocinf::remove_duplicate_addresses(out, |e| e.sock)
 }
-
-// Legacy `parse_addr_list() -> Vec<SocketAddr>`
-// removed. The hostname-preserving `parse_addr_list_with_hostnames()`
-// (line ~2944) is the only live caller — it carries DNS context
-// for the search engine's periodic refresh loop and matches the
-// legacy function's AUTO_ADDR_LIST + per-NIC broadcast + limited-
-// broadcast fallback semantics.
 
 /// Parse `EPICS_RS_CLIENT_IGNORE` — whitespace-separated IPv4
 /// literals or hostnames whose resolved addresses should be ignored
@@ -6057,13 +6802,13 @@ mod tls_sni_config_tests {
     }
 
     /// epics-base#488 residual: the SNI row must follow the hostname,
-    /// not the address it resolved to at startup. `refresh_dns` — the
-    /// one place a tracked hostname is resolved — rewrites the row, so
+    /// not the address it resolved to at startup. `poll_lookup` — the
+    /// one place a tracked hostname gets a new address — rewrites the row, so
     /// a TLS circuit to the moved nameserver's new address still gets
     /// its hostname and the stale address stops matching.
     #[cfg(feature = "experimental-rust-tls")]
-    #[test]
-    fn a_moved_nameserver_keeps_its_sni_override() {
+    #[epics_macros_rs::epics_test]
+    async fn a_moved_nameserver_keeps_its_sni_override() {
         let stale: SocketAddr = "192.0.2.1:5064".parse().unwrap();
         let sni = std::sync::Arc::new(SniOverrides::new(
             std::collections::HashMap::new(),
@@ -6073,7 +6818,7 @@ mod tls_sni_config_tests {
 
         // The nameserver task's redial path: refresh through the entry.
         let mut entry = AddrEntry::new(stale, Some("localhost".into()), 5064).with_sni(sni.clone());
-        let fresh = entry.refresh_dns().expect("localhost resolves");
+        let fresh = entry.dial_addr().await;
         assert_ne!(fresh, stale, "precondition: the resolution moved");
         assert_eq!(sni.lookup(fresh).as_deref(), Some("localhost"));
         assert_eq!(
@@ -6108,6 +6853,51 @@ mod tls_sni_config_tests {
             Some("wild.example.com")
         );
         assert_eq!(sni.lookup("10.0.0.2:5064".parse().unwrap()), None);
+    }
+
+    #[cfg(feature = "experimental-rust-tls")]
+    fn sni_map(list: &str) -> SniOverrides {
+        SniOverrides::new(parse_tls_sni_map(list).into_iter().collect(), [])
+    }
+
+    /// A row that names a scope holds on that interface alone, at its port
+    /// or at any; one that names none holds on every interface, after it.
+    #[cfg(feature = "experimental-rust-tls")]
+    #[test]
+    fn an_sni_row_holds_in_the_scope_it_names() {
+        let name = |map: &SniOverrides, addr: &str| map.lookup(addr.parse().unwrap());
+
+        for row in ["[fe80::1%2]:0=two", "[fe80::1%2]:5064=two"] {
+            let map = sni_map(row);
+            assert_eq!(name(&map, "[fe80::1%2]:5064").as_deref(), Some("two"));
+            assert_eq!(name(&map, "[fe80::1%3]:5064"), None, "{row}");
+            assert_eq!(name(&map, "[fe80::1]:5064"), None, "{row}");
+        }
+        for port in [0, 5064] {
+            let map = sni_map(&format!("[fe80::1]:{port}=any [fe80::1%2]:{port}=two"));
+            assert_eq!(name(&map, "[fe80::1%2]:5064").as_deref(), Some("two"));
+            assert_eq!(name(&map, "[fe80::1%3]:5064").as_deref(), Some("any"));
+            assert_eq!(name(&map, "[fe80::1]:5064").as_deref(), Some("any"));
+        }
+    }
+
+    /// A scope given as an interface's name is that interface's index.
+    #[cfg(all(unix, feature = "experimental-rust-tls"))]
+    #[test]
+    fn an_sni_row_names_its_scope_by_interface() {
+        let (lo, index) = ["lo", "lo0"]
+            .into_iter()
+            .find_map(|lo| Some((lo, interface_index(lo)?)))
+            .expect("a loopback interface");
+        let at = |scope: u32| format!("[fe80::1%{scope}]:5064").parse().unwrap();
+
+        for port in [0, 5064] {
+            let map = sni_map(&format!("[fe80::1%{lo}]:{port}=here"));
+            assert_eq!(map.lookup(at(index)).as_deref(), Some("here"));
+            assert_eq!(map.lookup(at(index + 1)), None);
+        }
+        let bad = "[fe80::1%no-such-if]:0=a [fe80::1%]:0=b [fe80::1%lo:0=c [fe80::1%lo]=d";
+        assert_eq!(parse_tls_sni_map(bad), []);
     }
 }
 
@@ -6580,6 +7370,18 @@ mod monitor_pause_tests {
     }
 }
 
+/// The search a channel's registration schedules, which its replies follow.
+#[cfg(test)]
+async fn first_search(search_rx: &mut mpsc::UnboundedReceiver<SearchRequest>) {
+    assert!(matches!(
+        search_rx.recv().await,
+        Some(SearchRequest::Schedule {
+            reason: SearchReason::Initial,
+            ..
+        })
+    ));
+}
+
 #[cfg(all(test, tokio_backend))]
 mod receive_watchdog_delay_tests {
     //! `ca_receive_watchdog_delay` answers from the receive watchdog of the
@@ -6592,7 +7394,7 @@ mod receive_watchdog_delay_tests {
         let (coord_tx, coord_rx) = mpsc::unbounded_channel();
         let (found_tx, found_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let (search_tx, _search_rx) = mpsc::unbounded_channel();
+        let (search_tx, mut search_rx) = mpsc::unbounded_channel();
         let (transport_tx, mut commands) = mpsc::unbounded_channel();
         #[cfg(ca_beacon_monitor)]
         let (beacon_ctrl_tx, _beacon_ctrl_rx) = mpsc::unbounded_channel();
@@ -6623,6 +7425,7 @@ mod receive_watchdog_delay_tests {
                 conn_tx,
             })
             .unwrap();
+        first_search(&mut search_rx).await;
         assert_eq!(ch.receive_watchdog_delay().await, None, "not connected");
 
         found_tx
@@ -6708,7 +7511,7 @@ mod disconnect_transition_tests {
             cid,
             pv_name: format!("TEST:PV{cid}").into(),
             priority,
-            link: Link::Connected(DbFieldType::Double, types::CircuitIo::new()),
+            link: Link::connected(DbFieldType::Double, types::CircuitIo::new()),
             sid: 7,
             last_native: Some(DbFieldType::Double),
             element_count: 1,
@@ -6919,7 +7722,7 @@ mod disconnect_transition_tests {
         let b = types::CircuitIo::new();
         let mut channels = HashMap::new();
         let (mut on_b, _rx_b) = connected_channel(42, 1);
-        on_b.link = Link::Connected(DbFieldType::Double, b.clone());
+        on_b.link = Link::connected(DbFieldType::Double, b.clone());
         channels.insert(42u32, on_b);
         let (mut creating, _rx_c) = connected_channel(43, 1);
         creating.link = Link::Connecting(b.clone());
@@ -7006,6 +7809,7 @@ mod disconnect_transition_tests {
                 conn_tx,
             })
             .unwrap();
+        first_search(&mut search_rx).await;
         found_tx
             .send(SearchResponse::Found {
                 cid: 1,
@@ -7100,7 +7904,7 @@ mod disconnect_transition_tests {
         let (ch, mut conn_rx) = connected_channel(42, 0);
         let (mut other, mut other_rx) = connected_channel(43, 0);
         let io = ch.link.circuit().unwrap().clone();
-        other.link = Link::Connected(DbFieldType::Double, io.clone());
+        other.link = Link::connected(DbFieldType::Double, io.clone());
         channels.insert(42u32, ch);
         channels.insert(43u32, other);
         let mut subscriptions = SubscriptionRegistry::new();
@@ -7377,7 +8181,7 @@ mod deadline_tests {
         let ioid = io.pending_reads().into_iter().next().expect("a waiter");
         match io.take_read(ioid).expect("the waiter") {
             ReadWaiter::OneShot { reply_tx, .. } => reply_tx,
-            ReadWaiter::Warm { .. } | ReadWaiter::Ordered { .. } => panic!("a one-shot get"),
+            _ => panic!("a one-shot get"),
         }
     }
 
@@ -8054,6 +8858,631 @@ mod deadline_tests {
     }
 }
 
+// Tokio-only for the paused clock, as `deadline_tests` is.
+#[cfg(all(test, tokio_backend))]
+mod held_put_tests {
+    //! A put of "010" to an ENUM channel waits for the channel's states, and
+    //! the channel's later requests wait behind it.
+    use super::*;
+    use epics_base_rs::error::CaOp;
+    use epics_base_rs::runtime::task;
+
+    type Frames = mpsc::UnboundedReceiver<Vec<u8>>;
+    type Put = futures_util::future::BoxFuture<'static, CaResult<()>>;
+
+    const PATHS: [&str; 5] = [
+        "put_with_timeout",
+        "put_callback",
+        "put_with_completion",
+        "put_nowait",
+        "put_no_callback",
+    ];
+
+    fn put_on(path: &str, ch: &CaChannel, text: &str) -> Put {
+        put_value_on(path, ch, EpicsValue::String(text.into()))
+    }
+
+    fn put_value_on(path: &str, ch: &CaChannel, value: EpicsValue) -> Put {
+        let ch = ch.clone();
+        match path {
+            "put_with_timeout" => {
+                Box::pin(async move { ch.put_with_timeout(&value, fact_budget::FACT_BUDGET).await })
+            }
+            "put_callback" => match ch.put_callback(&value) {
+                Ok(put) => Box::pin(put),
+                Err(e) => Box::pin(async { Err(e) }),
+            },
+            "put_with_completion" => {
+                Box::pin(async move { ch.put_with_completion(&value).await?.await })
+            }
+            "put_nowait" => Box::pin(async move { ch.put_nowait(&value).await }),
+            "put_no_callback" => {
+                let put = ch.put_no_callback(&value);
+                Box::pin(async { put })
+            }
+            other => unreachable!("{other}"),
+        }
+    }
+
+    /// Start `put`: it has made its requests as this returns.
+    fn start(put: &mut Put) -> std::task::Poll<CaResult<()>> {
+        let cx = &mut std::task::Context::from_waker(std::task::Waker::noop());
+        put.as_mut().poll(cx)
+    }
+
+    fn connect(ch: &CaChannel, rights: u32) -> Frames {
+        let (write_tx, frames) = mpsc::unbounded_channel();
+        let writer = DirectServerWriter::new(write_tx, types::CircuitIo::new());
+        connect_to(ch, rights, writer);
+        frames
+    }
+
+    fn connect_to(ch: &CaChannel, rights: u32, writer: DirectServerWriter) {
+        ch.snapshots.insert(
+            ch.cid,
+            ChannelSnapshotPublic {
+                sid: 1,
+                native_type: DbFieldType::Enum,
+                element_count: 1,
+                server_addr: "127.0.0.1:5064".parse().unwrap(),
+                access_rights: AccessRights::from_u32(rights),
+                state: ChannelState::Connected,
+                writer,
+                server_minor: 13,
+            },
+        );
+    }
+
+    /// A connected ENUM channel, and what goes out on its circuit.
+    fn connected() -> (CaChannel, Frames) {
+        let ch = CaChannel::for_test(mpsc::unbounded_channel().0);
+        let frames = connect(&ch, 3);
+        (ch, frames)
+    }
+
+    fn circuit(ch: &CaChannel) -> Arc<types::CircuitIo> {
+        ch.with_snapshot(|s| Ok(s.writer.io.clone()))
+            .expect("a circuit")
+    }
+
+    fn word(frame: &[u8], at: usize) -> u16 {
+        u16::from_be_bytes([frame[at], frame[at + 1]])
+    }
+
+    /// The ioids of the reads of states sent, with nothing else between them.
+    fn states_reads(frames: &mut Frames) -> Vec<u32> {
+        std::iter::from_fn(|| frames.try_recv().ok())
+            .map(|frame| {
+                let what = (word(&frame, 0), word(&frame, 4), word(&frame, 6));
+                assert_eq!(what, (CA_PROTO_READ_NOTIFY, DBR_GR_ENUM, 1), "{frame:?}");
+                u32::from_be_bytes(frame[12..16].try_into().unwrap())
+            })
+            .collect()
+    }
+
+    fn answer(ch: &CaChannel, ioid: u32, reply: CaResult<ReadReply>) {
+        let Some(types::ReadClaim::Get(_, reply_tx)) = circuit(ch).claim_read(ioid) else {
+            panic!("no read waits for {ioid}");
+        };
+        let _ = reply_tx.send(types::Answer::local(reply));
+    }
+
+    /// The states S0 to S11.
+    fn states() -> CaResult<ReadReply> {
+        states_of((0..12).map(|state| format!("S{state}")))
+    }
+
+    fn states_of(texts: impl ExactSizeIterator<Item = String>) -> CaResult<ReadReply> {
+        let mut data = vec![0; 6 + 16 * 26 + 2];
+        data[5] = texts.len() as u8;
+        for (state, text) in texts.enumerate() {
+            data[6 + 26 * state..][..text.len()].copy_from_slice(text.as_bytes());
+        }
+        Ok(ReadReply::Raw {
+            data_type: DBR_GR_ENUM,
+            count: 1,
+            data,
+        })
+    }
+
+    /// The next request sent: a put's value or the command of a read.
+    async fn next_sent(frames: &mut Frames) -> String {
+        let frame = task::timeout(fact_budget::FACT_BUDGET, frames.recv())
+            .await
+            .expect("a request is sent")
+            .expect("the circuit is there");
+        match (word(&frame, 0), word(&frame, 4)) {
+            (CA_PROTO_READ_NOTIFY, _) => "get".into(),
+            (CA_PROTO_WRITE | CA_PROTO_WRITE_NOTIFY, DBR_STRING) => {
+                let text = frame[16..].split(|&b| b == 0).next().unwrap();
+                format!("string {}", String::from_utf8_lossy(text))
+            }
+            (CA_PROTO_WRITE | CA_PROTO_WRITE_NOTIFY, 3) => format!("state {}", word(&frame, 16)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A read that is made as this returns, by either way a get has.
+    fn get(ch: &CaChannel, many: bool) -> futures_util::future::BoxFuture<'static, ()> {
+        let ch = ch.clone();
+        let mut get: futures_util::future::BoxFuture<'static, ()> = if many {
+            Box::pin(async move {
+                CaChannel::get_many_with_timeout(&[ch], fact_budget::FACT_BUDGET).await;
+            })
+        } else {
+            Box::pin(async move {
+                let _ = ch.get_with_timeout(fact_budget::FACT_BUDGET).await;
+            })
+        };
+        let cx = &mut std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(get.as_mut().poll(cx).is_pending());
+        get
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_channels_requests_go_out_in_the_order_they_were_made() {
+        for path in PATHS {
+            let (ch, mut frames) = connected();
+            let mut first = put_on(path, &ch, "010");
+            let _ = start(&mut first);
+            ch.put_no_callback(&EpicsValue::String("5".into())).unwrap();
+            ch.put_no_callback(&EpicsValue::Enum(6)).unwrap();
+            let one = get(&ch, false);
+            let mut third = put_on(path, &ch, "0xb");
+            let _ = start(&mut third);
+            let many = get(&ch, true);
+
+            let reads = states_reads(&mut frames);
+            assert_eq!(reads.len(), 2, "{path}");
+            answer(&ch, reads[1], states());
+            // The later one has its states, and waits for the first's.
+            task::yield_now().await;
+            assert!(frames.try_recv().is_err(), "{path}");
+            answer(&ch, reads[0], states());
+            for sent in ["state 10", "string 5", "state 6", "get", "state 11", "get"] {
+                assert_eq!(next_sent(&mut frames).await, sent, "{path}");
+            }
+            // With none left to wait for, a put goes out at once.
+            ch.put_no_callback(&EpicsValue::Enum(7)).unwrap();
+            assert!(frames.try_recv().is_ok(), "{path}");
+            drop((first, one, third, many));
+        }
+    }
+
+    /// Another channel of the circuit does not wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_put_holds_its_own_channel_only() {
+        let (ch, mut frames) = connected();
+        ch.put_no_callback(&EpicsValue::String("010".into()))
+            .unwrap();
+        let mut other = CaChannel::for_test(mpsc::unbounded_channel().0);
+        other.cid = 1;
+        let writer = ch.with_snapshot(|s| Ok(s.writer.clone())).unwrap();
+        connect_to(&other, 3, writer);
+        assert_eq!(states_reads(&mut frames).len(), 1);
+        other.put_no_callback(&EpicsValue::Enum(6)).unwrap();
+        assert_eq!(next_sent(&mut frames).await, "state 6");
+    }
+
+    /// Dropped or timed out before its states are there, a put is not sent;
+    /// what was made after it is.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_put_is_not_sent() {
+        for path in ["put_with_timeout", "put_nowait"] {
+            let (ch, mut frames) = connected();
+            let started = task::Instant::now();
+            let mut put = put_on(path, &ch, "010");
+            assert!(start(&mut put).is_pending(), "{path}");
+            ch.put_no_callback(&EpicsValue::Enum(6)).unwrap();
+            assert_eq!(states_reads(&mut frames).len(), 1, "{path}");
+            drop(put);
+            assert_eq!(next_sent(&mut frames).await, "state 6", "{path}");
+            assert_eq!(started.elapsed(), Duration::ZERO, "{path}");
+            assert!(circuit(&ch).pending_reads().is_empty(), "{path}");
+            assert!(circuit(&ch).pending_writes().is_empty(), "{path}");
+        }
+        let (ch, mut frames) = connected();
+        let text = EpicsValue::String("010".into());
+        // not-a-wait: the value under test, on the paused clock.
+        let put = ch.put_with_timeout(&text, Duration::from_secs(1)).await;
+        assert!(matches!(put, Err(CaError::Timeout)), "{put:?}");
+        assert_eq!(states_reads(&mut frames).len(), 1);
+        let started = task::Instant::now();
+        ch.put_no_callback(&EpicsValue::Enum(6)).unwrap();
+        assert_eq!(next_sent(&mut frames).await, "state 6");
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    /// A completion handed over is dropped without taking the put back.
+    #[tokio::test(start_paused = true)]
+    async fn a_put_callback_is_sent_though_its_completion_is_dropped() {
+        let (ch, mut frames) = connected();
+        drop(ch.put_callback(&EpicsValue::String("010".into())).unwrap());
+        let reads = states_reads(&mut frames);
+        answer(&ch, reads[0], states());
+        assert_eq!(next_sent(&mut frames).await, "state 10");
+    }
+
+    /// A disconnect between the read of the states and the put takes both the
+    /// put and what waits behind it; the channel's next circuit starts anew.
+    #[tokio::test(start_paused = true)]
+    async fn a_disconnect_ends_a_held_put_and_what_waits_behind_it() {
+        for path in PATHS {
+            for whole_circuit in [false, true] {
+                let what = format!("{path}, whole circuit: {whole_circuit}");
+                let (ch, mut frames) = connected();
+                let mut put = put_on(path, &ch, "010");
+                let _ = start(&mut put);
+                let mut behind = put_on("put_callback", &ch, "5");
+                assert_eq!(states_reads(&mut frames).len(), 1, "{what}");
+                let io = circuit(&ch);
+                if whole_circuit {
+                    io.close(FencePoint::none());
+                } else {
+                    io.end_io_of(&HashSet::from([ch.cid]), FencePoint::none());
+                }
+                let mut next = connect(&ch, 3);
+                ch.put_no_callback(&EpicsValue::Enum(6)).unwrap();
+                assert_eq!(next_sent(&mut next).await, "state 6", "{what}");
+
+                if path != "put_no_callback" {
+                    let end = put.await;
+                    assert!(matches!(end, Err(CaError::Disconnected)), "{what}: {end:?}");
+                }
+                assert!(start(&mut behind).is_ready(), "{what}");
+                task::yield_now().await;
+                assert!(frames.try_recv().is_err(), "{what}");
+                assert!(next.try_recv().is_err(), "{what}");
+                // The read of the states, which nothing here takes off.
+                assert_eq!(io.queued_bytes(), 16, "{what}");
+            }
+        }
+    }
+
+    /// A circuit that does not answer for a while sends, once it does, what it
+    /// has taken: a held put, unless its caller has been told that it failed,
+    /// and what waits behind it.
+    #[tokio::test(start_paused = true)]
+    async fn an_unresponsive_circuit_keeps_a_held_put_and_what_waits_behind_it() {
+        for path in PATHS {
+            let (ch, mut frames) = connected();
+            let mut put = put_on(path, &ch, "010");
+            let _ = start(&mut put);
+            ch.put_no_callback(&EpicsValue::Enum(6)).unwrap();
+            let mut behind = put_on("put_callback", &ch, "5");
+            let reads = states_reads(&mut frames);
+
+            let (conn_tx, _) = state::ConnEvents::new(16, 256, callbacks::CallbackLane::inline());
+            let mut channels = HashMap::from([(
+                ch.cid,
+                ChannelInner {
+                    cid: ch.cid,
+                    pv_name: "ENUM".into(),
+                    priority: 0,
+                    link: Link::connected(DbFieldType::Enum, circuit(&ch)),
+                    sid: 1,
+                    last_native: Some(DbFieldType::Enum),
+                    element_count: 1,
+                    server_addr: None,
+                    access_rights: AccessRights::from_u32(3),
+                    conn_tx,
+                    last_connected_at: None,
+                },
+            )]);
+            let io = circuit(&ch);
+            disconnect_channels(
+                &mut channels,
+                &mut SubscriptionRegistry::new(),
+                &ch.snapshots,
+                &callbacks::CallbackLane::inline(),
+                DisconnectKind::Unresponsive,
+                |_| true,
+                |_| {},
+            );
+            let end = start(&mut behind);
+            assert!(
+                matches!(end, std::task::Poll::Ready(Err(CaError::Disconnected))),
+                "{path}: {end:?}"
+            );
+            if path == "put_with_timeout" {
+                let end = put.await;
+                assert!(matches!(end, Err(CaError::Disconnected)), "{path}: {end:?}");
+            } else {
+                let Some(types::ReadClaim::Get(_, reply_tx)) = io.claim_read(reads[0]) else {
+                    panic!("{path}: the read of the states is gone");
+                };
+                let _ = reply_tx.send(types::Answer::local(states()));
+                assert_eq!(next_sent(&mut frames).await, "state 10", "{path}");
+            }
+            for sent in ["state 6", "string 5"] {
+                assert_eq!(next_sent(&mut frames).await, sent, "{path}");
+            }
+        }
+    }
+
+    /// The put fails with the reason, on the path it has for it, and nothing
+    /// is stored.
+    async fn is_refused(path: &str, ch: &CaChannel, put: Put, reason: &str) {
+        let raised = ch.exceptions.clone();
+        let (raised_tx, mut raised_rx) = mpsc::unbounded_channel();
+        raised.replace(Arc::new(move |exc: &types::CaException| {
+            let _ = raised_tx.send((exc.kind, exc.message.clone()));
+        }));
+        let said = match put.await {
+            Err(CaError::InvalidValue(said)) if path != "put_no_callback" => said,
+            Ok(()) if path == "put_no_callback" => {
+                let (kind, said) = task::timeout(fact_budget::FACT_BUDGET, raised_rx.recv())
+                    .await
+                    .expect("an exception")
+                    .unwrap();
+                assert_eq!(kind, types::CaExceptionKind::PutNotSent);
+                String::from_utf8(said).unwrap()
+            }
+            other => panic!("{path}: {other:?}"),
+        };
+        assert!(said.contains("test:pv") && said.contains(reason), "{said}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_put_whose_states_cannot_be_read_fails_and_says_why() {
+        for path in PATHS {
+            // No answer within EPICS_CA_CONN_TMO.
+            let (ch, mut frames) = connected();
+            let mut put = put_on(path, &ch, "010");
+            if path != "put_no_callback" {
+                assert!(start(&mut put).is_pending(), "{path}");
+            }
+            ch.put_no_callback(&EpicsValue::Enum(6)).unwrap();
+            assert_eq!(states_reads(&mut frames).len(), 1, "{path}");
+            is_refused(path, &ch, put, "timeout waiting").await;
+            assert_eq!(next_sent(&mut frames).await, "state 6", "{path}");
+            assert!(circuit(&ch).pending_reads().is_empty(), "{path}");
+            assert!(circuit(&ch).pending_writes().is_empty(), "{path}");
+
+            // The server's refusal.
+            let mut put = put_on(path, &ch, "010");
+            if path != "put_no_callback" {
+                assert!(start(&mut put).is_pending(), "{path}");
+            }
+            let reads = states_reads(&mut frames);
+            answer(&ch, reads[0], Err(CaError::ServerError(ECA_GETFAIL)));
+            is_refused(path, &ch, put, "").await;
+
+            // No read access: every path knows it at once.
+            let mut frames = connect(&ch, 2);
+            let put = put_on(path, &ch, "010").await;
+            assert!(matches!(put, Err(CaError::InvalidValue(_))), "{put:?}");
+            assert!(frames.try_recv().is_err(), "{path}");
+            assert!(circuit(&ch).pending_writes().is_empty(), "{path}");
+            // What the server reads as it is meant does not need the states.
+            ch.put_no_callback(&EpicsValue::String("5".into())).unwrap();
+            assert_eq!(next_sent(&mut frames).await, "string 5", "{path}");
+        }
+    }
+
+    /// A read of the states leaves out a menu's 17th and cuts a long one, and
+    /// a write-only channel has none: the server knows them.
+    #[tokio::test(start_paused = true)]
+    async fn a_text_the_states_read_do_not_tell_is_left_to_the_server() {
+        let sixteen = || states_of((0..16).map(|state| format!("S{state}")));
+        let long = "00 a state of twenty-five";
+        let digits = "0000000000000000000000001";
+        let one = |state: &str| states_of(std::iter::once(state.to_string()));
+        for path in PATHS {
+            for (text, states, sent) in [
+                ("17 mm", sixteen(), "string 17 mm"),
+                ("5.0", sixteen(), "state 5"),
+                ("5 mm", states(), "state 5"),
+                ("5 mm", sixteen(), "state 5"),
+                ("65536 mm", sixteen(), "string 65536 mm"),
+                (
+                    "00 a state of twenty-five and more",
+                    one(long),
+                    "string 00 a state of twenty-five and more",
+                ),
+                (
+                    "00000000000000000000000012",
+                    one(digits),
+                    "string 00000000000000000000000012",
+                ),
+                (
+                    "10 second",
+                    Err(CaError::ServerError(ECA_GETFAIL)),
+                    "string 10 second",
+                ),
+            ] {
+                let (ch, mut frames) = connected();
+                let mut put = put_on(path, &ch, text);
+                let _ = start(&mut put);
+                let reads = states_reads(&mut frames);
+                answer(&ch, reads[0], states);
+                assert_eq!(next_sent(&mut frames).await, sent, "{path}");
+            }
+
+            let (ch, mut frames) = connected();
+            let mut put = put_on(path, &ch, "10 second");
+            let _ = start(&mut put);
+            assert_eq!(states_reads(&mut frames).len(), 1, "{path}");
+            assert_eq!(next_sent(&mut frames).await, "string 10 second", "{path}");
+
+            let mut frames = connect(&ch, 2);
+            let mut put = put_on(path, &ch, "10 second");
+            let _ = start(&mut put);
+            assert_eq!(next_sent(&mut frames).await, "string 10 second", "{path}");
+        }
+        // One that no DBR_STRING carries.
+        let text = format!("17 {}", "m".repeat(40));
+        for path in PATHS {
+            let (ch, mut frames) = connected();
+            let mut put = put_on(path, &ch, &text);
+            if path != "put_no_callback" {
+                assert!(start(&mut put).is_pending(), "{path}");
+            }
+            let reads = states_reads(&mut frames);
+            answer(&ch, reads[0], sixteen());
+            is_refused(path, &ch, put, &text).await;
+            assert!(frames.try_recv().is_err(), "{path}");
+        }
+    }
+
+    /// An mbbo with its values alone and a waveform of ENUM store any number.
+    #[tokio::test(start_paused = true)]
+    async fn a_number_is_stored_where_there_are_no_states() {
+        for path in PATHS {
+            for (text, sent) in [
+                ("5.0", "state 5"),
+                ("010", "state 10"),
+                ("0x5", "state 5"),
+                ("5 mm", "state 5"),
+                ("65535.0", "state 65535"),
+            ] {
+                let (ch, mut frames) = connected();
+                let mut put = put_on(path, &ch, text);
+                let _ = start(&mut put);
+                let reads = states_reads(&mut frames);
+                answer(&ch, reads[0], states_of(std::iter::empty()));
+                assert_eq!(next_sent(&mut frames).await, sent, "{path} {text}");
+            }
+        }
+    }
+
+    /// The server says only that the put failed; the client knows that it was
+    /// given a number as text. Another text or status is the server's to name.
+    #[tokio::test(start_paused = true)]
+    async fn a_number_as_text_that_the_server_refuses_says_so() {
+        for path in ["put_with_timeout", "put_callback", "put_with_completion"] {
+            for (text, held, status, said) in [
+                ("5", false, ECA_PUTFAIL, true),
+                (" 5 ", false, ECA_PUTFAIL, true),
+                ("20.0", true, ECA_PUTFAIL, true),
+                ("5", false, ECA_NOWTACCESS, false),
+                ("20.0", true, ECA_NOWTACCESS, false),
+                ("Bogus", false, ECA_PUTFAIL, false),
+            ] {
+                let (ch, mut frames) = connected();
+                let mut put = put_on(path, &ch, text);
+                assert!(start(&mut put).is_pending(), "{path}");
+                if held {
+                    let reads = states_reads(&mut frames);
+                    answer(&ch, reads[0], states());
+                }
+                assert!(next_sent(&mut frames).await.starts_with("string "));
+                let io = circuit(&ch);
+                let [ioid] = io.pending_writes()[..] else {
+                    panic!("{path}: one put is in flight");
+                };
+                let refusal = Err(CaError::WriteFailed(status));
+                let _ = (io.claim_write(ioid).unwrap()).send(types::Answer::local(refusal));
+                let end = put.await.unwrap_err();
+                assert_eq!(end.to_eca_status(CaOp::Write), status, "{path} {text}");
+                let hint = format!("test:pv: the record has no state {text:?}");
+                assert_eq!(end.to_string().contains(&hint), said, "{path}: {end}");
+                assert_eq!(matches!(end, CaError::InvalidValue(_)), said, "{path}");
+            }
+        }
+    }
+
+    /// A server of 16 KiB takes 409 texts in one message, and libca sends one
+    /// before CA 4.9 at most 407.
+    #[tokio::test(start_paused = true)]
+    async fn more_texts_than_every_server_takes_go_as_the_numbers_they_hold() {
+        const DOUBLE: u16 = DbFieldType::Double as u16;
+        const TOO_MANY: CaResult<u16> = Err(CaError::BadCount);
+        for path in PATHS {
+            for (minor, count, text, sent) in [
+                (13, 409, "4294967296", Ok(DBR_STRING)),
+                (13, 410, "4294967296", Ok(DOUBLE)),
+                (13, 410, "9007199254740993", Ok(DBR_STRING)),
+                (8, 407, "4294967296", Ok(DBR_STRING)),
+                (8, 408, "4294967296", Ok(DOUBLE)),
+                (8, 407, "9007199254740993", Ok(DBR_STRING)),
+                (8, 408, "9007199254740993", TOO_MANY),
+            ] {
+                let (ch, mut frames) = connected();
+                {
+                    let mut snap = ch.snapshots.get_mut(&ch.cid).unwrap();
+                    snap.native_type = DbFieldType::Double;
+                    snap.element_count = 1000;
+                    snap.server_minor = minor;
+                }
+                let mut texts = vec!["1".into(); count];
+                texts[count / 2] = text.into();
+                let mut put = put_value_on(path, &ch, EpicsValue::StringArray(texts.into()));
+                let end = start(&mut put);
+                let case = format!("{path}: {count} of {text} to 4.{minor}: {end:?}");
+                let frame = frames.try_recv();
+                assert_eq!(
+                    frame.as_deref().ok().map(|f| word(f, 4)),
+                    sent.as_ref().ok().copied(),
+                    "{case}"
+                );
+                if sent.is_err() {
+                    assert!(
+                        matches!(end, std::task::Poll::Ready(Err(CaError::BadCount))),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_double_rounds_a_whole_part_of_more_than_53_bits() {
+        for (digits, rounds) in [
+            ("9007199254740992", false),
+            ("9007199254740993", true),
+            ("-9007199254740993", true),
+            ("9007199254740993.5", true),
+            ("9007199254740992.5", false),
+            ("0.1", false),
+            ("0.99999999999999999999", true),
+            ("18446744073709549568", false),
+            ("18446744073709551615", true),
+            // No integer field takes it, and a DOUBLE one rounds it itself.
+            ("18446744073709551617", false),
+        ] {
+            let v = strtod(digits.as_bytes()).value;
+            assert_eq!(rounds_whole_part(digits, v), rounds, "{digits}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_array_of_texts_is_refused_unsent() {
+        for path in PATHS {
+            let (ch, mut frames) = connected();
+            let none = || EpicsValue::StringArray(Vec::new().into());
+            let end = put_value_on(path, &ch, none()).await;
+            assert!(matches!(end, Err(CaError::BadCount)), "{path}: {end:?}");
+            assert!(frames.try_recv().is_err(), "{path}");
+            assert!(circuit(&ch).pending_writes().is_empty(), "{path}");
+
+            let mut frames = connect(&ch, 1);
+            let end = put_value_on(path, &ch, none()).await;
+            let denied: CaResult<()> = Err(CaError::WriteFailed(ECA_NOWTACCESS));
+            assert_eq!(format!("{end:?}"), format!("{denied:?}"), "{path}");
+            assert!(frames.try_recv().is_err(), "{path}");
+        }
+    }
+
+    /// A number no server takes for a state is refused with the reason too.
+    #[tokio::test(start_paused = true)]
+    async fn a_number_that_is_no_state_index_is_refused() {
+        for text in ["-1", "65536.0", "1e999"] {
+            for path in PATHS {
+                let (ch, mut frames) = connected();
+                let mut put = put_on(path, &ch, text);
+                if path != "put_no_callback" {
+                    assert!(start(&mut put).is_pending(), "{path}");
+                }
+                let reads = states_reads(&mut frames);
+                answer(&ch, reads[0], states());
+                is_refused(path, &ch, put, text).await;
+                assert!(frames.try_recv().is_err(), "{path}");
+            }
+        }
+    }
+}
+
 #[cfg(all(test, tokio_backend))]
 mod refused_before_queueing_tests {
     //! libca refuses a request before queueing it — denied by the cached
@@ -8549,6 +9978,7 @@ mod review_race_tests {
                     pv_name: PROBE_PV.into(),
                     prev_addr: addr(),
                     new_addr: addr(),
+                    under_way: types::ReportsUnderWay::default().start(PROBE).unwrap(),
                 })
                 .unwrap();
             self.event_tx
@@ -8713,6 +10143,7 @@ mod review_race_tests {
                 conn_tx,
             })
             .unwrap();
+        first_search(&mut r.search_rx).await;
         r.found_tx
             .send(SearchResponse::Found {
                 cid: 1,
@@ -8803,6 +10234,7 @@ mod review_race_tests {
                 conn_tx,
             })
             .unwrap();
+        first_search(&mut r.search_rx).await;
         r.found_tx
             .send(SearchResponse::Found {
                 cid: 1,
@@ -8859,6 +10291,7 @@ mod review_race_tests {
                 conn_tx,
             })
             .unwrap();
+        first_search(&mut r.search_rx).await;
         find_again(r).await;
         while conn_rx.try_recv().is_ok() {}
         conn_rx
@@ -9061,6 +10494,7 @@ mod review_race_tests {
                 conn_tx,
             })
             .unwrap();
+        first_search(&mut r.search_rx).await;
         let a = types::CircuitIo::new();
         r.event_tx.send(queued(&a)).unwrap();
         r.event_tx.send(create_ch_fail(&a)).unwrap();
@@ -9535,26 +10969,49 @@ mod review_race_tests {
         );
     }
 
-    /// No search reply moves a refused channel toward its server: one
-    /// stashed before it registers and one read after send no CREATE_CHAN.
+    /// The cids whose CREATE_CHAN the coordinator has sent since the last call.
+    fn creates(r: &mut Rig) -> Vec<u32> {
+        std::iter::from_fn(|| r.try_command())
+            .filter_map(|sent| match sent {
+                TransportCommand::CreateChannel { cid, .. } => Some(cid),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// No search reply moves a refused channel toward its server.
     #[epics_macros_rs::epics_test]
     async fn a_found_reply_creates_no_refused_channel() {
         let mut r = rig();
-        r.found_tx.send(found(20)).unwrap();
-        r.settle().await;
         register(&r, 20, "");
         register(&r, 21, &"L".repeat(2000));
         register(&r, 22, "FOUND:SENTINEL");
         settle_requests(&r).await;
-        r.found_tx.send(found(21)).unwrap();
-        r.found_tx.send(found(22)).unwrap();
-        r.settle().await;
-        let mut created = Vec::new();
-        while let Some(sent) = r.try_command() {
-            if let TransportCommand::CreateChannel { cid, .. } = sent {
-                created.push(cid);
-            }
+        for cid in 20..=22 {
+            r.found_tx.send(found(cid)).unwrap();
         }
-        assert_eq!(created, [22]);
+        r.settle().await;
+        assert_eq!(creates(&mut r), [22]);
+    }
+
+    /// A search reply read after its channel was dropped is forgotten, as C
+    /// looks its cid up and finds none (`cac.cpp:611-618`): the next channel
+    /// of that cid is created where its own reply says.
+    #[epics_macros_rs::epics_test]
+    async fn a_found_reply_of_a_dropped_channel_creates_none() {
+        let mut r = rig();
+        register(&r, 1, "DROPPED:PV");
+        r.coord_tx
+            .send(CoordRequest::DropChannel { cid: 1 })
+            .unwrap();
+        settle_requests(&r).await;
+        r.found_tx.send(found(1)).unwrap();
+        r.settle().await;
+        register(&r, 1, "NEXT:PV");
+        settle_requests(&r).await;
+        assert!(creates(&mut r).is_empty());
+        r.found_tx.send(found(1)).unwrap();
+        r.settle().await;
+        assert_eq!(creates(&mut r), [1]);
     }
 }

@@ -4,6 +4,8 @@
 //! of its own through `own_process::rerun_with_env`. Helpers several modules
 //! share are declared once below.
 
+#[cfg(tokio_backend)]
+mod guarded_motor;
 mod hsc1_mock;
 #[path = "hsc1_mock/rig.rs"]
 mod hsc1_mock_rig;

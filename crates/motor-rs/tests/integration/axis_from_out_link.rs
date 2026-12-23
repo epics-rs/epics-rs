@@ -1001,7 +1001,7 @@ record(motor, "K:b") { field(DTYP, "asynMotor") field(OUT, "@asyn(TWIN,0)") fiel
         "the records never settled"
     );
 
-    db.put_record_field_from_ca("K:a", "VAL", EpicsValue::Double(0.5))
+    db.put_record_field_from_ca_no_notify("K:a", "VAL", EpicsValue::Double(0.5))
         .await
         .unwrap();
     let at = |pv: &str| matches!(field(&db, pv), EpicsValue::Double(v) if (v - 0.5).abs() < 1e-6);
@@ -1077,7 +1077,7 @@ record(calc, "P:n") { field(CALC, "A+1") field(INPA, "P:n NPP") }
     )
     .await;
     db.scan_control().run();
-    db.put_record_field_from_ca("P:m", "VAL", EpicsValue::Double(0.2))
+    db.put_record_field_from_ca_no_notify("P:m", "VAL", EpicsValue::Double(0.2))
         .await
         .unwrap();
     db.scan_control().pause();
@@ -1258,7 +1258,7 @@ record(motor, "E:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(EARLY,0)") fie
     .await;
     let done = || matches!(field(&db, "E:m.DMOV"), EpicsValue::Short(1));
     let wait = || crate::common::wait_until(done);
-    db.put_record_field_from_ca("E:m", "VAL", EpicsValue::Double(0.2))
+    db.put_record_field_from_ca_no_notify("E:m", "VAL", EpicsValue::Double(0.2))
         .await
         .unwrap();
     wait().await;
@@ -1266,7 +1266,7 @@ record(motor, "E:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(EARLY,0)") fie
     assert_eq!(field(&db, "E:m.DRBV"), EpicsValue::Double(0.2));
 
     db.scan_control().run();
-    db.put_record_field_from_ca("E:m", "VAL", EpicsValue::Double(0.3))
+    db.put_record_field_from_ca_no_notify("E:m", "VAL", EpicsValue::Double(0.3))
         .await
         .unwrap();
     wait().await;
@@ -1316,7 +1316,7 @@ record(motor, "C:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(COMM,0)") fiel
     assert_eq!(field(&db, "C:m.STAT"), EpicsValue::Short(9), "COMM_ALARM");
     while cmd_rx.try_recv().is_ok() {}
 
-    db.put_record_field_from_ca("C:m", "VAL", EpicsValue::Double(1.0))
+    db.put_record_field_from_ca_no_notify("C:m", "VAL", EpicsValue::Double(1.0))
         .await
         .unwrap();
     // absence-window: a put's commands are queued in its pass; 200 ms more
@@ -1365,7 +1365,7 @@ record(motor, "C1:m") { field(DTYP, "TestModel1") field(OUT, "#C9 S0 @") field(M
     assert_eq!(field(&db, "C1:m.STAT"), EpicsValue::Short(9), "COMM_ALARM");
     while cmd_rx.try_recv().is_ok() {}
 
-    db.put_record_field_from_ca("C1:m", "VAL", EpicsValue::Double(1.0))
+    db.put_record_field_from_ca_no_notify("C1:m", "VAL", EpicsValue::Double(1.0))
         .await
         .unwrap();
     let sent = tokio::time::timeout(fact_budget::FACT_BUDGET, cmd_rx.recv())
@@ -1413,7 +1413,7 @@ record(motor, "A:m1") { field(DTYP, "asynMotor") field(OUT, "@asyn(MVAL1,0)") fi
     .await;
     db.scan_control().run();
 
-    db.put_record_field_from_ca("A:m0", "VAL", EpicsValue::Double(1.0))
+    db.put_record_field_from_ca_no_notify("A:m0", "VAL", EpicsValue::Double(1.0))
         .await
         .unwrap();
     assert_eq!(field(&db, "A:m0.DMOV"), EpicsValue::Short(0));
@@ -1423,7 +1423,7 @@ record(motor, "A:m1") { field(DTYP, "asynMotor") field(OUT, "@asyn(MVAL1,0)") fi
         .await
         .unwrap();
     assert_eq!(field(&db, "A:m1.STAT"), EpicsValue::Short(9));
-    db.put_record_field_from_ca("A:m1", "VAL", EpicsValue::Double(1.0))
+    db.put_record_field_from_ca_no_notify("A:m1", "VAL", EpicsValue::Double(1.0))
         .await
         .unwrap();
     assert_eq!(field(&db, "A:m1.DMOV"), EpicsValue::Short(0));

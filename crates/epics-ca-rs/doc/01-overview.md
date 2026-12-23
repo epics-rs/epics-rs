@@ -192,7 +192,9 @@ type.
 Wire-level errors carry an ECA code (61 codes total, see
 `protocol.rs::ECA_*`). `CaError::WriteFailed(eca)` is the common
 "server replied with an ECA error" case. A disconnect is
-`CaError::Disconnected` on every path, a server's ECA_DISCONN included.
+`CaError::Disconnected` on every path, a server's ECA_DISCONN for a get or
+a put included; one in a monitor event says nothing of the channel, and is
+not handed to the subscriber, as in libca.
 
 ### Diagnostics
 
@@ -209,7 +211,7 @@ The port deliberately mirrors libca behaviour rather than tidying it up.
 The cases that matter most:
 
 - **Search response parsing**: accept `cid == 0` and `cid == ~0u32` as
-  "use UDP source address" (`client/search.rs::handle_udp_response`).
+  "use UDP source address" (`client/search.rs::handle_search_response`).
 - **CA_PROTO_NOT_FOUND** when client sets `CA_DO_REPLY=10`
   (`server/udp.rs`, `server/tcp.rs`).
 - **Beacon fan-out** uses `discover_broadcast_addrs()` to mirror

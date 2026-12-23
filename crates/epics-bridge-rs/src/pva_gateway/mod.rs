@@ -62,6 +62,7 @@
 
 pub mod channel_cache;
 pub mod control;
+mod descriptors;
 pub mod error;
 // The two files that stand a downstream `epics_pva_rs::server_native::PvaServer`,
 // and only those two. `PvaServer` and its `runtime` are the reactor-bound PVA
@@ -71,6 +72,7 @@ pub mod error;
 // predicate is what took all of them out with it.
 #[cfg(tokio_backend)]
 pub mod gateway;
+mod lookups;
 pub mod middleware;
 #[cfg(tokio_backend)]
 pub mod multi_gateway;

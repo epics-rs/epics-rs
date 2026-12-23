@@ -37,7 +37,7 @@ async fn a_pass_during_the_autocount_hold_starts_the_count() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(ss(), Some(EpicsValue::Short(1)), "holding before the count");
 
-    db.put_record_field_from_ca("SC", "PROC", EpicsValue::Char(1))
+    db.put_record_field_from_ca_no_notify("SC", "PROC", EpicsValue::Char(1))
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;

@@ -238,6 +238,8 @@ impl DbStatus {
     pub const CANCELED_ASYNC_IO: Self = Self::of((523 << 16) | 7);
     /// pcas `S_cas_badType` (`casdef.h:61`), unnamed too.
     pub const CAS_BAD_TYPE: Self = Self::of((521 << 16) | 14);
+    /// pcas `S_cas_noConvert` (`casdef.h:56`), unnamed too.
+    pub const CAS_NO_CONVERT: Self = Self::of((521 << 16) | 7);
     /// pcas `S_casApp_noSupport` (`casdef.h:92`), unnamed too.
     pub const CAS_APP_NO_SUPPORT: Self = Self::of((523 << 16) | 4);
     /// pcas `S_cas_noWrite` (`casdef.h:67`), unnamed too.

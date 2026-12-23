@@ -80,7 +80,7 @@ async fn db_with_link_targets() -> PvDatabase {
 }
 
 async fn caput(db: &PvDatabase, rec: &str, field: &str, value: EpicsValue) {
-    db.put_record_field_from_ca(rec, field, value)
+    db.put_record_field_from_ca_no_notify(rec, field, value)
         .await
         .unwrap();
 }

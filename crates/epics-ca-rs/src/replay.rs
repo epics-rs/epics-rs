@@ -31,6 +31,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use crate::log_file::LogFile;
 use epics_libcom_rs::cfmt::CFloat;
 use std::sync::Mutex;
 
@@ -144,6 +145,9 @@ impl RecordedEvent {
 
 /// Append-only on-disk recorder. Cheap to clone (Arc inside).
 ///
+/// Each event goes to the file the path names then, so a rotated recording is
+/// followed; one that cannot be written is reported on the errlog.
+///
 /// The handle is a plain [`std::fs::File`] behind a [`std::sync::Mutex`],
 /// written through [`epics_base_rs::runtime::fs`]. It used to be a
 /// `tokio::fs::File` behind a `tokio::sync::Mutex`, which cannot work
@@ -160,45 +164,32 @@ impl RecordedEvent {
 /// the caller's task.
 #[derive(Clone)]
 pub struct EventRecorder {
-    file: Arc<Mutex<std::fs::File>>,
+    file: Arc<Mutex<LogFile>>,
 }
 
 impl EventRecorder {
     pub async fn create(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let f = epics_base_rs::runtime::fs::blocking(move || {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-        })
-        .await?;
+        let file =
+            epics_base_rs::runtime::fs::blocking(move || LogFile::open("event recording", &path))
+                .await?;
         Ok(Self {
-            file: Arc::new(Mutex::new(f)),
+            file: Arc::new(Mutex::new(file)),
         })
     }
 
     pub async fn record(&self, ev: &RecordedEvent) {
-        let mut line = ev.to_json().into_bytes();
-        line.push(b'\n');
+        let line = ev.to_json();
         let file = self.file.clone();
         let _ = epics_base_rs::runtime::fs::blocking(move || {
-            use std::io::Write as _;
-            let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
-            f.write_all(&line)
+            let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+            file.append(&line)
         })
         .await;
     }
 
-    pub async fn flush(&self) {
-        let file = self.file.clone();
-        let _ = epics_base_rs::runtime::fs::blocking(move || {
-            use std::io::Write as _;
-            let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
-            f.flush()
-        })
-        .await;
-    }
+    /// Nothing is held back: a [`Self::record`] that returned is in the file.
+    pub async fn flush(&self) {}
 }
 
 /// Stream a recording back through a callback. Honours wall-clock

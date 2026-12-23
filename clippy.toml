@@ -27,3 +27,7 @@ disallowed-methods = [
     { path = "std::time::Duration::div_f64", reason = "panics on NaN, inf, negative or overflow: scale as_secs_f64 and use runtime::time::duration_from_secs" },
     { path = "std::time::Duration::div_f32", reason = "panics on NaN, inf, negative or overflow: scale as_secs_f64 and use runtime::time::duration_from_secs" },
 ]
+# `print!` / `println!` panic once the terminal or the pipe is gone, and an
+# IOC outlives its terminal. The crates one runs turn `clippy::print_stdout`
+# on in `lib.rs` and print through `stdout_println!` or `epics_println!`.
+allow-print-in-tests = true

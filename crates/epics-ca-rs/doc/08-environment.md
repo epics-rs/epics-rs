@@ -27,7 +27,9 @@ EPICS_CA_ADDR_LIST="10.0.0.1 10.0.0.2:5064 ioc.example.com"
 
 `YES` (default) → also include the broadcast address of every up,
 non-loopback IPv4 interface, or the loopback address when there is
-none, as libca does.
+none, as libca does. A running client looks at the interfaces again
+when it searches, at most every 15 s, so one started before the network
+is up finds its servers without a restart; libca reads them once.
 
 `NO` → use **only** what's in `EPICS_CA_ADDR_LIST` (which must be
 non-empty, otherwise the search engine will silently send no traffic).
@@ -82,7 +84,7 @@ spawns a long-lived TCP connection that:
 - Receives outgoing search payloads from the engine and forwards them
   to TCP
 - Reads incoming bytes and feeds them back through
-  `handle_udp_response` for parsing
+  `handle_tcp_response` for parsing
 
 Used to traverse firewalls or NAT where UDP broadcast can't reach
 the IOC. Default: empty (no nameserver connections).
@@ -118,8 +120,8 @@ EPICS_CA_USE_SHELL_VARS=YES caget-rs '${DETECTOR}:VAL'
 ### `EPICS_CAS_INTF_ADDR_LIST` (libca)
 
 Whitespace-separated IPv4 addresses to bind UDP responder sockets on.
-Default: `0.0.0.0` (one socket on all interfaces). Each entry spawns
-a separate UDP responder task — use this on multi-NIC IOCs that need
+Default: `0.0.0.0` (one socket on all interfaces). Each entry gets
+UDP responder threads of its own — use this on multi-NIC IOCs that need
 to answer searches from multiple subnets reliably.
 
 ```bash
@@ -233,13 +235,22 @@ requests get `ECA_ALLOCMEM`.
 
 Path to a JSON-Lines audit log. When set, the server appends one
 line per security-relevant event (connect, disconnect,
-create_chan, caput, ACF deny). Pair with `logrotate` for retention.
-Unset disables audit.
+create_chan, caput, ACF deny). Pair with `logrotate` for retention:
+each line goes to the file that has the path then, so no `postrotate`
+step is needed. The console says when lines cannot be written and when
+they can again, with the number lost; `ca_server_audit_drops_total`
+counts them. A put a gateway forwards is logged once upstream answers it,
+`ok` or `fail`, even when the client has left by then; `unknown` means that
+the server stopped first and the value may have been written. A disconnect
+the server decided names its reason. Unset disables audit.
 
 ### `EPICS_CAS_AUDIT` (rust-only)
 
 Alternative sink. `stderr` mirrors audit lines to standard error
-(useful under systemd-journald). Ignored when
+(useful under systemd-journald). No client waits for it: when it takes no
+output, a bounded number of lines waits, and the rest are lost, counted by
+`ca_server_audit_drops_total` and by an `errlog: lost N messages` line on
+standard error once it takes output again. Ignored when
 `EPICS_CAS_AUDIT_FILE` is also set.
 
 ### `EPICS_CAS_RATE_LIMIT_MSGS_PER_SEC` (rust-only)
@@ -266,7 +277,7 @@ mode).
 
 `host:port` to bind the HTTP introspection endpoint. When set, the
 server exposes `/healthz`, `/info`, `/clients`, `/queues` (GET) and
-`/drain`, `/reload-acf` (POST) for external supervisors (Kubernetes
+`/drain`, `/reload-acf`, `/reload-tls` (POST) for external supervisors (Kubernetes
 probes, oncall dashboards). Plain JSON, no auth — bind to
 `127.0.0.1:<port>` for IOC-local access or to a private interface
 for facility tooling.
@@ -275,7 +286,7 @@ for facility tooling.
 
 Opt-in SIGTERM drain. When set, a SIGTERM stops new CA connections
 and keeps the existing ones for this many seconds; the process then
-runs its exit callbacks and ends killed by SIGTERM. Unset (the
+runs its exit callbacks and ends killed by SIGTERM. Unset or empty (the
 default), SIGTERM ends the IOC at once, as it does a C IOC. A value
 that does not parse means 30. POST /drain only stops new connections.
 Set to bracket your Kubernetes `terminationGracePeriodSeconds`.

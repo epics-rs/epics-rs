@@ -205,7 +205,7 @@ async fn an_autocount_freq_post_follows_the_epilogue_with_its_alarm() {
 #[tokio::test]
 async fn a_count_start_freq_post_is_not_repeated_by_the_walk() {
     let (db, lines, _readers) = boot("0", &[("SC", "FREQ", "SC.FREQ")]).await;
-    db.put_record_field_from_ca("SC", "CNT", epics_base_rs::types::EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("SC", "CNT", epics_base_rs::types::EpicsValue::Short(1))
         .await
         .unwrap();
     set_done(&db);

@@ -99,6 +99,7 @@
 //! third-party) are outside this table and carry no pin.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![warn(clippy::print_stdout)]
 
 #[cfg(all(feature = "procserv", procserv_host_platform))]
 pub mod procserv;
@@ -107,4 +108,8 @@ pub mod procserv;
 #[ctor::ctor(unsafe)]
 fn loopback_env() {
     unsafe { own_process::install_loopback_env() }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        own_process::end_what_this_process_starts()
+    }
 }

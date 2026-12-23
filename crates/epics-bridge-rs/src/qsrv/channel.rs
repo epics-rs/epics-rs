@@ -34,7 +34,6 @@ use crate::error::{BridgeError, BridgeResult};
 // `epics_bridge_rs::qsrv::{ProcessMode, PutOptions,
 // dbe_mask_from_pv_request}` is a published path.
 pub use epics_base_rs::server::database::ProcessMode;
-use epics_pva_rs::pvdata::encode::default_value_for;
 use epics_pva_rs::server_native::source::RecordPutKind;
 pub use epics_pva_rs::server_native::source::{PutOptions, dbe_mask_from_pv_request};
 
@@ -645,27 +644,15 @@ impl BridgeChannel {
             )));
         }
 
-        // pvxs `SingleSource::onPut`'s decision on whether `value` is
-        // marked, the owner the native PVA source routes through too; here a
-        // present `value` is a marked one.
-        let desc = build_field_desc_for_nt(self.nt_type, dbf_to_scalar_type(self.value_dbf));
-        let value_marked = value.get_field("value").is_some();
-        let defaulted;
-        let value = match RecordPutKind::decide(&desc, value_marked, &opts) {
-            RecordPutKind::Write if value_marked => value,
-            RecordPutKind::Write => match default_value_for(&desc) {
-                PvField::Structure(s) => {
-                    defaulted = s;
-                    &defaulted
-                }
-                other => unreachable!("an NT type is a structure, not {other}"),
-            },
+        // The owner the native PVA source routes through too.
+        match RecordPutKind::decide(pvif::sent_leaf(value).is_some(), &opts) {
+            RecordPutKind::Write => {}
             kind => {
                 return self
-                    .put_unwritten(grant, kind == RecordPutKind::PostProcess, opts)
+                    .put_unwritten(grant, kind != RecordPutKind::Nothing, opts)
                     .await;
             }
-        };
+        }
 
         // Extract value from the NormativeType structure
         let raw_val = pv_structure_to_epics(value).ok_or_else(|| BridgeError::TypeMismatch {
@@ -1595,21 +1582,52 @@ mod tests {
         }
     }
 
-    /// A non-blocking put that marks no scalar `value` writes the type
-    /// default, as pvxs writes a fresh unmarked value.
+    /// A put that sends no `value`, or of an NTEnum's only its `choices`,
+    /// leaves the record's as it is and processes it.
     #[tokio::test]
-    async fn unmarked_scalar_put_writes_the_default() {
-        let db = ioc_db(r#"record(ao, "AO") { field(VAL, "5") }"#).await;
-        let ch = BridgeChannel::new(db.clone(), b"AO").await.unwrap();
-        ch.put_with_options(
-            &PvStructure::new("epics:nt/NTScalar:1.0"),
-            put_options(false),
-        )
-        .await
-        .expect("an unmarked put is not a type mismatch");
-        let val = db.get_record("AO").unwrap().read().resolve_field("VAL");
-        assert_eq!(val.and_then(|v| v.to_f64()), Some(0.0));
-        assert!(has_processed(&db, "AO"));
+    async fn a_put_without_a_value_writes_nothing_and_processes() {
+        let ntenum = |fields: &[&str]| {
+            let mut value = PvStructure::new("enum_t");
+            for name in fields {
+                let field = match *name {
+                    "index" => PvField::Scalar(ScalarValue::Int(0)),
+                    _ => PvField::ScalarArray(vec![ScalarValue::String("OFF".into())]),
+                };
+                value.set(name, field);
+            }
+            let mut nt = PvStructure::new("epics:nt/NTEnum:1.0");
+            nt.set("value", PvField::Structure(value));
+            nt
+        };
+        let cases = [
+            ("AO", PvStructure::new("epics:nt/NTScalar:1.0"), 5.0),
+            ("BO", PvStructure::new("epics:nt/NTEnum:1.0"), 1.0),
+            ("BO", ntenum(&["choices"]), 1.0),
+            ("BO", ntenum(&["index"]), 0.0),
+        ];
+        for block in [false, true] {
+            for (record, put, expect) in &cases {
+                let db = ioc_db(
+                    r#"record(ao, "AO") { field(VAL, "5") }
+                       record(bo, "BO") { field(VAL, "1") field(ZNAM, "OFF") field(ONAM, "ON") }"#,
+                )
+                .await;
+                let ch = BridgeChannel::new(db.clone(), record.as_bytes())
+                    .await
+                    .unwrap();
+                ch.put_with_options(put, put_options(block)).await.unwrap();
+                let val = db.get_record(record).unwrap().read().resolve_field("VAL");
+                let case = format!("{record}, block {block}: {put}");
+                assert_eq!(val.and_then(|v| v.to_f64()), Some(*expect), "{case}");
+                // `processRequest` neither writes nor processes
+                // (`dbNotify.c:233-252`).
+                let wrote = put.get_field("value").is_some_and(|value| match value {
+                    PvField::Structure(value) => value.get_field("index").is_some(),
+                    _ => true,
+                });
+                assert_eq!(has_processed(&db, record), wrote || !block, "{case}");
+            }
+        }
     }
 
     /// A blocking unmarked put is `processRequest`, which on a PACT record

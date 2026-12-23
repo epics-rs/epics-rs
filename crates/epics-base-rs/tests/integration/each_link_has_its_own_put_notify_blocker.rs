@@ -38,7 +38,7 @@ async fn a_second_links_put_callback_restarts_the_target_past_the_blocker_timeou
     db.process_cp_links_on_connect().await;
     open_links(&db).await;
 
-    db.put_record_field_from_ca("OUT1", "VAL", EpicsValue::Double(1.0))
+    db.put_record_field_from_ca_no_notify("OUT1", "VAL", EpicsValue::Double(1.0))
         .await
         .unwrap();
     let tgt = db.get_record("TGT").unwrap();
@@ -49,7 +49,7 @@ async fn a_second_links_put_callback_restarts_the_target_past_the_blocker_timeou
     assert!(tgt.read().is_processing(), "OUT1's put started TGT's delay");
     let first = Instant::now();
 
-    db.put_record_field_from_ca("OUT2", "VAL", EpicsValue::Double(2.0))
+    db.put_record_field_from_ca_no_notify("OUT2", "VAL", EpicsValue::Double(2.0))
         .await
         .unwrap();
     let (out1, out2) = (

@@ -34,10 +34,19 @@ use super::buffer::{ByteOrder, DecodeError, ReadExt};
 use super::size::{decode_size_nonnull, encode_size_into};
 
 /// Compact bit container with LSB-first packing matching pvxs `bitmask.cpp`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct BitSet {
     bytes: Vec<u8>,
 }
+
+/// Sets are equal when the same bits are set, however long their storage is.
+impl PartialEq for BitSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.trimmed() == other.trimmed()
+    }
+}
+
+impl Eq for BitSet {}
 
 impl BitSet {
     pub fn new() -> Self {
@@ -133,6 +142,12 @@ impl BitSet {
                 .all(|(&b, mine)| b & !mine == 0)
     }
 
+    /// The storage up to the last byte that has a bit set.
+    fn trimmed(&self) -> &[u8] {
+        let used = self.bytes.iter().rposition(|&b| b != 0);
+        &self.bytes[..used.map_or(0, |last| last + 1)]
+    }
+
     /// True iff no bits are set.
     pub fn is_empty(&self) -> bool {
         self.bytes.iter().all(|&b| b == 0)
@@ -200,18 +215,14 @@ impl BitSet {
     /// `order`, because pvxs writes them via byte-by-byte shifts rather
     /// than the byte-order-aware `to_wire(uint64_t)` overload.
     pub fn write_into(&self, order: ByteOrder, buf: &mut Vec<u8>) {
-        // Trim trailing zero bytes (LSB-first numbering: trim from the
-        // end of `self.bytes`, which is the high-order bytes).
-        let mut nbytes = self.bytes.len();
-        while nbytes > 0 && self.bytes[nbytes - 1] == 0 {
-            nbytes -= 1;
-        }
+        let bytes = self.trimmed();
+        let nbytes = bytes.len();
         encode_size_into(nbytes as u32, order, buf);
 
         match order {
             ByteOrder::Little => {
                 // Wire bytes == storage bytes for LE.
-                buf.extend_from_slice(&self.bytes[..nbytes]);
+                buf.extend_from_slice(bytes);
             }
             ByteOrder::Big => {
                 // Emit u64 words byte-reversed; trailing partial bytes
@@ -222,13 +233,13 @@ impl BitSet {
                 for w in 0..nwords {
                     let start = w * 8;
                     let mut word = [0u8; 8];
-                    word.copy_from_slice(&self.bytes[start..start + 8]);
+                    word.copy_from_slice(&bytes[start..start + 8]);
                     word.reverse();
                     buf.extend_from_slice(&word);
                 }
                 if extra > 0 {
                     let start = nwords * 8;
-                    buf.extend_from_slice(&self.bytes[start..start + extra]);
+                    buf.extend_from_slice(&bytes[start..start + extra]);
                 }
             }
         }
@@ -286,6 +297,29 @@ mod tests {
             }
         }
         assert!(!BitSet::new().any_in(0..64));
+    }
+
+    #[test]
+    fn sets_are_equal_when_the_same_bits_are_set() {
+        let set = |bits: &[usize]| {
+            let mut b = BitSet::new();
+            bits.iter().for_each(|&i| b.set(i));
+            b
+        };
+        let cleared_again = |bits: &[usize], i: usize| {
+            let mut b = set(bits);
+            b.set(i);
+            b.clear(i);
+            b
+        };
+        for bits in [&[][..], &[0], &[7], &[8], &[3, 63, 64]] {
+            for i in [7, 8, 200].into_iter().filter(|i| !bits.contains(i)) {
+                assert_eq!(set(bits), cleared_again(bits, i), "{bits:?} and {i}");
+                assert_ne!(set(bits), set(&[bits, &[i]].concat()), "{bits:?} and {i}");
+            }
+        }
+        let padded = BitSet::decode(&mut Cursor::new(&[2, 1, 0][..]), ByteOrder::Little);
+        assert_eq!(padded.unwrap(), set(&[0]));
     }
 
     #[test]

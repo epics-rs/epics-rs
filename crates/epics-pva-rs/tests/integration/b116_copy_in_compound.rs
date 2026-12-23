@@ -277,3 +277,94 @@ fn an_any_array_holds_a_compound_array_as_is() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+fn any(ty: ScalarType, x: PvField) -> PvField {
+    PvField::Variant(Box::new(VariantValue {
+        desc: Some(scalar(ty)),
+        value: x,
+    }))
+}
+
+fn structure(members: &[(&str, FieldDesc)]) -> FieldDesc {
+    FieldDesc::Structure {
+        struct_id: String::new(),
+        fields: members
+            .iter()
+            .map(|(n, d)| (n.to_string(), d.clone()))
+            .collect::<Vec<_>>()
+            .into(),
+    }
+}
+
+fn row(members: &[(&str, PvField)]) -> PvStructure {
+    PvStructure {
+        struct_id: String::new(),
+        fields: members
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.clone()))
+            .collect(),
+    }
+}
+
+/// `from_parts` takes a value its type does not describe. A bare value
+/// declared `any` goes into an `any` as its own type.
+#[test]
+fn a_bare_value_declared_any_is_an_any_of_its_own_type() {
+    let ints = PvField::ScalarArray(vec![ScalarValue::Int(5), ScalarValue::Int(6)]);
+    for bare in [int(5), ints] {
+        let src = marked(FieldDesc::Variant, bare.clone());
+        let got = assigned(Value::create_from(one(FieldDesc::Variant)), &src);
+        let PvField::Variant(held) = got else {
+            panic!("not an any: {got:?}");
+        };
+        assert_eq!(held.desc, bare.wire_descriptor());
+        assert_eq!(held.value, bare);
+    }
+
+    let rows = FieldDesc::StructureArray {
+        struct_id: String::new(),
+        fields: vec![("x".to_string(), FieldDesc::Variant)].into(),
+    };
+    let bare = PvField::StructureArray(vec![Some(row(&[("x", int(5))])), None]);
+    let src = marked(rows.clone(), bare);
+    assert_eq!(
+        assigned(Value::create_from(one(rows)), &src),
+        PvField::StructureArray(vec![
+            Some(row(&[("x", any(ScalarType::Int, int(5)))])),
+            None,
+        ])
+    );
+}
+
+/// The type of a peer may name a member twice: each member goes to the one
+/// in its place.
+#[test]
+fn members_of_one_name_are_copied_in_place() {
+    let member = structure(&[("x", FieldDesc::Variant), ("x", scalar(ScalarType::Int))]);
+    let held = PvField::Structure(row(&[
+        ("x", any(ScalarType::Double, double(1.5))),
+        ("x", int(7)),
+    ]));
+    let u = selected(0, "s", held.clone());
+    let src = marked(union(&[("s", member.clone())]), u.clone());
+    let dst = Value::create_from(one(union(&[("s", member.clone())])));
+    assert_eq!(assigned(dst, &src), u);
+    assert_eq!(
+        assigned(Value::create_from(one(FieldDesc::Variant)), &src),
+        PvField::Variant(Box::new(VariantValue {
+            desc: Some(member),
+            value: held,
+        }))
+    );
+}
+
+/// A value of another type than declared is refused where it does not
+/// convert, and the destination keeps what it held.
+#[test]
+fn a_value_with_no_place_is_refused() {
+    let point = PvField::Structure(row(&[("x", int(5))]));
+    let src = marked(scalar(ScalarType::Int), point);
+    let mut dst = holding(scalar(ScalarType::Int), int(1));
+    assert!(dst.assign(&src).is_err());
+    assert_eq!(dst.lookup("value"), Some(&int(1)));
+}

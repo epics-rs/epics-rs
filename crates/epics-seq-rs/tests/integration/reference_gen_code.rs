@@ -677,7 +677,15 @@ fn upstream_programs_type_check() {
     )
     .expect("copy Cargo.lock");
 
-    let out = Command::new(env!("CARGO"))
+    let mut check = Command::new(env!("CARGO"));
+    // Started without cargo, this test has no RUSTUP_TOOLCHAIN, and rustup's
+    // `rustc` proxy would install what the toolchain file of a dependency's
+    // source directory asks for.
+    check.env("RUSTUP_AUTO_INSTALL", "0");
+    if let Some(toolchain) = option_env!("RUSTUP_TOOLCHAIN") {
+        check.env("RUSTUP_TOOLCHAIN", toolchain);
+    }
+    let out = check
         .args(["check", "--offline", "--workspace", "--keep-going"])
         .arg("--message-format=json-diagnostic-short")
         .env("CARGO_TARGET_DIR", root.join("target"))

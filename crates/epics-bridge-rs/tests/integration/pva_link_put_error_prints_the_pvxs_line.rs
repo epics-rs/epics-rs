@@ -113,14 +113,14 @@ fn a_refused_pva_link_put_prints_the_pvxs_line() {
     sh.capture_until("dbjlr WR 0", "conn=T Put");
     remote.process().kill().unwrap();
     let _ = remote.process().wait();
-    // The disconnect ends the put, pvxs's `op_put.reset()`
-    // (`ioc/pvalink_channel.cpp:369`): no report shows one without the other.
+    // The disconnect drops WR's write and keeps the channel's put for
+    // WRT's, a `retry` link's, until the next circuit.
     let text = sh.capture_when("dbjlr WR 0", |text| text.contains("conn=F"));
     assert!(
-        text.ends_with("conn=F\n"),
-        "the put outlived the disconnect:\n{text}"
+        text.ends_with("conn=F Put\n"),
+        "the retry write's put ended at the disconnect:\n{text}"
     );
-    sh.capture_until("dbjlr WR 1", "conn=F #disconn=1");
+    sh.capture_until("dbjlr WR 1", "conn=F Put #disconn=1");
     // absence-window: no third put-error line follows the disconnect.
     std::thread::sleep(Duration::from_millis(500));
     sh.line("exit");

@@ -379,7 +379,7 @@ impl MotorRecord {
     /// C 1335: the movn-block NTM stop — "We're going in the wrong
     /// direction. Readback problem?"
     pub(crate) fn report_ntm_stop(&self) {
-        println!("{}:tdir = {}", self.trace.record(), self.stat.tdir);
+        epics_base_rs::stdout_println!("{}:tdir = {}", self.trace.record(), self.stat.tdir);
     }
 
     /// C syncTargetPosition (4414-4457): the readback chain re-derived
@@ -388,7 +388,7 @@ impl MotorRecord {
     /// targets to them anyway. DIFF and RDIF wait for the next callback.
     pub(crate) fn sync_target_position(&mut self) {
         if !self.derive_readback(self.conv.ueip != 0, self.conv.urip != 0) {
-            println!(
+            epics_base_rs::stdout_println!(
                 "{}: syncTargetPosition: error reading RDBL link.",
                 self.trace.record()
             );

@@ -141,7 +141,7 @@ async fn a_move_refused_on_a_full_band_still_ends() {
     db.scan_control().run();
 
     let full = fill_low_band();
-    db.put_record_field_from_ca("M", "VAL", EpicsValue::Double(1.0))
+    db.put_record_field_from_ca_no_notify("M", "VAL", EpicsValue::Double(1.0))
         .await
         .unwrap();
     assert_eq!(

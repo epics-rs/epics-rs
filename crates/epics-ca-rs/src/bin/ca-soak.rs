@@ -158,6 +158,13 @@ async fn main() {
     let mut next = deadline_from_now(report_interval);
     let interrupted = tokio::signal::ctrl_c();
     tokio::pin!(interrupted);
+    let finished = async {
+        match stop_at {
+            Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(finished);
     loop {
         let sleep = tokio::time::sleep_until(next.into());
         tokio::pin!(sleep);
@@ -184,12 +191,8 @@ async fn main() {
                     snap.unresponsive_events,
                     snap.beacon_anomalies,
                 );
-                if let Some(deadline) = stop_at
-                    && Instant::now() >= deadline
-                {
-                    break;
-                }
             }
+            _ = &mut finished => break,
             _ = &mut interrupted => {
                 epics_libcom_rs::stderr_println!("\nSIGINT received, stopping...");
                 break;
@@ -202,24 +205,24 @@ async fn main() {
     }
 
     let final_diag = client.diagnostics();
-    println!("\n=== Soak summary ===");
-    println!(
+    epics_libcom_rs::epics_println!("\n=== Soak summary ===");
+    epics_libcom_rs::epics_println!(
         "Duration:       {:.1}s",
         CFloat(start.elapsed().as_secs_f64())
     );
-    println!(
+    epics_libcom_rs::epics_println!(
         "Monitor events: {}",
         monitors_received.load(Ordering::Relaxed)
     );
-    println!(
+    epics_libcom_rs::epics_println!(
         "Reads:          {} ({} err)",
         reads_done.load(Ordering::Relaxed),
         reads_failed.load(Ordering::Relaxed)
     );
-    println!(
+    epics_libcom_rs::epics_println!(
         "Writes:         {} ({} err)",
         writes_done.load(Ordering::Relaxed),
         writes_failed.load(Ordering::Relaxed)
     );
-    println!("\n{}", final_diag);
+    epics_libcom_rs::epics_println!("\n{}", final_diag);
 }

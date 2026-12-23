@@ -125,7 +125,9 @@ fn drain(rx: &mut EventReader) -> Vec<(f64, u16, u16)> {
 }
 
 async fn put(db: &PvDatabase, rec: &str, field: &str, v: EpicsValue) {
-    db.put_record_field_from_ca(rec, field, v).await.unwrap();
+    db.put_record_field_from_ca_no_notify(rec, field, v)
+        .await
+        .unwrap();
 }
 
 /// Every post of `SC.CNT`, `SC.US`, `SC.SS`, `SC.S1` and `SCF` across the

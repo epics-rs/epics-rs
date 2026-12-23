@@ -29,6 +29,7 @@
 
 use std::sync::Arc;
 
+use crate::runtime::stdlib::{c_isspace, strtoll};
 use crate::types::RecordName;
 
 use super::{
@@ -153,7 +154,7 @@ pub fn split_channel_name(raw: impl AsRef<[u8]>) -> ParsedChannelName {
     let mut arr_inner = None;
     if let Some(body) = rest.strip_prefix(b"[") {
         let Some((inner, after)) = body.iter().position(|&b| b == b']').and_then(|close| {
-            let (start, incr, end) = parse_array_range(std::str::from_utf8(&body[..close]).ok()?)?;
+            let (start, incr, end) = parse_array_range(&body[..close])?;
             Some((build_arr_inner(start, incr, end), &body[close + 1..]))
         }) else {
             return whole();
@@ -179,7 +180,8 @@ pub fn split_channel_name(raw: impl AsRef<[u8]>) -> ParsedChannelName {
     // record path it makes the field the EMPTY string, which resolves
     // nowhere — `src.[2]` then fails every existence and locality test in
     // the port while C answers all of them.
-    let mut record_path = if field_len == 0 {
+    // `RECORD.$` keeps it: `RECORD$` is another name.
+    let mut record_path = if field_len == 0 && !string_view {
         raw[..dot].to_vec()
     } else {
         raw[..dot + 1 + field_len].to_vec()
@@ -241,6 +243,18 @@ pub struct ChannelName {
 }
 
 impl ChannelName {
+    /// The channel at `record_path`, which keeps no modifier.
+    pub(crate) fn of(record_path: &[u8], string_view: bool, json_suffix: Option<String>) -> Self {
+        let (record, field) = crate::server::database::parse_pv_name(record_path);
+        Self {
+            record: RecordName::from(record),
+            field: field.to_ascii_uppercase(),
+            record_path: record_path.to_vec(),
+            string_view,
+            json_suffix,
+        }
+    }
+
     /// C `dbChannelFinalFieldType` of this channel over a field
     /// `dbNameToAddr` types `field_type`: the DBR type it is served as,
     /// `DBR_CHAR` at a `$` address (`dbAccess.c:690-695`), unless a filter
@@ -294,22 +308,15 @@ pub fn parse_channel_name(raw: impl AsRef<[u8]>) -> ChannelName {
     // `split_channel_name` decided whether the trailing `$` is a modifier;
     // re-deriving it here with `strip_suffix` would strip the last character
     // off a record actually named `REC$`.
-    let core = if parsed.string_view {
-        parsed
-            .record_path
-            .strip_suffix(b"$")
-            .unwrap_or(&parsed.record_path)
-    } else {
-        parsed.record_path.as_slice()
+    let path = parsed.record_path.as_slice();
+    let core = match parsed.string_view {
+        true => path
+            .strip_suffix(b".$")
+            .or(path.strip_suffix(b"$"))
+            .unwrap_or(path),
+        false => path,
     };
-    let (record, field) = crate::server::database::parse_pv_name(core);
-    ChannelName {
-        record: RecordName::from(record),
-        field: field.to_ascii_uppercase(),
-        record_path: core.to_vec(),
-        string_view: parsed.string_view,
-        json_suffix: parsed.json_suffix,
-    }
+    ChannelName::of(core, parsed.string_view, parsed.json_suffix)
 }
 
 /// Parse the interior of a `[...]` array-range modifier into
@@ -320,18 +327,20 @@ pub fn parse_channel_name(raw: impl AsRef<[u8]>) -> ChannelName {
 /// base defaults start `0`, incr `1`, end `-1` (full array). Returns
 /// `None` for forms base also rejects: empty `[]`, a non-numeric
 /// position, or more than three colon-separated parts.
-fn parse_array_range(inner: &str) -> Option<(i64, i64, i64)> {
+///
+/// Each number is C's `strtol(.., 0)`: `0x10` is 16 and `010` is 8. One past
+/// the `epicsInt32` it goes into is the nearest that fits, where C keeps the
+/// low 32 bits and reads another element.
+fn parse_array_range(inner: &[u8]) -> Option<(i32, i32, i32)> {
     // Outer `None` ⇒ non-numeric (reject); inner `None` ⇒ empty (use
     // the position default).
-    let part = |s: &str| -> Option<Option<i64>> {
-        let t = s.trim();
-        if t.is_empty() {
-            Some(None)
-        } else {
-            t.parse::<i64>().ok().map(Some)
-        }
+    let part = |s: &[u8]| -> Option<Option<i32>> {
+        let (n, end) = strtoll(s, 0);
+        let blank = s[end..].iter().all(|&b| c_isspace(b.into()));
+        let n = n.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+        blank.then_some((end > 0).then_some(n))
     };
-    match inner.split(':').collect::<Vec<_>>().as_slice() {
+    match inner.split(|&b| b == b':').collect::<Vec<_>>().as_slice() {
         // `[N]`: single element start==end==N. Base requires a number
         // here — `[]` is rejected.
         [one] => {
@@ -352,7 +361,7 @@ fn parse_array_range(inner: &str) -> Option<(i64, i64, i64)> {
 /// non-default positions (`s`≠0, `i`≠1, `e`≠-1) exactly as base's
 /// `parseArrayRange` does (dbChannel.c:422-433). A full-array range
 /// (`[:]`) yields `"arr":{}`, the identity slice.
-fn build_arr_inner(start: i64, incr: i64, end: i64) -> String {
+fn build_arr_inner(start: i32, incr: i32, end: i32) -> String {
     let mut keys: Vec<String> = Vec::new();
     if start != 0 {
         keys.push(format!("\"s\":{start}"));
@@ -1383,12 +1392,49 @@ mod tests {
         assert_eq!(names, vec!["arr", "dbnd"]);
     }
 
+    /// A position is `strtol(.., 0)`'s, and one no `epicsInt32` holds is the
+    /// nearest that fits. Blanks are taken after a number as before it.
+    #[test]
+    fn split_array_range_reads_numbers_as_strtol() {
+        for (range, suffix) in [
+            ("[0x10]", r#"{"arr":{"s":16,"e":16}}"#),
+            ("[010]", r#"{"arr":{"s":8,"e":8}}"#),
+            ("[0]", r#"{"arr":{"e":0}}"#),
+            ("[0x0:1]", r#"{"arr":{"e":1}}"#),
+            ("[-0x3:+2:-01]", r#"{"arr":{"s":-3,"i":2}}"#),
+            ("[0XaF::0b11]", r#"{"arr":{"s":175,"e":3}}"#),
+            ("[\t1 : 2 : 07 ]", r#"{"arr":{"s":1,"i":2,"e":7}}"#),
+            ("[ : ]", r#"{"arr":{}}"#),
+            ("[2147483647]", r#"{"arr":{"s":2147483647,"e":2147483647}}"#),
+            ("[2147483648:]", r#"{"arr":{"s":2147483647}}"#),
+            ("[4294967297]", r#"{"arr":{"s":2147483647,"e":2147483647}}"#),
+            ("[0:0x1ffffffff]", r#"{"arr":{"e":2147483647}}"#),
+            ("[:99999999999999999999]", r#"{"arr":{"e":2147483647}}"#),
+            ("[-99999999999999999999:]", r#"{"arr":{"s":-2147483648}}"#),
+        ] {
+            let p = split_channel_name(format!("WF.VAL{range}"));
+            assert_eq!(p.json_suffix.as_deref(), Some(suffix), "{range}");
+            assert!(try_parse_filter_chain(suffix).is_ok(), "{suffix}");
+        }
+    }
+
     /// Malformed or empty ranges are left in the name untouched (base
     /// rejects them at channel creation; here they fall through to a
     /// field-not-found downstream).
     #[test]
     fn split_array_range_invalid_left_intact() {
-        for raw in ["WF.VAL[]", "WF.VAL[a:b]", "WF.VAL[1:2:3:4]"] {
+        for raw in [
+            "WF.VAL[]",
+            "WF.VAL[ ]",
+            "WF.VAL[a:b]",
+            "WF.VAL[1:2:3:4]",
+            "WF.VAL[08]",
+            "WF.VAL[0x]",
+            "WF.VAL[0:0xg]",
+            "WF.VAL[- 1]",
+            "WF.VAL[1 2]",
+            "WF.VAL[1.0]",
+        ] {
             let p = split_channel_name(raw);
             assert_eq!(
                 p.record_path,

@@ -63,7 +63,7 @@ async fn the_source_takes_the_reader_putf() {
 #[epics_macros_rs::epics_test]
 async fn a_busy_source_gets_rpro_only_from_a_put_reader() {
     let db = ioc().await;
-    db.put_record_field_from_ca("BUSY", "PROC", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("BUSY", "PROC", EpicsValue::Short(1))
         .await
         .unwrap();
     assert_eq!(num(&db, "BUSY.PACT"), 1.0, "BUSY waits out its ODLY");
@@ -75,7 +75,7 @@ async fn a_busy_source_gets_rpro_only_from_a_put_reader() {
     wait_idle(&db, "BUSY").await;
     assert_eq!(num(&db, "BUSY.RPRO"), 0.0);
 
-    db.put_record_field_from_ca("BUSY2", "PROC", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("BUSY2", "PROC", EpicsValue::Short(1))
         .await
         .unwrap();
     assert_eq!(num(&db, "BUSY2.PACT"), 1.0);

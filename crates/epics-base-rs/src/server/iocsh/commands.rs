@@ -2187,7 +2187,7 @@ fn dbpr_private_pointers(
             .on_scan_list
             .then(|| std::ptr::from_ref(&inst.common.scan) as usize),
         (_, "PPN") => inst
-            .notify_set()
+            .live_notify()
             .map(|n| std::sync::Arc::as_ptr(n) as *const u8 as usize),
         (_, "PPNR") => inst.has_notify_restart().then_some(record_addr),
         (_, "SIMPVT") => inst.simpvt.then_some(record_addr),
@@ -4266,7 +4266,7 @@ fn notify_target(ctx: &CommandContext, name: &[u8]) -> Option<Vec<u8>> {
 /// prompt — measured on `softIoc` R7.0.10-146. The port spawns the same work
 /// on the IOC's executor for the same reason: a `dbtpn` onto a record with
 /// async device support must not hold the shell for the whole motion. That is
-/// also why the callback lines go to `println!` and not to `ctx.println` —
+/// also why the callback lines go to `stdout_println!` and not to `ctx.println` —
 /// C's `printf` writes past iocsh's `>` redirection too, and the task outlives
 /// the borrow of the shell's output cell.
 fn cmd_dbtpn() -> CommandDef {
@@ -4312,7 +4312,7 @@ fn cmd_dbtpn() -> CommandDef {
             };
             ctx.bridge().spawn(async move {
                 for line in dbtpn_lines(&db, &name, value).await {
-                    println!("{line}");
+                    crate::stdout_println!("{line}");
                 }
             });
             Ok(CommandOutcome::Continue)
@@ -4363,7 +4363,7 @@ async fn tpn_lines(
 /// the one `doneCallback` prints. Like `dbtpn` it returns as soon as
 /// the work is handed off — C creates a `tpn` thread at
 /// `epicsThreadPriorityHigh` (`db_test.c:267-268`) — so the callback
-/// line arrives after the shell's next prompt and goes to `println!`
+/// line arrives after the shell's next prompt and goes to `stdout_println!`
 /// rather than `ctx.println`.
 fn cmd_tpn() -> CommandDef {
     CommandDef::new(
@@ -4405,7 +4405,7 @@ fn cmd_tpn() -> CommandDef {
             let value = value.clone();
             ctx.bridge().spawn(async move {
                 for line in tpn_lines(&db, &name, value).await {
-                    println!("{line}");
+                    crate::stdout_println!("{line}");
                 }
             });
             Ok(CommandOutcome::Continue)
@@ -6311,7 +6311,7 @@ fn cmd_db_notify_dump() -> CommandDef {
                     let rec = ctx.db().get_record(&name)?;
                     let inst = rec.read();
                     Some(Row {
-                        notify: inst.notify_set().cloned(),
+                        notify: inst.live_notify().cloned(),
                         pact: inst.is_processing(),
                         queued: inst.notify_restart_len(),
                         name,
@@ -6328,13 +6328,11 @@ fn cmd_db_notify_dump() -> CommandDef {
                 .filter(|r| r.notify.as_ref().and_then(|w| w.entry_record()) == Some(&r.name))
             {
                 let ws = row.notify.as_ref().expect("filtered");
-                // C's `notifyProcessInProgress` / `notifyUserCallbackRequested`
-                // — the two of its seven states the port's slot distinguishes.
-                let state = if ws.completed() { 5 } else { 4 };
+                // C's `notifyProcessInProgress`, the one of its seven states a
+                // record's slot holds here: a settled set has left it.
                 ctx.console_println(&format!(
-                    "{} state {} ppn {:p}\n  waitList",
+                    "{} state 4 ppn {:p}\n  waitList",
                     row.name,
-                    state,
                     Arc::as_ptr(ws)
                 ));
                 for member in rows
@@ -7168,15 +7166,29 @@ mod tests {
         (db, ctx, dir)
     }
 
-    /// Install a put-notify on `record` and hand back the wait-set, dropping
-    /// the completion receiver — nothing here waits on it.
-    fn install_notify(db: &PvDatabase, record: &str) -> Arc<crate::server::record::NotifyWaitSet> {
-        let (tx, _rx) = crate::runtime::sync::oneshot::channel();
+    type Notify = (
+        Arc<crate::server::record::NotifyWaitSet>,
+        crate::runtime::sync::oneshot::Receiver<()>,
+    );
+
+    /// A put-notify on `record` with the receiver that keeps it waited for.
+    fn notify_on(record: &str) -> Notify {
+        let (tx, rx) = crate::runtime::sync::oneshot::channel();
+        let name = crate::types::RecordName::from(record);
+        (
+            crate::server::record::NotifyWaitSet::for_entry_record(&name, tx),
+            rx,
+        )
+    }
+
+    fn install_notify(db: &PvDatabase, record: &str) -> Notify {
+        let (ws, rx) = notify_on(record);
         db.get_record(record)
             .unwrap()
             .write()
-            .install_or_queue_notify(tx)
-            .expect("the slot was free")
+            .install_or_queue_notify(ws.clone())
+            .expect("the slot was free");
+        (ws, rx)
     }
 
     /// C prints nothing at all when no `processNotify` is outstanding —
@@ -7210,24 +7222,6 @@ mod tests {
         assert_eq!(lines[2], "    N:A pact 0");
     }
 
-    /// A settled wait-set is C's `notifyUserCallbackRequested`, the second of
-    /// the two states the port's slot distinguishes — the client callback is
-    /// pending while the record still carries the notify.
-    #[test]
-    fn a_settled_wait_set_reports_state_five() {
-        let (db, ctx, _dir) = notify_ctx();
-        let ws = install_notify(&db, "N:A");
-        ws.leave();
-        assert!(ws.completed());
-        assert!(
-            run_cmd(&ctx, "dbNotifyDump", &[])
-                .lines()
-                .next()
-                .unwrap()
-                .starts_with("N:A state 5 ppn 0x")
-        );
-    }
-
     /// One chain, ONE block: C skips every record whose `precord->ppn` is a
     /// notify some other record entered (`dbNotify.c:659-660`), so a joined
     /// member shows up only inside the entry's `waitList`.
@@ -7238,7 +7232,7 @@ mod tests {
     #[test]
     fn only_the_entry_record_of_a_chain_heads_a_block() {
         let (db, ctx, _dir) = notify_ctx();
-        let ws = install_notify(&db, "N:A");
+        let (ws, _rx) = install_notify(&db, "N:A");
         db.get_record("N:B")
             .unwrap()
             .write()
@@ -7259,7 +7253,7 @@ mod tests {
     #[test]
     fn a_joined_member_alone_prints_nothing() {
         let (db, ctx, _dir) = notify_ctx();
-        let ws = install_notify(&db, "N:A");
+        let (ws, _rx) = install_notify(&db, "N:A");
         db.get_record("N:B")
             .unwrap()
             .write()
@@ -7295,16 +7289,12 @@ mod tests {
     #[test]
     fn db_notify_dump_prints_one_restart_line_per_queued_put() {
         let (db, ctx, _dir) = notify_ctx();
-        let _ws = install_notify(&db, "N:A");
-        {
-            let rec = db.get_record("N:A").unwrap();
-            let mut inst = rec.write();
-            for _ in 0..2 {
-                let (tx, _rx) = crate::runtime::sync::oneshot::channel();
-                inst.queue_notify_put(crate::server::record::DeferredNotify::Process {
-                    completion: tx,
-                });
-            }
+        let _owner = install_notify(&db, "N:A");
+        let queued = [notify_on("N:A"), notify_on("N:A")];
+        for (ws, _) in &queued {
+            db.get_record("N:A").unwrap().write().queue_notify_put(
+                crate::server::record::DeferredNotify::Process { notify: ws.clone() },
+            );
         }
         let out = run_cmd(&ctx, "dbNotifyDump", &[]);
         let lines: Vec<&str> = out.lines().collect();
@@ -10397,6 +10387,41 @@ record(lso, "SOD") { field(SIZV, "128") }
                 && logged.contains("  dbNameToAddr error"),
             "errlog line must carry C's shape with our own location, got: {logged:?}"
         );
+    }
+
+    /// `astac` takes a channel name (`dbNameToAddr`, `asDbLib.c:249`) and
+    /// checks it at that field's own level (`:262`).
+    #[test]
+    fn astac_reports_the_access_of_the_field_it_is_given() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (db, ctx) = make_ctx();
+        ctx.block_on(db.add_record("AC:ai", Box::new(AiRecord::new(1.0))))
+            .unwrap();
+        db.acf().store(Some(std::sync::Arc::new(
+            crate::server::access_security::parse_acf(
+                "ASG(DEFAULT) { RULE(1, READ) RULE(0, WRITE) }",
+            )
+            .unwrap(),
+        )));
+        for (name, want) in [
+            ("AC:ai", "ASL=0 u@h: ReadWrite"),
+            ("AC:ai.VAL", "ASL=0 u@h: ReadWrite"),
+            ("AC:ai.HOPR", "ASL=1 u@h: Read"),
+            ("AC:ai.DESC$", "ASL=1 u@h: Read"),
+            ("AC:ai.RTYP", "ASL=1 u@h: Read"),
+        ] {
+            assert_eq!(
+                run_cmd(&ctx, "astac", &[name, "u", "h"]),
+                format!("{name} ASG(DEFAULT) {want}\n")
+            );
+        }
+
+        let capture = crate::runtime::log::ErrlogCapture::start();
+        assert_eq!(run_cmd(&ctx, "astac", &["AC:ai.NOFLD", "u", "h"]), "");
+        let logged = capture.finish().concat();
+        assert!(logged.contains("Field Not Found filename=\""), "{logged:?}");
     }
 
     /// C `dbl` (`dbTest.c:164-180`, registered with TWO args at

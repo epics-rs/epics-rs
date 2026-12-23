@@ -1,6 +1,6 @@
 //! Custom CA discovery backend example.
 //!
-//! Built-in backends cover mDNS (link-local) and DNS-SD over unicast
+//! The built-in backends are a static list and DNS-SD over unicast
 //! DNS. Sites running their own service registry (Consul, etcd, an
 //! HTTP CMDB, a Kafka topic, …) can implement `discovery::Backend` and
 //! plug it in via `CaClientConfig::extra_backends`.
@@ -22,7 +22,7 @@
 // `epics_ca_rs::client::CaClient` is `tokio_backend`-only — it awaits on the
 // UDP search transport — so every item here follows it, and the `exec_backend`
 // arm is a `main` that says why rather than a build error. Not the discovery
-// module: only its `mdns`/`dnssd`/`dns_update` submodules need a reactor, and
+// module: only its `dnssd`/`dns_update` submodules need a reactor, and
 // the `Backend` trait this example implements does not.
 // Cargo's `required-features` cannot name a build-script cfg, so the gate is
 // in this file; the example is still built and linted in that configuration.

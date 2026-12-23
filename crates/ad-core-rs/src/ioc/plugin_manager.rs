@@ -86,9 +86,12 @@ impl PluginManager {
     /// Print a report of registered plugins.
     pub fn report(&self) {
         let handles = self.plugin_handles.lock();
-        println!("  Plugins: {}", handles.len());
+        epics_libcom_rs::stdout_println!("  Plugins: {}", handles.len());
         for h in handles.iter() {
-            println!("    - {}", h.port_runtime().port_handle().port_name());
+            epics_libcom_rs::stdout_println!(
+                "    - {}",
+                h.port_runtime().port_handle().port_name()
+            );
         }
     }
 }

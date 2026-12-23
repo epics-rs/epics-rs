@@ -74,8 +74,8 @@ disconnect re-derives its own pacing.
 
 Two deviations remain. A refused *direct* `CREATE_CHANNEL`: pvxs drops it
 and retries only on the next circuit rebuild (`clientconn.cpp:386-392`),
-which our pooled reconnect may never produce, so `DIRECT_REFUSAL_HOLDOFF`
-substitutes a long fixed wait for that unbounded one. A local dial failure:
+which never comes while another channel keeps the circuit up, so it is asked
+again after `DIRECT_RECONNECT_HOLDOFF` too. A local dial failure:
 pvxs's `Connection::build` throws before the channel leaves its search
 bucket (`clientconn.cpp:62`), so its ring paces the next reply; here the
 search has ended by then, and `LOCAL_FAILURE_HOLDOFF` stands in. Neither the
@@ -109,7 +109,7 @@ server. Mirrors pvxs `BeaconTracker`.
 
 ## ServerConn
 
-One connection per `(server addr, optional TLS config)`. Inside:
+One connection per `(server addr, TLS or plaintext)`. Inside:
 
 - **Reader task**: parses frames from the socket; for each frame,
   consults a per-ioid router (`HashMap<u32, FrameTx>`) to forward

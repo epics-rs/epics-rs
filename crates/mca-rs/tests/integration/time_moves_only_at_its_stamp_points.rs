@@ -80,7 +80,7 @@ fn time(db: &PvDatabase) -> WallTime {
 async fn put(db: &PvDatabase, field: &str) {
     // Each stamp is a distinct instant.
     std::thread::sleep(Duration::from_millis(2));
-    db.put_record_field_from_ca("M", field, EpicsValue::String("1".into()))
+    db.put_record_field_from_ca_no_notify("M", field, EpicsValue::String("1".into()))
         .await
         .unwrap();
 }

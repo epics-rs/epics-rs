@@ -23,10 +23,14 @@
 //! T.VAL{"ts":{"num":"ts"}}       2026-10-10 20:38:07.275928 1.16048e+09
 //! T.VAL{"arr":{"s":1,"e":1},"ts":{"num":"ts"}} 2026-10-10 20:38:07.275928 1.16048e+09
 //! ```
+//!
+//! On `record(ai, "U") { field(VAL, "1") }`, never processed, `caget` and
+//! `camonitor` print `<undefined>` for both `str` modes.
 
 #![cfg(tokio_backend)]
 #![cfg(feature = "client-core")]
 
+use epics_base_rs::server::record::PiniMode;
 use epics_base_rs::types::DbFieldType;
 use epics_ca_rs::EpicsValue;
 use epics_ca_rs::client::{CaChannel, CaClient};
@@ -35,6 +39,7 @@ use epics_ca_rs::server::CaServer;
 const DB: &str = r#"
 record(ai, "T") { field(VAL, "1") field(PINI, "YES") field(PREC, "3") field(EGU, "mm") field(HOPR, "10") }
 record(stringin, "LK") { field(INP, "T NPP") field(PINI, "YES") }
+record(ai, "U") { field(VAL, "1") }
 "#;
 
 async fn connect(client: &CaClient, name: &str) -> CaChannel {
@@ -93,12 +98,15 @@ async fn a_ts_value_mode_claims_its_probe_type_and_count() {
         .build()
         .await
         .expect("build CA server");
+    // `iocInit` runs this pass, not the server: it stamps `T` and `LK`.
+    server.database().pini_process(PiniMode::Yes).await;
     let _h = tokio::spawn(async move { server.run().await });
     let client = CaClient::new().await.expect("client");
 
     let (ty, n, sec, _) = probe(&client, r#"T.VAL{"ts":{"num":"sec"}}"#).await;
     assert_eq!((ty, n), (DbFieldType::Double, 1));
     let sec = doubles("sec", &sec)[0];
+    assert!(sec > 0.0, "PINI stamped T");
     let (ty, n, nsec, _) = probe(&client, r#"T.VAL{"ts":{"num":"nsec"}}"#).await;
     assert_eq!((ty, n), (DbFieldType::Double, 1));
     let nsec = doubles("nsec", &nsec)[0];
@@ -155,6 +163,15 @@ async fn a_ts_value_mode_claims_its_probe_type_and_count() {
         assert_eq!(read.as_bytes()[10] as char, sep, "{name}: {read}");
         assert_eq!(&read[19..20], ".", "{name}: {read}");
         assert_eq!(text(name, &event), read, "{name}");
+    }
+    for name in [
+        r#"U.VAL{"ts":{"str":"epics"}}"#,
+        r#"U.VAL{"ts":{"str":"iso"}}"#,
+    ] {
+        let (ty, n, read, event) = probe(&client, name).await;
+        assert_eq!((ty, n), (DbFieldType::String, 1), "{name}");
+        assert_eq!(text(name, &read), "<undefined>", "{name}");
+        assert_eq!(text(name, &event), "<undefined>", "{name}");
     }
 
     // A link's or an attribute's log a value mode replaced is read as that

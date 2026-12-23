@@ -5,10 +5,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use epics_base_rs::runtime::sync::oneshot::Receiver;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_base_rs::server::record::ProcessCompletion;
+use epics_base_rs::server::record::{ProcessCompletion, PutCallback};
 use epics_base_rs::types::EpicsValue;
 
 use crate::calink_ioc::until;
@@ -60,7 +59,7 @@ fn z_reruns(db: &PvDatabase) -> bool {
     db.get_record("Z").unwrap().read().common.rpro != 0
 }
 
-async fn notify_put(db: &PvDatabase, field: &str, value: EpicsValue) -> Receiver<()> {
+async fn notify_put(db: &PvDatabase, field: &str, value: EpicsValue) -> PutCallback {
     match db.put_record_field_from_ca("A", field, value).await {
         Ok(ProcessCompletion::Async(done)) => done,
         other => panic!("A's cycle waits out its ODLY: {other:?}"),
@@ -68,7 +67,7 @@ async fn notify_put(db: &PvDatabase, field: &str, value: EpicsValue) -> Receiver
 }
 
 /// Waits out the put-notify; a refused one drops its sender.
-async fn landed(done: Receiver<()>) -> bool {
+async fn landed(done: PutCallback) -> bool {
     epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, done)
         .await
         .expect("the put-notify never ended")

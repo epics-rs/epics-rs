@@ -15,6 +15,7 @@ use epics_pva_rs::nt::NTScalar;
 use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
 use fact_budget::FACT_BUDGET;
 use named_port::HeldPort;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 const PV: &str = "CIRCUIT:PV";
 const HOLDER: &str = "CIRCUIT:HOLDER";
@@ -59,6 +60,19 @@ async fn a_monitor_names_the_circuit_it_connects_on() {
     panic!("a server start lost its TCP/UDP numbers on every attempt: {lost:?}");
 }
 
+/// The circuit `events` next names in a `Connected`.
+async fn connected(events: &mut UnboundedReceiver<MonitorConnEvent>, what: &str) -> CircuitId {
+    loop {
+        let event = tokio::time::timeout(FACT_BUDGET, events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("no {what} within {FACT_BUDGET:?}"))
+            .expect("the monitor dropped its callbacks");
+        if let MonitorConnEvent::Connected { circuit, .. } = event {
+            return circuit;
+        }
+    }
+}
+
 /// `None` only when a server start lost a number.
 async fn circuits_across_a_restart(
     source: &Arc<SharedSource>,
@@ -75,37 +89,26 @@ async fn circuits_across_a_restart(
         .server_addr(std::net::SocketAddr::from(([127, 0, 0, 1], tcp.port)))
         .build();
 
-    let _holder = client
-        .pvmonitor_handle(HOLDER, |_, _| {}, |_| {})
-        .await
-        .expect("holder monitor must start");
-    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
-    let _monitor = client
-        .pvmonitor_handle(
-            PV,
-            |_, _| {},
-            move |event| {
-                let _ = tx.send(event);
-            },
-        )
-        .await
-        .expect("monitor must start");
-    let mut connected = async |what: &str| -> CircuitId {
-        loop {
-            let event = tokio::time::timeout(FACT_BUDGET, events.recv())
-                .await
-                .unwrap_or_else(|_| panic!("no {what} within {FACT_BUDGET:?}"))
-                .expect("the monitor dropped its callbacks");
-            if let MonitorConnEvent::Connected { circuit, .. } = event {
-                return circuit;
-            }
-        }
+    let monitor = async |pv: &str| {
+        let (tx, events) = tokio::sync::mpsc::unbounded_channel();
+        let on_event = move |event| {
+            let _ = tx.send(event);
+        };
+        let handle = client
+            .pvmonitor_handle(pv, |_, _| {}, on_event)
+            .await
+            .unwrap_or_else(|e| panic!("the monitor of {pv} must start: {e}"));
+        (handle, events)
     };
+    let (_holder, mut held) = monitor(HOLDER).await;
+    let (_monitor, mut events) = monitor(PV).await;
 
-    let first = connected("first connect").await;
+    let first = connected(&mut events, "first connect").await;
+    let holds = connected(&mut held, "first connect of the holder").await;
+    assert_eq!(holds, first, "both channels are on one circuit");
     client.cache_clear_action(PV, CacheAction::Disconnect).await;
     assert_eq!(
-        connected("reconnect on the live circuit").await,
+        connected(&mut events, "reconnect on the live circuit").await,
         first,
         "a reconnect on the circuit it had keeps its name"
     );
@@ -117,7 +120,7 @@ async fn circuits_across_a_restart(
         .expect("server1.wait() returned Err");
     let server2 = start_on_named_ports(source, &config)?;
     assert_ne!(
-        connected("reconnect after the server returned").await,
+        connected(&mut events, "reconnect after the server returned").await,
         first,
         "a new circuit to the same server takes another name"
     );

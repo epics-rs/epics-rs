@@ -156,7 +156,7 @@ impl MacroContext {
         let mut table = table.lock().unwrap();
         let _ = table.expand("");
         let row = |e: &str, name: &str, raw: &str, value: &str| {
-            println!("{e:<1} {name:<16} {raw:<16} {value}");
+            crate::stdout_println!("{e:<1} {name:<16} {raw:<16} {value}");
         };
         row("e", "name", "rawval", "value");
         row("-", "----", "------", "-----");

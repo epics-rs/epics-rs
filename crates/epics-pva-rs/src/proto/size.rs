@@ -71,6 +71,20 @@ pub fn decode_size_nonnull(
         .ok_or_else(|| crate::decode_err!("{what} cannot be null (0xFF size marker)"))
 }
 
+/// Slots taken before any of the elements a message announces has arrived.
+const FIRST_SLOTS: usize = 64;
+
+/// Room in `items` for the next of the `n` elements a message announces. A
+/// count is only the peer's word, so room is taken as elements arrive, never
+/// for more than have come already.
+#[inline]
+pub(crate) fn room_for_next<T>(items: &mut Vec<T>, n: usize) {
+    if items.len() == items.capacity() {
+        let more = items.len().max(FIRST_SLOTS);
+        items.reserve_exact(more.min(n.saturating_sub(items.len())));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

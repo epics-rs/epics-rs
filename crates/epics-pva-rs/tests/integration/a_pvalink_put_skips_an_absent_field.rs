@@ -10,6 +10,7 @@
 async fn a_pvalink_put_skips_an_absent_field() {
     use std::sync::Arc;
 
+    use epics_base_rs::server::database::{LinkRef, LinkSerial};
     use epics_pva_rs::client_native::context::PvaClient;
     use epics_pva_rs::nt::typed::TypedNT;
     use epics_pva_rs::pvalink::{LinkDirection, PvaLink, PvaLinkConfig};
@@ -53,11 +54,21 @@ async fn a_pvalink_put_skips_an_absent_field() {
             logged.lock().unwrap().push(m.to_string());
         })
     };
-    link.write("5").await.expect("the deferred write stages");
-    tokio::time::timeout(FACT_BUDGET, link.put_out_str(&absent, "1", true))
+    link.write(LinkSerial::new(), "5")
         .await
-        .expect("the put never ended")
-        .expect("a sibling's absent field failed the whole put");
+        .expect("the deferred write stages");
+    tokio::time::timeout(
+        FACT_BUDGET,
+        link.put_out_str(
+            LinkRef::new(b"", Box::leak(Box::default())),
+            &absent,
+            "1",
+            true,
+        ),
+    )
+    .await
+    .expect("the put never ended")
+    .expect("a sibling's absent field failed the whole put");
     epics_base_rs::runtime::log::errlog_flush();
     epics_base_rs::runtime::log::errlog_remove_listener(listener);
     assert_eq!(

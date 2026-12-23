@@ -70,6 +70,7 @@ pub use beacon::BeaconAnomaly;
 pub use cache::{Attachments, CacheTimeouts, GwPvEntry, Open, PvCache, PvState, UpstreamState};
 #[cfg(tokio_backend)]
 pub use command::{CommandHandler, GatewayCommand};
+pub use control::RunEnd;
 #[cfg(tokio_backend)]
 pub use downstream::{ConnEventRecv, ConnEventReplay, DownstreamServer, ReplayingReceiver};
 pub use master::{RestartPolicy, SuperviseError, supervise};

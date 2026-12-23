@@ -5,9 +5,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use epics_base_rs::runtime::{sync, task};
+use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::{LinkPutOp, LinkRef, LinkSet, PutAdmission, PvDatabase};
 use epics_base_rs::server::ioc_builder::IocBuilder;
+use epics_base_rs::server::record::PutCallback;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
 
@@ -101,7 +102,7 @@ async fn rig(trig: &str, admission: PutAdmission, down: bool) -> Rig {
 
 impl Rig {
     /// `caput -c E.PROC`.
-    async fn process(&self) -> Option<sync::oneshot::Receiver<()>> {
+    async fn process(&self) -> Option<PutCallback> {
         self.db
             .put_record_field_from_ca("E", "PROC", EpicsValue::Char(1))
             .await
@@ -125,7 +126,7 @@ impl Rig {
         }
     }
     /// The answer of a put callback, once the trigger's is given.
-    async fn answered(&self, answered: sync::oneshot::Receiver<()>) {
+    async fn answered(&self, answered: PutCallback) {
         self.answer.add_permits(8);
         task::timeout(fact_budget::FACT_BUDGET, answered)
             .await

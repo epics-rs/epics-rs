@@ -30,7 +30,6 @@ use std::time::Duration;
 
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_base_rs::server::record::ProcessCompletion;
 use epics_base_rs::server::records::swait::SwaitRecord;
 use epics_base_rs::types::EpicsValue;
 
@@ -51,10 +50,10 @@ fn num(db: &PvDatabase, pv: &str) -> f64 {
     db.get_pv(pv).unwrap().to_f64().unwrap()
 }
 
-async fn put(db: &PvDatabase, rec: &str, field: &str, v: f64) -> ProcessCompletion {
-    db.put_record_field_from_ca(rec, field, EpicsValue::Double(v))
+async fn put(db: &PvDatabase, rec: &str, field: &str, v: f64) {
+    db.put_record_field_from_ca_no_notify(rec, field, EpicsValue::Double(v))
         .await
-        .unwrap()
+        .unwrap();
 }
 
 async fn settle(db: &PvDatabase, done: impl Fn(&PvDatabase) -> bool) {
@@ -66,7 +65,11 @@ async fn settle(db: &PvDatabase, done: impl Fn(&PvDatabase) -> bool) {
 
 /// FN:DONE when `rec`'s put-notify on PROC completes.
 async fn done_at_completion(db: &PvDatabase, rec: &str) -> f64 {
-    if let Some(rx) = put(db, rec, "PROC", 1.0).await.into_handle() {
+    let put = db
+        .put_record_field_from_ca(rec, "PROC", EpicsValue::Double(1.0))
+        .await
+        .unwrap();
+    if let Some(rx) = put.into_handle() {
         let _ = rx.await;
     }
     num(db, "FN:DONE")

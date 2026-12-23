@@ -11,48 +11,49 @@
 //!
 //! Routes:
 //! - `GET /healthz`   — 200 OK if the server is up. Smoke for probes.
-//! - `GET /info`      — JSON: port, uptime, build version
+//! - `GET /info`      — JSON: port, uptime, build version, client and
+//!   channel counts
 //! - `GET /clients`   — JSON list of currently-connected peer addrs
-//! - `GET /queues`    — JSON: configured per-client caps and limits
+//! - `GET /queues`    — JSON: configured per-client caps and limits, 0 for
+//!   none
+//! - `POST /drain`, `POST /reload-acf`, `POST /reload-tls`
 //!
 //! Anything else returns 404. The endpoint is bind-protected: bind to
 //! `127.0.0.1:<port>` for IOC-local probes, or `0.0.0.0:<port>` if
 //! you've cleared the network policy explicitly. There is no auth —
 //! treat this like `/proc`.
 
-// RTEMS-EXEC-MODEL-ALLOW(2): end_to_end_healthz and
-// reload_acf_runs_on_the_access_security_offload bind a tokio::net TCP
-// listener for a real request, which needs the reactor. These run and pass in the
-// exec-backend suite on the tokio driver.
+// RTEMS-EXEC-MODEL-ALLOW(2): this file does not build on the exec backend —
+// `server/mod.rs` gates it on `tokio_backend`.
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use epics_base_rs::runtime::accept::AcceptBackoff;
+use epics_base_rs::runtime::socket::server_listener;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
 
-/// Live-updating snapshot the HTTP handlers read from. Concurrent
-/// writers (the TCP listener task) just bump the atomic counters; the
-/// peer list is mutex-guarded but only touched on connect/disconnect.
+use super::rate_limit::RateLimitConfig;
+use super::stats::ServerStats;
+use super::tcp::ServerCaps;
+
+/// What the HTTP handlers read from.
 pub struct IntrospectionState {
     /// CA TCP listener port.
     pub ca_port: u16,
     /// Server start instant — used for `uptime_secs`.
     pub started: Instant,
-    pub clients_active: AtomicU64,
-    pub channels_active: AtomicU64,
-    pub peers: Mutex<Vec<SocketAddr>>,
-    /// Configured limits, surfaced verbatim by /queues.
+    /// The server's own counters, for /info and /clients.
+    pub stats: Arc<ServerStats>,
+    /// Configured limits, surfaced verbatim by /queues. 0 is no limit.
     pub max_channels_per_client: u64,
     pub max_subs_per_channel: u64,
     pub rate_limit_msgs_per_sec: u64,
     pub rate_limit_burst: u64,
     /// Drain flag, shared with the TCP listener. POST /drain flips it.
     pub drain: Arc<std::sync::atomic::AtomicBool>,
-    /// Hook for POST /reload-acf. None when the server has no ACF
-    /// source path registered.
+    /// Hook for POST /reload-acf. Its error is the body of a 500.
     pub reload_acf: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     /// Hook for POST /reload-tls. None when the server has no TLS
     /// source paths registered.
@@ -69,18 +70,25 @@ pub struct IntrospectionState {
     pub conn_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
+/// The most a request line and its headers may take together.
+const MAX_REQUEST_HEAD: u64 = 16 * 1024;
+
+/// How long a peer has to send its request head, and then to take the reply.
+const PEER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl IntrospectionState {
     pub fn new(ca_port: u16) -> Arc<Self> {
+        let caps = ServerCaps::from_env();
+        let rate = RateLimitConfig::from_env();
+        let limit = |cap: Option<usize>| cap.map_or(0, |n| n as u64);
         Arc::new(Self {
             ca_port,
             started: Instant::now(),
-            clients_active: AtomicU64::new(0),
-            channels_active: AtomicU64::new(0),
-            peers: Mutex::new(Vec::new()),
-            max_channels_per_client: 0,
-            max_subs_per_channel: 0,
-            rate_limit_msgs_per_sec: 0,
-            rate_limit_burst: 0,
+            stats: Arc::default(),
+            max_channels_per_client: limit(caps.channels_per_client),
+            max_subs_per_channel: limit(caps.subs_per_channel),
+            rate_limit_msgs_per_sec: rate.msgs_per_sec,
+            rate_limit_burst: rate.burst,
             drain: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             reload_acf: None,
             reload_tls: None,
@@ -109,6 +117,16 @@ impl IntrospectionState {
                 "IntrospectionState::with_reload_token: Arc already shared; ignoring \
                  (configure builders BEFORE sharing the Arc)"
             );
+        }
+        self
+    }
+
+    /// Report this server's clients and channels.
+    pub fn with_stats(mut self: Arc<Self>, stats: Arc<ServerStats>) -> Arc<Self> {
+        if let Some(inner) = Arc::get_mut(&mut self) {
+            inner.stats = stats;
+        } else {
+            tracing::warn!("IntrospectionState::with_stats: Arc already shared; ignoring");
         }
         self
     }
@@ -147,28 +165,6 @@ impl IntrospectionState {
         }
         self
     }
-
-    pub async fn add_peer(&self, peer: SocketAddr) {
-        self.clients_active.fetch_add(1, Ordering::AcqRel);
-        let mut p = self.peers.lock().await;
-        p.push(peer);
-    }
-
-    pub async fn remove_peer(&self, peer: SocketAddr) {
-        self.clients_active.fetch_sub(1, Ordering::AcqRel);
-        let mut p = self.peers.lock().await;
-        if let Some(idx) = p.iter().position(|&a| a == peer) {
-            p.swap_remove(idx);
-        }
-    }
-
-    pub fn add_channel(&self) {
-        self.channels_active.fetch_add(1, Ordering::AcqRel);
-    }
-
-    pub fn remove_channel(&self) {
-        self.channels_active.fetch_sub(1, Ordering::AcqRel);
-    }
 }
 
 /// Bind the HTTP introspection listener and serve until the listener
@@ -181,44 +177,46 @@ impl IntrospectionState {
 /// belongs on the tokio runtime and nowhere else; handing it the seam
 /// `Reactor` puts it on a background-executor worker under `exec_backend` and
 /// it panics on the first poll. The ambient read is safe here because the
-/// `TcpListener::bind` below has already succeeded on this task, which is only
+/// `TcpListener::from_std` below has already succeeded on this task, which is only
 /// possible inside a tokio runtime — reaching the spawn proves the context the
 /// spawn needs.
 pub async fn run_introspection(
     addr: SocketAddr,
     state: Arc<IntrospectionState>,
 ) -> std::io::Result<()> {
-    let listener = TcpListener::bind(addr).await?;
+    let listener = server_listener(addr)?;
+    listener.set_nonblocking(true)?;
+    let listener = TcpListener::from_std(listener)?;
     tracing::info!(bind = %addr, "introspection HTTP server listening");
+    // Aborted with this future, as the CA circuits are with their listener.
+    let mut requests = tokio::task::JoinSet::new();
+    let mut backoff = AcceptBackoff::new();
     loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(v) => v,
+        while requests.try_join_next().is_some() {}
+        let (mut stream, peer) = match listener.accept().await {
+            Ok(accepted) => {
+                backoff.accepted();
+                accepted
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "introspection accept failed");
+                tokio::time::sleep(backoff.failed()).await;
                 continue;
             }
         };
-        // Concurrency cap. Without this, a peer opening N
-        // trickle connections holds N tasks for the per-line read
-        // timeout × header count = ~2.5 minutes each. The semaphore
-        // permit lives for the duration of the spawned handler.
+        // Concurrency cap. The semaphore permit lives for the duration of
+        // the spawned handler.
         let permit = match state.conn_semaphore.clone().try_acquire_owned() {
             Ok(p) => p,
             Err(_) => {
                 tracing::warn!(peer = %peer, "introspection: rejecting (semaphore full)");
-                let mut s = stream;
-                let _ = write_response_raw(
-                    &mut s,
-                    503,
-                    "Service Unavailable",
-                    "{\"error\":\"too many connections\"}",
-                )
-                .await;
+                let _ =
+                    write_response(&mut stream, 503, "{\"error\":\"too many connections\"}").await;
                 continue;
             }
         };
         let state = state.clone();
-        spawn_on_the_listeners_runtime(async move {
+        spawn_on_the_listeners_runtime(&mut requests, async move {
             let _permit = permit; // released on task drop
             if let Err(e) = handle_request(stream, state).await {
                 tracing::debug!(peer = %peer, error = %e, "introspection request error");
@@ -242,85 +240,63 @@ pub async fn run_introspection(
 /// the default backend, so only the exec-backend suite catches it.
 ///
 /// The ambient read is sound here, and only here, because
-/// [`run_introspection`]'s `TcpListener::bind` has already succeeded on this
+/// [`run_introspection`]'s `TcpListener::from_std` has already succeeded on this
 /// same task: that is possible only inside a tokio runtime, so reaching this
 /// call proves the context the call needs. Nothing else in this file has that
 /// proof, and `ambient_spawn_is_confined_to_one_documented_site` fails if a
 /// second site appears or if this one is converted away.
-fn spawn_on_the_listeners_runtime<F>(future: F)
+fn spawn_on_the_listeners_runtime<F>(requests: &mut tokio::task::JoinSet<()>, future: F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    tokio::spawn(future);
+    requests.spawn(future);
 }
 
-async fn write_response_raw(
-    stream: &mut TcpStream,
-    status: u16,
-    text: &str,
-    body: &str,
-) -> std::io::Result<()> {
-    let resp = format!(
-        "HTTP/1.1 {status} {text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(resp.as_bytes()).await?;
-    stream.flush().await
-}
+/// A request line and its headers, names in lower case.
+type RequestHead = (String, Vec<(String, String)>);
 
-async fn handle_request(stream: TcpStream, state: Arc<IntrospectionState>) -> std::io::Result<()> {
-    // Slowloris guard: a peer that completes TCP and never sends bytes
-    // (or trickles them one byte at a time) would otherwise pin a
-    // tokio task forever. 5 s is generous for a local-admin HTTP
-    // request; reject silently on timeout.
-    const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-    const MAX_HEADERS: usize = 32;
-    let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    let read_request_line =
-        tokio::time::timeout(HEADER_READ_TIMEOUT, reader.read_line(&mut request_line))
-            .await
-            .map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::TimedOut, "request line timeout")
-            })??;
-    if read_request_line == 0 {
-        return Ok(());
-    }
-    // Capture headers so we can check X-Reload-Token on POST routes.
-    // RFC 7230 requires reading until the empty line.
-    let mut headers: Vec<(String, String)> = Vec::new();
+/// `None` for a peer that closed without a request.
+async fn read_head(stream: &mut TcpStream) -> std::io::Result<Option<RequestHead>> {
+    use std::io::{Error, ErrorKind};
+    let mut head = BufReader::new(stream).take(MAX_REQUEST_HEAD);
+    let mut lines = Vec::new();
     loop {
-        if headers.len() >= MAX_HEADERS {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "too many headers",
-            ));
+        let mut line = String::new();
+        head.read_line(&mut line).await?;
+        if !line.ends_with('\n') && head.limit() == 0 {
+            return Err(Error::new(ErrorKind::InvalidData, "request head too long"));
         }
-        let mut header = String::new();
-        let read_n = tokio::time::timeout(HEADER_READ_TIMEOUT, reader.read_line(&mut header))
-            .await
-            .map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::TimedOut, "header read timeout")
-            })??;
-        if read_n == 0 {
+        if line.is_empty() && lines.is_empty() {
+            return Ok(None);
+        }
+        // RFC 7230 requires reading until the empty line.
+        if !lines.is_empty() && matches!(line.as_str(), "" | "\r\n" | "\n") {
             break;
         }
-        if header == "\r\n" || header == "\n" {
-            break;
-        }
-        if let Some((name, value)) = header.split_once(':') {
-            headers.push((
-                name.trim().to_ascii_lowercase(),
-                value.trim().trim_end_matches(['\r', '\n']).to_string(),
-            ));
-        }
+        lines.push(line);
     }
+    let headers = lines[1..]
+        .iter()
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
+        .collect();
+    Ok(Some((lines.swap_remove(0), headers)))
+}
 
+async fn handle_request(
+    mut stream: TcpStream,
+    state: Arc<IntrospectionState>,
+) -> std::io::Result<()> {
+    let Some((request_line, headers)) =
+        tokio::time::timeout(PEER_TIMEOUT, read_head(&mut stream)).await??
+    else {
+        return Ok(());
+    };
     let (method, path) = parse_request_line(&request_line);
     let (status, body) = match (method, path) {
         ("GET", "/healthz") => (200, "{\"status\":\"ok\"}".to_string()),
         ("GET", "/info") => (200, render_info(&state)),
-        ("GET", "/clients") => (200, render_clients(&state).await),
+        ("GET", "/clients") => (200, render_clients(&state)),
         ("GET", "/queues") => (200, render_queues(&state)),
         ("POST", route) if matches!(route, "/drain" | "/reload-acf" | "/reload-tls") => {
             // Authn. When reload_token is configured, every
@@ -384,9 +360,9 @@ async fn handle_request(stream: TcpStream, state: Arc<IntrospectionState>) -> st
             }
         }
         ("GET", _) | ("POST", _) => (404, "{\"error\":\"not_found\"}".to_string()),
-        _ => return write_response(reader.into_inner(), 405, "Method Not Allowed", "").await,
+        _ => (405, String::new()),
     };
-    write_response(reader.into_inner(), status, status_text(status), &body).await
+    write_response(&mut stream, status, &body).await
 }
 
 fn escape_json(s: &str) -> String {
@@ -418,27 +394,23 @@ fn parse_request_line(line: &str) -> (&str, &str) {
 fn status_text(code: u16) -> &'static str {
     match code {
         200 => "OK",
+        401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
         500 => "Internal Server Error",
         501 => "Not Implemented",
+        503 => "Service Unavailable",
         _ => "OK",
     }
 }
 
-async fn write_response(
-    mut stream: TcpStream,
-    code: u16,
-    status: &str,
-    body: &str,
-) -> std::io::Result<()> {
+async fn write_response(stream: &mut TcpStream, code: u16, body: &str) -> std::io::Result<()> {
     let response = format!(
-        "HTTP/1.1 {code} {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {code} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        status_text(code),
         body.len()
     );
-    stream.write_all(response.as_bytes()).await?;
-    stream.flush().await?;
-    Ok(())
+    tokio::time::timeout(PEER_TIMEOUT, stream.write_all(response.as_bytes())).await?
 }
 
 fn render_info(state: &IntrospectionState) -> String {
@@ -453,15 +425,14 @@ fn render_info(state: &IntrospectionState) -> String {
         uptime,
         now,
         env!("CARGO_PKG_VERSION"),
-        state.clients_active.load(Ordering::Acquire),
-        state.channels_active.load(Ordering::Acquire),
+        state.stats.active_clients(),
+        state.stats.active_channels(),
     )
 }
 
-async fn render_clients(state: &IntrospectionState) -> String {
-    let peers = state.peers.lock().await;
+fn render_clients(state: &IntrospectionState) -> String {
     let mut s = String::from("{\"clients\":[");
-    for (i, p) in peers.iter().enumerate() {
+    for (i, p) in state.stats.peers().iter().enumerate() {
         if i > 0 {
             s.push(',');
         }
@@ -505,17 +476,19 @@ mod tests {
     #[test]
     fn render_info_contains_expected_fields() {
         let s = IntrospectionState::new(5064);
-        s.clients_active.store(3, Ordering::Release);
+        s.stats
+            .connects_total
+            .store(3, std::sync::atomic::Ordering::Release);
         let body = render_info(&s);
         assert!(body.contains("\"ca_port\":5064"));
         assert!(body.contains("\"clients\":3"));
         assert!(body.contains("\"version\":"));
     }
 
-    #[epics_macros_rs::epics_test]
-    async fn render_clients_handles_empty() {
+    #[test]
+    fn render_clients_handles_empty() {
         let s = IntrospectionState::new(5064);
-        assert_eq!(render_clients(&s).await, "{\"clients\":[]}");
+        assert_eq!(render_clients(&s), "{\"clients\":[]}");
     }
 
     #[tokio::test]
@@ -601,13 +574,14 @@ mod ambient_spawn_exemption {
             "production slice no longer covers the accept loop"
         );
 
-        let needle = concat!("tokio", "::spawn(");
+        assert_eq!(prod.matches(concat!("tokio", "::spawn(")).count(), 0);
+        let needle = concat!("requests", ".spawn(");
         assert_eq!(
             prod.matches(needle).count(),
             1,
             "this file is exempt from the held-Reactor rule for exactly one \
              call, in `spawn_on_the_listeners_runtime`. A second `{needle}` \
-             has no `TcpListener::bind` above it to prove the runtime it \
+             has no `TcpListener::from_std` above it to prove the runtime it \
              reads; give it the reactor its caller holds, or extend the \
              exemption here with the proof that makes it sound."
         );

@@ -212,7 +212,9 @@ fn array_into(dbr: DbFieldType, value: EpicsValue, dest: ReadDest<'_>) -> Conver
 /// (`dbCa.c:478-496`): `ntoget` elements through `aConvert`, whose status is
 /// ignored, so a channel the request cannot convert still reads. `dbGet`'s
 /// one-element scalar convert has no place here, so a string read as
-/// `DBR_ENUM` converts as an array does.
+/// `DBR_ENUM` converts as an array does. A byte array stays an array at one
+/// element, which the wire delivers as a scalar: a letter, not a number, to
+/// the long string records.
 fn ca_array_read(
     dbr: DbFieldType,
     n_request: usize,
@@ -225,6 +227,8 @@ fn ca_array_read(
         value = element_0(value)?;
     }
     match array_into(dbr, value, dest) {
+        Ok(EpicsValue::Char(b)) => Some(EpicsValue::CharArray([b].as_slice().into())),
+        Ok(EpicsValue::UChar(b)) => Some(EpicsValue::UCharArray([b].as_slice().into())),
         Ok(v) => Some(v),
         Err(left) => left.map(|left| *left),
     }
@@ -1494,7 +1498,7 @@ impl PvDatabase {
                     DbLinkAnswer::External => None,
                 };
                 TargetValue::NoRecord(
-                    self.simple_pv_bytes(&local_name(&target.record, &target.field))
+                    self.db_link_simple_pv(db)
                         .map(|pv| simple_pv_read(chain.as_deref(), &pv)),
                 )
             }
@@ -1656,6 +1660,14 @@ impl PvDatabase {
         if db.target_is_val() {
             return None;
         }
+        self.db_link_simple_pv(db)
+    }
+
+    /// The simple PV with the name `db` spells.
+    pub(super) fn db_link_simple_pv(
+        &self,
+        db: &crate::server::record::DbLink,
+    ) -> Option<Arc<crate::server::pv::ProcessVariable>> {
         let target = db.target();
         self.simple_pv_bytes(&local_name(&target.record, &target.field))
     }
@@ -2784,9 +2796,7 @@ impl PvDatabase {
                             self.db_link_answer(db),
                             DbLinkAnswer::Local(_) | DbLinkAnswer::Shadowed { .. }
                         ),
-                        LinkTarget::LocalNotRecord => self
-                            .simple_pv_bytes(&local_name(&target.record, &target.field))
-                            .is_some(),
+                        LinkTarget::LocalNotRecord => self.db_link_simple_pv(db).is_some(),
                         LinkTarget::External => false,
                     }
                 }
@@ -4384,10 +4394,7 @@ impl PvDatabase {
         let mut tail = super::field_io::PutTail::default();
         let failed = match shadow {
             // `put_pv_body`'s simple-PV arm, with the PV already settled.
-            Some(pv) => {
-                pv.set(src.into_value());
-                false
-            }
+            Some(pv) => pv.put(src.into_value()).is_err(),
             None => {
                 let mut chain = super::field_io::PutChain::root(&mut *out.visited);
                 let put = self.put_pv_body(&local_pv_name(target), src.into_value(), &mut chain);
@@ -9280,9 +9287,9 @@ mod a_dropped_link_takes_no_late_open {
         assert!(db.process_record("N").await.is_ok());
     }
 
-    /// A `.TIME` TSEL to a simple PV that spells it is a DB link with no
-    /// record to take a stamp from, so no CA lset is asked; one to a name
-    /// nothing here serves is a CA link, stamped by its lset.
+    /// A `.TIME` TSEL to a simple PV is a DB link and takes that PV's time, so
+    /// no CA lset is asked; one to a name nothing here serves is a CA link,
+    /// stamped by its lset. Neither has a tag to lend.
     #[epics_macros_rs::epics_test]
     async fn a_tsel_to_a_simple_pv_asks_no_ca_lset_for_its_stamp() {
         struct Stamps;
@@ -9299,16 +9306,21 @@ mod a_dropped_link_takes_no_late_open {
             }
         }
         let db = Arc::new(PvDatabase::new());
-        db.add_pv("SP:X.TIME", EpicsValue::Double(1.0))
-            .await
-            .unwrap();
+        db.add_pv("SP:X", EpicsValue::Double(1.0)).await.unwrap();
+        let own = crate::types::WallTime::from_unix(1_100_000_000, 5);
+        let mut posted = crate::server::snapshot::Snapshot::new(EpicsValue::Double(2.0), 0, 0, own);
+        posted.user_tag = 9;
+        let pv = db.find_pv("SP:X").unwrap();
+        pv.set_snapshot(posted).unwrap();
         db.register_link_set("ca", Arc::new(Stamps)).await;
         db.ca_link_init();
         crate::server::ioc_builder::IocBuilder::new()
             .with_database(db.clone())
             .db_string(
                 r#"record(ai, "R1") {field(TSEL, "SP:X.TIME")}
-                   record(ai, "R2") {field(TSEL, "OTHER.TIME")}"#,
+                   record(ai, "R2") {field(TSEL, "OTHER.TIME")}
+                   record(ai, "INP") {field(INP, "SP:X") field(TSE, "-2")}
+                   record(ai, "SIOL") {field(SIOL, "SP:X") field(SIMM, "1") field(TSE, "-2")}"#,
                 &HashMap::new(),
             )
             .unwrap()
@@ -9317,11 +9329,19 @@ mod a_dropped_link_takes_no_late_open {
             .unwrap();
         crate::server::ioc_app::init_links(&db).await;
         db.process_cp_links_on_connect().await;
-        for rec in ["R1", "R2"] {
+        for rec in ["R1", "R2", "INP", "SIOL"] {
             let _ = db.process_record(rec).await;
         }
-        assert_eq!(db.get_pv("R1.UTAG").unwrap(), EpicsValue::UInt64(0));
-        assert_eq!(db.get_pv("R2.UTAG").unwrap(), EpicsValue::UInt64(7));
+        let stamp = |rec: &str| {
+            let rec = db.get_record(rec).unwrap();
+            let c = &rec.read().common;
+            (c.time, c.utag)
+        };
+        let theirs = crate::types::WallTime::from_unix(1_000_000_000, 0);
+        for rec in ["R1", "INP", "SIOL"] {
+            assert_eq!(stamp(rec), (own, 0), "{rec}");
+        }
+        assert_eq!(stamp("R2"), (theirs, 0));
     }
 
     /// A simple PV spelling `REC.FLD` serves a DB link to that name with no

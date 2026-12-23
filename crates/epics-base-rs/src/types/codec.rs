@@ -6,7 +6,7 @@ use super::{DbFieldType, EpicsValue, PvString, WallTime, c_cast};
 
 // db_access.h constants
 const MAX_UNITS_SIZE: usize = 8;
-const MAX_ENUM_STATES: usize = 16;
+pub(crate) const MAX_ENUM_STATES: usize = 16;
 const MAX_ENUM_STRING_SIZE: usize = 26;
 
 const EPICS_UNIX_EPOCH_OFFSET_SECS: u64 = 631_152_000;
@@ -293,7 +293,7 @@ fn enum_label(snapshot: &crate::server::snapshot::Snapshot, idx: u16) -> PvStrin
     snapshot
         .enums
         .as_ref()
-        .map(|e| e.string_form.render(idx))
+        .map(|e| e.render(idx))
         .unwrap_or_default()
 }
 
@@ -1095,19 +1095,10 @@ fn read_f32(data: &[u8], off: usize) -> CaResult<f32> {
 }
 
 fn read_f64(data: &[u8], off: usize) -> CaResult<f64> {
-    if off + 8 > data.len() {
-        return Err(CaError::Protocol("buffer too short for f64".into()));
+    match data.get(off..).and_then(|rest| rest.first_chunk()) {
+        Some(bytes) => Ok(f64::from_be_bytes(*bytes)),
+        None => Err(CaError::Protocol("buffer too short for f64".into())),
     }
-    Ok(f64::from_be_bytes([
-        data[off],
-        data[off + 1],
-        data[off + 2],
-        data[off + 3],
-        data[off + 4],
-        data[off + 5],
-        data[off + 6],
-        data[off + 7],
-    ]))
 }
 
 /// Decode a NUL-terminated fixed-width CA string field into a lossy `String`.

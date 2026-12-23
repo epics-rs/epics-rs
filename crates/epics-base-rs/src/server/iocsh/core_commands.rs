@@ -20,6 +20,8 @@
 //! shells reads the same words.
 
 use super::registry::*;
+use crate::server::builtin_devices::timestamp::epics_time_to_strftime_in;
+use crate::types::WallTime;
 
 /// Register the core iocsh command set on `registry`.
 pub(crate) fn register(registry: &mut CommandRegistry) {
@@ -505,81 +507,6 @@ fn cmd_echo() -> CommandDef {
     )
 }
 
-/// `date` — print the current local date and time. Mirrors C `date`.
-/// Translate an `epicsTimeToStrftime` format into chrono's. The two
-/// agree except on the fractional-second conversions EPICS adds on top
-/// of the C library's (`epicsTime.cpp`): `%f` is nanoseconds and `%0Nf`
-/// is N digits, which chrono spells `%9f` and `%Nf`.
-///
-/// C's `strftime` cannot fail: an unknown conversion is copied out
-/// literally, so `date "%Q"` prints `%Q`. chrono's `DelayedFormat` instead
-/// makes its `Display` return `Err`, and `to_string()` on that panics — the
-/// measured result of `date "%Q"` was `a Display implementation returned an
-/// error unexpectedly: Error` and a dead shell thread, against C's `%Q`.
-///
-/// A runtime guard around the render cannot fix that, because there is no
-/// answer to fall back TO: the whole line is lost for one bad conversion.
-/// So no specifier chrono rejects is allowed into the format string in the
-/// first place. Each one is rendered on its own against the very timestamp
-/// the line will print, and the ones that fail come out as `%%X` — chrono's
-/// literal per cent — which is glibc's pass-through and makes the result
-/// render by construction. `now` is a parameter for exactly that reason:
-/// the probe has to be the real render, not a guess about one.
-fn epics_strftime_to_chrono(fmt: &str, now: &chrono::DateTime<chrono::Local>) -> String {
-    use std::fmt::Write as _;
-    // chrono renders this specifier for this timestamp without erroring.
-    let renders = |spec: &str| {
-        let mut probe = String::new();
-        write!(probe, "{}", now.format(spec)).is_ok()
-    };
-    let c: Vec<char> = fmt.chars().collect();
-    let mut out = String::with_capacity(fmt.len());
-    let mut i = 0;
-    while i < c.len() {
-        if c[i] != '%' {
-            out.push(c[i]);
-            i += 1;
-            continue;
-        }
-        let mut j = i + 1;
-        if j < c.len() && c[j] == '%' {
-            out.push_str("%%");
-            i = j + 1;
-            continue;
-        }
-        if j < c.len() && c[j] == '0' {
-            j += 1;
-        }
-        let digits_at = j;
-        while j < c.len() && c[j].is_ascii_digit() {
-            j += 1;
-        }
-        if j < c.len() && c[j] == 'f' {
-            let digits: String = c[digits_at..j].iter().collect();
-            let n = digits.parse::<usize>().unwrap_or(9).clamp(1, 9);
-            out.push_str(&format!("%{n}f"));
-            i = j + 1;
-            continue;
-        }
-        // Not one of EPICS' own conversions, so it is the C library's, and
-        // the only question is whether chrono knows it. A trailing bare `%`
-        // has no following character to ask about and is a literal in C.
-        match c.get(i + 1) {
-            Some(&ch) if renders(&format!("%{ch}")) => {
-                out.push('%');
-                out.push(ch);
-            }
-            Some(&ch) => {
-                out.push_str("%%");
-                out.push(ch);
-            }
-            None => out.push_str("%%"),
-        }
-        i += if i + 1 < c.len() { 2 } else { 1 };
-    }
-    out
-}
-
 /// `date [format]` — C `date` (`libComRegister.c:59-72`) takes an
 /// optional `strftime` format and falls back to
 /// `"%Y/%m/%d %H:%M:%S.%06f"`; the port declared no argument at all, so
@@ -600,11 +527,8 @@ fn cmd_date() -> CommandDef {
                 ArgValue::String(f) if !f.is_empty() => f.to_str_lossy(),
                 _ => "%Y/%m/%d %H:%M:%S.%06f".into(),
             };
-            let now = chrono::Local::now();
-            ctx.println(
-                &now.format(&epics_strftime_to_chrono(&fmt, &now))
-                    .to_string(),
-            );
+            // C formats into 80 bytes and drops the text that does not fit.
+            ctx.println(&epics_time_to_strftime_in(1024, &fmt, WallTime::now()));
             Ok(CommandOutcome::Continue)
         },
     )
@@ -2110,32 +2034,24 @@ mod tests {
         let cmd = reg.get("date").unwrap();
         assert_eq!(cmd.args.len(), 1, "C declares one argument");
 
-        let args = parse_args(&["%Y".into()], &cmd.args).unwrap();
-        let tmp = tempfile::NamedTempFile::new().unwrap();
-        let path = tmp.path().to_path_buf();
-        ctx.with_output(std::fs::File::create(&path).unwrap(), || {
-            cmd.handler.call(&args, &ctx).unwrap();
-        });
-        let out = std::fs::read_to_string(&path).unwrap();
+        let date = |format: &str| {
+            let args = parse_args(&[format.into()], &cmd.args).unwrap();
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            ctx.with_output(tmp.reopen().unwrap(), || {
+                cmd.handler.call(&args, &ctx).unwrap();
+            });
+            std::fs::read_to_string(tmp.path()).unwrap()
+        };
+        let out = date("%Y");
         assert_eq!(
             out.trim().len(),
             4,
             "a %Y-only format prints just a year: {out:?}"
         );
-
-        // The default carries the EPICS `%06f` fraction, which chrono
-        // spells `%6f`.
-        let now = chrono::Local::now();
-        assert_eq!(
-            epics_strftime_to_chrono("%Y/%m/%d %H:%M:%S.%06f", &now),
-            "%Y/%m/%d %H:%M:%S.%6f"
-        );
-        assert_eq!(epics_strftime_to_chrono("%f", &now), "%9f");
-        assert_eq!(epics_strftime_to_chrono("%d%%%H", &now), "%d%%%H");
-        // C's strftime copies an unknown conversion out literally; chrono
-        // would error on it, so it becomes chrono's literal per cent.
-        assert_eq!(epics_strftime_to_chrono("%Q", &now), "%%Q");
-        assert_eq!(epics_strftime_to_chrono("a%", &now), "a%%");
+        let out = date("%-m.%03f");
+        let (month, millis) = out.trim_end().split_once('.').expect(&out);
+        assert!((1..=12).contains(&month.parse().unwrap()), "{out:?}");
+        assert_eq!(millis.len(), 3, "{out:?}");
     }
 
     /// C `date "%Q"` prints `%Q`: `strftime` copies an unknown conversion
@@ -2154,7 +2070,15 @@ mod tests {
         ctx.with_output(std::fs::File::create(&path).unwrap(), || {
             cmd.handler.call(&args, &ctx).unwrap();
         });
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "%Q\n");
+        let out = std::fs::read_to_string(&path).unwrap();
+        // The platform's strftime decides whether the per cent stays; on
+        // Windows, where C's ends the IOC, the conversion writes nothing.
+        let printed: &[&str] = if cfg!(windows) {
+            &["\n"]
+        } else {
+            &["%Q\n", "Q\n"]
+        };
+        assert!(printed.contains(&out.as_str()), "{out:?}");
     }
 
     #[test]

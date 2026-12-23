@@ -5,6 +5,7 @@
 //!
 // The rest links run-time items, which a build without `runtime` lacks.
 #![cfg_attr(feature = "runtime", doc = include_str!("runtime.md"))]
+#![warn(clippy::print_stdout)]
 
 #[cfg(feature = "runtime")]
 pub mod arith;

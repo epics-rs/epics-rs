@@ -10,7 +10,7 @@ pub enum GwError {
     UpstreamTimeout(String),
     /// The upstream monitor ended before its INIT was accepted, with this
     /// error: at once when the upstream refused it for good, else once the
-    /// downstream monitor's wait through its retries ended.
+    /// limit of a lookup waiting through its retries ran out.
     #[error("upstream monitor failed to start: {0}")]
     UpstreamSetup(OpError),
     // No `#[from]`: a `PvaError` comes from either side, and only its call

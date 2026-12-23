@@ -138,7 +138,7 @@ record(calcout, "T") { field(CALC, "1") field(ODLY, "100") }
 "#)
     .await;
 
-    db.put_record_field_from_ca("F", "PROC", EpicsValue::Long(1))
+    db.put_record_field_from_ca_no_notify("F", "PROC", EpicsValue::Long(1))
         .await
         .unwrap();
 

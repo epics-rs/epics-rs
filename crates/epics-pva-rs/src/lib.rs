@@ -1,3 +1,4 @@
+#![warn(clippy::print_stdout)]
 #![cfg_attr(
     test,
     allow(clippy::disallowed_methods, reason = "tests may catch_unwind")
@@ -82,6 +83,7 @@ pub mod client_native;
 pub mod codec;
 pub mod config;
 pub mod decode;
+pub mod describe;
 pub mod epics_convert;
 pub mod error;
 pub mod format;
@@ -184,6 +186,9 @@ pub(crate) fn test_reactor() -> epics_base_rs::runtime::task::Reactor {
 
 #[cfg(test)]
 mod test_alloc;
+
+#[cfg(all(test, target_os = "linux"))]
+mod test_netns;
 
 #[cfg(test)]
 #[ctor::ctor(unsafe)]

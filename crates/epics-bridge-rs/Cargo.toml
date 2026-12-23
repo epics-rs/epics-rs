@@ -108,6 +108,7 @@ pvalink = ["dep:epics-pva-rs", "epics-pva-rs/client"]
 # PVA-to-PVA proxy — mirrors C++ pva2pva/p2pApp.
 pva-gateway = [
     "dep:epics-pva-rs",
+    "dep:libc",
     "dep:regex",
     "dep:regex-syntax",
     "epics-pva-rs/client",
@@ -227,6 +228,10 @@ rusqlite = { version = "0.41", default-features = false, features = ["bundled"],
 [target.'cfg(not(target_os = "rtems"))'.dependencies]
 tokio = { version = "1", features = ["full"] }
 
+# The PVA gateway reads `RLIMIT_NOFILE`, which libc does not name for RTEMS.
+[target.'cfg(all(unix, not(target_os = "rtems")))'.dependencies]
+libc = { version = "0.2", optional = true }
+
 [target.'cfg(target_os = "rtems")'.dependencies]
 tokio = { version = "1", default-features = false, features = [
     "fs",
@@ -338,6 +343,7 @@ own-process = { path = "../own-process" }
 # Dev-only, path-only: a raw CA circuit that names its EVENT_ADD mask, to
 # drive the gateway's downstream server as a client would.
 raw-ca = { path = "../raw-ca" }
+rcgen = "0.13"
 tempfile = "3"
 proptest = "1"
 # test-util for `time::pause`: a hold's backoff is measured on tokio's

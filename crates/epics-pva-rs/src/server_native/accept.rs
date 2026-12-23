@@ -18,25 +18,106 @@
 //!
 //! Moved verbatim from `tcp.rs:2428-2727`; no behaviour changed.
 
+#[cfg(feature = "tls")]
+use std::io;
 use std::net::SocketAddr;
+#[cfg(feature = "tls")]
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+#[cfg(feature = "tls")]
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use epics_base_rs::runtime::accept::AcceptBackoff;
-use tokio::net::TcpListener;
+use epics_libcom_rs::runtime::socket::server_listener;
+use parking_lot::Mutex;
+#[cfg(feature = "tls")]
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, error, warn};
 
-use crate::error::{PvaError, PvaResult};
+#[cfg(feature = "tls")]
+use crate::error::PvaError;
+use crate::error::PvaResult;
 
 use super::peers::ConnSlot;
 use super::runtime::PvaServerConfig;
 use super::search::Claims;
+use super::serv_iface::bind_tls;
 use super::source::{ChannelInvalidator, DynSource};
+#[cfg(feature = "tls")]
+use super::tcp::SinceProgress;
 use super::tcp::{ConnInit, handle_connection_io};
 use crate::liveness_clock::LivenessClock;
 
-/// Run the TCP listener forever. Backwards-compat wrapper that
+/// The write half of an accepted TLS stream. Its stall is judged beneath
+/// TLS, by the [`SinceProgress`] its type requires, so the writer task above
+/// judges none.
+#[cfg(feature = "tls")]
+pub(super) struct TlsWriteHalf<S>(
+    tokio::io::WriteHalf<tokio_rustls::server::TlsStream<SinceProgress<S>>>,
+);
+
+#[cfg(feature = "tls")]
+pub(super) fn split_tls<S>(
+    tls: tokio_rustls::server::TlsStream<SinceProgress<S>>,
+) -> (
+    tokio::io::ReadHalf<tokio_rustls::server::TlsStream<SinceProgress<S>>>,
+    TlsWriteHalf<S>,
+)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (r, w) = tokio::io::split(tls);
+    (r, TlsWriteHalf(w))
+}
+
+#[cfg(feature = "tls")]
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> crate::frame_tx::CircuitWrite for TlsWriteHalf<S> {
+    fn writer_owns_stall(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "client")]
+    fn try_write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.try_write(buf)
+    }
+}
+
+#[cfg(feature = "tls")]
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsWriteHalf<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// Serve on `bind_addr` forever, and with TLS on `config.tls_port` of the same
+/// interface too, as [`run_tcp_server_on_listener`] does. Wrapper that
 /// drops per-peer stats — equivalent to calling
 /// [`run_tcp_server_with_peers`] with an empty registry the caller
 /// can never read.
@@ -63,7 +144,9 @@ pub async fn run_tcp_server_with_peers(
     config: PvaServerConfig,
     peers: Arc<crate::server_native::peers::PeerRegistry>,
 ) -> PvaResult<()> {
-    let listener = TcpListener::bind(bind_addr).await.map_err(PvaError::Io)?;
+    let listener = server_listener(bind_addr)?;
+    listener.set_nonblocking(true)?;
+    let listener = TcpListener::from_std(listener)?;
     // Standalone single-listener path (not driven by `PvaServer`): create
     // and wire the channel invalidator here so a source served this way —
     // e.g. a PVA gateway — still force-disconnects downstream channels on an
@@ -82,10 +165,13 @@ pub async fn run_tcp_server_with_peers(
 /// the bind-race window that existed when the spawn-and-bind happened
 /// inside the spawned task — concurrent isolated tests can no longer
 /// have their picked-then-dropped ephemeral ports stolen by a peer.
+///
+/// `listener` serves plaintext and TLS. When `config.tls_port` is not its
+/// port, that one is bound beside it for TLS, or a free one if it is taken.
 pub async fn run_tcp_server_on_listener(
     source: DynSource,
     listener: TcpListener,
-    config: PvaServerConfig,
+    mut config: PvaServerConfig,
     peers: Arc<crate::server_native::peers::PeerRegistry>,
     // Server-wide channel invalidator. Each accepted connection holds a
     // receiver; a source publishes the PV name(s) of any channel that must
@@ -93,35 +179,120 @@ pub async fn run_tcp_server_on_listener(
     // See [`ChannelSource::set_channel_invalidator`].
     channel_invalidator: ChannelInvalidator,
 ) -> PvaResult<()> {
+    config.check_tls_is_served(true)?;
+    let addr = listener.local_addr()?;
+    config.tcp_port = addr.port();
+    let mut listeners = vec![HeldListener::new(listener, Role::Plaintext)];
+    if config.tls.is_some() {
+        let (tls, port) = bind_tls(&[addr], config.tls_port)?;
+        config.tls_port = port;
+        for listener in tls {
+            listeners.push(HeldListener::from_std(listener, Role::Tls)?);
+        }
+    }
     let claims = Arc::new(Claims::new(source.clone()));
-    serve_listener(source, listener, config, peers, channel_invalidator, claims).await
+    let server = Serving {
+        source,
+        config,
+        peers,
+        channel_invalidator,
+        claims,
+        active: Arc::default(),
+    };
+    let serving = listeners
+        .into_iter()
+        .map(|listener| serve_listener(listener, server.clone()));
+    futures_util::future::try_join_all(serving).await?;
+    Ok(())
 }
 
-/// [`run_tcp_server_on_listener`] answering TCP SEARCHes through `claims`,
-/// which the server's other listeners and its UDP responder share.
-pub(crate) async fn serve_listener(
-    source: DynSource,
-    listener: TcpListener,
-    config: PvaServerConfig,
-    peers: Arc<crate::server_native::peers::PeerRegistry>,
-    channel_invalidator: ChannelInvalidator,
-    claims: Arc<Claims>,
-) -> PvaResult<()> {
-    let bind_addr = listener.local_addr().map_err(PvaError::Io)?;
-    debug!(?bind_addr, "TCP listener up");
+/// What a listener was bound for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// Plaintext clients, and TLS ones too on a server with TLS.
+    Plaintext,
+    /// The server's TLS port, on an interface without a plaintext listener
+    /// there.
+    Tls,
+}
+
+/// A bound listener, held by its accept loop and by the server's handle. The
+/// first of them to drop its part closes it, so a stop frees the port without
+/// waiting for the loop's task; the loop is not woken, only aborted.
+pub(crate) struct HeldListener {
+    socket: Arc<Mutex<Option<TcpListener>>>,
+    role: Role,
+}
+
+impl HeldListener {
+    fn new(listener: TcpListener, role: Role) -> Self {
+        Self {
+            socket: Arc::new(Mutex::new(Some(listener))),
+            role,
+        }
+    }
+
+    pub(crate) fn from_std(listener: std::net::TcpListener, role: Role) -> std::io::Result<Self> {
+        listener.set_nonblocking(true)?;
+        Ok(Self::new(TcpListener::from_std(listener)?, role))
+    }
+
+    pub(crate) fn part(&self) -> Self {
+        Self {
+            socket: Arc::clone(&self.socket),
+            role: self.role,
+        }
+    }
+
+    /// The next connection, or `None` once closed.
+    async fn accept(&self) -> Option<std::io::Result<(TcpStream, SocketAddr)>> {
+        std::future::poll_fn(|cx| match &*self.socket.lock() {
+            Some(listener) => listener.poll_accept(cx).map(Some),
+            None => std::task::Poll::Ready(None),
+        })
+        .await
+    }
+}
+
+impl Drop for HeldListener {
+    fn drop(&mut self) {
+        *self.socket.lock() = None;
+    }
+}
+
+/// What all the listeners of one server share.
+#[derive(Clone)]
+pub(crate) struct Serving {
+    pub(crate) source: DynSource,
+    pub(crate) config: PvaServerConfig,
+    pub(crate) peers: Arc<crate::server_native::peers::PeerRegistry>,
+    pub(crate) channel_invalidator: ChannelInvalidator,
+    /// Shared with the UDP responder too.
+    pub(crate) claims: Arc<Claims>,
+    /// Open connections, over every listener: `max_connections` is the
+    /// server's limit, not an interface's.
+    pub(crate) active: Arc<AtomicUsize>,
+}
+
+/// [`run_tcp_server_on_listener`] for one listener of `server`.
+pub(crate) async fn serve_listener(listener: HeldListener, server: Serving) -> PvaResult<()> {
+    let Serving {
+        source,
+        config,
+        peers,
+        channel_invalidator,
+        claims,
+        active,
+    } = server;
     // The accept loop is the server's connection owner, so it is where the
     // capability every per-connection task needs is taken: each task gets a
     // clone, and `handle_connection_io` states the requirement in its
     // signature instead of re-deriving it from the task's thread.
     let reactor = epics_base_rs::runtime::task::Reactor::current()
         .expect("the PVA accept loop is awaited on the server's reactor");
-    let active = Arc::new(AtomicUsize::new(0));
 
     #[cfg(feature = "tls")]
-    let tls_acceptor = config
-        .tls
-        .as_ref()
-        .map(|cfg| tokio_rustls::TlsAcceptor::from(cfg.config.clone()));
+    let tls_acceptor = config.tls.as_ref().map(|tls| tls.acceptor());
     // Without the `tls` feature there is no rustls type to build an acceptor
     // from — and none is needed: `TlsServerConfig` is uninhabited, so
     // `config.tls` is provably `None` and the config handle itself stands in
@@ -139,11 +310,20 @@ pub(crate) async fn serve_listener(
     // finished JoinHandles.
     let mut conn_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
+    // Searches name `tcp_port` to plaintext clients on every interface, so a
+    // TLS listener on that number serves them too.
+    let role = listener.role;
+    let serves_plaintext = !config.disable_plaintext
+        && (role == Role::Plaintext || config.tls_port == config.tcp_port);
+
     let mut backoff = AcceptBackoff::new();
     loop {
         let accept_result = tokio::select! {
             biased;
-            res = listener.accept() => res,
+            res = listener.accept() => match res {
+                Some(res) => res,
+                None => return Ok(()),
+            },
             // Drain finished connection tasks. Returns None when the
             // set is empty — that branch resolves immediately, but
             // `biased` makes the listener arm preferred so we never
@@ -161,25 +341,19 @@ pub(crate) async fn serve_listener(
                 // transport ACL, blocking direct clients that reach the
                 // endpoint via a name server / cached beacon / static
                 // address. The UDP path keeps the filter (`filter_inbound`).
-                let cur = active.fetch_add(1, Ordering::SeqCst);
                 // Single owner of the release from here on: the guard hands
                 // back both the slot and the peer entry on every exit path,
                 // including an unwind out of a source callback deep in the
                 // connection body. No arm below touches `active` by hand.
-                let slot = ConnSlot::new(peers.clone(), active.clone(), peer);
-                if cur >= config.max_connections {
-                    warn!(
-                        ?peer,
-                        "rejecting connection: max_connections={}", config.max_connections
-                    );
+                let limit = config.max_connections;
+                let Some(slot) = ConnSlot::within(limit, peers.clone(), active.clone()) else {
+                    warn!(?peer, "rejecting connection: max_connections={limit}");
                     drop(stream);
-                    drop(slot);
                     continue;
-                }
+                };
                 let src = source.clone();
                 let cfg = config.clone();
                 let acceptor = tls_acceptor.clone();
-                let peers_for_task = peers.clone();
                 let conn_invalidator = channel_invalidator.clone();
                 let conn_claims = claims.clone();
                 let conn_reactor = reactor.clone();
@@ -188,53 +362,28 @@ pub(crate) async fn serve_listener(
                     // declared first so it drops last: every `return` below
                     // and any panic unwinding out of the connection body
                     // passes through this drop.
-                    let _slot = slot;
-                    stream.set_nodelay(true).ok();
-                    // Enable OS-level TCP keepalive so half-open connections
-                    // (NAT timeout, dead client) are detected within ~30s
-                    // even when the protocol-level Echo path can't fire
-                    // (e.g. peer hasn't initialized control plane yet).
-                    // Defence-in-depth on top of the heartbeat ECHO timer:
-                    // pvxs itself does NOT set SO_KEEPALIVE — it relies on
-                    // libevent's `bufferevent_set_timeouts` for inactivity
-                    // detection. We add OS keepalive (CA-libca style) so a
-                    // pre-handshake half-open peer still gets reaped even
-                    // before the application timer arms.
-                    // Read `SO_SNDBUF` here, while the raw stream is still in
-                    // scope (the TLS accept below consumes it): the byte cap
-                    // on the connection's writer queue is
-                    // `SO_SNDBUF × TCP_TX_LIMIT_MULT`, pvxs `tcp_tx_limit`
-                    // (`serverconn.cpp:20,61`).
-                    let tx_limit_bytes = {
-                        let sock = socket2::SockRef::from(&stream);
-                        let keepalive = socket2::TcpKeepalive::new()
-                            .with_time(std::time::Duration::from_secs(15))
-                            .with_interval(std::time::Duration::from_secs(5));
-                        let _ = sock.set_keepalive(true);
-                        let _ = sock.set_tcp_keepalive(&keepalive);
-                        match sock.send_buffer_size() {
-                            Ok(sz) if sz > 0 => sz.saturating_mul(super::tcp::TCP_TX_LIMIT_MULT),
-                            _ => super::tcp::TX_LIMIT_FALLBACK,
-                        }
-                    };
-                    let local_port = match stream.local_addr() {
-                        Ok(local) => local.port(),
+                    let mut slot = slot;
+                    let tx_limit = super::accepted::set_options(&stream);
+                    let tcp_port = match stream.local_addr() {
+                        Ok(local) if role == Role::Plaintext => local.port(),
+                        Ok(_) => cfg.tcp_port,
                         Err(e) => {
                             debug!(?peer, "local_addr failed, dropping connection: {e}");
                             return;
                         }
                     };
 
-                    // TLS-NAMESERVER: peek the first byte to dispatch
-                    // TLS vs plain PVA on a single port.
+                    // Where nothing but TLS is served, every client has
+                    // `tls_handshake_timeout` to begin. A port that serves
+                    // plaintext too has to guess, for a name server names one
+                    // address for both: peek the first byte.
                     //
                     // TLS ClientHello record type = 0x16 — the TLS
                     // client sends this IMMEDIATELY after TCP connect
                     // (client-initiates). Plain PVA clients NEVER send
                     // a first byte; the server sends SET_BYTE_ORDER first.
                     //
-                    // Dispatch rule (pvxs uses separate listeners per
-                    // protocol via serverconn.h:193 `isTLS`; we unify):
+                    // Dispatch rule:
                     //   peek Ok(1) && byte == 0x16 → TLS path
                     //   peek timeout (≤ 100 ms)    → plain PVA path
                     //   peek Ok(1) && byte != 0x16  → plain PVA path
@@ -246,6 +395,7 @@ pub(crate) async fn serve_listener(
                     const PEEK_WINDOW: Duration = Duration::from_millis(100);
                     let is_tls_client = match acceptor.as_ref() {
                         None => false,
+                        Some(_) if !serves_plaintext => true,
                         Some(_) => {
                             let mut b = [0u8; 1];
                             match tokio::time::timeout(PEEK_WINDOW, stream.peek(&mut b)).await {
@@ -264,31 +414,11 @@ pub(crate) async fn serve_listener(
                         }
                     };
 
-                    // Anti-downgrade: when the operator requires TLS
-                    // (`disable_plaintext`), refuse a non-TLS peer before it
-                    // can reach the plain code path. pvxs enforces the
-                    // refusal on the CLIENT (it drops a plaintext SEARCH
-                    // reply, src/client.cpp:944); the Rust server unifies TLS +
-                    // plaintext on each listener via the peek above, so the
-                    // equivalent server-side guarantee lives here. Gated on
-                    // `acceptor.is_some()` so a misconfigured server with no
-                    // TLS identity does not refuse every connection (a server
-                    // cannot be TLS-only without TLS). A TLS ClientHello
-                    // (`is_tls_client`) is served normally below.
-                    if cfg.disable_plaintext && acceptor.is_some() && !is_tls_client {
-                        debug!(
-                            ?peer,
-                            "refusing plaintext connection: disable_plaintext set (TLS required)"
-                        );
-                        return;
-                    }
-
                     // register this connection in the peer registry
                     // so PvaServer::report() can surface it. Deferred to
                     // here (post-peek) so the `tls` flag reflects the
                     // actual protocol, not the server config.
-                    let peer_entry = crate::server_native::peers::PeerEntry::new(is_tls_client);
-                    peers_for_task.insert(peer, peer_entry.clone());
+                    let peer_entry = slot.register(peer, is_tls_client);
 
                     let result = match (acceptor, is_tls_client) {
                         // cap the TLS handshake — a peer
@@ -301,37 +431,16 @@ pub(crate) async fn serve_listener(
                         // and the `_` arm below is already exhaustive.
                         #[cfg(feature = "tls")]
                         (Some(a), true) => {
+                            let stream = SinceProgress::new(stream, cfg.send_timeout);
                             match tokio::time::timeout(cfg.tls_handshake_timeout, a.accept(stream))
                                 .await
                             {
                                 Ok(Ok(tls_stream)) => {
-                                    // derive the peer's x509 identity from
-                                    // the *verified* certificate chain before
-                                    // splitting the stream. rustls only
-                                    // exposes `peer_certificates()` on the
-                                    // whole `TlsStream`, and the chain has
-                                    // already passed `WebPkiClientVerifier`,
-                                    // so this is the cryptographically-checked
-                                    // identity (pvxs `fill_credentials`).
-                                    //
-                                    // use trust_roots so that `authority`
-                                    // is populated even when the peer sends a
-                                    // partial chain (leaf-only or leaf+CA),
-                                    // matching pvxs SSL_get0_verified_chain.
-                                    let x509_id = {
-                                        let (_, conn) = tls_stream.get_ref();
-                                        let roots =
-                                            cfg.tls.as_ref().map(|t| t.trust_roots.as_ref());
-                                        conn.peer_certificates().and_then(|chain| match roots {
-                                            Some(r) => {
-                                                crate::auth::x509_credentials_from_chain_with_roots(
-                                                    chain, r,
-                                                )
-                                            }
-                                            None => crate::auth::x509_credentials_from_chain(chain),
-                                        })
-                                    };
-                                    let (r, w) = tokio::io::split(tls_stream);
+                                    let x509_id = cfg.tls.as_ref().and_then(|tls| {
+                                        let chain = tls_stream.get_ref().1.peer_certificates()?;
+                                        tls.peer_credentials(chain)
+                                    });
+                                    let (r, w) = split_tls(tls_stream);
                                     handle_connection_io(
                                         conn_reactor,
                                         src,
@@ -343,10 +452,10 @@ pub(crate) async fn serve_listener(
                                             peer_entry: peer_entry.clone(),
                                             x509_identity: x509_id,
                                             channel_invalidator: conn_invalidator,
-                                            tx_limit_bytes,
+                                            tx_limit,
                                             writer_reactor,
                                             liveness_clock: LivenessClock::System,
-                                            local_port,
+                                            tcp_port,
                                             claims: conn_claims,
                                         },
                                     )
@@ -381,10 +490,10 @@ pub(crate) async fn serve_listener(
                                     peer_entry: peer_entry.clone(),
                                     x509_identity: None,
                                     channel_invalidator: conn_invalidator,
-                                    tx_limit_bytes,
+                                    tx_limit,
                                     writer_reactor,
                                     liveness_clock: LivenessClock::System,
-                                    local_port,
+                                    tcp_port,
                                     claims: conn_claims,
                                 },
                             )
@@ -413,6 +522,9 @@ mod tests {
     use super::*;
     use source_guard::{Comments, production};
 
+    #[cfg(all(tokio_backend, target_os = "linux"))]
+    use crate::server_native::blocking::tests::eventually;
+
     /// The invariant as source inspection: the accept loop releases a
     /// connection's slot and peer entry ONLY through [`ConnSlot::drop`].
     ///
@@ -426,50 +538,116 @@ mod tests {
     fn the_accept_loop_releases_a_slot_only_through_the_guard() {
         let prod = production(include_str!("accept.rs"), Comments::Strip);
         assert!(
-            prod.contains("ConnSlot::new"),
+            prod.contains("ConnSlot::within"),
             "production slice no longer covers the slot guard"
         );
-        for token in ["fetch_sub", "peers.remove", "peers_for_task.remove"] {
+        for token in ["fetch_", "peers.remove", "peers.insert"] {
             assert_eq!(
                 prod.matches(token).count(),
                 0,
-                "the accept loop must not release a connection's place by hand; \
-                 found `{token}`. Both halves belong to `ConnSlot::drop`."
+                "the accept loop must not take or release a connection's place by hand; \
+                 found `{token}`. Both halves belong to `ConnSlot`."
             );
         }
+    }
+
+    /// Connect and report whether the server served the connection.
+    /// A served peer gets SET_BYTE_ORDER immediately (the server speaks
+    /// first); a refused one gets EOF.
+    #[cfg(tokio_backend)]
+    fn connect(addr: SocketAddr) -> (std::net::TcpStream, bool) {
+        use std::io::Read;
+        let mut sock = std::net::TcpStream::connect(addr).expect("connect");
+        sock.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let mut byte = [0u8; 1];
+        let served = match sock.read(&mut byte) {
+            Ok(0) => false,
+            Ok(_) => true,
+            Err(e) => panic!("neither served nor refused: {e}"),
+        };
+        (sock, served)
+    }
+
+    /// The limit is the server's: a place taken on one interface is taken on
+    /// the others.
+    #[cfg(all(tokio_backend, target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn max_connections_spans_the_interfaces() {
+        let addrs = [[127, 0, 0, 1], [127, 0, 0, 2]].map(|ip| SocketAddr::from((ip, 0)));
+        let config = PvaServerConfig {
+            max_connections: 2,
+            interfaces: addrs.map(Into::into).to_vec(),
+            ..PvaServerConfig::isolated()
+        };
+        let source = Arc::new(crate::server_native::SharedSource::new());
+        let server = crate::server_native::PvaServer::start(source, config).expect("start");
+        let [a, b] = addrs.map(|at| SocketAddr::new(at.ip(), server.report().tcp_port));
+
+        let (_first, served) = connect(a);
+        assert!(served, "one of two");
+        let (_second, served) = connect(b);
+        assert!(served, "the second of two, on the other interface");
+        for at in [a, b] {
+            let (_, served) = connect(at);
+            assert!(!served, "a third connection was served at {at}");
+        }
+        server.stop();
+    }
+
+    /// One client port may hold a connection to each interface.
+    #[cfg(all(tokio_backend, target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_client_port_on_two_interfaces_is_two_connections() {
+        use std::io::Read;
+
+        let addrs = [[127, 0, 0, 1], [127, 0, 0, 2]].map(|ip| SocketAddr::from((ip, 0)));
+        let config = PvaServerConfig {
+            interfaces: addrs.map(Into::into).to_vec(),
+            ..PvaServerConfig::isolated()
+        };
+        let source = Arc::new(crate::server_native::SharedSource::new());
+        let server = crate::server_native::PvaServer::start(source, config).expect("start");
+        let port = server.report().tcp_port;
+        let connect_from = |from: SocketAddr, to: SocketAddr| {
+            let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+                .expect("socket");
+            sock.set_reuse_address(true).expect("SO_REUSEADDR");
+            sock.bind(&from.into()).expect("bind");
+            sock.connect(&SocketAddr::new(to.ip(), port).into())
+                .expect("connect");
+            let mut sock = std::net::TcpStream::from(sock);
+            sock.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+                .expect("read timeout");
+            sock.read_exact(&mut [0]).expect("served");
+            sock
+        };
+        let first = connect_from(addrs[0], addrs[0]);
+        let from = first.local_addr().expect("local_addr");
+        let second = connect_from(from, addrs[1]);
+        let peers = || server.report().peers.into_iter().map(|(peer, _)| peer);
+        assert_eq!(peers().collect::<Vec<_>>(), [from, from]);
+
+        drop(first);
+        eventually("the first is out of the report", || peers().count() < 2);
+        assert_eq!(peers().collect::<Vec<_>>(), [from], "the second is not");
+        drop(second);
+        eventually("the second is out too", || peers().count() == 0);
+        server.stop();
     }
 
     /// Boundary: at the limit. A refused connection must not consume the place
     /// it was refused for, and a served one must give its place back — so the
     /// limit is a limit and not a latch.
     ///
-    /// Both releases now run in `ConnSlot::drop`, and the refusal one is the
-    /// interesting half: its guard is built before the limit is checked, so
-    /// the check has nothing left to undo.
+    /// A refusal takes no place, so it has nothing to give back.
     // The whole module is `#[cfg(tokio_backend)]` in `mod.rs`, but the
     // exec-backend census reads this file on its own, so the gate is stated
     // here too: this test drives a real listener and needs the reactor.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_refused_connection_leaves_the_limit_where_it_was() {
-        use std::io::Read;
         use std::net::Ipv4Addr;
-
-        /// Connect and report whether the server served the connection.
-        /// A served peer gets SET_BYTE_ORDER immediately (the server speaks
-        /// first); a refused one gets EOF.
-        fn connect(addr: SocketAddr) -> (std::net::TcpStream, bool) {
-            let mut sock = std::net::TcpStream::connect(addr).expect("connect");
-            sock.set_read_timeout(Some(Duration::from_secs(5)))
-                .expect("read timeout");
-            let mut byte = [0u8; 1];
-            let served = match sock.read(&mut byte) {
-                Ok(0) => false,
-                Ok(_) => true,
-                Err(e) => panic!("neither served nor refused: {e}"),
-            };
-            (sock, served)
-        }
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await

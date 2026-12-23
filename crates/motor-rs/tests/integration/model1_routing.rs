@@ -168,7 +168,7 @@ async fn a_held_move_is_queried_for_its_sender_alone() {
     let card = Card::default();
     let moves = card.moves.clone();
     let db = boot(2, card, &two_records(2)).await;
-    db.put_record_field_from_ca("R2:b", "VAL", EpicsValue::Double(3.0))
+    db.put_record_field_from_ca_no_notify("R2:b", "VAL", EpicsValue::Double(3.0))
         .await
         .unwrap();
     until(&db, "R2:b.RMP", EpicsValue::Long(3)).await;
@@ -185,7 +185,7 @@ async fn a_move_replaced_by_another_records_ends_done() {
     let card = Card::default();
     let position = card.position.clone();
     let db = boot(3, card, &two_records(3)).await;
-    db.put_record_field_from_ca("R3:a", "VAL", EpicsValue::Double(1000.0))
+    db.put_record_field_from_ca_no_notify("R3:a", "VAL", EpicsValue::Double(1000.0))
         .await
         .unwrap();
     until(&db, "R3:a.DMOV", EpicsValue::Short(0)).await;
@@ -193,7 +193,7 @@ async fn a_move_replaced_by_another_records_ends_done() {
         crate::common::wait_until(|| *position.lock().unwrap() >= 2.0).await,
         "the move never stepped"
     );
-    db.put_record_field_from_ca("R3:b", "VAL", EpicsValue::Double(1.0))
+    db.put_record_field_from_ca_no_notify("R3:b", "VAL", EpicsValue::Double(1.0))
         .await
         .unwrap();
     until(&db, "R3:a.DMOV", EpicsValue::Short(1)).await;
@@ -221,7 +221,7 @@ record(motor, "R4:m") { field(DTYP, "TestRouting") field(OUT, "#C4 S4 @") field(
         .write()
         .add_subscriber("DMOV", 1, DbFieldType::Short, EventMask::VALUE.bits())
         .unwrap();
-    db.put_record_field_from_ca("R4:m", "VAL", EpicsValue::Double(2.0))
+    db.put_record_field_from_ca_no_notify("R4:m", "VAL", EpicsValue::Double(2.0))
         .await
         .unwrap();
     until(&db, "R4:m.DMOV", EpicsValue::Short(1)).await;
@@ -248,7 +248,7 @@ record(motor, "R5:m") { field(DTYP, "TestRouting") field(OUT, "#C5 S4 @") field(
     )
     .await;
     db.scan_control().stop();
-    db.put_record_field_from_ca("R5:m", "VAL", EpicsValue::Double(2.0))
+    db.put_record_field_from_ca_no_notify("R5:m", "VAL", EpicsValue::Double(2.0))
         .await
         .unwrap();
     // absence-window: a refused answer leaves nothing to wait on.

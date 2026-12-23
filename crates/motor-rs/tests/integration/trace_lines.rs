@@ -600,7 +600,7 @@ async fn status_callback_and_update_values_print_under_traceio_device() {
     // print a line after the boot's.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let booted = std::fs::read_to_string(&path).unwrap().len();
-    db.put_record_field_from_ca("TL:m", "VAL", EpicsValue::Double(0.1))
+    db.put_record_field_from_ca_no_notify("TL:m", "VAL", EpicsValue::Double(0.1))
         .await
         .unwrap();
     assert!(

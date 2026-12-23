@@ -133,7 +133,7 @@ async fn r12_62_completion_cycle_posts_sn_with_both_value_and_log() {
 
     // CNT is pp(TRUE): the put starts the count (ss = COUNTING). No
     // monitor() runs on a counting cycle, so no idle sweep here.
-    db.put_record_field_from_ca("SCAL", "CNT", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("SCAL", "CNT", EpicsValue::Short(1))
         .await
         .unwrap();
     drain(&mut s1_log);

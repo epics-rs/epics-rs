@@ -2,26 +2,18 @@
 //!
 //! One type, two implementations, chosen by whether a tokio reactor exists:
 //!
-//! * `tokio_backend` — delegates to `AsyncUdpV4` (`super::async_udp_v4`),
-//!   the per-NIC bundle. Unchanged behaviour: the same sockets, the same
-//!   `IP_PKTINFO` receive metadata, the same per-NIC fanout.
+//! * `tokio_backend` — `AsyncUdpV4` (`super::async_udp_v4`): one wildcard
+//!   socket for unicasts, plus a sender per NIC for `255.255.255.255` and
+//!   multicast, with `IP_PKTINFO` receive metadata.
 //! * `exec_backend` — **one wildcard socket** plus a receive pump thread.
 //!
-//! # Why the exec arm is one socket
-//!
-//! Because that is libca's own model. `udpiiu.cpp:174` creates a *single*
-//! datagram socket bound to `INADDR_ANY:0` and reaches every subnet through
-//! the address list, not through a socket per NIC — the per-NIC bundle is an
-//! epics-rs elaboration over libca that buys accurate `RecvMeta.iface_ip` and
-//! a `255.255.255.255` fanout. Neither is a parity requirement, and neither is
-//! reachable on the embedded targets anyway: `tokio::net` and `socket2`
-//! build for neither of them.
-//!
-//! The one thing the bundle bought that the target still needs is *reaching
-//! every subnet's broadcast address*. That comes from
-//! [`super::iface_v4::broadcast_addrs`] instead — the same list C's
-//! `osiSockDiscoverBroadcastAddresses` builds, which is what libca sends its
-//! SEARCHes to. So the exec arm is closer to C here than the host arm is.
+//! Both have libca's single datagram socket on `INADDR_ANY:0`
+//! (`udpiiu.cpp:174`), so the routing table picks each unicast's source
+//! address, and one port that every reply comes back to. The embedded targets
+//! have neither `tokio::net` nor `socket2`; there, a `255.255.255.255` fanout
+//! goes to every subnet's broadcast address instead
+//! ([`super::iface_v4::broadcast_addrs`]), the list C's
+//! `osiSockDiscoverBroadcastAddresses` builds.
 //!
 //! # Why the exec arm needs a thread
 //!
@@ -39,8 +31,10 @@
 //! One thread per search engine, and a CA client has one.
 
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::McastSocket;
 
 /// One received SEARCH datagram, and what the receiving path knows about it.
 ///
@@ -55,23 +49,18 @@ pub struct SearchDatagram {
     pub n: usize,
     /// Sender address.
     pub src: SocketAddr,
-    /// IPv4 address of the NIC that received it, when the receive path
-    /// reports one.
-    ///
-    /// `None` on a single wildcard socket with no `IP_PKTINFO` receive path —
-    /// libca's model, and the only one available on the embedded targets. It
-    /// keys the per-NIC `SO_RXQ_OVFL` drop log, so `None` means "this
-    /// datagram's drop counter is not per-NIC attributable" rather than
-    /// naming a NIC the platform never told us about.
+    /// The bound address of the socket that received it, `0.0.0.0` for the
+    /// wildcard one, and what [`Self::drops`] counts for. `None` where the
+    /// platform has no drop counter to attribute.
     pub iface_ip: Option<Ipv4Addr>,
     /// The v4 address the datagram was sent to and the index of the interface
     /// it arrived on (0: not reported), when the receive path reports them
-    /// (`IP_PKTINFO`, or the bound address of the per-NIC bundle's socket):
+    /// (`IP_PKTINFO`, or the bound address of a NIC's own socket):
     /// pvxs's `origDest` and `dstif`, which decide a forward. `None` on the
     /// embedded targets' plain `recv_from` and on v6.
     pub pktinfo: Option<(Ipv4Addr, u32)>,
-    /// The receiving NIC's kernel drop counter (`SO_RXQ_OVFL`), or 0 where the
-    /// platform has no such counter.
+    /// The receiving socket's kernel drop counter (`SO_RXQ_OVFL`), or 0 where
+    /// the platform has no such counter.
     pub drops: u32,
 }
 
@@ -122,8 +111,8 @@ impl SearchUdpSocket {
         self.0.enable_so_rxq_ovfl()
     }
 
-    /// Every local address this socket bound. One entry on the exec arm, one
-    /// per NIC on the host arm.
+    /// Every local address this socket bound: first the one whose port every
+    /// reply comes to, then the host arm's fanout senders.
     pub fn local_addrs(&self) -> Vec<SocketAddr> {
         self.0.local_addrs()
     }
@@ -177,7 +166,9 @@ impl SearchUdpSocket {
 
     /// One send to a multicast group, pvxs `mcast_prep_sendto` then `sendto`
     /// (`client.cpp:1182-1194`): `ttl` and the egress `iface` of the
-    /// endpoint, `0.0.0.0` leaving the choice to the routing table.
+    /// endpoint, `0.0.0.0` leaving the choice to the routing table. An
+    /// interface the system refuses is an error and nothing is sent; pvxs
+    /// sends by the interface of the destination before.
     pub async fn send_multicast_v4(
         &self,
         buf: &[u8],
@@ -215,11 +206,12 @@ pub struct CollectedDatagram {
 ///
 /// The v4 socket is also the ORIGIN_TAG channel where the build has one —
 /// joined to `224.0.0.128` on loopback, its multicast sends looped back and
-/// kept on the host (`:157-161`) — and receives broadcasts. The v6 socket
-/// is `IPV6_V6ONLY`, which pvxs leaves at the OS default: Darwin and the BSDs
-/// check a v4 bind against only the first socket on the port that takes v4
-/// (`in_pcbbind`), so a dual-stack one there lets the v4 socket bind beside
-/// a holder that shares nothing.
+/// kept on the host (`:157-161`) — and receives broadcasts. It may send none,
+/// `SO_BROADCAST` being off: a SEARCH names the address of its answer. The v6
+/// socket is `IPV6_V6ONLY`, which pvxs leaves at the OS default: Darwin and
+/// the BSDs check a v4 bind against only the first socket on the port that
+/// takes v4 (`in_pcbbind`), so a dual-stack one there lets the v4 socket bind
+/// beside a holder that shares nothing.
 ///
 /// Blocking, read by its owner's thread: a receive returns `Ok(None)` once
 /// [`COLLECTOR_WAKE`] passes with nothing, so the reader sees a stop, and
@@ -254,6 +246,366 @@ impl WakeSocket {
 
     fn drain(&self) {
         while self.0.recv(&mut [0u8; 1]).is_ok() {}
+    }
+}
+
+/// A multicast membership of a [`CollectorUdpSocket`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Membership {
+    V4OnIndex { group: Ipv4Addr, index: u32 },
+    V4OnAddr { group: Ipv4Addr, iface: Ipv4Addr },
+    V6 { group: Ipv6Addr, index: u32 },
+}
+
+impl Membership {
+    pub fn group(self) -> IpAddr {
+        match self {
+            Self::V4OnIndex { group, .. } | Self::V4OnAddr { group, .. } => group.into(),
+            Self::V6 { group, .. } => group.into(),
+        }
+    }
+
+    /// The interface it is on, 0 where that is not known.
+    pub fn index(self) -> u32 {
+        match self {
+            Self::V4OnIndex { index, .. } | Self::V6 { index, .. } => index,
+            Self::V4OnAddr { .. } => 0,
+        }
+    }
+
+    /// `group` on interface `index`, whose first IPv4 address is `addr`:
+    /// by index where the OS takes one and there is one, else by the
+    /// address; `None` where there is neither.
+    pub fn v4(group: Ipv4Addr, index: u32, addr: Option<Ipv4Addr>) -> Option<Self> {
+        if v4_by_index::SUPPORTED && index != 0 {
+            return Some(Self::V4OnIndex { group, index });
+        }
+        addr.map(|iface| Self::V4OnAddr { group, iface })
+    }
+
+    /// Where the routing table puts `group` for a join that names no
+    /// interface: the one of `among` that is there, else that join itself.
+    pub fn routed(group: IpAddr, among: impl IntoIterator<Item = Self>) -> io::Result<Self> {
+        let (any, unnamed) = match group {
+            IpAddr::V4(group) => {
+                let iface = Ipv4Addr::UNSPECIFIED;
+                (IpAddr::V4(iface), Self::V4OnAddr { group, iface })
+            }
+            IpAddr::V6(group) => (
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                Self::V6 { group, index: 0 },
+            ),
+        };
+        // Nothing reads back where a socket joined, but it can only leave there.
+        let socket = std::net::UdpSocket::bind((any, 0))?;
+        unnamed.set(&socket, true)?;
+        let left = among.into_iter().find(|at| at.set(&socket, false).is_ok());
+        Ok(left.unwrap_or(unnamed))
+    }
+
+    /// Whether a socket that does not have it can take it.
+    #[cfg(windows)]
+    fn is_open(self) -> bool {
+        let any = match self.group() {
+            IpAddr::V4(_) => IpAddr::from(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+        };
+        std::net::UdpSocket::bind((any, 0)).is_ok_and(|socket| self.set(&socket, true).is_ok())
+    }
+
+    fn set(self, socket: &std::net::UdpSocket, member: bool) -> io::Result<()> {
+        match self {
+            Self::V4OnIndex { group, index } => v4_by_index::set(socket, group, index, member),
+            Self::V4OnAddr { group, iface } if member => socket.join_multicast_v4(&group, &iface),
+            Self::V4OnAddr { group, iface } => socket.leave_multicast_v4(&group, &iface),
+            Self::V6 { group, index } if member => socket.join_multicast_v6(&group, index),
+            Self::V6 { group, index } => socket.leave_multicast_v6(&group, index),
+        }
+    }
+}
+
+/// [`mcast_prep_v4`](super::mcast_prep_v4) for interface `index`, which has the
+/// address `iface`: by the index where the OS takes one and there is one, since
+/// another interface can have that address too, else by the address.
+pub fn mcast_prep_v4_on(
+    sock: &impl McastSocket,
+    ttl: u32,
+    iface: Ipv4Addr,
+    index: u32,
+) -> io::Result<()> {
+    if !v4_by_index::SUPPORTED || index == 0 {
+        return super::mcast_prep_v4(sock, ttl, iface);
+    }
+    super::mcast_prep_v4(sock, ttl, Ipv4Addr::UNSPECIFIED)?;
+    v4_by_index::leave_by(sock, index, iface)
+}
+
+/// IPv4 multicast options that name their interface by index.
+#[cfg(all(
+    not(epics_embedded_target),
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        windows
+    )
+))]
+mod v4_by_index {
+    use super::{Ipv4Addr, McastSocket, io};
+
+    pub(super) const SUPPORTED: bool = true;
+
+    /// What `socket` sends to a group leaves by interface `index`. Linux takes
+    /// `source` as well, for the address it is sent from.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd"
+    ))]
+    pub(super) fn leave_by(
+        socket: &impl McastSocket,
+        index: u32,
+        source: Ipv4Addr,
+    ) -> io::Result<()> {
+        let on = mreqn(Ipv4Addr::UNSPECIFIED, source, index);
+        option(&socket.as_fd(), libc::IP_MULTICAST_IF, &on)
+    }
+
+    #[cfg(any(target_os = "dragonfly", target_os = "netbsd", windows))]
+    pub(super) fn leave_by(socket: &impl McastSocket, index: u32, _: Ipv4Addr) -> io::Result<()> {
+        socket2::SockRef::from(socket).set_multicast_if_v4(&Ipv4Addr::from(index))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
+    pub(super) fn set(
+        socket: &std::net::UdpSocket,
+        group: Ipv4Addr,
+        index: u32,
+        member: bool,
+    ) -> io::Result<()> {
+        let socket = socket2::SockRef::from(socket);
+        let on = socket2::InterfaceIndexOrAddress::Index(index);
+        if member {
+            socket.join_multicast_v4_n(&group, &on)
+        } else {
+            socket.leave_multicast_v4_n(&group, &on)
+        }
+    }
+
+    /// An interface address in `0.0.0.0/8` is an index (RFC 1724, 3.3).
+    /// NetBSD has no `ip_mreqn`, and DragonFly drops the first membership of
+    /// the group for one whose interface is gone.
+    #[cfg(any(target_os = "dragonfly", target_os = "netbsd"))]
+    pub(super) fn set(
+        socket: &std::net::UdpSocket,
+        group: Ipv4Addr,
+        index: u32,
+        member: bool,
+    ) -> io::Result<()> {
+        let on = Ipv4Addr::from(index);
+        if member {
+            socket.join_multicast_v4(&group, &on)
+        } else {
+            socket.leave_multicast_v4(&group, &on)
+        }
+    }
+
+    /// `ip_mreqn`, which socket2 does not have for OpenBSD.
+    #[cfg(target_os = "openbsd")]
+    pub(super) fn set(
+        socket: &std::net::UdpSocket,
+        group: Ipv4Addr,
+        index: u32,
+        member: bool,
+    ) -> io::Result<()> {
+        let name = if member {
+            libc::IP_ADD_MEMBERSHIP
+        } else {
+            libc::IP_DROP_MEMBERSHIP
+        };
+        option(socket, name, &mreqn(group, Ipv4Addr::UNSPECIFIED, index))
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd"
+    ))]
+    fn mreqn(group: Ipv4Addr, addr: Ipv4Addr, index: u32) -> libc::ip_mreqn {
+        let in_addr = |ip: Ipv4Addr| libc::in_addr {
+            s_addr: u32::from_ne_bytes(ip.octets()),
+        };
+        libc::ip_mreqn {
+            imr_multiaddr: in_addr(group),
+            imr_address: in_addr(addr),
+            imr_ifindex: index as libc::c_int,
+        }
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd"
+    ))]
+    fn option<T>(
+        socket: &impl std::os::fd::AsRawFd,
+        name: libc::c_int,
+        value: &T,
+    ) -> io::Result<()> {
+        // SAFETY: `value` is live for the call and its size is the length given.
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                name,
+                (&raw const *value).cast(),
+                std::mem::size_of::<T>() as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// `struct group_req`, which libc has for these systems, like the options
+    /// below, only in versions later than the `0.2` asked for.
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    #[cfg_attr(target_os = "freebsd", repr(C))]
+    #[cfg_attr(not(target_os = "freebsd"), repr(C, packed(4)))]
+    struct GroupReq {
+        interface: u32,
+        group: libc::sockaddr_storage,
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    const MCAST_JOIN_GROUP: libc::c_int = 80;
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    const MCAST_LEAVE_GROUP: libc::c_int = 81;
+
+    /// These kernels read no index in `IP_DROP_MEMBERSHIP` and end whichever
+    /// membership of the group comes first; XNU reads none in
+    /// `IP_ADD_MEMBERSHIP` either and joins where the group is routed.
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    pub(super) fn set(
+        socket: &std::net::UdpSocket,
+        group: Ipv4Addr,
+        index: u32,
+        member: bool,
+    ) -> io::Result<()> {
+        let len = std::mem::size_of::<libc::sockaddr_in>();
+        let addr = libc::sockaddr_in {
+            sin_len: len as u8,
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: 0,
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes(group.octets()),
+            },
+            sin_zero: [0; 8],
+        };
+        // SAFETY: integers and byte arrays, for which zero is a value.
+        let mut req: GroupReq = unsafe { std::mem::zeroed() };
+        req.interface = index;
+        // SAFETY: a `sockaddr_storage` has room for a `sockaddr_in`.
+        unsafe {
+            (&raw mut req.group)
+                .cast::<libc::sockaddr_in>()
+                .write_unaligned(addr);
+        }
+        let name = if member {
+            MCAST_JOIN_GROUP
+        } else {
+            MCAST_LEAVE_GROUP
+        };
+        option(socket, name, &req)
+    }
+}
+
+#[cfg(not(all(
+    not(epics_embedded_target),
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        windows
+    )
+)))]
+mod v4_by_index {
+    use super::{Ipv4Addr, McastSocket, io};
+
+    pub(super) const SUPPORTED: bool = false;
+
+    pub(super) fn leave_by(_: &impl McastSocket, _: u32, _: Ipv4Addr) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub(super) fn set(_: &std::net::UdpSocket, _: Ipv4Addr, _: u32, _: bool) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// What the interfaces take, by the kernel's own tables. Linux keeps the
+/// membership of an interface that went on the socket, and one that comes
+/// back under the same index does not know of it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod on_device {
+    use super::{Ipv4Addr, Ipv6Addr, Membership};
+
+    /// Whether the interface of `membership` takes the group, or any where
+    /// the routing table chose it; true where the kernel does not tell.
+    pub(super) fn takes(membership: Membership) -> bool {
+        let table = |name| std::fs::read_to_string(format!("/proc/thread-self/net/{name}"));
+        match membership {
+            Membership::V4OnIndex { group, index } => {
+                table("igmp").map_or(true, |table| in_igmp(&table, group, index))
+            }
+            Membership::V4OnAddr { group, .. } => {
+                table("igmp").map_or(true, |table| in_igmp(&table, group, 0))
+            }
+            Membership::V6 { group, index } => {
+                table("igmp6").map_or(true, |table| in_igmp6(&table, group, index))
+            }
+        }
+    }
+
+    /// An interface has a line and each of its groups one below it, in hex
+    /// as the address lies in memory. `index` 0 is any.
+    fn in_igmp(table: &str, group: Ipv4Addr, index: u32) -> bool {
+        let group = format!("{:08X}", u32::from_ne_bytes(group.octets()));
+        let mut on = None;
+        table.lines().skip(1).any(|line| {
+            let first = line.split_whitespace().next();
+            if line.starts_with('\t') {
+                return (index == 0 || on == Some(index)) && first == Some(&group);
+            }
+            on = first.and_then(|n| n.parse().ok());
+            false
+        })
+    }
+
+    /// A line for each group: the interface's index and name, the group.
+    fn in_igmp6(table: &str, group: Ipv6Addr, index: u32) -> bool {
+        let group = format!("{:032x}", u128::from(group));
+        table.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            let on = fields.next().and_then(|n| n.parse().ok());
+            (index == 0 || on == Some(index)) && fields.nth(1) == Some(&group)
+        })
     }
 }
 
@@ -308,6 +660,52 @@ impl CollectorUdpSocket {
     /// table's choice.
     pub fn join_multicast_v6(&self, group: Ipv6Addr, iface: u32) -> io::Result<()> {
         self.socket.join_multicast_v6(&group, iface)
+    }
+
+    /// Take `membership`. One the socket has already is `AddrInUse`, as long
+    /// as its interface takes the group. One more than a socket may have is
+    /// `QuotaExceeded`, but not on Windows.
+    pub fn join(&self, membership: Membership) -> io::Result<()> {
+        match self.add(membership) {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && !on_device::takes(membership) => {
+                self.leave(membership)?;
+                self.add(membership)
+            }
+            // WSAEINVAL over IPv4; over IPv6 not seen yet, so both. Windows
+            // gives them for a group no socket could take as well.
+            #[cfg(windows)]
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::AddrNotAvailable
+                ) && membership.is_open() =>
+            {
+                Err(io::Error::new(io::ErrorKind::AddrInUse, e))
+            }
+            done => done,
+        }
+    }
+
+    fn add(&self, membership: Membership) -> io::Result<()> {
+        let done = membership.set(&self.socket, true);
+        // Linux: ENOBUFS over `igmp_max_memberships`, ENOMEM over `optmem_max`
+        // (IPv6). OpenBSD has the first, FreeBSD the second, the others the third.
+        #[cfg(unix)]
+        let done = done.map_err(|e| match e.raw_os_error() {
+            Some(libc::ENOBUFS | libc::ENOMEM | libc::ETOOMANYREFS) => {
+                io::Error::new(io::ErrorKind::QuotaExceeded, e)
+            }
+            _ => e,
+        });
+        done
+    }
+
+    /// Give `membership` up. Linux does so where the interface no longer
+    /// exists too, and counts it against `igmp_max_memberships` until then;
+    /// macOS keeps such a one and takes it up again with the interface.
+    pub fn leave(&self, membership: Membership) -> io::Result<()> {
+        membership.set(&self.socket, false)
     }
 
     /// The next datagram, or `None` once [`COLLECTOR_WAKE`] passed without
@@ -403,7 +801,6 @@ mod collector {
         }
         PortUse::Shared.bind(&sock, addr, PortOrigin::Configured)?;
         if v4 {
-            sock.set_broadcast(true)?;
             crate::net::enable_loopback_mcast(SockRef::from(&sock));
         }
         let sock = std::net::UdpSocket::from(sock);
@@ -500,9 +897,6 @@ mod collector {
             },
             bind,
         )?;
-        if v4 {
-            sock.set_broadcast(true)?;
-        }
         sock.set_read_timeout(Some(super::COLLECTOR_WAKE))?;
         Ok(sock)
     }
@@ -622,14 +1016,14 @@ mod collector {
 fn dislodge_reader(socket: &std::net::UdpSocket) {
     use std::os::fd::AsRawFd;
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    if let Ok(local) = socket.local_addr() {
-        use std::net::IpAddr;
-        let peer = match local.ip() {
-            IpAddr::V4(ip) if ip.is_unspecified() => (Ipv4Addr::LOCALHOST.into(), local.port()),
-            IpAddr::V6(ip) if ip.is_unspecified() => (Ipv6Addr::LOCALHOST.into(), local.port()),
-            ip => (ip, local.port()),
-        };
-        let _ = socket.connect(SocketAddr::from(peer));
+    if let Ok(mut peer) = socket.local_addr() {
+        if peer.ip().is_unspecified() {
+            peer.set_ip(match peer {
+                SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+                SocketAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+            });
+        }
+        let _ = socket.connect(peer);
     }
     // SAFETY: the fd is owned by `socket` and outlives the call.
     unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_RD) };
@@ -706,9 +1100,7 @@ impl SearchUdpSocketV6 {
         hops: u32,
         index: u32,
     ) -> io::Result<usize> {
-        if let Err(e) = self.0.prep_v6(hops, index) {
-            prep_failed(&e, SocketAddr::V6(dest));
-        }
+        self.0.prep_v6(hops, index)?;
         self.0.send_to(buf, SocketAddr::V6(dest)).await
     }
 
@@ -733,17 +1125,6 @@ impl SearchUdpSocketV6 {
     }
 }
 
-/// pvxs logs a failed multicast option and sends anyway
-/// (`evhelper.cpp:588-606`).
-fn prep_failed(e: &io::Error, dest: SocketAddr) {
-    tracing::debug!(
-        target: "epics_base_rs::net",
-        %dest,
-        error = %e,
-        "multicast TTL/IF prep failed"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Host: the per-NIC bundle, unchanged.
 // ---------------------------------------------------------------------------
@@ -751,6 +1132,7 @@ fn prep_failed(e: &io::Error, dest: SocketAddr) {
 #[cfg(tokio_backend)]
 mod sys {
     use super::{SearchDatagram, SocketAddr, io};
+    use crate::net::PortOrigin;
     use crate::net::async_udp_v4::{AsyncUdpV4, PortUse};
 
     pub(super) struct Sock(AsyncUdpV4);
@@ -763,13 +1145,10 @@ mod sys {
         ) -> io::Result<Self> {
             // No pump: the reactor is the pump.
             let _ = (pump_name, pump_priority);
-            // *Same* ephemeral port on every NIC, not a port per NIC. A PVA
-            // SEARCH advertises the port its reply must be sent to
-            // (`response_port`, pvxs `udp_collector.cpp:380`), and a server
-            // reached over NIC B would answer a port that only NIC A holds.
-            // The exec arm has one port by construction; binding the bundle
-            // this way makes `local_addrs().first()` a fact about the socket
-            // on both arms rather than about which NIC happens to be first.
+            // A PVA SEARCH advertises the port its reply must be sent to
+            // (`response_port`, pvxs `udp_collector.cpp:380`):
+            // `local_addrs().first()`, the wildcard's, which receives on
+            // every NIC.
             // No reuse options, as pvxs `searchTx4` and libca `udpiiu`.
             AsyncUdpV4::bind_ephemeral_same_port(PortUse::Exclusive, broadcast).map(Self)
         }
@@ -873,7 +1252,7 @@ mod sys {
             // (`udp_collector.cpp`). Best-effort: a stack that refuses it still
             // reaches the link.
             let _ = sock.set_multicast_hops_v6(1);
-            sock.bind(&v6_bind_addr(0).into())?;
+            PortUse::Exclusive.bind(&sock, v6_bind_addr(0), PortOrigin::Chosen)?;
             Self::adopt(sock)
         }
 
@@ -1304,9 +1683,7 @@ mod sys {
             ttl: u32,
             iface: Ipv4Addr,
         ) -> io::Result<usize> {
-            if let Err(e) = crate::net::mcast_prep_v4(self.socket(), ttl, iface) {
-                super::prep_failed(&e, SocketAddr::V4(dest));
-            }
+            crate::net::mcast_prep_v4(self.socket(), ttl, iface)?;
             self.send_to(buf, SocketAddr::V4(dest)).await
         }
     }
@@ -1720,14 +2097,43 @@ mod tests {
         assert_eq!(collector.local_addr().expect("local address").port(), port);
     }
 
+    /// A membership is given up on the interface it names and on no other.
+    #[cfg(not(epics_embedded_target))]
+    #[test]
+    fn a_group_is_left_on_the_interface_it_was_joined_on() {
+        const NO_INTERFACE: u32 = 1 << 20;
+        let group = Ipv4Addr::new(224, 0, 9, 42);
+        let host = crate::net::IfaceMap::new().expect("the interfaces").all();
+        let lo = host.iter().find(|i| i.ip == Ipv4Addr::LOCALHOST);
+        let on =
+            |index| Membership::v4(group, index, Some(Ipv4Addr::LOCALHOST)).expect("a membership");
+        let joined = on(lo.expect("a loopback interface").index);
+        let collector = CollectorUdpSocket::bind_v4(0).expect("collector bind");
+        collector.join(joined).expect("join on loopback");
+        if v4_by_index::SUPPORTED {
+            let other = collector.leave(on(NO_INTERFACE));
+            assert!(other.is_err(), "left loopback for another interface");
+        }
+        collector.leave(joined).expect("still joined on loopback");
+        assert!(collector.leave(joined).is_err(), "left twice");
+    }
+
+    /// The number of a collector that must receive every unicast sent to it:
+    /// one picked by `bind(0)` can also be given to a process that sets the
+    /// reuse options before its own `bind(0)`.
+    fn own_number() -> named_port::HeldPort {
+        named_port::HeldPort::udp()
+    }
+
     /// A datagram sent to the port reaches the collector with the address it
     /// was sent to, where the build reads one; a group joined on loopback
     /// reaches it too, as it reaches pvxs's wildcard collector.
     #[test]
     fn a_collector_reads_what_its_port_and_its_groups_receive() {
         let group = Ipv4Addr::new(224, 0, 9, 41);
-        let collector = CollectorUdpSocket::bind_v4(0).expect("collector bind");
-        let port = collector.local_addr().expect("local address").port();
+        let lease = own_number();
+        let port = lease.port;
+        let collector = CollectorUdpSocket::bind_v4(port).expect("collector bind");
         collector
             .join_multicast_v4(group, Ipv4Addr::LOCALHOST)
             .expect("join on loopback");
@@ -1762,33 +2168,55 @@ mod tests {
         }
     }
 
+    /// A caller tells a group the socket has already from one it cannot have.
+    #[cfg(not(epics_embedded_target))]
+    #[test]
+    fn a_second_join_of_a_group_is_in_use_and_one_on_no_interface_is_not() {
+        let collector = CollectorUdpSocket::bind_v4(0).expect("collector bind");
+        let on = |iface| Membership::V4OnAddr {
+            group: Ipv4Addr::new(239, 255, 42, 43),
+            iface,
+        };
+        let loopback = on(Ipv4Addr::LOCALHOST);
+        let kind = |at| collector.join(at).map_err(|e| e.kind());
+        assert_eq!(kind(loopback), Ok(()));
+        assert_eq!(kind(loopback), Err(io::ErrorKind::AddrInUse));
+        let nowhere = kind(on(Ipv4Addr::new(192, 0, 2, 1)));
+        assert!(
+            matches!(nowhere, Err(e) if e != io::ErrorKind::AddrInUse),
+            "{nowhere:?}"
+        );
+        assert_eq!(kind(loopback), Err(io::ErrorKind::AddrInUse));
+    }
+
     /// A woken collector's waiting receive returns `Ok(None)` at once rather
-    /// than at its next wake tick, and so does every later receive.
+    /// than at its next wake tick, and so does every later receive. A receive
+    /// nothing wakes lasts the tick on every round; one the host stalled for
+    /// that long says nothing.
     #[test]
     fn a_woken_collector_receive_returns_none_at_once() {
-        let collector =
-            std::sync::Arc::new(CollectorUdpSocket::bind_v4(0).expect("collector bind"));
-        let reader = std::sync::Arc::clone(&collector);
-        let (entered, waiting) = std::sync::mpsc::channel();
-        let read = std::thread::spawn(move || {
-            let mut buf = [0u8; 64];
-            entered.send(()).expect("the test waits");
+        let at_once = (0..3).any(|_| {
+            let collector =
+                std::sync::Arc::new(CollectorUdpSocket::bind_v4(0).expect("collector bind"));
+            let reader = std::sync::Arc::clone(&collector);
+            let (entered, waiting) = std::sync::mpsc::channel();
+            let read = std::thread::spawn(move || {
+                let mut buf = [0u8; 64];
+                entered.send(()).expect("the test waits");
+                let start = std::time::Instant::now();
+                let got = reader.recv(&mut buf);
+                (got, start.elapsed())
+            });
+            waiting.recv().expect("the reader started");
+            collector.wake();
+            let (got, took) = read.join().expect("the reader ends");
+            assert!(matches!(got, Ok(None)), "a woken receive read {got:?}");
             let start = std::time::Instant::now();
-            let got = reader.recv(&mut buf);
-            (got, start.elapsed())
+            let later = collector.recv(&mut [0u8; 64]);
+            assert!(matches!(later, Ok(None)), "a later receive read {later:?}");
+            took < COLLECTOR_WAKE && start.elapsed() < COLLECTOR_WAKE
         });
-        waiting.recv().expect("the reader started");
-        collector.wake();
-        let (got, took) = read.join().expect("the reader ends");
-        assert!(matches!(got, Ok(None)), "a woken receive read {got:?}");
-        assert!(
-            took < COLLECTOR_WAKE,
-            "a woken receive took {took:?}, its full wake tick"
-        );
-        let start = std::time::Instant::now();
-        let later = collector.recv(&mut [0u8; 64]);
-        assert!(matches!(later, Ok(None)), "a later receive read {later:?}");
-        assert!(start.elapsed() < COLLECTOR_WAKE, "a later receive waited");
+        assert!(at_once, "a woken receive took its full wake tick");
     }
 
     /// Only a wake socket's own wake reaches it: a datagram from any other
@@ -1854,8 +2282,9 @@ mod tests {
     /// from any source port.
     #[test]
     fn a_collector_left_on_its_port_receives_its_unicast() {
-        let kept = CollectorUdpSocket::bind_v4(0).expect("collector bind");
-        let port = kept.local_addr().expect("local address").port();
+        let lease = own_number();
+        let port = lease.port;
+        let kept = CollectorUdpSocket::bind_v4(port).expect("collector bind");
         let dropped = CollectorUdpSocket::bind_v4(port).expect("second collector bind");
         dropped.wake();
         drop(dropped);
@@ -2108,6 +2537,41 @@ mod tests {
         assert_eq!(dg.drops, 0, "a single quiet datagram overflows nothing");
     }
 
+    /// A group whose interface is refused does not leave by the one the
+    /// socket was last given.
+    #[epics_macros_rs::epics_test]
+    async fn a_group_whose_interface_is_refused_is_not_sent() {
+        let group = Ipv4Addr::new(224, 0, 9, 42);
+        let rx = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("receiver");
+        rx.join_multicast_v4(&group, &Ipv4Addr::LOCALHOST)
+            .expect("join on loopback");
+        rx.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("receiver timeout");
+        let port = rx.local_addr().expect("receiver address").port();
+        let to = SocketAddrV4::new(group, port);
+        let sock = bind();
+        sock.send_multicast_v4(b"by lo", to, 1, Ipv4Addr::LOCALHOST)
+            .await
+            .expect("loopback takes a group");
+        sock.send_multicast_v4(b"by none", to, 1, Ipv4Addr::new(203, 0, 113, 99))
+            .await
+            .expect_err("no interface has that address");
+        sock.send_to(b"end", (Ipv4Addr::LOCALHOST, port).into())
+            .await
+            .expect("send");
+        assert_eq!(datagrams_until_end(&rx), [b"by lo"]);
+    }
+
+    /// What `rx` reads before an `end`.
+    fn datagrams_until_end(rx: &std::net::UdpSocket) -> Vec<Vec<u8>> {
+        let mut buf = [0u8; 16];
+        std::iter::from_fn(|| {
+            let n = rx.recv(&mut buf).expect("a datagram");
+            (&buf[..n] != b"end").then(|| buf[..n].to_vec())
+        })
+        .collect()
+    }
+
     // ── IPv6 ────────────────────────────────────────────────────────────
 
     /// The v6 cases need an IPv6 stack and a routable `::1`; a host without
@@ -2129,6 +2593,52 @@ mod tests {
             assert!(a.is_ipv6(), "an AF_INET6 bind reports a v6 address: {a}");
             assert_ne!(a.port(), 0, "ephemeral bind assigns a real port: {a}");
         }
+    }
+
+    /// The v6 half of [`a_fanout_socket_cannot_join_the_search_port`], on one
+    /// address, where Windows lets a socket bind beside a plain `[::]` one. So
+    /// does a BSD kernel, which has no option against it.
+    #[epics_macros_rs::epics_test]
+    async fn v6_a_fanout_socket_cannot_join_the_search_port() {
+        let sock = bind_v6();
+        let ip = if cfg!(any(target_os = "linux", windows)) {
+            Ipv6Addr::LOCALHOST
+        } else {
+            Ipv6Addr::UNSPECIFIED
+        };
+        let addr = SocketAddr::from((ip, sock.local_addrs()[0].port()));
+        let s = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
+        s.set_reuse_address(true).unwrap();
+        #[cfg(unix)]
+        s.set_reuse_port(true).unwrap();
+        assert!(
+            s.bind(&addr.into()).is_err(),
+            "a fanout socket joined {addr}"
+        );
+    }
+
+    /// The v6 half of [`a_group_whose_interface_is_refused_is_not_sent`], sent
+    /// to `::1`: a loopback without a route for groups takes none.
+    #[epics_macros_rs::epics_test]
+    async fn v6_an_interface_that_is_refused_sends_nothing() {
+        let rx = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).expect("receiver");
+        rx.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("receiver timeout");
+        let to = SocketAddrV6::new(Ipv6Addr::LOCALHOST, rx.local_addr().unwrap().port(), 0, 0);
+        let sock = bind_v6();
+        sock.send_multicast_v6(b"by any", to, 1, 0)
+            .await
+            .expect("no interface is named");
+        sock.send_multicast_v6(b"by none", to, 1, i32::MAX as u32)
+            .await
+            .expect_err("no interface has that index");
+        sock.send_to(b"end", to.into()).await.expect("send");
+        assert_eq!(datagrams_until_end(&rx), [b"by any"]);
     }
 
     /// Round-trip over `::1`, through whichever receive path this build

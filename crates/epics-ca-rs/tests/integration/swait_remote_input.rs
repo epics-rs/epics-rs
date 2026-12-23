@@ -87,7 +87,7 @@ async fn a_name_another_ioc_serves_is_an_input() {
     // RM:X's value lands on the link's first monitor, after INAV reads PV OK.
     let deadline = epics_libcom_rs::runtime::task::deadline_from_now(fact_budget::FACT_BUDGET);
     while num(&db, "RM:W.VAL") != 11.0 && tokio::time::Instant::now() < deadline {
-        db.put_record_field_from_ca("RM:W", "PROC", EpicsValue::String("1".into()))
+        db.put_record_field_from_ca_no_notify("RM:W", "PROC", EpicsValue::String("1".into()))
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(5)).await;

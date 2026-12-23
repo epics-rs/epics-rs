@@ -22,7 +22,9 @@ use clap::Parser;
 #[cfg(tokio_backend)]
 use epics_base_rs::runtime::task::Period;
 #[cfg(tokio_backend)]
-use epics_bridge_rs::ca_gateway::{GatewayConfig, GatewayServer};
+use epics_base_rs::server::shutdown_signal::{Application, ShutdownSignal, exit_if_received, recv};
+#[cfg(tokio_backend)]
+use epics_bridge_rs::ca_gateway::{GatewayConfig, GatewayServer, RunEnd};
 use epics_bridge_rs::ca_gateway::{PutLogScope, RestartPolicy, supervise};
 
 #[derive(Parser, Debug)]
@@ -32,11 +34,15 @@ use epics_bridge_rs::ca_gateway::{PutLogScope, RestartPolicy, supervise};
     version
 )]
 struct Args {
-    /// Path to .pvlist access list file
+    /// Path to .pvlist access list file (default: gateway.pvlist in the
+    /// working directory, if there is one)
     #[arg(long)]
     pvlist: Option<PathBuf>,
 
-    /// Path to .access ACF file
+    /// Path to .access ACF file (default: gateway.access in the working
+    /// directory, if there is one). It governs the served PVs and the
+    /// gateway's own stat and control PVs. Without one every read is
+    /// allowed and every put refused.
     #[arg(long)]
     access: Option<PathBuf>,
 
@@ -54,10 +60,17 @@ struct Args {
     /// Broaden `--putlog` to a fail-loud audit: record every client write
     /// attempt — including access-denied and upstream-failed writes — with
     /// its `OK`/`DENIED`/`FAILED` outcome. Not the C ca-gateway contract.
+    ///
+    /// A client told it may not write sends no put, so one that may read a
+    /// PV is told it may write it too; its put is refused with
+    /// `ECA_PUTFAIL` and logged `DENIED`. A client that may not read is
+    /// still told it may do neither, and nothing of it is logged.
     #[arg(long)]
     putlog_all: bool,
 
-    /// Path to a command file processed when the gateway receives SIGUSR1 (Unix).
+    /// Path to a command file processed when the gateway receives SIGUSR1
+    /// (Unix) (default: gateway.command in the working directory, if there
+    /// is one when the gateway starts).
     #[arg(long)]
     command: Option<PathBuf>,
 
@@ -106,7 +119,7 @@ struct Args {
     #[arg(long)]
     cport: Option<u16>,
 
-    /// Read-only mode: reject all puts.
+    /// Read-only mode: reject all puts, those to the control PVs too.
     #[arg(long)]
     read_only: bool,
 
@@ -186,7 +199,9 @@ struct Args {
     #[arg(long, default_value_t = 60 * 5)]
     reconnect_inhibit: u64,
 
-    /// Run under auto-restart supervisor (NRESTARTS pattern).
+    /// Run under auto-restart supervisor (NRESTARTS pattern). A put to the
+    /// gateway's `quitFlag` then starts the next gateway; `quitServerFlag`
+    /// ends the supervisor too.
     #[arg(long)]
     supervised: bool,
 
@@ -211,18 +226,19 @@ struct Args {
     /// Server certificate chain (PEM). Required for TLS termination.
     /// Pair with --tls-key. Available with `--features ca-gateway-tls`.
     #[cfg(feature = "ca-gateway-tls")]
-    #[arg(long)]
+    #[arg(long, requires = "tls_key")]
     tls_cert: Option<PathBuf>,
 
-    /// Server private key (PEM).
+    /// Server private key (PEM). Pair with --tls-cert.
     #[cfg(feature = "ca-gateway-tls")]
-    #[arg(long)]
+    #[arg(long, requires = "tls_cert")]
     tls_key: Option<PathBuf>,
 
     /// Optional client CA bundle (PEM) — when set, the gateway
     /// requires mTLS (client cert verified against this trust pool).
+    /// Needs --tls-cert and --tls-key.
     #[cfg(feature = "ca-gateway-tls")]
-    #[arg(long)]
+    #[arg(long, requires = "tls_cert")]
     tls_client_ca: Option<PathBuf>,
 
     /// B10: CA-authority bundle (PEM) for verifying the *upstream*
@@ -235,24 +251,25 @@ struct Args {
     upstream_tls_roots: Option<PathBuf>,
 
     /// B10: client certificate (PEM) presented to the upstream IOC
-    /// for mTLS. Pair with --upstream-tls-client-key. Optional —
-    /// omit for server-auth-only upstream TLS.
+    /// for mTLS. Pair with --upstream-tls-client-key and
+    /// --upstream-tls-roots. Optional — omit for server-auth-only
+    /// upstream TLS.
     #[cfg(feature = "ca-gateway-tls")]
-    #[arg(long)]
+    #[arg(long, requires_all = ["upstream_tls_roots", "upstream_tls_client_key"])]
     upstream_tls_client_cert: Option<PathBuf>,
 
-    /// B10: client private key (PEM) for upstream mTLS. Required when
-    /// --upstream-tls-client-cert is set.
+    /// B10: client private key (PEM) for upstream mTLS. Pair with
+    /// --upstream-tls-client-cert.
     #[cfg(feature = "ca-gateway-tls")]
-    #[arg(long)]
+    #[arg(long, requires = "upstream_tls_client_cert")]
     upstream_tls_client_key: Option<PathBuf>,
 
     /// B10: SNI / cert-hostname-verification name for the upstream
     /// TLS connection. Set to the DNS name in the upstream IOC's
     /// server certificate when it is hostname-bound rather than
-    /// IP-bound.
+    /// IP-bound. Needs --upstream-tls-roots.
     #[cfg(feature = "ca-gateway-tls")]
-    #[arg(long)]
+    #[arg(long, requires = "upstream_tls_roots")]
     upstream_tls_server_name: Option<String>,
 }
 
@@ -261,12 +278,8 @@ fn build_tls(
     args: &Args,
 ) -> Result<Option<std::sync::Arc<epics_ca_rs::tls::ServerConfig>>, String> {
     use epics_ca_rs::tls::{TlsConfig, load_certs, load_private_key, load_root_store};
-    let (cert_path, key_path) = match (&args.tls_cert, &args.tls_key) {
-        (Some(c), Some(k)) => (c, k),
-        (None, None) => return Ok(None),
-        _ => {
-            return Err("--tls-cert and --tls-key must both be set or both unset".into());
-        }
+    let (Some(cert_path), Some(key_path)) = (&args.tls_cert, &args.tls_key) else {
+        return Ok(None);
     };
     let chain = load_certs(cert_path.to_str().unwrap_or_default())
         .map_err(|e| format!("loading cert chain: {e}"))?;
@@ -303,7 +316,6 @@ fn build_upstream_tls(args: &Args) -> Result<Option<epics_ca_rs::tls::TlsConfig>
         &args.upstream_tls_client_cert,
         &args.upstream_tls_client_key,
     ) {
-        (None, None) => TlsConfig::client_from_roots(roots),
         (Some(cert), Some(key)) => {
             let chain = load_certs(cert.to_str().unwrap_or_default())
                 .map_err(|e| format!("loading upstream client cert: {e}"))?;
@@ -312,19 +324,19 @@ fn build_upstream_tls(args: &Args) -> Result<Option<epics_ca_rs::tls::TlsConfig>
             TlsConfig::client_mtls(roots, chain, priv_key)
                 .map_err(|e| format!("upstream mTLS build: {e}"))?
         }
-        _ => {
-            return Err(
-                "--upstream-tls-client-cert and --upstream-tls-client-key must both be \
-                 set or both unset"
-                    .into(),
-            );
-        }
+        _ => TlsConfig::client_from_roots(roots),
     };
     Ok(Some(cfg))
 }
 
+/// How long a gateway's runtime may take to end what the gateway left on it.
 #[cfg(tokio_backend)]
-async fn run_once(config: GatewayConfig) -> Result<(), String> {
+const TEARDOWN_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Runs one gateway on a runtime of its own: a gateway leaves its CA server's
+/// tasks running, and with them the port the next one of a supervisor binds.
+#[cfg(tokio_backend)]
+fn run_once(config: GatewayConfig, workers: NonZeroUsize) -> Result<RunEnd, String> {
     tracing::info!(
         archive_monitor = if config.archive {
             "enabled"
@@ -333,13 +345,94 @@ async fn run_once(config: GatewayConfig) -> Result<(), String> {
         },
         "ca-gateway-rs: starting"
     );
-    let server = GatewayServer::build(config)
+    // Multi-thread flavor even at one worker, so `block_on_sync` works from
+    // runtime tasks.
+    let runtime = epics_base_rs::runtime::task::ioc_runtime_builder()
+        .worker_threads(workers.get())
+        .build()
+        .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+    let end = runtime.block_on(async {
+        GatewayServer::build(config)
+            .await
+            .map_err(|e| format!("build failed: {e}"))?
+            .run_to_end()
+            .await
+            .map_err(|e| format!("runtime error: {e}"))
+    });
+    runtime.shutdown_timeout(TEARDOWN_BOUND);
+    end
+}
+
+/// [`run_once`] on a thread of its own.
+#[cfg(tokio_backend)]
+async fn run_apart(config: GatewayConfig, workers: NonZeroUsize) -> Result<RunEnd, String> {
+    epics_base_rs::runtime::task::spawn_blocking(move || run_once(config, workers))
         .await
-        .map_err(|e| format!("build failed: {e}"))?;
-    server
-        .run()
-        .await
-        .map_err(|e| format!("runtime error: {e}"))
+        .unwrap_or_else(|e| Err(format!("gateway task: {e}")))
+}
+
+/// Runs gateways one after the other until one asks for the end of the
+/// supervisor too, or the policy refuses the next.
+#[cfg(tokio_backend)]
+async fn run_supervised(
+    policy: RestartPolicy,
+    config: GatewayConfig,
+    workers: NonZeroUsize,
+) -> Result<(), String> {
+    supervise(policy, || {
+        let config = config.clone();
+        async move {
+            match run_apart(config, workers).await? {
+                RunEnd::QuitServer => Ok(()),
+                RunEnd::Quit => Err("the gateway quit".to_string()),
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Waits for `gateways` and, from before the first is built, for SIGTERM and
+/// SIGINT. The exit on either waits for the gateway running, see
+/// [`GatewayServer::run_to_end`].
+#[cfg(tokio_backend)]
+fn until_signalled(gateways: impl Future<Output = ExitCode>) -> ExitCode {
+    let _application = Application::begin();
+    let main = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            tracing::error!(error = %e, "ca-gateway-rs: failed to build tokio runtime");
+            return ExitCode::FAILURE;
+        }
+    };
+    let ended = main.block_on(async {
+        let by = tokio::select! {
+            code = gateways => return Some(code),
+            () = recv(ShutdownSignal::Terminate) => "SIGTERM",
+            () = recv(ShutdownSignal::Interrupt) => "SIGINT",
+        };
+        tracing::info!("ca-gateway-rs: {by} received");
+        None
+    });
+    exit_if_received();
+    let Some(code) = ended else {
+        // No POSIX signal to end by, nor a default action for a second Ctrl-C.
+        main.block_on(async {
+            tokio::select! {
+                _ = epics_base_rs::runtime::task::spawn_blocking(
+                    epics_base_rs::runtime::exit::call_at_exits,
+                ) => {}
+                () = recv(ShutdownSignal::Interrupt) => {}
+            }
+        });
+        main.shutdown_background();
+        return ExitCode::SUCCESS;
+    };
+    main.shutdown_timeout(TEARDOWN_BOUND);
+    code
 }
 
 #[cfg(tokio_backend)]
@@ -364,8 +457,8 @@ fn main() -> ExitCode {
         args.cport,
         beacon_auto.as_deref(),
     );
-    // SAFETY: no runtime threads exist yet — the multi-thread tokio runtime
-    // is built below, after this loop returns.
+    // SAFETY: no runtime threads exist yet — the tokio runtimes are built
+    // below, after this loop returns.
     unsafe {
         for (key, value) in &routing {
             std::env::set_var(key, value);
@@ -379,28 +472,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Multi-thread flavor even at one worker, so `block_on_sync` works from
-    // runtime tasks.
-    let runtime = match epics_base_rs::runtime::task::ioc_runtime_builder()
-        .worker_threads(workers.get())
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            epics_base_rs::stderr_println!("ca-gateway-rs: failed to build tokio runtime: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    runtime.block_on(async_main(args, workers))
-}
-
-#[cfg(tokio_backend)]
-async fn async_main(args: Args, workers: NonZeroUsize) -> ExitCode {
     // Initialize structured logging — RUST_LOG controls verbosity. The
     // gateway's hot paths (cache eviction, command processing, signal
     // handler, conn-event dispatch) all emit via `tracing` so a
     // single env-filter governs the lot.
     let _ = tracing_subscriber::fmt()
+        .with_writer(epics_base_rs::runtime::log::queued_stdout)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -482,27 +559,25 @@ async fn async_main(args: Args, workers: NonZeroUsize) -> ExitCode {
             window_secs = args.restart_window,
             "ca-gateway-rs: running under supervisor"
         );
-        let result = supervise(policy, || {
-            let cfg = config.clone();
-            async move { run_once(cfg).await }
+        until_signalled(async move {
+            match run_supervised(policy, config, workers).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    tracing::error!(error = %e, "ca-gateway-rs: supervisor exit");
+                    ExitCode::FAILURE
+                }
+            }
         })
-        .await;
-
-        match result {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                tracing::error!(error = %e, "ca-gateway-rs: supervisor exit");
-                ExitCode::FAILURE
-            }
-        }
     } else {
-        match run_once(config).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                tracing::error!(error = %e, "ca-gateway-rs: error");
-                ExitCode::FAILURE
+        until_signalled(async move {
+            match run_apart(config, workers).await {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(e) => {
+                    tracing::error!(error = %e, "ca-gateway-rs: error");
+                    ExitCode::FAILURE
+                }
             }
-        }
+        })
     }
 }
 
@@ -542,6 +617,52 @@ mod tests {
         .expect("1 s is the floor");
         assert_eq!(u64::from(args.cleanup_interval), 1);
         assert_eq!(u64::from(args.stats_interval), 1);
+    }
+
+    /// A TLS option that does nothing without another is a usage error
+    /// without it, so no gateway serves or connects in plaintext that was
+    /// asked for TLS.
+    #[cfg(feature = "ca-gateway-tls")]
+    #[test]
+    fn an_incomplete_tls_option_set_is_a_usage_error() {
+        let parse = |flags: &str| {
+            Args::try_parse_from(
+                std::iter::once("ca-gateway-rs")
+                    .chain(flags.split_whitespace().flat_map(|flag| [flag, "x"])),
+            )
+        };
+        for flags in [
+            "--tls-client-ca",
+            "--tls-cert",
+            "--tls-key",
+            "--tls-client-ca --tls-cert",
+            "--tls-client-ca --tls-key",
+            "--upstream-tls-client-cert",
+            "--upstream-tls-client-key",
+            "--upstream-tls-server-name",
+            "--upstream-tls-client-cert --upstream-tls-client-key",
+            "--upstream-tls-roots --upstream-tls-client-cert",
+            "--upstream-tls-roots --upstream-tls-client-key",
+            "--tls-cert --tls-key --upstream-tls-server-name",
+        ] {
+            let e = parse(flags).expect_err(flags);
+            assert_eq!(
+                e.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{flags}"
+            );
+            assert_eq!(e.exit_code(), 2, "{flags}");
+        }
+        for flags in [
+            "",
+            "--tls-cert --tls-key",
+            "--tls-cert --tls-key --tls-client-ca",
+            "--upstream-tls-roots",
+            "--upstream-tls-roots --upstream-tls-server-name",
+            "--upstream-tls-roots --upstream-tls-client-cert --upstream-tls-client-key",
+        ] {
+            parse(flags).unwrap_or_else(|e| panic!("{flags}: {e}"));
+        }
     }
 }
 

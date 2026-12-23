@@ -235,6 +235,16 @@ impl CharAddr {
         field: &str,
     ) -> Option<Self> {
         let desc = crate::server::record::record_instance::field_desc_in(cell.rdes().fields, field);
+        Self::declared(db, cell, field, desc)
+    }
+
+    /// [`Self::of`] `field`, which the type declares as `desc`.
+    fn declared(
+        db: &crate::server::database::PvDatabase,
+        cell: &crate::server::record::RecordCell,
+        field: &str,
+        desc: Option<&FieldDesc>,
+    ) -> Option<Self> {
         let Some(desc) = desc else {
             return db.attribute_field_type(cell, field).map(|_| Self {
                 source: CharSource::Attribute,
@@ -978,21 +988,12 @@ impl ChannelAddr {
         field: &str,
     ) -> Option<Self> {
         let desc = crate::server::record::record_instance::field_desc_in(cell.rdes().fields, field);
-        let dollar = CharAddr::of(db, cell, field);
-        let (source, field_type) = match desc {
-            // `dbGetAttributePart`'s `DBF_STRING`.
-            None => (dollar?.source, DbFieldType::String),
-            Some(desc) if desc.unreadable() => return None,
-            Some(desc) => {
-                let source = match crate::types::link_class_of(desc) {
-                    Some(_) => CharSource::Link,
-                    None => CharSource::Field,
-                };
-                (
-                    source,
-                    cell.addressed_field_type(field, None)?.served_type()?,
-                )
-            }
+        let field_type = Self::declared_type(db, cell, field, desc)?;
+        let dollar = CharAddr::declared(db, cell, field, desc);
+        let source = match desc {
+            None => CharSource::Attribute,
+            Some(desc) if crate::types::link_class_of(desc).is_some() => CharSource::Link,
+            Some(_) => CharSource::Field,
         };
         Some(Self {
             field_type,
@@ -1003,6 +1004,30 @@ impl ChannelAddr {
             re_view: dollar
                 .filter(|addr| re_view_candidate(source, desc) && addr.re_views_plain_channel()),
         })
+    }
+
+    /// [`Self::field_type`] of the address [`Self::of`] gives, alone.
+    pub fn field_type_of(
+        db: &crate::server::database::PvDatabase,
+        cell: &crate::server::record::RecordCell,
+        field: &str,
+    ) -> Option<DbFieldType> {
+        let desc = crate::server::record::record_instance::field_desc_in(cell.rdes().fields, field);
+        Self::declared_type(db, cell, field, desc)
+    }
+
+    fn declared_type(
+        db: &crate::server::database::PvDatabase,
+        cell: &crate::server::record::RecordCell,
+        field: &str,
+        desc: Option<&FieldDesc>,
+    ) -> Option<DbFieldType> {
+        match desc {
+            // `dbGetAttributePart`'s `DBF_STRING`.
+            None => db.attribute_field_type(cell, field)?.served_type(),
+            Some(desc) if desc.unreadable() => None,
+            Some(desc) => cell.declared_field_type(desc, field, None)?.served_type(),
+        }
     }
 
     /// The declared type, or the one a runtime-typed field settled.

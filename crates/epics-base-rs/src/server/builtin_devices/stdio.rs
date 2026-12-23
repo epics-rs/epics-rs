@@ -43,12 +43,12 @@ impl StdioStream {
     }
 
     /// Print `line` followed by a newline — C `pstream->print("%s\n", val)`.
-    /// All three streams carry C's `\n`: `println!`/`eprintln!` supply it, and
+    /// All three streams carry C's `\n`: `stdout_println!`/`stderr_println!` supply it, and
     /// the errlog stream carries it in the message, because the errlog console
     /// writes the caller's bytes and appends nothing (C `errlog.c:795`).
     fn print_line(self, line: &str) {
         match self {
-            StdioStream::Stdout => println!("{line}"),
+            StdioStream::Stdout => crate::stdout_println!("{line}"),
             StdioStream::Stderr => crate::stderr_println!("{line}"),
             StdioStream::Errlog => errlog_vprintf(format_args!("{line}\n")),
         }

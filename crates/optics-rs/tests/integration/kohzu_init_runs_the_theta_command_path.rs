@@ -842,6 +842,14 @@ fn post_dmov(db: &PvDatabase, done: bool) {
     }
 }
 
+/// The motors done, once a move to `theta` has driven them: Z's VAL is its
+/// last motor put, and each put sets its motor's DMOV back to 0.
+async fn end_drive(ioc: &PvDatabase, theta: f64) {
+    eventually_near(ioc, "K:th.VAL", theta).await;
+    eventually_near(ioc, "K:z.VAL", 17.5 / (theta / RAD_CONV).sin()).await;
+    post_dmov(ioc, true);
+}
+
 const SPEEDS: [(&str, f64); 3] = [("K:th.VELO", 1.0), ("K:y.VELO", 2.0), ("K:z.VELO", 3.0)];
 
 /// Theta's speed for a move from its readback 10 to `theta`: Z, at
@@ -891,7 +899,7 @@ async fn a_move_before_the_restore_echo_puts_its_own_speeds() {
     eventually_near(&ioc, "K:th.VELO", th_speed(20.0)).await;
     // Done once Move's speed echo is in, as a real move would be.
     eventually_near(&ioc, "K:KohzuThetaVelAI", th_speed(20.0)).await;
-    post_dmov(&ioc, true);
+    end_drive(&ioc, 20.0).await;
     eventually_near(&ioc, "K:th.VELO", 1.0).await;
     // DMOV 0 during the restore's readback pass would hold it in updateRdbk.
     post_after_enter(&ioc, "K:KohzuOperAckBO", |db| {
@@ -1182,16 +1190,14 @@ async fn a_move_put_just_after_done_is_taken() {
     // A test motor's first move posts its limits, whose thetaLimits pass
     // would follow the Done below.
     put_process(&ioc, "K:BraggThetaAO", 15.0).await;
-    eventually_near(&ioc, "K:th.VAL", 15.0).await;
-    post_dmov(&ioc, true);
+    end_drive(&ioc, 15.0).await;
     idle(&ioc, "K:KohzuOperAckBO", "K:KohzuSeqMsg1SI").await;
     post_dmov(&ioc, false);
     put_process(&ioc, "K:BraggThetaAO", 20.0).await;
     let mut moving = DbSubscription::subscribe(&ioc, "K:KohzuMoving")
         .await
         .unwrap();
-    eventually_near(&ioc, "K:th.VAL", 20.0).await;
-    post_dmov(&ioc, true);
+    end_drive(&ioc, 20.0).await;
     shows(&mut moving, 0.0).await;
     moves_on_the_next_put(&ioc).await;
 }
@@ -1218,8 +1224,7 @@ async fn moves_on_the_next_put(ioc: &PvDatabase) {
     task::sleep(Duration::from_millis(20)).await;
     post_dmov(ioc, false);
     put_process(ioc, "K:BraggThetaAO", 30.0).await;
-    eventually_near(ioc, "K:th.VAL", 30.0).await;
-    post_dmov(ioc, true);
+    end_drive(ioc, 30.0).await;
     eventually_near(ioc, "K:KohzuMoving", 0.0).await;
 }
 

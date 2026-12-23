@@ -6,7 +6,7 @@ use crate::server::record::{
     RecordProcessResult,
 };
 use crate::server::record::{RecordFields, record_impl};
-use crate::types::{DbfCode, EpicsValue, PvString};
+use crate::types::{DbFieldType, DbfCode, EpicsValue, PvString};
 
 use super::link_status::{
     CheckBand, LINK_CON, LINK_STATUS_CHOICES, LinkCheck, LinkCheckSpec, LinkCheckState, LinkRole,
@@ -1444,8 +1444,9 @@ impl Record for ScalcoutRecord {
     }
 
     /// C `fetch_values` (`sCalcoutRecord.c:912-935`) switches on the source:
-    /// a `DBF_CHAR`/`DBF_UCHAR` array is read as its bytes, anything else as
-    /// `DBR_STRING`, which a float source renders at its own PREC (`cvt_d_st`).
+    /// a `DBF_CHAR`/`DBF_UCHAR` array is read at that type, however many
+    /// elements it holds, anything else as `DBR_STRING`, which a float source
+    /// renders at its own PREC (`cvt_d_st`).
     fn input_link_request(&self, link_field: &str) -> crate::server::record::InputLinkRequest {
         use crate::server::record::{InputLinkRequest, LinkReadAs};
         if SCALCOUT_STRING_INPUT_LINKS
@@ -1464,9 +1465,14 @@ impl Record for ScalcoutRecord {
         source: &crate::server::record::OutTarget,
     ) -> Option<crate::server::record::LinkReadAs> {
         use crate::server::record::LinkReadAs;
-        Some(match source.field_type {
-            Some(DbfCode::Char | DbfCode::UChar) if source.no_elements > 1 => LinkReadAs::Native,
-            _ => LinkReadAs::String,
+        let dbr = match source.field_type {
+            Some(DbfCode::Char) if source.no_elements > 1 => DbFieldType::Char,
+            Some(DbfCode::UChar) if source.no_elements > 1 => DbFieldType::UChar,
+            _ => return Some(LinkReadAs::String),
+        };
+        Some(LinkReadAs::Array {
+            dbr,
+            n_request: source.no_elements.min(PREV_STRING_SIZE as i64 - 1) as usize,
         })
     }
 

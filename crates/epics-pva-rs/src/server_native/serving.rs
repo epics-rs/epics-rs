@@ -7,7 +7,7 @@
 
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::thread;
 
@@ -19,12 +19,13 @@ use super::config::PvaServerConfig;
 use super::driver::{self, BeaconSender, DriverKind, PvaServerDriver};
 use super::report::{Liveness, LivenessGuard, Running, ServerReportHandle, pvxs_config_text};
 use super::search::Claims;
-use super::search_engine::{SearchListeners, SearchReplier, ServerInterfaces};
+use super::search_engine::{SearchListeners, SearchReplier, ServerInterfaces, Transports};
 use super::serv_iface::{ServListeners, ServeGate};
 use super::shared_pv::SharedSource;
 use super::source::DynSource;
+use crate::config::Endpoint;
 use crate::error::{PvaError, PvaResult};
-use crate::udp_collector::{SearchListener, SearchStop, UdpManager};
+use crate::udp_collector::{SearchListener, UdpManager};
 use tokio::sync::mpsc;
 
 /// Why [`BoundPva::bind`] or [`BoundPva::serve`] did not come up. A search
@@ -70,12 +71,11 @@ impl std::error::Error for ServeError {}
 /// pvxs's search listeners on its v4 and v6 collectors, each opened only
 /// when `EPICS_PVAS_INTF_ADDR_LIST` has an entry of its family, both on one
 /// port (`server.cpp:411-426`), and each read on its own thread from the
-/// bind. At least one is bound. Dropping it ends the readers.
+/// bind until the server's `ServeGate` stops. At least one is bound.
 pub struct SearchSockets {
     port: u16,
     v4: Option<Liveness>,
     v6: Option<Liveness>,
-    _stops: Vec<SearchStop>,
 }
 
 impl SearchSockets {
@@ -180,7 +180,7 @@ impl PvaSockets {
     /// The search sockets are read from here, as pvxs's collector is from
     /// its constructor (`udp_collector.cpp:169`): a local unicast SEARCH is
     /// forwarded at once, and none is answered until [`BoundPva::serve`].
-    pub fn bind(config: PvaServerConfig) -> Result<Self, ServeError> {
+    pub fn bind(mut config: PvaServerConfig) -> Result<Self, ServeError> {
         let kind = DriverKind::from_env().map_err(ServeError::Driver)?;
         let (tcp_port, config_udp_port) = (config.tcp_port, config.udp_port);
         let interfaces = ServerInterfaces::resolve(
@@ -188,10 +188,12 @@ impl PvaSockets {
             &config.beacon_destinations,
             config.auto_beacon,
         )
-        .map_err(ServeError::Interfaces)?;
+        .map_err(ServeError::Interfaces)?
+        .listening_on(config.bind_ip);
         let search = interfaces.listen(&UdpManager::instance(true), config_udp_port);
-        let listeners = ServListeners::bind(SocketAddr::new(config.bind_ip, tcp_port), &config)
-            .map_err(|cause| ServeError::Tcp {
+        let address = SocketAddr::new(config.bind_ip, tcp_port);
+        let listeners =
+            ServListeners::bind(address, &mut config).map_err(|cause| ServeError::Tcp {
                 port: tcp_port,
                 cause,
             })?;
@@ -393,9 +395,8 @@ impl BoundPva {
         starting.open(SearchReplier {
             claims: self.claims.clone(),
             reactor: self.server.bound_reactor(reactor),
-            tcp_port: self.server.tcp_port(),
+            transports: Transports::Tcp(self.server.tcp_port()),
             guid: self.server.guid(),
-            protocol: "tcp",
         });
         let (udp_alive, udp_v6_alive) = match &self.search {
             Ok(search) => {
@@ -424,7 +425,6 @@ impl BoundPva {
         Ok(PvaServing {
             server: self.server,
             kind: self.kind,
-            _search: self.search,
             ended: self.ended,
             report,
         })
@@ -433,12 +433,10 @@ impl BoundPva {
 
 /// A native server serving on its own threads. Dropping it shuts the server
 /// down, so an aborted [`wait`](Self::wait) stops it as the tokio server's
-/// dropped task does.
+/// dropped task does; its ports are free on return.
 pub struct PvaServing {
     server: Arc<dyn PvaServerDriver>,
     kind: DriverKind,
-    /// Held for its drop, which ends the search readers.
-    _search: SearchBind,
     ended: mpsc::UnboundedReceiver<PvaResult<()>>,
     report: ServerReportHandle,
 }
@@ -458,7 +456,8 @@ impl PvaServing {
     }
 
     /// Until either loop ends, which ends the server — the tokio server's
-    /// `wait` rule. The first loop's result is the result.
+    /// `wait` rule. The first loop's result is the result, and the server's
+    /// ports are free when it is ready.
     pub async fn wait(mut self) -> PvaResult<()> {
         self.ended.recv().await.unwrap_or(Ok(()))
     }
@@ -492,21 +491,19 @@ pub async fn run_native_server_reporting(
 /// `listeners` each read on its own thread.
 fn read_search(
     SearchListeners { v4, v6, port }: SearchListeners,
-    ignore_addrs: &[(IpAddr, u16)],
+    ignore_addrs: &[Endpoint],
     run: &Arc<RunGate>,
     ended: &mpsc::UnboundedSender<PvaResult<()>>,
 ) -> Result<SearchSockets, ServeError> {
-    // Built before the threads, so a failed second spawn stops the first.
-    let mut search = SearchSockets {
-        port,
-        v4: None,
-        v6: None,
-        _stops: v4.iter().chain(&v6).map(SearchListener::stop).collect(),
+    let thread = |name, listener: SearchListener| {
+        run.gate.hold(listener.stop());
+        search_thread(name, listener, ignore_addrs, run, ended)
     };
-    let thread = |name, listener| search_thread(name, listener, ignore_addrs, run, ended);
-    search.v4 = v4.map(|l| thread("PVAS-UDP", l)).transpose()?;
-    search.v6 = v6.map(|l| thread("PVAS-UDP6", l)).transpose()?;
-    Ok(search)
+    Ok(SearchSockets {
+        port,
+        v4: v4.map(|l| thread("PVAS-UDP", l)).transpose()?,
+        v6: v6.map(|l| thread("PVAS-UDP6", l)).transpose()?,
+    })
 }
 
 /// A `name` thread reading the SEARCHes `listener` is sent, answering only
@@ -514,7 +511,7 @@ fn read_search(
 fn search_thread(
     name: &'static str,
     listener: SearchListener,
-    ignore_addrs: &[(IpAddr, u16)],
+    ignore_addrs: &[Endpoint],
     run: &Arc<RunGate>,
     ended: &mpsc::UnboundedSender<PvaResult<()>>,
 ) -> Result<Liveness, ServeError> {
@@ -732,36 +729,35 @@ mod tests {
     /// forwards a local unicast SEARCH at once (`forwardM`, `:385-397`), while
     /// its search listeners start only in `Server::Pvt::start`
     /// (`server.cpp:555-599`): a SEARCH that reaches the bound sockets before
-    /// `serve` is never answered, and a unicast one is forwarded then.
+    /// `serve` is not answered then, and a unicast one is forwarded. Whether the
+    /// group one is answered after `serve` depends on when the search thread
+    /// reads it, and either is right for the client.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_search_before_serve_is_dropped_and_a_unicast_one_forwarded() {
-        use crate::proto::Command;
+    fn a_search_is_answered_once_served_and_a_unicast_one_forwarded_before() {
+        use crate::proto::{Command, PvaHeader, ReadExt};
         use crate::server_native::blocking::tests::origin_tag_member;
+        use fact_budget::FACT_BUDGET;
         let sockets = PvaSockets::bind(isolated_config()).expect("bind ephemeral");
         let port = sockets.report_handle().report().udp_port;
         let group = SocketAddr::from((epics_base_rs::net::ORIGIN_TAG_MCAST_GROUP, port));
         let member = origin_tag_member(port);
-        member
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        // The group datagram that took `needle` in, within the timeout.
+        member.set_read_timeout(Some(FACT_BUDGET)).unwrap();
+        // Until the group carries `needle`.
         let saw = |needle: &[u8]| {
             let mut buf = [0u8; 1500];
-            while let Ok(n) = member.recv(&mut buf) {
+            loop {
+                let n = member.recv(&mut buf).expect("a group datagram");
                 if buf[..n].windows(needle.len()).any(|w| w == needle) {
-                    return true;
+                    return;
                 }
             }
-            false
         };
         let client = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         socket2::SockRef::from(&client)
             .set_multicast_if_v4(&Ipv4Addr::LOCALHOST)
             .unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
+        client.set_nonblocking(true).unwrap();
         let codec = crate::codec::PvaCodec { big_endian: false };
         let tagged = |seq| {
             let mut frame =
@@ -770,11 +766,11 @@ mod tests {
             frame.extend(codec.build_search(seq, 7, "dut", [127, 0, 0, 1], reply_port, false));
             frame
         };
-        // Answered once served; seen by the member when the collector has it.
+        // Seen by the member when the collector has it.
         client.send_to(&tagged(1), group).unwrap();
-        assert!(saw(b"dut"), "the group SEARCH reached the group");
+        saw(b"dut");
         // Queued behind it on the collector, so its forward is proof the
-        // collector read the group SEARCH before `serve`.
+        // collector passed the group SEARCH on.
         let sink = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let unicast = codec.build_search(
             2,
@@ -787,24 +783,33 @@ mod tests {
         client
             .send_to(&unicast, (Ipv4Addr::LOCALHOST, port))
             .unwrap();
-        let forwarded = saw(b"pre.start.forward");
+        saw(b"pre.start.forward");
+        let mut buf = [0u8; 1500];
+        assert_eq!(
+            client.recv(&mut buf).map_err(|e| e.kind()),
+            Err(io::ErrorKind::WouldBlock),
+            "a SEARCH was answered before serve"
+        );
 
         let _serving = BoundPva::attach(sockets, test_source())
             .expect("attach")
             .serve(&harness_reactor())
             .expect("serve");
-        let mut buf = [0u8; 1500];
-        let answered = client.recv(&mut buf).is_ok();
-        assert_eq!(
-            (forwarded, answered),
-            (true, false),
-            "(unicast forwarded before serve, group SEARCH answered after)"
-        );
+        client.set_nonblocking(false).unwrap();
+        client.set_read_timeout(Some(FACT_BUDGET)).unwrap();
         client.send_to(&tagged(3), group).unwrap();
-        let n = client
-            .recv(&mut buf)
-            .expect("a SEARCH_RESPONSE once served");
-        assert_eq!(buf[..n][3], Command::SearchResponse.code());
+        loop {
+            let n = client
+                .recv(&mut buf)
+                .expect("a SEARCH_RESPONSE once served");
+            let mut reply = io::Cursor::new(&buf[..n]);
+            let header = PvaHeader::decode(&mut reply).unwrap();
+            assert_eq!(header.command, Command::SearchResponse.code());
+            reply.get_bytes(12).unwrap();
+            if reply.get_u32(header.flags.byte_order()).unwrap() == 3 {
+                break;
+            }
+        }
     }
 
     /// The two listed interfaces, on one port.
@@ -1045,9 +1050,8 @@ mod tests {
         accepting.join().unwrap();
     }
 
-    /// A stop made with no descriptor left wakes the parked accept on
-    /// either driver, and the listener closes once the server goes; nothing
-    /// dials until the accept loop has returned.
+    /// A stop made with no descriptor left wakes the parked accept and
+    /// closes the listener on either driver, the server still held.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_stop_with_no_descriptor_left_frees_the_port_on_either_driver() {
@@ -1071,8 +1075,9 @@ mod tests {
             0
         );
         for kind in [DriverKind::Blocking, DriverKind::Reactor] {
-            let config = isolated_config();
-            let listeners = ServListeners::bind((Ipv4Addr::LOCALHOST, 0), &config).expect("bind");
+            let mut config = isolated_config();
+            let listeners =
+                ServListeners::bind((Ipv4Addr::LOCALHOST, 0), &mut config).expect("bind");
             let builtin = Arc::new(SharedSource::new());
             let (server, _) =
                 driver::from_listeners(kind, listeners, test_source(), builtin, config)
@@ -1106,20 +1111,12 @@ mod tests {
             );
             server.shutdown();
             set_limit(&limit);
-
-            let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
-            while !serving.is_finished() {
-                assert!(
-                    Instant::now() < deadline,
-                    "{kind:?}: the accept loop stayed parked after the stop"
-                );
-                thread::sleep(Duration::from_millis(10));
-            }
+            // The client's own connection still occupies the number, which
+            // std's SO_REUSEADDR bind takes unless a listener is left.
+            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+                .unwrap_or_else(|e| panic!("{kind:?}: the port is held after the stop: {e}"));
             serving.join().unwrap().expect("serve");
-            // `server` still holds the listener, which no loop accepts on.
-            let parked = park(&["127.0.0.1"], port);
             drop(server);
-            assert_listeners_closed(parked, &format!("{kind:?} after shutdown"));
         }
     }
 
@@ -1226,13 +1223,13 @@ mod tests {
     }
 
     /// A stop before, during or just after the start leaves `serve` `Ok`
-    /// either way, and from the stop the server answers no SEARCH and sends
-    /// no beacon, on either driver: a stopped server advertises nothing.
+    /// either way, and from the stop the server reads no SEARCH, as its search
+    /// port is free, and sends no beacon, on either driver: a stopped server
+    /// advertises nothing.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_stopped_server_answers_no_search_and_sends_no_beacon() {
         use crate::proto::Command;
-        use crate::server_native::blocking::tests::origin_tag_member;
         use fact_budget::FACT_BUDGET;
         use std::net::UdpSocket;
         #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1252,51 +1249,6 @@ mod tests {
                 .expect("bind");
                 sockets.kind = kind;
                 let udp_port = sockets.report_handle().report().udp_port;
-                let member = origin_tag_member(udp_port);
-                member.set_read_timeout(Some(FACT_BUDGET)).unwrap();
-                let (client, sink) = (
-                    UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
-                    UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
-                );
-                client.set_read_timeout(Some(FACT_BUDGET)).unwrap();
-                socket2::SockRef::from(&client)
-                    .set_multicast_if_v4(&Ipv4Addr::LOCALHOST)
-                    .unwrap();
-                let group =
-                    SocketAddr::from((epics_base_rs::net::ORIGIN_TAG_MCAST_GROUP, udp_port));
-                // A SEARCH for `dut` on the group, in the reader's queue on
-                // return: a unicast one queued behind it on the collector is
-                // forwarded to the group only once the first is delivered.
-                let search = |seq: u32| {
-                    let reply = client.local_addr().unwrap().port();
-                    let mut frame =
-                        crate::codec::PvaCodec::build_origin_tag_prefix(Ipv4Addr::LOCALHOST)
-                            .to_vec();
-                    frame.extend(codec.build_search(seq, 7, "dut", [127, 0, 0, 1], reply, false));
-                    client.send_to(&frame, group).unwrap();
-                    let probe = format!("probe.{seq}");
-                    let reply = sink.local_addr().unwrap().port();
-                    let unicast = codec.build_search(seq, 8, &probe, [127, 0, 0, 1], reply, true);
-                    client
-                        .send_to(&unicast, (Ipv4Addr::LOCALHOST, udp_port))
-                        .unwrap();
-                    let mut buf = [0u8; 1500];
-                    loop {
-                        let n = member.recv(&mut buf).expect("the probe's forward");
-                        if buf[..n].windows(probe.len()).any(|w| w == probe.as_bytes()) {
-                            break;
-                        }
-                    }
-                };
-                // Whether a SEARCH_RESPONSE came, or is coming when `wait`.
-                let answered = |wait: bool| {
-                    let mut buf = [0u8; 1500];
-                    client.set_nonblocking(!wait).unwrap();
-                    let reply = client.recv(&mut buf);
-                    client.set_nonblocking(false).unwrap();
-                    reply.is_ok_and(|n| buf[..n][3] == Command::SearchResponse.code())
-                };
-
                 let bound = BoundPva::attach(sockets, test_source()).expect("attach");
                 let server = bound.server().clone();
                 if stop == Stop::Before {
@@ -1313,16 +1265,22 @@ mod tests {
                 if stop == Stop::After {
                     beacons.set_read_timeout(Some(FACT_BUDGET)).unwrap();
                     beacons.recv(&mut [0u8; 256]).expect("a beacon once served");
-                    search(1);
-                    assert!(answered(true), "{kind:?}: not served before the stop");
+                    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                    client.set_read_timeout(Some(FACT_BUDGET)).unwrap();
+                    let reply = client.local_addr().unwrap().port();
+                    let search = codec.build_search(1, 7, "dut", [127, 0, 0, 1], reply, true);
+                    client
+                        .send_to(&search, (Ipv4Addr::LOCALHOST, udp_port))
+                        .unwrap();
+                    let mut buf = [0u8; 1500];
+                    let n = client.recv(&mut buf).expect("an answer once served");
+                    assert_eq!(buf[..n][3], Command::SearchResponse.code());
                     server.shutdown();
                 }
-                search(3);
-                // Ending the reader's deliveries ends it once it has read
-                // what was queued, the SEARCH above included.
-                serving._search = Err((udp_port, io::Error::other("the readers end")));
-                // The accept and beacon threads both end at the stop, so
-                // no beacon follows.
+                UdpSocket::bind((Ipv4Addr::LOCALHOST, udp_port))
+                    .unwrap_or_else(|e| panic!("{kind:?} {stop:?}: the search port is held: {e}"));
+                // The search, accept and beacon threads all end at the stop,
+                // so no beacon follows.
                 let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
                 for _ in 0..3 {
                     loop {
@@ -1337,7 +1295,6 @@ mod tests {
                         thread::sleep(Duration::from_millis(10));
                     }
                 }
-                assert!(!answered(false), "{kind:?} {stop:?}: a SEARCH answered");
                 if stop != Stop::After {
                     beacons.set_nonblocking(true).unwrap();
                     let beacon = beacons.recv(&mut [0u8; 256]);
@@ -1348,6 +1305,100 @@ mod tests {
                         "{kind:?} {stop:?}: beaconed {beacon:?}"
                     );
                 }
+            }
+        }
+    }
+
+    /// Whatever ends a server leaves its TCP and search ports free at once, on
+    /// either driver.
+    #[test]
+    fn whatever_ends_a_server_frees_its_ports_on_either_driver() {
+        use epics_base_rs::runtime::task::block_on_sync;
+        use named_port::HeldPort;
+        use std::net::{TcpListener, UdpSocket};
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum End {
+            Shutdown,
+            Drop,
+            Wait,
+            WaitDropped,
+            BoundDropped,
+            SocketsDropped,
+        }
+        use End::*;
+        let end_and_rebind = |kind: DriverKind, end: End| -> bool {
+            let (tcp, udp) = (HeldPort::tcp(), HeldPort::udp());
+            let mut sockets = match PvaSockets::bind(PvaServerConfig {
+                tcp_port: tcp.port,
+                udp_port: udp.port,
+                ..on_interfaces(&["127.0.0.1"])
+            }) {
+                Ok(sockets) => sockets,
+                Err(ServeError::Tcp { cause, .. }) if epics_base_rs::net::port_held(&cause) => {
+                    return false;
+                }
+                Err(e) => panic!("bind: {e}"),
+            };
+            if sockets.report_handle().report().tcp_port != tcp.port {
+                return false;
+            }
+            sockets.kind = kind;
+            let bound = (end != SocketsDropped)
+                .then(|| BoundPva::attach(sockets, test_source()).expect("attach"));
+            let serving = bound
+                .filter(|_| end != BoundDropped)
+                .map(|bound| bound.serve(&harness_reactor()).expect("serve"));
+            // Accepted and held open by the client across the end.
+            let _client = serving.is_some().then(|| {
+                use std::io::Read;
+                let mut c = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, tcp.port)).unwrap();
+                c.set_read_timeout(Some(fact_budget::FACT_BUDGET)).unwrap();
+                c.read_exact(&mut [0u8; 1]).expect("greeted");
+                c
+            });
+            // An embedder's own hold on the server keeps no port either.
+            let _held = serving.as_ref().map(|serving| serving.server().clone());
+            let _kept = serving.and_then(|serving| match end {
+                Shutdown => {
+                    serving.server().shutdown();
+                    Some(serving)
+                }
+                Wait => {
+                    serving.server().shutdown();
+                    block_on_sync(serving.wait())
+                        .expect("blockable")
+                        .expect("wait");
+                    None
+                }
+                WaitDropped => {
+                    drop(serving.wait());
+                    None
+                }
+                _ => None,
+            });
+            TcpListener::bind((Ipv4Addr::LOCALHOST, tcp.port))
+                .unwrap_or_else(|e| panic!("{kind:?} {end:?}: the TCP port is held: {e}"));
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, udp.port))
+                .unwrap_or_else(|e| panic!("{kind:?} {end:?}: the search port is held: {e}"));
+            true
+        };
+        for kind in [
+            DriverKind::Blocking,
+            #[cfg(unix)]
+            DriverKind::Reactor,
+        ] {
+            for end in [
+                Shutdown,
+                Drop,
+                Wait,
+                WaitDropped,
+                BoundDropped,
+                SocketsDropped,
+            ] {
+                assert!(
+                    (0..named_port::ATTEMPTS).any(|_| end_and_rebind(kind, end)),
+                    "{kind:?} {end:?}: no free number"
+                );
             }
         }
     }

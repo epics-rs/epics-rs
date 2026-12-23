@@ -51,12 +51,12 @@ INFO  channel reconnected pv=MOTOR:X:VAL cid=1 sid=8 server=10.0.0.5:5064
 | Name | Type | Labels | Meaning |
 |------|------|--------|---------|
 | `ca_client_connections_total` | counter | `server` | Successful CREATE_CHAN responses |
-| `ca_client_disconnections_total` | counter | `server` | TcpClosed / SERVER_DISCONN events |
+| `ca_client_disconnections_total` | counter | `server` | Circuits closed with a channel installed on them |
 | `ca_client_tcp_closed_total` | counter | `server` | Distinct TCP circuit terminations |
 | `ca_client_unresponsive_total` | counter | `server` | Circuit marked unresponsive by an echo timeout or send stall; socket kept |
 | `ca_client_beacon_anomalies_total` | counter | `server` | beacon ID skip / fast period |
 | `ca_client_search_responses_total` | counter | (none) | Total SEARCH replies received |
-| `ca_client_channels_connected` | gauge | (none) | Currently-connected channels |
+| `ca_client_channels_connected` | gauge | (none) | Channels installed on a circuit, unresponsive ones included |
 
 ### Server-side metrics
 
@@ -65,6 +65,7 @@ INFO  channel reconnected pv=MOTOR:X:VAL cid=1 sid=8 server=10.0.0.5:5064
 | `ca_server_accepts_total` | counter | TCP accept events |
 | `ca_server_disconnects_total` | counter | Per-client task exits |
 | `ca_server_clients_active` | gauge | Currently connected clients |
+| `ca_server_udp_searches_without_room_total`, `ca_server_tcp_searches_without_room_total` | counter | Searches left unanswered because too many wait for a resolver |
 
 More server-side metrics can be added as the stability work continues
 (per-PV monitor backlog, channel count per client, etc.).

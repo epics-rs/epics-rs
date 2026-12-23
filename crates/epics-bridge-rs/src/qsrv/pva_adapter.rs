@@ -1674,7 +1674,7 @@ mod tests {
                 authority: String::new(),
                 roles: Vec::new(),
             }),
-            pv_request: Some(Arc::new(PvField::Structure(req))),
+            pv_request: Some(PvField::Structure(req).into()),
             log: Default::default(),
         };
 
@@ -2096,7 +2096,7 @@ mod tests {
                 authority: String::new(),
                 roles: Vec::new(),
             }),
-            pv_request: Some(Arc::new(PvField::Structure(req))),
+            pv_request: Some(PvField::Structure(req).into()),
             log: Default::default(),
         };
 
@@ -2221,7 +2221,7 @@ mod tests {
                 authority: String::new(),
                 roles: Vec::new(),
             }),
-            pv_request: Some(Arc::new(PvField::Structure(req))),
+            pv_request: Some(PvField::Structure(req).into()),
             log: Default::default(),
         };
         let checked = AccessGate::open()
@@ -2327,7 +2327,7 @@ mod tests {
                 authority: String::new(),
                 roles: Vec::new(),
             }),
-            pv_request: Some(Arc::new(PvField::Structure(req))),
+            pv_request: Some(PvField::Structure(req).into()),
             log: Default::default(),
         };
 
@@ -2435,7 +2435,7 @@ mod tests {
                         roles: Vec::new(),
                     },
                 ),
-                pv_request: Some(Arc::new(PvField::Structure(req))),
+                pv_request: Some(PvField::Structure(req).into()),
                 log: Default::default(),
             };
             let checked = AccessGate::open()

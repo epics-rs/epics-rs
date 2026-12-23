@@ -26,7 +26,7 @@ use std::time::Duration;
 use epics_base_rs::runtime::task;
 use hsc1_mock::Hsc1;
 use optics_rs::snl::xia_slit::xia_slit;
-use rig::{Rig, eventually, f64_of, put, quiet, string_of};
+use rig::{Rig, eventually, loaded, put_hsc, quiet, s, said, settled, v};
 
 const HV: &[&str] = &["H-1", "V-1"];
 const IDS: &[(&str, &str)] = &[("T:hsc1:hID", "H-1"), ("T:hsc1:vID", "V-1")];
@@ -48,18 +48,6 @@ fn h1(hsc: &Hsc1) {
     });
 }
 
-fn v(rig: &Rig, pv: &str) -> f64 {
-    f64_of(&rig.db, &format!("T:hsc1:{pv}"))
-}
-
-fn s(rig: &Rig, pv: &str) -> String {
-    string_of(&rig.db, &format!("T:hsc1:{pv}"))
-}
-
-async fn put_hsc(rig: &Rig, pv: &str, value: &str) {
-    put(&rig.db, &format!("T:hsc1:{pv}"), value).await;
-}
-
 /// Wait for init to send its last command, then give a command that should
 /// not follow the time to show.
 async fn booted(rig: &Rig) {
@@ -70,44 +58,6 @@ async fn booted(rig: &Rig) {
         rig.hsc.seen()
     );
     quiet().await;
-}
-
-/// Wait until `new_H_RB` (`new_V_RB`) has loaded the axis's targets from
-/// init's readbacks. It runs only once the reply FIFO is empty and loads
-/// the `gap` (width, height) last, so the axis's blades must not both be
-/// at the origin.
-async fn loaded(rig: &Rig, gap: &str) {
-    let rb = format!("{gap}RB");
-    let pair = || (v(rig, gap), v(rig, &rb));
-    assert!(
-        eventually(|| {
-            let (g, rb) = pair();
-            rb != 0.0 && g == rb
-        })
-        .await,
-        "{gap}, {rb} {:?}",
-        pair()
-    );
-}
-
-/// Wait until every pv in `want` reads its value: the program puts what a
-/// reply says at no fixed time after the command.
-async fn settled(rig: &Rig, want: &[(&str, f64)]) {
-    let got = || {
-        want.iter()
-            .map(|&(pv, _)| (pv, v(rig, pv)))
-            .collect::<Vec<_>>()
-    };
-    assert!(eventually(|| got() == want).await, "{:?}", got());
-}
-
-/// Wait until errMsg reads `msg`.
-async fn said(rig: &Rig, msg: &str) {
-    assert!(
-        eventually(|| s(rig, "errMsg") == msg).await,
-        "errMsg {:?}",
-        s(rig, "errMsg")
-    );
 }
 
 /// The program on H-1 / V-1 ([`h1`], then `setup`) after init has loaded
@@ -145,9 +95,21 @@ async fn sent(rig: &Rig, prefix: &str) {
     quiet().await;
 }
 
+/// The program sent the move `mv`, then `!ALL P` until it read the axis
+/// done, and nothing more. One `!ALL P` is enough, but the program reads no
+/// reply to one that finds SEVR still set from the read before, as in C.
+async fn moved(rig: &Rig, mv: &str) {
+    settled(rig, &[("hBusy", 0.0), ("h_Busy", 0.0)]).await;
+    let cmds = after_boot(rig);
+    assert_eq!(cmds[..2], [mv, "!ALL P"]);
+    assert!(cmds[2..].iter().all(|c| c == "!ALL P"), "{cmds:?}");
+    quiet().await;
+    assert_eq!(after_boot(rig), cmds);
+}
+
 #[epics_base_rs::epics_test]
 async fn init_reads_the_registers_and_sets_the_limits() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     let rig = boot(|hsc| {
@@ -218,7 +180,7 @@ async fn refused(hid: &str, vid: &str, msg: &str) {
 
 #[epics_base_rs::epics_test]
 async fn the_same_id_for_both_axes_is_refused() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     refused("H-1", "H-1", "H & V IDs must be different").await;
@@ -226,7 +188,7 @@ async fn the_same_id_for_both_axes_is_refused() {
 
 #[epics_base_rs::epics_test]
 async fn an_h_id_that_is_not_an_hsc_id_is_refused() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     refused("Q", "V-1", "H ID not a valid HSC ID").await;
@@ -234,7 +196,7 @@ async fn an_h_id_that_is_not_an_hsc_id_is_refused() {
 
 #[epics_base_rs::epics_test]
 async fn an_empty_v_id_is_refused() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     refused("H-1", "", "define V ID string").await;
@@ -243,7 +205,7 @@ async fn an_empty_v_id_is_refused() {
 /// xia_slit takes the bare serial-number form, which xiahsc refuses.
 #[epics_base_rs::epics_test]
 async fn a_bare_serial_number_id_is_taken() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     let rig = rig::start(
@@ -266,13 +228,12 @@ async fn a_bare_serial_number_id_is_taken() {
 }
 
 #[epics_base_rs::epics_test]
-async fn a_left_blade_move_sends_both_blades_and_polls_once() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+async fn a_left_blade_move_sends_both_blades_and_polls_until_done() {
+    if rig::rerun() {
         return;
     }
     let rig = boot(|_| {}).await;
     put_hsc(&rig, "l", "1.5").await;
-    sent(&rig, "!H-1 M ").await;
     settled(
         &rig,
         &[
@@ -280,20 +241,18 @@ async fn a_left_blade_move_sends_both_blades_and_polls_once() {
             ("rRB", 2.0),
             ("width", 3.5),
             ("h0", 0.25),
-            ("hBusy", 0.0),
-            ("h_Busy", 0.0),
             ("error", 0.0),
         ],
     )
     .await;
-    assert_eq!(after_boot(&rig), ["!H-1 M 1400 1600", "!ALL P"]);
+    moved(&rig, "!H-1 M 1400 1600").await;
     assert_eq!(s(&rig, "errMsg"), "no error");
 }
 
 /// hOrient right-left swaps which motor is the left blade.
 #[epics_base_rs::epics_test]
 async fn a_right_left_axis_swaps_the_blades() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     let rig = rig::start(
@@ -319,7 +278,7 @@ async fn a_right_left_axis_swaps_the_blades() {
 
 #[epics_base_rs::epics_test]
 async fn a_width_move_opens_both_blades_about_the_center() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     let rig = boot(|_| {}).await;
@@ -334,24 +293,26 @@ async fn a_width_move_opens_both_blades_about_the_center() {
 /// back and sends nothing.
 #[epics_base_rs::epics_test]
 async fn a_move_past_the_soft_limit_is_refused() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     let rig = boot(|hsc| hsc.set("H-1", |m| m.outer = 4000)).await;
     assert_eq!(v(&rig, "l.HOPR"), 8.0);
     put_hsc(&rig, "l", "9").await;
     assert!(eventually(|| v(&rig, "error") == 15.0).await);
+    settled(
+        &rig,
+        &[
+            ("l", 1.0),
+            ("width", 3.0),
+            ("h0", 0.5),
+            ("h_Busy", 0.0),
+            ("hBusy", 0.0),
+        ],
+    )
+    .await;
+    said(&rig, "H soft limits exceeded").await;
     quiet().await;
-    for (pv, c) in [
-        ("l", 1.0),
-        ("width", 3.0),
-        ("h0", 0.5),
-        ("h_Busy", 0.0),
-        ("hBusy", 0.0),
-    ] {
-        assert_eq!(v(&rig, pv), c, "{pv}");
-    }
-    assert_eq!(s(&rig, "errMsg"), "H soft limits exceeded");
     assert_eq!(rig.hsc.seen(), BOOT_SEEN);
 }
 
@@ -381,7 +342,7 @@ async fn locate_reply(reply: &str, error: f64, msg: &str, h_busy: f64, l_rb: f64
 
 #[epics_base_rs::epics_test]
 async fn an_error_reply_shows_the_controller_message() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     locate_reply("%H-1 ERROR; 6", 6.0, "Value Out of Range", 0.0, 1.0, 2.0).await;
@@ -390,7 +351,7 @@ async fn an_error_reply_shows_the_controller_message() {
 /// `sscanf(word3, "%d")` stops at the `;`.
 #[epics_base_rs::epics_test]
 async fn an_error_code_followed_by_a_semicolon_scans() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     locate_reply("%H-1 ERROR; 6;", 6.0, "Value Out of Range", 0.0, 1.0, 2.0).await;
@@ -398,7 +359,7 @@ async fn an_error_code_followed_by_a_semicolon_scans() {
 
 #[epics_base_rs::epics_test]
 async fn an_error_reply_without_a_code_is_unknown() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     locate_reply("%V-1 ERROR;", 16.0, "V-1: unknown error", 0.0, 1.0, 2.0).await;
@@ -410,7 +371,7 @@ async fn an_error_reply_without_a_code_is_unknown() {
 /// `errMsg` for an id of 25 characters or more.
 #[epics_base_rs::epics_test]
 async fn an_unknown_error_from_a_long_id_fits_the_message() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     locate_reply(
@@ -428,7 +389,7 @@ async fn an_unknown_error_from_a_long_id_fits_the_message() {
 /// `hscErrors[0]`.
 #[epics_base_rs::epics_test]
 async fn an_error_code_that_does_not_scan_keeps_the_last_error() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     locate_reply("%H-1 ERROR; x", 0.0, "Missing Command", 0.0, 1.0, 2.0).await;
@@ -436,7 +397,7 @@ async fn an_error_code_that_does_not_scan_keeps_the_last_error() {
 
 #[epics_base_rs::epics_test]
 async fn the_last_error_code_shows_its_message() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     locate_reply(
@@ -453,7 +414,7 @@ async fn the_last_error_code_shows_its_message() {
 /// C defect fixed: C indexed the 14-entry `hscErrors` with any code.
 #[epics_base_rs::epics_test]
 async fn an_error_code_past_the_table_is_unknown() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     locate_reply("%H-1 ERROR; 14", 14.0, "H-1: unknown error", 0.0, 1.0, 2.0).await;
@@ -462,7 +423,7 @@ async fn an_error_code_past_the_table_is_unknown() {
 /// The id is cut to 24 characters on this path as on the codeless one.
 #[epics_base_rs::epics_test]
 async fn a_long_id_with_a_code_past_the_table_fits_the_message() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     locate_reply(
@@ -479,7 +440,7 @@ async fn a_long_id_with_a_code_past_the_table_fits_the_message() {
 /// C defect fixed: C indexed `hscErrors` with a negative code.
 #[epics_base_rs::epics_test]
 async fn a_negative_error_code_is_unknown() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     locate_reply("%H-1 ERROR; -1", -1.0, "H-1: unknown error", 0.0, 1.0, 2.0).await;
@@ -490,7 +451,7 @@ async fn a_negative_error_code_is_unknown() {
 /// C defect fixed: C indexed `hscErrors` with that stale 15.
 #[epics_base_rs::epics_test]
 async fn an_error_code_that_does_not_scan_after_a_refusal_is_unknown() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     let rig = boot(|hsc| hsc.set("H-1", |m| m.outer = 4000)).await;
@@ -506,7 +467,7 @@ async fn an_error_code_that_does_not_scan_after_a_refusal_is_unknown() {
 
 #[epics_base_rs::epics_test]
 async fn a_busy_reply_sets_the_axis_busy() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     locate_reply("%H-1 BUSY;", 0.0, "no error", 1.0, 1.0, 2.0).await;
@@ -515,7 +476,7 @@ async fn a_busy_reply_sets_the_axis_busy() {
 /// Five words with `OK` second are a position report.
 #[epics_base_rs::epics_test]
 async fn an_ok_reply_with_two_numbers_is_a_position() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     locate_reply("%H-1 OK 2000 2400 x", 0.0, "no error", 0.0, 3.0, 4.0).await;
@@ -523,7 +484,7 @@ async fn an_ok_reply_with_two_numbers_is_a_position() {
 
 #[epics_base_rs::epics_test]
 async fn a_position_number_scans_up_to_its_first_letter() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     locate_reply("%H-1 OK 2000abc 2400 x", 0.0, "no error", 0.0, 3.0, 4.0).await;
@@ -531,7 +492,7 @@ async fn a_position_number_scans_up_to_its_first_letter() {
 
 #[epics_base_rs::epics_test]
 async fn a_done_position_scans_up_to_its_semicolon() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     locate_reply("%H-1 1600; 2000 DONE;", 0.0, "no error", 0.0, 2.0, 3.0).await;
@@ -540,7 +501,7 @@ async fn a_done_position_scans_up_to_its_semicolon() {
 /// `pos_a` keeps 400, V-1's last `DONE`, so lRB is (400 - 800) / 400.
 #[epics_base_rs::epics_test]
 async fn a_done_whose_first_number_does_not_scan_keeps_the_stale_one() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     locate_reply("%H-1 x 2000 DONE;", 0.0, "no error", 0.0, -1.0, 3.0).await;
@@ -548,7 +509,7 @@ async fn a_done_whose_first_number_does_not_scan_keeps_the_stale_one() {
 
 #[epics_base_rs::epics_test]
 async fn a_reply_it_does_not_understand_changes_nothing() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     locate_reply("%H-1 WHAT", 0.0, "no error", 0.0, 1.0, 2.0).await;
@@ -557,7 +518,7 @@ async fn a_reply_it_does_not_understand_changes_nothing() {
 /// `%s` splits on C white space only, so the reply is one word.
 #[epics_base_rs::epics_test]
 async fn a_no_break_space_does_not_split_words() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     locate_reply("%H-1\u{a0}BUSY;", 0.0, "no error", 0.0, 1.0, 2.0).await;
@@ -569,7 +530,7 @@ async fn a_no_break_space_does_not_split_words() {
 /// (1700 - 800) / 400. The move itself polls busy.
 #[epics_base_rs::epics_test]
 async fn a_queued_done_for_the_moving_axis_is_processed() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     let rig = boot(|_| {}).await;
@@ -588,12 +549,13 @@ async fn a_queued_done_for_the_moving_axis_is_processed() {
         ],
     )
     .await;
+    assert!(eventually(|| after_boot(&rig).len() >= 2).await);
     assert_eq!(after_boot(&rig)[..2], ["!H-1 M 1400 1600", "!ALL P"]);
 }
 
 #[epics_base_rs::epics_test]
 async fn stop_kills_every_axis() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     let rig = boot(|_| {}).await;
@@ -605,7 +567,7 @@ async fn stop_kills_every_axis() {
 /// `0 I` sets both motors of every module to their origin.
 #[epics_base_rs::epics_test]
 async fn calibrate_zeroes_every_axis() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     let rig = boot(|_| {}).await;
@@ -624,7 +586,7 @@ async fn calibrate_zeroes_every_axis() {
 /// program sees it.
 #[epics_base_rs::epics_test]
 async fn an_origin_reply_scans_up_to_its_semicolon() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     let rig = boot(|hsc| hsc.reply_to("!H-1 R 2", "%H-1 OK 600;")).await;
@@ -639,9 +601,8 @@ async fn an_origin_reply_scans_up_to_its_semicolon() {
         assert_eq!(v(&rig, pv), c, "{pv}");
     }
     put_hsc(&rig, "l", "-1.1").await;
-    sent(&rig, "!H-1 M ").await;
     settled(&rig, &[("l", -1.0), ("lRB", -1.0)]).await;
-    assert_eq!(after_boot(&rig), ["!H-1 M 200 1600", "!ALL P"]);
+    moved(&rig, "!H-1 M 200 1600").await;
     assert_eq!(v(&rig, "error"), 0.0);
     assert_eq!(s(&rig, "errMsg"), "no error");
 }
@@ -653,7 +614,7 @@ async fn an_origin_reply_scans_up_to_its_semicolon() {
 /// the record's DRVH of 10.
 #[epics_base_rs::epics_test]
 async fn an_origin_reply_that_does_not_scan_keeps_the_template_limits() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     let rig = boot(|hsc| {
@@ -677,9 +638,8 @@ async fn an_origin_reply_that_does_not_scan_keeps_the_template_limits() {
     }
     assert_eq!(s(&rig, "errMsg"), "no error");
     put_hsc(&rig, "r", "15").await;
-    sent(&rig, "!H-1 M ").await;
     settled(&rig, &[("r", 10.0), ("rRB", 10.0)]).await;
-    assert_eq!(after_boot(&rig), ["!H-1 M 1200 4400", "!ALL P"]);
+    moved(&rig, "!H-1 M 1200 4400").await;
     assert_eq!(v(&rig, "error"), 0.0);
 }
 
@@ -712,7 +672,7 @@ async fn fifo(n: usize) -> Rig {
 
 #[epics_base_rs::epics_test]
 async fn one_reply_short_of_the_fifo_size_is_read_in_full() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     let rig = fifo(39).await;
@@ -727,7 +687,7 @@ async fn one_reply_short_of_the_fifo_size_is_read_in_full() {
 /// FIFO looks empty and no reply is processed.
 #[epics_base_rs::epics_test]
 async fn fifo_size_replies_are_all_lost() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     let rig = fifo(40).await;
@@ -756,11 +716,11 @@ async fn locate(rig: &Rig) {
 /// controller kept "no error".
 #[epics_base_rs::epics_test]
 async fn a_third_locate_without_a_reply_is_a_comm_error() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
-    let rig = boot(|_| {}).await;
-    rig.hsc.set_silent(true);
+    let mut rig = boot(|_| {}).await;
+    rig.silence();
     locate(&rig).await;
     locate(&rig).await;
     quiet().await;
@@ -781,11 +741,11 @@ async fn a_third_locate_without_a_reply_is_a_comm_error() {
 /// C defect fixed: C kept both busy and polled every 0.2 s.
 #[epics_base_rs::epics_test]
 async fn a_comm_error_releases_a_moving_axis() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
-    let rig = boot(|_| {}).await;
-    rig.hsc.set_silent(true);
+    let mut rig = boot(|_| {}).await;
+    rig.silence();
     put_hsc(&rig, "l", "1.5").await;
     sent(&rig, "!H-1 M ").await;
     let state = || {
@@ -824,34 +784,36 @@ async fn a_controller_silent_from_boot_is_a_comm_error() {
     .await;
     booted(&rig).await;
     assert_eq!(rig.hsc.seen(), BOOT_SEEN);
-    for (pv, c) in [
-        ("error", 18.0),
-        ("hBusy", 0.0),
-        ("l.LOPR", -1.0),
-        ("l.HOPR", 10.0),
-    ] {
-        assert_eq!(v(&rig, pv), c, "{pv}");
-    }
-    assert_eq!(s(&rig, "errMsg"), "communications error");
+    settled(
+        &rig,
+        &[
+            ("error", 18.0),
+            ("hBusy", 0.0),
+            ("l.LOPR", -1.0),
+            ("l.HOPR", 10.0),
+        ],
+    )
+    .await;
+    said(&rig, "communications error").await;
 }
 
 /// One reply after the error clears it through the reply's `if (error)`.
 #[epics_base_rs::epics_test]
 async fn one_reply_clears_a_comm_error() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
-    let rig = boot(|_| {}).await;
-    rig.hsc.set_silent(true);
+    let mut rig = boot(|_| {}).await;
+    rig.silence();
     for _ in 0..3 {
         locate(&rig).await;
     }
     assert!(eventually(|| v(&rig, "error") == 18.0).await);
     rig.hsc.reply_to("!ALL P", "%H-1 1600 2000 DONE;");
-    rig.hsc.set_silent(false);
+    rig.answer().await;
     locate(&rig).await;
     settled(&rig, &[("error", 0.0), ("lRB", 2.0), ("rRB", 3.0)]).await;
-    assert_eq!(s(&rig, "errMsg"), "no error");
+    said(&rig, "no error").await;
 }
 
 /// A locate after the H blades went to `l`, `r`.
@@ -887,7 +849,7 @@ async fn h_read(rig: &Rig, l: f64, r: f64, l_rb: f64) {
 /// xia_slit.st:281-284).
 #[epics_base_rs::epics_test]
 async fn a_late_readback_echo_leaves_the_locate_at_its_reading() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     let rig = boot(|_| {}).await;
@@ -907,7 +869,7 @@ async fn a_late_readback_echo_leaves_the_locate_at_its_reading() {
 /// locate, as in C.
 #[epics_base_rs::epics_test]
 async fn a_readback_put_inside_a_locate_is_dropped() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     let rig = boot(|_| {}).await;

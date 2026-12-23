@@ -32,11 +32,9 @@
 //!   `ifindex`, broadcast/netmask info, and multicast capability.
 //!   Used by every UDP search/beacon path to plan per-NIC fanout.
 //!
-//! * `async_udp_v4` — cross-platform async UDP socket with
-//!   per-NIC TX/RX accuracy. On Unix (Linux + macOS) we use a single
-//!   wildcard socket plus `IP_PKTINFO` cmsg (pvxs convention); on
-//!   Windows we use a `Vec` of per-NIC bound sockets (libca
-//!   convention). Both paths expose the same `AsyncUdpV4` surface.
+//! * `async_udp_v4` — cross-platform async UDP sockets: one per NIC on
+//!   a fixed port, or one wildcard socket plus per-NIC fanout senders on
+//!   an ephemeral port.
 
 use std::net::Ipv4Addr;
 
@@ -89,8 +87,8 @@ pub use fanout::{PortOrigin, PortUse, bind_falls_back, bind_fanout, port_held};
 pub use iface_v4::{IfaceV4, broadcast_addrs, local_addr};
 pub use mcast_prep::{McastSocket, mcast_prep_v4, mcast_prep_v6};
 pub use search_udp::{
-    COLLECTOR_WAKE, CollectedDatagram, CollectorUdpSocket, SearchDatagram, SearchUdpSocket,
-    SearchUdpSocketV6,
+    COLLECTOR_WAKE, CollectedDatagram, CollectorUdpSocket, Membership, SearchDatagram,
+    SearchUdpSocket, SearchUdpSocketV6, mcast_prep_v4_on,
 };
 
 #[cfg(tokio_backend)]
@@ -98,6 +96,9 @@ pub use async_udp_v4::{
     AsyncUdpV4, RecvMeta, enable_so_rxq_ovfl_for_socket, recv_from_with_drop_count_socket,
 };
 #[cfg(not(epics_embedded_target))]
-pub use iface_map::{ExternalIface, IfaceInfo, IfaceMap, all_external};
+pub use iface_map::{
+    ExternalAddr, ExternalIface, IfaceInfo, IfaceMap, all_external, external_addrs, iface_index,
+    iface_indexes,
+};
 #[cfg(not(epics_embedded_target))]
 pub use loopback_mcast::{deny_unjoined_multicast, enable_loopback_mcast};

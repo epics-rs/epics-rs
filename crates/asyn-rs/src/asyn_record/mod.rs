@@ -39,6 +39,7 @@ use epics_base_rs::server::record::{
 };
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 use epics_libcom_rs::runtime::background::{CallbackBody, CallbackCell};
+use epics_libcom_rs::runtime::epics_string::raw_from_escaped_into;
 
 use crate::drivers::option_parse::{is_option_key, option_key};
 use crate::error::{AsynError, AsynResult, AsynStatus};
@@ -306,82 +307,42 @@ pub(super) const TINP_SIZE: usize = 40;
 /// EOS whose escaped form exceeds 9 characters reaches the record truncated.
 pub(super) const EOS_SIZE: usize = 10;
 
-/// Decode a C-style backslash-escaped string into the raw bytes the
-/// driver layer expects. Mirrors EPICS base's `dbTranslateEscape`
-/// (`libCom/misc/dbTranslateEscape.c`) — supports the standard
-/// escape sequences `\r \n \t \\ \" \0` plus octal `\NNN`. Used by
-/// asynRecord OEOS/IEOS writes (C asynRecord.c:1965, :1974) and ASCII octet
-/// output (`:1489`) so a configured `\r\n` reaches the driver as the two
-/// raw bytes `0x0D 0x0A`, not the four-byte literal. Also used by the
-/// `asynOctetCmdResponse` factory to escape the literal command (C
-/// `initCmdBuffer`, devAsynOctet.c) once at build time.
-pub(crate) fn translate_escape(s: &str) -> Vec<u8> {
-    translate_escape_bytes(s.as_bytes())
-}
-
-/// Byte-oriented core of [`translate_escape`]. C `dbTranslateEscape`
-/// operates on a NUL-terminated C string regardless of encoding; the
-/// Hybrid octet output path (`asynRecord.c:1494`) feeds it the raw binary
-/// BOUT buffer, so the translator must accept arbitrary bytes.
-fn translate_escape_bytes(input: &[u8]) -> Vec<u8> {
+/// The bytes an octet output, a terminator or an `asynOctet*` command of the
+/// record layer spells: C `dbTranslateEscape`, which is
+/// `epicsStrnRawFromEscaped`.
+///
+/// Octal `\N`, `\NN`, `\NNN` is read as well. C read it up to base 7.0.4.1
+/// and since 7.0.5 (`c1152f94f`) reads `\015` as a NUL, `1` and `5`; databases
+/// written for either go on working.
+pub(crate) fn translate_escape(input: impl AsRef<[u8]>) -> Vec<u8> {
+    let input = input.as_ref();
     let mut out = Vec::with_capacity(input.len());
     translate_escape_into(input, &mut out);
     out
 }
 
-/// [`translate_escape_bytes`] appending to `out`, whose capacity it reuses.
+/// [`translate_escape`] appending to `out`, whose capacity it reuses.
 fn translate_escape_into(input: &[u8], out: &mut Vec<u8>) {
-    let mut chars = input.iter().copied().peekable();
-    while let Some(c) = chars.next() {
-        if c != b'\\' {
-            out.push(c);
+    // C takes a string, so a NUL ends it.
+    let mut rest = input.split(|&b| b == 0).next().unwrap_or_default();
+    let mut at = 0;
+    while let Some(i) = rest[at..].iter().position(|&b| b == b'\\') {
+        let escape = at + i;
+        let digits = rest[escape + 1..]
+            .iter()
+            .take(3)
+            .take_while(|b| matches!(b, b'0'..=b'7'));
+        let (len, value) = digits.fold((0, 0u32), |(n, v), d| (n + 1, v * 8 + u32::from(d - b'0')));
+        if len == 0 {
+            at = (escape + 2).min(rest.len());
             continue;
         }
-        let Some(next) = chars.next() else {
-            // dangling backslash at end of input → pass through, C
-            // `dbTranslateEscape` returns input length on incomplete
-            // escape so we match (push the literal `\`).
-            out.push(b'\\');
-            break;
-        };
-        let decoded = match next {
-            b'r' => 0x0D,
-            b'n' => 0x0A,
-            b't' => 0x09,
-            b'\\' => b'\\',
-            b'"' => b'"',
-            b'\'' => b'\'',
-            b'0'..=b'7' => {
-                // Octal escape `\N`, `\NN`, `\NNN` — C `dbTranslateEscape`
-                // consumes up to three octal digits. `\0` with no further
-                // digits still decodes to NUL.
-                let mut val = u32::from(next - b'0');
-                for _ in 0..2 {
-                    match chars.peek() {
-                        Some(&d) if (b'0'..=b'7').contains(&d) => {
-                            val = val * 8 + u32::from(d - b'0');
-                            chars.next();
-                        }
-                        _ => break,
-                    }
-                }
-                out.push((val & 0xFF) as u8);
-                continue;
-            }
-            b'a' => 0x07,
-            b'b' => 0x08,
-            b'f' => 0x0C,
-            b'v' => 0x0B,
-            other => {
-                // Unknown escape — pass through literally (C does the
-                // same for unrecognized backslash sequences).
-                out.push(b'\\');
-                out.push(other);
-                continue;
-            }
-        };
-        out.push(decoded);
+        raw_from_escaped_into(&rest[..escape], out);
+        out.push(value as u8);
+        rest = &rest[escape + 1 + len..];
+        at = 0;
     }
+    raw_from_escaped_into(rest, out);
 }
 
 /// Resolve an asynRecord `TFIL` string to its trace sink, C-faithful per
@@ -2535,12 +2496,12 @@ fn read_options(port: &mut dyn PortCalls, user: &SpecialUser) -> HashMap<String,
 ///
 /// C seeds both buffers to `""` and overwrites one only when its get succeeds
 /// with a non-empty EOS. The escaping is `epicsStrSnPrintEscaped` into an
-/// [`EOS_SIZE`]-byte buffer, the inverse of the put's `translate_escape`.
+/// [`EOS_SIZE`]-byte buffer, the inverse of the put's [`translate_escape`].
 fn read_eos(port: &mut dyn PortCalls, user: &SpecialUser) -> (String, String) {
     let mut read = |mut op| match port.call(&mut op, user.user()) {
         Ok(RequestResult {
             data: Some(bytes), ..
-        }) if !bytes.is_empty() => crate::escape::escaped_from_raw(&bytes, EOS_SIZE),
+        }) if !bytes.is_empty() => crate::escape::eos_text(&bytes, EOS_SIZE),
         Ok(_) | Err(_) => String::new(),
     };
     let ieos = read(RequestOp::GetInputEos);
@@ -3604,7 +3565,7 @@ impl AsynRecord {
 
     /// C `registerInterrupts`' report of its failure (asynRecord.c:617-653).
     fn report_register_refusal(&mut self, refusal: RegisterRefusal) {
-        println!("{}", self.register_refusal_line(refusal));
+        epics_libcom_rs::stdout_println!("{}", self.register_refusal_line(refusal));
     }
 
     fn register_refusal_line(&mut self, refusal: RegisterRefusal) -> String {
@@ -4192,14 +4153,7 @@ impl AsynRecord {
         payload.clear();
         match self.ofmt {
             ASYN_FMT_BINARY => extend_head(payload, &self.bout, self.nowt, self.omax),
-            ASYN_FMT_HYBRID => {
-                let end = self
-                    .bout
-                    .iter()
-                    .position(|&b| b == 0)
-                    .unwrap_or(self.bout.len());
-                translate_escape_into(&self.bout[..end], payload);
-            }
+            ASYN_FMT_HYBRID => translate_escape_into(&self.bout, payload),
             _ => translate_escape_into(self.aout.as_bytes(), payload),
         }
         payload.truncate(self.omax.max(0) as usize);
@@ -10725,37 +10679,135 @@ mod tests {
         assert!(rec.field_list().len() > 3);
     }
 
-    /// C parity for `dbTranslateEscape` (epics-base
-    /// `libCom/misc/dbTranslateEscape.c`). asynRecord stores OEOS/IEOS
-    /// as a backslash-escaped DB field and the device-support layer
-    /// MUST decode it before handing off to `pasynOctet->setInputEos`
-    /// — otherwise a "\r\n" record string sends four literal bytes
-    /// instead of the two-byte terminator.
+    /// One case per escape of C `epicsStrnRawFromEscaped` and per edge of it.
     #[test]
-    fn test_translate_escape_standard_sequences() {
-        assert_eq!(translate_escape("\\r\\n"), vec![0x0D, 0x0A]);
-        assert_eq!(translate_escape("\\t"), vec![0x09]);
-        assert_eq!(translate_escape("\\\\"), vec![b'\\']);
-        assert_eq!(translate_escape("\\0"), vec![0x00]);
-        assert_eq!(translate_escape("abc"), vec![b'a', b'b', b'c']);
-        // Pass-through for unknown escapes (matches C dbTranslateEscape).
-        assert_eq!(translate_escape("\\x"), vec![b'\\', b'x']);
-        // Dangling backslash passes through.
-        assert_eq!(translate_escape("a\\"), vec![b'a', b'\\']);
+    fn translate_escape_reads_each_escape_as_c_does() {
+        for (text, want) in [
+            (r"abc", &b"abc"[..]),
+            (r"\a\b\f\n\r\t\v", b"\x07\x08\x0c\n\r\t\x0b"),
+            (r#"\\\'\""#, br#"\'""#),
+            (r"\0", b"\0"),
+            (r"a\0b", b"a\0b"),
+            // Two hex digits at most, either case.
+            (r"\x4", b"\x04"),
+            (r"\x41", b"A"),
+            (r"\x414", b"A4"),
+            (r"\xfF", b"\xff"),
+            (r"\x02Q\x03", b"\x02Q\x03"),
+            // No hex digit: nothing, and the next character is read afresh.
+            (r"\xg", b"g"),
+            (r"\x", b""),
+            (r"\x\n", b"\n"),
+            (r"\x4\n", b"\x04\n"),
+            // Not an escape: the character itself. `8` is not octal.
+            (r"\q", b"q"),
+            (r"\8", b"8"),
+            (r"\\x41", br"\x41"),
+            // Nothing after the backslash.
+            (r"a\", b"a"),
+            ("a\0b", b"a"),
+            ("a\\\0b", b"a"),
+        ] {
+            assert_eq!(translate_escape(text), want, "{text:?}");
+        }
+        assert_eq!(translate_escape(b"\xb0\\x43\xff"), b"\xb0C\xff");
     }
 
     #[test]
-    fn test_translate_escape_octal() {
-        // C dbTranslateEscape decodes octal \N, \NN, \NNN.
-        assert_eq!(translate_escape("\\033"), vec![0x1B]); // ESC
-        assert_eq!(translate_escape("\\7"), vec![0x07]); // BEL, one digit
-        assert_eq!(translate_escape("\\101"), vec![b'A']); // 0o101 == 65
-        // Octal escape followed by a non-octal byte stops the run.
-        assert_eq!(translate_escape("\\0119"), vec![0x09, b'9']);
-        // \0 with no further digits still decodes to NUL.
-        assert_eq!(translate_escape("\\0"), vec![0x00]);
-        // A terminator built from two octal escapes (e.g. CR LF).
-        assert_eq!(translate_escape("\\015\\012"), vec![0x0D, 0x0A]);
+    fn translate_escape_reads_octal() {
+        for (text, want) in [
+            (r"\7", &b"\x07"[..]),
+            (r"\15", b"\r"),
+            (r"\033", b"\x1b"),
+            (r"\101", b"A"),
+            (r"\015\012", b"\r\n"),
+            // Three digits at most, and `8` and `9` end it.
+            (r"\0159", b"\r9"),
+            (r"\0119", b"\t9"),
+            (r"\01", b"\x01"),
+            (r"\377", b"\xff"),
+            (r"\400", b"\0"),
+            // Next to the escapes C reads.
+            (r"\\015", br"\015"),
+            (r"\x\015", b"\r"),
+            (r"\x4\015", b"\x04\r"),
+            (r"\r\012\x03", b"\r\n\x03"),
+        ] {
+            assert_eq!(translate_escape(text), want, "{text:?}");
+        }
+    }
+
+    /// C's drivers take a terminator of two bytes at most.
+    #[test]
+    fn a_shown_eos_put_back_is_the_same_eos() {
+        let shown = |eos: &[u8]| crate::escape::eos_text(eos, EOS_SIZE);
+        for a in 0..=u8::MAX {
+            assert_eq!(translate_escape(shown(&[a])), [a]);
+            for b in 0..=u8::MAX {
+                assert_eq!(translate_escape(shown(&[a, b])), [a, b]);
+            }
+        }
+        assert_eq!(shown(b"\r\0"), r"\r\0");
+        assert_eq!(shown(b"\x001"), r"\x001");
+        assert_eq!(shown(b"\x008"), r"\08");
+    }
+
+    /// What the field shows after the put is the driver's EOS, so putting that
+    /// text again must leave the driver's bytes as they are.
+    #[test]
+    fn an_eos_put_with_a_hex_escape_reaches_the_driver_as_its_byte() {
+        use crate::port::InterfaceMask;
+        use crate::port::{PortDriver, PortDriverBase, PortFlags};
+        use crate::runtime::{RuntimeConfig, create_port_runtime_unclaimed};
+
+        struct EosPort(PortDriverBase);
+        impl PortDriver for EosPort {
+            fn base(&self) -> &PortDriverBase {
+                &self.0
+            }
+            fn base_mut(&mut self) -> &mut PortDriverBase {
+                &mut self.0
+            }
+        }
+
+        let port_name = "eos_hex_escape";
+        let mut base = PortDriverBase::new(
+            port_name,
+            1,
+            PortFlags::default(),
+            InterfaceMask::OCTET_TRANSPORT,
+            InterfaceMask::OCTET,
+        );
+        base.install_octet_interpose(Box::new(crate::interpose::eos::EosInterpose::default()));
+        let (rt, jh) =
+            create_port_runtime_unclaimed(EosPort(base), RuntimeConfig::default()).unwrap();
+        std::mem::forget(jh);
+        let handle = rt.port_handle().clone();
+        register_port(port_name, handle.clone(), &crate::registry::open_owner()).unwrap();
+        std::mem::forget(rt);
+
+        let mut rec = AsynRecord::default();
+        rec.port = port_name.to_string();
+        rec.connect_device().unwrap();
+        for (put, eos, shown) in [
+            (r"\x03", &b"\x03"[..], r"\x03"),
+            (r"\x02\x03", b"\x02\x03", r"\x02\x03"),
+            (r"\015\012", b"\r\n", r"\r\n"),
+            (r"\x001", b"\x001", r"\x001"),
+            (r"\xg", b"g", "g"),
+        ] {
+            for text in [put, shown] {
+                rec.ieos = text.to_string();
+                rec.special("IEOS", true, &Default::default()).unwrap();
+                rec.oeos = text.to_string();
+                rec.special("OEOS", true, &Default::default()).unwrap();
+                assert_eq!(rec.errs, "", "{text}");
+                assert_eq!((&*rec.ieos, &*rec.oeos), (shown, shown), "{text}");
+                let user = || AsynUser::new(0);
+                assert_eq!(handle.get_input_eos_blocking(user()).unwrap(), eos);
+                assert_eq!(handle.get_output_eos_blocking(user()).unwrap(), eos);
+            }
+        }
     }
 
     #[test]
@@ -10780,6 +10832,12 @@ mod tests {
             vec![b'x', 0x09],
             "Hybrid must escape-translate the BOUT buffer"
         );
+        rec.bout = b"\\x02Q\\x03".to_vec();
+        assert_eq!(rec.octet_output_buffer(), b"\x02Q\x03");
+        rec.ofmt = ASYN_FMT_ASCII;
+        rec.aout = r"\x02Q\x03".to_string();
+        assert_eq!(rec.octet_output_buffer(), b"\x02Q\x03");
+        rec.ofmt = ASYN_FMT_HYBRID;
         // Hybrid stops at an interior NUL (C-string semantics).
         rec.bout = b"ab\0cd".to_vec();
         assert_eq!(rec.octet_output_buffer(), vec![b'a', b'b']);

@@ -72,6 +72,7 @@ const RAN: &str = "OWN_PROCESS_RAN";
 pub struct Child {
     name: String,
     cmd: Command,
+    captured: bool,
     marks: tempfile::NamedTempFile,
 }
 
@@ -90,25 +91,25 @@ impl Child {
     pub fn at(program: impl AsRef<OsStr>, name: &str) -> Self {
         let marks = tempfile::NamedTempFile::new().expect("a file for the run mark");
         let mut cmd = on_loopback(program);
-        // `--nocapture`: the parent holds the child's streams already, and a test
-        // that reads its own fds 1 and 2 needs `print!` to reach them.
-        cmd.args([
-            "--exact",
-            name,
-            "--include-ignored",
-            "--test-threads=1",
-            "--nocapture",
-        ])
-        .env(CHILD, name)
-        .env(RAN, marks.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        cmd.args(["--exact", name, "--include-ignored", "--test-threads=1"])
+            .env(CHILD, name)
+            .env(RAN, marks.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         Self {
             name: name.to_owned(),
             cmd,
+            captured: false,
             marks,
         }
+    }
+
+    /// Leaves libtest's capture on: what the test writes with `print!` and
+    /// `eprint!` comes back in libtest's report, on the child's stdout.
+    pub fn captured(mut self) -> Self {
+        self.captured = true;
+        self
     }
 
     /// The calling test, by the name libtest gives the thread it runs on.
@@ -130,8 +131,15 @@ impl Child {
     /// stream left piped that the test does not read stops the child once
     /// the pipe is full: read it, or set it to inherit or null first.
     pub fn spawn(mut self) -> Running {
+        // `--nocapture`: the parent holds the child's streams already, and a test
+        // that reads its own fds 1 and 2 needs `print!` to reach them.
         let process = self
             .cmd
+            .arg(if self.captured {
+                "--show-output"
+            } else {
+                "--nocapture"
+            })
             .spawn()
             .unwrap_or_else(|e| panic!("spawn the child for {}: {e}", self.name));
         Running {
@@ -553,6 +561,45 @@ pub unsafe fn install_loopback_env() {
         // SAFETY: the caller's.
         unsafe { std::env::set_var(key, value) };
     }
+}
+
+/// Set by [`end_what_this_process_starts`] and inherited by every process the
+/// test program starts, to a value of that test program alone.
+#[cfg(target_os = "linux")]
+const STARTED_BY: &str = "OWN_PROCESS_STARTED_BY";
+
+/// Kills what this process has started, and what that has started in turn,
+/// once this process is gone. No guard does that for a test that gets SIGKILL,
+/// nor for the child of a server that a guard kills.
+///
+/// # Safety
+///
+/// As for [`install_loopback_env`].
+#[cfg(target_os = "linux")]
+pub unsafe fn end_what_this_process_starts() {
+    use std::os::unix::process::CommandExt;
+
+    // `read` ends when this process does. `sleep` is for one that is slow to die.
+    const WATCH: &str = r#"read x
+        while left=$(grep -lszxF -- "$0" /proc/[0-9]*/environ); [ "$left" ]; do
+            for p in $left; do p=${p#/proc/}; kill -9 "${p%/environ}"; done
+            sleep 1
+        done"#;
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let this = format!("{}-{now}", std::process::id());
+    let watch = Command::new("/bin/sh")
+        .args(["-c", WATCH, &format!("{STARTED_BY}={this}")])
+        .env_remove(STARTED_BY)
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start /bin/sh");
+    // Its stdin stays open.
+    std::mem::forget(watch);
+    // SAFETY: the caller's.
+    unsafe { std::env::set_var(STARTED_BY, this) };
 }
 
 /// [`rerun_with_env`] with no variable of its own: the child's EPICS network
@@ -1552,6 +1599,28 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn what_a_process_started_ends_with_it() {
+        use std::io::{BufRead, Read};
+
+        if is_child() {
+            let script = "(trap '' TERM HUP; echo started; sleep 60; echo stayed) & wait";
+            let mut shell = Command::new("/bin/sh");
+            shell.args(["-c", script]).status().unwrap();
+            return;
+        }
+        let mut running = Child::of_this_test().spawn();
+        let mut stdout = std::io::BufReader::new(running.stdout());
+        let mut said = String::new();
+        stdout.read_line(&mut said).unwrap();
+        assert_eq!(said, "started\n");
+        running.process().kill().unwrap();
+        // To the end of the last process that has it open.
+        stdout.read_to_string(&mut said).unwrap();
+        assert_eq!(said, "started\n");
+    }
+
+    #[test]
     #[should_panic(expected = "without the mark is_child leaves in the child")]
     fn the_output_of_a_child_that_ran_no_test_is_refused() {
         let _ = Child::new("tests::no_such_test").output();
@@ -1628,4 +1697,8 @@ mod tests {
 #[ctor::ctor(unsafe)]
 fn loopback_env() {
     unsafe { install_loopback_env() }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        end_what_this_process_starts()
+    }
 }

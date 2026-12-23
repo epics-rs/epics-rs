@@ -266,9 +266,9 @@ pub fn link_put_convert(
             return Ok(v);
         }
     }
-    let mut value = value.into_type(native);
+    let mut value = value;
     value.truncate(nelements);
-    Ok(value)
+    crate::server::record::put_convert(value, native).map_err(|e| e.to_string())
 }
 
 /// Whether an external OUT link will accept a staged write right now —
@@ -1255,6 +1255,35 @@ mod tests {
                 2
             ),
             Ok(EpicsValue::DoubleArray(vec![1.0, u64::MAX as f64].into()))
+        );
+    }
+
+    /// `putCharString`/`putUcharString` write one number per element; only a
+    /// `DBF_CHAR` channel, which a `$` name gives, takes the characters.
+    #[test]
+    fn link_put_convert_writes_a_number_per_char_to_a_string_channel() {
+        use crate::types::{DbFieldType as T, PvString};
+        let conv = |v, t, n| link_put_convert(b"RMT", v, t, n);
+        let chars = |b: &[u8]| EpicsValue::CharArray(b.to_vec().into());
+        let uchars = |b: &[u8]| EpicsValue::UCharArray(b.to_vec().into());
+        let strings =
+            |ts: &[&str]| EpicsValue::StringArray(ts.iter().map(|&t| PvString::from(t)).collect());
+        for (n, sent, signed, unsigned) in [
+            (4, &b"AB"[..], &["65", "66"][..], &["65", "66"][..]),
+            (4, &[65, 0, 200], &["65", "0", "-56"], &["65", "0", "200"]),
+            (2, b"ABC", &["65", "66"], &["65", "66"]),
+            (1, b"AB", &["65"], &["65"]),
+            (4, b"", &[], &[]),
+            (1, b"", &[], &[]),
+        ] {
+            assert_eq!(conv(chars(sent), T::String, n), Ok(strings(signed)));
+            assert_eq!(conv(uchars(sent), T::String, n), Ok(strings(unsigned)));
+            let cut = &sent[..sent.len().min(n as usize)];
+            assert_eq!(conv(chars(sent), T::Char, n), Ok(chars(cut)));
+        }
+        assert_eq!(
+            conv(EpicsValue::Char(200), T::String, 1),
+            Ok(EpicsValue::String("-56".into()))
         );
     }
 

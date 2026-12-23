@@ -104,7 +104,7 @@ pub use record_trait::{
 };
 pub(crate) use record_trait::{InitGetFailure, InitRead};
 pub(crate) use record_trait::{
-    SoftRead, SoftReading, StoredShape, analog_alarm_ladder, dbput_coerce_value_in,
+    SoftRead, SoftReading, StoredShape, analog_alarm_ladder, dbput_coerce_value_in, put_convert,
     put_string_precision, seed_trackers_from_val, served_element_size,
 };
 pub use scan::{ScanList, ScanType, SimModeScan};

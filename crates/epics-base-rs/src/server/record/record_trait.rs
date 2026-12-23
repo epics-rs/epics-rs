@@ -7711,7 +7711,7 @@ fn coerce_put_value_in_row<R: Record + ?Sized>(
 /// one number per element, where [`EpicsValue::into_type`] reads a CHAR array as
 /// one text.
 #[inline]
-fn put_convert(value: EpicsValue, target: DbFieldType) -> CaResult<EpicsValue> {
+pub(crate) fn put_convert(value: EpicsValue, target: DbFieldType) -> CaResult<EpicsValue> {
     if target == DbFieldType::String && matches!(value, EpicsValue::CharArray(_)) {
         return value.get_convert(target);
     }

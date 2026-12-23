@@ -728,6 +728,38 @@ mod with_another_run {
         assert!(said.contains(AT_EXIT), "{said}");
     }
 
+    #[cfg(tokio_backend)]
+    #[epics_base_rs::epics_test]
+    async fn an_ioc_refused_in_the_drain_of_another_waits_for_it() {
+        use shutdown_signal::{TerminateClaim, recv_claimed};
+        const TEST: &str = "an_ioc_refused_in_the_drain_of_another_waits_for_it";
+        if own_process::is_child() {
+            let (drains, mut draining) = tokio::sync::oneshot::channel();
+            let (drained, may_end) = tokio::sync::oneshot::channel::<()>();
+            let mut first = Box::pin(IocApplication::new().port(0).run(|_config| async {
+                let claim = TerminateClaim::new();
+                epics_base_rs::server::db_server::announce_serving("probe");
+                raise(libc::SIGTERM);
+                recv_claimed(&claim).await;
+                drains.send(()).unwrap();
+                may_end.await.unwrap();
+                Ok(())
+            }));
+            tokio::select! {
+                _ = &mut first => unreachable!("it drains"),
+                _ = &mut draining => {}
+            }
+            let mut refused = second();
+            assert!(!is_over(&mut refused).await, "the first drains");
+            drained.send(()).unwrap();
+            let ended = tokio::join!(first, refused);
+            unreachable!("the SIGTERM ends the first: {:?}", ended.1);
+        }
+        let name = format!("ioc_signal_exit::with_another_run::{TEST}");
+        let ended = own_process::Child::new(&name).output();
+        assert_eq!(ended.status.signal(), Some(libc::SIGTERM), "{ended:?}");
+    }
+
     /// A signal the application answered and outlived is no end of it, for
     /// which one refused would wait for good.
     #[cfg(tokio_backend)]

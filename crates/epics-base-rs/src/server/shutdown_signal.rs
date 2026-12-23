@@ -278,6 +278,7 @@ pub async fn recv_claimed(claim: &TerminateClaim) {
     caught::arrived(ShutdownSignal::Terminate, before).await;
     claim.answered.fetch_max(before + 1, Ordering::AcqRel);
     CLAIMED.fetch_max(before + 1, Ordering::AcqRel);
+    application_ends();
     RECEIVED.store(ShutdownSignal::Terminate.number(), Ordering::Release);
 }
 

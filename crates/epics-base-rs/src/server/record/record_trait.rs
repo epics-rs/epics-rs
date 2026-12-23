@@ -7543,7 +7543,10 @@ fn put_string_array_row<R: Record + ?Sized>(
     };
     match first {
         Some(first) => c_parse::put_string_element(field, numeric, &first.as_str_lossy()).map(Ok),
-        None => c_parse::put_string_elements(field, numeric, texts).map(Ok),
+        None => {
+            c_parse::put_string_elements_over(field, numeric, texts, || record.get_field(field))
+                .map(Ok)
+        }
     }
 }
 

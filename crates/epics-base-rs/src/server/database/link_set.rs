@@ -1146,6 +1146,12 @@ mod tests {
         assert_eq!(conv(s(""), T::Double, 1), Ok(EpicsValue::Double(0.0)));
         assert!(conv(s(""), T::Double, 3).is_err());
         assert!(conv(strings(&["1", "x"]), T::Long, 2).is_err());
+        // An element `putStringUlong` skips ends the conversion of none after it.
+        assert!(conv(strings(&["inf", "x"]), T::ULong, 2).is_err());
+        assert_eq!(
+            conv(strings(&["inf", "7"]), T::ULong, 2),
+            Ok(EpicsValue::ULongArray(vec![0, 7].into()))
+        );
         // Clamped before converting: the element past `nelements` is not read.
         assert_eq!(
             conv(strings(&["1", "2", "x"]), T::Long, 2),

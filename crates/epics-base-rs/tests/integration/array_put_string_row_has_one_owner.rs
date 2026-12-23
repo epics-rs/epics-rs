@@ -44,6 +44,7 @@ record(aai,      "EAI") { field(NELM, "3") field(FTVL, "ENUM") }
 record(aao,      "EAO") { field(NELM, "3") field(FTVL, "ENUM") }
 record(subArray, "ESA") { field(NELM, "3") field(MALM, "3") field(FTVL, "ENUM") }
 record(aSub,     "EAS") { field(FTA, "ENUM") field(NOA, "3") }
+record(waveform, "UWF") { field(NELM, "4") field(FTVL, "ULONG") }
 record(stringout,"SO")  { field(VAL, "2") field(OUT, "EWF.VAL NPP") }
 "#;
 
@@ -233,4 +234,32 @@ async fn a_text_out_link_to_an_enum_array_is_refused() {
     );
     assert_eq!(field_f64(&db, "EWF", "NORD"), 1.0);
     assert_eq!(db.get_pv("SO.SEVR").unwrap().to_f64(), Some(3.0));
+}
+
+/// `putStringUlong` (`dbConvert.c:1036-1067`) answers 0 without a store for a
+/// number outside `0..=UINT_MAX` with no leading digit, and goes on.
+#[epics_macros_rs::epics_test]
+async fn a_skipped_ulong_element_keeps_its_own_and_only_its_own_old_value() {
+    let db = build().await;
+    for rec in ["UWF", "HIS"] {
+        db.put_record_field_from_ca_no_notify(
+            rec,
+            "VAL",
+            EpicsValue::ULongArray(vec![1, 2, 3].into()),
+        )
+        .await
+        .unwrap();
+        caput_array(&db, rec, &["7", "nan", "9"]).await.unwrap();
+        assert_eq!(val(&db, rec), [7.0, 2.0, 9.0], "{rec}");
+        caput_array(&db, rec, &["inf", "abc"])
+            .await
+            .expect_err("a later element is refused all the same");
+        assert_eq!(val(&db, rec), [7.0, 2.0, 9.0], "{rec}");
+    }
+    caput_array(&db, "UWF", &["4", "-.5", "6", "-inf"])
+        .await
+        .unwrap();
+    assert_eq!(val(&db, "UWF"), [4.0, 2.0, 6.0, 0.0]);
+    caput(&db, "UWF", "nan").await.unwrap();
+    assert_eq!(val(&db, "UWF"), [4.0], "put_array_info saw one element");
 }

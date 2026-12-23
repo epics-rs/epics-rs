@@ -50,6 +50,11 @@ Start and stop
 - CA gateway `--supervised`: `quitFlag` ends the gateway and the supervisor starts the next one; `quitServerFlag`, SIGINT or SIGTERM end both. Change scripts that stop a supervised gateway with `quitFlag`.
 - dual-gateway-rs: an unknown or misspelt key in the TOML file stops the start. Correct it; the message names it.
 
+Autosave
+
+- Every set saves under the path of the last `set_savefile_path`, as in C, and no longer under the path that stood before its `create_*_set`. Where a script sets two paths, keep one and name the subfolder with `set_savefile_name`; otherwise a set's saves go where its restore line does not look.
+- Backups are named after the whole name of the save file, as in C: `auto.positionsB` and `auto.positions0`, where 0.38.2 wrote `auto.savB` and `auto.sav0`. Files named `*.sav` keep their names. A boot still finds the old backups if no other save file in the folder can have written them, but not on RTEMS. Change scripts that copy or delete backups.
+
 Puts
 
 - CA client and caput-rs: text that is no number is refused for a numeric PV, where 0 was stored and success reported; a number that does not fit the PV's CA type (3e9 to a LONG) is refused, where another number was stored. Scripts that relied on either must send a value that fits.
@@ -92,6 +97,7 @@ Command lines
 - pvalink: `PvaLink`'s writes, `PvaLinkRegistry::attach_link` and `detach_link`, and `PvaLink::scan_forward` take the `LinkSerial` of the link that asks, `put_out_*` its `LinkRef`; `ChannelLink` gains `link`, `PvaLinkError` gains `Removed`.
 - pvalink: `PvaLinkResolver::open_link_for_record`, `open_json_link_for_record`, `open_out_link` and `open_json_out_link` take the `LinkRef` of the link they attach.
 - pvalink: PVA links start to receive when the IOC is built. For a `PvDatabase` that neither `IocBuilder` nor `IocApplication` built, call `LinkSet::ioc_built` on the resolver `install_pvalink_resolver` returns.
+- autosave: `AutosaveStartupConfig::save_file_path` and `status_prefix` are removed: use `set_save_file_path` and `set_status_prefix` of its `settings`. `SaveEntry::array_fprintfs` is removed: leave the field out. `save_file::save_text` is removed: `value_to_save_str` returns its text.
 - procserv: `ChildSpec::args` and `ChildConfig::args` are `Vec<OsString>`; `ProcServError::ListenerBind` has `role`, `endpoint` and `source`; `sidecar::LogFile::new` takes the `LoggingConfig` and replaces `open`, `reopen` is no longer async, and `write_chunk` takes `&mut self`; `WelcomeCtx` has `log` in place of `log_path`, `info_message1` takes an `Option<LogLine>`, and `daemon::fork_and_go` returns a `Launcher` for `ProcServ::with_launcher`.
 
 ### Fixed
@@ -114,6 +120,16 @@ Command lines
 - saveData: it reads its file system, directory and base name, which it took for empty, so that it saved no scan. An extra PV that is an array of characters is saved whole.
 - saveData: an extra PV that is an array of strings is saved with its first string; it was saved empty.
 - autosave: a name that ends at its dot, such as `xxx:saveData_fileSystem.$`, is restored; nothing was, and the next save wrote empty values over the `.sav` file.
+- autosave: a write or an fsync that fails, as on a full disk, no longer replaces the last good save, request or `asVerify` file; the save is tried again.
+- autosave: a change or a trigger that comes while a set is being saved is in the next save; it was lost until the PV changed again.
+- autosave: a `.sav` the IOC may write in a folder closed to new files is saved; it never was. One that is a symbolic link stays a link and its target is written; another account's link in a folder like `/tmp` is refused, as in C. A replaced file keeps its owner, group, mode and access list.
+- autosave: a link at the name of a save file's temporary copy is removed and not followed. Whoever could write in the save folder could have an IOC run by root overwrite any file with it.
+- autosave: on RTEMS every save replaces the `.sav` and `.savB`; each was written once and never again.
+- autosave: a request file's `file sub.req P=$(P) R=$(R)`, with blanks between the macros or one pair of quotes round them, gives them to the included file; none of its PVs was saved.
+- autosave: `set_savefile_path` and `save_restoreSet_status_prefix` may follow the `create_*_set` lines, as in C.
+- autosave: the console names the file, the line and the text that is not read, when a request file does not end with a newline or a line is longer than 198 bytes. As in C, that PV is not saved; nothing said so. End the file with a newline.
+- autosave: on RTEMS, where folders cannot be listed, the config menu reports that and fails; it showed an empty list.
+- caputlog-rs: a record behind the log PV that runs `caPutJsonLogInit` no longer stops the logger and itself for good.
 - asyn: a waveform of UCHAR sends its bytes to the device; it sent the text `[65, 66, ...]`.
 - asyn: `\x02` in AOUT, OEOS or IEOS of an asyn record, or in the command of `asynOctetCmdResponse` and `asynOctetWriteRead`, is the byte 2, as in C; it was taken as four characters.
 - mqtt: an IOC that ends while it is connecting to its broker sends the DISCONNECT too, so the broker does not take it for lost. If the broker does not answer, the exit takes up to half a second longer for each port.

@@ -415,7 +415,8 @@ impl<K: Copy> RecDynLink<K> {
     /// with -1, as C refuses it, and so is any name once the database is
     /// gone; a link already added is cleared first. The search is queued
     /// now and made once the record's init has run (C's tasks wait for
-    /// `interruptAccept`); a full queue loses it, as C's does.
+    /// `interruptAccept`); a full queue loses it, which C logs and
+    /// [`RINGBUFF_PUT_ERROR`] tells the caller here.
     pub fn add(
         &mut self,
         host: LinkHost<'_>,
@@ -443,7 +444,8 @@ impl<K: Copy> RecDynLink<K> {
             route: OnceLock::new(),
         });
         let search = Entry::Cmd(chan.clone(), Cmd::Search);
-        if links.queue(spec.io).try_send(search).is_err() {
+        let queued = links.queue(spec.io).try_send(search).is_ok();
+        if !queued {
             let add = match spec.io {
                 Io::Input => "recDynLinkAddInput",
                 Io::Output => "recDynLinkAddOutput",
@@ -476,7 +478,7 @@ impl<K: Copy> RecDynLink<K> {
             links,
             chan,
         });
-        0
+        if queued { 0 } else { RINGBUFF_PUT_ERROR }
     }
 
     /// `recDynLinkClear`: the record's hold goes on the queue C queues
@@ -1559,5 +1561,39 @@ mod tests {
             with_t(&db, |t| t.links[0].get(1).map(<[f64]>::to_vec)),
             Some(vec![12.3])
         );
+    }
+
+    /// BOUNDARY: the add that fills the queue is taken, the next is not and
+    /// says so, and the output queue has its own room.
+    #[epics_macros_rs::epics_test]
+    async fn an_add_tells_a_full_queue() {
+        // No init has run on this database, so nothing drains the queues.
+        let db = PvDatabase::new();
+        let handle = db.async_handle();
+        let deliver: Deliver = Arc::new(|_, _| {});
+        let mut links: Vec<RecDynLink<()>> = Vec::new();
+        let mut add = |io| {
+            let mut link = RecDynLink::default();
+            let host = LinkHost {
+                handle: &handle,
+                record: b"T",
+            };
+            let spec = LinkSpec {
+                io,
+                ca_type: CaType::Double,
+                scalar: true,
+                search_callback: Some(()),
+                monitor_callback: None,
+            };
+            let status = link.add(host, "elsewhere", spec, deliver.clone());
+            links.push(link);
+            status
+        };
+        let depth = REC_DYN_LINK_QSIZE.load(Ordering::Relaxed);
+        for n in 0..depth {
+            assert_eq!(add(Io::Input), 0, "add {n} of {depth}");
+        }
+        assert_eq!(add(Io::Input), RINGBUFF_PUT_ERROR);
+        assert_eq!(add(Io::Output), 0);
     }
 }

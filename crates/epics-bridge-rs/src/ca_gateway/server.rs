@@ -37,6 +37,8 @@ use tokio::sync::{RwLock, watch};
 use crate::error::BridgeResult;
 #[cfg(tokio_backend)]
 use crate::match_lane::MatchLane;
+#[cfg(tokio_backend)]
+use epics_ca_rs::client::channel_name_is_creatable;
 
 use super::access::{AccessConfig, AccessSlot};
 use super::beacon::BeaconAnomaly;
@@ -109,22 +111,27 @@ where
     K: Hash + Eq + Clone + Send + 'static,
     T: Clone + Send + Sync + 'static,
 {
-    /// The outcome of the work already running for `key`, else of `work`,
-    /// spawned on `reactor`; `None` if its task ended without one.
-    async fn join(
+    /// The outcome of the work already running for `key`, else of what `work`
+    /// gives, spawned on `reactor`; `None` if it gives none, or its task ended
+    /// without an outcome.
+    async fn join<F>(
         self: &Arc<Self>,
         reactor: &Reactor,
         key: K,
-        work: impl Future<Output = T> + Send + 'static,
-    ) -> Option<T> {
+        work: impl FnOnce() -> Option<F>,
+    ) -> Option<T>
+    where
+        F: Future<Output = T> + Send + 'static,
+    {
         let (mut outcome, start) = match self.running.lock().entry(key.clone()) {
             Entry::Occupied(running) => (running.get().clone(), None),
             Entry::Vacant(free) => {
+                let work = work()?;
                 let (tx, rx) = watch::channel(None);
-                (free.insert(rx).clone(), Some(tx))
+                (free.insert(rx).clone(), Some((tx, work)))
             }
         };
-        if let Some(tx) = start {
+        if let Some((tx, work)) = start {
             let done = JoinedDone {
                 joined: self.clone(),
                 key,
@@ -204,19 +211,24 @@ impl Admission {
 /// A lookup's pvlist admission and the work its match leads to. A name the
 /// list has decided runs at once, so the search responder answers it on its
 /// first poll; any other is matched on the lane, and the whole runs on a task
-/// of its own, joined by every lookup of the admission meanwhile.
+/// of its own, joined by every lookup of the admission meanwhile. It keeps a
+/// [`UpstreamManager::match_place`] until it is matched, however long its
+/// lookup waits for that; with none left the name is not found.
 #[cfg(tokio_backend)]
 struct Admitting {
     matching: MatchLane,
+    /// Holds the database the hooks are installed in.
+    upstream: std::sync::Weak<UpstreamManager>,
     reactor: Reactor,
     running: Arc<Joined<Admission, bool>>,
 }
 
 #[cfg(tokio_backend)]
 impl Admitting {
-    fn new(matching: MatchLane, reactor: Reactor) -> Self {
+    fn new(matching: MatchLane, upstream: &Arc<UpstreamManager>, reactor: Reactor) -> Self {
         Self {
             matching,
+            upstream: Arc::downgrade(upstream),
             reactor,
             running: Arc::default(),
         }
@@ -237,13 +249,20 @@ impl Admitting {
         match MatchLane::decided(pvlist, name, peer) {
             Some(Some(m)) => then(m).await,
             Some(None) => false,
+            // The places count names, so none may be of any length.
+            None if !channel_name_is_creatable(name) => false,
             None => {
                 let (matching, pvlist, name) = (self.matching, pvlist.clone(), name.clone());
-                let admitted = async move {
-                    match matching.match_name(pvlist, &name, peer).await {
-                        Some(m) => then(m).await,
-                        None => false,
-                    }
+                let admitted = || {
+                    let place = self.upstream.upgrade()?.match_place(&name)?;
+                    Some(async move {
+                        let admitted = matching.match_name(pvlist, &name, peer).await;
+                        drop(place);
+                        match admitted {
+                            Some(m) => then(m).await,
+                            None => false,
+                        }
+                    })
                 };
                 self.running.join(&self.reactor, key, admitted).await == Some(true)
             }
@@ -924,7 +943,7 @@ impl GatewayServer {
         let upstream = Arc::downgrade(&self.upstream);
         let stats = self.stats.clone();
         let reactor = Reactor::current().expect("the CA gateway is built on its reactor");
-        let admitting = Arc::new(Admitting::new(matching, reactor.clone()));
+        let admitting = Arc::new(Admitting::new(matching, &self.upstream, reactor.clone()));
         let connecting = Arc::new(Joined::<Listed, Option<Arc<PvList>>>::default());
         #[cfg(test)]
         let gates = self.lookup_gates.clone();
@@ -985,7 +1004,7 @@ impl GatewayServer {
                         // than a joiner's own; on it each matches its own
                         // host, which it may deny.
                         let name = listed.name.clone();
-                        let served = connecting.join(&reactor, listed, connect).await;
+                        let served = connecting.join(&reactor, listed, || Some(connect)).await;
                         let Some(served) = served.flatten() else {
                             return false;
                         };
@@ -1036,7 +1055,7 @@ impl GatewayServer {
         #[cfg(test)]
         let gates = self.lookup_gates.clone();
         let reactor = Reactor::current().expect("the CA gateway is built on its reactor");
-        let admitting = Arc::new(Admitting::new(matching, reactor));
+        let admitting = Arc::new(Admitting::new(matching, &self.upstream, reactor));
 
         let gate: epics_base_rs::server::database::ExistenceGate = std::sync::Arc::new(
             move |name: epics_base_rs::types::RecordName,
@@ -2661,6 +2680,168 @@ mod tests {
 
         assert!(!search.await.unwrap(), "answered a name the reload denies");
         assert_eq!(holds(&gw, "GW:present").await, (false, false, false));
+    }
+
+    /// As many names wait for their pvlist match as may, one whose lookup
+    /// stopped waiting among them; past them a name is not found at once,
+    /// while one waiting is joined and one the list has decided is served.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_name_waits_for_its_match_past_the_places() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let hosted = [("GW:present", 1.0), ("GW:late", 2.0)];
+        let (gw, _upstream) = gateway_over(port, &hosted, "GW:.* ALLOW\n", Duration::MAX).await;
+        until_served(&gw, "GW:present", 1.0).await;
+        let place = || gw.upstream.match_place(b"GW:absent");
+        let mut others: Vec<_> = std::iter::from_fn(place).collect();
+        others.truncate(others.len() - 2);
+        let lane = MatchLane::ca_gateway().hold();
+        let search = |name: &'static str| {
+            let db = gw.shadow_db.clone();
+            tokio::spawn(async move { db.has_name_from(name, None).await })
+        };
+        let until_waiting = async |names: usize| {
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+                while lane.waiting() < names {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{names} names reached the lane"));
+        };
+        let answered = async |search: tokio::task::JoinHandle<bool>, what: &str| {
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, search)
+                .await
+                .unwrap_or_else(|_| panic!("{what} is answered"))
+                .unwrap()
+        };
+
+        let left = search("NO:left");
+        until_waiting(1).await;
+        left.abort();
+        assert!(left.await.unwrap_err().is_cancelled());
+        let waiting = search("NO:waiting");
+        until_waiting(2).await;
+
+        assert!(!answered(search("GW:late"), "a name past the places").await);
+        assert!(answered(search("GW:present"), "a decided name").await);
+        let mut joined = Box::pin(gw.shadow_db.has_name_from("NO:waiting", None));
+        let at_once = futures_util::FutureExt::now_or_never(&mut joined);
+        assert_eq!(at_once, None, "a waiting name is joined");
+        assert_eq!(lane.waiting(), 2, "names on the lane");
+
+        drop(lane);
+        assert!(!answered(waiting, "the waiting name").await);
+        assert!(!joined.await);
+        until_served(&gw, "GW:late", 2.0).await;
+
+        let connecting = search("GW:absent");
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while !holds(&gw, "GW:absent").await.1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the absent name is matched and connects");
+        let free = (place(), place());
+        assert!(free.0.is_some() && free.1.is_some(), "a connect keeps one");
+        connecting.abort();
+        drop(others);
+    }
+
+    /// A served name whose decision the list has forgotten is matched however
+    /// many others wait for theirs, filters on the gateway's own PVs among
+    /// them; those served that wait are counted too.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn names_waiting_for_their_match_keep_out_no_served_one() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let pvlist = "GW:.* ALLOW\ngateway:.* ALLOW\n";
+        let (gw, upstream) =
+            gateway_over(port, &[("GW:present", 1.0)], pvlist, Duration::MAX).await;
+        until_served(&gw, "GW:present", 1.0).await;
+        let found = async |name: &str| {
+            let search = gw.shadow_db.has_name_from(name, None);
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, search)
+                .await
+                .expect("the search is answered")
+        };
+        let forget = || {
+            let pvlist = gw.pvlist.load_full();
+            // Past what it remembers of the names it decided last.
+            for other in 0..2000 {
+                pvlist.match_name(format!("GW:{other:05000}").as_bytes());
+            }
+            assert!(MatchLane::decided(&pvlist, b"GW:present", None).is_none());
+        };
+        let own = r#"gateway:vctotal.{"dbnd":{"abs":1}}"#;
+        assert!(found("gateway:vctotal").await && found(own).await);
+        let _others: Vec<_> =
+            std::iter::from_fn(|| gw.upstream.match_place(b"GW:absent")).collect();
+        forget();
+        assert!(
+            found("GW:present").await,
+            "kept out by the names not served"
+        );
+        assert!(
+            !found(r#"gateway:vctotal.{"dbnd":{"abs":2}}"#).await,
+            "a filter on an own PV takes a place of the names served"
+        );
+
+        let served: Vec<_> =
+            std::iter::from_fn(|| gw.upstream.match_place(b"GW:present")).collect();
+        forget();
+        assert!(!found("GW:present").await, "waits past the places");
+        drop(served);
+        assert!(found("GW:present").await, "found once one is free");
+
+        assert!(
+            upstream
+                .database()
+                .remove_simple_pv("GW:present")
+                .await
+                .is_some()
+        );
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while gw.shadow_db.find_pv("GW:present").is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the name's upstream is seen down");
+        assert!(
+            gw.upstream.match_place(b"GW:present").is_none(),
+            "a name whose upstream is down takes a place of the names served"
+        );
+    }
+
+    /// A name no CA client can create a channel of is not found without a
+    /// match, up to 64 KB as a search may carry of it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_name_no_client_can_create_waits_for_no_match() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let gw = gateway_over_upstream_hosting_present(port).await;
+        let lane = MatchLane::ca_gateway().hold();
+        let long = format!("GW:{}", "X".repeat(60_000));
+        let found = epics_base_rs::runtime::task::timeout(
+            fact_budget::FACT_BUDGET,
+            gw.shadow_db.has_name_from(&long, None),
+        );
+        assert!(!found.await.expect("answered with the lane held"));
+        assert_eq!(lane.waiting(), 0, "names on the lane");
     }
 
     /// A search whose upstream subscribe is still running when a reload

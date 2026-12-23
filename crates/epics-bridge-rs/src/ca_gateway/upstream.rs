@@ -2189,7 +2189,10 @@ enum Step {
 #[cfg(tokio_backend)]
 #[derive(Clone, Copy)]
 struct Limits {
-    /// Names whose create runs, past which no other is looked up.
+    /// Names whose create runs, past which no other is looked up; and names a
+    /// lookup has matched on the pvlist, counted apart so neither the names
+    /// it denies nor those upstream lacks keep out the other, and those served
+    /// apart from the rest so a flood of new ones keeps out none of them.
     creating: usize,
     /// Names whose connect missed.
     missed: usize,
@@ -2318,12 +2321,49 @@ mod names {
     }
 }
 
+/// The places of the names lookups have matched on the pvlist.
+#[cfg(tokio_backend)]
+struct MatchPlaces {
+    most: usize,
+    free: Arc<tokio::sync::Semaphore>,
+    /// The log says once that there was none left.
+    full: std::sync::Once,
+}
+
+#[cfg(tokio_backend)]
+impl MatchPlaces {
+    fn new(most: usize) -> Self {
+        Self {
+            most,
+            free: Arc::new(tokio::sync::Semaphore::new(most)),
+            full: std::sync::Once::new(),
+        }
+    }
+
+    /// A place, given back when it drops; `None` while all are taken.
+    fn take(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let place = self.free.clone().try_acquire_owned().ok();
+        if place.is_none() {
+            self.full.call_once(|| {
+                tracing::warn!(
+                    names = self.most,
+                    "ca-gateway-rs: the most names there may be wait for their pvlist match; \
+                     a search for another goes unanswered until one is done"
+                )
+            });
+        }
+        place
+    }
+}
+
 /// The names' upstream lifecycles, by served name, each moved only by
 /// [`Slots::transition`].
 #[cfg(tokio_backend)]
 struct Slots {
     map: parking_lot::Mutex<names::Names>,
     limits: Limits,
+    matching: MatchPlaces,
+    matching_served: MatchPlaces,
     /// The log says once that names were not looked up, once that missed ones
     /// left early, and once that idle ones did.
     full: std::sync::Once,
@@ -2359,6 +2399,8 @@ impl Slots {
         Arc::new(Self {
             map: parking_lot::Mutex::default(),
             limits,
+            matching: MatchPlaces::new(limits.creating),
+            matching_served: MatchPlaces::new(limits.creating),
             full: std::sync::Once::new(),
             displaced: std::sync::Once::new(),
             idle_displaced: std::sync::Once::new(),
@@ -3574,6 +3616,17 @@ impl UpstreamManager {
             self.update_acl(served_name, judge)
         });
         (retired, changed)
+    }
+
+    /// A place for `name` to wait in for its pvlist match, given back when it
+    /// drops: one of those kept for the names served if it is served itself,
+    /// as a filter on one of the gateway's own PVs is not.
+    pub(crate) fn match_place(&self, name: &[u8]) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let served = self.slots.live(name, |sub| sub.shadow.holds()) == Some(true);
+        match served {
+            true => self.slots.matching_served.take(),
+            false => self.slots.matching.take(),
+        }
     }
 
     /// Serve the stat and control PVs `own` holds under every name the pvlist
@@ -9064,7 +9117,9 @@ ASG(NewGroup) {
         limits: Limits,
     ) -> UpstreamManager {
         let mut mgr = pinned_manager_full(db, cache, CacheMode::Cached, connect_timeout).await;
-        Arc::get_mut(&mut mgr.slots).expect("no turn yet").limits = limits;
+        let slots = Arc::get_mut(&mut mgr.slots).expect("no turn yet");
+        slots.matching = MatchPlaces::new(limits.creating);
+        slots.limits = limits;
         mgr
     }
 

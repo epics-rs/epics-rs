@@ -2032,7 +2032,9 @@ impl Hdf5Writer {
             for (dim, &v) in sizes.iter().enumerate() {
                 s.set_chunk_size(dim, v as usize);
             }
-            s.set_n_frames_chunks(frames_chunks);
+            if self.multi_frame {
+                s.set_n_frames_chunks(frames_chunks);
+            }
         };
         set(&mut self.cfg);
         // flushNthFrame is taken while the file is open, so the raise is
@@ -2042,9 +2044,10 @@ impl Hdf5Writer {
         let mut configured = self.open_posts.lock();
         self.settings().update(|s| {
             set(s);
-            if s.flush_nth_frame < frames_chunks {
-                s.set_flush_nth_frame(frames_chunks);
-                raised = Some(frames_chunks);
+            let least = s.chunk.n_frames_chunks;
+            if s.flush_nth_frame < least {
+                s.set_flush_nth_frame(least);
+                raised = Some(least);
             }
             self.cfg.flush_nth_frame = s.flush_nth_frame;
         });
@@ -10749,6 +10752,21 @@ mod tests {
             assert_eq!(posted, [want.0, want.1], "case {n}");
             std::fs::remove_file(&path).ok();
         }
+    }
+
+    /// C reads nFramesChunks for a Single file only to raise flushNthFrame
+    /// (NDFileHDF5.cpp:3264-3283), so one written during the open stands.
+    #[test]
+    fn a_single_files_open_keeps_the_frames_per_chunk_written_during_it() {
+        let mut w = Hdf5Writer::new();
+        w.set_n_frames_chunks(1);
+        drop(w.claim());
+        w.set_n_frames_chunks(10);
+        w.configure_chunking(&attr_frame(0));
+        let kept = w
+            .settings()
+            .get(|s| (s.chunk.n_frames_chunks, s.flush_nth_frame));
+        assert_eq!(kept, (10, 10));
     }
 
     /// C writes a stream through the chunk dims `configureDims` fixed at

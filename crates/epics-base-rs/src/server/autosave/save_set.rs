@@ -563,9 +563,7 @@ impl SaveSet {
         request::concatenated(&path.to_string_lossy(), &self.settings);
         let mut backup_file = PathBuf::new();
         if std::fs::File::open(path).is_ok() {
-            let mut name = path.as_os_str().to_os_string();
-            name.push(format!("_{}", backup::date_str()));
-            backup_file = PathBuf::from(name);
+            backup_file = backup::derived_name(path, &format!("_{}", backup::date_str()));
             let _ = publish_copy(path, &backup_file, &self.settings).await;
         }
         if self.settings.debug() > 2 {
@@ -783,9 +781,7 @@ impl SaveSet {
             crate::epics_println!("save_restore:doPeriodicDatedBackup: entry");
         }
         request::concatenated(&self.save_path().to_string_lossy(), &self.settings);
-        let mut name = self.save_path().as_os_str().to_os_string();
-        name.push(format!("_b_{}", backup::date_str()));
-        let path = std::path::PathBuf::from(name);
+        let path = backup::derived_name(&self.save_path(), &format!("_b_{}", backup::date_str()));
         if debug > 1 {
             crate::epics_println!(
                 "save_restore:doPeriodicDatedBackup: filename is '{}'",
@@ -840,7 +836,7 @@ impl SaveSet {
                     ListStatus::new(SrStatus::SeqWarn, "Can't write sequence file");
             }
         }
-        let path = sav.with_extension(format!("sav{slot}"));
+        let path = backup::derived_name(sav, &slot.to_string());
         let name = format!("{}{slot}", self.save_file());
         if publish_copy(sav, &path, &self.settings).await.is_err() {
             crate::epics_println!(
@@ -1599,9 +1595,7 @@ pub async fn do_manual_restore(
         return -1;
     }
     if from == ManualSource::SaveFile {
-        let mut bu = path.as_os_str().to_os_string();
-        bu.push(".bu");
-        let bu = std::path::PathBuf::from(bu);
+        let bu = backup::derived_name(path, ".bu");
         if publish_copy(path, &bu, settings).await.is_err() {
             crate::epics_println!(
                 "save_restore:do_manual_restore: myFileCopy() failed for '{}' -> '{}'",

@@ -203,7 +203,7 @@ pub async fn write_save_file_with_settings(
     // previous one, where C has already truncated it: C opens the `.sav` in
     // place with O_TRUNC (save_restore.c:1771, `fopen "w"` at :1794), so a
     // failed write loses the previous file, a C defect not copied.
-    let tmp_path = path.with_extension("tmp");
+    let tmp_path = super::backup::derived_name(path, ".new");
     let final_path = path.to_path_buf();
     let parent = path.parent().map(|p| p.to_path_buf());
     let permissions = settings.file_permissions.load(Ordering::Relaxed);

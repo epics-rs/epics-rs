@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 use std::time::{Duration, SystemTime};
 
 use chrono::Local;
@@ -36,9 +37,8 @@ impl Default for BackupConfig {
 /// (dbrestore.c:192), a C defect not copied.
 ///
 /// The temp name is the destination plus `.tmp`, so it is in the same
-/// directory (`rename` is only atomic within a filesystem) and cannot
-/// collide with the `<base>.tmp` that [`super::save_file`] uses for the
-/// `.sav` write itself.
+/// directory (`rename` is only atomic within a filesystem), and not the
+/// `.new` of [`super::save_file`], which writes what cannot be copied.
 ///
 /// Power-loss durability is unchanged and deliberately not claimed here:
 /// a backup is derived data, and the `.sav` write owns the `fsync`
@@ -55,9 +55,7 @@ pub(super) async fn publish_copy(
             dst.display()
         ));
     }
-    let mut tmp = dst.as_os_str().to_os_string();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
+    let tmp = derived_name(dst, ".tmp");
     let published = crate::runtime::fs::blocking({
         let (src, dst) = (src.to_path_buf(), dst.to_path_buf());
         // `true` with a source that would not open.
@@ -236,7 +234,7 @@ async fn ensure_savb(
     if !config.enable_savb {
         return Ok(SavbState::Disabled);
     }
-    let savb = sav_path.with_extension("savB");
+    let savb = derived_name(sav_path, "B");
     let state = check_file(&savb, settings).await;
     if state == FileState::Ok {
         return Ok(SavbState::Ok);
@@ -250,10 +248,8 @@ async fn ensure_savb(
     // Only a `.savB` that is there has content worth keeping for
     // diagnosis, and losing that copy is not worth failing the cycle over.
     if state == FileState::Bad {
-        let mut aside = savb.as_os_str().to_os_string();
-        aside.push(format!("_SBAD_{datetime}"));
-        let aside = Path::new(&aside);
-        if publish_copy(&savb, aside, settings).await.is_err() {
+        let aside = derived_name(&savb, &format!("_SBAD_{datetime}"));
+        if publish_copy(&savb, &aside, settings).await.is_err() {
             crate::epics_println!(
                 "save_restore:write_save_file: myFileCopy() failed for '{}' -> '{}'",
                 savb.display(),
@@ -314,7 +310,7 @@ pub async fn publish_savb(
     if savb_state != SavbState::Ok {
         return Ok(());
     }
-    publish_copy(sav_path, &sav_path.with_extension("savB"), settings).await
+    publish_copy(sav_path, &derived_name(sav_path, "B"), settings).await
 }
 
 /// What C `fgets(buf, n, fp)` reads from `bytes`: at most `n - 1` bytes,
@@ -343,7 +339,7 @@ async fn modified_time(path: &Path) -> Option<SystemTime> {
 pub(super) async fn oldest_seq_slot(sav_path: &Path, num_seq_files: usize) -> usize {
     let mut oldest = (0, None);
     for i in 0..num_seq_files {
-        let Some(mtime) = modified_time(&sav_path.with_extension(format!("sav{i}"))).await else {
+        let Some(mtime) = modified_time(&derived_name(sav_path, &i.to_string())).await else {
             return i;
         };
         if oldest.1.is_none_or(|t| mtime < t) {
@@ -353,44 +349,101 @@ pub(super) async fn oldest_seq_slot(sav_path: &Path, num_seq_files: usize) -> us
     oldest.0
 }
 
-/// `name` with `suffix` appended, as C `strncat`s onto a file name.
-fn appended(name: &Path, suffix: &str) -> PathBuf {
+/// The one maker of names from a save file's: `suffix` after the whole of
+/// it, as C `strncat`s, so `auto.positions` and `auto.settings` share none.
+pub(super) fn derived_name(name: &Path, suffix: &str) -> PathBuf {
     let mut s = name.as_os_str().to_os_string();
     s.push(suffix);
     PathBuf::from(s)
 }
 
-/// C `fopen_and_check` (dbrestore.c:1236-1311): the file a boot restore
-/// reads — `fname`, then `fname` + `B`, then the sequence files — and
-/// whether it is a sequence file (C's `*status = 1`), under `settings`'
-/// `save_restoreNumSeqFiles` and `save_restoreDatedBackupFiles`.
+/// Whether folders can be listed here; where not, the console says once per
+/// `said` what is left `undone`.
 ///
-/// C tries the slot closest in time to now and then the slots after it in
-/// index order, wrapping, which after a bad newest slot is the OLDEST one,
-/// since `do_seq` writes round-robin. That is a C defect: here the slots are
-/// tried closest first, all of them.
-pub async fn fopen_and_check(fname: &Path, settings: &SrSettings) -> Option<(PathBuf, bool)> {
+/// Not on RTEMS: its `struct dirent` is 280 bytes with the name at byte 22,
+/// the libc crate's 272 with the name at 9. `std::fs::read_dir` lets
+/// `readdir_r` write past that, and every name read is garbage.
+pub(super) fn lists_folders(said: &Once, undone: &str) -> bool {
+    let lists = !cfg!(target_os = "rtems");
+    if !lists {
+        said.call_once(|| {
+            crate::runtime::log::errlog_vprintf(format_args!(
+                "save_restore: folders cannot be listed on RTEMS: {undone}\n"
+            ))
+        });
+    }
+    lists
+}
+
+/// The name whose backups may be `fname`'s from release 0.38 or before,
+/// which wrote `auto.savB` and `auto.sav0` for `auto.positions`.
+///
+/// None once a backup has been written under the present name, which is
+/// newer, and none when another set of the same stem may have written them:
+/// nothing in the file tells whose it is, and only its folder tells of the
+/// other set.
+async fn former_name(fname: &Path) -> Option<PathBuf> {
+    static SAID: Once = Once::new();
+    let former = fname.with_extension("sav");
+    if former == fname
+        || !lists_folders(
+            &SAID,
+            "backups that release 0.38 or before named <stem>.savB and <stem>.sav<n> \
+             are not looked for",
+        )
+    {
+        return None;
+    }
+    let (own, sav) = (
+        fname.file_name()?.to_owned(),
+        former.file_name()?.to_owned(),
+    );
+    let dir = match fname.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    // With the copies `check_restore_file` keeps of a bad one, `<n>_RBAD_…`.
+    let is_backup = |suffix: &[u8]| {
+        let digits = suffix.iter().take_while(|byte| byte.is_ascii_digit());
+        let digits = digits.count();
+        suffix.starts_with(b"B") || digits > 0 && matches!(suffix.get(digits), None | Some(b'_'))
+    };
+    let sole = crate::runtime::fs::blocking(move || {
+        for entry in std::fs::read_dir(dir)? {
+            let name = entry?.file_name();
+            let bytes = name.as_encoded_bytes();
+            let foreign = match bytes.strip_prefix(own.as_encoded_bytes()) {
+                Some(suffix) if is_backup(suffix) => true,
+                Some(suffix) if suffix.is_empty() || suffix.starts_with(b"_") => false,
+                _ => {
+                    let path = Path::new(&name);
+                    let old = bytes.strip_prefix(sav.as_encoded_bytes());
+                    path.with_extension("sav") == sav.as_os_str()
+                        && !old.is_some_and(is_backup)
+                        && !path
+                            .extension()
+                            .is_some_and(|e| e == "req" || e == "tmp" || e == "bu")
+                }
+            };
+            if foreign {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    });
+    sole.await.unwrap_or(false).then_some(former)
+}
+
+/// [`fopen_and_check`]'s search after `fname` itself, or the name it tried
+/// last.
+async fn find_backup(fname: &Path, settings: &SrSettings) -> Result<(PathBuf, bool), PathBuf> {
     let log = |line: String| {
         crate::runtime::log::errlog_vprintf(format_args!("../dbrestore.c:fopen_and_check {line}\n"))
     };
-    let num_seq_files = settings.seq_files();
-    let first = check_restore_file(fname, settings).await;
-    if settings.debug() >= 1 {
-        // C prints the `FILE *`; any address stands for a file that opened.
-        let fd = if first {
-            format!("{:p}", fname.as_os_str().as_encoded_bytes().as_ptr())
-        } else {
-            "(nil)".to_string()
-        };
-        crate::epics_println!("fopen_and_check: checkFile returned {fd}");
-    }
-    if first {
-        return Some((fname.to_path_buf(), false));
-    }
-    let savb = appended(fname, "B");
+    let savb = derived_name(fname, "B");
     log(format!("Trying backup file '{}'", savb.display()));
     if check_restore_file(&savb, settings).await {
-        return Some((savb, false));
+        return Ok((savb, false));
     }
     // Every slot is tried, as in C; the ones `stat` dates younger than C's
     // 1e9 s horizon (:1265, :1281) first, closest to now first. C tries the
@@ -398,8 +451,8 @@ pub async fn fopen_and_check(fname: &Path, settings: &SrSettings) -> Option<(Pat
     // the newest is the oldest; that C defect is not kept.
     let now = SystemTime::now();
     let mut slots = Vec::new();
-    for i in 0..num_seq_files {
-        let path = appended(fname, &i.to_string());
+    for i in 0..settings.seq_files() {
+        let path = derived_name(fname, &i.to_string());
         let mtime = modified_time(&path).await;
         if let Some(mtime) = mtime
             && settings.debug() >= 5
@@ -423,7 +476,7 @@ pub async fn fopen_and_check(fname: &Path, settings: &SrSettings) -> Option<(Pat
         slots.push((age.is_none(), age, path));
     }
     slots.sort();
-    let mut last = appended(fname, "0");
+    let mut last = derived_name(fname, "0");
     if slots.first().is_none_or(|(undated, ..)| *undated) {
         log("Can't figure out which seq file is most recent,".to_string());
         log(format!(
@@ -434,9 +487,48 @@ pub async fn fopen_and_check(fname: &Path, settings: &SrSettings) -> Option<(Pat
     for (.., path) in slots {
         log(format!("Trying backup file '{}'", path.display()));
         if check_restore_file(&path, settings).await {
-            return Some((path, true));
+            return Ok((path, true));
         }
         last = path;
+    }
+    Err(last)
+}
+
+/// C `fopen_and_check` (dbrestore.c:1236-1311): the file a boot restore
+/// reads — `fname`, then `fname` + `B`, then the sequence files — and
+/// whether it is a sequence file (C's `*status = 1`), under `settings`'
+/// `save_restoreNumSeqFiles` and `save_restoreDatedBackupFiles`.
+///
+/// C tries the slot closest in time to now and then the slots after it in
+/// index order, wrapping, which after a bad newest slot is the OLDEST one,
+/// since `do_seq` writes round-robin. That is a C defect: here the slots are
+/// tried closest first, all of them.
+pub async fn fopen_and_check(fname: &Path, settings: &SrSettings) -> Option<(PathBuf, bool)> {
+    let log = |line: String| {
+        crate::runtime::log::errlog_vprintf(format_args!("../dbrestore.c:fopen_and_check {line}\n"))
+    };
+    let first = check_restore_file(fname, settings).await;
+    if settings.debug() >= 1 {
+        // C prints the `FILE *`; any address stands for a file that opened.
+        let fd = if first {
+            format!("{:p}", fname.as_os_str().as_encoded_bytes().as_ptr())
+        } else {
+            "(nil)".to_string()
+        };
+        crate::epics_println!("fopen_and_check: checkFile returned {fd}");
+    }
+    if first {
+        return Some((fname.to_path_buf(), false));
+    }
+    let mut last = match find_backup(fname, settings).await {
+        Ok(found) => return Some(found),
+        Err(last) => last,
+    };
+    if let Some(former) = former_name(fname).await {
+        last = match find_backup(&former, settings).await {
+            Ok(found) => return Some(found),
+            Err(last) => last,
+        };
     }
     log("Can't find a file to restore from...".to_string());
     log(format!("...last tried '{}'. I give up.", last.display()));
@@ -556,7 +648,7 @@ async fn check_restore_file(file: &Path, settings: &SrSettings) -> bool {
         Trust::NotTrusted => {}
     }
     log(format!("File '{}' is not trusted.", file.display()));
-    let rbad = appended(
+    let rbad = derived_name(
         file,
         &format!(
             "_RBAD_{}",

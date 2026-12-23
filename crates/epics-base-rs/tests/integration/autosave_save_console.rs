@@ -141,7 +141,7 @@ fn an_unwritable_backup_is_cs_banner() {
     std::fs::write(dir.path().join("set.sav"), GOOD).unwrap();
     // No `.savB`, and the temp file it is written through is a non-empty
     // directory.
-    let tmp = dir.path().join("set.tmp");
+    let tmp = dir.path().join("set.savB.new");
     std::fs::create_dir(&tmp).unwrap();
     std::fs::write(tmp.join("x"), "").unwrap();
     let stars = "*** ".repeat(18) + "***";

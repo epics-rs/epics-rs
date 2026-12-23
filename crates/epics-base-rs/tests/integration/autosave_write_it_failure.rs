@@ -3,7 +3,7 @@
 //! a failed `fflush` or `fsync` is only printed, and the file-check after
 //! the close fails the write. The expected lines are the C oracle IOC's for
 //! a monitor set whose `s.sav` is a symlink to `/dev/full`; rs writes
-//! through `s.tmp`, so that is the symlink here.
+//! through `s.sav.new`, so that is the symlink here.
 
 // `/dev/full` is Linux's.
 #![cfg(target_os = "linux")]
@@ -122,14 +122,14 @@ fn stamp(line: &str) -> String {
     out
 }
 
-/// A directory whose `s.tmp` is `/dev/full`, with a good `s.savB` when
+/// A directory whose `s.sav.new` is `/dev/full`, with a good `s.savB` when
 /// `savb`.
 fn full_disk(savb: bool) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     if savb {
         std::fs::write(dir.path().join("s.savB"), "# x\n<END>\n").unwrap();
     }
-    std::os::unix::fs::symlink("/dev/full", dir.path().join("s.tmp")).unwrap();
+    std::os::unix::fs::symlink("/dev/full", dir.path().join("s.sav.new")).unwrap();
     dir
 }
 

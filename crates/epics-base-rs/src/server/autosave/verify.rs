@@ -281,11 +281,7 @@ pub async fn do_as_verify(
         return -1;
     };
 
-    let mut trial = restore_file.map(|r| {
-        let mut name = r.as_os_str().to_owned();
-        name.push("B");
-        std::path::PathBuf::from(name)
-    });
+    let mut trial = restore_file.map(|r| super::backup::derived_name(r, "B"));
     let mut fr = Vec::new();
     if let Some(path) = &trial {
         if crate::runtime::fs::write(path, Vec::new()).await.is_err() {

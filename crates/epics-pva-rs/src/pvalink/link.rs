@@ -27,7 +27,7 @@ use epics_base_rs::runtime::background::{
     CallbackBody, CallbackCell, CallbackHandle, CallbackPriority,
 };
 use epics_base_rs::runtime::task::{self, TaskAbortHandle};
-use epics_base_rs::server::database::{LinkRead, LinkRef, LinkSerial};
+use epics_base_rs::server::database::{LinkRead, LinkRef, LinkSerial, PutAdmission};
 
 use super::config::{ProcMode, PvaLinkConfig};
 
@@ -487,18 +487,23 @@ impl Connection {
         self.seen.swap(seen as u8, Ordering::AcqRel) == UP
     }
 
-    /// Whether a non-retry write is taken: the channel is connected, or its
-    /// server `found` and the first value on its way. Of a record's two links
-    /// whose servers come back together, the one it writes may have its value
-    /// later than the one that processes it; pvxs, which gives both theirs on
-    /// one thread by PV name (`pvxs/ioc/pvalink.cpp:66-77`), loses that write
-    /// if the target's name sorts last.
-    fn takes_writes(&self, found: impl FnOnce() -> bool) -> bool {
+    /// A non-retry write is taken once the channel's server is `found`, and its
+    /// record is in LINK alarm until the first value connects the channel. Of
+    /// a record's two links whose servers come back together, the one it
+    /// writes may have its value later than the one that processes it; pvxs,
+    /// which gives both theirs on one thread by PV name
+    /// (`pvxs/ioc/pvalink.cpp:66-77`), loses that write if the target's name
+    /// sorts last.
+    fn admission(&self, found: impl FnOnce() -> bool) -> PutAdmission {
         match self.seen() {
-            Seen::Up => true,
-            Seen::Opening => found(),
-            Seen::Ended => false,
+            Seen::Up => PutAdmission::Connected,
+            Seen::Opening if found() => PutAdmission::Opening,
+            Seen::Opening | Seen::Ended => PutAdmission::Refused,
         }
+    }
+
+    fn takes_writes(&self, found: impl FnOnce() -> bool) -> bool {
+        self.admission(found) != PutAdmission::Refused
     }
 }
 
@@ -2642,8 +2647,8 @@ impl PvaLink {
     /// Its gate is the one an OUT write has (`Connection::takes_writes`),
     /// as pvxs tests `if(!self->retry && !self->valid())` in both
     /// (`pvxs/ioc/pvalink_lset.cpp:617,677`). A non-retry link on a channel
-    /// with no server yields `Disconnected` and the caller raises LINK/INVALID,
-    /// with no trigger sent and no blocking connect attempted. A `retry`
+    /// with no server yields `Disconnected`, with no trigger sent and no
+    /// blocking connect attempted. A `retry`
     /// link skips the gate and issues the put anyway: pvxs reaches
     /// `lchan->put(true)`, whose `doit = force` is unconditionally true
     /// (`pvxs/ioc/pvalink_channel.cpp:226,266`), so the operation is started and
@@ -2682,11 +2687,15 @@ impl PvaLink {
         self.channel.is_up()
     }
 
-    /// Whether a non-retry link's write or forward is taken: the channel is
-    /// connected, or it has a server and its first value is on its way.
-    pub(crate) fn takes_writes(&self) -> bool {
+    /// What a write or forward of a link of this channel gets, `retry` being
+    /// that link's option: pvxs skips its gate for it, and the alarm with it
+    /// (`pvxs/ioc/pvalink_lset.cpp:617,677`).
+    pub(crate) fn admission(&self, retry: bool) -> PutAdmission {
+        if retry {
+            return PutAdmission::Connected;
+        }
         let found = || self.client.is_found(&self.config.pv_name);
-        self.channel.takes_writes(found)
+        self.channel.admission(found)
     }
 
     /// pvxs `num_disconnect`: how many times the monitor lost its connection.
@@ -6418,7 +6427,7 @@ mod tests {
     #[cfg(tokio_backend)]
     async fn until_taken(link: &PvaLink) {
         let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-        while !link.takes_writes() {
+        while link.admission(false) == PutAdmission::Refused {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the channel never had a server"
@@ -6447,9 +6456,13 @@ mod tests {
         assert!(matches!(refused, Err(PvaLinkError::Disconnected(_))));
         accept.notify_one();
         until_taken(&link).await;
-        assert!(!link.is_connected(), "the server sends no value");
         link.write(own(), "4").await.unwrap();
         link.put_landed().await;
+        assert_eq!(
+            link.admission(false),
+            PutAdmission::Opening,
+            "the server sends no value"
+        );
         let seen = obs.lock().unwrap();
         assert_eq!(seen.put_datas, 1);
         assert_eq!(data_value(&seen), 4.0);
@@ -6552,7 +6565,7 @@ mod tests {
         until_taken(&link).await;
         refuse.notify_one();
         let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-        while link.takes_writes() {
+        while link.admission(false) != PutAdmission::Refused {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the refused monitor's channel still takes writes"

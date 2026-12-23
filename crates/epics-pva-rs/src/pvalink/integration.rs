@@ -1253,8 +1253,8 @@ impl LinkSet for PvaLinkResolver {
     /// database asks this on the record-processing thread, inside the
     /// record's advisory write gate.
     ///
-    /// Reads the OUT link's own config for `retry`, and whether its channel
-    /// takes a write without it ([`PvaLink::takes_writes`]).
+    /// Reads the OUT link's own config for `retry`, and its channel's state
+    /// (`PvaLink::admission`).
     ///
     /// A link attached to no channel is refused, retry or not: `put_value`
     /// opens none.
@@ -1275,14 +1275,9 @@ impl LinkSet for PvaLinkResolver {
         // connection gate, and its put's op waits for the channel. Refusing it
         // here would delete that whole mechanism, so a retry link is
         // admitted and `PvaLink::put` sends it.
-        match self
-            .registry
+        self.registry
             .try_get_channel(&cfg.pv_name, cfg.pipeline, cfg.queue_size)
-        {
-            None => PutAdmission::Refused,
-            Some(link) if cfg.retry || link.takes_writes() => PutAdmission::Connected,
-            Some(_) => PutAdmission::Refused,
-        }
+            .map_or(PutAdmission::Refused, |link| link.admission(cfg.retry))
     }
 
     async fn put_value(
@@ -1538,11 +1533,12 @@ impl LinkSet for PvaLinkResolver {
 /// The gate before staging is C's
 /// `if (!pca->isConnected || !pca->hasWriteAccess) return -1`
 /// (`dbCa.c:529-532`), which pvxs surfaces as `pvaScanForward`'s
-/// `if(!self->retry && !self->valid())` (`pvxs/ioc/pvalink_lset.cpp:677`),
-/// except that ours takes a forward from the channel's server found on
-/// ([`PvaLink::takes_writes`]); a link not yet open is refused too, as a cache
-/// miss on the value-read path is. A refusal is LINK/INVALID on the source record — pvxs's
-/// `recGblSetSevrMsg(..., "Disconn")` at `:678`. A failure of the put itself
+/// `if(!self->retry && !self->valid())` (`pvxs/ioc/pvalink_lset.cpp:677`);
+/// a link not yet open is refused too, as a cache miss on the value-read path
+/// is. A refusal is LINK/INVALID on the source record — pvxs's
+/// `recGblSetSevrMsg(..., "Disconn")` at `:678` — and so is a forward taken
+/// from a channel still opening ([`PutAdmission::Opening`]), which ours keeps
+/// where pvxs drops it. A failure of the put itself
 /// stays a console diagnostic and raises no alarm, because pvxs's is one
 /// too: `linkPutDone` reports it with `errlogPrintf` and carries an explicit
 /// `// TODO: signal INVALID_ALARM ?` (`pvxs/ioc/pvalink_channel.cpp:192-195`).
@@ -1570,16 +1566,15 @@ impl LinkForward for PvaForward {
         if !shared.enabled.load(Ordering::Relaxed) {
             return Err(LinkForwardRefused);
         }
-        // A retry link falls through and the client holds the put until the
-        // channel connects.
-        if !shared.retry && !shared.link.takes_writes() {
-            return Err(LinkForwardRefused);
-        }
+        let admission = shared.link.admission(shared.retry);
         // A forward already pending has its wake on the way.
-        if !shared.pending.swap(true, Ordering::AcqRel) {
+        if admission != PutAdmission::Refused && !shared.pending.swap(true, Ordering::AcqRel) {
             shared.wake.notify_one();
         }
-        Ok(())
+        match admission {
+            PutAdmission::Connected => Ok(()),
+            PutAdmission::Opening | PutAdmission::Refused => Err(LinkForwardRefused),
+        }
     }
 }
 
@@ -1997,11 +1992,11 @@ mod tests {
     }
 
     #[cfg(tokio_backend)]
-    /// A write and a forward without `retry` are admitted from their channel's
+    /// A write and a forward without `retry` are kept from their channel's
     /// server found on, before its monitor's first value, and the write
-    /// reaches the target once that opens.
+    /// reaches the target once that opens; their link is not connected before.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_put_without_retry_is_admitted_before_the_first_value() {
+    async fn a_put_without_retry_is_kept_before_the_first_value() {
         let (_server, client, pv, seen) = recording_server("RT:EARLY", false);
         let (name, forwarding) = (b"RT:EARLY", b"RT:EARLY?sevr=MS");
         let (resolver, link) = out_link_while_building(name, client);
@@ -2021,8 +2016,12 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "never admitted");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        assert!(!link.is_connected(), "the target is not open");
-        assert!(forward.scan_forward().is_ok());
+        assert_eq!(
+            LinkSet::put_admission(&resolver, lref(name)),
+            PutAdmission::Opening,
+            "the target is not open"
+        );
+        assert!(forward.scan_forward().is_err());
         LinkSet::put_value(
             &resolver,
             lref(name),
@@ -2035,6 +2034,95 @@ mod tests {
         until_seen(&seen, 1).await;
         link.put_landed().await;
         assert!(seen.lock().unwrap().contains(&5.0));
+        until_connected(&link).await;
+        assert_eq!(
+            LinkSet::put_admission(&resolver, lref(name)),
+            PutAdmission::Connected
+        );
+        assert!(forward.scan_forward().is_ok());
+    }
+
+    #[cfg(tokio_backend)]
+    /// Each pass of a record whose OUT link has a server and no value yet is
+    /// in LINK alarm, as softIocPVX's is, with DTYP `Async Soft Channel` too,
+    /// which waits for no completion then. `retry` skips pvxs's gate and the
+    /// alarm with it (`pvxs/ioc/pvalink_lset.cpp:617`). The writes are kept,
+    /// and the pass after the first value clears the alarm.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_record_alarms_until_its_out_links_first_value() {
+        const DB: &str = r#"
+record(ao, "OA:PLAIN") { field(DOL, "1") field(OUT, {pva:{pv:"RT:OPENING"}}) }
+record(ao, "OA:ASYNC") { field(DOL, "2") field(OUT, {pva:{pv:"RT:OPENING"}})
+                         field(DTYP, "Async Soft Channel") }
+record(ao, "OA:RETRY") { field(DOL, "3") field(OUT, {pva:{pv:"RT:OPENING", retry:true}}) }
+record(ao, "OA:FLNK") { field(DOL, "4") field(FLNK, {pva:{pv:"RT:OPENING"}}) }
+"#;
+        let (_server, client, pv, seen) = recording_server("RT:OPENING", false);
+        let cfg = PvaLinkConfig::defaults_for("RT:OPENING", LinkDirection::Out);
+        let link = Arc::new(PvaLink::held(cfg.clone(), client));
+        let held = link.clone();
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .register_link_type("pva", move |db| {
+                let (cfg, held) = (cfg.clone(), held.clone());
+                async move {
+                    let resolver = install_pvalink_resolver(&db).await;
+                    resolver.registry.insert_for_test(&cfg, held);
+                    Vec::new()
+                }
+            })
+            .db_string(DB, &std::collections::HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.ioc_init().await;
+        let state = |rec: &str| {
+            let rec = db.get_record(rec).unwrap();
+            let inst = rec.read();
+            let failed = inst.common.stat
+                == epics_base_rs::server::recgbl::alarm_status::LINK_ALARM
+                && inst.common.sevr == epics_base_rs::server::record::AlarmSeverity::Invalid;
+            (failed, inst.is_processing())
+        };
+        let pass = async |rec: &str| {
+            let _ = db.process_record(rec).await;
+            state(rec)
+        };
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while link.admission(false) != PutAdmission::Opening {
+            assert!(std::time::Instant::now() < deadline, "no server found");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // A forward's alarm is raised past the pass's own alarm stage: the
+        // next one shows it.
+        pass("OA:FLNK").await;
+        for n in 0..3 {
+            assert_eq!(pass("OA:RETRY").await, (false, false), "pass {n}");
+            for rec in ["OA:FLNK", "OA:PLAIN", "OA:ASYNC"] {
+                assert_eq!(pass(rec).await, (true, false), "{rec}, pass {n}");
+            }
+        }
+        db.sync_external_link_puts().await;
+        open_double(&pv);
+        until_connected(&link).await;
+        link.put_landed().await;
+        let arrived = seen.lock().unwrap().last().copied();
+        assert!(matches!(arrived, Some(1.0..=3.0)), "{arrived:?}");
+        pass("OA:FLNK").await;
+        for rec in ["OA:PLAIN", "OA:ASYNC", "OA:RETRY", "OA:FLNK"] {
+            pass(rec).await;
+            // Async Soft Channel's pass ends with its put.
+            let deadline =
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while state(rec) != (false, false) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{rec}, connected: {:?}",
+                    state(rec)
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
     }
 
     #[cfg(tokio_backend)]

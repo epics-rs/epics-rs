@@ -516,8 +516,7 @@ impl LinkSet for CaLinks {
 
     /// `dbCaPutLinkCallback`'s `!pca->isConnected || !pca->hasWriteAccess`
     /// (`dbCa.c:529-532`); a local channel has every right
-    /// (`cacChannel::accessRights`). An unopened link is staged, and its
-    /// put performs the open.
+    /// (`cacChannel::accessRights`).
     fn put_admission(&self, link: LinkRef<'_>) -> PutAdmission {
         if !self.ca_run.has_run() {
             return PutAdmission::Refused;

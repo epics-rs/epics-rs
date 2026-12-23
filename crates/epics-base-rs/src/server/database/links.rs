@@ -4708,7 +4708,7 @@ impl PvDatabase {
     fn external_put_gate<'a>(
         &self,
         link: crate::server::record::ExternalRef<'a>,
-    ) -> Result<(&'static str, super::LinkRef<'a>), ExternalPutRefusal> {
+    ) -> Result<ExternalPutGate<'a>, ExternalPutRefusal> {
         use super::link_put_queue::find_lset;
         use super::link_set::PutAdmission;
 
@@ -4737,19 +4737,26 @@ impl PvDatabase {
         // write gate, and it does no I/O.
         let admission = find_lset(&self.inner, scheme, |lset| Some(lset.put_admission(lref)))
             .unwrap_or(PutAdmission::Refused);
-        if admission == PutAdmission::Refused {
-            return Err(ExternalPutRefusal::NotConnected);
-        }
-        Ok((scheme, lref))
+        let connected = match admission {
+            PutAdmission::Connected => true,
+            PutAdmission::Opening => false,
+            PutAdmission::Refused => return Err(ExternalPutRefusal::NotConnected),
+        };
+        Ok(ExternalPutGate {
+            scheme,
+            lref,
+            connected,
+        })
     }
 
-    /// Ask [`Self::external_put_gate`] on its own, staging nothing: `Ok` iff a
-    /// put through `link` would be issued right now.
+    /// Ask [`Self::external_put_gate`] on its own, staging nothing: whether a
+    /// put through `link` would have the status 0 right now.
     pub(crate) fn external_put_admitted(
         &self,
         link: crate::server::record::ExternalRef<'_>,
-    ) -> Result<(), ExternalPutRefusal> {
-        self.external_put_gate(link).map(|_| ())
+    ) -> bool {
+        self.external_put_gate(link)
+            .is_ok_and(|gate| gate.connected)
     }
 
     /// What an OUT put sends over an external link. A long string is C
@@ -4800,9 +4807,11 @@ impl PvDatabase {
     /// `dbCa.c:1175-1179`). So:
     ///
     /// * `Err` — no lset is registered for the scheme, or the lset reports
-    ///   the link as [`PutAdmission::Refused`](super::PutAdmission::Refused). The caller folds this
-    ///   into the owning record's LINK/INVALID (`setLinkAlarm`), same cycle,
-    ///   same as before this change.
+    ///   the link as [`PutAdmission::Refused`](super::PutAdmission::Refused) or
+    ///   [`PutAdmission::Opening`](super::PutAdmission::Opening), whose write is staged as a
+    ///   plain one: C's `-1` stores no callback, so nothing waits for it. The
+    ///   caller folds this into the owning record's LINK/INVALID
+    ///   (`setLinkAlarm`), same cycle.
     /// * `Ok(())` for [`LinkPutOp::Plain`](super::LinkPutOp::Plain) — the write is staged. It is
     ///   **not** yet on the wire. This is the fire-and-forget flavour, C's
     ///   `CA_PUT` / `ca_array_put` (`dbCa.c:1163-1166`), and it is the whole
@@ -4835,7 +4844,12 @@ impl PvDatabase {
     ) -> Result<(), ExternalPutRefusal> {
         use super::link_put_queue::{Channel, LinkKey, PutWaiter};
 
-        let (scheme, lref) = self.external_put_gate(external)?;
+        let ExternalPutGate {
+            scheme,
+            lref,
+            connected,
+        } = self.external_put_gate(external)?;
+        let done = if connected { done } else { ExternalDone::None };
         // `dbCaPutLinkCallback` converts into `pputNative` on the record
         // thread and returns that status (`dbCa.c:560-579`). Only a string
         // can fail to convert, so only a string is converted here; the lset
@@ -4877,7 +4891,8 @@ impl PvDatabase {
         match self.inner.link_puts.stage_put(key, value, waiter) {
             // `dbCaPutLink`: staged, signalled, returned (`dbCa.c:593-595`);
             // `dbCaPutAsync` the same, with the record's callback stored.
-            None => Ok(()),
+            None if connected => Ok(()),
+            None => Err(ExternalPutRefusal::NotConnected),
             // `dbCaPutLinkCallback`: the completion route. C stores the
             // callback and returns (`dbCa.c:585-595`); `putComplete`
             // (`dbCa.c:994-1012`) fires it later from the CA task. The
@@ -5000,7 +5015,7 @@ impl PvDatabase {
     pub(crate) fn resolve_out_target(&self, link: &crate::server::record::ParsedLink) -> OutTarget {
         use crate::server::record::LinkType;
         let external = |link: crate::server::record::ExternalRef<'_>, link_type: LinkType| {
-            let put_admitted = self.external_put_admitted(link).is_ok();
+            let put_admitted = self.external_put_admitted(link);
             match self.external_link_shape(link) {
                 // A remote channel reports the DBR type its DBF class is
                 // served as (`dbCaGetLinkDBFtype` → the channel's type): a
@@ -7937,12 +7952,13 @@ mod no_reactor_gate_tests {
         .expect("a plain test thread is blockable");
 
         let err = db
-            .external_put_admitted(crate::server::record::ExternalRef {
+            .external_put_gate(crate::server::record::ExternalRef {
                 lset: crate::server::record::LinkSetTarget::Ca,
                 name: b"SOME:PV",
                 open: &crate::server::record::OpenLatch::default(),
             })
-            .expect_err("a database with no reactor must refuse the external put");
+            .err()
+            .expect("a database with no reactor must refuse the external put");
         assert!(
             err.to_string().contains("no tokio runtime"),
             "the refusal must name the missing reactor, got: {err}"
@@ -8701,11 +8717,21 @@ impl CpEdge {
     }
 }
 
-/// Why [`PvDatabase::write_external_pv`] staged nothing.
+/// A put [`PvDatabase::external_put_gate`] lets through.
+struct ExternalPutGate<'a> {
+    scheme: &'static str,
+    lref: super::LinkRef<'a>,
+    /// Not so for a link still opening: its write is staged, its status `-1`.
+    connected: bool,
+}
+
+/// Why [`PvDatabase::write_external_pv`] failed. Only a link still opening
+/// has its write staged.
 #[derive(Debug)]
 pub(crate) enum ExternalPutRefusal {
-    /// The link is down or read-only: C `dbCaPutLinkCallback`'s silent `-1`
-    /// (`db/dbCa.c:529-532`). The record's LINK alarm is the whole report.
+    /// The link is down, opening or read-only: C `dbCaPutLinkCallback`'s
+    /// silent `-1` (`db/dbCa.c:529-532`). The record's LINK alarm is the
+    /// whole report.
     NotConnected,
     /// No link set of this scheme can carry the write, a state C cannot
     /// reach. Copy-only, as every gate refusal: a scan cycle asks the gate.

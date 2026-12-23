@@ -53,14 +53,15 @@ use std::sync::Arc;
 /// Runs on the record-processing thread with the record held: it MUST NOT
 /// block, allocate or resolve a name. pvxs `pvaScanForward`
 /// (`pvxs/ioc/pvalink_lset.cpp:672-688`): a forward is never deferred and
-/// carries no value; a non-retry link that is not connected triggers
-/// nothing and returns [`LinkForwardRefused`], which the caller raises as
-/// LINK/INVALID "Disconn" (`:677-680`).
+/// carries no value; a non-retry link that is not connected returns
+/// [`LinkForwardRefused`], which the caller raises as LINK/INVALID "Disconn"
+/// (`:677-680`), and triggers nothing unless it is
+/// [`PutAdmission::Opening`].
 pub trait LinkForward: Send + Sync {
     fn scan_forward(&self) -> Result<(), LinkForwardRefused>;
 }
 
-/// The forward was not staged; the source record takes LINK/INVALID.
+/// The link is not connected; the source record takes LINK/INVALID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkForwardRefused;
 
@@ -301,14 +302,11 @@ pub enum PutAdmission {
     /// earlier name `Disconnected` was why an implementation of this trait
     /// answered `is_connected()` alone and admitted every write-denied link.
     Refused,
-    /// The lset has never opened this link, so it cannot answer. C cannot
-    /// reach this state: `dbCaAddLink` opens every CA link at record-init
-    /// time (`dbCa.c` `addAction(pca, CA_CONNECT)`), so by the first
-    /// `dbCaPutLink` the `caLink` always exists. Our lsets open lazily on
-    /// first use instead, so the write is staged and the lset's own
-    /// `put_value` performs the open — dropping it would mean an OUT link
-    /// that never opens and therefore never connects.
-    Unopened,
+    /// The link's channel has a server and no type yet: the write is staged
+    /// and sent once the channel can take it, and the record has the `-1` of
+    /// a link that is down all the same, as [`Self::Refused`]. A server found
+    /// may never give the type.
+    Opening,
 }
 
 /// One external link's report state — the `caLink` fields `dbcar` prints

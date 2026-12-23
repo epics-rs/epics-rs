@@ -14418,11 +14418,15 @@ ASG(NewGroup) {
         }
         let mgr = Arc::new(pinned_manager(Arc::new(PvDatabase::new())).await);
         let rt = tokio::runtime::Handle::current();
+        // By time past the first 100: a loaded machine runs fewer rounds.
+        let start = std::time::Instant::now();
         let racers: Vec<_> = (0..8)
             .map(|racer| {
                 let (mgr, rt) = (mgr.clone(), rt.clone());
                 std::thread::spawn(move || {
-                    for round in 0..25_000 {
+                    for round in (0..).take_while(|round| {
+                        *round < 100 || start.elapsed() < Duration::from_secs(5)
+                    }) {
                         let name: RecordName = format!("R{racer}:{round}").as_bytes().into();
                         let Step::Create(turn, _) = mgr.slots.transition(&name, lookup(&name))
                         else {

@@ -5443,11 +5443,6 @@ mod tests {
                     let case = format!(
                         "{cache_mode:?}, archive {archive}, get {read}, units {units}, {mask}"
                     );
-                    // With the cache such a monitor may open ahead of the
-                    // value event, which is none of its own.
-                    if cache_mode == CacheMode::Cached && !units && mask == DBE_PROPERTY {
-                        continue;
-                    }
                     find(shadow_db, &name);
                     let sids = [&mut *direct, &mut *through].map(|circuit| {
                         let (sid, ..) = created_on(circuit, &name).expect(&name);
@@ -5461,6 +5456,19 @@ mod tests {
                     }
                     if read {
                         read_on(through, sids[1], time, 1);
+                    }
+                    if cache_mode == CacheMode::Cached && mask == DBE_PROPERTY {
+                        // Opened ahead of the value event it keeps the value
+                        // from before: no property event follows, here or from
+                        // the C gateway.
+                        let pv = shadow_db.find_pv(&name).expect(&name);
+                        let stored = async {
+                            while pv.snapshot().value != EpicsValue::Long(7) {
+                                tokio::time::sleep(Duration::from_millis(1)).await;
+                            }
+                        };
+                        here.block_on(tokio::time::timeout(fact_budget::FACT_BUDGET, stored))
+                            .expect(&case);
                     }
                     let mut subscribed = [&mut *direct, &mut *through].into_iter().zip(sids).map(
                         |(circuit, sid)| {

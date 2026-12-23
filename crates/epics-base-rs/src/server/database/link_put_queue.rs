@@ -1012,6 +1012,27 @@ impl LinkPutQueue {
         self.cp_ready.slots.lock().pop_front()
     }
 
+    /// Owner-only: the links to open now, as [`Self::ready_puts`].
+    fn ready_opens(&self) -> impl Iterator<Item = (Channel, Option<super::CaLinkInit>)> + '_ {
+        let ready = self.inner.lock().ready_opens.len();
+        std::iter::from_fn(|| self.take_ready_open()).take(ready)
+    }
+
+    /// Owner-only: the puts to issue now. One that becomes ready while these
+    /// are served waits for the owner's next pass, as C's `addAction` appends
+    /// it behind what is on `workList`: nothing queued waits for a list that
+    /// refills.
+    fn ready_puts(&self) -> impl Iterator<Item = (LinkKey, PutTurn)> + '_ {
+        let ready = self.inner.lock().ready.len();
+        std::iter::from_fn(|| self.take_ready()).take(ready)
+    }
+
+    /// Owner-only: the CP workers to poll now, as [`Self::ready_puts`].
+    fn ready_cps(&self) -> impl Iterator<Item = Arc<CpSlot>> + '_ {
+        let ready = self.cp_ready.slots.lock().len();
+        std::iter::from_fn(|| self.take_ready_cp()).take(ready)
+    }
+
     /// C `dbCaShutdown` (`dbCa.c:311-320`): tell the owner to exit once it
     /// has drained what is ready, and join it. Nothing to stop when no owner
     /// runs.
@@ -1083,6 +1104,9 @@ async fn owner_loop(
         let notified = work.listen();
         tokio::pin!(notified);
         notified.as_mut().enable();
+        // C `dbCaTask` leaves once its `workList` is empty and `dbCaCtl` is
+        // `ctlExit` (`dbCa.c:1122`): what was queued by then is in this pass.
+        let exiting = exit.load(std::sync::atomic::Ordering::Acquire);
         let (serviced, ran) = {
             let Some(q) = queue.upgrade() else { return };
             match q.network() {
@@ -1091,7 +1115,7 @@ async fn owner_loop(
                     // is waiting on, and C services `CA_CONNECT` on the same
                     // task ahead of that link's other actions
                     // (`dbCa.c:1133-1160`).
-                    while let Some((key, init)) = q.take_ready_open() {
+                    for (key, init) in q.ready_opens() {
                         let Some(inner) = db.upgrade() else { return };
                         let lset = resolve_lset(&inner, key.scheme);
                         let ca_links = inner.ca_links.clone();
@@ -1122,7 +1146,7 @@ async fn owner_loop(
                             q2.finish_open(key);
                         });
                     }
-                    while let Some((key, turn)) = q.take_ready() {
+                    for (key, turn) in q.ready_puts() {
                         let Some(inner) = db.upgrade() else { return };
                         let lset = resolve_lset(&inner, key.channel.scheme);
                         let ca_links = inner.ca_links.clone();
@@ -1174,10 +1198,10 @@ async fn owner_loop(
                 // bypassed the gate still gets its completion resolved rather
                 // than left pending until teardown.
                 None => {
-                    while let Some((key, _init)) = q.take_ready_open() {
+                    for (key, _init) in q.ready_opens() {
                         q.finish_open(key);
                     }
-                    while let Some((key, turn)) = q.take_ready() {
+                    for (key, turn) in q.ready_puts() {
                         if q.start(&key, &turn).is_some() {
                             q.finish(&turn, refuse_for_want_of_a_reactor(&key));
                         }
@@ -1198,13 +1222,11 @@ async fn owner_loop(
             // in wake order.
             let serviced = ca_run.as_ref().is_none_or(|gate| gate.serviced());
             if serviced {
-                while let Some(slot) = q.take_ready_cp() {
+                for slot in q.ready_cps() {
                     slot.poll();
                 }
             }
-            // C `dbCaTask` leaves once its `workList` is empty and `dbCaCtl`
-            // is `ctlExit` (`dbCa.c:1122`).
-            if exit.load(std::sync::atomic::Ordering::Acquire) {
+            if exiting {
                 return;
             }
             // The strong reference must not survive the await below, or the
@@ -2152,6 +2174,94 @@ mod tests {
             .await
             .expect("the shutdown is still waiting")
             .expect("the shutdown returned to what was processing");
+    }
+
+    /// A database with a CP worker that wakes itself again in every poll
+    /// until the sender is dropped.
+    async fn busy_cp_worker() -> (
+        Arc<super::super::PvDatabase>,
+        CpWorker,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        db.process_cp_links_on_connect().await;
+        let (busy, idle) = std::sync::mpsc::channel::<()>();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut tx = Some(tx);
+        let worker = db
+            .inner
+            .link_puts
+            .spawn_cp_worker(std::future::poll_fn(move |cx| {
+                if idle.try_recv() == Err(std::sync::mpsc::TryRecvError::Disconnected) {
+                    return std::task::Poll::Ready(());
+                }
+                if let Some(tx) = tx.take() {
+                    let _ = tx.send(());
+                }
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }));
+        rx.await.expect("the owner polls it");
+        (db, worker, busy)
+    }
+
+    /// Boundary: a CP link whose updates never stop. A put staged beside it
+    /// goes out.
+    #[epics_macros_rs::epics_test]
+    async fn a_put_beside_endless_cp_updates_is_issued() {
+        let (db, _worker, _busy) = busy_cp_worker().await;
+        let put = db
+            .inner
+            .link_puts
+            .stage_put(key("OTHER"), EpicsValue::Long(1), PutWaiter::Notify)
+            .expect("Notify hands back a receiver");
+        let _ = crate::runtime::task::timeout(fact_budget::FACT_BUDGET, put)
+            .await
+            .expect("the put is still staged");
+    }
+
+    /// Boundary: the same, and the queue is shut down.
+    #[epics_macros_rs::epics_test]
+    async fn endless_cp_updates_do_not_hold_a_shutdown() {
+        let (db, _worker, _busy) = busy_cp_worker().await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let inner = db.inner.clone();
+        std::thread::spawn(move || {
+            inner.link_puts.shutdown();
+            let _ = tx.send(());
+        });
+        crate::runtime::task::timeout(fact_budget::FACT_BUDGET, rx)
+            .await
+            .expect("the shutdown is still waiting")
+            .expect("the shutdown returned");
+    }
+
+    /// Boundary: a put staged by what a CP link processes, then a shutdown in
+    /// that same pass. The put was queued first, so it is served.
+    #[epics_macros_rs::epics_test]
+    async fn a_put_staged_before_a_shutdown_is_served() {
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        db.process_cp_links_on_connect().await;
+        let queue = Arc::downgrade(&db.inner.link_puts);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _worker = db.inner.link_puts.spawn_cp_worker(async move {
+            let queue = queue.upgrade().expect("the database holds it");
+            let put = queue.stage_put(key("OTHER"), EpicsValue::Long(1), PutWaiter::Notify);
+            queue.shutdown();
+            let _ = tx.send(put.expect("Notify hands back a receiver"));
+        });
+        let put = rx.await.expect("the owner polls it");
+        let _ = crate::runtime::task::timeout(fact_budget::FACT_BUDGET, put)
+            .await
+            .expect("the put is still staged");
     }
 
     /// Boundary: the same with a rebuild before the processing returns. The

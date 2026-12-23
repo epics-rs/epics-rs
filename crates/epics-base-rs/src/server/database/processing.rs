@@ -13695,8 +13695,29 @@ impl ExternalCpProcess {
         };
         loop {
             self.run_pending(db().as_ref().map(|db| (db, &word)));
-            self.wake.notified().await;
+            self.next_wake().await;
         }
+    }
+
+    /// The wake after a pass, never in the poll that ran the pass: a request
+    /// made meanwhile goes behind what the `dbCaLink` thread has queued, as
+    /// `addAction` does (`dbCa.c:130-159`). A source faster than its holder's
+    /// process would otherwise keep the thread.
+    async fn next_wake(&self) {
+        let mut wake = std::pin::pin!(self.wake.notified());
+        let (mut ran_pass, mut woken) = (true, false);
+        std::future::poll_fn(|cx| {
+            let ran_pass = std::mem::take(&mut ran_pass);
+            woken = woken || wake.as_mut().poll(cx).is_ready();
+            if woken && !ran_pass {
+                return std::task::Poll::Ready(());
+            }
+            if woken {
+                cx.waker().wake_by_ref();
+            }
+            std::task::Poll::Pending
+        })
+        .await
     }
 
     /// Release the `dbCaRun` wait held here ahead of the process its first

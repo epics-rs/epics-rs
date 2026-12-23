@@ -1871,11 +1871,22 @@ mod tests {
             .1
     }
 
-    /// `worker` polled until it waits for the next request.
+    /// `worker` polled, again whenever it woke itself, until it waits for the
+    /// next request.
     fn run_to_wait(worker: impl std::future::Future<Output = ()>) {
-        let worker = std::pin::pin!(worker);
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(worker.poll(&mut cx).is_pending());
+        struct Woken(AtomicBool);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let mut worker = std::pin::pin!(worker);
+        let woken = Arc::new(Woken(AtomicBool::new(true)));
+        let waker = std::task::Waker::from(woken.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
+        while woken.0.swap(false, Ordering::AcqRel) {
+            assert!(worker.as_mut().poll(&mut cx).is_pending());
+        }
     }
 
     /// `state`'s processor, stepped by hand: every request it holds is taken.

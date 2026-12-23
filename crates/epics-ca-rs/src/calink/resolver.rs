@@ -338,16 +338,9 @@ struct LinkConnState {
     /// connect's rights, and `true` refuses nothing in that gap.
     read_access: AtomicBool,
     /// C `pca->hasWriteAccess` (`dbCa.c:832`, `:1028`) — the write half of
-    /// the same rights event, consulted by `CaResolver::put_admission`
-    /// because `dbCaPutLinkCallback`'s gate is
-    /// `if (!pca->isConnected || !pca->hasWriteAccess)` (`dbCa.c:529-532`):
-    /// BOTH operands, tested before anything is staged. The client's own
-    /// put path also refuses a write-denied channel (libca `nciu::write`
-    /// ECA_NOWTACCESS parity), but that refusal happens on the link work
-    /// owner, long after the record cycle that issued the write has
-    /// finished — so it lands no LINK/INVALID on the owning record, and the
-    /// put-notify flavour completes its wait-set as a success. The gate has
-    /// to be whole HERE, where C puts it.
+    /// the same rights event, kept to see it change
+    /// ([`Self::note_access_rights`]). A put asks
+    /// [`CaLink::has_write_access`].
     ///
     /// `true` at rest for the same reason as `read_access` above.
     write_access: AtomicBool,
@@ -433,12 +426,6 @@ impl LinkConnState {
         self.read_access.load(Ordering::Acquire)
     }
 
-    /// The write half — `dbCaPutLinkCallback`'s `!pca->hasWriteAccess`
-    /// operand (`dbCa.c:529`).
-    fn has_write_access(&self) -> bool {
-        self.write_access.load(Ordering::Acquire)
-    }
-
     /// C `pca->nDisconnect` (`dbCa.c:822`).
     fn disconnect_count(&self) -> u64 {
         self.n_disconnect.load(Ordering::Relaxed)
@@ -478,7 +465,12 @@ impl LinkConnState {
             if new_connect {
                 self.read_access.store(fold.read, Ordering::Release);
                 self.write_access.store(fold.write, Ordering::Release);
-            } else if (fold.read, fold.write) != (self.has_read_access(), self.has_write_access()) {
+            } else if (fold.read, fold.write)
+                != (
+                    self.has_read_access(),
+                    self.write_access.load(Ordering::Acquire),
+                )
+            {
                 self.note_access_rights(fold.read, fold.write);
             }
         }
@@ -541,16 +533,20 @@ impl CaLink {
     /// C `isConnected` (`dbCa.c:604-612`): `pca->isConnected`, which
     /// `connectionCallback` sets and clears. Whether a value is cached is
     /// [`Self::value`]'s question; an OUT link never caches one.
+    ///
+    /// Asked of the channel, whose state moves in its circuit's order.
+    /// `run_link`'s copy moves when that task runs, which can be after a
+    /// record another link's later event processed has put to this one.
     pub fn is_connected(&self) -> bool {
-        self.connected.is_set()
+        self.channel.conn_fold().connected
     }
 
-    /// The cached write right — `dbCaPutLinkCallback`'s second operand
+    /// The channel's write right — `dbCaPutLinkCallback`'s second operand
     /// (`dbCa.c:529`). Separate from [`Self::is_connected`] because C tests
     /// them separately and a write-denied link is still connected: it keeps
     /// serving values to `dbCaGetLink`, which does not consult this.
     pub fn has_write_access(&self) -> bool {
-        self.connected.has_write_access()
+        self.channel.conn_fold().write
     }
 
     /// The iocInit wait's all-conditions gate for this link — C
@@ -603,11 +599,11 @@ impl CaLink {
     /// this port belongs to the database's link-put queue rather than to the
     /// link.
     ///
-    /// `connected` is the connection-state owner's flag, C's
+    /// `connected` is the channel's own state, C's
     /// `ca_field_type(pca->chid) != TYPENOTCONN` (`dbCaTest.c:97`).
     pub async fn diagnostics(&self) -> LinkDiagnostics {
         LinkDiagnostics {
-            connected: self.connected.is_set(),
+            connected: self.is_connected(),
             // C prints whatever `ca_host_name` returns, and for an
             // unconnected chid libca answers the literal `"<disconnected>"`
             // (`oldChannelNotify.cpp:189-196`).
@@ -617,7 +613,7 @@ impl CaLink {
                 .await
                 .unwrap_or_else(|_| b"<disconnected>".to_vec()),
             read_access: self.connected.has_read_access(),
-            write_access: self.connected.has_write_access(),
+            write_access: self.has_write_access(),
             n_disconnect: self.connected.disconnect_count(),
             input_native: self.connected.used_input_native(),
             input_string: self.events.string_wanted(),
@@ -681,7 +677,7 @@ impl CaLink {
     /// own type and count, set at connect (`dbCa.c:862-864`), not the CTRL
     /// reply [`Self::link_metadata`] waits on.
     pub fn link_shape(&self) -> Option<LinkShape> {
-        if !self.connected.is_set() {
+        if !self.is_connected() {
             return None;
         }
         let (native, count) = channel_native(&self.channel)?;
@@ -1420,10 +1416,8 @@ impl LinkSet for CaLinkResolver {
     }
 
     /// C `dbCaPutLinkCallback`'s `if (!pca->isConnected || !pca->hasWriteAccess)
-    /// return -1;` (`dbCa.c:529-532`), answered from cached state: the links
-    /// map plus the `CaLink::connected` owner, which carries both the
-    /// connection flag (`sync`) and the cached rights
-    /// (`note_access_rights`). No I/O — the database asks this on the
+    /// return -1;` (`dbCa.c:529-532`), answered from the links map and the
+    /// channel's state. No I/O — the database asks this on the
     /// record-processing thread, inside the record's advisory write gate.
     ///
     /// BOTH of C's operands are tested here, not just the first. A
@@ -2046,6 +2040,63 @@ mod tests {
                 .is_none()
         );
         assert_eq!(tasks(), before, "the removed link's open started a task");
+    }
+
+    /// A put is admitted from the channel's connect on, before the link's
+    /// task has run: a record that a later event of the circuit processes
+    /// finds its `OUT` connected, as every `connectionCallback` before that
+    /// event has set `isConnected` (`dbCa.c:832`), and the type with it
+    /// (`:862`): a record that picks what it puts by the target's type has it.
+    #[epics_base_rs::epics_test]
+    async fn a_put_is_admitted_before_the_links_task_runs() {
+        use crate::channel::AccessRights;
+        let db = PvDatabase::new();
+        db.add_record(
+            "H",
+            Box::new(epics_base_rs::server::records::ao::AoRecord::new(0.0)),
+        )
+        .await
+        .unwrap();
+        db.put_pv_static("H.OUT", "UP:PV CA").await.unwrap();
+        let out = held(&db, "H", "OUT");
+        let ext = out.external().unwrap();
+        let link = LinkRef::new(ext.name, ext.open);
+        let resolver = CaLinkResolver::with_client(Arc::new(CaClient::new().await.unwrap()));
+        let opened = resolver.open_link(link).await.expect("an open");
+        opened._conn_task.0.abort();
+        assert_eq!(resolver.put_admission(link), PutAdmission::Refused);
+
+        for (write, admission) in [
+            (true, PutAdmission::Connected),
+            (false, PutAdmission::Refused),
+        ] {
+            let rights = AccessRights { read: true, write };
+            opened.channel.publish_double(rights);
+            opened
+                .channel
+                .conn_view()
+                .lane()
+                .announce(|s| s.connected(rights, Some(DbFieldType::Double), 1));
+            let sent = || {
+                let fold = opened.channel.conn_fold();
+                fold.connected && fold.write == write
+            };
+            let deadline =
+                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while !sent() {
+                assert!(std::time::Instant::now() < deadline, "never sent");
+                task::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            assert_eq!(resolver.put_admission(link), admission, "write {write}");
+            assert_eq!(
+                resolver.link_shape(link),
+                Some(LinkShape {
+                    dbf_type: Some(DbFieldType::Double.into()),
+                    element_count: Some(1),
+                })
+            );
+        }
+        assert!(!opened.connected.is_set(), "the link's task ran");
     }
 
     /// A first event whose pass ran before the link's CP edge was published

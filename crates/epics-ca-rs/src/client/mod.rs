@@ -4288,6 +4288,31 @@ impl CaChannel {
         self.conn_tx.fold()
     }
 
+    #[cfg(test)]
+    pub(crate) fn conn_view(&self) -> &state::ConnEventsView {
+        &self.conn_tx
+    }
+
+    /// Publishes a DOUBLE scalar's snapshot, as its connect does ahead of
+    /// what it tells the channel's receivers.
+    #[cfg(test)]
+    pub(crate) fn publish_double(&self, access_rights: AccessRights) {
+        let writer = DirectServerWriter::new(mpsc::unbounded_channel().0, types::CircuitIo::new());
+        self.snapshots.insert(
+            self.cid,
+            ChannelSnapshotPublic {
+                sid: 1,
+                native_type: DbFieldType::Double,
+                element_count: 1,
+                server_addr: "127.0.0.1:5064".parse().unwrap(),
+                access_rights,
+                state: ChannelState::Connected,
+                writer,
+                server_minor: 13,
+            },
+        );
+    }
+
     /// The connection state this channel's receivers were last sent.
     pub(crate) fn conn_sent(&self) -> state::ConnState {
         self.conn_tx.sent()

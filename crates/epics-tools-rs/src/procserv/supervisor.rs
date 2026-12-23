@@ -1716,7 +1716,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_oneshot_ends_with_the_status_of_its_run_and_with_1_without_one() {
-        for (program, status) in [("/bin/true", 0), ("with\0nul", 1)] {
+        for (program, status) in [("/bin/echo", 0), ("with\0nul", 1)] {
             let mut cfg = min_config();
             cfg.child.program = program.into();
             cfg.child.args.clear();

@@ -20,23 +20,26 @@
 //! # The slot
 //!
 //! C's `gotValue` is an `int` beside the field it describes: the callback sets
-//! both and asks for a scan, `process` reads the flag to skip its read, and
-//! `done:` clears it. A callback that finds the flag set returns before
-//! `scanIoRequest`, so once a pass clears no flag (DISA, a wake refused by
-//! `iocPause`) C's record hears no interrupt again.
+//! both and asks for a scan, `process` reads the flag to skip its transfer, and
+//! `done:` clears it. A put to PROC between the two so does no transfer, and
+//! the wake's pass makes up for it. A callback that finds the flag set returns
+//! before `scanIoRequest`, so once a pass clears no flag (DISA, a wake refused
+//! by `iocPause`) C's record hears no interrupt again.
 //!
-//! Here value and flag are one [`Slot`], under one rule:
+//! Here value and flag are one [`Slot`], under two rules:
 //!
 //! MUST: a value that lands has a [`Taker`] on its way when [`Slot::land`]
 //! returns, and only one.
+//!
+//! MUST: a value costs the record no transfer but that of the pass it woke.
 //!
 //! * the latest value stands, and it rings only when nothing is on its way to
 //!   take it, so a burst costs one pass and ends on its last value;
 //! * a wake's pass delivers the slot and never does the record's own transfer,
 //!   whatever became of the value it was rung for;
-//! * a transfer takes what lands beside it: a read into the same field
-//!   replaces a value older than itself, any other value is delivered by the
-//!   cycle that ends the transfer.
+//! * every other cycle does its transfer and ends with the value that stands
+//!   then, since C's callback has written the field already. A read into the
+//!   same field replaces a value older than itself.
 //!
 //! # The registration invariant
 //!
@@ -47,8 +50,8 @@
 //! membership ([`IoIntrScan::set_active`], driven by the framework's
 //! `get_ioint_info` hook), the port binding ([`IoIntrScan::rebind`], driven by
 //! `AsynRecord::rebind_io_intr`) — is a write *through* it. It ends the old
-//! subscription and empties the slot before it asks for a new one, so neither
-//! can come from a binding the record no longer has.
+//! subscription before it asks for a new one, and a new binding empties the
+//! slot too, so neither can come from a binding the record no longer has.
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -119,13 +122,20 @@ enum Taker {
     Wake,
     /// The pass of a wake, begun and not yet at the slot.
     Pass,
-    /// The end of the record's own transfer.
-    Transfer,
+    /// The end of the record's own transfer, before the pass of a wake if one
+    /// is still out.
+    Transfer { wake_out: bool },
+}
+
+struct Landed {
+    sample: IoIntrSample,
+    /// A driver's read has returned since.
+    before_read: bool,
 }
 
 #[derive(Default)]
 struct SlotState {
-    value: Option<IoIntrSample>,
+    value: Option<Landed>,
     taker: Taker,
 }
 
@@ -134,8 +144,8 @@ struct SlotState {
 pub(crate) enum CycleStart {
     /// An interrupt's value: C's `if (gotValue) goto done` (asynRecord.c:341).
     Deliver(IoIntrSample),
-    /// A wake's pass whose value another cycle took or a new registration
-    /// dropped. It does no I/O either: no one asked for a transfer.
+    /// A wake's pass whose value a transfer took or a new binding dropped. It
+    /// does no I/O either: no one asked for a transfer.
     Nothing,
     /// The record's own transfer, begun; [`Slot::end_transfer`] ends it.
     Transfer,
@@ -159,7 +169,10 @@ impl Slot {
     fn land(&self, sample: IoIntrSample) {
         {
             let mut slot = self.state.lock().unwrap();
-            slot.value = Some(sample);
+            slot.value = Some(Landed {
+                sample,
+                before_read: false,
+            });
             if slot.taker != Taker::Nobody {
                 return;
             }
@@ -173,14 +186,15 @@ impl Slot {
     fn reopened(&self) {
         {
             let mut slot = self.state.lock().unwrap();
-            if !matches!(slot.taker, Taker::Nobody | Taker::Wake) {
+            slot.taker = match slot.taker {
+                Taker::Pass => return,
+                Taker::Transfer { .. } => Taker::Transfer { wake_out: false },
+                _ if slot.value.is_none() => Taker::Nobody,
+                _ => Taker::Wake,
+            };
+            if slot.taker != Taker::Wake {
                 return;
             }
-            if slot.value.is_none() {
-                slot.taker = Taker::Nobody;
-                return;
-            }
-            slot.taker = Taker::Wake;
         }
         self.ring();
     }
@@ -189,9 +203,10 @@ impl Slot {
     /// PACT and leaves the slot to it.
     pub(crate) fn pass_begins(&self) {
         let mut slot = self.state.lock().unwrap();
-        if slot.taker != Taker::Transfer {
-            slot.taker = Taker::Pass;
-        }
+        slot.taker = match slot.taker {
+            Taker::Transfer { .. } => Taker::Transfer { wake_out: false },
+            _ => Taker::Pass,
+        };
     }
 
     /// A wake's pass is over. One that never reached the slot (DISA, a
@@ -207,30 +222,45 @@ impl Slot {
     /// A cycle of the idle record starts.
     pub(crate) fn begin_cycle(&self) -> CycleStart {
         let mut slot = self.state.lock().unwrap();
-        let in_pass = slot.taker == Taker::Pass;
-        if in_pass {
+        if slot.taker == Taker::Pass {
             slot.taker = Taker::Nobody;
+            return match slot.value.take() {
+                Some(landed) => CycleStart::Deliver(landed.sample),
+                None => CycleStart::Nothing,
+            };
         }
-        match slot.value.take() {
-            Some(sample) => CycleStart::Deliver(sample),
-            None if in_pass => CycleStart::Nothing,
-            None => {
-                slot.taker = Taker::Transfer;
-                CycleStart::Transfer
-            }
+        slot.taker = Taker::Transfer {
+            wake_out: slot.taker == Taker::Wake,
+        };
+        CycleStart::Transfer
+    }
+
+    /// A driver's read returned, which is when C's writes the field.
+    pub(crate) fn read_returned(&self) {
+        if let Some(landed) = &mut self.state.lock().unwrap().value {
+            landed.before_read = true;
         }
     }
 
-    /// Drop a value that is out of date.
-    pub(crate) fn drop_value_if(&self, stale: impl FnOnce(&IoIntrSample) -> bool) {
-        self.state.lock().unwrap().value.take_if(|v| stale(v));
+    /// Drop a value the read replaced; `wrote` says whether it wrote the
+    /// value's field.
+    pub(crate) fn drop_replaced(&self, wrote: impl FnOnce(&IoIntrSample) -> bool) {
+        let mut slot = self.state.lock().unwrap();
+        slot.value.take_if(|v| v.before_read && wrote(&v.sample));
     }
 
-    /// The transfer is over; the value that landed beside it, if one did.
+    fn drop_value(&self) {
+        self.state.lock().unwrap().value = None;
+    }
+
+    /// The transfer is over; the value that stands.
     pub(crate) fn end_transfer(&self) -> Option<IoIntrSample> {
         let mut slot = self.state.lock().unwrap();
-        slot.taker = Taker::Nobody;
-        slot.value.take()
+        slot.taker = match slot.taker {
+            Taker::Transfer { wake_out: true } => Taker::Wake,
+            _ => Taker::Nobody,
+        };
+        slot.value.take().map(|landed| landed.sample)
     }
 }
 
@@ -369,6 +399,9 @@ impl IoIntrScan {
         {
             let mut reg = self.reg.lock().unwrap();
             reg.binding = binding;
+            // Dropped first: none of its callbacks runs any more.
+            reg.sub = None;
+            self.slot.drop_value();
         }
         self.refresh()
     }
@@ -389,11 +422,8 @@ impl IoIntrScan {
     fn refresh(&self) -> Result<(), RegisterRefusal> {
         let mut reg = self.reg.lock().unwrap();
 
-        // First, whatever comes of the new registration: once the old
-        // subscription is dropped none of its callbacks runs any more, and what
-        // they left goes with it (C clears `gotValue` at asynRecord.c:589).
+        // First, whatever comes of the new registration.
         reg.sub = None;
-        self.slot.drop_value_if(|_| true);
 
         let binding = match (reg.active && reg.started, reg.binding.clone()) {
             (true, Some(b)) => b,
@@ -481,28 +511,84 @@ mod tests {
     }
 
     #[test]
-    fn a_wake_whose_value_a_put_took_does_no_transfer() {
+    fn a_cycle_ahead_of_the_wakes_pass_does_its_transfer() {
+        let (slot, rx) = slot();
+        slot.land(IoIntrSample::Int32(1));
+        assert_eq!(slot.begin_cycle(), CycleStart::Transfer);
+        assert_eq!(slot.end_transfer(), Some(IoIntrSample::Int32(1)));
+
+        slot.land(IoIntrSample::Int32(2));
+        assert_eq!(rx.len(), 1, "the first wake is still out");
+        slot.pass_begins();
+        assert_eq!(slot.begin_cycle(), deliver(2));
+        assert_eq!(slot.begin_cycle(), CycleStart::Transfer);
+        slot.end_transfer();
+        slot.pass_ends();
+        assert_eq!(slot.begin_cycle(), CycleStart::Transfer);
+    }
+
+    #[test]
+    fn a_wake_whose_value_a_transfer_took_does_no_transfer() {
         let (slot, _rx) = slot();
         slot.land(IoIntrSample::Int32(1));
-        assert_eq!(slot.begin_cycle(), deliver(1));
+        slot.begin_cycle();
+        slot.end_transfer();
         slot.pass_begins();
         assert_eq!(slot.begin_cycle(), CycleStart::Nothing);
         slot.pass_ends();
         assert_eq!(slot.begin_cycle(), CycleStart::Transfer);
     }
 
+    /// Of a disabled record.
     #[test]
-    fn a_value_beside_a_transfer_is_the_transfers() {
+    fn a_value_whose_pass_was_refused_costs_no_transfer() {
         let (slot, rx) = slot();
-        assert_eq!(slot.begin_cycle(), CycleStart::Transfer);
         slot.land(IoIntrSample::Int32(1));
         slot.pass_begins();
         slot.pass_ends();
-        assert_eq!(rx.len(), 0);
+        assert_eq!(slot.begin_cycle(), CycleStart::Transfer);
         assert_eq!(slot.end_transfer(), Some(IoIntrSample::Int32(1)));
 
         slot.land(IoIntrSample::Int32(2));
-        assert_eq!(rx.len(), 1);
+        assert_eq!(rx.len(), 2);
+    }
+
+    #[test]
+    fn a_value_beside_a_transfer_is_the_transfers() {
+        for wake_out in [false, true] {
+            let (slot, mut rx) = slot();
+            if wake_out {
+                slot.land(IoIntrSample::Int32(0));
+                rx.try_recv().unwrap();
+            }
+            assert_eq!(slot.begin_cycle(), CycleStart::Transfer);
+            slot.land(IoIntrSample::Int32(1));
+            slot.pass_begins();
+            slot.pass_ends();
+            assert_eq!(rx.len(), 0);
+            assert_eq!(slot.end_transfer(), Some(IoIntrSample::Int32(1)));
+
+            slot.land(IoIntrSample::Int32(2));
+            assert_eq!(rx.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_read_replaces_what_landed_before_it_returned() {
+        let (slot, _rx) = slot();
+        slot.begin_cycle();
+        slot.land(IoIntrSample::Int32(1));
+        slot.read_returned();
+        slot.drop_replaced(|_| false);
+        slot.drop_replaced(|_| true);
+        assert_eq!(slot.end_transfer(), None);
+
+        slot.begin_cycle();
+        slot.land(IoIntrSample::Int32(1));
+        slot.read_returned();
+        slot.land(IoIntrSample::Int32(2));
+        slot.drop_replaced(|_| true);
+        assert_eq!(slot.end_transfer(), Some(IoIntrSample::Int32(2)));
     }
 
     /// A wake sent as the IOC pauses is refused, and may still be queued when
@@ -517,7 +603,9 @@ mod tests {
         slot.reopened();
         assert_eq!(rx.len(), 2);
 
+        slot.pass_begins();
         assert_eq!(slot.begin_cycle(), deliver(1));
+        slot.pass_ends();
         slot.reopened();
         slot.land(IoIntrSample::Int32(2));
         assert_eq!(slot.state.lock().unwrap().taker, Taker::Wake);
@@ -536,5 +624,18 @@ mod tests {
         slot.reopened();
         assert_eq!(slot.end_transfer(), Some(IoIntrSample::Int32(2)));
         assert_eq!(rx.len(), 0);
+    }
+
+    /// The refused wake brings no pass, so what lands behind the transfer
+    /// needs one of its own.
+    #[test]
+    fn a_gate_that_opens_forgets_the_wake_beside_a_transfer() {
+        let (slot, rx) = slot();
+        slot.land(IoIntrSample::Int32(1));
+        slot.begin_cycle();
+        slot.reopened();
+        assert_eq!(slot.end_transfer(), Some(IoIntrSample::Int32(1)));
+        slot.land(IoIntrSample::Int32(2));
+        assert_eq!(rx.len(), 2);
     }
 }

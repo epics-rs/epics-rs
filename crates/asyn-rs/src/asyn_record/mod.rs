@@ -996,9 +996,8 @@ impl Default for ProcessRequest {
 impl CellBody for ProcessJob {
     /// C `asynCallbackProcess`'s `performIO` (asynRecord.c:819-827).
     fn process(&self, port: &mut dyn PortCalls) {
-        let out = run_io_phases(&mut self.request.lock().plan, port);
-        // What landed before the read returned is the older value of the two.
-        self.slot.drop_value_if(|sample| out.read_field_of(sample));
+        let out = run_io_phases(&mut self.request.lock().plan, port, &self.slot);
+        self.slot.drop_replaced(|sample| out.read_field_of(sample));
         *self.outcome.lock() = Some(out);
     }
 
@@ -2032,11 +2031,14 @@ fn record_phase_result(
 /// request whose transfers call the driver directly (asynRecord.c:1318-1636),
 /// [`ProcessJob`]'s callback on whichever port. A failed phase reports and the
 /// cycle carries on, as in C.
-fn run_io_phases(plan: &mut IoPlan, port: &mut dyn PortCalls) -> IoOutcome {
+fn run_io_phases(plan: &mut IoPlan, port: &mut dyn PortCalls, slot: &Slot) -> IoOutcome {
     let mut out = IoOutcome::entered(plan);
     for phase in io_phases(plan).iter() {
         let mut op = io_phase_op(plan, phase);
         let res = port.call(&mut op, io_phase_user(plan, phase));
+        if matches!(phase, IoPhase::Read) {
+            slot.read_returned();
+        }
         return_phase_buffer(plan, op);
         record_phase_result(plan, &mut out, phase, res);
     }
@@ -4410,7 +4412,7 @@ impl AsynRecord {
     }
 
     /// The end of every cycle [`Slot::begin_cycle`] called a transfer: its
-    /// results, then the interrupt value newer than them, if one stands.
+    /// results, then the interrupt value they did not replace, if one stands.
     fn finish_transfer(&mut self, out: IoOutcome) {
         self.apply_io_outcome(out);
         if let Some(sample) = self.io_intr.slot().end_transfer() {
@@ -5304,16 +5306,9 @@ impl AsynRecord {
         // unchanged text posts nothing.
         self.reset_error();
 
-        // C `process()`, inside the `stateIdle` arm: "If we got value from
-        // interrupt no need to read" (asynRecord.c:340-341) —
-        // `if (pasynRecPvt->gotValue) goto done`. The cycle a driver interrupt
-        // drove queues nothing: no UCMD/ACMD, no performIO, no queueRequest. It
-        // stores the pushed value, posts its monitors (the framework's field
-        // diffing, C's `monitor()`) and fires FLNK.
-        //
-        // The gate sits below `reset_error` (C's :339 precedes it) and above the
-        // dispatch, because C's `goto done` jumps past the `queueRequest` that
-        // would have run `asynCallbackProcess` at all.
+        // C's `if (pasynRecPvt->gotValue) goto done` (asynRecord.c:340-341),
+        // below `resetError` and above the dispatch: the pass of an interrupt
+        // queues nothing, not even a pending UCMD or ACMD.
         match self.io_intr.slot().begin_cycle() {
             CycleStart::Deliver(sample) => {
                 self.apply_io_intr_sample(sample);
@@ -14705,6 +14700,14 @@ A.OEOS
             });
     }
 
+    /// The cycle a wake brings.
+    fn wakes_pass(rec: &mut AsynRecord) {
+        let scan = rec.io_intr_scan();
+        scan.slot().pass_begins();
+        rec.process().unwrap();
+        scan.slot().pass_ends();
+    }
+
     /// R11-46. C's I/O Intr mode: `getIoIntInfo` registers the driver callbacks
     /// (asynRecord.c:582-597), `callbackInterruptInt32` stores the pushed value in
     /// I32INP and sets `gotValue` (:746-749), and `process` skips **all** I/O for
@@ -14748,7 +14751,7 @@ A.OEOS
             .try_recv()
             .expect("C `scanIoRequest` — the callback asks for a process");
 
-        rec.process().unwrap();
+        wakes_pass(&mut rec);
         assert_eq!(rec.i32inp, 7, "the pushed value, not a read");
         assert_eq!(
             reads.load(Ordering::SeqCst),
@@ -14830,7 +14833,7 @@ A.OEOS
             0,
         );
 
-        rec.process().unwrap();
+        wakes_pass(&mut rec);
         assert_eq!(rec.i32inp, 9);
 
         fire_interrupt(
@@ -14840,7 +14843,7 @@ A.OEOS
             crate::interfaces::InterfaceType::Int32,
             0,
         );
-        rec.process().unwrap();
+        wakes_pass(&mut rec);
         assert_eq!(rec.i32inp, 11);
     }
 
@@ -14913,16 +14916,13 @@ A.OEOS
         );
     }
 
-    /// R12-46, the cell invariant. C clears `gotValue` when it (re)registers
-    /// (`getIoIntInfo` cmd == 0, asynRecord.c:589) — "a fresh registration never
-    /// inherits a value left over from a previous one" — and again at `done:`
-    /// (:370) on every cycle that reaches it. So a value pushed under an old
-    /// registration can never be published under a new one.
+    /// C's callback has written I32INP already, so a SCAN put takes no value
+    /// away.
     #[test]
-    fn a_re_armed_scan_does_not_inherit_the_previous_registrations_value() {
+    fn a_scan_put_between_a_value_and_its_pass_keeps_the_value() {
         use crate::param::ParamValue;
 
-        let (rt, _reads) = io_intr_port("r12_46_rearm");
+        let (rt, reads) = io_intr_port("r12_46_rearm");
 
         let mut rec = AsynRecord::default();
         rec.port = "r12_46_rearm".to_string();
@@ -14941,18 +14941,12 @@ A.OEOS
             0,
         );
 
-        // The operator moves SCAN off "I/O Intr" before the record ever
-        // processed that value, then back on: C's cmd==1 cancel followed by a
-        // cmd==0 register, which clears the flag.
         rec.set_io_intr_scan(false);
         rec.set_io_intr_scan(true);
 
-        rec.process().unwrap();
-        assert_eq!(
-            rec.i32inp, 42,
-            "the re-armed scan performed a real read — it did not inherit the 7 \
-             pushed under the previous registration"
-        );
+        wakes_pass(&mut rec);
+        assert_eq!(rec.i32inp, 7);
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
     }
 
     /// R12-46. The companion boundary: with the port present, the gate still
@@ -14980,7 +14974,7 @@ A.OEOS
             0,
         );
 
-        rec.process().unwrap();
+        wakes_pass(&mut rec);
         assert_eq!(rec.i32inp, 7, "the interrupt value, not a read");
         assert_eq!(
             reads.load(Ordering::SeqCst),
@@ -15015,7 +15009,7 @@ A.OEOS
             RegIface::Octet,
             0,
         );
-        rec.process().unwrap();
+        wakes_pass(&mut rec);
         assert_eq!(rec.tinp, "ab\\n", "C `epicsStrSnPrintEscaped` into TINP");
 
         // Float64 → F64INP.
@@ -15028,7 +15022,7 @@ A.OEOS
         let _wakeups = scan.take_receiver().unwrap();
         rec.set_io_intr_scan(true);
         fire_interrupt(&rt, 0, ParamValue::Float64(2.5), RegIface::Float64, 0);
-        rec.process().unwrap();
+        wakes_pass(&mut rec);
         assert_eq!(rec.f64inp, 2.5);
 
         // UInt32Digital → UI32INP, and the registration carries UI32MASK.
@@ -15051,7 +15045,7 @@ A.OEOS
             RegIface::UInt32Digital,
             0xF0,
         );
-        rec.process().unwrap();
+        wakes_pass(&mut rec);
         assert_eq!(rec.ui32inp, 0, "no bit of the change is in UI32MASK");
 
         fire_interrupt(
@@ -15061,7 +15055,7 @@ A.OEOS
             RegIface::UInt32Digital,
             0x03,
         );
-        rec.process().unwrap();
+        wakes_pass(&mut rec);
         assert_eq!(rec.ui32inp, 0x03, "the bits UI32MASK selects, as a read");
     }
 
@@ -15163,7 +15157,7 @@ A.OEOS
                 crate::interfaces::InterfaceType::Int32,
                 0,
             );
-            rec.process().unwrap();
+            wakes_pass(&mut rec);
             assert_eq!(
                 rec.i32inp, 7,
                 "{field}: armed, the interrupt drove the cycle"

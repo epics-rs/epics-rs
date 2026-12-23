@@ -4340,7 +4340,7 @@ impl PvDatabase {
         visited: &mut ProcStack,
         acquire_gate: bool,
         is_continuation: bool,
-        device_callback: bool,
+        mut device_callback: bool,
     ) -> CaResult<()> {
         // A `None` here found the name already present, so the marker is the
         // outer frame's and there is nothing to unwind.
@@ -4372,16 +4372,6 @@ impl PvDatabase {
             FrameGate::of_held(rec.lock_record())
         };
 
-        // C `outputCallbackCallback` arms, runs `dbProcess` and reconciles
-        // under one `dbScanLock` (devAsynInt32.c:627-645), so no other pass
-        // of the record runs between the arm and the pass it armed. A pass
-        // that never reaches the read stage (PACT, a breakpoint) leaves the
-        // arm set, and reconcile drops the stale ring entry as C's
-        // `getCallbackValue` fallback does.
-        if device_callback {
-            Self::arm_readback_callback(record_gate.frame(rec));
-        }
-
         // Breakpoint hook, C `dbAccess.c:504-515`:
         //
         //     if (lset_stack_count != 0) {
@@ -4410,21 +4400,43 @@ impl PvDatabase {
         let mut traced = false;
         if debug_armed() && !is_continuation {
             if let Some(table) = self.breakpoints_if_debugging() {
-                if table.before_process(self, name)
+                // A readback output's value goes with the pass that is put off
+                // (devAsynInt32.c:632-640), which leaves an ordinary one.
+                let callback = device_callback
+                    && !record_gate
+                        .frame(rec)
+                        .read()
+                        .device
+                        .as_ref()
+                        .is_some_and(|d| d.output_callback_readback());
+                if table.before_process(self, name, callback)
                     == crate::server::database::breakpoint::Before::Skip
                 {
                     // C's `goto all_done`, which unwinds the same way the normal
                     // path does. `visited` was inserted by the prelude above and
                     // this frame owns it, so it comes out here as it would below.
                     if device_callback {
+                        Self::arm_readback_callback(record_gate.frame(rec));
                         Self::reconcile_readback_callback(record_gate.frame(rec));
                     }
                     visited.release(rec);
                     return Ok(());
                 }
+                device_callback |= table.goes_on_as_callback(name);
             }
             let frame = record_gate.frame(rec);
             traced = frame.trace_enter(frame.read().common.tpro != 0);
+        }
+
+        // C `outputCallbackCallback` arms, runs `dbProcess` and reconciles
+        // under one `dbScanLock` (devAsynInt32.c:627-645), so no other pass
+        // of the record runs between the arm and the pass it armed: a stop
+        // above gives the set up, so the arm comes after it. A pass that
+        // never reaches the read stage (PACT, a breakpoint) leaves the arm
+        // set, and reconcile drops the stale ring entry as C's
+        // `getCallbackValue` fallback does.
+        if device_callback {
+            Self::arm_readback_callback(record_gate.frame(rec));
         }
 
         // NO `.await` may appear below this line while `_record_gate` is
@@ -4479,13 +4491,17 @@ impl PvDatabase {
     /// chain below may park inside the breakpoint hook. That is legal on this
     /// call and on no other: the caller is the lock set's dedicated thread,
     /// which exists to be parked, never a runtime worker.
-    pub(crate) fn process_record_for_breakpoint(&self, name: &[u8]) -> CaResult<()> {
+    pub(crate) fn process_record_for_breakpoint(
+        &self,
+        name: &[u8],
+        device_callback: bool,
+    ) -> CaResult<()> {
         self.run_process_frame(
             ProcessTarget::Name(name),
             &mut ProcStack::new(),
             true,
             false,
-            false,
+            device_callback,
         )
     }
 

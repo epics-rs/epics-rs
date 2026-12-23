@@ -2,6 +2,7 @@
 //! one binary: test `t` of the former binary `X` is `X::t` here, and
 //! `binary(integration) & test(/^X::/)` selects what `X` ran.
 
+mod acquire_busy_ends_with_both;
 mod attributes_file_encoding;
 mod attributes_macro_error;
 mod b85_attributes_directory;

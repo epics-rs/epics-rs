@@ -9030,9 +9030,9 @@ mod a_dropped_link_takes_no_late_open {
         assert!(db.process_record("N").await.is_ok());
     }
 
-    /// A `.TIME` TSEL to a simple PV that spells it is a DB link with no
-    /// record to take a stamp from, so no CA lset is asked; one to a name
-    /// nothing here serves is a CA link, stamped by its lset.
+    /// A `.TIME` TSEL to a simple PV is a DB link with no record to take a
+    /// stamp from, so no CA lset is asked; one to a name nothing here serves
+    /// is a CA link, stamped by its lset, which has no tag to lend.
     #[epics_macros_rs::epics_test]
     async fn a_tsel_to_a_simple_pv_asks_no_ca_lset_for_its_stamp() {
         struct Stamps;
@@ -9049,9 +9049,7 @@ mod a_dropped_link_takes_no_late_open {
             }
         }
         let db = Arc::new(PvDatabase::new());
-        db.add_pv("SP:X.TIME", EpicsValue::Double(1.0))
-            .await
-            .unwrap();
+        db.add_pv("SP:X", EpicsValue::Double(1.0)).await.unwrap();
         db.register_link_set("ca", Arc::new(Stamps)).await;
         db.ca_link_init();
         crate::server::ioc_builder::IocBuilder::new()
@@ -9070,8 +9068,14 @@ mod a_dropped_link_takes_no_late_open {
         for rec in ["R1", "R2"] {
             let _ = db.process_record(rec).await;
         }
-        assert_eq!(db.get_pv("R1.UTAG").unwrap(), EpicsValue::UInt64(0));
-        assert_eq!(db.get_pv("R2.UTAG").unwrap(), EpicsValue::UInt64(7));
+        let stamp = |rec: &str| {
+            let rec = db.get_record(rec).unwrap();
+            let c = &rec.read().common;
+            (c.time, c.utag)
+        };
+        let theirs = crate::types::WallTime::from_unix(1_000_000_000, 0);
+        assert_ne!(stamp("R1").0, theirs);
+        assert_eq!(stamp("R2"), (theirs, 0));
     }
 
     /// A simple PV spelling `REC.FLD` serves a DB link to that name with no

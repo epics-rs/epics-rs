@@ -281,7 +281,12 @@ mod tsel_stamp {
         /// and that `TSE` itself is not touched. There is no assignment to
         /// `prec->tse` anywhere in epics-base; the flag that suppresses the
         /// lookup lives in `plink->flags`, not in a field clients can read.
-        Time(crate::types::WallTime, u64),
+        /// The tag is `None` for a source that has none to lend, whose
+        /// `getTimeStamp` leaves `UTAG` as it is.
+        Time(crate::types::WallTime, Option<u64>),
+        /// [`Self::Time`] whose `dbGetTimeStampTag` failed: the same
+        /// `return`, `TIME` and `UTAG` as they are.
+        TimeFailed,
         /// Every other `TSEL` (`recGbl.c:322`): `dbGetLink(&prec->tsel,
         /// DBR_SHORT, &prec->tse, 0, 0)`.
         Tse(i16),
@@ -329,13 +334,16 @@ mod tsel_stamp {
             match self {
                 TselStamp::Time(time, utag) => {
                     common.time = time;
-                    common.utag = utag;
+                    if let Some(utag) = utag {
+                        common.utag = utag;
+                    }
                     // C's `return` (`recGbl.c:321`), which is the whole reason
                     // the event lookup does not run. Writing `TSE = -2` to get
                     // the same effect made the record report a value its `.db`
                     // never declared, and overwrote one that did.
                     return true;
                 }
+                TselStamp::TimeFailed => return true,
                 TselStamp::Withheld => return false,
                 TselStamp::None => {}
                 TselStamp::Tse(tse) => common.set_tse(tse),

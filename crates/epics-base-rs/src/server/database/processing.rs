@@ -2036,26 +2036,9 @@ fn apply_asub_dynamic_sub(instance: &mut RecordInstance, ds: &AsubDynamicSub) {
     }
 }
 
-/// If a CA TSEL link's pvname targets a record's `.TIME` field, return
-/// the record name with the `.TIME` suffix stripped; otherwise `None`.
-///
-/// Mirrors C `TSEL_modified` (dbLink.c:80-86): a `PV_LINK` tsel whose
-/// pvname contains `.TIME` is flagged `DBLINK_FLAG_TSELisTIME` and the
-/// name is truncated at `.TIME` to address the record. Matched on the
-/// `.TIME` suffix (the realistic spelling) case-insensitively, to stay
-/// consistent with the DB branch's `field.eq_ignore_ascii_case("TIME")`.
-fn ca_tsel_time_record(pv: &[u8]) -> Option<&[u8]> {
-    let idx = pv.len().checked_sub(".TIME".len())?;
-    pv[idx..]
-        .eq_ignore_ascii_case(b".TIME")
-        .then_some(&pv[..idx])
-}
-
 /// Convert an lset `(seconds_past_epoch, nanos, userTag)` timestamp
 /// triple into the record-side `(WallTime, userTag)` pair, clamping
-/// seconds/nanos to the valid `Duration` range. Shared by the TSEL
-/// `.TIME` Ca arm and the non-local Db arm — both read a CA `.TIME`
-/// source through `external_link_time` and adopt the result identically.
+/// seconds/nanos to the valid `Duration` range.
 pub(super) fn ext_time_pair((secs, ns, utag): (i64, i32, u64)) -> (crate::types::WallTime, u64) {
     let secs = secs.max(0) as u64;
     let ns = (ns.max(0) as u32).min(999_999_999);
@@ -5899,28 +5882,38 @@ impl PvDatabase {
     /// and this port drops it at the same call sites C does.
     ///
     /// `None` is C's non-zero return (`S_db_noLSET`, or an unresolvable
-    /// target).
+    /// target). A `None` tag is a link whose lset has only `getTimeStamp`,
+    /// which leaves the caller's `utag` as it is: a CA link (`dbCa.c:828`).
     pub(super) fn db_get_time_stamp_tag(
         &self,
         link: &crate::server::record::ParsedLink,
-    ) -> Option<(crate::types::WallTime, u64)> {
+    ) -> Option<(crate::types::WallTime, Option<u64>)> {
         match link {
             crate::server::record::ParsedLink::Db(l) => self.db_link_time_stamp_tag(l),
-            crate::server::record::ParsedLink::Ca(_) => {
-                self.external_link_time(link.external()?).map(ext_time_pair)
-            }
+            crate::server::record::ParsedLink::Ca(_) => self.ca_link_time_stamp(link.external()?),
             crate::server::record::ParsedLink::Pva(_)
             | crate::server::record::ParsedLink::PvaJson(_) => {
-                self.external_link_time(link.external()?).map(ext_time_pair)
+                let (time, utag) = ext_time_pair(self.external_link_time(link.external()?)?);
+                Some((time, Some(utag)))
             }
             // `lnkCalc_getTimestampTag` (`lnkCalc.c:749-762`) answers from
             // `clink->time`/`clink->utag` whenever the link has a `time`
             // input, read or not; no `time` key is C's `return -1` at `:761`.
             crate::server::record::ParsedLink::Calc(calc) => {
-                calc.time_source.map(|_| calc.val.stamp())
+                calc.time_source?;
+                let (time, utag) = calc.val.stamp();
+                Some((time, Some(utag)))
             }
             _ => None,
         }
+    }
+
+    fn ca_link_time_stamp(
+        &self,
+        link: crate::server::record::ExternalRef<'_>,
+    ) -> Option<(crate::types::WallTime, Option<u64>)> {
+        let (time, _) = ext_time_pair(self.external_link_time(link)?);
+        Some((time, None))
     }
 
     /// `recGblGetTimeStampSimm`'s two link reads for a simulated input, TSEL
@@ -5949,7 +5942,9 @@ impl PvDatabase {
             Some(link) => self.read_tsel_link(rec, link, visited),
         };
         let tse = match tsel {
-            super::TselStamp::Time(..) => return (tsel, SiolStamp::Keep),
+            super::TselStamp::Time(..) | super::TselStamp::TimeFailed => {
+                return (tsel, SiolStamp::Keep);
+            }
             super::TselStamp::Tse(tse) => tse,
             super::TselStamp::None | super::TselStamp::Failed => own_tse,
             super::TselStamp::Withheld => unreachable!("returned above"),
@@ -5988,25 +5983,18 @@ impl PvDatabase {
     /// decided by its answer: `dbInitLink` (`dbLink.c:115-128`) makes a DB
     /// link this IOC does not serve a CA link, so its timestamp comes from
     /// the CA lset's cached monitor and carries no userTag. The latch is the
-    /// link's own, never a channel opened for the lookup. It is addressed by
-    /// the bare record, as C `TSEL_modified` cuts a `.TIME` TSEL's name.
+    /// link's own, never a channel opened for the lookup.
     fn db_link_time_stamp_tag(
         &self,
         db: &crate::server::record::DbLink,
-    ) -> Option<(crate::types::WallTime, u64)> {
+    ) -> Option<(crate::types::WallTime, Option<u64>)> {
         match self.db_link_target(db) {
             super::links::LinkTarget::Local(src) => {
                 let g = src.read();
-                Some((g.common.time, g.common.utag))
+                Some((g.common.time, Some(g.common.utag)))
             }
             super::links::LinkTarget::LocalNotRecord => None,
-            super::links::LinkTarget::External => self
-                .external_link_time(crate::server::record::ExternalRef {
-                    lset: crate::server::record::LinkSetTarget::Ca,
-                    name: db.target().record.as_bytes(),
-                    open: db.external().open,
-                })
-                .map(ext_time_pair),
+            super::links::LinkTarget::External => self.ca_link_time_stamp(db.external()),
         }
     }
 
@@ -6073,9 +6061,13 @@ impl PvDatabase {
     /// decided under whatever guard the caller already holds. C `recGbl.c:315`
     /// wraps the whole TSEL read in `if (!dbLinkIsConstant(plink))`: a constant
     /// or unset TSEL is skipped outright and TSE keeps its own value.
-    fn tsel_link(instance: &RecordInstance) -> Option<Arc<crate::server::record::ParsedLink>> {
-        (instance.common.stamp_mode() == crate::server::record::StampMode::FromTsel)
-            .then(|| Arc::clone(instance.parsed_tsel.shared()))
+    fn tsel_link(instance: &RecordInstance) -> Option<TselLink> {
+        (instance.common.stamp_mode() == crate::server::record::StampMode::FromTsel).then(|| {
+            TselLink {
+                link: Arc::clone(instance.parsed_tsel.shared()),
+                is_time: instance.common.tsel_is_time(),
+            }
+        })
     }
 
     /// The link half of [`Self::read_tsel`]. Takes other records' locks, so
@@ -6083,67 +6075,21 @@ impl PvDatabase {
     fn read_tsel_link(
         &self,
         rec: InFrame<'_>,
-        tsel_link: Arc<crate::server::record::ParsedLink>,
+        tsel_link: TselLink,
         visited: &mut ProcStack,
     ) -> super::TselStamp {
-        // A TSEL link pointing at a `.TIME` field copies that record's
-        // timestamp+utag into `time`/`utag`, and the TSE→TIME half does not
-        // run at all — C returns before it, leaving TSE alone.
-        // C `TSEL_modified`
-        // (dbLink.c:71-87) sets `DBLINK_FLAG_TSELisTIME` for ANY
-        // `PV_LINK` tsel whose pvname contains `.TIME`, set BEFORE the
-        // DB-vs-CA decision (dbLink.c:118) — so a local-DB link AND a
-        // CA link both qualify. `recGblGetTimeStampSimm`
-        // (recGbl.c:316-321) then copies the link's time+utag via
-        // `dbGetTimeStampTag` and RETURNS, never loading TSE from the
-        // value (even when the read fails). A pva link is a
-        // `JSON_LINK` and returns early from `dbInitLink`
-        // (dbLink.c:107) before `TSEL_modified`, so C never flags it;
-        // pva TSEL `.TIME` is intentionally excluded here.
-        //
-        // The field comes from the SPLIT, not from the link's raw halves: C
-        // truncates the pvname at `.TIME` (`strstr` then `*pfieldname = 0`,
-        // dbLink.c:81-85), so `TSEL="SRC.TIME[0]"` is flagged TSELisTIME and
-        // the filter is discarded with the rest of the tail. The raw halves
-        // leave that link as record `SRC.TIME[0]` with field `VAL`, which is
-        // neither `.TIME` nor a record — the flag was never set and the
-        // record stamped itself.
-        let tsel_is_time = match &*tsel_link {
-            crate::server::record::ParsedLink::Db(link) => {
-                link.target().field.eq_ignore_ascii_case("TIME")
-            }
-            crate::server::record::ParsedLink::Ca(ca) => ca_tsel_time_record(&ca.pv).is_some(),
-            _ => false,
-        };
-        if tsel_is_time {
-            // C `dbGetTimeStampTag(plink, &prec->time, &prec->utag)`
-            // (recGbl.c:317) copies BOTH the link's time AND utag —
-            // through the owner, which returns the pair as one
-            // consistent snapshot of the source.
-            //
-            // `TSEL_modified` strips `.TIME` from the pvname BEFORE the
-            // DB-vs-CA decision (dbLink.c:115-118), so the link the
-            // owner reads is the one addressing the source RECORD, not
-            // its `.TIME` field.
-            let src_time = match &*tsel_link {
-                crate::server::record::ParsedLink::Db(_) => self.db_get_time_stamp_tag(&tsel_link),
-                crate::server::record::ParsedLink::Ca(ca) => match ca_tsel_time_record(&ca.pv) {
-                    Some(rec_name) => self.db_get_time_stamp_tag(
-                        &crate::server::record::ParsedLink::Ca(crate::server::record::CaLink {
-                            pv: rec_name.into(),
-                            ..ca.clone()
-                        }),
-                    ),
-                    None => None,
-                },
-                _ => None,
-            };
-            // C returns after the TSELisTIME branch even when the read
-            // fails (recGbl.c:317-320): keep the record's current time
-            // rather than falling through to load TSE from the value.
-            match src_time {
-                Some((src_time, src_utag)) => super::TselStamp::Time(src_time, src_utag),
-                None => super::TselStamp::None,
+        if tsel_link.is_time {
+            // C `dbGetTimeStampTag(plink, &prec->time, &prec->utag)` and its
+            // `return` (`recGbl.c:316-321`), taken whether it failed or not.
+            match self.db_get_time_stamp_tag(&tsel_link.link) {
+                Some((time, utag)) => super::TselStamp::Time(time, utag),
+                None => {
+                    crate::runtime::log::errlog_vprintf(format_args!(
+                        "recGblGetTimeStamp: dbGetTimeStamp failed for {}.TSEL\n",
+                        rec.unframed().name()
+                    ));
+                    super::TselStamp::TimeFailed
+                }
             }
         } else {
             use crate::server::recgbl::simm::LinkFetch;
@@ -6155,7 +6101,7 @@ impl PvDatabase {
             let short = crate::server::record::InputLinkRequest::As(
                 crate::server::record::LinkReadAs::Short,
             );
-            match self.db_try_get_link_requested(rec, "TSEL", &tsel_link, short, visited) {
+            match self.db_try_get_link_requested(rec, "TSEL", &tsel_link.link, short, visited) {
                 LinkFetch::Value(val) => super::TselStamp::Tse(val.to_dbf_i16().unwrap_or(0)),
                 LinkFetch::Failed => super::TselStamp::Failed,
                 LinkFetch::NoData => super::TselStamp::None,
@@ -13140,6 +13086,13 @@ fn raise_simm_alarm(common: &mut crate::server::record::CommonFields, sims: i16)
     );
 }
 
+/// A record's `TSEL` link, read under its guard for a use after it.
+struct TselLink {
+    link: Arc<crate::server::record::ParsedLink>,
+    /// C `DBLINK_FLAG_TSELisTIME`.
+    is_time: bool,
+}
+
 /// What `recGblGetTimeStampSimm`'s simulation arm (`recGbl.c:332-346`) stamps a
 /// record whose `TSE` is `epicsTimeEventDeviceTime`, read before the data
 /// guard because the source's time is another record's.
@@ -13148,7 +13101,7 @@ enum SiolStamp {
     /// A constant SIOL: `epicsTimeGetCurrent`.
     Now,
     /// `dbGetTimeStampTag(siol, &time, &utag)`.
-    From(crate::types::WallTime, u64),
+    From(crate::types::WallTime, Option<u64>),
     /// The read failed: C errlogs and leaves `time` alone.
     Keep,
 }
@@ -13159,7 +13112,9 @@ impl SiolStamp {
             SiolStamp::Now => common.time = crate::types::WallTime::now(),
             SiolStamp::From(time, utag) => {
                 common.time = time;
-                common.utag = utag;
+                if let Some(utag) = utag {
+                    common.utag = utag;
+                }
             }
             SiolStamp::Keep => {}
         }

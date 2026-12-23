@@ -1579,6 +1579,8 @@ mod link_cache {
         pub(super) parsed: Arc<ParsedLink>,
         /// `dbParseLink`'s answer, which [`Self::relink`] leaves alone.
         as_parsed: Arc<ParsedLink>,
+        /// C `DBLINK_FLAG_TSELisTIME`: `parsed` is a TSEL cut at `.TIME`.
+        pub(super) tsel_is_time: bool,
         /// The new dset of a device-link put, prepared before the hold by
         /// [`Self::ask_add_record`].
         pub(super) device: Option<PreparedDevice>,
@@ -1641,12 +1643,17 @@ mod link_cache {
             .into_iter()
             .find(|(f, _)| f.eq_ignore_ascii_case(field))?;
             let text = text.clone();
-            let parsed = parse(text.as_bytes(), ftype);
+            let as_parsed = parse(text.as_bytes(), ftype);
+            let time_source = (field == "TSEL")
+                .then(|| as_parsed.tsel_time_source())
+                .flatten()
+                .map(Arc::new);
             Some(PreparedCommonLink {
                 field,
                 ftype,
-                as_parsed: Arc::clone(&parsed),
-                parsed,
+                tsel_is_time: time_source.is_some(),
+                parsed: time_source.unwrap_or_else(|| Arc::clone(&as_parsed)),
+                as_parsed,
                 text,
                 device: None,
                 add_record_refusal: None,
@@ -11213,6 +11220,7 @@ impl RecordInstance {
                 if let Some(link) = link {
                     std::mem::swap(&mut self.common.text.tsel, &mut link.text);
                     self.set_link("TSEL", &mut link.parsed, ParsedFrom::default());
+                    self.common.set_tsel_is_time(link.tsel_is_time);
                 }
             }
             "UTAG" => {

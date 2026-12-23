@@ -1431,11 +1431,14 @@ impl CalcVal {
         )
     }
 
-    pub(crate) fn set_stamp(&self, time: crate::types::WallTime, utag: u64) {
+    /// A source with no tag to lend (`None`) leaves the slot as it is.
+    pub(crate) fn set_stamp(&self, time: crate::types::WallTime, utag: Option<u64>) {
         use std::sync::atomic::Ordering::Relaxed;
         let unix = u64::try_from(time.since_unix_epoch().as_nanos()).unwrap_or(u64::MAX);
         self.0[Self::TIME].store(unix.wrapping_sub(Self::EPICS_EPOCH_NANOS), Relaxed);
-        self.0[Self::UTAG].store(utag, Relaxed);
+        if let Some(utag) = utag {
+            self.0[Self::UTAG].store(utag, Relaxed);
+        }
     }
 
     fn load(&self, slot: usize) -> f64 {
@@ -2606,6 +2609,30 @@ impl ParsedLink {
     /// A DB link, shared behind the `Arc` [`ParsedLink::Db`] carries.
     pub fn db(link: DbLink) -> Self {
         ParsedLink::Db(std::sync::Arc::new(link))
+    }
+
+    /// C `TSEL_modified` (`dbLink.c:71-87`): the link a `TSEL` whose name
+    /// holds `.TIME` becomes ahead of the DB-or-CA choice, its name cut there,
+    /// so what is opened is the record itself. `None` for any other `TSEL`.
+    /// Asked of a parse nothing has opened yet, whose latch it takes over.
+    pub(crate) fn tsel_time_source(&self) -> Option<Self> {
+        fn cut(name: &[u8]) -> Option<&[u8]> {
+            let at = name.windows(5).position(|w| w == b".TIME")?;
+            Some(&name[..at])
+        }
+        match self {
+            ParsedLink::Db(l) => Some(Self::db(DbLink::new(
+                cut(l.pvname())?,
+                l.policy,
+                l.monitor_switch,
+                l.ftype,
+            ))),
+            ParsedLink::Ca(ca) if !ca.json => Some(ParsedLink::Ca(CaLink {
+                pv: cut(&ca.pv)?.into(),
+                ..ca.clone()
+            })),
+            _ => None,
+        }
     }
 
     /// The static [`DbLinkType`] this link's text parses to — C's

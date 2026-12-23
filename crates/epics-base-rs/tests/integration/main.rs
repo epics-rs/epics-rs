@@ -1115,6 +1115,7 @@ mod tsel_failure_alarm_follows_the_record_c_order;
 mod tsel_resolves_at_the_stamp_point;
 mod tsel_sdis_calc_link_keeps_its_val;
 mod tsel_time_link_does_not_write_tse;
+mod tsel_time_over_ca_opens_the_record;
 mod two_lnkn_rows_to_one_pv_put_twice;
 mod types_tests;
 mod udf_alarm_severity_is_per_record;

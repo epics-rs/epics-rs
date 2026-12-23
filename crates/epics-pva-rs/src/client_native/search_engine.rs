@@ -2426,13 +2426,14 @@ impl SearchTarget {
     }
 }
 
-/// The host's interfaces for the `@iface` of `eps`, `None` when they could not
-/// be read: [`crate::config::IfaceMap`] turns that into an empty map, and one
-/// that was read lists the loopback at least. Empty when none is named.
+/// [`IfaceMap::read_for`] the entries `eps`, `None` when the interfaces could
+/// not be read.
+///
+/// [`IfaceMap::read_for`]: crate::config::IfaceMap::read_for
 pub(super) fn read_ifaces(eps: &[Endpoint]) -> Option<crate::config::IfaceMap> {
-    let map = crate::config::IfaceMap::for_endpoints(eps.iter());
-    let named = eps.iter().any(|ep| ep.iface.is_some());
-    (!named || map != crate::config::IfaceMap::default()).then_some(map)
+    let read = crate::config::IfaceMap::read_for(eps.iter());
+    read.inspect_err(|e| debug!("interface enumeration failed: {e}"))
+        .ok()
 }
 
 /// Where a SEARCH goes, a group with the interface it leaves by.
@@ -2459,46 +2460,21 @@ pub(super) fn egress(
 ) -> std::io::Result<Egress> {
     let unread = crate::config::IfaceMap::default();
     let ifmap = read.unwrap_or(&unread);
-    // `Endpoint::parse` turns an address into its interface's name for a v4
-    // group alone, and `IfaceMap` cannot say which holds a v6 one: that is
-    // left to the routing table.
-    let iface = ep
-        .iface
-        .as_deref()
-        .and_then(|iface| match iface.parse::<IpAddr>() {
-            Ok(IpAddr::V4(held)) => ifmap.name_of_v4(held).or(Some(iface)),
-            Ok(IpAddr::V6(_)) => None,
-            Err(_) => Some(iface),
-        });
-    let down = |iface: &str| {
-        let why = match read {
-            Some(_) => "is not up or has no address of this family",
-            None => "is not known: the interfaces could not be read",
-        };
-        std::io::Error::new(
-            std::io::ErrorKind::AddrNotAvailable,
-            format!("{iface} {why}"),
-        )
+    let to = match ep.addr {
+        SocketAddr::V4(v4) if v4.ip().is_multicast() => ep
+            .mcast_iface_v4(ifmap)
+            .map(|iface| Egress::GroupV4(v4, iface)),
+        SocketAddr::V6(v6) if v6.ip().is_multicast() => ep
+            .mcast_iface_v6(ifmap)
+            .map(|index| Egress::GroupV6(v6, index)),
+        _ => ep.scoped_addr(ifmap).map(Egress::Routed),
     };
-    let index = || match iface.map(|name| (name, ifmap.index_of(name))) {
-        Some((name, 0)) => Err(down(name)),
-        Some((_, index)) => Ok(index),
-        None => Ok(0),
-    };
-    Ok(match ep.addr {
-        SocketAddr::V4(v4) if v4.ip().is_multicast() => {
-            let held = iface.map_or(Ipv4Addr::UNSPECIFIED, |name| ifmap.address_of_v4(name));
-            match iface {
-                Some(name) if held.is_unspecified() => return Err(down(name)),
-                _ => Egress::GroupV4(v4, held),
-            }
-        }
-        SocketAddr::V6(v6) if v6.ip().is_multicast() => Egress::GroupV6(v6, index()?),
-        SocketAddr::V6(mut v6) if v6.ip().is_unicast_link_local() && v6.scope_id() == 0 => {
-            v6.set_scope_id(index()?);
-            Egress::Routed(v6.into())
-        }
-        addr => Egress::Routed(addr),
+    to.map_err(|e| match (&ep.iface, read) {
+        (Some(iface), None) => std::io::Error::new(
+            e.kind(),
+            format!("{iface} is not known: the interfaces could not be read"),
+        ),
+        _ => e,
     })
 }
 
@@ -7966,6 +7942,7 @@ mod tests {
             addr: addr.parse().expect("an address"),
             ttl,
             iface: Some(iface.to_owned()),
+            scoped: false,
         }
     }
 
@@ -8000,7 +7977,7 @@ mod tests {
             index: 7,
             v4: vec![Ipv4Addr::LOCALHOST],
             bcast: Vec::new(),
-            v6: None,
+            v6: Vec::new(),
         }])
     }
 
@@ -8095,7 +8072,7 @@ mod tests {
             index: i32::MAX as u32,
             v4: vec![Ipv4Addr::new(203, 0, 113, 99)],
             bcast: Vec::new(),
-            v6: None,
+            v6: Vec::new(),
         };
         u.destinations.host.names = Some(crate::config::IfaceMap::from_ifaces(vec![gone]));
         let first = warnings_of_a_burst(&mut u);
@@ -8222,14 +8199,15 @@ mod tests {
                 Egress::Routed("[fe80::1%7]:5076".parse().unwrap())
             );
         }
-        for addr in ["192.0.2.1:5076", "[2001:db8::1]:5076", "[fe80::1%3]:5076"] {
+        for addr in ["192.0.2.1:5076", "[2001:db8::1]:5076"] {
             assert_eq!(
                 to(addr, "gone0").expect(addr),
                 Egress::Routed(addr.parse().unwrap())
             );
         }
         let routed = |addr: &str| {
-            let ep = Endpoint::from(addr.parse::<SocketAddr>().unwrap());
+            let mut ep = on_iface(addr, -1, "");
+            ep.iface = None;
             egress(&ep, Some(&ifmap)).expect(addr)
         };
         assert_eq!(
@@ -8240,6 +8218,10 @@ mod tests {
         assert_eq!(
             routed("[fe80::1]:5076"),
             Egress::Routed("[fe80::1]:5076".parse().unwrap())
+        );
+        assert_eq!(
+            routed("[fe80::1%3]:5076"),
+            Egress::Routed("[fe80::1%3]:5076".parse().unwrap())
         );
     }
 

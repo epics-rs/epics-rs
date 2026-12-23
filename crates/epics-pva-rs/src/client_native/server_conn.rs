@@ -1216,7 +1216,7 @@ async fn tls_over(
     let ReadSide {
         reader, last_rx, ..
     } = ReadSide::plain(reader, clock);
-    let connector = tokio_rustls::TlsConnector::from(tls.config.clone());
+    let connector = tls.connector();
     let tls_stream = tokio::select! {
         biased;
         res = connector.connect(server_name, tokio::io::join(reader, counted)) => {
@@ -7742,6 +7742,98 @@ pub(crate) mod tests {
         let nameless = rcgen::DistinguishedName::new();
         assert_eq!(seen(Some(nameless)).await, (true, None));
         assert_eq!(seen(None).await, (false, None));
+    }
+
+    /// rustls resumes a session without asking its verifier, so a client that
+    /// kept one would take a server whose certificate has expired since.
+    #[cfg(feature = "tls")]
+    #[epics_macros_rs::epics_test]
+    async fn a_server_certificate_is_verified_for_every_circuit() {
+        use std::io::{Read as _, Write as _};
+
+        #[derive(Debug)]
+        struct Clock(AtomicU64);
+        impl rustls::time_provider::TimeProvider for Clock {
+            fn current_time(&self) -> Option<rustls::pki_types::UnixTime> {
+                let now = Duration::from_secs(self.0.load(Ordering::SeqCst));
+                Some(rustls::pki_types::UnixTime::since_unix_epoch(now))
+            }
+        }
+        let end = rcgen::date_time_ymd(2100, 1, 1);
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        params.not_after = end;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let end = end.unix_timestamp().unsigned_abs();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let roots = Arc::new(roots);
+
+        for version in rustls::ALL_VERSIONS {
+            let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+            let server_cfg = Arc::new(
+                rustls::ServerConfig::builder_with_protocol_versions(&[version])
+                    .with_no_client_auth()
+                    .with_single_cert(vec![cert.der().clone()], key.into())
+                    .unwrap(),
+            );
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let hello = [set_byte_order(), validation_request(&["anonymous"])].concat();
+                [(); 3].map(|()| {
+                    let (mut sock, _) = listener.accept().unwrap();
+                    let mut tls = rustls::ServerConnection::new(server_cfg.clone()).unwrap();
+                    let mut tls = rustls::Stream::new(&mut tls, &mut sock);
+                    // A client that ends the handshake ends this circuit.
+                    let served = tls
+                        .write_all(&hello)
+                        .and_then(|()| tls.read(&mut [0; 4096]))
+                        .and_then(|_| tls.write_all(&validated(&[0xFF])))
+                        .and_then(|()| tls.read_to_end(&mut Vec::new()));
+                    drop(served);
+                    tls.conn.handshake_kind()
+                })
+            });
+
+            let clock = Arc::new(Clock(AtomicU64::new(end - 5)));
+            let mut client_cfg = rustls::ClientConfig::builder()
+                .with_root_certificates(roots.clone())
+                .with_no_client_auth();
+            client_cfg.time_provider = clock.clone();
+            let tls = Arc::new(crate::auth::TlsClientConfig {
+                config: Arc::new(client_cfg),
+                trust_roots: roots.clone(),
+            });
+            let reactor = crate::test_reactor();
+            let connect = || {
+                ServerConn::connect_tls(
+                    &reactor,
+                    addr,
+                    "localhost",
+                    tls.clone(),
+                    b"op",
+                    b"box",
+                    ConnConfig {
+                        tcp_timeout: fact_budget::FACT_BUDGET,
+                        max_message_size: None,
+                    },
+                )
+            };
+            for _ in 0..2 {
+                connect().await.unwrap().close();
+            }
+            clock.0.store(end + 5, Ordering::SeqCst);
+            let refused = connect().await.err().map(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_some_and(|e| e.contains("certificate expired")),
+                "{version:?}: {refused:?}"
+            );
+            let full = Some(rustls::HandshakeKind::Full);
+            assert_eq!(server.join().unwrap()[..2], [full, full], "{version:?}");
+        }
     }
 
     /// Every read deadline of a `pvas://` circuit runs from the socket's last

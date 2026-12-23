@@ -30,17 +30,21 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use epics_base_rs::runtime::accept::AcceptBackoff;
+use epics_libcom_rs::runtime::socket::server_listener;
+use parking_lot::Mutex;
 #[cfg(feature = "tls")]
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, error, warn};
 
-use crate::error::{PvaError, PvaResult};
+#[cfg(feature = "tls")]
+use crate::error::PvaError;
+use crate::error::PvaResult;
 
 use super::peers::ConnSlot;
 use super::runtime::PvaServerConfig;
 use super::search::Claims;
-use super::search_engine::serves_plaintext;
+use super::serv_iface::bind_tls;
 use super::source::{ChannelInvalidator, DynSource};
 #[cfg(feature = "tls")]
 use super::tcp::SinceProgress;
@@ -112,7 +116,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsWriteHalf<S> {
     }
 }
 
-/// Run the TCP listener forever. Backwards-compat wrapper that
+/// Serve on `bind_addr` forever, and with TLS on `config.tls_port` of the same
+/// interface too, as [`run_tcp_server_on_listener`] does. Wrapper that
 /// drops per-peer stats — equivalent to calling
 /// [`run_tcp_server_with_peers`] with an empty registry the caller
 /// can never read.
@@ -139,7 +144,9 @@ pub async fn run_tcp_server_with_peers(
     config: PvaServerConfig,
     peers: Arc<crate::server_native::peers::PeerRegistry>,
 ) -> PvaResult<()> {
-    let listener = TcpListener::bind(bind_addr).await.map_err(PvaError::Io)?;
+    let listener = server_listener(bind_addr)?;
+    listener.set_nonblocking(true)?;
+    let listener = TcpListener::from_std(listener)?;
     // Standalone single-listener path (not driven by `PvaServer`): create
     // and wire the channel invalidator here so a source served this way —
     // e.g. a PVA gateway — still force-disconnects downstream channels on an
@@ -158,10 +165,13 @@ pub async fn run_tcp_server_with_peers(
 /// the bind-race window that existed when the spawn-and-bind happened
 /// inside the spawned task — concurrent isolated tests can no longer
 /// have their picked-then-dropped ephemeral ports stolen by a peer.
+///
+/// `listener` serves plaintext and TLS. When `config.tls_port` is not its
+/// port, that one is bound beside it for TLS, or a free one if it is taken.
 pub async fn run_tcp_server_on_listener(
     source: DynSource,
     listener: TcpListener,
-    config: PvaServerConfig,
+    mut config: PvaServerConfig,
     peers: Arc<crate::server_native::peers::PeerRegistry>,
     // Server-wide channel invalidator. Each accepted connection holds a
     // receiver; a source publishes the PV name(s) of any channel that must
@@ -169,6 +179,17 @@ pub async fn run_tcp_server_on_listener(
     // See [`ChannelSource::set_channel_invalidator`].
     channel_invalidator: ChannelInvalidator,
 ) -> PvaResult<()> {
+    config.check_tls_is_served(true)?;
+    let addr = listener.local_addr()?;
+    config.tcp_port = addr.port();
+    let mut listeners = vec![HeldListener::new(listener, Role::Plaintext)];
+    if config.tls.is_some() {
+        let (tls, port) = bind_tls(&[addr], config.tls_port)?;
+        config.tls_port = port;
+        for listener in tls {
+            listeners.push(HeldListener::from_std(listener, Role::Tls)?);
+        }
+    }
     let claims = Arc::new(Claims::new(source.clone()));
     let server = Serving {
         source,
@@ -178,7 +199,65 @@ pub async fn run_tcp_server_on_listener(
         claims,
         active: Arc::default(),
     };
-    serve_listener(listener, server).await
+    let serving = listeners
+        .into_iter()
+        .map(|listener| serve_listener(listener, server.clone()));
+    futures_util::future::try_join_all(serving).await?;
+    Ok(())
+}
+
+/// What a listener was bound for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// Plaintext clients, and TLS ones too on a server with TLS.
+    Plaintext,
+    /// The server's TLS port, on an interface without a plaintext listener
+    /// there.
+    Tls,
+}
+
+/// A bound listener, held by its accept loop and by the server's handle. The
+/// first of them to drop its part closes it, so a stop frees the port without
+/// waiting for the loop's task; the loop is not woken, only aborted.
+pub(crate) struct HeldListener {
+    socket: Arc<Mutex<Option<TcpListener>>>,
+    role: Role,
+}
+
+impl HeldListener {
+    fn new(listener: TcpListener, role: Role) -> Self {
+        Self {
+            socket: Arc::new(Mutex::new(Some(listener))),
+            role,
+        }
+    }
+
+    pub(crate) fn from_std(listener: std::net::TcpListener, role: Role) -> std::io::Result<Self> {
+        listener.set_nonblocking(true)?;
+        Ok(Self::new(TcpListener::from_std(listener)?, role))
+    }
+
+    pub(crate) fn part(&self) -> Self {
+        Self {
+            socket: Arc::clone(&self.socket),
+            role: self.role,
+        }
+    }
+
+    /// The next connection, or `None` once closed.
+    async fn accept(&self) -> Option<std::io::Result<(TcpStream, SocketAddr)>> {
+        std::future::poll_fn(|cx| match &*self.socket.lock() {
+            Some(listener) => listener.poll_accept(cx).map(Some),
+            None => std::task::Poll::Ready(None),
+        })
+        .await
+    }
+}
+
+impl Drop for HeldListener {
+    fn drop(&mut self) {
+        *self.socket.lock() = None;
+    }
 }
 
 /// What all the listeners of one server share.
@@ -196,7 +275,7 @@ pub(crate) struct Serving {
 }
 
 /// [`run_tcp_server_on_listener`] for one listener of `server`.
-pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> PvaResult<()> {
+pub(crate) async fn serve_listener(listener: HeldListener, server: Serving) -> PvaResult<()> {
     let Serving {
         source,
         config,
@@ -205,8 +284,6 @@ pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> Pv
         claims,
         active,
     } = server;
-    let bind_addr = listener.local_addr().map_err(PvaError::Io)?;
-    debug!(?bind_addr, "TCP listener up");
     // The accept loop is the server's connection owner, so it is where the
     // capability every per-connection task needs is taken: each task gets a
     // clone, and `handle_connection_io` states the requirement in its
@@ -215,10 +292,7 @@ pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> Pv
         .expect("the PVA accept loop is awaited on the server's reactor");
 
     #[cfg(feature = "tls")]
-    let tls_acceptor = config
-        .tls
-        .as_ref()
-        .map(|cfg| tokio_rustls::TlsAcceptor::from(cfg.config.clone()));
+    let tls_acceptor = config.tls.as_ref().map(|tls| tls.acceptor());
     // Without the `tls` feature there is no rustls type to build an acceptor
     // from — and none is needed: `TlsServerConfig` is uninhabited, so
     // `config.tls` is provably `None` and the config handle itself stands in
@@ -236,11 +310,20 @@ pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> Pv
     // finished JoinHandles.
     let mut conn_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
+    // Searches name `tcp_port` to plaintext clients on every interface, so a
+    // TLS listener on that number serves them too.
+    let role = listener.role;
+    let serves_plaintext = !config.disable_plaintext
+        && (role == Role::Plaintext || config.tls_port == config.tcp_port);
+
     let mut backoff = AcceptBackoff::new();
     loop {
         let accept_result = tokio::select! {
             biased;
-            res = listener.accept() => res,
+            res = listener.accept() => match res {
+                Some(res) => res,
+                None => return Ok(()),
+            },
             // Drain finished connection tasks. Returns None when the
             // set is empty — that branch resolves immediately, but
             // `biased` makes the listener arm preferred so we never
@@ -281,8 +364,9 @@ pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> Pv
                     // passes through this drop.
                     let mut slot = slot;
                     let tx_limit = super::accepted::set_options(&stream);
-                    let local_port = match stream.local_addr() {
-                        Ok(local) => local.port(),
+                    let tcp_port = match stream.local_addr() {
+                        Ok(local) if role == Role::Plaintext => local.port(),
+                        Ok(_) => cfg.tcp_port,
                         Err(e) => {
                             debug!(?peer, "local_addr failed, dropping connection: {e}");
                             return;
@@ -311,7 +395,7 @@ pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> Pv
                     const PEEK_WINDOW: Duration = Duration::from_millis(100);
                     let is_tls_client = match acceptor.as_ref() {
                         None => false,
-                        Some(_) if !serves_plaintext(&cfg, local_port) => true,
+                        Some(_) if !serves_plaintext => true,
                         Some(_) => {
                             let mut b = [0u8; 1];
                             match tokio::time::timeout(PEEK_WINDOW, stream.peek(&mut b)).await {
@@ -371,7 +455,7 @@ pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> Pv
                                             tx_limit,
                                             writer_reactor,
                                             liveness_clock: LivenessClock::System,
-                                            local_port,
+                                            tcp_port,
                                             claims: conn_claims,
                                         },
                                     )
@@ -409,7 +493,7 @@ pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> Pv
                                     tx_limit,
                                     writer_reactor,
                                     liveness_clock: LivenessClock::System,
-                                    local_port,
+                                    tcp_port,
                                     claims: conn_claims,
                                 },
                             )

@@ -16,6 +16,9 @@
 //! - Run pvxs `pvxget` with `EPICS_PVA_TLS_KEYCHAIN=<p12>`.
 //! - Assert pvxget succeeds and round-trips the value.
 //!
+//! The other way round, a client on the environment's keychain reads a TLS
+//! softIocPVX that runs on the certificates pvxs makes for its own tests.
+//!
 //! The Rust↔Rust handshake is already covered by `tests/integration/tls.rs`.
 
 #![cfg(tokio_backend)]
@@ -231,4 +234,231 @@ async fn interop_tls_a_pvxget_over_tls_to_rust_server() {
         stdout.contains("value int32_t = 777"),
         "TLS round-trip missing expected value.\n{stdout}",
     );
+}
+
+fn pvxs_test_certificates() -> PathBuf {
+    super::interop_helpers::pvxs_tls_home()
+        .expect("a TLS-enabled pvxs tree (set PVXS_TLS_HOME)")
+        .join("test")
+        .join(format!("O.{}", super::interop_helpers::pvxs_arch()))
+}
+
+/// A softIocPVX that serves `TLS:AI` as 4.5 on the keychain `server`, and
+/// where it serves it over TLS and takes a SEARCH.
+fn tls_soft_ioc_pvx(
+    dir: &std::path::Path,
+    certs: &std::path::Path,
+    server: &str,
+) -> (
+    impl Sized + use<>,
+    std::net::SocketAddr,
+    u16,
+    super::interop_helpers::PvxsLogs,
+) {
+    use super::interop_helpers::{PvxsLogs, SOFT_IOC_PVX, ioc_ready, soft_ioc_pvx_command};
+
+    let db = dir.join("t.db");
+    std::fs::write(&db, "record(ai, \"TLS:AI\") { field(VAL, \"4.5\") }\n").expect("write db");
+    let logs = PvxsLogs::in_dir(dir, server);
+    let build = || {
+        let ca = named_port::HeldPort::tcp_and_udp();
+        let tls = named_port::HeldPort::tcp();
+        let bin = locate_tls_binary(SOFT_IOC_PVX);
+        let (mut cmd, [tcp, search]) = soft_ioc_pvx_command(&bin, &db, ca.port);
+        cmd.env("EPICS_PVAS_TLS_KEYCHAIN", certs.join(server))
+            .env("EPICS_PVAS_TLS_PORT", tls.port.to_string());
+        (cmd, [tls, tcp, search, ca])
+    };
+    let at = |ports: &[named_port::HeldPort; 4]| ([127, 0, 0, 1], ports[0].port).into();
+    let (ioc, ports) =
+        super::interop_helpers::start_pvxs(&logs, build, |ports, text| ioc_ready(&at(ports), text))
+            .unwrap();
+    let (addr, search) = (at(&ports), ports[2].port);
+    ((ioc, ports), addr, search, logs)
+}
+
+/// pvxs's certificates have a CommonName and no subjectAltName.
+#[test]
+fn interop_tls_an_environment_client_reads_a_pvxs_tls_server() {
+    use epics_pva_rs::pvdata::ScalarValue;
+
+    let certs = pvxs_test_certificates();
+    let ca = certs.join("ca.p12");
+    let keychain = ca.to_str().unwrap();
+    if own_process::rerun_with_env(&[("EPICS_PVA_TLS_KEYCHAIN", keychain)]) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    // One signed by an intermediate, one by the root.
+    for server in ["server1.p12", "superserver1.p12"] {
+        let (_ioc, at, logs) = tls_soft_ioc_pvx(dir.path(), &certs, server);
+        let env = epics_pva_rs::auth::load_client_config().unwrap().unwrap();
+        let client = epics_pva_rs::client_native::context::PvaClient::builder()
+            .timeout(fact_budget::FACT_BUDGET)
+            .server_addr(at)
+            .with_tls(Arc::new(env))
+            .try_build()
+            .unwrap();
+        let got = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(client.pvget("TLS:AI"))
+            .unwrap_or_else(|e| panic!("{server}: {e}\n{}", logs.text()));
+        let epics_pva_rs::pvdata::PvField::Structure(got) = got else {
+            panic!("{server}: {got:?}");
+        };
+        assert_eq!(got.get_value(), Some(&ScalarValue::Double(4.5)), "{server}");
+    }
+}
+
+/// pvxs `tls` takes no TLS session up again (`ossl.cpp:351` sets no session id
+/// context), so a client that offered one was refused.
+#[test]
+fn interop_tls_a_cut_client_is_back_at_a_pvxs_tls_server_by_its_next_circuit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let certs = pvxs_test_certificates();
+    let keychain = certs.join("client1.p12");
+    if own_process::rerun_with_env(&[("EPICS_PVA_TLS_KEYCHAIN", keychain.to_str().unwrap())]) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_ioc, server, _, logs) = tls_soft_ioc_pvx(dir.path(), &certs, "server1.p12");
+    let env = epics_pva_rs::auth::load_client_config().unwrap().unwrap();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = epics_pva_rs::client_native::context::PvaClient::builder()
+            .timeout(fact_budget::FACT_BUDGET)
+            .server_addr(relay.local_addr().unwrap())
+            .with_tls(Arc::new(env))
+            .try_build()
+            .unwrap();
+        let circuits = Arc::new(AtomicUsize::new(0));
+        let cut = Arc::new(tokio::sync::Notify::new());
+        tokio::spawn({
+            let (circuits, cut) = (circuits.clone(), cut.clone());
+            async move {
+                loop {
+                    let (mut client, _) = relay.accept().await.unwrap();
+                    circuits.fetch_add(1, Ordering::SeqCst);
+                    let cut = cut.clone();
+                    tokio::spawn(async move {
+                        let mut server = tokio::net::TcpStream::connect(server).await.unwrap();
+                        tokio::select! {
+                            _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                            () = cut.notified() => {}
+                        }
+                    });
+                }
+            }
+        });
+        let (up, mut watched) = tokio::sync::mpsc::unbounded_channel();
+        let down = up.clone();
+        let _watch = client
+            .connect("TLS:AI")
+            .on_connect(move || up.send(true).unwrap_or_default())
+            .on_disconnect(move || down.send(false).unwrap_or_default())
+            .exec()
+            .await
+            .unwrap();
+        for circuit in 1..=3 {
+            client
+                .pvget("TLS:AI")
+                .await
+                .unwrap_or_else(|e| panic!("circuit {circuit}: {e}\n{}", logs.text()));
+            assert_eq!(circuits.load(Ordering::SeqCst), circuit, "{}", logs.text());
+            while watched.recv().await != Some(true) {}
+            cut.notify_waiters();
+            while watched.recv().await != Some(false) {}
+        }
+    });
+}
+
+/// The certificate is valid when `openssl` saves its session, and has expired
+/// when it offers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interop_tls_an_openssl_client_is_verified_again_with_a_saved_session() {
+    use crate::tls::{Clock, expiring_leaf, make_ca, make_leaf, roots_of};
+    use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedSource};
+    use std::io::{BufRead as _, BufReader, Read as _};
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (ca, ca_key) = make_ca("Site CA");
+    let (leaf, leaf_key) = expiring_leaf(&ca, &ca_key);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let identity = dir.path().join("client.pem");
+    std::fs::write(&identity, leaf.pem() + &leaf_key.serialize_pem()).unwrap();
+
+    for version in rustls::ALL_VERSIONS {
+        for require_client_cert in [true, false] {
+            let what = format!("{:?}, require {require_client_cert}", version.version);
+            let clients = rustls::server::WebPkiClientVerifier::builder(roots_of(&[&ca]));
+            let clients = if require_client_cert {
+                clients.build()
+            } else {
+                clients.allow_unauthenticated().build()
+            };
+            let (server_cert, server_key) = make_leaf("server", &ca, &ca_key);
+            let clock = Clock::before_the_end();
+            let mut config = rustls::ServerConfig::builder_with_protocol_versions(&[version])
+                .with_client_cert_verifier(clients.unwrap())
+                .with_single_cert(vec![server_cert], server_key)
+                .unwrap();
+            config.time_provider = clock.clone();
+            let server = PvaServer::start(
+                Arc::new(SharedSource::new()),
+                PvaServerConfig {
+                    tls: Some(Arc::new(epics_pva_rs::auth::TlsServerConfig {
+                        config: Arc::new(config),
+                        require_client_cert,
+                        trust_roots: roots_of(&[&ca]),
+                    })),
+                    ..PvaServerConfig::isolated()
+                },
+            )
+            .unwrap();
+            let session = dir
+                .path()
+                .join(format!("{require_client_cert}-{version:?}"));
+            let connect = |with_session: &str| {
+                let mut openssl = std::process::Command::new("openssl");
+                openssl
+                    .args(["s_client", "-ign_eof", "-connect"])
+                    .arg(server.tls_addr().unwrap().to_string())
+                    .arg(match version.version {
+                        rustls::ProtocolVersion::TLSv1_2 => "-tls1_2",
+                        _ => "-tls1_3",
+                    })
+                    .arg("-cert")
+                    .arg(&identity)
+                    .arg("-key")
+                    .arg(&identity)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                if with_session == "-sess_out" || session.exists() {
+                    openssl.arg(with_session).arg(&session);
+                }
+                let mut openssl = openssl.spawn().expect("the openssl CLI");
+                // A server that lets it in starts with the magic of PVA.
+                let mut said = Vec::new();
+                BufReader::new(openssl.stdout.take().unwrap())
+                    .read_until(0xCA, &mut said)
+                    .unwrap();
+                let _ = openssl.kill();
+                openssl.wait().unwrap();
+                let let_in = said.last() == Some(&0xCA);
+                let mut said = String::from_utf8_lossy(&said).into_owned();
+                let mut stderr = openssl.stderr.take().unwrap();
+                stderr.read_to_string(&mut said).unwrap();
+                (let_in, said)
+            };
+            let (let_in, said) = tokio::task::block_in_place(|| connect("-sess_out"));
+            assert!(let_in, "{what}: {said}");
+            clock.pass_the_end();
+            let (let_in, said) = tokio::task::block_in_place(|| connect("-sess_in"));
+            assert!(!let_in, "{what}: {said}");
+            assert!(said.contains("certificate expired"), "{what}: {said}");
+            server.stop();
+        }
+    }
 }

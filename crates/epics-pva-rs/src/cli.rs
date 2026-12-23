@@ -328,25 +328,6 @@ pub fn print_effective_config(client: &crate::client_native::context::PvaClient)
     epics_libcom_rs::stderr_print!("{}", effective_config_string(client));
 }
 
-/// Render one resolved [`crate::config::env::Endpoint`] the way pvxs prints
-/// an effective address-list entry: the address as `SockAddr` prints it
-/// (`:port` only when non-zero, `util.cpp:660-690`), and a multicast entry's
-/// `,ttl@iface` modifiers as `SockEndpoint::operator<<` prints them
-/// (`config.cpp:125-135`).
-fn format_endpoint(ep: &crate::config::env::Endpoint) -> String {
-    use std::fmt::Write;
-    let mut s = crate::config::env::sock_addr_text(ep.addr);
-    if ep.addr.ip().is_multicast() {
-        if ep.ttl != 0 {
-            let _ = write!(s, ",{}", ep.ttl);
-        }
-        if let Some(iface) = &ep.iface {
-            let _ = write!(s, "@{iface}");
-        }
-    }
-    s
-}
-
 /// pvxs `client::Config`'s `operator<<` (`config.cpp:653-663`): the sorted
 /// `updateDefs()` map (`config.cpp:613-622`), one `KEY=value` per line, each
 /// behind the stream's current `indent{}` (`util.cpp:128-139`): none for
@@ -355,7 +336,7 @@ fn client_config_lines(cfg: &crate::config::env::Config, indent: &str) -> String
     use std::fmt::Write;
     let join = |eps: &[crate::config::env::Endpoint]| {
         eps.iter()
-            .map(format_endpoint)
+            .map(crate::config::env::sock_endpoint_text)
             .collect::<Vec<_>>()
             .join(" ")
     };
@@ -450,16 +431,11 @@ fn server_config_lines(
     use std::fmt::Write;
     let join = |eps: &[crate::config::env::Endpoint]| {
         eps.iter()
-            .map(format_endpoint)
+            .map(crate::config::env::sock_endpoint_text)
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let ignore = cfg
-        .ignore_addrs
-        .iter()
-        .map(|&(ip, port)| crate::config::env::sock_addr_text(std::net::SocketAddr::new(ip, port)))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let ignore = join(&cfg.ignore_addrs);
     let mut s = String::new();
     let _ = writeln!(
         s,

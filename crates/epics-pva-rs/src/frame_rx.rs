@@ -102,7 +102,21 @@ impl FrameRx {
         if self.may_frame() {
             return Ok(Some(0));
         }
-        let n = if let Some((header, payload)) = &mut self.partial {
+        self.read_ahead(reader).await
+    }
+
+    /// [`Self::read_from`] for a caller that takes no frames for now and has
+    /// to see the peer close: it reads past the frames in hand, and waits for
+    /// good once they fill the staging buffer.
+    pub(crate) async fn read_ahead<R>(&mut self, reader: &mut R) -> PvaResult<Option<usize>>
+    where
+        R: AsyncRead + Unpin + ?Sized,
+    {
+        let unfinished = self
+            .partial
+            .as_mut()
+            .filter(|(header, payload)| payload.len() < header.payload_length as usize);
+        let n = if let Some((header, payload)) = unfinished {
             let len = header.payload_length as usize;
             if payload.len() == payload.capacity() {
                 let more = step(len, payload.len()) - payload.len();
@@ -114,6 +128,9 @@ impl FrameRx {
             self.staging.drain(..self.start);
             self.start = 0;
             let room = STAGING - self.staging.len();
+            if room == 0 {
+                return std::future::pending().await;
+            }
             reader
                 .read_buf(&mut (&mut self.staging).limit(room))
                 .await?
@@ -306,6 +323,61 @@ mod tests {
         );
         assert!(rx.next_frame().unwrap().is_some());
         assert_eq!(read_now(&mut rx, &mut reader), None, "nothing in hand");
+    }
+
+    /// Reading ahead sees the peer close whatever frame is in hand, waits
+    /// once the staging buffer is full, and changes no frame.
+    #[test]
+    fn reading_ahead_sees_the_close_and_keeps_the_frames() {
+        use futures_util::FutureExt;
+        fn ahead(rx: &mut FrameRx, reader: &mut Pieces) -> Option<Option<usize>> {
+            rx.read_ahead(reader).now_or_never().map(Result::unwrap)
+        }
+        let small = app_frame(Command::Echo.code(), b"a");
+        let big = app_frame(Command::Get.code(), &pattern(STAGING, 7));
+        let tail = app_frame(Command::Echo.code(), b"tail");
+        for (wire, cuts, framed) in [
+            // A frame in hand, whole or not.
+            (vec![&small, &tail], vec![small.len()], 1),
+            (vec![&small, &tail], vec![small.len() + 1, usize::MAX], 1),
+            // A payload read in place: owed, then whole and not yet taken.
+            (vec![&big, &tail], vec![100, usize::MAX], 0),
+        ] {
+            let count = wire.len();
+            let mut reader = Pieces {
+                wire: wire.into_iter().flatten().copied().collect(),
+                at: 0,
+                cuts,
+                next: 0,
+            };
+            let mut rx = FrameRx::new(PeerRole::Client, None);
+            assert!(ahead(&mut rx, &mut reader).unwrap().is_some());
+            let mut frames = Vec::new();
+            for _ in 0..framed {
+                frames.push(rx.next_frame().unwrap().expect("in hand"));
+            }
+            if framed == 0 {
+                assert!(rx.next_frame().unwrap().is_none());
+            }
+            while ahead(&mut rx, &mut reader).expect("room").is_some() {}
+            while let Some(frame) = rx.next_frame().unwrap() {
+                frames.push(frame);
+            }
+            assert_eq!(frames.len(), count);
+            assert_eq!(frames[count - 1].payload, b"tail"[..]);
+            assert_eq!(rx.buffered(), 0);
+        }
+
+        let mut reader = Pieces {
+            wire: small.repeat(STAGING),
+            at: 0,
+            cuts: vec![usize::MAX],
+            next: 0,
+        };
+        let mut rx = FrameRx::new(PeerRole::Client, None);
+        assert_eq!(ahead(&mut rx, &mut reader), Some(Some(STAGING)));
+        assert_eq!(ahead(&mut rx, &mut reader), None, "a full buffer");
+        assert_eq!(reader.at, STAGING);
     }
 
     /// A 1 MiB MONITOR and GET reply between small frames arrive byte-exact

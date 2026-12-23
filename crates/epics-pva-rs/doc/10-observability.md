@@ -17,7 +17,7 @@ Targets follow the module path:
 | `epics_pva_rs::server_native::tcp` | accept, handshake, op dispatch, watermark crossings |
 | `epics_pva_rs::server_native::udp` | search received, beacon emitted |
 | `epics_pva_rs::server_native::shared_pv` | put / post / lifecycle hooks |
-| `epics_pva_rs::auth` | TLS handshake, cap-token verify (when enabled) |
+| `epics_pva_rs::auth` | user and group lookups that fail, keychain certificates that are ignored |
 
 Levels:
 

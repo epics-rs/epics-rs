@@ -1625,7 +1625,14 @@ async fn ex_r1_pipeline_credit_not_consumed_by_filtered_events() {
         }
     });
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Values pushed before the monitor is there are not its to deliver.
+    tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+        while *count.lock() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the monitor's first value");
 
     // Push 30 values. With dec n=3 the filter drops far more than the
     // 4-deep window, so a credit-on-drop bug stalls the stream within
@@ -2547,7 +2554,7 @@ async fn ignore_addr_list_does_not_block_direct_tcp_connect() {
         max_connections: 16,
         monitor_queue_depth: 8,
         // Loopback is on the UDP-search ignore list…
-        ignore_addrs: vec![(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0)],
+        ignore_addrs: vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into()],
         ..PvaServerConfig::isolated()
     };
     let server = PvaServer::start(source, cfg).expect("test server must start");

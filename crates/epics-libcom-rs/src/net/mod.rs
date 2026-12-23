@@ -97,7 +97,8 @@ pub use async_udp_v4::{
 };
 #[cfg(not(epics_embedded_target))]
 pub use iface_map::{
-    ExternalAddr, ExternalIface, IfaceInfo, IfaceMap, all_external, external_addrs, iface_indexes,
+    ExternalAddr, ExternalIface, IfaceInfo, IfaceMap, all_external, external_addrs, iface_index,
+    iface_indexes,
 };
 #[cfg(not(epics_embedded_target))]
 pub use loopback_mcast::{deny_unjoined_multicast, enable_loopback_mcast};

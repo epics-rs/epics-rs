@@ -455,14 +455,19 @@ pub fn ioc_shutdown() -> i32 {
     // first so the join happens with the lifecycle unlocked.
     let owner = lifecycle().scan.take();
     drop(owner);
+    // A parked owner — the database was claimed by another start — trips
+    // nothing on drop, so the published database's facility stops here.
+    if let Some(ctl) = ioc_scan_control() {
+        ctl.stop();
+    }
     // The rest of `scanStop` (`dbScan.c:178-180`): the `scanOnce` worker
     // drains its queue and is joined.
     crate::runtime::task::background_scan_once_stop();
     let db = lifecycle().db.take();
     // `asShutdown` below is for this IOC's cell, which outlives the database.
     let acf = db.as_ref().map(|db| db.acf().clone());
-    // A parked owner — the database was claimed by another start — trips
-    // nothing on drop, so the published database's facility stops here.
+    // Again, for what was built, run or paused while the worker was waited
+    // for.
     if let Some(db) = &db {
         db.scan_control().stop();
     }

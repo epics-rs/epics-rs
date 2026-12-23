@@ -185,45 +185,17 @@ pub(crate) fn egress(
     ep: &Endpoint,
     ifmap: &crate::config::IfaceMap,
 ) -> std::io::Result<SocketAddr> {
-    // `Endpoint::parse` turns an address into its interface's name for a v4
-    // group alone, and `IfaceMap` cannot say which holds a v6 one: that is
-    // left to the routing table.
-    let iface = ep
-        .iface
-        .as_deref()
-        .and_then(|iface| match iface.parse::<IpAddr>() {
-            Ok(IpAddr::V4(held)) => ifmap.name_of_v4(held).or(Some(iface)),
-            Ok(IpAddr::V6(_)) => None,
-            Err(_) => Some(iface),
-        });
-    let index = || iface.map_or(0, |name| ifmap.index_of(name));
-    let named = |found: bool| match iface {
-        Some(iface) if !found => Err(std::io::Error::new(
-            std::io::ErrorKind::AddrNotAvailable,
-            format!("{iface} is not up or has no address of this family"),
-        )),
-        _ => Ok(()),
-    };
-    let mut to = ep.addr;
-    match &mut to {
+    match ep.addr {
         SocketAddr::V4(v4) if v4.ip().is_multicast() => {
-            let addr = iface.map_or(Ipv4Addr::UNSPECIFIED, |name| ifmap.address_of_v4(name));
-            named(!addr.is_unspecified())?;
-            mcast_prep_v4_on(sock, ep.mcast_ttl(), addr, index())?;
+            let index = ep.iface.as_deref().map_or(Ok(0), |n| ifmap.index_of(n))?;
+            mcast_prep_v4_on(sock, ep.mcast_ttl(), ep.mcast_iface_v4(ifmap)?, index)?
         }
         SocketAddr::V6(v6) if v6.ip().is_multicast() => {
-            let index = index();
-            named(index != 0)?;
-            mcast_prep_v6(sock, ep.mcast_ttl(), index)?;
-        }
-        SocketAddr::V6(v6) if v6.ip().is_unicast_link_local() && v6.scope_id() == 0 => {
-            let index = index();
-            named(index != 0)?;
-            v6.set_scope_id(index);
+            mcast_prep_v6(sock, ep.mcast_ttl(), ep.mcast_iface_v6(ifmap)?)?
         }
         _ => {}
     }
-    Ok(to)
+    ep.scoped_addr(ifmap)
 }
 
 /// pvxs `beaconSender6`: a v6-only ephemeral socket for the v6 groups, or
@@ -326,11 +298,13 @@ impl BeaconSender {
         // pvxs sends from the acceptor loop, `PVXTCP` (`server.cpp:388-392`).
         let _ =
             epics_base_rs::runtime::task::enter_ioc_thread(super::blocking::PVA_SERVER_PRIORITY);
+        let mut ifmap = crate::config::IfaceMap::default();
         loop {
             let beacon = self
                 .cycle
                 .frame(self.source.beacon_change(), self.guid, self.transport);
-            let ifmap = crate::config::IfaceMap::for_endpoints(self.dests.iter().map(|d| &d.ep));
+            let named = self.dests.iter().map(|d| &d.ep);
+            ifmap.renew(crate::config::IfaceMap::read_for(named));
             self.send(&beacon, &ifmap);
             if sleep(self.cycle.period()) {
                 return;
@@ -386,6 +360,7 @@ pub(crate) mod tests {
                 addr: "[ff02::1]:5076".parse().unwrap(),
                 ttl: -1,
                 iface: Some(iface.to_owned()),
+                scoped: false,
             })
         };
         let (mut a, mut b) = (on("a"), on("b"));
@@ -454,21 +429,108 @@ pub(crate) mod tests {
             addr: SocketAddr::V6(group),
             ttl: 4,
             iface: Some("lo".to_string()),
+            scoped: false,
         };
         let sref = socket2::SockRef::from(&sock);
         let ifmap = crate::config::IfaceMap::current();
-        assert_eq!(egress(&sock, &ep, &ifmap).unwrap(), ep.addr);
+        let lo = ifmap.index_of("lo").unwrap();
+        let on_lo = std::net::SocketAddrV6::new(*group.ip(), 5076, 0, lo);
+        assert_eq!(egress(&sock, &ep, &ifmap).unwrap(), on_lo.into());
         assert_eq!(sref.multicast_hops_v6().unwrap(), 4);
-        assert_eq!(sref.multicast_if_v6().unwrap(), ifmap.index_of("lo"));
+        assert_eq!(sref.multicast_if_v6().unwrap(), lo);
 
         let unicast = std::net::SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, 5076, 0, 0);
         let ep = Endpoint {
             addr: SocketAddr::V6(unicast),
             ttl: 9,
             iface: None,
+            scoped: false,
         };
         assert_eq!(egress(&sock, &ep, &ifmap).unwrap(), ep.addr);
         assert_eq!(sref.multicast_hops_v6().unwrap(), 4);
+
+        for addr in ["[ff02::1]:5076", "[fe80::1]:5076", "224.0.2.3:5076"] {
+            let ep = Endpoint {
+                addr: addr.parse().unwrap(),
+                ttl: -1,
+                iface: Some("nosuch".to_string()),
+                scoped: false,
+            };
+            let e = egress(&sock, &ep, &ifmap).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::AddrNotAvailable, "{addr}");
+        }
+    }
+
+    /// A TTL no socket takes is not a reason to be silent, nor to go out with
+    /// the one of the destination before.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_ttl_the_system_refuses_goes_out_as_the_default() {
+        let ifmap = crate::config::IfaceMap::current();
+        let v4 = beacon_socket_v4().unwrap();
+        let v6 = beacon_socket_v6();
+        let group = |addr: &str, ttl| Endpoint {
+            addr: addr.parse().unwrap(),
+            ttl,
+            iface: Some("lo".to_string()),
+            scoped: false,
+        };
+        for ttl in [256, 300, -5] {
+            let to = "224.0.2.3:5076";
+            egress(&v4, &group(to, 32), &ifmap).unwrap();
+            assert_eq!(
+                egress(&v4, &group(to, ttl), &ifmap).unwrap(),
+                to.parse().unwrap()
+            );
+            assert_eq!(socket2::SockRef::from(&v4).multicast_ttl_v4().unwrap(), 1);
+            let Some(v6) = &v6 else { continue };
+            let to = "[ff02::1]:5076";
+            egress(v6, &group(to, 32), &ifmap).unwrap();
+            egress(v6, &group(to, ttl), &ifmap).unwrap();
+            assert_eq!(socket2::SockRef::from(v6).multicast_hops_v6().unwrap(), 1);
+        }
+    }
+
+    /// A server with no descriptor left cannot ask for the interfaces. Its
+    /// beacons to a group on one of them go on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_server_out_of_descriptors_keeps_its_beacons() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let group = Ipv4Addr::new(224, 0, 2, 78);
+        let receiver = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        receiver
+            .join_multicast_v4(&group, &Ipv4Addr::LOCALHOST)
+            .unwrap();
+        receiver
+            .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .unwrap();
+        let port = receiver.local_addr().unwrap().port();
+        let config = crate::server_native::PvaServerConfig {
+            beacon_destinations: vec![Endpoint {
+                addr: (group, port).into(),
+                ttl: -1,
+                iface: Some("lo".to_string()),
+                scoped: false,
+            }],
+            auto_beacon: false,
+            ..Default::default()
+        };
+        let source = std::sync::Arc::new(crate::server_native::SharedSource::new());
+        let sender = BeaconSender::bind(source, &config, 5076).unwrap();
+        let mut none_left = None;
+        sender.run(&mut |_| {
+            let second = none_left.is_some();
+            none_left.get_or_insert_with(own_process::NoFdLeft::hold);
+            second
+        });
+        for sequence in 0..2 {
+            let mut beacon = [0; 128];
+            receiver.recv(&mut beacon).unwrap();
+            assert_eq!(beacon[8 + 12 + 1], sequence);
+        }
     }
 
     /// A destination that needs its interface has nowhere to go while that is
@@ -484,6 +546,7 @@ pub(crate) mod tests {
                 addr: addr.parse().expect("an address"),
                 ttl: -1,
                 iface: iface.map(str::to_owned),
+                scoped: false,
             };
             let sock = if ep.addr.is_ipv4() { &v4 } else { &v6 };
             egress(sock, &ep, &crate::config::IfaceMap::default())
@@ -493,9 +556,11 @@ pub(crate) mod tests {
             assert!(refused.to_string().contains("gone0"), "{refused}");
             assert_eq!(to(addr, None).expect(addr).to_string(), addr);
         }
-        for addr in ["192.0.2.1:5076", "[2001:db8::1]:5076", "[fe80::1%7]:5076"] {
+        for addr in ["192.0.2.1:5076", "[2001:db8::1]:5076"] {
             assert_eq!(to(addr, Some("gone0")).expect(addr).to_string(), addr);
         }
+        let scoped = "[fe80::1%7]:5076";
+        assert_eq!(to(scoped, None).expect(scoped).to_string(), scoped);
     }
 
     /// A group on an interface that is listed and that the system refuses,
@@ -525,6 +590,7 @@ pub(crate) mod tests {
                 addr: (addr, clients[n].local_addr().unwrap().port()).into(),
                 ttl: -1,
                 iface: iface.map(str::to_owned),
+                scoped: false,
             };
             Self {
                 dests: vec![
@@ -587,13 +653,14 @@ pub(crate) mod tests {
             addr: "[ff02::1]:5076".parse().unwrap(),
             ttl: -1,
             iface: Some(iface.to_owned()),
+            scoped: false,
         };
         egress(&sock, &ep("n0"), &to.ifmap).expect("loopback");
         egress(&sock, &ep("n1"), &to.ifmap).expect_err("no interface has that index");
     }
 
-    /// An IPv4 address names the interface that holds it, for either family;
-    /// one that none holds is not up. No map says which holds an IPv6 one.
+    /// An address names the interface that holds it, for either family; one
+    /// that none holds is not up.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_destination_may_name_its_interface_by_address() {
@@ -606,19 +673,23 @@ pub(crate) mod tests {
                 addr: addr.parse().expect("an address"),
                 ttl: -1,
                 iface: Some(iface.to_owned()),
+                scoped: false,
             };
             egress(&sock, &ep, &ifmap)
         };
         let leaves_by = || socket2::SockRef::from(&sock).multicast_if_v6().unwrap();
-        let lo = ifmap.index_of("lo");
+        let lo = ifmap.index_of("lo").unwrap();
 
         let group = "[ff02::42]:5076";
-        assert_eq!(to(group, "127.0.0.1").unwrap().to_string(), group);
+        assert_eq!(
+            to(group, "127.0.0.1").unwrap().to_string(),
+            format!("[ff02::42%{lo}]:5076")
+        );
         assert_eq!(leaves_by(), lo);
-        assert_eq!(to(group, "fe80::1").unwrap().to_string(), group);
-        assert_eq!(leaves_by(), 0);
-        let refused = to(group, "192.0.2.7").expect_err("no such interface");
-        assert!(refused.to_string().contains("192.0.2.7"), "{refused}");
+        for held_by_none in ["192.0.2.7", "2001:db8::7"] {
+            let refused = to(group, held_by_none).expect_err("no such interface");
+            assert!(refused.to_string().contains(held_by_none), "{refused}");
+        }
 
         let scoped = to("[fe80::1]:5076", "127.0.0.1").unwrap();
         assert_eq!(scoped.to_string(), format!("[fe80::1%{lo}]:5076"));
@@ -628,6 +699,7 @@ pub(crate) mod tests {
             addr: "239.255.7.7:5076".parse().unwrap(),
             ttl: -1,
             iface: Some("127.0.0.1".to_owned()),
+            scoped: false,
         };
         assert_eq!(egress(&sock, &ep, &ifmap).unwrap(), ep.addr);
         let sref = socket2::SockRef::from(&sock);
@@ -685,6 +757,7 @@ pub(crate) mod tests {
                 addr: SocketAddr::new(addr.parse().expect("an address"), port),
                 ttl: -1,
                 iface: Some(iface.to_owned()),
+                scoped: false,
             }
         }
 

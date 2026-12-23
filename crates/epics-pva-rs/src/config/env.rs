@@ -12,7 +12,7 @@ use std::ffi::{OsStr, OsString};
 use std::net::Ipv4Addr;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::env;
 use epics_base_rs::runtime::env::get_lossy as getenv;
@@ -178,10 +178,7 @@ impl PvaConfigDefs {
 /// modifiers on the UDP send path use [`parse_endpoints_with_port`]
 /// instead.
 pub fn parse_addr_list_with_port(env: &str, default_port: u16) -> Vec<SocketAddr> {
-    parse_endpoints_with_port(env, default_port)
-        .iter()
-        .map(Endpoint::scoped_addr)
-        .collect()
+    fixed_addrs(&parse_endpoints_with_port(env, default_port))
 }
 
 /// A parsed address-list entry: a destination socket address plus the
@@ -202,16 +199,23 @@ pub fn parse_addr_list_with_port(env: &str, default_port: u16) -> Vec<SocketAddr
 /// (`evhelper.cpp:556-592`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
-    /// Resolved destination (IP + port).
+    /// Resolved destination (IP + port). It has no scope while `iface` names
+    /// the interface; [`Self::scoped_addr`] adds the index it has now.
     pub addr: SocketAddr,
     /// Multicast TTL (`,<n>` modifier), pvxs's `int ttl=-1`
     /// (`osiSockExt.h:142`): -1 when the token names none, or one that no
     /// socket takes. Applied only when `addr` is a multicast group.
     pub ttl: i32,
-    /// Outgoing interface (`@name-or-ip` modifier), verbatim from the
-    /// token, or the one a v6 group's `%scope` names. `None` = OS default
-    /// route. Applied only for multicast.
+    /// The interface: its name, from `@name` or the `%scope` of a v6 group or
+    /// link-local address, or for `@address` that address. The latter is the
+    /// interface that holds it whenever [`IfaceMap`](super::IfaceMap) is asked,
+    /// under whatever name. `None` = OS default route. Applied only to those two
+    /// and v4 groups.
     pub iface: Option<String>,
+    /// `iface` came as the `%scope` of a v6 group. It is joined and sent to on
+    /// that interface as with `@name`, but as an entry of a server's interface
+    /// list it opens the wildcard and not the interface's address.
+    pub scoped: bool,
 }
 
 impl Endpoint {
@@ -263,37 +267,84 @@ impl Endpoint {
         })
     }
 
-    /// `addr` through `iface`. A v6 group's scope is its interface spelled
-    /// the other way, so it moves there: joins and sends read only `iface`.
+    /// `addr` through `iface`. The scope of a v6 group or link-local address
+    /// is its interface spelled the other way, so it is moved there: the name
+    /// stays right when the interface is made anew with another index.
     fn on(mut addr: SocketAddr, mut iface: Option<String>) -> Endpoint {
-        if let SocketAddr::V6(group) = &mut addr
-            && group.ip().is_multicast()
-            && group.scope_id() != 0
+        let mut scoped = false;
+        if let SocketAddr::V6(v6) = &mut addr
+            && (v6.ip().is_multicast() || v6.ip().is_unicast_link_local())
         {
-            if iface.is_none() {
-                iface = super::IfaceMap::current().name_of_index(group.scope_id());
+            if iface.is_none() && v6.scope_id() != 0 {
+                iface = super::iface::name_of_index(v6.scope_id());
+                scoped = iface.is_some() && v6.ip().is_multicast();
             }
             if iface.is_some() {
-                group.set_scope_id(0);
+                v6.set_scope_id(0);
             }
         }
         Endpoint {
             addr,
             ttl: -1,
             iface,
+            scoped,
         }
     }
 
-    /// The endpoint for a caller that takes an address alone: a v6 group's
-    /// `iface` is its scope again, the reverse of [`Self::on`].
-    pub(crate) fn scoped_addr(&self) -> SocketAddr {
+    /// The address to bind, connect or send to: `addr` with the index that the
+    /// interface of a v6 group or link-local address has in `ifmap` as its
+    /// scope. An error while that interface is not up.
+    pub fn scoped_addr(&self, ifmap: &super::IfaceMap) -> std::io::Result<SocketAddr> {
+        self.addr_on(|name| ifmap.index_of(name))
+    }
+
+    /// [`Self::scoped_addr`] for a caller that keeps an address alone and so
+    /// never asks again: the interface has to exist, not to be up.
+    fn fixed_addr(&self) -> std::io::Result<SocketAddr> {
+        self.addr_on(|iface| {
+            let held = || super::IfaceMap::current().index_of(iface).ok();
+            let index = super::iface::index_of_name(iface).or_else(held);
+            index.ok_or_else(|| {
+                let none = format!("there is no interface {iface}");
+                std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, none)
+            })
+        })
+    }
+
+    fn addr_on(
+        &self,
+        index_of: impl FnOnce(&str) -> std::io::Result<u32>,
+    ) -> std::io::Result<SocketAddr> {
         let mut addr = self.addr;
-        if let (SocketAddr::V6(group), Some(iface)) = (&mut addr, &self.iface)
-            && group.ip().is_multicast()
+        if let (SocketAddr::V6(v6), Some(iface)) = (&mut addr, &self.iface)
+            && (v6.ip().is_multicast() || v6.ip().is_unicast_link_local())
         {
-            group.set_scope_id(super::IfaceMap::current().index_of(iface));
+            v6.set_scope_id(index_of(iface)?);
         }
-        addr
+        Ok(addr)
+    }
+
+    /// Whether the interface of this address is its scope: the index an
+    /// interface has changes when it is made anew.
+    pub(crate) fn is_scoped_by_iface(&self) -> bool {
+        let ip = self.addr.ip();
+        self.iface.is_some() && matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
+    }
+
+    /// Whether `peer` is this host, at this port or any for a port of 0. A
+    /// link-local address with a scope is the host on that interface alone; a
+    /// peer without a scope could be on any.
+    pub(crate) fn is_peer(&self, peer: SocketAddr) -> bool {
+        if self.addr.ip() != peer.ip() || ![0, peer.port()].contains(&self.addr.port()) {
+            return false;
+        }
+        let (SocketAddr::V6(addr), SocketAddr::V6(peer)) = (self.addr, peer) else {
+            return true;
+        };
+        let anywhere = self.iface.is_none() && addr.scope_id() == 0;
+        !addr.ip().is_unicast_link_local()
+            || anywhere
+            || [0, addr.scope_id()].contains(&peer.scope_id())
     }
 
     /// The TTL / hop limit pvxs `mcast_prep_sendto` sets for this endpoint
@@ -303,31 +354,160 @@ impl Endpoint {
         u8::try_from(self.ttl).map_or(1, u32::from)
     }
 
+    /// Where a server listens for this group, an entry of its interface list:
+    /// on the address of its `@iface`, or on the wildcard of its family while
+    /// it has none or nobody holds the address given for it. `None` for a name
+    /// that gives no address. [`group_listeners`] has which of them it needs.
+    pub(crate) fn group_bind_addr(&self, ifmap: &super::IfaceMap) -> Option<SocketAddr> {
+        match &self.iface {
+            Some(iface) if !self.scoped && !self.is_on_unheld_address(ifmap) => {
+                ifmap.bind_address_of(iface)
+            }
+            _ => Some(match self.addr {
+                SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+                SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+            }),
+        }
+    }
+
+    /// Whether the interface is given as `@address` and none of `ifmap` holds
+    /// it.
+    pub(crate) fn is_on_unheld_address(&self, ifmap: &super::IfaceMap) -> bool {
+        let unheld = |iface: &String| {
+            iface.parse::<IpAddr>().is_ok() && ifmap.bind_address_of(iface).is_none()
+        };
+        !self.scoped && self.iface.as_ref().is_some_and(unheld)
+    }
+
     /// The v4 interface pvxs joins and sends this endpoint on
-    /// (`config.cpp:101-106`, `evhelper.cpp:584-592`), `0.0.0.0` when it
-    /// names none.
-    pub fn mcast_iface_v4(&self, ifmap: &super::IfaceMap) -> Ipv4Addr {
-        self.iface
-            .as_deref()
-            .map_or(Ipv4Addr::UNSPECIFIED, |n| ifmap.address_of_v4(n))
+    /// (`config.cpp:101-106`, `evhelper.cpp:584-592`): `0.0.0.0` when it names
+    /// none, an error when the one it names is not up.
+    pub fn mcast_iface_v4(&self, ifmap: &super::IfaceMap) -> std::io::Result<Ipv4Addr> {
+        let named = self.iface.as_deref().map(|n| ifmap.address_of_v4(n));
+        named.unwrap_or(Ok(Ipv4Addr::UNSPECIFIED))
     }
 
     /// The v6 interface index the same way (`config.cpp:112-117`,
-    /// `evhelper.cpp:597-606`), 0 when it names none.
-    pub fn mcast_iface_v6(&self, ifmap: &super::IfaceMap) -> u32 {
-        self.iface.as_deref().map_or(0, |n| ifmap.index_of(n))
+    /// `evhelper.cpp:597-606`): the scope the address has, 0 for none, when it
+    /// names no interface.
+    pub fn mcast_iface_v6(&self, ifmap: &super::IfaceMap) -> std::io::Result<u32> {
+        let scope = match self.addr {
+            SocketAddr::V6(v6) => v6.scope_id(),
+            SocketAddr::V4(_) => 0,
+        };
+        let named = self.iface.as_deref().map(|n| ifmap.index_of(n));
+        named.unwrap_or(Ok(scope))
+    }
+}
+
+/// Which of `of_groups`, the [`Endpoint::group_bind_addr`] of each group in a
+/// server's interface list, it listens on beside the addresses `listed` there:
+/// those that no other entry accepts. A wildcard of either family accepts every
+/// address, as its listeners are of both. A port of 0 is `port`.
+pub(crate) fn group_listeners(
+    listed: &[SocketAddr],
+    of_groups: &[SocketAddr],
+    port: u16,
+) -> Vec<SocketAddr> {
+    let on_port = |addr: &SocketAddr| {
+        let mut addr = *addr;
+        if addr.port() == 0 {
+            addr.set_port(port);
+        }
+        addr
+    };
+    let mut every = listed.iter().chain(of_groups);
+    let any = every.any(|a| a.ip().is_unspecified());
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for addr in of_groups {
+        let same = |a: &SocketAddr| on_port(a) == on_port(addr);
+        let accepted = any && !addr.ip().is_unspecified();
+        if !accepted && !listed.iter().chain(&out).any(same) {
+            out.push(*addr);
+        }
+    }
+    out
+}
+
+/// A server's ignore list as the loop that answers SEARCHes holds it.
+pub(crate) struct IgnoreList {
+    listed: Vec<Endpoint>,
+    /// `listed` for [`Endpoint::is_peer`]: a link-local entry has the index its
+    /// interface had last, or no interface until they were read once.
+    entries: Vec<Endpoint>,
+    /// When the interfaces were last asked for.
+    read: Option<Instant>,
+}
+
+impl IgnoreList {
+    pub(crate) fn new(listed: Vec<Endpoint>) -> Self {
+        let mut entries = listed.clone();
+        for entry in entries.iter_mut().filter(|e| e.is_scoped_by_iface()) {
+            entry.iface = None;
+        }
+        Self {
+            listed,
+            entries,
+            read: None,
+        }
+    }
+
+    /// The entries, a link-local one with the index its interface has now. The
+    /// interfaces are read once per [`IfaceMap::RECHECK`] and not per peer, so
+    /// that a flood costs no more.
+    ///
+    /// [`IfaceMap::RECHECK`]: super::IfaceMap::RECHECK
+    pub(crate) fn current(&mut self) -> &[Endpoint] {
+        self.current_at(Instant::now(), super::IfaceMap::read)
+    }
+
+    /// The index of the last read stays when this one fails or has no such
+    /// interface.
+    fn current_at(
+        &mut self,
+        now: Instant,
+        read: impl FnOnce() -> std::io::Result<super::IfaceMap>,
+    ) -> &[Endpoint] {
+        let due = |read| now.saturating_duration_since(read) >= super::IfaceMap::RECHECK;
+        if self.read.is_none_or(due) && self.listed.iter().any(Endpoint::is_scoped_by_iface) {
+            self.read = Some(now);
+            if let Ok(ifmap) = read() {
+                for (listed, entry) in self.listed.iter().zip(&mut self.entries) {
+                    if listed.is_scoped_by_iface() {
+                        entry.iface.clone_from(&listed.iface);
+                        entry.addr = listed.scoped_addr(&ifmap).unwrap_or(entry.addr);
+                    }
+                }
+            }
+        }
+        &self.entries
     }
 }
 
 impl From<SocketAddr> for Endpoint {
-    /// A programmatically-supplied address carries no multicast modifiers
-    /// (a `SocketAddr` cannot express `,ttl`, and `@iface` only as a v6
-    /// scope), so it maps to a modifier-less endpoint. Lets callers that still build `Vec<SocketAddr>`
-    /// (e.g. the gateway's own parser, test fixtures) feed the endpoint-typed
-    /// beacon/destination lists with `.into()`.
+    /// `addr` with the default TTL, the scope of a v6 group or link-local
+    /// address as its `iface`.
     fn from(addr: SocketAddr) -> Self {
         Endpoint::on(addr, None)
     }
+}
+
+/// The addresses alone of `eps`, without those whose interface does not exist:
+/// a scope of 0 would send them out of another one.
+pub(crate) fn fixed_addrs(eps: &[Endpoint]) -> Vec<SocketAddr> {
+    let known = |ep: &Endpoint| match ep.fixed_addr() {
+        Ok(addr) => Some(addr),
+        Err(e) => {
+            let text = sock_endpoint_text(ep);
+            crate::pvxs_log::log(
+                crate::pvxs_log::CONFIG,
+                crate::pvxs_log::Level::Warn,
+                format_args!("Ignoring {text} : {e}"),
+            );
+            None
+        }
+    };
+    eps.iter().filter_map(known).collect()
 }
 
 /// Endpoint-preserving variant of [`parse_addr_list_with_port`]: splits on
@@ -875,19 +1055,27 @@ pub fn server_tls_keychain_password() -> Option<OsString> {
 /// `EPICS_PVAS_TLS_KEYCHAIN` keeps a server off the shared keychain. Like the
 /// client's two, it is also `None` while [`tls_disabled`].
 pub fn server_tls_keychain() -> Option<OsString> {
-    named_keychain(&["EPICS_PVAS_TLS_KEYCHAIN", "EPICS_PVA_TLS_KEYCHAIN"])
+    server_tls_keychain_and_variable().map(|(keychain, _)| keychain)
+}
+
+/// The keychain variable a host's clients and servers share.
+pub(crate) const SHARED_TLS_KEYCHAIN: &str = "EPICS_PVA_TLS_KEYCHAIN";
+
+/// [`server_tls_keychain`] and the variable that names it.
+pub(crate) fn server_tls_keychain_and_variable() -> Option<(OsString, &'static str)> {
+    named_keychain(&["EPICS_PVAS_TLS_KEYCHAIN", SHARED_TLS_KEYCHAIN])
 }
 
 /// `EPICS_PVA_TLS_KEYCHAIN`, the keychain of a client; `None` when unset or
 /// empty.
 pub fn client_tls_keychain() -> Option<OsString> {
-    named_keychain(&["EPICS_PVA_TLS_KEYCHAIN"])
+    named_keychain(&[SHARED_TLS_KEYCHAIN]).map(|(keychain, _)| keychain)
 }
 
 /// `EPICS_PVA_TLS_CA_KEYCHAIN`, further root CAs for a client, which pvxs
 /// does not have; `None` when unset or empty.
 pub fn client_tls_ca_keychain() -> Option<OsString> {
-    named_keychain(&["EPICS_PVA_TLS_CA_KEYCHAIN"])
+    named_keychain(&["EPICS_PVA_TLS_CA_KEYCHAIN"]).map(|(keychain, _)| keychain)
 }
 
 /// Whether `EPICS_PVA_TLS_DISABLE` is `YES`, `1` or `TRUE` in any case, which
@@ -900,14 +1088,16 @@ pub fn tls_disabled() -> bool {
     })
 }
 
-fn named_keychain(variables: &[&str]) -> Option<OsString> {
+fn named_keychain(variables: &[&'static str]) -> Option<(OsString, &'static str)> {
     if tls_disabled() {
         return None;
     }
-    let value = variables.iter().find_map(env::get)?;
+    let (value, variable) = variables
+        .iter()
+        .find_map(|&variable| Some((env::get(variable)?, variable)))?;
     // Before the expansion: a reference to an unset variable names a keychain
     // that cannot be loaded, not the absence of one.
-    (!value.is_empty()).then(|| expand_dollar_vars(value))
+    (!value.is_empty()).then(|| (expand_dollar_vars(value), variable))
 }
 
 /// TLS option string for a server-side endpoint.
@@ -924,38 +1114,163 @@ fn named_keychain(variables: &[&str]) -> Option<OsString> {
 /// option tokens like `client_cert=require`, not a path). Empty when neither
 /// set.
 pub fn server_tls_options() -> String {
-    getenv("EPICS_PVAS_TLS_OPTIONS")
-        .or_else(|| getenv("EPICS_PVA_TLS_OPTIONS"))
+    server_tls_options_and_variable().0
+}
+
+fn server_tls_options_and_variable() -> (String, &'static str) {
+    ["EPICS_PVAS_TLS_OPTIONS", "EPICS_PVA_TLS_OPTIONS"]
+        .into_iter()
+        .find_map(|variable| Some((getenv(variable)?, variable)))
         .unwrap_or_default()
 }
 
-/// Presence-aware `disable_plaintext` flag parsed from the server TLS
-/// options (`EPICS_PVAS_TLS_OPTIONS` → `EPICS_PVA_TLS_OPTIONS`, see
-/// [`server_tls_options`]).
-///
-/// Mirrors `parseTLSOptions` (`config.cpp:435-465` on the personal fork
-/// branch `fork/fix/tls-peer-identity-and-downgrade` `6547f25`, the only tree
-/// that has `disable_plaintext` at all): the option string is
-/// whitespace-split into `key=value` tokens (`split_into`,
-/// `config.cpp:224-239`, `tls` `b3a10bf0`) and the flag is set ONLY for the
-/// exact value `true` / `false`; an unknown value is ignored and a later
-/// token wins over an earlier one. Returns `None` when no
-/// `disable_plaintext=` token is present, so
-/// [`crate::server_native::PvaServerConfig::with_env`] preserves a
-/// caller-supplied value rather than forcing it to the default — the same
-/// `PickOne`-style presence rule the port helpers use.
-pub fn server_tls_disable_plaintext_opt() -> Option<bool> {
-    let mut out = None;
-    for tok in server_tls_options().split_ascii_whitespace() {
-        match tok.split_once('=') {
-            Some(("disable_plaintext", "true")) => out = Some(true),
-            Some(("disable_plaintext", "false")) => out = Some(false),
-            // Unknown value (or some other key) — pvxs logs + ignores,
-            // leaving the field unchanged.
-            _ => {}
+/// What [`server_tls_options`] says; `None` where it says nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ServerTlsOptions {
+    pub(crate) require_client_cert: Option<bool>,
+    pub(crate) disable_plaintext: Option<bool>,
+}
+
+impl ServerTlsOptions {
+    /// Each option as `self` says, else as `in_code` does.
+    pub(crate) fn or(self, in_code: Self) -> Self {
+        let Self {
+            require_client_cert,
+            disable_plaintext,
+        } = self;
+        Self {
+            require_client_cert: require_client_cert.or(in_code.require_client_cert),
+            disable_plaintext: disable_plaintext.or(in_code.disable_plaintext),
         }
     }
-    out
+
+    /// `parseTLSOptions` (`config.cpp:435-465`, `tls` `b3a10bf0`): `key=value`
+    /// tokens between whitespace, the later of two counts, and a key it does
+    /// not know is logged and ignored. A value it does not know pvxs ignores
+    /// too; here it is an error, as each option is a protection someone asked
+    /// for, and so is what is left of the text when it names one of the two, for
+    /// the same reason. Case, `-` for `_` and quotes make no other key of one.
+    ///
+    /// `disable_plaintext` is on no branch of upstream pvxs. It takes `true`
+    /// and `false`, and what pvxs's `parse_bool` (`config.cpp:276-287`) takes:
+    /// `YES`, `NO`, `1` and `0`.
+    pub(crate) fn from_env() -> Result<Self, String> {
+        let (options, variable) = server_tls_options_and_variable();
+        let mut read = Self::default();
+        let mut unknown = Vec::new();
+        for option in options.split_ascii_whitespace() {
+            let (key, value) = option.split_once('=').unwrap_or((option, ""));
+            let [key, value] = [key, value].map(|s| s.trim_matches(['"', '\'']));
+            let key = key.to_ascii_lowercase().replace('-', "_");
+            let is = |spellings: &[&str]| spellings.iter().any(|s| value.eq_ignore_ascii_case(s));
+            let (setting, known, usage) = match key.as_str() {
+                "client_cert" => (
+                    &mut read.require_client_cert,
+                    match value {
+                        "require" => Some(true),
+                        "optional" => Some(false),
+                        _ => None,
+                    },
+                    CLIENT_CERT_OPTION,
+                ),
+                "disable_plaintext" => (
+                    &mut read.disable_plaintext,
+                    match value {
+                        _ if is(&["true", "yes", "1"]) => Some(true),
+                        _ if is(&["false", "no", "0"]) => Some(false),
+                        _ => None,
+                    },
+                    DISABLE_PLAINTEXT_OPTION,
+                ),
+                _ => {
+                    unknown.push(option);
+                    continue;
+                }
+            };
+            *setting = Some(known.ok_or_else(|| {
+                format!(
+                    "{variable}: cannot read the value of `{option}`: use `{usage}`. \
+                     {OPTIONS_SEPARATED}"
+                )
+            })?);
+        }
+        if let Some(meant) = misspelt_tls_option(&unknown) {
+            return Err(format!(
+                "{variable}: unknown TLS option `{}`: did you mean `{meant}`? {OPTIONS_SEPARATED}",
+                unknown.join(" ")
+            ));
+        }
+        for option in unknown {
+            crate::pvxs_log::log(
+                crate::pvxs_log::CONFIG,
+                crate::pvxs_log::Level::Warn,
+                format_args!("{variable}: ignore unknown TLS option key {option}"),
+            );
+        }
+        Ok(read)
+    }
+}
+
+const CLIENT_CERT_OPTION: &str = "client_cert=require|optional";
+const DISABLE_PLAINTEXT_OPTION: &str = "disable_plaintext=true|false";
+
+const OPTIONS_SEPARATED: &str = "Options are separated by blanks";
+
+/// The one of the two options that the `unknown` ones, read as one text, stand
+/// for. Whatever is no letter or digit may stand for the `_` of a name or its
+/// `=`: a name counts wherever its letters follow each other, and so do whole
+/// words that two letters or fewer turn into it. `plain` stands for
+/// `disable_plaintext`: pvxs has none. Any other option may be a newer pvxs's.
+fn misspelt_tls_option(unknown: &[&str]) -> Option<&'static str> {
+    let text = unknown.join(" ").to_lowercase();
+    let words: Vec<_> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let letters = |s: &str| s.chars().collect::<Vec<_>>();
+    let means = |name: &str| {
+        let name = name.replace('_', "");
+        let is_near = |run: &[&str]| is_within_edits(2, &letters(&run.concat()), &letters(&name));
+        words.concat().contains(&name)
+            || (1..=name.len()).any(|count| words.windows(count).any(is_near))
+    };
+    if means("client_cert") {
+        Some(CLIENT_CERT_OPTION)
+    } else if means("disable_plaintext") || text.contains("plain") {
+        Some(DISABLE_PLAINTEXT_OPTION)
+    } else {
+        None
+    }
+}
+
+/// Whether `edits` letters inserted, dropped, changed or swapped with their
+/// neighbour, or fewer, turn `a` into `b`.
+fn is_within_edits(edits: usize, a: &[char], b: &[char]) -> bool {
+    let same = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&a[same..], &b[same..]);
+    if a.is_empty() && b.is_empty() {
+        return true;
+    }
+    let Some(left) = edits.checked_sub(1) else {
+        return false;
+    };
+    let after = |dropped: usize, inserted: usize| {
+        a.len() >= dropped
+            && b.len() >= inserted
+            && is_within_edits(left, &a[dropped..], &b[inserted..])
+    };
+    let swapped = matches!((a, b), ([a, c, ..], [b, d, ..]) if a == d && c == b);
+    after(1, 0) || after(0, 1) || after(1, 1) || (swapped && after(2, 2))
+}
+
+/// `disable_plaintext` in the server TLS options
+/// (`EPICS_PVAS_TLS_OPTIONS` → `EPICS_PVA_TLS_OPTIONS`, see
+/// [`server_tls_options`]); `None` when they do not name it. Options that
+/// cannot be read, which
+/// [`with_tls_env`](crate::server_native::PvaServerConfig::with_tls_env)
+/// refuses, count as `true`.
+pub fn server_tls_disable_plaintext_opt() -> Option<bool> {
+    ServerTlsOptions::from_env().map_or(Some(true), |options| options.disable_plaintext)
 }
 
 /// Non-pvxs fallback password for a client-side TLS keychain.
@@ -1033,16 +1348,24 @@ pub fn resolve_intf_addr_list(value: &str, default_port: u16) -> Vec<Endpoint> {
 /// pvxs `SockEndpoint`'s text (`config.cpp:125-135`): the modifiers print
 /// for a multicast address only, and an unset TTL is pvxs's `-1`
 /// (`osiSockExt.h:142`), so `pvxsr` shows a bare `224.0.2.3` as
-/// `224.0.2.3,-1`; a TTL of 0 prints nothing.
+/// `224.0.2.3,-1`; a TTL of 0 prints nothing. Beyond pvxs, a link-local
+/// address prints its interface as given while there is none of that name.
 pub(crate) fn sock_endpoint_text(ep: &Endpoint) -> String {
-    let mut text = sock_addr_text(ep.addr);
-    if ep.addr.ip().is_multicast() {
-        if ep.ttl != 0 {
-            text.push_str(&format!(",{}", ep.ttl));
-        }
-        if let Some(iface) = &ep.iface {
-            text.push_str(&format!("@{iface}"));
-        }
+    let group = ep.addr.ip().is_multicast();
+    let link_local = ep.is_scoped_by_iface();
+    let named = |by: bool| ep.iface.as_ref().filter(|_| by);
+    let index = named(ep.scoped || link_local).and_then(|n| super::iface::index_of_name(n));
+    let index = index.map(|i| i.to_string());
+    let scope = index.as_ref().or(named(ep.scoped));
+    let mut text = match scope {
+        Some(_) => text_on_scope(ep.addr, scope),
+        None => sock_addr_text(ep.addr),
+    };
+    if group && ep.ttl != 0 {
+        text.push_str(&format!(",{}", ep.ttl));
+    }
+    if let Some(iface) = named((group || link_local) && scope.is_none()) {
+        text.push_str(&format!("@{iface}"));
     }
     text
 }
@@ -1050,11 +1373,21 @@ pub(crate) fn sock_endpoint_text(ep: &Endpoint) -> String {
 /// pvxs `SockAddr`'s text (`util.cpp:660-690`): `[v6]%scope`, and no port
 /// when it is 0.
 pub(crate) fn sock_addr_text(addr: SocketAddr) -> String {
+    let scope = match addr {
+        SocketAddr::V6(a) if a.scope_id() != 0 => Some(a.scope_id().to_string()),
+        _ => None,
+    };
+    text_on_scope(addr, scope.as_ref())
+}
+
+fn text_on_scope(addr: SocketAddr, scope: Option<&String>) -> String {
     let mut text = match addr {
         SocketAddr::V4(a) => a.ip().to_string(),
-        SocketAddr::V6(a) if a.scope_id() != 0 => format!("[{}]%{}", a.ip(), a.scope_id()),
         SocketAddr::V6(a) => format!("[{}]", a.ip()),
     };
+    if let Some(scope) = scope {
+        text.push_str(&format!("%{scope}"));
+    }
     if addr.port() != 0 {
         text.push_str(&format!(":{}", addr.port()));
     }
@@ -1071,8 +1404,8 @@ pub fn client_intf_endpoints() -> Vec<Endpoint> {
 
 /// Parse `EPICS_PVA_INTF_ADDR_LIST` — client-side interface bind list.
 /// Empty = bind to 0.0.0.0 (default behaviour). DNS hostnames resolve
-/// (IPv4-preferred) and `$(VAR)` / `${VAR}` refs expand; see
-/// `resolve_intf_addr_list`.
+/// (IPv4-preferred) and `$(VAR)` / `${VAR}` refs expand. An `IpAddr` has no
+/// interface: [`client_intf_endpoints`] has the one of a link-local entry.
 pub fn list_intf_addresses() -> Vec<IpAddr> {
     let mut out: Vec<IpAddr> = Vec::new();
     for ip in client_intf_endpoints().iter().map(|ep| ep.addr.ip()) {
@@ -1117,25 +1450,19 @@ pub fn resolve_server_intf_addr_list(
     Ok((!eps.is_empty()).then_some(eps))
 }
 
-/// `EPICS_PVAS_IGNORE_ADDR_LIST`, the peers whose connections (TCP) and
-/// searches (UDP) the server drops, pvxs `Config::ignoreAddrs`: each entry an
-/// IP and a port, 0 matching any port from that IP. `None` when unset; an
-/// invalid entry fails it as pvxs's `required=true` does
-/// (`config.cpp:422-423`).
-pub fn server_ignore_addr_list_opt() -> Result<Option<Vec<(IpAddr, u16)>>, String> {
-    let Some(raw) = getenv("EPICS_PVAS_IGNORE_ADDR_LIST") else {
-        return Ok(None);
-    };
-    let eps = split_addr_list_required(&raw, 0)?;
-    Ok(Some(
-        eps.into_iter()
-            .map(|e| (e.addr.ip(), e.addr.port()))
-            .collect(),
-    ))
+/// `EPICS_PVAS_IGNORE_ADDR_LIST`, the peers whose UDP searches the server
+/// drops, pvxs `Config::ignoreAddrs`; their TCP connections are served. Each
+/// entry is an IP and a port, 0 matching any port from that IP, and for a
+/// link-local IP the interface it is on. `None` when unset; an invalid entry
+/// fails it as pvxs's `required=true` does (`config.cpp:422-423`).
+pub fn server_ignore_addr_list_opt() -> Result<Option<Vec<Endpoint>>, String> {
+    getenv("EPICS_PVAS_IGNORE_ADDR_LIST")
+        .map(|raw| split_addr_list_required(&raw, 0))
+        .transpose()
 }
 
 /// [`server_ignore_addr_list_opt`], empty when unset.
-pub fn server_ignore_addr_list() -> Result<Vec<(IpAddr, u16)>, String> {
+pub fn server_ignore_addr_list() -> Result<Vec<Endpoint>, String> {
     Ok(server_ignore_addr_list_opt()?.unwrap_or_default())
 }
 
@@ -1158,7 +1485,7 @@ pub fn server_beacon_addr_list() -> Vec<SocketAddr> {
 /// projection of [`server_beacon_endpoints_opt`], a v6 group's interface as
 /// its scope.
 pub fn server_beacon_addr_list_opt() -> Option<Vec<SocketAddr>> {
-    server_beacon_endpoints_opt().map(|eps| eps.iter().map(Endpoint::scoped_addr).collect())
+    server_beacon_endpoints_opt().map(|eps| fixed_addrs(&eps))
 }
 
 /// Endpoint-preserving variant of [`server_beacon_addr_list_opt`]: keeps each
@@ -1327,13 +1654,6 @@ fn set_default_port(eps: &mut [Endpoint], port: u16) {
     }
 }
 
-/// Drop duplicate `(ip, port)` ignore entries, preserving first-seen
-/// order (pvxs `removeDups(ignoreAddrs)`, `config.cpp:525`).
-fn dedup_ignore_addrs(addrs: &mut Vec<(IpAddr, u16)>) {
-    let mut seen = std::collections::HashSet::new();
-    addrs.retain(|x| seen.insert(*x));
-}
-
 /// pvxs `expandAddrList` then `addGroups` (`config.cpp:284-336`): each v4
 /// interface's broadcasts join `dest` with port 0 (`[::]` counts as
 /// `0.0.0.0` on Linux), then every multicast entry of `dest` joins `ifaces`,
@@ -1412,7 +1732,7 @@ pub struct Config {
     pub beacon_destinations: Vec<Endpoint>,
     /// `EPICS_PVAS_IGNORE_ADDR_LIST` — peers to drop (`port == 0` matches
     /// any port from that IP).
-    pub ignore_addrs: Vec<(IpAddr, u16)>,
+    pub ignore_addrs: Vec<Endpoint>,
     /// Effective (`4/3`-scaled) TCP idle timeout, seconds. `expand()`
     /// clamps it to the pvxs bounds via `enforce_timeout`.
     pub tcp_timeout: f64,
@@ -1432,10 +1752,8 @@ impl Config {
             .unwrap_or_default();
         let name_servers = getenv("EPICS_PVA_NAME_SERVERS")
             .map(|s| split_addr_list("EPICS_PVA_NAME_SERVERS", &s, tcp_port))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|e| e.addr)
-            .collect();
+            .map(|eps| fixed_addrs(&eps))
+            .unwrap_or_default();
         let auto_addr_list = auto_addr_list_enabled();
         let interfaces = client_intf_endpoints();
         let tcp_timeout = conn_timeout_secs() * TMO_SCALE;
@@ -1536,25 +1854,30 @@ impl Config {
         let mut slots: Vec<Option<Endpoint>> = self.interfaces.drain(..).map(Some).collect();
         // A group interface also binds its interface's address, or the
         // wildcard of its family (`config.cpp:498-509`).
-        let groups: Vec<Endpoint> = slots
+        let (groups, addrs): (Vec<Endpoint>, Vec<Endpoint>) = slots
             .iter()
             .flatten()
-            .filter(|ep| ep.addr.ip().is_multicast())
             .cloned()
-            .collect();
-        if !groups.is_empty() {
-            let map = super::iface::IfaceMap::current();
-            for ep in groups {
-                let ip = match &ep.iface {
-                    Some(name) => map.address_of(name),
-                    None if ep.addr.is_ipv6() => Some(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)),
-                    None => Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-                };
-                slots.push(ip.map(|ip| Endpoint::from(SocketAddr::new(ip, 0))));
-            }
-        }
+            .partition(|ep| ep.addr.ip().is_multicast());
+        let map = if groups.is_empty() {
+            super::IfaceMap::default()
+        } else {
+            super::IfaceMap::current()
+        };
+        let of_groups: Vec<_> = groups.iter().map(|ep| ep.group_bind_addr(&map)).collect();
+        let bound: Vec<SocketAddr> = of_groups.iter().flatten().copied().collect();
+        let listens_at = |ep: &Endpoint| ep.scoped_addr(&map).unwrap_or(ep.addr);
+        let listed: Vec<SocketAddr> = addrs.iter().map(listens_at).collect();
+        let listeners = group_listeners(&listed, &bound, self.tcp_port);
+        slots.extend(
+            of_groups
+                .into_iter()
+                .filter(|addr| addr.is_none_or(|a| listeners.contains(&a)))
+                .map(|addr| addr.map(Endpoint::from)),
+        );
         if self.auto_beacon {
             let mut ifaces: Vec<Endpoint> = slots.iter().flatten().cloned().collect();
+            ifaces.extend(bound.into_iter().map(Endpoint::from));
             let before = ifaces.len();
             auto_expand(&mut ifaces, &mut self.beacon_destinations);
             slots.extend(ifaces.drain(before..).map(Some));
@@ -1572,7 +1895,7 @@ impl Config {
             text.insert(at, "<>".to_string());
         }
         self.beacon_destinations = dedup_endpoints(std::mem::take(&mut self.beacon_destinations));
-        dedup_ignore_addrs(&mut self.ignore_addrs);
+        self.ignore_addrs = dedup_endpoints(std::mem::take(&mut self.ignore_addrs));
         enforce_timeout(&mut self.tcp_timeout);
         text
     }
@@ -1581,6 +1904,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use epics_base_rs::runtime::time::deadline_after;
 
     #[test]
     fn seed_env_overrides_writes_when_unset_and_skips_when_set_unless_replace() {
@@ -1928,34 +2252,349 @@ mod tests {
         assert_eq!(ported.iface.as_deref(), Some("eth0"));
     }
 
-    /// A v6 group's `%scope` names its interface as `@iface` does, which
-    /// wins when both do; a unicast address keeps its scope.
+    /// Fails without the rule only on a host that has an interface down.
     #[cfg(target_os = "linux")]
     #[test]
-    fn endpoint_takes_a_v6_groups_scope_as_its_interface() {
-        let map = super::super::IfaceMap::current();
-        let lo = map.index_of("lo");
-        let at = Endpoint::parse("[ff02::1:77]:45990@lo", 5076).unwrap();
-        assert_eq!(at.mcast_iface_v6(&map), lo);
-        for token in ["[ff02::1:77%lo]:45990", "[ff02::1:77%lo]:45990@lo"] {
-            assert_eq!(Endpoint::parse(token, 5076).as_ref(), Ok(&at), "{token}");
+    fn a_v6_scope_names_an_interface_that_is_not_up() {
+        for (name, index) in epics_base_rs::net::iface_indexes().unwrap() {
+            for addr in ["ff02::1:77", "fe80::1"] {
+                let ep = Endpoint::parse(&format!("[{addr}%{index}]:45990"), 5076).unwrap();
+                assert_eq!(ep.iface.as_deref(), Some(name.as_str()), "{addr}");
+            }
         }
+    }
+
+    /// The text the server reports for an endpoint reads back as it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_endpoint_on_an_interface_reads_back_from_its_text() {
+        for token in [
+            "[ff02::42:1%lo]:45990,3",
+            "[ff02::42:1%lo]",
+            "[ff02::42:1]:45990,3@lo",
+            "[fe80::1%lo]:45990",
+            "[fe80::1%lo]",
+            "[fe80::1]:45990@down0",
+        ] {
+            let ep = Endpoint::parse(token, 0).unwrap();
+            let text = sock_endpoint_text(&ep);
+            assert_eq!(Endpoint::parse(&text, 0), Ok(ep), "{text}");
+        }
+    }
+
+    /// The `%scope` of a v6 group or link-local address names its interface
+    /// as `@iface` does, which wins when both do.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn endpoint_takes_a_v6_scope_as_its_interface() {
+        let map = super::super::IfaceMap::current();
+        let lo = map.index_of("lo").unwrap();
+        let at = Endpoint::parse("[ff02::1:77]:45990@lo", 5076).unwrap();
+        assert_eq!(at.mcast_iface_v6(&map).unwrap(), lo);
+        let both = Endpoint::parse("[ff02::1:77%lo]:45990@lo", 5076);
+        assert_eq!(both.as_ref(), Ok(&at));
+        let scoped = Endpoint {
+            scoped: true,
+            ..at.clone()
+        };
+        let token = "[ff02::1:77%lo]:45990";
+        assert_eq!(Endpoint::parse(token, 5076).as_ref(), Ok(&scoped));
         let group = "ff02::1:77".parse().unwrap();
-        let scoped = std::net::SocketAddrV6::new(group, 45990, 0, lo);
-        assert_eq!(Endpoint::from(SocketAddr::V6(scoped)), at);
+        let addr = std::net::SocketAddrV6::new(group, 45990, 0, lo);
+        assert_eq!(Endpoint::from(SocketAddr::V6(addr)), scoped);
 
         let other = Endpoint::parse("[ff02::1:77%lo]:45990@nosuch", 5076).unwrap();
         assert_eq!(other.iface.as_deref(), Some("nosuch"));
 
+        let scope = |ep: &Endpoint| match ep.addr {
+            SocketAddr::V6(a) => a.scope_id(),
+            SocketAddr::V4(a) => panic!("{a}"),
+        };
         let unicast = Endpoint::parse("[fe80::1%lo]:45990", 5076).unwrap();
-        assert_eq!(unicast.iface, None);
-        assert!(matches!(unicast.addr, SocketAddr::V6(a) if a.scope_id() == lo));
+        assert_eq!((unicast.iface.as_deref(), scope(&unicast)), (Some("lo"), 0));
+        let named = Endpoint::parse("[fe80::1]:45990@lo", 5076);
+        assert_eq!(named.as_ref(), Ok(&unicast));
+        let other = Endpoint::parse("[fe80::1%lo]:45990@nosuch", 5076).unwrap();
+        assert_eq!((other.iface.as_deref(), scope(&other)), (Some("nosuch"), 0));
+    }
+
+    /// Where an entry on an interface goes follows that interface: another
+    /// index or address when it is made anew, nowhere while it is down. An
+    /// entry on none, and one that a route finds, goes out either way.
+    #[test]
+    fn an_entry_on_an_interface_goes_out_of_it_or_nowhere() {
+        type Out = (Option<SocketAddr>, Option<Ipv4Addr>, Option<u32>);
+        let on = |addr: &str, iface: Option<&str>| Endpoint {
+            addr: addr.parse().unwrap(),
+            ttl: -1,
+            iface: iface.map(str::to_string),
+            scoped: false,
+        };
+        let host = |index, v4| {
+            super::super::IfaceMap::from_ifaces(vec![super::super::iface::Iface {
+                name: "eth1".into(),
+                index,
+                v4: vec![v4],
+                bcast: Vec::new(),
+                v6: vec!["fe80::7".parse().unwrap()],
+            }])
+        };
+        let (first, anew) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+        let down = super::super::IfaceMap::default();
+        let out = |ep: &Endpoint, map: &super::super::IfaceMap| -> Out {
+            let v4 = ep.addr.is_ipv4();
+            (
+                ep.scoped_addr(map).ok(),
+                ep.mcast_iface_v4(map).ok().filter(|_| v4),
+                ep.mcast_iface_v6(map).ok().filter(|_| !v4),
+            )
+        };
+        let at = |addr: &str| Some(addr.parse().unwrap());
+        let any = Some(Ipv4Addr::UNSPECIFIED);
+
+        let ep = on("224.0.2.3:9", Some("eth1"));
+        assert_eq!(
+            out(&ep, &host(2, first)),
+            (at("224.0.2.3:9"), Some(first), None)
+        );
+        assert_eq!(
+            out(&ep, &host(5, anew)),
+            (at("224.0.2.3:9"), Some(anew), None)
+        );
+        assert_eq!(out(&ep, &down), (at("224.0.2.3:9"), None, None));
+        for ip in ["ff02::42:1", "fe80::9"] {
+            let ep = on(&format!("[{ip}]:9"), Some("eth1"));
+            for index in [2, 5] {
+                let there = at(&format!("[{ip}%{index}]:9"));
+                assert_eq!(out(&ep, &host(index, first)), (there, None, Some(index)));
+            }
+            assert_eq!(out(&ep, &down), (None, None, None), "{ip}");
+
+            let numbered = format!("[{ip}%99]:9");
+            let nameless = (at(&numbered), None, Some(99));
+            assert_eq!(out(&on(&numbered, None), &down), nameless);
+        }
+        assert_eq!(
+            out(&on("224.0.2.3:9", None), &down),
+            (at("224.0.2.3:9"), any, None)
+        );
+        assert_eq!(
+            out(&on("[ff02::1]:9", None), &down),
+            (at("[ff02::1]:9"), None, Some(0))
+        );
+        for addr in ["10.0.0.9:9", "[fd00::1]:9"] {
+            assert_eq!(out(&on(addr, Some("eth1")), &down).0, at(addr));
+        }
+    }
+
+    /// An interface given by address is whichever holds the address: the same
+    /// one under a new name, not another one that takes the old name, and the
+    /// next one that gets the address. What prints the entry prints the address.
+    #[test]
+    fn an_interface_given_by_address_is_the_one_that_holds_it() {
+        let host = |ifaces: &[(&str, u32, [u8; 4])]| {
+            let iface = |&(name, index, v4): &(&str, u32, [u8; 4])| super::super::iface::Iface {
+                name: name.into(),
+                index,
+                v4: vec![v4.into()],
+                bcast: Vec::new(),
+                v6: Vec::new(),
+            };
+            super::super::IfaceMap::from_ifaces(ifaces.iter().map(iface).collect())
+        };
+        let (held, other) = ([127, 0, 0, 1], [10, 254, 0, 2]);
+        let hosts = [
+            (host(&[("e0", 2, held)]), Some(2)),
+            (host(&[("e0", 3, other), ("zz0", 2, held)]), Some(2)),
+            (host(&[("e0", 3, other)]), None),
+            (host(&[("e0", 3, held)]), Some(3)),
+        ];
+        let read = |entry| Endpoint::parse(entry, 9).unwrap();
+        let v4 = read("239.1.1.1@127.0.0.1");
+        let v6 = read("[ff02::42:1]@127.0.0.1");
+        let link_local = read("[fe80::1]@127.0.0.1");
+        let mut ignored = IgnoreList::new(vec![link_local.clone()]);
+        let peer = |index| -> SocketAddr { format!("[fe80::1%{index}]:9").parse().unwrap() };
+        let mut now = Instant::now();
+        let mut last = 0;
+        for (map, index) in &hosts {
+            assert_eq!(v4.mcast_iface_v4(map).ok(), index.map(|_| held.into()));
+            assert_eq!(v6.mcast_iface_v6(map).ok(), *index);
+            assert_eq!(link_local.scoped_addr(map).ok(), index.map(peer));
+            let opens = index.map_or([0, 0, 0, 0], |_| held);
+            assert_eq!(v4.group_bind_addr(map), Some((opens, 0).into()));
+
+            last = index.unwrap_or(last);
+            let list = ignored.current_at(now, || Ok(map.clone()));
+            let of = [2, 3].map(|index| list.iter().any(|e| e.is_peer(peer(index))));
+            assert_eq!(of, [2, 3].map(|index| index == last));
+            now = deadline_after(now, super::super::IfaceMap::RECHECK);
+        }
+        for (entry, text) in [
+            (&v4, "239.1.1.1:9,-1@127.0.0.1"),
+            (&v6, "[ff02::42:1]:9,-1@127.0.0.1"),
+            (&link_local, "[fe80::1]:9@127.0.0.1"),
+        ] {
+            assert_eq!(sock_endpoint_text(entry), text);
+        }
+    }
+
+    /// A list of addresses alone cannot say which interface an entry is on
+    /// when there is none of that name, so it leaves the entry out. The label of
+    /// one of its addresses is a name of an interface too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_list_of_addresses_alone_has_no_entry_on_an_interface_that_does_not_exist() {
+        let list = "[fe80::1]@nosuch [fe80::2]@lo [fe80::3]@lo:1 [fe80::4]@127.0.0.1 [ff02::1]@nosuch 224.0.2.3@nosuch [fd00::1]@nosuch";
+        if own_process::rerun_with_env(&[("EPICS_PVA_NAME_SERVERS", list)]) {
+            return;
+        }
+        let lo = super::super::IfaceMap::current().index_of("lo").unwrap();
+        let want = [
+            format!("[fe80::2%{lo}]:5075"),
+            format!("[fe80::3%{lo}]:5075"),
+            format!("[fe80::4%{lo}]:5075"),
+            "224.0.2.3:5075".into(),
+            "[fd00::1]:5075".into(),
+        ];
+        let want = want.map(|a| a.parse::<SocketAddr>().unwrap());
+        let mut parsed = parse_addr_list_with_port(list, 5075);
+        let mut servers = Config::from_client_env().name_servers;
+        for got in [&mut parsed, &mut servers] {
+            got.sort_by_key(|a| want.iter().position(|w| w == a));
+            assert_eq!(*got, want);
+        }
+    }
+
+    /// One case per way a peer is or is not the entry's host: the port, a
+    /// v4 or routed address whose interface does not matter, and a
+    /// link-local one by scope and without a scope to tell.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn is_peer_takes_a_link_local_address_on_its_own_interface_alone() {
+        let lo = super::super::IfaceMap::current().index_of("lo").unwrap();
+        let peer = |ip: &str, scope, port| {
+            let ip = ip.parse().unwrap();
+            SocketAddr::from(std::net::SocketAddrV6::new(ip, port, 0, scope))
+        };
+        let on = |addr, iface: Option<&str>| Endpoint {
+            addr,
+            ttl: -1,
+            iface: iface.map(str::to_string),
+            scoped: false,
+        };
+        let v4: Endpoint = SocketAddr::from(([10, 0, 0, 9], 0)).into();
+        assert!(v4.is_peer(([10, 0, 0, 9], 7).into()));
+        assert!(!v4.is_peer(([10, 0, 0, 8], 7).into()));
+        let ported: Endpoint = SocketAddr::from(([10, 0, 0, 9], 7)).into();
+        assert!(ported.is_peer(([10, 0, 0, 9], 7).into()));
+        assert!(!ported.is_peer(([10, 0, 0, 9], 8).into()));
+        let routed = on(peer("fd00::1", 0, 0), Some("lo"));
+        assert!(routed.is_peer(peer("fd00::1", lo + 1, 7)));
+
+        let of = |scope| peer("fe80::1", scope, 7);
+        let entry = on(peer("fe80::1", lo, 0), Some("lo"));
+        assert!(entry.is_peer(of(lo)) && entry.is_peer(of(0)));
+        assert!(!entry.is_peer(of(lo + 1)));
+        assert!(!entry.is_peer(peer("fe80::2", lo, 7)));
+        let down = on(peer("fe80::1", 0, 0), Some("nosuch"));
+        assert!(!down.is_peer(of(lo)));
+        let anywhere = on(peer("fe80::1", 0, 0), None);
+        assert!(anywhere.is_peer(of(lo)) && anywhere.is_peer(of(lo + 1)));
+    }
+
+    /// A flood reads the interfaces once a period, whether the peer is
+    /// ignored, on another interface than the entry's or the read fails; an
+    /// interface made anew is followed by the next read, and one that is down
+    /// keeps its index.
+    #[test]
+    fn an_ignore_list_follows_an_interface_at_one_read_a_period() {
+        let peer = |scope| std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 7, 0, scope);
+        let entry = |ip: &str| Endpoint {
+            addr: SocketAddr::new(ip.parse().unwrap(), 0),
+            ttl: -1,
+            iface: Some("eth1".into()),
+            scoped: false,
+        };
+        let iface = |name: &str, index| {
+            Ok(super::super::IfaceMap::from_ifaces(vec![
+                super::super::iface::Iface {
+                    name: name.into(),
+                    index,
+                    v4: Vec::new(),
+                    bcast: Vec::new(),
+                    v6: Vec::new(),
+                },
+            ]))
+        };
+        let eth1 = |index| iface("eth1", index);
+        let failed = || Err(std::io::ErrorKind::Other.into());
+        let reads = std::cell::Cell::new(0);
+        let start = Instant::now();
+        // 100 datagrams of `scope` at `at`: whether each was ignored.
+        let flood = |list: &mut IgnoreList, at, scope, host: &dyn Fn() -> std::io::Result<_>| {
+            let ignored: Vec<bool> = (0..100)
+                .map(|_| {
+                    let read = || {
+                        reads.set(reads.get() + 1);
+                        host()
+                    };
+                    let entries = list.current_at(deadline_after(start, at), read);
+                    entries.iter().any(|e| e.is_peer(peer(scope).into()))
+                })
+                .collect();
+            assert!(ignored.iter().all(|i| *i == ignored[0]), "{ignored:?}");
+            (ignored[0], reads.get())
+        };
+        let period = super::super::IfaceMap::RECHECK;
+        let within = period - Duration::from_nanos(1);
+        let list = &mut IgnoreList::new(vec![entry("fe80::1")]);
+        assert_eq!(flood(list, Duration::ZERO, 2, &|| eth1(2)), (true, 1));
+        assert_eq!(flood(list, within, 3, &|| eth1(3)), (false, 1));
+        assert_eq!(flood(list, period, 3, &|| eth1(3)), (true, 2));
+        assert_eq!(flood(list, period, 2, &|| eth1(3)), (false, 2));
+        assert_eq!(flood(list, period * 2, 3, &failed), (true, 3));
+        let down = || iface("eth0", 1);
+        assert_eq!(flood(list, period * 3, 3, &down), (true, 4));
+
+        let routed = &mut IgnoreList::new(vec![entry("fd00::1"), entry("10.0.0.9")]);
+        assert_eq!(flood(routed, period * 4, 2, &|| eth1(2)), (false, 4));
+
+        // Until the interfaces were read once the entry is on any of them; one
+        // read without its own leaves it on none.
+        let unread = &mut IgnoreList::new(vec![entry("fe80::1")]);
+        assert_eq!(flood(unread, Duration::ZERO, 2, &failed), (true, 5));
+        assert_eq!(flood(unread, period, 2, &down), (false, 6));
+        assert_eq!(flood(unread, period * 2, 2, &failed), (false, 7));
+        assert_eq!(flood(unread, period * 3, 2, &|| eth1(2)), (true, 8));
+    }
+
+    /// Two link-local entries are one only on one interface, also while
+    /// neither interface is up; the `@iface` of a v4 unicast one, which
+    /// nothing applies, does not tell two apart.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn split_order_keeps_link_local_entries_on_different_interfaces() {
+        let read = |raw: &str| {
+            let list = split_addr_list_required(raw, 0).unwrap();
+            list.iter().map(sock_endpoint_text).collect::<Vec<_>>()
+        };
+        let lo = super::super::IfaceMap::current().index_of("lo").unwrap();
+        assert_eq!(
+            read("[fe80::1]@down1 [fe80::1]@down0 [fe80::1%lo] [fe80::1]@lo"),
+            [
+                format!("[fe80::1]%{lo}").as_str(),
+                "[fe80::1]@down0",
+                "[fe80::1]@down1",
+            ]
+        );
+        assert_eq!(read("10.0.0.1@down0 10.0.0.1@lo 10.0.0.1"), ["10.0.0.1"]);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn parse_addr_list_keeps_a_v6_groups_interface_as_its_scope() {
-        let lo = super::super::IfaceMap::current().index_of("lo");
+    fn parse_addr_list_keeps_a_v6_interface_as_its_scope() {
+        let lo = super::super::IfaceMap::current().index_of("lo").unwrap();
         let v6 = |ip: &str, scope| {
             SocketAddr::V6(std::net::SocketAddrV6::new(
                 ip.parse().unwrap(),
@@ -1969,7 +2608,9 @@ mod tests {
             ("[ff02::42:1]:5076@lo", v6("ff02::42:1", lo)),
             ("[ff02::42:1]:5076", v6("ff02::42:1", 0)),
             ("[fe80::1%lo]:5076", v6("fe80::1", lo)),
-            ("[fe80::1]:5076@lo", v6("fe80::1", 0)),
+            ("[fe80::1]:5076@lo", v6("fe80::1", lo)),
+            ("[fe80::1]:5076", v6("fe80::1", 0)),
+            ("[ff02::42:1]:5076@127.0.0.1", v6("ff02::42:1", lo)),
         ] {
             assert_eq!(parse_addr_list_with_port(entry, 5076), [addr], "{entry}");
         }
@@ -1984,7 +2625,7 @@ mod tests {
         )]) {
             return;
         }
-        let lo = super::super::IfaceMap::current().index_of("lo");
+        let lo = super::super::IfaceMap::current().index_of("lo").unwrap();
         let list = server_beacon_addr_list();
         assert_eq!(server_beacon_addr_list_opt().as_ref(), Some(&list));
         let mut got: Vec<_> = list
@@ -2066,6 +2707,7 @@ mod tests {
                 addr,
                 ttl,
                 iface: None,
+                scoped: false,
             };
             assert_eq!(ep.mcast_ttl(), sent, "{ttl}");
         }
@@ -2270,7 +2912,10 @@ mod tests {
         );
         assert_eq!(
             ignore,
-            vec![(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 5076)],
+            vec![Endpoint::from(SocketAddr::new(
+                Ipv4Addr::LOCALHOST.into(),
+                5076
+            ))],
             "EPICS_PVAS_IGNORE_ADDR_LIST $(VAR) must expand"
         );
     }
@@ -2474,14 +3119,12 @@ mod tests {
         }
         let list = server_ignore_addr_list().unwrap();
         // In `split_order`: "10.0.0.1:5075" < "127.0.0.1" < "127.0.0.1:5076".
-        let ports: Vec<u16> = list.iter().map(|(_, port)| *port).collect();
+        let ports: Vec<u16> = list.iter().map(|e| e.addr.port()).collect();
         assert_eq!(ports, [5075, 0, 5076, 0], "{list:?}");
-        assert_eq!(list[0].0, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
-        assert!(
-            list[1].0.is_loopback() && list[2].0.is_loopback(),
-            "{list:?}"
-        );
-        assert_eq!(list[3].0, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)));
+        let ip = |i: usize| list[i].addr.ip();
+        assert_eq!(ip(0), IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+        assert!(ip(1).is_loopback() && ip(2).is_loopback(), "{list:?}");
+        assert_eq!(ip(3), IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)));
     }
 
     /// Env-driven server caps fall back to safe defaults when
@@ -2547,52 +3190,315 @@ mod tests {
         assert_eq!(server_tls_options(), "client_cert=require \u{FFFD}");
     }
 
-    /// `disable_plaintext` is parsed out of the server TLS options the way
-    /// `parseTLSOptions` does (config.cpp:453-460 on the fork branch
-    /// `fork/fix/tls-peer-identity-and-downgrade` `6547f25`): `true` /
-    /// `false` set the flag, an unknown value is ignored, and an absent key
-    /// yields `None` so `with_env` preserves the caller value.
-    fn disable_plaintext_is(pvas: Option<&str>, want: Option<bool>) {
-        if own_process::rerun_with_env(&[
-            ("EPICS_PVAS_TLS_OPTIONS", pvas),
-            ("EPICS_PVA_TLS_OPTIONS", None),
-        ]) {
+    /// What `EPICS_PVAS_TLS_OPTIONS=value` says, and what the log says of it.
+    fn tls_options(value: &str) -> (Result<ServerTlsOptions, String>, Vec<String>) {
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe { own_process::set_in_own_process("EPICS_PVAS_TLS_OPTIONS", value) };
+        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+        (ServerTlsOptions::from_env(), errlog.finish())
+    }
+
+    fn options(client: Option<bool>, plaintext: Option<bool>) -> ServerTlsOptions {
+        ServerTlsOptions {
+            require_client_cert: client,
+            disable_plaintext: plaintext,
+        }
+    }
+
+    #[test]
+    fn tls_options_that_can_be_read() {
+        if own_process::rerun_with_env(&[("EPICS_PVAS_TLS_OPTIONS", "")]) {
             return;
         }
-        assert_eq!(
-            server_tls_disable_plaintext_opt(),
-            want,
-            "EPICS_PVAS_TLS_OPTIONS={pvas:?}"
-        );
+        let (on, off) = (Some(true), Some(false));
+        for (value, want) in [
+            ("", options(None, None)),
+            ("client_cert=require", options(on, None)),
+            ("client_cert=optional", options(off, None)),
+            ("disable_plaintext=true", options(None, on)),
+            ("disable_plaintext=True", options(None, on)),
+            ("disable_plaintext=yes", options(None, on)),
+            ("disable_plaintext=YES", options(None, on)),
+            ("disable_plaintext=1", options(None, on)),
+            ("disable_plaintext=false", options(None, off)),
+            ("disable_plaintext=no", options(None, off)),
+            ("disable_plaintext=0", options(None, off)),
+            ("DISABLE_PLAINTEXT=true", options(None, on)),
+            ("Disable-Plaintext=yes", options(None, on)),
+            ("\"disable_plaintext\"='true'", options(None, on)),
+            ("'disable-plaintext=no'", options(None, off)),
+            ("Client_Cert=require", options(on, None)),
+            ("client-cert=\"optional\"", options(off, None)),
+            (
+                "\"client_cert=require disable_plaintext=true\"",
+                options(on, on),
+            ),
+            (
+                "client_cert=require\t disable_plaintext=yes",
+                options(on, on),
+            ),
+            // The later one counts, as in pvxs.
+            (
+                "client_cert=require client_cert=optional",
+                options(off, None),
+            ),
+            (
+                "disable_plaintext=no disable_plaintext=yes",
+                options(None, on),
+            ),
+        ] {
+            assert_eq!(tls_options(value), (Ok(want), Vec::new()), "{value:?}");
+        }
     }
 
     #[test]
-    fn disable_plaintext_without_options_is_none() {
-        disable_plaintext_is(None, None);
+    fn a_tls_option_value_that_cannot_be_read_is_an_error() {
+        if own_process::rerun_with_env(&[("EPICS_PVAS_TLS_OPTIONS", "")]) {
+            return;
+        }
+        for option in [
+            "disable_plaintext=on",
+            "disable_plaintext=",
+            "disable_plaintext",
+            "client_cert=yes",
+            "client_cert=required",
+            "client_cert=requre",
+            "client_cert=Require",
+            "client_cert",
+            "client_cert=require,disable_plaintext=true",
+            "Client-Cert=yes",
+            "disable_plaintext='on'",
+        ] {
+            let value = format!("{option} client_cert=optional disable_plaintext=no");
+            let refused = tls_options(&value).0.expect_err(option);
+            assert!(refused.contains(&format!("`{option}`")), "{refused}");
+            assert!(refused.contains("EPICS_PVAS_TLS_OPTIONS"), "{refused}");
+            assert_eq!(server_tls_disable_plaintext_opt(), Some(true), "{option}");
+        }
+    }
+
+    /// A blank before the value leaves the option without one.
+    #[test]
+    fn a_tls_option_apart_from_its_value_is_told_how_to_write_it() {
+        if own_process::rerun_with_env(&[("EPICS_PVAS_TLS_OPTIONS", "")]) {
+            return;
+        }
+        for (options, usage) in [
+            ("client_cert require", "client_cert=require|optional"),
+            ("client_cert = require", "client_cert=require|optional"),
+            ("client_cert= require", "client_cert=require|optional"),
+            ("disable_plaintext true", "disable_plaintext=true|false"),
+            ("disable_plaintext = true", "disable_plaintext=true|false"),
+            ("disable_plaintext= true", "disable_plaintext=true|false"),
+            ("disable_plaintext", "disable_plaintext=true|false"),
+        ] {
+            let refused = tls_options(options).0.expect_err(options);
+            assert!(refused.contains(&format!("`{usage}`")), "{refused}");
+        }
+    }
+
+    /// Up to two letters inserted, dropped, changed or swapped, any option with
+    /// the name in it and any key about plaintext.
+    #[test]
+    fn a_misspelt_tls_option_key_is_told_the_right_spelling() {
+        if own_process::rerun_with_env(&[("EPICS_PVAS_TLS_OPTIONS", "")]) {
+            return;
+        }
+        let cert = "client_cert=require|optional";
+        let plaintext = "disable_plaintext=true|false";
+        for (option, meant) in [
+            ("clientcert=require", cert),
+            ("client_certs=require", cert),
+            ("client_cart=require", cert),
+            ("cleint_cert=require", cert),
+            ("cleint_cret=require", cert),
+            ("cleintcret=require", cert),
+            ("Clien-Certs=require", cert),
+            ("lient_cer=optional", cert),
+            ("client\u{2011}cert=require", cert),
+            ("client_certfo", cert),
+            ("client_certfor=require", cert),
+            ("client_cert:require", cert),
+            ("\"client_cert\":\"require\"", cert),
+            ("client_certificate=require", cert),
+            ("Client-Certificate=require", cert),
+            ("no_client_cert=require", cert),
+            ("disable_palintext=true", plaintext),
+            ("dissable_palintext=true", plaintext),
+            ("disabelpalintext=true", plaintext),
+            ("Disable-Plain-Text=true", plaintext),
+            ("disable_plaintext:true", plaintext),
+            ("\"disable_plaintext\":true", plaintext),
+            ("no_plaintext=true", plaintext),
+            ("cleint cert=require", cert),
+            ("client certs = require", cert),
+            ("no client cret require", cert),
+            ("cleint=cert=require", cert),
+            ("disabel palintext = true", plaintext),
+            ("disable=palintext true", plaintext),
+            ("disable = plain = true", plaintext),
+            ("no=plaintext", plaintext),
+            ("PLAINTEXT=no", plaintext),
+            ("a=b,disable_palintext=true", plaintext),
+        ] {
+            let refused = tls_options(option).0.expect_err(option);
+            assert!(refused.contains(&format!("`{option}`")), "{refused}");
+            assert!(refused.contains("EPICS_PVAS_TLS_OPTIONS"), "{refused}");
+            assert!(refused.contains(&format!("mean `{meant}`?")), "{refused}");
+            assert_eq!(server_tls_disable_plaintext_opt(), Some(true), "{option}");
+        }
+    }
+
+    /// Whatever stands between the options, `client_cert` and
+    /// `disable_plaintext` are in force where they are written, or the server
+    /// does not start.
+    #[test]
+    fn a_tls_option_that_is_written_is_in_force_or_refused() {
+        if own_process::rerun_with_env(&[("EPICS_PVAS_TLS_OPTIONS", "")]) {
+            return;
+        }
+        let orders: [&[usize]; 15] = [
+            &[0],
+            &[1],
+            &[2],
+            &[0, 1],
+            &[1, 0],
+            &[0, 2],
+            &[2, 0],
+            &[1, 2],
+            &[2, 1],
+            &[0, 1, 2],
+            &[0, 2, 1],
+            &[1, 0, 2],
+            &[1, 2, 0],
+            &[2, 0, 1],
+            &[2, 1, 0],
+        ];
+        let spellings = [
+            ["client_cert", "disable_plaintext", "on_expiration"],
+            ["Client-Cert", "DISABLE-PLAINTEXT", "Client-Key"],
+        ];
+        let values = ["require", "true", "standby"];
+        let quotings: [fn(&str, &str) -> String; 5] = [
+            |key, value| format!("{key}={value}"),
+            |key, value| format!("\"{key}={value}\""),
+            |key, value| format!("'{key}'={value}"),
+            |key, value| format!("{key}=\"{value}\""),
+            |key, value| format!("\"{key}\"='{value}'"),
+        ];
+        for order in orders {
+            for names in spellings {
+                for quoted in quotings {
+                    for separator in [" ", "\t", " \t ", ",", ", ", ";", ":", "=", "/", "|", ""] {
+                        let written: Vec<_> =
+                            order.iter().map(|&i| quoted(names[i], values[i])).collect();
+                        let text = written.join(separator);
+                        let on = |i| order.contains(&i).then_some(true);
+                        let want = options(on(0), on(1));
+                        match tls_options(&text).0 {
+                            Ok(read) => assert_eq!(read, want, "{text:?}"),
+                            Err(refused) => {
+                                let blank = separator.trim_ascii().is_empty();
+                                let readable = blank && !separator.is_empty();
+                                assert!(!readable && order.len() > 1, "{text:?}: {refused}");
+                                assert!(refused.contains("separated by blanks"), "{refused}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The names with something else for the `_`, and with anything around the
+    /// `=`, alone and among other options.
+    #[test]
+    fn a_tls_option_with_another_separator_is_in_force_or_refused() {
+        if own_process::rerun_with_env(&[("EPICS_PVAS_TLS_OPTIONS", "")]) {
+            return;
+        }
+        let separators = [
+            "_", " ", "\t", "   ", " \t ", "", "-", "--", " - ", "_ ", " _", "=", " = ", ":", ": ",
+            ".", ",", ", ", ";", "|", "/", " / ", "+", "\\", "\\_", "\"", "' '", "\n", "\u{b}",
+            "\u{a0}", "\u{2011}", "\u{3000}", " /", "//",
+        ];
+        let assigns = [
+            "=", " =", "= ", " = ", "\t=\t", "   =", "==", " ", "\t", ":", " : ", ": ", "-", "/",
+            "",
+        ];
+        let among = [
+            ("", ""),
+            ("on_expiration=standby ", ""),
+            ("", " on_expiration=standby"),
+            ("on_expiration = standby\t", "  no_stapling"),
+            ("client_key=x ", " client_key=x"),
+            ("client_cert=optional disable_plaintext=no ", ""),
+            ("crl=/etc/pki/crl.pem ", " crl = /etc/pki/crl.pem"),
+            ("on_expiration=standby,", ",no_stapling"),
+            ("on_expiration=standby", ""),
+        ];
+        let mut spellings = Vec::new();
+        for (first, last, value) in [
+            ("client", "cert", "require"),
+            ("CLIENT", "Cert", "'require'"),
+            ("disable", "plaintext", "true"),
+            ("Disable", "PlainText", "\"yes\""),
+        ] {
+            for separator in separators {
+                let name = [first, separator, last].concat();
+                spellings.extend(assigns.map(|assign| [&name, assign, value].concat()));
+            }
+        }
+        let mut in_force = 0;
+        for spelling in &spellings {
+            for (before, after) in among {
+                let text = [before, spelling, after].concat();
+                match tls_options(&text).0 {
+                    Ok(read) => {
+                        let asked = [read.require_client_cert, read.disable_plaintext];
+                        assert!(asked.contains(&Some(true)), "{text:?}");
+                        in_force += 1;
+                    }
+                    Err(refused) => assert!(refused.contains("separated by blanks"), "{refused}"),
+                }
+            }
+        }
+        // `_` or `-`, and `=`, in each name, before nothing or a blank.
+        assert_eq!(in_force, 2 * 4 * 7);
     }
 
     #[test]
-    fn disable_plaintext_without_its_key_is_none() {
-        disable_plaintext_is(Some("client_cert=require"), None);
-    }
-
-    #[test]
-    fn disable_plaintext_true_beside_other_tokens() {
-        disable_plaintext_is(
-            Some("client_cert=require disable_plaintext=true"),
-            Some(true),
-        );
-    }
-
-    #[test]
-    fn disable_plaintext_false() {
-        disable_plaintext_is(Some("disable_plaintext=false"), Some(false));
-    }
-
-    /// pvxs logs and leaves the field unchanged.
-    #[test]
-    fn disable_plaintext_unknown_value_is_ignored() {
-        disable_plaintext_is(Some("disable_plaintext=maybe"), None);
+    fn a_tls_option_key_that_is_not_known_is_logged_and_ignored() {
+        if own_process::rerun_with_env(&[("EPICS_PVAS_TLS_OPTIONS", "")]) {
+            return;
+        }
+        for option in [
+            "on_expiration=standby",
+            "clnt_crt=require",
+            "clntcrt=require",
+            "client_key=require",
+            "disable_plntxt=true",
+            "cert",
+            "tls",
+            "cert=client",
+            "crl=/etc/pki/crl.pem",
+        ] {
+            let (read, logged) = tls_options(option);
+            assert_eq!(read, Ok(options(None, None)), "{option}");
+            let [line] = &logged[..] else {
+                panic!("one warning, not {logged:?}");
+            };
+            assert!(line.contains(option), "{line}");
+        }
+        for (options, warnings) in [
+            ("on expiration = standby client key = require", 8),
+            ("client_key=x\tcert=y  no_stapling", 3),
+            ("crl = /etc/pki/crl.pem", 3),
+        ] {
+            let (read, logged) = tls_options(options);
+            assert_eq!(read, Ok(self::options(None, None)), "{options}");
+            assert_eq!(logged.len(), warnings, "{logged:?}");
+        }
     }
 
     /// server TLS keychain resolves PVAS-first, then shared PVA (pvxs
@@ -3017,11 +3923,13 @@ mod tests {
                 addr: mcast,
                 ttl: 1,
                 iface: None,
+                scoped: false,
             },
             Endpoint {
                 addr: mcast,
                 ttl: 8,
                 iface: None,
+                scoped: false,
             },
         ];
         c.expand_client();
@@ -3068,6 +3976,64 @@ mod tests {
             got,
             vec![group, SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)]
         );
+    }
+
+    /// The expanded list holds no address that a server cannot bind beside its
+    /// others, so that a second pass, or a server given the text, keeps it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_expand_server_adds_a_groups_address_where_none_accepts_it() {
+        let lo = super::super::IfaceMap::current().index_of("lo").unwrap();
+        let scoped = format!("[ff02::42:1]%{lo},-1");
+        for (entries, want) in [
+            ("224.0.2.3@lo", vec!["224.0.2.3,-1@lo", "127.0.0.1"]),
+            ("[ff02::42:1%lo]", vec![&scoped, "[::]"]),
+            ("0.0.0.0 224.0.2.3@lo", vec!["0.0.0.0", "224.0.2.3,-1@lo"]),
+            ("224.0.2.3@lo [::]", vec!["224.0.2.3,-1@lo", "[::]"]),
+            (
+                "127.0.0.1:5075 224.0.2.3@lo",
+                vec!["127.0.0.1:5075", "224.0.2.3,-1@lo"],
+            ),
+            (
+                "127.0.0.1:5077 224.0.2.3@lo",
+                vec!["127.0.0.1:5077", "224.0.2.3,-1@lo", "127.0.0.1"],
+            ),
+        ] {
+            let mut c = bare_config();
+            c.tcp_port = 5075;
+            c.interfaces = parse_endpoints_with_port(entries, 0);
+            assert_eq!(c.expand_server(), want, "{entries}");
+            assert_eq!(c.expand_server(), want, "{entries} again");
+        }
+    }
+
+    /// The broadcasts of a group's interface are beacon destinations whether
+    /// or not its address is listened on.
+    #[test]
+    fn config_expand_server_beacons_from_a_groups_interface_it_does_not_listen_on() {
+        let beacons = |entries: &str| {
+            let mut c = bare_config();
+            c.interfaces = parse_endpoints_with_port(entries, 0);
+            c.auto_beacon = true;
+            c.expand_server();
+            c.beacon_destinations
+        };
+        assert_eq!(
+            beacons("0.0.0.0 224.0.2.3@lo"),
+            [beacons("0.0.0.0"), beacons("224.0.2.3@lo")].concat()
+        );
+    }
+
+    /// A group interface whose address nobody holds binds the wildcard; one
+    /// whose name nobody has binds nothing.
+    #[test]
+    fn config_expand_server_tells_an_unheld_address_from_an_unknown_name() {
+        for (iface, bound) in [("192.0.2.7", "0.0.0.0"), ("nosuch", "<>")] {
+            let entry = format!("224.0.2.3,1@{iface}");
+            let mut c = bare_config();
+            c.interfaces = vec![Endpoint::parse(&entry, 0).unwrap()];
+            assert_eq!(c.expand_server(), [entry.as_str(), bound]);
+        }
     }
 
     /// The idle timeout is clamped to the pvxs `enforceTimeout` bounds

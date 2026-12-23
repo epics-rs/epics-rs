@@ -2,6 +2,7 @@
 //! falls back to (`util.cpp:699-707`): one address of an address-list entry,
 //! failing with the `what()` text pvxs's lists print.
 
+use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::pvdata::fmt::escape;
@@ -10,7 +11,8 @@ use crate::pvdata::fmt::escape;
 const SCRATCH: usize = 46 + 1;
 
 /// `name` as `[ipv6]:port`, `ipv6`, `[ipv6]`, `ipv4:port`, `ipv4` or a host
-/// name in place of either address, `defport` when it names no port.
+/// name in place of either address, `defport` when it names no port. Beyond
+/// pvxs, `[ipv6]%scope`, as its lists print one, is `[ipv6%scope]`.
 pub(crate) fn set_address(name: &str, defport: u16) -> Result<SocketAddr, String> {
     let firstc = name.find(':');
     let lastc = name.rfind(':');
@@ -18,14 +20,14 @@ pub(crate) fn set_address(name: &str, defport: u16) -> Result<SocketAddr, String
     let closeb = name.rfind(']');
     let (addr, port, v6) = match (openb, closeb) {
         (None, None) => match firstc {
-            None => (name, None, false),
+            None => (name.into(), None, false),
             Some(f) if firstc == lastc => {
                 if f >= SCRATCH {
                     return Err(format!("IPv4 address too long \"{}\"", escape(name)));
                 }
-                (&name[..f], Some(&name[f + 1..]), false)
+                (name[..f].into(), Some(&name[f + 1..]), false)
             }
-            Some(_) => (name, None, true),
+            Some(_) => (name.into(), None, true),
         },
         (Some(o), Some(c)) => {
             // `closeb-openb-1u` is a size_t: `]` before `[` wraps to "too long".
@@ -33,8 +35,14 @@ pub(crate) fn set_address(name: &str, defport: u16) -> Result<SocketAddr, String
                 .checked_sub(o + 1)
                 .filter(|len| *len < SCRATCH)
                 .ok_or_else(|| format!("IPv6 address too long \"{}\"", escape(name)))?;
-            let port = lastc.filter(|l| *l > c).map(|l| &name[l + 1..]);
-            (&name[o + 1..o + 1 + len], port, true)
+            let colon = lastc.filter(|l| *l > c);
+            let port = colon.map(|l| &name[l + 1..]);
+            let scope = &name[c + 1..colon.unwrap_or(name.len())];
+            let mut addr = Cow::from(&name[o + 1..o + 1 + len]);
+            if scope.starts_with('%') {
+                addr += scope;
+            }
+            (addr, port, true)
         }
         _ => {
             return Err(format!(
@@ -53,7 +61,7 @@ pub(crate) fn set_address(name: &str, defport: u16) -> Result<SocketAddr, String
         // `temp` is AF_UNSPEC — which the form above already made it not, so
         // a v6-only name becomes `0.0.0.0`. Not copied: the v6 answer is used.
         None => {
-            let found = get_addr_info(addr)?;
+            let found = get_addr_info(&addr)?;
             found
                 .iter()
                 .find(|a| a.is_ipv4())
@@ -209,6 +217,21 @@ mod tests {
         ] {
             assert_eq!(set_address(name, 5076), Ok(want.parse().unwrap()), "{name}");
         }
+    }
+
+    /// A scope after the bracket, where the lists print it, is the one inside.
+    #[cfg(unix)]
+    #[test]
+    fn a_scope_after_the_bracket_is_the_addresss() {
+        for (after, inside) in [
+            ("[fe80::1]%7", "[fe80::1%7]"),
+            ("[fe80::1]%7:9", "[fe80::1%7]:9"),
+        ] {
+            let sa = set_address(after, 5076).unwrap();
+            assert_eq!(set_address(inside, 5076), Ok(sa), "{after}");
+            assert!(matches!(sa, SocketAddr::V6(a) if a.scope_id() == 7), "{sa}");
+        }
+        assert!(set_address("[fe80::1]%nosuch:9", 0).is_err());
     }
 
     #[test]

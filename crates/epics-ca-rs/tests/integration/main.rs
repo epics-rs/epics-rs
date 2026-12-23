@@ -22,6 +22,7 @@ mod a_monitor_only_client_outlives_the_inactivity_timeout;
 mod a_network_ca_link_shape_is_set_at_connect;
 mod a_network_dyn_link_get_lands_among_its_monitors;
 mod a_put_callback_resolves_after_its_update;
+mod a_put_handler_drops_its_server;
 mod a_put_the_task_cannot_send_is_dropped;
 mod a_put_to_an_unopened_remote_link_is_refused;
 mod a_ready_put_callback_reply_is_not_held_behind_a_slow_put;

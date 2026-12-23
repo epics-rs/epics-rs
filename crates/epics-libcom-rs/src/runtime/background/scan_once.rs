@@ -41,7 +41,7 @@ use std::thread::JoinHandle;
 
 use super::facility::{run_facility_loop, run_isolated};
 use crate::runtime::sync::{Event, UnlistedPriorityInheritanceMutex};
-use crate::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority};
+use crate::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority, WorkerLine};
 
 /// A queued "process this record" tail. C stores `{prec, cb, usr}`
 /// (`dbScan.c:664-668`); the Rust port boxes a closure that already captures
@@ -56,10 +56,34 @@ pub const DEFAULT_ONCE_QUEUE_SIZE: usize = 1000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScanOnceOverflow;
 
+/// Requests in C's one FIFO order, and whether each holds a place on the
+/// ring.
+type Requests = VecDeque<(OnceCallback, bool)>;
+
+/// What a drain thread waits on and ends by.
+struct Worker {
+    /// C `onceSem` (`dbScan.c:68`), the worker's wake-up event. One per
+    /// worker, as C's `scanInit` creates one per `onceTask`: an [`Event`]
+    /// binds its first waiter for good, so a restarted worker needs its own.
+    wake: Event,
+    /// What was queued when this one was stopped, which it runs before it
+    /// ends.
+    last: UnlistedPriorityInheritanceMutex<Requests>,
+}
+
+/// Who drains [`OnceState::queue`].
+enum Drain {
+    /// Nobody yet: the next request starts a worker.
+    Idle,
+    /// The only state with anything queued.
+    Running(Arc<Worker>, JoinHandle<()>),
+    /// Nobody, and requests are dropped: the queue is gone, or its worker was
+    /// lost and no stop has been since.
+    Shut,
+}
+
 struct OnceState {
-    /// Every request in C's one FIFO order, and whether it holds a place
-    /// on the ring.
-    queue: VecDeque<(OnceCallback, bool)>,
+    queue: Requests,
     /// The requests queued on the ring, the ones `capacity` bounds.
     on_ring: usize,
     /// C `epicsRingBytesHighWaterMark(onceQ)` — the deepest the ring has
@@ -72,27 +96,20 @@ struct OnceState {
     /// C `static int newOverflow` latch (`dbScan.c:672`): `true` means the
     /// next overflow should log.
     new_overflow: bool,
-    shutdown: bool,
-    /// C `onceSem` (`dbScan.c:68`), the worker's wake-up event. One per
-    /// worker, as C's `scanInit` creates one per `onceTask`: an [`Event`]
-    /// binds its first waiter for good, so a restarted worker needs its own.
-    wake: Arc<Event>,
+    drain: Drain,
 }
 
 struct Inner {
     capacity: usize,
+    workers: WorkerLine,
     /// C `onceQ`, an `epicsRingBytesLocked` (`dbScan.c:778`) whose lock is an
     /// `epicsSpin`, so it is not on `epicsMutexShowAll`'s list.
     state: UnlistedPriorityInheritanceMutex<OnceState>,
-    /// The drain thread, started on the first request rather than at
-    /// construction — see [`Inner::ensure_worker`]. PI for the same reason
-    /// `state` is: every request passes through it. C starts its thread in
-    /// `scanInit`, so there is no lock to list.
-    worker: UnlistedPriorityInheritanceMutex<Option<JoinHandle<()>>>,
 }
 
 impl Inner {
-    /// Start the drain thread if it is not running yet.
+    /// The worker that drains the queue, started if there is none yet; `None`
+    /// when requests are dropped.
     ///
     /// C creates `onceTask` in `scanInit` (`dbScan.c:771-780`), which
     /// `iocInit` calls AFTER `initPeriodic` has sized `nPeriodic` from the
@@ -103,81 +120,80 @@ impl Inner {
     /// request instead: still before any work can be lost, and by then the
     /// record system has frozen the menu and pushed the count down with
     /// [`set_periodic_scan_band_count`].
-    fn ensure_worker(self: &Arc<Self>) {
-        let mut worker = self.worker.lock();
-        // A stop in progress: the request is dropped, and a worker started now
-        // would see the flag and exit, leaving a dead handle in the slot.
-        let wake = {
-            let st = self.state.lock();
-            if worker.is_some() || st.shutdown {
-                return;
-            }
-            Arc::clone(&st.wake)
-        };
-        let worker_inner = Arc::clone(self);
+    ///
+    /// Under the lock the request is queued with, so that a stop finds either
+    /// both or neither.
+    fn worker(self: &Arc<Self>, st: &mut OnceState) -> Option<Arc<Worker>> {
+        match &st.drain {
+            Drain::Running(worker, _) => return Some(Arc::clone(worker)),
+            Drain::Shut => return None,
+            Drain::Idle => {}
+        }
+        let worker = Arc::new(Worker {
+            wake: Event::new(),
+            last: UnlistedPriorityInheritanceMutex::new(VecDeque::new()),
+        });
+        let (inner, me) = (Arc::clone(self), Arc::clone(&worker));
         // Losing this thread stops every FLNK/scanOnce tail in the IOC while
         // records still accept writes — the same silent half-IOC whether the
         // loss happens later (`run_facility_loop`) or at creation
         // (`MandatoryThread`).
-        *worker = Some(
-            MandatoryThread::new(
-                // dbScan.c:779 — thread name "scanOnce".
+        let thread = MandatoryThread::new(
+            // dbScan.c:779 — thread name "scanOnce".
+            "scanOnce",
+            // dbScan.c:772 — priority `epicsThreadPriorityScanLow +
+            // nPeriodic`, so scanOnce preempts every periodic scan thread:
+            // 60 + 7 = 67 with base's own menu. Measured on the C IOC on
+            // RTEMS 6: scanOnce OSIPRI 67.
+            scan_once_priority(),
+            // dbScan.c:773 — `opts.stackSize = epicsThreadStackBig`.
+            StackSizeClass::Big,
+        )
+        .spawn(self.workers.worker(move || {
+            // C `onceTask` registers before it signals `startStopEvent`
+            // and removes on the way out (`dbScan.c:698`, `:724`).
+            // Unbounded: the loop's normal state is parked on `onceSem`
+            // with nothing queued, which is not a fault and has no
+            // deadline to miss.
+            let _watched = crate::runtime::taskwd::taskwd_insert(
                 "scanOnce",
-                // dbScan.c:772 — priority `epicsThreadPriorityScanLow +
-                // nPeriodic`, so scanOnce preempts every periodic scan thread:
-                // 60 + 7 = 67 with base's own menu. Measured on the C IOC on
-                // RTEMS 6: scanOnce OSIPRI 67.
-                scan_once_priority(),
-                // dbScan.c:773 — `opts.stackSize = epicsThreadStackBig`.
-                StackSizeClass::Big,
-            )
-            .spawn(move || {
-                // C `onceTask` registers before it signals `startStopEvent`
-                // and removes on the way out (`dbScan.c:698`, `:724`).
-                // Unbounded: the loop's normal state is parked on `onceSem`
-                // with nothing queued, which is not a fault and has no
-                // deadline to miss.
-                let _watched = crate::runtime::taskwd::taskwd_insert(
-                    "scanOnce",
-                    crate::runtime::taskwd::CheckIn::Unbounded,
-                    None,
-                );
-                run_facility_loop(
-                    FACILITY,
-                    || once_loop(&worker_inner, &wake),
-                    || worker_inner.state.lock().shutdown = true,
-                );
-            }),
-        );
+                crate::runtime::taskwd::CheckIn::Unbounded,
+                None,
+            );
+            run_facility_loop(
+                FACILITY,
+                || once_loop(&inner, &me),
+                || {
+                    let mut st = inner.state.lock();
+                    let lost = st.is_drained_by(&me).then(|| st.set_drain(Drain::Shut));
+                    drop(st);
+                    drop(lost);
+                },
+            );
+        }));
+        st.drain = Drain::Running(Arc::clone(&worker), thread);
+        Some(worker)
     }
 
-    /// Flag the worker to exit once the queue is empty, and release it
-    /// whether or not it is parked.
-    fn shut_down(&self) {
-        let wake = {
-            let mut st = self.state.lock();
-            st.shutdown = true;
-            Arc::clone(&st.wake)
-        };
-        wake.wake();
+    /// End the worker there is, and wait for it unless one is asking.
+    fn end_worker(&self, to: Drain) {
+        let stopped = self.state.lock().set_drain(to);
+        if let Some((worker, thread)) = stopped {
+            worker.wake.wake();
+            let _ = self.workers.join(thread);
+        }
     }
 
     /// Port of `scanOnceCallback` (`dbScan.c:670-694`); `name` is the
     /// record's, for the overflow line C prints from `precord->name`.
-    fn scan_once(&self, name: &str, cb: OnceCallback) -> Result<(), ScanOnceOverflow> {
+    fn scan_once(self: &Arc<Self>, name: &str, cb: OnceCallback) -> Result<(), ScanOnceOverflow> {
         let mut st = self.state.lock();
-        if st.shutdown {
-            // Worker stopped: C drops late scanOnce requests during shutdown
-            // without surfacing an error (parity with `callbackStop` handling
-            // of late requests). Drop `cb` (never processed) and report
-            // success rather than a spurious overflow.
+        let Some(worker) = self.worker(&mut st) else {
+            // Not an overflow, so not reported as one.
             drop(st);
-            tracing::trace!(
-                target: "epics_base_rs::runtime::scan_once",
-                "scanOnce after shutdown dropped"
-            );
+            trace_dropped();
             return Ok(());
-        }
+        };
         let mut report = false;
         let result = if st.on_ring >= self.capacity {
             // dbScan.c:682-687 — ring full: log once per episode, then count.
@@ -190,7 +206,6 @@ impl Inner {
             st.push(cb, true);
             Ok(())
         };
-        let wake = Arc::clone(&st.wake);
         drop(st);
         if report {
             crate::runtime::log::errlog_vprintf(format_args!(
@@ -200,27 +215,23 @@ impl Inner {
         }
         // dbScan.c:691 — `epicsEventSignal(onceSem)` is issued unconditionally,
         // outside the push success/failure branch.
-        wake.signal();
+        worker.wake.signal();
         result
     }
 
     /// [`Self::scan_once`] for a caller that queues a record at most once
     /// until its tail starts, so these requests are bounded by the record
     /// count and never refused. C counts them against `onceQueueSize`.
-    fn scan_once_record(&self, cb: OnceCallback) {
+    fn scan_once_record(self: &Arc<Self>, cb: OnceCallback) {
         let mut st = self.state.lock();
-        if st.shutdown {
+        let Some(worker) = self.worker(&mut st) else {
             drop(st);
-            tracing::trace!(
-                target: "epics_base_rs::runtime::scan_once",
-                "scanOnce after shutdown dropped"
-            );
+            trace_dropped();
             return;
-        }
+        };
         st.push(cb, false);
-        let wake = Arc::clone(&st.wake);
         drop(st);
-        wake.signal();
+        worker.wake.signal();
     }
 
     /// Port of `scanOnceQueueStatus` (`dbScan.c:734-751`).
@@ -259,6 +270,29 @@ impl OnceState {
         self.on_ring -= usize::from(on_ring);
         Some(cb)
     }
+
+    /// The one way out of [`Drain::Running`]: what is queued goes with the
+    /// worker, which runs it before it ends unless it was lost. What comes
+    /// after is not its own.
+    fn set_drain(&mut self, to: Drain) -> Option<(Arc<Worker>, JoinHandle<()>)> {
+        let Drain::Running(worker, thread) = std::mem::replace(&mut self.drain, to) else {
+            return None;
+        };
+        self.on_ring = 0;
+        *worker.last.lock() = std::mem::take(&mut self.queue);
+        Some((worker, thread))
+    }
+
+    fn is_drained_by(&self, worker: &Arc<Worker>) -> bool {
+        matches!(&self.drain, Drain::Running(w, _) if Arc::ptr_eq(w, worker))
+    }
+}
+
+fn trace_dropped() {
+    tracing::trace!(
+        target: "epics_base_rs::runtime::scan_once",
+        "scanOnce dropped: its queue is gone or its worker was lost"
+    );
 }
 
 /// What this facility is called when it has to report something about itself.
@@ -306,18 +340,15 @@ fn scan_once_priority() -> ThreadPriority {
 
 /// Port of `onceTask` (`dbScan.c:696-726`): wait on the wake event, drain the
 /// ring, run each queued tail.
-fn once_loop(inner: &Inner, wake: &Event) {
-    let parked = wake.waiter();
+fn once_loop(inner: &Inner, me: &Arc<Worker>) {
+    let parked = me.wake.waiter();
     loop {
         let next = {
             let mut st = inner.state.lock();
-            match st.pop() {
-                Some(cb) => Some(cb),
-                // Empty and stopping is the only way out, as in C: a shutdown
-                // with entries left drains them first.
-                None if st.shutdown => return,
-                None => None,
+            if !st.is_drained_by(me) {
+                break;
             }
+            st.pop()
         };
         match next {
             // dbScan.c:715-719 — the queued tail owns lock/dbProcess/unlock/cb.
@@ -326,9 +357,14 @@ fn once_loop(inner: &Inner, wake: &Event) {
             }
             None => parked.wait_until(|| {
                 let st = inner.state.lock();
-                !st.queue.is_empty() || st.shutdown
+                !st.queue.is_empty() || !st.is_drained_by(me)
             }),
         }
+    }
+    // Stopped with entries left drains them first, as in C.
+    let last = std::mem::take(&mut *me.last.lock());
+    for (cb, _) in last {
+        run_isolated(FACILITY, cb);
     }
 }
 
@@ -344,7 +380,6 @@ impl ScanOnceHandle {
     /// immediately. `Err` on a full ring (the request is dropped, as in C).
     /// Port of `scanOnce` (`dbScan.c:660`).
     pub fn scan_once(&self, name: &str, cb: OnceCallback) -> Result<(), ScanOnceOverflow> {
-        self.inner.ensure_worker();
         self.inner.scan_once(name, cb)
     }
 
@@ -403,16 +438,15 @@ impl ScanOnceQueue {
     pub fn with_capacity(capacity: usize) -> Self {
         let inner = Arc::new(Inner {
             capacity: capacity.max(1),
+            workers: WorkerLine::new(),
             state: UnlistedPriorityInheritanceMutex::new(OnceState {
                 queue: VecDeque::new(),
                 on_ring: 0,
                 high_water: 0,
                 overflows: 0,
                 new_overflow: true,
-                shutdown: false,
-                wake: Arc::new(Event::new()),
+                drain: Drain::Idle,
             }),
-            worker: UnlistedPriorityInheritanceMutex::new(None),
         });
         ScanOnceQueue { inner }
     }
@@ -429,7 +463,7 @@ impl ScanOnceQueue {
     /// stays idempotent, so the lazy path is still the safety net for a
     /// `scanOnce` that arrives before any IOC init.
     pub fn start(&self) {
-        self.inner.ensure_worker();
+        self.inner.worker(&mut self.inner.state.lock());
     }
 
     /// A cheap, clonable submission handle (see [`ScanOnceHandle`]).
@@ -442,7 +476,6 @@ impl ScanOnceQueue {
     /// Enqueue `cb` for one-shot processing — convenience wrapper over
     /// [`ScanOnceHandle::scan_once`].
     pub fn scan_once(&self, name: &str, cb: OnceCallback) -> Result<(), ScanOnceOverflow> {
-        self.inner.ensure_worker();
         self.inner.scan_once(name, cb)
     }
 
@@ -451,7 +484,6 @@ impl ScanOnceQueue {
     /// at most once until its `cb` starts; that is the bound the ring's
     /// capacity gives the other requests.
     pub fn scan_once_record(&self, cb: OnceCallback) {
-        self.inner.ensure_worker();
         self.inner.scan_once_record(cb)
     }
 
@@ -468,23 +500,16 @@ impl ScanOnceQueue {
 
     /// C `scanStop`'s last step (`dbScan.c:178-180`): the worker drains what
     /// is queued, exits and is joined. The next request starts a new one, as
-    /// C's next `scanInit` creates a new `onceTask`.
+    /// C's next `scanInit` creates a new `onceTask`. From a tail on the
+    /// worker itself it is not joined: it exits after that tail and what is
+    /// queued behind it. A worker stopped before is not waited for, as C's
+    /// second `scanStop` waits for nothing.
+    ///
+    /// The queue is every database's in the process, so a request made while
+    /// this waits is taken, and may run before what the old worker has left.
+    /// A database that refuses its own must do so before this is called.
     pub fn stop(&self) {
-        self.inner.shut_down();
-        // Not held across the join: a tail the worker is still running may
-        // request another `scanOnce`, which takes this lock.
-        let worker = self.inner.worker.lock().take();
-        if let Some(w) = worker {
-            // Called from a tail on the worker itself: it exits once this
-            // returns and the queue is empty, so the flag stays set.
-            if w.thread().id() == std::thread::current().id() {
-                return;
-            }
-            let _ = w.join();
-        }
-        let mut st = self.inner.state.lock();
-        st.shutdown = false;
-        st.wake = Arc::new(Event::new());
+        self.inner.end_worker(Drain::Idle);
     }
 }
 
@@ -496,11 +521,7 @@ impl Default for ScanOnceQueue {
 
 impl Drop for ScanOnceQueue {
     fn drop(&mut self) {
-        self.inner.shut_down();
-        let worker = self.inner.worker.lock().take();
-        if let Some(w) = worker {
-            let _ = w.join();
-        }
+        self.inner.end_worker(Drain::Shut);
     }
 }
 
@@ -512,6 +533,15 @@ mod tests {
     use std::time::Duration;
 
     const T: Duration = Duration::from_secs(5);
+
+    /// Wait until a stop has taken the worker out.
+    fn wait_until_stopped(q: &ScanOnceQueue) {
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while matches!(q.inner.state.lock().drain, Drain::Running(..)) {
+            assert!(std::time::Instant::now() < deadline, "never stopped");
+            std::thread::yield_now();
+        }
+    }
 
     /// `dbScan.c:772` — scanOnce runs at `ScanLow + nPeriodic`, above every
     /// periodic scan thread. Measured on the C IOC on RTEMS 6 as OSIPRI 67
@@ -635,13 +665,19 @@ mod tests {
         let r = Arc::clone(&ran);
         q.scan_once("REC", Box::new(move || r.store(true, Ordering::SeqCst)))
             .unwrap();
-        gate_tx.send(()).unwrap();
-        q.stop();
-        assert!(
-            ran.load(Ordering::SeqCst),
-            "stop returned before the queue drained"
-        );
-        assert!(q.inner.worker.lock().is_none(), "the worker was not joined");
+        std::thread::scope(|s| {
+            let gate = gate_tx;
+            let stop = s.spawn(|| {
+                q.stop();
+                ran.load(Ordering::SeqCst)
+            });
+            wait_until_stopped(&q);
+            gate.send(()).unwrap();
+            assert!(
+                stop.join().unwrap(),
+                "stop returned before the queue drained"
+            );
+        });
 
         let (tx, rx) = mpsc::channel();
         q.scan_once("REC", Box::new(move || tx.send(7u32).unwrap()))
@@ -667,13 +703,212 @@ mod tests {
         rx.recv_timeout(T).expect("stop on the worker returned");
     }
 
+    /// Boundary: the first request and a stop at the same moment. Whichever
+    /// is first, the request runs: the stop waits for it or stops nothing.
+    #[test]
+    fn a_first_request_beside_a_stop_runs() {
+        for i in 0..2000 {
+            let q = ScanOnceQueue::new();
+            let (tx, rx) = mpsc::channel();
+            let both = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    both.wait();
+                    q.stop();
+                });
+                both.wait();
+                q.scan_once_record(Box::new(move || tx.send(()).unwrap()));
+            });
+            assert_eq!(
+                rx.recv_timeout(fact_budget::FACT_BUDGET),
+                Ok(()),
+                "round {i}"
+            );
+        }
+    }
+
+    /// Boundary: a request while a stop still waits for its worker, as from
+    /// an IOC built meanwhile. A new worker runs it, and a second stop ends
+    /// that one without waiting for the first.
+    #[test]
+    fn a_request_beside_a_waiting_stop_runs() {
+        const BUDGET: Duration = fact_budget::FACT_BUDGET;
+        let q = ScanOnceQueue::new();
+        let (go, wait) = mpsc::channel::<()>();
+        q.scan_once_record(Box::new(move || {
+            let _ = wait.recv();
+        }));
+        std::thread::scope(|s| {
+            // Released however this ends.
+            let _held = go;
+            s.spawn(|| q.stop());
+            wait_until_stopped(&q);
+            let (tx, rx) = mpsc::channel();
+            let ran = tx.clone();
+            q.scan_once_record(Box::new(move || ran.send("ran").unwrap()));
+            assert_eq!(rx.recv_timeout(BUDGET), Ok("ran"));
+            let q = &q;
+            s.spawn(move || {
+                q.stop();
+                let _ = tx.send("stopped");
+            });
+            assert_eq!(rx.recv_timeout(BUDGET), Ok("stopped"));
+        });
+    }
+
+    /// Boundary: the worker itself is lost. What was queued goes with it, and
+    /// requests are dropped until a stop, after which a new worker runs them.
+    #[test]
+    fn a_lost_worker_takes_its_queue_along() {
+        struct PanicsAgain;
+        impl Drop for PanicsAgain {
+            fn drop(&mut self) {
+                panic!("the panic's own payload panicked");
+            }
+        }
+        let q = ScanOnceQueue::new();
+        let (go, wait) = mpsc::channel::<()>();
+        q.scan_once(
+            "REC",
+            Box::new(move || {
+                let _ = wait.recv();
+                std::panic::panic_any(PanicsAgain);
+            }),
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::channel::<()>();
+        q.scan_once("REC", Box::new(move || tx.send(()).unwrap()))
+            .unwrap();
+        go.send(()).unwrap();
+        assert_eq!(
+            rx.recv_timeout(fact_budget::FACT_BUDGET),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert_eq!(q.stats(false).num_used, 0);
+        let (tx, rx) = mpsc::channel::<()>();
+        q.scan_once_record(Box::new(move || tx.send(()).unwrap()));
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+
+        q.stop();
+        let (tx, rx) = mpsc::channel();
+        q.scan_once_record(Box::new(move || tx.send(()).unwrap()));
+        assert_eq!(rx.recv_timeout(fact_budget::FACT_BUDGET), Ok(()));
+    }
+
+    /// Boundary: a request while the tail that stopped the queue still runs,
+    /// as from a rebuild it waits for. A fresh worker runs it, and the
+    /// stopped one runs what was queued behind the tail and ends.
+    #[test]
+    fn a_tail_that_stopped_the_queue_waits_for_a_later_request() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        fn workers() -> usize {
+            let n = std::cell::Cell::new(0);
+            crate::runtime::taskwd::taskwd_show(1, &|line| {
+                n.set(n.get() + usize::from(line.starts_with("scanOnce")));
+            });
+            n.get()
+        }
+        const BUDGET: Duration = fact_budget::FACT_BUDGET;
+        let q = Arc::new(ScanOnceQueue::new());
+        let (tx, rx) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        let (me, from_tail) = (Arc::clone(&q), tx.clone());
+        q.scan_once(
+            "REC",
+            Box::new(move || {
+                let _ = wait.recv();
+                me.stop();
+                let (ran, later) = mpsc::channel();
+                me.scan_once("REC", Box::new(move || ran.send(()).unwrap()))
+                    .unwrap();
+                let ran = later.recv_timeout(BUDGET).is_ok();
+                from_tail.send(("the later request", ran)).unwrap();
+            }),
+        )
+        .unwrap();
+        q.scan_once(
+            "REC",
+            Box::new(move || tx.send(("behind the tail", true)).unwrap()),
+        )
+        .unwrap();
+        go.send(()).unwrap();
+        assert_eq!(rx.recv(), Ok(("the later request", true)));
+        assert_eq!(rx.recv_timeout(BUDGET), Ok(("behind the tail", true)));
+        let deadline = crate::runtime::time::deadline_from_now(BUDGET);
+        while workers() != 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} workers left",
+                workers()
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// Boundary: that later request holds the new worker until the tail
+    /// returns, and the tail stops the queue once more before it does.
+    #[test]
+    fn a_tail_stops_the_worker_started_after_it_stopped_its_own() {
+        let q = Arc::new(ScanOnceQueue::new());
+        let (tx, rx) = mpsc::channel();
+        let me = Arc::clone(&q);
+        q.scan_once(
+            "REC",
+            Box::new(move || {
+                let (_until_it_returns, returned) = mpsc::channel::<()>();
+                let (begun, runs) = mpsc::channel();
+                me.stop();
+                me.scan_once(
+                    "REC",
+                    Box::new(move || {
+                        begun.send(()).unwrap();
+                        let _ = returned.recv();
+                    }),
+                )
+                .unwrap();
+                runs.recv().unwrap();
+                me.stop();
+                tx.send(()).unwrap();
+            }),
+        )
+        .unwrap();
+        rx.recv_timeout(T).expect("the second stop returned");
+    }
+
+    /// As above for the last handle: the drop returns to its tail, and what
+    /// is queued behind that still runs, as at a drop from elsewhere.
+    #[test]
+    fn a_tail_drops_its_own_queue() {
+        let q = Arc::new(ScanOnceQueue::new());
+        let (tx, rx) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        let (me, dropped) = (Arc::clone(&q), tx.clone());
+        q.scan_once(
+            "REC",
+            Box::new(move || {
+                let _ = wait.recv();
+                drop(me);
+                dropped.send("dropped").unwrap();
+            }),
+        )
+        .unwrap();
+        q.scan_once("REC", Box::new(move || tx.send("behind it").unwrap()))
+            .unwrap();
+        drop(q);
+        go.send(()).unwrap();
+        assert_eq!(rx.recv_timeout(T), Ok("dropped"));
+        assert_eq!(rx.recv_timeout(T), Ok("behind it"));
+    }
+
     #[test]
     fn scan_once_after_shutdown_is_silent_noop() {
         // Boundary: a ScanOnceHandle that outlives the queue must get Ok(())
         // and the tail must never run — not a spurious overflow error.
         let q = ScanOnceQueue::new();
         let h = q.handle();
-        drop(q); // sets shutdown, joins the worker.
+        drop(q); // closes it, joins the worker.
 
         let ran = Arc::new(AtomicBool::new(false));
         let r = Arc::clone(&ran);

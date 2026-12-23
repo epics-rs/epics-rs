@@ -190,7 +190,7 @@ struct SetHandle {
     ///
     /// Emptied by retirement, which *detaches* — the last thread out is one of
     /// these threads, and a thread cannot join itself. Drained by teardown,
-    /// which joins, because there the caller is not one of them.
+    /// which joins them unless the caller is one of them.
     joins: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -1415,7 +1415,12 @@ impl<const N: usize> Drop for WorkerPool<N> {
     /// `LazyLock`) never reaches here; a server-lifetime pool does, at server
     /// drop, and must be dropped *after* the server's connections have been
     /// asked to stop, so the `Stop`s do not queue behind a live connection
-    /// forever.
+    /// forever. A job stuck in its own call holds the drop for as long, as it
+    /// holds pvxs's `Server::stop`.
+    ///
+    /// Dropped by one of its own jobs, as by a put handler with its server's
+    /// last handle, the pool detaches that job's set, whose threads leave once
+    /// the job returns, and joins every other.
     fn drop(&mut self) {
         let (senders, joins) = {
             let mut reg = self.inner.lock();
@@ -1430,7 +1435,13 @@ impl<const N: usize> Drop for WorkerPool<N> {
             let mut joins: Vec<JoinHandle<()>> = Vec::new();
             for set in &reg.all {
                 senders.extend(set.senders.iter().cloned());
-                joins.append(&mut lock_joins(set));
+                let mut threads = lock_joins(set);
+                if threads.iter().any(crate::runtime::task::is_current) {
+                    // All of them: the pumps end only after this job.
+                    threads.clear();
+                } else {
+                    joins.append(&mut threads);
+                }
             }
             (senders, joins)
         };
@@ -1844,6 +1855,50 @@ mod tests {
         }
         // Must not hang: the `Stop`s reach idle workers and the join completes.
         drop(pool);
+    }
+
+    /// The drop joins every set but the caller's, whose other thread runs
+    /// until the caller's job is over, and that set leaves after it.
+    #[test]
+    fn a_job_drops_its_own_pool() {
+        static TWO_SETS: Reservation = Reservation::new(2 * HOST_SET);
+        let pool = Arc::new(WorkerPool::with_reservation(
+            "test-self-drop",
+            roster2(),
+            2,
+            &TWO_SETS,
+        ));
+        let (other, _workers) = pool.acquire().expect("another job's set");
+        let (lease, [reader, writer]) = pool.acquire().expect("the job's set");
+        drop(other);
+
+        let (dropped, seen) = channel::<usize>();
+        let (over, pump) = channel::<()>();
+        writer.run_detached("pump".into(), move || {
+            let _ = pump.recv();
+        });
+        let (go, wait) = channel::<()>();
+        let mine = pool.clone();
+        reader.run_detached("job".into(), move || {
+            let _lease = lease;
+            let _over = over;
+            let _ = wait.recv();
+            drop(mine);
+            let _ = dropped.send(TWO_SETS.held());
+        });
+        drop(pool);
+        go.send(()).expect("the job is waiting on this");
+
+        assert_eq!(
+            seen.recv_timeout(fact_budget::FACT_BUDGET),
+            Ok(HOST_SET),
+            "the drop returns to the job, the other set gone and this one not"
+        );
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while TWO_SETS.held() != 0 {
+            assert!(Instant::now() < deadline, "the job's own set never left");
+            thread::yield_now();
+        }
     }
 
     /// One set of [`roster2`] on a 64-bit host: two `Small` stacks.

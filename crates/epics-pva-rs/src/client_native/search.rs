@@ -55,11 +55,9 @@ fn auto_addr_list_enabled() -> bool {
 /// Build a list of UDP destinations to broadcast SEARCH to.
 pub fn build_search_targets(extra: &[SocketAddr]) -> Vec<SocketAddr> {
     let mut seen = HashSet::new();
-    search_endpoints(extra)
-        .iter()
-        .map(Endpoint::scoped_addr)
-        .filter(|a| seen.insert(*a))
-        .collect()
+    let mut targets = crate::config::env::fixed_addrs(&search_endpoints(extra));
+    targets.retain(|a| seen.insert(*a));
+    targets
 }
 
 /// [`build_search_targets`] with each entry's `,ttl`/`@iface`, which a
@@ -211,7 +209,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_v6_group_on_two_interfaces_is_two_targets() {
-        let lo = crate::config::IfaceMap::current().index_of("lo");
+        let lo = crate::config::IfaceMap::current().index_of("lo").unwrap();
         let on = |scope| {
             let group = std::net::Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0x42, 1);
             SocketAddr::V6(std::net::SocketAddrV6::new(group, 5076, 0, scope))

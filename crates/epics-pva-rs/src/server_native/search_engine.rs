@@ -22,13 +22,14 @@
 //! Nothing here names a socket type, a runtime, or an address enumerator.
 
 use std::io::{self, Cursor};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use tracing::debug;
 
 #[cfg(not(epics_embedded_target))]
 use crate::codec::PvaCodec;
+use crate::config::Endpoint;
 use crate::proto::PvaHeader;
 #[cfg(not(epics_embedded_target))]
 use crate::proto::{ByteOrder, ip_to_bytes};
@@ -238,15 +239,12 @@ pub(crate) fn origin_tag_forward(
 /// V4-only branch.
 ///
 /// Returns `true` if the packet should be processed.
-pub(crate) fn filter_inbound(peer: SocketAddr, ignore_addrs: &[(IpAddr, u16)]) -> bool {
+pub(crate) fn filter_inbound(peer: SocketAddr, ignore_addrs: &[Endpoint]) -> bool {
     if peer.ip().is_multicast() {
         debug!("ignoring UDP with mcast source {peer}");
         return false;
     }
-    let ignored = ignore_addrs
-        .iter()
-        .any(|(ip, port)| peer.ip() == *ip && (*port == 0 || peer.port() == *port));
-    !ignored
+    !ignore_addrs.iter().any(|entry| entry.is_peer(peer))
 }
 
 /// A SEARCH_RESPONSE the decoder decided to send. The decoder does not own
@@ -383,14 +381,6 @@ fn send_with<S: std::os::fd::AsFd, T: Copy>(
     }
 }
 
-/// Whether a server of `config` serves a plaintext peer on `port`. Only one
-/// with TLS to serve instead refuses: on its TLS port, unless that is the
-/// plaintext port too, and with `disable_plaintext` on every port.
-pub(crate) fn serves_plaintext(config: &super::config::PvaServerConfig, port: u16) -> bool {
-    let tls_port = port == config.tls_port && port != config.tcp_port;
-    config.tls.is_none() || !(config.disable_plaintext || tls_port)
-}
-
 /// The transports a server accepts circuits on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Transports {
@@ -410,7 +400,7 @@ impl Transports {
     /// Those of a server of `config` whose plaintext port is `tcp`.
     pub(crate) fn of(config: &super::config::PvaServerConfig, tcp: u16) -> Self {
         let tls = config.tls_port;
-        match (config.tls.is_some(), serves_plaintext(config, tcp)) {
+        match (config.tls.is_some(), !config.disable_plaintext) {
             (false, _) => Self::Tcp(tcp),
             (true, true) => Self::Both { tcp, tls },
             (true, false) => Self::Tls(tls),
@@ -488,12 +478,12 @@ pub(crate) struct SearchReplier {
 pub(crate) fn answer_search(
     listener: &crate::udp_collector::SearchListener,
     search: &crate::udp_collector::Search,
-    ignore_addrs: &[(IpAddr, u16)],
+    ignored: &mut crate::config::env::IgnoreList,
     replier: Option<&SearchReplier>,
 ) {
     let replies = process_search_datagram(
         replier,
-        ignore_addrs,
+        ignored.current(),
         &search.frame,
         search.src,
         &search.reply_from,
@@ -532,7 +522,7 @@ pub(crate) fn answer_search(
 /// `replier` is `None` until the server starts, and nothing is answered.
 pub(crate) fn process_search_datagram(
     replier: Option<&SearchReplier>,
-    ignore_addrs: &[(IpAddr, u16)],
+    ignore_addrs: &[Endpoint],
     frame: &[u8],
     udp_src: SocketAddr,
     reply_from: &ReplyFrom,
@@ -900,30 +890,42 @@ pub(crate) struct ServerInterfaces {
     /// entry — its `@iface` address, else the wildcard of its family
     /// (`:497-509`). Empty is the unconfigured default, pvxs's `0.0.0.0`.
     pub(crate) addrs: Vec<SocketAddr>,
+    /// Those of `addrs` the server listens on for TCP: the listed ones and the
+    /// [`group_listeners`](crate::config::env::group_listeners).
+    pub(crate) listeners: Vec<SocketAddr>,
+    /// The groups that alone put a wildcard in `listeners`, as no interface
+    /// holds the address given for theirs.
+    pub(crate) opened_to_all_by: Vec<Endpoint>,
     /// The groups to join: the listed ones, then under `auto_beacon` the
     /// multicast beacon destinations.
     pub(crate) groups: Vec<McastGroup>,
 }
 
 impl ServerInterfaces {
-    /// [`Self::new`] against this host's interfaces.
+    /// [`Self::new`] against this host's interfaces. A failed read is an error
+    /// for an entry on an interface, which would open the server on all.
     pub(crate) fn resolve(
         interfaces: &[crate::config::Endpoint],
         beacon_dests: &[crate::config::Endpoint],
         auto_beacon: bool,
     ) -> io::Result<Self> {
-        Self::new(
-            interfaces,
-            beacon_dests,
-            auto_beacon,
-            &crate::config::IfaceMap::current(),
-        )
+        let on_iface = |ep: &Endpoint| {
+            ep.iface.is_some() && ep.addr.ip().is_multicast() || ep.is_scoped_by_iface()
+        };
+        let ifmap = if interfaces.iter().any(on_iface) {
+            crate::config::IfaceMap::read()?
+        } else {
+            crate::config::IfaceMap::current()
+        };
+        Self::new(interfaces, beacon_dests, auto_beacon, &ifmap)
     }
 
-    /// A multicast entry's `@iface` adds `ifmap`'s `address_of` it, v4 or
-    /// v6. One that owns no address fails the start as pvxs's does: its
+    /// A multicast entry adds its [`group_bind_addr`], v4 or v6. An `@iface`
+    /// name that owns no address fails the start as pvxs's does: its
     /// `AF_UNSPEC` address prints as `<>` into the expanded list, which the
     /// server then cannot parse back (`config.cpp:505`, `util.cpp:705`).
+    ///
+    /// [`group_bind_addr`]: crate::config::Endpoint::group_bind_addr
     pub(crate) fn new(
         interfaces: &[crate::config::Endpoint],
         beacon_dests: &[crate::config::Endpoint],
@@ -932,33 +934,45 @@ impl ServerInterfaces {
     ) -> io::Result<Self> {
         let mut out = Self {
             addrs: Vec::new(),
+            listeners: Vec::new(),
+            opened_to_all_by: Vec::new(),
             groups: McastGroup::asked(interfaces, beacon_dests, auto_beacon),
         };
         let mut derived = Vec::new();
+        let mut unheld = Vec::new();
+        let mut asks_for_all = false;
         for ep in interfaces {
             if !ep.addr.ip().is_multicast() {
-                out.addrs.push(ep.addr);
+                let addr = ep.scoped_addr(ifmap)?;
+                asks_for_all |= addr.ip().is_unspecified();
+                out.addrs.push(addr);
                 continue;
             }
-            let addr = match ep.iface.as_deref() {
-                Some(name) => ifmap.address_of(name).ok_or_else(|| {
-                    // libevent's `evutil_gai_strerror(EAI_NONAME)` text.
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Error resolving \"<>\" : nodename nor servname provided, or not known",
-                    )
-                })?,
-                None => match ep.addr {
-                    SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
-                    SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
-                },
-            };
-            derived.push(SocketAddr::new(addr, 0));
+            let addr = ep.group_bind_addr(ifmap).ok_or_else(|| {
+                // libevent's `evutil_gai_strerror(EAI_NONAME)` text.
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Error resolving \"<>\" : nodename nor servname provided, or not known",
+                )
+            })?;
+            if ep.is_on_unheld_address(ifmap) {
+                unheld.push(ep.clone());
+            } else {
+                asks_for_all |= addr.ip().is_unspecified();
+            }
+            derived.push(addr);
         }
+        if !asks_for_all {
+            out.opened_to_all_by = unheld;
+        }
+        let of_groups = crate::config::env::group_listeners(&out.addrs, &derived, 0);
+        out.listeners = [&out.addrs[..], &of_groups].concat();
         out.addrs.extend(derived);
         // pvxs `removeDups`: first appearance kept.
-        let mut seen = std::collections::HashSet::new();
-        out.addrs.retain(|a| seen.insert(*a));
+        for addrs in [&mut out.addrs, &mut out.listeners] {
+            let mut seen = std::collections::HashSet::new();
+            addrs.retain(|a| seen.insert(*a));
+        }
         Ok(out)
     }
 
@@ -988,13 +1002,21 @@ impl ServerInterfaces {
         self.addrs.is_empty() || self.v4().contains(&Ipv4Addr::UNSPECIFIED)
     }
 
+    /// The same with a server on an empty list listening on `ip`.
+    pub(crate) fn listening_on(mut self, ip: IpAddr) -> Self {
+        if self.listeners.is_empty() {
+            self.listeners.push(SocketAddr::new(ip, 0));
+        }
+        self
+    }
+
     /// Where its TCP listeners are: a wildcard entry of either family makes
     /// one of both ([`super::serv_iface::tcp_bind_addresses`]).
     fn listened(&self) -> Listened {
-        if self.addrs.is_empty() || self.addrs.iter().any(|a| a.ip().is_unspecified()) {
+        if self.listeners.is_empty() || self.listeners.iter().any(|a| a.ip().is_unspecified()) {
             return Listened::Any;
         }
-        Listened::only(&self.addrs)
+        Listened::only(&self.listeners)
     }
 
     /// What pvxs's listeners on the v4 collector take (`server.cpp:411-437`):
@@ -1140,6 +1162,7 @@ mod tests {
     use crate::config::IfaceMap;
     use source_guard::{Comments, production};
     use std::collections::HashSet;
+    use std::net::Ipv6Addr;
 
     /// A message claiming more than the datagram holds ends the datagram,
     /// however close to `u32::MAX` its length is.
@@ -1459,6 +1482,89 @@ mod tests {
         );
     }
 
+    /// A group's `@address` is the interface that holds it, and none while
+    /// nobody does: `EPICS_PVAS_INTF_ADDR_LIST` may name one that comes later.
+    #[test]
+    fn a_group_interface_at_an_address_nobody_holds_takes_the_wildcard() {
+        let held = Ipv4Addr::new(10, 9, 0, 1);
+        let map = IfaceMap::of_v4(&[(held, 2)]);
+        let any = Ipv4Addr::UNSPECIFIED;
+        let v4 = IpAddr::V4(Ipv4Addr::new(239, 3, 3, 6));
+        let v6: IpAddr = "ff02::42:1".parse().unwrap();
+        let any_v6 = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+        for (group, at, bind) in [
+            (v4, "10.9.0.1", held.into()),
+            (v4, "192.0.2.7", any.into()),
+            (v4, "fd00::dead", any.into()),
+            (v6, "192.0.2.7", any_v6),
+            (v6, "fd00::dead", any_v6),
+        ] {
+            let entry = format!("{}@{at}", SocketAddr::new(group, 0));
+            let got = ServerInterfaces::new(&intf(&[&entry]), &[], false, &map).unwrap();
+            assert_eq!(got.addrs, [SocketAddr::new(bind, 0)], "{entry}");
+            assert_eq!(got.groups, [asked(group, Some(at))], "{entry}");
+        }
+    }
+
+    /// Interfaces that cannot be read do not count as held by nobody; a list
+    /// that needs none of them resolves all the same.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_group_interface_that_cannot_be_looked_up_is_an_error() {
+        if own_process::rerun_with_env(&[("EPICS_PVA_ADDR_LIST", None::<&str>)]) {
+            return;
+        }
+        let on_iface = ["239.3.3.6@192.0.2.7", "[ff02::42:1]@fd00::dead"].map(|e| intf(&[e]));
+        let plain = intf(&["127.0.0.1", "239.3.3.6", "[::1]"]);
+        let resolve = |list: &[_]| ServerInterfaces::resolve(list, &[], false);
+        assert!(on_iface.iter().all(|list| resolve(list).is_ok()));
+        let _held = own_process::NoFdLeft::hold();
+        for list in &on_iface {
+            let e = resolve(list).expect_err("no descriptor left");
+            assert_eq!(e.raw_os_error(), Some(libc::EMFILE), "{list:?}");
+        }
+        assert_eq!(resolve(&plain).unwrap().addrs.len(), 3);
+    }
+
+    /// A link-local address has the interface its entry names as its scope;
+    /// one of any other kind needs none.
+    #[test]
+    fn a_link_local_interface_is_listed_with_its_scope() {
+        let map = IfaceMap::from_ifaces(vec![crate::config::iface::Iface {
+            name: "v6only".into(),
+            index: 7,
+            v4: Vec::new(),
+            bcast: Vec::new(),
+            v6: vec!["fe80::7".parse().unwrap()],
+        }]);
+        let v6 = |ip: &str, port, scope| {
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                ip.parse().unwrap(),
+                port,
+                0,
+                scope,
+            ))
+        };
+        let scoped = crate::config::Endpoint {
+            addr: v6("fe80::1", 0, 3),
+            ttl: -1,
+            iface: Some("v6only".into()),
+            scoped: false,
+        };
+        for (entry, want) in [
+            (vec![scoped], v6("fe80::1", 0, 7)),
+            (intf(&["[fe80::1]@v6only"]), v6("fe80::1", 0, 7)),
+            (intf(&["[fe80::1]:9@v6only"]), v6("fe80::1", 9, 7)),
+            (intf(&["[fe80::1]@fe80::7"]), v6("fe80::1", 0, 7)),
+            (intf(&["[fd00::1]@v6only"]), v6("fd00::1", 0, 0)),
+            (intf(&["[ff02::42:1]@fe80::7"]), v6("fe80::7", 0, 7)),
+            (intf(&["[ff02::42:1]@v6only"]), v6("fe80::7", 0, 7)),
+        ] {
+            let got = ServerInterfaces::new(&entry, &[], false, &map).unwrap();
+            assert_eq!(got.addrs, [want]);
+        }
+    }
+
     /// pvxs `Config::expand` (`config.cpp:497-509`) for
     /// `EPICS_PVAS_INTF_ADDR_LIST=224.0.9.17`: the group adds the wildcard,
     /// so every destination is listened for and joined on `INADDR_ANY`.
@@ -1478,7 +1584,9 @@ mod tests {
             got,
             ServerInterfaces {
                 addrs: vec![SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))],
+                listeners: vec![SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))],
                 groups: vec![asked(group, None)],
+                ..Default::default()
             }
         );
         assert!(got.any());
@@ -1492,14 +1600,17 @@ mod tests {
         let (group, nic) = (Ipv4Addr::new(224, 0, 9, 17), Ipv4Addr::new(10, 9, 0, 1));
         let intf = intf(&["127.0.0.1", "224.0.9.17@n0"]);
         let got = ServerInterfaces::new(&intf, &[], false, &IfaceMap::of_v4(&[(nic, 2)])).unwrap();
+        let addrs = vec![
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            SocketAddr::from((nic, 0)),
+        ];
         assert_eq!(
             got,
             ServerInterfaces {
-                addrs: vec![
-                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-                    SocketAddr::from((nic, 0)),
-                ],
+                listeners: addrs.clone(),
+                addrs,
                 groups: vec![asked(group, Some("n0"))],
+                ..Default::default()
             }
         );
         assert!(!got.any());
@@ -1615,6 +1726,7 @@ mod tests {
         let got = ServerInterfaces {
             addrs: vec![std::net::SocketAddrV6::new(ip, 0, 0, 3).into()],
             groups: groups.to_vec(),
+            ..Default::default()
         };
         let at = Dest {
             ip: ip.into(),

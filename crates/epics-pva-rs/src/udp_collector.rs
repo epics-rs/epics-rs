@@ -1060,7 +1060,12 @@ impl UdpManager {
             logged: 0,
         };
         let listener = self.listen(family, port, takes, joins, Deliver::Search(queue))?;
-        Ok(SearchListener { rx, held, listener })
+        Ok(SearchListener {
+            rx,
+            held,
+            port: listener.port(),
+            hold: Arc::new(Mutex::new(Some(listener))),
+        })
     }
 
     /// Send the BEACONs sent to `dests` on `port` to `to`, joining `joins`;
@@ -1161,7 +1166,18 @@ pub struct SearchListener {
     /// The bytes of SEARCH queued, shared with the collector's
     /// [`SearchQueue`].
     held: Arc<AtomicUsize>,
-    listener: Listener,
+    port: u16,
+    hold: SearchHold,
+}
+
+/// A [`SearchListener`]'s [`Listener`], shared with its [`SearchStop`]s;
+/// `None` once one of them has let go of it.
+type SearchHold = Arc<Mutex<Option<Listener>>>;
+
+/// The last listener of a collector closes its socket, and does so inside
+/// the lock, so that whoever finds `hold` empty finds the port free too.
+fn let_go(hold: &SearchHold) {
+    *hold.lock() = None;
 }
 
 impl SearchListener {
@@ -1188,7 +1204,7 @@ impl SearchListener {
     }
 
     pub fn port(&self) -> u16 {
-        self.listener.port()
+        self.port
     }
 
     /// The SEARCHes delivered and not read yet.
@@ -1202,7 +1218,8 @@ impl SearchListener {
     /// the host still has where Linux lets it be named
     /// (`udp_collector.cpp:514-518`) and as the routing table chooses
     /// otherwise. An address may have left the host since the interfaces
-    /// were read, which are then read again.
+    /// were read, which are then read again. A stopped listener answers
+    /// nothing.
     ///
     /// The SEARCH names `dest`, and no answer may be multiplied: a group is
     /// refused here, a broadcast by the OS, the socket having no
@@ -1216,7 +1233,10 @@ impl SearchListener {
         if dest.ip().is_multicast() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let collector = &self.listener.collector;
+        let hold = self.hold.lock();
+        let Some(Listener { collector, .. }) = &*hold else {
+            return Err(io::ErrorKind::NotConnected.into());
+        };
         #[cfg(not(target_os = "linux"))]
         {
             let _ = from;
@@ -1260,25 +1280,28 @@ impl SearchListener {
     /// A [`SearchStop`] for this listener.
     pub fn stop(&self) -> SearchStop {
         SearchStop {
-            members: Arc::downgrade(&self.listener.collector.members),
-            id: self.listener.id,
+            hold: Arc::clone(&self.hold),
         }
     }
 }
 
-/// Ends its [`SearchListener`]'s deliveries when dropped, so that a reader
-/// waiting in [`SearchListener::blocking_recv`] gets `None` once the queue
-/// is drained, without the reader dropping its listener.
+impl Drop for SearchListener {
+    fn drop(&mut self) {
+        let_go(&self.hold);
+    }
+}
+
+/// Stops its [`SearchListener`] when dropped, without the reader dropping
+/// it: a reader waiting in [`SearchListener::blocking_recv`] gets `None`
+/// once the queue is drained, and the port is free, unless another listener
+/// of this process is on it.
 pub struct SearchStop {
-    members: Weak<Mutex<Members>>,
-    id: u64,
+    hold: SearchHold,
 }
 
 impl Drop for SearchStop {
     fn drop(&mut self) {
-        if let Some(members) = self.members.upgrade() {
-            members.lock().remove(self.id);
-        }
+        let_go(&self.hold);
     }
 }
 
@@ -1870,6 +1893,11 @@ pub(crate) mod tests {
     use crate::proto::ByteOrder;
     use std::time::Instant;
 
+    fn collector_of(listener: &SearchListener) -> Arc<Collector> {
+        let hold = listener.hold.lock();
+        Arc::clone(&hold.as_ref().expect("not stopped").collector)
+    }
+
     fn search_frame(id: u32) -> Vec<u8> {
         search_frame_named(id, "COLLECTOR:PV")
     }
@@ -2138,7 +2166,7 @@ pub(crate) mod tests {
             (2, "e0", [10, 0, 0, 1], Some([10, 0, 0, 255])),
         ]);
         let missing = |listener: &SearchListener| {
-            let collector = &listener.listener.collector;
+            let collector = collector_of(listener);
             let members = collector.members.lock();
             members.entries[0].is_missing(collector.socket.family, &host)
         };
@@ -2159,9 +2187,11 @@ pub(crate) mod tests {
             (&["0.0.0.0:0", "[fd00:1::1]:0"], false, false),
         ] {
             let addrs = listed.iter().map(|a| a.parse().expect("an address"));
+            let addrs: Vec<SocketAddr> = addrs.collect();
             let interfaces = ServerInterfaces {
-                addrs: addrs.collect(),
-                groups: Vec::new(),
+                listeners: addrs.clone(),
+                addrs,
+                ..Default::default()
             };
             let listeners = interfaces.listen(&manager, 0).expect("listeners");
             let got = [listeners.v4, listeners.v6].map(|on| on.is_some_and(|on| missing(&on)));
@@ -2804,7 +2834,7 @@ pub(crate) mod tests {
     pub(crate) mod on_the_wire {
         use super::*;
         use crate::config::Endpoint;
-        use crate::config::env::seed_env_overrides;
+        use crate::config::env::{IgnoreList, seed_env_overrides};
         use crate::server_native::driver::DRIVER_ENV;
         use crate::server_native::report::ServerReport;
         use crate::server_native::search::Claims;
@@ -2850,7 +2880,12 @@ pub(crate) mod tests {
                     .expect("a read timeout");
                 client.send_to(&searches, to).expect("send the SEARCHes");
                 while let Some(search) = listener.try_recv() {
-                    answer_search(listener, &search, &[], Some(&replier()));
+                    answer_search(
+                        listener,
+                        &search,
+                        &mut IgnoreList::new(Vec::new()),
+                        Some(&replier()),
+                    );
                 }
                 while let Ok(n) = client.recv(&mut buf) {
                     if n > PvaHeader::SIZE && buf[3] == Command::SearchResponse.code() {
@@ -2976,7 +3011,12 @@ pub(crate) mod tests {
                 beside();
                 client.send_to(search, to).expect("send a SEARCH");
                 while let Some(search) = listener.try_recv() {
-                    answer_search(listener, &search, &[], Some(&replier));
+                    answer_search(
+                        listener,
+                        &search,
+                        &mut IgnoreList::new(Vec::new()),
+                        Some(&replier),
+                    );
                 }
                 while let Ok((n, from)) = client.recv_from(&mut buf) {
                     if answered_seq(&buf[..n]) == search_id(search) {
@@ -3019,7 +3059,12 @@ pub(crate) mod tests {
                     [(&mut *listener, &by_listener), (&mut witness, &by_witness)]
                 {
                     while let Some(search) = listener.try_recv() {
-                        answer_search(listener, &search, &[], Some(replier));
+                        answer_search(
+                            listener,
+                            &search,
+                            &mut IgnoreList::new(Vec::new()),
+                            Some(replier),
+                        );
                     }
                 }
                 client
@@ -3079,9 +3124,14 @@ pub(crate) mod tests {
                 return;
             }
             let manager = UdpManager::instance(false);
-            let listen = |addrs, asked| {
+            let listen = |addrs: Vec<SocketAddr>, asked| {
                 let groups = vec![asked];
-                let interfaces = ServerInterfaces { addrs, groups };
+                let interfaces = ServerInterfaces {
+                    listeners: addrs.clone(),
+                    addrs,
+                    groups,
+                    ..Default::default()
+                };
                 interfaces.listen(&manager, 0).expect("listeners")
             };
             let v4 = |iface| {
@@ -3163,7 +3213,9 @@ pub(crate) mod tests {
             let listen = |listed: &[SocketAddr], asked: &str| {
                 let interfaces = ServerInterfaces {
                     addrs: listed.to_vec(),
+                    listeners: listed.to_vec(),
                     groups: vec![group(asked, None)],
+                    ..Default::default()
                 };
                 interfaces.listen(&manager, 0).expect("listeners")
             };
@@ -3259,7 +3311,7 @@ pub(crate) mod tests {
             let listener = UdpManager::instance(false)
                 .on_search_of(Family::V4, 0, Takes::Any, &groups, Listened::Any)
                 .expect("a collector binds");
-            let collector = &listener.listener.collector;
+            let collector = collector_of(&listener);
             let joined = |name: &str| {
                 let host = Host::read().expect("the interfaces");
                 let (index, name) = host.named(name).expect("the interface");
@@ -3361,12 +3413,13 @@ pub(crate) mod tests {
 
         /// The interfaces the collector of `listener` has its groups on.
         fn joined_on(listener: &SearchListener) -> Vec<u32> {
-            let members = listener.listener.collector.members.lock();
+            let collector = collector_of(listener);
+            let members = collector.members.lock();
             members.joined.iter().map(|at| at.index()).collect()
         }
 
         fn renew(listener: &SearchListener) {
-            let collector = &listener.listener.collector;
+            let collector = collector_of(listener);
             let mut members = collector.members.lock();
             members.renew(Host::read(), &collector.socket);
         }
@@ -3381,7 +3434,7 @@ pub(crate) mod tests {
             dual_link("");
             let interfaces = ServerInterfaces {
                 addrs: vec![(Ipv4Addr::new(10, 1, 0, 2), 0).into()],
-                groups: Vec::new(),
+                ..ServerInterfaces::default()
             };
             let listeners = interfaces.listen(&UdpManager::instance(false), 0);
             let mut listener = listeners.expect("listeners").v4.expect("on v4");
@@ -3421,7 +3474,7 @@ pub(crate) mod tests {
             }
             dual_link("");
             let [listener, _v6] = dual_listeners(&UdpManager::instance(false), Some("s0"));
-            let collector = &listener.listener.collector;
+            let collector = collector_of(&listener);
             // The receiving thread may read the interfaces too, and say it.
             let mut members = std::mem::take(&mut *collector.members.lock());
             let mut warned = || warnings(|| members.renew(Host::read(), &collector.socket));
@@ -3608,7 +3661,9 @@ pub(crate) mod tests {
                 let addr = on(SERVER, link, 0);
                 let interfaces = ServerInterfaces {
                     addrs: vec![addr.into()],
+                    listeners: vec![addr.into()],
                     groups: vec![group(GROUP, Some(link))],
+                    ..Default::default()
                 };
                 let listeners = interfaces.listen(&manager, port);
                 listeners.expect("a server's listeners").v6.expect("on v6")
@@ -3665,8 +3720,7 @@ pub(crate) mod tests {
             let port = first.port();
             let mut second = server("s1", port);
             let same = server("s0", port);
-            let collector = |l: &SearchListener| Arc::clone(&l.listener.collector);
-            assert!(Arc::ptr_eq(&collector(&first), &collector(&same)));
+            assert!(Arc::ptr_eq(&collector_of(&first), &collector_of(&same)));
             let client = |link| UdpSocket::bind(on(CLIENT, link, 0)).expect("a client");
             let clients = [("c0", client("c0")), ("c1", client("c1"))];
             let (mut got_first, mut got_second) = (Vec::new(), Vec::new());
@@ -3873,9 +3927,12 @@ pub(crate) mod tests {
                 (&["10.9.0.2", V4], SITE_GROUP, "10.1.0.255", false),
             ] {
                 let ips = |ip: &&str| ip.parse::<IpAddr>().expect("an address");
+                let addrs: Vec<SocketAddr> = listed.iter().map(|ip| (ips(ip), 0).into()).collect();
                 let interfaces = ServerInterfaces {
-                    addrs: listed.iter().map(|ip| (ips(ip), 0).into()).collect(),
+                    listeners: addrs.clone(),
+                    addrs,
                     groups: vec![group(asked, Some("s0"))],
+                    ..Default::default()
                 };
                 let manager = UdpManager::instance(false);
                 let listeners = interfaces.listen(&manager, 0).expect("listeners");
@@ -3928,7 +3985,7 @@ pub(crate) mod tests {
         ) -> Vec<IpAddr> {
             let witness = manager.on_search(family, listener.port(), Dests::Any, &[]);
             let mut witness = witness.expect("the collector of the listener");
-            let members = std::mem::take(&mut *listener.listener.collector.members.lock());
+            let members = std::mem::take(&mut *collector_of(&listener).members.lock());
             // The kernel tells the socket bound last first.
             let all_told = IfaceChanges::watch().expect("notices");
             let changes = told.then(|| IfaceChanges::watch().expect("notices"));
@@ -3999,7 +4056,9 @@ pub(crate) mod tests {
             let addr = on(SERVER, "s0", 0);
             let interfaces = ServerInterfaces {
                 addrs: vec![addr.into()],
+                listeners: vec![addr.into()],
                 groups: ["s0", "s1"].map(|on| group(LINK_GROUP, Some(on))).into(),
+                ..Default::default()
             };
             let manager = UdpManager::instance(false);
             let listeners = interfaces.listen(&manager, 0);
@@ -4047,12 +4106,15 @@ pub(crate) mod tests {
             let on_public: SocketAddr = format!("[{PUBLIC}]:0").parse().expect("an address");
             let bound = [on(SERVER, "s0", 0).into(), on_public]
                 .map(|addr: SocketAddr| std::net::TcpListener::bind(addr).expect("a listener"));
+            let addrs: Vec<SocketAddr> = bound
+                .each_ref()
+                .map(|l| l.local_addr().expect("one"))
+                .into();
             let interfaces = ServerInterfaces {
-                addrs: bound
-                    .each_ref()
-                    .map(|l| l.local_addr().expect("one"))
-                    .into(),
+                listeners: addrs.clone(),
+                addrs,
                 groups: vec![group(LINK_GROUP, Some("s0"))],
+                ..Default::default()
             };
             let manager = UdpManager::instance(false);
             let listeners = interfaces.listen(&manager, 0);
@@ -4101,7 +4163,7 @@ pub(crate) mod tests {
                     ifindex: on(SERVER, "s0", 0).scope_id(),
                 };
                 listener.reply(&[7; 8], dest, &from).expect("a route by s1");
-                let refused = &listener.listener.collector.doubts.refused;
+                let refused = &collector_of(&listener).doubts.refused;
                 assert!(!refused.load(Ordering::Acquire), "from {ip}");
             }
         }
@@ -4164,7 +4226,7 @@ pub(crate) mod tests {
         let b = manager
             .on_search(Family::V4, a.port(), Dests::Any, &[])
             .expect("the same collector");
-        assert!(Arc::ptr_eq(&a.listener.collector, &b.listener.collector));
+        assert!(Arc::ptr_eq(&collector_of(&a), &collector_of(&b)));
         let port = a.port();
         let open = || {
             manager
@@ -4241,11 +4303,13 @@ pub(crate) mod tests {
 
     /// The SEARCHes `listener`'s queue dropped.
     fn dropped(listener: &SearchListener) -> u32 {
-        let listeners = listener.listener.collector.members.lock();
+        let hold = listener.hold.lock();
+        let Listener { collector, id } = hold.as_ref().expect("the listener is not stopped");
+        let listeners = collector.members.lock();
         let entry = listeners
             .entries
             .iter()
-            .find(|e| e.id == listener.listener.id)
+            .find(|e| e.id == *id)
             .expect("the listener's entry");
         match &entry.deliver {
             Deliver::Search(queue) => queue.dropped,
@@ -4295,9 +4359,7 @@ pub(crate) mod tests {
             .expect("the same collector");
         let name = "F".repeat(8000);
         let len = DATAGRAM_OVERHEAD + search_frame_named(0, &name).len();
-        let fits = idle
-            .listener
-            .collector
+        let fits = collector_of(&idle)
             .socket
             .socket
             .recv_buffer_size()
@@ -4400,7 +4462,7 @@ pub(crate) mod tests {
             .set_read_timeout(Some(fact_budget::FACT_BUDGET))
             .expect("a read timeout");
         let to = client.local_addr().expect("the client's address");
-        let collector = &listener.listener.collector;
+        let collector = collector_of(&listener);
         let reply = |bytes: &[u8], ips: &[Ipv4Addr]| {
             collector.doubts.refused.store(false, Ordering::Release);
             let ips = ips.iter().copied().map(IpAddr::V4).collect();
@@ -4443,7 +4505,12 @@ pub(crate) mod tests {
         let listener = UdpManager::instance(false)
             .on_search(Family::V4, 0, Dests::Any, &[])
             .expect("a collector binds");
-        let socket = socket2::SockRef::from(listener.listener.collector.socket.socket.socket());
+        let hold = listener.hold.lock();
+        let collector = &hold
+            .as_ref()
+            .expect("the listener is not stopped")
+            .collector;
+        let socket = socket2::SockRef::from(collector.socket.socket.socket());
         assert!(!socket.multicast_all_v4().expect("IP_MULTICAST_ALL"));
     }
 

@@ -1,19 +1,18 @@
 //! Top-level [`PvaServer`] runtime: spawns UDP responder + TCP listener.
 
-// RTEMS-EXEC-MODEL-ALLOW(21): this file does not build on the exec backend -
+// RTEMS-EXEC-MODEL-ALLOW(22): this file does not build on the exec backend -
 // server_native/mod.rs declares it under #[cfg(tokio_backend)] mod runtime;.
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use crate::error::{PvaError, PvaResult};
 
+use super::accept::{HeldListener, Role};
 use super::search::Claims;
 use super::search_engine::{ServerInterfaces, Transports};
-use super::serv_iface::tcp_bind_addresses;
 use super::source::{ChannelInvalidator, ChannelSource, ChannelSourceObj, DynSource};
 use super::udp::{SearchReplier, random_guid, serve_udp};
-use crate::sock_attach::can_ipv6;
-use crate::udp_collector::UdpManager;
+use crate::udp_collector::{SearchListener, SearchStop, UdpManager};
 
 // The config record moved to [`super::config`] so the protocol layer can name
 // it without inheriting this module's host-only gate. Re-exported here so
@@ -72,44 +71,34 @@ where
     server.wait().await
 }
 
-/// [`super::serv_iface::bind_serv_ifaces`], registered with tokio.
-fn bind_serv_ifaces(
-    addrs: impl IntoIterator<Item = SocketAddr>,
-    port: u16,
-) -> PvaResult<(Vec<tokio::net::TcpListener>, u16)> {
-    let (listeners, port) = super::serv_iface::bind_serv_ifaces(addrs, port)?;
-    let listeners = listeners
-        .into_iter()
-        .map(|l| {
-            l.set_nonblocking(true)?;
-            tokio::net::TcpListener::from_std(l)
-        })
-        .collect::<std::io::Result<_>>()?;
-    Ok((listeners, port))
+/// `addr`, or for a wildcard the loopback address it serves. A `[::]` socket
+/// serves both families, so there `bind_ip`'s picks one.
+fn on_loopback(mut addr: SocketAddr, bind_ip: IpAddr) -> SocketAddr {
+    if addr.ip().is_unspecified() {
+        addr.set_ip(if addr.is_ipv6() && bind_ip.is_ipv6() {
+            Ipv6Addr::LOCALHOST.into()
+        } else {
+            Ipv4Addr::LOCALHOST.into()
+        });
+    }
+    addr
 }
 
 /// Handle to a running PVA server returned by [`PvaServer::start`].
 ///
-/// Holds the JoinHandles for the UDP responder and TCP listener tasks
-/// plus a shutdown channel. Use [`PvaServer::stop`] for graceful
-/// shutdown — accept loop exits immediately so no new connections, and
-/// existing per-client handler tasks unwind on their next read/write
-/// (TCP keepalive plus the read-loop's `op_timeout` bound the stragglers).
-/// [`PvaServer::wait`] blocks until both tasks have observed the
-/// shutdown and returned.
+/// [`Self::stop`] ends it, and so does dropping the handle: on return its
+/// TCP, TLS and search ports are free, and its connections end at their next
+/// suspension point. [`Self::wait`] and [`Self::run`] take the handle, so the
+/// ports are free too once either has returned or its future is dropped.
+/// pvxs's `Server::stop` keeps the ports for a later `start`
+/// (`server.cpp:601-645`); this server is started once.
 pub struct PvaServer {
-    /// Wrapped in Option so consuming methods (`run`, `wait`) can
-    /// `.take()` the handles while leaving the struct intact for
-    /// the Drop impl below.
     /// The search responders of both families and the beacons, ended
     /// together ([`serve_udp`]).
-    udp_handle: Option<tokio::task::JoinHandle<PvaResult<()>>>,
-    tcp_handle: Option<tokio::task::JoinHandle<PvaResult<()>>>,
-    /// Held only for the Drop impl. JoinHandle can't be cloned and
-    /// `run`/`wait` may have already taken it, so Drop uses these
-    /// AbortHandles to reach the live task either way.
-    udp_abort: tokio::task::AbortHandle,
-    tcp_abort: tokio::task::AbortHandle,
+    udp_handle: tokio::task::JoinHandle<PvaResult<()>>,
+    tcp_handle: tokio::task::JoinHandle<PvaResult<()>>,
+    /// `None` once stopped.
+    sockets: parking_lot::Mutex<Option<Sockets>>,
     /// The v4 responder's, down from the start when no v4 entry bound one.
     udp_alive: Liveness,
     /// The v6 responder's, `None` when no v6 entry bound one.
@@ -125,18 +114,10 @@ pub struct PvaServer {
     source: DynSource,
     /// The `__builtin` store in [`Self::source`].
     builtin: Arc<super::SharedSource>,
-    /// Bound TCP socket address — useful when the configured port was
-    /// 0, or the requested port was taken, and the OS picked one. This
-    /// is the actually-bound port (`start()` stamps it back from
-    /// `first_listener.local_addr()`), not the requested value —
-    /// query [`Self::report`] for it, never assume `config.tcp_port`.
-    bound_tcp_port: u16,
-    /// Bound dedicated-TLS port, advertised as the `"tls"` SEARCH endpoint.
-    /// Equals [`Self::bound_tcp_port`] when TLS shares the plaintext port
-    /// (no separate listener) and is meaningless when TLS is disabled.
-    bound_tls_port: u16,
-    /// Programmatic interrupt for [`Self::run`]. Not used by `wait()`.
-    interrupt: Arc<tokio::sync::Notify>,
+    /// The first TCP listener's address, on loopback for a wildcard. Its
+    /// port is the bound one, not the requested `config.tcp_port`.
+    tcp_addr: SocketAddr,
+    interrupter: ServerInterrupter,
     /// Per-peer book-keeping registry shared with `run_tcp_server`'s
     /// per-connection task. The accept loop registers an entry
     /// on connect; the connection task updates `last_rx_at` and
@@ -147,22 +128,27 @@ pub struct PvaServer {
     pub(crate) peers: Arc<crate::server_native::peers::PeerRegistry>,
 }
 
+/// Ends one server's [`PvaServer::run`]; see [`PvaServer::interrupter`].
+#[derive(Clone)]
+pub struct ServerInterrupter(Arc<tokio::sync::Notify>);
+
+impl ServerInterrupter {
+    /// See [`PvaServer::interrupt`].
+    pub fn interrupt(&self) {
+        self.0.notify_one();
+    }
+}
+
+/// Closes a server's listeners and search sockets when dropped, whatever its
+/// tasks are doing.
+struct Sockets {
+    _tcp: Vec<HeldListener>,
+    _search: Vec<SearchStop>,
+}
+
 impl Drop for PvaServer {
-    /// Abort the listener tasks when the server value is dropped.
-    /// Without this the bound TCP/UDP sockets and their accept loops
-    /// outlive the PvaServer struct, leaking ports across test runs
-    /// and surviving panics in the binary's main task. Per-connection
-    /// handler tasks unwind on their next IO call.
-    ///
-    /// Unconditional: `run`/`wait` move the JoinHandles into their own
-    /// future, so a caller that aborts that future (a cancelled run
-    /// task) would otherwise leave the listener and responder bound
-    /// with nobody to stop them. The AbortHandles reach the live task
-    /// either way, and aborting one that already finished is a no-op.
     fn drop(&mut self) {
-        self.udp_abort.abort();
-        self.tcp_abort.abort();
-        self.interrupt.notify_waiters();
+        self.stop();
     }
 }
 
@@ -234,21 +220,15 @@ impl PvaServer {
     /// listeners disabled) and `start()`. The ports are final here, ephemeral
     /// and fallen-back ones included, and a held search port fails here.
     pub fn bind(config: PvaServerConfig) -> PvaResult<BoundPvaServer> {
+        config.check_tls_is_served(true)?;
         let mut config = config;
         // `EPICS_PVAS_INTF_ADDR_LIST` expanded once, for TCP, UDP and beacons.
         let interfaces = ServerInterfaces::resolve(
             &config.interfaces,
             &config.beacon_destinations,
             config.auto_beacon,
-        )?;
-        // Empty → single `bind_ip` default; see [`tcp_bind_addresses`].
-        let tcp_bind = tcp_bind_addresses(
-            &interfaces.addrs,
-            config.bind_ip,
-            config.tcp_port,
-            can_ipv6(),
-        );
-
+        )?
+        .listening_on(config.bind_ip);
         // Robustness: bind the TCP listener(s) synchronously here so the
         // actually-bound port is observable to client_config() before
         // start() returns. The previous design spawned the accept task
@@ -263,16 +243,27 @@ impl PvaServer {
         // (e.g. an existing PVA IOC already bound 5075), fall back
         // to ephemeral (port 0) once and let the OS pick, through
         // `bind_serv_iface`. The actually-bound port flows out via
-        // `bound_tcp_port`, which the UDP responder advertises in
+        // `config.tcp_port`, which the UDP responder advertises in
         // SEARCH_RESPONSE / beacons, so clients still find us. UDP
         // 5076 is already SO_REUSEPORT-shareable across local PVA
         // processes (epics-base-rs/net/async_udp_v4.rs:620), so the
         // remaining bottleneck was just the TCP single-bind.
         //
         // With a multi-interface list only the FIRST listener may fall back;
-        // the others bind their own port (see [`bind_serv_ifaces`]).
-        let (mut tcp_listeners, bound_tcp_port) =
-            bind_serv_ifaces(tcp_bind.iter().copied(), config.tcp_port)?;
+        // the others bind their own port.
+        //
+        // pvxs 1.5.3 has no TLS, so its listeners have no 1.5.3 counterpart.
+        // They run the same first-byte dispatch as the plaintext ones
+        // (`run_tcp_server_on_listener`): a TLS ClientHello is upgraded; a
+        // plaintext peer is served plain unless `disable_plaintext` refuses
+        // it.
+        let (plain, tls) = config.tcp_requests(&interfaces).bind()?;
+        let tcp_addr = plain[0].local_addr()?;
+        let (tls, tls_port) = tls.unwrap_or((Vec::new(), config.tls_port));
+        let tcp_listeners = (plain.into_iter().map(|l| (l, Role::Plaintext)))
+            .chain(tls.into_iter().map(|l| (l, Role::Tls)))
+            .map(|(listener, role)| HeldListener::from_std(listener, role))
+            .collect::<std::io::Result<Vec<_>>>()?;
         // Single bound-port source of truth: stamp the actually-bound
         // port back onto `config` so every consumer of `config.tcp_port`
         // — the TCP-circuit SEARCH_RESPONSE (handle_tcp_search), beacons,
@@ -285,47 +276,13 @@ impl PvaServer {
         // handed out 0 or the occupied requested port. The ephemeral
         // fallback above already consumed the original `tcp_port`, so
         // overwriting it here is safe.
-        config.tcp_port = bound_tcp_port;
+        config.tcp_port = tcp_addr.port();
 
-        // Dedicated TLS listener(s), on `tls_port` beside the plaintext ones.
-        // pvxs 1.5.3 has no TLS, so nothing here has a 1.5.3 counterpart.
-        // Without a distinct listener a deployment that sets
-        // EPICS_PVAS_TLS_PORT — or a client addressed straight at the TLS
-        // port via a name server — could not reach the server, since the
-        // Rust server otherwise only listens on `tcp_port`. The listener
-        // runs the same first-byte dispatch as the plaintext one
-        // (`run_tcp_server_on_listener`): a TLS ClientHello is upgraded; a
-        // plaintext peer is served plain unless `disable_plaintext` refuses
-        // it. `bound_tls_port` is the port advertised as the `"tls"` endpoint.
-        //
-        // Skip the extra bind when the requested TLS port resolves to the
-        // already-bound plaintext port (an explicit collision): the shared
-        // listener already serves TLS via the peek, and a second bind on the
-        // same (addr, port) would fail with AddrInUse.
-        let bound_tls_port = if config.tls.is_some() && config.tls_port != bound_tcp_port {
-            // Bound like the plaintext interfaces, `tls_port` in place of
-            // each entry's TCP port.
-            let tls_bind = tcp_bind
-                .iter()
-                .map(|a| SocketAddr::new(a.ip(), config.tls_port));
-            let (tls_listeners, tls_port) = bind_serv_ifaces(tls_bind, config.tls_port)?;
-            tcp_listeners.extend(tls_listeners);
-            tls_port
-        } else {
-            // No separate TLS listener: when TLS is enabled the shared
-            // plaintext port serves it (peek dispatch), so the advertised
-            // TLS endpoint is that port. When TLS is disabled the value is
-            // inert (never advertised — see `protocol` below).
-            bound_tcp_port
-        };
-        // Single bound-port source of truth for the TLS endpoint, mirroring
-        // the `config.tcp_port = bound_tcp_port` stamp above. Only meaningful
-        // when TLS is enabled; left untouched otherwise so a disabled-TLS
-        // server's report keeps the configured value rather than aliasing the
-        // plaintext port.
-        if config.tls.is_some() {
-            config.tls_port = bound_tls_port;
-        }
+        let tcp_addr = on_loopback(tcp_addr, config.bind_ip);
+        // Single bound-port source of truth for the `"tls"` endpoint,
+        // mirroring the `config.tcp_port` stamp above; the configured value
+        // with TLS off.
+        config.tls_port = tls_port;
 
         // Bind the search socket synchronously here, for the same reason the
         // TCP listener is bound above rather than inside its task: with
@@ -361,6 +318,15 @@ impl PvaServer {
         let (udp_alive, v4_guard) = Liveness::guarded();
         let (udp_v6_alive, v6_guard) = Liveness::guarded();
         let udp_v6_alive = udp.v6.is_some().then_some(udp_v6_alive);
+        let sockets = Sockets {
+            _tcp: tcp_listeners.iter().map(HeldListener::part).collect(),
+            _search: udp
+                .v4
+                .iter()
+                .chain(&udp.v6)
+                .map(SearchListener::stop)
+                .collect(),
+        };
         let (udp_start, started) = tokio::sync::watch::channel(None);
         let udp_handle = tokio::spawn(serve_udp(
             udp,
@@ -380,8 +346,8 @@ impl PvaServer {
             pvxs_config,
             guid,
             tcp_listeners,
-            bound_tcp_port,
-            bound_tls_port,
+            sockets,
+            tcp_addr,
             udp_handle,
             udp_start,
             udp_alive,
@@ -391,15 +357,9 @@ impl PvaServer {
     }
 
     /// Build a [`crate::client_native::context::PvaClient`] pointed at
-    /// this server on loopback. Mirrors pvxs `Server::clientConfig` —
+    /// [`Self::tcp_addr`]. Mirrors pvxs `Server::clientConfig` —
     /// useful for self-contained tests where you want a client that
     /// talks to the in-process server without UDP discovery.
-    ///
-    /// Loopback family matches the server's `bind_ip` family (PR #205
-    /// IPv6 Stage 1): a v6-bound server hands out a `[::1]:port`
-    /// client target, a v4-bound server hands out `127.0.0.1:port`.
-    /// Otherwise a v6 listener on `[::1]` would be unreachable from
-    /// the test client.
     ///
     /// The one server method whose *return type* is a client — so it is the
     /// one that gates with the client (design doc §9 phase 6, item 2). Use
@@ -407,13 +367,8 @@ impl PvaServer {
     /// hands the builder anyway.
     #[cfg(feature = "client")]
     pub fn client_config(&self) -> crate::client_native::context::PvaClient {
-        let loopback = match self.effective_config.bind_ip {
-            std::net::IpAddr::V4(_) => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            std::net::IpAddr::V6(_) => std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-        };
-        let addr = SocketAddr::new(loopback, self.bound_tcp_port);
         crate::client_native::context::PvaClient::builder()
-            .server_addr(addr)
+            .server_addr(self.tcp_addr)
             .build()
     }
 
@@ -422,64 +377,51 @@ impl PvaServer {
         &self.effective_config
     }
 
-    /// Loopback address the TCP listener actually bound to. Useful
-    /// for tests that want a raw TCP socket against the server
-    /// (e.g. wire-level interop tests that bypass the client
-    /// stack). Mirrors pvxs `Server::bound_tcp_addr`.
+    /// The address of the first TCP listener, which a client on this host
+    /// reaches: for a wildcard `127.0.0.1`, or `::1` with a v6 `bind_ip`.
     pub fn tcp_addr(&self) -> SocketAddr {
-        let loopback = match self.effective_config.bind_ip {
-            std::net::IpAddr::V4(_) => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            std::net::IpAddr::V6(_) => std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-        };
-        SocketAddr::new(loopback, self.bound_tcp_port)
+        self.tcp_addr
     }
 
-    /// Loopback address the dedicated TLS listener bound to, or `None`
-    /// when TLS is disabled. When TLS shares the plaintext port (no
-    /// separate listener) this equals [`Self::tcp_addr`]. Useful for
-    /// raw-socket interop tests that drive a TLS ClientHello at the
-    /// advertised `"tls"` endpoint.
+    /// Where the interface of [`Self::tcp_addr`] serves TLS, or `None` when
+    /// TLS is disabled. Every other interface serves it on the same port.
     pub fn tls_addr(&self) -> Option<SocketAddr> {
-        // Only present when TLS is configured.
-        self.effective_config.tls.as_ref()?;
-        let loopback = match self.effective_config.bind_ip {
-            std::net::IpAddr::V4(_) => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            std::net::IpAddr::V6(_) => std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-        };
-        Some(SocketAddr::new(loopback, self.bound_tls_port))
+        let config = &self.effective_config;
+        let mut addr = self.tcp_addr;
+        addr.set_port(config.tls.as_ref().map(|_| config.tls_port)?);
+        Some(addr)
     }
 
     /// Block on this server until it stops, SIGINT/SIGTERM is received,
-    /// or [`Self::interrupt`] is called. pvxs `Server::run` for CLI
+    /// or an [`Self::interrupt`] ends it. pvxs `Server::run` for CLI
     /// daemons. Returns Ok on graceful shutdown, Err if a subsystem
-    /// task panicked or exited abnormally.
+    /// task panicked or exited abnormally, with the server's ports free.
+    /// Under an `IocApplication` the signals are the application's.
     pub async fn run(mut self) -> PvaResult<()> {
-        let interrupt = self.interrupt.clone();
-        let ctrl_c = async {
-            let _ = tokio::signal::ctrl_c().await;
+        let interrupter = self.interrupter();
+        let signal = async {
+            if epics_base_rs::server::shutdown_signal::application_owns() {
+                std::future::pending::<()>().await;
+            }
+            crate::util::stop_signal().await;
         };
-        let udp = self.udp_handle.take().expect("PvaServer::run called twice");
-        let tcp = self.tcp_handle.take().expect("PvaServer::run called twice");
         tokio::select! {
-            _ = ctrl_c => Ok(()),
-            _ = interrupt.notified() => Ok(()),
-            r = udp => match r {
-                Ok(res) => res,
-                Err(e) if e.is_cancelled() => Ok(()),
-                Err(e) => Err(crate::error::PvaError::Protocol(format!("udp task panic: {e}"))),
-            },
-            r = tcp => match r {
-                Ok(res) => res,
-                Err(e) if e.is_cancelled() => Ok(()),
-                Err(e) => Err(crate::error::PvaError::Protocol(format!("tcp task panic: {e}"))),
-            },
+            _ = signal => Ok(()),
+            _ = interrupter.0.notified() => Ok(()),
+            res = self.ended() => res,
         }
     }
 
-    /// Trip [`Self::run`] from another task. Mirrors pvxs
-    /// `Server::interrupt`.
+    /// End the coming [`Self::run`] as soon as it is called, as pvxs
+    /// `Server::interrupt` does; `run` takes the server, so to end one that
+    /// is under way take an [`Self::interrupter`] first.
     pub fn interrupt(&self) {
-        self.interrupt.notify_waiters();
+        self.interrupter.interrupt();
+    }
+
+    /// A handle that ends [`Self::run`] from any task, before or during it.
+    pub fn interrupter(&self) -> ServerInterrupter {
+        self.interrupter.clone()
     }
 
     /// Snapshot summary-level diagnostics. pvxs `Server::report`
@@ -496,25 +438,20 @@ impl PvaServer {
     /// so a subsequent report returns the deltas since this one. Channel
     /// membership and credentials are not reset.
     pub fn report_zeroed(&self, zero: bool) -> ServerReport {
-        // Liveness from the owned TCP JoinHandle (a `None` handle — taken by
-        // `run`/`wait` — reads as not-alive) and the responders' guards.
+        // Liveness from the owned TCP JoinHandle and the responders' guards.
         // `ServerReportHandle::report` resolves the same booleans; both
         // feed the single [`assemble_report`] builder so the struct shape
         // can never drift between the two paths.
         assemble_report(ReportFields {
-            tcp_port: self.bound_tcp_port,
+            tcp_port: self.tcp_addr.port(),
             udp_port: self.effective_config.udp_port,
-            tls_port: self.bound_tls_port,
+            tls_port: self.effective_config.tls_port,
             tls_enabled: self.effective_config.tls.is_some(),
             ignore_addrs: self.effective_config.ignore_addrs.len(),
             beacon_period_secs: self.effective_config.beacon_period.as_secs(),
             udp_alive: self.udp_alive.alive(),
             udp_v6_alive: self.udp_v6_alive.as_ref().is_some_and(Liveness::alive),
-            tcp_alive: self
-                .tcp_handle
-                .as_ref()
-                .map(|h| !h.is_finished())
-                .unwrap_or(false),
+            tcp_alive: !self.tcp_handle.is_finished(),
             peers: &self.peers,
             zero,
         })
@@ -540,9 +477,9 @@ impl PvaServer {
     /// [`Self::report_zeroed`] reads for the same tasks.
     pub fn report_handle(&self) -> ServerReportHandle {
         ServerReportHandle {
-            bound_tcp_port: self.bound_tcp_port,
+            bound_tcp_port: self.tcp_addr.port(),
             udp_port: self.effective_config.udp_port,
-            bound_tls_port: self.bound_tls_port,
+            bound_tls_port: self.effective_config.tls_port,
             tls_enabled: self.effective_config.tls.is_some(),
             ignore_addrs: self.effective_config.ignore_addrs.len(),
             beacon_period_secs: self.effective_config.beacon_period.as_secs(),
@@ -551,60 +488,40 @@ impl PvaServer {
             builtin: self.builtin.clone(),
             running: Some(Running {
                 source: self.source.clone(),
-                tcp_alive: finished_reads_down(self.tcp_abort.clone()),
+                tcp_alive: finished_reads_down(self.tcp_handle.abort_handle()),
                 udp_alive: self.udp_alive.clone(),
                 udp_v6_alive: self.udp_v6_alive.clone(),
             }),
         }
     }
 
-    /// Stop accepting new connections. Aborts both background tasks;
-    /// per-client tasks already spawned continue independently and
-    /// unwind on their next failed I/O. Mirrors pvxs `Server::stop`
-    /// (src/server.cpp:616) at the "no new connections" granularity. For
-    /// hard-stop semantics drop the entire `PvaServer` instead.
+    /// Stop accepting, stop answering SEARCHes and end the connections, as
+    /// dropping the server does. The server's ports are free on return; a
+    /// connection ends at its next suspension point.
     pub fn stop(&self) {
-        self.tcp_abort.abort();
-        self.udp_abort.abort();
+        *self.sockets.lock() = None;
+        self.tcp_handle.abort();
+        self.udp_handle.abort();
     }
 
     /// Block until either task returns. Either subsystem exiting is
     /// treated as fatal — an Err here means the server is no longer
-    /// serving even if `stop()` wasn't called.
+    /// serving even if `stop()` wasn't called. The server's ports are free
+    /// on return.
     pub async fn wait(mut self) -> PvaResult<()> {
-        // select! drops the losing branch's JoinHandle, but
-        // dropping a JoinHandle does NOT abort the task. Without an
-        // explicit abort, a UDP-side panic leaves the TCP listener
-        // orphaned (and vice versa). Use the per-server AbortHandles
-        // (also held by Drop) to abort the loser regardless of which
-        // branch fires first.
-        let udp_abort = self.udp_abort.clone();
-        let tcp_abort = self.tcp_abort.clone();
-        let udp = self
-            .udp_handle
-            .take()
-            .expect("PvaServer::wait called twice");
-        let tcp = self
-            .tcp_handle
-            .take()
-            .expect("PvaServer::wait called twice");
-        tokio::select! {
-            r = udp => {
-                tcp_abort.abort();
-                match r {
-                    Ok(res) => res,
-                    Err(e) if e.is_cancelled() => Ok(()),
-                    Err(e) => Err(crate::error::PvaError::Protocol(format!("udp task panic: {e}"))),
-                }
-            },
-            r = tcp => {
-                udp_abort.abort();
-                match r {
-                    Ok(res) => res,
-                    Err(e) if e.is_cancelled() => Ok(()),
-                    Err(e) => Err(crate::error::PvaError::Protocol(format!("tcp task panic: {e}"))),
-                }
-            },
+        self.ended().await
+    }
+
+    /// The first of the server's tasks to end, and how it did.
+    async fn ended(&mut self) -> PvaResult<()> {
+        let (task, res) = tokio::select! {
+            res = &mut self.udp_handle => ("udp", res),
+            res = &mut self.tcp_handle => ("tcp", res),
+        };
+        match res {
+            Ok(res) => res,
+            Err(e) if e.is_cancelled() => Ok(()),
+            Err(e) => Err(PvaError::Protocol(format!("{task} task panic: {e}"))),
         }
     }
 }
@@ -613,15 +530,15 @@ impl PvaServer {
 /// listeners queue connections until [`Self::start`]; its search sockets are
 /// read from the bind, forwarding a local unicast SEARCH and answering none,
 /// as pvxs's collector is until `Server::Pvt::start` (`server.cpp:555`).
-/// Dropping it closes the search sockets.
+/// Dropping it frees its ports.
 pub struct BoundPvaServer {
     config: PvaServerConfig,
     /// [`pvxs_config_text`] of the bound server.
     pvxs_config: Arc<str>,
     guid: [u8; 12],
-    tcp_listeners: Vec<tokio::net::TcpListener>,
-    bound_tcp_port: u16,
-    bound_tls_port: u16,
+    tcp_listeners: Vec<HeldListener>,
+    sockets: Sockets,
+    tcp_addr: SocketAddr,
     /// The search responders, reading since the bind ([`serve_udp`]).
     udp_handle: tokio::task::JoinHandle<PvaResult<()>>,
     /// Their started state, sent once by [`Self::start`].
@@ -634,7 +551,7 @@ pub struct BoundPvaServer {
 impl BoundPvaServer {
     /// The TCP port the listeners hold — the requested one, or the fallback.
     pub fn bound_tcp_port(&self) -> u16 {
-        self.bound_tcp_port
+        self.tcp_addr.port()
     }
 
     /// The `__builtin` store: pvxs's `Server::addPV` / `removePV`, which
@@ -647,9 +564,9 @@ impl BoundPvaServer {
     /// only the internal sources and no peers.
     pub fn report_handle(&self) -> ServerReportHandle {
         ServerReportHandle {
-            bound_tcp_port: self.bound_tcp_port,
+            bound_tcp_port: self.tcp_addr.port(),
             udp_port: self.config.udp_port,
-            bound_tls_port: self.bound_tls_port,
+            bound_tls_port: self.config.tls_port,
             tls_enabled: self.config.tls.is_some(),
             ignore_addrs: self.config.ignore_addrs.len(),
             beacon_period_secs: self.config.beacon_period.as_secs(),
@@ -670,8 +587,8 @@ impl BoundPvaServer {
             pvxs_config,
             guid,
             tcp_listeners,
-            bound_tcp_port,
-            bound_tls_port,
+            sockets,
+            tcp_addr,
             udp_handle,
             udp_start,
             udp_alive,
@@ -713,7 +630,7 @@ impl BoundPvaServer {
             claims: claims.clone(),
             reactor: epics_base_rs::runtime::task::Reactor::current()
                 .expect("PvaServer::start runs on the runtime it spawns its server on"),
-            transports: Transports::of(&config, bound_tcp_port),
+            transports: Transports::of(&config, tcp_addr.port()),
             guid,
         }));
         // One accept loop per bound interface, supervised by a single
@@ -722,7 +639,7 @@ impl BoundPvaServer {
         // the per-listener `run_tcp_server_on_listener` futures in a
         // JoinSet: the first listener to return Err ends the service and
         // dropping the supervisor future (PvaServer::stop →
-        // `tcp_abort.abort()`) aborts every accept loop together. With
+        // `tcp_handle.abort()`) aborts every accept loop together. With
         // the default empty interface list this is exactly one listener,
         // identical to the previous single-bind behaviour.
         let serving = super::accept::Serving {
@@ -753,22 +670,18 @@ impl BoundPvaServer {
             Ok(())
         });
 
-        let udp_abort = udp_handle.abort_handle();
-        let tcp_abort = tcp_handle.abort_handle();
         Ok(PvaServer {
-            udp_handle: Some(udp_handle),
-            tcp_handle: Some(tcp_handle),
-            udp_abort,
-            tcp_abort,
+            udp_handle,
+            tcp_handle,
+            sockets: parking_lot::Mutex::new(Some(sockets)),
             udp_alive,
             udp_v6_alive,
             effective_config: config,
             pvxs_config,
             source: report_source,
             builtin,
-            bound_tcp_port,
-            bound_tls_port,
-            interrupt: Arc::new(tokio::sync::Notify::new()),
+            tcp_addr,
+            interrupter: ServerInterrupter(Arc::new(tokio::sync::Notify::new())),
             peers,
         })
     }
@@ -791,6 +704,7 @@ mod tcp_fallback_tests {
     //! single retry).
     use super::*;
     use crate::server_native::SharedSource;
+    use crate::server_native::serv_iface::tcp_bind_addresses;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     // `Duration` left this module with `PvaServerConfig` (now `super::config`);
     // the config-building tests below still spell it out.
@@ -867,6 +781,27 @@ mod tcp_fallback_tests {
         ] {
             assert_eq!(tcp_search_port(SocketAddr::from((ip, port))), port);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_put_handler_drops_its_server() {
+        use crate::server_native::blocking::tests::{
+            assert_a_put_handler_drops_its_server, eventually, isolated_config,
+        };
+        assert_a_put_handler_drops_its_server(|source| {
+            let server = PvaServer::start(source, isolated_config()).expect("start");
+            let addr = server.tcp_addr();
+            let stop_wait_drop = move || {
+                tokio::task::block_in_place(|| {
+                    server.stop();
+                    eventually("the stop ends the accept loop", || {
+                        !server.report().tcp_alive
+                    });
+                    drop(server);
+                })
+            };
+            (addr, Box::new(stop_wait_drop))
+        });
     }
 
     /// The fallback says so in pvxs's words, at WARN: softIocPVX 1.5.3 on a
@@ -1597,7 +1532,7 @@ mod tcp_fallback_tests {
     fn tcp_bind_addresses_empty_list_uses_bind_ip() {
         let bind_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         assert_eq!(
-            tcp_bind_addresses(&[], bind_ip, 5075, true),
+            tcp_bind_addresses(&[], SocketAddr::new(bind_ip, 5075), true),
             vec![SocketAddr::new(bind_ip, 0)]
         );
     }
@@ -1607,7 +1542,7 @@ mod tcp_fallback_tests {
     #[test]
     fn tcp_bind_addresses_loopback_only_binds_loopback_only() {
         let lo = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 5075);
-        let addrs = tcp_bind_addresses(&[lo], IpAddr::V4(Ipv4Addr::UNSPECIFIED), 5075, true);
+        let addrs = tcp_bind_addresses(&[lo], (Ipv4Addr::UNSPECIFIED, 5075).into(), true);
         assert_eq!(addrs, vec![lo]);
         assert!(
             addrs.iter().all(|a| a.ip().is_loopback()),
@@ -1624,8 +1559,7 @@ mod tcp_fallback_tests {
         let b = SocketAddr::new(Ipv4Addr::new(192, 168, 1, 5).into(), 6000);
         let addrs = tcp_bind_addresses(
             &[SocketAddr::new(a, 0), b],
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            5300,
+            (Ipv4Addr::UNSPECIFIED, 5300).into(),
             true,
         );
         assert_eq!(addrs, vec![SocketAddr::new(a, 5300), b]);
@@ -1641,8 +1575,7 @@ mod tcp_fallback_tests {
                 SocketAddr::new(Ipv4Addr::new(224, 0, 2, 3).into(), 0),
                 SocketAddr::new(lo, 0),
             ],
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            5382,
+            (Ipv4Addr::UNSPECIFIED, 5382).into(),
             true,
         );
         assert_eq!(addrs, vec![SocketAddr::new(lo, 5382)]);
@@ -1680,7 +1613,7 @@ mod tcp_fallback_tests {
         ];
         for (interfaces, bind_ip, can_ipv6, want) in cases {
             assert_eq!(
-                tcp_bind_addresses(interfaces, bind_ip, 5075, can_ipv6),
+                tcp_bind_addresses(interfaces, SocketAddr::new(bind_ip, 5075), can_ipv6),
                 want,
                 "{interfaces:?} can_ipv6={can_ipv6}"
             );
@@ -1987,7 +1920,7 @@ mod with_env_preserve_tests {
         let cfg = PvaServerConfig {
             udp_port: 6000,
             interfaces: vec![sa("10.0.0.2:0").into(), sa("10.0.0.1:0").into()],
-            ignore_addrs: vec![(sa("10.0.0.2:0").ip(), 0)],
+            ignore_addrs: vec![sa("10.0.0.2:0").into()],
             beacon_destinations: vec![sa("10.0.0.2:6000").into()],
             ..Default::default()
         }
@@ -2000,12 +1933,7 @@ mod with_env_preserve_tests {
             addrs(&cfg.interfaces),
             ["10.0.0.1:0", "10.0.0.2:0", "10.0.0.3:0"]
         );
-        let ignore: Vec<_> = cfg
-            .ignore_addrs
-            .iter()
-            .map(|(ip, _)| ip.to_string())
-            .collect();
-        assert_eq!(ignore, ["10.0.0.1", "10.0.0.2"]);
+        assert_eq!(addrs(&cfg.ignore_addrs), ["10.0.0.1:0", "10.0.0.2:0"]);
         assert_eq!(
             addrs(&cfg.beacon_destinations),
             ["10.0.0.1:6000", "10.0.0.2:6000", "10.0.0.3:7"]

@@ -23,7 +23,8 @@ use std::time::Duration;
 
 use fact_budget::FACT_BUDGET;
 use rustls::client::danger::HandshakeSignatureValid;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
+use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -58,7 +59,7 @@ fn generate_self_signed() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
 }
 
 // Build a self-signed root CA with the given CommonName.
-fn make_ca(cn: &str) -> (rcgen::Certificate, rcgen::KeyPair) {
+pub(crate) fn make_ca(cn: &str) -> (rcgen::Certificate, rcgen::KeyPair) {
     let mut params = rcgen::CertificateParams::new(Vec::new()).expect("ca params");
     params.distinguished_name = rcgen::DistinguishedName::new();
     params
@@ -71,7 +72,7 @@ fn make_ca(cn: &str) -> (rcgen::Certificate, rcgen::KeyPair) {
 }
 
 // Build a leaf cert (CN + 127.0.0.1 SAN) signed by `ca`.
-fn make_leaf(
+pub(crate) fn make_leaf(
     cn: &str,
     ca: &rcgen::Certificate,
     ca_key: &rcgen::KeyPair,
@@ -269,6 +270,26 @@ async fn tls_client_to_tls_server_full_handshake() {
     }
 
     server.stop();
+}
+
+/// A stop frees `tls_port` as it frees the plaintext port: on one thread, no
+/// task of the server has run between the stop and the bind.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stopped_server_frees_its_tls_port() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (tls, _) = self_signed_tls();
+    let (_lease, (port, server)) =
+        named_port::on_a_named_port_from(named_port::HeldPort::tcp, |port| {
+            let cfg = PvaServerConfig {
+                tls_port: port,
+                tls: Some(tls.clone()),
+                ..PvaServerConfig::isolated()
+            };
+            let server = PvaServer::start(Arc::new(StaticSource::new()), cfg).ok()?;
+            (server.report().tls_port == port).then_some((port, server))
+        });
+    server.stop();
+    std::net::TcpListener::bind(("127.0.0.1", port)).expect("the TLS port is free");
 }
 
 /// A TLS-enabled server must bind a DEDICATED TLS listener on its own
@@ -1189,29 +1210,489 @@ async fn a_silent_client_of_the_tls_port_is_dropped_unserved() {
     server.stop();
 }
 
-/// `tls_port` given the plaintext port's number is one port for both.
+/// What a SEARCH offering TLS is told and what one offering plaintext, on a
+/// plaintext circuit to `plain` and on a TLS one to `tls`.
+async fn told_at(
+    plain: std::net::SocketAddr,
+    tls: std::net::SocketAddr,
+    connector: &tokio_rustls::TlsConnector,
+) -> [[Option<(String, u16)>; 2]; 2] {
+    let mut told = [[None, None], [None, None]];
+    for (slot, offered) in [&["tls"][..], &["tcp"]].into_iter().enumerate() {
+        told[0][slot] = told_over_tcp(RawClient::connect(plain).await, offered).await;
+        let sock = TcpStream::connect(tls)
+            .await
+            .unwrap_or_else(|e| panic!("connect to {tls}: {e}"));
+        let secure = connector
+            .connect(server_name(), sock)
+            .await
+            .unwrap_or_else(|e| panic!("the handshake with {tls}: {e}"));
+        told[1][slot] = told_over_tcp(RawClient::over(secure).await, offered).await;
+    }
+    told
+}
+
+/// The lines of `logged` on a port that fell back.
+fn fallbacks(logged: &[String]) -> Vec<&String> {
+    let fell = |line: &&String| line.contains("unable to bind") || line.contains(" fails");
+    logged.iter().filter(fell).collect()
+}
+
+/// `run_tcp_server` serves TLS on `tls_port` of its one interface: on its own
+/// listener if that has the port, else beside it, on a free port if another
+/// program has `tls_port`.
 #[tokio::test]
-async fn a_tls_port_that_is_the_plaintext_port_serves_both() {
+async fn run_tcp_server_serves_tls_on_the_port_it_names() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let (tls, connector) = self_signed_tls();
-    let (_lease, server) = named_port::on_a_named_port(|port| {
+    let source = Arc::new(StaticSource::new());
+    source.put("HAS:PV", 1.5).await;
+    for (case, own, taken) in [
+        ("its own", true, false),
+        ("another", false, false),
+        ("one another program has", false, true),
+    ] {
+        let leases = [(); 2].map(|()| named_port::HeldPort::tcp());
+        let [port, other] = leases.each_ref().map(|lease| lease.port);
+        let asked = if own { port } else { other };
+        let _holder = taken.then(|| std::net::TcpListener::bind(("127.0.0.1", asked)).unwrap());
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         let cfg = PvaServerConfig {
-            tcp_port: port,
+            tls_port: asked,
+            tls: Some(tls.clone()),
+            ..PvaServerConfig::isolated()
+        };
+        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+        let serving = epics_pva_rs::server_native::tcp::run_tcp_server(source.clone(), addr, cfg);
+        let used = async {
+            while TcpStream::connect(addr).await.is_err() {
+                tokio::task::yield_now().await;
+            }
+            let told = told_over_tcp(RawClient::connect(addr).await, &["tls"]).await;
+            let (_, tls_port) = told.expect("TLS is served");
+            assert_eq!(tls_port != asked, taken, "{case}");
+            let told = [
+                Some(("tls".to_string(), tls_port)),
+                Some(("tcp".to_string(), port)),
+            ];
+            let at = told_at(addr, (addr.ip(), tls_port).into(), &connector).await;
+            assert_eq!(at, [told.clone(), told], "{case}");
+        };
+        tokio::select! {
+            ended = serving => panic!("{case}: the server ended: {ended:?}"),
+            used = tokio::time::timeout(FACT_BUDGET, used) => used.expect("served"),
+        }
+        let logged = errlog.finish();
+        assert_eq!(fallbacks(&logged).len(), usize::from(taken), "{logged:?}");
+    }
+}
+
+/// Every interface serves TLS on the one port that searches name, and
+/// plaintext on its own: `tls_port`, whichever plaintext listeners have it,
+/// unless another program has it on one of them. Then it is a free one on all
+/// of them, which one warning names.
+#[tokio::test]
+async fn every_interface_serves_tls_on_the_port_searches_name() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (tls, connector) = self_signed_tls();
+    let v4 = |last| std::net::IpAddr::from([127, 0, 0, last]);
+    let v6 = std::net::IpAddr::from(std::net::Ipv6Addr::LOCALHOST);
+    let any4 = std::net::IpAddr::from([0, 0, 0, 0]);
+    let any6 = std::net::IpAddr::from(std::net::Ipv6Addr::UNSPECIFIED);
+    let two = || vec![(v4(1), 0), (v4(2), 1)];
+    // Ports are given as an index into the leases: those of the interfaces,
+    // then `tls_port`, then where another program has that one.
+    let mut cases = vec![
+        ("the first one's", two(), 0, None),
+        ("a later one's", two(), 1, None),
+        ("every one's", vec![(v4(1), 0), (v4(2), 0)], 0, None),
+        ("no one's", two(), 2, None),
+        (
+            "an interface's second one",
+            vec![(v4(1), 0), (v4(1), 1), (v4(2), 0)],
+            1,
+            None,
+        ),
+        ("a wildcard's", vec![(any4, 0)], 0, None),
+        ("taken on the first", two(), 2, Some(v4(1))),
+        ("taken on a later one", two(), 2, Some(v4(2))),
+        (
+            "the first one's, taken on a later one",
+            two(),
+            0,
+            Some(v4(2)),
+        ),
+        ("a later one's, taken on the first", two(), 1, Some(v4(1))),
+    ];
+    // Elsewhere a wildcard binds beside another program's specific address.
+    if cfg!(target_os = "linux") {
+        let any = vec![(any4, 0)];
+        cases.push(("taken on an address of a wildcard", any, 2, Some(v4(2))));
+    }
+    if std::net::TcpListener::bind((v6, 0)).is_ok() {
+        let v6_later = || vec![(v4(1), 0), (v6, 1)];
+        cases.extend([
+            ("the v6 one's", vec![(v6, 0)], 0, None),
+            ("a later v6 one's", v6_later(), 1, None),
+            ("a later v4 one's", vec![(v6, 0), (v4(1), 1)], 1, None),
+            ("no one's, v6", v6_later(), 2, None),
+            ("taken on a later v6 one", v6_later(), 2, Some(v6)),
+            ("the v6 wildcard's", vec![(any6, 0)], 0, None),
+        ]);
+    } else {
+        epics_base_rs::stderr_println!("the IPv6 cases are skipped: this host has no ::1");
+    }
+    for (case, interfaces, tls_lease, taken_on) in cases {
+        let source = Arc::new(StaticSource::new());
+        source.put("HAS:PV", 1.5).await;
+        let leases = [(); 3].map(|()| named_port::HeldPort::tcp());
+        let ports = leases.each_ref().map(|lease| lease.port);
+        let asked = ports[tls_lease];
+        let _holder = taken_on.map(|ip| std::net::TcpListener::bind((ip, asked)).unwrap());
+        let cfg = PvaServerConfig {
+            interfaces: interfaces
+                .iter()
+                .map(|&(ip, lease)| std::net::SocketAddr::new(ip, ports[lease]).into())
+                .collect(),
+            tcp_port: ports[0],
+            tls_port: asked,
+            tls: Some(tls.clone()),
+            ..PvaServerConfig::isolated()
+        };
+        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+        let server = PvaServer::start(source, cfg).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let logged = errlog.finish();
+        let report = server.report();
+        assert_eq!(report.tcp_port, ports[0], "{case}");
+        assert_eq!(report.tls_port != asked, taken_on.is_some(), "{case}");
+        assert_eq!(server.tls_addr().unwrap().port(), report.tls_port, "{case}");
+
+        let fell = fallbacks(&logged);
+        assert_eq!(
+            fell.len(),
+            usize::from(taken_on.is_some()),
+            "{case}: {logged:?}"
+        );
+        for line in fell {
+            let from = format!("WARN pvxs.tcp.setup Server unable to bind port {asked}, ");
+            assert!(line.contains(&from), "{case}: {line}");
+            let to = format!(":{}\n", report.tls_port);
+            assert!(line.ends_with(&to), "{case}: {line}");
+        }
+
+        for &(interface, lease) in &interfaces {
+            let reached = match interface {
+                ip if ip == any4 => vec![v4(1), v4(3)],
+                ip if ip == any6 => vec![v4(1), v6],
+                ip => vec![ip],
+            };
+            let shared = interfaces
+                .iter()
+                .any(|&(ip, lease)| (ip, ports[lease]) == (interface, report.tls_port));
+            let beside_tls = if shared { asked } else { report.tcp_port };
+            for ip in reached {
+                let own = std::net::SocketAddr::new(ip, ports[lease]);
+                let tls_addr = std::net::SocketAddr::new(ip, report.tls_port);
+                let told = told_at(own, tls_addr, &connector).await;
+                let want = [own.port(), beside_tls].map(|plain| {
+                    [("tls", report.tls_port), ("tcp", plain)]
+                        .map(|(protocol, port)| Some((protocol.to_string(), port)))
+                });
+                assert_eq!(told, want, "{case}: {own}, {tls_addr}");
+                // One port for both is one on every interface.
+                if report.tls_port == report.tcp_port {
+                    RawClient::connect(tls_addr).await;
+                }
+            }
+        }
+        server.stop();
+    }
+}
+
+/// `disable_plaintext` holds on a plaintext listener that has `tls_port` as on
+/// every other: a client that never begins is dropped without a greeting.
+#[tokio::test]
+async fn disable_plaintext_holds_on_a_shared_port() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (tls, connector) = self_signed_tls();
+    let leases = [(); 2].map(|()| named_port::HeldPort::tcp());
+    let ports = leases.each_ref().map(|lease| lease.port);
+    let addrs = [(1, ports[0]), (2, ports[1])]
+        .map(|(last, port)| std::net::SocketAddr::from(([127, 0, 0, last], port)));
+    for tls_port in ports {
+        let cfg = PvaServerConfig {
+            interfaces: addrs.map(Into::into).to_vec(),
+            tls_port,
+            tls: Some(tls.clone()),
+            tls_handshake_timeout: Duration::from_millis(200),
+            disable_plaintext: true,
+            ..PvaServerConfig::isolated()
+        };
+        let server = PvaServer::start(Arc::new(StaticSource::new()), cfg).expect("server start");
+        for addr in addrs.into_iter().flat_map(|addr| {
+            let tls_addr = std::net::SocketAddr::new(addr.ip(), tls_port);
+            [addr, tls_addr]
+        }) {
+            assert_serves_tls(addr, &connector).await;
+            let mut silent = TcpStream::connect(addr).await.expect("connect");
+            let read = tokio::time::timeout(FACT_BUDGET, silent.read(&mut [0])).await;
+            assert_eq!(read.expect("never dropped").expect("read"), 0, "{addr}");
+        }
+        server.stop();
+    }
+}
+
+/// A TLS handshake at `addr` with a server of [`self_signed_tls`], and a
+/// validated circuit over it.
+async fn assert_serves_tls(addr: std::net::SocketAddr, connector: &tokio_rustls::TlsConnector) {
+    let sock = TcpStream::connect(addr)
+        .await
+        .unwrap_or_else(|e| panic!("connect to {addr}: {e}"));
+    let stream = connector
+        .connect(server_name(), sock)
+        .await
+        .unwrap_or_else(|e| panic!("the handshake with {addr}: {e}"));
+    RawClient::over(stream).await;
+}
+
+/// With `tls_port` taken on the first interface, the later ones take the port
+/// the first one fell back to: searches and beacons name one TLS port.
+#[tokio::test]
+async fn every_interface_serves_tls_on_the_port_the_first_fell_back_to() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (tls, connector) = self_signed_tls();
+    let addrs = [[127, 0, 0, 1], [127, 0, 0, 2]].map(|ip| std::net::SocketAddr::from((ip, 0)));
+    let (_lease, (_taken, taken_port, server)) = named_port::on_a_named_port(|port| {
+        let taken = std::net::TcpListener::bind(("127.0.0.1", port)).ok()?;
+        let cfg = PvaServerConfig {
+            interfaces: addrs.map(Into::into).to_vec(),
             tls_port: port,
             tls: Some(tls.clone()),
             ..PvaServerConfig::isolated()
         };
-        let server = PvaServer::start(Arc::new(StaticSource::new()), cfg).expect("server start");
-        (server.report().tcp_port == port).then_some(server)
+        let server = PvaServer::start(Arc::new(StaticSource::new()), cfg).ok()?;
+        Some((taken, port, server))
     });
-    assert_eq!(server.report().tls_port, server.report().tcp_port);
-    RawClient::connect(server.tcp_addr()).await;
-    let sock = TcpStream::connect(server.tcp_addr())
-        .await
-        .expect("connect");
-    let stream = connector.connect(server_name(), sock).await;
-    RawClient::over(stream.expect("TLS handshake")).await;
+    let tls_port = server.report().tls_port;
+    assert_ne!(tls_port, taken_port);
+    for addr in addrs {
+        assert_serves_tls((addr.ip(), tls_port).into(), &connector).await;
+    }
     server.stop();
+}
+
+/// An interface listed with two plaintext ports has one TLS listener.
+#[tokio::test]
+async fn an_interface_with_two_plaintext_ports_serves_tls_once() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (tls, connector) = self_signed_tls();
+    let (_lease, (server, second)) = named_port::on_a_named_port(|second| {
+        let addrs = [0, second].map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+        let tls_lease = named_port::HeldPort::tcp();
+        let cfg = PvaServerConfig {
+            interfaces: addrs.map(Into::into).to_vec(),
+            tls_port: tls_lease.port,
+            tls: Some(tls.clone()),
+            ..PvaServerConfig::isolated()
+        };
+        let server = PvaServer::start(Arc::new(StaticSource::new()), cfg).ok()?;
+        Some((server, second))
+    });
+    RawClient::connect(server.tcp_addr()).await;
+    RawClient::connect(([127, 0, 0, 1], second).into()).await;
+    let tls_addr = server.tls_addr().expect("a TLS server");
+    assert!(![server.tcp_addr().port(), second].contains(&tls_addr.port()));
+    assert_serves_tls(tls_addr, &connector).await;
+    server.stop();
+}
+
+/// `PvaServerConfig::tcp_listeners` names the addresses the server then
+/// listens on, for each way its ports can be given.
+#[tokio::test]
+async fn a_server_listens_where_its_config_says() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (tls, _) = self_signed_tls();
+    let ip = |last| std::net::IpAddr::from([127, 0, 0, last]);
+    let leases = [(); 3].map(|()| named_port::HeldPort::tcp());
+    let [port, own, tls_port] = leases.each_ref().map(|lease| lease.port);
+    let both = [(ip(1), 0), (ip(2), own)];
+    let twice = [(ip(1), 0), (ip(1), own)];
+    let first_own = [(ip(1), own), (ip(2), 0)];
+    let base = || PvaServerConfig {
+        tcp_port: port,
+        tls_port,
+        ..PvaServerConfig::isolated()
+    };
+    let with_tls = || PvaServerConfig {
+        tls: Some(tls.clone()),
+        ..base()
+    };
+    type Addrs<'a> = &'a [(std::net::IpAddr, u16)];
+    let cases: [(&str, PvaServerConfig, Addrs, Addrs); 9] = [
+        (
+            "no list",
+            with_tls(),
+            &[],
+            &[(ip(1), port), (ip(1), tls_port)],
+        ),
+        (
+            "no TLS",
+            PvaServerConfig {
+                tls_port: own,
+                ..base()
+            },
+            &both,
+            &[(ip(1), port), (ip(2), own)],
+        ),
+        (
+            "TLS",
+            with_tls(),
+            &both,
+            &[
+                (ip(1), port),
+                (ip(2), own),
+                (ip(1), tls_port),
+                (ip(2), tls_port),
+            ],
+        ),
+        (
+            "TLS alone",
+            PvaServerConfig {
+                disable_plaintext: true,
+                ..with_tls()
+            },
+            &both,
+            &[
+                (ip(1), port),
+                (ip(2), own),
+                (ip(1), tls_port),
+                (ip(2), tls_port),
+            ],
+        ),
+        (
+            "one interface twice",
+            with_tls(),
+            &twice,
+            &[(ip(1), port), (ip(1), own), (ip(1), tls_port)],
+        ),
+        (
+            "TLS on the first one's own port",
+            PvaServerConfig {
+                tls_port: own,
+                ..with_tls()
+            },
+            &first_own,
+            &[(ip(1), own), (ip(2), port), (ip(2), own)],
+        ),
+        (
+            "TLS on a later one's own port",
+            PvaServerConfig {
+                tls_port: own,
+                ..with_tls()
+            },
+            &both,
+            &[(ip(1), port), (ip(2), own), (ip(1), own)],
+        ),
+        (
+            "TLS on every one's port",
+            PvaServerConfig {
+                tls_port: port,
+                ..with_tls()
+            },
+            &[(ip(1), 0), (ip(2), 0)],
+            &[(ip(1), port), (ip(2), port)],
+        ),
+        (
+            "ports for the system to pick",
+            PvaServerConfig {
+                tcp_port: 0,
+                tls_port: 0,
+                ..with_tls()
+            },
+            &[],
+            &[(ip(1), 0), (ip(1), 0)],
+        ),
+    ];
+    for (case, cfg, interfaces, want) in cases {
+        let cfg = PvaServerConfig {
+            interfaces: interfaces
+                .iter()
+                .map(|&addr| std::net::SocketAddr::from(addr).into())
+                .collect(),
+            ..cfg
+        };
+        let want: Vec<std::net::SocketAddr> = want.iter().map(|&addr| addr.into()).collect();
+        assert_eq!(cfg.tcp_listeners().expect("interfaces"), want, "{case}");
+        let server = PvaServer::start(Arc::new(StaticSource::new()), cfg)
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+        for addr in want.iter().filter(|addr| addr.port() != 0) {
+            TcpStream::connect(addr)
+                .await
+                .unwrap_or_else(|e| panic!("{case}: connect to {addr}: {e}"));
+        }
+        server.stop();
+    }
+}
+
+/// `[fe80::1%lo]`, without a port of its own, serves plaintext and TLS.
+#[tokio::test]
+async fn a_link_local_interface_serves_plaintext_and_tls() {
+    let nics = epics_base_rs::net::all_external().unwrap_or_default();
+    let Some((name, addr)) = nics.into_iter().find_map(|nic| {
+        let ip = nic.v6.filter(std::net::Ipv6Addr::is_unicast_link_local)?;
+        let addr = std::net::SocketAddrV6::new(ip, 0, 0, nic.index);
+        std::net::TcpListener::bind(addr)
+            .ok()
+            .map(|_| (nic.name, addr))
+    }) else {
+        epics_base_rs::stderr_println!("skipped: this host has no link-local IPv6 address");
+        return;
+    };
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (tls, connector) = self_signed_tls();
+    let interface = format!("[{}%{name}]", addr.ip());
+    let cfg = PvaServerConfig {
+        interfaces: vec![epics_pva_rs::config::Endpoint::parse(&interface, 0).unwrap()],
+        tls: Some(tls),
+        ..PvaServerConfig::isolated()
+    };
+    let server = PvaServer::start(Arc::new(StaticSource::new()), cfg).expect(&interface);
+    RawClient::connect(server.tcp_addr()).await;
+    assert_serves_tls(server.tls_addr().expect("a TLS server"), &connector).await;
+    server.stop();
+}
+
+/// The addresses a server gives out are ones it listens on, with loopback
+/// among its interfaces or not.
+#[tokio::test]
+async fn a_server_on_one_address_gives_that_address() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (tls, connector) = self_signed_tls();
+    let only = std::net::IpAddr::from([127, 0, 0, 2]);
+    let listed = PvaServerConfig {
+        interfaces: vec![std::net::SocketAddr::new(only, 0).into()],
+        ..PvaServerConfig::isolated()
+    };
+    let bound = PvaServerConfig {
+        interfaces: Vec::new(),
+        bind_ip: only,
+        ..PvaServerConfig::isolated()
+    };
+    for config in [listed, bound] {
+        let source = Arc::new(StaticSource::new());
+        source.put("ONE:PV", 1.5).await;
+        let cfg = PvaServerConfig {
+            tls: Some(tls.clone()),
+            ..config
+        };
+        let server = PvaServer::start(source, cfg).expect("server start");
+        RawClient::connect(server.tcp_addr()).await;
+        assert_serves_tls(server.tls_addr().expect("a TLS server"), &connector).await;
+        let client = server.client_config();
+        let got = tokio::time::timeout(FACT_BUDGET, client.pvget("ONE:PV")).await;
+        got.expect("no reply").expect("pvget");
+        server.stop();
+    }
 }
 
 /// The certificates a peer presents, leaf first, and the leaf's key.
@@ -1220,7 +1701,7 @@ struct Identity {
     key: PrivateKeyDer<'static>,
 }
 
-fn roots_of(cas: &[&rcgen::Certificate]) -> Arc<RootCertStore> {
+pub(crate) fn roots_of(cas: &[&rcgen::Certificate]) -> Arc<RootCertStore> {
     let mut roots = RootCertStore::empty();
     for ca in cas {
         roots.add(ca.der().clone()).unwrap();
@@ -1400,6 +1881,225 @@ fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
+/// Why the server at `addr` ends the connection of `client`; a server that
+/// takes it says something else first.
+async fn refusal_of(client: &TlsClientConfig, addr: std::net::SocketAddr) -> String {
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let tls = tokio_rustls::TlsConnector::from(client.config.clone())
+        .connect(addr.ip().into(), tcp)
+        .await;
+    match tls {
+        // In TLS 1.3 the client is done before the server has judged it.
+        Ok(mut tls) => match tls.read_u8().await {
+            Ok(_) => "none: the server speaks PVA".into(),
+            Err(alert) => alert.to_string(),
+        },
+        Err(e) => e.to_string(),
+    }
+}
+
+/// The time by which a server verifies clients, for a test to move on.
+#[derive(Debug)]
+pub(crate) struct Clock(std::sync::atomic::AtomicI64);
+
+impl Clock {
+    /// The end of the certificates of [`expiring_leaf`].
+    fn end() -> i64 {
+        rcgen::date_time_ymd(2100, 1, 1).unix_timestamp()
+    }
+
+    pub(crate) fn before_the_end() -> Arc<Self> {
+        Arc::new(Self((Self::end() - 5).into()))
+    }
+
+    pub(crate) fn pass_the_end(&self) {
+        self.0
+            .store(Self::end() + 5, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl rustls::time_provider::TimeProvider for Clock {
+    fn current_time(&self) -> Option<UnixTime> {
+        let now = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        Some(UnixTime::since_unix_epoch(Duration::from_secs(
+            now.unsigned_abs(),
+        )))
+    }
+}
+
+/// A certificate that ends as [`Clock`] says.
+pub(crate) fn expiring_leaf(
+    ca: &rcgen::Certificate,
+    ca_key: &rcgen::KeyPair,
+) -> (rcgen::Certificate, rcgen::KeyPair) {
+    let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+    params.not_after = rcgen::date_time_ymd(2100, 1, 1);
+    params.serial_number = Some(7.into());
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = params.signed_by(&key, ca, ca_key).unwrap();
+    (cert, key)
+}
+
+/// The verifier of a program that reads its CAs and revocation lists again
+/// while its server runs.
+#[derive(Debug)]
+struct Reread(parking_lot::Mutex<Arc<dyn ClientCertVerifier>>);
+
+impl Reread {
+    fn now(&self) -> Arc<dyn ClientCertVerifier> {
+        self.0.lock().clone()
+    }
+}
+
+impl ClientCertVerifier for Reread {
+    fn client_auth_mandatory(&self) -> bool {
+        self.now().client_auth_mandatory()
+    }
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        self.now()
+            .verify_client_cert(end_entity, intermediates, now)
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.now().verify_tls12_signature(message, cert, dss)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.now().verify_tls13_signature(message, cert, dss)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.now().supported_verify_schemes()
+    }
+}
+
+/// rustls resumes a session without asking its verifier, so a server that
+/// kept one would let in a client whose certificate is good no more.
+#[tokio::test]
+async fn a_client_certificate_is_verified_for_every_circuit() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let [(ca, ca_key), (new_ca, _)] = ["Site CA", "New Site CA"].map(make_ca);
+    let (leaf, leaf_key) = expiring_leaf(&ca, &ca_key);
+    let crl = rcgen::CertificateRevocationListParams {
+        this_update: rcgen::date_time_ymd(2020, 1, 1),
+        next_update: rcgen::date_time_ymd(2200, 1, 1),
+        crl_number: 1.into(),
+        issuing_distribution_point: None,
+        revoked_certs: vec![rcgen::RevokedCertParams {
+            serial_number: 7.into(),
+            revocation_time: rcgen::date_time_ymd(2020, 1, 1),
+            reason_code: None,
+            invalidity_date: None,
+        }],
+        key_identifier_method: rcgen::KeyIdMethod::Sha256,
+    }
+    .signed_by(&ca, &ca_key)
+    .unwrap();
+
+    let cases = rustls::ALL_VERSIONS
+        .iter()
+        .flat_map(|version| [true, false].map(|require| (*version, require)))
+        .flat_map(|(version, require)| {
+            ["CertificateExpired", "UnknownCA", "CertificateRevoked"]
+                .map(|since| (version, require, since))
+        })
+        .flat_map(|(version, require, since)| {
+            [false, true].map(|tickets| (version, require, since, tickets))
+        });
+    let (ca, ca_key, new_ca, leaf, leaf_key, crl) = (&ca, &ca_key, &new_ca, &leaf, &leaf_key, &crl);
+    futures_util::future::join_all(cases.map(
+        |(version, require_client_cert, since, tickets)| async move {
+            let what = format!(
+                "{:?}, require {require_client_cert}, {since}, tickets {tickets}",
+                version.version
+            );
+            let verifier = |ca, crls: &[_]| {
+                let verifier =
+                    WebPkiClientVerifier::builder(roots_of(&[ca])).with_crls(crls.iter().cloned());
+                if require_client_cert {
+                    verifier.build().unwrap()
+                } else {
+                    verifier.allow_unauthenticated().build().unwrap()
+                }
+            };
+            let clock = Clock::before_the_end();
+            let clients = Arc::new(Reread(parking_lot::Mutex::new(verifier(ca, &[]))));
+            let (server_cert, server_key) = make_leaf("server", ca, ca_key);
+            let mut config = ServerConfig::builder_with_protocol_versions(&[version])
+                .with_client_cert_verifier(clients.clone())
+                .with_single_cert(vec![server_cert], server_key)
+                .unwrap();
+            config.time_provider = clock.clone();
+            if tickets {
+                config.ticketer = rustls::crypto::ring::Ticketer::new().unwrap();
+            }
+            let source = Arc::new(StaticSource::new());
+            source.put("AGAIN:PV", 1.5).await;
+            let server = PvaServer::start(
+                source,
+                PvaServerConfig {
+                    tls: Some(Arc::new(TlsServerConfig {
+                        config: Arc::new(config),
+                        require_client_cert,
+                        trust_roots: roots_of(&[ca]),
+                    })),
+                    ..PvaServerConfig::isolated()
+                },
+            )
+            .unwrap();
+            let addr = server.tls_addr().unwrap();
+            // Ours, and in `refusal_of` one that offers the sessions it was given.
+            let client = Arc::new(client_config(
+                &[ca],
+                Some(Identity {
+                    chain: vec![leaf.der().clone()],
+                    key: PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+                }),
+            ));
+            let ours = |timeout| {
+                PvaClient::builder()
+                    .timeout(timeout)
+                    .server_addr(addr)
+                    .with_tls(client.clone())
+                    .build()
+            };
+            for _ in 0..2 {
+                let refused = refusal_of(&client, addr).await;
+                assert_eq!(refused, "none: the server speaks PVA", "{what}");
+            }
+            let got = ours(FACT_BUDGET).pvget("AGAIN:PV").await.unwrap();
+            assert_eq!(value_of(got), 1.5, "{what}");
+
+            match since {
+                "CertificateExpired" => clock.pass_the_end(),
+                "UnknownCA" => *clients.0.lock() = verifier(new_ca, &[]),
+                _ => *clients.0.lock() = verifier(ca, std::slice::from_ref(crl.der())),
+            }
+            let refused = refusal_of(&client, addr).await;
+            assert!(refused.contains(since), "{what}: {refused}");
+            let got = ours(Duration::from_millis(500)).pvget("AGAIN:PV").await;
+            assert!(got.is_err(), "{what}: {got:?}");
+            server.stop();
+        },
+    ))
+    .await;
+}
+
 #[test]
 fn the_server_environment_serves_tls_and_requires_client_certificates() {
     let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
@@ -1442,18 +2142,72 @@ fn the_server_environment_serves_tls_and_requires_client_certificates() {
             .build();
         assert_eq!(value_of(client.pvget("ENV:PV").await.unwrap()), 4.5);
 
-        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let alert = match tokio_rustls::TlsConnector::from(unknown.config)
-            .connect(addr.ip().into(), tcp)
-            .await
-        {
-            // In TLS 1.3 the client is done before the server has judged it.
-            Ok(mut tls) => tls.read_u8().await.unwrap_err(),
-            Err(e) => e,
-        };
-        assert!(alert.to_string().contains("CertificateRequired"), "{alert}");
+        let refused = refusal_of(&unknown, addr).await;
+        assert!(refused.contains("CertificateRequired"), "{refused}");
         server.stop();
     });
+}
+
+/// The keychain says nothing of client certificates, so what the program set
+/// counts.
+#[test]
+fn a_keychain_named_over_a_tls_that_requires_client_certificates_requires_them() {
+    let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+        return;
+    };
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (ca, ca_key) = make_ca("Env CA");
+    let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    params.is_ca = rcgen::IsCa::ExplicitNoCa;
+    let key = rcgen::KeyPair::generate().unwrap();
+    let leaf = params.signed_by(&key, &ca, &ca_key).unwrap();
+    let pems = [leaf.pem(), key.serialize_pem(), ca.pem()];
+
+    let trust_roots = roots_of(&[&ca]);
+    let verifier = rustls::server::WebPkiClientVerifier::builder(trust_roots.clone())
+        .build()
+        .unwrap();
+    let (cert, key) = make_leaf("in-code", &ca, &ca_key);
+    let in_code = Arc::new(TlsServerConfig {
+        config: Arc::new(
+            ServerConfig::builder()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(vec![cert], key)
+                .unwrap(),
+        ),
+        require_client_cert: true,
+        trust_roots,
+    });
+    let (cert, key) = make_leaf("alice", &ca, &ca_key);
+    let chain = vec![cert];
+    let known = Arc::new(client_config(&[&ca], Some(Identity { chain, key })));
+    let unknown = client_config(&[&ca], None);
+    // Once named, the server's own variable is the one that is read.
+    for variable in ["EPICS_PVA_TLS_KEYCHAIN", "EPICS_PVAS_TLS_KEYCHAIN"] {
+        name_keychain(variable, &dir, &pems);
+        runtime().block_on(async {
+            let source = Arc::new(StaticSource::new());
+            source.put("ENV:PV", 4.5).await;
+            let config = PvaServerConfig {
+                tls: Some(in_code.clone()),
+                ..PvaServerConfig::isolated()
+            };
+            let server = PvaServer::start(source, config.with_env().unwrap()).unwrap();
+            let addr = server.tls_addr().expect("a TLS listener");
+            let client = PvaClient::builder()
+                .timeout(FACT_BUDGET)
+                .server_addr(addr)
+                .with_tls(known.clone())
+                .build();
+            assert_eq!(value_of(client.pvget("ENV:PV").await.unwrap()), 4.5);
+            let refused = refusal_of(&unknown, addr).await;
+            assert!(
+                refused.contains("CertificateRequired"),
+                "{variable}: {refused}"
+            );
+            server.stop();
+        });
+    }
 }
 
 #[test]
@@ -1527,6 +2281,44 @@ fn a_client_keychain_in_the_environment_still_reaches_a_plaintext_server() {
     };
     name_keychain("EPICS_PVA_TLS_KEYCHAIN", &dir, &[make_ca("Env CA").0.pem()]);
     assert_eq!(read_in_plaintext(PvaClient::builder), 6.5);
+}
+
+/// A client on a host whose `EPICS_PVA_TLS_KEYCHAIN` is set up for its IOC.
+#[test]
+fn a_server_keychain_in_the_environment_still_reaches_a_plaintext_server() {
+    let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+        return;
+    };
+    let ioc = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    name_keychain(
+        "EPICS_PVA_TLS_KEYCHAIN",
+        &dir,
+        &[ioc.cert.pem(), ioc.key_pair.serialize_pem()],
+    );
+    assert_eq!(read_in_plaintext(PvaClient::builder), 6.5);
+}
+
+/// An IOC on a host whose `EPICS_PVA_TLS_KEYCHAIN` is set up for clients.
+#[test]
+fn a_client_keychain_in_the_environment_leaves_a_server_in_plaintext() {
+    let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+        return;
+    };
+    name_keychain("EPICS_PVA_TLS_KEYCHAIN", &dir, &[make_ca("Env CA").0.pem()]);
+    runtime().block_on(async {
+        let source = Arc::new(StaticSource::new());
+        source.put("ENV:PV", 2.5).await;
+        let config = PvaServerConfig::isolated().with_env().unwrap();
+        let server = PvaServer::start(source, config).unwrap();
+        assert_eq!(server.tls_addr(), None);
+        let client = PvaClient::builder()
+            .timeout(FACT_BUDGET)
+            .server_addr(server.tcp_addr())
+            .try_build()
+            .unwrap();
+        assert_eq!(value_of(client.pvget("ENV:PV").await.unwrap()), 2.5);
+        server.stop();
+    });
 }
 
 #[test]
@@ -2003,4 +2795,114 @@ async fn a_client_acting_for_a_user_says_why_the_server_refused_it() {
         assert_eq!(value_of(client.pvget("WHO:PV").await.unwrap()), 1.5);
     }
     server.stop();
+}
+
+/// What a client on the environment's `Site CA` reads over TLS, dialling
+/// 127.0.0.1, from a server with the certificate `leaf` signed by `ca`.
+async fn read_over_tls(
+    leaf: rcgen::CertificateParams,
+    (ca, ca_key): &(rcgen::Certificate, rcgen::KeyPair),
+) -> Result<f64, String> {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = leaf.signed_by(&key, ca, ca_key).unwrap();
+    let key = PrivatePkcs8KeyDer::from(key.serialize_der());
+    let tls = TlsServerConfig {
+        config: Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.der().clone()], key.into())
+                .unwrap(),
+        ),
+        require_client_cert: false,
+        trust_roots: Arc::new(RootCertStore::empty()),
+    };
+    let source = Arc::new(StaticSource::new());
+    source.put("ENV:PV", 3.5).await;
+    let config = PvaServerConfig {
+        tls: Some(Arc::new(tls)),
+        ..PvaServerConfig::isolated()
+    };
+    let server = PvaServer::start(source, config).unwrap();
+    let addr = server.tls_addr().unwrap();
+    let env = epics_pva_rs::auth::load_client_config().unwrap().unwrap();
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let shaken = tokio_rustls::TlsConnector::from(env.config.clone())
+        .connect(addr.ip().into(), tcp)
+        .await;
+    let got = match shaken {
+        Ok(_) => {
+            let client = PvaClient::builder()
+                .timeout(FACT_BUDGET)
+                .server_addr(addr)
+                .with_tls(Arc::new(env))
+                .try_build()
+                .unwrap();
+            Ok(value_of(client.pvget("ENV:PV").await.unwrap()))
+        }
+        Err(e) => Err(e.to_string()),
+    };
+    server.stop();
+    got
+}
+
+/// The certificate of a server at `sans`.
+fn server_at(sans: &[&str]) -> rcgen::CertificateParams {
+    let sans: Vec<String> = sans.iter().map(|san| san.to_string()).collect();
+    let mut params = rcgen::CertificateParams::new(sans).unwrap();
+    params.is_ca = rcgen::IsCa::ExplicitNoCa;
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    params
+}
+
+#[test]
+fn an_environment_client_takes_a_server_the_site_ca_vouches_for() {
+    let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+        return;
+    };
+    let site = make_ca("Site CA");
+    name_keychain("EPICS_PVA_TLS_KEYCHAIN", &dir, &[site.0.pem()]);
+    runtime().block_on(async {
+        for sans in [
+            &[][..],
+            &["ioc.example"],
+            &["127.0.0.1"],
+            &["ioc.example", "192.0.2.1", "127.0.0.1"],
+            &["::ffff:127.0.0.1"],
+        ] {
+            assert_eq!(
+                read_over_tls(server_at(sans), &site).await,
+                Ok(3.5),
+                "{sans:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn an_environment_client_refuses_a_server_the_site_ca_does_not_vouch_for() {
+    let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+        return;
+    };
+    let site = make_ca("Site CA");
+    name_keychain("EPICS_PVA_TLS_KEYCHAIN", &dir, &[site.0.pem()]);
+    let mut client_only = server_at(&[]);
+    client_only.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    let mut expired = server_at(&[]);
+    expired.not_after = rcgen::date_time_ymd(2020, 1, 1);
+    let elsewhere = server_at(&["192.0.2.1", "2001:db8::1", "ioc.example"]);
+    runtime().block_on(async {
+        for (leaf, ca, why) in [
+            (
+                elsewhere,
+                &site,
+                &["\"127.0.0.1\"", "192.0.2.1", "2001:db8::1"][..],
+            ),
+            (client_only, &site, &["key usage for server authentication"]),
+            (expired, &site, &["certificate expired"]),
+            (server_at(&[]), &make_ca("Other CA"), &["UnknownIssuer"]),
+        ] {
+            let refusal = read_over_tls(leaf, ca).await.unwrap_err();
+            assert!(why.iter().all(|part| refusal.contains(part)), "{refusal}");
+        }
+    });
 }

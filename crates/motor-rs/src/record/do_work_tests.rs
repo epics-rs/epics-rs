@@ -48,6 +48,7 @@ impl Axis {
             rec.put_field(field, EpicsValue::Double(value)).unwrap();
         }
         rec.init_record(1).unwrap();
+        rec.init_tail();
         let state = new_shared_state();
         rec.set_device_state(state.clone());
         let mut axis = Self { rec, state, seq: 0 };
@@ -430,5 +431,57 @@ fn a_relative_put_pending_at_a_stop_goes_with_the_motion() {
         assert_eq!(axis.pass(), []);
         assert_eq!(axis.stopped(3.0), []);
         assert_eq!(axis.pass(), []);
+    }
+}
+
+#[test]
+fn a_limit_put_leaves_lvio_to_the_next_move() {
+    for (field, limit, away, open) in [
+        ("HLM", 5.0, 9.0, 100.0),
+        ("DHLM", 5.0, 9.0, 100.0),
+        ("LLM", 10.0, 7.0, -100.0),
+        ("DLLM", 10.0, 7.0, -100.0),
+    ] {
+        let mut axis = Axis::new();
+        axis.write("VAL", 8.0);
+        assert_eq!(axis.pass(), [Move(8.0)]);
+        assert_eq!(axis.stopped(8.0), []);
+        axis.write(field, limit);
+        assert_eq!(axis.rec.limits.lvio, 0, "{field}");
+        assert_eq!(axis.pass(), []);
+        assert_eq!(axis.rec.limits.lvio, 0, "{field}");
+        axis.write("VAL", away);
+        assert_eq!(axis.pass(), [], "{field}");
+        assert_eq!(axis.rec.limits.lvio, 1, "{field}");
+        axis.write(field, open);
+        assert_eq!(axis.pass(), []);
+        assert_eq!(axis.rec.limits.lvio, 1, "{field}");
+    }
+}
+
+#[test]
+fn a_limit_put_that_a_jog_has_passed_stops_it_and_releases_the_button() {
+    for (button, field, limit, position) in [
+        ("JOGF", "HLM", 1.0, 3.0),
+        ("JOGF", "DHLM", 1.0, 3.0),
+        ("JOGR", "LLM", -1.0, -3.0),
+        ("JOGR", "DLLM", -1.0, -3.0),
+        ("JOGF", "DLLM", 200.0, 3.0),
+    ] {
+        let mut axis = Axis::new();
+        backlash(&mut axis);
+        axis.set(button, 1);
+        assert_eq!(axis.pass(), [Jog]);
+        assert_eq!(axis.moving(position), []);
+        axis.write(field, limit);
+        assert_eq!(axis.pass(), [Stop], "{field}");
+        assert_eq!(axis.rec.limits.lvio, 1);
+        assert_eq!((axis.rec.ctrl.jogf, axis.rec.ctrl.jogr), (0, 0));
+        assert_eq!(axis.moving(position), []);
+        assert_eq!(axis.stopped(position), [], "{field}");
+        axis.set("SPMG", PAUSE);
+        axis.pass();
+        axis.set("SPMG", GO);
+        assert_eq!(axis.pass(), [], "{field}");
     }
 }

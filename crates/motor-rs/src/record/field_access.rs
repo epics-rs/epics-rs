@@ -591,7 +591,6 @@ pub(crate) fn motor_put_field(
                     rec.mark(m::DLLM);
                 }
                 rec.mark(m::HLM);
-                detect_inverted_limits(&mut rec.limits, rec.pos.dval);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -622,7 +621,6 @@ pub(crate) fn motor_put_field(
                     rec.mark(m::DHLM);
                 }
                 rec.mark(m::LLM);
-                detect_inverted_limits(&mut rec.limits, rec.pos.dval);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -634,7 +632,6 @@ pub(crate) fn motor_put_field(
                 // dbLoadRecords field() is a raw write.
                 rec.set_dial_limit(true);
                 rec.mark(m::DHLM);
-                detect_inverted_limits(&mut rec.limits, rec.pos.dval);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -645,7 +642,6 @@ pub(crate) fn motor_put_field(
                 // C special() runs set_dial_lowlimit (2811).
                 rec.set_dial_limit(false);
                 rec.mark(m::DLLM);
-                detect_inverted_limits(&mut rec.limits, rec.pos.dval);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -1853,24 +1849,6 @@ pub(crate) fn motor_sync_limits_at_init(rec: &mut MotorRecord) {
                 rec.mark(m::RHLM);
             }
         }
-    }
-}
-
-/// Re-evaluate LVIO after a soft-limit put.
-/// C: `270347df` (PR #108) — an inverted high/low pair (LLM > HLM or
-/// DLLM > DHLM) sets LVIO immediately, without waiting for the next poll.
-/// When the pair is valid again, LVIO is recomputed from the current DVAL
-/// so a corrected limit clears the latched violation even on an idle axis
-/// that is not being polled.
-fn detect_inverted_limits(limits: &mut LimitFields, dval: f64) {
-    if limits.dllm > limits.dhlm || limits.llm > limits.hlm {
-        limits.lvio = 1;
-    } else {
-        limits.lvio = i16::from(coordinate::check_soft_limits(
-            dval,
-            limits.dhlm,
-            limits.dllm,
-        ));
     }
 }
 

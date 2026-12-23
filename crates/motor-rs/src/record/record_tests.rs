@@ -5989,64 +5989,6 @@ fn test_rdbl_resolution_report_drives_rdbl_error() {
     assert!(!rec.conv.rdbl_error, "no RDBL read under UEIP=Yes");
 }
 
-// --- Inverted soft limits (C: 270347df PR #108) ---
-
-#[test]
-fn test_dllm_greater_than_dhlm_sets_lvio_immediately() {
-    let mut rec = MotorRecord::new();
-    rec.init_record(1).unwrap();
-    // Sequence that produces an inverted dial pair via direct DHLM put.
-    rec.put_field("DHLM", EpicsValue::Double(10.0)).unwrap();
-    rec.put_field("DLLM", EpicsValue::Double(100.0)).unwrap();
-    assert!(rec.limits.dllm > rec.limits.dhlm);
-    assert!(rec.limits.lvio != 0); // immediate, no poll required
-}
-
-#[test]
-fn test_llm_greater_than_hlm_sets_lvio_immediately() {
-    let mut rec = MotorRecord::new();
-    // Each user-limit write moves one dial limit (C set_user_*limit), so
-    // the inverted pair lands in BOTH frames and latches LVIO.
-    // A runtime put: a load-time HLM/LLM is a raw write.
-    rec.init_record(1).unwrap();
-    rec.put_field("HLM", EpicsValue::Double(10.0)).unwrap();
-    rec.put_field("LLM", EpicsValue::Double(100.0)).unwrap();
-    assert!(rec.limits.llm > rec.limits.hlm);
-    assert!(rec.limits.lvio != 0);
-}
-
-#[test]
-fn test_correcting_inverted_limits_clears_lvio_without_poll() {
-    // C: 270347df — LVIO must clear when the limit pair becomes valid again,
-    // even on an idle axis that is not being polled.
-    let mut rec = MotorRecord::new();
-    rec.init_record(1).unwrap();
-    rec.conv.mres = 1.0;
-    rec.pos.dval = 0.0; // inside any sane window
-    // Create the inverted state.
-    rec.put_field("DHLM", EpicsValue::Double(10.0)).unwrap();
-    rec.put_field("DLLM", EpicsValue::Double(100.0)).unwrap();
-    assert!(rec.limits.lvio != 0);
-    // Correct it: DLLM back below DHLM.
-    rec.put_field("DLLM", EpicsValue::Double(-100.0)).unwrap();
-    assert!(
-        rec.limits.lvio == 0,
-        "LVIO must clear once the limit pair is valid and DVAL is in range"
-    );
-}
-
-#[test]
-fn test_correcting_limits_keeps_lvio_when_position_still_outside() {
-    let mut rec = MotorRecord::new();
-    rec.init_record(1).unwrap();
-    rec.conv.mres = 1.0;
-    rec.pos.dval = 500.0; // far outside the corrected window
-    rec.put_field("DHLM", EpicsValue::Double(10.0)).unwrap();
-    rec.put_field("DLLM", EpicsValue::Double(-10.0)).unwrap();
-    // Pair is valid now, but DVAL 500 is outside [-10, 10] → LVIO stays.
-    assert!(rec.limits.lvio != 0);
-}
-
 // --- MIP_EXTERNAL (C: ea063f5f, 2008-04) ---
 
 #[test]
@@ -9754,6 +9696,7 @@ fn jogging_record() -> MotorRecord {
     let mut rec = MotorRecord::new();
     // A runtime put: a load-time HLM/LLM is a raw write.
     rec.init_record(1).unwrap();
+    rec.init_tail();
     rec.put_field("HLM", EpicsValue::Double(100.0)).unwrap();
     rec.put_field("LLM", EpicsValue::Double(-100.0)).unwrap();
     // JVEL has no dbd initial (defaults 0.0 = "not configured"); set it
@@ -11421,22 +11364,20 @@ mod one_sided_limit_writes {
     use super::*;
 
     // Writing HLM below the existing LLM must NOT swap the dial pair:
-    // DHLM alone moves, the inverted pair persists, and LVIO latches.
+    // DHLM alone moves and the inverted pair persists.
     #[test]
-    fn hlm_below_llm_preserves_inverted_dial_pair_and_latches_lvio() {
+    fn hlm_below_llm_preserves_inverted_dial_pair() {
         let mut rec = MotorRecord::new();
         rec.conv.mres = 1.0;
         // A runtime put: a load-time HLM/LLM is a raw write.
         rec.init_record(1).unwrap();
         rec.put_field("HLM", EpicsValue::Double(10.0)).unwrap();
         rec.put_field("LLM", EpicsValue::Double(-10.0)).unwrap();
-        assert!(rec.limits.lvio == 0 || rec.pos.dval > 10.0);
 
         rec.put_field("HLM", EpicsValue::Double(-20.0)).unwrap();
         assert_eq!(rec.limits.dhlm, -20.0, "only DHLM moves");
         assert_eq!(rec.limits.dllm, -10.0, "DLLM must stay as written");
         assert!(rec.limits.dllm > rec.limits.dhlm, "inverted pair kept");
-        assert!(rec.limits.lvio != 0, "inverted pair must latch LVIO");
     }
 
     // DIR=Neg: an HLM write lands in DLLM only (C 4090-4092), an LLM

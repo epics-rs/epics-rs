@@ -252,13 +252,6 @@ impl MotorRecord {
             self.mark(m::ATHM);
         }
 
-        // LVIO is NOT recomputed here. C re-evaluates it only at
-        // enter_do_work (1463-1484: jog from live RBV, home disabled,
-        // everything else preserves the latched value) — ported in
-        // check_completion's still-moving path — and in the do_work move
-        // block / soft-limit puts, ported in plan_absolute_move and
-        // detect_inverted_limits.
-
         if initcall {
             // C init_record 721-724, right after its process_motor_info(true):
             // DMOV starts done and MOVN clear whatever the driver reports; a

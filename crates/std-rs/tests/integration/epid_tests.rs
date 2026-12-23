@@ -1221,7 +1221,8 @@ fn pre_input(
     if let Some(writes) = rec.gate_after_pre_input_reads(resolved, dpvt) {
         for a in writes.into_vec() {
             let more = match &a {
-                ProcessAction::WriteDbLink { link_field, value } => {
+                ProcessAction::WriteDbLink { link_field, value }
+                | ProcessAction::WriteDbLinkNotify { link_field, value } => {
                     rec.set_out_link_write_status(link_field, value, Ok(()), dpvt)
                 }
                 _ => epics_base_rs::server::record::ProcessActions::new(),
@@ -1281,6 +1282,9 @@ fn a_constant_inp_puts_no_trigger() {
             !pre.iter().any(|a| matches!(
                 a,
                 ProcessAction::WriteDbLink {
+                    link_field: "TRIG",
+                    ..
+                } | ProcessAction::WriteDbLinkNotify {
                     link_field: "TRIG",
                     ..
                 }
@@ -1364,43 +1368,6 @@ fn test_db_trig_link_synchronous_fallthrough() {
     );
 }
 
-/// A PV Access TRIG link is C's `JSON_LINK`, so `ptriglink->type !=
-/// CA_LINK` holds (`devEpidSoftCallback.c:117-127`): `dbPutLink` without
-/// waiting, and the PID runs in the same pass.
-#[test]
-fn a_pva_trig_link_is_written_without_a_second_pass() {
-    let mut rec = EpidRecord::default();
-    let mut dpvt = Dpvt::Null;
-    rec.trig = r#"{pva:"REMOTE:READBACK"}"#.into();
-    rec.inp = "SRC".into();
-    rec.kp = 1.0;
-    rec.fbon = 1;
-    rec.fbop = 1;
-
-    rec.set_process_context(&ctx_with_dtyp("Async Soft Channel"));
-    let pre = pre_input(&mut rec, &mut dpvt, &[]);
-    assert!(
-        pre.iter().any(|a| matches!(
-            a,
-            ProcessAction::WriteDbLink {
-                link_field: "TRIG",
-                ..
-            }
-        )),
-        "a pva TRIG is written, got {pre:?}"
-    );
-    assert!(
-        !pre.iter()
-            .any(|a| matches!(a, ProcessAction::ReprocessAfter(_))),
-        "a pva TRIG is not waited on, got {pre:?}"
-    );
-    let mut dev = EpidSoftCallbackDeviceSupport::new();
-    assert!(
-        dev.read(&mut rec).expect("read ok").did_compute(),
-        "PID runs this pass"
-    );
-}
-
 /// A non-callback DSET (`devEpidSoft`, DTYP "Soft Channel") has no
 /// TRIG handling — `pre_input_link_actions` must emit nothing even
 /// when a DB TRIG link is configured.
@@ -1432,24 +1399,18 @@ fn test_ca_trig_link_deferred_second_pass() {
 
     rec.set_process_context(&ctx_with_dtyp("Async Soft Channel"));
 
-    // CA link: both a WriteDbLink for TRIG and a ReprocessAfter — the
-    // PID compute is deferred to the re-process pass.
-    let actions = pre_input(&mut rec, &mut dpvt, &[]);
+    // The put and its completion are one action: the PID is the completion's
+    // pass.
+    let actions = pre_input(&mut rec, &mut dpvt, &[]).into_vec();
     assert!(
-        actions.iter().any(|a| matches!(
-            a,
-            ProcessAction::WriteDbLink {
+        matches!(
+            actions[..],
+            [ProcessAction::WriteDbLinkNotify {
                 link_field: "TRIG",
                 ..
-            }
-        )),
-        "CA TRIG must emit a WriteDbLink"
-    );
-    assert!(
-        actions
-            .iter()
-            .any(|a| matches!(a, ProcessAction::ReprocessAfter(_))),
-        "CA TRIG must defer PID to a second pass"
+            }]
+        ),
+        "{actions:?}"
     );
 
     // Second pass is the callback pass — C `devEpidSoftCallback.c:116`
@@ -1479,7 +1440,7 @@ fn a_device_link_put_mid_trigger_fires_the_trigger_again() {
         actions.iter().any(|a| {
             matches!(
                 a,
-                ProcessAction::WriteDbLink {
+                ProcessAction::WriteDbLinkNotify {
                     link_field: "TRIG",
                     ..
                 }
@@ -1848,22 +1809,16 @@ fn test_ca_trig_trigger_pass_returns_async_pending_tail_skipped() {
     rec.set_process_context(&ctx_with_dtyp("Async Soft Channel"));
 
     // --- Trigger pass: pre_input_link_actions fires the CA trigger ---
-    let actions1 = pre_input(&mut rec, &mut dpvt, &[]);
+    let actions1 = pre_input(&mut rec, &mut dpvt, &[]).into_vec();
     assert!(
-        actions1.iter().any(|a| matches!(
-            a,
-            ProcessAction::WriteDbLink {
+        matches!(
+            actions1[..],
+            [ProcessAction::WriteDbLinkNotify {
                 link_field: "TRIG",
                 ..
-            }
-        )),
-        "CA TRIG trigger pass must emit a WriteDbLink{{TRIG}}"
-    );
-    assert!(
-        actions1
-            .iter()
-            .any(|a| matches!(a, ProcessAction::ReprocessAfter(_))),
-        "CA TRIG trigger pass must emit a ReprocessAfter"
+            }]
+        ),
+        "{actions1:?}"
     );
 
     // No device attaches for this DTYP (is_soft_dtyp short-circuits),

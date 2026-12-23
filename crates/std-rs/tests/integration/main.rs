@@ -22,6 +22,7 @@ mod epid_reads_outl_back_where_do_pid_does;
 mod epid_rset_metadata;
 mod epid_secondary_monitor_mask;
 mod epid_tests;
+mod epid_waits_for_its_trigger;
 mod fast_epid_db_runs_the_loop;
 mod integration_tests;
 mod nomod_fields_refused_by_the_gate;

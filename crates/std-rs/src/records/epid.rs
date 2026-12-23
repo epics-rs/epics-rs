@@ -260,11 +260,21 @@ pub struct EpidRecord {
     /// 2 included, stands.
     #[state]
     udf_cleared: bool,
-    /// TRIG's `plink->type` after `dbInitLink`, handed in by this cycle's
-    /// `ResolveOutTarget`: only the stored link knows a DB name this IOC
-    /// does not serve is a `CA_LINK`.
+    /// How this cycle puts TRIG, decided on its `ResolveOutTarget`: only the
+    /// stored link knows a DB name this IOC does not serve is a `CA_LINK`.
     #[state]
-    trig_type: LinkType,
+    trigger: Trigger,
+}
+
+/// The arms of `devEpidSoftCallback.c:112-147`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trigger {
+    /// A CONSTANT or empty TRIG: `dbPutLink` puts nothing.
+    None,
+    /// `dbPutLink`, whose target has processed when it returns.
+    Inline,
+    /// `dbCaPutLinkCallback`: the PID runs once the triggered chain is done.
+    Callback,
 }
 
 /// Where this cycle's `process()` goes, in the order C's `process()` and
@@ -356,7 +366,7 @@ impl Default for EpidRecord {
             outl_seed: None,
             pid_now: None,
             udf_cleared: false,
-            trig_type: LinkType::Constant,
+            trigger: Trigger::None,
         }
     }
 }
@@ -847,21 +857,18 @@ impl Record for EpidRecord {
         // failed closed-loop STPL read) puts TRIG and runs the PID on a stale
         // CVAL; that C defect is not copied.
         //
-        // C `ptriglink->type` CONSTANT/empty: `dbPutLink` to a constant link
-        // is a no-op, and the PID runs in this pass. Every other type is put
-        // here, `dbPutLink` (`devEpidSoftCallback.c:117-125`) or
-        // `dbCaPutLinkCallback` (`:126-146`); `set_out_link_write_status`
-        // takes the outcome.
-        if !self.is_async_callback_dtyp()
-            || self.trig_type == LinkType::Constant
-            || parse_link_v2(&self.inp).is_constant_type()
-        {
+        if !self.is_async_callback_dtyp() || parse_link_v2(&self.inp).is_constant_type() {
             return Some(ProcessActions::new());
         }
-        Some(ProcessActions::from(vec![ProcessAction::WriteDbLink {
-            link_field: "TRIG",
-            value: EpicsValue::Double(self.tval),
-        }]))
+        let link_field = "TRIG";
+        let value = EpicsValue::Double(self.tval);
+        Some(match self.trigger {
+            Trigger::None => ProcessActions::new(),
+            Trigger::Inline => vec![ProcessAction::WriteDbLink { link_field, value }].into(),
+            Trigger::Callback => {
+                vec![ProcessAction::WriteDbLinkNotify { link_field, value }].into()
+            }
+        })
     }
 
     fn set_out_link_write_status(
@@ -874,24 +881,34 @@ impl Record for EpidRecord {
         if link_field != "TRIG" {
             return ProcessActions::new();
         }
-        match status {
-            Err(status) => self.course = Some(Course::TrigFailed(status)),
+        match (status, self.trigger) {
+            (Err(status), trigger) => {
+                self.course = Some(Course::TrigFailed(status));
+                if trigger == Trigger::Callback {
+                    return vec![ProcessAction::CancelReprocess].into();
+                }
+            }
             // `pepid->pact = TRUE`: the callback reprocesses the record.
-            Ok(()) if self.trig_type == LinkType::Ca => {
+            (Ok(()), Trigger::Callback) => {
                 *dpvt = Dpvt::Triggered;
                 self.course = Some(Course::Triggered);
-                return ProcessActions::from(vec![ProcessAction::ReprocessAfter(
-                    std::time::Duration::from_millis(1),
-                )]);
             }
-            Ok(()) => {}
+            (Ok(()), _) => {}
         }
         ProcessActions::new()
     }
 
     fn set_resolved_out_target(&mut self, link_field: &str, target: OutTarget) {
         if link_field == "TRIG" {
-            self.trig_type = target.link_type;
+            // A PV Access TRIG is C's `JSON_LINK`, put without a wait
+            // (`devEpidSoftCallback.c:117-125`); its target is as remote as a
+            // CA one, so it is waited on here.
+            self.trigger = match target.link_type {
+                LinkType::Constant => Trigger::None,
+                LinkType::Ca => Trigger::Callback,
+                _ if parse_output_link_v2(&self.trig).external().is_some() => Trigger::Callback,
+                _ => Trigger::Inline,
+            };
         }
     }
 

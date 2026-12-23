@@ -2314,7 +2314,11 @@ pub enum ProcessAction {
     /// `reprocess_on_notify` primitive an out-of-band
     /// [`crate::server::database::AsyncDbHandle`] caller uses.
     ///
-    /// Executed before FLNK, like [`Self::WriteDbLink`].
+    /// Executed before FLNK, like [`Self::WriteDbLink`], and reported to
+    /// [`Record::set_out_link_write_status`] likewise. A put that failed
+    /// completes at once; a record that then waits for nothing, as C's after
+    /// a `dbCaPutLinkCallback` that returned -1, answers with
+    /// [`Self::CancelReprocess`].
     WriteDbLinkNotify {
         link_field: &'static str,
         value: EpicsValue,
@@ -6985,7 +6989,8 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     fn process_entry(&mut self) {}
 
     /// Called by the framework once for every [`ProcessAction::WriteDbLink`]
-    /// this record emitted, reporting the value it carried and the put's
+    /// and [`ProcessAction::WriteDbLinkNotify`] this record emitted, reporting
+    /// the value it carried and the put's
     /// status — the port's stand-in for the `dbPutLink` return C reads
     /// inline. `dpvt` is the record's, for a device support whose put decides
     /// it: `devEpidSoftCallback.c:136-145` sets PACT only for a CA trigger

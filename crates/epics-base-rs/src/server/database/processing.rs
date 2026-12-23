@@ -10433,7 +10433,8 @@ impl PvDatabase {
     /// A record's `WriteDbLink`, C `dbPutLink` on `link_field`: its status and
     /// the actions the record answers it with, the caller's to run next.
     /// `returned` takes the status on a [`ProcessStatusRule::status_links`]
-    /// link.
+    /// link. `done` is C `dbCaPutLinkCallback`: the set the put's completion
+    /// leaves, in place of the record's put-notify.
     ///
     /// [`ProcessStatusRule::status_links`]: crate::server::record::ProcessStatusRule::status_links
     fn write_db_link_action(
@@ -10441,6 +10442,7 @@ impl PvDatabase {
         rec: InFrame<'_>,
         link_field: &'static str,
         value: EpicsValue,
+        done: Option<&Arc<NotifyWaitSet>>,
         visited: &mut ProcStack,
         returned: &mut DbResult,
     ) -> (DbResult, crate::server::record::ProcessActions) {
@@ -10487,7 +10489,10 @@ impl PvDatabase {
             super::PutSrc::Value(&value),
             super::links::OutLinkSrc {
                 putf: src_putf,
-                notify: super::links::OutNotify::chain(src_notify.as_ref()),
+                notify: done.map_or_else(
+                    || super::links::OutNotify::chain(src_notify.as_ref()),
+                    super::links::OutNotify::Callback,
+                ),
                 field: link_field,
             },
             visited,
@@ -10641,7 +10646,7 @@ impl PvDatabase {
                 ProcessAction::ResolveOutTarget { .. } => {}
                 ProcessAction::WriteDbLink { link_field, value } => {
                     let (_, more) =
-                        self.write_db_link_action(rec, link_field, value, visited, returned);
+                        self.write_db_link_action(rec, link_field, value, None, visited, returned);
                     answers.push(more);
                 }
                 ProcessAction::WriteDbLinkOrReturn {
@@ -10650,7 +10655,7 @@ impl PvDatabase {
                     pact,
                 } => {
                     let (put, more) =
-                        self.write_db_link_action(rec, link_field, value, visited, returned);
+                        self.write_db_link_action(rec, link_field, value, None, visited, returned);
                     if let Err(status) = put {
                         returned_from = Some(Returned { status, pact });
                         answers = Answers::default();
@@ -10732,50 +10737,27 @@ impl PvDatabase {
                     }
                 }
                 ProcessAction::WriteDbLinkNotify { link_field, value } => {
-                    // C `sseqRecord.c` WAITn put-callback dependency: write
-                    // the OUT link as a put-WITH-completion and re-enter THIS
-                    // record's process() once the downstream record (plus its
-                    // FLNK/OUT chain) finishes. Same OUT-link write a plain
-                    // WriteDbLink performs, wrapped in the c401e2f0 put-notify
-                    // wait-set + async re-entry primitive.
-                    let (parsed, src_putf) = {
-                        let instance = rec.read();
-                        let link = instance
-                            .stored_link_shared(link_field)
-                            .filter(|l| !matches!(***l, crate::server::record::ParsedLink::None))
-                            .cloned();
-                        (link, instance.common.putf)
-                    };
-                    // Mint the re-entry token BEFORE issuing the put so a
-                    // synchronous downstream completion cannot fire the
-                    // oneshot before the waiter is wired. The mint supersedes
-                    // any prior pending re-entry for this record (newer
-                    // token), exactly like ReprocessAfter.
+                    // Minted before the put, which may complete inside it.
                     let token = Self::mint_async_token_in(record_name, rec);
                     let (waitset, completion) = Self::new_put_notify();
-                    if let Some(parsed) = parsed {
-                        // sseq's `process()` returns 0 whatever the put did.
-                        let _ = self.write_out_link_value(
-                            rec,
-                            parsed,
-                            super::PutSrc::Owned(value),
-                            super::links::OutLinkSrc {
-                                putf: src_putf,
-                                notify: super::links::OutNotify::Callback(&waitset),
-                                field: link_field,
-                            },
-                            visited,
-                        );
-                    }
-                    // Release the initiator's own wait-set count (C
-                    // `dbProcessNotify` holds one count for the requester and
-                    // drops it after issuing the put). The set then drains —
-                    // and fires the completion — when the downstream
-                    // target(s) that joined via `join_put_notify` finish, or
-                    // immediately when the link was empty / the target
-                    // completed synchronously.
+                    let (_, more) = self.write_db_link_action(
+                        rec,
+                        link_field,
+                        value,
+                        Some(&waitset),
+                        visited,
+                        returned,
+                    );
                     waitset.leave();
-                    self.reprocess_on_notify(token, completion);
+                    // A record that waits for nothing is left unarmed: a
+                    // re-entry already on its way outruns a cancel.
+                    let waits = !more
+                        .iter()
+                        .any(|a| matches!(a, ProcessAction::CancelReprocess));
+                    if waits {
+                        self.reprocess_on_notify(token, completion);
+                    }
+                    answers.push(more);
                 }
                 ProcessAction::CancelReprocess => {
                     // C `callbackCancelDelayed` for `sseq` ABORT: advance the

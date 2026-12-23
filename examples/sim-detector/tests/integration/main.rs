@@ -3,6 +3,7 @@
 //! `binary(integration) & test(/^X::/)` selects what `X` ran.
 
 mod acquire_readback;
+mod an_open_file_is_closed_at_the_exit;
 mod attributes_file_over_ca;
 mod integration;
 

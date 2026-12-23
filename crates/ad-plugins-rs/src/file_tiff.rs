@@ -11,7 +11,7 @@ use ad_core_rs::error::{ADError, ADResult};
 use ad_core_rs::ndarray::{NDArray, NDDataType, NDDimension};
 use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::file_base::{NDFileOpenMode, NDFileWriter};
-use ad_core_rs::plugin::file_controller::{FileControl, FilePluginController};
+use ad_core_rs::plugin::file_controller::{FileControl, FileEnd, FilePluginController};
 use ad_core_rs::plugin::runtime::{NDPluginProcess, PluginAttributes, PluginPool, ProcessResult};
 use epics_libcom_rs::cfmt::CFloat;
 use parking_lot::Mutex;
@@ -1338,6 +1338,10 @@ impl NDPluginProcess for TiffFileProcessor {
         let mut post = ad_core_rs::plugin::runtime::PortPost::of(self.attributes.as_ref());
         let mut ctrl = self.ctrl.lock();
         ctrl.process_array(array, &mut post)
+    }
+
+    fn file_end(&self) -> Option<&dyn FileEnd> {
+        Some(&self.ctrl)
     }
 
     fn bind_attributes(&mut self, attributes: PluginAttributes) {

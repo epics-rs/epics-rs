@@ -3514,8 +3514,16 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
     // `read_loop`).
     let mut batch = Vec::with_capacity(4096);
     let mut lens = Vec::new();
-    let mut next = rx.recv().await;
-    while let Some(frame) = next.take() {
+    let mut next = None;
+    loop {
+        let frame = match next.take() {
+            Some(frame) => frame,
+            None if io.all_queued() && rx.is_empty() => break,
+            None => match rx.recv().await {
+                Some(frame) => frame,
+                None => break,
+            },
+        };
         lens.clear();
         lens.push(frame.len());
         let bytes = if frame.len() >= WRITE_BATCH {
@@ -3539,13 +3547,6 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
             SendEnd::Dead | SendEnd::Abandoned => return,
         }
         io.wrote(&lens);
-        if next.is_none() {
-            next = if io.all_queued() {
-                rx.try_recv().ok()
-            } else {
-                rx.recv().await
-            };
-        }
     }
     // The client is done and all it queued is sent. Closing now, with updates
     // unread, would reset the connection, and a server drops what it has yet

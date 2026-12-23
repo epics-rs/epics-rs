@@ -78,6 +78,7 @@ impl DirectServerWriter {
     }
 
     /// [`Self::send_frame`] for a frame the backlog counts already.
+    #[inline(always)]
     fn send_counted(&self, frame: Vec<u8>) -> CaResult<()> {
         let len = frame.len();
         if self.write_tx.send(frame).is_err() {
@@ -160,11 +161,17 @@ impl SendBacklog {
             .saturating_mul(2)
     }
 
+    #[inline]
     fn queued(&self, len: usize) {
         if len > self.floor {
-            *self.long.lock().entry(len).or_default() += 1;
+            self.queued_long(len);
         }
         self.bytes.fetch_add(len, Ordering::SeqCst);
+    }
+
+    #[cold]
+    fn queued_long(&self, len: usize) {
+        *self.long.lock().entry(len).or_default() += 1;
     }
 
     /// The frames of these lengths, each joined by [`Self::queued`], have

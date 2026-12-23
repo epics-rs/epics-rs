@@ -24,6 +24,8 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use epics_base_rs::runtime::task::timeout;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use hickory_resolver::TokioAsyncResolver;
 use hickory_resolver::config::{ResolverConfig, ResolverOpts};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
@@ -47,6 +49,9 @@ const RESOLVE_BUDGET: Duration = Duration::from_secs(10);
 /// consume the entire `RESOLVE_BUDGET` by itself.
 const PER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How long an answer is waited for before the question is asked once more.
+const ASK_AGAIN: Duration = Duration::from_secs(1);
+
 pub struct DnsSdBackend {
     zone: String,
     resolver: TokioAsyncResolver,
@@ -56,11 +61,11 @@ impl DnsSdBackend {
     pub fn new(zone: impl Into<String>) -> Result<Self, std::io::Error> {
         // Try the system resolver first; fall back to a default config
         // (Cloudflare DNS) if that fails.
-        let resolver = match hickory_resolver::system_conf::read_system_conf() {
-            Ok((cfg, opts)) => TokioAsyncResolver::tokio(cfg, opts),
+        let (config, options) = match hickory_resolver::system_conf::read_system_conf() {
+            Ok(system) => system,
             Err(e) => {
                 tracing::warn!(error = %e, "system DNS config unavailable; using defaults");
-                TokioAsyncResolver::tokio(ResolverConfig::default(), ResolverOpts::default())
+                (ResolverConfig::default(), ResolverOpts::default())
             }
         };
         Ok(Self {
@@ -68,11 +73,19 @@ impl DnsSdBackend {
             resolver,
         })
     }
+}
 
-    /// Service-type FQDN for this backend's zone, e.g.
-    /// `_epics-ca._tcp.facility.local`.
-    fn service_fqdn(&self) -> String {
-        format!("_epics-ca._tcp.{}", self.zone)
+/// Ask once more every `ASK_AGAIN` and take the first answer to any of the
+/// questions. hickory itself asks again only once it has given the last question
+/// up, so with it alone a lost datagram needs a limit that is too short for a
+/// slow server.
+async fn ask_until_answered<A: Future>(ask: impl Fn() -> A) -> A::Output {
+    let mut asked = FuturesUnordered::new();
+    loop {
+        asked.push(ask());
+        if let Ok(Some(answer)) = timeout(ASK_AGAIN, asked.next()).await {
+            return answer;
+        }
     }
 }
 
@@ -102,7 +115,7 @@ impl Backend for DnsSdBackend {
         // service-type name.
         let ptr = match tokio::time::timeout(
             lookup_timeout(),
-            self.resolver.lookup(svc.as_str(), RecordType::PTR),
+            ask_until_answered(|| self.resolver.lookup(svc.as_str(), RecordType::PTR)),
         )
         .await
         {
@@ -160,7 +173,7 @@ impl Backend for DnsSdBackend {
             }
             let srv = match tokio::time::timeout(
                 lookup_timeout(),
-                self.resolver.srv_lookup(instance.clone()),
+                ask_until_answered(|| self.resolver.srv_lookup(instance.clone())),
             )
             .await
             {
@@ -182,7 +195,7 @@ impl Backend for DnsSdBackend {
                 // A records.
                 if let Ok(Ok(v4)) = tokio::time::timeout(
                     lookup_timeout(),
-                    self.resolver.ipv4_lookup(target.clone()),
+                    ask_until_answered(|| self.resolver.ipv4_lookup(target.clone())),
                 )
                 .await
                 {
@@ -196,7 +209,7 @@ impl Backend for DnsSdBackend {
                 // AAAA records.
                 if let Ok(Ok(v6)) = tokio::time::timeout(
                     lookup_timeout(),
-                    self.resolver.ipv6_lookup(target.clone()),
+                    ask_until_answered(|| self.resolver.ipv6_lookup(target.clone())),
                 )
                 .await
                 {
@@ -225,19 +238,35 @@ impl Backend for DnsSdBackend {
 #[cfg(all(test, tokio_backend))]
 mod tests {
     use super::*;
+    use epics_base_rs::runtime::task::sleep;
     use hickory_resolver::config::{NameServerConfig, Protocol};
-    use hickory_resolver::proto::op::{Message, MessageType};
+    use hickory_resolver::proto::op::{Message, MessageType, Query, ResponseCode};
     use hickory_resolver::proto::rr::Record;
-    use hickory_resolver::proto::rr::rdata::{A, PTR, SRV};
+    use hickory_resolver::proto::rr::rdata::{A, PTR, SOA, SRV};
+    use std::sync::Arc;
     use tokio::net::UdpSocket;
 
     fn name(labels: &[&[u8]]) -> Name {
         Name::from_labels(labels.iter().copied()).unwrap()
     }
 
-    /// A DNS server on loopback that answers from `records`.
-    async fn serve(records: Vec<Record>) -> SocketAddr {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    async fn serve(
+        records: Vec<Record>,
+        reply: impl FnMut(&Query) -> Option<ResponseCode> + Send + 'static,
+    ) -> SocketAddr {
+        serve_after(Duration::ZERO, records, reply).await
+    }
+
+    /// A DNS server on loopback that takes `delay` to answer. `reply` is the code
+    /// of each answer, `None` for no answer; with `NoError` go the `records` that
+    /// were asked for, and without any the SOA record that lets hickory keep that
+    /// for a day.
+    async fn serve_after(
+        delay: Duration,
+        records: Vec<Record>,
+        mut reply: impl FnMut(&Query) -> Option<ResponseCode> + Send + 'static,
+    ) -> SocketAddr {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let addr = socket.local_addr().unwrap();
         tokio::spawn(async move {
             let mut buf = [0u8; 512];
@@ -245,18 +274,89 @@ mod tests {
                 let mut answer = Message::from_vec(&buf[..n]).unwrap();
                 answer.set_message_type(MessageType::Response);
                 let asked = answer.queries()[0].clone();
-                answer.add_answers(
-                    records
-                        .iter()
-                        .filter(|r| {
-                            r.name() == asked.name() && r.record_type() == asked.query_type()
-                        })
-                        .cloned(),
-                );
-                let _ = socket.send_to(&answer.to_vec().unwrap(), client).await;
+                let Some(code) = reply(&asked) else {
+                    continue;
+                };
+                answer.set_response_code(code);
+                let listed =
+                    |r: &&Record| r.name() == asked.name() && r.record_type() == asked.query_type();
+                if code == ResponseCode::NoError {
+                    answer.add_answers(records.iter().filter(listed).cloned());
+                }
+                if answer.answers().is_empty() {
+                    let soa = SOA::new(Name::root(), Name::root(), 1, 1, 1, 1, 86400);
+                    let soa = Record::from_rdata(Name::root(), 86400, RData::SOA(soa));
+                    answer.add_name_server(soa);
+                }
+                let socket = socket.clone();
+                tokio::spawn(async move {
+                    sleep(delay).await;
+                    let _ = socket.send_to(&answer.to_vec().unwrap(), client).await;
+                });
             }
         });
         addr
+    }
+
+    /// The zone `domain`: each of `instances` on a host of its own
+    /// and its own port, from 5000 on.
+    fn zone(domain: &str, instances: &[&[u8]]) -> Vec<Record> {
+        let service: Name = format!("_epics-ca._tcp.{domain}.").parse().unwrap();
+        let mut records = Vec::new();
+        for (port, label) in (5000..).zip(instances) {
+            let host = name(&[format!("ioc_{port}").as_bytes(), b"test"]);
+            let address = RData::A(A::new(127, 0, 0, 1));
+            records.push(Record::from_rdata(host.clone(), 60, address));
+            let instance = name(&[label]).append_name(&service).unwrap();
+            let ptr = RData::PTR(PTR(instance.clone()));
+            records.push(Record::from_rdata(service.clone(), 60, ptr));
+            let srv = RData::SRV(SRV::new(0, 0, port, host));
+            records.push(Record::from_rdata(instance, 60, srv));
+        }
+        records
+    }
+
+    /// The zone `test`, looked up as resolv.conf says that lists `servers` and
+    /// `search other site`.
+    fn backend(servers: &[SocketAddr]) -> DnsSdBackend {
+        let mut config = ResolverConfig::new();
+        config.add_search("other".parse().unwrap());
+        config.add_search("site".parse().unwrap());
+        for &dns in servers {
+            let mut server = NameServerConfig::new(dns, Protocol::Udp);
+            server.trust_negative_responses = false;
+            config.add_name_server(server);
+        }
+        DnsSdBackend::with_config("test".into(), config, ResolverOpts::default())
+    }
+
+    fn ioc(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    fn answers(_: &Query) -> Option<ResponseCode> {
+        Some(ResponseCode::NoError)
+    }
+
+    /// A datagram that gets lost costs a question, not the lookup.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_datagram_does_not_fail_a_lookup() {
+        let mut asked = Vec::new();
+        let lossy = move |question: &Query| {
+            let first = !asked.contains(question);
+            asked.push(question.clone());
+            (!first).then_some(ResponseCode::NoError)
+        };
+        let dns = serve(zone("test", &[b"motor"]), lossy).await;
+        assert_eq!(backend(&[dns]).discover().await, [ioc(5000)]);
+    }
+
+    /// An answer may take longer than the question waits to be repeated.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_dns_server_is_waited_for() {
+        let delay = ASK_AGAIN * 3 / 2;
+        let dns = serve_after(delay, zone("test", &[b"motor"]), answers).await;
+        assert_eq!(backend(&[dns]).discover().await, [ioc(5000)]);
     }
 
     /// An instance is found whatever bytes its name and its host's are made
@@ -281,31 +381,10 @@ mod tests {
             b"a,b;c",
             &[b'x'; 63],
         ];
-        let service = name(&[b"_epics-ca", b"_tcp", b"test"]);
-        let host = name(&[b"ioc_host", b"test"]);
-        let mut records = vec![Record::from_rdata(
-            host.clone(),
-            60,
-            RData::A(A::new(127, 0, 0, 1)),
-        )];
-        for (port, label) in (5000..).zip(instances) {
-            let instance = name(&[label]).append_name(&service).unwrap();
-            let ptr = RData::PTR(PTR(instance.clone()));
-            records.push(Record::from_rdata(service.clone(), 60, ptr));
-            let srv = RData::SRV(SRV::new(0, 0, port, host.clone()));
-            records.push(Record::from_rdata(instance, 60, srv));
-        }
-
-        let mut config = ResolverConfig::new();
-        config.add_name_server(NameServerConfig::new(serve(records).await, Protocol::Udp));
-        let backend = DnsSdBackend {
-            zone: "test".into(),
-            resolver: TokioAsyncResolver::tokio(config, ResolverOpts::default()),
-        };
+        let backend = backend(&[serve(zone("test", &instances), answers).await]);
         let found = backend.discover().await;
         for (port, label) in (5000..).zip(instances) {
-            let ioc = SocketAddr::from(([127, 0, 0, 1], port));
-            assert!(found.contains(&ioc), "{}", label.escape_ascii());
+            assert!(found.contains(&ioc(port)), "{}", label.escape_ascii());
         }
         assert_eq!(found.len(), instances.len());
     }

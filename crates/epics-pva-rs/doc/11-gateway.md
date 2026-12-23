@@ -224,7 +224,11 @@ p4p loads it, as the `regex` crate cannot match it as Python does. Search
 and channel
 creation match against the client's address, so `DENY FROM host`
 withholds a name from that host only; host names resolve when the file
-loads. `ALIAS` maps the downstream name to the upstream name for every
+loads. A name there stands for the first IPv4 address `gethostbyname`
+gives, as in p4p: a client on another IPv4 address of that host or over
+IPv6 is not refused, and an IPv6 address there refuses the file. To keep
+every address of a host out, let in the hosts you want by a `HAG` in the
+ACF instead. `ALIAS` maps the downstream name to the upstream name for every
 operation, and the upstream cache is keyed by the upstream name. A
 refused name never opens an upstream channel. Before any pvlist reads a
 name, with a pvlist or without, the gateway refuses an empty name and one

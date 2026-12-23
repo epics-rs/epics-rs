@@ -4391,17 +4391,17 @@ impl PvDatabase {
             };
             return self.write_local_target(held, to, acts, src, out);
         }
-        let mut tail = super::field_io::PutTail::default();
-        let failed = match shadow {
-            // `put_pv_body`'s simple-PV arm, with the PV already settled.
-            Some(pv) => pv.put(src.into_value()).is_err(),
-            None => {
-                let mut chain = super::field_io::PutChain::root(&mut *out.visited);
-                let put = self.put_pv_body(&local_pv_name(target), src.into_value(), &mut chain);
-                tail = chain.tail;
-                put.is_err()
-            }
-        };
+        let settled = shadow.or_else(|| self.simple_pv_bytes(&local_pv_name(target)));
+        if let Some(pv) = settled {
+            use DbFieldType::{Char, UChar};
+            let value = src.into_value_for(|| matches!(pv.db_field_type(), Char | UChar));
+            return DbLinkWrite::untargeted(pv.put(value).is_err());
+        }
+        let mut chain = super::field_io::PutChain::root(&mut *out.visited);
+        let failed = self
+            .put_pv_body(&local_pv_name(target), src.into_value(), &mut chain)
+            .is_err();
+        let tail = chain.tail;
         if tail.has_report() {
             self.emit_cycle_report(target.record.as_bytes(), &target.field, tail);
         }
@@ -4426,15 +4426,7 @@ impl PvDatabase {
         src: super::field_io::PutSrc<'_>,
         out: &mut LinkWriteOut<'_>,
     ) -> DbLinkWrite {
-        // C `dbPutLinkLS` (`dbLink.c:525-536`): only a `DBF_CHAR`/`DBF_UCHAR`
-        // field takes the characters; any other takes one `DBR_STRING`, lent
-        // from the source's buffer up to its NUL.
-        let ls_str = match src.long_string() {
-            Some(chars) if !takes_chars(held, to.rec, to.at, to.field) => {
-                Some(super::char_view::long_string_field_bytes(chars))
-            }
-            _ => None,
-        };
+        let ls_str = src.ls_string(|| takes_chars(held, to.rec, to.at, to.field));
         let mut tail = super::field_io::PutTail::default();
         let put = self.db_put_at(
             held,
@@ -4731,15 +4723,14 @@ impl PvDatabase {
         link: crate::server::record::ExternalRef<'_>,
         src: super::field_io::PutSrc<'_>,
     ) -> Option<EpicsValue> {
-        let Some(chars) = src.long_string() else {
-            return Some(src.into_value());
+        let takes_chars = match src {
+            super::field_io::PutSrc::LongStr(_) => matches!(
+                self.external_link_shape(link)?.dbf_type?,
+                LinkDbfType::Char | LinkDbfType::UChar
+            ),
+            _ => true,
         };
-        match self.external_link_shape(link)?.dbf_type? {
-            LinkDbfType::Char | LinkDbfType::UChar => Some(src.into_value()),
-            _ => Some(EpicsValue::String(PvString::from(
-                super::char_view::long_string_field_bytes(chars),
-            ))),
-        }
+        Some(src.into_value_for(|| takes_chars))
     }
 
     /// Write a value to an external (CA / `{pva:…}`) OUT link

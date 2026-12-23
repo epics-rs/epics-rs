@@ -361,6 +361,17 @@ enum MatchCaller {
     Reparse,
 }
 
+/// What an input came to.
+enum Taken {
+    Done,
+    /// It is incomplete: the number of bytes to read additionally, -1 when
+    /// not known.
+    More(isize),
+    /// Its `in` starts over: C calls evalIn() there, inside the readCallback()
+    /// evalIn() itself calls, once more for each line that does not match.
+    Restart,
+}
+
 /// What a matchInput came to.
 enum Matching<P> {
     Done(bool),
@@ -1963,21 +1974,21 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     fn eval_in(&self) -> bool {
         self.set_flags(ACCEPT_INPUT);
         let mut expected_input = self.max_input.get() as isize;
-        if self.unparsed_input.get() {
+        while self.unparsed_input.get() {
             // handle early input
             debug!(
                 format!("StreamCore::evalIn({}): early input: ", self.name()),
                 self.input_buffer.borrow().expand(),
                 b"\n"
             );
-            expected_input =
-                self.read_callback(self.last_input_status.get(), ReadInput::Bytes(&[]));
-            if expected_input == 0 {
-                return true;
-            }
-            if expected_input == -1 {
-                // don't know how much
-                expected_input = 0;
+            match self.take_input(self.last_input_status.get(), ReadInput::Bytes(&[])) {
+                Taken::Done => return true,
+                Taken::More(size) => {
+                    // -1: don't know how much
+                    expected_input = size.max(0);
+                    break;
+                }
+                Taken::Restart => {}
             }
         }
         if self.has(ASYNC_MODE) {
@@ -2010,14 +2021,29 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// bytes to read additionally, -1 when not known. C's check for an
     /// illegal status has no counterpart; the enum holds none.
     fn read_callback(&self, status: StreamIoStatus, input: ReadInput<'_>) -> isize {
+        match self.take_input(status, input) {
+            Taken::Done => 0,
+            Taken::More(size) => size,
+            Taken::Restart => {
+                self.eval_in();
+                0
+            }
+        }
+    }
+
+    fn take_input(&self, status: StreamIoStatus, input: ReadInput<'_>) -> Taken {
         use StreamIoStatus::*;
         let size = input.size();
         let input = input.bytes();
         let mut status = status;
         if self.has(ABORTED) {
-            return 0;
+            return Taken::Done;
         }
-        self.last_input_status.set(status);
+        if status != StreamIoNoReply || !self.has(ASYNC_MODE) {
+            // a poll without input restarts `in`, and what is kept from
+            // before it came with its own
+            self.last_input_status.set(status);
+        }
 
         debug!(
             format!(
@@ -2040,7 +2066,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 StreamBuffer::from_bytes(input).expand(),
                 b"\") called unexpectedly\n"
             ));
-            return 0;
+            return Taken::Done;
         }
         match status {
             StreamIoTimeout => {
@@ -2059,8 +2085,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                         "StreamCore::readCallback({}) no async input: just restart\n",
                         self.name()
                     ));
-                    self.eval_in();
-                    return 0;
+                    return Taken::Restart;
                 }
                 if self.check_should_print(ProtocolResult::ReplyTimeout) {
                     stream_error(&cmsg!(
@@ -2075,7 +2100,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 }
                 self.input_buffer.borrow_mut().clear();
                 self.finish_protocol(ProtocolResult::ReplyTimeout);
-                return 0;
+                return Taken::Done;
             }
             StreamIoFault => {
                 let msg = {
@@ -2095,7 +2120,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 };
                 stream_error(&msg);
                 self.finish_protocol(ProtocolResult::Fault);
-                return 0;
+                return Taken::Done;
             }
         }
         self.hooks.input_hook(self, input);
@@ -2120,7 +2145,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             if self.input_buffer.borrow().is_set() {
                 self.unparsed_input.set(true);
             }
-            return 0;
+            return Taken::Done;
         }
 
         // prepare to parse the input
@@ -2202,11 +2227,11 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                     self.name()
                 ));
                 self.set_flags(ACCEPT_INPUT);
-                return if max_input != 0 {
+                return Taken::More(if max_input != 0 {
                     max_input as isize - length as isize
                 } else {
                     -1 // We don't know for how much to wait
-                };
+                });
             }
             // try to parse what we got
             end = length as isize;
@@ -2218,8 +2243,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 self.unparsed_input.set(false);
                 self.input_buffer.borrow_mut().clear();
                 self.command_index.set(command_start);
-                self.eval_in();
-                return 0;
+                return Taken::Restart;
             } else if self.check_should_print(ProtocolResult::ReadTimeout) {
                 let msg = cmsg!(
                     format!(
@@ -2249,27 +2273,36 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             line: end as usize + termlen,
             command_start,
         };
-        if let Some(matches) = self.match_input(caller) {
-            self.match_done(caller, matches);
+        match self.match_input(caller) {
+            Some(matches) => self.match_done(caller, matches),
+            None => Taken::Done,
         }
-        0
     }
 
     /// matchInput's `caller`, after it.
-    fn match_done(&self, caller: MatchCaller, matches: bool) {
+    fn match_done(&self, caller: MatchCaller, matches: bool) -> Taken {
         match caller {
             MatchCaller::Read {
                 status,
                 line,
                 command_start,
             } => self.read_done(status, line, command_start, matches),
-            MatchCaller::Reparse => self.reparse_done(matches),
+            MatchCaller::Reparse => {
+                self.reparse_done(matches);
+                Taken::Done
+            }
         }
     }
 
     /// readCallback after matchInput: `line` bytes of the input were the
     /// line, with its terminator.
-    fn read_done(&self, status: StreamIoStatus, line: usize, command_start: usize, matches: bool) {
+    fn read_done(
+        &self,
+        status: StreamIoStatus,
+        line: usize,
+        command_start: usize,
+        matches: bool,
+    ) -> Taken {
         use StreamIoStatus::*;
         self.input_buffer.borrow_mut().remove_front(line);
         if self.input_buffer.borrow().is_set() {
@@ -2289,7 +2322,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             if status == StreamIoTimeout {
                 // we have not forgotten the timeout
                 self.finish_protocol(ProtocolResult::ReadTimeout);
-                return;
+                return Taken::Done;
             }
             if self.has(ASYNC_MODE) {
                 debug!(format!(
@@ -2297,25 +2330,25 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                     self.name()
                 ));
                 self.command_index.set(command_start);
-                self.eval_in();
-                return;
+                return Taken::Restart;
             }
             debug!(format!(
                 "StreamCore::readCallback({}) match failure\n",
                 self.name()
             ));
             self.finish_protocol(ProtocolResult::ScanError);
-            return;
+            return Taken::Done;
         }
         if status == StreamIoTimeout {
             // we have not forgotten the timeout
             self.finish_protocol(ProtocolResult::ReadTimeout);
-            return;
+            return Taken::Done;
         }
         // end input mode and do next command
         //// flags &= ~(AsyncMode|AcceptInput);
         // -- should we tell someone that input has finished? --
         self.eval_command();
+        Taken::Done
     }
 
     /// Whether `matchInput` reports a mismatch: not in asynchronous mode
@@ -2374,8 +2407,10 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         else {
             return;
         };
-        if let Some(matches) = self.match_input_at(format, delta, Some((put, status)), caller) {
-            self.match_done(caller, matches);
+        if let Some(matches) = self.match_input_at(format, delta, Some((put, status)), caller)
+            && let Taken::Restart = self.match_done(caller, matches)
+        {
+            self.eval_in();
         }
     }
 

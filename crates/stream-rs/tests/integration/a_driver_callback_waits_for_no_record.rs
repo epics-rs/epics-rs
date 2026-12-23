@@ -37,9 +37,9 @@ const PORT: &str = "DEV";
 /// another thread inside the first of 2; `GOOD` inside every octet write of
 /// `?` but the first; `HELLO;` inside the read of its reply to `A;`. In its
 /// write of `R` every callback thread is given `REC` to take, and the read
-/// after a write of `B` lasts until `go`, if there is one. A write of `P12|3`
-/// gives the next two reads `12` and `3`, which call back as asynOctetBase's do
-/// from there on, the first after `go`.
+/// after a write of `B` and an asynInt32 write of 3 last until `go`, if there
+/// is one. A write of `P12|3` gives the next two reads `12` and `3`, which call
+/// back as asynOctetBase's do from there on, the first after `go`.
 struct Dev {
     db: Arc<PvDatabase>,
     go: Arc<Mutex<Option<Receiver<()>>>>,
@@ -108,6 +108,8 @@ impl PortDriver for Dev {
     fn write_int32(&mut self, _: &mut AsynUser, value: i32) -> AsynResult<()> {
         if value == 1 {
             self.base.interrupts.notify(octet("HELLO"));
+        } else if value == 3 {
+            self.wait_to_go();
         } else if !std::mem::replace(&mut self.called_back, true) {
             std::thread::scope(|threads| {
                 threads.spawn(|| {
@@ -919,6 +921,55 @@ record(stringin, "B") { field(DTYP, "stream") field(INP, "@p.proto b DEV 0")
     });
 }
 
+/// A poll that was queued before a piece of an input came, and finds no more
+/// of it, leaves the pieces before it: they are parsed as they came.
+#[test]
+fn a_poll_behind_a_piece_of_an_input() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let protocol = "Terminator = LF; PollPeriod = 100000; ReadTimeout = 100000;
+            p { in \"A\"; event(4); in \"%s\"; }";
+        let ioc = ioc(protocol, RECORDS, true, |_| {}).await;
+        let (go, wait) = channel();
+        *ioc.go.lock().unwrap() = Some(wait);
+        let port = ioc.port.clone();
+        let busy = std::thread::spawn(move || port.write_int32_blocking(0, 0, 3));
+        wait_until("the port busy", || ioc.go.lock().unwrap().is_none());
+        ioc.driver(|port| {
+            port.interrupts().notify(octet("A\n"));
+            port.interrupts().notify(octet("HE"));
+            port.interrupts().notify(event(4));
+            port.interrupts().notify(octet("LL"));
+        });
+        go.send(()).unwrap();
+        busy.join().unwrap().unwrap();
+        let after = AsynUser::new(0).with_priority(QueuePriority::Low);
+        ioc.port
+            .submit_blocking(RequestOp::GetInputEos, after)
+            .unwrap();
+        ioc.driver(|port| port.interrupts().notify(octet("O\n")));
+        ioc.until("REC", "HELLO").await;
+    });
+}
+
+/// Lines that do not match are passed over however many come at once.
+#[test]
+fn many_lines_that_do_not_match() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = ioc("Terminator = LF; p { in \"A%s\"; }", RECORDS, true, |_| {}).await;
+        ioc.driver(|port| {
+            let lines = "\n".repeat(0x10000) + "AHELLO\n";
+            port.interrupts().notify(octet(&lines));
+        });
+        ioc.until("REC", "HELLO").await;
+    });
+}
+
 /// `REC` passive, of [`NUMBER`], its first input behind it: it still hears the
 /// port. The port has `pieces`, and the test ends its next read with what it
 /// is given.
@@ -1108,6 +1159,30 @@ fn a_read_behind_two_pieces_of_its_input() {
         ioc.until("N", "2").await;
         assert_eq!(ioc.get("REC"), "12");
         assert_eq!(ioc.get("REC.SEVR"), NO_ALARM);
+    });
+}
+
+/// Without a reply behind early input, `@replytimeout`'s own `in` ends as the
+/// one before it, without a read: C's evalIn goes by lastInputStatus.
+#[test]
+fn no_reply_behind_a_piece_of_an_input() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let commands = "in \"A\"; in \"B\"; @replytimeout { in \"%d\"; }";
+        let (ioc, go) = hearing(commands, b"PA\nx").await;
+        let before = ioc.reads.load(Ordering::Relaxed);
+        ioc.put("REC", "PROC", "1");
+        ioc.in_a_read();
+        ioc.while_held("REC", || {
+            go.send(()).unwrap();
+            ioc.driver(Ioc::port_idle);
+        });
+        ioc.until("N", "2").await;
+        Ioc::port_idle(&ioc.port);
+        // the input, the end of its drain, the read for `B`
+        assert_eq!(ioc.reads.load(Ordering::Relaxed) - before, 3);
     });
 }
 

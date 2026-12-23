@@ -95,8 +95,7 @@ impl DbChannel {
         self.db
             .get_pv(&self.name)
             .ok()
-            .and_then(|v| v.to_f64())
-            .map(|f| f as i16)
+            .and_then(|v| v.to_dbf_i16())
             .unwrap_or(0)
     }
 

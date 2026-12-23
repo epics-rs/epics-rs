@@ -10746,22 +10746,21 @@ impl RecordInstance {
         true
     }
 
-    /// What iocInit gives a dset before its record joins any list, for the
-    /// one a device-link put bound: the database's gates and the pump of a
-    /// device that processes whatever the SCAN. An I/O Intr record's pump
-    /// follows from `restoreScan`'s join.
-    fn wire_bound_device(&mut self) {
+    /// What a dset is given before its record joins any list, by iocInit and
+    /// by the device-link put that bound it: the database's gates, and the
+    /// pump of a device whose own callback processes the record whatever its
+    /// SCAN (motorRecord's statusCallback, an `asyn:READBACK` output). C's
+    /// driver callback asks no `scanAdd`, so that pump is not `scanAdd`'s to
+    /// refuse; any other device's follows from the join. Whether it runs.
+    pub(crate) fn wire_bound_device(&mut self) -> bool {
         if let (Some(dev), Some(db)) = (self.device.as_mut(), self.cold.db.upgrade()) {
             dev.bind_interrupt_gate(db.scan_control().interrupt_gate());
             dev.bind_dev_sup_gate(db.scan_control().dev_sup_gate());
         }
-        if self
-            .device
+        self.device
             .as_ref()
             .is_some_and(|d| d.io_intr_scan_independent())
-        {
-            self.wire_io_intr_pump();
-        }
+            && self.wire_io_intr_pump()
     }
 
     /// C `scanAdd`'s failure exits, `precord->scan = menuScanPassive`

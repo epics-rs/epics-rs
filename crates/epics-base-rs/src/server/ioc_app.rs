@@ -3628,28 +3628,9 @@ pub(crate) async fn setup_io_intr(db: Arc<PvDatabase>) -> usize {
     let mut demote: Vec<(crate::types::RecordName, Option<&'static str>)> = Vec::new();
     for (name, rec_arc) in io_intr_recs {
         let mut inst = rec_arc.write();
-        // Wire poll feedback when the record is on I/O Intr scan, OR when the
-        // device drives processing from its own callback independently of the
-        // SCAN menu (motorRecord statusCallback; asyn readback records, PRs
-        // #60/#208). The device's decision is authoritative — the SCAN check
-        // alone would suppress callbacks for a SCAN="Passive" motor, breaking
-        // the pp(TRUE) dbPutField re-process gate.
-        let independent = inst
-            .device
-            .as_ref()
-            .is_some_and(|d| d.io_intr_scan_independent());
-        let on_io_intr = inst.common.scan == record::ScanType::IoIntr;
-        if !on_io_intr && !independent {
-            continue;
-        }
-        if let Some(dev) = inst.device.as_mut() {
-            dev.bind_interrupt_gate(db.scan_control().interrupt_gate());
-            dev.bind_dev_sup_gate(db.scan_control().dev_sup_gate());
-        }
-        if !on_io_intr {
-            if inst.wire_io_intr_pump() {
-                count += 1;
-            }
+        let pumped = inst.wire_bound_device();
+        if inst.common.scan != record::ScanType::IoIntr {
+            count += usize::from(pumped);
             continue;
         }
         let add = inst.scan_add_io_intr();
@@ -3661,7 +3642,10 @@ pub(crate) async fn setup_io_intr(db: Arc<PvDatabase>) -> usize {
                     demote.push((name, None));
                 }
             }
-            Err(message) => demote.push((name, message)),
+            Err(message) => {
+                count += usize::from(pumped);
+                demote.push((name, message));
+            }
         }
     }
     for (name, message) in demote {
@@ -3937,6 +3921,89 @@ mod io_intr_scan_add_tests {
             );
         }
         assert!(db.records_for_scan(ScanType::IoIntr).await.is_empty());
+    }
+
+    /// A dset that `scanAdd` refuses, whose driver callback processes the
+    /// record itself in every SCAN, or by `scanIoRequest`.
+    struct Refusing {
+        independent: bool,
+        pulses: Option<crate::runtime::sync::mpsc::Receiver<()>>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::server::device_support::DeviceSupport for Refusing {
+        fn dtyp(&self) -> &str {
+            "Refusing"
+        }
+        fn io_intr_receiver(&mut self) -> Option<crate::runtime::sync::mpsc::Receiver<()>> {
+            self.pulses.take()
+        }
+        fn io_intr_scan_independent(&self) -> bool {
+            self.independent
+        }
+        fn get_ioint_info(
+            &mut self,
+            _: &mut dyn crate::server::record::Record,
+            _: &mut crate::server::record::CommonFields,
+            _: crate::server::device_support::IoIntrCmd,
+        ) -> bool {
+            false
+        }
+        fn read(
+            &mut self,
+            _: &mut dyn crate::server::record::Record,
+        ) -> crate::error::CaResult<crate::server::device_support::DeviceReadOutcome> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::server::device_support::DeviceReadOutcome::computed(
+                crate::server::device_support::DeviceUdf::Defined,
+            ))
+        }
+        fn write(
+            &mut self,
+            _: &mut dyn crate::server::record::Record,
+        ) -> crate::error::CaResult<()> {
+            Ok(())
+        }
+    }
+
+    /// [`setup_io_intr`]'s count for a record loaded on `scan` whose dset
+    /// refuses it, and the SCAN it leaves; a counted one processes on a pulse.
+    async fn refused(scan: ScanType, independent: bool) -> (usize, ScanType) {
+        let (pulse, pulses) = crate::runtime::sync::mpsc::channel(1);
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("RF", Box::new(AiRecord::new(0.0)))
+            .await
+            .unwrap();
+        let rec = db.get_record("RF").unwrap();
+        {
+            let mut inst = rec.write();
+            inst.common.dtyp = "Refusing".into();
+            inst.common.scan = scan;
+            inst.device = Some(Box::new(Refusing {
+                independent,
+                pulses: Some(pulses),
+                reads: reads.clone(),
+            }));
+        }
+        let wired = setup_io_intr(db.clone()).await;
+        db.scan_control().run();
+        pulse.send(()).await.unwrap();
+        while wired == 1 && reads.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            crate::runtime::task::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let scan = rec.read().common.scan;
+        (wired, scan)
+    }
+
+    /// C's driver callback asks no `scanAdd`, so its refusal ends only the
+    /// callbacks that go through the list it would have joined.
+    #[epics_macros_rs::epics_test]
+    async fn a_refused_scan_add_keeps_the_devices_own_callback() {
+        let passive = ScanType::Passive;
+        assert_eq!(refused(ScanType::IoIntr, true).await, (1, passive));
+        assert_eq!(refused(ScanType::Passive, true).await, (1, passive));
+        assert_eq!(refused(ScanType::IoIntr, false).await, (0, passive));
     }
 
     /// A device that hands out a pulse receiver and also has a callback under

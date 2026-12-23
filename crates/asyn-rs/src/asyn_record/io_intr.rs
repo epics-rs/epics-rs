@@ -46,9 +46,9 @@
 //! Owner: [`IoIntrScan::refresh`]. Every input to that predicate — SCAN
 //! membership ([`IoIntrScan::set_active`], driven by the framework's
 //! `get_ioint_info` hook), the port binding ([`IoIntrScan::rebind`], driven by
-//! `connect_device` and by the REASON / IFACE / UI32MASK puts) — is a write
-//! *through* it, so the subscription can never describe a binding the record no
-//! longer has.
+//! `AsynRecord::rebind_io_intr`) — is a write *through* it. It ends the old
+//! subscription and empties the slot before it asks for a new one, so neither
+//! can come from a binding the record no longer has.
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -369,28 +369,33 @@ impl IoIntrScan {
         self.refresh()
     }
 
+    #[cfg(test)]
     pub(crate) fn is_active(&self) -> bool {
         self.reg.lock().unwrap().active
     }
 
-    /// The single owner of the registration invariant (see the module doc):
-    /// the subscription exists exactly while the record is on the I/O Intr list,
-    /// is bound to a port, and the port implements IFACE.
+    /// C `cancelIOInterruptScan`'s two tests (asynRecord.c:800,802): the record
+    /// is on the scan list, and `interruptAccept` is true.
+    pub(crate) fn scans(&self) -> bool {
+        let reg = self.reg.lock().unwrap();
+        reg.active && reg.started && self.gate.get().is_none_or(|gate| gate.is_open())
+    }
+
+    /// The single owner of the registration invariant (see the module doc).
     fn refresh(&self) -> Result<(), RegisterRefusal> {
         let mut reg = self.reg.lock().unwrap();
 
-        // C clears `gotValue` when it registers (`getIoIntInfo` cmd == 0,
-        // asynRecord.c:589): a value belongs to the registration it came from.
+        // First, whatever comes of the new registration: once the old
+        // subscription is dropped none of its callbacks runs any more, and what
+        // they left goes with it (C clears `gotValue` at asynRecord.c:589).
+        reg.sub = None;
         self.slot.drop_value_if(|_| true);
 
         let binding = match (reg.active && reg.started, reg.binding.clone()) {
             (true, Some(b)) => b,
             // Not on the scan list (or not bound / not yet running): C
-            // `cancelInterrupts`. Dropping the RAII handle unregisters it.
-            _ => {
-                reg.sub = None;
-                return Ok(());
-            }
+            // `cancelInterrupts`.
+            _ => return Ok(()),
         };
 
         // C `registerInterrupts` gates every arm on the interface-valid flag and
@@ -398,7 +403,6 @@ impl IoIntrScan {
         // (asynRecord.c:611-649). Ask the port's registry, not the record's *IV
         // readback — same rule as `AsynRecord::has_interface`.
         if !binding.handle.has_interface(binding.iface.registry_type()) {
-            reg.sub = None;
             return Err(RegisterRefusal::NoInterface(NoInterface(
                 binding.iface.c_asyn_name(),
             )));

@@ -3564,17 +3564,16 @@ impl AsynRecord {
         self.io_intr.clone()
     }
 
-    /// Publish the record's current interrupt binding — C `registerInterrupts`
-    /// reads PORT / IFACE / ADDR / REASON / UI32MASK straight off `pasynRec`
-    /// every time it registers (asynRecord.c:599-656), so every put that moves
-    /// one of them must reach the registration.
-    ///
-    /// The single owner of that hand-off: `connect_device` (a new port /
-    /// address / drvInfo) and the REASON / IFACE / UI32MASK puts all write
-    /// through it, so a live subscription can never describe a binding the
-    /// record no longer has. A registration refused by the port ("No asynInt32
-    /// interface") lands in ERRS exactly as C's `registerInterrupts` reports it.
-    fn publish_io_intr_binding(&mut self) {
+    /// The end of every change to what the record is registered for: PORT, ADDR,
+    /// DRVINFO, REASON, IFACE, UI32MASK, PCNCT. C `cancelIOInterruptScan`
+    /// (asynRecord.c:794-806) takes the record to Passive; until
+    /// `interruptAccept` it leaves SCAN alone, and the registration C then keeps
+    /// on the old binding follows the new one here. A refusal ends at Passive
+    /// too, as in `scanAdd` (dbScan.c:286-288).
+    fn rebind_io_intr(&mut self) {
+        if self.io_intr.scans() {
+            self.cancel_io_interrupt_scan();
+        }
         let binding = self.device_user.device().map(|entry| IoIntrBinding {
             handle: entry.handle.clone(),
             iface: InterfaceType::from_u16(self.iface),
@@ -3585,6 +3584,7 @@ impl AsynRecord {
         });
         if let Err(refusal) = self.io_intr.rebind(binding) {
             self.report_register_refusal(refusal);
+            self.cancel_io_interrupt_scan();
         }
     }
 
@@ -3615,30 +3615,12 @@ impl AsynRecord {
         )
     }
 
-    /// C `cancelIOInterruptScan` (asynRecord.c:794-806): a put that invalidates
-    /// what the record subscribed to — REASON, IFACE, UI32MASK (:490,:494,:497)
-    /// or a PCNCT=0 detach (:525) — takes the record **off** the I/O Intr scan
-    /// list rather than silently re-registering behind the operator's back:
-    /// `dbPutField(&scanAddr, DBR_LONG, &passiveScan, 1)`. The put is what
-    /// cancels the driver registration (`scanDelete` → `get_ioint_info(1)`).
-    ///
-    /// Both halves run here: the local `set_active(false)` is the registration
-    /// (so the driver stops pushing values the instant the field changes, with
-    /// no window where a stale subscription can fill the sample cell), and the
-    /// SCAN put makes the field itself read back "Passive" as C's does. The put
-    /// re-enters `set_io_intr_scan(false)`, which is idempotent.
-    ///
-    /// C is a no-op when SCAN is not I/O Intr, and so is this.
+    /// Off the scan list: the registration at once, and SCAN once the hold
+    /// drops. C calls `dbPutField` inline under its recursive `dbScanLock`; this
+    /// hold is not recursive, so the put runs on the putting thread before the
+    /// put that reached `special()` returns.
     fn cancel_io_interrupt_scan(&mut self) {
-        if !self.io_intr.is_active() {
-            return;
-        }
         let _ = self.io_intr.set_active(false);
-        // C calls `dbPutField` inline under its recursive `dbScanLock`; this
-        // hold is not recursive, so the put runs on the putting thread as soon
-        // as the hold drops, before the put that reached `special()` returns.
-        // No database (a record built outside an IOC): the registration is
-        // cancelled above; there is no SCAN field to put.
         self.cancel_scan_owed = self.cancel_scan.is_some();
     }
 
@@ -3969,14 +3951,7 @@ impl AsynRecord {
                 // any later exception on the port — a trace change, a dropped
                 // link, an enable — refreshes the readback fields.
                 self.register_exception_callback();
-                // The record now points at a different port / address / reason.
-                // C leaves an I/O Intr registration made against the *previous*
-                // device in place (`connectDevice` calls no `cancelInterrupts`,
-                // asynRecord.c:1142-1321), which keeps firing the old port's
-                // values into the record. Re-point it instead: the registration
-                // follows the binding, which is the invariant `IoIntrScan` holds.
-                // A record not on I/O Intr registers nothing either way.
-                self.publish_io_intr_binding();
+                self.rebind_io_intr();
                 Ok(())
             }
             Err(e) => {
@@ -4001,7 +3976,7 @@ impl AsynRecord {
         self.device_user.disconnect();
         self.pcnct = 0;
         self.monitor_status();
-        self.publish_io_intr_binding();
+        self.rebind_io_intr();
         Err(e)
     }
 
@@ -4904,8 +4879,7 @@ impl Record for AsynRecord {
                     if post_if_new(self.cnct.into(), &mut self.old.status[19]) {
                         self.mark(STATUS_AT.map(|at| at + 19));
                     }
-                    self.cancel_io_interrupt_scan();
-                    self.publish_io_intr_binding();
+                    self.rebind_io_intr();
                 }
             }
 
@@ -4917,8 +4891,7 @@ impl Record for AsynRecord {
             // (:1328-1360, `has_interface`) — but an I/O Intr registration was
             // made against the *old* interface and must not survive the change.
             "IFACE" => {
-                self.cancel_io_interrupt_scan();
-                self.publish_io_intr_binding();
+                self.rebind_io_intr();
             }
 
             // REASON change. C `special()` case asynRecordREASON
@@ -4941,8 +4914,7 @@ impl Record for AsynRecord {
             "REASON" => {
                 self.resolved_reason = self.reason as usize;
                 self.drvinfo.clear();
-                self.cancel_io_interrupt_scan();
-                self.publish_io_intr_binding();
+                self.rebind_io_intr();
                 self.monitor_status();
             }
 
@@ -5083,8 +5055,7 @@ impl Record for AsynRecord {
             // :635) as well as a per-transfer one, so an existing registration
             // still carries the old mask and must go.
             "UI32MASK" => {
-                self.cancel_io_interrupt_scan();
-                self.publish_io_intr_binding();
+                self.rebind_io_intr();
             }
 
             _ => {}
@@ -15150,11 +15121,12 @@ A.OEOS
     }
 
     /// R11-46. C `cancelIOInterruptScan` (asynRecord.c:794-806): a put that
-    /// invalidates what the record subscribed to — REASON (:490), IFACE (:494),
-    /// UI32MASK (:497) or a PCNCT=0 detach (:525) — takes the record off the I/O
-    /// Intr scan list, which is what cancels the driver registration.
+    /// invalidates what the record subscribed to — PORT, ADDR, DRVINFO (:1318),
+    /// REASON (:490), IFACE (:494), UI32MASK (:497) or a PCNCT=0 detach (:525) —
+    /// takes the record off the I/O Intr scan list, which is what cancels the
+    /// driver registration.
     #[test]
-    fn reason_iface_ui32mask_and_pcnct_puts_cancel_the_io_intr_scan() {
+    fn a_put_that_moves_the_binding_cancels_the_io_intr_scan() {
         use crate::param::ParamValue;
 
         let (rt, reads) = io_intr_port("r11_46_cancel");
@@ -15171,7 +15143,9 @@ A.OEOS
         // it, and an interrupt is only delivered for the reason it subscribed to.
         let mut reason = 0usize;
 
-        for field in ["REASON", "IFACE", "UI32MASK", "PCNCT"] {
+        for field in [
+            "PORT", "ADDR", "DRVINFO", "REASON", "IFACE", "UI32MASK", "PCNCT",
+        ] {
             rec.set_io_intr_scan(true);
             assert!(scan.is_active(), "{field}: armed");
             // Armed, the registration really does gate a cycle — the control the
@@ -15196,6 +15170,7 @@ A.OEOS
             );
 
             match field {
+                "PORT" | "ADDR" | "DRVINFO" => {}
                 "REASON" => {
                     rec.reason = 3;
                     reason = 3;
@@ -15289,6 +15264,7 @@ A.OEOS
                 .downcast_mut::<AsynRecord>()
                 .unwrap();
             assert!(rec.io_intr.is_active(), "SCAN=I/O Intr armed the record");
+            let _ = rec.io_intr.take_receiver();
             let reader = inst
                 .add_subscriber("SCAN", 0, DbFieldType::Enum, EventMask::VALUE.bits())
                 .unwrap();

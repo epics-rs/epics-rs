@@ -93,6 +93,7 @@ Command lines
 - PVA data: `encode_pv_request_value`, `EncodePvRequest::encode_pv_request`, `encode_pv_field`, `encode_pv_field_with_bitset` and `RawPvRequest::encode` return a `Result`. `pvdata::encode::TypeCache` is a struct, and `CachedType` has no `height` and `nodes`. `ValueDescMismatch` gains `UntypedAny`.
 - PVA server: `SharedPV::on_put` handlers take a marked `pvdata::Value`: post it with `post_value`. `attach_channel` and `detach_channel` take a `ChannelControl`. After `SharedPV::close` a monitor is told Disconnected and connects again, where it was told Finished; `SharedSource::remove` disconnects clients.
 - PVA server: `ChannelSource::resolve_owner` returns `Option<ChannelOwner>`, `ChannelSource::put_value` of a PV that cannot be read gets only the fields sent, and `service::Args::get_named_or` returns a `Result`. `MonitorControlOp::note_consumed` is deprecated.
+- PVA server: `SubscriptionSeed` gains `judge`, who says whether a client may still read an open monitor. `None` asks `revalidate_read` by the name, as before; a source that can put something else under a name gives a `ReadJudge`.
 - PVA server and client: `ignore_addrs`, `server_ignore_addr_list`, `server_ignore_addr_list_opt` and `udp::run_udp_responder_with_config` take a `config::Endpoint`. `Endpoint` gains `scoped` and `scoped_addr`, and its `mcast_iface_v4`, `mcast_iface_v6`, `IfaceMap::index_of` and `address_of_v4` return an `io::Result`; `Iface::v6` is a `Vec<Ipv6Addr>`. `Endpoint::iface` holds the address where the interface was given by address, not its name.
 - PVA TLS: `TlsClientConfig` and `TlsServerConfig` gain `trust_roots`, `PvaServerConfig` gains `shared_tls`, `TlsConfigError` gains `OutOfDate`; `peer_credentials` replaces `x509_credentials_from_chain` and its `_with_roots` form.
 - PVA TLS: `TlsConfigError` gains `NoRootCa`.
@@ -100,6 +101,7 @@ Command lines
 - CA gateway: a PV put into `GatewayServer::shadow_database()` under the statistics prefix is no longer served.
 - QSRV: `RecordPutKind::decide` takes no descriptor.
 - QSRV: `group_config::merge_group_defs` is removed: load the sources through `BridgeProvider`.
+- QSRV: `GroupMonitor::poll` returns `None` and ends the monitor when its client may no longer read a member.
 - pvalink: `PvaLink`'s writes, `PvaLinkRegistry::attach_link` and `detach_link`, and `PvaLink::scan_forward` take the `LinkSerial` of the link that asks, `put_out_*` its `LinkRef`; `ChannelLink` gains `link`, `PvaLinkError` gains `Removed`.
 - pvalink: `PvaLinkResolver::open_link_for_record`, `open_json_link_for_record`, `open_out_link` and `open_json_out_link` take the `LinkRef` of the link they attach.
 - pvalink: PVA links start to receive when the IOC is built. For a `PvDatabase` that neither `IocBuilder` nor `IocApplication` built, call `LinkSet::ioc_built` on the resolver `install_pvalink_resolver` returns.
@@ -157,6 +159,7 @@ Command lines
 - QSRV: an `any` member on a string field with `$`, such as `X.DESC$`, carries the whole text as bytes; it carried the first character.
 - QSRV: a group monitor no longer grows the IOC without limit while one of its members has not delivered a value, as behind a closed `sync` filter.
 - QSRV: a field that changes while its group cannot be read reaches the group's monitors with the next update; it stayed old until it changed again.
+- QSRV: a group monitor whose client loses the right to read a member and gets it back at once has the last value; it could stay on the old one until a member changed again.
 - QSRV: `dbLoadGroup` with a relative name finds its file although a `cd` follows before `iocInit`.
 - QSRV: a group file with a character that is not UTF-8 in a comment, such as a Latin-1 `µ`, is loaded; it was skipped. Anywhere else such a character still skips the file, and the message now names the line.
 - pvalink: a put to one field no longer writes its neighbours; a put made before the channel is up, or with `retry` over a disconnect, is sent when it is; a value the server has confirmed is not sent again over a later one; a forward link fires once.

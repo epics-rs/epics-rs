@@ -198,7 +198,6 @@ async fn a_manual_restore_processes_as_ca_put_does() {
             pv_name: "T:SR_status".into(),
             value: "2".into(),
             connected: true,
-            array_fprintfs: Vec::new(),
         }],
     )
     .await

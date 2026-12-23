@@ -5,7 +5,7 @@
 //! The trait definitions here are temporary — they will move to `epics-pva-rs`
 //! once that crate's native PVA server exposes them directly.
 
-// RTEMS-EXEC-MODEL-ALLOW(21): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(22): checked - these run and pass in the exec-backend
 // suite.
 
 use std::collections::HashMap;
@@ -19,8 +19,8 @@ use epics_base_rs::types::{DbFieldType, RecordName};
 
 use super::channel::BridgeChannel;
 use super::group::GroupChannel;
-use super::group_config::GroupPvDef;
-use super::pvif::NtType;
+use super::group_config::{GroupConfig, GroupPvDef, GroupSource};
+use super::pvif::{FieldMapping, NtType};
 use crate::error::{BridgeError, BridgeResult};
 
 // ---------------------------------------------------------------------------
@@ -81,6 +81,11 @@ pub struct WriteGrant {
 ///
 /// Corresponds to C++ QSRV's per-channel ASCLIENT checks.
 /// Default implementation allows all access.
+///
+/// It is asked about records only, never about a group's own name: a group is
+/// read and written by the rights to its members. A read verdict on a group is
+/// kept until [`BridgeProvider::set_access_control`] or a change of the access
+/// security rules, so a policy whose own answers change is set again.
 ///
 /// The methods are **async** because an ACF answer depends on the record's
 /// `ASG`/`ASL` fields, which live behind the database's async locks
@@ -162,8 +167,8 @@ pub struct AcfAccessControl {
     /// channel object is rebuilt per operation, so the computed
     /// (level, trap) is cached here on the policy owner instead, keyed by
     /// (channel, full credential identity). Invalidation is by
-    /// generation: both an ACF (re)load (`AcfCell::store`) and a `dbPut
-    /// record.ASG` move
+    /// generation: an ACF (re)load (`AcfCell::store`), a `dbPut
+    /// record.ASG` and a name the database gains or loses move
     /// [`asg_change_generation`](epics_base_rs::server::access_security::asg_change_generation)
     /// which every entry
     /// snapshots. The rule walk here never evaluates CALC against live
@@ -277,10 +282,9 @@ impl AcfAccessControl {
     /// evaluates the wrong access group, which for a record in a read-only
     /// group means granting a write the ACF denies.
     /// The third element is whether the channel resolved to a known
-    /// record. Only a known-record resolution may be cached: an unknown
-    /// name's `DEFAULT` fallback would otherwise keep serving `DEFAULT`
-    /// after the record appears (post-init `dbLoadRecords`), with no
-    /// ASG-field put to move the invalidation generation.
+    /// record. Only a known-record resolution is cached: a client can ask
+    /// for any number of unknown names, and each would take a place of
+    /// [`GRANT_CACHE_CAP`] from a record.
     async fn resolve_asg_and_asl(&self, channel: &[u8]) -> (String, u8, bool) {
         let cn = epics_base_rs::server::database::filters::parse_channel_name(channel);
         if let Some(rec) = self.db.get_record(&cn.record) {
@@ -632,7 +636,8 @@ impl MonitorPoll {
 ///
 /// Corresponds to C++ `pva::Monitor` / `BaseMonitor`.
 pub trait PvaMonitor: Send + Sync {
-    /// Wait for the next update. Returns `None` when the monitor is closed.
+    /// Wait for the next update. Returns `None` when the monitor is closed:
+    /// stopped, or stopped here because the client may no longer read it.
     fn poll(&mut self) -> impl std::future::Future<Output = Option<MonitorPoll>> + Send;
 
     /// Start the monitor (begin receiving events).
@@ -739,27 +744,21 @@ pub struct BridgeProvider {
     /// their *next* check (matches C++ QSRV — ACF reload takes effect
     /// without recreating channels).
     access_cell: Arc<parking_lot::RwLock<Arc<dyn AccessControl>>>,
-    /// "Base" group fragments that survive every `dbLoadGroup` file
-    /// add/remove/clear: `info(Q:group)` record tags ([`Self::load_info_group`])
-    /// and direct config loads ([`Self::load_group_config`]). pvxs rebuilds
-    /// these first in `processGroups` (`loadConfigFromDb`,
-    /// ioc/groupsourcehooks.cpp:198) before any file fragments, so they are
-    /// kept separately from the removable file list and re-merged on every
-    /// rebuild. Stored as the parsed fragments (not the merged result) so a
-    /// rebuild can replay them through the field-keyed `merge_group_defs`.
-    base_group_defs: parking_lot::RwLock<Vec<GroupPvDef>>,
-    /// Source registry for file-loaded group definitions. pvxs keeps a
-    /// `groupConfigFiles` list so `dbLoadGroup("-file.json")` removes one
-    /// file's contribution and `dbLoadGroup("-*")` clears them all
-    /// (ioc/groupsourcehooks.cpp:133-183), then `processGroups` rebuilds the
-    /// live group map from the remaining files plus the DB-info fragments
-    /// (groupsourcehooks.cpp:192-214). Each entry stores its source identity
-    /// `(filename, raw-macros)` AND the parsed `GroupPvDef` fragments so the
-    /// live [`Self::groups`] map can be rebuilt field-by-field from the
-    /// surviving sources — removal is NOT a whole-group-name delete, which
-    /// would drop fields contributed to the same group name by other files
-    /// or `info(Q:group)` tags.
+    /// Bumped by every `set_access_control`, after the swap: what an open
+    /// monitor's rights were checked under ([`Self::read_gate`]).
+    access_swaps: Arc<std::sync::atomic::AtomicU64>,
+    /// The sources that survive every `dbLoadGroup` file add/remove/clear:
+    /// `info(Q:group)` record tags ([`Self::load_info_group`]) and direct
+    /// config loads ([`Self::load_group_config`]). pvxs reads these before any
+    /// file (`loadConfigFromDb`, ioc/groupsourcehooks.cpp:198).
+    base_groups: parking_lot::RwLock<Vec<GroupSource>>,
+    /// pvxs's `groupConfigFiles`, in load order: `dbLoadGroup("-file.json")`
+    /// removes one and `dbLoadGroup("-*")` clears them all
+    /// (ioc/groupsourcehooks.cpp:133-183).
     group_files: parking_lot::RwLock<Vec<GroupFileEntry>>,
+    /// What the sources of [`Self::groups`] gave to report, for
+    /// [`Self::process_groups`]: a later source can still mend a group.
+    group_messages: parking_lot::RwLock<Vec<String>>,
     /// Bumped on every rewrite of the live [`Self::groups`] map
     /// (`rebuild_groups` / `reset_groups`). Lets a caller that caches a
     /// resolved [`AnyChannel`] (the PVA adapter's per-peer channel
@@ -768,16 +767,11 @@ pub struct BridgeProvider {
     group_generation: std::sync::atomic::AtomicU64,
 }
 
-/// One `dbLoadGroup(filename, macros)` registration: its source identity
-/// plus the parsed `GroupPvDef` fragments that load contributed. Keeping
-/// the fragments (rather than only the group names) lets the live registry
-/// be rebuilt field-by-field from the surviving sources when this file is
-/// removed, so a file that contributed only some fields of a shared group
-/// name does not delete the whole group.
+/// One `dbLoadGroup(filename, macros)` registration.
 struct GroupFileEntry {
     filename: String,
     macros: String,
-    defs: Vec<GroupPvDef>,
+    source: GroupSource,
 }
 
 /// Proxy that re-reads the live access-control policy on every check.
@@ -829,8 +823,10 @@ impl BridgeProvider {
             group_verdicts: parking_lot::RwLock::new(HashMap::new()),
             record_cache: parking_lot::RwLock::new(HashMap::new()),
             access_cell: Arc::new(parking_lot::RwLock::new(Arc::new(AllowAllAccess))),
-            base_group_defs: parking_lot::RwLock::new(Vec::new()),
+            access_swaps: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            base_groups: parking_lot::RwLock::new(Vec::new()),
             group_files: parking_lot::RwLock::new(Vec::new()),
+            group_messages: parking_lot::RwLock::new(Vec::new()),
             group_generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -880,12 +876,32 @@ impl BridgeProvider {
 impl BridgeProvider {
     /// Replace the current access-control policy. All AccessContexts
     /// vended from this provider — including those already attached to
-    /// existing channels — observe the swap on their next access check.
+    /// existing channels — observe the swap on their next access check, and
+    /// an open monitor is checked again at its next update. A policy whose
+    /// own rules change is set again for that.
     pub fn set_access_control(&self, access: Arc<dyn AccessControl>) {
         // Storage is `Arc<RwLock<Arc<dyn AccessControl>>>` so an
         // immutable receiver is correct — `&mut self` blocked
         // hot-reload through `Arc<BridgeProvider>`.
         *self.access_cell.write() = access;
+        self.access_swaps
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The gate a source over this provider answers with: open, since the
+    /// policy in [`Self::access_control`] decides each operation, and moving
+    /// with every change that policy can turn on, so the server asks for the
+    /// right of a monitor opened before it again, and a group channel judges
+    /// its own again.
+    pub(crate) fn read_gate(&self) -> epics_base_rs::server::access_security::AccessGate {
+        let swaps = self.access_swaps.clone();
+        epics_base_rs::server::access_security::AccessGate::open_with_aggregator(Arc::new(
+            move || {
+                swaps
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    .wrapping_add(epics_base_rs::server::access_security::asg_change_generation())
+            },
+        ))
     }
 
     /// Current group-registry generation (see the field doc). A cached
@@ -925,24 +941,21 @@ impl BridgeProvider {
     /// `&self` (interior mutability) so iocsh commands can call this
     /// against a shared `Arc<BridgeProvider>`.
     pub fn load_group_config(&self, json: &str) -> BridgeResult<()> {
-        let defs = super::group_config::parse_group_config(json)?;
-        // A direct config load is a "base" source — it survives every
-        // dbLoadGroup file add/remove/clear, like pvxs DB-info groups
-        // (`loadConfigFromDb` runs before `loadConfigFiles` in
-        // `processGroups`, groupsourcehooks.cpp:198-201). Record the parsed
-        // fragments and rebuild the live map field-by-field from all
-        // sources via `merge_group_defs`, which collapses cross-source
-        // duplicate field names first-wins (groupconfigprocessor.cpp:221-225).
-        self.base_group_defs.write().extend(defs);
-        self.rebuild_groups();
+        self.add_base_group(GroupSource::file("load_group_config", json)?);
         Ok(())
+    }
+
+    fn add_base_group(&self, source: GroupSource) {
+        self.base_groups.write().push(source);
+        self.rebuild_groups();
     }
 
     /// Load group PV definitions from a JSON file.
     pub fn load_group_file(&self, path: &str) -> BridgeResult<()> {
         let content = std::fs::read_to_string(path)
             .map_err(|e| crate::error::file_error(path.as_ref(), e))?;
-        self.load_group_config(&content)
+        self.add_base_group(GroupSource::file(path, &content)?);
+        Ok(())
     }
 
     /// Load a group config under its `dbLoadGroup` source identity
@@ -960,24 +973,19 @@ impl BridgeProvider {
         macros: &str,
         json: &str,
     ) -> BridgeResult<()> {
-        let defs = super::group_config::parse_group_config(json)?;
+        let source = GroupSource::file(filename, json)?;
         {
             let mut files = self.group_files.write();
             // Drop a prior load of the same source identity (pvxs erases
             // the matching entry before appending the new one,
-            // groupsourcehooks.cpp:174-183), then register this file's
-            // parsed fragments.
+            // groupsourcehooks.cpp:174-183).
             files.retain(|e| !(e.filename == filename && e.macros == macros));
             files.push(GroupFileEntry {
                 filename: filename.to_string(),
                 macros: macros.to_string(),
-                defs,
+                source,
             });
         }
-        // Rebuild the live map from all surviving sources, accumulating
-        // field-by-field — a second file contributing distinct fields to
-        // the same group name adds them rather than replacing the first
-        // file's group (groupsourcehooks.cpp:192-214, fieldConfigMap).
         self.rebuild_groups();
         Ok(())
     }
@@ -1012,37 +1020,39 @@ impl BridgeProvider {
     pub fn clear_group_files(&self) -> usize {
         let before = self.groups.read().len();
         self.group_files.write().clear();
-        // `info(Q:group)` and direct-config base fragments are not
-        // file-sourced and survive the rebuild; use `reset_groups` to clear
-        // everything. The reported count is the number of group names that
-        // fully disappeared once the file fragments are removed.
         self.rebuild_groups();
         let after = self.groups.read().len();
         before.saturating_sub(after)
     }
 
-    /// Single owner of the live group map. Rebuilds [`Self::groups`] from
-    /// the current sources via the field-keyed `merge_group_defs`: the base
-    /// fragments (DB-info / direct-config) first — matching pvxs
-    /// `loadConfigFromDb` before `loadConfigFiles` in `processGroups`
-    /// (groupsourcehooks.cpp:198-207) — then each tracked `dbLoadGroup`
-    /// file's fragments in load order. Because the map is a pure derivation
-    /// of the sources, an add/remove/clear re-merges the survivors, so a
-    /// file that contributed only some fields of a shared group name never
-    /// deletes the fields other sources contributed.
+    /// Single owner of the live group map, a pure derivation of the sources:
+    /// the base ones, then the files in load order, as pvxs `processGroups`
+    /// (groupsourcehooks.cpp:198-207). Open channels share what a group is
+    /// bound to: one that did not change stays, and one that did keeps its
+    /// write lock.
     fn rebuild_groups(&self) {
-        let mut merged: HashMap<String, GroupPvDef> = HashMap::new();
-        {
-            let base = self.base_group_defs.read();
-            super::group_config::merge_group_defs(&mut merged, base.clone());
+        let mut groups = self.groups.write();
+        let mut config = GroupConfig::default();
+        for source in self.base_groups.read().iter() {
+            config.add(source);
         }
-        {
-            let files = self.group_files.read();
-            for entry in files.iter() {
-                super::group_config::merge_group_defs(&mut merged, entry.defs.clone());
-            }
+        for file in self.group_files.read().iter() {
+            config.add(&file.source);
         }
-        *self.groups.write() = merged;
+        let (defs, messages) = config.build();
+        let rebuilt = defs
+            .into_iter()
+            .map(|mut def| {
+                match groups.remove(&def.name) {
+                    Some(old) if old.same_config(&def) => def = old,
+                    Some(old) => def.atomic_write_lock = old.atomic_write_lock,
+                    None => {}
+                }
+                (def.name.clone(), def)
+            })
+            .collect();
+        *groups = rebuilt;
+        *self.group_messages.write() = messages;
         self.group_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
@@ -1062,26 +1072,24 @@ impl BridgeProvider {
         &self,
         tags: impl IntoIterator<Item = (&'a [u8], &'a str)>,
     ) -> Vec<(&'a [u8], BridgeError)> {
-        let mut defs = Vec::new();
+        let mut sources = Vec::new();
         let mut failed = Vec::new();
         for (record_name, json) in tags {
-            match super::group_config::parse_info_group(record_name, json) {
-                Ok(parsed) => defs.extend(parsed),
+            match GroupSource::info_tag(record_name, json) {
+                Ok(source) => sources.push(source),
                 Err(e) => failed.push((record_name, e)),
             }
         }
-        if !defs.is_empty() {
-            // `info(Q:group)` tags are base sources (pvxs `loadConfigFromDb`);
-            // record the fragments and rebuild from all sources.
-            self.base_group_defs.write().extend(defs);
+        if !sources.is_empty() {
+            self.base_groups.write().extend(sources);
             self.rebuild_groups();
         }
         failed
     }
 
-    /// Finalize loaded group definitions: validate trigger references
-    /// (every `+trigger` field name must exist in the group) and
-    /// populate `+all` triggers into explicit field lists. Mirrors
+    /// Finalize loaded group definitions: print what their sources gave to
+    /// report (a group refused, an option or a `+trigger` name unknown) and
+    /// judge each group's channels. Mirrors
     /// pvxs `GroupConfigProcessor::resolveGroupTriggerReferences` /
     /// `createGroups`. Idempotent — safe to call after every
     /// `dbLoadGroup`. Returns the count of groups CREATED — a group whose
@@ -1089,9 +1097,11 @@ impl BridgeProvider {
     /// `createGroups` catches the `Field`/`Channel` ctor throw and prints
     /// `"%s: Error Group not created: %s\n"` (groupconfigprocessor.cpp:429-444,
     /// ioc/field.cpp:23-25, ioc/channel.cpp:37); it is not counted, and
-    /// its name still answers (see `Self::group_serve`). Trigger references to unknown fields stay a warning
-    /// (pvxs `defineGroupTriggers` prints and continues, :393-398).
+    /// its name still answers (see `Self::group_serve`).
     pub async fn process_groups(&self) -> usize {
+        for line in self.group_messages.read().iter() {
+            epics_base_rs::stderr_println!("{line}");
+        }
         let mut defs: Vec<GroupPvDef> = self.groups.read().values().cloned().collect();
         // pvxs walks `groupDefinitionMap`, a `std::map`, once per pass.
         defs.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1109,22 +1119,6 @@ impl BridgeProvider {
                         def.name
                     ),
                 );
-            }
-            let field_names: std::collections::HashSet<&str> =
-                def.members.iter().map(|m| m.field_name.as_str()).collect();
-            for member in &def.members {
-                if let super::group_config::TriggerDef::Fields(refs) = &member.triggers {
-                    for r in refs {
-                        if !field_names.contains(r.as_str()) {
-                            tracing::warn!(
-                                group = %def.name,
-                                member = %member.field_name,
-                                trigger = %r,
-                                "group trigger references unknown field"
-                            );
-                        }
-                    }
-                }
             }
             // The same admission test `group_serve` applies, so the count
             // this reports and the groups it builds are one set.
@@ -1180,8 +1174,8 @@ impl BridgeProvider {
     /// single creation gate: the same answer feeds the `processGroups`
     /// report and [`Self::group_serve`].
     fn group_creation_errors(&self, def: &GroupPvDef) -> [Option<String>; 2] {
-        // Channel-less members (Structure / Const / Proc mappings) never
-        // bind a dbChannel — pvxs skips them (`if(!def.channel.empty())`).
+        // Channel-less members (Structure / Const) never bind a dbChannel —
+        // pvxs skips them (`if(!def.channel.empty())`).
         let bound = || def.channels.iter().filter(|m| m.has_channel());
         for member in bound() {
             if let Err(e) = super::channel::resolve_db_channel(&self.db, member) {
@@ -1200,7 +1194,12 @@ impl BridgeProvider {
         // `DBF_FWDLINK` is deliberately outside that range and builds. The
         // single-record path passes `errOnLinks = false`
         // (singlesource.cpp:192), so `REC.INP` stays servable on its own.
-        for member in bound() {
+        // Only a scalar and a plain member ask (groupconfigprocessor.cpp:891,
+        // 962); an any, a meta and a proc are built without the channel's type.
+        let typed = |m: &&super::channel::MemberChannel| {
+            matches!(m.def.mapping, FieldMapping::Scalar | FieldMapping::Plain)
+        };
+        for member in bound().filter(typed) {
             if let Some(class) = super::channel::channel_link_class(&self.db, member)
                 && class != epics_base_rs::types::DbfLinkClass::FwdLink
             {
@@ -1313,14 +1312,9 @@ impl BridgeProvider {
     /// underlying records are unaffected.
     pub fn reset_groups(&self) -> usize {
         let n = self.groups.read().len();
-        // Drop every source — base (info / config) fragments and the
-        // file-source registry — so a later remove/clear or re-load starts
-        // from a clean slate, then clear the derived live map.
-        self.base_group_defs.write().clear();
+        self.base_groups.write().clear();
         self.group_files.write().clear();
-        self.groups.write().clear();
-        self.group_generation
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.rebuild_groups();
         n
     }
 
@@ -1364,8 +1358,7 @@ impl BridgeProvider {
     }
 
     /// Write a single field of a group. Mirrors pvxs `putGroupField`.
-    /// Honors the BridgeProvider's live access policy at
-    /// `group_name` granularity (matching whole-group put semantics).
+    /// The write right asked for is the member's, as in a whole-group put.
     pub async fn put_group_field(
         &self,
         group: &str,
@@ -1374,12 +1367,6 @@ impl BridgeProvider {
         user: &[u8],
         host: &str,
     ) -> BridgeResult<()> {
-        if !self.can_write(group.as_bytes(), user, host).await {
-            return Err(crate::error::BridgeError::PutRejected(format!(
-                "write denied for group {group} (user='{}' host='{host}')",
-                String::from_utf8_lossy(user)
-            )));
-        }
         let (channel, mapping) = self
             .group_member(group, field)
             .ok_or_else(|| crate::error::BridgeError::RecordNotFound(format!("{group}.{field}")))?;
@@ -1389,6 +1376,12 @@ impl BridgeProvider {
         ) {
             return Err(crate::error::BridgeError::PutRejected(format!(
                 "{group}.{field}: Structure/Const members are not writable"
+            )));
+        }
+        if !self.can_write(&channel, user, host).await {
+            return Err(crate::error::BridgeError::PutRejected(format!(
+                "write denied for {group}.{field} (user='{}' host='{host}')",
+                String::from_utf8_lossy(user)
             )));
         }
         self.db
@@ -1464,9 +1457,17 @@ impl BridgeProvider {
     }
 
     /// pvxs `GroupSource::onSearch`: `name` is a group this provider claims,
-    /// built or not. A record of the same name shadows it.
+    /// built or not. A record of the same name shadows it. A built group with
+    /// a member whose name finds nothing now is not there, as its channels end
+    /// with that name.
     pub fn group_claimed(&self, name: &[u8]) -> bool {
-        self.claims_group(name)
+        match self.group_serve(name) {
+            GroupServe::Created(def) => def
+                .channel_names()
+                .all(|name| self.db.find_entry_no_resolve(name).is_some()),
+            GroupServe::NotCreated => true,
+            GroupServe::Shadowed | GroupServe::Absent => false,
+        }
     }
 
     /// pvxs `GroupSource::onList`: the claimed group names, sorted. A name
@@ -1501,6 +1502,7 @@ impl BridgeProvider {
         GroupChannel::new(self.db.clone(), def)
             .with_access(AccessContext::with_creds(self.live_access(), creds))
             .with_pump(self.group_pump.clone())
+            .with_read_gate(self.read_gate())
     }
 
     /// Whether [`Self::create_channel_with_creds`] would build `name`, asked
@@ -1730,9 +1732,11 @@ mod tests {
     ///   char-array view the single-record path uses
     ///   (`IOCSource::get` iocsource.cpp:133-136, reached from both
     ///   `groupsource.cpp:344,377` and `singlesource.cpp:59,289`)
-    /// - member bound to a DBF_INLINK field → group NOT created
+    /// - scalar or plain member on a DBF_INLINK field → group NOT created
     ///   (`IOCSource::getChannelValueType(chan, true)` throws
     ///   "Link fields not allowed in this context", iocsource.cpp:629-630)
+    /// - any, meta or proc member on a DBF_INLINK field → group created;
+    ///   none of them takes the channel's type
     /// - member bound to the DBF_FWDLINK FLNK → group created; that class
     ///   is outside the range the type builder refuses
     /// - a PARSEABLE `{json}` filter suffix → group created; `MemberChannel`
@@ -1778,6 +1782,10 @@ mod tests {
                     "G:dollarchar":   { "value": { "+channel": "G:wf.VAL$",    "+type": "plain" } },
                     "G:dollarstr":    { "value": { "+channel": "G:si.VAL$",    "+type": "plain" } },
                     "G:inlink":       { "value": { "+channel": "G:calc.INPA",  "+type": "plain" } },
+                    "G:inscalar":     { "value": { "+channel": "G:calc.INPA",  "+type": "scalar" } },
+                    "G:inany":        { "value": { "+channel": "G:calc.INPA",  "+type": "any" } },
+                    "G:inmeta":       { "value": { "+channel": "G:calc.INPA",  "+type": "meta" } },
+                    "G:inproc":       { "value": { "+channel": "G:calc.INPA",  "+type": "proc" } },
                     "G:fwdlink":      { "value": { "+channel": "G:calc.FLNK",  "+type": "plain" } },
                     "G:filtered":     { "value": { "+channel": "G:ai.VAL{\"dbnd\":{\"d\":0.5}}", "+type": "plain" } },
                     "G:badfilter":    { "value": { "+channel": "G:ai.VAL{\"nosuch\":{}}", "+type": "plain" } },
@@ -1786,20 +1794,24 @@ mod tests {
             )
             .unwrap();
 
-        // All seven are configured; only the creatable ones are created.
-        assert_eq!(provider.group_count(), 9, "all nine parse into the config");
+        assert_eq!(provider.group_count(), 13, "all parse into the config");
         assert_eq!(
             provider.process_groups().await,
-            4,
-            "`G:ok`, `G:dollarstr`, `G:fwdlink` and `G:filtered` bind a channel \
-             this server can serve"
+            7,
+            "`G:ok`, `G:dollarstr`, `G:fwdlink`, `G:filtered`, `G:inany`, \
+             `G:inmeta` and `G:inproc` can be served"
         );
+        for created in ["G:inany", "G:inmeta", "G:inproc"] {
+            let channel = provider.create_channel(created.as_bytes()).await;
+            assert!(matches!(channel, Ok(AnyChannel::Group(_))), "{created}");
+        }
 
         for refused in [
             "G:missingrec",
             "G:missingfield",
             "G:dollarchar",
             "G:inlink",
+            "G:inscalar",
             "G:badfilter",
         ] {
             assert!(
@@ -1850,8 +1862,8 @@ mod tests {
         let listed = provider.channel_list().await;
         assert_eq!(
             listed.iter().filter(|n| n.starts_with(b"G:")).count(),
-            13,
-            "the four records and all nine groups: {listed:?}"
+            17,
+            "the four records and all the groups: {listed:?}"
         );
         assert!(
             listed.iter().any(|n| n == "G:ok"),
@@ -1978,6 +1990,43 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_group_with_a_missing_member_answers_no_search() {
+        use epics_base_rs::server::database::PvDatabase;
+        use epics_base_rs::server::records::ai::AiRecord;
+
+        let db = Arc::new(PvDatabase::new());
+        for name in ["MG:a", "MG:b"] {
+            db.add_record(name, Box::new(AiRecord::new(0.0)))
+                .await
+                .unwrap();
+        }
+        let provider = BridgeProvider::new(db.clone());
+        provider
+            .load_group_config(
+                r#"{
+                    "MG:both": {
+                        "a": { "+channel": "MG:a.VAL", "+type": "plain" },
+                        "b": { "+channel": "MG:b.VAL", "+type": "plain" }
+                    },
+                    "MG:one": {
+                        "a": { "+channel": "MG:a.VAL", "+type": "plain" },
+                        "s": { "+type": "structure", "+id": "x" }
+                    }
+                }"#,
+            )
+            .unwrap();
+        assert_eq!(provider.process_groups().await, 2);
+        let claimed =
+            || [b"MG:both".as_slice(), b"MG:one"].map(|name| provider.group_claimed(name));
+
+        assert_eq!(claimed(), [true, true]);
+        assert!(db.remove_record("MG:b").await);
+        assert_eq!(claimed(), [false, true]);
+        db.add_alias("MG:b", "MG:a").await.unwrap();
+        assert_eq!(claimed(), [true, true], "the name finds a record");
+    }
+
     /// `dbLoadGroup` source identity: a tracked file load can later be
     /// removed by its `(filename, macros)` identity, re-loading the same
     /// identity replaces rather than duplicates, and `-*` clears all
@@ -2093,6 +2142,189 @@ mod tests {
             .unwrap();
         let def = provider.groups().get("GRP").cloned().expect("GRP exists");
         assert_eq!(def.members.len(), 1, "re-load must not duplicate b");
+    }
+
+    /// pvxs keeps one value per key of a field and assigns it as each source
+    /// is read (`groupprocessorcontext.cpp:25-88`), so the last source to say
+    /// a key wins, and a key it does not say stays.
+    #[test]
+    fn group_sources_merge_key_by_key_last_value_wins() {
+        use super::super::group_config::TriggerDef;
+        use epics_base_rs::server::database::PvDatabase;
+
+        // (tags, files, each member as `name channel type putorder trigger`)
+        type Case = (
+            &'static [(&'static str, &'static str)],
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        let cases: &[Case] = &[
+            // The later tag's channel, the earlier tag's type and order.
+            (
+                &[
+                    (
+                        "A",
+                        r#"{"G":{"x":{"+channel":"VAL","+type":"plain","+putorder":3}}}"#,
+                    ),
+                    ("B", r#"{"G":{"x":{"+channel":"VAL"}}}"#),
+                ],
+                &[],
+                &["x B.VAL plain 3 self"],
+            ),
+            // A key alone completes a field of another source, either way round.
+            (
+                &[
+                    ("A", r#"{"G":{"x":{"+channel":"VAL"}}}"#),
+                    (
+                        "B",
+                        r#"{"G":{"x":{"+trigger":"*"},"y":{"+channel":"VAL"}}}"#,
+                    ),
+                ],
+                &[],
+                &["x A.VAL scalar - *", "y B.VAL scalar - none"],
+            ),
+            (
+                &[
+                    ("A", r#"{"G":{"x":{"+trigger":"y"}}}"#),
+                    (
+                        "B",
+                        r#"{"G":{"x":{"+channel":"VAL"},"y":{"+channel":"VAL"}}}"#,
+                    ),
+                ],
+                &[],
+                &["x B.VAL scalar - y", "y B.VAL scalar - none"],
+            ),
+            // A group file over a tag, and a file over a file.
+            (
+                &[("A", r#"{"G":{"x":{"+channel":"VAL"}}}"#)],
+                &[
+                    r#"{"G":{"x":{"+putorder":1}}}"#,
+                    r#"{"G":{"x":{"+putorder":2,"+type":"any"}}}"#,
+                ],
+                &["x A.VAL any 2 self"],
+            ),
+            // The same key, field or group again inside one tag.
+            (
+                &[(
+                    "A",
+                    r#"{"G":{"x":{"+channel":"VAL","+channel":"DESC"},"x":{"+putorder":1}},
+                        "G":{"y":{"+channel":"VAL"}}}"#,
+                )],
+                &[],
+                &["y A.VAL scalar - self", "x A.DESC scalar 1 self"],
+            ),
+            // A type name pvxs does not know leaves the type of before.
+            (
+                &[
+                    ("A", r#"{"G":{"x":{"+channel":"VAL","+type":"meta"}}}"#),
+                    ("B", r#"{"G":{"x":{"+type":"nosuch"}}}"#),
+                ],
+                &[],
+                &["x A.VAL meta - self"],
+            ),
+            // No source gives `x` a channel: the group is refused whole.
+            (
+                &[
+                    ("A", r#"{"G":{"x":{"+putorder":1}}}"#),
+                    ("B", r#"{"G":{"y":{"+channel":"VAL"}}}"#),
+                ],
+                &[],
+                &[],
+            ),
+        ];
+        for (tags, files, want) in cases {
+            let provider = BridgeProvider::new(Arc::new(PvDatabase::new()));
+            let failed =
+                provider.load_info_groups(tags.iter().map(|(name, json)| (name.as_bytes(), *json)));
+            assert!(failed.is_empty(), "{failed:?}");
+            for (i, json) in files.iter().enumerate() {
+                provider
+                    .load_group_file_tracked(&format!("{i}.json"), "", json)
+                    .unwrap();
+            }
+            let got: Vec<String> = provider
+                .groups()
+                .get("G")
+                .iter()
+                .flat_map(|def| &def.members)
+                .map(|m| {
+                    format!(
+                        "{} {} {} {} {}",
+                        m.field_name,
+                        String::from_utf8_lossy(&m.channel),
+                        m.mapping.pvxs_name(),
+                        m.put_order.map_or("-".into(), |o| o.to_string()),
+                        match &m.triggers {
+                            TriggerDef::All => "*".into(),
+                            TriggerDef::Fields(names) => names.join(","),
+                            TriggerDef::SelfOnly => "self".into(),
+                            TriggerDef::None => "none".to_string(),
+                        }
+                    )
+                })
+                .collect();
+            assert_eq!(got, *want, "{tags:?} {files:?}");
+        }
+    }
+
+    /// `+id` and `+atomic` are keys as those of a field are: the last one
+    /// said wins, an empty `+id` too.
+    #[test]
+    fn group_options_merge_last_value_wins() {
+        use epics_base_rs::server::database::PvDatabase;
+
+        for (first, second, id, atomic) in [
+            (r#""+id":"a""#, r#""+id":"b""#, Some("b"), true),
+            (r#""+id":"a""#, r#""+id":"""#, None, true),
+            (r#""+id":"a""#, r#""+atomic":false"#, Some("a"), false),
+            (r#""+atomic":false"#, r#""+id":"b""#, Some("b"), false),
+            (r#""+atomic":false"#, r#""+atomic":true"#, None, true),
+        ] {
+            let tag =
+                |options, field| format!(r#"{{"G":{{{options},"{field}":{{"+channel":"VAL"}}}}}}"#);
+            let provider = BridgeProvider::new(Arc::new(PvDatabase::new()));
+            provider.load_info_group(b"A", &tag(first, "x")).unwrap();
+            provider.load_info_group(b"B", &tag(second, "y")).unwrap();
+            let def = provider.groups()["G"].clone();
+            assert_eq!(
+                (def.struct_id.as_deref(), def.atomic, def.members.len()),
+                (id, atomic, 2),
+                "{first} then {second}"
+            );
+        }
+    }
+
+    /// The channels already open on a group and those opened after another
+    /// file is loaded share its members, and so their `dbnd` baseline, unless
+    /// the file changes the group; then they still serialize on one lock.
+    #[test]
+    fn a_rebuild_keeps_a_group_its_sources_leave_alone() {
+        use epics_base_rs::server::database::PvDatabase;
+
+        const G: &str = r#"{"G":{"+id":"g","x":{"+channel":"VAL","+trigger":"*"}}}"#;
+        for (file, same) in [
+            (r#"{"H":{"x":{"+channel":"A.VAL"}}}"#, true),
+            (r#"{"G":{"x":{"+trigger":"*"}}}"#, true),
+            (r#"{"G":{"x":{"+putorder":1}}}"#, false),
+            (r#"{"G":{"x":{"+trigger":"x"}}}"#, false),
+            (r#"{"G":{"+id":"other"}}"#, false),
+            (r#"{"G":{"+atomic":false}}"#, false),
+        ] {
+            let provider = BridgeProvider::new(Arc::new(PvDatabase::new()));
+            provider.load_info_group(b"A", G).unwrap();
+            let before = provider.groups()["G"].clone();
+            provider.load_group_file_tracked("f", "", file).unwrap();
+            let after = provider.groups()["G"].clone();
+            assert_eq!(
+                Arc::ptr_eq(&before.channels, &after.channels),
+                same,
+                "{file}"
+            );
+            assert!(
+                Arc::ptr_eq(&before.atomic_write_lock, &after.atomic_write_lock),
+                "{file}"
+            );
+        }
     }
 
     /// The info(Q:group) tags of a whole database merge in one rebuild, so

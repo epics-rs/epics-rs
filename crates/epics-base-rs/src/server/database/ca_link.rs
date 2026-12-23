@@ -182,6 +182,11 @@ impl CaLinks {
         self.network.read().as_ref()?.ca_client_service()
     }
 
+    /// No program installed a CA client, where one may be.
+    pub(super) fn lacks_client(&self) -> bool {
+        !self.isolated.load(Ordering::Acquire) && self.client_service().is_none()
+    }
+
     /// `local` over the link's local channel, else `net` over the network
     /// half (`None` with none registered, or before `dbCaRun`).
     fn answer<R>(

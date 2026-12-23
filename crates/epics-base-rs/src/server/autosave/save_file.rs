@@ -1,13 +1,12 @@
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use crate::runtime::log::errlog_vprintf;
 use crate::runtime::stdlib::c_isspace;
 use crate::types::{EpicsValue, PvString};
 use chrono::Local;
 
-use super::backup::{Trust, check_file_bytes, read_sav};
+use super::backup::{PublishStep, Trust, check_file_bytes, read_sav};
 use super::error::{AutosaveError, AutosaveResult};
 use super::format::{ARRAY_MARKER, END_MARKER};
 use super::settings::SrSettings;
@@ -24,10 +23,6 @@ pub struct SaveEntry {
     /// `fgets` read, which need not be UTF-8.
     pub value: PvString,
     pub connected: bool,
-    /// Where each `fprintf` C `SR_write_array_data` writes an array with
-    /// ends in `value` (see [`save_text`]); empty for a value C writes
-    /// with one `fprintf`.
-    pub array_fprintfs: Vec<usize>,
 }
 
 /// Everything a `.sav` file body says. Every line that is not blank, a
@@ -144,20 +139,7 @@ pub async fn write_save_file_with_settings(
             content.extend_from_slice(entry.pv_name.as_bytes());
             content.push(b' ');
             pieces.push((content.len(), Fprintf::Name));
-            let start = content.len();
-            pieces.extend(
-                entry
-                    .array_fprintfs
-                    .iter()
-                    .map(|end| (start + end, Fprintf::Element)),
-            );
             content.extend_from_slice(entry.value.as_bytes());
-            if !entry.array_fprintfs.is_empty() {
-                // `}\n`, the array's last `fprintf` (dbrestore.c:1447).
-                content.push(b'\n');
-                pieces.push((content.len(), Fprintf::ArrayEnd));
-                continue;
-            }
         } else if entry.pv_name.as_bytes().ends_with(b"$") {
             // C `write_it` writes a `$` member from its char buffer, which
             // no get has filled (save_restore.c:1827-1830, :1844-1848).
@@ -182,11 +164,11 @@ pub async fn write_save_file_with_settings(
     content.push(b'\n');
     pieces.push((content.len(), Fprintf::End));
 
-    // Atomic write: open RDWR → write → fsync the SAME fd → rename
-    // → fsync parent dir. The previous sequence reopened RDONLY
-    // before fsync; POSIX is silent on whether sync_all on a RDONLY
-    // fd flushes data, and on some FS (older NFS, FUSE) it's a
-    // no-op — silently dropping the write across a power loss.
+    // Atomic write: open → write → fsync the SAME fd → rename → fsync parent
+    // dir, of which `publish` does the open and the rename. POSIX is silent
+    // on whether sync_all on a RDONLY fd opened anew flushes data, and on
+    // some FS (older NFS, FUSE) it's a no-op — silently dropping the write
+    // across a power loss.
     //
     // The whole sequence runs in ONE `runtime::fs::blocking` closure rather
     // than four awaits: the ordering above is the durability guarantee, and
@@ -197,120 +179,113 @@ pub async fn write_save_file_with_settings(
     // every callback thread under `exec_backend`.
     //
     // Each failure prints what C `write_it` prints for the step it stands
-    // for (save_restore.c:1773-1981). C writes the file in place, so an
-    // unopenable temp file and a refused rename are both its failed `open`.
-    // A file that fails C's post-write checks is not renamed over the
-    // previous one, where C has already truncated it: C opens the `.sav` in
-    // place with O_TRUNC (save_restore.c:1771, `fopen "w"` at :1794), so a
-    // failed write loses the previous file, a C defect not copied.
-    let tmp_path = path.with_extension("tmp");
+    // for (save_restore.c:1773-1981). A file that fails C's post-write checks
+    // does not take the place of the previous one, nor does a file any write
+    // of which failed, which those checks cannot tell: they read only its end.
     let final_path = path.to_path_buf();
-    let parent = path.parent().map(|p| p.to_path_buf());
     let permissions = settings.file_permissions.load(Ordering::Relaxed);
     let must_set = settings.must_set_permissions.load(Ordering::Relaxed) != 0;
     let debug = settings.debug();
     let save_file = save_file.to_string();
-    let open_failed = Arc::new(AtomicBool::new(false));
-    let flag = open_failed.clone();
     let written = crate::runtime::fs::blocking(move || {
-        let unopened = |e: &std::io::Error| {
-            flag.store(true, Ordering::Relaxed);
-            crate::epics_println!(
-                "save_restore:write_it - unable to open file '{}' [{datetime}]",
-                final_path.display()
-            );
-            my_print_errno("write_it", "../save_restore.c", 1774, e);
-        };
-        let failed = |e: std::io::Error| {
-            let _ = std::fs::remove_file(&tmp_path);
+        let give_up = |e: std::io::Error| {
+            errlog_vprintf(format_args!(
+                "../save_restore.c:write_it Giving up on this attempt to write '{save_file}'. [{}]\n",
+                super::backup::date_str()
+            ));
             e
         };
-        {
-            let mut options = std::fs::OpenOptions::new();
-            options.create(true).truncate(true).write(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, permissions);
-            let mut file = options.open(&tmp_path).inspect_err(unopened)?;
+        let write = |mut file: std::fs::File, path: &Path| {
+            // A write that failed where C only prints and goes on.
+            let mut lost = None;
+            let block = stdio_block(&file);
             if must_set {
                 set_permissions(&file, permissions, &final_path);
-            } else {
-                keep_permissions(&file, &final_path);
             }
-            if let Err((site, n, e)) =
-                write_as_stdio(&mut file, &content, &pieces, &datetime)
-            {
-                let (line, dot) = site.c_site();
-                if dot {
-                    crate::epics_println!("save_restore:write_it: fprintf returned {n}. [{datetime}]");
-                } else {
-                    crate::epics_println!("save_restore:write_it: fprintf returned {n} [{datetime}].");
+            if let Err((site, e)) = write_as_stdio(&mut file, block, &content, &pieces) {
+                site.print_failure(&datetime, &e);
+                if site != Fprintf::Flush {
+                    return Err(give_up(e));
                 }
-                my_print_errno("write_it", "../save_restore.c", line, &e);
-                errlog_vprintf(format_args!(
-                    "../save_restore.c:write_it Giving up on this attempt to write '{save_file}'. [{}]\n",
-                    super::backup::date_str()
-                ));
-                return Err(failed(e));
+                lost = Some(e);
             }
-            if let Some(e) = file.sync_all().err().filter(fsync_failed) {
-                errlog_vprintf(format_args!(
-                    "../save_restore.c:write_it fsync returned -1 [{datetime}]\n"
-                ));
-                my_print_errno("write_it", "../save_restore.c", 1925, &e);
+            if let Err(e) = file.sync_all() {
+                let error = SyncError::of(&e);
+                if error != SyncError::Success {
+                    errlog_vprintf(format_args!(
+                        "../save_restore.c:write_it fsync returned -1 [{datetime}]\n"
+                    ));
+                    my_print_errno("write_it", "../save_restore.c", 1925, &e);
+                }
+                if error == SyncError::Lost {
+                    lost.get_or_insert(e);
+                }
             }
             if let Err(e) = close(file) {
                 errlog_vprintf(format_args!(
                     "../save_restore.c:write_it fclose returned -1 [{datetime}]\n"
                 ));
                 my_print_errno("write_it", "../save_restore.c", 1935, &e);
-                errlog_vprintf(format_args!(
-                    "../save_restore.c:write_it Giving up on this attempt to write '{save_file}'. [{}]\n",
-                    super::backup::date_str()
-                ));
-                return Err(failed(e));
+                return Err(give_up(e));
             }
+            // C's post-write checks (save_restore.c:1940-1955).
+            let state = super::backup::check_file_blocking(path, debug);
+            if state != super::backup::FileState::Ok {
+                errlog_vprintf(format_args!(
+                    "../save_restore.c:write_it file-check failure [{datetime}], check_file={}\n",
+                    state.code()
+                ));
+                return Err(std::io::Error::other("file-check failure"));
+            }
+            if std::fs::metadata(path)?.len() == 0 {
+                errlog_vprintf(format_args!(
+                    "../save_restore.c:write_it unphysical file size [{datetime}], size=0\n"
+                ));
+                return Err(std::io::Error::other("unphysical file size"));
+            }
+            lost.map_or(Ok(()), |e| Err(give_up(e)))
+        };
+        let published = super::backup::publish(&final_path, permissions, write);
+        match &published {
+            Ok(at) => {
+                if let Ok(modified) = std::fs::metadata(at).and_then(|meta| meta.modified())
+                    && let Some(delta) =
+                        file_time_difference(std::time::SystemTime::now(), modified)
+                    && delta > 10.0
+                {
+                    crate::epics_println!(
+                        "Warning: save_restore:write_it: file time is different from IOC time [{datetime}], difference={:.6}s",
+                        CFloat(delta)
+                    );
+                }
+                // Sync parent directory to make the rename durable across power loss
+                if let Some(parent) = at.parent()
+                    && let Ok(dir) = std::fs::File::open(parent)
+                {
+                    let _ = dir.sync_all();
+                }
+            }
+            Err((PublishStep::Open, e)) => {
+                crate::epics_println!(
+                    "save_restore:write_it - unable to open file '{}' [{datetime}]",
+                    final_path.display()
+                );
+                my_print_errno("write_it", "../save_restore.c", 1774, e);
+            }
+            Err((PublishStep::Write, _)) => {}
         }
-        // C's post-write checks (save_restore.c:1940-1955).
-        let state = super::backup::check_file_blocking(&tmp_path, debug);
-        if state != super::backup::FileState::Ok {
-            errlog_vprintf(format_args!(
-                "../save_restore.c:write_it file-check failure [{datetime}], check_file={}\n",
-                state.code()
-            ));
-            return Err(failed(std::io::Error::other("file-check failure")));
-        }
-        let meta = std::fs::metadata(&tmp_path).map_err(failed)?;
-        if meta.len() == 0 {
-            errlog_vprintf(format_args!(
-                "../save_restore.c:write_it unphysical file size [{datetime}], size=0\n"
-            ));
-            return Err(failed(std::io::Error::other("unphysical file size")));
-        }
-        if let Ok(modified) = meta.modified()
-            && let Some(delta) = file_time_difference(std::time::SystemTime::now(), modified)
-            && delta > 10.0
-        {
-            crate::epics_println!(
-                "Warning: save_restore:write_it: file time is different from IOC time [{datetime}], difference={:.6}s",
-                CFloat(delta)
-            );
-        }
-        std::fs::rename(&tmp_path, &final_path).inspect_err(unopened)?;
-        // Sync parent directory to make the rename durable across power loss
-        if let Some(parent) = parent
-            && let Ok(dir) = std::fs::File::open(parent)
-        {
-            let _ = dir.sync_all();
-        }
-        Ok(())
+        Ok(published)
     })
-    .await;
-    match &written {
-        Ok(()) => settings.note_write_ok(),
-        Err(_) if open_failed.load(Ordering::Relaxed) => settings.note_io_error(true),
-        Err(_) => {}
+    .await?;
+    match written {
+        Ok(_) => settings.note_write_ok(),
+        Err((step, e)) => {
+            if step == PublishStep::Open {
+                settings.note_io_error(true);
+            }
+            return Err(e.into());
+        }
     }
-    written?;
     Ok(())
 }
 
@@ -328,7 +303,7 @@ fn file_time_difference(now: std::time::SystemTime, mtime: std::time::SystemTime
 /// `file` closed as C `write_it`'s `fclose` (save_restore.c:1931), whose
 /// failure — a deferred NFS write error, say — fails the write, where
 /// dropping the `File` would ignore it.
-fn close(file: std::fs::File) -> std::io::Result<()> {
+pub(super) fn close(file: std::fs::File) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         let fd = std::os::fd::IntoRawFd::into_raw_fd(file);
@@ -342,51 +317,36 @@ fn close(file: std::fs::File) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The `fprintf` of C `write_it` a piece of the file is.
-#[derive(Clone, Copy)]
+/// The `fprintf` of C `write_it` a piece of the file is, or its `fflush`.
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Fprintf {
     Header,
     NotConnected,
     Name,
     Value,
-    /// One of an array's `fprintf`s, whose return C adds up.
-    Element,
-    /// An array's last `fprintf`, where C checks the sum.
-    ArrayEnd,
     End,
+    Flush,
 }
 
 impl Fprintf {
-    /// The site's `myPrintErrno` line, and whether its message puts the
-    /// `.` before the date (save_restore.c:1804-1889).
-    fn c_site(self) -> (u32, bool) {
-        match self {
-            Self::Header => (1806, true),
-            Self::NotConnected => (1816, true),
-            Self::Name => (1838, true),
-            Self::Value | Self::Element | Self::ArrayEnd => (1870, false),
-            Self::End => (1889, true),
-        }
+    /// C's lines for a failure here (save_restore.c:1804-1900), which differ
+    /// in where the `.` stands.
+    fn print_failure(self, datetime: &str, e: &std::io::Error) {
+        let (line, what) = match self {
+            Self::Header => (1806, format!("fprintf returned -1. [{datetime}]")),
+            Self::NotConnected => (1816, format!("fprintf returned -1. [{datetime}]")),
+            Self::Name => (1838, format!("fprintf returned -1. [{datetime}]")),
+            Self::Value => (1870, format!("fprintf returned -1 [{datetime}].")),
+            Self::End => (1889, format!("fprintf returned -1. [{datetime}]")),
+            Self::Flush => (1899, format!("fflush returned -1 [{datetime}]")),
+        };
+        crate::epics_println!("save_restore:write_it: {what}");
+        my_print_errno("write_it", "../save_restore.c", line, e);
     }
 }
 
-/// `content` written as glibc's `FILE` writes C's `fprintf`s: a full buffer
-/// of `st_blksize` (at most `BUFSIZ`) goes out when a piece overflows it,
-/// and the rest at C's `fflush` (save_restore.c:1895-1900), whose failure
-/// C only prints. A failed write empties the buffer and drops the rest of
-/// its `fprintf`. `pieces` ends each `fprintf` at its offset in `content`.
-///
-/// An array's `fprintf`s only add to `SR_write_array_data`'s return, -1
-/// for a failed one, and `write_it` gives up when that sum is not
-/// positive (dbrestore.c:1385-1448, save_restore.c:1866-1868); the error
-/// carries the `fprintf` return C prints.
-fn write_as_stdio(
-    file: &mut std::fs::File,
-    content: &[u8],
-    pieces: &[(usize, Fprintf)],
-    datetime: &str,
-) -> Result<(), (Fprintf, i64, std::io::Error)> {
-    use std::io::Write as _;
+/// The buffer of the glibc `FILE` C writes `file` through.
+fn stdio_block(file: &std::fs::File) -> usize {
     const BUFSIZ: usize = 8192;
     #[cfg(unix)]
     let block = file
@@ -396,46 +356,38 @@ fn write_as_stdio(
         .filter(|&b| b > 0 && b < BUFSIZ)
         .unwrap_or(BUFSIZ);
     #[cfg(not(unix))]
-    let block = BUFSIZ;
+    let block = {
+        let _ = file;
+        BUFSIZ
+    };
+    block
+}
+
+/// `content` written as glibc's `FILE` writes C's `fprintf`s: a full buffer
+/// of `block` goes out when a piece overflows it, and the rest at C's
+/// `fflush` (save_restore.c:1895-1900). `pieces` ends each `fprintf` at its
+/// offset in `content`; the error says at which one a write failed.
+///
+/// C misses such a failure inside an array: `SR_write_array_data` adds the
+/// `fprintf`s' returns up and `write_it` gives up only when the sum is not
+/// positive (dbrestore.c:1385-1448, save_restore.c:1866-1868), leaving a file
+/// with a hole that ends in `<END>`; a C defect, not copied.
+fn write_as_stdio(
+    file: &mut impl std::io::Write,
+    block: usize,
+    content: &[u8],
+    pieces: &[(usize, Fprintf)],
+) -> Result<(), (Fprintf, std::io::Error)> {
     let mut flushed = 0;
-    let mut start = 0;
-    // `SR_write_array_data`'s `n`, and its last failure.
-    let mut sum = 0i64;
-    let mut failed = None;
     for &(end, site) in pieces {
-        let mut written = Ok(());
         while end - flushed > block {
-            written = file.write_all(&content[flushed..flushed + block]);
-            if written.is_err() {
-                break;
-            }
+            file.write_all(&content[flushed..flushed + block])
+                .map_err(|e| (site, e))?;
             flushed += block;
         }
-        match (site, written) {
-            (Fprintf::Element | Fprintf::ArrayEnd, Ok(())) => sum += (end - start) as i64,
-            (Fprintf::Element | Fprintf::ArrayEnd, Err(e)) => {
-                sum -= 1;
-                flushed = end;
-                failed = Some(e);
-            }
-            (_, written) => written.map_err(|e| (site, -1, e))?,
-        }
-        if let Fprintf::ArrayEnd = site {
-            if sum <= 0
-                && let Some(e) = failed.take()
-            {
-                return Err((site, sum, e));
-            }
-            sum = 0;
-            failed = None;
-        }
-        start = end;
     }
-    if let Err(e) = file.write_all(&content[flushed..]) {
-        crate::epics_println!("save_restore:write_it: fflush returned -1 [{datetime}]");
-        my_print_errno("write_it", "../save_restore.c", 1899, &e);
-    }
-    Ok(())
+    file.write_all(&content[flushed..])
+        .map_err(|e| (Fprintf::Flush, e))
 }
 
 /// C `write_it`'s `fchmod` after `save_restoreSet_FilePermissions`
@@ -454,12 +406,121 @@ fn set_permissions(file: &std::fs::File, permissions: u32, path: &Path) {
     let _ = (file, permissions, path);
 }
 
-/// The mode C's in-place `open(O_TRUNC)` leaves on a file that is already
-/// there, which a temp file renamed over it would otherwise replace.
-pub(super) fn keep_permissions(file: &std::fs::File, path: &Path) {
-    if let Ok(meta) = std::fs::metadata(path) {
-        let _ = file.set_permissions(meta.permissions());
+/// Gives `file` the owner, the group, the mode and the access list of the one
+/// at `path`, which C's in-place `open(O_TRUNC)` leaves as they are: who may
+/// read and write a file stays the same when another takes its place.
+///
+/// Every way to refuse one of them is `PermissionDenied`: also an owner that
+/// has no number in this user namespace or on this mount, and a mount without
+/// owners. A full disk is not one, since it could cut the old file too.
+pub(super) fn keep_access(file: &std::fs::File, path: &Path) -> std::io::Result<()> {
+    let Ok(old) = std::fs::metadata(path) else {
+        return Ok(());
+    };
+    let grouped = keep_id(file, &old, Id::Group);
+    // With a list the mode's group bits are its mask. NFSv4 makes a list of
+    // the mode, so there one of its own comes last.
+    let listed = keep_list(file, path, c"system.posix_acl_access")
+        .and_then(|()| keep_mode(file, &old, 0o1777))
+        .and_then(|()| keep_list(file, path, c"system.nfs4_acl"));
+    // Last, and only with all the rest, which nobody but the owner may set:
+    // whoever can read the old file can read this one, once it is given away.
+    let kept = grouped
+        .and(listed)
+        .and_then(|()| keep_id(file, &old, Id::Owner))
+        // The kernel clears the set-id bits with a new owner.
+        .and_then(|()| keep_mode(file, &old, 0o7777));
+    kept.map_err(|e| match e.kind() {
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => e,
+        _ => std::io::ErrorKind::PermissionDenied.into(),
+    })
+}
+
+enum Id {
+    Group,
+    Owner,
+}
+
+/// Not on RTEMS, where all of an IOC is one user: `libc::stat` has its 16-bit
+/// `st_uid` and `st_gid` as 32 bits, and reads neither where it is.
+#[cfg(all(unix, not(target_os = "rtems")))]
+fn keep_id(file: &std::fs::File, old: &std::fs::Metadata, id: Id) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, fchown};
+    let new = file.metadata()?;
+    match id {
+        Id::Group if new.gid() != old.gid() => fchown(file, None, Some(old.gid())),
+        Id::Owner if new.uid() != old.uid() => fchown(file, Some(old.uid()), None),
+        _ => Ok(()),
     }
+}
+
+#[cfg(not(all(unix, not(target_os = "rtems"))))]
+fn keep_id(_: &std::fs::File, _: &std::fs::Metadata, _: Id) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Only those `bits` of the mode, on unix.
+fn keep_mode(file: &std::fs::File, old: &std::fs::Metadata, bits: u32) -> std::io::Result<()> {
+    let new = file.metadata()?;
+    #[cfg(unix)]
+    let (new, old): (std::fs::Permissions, std::fs::Permissions) = {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = |of: &std::fs::Metadata, bits| PermissionsExt::from_mode(of.mode() & bits);
+        (mode(&new, 0o7777), mode(old, bits))
+    };
+    #[cfg(not(unix))]
+    let (new, old, _) = (new.permissions(), old.permissions(), bits);
+    if new == old {
+        return Ok(());
+    }
+    file.set_permissions(old)
+}
+
+/// The access list a file has as its attribute `name`. A new file can have one
+/// where the old one has none, from its folder's default list.
+#[cfg(target_os = "linux")]
+fn keep_list(file: &std::fs::File, path: &Path, name: &std::ffi::CStr) -> std::io::Result<()> {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let (fd, name) = (file.as_raw_fd(), name.as_ptr());
+    let list = |get: &dyn Fn(*mut libc::c_void, usize) -> isize| {
+        // `XATTR_SIZE_MAX`
+        let mut list = vec![0; 65536];
+        let len = get(list.as_mut_ptr().cast(), list.len());
+        if let Ok(len) = usize::try_from(len) {
+            list.truncate(len);
+            return Ok(list);
+        }
+        let e = std::io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(Vec::new()),
+            _ => Err(e),
+        }
+    };
+    // SAFETY: C strings, and room for the length given with it.
+    let old = list(&|at, room| unsafe { libc::getxattr(path.as_ptr(), name, at, room) })?;
+    // SAFETY: as above, and `file` is open.
+    let new = list(&|at, room| unsafe { libc::fgetxattr(fd, name, at, room) })?;
+    if old == new {
+        return Ok(());
+    }
+    // SAFETY: as above.
+    let done = unsafe {
+        if old.is_empty() {
+            libc::fremovexattr(fd, name)
+        } else {
+            libc::fsetxattr(fd, name, old.as_ptr().cast(), old.len(), 0)
+        }
+    };
+    match done {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn keep_list(_: &std::fs::File, _: &Path, _: &std::ffi::CStr) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// C `print_chmod_error` (save_restore.c:1696-1740).
@@ -491,23 +552,42 @@ fn print_chmod_error(err: i32) {
     crate::epics_println!("Error {err} - {short}\n{long}");
 }
 
-/// Whether C `write_it` reports this `fsync` error (save_restore.c:1912-
-/// 1922): ENOTSUP is success, as EINVAL and EROFS are on RTEMS. Windows'
-/// `_commit` status is not checked (:1910).
-fn fsync_failed(e: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    {
-        let ok: &[i32] = if cfg!(target_os = "rtems") {
-            &[libc::ENOTSUP, libc::EINVAL, libc::EROFS]
-        } else {
-            &[libc::ENOTSUP]
-        };
-        !e.raw_os_error().is_some_and(|n| ok.contains(&n))
+/// `file`'s data put on the disk, or the error that says it may not be.
+pub(super) fn sync(file: &std::fs::File) -> std::io::Result<()> {
+    match file.sync_all() {
+        Err(e) if SyncError::of(&e) == SyncError::Lost => Err(e),
+        _ => Ok(()),
     }
-    #[cfg(not(unix))]
-    {
-        let _ = e;
-        false
+}
+
+/// What an `fsync` error is to C `write_it` (save_restore.c:1912-1927), which
+/// goes on after each, and whether the data may not have reached the disk.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SyncError {
+    Success,
+    /// The file system has no `fsync`; `ENOTTY` is Darwin's `F_FULLFSYNC`
+    /// there.
+    #[cfg(unix)]
+    Unsupported,
+    /// Where NFS and a delayed write report a write that failed.
+    Lost,
+}
+
+impl SyncError {
+    fn of(e: &std::io::Error) -> Self {
+        #[cfg(unix)]
+        match e.raw_os_error() {
+            Some(libc::ENOTSUP) => Self::Success,
+            Some(libc::EINVAL | libc::EROFS) if cfg!(target_os = "rtems") => Self::Success,
+            Some(libc::EINVAL | libc::EROFS | libc::ENOSYS | libc::ENOTTY) => Self::Unsupported,
+            _ => Self::Lost,
+        }
+        // Windows' `_commit` status is not checked (:1910).
+        #[cfg(not(unix))]
+        {
+            let _ = e;
+            Self::Success
+        }
     }
 }
 
@@ -631,7 +711,6 @@ pub(super) fn parse_save_content(content: &[u8]) -> SaveFileContents {
                         pv_name: pv_name.into(),
                         value: PvString::new(),
                         connected: false,
-                        array_fprintfs: Vec::new(),
                     });
                 }
             }
@@ -652,7 +731,6 @@ pub(super) fn parse_save_content(content: &[u8]) -> SaveFileContents {
             pv_name: pv_name.into(),
             value: value.into(),
             connected: true,
-            array_fprintfs: Vec::new(),
         });
     }
 
@@ -857,78 +935,37 @@ fn float_text(v: f32) -> String {
 /// * Arrays use C's `@array@ { "v" "v" ... }` form, with every element
 ///   double-quoted and `"`/`\` escaped.
 pub fn value_to_save_str(value: &EpicsValue) -> String {
-    save_text(value).0
-}
-
-/// [`value_to_save_str`]'s text, and for an array where each of the
-/// `fprintf`s C `SR_write_array_data` writes it with ends, but its last
-/// (dbrestore.c:1385-1447).
-pub fn save_text(value: &EpicsValue) -> (String, Vec<usize>) {
-    /// The `fprintf`s of an element: one for an integer, the quotes and
-    /// the number for a float, and a string's every escape and byte.
-    #[derive(Clone, Copy)]
-    enum Element {
-        Integer,
-        Floating,
-        Text,
-    }
-    fn c_array<T, I>(kind: Element, iter: I) -> (String, Vec<usize>)
-    where
-        I: IntoIterator<Item = T>,
-        T: ToString,
-    {
+    fn c_array<T: std::fmt::Display>(iter: impl IntoIterator<Item = T>) -> String {
         let mut text = format!("{ARRAY_MARKER} {{ ");
-        let mut ends = vec![text.len()];
         for v in iter {
-            let v = v.to_string();
-            match kind {
-                Element::Integer => text.push_str(&format!("\"{v}\" ")),
-                Element::Floating => {
-                    text.push('"');
-                    ends.push(text.len());
-                    text.push_str(&v);
-                    ends.push(text.len());
-                    text.push_str("\" ");
-                }
-                // The DBF_STRING element (dbrestore.c:1391-1405). C counts
-                // each escape against the element's 39 characters, so an
-                // element that fills its field loses a character from its
-                // end per escape (oracle: `\"…XYZ` saved as `\"…XY`); a C
-                // defect, not copied.
-                Element::Text => {
-                    text.push('"');
-                    ends.push(text.len());
-                    for c in v.chars() {
-                        if matches!(c, '"' | '\\') {
-                            text.push('\\');
-                            ends.push(text.len());
-                        }
-                        match c {
-                            '\n' => text.push_str("\\n"),
-                            '\r' => text.push_str("\\r"),
-                            c => {
-                                ends.extend((1..c.len_utf8()).map(|i| text.len() + i));
-                                text.push(c);
-                            }
-                        }
-                        ends.push(text.len());
-                    }
-                    text.push_str("\" ");
-                }
-            }
-            ends.push(text.len());
+            text.push_str(&format!("\"{v}\" "));
         }
         text.push('}');
-        (text, ends)
+        text
     }
-    use Element::{Floating, Integer, Text};
+    // The DBF_STRING element (dbrestore.c:1391-1405). C counts each escape
+    // against the element's 39 characters, so an element that fills its
+    // field loses a character from its end per escape (oracle: `\"…XYZ`
+    // saved as `\"…XY`); a C defect, not copied.
+    fn c_element(v: &PvString) -> String {
+        let mut text = String::new();
+        for c in v.to_string().chars() {
+            match c {
+                '\n' => text.push_str("\\n"),
+                '\r' => text.push_str("\\r"),
+                '"' | '\\' => text.extend(['\\', c]),
+                c => text.push(c),
+            }
+        }
+        text
+    }
     // C `write_it` writes a member of at most one current element as a
     // scalar (save_restore.c:1853-1860): element 0, or for an empty array
     // what its get leaves. The `DBR_STRING` get of an empty string, LONG,
     // SHORT, CHAR or UCHAR array is "", as is a USHORT one's DBF_CHAR
     // branch (:1850); the others print the zero `ca_array_get` pads with.
     if value.is_array() && value.count() <= 1 {
-        let text = match value.first_element() {
+        return match value.first_element() {
             Some(first) => value_to_save_str(&first),
             None if matches!(
                 value,
@@ -944,9 +981,8 @@ pub fn save_text(value: &EpicsValue) -> (String, Vec<usize>) {
             }
             None => "0".to_string(),
         };
-        return (text, Vec::new());
     }
-    let text = match value {
+    match value {
         // Scalars: plain printf form, a string through C `write_it`'s
         // `epicsStrPrintEscaped` (save_restore.c:1861).
         EpicsValue::String(s) => print_escaped(s.as_bytes()),
@@ -967,31 +1003,26 @@ pub fn save_text(value: &EpicsValue) -> (String, Vec<usize>) {
         // as this array and a USHORT one as a string it cannot restore. A C
         // defect, not copied: every waveform of more than one element is
         // written as an array.
-        EpicsValue::DoubleArray(arr) => {
-            return c_array(Floating, arr.iter().map(|v| double_text(*v)));
-        }
-        EpicsValue::FloatArray(arr) => {
-            return c_array(Floating, arr.iter().map(|v| float_text(*v)));
-        }
-        EpicsValue::LongArray(arr) => return c_array(Integer, arr.iter()),
-        EpicsValue::CharArray(arr) => return c_array(Integer, arr.iter()),
-        EpicsValue::ShortArray(arr) => return c_array(Integer, arr.iter()),
-        EpicsValue::EnumArray(arr) => return c_array(Integer, arr.iter()),
+        EpicsValue::DoubleArray(arr) => c_array(arr.iter().map(|v| double_text(*v))),
+        EpicsValue::FloatArray(arr) => c_array(arr.iter().map(|v| float_text(*v))),
+        EpicsValue::LongArray(arr) => c_array(arr.iter()),
+        EpicsValue::CharArray(arr) => c_array(arr.iter()),
+        EpicsValue::ShortArray(arr) => c_array(arr.iter()),
+        EpicsValue::EnumArray(arr) => c_array(arr.iter()),
         // C's `SR_write_array_data` has no INT64 or UINT64 case: it writes
         // `@array@ { }` with a "field_type 7 not handled." line per element
         // (dbrestore.c:1445), losing the values; a C defect, not copied.
-        EpicsValue::Int64Array(arr) => return c_array(Integer, arr.iter()),
+        EpicsValue::Int64Array(arr) => c_array(arr.iter()),
         EpicsValue::UInt64(v) => v.to_string(),
-        EpicsValue::UInt64Array(arr) => return c_array(Integer, arr.iter()),
+        EpicsValue::UInt64Array(arr) => c_array(arr.iter()),
         EpicsValue::UShort(v) => v.to_string(),
         EpicsValue::ULong(v) => v.to_string(),
-        EpicsValue::UShortArray(arr) => return c_array(Integer, arr.iter()),
-        EpicsValue::ULongArray(arr) => return c_array(Integer, arr.iter()),
+        EpicsValue::UShortArray(arr) => c_array(arr.iter()),
+        EpicsValue::ULongArray(arr) => c_array(arr.iter()),
         EpicsValue::UChar(v) => v.to_string(),
-        EpicsValue::UCharArray(arr) => return c_array(Integer, arr.iter()),
-        EpicsValue::StringArray(arr) => return c_array(Text, arr.iter().cloned()),
-    };
-    (text, Vec::new())
+        EpicsValue::UCharArray(arr) => c_array(arr.iter()),
+        EpicsValue::StringArray(arr) => c_array(arr.iter().map(c_element)),
+    }
 }
 
 /// Parse a save file value string back to EpicsValue, using template for type.
@@ -1200,40 +1231,89 @@ mod tests {
     use super::*;
     use crate::types::EpicsValue;
 
+    /// Only an error that says the file system has no `fsync` lets the file
+    /// replace the last good one.
     #[cfg(unix)]
     #[test]
-    fn enotsup_from_fsync_is_success() {
-        let errno = std::io::Error::from_raw_os_error;
-        assert!(!fsync_failed(&errno(libc::ENOTSUP)));
-        assert!(fsync_failed(&errno(libc::EIO)));
+    fn an_fsync_error_is_a_lost_write_unless_there_is_no_fsync() {
+        let of = |n| SyncError::of(&std::io::Error::from_raw_os_error(n));
+        assert_eq!(of(libc::ENOTSUP), SyncError::Success);
+        #[cfg(not(target_os = "rtems"))]
+        for n in [libc::EINVAL, libc::EROFS] {
+            assert_eq!(of(n), SyncError::Unsupported);
+        }
+        for n in [libc::ENOSYS, libc::ENOTTY] {
+            assert_eq!(of(n), SyncError::Unsupported);
+        }
+        for n in [libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::ESTALE] {
+            assert_eq!(of(n), SyncError::Lost);
+        }
+    }
+
+    /// A file of which the write numbered `fail` fails, once.
+    struct FailsOnce {
+        fail: usize,
+        calls: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl std::io::Write for FailsOnce {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.calls += 1;
+            if self.calls == self.fail {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Blocks of 8 bytes: the first goes out in the name, the second and
+    /// third in the array, the fourth in `<END>`, and the rest at the
+    /// `fflush`.
+    #[test]
+    fn one_failed_write_fails_the_file() {
+        use Fprintf::{End, Flush, Name, Value};
+        let content = b"RECORD.VAL @array@ { \"1\" }\n<END>\n";
+        let pieces = [(11, Name), (21, Value), (25, Value), (27, Value), (33, End)];
+        for (fail, site) in [
+            (0, None),
+            (1, Some(Name)),
+            (2, Some(Value)),
+            (3, Some(Value)),
+            (4, Some(End)),
+            (5, Some(Flush)),
+        ] {
+            let mut file = FailsOnce {
+                fail,
+                calls: 0,
+                bytes: Vec::new(),
+            };
+            let written = write_as_stdio(&mut file, 8, content, &pieces);
+            assert_eq!(written.err().map(|(site, _)| site), site, "write {fail}");
+            if fail == 0 {
+                assert_eq!(file.bytes, content);
+            }
+        }
     }
 
     /// glibc flushes only a piece that overflows the buffer: one that ends
-    /// exactly on `st_blksize` stays buffered for the `fflush`, whose
-    /// failure is only printed (save_restore.c:1895-1900).
-    #[cfg(target_os = "linux")]
+    /// exactly on it stays buffered for the `fflush`.
     #[test]
     fn a_piece_filling_the_buffer_waits_for_the_fflush() {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/full")
-            .unwrap();
-        let blksize = std::os::unix::fs::MetadataExt::blksize(&file.metadata().unwrap()) as usize;
-        let block = if blksize > 0 && blksize < 8192 {
-            blksize
-        } else {
-            8192
-        };
-        let content = vec![b'x'; block + 1];
-        let full = write_as_stdio(
-            &mut file,
-            &content[..block],
-            &[(block, Fprintf::Value)],
-            "D",
-        );
-        assert!(full.is_ok());
-        let over = write_as_stdio(&mut file, &content, &[(block + 1, Fprintf::Value)], "D");
-        assert!(matches!(over, Err((Fprintf::Value, -1, _))));
+        for (len, site) in [(8, Fprintf::Flush), (9, Fprintf::Value)] {
+            let mut file = FailsOnce {
+                fail: 1,
+                calls: 0,
+                bytes: Vec::new(),
+            };
+            let written = write_as_stdio(&mut file, 8, &[b'x'; 9][..len], &[(len, Fprintf::Value)]);
+            assert_eq!(written.err().map(|(site, _)| site), Some(site), "{len}");
+        }
     }
 
     /// C takes the difference of whole seconds: 10.2 s across 11 second
@@ -1244,27 +1324,6 @@ mod tests {
         assert_eq!(file_time_difference(at(20.1), at(9.9)), Some(11.0));
         assert_eq!(file_time_difference(at(20.95), at(10.05)), Some(10.0));
         assert_eq!(file_time_difference(at(5.0), at(7.0)), Some(-2.0));
-    }
-
-    /// `SR_write_array_data`'s `fprintf`s: one per integer element, three
-    /// per float, and a string's quote, escapes and bytes each.
-    #[test]
-    fn an_array_is_written_with_cs_fprintfs() {
-        let (text, ends) = save_text(&EpicsValue::DoubleArray(vec![1.5, 2.0].into()));
-        assert_eq!(text, "@array@ { \"1.5\" \"2\" }");
-        assert_eq!(ends, [10, 11, 14, 16, 17, 18, 20]);
-        let (_, ends) = save_text(&EpicsValue::LongArray(vec![1, 22].into()));
-        assert_eq!(ends, [10, 14, 19]);
-        let (text, ends) = save_text(&EpicsValue::StringArray(
-            vec!["a\"\n".into(), "é".into()].into(),
-        ));
-        assert_eq!(text, "@array@ { \"a\\\"\\n\" \"é\" }");
-        assert_eq!(ends, [10, 11, 12, 13, 14, 16, 18, 19, 20, 21, 23]);
-        assert!(
-            save_text(&EpicsValue::DoubleArray(vec![1.5].into()))
-                .1
-                .is_empty()
-        );
     }
 
     /// M6: a C-format scalar string is written UNQUOTED (C autosave
@@ -1506,13 +1565,11 @@ mod tests {
                 pv_name: "PV:SCALAR".into(),
                 value: value_to_save_str(&EpicsValue::Long(42)).into(),
                 connected: true,
-                array_fprintfs: Vec::new(),
             },
             SaveEntry {
                 pv_name: "PV:ARRAY".into(),
                 value: value_to_save_str(&EpicsValue::LongArray(vec![10, 20].into())).into(),
                 connected: true,
-                array_fprintfs: Vec::new(),
             },
         ];
         write_save_file(&path, &entries).await.unwrap();

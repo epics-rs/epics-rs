@@ -442,7 +442,8 @@ async fn a_restored_out_is_the_link_the_record_drives() {
     .await;
 
     let holder = Arc::new(std::sync::Mutex::new(AutosaveStartupConfig::new()));
-    holder.lock().unwrap().save_file_path = Some(dir.path().to_path_buf());
+    let settings = holder.lock().unwrap().settings.clone();
+    settings.set_save_file_path(dir.path().to_str().unwrap());
     let settings = holder.lock().unwrap().settings.clone();
     let mgr = Arc::new(AutosaveBuilder::new().settings(settings).build().await);
     holder.lock().unwrap().manager = Some(mgr.clone());

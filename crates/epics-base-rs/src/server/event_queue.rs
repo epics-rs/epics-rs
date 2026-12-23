@@ -1469,6 +1469,7 @@ impl EventUser {
     /// delivered in the order they were posted; per-monitor
     /// [`EventReader::recv`] calls on the same queues would take entries out
     /// of that order.
+    #[inline]
     pub fn poll_next(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<CircuitEvent> {
         let mut out = None;
         std::task::ready!(self.poll_next_into(cx, &mut out));

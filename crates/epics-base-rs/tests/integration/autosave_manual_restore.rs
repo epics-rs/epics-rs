@@ -51,8 +51,8 @@ fn child_shell(line: &str) -> Option<(f64, PathBuf)> {
     rt.block_on(db.add_record("A", Box::new(AoRecord::new(0.0))))
         .unwrap();
     let holder = Arc::new(Mutex::new(AutosaveStartupConfig::new()));
-    holder.lock().unwrap().save_file_path = Some(dir.clone());
     let settings = holder.lock().unwrap().settings.clone();
+    settings.set_save_file_path(dir.to_str().unwrap());
     let mgr = Arc::new(rt.block_on(AutosaveBuilder::new().settings(settings).build()));
     holder.lock().unwrap().manager = Some(mgr.clone());
     let _task = mgr.clone().start(db.clone());

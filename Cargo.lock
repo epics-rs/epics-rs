@@ -4176,6 +4176,7 @@ dependencies = [
  "own-process",
  "parking_lot",
  "rand 0.9.5",
+ "rust-hdf5",
  "tempfile",
  "tokio",
 ]

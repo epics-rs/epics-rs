@@ -35,7 +35,7 @@ async fn child_boot() {
 /// The child's `dbrestore.c` errlog lines with the save directory written
 /// `DIR`, `A` as the script's closing `dbpr` shows it, and the files left
 /// in the save directory, in byte order.
-fn run(d: &Path, seq_files: usize, tail: &str) -> (Vec<String>, f64, Vec<String>) {
+pub(super) fn run(d: &Path, seq_files: usize, tail: &str) -> (Vec<String>, f64, Vec<String>) {
     std::fs::write(d.join("a.db"), "record(ao, \"A\") { }\n").unwrap();
     let script = format!(
         "dbLoadRecords(\"{d}/a.db\")\n\
@@ -173,4 +173,69 @@ fn fdbrestore_of_an_untrusted_file_reads_its_savb() {
             lines(&["f.sav", "f.sav.bu", "f.savB", "f.sav_RBAD_", "s.req"]),
         )
     );
+}
+
+const BAD: &str = "# V5.0\nA 5\n";
+const GOOD: &str = "# V5.0\nA 6\n<END>\n";
+
+/// What a boot restores of a save file `name` that is bad: 6 from a good
+/// backup among `others`, or the record's own 0.
+fn boot_of_a_bad(name: &str, others: &[(&str, &str)]) -> f64 {
+    let files: Vec<_> = [(name, BAD)]
+        .into_iter()
+        .chain(others.iter().copied())
+        .collect();
+    let dir = sav_dir(&files);
+    run(
+        dir.path(),
+        2,
+        &format!("set_pass1_restoreFile(\"{name}\")\niocInit\n"),
+    )
+    .1
+}
+
+/// Release 0.38 and before put `.sav` in place of a name's extension when
+/// they wrote a backup, and read it under the name C gives it.
+#[test]
+fn a_boot_finds_the_backup_an_older_release_wrote() {
+    for (name, others) in [
+        ("f.x", &[("f.savB", GOOD)][..]),
+        ("f.x", &[("f.savB", BAD), ("f.sav1", GOOD)]),
+        ("f", &[("f.savB", GOOD)]),
+        // An earlier pass kept a copy of the bad `f.sav0`.
+        (
+            "f.x",
+            &[("f.sav0", BAD), ("f.sav0_RBAD_1", BAD), ("f.sav1", GOOD)],
+        ),
+        // None of these is another set's save file.
+        (
+            "f.x",
+            &[
+                ("f.savB", GOOD),
+                ("f.savB_SBAD_1", BAD),
+                ("f.x_1", BAD),
+                ("f.req", "A\n"),
+                ("f.tmp", BAD),
+                ("g.y", GOOD),
+            ],
+        ),
+    ] {
+        assert_eq!(boot_of_a_bad(name, others), 6.0, "{name} {others:?}");
+    }
+}
+
+#[test]
+fn a_boot_leaves_a_backup_that_may_be_another_sets_or_older() {
+    for (name, others) in [
+        // `f.y`, `f` and `f.sav` had the same backup file.
+        ("f.x", [("f.savB", GOOD), ("f.y", GOOD)]),
+        ("f.x", [("f.savB", GOOD), ("f", GOOD)]),
+        ("f.x", [("f.savB", GOOD), ("f.sav", GOOD)]),
+        ("f", [("f.savB", GOOD), ("f.y", GOOD)]),
+        // A backup under the present name was written since.
+        ("f.x", [("f.savB", GOOD), ("f.xB", BAD)]),
+        ("f.x", [("f.savB", GOOD), ("f.x1", BAD)]),
+    ] {
+        assert_eq!(boot_of_a_bad(name, &others), 0.0, "{name} {others:?}");
+    }
 }

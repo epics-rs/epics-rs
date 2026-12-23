@@ -321,6 +321,7 @@ impl ChannelSource for IntForDouble {
             updates: rx.into(),
             on_start: None,
             rights: RightsChanges::Polled,
+            judge: None,
         }))
     }
 }

@@ -120,9 +120,7 @@ pub async fn reboot_restore(
         } else {
             ".bu".to_string()
         };
-        let mut bu_name = item.path.as_os_str().to_os_string();
-        bu_name.push(bu);
-        let bu_name = std::path::PathBuf::from(bu_name);
+        let bu_name = backup::derived_name(&item.path, &bu);
         if debug >= 1 {
             trace(format_args!(
                 "writing boot-backup file '{}'.\n",

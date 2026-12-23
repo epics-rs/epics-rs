@@ -71,7 +71,7 @@ fn config_with_good_sav(dir: &std::path::Path, stem: &str) -> (AutosaveStartupCo
     std::fs::write(&sav, GOOD_SAV).unwrap();
     let mut cfg = AutosaveStartupConfig::new();
     cfg.request_file_paths.push(dir.to_path_buf());
-    cfg.save_file_path = Some(dir.to_path_buf());
+    cfg.settings.set_save_file_path(dir.to_str().unwrap());
     (cfg, sav)
 }
 

@@ -11,9 +11,13 @@
 //! One owner answers each signal: the [`Application`] while there is one, as
 //! an [`IocApplication`] is from its beginning to its end, and otherwise the
 //! server run alone ([`RunAlone`]). A SIGTERM drain, when configured, takes
-//! SIGTERM from either through a [`TerminateClaim`]. A handler of tokio's stays
-//! when its run has been dropped, so the signals such a run ended the process
-//! by end it from then on, whenever none of these answers them.
+//! SIGTERM from either through a [`TerminateClaim`]. A run answers when it is
+//! polled, so that a caller that waits for the signal beside it can drop it
+//! first; for one that is held and not polled, a task of its own ends the
+//! process, [`TAKES_UP`] after the signal. A handler of tokio's stays
+//! when its run has gone, so the signals such a run ended the process by end it
+//! from then on whenever none of these answers them, for as long as the runtime
+//! lives that the run was on.
 //!
 //! Each arrival is answered once. A process may answer one and go on, so
 //! [`received`] is for a `main` that waits as long as its process runs. Whoever
@@ -23,10 +27,12 @@
 //! [`IocApplication`]: crate::server::ioc_app::IocApplication
 
 use crate::runtime::sync::Notify;
-use crate::runtime::time::deadline_from_now;
-use std::future::{Future, ready};
+use crate::runtime::task::Reactor;
+use crate::runtime::time::{deadline_after, deadline_from_now};
+use std::convert::Infallible;
+use std::future::{Future, pending, ready};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -166,6 +172,7 @@ fn since([terminate, interrupt]: Before) -> Option<ShutdownSignal> {
 pub fn restore_default_action() {
     #[cfg(all(unix, tokio_backend))]
     for sig in [ShutdownSignal::Terminate, ShutdownSignal::Interrupt] {
+        let _own = super::key_signals::own_action(sig.number());
         // SAFETY: a query into a local, and a disposition that runs no code
         // of ours.
         unsafe {
@@ -242,11 +249,15 @@ pub(crate) fn catch(sig: ShutdownSignal) {
 async fn unclaimed(sig: ShutdownSignal) {
     loop {
         let freed = UNCLAIMED.notified();
-        if sig != ShutdownSignal::Terminate || CLAIMS.load(Ordering::Acquire) == 0 {
+        if !is_claimed(sig) {
             return;
         }
         freed.await;
     }
+}
+
+fn is_claimed(sig: ShutdownSignal) -> bool {
+    sig == ShutdownSignal::Terminate && CLAIMS.load(Ordering::Acquire) != 0
 }
 
 /// Wait for `sig`, then record it for [`received`]. A SIGTERM is not this
@@ -289,6 +300,26 @@ fn take(sig: ShutdownSignal, before: usize) {
     RECEIVED.store(sig.number(), Ordering::Release);
 }
 
+fn arrived_are_answered(signals: &[ShutdownSignal]) {
+    #[cfg(all(unix, tokio_backend))]
+    for &sig in signals {
+        answered(sig).fetch_max(caught::arrivals(sig), Ordering::AcqRel);
+    }
+    #[cfg(not(all(unix, tokio_backend)))]
+    let _ = signals;
+}
+
+/// A listener of the program's own has taken the signals that have arrived,
+/// unless there is an [`Application`], whose they are. A run it still holds
+/// ends the process all the same, [`TAKES_UP`] after the signal.
+pub fn taken_by_the_program() {
+    // Borrowed to the end, as in `RunAlone::drop`.
+    let held = HELD.borrow();
+    if !held.is_held() {
+        arrived_are_answered(ShutdownSignal::BOTH);
+    }
+}
+
 /// [`recv`] for SIGTERM, for the holder of `claim`: one this returns for is
 /// still [`recv`]'s and every other claim's.
 pub async fn recv_claimed(claim: &TerminateClaim) {
@@ -296,6 +327,11 @@ pub async fn recv_claimed(claim: &TerminateClaim) {
     caught::install(ShutdownSignal::Terminate);
     caught::arrived(ShutdownSignal::Terminate, before).await;
     claim.answered.fetch_max(before + 1, Ordering::AcqRel);
+    take_claimed(before);
+}
+
+/// Give a drain the arrival of SIGTERM that follows the first `before`.
+fn take_claimed(before: usize) {
     CLAIMED.fetch_max(before + 1, Ordering::AcqRel);
     application_ends();
     RECEIVED.store(ShutdownSignal::Terminate.number(), Ordering::Release);
@@ -309,19 +345,12 @@ struct Runs {
     /// How many there are that answer it, or leave it to nobody else than one
     /// that does.
     under_way: [usize; 2],
-    /// Whether it ends the process when nobody answers it: set by the first
-    /// run dropped that did both, for good.
-    ends: [bool; 2],
-    /// What the process ends by, and when, as the run that began it has gone.
-    ending: Option<(ShutdownSignal, Instant)>,
 }
 
 static RUNS: LazyLock<watch::Sender<Runs>> = LazyLock::new(|| {
     watch::Sender::new(Runs {
         answering: [0; 2],
         under_way: [0; 2],
-        ends: [false; 2],
-        ending: None,
     })
 });
 
@@ -355,45 +384,117 @@ impl UnderWay {
 impl Drop for UnderWay {
     fn drop(&mut self) {
         self.count(|n| *n -= 1);
-        #[cfg(all(unix, tokio_backend))]
-        nobodys::begin_if_owed(&RUNS.borrow());
     }
 }
+
+/// How long a run may take to take up what it is told. Whether a caller that
+/// holds one without polling it is busy or is done with it shows in no state.
+/// Longer than the turn of a caller on a loaded machine, and short enough that
+/// the exit callbacks may wait as long again within the 10 s that
+/// `docker stop` gives.
+pub const TAKES_UP: Duration = Duration::from_secs(3);
 
 /// A server run alone, for as long as this is held: while there is no
 /// [`Application`] it answers SIGTERM and SIGINT itself.
 ///
 /// Dropped, it leaves the signals that have arrived to its caller, which may
-/// have dropped it for one, unless [`Self::over`], [`Self::failed`] or
-/// [`Self::ends_by`] says otherwise.
+/// have dropped it for one, unless [`Self::over`] says otherwise or the end of
+/// the process has begun.
 pub struct RunAlone {
-    run: UnderWay,
-    /// Whether it began with no [`Application`] there.
-    began_alone: bool,
-    leaves: Mutex<Leaves>,
+    run: Arc<Run>,
+    _under_way: UnderWay,
+    claim: Option<TerminateClaim>,
 }
 
-/// What a [`RunAlone`] leaves behind.
+/// What a [`RunAlone`] and the task that watches it go by.
+struct Run {
+    answers: &'static [ShutdownSignal],
+    ends: &'static [ShutdownSignal],
+    /// Whether it began with no [`Application`] there.
+    began_alone: bool,
+    drain: Option<Drain>,
+    state: watch::Sender<State>,
+}
+
+struct State {
+    leaves: Leaves,
+    /// Whether the [`RunAlone`] has been dropped.
+    gone: bool,
+}
+
+/// What a run leaves behind.
+#[derive(Clone, Copy)]
 enum Leaves {
     /// The signals that have arrived, to its caller.
     ToCaller,
     /// Those it has not answered, to the next that does.
     ToNext,
-    /// The same, but none ends the process by this run.
-    Failed,
     /// The end of the process by this signal, then.
     End(ShutdownSignal, Instant),
 }
 
+/// See [`RunAlone::begin_draining`].
+struct Drain {
+    /// [`answered`], when it was configured.
+    before: usize,
+    grace: Duration,
+    begins: Box<dyn Fn() + Send + Sync>,
+}
+
 impl RunAlone {
     /// Of a server that answers `answers`. Those of `ends` that something else
-    /// has caught and nobody answers end the process while it runs, and those
-    /// in both once it has been dropped too.
+    /// has caught and nobody answers end the process while it runs. Those in
+    /// both do so as long as the runtime lives that this is called on: after
+    /// the run, and [`TAKES_UP`] after the signal when the run is still there.
     pub fn begin(answers: &'static [ShutdownSignal], ends: &'static [ShutdownSignal]) -> Self {
-        RunAlone {
-            run: UnderWay::begin(answers, ends),
+        Self::of(answers, ends, None)
+    }
+
+    /// Of a server that answers `signals` and ends the process by them, but by
+    /// SIGTERM, under an [`Application`] too, `grace` after it: `begins` is
+    /// called once, when the drain begins.
+    pub fn begin_draining(
+        signals: &'static [ShutdownSignal],
+        grace: Duration,
+        begins: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let claim = TerminateClaim::new();
+        let drain = Drain {
+            before: claim.answered.load(Ordering::Acquire),
+            grace,
+            begins: Box::new(begins),
+        };
+        Self::of(signals, signals, Some((claim, drain)))
+    }
+
+    fn of(
+        answers: &'static [ShutdownSignal],
+        ends: &'static [ShutdownSignal],
+        drain: Option<(TerminateClaim, Drain)>,
+    ) -> Self {
+        let _under_way = UnderWay::begin(answers, ends);
+        let (claim, drain) = drain.unzip();
+        let run = Arc::new(Run {
+            answers,
+            ends,
             began_alone: !application_owns(),
-            leaves: Mutex::new(Leaves::ToCaller),
+            drain,
+            state: watch::Sender::new(State {
+                leaves: Leaves::ToCaller,
+                gone: false,
+            }),
+        });
+        // Elsewhere nothing is caught that would need an answer.
+        if cfg!(all(unix, tokio_backend))
+            && (!ends.is_empty() || run.drain.is_some())
+            && let Some(reactor) = Reactor::current()
+        {
+            reactor.spawn(run.clone().watch());
+        }
+        RunAlone {
+            run,
+            _under_way,
+            claim,
         }
     }
 
@@ -407,97 +508,201 @@ impl RunAlone {
     }
 
     /// [`recv`] of a signal this answers, or of one that ends the process and
-    /// that nobody answers. A caller that waits for it in the same task, by any
-    /// means, can drop this first.
+    /// that nobody answers, or the end of the drain. A caller that waits for it
+    /// in the same task, by any means, can drop this first.
     pub async fn signal(&self) -> ShutdownSignal {
-        alone(|sig| async move {
-            if self.run.answers.contains(&sig) {
+        let run = &*self.run;
+        let drained = async {
+            let (Some(claim), Some(drain)) = (&self.claim, &run.drain) else {
+                return pending().await;
+            };
+            recv_claimed(claim).await;
+            callers_turn().await;
+            run.begin_drain(drain, deadline_from_now(drain.grace));
+            let by = run.end(Duration::ZERO).await;
+            tracing::info!("drain grace expired; exiting");
+            by
+        };
+        let signalled = alone(|sig| async move {
+            if run.answers.contains(&sig) {
                 caught::install(sig);
                 let before = answered(sig).load(Ordering::Acquire);
                 answer(sig, before, callers_turn()).await;
-            } else if self.run.ends.contains(&sig) {
-                nobody_answers(sig, |runs| runs.answering[sig as usize] == 0).await;
+            } else if run.ends.contains(&sig) {
+                nobody_answers(sig, |runs| runs.answering[sig as usize] == 0, CALLERS_TURN).await;
             } else {
-                std::future::pending().await
+                pending().await
             }
-        })
-        .await
+        });
+        tokio::select! {
+            by = drained => by,
+            by = signalled => by,
+        }
     }
 
-    /// The process ends by `by` once `grace` has passed, even if this is
-    /// dropped before that.
-    pub fn ends_by(&self, by: ShutdownSignal, grace: Duration) {
-        self.leave(Leaves::End(by, deadline_from_now(grace)));
+    /// The run ends the process by `by` from here on, dropped before it has or
+    /// held too.
+    pub fn ends_by(&self, by: ShutdownSignal) {
+        self.leave(Leaves::End(by, Instant::now()));
     }
 
-    /// Wait for the end of a drain that `by` began, `grace` from here. The
-    /// caller has its turn as in [`Self::signal`].
-    pub async fn drained(&self, by: ShutdownSignal, grace: Duration) {
-        callers_turn().await;
-        self.ends_by(by, grace);
-        crate::runtime::task::sleep(grace).await;
-    }
-
-    /// The run was told to end, and none of the signals that have arrived is
-    /// its caller's yet.
+    /// The run has ended by itself or was told to, and none of the signals that
+    /// have arrived is its caller's yet.
     pub fn over(&self) {
         self.leave(Leaves::ToNext);
     }
 
-    /// The run failed: [`Self::over`], and the signals are the program's.
-    pub fn failed(&self) {
-        self.leave(Leaves::Failed);
-    }
-
     fn leave(&self, leaves: Leaves) {
-        *self.leaves.lock().unwrap_or_else(PoisonError::into_inner) = leaves;
+        self.run.state.send_modify(|state| state.leaves = leaves);
     }
 
     /// [`exit_by`], off the calling task: the exit callbacks may need its
     /// runtime to run. Returns if they cannot.
     pub async fn exit_by(&self, by: ShutdownSignal) -> std::io::Error {
-        self.ends_by(by, Duration::ZERO);
-        #[cfg(unix)]
-        match crate::runtime::task::spawn_blocking(move || exit_by(by)).await {
-            Ok(never) => never,
-            Err(e) => std::io::Error::other(format!("exit callbacks failed: {e}")),
-        }
-        #[cfg(not(unix))]
-        std::future::pending().await
+        self.ends_by(by);
+        exit_off_task(by).await
     }
 }
 
 impl Drop for RunAlone {
     fn drop(&mut self) {
-        let leaves = self
-            .leaves
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        if matches!(leaves, Leaves::Failed) {
-            return;
-        }
-        if self.began_alone {
-            RUNS.send_modify(|runs| {
-                for &sig in self.run.answers {
-                    runs.ends[sig as usize] |= self.run.ends.contains(&sig);
-                }
-            });
-        }
         // Borrowed to the end: an application that begins meanwhile would take
         // what is answered here for its own.
         let held = HELD.borrow();
-        if held.is_held() || matches!(leaves, Leaves::ToNext) {
-            return;
-        }
-        #[cfg(all(unix, tokio_backend))]
-        for &sig in ShutdownSignal::BOTH {
-            if self.run.answers.contains(&sig) || self.run.ends.contains(&sig) {
-                answered(sig).fetch_max(caught::arrivals(sig), Ordering::AcqRel);
+        self.run.state.send_modify(|state| {
+            if held.is_held() {
+                state.leaves = Leaves::ToNext;
+            }
+            if !matches!(state.leaves, Leaves::ToNext) {
+                arrived_are_answered(self.run.answers);
+                arrived_are_answered(self.run.ends);
+            }
+            state.gone = true;
+        });
+    }
+}
+
+impl Run {
+    /// End the process when the run does not, while it is there and after it.
+    async fn watch(self: Arc<Self>) {
+        let mut state = self.state.subscribe();
+        let there = tokio::select! {
+            biased;
+            _ = state.wait_for(|state| state.gone) => None,
+            by = self.end(TAKES_UP) => Some(by),
+            by = alone(|sig| self.not_taken_up(sig)) => Some(by),
+            never = self.drain_not_taken_up() => match never {},
+        };
+        let by = match there {
+            Some(by) => by,
+            None => {
+                let ends = matches!(state.borrow().leaves, Leaves::End(..));
+                if !ends && !ShutdownSignal::BOTH.iter().any(|&sig| self.outlives(sig)) {
+                    return;
+                }
+                tokio::select! {
+                    by = self.end(Duration::ZERO) => by,
+                    by = alone(|sig| self.left(sig)) => by,
+                }
+            }
+        };
+        exit_off_task(by).await;
+    }
+
+    /// Wait until the end of the process that the run has begun is `late`.
+    async fn end(&self, late: Duration) -> ShutdownSignal {
+        let mut state = self.state.subscribe();
+        loop {
+            let leaves = state.borrow_and_update().leaves;
+            let end = async {
+                let Leaves::End(by, at) = leaves else {
+                    return pending().await;
+                };
+                let at = deadline_after(at, late);
+                crate::runtime::task::sleep(at.saturating_duration_since(Instant::now())).await;
+                by
+            };
+            tokio::select! {
+                biased;
+                Ok(()) = state.changed() => {}
+                by = end => return by,
             }
         }
-        if let Leaves::End(by, at) = *leaves {
-            RUNS.send_modify(|runs| runs.ending = Some((by, at)));
+    }
+
+    /// Whether `sig` ends the process whether the run takes it up or not.
+    fn is_its_end(&self, sig: ShutdownSignal) -> bool {
+        self.answers.contains(&sig) && self.ends.contains(&sig)
+    }
+
+    /// Whether it does after the run too.
+    fn outlives(&self, sig: ShutdownSignal) -> bool {
+        self.began_alone && self.is_its_end(sig)
+    }
+
+    /// Wait for a `sig` that the run, which is there, does not take up.
+    async fn not_taken_up(&self, sig: ShutdownSignal) {
+        if !self.is_its_end(sig) {
+            pending::<()>().await;
         }
+        let before = answered(sig).load(Ordering::Acquire);
+        answer(sig, before, turn(TAKES_UP)).await;
+    }
+
+    /// Wait for a `sig` after the run that nobody else answers, or that those
+    /// who should do not.
+    async fn left(&self, sig: ShutdownSignal) {
+        if !self.outlives(sig) {
+            pending::<()>().await;
+        }
+        tokio::select! {
+            () = nobody_answers(sig, |runs| runs.under_way[sig as usize] == 0, CALLERS_TURN) => {}
+            () = nobody_answers(sig, |_| true, TAKES_UP) => {}
+        }
+    }
+
+    /// Begin the drain if the run does not.
+    async fn drain_not_taken_up(&self) -> Infallible {
+        if let Some(drain) = &self.drain {
+            caught::arrived(ShutdownSignal::Terminate, drain.before).await;
+            let at = deadline_from_now(drain.grace);
+            turn(TAKES_UP).await;
+            if self.begin_drain(drain, at) {
+                take_claimed(drain.before);
+            }
+        }
+        pending().await
+    }
+
+    /// Have `drain` end the process `at` that time, unless it or another end
+    /// has begun.
+    fn begin_drain(&self, drain: &Drain, at: Instant) -> bool {
+        let begins = self.state.send_if_modified(|state| {
+            let begins = matches!(state.leaves, Leaves::ToCaller);
+            if begins {
+                state.leaves = Leaves::End(ShutdownSignal::Terminate, at);
+            }
+            begins
+        });
+        if begins {
+            let grace_secs = drain.grace.as_secs();
+            tracing::info!(grace_secs, "SIGTERM received; entering drain mode");
+            (drain.begins)();
+        }
+        begins
+    }
+}
+
+async fn exit_off_task(by: ShutdownSignal) -> std::io::Error {
+    #[cfg(unix)]
+    match crate::runtime::task::spawn_blocking(move || exit_by(by)).await {
+        Ok(never) => never,
+        Err(e) => std::io::Error::other(format!("exit callbacks failed: {e}")),
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = by;
+        std::future::pending().await
     }
 }
 
@@ -505,8 +710,16 @@ impl Drop for RunAlone {
 /// and drops that run: tokio tells every listener of a signal before it fires
 /// the next timer, and the yield lets the caller look.
 async fn callers_turn() {
+    turn(CALLERS_TURN).await;
+}
+
+const CALLERS_TURN: Duration = Duration::from_millis(1);
+
+async fn turn(within: Duration) {
     #[cfg(tokio_backend)]
-    tokio::time::sleep(Duration::from_millis(1)).await;
+    tokio::time::sleep(within).await;
+    #[cfg(not(tokio_backend))]
+    let _ = within;
     crate::runtime::task::yield_now().await;
 }
 
@@ -526,81 +739,22 @@ async fn alone<A: Future<Output = ()>>(answer: impl Fn(ShutdownSignal) -> A) -> 
     }
 }
 
-/// Wait for an arrival of `sig` that is there while `nobody` answers it, and
-/// answer that.
-async fn nobody_answers(sig: ShutdownSignal, nobody: impl Fn(&Runs) -> bool) {
+/// Wait for an arrival of `sig` that no claim is held on and that `nobody`
+/// answers within a turn of `within`, and answer that.
+async fn nobody_answers(sig: ShutdownSignal, nobody: impl Fn(&Runs) -> bool, within: Duration) {
     let mut runs = RUNS.subscribe();
     loop {
         let before = answered(sig).load(Ordering::Acquire);
         caught::arrived(sig, before).await;
-        let _ = runs.wait_for(&nobody).await;
-        callers_turn().await;
         unclaimed(sig).await;
-        if nobody(&RUNS.borrow()) && answered(sig).load(Ordering::Acquire) == before {
+        let _ = runs.wait_for(&nobody).await;
+        turn(within).await;
+        if !is_claimed(sig)
+            && nobody(&RUNS.borrow())
+            && answered(sig).load(Ordering::Acquire) == before
+        {
             return take(sig, before);
         }
-    }
-}
-
-/// The process's own answer, on a thread and a runtime no server's end takes
-/// along.
-#[cfg(all(unix, tokio_backend))]
-mod nobodys {
-    use super::*;
-    use crate::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority};
-    use std::sync::Once;
-
-    pub(super) static BEGUN: Once = Once::new();
-
-    /// Once there is something it alone would answer.
-    pub(super) fn begin_if_owed(runs: &Runs) {
-        let its = |&sig: &ShutdownSignal| {
-            runs.ends[sig as usize] && runs.under_way[sig as usize] == 0 && caught::is_caught(sig)
-        };
-        if runs.ending.is_none() && !ShutdownSignal::BOTH.iter().any(its) {
-            return;
-        }
-        BEGUN.call_once(|| {
-            let thread = MandatoryThread::new("signals", ThreadPriority::Low, StackSizeClass::Big);
-            if thread.try_spawn(answer).is_err() {
-                restore_default_action();
-            }
-        });
-    }
-
-    fn answer() {
-        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        else {
-            return restore_default_action();
-        };
-        let _ = caught::LASTING.set(runtime.handle().clone());
-        let by = runtime.block_on(async {
-            let nobodys = alone(|sig| async move {
-                nobody_answers(sig, |runs| {
-                    runs.ends[sig as usize] && runs.under_way[sig as usize] == 0
-                })
-                .await
-            });
-            tokio::select! {
-                by = ending() => by,
-                by = nobodys => by,
-            }
-        });
-        // Outside the runtime, which an exit callback could not block in.
-        exit_by(by)
-    }
-
-    async fn ending() -> ShutdownSignal {
-        let mut runs = RUNS.subscribe();
-        // Its sender is a static.
-        let _ = runs.wait_for(|runs| runs.ending.is_some()).await;
-        let Some((by, at)) = runs.borrow().ending else {
-            return std::future::pending().await;
-        };
-        tokio::time::sleep_until(at.into()).await;
-        by
     }
 }
 
@@ -648,7 +802,7 @@ mod caught {
     use crate::runtime::sync::Notify;
     use std::future::Future;
     use std::pin::pin;
-    use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::task::{Context, Wake, Waker};
     use tokio::runtime::Handle;
     use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -668,7 +822,8 @@ mod caught {
             /// look when no fresh one could be opened.
             parked: Option<Signal>,
             arrivals: usize,
-            /// Where it was installed, to open more there.
+            /// Where to open more: where it was installed, and once that has
+            /// gone, where a look finds itself.
             runtime: Handle,
         },
     }
@@ -693,13 +848,16 @@ mod caught {
         signal(kind)
     }
 
-    /// The runtime that lasts as long as the process, once there is one.
-    pub(super) static LASTING: OnceLock<Handle> = OnceLock::new();
+    fn open_on(runtime: &Handle, sig: ShutdownSignal) -> Option<Signal> {
+        let _entered = runtime.enter();
+        open(sig).ok()
+    }
 
     /// Catch `sig` from here on, unless the process started with it ignored.
     pub(super) fn install(sig: ShutdownSignal) {
         let mut state = catch(sig);
         if let Catch::Untouched = *state {
+            let _own = crate::server::key_signals::own_action(sig.number());
             if super::disposition(sig.number()) == Some(libc::SIG_IGN) {
                 *state = Catch::Ignored;
             } else if let Ok(stream) = open(sig).inspect_err(
@@ -714,10 +872,6 @@ mod caught {
                 ARRIVED.notify_waiters();
             }
         }
-    }
-
-    pub(super) fn is_caught(sig: ShutdownSignal) -> bool {
-        matches!(*catch(sig), Catch::Installed { .. })
     }
 
     /// Notified when a stream is there to look at, or may have an arrival to
@@ -753,8 +907,10 @@ mod caught {
             // Opened before the look, so that neither misses an arrival. After
             // a parked one, which may be behind it, it could.
             let next = fresh.as_ref().and_then(|_| {
-                let _entered = LASTING.get().unwrap_or(runtime).enter();
-                open(sig).ok()
+                open_on(runtime, sig).or_else(|| {
+                    *runtime = Handle::try_current().ok()?;
+                    open_on(runtime, sig)
+                })
             });
             let Some(mut stream) = fresh.take().or_else(|| parked.take()) else {
                 return *arrivals;
@@ -1264,46 +1420,19 @@ mod tests {
         ends(recv(Terminate), "the next wait").await;
     }
 
-    /// The process answers what a run dropped alone answered and ended it by,
-    /// and nothing else.
     #[epics_macros_rs::epics_test]
-    async fn the_process_answers_after_a_run_dropped_alone_only() {
+    async fn a_server_begun_under_an_application_leaves_a_later_sigterm_to_the_next() {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let ours = || RunAlone::begin(ShutdownSignal::BOTH, ShutdownSignal::BOTH);
-        let begun = || nobodys::BEGUN.is_completed();
-        let application = Application::begin().unwrap();
-        let under_it = ours();
-        drop(application);
-        under_it.catch();
-        drop(under_it);
-        assert!(!begun(), "an application was there first");
-        assert!(is_waiting(&mut pin!(recv(Terminate))).await);
-        drop(server());
-        drop(RunAlone::begin(&[ShutdownSignal::Interrupt], &[Terminate]));
-        assert!(!begun(), "none that ends the process by what it answers");
-        let failed = ours();
-        failed.catch();
-        failed.failed();
-        drop(failed);
-        assert!(!begun(), "it failed");
-        let (first, last) = (ours(), ours());
-        first.over();
-        drop(first);
-        assert!(!begun(), "another is under way");
-        drop(last);
-        assert!(begun());
-    }
-
-    #[epics_macros_rs::epics_test]
-    async fn nothing_answers_a_signal_nobody_caught() {
-        if own_process::rerun_with_env::<&str>(&[]) {
-            return;
-        }
+        server().catch();
+        let application = Application::begin();
         drop(RunAlone::begin(ShutdownSignal::BOTH, ShutdownSignal::BOTH));
-        assert!(!nobodys::BEGUN.is_completed());
-        assert_eq!(disposition(libc::SIGTERM), Some(libc::SIG_DFL));
+        drop(application);
+        sigterm();
+        // absence-window: the process would end by it a few ms after.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ends(async { _ = server().signal().await }, "the next").await;
     }
 
     /// One that ends the process by a signal, and leaves it to nobody but one
@@ -1350,6 +1479,25 @@ mod tests {
         assert!(is_waiting(&mut server).await, "the new claim's");
         drop(second);
         ends(server, "the server").await;
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn the_turn_of_those_that_are_there_comes_after_a_claim_too() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let claim = TerminateClaim::new();
+        let mut left = pin!(nobody_answers(Terminate, |_| true, CALLERS_TURN));
+        sigterm();
+        delivered().await;
+        // A turn that began before the claim went has ended by the last.
+        for _ in 0..3 {
+            assert!(is_waiting(&mut left).await, "the claim's");
+            callers_turn().await;
+        }
+        drop(claim);
+        assert!(is_waiting(&mut left).await, "no turn after the claim");
+        ends(left, "the one left").await;
     }
 
     #[epics_macros_rs::epics_test]

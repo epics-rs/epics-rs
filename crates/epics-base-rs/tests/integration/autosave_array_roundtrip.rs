@@ -41,7 +41,6 @@ async fn a_comma_inside_a_c_array_element_is_not_a_separator() {
             pv_name: "SR:WFS".into(),
             value: value_to_save_str(&value).into(),
             connected: true,
-            array_fprintfs: Vec::new(),
         }],
     )
     .await
@@ -106,7 +105,6 @@ async fn every_element_survives_a_c_format_save_file() {
             pv_name: "SR:WFS".into(),
             value: value_to_save_str(&value).into(),
             connected: true,
-            array_fprintfs: Vec::new(),
         }],
     )
     .await

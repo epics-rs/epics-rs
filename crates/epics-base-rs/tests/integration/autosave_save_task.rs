@@ -162,3 +162,83 @@ async fn methods_due_in_one_pass_save_the_set_once() {
     );
     mgr.shutdown();
 }
+
+/// A save that has fetched its values and waits for a file, until the
+/// returned sender is used or dropped: a FIFO stands where the `.savB` it
+/// checks first would be.
+#[cfg(unix)]
+async fn save_held_at_its_backup(
+    dir: &std::path::Path,
+    db: &Arc<PvDatabase>,
+    method: SaveStrategy,
+) -> (Arc<AutosaveManager>, std::sync::mpsc::Sender<()>) {
+    let fifo = dir.join("task.savB");
+    let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let (opened_tx, opened) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+        let _ = opened_tx.send(());
+        let _ = released.recv();
+        std::fs::remove_file(&fifo).unwrap();
+        drop(writer);
+    });
+    let mut set = config(dir);
+    set.backup.enable_savb = true;
+    let mgr = Arc::new(AutosaveBuilder::new().add_set(set, method).build().await);
+    drop(mgr.clone().start(db.clone()));
+    epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, opened)
+        .await
+        .expect("no save reached its .savB")
+        .unwrap();
+    (mgr, release)
+}
+
+#[cfg(unix)]
+async fn saved_temp(dir: &std::path::Path) -> String {
+    let file = epics_base_rs::server::autosave::save_file::read_save_file(&dir.join("task.sav"))
+        .await
+        .unwrap()
+        .unwrap();
+    file.entries[0].value.to_string()
+}
+
+/// The save in progress does not hold a change made after its fetch, so the
+/// change's event is the next save's.
+#[cfg(unix)]
+#[epics_macros_rs::epics_test]
+async fn a_change_while_the_file_is_written_is_saved_by_the_next_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db().await;
+    let method = SaveStrategy::OnChange {
+        min_interval: Duration::from_millis(20),
+    };
+    let (mgr, release) = save_held_at_its_backup(dir.path(), &db, method).await;
+    caput(&db, "TEMP", 5.0).await;
+    release.send(()).unwrap();
+    assert_eq!(wait_for_saves(&mgr, 1).await, 1);
+    assert_eq!(wait_for_saves(&mgr, 2).await, 2);
+    assert_eq!(saved_temp(dir.path()).await, "5");
+    mgr.shutdown();
+}
+
+/// As a change's: a trigger during the write asks for the values as they
+/// are at the trigger.
+#[cfg(unix)]
+#[epics_macros_rs::epics_test]
+async fn a_trigger_while_the_file_is_written_saves_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db().await;
+    let method = SaveStrategy::Triggered {
+        trigger_pv: "TRIG".into(),
+    };
+    let (mgr, release) = save_held_at_its_backup(dir.path(), &db, method).await;
+    caput(&db, "TEMP", 5.0).await;
+    caput(&db, "TRIG", 1.0).await;
+    release.send(()).unwrap();
+    assert_eq!(wait_for_saves(&mgr, 1).await, 1);
+    assert_eq!(wait_for_saves(&mgr, 2).await, 2);
+    assert_eq!(saved_temp(dir.path()).await, "5");
+    mgr.shutdown();
+}

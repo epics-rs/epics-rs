@@ -200,6 +200,7 @@ impl ChannelSource for Rings {
             updates: self.open(checked.pv_name().as_bytes(), Outbox::Decoded),
             on_start: None,
             rights: RightsChanges::InStream { stale_check: false },
+            judge: None,
         }))
     }
     async fn subscribe_raw(&self, name: &[u8]) -> Option<MonitorStream<RawMonitorEvent>> {

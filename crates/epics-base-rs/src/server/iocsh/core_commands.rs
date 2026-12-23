@@ -634,9 +634,7 @@ fn cmd_epics_env_unset() -> CommandDef {
             // unset variable stays readable through the macro that was
             // shadowing it.
             super::iocsh_env_clear(name);
-            // SAFETY: matches C iocsh behaviour; mutated only from the
-            // single-threaded REPL thread.
-            unsafe { std::env::remove_var(name.to_os_str()?) };
+            crate::runtime::env::unset(name.to_os_str()?);
             Ok(CommandOutcome::Continue)
         },
     )

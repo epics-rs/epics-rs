@@ -23,6 +23,8 @@ Discovery and network
 Access rights
 
 - Field access levels (ASL) come from the `.dbd`, as in C; every field counted as ASL 0. An access file with only `RULE(0,WRITE)` no longer opens ASL 1 fields such as `HOPR`: add `RULE(1,WRITE)` where those puts are wanted.
+- An access rule with an empty `METHOD()` or `AUTHORITY()`, also one that a macro left empty, grants nothing, as in C, and a warning names it; it granted to every client. Name the method, or take the clause out.
+- An `INP` of an access file may name a PV of another IOC, an array, a subscript, `$` or a filter, as in C. Such an input stayed invalid, so its CALC rules never granted: read the file for rules that can hold now. A server without a CA client names each `INP` it cannot open.
 - CA gateway: its own PVs (`quitFlag`, `newAsFlag`, statistics) follow the pvlist's group and level. Without an access file, with a bare `gateway:.* ALLOW`, or with `--read-only`, puts to them are refused: give them a group, as in `gateway:.* ALLOW Operators 1`, that has WRITE in the access file.
 - CA gateway: `gateway.access` and `gateway.command` in the working directory are read by default, as `gateway.pvlist` was, and one that cannot be read stops the start. Start the gateway in a directory without stray files, or name the files.
 - CA gateway: at a reload, a broken or missing access file or pvlist refuses every client until both are good; the good one alone was served. Check both files before you reload.
@@ -31,6 +33,10 @@ Access rights
 - PVA gateway: a host name in a HAG stands for the IPv4 addresses of that host. Give an IPv6 client by its address.
 - PVA gateway: PUTs and RPCs of a client without an account go upstream as `anonymous`, not as the gateway. Where an upstream server grants only the gateway's account, grant the users themselves, or `anonymous`.
 - PVA gateway: `EPICS_PVA_GW_READONLY` takes YES/TRUE/1 and NO/FALSE/0; anything else, empty included, keeps the configured value with a warning, where it made the gateway writable. Write one of the six.
+- QSRV groups: the rights to a group are those to its members, as with pvxs, and no longer what the `DEFAULT` access group says. A client that may not read one member it would be shown gets no group at all, where it got every value; the console names the member. Give those clients READ on that record, or take the member out of the group.
+- QSRV groups: a put needs WRITE on the members it writes and on no others. `proc` members are processed by every put to the group, without a check of their records, as with pvxs: a `DEFAULT` without WRITE no longer prevents it. Take a `proc` member out of a group whose clients must not process that record.
+- QSRV programs with an `AccessControl` of their own: it is asked about the member records and never about a group's name, so one that guarded a group by its name no longer does. Refuse the members instead. If its answers change while the IOC runs, call `set_access_control` again.
+- PVA server and QSRV: an open monitor of a record or a group ends with an error when its client loses the right to read, by `asInit`, a put to `ASG` or a rule's `INP`; it went on.
 
 TLS
 
@@ -50,6 +56,11 @@ Start and stop
 - CA gateway `--supervised`: `quitFlag` ends the gateway and the supervisor starts the next one; `quitServerFlag`, SIGINT or SIGTERM end both. Change scripts that stop a supervised gateway with `quitFlag`.
 - dual-gateway-rs: an unknown or misspelt key in the TOML file stops the start. Correct it; the message names it.
 
+Autosave
+
+- Every set saves under the path of the last `set_savefile_path`, as in C, and no longer under the path that stood before its `create_*_set`. Where a script sets two paths, keep one and name the subfolder with `set_savefile_name`; otherwise a set's saves go where its restore line does not look.
+- Backups are named after the whole name of the save file, as in C: `auto.positionsB` and `auto.positions0`, where 0.38.2 wrote `auto.savB` and `auto.sav0`. Files named `*.sav` keep their names. A boot still finds the old backups if no other save file in the folder can have written them, but not on RTEMS. Change scripts that copy or delete backups.
+
 Puts
 
 - CA client and caput-rs: text that is no number is refused for a numeric PV, where 0 was stored and success reported; a number that does not fit the PV's CA type (3e9 to a LONG) is refused, where another number was stored. Scripts that relied on either must send a value that fits.
@@ -59,6 +70,11 @@ Puts
 - CA gateway: a plain put that the IOC refuses, such as a word to a numeric PV, is a line in the gateway's log and no error at the client, as with the C gateway. Use `caput -c` where the client has to know.
 - PVs a program serves without a record keep their type on every put, and refuse a value that does not convert. Programs that changed the type with a put call `PvDatabase::reopen_simple_pv`.
 - asyn record, `asynOctetCmdResponse` and `asynOctetWriteRead`: in a text sent to the device or a terminator, an unknown escape such as `\q`, or a backslash at the end of the text, loses its backslash, as in C. Write `\\` for a backslash the device needs.
+
+QSRV groups
+
+- A group that several records or files define is put together key by key, and the last value of a key wins, files after records, as with pvxs; the first definition of a member won. Look for members defined twice.
+- An `any` member on `VAL` of an lsi, lso or printf is a string; it was an array of bytes. Change clients that decode the bytes.
 
 Command lines
 
@@ -78,20 +94,27 @@ Command lines
 - Database: `CommonText`'s `flnk`, `inp`, `out`, `tsel` and `sdis` are methods and only read, and `RecordInstance::install_link_cache` is removed: change a link with a put to its field. `DbLink::new` takes the field's `LinkFieldType`.
 - Database: `IocBuilder::build` opens every link, as `iocInit` does. A link set registered after it no longer serves a link the build refused: give it to `register_link_type`. `PvDatabase::initialize_link_locality` opens only links no build opened.
 - Database: `ProcessCompletion::Async` holds a `PutCallback`, awaited as the receiver was; `DeferredNotify` and `DeferredNotifyPut` hold `notify` in place of `completion`. `PvDatabase::cancel_unanswerable_notify` is removed: dropping the `PutCallback` cancels the put, also one from `put_record_field_from_ca` that waits in a record's queue. A caller that does not wait uses `put_record_field_from_ca_no_notify`.
+- Database: `ioc_app::take_group_load_requests` returns `GroupFile`s, each the request with its opened file; `GroupFile::read` gives the text.
 - Access security: `InpEvent` gains `Pva { reading, number }`.
+- Access security: `AccessRule::method` and `authority` are a `CredentialClause`, and `inp_link_target` is removed.
 - libcom: needs tokio 1.54 or later: `cargo update -p tokio`.
 - PVA data: `encode_pv_request_value`, `EncodePvRequest::encode_pv_request`, `encode_pv_field`, `encode_pv_field_with_bitset` and `RawPvRequest::encode` return a `Result`. `pvdata::encode::TypeCache` is a struct, and `CachedType` has no `height` and `nodes`. `ValueDescMismatch` gains `UntypedAny`.
 - PVA server: `SharedPV::on_put` handlers take a marked `pvdata::Value`: post it with `post_value`. `attach_channel` and `detach_channel` take a `ChannelControl`. After `SharedPV::close` a monitor is told Disconnected and connects again, where it was told Finished; `SharedSource::remove` disconnects clients.
 - PVA server: `ChannelSource::resolve_owner` returns `Option<ChannelOwner>`, `ChannelSource::put_value` of a PV that cannot be read gets only the fields sent, and `service::Args::get_named_or` returns a `Result`. `MonitorControlOp::note_consumed` is deprecated.
+- PVA server: `SubscriptionSeed` gains `judge`, who says whether a client may still read an open monitor. `None` asks `revalidate_read` by the name, as before; a source that can put something else under a name gives a `ReadJudge`. A source that wraps another and refuses reads by its own changeable rule asks both in the judge it passes on.
 - PVA server and client: `ignore_addrs`, `server_ignore_addr_list`, `server_ignore_addr_list_opt` and `udp::run_udp_responder_with_config` take a `config::Endpoint`. `Endpoint` gains `scoped` and `scoped_addr`, and its `mcast_iface_v4`, `mcast_iface_v6`, `IfaceMap::index_of` and `address_of_v4` return an `io::Result`; `Iface::v6` is a `Vec<Ipv6Addr>`. `Endpoint::iface` holds the address where the interface was given by address, not its name.
 - PVA TLS: `TlsClientConfig` and `TlsServerConfig` gain `trust_roots`, `PvaServerConfig` gains `shared_tls`, `TlsConfigError` gains `OutOfDate`; `peer_credentials` replaces `x509_credentials_from_chain` and its `_with_roots` form.
 - PVA TLS: `TlsConfigError` gains `NoRootCa`.
 - PVA gateway: `ChannelCache::lookup_with_request`, `subscribe` and `subscribe_raw` take an `Option<&PvRequest>`, and `ChannelContext::pv_request` is an `Option<PvRequest>`. `PvListSyntax` gains `channel_modifiers`.
 - CA gateway: a PV put into `GatewayServer::shadow_database()` under the statistics prefix is no longer served.
+- CA gateway: SIGTERM or SIGINT ends the process once the gateway has stopped, and `GatewayServer::run` does not return, as it did at SIGINT; a program with work to do after the gateway runs `GatewayServer::run_to_end`, which returns.
 - QSRV: `RecordPutKind::decide` takes no descriptor.
+- QSRV: `group_config::merge_group_defs` is removed: load the sources through `BridgeProvider`.
+- QSRV: `GroupMonitor::poll` returns `None` and ends the monitor when its client may no longer read a member.
 - pvalink: `PvaLink`'s writes, `PvaLinkRegistry::attach_link` and `detach_link`, and `PvaLink::scan_forward` take the `LinkSerial` of the link that asks, `put_out_*` its `LinkRef`; `ChannelLink` gains `link`, `PvaLinkError` gains `Removed`.
 - pvalink: `PvaLinkResolver::open_link_for_record`, `open_json_link_for_record`, `open_out_link` and `open_json_out_link` take the `LinkRef` of the link they attach.
 - pvalink: PVA links start to receive when the IOC is built. For a `PvDatabase` that neither `IocBuilder` nor `IocApplication` built, call `LinkSet::ioc_built` on the resolver `install_pvalink_resolver` returns.
+- autosave: `AutosaveStartupConfig::save_file_path` and `status_prefix` are removed: use `set_save_file_path` and `set_status_prefix` of its `settings`. `SaveEntry::array_fprintfs` is removed: leave the field out. `save_file::save_text` is removed: `value_to_save_str` returns its text.
 - procserv: `ChildSpec::args` and `ChildConfig::args` are `Vec<OsString>`; `ProcServError::ListenerBind` has `role`, `endpoint` and `source`; `sidecar::LogFile::new` takes the `LoggingConfig` and replaces `open`, `reopen` is no longer async, and `write_chunk` takes `&mut self`; `WelcomeCtx` has `log` in place of `log_path`, `info_message1` takes an `Option<LogLine>`, and `daemon::fork_and_go` returns a `Launcher` for `ProcServ::with_launcher`.
 
 ### Fixed
@@ -110,11 +133,21 @@ Command lines
 - IOC and gateways: a SIGTERM that arrives while another wait begins is no longer missed.
 - IOC: SIGTERM and SIGINT run the exit callbacks to their end, with autosave stopped in order; no further line of `st.cmd` runs after one. A terminal or log pipe that is gone no longer ends a thread of the CA server or softioc-rs that writes a message, and softioc-rs shows warnings and errors on the console.
 - IOC, gateways and servers go on when their terminal is gone: saveData stopped saving scans after the first file it could not write.
-- Programs that run several IOCs or servers, one after the other: a server started after an IOC ends on a signal of its own, and a second IOC beside a running one is refused and leaves that one alone; it ran its exit callbacks. A signal between two runs ends the next one.
+- Programs that run several IOCs or servers, one after the other: a server started after an IOC ends on a signal of its own, and a second IOC beside a running one is refused and leaves that one alone; it ran its exit callbacks. A signal between two runs ends the next one, or the process at once if a CA server has run before without an IOC. A SIGTERM or SIGINT also ends a program that holds the future of `CaServer::run` or of a gateway's run without polling it, 3 s after the signal (a gateway about 6 s) or 3 s after the end of a drain, also when the program has already taken that signal itself.
 - iocsh: of several lines pasted at the prompt, or typed while a command runs, every one is run; only the first was.
 - saveData: it reads its file system, directory and base name, which it took for empty, so that it saved no scan. An extra PV that is an array of characters is saved whole.
 - saveData: an extra PV that is an array of strings is saved with its first string; it was saved empty.
 - autosave: a name that ends at its dot, such as `xxx:saveData_fileSystem.$`, is restored; nothing was, and the next save wrote empty values over the `.sav` file.
+- autosave: a write or an fsync that fails, as on a full disk, no longer replaces the last good save, request or `asVerify` file; the save is tried again.
+- autosave: a change or a trigger that comes while a set is being saved is in the next save; it was lost until the PV changed again.
+- autosave: a `.sav` the IOC may write in a folder closed to new files is saved; it never was. One that is a symbolic link stays a link and its target is written; another account's link in a folder like `/tmp` is refused, as in C. A replaced file keeps its owner, group, mode and access list.
+- autosave: a link at the name of a save file's temporary copy is removed and not followed. Whoever could write in the save folder could have an IOC run by root overwrite any file with it.
+- autosave: on RTEMS every save replaces the `.sav` and `.savB`; each was written once and never again.
+- autosave: a request file's `file sub.req P=$(P) R=$(R)`, with blanks between the macros or one pair of quotes round them, gives them to the included file; none of its PVs was saved.
+- autosave: `set_savefile_path` and `save_restoreSet_status_prefix` may follow the `create_*_set` lines, as in C.
+- autosave: the console names the file, the line and the text that is not read, when a request file does not end with a newline or a line is longer than 198 bytes. As in C, that PV is not saved; nothing said so. End the file with a newline.
+- autosave: on RTEMS, where folders cannot be listed, the config menu reports that and fails; it showed an empty list.
+- caputlog-rs: a record behind the log PV that runs `caPutJsonLogInit` no longer stops the logger and itself for good.
 - asyn: a waveform of UCHAR sends its bytes to the device; it sent the text `[65, 66, ...]`.
 - asyn: `\x02` in AOUT, OEOS or IEOS of an asyn record, or in the command of `asynOctetCmdResponse` and `asynOctetWriteRead`, is the byte 2, as in C; it was taken as four characters.
 - mqtt: an IOC that ends while it is connecting to its broker sends the DISCONNECT too, so the broker does not take it for lost. If the broker does not answer, the exit takes up to half a second longer for each port.
@@ -140,6 +173,17 @@ Command lines
 - PVA client with TLS required: pvxs servers are found by UDP search.
 - PVA TLS: a renewed certificate may follow the expired one in a PEM keychain. It takes the place of an expired one if it is valid now, is made for the same use, and comes from a root CA in the file or from the same issuer; the server fell back to plaintext.
 - QSRV: a put of an enum index above 65535 is refused, not cut to another state. A put of the alarm alone processes the record and leaves VAL as it is.
+- QSRV: a get, monitor or put of a group whose members allow it is no longer refused because `DEFAULT` does not.
+- QSRV: a tag or a group file that adds only `+trigger` or `+putorder` to a member defined elsewhere takes effect; it was ignored, and puts to that member were refused. A group with a value of the wrong type is served without that value, which a message names; the whole group was missing.
+- QSRV: `*` in a `+trigger` list, as in `"*,b"`, stands for every field; it was looked up as a field's name.
+- QSRV: a group with an `any`, `meta` or `proc` member on an input or output link, such as `X.INP`, is served; the whole group was missing. A put to that link through the group is refused.
+- QSRV: an `any` member on a string field with `$`, such as `X.DESC$`, carries the whole text as bytes; it carried the first character.
+- QSRV: a group monitor no longer grows the IOC without limit while one of its members has not delivered a value, as behind a closed `sync` filter.
+- QSRV: a field that changes while its group cannot be read reaches the group's monitors with the next update; it stayed old until it changed again.
+- QSRV: a group monitor whose client loses the right to read a member and gets it back at once has the last value; it could stay on the old one until a member changed again.
+- QSRV: a get of an atomic group no longer stops for good, and every client of the group's records with it, when the program leads a member's name to another record meanwhile, with `PvDatabase::remove_record` and `add_alias`.
+- QSRV: `dbLoadGroup` with a relative name finds its file although a `cd` follows before `iocInit`.
+- QSRV: a group file with a character that is not UTF-8 in a comment, such as a Latin-1 `µ`, is loaded; it was skipped. Anywhere else such a character still skips the file, and the message now names the line.
 - pvalink: a put to one field no longer writes its neighbours; a put made before the channel is up, or with `retry` over a disconnect, is sent when it is; a value the server has confirmed is not sent again over a later one; a forward link fires once.
 - Database: a record's links are opened, checked and removed as in C when their text changes, calc's inputs included. `transform` sees a value that its own outputs write back: optics' `2slit.db` did not move its blades after a size put. A database with such a loop may show other values at start than under 0.38.2, as C does: in optics' `SGM.db`, the wavelength and the grating angle are no longer 0.
 - Database: puts through CA links go out in the order the records made them, as in C; a setpoint and a start command to two records could arrive the other way round. A put to a record of the same IOC holds back the puts through CA links behind it while that record is busy or processes, as in C, but not while the record waits for its device.
@@ -150,10 +194,17 @@ Command lines
 - Database: a CHAR or UCHAR read through a CA link is signed, as in C: 200 reads as -56, where 0.38.2 read 200. Clients such as caget-rs and the gateway read it as before.
 - scalcout: `INAA`..`INLL` read a CHAR or UCHAR waveform of more than one element as text also when it holds one character: "h" over a CA link gave "104", and over a DB link a UCHAR gave nothing. One of NELM 1 still reads as its number, as in C.
 - Plain PVs without a record: two clients' puts to different fields of one PV no longer undo each other.
+- Access security: a client's rights under a name end when the record, alias or PV behind it is replaced; it kept the write access it had to the one before.
+- Database: `record("#","AL")` and `dbDeleteRecord AL` delete an alias, as in C. They did nothing, and a later `record(ai,"AL")` wrote its fields into the record behind the alias.
+- PVA server and QSRV: when an alias is deleted, the channels opened by it end, and so do those of a group when the record or alias of a member goes; a put that runs is answered first, also when it fails. Their monitors stayed on the old record while a put reached the new one. A group with a member that is gone answers no search until the name finds a record again.
+- iocsh: `dbLoadTemplate` keeps the quotes in a row's value, so a JSON link with strings in it loads; that row and all rows after it failed.
+- iocsh: `epicsEnvSet` with an empty name, or one with `=`, prints an error as in C and the script goes on; it ended the IOC. `iocshRun` uses its macros. ^C and ^\ while `system` runs a command end that command and not the IOC. On Windows, quotes in the line reach the command: `system 'dir "C:\Program Files"'`.
+- Sequencer programs and `DbChannel`: `get_i16` of a wider integer keeps its low 16 bits, as in C; 70000 and a USHORT of 0x8001 both gave 32767.
 - caputlog-rs and libcom: put log lines keep their order when the log is started anew, and a `scanOnce` request made while the worker stops is no longer lost.
 - Tools: camonitor-rs prints a PV's lines in order (tokio backend); a closed stdout ends a tool without a panic; values that are not UTF-8, hexadecimal indexes and rounded times print as in C. `softioc-rs -d=x.db` means what it does in C.
 - procserv-rs: `--oneshot`, `^T` and the hold-off follow one rule; a child has 0.5 s to act on `--killsig` before SIGKILL; `unix:` socket permissions are as in C; the TCP port is free after a restart although a grandchild lives; a terminal that does not read no longer stops the child's output; SIGHUP reopens the log file; the pid file is written once signals are handled.
 - ad-plugins: SWMR frames go to the dataset their `destination` names.
+- areaDetector: as the IOC ends, the plugins write the frames still queued and the open files are closed; an HDF5 stream file could not be opened. The frames have up to 10 s and the files 20 s more; what is dropped then is printed with the plugin's name and the number of arrays.
 
 ### New
 
@@ -166,14 +217,16 @@ Command lines
 - CA server: `CaServer::run_without_signals`, for a program that answers SIGTERM and SIGINT itself.
 - CA: `CaClient::shutdown_bound`, `GatewayServer::shutdown_bound` and `DnsUpdater::shutdown`.
 - Database: `PvDatabase::reopen_simple_pv` and `set_whole_name_resolver`.
+- PVA server: `server::Openings` and `PvDatabase::find_opening`, with which a source of your own ends a channel with the name it was opened by.
 - iocsh: `pvxsi`.
-- libcom: `iface_indexes`, `Getopt::options` and `install_console_subscriber_from`.
+- libcom: `iface_indexes`, `runtime::env::unset`, `Getopt::options` and `install_console_subscriber_from`.
 
 ### Performance
 
 - PVA: a structure or structure array whose members are in their type's order is written in one walk, a third less work for a structure array; a put or get that needs no wait takes about 1,170 instructions less.
 - CA server: UDP searches are read on a thread of their own, so a search storm takes no time from open circuits.
-- QSRV: a put takes about 4 % fewer instructions than before, and a group put as many, with the checks this release adds.
+- PVA: a live monitor takes 5.6 KB in a client, where it took 7.1 KB, and 26.6 KB in the gateway, where it took 28.9 KB.
+- QSRV: a put takes about 4 % fewer instructions than before, a group get 2 to 6 % fewer, and a group put that writes one member as many; one that writes them all takes 3 to 4 % more for 4 members and about 6 % more for 20, mostly to match each value sent to its member. Under an access file a group put that writes one member takes 6 to 11 % fewer.
 - CA gateway: a search takes about 7 % fewer instructions than before and a connect about 13 % more, for the limits against floods.
 
 ### Records

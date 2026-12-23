@@ -515,6 +515,32 @@ record(calc, "D:Z") { field(INPA, "D:MID") field(CALC, "A") }
     );
 }
 
+/// The same through the alias alone: what reached the record by it no longer
+/// does, by either kind of link, and the record stays.
+#[epics_macros_rs::epics_test]
+async fn deleting_an_alias_splits_what_linked_through_it() {
+    let db = ioc(r#"
+record(calc, "E:A") { field(FLNK, "E:ALT") field(CALC, "1") }
+record(calc, "E:B") { field(CALC, "VAL+1") alias("E:ALT") }
+record(calc, "E:C") { field(INPA, "E:ALT PP") field(CALC, "A") }
+"#)
+    .await;
+    assert_eq!(partition(&db).0.len(), 1, "the alias joins all three");
+    let runs = || db.get_pv("E:B").unwrap();
+    db.process_record("E:A").await.unwrap();
+    db.process_record("E:C").await.unwrap();
+    assert_eq!(runs(), EpicsValue::Double(2.0));
+
+    assert!(db.remove_record("E:ALT").await);
+
+    assert_eq!(partition(&db).0.len(), 3, "each is alone again");
+    db.process_record("E:A").await.unwrap();
+    let _ = db.process_record("E:C").await;
+    assert_eq!(runs(), EpicsValue::Double(2.0));
+    db.process_record("E:B").await.unwrap();
+    assert_eq!(runs(), EpicsValue::Double(3.0));
+}
+
 /// Bypass regression — a record created after `iocInit` gets a set of its own
 /// and merges through its links, in both directions.
 #[epics_macros_rs::epics_test]

@@ -162,7 +162,7 @@ mod demo_db {
     /// fragment naming the same group — the pvxs merge pattern, one field per
     /// group field name — and every `+channel` is record-relative, because
     /// info-group channels are prefixed with `"{record}."` unconditionally
-    /// (`parse_info_group`, groupconfigprocessor.cpp:810-818).
+    /// (groupconfigprocessor.cpp:810-818).
     ///
     /// `+putorder` on all three members is what makes the group putable; its
     /// value is the order an atomic PUT drives the backing records in.
@@ -1352,10 +1352,24 @@ mod tests {
         );
     }
 
+    /// The groups the `Q:group` tags of `recs` define.
+    fn info_groups(
+        recs: &[epics_base_rs::server::db_loader::DbRecordDef],
+    ) -> std::collections::HashMap<String, epics_bridge_rs::qsrv::GroupPvDef> {
+        let db = epics_base_rs::server::database::PvDatabase::new();
+        let provider = epics_bridge_rs::qsrv::BridgeProvider::new(std::sync::Arc::new(db));
+        let failed = provider.load_info_groups(recs.iter().filter_map(|rec| {
+            let (_, json) = rec.info_tags.iter().find(|(k, _)| k == "Q:group")?;
+            Some((rec.name.as_bytes(), json.as_str()))
+        }));
+        assert!(failed.is_empty(), "{failed:?}");
+        provider.groups()
+    }
+
     /// The built-in database really does define the group it advertises.
     ///
     /// Every other guard here reads source text; this one runs the same two
-    /// parsers the target runs — `parse_db`, then `parse_info_group` on each
+    /// parsers the target runs — `parse_db`, then `load_info_group` on each
     /// record's `Q:group` tag, merged the way `load_qsrv_groups` merges them.
     /// A misplaced brace or a `+channel` that names a field the record does
     /// not have costs a full cross-build, image copy and qemu boot to notice,
@@ -1363,7 +1377,6 @@ mod tests {
     /// never defined is simply a name no client can find.
     #[test]
     fn the_demo_database_defines_a_putable_group() {
-        use epics_bridge_rs::qsrv::group_config::{merge_group_defs, parse_info_group};
         use std::collections::HashMap;
 
         let recs =
@@ -1373,21 +1386,7 @@ mod tests {
         // records moved to `STAGE5_PROBE_DB`, behind `bringup-probes`.
         assert_eq!(recs.len(), 3, "the three group members, nothing else");
 
-        let mut groups: HashMap<String, epics_bridge_rs::qsrv::GroupPvDef> = HashMap::new();
-        for rec in &recs {
-            let Some(json) = rec
-                .info_tags
-                .iter()
-                .find(|(k, _)| k == "Q:group")
-                .map(|(_, v)| v.clone())
-            else {
-                continue;
-            };
-            let defs = parse_info_group(&rec.name, &json)
-                .unwrap_or_else(|e| panic!("record {}: {e}", rec.name));
-            merge_group_defs(&mut groups, defs);
-        }
-
+        let groups = info_groups(&recs);
         assert_eq!(groups.len(), 1, "all three fragments name one group");
         let grp = groups.get("RTEMS:PVA:GRP").expect("the demo group");
         assert_eq!(grp.struct_id.as_deref(), Some("rtems:demo/Group:1.0"));
@@ -1539,7 +1538,6 @@ mod tests {
     #[cfg(feature = "bringup-probes")]
     #[test]
     fn the_load_probe_defines_the_twenty_member_group() {
-        use epics_bridge_rs::qsrv::group_config::{merge_group_defs, parse_info_group};
         use std::collections::HashMap;
 
         let src = crate::demo_db::qsrv_load_probe_db();
@@ -1547,21 +1545,7 @@ mod tests {
             .expect("the load-probe database must parse");
         assert_eq!(recs.len(), 21, "the victim plus twenty group members");
 
-        let mut groups: HashMap<String, epics_bridge_rs::qsrv::GroupPvDef> = HashMap::new();
-        for rec in &recs {
-            let Some(json) = rec
-                .info_tags
-                .iter()
-                .find(|(k, _)| k == "Q:group")
-                .map(|(_, v)| v.clone())
-            else {
-                continue;
-            };
-            let defs = parse_info_group(&rec.name, &json)
-                .unwrap_or_else(|e| panic!("record {}: {e}", rec.name));
-            merge_group_defs(&mut groups, defs);
-        }
-
+        let groups = info_groups(&recs);
         assert_eq!(groups.len(), 1, "twenty fragments name one group");
         let grp = groups.get("RTEMS:PVA:BIG").expect("the load-probe group");
         assert_eq!(grp.struct_id.as_deref(), Some("rtems:demo/Big:1.0"));

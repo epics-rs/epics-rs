@@ -130,16 +130,17 @@ async fn the_first_slot_is_the_missing_or_oldest_one() {
 /// A copy that cannot be made is written instead from the values the last
 /// save fetched, which C's channels hold; nothing is fetched
 /// (save_restore.c:2192-2207).
+#[cfg(unix)]
 #[epics_macros_rs::epics_test]
 async fn a_failed_copy_writes_the_slot_from_the_last_fetch() {
     let dir = tempfile::tempdir().unwrap();
     let db = db().await;
     let set = set(dir.path()).await;
     set.save_once(&db).await.unwrap();
-    // The copy is published through `s.sav0.tmp`.
-    let tmp = dir.path().join("s.sav0.tmp");
-    std::fs::create_dir(&tmp).unwrap();
-    std::fs::write(tmp.join("x"), "").unwrap();
+    // A directory opens as a file does, and does not read as one.
+    let sav = dir.path().join("s.sav");
+    std::fs::remove_file(&sav).unwrap();
+    std::fs::create_dir(&sav).unwrap();
     put(&db, 7.0).await;
     set.do_seq(&db).await;
     assert_eq!(value(&dir.path().join("s.sav0")).await, 1.0);
@@ -262,4 +263,27 @@ async fn a_zero_sequence_count_wraps_the_slot() {
     settings.set_num_seq_files(0);
     set.do_seq(&db).await;
     assert!(dir.path().join("s.sav0").exists());
+}
+
+/// Every name is the save file's whole name and more, so two that differ
+/// after a dot only keep files of their own.
+#[epics_macros_rs::epics_test]
+async fn two_sets_of_one_stem_share_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db().await;
+    for (name, v) in [("s.x", 2.0), ("s.y", 3.0), ("s", 4.0)] {
+        let mut config = config(dir.path());
+        config.save_path = dir.path().join(name);
+        let set = SaveSet::new(config).await.unwrap();
+        put(&db, v).await;
+        set.save_once(&db).await.unwrap();
+        set.do_seq(&db).await;
+    }
+    for (name, v) in [("s.x", 2.0), ("s.y", 3.0), ("s", 4.0)] {
+        for suffix in ["", "B", "0"] {
+            let file = dir.path().join(format!("{name}{suffix}"));
+            assert_eq!(value(&file).await, v, "{}", file.display());
+        }
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 9);
 }

@@ -119,19 +119,6 @@ struct Args {
     #[arg(long = "tls-client-ca", value_name = "PEM_FILE")]
     tls_client_ca: Option<String>,
 
-    /// Announce this IOC via mDNS as `<INSTANCE>._epics-ca._tcp.local.`
-    /// so clients on the same LAN can discover it without manual
-    /// `EPICS_CA_ADDR_LIST` configuration. Requires building with
-    /// --features discovery; otherwise the flag is rejected.
-    #[arg(long = "mdns", value_name = "INSTANCE")]
-    mdns: Option<String>,
-
-    /// Repeatable: extra TXT key=value pair attached to the mDNS
-    /// announce. Use for site metadata like `version=4.13` or
-    /// `asg=BEAM`. Ignored unless --mdns is set.
-    #[arg(long = "mdns-txt", value_name = "KEY=VALUE")]
-    mdns_txt: Vec<String>,
-
     /// RFC 2136 Dynamic DNS UPDATE: address of the authoritative DNS
     /// server (e.g. `10.0.0.1:53`). When all of --dns-update-server,
     /// --dns-update-zone, and --dns-update-instance are set, the IOC
@@ -1179,8 +1166,6 @@ struct ServerOptions {
     port: Option<u16>,
     #[cfg(feature = "experimental-rust-tls")]
     tls: Option<epics_ca_rs::tls::TlsConfig>,
-    mdns: Option<String>,
-    mdns_txt: Vec<(String, String)>,
     #[cfg(feature = "discovery-dns-update")]
     dns_update: Option<epics_ca_rs::discovery::DnsRegistration>,
 }
@@ -1221,22 +1206,6 @@ impl ServerOptions {
             return Err(epics_base_rs::error::CaError::InvalidValue(
                 "TLS flags require building with --features experimental-rust-tls".into(),
             ));
-        }
-
-        // mDNS announce. The discovery feature is required to actually
-        // emit packets; without it we keep the field for diagnostics and
-        // the server logs a warning at startup.
-        let mut mdns_txt = Vec::new();
-        if args.mdns.is_some() {
-            for kv in &args.mdns_txt {
-                if let Some((k, v)) = kv.split_once('=') {
-                    mdns_txt.push((k.to_string(), v.to_string()));
-                } else {
-                    epics_libcom_rs::stderr_println!(
-                        "warning: --mdns-txt expects KEY=VALUE, got {kv:?}; skipping"
-                    );
-                }
-            }
         }
 
         // RFC 2136 Dynamic DNS UPDATE registration.
@@ -1325,8 +1294,6 @@ impl ServerOptions {
             port: args.port,
             #[cfg(feature = "experimental-rust-tls")]
             tls,
-            mdns: args.mdns.clone(),
-            mdns_txt,
             #[cfg(feature = "discovery-dns-update")]
             dns_update,
         })
@@ -1347,12 +1314,6 @@ impl ServerOptions {
         #[cfg(feature = "experimental-rust-tls")]
         if let Some(tls) = self.tls {
             builder = builder.with_tls(tls);
-        }
-        if let Some(ref instance) = self.mdns {
-            builder = builder.announce_mdns(instance);
-            for (k, v) in &self.mdns_txt {
-                builder = builder.announce_txt(k, v);
-            }
         }
         #[cfg(feature = "discovery-dns-update")]
         if let Some(reg) = self.dns_update {
@@ -1702,27 +1663,38 @@ mod tests {
 
     #[cfg(tokio_backend)]
     /// The server-side options reach the same struct whichever route
-    /// builds the database, so a `--mdns` beside an `st.cmd` is carried
-    /// rather than refused by name.
+    /// builds the database, so one beside an `st.cmd` is carried rather than
+    /// refused by name.
     #[test]
     fn the_server_options_survive_a_startup_script() {
         let opts = ServerOptions::from_args(
+            &Args::from_argv(["softioc", "--port", "0", "st.cmd"]).unwrap(),
+        )
+        .expect("well-formed argv");
+        assert_eq!(opts.port, Some(0));
+    }
+
+    #[cfg(all(feature = "discovery-dns-update", tokio_backend))]
+    #[test]
+    fn the_dns_update_options_survive_a_startup_script() {
+        let opts = ServerOptions::from_args(
             &Args::from_argv([
                 "softioc",
-                "--mdns",
+                "--dns-update-server",
+                "127.0.0.1:53",
+                "--dns-update-zone",
+                "facility.local.",
+                "--dns-update-instance",
                 "inst",
-                "--mdns-txt",
-                "a=b",
-                "--port",
-                "0",
                 "st.cmd",
             ])
             .unwrap(),
         )
         .expect("well-formed argv");
-        assert_eq!(opts.mdns.as_deref(), Some("inst"));
-        assert_eq!(opts.mdns_txt, [("a".to_string(), "b".to_string())]);
-        assert_eq!(opts.port, Some(0));
+        let registration = opts.dns_update.expect("carried beside the script");
+        assert_eq!(registration.server.to_string(), "127.0.0.1:53");
+        assert_eq!(registration.zone, "facility.local.");
+        assert_eq!(registration.instance, "inst");
     }
 
     #[cfg(tokio_backend)]

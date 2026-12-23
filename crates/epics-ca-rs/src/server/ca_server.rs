@@ -47,13 +47,6 @@ pub struct CaServerBuilder {
     /// before the CA handshake runs.
     #[cfg(feature = "experimental-rust-tls")]
     tls: Option<crate::tls::TlsConfig>,
-    /// Optional mDNS instance name for service discovery. When set
-    /// (and `discovery` feature is enabled), the server announces
-    /// itself as `<instance>._epics-ca._tcp.local.` on the link-local
-    /// segment.
-    mdns_instance: Option<String>,
-    /// Extra TXT key=value pairs attached to the mDNS announce.
-    mdns_txt: Vec<(String, String)>,
     /// Optional RFC 2136 Dynamic DNS UPDATE registration.
     #[cfg(feature = "discovery-dns-update")]
     dns_update: Option<crate::discovery::DnsRegistration>,
@@ -100,9 +93,9 @@ impl RsrvSockets {
 /// records, run its `st.cmd` against them and only then hand the finished
 /// database to a server. This port expressed that as a second CONSTRUCTOR
 /// rather than a second SOURCE: `CaServer::from_parts` wrote its own
-/// `CaServer` literal, which is why TLS, mDNS and DNS-UPDATE were absent
-/// from it — not by decision, but because that literal never mentioned them
-/// — and why `softioc-rs` had to refuse those flags by name as soon as a
+/// `CaServer` literal, which is why TLS and DNS-UPDATE were absent from it
+/// — not by decision, but because that literal never mentioned them — and
+/// why `softioc-rs` had to refuse those flags by name as soon as a
 /// startup script was given. Absent from the builder, the database is built
 /// from the builder's own [`ioc_builder::IocBuilder`] instead; either way
 /// there is one constructor, so a server option cannot go missing on one
@@ -126,8 +119,6 @@ impl CaServerBuilder {
             acf_path: None,
             #[cfg(feature = "experimental-rust-tls")]
             tls: None,
-            mdns_instance: None,
-            mdns_txt: Vec::new(),
             #[cfg(feature = "discovery-dns-update")]
             dns_update: None,
             // Resolved in `build`, not here: constructing the logger starts
@@ -166,22 +157,6 @@ impl CaServerBuilder {
     /// `Option::is_some()` check per event when omitted.
     pub fn audit(mut self, logger: crate::audit::AuditLogger) -> Self {
         self.audit = Some(logger);
-        self
-    }
-
-    /// Announce this IOC via mDNS as
-    /// `<instance>._epics-ca._tcp.local.`. Requires the `discovery`
-    /// cargo feature; without it the call still compiles but emits a
-    /// warning at startup and announces nothing.
-    pub fn announce_mdns(mut self, instance: impl Into<String>) -> Self {
-        self.mdns_instance = Some(instance.into());
-        self
-    }
-
-    /// Attach a key=value pair to the mDNS announce TXT record.
-    /// Useful for site-wide metadata: `version`, `asg`, `owner`.
-    pub fn announce_txt(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.mdns_txt.push((key.into(), value.into()));
         self
     }
 
@@ -396,8 +371,6 @@ impl CaServerBuilder {
             tls,
             #[cfg(feature = "experimental-rust-tls")]
             tls_paths: Arc::new(std::sync::Mutex::new(tls_paths)),
-            mdns_instance: self.mdns_instance,
-            mdns_txt: self.mdns_txt,
             #[cfg(feature = "discovery-dns-update")]
             dns_update: self.dns_update,
             audit: self.audit.or_else(|| audit_from_env(&build_reactor)),
@@ -441,7 +414,7 @@ impl CaServerBuilder {
     /// server, the sibling PVA/QSRV servers and the iocsh `asInit` command
     /// all gate on one cell. The database-building methods (`pv`, `record`, `db_file`,
     /// `register_*`) belong to [`Self::new`]'s route and do nothing here;
-    /// every SERVER-side option — port, TLS, mDNS, DNS-UPDATE, audit,
+    /// every SERVER-side option — port, TLS, DNS-UPDATE, audit,
     /// introspection, drain — applies to both.
     pub fn serving(
         db: Arc<PvDatabase>,
@@ -590,11 +563,6 @@ pub struct CaServer {
     /// path-based env config.
     #[cfg(feature = "experimental-rust-tls")]
     tls_paths: Arc<std::sync::Mutex<Option<TlsPaths>>>,
-    /// mDNS instance name to announce as. None disables announce.
-    mdns_instance: Option<String>,
-    /// Extra TXT key=value pairs for the mDNS announce.
-    #[cfg_attr(not(feature = "discovery"), allow(dead_code))]
-    mdns_txt: Vec<(String, String)>,
     /// RFC 2136 dynamic DNS UPDATE registration. None disables it.
     #[cfg(feature = "discovery-dns-update")]
     dns_update: Option<crate::discovery::DnsRegistration>,
@@ -665,7 +633,7 @@ impl CaServer {
     ///
     /// Kept as the short spelling of [`CaServerBuilder::serving`] for the
     /// callers that want nothing but a database and a port. A caller that
-    /// also wants TLS, mDNS or DNS-UPDATE on this route uses the builder,
+    /// also wants TLS or DNS-UPDATE on this route uses the builder,
     /// which is now the only thing that constructs a `CaServer`.
     pub async fn from_parts(
         db: Arc<PvDatabase>,
@@ -1097,7 +1065,7 @@ impl CaServer {
         // Sockets were bound at construction (`bind_sockets`), so the
         // TCP port is already final — no start-up handshake back from
         // the listener task, and nothing downstream (beacon, SEARCH
-        // replies, mDNS, introspection) has to wait to learn it.
+        // replies, DNS UPDATE, introspection) has to wait to learn it.
         let tcp_port = self.tcp_port;
         let bound_tcp = self.tcp.clone();
         let bound_udp = self.udp.clone();
@@ -1294,41 +1262,6 @@ impl CaServer {
 
         let udp_cfg = addr_list::from_env()?;
 
-        // mDNS announce: held for the lifetime of run(). Drops when
-        // the function returns, deregistering us from the network.
-        // The announced port is the UDP search port: a client adds the
-        // discovered address to its SEARCH destinations, so a TCP port
-        // announced here is searched on a socket nothing listens on
-        // whenever the two differ (`port(0)`, or a split configuration).
-        #[cfg(feature = "discovery")]
-        let _mdns = if let Some(ref instance) = self.mdns_instance {
-            match crate::discovery::MdnsBackend::announce_helper(
-                instance,
-                self.port,
-                self.mdns_txt.clone(),
-            ) {
-                Ok(announcer) => {
-                    tracing::info!(instance = %instance, port = self.port,
-                        "mDNS announce active");
-                    metrics::counter!("ca_server_mdns_announces_total").increment(1);
-                    Some(announcer)
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "mDNS announce failed; continuing without it");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        #[cfg(not(feature = "discovery"))]
-        if self.mdns_instance.is_some() {
-            tracing::warn!(
-                "mDNS announce requested via .announce_mdns() but built without `discovery` \
-                 cargo feature; ignoring"
-            );
-        }
-
         // RFC 2136 dynamic DNS UPDATE — held for run() lifetime.
         // Drop sends DELETE updates to clean up the records.
         #[cfg(feature = "discovery-dns-update")]
@@ -1336,7 +1269,8 @@ impl CaServer {
             // The configured port may differ from the actual listening
             // port (e.g. when binding 0 for ephemeral). Patch the
             // registration with the UDP search `port` before sending: a
-            // client searches the SRV port (see the mDNS announce above).
+            // client adds the SRV host and port to its SEARCH destinations,
+            // and nothing listens there on the TCP port when the two differ.
             let mut reg = reg.clone();
             reg.port = self.port;
             match crate::discovery::DnsUpdater::register(reg).await {

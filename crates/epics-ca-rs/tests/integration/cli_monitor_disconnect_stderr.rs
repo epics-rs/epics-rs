@@ -82,7 +82,7 @@ fn start_ioc() -> (Reaped, u16) {
 /// IOC kill. It is NOT an output gate (nothing asserted below depends on it
 /// existing) — it is the width of the window the async hostname engine gets
 /// to win the R18-19 race before the disconnect snapshots the cache. macOS
-/// reverse lookups go through mDNSResponder IPC and can lose a ~30 ms
+/// reverse lookups are an IPC to the system resolver and can lose a ~30 ms
 /// window on every pass; C's `ipAddrToAsciiEngine` wins the same race only
 /// when given the same room.
 fn run_disconnect_scenario(resolver_grace: Duration) -> (String, String) {
@@ -223,7 +223,7 @@ fn a_disconnect_under_camonitor_writes_no_per_pv_stderr_line() {
 fn disconnect_pass(attempt: usize) -> String {
     // Attempt 0 runs the raw race — the fast path a real disconnect hits.
     // Later attempts widen the resolver's window stepwise: on macOS the
-    // lookup is an mDNSResponder IPC round-trip that can lose a ~30 ms
+    // lookup is an IPC round-trip to the system resolver that can lose a ~30 ms
     // connect-to-kill window on every pass (it lost 15 straight on a
     // loaded CI runner), while a cache-bypass regression stays dotted-IP
     // at ANY width and still fails every attempt.

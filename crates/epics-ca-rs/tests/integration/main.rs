@@ -117,7 +117,7 @@ mod cp_process_runs_on_dbcalink;
 mod dbput_ca_link_target;
 mod differential_libca;
 mod discovery_dns_update;
-mod discovery_mdns;
+mod discovery_env_tokens;
 mod dollar_long_string_record;
 mod dropping_a_subscription_waits_for_its_running_callback;
 mod each_ca_link_opens_its_own_channel;

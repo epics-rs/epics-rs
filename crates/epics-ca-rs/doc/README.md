@@ -24,7 +24,7 @@ the crate or trying to understand a runtime issue. End-user usage
 | [`functional-review-2026-05-20.md`](functional-review-2026-05-20.md) | Functional-review findings (with resolution status) vs `epics-base` C implementation |
 | [`10-observability.md`](10-observability.md) | tracing events, metrics schema, exporter integrations |
 | [`11-tls-design.md`](11-tls-design.md) | CA over TLS (encryption + mTLS auth), design and migration plan |
-| [`12-discovery.md`](12-discovery.md) | Service discovery via mDNS + DNS-SD, BIND zone setup, custom backends |
+| [`12-discovery.md`](12-discovery.md) | Service discovery via DNS-SD, BIND zone setup, custom backends |
 | [`../TESTING.md`](../TESTING.md) | How to run unit, interop, stress, and soak tests |
 
 ## Reading order

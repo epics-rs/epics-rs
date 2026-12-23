@@ -1,9 +1,8 @@
 //! The port a server registers over RFC 2136 is the one a client searches.
 //!
-//! A client turns the SRV port it discovers into a UDP SEARCH destination
-//! (`discovery_mdns` is the same contract over mDNS), so the registered port
-//! must be the UDP search port. With `port(0)` the UDP and TCP ports differ,
-//! which is where registering the TCP port goes wrong.
+//! A client turns the SRV port it discovers into a UDP SEARCH destination, so
+//! the registered port must be the UDP search port. With `port(0)` the UDP and
+//! TCP ports differ, which is where registering the TCP port goes wrong.
 
 #![cfg(all(feature = "discovery-dns-update", tokio_backend))]
 

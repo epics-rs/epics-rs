@@ -423,7 +423,6 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ("epics-ca-rs", "tests/integration/dbput_ca_link_target.rs"),
     ("epics-ca-rs", "tests/integration/differential_libca.rs"),
     ("epics-ca-rs", "tests/integration/discovery_dns_update.rs"),
-    ("epics-ca-rs", "tests/integration/discovery_mdns.rs"),
     (
         "epics-ca-rs",
         "tests/integration/dollar_long_string_record.rs",

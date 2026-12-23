@@ -503,10 +503,9 @@ pub struct CaClient {
     conn_tmo: std::time::Duration,
     #[cfg(ca_beacon_monitor)]
     _beacon_task: epics_base_rs::runtime::task::TaskHandle<()>,
-    /// Discovery backends retained for their lifetime. mDNS's
-    /// `MdnsBackend` owns an `mdns-sd` `ServiceDaemon` whose browse
-    /// runs only while the backend is alive — dropping it kills live
-    /// discovery. Held here so post-startup IOCs keep being found.
+    /// Discovery backends retained for the client's lifetime: one in
+    /// `CaClientConfig::extra_backends` may own what feeds its `subscribe()`
+    /// stream.
     #[cfg(all(feature = "client", tokio_backend))]
     _discovery_backends: Vec<Box<dyn crate::discovery::Backend>>,
     /// Per-backend forwarder tasks: drain each backend's
@@ -889,11 +888,8 @@ impl CaClient {
 
         // Wire each discovery backend's live-update stream into the
         // search engine. `discover()` above was a one-shot scan;
-        // `subscribe()` (mDNS, watch-style DNS) pushes IOCs that come
-        // and go *after* startup. Without this, post-startup IOCs are
-        // never discovered. The `backends` Vec — and the `ServiceDaemon`
-        // an `MdnsBackend` owns — is retained on `CaClient` so the
-        // browse keeps running for the client's lifetime.
+        // `subscribe()` pushes IOCs that come and go *after* startup.
+        // Without this, post-startup IOCs are never discovered.
         #[cfg(all(feature = "client", tokio_backend))]
         let mut discovery_forwarders: Vec<epics_base_rs::runtime::task::TaskHandle<()>> =
             Vec::new();
@@ -1442,8 +1438,7 @@ impl Drop for CaClient {
         #[cfg(ca_beacon_monitor)]
         self._beacon_task.abort();
         // Discovery forwarders hold a `search_tx` clone — abort them
-        // so they don't outlive the client. The `_discovery_backends`
-        // Vec drops with `self`, tearing down any `ServiceDaemon`.
+        // so they don't outlive the client.
         #[cfg(all(feature = "client", tokio_backend))]
         for fwd in &self._discovery_forwarders {
             fwd.abort();

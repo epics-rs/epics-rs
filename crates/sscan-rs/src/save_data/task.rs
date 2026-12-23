@@ -192,6 +192,15 @@ fn extra_value(dbr_type: u16, s: &Snapshot) -> ExtraValue {
     }
 }
 
+/// The elements an extra PV is read and kept with: one of a `DBR_STRING`,
+/// whatever the field holds (`connectPV`).
+fn extra_count(ch: &Chan, dbr_type: u16) -> u32 {
+    match dbr_type {
+        DBR_STRING => 1,
+        _ => ch.element_count().unwrap_or(1),
+    }
+}
+
 type Chan = Arc<dyn ClientChannel>;
 /// A [`Ca::monitor`] subscription (C's `evid`).
 type Monitor = QueuedSubscription;
@@ -1092,11 +1101,7 @@ impl Task {
             epics_base_rs::stdout_println!("saveData: {pv} has an unsupported type");
             return;
         };
-        let count = if dbr_type == DBR_STRING {
-            1
-        } else {
-            ch.element_count().unwrap_or(1) as usize
-        };
+        let count = extra_count(&ch, dbr_type) as usize;
         // `pval` zeroed at `count` elements until the first get lands.
         let value = match dbr_type {
             DBR_STRING => ExtraValue::String(String::new()),
@@ -1161,7 +1166,7 @@ impl Task {
     /// `ca_array_get_callback(.., extraValCallback)` of one extra PV.
     fn get_extra(&self, extra: &ExtraChan) {
         let (ch, dbr_type, node) = (extra.ch.clone(), extra.dbr_type, extra.pv.clone());
-        let count = ch.element_count().unwrap_or(1);
+        let count = extra_count(&ch, dbr_type);
         self.ca.ctx.spawn(async move {
             if let Ok(s) = ch.get(dbr_type, count).await {
                 node.state.lock().value = extra_value(dbr_type, &s);

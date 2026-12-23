@@ -19,6 +19,11 @@ use own_process::FdRedirect;
 
 const DB: &str = r#"
 record(calc, "$(P)D") { field(CALC, "A+1") }
+record(waveform, "$(P)names") {
+  field(FTVL, "STRING")
+  field(NELM, "3")
+  field(INP, ["first of them", "second", "third"])
+}
 record(sscan, "$(P)scan1") {
   field(MPTS, "10")
   field(NPTS, "3")
@@ -43,6 +48,8 @@ $(P)saveData_subDir
 $(P)saveData_baseName
 [scanRecord]
 $(P)scan1
+[extraPV]
+$(P)names \"three names\"
 ";
 
 const P: &str = "sd:";
@@ -163,4 +170,15 @@ async fn scans_are_saved_after_a_failed_write_nobody_can_read_of() {
     scan(&db).await;
     let saved = || std::fs::read_dir(&kept).unwrap().count();
     until("a later scan is saved", || saved() == 1).await;
+    until("the scan is written", || {
+        text(&db, "saveData_status") == "1"
+    })
+    .await;
+    let file = std::fs::read_dir(&kept).unwrap().next().unwrap().unwrap();
+    let bytes = std::fs::read(file.path()).unwrap();
+    let first = b"first of them";
+    assert!(
+        bytes.windows(first.len()).any(|w| w == first),
+        "an extra PV that is an array of strings is saved as its first"
+    );
 }

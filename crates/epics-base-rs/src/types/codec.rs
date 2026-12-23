@@ -6,7 +6,7 @@ use super::{DbFieldType, EpicsValue, PvString, WallTime, c_cast};
 
 // db_access.h constants
 const MAX_UNITS_SIZE: usize = 8;
-const MAX_ENUM_STATES: usize = 16;
+pub(crate) const MAX_ENUM_STATES: usize = 16;
 const MAX_ENUM_STRING_SIZE: usize = 26;
 
 const EPICS_UNIX_EPOCH_OFFSET_SECS: u64 = 631_152_000;
@@ -293,7 +293,7 @@ fn enum_label(snapshot: &crate::server::snapshot::Snapshot, idx: u16) -> PvStrin
     snapshot
         .enums
         .as_ref()
-        .map(|e| e.string_form.render(idx))
+        .map(|e| e.render(idx))
         .unwrap_or_default()
 }
 

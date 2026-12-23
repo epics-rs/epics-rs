@@ -180,6 +180,8 @@ pub struct EnumInfo {
     pub strings: Vec<PvString>,
     /// C `get_enum_str` — how a `DBR_STRING` read of the field renders.
     pub string_form: EnumStringForm,
+    /// The states below this without a slot in `string_form` read empty.
+    unnamed_below: u16,
 }
 
 impl EnumInfo {
@@ -193,6 +195,18 @@ impl EnumInfo {
                 overflow: EnumOverflow::default(),
             },
             strings,
+            unnamed_below: 0,
+        }
+    }
+
+    /// The states a `DBR_GR_ENUM` or `DBR_CTRL_ENUM` carried, which leave out
+    /// what the server makes of a number past them: a state such a type could
+    /// have named reads empty, a further number as itself.
+    pub fn of_control_type(strings: Vec<PvString>) -> Self {
+        Self {
+            string_form: EnumStringForm::menu(strings.iter().cloned()),
+            strings,
+            unnamed_below: crate::types::codec::MAX_ENUM_STATES as u16,
         }
     }
 
@@ -203,7 +217,16 @@ impl EnumInfo {
         Self {
             strings,
             string_form,
+            unnamed_below: 0,
         }
+    }
+
+    /// State `index` as a `DBR_STRING`.
+    pub fn render(&self, index: u16) -> PvString {
+        if index < self.unnamed_below && usize::from(index) >= self.string_form.slots.len() {
+            return PvString::new();
+        }
+        self.string_form.render(index)
     }
 }
 

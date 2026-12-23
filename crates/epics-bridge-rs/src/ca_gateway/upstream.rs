@@ -67,7 +67,7 @@ use epics_base_rs::server::pv::{
 };
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::AlarmAck;
-use epics_base_rs::server::snapshot::{DbrClass, Snapshot};
+use epics_base_rs::server::snapshot::{DbrClass, EnumInfo, Snapshot};
 use epics_base_rs::types::{
     DBR_PUT_ACKS, DBR_PUT_ACKT, DbFieldType, EpicsValue, PvString, RecordName, native_type_for_dbr,
 };
@@ -265,11 +265,15 @@ fn read_type(dbr_type: u16, native: &DbFieldType, elements: impl FnOnce() -> u32
 }
 
 /// The shadow metadata a `DBR_CTRL_*` get carries (C `setPvData`).
+///
+/// As a string a number past the states a control type can name is the number
+/// itself, as from the C gateway: a menu's default may be past its choices
+/// (`SSCN`).
 fn ctrl_metadata(snap: &Snapshot) -> epics_base_rs::server::pv::PvMetadata {
     epics_base_rs::server::pv::PvMetadata {
         display: snap.display.clone(),
         control: snap.control.clone(),
-        enums: snap.enums.clone(),
+        enums: (snap.enums.as_ref()).map(|e| EnumInfo::of_control_type(e.strings.clone())),
     }
 }
 
@@ -13257,6 +13261,220 @@ ASG(NewGroup) {
             }
             mgr.shutdown().await;
         }
+    }
+
+    /// An IOC, a gateway with the cache over it, and a circuit to each.
+    #[cfg(tokio_backend)]
+    struct BesideItsIoc {
+        ioc: Arc<PvDatabase>,
+        db: Arc<PvDatabase>,
+        mgr: UpstreamManager,
+        /// To the IOC, to the gateway.
+        circuits: [raw_ca::Circuit; 2],
+        channels: HashMap<String, [u32; 2]>,
+    }
+
+    /// The types a value is asked for as a string, and where the text is in
+    /// the data of each.
+    #[cfg(tokio_backend)]
+    const STRING_TYPES: [(u16, usize); 3] = [
+        (epics_base_rs::types::DBR_STRING, 0),
+        (epics_base_rs::types::DBR_STS_STRING, 4),
+        (epics_base_rs::types::DBR_TIME_STRING, 12),
+    ];
+
+    #[cfg(tokio_backend)]
+    impl BesideItsIoc {
+        async fn of([up, down]: [u16; 2], records: &str) -> Self {
+            let ioc = CaServer::builder()
+                .port(up)
+                .tcp_port(0)
+                .db_string(records, &HashMap::new())
+                .expect("the records load");
+            let ioc = ioc.build().await.expect("the IOC");
+            let db = Arc::new(PvDatabase::new());
+            let mut mgr = pinned_manager(db.clone()).await;
+            mgr.metadata_seed_timeout = fact_budget::FACT_BUDGET;
+            let downstream = CaServer::from_parts(db.clone(), down, Some(0), None, None);
+            let downstream = downstream.await.expect("the gateway's server");
+            let ports = [ioc.tcp_port(), downstream.tcp_port()];
+            let upstream = ioc.database().clone();
+            tokio::spawn(async move { ioc.run().await });
+            tokio::spawn(async move { downstream.run().await });
+            let circuits = tokio::task::block_in_place(|| {
+                ports.map(|port| raw_ca::connect_and_handshake(([127, 0, 0, 1], port).into()))
+            });
+            Self {
+                ioc: upstream,
+                db,
+                mgr,
+                circuits,
+                channels: HashMap::new(),
+            }
+        }
+
+        /// Open `name` on both, the gateway's once it has a value.
+        async fn open(&mut self, name: &str) {
+            let subscribed = self
+                .mgr
+                .ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0);
+            subscribed.await.expect("the IOC connects");
+            let pv = self.db.find_pv(name).expect("a shadow PV");
+            until("the PV is ready", || !pv.is_pending()).await;
+            let cid = self.channels.len() as u32;
+            let sids = tokio::task::block_in_place(|| {
+                let circuits = self.circuits.each_mut();
+                circuits.map(|circuit| raw_ca::create_channel(circuit, cid, name))
+            });
+            self.channels.insert(name.into(), sids);
+        }
+
+        async fn put(&self, name: &str, value: EpicsValue) {
+            let (record, field) = name.split_once('.').unwrap_or((name, "VAL"));
+            let put = self.ioc.put_record_field_from_ca(record, field, value);
+            put.await.expect("the IOC takes it");
+        }
+
+        /// What the IOC and the gateway answer a get of `count` elements of
+        /// `name` as each string type, which is one text whatever the type.
+        fn get(&mut self, name: &str, count: u16) -> [Vec<String>; 2] {
+            use epics_ca_rs::protocol::{CA_PROTO_READ_NOTIFY, CaHeader};
+            let sids = self.channels[name];
+            self.both(name, |circuit, server, (dbr, text)| {
+                let mut read = CaHeader::new(CA_PROTO_READ_NOTIFY);
+                (read.data_type, read.count, read.cid) = (dbr, count, sids[server]);
+                circuit.send(&read.to_bytes());
+                texts(&circuit.expect(CA_PROTO_READ_NOTIFY, name), text)
+            })
+        }
+
+        /// Monitor `count` elements of `name` as each string type.
+        fn monitor(&mut self, name: &str, count: u16) {
+            use epics_ca_rs::protocol::DBE_VALUE;
+            let sids = self.channels[name];
+            for (circuit, sid) in self.circuits.iter_mut().zip(sids) {
+                for (dbr, _) in STRING_TYPES {
+                    let mut add = raw_ca::event_add_frame_with_mask(sid, dbr.into(), DBE_VALUE);
+                    add[4..6].copy_from_slice(&dbr.to_be_bytes());
+                    add[6..8].copy_from_slice(&count.to_be_bytes());
+                    circuit.send(&add);
+                }
+            }
+        }
+
+        /// The next event of each of `name`'s monitors, as [`Self::get`].
+        fn event(&mut self, name: &str) -> [Vec<String>; 2] {
+            use epics_ca_rs::protocol::CA_PROTO_EVENT_ADD;
+            self.both(name, |circuit, _, (dbr, text)| {
+                let event = circuit.expect(CA_PROTO_EVENT_ADD, name);
+                assert_eq!(event[4..6], dbr.to_be_bytes(), "{name}: one event each");
+                texts(&event, text)
+            })
+        }
+
+        fn both(
+            &mut self,
+            name: &str,
+            mut ask: impl FnMut(&mut raw_ca::Circuit, usize, (u16, usize)) -> Vec<String>,
+        ) -> [Vec<String>; 2] {
+            tokio::task::block_in_place(|| {
+                [0, 1].map(|server| {
+                    let circuit = &mut self.circuits[server];
+                    let [plain, others @ ..] =
+                        STRING_TYPES.map(|class| ask(&mut *circuit, server, class));
+                    for other in others {
+                        assert_eq!(other, plain, "{name}, server {server}");
+                    }
+                    plain
+                })
+            })
+        }
+    }
+
+    /// The texts of a reply whose data has the first of them at `at`.
+    #[cfg(tokio_backend)]
+    fn texts(frame: &[u8], at: usize) -> Vec<String> {
+        let count = usize::from(u16::from_be_bytes([frame[6], frame[7]]));
+        let slots = frame[epics_ca_rs::protocol::CaHeader::SIZE + at..]
+            .chunks(40)
+            .take(count);
+        slots
+            .map(|slot| {
+                let text = slot.split(|byte| *byte == 0).next().expect("a first part");
+                String::from_utf8_lossy(text).into_owned()
+            })
+            .collect()
+    }
+
+    /// The string of a number upstream has no name for: the number past the
+    /// states a control type can name, as the IOC gives a menu's and the C
+    /// gateway any, and nothing for a state left without a name.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_number_without_a_name_is_shown_as_the_number() {
+        let Some(ports) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
+            return;
+        };
+        let records = r#"
+            record(ai, "N:ai") {}
+            record(mbbi, "N:few") { field(ZRST, "zero") field(ONST, "one") }
+            record(mbbi, "N:all") {
+                field(ZRST, "0th") field(ONST, "1st") field(TWST, "2nd") field(THST, "3rd")
+                field(FRST, "4th") field(FVST, "5th") field(SXST, "6th") field(SVST, "7th")
+                field(EIST, "8th") field(NIST, "9th") field(TEST, "10th") field(ELST, "11th")
+                field(TVST, "12th") field(TTST, "13th") field(FTST, "14th") field(FFST, "15th")
+            }
+        "#;
+        const PAST: &str = "Illegal Value";
+        // Each number with what the IOC and what the gateway makes of it.
+        let cases: [(&str, &[(u16, &str, &str)]); 3] = [
+            (
+                "N:ai.SSCN",
+                &[
+                    (65535, "65535", "65535"),
+                    (1, "Event", "Event"),
+                    (65535, "65535", "65535"),
+                ],
+            ),
+            (
+                "N:few",
+                &[
+                    (20, PAST, "20"),
+                    (1, "one", "one"),
+                    (5, "", ""),
+                    (15, "", ""),
+                    (16, PAST, "16"),
+                ],
+            ),
+            (
+                "N:all",
+                &[(20, PAST, "20"), (15, "15th", "15th"), (16, PAST, "16")],
+            ),
+        ];
+        let mut beside = BesideItsIoc::of(ports, records).await;
+        for (name, numbers) in cases {
+            for (n, &(number, of_ioc, of_gateway)) in numbers.iter().enumerate() {
+                let expected = [of_ioc, of_gateway].map(|text| vec![text.to_string()]);
+                // The first is there before the gateway connects.
+                if (n, name) != (0, "N:ai.SSCN") {
+                    beside.put(name, EpicsValue::Enum(number)).await;
+                }
+                if n == 0 {
+                    beside.open(name).await;
+                    beside.monitor(name, 1);
+                }
+                assert_eq!(
+                    beside.event(name),
+                    expected,
+                    "an event of {name} = {number}"
+                );
+                assert_eq!(beside.get(name, 1), expected, "a get of {name} = {number}");
+            }
+        }
+        beside.mgr.shutdown().await;
     }
 
     /// A create that joins a running first create of its name, as a search

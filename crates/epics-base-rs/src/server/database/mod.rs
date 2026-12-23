@@ -4886,8 +4886,9 @@ impl PvDatabase {
     /// C's `iterateRecords` (`iocInit.c:484-505`): type-major over
     /// `recordTypeList`, which is name-sorted (see `ScanKey::record_type`),
     /// each type's records in load order (`dbStaticLib.c:1446`). An `iocInit`
-    /// pass that prints walks this, so its lines come out in C's order.
-    pub(crate) async fn iterate_record_names(&self) -> Vec<RecordName> {
+    /// pass that prints, or in which a later record overrides an earlier one,
+    /// walks this.
+    pub async fn iterate_record_names(&self) -> Vec<RecordName> {
         let mut names: Vec<(&'static str, RecordName)> = self
             .all_record_names()
             .into_iter()

@@ -19,7 +19,7 @@ use epics_base_rs::types::{DbFieldType, RecordName};
 
 use super::channel::BridgeChannel;
 use super::group::GroupChannel;
-use super::group_config::GroupPvDef;
+use super::group_config::{GroupConfig, GroupPvDef, GroupSource};
 use super::pvif::NtType;
 use crate::error::{BridgeError, BridgeResult};
 
@@ -742,27 +742,18 @@ pub struct BridgeProvider {
     /// Bumped by every `set_access_control`, after the swap: what an open
     /// monitor's rights were checked under ([`Self::read_gate`]).
     access_swaps: Arc<std::sync::atomic::AtomicU64>,
-    /// "Base" group fragments that survive every `dbLoadGroup` file
-    /// add/remove/clear: `info(Q:group)` record tags ([`Self::load_info_group`])
-    /// and direct config loads ([`Self::load_group_config`]). pvxs rebuilds
-    /// these first in `processGroups` (`loadConfigFromDb`,
-    /// ioc/groupsourcehooks.cpp:198) before any file fragments, so they are
-    /// kept separately from the removable file list and re-merged on every
-    /// rebuild. Stored as the parsed fragments (not the merged result) so a
-    /// rebuild can replay them through the field-keyed `merge_group_defs`.
-    base_group_defs: parking_lot::RwLock<Vec<GroupPvDef>>,
-    /// Source registry for file-loaded group definitions. pvxs keeps a
-    /// `groupConfigFiles` list so `dbLoadGroup("-file.json")` removes one
-    /// file's contribution and `dbLoadGroup("-*")` clears them all
-    /// (ioc/groupsourcehooks.cpp:133-183), then `processGroups` rebuilds the
-    /// live group map from the remaining files plus the DB-info fragments
-    /// (groupsourcehooks.cpp:192-214). Each entry stores its source identity
-    /// `(filename, raw-macros)` AND the parsed `GroupPvDef` fragments so the
-    /// live [`Self::groups`] map can be rebuilt field-by-field from the
-    /// surviving sources — removal is NOT a whole-group-name delete, which
-    /// would drop fields contributed to the same group name by other files
-    /// or `info(Q:group)` tags.
+    /// The sources that survive every `dbLoadGroup` file add/remove/clear:
+    /// `info(Q:group)` record tags ([`Self::load_info_group`]) and direct
+    /// config loads ([`Self::load_group_config`]). pvxs reads these before any
+    /// file (`loadConfigFromDb`, ioc/groupsourcehooks.cpp:198).
+    base_groups: parking_lot::RwLock<Vec<GroupSource>>,
+    /// pvxs's `groupConfigFiles`, in load order: `dbLoadGroup("-file.json")`
+    /// removes one and `dbLoadGroup("-*")` clears them all
+    /// (ioc/groupsourcehooks.cpp:133-183).
     group_files: parking_lot::RwLock<Vec<GroupFileEntry>>,
+    /// What the sources of [`Self::groups`] gave to report, for
+    /// [`Self::process_groups`]: a later source can still mend a group.
+    group_messages: parking_lot::RwLock<Vec<String>>,
     /// Bumped on every rewrite of the live [`Self::groups`] map
     /// (`rebuild_groups` / `reset_groups`). Lets a caller that caches a
     /// resolved [`AnyChannel`] (the PVA adapter's per-peer channel
@@ -771,16 +762,11 @@ pub struct BridgeProvider {
     group_generation: std::sync::atomic::AtomicU64,
 }
 
-/// One `dbLoadGroup(filename, macros)` registration: its source identity
-/// plus the parsed `GroupPvDef` fragments that load contributed. Keeping
-/// the fragments (rather than only the group names) lets the live registry
-/// be rebuilt field-by-field from the surviving sources when this file is
-/// removed, so a file that contributed only some fields of a shared group
-/// name does not delete the whole group.
+/// One `dbLoadGroup(filename, macros)` registration.
 struct GroupFileEntry {
     filename: String,
     macros: String,
-    defs: Vec<GroupPvDef>,
+    source: GroupSource,
 }
 
 /// Proxy that re-reads the live access-control policy on every check.
@@ -833,8 +819,9 @@ impl BridgeProvider {
             record_cache: parking_lot::RwLock::new(HashMap::new()),
             access_cell: Arc::new(parking_lot::RwLock::new(Arc::new(AllowAllAccess))),
             access_swaps: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            base_group_defs: parking_lot::RwLock::new(Vec::new()),
+            base_groups: parking_lot::RwLock::new(Vec::new()),
             group_files: parking_lot::RwLock::new(Vec::new()),
+            group_messages: parking_lot::RwLock::new(Vec::new()),
             group_generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -953,24 +940,21 @@ impl BridgeProvider {
     /// `&self` (interior mutability) so iocsh commands can call this
     /// against a shared `Arc<BridgeProvider>`.
     pub fn load_group_config(&self, json: &str) -> BridgeResult<()> {
-        let defs = super::group_config::parse_group_config(json)?;
-        // A direct config load is a "base" source — it survives every
-        // dbLoadGroup file add/remove/clear, like pvxs DB-info groups
-        // (`loadConfigFromDb` runs before `loadConfigFiles` in
-        // `processGroups`, groupsourcehooks.cpp:198-201). Record the parsed
-        // fragments and rebuild the live map field-by-field from all
-        // sources via `merge_group_defs`, which collapses cross-source
-        // duplicate field names first-wins (groupconfigprocessor.cpp:221-225).
-        self.base_group_defs.write().extend(defs);
-        self.rebuild_groups();
+        self.add_base_group(GroupSource::file("load_group_config", json)?);
         Ok(())
+    }
+
+    fn add_base_group(&self, source: GroupSource) {
+        self.base_groups.write().push(source);
+        self.rebuild_groups();
     }
 
     /// Load group PV definitions from a JSON file.
     pub fn load_group_file(&self, path: &str) -> BridgeResult<()> {
         let content = std::fs::read_to_string(path)
             .map_err(|e| crate::error::file_error(path.as_ref(), e))?;
-        self.load_group_config(&content)
+        self.add_base_group(GroupSource::file(path, &content)?);
+        Ok(())
     }
 
     /// Load a group config under its `dbLoadGroup` source identity
@@ -988,24 +972,19 @@ impl BridgeProvider {
         macros: &str,
         json: &str,
     ) -> BridgeResult<()> {
-        let defs = super::group_config::parse_group_config(json)?;
+        let source = GroupSource::file(filename, json)?;
         {
             let mut files = self.group_files.write();
             // Drop a prior load of the same source identity (pvxs erases
             // the matching entry before appending the new one,
-            // groupsourcehooks.cpp:174-183), then register this file's
-            // parsed fragments.
+            // groupsourcehooks.cpp:174-183).
             files.retain(|e| !(e.filename == filename && e.macros == macros));
             files.push(GroupFileEntry {
                 filename: filename.to_string(),
                 macros: macros.to_string(),
-                defs,
+                source,
             });
         }
-        // Rebuild the live map from all surviving sources, accumulating
-        // field-by-field — a second file contributing distinct fields to
-        // the same group name adds them rather than replacing the first
-        // file's group (groupsourcehooks.cpp:192-214, fieldConfigMap).
         self.rebuild_groups();
         Ok(())
     }
@@ -1040,37 +1019,39 @@ impl BridgeProvider {
     pub fn clear_group_files(&self) -> usize {
         let before = self.groups.read().len();
         self.group_files.write().clear();
-        // `info(Q:group)` and direct-config base fragments are not
-        // file-sourced and survive the rebuild; use `reset_groups` to clear
-        // everything. The reported count is the number of group names that
-        // fully disappeared once the file fragments are removed.
         self.rebuild_groups();
         let after = self.groups.read().len();
         before.saturating_sub(after)
     }
 
-    /// Single owner of the live group map. Rebuilds [`Self::groups`] from
-    /// the current sources via the field-keyed `merge_group_defs`: the base
-    /// fragments (DB-info / direct-config) first — matching pvxs
-    /// `loadConfigFromDb` before `loadConfigFiles` in `processGroups`
-    /// (groupsourcehooks.cpp:198-207) — then each tracked `dbLoadGroup`
-    /// file's fragments in load order. Because the map is a pure derivation
-    /// of the sources, an add/remove/clear re-merges the survivors, so a
-    /// file that contributed only some fields of a shared group name never
-    /// deletes the fields other sources contributed.
+    /// Single owner of the live group map, a pure derivation of the sources:
+    /// the base ones, then the files in load order, as pvxs `processGroups`
+    /// (groupsourcehooks.cpp:198-207). Open channels share what a group is
+    /// bound to: one that did not change stays, and one that did keeps its
+    /// write lock.
     fn rebuild_groups(&self) {
-        let mut merged: HashMap<String, GroupPvDef> = HashMap::new();
-        {
-            let base = self.base_group_defs.read();
-            super::group_config::merge_group_defs(&mut merged, base.clone());
+        let mut groups = self.groups.write();
+        let mut config = GroupConfig::default();
+        for source in self.base_groups.read().iter() {
+            config.add(source);
         }
-        {
-            let files = self.group_files.read();
-            for entry in files.iter() {
-                super::group_config::merge_group_defs(&mut merged, entry.defs.clone());
-            }
+        for file in self.group_files.read().iter() {
+            config.add(&file.source);
         }
-        *self.groups.write() = merged;
+        let (defs, messages) = config.build();
+        let rebuilt = defs
+            .into_iter()
+            .map(|mut def| {
+                match groups.remove(&def.name) {
+                    Some(old) if old.same_config(&def) => def = old,
+                    Some(old) => def.atomic_write_lock = old.atomic_write_lock,
+                    None => {}
+                }
+                (def.name.clone(), def)
+            })
+            .collect();
+        *groups = rebuilt;
+        *self.group_messages.write() = messages;
         self.group_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
@@ -1090,26 +1071,24 @@ impl BridgeProvider {
         &self,
         tags: impl IntoIterator<Item = (&'a [u8], &'a str)>,
     ) -> Vec<(&'a [u8], BridgeError)> {
-        let mut defs = Vec::new();
+        let mut sources = Vec::new();
         let mut failed = Vec::new();
         for (record_name, json) in tags {
-            match super::group_config::parse_info_group(record_name, json) {
-                Ok(parsed) => defs.extend(parsed),
+            match GroupSource::info_tag(record_name, json) {
+                Ok(source) => sources.push(source),
                 Err(e) => failed.push((record_name, e)),
             }
         }
-        if !defs.is_empty() {
-            // `info(Q:group)` tags are base sources (pvxs `loadConfigFromDb`);
-            // record the fragments and rebuild from all sources.
-            self.base_group_defs.write().extend(defs);
+        if !sources.is_empty() {
+            self.base_groups.write().extend(sources);
             self.rebuild_groups();
         }
         failed
     }
 
-    /// Finalize loaded group definitions: validate trigger references
-    /// (every `+trigger` field name must exist in the group) and
-    /// populate `+all` triggers into explicit field lists. Mirrors
+    /// Finalize loaded group definitions: print what their sources gave to
+    /// report (a group refused, an option or a `+trigger` name unknown) and
+    /// judge each group's channels. Mirrors
     /// pvxs `GroupConfigProcessor::resolveGroupTriggerReferences` /
     /// `createGroups`. Idempotent — safe to call after every
     /// `dbLoadGroup`. Returns the count of groups CREATED — a group whose
@@ -1117,9 +1096,11 @@ impl BridgeProvider {
     /// `createGroups` catches the `Field`/`Channel` ctor throw and prints
     /// `"%s: Error Group not created: %s\n"` (groupconfigprocessor.cpp:429-444,
     /// ioc/field.cpp:23-25, ioc/channel.cpp:37); it is not counted, and
-    /// its name still answers (see `Self::group_serve`). Trigger references to unknown fields stay a warning
-    /// (pvxs `defineGroupTriggers` prints and continues, :393-398).
+    /// its name still answers (see `Self::group_serve`).
     pub async fn process_groups(&self) -> usize {
+        for line in self.group_messages.read().iter() {
+            epics_base_rs::stderr_println!("{line}");
+        }
         let mut defs: Vec<GroupPvDef> = self.groups.read().values().cloned().collect();
         // pvxs walks `groupDefinitionMap`, a `std::map`, once per pass.
         defs.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1137,22 +1118,6 @@ impl BridgeProvider {
                         def.name
                     ),
                 );
-            }
-            let field_names: std::collections::HashSet<&str> =
-                def.members.iter().map(|m| m.field_name.as_str()).collect();
-            for member in &def.members {
-                if let super::group_config::TriggerDef::Fields(refs) = &member.triggers {
-                    for r in refs {
-                        if !field_names.contains(r.as_str()) {
-                            tracing::warn!(
-                                group = %def.name,
-                                member = %member.field_name,
-                                trigger = %r,
-                                "group trigger references unknown field"
-                            );
-                        }
-                    }
-                }
             }
             // The same admission test `group_serve` applies, so the count
             // this reports and the groups it builds are one set.
@@ -1341,14 +1306,9 @@ impl BridgeProvider {
     /// underlying records are unaffected.
     pub fn reset_groups(&self) -> usize {
         let n = self.groups.read().len();
-        // Drop every source — base (info / config) fragments and the
-        // file-source registry — so a later remove/clear or re-load starts
-        // from a clean slate, then clear the derived live map.
-        self.base_group_defs.write().clear();
+        self.base_groups.write().clear();
         self.group_files.write().clear();
-        self.groups.write().clear();
-        self.group_generation
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.rebuild_groups();
         n
     }
 
@@ -2121,6 +2081,189 @@ mod tests {
             .unwrap();
         let def = provider.groups().get("GRP").cloned().expect("GRP exists");
         assert_eq!(def.members.len(), 1, "re-load must not duplicate b");
+    }
+
+    /// pvxs keeps one value per key of a field and assigns it as each source
+    /// is read (`groupprocessorcontext.cpp:25-88`), so the last source to say
+    /// a key wins, and a key it does not say stays.
+    #[test]
+    fn group_sources_merge_key_by_key_last_value_wins() {
+        use super::super::group_config::TriggerDef;
+        use epics_base_rs::server::database::PvDatabase;
+
+        // (tags, files, each member as `name channel type putorder trigger`)
+        type Case = (
+            &'static [(&'static str, &'static str)],
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        let cases: &[Case] = &[
+            // The later tag's channel, the earlier tag's type and order.
+            (
+                &[
+                    (
+                        "A",
+                        r#"{"G":{"x":{"+channel":"VAL","+type":"plain","+putorder":3}}}"#,
+                    ),
+                    ("B", r#"{"G":{"x":{"+channel":"VAL"}}}"#),
+                ],
+                &[],
+                &["x B.VAL plain 3 self"],
+            ),
+            // A key alone completes a field of another source, either way round.
+            (
+                &[
+                    ("A", r#"{"G":{"x":{"+channel":"VAL"}}}"#),
+                    (
+                        "B",
+                        r#"{"G":{"x":{"+trigger":"*"},"y":{"+channel":"VAL"}}}"#,
+                    ),
+                ],
+                &[],
+                &["x A.VAL scalar - *", "y B.VAL scalar - none"],
+            ),
+            (
+                &[
+                    ("A", r#"{"G":{"x":{"+trigger":"y"}}}"#),
+                    (
+                        "B",
+                        r#"{"G":{"x":{"+channel":"VAL"},"y":{"+channel":"VAL"}}}"#,
+                    ),
+                ],
+                &[],
+                &["x B.VAL scalar - y", "y B.VAL scalar - none"],
+            ),
+            // A group file over a tag, and a file over a file.
+            (
+                &[("A", r#"{"G":{"x":{"+channel":"VAL"}}}"#)],
+                &[
+                    r#"{"G":{"x":{"+putorder":1}}}"#,
+                    r#"{"G":{"x":{"+putorder":2,"+type":"any"}}}"#,
+                ],
+                &["x A.VAL any 2 self"],
+            ),
+            // The same key, field or group again inside one tag.
+            (
+                &[(
+                    "A",
+                    r#"{"G":{"x":{"+channel":"VAL","+channel":"DESC"},"x":{"+putorder":1}},
+                        "G":{"y":{"+channel":"VAL"}}}"#,
+                )],
+                &[],
+                &["y A.VAL scalar - self", "x A.DESC scalar 1 self"],
+            ),
+            // A type name pvxs does not know leaves the type of before.
+            (
+                &[
+                    ("A", r#"{"G":{"x":{"+channel":"VAL","+type":"meta"}}}"#),
+                    ("B", r#"{"G":{"x":{"+type":"nosuch"}}}"#),
+                ],
+                &[],
+                &["x A.VAL meta - self"],
+            ),
+            // No source gives `x` a channel: the group is refused whole.
+            (
+                &[
+                    ("A", r#"{"G":{"x":{"+putorder":1}}}"#),
+                    ("B", r#"{"G":{"y":{"+channel":"VAL"}}}"#),
+                ],
+                &[],
+                &[],
+            ),
+        ];
+        for (tags, files, want) in cases {
+            let provider = BridgeProvider::new(Arc::new(PvDatabase::new()));
+            let failed =
+                provider.load_info_groups(tags.iter().map(|(name, json)| (name.as_bytes(), *json)));
+            assert!(failed.is_empty(), "{failed:?}");
+            for (i, json) in files.iter().enumerate() {
+                provider
+                    .load_group_file_tracked(&format!("{i}.json"), "", json)
+                    .unwrap();
+            }
+            let got: Vec<String> = provider
+                .groups()
+                .get("G")
+                .iter()
+                .flat_map(|def| &def.members)
+                .map(|m| {
+                    format!(
+                        "{} {} {} {} {}",
+                        m.field_name,
+                        String::from_utf8_lossy(&m.channel),
+                        m.mapping.pvxs_name(),
+                        m.put_order.map_or("-".into(), |o| o.to_string()),
+                        match &m.triggers {
+                            TriggerDef::All => "*".into(),
+                            TriggerDef::Fields(names) => names.join(","),
+                            TriggerDef::SelfOnly => "self".into(),
+                            TriggerDef::None => "none".to_string(),
+                        }
+                    )
+                })
+                .collect();
+            assert_eq!(got, *want, "{tags:?} {files:?}");
+        }
+    }
+
+    /// `+id` and `+atomic` are keys as those of a field are: the last one
+    /// said wins, an empty `+id` too.
+    #[test]
+    fn group_options_merge_last_value_wins() {
+        use epics_base_rs::server::database::PvDatabase;
+
+        for (first, second, id, atomic) in [
+            (r#""+id":"a""#, r#""+id":"b""#, Some("b"), true),
+            (r#""+id":"a""#, r#""+id":"""#, None, true),
+            (r#""+id":"a""#, r#""+atomic":false"#, Some("a"), false),
+            (r#""+atomic":false"#, r#""+id":"b""#, Some("b"), false),
+            (r#""+atomic":false"#, r#""+atomic":true"#, None, true),
+        ] {
+            let tag =
+                |options, field| format!(r#"{{"G":{{{options},"{field}":{{"+channel":"VAL"}}}}}}"#);
+            let provider = BridgeProvider::new(Arc::new(PvDatabase::new()));
+            provider.load_info_group(b"A", &tag(first, "x")).unwrap();
+            provider.load_info_group(b"B", &tag(second, "y")).unwrap();
+            let def = provider.groups()["G"].clone();
+            assert_eq!(
+                (def.struct_id.as_deref(), def.atomic, def.members.len()),
+                (id, atomic, 2),
+                "{first} then {second}"
+            );
+        }
+    }
+
+    /// The channels already open on a group and those opened after another
+    /// file is loaded share its members, and so their `dbnd` baseline, unless
+    /// the file changes the group; then they still serialize on one lock.
+    #[test]
+    fn a_rebuild_keeps_a_group_its_sources_leave_alone() {
+        use epics_base_rs::server::database::PvDatabase;
+
+        const G: &str = r#"{"G":{"+id":"g","x":{"+channel":"VAL","+trigger":"*"}}}"#;
+        for (file, same) in [
+            (r#"{"H":{"x":{"+channel":"A.VAL"}}}"#, true),
+            (r#"{"G":{"x":{"+trigger":"*"}}}"#, true),
+            (r#"{"G":{"x":{"+putorder":1}}}"#, false),
+            (r#"{"G":{"x":{"+trigger":"x"}}}"#, false),
+            (r#"{"G":{"+id":"other"}}"#, false),
+            (r#"{"G":{"+atomic":false}}"#, false),
+        ] {
+            let provider = BridgeProvider::new(Arc::new(PvDatabase::new()));
+            provider.load_info_group(b"A", G).unwrap();
+            let before = provider.groups()["G"].clone();
+            provider.load_group_file_tracked("f", "", file).unwrap();
+            let after = provider.groups()["G"].clone();
+            assert_eq!(
+                Arc::ptr_eq(&before.channels, &after.channels),
+                same,
+                "{file}"
+            );
+            assert!(
+                Arc::ptr_eq(&before.atomic_write_lock, &after.atomic_write_lock),
+                "{file}"
+            );
+        }
     }
 
     /// The info(Q:group) tags of a whole database merge in one rebuild, so

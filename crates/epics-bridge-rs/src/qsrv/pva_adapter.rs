@@ -1257,7 +1257,8 @@ async fn serve_ca_pva_qsrv(
 /// Source order matches pvxs `GroupConfigProcessor`:
 ///
 ///  1. DB `info(Q:group, ...)` records (`loadConfigFromDb`) — every record
-///     carrying the tag contributes its group definition.
+///     carrying the tag contributes its group definition, record type by
+///     record type.
 ///  2. Queued `dbLoadGroup` files (`loadConfigFiles`) — drained from the
 ///     base startup queue ([`epics_base_rs::server::ioc_app::take_group_load_requests`]) in st.cmd order,
 ///     followed by `extra` (the caller-supplied requests described on
@@ -1269,8 +1270,7 @@ async fn serve_ca_pva_qsrv(
 ///  3. `process_groups()` — validate/resolve trigger references
 ///     (`resolveTriggerReferences` / `createGroups`).
 ///
-/// Cross-source duplicate fields collapse first-wins inside the provider's
-/// field-keyed merge, matching pvxs `fieldConfigMap` accumulation. A bad
+/// A key two sources give keeps the later value, as pvxs `fieldConfigMap`. A bad
 /// info tag warns and is skipped, a file that cannot be read, or one of
 /// `extra` that cannot be opened, prints pvxs's line and is skipped; a group
 /// file that does not parse aborts, as pvxs's throw out of its noexcept hook does.
@@ -1283,7 +1283,8 @@ async fn load_qsrv_groups(
 
     // 1. DB info(Q:group) records (pvxs loadConfigFromDb).
     let tags: Vec<(RecordName, String)> = db
-        .all_record_names()
+        .iterate_record_names()
+        .await
         .into_iter()
         .filter_map(|name| {
             let json = db
@@ -2843,6 +2844,60 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Of two sources of a key the later wins: tags go by the name of the
+    /// record type, then in load order, and a group file comes after them.
+    #[epics_base_rs::epics_test]
+    async fn group_sources_are_read_type_by_type_then_the_files() {
+        // The dbLoadGroup queue is the process's one.
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        use epics_base_rs::server::database::PvDatabase;
+        use epics_base_rs::server::ioc_app::GroupLoadRequest;
+        use epics_base_rs::server::records::{ai::AiRecord, bo::BoRecord};
+
+        let db = Arc::new(PvDatabase::new());
+        let tag = |name: &str, field: &str| {
+            let json = format!(r#"{{"G": {{"{field}": {{"+channel": "VAL"}}}}}}"#);
+            let rec = db.get_record(name).unwrap();
+            rec.write().set_info("Q:group", json);
+        };
+        db.add_record("OT:bo", Box::new(BoRecord::new(0)))
+            .await
+            .unwrap();
+        for name in ["OT:z", "OT:a", "OT:f"] {
+            db.add_record(name, Box::new(AiRecord::new(0.0)))
+                .await
+                .unwrap();
+        }
+        tag("OT:bo", "types");
+        tag("OT:z", "types");
+        tag("OT:a", "loaded");
+        tag("OT:f", "loaded");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("over.json");
+        std::fs::write(&path, r#"{"G": {"loaded": {"+putorder": 7}}}"#).unwrap();
+        let file = GroupLoadRequest {
+            filename: path.to_str().unwrap().into(),
+            macros: String::new(),
+        };
+
+        let provider = Arc::new(BridgeProvider::new(db.clone()));
+        load_qsrv_groups(&provider, &db, &[file]).await;
+        let members: Vec<_> = provider.groups()["G"]
+            .members
+            .iter()
+            .map(|m| (m.field_name.clone(), m.channel.clone(), m.put_order))
+            .collect();
+        assert_eq!(
+            members,
+            [
+                ("types".into(), b"OT:bo.VAL".to_vec(), None),
+                ("loaded".into(), b"OT:f.VAL".to_vec(), Some(7)),
+            ]
+        );
     }
 
     /// What `iocInit` serves is what the file each `dbLoadGroup` opened holds

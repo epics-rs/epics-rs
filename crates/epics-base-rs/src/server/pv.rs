@@ -1800,6 +1800,15 @@ impl ProcessVariable {
         self.write_hook.read().clone()
     }
 
+    /// The time [`Self::snapshot`] gives: the posted one, or now while none
+    /// is posted.
+    pub(crate) fn time(&self) -> WallTime {
+        let posted = self.posted_meta.read();
+        posted
+            .as_ref()
+            .map_or_else(crate::runtime::time::now_wall, |m| m.timestamp)
+    }
+
     /// Get the current value.
     ///
     /// Synchronous: a single-expression read-lock clone with no `.await`,

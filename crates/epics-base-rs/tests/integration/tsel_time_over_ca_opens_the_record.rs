@@ -6,6 +6,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::log::ErrlogCapture;
 use epics_base_rs::server::database::{CaLinkInit, LinkRef, LinkSet, ProcStack, PvDatabase};
@@ -53,6 +54,11 @@ async fn ioc(records: &str) -> (Arc<PvDatabase>, Arc<Source>) {
     let source = Arc::new(Source::default());
     let db = Arc::new(PvDatabase::new());
     db.register_link_set("ca", source.clone()).await;
+    init(&db, records).await;
+    (db, source)
+}
+
+async fn init(db: &Arc<PvDatabase>, records: &str) {
     IocBuilder::new()
         .with_database(db.clone())
         .db_string(records, &HashMap::new())
@@ -65,7 +71,6 @@ async fn ioc(records: &str) -> (Arc<PvDatabase>, Arc<Source>) {
     db.setup_external_link_opens().await;
     db.process_cp_links_on_connect().await;
     db.sync_external_link_puts().await;
-    (db, source)
 }
 
 async fn process(db: &PvDatabase, rec: &str) {
@@ -235,5 +240,36 @@ async fn a_simulated_input_keeps_its_stamp_under_a_time_link_that_is_down() {
         process(&db, rec).await;
         assert_eq!(stamp(&db, rec), (own, 5, tse, 0), "{rec}");
         assert_eq!(db.get_pv(rec).unwrap(), EpicsValue::Double(2.0));
+    }
+}
+
+/// A simple PV of this IOC lends its time, and no tag, over a DB link as
+/// over a CA link to it.
+#[epics_macros_rs::epics_test]
+async fn a_simple_pv_lends_its_time_over_either_link() {
+    let db = Arc::new(PvDatabase::new());
+    db.add_pv("SP", EpicsValue::Double(1.0)).await.unwrap();
+    let pv = db.find_pv("SP").unwrap();
+    pv.put(EpicsValue::Double(2.0)).unwrap();
+    let own = pv.snapshot().timestamp;
+    init(
+        &db,
+        r#"record(calc, "DB") { field(CALC, "1") field(TSEL, "SP.TIME") }
+           record(calc, "CA") { field(CALC, "1") field(TSEL, "SP.TIME CA") }"#,
+    )
+    .await;
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    let ca = db.link_set("ca").await.unwrap();
+    let mut links = db.record_link_fields("CA").into_iter();
+    let (_, _, link) = links.find(|(field, ..)| field == "TSEL").unwrap();
+    let link = link.external().expect("a CA link");
+    while !ca.is_connected(LinkRef::new(link.name, link.open)) {
+        assert!(Instant::now() < deadline, "SP.TIME CA never connects");
+        epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
+    }
+    for rec in ["DB", "CA"] {
+        set_stamp(&db, rec, src_time(), 5);
+        process(&db, rec).await;
+        assert_eq!(stamp(&db, rec), (own, 5, 0, 0), "{rec}");
     }
 }

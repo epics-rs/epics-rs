@@ -1469,7 +1469,7 @@ impl PvDatabase {
                     DbLinkAnswer::External => None,
                 };
                 TargetValue::NoRecord(
-                    self.simple_pv_bytes(&local_name(&target.record, &target.field))
+                    self.db_link_simple_pv(db)
                         .map(|pv| simple_pv_read(chain.as_deref(), &pv)),
                 )
             }
@@ -1606,6 +1606,14 @@ impl PvDatabase {
         if db.target_is_val() {
             return None;
         }
+        self.db_link_simple_pv(db)
+    }
+
+    /// The simple PV with the name `db` spells.
+    pub(super) fn db_link_simple_pv(
+        &self,
+        db: &crate::server::record::DbLink,
+    ) -> Option<Arc<crate::server::pv::ProcessVariable>> {
         let target = db.target();
         self.simple_pv_bytes(&local_name(&target.record, &target.field))
     }
@@ -2687,9 +2695,7 @@ impl PvDatabase {
                             self.db_link_answer(db),
                             DbLinkAnswer::Local(_) | DbLinkAnswer::Shadowed { .. }
                         ),
-                        LinkTarget::LocalNotRecord => self
-                            .simple_pv_bytes(&local_name(&target.record, &target.field))
-                            .is_some(),
+                        LinkTarget::LocalNotRecord => self.db_link_simple_pv(db).is_some(),
                         LinkTarget::External => false,
                     }
                 }
@@ -9030,9 +9036,9 @@ mod a_dropped_link_takes_no_late_open {
         assert!(db.process_record("N").await.is_ok());
     }
 
-    /// A `.TIME` TSEL to a simple PV is a DB link with no record to take a
-    /// stamp from, so no CA lset is asked; one to a name nothing here serves
-    /// is a CA link, stamped by its lset, which has no tag to lend.
+    /// A `.TIME` TSEL to a simple PV is a DB link and takes that PV's time, so
+    /// no CA lset is asked; one to a name nothing here serves is a CA link,
+    /// stamped by its lset. Neither has a tag to lend.
     #[epics_macros_rs::epics_test]
     async fn a_tsel_to_a_simple_pv_asks_no_ca_lset_for_its_stamp() {
         struct Stamps;
@@ -9050,13 +9056,20 @@ mod a_dropped_link_takes_no_late_open {
         }
         let db = Arc::new(PvDatabase::new());
         db.add_pv("SP:X", EpicsValue::Double(1.0)).await.unwrap();
+        let own = crate::types::WallTime::from_unix(1_100_000_000, 5);
+        let mut posted = crate::server::snapshot::Snapshot::new(EpicsValue::Double(2.0), 0, 0, own);
+        posted.user_tag = 9;
+        let pv = db.find_pv("SP:X").unwrap();
+        pv.set_snapshot(posted).unwrap();
         db.register_link_set("ca", Arc::new(Stamps)).await;
         db.ca_link_init();
         crate::server::ioc_builder::IocBuilder::new()
             .with_database(db.clone())
             .db_string(
                 r#"record(ai, "R1") {field(TSEL, "SP:X.TIME")}
-                   record(ai, "R2") {field(TSEL, "OTHER.TIME")}"#,
+                   record(ai, "R2") {field(TSEL, "OTHER.TIME")}
+                   record(ai, "INP") {field(INP, "SP:X") field(TSE, "-2")}
+                   record(ai, "SIOL") {field(SIOL, "SP:X") field(SIMM, "1") field(TSE, "-2")}"#,
                 &HashMap::new(),
             )
             .unwrap()
@@ -9065,7 +9078,7 @@ mod a_dropped_link_takes_no_late_open {
             .unwrap();
         crate::server::ioc_app::init_links(&db).await;
         db.process_cp_links_on_connect().await;
-        for rec in ["R1", "R2"] {
+        for rec in ["R1", "R2", "INP", "SIOL"] {
             let _ = db.process_record(rec).await;
         }
         let stamp = |rec: &str| {
@@ -9074,7 +9087,9 @@ mod a_dropped_link_takes_no_late_open {
             (c.time, c.utag)
         };
         let theirs = crate::types::WallTime::from_unix(1_000_000_000, 0);
-        assert_ne!(stamp("R1").0, theirs);
+        for rec in ["R1", "INP", "SIOL"] {
+            assert_eq!(stamp(rec), (own, 0), "{rec}");
+        }
         assert_eq!(stamp("R2"), (theirs, 0));
     }
 

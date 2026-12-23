@@ -5882,8 +5882,9 @@ impl PvDatabase {
     /// and this port drops it at the same call sites C does.
     ///
     /// `None` is C's non-zero return (`S_db_noLSET`, or an unresolvable
-    /// target). A `None` tag is a link whose lset has only `getTimeStamp`,
-    /// which leaves the caller's `utag` as it is: a CA link (`dbCa.c:828`).
+    /// target). A `None` tag leaves the caller's `utag` as it is: a CA link,
+    /// whose lset has only `getTimeStamp` (`dbCa.c:828`), and a simple PV of
+    /// this IOC, which lends the time a GET of it shows.
     pub(super) fn db_get_time_stamp_tag(
         &self,
         link: &crate::server::record::ParsedLink,
@@ -5993,7 +5994,9 @@ impl PvDatabase {
                 let g = src.read();
                 Some((g.common.time, Some(g.common.utag)))
             }
-            super::links::LinkTarget::LocalNotRecord => None,
+            super::links::LinkTarget::LocalNotRecord => {
+                Some((self.db_link_simple_pv(db)?.time(), None))
+            }
             super::links::LinkTarget::External => self.ca_link_time_stamp(db.external()),
         }
     }

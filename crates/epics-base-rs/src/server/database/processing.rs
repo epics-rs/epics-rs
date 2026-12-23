@@ -1878,6 +1878,28 @@ impl AsyncDbHandle {
         })
     }
 
+    /// Has the record's device asked for what a driver's callback left with it
+    /// ([`land_callback`](crate::server::device_support::DeviceSupport::land_callback))
+    /// where C's callback has its turn under `dbScanLock`, without waiting for
+    /// it: by the next thread that takes the record's lock set, before it
+    /// reads any record. On a thread that holds the set, now; from inside the
+    /// record's own dset call, once that returns. `false` if there is no such
+    /// record.
+    pub fn owe_landing(&self, name: impl AsRef<[u8]>) -> bool {
+        let Some(rec) = self.db().and_then(|db| db.get_record(name.as_ref())) else {
+            return false;
+        };
+        if !rec.lock_record().held_by_this_thread() {
+            super::owe_fresh_hold(&rec);
+        } else if rec.busy_on_this_thread() {
+            let own = rec.clone();
+            super::owe_callback(&rec, Box::new(move || own.land_callback()));
+        } else {
+            rec.land_callback();
+        }
+        true
+    }
+
     /// [`with_instance`](Self::with_instance) for device support whose run
     /// puts to fields or processes records (StreamEpics.cc `matchValue`'s
     /// `dbPut`/`dbPutField`): the record's set taken, as C's `dbScanLock`,

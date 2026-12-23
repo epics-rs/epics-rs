@@ -2,6 +2,8 @@
 //! one binary: test `t` of the former binary `X` is `X::t` here, and
 //! `binary(integration) & test(/^X::/)` selects what `X` ran.
 
+#[cfg(feature = "epics")]
+mod a_driver_callback_takes_no_record_lock;
 mod a_failed_array_write_raises_read_alarm;
 mod a_plain_put_sees_a_failed_asyn_write_only_on_a_sync_port;
 mod a_readback_past_the_table_raises_write_invalid;
@@ -45,7 +47,7 @@ mod device_support_brings_the_shell_commands;
 #[cfg(feature = "epics")]
 mod enum_property_post_mask;
 #[cfg(feature = "epics")]
-mod enum_table_lands_under_the_record_lock;
+mod enum_table_lands_before_the_next_value;
 mod errlog_trace_console_keeps_device_bytes;
 mod errlog_trace_is_one_message_per_c_print;
 #[cfg(feature = "epics")]
@@ -93,7 +95,7 @@ mod readback_error_raises_write_alarm;
 mod record_seam_gate;
 mod reuse_port_before_bind;
 #[cfg(feature = "epics")]
-mod ring_size_0_copies_under_the_record_lock;
+mod ring_size_0_lands_with_the_records_holder;
 mod serial_port_trace_lines;
 mod single_device_addr_connect_is_the_port;
 mod single_device_port_ignores_the_address;

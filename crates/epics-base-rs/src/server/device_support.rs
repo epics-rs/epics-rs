@@ -1107,6 +1107,17 @@ pub trait DeviceSupport: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// Stores in `record` what a driver's callback left with the device since
+    /// the last call, and returns the post that goes with it. A callback that
+    /// comes with the driver's port locked must not wait for the record's
+    /// lock, whose holder may be waiting for the port: it leaves the value
+    /// with the device and calls
+    /// [`AsyncDbHandle::owe_landing`](crate::server::database::AsyncDbHandle::owe_landing),
+    /// which has this called. Default: nothing left.
+    fn land_callback(&mut self, _record: &mut dyn Record) -> Option<DevicePost> {
+        None
+    }
+
     /// Whether this device drives record processing from its own callback
     /// channel independently of the runtime `SCAN` menu.
     ///

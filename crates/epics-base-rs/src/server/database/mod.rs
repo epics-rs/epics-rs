@@ -113,7 +113,7 @@ pub mod destroy_signal_hook {
 use record_lock::Membership;
 pub(crate) use record_lock::{
     CycleHints, FrameGate, InFrame, InitPass, LockRecord, OwedRead, ReadWait, SetGuard,
-    owe_callback, owe_cvt, owe_read,
+    owe_callback, owe_fresh_hold, owe_read,
 };
 pub use record_lock::{
     LockSetInfo, LockSetReport, ManyLock, ManyRecordWriteGuard, RecordWriteGuard,

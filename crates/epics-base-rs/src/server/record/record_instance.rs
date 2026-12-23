@@ -4026,7 +4026,7 @@ impl RecordCell {
     /// [`Self::no_elements`] as C's `dbNameToAddr` RUNS it: the record's
     /// `cvt_dbaddr` too, on the field's first resolve ([`Self::cvt_resolved`]),
     /// now if the record is free, else owed to the next fresh hold of its set
-    /// (`record_lock::owe_cvt`).
+    /// (`record_lock::owe_fresh_hold`).
     pub(crate) fn resolve_addr(self: &Arc<Self>, field: &str) -> Option<u32> {
         use std::sync::atomic::Ordering::{Relaxed, Release};
         let count = self.no_elements(field)?;
@@ -4045,7 +4045,7 @@ impl RecordCell {
             match self.try_read() {
                 // SAFETY: `_held` is a shared borrow of this record.
                 Some(_held) => unsafe { self.apply_cvt_pending() },
-                None => crate::server::database::owe_cvt(self),
+                None => crate::server::database::owe_fresh_hold(self),
             }
         }
         Some(count)
@@ -4381,6 +4381,19 @@ impl RecordCell {
         RecordMut {
             cell: self,
             _set: None,
+        }
+    }
+
+    /// Has the bound device store what a driver's callback left with it
+    /// ([`DeviceSupport::land_callback`](crate::server::device_support::DeviceSupport::land_callback)),
+    /// and posts what it returns.
+    pub(crate) fn land_callback(&self) {
+        let mut guard = self.write();
+        let instance = &mut *guard;
+        if let Some(dev) = instance.device.as_mut()
+            && let Some(post) = dev.land_callback(&mut *instance.record)
+        {
+            instance.post_device_values(vec![post]);
         }
     }
 

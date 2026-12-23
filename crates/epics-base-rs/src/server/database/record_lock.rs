@@ -359,10 +359,10 @@
 // so none of them needs a reactor and there is nothing to account for.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
+use std::sync::{Arc, Weak};
 
 use crate::server::record::RecordCell;
 use crate::server::record::record_instance::{HeldMut, RecordRef};
@@ -428,11 +428,12 @@ struct LockSet {
     /// `dbProcess` is running under this set, as [`InFrame::trace_enter`]'s
     /// token, or 0. Written only under `lock`.
     trace: AtomicUsize,
-    /// Records whose `cvt_dbaddr` a lock-free resolve found busy
-    /// ([`owe_cvt`]): the next fresh hold of this set runs it
-    /// ([`Self::admit_owed`]) before the holder reads any of them. A leaf
-    /// lock, taken with or without the set.
-    owed: std::sync::Mutex<Vec<Arc<RecordCell>>>,
+    /// Records whose `cvt_dbaddr` a lock-free resolve found busy, or whose
+    /// device a driver's callback left a value with ([`owe_fresh_hold`]): the
+    /// next fresh hold of this set sees to both ([`Self::admit_owed`]) before
+    /// the holder reads any of them. A leaf lock, taken with or without the
+    /// set. Weak, as a set outlives its database.
+    owed: std::sync::Mutex<VecDeque<Weak<RecordCell>>>,
     /// Driver callbacks that reached a member record on the holding thread
     /// while it had the record borrowed or lent to a dset call
     /// ([`owe_callback`]), in arrival order: the record's frame runs its own
@@ -906,17 +907,19 @@ impl Drop for ReadWait {
     }
 }
 
-/// Owe `cell`'s pending `cvt_dbaddr` to the set it is in, for that set's next
-/// fresh hold — a lock-free `dbNameToAddr` that found the record busy. The
-/// re-check closes a merge that moved the record between the read of its set
-/// and the push: the entry is pushed again behind the new set, and the stale
-/// one is skipped by the drain.
-pub(crate) fn owe_cvt(cell: &Arc<RecordCell>) {
+/// Owe `cell` to the next fresh hold of the set it is in: its pending
+/// `cvt_dbaddr`, from a lock-free `dbNameToAddr` that found the record busy,
+/// and its device's `land_callback`. The re-check closes a merge that moved
+/// the record between the read of its set and the push: the entry is pushed
+/// again behind the new set, and the stale one is skipped by the drain.
+pub(crate) fn owe_fresh_hold(cell: &Arc<RecordCell>) {
     loop {
         let set = cell.lock_record().set();
         {
             let mut owed = set.owed.lock().unwrap_or_else(|e| e.into_inner());
-            owed.push(Arc::clone(cell));
+            if !owed.iter().any(|c| std::ptr::eq(c.as_ptr(), &**cell)) {
+                owed.push_back(Arc::downgrade(cell));
+            }
             set.has_owed.store(true, Ordering::Release);
         }
         if std::ptr::eq(cell.lock_record().set(), set) {
@@ -997,7 +1000,7 @@ fn new_set(id: u64) -> Set {
         release_owed: AtomicU8::new(0),
         held: std::cell::UnsafeCell::new(None),
         trace: AtomicUsize::new(0),
-        owed: std::sync::Mutex::new(Vec::new()),
+        owed: std::sync::Mutex::new(VecDeque::new()),
         callbacks: std::sync::Mutex::new(std::collections::VecDeque::new()),
         reads: std::sync::Mutex::new(Vec::new()),
     }))
@@ -1149,7 +1152,9 @@ impl LockSet {
             return self.reenter();
         }
         self.lock_fresh(me);
-        SetGuard::of(self)
+        let guard = SetGuard::of(self);
+        self.admit_owed();
+        guard
     }
 
     /// One more level on a thread that already holds the set. The caller
@@ -1219,7 +1224,6 @@ impl LockSet {
         self.depth.store(1, Ordering::Relaxed);
         #[cfg(debug_assertions)]
         SETS_HELD.with(|n| n.set(n.get() + 1));
-        self.admit_owed();
     }
 
     /// Wait for the mutex linked as a [`Taker`] of this set, for
@@ -1238,9 +1242,10 @@ impl LockSet {
         guard
     }
 
-    /// Run what [`owe_cvt`] left on this set. Called wherever a hold is taken
-    /// fresh — [`Self::lock_fresh`], and the callers of
-    /// [`Self::try_lock_fresh`] — where no borrow of any member can be live.
+    /// See to what [`owe_fresh_hold`] left on this set. Called wherever a hold
+    /// is taken fresh — by the callers of [`Self::lock_fresh`] and
+    /// [`Self::try_lock_fresh`] — where no borrow of any member can be live,
+    /// and once a guard gives the hold up if a landing panics.
     #[inline(always)]
     fn admit_owed(&'static self) {
         #[cfg(feature = "test-hooks")]
@@ -1250,39 +1255,54 @@ impl LockSet {
         }
     }
 
+    /// One cell at a time, so that a landing that panics leaves the others
+    /// owed; as many as there are now, so that a driver cannot keep a holder
+    /// here.
     #[cold]
     #[inline(never)]
     fn drain_owed(&'static self) {
-        let cells = {
-            let mut owed = self.owed.lock().unwrap_or_else(|e| e.into_inner());
-            self.has_owed.store(false, Ordering::Relaxed);
-            std::mem::take(&mut *owed)
-        };
-        for cell in cells {
+        let mut turns = usize::MAX;
+        loop {
+            let cell = {
+                let mut owed = self.owed.lock().unwrap_or_else(|e| e.into_inner());
+                turns = turns.min(owed.len());
+                if turns == 0 {
+                    self.has_owed.store(!owed.is_empty(), Ordering::Relaxed);
+                    return;
+                }
+                turns -= 1;
+                owed.pop_front()
+            };
             // An entry a merge moved elsewhere was forwarded by
-            // `Registry::place` or re-owed by `owe_cvt`'s re-check.
-            if std::ptr::eq(cell.lock_record().set(), self) {
+            // `Registry::place` or re-owed by `owe_fresh_hold`'s re-check.
+            if let Some(cell) = cell.and_then(|cell| cell.upgrade())
+                && std::ptr::eq(cell.lock_record().set(), self)
+            {
                 // SAFETY: this thread took the set fresh, so no borrow of any
                 // member record is live.
                 unsafe { cell.apply_cvt_pending() };
+                cell.land_callback();
             }
         }
     }
 
     /// Move `lr`'s owed cells to `to` — [`Registry::place`] moving the record.
     ///
-    /// Always under `owed`, never on a `has_owed` test: [`owe_cvt`] stores the
-    /// flag and then loads the record's set, this stores the set and then
-    /// would load the flag, and both loads may see the old value. The mutex
-    /// orders the two: either this sees the entry, or `owe_cvt`'s re-check
-    /// sees the new set and owes it there. Merges are cold.
+    /// Always under `owed`, never on a `has_owed` test: [`owe_fresh_hold`]
+    /// stores the flag and then loads the record's set, this stores the set
+    /// and then would load the flag, and both loads may see the old value. The
+    /// mutex orders the two: either this sees the entry, or
+    /// `owe_fresh_hold`'s re-check sees the new set and owes it there. Merges
+    /// are cold.
     fn forward_owed(&self, lr: &LockRecord, to: Set) {
         let mut owed = self.owed.lock().unwrap_or_else(|e| e.into_inner());
         let mut moved = Vec::new();
         owed.retain(|cell| {
-            let mine = std::ptr::eq(&**cell.lock_record(), lr);
+            let mine = cell
+                .upgrade()
+                .is_some_and(|cell| std::ptr::eq(&**cell.lock_record(), lr));
             if mine {
-                moved.push(Arc::clone(cell));
+                moved.push(cell.clone());
             }
             !mine
         });
@@ -5444,6 +5464,45 @@ mod tests {
         assert!(!set.is_locked());
         assert_eq!(set.owner.load(Ordering::Relaxed), 0);
         assert_eq!(set.depth.load(Ordering::Relaxed), 0);
+    }
+
+    /// Boundary: a landing unwinds out of a fresh hold. The set is given up,
+    /// and what the other records of the set are owed waits for the next hold.
+    #[test]
+    fn a_panic_inside_a_landing_leaves_the_other_records_owed() {
+        use crate::error::CaResult;
+        use crate::server::device_support::{DevicePost, DeviceSupport};
+        use crate::server::record::Record;
+        struct Lands(Arc<AtomicUsize>, bool);
+        impl DeviceSupport for Lands {
+            fn write(&mut self, _: &mut dyn Record) -> CaResult<()> {
+                Ok(())
+            }
+            fn dtyp(&self) -> &str {
+                "Lands"
+            }
+            fn land_callback(&mut self, _: &mut dyn Record) -> Option<DevicePost> {
+                assert!(!self.1, "landing unwound");
+                self.0.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+        let db = PvDatabase::new();
+        let (bad, good) = (adopted_cell(&db, "OL:BAD"), adopted_cell(&db, "OL:GOOD"));
+        db.build_lock_sets();
+        db.merge_sets(b"OL:BAD", b"OL:GOOD");
+        let landed = Arc::new(AtomicUsize::new(0));
+        for (cell, panics) in [(&bad, true), (&good, false)] {
+            cell.write().device = Some(Box::new(Lands(landed.clone(), panics)));
+        }
+        owe_fresh_hold(&bad);
+        owe_fresh_hold(&good);
+        let hold = || drop(db.lock_instance(&good));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(hold)).is_err());
+        assert!(!good.lock_record().set().is_locked());
+        assert_eq!(landed.load(Ordering::Relaxed), 0);
+        hold();
+        assert_eq!(landed.load(Ordering::Relaxed), 1);
     }
 
     /// Boundary: the same unwind out of the park's release. The set is

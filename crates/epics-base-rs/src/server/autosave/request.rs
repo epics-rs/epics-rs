@@ -6,6 +6,7 @@ use super::macros::MacroContext;
 use super::save_set::FileMacros;
 use super::settings::SrSettings;
 use super::startup::is_valid_first_pv_char;
+use crate::server::db_loader::MacroDefs;
 use crate::types::PvString;
 
 /// A single entry parsed from a .req file.
@@ -395,26 +396,12 @@ fn read_req_file(
             let eline = String::from_utf8_lossy(&eline);
             // C opens the name it splits from the expanded line.
             let (template_file, new_macro) = c_include_args(eline.trim_start());
-            let inline_macros = include_macro_text(&line);
-
-            // Merge inline macros in macLib's order: split the RAW text into
-            // definitions, THEN expand each value through the parent context
-            // (C `macParseDefns` keeps values verbatim, `macUtil.c:74-196`,
-            // and `macGetValue` expands them on lookup). Expanding the whole
-            // string first let a comma that arrived from INSIDE a value act
-            // as a separator: with a parent `SUB=a,b`, `file "sub.req",
-            // P=$(P), S=$(SUB)` became `P=IOC:,S=a,b` and then `S=a`, with
-            // the bare `b` dropped and no message.
             // The included file sees only its own line's definitions, as C
             // hands `readReqFile` the include's macro string and nothing
-            // else (save_restore.c:3640). Each value is expanded through
-            // this level after the split, so a comma from inside a value
-            // does not end a definition the way C's whole-line expansion
-            // lets it.
+            // else (save_restore.c:3640).
+            let raw = split_include(&line).1;
             let child_macros = MacroContext::from_defs(
-                MacroContext::defn_pairs(inline_macros)
-                    .map(|(name, raw)| (name, macros.expand_part(&raw)))
-                    .collect(),
+                include_defs(raw.strip_prefix('"').unwrap_or(raw), macros),
                 !new_macro.is_empty(),
             );
 
@@ -512,12 +499,107 @@ fn c_include_args(eline: &str) -> (String, String) {
     (name.to_string(), new_macro)
 }
 
-/// A `file` line's definitions before expansion: the text after
-/// [`split_include`]'s name, less a closing quote and one separating comma.
-fn include_macro_text(line: &str) -> &str {
-    let rest = split_include(line).1;
-    let rest = rest.strip_prefix('"').unwrap_or(rest).trim();
-    rest.strip_prefix(',').unwrap_or(rest).trim_start()
+/// One definition of a `file` line.
+#[derive(Default)]
+struct IncludeDefn {
+    text: String,
+    /// Where `text` has the `=` after its name.
+    eq: Option<usize>,
+    /// Whether a comma, and not only blanks, parts it from the one before.
+    after_comma: bool,
+}
+
+impl IncludeDefn {
+    fn awaits_value(&self) -> bool {
+        self.eq.is_some_and(|eq| eq + 1 == self.text.len())
+    }
+
+    /// Ends the definition; blanks round an `=` part nothing.
+    fn finish(self, defns: &mut Vec<Self>) {
+        match defns.last_mut() {
+            _ if self.text.is_empty() => {}
+            Some(name) if !self.after_comma && name.eq.is_none() && self.eq == Some(0) => {
+                name.eq = Some(name.text.len());
+                name.text.push_str(&self.text);
+            }
+            Some(named) if !self.after_comma && named.awaits_value() && self.eq.is_none() => {
+                named.text.push_str(&self.text);
+            }
+            _ => defns.push(self),
+        }
+    }
+}
+
+/// `text` split as C's `readReqFile` splits the expanded line
+/// (save_restore.c:3629-3645): at blanks and commas alike, without the
+/// double quotes put round definitions. A separator inside a `$(...)`, a
+/// quoted value or an escape belongs to the value.
+fn split_include_defns(text: &str) -> Vec<IncludeDefn> {
+    let mut defns: Vec<IncludeDefn> = Vec::new();
+    let mut defn = IncludeDefn::default();
+    let mut closers: Vec<char> = Vec::new();
+    let mut wrapped = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let within = closers.last().copied();
+        let of_value = !defn.text.is_empty()
+            || !defn.after_comma && defns.last().is_some_and(IncludeDefn::awaits_value);
+        match (c, chars.peek()) {
+            ('\\', Some(_)) => {
+                defn.text.push(c);
+                defn.text.extend(chars.next());
+            }
+            ('$', Some(&open @ ('(' | '{'))) if !matches!(within, Some('"' | '\'')) => {
+                defn.text.push(c);
+                defn.text.extend(chars.next());
+                closers.push(if open == '(' { ')' } else { '}' });
+            }
+            _ if within.is_some() => {
+                if within == Some(c) {
+                    closers.pop();
+                }
+                defn.text.push(c);
+            }
+            ('"', _) if wrapped || !of_value => wrapped = !wrapped,
+            _ if c == ',' || c_isspace(c) => {
+                if !defn.text.is_empty() {
+                    std::mem::take(&mut defn).finish(&mut defns);
+                }
+                defn.after_comma |= c == ',';
+            }
+            _ => {
+                if matches!(c, '"' | '\'') {
+                    closers.push(c);
+                }
+                if c == '=' && defn.eq.is_none() {
+                    defn.eq = Some(defn.text.len());
+                }
+                defn.text.push(c);
+            }
+        }
+    }
+    defn.finish(&mut defns);
+    defns
+}
+
+/// The definitions of a `file` line's `raw` text, each value expanded
+/// through `macros` after the split: a comma or blank that comes out of a
+/// macro ends no definition, where C expands the whole line first.
+fn include_defs(raw: &str, macros: &MacroContext) -> MacroDefs {
+    let mut defs = Vec::new();
+    for IncludeDefn { text, eq, .. } in split_include_defns(raw) {
+        if let Some(eq) = eq {
+            let expand = |part| macros.expand_part(part);
+            defs.push((expand(&text[..eq]), expand(&text[eq + 1..])));
+            continue;
+        }
+        // A macro that holds definitions.
+        for IncludeDefn { text, eq, .. } in split_include_defns(&macros.expand_part(&text)) {
+            defs.extend(eq.map(|eq| (text[..eq].to_string(), text[eq + 1..].to_string())));
+        }
+    }
+    defs.retain(|(name, _)| !name.is_empty());
+    defs.into()
 }
 
 /// C `readReqFile`'s channel name (save_restore.c:3605-3650): the expanded
@@ -569,26 +651,70 @@ mod tests {
         assert_eq!(entries[0].expanded_from, Some("$(P)a 0.5".into()));
     }
 
-    /// The name ends where C's does; the definitions follow it.
+    /// The name ends where C's does.
     #[test]
     fn an_include_line_splits_as_c_reads_it() {
-        for (line, name, defs) in [
+        for (line, name) in [
             (
                 "file \"ADBase_settings.req\", P=$(P), R=$(R)",
                 "ADBase_settings.req",
-                "P=$(P), R=$(R)",
             ),
             (
                 "file NDFile_settings.req,  P=$(P), R=netCDF1:",
                 "NDFile_settings.req,",
-                "P=$(P), R=netCDF1:",
             ),
-            ("file \"foo.req\"", "foo.req", ""),
-            ("file foo.req P=X", "foo.req", "P=X"),
-            ("file foo.req#P=X", "foo.req", "#P=X"),
+            ("file \"foo.req\"", "foo.req"),
+            ("file foo.req P=X", "foo.req"),
+            ("file foo.req#P=X", "foo.req"),
         ] {
             assert_eq!(split_include(line).0, name, "{line}");
-            assert_eq!(include_macro_text(line), defs, "{line}");
+        }
+    }
+
+    #[test]
+    fn include_definitions_end_at_a_separator_no_value_holds() {
+        let macros = MacroContext::from_map(
+            [("P", "ioc:"), ("L", "a, b"), ("ALL", "P=x:,R=m2")]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .into(),
+        );
+        for (raw, defs) in [
+            ("P=$(P),R=m1", "P=ioc: R=m1"),
+            ("P=$(P) R=m1", "P=ioc: R=m1"),
+            ("P=$(P)\tR=m1", "P=ioc: R=m1"),
+            (" , P=$(P) ,, R=m1 , ", "P=ioc: R=m1"),
+            ("\"P=$(P),R=m1\"", "P=ioc: R=m1"),
+            ("\"P=$(P) R=m1\"", "P=ioc: R=m1"),
+            ("\"P=$(P)\",\"R=m1\"", "P=ioc: R=m1"),
+            ("\"P=$(P)\" \"R=m1\"", "P=ioc: R=m1"),
+            ("P=$(P) # R=m1", "P=ioc: R=m1"),
+            ("$(ALL)", "P=x: R=m2"),
+            ("$(ALL) S=1", "P=x: R=m2 S=1"),
+            // The separator is the value's.
+            ("P=$(L) R=m1", "P=a, b R=m1"),
+            ("P=$(U=a b) R=m1", "P=a b R=m1"),
+            ("P=$(L,X=1) R=m1", "P=a, b R=m1"),
+            ("P=${U=$(V=a b)} R=m1", "P=a b R=m1"),
+            ("P='a, b' R=m1", "P='a, b' R=m1"),
+            ("P=\"a, b\" R=m1", "P=\"a, b\" R=m1"),
+            ("P=a\\, R=m1", "P=a\\, R=m1"),
+            // Blanks round the `=`, and an empty value.
+            ("P = $(P), SYS = m1", "P=ioc: SYS=m1"),
+            ("P = $(P) SYS = m1", "P=ioc: SYS=m1"),
+            ("P = \"a b\" SYS=m1", "P=\"a b\" SYS=m1"),
+            ("SYS= R=m1", "SYS= R=m1"),
+            ("SYS=, R=m1", "SYS= R=m1"),
+            ("P=$(P)=R", "P=ioc:=R"),
+            ("", ""),
+        ] {
+            let got: Vec<String> = include_defs(raw, &macros)
+                .iter()
+                .map(|(name, value)| {
+                    let text = String::from_utf8_lossy;
+                    format!("{}={}", text(name), text(value))
+                })
+                .collect();
+            assert_eq!(got.join(" "), defs, "{raw}");
         }
     }
 

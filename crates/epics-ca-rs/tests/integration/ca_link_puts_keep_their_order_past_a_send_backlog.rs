@@ -302,6 +302,7 @@ type Staged = Vec<&'static str>;
 async fn stage(db: &PvDatabase, puts: &Staged) {
     for (n, name) in (1..).zip(puts) {
         put(db, name, EpicsValue::Double(f64::from(n))).await;
+        // not-a-wait: pacing, so that a put may be issued before the next
         sleep(Duration::from_millis(2)).await;
     }
 }

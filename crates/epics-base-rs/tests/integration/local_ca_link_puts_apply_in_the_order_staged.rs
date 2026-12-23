@@ -94,6 +94,7 @@ fn each_target_processes_before_the_next_is_put() {
             let order = order.clone();
             move |_, name| {
                 if name == "T0" {
+                    // not-a-wait: the time this target processes for
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 order.lock().unwrap().push(name.to_string());
@@ -199,6 +200,7 @@ fn a_put_whose_target_or_link_is_deleted_lets_the_next_go() {
             move |_, name| {
                 seen.lock().unwrap().push(name.to_string());
                 if ["T2", "T4"].contains(&name) {
+                    // not-a-wait: the time these targets process for
                     std::thread::sleep(Duration::from_millis(100));
                 }
             }
@@ -224,6 +226,7 @@ fn a_put_whose_target_or_link_is_deleted_lets_the_next_go() {
             });
             is_seen(busy).await;
             process(&db, puts).await;
+            // not-a-wait: pacing, so the first put waits for its target
             sleep(Duration::from_millis(20)).await;
             assert!(db.remove_record(deleted).await);
             is_seen(next).await;

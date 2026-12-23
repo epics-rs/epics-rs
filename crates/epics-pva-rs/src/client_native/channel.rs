@@ -255,6 +255,7 @@ pub(crate) struct Binding {
     ended: Notify,
     /// What the channel's bindings share; none for a bare registration.
     link: Option<Arc<Link>>,
+    cid: u32,
 }
 
 /// What a channel's bindings share.
@@ -292,11 +293,16 @@ struct Connectors {
 }
 
 impl Binding {
-    fn of(link: &Arc<Link>) -> Arc<Self> {
+    fn of(ch: &Channel) -> Arc<Self> {
         Arc::new(Self {
-            link: Some(Arc::clone(link)),
+            link: Some(Arc::clone(&ch.link)),
+            cid: ch.cid,
             ..Self::default()
         })
+    }
+
+    pub(crate) fn cid(&self) -> u32 {
+        self.cid
     }
 
     pub(crate) fn is_destroyed(&self) -> bool {
@@ -2310,7 +2316,7 @@ impl Channel {
             let req = codec.build_create_channel(this.cid, &this.pv_name);
 
             // The router decodes the reply, counts it and registers its SID.
-            let binding = Binding::of(&this.link);
+            let binding = Binding::of(&this);
             let waiter = server.register_cid_waiter(this.cid, &this.stats, &binding);
             // pvxs counts the request and its reply against the channel before
             // it has a SID (clientconn.cpp:113, :366).
@@ -2534,6 +2540,14 @@ impl PacedCallbacks {
                 "{whose} never ended"
             );
         }
+    }
+}
+
+#[cfg(all(test, tokio_backend))]
+impl Channel {
+    /// The channel waits in the search ring.
+    pub(crate) fn is_searched(&self) -> bool {
+        matches!(&*self.search.lock(), Search::Pending { .. })
     }
 }
 
@@ -3512,6 +3526,17 @@ mod tests {
         crate::server_native::PvaServer,
         super::super::search_engine::SearchHit,
     ) {
+        serve(&[name], config)
+    }
+
+    #[cfg(tokio_backend)]
+    fn serve(
+        names: &[&str],
+        config: crate::server_native::PvaServerConfig,
+    ) -> (
+        crate::server_native::PvaServer,
+        super::super::search_engine::SearchHit,
+    ) {
         use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
         use crate::server_native::{PvaServer, SharedPV, SharedSource};
 
@@ -3528,7 +3553,9 @@ mod tests {
         )
         .unwrap();
         let source = SharedSource::new();
-        source.add(name, pv);
+        for name in names {
+            source.add(*name, pv.clone());
+        }
         let server = PvaServer::start(Arc::new(source), config).unwrap();
         let hit = super::super::search_engine::SearchHit {
             server: server.tcp_addr(),
@@ -4075,6 +4102,42 @@ mod tests {
         ch.disconnect();
         assert_eq!(alive_tasks(), before, "the ended SID started a task");
         pending_ticket(&ch);
+    }
+
+    /// The channels of a lost circuit are searched again in the order they were
+    /// made, whatever order their servers' SIDs came in, as pvxs walks its
+    /// `chanBySID` map (`clientconn.cpp:186-203`).
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_lost_circuits_channels_are_searched_in_the_order_they_were_made() {
+        use crate::client_native::search_engine::searched_names;
+        const NAMES: [&str; 8] = [
+            "LOST:H", "LOST:C", "LOST:F", "LOST:A", "LOST:G", "LOST:B", "LOST:E", "LOST:D",
+        ];
+        let (server, hit) = serve(&NAMES, crate::server_native::PvaServerConfig::isolated());
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+        let mut held = Vec::new();
+        for name in NAMES {
+            held.push(client.connect(name).exec().await.unwrap());
+        }
+        assert_eq!(searched_names(&sink, NAMES.len()).await, NAMES);
+        for name in NAMES.iter().rev() {
+            let ch = client.channel(name).await.unwrap();
+            pending_ticket(&ch).found(hit.clone());
+            let start = std::time::Instant::now();
+            while !ch.is_active() {
+                assert!(
+                    start.elapsed() < fact_budget::FACT_BUDGET,
+                    "{name} never connected"
+                );
+                epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+        while sink.recv(&mut [0u8; 2048]).is_ok() {}
+
+        server.stop();
+        assert_eq!(searched_names(&sink, NAMES.len()).await, NAMES);
     }
 
     /// A CREATE_CHANNEL waits for its reply, as pvxs leaves the channel

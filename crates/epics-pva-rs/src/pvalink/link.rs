@@ -15,6 +15,7 @@ use parking_lot::Mutex;
 use tokio::sync::{oneshot, watch};
 
 use crate::client::PvaClient;
+use crate::client_native::context::ConnectHandle;
 use crate::client_native::ops_v2::{
     MonitorEvent, MonitorEventMask, OpLife, PutLeaf, PutOp, PutSent, effective_typed_put_path,
 };
@@ -2056,6 +2057,14 @@ struct StagedPut {
     retry: bool,
 }
 
+/// Makes the client's channel and keeps it in the search ring while it has no
+/// server, as pvxs keeps every channel: a lost circuit's channels are then
+/// searched again in the order they were made, not as each monitor wakes.
+/// `None` if the client cannot search, which the monitor meets too.
+async fn hold_channel(client: &PvaClient, pv_name: &str) -> Option<ConnectHandle> {
+    client.connect(pv_name).exec().await.ok()
+}
+
 struct MonitorAbort(TaskAbortHandle);
 
 impl Drop for MonitorAbort {
@@ -2092,7 +2101,7 @@ impl PvaLink {
         let reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("PvaLink::open is awaited on the IOC's reactor");
         let link = Self::held(config, client);
-        link.start_monitor(&reactor);
+        link.start_monitor(None, &reactor);
         Ok(link)
     }
 
@@ -2116,11 +2125,27 @@ impl PvaLink {
     /// attach to it. It opens the channel a non-retry write needs a server
     /// on, and its disconnect sorts the channel's writes and put, so an output
     /// link needs it as much as an input link needs the value.
-    pub(super) fn start_monitor(&self, reactor: &epics_base_rs::runtime::task::Reactor) {
-        self.monitor.get_or_init(|| self.spawn_monitor(reactor));
+    ///
+    /// The loop owns `hold`, or takes [`Self::hold_channel`] itself.
+    pub(super) fn start_monitor(
+        &self,
+        hold: Option<ConnectHandle>,
+        reactor: &epics_base_rs::runtime::task::Reactor,
+    ) {
+        self.monitor
+            .get_or_init(|| self.spawn_monitor(hold, reactor));
     }
 
-    fn spawn_monitor(&self, reactor: &epics_base_rs::runtime::task::Reactor) -> MonitorAbort {
+    /// The hold the monitor's loop keeps its channel with.
+    pub(super) async fn hold_channel(&self) -> Option<ConnectHandle> {
+        hold_channel(&self.client, &self.config.pv_name).await
+    }
+
+    fn spawn_monitor(
+        &self,
+        mut hold: Option<ConnectHandle>,
+        reactor: &epics_base_rs::runtime::task::Reactor,
+    ) -> MonitorAbort {
         let client = &self.client;
         let pv_name = self.config.pv_name.clone();
         let latest_clone = self.latest.clone();
@@ -2146,6 +2171,9 @@ impl PvaLink {
             let mut backoff = Duration::from_millis(250);
             let max_backoff = Duration::from_secs(30);
             loop {
+                if hold.is_none() {
+                    hold = hold_channel(&client_clone, &pv_name).await;
+                }
                 let latest_inner = latest_clone.clone();
                 let connected_inner = connected_for_task.clone();
                 let (client_ev, pv_ev, reactor_ev) =
@@ -6414,7 +6442,7 @@ mod tests {
             false,
         )
         .await;
-        link.start_monitor(&crate::test_reactor());
+        link.start_monitor(None, &crate::test_reactor());
         let refused = link.write(own(), "3").await;
         assert!(matches!(refused, Err(PvaLinkError::Disconnected(_))));
         accept.notify_one();
@@ -6445,7 +6473,7 @@ mod tests {
         )
         .await;
         let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
-        link.start_monitor(&crate::test_reactor());
+        link.start_monitor(None, &crate::test_reactor());
         until_taken(&link).await;
         link.write(own(), "3").await.unwrap();
         until_server_saw(&obs, |o| o.put_inits == 1).await;
@@ -6486,7 +6514,7 @@ mod tests {
             )
             .await;
             let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
-            link.start_monitor(&crate::test_reactor());
+            link.start_monitor(None, &crate::test_reactor());
             if !retry {
                 accept.notify_one();
                 until_taken(&link).await;
@@ -6520,7 +6548,7 @@ mod tests {
             false,
         )
         .await;
-        link.start_monitor(&crate::test_reactor());
+        link.start_monitor(None, &crate::test_reactor());
         until_taken(&link).await;
         refuse.notify_one();
         let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);

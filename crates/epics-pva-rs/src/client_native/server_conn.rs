@@ -2423,10 +2423,17 @@ impl Circuit {
         // Each channel's SID ends here as at any other end, so its waiters
         // wake once, as pvxs runs every channel of a lost circuit through
         // `Channel::disconnect` (clientconn.cpp:186-203). Nothing goes out.
-        let sids: Vec<u32> = self.by_sid_close.iter().map(|e| *e.key()).collect();
-        for taken in sids
+        // In the order the channels were made, whatever order their SIDs came
+        // in: each held one enters the search ring as its SID ends.
+        let mut held: Vec<(u32, u32)> = self
+            .by_sid_close
+            .iter()
+            .map(|e| (e.value().cid(), *e.key()))
+            .collect();
+        held.sort_unstable();
+        for taken in held
             .into_iter()
-            .filter_map(|sid| self.by_sid_close.remove(&sid))
+            .filter_map(|(_, sid)| self.by_sid_close.remove(&sid))
         {
             end_sid(taken, Vec::new(), |_| false, self);
         }

@@ -1836,7 +1836,7 @@ mod tests {
         let link = resolver.open("ZZ:BUILT:PVXR").await.unwrap();
         assert!(!link.monitor_started());
         LinkSet::ioc_built(&resolver);
-        assert!(link.monitor_started());
+        crate::pvalink::registry::until_monitor_started(&link).await;
     }
 
     /// A resolver attached to no database serves no IOC, so its open starts

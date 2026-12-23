@@ -5448,9 +5448,10 @@ impl PvDatabase {
     /// puts can be outstanding at once — unlike
     /// [`crate::server::record::ProcessAction::WriteDbLinkNotify`], which wires the completion
     /// straight to a single superseding async re-entry token and so allows
-    /// only one outstanding put per record. This is the seam C
-    /// `calcApp/src/sseqRecord.c` needs to run multiple `WAITn` put-callbacks
-    /// concurrently in flight (`processNextLink`).
+    /// only one outstanding put per record. The put is made under a hold of
+    /// the record taken here; a record whose puts keep an order makes them in
+    /// its cycle, with
+    /// [`crate::server::record::ProcessAction::WriteDbLinkCallback`].
     ///
     /// `record_name` is the source whose PUTF/alarm propagate into the
     /// target, `link_field` the OUT link it holds, `value` the value to
@@ -5467,11 +5468,6 @@ impl PvDatabase {
             let records = self.inner.records.read();
             records.get(record_name)?.clone()
         };
-        // sseq's WAITn puts run from its async machine while the record
-        // is still PACT — C `sseqRecord.c` issues `dbPutLink` in
-        // `processCallback` (:734/756/787) and commits the alarm only in
-        // `asyncFinish` (`recGblResetAlarms`, :471). The put therefore
-        // inherits the source's PENDING alarm.
         let (waitset, completion) = Self::new_put_notify();
         // Seed the cycle-guard with the source so a target linking back
         // does not re-process it, exactly as a top-level OUT-link write
@@ -5493,8 +5489,7 @@ impl PvDatabase {
             if let Some(parsed) = parsed {
                 // Through the put owner: C `dbPutLinkAsync` raises the source's
                 // LINK_ALARM/INVALID on a failed put exactly as the synchronous
-                // `dbPutLink` does (dbLink.c:467-469). `processCallback` reads
-                // no status: sseq's `asyncFinish` returns 0.
+                // `dbPutLink` does (dbLink.c:467-469).
                 let _ = self.write_out_link_value(
                     frame,
                     parsed,
@@ -10693,6 +10688,23 @@ impl PvDatabase {
                     }
                     answers.push(more);
                 }
+                ProcessAction::WriteDbLinkCallback {
+                    link_field,
+                    value,
+                    done,
+                } => {
+                    let done = done.wait_set();
+                    let (_, more) = self.write_db_link_action(
+                        rec,
+                        link_field,
+                        value,
+                        Some(done),
+                        visited,
+                        returned,
+                    );
+                    done.leave();
+                    answers.push(more);
+                }
                 ProcessAction::CancelReprocess => {
                     // C `callbackCancelDelayed` for `sseq` ABORT: advance the
                     // record's re-entry generation so any pending DLYn timer
@@ -14331,6 +14343,7 @@ fn runs_in_link_stage(a: &crate::server::record::ProcessAction) -> bool {
         crate::server::record::ProcessAction::WriteDbLink { .. }
             | crate::server::record::ProcessAction::WriteDbLinkOrReturn { .. }
             | crate::server::record::ProcessAction::WriteDbLinkNotify { .. }
+            | crate::server::record::ProcessAction::WriteDbLinkCallback { .. }
             | crate::server::record::ProcessAction::GetLink { .. }
             | crate::server::record::ProcessAction::ReadDbLink { .. }
             | crate::server::record::ProcessAction::PutInLinkStage { .. }

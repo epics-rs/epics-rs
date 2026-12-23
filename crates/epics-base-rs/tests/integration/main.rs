@@ -1066,6 +1066,7 @@ mod sseq_unresolved_lnk_no_wait;
 mod sseq_val_per_process_monitor;
 mod sseq_val_timestamp_lags_restamp;
 mod sseq_value_pair_monitor;
+mod sseq_wait_put_keeps_its_place;
 mod stamp_after_link_writes;
 mod stamp_follows_the_outputs;
 mod stamp_mode_follows_tse_tsel_puts;

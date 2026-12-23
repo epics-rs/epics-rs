@@ -2153,6 +2153,34 @@ impl std::fmt::Debug for AfterGate {
     }
 }
 
+/// What answers a [`ProcessAction::WriteDbLinkCallback`]: the receiver made
+/// with it fires at the put's completion, and errs if the put is never made.
+#[derive(Clone)]
+pub struct LinkPutCallback(std::sync::Arc<crate::server::record::NotifyWaitSet>);
+
+impl LinkPutCallback {
+    pub fn new() -> (Self, crate::runtime::sync::oneshot::Receiver<()>) {
+        let (set, completion) = crate::server::database::PvDatabase::new_put_notify();
+        (Self(set), completion)
+    }
+
+    pub(crate) fn wait_set(&self) -> &std::sync::Arc<crate::server::record::NotifyWaitSet> {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for LinkPutCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LinkPutCallback")
+    }
+}
+
+impl PartialEq for LinkPutCallback {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// Side-effect actions that a record requests from the processing framework.
 ///
 /// Records return these from `process()` via `ProcessOutcome::actions`.
@@ -2332,6 +2360,15 @@ pub enum ProcessAction {
     WriteDbLinkNotify {
         link_field: &'static str,
         value: EpicsValue,
+    },
+
+    /// C `dbCaPutLinkCallback`: a [`Self::WriteDbLink`] whose completion
+    /// answers `done`, for a record that has several such puts outstanding
+    /// at once (sseq's `WAITn`). The record is not re-entered by it.
+    WriteDbLinkCallback {
+        link_field: &'static str,
+        value: EpicsValue,
+        done: LinkPutCallback,
     },
 
     /// (Re)arm this record's monitor watchdog — C `histogramRecord.c::wdogInit`
@@ -7006,8 +7043,9 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     /// [`CycleHooks::PROCESS_ENTRY`].
     fn process_entry(&mut self) {}
 
-    /// Called by the framework once for every [`ProcessAction::WriteDbLink`]
-    /// and [`ProcessAction::WriteDbLinkNotify`] this record emitted, reporting
+    /// Called by the framework once for every [`ProcessAction::WriteDbLink`],
+    /// [`ProcessAction::WriteDbLinkNotify`] and
+    /// [`ProcessAction::WriteDbLinkCallback`] this record emitted, reporting
     /// the value it carried and the put's
     /// status — the port's stand-in for the `dbPutLink` return C reads
     /// inline. `dpvt` is the record's, for a device support whose put decides

@@ -7,9 +7,9 @@ use crate::error::{CaError, CaResult};
 use crate::server::database::{AsyncDbHandle, PostRule};
 use crate::server::record::CycleValue;
 use crate::server::record::{
-    CycleMarks, CyclePostMask, LinkReadAs, LinkType, OutTarget, ParsedLink, PostStage,
-    ProcessAction, ProcessActions, ProcessOutcome, Record, RecordProcessResult, parse_link_v2,
-    parse_output_link_v2,
+    CycleMarks, CyclePostMask, LinkPutCallback, LinkReadAs, LinkType, OutTarget, ParsedLink,
+    PostStage, ProcessAction, ProcessActions, ProcessOutcome, Record, RecordProcessResult,
+    parse_link_v2, parse_output_link_v2,
 };
 use crate::server::record::{RecordFields, record_impl};
 use crate::types::{DbFieldType, EpicsValue, PvString};
@@ -834,7 +834,7 @@ impl SseqRecord {
     /// `targets`; `None` is C's `default: break` and the step does nothing:
     /// no put, no `WTGn`, no `in_flight` entry to strand the sequence.
     ///
-    /// Both put seams then carry the buffer this one decision produced — the
+    /// Both put actions then carry the buffer this one decision produced — the
     /// framework never re-resolves the target and never makes a second,
     /// possibly different, no-put call.
     fn fire_current_step(&mut self, live: &mut Vec<ProcessAction>) -> ProcessOutcome {
@@ -853,12 +853,12 @@ impl SseqRecord {
         let waits = self.steps[i].wait != 0 && target.link_type == LinkType::Ca;
 
         if let Some(value) = buffer {
-            if waits {
+            let put = if waits {
                 // Non-blocking dispatch: the put-callback goes in flight and the
                 // machine advances. C `processCallback` increments `pcb->index`
                 // and calls `processNextLink` straight after firing, leaving the
                 // just-fired step `waiting` for the barrier scan to honour.
-                if !self.dispatch_waiting_step(i, value, live) {
+                let Some(put) = self.dispatch_waiting_step(i, value, live) else {
                     // The put was refused, so C's `abort` is set and every
                     // remaining step is skipped: `processNextLink` takes the
                     // no-delay path (`:443`, gated on `!pR->abort`) and the
@@ -868,19 +868,20 @@ impl SseqRecord {
                     // first.
                     self.stopping = true;
                     return self.drain_abort(live);
+                };
+                put
+            } else {
+                // No-wait step: a plain `dbPutLink`.
+                ProcessAction::WriteDbLink {
+                    link_field: LNK_FIELDS[i],
+                    value,
                 }
-                self.cursor += 1;
-                return self.advance_sequence(live);
-            }
+            };
 
-            // No-wait step: a plain `dbPutLink`, then advance in the same cycle.
             // The write rides ahead of the next step's scheduling action (or the
             // drain / `Complete` tail), so `LNKn` lands before the sequence
             // moves on.
-            let mut actions = vec![ProcessAction::WriteDbLink {
-                link_field: LNK_FIELDS[i],
-                value,
-            }];
+            let mut actions = vec![put];
             self.cursor += 1;
             let mut next = self.advance_sequence(live);
             actions.append(&mut next.actions);
@@ -895,11 +896,11 @@ impl SseqRecord {
         self.advance_sequence(live)
     }
 
-    /// Dispatch a `WAITn` step's put-with-completion without blocking the
-    /// machine: record it in `in_flight`, raise `WTGn`, and spawn a waiter
-    /// that marks the entry done and wakes the machine on completion.
+    /// A `WAITn` step's put-with-completion, for this cycle to make: record it
+    /// in `in_flight`, raise `WTGn`, and spawn a waiter that marks the entry
+    /// done and wakes the machine on completion.
     ///
-    /// Returns whether the put was ISSUED. C reads the status of
+    /// Returns `None` for a put that is refused. C reads the status of
     /// `dbCaPutLinkCallback` itself and branches on it in all three class arms
     /// (`sseqRecord.c:722-730`, `:744-752`, `:774-782`): a non-zero status —
     /// `dbCa.c:529-532`, the link not connected or not writable — sets
@@ -908,9 +909,7 @@ impl SseqRecord {
     /// completion that can never arrive, and lets the rest of the sequence run
     /// where C stops it. The status is available here because the gate is a
     /// cached-state probe read with this cycle's target
-    /// ([`OutTarget::put_admitted`]); the put itself still has to be deferred,
-    /// since it re-enters the database from inside this record's own process
-    /// cycle.
+    /// ([`OutTarget::put_admitted`]).
     ///
     /// Called ONLY with the buffer [`Self::fire_current_step`] already decided
     /// on — C raises `waiting` inside the `dbCaPutLinkCallback` branch of a
@@ -918,11 +917,9 @@ impl SseqRecord {
     /// switch has said a put happens. `WTGn` up here and "no put" down there
     /// cannot come apart, because there is no "down there" left to decide.
     ///
-    /// The seam is `AsyncDbHandle::put_link_notify` (the non-blocking sibling
-    /// of `ProcessAction::WriteDbLinkNotify`): it issues the same OUT-link
-    /// put-notify but hands back the completion receiver instead of wiring it
-    /// to a single superseding re-entry token, so concurrent callbacks do not
-    /// clobber one another. The waiter never touches record fields — it only
+    /// Only the wait is spawned: a put made from a task of the band would let
+    /// the next step, on another worker of it, put first. The waiter never
+    /// touches record fields — it only
     /// sets `done` and notifies — so a waiter abandoned by a double `ABORT`
     /// cannot corrupt a later sequence (C `putCallbackCB`'s `waiting == 0`
     /// guard against abandoned callbacks, sseqRecord.c:545-550).
@@ -931,7 +928,7 @@ impl SseqRecord {
         i: usize,
         value: EpicsValue,
         live: &mut Vec<ProcessAction>,
-    ) -> bool {
+    ) -> Option<ProcessAction> {
         if !self.targets[link_ix(i, true)].put_admitted {
             self.abort = 1;
             live.push(ProcessAction::PutInLinkStage {
@@ -942,7 +939,7 @@ impl SseqRecord {
             crate::stdout_println!(
                 "sseq:processCallback: dbCaPutLinkCallback for link {i} failed.  Aborting."
             );
-            return false;
+            return None;
         }
         self.steps[i].waiting = 1;
         live.push(ProcessAction::PutInLinkStage {
@@ -956,21 +953,22 @@ impl SseqRecord {
             wait: self.steps[i].wait,
             done: done.clone(),
         });
-        if let (Some((name, handle)), Some(wake)) = (&self.async_ctx, &self.seq_wake) {
-            let name = name.clone();
-            let handle = handle.clone();
+        let (put_done, completion) = LinkPutCallback::new();
+        if let Some(wake) = &self.seq_wake {
             let wake = wake.clone();
             crate::runtime::task::spawn_background(self.band.priority(), async move {
-                if let Some(rx) = handle.put_link_notify(&name, LNK_FIELDS[i], value).await {
-                    // `Err` means the put vanished without firing — treat it as
-                    // completion so the step is never stranded.
-                    let _ = rx.await;
-                }
+                // `Err` means the put vanished without firing — treat it as
+                // completion so the step is never stranded.
+                let _ = completion.await;
                 done.store(true, Ordering::SeqCst);
                 wake.notify_one();
             });
         }
-        true
+        Some(ProcessAction::WriteDbLinkCallback {
+            link_field: LNK_FIELDS[i],
+            value,
+            done: put_done,
+        })
     }
 
     /// Runs before anything resets a type in `link_types`.
@@ -1906,7 +1904,7 @@ impl Record for SseqRecord {
 
     // `SseqRecord` does NOT implement `Record::multi_output_links`: the
     // per-step `LNKn` writes are driven here, in `process()` — a no-wait step
-    // via `WriteDbLink`, a `WAITn` step via the `put_link_notify` seam, both
+    // via `WriteDbLink`, a `WAITn` step via `WriteDbLinkCallback`, both
     // carrying the buffer `fire_current_step` already decided on (C
     // `sseqRecord.c::processCallback`) — not by the generic multi-output block.
     // The retired `dispatch_multi_output` `MultiOut::Sseq` arm was the old

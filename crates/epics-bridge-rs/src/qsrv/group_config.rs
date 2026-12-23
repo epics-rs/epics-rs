@@ -319,7 +319,7 @@ impl GroupPvDef {
 /// Defines which group fields are updated when a member's source record changes.
 #[derive(Debug, Clone)]
 pub enum TriggerDef {
-    /// `"*"` — update all fields in the group.
+    /// `"*"`, alone or in a list — update all fields in the group.
     All,
     /// Named fields — update only these fields.
     Fields(Vec<String>),
@@ -940,7 +940,8 @@ fn parse_member(
         match obj.get("+trigger") {
             None => TriggerDef::SelfOnly,
             Some(v) => match json_value_as_string(v).as_deref() {
-                Some("*") => TriggerDef::All,
+                // An element among others too (groupconfigprocessor.cpp:385).
+                Some(s) if s.split(',').any(|name| name == "*") => TriggerDef::All,
                 // pvxs groupconfigprocessor.cpp:327-338 defaults a
                 // missing `+trigger` to self-trigger (only this member's
                 // own field re-emits in the group), not All. The Rust
@@ -1991,6 +1992,28 @@ mod tests {
         let groups = parse_group_config(json).unwrap();
         let m = &groups[0].members[0];
         assert!(matches!(m.triggers, TriggerDef::All));
+    }
+
+    /// `*` as one element of a list expands as it does alone
+    /// (groupconfigprocessor.cpp:385); an element that only contains it is a
+    /// field name.
+    #[test]
+    fn a_star_in_a_trigger_list_is_every_field() {
+        let targets = |trigger: &str| {
+            let json = format!(
+                r#"{{ "G": {{ "a": {{ "+channel": "R:a", "+trigger": "{trigger}" }},
+                             "b": {{ "+channel": "R:b" }},
+                             "c": {{ "+channel": "R:c" }} }} }}"#
+            );
+            let group = parse_group_config(&json).unwrap().remove(0);
+            group.resolved_trigger_targets(0).join(",")
+        };
+        for star in ["*", "*,b", "b,*", "nosuch,*,b"] {
+            assert_eq!(targets(star), "a,b,c", "{star:?}");
+        }
+        for (names, want) in [("b, *", "b"), ("*b,c", "c")] {
+            assert_eq!(targets(names), want, "{names:?}");
+        }
     }
 
     #[test]

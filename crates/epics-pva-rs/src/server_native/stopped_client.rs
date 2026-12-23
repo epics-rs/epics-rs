@@ -281,10 +281,6 @@ impl<S> Served<S> {
         client
     }
 
-    fn assert_one_budget_held(&self, client: Client, since: &large::Since) {
-        self.assert_held(client, since, send_budget() + 2 * ARRAY);
-    }
-
     fn assert_held(&self, client: Client, since: &large::Since, limit: usize) {
         self.closed
             .recv_timeout(FACT_BUDGET)
@@ -298,7 +294,7 @@ impl<S> Served<S> {
         let mut client = self.client(pv);
         let since = large::since_now();
         Self::start_all(&mut client);
-        self.assert_one_budget_held(client, &since);
+        self.assert_held(client, &since, send_budget() + 2 * ARRAY);
     }
 
     fn updates_nobody_reads(&self, pv: &str) {
@@ -306,7 +302,9 @@ impl<S> Served<S> {
         let post = Post::whole(1.0);
         let since = large::since_now();
         self.source.post(&post);
-        self.assert_one_budget_held(client, &since);
+        // A raw one is encoded again from its decoded value.
+        let decoded = if pv.starts_with("raw") { ARRAY } else { 0 };
+        self.assert_held(client, &since, send_budget() + 2 * ARRAY + decoded);
     }
 
     /// `OPS` operations of `command` open on `pv`, and an EXEC of each.

@@ -13145,6 +13145,29 @@ record(ai, "A:BPT") {{ field(LINR, "zebra") }}
         assert!(!exists(&db, &ctx, "X:T"), "'#' deletes the record");
     }
 
+    /// softIoc on the same file: `dbgf A.DESC` is `one`, `dbgf AL.DESC` is
+    /// `two`.
+    #[test]
+    fn record_hash_deletes_an_alias_and_frees_its_name() {
+        let (db, ctx) = make_ctx();
+        load_records(
+            &ctx,
+            r##"
+record(ai, "A") { field(DESC, "one") alias("AL") }
+record("#", "AL") { }
+record(ai, "AL") { field(DESC, "two") }
+"##,
+        )
+        .expect("load");
+        for (name, desc) in [("A", "one"), ("AL", "two")] {
+            assert_eq!(
+                db.get_pv(format!("{name}.DESC")).unwrap(),
+                crate::types::EpicsValue::String(desc.into()),
+                "{name}"
+            );
+        }
+    }
+
     /// The two not-found halves are reported differently: C `yyerror`s the
     /// `*` miss and only warns on the `#` miss, so the second leaves the
     /// load's status clean. Either way the block's body is skipped and the

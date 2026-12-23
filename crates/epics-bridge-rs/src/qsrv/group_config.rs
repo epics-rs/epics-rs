@@ -189,6 +189,12 @@ pub struct GroupMember {
 }
 
 impl GroupPvDef {
+    /// The names a GET and a PUT of the group find its members by.
+    pub(crate) fn channel_names(&self) -> impl Iterator<Item = &[u8]> {
+        let bound = self.channels.iter().filter(|m| m.has_channel());
+        bound.map(|m| m.pv_name.as_bytes())
+    }
+
     /// true iff this is a *pure self-trigger* group — every
     /// member with a backing channel uses the default `+trigger`
     /// (self-trigger, [`TriggerDef::SelfOnly`]) or explicit silence

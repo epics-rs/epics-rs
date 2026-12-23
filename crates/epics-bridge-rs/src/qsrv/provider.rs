@@ -5,7 +5,7 @@
 //! The trait definitions here are temporary — they will move to `epics-pva-rs`
 //! once that crate's native PVA server exposes them directly.
 
-// RTEMS-EXEC-MODEL-ALLOW(21): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(22): checked - these run and pass in the exec-backend
 // suite.
 
 use std::collections::HashMap;
@@ -1463,9 +1463,17 @@ impl BridgeProvider {
     }
 
     /// pvxs `GroupSource::onSearch`: `name` is a group this provider claims,
-    /// built or not. A record of the same name shadows it.
+    /// built or not. A record of the same name shadows it. A built group with
+    /// a member whose name finds nothing now is not there, as its channels end
+    /// with that name.
     pub fn group_claimed(&self, name: &[u8]) -> bool {
-        self.claims_group(name)
+        match self.group_serve(name) {
+            GroupServe::Created(def) => def
+                .channel_names()
+                .all(|name| self.db.find_entry_no_resolve(name).is_some()),
+            GroupServe::NotCreated => true,
+            GroupServe::Shadowed | GroupServe::Absent => false,
+        }
     }
 
     /// pvxs `GroupSource::onList`: the claimed group names, sorted. A name
@@ -1975,6 +1983,43 @@ mod tests {
             provider.is_writable(b"SH:grp").await,
             "a real servable group is writable"
         );
+    }
+
+    #[tokio::test]
+    async fn a_group_with_a_missing_member_answers_no_search() {
+        use epics_base_rs::server::database::PvDatabase;
+        use epics_base_rs::server::records::ai::AiRecord;
+
+        let db = Arc::new(PvDatabase::new());
+        for name in ["MG:a", "MG:b"] {
+            db.add_record(name, Box::new(AiRecord::new(0.0)))
+                .await
+                .unwrap();
+        }
+        let provider = BridgeProvider::new(db.clone());
+        provider
+            .load_group_config(
+                r#"{
+                    "MG:both": {
+                        "a": { "+channel": "MG:a.VAL", "+type": "plain" },
+                        "b": { "+channel": "MG:b.VAL", "+type": "plain" }
+                    },
+                    "MG:one": {
+                        "a": { "+channel": "MG:a.VAL", "+type": "plain" },
+                        "s": { "+type": "structure", "+id": "x" }
+                    }
+                }"#,
+            )
+            .unwrap();
+        assert_eq!(provider.process_groups().await, 2);
+        let claimed =
+            || [b"MG:both".as_slice(), b"MG:one"].map(|name| provider.group_claimed(name));
+
+        assert_eq!(claimed(), [true, true]);
+        assert!(db.remove_record("MG:b").await);
+        assert_eq!(claimed(), [false, true]);
+        db.add_alias("MG:b", "MG:a").await.unwrap();
+        assert_eq!(claimed(), [true, true], "the name finds a record");
     }
 
     /// `dbLoadGroup` source identity: a tracked file load can later be

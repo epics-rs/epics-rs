@@ -2922,6 +2922,21 @@ impl MembershipHold<'_> {
         Some(rec)
     }
 
+    /// Take out `alias`, an alias node of the record the name reaches.
+    pub(super) fn unalias(&mut self, alias: &[u8]) -> bool {
+        let mut aliases = self.db.inner.aliases.write();
+        if aliases
+            .get(alias)
+            .is_none_or(|node| node.target != self.name)
+        {
+            return false;
+        }
+        aliases.remove(alias);
+        self.seed = Some(self.name.clone());
+        self.rebind = true;
+        true
+    }
+
     /// Let forward links reach `rec`, the record the name was given to.
     pub(super) fn open(&mut self, rec: &RecordCell) {
         rec.set_takes_forwards(true);

@@ -194,6 +194,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-bridge-rs",
+        "tests/integration/a_group_channel_ends_with_a_member_s_name.rs",
+    ),
+    (
+        "epics-bridge-rs",
         "tests/integration/a_put_its_client_gave_up_leaves_the_record.rs",
     ),
     (

@@ -1112,17 +1112,28 @@ impl Drop for Owed<'_> {
 struct ExecReply {
     frame: Vec<u8>,
     ok: bool,
+    /// Of a PUT or RPC, not of a read.
+    ran: bool,
 }
 
 impl ExecReply {
     fn done(frame: Vec<u8>) -> Self {
-        Self { frame, ok: true }
+        Self {
+            frame,
+            ok: true,
+            ran: false,
+        }
     }
 
     fn error(kind: OpKind, ioid: u32, subcmd: u8, status: Status, order: ByteOrder) -> Self {
         Self {
             frame: build_op_error_frame(kind, ioid, subcmd, status, order),
             ok: false,
+            ran: match kind {
+                OpKind::Put => subcmd & 0x40 == 0,
+                OpKind::Rpc => true,
+                OpKind::Get | OpKind::Monitor => false,
+            },
         }
     }
 
@@ -6346,14 +6357,14 @@ impl ChannelTx {
     /// reading hold one encoded reply between them beyond the writer's budget,
     /// as a monitor's updates do ([`SrvTx::turn`]).
     ///
-    /// There is no permit for an error on a channel its source has closed, as
-    /// in [`refuse_init`]. For a result there is: the client would run the PUT
-    /// or RPC again.
+    /// There is no permit for an error the client is to ask again for
+    /// ([`ChannelControl::tells_error`]), as in [`refuse_init`]. For a result
+    /// there is: the client would run the PUT or RPC again.
     async fn reserve_reply<E>(&self, reply: UnsentReply<E>) -> (bool, Option<TxPermit<'_>>)
     where
         E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
     {
-        let (ExecReply { frame, ok }, slot) = match self.reserve_reply_now(reply) {
+        let (ExecReply { frame, ok, ran }, slot) = match self.reserve_reply_now(reply) {
             Ok((reply, slot)) => (reply, Some(slot)),
             Err(reply) => {
                 let mut owed = OwedReply { tx: self, reply };
@@ -6362,13 +6373,15 @@ impl ChannelTx {
                 (owed.release(), slot.ok())
             }
         };
-        let permit = slot.filter(|_| ok || !self.channel.ends_ops()).map(|slot| {
-            self.stat.add_tx(frame.len());
-            TxPermit {
-                slot: TxSlot::Writer(slot),
-                frame: frame.into(),
-            }
-        });
+        let permit = slot
+            .filter(|_| ok || self.channel.tells_error(ran))
+            .map(|slot| {
+                self.stat.add_tx(frame.len());
+                TxPermit {
+                    slot: TxSlot::Writer(slot),
+                    frame: frame.into(),
+                }
+            });
         (ok, permit)
     }
 
@@ -26422,6 +26435,7 @@ mod bfr15_tests {
             let mut reply = std::pin::pin!(guard.reply(&chan_tx, move |_| ExecReply {
                 frame: vec![1u8],
                 ok,
+                ran: false,
             }));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(reply.as_mut().poll(&mut cx).is_pending());

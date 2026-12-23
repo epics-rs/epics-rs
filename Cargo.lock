@@ -2991,6 +2991,7 @@ dependencies = [
  "epics-seq-rs",
  "fact-budget",
  "motor-rs",
+ "named-port",
  "own-process",
  "record-seam-gate",
  "tokio",

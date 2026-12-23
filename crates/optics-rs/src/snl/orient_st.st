@@ -817,8 +817,12 @@ ss orient {
 		 * If the event indicates completion, we clear both flags and start the process of
 		 * reconciling HKL and angles with the new motor position (in case the motors did not
 		 * get where we told them to go).
+		 *
+		 * C defect: the completion arms also asked for efTest(motXXX_mon).  A completion
+		 * landing between that test and an efClear below lost its flag, and a pvPut that
+		 * failed never set one; waiting4motXXX and Busy then stayed on for good.
 		 */
-		when (efTest(motTTH_mon) && waiting4motTTH && pvPutComplete(motTTH)) {
+		when (waiting4motTTH && pvPutComplete(motTTH)) {
 			if (orientDebug) {printf("orient: motTTH done moving\n");}
 			efClear(motTTH_mon); PVPUT(waiting4motTTH, 0);
 			/*
@@ -838,7 +842,7 @@ ss orient {
 			efClear(motTTH_mon);
 		} state newMotors
 
-		when (efTest(motTH_mon) && waiting4motTH && pvPutComplete(motTH)) {
+		when (waiting4motTH && pvPutComplete(motTH)) {
 			if (orientDebug) {printf("orient: motTH done moving\n");}
 			efClear(motTH_mon); PVPUT(waiting4motTH, 0);
 			if (weWrote_motTH) PVPUT(weWrote_motTH, 0);
@@ -852,7 +856,7 @@ ss orient {
 			efClear(motTH_mon);
 		} state newMotors
 
-		when (efTest(motCHI_mon) && waiting4motCHI && pvPutComplete(motCHI)) {
+		when (waiting4motCHI && pvPutComplete(motCHI)) {
 			if (orientDebug) {printf("orient: motCHI done moving\n");}
 			efClear(motCHI_mon); PVPUT(waiting4motCHI, 0);
 			if (weWrote_motCHI) PVPUT(weWrote_motCHI, 0);
@@ -866,7 +870,7 @@ ss orient {
 			efClear(motCHI_mon);
 		} state newMotors
 
-		when (efTest(motPHI_mon) && waiting4motPHI && pvPutComplete(motPHI)) {
+		when (waiting4motPHI && pvPutComplete(motPHI)) {
 			if (orientDebug) {printf("orient: motPHI done moving\n");}
 			efClear(motPHI_mon); PVPUT(waiting4motPHI, 0);
 			if (weWrote_motPHI) PVPUT(weWrote_motPHI, 0);

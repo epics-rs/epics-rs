@@ -1099,6 +1099,62 @@ async fn a_drive_on_a_stopped_motor_waits_for_go() {
     wait_near(&ioc, "X:m:tth.RBV", 34.6923).await;
 }
 
+/// A motor its CA server lets orient read but not write refuses pvPut at
+/// once: C raises no event for that, so its completion arms, which asked for
+/// efTest(motXXX_mon) beside pvPutComplete, left waiting4motPHI and Busy on.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_drive_a_motor_refuses_at_once_is_done() {
+    let Some([port]) = named_port::rerun_holding_ports([named_port::HeldPort::udp], |[port]| {
+        own_process::ca_search([port])
+    }) else {
+        return;
+    };
+    let acf = "ASG(DEFAULT) { RULE(1, READ) }";
+    let server = epics_ca_rs::server::CaServer::builder()
+        .port(port)
+        .tcp_port(0)
+        .register_record_type("motor", || Box::new(motor_rs::MotorRecord::new()))
+        .db_string(
+            r#"record(motor, "X:m:guarded") { field(HLM, "180") field(LLM, "-180") }"#,
+            &HashMap::new(),
+        )
+        .unwrap()
+        .acf(epics_base_rs::server::access_security::parse_acf(acf).unwrap())
+        .build()
+        .await
+        .unwrap();
+    let served = server.database().clone();
+    let serving = tokio::spawn(async move { server.run().await });
+    let reactor = task::Reactor::current().unwrap();
+    let builder = IocBuilder::new()
+        .register_record_type("motor", || Box::new(motor_rs::MotorRecord::new()))
+        .register_link_type("ca", move |db| {
+            epics_ca_rs::calink::calink_link_set_install(db, reactor)
+        })
+        .db_string(MOTORS, &HashMap::new())
+        .unwrap();
+    let (ioc, db, prog) = boot_on(builder, &good_inputs(), "guarded").await;
+    wait_live(&ioc).await;
+    post(&db, &[(format!("{P}motPut_Auto"), EpicsValue::Enum(1))]);
+    let mut waiting = DbSubscription::subscribe(&db, format!("{P}waiting4motPHI"))
+        .await
+        .unwrap();
+    put(&db, "PHI", 10.0).await;
+    for want in [1.0, 0.0] {
+        while task::timeout(fact_budget::FACT_BUDGET, waiting.recv_f64())
+            .await
+            .unwrap_or_else(|_| panic!("waiting4motPHI did not go to {want}"))
+            .unwrap()
+            != want
+        {}
+    }
+    wait_for(&ioc, &format!("{P}Busy"), 0.0).await;
+    assert_eq!(f64_of(&served, "X:m:guarded").await, 0.0);
+    drop(prog);
+    serving.abort();
+}
+
 /// a=0 live gives calc_A0 a NaN matrix, which invertArray's
 /// `fabs(det) > SMALL` refuses, so A0 fails and is left identity.
 #[epics_base_rs::epics_test]

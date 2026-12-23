@@ -53,6 +53,8 @@ mod monitor_filter;
 // A MONITOR op's reply turn, which `tcp`'s subscriber replies by.
 mod monitor_turn;
 pub mod op_handle;
+// The stream a MONITOR op reads its updates from, sealed by the op's end.
+mod op_stream;
 // Per-connection accounting for the report (`pvxsr`). Keyed by peer address
 // and driven from [`tcp`], but it holds no socket of its own.
 pub mod peers;

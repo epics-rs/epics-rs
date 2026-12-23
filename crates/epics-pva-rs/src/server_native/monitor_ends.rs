@@ -220,8 +220,9 @@ fn a_close_behind_an_ack_leaves_the_queue_its_credit<S>(
 
 /// 500 channels that a source with a stream of its own closes, dropping the
 /// stream before the close or after it: the client gets every update posted
-/// before the close, then DESTROY_CHANNEL. A stream dropped after the close
-/// did not end, so it gives no FINISH, which a client takes as the last word.
+/// before the close, a FINISH if the stream ended before it, then
+/// DESTROY_CHANNEL. A stream dropped after the close did not end: a client
+/// takes FINISH as the last word.
 fn a_closed_channel_gives_its_queue_and_no_finish<S>(
     serve: impl FnOnce(DynSource) -> (S, SocketAddr),
 ) {
@@ -259,10 +260,9 @@ fn a_closed_channel_gives_its_queue_and_no_finish<S>(
             assert_eq!(command, Command::Monitor.code(), "op {ioid}");
             read.push(body[4]);
         }
-        if ends_first && read.last() == Some(&0x10) {
-            read.pop();
-        }
-        assert_eq!(read, vec![0x00; posts as usize], "op {ioid}");
+        let mut sent = vec![0x00; posts as usize];
+        sent.extend(ends_first.then_some(0x10));
+        assert_eq!(read, sent, "op {ioid}");
         let started = std::mem::take(&mut *source.started.lock());
         assert_eq!(started, [true, false], "op {ioid}");
         client.sid = client.create(ioid + 1, "dut");

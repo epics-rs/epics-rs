@@ -53,11 +53,13 @@ use super::accepted::TxLimit;
 use super::config::PvaServerConfig;
 use super::monitor_filter::{Filtered, MonitorFilter};
 use super::monitor_turn::{MonitorTurn, Phase, Turn, TurnInput};
+use super::op_stream::OpStream;
 use super::search::Claims;
 use super::search_engine::Transports;
 use super::shared_pv::{SealQueue, SquashTail};
 use super::source::{
-    ChannelControl, ChannelInvalidator, DynSource, FlatRead, MonitorStream, OpError,
+    ChannelControl, ChannelInvalidator, DynSource, FlatRead, MonitorGate, OpError, RightsChanges,
+    SourceRead, SubscriptionSeed,
 };
 use super::update_queue::{QueueBudget, UpdateQueue};
 use crate::liveness_clock::LivenessClock;
@@ -740,21 +742,18 @@ struct OpenedMonitor {
 /// for the read loop.
 struct MonitorOpEnd {
     turn: Arc<MonitorTurn>,
-    /// The source's own queue, when the op sends from it directly.
-    queue: Option<Arc<dyn SealQueue>>,
+    stream: Arc<dyn SealQueue>,
 }
 
 impl MonitorOpEnd {
-    fn new(turn: Arc<MonitorTurn>, queue: Option<Arc<dyn SealQueue>>) -> Arc<Self> {
-        Arc::new(Self { turn, queue })
+    fn new(turn: Arc<MonitorTurn>, stream: Arc<dyn SealQueue>) -> Arc<Self> {
+        Arc::new(Self { turn, stream })
     }
 
-    /// The queue is sealed first: an ended op still sends what its queue
+    /// The stream is sealed first: an ended op still sends what its stream
     /// holds, which must be what the source posted before the end.
     fn end(&self, input: TurnInput) {
-        if let Some(queue) = &self.queue {
-            queue.seal();
-        }
+        self.stream.seal();
         self.turn.apply(input);
     }
 }
@@ -763,6 +762,12 @@ impl SealQueue for MonitorOpEnd {
     fn seal(&self) {
         self.end(TurnInput::End);
     }
+}
+
+/// The stream of a test's op that has none.
+#[cfg(test)]
+impl SealQueue for () {
+    fn seal(&self) {}
 }
 
 /// The raw path's subscription when the op takes whole frames and its
@@ -784,23 +789,32 @@ impl MonitorSeed {
     }
 }
 
-/// A subscription's seed, and the updates its stream gave up to the
-/// subscriber's first look, which queue after the seed.
+/// A subscription's seed, its stream sealed by the op's end, and the updates
+/// the stream gave up to the subscriber's first look, which queue after the
+/// seed.
 struct Opening<T> {
-    seed: crate::server_native::source::SubscriptionSeed<T>,
+    initial: Option<SourceRead>,
+    updates: OpStream<T>,
+    on_start: Option<MonitorGate>,
+    rights: RightsChanges,
     taken: Vec<T>,
 }
 
-impl<T> Opening<T> {
-    fn new(seed: crate::server_native::source::SubscriptionSeed<T>) -> Self {
-        Self {
-            seed,
+impl<T: Send + 'static> Opening<T> {
+    fn new(seed: SubscriptionSeed<T>) -> (Self, Arc<dyn SealQueue>) {
+        let (updates, sealer) = OpStream::new(seed.updates);
+        let opening = Self {
+            initial: seed.initial,
+            updates,
+            on_start: seed.on_start,
+            rights: seed.rights,
             taken: Vec::new(),
-        }
+        };
+        (opening, sealer)
     }
 
     fn first_look(&mut self, turn: &SubscriberTurn) {
-        let rx = &mut self.seed.updates;
+        let rx = &mut self.updates;
         let holds = if rx.drain_bound().is_none() {
             turn.holds(rx)
         } else {
@@ -808,7 +822,7 @@ impl<T> Opening<T> {
             drain_source(turn, rx, &mut open, |e| self.taken.push(e)) || !open
         };
         turn.settle(
-            holds || self.seed.initial.is_some() || !self.taken.is_empty(),
+            holds || self.initial.is_some() || !self.taken.is_empty(),
             false,
         );
     }
@@ -3107,28 +3121,9 @@ impl SubscriberTurn {
         sent
     }
 
-    fn took(&self) {
-        self.turn.apply(TurnInput::Took);
-    }
-
-    /// `sealed`: what was found is in a queue the op's end seals
-    /// ([`SealQueue`]), so it was there before that end.
-    fn holding(&self, sealed: bool) {
-        self.turn.apply(TurnInput::Holds { sealed });
-    }
-
-    /// Check whether `rx`, a [`MonitorStream::Ring`], holds an update or its
-    /// end, taking nothing.
-    fn holds<T>(&self, rx: &MonitorStream<T>) -> bool {
-        let holds = self.check(|cx| rx.poll_holds(cx));
-        if holds {
-            self.holding(true);
-        }
-        holds
-    }
-
-    fn ended(&self, sealed: bool) {
-        self.turn.apply(TurnInput::Ended { sealed });
+    /// Check whether `rx`, a ring, holds an update or its end, taking nothing.
+    fn holds<T>(&self, rx: &mut OpStream<T>) -> bool {
+        self.check(|cx| rx.poll_holds(cx))
     }
 
     async fn nudged(&self) {
@@ -3339,10 +3334,11 @@ impl SquashTail for QueuedUpdate {
 }
 
 /// The op's queue (pvxs `MonitorOp::queue`) as the server holds it. For a
-/// [`MonitorStream::Ring`], which is the op's queue itself, it holds only the
-/// element taken for the frame sent next. For a stream the server drains
-/// ([`MonitorStream::drain_bound`]) it is the op's queue: everything drained,
-/// squashed at the negotiated limit and counted in the op's report.
+/// [ring](super::source::MonitorStream::Ring), which is the op's queue
+/// itself, it holds only the element taken for the frame sent next. For a
+/// stream the server drains ([`OpStream::drain_bound`]) it is the op's queue:
+/// everything drained, squashed at the negotiated limit and counted in the
+/// op's report.
 struct OpQueue<T> {
     items: UpdateQueue<T>,
     limit: usize,
@@ -3384,11 +3380,11 @@ impl<T: SquashTail> OpQueue<T> {
 /// and whatever a check takes after it. Returns whether the stream holds an
 /// update, as seen after the last take; `false` only once a check found it
 /// empty and left the turn's waker in it, so the reply knows what pvxs's
-/// `doReply` does of the queue behind it (`servermon.cpp:206-218`). A
-/// [`MonitorStream::Ring`] is not drained ([`take_ring`]).
+/// `doReply` does of the queue behind it (`servermon.cpp:206-218`). A ring is
+/// not drained ([`take_ring`]).
 fn drain_source<T>(
     turn: &SubscriberTurn,
-    rx: &mut MonitorStream<T>,
+    rx: &mut OpStream<T>,
     source_open: &mut bool,
     mut accrue: impl FnMut(T),
 ) -> bool {
@@ -3397,31 +3393,24 @@ fn drain_source<T>(
     };
     for _ in 0..held {
         match rx.try_recv() {
-            Ok(ev) => {
-                turn.took();
-                accrue(ev);
-            }
+            Ok(ev) => accrue(ev),
             Err(mpsc::error::TryRecvError::Empty) => break,
             Err(mpsc::error::TryRecvError::Disconnected) => {
                 *source_open = false;
-                turn.ended(false);
                 return false;
             }
         }
     }
     loop {
-        match turn.check(|cx| poll_once(rx.recv(), cx)) {
+        match turn.check(|cx| rx.poll_recv(cx)) {
             std::task::Poll::Ready(Some(ev)) => {
-                turn.took();
                 accrue(ev);
                 if rx.drain_bound().is_some_and(|held| held > 0) {
-                    turn.holding(false);
                     return true;
                 }
             }
             std::task::Poll::Ready(None) => {
                 *source_open = false;
-                turn.ended(false);
                 return false;
             }
             std::task::Poll::Pending => return false,
@@ -3429,34 +3418,26 @@ fn drain_source<T>(
     }
 }
 
-/// Take from a [`MonitorStream::Ring`], the op's queue, the one update the
-/// reply sends next. Returns whether the ring holds another, or its end.
+/// Take from a [ring](super::source::MonitorStream::Ring), the op's queue, the
+/// one update the reply sends next. Returns whether the ring holds another, or
+/// its end.
 fn take_ring<T>(
     turn: &SubscriberTurn,
-    rx: &mut MonitorStream<T>,
+    rx: &mut OpStream<T>,
     source_open: &mut bool,
     mut accrue: impl FnMut(T),
 ) -> bool {
-    match turn.check(|cx| poll_once(rx.recv(), cx)) {
+    match turn.check(|cx| rx.poll_recv(cx)) {
         std::task::Poll::Ready(Some(ev)) => {
-            turn.took();
             accrue(ev);
             turn.holds(rx)
         }
         std::task::Poll::Ready(None) => {
             *source_open = false;
-            turn.ended(true);
             false
         }
         std::task::Poll::Pending => false,
     }
-}
-
-fn poll_once<F: std::future::Future>(
-    fut: F,
-    cx: &mut std::task::Context<'_>,
-) -> std::task::Poll<F::Output> {
-    std::future::Future::poll(std::pin::pin!(fut), cx)
 }
 
 /// The op's request mask (`MonitorOp::pvMask`) as pvxs `testmask` applies it
@@ -3574,9 +3555,10 @@ impl RequestMask {
 /// in the negotiated FIFO nor coalesces a real update out of the tail. For a
 /// stream the server drains, [`Self::push`] is that test. A ring is the op's
 /// queue itself, so the server hands it the same [`RequestMask`] as it adopts
-/// the ring ([`MonitorStream::admit_only`]), which tests each post and drops
-/// what the mask rejects of what was posted before; [`Self::push`] then sees
-/// only admitted updates and computes their frame's bitset.
+/// the ring ([`admit_only`](super::source::MonitorStream::admit_only)), which
+/// tests each post and drops what the mask rejects of what was posted before;
+/// [`Self::push`] then sees only admitted updates and computes their frame's
+/// bitset.
 ///
 /// [`Self::seed`] carries pvxs's `first`: the connect-time seed IS the first
 /// post, so it is exempt from the mask test (and clears `first`). A source
@@ -3887,11 +3869,12 @@ impl MonitorSubscriberArgs {
                     seed.updates
                         .admit_only(seed.initial.is_none(), true, raw_marks_something);
                     seed.updates.charge_to(&budget);
+                    let (opening, sealer) = Opening::new(seed);
                     return Ok(OpenedMonitor {
                         checked_at,
                         wm_levels,
-                        end: MonitorOpEnd::new(MonitorTurn::new(), seed.updates.sealer()),
-                        seed: MonitorSeed::Raw(Opening::new(seed)),
+                        end: MonitorOpEnd::new(MonitorTurn::new(), sealer),
+                        seed: MonitorSeed::Raw(opening),
                     });
                 }
             }
@@ -3905,11 +3888,12 @@ impl MonitorSubscriberArgs {
                     ring_mask.selects(u)
                 });
             seed.updates.charge_to(&budget);
+            let (opening, sealer) = Opening::new(seed);
             Ok(OpenedMonitor {
                 checked_at,
                 wm_levels,
-                end: MonitorOpEnd::new(MonitorTurn::new(), seed.updates.sealer()),
-                seed: MonitorSeed::Decoded(Opening::new(seed)),
+                end: MonitorOpEnd::new(MonitorTurn::new(), sealer),
+                seed: MonitorSeed::Decoded(opening),
             })
         };
         async move {
@@ -4110,13 +4094,18 @@ async fn raw_monitor(
         ref monitor_options,
         ..
     } = env;
-    let Opening { seed, taken } = opening;
     // raw fast path is the fanout gateway, gated per (name, ctx) via
-    // `notify_monitor_start`, not per op — no per-op gate (`seed.on_start`).
-    let rx_raw = &mut seed.updates;
+    // `notify_monitor_start`, not per op — no per-op gate (`on_start`).
+    let Opening {
+        initial,
+        updates: rx_raw,
+        rights,
+        taken,
+        ..
+    } = opening;
     let mut right = ReadRight {
         checked_at,
-        changes: seed.rights,
+        changes: *rights,
     };
     // Revalidate ACL before seeding (a reload between subscribe and here
     // could flip to NoAccess). Unlike the source-close FINISH in the loop
@@ -4142,7 +4131,7 @@ async fn raw_monitor(
     };
     let mut source_open = true;
     rx_raw.report_into(mon_stat);
-    if let Some(initial) = seed.initial.take() {
+    if let Some(initial) = initial.take() {
         rx_raw.hold_first();
         pending.seed(initial);
     }
@@ -4186,10 +4175,7 @@ async fn raw_monitor(
         // matching pvxs servermon.cpp:82,142-154. Teardown still aborts
         // the waiting task.
         if !source_open && replies && pending.is_empty() {
-            if now.finishes() {
-                break;
-            }
-            return;
+            break;
         }
         if replies && let Some(update) = pending.pop() {
             if update.is_terminal() {
@@ -4269,7 +4255,13 @@ async fn decoded_monitor(
     opening: &mut Opening<crate::server_native::MonitorUpdate>,
     checked_at: u64,
 ) {
-    let Opening { seed, taken } = opening;
+    let Opening {
+        initial,
+        updates: rx,
+        on_start,
+        rights,
+        taken,
+    } = opening;
     let &MonitorEnv {
         ioid,
         monitor_op_id,
@@ -4288,16 +4280,15 @@ async fn decoded_monitor(
     } = env;
     let request = RequestMask::new(intro.clone(), Arc::new(mask.clone()));
     let mut filter = MonitorFilter::new(filters, intro, mask);
-    let rx = &mut seed.updates;
     let mut right = ReadRight {
         checked_at,
-        changes: seed.rights,
+        changes: *rights,
     };
     rx.report_into(mon_stat);
     // The first application runs here, before the loop, so a STOP that
     // fired before the subscription opened is not missed, and an edge
     // landing between here and the first iteration still nudges the loop.
-    let mut gate_driver = MonitorGateDriver::new(seed.on_start.take());
+    let mut gate_driver = MonitorGateDriver::new(on_start.take());
     gate_driver.apply(exec).await;
     let mut frame_size = 0;
     let credit = MonitorPipelineCredit {
@@ -4346,7 +4337,7 @@ async fn decoded_monitor(
             tx.tx.updates.clone(),
         ),
     );
-    if let Some(initial) = seed.initial.take() {
+    if let Some(initial) = initial.take() {
         if let Err(seed) = rx.seat_first(initial.into()) {
             pending.seed(seed);
         }
@@ -4418,10 +4409,7 @@ async fn decoded_monitor(
         if sends {
             if pending.is_empty() {
                 if !source_open {
-                    if now.finishes() {
-                        break;
-                    }
-                    return;
+                    break;
                 }
             } else {
                 let QueuedUpdate {
@@ -17020,7 +17008,7 @@ mod tests {
             src.clone(),
             "dut".into(),
             bfr12_anon_ctx(),
-            MonitorOpEnd::new(MonitorTurn::new(), None),
+            MonitorOpEnd::new(MonitorTurn::new(), Arc::new(())),
         ));
         if executing {
             ctl.set(true); // Idle->Executing edge (records "start:true")
@@ -17901,7 +17889,7 @@ mod tests {
             source.clone(),
             "dut".into(),
             bfr12_anon_ctx(),
-            MonitorOpEnd::new(MonitorTurn::new(), None),
+            MonitorOpEnd::new(MonitorTurn::new(), Arc::new(())),
         ));
         ctl.set(true);
         let mut channels = ChannelTable::new();
@@ -22542,7 +22530,7 @@ mod tests {
             src,
             "dut".into(),
             bfr12_anon_ctx(),
-            MonitorOpEnd::new(MonitorTurn::new(), None),
+            MonitorOpEnd::new(MonitorTurn::new(), Arc::new(())),
         );
         // The Idle->Executing edge, so the terminal edge has something to
         // undo and `drop` really calls the callback.
@@ -22592,7 +22580,7 @@ mod tests {
             src.clone(),
             "dut".into(),
             bfr12_anon_ctx(),
-            MonitorOpEnd::new(MonitorTurn::new(), None),
+            MonitorOpEnd::new(MonitorTurn::new(), Arc::new(())),
         ));
         ctl.set(true); // record the Idle→Executing edge
         op.monitor_start_ctl = Some(ctl); // op now holds the only Arc ref
@@ -22634,7 +22622,7 @@ mod tests {
             source,
             "dut".into(),
             bfr12_anon_ctx(),
-            MonitorOpEnd::new(turn.clone(), None),
+            MonitorOpEnd::new(turn.clone(), Arc::new(())),
         ));
         ctl.set(true);
         let (end, state) = OpEnd::new();
@@ -22719,6 +22707,125 @@ mod tests {
             wire_rx.try_recv().is_err(),
             "a frame went out after the destroy"
         );
+    }
+
+    /// A started MONITOR subscriber on a channel of the source's, run by hand
+    /// with the writer queue it sends into.
+    struct DrivenMonitor {
+        updates: Option<mpsc::Sender<crate::server_native::MonitorUpdate>>,
+        ctl: Arc<MonitorStartControl>,
+        task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+        wire: TestRx,
+    }
+
+    impl DrivenMonitor {
+        async fn started() -> Self {
+            let intro = three_field_intro();
+            let (updates, rx) = mpsc::channel::<crate::server_native::MonitorUpdate>(16);
+            let src: DynSource = Arc::new(GatedQuietSource {
+                intro: intro.clone(),
+                gate_log: Arc::new(parking_lot::Mutex::new(Vec::new())),
+                _keepalive: Arc::new(()),
+                keep: Arc::new(parking_lot::Mutex::new(Some(rx.into()))),
+            });
+            let mut mask = BitSet::with_capacity(intro.total_bits());
+            (1..intro.total_bits()).for_each(|b| mask.set(b));
+            let (wire_tx, wire) = test_srv_tx(64);
+            let args = MonitorSubscriberArgs {
+                sid: 1,
+                ioid: 2,
+                pv_name: "dut".into(),
+                intro: Arc::new(intro),
+                mask,
+                tx: ChannelTx::new(
+                    wire_tx,
+                    crate::server_native::peers::ChannelStat::new("dut".into()),
+                ),
+                src,
+                mon_ctx: bfr12_anon_ctx(),
+                window: None,
+                filters: Arc::new(Default::default()),
+                monitor_options: Default::default(),
+                wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                monitor_op_id: 7,
+                mon_fin_tx: mpsc::unbounded_channel().0,
+                out_order: fixed_out_order(ByteOrder::Little),
+            };
+            let opened = opened_monitor(&args).await;
+            let (task, ctl) = monitor_subscriber(args, opened);
+            ctl.set(true);
+            let mut driven = Self {
+                updates: Some(updates),
+                ctl,
+                task: Box::pin(task),
+                wire,
+            };
+            driven.subcmds();
+            driven
+        }
+
+        fn post(&self, n: i32) {
+            let updates = self.updates.as_ref().expect("a source with a stream");
+            updates
+                .try_send(three_field_value(n, n, n).into())
+                .expect("the subscriber holds the stream");
+        }
+
+        /// The subscriber run until it waits, and the subcommand of each frame
+        /// it sent.
+        fn subcmds(&mut self) -> Vec<u8> {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let _ = self.task.as_mut().poll(&mut cx);
+            let mut sent = Vec::new();
+            while let Ok(frame) = self.wire.try_recv() {
+                sent.push(frame[PvaHeader::SIZE + 4]);
+            }
+            sent
+        }
+    }
+
+    /// A sender puts its update first and wakes after: a wake that comes once
+    /// the subscriber took the update says nothing about the stream's end, and
+    /// the stream the op's own end drops sends no FINISH.
+    #[epics_macros_rs::epics_test]
+    async fn a_wake_behind_its_update_makes_no_finish() {
+        let mut monitor = DrivenMonitor::started().await;
+        monitor.post(1);
+        assert_eq!(monitor.subcmds(), [0x00]);
+        monitor.ctl.end.turn.apply(TurnInput::Post);
+        monitor.ctl.end.end(TurnInput::End);
+        monitor.updates = None;
+        assert!(monitor.subcmds().is_empty());
+    }
+
+    /// A source that ended its stream before the op's end finishes it.
+    #[epics_macros_rs::epics_test]
+    async fn a_stream_ended_before_its_op_finishes() {
+        let mut monitor = DrivenMonitor::started().await;
+        monitor.post(1);
+        monitor.updates = None;
+        monitor.ctl.end.end(TurnInput::End);
+        assert_eq!(monitor.subcmds(), [0x00, 0x10]);
+    }
+
+    /// A send that meets the subscriber's registration leaves its wake to it
+    /// and returns: the op's end may come before the wake, and the update
+    /// still goes out.
+    #[epics_macros_rs::epics_test]
+    async fn an_update_posted_ahead_of_its_wake_goes_out() {
+        let mut monitor = DrivenMonitor::started().await;
+        monitor.post(1);
+        // The turn as the subscriber left it, the wake still on its way.
+        let turn = &monitor.ctl.end.turn;
+        turn.apply(TurnInput::Wake);
+        turn.apply(TurnInput::Look);
+        turn.apply(TurnInput::Settle {
+            holding: false,
+            blocked: false,
+        });
+        monitor.ctl.end.end(TurnInput::End);
+        monitor.updates = None;
+        assert_eq!(monitor.subcmds(), [0x00]);
     }
 
     #[derive(Debug, PartialEq)]
@@ -22869,7 +22976,7 @@ mod tests {
             src.clone(),
             "dut".into(),
             bfr12_anon_ctx(),
-            MonitorOpEnd::new(turn.clone(), None),
+            MonitorOpEnd::new(turn.clone(), Arc::new(())),
         );
         let mut gate_driver = MonitorGateDriver::new(Some(gate));
         let exec = SubscriberTurn::new(turn);

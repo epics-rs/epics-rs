@@ -5387,7 +5387,7 @@ pub struct RecordInstance {
     /// queued put-notifies are restarted. A `pact.store(false)` open-coded at
     /// a release site is what skipped that tail on the ODLY/SDLY paths; it is
     /// no longer expressible.
-    pact: AtomicBool,
+    pact: PactCell,
     pub parsed_sdis: LinkCache,
     // Link parse cache
     pub parsed_inp: LinkCache,
@@ -6719,6 +6719,53 @@ fn dtyp_index_of(record_type: &str, dtyp: &str) -> u16 {
         .unwrap_or(0) as u16
 }
 
+/// What a held PACT waits for, and so what the pass that ends the wait still
+/// owes. A type may wait for its own reasons ahead of its output (ODLY) and
+/// then for the output, so neither PACT nor the type tells the two apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PactWait {
+    /// The cycle's output: its `writeValue` has not run, its OEVT is not
+    /// posted.
+    Cycle,
+    /// The put or device write the cycle's `writeValue` started.
+    Output,
+}
+
+/// `prec->pact`, and what it waits for while it is held.
+struct PactCell {
+    held: AtomicBool,
+    output: AtomicBool,
+}
+
+impl PactCell {
+    const fn new() -> Self {
+        Self {
+            held: AtomicBool::new(false),
+            output: AtomicBool::new(false),
+        }
+    }
+
+    fn hold(&self, wait: PactWait) {
+        self.output
+            .store(wait == PactWait::Output, Ordering::Relaxed);
+        self.held.store(true, Ordering::Release);
+    }
+
+    fn release(&self) {
+        self.held.store(false, Ordering::Release);
+    }
+
+    fn wait(&self) -> Option<PactWait> {
+        if !self.held.load(Ordering::Acquire) {
+            None
+        } else if self.output.load(Ordering::Relaxed) {
+            Some(PactWait::Output)
+        } else {
+            Some(PactWait::Cycle)
+        }
+    }
+}
+
 /// The PACT field of the instance whose flag is `pact` and whose cell is
 /// `cell`: its own PACT, or [`RecordCell::hold_chain_pact`]'s.
 pub(crate) fn pact_field(pact: &AtomicBool, cell: &std::sync::Weak<RecordCell>) -> bool {
@@ -7576,7 +7623,7 @@ impl RecordInstance {
         let own = crate::server::record::OwnFrame::new(
             self.name.as_bytes(),
             &self.common,
-            &self.pact,
+            &self.pact.held,
             &self.cold,
             record_links!(self),
             &self.dpvt,
@@ -7598,7 +7645,7 @@ impl RecordInstance {
             common: &mut self.common,
             links: record_links!(self),
             name: &self.name,
-            pact: &self.pact,
+            pact: &self.pact.held,
             cold: &self.cold,
             dpvt: &self.dpvt,
         };
@@ -8672,7 +8719,7 @@ impl RecordInstance {
             dpvt: Default::default(),
             subroutine: None,
             dset_init: crate::server::device_support::DsetInit::Ok,
-            pact: AtomicBool::new(false),
+            pact: PactCell::new(),
             notify: None,
             notify_restart_list: std::collections::VecDeque::new(),
             udf_alarm,
@@ -9257,7 +9304,12 @@ impl RecordInstance {
 
     /// Check if the record is currently processing (PACT equivalent).
     pub fn is_processing(&self) -> bool {
-        self.pact.load(std::sync::atomic::Ordering::Acquire)
+        self.pact.held.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// What PACT is held for; `None` while it is clear.
+    pub(crate) fn pact_wait(&self) -> Option<PactWait> {
+        self.pact.wait()
     }
 
     /// [`Record::set_process_continuation`], handed this instance's PACT.
@@ -9266,7 +9318,7 @@ impl RecordInstance {
         if self.has_hook(crate::server::record::CycleHooks::CONTINUATION) {
             self.record.set_process_continuation(
                 continuation,
-                crate::server::record::Pact::new(&self.pact),
+                crate::server::record::Pact::new(&self.pact.held),
             );
         }
     }
@@ -9324,7 +9376,13 @@ impl RecordInstance {
     /// C `prec->pact = TRUE` — the record goes busy for an async device
     /// round-trip, an SDLY simulation defer, or an ODLY reprocess window.
     pub fn enter_pact(&self) {
-        self.pact.store(true, std::sync::atomic::Ordering::Release);
+        self.pact.hold(PactWait::Cycle);
+    }
+
+    /// [`Self::enter_pact`] for the put or device write the cycle's
+    /// `writeValue` started.
+    pub(crate) fn enter_pact_for_output(&self) {
+        self.pact.hold(PactWait::Output);
     }
 
     /// C `prec->pact = FALSE` — the ONLY release of PACT.
@@ -9340,7 +9398,7 @@ impl RecordInstance {
     /// `processing::CycleEndGuard`, whose `Drop` pays the tail for every exit
     /// that did not.
     pub fn leave_pact(&mut self) -> PactExit {
-        self.pact.store(false, std::sync::atomic::Ordering::Release);
+        self.pact.release();
         PactExit::new(self.notify_restart_pending())
     }
 
@@ -10300,7 +10358,7 @@ impl RecordInstance {
     fn common_field(&self, field: CommonField) -> Option<EpicsValue> {
         match field {
             CommonField::Pact => Some(EpicsValue::Char(
-                pact_field(&self.pact, &self.cold.cell) as u8
+                pact_field(&self.pact.held, &self.cold.cell) as u8,
             )),
             field => common_field_of(&*self.record, &self.common, field),
         }

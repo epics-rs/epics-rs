@@ -94,21 +94,16 @@ async fn the_old_links_late_answer_does_not_complete_the_next_cycle() {
     db.put_record_field_from_ca("A", "OUT", EpicsValue::String("P2 CA".into()))
         .await
         .unwrap();
-    // The relink drops PACT (`dbAccess.c:1194`), and the put callback it
-    // completes runs `process()` later, from a callback (`dbLink.c:448-455`):
-    // in C as here, a cycle started before that pass is the one it ends. The
-    // pass commits cycle 1's alarm, so A leaves its init UDF/INVALID there.
+    // The relink drops PACT (`dbAccess.c:1194`), so the `process()` that P1's
+    // callback runs (`dbLink.c:448-455`) starts the cycle that puts to P2.
     let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-    while db.get_pv("A.SEVR").unwrap().to_f64() != Some(0.0) {
+    while puts.lock().unwrap().len() < 2 {
         assert!(
             Instant::now() < deadline,
             "the relink left P1's put callback waiting"
         );
         epics_base_rs::runtime::task::yield_now().await;
     }
-    db.put_pv("A", EpicsValue::Double(2.0)).await.unwrap();
-    db.process_record("A").await.unwrap();
-    sent(2).await;
     assert_eq!(*puts.lock().unwrap(), ["P1", "P2"]);
     assert!(a.read().is_processing(), "A waits for its put to P2");
 

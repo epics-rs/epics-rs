@@ -6666,6 +6666,15 @@ pub trait Record: RecordAny + Send + Sync + 'static {
         staged
     }
 
+    /// Whether this pair's put is C's `dbCaPutLinkCallback`, so that the
+    /// record stays PACT until it completes: `WAIT` on a `CA_LINK`
+    /// (`devsCalcoutSoft.c:78`, `devaCalcoutSoft.c:89`). `process()` is not
+    /// called again for it. Asked only of a type that
+    /// [picks its buffer](Self::picks_multi_output_buffer).
+    fn multi_output_waits(&self, _link_field: &str, _target: &OutTarget) -> bool {
+        false
+    }
+
     /// Whether [`Self::multi_output_buffer`] switches on the target at all,
     /// asked once a type. A type that puts the staged value whatever the
     /// target is answers `false`, and its puts look no target up first.

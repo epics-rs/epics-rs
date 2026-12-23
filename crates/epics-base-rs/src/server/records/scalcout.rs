@@ -27,7 +27,7 @@ const SCALCOUT_RPCL_SIZE: usize = 282;
 /// This cycle's CALC pass (C `sCalcoutRecord.c:356-367`), for `check_alarms`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum CalcPass {
-    /// No `sCalcPerform` ran: `fetch_values` failed, or an ODLY / WAIT re-entry.
+    /// No `sCalcPerform` ran: `fetch_values` failed, or an ODLY re-entry.
     #[default]
     NotRun,
     /// CALC_ALARM, UDF untouched.
@@ -223,19 +223,6 @@ pub struct ScalcoutRecord {
     /// [`Record::output_event`].
     #[field(put = Self::put_oevt)]
     oevt: u16,
-    /// Resolved OUT target, cached before `process()` by
-    /// [`ProcessAction::ResolveOutTarget`]. C caches the OUT link's class
-    /// outside the put too (`checkLinks`, `sCalcoutRecord.c:1020-1040`), and
-    /// `write_scalcout` reads `plink->type` to pick sync vs async
-    /// (`devsCalcoutSoft.c:78`). The record needs the answer BEFORE it issues
-    /// anything, because the same test decides whether PACT is held.
-    #[state]
-    out_target: OutTarget,
-    /// True between issuing a `WAIT` put-callback and its completion — C's
-    /// `pact == TRUE` with `dlya == 0`, the state `sCalcoutRecord.c:438`
-    /// calls "we must have been called by asynchronous device support".
-    #[state]
-    awaiting_out: bool,
     /// `INAV..INLV` / `IAAV..ILLV` / `OUTV` — the per-link connection status C
     /// derives in `init_record` (`sCalcoutRecord.c:254-288`) and re-derives in
     /// `special()` on any INPx/INxx/OUT put (`:508-569`). Written only by
@@ -322,8 +309,6 @@ impl Default for ScalcoutRecord {
             pending_output: false,
             pact: false,
             oevt: 0,
-            out_target: OutTarget::UNRESOLVED,
-            awaiting_out: false,
         }
     }
 }
@@ -399,49 +384,6 @@ impl ScalcoutRecord {
     fn apply_result(&mut self, result: &ScalcResult) {
         self.val = result.val;
         self.sval = PvString::from_bytes(result.sval.as_bytes());
-    }
-
-    /// C `devsCalcoutSoft.c::write_scalcout` (66-108): the OUT put goes out
-    /// as a put-WITH-COMPLETION, and the record holds PACT until it lands,
-    /// when — and only when — the link is a `CA_LINK` and `WAIT` is set
-    /// (`:78`). Every other combination takes the synchronous `dbPutLink`
-    /// arm (`:110-141`), which is the framework's generic `multi_output_links`
-    /// dispatch and is left exactly as it was.
-    ///
-    /// Returns `Some(outcome)` when the cycle went asynchronous. The
-    /// `AsyncPending` result is what suppresses this cycle's generic OUT
-    /// write, alarm commit, timestamp, monitors and FLNK — C returns at
-    /// `sCalcoutRecord.c:416` before `monitor()` for the same reason — while
-    /// still running the [`ProcessAction::WriteDbLinkNotify`] that carries the
-    /// put. The completion re-enters `process()`, which takes the
-    /// `awaiting_out` arm above and runs that tail once.
-    ///
-    /// The buffer is chosen by the SAME switch the synchronous path uses
-    /// ([`Record::multi_output_buffer`]), so `WAIT` changes when the value is
-    /// delivered and never what is delivered.
-    ///
-    /// `WAIT` on a non-CA link is inert here, which is C: `init_record`
-    /// (`sCalcoutRecord.c:275-277`), `special` (`:552-554`) and `checkLinks`
-    /// (`:1034-1036`) each print "Can't wait with non-CA link attribute" and
-    /// leave the put synchronous. A PV Access link is one: C types it
-    /// `JSON_LINK`.
-    fn issue_wait_put(&mut self) -> Option<ProcessOutcome> {
-        if !self.cached_should_output || self.wait == 0 || self.out_target.link_type != LinkType::Ca
-        {
-            return None;
-        }
-        let target = self.out_target;
-        let value = self.multi_output_buffer("OUT", EpicsValue::Double(self.oval), &target);
-        self.awaiting_out = true;
-        Some(ProcessOutcome {
-            result: RecordProcessResult::AsyncPending,
-            actions: vec![ProcessAction::WriteDbLinkNotify {
-                link_field: "OUT",
-                value,
-            }],
-            device_did_compute: false,
-            status: Ok(()),
-        })
     }
 
     /// C `sCalcoutRecord.c::execOutput` (755-777), the "Determine output data"
@@ -1295,37 +1237,12 @@ impl Record for ScalcoutRecord {
         // and the DOPT switch is its first half (`:757-777`), so OVAL/OSV are
         // computed now, from the A..L / AA..LL present at expiry. Mirrors
         // calcout.rs.
-        // WAIT completion re-entry: the OUT put-callback this record issued
-        // has fired. C `sCalcoutRecord.c:437-439` — `pact == TRUE` with
-        // `dlya == 0` is "called by asynchronous device support", whose
-        // `writeValue` returns immediately (`devsCalcoutSoft.c:76`,
-        // `if (pscalcout->pact) return 0`) and falls through to the shared
-        // `monitor()` / `recGblFwdLink()` / `pact = FALSE` tail at `:441-443`.
-        // No input fetch, no CALC pass and no second OUT write: clearing
-        // `cached_should_output` is what keeps `multi_output_links()` empty so
-        // the generic dispatch cannot re-issue the put that just completed.
-        // The put-callback wait is C's PACT; once PACT is gone the fresh
-        // cycle owes it nothing.
-        if !self.pact {
-            self.awaiting_out = false;
-        }
-        if self.awaiting_out {
-            self.awaiting_out = false;
-            self.cached_should_output = false;
-            return Ok(ProcessOutcome::complete());
-        }
-
         if self.pact && self.dlya == 1 {
             self.dlya = 0;
             self.dlya_moved = true;
             self.cached_should_output = self.pending_output;
             self.pending_output = false;
             self.exec_output_data();
-            // C `:429-431` — the delayed `execOutput` reaches the same
-            // `writeValue`, so the continuation can itself go async.
-            if let Some(outcome) = self.issue_wait_put() {
-                return Ok(outcome);
-            }
             return Ok(ProcessOutcome::complete());
         }
 
@@ -1451,9 +1368,6 @@ impl Record for ScalcoutRecord {
             // `oopt_fires`, not `write_out`: the IVOA Don't_drive veto removes
             // the write, not the DOPT switch that precedes it.
             self.exec_output_data();
-        }
-        if let Some(outcome) = self.issue_wait_put() {
-            return Ok(outcome);
         }
         Ok(ProcessOutcome::complete())
     }
@@ -1628,17 +1542,6 @@ impl Record for ScalcoutRecord {
     /// condition-not-met cycle does not write the OUT link. Previously
     /// `OUT` was stored but never written — the scalcout output side
     /// was a dead feature.
-    /// Ask the framework to resolve the OUT link's target class before this
-    /// cycle's `process()`. C caches it outside the put — `checkLinks`
-    /// (`sCalcoutRecord.c:1020-1040`) — because `write_scalcout` must know
-    /// `plink->type` to choose sync vs async (`devsCalcoutSoft.c:78`), and
-    /// that choice decides whether PACT is held. Resolving from inside the
-    /// framework's put path would be too late: the record would have to
-    /// commit the cycle first and learn afterwards that it should have waited.
-    fn pre_process_actions(&mut self) -> ProcessActions {
-        ProcessActions::from(vec![ProcessAction::ResolveOutTarget { link_field: "OUT" }])
-    }
-
     /// C `sCalcoutRecord.c:340-353` — the input snapshot into PA..PL and
     /// PAA..PLL, which `monitor` (`:855-861`) then compares against A..L /
     /// AA..LL to decide what to post.
@@ -1646,15 +1549,14 @@ impl Record for ScalcoutRecord {
     /// It sits inside the `!pact` arm and BEFORE `fetch_values`, so the
     /// snapshot is the inputs the cycle STARTED with, not the ones it is about
     /// to fetch. This hook is the only point earlier than the framework's
-    /// input-link fetch; `pre_process_actions` runs after it and would record
-    /// this cycle's own values. The two re-entry flags are C's `pact == TRUE`
-    /// arms (`:421-439`), which reach neither loop.
+    /// input-link fetch. The pass that ends an ODLY is C's `pact == TRUE` arm
+    /// (`:421-439`), which reaches neither loop.
     fn pre_input_link_actions(
         &mut self,
         _dol_is_constant: bool,
         _dpvt: &mut crate::server::device_support::Dpvt,
     ) -> ProcessActions {
-        if !self.awaiting_out && self.dlya != 1 {
+        if self.dlya != 1 {
             self.pa = self.num_vals;
             for (dst, src) in self.prev_str_vals.iter_mut().zip(self.str_vals.iter()) {
                 Self::snapshot_prev_str(dst, src);
@@ -1672,12 +1574,6 @@ impl Record for ScalcoutRecord {
         Self::prev_str_index(field).is_some()
     }
 
-    fn set_resolved_out_target(&mut self, link_field: &str, target: OutTarget) {
-        if link_field == "OUT" {
-            self.out_target = target;
-        }
-    }
-
     fn declares_multi_output_links(&self) -> bool {
         true
     }
@@ -1689,12 +1585,7 @@ impl Record for ScalcoutRecord {
     }
 
     fn multi_output_links(&self) -> &[(&'static str, &'static str)] {
-        // `awaiting_out` is the second gate, and it is what makes a double
-        // write structurally impossible rather than merely unlikely: while
-        // this record's own put-callback is in flight, the generic dispatch
-        // has no OUT pair to write. `cached_should_output` keeps its single
-        // meaning (the OOPT decision) so OEVT and the IVOA gate are unaffected.
-        if self.cached_should_output && !self.awaiting_out {
+        if self.cached_should_output {
             &[("OUT", "OVAL")]
         } else {
             &[]
@@ -1760,6 +1651,14 @@ impl Record for ScalcoutRecord {
             }
             _ => staged,
         }
+    }
+
+    /// Inert on a link that is no `CA_LINK`: `init_record`
+    /// (`sCalcoutRecord.c:275-277`) prints "Can't wait with non-CA link
+    /// attribute" and the put stays synchronous. A PV Access link is one: C
+    /// types it `JSON_LINK`.
+    fn multi_output_waits(&self, link_field: &str, target: &OutTarget) -> bool {
+        link_field == "OUT" && self.wait != 0 && target.link_type == LinkType::Ca
     }
 
     /// `OEVT` ("Event To Issue"): post the numeric output event when output

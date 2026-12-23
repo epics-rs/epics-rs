@@ -128,7 +128,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{CaError, CaResult, DbResult, DbStatus};
 use crate::server::record::record_instance::{
-    ForwardTarget, FwdLink, FwdLinkRest, LinkScanMove, PactHold, ScanAdd, ScanMove,
+    ForwardTarget, FwdLink, FwdLinkRest, LinkScanMove, PactHold, PactWait, ScanAdd, ScanMove,
 };
 use crate::server::record::{
     CycleHooks, CycleLink, DelayedCallback, InputFetchPolicy, NotifyWaitSet, OwnFrame, OwnRecord,
@@ -449,6 +449,12 @@ impl DeviceDone {
         self.owe(priority, Completion::Write);
     }
 
+    /// [`Self::complete`] for the put `writeValue` made through OUT: C
+    /// `dbLinkAsyncComplete` (dbLink.c:450-457).
+    pub(crate) fn complete_put(&self, priority: crate::runtime::task::CallbackPriority) {
+        self.owe(priority, Completion::Put);
+    }
+
     /// [`Self::complete`] on the record's band `delay` from now: C
     /// `callbackRequestProcessCallbackDelayed(prec->simpvt, prec->prio, prec,
     /// prec->sdly)`, the SDLY defer of an output's `writeValue`
@@ -571,6 +577,8 @@ impl<T> Owed<T> {
 enum Completion {
     /// The tail after an asynchronous write.
     Write,
+    /// The callback of an asynchronous put through OUT.
+    Put,
     /// The record's `process()` re-entered after an asynchronous read.
     Read,
 }
@@ -687,6 +695,7 @@ impl crate::runtime::background::CallbackBody for DeviceReentry {
                 Completion::Write => {
                     let _ = db.complete_async_write(&self.name);
                 }
+                Completion::Put => db.complete_async_put(&self.name),
                 Completion::Read => {
                     if let Some(rec) = db.get_record_no_resolve(&self.name) {
                         let _ = db.reenter_if_current(
@@ -9075,15 +9084,13 @@ impl PvDatabase {
                                 if instance.common.dtyp.soft()
                                     == Some(crate::server::device_support::SoftDtyp::Async)
                                 {
-                                    // C `devAoSoftCallback.c:44-54`: nothing on a
-                                    // PACT pass; else `dbPutLinkAsync`, and
-                                    // `dbPutLink` on `S_db_noLSET`.
+                                    // C `devAoSoftCallback.c:44-54`:
+                                    // `dbPutLinkAsync`, and `dbPutLink` on
+                                    // `S_db_noLSET`. The pass its callback runs,
+                                    // where the dset writes nothing, is
+                                    // `Completion::Put`'s and never this one.
                                     use super::links::AsyncPutStatus;
-                                    match if is_continuation {
-                                        AsyncPutStatus::Done
-                                    } else {
-                                        self.put_out_async(rec, instance)
-                                    } {
+                                    match self.put_out_async(rec, instance) {
                                         AsyncPutStatus::Taken => {
                                             // `pact = TRUE`, and `process()`
                                             // returns before `monitor()`; the
@@ -9092,7 +9099,7 @@ impl PvDatabase {
                                             if plan.redecides_after_output {
                                                 instance.record.after_output_decision();
                                             }
-                                            instance.enter_pact();
+                                            instance.enter_pact_for_output();
                                             cycle_end.hand_off_to_async_completion();
                                             return Ok(());
                                         }
@@ -9178,7 +9185,7 @@ impl PvDatabase {
                                         // The device's `DeviceDone` re-enters the record
                                         // on a callback band when the write lands, and
                                         // `complete_async_write` ends the cycle there.
-                                        instance.enter_pact();
+                                        instance.enter_pact_for_output();
                                         instance.device = Some(dev);
                                         if rec.callbacks_owed() {
                                             guard.run_owed_callbacks();
@@ -9414,8 +9421,15 @@ impl PvDatabase {
         if reached_conditional_write && plan.redecides_after_output {
             rec.write().record.after_output_decision();
         }
-        if !skip_out && plan.dispatches_generic_multi_output {
-            self.dispatch_multi_output_values(rec, src, skip_out, plan, visited);
+        if !skip_out
+            && plan.dispatches_generic_multi_output
+            && self.dispatch_multi_output_values(rec, src, skip_out, plan, visited)
+        {
+            // C `process()` returns on the PACT `writeValue` left set.
+            return ControlFlow::Continue(super::links::MultiOutDispatch {
+                went_async: true,
+                ..Default::default()
+            });
         }
         // The multi-output records — dfanout `OUTn`, seq `LNKn`, fanout
         // `LNKn` — dispatch HERE, with the record's other outputs, so
@@ -9473,7 +9487,8 @@ impl PvDatabase {
         // (`:219-241`), reached from the chain's last hop via
         // `complete_async_record`. Same shape as the `AsyncPending` arm
         // above; PACT was set by the dispatch before it spawned, so the
-        // chain cannot complete ahead of it.
+        // chain cannot complete ahead of it. The WAIT put of scalcout and
+        // acalcout ends its cycle here too.
         if dispatched.went_async {
             guard.release();
             if plan.hooks.has(CycleHooks::HAND_POSTED) {
@@ -10859,6 +10874,34 @@ impl PvDatabase {
         self.complete_async_record_inner(canonical, record_gate.frame(&rec), &mut visited)
     }
 
+    /// The pass the callback of a put through OUT runs: the record's
+    /// `process()`, on whatever PACT has become since.
+    fn complete_async_put(&self, name: &[u8]) {
+        let Some((canonical, rec)) = self.lookup_record(name) else {
+            return;
+        };
+        let record_gate = FrameGate::Taken(self.lock_instance(&rec));
+        let frame = record_gate.frame(&rec);
+        let wait = frame.read().pact_wait();
+        let mut visited = ProcStack::new();
+        let _ = match wait {
+            Some(PactWait::Output) => {
+                self.complete_async_record_inner(canonical, frame, &mut visited)
+            }
+            // C `dbPutFieldLink` cleared PACT with the put out
+            // (dbAccess.c:1194), so `process()` starts a cycle.
+            None => self.run_process_frame(
+                ProcessTarget::Resolved(name, &rec),
+                &mut visited,
+                false,
+                true,
+                false,
+            ),
+            // A cycle begun since then ends by its own wait.
+            Some(PactWait::Cycle) => Ok(()),
+        };
+    }
+
     /// [`Self::complete_async_record`] for a callback body that holds the
     /// record's frame already — C's `prec->rset->process(prec)` under the
     /// `dbScanLock` that body took (`seqRecord.c:206-209`).
@@ -10914,6 +10957,7 @@ impl PvDatabase {
                 skip_out,
                 device_writes,
                 sim_output,
+                output_made,
                 src_putf,
                 src_notify,
                 plan,
@@ -11022,10 +11066,11 @@ impl PvDatabase {
                     _ => None,
                 };
 
-                // OEVT: queue the output event when the output fires — same
-                // IVOA-gated event-twin of the OUT write as
-                // `process_record_with_links_inner`.
-                if !skip_out {
+                // The cycle's write went out before the wait this pass ends,
+                // so nothing here puts through OUT again, and C `execOutput`
+                // posted OEVT with it (calcoutRecord.c:613-650).
+                let output_made = instance.pact_wait() == Some(PactWait::Output);
+                if !skip_out && !output_made {
                     if let Some(event_name) = instance.output_event() {
                         self.request_event_post(event_name);
                     }
@@ -11040,7 +11085,7 @@ impl PvDatabase {
                 // puts nothing (`devAoSoftCallback.c:44-45`).
                 let soft_callback = instance.common.dtyp.soft()
                     == Some(crate::server::device_support::SoftDtyp::Async);
-                let out_value = if !device_writes || soft_callback {
+                let out_value = if !device_writes || output_made || soft_callback {
                     None
                 } else if !can_dev_write {
                     // Non-output records (scalcout, etc.) with soft OUT link
@@ -11080,6 +11125,7 @@ impl PvDatabase {
                     skip_out,
                     device_writes,
                     sim_output,
+                    output_made,
                     src_putf,
                     src_notify,
                     rec.process_plan(),
@@ -11109,7 +11155,11 @@ impl PvDatabase {
             if device_writes {
                 rec.write().record.after_output_decision();
             }
-            self.dispatch_multi_output_values(rec, src, skip_out, plan, visited);
+            let waits =
+                self.dispatch_multi_output_values(rec, src, skip_out || output_made, plan, visited);
+            if waits {
+                return Ok(());
+            }
             let stamp_after_outputs =
                 stamp_after_outputs.map(|begun| (begun, self.cycle_tsel(rec, visited)));
 
@@ -15033,6 +15083,21 @@ record(calcout, "W") { field(CALC, "3") field(OUT, "P.MARK NPP") }
             );
         }
         hop_floor::set(Rule::Os);
+    }
+
+    /// The callback of a put a relink dropped arrives in a cycle begun since.
+    #[epics_macros_rs::epics_test]
+    async fn a_put_callback_ends_no_wait_but_its_own() {
+        let (db, log) = ioc(SELF).await;
+        let (_, rec) = db.lookup_record(b"P").unwrap();
+        rec.read().enter_pact();
+        db.complete_async_put(b"P");
+        assert_eq!(seen(&db, &log).await, (vec![], true), "a delay");
+        rec.read().enter_pact_for_output();
+        db.complete_async_put(b"P");
+        assert_eq!(seen(&db, &log).await, (vec![(3.0, true)], false), "a put");
+        db.complete_async_put(b"P");
+        assert_eq!(seen(&db, &log).await, (OWN.to_vec(), false), "no wait");
     }
 
     #[epics_macros_rs::epics_test]

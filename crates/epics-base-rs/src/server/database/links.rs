@@ -5120,18 +5120,24 @@ impl PvDatabase {
     /// gate — so the target is resolved first and the record re-read to
     /// make the pick, exactly as C's device support reads its own fields
     /// after `dbNameToAddr` / `dbCaGet*`.
+    ///
+    /// The second answer is
+    /// [`Record::multi_output_waits`](crate::server::record::Record::multi_output_waits).
     pub(crate) fn multi_out_buffer_choice(
         &self,
         rec: InFrame<'_>,
         link_field: &str,
         link: &crate::server::record::ParsedLink,
         staged: EpicsValue,
-    ) -> EpicsValue {
+    ) -> (EpicsValue, bool) {
         let target = self.resolve_out_target(link);
         let guard = rec.read();
-        guard
-            .record
-            .multi_output_buffer(link_field, staged, &target)
+        (
+            guard
+                .record
+                .multi_output_buffer(link_field, staged, &target),
+            guard.record.multi_output_waits(link_field, &target),
+        )
     }
 
     /// The record's generic multi-output OUT writes — scalcout / acalcout
@@ -5149,6 +5155,9 @@ impl PvDatabase {
     /// double-dispatched; the `multi_output_dispatch_owned` gate makes that
     /// structurally impossible rather than fixed at the record.
     ///
+    /// `true` when a pair's put waits for its callback: PACT is held for it
+    /// and the cycle ends here, with no tail.
+    ///
     /// Inline so the no-op answer of every type without pairs costs no call.
     #[inline(always)]
     pub(crate) fn dispatch_multi_output_values(
@@ -5158,7 +5167,7 @@ impl PvDatabase {
         skip_out: bool,
         plan: &crate::server::record::record_instance::ProcessPlan,
         visited: &mut ProcStack,
-    ) {
+    ) -> bool {
         // IVOA=Don't_drive veto (execOutput `nsev >= INVALID` → Don't_drive
         // `break`, sCalcoutRecord.c:794). `skip_out` is the decision the
         // cycle's single IVOA owner already made, on the severity
@@ -5177,19 +5186,19 @@ impl PvDatabase {
                 "a type whose multi_output_links can be non-empty must answer \
                  declares_multi_output_links(); otherwise its outputs vanish in release"
             );
-            return;
+            return false;
         }
         let walk = {
             let instance = rec.read();
             if !instance.holds_a_pair_output() {
-                return;
+                return false;
             }
             OutPairWalk {
                 pair: 0,
                 slot: instance.first_output_slot(),
             }
         };
-        self.write_multi_output_pairs(rec, src, walk, plan.picks_multi_output_buffer, visited);
+        self.write_multi_output_pairs(rec, src, walk, plan.picks_multi_output_buffer, visited)
     }
 
     /// [`Self::dispatch_multi_output_values`] past its gate, out of line so a
@@ -5201,7 +5210,7 @@ impl PvDatabase {
         mut walk: OutPairWalk,
         picks_buffer: bool,
         visited: &mut ProcStack,
-    ) {
+    ) -> bool {
         debug_assert!(
             !multi_output_dispatch_owned(rec.read().record.record_type()),
             "a fanout/dfanout/seq array is dispatch_multi_output's, not the generic block's"
@@ -5211,7 +5220,7 @@ impl PvDatabase {
             // may come back to this record.
             let pair = walk.next(&rec.read());
             let Some((link_field, parsed, val)) = pair else {
-                return;
+                return false;
             };
             // `multi_output_links` carries record OUT links (scalcout /
             // acalcout `OUT` — `DBF_OUTLINK`) driven via `dbPutLink` →
@@ -5225,11 +5234,25 @@ impl PvDatabase {
             // type / element count decides which of the record's buffers C
             // would actually put (`devsCalcoutSoft.c:66-144`,
             // `devaCalcoutSoft.c:75-87`).
-            let val = if picks_buffer {
+            let (val, waits) = if picks_buffer {
                 self.multi_out_buffer_choice(rec, link_field, &parsed, val)
             } else {
-                val
+                (val, false)
             };
+            if waits {
+                let mut instance = rec.write();
+                let val = super::PutSrc::Owned(val);
+                match self.put_link_async(rec, &mut instance, link_field, &parsed, val) {
+                    AsyncPutStatus::Taken => {
+                        instance.enter_pact_for_output();
+                        return true;
+                    }
+                    // `write_acalcout` returns the refusal, alarmed.
+                    AsyncPutStatus::Refused | AsyncPutStatus::Done | AsyncPutStatus::NoLset => {
+                        continue;
+                    }
+                }
+            }
             // scalcout, acalcout, aSub, epid and transform return 0 past
             // these puts.
             let _ = self.write_out_link_value(
@@ -5390,27 +5413,44 @@ impl PvDatabase {
         instance: &mut crate::server::record::RecordInstance,
     ) -> AsyncPutStatus {
         let link = Arc::clone(instance.parsed_out.shared());
-        let Some(external) = self.external_view(&link) else {
+        let Some(src) = super::field_io::PutSrc::of_output_held(instance, true) else {
+            return AsyncPutStatus::Done;
+        };
+        self.put_link_async(rec, instance, "OUT", &link, src)
+    }
+
+    /// The put of `link_field` whose callback completes the record: C
+    /// `dbPutLinkAsync`, and `dbCaPutLinkCallback` with
+    /// `dbCaCallbackProcess`. On [`AsyncPutStatus::Taken`] the caller holds
+    /// PACT ([`RecordInstance::enter_pact_for_output`]) before it lets go of
+    /// the record's frame.
+    fn put_link_async(
+        &self,
+        rec: InFrame<'_>,
+        instance: &mut RecordInstance,
+        link_field: &'static str,
+        link: &crate::server::record::ParsedLink,
+        src: super::field_io::PutSrc<'_>,
+    ) -> AsyncPutStatus {
+        let Some(external) = self.external_view(link) else {
             return AsyncPutStatus::NoLset;
         };
-        if let crate::server::record::ParsedLink::Db(_) = &*link {
+        if let crate::server::record::ParsedLink::Db(_) = link {
             self.stage_external_link_open(external);
         }
-        let value = super::field_io::PutSrc::of_output_held(instance, true)
-            .and_then(|src| self.external_put_value(external, src));
-        let Some(value) = value else {
+        let Some(value) = self.external_put_value(external, src) else {
             return AsyncPutStatus::Done;
         };
         let done = instance.device_done.clone();
         let link_id = super::LinkId {
             rec: rec.unframed().index(),
-            field: "OUT",
+            field: link_field,
         };
         match self.write_external_pv(link_id, external, value, ExternalDone::Record(&done)) {
             Ok(()) => AsyncPutStatus::Taken,
             Err(refusal) => {
                 refusal.report(external.name);
-                crate::server::recgbl::rec_gbl_set_link_alarm(&mut instance.common, "OUT");
+                crate::server::recgbl::rec_gbl_set_link_alarm(&mut instance.common, link_field);
                 AsyncPutStatus::Refused
             }
         }

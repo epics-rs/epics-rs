@@ -3,6 +3,7 @@
 //! `binary(integration) & test(/^X::/)` selects what `X` ran. Helpers several
 //! modules share are declared once below.
 
+mod an_async_put_follows_the_delay;
 mod autosave_pass;
 mod autosave_wait;
 #[path = "build_arms_callback_bands/probe.rs"]

@@ -42,9 +42,10 @@
 //!   ODLY > 0, the OUT write/OEVT/forward-link are deferred by ODLY seconds
 //!   via an async-pending-notify pass (DLYA=1) and a re-process continuation,
 //!   matching C `aCalcoutRecord.c::process` lines 338-346/421-430. `WAIT` (CA
-//!   put-callback wait) and the async `acalcPerformTask` thread are not
-//!   modeled; those fields are stored but inert. `OEVT` (post-event) IS
-//!   modeled — see [`AcalcoutRecord::output_event`].
+//!   put-callback wait) and `OEVT` (post-event) ARE modeled — see
+//!   `AcalcoutRecord::multi_output_waits` and [`AcalcoutRecord::output_event`].
+//!   The async `acalcPerformTask` thread is not; its fields are stored but
+//!   inert.
 //! - Link-status fields (`INAV..INLV`, `IAAV..ILLV`, `OUTV`) are static at
 //!   their C post-`init_record` value: an unconfigured (constant) link
 //!   reports `Constant`(3), matching C overwriting the dbd `initial("1")`
@@ -96,7 +97,7 @@
 use crate::error::{CaError, CaResult};
 use crate::server::record::{CycleCell, CycleValue};
 use crate::server::record::{
-    CycleMarks, CyclePostMask, InputFetchPolicy, InputLinkRequest, LinkReadAs, OutTarget,
+    CycleMarks, CyclePostMask, InputFetchPolicy, InputLinkRequest, LinkReadAs, LinkType, OutTarget,
     ProcessAction, ProcessOutcome, Record, RecordProcessResult,
 };
 use crate::server::record::{RecordFields, record_impl};
@@ -2512,6 +2513,11 @@ impl Record for AcalcoutRecord {
         }
         let scalar = if self.dopt == 1 { "OVAL" } else { "VAL" };
         self.get_field(scalar).unwrap_or(staged)
+    }
+
+    /// Inert on a link that is no `CA_LINK`, as in `scalcout`.
+    fn multi_output_waits(&self, link_field: &str, target: &OutTarget) -> bool {
+        link_field == "OUT" && self.wait != 0 && target.link_type == LinkType::Ca
     }
 
     /// `OEVT` ("Event To Issue"): post the numeric output event when output

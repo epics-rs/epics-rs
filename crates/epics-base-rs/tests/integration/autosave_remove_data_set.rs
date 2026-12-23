@@ -51,7 +51,7 @@ fn child_remove() {
     let holder = Arc::new(Mutex::new(AutosaveStartupConfig::new()));
     {
         let mut h = holder.lock().unwrap();
-        h.save_file_path = Some(dir.clone());
+        h.settings.set_save_file_path(dir.to_str().unwrap());
         h.request_file_paths = vec![dir.clone()];
     }
     let mgr = rt.block_on(async {

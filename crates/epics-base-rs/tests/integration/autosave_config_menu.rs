@@ -51,7 +51,9 @@ async fn ioc(holder: Arc<Mutex<AutosaveStartupConfig>>) -> Arc<PvDatabase> {
     let mgr = match mgr {
         Some(mgr) => mgr,
         None => {
-            let mgr = Arc::new(AutosaveBuilder::new().build().await);
+            let settings = holder.lock().unwrap().settings.clone();
+            let mgr = AutosaveBuilder::new().settings(settings).build().await;
+            let mgr = Arc::new(mgr);
             holder.lock().unwrap().manager = Some(mgr.clone());
             mgr
         }
@@ -61,8 +63,8 @@ async fn ioc(holder: Arc<Mutex<AutosaveStartupConfig>>) -> Arc<PvDatabase> {
 }
 
 fn holder(dir: &std::path::Path) -> Arc<Mutex<AutosaveStartupConfig>> {
-    let mut cfg = AutosaveStartupConfig::new();
-    cfg.save_file_path = Some(dir.to_path_buf());
+    let cfg = AutosaveStartupConfig::new();
+    cfg.settings.set_save_file_path(dir.to_str().unwrap());
     Arc::new(Mutex::new(cfg))
 }
 
@@ -240,7 +242,10 @@ async fn a_load_of_a_missing_file_completes_with_failure() {
 
 async fn holder_with_set(dir: &std::path::Path) -> Arc<Mutex<AutosaveStartupConfig>> {
     std::fs::write(dir.join("CFGMenu.req"), "TGT\nXMenu:currDesc\n").unwrap();
+    let h = holder(dir);
+    let settings = h.lock().unwrap().settings.clone();
     let mgr = AutosaveBuilder::new()
+        .settings(settings)
         .add_set(
             SaveSetConfig {
                 name: "CFGMenu".into(),
@@ -256,7 +261,6 @@ async fn holder_with_set(dir: &std::path::Path) -> Arc<Mutex<AutosaveStartupConf
         )
         .build()
         .await;
-    let h = holder(dir);
     h.lock().unwrap().manager = Some(Arc::new(mgr));
     h
 }

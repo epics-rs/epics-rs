@@ -77,14 +77,15 @@ fn child_as_verify() {
             .unwrap();
     });
     let holder = Arc::new(Mutex::new(AutosaveStartupConfig::new()));
+    let settings = holder.lock().unwrap().settings.clone();
+    settings.set_save_file_path(dir.to_str().unwrap());
     // A built manager has C's task and queue, so NO_TASK attaches none.
     let task = std::env::var_os(NO_TASK).is_none().then(|| {
-        let mgr = Arc::new(rt.block_on(AutosaveBuilder::new().build()));
+        let mgr = Arc::new(rt.block_on(AutosaveBuilder::new().settings(settings).build()));
         holder.lock().unwrap().manager = Some(mgr.clone());
         let handle = mgr.clone().start(db.clone());
         (mgr, handle)
     });
-    holder.lock().unwrap().save_file_path = Some(dir);
     let bridge = {
         let _guard = rt.enter();
         epics_base_rs::runtime::task::BlockingBridge::capture()

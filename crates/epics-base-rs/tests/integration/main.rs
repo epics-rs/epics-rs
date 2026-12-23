@@ -314,6 +314,7 @@ mod autosave_seq_recency;
 mod autosave_set_isolation;
 mod autosave_set_per_request_file;
 mod autosave_set_savefile_path;
+mod autosave_settings_at_each_use;
 mod autosave_settings_commands;
 mod autosave_show;
 mod autosave_show_channels;

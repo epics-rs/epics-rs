@@ -1095,19 +1095,10 @@ fn read_f32(data: &[u8], off: usize) -> CaResult<f32> {
 }
 
 fn read_f64(data: &[u8], off: usize) -> CaResult<f64> {
-    if off + 8 > data.len() {
-        return Err(CaError::Protocol("buffer too short for f64".into()));
+    match data.get(off..).and_then(|rest| rest.first_chunk()) {
+        Some(bytes) => Ok(f64::from_be_bytes(*bytes)),
+        None => Err(CaError::Protocol("buffer too short for f64".into())),
     }
-    Ok(f64::from_be_bytes([
-        data[off],
-        data[off + 1],
-        data[off + 2],
-        data[off + 3],
-        data[off + 4],
-        data[off + 5],
-        data[off + 6],
-        data[off + 7],
-    ]))
 }
 
 /// Decode a NUL-terminated fixed-width CA string field into a lossy `String`.

@@ -255,6 +255,14 @@ const SCOPE_GATED: &[(&str, &str)] = &[
         "epics-bridge-rs",
         "tests/integration/tpro_names_the_pva_client.rs",
     ),
+    (
+        "epics-bridge-rs",
+        "tests/integration/ca_gateway_keeps_its_own_tls.rs",
+    ),
+    (
+        "epics-bridge-rs",
+        "tests/integration/ca_gateway_rs_commands.rs",
+    ),
     ("epics-ca-rs", "src/client/mod.rs"),
     ("epics-ca-rs", "src/client/sync_group.rs"),
     ("epics-ca-rs", "src/client/transport.rs"),
@@ -514,6 +522,52 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ("epics-ca-rs", "tests/integration/b90_pre_v45_reply_port.rs"),
     ("epics-ca-rs", "tests/integration/b91_pre_v44_claim.rs"),
     ("epics-ca-rs", "tests/integration/b92_pre_v42_connect.rs"),
+    (
+        "epics-ca-rs",
+        "tests/integration/a_build_without_tls_refuses_a_tls_setup.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/integration/a_search_flood_leaves_the_circuits_served.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/integration/a_server_that_cannot_start_opens_no_prompt.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/integration/a_shell_runs_no_line_once_told_to_stop.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/integration/an_aborted_run_leaves_nothing_serving.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/integration/an_alarm_acknowledge_is_logged_like_any_put.rs",
+    ),
+    ("epics-ca-rs", "tests/integration/ca_signal_exit.rs"),
+    (
+        "epics-ca-rs",
+        "tests/integration/the_audit_log_follows_its_file.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/integration/the_client_count_misses_no_client.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/integration/the_introspection_endpoint_bounds_a_peer.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/integration/the_introspection_endpoint_reports_the_server.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/integration/the_save_task_needs_no_runtime.rs",
+    ),
+    ("epics-ca-rs", "tests/integration/tls_server_setup.rs"),
     (
         "epics-libcom-rs",
         "tests/integration/a_panic_tokio_catches_is_contained.rs",

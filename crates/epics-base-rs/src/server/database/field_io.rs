@@ -1578,12 +1578,13 @@ impl NotifyRequest<'_> {
     /// The wait-set of a put on `record`, plus the receiver to hand back:
     /// `Some` only for a fresh request; a restart's went to the client at
     /// deferral.
-    fn into_parked(self, record: &RecordName) -> Option<Parked> {
+    fn into_parked(self, record: &RecordName, db: &PvDatabase) -> Option<Parked> {
         match self {
             NotifyRequest::None(_) => None,
             NotifyRequest::New => {
                 let (tx, rx) = crate::runtime::sync::oneshot::channel();
-                Some((NotifyWaitSet::for_entry_record(record, tx), Some(rx)))
+                let set = NotifyWaitSet::for_put(record, tx, db.async_handle());
+                Some((set, Some(rx)))
             }
             NotifyRequest::Deferred(set) => set.take().map(|set| (set, None)),
         }
@@ -4111,8 +4112,8 @@ impl PvDatabase {
             return ClientPutStarted::finished(Ok(()));
         }
         let (tx, rx) = crate::runtime::sync::oneshot::channel();
-        let notify = NotifyWaitSet::for_entry_record(&held.name, tx);
-        let callback = PutCallback::new(rx, &notify, self.async_handle());
+        let notify = NotifyWaitSet::for_put(&held.name, tx, self.async_handle());
+        let callback = PutCallback::new(rx, &notify);
         guard.queue_notify_put(crate::server::record::DeferredNotify::Wait { notify });
         drop(guard);
         drop(held);
@@ -4274,8 +4275,8 @@ impl PvDatabase {
                 CaError::ChannelNotFound(String::from_utf8_lossy(record_name).into_owned())
             })?;
             let (tx, rx) = crate::runtime::sync::oneshot::channel();
-            let notify = NotifyWaitSet::for_entry_record(&held.name, tx);
-            let callback = PutCallback::new(rx, &notify, self.async_handle());
+            let notify = NotifyWaitSet::for_put(&held.name, tx, self.async_handle());
+            let callback = PutCallback::new(rx, &notify);
             let installed = self.install_notify_and_process_already_locked(
                 &held,
                 notify,
@@ -4733,7 +4734,7 @@ impl PvDatabase {
                 guard.notify_put_is_owned()
             };
             if must_wait {
-                let Some((notify, completion_rx)) = notify_request.into_parked(name) else {
+                let Some((notify, completion_rx)) = notify_request.into_parked(name, self) else {
                     // Unreachable: `want_notify` is exactly "this request
 
                     // carries a completion".
@@ -4745,8 +4746,7 @@ impl PvDatabase {
                 } else {
                     field.into_owned()
                 };
-                let callback =
-                    completion_rx.map(|rx| PutCallback::new(rx, &notify, self.async_handle()));
+                let callback = completion_rx.map(|rx| PutCallback::new(rx, &notify));
                 let put = crate::server::record::DeferredNotifyPut {
                     field,
                     value,
@@ -4772,7 +4772,7 @@ impl PvDatabase {
             // under the guard that just said it is free. Everything below runs
             // with the wait-set installed, and every way out of this function
             // that is not a process cycle drops the claim.
-            if let Some((notify, completion_rx)) = notify_request.into_parked(name) {
+            if let Some((notify, completion_rx)) = notify_request.into_parked(name, self) {
                 claim = Some((
                     self.claim_put_notify(held, &mut guard, notify),
                     completion_rx,
@@ -5559,9 +5559,7 @@ impl PvDatabase {
         if notify.completed() {
             ProcessCompletion::Sync
         } else {
-            ProcessCompletion::from_signal(
-                completion_rx.map(|rx| PutCallback::new(rx, &notify, self.async_handle())),
-            )
+            ProcessCompletion::from_signal(completion_rx.map(|rx| PutCallback::new(rx, &notify)))
         }
     }
 }

@@ -286,28 +286,11 @@ pub(crate) fn ambient_write_origin() -> u64 {
 /// `pending` also carries contributions that own no record slot (the
 /// initiator's own hold, and a `dbCaPutLinkCallback` awaiting its network
 /// completion — `links.rs`), which C models as `state` rather than as list
-/// entries. So `pending` answers settlement and the `joined` list answers
+/// entries. So `pending` answers settlement and `Members::joined` answers
 /// cancellation, each with one meaning on every path.
 pub struct NotifyWaitSet {
     pending: AtomicUsize,
-    /// C `notifyPvt::waitList` (`dbNotify.c:73`) — every record that took
-    /// this set into its `notify` slot, so a cancel can give each its
-    /// `restartCheck` the way `dbNotifyCancel` walks the wait list
-    /// (`:428-430`).
-    ///
-    /// Append-only, and deliberately so: C deletes a member on completion
-    /// only because `ellCount` is its settlement count, which `pending`
-    /// already is here. A completed member still listed costs one empty
-    /// restart check, whereas removing on completion would make the list the
-    /// second thing that has to be right for a cancel to reach a record.
-    ///
-    /// Written in exactly one place, [`RecordInstance::take_notify_slot`],
-    /// which is also the only writer of the slot itself — so "every record
-    /// holding this set is named here or as [`Self::entry`]" holds by
-    /// construction. The entry record is never repeated here: it is named
-    /// already, and a WRITE_NOTIFY then pays no second copy of its name.
-    joined: StdMutex<Vec<crate::types::RecordName>>,
-    tx: StdMutex<Option<oneshot::Sender<()>>>,
+    members: StdMutex<Members>,
     /// C `ppn->status = notifyError` (`dbNotify.c:528-530`): the put failed
     /// but the record still processes, so the completion ends in the error a
     /// dropped sender gives its waiter instead of firing.
@@ -323,12 +306,48 @@ pub struct NotifyWaitSet {
     /// Set at construction, when the request arrives, and never afterwards:
     /// a request that waits on the record's restart list has its set already.
     ///
-    /// It is half the membership list: [`Self::joined`] names every other
+    /// It is half the membership list: [`Members::joined`] names every other
     /// member, and [`Self::joined_records`] yields this one first. It is also
     /// the member `dbNotifyDump` prints a block for (`dbNotify.c:659-660`).
     ///
     /// [`PvDatabase::new_put_notify`]: crate::server::database::PvDatabase::new_put_notify
     entry: Option<crate::types::RecordName>,
+    /// Where [`PutCallback`] sends the records of the put it cancels on.
+    db: Option<crate::server::database::AsyncDbHandle>,
+}
+
+/// Who still waits for the set and which records are on it, under one lock: a
+/// join sees both at once, so none lands behind the walk a cancel makes.
+struct Members {
+    tx: Option<oneshot::Sender<()>>,
+    /// C `notifyPvt::waitList` (`dbNotify.c:73`) — every record that took
+    /// this set into its `notify` slot, so a cancel can give each its
+    /// `restartCheck` the way `dbNotifyCancel` walks the wait list
+    /// (`:428-430`).
+    ///
+    /// Append-only, and deliberately so: C deletes a member on completion
+    /// only because `ellCount` is its settlement count, which `pending`
+    /// already is here. A completed member still listed costs one empty
+    /// restart check, whereas removing on completion would make the list the
+    /// second thing that has to be right for a cancel to reach a record.
+    ///
+    /// A slot takes only a [`Listed`] set, so every record holding this set is
+    /// named here or as [`NotifyWaitSet::entry`]. The entry is never repeated:
+    /// a WRITE_NOTIFY pays no second copy of its name.
+    joined: Vec<crate::types::RecordName>,
+}
+
+impl Members {
+    fn new(tx: oneshot::Sender<()>) -> StdMutex<Self> {
+        StdMutex::new(Self {
+            tx: Some(tx),
+            joined: Vec::new(),
+        })
+    }
+
+    fn is_live(&self) -> bool {
+        self.tx.as_ref().is_some_and(|tx| !tx.is_closed())
+    }
 }
 
 impl NotifyWaitSet {
@@ -343,10 +362,10 @@ impl NotifyWaitSet {
     pub fn new(tx: oneshot::Sender<()>) -> Arc<Self> {
         Arc::new(Self {
             pending: AtomicUsize::new(1),
-            joined: StdMutex::new(Vec::new()),
-            tx: StdMutex::new(Some(tx)),
+            members: Members::new(tx),
             failed: AtomicBool::new(false),
             entry: None,
+            db: None,
         })
     }
 
@@ -359,10 +378,26 @@ impl NotifyWaitSet {
     ) -> Arc<Self> {
         Arc::new(Self {
             pending: AtomicUsize::new(1),
-            joined: StdMutex::new(Vec::new()),
-            tx: StdMutex::new(Some(tx)),
+            members: Members::new(tx),
             failed: AtomicBool::new(false),
             entry: Some(record.clone()),
+            db: None,
+        })
+    }
+
+    /// [`Self::for_entry_record`] for a put whose client gets a
+    /// [`PutCallback`].
+    pub(crate) fn for_put(
+        record: &crate::types::RecordName,
+        tx: oneshot::Sender<()>,
+        db: crate::server::database::AsyncDbHandle,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            pending: AtomicUsize::new(1),
+            members: Members::new(tx),
+            failed: AtomicBool::new(false),
+            entry: Some(record.clone()),
+            db: Some(db),
         })
     }
 
@@ -384,7 +419,8 @@ impl NotifyWaitSet {
         let prev = self.pending.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev >= 1, "NotifyWaitSet::leave underflow");
         if prev == 1 {
-            if let Some(tx) = self.tx.lock().unwrap().take()
+            let tx = self.members.lock().unwrap().tx.take();
+            if let Some(tx) = tx
                 && !self.failed.load(Ordering::Acquire)
             {
                 let _ = tx.send(());
@@ -400,10 +436,11 @@ impl NotifyWaitSet {
     }
 
     /// A member was destroyed and will never leave: end the set with the
-    /// error a dropped completion gives its waiter. Takes the sender under
-    /// the lock [`Self::leave`] fires it under, so the set ends exactly once.
+    /// error a dropped completion gives its waiter. The sender is there to take
+    /// once, so the set ends once: here or in [`Self::leave`].
     pub(crate) fn abandon(&self) {
-        drop(self.tx.lock().unwrap().take());
+        let tx = self.members.lock().unwrap().tx.take();
+        drop(tx);
     }
 
     /// True once every chain member has left (the completion has fired).
@@ -413,27 +450,29 @@ impl NotifyWaitSet {
         self.pending.load(Ordering::Acquire) == 0
     }
 
-    /// Record `name` took this set into its `notify` slot — C
+    /// Put `name` on the list of a set it starts, or was queued with — C
     /// `ellSafeAdd(&pnotifyPvt->waitList, &precord->ppnr->waitNode)`
-    /// (`dbNotify.c:227`/`:258`/`:498`).
-    ///
-    /// Private to this module and called from the one slot writer
-    /// ([`RecordInstance::take_notify_slot`]), so joining the list and taking
-    /// the slot are one act and cannot be done separately.
-    fn record_joined(&self, name: &crate::types::RecordName) {
+    /// (`dbNotify.c:227`/`:258`).
+    fn started(self: Arc<Self>, name: &crate::types::RecordName) -> Listed {
         if self.entry.as_ref() != Some(name) {
-            self.joined.lock().unwrap().push(name.clone());
+            self.members.lock().unwrap().joined.push(name.clone());
         }
+        Listed(self)
     }
 
-    /// Whether the put behind this set was issued against `name`: C
-    /// `dbChannelRecord(ppn->chan)`. A set with no entry is a link put's, and
+    /// [`Self::enter`] for `name` as a member (`dbNotify.c:498`), unless
+    /// nobody waits for this set any more or its put was issued against `name`,
+    /// C `dbChannelRecord(ppn->chan)`. A set with no entry is a link put's, and
     /// the link's target is the first to join it.
-    fn started_at(&self, name: &crate::types::RecordName) -> bool {
-        match &self.entry {
-            Some(entry) => entry == name,
-            None => self.joined.lock().unwrap().first() == Some(name),
+    fn joined_by(self: &Arc<Self>, name: &crate::types::RecordName) -> Option<Listed> {
+        let mut members = self.members.lock().unwrap();
+        let first = self.entry.as_ref().or_else(|| members.joined.first());
+        if !members.is_live() || first == Some(name) {
+            return None;
         }
+        self.enter();
+        members.joined.push(name.clone());
+        Some(Listed(self.clone()))
     }
 
     /// Every record that has held this set — C's wait list as
@@ -442,8 +481,8 @@ impl NotifyWaitSet {
     /// A snapshot. Growth after it is not a missed member: this is read once
     /// the set is dead, and a dead set holds no record it joins.
     pub(crate) fn joined_records(&self) -> Vec<crate::types::RecordName> {
-        let joined = self.joined.lock().unwrap();
-        self.entry.iter().chain(joined.iter()).cloned().collect()
+        let members = self.members.lock().unwrap();
+        self.entry.iter().chain(&members.joined).cloned().collect()
     }
 
     /// Somebody still waits for this set. One that fired, was abandoned or was
@@ -451,13 +490,12 @@ impl NotifyWaitSet {
     /// `dbNotifyCancel` taking it out of its whole wait list at once
     /// (`dbNotify.c:411-434`).
     pub(crate) fn is_live(&self) -> bool {
-        self.tx
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|tx| !tx.is_closed())
+        self.members.lock().unwrap().is_live()
     }
 }
+
+/// A set that names the record whose `notify` slot is to take it.
+struct Listed(Arc<NotifyWaitSet>);
 
 /// A put-callback as its client holds it: ready once its chain settled, `Err`
 /// if that ended without an answer. Dropped before, it cancels the put (C
@@ -465,24 +503,16 @@ impl NotifyWaitSet {
 pub struct PutCallback {
     rx: oneshot::Receiver<()>,
     /// Weak, since the set's last owner going is what wakes this client.
-    /// Boxed to keep [`PutRefused`] small.
-    cancel: Option<
-        Box<(
-            std::sync::Weak<NotifyWaitSet>,
-            crate::server::database::AsyncDbHandle,
-        )>,
-    >,
+    put: std::sync::Weak<NotifyWaitSet>,
 }
 
 impl PutCallback {
-    pub(crate) fn new(
-        rx: oneshot::Receiver<()>,
-        set: &Arc<NotifyWaitSet>,
-        db: crate::server::database::AsyncDbHandle,
-    ) -> Self {
+    /// `set` is a [`NotifyWaitSet::for_put`].
+    pub(crate) fn new(rx: oneshot::Receiver<()>, set: &Arc<NotifyWaitSet>) -> Self {
+        debug_assert!(set.db.is_some(), "a put this could not cancel");
         Self {
             rx,
-            cancel: Some(Box::new((Arc::downgrade(set), db))),
+            put: Arc::downgrade(set),
         }
     }
 
@@ -494,7 +524,10 @@ impl PutCallback {
 /// A completion with no put behind it to cancel.
 impl From<oneshot::Receiver<()>> for PutCallback {
     fn from(rx: oneshot::Receiver<()>) -> Self {
-        Self { rx, cancel: None }
+        Self {
+            rx,
+            put: std::sync::Weak::new(),
+        }
     }
 }
 
@@ -519,9 +552,9 @@ impl Drop for PutCallback {
     fn drop(&mut self) {
         // Closed first: the records are free before anybody is sent to them.
         self.rx.close();
-        if let Some((set, db)) = self.cancel.as_deref()
-            && let Some(set) = set.upgrade()
+        if let Some(set) = self.put.upgrade()
             && !set.completed()
+            && let Some(db) = &set.db
         {
             db.cancel_notify(&set);
         }
@@ -9185,24 +9218,22 @@ impl RecordInstance {
             self.queue_notify_put(DeferredNotify::Process { notify });
             return None;
         }
-        self.take_notify_slot(notify.clone());
+        self.take_notify_slot(notify.clone().started(&self.name));
         Some(notify)
     }
 
     /// Take `ws` into this record's put-notify slot.
     ///
     /// **The only writer of [`Self::notify`] that installs a set**; every other
-    /// write only clears it. Everything that makes a record a member of a
-    /// wait-set happens here, so C's `precord->ppn = ppn` and its
-    /// `ellSafeAdd(&waitList, ...)` (`dbNotify.c:226-227`, `:257-258`,
-    /// `:497-498`) stay the single act they are in C. Split across two call sites, they were what let a member exist
-    /// that no cancel could name.
-    fn take_notify_slot(&mut self, ws: Arc<NotifyWaitSet>) {
+    /// write only clears it. It takes a [`Listed`] set, so C's
+    /// `precord->ppn = ppn` never comes without its `ellSafeAdd(&waitList, ...)`
+    /// (`dbNotify.c:226-227`, `:257-258`, `:497-498`): no record holds a set
+    /// that a cancel could not find it by.
+    fn take_notify_slot(&mut self, Listed(ws): Listed) {
         debug_assert!(
             self.live_notify().is_none(),
             "the slot must be tested free in the same critical section"
         );
-        ws.record_joined(&self.name);
         self.notify = Some(ws);
     }
 
@@ -9223,13 +9254,19 @@ impl RecordInstance {
     /// The record the put was issued against does not join again (`:494`): a
     /// loop of asynchronous records comes back to it for ever, and the put
     /// would never be answered.
+    #[inline]
     pub fn join_put_notify(&mut self, src: Option<&Arc<NotifyWaitSet>>) {
+        if let Some(ws) = src {
+            self.join_wait_set(ws);
+        }
+    }
+
+    fn join_wait_set(&mut self, ws: &Arc<NotifyWaitSet>) {
         if self.live_notify().is_some() {
             return;
         }
-        if let Some(ws) = src.filter(|ws| ws.is_live() && !ws.started_at(&self.name)) {
-            ws.enter();
-            self.take_notify_slot(ws.clone());
+        if let Some(ws) = ws.joined_by(&self.name) {
+            self.take_notify_slot(ws);
         }
     }
 
@@ -9337,7 +9374,13 @@ impl RecordInstance {
 
     /// Does this record owe anyone a restart? The cheap read that keeps the
     /// per-cycle restart check off the spawn path when nothing is queued.
+    #[inline]
     pub(crate) fn notify_restart_pending(&self) -> bool {
+        !self.notify_restart_list.is_empty() && self.live_restart_queued()
+    }
+
+    #[inline(never)]
+    fn live_restart_queued(&self) -> bool {
         self.notify_restart_list
             .iter()
             .any(|queued| !queued.is_cancelled())

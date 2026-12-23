@@ -15,7 +15,11 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
 use epics_libcom_rs::runtime::crt_errno;
+#[cfg(not(test))]
+use epics_libcom_rs::runtime::fs::close as close_file;
 use parking_lot::Mutex;
+#[cfg(test)]
+use tests::close_file;
 
 use super::write_xdr::Xdr;
 
@@ -309,26 +313,26 @@ fn errno_text(e: &std::io::Error) -> (i32, String) {
     (crt_errno::errno(e).unwrap_or(0), crt_errno::strerror(e))
 }
 
-/// C `fclose` with the retry after 0.1 s: true when the buffered bytes
-/// reached the file. C's retry calls `fclose` on the stream it already
-/// closed; this retries the flush.
+/// C `fclose` with the retry after 0.1 s: true when the file took the
+/// data, which no caller may say before. C's retry calls `fclose` on the
+/// stream it already closed; this retries the flush, and a failed close is
+/// for the caller's whole write to retry.
 fn close(fd: MdaFile, who: &str, ffname: &str) -> bool {
-    let mut w = fd.into_inner();
-    if let Err(e) = w.flush() {
+    let failed = |retry: &str, e: std::io::Error| {
         let (errno, text) = errno_text(&e);
         epics_base_rs::stdout_println!(
-            "saveData:{who}: fclose({ffname}) returned -1, errno = {errno} ('{text}')"
+            "saveData:{who}: {retry}fclose({ffname}) returned -1, errno = {errno} ('{text}')"
         );
+    };
+    let mut w = fd.into_inner();
+    let mut flushed = w.flush().map_err(|e| failed("", e));
+    if flushed.is_err() {
         std::thread::sleep(Duration::from_millis(100));
-        if let Err(e) = w.flush() {
-            let (errno, text) = errno_text(&e);
-            epics_base_rs::stdout_println!(
-                "saveData:{who}: retry fclose({ffname}) returned -1, errno = {errno} ('{text}')"
-            );
-            return false;
-        }
+        flushed = w.flush().map_err(|e| failed("retry ", e));
     }
-    true
+    let (file, _) = w.into_parts();
+    let closed = close_file(file).map_err(|e| failed("", e));
+    flushed.is_ok() && closed.is_ok()
 }
 
 fn open(ffname: &str, create: bool) -> std::io::Result<MdaFile> {
@@ -461,29 +465,40 @@ pub fn write_scan_rec_in_progress(
         }
     }
 
-    let ok = write_in_progress_body(scans, i, stamp, &mut fd);
+    let next_offset = write_in_progress_body(scans, i, stamp, &mut fd);
     let closed = close(fd, WHO, &scans[i].ffname);
-    if ok {
-        if env.save_status() == STATUS_ERROR {
-            env.set_save_status(STATUS_ACTIVE_OK);
-        }
-        if is_retry {
-            epics_base_rs::stdout_println!(
-                "saveData:writeScanRecInProgress({}): retry succeeded",
-                scans[i].name
-            );
-            let mut msg = format!("Retry succeeded for {}", scans[i].fname);
-            truncate_message(&mut msg);
-            env.user_message(&msg);
-        } else {
-            env.user_message(&format!("Wrote data to {}", scans[i].fname));
-        }
+    let Some(next_offset) = next_offset.filter(|_| closed) else {
+        return false;
+    };
+    // What the next scan of the file starts from, and a retry of this one
+    // must not.
+    scans[i].offset = next_offset;
+    scans[i].old_npts = scans[i].npts;
+    if env.save_status() == STATUS_ERROR {
+        env.set_save_status(STATUS_ACTIVE_OK);
     }
-    ok && closed
+    if is_retry {
+        epics_base_rs::stdout_println!(
+            "saveData:writeScanRecInProgress({}): retry succeeded",
+            scans[i].name
+        );
+        let mut msg = format!("Retry succeeded for {}", scans[i].fname);
+        truncate_message(&mut msg);
+        env.user_message(&msg);
+    } else {
+        env.user_message(&format!("Wrote data to {}", scans[i].fname));
+    }
+    true
 }
 
-/// The writes of `writeScanRecInProgress` up to its `cleanup:` label.
-fn write_in_progress_body(scans: &mut [Scan], i: usize, stamp: &str, fd: &mut MdaFile) -> bool {
+/// The writes of `writeScanRecInProgress` up to its `cleanup:` label:
+/// the place of the next inner scan's offset, or `None` when one failed.
+fn write_in_progress_body(
+    scans: &mut [Scan],
+    i: usize,
+    stamp: &str,
+    fd: &mut MdaFile,
+) -> Option<i64> {
     let nxt = scans[i].nxt;
     {
         let pscan = &mut scans[i];
@@ -496,9 +511,7 @@ fn write_in_progress_body(scans: &mut [Scan], i: usize, stamp: &str, fd: &mut Md
                 "saveData:writeScanRecInProgress: scan_dim={}\n", pscan.scan_dim
             );
             ok &= fd.short(pscan.scan_dim);
-            let Some(dims_offset) = getpos(fd) else {
-                return false;
-            };
+            let dims_offset = getpos(fd)?;
             pscan.dims_offset = dims_offset;
             debug!(
                 2,
@@ -510,19 +523,15 @@ fn write_in_progress_body(scans: &mut [Scan], i: usize, stamp: &str, fd: &mut Md
             for _ in 0..pscan.scan_dim {
                 ok &= fd.int(-1);
             }
-            let Some(regular_offset) = getpos(fd) else {
-                return false;
-            };
+            let regular_offset = getpos(fd)?;
             pscan.regular_offset = regular_offset;
             // regular (rectangular array) = true
             ok &= fd.int(1);
-            let Some(offset_extra_pv) = getpos(fd) else {
-                return false;
-            };
+            let offset_extra_pv = getpos(fd)?;
             pscan.offset_extra_pv = offset_extra_pv;
             ok &= fd.long(0);
             if !ok {
-                return false;
+                return None;
             }
             debug!(3, "saveData:writeScanRecInProgress: File Header written\n");
         }
@@ -542,9 +551,7 @@ fn write_in_progress_body(scans: &mut [Scan], i: usize, stamp: &str, fd: &mut Md
         scans[n].regular_offset = regular_offset;
     }
 
-    let Some(scan_offset) = getpos(fd) else {
-        return false;
-    };
+    let scan_offset = getpos(fd)?;
     debug!(
         2,
         "saveData:writeScanRecInProgress:({}) scan_offset={}\n", scans[i].name, scan_offset
@@ -557,16 +564,12 @@ fn write_in_progress_body(scans: &mut [Scan], i: usize, stamp: &str, fd: &mut Md
     );
     let mut ok = fd.short(scans[i].scan_dim);
     ok &= fd.long(scans[i].npts);
-    let Some(cpt_fpos) = getpos(fd) else {
-        return false;
-    };
+    let cpt_fpos = getpos(fd)?;
     scans[i].cpt_fpos = cpt_fpos;
     ok &= fd.long(scans[i].cpt);
     if scans[i].scan_dim > 1 {
         // The inner scans' offsets go here.
-        let Some(table) = getpos(fd) else {
-            return false;
-        };
+        let table = getpos(fd)?;
         if let Some(n) = nxt {
             scans[n].offset = table;
             debug!(
@@ -580,23 +583,21 @@ fn write_in_progress_body(scans: &mut [Scan], i: usize, stamp: &str, fd: &mut Md
         ok &= fd.setpos(table + scans[i].npts * 4);
     }
     if !ok {
-        return false;
+        return None;
     }
 
     // Scan info.
     let pscan = &mut scans[i];
     debug!(3, "saveData:writeScanRecInProgress: Save scan info\n");
     ok &= fd.counted_string(pscan.name.as_bytes());
-    let Some(time_fpos) = getpos(fd) else {
-        return false;
-    };
+    let time_fpos = getpos(fd)?;
     pscan.time_fpos = time_fpos;
     ok &= fd.counted_string(stamp.as_bytes());
     ok &= fd.int(pscan.nb_pos);
     ok &= fd.int(pscan.nb_det);
     ok &= fd.int(pscan.nb_trg);
     if !ok {
-        return false;
+        return None;
     }
 
     if pscan.nb_pos != 0 {
@@ -613,7 +614,7 @@ fn write_in_progress_body(scans: &mut [Scan], i: usize, stamp: &str, fd: &mut Md
         }
     }
     if !ok {
-        return false;
+        return None;
     }
     if pscan.nb_det != 0 {
         for (n, d) in pscan.det.iter().enumerate() {
@@ -627,7 +628,7 @@ fn write_in_progress_body(scans: &mut [Scan], i: usize, stamp: &str, fd: &mut Md
         }
     }
     if !ok {
-        return false;
+        return None;
     }
     if pscan.nb_trg != 0 {
         for (n, t) in pscan.trg.iter().enumerate() {
@@ -640,13 +641,11 @@ fn write_in_progress_body(scans: &mut [Scan], i: usize, stamp: &str, fd: &mut Md
         }
     }
     if !ok {
-        return false;
+        return None;
     }
 
     // File space for the data.
-    let Some(data_start) = getpos(fd) else {
-        return false;
-    };
+    let data_start = getpos(fd)?;
     let mut data_size = 0;
     if pscan.nb_pos != 0 {
         for (n, p) in pscan.pos.iter_mut().enumerate() {
@@ -674,7 +673,7 @@ fn write_in_progress_body(scans: &mut [Scan], i: usize, stamp: &str, fd: &mut Md
     }
     if data_size > 0 {
         if fd.get_mut().seek(SeekFrom::Current(data_size - 1)).is_err() {
-            return false;
+            return None;
         }
         // C does not check this fwrite.
         let _ = fd.get_mut().write_all(&[0]);
@@ -690,7 +689,7 @@ fn write_in_progress_body(scans: &mut [Scan], i: usize, stamp: &str, fd: &mut Md
             pscan.dims_offset
         );
         if !ok {
-            return false;
+            return None;
         }
         ok &= fd.long(pscan.npts);
     }
@@ -698,12 +697,12 @@ fn write_in_progress_body(scans: &mut [Scan], i: usize, stamp: &str, fd: &mut Md
         // npts changed during a multidimensional scan: regular = false.
         ok &= fd.setpos(pscan.regular_offset);
         if !ok {
-            return false;
+            return None;
         }
         ok &= fd.int(0);
     }
-    pscan.old_npts = pscan.npts;
 
+    let mut next_offset = pscan.offset;
     if !pscan.first_scan {
         debug!(
             15,
@@ -714,15 +713,12 @@ fn write_in_progress_body(scans: &mut [Scan], i: usize, stamp: &str, fd: &mut Md
         );
         ok &= fd.setpos(pscan.offset);
         if !ok {
-            return false;
+            return None;
         }
         ok &= fd.long(scan_offset);
-        let Some(next) = getpos(fd) else {
-            return false;
-        };
-        pscan.offset = next;
+        next_offset = getpos(fd)?;
     }
-    ok
+    ok.then_some(next_offset)
 }
 
 /// `writeScanRecCompleted`: write the arrays `fetch` fills (C's
@@ -805,25 +801,28 @@ pub fn write_scan_rec_completed(
         return false;
     }
 
-    let ok = write_completed_body(scan, is_retry, env, &mut fd);
-    let closed = close(fd, WHO, &scan.ffname);
-    if ok {
-        if env.save_status() == STATUS_ERROR {
-            env.set_save_status(STATUS_ACTIVE_OK);
-        }
-        if is_retry {
-            epics_base_rs::stdout_println!(
-                "saveData:writeScanRecCompleted({}): retry succeeded",
-                scan.name
-            );
-            let mut msg = format!("Retry succeeded for '{}'", scan.name);
-            truncate_message(&mut msg);
-            env.user_message(&msg);
-        } else {
-            env.user_message(&format!("Wrote data to {}", scan.fname));
-        }
+    let ok = write_completed_body(scan, is_retry, env.extra_pvs(), &mut fd);
+    if !close(fd, WHO, &scan.ffname) || !ok {
+        return false;
     }
-    ok && closed
+    if scan.first_scan {
+        env.user_message(&format!("Done writing {}", scan.fname));
+    }
+    if env.save_status() == STATUS_ERROR {
+        env.set_save_status(STATUS_ACTIVE_OK);
+    }
+    if is_retry {
+        epics_base_rs::stdout_println!(
+            "saveData:writeScanRecCompleted({}): retry succeeded",
+            scan.name
+        );
+        let mut msg = format!("Retry succeeded for '{}'", scan.name);
+        truncate_message(&mut msg);
+        env.user_message(&msg);
+    } else {
+        env.user_message(&format!("Wrote data to {}", scan.fname));
+    }
+    true
 }
 
 /// An array `npts` long as C's `writeXDR_vector` reads it: the buffer,
@@ -838,7 +837,7 @@ fn padded<T: Copy + Default>(v: &[T], npts: i64) -> Vec<T> {
 fn write_completed_body(
     scan: &mut Scan,
     is_retry: bool,
-    env: &mut impl Env,
+    extra: &[Arc<ExtraPv>],
     fd: &mut MdaFile,
 ) -> bool {
     let mut ok = true;
@@ -891,13 +890,12 @@ fn write_completed_body(
         let Some(extra_at) = getpos(fd) else {
             return false;
         };
-        ok &= save_extra_pv(fd, env.extra_pvs());
+        ok &= save_extra_pv(fd, extra);
         ok &= fd.setpos(scan.offset_extra_pv);
         if !ok {
             return false;
         }
         ok &= fd.long(extra_at);
-        env.user_message(&format!("Done writing {}", scan.fname));
     }
     ok
 }
@@ -920,13 +918,12 @@ pub fn write_cpt(scan: &Scan, env: &mut impl Env) {
         }
     };
     let ok = write_cpt_body(scan, &mut fd);
-    if ok && env.save_status() == STATUS_ERROR {
+    if close(fd, "proc_scan_cpt", &scan.ffname) && ok && env.save_status() == STATUS_ERROR {
         let mut msg = format!("Wrote data to {}", scan.fname);
         truncate_message(&mut msg);
         env.user_message(&msg);
         env.set_save_status(STATUS_ACTIVE_OK);
     }
-    close(fd, "proc_scan_cpt", &scan.ffname);
 }
 
 fn write_cpt_body(scan: &Scan, fd: &mut MdaFile) -> bool {
@@ -952,9 +949,34 @@ fn write_cpt_body(scan: &Scan, fd: &mut MdaFile) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
 
     const STAMP: &str = "Sep 09, 2021 01:46:40.123457";
+
+    thread_local! {
+        /// How many of this thread's next closes fail.
+        static FAILING_CLOSES: Cell<u32> = const { Cell::new(0) };
+    }
+
+    pub fn fail_closes(n: u32) {
+        FAILING_CLOSES.set(n);
+    }
+
+    pub fn failing_closes() -> u32 {
+        FAILING_CLOSES.get()
+    }
+
+    /// `runtime::fs::close`, or a full disk seen at the close.
+    pub fn close_file(file: File) -> std::io::Result<()> {
+        epics_libcom_rs::runtime::fs::close(file)?;
+        if failing_closes() == 0 {
+            return Ok(());
+        }
+        FAILING_CLOSES.set(failing_closes() - 1);
+        Err(std::io::ErrorKind::StorageFull.into())
+    }
 
     struct TestEnv {
         status: i16,
@@ -1100,7 +1122,25 @@ mod tests {
         write_cpt(s, env);
     }
 
-    fn start(scans: &mut [Scan], i: usize, retry: bool, env: &mut TestEnv) {
+    /// Whether a write is retried, and after what.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Retry {
+        No,
+        /// The first attempt was good as well.
+        AfterSuccess,
+        AfterFailedClose,
+    }
+
+    /// A write whose close fails: false, and nothing says it wrote.
+    fn fail_the_close(env: &mut TestEnv, write: impl FnOnce(&mut TestEnv) -> bool) {
+        let (status, messages) = (env.status, env.messages.len());
+        fail_closes(1);
+        assert!(!write(env));
+        assert_eq!(failing_closes(), 0);
+        assert_eq!((env.status, env.messages.len()), (status, messages));
+    }
+
+    fn start(scans: &mut [Scan], i: usize, retry: Retry, env: &mut TestEnv) {
         count(&mut scans[i]);
         scans[i].cpt = 0;
         if scans[i].first_scan {
@@ -1125,19 +1165,31 @@ mod tests {
             scans[n].ffname = ffname;
         }
         scans[i].saved_seek_pos = 0;
-        assert!(write_scan_rec_in_progress(scans, i, STAMP, false, env));
-        if retry {
+        if retry == Retry::AfterFailedClose {
+            fail_the_close(env, |env| {
+                write_scan_rec_in_progress(scans, i, STAMP, false, env)
+            });
+        } else {
+            assert!(write_scan_rec_in_progress(scans, i, STAMP, false, env));
+        }
+        if retry != Retry::No {
             assert!(write_scan_rec_in_progress(scans, i, STAMP, true, env));
         }
     }
 
-    fn end(scans: &mut [Scan], i: usize, bcpt: i64, retry: bool, env: &mut TestEnv) {
+    fn end(scans: &mut [Scan], i: usize, bcpt: i64, retry: Retry, env: &mut TestEnv) {
         scans[i].bcpt = bcpt;
         scans[i].saved_seek_pos = 0;
-        assert!(write_scan_rec_completed(&mut scans[i], false, env, |_| {
-            true
-        }));
-        if retry {
+        if retry == Retry::AfterFailedClose {
+            fail_the_close(env, |env| {
+                write_scan_rec_completed(&mut scans[i], false, env, |_| true)
+            });
+        } else {
+            assert!(write_scan_rec_completed(&mut scans[i], false, env, |_| {
+                true
+            }));
+        }
+        if retry != Retry::No {
             assert!(write_scan_rec_completed(&mut scans[i], true, env, |_| true));
         }
         if scans[i].first_scan {
@@ -1169,11 +1221,11 @@ mod tests {
         s.fname = "t_0007.mda".into();
         s.ffname = dir.path().join("mda1d.mda").to_str().unwrap().into();
         let mut scans = vec![s];
-        start(&mut scans, 0, false, &mut env);
+        start(&mut scans, 0, Retry::No, &mut env);
         for p in 1..=3 {
             point(&mut scans[0], p, &mut env);
         }
-        end(&mut scans, 0, 3, false, &mut env);
+        end(&mut scans, 0, 3, Retry::No, &mut env);
         assert_eq!(
             std::fs::read(&scans[0].ffname).unwrap(),
             include_bytes!("../../tests/fixtures/save_data/mda1d.mda")
@@ -1189,10 +1241,10 @@ mod tests {
         );
     }
 
-    /// The 2D scan of `mda.c`: the inner npts drops on the last outer
-    /// point, and an inner start and the outer end are retried.
-    #[test]
-    fn scan_2d_matches_c() {
+    /// The 2D scan of `mda.c`, whose inner npts drops on the last outer
+    /// point: `inner_start` and `outer_end` are the retries of the second inner start
+    /// and the outer end, `rest` of every other start and end.
+    fn scan_2d(inner_start: Retry, outer_end: Retry, rest: Retry) -> (TestEnv, Vec<u8>) {
         let dir = tempfile::tempdir().unwrap();
         let mut env = env();
         let mut o = new_scan("ioc:scan2", 3);
@@ -1209,28 +1261,69 @@ mod tests {
         o.fname = "t_0008.mda".into();
         o.ffname = dir.path().join("mda2d.mda").to_str().unwrap().into();
         let mut scans = vec![o, inner];
-        start(&mut scans, 0, false, &mut env);
+        start(&mut scans, 0, rest, &mut env);
         for k in 1..=3 {
             if k == 3 {
                 scans[1].npts = 3;
             }
-            start(&mut scans, 1, k == 2, &mut env);
+            start(
+                &mut scans,
+                1,
+                if k == 2 { inner_start } else { rest },
+                &mut env,
+            );
             for p in 1..=scans[1].npts {
                 point(&mut scans[1], p, &mut env);
             }
             let npts = scans[1].npts;
-            end(&mut scans, 1, npts, false, &mut env);
+            end(&mut scans, 1, npts, rest, &mut env);
             point(&mut scans[0], k, &mut env);
         }
-        end(&mut scans, 0, 3, true, &mut env);
+        end(&mut scans, 0, 3, outer_end, &mut env);
+        (env, std::fs::read(&scans[0].ffname).unwrap())
+    }
+
+    #[test]
+    fn scan_2d_matches_c() {
+        let (env, file) = scan_2d(Retry::AfterSuccess, Retry::AfterSuccess, Retry::No);
         assert_eq!(
-            std::fs::read(&scans[0].ffname).unwrap(),
+            file,
             include_bytes!("../../tests/fixtures/save_data/mda2d.mda")
         );
         assert_eq!(
             env.messages.last().unwrap(),
             "Retry succeeded for 'ioc:scan2'"
         );
+    }
+
+    /// The retry of a write whose close failed gives the file its first
+    /// attempt would have.
+    #[test]
+    fn a_failed_close_is_a_failed_write() {
+        let (_, untroubled) = scan_2d(Retry::No, Retry::No, Retry::No);
+        let retry = Retry::AfterFailedClose;
+        let (_, retried) = scan_2d(retry, retry, retry);
+        assert!(retried == untroubled);
+    }
+
+    /// The point's write has no retry; its end says no more than it did.
+    #[test]
+    fn a_point_whose_close_failed_leaves_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = env();
+        let mut s = new_scan("ioc:scan1", 4);
+        s.npts = 4;
+        set_det(&mut s, 0, true, "ioc");
+        s.ffname = dir.path().join("cpt.mda").to_str().unwrap().into();
+        let mut scans = vec![s];
+        start(&mut scans, 0, Retry::No, &mut env);
+        env.status = STATUS_ERROR;
+        fail_the_close(&mut env, |env| {
+            point(&mut scans[0], 1, env);
+            false
+        });
+        point(&mut scans[0], 1, &mut env);
+        assert_eq!(env.status, STATUS_ACTIVE_OK);
     }
 
     /// A missing file is C's "can't open": the error status and message.

@@ -49,8 +49,8 @@ pub(crate) use link_set::CountsIocBuilt;
 pub use link_set::{
     DynLinkSet, EnumString, LinkBacking, LinkDbfType, LinkDiagnostics, LinkForward,
     LinkForwardRefused, LinkHolder, LinkMetadata, LinkOpen, LinkPutDone, LinkPutOp, LinkRef,
-    LinkSerial, LinkSet, LinkSetRegistry, LinkShape, PutAdmission, RemoteAlarm, link_put_convert,
-    report_put_not_issued,
+    LinkSerial, LinkSet, LinkSetRegistry, LinkShape, PutAdmission, RemoteAlarm, StagedValue,
+    link_put_convert, report_put_not_issued,
 };
 #[cfg(test)]
 pub(crate) use links::ExternalDone;

@@ -22,9 +22,10 @@ use parking_lot::RwLock;
 use super::channel_io::{self, ChannelTarget, DbAccessChannel, decode_counted};
 use super::dbr_delivery::{DeliveryStage, with_live_options};
 use super::filters::FilterChain;
+use super::link_put_queue::PutTurn;
 use super::link_set::{
     DynLinkSet, EnumString, LinkDbfType, LinkDiagnostics, LinkMetadata, LinkPutDone, LinkPutOp,
-    LinkRef, LinkSerial, LinkSet, LinkShape, PutAdmission,
+    LinkRef, LinkSerial, LinkSet, LinkShape, PutAdmission, StagedValue,
 };
 use super::{
     CaLinkGet, CaLinkInit, ExternalCpProcess, LinkEventStore, LinkHolder, LinkStamp, PvDatabase,
@@ -284,6 +285,43 @@ impl CaLinks {
         };
         for (link, mark) in links.iter().zip(marks) {
             link.state.until_consumed(mark).await;
+        }
+    }
+
+    /// [`LinkSet::put_staged`], passing `turn` on as soon as a record's put
+    /// holds its gate: the next put is issued behind it while it processes.
+    pub(super) async fn put_in_turn(
+        &self,
+        link: LinkRef<'_>,
+        holder: Option<&[u8]>,
+        value: StagedValue,
+        turn: Option<&PutTurn>,
+    ) -> (LinkPutDone, Result<(), String>) {
+        let name = link.name;
+        let unconnected = || {
+            Err(format!(
+                "CA link {} not connected",
+                String::from_utf8_lossy(name)
+            ))
+        };
+        if !self.ca_run.has_run() {
+            // No target processed; a local one's put would have answered here.
+            let done = if self.serves(link) {
+                LinkPutDone::Inline
+            } else {
+                LinkPutDone::Callback
+            };
+            return (done, unconnected());
+        }
+        match self.open(link).await {
+            Some(local) => match value.take_to_wait() {
+                Ok((value, op)) => local.write(name, holder, value, op, turn).await,
+                Err(removed) => removed,
+            },
+            None => match self.network() {
+                Some(net) => net.put_staged(link, holder, value).await,
+                None => (LinkPutDone::Callback, unconnected()),
+            },
         }
     }
 
@@ -551,29 +589,8 @@ impl LinkSet for CaLinks {
         value: EpicsValue,
         op: LinkPutOp,
     ) -> (LinkPutDone, Result<(), String>) {
-        let name = link.name;
-        let unconnected = || {
-            Err(format!(
-                "CA link {} not connected",
-                String::from_utf8_lossy(name)
-            ))
-        };
-        if !self.ca_run.has_run() {
-            // No target processed; a local one's put would have answered here.
-            let done = if self.serves(link) {
-                LinkPutDone::Inline
-            } else {
-                LinkPutDone::Callback
-            };
-            return (done, unconnected());
-        }
-        match self.open(link).await {
-            Some(local) => local.write(name, holder, value, op).await,
-            None => match self.network() {
-                Some(net) => net.put_value_done(link, holder, value, op).await,
-                None => (LinkPutDone::Callback, unconnected()),
-            },
-        }
+        self.put_in_turn(link, holder, StagedValue::new(value, op), None)
+            .await
     }
 
     fn alarm_message(&self, link: LinkRef<'_>) -> Option<Arc<str>> {
@@ -989,13 +1006,14 @@ impl LocalLink {
         holder: Option<&[u8]>,
         value: EpicsValue,
         op: LinkPutOp,
+        turn: Option<&PutTurn>,
     ) -> (LinkPutDone, Result<(), String>) {
         let native = (self.channel.native_type(), self.channel.element_count());
         let value = match super::link_put_convert(name, value, native.0, native.1) {
             Ok(value) => value,
             Err(e) => return (LinkPutDone::Inline, Err(e)),
         };
-        let written = self.channel.write(value, op).await;
+        let written = self.channel.write(value, op, turn).await;
         // `dbChannelIO::write` throws on a refused `dbChannel_put`, which
         // `ca_array_put` turns into ECA_PUTFAIL (`dbChannelIO.cpp:92-95`,
         // `oldChannelNotify.cpp:536`); a put callback's refusal is its
@@ -1430,19 +1448,25 @@ impl LocalChannel {
     /// `dbChannelIO::write` for a link: a plain put is `dbChannel_put`
     /// (`dbChannelIO.cpp:78-91`); a put callback completes when the record's
     /// processing does (`dbPutNotifyBlocker.cpp:132-176`). The channel is
-    /// the link's own, as C's; its `dbPutNotifyBlocker` is not taken here
-    /// because the link put queue already keeps one put in flight per link.
-    async fn write(&self, value: EpicsValue, op: LinkPutOp) -> (LinkPutDone, Result<(), String>) {
+    /// the link's own, as C's; its `dbPutNotifyBlocker` is not taken here:
+    /// a second put callback waits in the record's own restart queue, in its
+    /// turn.
+    async fn write(
+        &self,
+        value: EpicsValue,
+        op: LinkPutOp,
+        turn: Option<&PutTurn>,
+    ) -> (LinkPutDone, Result<(), String>) {
         match op {
             LinkPutOp::Plain => (
                 LinkPutDone::Callback,
-                self.put(value, false)
+                self.put(value, false, turn)
                     .await
                     .map(|_| ())
                     .map_err(|r| format!("db_put_field() completed unsuccessfully: {}", r.error)),
             ),
             LinkPutOp::Async => {
-                let (issued, status) = Issued::outcome(self.put(value, true).await);
+                let (issued, status) = Issued::outcome(self.put(value, true, turn).await);
                 let status = status.map_err(|e| format!("put notify unsuccessful: {e}"));
                 let done = match issued {
                     Issued::Record(ProcessCompletion::Unprocessed) => LinkPutDone::Inline,
@@ -1464,7 +1488,7 @@ impl LocalChannel {
     ) -> Result<Option<super::ca_client::PutCompletion>, String> {
         if !callback {
             return self
-                .put(value, false)
+                .put(value, false, None)
                 .await
                 .map(|_| None)
                 .map_err(|r| format!("db_put_field() completed unsuccessfully: {}", r.error));
@@ -1518,7 +1542,7 @@ impl LocalChannel {
         )
         .await
         .map_err(|_| crate::error::CaError::Timeout)?;
-        let (issued, status) = Issued::outcome(self.put(value, true).await);
+        let (issued, status) = Issued::outcome(self.put(value, true, None).await);
         let status = status.map_err(|e| format!("put notify unsuccessful: {e}"));
         Ok((issued, status, blocker))
     }
@@ -1527,17 +1551,24 @@ impl LocalChannel {
         &self,
         value: EpicsValue,
         notify: bool,
+        turn: Option<&PutTurn>,
     ) -> Result<Issued, crate::server::record::PutRefused> {
         let db = self
             .db()
             .ok_or_else(|| crate::error::CaError::ChannelNotFound("database gone".into()))?;
+        let mode = self.chan.long_string_mode;
+        if let ChannelTarget::RecordField { record, field } = &self.chan.target {
+            let gated = || turn.into_iter().for_each(PutTurn::pass);
+            return channel_io::put_record(&db, record, field, mode, value, notify, gated)
+                .map(Issued::Record);
+        }
         loop {
             // A postponed put is sent again once the PV signals, as libca's
             // request waits behind the server's postponed circuit.
             let mut blocked = match channel_io::put(
                 &db,
                 &self.chan.target,
-                self.chan.long_string_mode,
+                mode,
                 value.clone(),
                 notify,
                 WriteContext::default,
@@ -2193,6 +2224,99 @@ record(calc, "H2") { field(INPA, "SRC CP") field(CALC, "A") }
         db.ca_sync().await;
         *BEFORE_REQUEST.lock().unwrap() = None;
         assert_eq!(*log.lock(), ["H1", "H2"]);
+    }
+
+    /// `A` puts to `T1`, `B` to `T2`, each target in a lock set of its own;
+    /// `watch` runs as `T1` processes.
+    #[cfg(tokio_backend)]
+    async fn two_local_puts(
+        watch: impl Fn(&PvDatabase) + Send + Sync + 'static,
+    ) -> Arc<PvDatabase> {
+        let own = Arc::new(std::sync::OnceLock::<std::sync::Weak<PvDatabase>>::new());
+        let watched = own.clone();
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .register_subroutine("watch", move |_| {
+                if let Some(db) = watched.get().and_then(|db| db.upgrade()) {
+                    watch(&db);
+                }
+                Ok(0)
+            })
+            .db_string(
+                r#"
+record(sub, "T1") { field(SNAM, "watch") }
+record(ao, "T2") {}
+record(ao, "A") { field(VAL, "1") field(OUT, "T1.PROC CA") }
+record(ao, "B") { field(VAL, "2") field(OUT, "T2 CA") }
+"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        db.initialize_link_locality().await;
+        db.setup_cp_links().await;
+        db.setup_external_link_opens().await;
+        db.process_cp_links_on_connect().await;
+        db.ca_sync().await;
+        own.set(Arc::downgrade(&db)).unwrap();
+        db
+    }
+
+    #[cfg(tokio_backend)]
+    fn t2_is_put(db: &PvDatabase) -> bool {
+        db.get_pv("T2").unwrap() == EpicsValue::Double(2.0)
+    }
+
+    /// C `dbCaTask` puts a local link's value itself (`dbCa.c:1161-1163`),
+    /// so a target held by another thread holds up the link staged behind it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_put_waits_for_the_one_staged_before_it() {
+        let db = two_local_puts(|_| ()).await;
+        let (staged, held) = std::sync::mpsc::channel();
+        let (locked, lock) = tokio::sync::oneshot::channel();
+        let holder = std::thread::spawn({
+            let db = db.clone();
+            move || {
+                let _t1 = db.lock_record("T1");
+                locked.send(()).unwrap();
+                held.recv().unwrap();
+                hold_until(|| t2_is_put(&db));
+                t2_is_put(&db)
+            }
+        });
+        lock.await.unwrap();
+        db.process_record("A").await.unwrap();
+        db.process_record("B").await.unwrap();
+        staged.send(()).unwrap();
+        let overtaken = tokio::task::spawn_blocking(|| holder.join().unwrap())
+            .await
+            .unwrap();
+        assert!(!overtaken, "B's put passed A's");
+        db.inner.link_puts.sync().await;
+        assert!(t2_is_put(&db));
+    }
+
+    /// The order is of the puts, not of what they process: `T2` is put while
+    /// `T1`, put before it, still processes.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_put_does_not_wait_for_an_earlier_targets_processing() {
+        let beside = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let db = two_local_puts({
+            let beside = beside.clone();
+            move |db| {
+                hold_until(|| t2_is_put(db));
+                beside.store(t2_is_put(db), Ordering::Release);
+            }
+        })
+        .await;
+        db.process_record("A").await.unwrap();
+        db.process_record("B").await.unwrap();
+        db.inner.link_puts.sync().await;
+        assert!(beside.load(Ordering::Acquire), "T2 waited for T1");
     }
 
     /// C hands a `dbContext`'s events to dbCa on its own `CAC-event`

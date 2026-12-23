@@ -4236,7 +4236,7 @@ impl PvDatabase {
 
     /// The no-notify body under `held`; `scope` ends, then the gate drops,
     /// then the put settles.
-    fn put_no_notify_under<S>(
+    pub(super) fn put_no_notify_under<S>(
         &self,
         mut held: HeldRecord<'_>,
         scope: S,

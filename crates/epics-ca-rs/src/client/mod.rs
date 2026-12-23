@@ -67,6 +67,7 @@ use crate::protocol::*;
 #[cfg(ca_beacon_monitor)]
 use crate::repeater;
 use epics_base_rs::error::{CaError, CaResult};
+use epics_base_rs::server::database::LinkPutOp;
 use epics_base_rs::server::snapshot::{DbrClass, Snapshot};
 use epics_base_rs::types::{
     DBR_GR_ENUM, DBR_STRING, DBR_TIME_INT, DBR_TIME_STRING, DbFieldType, EpicsValue, PvString,
@@ -1560,7 +1561,7 @@ impl Drop for UnsentRead {
 
 /// One WRITE_NOTIFY in flight, as [`PendingRead`] is one READ_NOTIFY: the
 /// drop takes the waiter out of the registry.
-struct PendingWrite {
+pub(crate) struct PendingWrite {
     io: Arc<CircuitIo>,
     ioid: u32,
     reply_rx: oneshot::Receiver<types::Answer<()>>,
@@ -1568,7 +1569,7 @@ struct PendingWrite {
 
 impl PendingWrite {
     /// The server's completion, or the disconnect's error.
-    async fn reply(mut self) -> CaResult<()> {
+    pub(crate) async fn reply(mut self) -> CaResult<()> {
         (&mut self.reply_rx)
             .await
             .map_err(|_| CaError::Shutdown)?
@@ -3855,6 +3856,52 @@ impl CaChannel {
     /// `ca_array_put`'s status is known once the request is queued.
     pub fn put_as_dbr_no_callback(&self, dbr_type: u16, value: &EpicsValue) -> CaResult<()> {
         self.admitted_blocking(|snap| self.write_as(snap, dbr_type, value))
+    }
+
+    /// The put of a database link: `take` gives its value as the circuit
+    /// queues it, for the channel's name, native type and element count, and it
+    /// goes out under its own type, the native one or `DBR_STRING` for a string
+    /// put to an enum channel. `Some` awaits a put callback's completion.
+    pub(crate) async fn put_link<E: Send + 'static>(
+        &self,
+        take: impl FnOnce(&[u8], DbFieldType, u32) -> Result<(EpicsValue, LinkPutOp), E>
+        + Send
+        + 'static,
+    ) -> CaResult<Result<Option<PendingWrite>, E>> {
+        let io = self.with_snapshot(|snap| Ok(snap.writer.io.clone()))?;
+        let mut left = Some(take);
+        let mut put = |admission: &types::Admission<'_>| {
+            let take = left.take().expect("a put is issued once");
+            self.on_circuit(&io, admission, |snap| self.issue_link(snap, take))
+        };
+        if let Ok(issued) = io.admit_new(&mut put) {
+            return issued;
+        }
+        let take = left.expect("a put not admitted keeps its value");
+        let (channel, circuit) = (self.clone(), io.clone());
+        io.take_late(move |admission| {
+            channel.on_circuit(&circuit, admission, |snap| channel.issue_link(snap, take))
+        })
+        .await?
+    }
+
+    fn issue_link<E>(
+        &self,
+        snap: &Admitted<'_>,
+        take: impl FnOnce(&[u8], DbFieldType, u32) -> Result<(EpicsValue, LinkPutOp), E>,
+    ) -> CaResult<Result<Option<PendingWrite>, E>> {
+        let (value, op) = match take(&self.pv_name, snap.native_type, snap.element_count) {
+            Ok(put) => put,
+            Err(unsent) => return Ok(Err(unsent)),
+        };
+        let dbr_type = value.dbr_type() as u16;
+        Ok(Ok(match op {
+            LinkPutOp::Plain => {
+                self.write_as(snap, dbr_type, &value)?;
+                None
+            }
+            LinkPutOp::Async => Some(self.send_write_notify(snap, dbr_type, &value)?),
+        }))
     }
 
     /// A `CA_PROTO_WRITE` under `dbr_type`, sent at once.
@@ -10244,6 +10291,68 @@ mod blocking_backlog_tests {
         for io in [io, next] {
             assert_eq!(io.waiting(), 0);
             assert!(io.pending_reads().is_empty() && io.pending_writes().is_empty());
+        }
+    }
+
+    /// A link's put asks for its value as the circuit queues it: at once up to
+    /// the limit, past it as the circuit drains, and never when it is dropped
+    /// or the circuit lost before.
+    #[epics_macros_rs::epics_test]
+    async fn past_the_limit_a_link_put_takes_its_value_as_it_is_sent() {
+        use std::task::{Context, Poll, Waker};
+        let cx = &mut Context::from_waker(Waker::noop());
+        let backlog = SEND_BACKLOG_WAIT_ABOVE + 1;
+        type Ends = fn(&types::CircuitIo);
+        let ends: [(usize, bool, Option<Ends>, Option<f64>); 4] = [
+            (SEND_BACKLOG_WAIT_ABOVE, false, None, Some(1.0)),
+            (
+                backlog,
+                false,
+                Some(|io| io.sent(SEND_BACKLOG_WAIT_ABOVE + 1)),
+                Some(2.0),
+            ),
+            (
+                backlog,
+                false,
+                Some(|io| io.close(types::FencePoint::none())),
+                None,
+            ),
+            (backlog, true, None, None),
+        ];
+        for (queued, dropped, end, sent) in ends {
+            let (ch, io, mut frames) = backlogged(queued);
+            let link = Arc::new(parking_lot::Mutex::new(vec![1.0]));
+            let held = link.clone();
+            let mut put = Box::pin(ch.put_link(move |_, _, _| {
+                let newest = held.lock().drain(..).next_back().expect("a value");
+                Ok::<_, ()>((EpicsValue::Double(newest), LinkPutOp::Plain))
+            }));
+            let first = put.as_mut().poll(cx);
+            assert_eq!(first.is_ready(), end.is_none() && !dropped);
+            link.lock().push(2.0);
+            if dropped {
+                drop(put);
+                io.sent(backlog);
+            } else if let Some(end) = end {
+                end(&io);
+                link.lock().push(3.0);
+                let got = put.as_mut().poll(cx);
+                let as_told = match sent {
+                    Some(_) => matches!(got, Poll::Ready(Ok(Ok(None)))),
+                    None => matches!(got, Poll::Ready(Err(CaError::Disconnected))),
+                };
+                assert!(as_told, "{sent:?}");
+            }
+            let value = |frame: Vec<u8>| f64::from_be_bytes(frame[16..24].try_into().unwrap());
+            assert_eq!(frames.try_recv().ok().map(value), sent);
+            assert!(frames.try_recv().is_err());
+            let kept = match (sent, dropped) {
+                (Some(1.0), _) => vec![2.0],
+                (Some(_), _) => vec![3.0],
+                (None, true) => vec![1.0, 2.0],
+                (None, false) => vec![1.0, 2.0, 3.0],
+            };
+            assert_eq!(*link.lock(), kept);
         }
     }
 

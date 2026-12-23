@@ -3251,8 +3251,14 @@ mod tests {
             names.push_str("GW:a\n");
             std::fs::write(&preload, names).expect("preload file");
             gw.config.preload_path = Some(preload);
+            // A preload gives up `GW:a` too if it takes this long to connect.
+            let until_preloaded = async {
+                while gw.preload_pvs().await.expect("the misses are skipped") != 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
             tokio::select! {
-                preloaded = gw.preload_pvs() => assert_eq!(preloaded.ok(), Some(1)),
+                () = until_preloaded => {}
                 () = until_serving(&gw, "GW:a", 1.0, false) => {}
             }
             until_serving(&gw, "GW:a", 1.0, false).await;
@@ -3487,7 +3493,12 @@ mod tests {
         std::fs::write(&preload, "GW:a\n").expect("preload file");
         gw.config.preload_path = Some(preload);
         let lane = MatchLane::ca_gateway().hold();
-        let preloaded = past_the_lane(lane, 0, gw.preload_pvs()).await;
+        let preloaded = epics_base_rs::runtime::task::timeout(
+            fact_budget::FACT_BUDGET,
+            past_the_lane(lane, 0, gw.preload_pvs()),
+        )
+        .await
+        .expect("the preload ends");
         assert_eq!(preloaded.ok(), Some(1));
     }
 

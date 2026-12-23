@@ -163,8 +163,10 @@ impl Gateway {
     }
 
     fn until_printed(&mut self, what: &str) {
+        let deadline = deadline_from_now(FACT_BUDGET);
         loop {
-            let line = self.console.recv_timeout(FACT_BUDGET).unwrap_or_else(|e| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = self.console.recv_timeout(left).unwrap_or_else(|e| {
                 panic!("no {what:?} ({e}) after:\n{}", self.seen.join("\n"));
             });
             self.seen.push(line);
@@ -452,6 +454,8 @@ fn logging_puts(
 ) -> (Gateway, raw_ca::Circuit, u32) {
     let server = format!("127.0.0.1:{}", upstream.port);
     let mut all = vec!["--cip", &server, "--preload", "preload"];
+    // The preload tries its name once.
+    all.extend(["--connect-timeout", "3600"]);
     all.extend(["--putlog", "puts", "--putlog-all"]);
     all.extend(args);
     let mut gateway = Gateway::started_under(env, &all, &[("preload", "gw:held\n")]);

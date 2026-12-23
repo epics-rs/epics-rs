@@ -651,7 +651,7 @@ impl CaClient {
     /// A client configured by the environment. It is an error when a socket
     /// cannot be opened, or when the `EPICS_CA_TLS_*` files or server name
     /// cannot be used, as by a build without `experimental-rust-tls`: a
-    /// client asked for TLS never dials plaintext.
+    /// client asked for TLS dials only name servers in plaintext.
     pub async fn new() -> CaResult<Self> {
         Self::new_with_config(Self::env_config()?).await
     }

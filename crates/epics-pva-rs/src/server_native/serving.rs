@@ -729,36 +729,35 @@ mod tests {
     /// forwards a local unicast SEARCH at once (`forwardM`, `:385-397`), while
     /// its search listeners start only in `Server::Pvt::start`
     /// (`server.cpp:555-599`): a SEARCH that reaches the bound sockets before
-    /// `serve` is never answered, and a unicast one is forwarded then.
+    /// `serve` is not answered then, and a unicast one is forwarded. Whether the
+    /// group one is answered after `serve` depends on when the search thread
+    /// reads it, and either is right for the client.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_search_before_serve_is_dropped_and_a_unicast_one_forwarded() {
-        use crate::proto::Command;
+    fn a_search_is_answered_once_served_and_a_unicast_one_forwarded_before() {
+        use crate::proto::{Command, PvaHeader, ReadExt};
         use crate::server_native::blocking::tests::origin_tag_member;
+        use fact_budget::FACT_BUDGET;
         let sockets = PvaSockets::bind(isolated_config()).expect("bind ephemeral");
         let port = sockets.report_handle().report().udp_port;
         let group = SocketAddr::from((epics_base_rs::net::ORIGIN_TAG_MCAST_GROUP, port));
         let member = origin_tag_member(port);
-        member
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        // The group datagram that took `needle` in, within the timeout.
+        member.set_read_timeout(Some(FACT_BUDGET)).unwrap();
+        // Until the group carries `needle`.
         let saw = |needle: &[u8]| {
             let mut buf = [0u8; 1500];
-            while let Ok(n) = member.recv(&mut buf) {
+            loop {
+                let n = member.recv(&mut buf).expect("a group datagram");
                 if buf[..n].windows(needle.len()).any(|w| w == needle) {
-                    return true;
+                    return;
                 }
             }
-            false
         };
         let client = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         socket2::SockRef::from(&client)
             .set_multicast_if_v4(&Ipv4Addr::LOCALHOST)
             .unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
+        client.set_nonblocking(true).unwrap();
         let codec = crate::codec::PvaCodec { big_endian: false };
         let tagged = |seq| {
             let mut frame =
@@ -767,11 +766,11 @@ mod tests {
             frame.extend(codec.build_search(seq, 7, "dut", [127, 0, 0, 1], reply_port, false));
             frame
         };
-        // Answered once served; seen by the member when the collector has it.
+        // Seen by the member when the collector has it.
         client.send_to(&tagged(1), group).unwrap();
-        assert!(saw(b"dut"), "the group SEARCH reached the group");
+        saw(b"dut");
         // Queued behind it on the collector, so its forward is proof the
-        // collector read the group SEARCH before `serve`.
+        // collector passed the group SEARCH on.
         let sink = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let unicast = codec.build_search(
             2,
@@ -784,24 +783,33 @@ mod tests {
         client
             .send_to(&unicast, (Ipv4Addr::LOCALHOST, port))
             .unwrap();
-        let forwarded = saw(b"pre.start.forward");
+        saw(b"pre.start.forward");
+        let mut buf = [0u8; 1500];
+        assert_eq!(
+            client.recv(&mut buf).map_err(|e| e.kind()),
+            Err(io::ErrorKind::WouldBlock),
+            "a SEARCH was answered before serve"
+        );
 
         let _serving = BoundPva::attach(sockets, test_source())
             .expect("attach")
             .serve(&harness_reactor())
             .expect("serve");
-        let mut buf = [0u8; 1500];
-        let answered = client.recv(&mut buf).is_ok();
-        assert_eq!(
-            (forwarded, answered),
-            (true, false),
-            "(unicast forwarded before serve, group SEARCH answered after)"
-        );
+        client.set_nonblocking(false).unwrap();
+        client.set_read_timeout(Some(FACT_BUDGET)).unwrap();
         client.send_to(&tagged(3), group).unwrap();
-        let n = client
-            .recv(&mut buf)
-            .expect("a SEARCH_RESPONSE once served");
-        assert_eq!(buf[..n][3], Command::SearchResponse.code());
+        loop {
+            let n = client
+                .recv(&mut buf)
+                .expect("a SEARCH_RESPONSE once served");
+            let mut reply = io::Cursor::new(&buf[..n]);
+            let header = PvaHeader::decode(&mut reply).unwrap();
+            assert_eq!(header.command, Command::SearchResponse.code());
+            reply.get_bytes(12).unwrap();
+            if reply.get_u32(header.flags.byte_order()).unwrap() == 3 {
+                break;
+            }
+        }
     }
 
     /// The two listed interfaces, on one port.

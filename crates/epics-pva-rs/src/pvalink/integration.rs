@@ -891,7 +891,11 @@ fn scan_target_already_locked(db_handle: &PvDatabase, record: &[u8], passive_onl
         if tg.is_processing() {
             if tg.common.tpro != 0 {
                 let thread = std::thread::current();
-                println!("{}: Active {}", thread.name().unwrap_or("?"), tg.name);
+                epics_base_rs::stdout_println!(
+                    "{}: Active {}",
+                    thread.name().unwrap_or("?"),
+                    tg.name
+                );
             }
             tg.common.rpro = 1;
             return;

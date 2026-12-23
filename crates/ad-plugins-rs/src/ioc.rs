@@ -867,7 +867,9 @@ pub fn register_all_plugins(mut app: IocApplication, mgr: &Arc<PluginManager>) -
                 let outcome = start_plugin(&m, ctx, name, claim, &handle);
                 #[cfg(not(feature = "pva"))]
                 if let CommandOutcome::Continue = outcome {
-                    println!("{name}: port={port_name} (stub — enable 'pva' feature)");
+                    epics_libcom_rs::stdout_println!(
+                        "{name}: port={port_name} (stub — enable 'pva' feature)"
+                    );
                 }
                 Ok(outcome)
             },

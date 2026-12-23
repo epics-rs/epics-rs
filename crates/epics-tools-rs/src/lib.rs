@@ -99,6 +99,7 @@
 //! third-party) are outside this table and carry no pin.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![warn(clippy::print_stdout)]
 
 #[cfg(all(feature = "procserv", procserv_host_platform))]
 pub mod procserv;

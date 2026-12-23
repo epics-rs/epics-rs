@@ -1,0 +1,166 @@
+//! saveData's thread tells each failed write on the console. The console is
+//! gone once the terminal the IOC was started from has closed; the thread goes
+//! on, and the scans after the failed one are saved.
+#![cfg(target_os = "linux")]
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::path::Path;
+use std::time::Duration;
+
+use epics_base_rs::runtime::task::{BlockingBridge, sleep};
+use epics_base_rs::runtime::time::deadline_from_now;
+use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::ioc_builder::IocBuilder;
+use epics_base_rs::types::EpicsValue;
+use own_process::FdRedirect;
+
+const DB: &str = r#"
+record(calc, "$(P)D") { field(CALC, "A+1") }
+record(sscan, "$(P)scan1") {
+  field(MPTS, "10")
+  field(NPTS, "3")
+  field(D01PV, "$(P)D")
+}
+"#;
+
+const REQ: &str = "\
+[prefix]
+$(P)
+[status]
+$(P)saveData_status
+[message]
+$(P)saveData_message
+[counter]
+$(P)saveData_scanNumber
+[fileSystem]
+$(P)saveData_fileSystem
+[subdir]
+$(P)saveData_subDir
+[basename]
+$(P)saveData_baseName
+[scanRecord]
+$(P)scan1
+";
+
+const P: &str = "sd:";
+
+/// A terminal's two ends.
+fn terminal() -> (File, OwnedFd) {
+    let (mut master, mut slave) = (0, 0);
+    let null = std::ptr::null_mut();
+    // SAFETY: openpty fills both descriptors, which are ours from then on.
+    unsafe {
+        let opened = libc::openpty(&mut master, &mut slave, null, null.cast(), null.cast());
+        assert_eq!(opened, 0);
+        (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+    }
+}
+
+fn text(db: &PvDatabase, pv: &str) -> String {
+    db.get_pv(format!("{P}{pv}")).unwrap().text_g()
+}
+
+async fn until(what: &str, mut holds: impl FnMut() -> bool) {
+    let deadline = deadline_from_now(fact_budget::FACT_BUDGET);
+    while !holds() {
+        assert!(std::time::Instant::now() < deadline, "never: {what}");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn put(db: &PvDatabase, record: &str, field: &str, value: EpicsValue) {
+    db.put_record_field_from_ca_no_notify(format!("{P}{record}"), field, value)
+        .await
+        .unwrap();
+}
+
+/// Data goes to `dir` from here on.
+async fn save_to(db: &PvDatabase, dir: &Path) {
+    let name = dir.to_str().unwrap();
+    put(
+        db,
+        "saveData_fileSystem",
+        "VAL$",
+        EpicsValue::CharArray(name.as_bytes().to_vec().into()),
+    )
+    .await;
+}
+
+/// A whole scan; saveData takes its end before the next one starts.
+async fn scan(db: &PvDatabase) {
+    put(db, "scan1", "EXSC", EpicsValue::Short(1)).await;
+    until("the scan ends", || {
+        text(db, "scan1.DATA") == "1" && text(db, "scan1.BUSY") == "0"
+    })
+    .await;
+}
+
+#[epics_base_rs::epics_test]
+async fn scans_are_saved_after_a_failed_write_nobody_can_read_of() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (lost, kept) = (dir.path().join("lost"), dir.path().join("kept"));
+    std::fs::create_dir(&lost).unwrap();
+    std::fs::create_dir(&kept).unwrap();
+    // `saveData_Init` keeps 40 bytes of the name.
+    std::env::set_current_dir(dir.path()).unwrap();
+    std::fs::write("saveData.req", REQ).unwrap();
+
+    let (name, factory) = sscan_rs::sscan_record_factory();
+    let save_data = std::fs::read_to_string(format!("{}/saveData.db", sscan_rs::SSCAN_DB_DIR));
+    let macros = HashMap::from([("P".to_string(), P.to_string())]);
+    let (db, _) = IocBuilder::new()
+        .register_record_type(name, factory)
+        .db_string(&format!("{}{DB}", save_data.unwrap()), &macros)
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    // One write a scan: no retry of a failed one.
+    put(
+        &db,
+        "saveData_maxAllowedRetries",
+        "VAL",
+        EpicsValue::Long(0),
+    )
+    .await;
+
+    let (master, slave) = terminal();
+    let _console = FdRedirect::new(1, slave);
+    let (ctx, bridge) = (db.ca_client(), BlockingBridge::capture());
+    let init = std::thread::spawn(move || {
+        sscan_rs::save_data::task::save_data_init("saveData.req", &format!("P={P}"), ctx, bridge)
+    });
+    until("saveData_Init returns", || init.is_finished()).await;
+    init.join().unwrap();
+    let mut console = BufReader::new(master);
+    let mut line = String::new();
+    while !line.starts_with("saveData: section [filename]") {
+        line.clear();
+        console.read_line(&mut line).unwrap();
+    }
+
+    save_to(&db, &lost).await;
+    until("saveData takes the directory", || {
+        text(&db, "saveData_status") == "1"
+    })
+    .await;
+    drop(console);
+    std::fs::remove_dir(&lost).unwrap();
+    scan(&db).await;
+    until("the write fails", || text(&db, "saveData_status") == "3").await;
+
+    save_to(&db, &kept).await;
+    until("saveData takes the good directory", || {
+        text(&db, "saveData_status") == "1"
+    })
+    .await;
+    scan(&db).await;
+    let saved = || std::fs::read_dir(&kept).unwrap().count();
+    until("a later scan is saved", || saved() == 1).await;
+}

@@ -3,8 +3,10 @@
 #![cfg(target_os = "linux")]
 
 use epics_libcom_rs::runtime::log::StagedStderr;
-use epics_libcom_rs::{epics_print, epics_println, stderr_print, stderr_println};
-use own_process::FdRedirect;
+use epics_libcom_rs::{
+    epics_print, epics_println, stderr_print, stderr_println, stdout_print, stdout_println,
+};
+use own_process::{FdCapture, FdRedirect};
 use std::io::Write;
 use std::os::fd::{FromRawFd, OwnedFd};
 
@@ -54,6 +56,9 @@ fn on_stdout() {
     epics_print!("a part, ");
     epics_println!("a line");
     epics_println!();
+    stdout_print!("a part, ");
+    stdout_println!("a line");
+    stdout_println!();
 }
 
 #[test]
@@ -115,4 +120,16 @@ fn a_harness_still_captures_the_stderr_macros() {
     let out = own_process::Child::of_this_test().captured().output();
     let shown = |stream: &[u8]| String::from_utf8_lossy(stream).contains(LINE);
     assert_eq!((shown(&out.stdout), shown(&out.stderr)), (true, false));
+}
+
+#[test]
+fn a_harness_still_captures_the_stdout_macros() {
+    if own_process::is_child() {
+        let past_the_harness = FdCapture::new(1);
+        stdout_println!("a line for the test harness");
+        assert_eq!(past_the_harness.finish(), "");
+        return;
+    }
+    let out = own_process::Child::of_this_test().captured().output();
+    assert!(out.status.success(), "{out:?}");
 }

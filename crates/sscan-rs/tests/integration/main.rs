@@ -5,6 +5,7 @@
 mod rec_dyn_link;
 mod record_seam_gate;
 mod save_data_init_prints_follow_the_redirect;
+mod save_data_outlives_its_console;
 mod save_data_vars;
 mod scan_progress;
 mod scanparm;

@@ -1151,7 +1151,8 @@ pub fn is_server_frame(flags: HeaderFlags) -> bool {
     flags.is_server()
 }
 
-#[cfg(all(test, feature = "client"))]
+#[cfg(test)]
+#[cfg(feature = "client")]
 mod budget_tests;
 
 #[cfg(test)]

@@ -168,7 +168,7 @@ pub fn cmd_z2m_plug() -> CommandDef {
         "mqttZ2mPlug port prefix dev topic - Z2M smart plug (power/energy/temp/state)",
         |args: &[ArgValue], ctx: &CommandContext| {
             let (port, prefix, dev, topic) = extract_args(args)?;
-            println!("mqttZ2mPlug: {dev} -> {topic}");
+            epics_libcom_rs::stdout_println!("mqttZ2mPlug: {dev} -> {topic}");
 
             let records = vec![
                 RecordDef {
@@ -241,7 +241,7 @@ pub fn cmd_z2m_temp_sensor() -> CommandDef {
         "mqttZ2mTempSensor port prefix dev topic - Z2M temp/humidity sensor",
         |args: &[ArgValue], ctx: &CommandContext| {
             let (port, prefix, dev, topic) = extract_args(args)?;
-            println!("mqttZ2mTempSensor: {dev} -> {topic}");
+            epics_libcom_rs::stdout_println!("mqttZ2mTempSensor: {dev} -> {topic}");
 
             let records = vec![
                 RecordDef {
@@ -289,7 +289,7 @@ pub fn cmd_z2m_light() -> CommandDef {
         "mqttZ2mLight port prefix dev topic - Z2M dimmable light",
         |args: &[ArgValue], ctx: &CommandContext| {
             let (port, prefix, dev, topic) = extract_args(args)?;
-            println!("mqttZ2mLight: {dev} -> {topic}");
+            epics_libcom_rs::stdout_println!("mqttZ2mLight: {dev} -> {topic}");
 
             let records = vec![
                 RecordDef {
@@ -362,7 +362,7 @@ pub fn cmd_z2m_switch() -> CommandDef {
         "mqttZ2mSwitch port prefix dev topic - Z2M on/off switch",
         |args: &[ArgValue], ctx: &CommandContext| {
             let (port, prefix, dev, topic) = extract_args(args)?;
-            println!("mqttZ2mSwitch: {dev} -> {topic}");
+            epics_libcom_rs::stdout_println!("mqttZ2mSwitch: {dev} -> {topic}");
 
             let records = vec![
                 RecordDef {
@@ -405,7 +405,7 @@ pub fn cmd_z2m_motion() -> CommandDef {
         "mqttZ2mMotion port prefix dev topic - Z2M motion sensor",
         |args: &[ArgValue], ctx: &CommandContext| {
             let (port, prefix, dev, topic) = extract_args(args)?;
-            println!("mqttZ2mMotion: {dev} -> {topic}");
+            epics_libcom_rs::stdout_println!("mqttZ2mMotion: {dev} -> {topic}");
 
             let records = vec![
                 RecordDef {
@@ -443,7 +443,7 @@ pub fn cmd_z2m_remote2() -> CommandDef {
         "mqttZ2mRemote2 port prefix dev topic - Z2M 2-button remote",
         |args: &[ArgValue], ctx: &CommandContext| {
             let (port, prefix, dev, topic) = extract_args(args)?;
-            println!("mqttZ2mRemote2: {dev} -> {topic}");
+            epics_libcom_rs::stdout_println!("mqttZ2mRemote2: {dev} -> {topic}");
 
             let records = vec![
                 RecordDef {

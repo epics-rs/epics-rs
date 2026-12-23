@@ -121,7 +121,7 @@ pub(super) fn trace_dbprocess(line: std::fmt::Arguments<'_>) {
     let mut context = crate::server::db_server::db_server_client()
         .unwrap_or_else(crate::runtime::task::thread_name_self);
     context.truncate(context.floor_char_boundary(39));
-    println!("{context}: {line}");
+    crate::stdout_println!("{context}: {line}");
 }
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10758,7 +10758,10 @@ impl PvDatabase {
                     rec.write().put_in_link_stage(field, value, post);
                 }
                 ProcessAction::Trace { prefix, suffix } => {
-                    println!("{prefix}{}{suffix}", String::from_utf8_lossy(record_name));
+                    crate::stdout_println!(
+                        "{prefix}{}{suffix}",
+                        String::from_utf8_lossy(record_name)
+                    );
                 }
             }
         }

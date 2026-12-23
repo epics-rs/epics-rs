@@ -1,3 +1,4 @@
+#![warn(clippy::print_stdout)]
 // A `pub` type that no downstream path can name is a public API hole: a
 // caller receives the value and cannot write its type, so they cannot store
 // it in a struct, name it in a signature, or implement a trait over it. Three

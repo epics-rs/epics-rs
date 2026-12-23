@@ -266,7 +266,7 @@ pub fn qsrv2_enabled() -> bool {
                 epics_libcom_rs::stderr_println!("{e}");
             }
             if let Some(i) = &decision.info {
-                println!("{i}");
+                epics_base_rs::stdout_println!("{i}");
             }
             decision
         })

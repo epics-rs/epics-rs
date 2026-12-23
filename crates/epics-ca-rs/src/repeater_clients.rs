@@ -114,7 +114,7 @@ impl Diag {
     /// unguarded in C still means "not without `-d`".
     pub(crate) fn printf(self, gate: DebugGate, args: fmt::Arguments<'_>) {
         if self.debug >= gate as u8 {
-            println!("{args}");
+            epics_base_rs::stdout_println!("{args}");
         }
     }
 

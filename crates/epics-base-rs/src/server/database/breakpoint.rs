@@ -452,7 +452,7 @@ impl BreakpointTable {
                 .as_ref()
                 .map(|n| n.to_str_lossy().into_owned())
                 .unwrap_or_default();
-            println!(
+            crate::stdout_println!(
                 "\n   BKPT> Stopped at:  {}  within Entrypoint:  {ep}\n-> ",
                 String::from_utf8_lossy(record)
             );
@@ -1292,6 +1292,54 @@ mod tests {
             !table.lock().sets[0].step,
             "dbc clears stepping; dbs would not"
         );
+    }
+
+    /// The stop banner is printed with the stack locked.
+    // RTEMS-EXEC-MODEL-ALLOW(1): parks a real OS thread, the std-thread backend's own primitive; the runtime only awaits add_record; passes on the exec backend.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_with_the_console_gone_still_holds_until_dbc() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let db = db_with(&["BP:a"]).await;
+        let table = Arc::new(BreakpointTable::new());
+        table.set(&db, "BP:a", |_, _| {}).expect("dbb");
+        let taskid = table.lock().sets[0]
+            .cont
+            .clone()
+            .expect("dbb installs the taskid cell");
+        let console = own_process::FdRedirect::new(1, std::io::pipe().expect("pipe").1);
+        let stopped = {
+            let (table, db, taskid) = (table.clone(), db.clone(), taskid.clone());
+            let set_id = lockset_id(&db, b"BP:a").expect("lock set");
+            crate::runtime::task::spawn_dedicated_thread(
+                "bkptCont".to_string(),
+                crate::runtime::task::ThreadPriority::ScanLow,
+                crate::runtime::task::StackSizeClass::Small,
+                move || {
+                    claim_continuation(set_id, &taskid);
+                    let _gate = db.lock_instance(&db.get_record("BP:a").expect("record"));
+                    assert_eq!(table.before_process(&db, b"BP:a"), Before::Run);
+                },
+            )
+            .expect("spawn")
+        };
+        // `dbc` wakes a suspended thread alone.
+        let suspended = || {
+            crate::runtime::task::thread_by_id(taskid.load(Ordering::Relaxed))
+                .is_some_and(|t| t.is_suspended())
+        };
+        while !suspended() && !stopped.is_finished() {
+            std::thread::yield_now();
+        }
+        let continued = table.cont(&db, None);
+        drop(console);
+        assert_eq!(
+            continued.expect("dbc"),
+            Some("   BKPT> Continuing:  BP:a".to_string())
+        );
+        stopped.join().expect("the record's thread went on");
     }
 
     /// The shell's half of C's pair: a record genuinely stopped at a

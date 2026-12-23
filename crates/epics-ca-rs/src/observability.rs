@@ -34,7 +34,11 @@ pub fn init_tracing() -> bool {
         .unwrap_or_else(|_| EnvFilter::new("info,epics_ca_rs=debug"));
     tracing_subscriber::registry()
         .with(filter)
-        .with(fmt::layer().with_target(false))
+        .with(
+            fmt::layer()
+                .with_target(false)
+                .with_writer(epics_libcom_rs::runtime::log::queued_stdout),
+        )
         .try_init()
         .is_ok()
 }
@@ -107,7 +111,11 @@ pub fn init_otlp(
         .unwrap_or_else(|_| EnvFilter::new("info,epics_ca_rs=debug"));
     tracing_subscriber::registry()
         .with(filter)
-        .with(fmt::layer().with_target(false))
+        .with(
+            fmt::layer()
+                .with_target(false)
+                .with_writer(epics_libcom_rs::runtime::log::queued_stdout),
+        )
         .with(otel_layer)
         .try_init()
         .map_err(|e| format!("tracing init: {e}"))?;

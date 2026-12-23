@@ -3604,7 +3604,7 @@ impl AsynRecord {
 
     /// C `registerInterrupts`' report of its failure (asynRecord.c:617-653).
     fn report_register_refusal(&mut self, refusal: RegisterRefusal) {
-        println!("{}", self.register_refusal_line(refusal));
+        epics_libcom_rs::stdout_println!("{}", self.register_refusal_line(refusal));
     }
 
     fn register_refusal_line(&mut self, refusal: RegisterRefusal) -> String {

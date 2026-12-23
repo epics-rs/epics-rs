@@ -215,21 +215,23 @@ impl std::io::Write for StagedStderr {
     }
 }
 
+/// Text whose failed write is dropped: `print!` and `eprint!` panic on one,
+/// which they learn of only from their argument's `fmt`.
+pub(crate) struct Dropped<'a>(pub(crate) &'a str);
+
+impl std::fmt::Display for Dropped<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let _ = f.write_str(self.0);
+        Ok(())
+    }
+}
+
 /// [`stderr_print!`](crate::stderr_print!)'s body: the line staged whole, then handed to `eprint!`
 /// as one `&str`, which `std` writes with one `write_all`. Through `eprint!`
 /// rather than to [`StagedStderr`] so a test harness still captures it. A line
 /// that cannot be written is dropped, as [`StagedStderr`] drops it.
 #[doc(hidden)]
 pub fn stderr_whole(line: std::fmt::Arguments<'_>) {
-    /// `eprint!` panics on a failed write, which it learns of only from its
-    /// argument's `fmt`.
-    struct Dropped<'a>(&'a str);
-    impl std::fmt::Display for Dropped<'_> {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            let _ = f.write_str(self.0);
-            Ok(())
-        }
-    }
     let staged = StagedLine::of(line);
     queued_lines_first();
     #[expect(

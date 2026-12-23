@@ -57,7 +57,7 @@ impl<W: Write + Seek> Xdr<W> {
         match self.w.write_all(&l.to_be_bytes()) {
             Ok(()) => true,
             Err(e) => {
-                println!(
+                epics_base_rs::stdout_println!(
                     "writeXDR_epicsInt32: fwrite failed, status=0, errno={}, ('{}')",
                     crt_errno::errno(&e).unwrap_or(0),
                     crt_errno::strerror(&e)
@@ -118,7 +118,7 @@ impl<W: Write + Seek> Xdr<W> {
         match self.w.write_all(b) {
             Ok(()) => true,
             Err(e) => {
-                println!(
+                epics_base_rs::stdout_println!(
                     "writeXDR_bytes: fwrite failed, status=0, errno={}, ('{}')",
                     crt_errno::errno(&e).unwrap_or(0),
                     crt_errno::strerror(&e)
@@ -139,7 +139,7 @@ impl<W: Write + Seek> Xdr<W> {
         match self.w.stream_position() {
             Ok(pos) => pos as i64,
             Err(e) => {
-                println!(
+                epics_base_rs::stdout_println!(
                     "writeXDR_getpos: ftell failed, retval = -1, errno={}, ('{}')",
                     crt_errno::errno(&e).unwrap_or(0),
                     crt_errno::strerror(&e)
@@ -153,7 +153,7 @@ impl<W: Write + Seek> Xdr<W> {
     /// `fseek(SEEK_SET)`, which decides the result.
     pub fn setpos(&mut self, pos: i64) -> bool {
         if let Err(e) = self.w.flush() {
-            println!(
+            epics_base_rs::stdout_println!(
                 "writeXDR_setpos: fflush failed, status = -1, errno={}, ('{}')",
                 crt_errno::errno(&e).unwrap_or(0),
                 crt_errno::strerror(&e)
@@ -171,7 +171,9 @@ impl<W: Write + Seek> Xdr<W> {
         match failed {
             None => true,
             Some((errno, text)) => {
-                println!("writeXDR_setpos: fseek failed, status = -1, errno={errno}, ('{text}')");
+                epics_base_rs::stdout_println!(
+                    "writeXDR_setpos: fseek failed, status = -1, errno={errno}, ('{text}')"
+                );
                 false
             }
         }

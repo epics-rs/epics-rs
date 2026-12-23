@@ -32,6 +32,8 @@
 //! `calc`, `autosave` and `busy` are always available through `epics-base-rs`;
 //! their feature flags exist so a dependant can name them and are empty.
 
+#![warn(clippy::print_stdout)]
+
 /// Core IOC infrastructure — record system, database, iocsh, types.
 pub use epics_base_rs as base;
 

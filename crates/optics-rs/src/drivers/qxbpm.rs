@@ -662,7 +662,7 @@ impl QxbpmHolder {
                     .lock()
                     .unwrap()
                     .insert(port.clone(), port_handle);
-                println!(
+                epics_base_rs::stdout_println!(
                     "simQxbpmCreate: port={port} x={} y={} poll={poll_ms}ms",
                     CFloat(x_pos).g(),
                     CFloat(y_pos).g()

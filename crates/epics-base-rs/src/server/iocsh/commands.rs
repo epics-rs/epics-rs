@@ -4352,7 +4352,7 @@ fn dbr_string_text(mut snap: crate::server::snapshot::Snapshot) -> String {
 /// prompt — measured on `softIoc` R7.0.10-146. The port spawns the same work
 /// on the IOC's executor for the same reason: a `dbtpn` onto a record with
 /// async device support must not hold the shell for the whole motion. That is
-/// also why the callback lines go to `println!` and not to `ctx.println` —
+/// also why the callback lines go to `stdout_println!` and not to `ctx.println` —
 /// C's `printf` writes past iocsh's `>` redirection too, and the task outlives
 /// the borrow of the shell's output cell.
 fn cmd_dbtpn() -> CommandDef {
@@ -4403,7 +4403,7 @@ fn cmd_dbtpn() -> CommandDef {
             };
             ctx.bridge().spawn(async move {
                 for line in dbtpn_lines(&db, &name, value).await {
-                    println!("{line}");
+                    crate::stdout_println!("{line}");
                 }
             });
             Ok(CommandOutcome::Continue)
@@ -4454,7 +4454,7 @@ async fn tpn_lines(
 /// the one `doneCallback` prints. Like `dbtpn` it returns as soon as
 /// the work is handed off — C creates a `tpn` thread at
 /// `epicsThreadPriorityHigh` (`db_test.c:267-268`) — so the callback
-/// line arrives after the shell's next prompt and goes to `println!`
+/// line arrives after the shell's next prompt and goes to `stdout_println!`
 /// rather than `ctx.println`.
 fn cmd_tpn() -> CommandDef {
     CommandDef::new(
@@ -4500,7 +4500,7 @@ fn cmd_tpn() -> CommandDef {
             let value = value.clone();
             ctx.bridge().spawn(async move {
                 for line in tpn_lines(&db, &name, value).await {
-                    println!("{line}");
+                    crate::stdout_println!("{line}");
                 }
             });
             Ok(CommandOutcome::Continue)

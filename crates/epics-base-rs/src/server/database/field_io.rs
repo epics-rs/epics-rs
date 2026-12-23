@@ -7488,7 +7488,7 @@ impl PutSplit {
             PutSplit::DbPutField => "dbPutField",
             PutSplit::PvxsPostProcessing => "single source onPut",
         };
-        println!(
+        crate::stdout_println!(
             "{}: {what} to Active '{record}', setting RPRO=1",
             crate::runtime::task::thread_name_self()
         );

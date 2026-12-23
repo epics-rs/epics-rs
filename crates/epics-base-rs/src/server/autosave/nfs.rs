@@ -28,7 +28,7 @@ pub struct NfsHost {
 /// C `mountFileSystem` / `dismountFileSystem` when autosave does not
 /// manage the mount (os/Linux/osdNfs.c:118-121, :140-143).
 fn not_managed() -> i32 {
-    println!("Autosave is not configured to manage the file-system mount point.");
+    crate::stdout_println!("Autosave is not configured to manage the file-system mount point.");
     -1
 }
 

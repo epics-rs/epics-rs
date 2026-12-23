@@ -1,3 +1,4 @@
+#![warn(clippy::print_stdout)]
 #![cfg_attr(
     test,
     allow(clippy::disallowed_methods, reason = "tests may catch_unwind")

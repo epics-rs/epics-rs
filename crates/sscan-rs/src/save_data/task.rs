@@ -89,7 +89,7 @@ const STAMP_FORMAT: &str = "%b %d, %Y %H:%M:%S.%06f";
 macro_rules! debug_msg {
     ($d:expr, $($arg:tt)*) => {
         if $d <= DEBUG_SAVE_DATA_MSG.load(Ordering::Relaxed) {
-            print!($($arg)*);
+            epics_base_rs::stdout_print!($($arg)*);
         }
     };
 }
@@ -679,7 +679,7 @@ fn save_data_task(
         subs: Vec::new(),
     };
     if task.init().is_err() {
-        println!("saveData: Unable to configure saveDataTask");
+        epics_base_rs::stdout_println!("saveData: Unable to configure saveDataTask");
         let _ = done.send(());
         return;
     }
@@ -758,7 +758,10 @@ impl Task {
     /// `initSaveDataTask`.
     fn init(&mut self) -> Result<(), ()> {
         let Some(mut rf) = ReqFile::open(&self.req_file, Some(&self.req_macros)) else {
-            println!("Unable to open \"{}\". saveDataTask aborted", self.req_file);
+            epics_base_rs::stdout_println!(
+                "Unable to open \"{}\". saveDataTask aborted",
+                self.req_file
+            );
             return Err(());
         };
 
@@ -775,18 +778,18 @@ impl Task {
             .collect();
 
         if !rf.goto_section("status") {
-            println!("saveData: section [status] not found");
+            epics_base_rs::stdout_println!("saveData: section [status] not found");
             return Err(());
         }
         let (n, name) = mac_id(&mut rf, PVNAME_STRINGSZ);
         if n == 0 {
-            println!("saveData: status pv name not defined");
+            epics_base_rs::stdout_println!("saveData: status pv name not defined");
             return Err(());
         }
         let (ch, up) = self.ca.connect(&name, 0.5);
         self.save_status_ch = ch;
         if !up {
-            println!("saveData: Unable to connect {name}");
+            epics_base_rs::stdout_println!("saveData: Unable to connect {name}");
             return Err(());
         }
 
@@ -795,30 +798,30 @@ impl Task {
         self.full_pathname_ch = self.optional_pv(&mut rf, "fullPathName", "fullPathName", ".$");
 
         if !rf.goto_section("counter") {
-            println!("saveData: section [counter] not found");
+            epics_base_rs::stdout_println!("saveData: section [counter] not found");
             return Err(());
         }
         let (n, name) = mac_id(&mut rf, PVNAME_STRINGSZ);
         if n == 0 {
-            println!("saveData: counter pv name not defined");
+            epics_base_rs::stdout_println!("saveData: counter pv name not defined");
             return Err(());
         }
         // connectCounter
         let (ch, up) = self.ca.connect(&name, 0.5);
         self.counter_ch = ch;
         if !up {
-            println!("Can't connect counter {name}");
-            println!("saveData: connectCounter({name}) failed ");
+            epics_base_rs::stdout_println!("Can't connect counter {name}");
+            epics_base_rs::stdout_println!("saveData: connectCounter({name}) failed ");
             return Err(());
         }
 
         if !rf.goto_section("fileSystem") {
-            println!("saveData: section [fileSystem] not found");
+            epics_base_rs::stdout_println!("saveData: section [fileSystem] not found");
             return Err(());
         }
         let (n, name) = mac_id(&mut rf, PVNAME_STRINGSZ);
         if n == 0 {
-            println!("saveData: fileSystem pv name not defined");
+            epics_base_rs::stdout_println!("saveData: fileSystem pv name not defined");
             return Err(());
         }
         let name = format!("{name}.$");
@@ -826,35 +829,35 @@ impl Task {
             .connect_long_string(&name, true, Msg::FileSystem)
             .is_none()
         {
-            println!("saveData: connectFileSystem({name}) failed ");
+            epics_base_rs::stdout_println!("saveData: connectFileSystem({name}) failed ");
             return Err(());
         }
 
         if !rf.goto_section("subdir") {
-            println!("saveData: section [subdir] not found");
+            epics_base_rs::stdout_println!("saveData: section [subdir] not found");
             return Err(());
         }
         let (n, name) = mac_id(&mut rf, PVNAME_STRINGSZ);
         if n == 0 {
-            println!("saveData: subDir pv name not defined");
+            epics_base_rs::stdout_println!("saveData: subDir pv name not defined");
             return Err(());
         }
         let name = format!("{name}.$");
         match self.connect_long_string(&name, true, Msg::FileSubdir) {
             Some(ch) => self.file_subdir_ch = Some(ch),
             None => {
-                println!("saveData: connectSubdir({name}) failed ");
+                epics_base_rs::stdout_println!("saveData: connectSubdir({name}) failed ");
                 return Err(());
             }
         }
 
         // We can run without the basename PV.
         if !rf.goto_section("basename") {
-            println!("saveData: section [basename] not found");
+            epics_base_rs::stdout_println!("saveData: section [basename] not found");
         } else {
             let (n, name) = mac_id(&mut rf, PVNAME_STRINGSZ);
             if n == 0 {
-                println!("saveData: baseName pv name not defined");
+                epics_base_rs::stdout_println!("saveData: baseName pv name not defined");
             } else {
                 self.connect_long_string(&format!("{name}.$"), false, Msg::FileBasename);
             }
@@ -873,7 +876,9 @@ impl Task {
                 if rf.current() == Some(b',') {
                     rf.read_char();
                     let (_, hs) = mac_id(&mut rf, PVNAME_STRINGSZ);
-                    println!("saveData: handshake PV '{hs}' ignored.  Using '{name}.AWAIT'");
+                    epics_base_rs::stdout_println!(
+                        "saveData: handshake PV '{hs}' ignored.  Using '{name}.AWAIT'"
+                    );
                 }
                 let hand_shake = bounded(&format!("{name}.AWAIT"), PVNAME_STRINGSZ);
                 let auto = bounded(&format!("{name}.AAWAIT"), PVNAME_STRINGSZ);
@@ -901,11 +906,11 @@ impl Task {
         }
 
         if !rf.goto_section("realTime1D") {
-            println!("saveData: section [realTime1D] not found");
+            epics_base_rs::stdout_println!("saveData: section [realTime1D] not found");
         } else {
             let (n, name) = mac_id(&mut rf, PVNAME_STRINGSZ);
             if n == 0 {
-                println!("saveData: realTime1D pv name not defined");
+                epics_base_rs::stdout_println!("saveData: realTime1D pv name not defined");
             } else {
                 self.connect_real_time_1d(&name);
             }
@@ -924,12 +929,12 @@ impl Task {
         suffix: &str,
     ) -> Option<Chan> {
         if !rf.goto_section(section) {
-            println!("saveData: section [{section}] not found");
+            epics_base_rs::stdout_println!("saveData: section [{section}] not found");
             return None;
         }
         let (n, name) = mac_id(rf, PVNAME_STRINGSZ);
         if n == 0 {
-            println!("saveData: {what} pv name not defined");
+            epics_base_rs::stdout_println!("saveData: {what} pv name not defined");
             return None;
         }
         self.ca
@@ -949,9 +954,11 @@ impl Task {
         let (ch, up) = self.ca.connect(name, 0.5);
         if !up {
             if required {
-                println!("saveData: Unable to connect {name}\nsaveDataTask not initialized");
+                epics_base_rs::stdout_println!(
+                    "saveData: Unable to connect {name}\nsaveDataTask not initialized"
+                );
             } else {
-                println!("saveData: Unable to connect {name}");
+                epics_base_rs::stdout_println!("saveData: Unable to connect {name}");
             }
             return None;
         }
@@ -972,9 +979,11 @@ impl Task {
             Some(sub) => self.subs.push(sub),
             None => {
                 if required {
-                    println!("saveData: Can't monitor {name}\nsaveDataTask not initialized");
+                    epics_base_rs::stdout_println!(
+                        "saveData: Can't monitor {name}\nsaveDataTask not initialized"
+                    );
                 } else {
-                    println!("saveData: Can't monitor {name}");
+                    epics_base_rs::stdout_println!("saveData: Can't monitor {name}");
                 }
                 return None;
             }
@@ -986,7 +995,7 @@ impl Task {
     fn connect_real_time_1d(&mut self, name: &str) {
         let (ch, up) = self.ca.connect(name, 0.5);
         let Some(ch) = ch.filter(|_| up) else {
-            println!("saveData: Unable to connect {name}");
+            epics_base_rs::stdout_println!("saveData: Unable to connect {name}");
             return;
         };
         match self.ca.monitor(&ch, DBR_LONG, 1, DBE_DEFAULT, |s| {
@@ -996,7 +1005,7 @@ impl Task {
             ))
         }) {
             Some(sub) => self.subs.push(sub),
-            None => println!("saveData: Can't monitor {name}"),
+            None => epics_base_rs::stdout_println!("saveData: Can't monitor {name}"),
         }
     }
 
@@ -1021,7 +1030,7 @@ impl Task {
             .ca
             .pend(&chans.iter().map(Option::as_ref).collect::<Vec<_>>(), 0.5);
         if up.iter().any(|&u| !u) {
-            println!("saveData: Can't connect to some or all retry PVs");
+            epics_base_rs::stdout_println!("saveData: Can't connect to some or all retry PVs");
         }
         let [curr, max, total, wait, abandoned] =
             <[Option<Chan>; 5]>::try_from(chans).unwrap_or_else(|_| unreachable!("five names"));
@@ -1035,7 +1044,7 @@ impl Task {
                 if i >= 0 {
                     MAX_ALLOWED_RETRIES.store(i, Ordering::Relaxed);
                 }
-                println!(
+                epics_base_rs::stdout_println!(
                     "saveData:maxAllowedRetries = {}",
                     MAX_ALLOWED_RETRIES.load(Ordering::Relaxed)
                 );
@@ -1043,7 +1052,7 @@ impl Task {
             });
             match sub {
                 Some(sub) => self.subs.push(sub),
-                None => println!(
+                None => epics_base_rs::stdout_println!(
                     "saveData: Can't monitor {prefix}saveData_maxAllowedRetries.  Using default of {}",
                     MAX_ALLOWED_RETRIES.load(Ordering::Relaxed)
                 ),
@@ -1056,7 +1065,7 @@ impl Task {
                 if i >= 0 {
                     RETRY_WAIT_IN_SECS.store(i, Ordering::Relaxed);
                 }
-                println!(
+                epics_base_rs::stdout_println!(
                     "saveData:retryWaitInSecs = {}",
                     RETRY_WAIT_IN_SECS.load(Ordering::Relaxed)
                 );
@@ -1064,7 +1073,7 @@ impl Task {
             });
             match sub {
                 Some(sub) => self.subs.push(sub),
-                None => println!(
+                None => epics_base_rs::stdout_println!(
                     "saveData: Can't monitor {prefix}saveData_retryWaitInSecs.  Using default of {}",
                     RETRY_WAIT_IN_SECS.load(Ordering::Relaxed)
                 ),
@@ -1076,11 +1085,11 @@ impl Task {
     fn connect_pv(&mut self, pv: &str, desc: &str) {
         let (ch, up) = self.ca.connect(pv, 10.0);
         let Some(ch) = ch.filter(|_| up) else {
-            println!("saveData: Unable to connect to {pv}");
+            epics_base_rs::stdout_println!("saveData: Unable to connect to {pv}");
             return;
         };
         let Some(dbr_type) = ch.native_type().map(extra_dbr_type) else {
-            println!("saveData: {pv} has an unsupported type");
+            epics_base_rs::stdout_println!("saveData: {pv} has an unsupported type");
             return;
         };
         let count = if dbr_type == DBR_STRING {
@@ -1132,7 +1141,7 @@ impl Task {
             let name = bounded(&format!("{}.DESC", record_part(pv)), PVNAME_STRINGSZ);
             let (dch, up) = self.ca.connect(&name, 10.0);
             match dch.filter(|_| up) {
-                None => println!("saveData: Unable to connect to {name}"),
+                None => epics_base_rs::stdout_println!("saveData: Unable to connect to {name}"),
                 Some(dch) => {
                     // extraDescCallback
                     let node = node.clone();
@@ -1191,7 +1200,7 @@ impl Task {
             5.0,
         );
         if up.iter().any(|&u| !u) {
-            println!("saveData: Unable to connect to {}", scan.name);
+            epics_base_rs::stdout_println!("saveData: Unable to connect to {}", scan.name);
             self.disconnect_scan(c);
             return;
         }
@@ -1259,7 +1268,7 @@ impl Task {
             scan.pos[i].rxpv.clear();
         }
         if nc > 0 {
-            println!(
+            epics_base_rs::stdout_println!(
                 "saveDataTask warning: {}: {nc} positioner(s) not connected",
                 scan.name
             );
@@ -1277,7 +1286,7 @@ impl Task {
             scan.det[i].dxpv.clear();
         }
         if nc > 0 {
-            println!(
+            epics_base_rs::stdout_println!(
                 "saveDataTask warning: {}: {nc} detector(s) not connected",
                 scan.name
             );
@@ -1291,7 +1300,7 @@ impl Task {
             scan.trg[i].txpv_rec.clear();
         }
         if nc > 0 {
-            println!(
+            epics_base_rs::stdout_println!(
                 "saveDataTask warning: {}: {nc} trigger(s) not connected",
                 scan.name
             );
@@ -1300,7 +1309,7 @@ impl Task {
         // MPTS sizes the buffers.
         let mpts = c.mpts.as_ref().and_then(|ch| ca.get(ch, DBR_LONG, 1, 5.0));
         let Some(mpts) = mpts else {
-            print!(
+            epics_base_rs::stdout_print!(
                 "saveData: {}: Unable to read MPTS. Aborting connection",
                 scan.name
             );
@@ -1360,7 +1369,7 @@ impl Task {
                     true
                 }
                 None => {
-                    println!("Unable to monitor {name}");
+                    epics_base_rs::stdout_println!("Unable to monitor {name}");
                     false
                 }
             }
@@ -1384,7 +1393,7 @@ impl Task {
             return;
         }
         if c.npts.is_none() {
-            println!("Unable to monitor {name} npts field");
+            epics_base_rs::stdout_println!("Unable to monitor {name} npts field");
             return;
         }
         if !sub(
@@ -1678,18 +1687,22 @@ impl Task {
             self.curr_retries += 1;
             if self.curr_retries <= MAX_ALLOWED_RETRIES.load(Ordering::Relaxed) {
                 let wait = RETRY_WAIT_IN_SECS.load(Ordering::Relaxed);
-                println!("saveData: ...will retry in {wait} seconds");
+                epics_base_rs::stdout_println!("saveData: ...will retry in {wait} seconds");
                 self.total_retries += 1;
                 self.put_long(self.total_retries_ch.as_ref(), self.total_retries);
                 self.put_long(self.curr_retries_ch.as_ref(), self.curr_retries);
                 std::thread::sleep(Duration::from_secs(wait.max(0) as u64));
             } else {
-                println!("saveData: *******************************************");
-                println!(
+                epics_base_rs::stdout_println!(
+                    "saveData: *******************************************"
+                );
+                epics_base_rs::stdout_println!(
                     "saveData: too many retries; abandoning data from scan '{}'",
                     self.scans[scan].name
                 );
-                println!("saveData: *******************************************");
+                epics_base_rs::stdout_println!(
+                    "saveData: *******************************************"
+                );
                 self.abandoned_writes += 1;
                 self.put_long(self.abandoned_writes_ch.as_ref(), self.abandoned_writes);
                 return;
@@ -1718,9 +1731,10 @@ impl Task {
                     "(save_status inactive) nb_scan_running={}\n", self.nb_scan_running
                 );
                 if self.nb_scan_running < 0 {
-                    println!(
+                    epics_base_rs::stdout_println!(
                         "proc_scan_data({}): nb_scan_running was {}.  Set to zero.",
-                        self.scans[scan].name, self.nb_scan_running
+                        self.scans[scan].name,
+                        self.nb_scan_running
                     );
                     self.nb_scan_running = 0;
                 }
@@ -1777,7 +1791,7 @@ impl Task {
         s.nb_trg = s.trg.iter().filter(|t| t.txnv == XXNV_OK).count() as i32;
         s.cpt = 0;
         match ca.gets(&reqs, 2.0) {
-            None => println!("saveData: Unable to get all pos/rdb/det units"),
+            None => epics_base_rs::stdout_println!("saveData: Unable to get all pos/rdb/det units"),
             Some(got) => {
                 for ((kind, i), snap) in slots.into_iter().zip(got) {
                     let Some(snap) = snap else { continue };
@@ -1794,9 +1808,11 @@ impl Task {
         if self.scans[scan].first_scan {
             debug!(3, "Outermost scan\n");
             match self.counter_ch.as_ref() {
-                None => println!("saveData: unable to get scan number !!!"),
+                None => epics_base_rs::stdout_println!("saveData: unable to get scan number !!!"),
                 Some(ch) => match self.ca.get(ch, DBR_LONG, 1, 0.5) {
-                    None => println!("saveData: unable to get scan number !!!"),
+                    None => {
+                        epics_base_rs::stdout_println!("saveData: unable to get scan number !!!")
+                    }
                     Some(v) => self.scans[scan].counter = v.value.to_f64().unwrap_or(0.0) as i64,
                 },
             }
@@ -1942,7 +1958,9 @@ impl Task {
             }
         }
         let Some(got) = self.ca.gets(&reqs, 0.5) else {
-            println!("saveData:proc_scan_cpt: unable to get current detector values !!!");
+            epics_base_rs::stdout_println!(
+                "saveData:proc_scan_cpt: unable to get current detector values !!!"
+            );
             return;
         };
         let s = &mut self.scans[scan];
@@ -2414,7 +2432,7 @@ fn fetch_arrays(ca: &Ca, c: &ScanChans, s: &mut Scan) -> bool {
     for i in 0..SCAN_NBP {
         if s.pos[i].valid() {
             match &c.pxra[i] {
-                None => println!(
+                None => epics_base_rs::stdout_println!(
                     "saveData:writeScanRecCompleted: Can't get {} positioner array {i}",
                     s.name
                 ),
@@ -2429,7 +2447,7 @@ fn fetch_arrays(ca: &Ca, c: &ScanChans, s: &mut Scan) -> bool {
     for i in 0..SCAN_NBD {
         if s.det[i].dxnv == XXNV_OK && s.det[i].dxda.is_some() {
             match &c.dxda[i] {
-                None => println!(
+                None => epics_base_rs::stdout_println!(
                     "saveData:writeScanRecCompleted: Can't get {} detector array {i}",
                     s.name
                 ),
@@ -2446,7 +2464,7 @@ fn fetch_arrays(ca: &Ca, c: &ScanChans, s: &mut Scan) -> bool {
     };
     for ((pos, i), snap) in slots.into_iter().zip(got) {
         let Some(snap) = snap else {
-            println!(
+            epics_base_rs::stdout_println!(
                 "saveData:writeScanRecCompleted: ca_array_get() ({} pts) failed for scan {}, {}{i}",
                 s.bcpt,
                 s.name,

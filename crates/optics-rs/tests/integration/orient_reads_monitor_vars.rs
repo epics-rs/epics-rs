@@ -170,6 +170,16 @@ async fn boot_on(
         .unwrap()
         .0;
     let db = PvDatabase::clone(&ioc);
+    // The first pass that finds X_event disabled posts it
+    // (dbAccess.c:582-591), so orient's first loadX write would wake orient
+    // again. Take that post before orient listens.
+    for f in ["H", "K", "L", "TTH", "TH", "CHI", "PHI"] {
+        put(&db, &format!("load{f}"), 0.0).await;
+    }
+    for f in ["lambda", "energy"] {
+        let standing = f64_of(&ioc, &format!("{P}{f}")).await;
+        put(&db, &format!("load_{f}"), standing).await;
+    }
     post(&db, preset);
     let prog = start(&ioc, phi);
     (ioc, db, prog)
@@ -521,28 +531,29 @@ async fn wait_for_string(ioc: &PvDatabase, pv: &str, want: &str) {
     panic!("{pv} = {:?}, want {want:?}", string_of(ioc, pv).await);
 }
 
-/// Put the energy with the reflections posted, and wait out the passes it
-/// starts. With both matrices good, its putAll writes the angles through
-/// loadTTH, whose first disable of TTH_event posts the event
-/// (dbAccess.c:582-591), and that newAngles pass's loadH write does the same
-/// to H_event. energy_event's putBusy and each angle or HKL arm raise Busy,
-/// each putAll drops it (orient_st.st:750-780, :1153); H or K written before
-/// the third drop is overwritten, or its busy record cleared, by those passes.
-async fn set_energy(ioc: &PvDatabase, db: &PvDatabase, energy: f64) {
-    let mut busy = DbSubscription::subscribe(db, format!("{P}Busy"))
-        .await
-        .unwrap();
-    put(db, "energy", energy).await;
-    wait_for_msg(ioc, "Successful A0 calc").await;
-    let (mut raised, mut drops) = (false, 0);
-    while drops < 3 {
-        let v = task::timeout(Duration::from_secs(10), busy.recv_f64())
+/// Wait until a busy record has risen and fallen, by its monitors: a read
+/// can miss the rise.
+async fn rise_and_fall(mon: &mut DbSubscription) {
+    let mut raised = false;
+    loop {
+        let v = task::timeout(Duration::from_secs(10), mon.recv_f64())
             .await
-            .expect("the energy change's passes did not finish")
+            .expect("the busy record did not rise and fall")
             .unwrap();
-        drops += usize::from(raised && v == 0.0);
+        if raised && v == 0.0 {
+            return;
+        }
         raised = v != 0.0;
     }
+}
+
+/// Write H=4 and K=4 for one pass. orient takes two puts together only when
+/// the second is there within 20 ms (orient_st.st:104, SYNC_WAIT_SECS), and
+/// refuses the second pass's drive while the first's runs, so H is posted
+/// without its H_event and K's put wakes orient.
+async fn put_h4_k4(db: &PvDatabase) {
+    post(db, &[(format!("{P}H"), EpicsValue::Double(4.0))]);
+    put(db, "K", 4.0).await;
 }
 
 /// OMTX_Calc wakes the sequencer, the calculation reads the reflections
@@ -554,7 +565,8 @@ async fn omtx_calc_takes_the_posted_reflections() {
         return;
     }
     let (ioc, db, _orient) = boot().await;
-    set_energy(&ioc, &db, 21.657).await;
+    put(&db, "energy", 21.657).await;
+    wait_for_msg(&ioc, "Successful A0 calc").await;
     post(&db, &[(format!("{P}OMTX_Calc"), EpicsValue::Enum(1))]);
     wait_for(&ioc, &format!("{P}OMTX_Calc"), 0.0).await;
     // C kohzuIoc oracle: 0.999992 from this pair, 1 (identity) without it.
@@ -719,12 +731,13 @@ async fn rewriting_the_standing_k_drives_the_motors_again() {
         return;
     }
     let (ioc, db, _orient) = boot_sim().await;
-    set_energy(&ioc, &db, 21.657).await;
     post(&db, &[(format!("{P}motPut_Auto"), EpicsValue::Enum(1))]);
-    put(&db, "H", 4.0).await;
-    put(&db, "K", 4.0).await;
+    let mut busy = DbSubscription::subscribe(&db, format!("{P}Busy"))
+        .await
+        .unwrap();
+    put_h4_k4(&db).await;
+    rise_and_fall(&mut busy).await;
     wait_near(&ioc, "X:m:tth", 34.6923).await;
-    wait_for(&ioc, &format!("{P}waiting4Mot"), 0.0).await;
 
     post(&db, &[("X:m:tth".to_string(), EpicsValue::Double(10.0))]);
     task::sleep(Duration::from_millis(300)).await;
@@ -743,7 +756,6 @@ async fn a_finished_drive_clears_busy_and_lets_mot_get_auto_copy_a_move() {
         return;
     }
     let (ioc, db, _orient) = boot_sim().await;
-    set_energy(&ioc, &db, 21.657).await;
     post(
         &db,
         &[
@@ -751,33 +763,18 @@ async fn a_finished_drive_clears_busy_and_lets_mot_get_auto_copy_a_move() {
             (format!("{P}motGet_Auto"), EpicsValue::Enum(1)),
         ],
     );
-    let mut busy_mon = DbSubscription::subscribe(&db, format!("{P}Busy"))
+    let mut busy = DbSubscription::subscribe(&db, format!("{P}Busy"))
         .await
         .unwrap();
-    put(&db, "H", 4.0).await;
-    put(&db, "K", 4.0).await;
-    wait_near(&ioc, "X:m:tth", 34.6923).await;
+    put_h4_k4(&db).await;
     // Busy holds until the drive completes.
-    let busy = f64_of(&ioc, &format!("{P}Busy")).await;
-    assert_eq!(
-        f64_of(&ioc, "X:m:tth.DMOV").await,
-        0.0,
-        "drive already done"
-    );
-    assert_eq!(busy, 1.0);
-    // The completion's motGet_Auto copy writes loadH/loadK, the first
-    // disabled H_event/K_event pass since the client's, which posts
-    // (dbAccess.c:579-593), so orient runs newHKL and raises Busy once more
-    // (orient_st.st:750, :1103): it is idle only after that second drop.
-    let (mut raised, mut drops) = (false, 0);
-    while drops < 2 {
-        let v = task::timeout(Duration::from_secs(10), busy_mon.recv_f64())
-            .await
-            .expect("the drive and the copy's echo did not finish")
-            .unwrap();
-        drops += usize::from(raised && v == 0.0);
-        raised = v != 0.0;
-    }
+    rise_and_fall(&mut busy).await;
+    assert_eq!(f64_of(&ioc, "X:m:tth.DMOV").await, 1.0);
+    wait_near(&ioc, "X:m:tth.RBV", 34.6923).await;
+    // The completion's motGet_Auto copy writes loadK, the first disabled
+    // K_event pass since the client's, which posts (dbAccess.c:579-593), so
+    // orient runs newHKL once more (orient_st.st:750, :1103).
+    rise_and_fall(&mut busy).await;
     assert_eq!(f64_of(&ioc, &format!("{P}waiting4Mot")).await, 0.0);
     wait_near(&ioc, &format!("{P}K"), 4.0).await;
 
@@ -794,38 +791,24 @@ async fn put_all_and_the_drive_completion_clear_the_busy_records() {
         return;
     }
     let (ioc, db, _orient) = boot_sim().await;
-    set_energy(&ioc, &db, 21.657).await;
     post(&db, &[(format!("{P}motPut_Auto"), EpicsValue::Enum(1))]);
-    // K_busy is 1 only while the drive runs, which a read can miss, so
-    // take its monitors: C's 0 comes with the drive done (orient_st.st:821-889).
     let mut k_busy = DbSubscription::subscribe(&db, format!("{P}K_busy"))
         .await
         .unwrap();
-    put(&db, "H", 4.0).await;
-    put(&db, "K", 4.0).await;
-    let mut raised = false;
-    loop {
-        let v = task::timeout(Duration::from_secs(10), k_busy.recv_f64())
-            .await
-            .expect("K_busy did not rise and fall")
-            .unwrap();
-        if v != 0.0 {
-            raised = true;
-        } else if raised {
-            break;
-        }
-    }
+    // As H_event would leave it.
+    post(&db, &[(format!("{P}H_busy"), EpicsValue::Enum(1))]);
+    put_h4_k4(&db).await;
+    rise_and_fall(&mut k_busy).await;
     assert_eq!(f64_of(&ioc, "X:m:tth.DMOV").await, 1.0);
     let rbv = f64_of(&ioc, "X:m:tth.RBV").await;
     assert!((rbv - 34.6923).abs() < 1e-3, "X:m:tth.RBV = {rbv}");
-    wait_for(&ioc, &format!("{P}Busy"), 0.0).await;
-    wait_for(&ioc, &format!("{P}H_busy"), 0.0).await;
+    assert_eq!(f64_of(&ioc, &format!("{P}Busy")).await, 0.0);
+    assert_eq!(f64_of(&ioc, &format!("{P}H_busy")).await, 0.0);
 
     put(&db, "K", 4.0).await;
-    task::sleep(Duration::from_millis(300)).await;
+    rise_and_fall(&mut k_busy).await;
     assert_eq!(f64_of(&ioc, &format!("{P}waiting4Mot")).await, 0.0);
-    wait_for(&ioc, &format!("{P}K_busy"), 0.0).await;
-    wait_for(&ioc, &format!("{P}Busy"), 0.0).await;
+    assert_eq!(f64_of(&ioc, &format!("{P}Busy")).await, 0.0);
 }
 
 /// Energy goes straight to newHKL: OMTX is not recalculated from the
@@ -1038,10 +1021,8 @@ async fn a_second_drive_during_a_move_is_refused() {
         return;
     }
     let (ioc, db, _orient) = boot().await;
-    set_energy(&ioc, &db, 21.657).await;
     post(&db, &[(format!("{P}motPut_Auto"), EpicsValue::Enum(1))]);
-    put(&db, "H", 4.0).await;
-    put(&db, "K", 4.0).await;
+    put_h4_k4(&db).await;
     wait_near(&ioc, "X:m:tth", 34.6923).await;
     assert_eq!(f64_of(&ioc, "X:m:tth.DMOV").await, 0.0);
     put(&db, "H", 2.0).await;
@@ -1053,13 +1034,11 @@ async fn a_second_drive_during_a_move_is_refused() {
 /// Drive H=4, K=4 with X:m:tth's `field` put to `v` first.
 async fn drive_with_tth(field: &str, v: EpicsValue) -> (Arc<PvDatabase>, PvDatabase, Orient) {
     let (ioc, db, prog) = boot_sim().await;
-    set_energy(&ioc, &db, 21.657).await;
     db.put_record_field_from_ca("X:m:tth", field, v)
         .await
         .unwrap();
     post(&db, &[(format!("{P}motPut_Auto"), EpicsValue::Enum(1))]);
-    put(&db, "H", 4.0).await;
-    put(&db, "K", 4.0).await;
+    put_h4_k4(&db).await;
     wait_near(&ioc, &format!("{P}TTH"), 34.6923).await;
     (ioc, db, prog)
 }
@@ -1087,6 +1066,7 @@ async fn a_drive_on_a_stopped_motor_waits_for_go() {
         return;
     }
     let (ioc, db, _orient) = drive_with_tth("SPMG", EpicsValue::Enum(0)).await;
+    wait_for(&ioc, &format!("{P}waiting4motTTH"), 1.0).await;
     task::sleep(Duration::from_secs(1)).await;
     assert_eq!(f64_of(&ioc, &format!("{P}waiting4motTTH")).await, 1.0);
     assert_eq!(f64_of(&ioc, &format!("{P}Busy")).await, 1.0);

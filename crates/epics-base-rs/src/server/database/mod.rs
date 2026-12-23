@@ -916,7 +916,7 @@ struct PvDatabaseInner {
     /// [`PvDatabase::insert_simple_pv`] / [`PvDatabase::remove_simple_pv_if`]: a
     /// simple PV spelled `REC.FLD` shadows that field, so a cached link
     /// address must not outlive one appearing.
-    simple_pvs_revision: std::sync::atomic::AtomicU64,
+    simple_pvs_revision: NameRevision,
     /// Simple PVs removed so far, counted under the `simple_pvs` lock: who
     /// misses a PV there reads a count that has it.
     simple_pvs_removed: std::sync::atomic::AtomicU64,
@@ -1182,7 +1182,7 @@ struct PvDatabaseInner {
     /// Moved by every attribute name [`Self::record_attributes`] gains, after
     /// the snapshot naming it is published: an attribute answers a field
     /// name, so it is part of the link name revision.
-    record_attribute_names_revision: std::sync::atomic::AtomicU64,
+    record_attribute_names_revision: NameRevision,
     /// Subroutine functions by name, retained at runtime so the processing
     /// path can re-resolve an aSub's subroutine when its name changes
     /// (C `aSubRecord.c::fetch_values` `registryFunctionFind`, LFLG=READ /
@@ -1261,6 +1261,22 @@ pub(super) fn map_read_held() -> bool {
     MAP_READ_DEPTH.with(|d| d.get() > 0)
 }
 
+/// A part of [`PvDatabase::name_revision`]. A name that leads elsewhere leads
+/// to another `ASG`, so the access checks kept by name end with every move.
+#[derive(Default)]
+struct NameRevision(std::sync::atomic::AtomicU64);
+
+impl NameRevision {
+    fn moved(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Release);
+        crate::server::access_security::end_kept_checks();
+    }
+
+    fn get(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// A reader-writer lock whose readers never queue behind a waiting writer.
 ///
 /// The records map and the alias table are read from inside a record's lock
@@ -1288,14 +1304,14 @@ pub(crate) struct RecursiveReadLock<T> {
     /// may have changed since it last looked — what a cached link target
     /// ([`crate::server::record::record_instance::LinkTargetResolver`])
     /// checks instead of re-resolving a name every cycle.
-    revision: std::sync::atomic::AtomicU64,
+    revision: NameRevision,
 }
 
 impl<T> RecursiveReadLock<T> {
     pub(crate) fn new(value: T) -> Self {
         Self {
             lock: parking_lot::RwLock::new(value),
-            revision: std::sync::atomic::AtomicU64::new(0),
+            revision: NameRevision::default(),
         }
     }
 
@@ -1310,13 +1326,12 @@ impl<T> RecursiveReadLock<T> {
     /// or waited for this write to finish.
     pub(crate) fn write(&self) -> parking_lot::RwLockWriteGuard<'_, T> {
         let guard = self.lock.write();
-        self.revision
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.revision.moved();
         guard
     }
 
     pub(crate) fn revision(&self) -> u64 {
-        self.revision.load(std::sync::atomic::Ordering::Acquire)
+        self.revision.get()
     }
 }
 
@@ -1812,7 +1827,7 @@ impl PvDatabase {
                         HashMap::new(),
                         crate::runtime::sync::CMutex::PvdBucket,
                     ),
-                    simple_pvs_revision: std::sync::atomic::AtomicU64::new(0),
+                    simple_pvs_revision: NameRevision::default(),
                     simple_pvs_removed: std::sync::atomic::AtomicU64::new(0),
                     pv_destroyed_tx: tokio::sync::broadcast::channel(16).0,
                     opening_watches: Default::default(),
@@ -1852,7 +1867,7 @@ impl PvDatabase {
                     record_attributes: ArcSwap::from_pointee(RecordAttributes::new()),
                     record_attributes_write:
                         crate::runtime::sync::UnlistedPriorityInheritanceMutex::new(()),
-                    record_attribute_names_revision: std::sync::atomic::AtomicU64::new(0),
+                    record_attribute_names_revision: NameRevision::default(),
                     subroutine_registry: ArcSwap::from_pointee(HashMap::new()),
                     device_support_resolver: ArcSwapOption::empty(),
                     breaktable_registry: SnapshotCell::new(
@@ -1916,9 +1931,7 @@ impl PvDatabase {
         if created {
             // After the store: a link resolved under the old revision may have
             // missed the name, never one resolved under the new.
-            self.inner
-                .record_attribute_names_revision
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.inner.record_attribute_names_revision.moved();
         }
         Ok(())
     }
@@ -2751,9 +2764,7 @@ impl PvDatabase {
     /// cross-namespace deadlock).
     fn insert_simple_pv(&self, name: RecordName, pv: Arc<ProcessVariable>) {
         self.inner.simple_pvs.lock().insert(name, pv);
-        self.inner
-            .simple_pvs_revision
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.inner.simple_pvs_revision.moved();
     }
 
     fn simple_pvs_removed(&self) -> u64 {
@@ -2763,9 +2774,7 @@ impl PvDatabase {
     }
 
     pub(crate) fn simple_pvs_revision(&self) -> u64 {
-        self.inner
-            .simple_pvs_revision
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.inner.simple_pvs_revision.get()
     }
 
     pub async fn add_pv(&self, name: impl AsRef<[u8]>, initial: EpicsValue) -> CaResult<()> {
@@ -2909,9 +2918,7 @@ impl PvDatabase {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 pvs.remove(name);
             }
-            self.inner
-                .simple_pvs_revision
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.inner.simple_pvs_revision.moved();
         });
         Some(pv)
     }
@@ -4348,10 +4355,7 @@ impl PvDatabase {
         self.inner.records.revision()
             + self.inner.aliases.revision()
             + self.simple_pvs_revision()
-            + self
-                .inner
-                .record_attribute_names_revision
-                .load(std::sync::atomic::Ordering::Acquire)
+            + self.inner.record_attribute_names_revision.get()
     }
 
     /// Resolve an alias to its target record name, or `None` when the

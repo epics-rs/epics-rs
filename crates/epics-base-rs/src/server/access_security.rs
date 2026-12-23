@@ -156,9 +156,9 @@ impl AccessChecked {
 }
 
 /// What a check's result depends on besides its key: the gate's
-/// `acl_version`, the ASG-field-change generation ([`asg_change_generation`]
-/// — the resolver reads `record.ASG`, and the `INP*` watcher bumps it after
-/// publishing a state), and which phase of the cell it read (so a cell swap
+/// `acl_version`, the ASG-change generation ([`asg_change_generation`]
+/// — the resolver reads the `ASG` of the record the name leads to, and the
+/// `INP*` watcher bumps it after publishing a state), and which phase of the cell it read (so a cell swap
 /// that forgot to bump the version still differs), 0 with no cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PolicyStamp {
@@ -3530,7 +3530,7 @@ fn asg_change_broadcast() -> &'static tokio::sync::broadcast::Sender<()> {
     })
 }
 
-/// Monotonic count of ASG-field changes, for pull-style consumers
+/// Monotonic count of ASG changes, for pull-style consumers
 /// (see [`asg_change_generation`]) that cannot hold a broadcast
 /// receiver — e.g. a sync access-check cache that must know whether
 /// a cached (channel → ASG) resolution is still current.
@@ -3542,14 +3542,21 @@ static ASG_CHANGE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// wire re-eval is coarse and one missed beat is recovered by the
 /// downstream `oldaccess != access` filter).
 pub fn notify_asg_field_changed() {
-    ASG_CHANGE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+    end_kept_checks();
     let _ = asg_change_broadcast().send(());
 }
 
-/// Current ASG-field-change generation. A consumer that caches
-/// anything derived from a record's `ASG` field snapshots this before
-/// resolving and treats its entry as stale once the value moves —
-/// the pull-side counterpart of [`subscribe_asg_changes`]. C's
+/// Moves [`asg_change_generation`] and wakes no server: for a change that
+/// gives a name another `ASG` and leaves every open channel's as it was.
+pub(crate) fn end_kept_checks() {
+    ASG_CHANGE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// Current ASG-change generation: it moves with every
+/// [`notify_asg_field_changed`] and with every name a database gains or
+/// loses. A consumer that caches anything derived from the `ASG` a name
+/// leads to snapshots this before resolving and treats its entry as stale
+/// once the value moves — the pull side of [`subscribe_asg_changes`]. C's
 /// equivalent invalidation is `asChangeGroup` re-running
 /// `asComputePvt` for every `ASGCLIENT` on `dbPut record.ASG`.
 pub fn asg_change_generation() -> u64 {

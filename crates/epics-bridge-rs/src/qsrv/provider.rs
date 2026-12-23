@@ -162,8 +162,8 @@ pub struct AcfAccessControl {
     /// channel object is rebuilt per operation, so the computed
     /// (level, trap) is cached here on the policy owner instead, keyed by
     /// (channel, full credential identity). Invalidation is by
-    /// generation: both an ACF (re)load (`AcfCell::store`) and a `dbPut
-    /// record.ASG` move
+    /// generation: an ACF (re)load (`AcfCell::store`), a `dbPut
+    /// record.ASG` and a name the database gains or loses move
     /// [`asg_change_generation`](epics_base_rs::server::access_security::asg_change_generation)
     /// which every entry
     /// snapshots. The rule walk here never evaluates CALC against live
@@ -277,10 +277,9 @@ impl AcfAccessControl {
     /// evaluates the wrong access group, which for a record in a read-only
     /// group means granting a write the ACF denies.
     /// The third element is whether the channel resolved to a known
-    /// record. Only a known-record resolution may be cached: an unknown
-    /// name's `DEFAULT` fallback would otherwise keep serving `DEFAULT`
-    /// after the record appears (post-init `dbLoadRecords`), with no
-    /// ASG-field put to move the invalidation generation.
+    /// record. Only a known-record resolution is cached: a client can ask
+    /// for any number of unknown names, and each would take a place of
+    /// [`GRANT_CACHE_CAP`] from a record.
     async fn resolve_asg_and_asl(&self, channel: &[u8]) -> (String, u8, bool) {
         let cn = epics_base_rs::server::database::filters::parse_channel_name(channel);
         if let Some(rec) = self.db.get_record(&cn.record) {

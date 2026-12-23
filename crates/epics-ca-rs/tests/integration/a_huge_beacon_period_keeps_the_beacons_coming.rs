@@ -44,11 +44,15 @@ fn beacon_sink() -> UdpSocket {
 fn two_beacons_arrive(sink: &UdpSocket, tcp_port: u16) {
     let mut buf = [0u8; 64];
     for nth in 1..=2 {
-        let n = sink
-            .recv(&mut buf)
-            .unwrap_or_else(|e| panic!("beacon {nth} did not arrive: {e}"));
-        let hdr = CaHeader::from_bytes(&buf[..n]).unwrap();
-        assert_eq!((hdr.cmmd, hdr.count), (CA_PROTO_RSRV_IS_UP, tcp_port));
+        loop {
+            let n = sink
+                .recv(&mut buf)
+                .unwrap_or_else(|e| panic!("beacon {nth} did not arrive: {e}"));
+            let hdr = CaHeader::from_bytes(&buf[..n]).unwrap();
+            if (hdr.cmmd, hdr.count) == (CA_PROTO_RSRV_IS_UP, tcp_port) {
+                break;
+            }
+        }
     }
 }
 

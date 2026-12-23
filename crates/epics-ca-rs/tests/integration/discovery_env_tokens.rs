@@ -9,6 +9,8 @@ use std::process::Stdio;
 
 use fact_budget::FACT_BUDGET;
 
+use crate::cli_env_port_diagnostics::next_search;
+
 #[test]
 fn an_mdns_token_warns_once_and_leaves_the_others_in_force() {
     let listed = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -23,14 +25,12 @@ fn an_mdns_token_warns_once_and_leaves_the_others_in_force() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("run caget-rs");
-    let mut datagram = [0; 2048];
-    let searched = listed.recv(&mut datagram);
+    let searched = next_search(&listed, "DISC:TOKENS");
     caget.kill().unwrap();
     let out = caget.wait_with_output().unwrap();
 
     let stderr = String::from_utf8_lossy(&out.stderr);
-    let search = &datagram[..searched.unwrap_or_else(|e| panic!("no SEARCH: {e}; {stderr}"))];
-    assert!(search.windows(11).any(|w| w == b"DISC:TOKENS"));
+    searched.unwrap_or_else(|e| panic!("no SEARCH: {e}; {stderr}"));
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
     for told in [
         "\"mdns\"",

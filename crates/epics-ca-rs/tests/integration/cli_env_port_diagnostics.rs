@@ -62,12 +62,14 @@ fn caget_stderr(var: &str, value: &str) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-/// The next datagram at `sock` that searches for [`PV`].
-fn next_search(sock: &UdpSocket) -> std::io::Result<()> {
+/// The next datagram at `sock` that searches for `pv`. Others come too: a
+/// server of another test still sends its beacons to a port `sock` got after
+/// that test's sink.
+pub(crate) fn next_search(sock: &UdpSocket, pv: &str) -> std::io::Result<()> {
     let mut buf = [0u8; 1024];
     loop {
         let n = sock.recv(&mut buf)?;
-        if buf[..n].windows(PV.len()).any(|w| w == PV.as_bytes()) {
+        if buf[..n].windows(pv.len()).any(|w| w == pv.as_bytes()) {
             return Ok(());
         }
     }
@@ -95,7 +97,7 @@ fn caget_until_searched(
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn caget-rs");
-    let seen = (0..searches).try_for_each(|_| next_search(probe));
+    let seen = (0..searches).try_for_each(|_| next_search(probe, PV));
     caget.kill().expect("end caget-rs");
     let out = caget.wait_with_output().expect("collect caget-rs");
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -234,7 +236,7 @@ fn rejected_values_do_not_reach_the_probe_port() {
     );
     rejected.set_nonblocking(true).unwrap();
     assert!(
-        next_search(&rejected).is_err(),
+        next_search(&rejected, PV).is_err(),
         "EPICS_CA_SERVER_PORT={port} must not address the SEARCH to the rejected port"
     );
 }

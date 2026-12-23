@@ -13,6 +13,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use fact_budget::FACT_BUDGET;
 
+const PV: &str = "NOBODY:SERVES:THIS";
+
 struct Registry {
     scan: Vec<SocketAddr>,
     live: Mutex<Option<UnboundedReceiver<DiscoveryEvent>>>,
@@ -31,12 +33,18 @@ impl Backend for Registry {
 
 /// The next SEARCH `client` sends to `server`.
 async fn searched(server: &UdpSocket, name: &str) {
-    let mut datagram = [0u8; 2048];
-    let search = server.recv(&mut datagram);
+    let search = async {
+        let mut datagram = [0u8; 2048];
+        loop {
+            let n = server.recv(&mut datagram).await.unwrap();
+            if datagram[..n].windows(PV.len()).any(|w| w == PV.as_bytes()) {
+                return;
+            }
+        }
+    };
     tokio::time::timeout(FACT_BUDGET, search)
         .await
-        .unwrap_or_else(|_| panic!("no SEARCH reached {name}"))
-        .unwrap();
+        .unwrap_or_else(|_| panic!("no SEARCH reached {name}"));
 }
 
 #[epics_macros_rs::epics_test]
@@ -74,7 +82,7 @@ async fn a_discovery_removal_keeps_the_operators_address() {
     })
     .await
     .unwrap();
-    let _channel = client.create_channel("NOBODY:SERVES:THIS");
+    let _channel = client.create_channel(PV);
     searched(&named, "the operator's address").await;
 
     let instance = || "ioc".to_string();

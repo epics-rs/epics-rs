@@ -30,6 +30,10 @@ use c_ca_tools::{LineCollector, Reaped};
 use std::net::UdpSocket;
 use std::process::Stdio;
 
+use crate::cli_env_port_diagnostics::next_search;
+
+const PV: &str = "R15-17:NO-SUCH-PV";
+
 /// stderr of `caget-rs` for a PV that does not exist, up to its first SEARCH:
 /// the client resolves both variables before it sends one, the search period
 /// in a task of its own.
@@ -40,7 +44,7 @@ fn caget_stderr(var: &str, value: &str) -> String {
         .unwrap();
     let wait = fact_budget::FACT_BUDGET.as_secs().to_string();
     let mut caget = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
-        .args(["-w", &wait, "R15-17:NO-SUCH-PV"])
+        .args(["-w", &wait, PV])
         .env(var, value)
         // Keep the run off any real network: no broadcast, no name server.
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
@@ -51,7 +55,7 @@ fn caget_stderr(var: &str, value: &str) -> String {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn caget-rs");
-    let search = searched.recv(&mut [0; 2048]);
+    let search = next_search(&searched, PV);
     caget.kill().unwrap();
     let out = caget.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();

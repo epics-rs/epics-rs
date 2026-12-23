@@ -51,7 +51,7 @@ async fn child_task() {
             .await,
     );
     let task = mgr.clone().start(db);
-    // The parent kills this child once it has read enough.
+    // not-a-wait: the parent kills this child once it has read enough.
     epics_base_rs::runtime::task::sleep(fact_budget::FACT_BUDGET).await;
     mgr.shutdown();
     drop(task);

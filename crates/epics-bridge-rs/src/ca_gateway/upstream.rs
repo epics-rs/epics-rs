@@ -69,7 +69,8 @@ use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::AlarmAck;
 use epics_base_rs::server::snapshot::{DbrClass, EnumInfo, Snapshot};
 use epics_base_rs::types::{
-    DBR_PUT_ACKS, DBR_PUT_ACKT, DbFieldType, EpicsValue, PvString, RecordName, native_type_for_dbr,
+    DBR_PUT_ACKS, DBR_PUT_ACKT, DBR_STRING, DbFieldType, EpicsValue, PvString, RecordName,
+    native_type_for_dbr,
 };
 use epics_ca_rs::client::{
     AccessRights, CaChannel, CaClient, ConnectionEvent, MonitorHandle, ReqCount,
@@ -170,6 +171,17 @@ fn channel_placeholder(channel: &CaChannel) -> EpicsValue {
 /// the autosized monitor event, `NORD` elements long.
 fn channel_elements(channel: &CaChannel) -> u32 {
     channel.element_count().unwrap_or(0)
+}
+
+/// Whether the value, or an array's first element, is shown with digits.
+#[cfg(tokio_backend)]
+fn is_number(value: &EpicsValue) -> bool {
+    let first = value.first_element();
+    first
+        .as_ref()
+        .unwrap_or(value)
+        .to_f64()
+        .is_some_and(f64::is_finite)
 }
 
 /// The no-cache read a life starts from, at connect and at every revival:
@@ -604,19 +616,21 @@ enum Wait {
     Log,
     Retry,
     Wants,
+    Precision,
     ValueHold,
     PropertyHold,
 }
 
 #[cfg(tokio_backend)]
 impl Wait {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Connection,
         Self::Value,
         Self::Property,
         Self::Log,
         Self::Retry,
         Self::Wants,
+        Self::Precision,
         Self::ValueHold,
         Self::PropertyHold,
     ];
@@ -867,8 +881,27 @@ enum Input {
     Log(Option<CaResult<Snapshot>>, bool),
     Retry,
     WantsChanged,
+    /// The answer [`ZeroPrecision::Asked`] waits for.
+    Precision(CaResult<Snapshot>),
     ValueReleased,
     PropertyReleased,
+}
+
+/// What is known, in a life, of a real upstream gives precision 0: that is a
+/// record's PREC of 0, but also a field without a precision, which an IOC
+/// shows as a `DBR_STRING` with 6 digits.
+#[cfg(tokio_backend)]
+enum ZeroPrecision {
+    /// Nothing: the next metadata with a precision of 0 asks.
+    Unknown,
+    /// Upstream was asked for the value as a `DBR_STRING`; whether a value
+    /// that is a number came since.
+    Asked(Armed<CaResult<Snapshot>>, bool),
+    /// It was no number, such as a NaN, and showed no digits: the next value
+    /// that is one asks.
+    NoNumber,
+    /// [`PvTask::precision_seeded`] is this life's.
+    Known,
 }
 
 /// One registration of the shadow PV: C `gatePvData` between `life()` and
@@ -1440,6 +1473,10 @@ struct PvTask {
     /// the shadow PV stores: a log monitor's event and a property monitor's
     /// store them past them.
     alarm_in_step: bool,
+    zero_precision: ZeroPrecision,
+    /// Whether the PV shows a real without a precision: like the metadata it
+    /// goes with, the last life's until upstream says otherwise.
+    precision_seeded: bool,
     /// Life 0's initial property event has yet to pass: C's ignored first
     /// propEvent (`prop_get_state`, gatePv.cc:203, 1564-1568), which C can
     /// ignore because the getCB just before propMonitor() (gatePv.cc:1702-1705)
@@ -1522,6 +1559,7 @@ impl PvTask {
                 Input::Log(result, first) => self.log_event(result, first).await,
                 Input::Retry => Box::pin(self.retry()).await,
                 Input::WantsChanged => Box::pin(self.follow_wants()).await,
+                Input::Precision(answer) => self.precision_answered(answer),
                 Input::ValueReleased => self.value.hold = Hold::default(),
                 Input::PropertyReleased => self.property.hold = Hold::default(),
             }
@@ -1548,6 +1586,11 @@ impl PvTask {
             if let Poll::Ready((events, event)) = connection.poll(due, Wait::Connection) {
                 connection.set(next_connection(events));
                 return Poll::Ready(Input::Connection(event));
+            }
+            if let ZeroPrecision::Asked(answer, _) = &mut self.zero_precision
+                && let Poll::Ready(answer) = answer.poll(due, Wait::Precision)
+            {
+                return Poll::Ready(Input::Precision(answer));
             }
             if !*arrived && let Some(input) = self.next_arrived(due) {
                 *arrived = true;
@@ -1657,6 +1700,7 @@ impl PvTask {
         self.entry.write().await.death();
         self.shadow.withdraw(&self.db);
         self.retired = self.life.die();
+        self.zero_precision = ZeroPrecision::Unknown;
         for monitor in Monitor::ALL {
             self.follower(monitor).end_life();
         }
@@ -1704,12 +1748,19 @@ impl PvTask {
         if !matches!(self.life, ShadowLife::Registered(..)) {
             return;
         }
+        let deadline = epics_base_rs::runtime::task::deadline_from_now(self.ctrl_timeout);
         let ctrl = Self::ctrl_get(self.ctrl_timeout, channel).await;
         let Some(pv) = self.life.shadow().cloned() else {
             return;
         };
         if let Some(snap) = &ctrl {
-            pv.set_metadata(ctrl_metadata(snap));
+            self.take_metadata(&pv, snap);
+        }
+        if let ZeroPrecision::Asked(answer, _) = &mut self.zero_precision {
+            let answer = std::future::poll_fn(|cx| answer.future.poll(cx));
+            if let Ok(answer) = epics_base_rs::runtime::task::timeout_at(deadline, answer).await {
+                self.precision_answered(answer);
+            }
         }
         if self.cached {
             self.life.arm();
@@ -1735,6 +1786,75 @@ impl PvTask {
             .get_with_metadata(DbrClass::Ctrl, ctrl_timeout)
             .await
             .ok()
+    }
+
+    /// C `setPvData`: `pv` serves the metadata `snap` carries.
+    fn take_metadata(&mut self, pv: &ProcessVariable, snap: &Snapshot) {
+        let real = matches!(
+            snap.value.db_field_type(),
+            DbFieldType::Float | DbFieldType::Double
+        );
+        match snap.display.as_ref().filter(|_| real).map(|d| d.precision) {
+            Some(0) if matches!(self.zero_precision, ZeroPrecision::Unknown) => {
+                self.ask_precision();
+            }
+            Some(0) | None => {}
+            Some(_) => {
+                self.zero_precision = ZeroPrecision::Known;
+                self.precision_seeded = false;
+            }
+        }
+        pv.set_metadata_seeded(ctrl_metadata(snap), self.precision_seeded);
+    }
+
+    fn ask_precision(&mut self) {
+        let channel = self.channel.clone();
+        let answer = Armed::new(async move {
+            let channel = channel.upgrade().ok_or(CaError::Shutdown)?;
+            let answer = channel.get_with_completion(DBR_STRING, 1).await?;
+            drop(channel);
+            answer.await
+        });
+        self.zero_precision = ZeroPrecision::Asked(answer, false);
+    }
+
+    /// Any digits behind the point are those of a field without a precision,
+    /// whose number depends on the value (`cvtDoubleToString`).
+    fn precision_answered(&mut self, answer: CaResult<Snapshot>) {
+        let number_since = matches!(self.zero_precision, ZeroPrecision::Asked(_, true));
+        let Ok(EpicsValue::String(text)) = answer.map(|answer| answer.value) else {
+            self.zero_precision = ZeroPrecision::Unknown;
+            return;
+        };
+        let text = text.as_bytes();
+        if !text.iter().any(u8::is_ascii_digit) {
+            self.zero_precision = ZeroPrecision::NoNumber;
+            if number_since {
+                self.ask_precision();
+            }
+            return;
+        }
+        self.zero_precision = ZeroPrecision::Known;
+        let seeded = text.contains(&b'.');
+        if std::mem::replace(&mut self.precision_seeded, seeded) == seeded {
+            return;
+        }
+        if let Some(pv) = self.life.shadow().cloned() {
+            pv.set_metadata_seeded(pv.metadata(), seeded);
+            self.post_stored(&pv);
+        }
+    }
+
+    /// Post the stored value again, as the metadata that came late shows it.
+    /// While the value monitor has yet to feed the PV that value may be old,
+    /// and the monitor's first event posts instead.
+    fn post_stored(&mut self, pv: &ProcessVariable) -> bool {
+        self.alarm_in_step = self.value.fed();
+        if self.alarm_in_step {
+            let post = EventMask::VALUE | EventMask::ALARM | EventMask::PROPERTY;
+            pv.post_snapshot(pv.snapshot(), post);
+        }
+        self.alarm_in_step
     }
 
     fn follower(&mut self, monitor: Monitor) -> &mut Follower {
@@ -2031,24 +2151,18 @@ impl PvTask {
             );
             return;
         };
-        let now = ctrl_metadata(&event);
-        let missed = (initial || first) && !same_metadata(&pv.metadata(), &now);
+        let held = (initial || first).then(|| pv.metadata());
+        self.take_metadata(&pv, &event);
+        let missed = held.is_some_and(|held| !same_metadata(&held, &pv.metadata()));
         if initial && !missed {
             return;
         }
-        pv.set_metadata(now);
-        if missed && self.value.fed() {
-            pv.post_snapshot(
-                pv.snapshot(),
-                EventMask::VALUE | EventMask::ALARM | EventMask::PROPERTY,
-            );
-            self.alarm_in_step = true;
+        if missed && self.post_stored(&pv) {
             return;
         }
         // The post moves the `DBE_LOG | DBE_PROPERTY` monitors to the event,
         // whose time is undefined, while the store keeps its own.
         let held = same_reading(&pv.snapshot(), &event);
-        self.alarm_in_step &= !missed;
         pv.post_property(event).await;
         self.step_log(self.log_in_step && (held || self.open().log_property == 0));
     }
@@ -2059,13 +2173,18 @@ impl PvTask {
     /// property event's metadata goes in first (`setPvData`,
     /// gatePv.cc:1580). On a ready life the event comes back to post.
     fn offer(&mut self, snapshot: Snapshot, property: bool) -> Option<Snapshot> {
+        match &mut self.zero_precision {
+            ZeroPrecision::Asked(_, number_since) => *number_since |= is_number(&snapshot.value),
+            ZeroPrecision::NoNumber if is_number(&snapshot.value) => self.ask_precision(),
+            _ => {}
+        }
         match self.life {
             ShadowLife::Alive(..) => Some(snapshot),
             ShadowLife::Registered(..) | ShadowLife::Dead(_) => None,
             ShadowLife::Pending(..) => {
                 if let Some(pv) = self.life.shadow().cloned() {
                     if property {
-                        pv.set_metadata(ctrl_metadata(&snapshot));
+                        self.take_metadata(&pv, &snapshot);
                     }
                     self.make_ready(&pv, snapshot);
                 }
@@ -3332,6 +3451,8 @@ impl UpstreamManager {
             log: Follower::unwanted(),
             log_in_step: true,
             alarm_in_step: true,
+            zero_precision: ZeroPrecision::Unknown,
+            precision_seeded: false,
             initial_property: true,
             wants,
             reactor: self.reactor.clone(),
@@ -8150,6 +8271,8 @@ ASG(NewGroup) {
             log: Follower::unwanted(),
             log_in_step: true,
             alarm_in_step: true,
+            zero_precision: ZeroPrecision::Unknown,
+            precision_seeded: false,
             initial_property: true,
             wants: None,
             reactor: epics_base_rs::runtime::task::Reactor::current()
@@ -13271,7 +13394,9 @@ ASG(NewGroup) {
         mgr: UpstreamManager,
         /// To the IOC, to the gateway.
         circuits: [raw_ca::Circuit; 2],
-        channels: HashMap<String, [u32; 2]>,
+        /// The client's id of each, and the servers'.
+        channels: HashMap<String, (u32, [u32; 2])>,
+        opened: u32,
     }
 
     /// The types a value is asked for as a string, and where the text is in
@@ -13310,6 +13435,7 @@ ASG(NewGroup) {
                 mgr,
                 circuits,
                 channels: HashMap::new(),
+                opened: 0,
             }
         }
 
@@ -13321,15 +13447,24 @@ ASG(NewGroup) {
             subscribed.await.expect("the IOC connects");
             let pv = self.db.find_pv(name).expect("a shadow PV");
             until("the PV is ready", || !pv.is_pending()).await;
-            let cid = self.channels.len() as u32;
+            self.channel(name);
+        }
+
+        fn channel(&mut self, name: &str) {
+            self.opened += 1;
+            let cid = self.opened;
             let sids = tokio::task::block_in_place(|| {
                 let circuits = self.circuits.each_mut();
                 circuits.map(|circuit| raw_ca::create_channel(circuit, cid, name))
             });
-            self.channels.insert(name.into(), sids);
+            self.channels.insert(name.into(), (cid, sids));
         }
 
         async fn put(&self, name: &str, value: EpicsValue) {
+            if self.ioc.find_pv(name).is_some() {
+                let put = self.ioc.put_pv_and_post(name, value);
+                return put.await.expect("the IOC takes it");
+            }
             let (record, field) = name.split_once('.').unwrap_or((name, "VAL"));
             let put = self.ioc.put_record_field_from_ca(record, field, value);
             put.await.expect("the IOC takes it");
@@ -13339,7 +13474,7 @@ ASG(NewGroup) {
         /// `name` as each string type, which is one text whatever the type.
         fn get(&mut self, name: &str, count: u16) -> [Vec<String>; 2] {
             use epics_ca_rs::protocol::{CA_PROTO_READ_NOTIFY, CaHeader};
-            let sids = self.channels[name];
+            let (_, sids) = self.channels[name];
             self.both(name, |circuit, server, (dbr, text)| {
                 let mut read = CaHeader::new(CA_PROTO_READ_NOTIFY);
                 (read.data_type, read.count, read.cid) = (dbr, count, sids[server]);
@@ -13348,13 +13483,16 @@ ASG(NewGroup) {
             })
         }
 
-        /// Monitor `count` elements of `name` as each string type.
+        /// Monitor `count` elements of `name` as each string type, for its
+        /// value and its metadata.
         fn monitor(&mut self, name: &str, count: u16) {
-            use epics_ca_rs::protocol::DBE_VALUE;
-            let sids = self.channels[name];
+            use epics_ca_rs::protocol::{DBE_PROPERTY, DBE_VALUE};
+            let mask = DBE_VALUE | DBE_PROPERTY;
+            let (cid, sids) = self.channels[name];
             for (circuit, sid) in self.circuits.iter_mut().zip(sids) {
                 for (dbr, _) in STRING_TYPES {
-                    let mut add = raw_ca::event_add_frame_with_mask(sid, dbr.into(), DBE_VALUE);
+                    let id = cid << 8 | u32::from(dbr);
+                    let mut add = raw_ca::event_add_frame_with_mask(sid, id, mask);
                     add[4..6].copy_from_slice(&dbr.to_be_bytes());
                     add[6..8].copy_from_slice(&count.to_be_bytes());
                     circuit.send(&add);
@@ -13364,12 +13502,29 @@ ASG(NewGroup) {
 
         /// The next event of each of `name`'s monitors, as [`Self::get`].
         fn event(&mut self, name: &str) -> [Vec<String>; 2] {
-            use epics_ca_rs::protocol::CA_PROTO_EVENT_ADD;
+            let (cid, _) = self.channels[name];
             self.both(name, |circuit, _, (dbr, text)| {
-                let event = circuit.expect(CA_PROTO_EVENT_ADD, name);
+                let event = event_of(circuit, cid, name);
                 assert_eq!(event[4..6], dbr.to_be_bytes(), "{name}: one event each");
                 texts(&event, text)
             })
+        }
+
+        /// Take the events of `name`'s monitors on `server` until each type's
+        /// last is `text`.
+        fn comes_to(&mut self, server: usize, name: &str, text: &str) {
+            let (cid, _) = self.channels[name];
+            let mut there = [false; STRING_TYPES.len()];
+            while there != [true; STRING_TYPES.len()] {
+                let circuit = &mut self.circuits[server];
+                let what = format!("{name}, server {server}, to come to {text}");
+                let event = tokio::task::block_in_place(|| event_of(circuit, cid, &what));
+                let class = STRING_TYPES
+                    .iter()
+                    .position(|(dbr, _)| dbr.to_be_bytes() == event[4..6]);
+                let class = class.expect("a string type");
+                there[class] = texts(&event, STRING_TYPES[class].1)[0] == text;
+            }
         }
 
         fn both(
@@ -13388,6 +13543,20 @@ ASG(NewGroup) {
                     plain
                 })
             })
+        }
+    }
+
+    /// The next event of a monitor of the channel `cid`. A value whose digits
+    /// arrive late is posted again with them, so events of a channel that has
+    /// shown all it is asked for can still come.
+    #[cfg(tokio_backend)]
+    fn event_of(circuit: &mut raw_ca::Circuit, cid: u32, what: &str) -> Vec<u8> {
+        loop {
+            let event = circuit.expect(epics_ca_rs::protocol::CA_PROTO_EVENT_ADD, what);
+            let id = u32::from_be_bytes([event[12], event[13], event[14], event[15]]);
+            if id >> 8 == cid {
+                return event;
+            }
         }
     }
 
@@ -13474,6 +13643,431 @@ ASG(NewGroup) {
                 assert_eq!(beside.get(name, 1), expected, "a get of {name} = {number}");
             }
         }
+        beside.mgr.shutdown().await;
+    }
+
+    /// A real is shown with the digits the IOC gives it: those of its record's
+    /// PREC, 0 among them, and 6 for a field without a precision, which a
+    /// control type gives precision 0 too.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_real_is_shown_with_the_digits_the_ioc_gives_it() {
+        let Some(ports) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
+            return;
+        };
+        let records = r#"
+            record(ai, "D:0") {}
+            record(ai, "D:big0") {}
+            record(ai, "D:huge0") {}
+            record(ai, "D:2") { field(PREC, "2") }
+            record(ai, "D:15") { field(PREC, "15") }
+            record(bo, "D:bo") {}
+            record(bi, "D:bi") {}
+            record(longin, "D:longin") {}
+            record(waveform, "D:floats0") { field(FTVL, "FLOAT") field(NELM, "2") }
+            record(waveform, "D:doubles0") { field(FTVL, "DOUBLE") field(NELM, "2") }
+            record(waveform, "D:doubles2") {
+                field(FTVL, "DOUBLE") field(NELM, "2") field(PREC, "2")
+            }
+        "#;
+        let real = EpicsValue::Double;
+        let prec = EpicsValue::Short;
+        let floats = |v: [f32; 2]| EpicsValue::FloatArray(v.to_vec().into());
+        let doubles = |v: [f64; 2]| EpicsValue::DoubleArray(v.to_vec().into());
+        let text = |text: &str| EpicsValue::String(text.into());
+        let mut beside = BesideItsIoc::of(ports, records).await;
+        // Fields of no record have no precision either.
+        for (name, value) in [
+            ("D:float", EpicsValue::Float(0.0)),
+            ("D:double", real(0.0)),
+            ("D:big", real(0.0)),
+            ("D:huge", real(0.0)),
+            ("D:floats", floats([0.0; 2])),
+            ("D:doubles", doubles([0.0; 2])),
+        ] {
+            beside.ioc.add_pv(name, value).await.expect("a new PV");
+        }
+        // What is put, and what the monitored field then reads.
+        let ai = |name, digits: [&'static str; 2]| {
+            let puts = vec![
+                (name, real(1.5), vec![digits[0]]),
+                (name, real(0.4), vec![digits[1]]),
+            ];
+            (name, puts)
+        };
+        let and = |(name, mut puts): (_, Vec<_>), more: Vec<_>| {
+            puts.extend(more);
+            (name, puts)
+        };
+        let after = |(name, mut puts): (_, Vec<_>), first, text| {
+            puts.insert(0, (name, real(first), vec![text]));
+            (name, puts)
+        };
+        let cases = [
+            and(
+                ai("D:0", ["2", "0"]),
+                vec![
+                    ("D:0.PREC", prec(2), vec!["0.40"]),
+                    ("D:0.PREC", prec(0), vec!["0"]),
+                    ("D:0.PREC", prec(15), vec![" 4.000000000000000e-01"]),
+                ],
+            ),
+            and(
+                ai("D:2", ["1.50", "0.40"]),
+                vec![
+                    ("D:2.PREC", prec(0), vec!["0"]),
+                    ("D:2", real(1.5), vec!["2"]),
+                    ("D:2.PREC", prec(2), vec!["1.50"]),
+                ],
+            ),
+            ai("D:15", [" 1.500000000000000e+00", " 4.000000000000000e-01"]),
+            and(
+                ai("D:bo.SDLY", ["1.500000", "0.400000"]),
+                vec![("D:bo.ZNAM", text("off"), vec!["0.400000"])],
+            ),
+            ai("D:bi.SDLY", ["1.500000", "0.400000"]),
+            ai("D:longin.SDLY", ["1.500000", "0.400000"]),
+            ai("D:double", ["1.500000", "0.400000"]),
+            // The first value is shown with fewer digits, or as a power.
+            after(ai("D:big", ["1.500000", "0.400000"]), 5e8, "500000000.000"),
+            after(
+                ai("D:huge", ["1.500000", "0.400000"]),
+                1e20,
+                " 1.000000e+20",
+            ),
+            after(ai("D:big0", ["2", "0"]), 5e8, "500000000"),
+            after(ai("D:huge0", ["2", "0"]), 1e20, "  1e+20"),
+            (
+                "D:float",
+                vec![
+                    ("D:float", EpicsValue::Float(1.5), vec!["1.500000"]),
+                    ("D:float", EpicsValue::Float(0.4), vec!["0.400000"]),
+                ],
+            ),
+            (
+                "D:floats",
+                vec![("D:floats", floats([1.5, 0.4]), vec!["1.500000", "0.400000"])],
+            ),
+            (
+                "D:doubles",
+                vec![(
+                    "D:doubles",
+                    doubles([1.5, 0.4]),
+                    vec!["1.500000", "0.400000"],
+                )],
+            ),
+            (
+                "D:floats0",
+                vec![
+                    ("D:floats0", floats([1.5, 0.4]), vec!["2", "0"]),
+                    ("D:floats0.PREC", prec(2), vec!["1.50", "0.40"]),
+                ],
+            ),
+            (
+                "D:doubles0",
+                vec![("D:doubles0", doubles([1.5, 0.4]), vec!["2", "0"])],
+            ),
+            (
+                "D:doubles2",
+                vec![
+                    ("D:doubles2", doubles([1.5, 0.4]), vec!["1.50", "0.40"]),
+                    ("D:doubles2.PREC", prec(0), vec!["2", "0"]),
+                ],
+            ),
+        ];
+        for (name, puts) in cases {
+            for (n, (field, value, texts)) in puts.into_iter().enumerate() {
+                let count = texts.len() as u16;
+                let what = format!("{name} after {field} = {value:?}");
+                beside.put(field, value).await;
+                // The first is there before the gateway connects.
+                if n == 0 {
+                    beside.open(name).await;
+                    beside.monitor(name, count);
+                }
+                let expected =
+                    [(); 2].map(|()| texts.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+                assert_eq!(beside.event(name), expected, "an event of {what}");
+                assert_eq!(beside.get(name, count), expected, "a get of {what}");
+            }
+        }
+        beside.mgr.shutdown().await;
+    }
+
+    /// Add `name` = 1.5, which has no precision, to the IOC; it answers a
+    /// `DBR_STRING` get as `answer` says. The count of those gets.
+    #[cfg(tokio_backend)]
+    async fn asked_for_its_digits(
+        ioc: &PvDatabase,
+        name: &str,
+        answer: watch::Receiver<Option<bool>>,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        let value = EpicsValue::Double(1.5);
+        ioc.add_pv(name, value).await.expect("a new PV");
+        let pv = ioc.find_pv(name).expect("the PV");
+        let held = Arc::downgrade(&pv);
+        let asks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&asks);
+        pv.set_read_hook(Arc::new(move |dbr_type| {
+            let read = held.upgrade().map(|pv| pv.snapshot());
+            let mut answer = answer.clone();
+            // Before the count: who waits for it may change the answer.
+            let given = *answer.borrow();
+            if dbr_type == DBR_STRING {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Box::pin(async move {
+                if dbr_type == DBR_STRING {
+                    let given = match given {
+                        Some(given) => given,
+                        None => answer
+                            .wait_for(Option::is_some)
+                            .await
+                            .is_ok_and(|given| *given == Some(true)),
+                    };
+                    if !given {
+                        return Err(CaError::Shutdown);
+                    }
+                }
+                read.ok_or(CaError::Shutdown)
+            })
+        }));
+        asks
+    }
+
+    /// A connect that is not told the digits in time shows none, and goes on:
+    /// the values come through, and the last one again once it is told.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_wait_for_the_digits_holds_nothing_up() {
+        let Some(ports) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
+            return;
+        };
+        let name = "D:late";
+        let mut beside = BesideItsIoc::of(ports, "").await;
+        beside.mgr.metadata_seed_timeout = Duration::from_millis(500);
+        let (answers, answer) = watch::channel(None);
+        asked_for_its_digits(&beside.ioc, name, answer).await;
+        beside.open(name).await;
+        beside.monitor(name, 1);
+        for (value, of_ioc, of_gateway) in [(1.5, "1.500000", "2"), (0.4, "0.400000", "0")] {
+            beside.put(name, EpicsValue::Double(value)).await;
+            beside.comes_to(0, name, of_ioc);
+            beside.comes_to(1, name, of_gateway);
+        }
+        answers.send(Some(true)).expect("the IOC's PV");
+        beside.comes_to(1, name, "0.400000");
+        let expected = [(); 2].map(|()| vec!["0.400000".to_string()]);
+        assert_eq!(beside.get(name, 1), expected);
+        beside.mgr.shutdown().await;
+    }
+
+    /// A value that is no number shows no digits: the first that is one has
+    /// the IOC asked, without a property event.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_number_after_a_nan_asks_for_the_digits() {
+        let Some(ports) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
+            return;
+        };
+        let mut beside = BesideItsIoc::of(ports, r#"record(ai, "D:nan0") {}"#).await;
+        let nan = EpicsValue::Double(f64::NAN);
+        let nans = EpicsValue::DoubleArray(vec![f64::NAN; 2].into());
+        beside.ioc.add_pv("D:nan", nan.clone()).await.expect("a PV");
+        beside.ioc.add_pv("D:nans", nans).await.expect("a PV");
+        beside.put("D:nan0", nan).await;
+        let number = EpicsValue::Double(1.5);
+        let numbers = EpicsValue::DoubleArray(vec![1.5, 0.4].into());
+        for (name, value, text) in [
+            ("D:nan", number.clone(), "1.500000"),
+            ("D:nans", numbers, "1.500000"),
+            ("D:nan0", number, "2"),
+        ] {
+            beside.circuits = tokio::task::block_in_place(|| {
+                let circuits = beside.circuits.each_ref();
+                circuits.map(|circuit| {
+                    raw_ca::connect_and_handshake(circuit.stream().peer_addr().expect("a peer"))
+                })
+            });
+            beside.open(name).await;
+            beside.monitor(name, 1);
+            let [of_ioc, of_gateway] = beside.event(name);
+            assert_eq!(of_gateway, of_ioc, "{name}");
+            beside.put(name, value).await;
+            for server in [0, 1] {
+                beside.comes_to(server, name, text);
+            }
+            let expected = [(); 2].map(|()| vec![text.to_string()]);
+            assert_eq!(beside.get(name, 1), expected, "{name}");
+        }
+        beside.mgr.shutdown().await;
+    }
+
+    /// No-cache, a late answer posts nothing before the value monitor's first
+    /// event: what the PV stores until then is what the connect read.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_digits_do_not_bring_back_the_value_of_the_connect() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let name = "D:uncached";
+        let nan = EpicsValue::Double(f64::NAN);
+        let server = CaServer::builder().port(port).tcp_port(0).pv(name, nan);
+        let server = server.build().await.expect("CA server");
+        let ioc = server.database().clone();
+        tokio::spawn(async move { server.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mut mgr =
+            pinned_manager_full(db.clone(), cache, CacheMode::NoCache, NO_CONNECT_DEADLINE).await;
+        mgr.metadata_seed_timeout = fact_budget::FACT_BUDGET;
+        let (release, held) = epics_base_rs::runtime::sync::oneshot::channel();
+        *mgr.value_gate.lock() = Some(held);
+        mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+            .await
+            .expect("the IOC connects");
+        let pv = db.find_pv(name).expect("a shadow PV");
+        until("the connect read readies the PV", || !pv.is_pending()).await;
+
+        let put = ioc.put_pv_and_post(name, EpicsValue::Double(1.5));
+        put.await.expect("the IOC takes it");
+        let mut events = shadow_monitor(&db, name, 1, DBE_PROPERTY);
+        let _open = open_monitor(&db, name, DBE_PROPERTY);
+        let of_ioc = ioc.find_pv(name).expect("the IOC's PV");
+        until("both monitors are armed", || of_ioc.subscriber_count() == 2).await;
+        let posted = ioc.post_pv_property(name, of_ioc.snapshot()).await;
+        posted.expect("the IOC posts it");
+        until("the digits are known", || {
+            let mut shown = pv.snapshot();
+            shown.value = EpicsValue::Double(1.5);
+            let shown = epics_base_rs::types::encode_dbr(DBR_STRING, &shown);
+            shown.is_ok_and(|shown| shown.starts_with(b"1.500000"))
+        })
+        .await;
+        release.send(()).expect("the value monitor is held");
+        upstream_caught_up(&mgr, name).await;
+        let put = ioc.put_pv_and_post(name, EpicsValue::Double(2.5));
+        put.await.expect("the IOC takes it");
+        until("the last value", || {
+            pv.snapshot().value == EpicsValue::Double(2.5)
+        })
+        .await;
+        let mut taken = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            let value = event.value().as_value().and_then(EpicsValue::to_f64);
+            taken.push(value.expect("a number").to_string());
+        }
+        assert_eq!(taken, ["NaN", "1.5", "1.5"]);
+        mgr.shutdown().await;
+    }
+
+    /// Losing the IOC while it is asked for the digits ends that life at once.
+    /// The next one is shown what it answers, and one it does not answer what
+    /// was shown before.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_digits_outlive_a_disconnect() {
+        let Some(ports) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
+            return;
+        };
+        let name = "D:asked";
+        let mut beside = BesideItsIoc::of(ports, "").await;
+        // Longer than anything here waits: only the disconnect ends it.
+        beside.mgr.metadata_seed_timeout = fact_budget::FACT_BUDGET * 10;
+        let asked = |asks: &Arc<std::sync::atomic::AtomicUsize>| {
+            asks.load(std::sync::atomic::Ordering::SeqCst) == 1
+        };
+
+        let (_held, answer) = watch::channel(None);
+        let asks = asked_for_its_digits(&beside.ioc, name, answer).await;
+        let subscribed = beside
+            .mgr
+            .ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0);
+        subscribed.await.expect("the IOC connects");
+        until("the IOC is asked", || asked(&asks)).await;
+        let gone = beside.ioc.remove_simple_pv(name).await;
+        gone.expect("the IOC's PV");
+        until("the PV ends", || beside.db.find_pv(name).is_none()).await;
+
+        let expected = [(); 2].map(|()| vec!["1.500000".to_string()]);
+        let (answered, answer) = watch::channel(None);
+        let asks = asked_for_its_digits(&beside.ioc, name, answer).await;
+        until("the IOC is asked again", || asked(&asks)).await;
+        beside.channel(name);
+        beside.monitor(name, 1);
+        answered.send(Some(true)).expect("the IOC's PV");
+        assert_eq!(beside.event(name), expected);
+        assert_eq!(beside.get(name, 1), expected);
+        let gone = beside.ioc.remove_simple_pv(name).await;
+        gone.expect("the IOC's PV");
+        until("the PV ends again", || beside.db.find_pv(name).is_none()).await;
+
+        let (refused, answer) = watch::channel(Some(false));
+        let asks = asked_for_its_digits(&beside.ioc, name, answer).await;
+        until("the IOC refuses", || {
+            asks.load(std::sync::atomic::Ordering::SeqCst) == 2
+        })
+        .await;
+        let pv = beside.db.find_pv(name).expect("a shadow PV");
+        until("the PV is ready", || !pv.is_pending()).await;
+        // For the read of the IOC itself.
+        refused.send(Some(true)).expect("the IOC's PV");
+        beside.channel(name);
+        beside.monitor(name, 1);
+        assert_eq!(beside.get(name, 1), expected);
+        for server in [0, 1] {
+            beside.comes_to(server, name, "1.500000");
+        }
+        beside.mgr.shutdown().await;
+    }
+
+    /// Without an answer a real of precision 0 is shown with no digits, and
+    /// the next property event asks again.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_property_event_asks_for_the_digits_not_given() {
+        let Some(ports) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
+            return;
+        };
+        let name = "D:refused";
+        let mut beside = BesideItsIoc::of(ports, "").await;
+        let (answers, answer) = watch::channel(Some(false));
+        let asks = asked_for_its_digits(&beside.ioc, name, answer).await;
+        beside.open(name).await;
+        // By the connect, and by the initial property event.
+        until("the IOC is asked twice", || {
+            asks.load(std::sync::atomic::Ordering::SeqCst) == 2
+        })
+        .await;
+        answers.send(Some(true)).expect("the IOC's PV");
+        beside.monitor(name, 1);
+        let shown = |digits: [&str; 2]| digits.map(|text| vec![text.to_string()]);
+        assert_eq!(beside.event(name), shown(["1.500000", "2"]));
+        assert_eq!(beside.get(name, 1), shown(["1.500000", "2"]));
+
+        let snapshot = beside.ioc.find_pv(name).expect("the PV").snapshot();
+        let posted = beside.ioc.post_pv_property(name, snapshot).await;
+        posted.expect("the IOC's PV");
+        beside.comes_to(1, name, "1.500000");
+        assert_eq!(beside.get(name, 1), shown(["1.500000", "1.500000"]));
         beside.mgr.shutdown().await;
     }
 

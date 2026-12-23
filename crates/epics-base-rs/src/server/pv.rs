@@ -1259,6 +1259,13 @@ pub struct PvMetadata {
     pub enums: Option<EnumInfo>,
 }
 
+/// The [`PvMetadata`] a PV serves, and its [`Snapshot::precision_seeded`].
+#[derive(Clone, Default)]
+struct ShadowMetadata {
+    metadata: PvMetadata,
+    precision_seeded: bool,
+}
+
 /// Metadata of the most recent full-snapshot write to a bare PV:
 /// alarm + acquisition timestamp + userTag. A bare `ProcessVariable`
 /// has no alarm engine, so without this it would forget everything a
@@ -1304,7 +1311,7 @@ pub struct ProcessVariable {
     /// local PV. Stored under the same sync `parking_lot::RwLock` slot
     /// rationale as the hooks: every snapshot builder reads it without
     /// an `.await`. See [`PvMetadata`].
-    metadata: parking_lot::RwLock<PvMetadata>,
+    metadata: parking_lot::RwLock<ShadowMetadata>,
     /// Optional hook consulted on client-originated writes. When set,
     /// the CA TCP write path delegates to the hook instead of doing a
     /// local `pv.set()`. See [`WriteHook`].
@@ -1425,7 +1432,7 @@ impl ProcessVariable {
             name: name.into(),
             value: parking_lot::RwLock::new(initial),
             subscribers: SubscriberList::default(),
-            metadata: parking_lot::RwLock::new(PvMetadata::default()),
+            metadata: parking_lot::RwLock::new(ShadowMetadata::default()),
             posted_meta: parking_lot::RwLock::new(None),
             write_hook: parking_lot::RwLock::new(None),
             access_hook: parking_lot::RwLock::new(None),
@@ -1665,13 +1672,23 @@ impl ProcessVariable {
     /// [`PvMetadata`]. To publish the change to downstream property
     /// monitors, follow with [`Self::post_property`].
     pub fn set_metadata(&self, metadata: PvMetadata) {
-        *self.metadata.write() = metadata;
+        self.set_metadata_seeded(metadata, false);
+    }
+
+    /// [`Self::set_metadata`], where `precision_seeded` tells a real without a
+    /// precision, which a `DBR_CTRL_*` gives precision 0 and an IOC shows as
+    /// a `DBR_STRING` with 6 digits.
+    pub fn set_metadata_seeded(&self, metadata: PvMetadata, precision_seeded: bool) {
+        *self.metadata.write() = ShadowMetadata {
+            metadata,
+            precision_seeded,
+        };
     }
 
     /// Snapshot (clone) of the installed shadow metadata; empty
     /// (`Default`) for a plain local PV.
     pub fn metadata(&self) -> PvMetadata {
-        self.metadata.read().clone()
+        self.metadata.read().metadata.clone()
     }
 
     /// Fill any metadata field the snapshot leaves `None` from the
@@ -1681,9 +1698,11 @@ impl ProcessVariable {
     /// path serves the upstream metadata uniformly without clobbering a
     /// richer source.
     fn apply_metadata(&self, snap: &mut Snapshot) {
-        let meta = self.metadata.read();
+        let shadow = self.metadata.read();
+        let meta = &shadow.metadata;
         if snap.display.is_none() {
             snap.display = meta.display.clone();
+            snap.precision_seeded = shadow.precision_seeded;
         }
         if snap.control.is_none() {
             snap.control = meta.control.clone();
@@ -2294,7 +2313,7 @@ impl ProcessVariable {
         if let Some(h) = self.attach_hook.read().clone() {
             fresh.set_attach_hook(h);
         }
-        fresh.set_metadata(self.metadata());
+        fresh.metadata = parking_lot::RwLock::new(self.metadata.read().clone());
         fresh
     }
 }

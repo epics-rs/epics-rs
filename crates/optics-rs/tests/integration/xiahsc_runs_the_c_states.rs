@@ -23,7 +23,7 @@ use std::time::Duration;
 use epics_base_rs::runtime::task;
 use hsc1_mock::Hsc1;
 use optics_rs::snl::xiahsc::xiahsc;
-use rig::{Rig, eventually, f64_of, put, quiet, string_of};
+use rig::{Rig, eventually, loaded, put, put_hsc, quiet, s, said, settled, v};
 
 const HV: &[&str] = &["H-1", "V-1"];
 const IDS: &[(&str, &str)] = &[("T:hsc1:hID", "H-1"), ("T:hsc1:vID", "V-1")];
@@ -47,25 +47,20 @@ fn h1(hsc: &Hsc1) {
     hsc.set("V-1", |m| m.echo = true);
 }
 
-fn v(rig: &Rig, pv: &str) -> f64 {
-    f64_of(&rig.db, &format!("T:hsc1:{pv}"))
-}
-
-fn s(rig: &Rig, pv: &str) -> String {
-    string_of(&rig.db, &format!("T:hsc1:{pv}"))
-}
-
-async fn put_hsc(rig: &Rig, pv: &str, value: &str) {
-    put(&rig.db, &format!("T:hsc1:{pv}"), value).await;
-}
-
-/// Wait for `n` commands, then give the program time to read the replies.
 async fn seen_n(rig: &Rig, n: usize) {
     assert!(
         eventually(|| rig.hsc.seen().len() >= n).await,
         "sent {:?}",
         rig.hsc.seen()
     );
+}
+
+/// Wait for init to send its last command and to load H's targets, then give
+/// a command that should not follow the time to show. The program drops a
+/// target that is put in the 0.04 s after the load, as C does.
+async fn booted(rig: &Rig) {
+    seen_n(rig, BOOT_SEEN.len()).await;
+    loaded(rig, "width").await;
     quiet().await;
 }
 
@@ -83,7 +78,7 @@ async fn boot_with(setup: impl FnOnce(&Hsc1), pre: &[(&str, &str)]) -> Rig {
         pre,
     )
     .await;
-    seen_n(&rig, BOOT_SEEN.len()).await;
+    booted(&rig).await;
     rig
 }
 
@@ -96,35 +91,42 @@ fn after_boot(rig: &Rig) -> Vec<String> {
     rig.hsc.seen()[BOOT_SEEN.len()..].to_vec()
 }
 
-/// Wait until a command starting with `prefix` has been sent after init,
-/// then give the program time to read the replies.
+/// Wait until a command starting with `prefix` has been sent after init.
 async fn sent(rig: &Rig, prefix: &str) {
     assert!(
         eventually(|| after_boot(rig).iter().any(|c| c.starts_with(prefix))).await,
         "no {prefix:?} in {:?}",
         after_boot(rig)
     );
-    quiet().await;
 }
 
-/// The H axis reads blades `l` and `r` with no move in progress.
-fn h_axis(rig: &Rig, l: f64, r: f64) {
-    for (pv, c) in [
-        ("l", l),
-        ("r", r),
-        ("lRB", l),
-        ("rRB", r),
-        ("width", l + r),
-        ("h0", (r - l) / 2.0),
-        ("widthRB", l + r),
-        ("h0RB", (r - l) / 2.0),
-        ("hBusy", 0.0),
-        ("vBusy", 0.0),
-        ("error", 0.0),
-    ] {
-        assert_eq!(v(rig, pv), c, "{pv}");
-    }
-    assert_eq!(s(rig, "errMsg"), "no error");
+/// The program sends `want` after init and nothing more.
+async fn sent_only(rig: &Rig, want: &[&str]) {
+    seen_n(rig, BOOT_SEEN.len() + want.len()).await;
+    quiet().await;
+    assert_eq!(after_boot(rig), want);
+}
+
+/// The H axis comes to read blades `l` and `r` with no move in progress.
+async fn h_axis(rig: &Rig, l: f64, r: f64) {
+    settled(
+        rig,
+        &[
+            ("l", l),
+            ("r", r),
+            ("lRB", l),
+            ("rRB", r),
+            ("width", l + r),
+            ("h0", (r - l) / 2.0),
+            ("widthRB", l + r),
+            ("h0RB", (r - l) / 2.0),
+            ("hBusy", 0.0),
+            ("vBusy", 0.0),
+            ("error", 0.0),
+        ],
+    )
+    .await;
+    said(rig, "no error").await;
 }
 
 #[epics_base_rs::epics_test]
@@ -165,7 +167,7 @@ async fn init_reads_the_registers_and_sets_the_limits() {
     ] {
         assert_eq!(v(&rig, pv), c, "{pv}");
     }
-    h_axis(&rig, 1.0, 2.0);
+    h_axis(&rig, 1.0, 2.0).await;
     assert_eq!(s(&rig, "port"), "T:asyn");
 }
 
@@ -250,14 +252,14 @@ async fn the_xiahsc_prefixed_id_form_is_taken() {
         &[("T:hsc1:hID", "XIAHSC-H-1"), ("T:hsc1:vID", "V-1")],
     )
     .await;
-    seen_n(&rig, BOOT_SEEN.len()).await;
+    booted(&rig).await;
     let want: Vec<String> = BOOT_SEEN
         .iter()
         .map(|c| c.replace("H-1", "XIAHSC-H-1"))
         .collect();
     assert_eq!(rig.hsc.seen(), want);
     assert_eq!(v(&rig, "init"), 0.0);
-    h_axis(&rig, 1.0, 2.0);
+    h_axis(&rig, 1.0, 2.0).await;
 }
 
 #[epics_base_rs::epics_test]
@@ -267,9 +269,8 @@ async fn a_left_blade_move_sends_both_blades_and_polls_once() {
     }
     let rig = boot(|_| {}).await;
     put_hsc(&rig, "l", "1.5").await;
-    sent(&rig, "!H-1 M ").await;
-    assert_eq!(after_boot(&rig), ["!H-1 M 1400 1600", "!H-1 P", "!V-1 P"]);
-    h_axis(&rig, 1.5, 2.0);
+    sent_only(&rig, &["!H-1 M 1400 1600", "!H-1 P", "!V-1 P"]).await;
+    h_axis(&rig, 1.5, 2.0).await;
 }
 
 /// hOrient right-left swaps which motor is the left blade.
@@ -289,9 +290,8 @@ async fn a_right_left_axis_swaps_the_blades() {
     .await;
     assert_eq!((v(&rig, "lRB"), v(&rig, "rRB")), (2.0, 1.0));
     put_hsc(&rig, "l", "2.5").await;
-    sent(&rig, "!H-1 M ").await;
-    assert_eq!(after_boot(&rig), ["!H-1 M 1200 1800", "!H-1 P", "!V-1 P"]);
-    h_axis(&rig, 2.5, 1.0);
+    sent_only(&rig, &["!H-1 M 1200 1800", "!H-1 P", "!V-1 P"]).await;
+    h_axis(&rig, 2.5, 1.0).await;
 }
 
 #[epics_base_rs::epics_test]
@@ -301,9 +301,8 @@ async fn a_width_move_opens_both_blades_about_the_center() {
     }
     let rig = boot(|_| {}).await;
     put_hsc(&rig, "width", "4").await;
-    sent(&rig, "!H-1 M ").await;
-    assert_eq!(after_boot(&rig), ["!H-1 M 1400 1800", "!H-1 P", "!V-1 P"]);
-    h_axis(&rig, 1.5, 2.5);
+    sent_only(&rig, &["!H-1 M 1400 1800", "!H-1 P", "!V-1 P"]).await;
+    h_axis(&rig, 1.5, 2.5).await;
 }
 
 #[epics_base_rs::epics_test]
@@ -313,21 +312,22 @@ async fn a_height_move_opens_both_v_blades_about_the_center() {
     }
     let rig = boot(|_| {}).await;
     put_hsc(&rig, "height", "2").await;
-    sent(&rig, "!V-1 M ").await;
-    assert_eq!(after_boot(&rig), ["!V-1 M 800 800", "!H-1 P", "!V-1 P"]);
-    for (pv, c) in [
-        ("t", 1.0),
-        ("b", 1.0),
-        ("tRB", 1.0),
-        ("bRB", 1.0),
-        ("heightRB", 2.0),
-        ("v0RB", 0.0),
-        ("vBusy", 0.0),
-        ("error", 0.0),
-    ] {
-        assert_eq!(v(&rig, pv), c, "{pv}");
-    }
-    assert_eq!(s(&rig, "errMsg"), "no error");
+    sent_only(&rig, &["!V-1 M 800 800", "!H-1 P", "!V-1 P"]).await;
+    settled(
+        &rig,
+        &[
+            ("t", 1.0),
+            ("b", 1.0),
+            ("tRB", 1.0),
+            ("bRB", 1.0),
+            ("heightRB", 2.0),
+            ("v0RB", 0.0),
+            ("vBusy", 0.0),
+            ("error", 0.0),
+        ],
+    )
+    .await;
+    said(&rig, "no error").await;
 }
 
 /// With the outer limit at 4000, l.HOPR is 8. A target of 9 is within the
@@ -366,15 +366,12 @@ async fn a_busy_move_polls_until_done() {
     }
     let rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 3)).await;
     put_hsc(&rig, "l", "1.5").await;
-    assert!(eventually(|| v(&rig, "hBusy") == 1.0).await);
-    assert!(eventually(|| v(&rig, "hBusy") == 0.0).await);
-    quiet().await;
     let mut want = vec!["!H-1 M 1400 1600"];
     for _ in 0..4 {
         want.extend(["!H-1 P", "!V-1 P"]);
     }
-    assert_eq!(after_boot(&rig), want);
-    h_axis(&rig, 1.5, 2.0);
+    sent_only(&rig, &want).await;
+    h_axis(&rig, 1.5, 2.0).await;
 }
 
 /// A new target while the axis is busy kills that axis only, then moves it
@@ -390,6 +387,7 @@ async fn a_new_target_interrupts_a_busy_move() {
     assert_eq!(v(&rig, "hBusy"), 1.0);
     put_hsc(&rig, "l", "2").await;
     sent(&rig, "!H-1 M 1600 1600").await;
+    quiet().await;
     let cmds = after_boot(&rig);
     assert_eq!(cmds[0], "!H-1 M 1400 1600");
     let k = cmds.iter().position(|c| c == "!H-1 K").expect("!H-1 K");
@@ -401,22 +399,24 @@ async fn a_new_target_interrupts_a_busy_move() {
             .all(|c| c == "!H-1 P" || c == "!V-1 P"),
         "{cmds:?}"
     );
-    for (pv, c) in [
-        ("l", 2.0),
-        ("r", 2.0),
-        ("lRB", 1.0),
-        ("rRB", 2.0),
-        ("width", 4.0),
-        ("h0", 0.0),
-        ("widthRB", 3.0),
-        ("h0RB", 0.5),
-        ("hBusy", 1.0),
-        ("vBusy", 0.0),
-        ("error", 0.0),
-    ] {
-        assert_eq!(v(&rig, pv), c, "{pv}");
-    }
-    assert_eq!(s(&rig, "errMsg"), "no error");
+    settled(
+        &rig,
+        &[
+            ("l", 2.0),
+            ("r", 2.0),
+            ("lRB", 1.0),
+            ("rRB", 2.0),
+            ("width", 4.0),
+            ("h0", 0.0),
+            ("widthRB", 3.0),
+            ("h0RB", 0.5),
+            ("hBusy", 1.0),
+            ("vBusy", 0.0),
+            ("error", 0.0),
+        ],
+    )
+    .await;
+    said(&rig, "no error").await;
 }
 
 /// From init on, every `!H-1 P` is answered with `reply`, then a locate is
@@ -428,29 +428,33 @@ async fn locate_reply(reply: &str, l: f64, r: f64, h_busy: f64) {
     let rig = boot(|_| {}).await;
     rig.hsc.reply_to("!H-1 P", reply);
     put_hsc(&rig, "locate", "1").await;
-    sent(&rig, "!H-1 P").await;
+    // V is asked only once H's reply has been taken.
+    sent(&rig, "!V-1 P").await;
+    quiet().await;
     assert_eq!(after_boot(&rig)[..2], ["!H-1 P", "!V-1 P"], "{reply:?}");
     assert!(
         after_boot(&rig).iter().all(|c| c.ends_with(" P")),
         "{reply:?} {:?}",
         after_boot(&rig)
     );
-    for (pv, c) in [
-        ("l", l),
-        ("r", r),
-        ("lRB", l),
-        ("rRB", r),
-        ("width", l + r),
-        ("h0", (r - l) / 2.0),
-        ("widthRB", l + r),
-        ("h0RB", (r - l) / 2.0),
-        ("hBusy", h_busy),
-        ("vBusy", 0.0),
-        ("error", 0.0),
-    ] {
-        assert_eq!(v(&rig, pv), c, "{reply:?} {pv}");
-    }
-    assert_eq!(s(&rig, "errMsg"), "no error", "{reply:?}");
+    settled(
+        &rig,
+        &[
+            ("l", l),
+            ("r", r),
+            ("lRB", l),
+            ("rRB", r),
+            ("width", l + r),
+            ("h0", (r - l) / 2.0),
+            ("widthRB", l + r),
+            ("h0RB", (r - l) / 2.0),
+            ("hBusy", h_busy),
+            ("vBusy", 0.0),
+            ("error", 0.0),
+        ],
+    )
+    .await;
+    said(&rig, "no error").await;
 }
 
 #[epics_base_rs::epics_test]
@@ -535,7 +539,7 @@ async fn an_origin_reply_that_does_not_scan_keeps_the_template_limits() {
     ] {
         assert_eq!(v(&rig, pv), c, "{pv}");
     }
-    h_axis(&rig, 2.0, 3.0);
+    h_axis(&rig, 2.0, 3.0).await;
 }
 
 #[epics_base_rs::epics_test]
@@ -545,8 +549,7 @@ async fn stop_kills_every_axis_and_stays_set() {
     }
     let rig = boot(|_| {}).await;
     put_hsc(&rig, "stop", "1").await;
-    sent(&rig, "!ALL K").await;
-    assert_eq!(after_boot(&rig), ["!ALL K", "!H-1 P", "!V-1 P"]);
+    sent_only(&rig, &["!ALL K", "!H-1 P", "!V-1 P"]).await;
     assert_eq!(v(&rig, "stop"), 1.0);
 }
 
@@ -558,17 +561,18 @@ async fn calibrate_zeroes_every_axis() {
     }
     let rig = boot(|_| {}).await;
     put_hsc(&rig, "calib", "1").await;
-    sent(&rig, "!ALL 0 I").await;
-    assert_eq!(after_boot(&rig), ["!ALL 0 I", "!H-1 P", "!V-1 P"]);
-    for (pv, c) in [
-        ("calib", 0.0),
-        ("lRB", 0.0),
-        ("rRB", 0.0),
-        ("l", 0.0),
-        ("tRB", 0.0),
-    ] {
-        assert_eq!(v(&rig, pv), c, "{pv}");
-    }
+    sent_only(&rig, &["!ALL 0 I", "!H-1 P", "!V-1 P"]).await;
+    settled(
+        &rig,
+        &[
+            ("calib", 0.0),
+            ("lRB", 0.0),
+            ("rRB", 0.0),
+            ("l", 0.0),
+            ("tRB", 0.0),
+        ],
+    )
+    .await;
 }
 
 /// Five seconds in idle without an event is a locate.
@@ -578,9 +582,7 @@ async fn an_idle_program_polls_every_five_seconds() {
         return;
     }
     let rig = boot(|_| {}).await;
-    assert!(eventually(|| after_boot(&rig).len() >= 2).await);
-    quiet().await;
-    assert_eq!(after_boot(&rig), ["!H-1 P", "!V-1 P"]);
+    sent_only(&rig, &["!H-1 P", "!V-1 P"]).await;
 }
 
 /// A silent controller times the H read out. SEVR is then MAJOR, so the V
@@ -598,19 +600,19 @@ async fn a_read_timeout_is_a_communications_error_until_init() {
     rig.silence();
     put_hsc(&rig, "locate", "1").await;
     assert!(eventually(|| v(&rig, "error") == 18.0).await);
-    quiet().await;
-    assert_eq!(s(&rig, "errMsg"), "communications error: 2");
+    said(&rig, "communications error: 2").await;
     assert_eq!(v(&rig, "init"), 0.0);
-    assert_eq!(after_boot(&rig), ["!H-1 P"]);
+    sent_only(&rig, &["!H-1 P"]).await;
     rig.hsc.set_silent(false);
     quiet().await;
     assert_eq!(v(&rig, "error"), 18.0);
     assert_eq!(after_boot(&rig), ["!H-1 P"]);
     put_hsc(&rig, "init", "1").await;
     seen_n(&rig, BOOT_SEEN.len() * 2 + 1).await;
+    quiet().await;
     assert_eq!(after_boot(&rig)[1..], BOOT_SEEN);
     assert_eq!(v(&rig, "init"), 0.0);
-    h_axis(&rig, 1.0, 2.0);
+    h_axis(&rig, 1.0, 2.0).await;
 }
 
 /// Disabled, the program sends nothing for a new target. Enabled again, it
@@ -622,16 +624,15 @@ async fn a_disabled_program_ignores_targets_and_reinits_on_enable() {
     }
     let rig = boot(|_| {}).await;
     put_hsc(&rig, "enable", "0").await;
-    quiet().await;
+    assert!(eventually(|| rig.state() == Some("disable")).await);
     put_hsc(&rig, "l", "1.5").await;
     quiet().await;
     assert_eq!(rig.hsc.seen(), BOOT_SEEN);
     assert_eq!(v(&rig, "lRB"), 1.0);
     put_hsc(&rig, "enable", "1").await;
-    seen_n(&rig, BOOT_SEEN.len() * 2).await;
-    assert_eq!(after_boot(&rig), BOOT_SEEN);
+    sent_only(&rig, &BOOT_SEEN).await;
     assert_eq!(v(&rig, "init"), 0.0);
-    h_axis(&rig, 1.0, 2.0);
+    h_axis(&rig, 1.0, 2.0).await;
 }
 
 /// A locate after the H blades went to `l`, `r`.
@@ -662,7 +663,7 @@ async fn a_late_readback_echo_leaves_the_locate_at_its_reading() {
     locate_at(&rig, 1.25, 2.5).await;
     assert!(eventually(|| v(&rig, "widthRB") != 3.5).await);
     quiet().await;
-    h_axis(&rig, 1.25, 2.5);
+    h_axis(&rig, 1.25, 2.5).await;
 }
 
 /// A client's lRB put landing inside a locate is dropped: the targets and
@@ -682,19 +683,20 @@ async fn a_readback_put_inside_a_locate_is_dropped() {
     task::sleep(Duration::from_millis(500)).await;
     put_hsc(&rig, "lRB", "3").await;
     assert!(eventually(|| v(&rig, "widthRB") != 3.0).await);
-    quiet().await;
-    for (pv, c) in [
-        ("l", 1.25),
-        ("r", 2.5),
-        ("lRB", 3.0),
-        ("rRB", 2.5),
-        ("width", 3.75),
-        ("h0", 0.625),
-        ("widthRB", 3.75),
-        ("h0RB", 0.625),
-    ] {
-        assert_eq!(v(&rig, pv), c, "{pv}");
-    }
+    settled(
+        &rig,
+        &[
+            ("l", 1.25),
+            ("r", 2.5),
+            ("lRB", 3.0),
+            ("rRB", 2.5),
+            ("width", 3.75),
+            ("h0", 0.625),
+            ("widthRB", 3.75),
+            ("h0RB", 0.625),
+        ],
+    )
+    .await;
 }
 
 /// A client's lRB put between locates is put back by the next one: the
@@ -710,5 +712,5 @@ async fn a_readback_put_between_locates_is_put_back() {
     put_hsc(&rig, "locate", "1").await;
     assert!(eventually(|| v(&rig, "lRB") == 1.0).await);
     quiet().await;
-    h_axis(&rig, 1.0, 2.0);
+    h_axis(&rig, 1.0, 2.0).await;
 }

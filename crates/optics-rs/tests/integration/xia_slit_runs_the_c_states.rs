@@ -26,7 +26,7 @@ use std::time::Duration;
 use epics_base_rs::runtime::task;
 use hsc1_mock::Hsc1;
 use optics_rs::snl::xia_slit::xia_slit;
-use rig::{Rig, eventually, f64_of, put, quiet, string_of};
+use rig::{Rig, eventually, loaded, put_hsc, quiet, s, said, settled, v};
 
 const HV: &[&str] = &["H-1", "V-1"];
 const IDS: &[(&str, &str)] = &[("T:hsc1:hID", "H-1"), ("T:hsc1:vID", "V-1")];
@@ -48,18 +48,6 @@ fn h1(hsc: &Hsc1) {
     });
 }
 
-fn v(rig: &Rig, pv: &str) -> f64 {
-    f64_of(&rig.db, &format!("T:hsc1:{pv}"))
-}
-
-fn s(rig: &Rig, pv: &str) -> String {
-    string_of(&rig.db, &format!("T:hsc1:{pv}"))
-}
-
-async fn put_hsc(rig: &Rig, pv: &str, value: &str) {
-    put(&rig.db, &format!("T:hsc1:{pv}"), value).await;
-}
-
 /// Wait for init to send its last command, then give a command that should
 /// not follow the time to show.
 async fn booted(rig: &Rig) {
@@ -70,44 +58,6 @@ async fn booted(rig: &Rig) {
         rig.hsc.seen()
     );
     quiet().await;
-}
-
-/// Wait until `new_H_RB` (`new_V_RB`) has loaded the axis's targets from
-/// init's readbacks. It runs only once the reply FIFO is empty and loads
-/// the `gap` (width, height) last, so the axis's blades must not both be
-/// at the origin.
-async fn loaded(rig: &Rig, gap: &str) {
-    let rb = format!("{gap}RB");
-    let pair = || (v(rig, gap), v(rig, &rb));
-    assert!(
-        eventually(|| {
-            let (g, rb) = pair();
-            rb != 0.0 && g == rb
-        })
-        .await,
-        "{gap}, {rb} {:?}",
-        pair()
-    );
-}
-
-/// Wait until every pv in `want` reads its value: the program puts what a
-/// reply says at no fixed time after the command.
-async fn settled(rig: &Rig, want: &[(&str, f64)]) {
-    let got = || {
-        want.iter()
-            .map(|&(pv, _)| (pv, v(rig, pv)))
-            .collect::<Vec<_>>()
-    };
-    assert!(eventually(|| got() == want).await, "{:?}", got());
-}
-
-/// Wait until errMsg reads `msg`.
-async fn said(rig: &Rig, msg: &str) {
-    assert!(
-        eventually(|| s(rig, "errMsg") == msg).await,
-        "errMsg {:?}",
-        s(rig, "errMsg")
-    );
 }
 
 /// The program on H-1 / V-1 ([`h1`], then `setup`) after init has loaded
@@ -341,17 +291,19 @@ async fn a_move_past_the_soft_limit_is_refused() {
     assert_eq!(v(&rig, "l.HOPR"), 8.0);
     put_hsc(&rig, "l", "9").await;
     assert!(eventually(|| v(&rig, "error") == 15.0).await);
+    settled(
+        &rig,
+        &[
+            ("l", 1.0),
+            ("width", 3.0),
+            ("h0", 0.5),
+            ("h_Busy", 0.0),
+            ("hBusy", 0.0),
+        ],
+    )
+    .await;
+    said(&rig, "H soft limits exceeded").await;
     quiet().await;
-    for (pv, c) in [
-        ("l", 1.0),
-        ("width", 3.0),
-        ("h0", 0.5),
-        ("h_Busy", 0.0),
-        ("hBusy", 0.0),
-    ] {
-        assert_eq!(v(&rig, pv), c, "{pv}");
-    }
-    assert_eq!(s(&rig, "errMsg"), "H soft limits exceeded");
     assert_eq!(rig.hsc.seen(), BOOT_SEEN);
 }
 
@@ -588,6 +540,7 @@ async fn a_queued_done_for_the_moving_axis_is_processed() {
         ],
     )
     .await;
+    assert!(eventually(|| after_boot(&rig).len() >= 2).await);
     assert_eq!(after_boot(&rig)[..2], ["!H-1 M 1400 1600", "!ALL P"]);
 }
 
@@ -824,15 +777,17 @@ async fn a_controller_silent_from_boot_is_a_comm_error() {
     .await;
     booted(&rig).await;
     assert_eq!(rig.hsc.seen(), BOOT_SEEN);
-    for (pv, c) in [
-        ("error", 18.0),
-        ("hBusy", 0.0),
-        ("l.LOPR", -1.0),
-        ("l.HOPR", 10.0),
-    ] {
-        assert_eq!(v(&rig, pv), c, "{pv}");
-    }
-    assert_eq!(s(&rig, "errMsg"), "communications error");
+    settled(
+        &rig,
+        &[
+            ("error", 18.0),
+            ("hBusy", 0.0),
+            ("l.LOPR", -1.0),
+            ("l.HOPR", 10.0),
+        ],
+    )
+    .await;
+    said(&rig, "communications error").await;
 }
 
 /// One reply after the error clears it through the reply's `if (error)`.
@@ -851,7 +806,7 @@ async fn one_reply_clears_a_comm_error() {
     rig.hsc.set_silent(false);
     locate(&rig).await;
     settled(&rig, &[("error", 0.0), ("lRB", 2.0), ("rRB", 3.0)]).await;
-    assert_eq!(s(&rig, "errMsg"), "no error");
+    said(&rig, "no error").await;
 }
 
 /// A locate after the H blades went to `l`, `r`.

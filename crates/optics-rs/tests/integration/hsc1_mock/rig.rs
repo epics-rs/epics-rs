@@ -23,7 +23,7 @@ use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::records::transform::TransformRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
-use epics_seq_rs::{ProgramVars, SeqProgram, SeqThreadId, seq, seq_stop};
+use epics_seq_rs::{ProgramVars, SeqProgram, SeqThreadId, seq, seq_current_state, seq_stop};
 use fact_budget::FACT_BUDGET;
 
 use super::hsc1_mock::Hsc1;
@@ -74,6 +74,11 @@ impl Rig {
         self.exit_if_reply_missed();
         self.errors = None;
         self.hsc.set_silent(true);
+    }
+
+    /// The program's state.
+    pub fn state(&self) -> Option<&'static str> {
+        seq_current_state(self.task)
     }
 
     fn exit_if_reply_missed(&mut self) {
@@ -160,15 +165,22 @@ pub async fn put(db: &PvDatabase, pv: &str, v: &str) {
         .unwrap();
 }
 
-pub fn f64_of(db: &PvDatabase, pv: &str) -> f64 {
-    db.get_pv(pv).unwrap().to_f64().unwrap()
+/// `T:hsc1:<pv>` as a number.
+pub fn v(rig: &Rig, pv: &str) -> f64 {
+    let pv = format!("T:hsc1:{pv}");
+    rig.db.get_pv(&pv).unwrap().to_f64().unwrap()
 }
 
-pub fn string_of(db: &PvDatabase, pv: &str) -> String {
-    match db.get_pv(pv).unwrap() {
+/// `T:hsc1:<pv>` as a string.
+pub fn s(rig: &Rig, pv: &str) -> String {
+    match rig.db.get_pv(format!("T:hsc1:{pv}")).unwrap() {
         EpicsValue::String(s) => s.to_string(),
         v => format!("{v:?}"),
     }
+}
+
+pub async fn put_hsc(rig: &Rig, pv: &str, value: &str) {
+    put(&rig.db, &format!("T:hsc1:{pv}"), value).await;
 }
 
 /// Poll `probe` for up to ten seconds: the program runs on its own threads,
@@ -183,7 +195,47 @@ pub async fn eventually(mut probe: impl FnMut() -> bool) -> bool {
     false
 }
 
-/// Let a program that is not expected to act have the time it would take.
+/// Wait until `new_H_RB` (`new_V_RB`) has loaded the axis's targets from
+/// init's readbacks. It loads the `gap` (width, height) last, in xia_slit
+/// only once the reply FIFO is empty, so the axis's blades must not both be
+/// at the origin.
+pub async fn loaded(rig: &Rig, gap: &str) {
+    let rb = format!("{gap}RB");
+    let pair = || (v(rig, gap), v(rig, &rb));
+    assert!(
+        eventually(|| {
+            let (g, rb) = pair();
+            rb != 0.0 && g == rb
+        })
+        .await,
+        "{gap}, {rb} {:?}",
+        pair()
+    );
+}
+
+/// Wait until every pv in `want` reads its value: the program puts what a
+/// reply says at no fixed time after the command.
+pub async fn settled(rig: &Rig, want: &[(&str, f64)]) {
+    let got = || {
+        want.iter()
+            .map(|&(pv, _)| (pv, v(rig, pv)))
+            .collect::<Vec<_>>()
+    };
+    assert!(eventually(|| got() == want).await, "{:?}", got());
+}
+
+/// Wait until errMsg reads `msg`.
+pub async fn said(rig: &Rig, msg: &str) {
+    assert!(
+        eventually(|| s(rig, "errMsg") == msg).await,
+        "errMsg {:?}",
+        s(rig, "errMsg")
+    );
+}
+
+/// Give what must not follow the time to show. What must follow is waited for
+/// by [`eventually`], [`settled`] or [`said`]: a starved program can need
+/// longer than this.
 pub async fn quiet() {
     task::sleep(Duration::from_millis(1500)).await;
 }

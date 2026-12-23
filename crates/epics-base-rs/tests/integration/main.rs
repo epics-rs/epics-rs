@@ -49,6 +49,7 @@ mod a_departed_db_link_answers_as_its_ca_link;
 mod a_departed_db_link_opens_as_its_fields_ca_link;
 mod a_device_object_row_is_not_a_soft_channel;
 mod a_device_read_prec_is_served_live;
+mod a_disabled_cycle_restarts_the_queued_put;
 mod a_dollar_link_put_opens_its_cp_link;
 mod a_dollar_subscription_reads_chars;
 mod a_dset_init_sees_and_overrides_a_constant_dol;

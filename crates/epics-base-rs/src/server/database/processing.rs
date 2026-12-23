@@ -4050,8 +4050,8 @@ impl LinkInputs {
 /// calc ~30 instructions a cycle that never takes it. The owned arm reaches
 /// it through [`PvDatabase::process_disabled`].
 macro_rules! disabled_exit {
-    ($guard:ident, $traced:ident) => {{
-        let notify = {
+    ($db:expr, $name:ident, $guard:ident, $traced:ident) => {{
+        let (notify, exit) = {
             let instance = $guard.hold();
             // C `dbAccess.c:570-571`.
             if $traced {
@@ -4092,7 +4092,7 @@ macro_rules! disabled_exit {
                 instance.notify_field("SEVR", EventMask::VALUE);
                 instance.notify_field("VAL", EventMask::VALUE | EventMask::ALARM);
             }
-            notify
+            (notify, instance.pact_exit_without_release())
         };
         $guard.release();
         // Fire dbNotifyCompletion outside the record lock —
@@ -4104,6 +4104,7 @@ macro_rules! disabled_exit {
         if let Some(ws) = notify {
             ws.leave();
         }
+        $db.apply_pact_exit($name, exit);
     }};
 }
 
@@ -7293,7 +7294,7 @@ impl PvDatabase {
         let (status, call) = {
             let instance = guard.hold();
             if instance.common.disa == instance.common.disv {
-                Self::process_disabled(guard, traced);
+                self.process_disabled(name, guard, traced);
                 return Some(Ok(()));
             }
             let mut snapshot = crate::server::record::ProcessSnapshot::new();
@@ -7324,8 +7325,8 @@ impl PvDatabase {
     /// [`disabled_exit!`] for the owned arm, kept out of its line.
     #[cold]
     #[inline(never)]
-    fn process_disabled(guard: &mut DataGuard<'_>, traced: bool) {
-        disabled_exit!(guard, traced);
+    fn process_disabled(&self, name: &[u8], guard: &mut DataGuard<'_>, traced: bool) {
+        disabled_exit!(self, name, guard, traced);
     }
 
     /// [`Self::process_cycle`] in a frame of its own, for a hop frame: the
@@ -7474,7 +7475,7 @@ impl PvDatabase {
                 None => disabled,
             };
             if disabled {
-                disabled_exit!(guard, traced);
+                disabled_exit!(self, name, guard, traced);
                 return sdis_status.map_err(CaError::ProcessStatus);
             }
         }

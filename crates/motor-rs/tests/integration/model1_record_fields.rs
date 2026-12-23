@@ -137,7 +137,7 @@ async fn wait_for(calls: &Mutex<Vec<Call>>, done: impl Fn(&[Call]) -> bool) {
 #[tokio::test]
 async fn a_home_is_given_the_records_fields_ahead_of_it() {
     let (db, calls) = boot(0).await;
-    db.put_record_field_from_ca("V:m0", "HOMF", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("V:m0", "HOMF", EpicsValue::Short(1))
         .await
         .unwrap();
     wait_for(&calls, |c| c.contains(&Call::Home)).await;
@@ -159,7 +159,7 @@ async fn a_transaction_that_does_not_move_carries_no_fields() {
     db.put_record_field_from_ca("V:m1", "SET", EpicsValue::Short(1))
         .await
         .unwrap();
-    db.put_record_field_from_ca("V:m1", "DVAL", EpicsValue::Double(5.0))
+    db.put_record_field_from_ca_no_notify("V:m1", "DVAL", EpicsValue::Double(5.0))
         .await
         .unwrap();
     wait_for(&calls, |c| !c.is_empty()).await;

@@ -57,8 +57,7 @@ fn num(db: &PvDatabase, pv: &str) -> f64 {
 }
 
 async fn put(db: &PvDatabase, rec: &str, field: &str, v: f64) {
-    let _ = db
-        .put_record_field_from_ca(rec, field, EpicsValue::Double(v))
+    db.put_record_field_from_ca_no_notify(rec, field, EpicsValue::Double(v))
         .await
         .unwrap();
 }

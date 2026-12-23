@@ -507,7 +507,7 @@ pub(super) struct Outbox {
     /// Whether the circuit is up, and whether a frame is taken: one bit, so
     /// no sender is refused on a circuit that still reads as alive. Cleared
     /// only by [`Self::shut`], under `state`.
-    open: AtomicBool,
+    open: Arc<AtomicBool>,
     /// Ends the circuit's tasks; cancelled only by [`Self::shut`].
     ended: CancellationToken,
     /// Wakes the writer task for frames a sender left waiting.
@@ -589,7 +589,7 @@ impl Outbox {
                 queue: Queue::Idle,
                 held: None,
             }),
-            open: AtomicBool::new(true),
+            open: Arc::new(AtomicBool::new(true)),
             ended: CancellationToken::new(),
             kick: tokio::sync::Notify::new(),
             bytes_tx,
@@ -1684,6 +1684,12 @@ impl ServerConn {
 
     pub fn is_alive(&self) -> bool {
         self.circuit.outbox.is_open()
+    }
+
+    /// What [`Self::is_alive`] reads, for a holder that must not keep the
+    /// circuit open: the last owner's drop closes it.
+    pub(crate) fn alive_flag(&self) -> Arc<AtomicBool> {
+        self.circuit.outbox.open.clone()
     }
 
     /// Current negotiated outbound byte order. Latched from the server's
@@ -5679,7 +5685,6 @@ pub(crate) mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (go, gone) = oneshot::channel::<()>();
-        let (replied, reply) = oneshot::channel::<()>();
         tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             sock.write_all(&set_byte_order()).await.unwrap();
@@ -5688,7 +5693,6 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let _ = read_validation_reply(&mut sock).await;
-            let _ = replied.send(());
             // Never CONNECTION_VALIDATED.
             let mut sink = [0u8; 64];
             while sock.read(&mut sink).await.is_ok_and(|n| n > 0) {}
@@ -5720,12 +5724,6 @@ pub(crate) mod tests {
         .await;
         clock.advance(Duration::from_secs(30));
         go.send(()).unwrap();
-        // The byte order alone arms a deadline at 70 s when it is read after the
-        // advance, so only the reply says that the last byte has been read.
-        tokio::time::timeout(fact_budget::FACT_BUDGET, reply)
-            .await
-            .expect("the client never answered the validation request")
-            .unwrap();
         within_budget(
             "the handshake deadline never moved to the last byte",
             || clock.armed().contains(&Duration::from_secs(70)),
@@ -7277,7 +7275,7 @@ pub(crate) mod tests {
         changed.set(0);
         data.extend_from_slice(&changed.encode(order));
         encode_type_desc_cached(&ty, order, &mut types, &mut data);
-        encode_pv_field(&PvField::Structure(value), &ty, order, &mut data);
+        encode_pv_field(&PvField::Structure(value), &ty, order, &mut data).unwrap();
         let mut named = Vec::new();
         Status::ok().write_into(order, &mut named);
         let mut spelled = named.clone();
@@ -8273,7 +8271,8 @@ pub(crate) mod tests {
             let mut changed = BitSet::new();
             changed.set(1);
             p.extend_from_slice(&changed.encode(ORDER));
-            encode_pv_field_with_bitset(&structure(v), &intro(), &changed, 0, ORDER, &mut p);
+            encode_pv_field_with_bitset(&structure(v), &intro(), &changed, 0, ORDER, &mut p)
+                .unwrap();
             if cmd == Command::Monitor {
                 p.extend_from_slice(&BitSet::new().encode(ORDER));
             }

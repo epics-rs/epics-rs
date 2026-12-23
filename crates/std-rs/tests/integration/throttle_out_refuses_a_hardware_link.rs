@@ -44,7 +44,7 @@ async fn a_hardware_out_link_is_refused_at_ioc_init() {
         .await
         .unwrap();
     db.ioc_init().await;
-    db.put_record_field_from_ca("T:HW", "VAL", EpicsValue::String("1".into()))
+    db.put_record_field_from_ca_no_notify("T:HW", "VAL", EpicsValue::String("1".into()))
         .await
         .unwrap();
     let get = |pv: &str| db.get_pv(pv).unwrap();

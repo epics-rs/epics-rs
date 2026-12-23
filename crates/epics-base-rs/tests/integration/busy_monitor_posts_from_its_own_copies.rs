@@ -123,7 +123,7 @@ async fn busy_posts_rval_from_its_own_oraw_as_the_oracle_does() {
         }
     }
     for (field, value) in STEPS {
-        db.put_record_field_from_ca("BY", field, EpicsValue::String(value.into()))
+        db.put_record_field_from_ca_no_notify("BY", field, EpicsValue::String(value.into()))
             .await
             .unwrap();
     }

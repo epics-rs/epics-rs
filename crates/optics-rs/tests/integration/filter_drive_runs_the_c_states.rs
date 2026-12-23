@@ -97,7 +97,9 @@ async fn boot(n: usize) -> Fd {
 
 async fn put(ioc: &PvDatabase, pv: &str, v: EpicsValue) {
     let (rec, field) = pv.split_once('.').unwrap_or((pv, "VAL"));
-    ioc.put_record_field_from_ca(rec, field, v).await.unwrap();
+    ioc.put_record_field_from_ca_no_notify(rec, field, v)
+        .await
+        .unwrap();
 }
 
 async fn f64_of(ioc: &PvDatabase, pv: &str) -> f64 {

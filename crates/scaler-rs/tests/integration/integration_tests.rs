@@ -60,7 +60,7 @@ record(scaler, "TEST:SC") {
         .put("TEST:SC.CNT", EpicsValue::Short(1))
         .await
         .unwrap();
-    db.put_record_field_from_ca("TEST:SC", "PROC", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("TEST:SC", "PROC", EpicsValue::Short(1))
         .await
         .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -147,7 +147,7 @@ record(scaler, "TEST:SC3") {
         .put("TEST:SC3.CNT", EpicsValue::Short(1))
         .await
         .unwrap();
-    db.put_record_field_from_ca("TEST:SC3", "PROC", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("TEST:SC3", "PROC", EpicsValue::Short(1))
         .await
         .unwrap();
 

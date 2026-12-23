@@ -121,7 +121,7 @@ fn assert_streams(readers: &mut [Vec<EventReader>], stream: &str) {
 
 async fn put(fx: &MotorFixture, field: &str, value: f64) {
     fx.db
-        .put_record_field_from_ca("M1", field, EpicsValue::Double(value))
+        .put_record_field_from_ca_no_notify("M1", field, EpicsValue::Double(value))
         .await
         .unwrap();
 }

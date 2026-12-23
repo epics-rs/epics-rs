@@ -188,7 +188,9 @@ async fn a_readback_during_a_queued_write_ends_at_the_drivers_last_value() {
             EpicsValue::String("Done".into()),
         ),
     ] {
-        db.put_record_field_from_ca(name, "VAL", put).await.unwrap();
+        db.put_record_field_from_ca_no_notify(name, "VAL", put)
+            .await
+            .unwrap();
         assert_eq!(settled(&db, name, &idle).await, idle, "{name}");
     }
 }

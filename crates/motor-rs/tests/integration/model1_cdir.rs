@@ -123,7 +123,7 @@ record(motor, "D:m") { field(DTYP, "TestCdir") field(OUT, "#C0 S0 @") field(MRES
         .await
         .unwrap();
     db.scan_control().run();
-    db.put_record_field_from_ca("D:m", "VAL", EpicsValue::Double(5.0))
+    db.put_record_field_from_ca_no_notify("D:m", "VAL", EpicsValue::Double(5.0))
         .await
         .unwrap();
     // The card never reports done: the move's facts are the driver's read

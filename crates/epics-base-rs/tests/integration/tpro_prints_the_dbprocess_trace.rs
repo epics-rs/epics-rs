@@ -188,7 +188,7 @@ record(calc, "E") { }
         .build()
         .await
         .unwrap();
-    db.put_record_field_from_ca("D", "PROC", EpicsValue::Char(1))
+    db.put_record_field_from_ca_no_notify("D", "PROC", EpicsValue::Char(1))
         .await
         .unwrap();
     epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(300)).await;

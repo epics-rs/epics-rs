@@ -79,19 +79,21 @@ async fn lsi_soft_read_matches_softioc() {
     assert_eq!(state(&db), (4.0, "abc".into(), 0.0), "proc2");
 }
 
-/// `dbGetLinkLS`'s `pbuffer[--len] = 0` (`dbLink.c:519`) overwrites the last
-/// char element read, on every reader of it: lsi INP and SIOL, lso DOL.
-/// softIoc R7.0.10.1, SIZV 20, sources written with `caput -a`:
+/// A byte array is text up to its first NUL on every reader of `dbGetLinkLS`:
+/// lsi INP and SIOL, lso DOL. The last element gives way to the NUL only when
+/// the read filled SIZV, and a scalar byte reads as its digits. A kept
+/// difference: C overwrites the last element of every read
+/// (`pbuffer[--len] = 0`, `dbLink.c:519`), so softIoc R7.0.10.1 loses a
+/// character of `hij` ("hi"), of 19 chars (18) and of `a` (""), and reads
+/// `W.UDF` as "". It agrees on the rest (SIZV 20, `caput -a`):
 ///
 /// ```text
-/// NORD 0 (VAL xyz)  -> xyz  LEN 4     abc..s (19) -> 18 chars LEN 19
-/// h i j             -> hi   LEN 3     abc..v (22) -> 19 chars LEN 20
+/// NORD 0 (VAL xyz)  -> xyz  LEN 4     abc..v (22) -> 19 chars LEN 20
 /// a b \0 d          -> ab   LEN 3     a b c d \0  -> abcd     LEN 5
-/// a                 -> ""   LEN 1     INP W.UDF (scalar UCHAR) -> "" LEN 1
 /// lso SIZV 100, DOL 70 chars + NUL -> LEN 71
 /// ```
 #[epics_macros_rs::epics_test]
-async fn a_char_source_loses_its_last_read_byte_like_softioc() {
+async fn a_char_source_reads_as_the_text_before_its_first_nul() {
     const DB: &str = r#"
 record(waveform, "W") { field(FTVL, "CHAR") field(NELM, "100") }
 record(waveform, "WU") { field(FTVL, "UCHAR") field(NELM, "100") }
@@ -129,18 +131,20 @@ record(lso, "O100") { field(DOL, "W") field(OMSL, "closed_loop") field(SIZV, "10
     process(&db, "LS").await;
     assert_eq!(
         (text(&db, "LS"), num(&db, "LS.LEN")),
-        (String::new(), 1.0),
+        ("1".to_string(), 2.0),
         "LS"
     );
 
     let abc = |n: usize| (b'a'..).take(n).collect::<Vec<u8>>();
-    let rows: [(Vec<u8>, &str); 6] = [
-        (b"hij".to_vec(), "hi"),
-        (abc(19), "abcdefghijklmnopqr"),
+    let rows: [(Vec<u8>, &str); 8] = [
+        (b"hij".to_vec(), "hij"),
+        (abc(19), "abcdefghijklmnopqrs"),
+        (abc(20), "abcdefghijklmnopqrs"),
         (abc(22), "abcdefghijklmnopqrs"),
         (b"ab\0d".to_vec(), "ab"),
         (b"abcd\0".to_vec(), "abcd"),
-        (b"a".to_vec(), ""),
+        (b"\0b".to_vec(), ""),
+        (b"a".to_vec(), "a"),
     ];
     for (bytes, want) in rows {
         db.put_record_field_from_ca("W", "VAL", EpicsValue::CharArray(bytes.as_slice().into()))

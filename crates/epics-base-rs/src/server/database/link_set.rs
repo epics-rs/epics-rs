@@ -544,6 +544,13 @@ impl<'a> LinkRef<'a> {
         self.link.serial()
     }
 
+    /// The link's latch, for an lset acting for the link after this call,
+    /// which [`OpenLatch::is_removed`](crate::server::record::OpenLatch::is_removed)
+    /// tells once the database removed it.
+    pub fn latch(&self) -> &'a crate::server::record::OpenLatch {
+        self.link
+    }
+
     /// The database removed the link ([`LinkSet::remove_link`]): an lset
     /// that keeps a channel per link checks this under the lock it inserts
     /// the channel under, so an open that was in flight across the removal

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use epics_base_rs::runtime::task::Reactor;
-use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::database::{LinkSerial, PvDatabase};
 use epics_base_rs::types::RecordName;
 
 use super::PvaLinkRegistry;
@@ -52,11 +52,12 @@ impl ChannelOpener {
         cfg: &Arc<PvaLinkConfig>,
         record: &RecordName,
         field: &str,
+        link: LinkSerial,
     ) -> PvaLinkResult<Arc<PvaLink>> {
         self.admit(cfg)?;
         Ok(self
             .registry
-            .attach_started(cfg, record, field, &self.reactor))
+            .attach_started(cfg, record, field, link, &self.reactor))
     }
 
     fn admit(&self, cfg: &PvaLinkConfig) -> PvaLinkResult<()> {

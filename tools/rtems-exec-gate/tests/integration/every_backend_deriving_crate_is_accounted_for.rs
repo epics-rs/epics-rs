@@ -162,11 +162,47 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ("epics-base-rs", "tests/integration/client_server.rs"),
     (
         "epics-bridge-rs",
+        "tests/alloc/connected_pva_link_lset_calls_allocate_nothing.rs",
+    ),
+    (
+        "epics-bridge-rs",
+        "tests/alloc/pva_forward_link_dispatch_alloc.rs",
+    ),
+    (
+        "epics-bridge-rs",
         "tests/integration/a_bare_ca_link_opens_no_pva_channel.rs",
     ),
     (
         "epics-bridge-rs",
+        "tests/integration/a_channel_the_gateway_ends_answers_its_puts.rs",
+    ),
+    (
+        "epics-bridge-rs",
         "tests/integration/a_compress_pva_inp_of_an_empty_array_keeps_its_ring.rs",
+    ),
+    (
+        "epics-bridge-rs",
+        "tests/integration/a_gateway_monitor_waits_for_a_late_upstream.rs",
+    ),
+    (
+        "epics-bridge-rs",
+        "tests/integration/a_gateway_peer_sees_one_order_at_any_worker_count.rs",
+    ),
+    (
+        "epics-bridge-rs",
+        "tests/integration/a_gateway_waits_for_a_late_upstream_type.rs",
+    ),
+    (
+        "epics-bridge-rs",
+        "tests/integration/a_put_its_client_gave_up_leaves_the_record.rs",
+    ),
+    (
+        "epics-bridge-rs",
+        "tests/integration/a_pvalink_write_ends_a_waited_put.rs",
+    ),
+    (
+        "epics-bridge-rs",
+        "tests/integration/a_qsrv_put_refuses_an_index_no_enum_holds.rs",
     ),
     (
         "epics-bridge-rs",
@@ -178,19 +214,15 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-bridge-rs",
-        "tests/alloc/connected_pva_link_lset_calls_allocate_nothing.rs",
+        "tests/integration/ca_gateway_keeps_its_own_tls.rs",
     ),
     (
         "epics-bridge-rs",
-        "tests/integration/a_gateway_peer_sees_one_order_at_any_worker_count.rs",
+        "tests/integration/ca_gateway_rs_commands.rs",
     ),
     (
         "epics-bridge-rs",
         "tests/integration/gw_upstream_unresponsive_window.rs",
-    ),
-    (
-        "epics-bridge-rs",
-        "tests/alloc/pva_forward_link_dispatch_alloc.rs",
     ),
     ("epics-bridge-rs", "tests/integration/pva_gateway.rs"),
     (
@@ -255,14 +287,6 @@ const SCOPE_GATED: &[(&str, &str)] = &[
         "epics-bridge-rs",
         "tests/integration/tpro_names_the_pva_client.rs",
     ),
-    (
-        "epics-bridge-rs",
-        "tests/integration/ca_gateway_keeps_its_own_tls.rs",
-    ),
-    (
-        "epics-bridge-rs",
-        "tests/integration/ca_gateway_rs_commands.rs",
-    ),
     ("epics-ca-rs", "src/client/mod.rs"),
     ("epics-ca-rs", "src/client/sync_group.rs"),
     ("epics-ca-rs", "src/client/transport.rs"),
@@ -271,7 +295,27 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ("epics-ca-rs", "src/server/tcp.rs"),
     (
         "epics-ca-rs",
+        "tests/alloc/a_monitor_update_allocates_nothing_on_the_client.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/alloc/a_network_ca_inp_count_allocates_nothing.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/alloc/scan_thread_monitor_post_allocates_nothing.rs",
+    ),
+    (
+        "epics-ca-rs",
         "tests/integration/a_bad_native_type_refuses_only_its_channel.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/integration/a_build_without_tls_refuses_a_tls_setup.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/integration/a_c_repeater_finds_a_live_client_alive.rs",
     ),
     (
         "epics-ca-rs",
@@ -291,15 +335,11 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-ca-rs",
+        "tests/integration/a_long_string_record_reads_bytes_through_a_ca_link.rs",
+    ),
+    (
+        "epics-ca-rs",
         "tests/integration/a_loopback_interface_binds_two_responder_sockets.rs",
-    ),
-    (
-        "epics-ca-rs",
-        "tests/alloc/a_monitor_update_allocates_nothing_on_the_client.rs",
-    ),
-    (
-        "epics-ca-rs",
-        "tests/alloc/a_network_ca_inp_count_allocates_nothing.rs",
     ),
     (
         "epics-ca-rs",
@@ -319,10 +359,6 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-ca-rs",
-        "tests/integration/a_c_repeater_finds_a_live_client_alive.rs",
-    ),
-    (
-        "epics-ca-rs",
         "tests/integration/a_put_to_an_unopened_remote_link_is_refused.rs",
     ),
     (
@@ -335,15 +371,27 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-ca-rs",
-        "tests/integration/a_string_put_to_an_enum_link_goes_as_dbr_string.rs",
-    ),
-    (
-        "epics-ca-rs",
         "tests/integration/a_remote_link_put_that_does_not_convert_alarms.rs",
     ),
     (
         "epics-ca-rs",
+        "tests/integration/a_search_flood_leaves_the_circuits_served.rs",
+    ),
+    (
+        "epics-ca-rs",
         "tests/integration/a_second_shell_s_as_init_reaches_the_ca_server.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/integration/a_server_that_cannot_start_opens_no_prompt.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/integration/a_shell_runs_no_line_once_told_to_stop.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/integration/a_string_put_to_an_enum_link_goes_as_dbr_string.rs",
     ),
     (
         "epics-ca-rs",
@@ -353,12 +401,24 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ("epics-ca-rs", "tests/integration/acf_hot_reload.rs"),
     (
         "epics-ca-rs",
+        "tests/integration/an_aborted_run_leaves_nothing_serving.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/integration/an_alarm_acknowledge_is_logged_like_any_put.rs",
+    ),
+    (
+        "epics-ca-rs",
         "tests/integration/an_out_ca_link_sends_no_event_add.rs",
     ),
     (
         "epics-ca-rs",
         "tests/integration/asg_inp_change_reevaluates_access.rs",
     ),
+    ("epics-ca-rs", "tests/integration/b89_pre_v48_reply_cid.rs"),
+    ("epics-ca-rs", "tests/integration/b90_pre_v45_reply_port.rs"),
+    ("epics-ca-rs", "tests/integration/b91_pre_v44_claim.rs"),
+    ("epics-ca-rs", "tests/integration/b92_pre_v42_connect.rs"),
     ("epics-ca-rs", "tests/integration/beacon_ramp_connect.rs"),
     (
         "epics-ca-rs",
@@ -377,6 +437,8 @@ const SCOPE_GATED: &[(&str, &str)] = &[
         "epics-ca-rs",
         "tests/integration/ca_out_link_write_access_gate.rs",
     ),
+    ("epics-ca-rs", "tests/integration/ca_signal_exit.rs"),
+    ("epics-ca-rs", "tests/integration/ca_soak_duration.rs"),
     ("epics-ca-rs", "tests/integration/ca_ts_filter_get_time.rs"),
     ("epics-ca-rs", "tests/integration/ca_ts_filter_probe.rs"),
     ("epics-ca-rs", "tests/integration/caget_dbr_type.rs"),
@@ -416,13 +478,16 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     ("epics-ca-rs", "tests/integration/channel_field_spelling.rs"),
     ("epics-ca-rs", "tests/integration/channel_filters.rs"),
+    ("epics-ca-rs", "tests/integration/cli_attached_equals.rs"),
     ("epics-ca-rs", "tests/integration/cli_cainfo_host.rs"),
     ("epics-ca-rs", "tests/integration/cli_caput_enum_order.rs"),
     ("epics-ca-rs", "tests/integration/cli_client_exception.rs"),
+    ("epics-ca-rs", "tests/integration/cli_closed_stdout.rs"),
     ("epics-ca-rs", "tests/integration/cli_connect_gate.rs"),
     ("epics-ca-rs", "tests/integration/cli_dbr_type_race.rs"),
     ("epics-ca-rs", "tests/integration/cli_denial_output.rs"),
     ("epics-ca-rs", "tests/integration/cli_monitor_separator.rs"),
+    ("epics-ca-rs", "tests/integration/cli_trailing_values.rs"),
     ("epics-ca-rs", "tests/integration/cli_value_format.rs"),
     (
         "epics-ca-rs",
@@ -490,10 +555,6 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-ca-rs",
-        "tests/alloc/scan_thread_monitor_post_allocates_nothing.rs",
-    ),
-    (
-        "epics-ca-rs",
         "tests/integration/softioc_a_ca_put_never_waits_on_the_console.rs",
     ),
     (
@@ -511,53 +572,15 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ("epics-ca-rs", "tests/integration/swait_remote_input.rs"),
     (
         "epics-ca-rs",
+        "tests/integration/the_audit_log_follows_its_file.rs",
+    ),
+    (
+        "epics-ca-rs",
         "tests/integration/the_ca_server_start_prints_rsrvs_bind_lines.rs",
     ),
     (
         "epics-ca-rs",
         "tests/integration/the_ca_servers_set_tcp_nodelay_on_the_accepted_socket.rs",
-    ),
-    ("epics-ca-rs", "tests/integration/tls_end_to_end.rs"),
-    (
-        "epics-ca-rs",
-        "tests/integration/tpro_names_the_ca_client.rs",
-    ),
-    (
-        "epics-ca-rs",
-        "tests/integration/zero_length_array_write_is_not_a_short_frame.rs",
-    ),
-    ("epics-ca-rs", "tests/integration/b89_pre_v48_reply_cid.rs"),
-    ("epics-ca-rs", "tests/integration/b90_pre_v45_reply_port.rs"),
-    ("epics-ca-rs", "tests/integration/b91_pre_v44_claim.rs"),
-    ("epics-ca-rs", "tests/integration/b92_pre_v42_connect.rs"),
-    (
-        "epics-ca-rs",
-        "tests/integration/a_build_without_tls_refuses_a_tls_setup.rs",
-    ),
-    (
-        "epics-ca-rs",
-        "tests/integration/a_search_flood_leaves_the_circuits_served.rs",
-    ),
-    (
-        "epics-ca-rs",
-        "tests/integration/a_server_that_cannot_start_opens_no_prompt.rs",
-    ),
-    (
-        "epics-ca-rs",
-        "tests/integration/a_shell_runs_no_line_once_told_to_stop.rs",
-    ),
-    (
-        "epics-ca-rs",
-        "tests/integration/an_aborted_run_leaves_nothing_serving.rs",
-    ),
-    (
-        "epics-ca-rs",
-        "tests/integration/an_alarm_acknowledge_is_logged_like_any_put.rs",
-    ),
-    ("epics-ca-rs", "tests/integration/ca_signal_exit.rs"),
-    (
-        "epics-ca-rs",
-        "tests/integration/the_audit_log_follows_its_file.rs",
     ),
     (
         "epics-ca-rs",
@@ -575,15 +598,37 @@ const SCOPE_GATED: &[(&str, &str)] = &[
         "epics-ca-rs",
         "tests/integration/the_save_task_needs_no_runtime.rs",
     ),
+    ("epics-ca-rs", "tests/integration/tls_end_to_end.rs"),
     ("epics-ca-rs", "tests/integration/tls_server_setup.rs"),
+    (
+        "epics-ca-rs",
+        "tests/integration/tpro_names_the_ca_client.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/integration/zero_length_array_write_is_not_a_short_frame.rs",
+    ),
     (
         "epics-libcom-rs",
         "tests/integration/a_panic_tokio_catches_is_contained.rs",
     ),
+    ("epics-pva-rs", "src/pvalink/link/overlapping_puts.rs"),
     ("epics-pva-rs", "src/server/pva_server.rs"),
     (
         "epics-pva-rs",
         "tests/integration/a_channel_close_follows_what_its_source_did_first.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/a_channel_closed_when_answered_answers_what_ran.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/a_channel_speaks_the_type_it_attached_to.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/a_close_delivers_what_a_monitor_queued.rs",
     ),
     (
         "epics-pva-rs",
@@ -599,6 +644,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-pva-rs",
+        "tests/integration/a_filtered_monitor_sends_whole_updates.rs",
+    ),
+    (
+        "epics-pva-rs",
         "tests/integration/a_flooded_monitor_keeps_delivering_beside_a_get.rs",
     ),
     (
@@ -611,6 +660,14 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-pva-rs",
+        "tests/integration/a_panicking_source_leaves_its_neighbours_served.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/a_put_into_an_any_sends_the_value_s_own_type.rs",
+    ),
+    (
+        "epics-pva-rs",
         "tests/integration/a_put_resolves_after_its_monitor_callback.rs",
     ),
     (
@@ -619,7 +676,31 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-pva-rs",
+        "tests/integration/a_pvalink_reads_an_integer_with_its_value.rs",
+    ),
+    (
+        "epics-pva-rs",
         "tests/integration/a_ready_put_reply_is_not_held_behind_a_slow_put.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/a_refused_direct_channel_is_asked_again.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/a_running_server_ends_when_asked.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/a_source_added_to_a_running_server_closes_its_channels.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/a_stopped_server_frees_its_ports.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/a_string_record_reads_the_choice_of_a_pva_enum.rs",
     ),
     (
         "epics-pva-rs",
@@ -627,7 +708,27 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-pva-rs",
+        "tests/integration/a_type_read_ends_with_its_last_waiter.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/a_typed_any_request_keeps_its_pipeline.rs",
+    ),
+    (
+        "epics-pva-rs",
         "tests/integration/a_typed_value_put_leaves_absent_members_alone.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/a_value_off_its_type_ends_only_its_op.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/an_any_is_sent_as_its_declared_type.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/an_untyped_any_goes_out_typed.rs",
     ),
     (
         "epics-pva-rs",
@@ -653,6 +754,16 @@ const SCOPE_GATED: &[(&str, &str)] = &[
         "epics-pva-rs",
         "tests/integration/b99_warm_get_after_destroy.rs",
     ),
+    ("epics-pva-rs", "tests/integration/cli_closed_stdout.rs"),
+    ("epics-pva-rs", "tests/integration/cli_delta_marks.rs"),
+    ("epics-pva-rs", "tests/integration/cli_output_mode.rs"),
+    ("epics-pva-rs", "tests/integration/cli_pvlist_bad_server.rs"),
+    (
+        "epics-pva-rs",
+        "tests/integration/cli_pvput_out_of_range.rs",
+    ),
+    ("epics-pva-rs", "tests/integration/cli_tls_keychain.rs"),
+    ("epics-pva-rs", "tests/integration/cli_trailing_values.rs"),
     (
         "epics-pva-rs",
         "tests/integration/create_channel_backpressure.rs",
@@ -684,7 +795,15 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-pva-rs",
+        "tests/integration/interop_pvxs_mods/monitor_type_change.rs",
+    ),
+    (
+        "epics-pva-rs",
         "tests/integration/interop_pvxs_mods/pipeline_r20.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/interop_pvxs_mods/pv_end.rs",
     ),
     (
         "epics-pva-rs",
@@ -727,19 +846,19 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ("epics-pva-rs", "tests/integration/multi_pv_streaming.rs"),
     (
         "epics-pva-rs",
+        "tests/integration/put_open_off_the_read_loop.rs",
+    ),
+    ("epics-pva-rs", "tests/integration/put_session.rs"),
+    ("epics-pva-rs", "tests/integration/put_sink.rs"),
+    ("epics-pva-rs", "tests/integration/put_two_phase.rs"),
+    (
+        "epics-pva-rs",
         "tests/integration/pv_request_follows_reconnect_order.rs",
     ),
     (
         "epics-pva-rs",
         "tests/integration/pv_request_reaches_the_source.rs",
     ),
-    (
-        "epics-pva-rs",
-        "tests/integration/put_open_off_the_read_loop.rs",
-    ),
-    ("epics-pva-rs", "tests/integration/put_session.rs"),
-    ("epics-pva-rs", "tests/integration/put_sink.rs"),
-    ("epics-pva-rs", "tests/integration/put_two_phase.rs"),
     ("epics-pva-rs", "tests/integration/report_info.rs"),
     ("epics-pva-rs", "tests/integration/rpc_empty_reply.rs"),
     ("epics-pva-rs", "tests/integration/rpc_pvrequest.rs"),
@@ -756,6 +875,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     (
         "epics-pva-rs",
         "tests/integration/subscription_callbacks_run_in_wire_order.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/the_monitors_of_a_connection_share_a_byte_bound.rs",
     ),
     ("epics-pva-rs", "tests/integration/tls.rs"),
     (

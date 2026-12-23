@@ -143,7 +143,7 @@ async fn boot(presets: &[(&str, f64)]) -> Flex {
 /// A CA put, which processes the record as a client's would.
 async fn put(ioc: &PvDatabase, pv: &str, v: f64) {
     let (record, field) = pv.split_once('.').unwrap_or((pv, "VAL"));
-    ioc.put_record_field_from_ca(record, field, EpicsValue::Double(v))
+    ioc.put_record_field_from_ca_no_notify(record, field, EpicsValue::Double(v))
         .await
         .unwrap();
 }

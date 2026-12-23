@@ -124,14 +124,14 @@ record(motor, "T:m") { field(DTYP, "TestStopSync") field(OUT, "#C0 S0 @") field(
         .unwrap();
     db.scan_control().run();
     let get = |field: &str| db.get_pv(format!("T:m.{field}")).unwrap();
-    db.put_record_field_from_ca("T:m", "VAL", EpicsValue::Double(8.0))
+    db.put_record_field_from_ca_no_notify("T:m", "VAL", EpicsValue::Double(8.0))
         .await
         .unwrap();
     assert!(
         crate::common::wait_until(|| get("MOVN") == EpicsValue::Short(1)).await,
         "the move never ran"
     );
-    db.put_record_field_from_ca("T:m", "STOP", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("T:m", "STOP", EpicsValue::Short(1))
         .await
         .unwrap();
     assert!(

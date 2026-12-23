@@ -76,7 +76,7 @@ async fn the_delayed_write_keeps_the_first_pass_value() {
         .unwrap();
     idle(&db, "AO:OROC").await;
     assert_eq!(double(&db, "TGT2"), 10.0);
-    db.put_record_field_from_ca("AO:OROC", "VAL", EpicsValue::Double(20.0))
+    db.put_record_field_from_ca_no_notify("AO:OROC", "VAL", EpicsValue::Double(20.0))
         .await
         .unwrap();
     idle(&db, "AO:OROC").await;

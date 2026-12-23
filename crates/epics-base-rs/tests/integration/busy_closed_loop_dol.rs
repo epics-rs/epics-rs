@@ -117,7 +117,7 @@ record(busy, "B") { field(DTYP, "Soft Channel") field(OMSL, "closed_loop") field
 "#,
     )
     .await;
-    db.put_record_field_from_ca("B", "VAL", EpicsValue::Enum(1))
+    db.put_record_field_from_ca_no_notify("B", "VAL", EpicsValue::Enum(1))
         .await
         .unwrap();
     assert_eq!(val(&db, "B"), Some(1.0));

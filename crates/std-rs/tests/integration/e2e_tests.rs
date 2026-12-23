@@ -107,7 +107,7 @@ record(throttle, "THR2") {
 
     // Second value during delay — queued
     server.put("THR2", EpicsValue::Double(20.0)).await.unwrap();
-    db.put_record_field_from_ca("THR2", "PROC", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("THR2", "PROC", EpicsValue::Short(1))
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -160,7 +160,7 @@ record(scaler, "SC") {
 
     // Start counting
     server.put("SC.CNT", EpicsValue::Short(1)).await.unwrap();
-    db.put_record_field_from_ca("SC", "PROC", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("SC", "PROC", EpicsValue::Short(1))
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;

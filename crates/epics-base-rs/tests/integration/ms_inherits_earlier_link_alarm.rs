@@ -47,7 +47,7 @@ async fn a_later_ms_link_inherits_an_earlier_links_failure() {
     assert_eq!(alarm("DF"), LINK_INVALID, "DF");
     assert_eq!(alarm("TB"), LINK_INVALID, "TB inherits OUTA's failure");
 
-    db.put_record_field_from_ca("SQ", "PROC", EpicsValue::Double(1.0))
+    db.put_record_field_from_ca_no_notify("SQ", "PROC", EpicsValue::Double(1.0))
         .await
         .unwrap();
     // seq writes its links from a callback, after the put returns.

@@ -189,7 +189,7 @@ fn post(db: &epics_base_rs::server::database::PvDatabase, posts: &[(String, Epic
 
 /// A CA put to `{P}field`, processing the record as a client's would.
 async fn put(db: &epics_base_rs::server::database::PvDatabase, field: &str, v: f64) {
-    db.put_record_field_from_ca(format!("{P}{field}"), "VAL", EpicsValue::Double(v))
+    db.put_record_field_from_ca_no_notify(format!("{P}{field}"), "VAL", EpicsValue::Double(v))
         .await
         .unwrap();
 }

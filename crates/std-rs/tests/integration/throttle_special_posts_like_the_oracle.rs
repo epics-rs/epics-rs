@@ -143,7 +143,7 @@ async fn streams(
             stream.lock().unwrap().push_str(STEP);
         }
         let Step::Put(rec, field, value) = *step;
-        db.put_record_field_from_ca(rec, field, EpicsValue::String(value.into()))
+        db.put_record_field_from_ca_no_notify(rec, field, EpicsValue::String(value.into()))
             .await
             .unwrap();
     }

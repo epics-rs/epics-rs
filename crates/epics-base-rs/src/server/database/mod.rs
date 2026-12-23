@@ -1324,7 +1324,7 @@ impl<T> Drop for MapReadGuard<'_, T> {
 impl Drop for PvDatabaseInner {
     fn drop(&mut self) {
         for rec in self.records.lock.get_mut().values() {
-            rec.write().destroy();
+            let _ = rec.write().destroy();
         }
     }
 }
@@ -2816,7 +2816,13 @@ impl PvDatabase {
     ) -> Option<Arc<ProcessVariable>> {
         let pv = self.simple_pv_bytes(name).filter(which)?;
         self.end_opening(&PvEntry::Simple(pv.clone()), || {
-            self.inner.simple_pvs.lock().remove(name);
+            {
+                let mut pvs = self.inner.simple_pvs.lock();
+                self.inner
+                    .simple_pvs_removed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                pvs.remove(name);
+            }
             self.inner
                 .simple_pvs_revision
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -2850,7 +2856,10 @@ impl PvDatabase {
                 pv.destroy();
             }
             PvEntry::Record(rec) => {
-                rec.write().destroy();
+                let ended = rec.write().destroy();
+                if let Some(set) = ended {
+                    self.cancel_notify(&set);
+                }
             }
         }
         self.signal_destroyed();
@@ -6006,7 +6015,7 @@ mod tests {
         db.add_pv("P", EpicsValue::Double(1.0)).await.unwrap();
         let old = db.find_pv("P").unwrap();
         old.set_access_hook(access(false));
-        old.set_read_hook(Arc::new(|| Box::pin(async { Err(CaError::Disconnected) })));
+        old.set_read_hook(Arc::new(|_| Box::pin(async { Err(CaError::Disconnected) })));
         old.set_metadata(metadata("mm", Some("OLD")));
 
         let new = ProcessVariable::new("P", EpicsValue::Enum(0));

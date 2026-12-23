@@ -234,7 +234,7 @@ async fn throttle_value_put_posts_as_the_oracle_does() {
         for stream in &streams {
             stream.lock().unwrap().push_str(STEP);
         }
-        db.put_record_field_from_ca("T", field, EpicsValue::String(value.into()))
+        db.put_record_field_from_ca_no_notify("T", field, EpicsValue::String(value.into()))
             .await
             .unwrap();
     }

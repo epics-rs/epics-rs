@@ -3138,6 +3138,23 @@ impl PluginPortDriver {
         Ok(WriteOutcome::from(verdict).set_int32(nd.file_path_exists, 0, exists as i32))
     }
 
+    /// C stores the written value on entry (NDPluginFile.cpp:803) and what
+    /// the param keeps over it, so the kept value is posted even where the
+    /// param held it before the write: a busy record waits for that post.
+    fn store_kept<T: Copy>(
+        &mut self,
+        (first, zero): (Option<i32>, bool),
+        written_then_kept: [T; 2],
+        set: impl Fn(&mut PortDriverBase, i32, T) -> AsynResult<()>,
+    ) -> AsynResult<()> {
+        for addr in first.into_iter().chain(zero.then_some(0)) {
+            for value in written_then_kept {
+                set(&mut self.base, addr, value)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Store what a write override set beside the written param, print its
     /// lines, and post `posts`. A side param at any other address waits for
     /// that address's next post, as NDPluginAttribute's Reset leaves
@@ -3683,12 +3700,13 @@ impl PortDriver for PluginPortDriver {
             self.hand_on.get(),
         );
         let verdict = verdict.under(base.verdict);
+        let written = value;
         let value = verdict.kept();
         let own = self.is_own(reason);
-        let (at, zero) = self.int32_epilogue.stores(addr, own);
-        for a in at.into_iter().chain(zero.then_some(0)) {
-            self.base.set_int32_param(reason, a, value)?;
-        }
+        let at = self.int32_epilogue.stores(addr, own);
+        self.store_kept(at, [written, value], |base, a, v| {
+            base.set_int32_param(reason, a, v)
+        })?;
         let base_class = reason < self.first_plugin_param;
         if base_class {
             // NDPluginDriver.cpp:690-692 hands these to asynNDArrayDriver.
@@ -3771,12 +3789,13 @@ impl PortDriver for PluginPortDriver {
         } = self
             .validator
             .float64(reason, addr, value, WriteVerdict::Accept(value), &self.base);
+        let written = value;
         let value = verdict.kept();
         let own = self.is_own(reason);
-        let (at, zero) = self.float64_epilogue.stores(addr, own);
-        for a in at.into_iter().chain(zero.then_some(0)) {
-            self.base.set_float64_param(reason, a, value)?;
-        }
+        let at = self.float64_epilogue.stores(addr, own);
+        self.store_kept(at, [written, value], |base, a, v| {
+            base.set_float64_param(reason, a, v)
+        })?;
         let posts = self.float64_epilogue.posts(addr, own);
         self.store_side(posts, side, trace)?;
         self.send_published(publish, addressed);
@@ -3812,7 +3831,10 @@ impl PortDriver for PluginPortDriver {
         let base_ok = matches!(base.verdict, WriteVerdict::Accept(_));
         let verdict = verdict.under(base.verdict);
         let value = verdict.kept();
-        self.base.set_string_param(reason, addr, &value)?;
+        let at = WriteEpilogue::Addr.stores(addr, true);
+        self.store_kept(at, [written, &value], |base, a, v| {
+            base.set_string_param(reason, a, v)
+        })?;
         // The rest of `asynNDArrayDriver::writeOctet` (NDPluginDriver.cpp:839-841):
         // its FilePath branch is `base_octet`'s. No status is ignored here: the
         // NDAttributesFile/NDAttributesMacros rules already drop
@@ -8592,6 +8614,105 @@ mod tests {
         assert_eq!(*seen.lock(), vec![6, 0]);
     }
 
+    type PostLog = Arc<parking_lot::Mutex<Vec<String>>>;
+
+    fn driver_of<P: NDPluginProcess>(port: &str, processor: P) -> PluginPortDriver {
+        let wiring = test_wiring();
+        wiring.register_output(
+            "UP",
+            Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mut drv, _, _) = PluginPortDriver::new(
+            port,
+            "Refusing",
+            10,
+            0,
+            &"UP".into(),
+            tx,
+            processor,
+            None,
+            1_000_000,
+            wiring,
+            PLUGIN_MAX_THREADS,
+        )
+        .unwrap();
+        drv.base
+            .own_interrupts(epics_libcom_rs::runtime::interrupt_accept::InterruptGate::opened());
+        drv
+    }
+
+    fn log_posts(
+        drv: &PluginPortDriver,
+        reason: usize,
+        addr: i32,
+    ) -> (PostLog, impl Sized + use<>) {
+        let seen = PostLog::default();
+        let log = seen.clone();
+        let sync = drv
+            .base
+            .interrupts
+            .register_sync_callback(
+                asyn_rs::interrupt::InterruptFilter {
+                    reason: Some(reason),
+                    addr: Some(addr),
+                    ..Default::default()
+                },
+                move |iv| log.lock().push(format!("{:?}", iv.value)),
+            )
+            .unwrap();
+        (seen, sync)
+    }
+
+    /// C stores the written value before the one the param keeps
+    /// (NDPluginDriver.cpp:704, :796, :832), so its `callParamCallbacks`
+    /// posts the kept one though the param held it before the write.
+    #[test]
+    fn a_write_the_plugin_changes_posts_the_kept_value_it_already_held() {
+        let processor = ValidatingProcessor::default();
+        let ids = processor.ids.clone();
+        let mut drv = driver_of("KEPTPOST", processor);
+        let (limit, _, gain, name) = *ids.lock();
+        let threads = drv.plugin_params.num_threads;
+
+        let (posts, _sync) = log_posts(&drv, limit, 0);
+        let put = |drv: &mut PluginPortDriver, value| {
+            let ok = drv.io_write_int32(&mut AsynUser::new(limit), value).is_ok();
+            (ok, std::mem::take(&mut *posts.lock()))
+        };
+        let int = |v: i32| vec![format!("Int32({v})")];
+        assert_eq!(put(&mut drv, 5), (true, int(5)));
+        assert_eq!(put(&mut drv, 5), (true, vec![]), "an accepted repeat");
+        assert_eq!(put(&mut drv, 50), (false, int(10)));
+        assert_eq!(put(&mut drv, 50), (false, int(10)));
+        assert_eq!(put(&mut drv, 10), (true, vec![]));
+
+        let (posts, _sync) = log_posts(&drv, threads, 0);
+        for _ in 0..2 {
+            posts.lock().clear();
+            drv.io_write_int32(&mut AsynUser::new(threads), 50)
+                .unwrap_err();
+            let max = drv.base.get_int32_param(threads, 0).unwrap();
+            assert_eq!(*posts.lock(), int(max), "NDPluginDriver's own clamp");
+        }
+
+        let (posts, _sync) = log_posts(&drv, gain, 0);
+        drv.io_write_float64(&mut AsynUser::new(gain), 2.0).unwrap();
+        drv.io_write_float64(&mut AsynUser::new(gain), 2.0).unwrap();
+        drv.io_write_float64(&mut AsynUser::new(gain), -1.0)
+            .unwrap_err();
+        assert_eq!(*posts.lock(), ["Float64(2.0)"; 2]);
+
+        let (posts, _sync) = log_posts(&drv, name, 0);
+        drv.io_write_octet(&mut AsynUser::new(name), b"good")
+            .unwrap();
+        drv.io_write_octet(&mut AsynUser::new(name), b"good")
+            .unwrap();
+        drv.io_write_octet(&mut AsynUser::new(name), b"old")
+            .unwrap_err();
+        assert_eq!(*posts.lock(), [r#"Octet("good")"#; 2]);
+    }
+
     /// NDPluginDriver.cpp:832 stores `(char *)value`: the text before the
     /// first NUL.
     #[test]
@@ -8624,7 +8745,7 @@ mod tests {
 
     /// A multi-address plugin whose writes set STATUS at address 0, as
     /// ROIStat's TSControl sets TSAcquiring, ending each int32/float64 write
-    /// in `EPILOGUE`.
+    /// in `EPILOGUE`; it refuses a 9 and keeps 0.
     #[derive(Default)]
     struct AddrZeroStatus<const EPILOGUE: u8> {
         ids: Arc<parking_lot::Mutex<(usize, usize, usize, usize)>>,
@@ -8671,6 +8792,13 @@ mod tests {
             verdict: WriteVerdict<i32>,
             _params: &mut WritePort<'_>,
         ) -> WriteOutcome<i32> {
+            let verdict = match value {
+                9 => WriteVerdict::Refuse {
+                    keep: 0,
+                    message: "nine".into(),
+                },
+                _ => verdict,
+            };
             WriteOutcome::from(verdict).set_int32(self.ids.lock().3, 0, value)
         }
         fn validate_float64(
@@ -8779,6 +8907,36 @@ mod tests {
     #[test]
     fn a_zero_only_write_leaves_the_written_address_unposted() {
         assert_eq!(status_posts::<2>("EPIZERO"), (vec![1, 2], vec![]));
+    }
+
+    /// The refused write's 0 goes out wherever the override stores: a `Zero`
+    /// one keeps a param of its own at list 0 alone.
+    #[test]
+    fn a_refused_write_posts_its_kept_value_at_every_address_it_is_stored_at() {
+        fn posted<const EPILOGUE: u8>(port: &str) -> [[usize; 2]; 2] {
+            let processor = AddrZeroStatus::<EPILOGUE>::default();
+            let ids = processor.ids.clone();
+            let mut drv = driver_of(port, processor);
+            let own = ids.lock().0;
+            let base = drv.ndarray_params.file_number;
+            [own, base].map(|reason| {
+                for addr in [0, 1] {
+                    drv.base.set_int32_param(reason, addr, 0).unwrap();
+                    drv.base.call_param_callbacks(addr).unwrap();
+                }
+                let seen = [0, 1].map(|addr| log_posts(&drv, reason, addr));
+                drv.io_write_int32(&mut AsynUser::new(reason).with_addr(1), 9)
+                    .unwrap_err();
+                seen.map(|(posts, _)| {
+                    let posts = posts.lock();
+                    assert!(posts.iter().all(|v| v == "Int32(0)"));
+                    posts.len()
+                })
+            })
+        }
+        assert_eq!(posted::<0>("KEPTADDR"), [[0, 1], [0, 1]]);
+        assert_eq!(posted::<1>("KEPTADDRZERO"), [[0, 1], [0, 1]]);
+        assert_eq!(posted::<2>("KEPTZERO"), [[1, 0], [1, 1]]);
     }
 
     /// Writes 1 to the base-class reason `write` at address 1 of an

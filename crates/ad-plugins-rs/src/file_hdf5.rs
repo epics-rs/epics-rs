@@ -8930,6 +8930,83 @@ mod tests {
         assert_eq!(int_stored(&second, counter), None, "the next file");
     }
 
+    /// C stores the written 1 before it sets a refused start or flush back to
+    /// 0 (NDPluginFile.cpp:803, :853; NDFileHDF5.cpp:1780, :2047): the busy
+    /// record's put ends on that 0, though the param held 0 all along.
+    #[test]
+    fn a_refused_capture_or_flush_posts_the_zero_its_busy_record_waits_for() {
+        use crate::test_util::{auto_save_to, publish, registered, wait_saved};
+        let missing = temp_path("hdf5_refused_busy_missing").join("none/");
+        for blocking in [0, 1] {
+            let (handle, _rx, _jh) = registered(
+                &format!("HDF5_REFUSED_BUSY_{blocking}"),
+                Hdf5FileProcessor::new(),
+            );
+            let port = handle.port_runtime().port_handle();
+            let p = &handle.ndarray_params;
+            let flush = port
+                .drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new(
+                    "HDF5_SWMRFlushNow",
+                    0,
+                ))
+                .unwrap()
+                .reason;
+            port.write_int32_blocking(handle.plugin_params.blocking_callbacks, 0, blocking)
+                .unwrap();
+            let posts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let _monitors = [p.capture, flush].map(|reason| {
+                let log = Arc::clone(&posts);
+                port.interrupts()
+                    .register_sync_callback(
+                        asyn_rs::interrupt::InterruptFilter {
+                            reason: Some(reason),
+                            ..Default::default()
+                        },
+                        move |iv| {
+                            if let asyn_rs::param::ParamValue::Int32(v) = iv.value {
+                                log.lock().push(v);
+                            }
+                        },
+                    )
+                    .unwrap()
+            });
+            let put = |reason, value| {
+                let ok = port.write_int32_blocking(reason, 0, value).is_ok();
+                assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+                (ok, std::mem::take(&mut *posts.lock()))
+            };
+            let mode = |mode: NDFileMode| {
+                port.write_int32_blocking(p.file_write_mode, 0, mode as i32)
+                    .unwrap()
+            };
+
+            for m in [NDFileMode::Stream, NDFileMode::Capture, NDFileMode::Single] {
+                mode(m);
+                assert_eq!(put(p.capture, 1), (false, vec![0]), "no array, {m:?}");
+            }
+            assert_eq!(put(flush, 1), (false, vec![0]), "no open file");
+
+            let path = temp_path(&format!("hdf5_refused_busy_{blocking}"));
+            auto_save_to(&handle, &path);
+            publish(&handle, &attr_frame(0));
+            wait_saved(&handle, 1);
+            assert_eq!(put(p.capture, 1), (false, vec![0]), "Single mode");
+
+            mode(NDFileMode::Stream);
+            assert_eq!(put(p.capture, 1), (true, vec![1]));
+            assert_eq!(put(p.capture, 0), (true, vec![0]));
+            port.submit_blocking(
+                asyn_rs::request::RequestOp::OctetWrite {
+                    data: missing.to_str().unwrap().into(),
+                },
+                asyn_rs::user::AsynUser::new(p.file_path),
+            )
+            .unwrap_err();
+            assert_eq!(put(p.capture, 1), (false, vec![0]), "no such directory");
+            std::fs::remove_file(&path).ok();
+        }
+    }
+
     /// C's flush thread clears SWMRFlushNow once it has flushed (:398); the
     /// port's later writes and the plugin's param changes go on meanwhile.
     #[test]

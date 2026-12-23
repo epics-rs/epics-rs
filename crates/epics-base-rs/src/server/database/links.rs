@@ -1661,19 +1661,26 @@ impl PvDatabase {
         chain: Option<&super::filters::FilterChain>,
     ) -> OutTarget {
         let field_type = pv.db_field_type();
-        let no_elements = pv.no_elements().max(1);
-        let n = no_elements as usize;
-        let final_elements = chain.map_or(n, |chain| chain.final_element_count(n));
         OutTarget {
             field_type: Some(field_type.dbf_code()),
             final_field_type: Some(
                 chain.map_or(field_type, |chain| chain.final_field_type(field_type)),
             ),
-            no_elements: i64::from(no_elements),
-            final_elements: (final_elements as i64).max(1),
+            no_elements: i64::from(pv.no_elements()).max(1),
+            final_elements: Self::simple_pv_elements(pv, chain).max(1),
             link_type: crate::server::record::LinkType::Db,
             put_admitted: true,
         }
+    }
+
+    /// The elements a link to a simple PV has through its filters, which may
+    /// leave none.
+    fn simple_pv_elements(
+        pv: &crate::server::pv::ProcessVariable,
+        chain: Option<&super::filters::FilterChain>,
+    ) -> i64 {
+        let n = pv.no_elements() as usize;
+        chain.map_or(n, |chain| chain.final_element_count(n)) as i64
     }
 
     /// The simple PV with the name `db` spells.
@@ -5108,7 +5115,7 @@ impl PvDatabase {
                 // Non-local ⇒ CA link in C (`dbInitLink` locality).
                 DbLinkAnswer::External => self.external_link_shape(db.external())?.element_count,
                 DbLinkAnswer::SimplePv { pv, chain, .. } => {
-                    Some(Self::simple_pv_out_target(&pv, chain.as_deref()).final_elements)
+                    Some(Self::simple_pv_elements(&pv, chain.as_deref()))
                 }
                 // A name C's CA link never connects to.
                 DbLinkAnswer::Absent { .. } => None,

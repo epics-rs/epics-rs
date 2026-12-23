@@ -611,3 +611,27 @@ record(compress, "PART") {
     let part = EpicsValue::DoubleArray(vec![2.0, 3.0].into());
     assert_eq!(db.get_pv("PART").unwrap(), part);
 }
+
+/// A filter that leaves none of an array PV's elements gives compress the
+/// cycle it has with an array record: no sample and no buffer.
+#[epics_macros_rs::epics_test]
+async fn compress_takes_no_sample_of_an_empty_part_of_a_simple_pv() {
+    let array = EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0].into());
+    let records = r#"
+record(waveform, "REC") { field(FTVL, "DOUBLE") field(NELM, "3") }
+record(compress, "OF:PV") { field(NSAM, "3") field(INP, "PV.{\"arr\":{\"s\":5}}") }
+record(compress, "OF:REC") { field(NSAM, "3") field(INP, "REC.{\"arr\":{\"s\":5}}") }
+"#;
+    let db = boot_values([("PV", array.clone())].into_iter(), records).await;
+    db.put_pv("REC", array).await.unwrap();
+    let after_a_cycle = async |rec: &str| {
+        let _ = db
+            .process_record_with_links(rec, &mut ProcStack::new())
+            .await;
+        ["INPN", "NUSE", "SEVR", "STAT", "UDF"]
+            .map(|field| (field, db.get_pv(format!("{rec}.{field}")).unwrap().to_f64()))
+    };
+    let of_record = after_a_cycle("OF:REC").await;
+    assert_eq!(of_record[0], ("INPN", Some(0.0)));
+    assert_eq!(after_a_cycle("OF:PV").await, of_record);
+}

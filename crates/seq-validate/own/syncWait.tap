@@ -1,0 +1,5 @@
+1..4
+ok  1 - a monitor event that came during the put
+ok  2 - an event flag set during the put
+ok  3 - a delay that ended during the put
+ok  4 - a stop that came during the put

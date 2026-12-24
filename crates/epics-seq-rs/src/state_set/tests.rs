@@ -768,13 +768,104 @@ fn a_sync_get_times_out_waiting_for_the_pending_one() {
 #[test]
 fn a_sync_get_stops_waiting_when_the_channel_disconnects() {
     let p = reentrant(1);
-    assign(&p, N, "xxx:n", false);
+    assign(&p, N, "xxx:n", true);
+    p.chans[N.index()].monitored.store(false, Ordering::Relaxed);
     pend(&p, PvEventType::Get, 0, N);
-    p.ss[0].sync_sem.signal();
+    let done = during_wait(&p, PvEventType::Get, |p, _| p.seq_conn_handler(N, None));
     let s = ss(&p, 0);
     assert_eq!(s.pv_get_tmo(N, CompType::Sync, 5.0), PvStat::Disconn);
+    done.join().unwrap();
     assert_eq!(meta_of(&s, N), err(PvStat::Disconn, Some("disconnected")));
-    assert!(pending(&p, PvEventType::Get, 0, N).is_some());
+    assert!(pending(&p, PvEventType::Get, 0, N).is_none());
+    assert!(woken(&p, 0));
+}
+
+/// Run `act` once state set 0 waits for its pending `ev` on `N`.
+fn during_wait(
+    prog: &Arc<Program<Vars>>,
+    ev: PvEventType,
+    act: impl FnOnce(&Arc<Program<Vars>>, &Arc<PvReq>) + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    let prog = Arc::clone(prog);
+    std::thread::spawn(move || {
+        let req = pending(&prog, ev, 0, N).unwrap();
+        until("the wait", || req.awaited.load(Ordering::Relaxed));
+        act(&prog, &req);
+    })
+}
+
+/// What comes before or during a SYNC call's wait is still there for the
+/// conditions tested before it; the wait's own answer is not one more
+/// event, or a SYNC get in a condition would ask again for ever.
+#[test]
+fn a_sync_wait_takes_only_its_own_answer() {
+    type Act = fn(&Arc<Program<Vars>>);
+    let nothing: Act = |_| {};
+    let cases: [(&str, Act, Act, bool); 5] = [
+        ("nothing", nothing, nothing, false),
+        ("before", |p| p.ss_wakeup(EfId(2).0), nothing, true),
+        ("a monitor", nothing, |p| p.ss_wakeup(EfId(2).0), true),
+        ("a flag", nothing, |p| p.ef_set(EfId(2)), true),
+        ("a stop", nothing, |p| p.exit(), true),
+    ];
+    for safe in [false, true] {
+        for ev in [PvEventType::Get, PvEventType::Put] {
+            for (what, before, during, want) in cases {
+                let vars = if safe {
+                    VarModel::Safe
+                } else {
+                    VarModel::Reentrant
+                };
+                let p = program(table(vars, 0, 2));
+                assign(&p, N, "xxx:n", true);
+                let event = p.chans[N.index()].def.event_num;
+                for index in 0..2 {
+                    set_mask(&p, index, &[2, event]);
+                }
+                let req = pend(&p, ev, 0, N);
+                before(&p);
+                woken(&p, 1);
+                let done = during_wait(&p, ev, move |p, req| {
+                    during(p);
+                    woken(p, 1);
+                    p.seq_req_handler(req, answer(ev));
+                });
+                assert_eq!(ss(&p, 0).wait_complete(&req, 5.0), PvStat::Ok, "{what}");
+                done.join().unwrap();
+                assert_eq!(woken(&p, 0), want, "safe {safe} {ev:?} {what}");
+                let got = ev == PvEventType::Get && !safe;
+                assert_eq!(
+                    woken(&p, 1),
+                    got,
+                    "safe {safe} {ev:?} {what}: the other state set"
+                );
+            }
+        }
+    }
+}
+
+/// The ASYNC request a SYNC call waits for first is an event of its own,
+/// answered during the wait or after the call gave up.
+#[test]
+fn a_sync_call_leaves_the_answer_of_the_request_before_it() {
+    let p = reentrant(1);
+    assign(&p, N, "xxx:n", true);
+    let s = ss(&p, 0);
+    pend(&p, PvEventType::Put, 0, N);
+    let done = during_wait(&p, PvEventType::Put, |p, req| {
+        p.seq_req_handler(req, answer(PvEventType::Put))
+    });
+    let checked = s.check_pending(PvEventType::Put, N, CompType::Sync, 5.0);
+    done.join().unwrap();
+    assert_eq!(checked, PvStat::Ok);
+    assert!(woken(&p, 0));
+
+    let req = pend(&p, PvEventType::Put, 0, N);
+    let checked = s.check_pending(PvEventType::Put, N, CompType::Sync, 0.02);
+    assert_eq!(checked, PvStat::Timeout);
+    assert!(!woken(&p, 0));
+    p.seq_req_handler(&req, answer(PvEventType::Put));
+    assert!(woken(&p, 0));
 }
 
 /// After the pending get completes the new one goes to the pv layer,
@@ -1856,6 +1947,22 @@ fn monitored_on(p: &Arc<Program<Vars>>, ch: ChId, name: &str) {
     }
 }
 
+/// An in-process get answers inside the call, so nothing waits for the
+/// answer and it is an event: `when (pvGet(x, SYNC) == pvStatOK && x > 5)`
+/// goes on asking, as in C.
+#[test]
+fn e2e_an_answer_inside_the_call_is_an_event() {
+    for vars in [VarModel::Reentrant, VarModel::Safe] {
+        let p = program_on(table(vars, 0, 1), served_db());
+        let s = ss(&p, 0);
+        assert_eq!(s.pv_assign(W, "rv:a"), PvStat::Ok);
+        until("connect", || s.pv_connected(W));
+        while woken(&p, 0) {}
+        assert_eq!(s.pv_get_tmo(W, CompType::Sync, 5.0), PvStat::Ok);
+        assert!(woken(&p, 0));
+    }
+}
+
 /// A post lands in the shared variable on `CAC-event` and wakes the state
 /// set waiting for it while state set 0 runs on between requests, as C's
 /// `seq_mon_handler` writes it there (`seq_ca.c:180`): nothing waits for
@@ -1867,7 +1974,7 @@ fn e2e_a_post_lands_while_another_state_set_runs() {
     monitored_on(&p, W, "rv:j");
     let prog = Arc::clone(&p);
     let waiter = std::thread::spawn(move || {
-        let woke = prog.sync_wait(1, 5.0);
+        let woke = prog.event_wait(1, &prog.ss[1].sync_sem, 5.0);
         (woke, ss(&prog, 1).var().w.get()[0])
     });
     put_from_another_thread("rv:j", 8.5);

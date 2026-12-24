@@ -13,7 +13,9 @@ use epics_base_rs::types::EpicsValue;
 
 use crate::program::{ProgOptions, StateOptions};
 use crate::pv::pv_time_get_current_double;
-use crate::pvt::{ProgDyn, Program, PvMeta, seq_add_prog, seq_del_prog, seq_find_prog};
+use crate::pvt::{
+    ProgDyn, Program, PvMeta, SeqEvent, Sscb, seq_add_prog, seq_del_prog, seq_find_prog,
+};
 use crate::seq::SeqThreadId;
 use crate::state_set::StateSet;
 use crate::types::{ChId, EfId, NOEVFLAG, PvStat, bit_test};
@@ -27,6 +29,17 @@ pub enum BufSrc<'a> {
     /// State set `ss`'s view of the channel's variable: its own copy
     /// under `+s`, the shared buffer itself otherwise.
     StateSet(usize),
+}
+
+impl<V> Sscb<V> {
+    /// Signal `sync_sem` if the current mask has `event_num`, or it is 0.
+    fn wake(&self, event_num: u32) {
+        let mask = self.mask.lock();
+        // An empty mask is C's NULL one, before the first state.
+        if event_num == 0 || (!mask.is_empty() && bit_test(&mask, event_num)) {
+            self.sync_sem.signal();
+        }
+    }
 }
 
 impl<V: ProgramVars> Program<V> {
@@ -176,7 +189,7 @@ impl<V: ProgramVars> Program<V> {
             let mut next = 0;
             loop {
                 let timeout = *ss.wakeup_time.lock() - now;
-                self.sync_wait(nss, timeout);
+                self.event_wait(nss, &ss.sync_sem, timeout);
                 ss.idle_state.store(-1, Ordering::Release);
                 if self.die.load(Ordering::Acquire) {
                     break 'run;
@@ -221,16 +234,16 @@ impl<V: ProgramVars> Program<V> {
         }
     }
 
-    /// `epicsEventWaitWithTimeout` on state set `nss`'s `syncSem`, a block
+    /// `epicsEventWaitWithTimeout` of state set `nss` on `event`, a block
     /// point of [`Program::gate`] when it sleeps and a pass when it finds
-    /// `syncSem` raised or has no time to wait.
-    pub(crate) fn sync_wait(&self, nss: usize, timeout: f64) -> bool {
-        let sem = &self.ss[nss].sync_sem;
-        if sem.try_wait() {
+    /// `event` raised or has no time to wait. Only `ss_entry` waits on a
+    /// `sync_sem`: whoever else did would take events it has not tested.
+    pub(crate) fn event_wait(&self, nss: usize, event: &SeqEvent, timeout: f64) -> bool {
+        if event.try_wait() {
             self.gate.pass(nss);
             true
         } else if timeout > 0.0 {
-            self.gate.block(nss, || sem.wait_timeout(timeout))
+            self.gate.block(nss, || event.wait_timeout(timeout))
         } else {
             self.gate.pass(nss);
             false
@@ -250,11 +263,16 @@ impl<V: ProgramVars> Program<V> {
     ///
     /// [`Sscb`]: crate::pvt::Sscb
     pub fn ss_wakeup(&self, event_num: u32) {
-        for ss in self.ss.iter() {
-            let mask = ss.mask.lock();
-            // An empty mask is C's NULL one, before the first state.
-            if event_num == 0 || (!mask.is_empty() && bit_test(&mask, event_num)) {
-                ss.sync_sem.signal();
+        for ss in &self.ss {
+            ss.wake(event_num);
+        }
+    }
+
+    /// [`Self::ss_wakeup`] but for state set `nss`.
+    pub(crate) fn wake_others(&self, nss: usize, event_num: u32) {
+        for (n, ss) in self.ss.iter().enumerate() {
+            if n != nss {
+                ss.wake(event_num);
             }
         }
     }

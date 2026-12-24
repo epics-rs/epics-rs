@@ -110,6 +110,10 @@ pub struct PvReq {
     pub evt: PvEventType,
     /// Written under `dynamic`: its answer took it out.
     pub answered: AtomicBool,
+    /// Written under `dynamic`: a `SYNC` call waits on `ended`, which its
+    /// end signals then instead of the state set's `sync_sem`.
+    pub awaited: AtomicBool,
+    pub ended: SeqEvent,
 }
 
 /// The `lock`-protected half of `struct program_instance`: `dynamic`.
@@ -260,6 +264,8 @@ impl ProgDyn {
             ss,
             evt,
             answered: AtomicBool::new(false),
+            awaited: AtomicBool::new(false),
+            ended: SeqEvent::default(),
         });
         let dbch = self.dbch[ch.index()].as_mut();
         dbch.expect("begin_req: the channel is anonymous")
@@ -278,10 +284,9 @@ impl ProgDyn {
     }
 
     /// Take out every request pending on channel `ch`.
-    pub fn end_requests(&mut self, ch: ChId) {
-        if let Some(dbch) = self.dbch[ch.index()].as_mut() {
-            dbch.requests.clear();
-        }
+    pub fn end_requests(&mut self, ch: ChId) -> Vec<Arc<PvReq>> {
+        let dbch = self.dbch[ch.index()].as_mut();
+        dbch.map_or_else(Vec::new, |dbch| std::mem::take(&mut dbch.requests))
     }
 
     /// Set channel `ch`'s `connected` and `connect_count` with it: `None`

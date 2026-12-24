@@ -8,12 +8,12 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
 
 use epics_base_rs::runtime::log::{ErrlogSevEnum, errlog_sev_vprintf};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::types::WallTime;
 use epics_libcom_rs::cfmt::CFloat;
+use parking_lot::MutexGuard;
 
 use crate::c::CSrc;
 use crate::program::ProgOptions;
@@ -187,22 +187,16 @@ impl<V: ProgramVars> StateSet<V> {
                     );
                     return PvStat::Error;
                 }
-                let start = Instant::now();
-                while pending(&self.prog.dynamic.lock()).is_some() {
-                    let left = tmo - start.elapsed().as_secs_f64();
-                    let woken = self.prog.sync_wait(self.index, left);
+                let req = {
                     let d = self.prog.dynamic.lock();
-                    if woken {
-                        let status = self.check_connected(&d, ch);
-                        if status != PvStat::Ok {
-                            return status;
-                        }
-                        if tmo - start.elapsed().as_secs_f64() > 0.0 {
-                            continue;
-                        }
-                    }
+                    d.pending(ch, self.index, ev).cloned()
+                };
+                if let Some(req) = req {
+                    let d = self.wait_ended(&req, tmo);
                     let Some(pv) = pending(&d) else {
-                        break;
+                        // The end of another call's request is an event.
+                        self.sscb().sync_sem.signal();
+                        return self.check_connected(&d, ch);
                     };
                     errlog_sev_vprintf(
                         ErrlogSevEnum::Major,
@@ -247,22 +241,31 @@ impl<V: ProgramVars> StateSet<V> {
         Some((d.begin_req(ch, self.index, ev), pvid))
     }
 
+    /// Wait up to `tmo` until `req` is pending no more; returns with the
+    /// hold of `dynamic` that tells. C waits on `syncSem`, which takes the
+    /// events that come meanwhile, a stop's included, from the conditions
+    /// tested before the call, and starts `tmo` again after each.
+    fn wait_ended(&self, req: &Arc<PvReq>, tmo: f64) -> MutexGuard<'_, ProgDyn> {
+        let d = self.prog.dynamic.lock();
+        if !d.is_pending(req) {
+            return d;
+        }
+        req.awaited.store(true, Ordering::Relaxed);
+        drop(d);
+        self.prog.event_wait(self.index, &req.ended, tmo);
+        let d = self.prog.dynamic.lock();
+        req.awaited.store(false, Ordering::Relaxed);
+        d
+    }
+
     /// `wait_complete`: wait until `req` is pending no more.
     fn wait_complete(&self, req: &Arc<PvReq>, tmo: f64) -> PvStat {
-        let start = Instant::now();
-        while self.prog.dynamic.lock().is_pending(req) {
-            // Any event of this state set signals syncSem, and C waits the
-            // whole tmo again after each one, so a state set with a busy
-            // monitor never timed out. The deadline here is the request's.
-            let left = tmo - start.elapsed().as_secs_f64();
-            if !self.prog.sync_wait(self.index, left) {
-                let mut d = self.prog.dynamic.lock();
-                if d.end_req(req) {
-                    return self.completion_timeout(&d, req.evt, req.ch);
-                }
-            }
+        let mut d = self.wait_ended(req, tmo);
+        if d.end_req(req) {
+            self.completion_timeout(&d, req.evt, req.ch)
+        } else {
+            self.req_status(&d, req)
         }
-        self.req_status(&self.prog.dynamic.lock(), req)
     }
 
     /// What the call that made `req`, pending no more, returns: a
@@ -774,7 +777,7 @@ impl<V: ProgramVars> StateSet<V> {
         while let Some(old) = d.unassign_dbch(ch) {
             replaced = true;
             for req in old.requests() {
-                self.prog.ss[req.ss].sync_sem.signal();
+                self.prog.request_ended(req);
             }
             drop(d);
             let destroyed = old.pvid.as_deref().map_or(PvStat::Ok, PvVar::destroy);

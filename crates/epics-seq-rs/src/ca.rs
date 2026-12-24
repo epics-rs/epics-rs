@@ -217,7 +217,7 @@ impl<V: ProgramVars> Program<V> {
 
     /// `seq_conn_handler`, with the element count of the connect it
     /// reports, `None` for a disconnect.
-    fn seq_conn_handler(self: &Arc<Self>, ch: ChId, connect: Option<u32>) {
+    pub(crate) fn seq_conn_handler(self: &Arc<Self>, ch: ChId, connect: Option<u32>) {
         if self.conn_change(&mut self.dynamic.lock(), ch, connect) {
             // Every state set: the connect and monitor counts act as
             // monitored anonymous channels in when-conditions.
@@ -261,7 +261,9 @@ impl<V: ProgramVars> Program<V> {
             if monitored {
                 self.seq_camonitor_locked(d, ch, false);
             }
-            d.end_requests(ch);
+            for req in d.end_requests(ch) {
+                self.request_ended(&req);
+            }
             for ss in &self.ss {
                 ss.sync_sem.signal();
             }
@@ -348,7 +350,7 @@ impl<V: ProgramVars> Program<V> {
                 self.request_done(d, req);
                 // Under `+s` a get's effect is local to its state set.
                 if !self.table.vars.safe() {
-                    self.ss_wakeup(def.event_num);
+                    self.wake_others(req.ss, def.event_num);
                 }
             }
             _ => self.ss_wakeup(def.event_num),
@@ -359,11 +361,21 @@ impl<V: ProgramVars> Program<V> {
         }
     }
 
-    /// The pending `req` is answered: take it out and wake its state set.
+    /// The pending `req` is answered.
     fn request_done(&self, d: &mut ProgDyn, req: &Arc<PvReq>) {
         d.end_req(req);
         req.answered.store(true, Ordering::Relaxed);
-        self.ss[req.ss].sync_sem.signal();
+        self.request_ended(req);
+    }
+
+    /// `req` was taken out, under the caller's hold of `dynamic`: wake the
+    /// `SYNC` call that waits for it, else its state set.
+    pub fn request_ended(&self, req: &PvReq) {
+        if req.awaited.load(Ordering::Relaxed) {
+            req.ended.signal();
+        } else {
+            self.ss[req.ss].sync_sem.signal();
+        }
     }
 }
 

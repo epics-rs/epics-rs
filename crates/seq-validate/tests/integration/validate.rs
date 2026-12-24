@@ -403,6 +403,7 @@ own!(own_assign_req, assign_req::assignReqTest, "assignReq", 30);
 own!(own_for_scope, for_scope::forScopeTest, "forScope", 30);
 own!(own_init_text, init_text::initTextTest, "initText", 30);
 own!(own_show_keeps, show_keeps::showKeepsTest, "showKeeps", 30);
+own!(own_sync_wait, sync_wait::syncWaitTest, "syncWait", 30);
 
 /// `<stem>Ioc.t`: `seqMain -S -d <stem>.db` serves the database over CA, and
 /// `seqMain -S -t`, with no database, runs the program against it.

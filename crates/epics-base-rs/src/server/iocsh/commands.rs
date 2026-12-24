@@ -2152,16 +2152,13 @@ fn dbpr_private_pointers(
         (_, "DSET") if inst.common.dtyp.is_detached() => None,
         (_, "DSET") => match crate::server::record::dev_sup_of(rtype, inst.common.dtyp.as_str()) {
             Some(row) => Some(std::ptr::from_ref(&row.dset) as usize),
-            None => inst.device.as_ref().map(|dev| {
-                std::ptr::from_ref::<dyn crate::server::device_support::DeviceSupport>(&**dev)
-                    .cast::<u8>() as usize
-            }),
+            None => inst.device_address(),
         },
         // `dpvt` of a soft dset, which this port runs in the record:
         // `devAiSoft` writes its own address (`devAiSoft.c:88`), so a set one
         // is the devSup row's dset, and a SoftCallback dset's devPvt prints
         // where it lives.
-        (_, "DPVT") if inst.device.is_none() && inst.common.dtyp.soft().is_some() => {
+        (_, "DPVT") if inst.device.is_empty() && inst.common.dtyp.soft().is_some() => {
             let row = crate::server::record::dev_sup_of(rtype, inst.common.dtyp.as_str())?;
             match &inst.dpvt {
                 // `devEpidSoftCallback` keeps its trigger in `pact`, not `dpvt`.
@@ -2175,11 +2172,8 @@ fn dbpr_private_pointers(
                 }
             }
         }
-        (_, "DPVT") if inst.device.as_ref().is_some_and(|dev| dev.holds_dpvt()) => {
-            inst.device.as_ref().map(|dev| {
-                std::ptr::from_ref::<dyn crate::server::device_support::DeviceSupport>(&**dev)
-                    .cast::<u8>() as usize
-            })
+        (_, "DPVT") if inst.device.here().is_some_and(|dev| dev.holds_dpvt()) => {
+            inst.device_address()
         }
         (_, "LSET") => held.lset,
         (_, "ASP") => held.asp,
@@ -12623,6 +12617,41 @@ record(ai, "ACB") { field(DTYP, "Async Soft Channel") field(INP, "SRC") }"#,
             "{put:?}"
         );
         assert_eq!(rec.read().common.text.inp(), "@st1");
+    }
+
+    /// A device out for its init when the new dset is prepared says nothing
+    /// about the DTYP it serves: once it is back the put prepares again.
+    #[test]
+    fn a_device_link_put_prepared_while_the_device_was_out_is_prepared_again() {
+        use crate::server::builtin_devices::DbStateDeviceSupport;
+        use crate::server::device_support::{DeviceSlot, LentTo};
+
+        let (db, ctx) = make_ctx();
+        load_records(
+            &ctx,
+            r#"record(bi, "DS") { field(DTYP, "Db State") field(INP, "@st1") }"#,
+        )
+        .expect("db must load");
+        ctx.block_on(db.ioc_init());
+        let rec = db.get_record("DS").unwrap();
+        let text = crate::types::EpicsValue::String("@st2".into());
+        let mut link = crate::server::record::PreparedCommonLink::for_put("INP", &text).unwrap();
+
+        let here = Box::new(DbStateDeviceSupport::new("@st1", ""));
+        rec.write().device = DeviceSlot::Here(here);
+        let dev = rec.write().device.lend(LentTo::Init).unwrap();
+        link.ask_add_record(&db, &rec);
+        assert!(!link.device_moved(&rec.read()));
+        let put = rec.write().gate_device_link_put(&mut link);
+        assert!(
+            matches!(put, Err(crate::error::CaError::SpecialRefused { .. })),
+            "{put:?}"
+        );
+
+        rec.write().device.give_back(dev);
+        assert!(link.device_moved(&rec.read()));
+        link.ask_add_record(&db, &rec);
+        assert!(!link.device_moved(&rec.read()));
     }
 
     /// `dbpr <rec> 4`'s `DSET` row on one record of every `softIoc.dbd`

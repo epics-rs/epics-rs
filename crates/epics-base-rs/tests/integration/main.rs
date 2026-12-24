@@ -3,6 +3,7 @@
 //! `binary(integration) & test(/^X::/)` selects what `X` ran. Helpers several
 //! modules share are declared once below.
 
+mod a_device_call_that_panics_frees_the_record;
 mod an_async_put_follows_the_delay;
 mod autosave_pass;
 mod autosave_wait;
@@ -94,6 +95,7 @@ mod a_readback_leaves_udf_to_its_device;
 mod a_readback_pass_follows_its_arm;
 mod a_readback_takes_its_own_time;
 mod a_record_carries_the_line_its_head_ended_on;
+mod a_record_processed_during_its_own_device_init;
 mod a_record_with_no_dset_refuses_to_process;
 mod a_refusal_carries_the_block_s_last_message;
 mod a_refused_choice_prints_cs_line;
@@ -104,6 +106,7 @@ mod a_relink_completes_the_put_callback_in_flight;
 mod a_relink_removes_every_channel_the_link_held;
 mod a_resumed_cycle_is_past_the_entry_checks;
 mod a_rights_change_flips_the_shared_entry;
+mod a_scan_put_from_a_lent_device_is_refused;
 mod a_script_without_ioc_init_serves_nothing;
 mod a_server_init_failure_stops_ioc_init;
 mod a_skipped_ioc_init_never_reaches_the_protocol_runner;

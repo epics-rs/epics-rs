@@ -16,6 +16,7 @@ use asyn_rs::port::{PortDriver, PortDriverBase, PortFlags};
 use asyn_rs::runtime::{RuntimeConfig, create_port_runtime_unclaimed};
 use asyn_rs::user::AsynUser;
 use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::device_support::DeviceSlot;
 use epics_base_rs::server::ioc_app::DeviceSupportContext;
 use epics_base_rs::server::recgbl::alarm_status;
 use epics_base_rs::server::record::{AlarmSeverity, Record, ScanType};
@@ -134,7 +135,7 @@ async fn failed_then_refused(case: Case) -> [(u16, AlarmSeverity); 2] {
         let mut inst = cell.write();
         inst.common.dtyp = dtyp.into();
         inst.common.udf = 0;
-        inst.device = Some(dev);
+        inst.device = DeviceSlot::Here(dev);
     }
     let _ = db
         .put_record_field_from_ca_no_notify("A:R", field, val.clone())

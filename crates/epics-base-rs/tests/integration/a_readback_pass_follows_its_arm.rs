@@ -11,7 +11,9 @@ use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::task::{BlockingBridge, sleep};
 use epics_base_rs::runtime::time::deadline_from_now;
 use epics_base_rs::server::database::{ProcStack, PvDatabase};
-use epics_base_rs::server::device_support::{DeviceReadOutcome, DeviceSupport, DeviceUdf};
+use epics_base_rs::server::device_support::{
+    DeviceReadOutcome, DeviceSlot, DeviceSupport, DeviceUdf,
+};
 use epics_base_rs::server::iocsh::IocShell;
 use epics_base_rs::server::iocsh::registry::CommandOutcome;
 use epics_base_rs::server::record::Record;
@@ -60,7 +62,7 @@ async fn a_put_waiting_on_an_armed_readback_runs_after_its_pass() {
         let rec = db.get_record("LO").unwrap();
         let mut inst = rec.write();
         inst.common.dtyp = "MockDev".into();
-        inst.device = Some(Box::new(Logged {
+        inst.device = DeviceSlot::Here(Box::new(Logged {
             log: log.clone(),
             put,
         }));
@@ -132,7 +134,7 @@ async fn a_pass_stopped_at_a_breakpoint_is_armed_as_it_goes_on() {
         let rec = db.get_record("LO").unwrap();
         let mut inst = rec.write();
         inst.common.dtyp = "MockDev".into();
-        inst.device = Some(Box::new(Armed(log.clone())));
+        inst.device = DeviceSlot::Here(Box::new(Armed(log.clone())));
     }
     db.build_lock_sets();
     let pass = || async {

@@ -11,6 +11,8 @@ pub mod dbr_delivery;
 mod field_io;
 pub mod filters;
 mod io_intr_turn;
+#[cfg(test)]
+mod lent_device_tests;
 mod link_check;
 mod link_put_queue;
 mod link_set;
@@ -2146,7 +2148,7 @@ impl PvDatabase {
         names
             .iter()
             .filter_map(|name| self.get_record(name))
-            .filter(|rec| rec.read().device.is_some())
+            .filter(|rec| rec.read().device.here().is_some())
             .count()
     }
 
@@ -4153,6 +4155,7 @@ impl PvDatabase {
         };
         drop(guard);
         {
+            let _loan = processing::LoanEnd::new(rec, crate::server::device_support::LentTo::Init);
             let _init = InitPass::enter();
             let outcome = owed.init_held(&mut InitHold::new(self, rec));
             let gate = FrameGate::of_instance(self, rec);

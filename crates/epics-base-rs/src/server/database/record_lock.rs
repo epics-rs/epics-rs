@@ -5879,7 +5879,10 @@ mod tests {
         merge(&db, b"OL:BAD", b"OL:GOOD");
         let landed = Arc::new(AtomicUsize::new(0));
         for (cell, panics) in [(&bad, true), (&good, false)] {
-            cell.write().device = Some(Box::new(Lands(landed.clone(), panics)));
+            cell.write().device = crate::server::device_support::DeviceSlot::Here(Box::new(Lands(
+                landed.clone(),
+                panics,
+            )));
         }
         owe_fresh_hold(&bad);
         owe_fresh_hold(&good);

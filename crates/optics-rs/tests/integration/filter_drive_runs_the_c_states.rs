@@ -147,9 +147,8 @@ async fn boot_publishes_the_count_and_clears_busy() {
     seq_stop(f.tid);
 }
 
-/// A start moves no blade: `init` drops the connect event of the mask
-/// setpoint as it does the transmission setpoint's, and a mask put to the
-/// running program drives the blades.
+/// A start moves no blade: what the mask setpoint reads then is not a
+/// request, and a mask put to the running program drives the blades.
 ///
 /// Not as in C, which drove them to the saved mask.
 #[epics_base_rs::epics_test]
@@ -174,6 +173,8 @@ const FIRST_IN: &str = "in out 1";
 const SECOND_IN: &str = "out in 2";
 #[cfg(tokio_backend)]
 const BOTH_IN: &str = "in in 3";
+#[cfg(tokio_backend)]
+const NONE_IN: &str = "out out 0";
 
 /// The outputs of two blades, and the mask read back.
 async fn blades(ioc: &PvDatabase) -> String {
@@ -197,50 +198,105 @@ async fn once(fact: impl AsyncFn() -> bool) -> bool {
     true
 }
 
+/// An IOC of its own for `records`: dropped as a whole, its runtime closes
+/// its circuits.
+#[cfg(tokio_backend)]
+async fn serve(port: u16, records: &'static str) -> (tokio::runtime::Runtime, Arc<PvDatabase>) {
+    // RTEMS-EXEC-MODEL-ALLOW(1): not built on the exec backend, by the cfg above.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let built = rt.spawn(async move {
+        epics_ca_rs::server::CaServer::builder()
+            .port(port)
+            .tcp_port(0)
+            .db_string(records, &macros(&[]))
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+    });
+    let server = built.await.unwrap();
+    let db = server.database().clone();
+    rt.spawn(async move { server.run().await });
+    (rt, db)
+}
+
+/// [`boot_on`] two blades, with the program's channel `name` on another IOC.
+#[cfg(tokio_backend)]
+async fn boot_without(name: &str) -> Fd {
+    let db = filter_db();
+    let away = db.replace(
+        &format!(r#""$(P)$(R){name}""#),
+        &format!(r#""$(P)$(R)Not{name}""#),
+    );
+    assert_ne!(away, db);
+    let saved = SAVED.replace(&format!("F:f:{name}"), &format!("F:f:Not{name}"));
+    boot_on(guarded_motor::client(), &away, 2, &saved).await
+}
+
+#[cfg(tokio_backend)]
+async fn is_in(f: &Fd, state: &str) -> bool {
+    once(async || seq_idle_state(f.tid) == Some(state)).await
+}
+
 /// While a channel is away the program waits in `init`. Back again, it
-/// leaves the blades where they are, unless a mask was put meanwhile.
+/// leaves the blades where they are, unless a mask was put meanwhile, be it
+/// the last one again.
 #[cfg(tokio_backend)]
 #[epics_base_rs::epics_test]
 async fn a_mask_put_in_an_outage_is_carried_out_after_it() {
     let Some(port) = guarded_motor::rerun() else {
         return;
     };
-    // Dropped as a whole, a server's own runtime closes its circuits.
-    let serve_debug = || {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.spawn(async move {
-            epics_ca_rs::server::CaServer::builder()
-                .port(port)
-                .tcp_port(0)
-                .db_string(r#"record(ao, "F:f:Debug") {}"#, &macros(&[]))
-                .unwrap()
-                .build()
-                .await
-                .unwrap()
-                .run()
-                .await
-        });
-        rt
-    };
-    let mut server = serve_debug();
-    let db = filter_db();
-    let away = db.replace(r#""$(P)$(R)Debug""#, r#""$(P)$(R)NotDebug""#);
-    assert_ne!(away, db);
-    let f = boot_on(guarded_motor::client(), &away, 2, SAVED).await;
-    let is_in = async |state| once(async || seq_idle_state(f.tid) == Some(state)).await;
-    for (mask, want) in [(None, FIRST_IN), (Some(3.0), BOTH_IN), (None, BOTH_IN)] {
-        assert!(is_in("waiting").await);
+    let debug = r#"record(ao, "F:f:Debug") {}"#;
+    let (mut server, _) = serve(port, debug).await;
+    let f = boot_without("Debug").await;
+    for (case, mask, want) in [
+        ("none", None, FIRST_IN),
+        ("a new one", Some(3.0), BOTH_IN),
+        ("the last one", Some(3.0), BOTH_IN),
+        ("none after these", None, NONE_IN),
+    ] {
+        assert!(is_in(&f, "waiting").await, "{case}");
         server.shutdown_background();
-        assert!(is_in("init").await, "{mask:?}");
+        assert!(is_in(&f, "init").await, "{case}");
         if let Some(mask) = mask {
             put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(mask)).await;
         }
-        server = serve_debug();
-        assert!(is_in("waiting").await, "{mask:?}");
+        (server, _) = serve(port, debug).await;
+        assert!(is_in(&f, "waiting").await, "{case}");
+        assert_eq!(blades(&f.ioc).await, want, "{case}");
+        put(&f.ioc, "F:f:TransmissionSetpoint", EpicsValue::Double(1.0)).await;
         assert!(
-            once(async || blades(&f.ioc).await == want).await,
-            "{mask:?}"
+            once(async || blades(&f.ioc).await == NONE_IN).await,
+            "{case}"
         );
+    }
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
+/// The IOC of the mask setpoint comes back with its saved mask, which is no
+/// request either.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_mask_that_comes_back_with_its_ioc_moves_no_blade() {
+    let Some(port) = guarded_motor::rerun() else {
+        return;
+    };
+    let saved = r#"record(ao, "F:f:FilterMaskSetpoint") { field(VAL, "2") field(MDEL, "-1") }"#;
+    let (mut server, mut masks) = serve(port, saved).await;
+    let f = boot_without("FilterMaskSetpoint").await;
+    for _ in 0..2 {
+        assert_eq!(blades(&f.ioc).await, FIRST_IN);
+        put(&masks, "F:f:FilterMaskSetpoint", EpicsValue::Double(3.0)).await;
+        assert!(once(async || blades(&f.ioc).await == BOTH_IN).await);
+        put(&masks, "F:f:FilterMaskSetpoint", EpicsValue::Double(1.0)).await;
+        assert!(once(async || blades(&f.ioc).await == FIRST_IN).await);
+        assert!(is_in(&f, "waiting").await);
+        server.shutdown_background();
+        assert!(is_in(&f, "init").await);
+        (server, masks) = serve(port, saved).await;
+        assert!(is_in(&f, "waiting").await);
     }
     server.shutdown_background();
     seq_stop(f.tid);

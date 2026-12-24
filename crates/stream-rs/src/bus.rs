@@ -164,8 +164,9 @@ impl DriverCallback {
         Self::once(DriverCallbackKind::Event, call)
     }
 
-    /// `call`, of [`Client::async_connect_callback`]: one that waits stands
-    /// for those that come after it.
+    /// `call`, for a connection that opened: what the one before left of its
+    /// input ends, then [`Client::async_connect_callback`]. The last of those
+    /// that come one after another stands for all.
     pub fn connect(call: impl FnMut() + Send + 'static) -> Self {
         Self::once(DriverCallbackKind::Connect, call)
     }
@@ -224,6 +225,11 @@ pub trait Client: Send + Sync {
         0
     }
     fn event_callback(&self, _status: StreamIoStatus) {}
+    /// The connection is a new one: input that came by the last gets no rest.
+    /// True when the read asked for has some, which a timeout is then to end.
+    fn input_ends(&self) -> bool {
+        false
+    }
     fn connect_callback(&self, _status: StreamIoStatus) {}
     /// `connectCallback()` for a connect no request asked for
     /// (AsynDriverInterface.cc:1283-1284), which belongs to no run.

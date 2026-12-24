@@ -633,6 +633,10 @@ impl<H: StreamCoreHooks> bus::Client for StreamCoreLock<H> {
         self.enter(Entry::Event(status));
     }
 
+    fn input_ends(&self) -> bool {
+        self.lock().input_ends()
+    }
+
     fn connect_callback(&self, status: StreamIoStatus) {
         self.enter(Entry::Connect(status));
     }
@@ -796,6 +800,9 @@ pub struct StreamCore<H: StreamCoreHooks> {
     /// The status the input in `input_buffer` came with that waits for an
     /// `in`, if there is any.
     unparsed_input: Cell<Option<StreamIoStatus>>,
+    /// The bytes at the end of `input_buffer` that a new connection has made a
+    /// whole input: what comes by it takes their place.
+    ended_input: Cell<usize>,
     pub output_line: RefCell<StreamBuffer>,
     pub input_buffer: RefCell<StreamBuffer>,
     pub input_line: RefCell<StreamBuffer>,
@@ -867,6 +874,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             number_of_errors: Cell::new(0),
             last_error_time: Cell::new(0),
             unparsed_input: Cell::new(None),
+            ended_input: Cell::new(0),
             output_line: RefCell::new(StreamBuffer::new()),
             input_buffer: RefCell::new(StreamBuffer::new()),
             input_line: RefCell::new(StreamBuffer::new()),
@@ -2047,6 +2055,59 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         self.unparsed_input.set(kept.then_some(status));
     }
 
+    /// Only a timeout ends the input: there is no terminator and the number
+    /// of bytes is not limited.
+    fn timeout_ends_input(&self) -> bool {
+        !self.in_terminator.borrow().is_set() && self.max_input.get() == 0
+    }
+
+    /// The connection is a new one. A line begun is dropped, unless its end is
+    /// not for a terminator to tell. True for an `in` that waits with one: its
+    /// read is to time out.
+    fn input_ends(&self) -> bool {
+        if self.active_command.get() == IN {
+            return self.input_buffer.borrow().is_set();
+        }
+        let Some(status) = self.unparsed_input.get() else {
+            return false;
+        };
+        let whole = self.whole_lines();
+        if status == StreamIoStatus::StreamIoEnd || self.timeout_ends_input() {
+            self.unparsed_input.set(Some(StreamIoStatus::StreamIoEnd));
+            let begun = self.input_buffer.borrow().length() - whole;
+            self.ended_input.set(begun);
+        } else {
+            self.input_buffer.borrow_mut().truncate(whole as isize);
+            self.keep_input(status);
+        }
+        false
+    }
+
+    /// The length of the lines in the input buffer that have come whole.
+    fn whole_lines(&self) -> usize {
+        let buffer = self.input_buffer.borrow();
+        let terminator = self.in_terminator.borrow();
+        let max_input = match self.max_input.get() {
+            0 => usize::MAX,
+            max_input => max_input as usize,
+        };
+        let mut whole = 0;
+        loop {
+            let end = if terminator.is_set() {
+                buffer.find(terminator.bytes(), whole as isize)
+            } else {
+                -1
+            };
+            if end >= 0 && end as usize - whole <= max_input {
+                whole = end as usize + terminator.length();
+            } else if buffer.length() - whole >= max_input {
+                whole += max_input;
+            } else {
+                return whole;
+            }
+        }
+    }
+
     /// No `in` gets what is in the input buffer.
     fn drop_input(&self) {
         self.input_buffer.borrow_mut().clear();
@@ -2056,17 +2117,10 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// Drop the input after the last whole line, whose rest is lost: all of
     /// it where no terminator tells the lines apart.
     fn drop_cut_line(&self) {
-        let terminator = self.in_terminator.borrow().clone();
+        let whole = self.whole_lines();
         let mut buffer = self.input_buffer.borrow_mut();
-        let mut whole = 0;
-        while terminator.is_set() {
-            let end = buffer.find(terminator.bytes(), whole);
-            if end < 0 {
-                break;
-            }
-            whole = end + terminator.length() as isize;
-        }
-        buffer.truncate(whole);
+        buffer.truncate(whole as isize);
+        self.ended_input.set(0);
         if !buffer.is_set() {
             self.unparsed_input.set(None);
         }
@@ -2167,9 +2221,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         }
         match status {
             StreamIoTimeout => {
-                // timeout is valid end if we have no terminator
-                // and number of input bytes is not limited
-                if !self.in_terminator.borrow().is_set() && self.max_input.get() == 0 {
+                if self.timeout_ends_input() {
                     status = StreamIoEnd;
                 }
                 // else timeout might be ok if we find a terminator
@@ -2224,8 +2276,12 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         {
             // StreamBuffer::append: a negative size deletes from the end
             let mut buffer = self.input_buffer.borrow_mut();
+            let len = buffer.length();
+            if size > 0 {
+                let kept = len.saturating_sub(self.ended_input.take());
+                buffer.truncate(kept as isize);
+            }
             if size < 0 {
-                let len = buffer.length();
                 buffer.truncate((len - size.unsigned_abs().min(len)) as isize);
             } else {
                 buffer.append(input);

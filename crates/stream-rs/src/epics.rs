@@ -589,6 +589,12 @@ impl Waiting {
         Some(callback)
     }
 
+    fn pop_back(&mut self) {
+        if let Some(callback) = self.callbacks.pop_back() {
+            self.size -= callback.size;
+        }
+    }
+
     /// Whether input that comes next is lost: no room is left, or the start
     /// of it may be in a gap still to be read.
     fn loses_input(&self) -> bool {
@@ -704,12 +710,16 @@ impl Shared {
         let owed = inbox.waiting.callbacks.is_empty() || inbox.running;
         let waiting = &mut inbox.waiting;
         match callback.kind {
-            // the `@init` run of one is after the last reconnect
+            // with nothing between them, the last reconnect stands for all
             DriverCallbackKind::Connect
                 if waiting
                     .callbacks
-                    .iter()
-                    .any(|kept| kept.kind == callback.kind) => {}
+                    .back()
+                    .is_some_and(|last| last.kind == callback.kind) =>
+            {
+                waiting.pop_back();
+                waiting.push_back(callback);
+            }
             DriverCallbackKind::Input if waiting.loses_input() => {
                 if !waiting.in_gap()
                     && let Some(lock) = self.lock.get().and_then(Weak::upgrade)
@@ -3409,6 +3419,36 @@ mod tests {
         (0..4).for_each(|_| read());
         keep(input());
         assert_eq!(kept(), [Input]);
+    }
+
+    /// A reconnect takes the place of no input, and keeps its place behind
+    /// what came before it.
+    #[test]
+    fn a_full_inbox_keeps_its_input_beside_a_reconnect() {
+        let stream = Stream::new("inbox", RecordBand::default(), None, Arc::new(NoRecordType));
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let note = |note: usize| {
+            let ran = ran.clone();
+            move || ran.lock().push(note)
+        };
+        let input = |n| {
+            let note = note(n);
+            let input = DriverCallback::input(move || {
+                note();
+                false
+            });
+            stream.shared.keep(input.holding(INBOX_SIZE / 4));
+        };
+        let connect = |n| stream.shared.keep(DriverCallback::connect(note(n)));
+        connect(0);
+        (1..=4).for_each(input);
+        connect(5);
+        connect(6);
+        let waiting = std::mem::take(&mut stream.shared.inbox.lock().waiting);
+        for mut callback in waiting.callbacks {
+            while callback.run() {}
+        }
+        assert_eq!(*ran.lock(), [0, 1, 2, 3, 4, 6]);
     }
 
     /// The VAL an `init` longout's stream has posted once `hold`, which

@@ -522,8 +522,9 @@ impl Inner {
             }
         });
         let connected = user.is_connected().unwrap_or(false);
-        drop(user);
+        // an exception writes what is newer behind this
         self.state.lock().connected = connected;
+        drop(user);
         debug!(format!(
             "{}: AsynDriverInterface::connectToBus({portname}, {addr}): device is now {}\n",
             self.client_name,
@@ -1528,7 +1529,8 @@ impl Inner {
                 self.client_name
             ));
             timeout = secs(read_timeout_ms);
-            wait_for_reply = false;
+            // a poll that finds the connection gone has no input yet
+            wait_for_reply &= poll && received == 0;
         }
 
         // restore original EOS. C restores only when the old terminator
@@ -1677,6 +1679,10 @@ impl Inner {
                 io_action.to_str()
             )
         );
+        if data.is_empty() && !self.user.lock().is_connected().unwrap_or(false) {
+            // The read that found the connection gone, no empty line.
+            return;
+        }
         let mut input = Input {
             buffer: data.clone(),
             received: data.len(),
@@ -2059,6 +2065,23 @@ impl Inner {
         }
     }
 
+    /// The port has connected anew: C lets a line begun before wait on, and
+    /// what comes now joins it. At the loss itself the last of the old input
+    /// may still be to come, as the read that finds it returns after it.
+    fn input_ends(&self, client: &dyn Client) {
+        if !client.input_ends() {
+            return;
+        }
+        let waits = {
+            let mut state = self.state.lock();
+            state.io_action.is_read()
+                && std::mem::replace(&mut state.wait, Wait::Closed) != Wait::Closed
+        };
+        if waits {
+            client.read_callback(StreamIoStatus::StreamIoTimeout, ReadInput::Bytes(&[]));
+        }
+    }
+
     /// `exceptionHandler(exception)`
     fn exception_handler(self: &Arc<Self>, exception: AsynException) {
         debug!(format!(
@@ -2069,13 +2092,14 @@ impl Inner {
         if exception != AsynException::Connect {
             return;
         }
-        let connected = self.user.lock().is_connected().unwrap_or(false);
-        let heard = self.heard();
-        let io_action = {
-            let mut state = self.state.lock();
-            state.connected = connected;
-            state.io_action
+        let connected = {
+            let mut user = self.user.lock();
+            let connected = user.is_connected().unwrap_or(false);
+            self.state.lock().connected = connected;
+            connected
         };
+        let heard = self.heard();
+        let io_action = self.state.lock().io_action;
         debug!(format!(
             "AsynDriverInterface::exceptionHandler({}) {} {}. ioAction: {}\n",
             self.client_name,
@@ -2087,13 +2111,12 @@ impl Inner {
             },
             io_action.to_str()
         ));
-        if connected
-            && (io_action == IoAction::None || heard)
-            && let Some(client) = self.client()
-        {
+        if connected && let Some(client) = self.client() {
+            let idle = io_action == IoAction::None || heard;
             client.driver_callback(DriverCallback::connect(self.unless_released(
-                |me, client| {
-                    if me.state.lock().io_action == IoAction::None {
+                move |me, client| {
+                    me.input_ends(client);
+                    if idle && me.state.lock().io_action == IoAction::None {
                         client.async_connect_callback(StreamIoStatus::StreamIoSuccess);
                     }
                 },

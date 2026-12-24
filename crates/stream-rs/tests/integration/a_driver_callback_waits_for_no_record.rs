@@ -46,7 +46,8 @@ pub(super) const PORT: &str = "DEV";
 /// after a write of `B` and an asynInt32 write of 3 last until `go`, if there
 /// is one. A write of `P12|3` gives the next two reads `12` and `3`, which call
 /// back as asynOctetBase's do from there on, the first after `go`; the piece
-/// `TIMEOUT` is a read's timeout, `GONE` one that finds the device gone.
+/// `TIMEOUT` is a read's timeout, `GONE` one that finds the device gone, `EOF`
+/// behind a piece its read finding the connection closed.
 struct Dev {
     db: Arc<PvDatabase>,
     go: Arc<Mutex<Option<Receiver<()>>>>,
@@ -98,6 +99,11 @@ impl PortDriver for Dev {
         self.reads.fetch_add(1, Ordering::Relaxed);
         if let Some(piece) = self.pieces.pop_front() {
             self.wait_to_go();
+            if let Some(last) = piece.strip_suffix(b"EOF") {
+                self.base.set_connected(false);
+                buf[..last.len()].copy_from_slice(last);
+                return OctetReadResult::ok(last.len(), EomReason::END);
+            }
             let status = match piece.as_slice() {
                 b"TIMEOUT" => AsynStatus::Timeout,
                 b"GONE" => AsynStatus::Disconnected,
@@ -262,7 +268,7 @@ impl Ioc {
     }
 
     /// `callback` made on a driver's thread.
-    fn driver(&self, callback: impl FnOnce(&PortHandle) + Send + 'static) {
+    pub(super) fn driver(&self, callback: impl FnOnce(&PortHandle) + Send + 'static) {
         let (done, returned) = channel();
         let port = self.port.clone();
         std::thread::spawn(move || {
@@ -476,7 +482,7 @@ record(calc, "NS") {{ field(CALC, "VAL+1") }}
     });
 }
 
-fn reconnect(port: &PortHandle) {
+pub(super) fn reconnect(port: &PortHandle) {
     for op in [RequestOp::Disconnect, RequestOp::Connect] {
         port.submit_blocking(op, AsynUser::new(0)).unwrap();
     }
@@ -776,7 +782,7 @@ fn link_puts_behind_an_expiry_on_each_thread_of_their_band() {
 
 /// `REC`'s run suspended at its put to `T.FLNK`, whose callback thread is busy
 /// until the sender given back is used.
-fn suspended_at_a_link_put(ioc: &Ioc) -> Sender<()> {
+pub(super) fn suspended_at_a_link_put(ioc: &Ioc) -> Sender<()> {
     let (go, wait) = channel::<()>();
     let (busy, is_busy) = channel();
     background_arm();

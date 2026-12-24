@@ -2317,6 +2317,23 @@ fn a_value_dol_gave_after_a_refused_load_stays_the_last_target_behind_a_stop() {
     assert_eq!(axis.pass(), []);
 }
 
+#[test]
+fn an_off_put_keeps_no_refused_load_as_the_last_target_behind_a_stop() {
+    let mut axis = Axis::led_to_five();
+    assert_eq!(axis.stopped(5.0), []);
+    axis.set("FOFF", 1);
+    axis.set("SET", 1);
+    axis.source(50.0);
+    assert_eq!(axis.pass(), [Load(50.0)]);
+    axis.put("OFF", EpicsValue::Double(10.0));
+    axis.refuse(&[50.0]);
+    axis.put("DVAL", EpicsValue::Double(4.0));
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), [Stop]);
+    assert_eq!(axis.target(), [15.0, 5.0, 15.0, 5.0]);
+    assert_eq!(axis.stopped(5.0), [Load(40.0)]);
+}
+
 /// Nobody stopped the axis: it goes back to DOL's value, as in C.
 #[test]
 fn a_dval_put_that_ends_on_a_limit_switch_gives_way_to_dol() {

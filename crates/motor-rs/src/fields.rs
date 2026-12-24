@@ -502,6 +502,8 @@ pub struct PositionLoad {
     /// What DOL gave in a closed loop, until an OFF put makes that value ask
     /// for another place.
     pub dol: Option<f64>,
+    /// What DOL gave for it, whatever was put since.
+    pub(crate) sent_for: Option<f64>,
 }
 
 /// What ends a motion short of its target.

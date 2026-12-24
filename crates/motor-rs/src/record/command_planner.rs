@@ -1516,6 +1516,7 @@ impl MotorRecord {
                 sent,
                 off,
                 dol,
+                sent_for: dol,
             });
         }
         effects
@@ -1549,10 +1550,10 @@ impl MotorRecord {
             let Some(load) = self.internal.loads.pop_if(|l| l.position == *position) else {
                 break;
             };
-            newest.get_or_insert(load.dol);
+            newest.get_or_insert((load.dol, load.sent_for));
             oldest = Some(load);
         }
-        if let (Some(dol), Some(load)) = (newest, oldest) {
+        if let (Some((dol, sent_for)), Some(load)) = (newest, oldest) {
             if self.pos.off != load.off {
                 self.pos.off = load.off;
                 self.mark(m::OFF);
@@ -1560,7 +1561,7 @@ impl MotorRecord {
             self.set_last_target(load.dval);
             self.internal.sent = Sent::rested(load.sent);
             self.internal.dol_refused = dol;
-            if self.internal.dol == dol {
+            if self.internal.dol == sent_for {
                 self.internal.dol = None;
             }
         }

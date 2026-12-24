@@ -64,7 +64,9 @@ mod orient_h {
         i32::from(r.is_none())
     }
 
-    /// A failure leaves both matrices the identity.
+    /// C defect: a failure left both matrices the identity, which its clause
+    /// for a user's A0 inverts as a good one. `a0` is left zero, as the PVs
+    /// show it: a failed A0 is one that cannot be inverted.
     pub fn calc_A0(
         a: f64,
         b: f64,
@@ -78,7 +80,7 @@ mod orient_h {
     ) -> i32 {
         let (r, r_i, status) = match calc_a0(a, b, c, alpha, beta, gamma, lambda) {
             Some((r, r_i)) => (r, r_i, 0),
-            None => (IDENTITY, IDENTITY, -1),
+            None => ([[0.0; 3]; 3], IDENTITY, -1),
         };
         a0.set(r);
         a0_i.set(r_i);
@@ -446,13 +448,14 @@ mod tests {
 
     const SOME: Mat3 = [[2.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 4.0]];
 
-    /// orient.c:188-200: on failure both matrices are reset to the identity.
+    /// On failure A0 cannot be inverted; orient.c:188-200 resets both
+    /// matrices to the identity.
     #[test]
-    fn a_failed_calc_a0_leaves_the_identity() {
+    fn a_failed_calc_a0_leaves_no_good_a0() {
         let (a0, a0_i) = (SeqVar::new(SOME), SeqVar::new(SOME));
         let i = calc_A0(0.0, 5.431, 5.431, 90.0, 90.0, 90.0, 0.5725, &a0, &a0_i);
         assert_eq!(i, -1);
-        assert_eq!(a0.get(), IDENTITY);
+        assert_eq!(a0.get(), [[0.0; 3]; 3]);
         assert_eq!(a0_i.get(), IDENTITY);
     }
 

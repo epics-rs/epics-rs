@@ -11,6 +11,8 @@ pub mod dbr_delivery;
 mod field_io;
 pub mod filters;
 mod io_intr_turn;
+#[cfg(test)]
+mod lent_device_tests;
 mod link_check;
 mod link_put_queue;
 mod link_set;
@@ -2147,7 +2149,7 @@ impl PvDatabase {
         names
             .iter()
             .filter_map(|name| self.get_record(name))
-            .filter(|rec| rec.read().device.is_some())
+            .filter(|rec| rec.read().device.here().is_some())
             .count()
     }
 
@@ -3085,13 +3087,15 @@ impl PvDatabase {
     /// the phase, because an `st.cmd` issues several loads and they are all one
     /// `iocInit` (R18-92).
     ///
-    /// # Refused once the IOC is running (R19-63)
+    /// # Refused once the records have their lock sets (R19-63)
     ///
     /// C admits no record creation after `iocInit`: `dbReadCOM`
     /// (`dbLexRoutines.c:236`) fails every `.db`/`.dbd` read with `-2` once
     /// `getIocState() != iocVoid`, and `dbCreateRecordCallFunc`
     /// (`dbStaticIocRegister.c:288-291` at `f4ccf7bc8`, a command no release
-    /// tag carries) fails with `S_dbLib_postInitRecRegister`.
+    /// tag carries) fails with `S_dbLib_postInitRecRegister`. Here a load is
+    /// taken until `iocInit` builds the lock sets, which is after its first
+    /// init hooks and ahead of the first `init_record`.
     /// Asking to create records IS asking to enter the load phase, so the answer
     /// lives here and is a `Result` the caller cannot ignore — a creator that
     /// never asked cannot be written by accident, and one that asked cannot
@@ -3105,6 +3109,11 @@ impl PvDatabase {
     #[must_use = "C refuses a load after iocInit (dbReadCOM, dbLexRoutines.c:236); \
                   the refusal must be reported and no record created"]
     pub fn begin_load(&self) -> Result<(), IocAlreadyInitialized> {
+        // The links a load brings now would join no sets: the build that reads
+        // them is past.
+        if self.lock_sets_built() {
+            return Err(IocAlreadyInitialized);
+        }
         let mut phase = self.inner.init_phase.lock().unwrap();
         match *phase {
             // The only producer of `Loading`.
@@ -3122,15 +3131,8 @@ impl PvDatabase {
         }
     }
 
-    /// Has [`Self::ioc_init`] run?
-    ///
-    /// C's `dbtr` / `dbtgf` / `dbtpf` refuse to touch a record whose
-    /// `lset` is still NULL — the field `iocInit` fills — each printing
-    /// `<its own name> only works after iocInit` and returning −1
-    /// (`dbTest.c:476-478`, `:520-522`, `:621-623`). This is the port's
-    /// twin of that test: the phase is the one owner of "has iocInit
-    /// run", so the shell asks it rather than probing a record for an
-    /// initialised-only side effect.
+    /// Has [`Self::ioc_init`] run? What C asks by `precord->lset`, true
+    /// before the first `init_record`, is `lock_sets_built`.
     pub fn ioc_is_running(&self) -> bool {
         matches!(*self.inner.init_phase.lock().unwrap(), DbInitPhase::Running)
     }
@@ -3310,11 +3312,6 @@ impl PvDatabase {
         for init in owed {
             init.await;
         }
-        // C `dbLockInitRecords` plus the merges `initDatabase` drives as it
-        // opens each DB link (`iocInit.c:178-179`). It runs after the per-record
-        // init pass for the same reason C runs it after `prepareLinks`: the link
-        // fields must have their final text before the graph is read.
-        self.build_lock_sets();
         // C `scanInit` (`iocInit.c:186`), whose `buildScanLists` creates the
         // events every `SCAN = "Event"` record names.
         self.build_event_table();
@@ -4016,7 +4013,15 @@ impl PvDatabase {
     /// lines go.
     pub(crate) fn drain_deferred_record_inits(&self, err: &dyn Fn(&str)) {
         self.db_init_record_links();
+        // C `dbLockInitRecords` (`iocInit.c:178`): past `prepareLinks`, so
+        // every link has its final text, and ahead of the first
+        // `init_record`, whose device may work on any record. Whether a `$`
+        // link stays in this IOC is its target's type, which the load moved.
         let records = self.iterate_records();
+        for (_, rec_arc) in &records {
+            rec_arc.settle_addr_facts(&rec_arc.read());
+        }
+        self.build_lock_sets();
         let owed = records.iter().cloned();
         self.init_owed_records(owed.map(|(name, rec)| (name, rec, None)).collect(), err);
         for (_, rec_arc) in &records {
@@ -4164,6 +4169,7 @@ impl PvDatabase {
         };
         drop(guard);
         {
+            let _loan = processing::LoanEnd::new(rec, crate::server::device_support::LentTo::Init);
             let _init = InitPass::enter();
             let outcome = owed.init_held(&mut InitHold::new(self, rec));
             let gate = FrameGate::of_instance(self, rec);

@@ -45,6 +45,8 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/compat-smoke.XXXXXX") || exit 1
 trap 'rm -rf "$WORK"' EXIT
 
 # ---------------------------------------------------------------- preflight
+holders() { ss -lntup 2>/dev/null | grep -E "[:.]$1\b"; }
+
 # Two different hazards, and only one of them is fatal.
 #
 # Fatal: something already owns a port this run needs. Then two IOCs answer at
@@ -56,14 +58,15 @@ trap 'rm -rf "$WORK"' EXIT
 # while anyone else is working. `pgrep -x` matches the process NAME, so a
 # `clippy-driver` line that merely mentions `softioc_rs` in a path is not a hit.
 preflight() {
-    local bad=0
+    local bad=0 held
     for b in "$C_IOC" "$R_IOC"; do
         [ -x "$b" ] || { echo "PREFLIGHT FAIL: not executable: $b" >&2; bad=1; }
     done
     for p in "$EPICS_CAS_SERVER_PORT" "$EPICS_PVAS_SERVER_PORT"; do
-        if ss -lntu 2>/dev/null | grep -qE "[:.]$p\b"; then
+        held=$(holders "$p")
+        if [ -n "$held" ]; then
             echo "PREFLIGHT FAIL: port $p is already bound:" >&2
-            ss -lntup 2>/dev/null | grep -E "[:.]$p\b" >&2
+            echo "$held" >&2
             bad=1
         fi
     done
@@ -78,7 +81,7 @@ preflight() {
 # rather than publish the numbers.
 postflight() {
     for p in "$EPICS_CAS_SERVER_PORT" "$EPICS_PVAS_SERVER_PORT"; do
-        if ss -lntup 2>/dev/null | grep -E "[:.]$p\b" | grep -qv 'softIoc\|softioc-rs'; then
+        if [ -n "$(holders "$p" | grep -v 'softIoc\|softioc-rs')" ]; then
             echo "POSTFLIGHT WARN: port $p was taken by a non-IOC process during the run;" >&2
             echo "                 treat these results as unverified." >&2
         fi

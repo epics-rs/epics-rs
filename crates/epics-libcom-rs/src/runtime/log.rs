@@ -760,9 +760,18 @@ fn panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
+/// Whether an earlier panic of this thread may still be unwinding. True as well
+/// when it was caught, which the hook cannot tell.
+fn panicked_before() -> bool {
+    thread_local! {
+        static PANICKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    PANICKED.replace(true)
+}
+
 /// Post the hook's line for a panic starting to unwind this thread from
 /// `location`. The worker writes it; this thread waits for that only when the
-/// process ends without an exit handler.
+/// process ends, or on MSVC may end, without an exit handler.
 fn announce_panic(contained: bool, location: &str, payload: &(dyn std::any::Any + Send)) {
     let thread = std::thread::current();
     let sevr = if contained {
@@ -781,6 +790,9 @@ fn announce_panic(contained: bool, location: &str, payload: &(dyn std::any::Any 
     // `std` aborts after the hook on its own "panic in a function that cannot
     // unwind" and "panic in a destructor during cleanup".
     let aborts = cfg!(panic = "abort") || payload.starts_with("panic in a ");
+    // On MSVC a panic that leaves a destructor during an unwind ends the
+    // process without that second call.
+    let may_abort = panicked_before() && cfg!(target_env = "msvc");
     // On stderr when this thread holds an errlog lock, which the post would
     // wait on, or is the worker and will not write it.
     if errlog_lock::held_here() || (aborts && on_worker()) {
@@ -794,7 +806,7 @@ fn announce_panic(contained: bool, location: &str, payload: &(dyn std::any::Any 
     {
         errlog.write_after_exit(LogStream::Console, format_args!("{line}"));
     }
-    if aborts {
+    if aborts || may_abort {
         // Bounded, as a listener may want a lock this thread holds.
         errlog.flush(Some(deadline_from_now(LAST_LINES)));
     }

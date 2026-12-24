@@ -10,7 +10,7 @@ use std::path::Path;
 use crate::snc::driver::{Exit, Snc};
 use crate::snc::gen_ss_code::{gen_funcdef, gen_ss_code};
 use crate::snc::gen_tables::gen_tables;
-use crate::snc::rust_out::{self, Expr, Field, Fn, Item, Stmt, Struct};
+use crate::snc::rust_out::{self, Expr, Field, Fn, Item, Stmt, Struct, ident};
 use crate::snc::seq_prim_types::PrimType;
 use crate::snc::types::{
     Ast, Multiplicity, Node, NodeId, NodeTag, Program, VarChan, VarId, VarListId, child,
@@ -73,7 +73,7 @@ pub fn generate_code(snc: &mut Snc, ast: &Ast, prg: &Program) -> Result<(), Exit
         Item::Blank,
         Item::Use {
             public: true,
-            path: format!("seqg::{{{name}, {name}Registrar}}"),
+            path: format!("seqg::{{{}, {name}Registrar}}", ident(name)),
         },
     ];
     snc.gen_code(format_args!("{}", rust_out::print(&items)));
@@ -96,7 +96,7 @@ fn gen_init_reg(prog_name: &str) -> Vec<Item> {
                 )),
                 Stmt::Expr(Expr::call(
                     "seqg_rt::seq_register_sequencer_program",
-                    vec![Expr::unary("&", Expr::atom(prog_name))],
+                    vec![Expr::unary("&", Expr::atom(ident(prog_name)))],
                 )),
             ],
         }),
@@ -135,6 +135,11 @@ fn push_line_comment(out: &mut Vec<Item>, snc: &Snc, ep: &Node) {
 
 pub(crate) fn vars(ast: &Ast, list: Option<VarListId>) -> impl Iterator<Item = VarId> + '_ {
     std::iter::successors(list.and_then(|l| ast[l].first), |&vp| ast[vp].next)
+}
+
+/// How generated code spells the name of `vp`.
+pub(crate) fn var_ident(ast: &Ast, vp: VarId) -> String {
+    ident(ast[vp].name.as_deref().unwrap_or_default())
 }
 
 /// The `seqg_rt` type of a `typename` that seq's run time defines,
@@ -184,10 +189,10 @@ pub(crate) fn value_type(ast: &Ast, t: crate::snc::types::TypeId) -> Result<Stri
             name,
         } => match rt_typename(name) {
             Some(r) => format!("seqg_rt::{r}"),
-            None => name.to_string(),
+            None => ident(name),
         },
         // the companion's type of C's name, its tag dropped
-        TypeKind::Foreign { name, .. } => name.to_string(),
+        TypeKind::Foreign { name, .. } => ident(name),
         TypeKind::Struct { name, .. } => return Err(format!("struct {name}")),
         k => return Err(k.tag_name().into()),
     })
@@ -290,7 +295,7 @@ fn gen_global_defns(snc: &mut Snc, ast: &Ast, prg: &Program, first: Option<NodeI
                     out.push(Item::Const(rust_out::Const {
                         public: false,
                         is_static: false,
-                        name: var.name.as_deref().unwrap_or_default().into(),
+                        name: var_ident(ast, vp),
                         ty: "seqg_rt::EfId".into(),
                         expr: Expr::call("seqg_rt::EfId", vec![Expr::Atom(ef.index.to_string())]),
                     }));
@@ -317,7 +322,7 @@ fn var_fields(snc: &mut Snc, ast: &Ast, list: impl Iterator<Item = VarId>) -> Ve
         Field {
             comments: line_comment(snc, decl).into_iter().collect(),
             public: true,
-            name: var.name.as_deref().unwrap_or_default().into(),
+            name: var_ident(ast, vp),
             ty: gen_var_decl(snc, ast, vp),
         }
     })

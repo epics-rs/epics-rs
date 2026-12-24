@@ -4,8 +4,9 @@
 
 use crate::snc::analysis::{AstCx, traverse_syntax_tree};
 use crate::snc::driver::Snc;
+use crate::snc::gen_code::var_ident;
 use crate::snc::node::strtoui;
-use crate::snc::rust_out::{Arg, Const, Expr, Item, c_unescape};
+use crate::snc::rust_out::{Arg, Const, Expr, Item, c_unescape, ident};
 use crate::snc::seq_prim_types::PrimType;
 use crate::snc::types::{
     Ast, ChanId, Extra, Multiplicity, NodeId, NodeTag, Options, Program, StateOptions, VarChan,
@@ -112,7 +113,7 @@ fn gen_channel_table(out: &mut Vec<Item>, ast: &Ast, p: &Program) {
 /// the `seqg_vars` that `base` is.
 pub(crate) fn var_place(ast: &Ast, vp: VarId, base: Expr) -> Expr {
     let var = &ast[vp];
-    let name = var.name.as_deref().unwrap_or_default();
+    let name = var_ident(ast, vp);
     let scope = &ast[var.scope.expect("variable has a scope")];
     match (&scope.tag, &scope.extra) {
         (NodeTag::DProg, _) => base.field(name),
@@ -169,7 +170,7 @@ fn gen_channel(ast: &Ast, cp: ChanId, num_event_flags: u32) -> Expr {
     // the flag's constant, which a flag only sync'd uses nowhere else
     let ef_id = match chan.sync {
         Some(ef) => match &ast[ef].chan {
-            VarChan::EvFlag(_) => Expr::atom(ast[ef].name.as_deref().unwrap_or_default()),
+            VarChan::EvFlag(_) => Expr::atom(var_ident(ast, ef)),
             other => unreachable!("sync'd to {other:?}"),
         },
         None => Expr::call("seqg_rt::EfId", vec![Expr::atom("0")]),
@@ -382,7 +383,7 @@ fn gen_prog_table(out: &mut Vec<Item>, ast: &Ast, p: &Program) {
     out.push(Item::Const(Const {
         public: true,
         is_static: true,
-        name: name.into(),
+        name: ident(name),
         ty: format!("seqg_rt::SeqProgram<{NM_VARS}>"),
         expr: Expr::Struct(
             "seqg_rt::SeqProgram".into(),

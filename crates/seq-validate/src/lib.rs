@@ -116,6 +116,22 @@ program!(flush_queue, "flushQueue");
 program!(for_scope, "forScope");
 program!(init_text, "initText"; use epics_seq_rs::c::strcmp;);
 program!(null_name, "nullName");
+program!(rust_names, "rustNames",
+    r#"struct impl { int match; double self; };"# => {},
+    r#"static int loop[2] = {5, 6};"# => {};
+    use {Impl as r#impl, LOOP as r#loop};
+    #[derive(Clone)]
+    pub struct Impl {
+        pub r#match: i32,
+        pub seqg_id_self: f64,
+    }
+    impl epics_seq_rs::Zeroed for Impl {
+        fn zeroed() -> Self {
+            Impl { r#match: 0, seqg_id_self: 0.0 }
+        }
+    }
+    static LOOP: [i32; 2] = [5, 6];
+);
 program!(show_keeps, "showKeeps"; use crate::seq_snc::{epicsThreadGetIdSelf, seqShow};);
 program!(sync_wait, "syncWait"; use crate::seq_snc::{epicsThreadGetIdSelf, seqStop};);
 

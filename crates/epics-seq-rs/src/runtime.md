@@ -36,8 +36,11 @@ The rules that shape:
   constant) is left unqualified. It resolves through `use super::*` to
   the companion, whose own items shadow the [`c`] glob. Generated names
   start with `seqg_`, as in C. User identifiers keep their SNL spelling,
-  which is why the lints in the `allow` above are off. SNL statement
-  shapes come from upstream, so `clippy::all` is off as well.
+  which is why the lints in the `allow` above are off. One that is a Rust
+  keyword is written raw, `r#type`, and `self`, `Self`, `super`, `crate`
+  and `_`, which cannot be, as `seqg_id_self`; a companion uses the same
+  spelling. SNL statement shapes come from upstream, so `clippy::all` is
+  off as well.
 - Tables. They are `static`s. [`SeqChan::var`] is a non-capturing
   closure, `|v| &v.x`, which stands in for C's `offsetof`.
   [`SeqProgram::validate`] is the check `seq` makes before it starts a

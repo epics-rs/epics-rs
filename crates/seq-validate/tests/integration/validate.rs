@@ -415,6 +415,7 @@ own!(
 own!(own_for_scope, for_scope::forScopeTest, "forScope", 30);
 own!(own_init_text, init_text::initTextTest, "initText", 30);
 own!(own_null_name, null_name::nullNameTest, "nullName", 30);
+own!(own_rust_names, rust_names::r#fn, "rustNames", 30);
 own!(own_show_keeps, show_keeps::showKeepsTest, "showKeeps", 30);
 own!(own_sync_wait, sync_wait::syncWaitTest, "syncWait", 30);
 

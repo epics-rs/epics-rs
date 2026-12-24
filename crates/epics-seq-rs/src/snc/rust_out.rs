@@ -8,6 +8,21 @@
 //! or carries a comment. The printer also owns precedence: it inserts the
 //! parentheses Rust needs, so a tree cannot print as a different parse.
 
+/// How Rust spells the SNL or C name `name`: a keyword raw, and the names
+/// that cannot be raw behind the prefix SNL reserves.
+pub fn ident(name: &str) -> String {
+    match name {
+        "self" | "Self" | "super" | "crate" | "_" => format!("seqg_id_{name}"),
+        "abstract" | "as" | "async" | "await" | "become" | "box" | "break" | "const"
+        | "continue" | "do" | "dyn" | "else" | "enum" | "extern" | "false" | "final" | "fn"
+        | "for" | "gen" | "if" | "impl" | "in" | "let" | "loop" | "macro" | "match" | "mod"
+        | "move" | "mut" | "override" | "priv" | "pub" | "ref" | "return" | "static" | "struct"
+        | "trait" | "true" | "try" | "type" | "typeof" | "unsafe" | "unsized" | "use"
+        | "virtual" | "where" | "while" | "yield" => format!("r#{name}"),
+        _ => name.to_owned(),
+    }
+}
+
 /// A module-level item, or a line between items.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {

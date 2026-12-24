@@ -17,10 +17,10 @@ use crate::snc::builtin::{
 use crate::snc::driver::{Exit, Snc};
 use crate::snc::gen_code::{
     CClass, c_bracket_balance, c_classes, escaped_key, escaped_lit, gen_var_decl, line_comment,
-    rt_typename, value_type, vars,
+    rt_typename, value_type, var_ident, vars,
 };
 use crate::snc::gen_tables::var_place;
-use crate::snc::rust_out::{Arg, Arm, Expr, Fn, Item, Param, Stmt, c_unescape};
+use crate::snc::rust_out::{Arg, Arm, Expr, Fn, Item, Param, Stmt, c_unescape, ident};
 use crate::snc::seq_prim_types::PrimType;
 use crate::snc::type_check::type_is_function;
 use crate::snc::types::{
@@ -133,20 +133,23 @@ pub fn gen_funcdef(snc: &mut Snc, ast: &Ast, _prg: &Program, fp: NodeId) -> Vec<
     // the first is the implicit `seqg_env`, the env parameter
     for pd in ast.list(param_decls).skip(1) {
         let pv = ast[pd].e_decl().expect("parameter decl var");
-        let pname = ast[pv].name.as_deref().unwrap_or_default();
+        let pname = var_ident(ast, pv);
         let ty = param_type(ast, ast[pv].type_).unwrap_or_else(|unsupported| {
             g.snc.error_at_node(
                 &ast[pd],
-                format_args!("snc-rs does not support {unsupported} parameter '{pname}'\n"),
+                format_args!(
+                    "snc-rs does not support {unsupported} parameter '{}'\n",
+                    ast[pv].name.as_deref().unwrap_or_default()
+                ),
             );
             "()".into()
         });
         params.push(Param {
-            name: pname.into(),
+            name: pname.clone(),
             ty,
         });
         body.push(Stmt::Let {
-            pat: pname.into(),
+            pat: pname.clone(),
             ty: None,
             init: Some(Expr::call("seqg_rt::SeqVar::new", vec![Expr::atom(pname)])),
         });
@@ -172,7 +175,7 @@ pub fn gen_funcdef(snc: &mut Snc, ast: &Ast, _prg: &Program, fp: NodeId) -> Vec<
     out.extend(line_comment(g.snc, &ast[decl]).map(Item::Comment));
     out.push(Item::Fn(Fn {
         public: false,
-        name: name.into(),
+        name: var_ident(ast, vp),
         params,
         ret,
         body,
@@ -1184,7 +1187,7 @@ impl<'a> Gen<'a> {
             let decl = var.decl.expect("local variables are declared");
             self.comment(decl, ctx, out);
             let ty = Some(gen_var_decl(self.snc, ast, vp));
-            let pat = var.name.as_deref().unwrap_or_default().to_owned();
+            let pat = var_ident(ast, vp);
             let zeroed = Expr::call("seqg_rt::Zeroed::zeroed", Vec::new());
             let init = ast[decl].child(child::DECL_INIT);
             let scalar = match &ast[var.type_].kind {
@@ -2000,7 +2003,7 @@ impl<'a> Gen<'a> {
                     _ => escaped_value_ty(ast, ep, 0),
                 };
                 Val {
-                    e: Expr::atom(name),
+                    e: Expr::atom(var_ident(ast, vp)),
                     ty,
                 }
             }
@@ -2180,7 +2183,7 @@ impl<'a> Gen<'a> {
                 }
                 let member = ast[c(child::SELECT_RIGHT)].token.text();
                 Val {
-                    e: l.e.field(member),
+                    e: l.e.field(ident(member)),
                     ty: Ty::Foreign,
                 }
             }
@@ -2528,7 +2531,7 @@ impl<'a> Gen<'a> {
                 self.builtin_const(*i).e
             }
             (NodeTag::EVar, Extra::Var(vp)) if ast[ast[*vp].type_].kind == TypeKind::EvFlag => {
-                Expr::atom(ast[*vp].name.as_deref().unwrap_or_default())
+                Expr::atom(var_ident(ast, *vp))
             }
             // C reads the null e_const of a literal and crashes on efSet(0);
             // that defect is not copied
@@ -2658,7 +2661,7 @@ impl<'a> Gen<'a> {
                 var_place(ast, vp, Expr::atom("seqg_var"))
             }
             // compound statement or function parameter
-            _ => Expr::atom(var.name.as_deref().unwrap_or_default()),
+            _ => Expr::atom(var_ident(ast, vp)),
         };
         Place {
             expr,
@@ -2766,7 +2769,7 @@ impl<'a> Gen<'a> {
         match node.tag {
             NodeTag::EVar => match node.extra {
                 Extra::Var(vp) if self.is_global(vp) => Place {
-                    expr: Expr::atom(ast[vp].name.as_deref().unwrap_or_default()),
+                    expr: Expr::atom(var_ident(ast, vp)),
                     ty: PlaceTy::Global(vp),
                     multi: false,
                 },
@@ -2946,13 +2949,13 @@ fn member(base: Expr, name: &str, kind: Members) -> Expr {
             "field",
             vec![Expr::Closure(
                 "v".into(),
-                Box::new(Expr::unary("&mut ", v().field(name))),
+                Box::new(Expr::unary("&mut ", v().field(ident(name)))),
             )],
         ),
         Members::Union => base.method(
             "view",
             vec![
-                Expr::Closure("v".into(), Box::new(v().method(name, Vec::new()))),
+                Expr::Closure("v".into(), Box::new(v().method(ident(name), Vec::new()))),
                 Expr::Closure(
                     "v, x".into(),
                     Box::new(v().method(format!("set_{name}"), vec![Expr::atom("x")])),

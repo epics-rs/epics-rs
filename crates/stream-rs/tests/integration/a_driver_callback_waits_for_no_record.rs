@@ -2063,6 +2063,58 @@ fn an_output_behind_a_reply_its_read_calls_back() {
     });
 }
 
+/// The record is given the reply only after the read, which leaves the port to
+/// the output behind it all the same.
+fn a_reply_the_record_has_yet_to_take(start: (&str, &str)) {
+    test_block_on(async {
+        let (ioc, go) = hearing("in \"%d\"; out \"A\";", b"P12\n|SILENCE").await;
+        ioc.put("REC", start.0, start.1);
+        ioc.in_a_read();
+        ioc.while_held("REC", || {
+            go.send(()).unwrap();
+            ioc.driver(Ioc::port_idle);
+        });
+        ioc.until("REC", "12").await;
+        wait_until("the output", || {
+            ioc.writes.lock().unwrap().last().unwrap() == b"A\n"
+        });
+    });
+}
+
+#[test]
+fn a_reply_to_a_read_the_record_has_yet_to_take() {
+    if !crate::common::ran_in_own_process() {
+        a_reply_the_record_has_yet_to_take(("PROC", "1"));
+    }
+}
+
+#[test]
+fn a_reply_to_a_poll_the_record_has_yet_to_take() {
+    if !crate::common::ran_in_own_process() {
+        a_reply_the_record_has_yet_to_take(("SCAN", "I/O Intr"));
+    }
+}
+
+/// The read of a run that has not come to its output yet leaves the port to
+/// it.
+#[test]
+fn an_output_later_than_a_reply() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let commands = "in \"%d\"; wait 10; out \"A\";";
+        let (ioc, go) = hearing(commands, b"P12\n|SILENCE").await;
+        ioc.put("REC", "PROC", "1");
+        ioc.in_a_read();
+        go.send(()).unwrap();
+        ioc.until("REC", "12").await;
+        wait_until("the output", || {
+            ioc.writes.lock().unwrap().last().unwrap() == b"A\n"
+        });
+    });
+}
+
 #[test]
 fn an_output_beside_a_queued_poll() {
     if !crate::common::ran_in_own_process() {

@@ -143,6 +143,8 @@ struct State {
     reply_timeout_ms: u64,
     read_timeout_ms: u64,
     expected_length: isize,
+    /// The run hears of input without asking for it: polls are all it reads.
+    async_read: bool,
     /// `inputBuffer`: only its capacity is used, as the size of a read.
     input_buffer: StreamBuffer,
     event_mask: u64,
@@ -359,6 +361,7 @@ impl Inner {
                 reply_timeout_ms: 0,
                 read_timeout_ms: 0,
                 expected_length: 0,
+                async_read: false,
                 input_buffer: StreamBuffer::new(),
                 event_mask: 0,
                 received_event: 0,
@@ -1179,6 +1182,7 @@ impl Inner {
             state.read_timeout_ms = read_timeout_ms;
             state.reply_timeout_ms = reply_timeout_ms;
             state.expected_length = expected_length;
+            state.async_read = async_;
         });
         debug!(format!(
             "AsynDriverInterface::readRequest {}: queueRequest(..., priority={priority}, \
@@ -1211,8 +1215,8 @@ impl Inner {
         let Some(client) = self.client() else {
             return;
         };
-        let Some((mut bytes_to_read, buffersize, reply_timeout_ms, read_timeout_ms, poll)) = self
-            .waiting(wait, |state| {
+        let Some((mut bytes_to_read, buffersize, reply_timeout_ms, read_timeout_ms, poll, begun)) =
+            self.waiting(wait, |state| {
                 let mut bytes_to_read = state.peeksize;
                 let buffersize = if state.expected_length > 0 {
                     if state.peeksize > 1 {
@@ -1230,6 +1234,7 @@ impl Inner {
                     state.reply_timeout_ms,
                     state.read_timeout_ms,
                     state.io_action == IoAction::AsyncRead,
+                    state.io_action == IoAction::AsyncReadMore && !state.async_read,
                 )
             })
         else {
@@ -1288,12 +1293,16 @@ impl Inner {
             // In AsyncRead mode just poll and read as much as possible
             bytes_to_read = buffersize;
             0.0
+        } else if begun {
+            secs(read_timeout_ms)
         } else {
             secs(reply_timeout_ms)
         };
-        let mut wait_for_reply = true;
+        let mut wait_for_reply = !begun;
+        let mut drains = false;
         loop {
             let mut read_more: isize = 0;
+            let mut ignored = false;
             // C's `received` is `buffer.len() - taken_back`: -1 when the EOS
             // layer takes back a terminator byte the last read delivered
             // (asynInterposeEos.c:201-204).
@@ -1311,15 +1320,17 @@ impl Inner {
                 Err(e) => (e.status(), e.message()),
             };
             let heard = self.heard();
-            let (io_action, connected, superseded) = {
+            let (io_action, connected, superseded, between) = {
                 let state = self.state.lock();
                 (
                     state.io_action,
                     state.connected,
                     state.stands(wait) == Wait::Closed,
+                    state.run == run && state.io_action == IoAction::None,
                 )
             };
             let received = buffer.len() as isize - taken_back as isize;
+            let drained = drains && status == AsynStatus::Timeout;
             if !(status == AsynStatus::Timeout && timeout == 0.0 && received == 0) {
                 debug!(
                     format!(
@@ -1364,13 +1375,9 @@ impl Inner {
                         );
                         // ignore what we got from here: input was already
                         // handled by asynReadHandler(); read until no more
-                        // input is available, though not while the run's
-                        // next request, no read, waits behind this one
-                        read_more = if io_action.is_read() || !self.cell().is_queued() {
-                            -1
-                        } else {
-                            0
-                        };
+                        // input is available
+                        read_more = -1;
+                        ignored = true;
                     } else {
                         debug!(
                             format!(
@@ -1412,6 +1419,10 @@ impl Inner {
                             ),
                         );
                     }
+                }
+                AsynStatus::Timeout if drains => {
+                    read_more = -1;
+                    ignored = true;
                 }
                 AsynStatus::Timeout if superseded => {}
                 AsynStatus::Timeout if buffer.is_empty() && wait_for_reply => {
@@ -1549,6 +1560,14 @@ impl Inner {
                     );
                 }
             }
+            // What has come is always read. More is waited for only while no
+            // other request of the run is queued or may still come.
+            drains =
+                ignored && (heard || between || !io_action.is_read() && self.cell().is_queued());
+            if drains && drained {
+                self.behind_input(move |me, _| me.read_on(wait));
+                break;
+            }
             if read_more == 0 {
                 break;
             }
@@ -1562,7 +1581,7 @@ impl Inner {
                  bytesToRead={bytes_to_read}\n",
                 self.client_name
             ));
-            timeout = secs(read_timeout_ms);
+            timeout = if drains { 0.0 } else { secs(read_timeout_ms) };
             // a poll that finds the connection gone has no input yet
             wait_for_reply &= poll && received == 0;
         }

@@ -30,7 +30,7 @@ pub use crate::server::record::OwnRecord;
 pub use ca_client::{
     Answered, CaClientContext, CaClientService, ClientChannel, ClientFuture, ClientSubscription,
     Connect, Connection, EvDisallow, GetSlot, InProcessChannel, InProcessEvents,
-    InProcessOrderedSubscription, InProcessSubscription, IssuedGet, NetworkValues, Ordered,
+    InProcessOrderedSubscription, InProcessSubscription, IssuedGet, NetworkCalls, Ordered,
     OrderedReads, OrderedSubscription, PutCompletion,
 };
 pub use ca_link::CA_LINK_EVENT_MASK;

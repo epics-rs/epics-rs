@@ -1476,12 +1476,13 @@ pub(crate) enum ReadWaiter {
     States { cid: u32, reply_tx: ReadReplyTx },
 }
 
-/// The completion of a get answered in its channel's order: called once,
-/// among its channel's deliveries on the client's lane, with
-/// `Disconnected` when the get ends unanswered.
+/// The completion of a get answered in its circuit's order: called once,
+/// with `Disconnected` when the get ends unanswered.
 pub(crate) struct OrderedRead {
     done: Option<Box<dyn FnOnce(CaResult<ReadReply>) + Send>>,
-    channel: Arc<super::callbacks::ChannelLane>,
+    /// The channel among whose deliveries on the client's lane it is called;
+    /// `None`: whoever answers calls it.
+    channel: Option<Arc<super::callbacks::ChannelLane>>,
 }
 
 impl OrderedRead {
@@ -1492,7 +1493,17 @@ impl OrderedRead {
     ) -> Self {
         Self {
             done: Some(Box::new(done)),
-            channel: channel.lane().clone(),
+            channel: Some(channel.lane().clone()),
+        }
+    }
+
+    /// `done` runs where the get is answered: on the circuit's read loop, in
+    /// the place of the answer among everything the circuit delivers. It
+    /// must neither block nor panic.
+    pub(crate) fn direct(done: impl FnOnce(CaResult<ReadReply>) + Send + 'static) -> Self {
+        Self {
+            done: Some(Box::new(done)),
+            channel: None,
         }
     }
 
@@ -1504,7 +1515,10 @@ impl OrderedRead {
         let Some(done) = self.done.take() else {
             return;
         };
-        self.channel.answer(move || {
+        let Some(channel) = &self.channel else {
+            return done(result);
+        };
+        channel.answer(move || {
             let call = std::panic::AssertUnwindSafe(move || done(result));
             if epics_base_rs::runtime::background::facility::contain(call).is_err() {
                 tracing::error!("CA ordered get callback panicked");

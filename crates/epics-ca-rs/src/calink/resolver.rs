@@ -895,7 +895,7 @@ impl CaLinkResolver {
             &pv_name,
             CA_PRIORITY_DB_LINKS,
             pass.as_ref().map(|pass| pass.id),
-            Box::new(move |state| {
+            Box::new(move |state, _circuit| {
                 if let Some(intake) = observer.upgrade() {
                     intake.connection(state);
                 }

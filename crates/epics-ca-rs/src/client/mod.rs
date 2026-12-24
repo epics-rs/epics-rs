@@ -1183,6 +1183,18 @@ impl CaClient {
         let _ = self.coord_tx.send(CoordRequest::EndLinkPass { pass });
     }
 
+    /// A channel a record opened itself ([`Self::create_channel`]), its
+    /// `observer` as [`Self::create_link_channel`]'s.
+    pub(crate) fn create_context_channel(
+        &self,
+        name: &[u8],
+        observer: state::ConnObserver,
+    ) -> CaChannel {
+        let name = expand_pv_name(name);
+        self.create_channel_expanded(name, 0, SearchReason::Initial, None, Some(observer))
+            .0
+    }
+
     /// Create a persistent channel at a specific CA priority (`0..=99`,
     /// libca `cacChannel::priorityMax`).
     ///
@@ -3385,11 +3397,29 @@ impl CaChannel {
         count: impl Into<ReqCount>,
         done: impl FnOnce(CaResult<Snapshot>) + Send + 'static,
     ) {
-        let count = count.into();
-        let ordered = types::OrderedRead::new(&self.conn_tx, move |reply: CaResult<ReadReply>| {
+        let done = types::OrderedRead::new(&self.conn_tx, move |reply: CaResult<ReadReply>| {
             done(reply.and_then(Self::decode_raw_read_reply))
         });
-        let mut done = Some(ordered);
+        self.read_ordered(dbr_type, count.into(), done).await
+    }
+
+    /// [`Self::get_ordered`] with `done` called by the circuit's read loop,
+    /// as [`Self::subscribe_direct`]'s sink is, in the place of the answer
+    /// among everything the circuit delivers.
+    pub(crate) async fn get_direct(
+        &self,
+        dbr_type: u16,
+        count: u32,
+        done: impl FnOnce(CaResult<Snapshot>) + Send + 'static,
+    ) {
+        let done = types::OrderedRead::direct(move |reply: CaResult<ReadReply>| {
+            done(reply.and_then(Self::decode_raw_read_reply))
+        });
+        self.read_ordered(dbr_type, count.into(), done).await
+    }
+
+    async fn read_ordered(&self, dbr_type: u16, count: ReqCount, done: types::OrderedRead) {
+        let mut done = Some(done);
         // A get that ends refused is handed out of the admission and answered
         // after it, as `done` may run here and send on the same circuit.
         let mut line = None;
@@ -4256,6 +4286,22 @@ impl CaChannel {
         .await
     }
 
+    /// [`Self::subscribe_direct`] in `dbr_type` for `count` elements, as
+    /// [`Self::subscribe_with_mask_dbr_type`] requests them.
+    pub(crate) async fn subscribe_direct_dbr_type(
+        &self,
+        mask: u16,
+        dbr_type: DbrType,
+        count: u32,
+        sink: subscription::DirectSink,
+    ) -> CaResult<CallbackMonitor> {
+        let kind = subscription::SubscribeType::Fixed { dbr_type, count };
+        self.subscribe_calling(mask, kind, false, |gone| {
+            subscription::Consumer::Direct(sink, gone)
+        })
+        .await
+    }
+
     async fn subscribe_calling(
         &self,
         mask: u16,
@@ -4363,11 +4409,6 @@ impl CaChannel {
     /// the disconnected state.
     pub fn connection_events(&self) -> broadcast::Receiver<ConnectionEvent> {
         self.conn_tx.subscribe()
-    }
-
-    /// The connection state this channel's receivers were last sent.
-    pub(crate) fn conn_sent(&self) -> state::ConnState {
-        self.conn_tx.sent()
     }
 
     /// The owning client's reactor.

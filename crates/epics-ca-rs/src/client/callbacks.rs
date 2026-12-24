@@ -142,6 +142,11 @@ impl LaneQueue {
         })
     }
 
+    /// Its own among all of the process's.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     fn finish(&self, number: u64) {
         let mut ahead = self.ahead.lock();
         let mut returned = self.returned.load(Ordering::SeqCst);
@@ -1227,11 +1232,6 @@ impl ChannelLane {
 
     pub(crate) fn fold(&self) -> ConnFold {
         ConnFold::unpack(self.fold.load(Ordering::Acquire))
-    }
-
-    /// The state the receivers were last sent, from the job sending it.
-    pub(crate) fn sent(&self) -> ConnState {
-        self.lock().sent
     }
 
     /// The circuit the channel's next connect begins its epoch on.

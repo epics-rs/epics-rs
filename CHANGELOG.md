@@ -75,6 +75,7 @@ Puts
 - asyn record: a put to `PORT`, `ADDR` or `DRVINFO`, or of 1 to `PCNCT`, ends I/O Intr, as in C: `SCAN` becomes Passive. Set `SCAN` again after it.
 - modbus: the N of a string type counts the terminating zero, as in C: `STRING_HIGH=6` reads five characters, where it read six, and a ZSTRING type sends its zero as one of the N. Raise an N that is the number of characters by one.
 - stream: the bytes 0x01, 0x02 and 0x1b in a `Separator`, such as `STX`, are sent and expected as they stand. In C and in 0.38.2 they stood for nothing, for blanks and for an escape: write `\_` where a protocol means blanks and `\?` where it means any byte.
+- seq: a `pvGet` or `pvPut` the server refused, or that was lost with its circuit, gives pvStatERROR or pvStatDISCONN at every complete call until the next request on the variable; it counted as done, as in C. A program that leaves a state only on `pvPutComplete(x) && pvStatus(x) == pvStatOK` waits there until a put succeeds: put again, also after a reconnect.
 
 QSRV groups
 
@@ -225,6 +226,10 @@ Command lines
 - mqtt: a session that ends on a DISCONNECT of the broker or an error of the protocol prints its cause before `Connection lost`. An IPv6 address without a port, such as `mqtt://[::1]`, is taken whole.
 - seq: `seqChanShow` prints unsigned and long variables; it left the value out.
 - seq: `pvPut` and `pvGet` with SYNC or ASYNC return an error at once when the request is refused, for want of access or for too many elements; the program waited for an answer that never came.
+- seq: a `pvGet` or `pvPut` that the server refuses returns pvStatERROR with SYNC, where it returned pvStatOK, and `pvStatus`, `pvSeverity` and `pvMessage` tell why; with ASYNC every `pvGetComplete` or `pvPutComplete` that returns TRUE sets them. One lost with its circuit gives pvStatDISCONN, also when the circuit is back by then.
+- seq: such a failure is told to the state set that made the request, until its next request on the variable, a cancel or `pvAssign`. An event of the PV sets `pvStatus` as before, and the next complete call tells the failure again.
+- seq: a `pvGet` or `pvPut` made right after a circuit came back could end as lost, with the server's answer dropped, when the disconnect was handled late. A request now ends by its own answer or by the loss of its own circuit.
+- seq: a program started before `iocInit`, or before the program around it installs its CA client, connects to other IOCs' PVs once the client is there; it never did.
 - seq: a slow or stuck CA server no longer holds up a program's requests to other servers, and what waits for it is bounded: `pvPut` waits, as in C, until the circuit drains or is given up.
 - seq: a program whose monitor is denied READ, or whose field cannot be read as the variable's type, starts and is woken by the error event, as in C; the error is logged once when it begins.
 - motor: a soft motor whose `DINP` and `RINP` are on another IOC ends at the last position that IOC sent. It could hear that the move was done before that position came, and kept the old one in `VAL`.
@@ -322,6 +327,8 @@ Command lines
 - PVA server: `PvaServerConfig::tcp_listeners`, `ChannelSource::notify_channel_operation` and `ChannelControl::close_when_answered`.
 - CA server: `CaServer::run_without_signals`, for a program that answers SIGTERM and SIGINT itself.
 - CA: `CaClient::shutdown_bound`, `GatewayServer::shutdown_bound` and `DnsUpdater::shutdown`.
+- CA: `CaClientContext::client_installed`, which waits until the program's CA client is installed.
+- seq: `PvEvent::status` of a get or put says how it ended: `Ok`, `Disconn` or `Error`.
 - Database: `PvDatabase::reopen_simple_pv` and `set_whole_name_resolver`.
 - Device support: `DeviceSupport::land_callback` with `AsyncDbHandle::owe_landing`, with which a driver's callback leaves its value without the record's lock, and `DeviceSupport::pact_released`.
 - asyn: `OctetInterpose::get_option`, `set_option` and `interfaces`.

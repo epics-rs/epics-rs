@@ -45,6 +45,8 @@ struct Stage {
     coasts: bool,
     /// Disabled by the first poll that finds the axis at rest.
     off_at_rest: Option<PortHandle>,
+    /// The next move, once logged, waits in the driver until its sender is gone.
+    held_move: Option<mpsc::Receiver<()>>,
 }
 
 #[derive(Clone, Default)]
@@ -64,8 +66,16 @@ impl Axis {
         Ok(())
     }
     fn run(&self, target: f64, command: String) -> AsynResult<()> {
-        self.0.lock().unwrap().target = Some(target);
-        self.log(command)
+        let held = {
+            let mut stage = self.0.lock().unwrap();
+            stage.target = Some(target);
+            stage.sent.push(command);
+            stage.held_move.take()
+        };
+        if let Some(held) = held {
+            let _ = held.recv();
+        }
+        Ok(())
     }
 }
 
@@ -616,6 +626,32 @@ async fn a_home_refused_with_its_stop_is_not_left_waiting() {
             assert_eq!(rig.short(0, "MIP"), 0);
             rig.back_to_zero().await;
         }
+    }
+}
+
+/// The driver has the move, no status of it has come, and MOVN is still 0.
+#[epics_base_rs::epics_test]
+async fn a_home_refused_behind_a_move_just_sent_does_not_end_it() {
+    let rig = Rig::new("DPSENT", "").await;
+    for button in ["HOMF", "HOMR"] {
+        let (release, held) = mpsc::channel::<()>();
+        rig.axes[0].0.lock().unwrap().held_move = Some(held);
+        let put = rig.go(0, 50.0).await;
+        rig.sent(0, &["move 50"]).await;
+        rig.port.set_enable(-1, false).unwrap();
+        rig.put_during(0, button, EpicsValue::Short(1)).await;
+        assert_eq!(rig.short(0, "MOVN"), 0);
+        assert_eq!(rig.short(0, "DMOV"), 0, "{button}");
+        rig.port.set_enable(-1, true).unwrap();
+        drop(release);
+        rig.until(0, "MOVN", 1).await;
+        rig.axes[0].arrive(0.0);
+        called_back(put).await;
+        assert_eq!(rig.short(0, "DMOV"), 1);
+        assert_eq!(rig.double(0, "VAL"), 50.0, "{button}");
+        rig.nudge(0).await;
+        rig.sent(0, &["move 50"]).await;
+        rig.back_to_zero().await;
     }
 }
 

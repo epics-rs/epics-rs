@@ -112,7 +112,7 @@ impl MotorRecord {
         let waits = asked
             && self.stat.dmov == 0
             && (mip.is_empty() && self.internal.pp != 0 || mip.contains(MipFlags::DELAY_ACK));
-        let ends = self.stat.movn == 0 && (waits || refused(MotorCommand::starts_motion));
+        let ends = self.at_rest() && (waits || refused(MotorCommand::starts_motion));
         if ends {
             self.end_where_the_axis_rests();
         }

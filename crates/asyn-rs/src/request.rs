@@ -2501,11 +2501,11 @@ mod tests {
 
     impl CellBody for Parked {
         fn process(&self, _: &mut dyn PortCalls) {
-            self.log.lock().push("process");
             let cell = self.cell.get().unwrap().upgrade().unwrap();
             if self.requeue {
                 cell.queue(&crate::user::AsynUser::new(0)).unwrap();
             }
+            self.log.lock().push("process");
             if self.cancel_itself {
                 assert!(!cell.cancel());
                 assert!(cell.give_up());
@@ -2543,16 +2543,21 @@ mod tests {
     }
 
     /// What a cancel from another thread returned, and the log as it returned,
-    /// with the parked `process` let go only while the cancel is under way.
+    /// with the parked `process` let go only after the cancel has logged
+    /// `begun`.
     fn cancel_while_parked(
         body: &Arc<Parked>,
         cell: &Arc<RequestCell>,
         runner: std::thread::JoinHandle<()>,
+        begun: Option<&'static str>,
     ) -> (bool, Vec<&'static str>) {
         let canceler = std::thread::spawn({
             let (body, cell) = (Arc::clone(body), Arc::clone(cell));
             move || (cell.cancel(), body.log.lock().clone())
         });
+        while begun.is_some_and(|what| !body.log.lock().contains(&what)) {
+            std::thread::yield_now();
+        }
         // absence-window: a cancel that does not wait returns before the let-go.
         std::thread::sleep(std::time::Duration::from_millis(100));
         body.let_go();
@@ -2566,7 +2571,7 @@ mod tests {
     #[test]
     fn a_cancel_returns_after_the_running_callback_and_its_done() {
         let (body, cell, runner) = running(Parked::default());
-        let (was_queued, log) = cancel_while_parked(&body, &cell, runner);
+        let (was_queued, log) = cancel_while_parked(&body, &cell, runner, None);
         assert!(!was_queued);
         assert_eq!(log, ["process", "done"]);
     }
@@ -2579,7 +2584,7 @@ mod tests {
             requeue: true,
             ..Parked::default()
         });
-        let (was_queued, log) = cancel_while_parked(&body, &cell, runner);
+        let (was_queued, log) = cancel_while_parked(&body, &cell, runner, Some("canceled"));
         assert!(was_queued);
         assert_eq!(log, ["process", "canceled", "done", "done"]);
     }

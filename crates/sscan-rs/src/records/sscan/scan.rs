@@ -69,16 +69,17 @@ impl SscanRecord {
     /// PV, else `recDynLinkGet`. `None` leaves C's target untouched.
     fn input_get1(&mut self, own: OwnFrame<'_>, li: usize, ty: DbFieldType) -> Option<f64> {
         if self.lpvt[li].local.is_some() {
-            return self.db_get(own, li, ty, 1).and_then(|s| s.value.to_f64());
+            let value = self.db_get(own, li, ty, 1)?.value;
+            return value.first_element().unwrap_or(value).to_f64();
         }
         self.link_get1(li)
     }
 
-    /// [`Self::input_get1`] of up to `n` elements. A failed get reads no
-    /// elements, so the caller's zero-fill past the read zeroes it all. C
-    /// ignores the status and leaves its buffer as it was, which a non-add
-    /// read keeps from two scans before and an add read sums from the
-    /// previous detector (CBUG-AB5, sscanRecord.c:3777-3806).
+    /// [`Self::input_get1`] of up to `n` elements. The caller zero-fills past
+    /// what a get read, all of it after a failed one. C ignores the status and
+    /// leaves the rest of its buffer as it was, which a non-add read keeps
+    /// from two scans before and an add read sums from the previous detector
+    /// (CBUG-AB5, sscanRecord.c:3777-3806).
     fn input_get(&mut self, own: OwnFrame<'_>, li: usize, ty: DbFieldType, n: usize) -> Vec<f64> {
         if self.lpvt[li].local.is_none() {
             return self.links[li]

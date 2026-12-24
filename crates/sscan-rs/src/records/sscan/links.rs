@@ -15,6 +15,8 @@ use epics_base_rs::runtime::time::deadline_from_now;
 use epics_base_rs::server::database::AsyncDbHandle;
 use epics_base_rs::server::record::OwnFrame;
 use epics_base_rs::server::snapshot::Snapshot;
+use epics_base_rs::types::DbfCode;
+use epics_base_rs::types::c_parse::{NumericField, get_string};
 use epics_libcom_rs::cfmt::CFloat;
 
 use crate::rec_dyn_link::{
@@ -188,12 +190,17 @@ impl SscanRecord {
     /// it resolves, the PV is read by `dbGet` and the search callback runs
     /// now, with no link.
     fn lookup_local(&mut self, own: OwnFrame<'_>, i: usize) -> bool {
-        let nelem = self
-            .handle
-            .as_ref()
-            .and_then(|h| h.name_to_addr(self.pvn[i].as_bytes()));
-        self.lpvt[i].local = nelem.map(|n| n as usize);
-        if nelem.is_none() {
+        let pv = self.pvn[i].as_bytes();
+        let addr = self.handle.as_ref().and_then(|h| {
+            Some(LocalAddr {
+                no_elements: h.name_to_addr(pv)? as usize,
+                is_string: h
+                    .name_to_dbaddr(pv, Some(own.of(self)))
+                    .is_some_and(|a| a.field_type == DbfCode::String),
+            })
+        });
+        self.lpvt[i].local = addr;
+        if addr.is_none() {
             return false;
         }
         // C defect, not copied: C `lookupPV` leaves the link of an earlier
@@ -206,6 +213,8 @@ impl SscanRecord {
     }
 
     /// C `dbGet(puserPvt->pAddr, ty, .., &nRequest = n)` on local link `li`.
+    /// Of a `DBF_STRING` field, the elements C's conversion loop writes: up
+    /// to the first of the `n` that is no number.
     pub(crate) fn db_get(
         &self,
         own: OwnFrame<'_>,
@@ -213,15 +222,37 @@ impl SscanRecord {
         ty: DbFieldType,
         n: usize,
     ) -> Option<Snapshot> {
-        self.handle
-            .as_ref()?
-            .db_get(self.pvn[li % NUM_PVS].as_bytes(), ty, n, Some(own.of(self)))
+        let handle = self.handle.as_ref()?;
+        let pv = self.pvn[li % NUM_PVS].as_bytes();
+        let get = |ty| handle.db_get(pv, ty, n, Some(own.of(self)));
+        let addr = self.lpvt[li].local?;
+        if !addr.is_string {
+            return get(ty);
+        }
+        let mut snap = get(DbFieldType::String)?;
+        // One element is read by itself: `db_get` gives a long string's
+        // characters.
+        let text = match std::mem::replace(&mut snap.value, EpicsValue::Double(0.0)) {
+            EpicsValue::StringArray(a) if addr.no_elements > 1 => a,
+            _ => Vec::from_iter(handle.get_dbr_string(pv, Some(own.of(self)))).into(),
+        };
+        let row = NumericField::of(ty)?;
+        let read: Vec<f64> = text
+            .iter()
+            .map_while(|s| get_string(row, &s.as_str_lossy()).ok()?.to_f64())
+            .collect();
+        if read.is_empty() && !text.is_empty() {
+            return None;
+        }
+        snap.value = EpicsValue::DoubleArray(read.into());
+        Some(snap)
     }
 
     /// `recDynLinkGetNelem`, or `pAddr->no_elements` for a local PV.
     fn nelem(&self, li: usize) -> usize {
         self.lpvt[li]
             .local
+            .map(|a| a.no_elements)
             .unwrap_or_else(|| self.links[li].nelem().unwrap_or(1))
     }
 

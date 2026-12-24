@@ -469,8 +469,16 @@ pub(crate) struct LinkPvt {
     pub connect_in_progress: bool,
     pub waiting_for_pos_mon: bool,
     /// A read-back or detector PV of this database (C `dbAddrNv == 0` on a
-    /// link not `useDynLinkAlways`), read by `dbGet`: `pAddr->no_elements`.
-    pub local: Option<usize>,
+    /// link not `useDynLinkAlways`), read by `dbGet`: its `pAddr`.
+    pub local: Option<LocalAddr>,
+}
+
+/// What a `dbGet` of a local PV asks of its `DBADDR`.
+#[derive(Clone, Copy)]
+pub(crate) struct LocalAddr {
+    pub no_elements: usize,
+    /// `field_type == DBF_STRING`.
+    pub is_string: bool,
 }
 
 /// What a link's `recDynLink` calls back into, C's callback functions.

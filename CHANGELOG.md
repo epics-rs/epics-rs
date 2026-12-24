@@ -100,6 +100,7 @@ Command lines
 - Database: `IocBuilder::build` opens every link, as `iocInit` does. A link set registered after it no longer serves a link the build refused: give it to `register_link_type`. `PvDatabase::initialize_link_locality` opens only links no build opened.
 - Database: `ProcessCompletion::Async` holds a `PutCallback`, awaited as the receiver was; `DeferredNotify` and `DeferredNotifyPut` hold `notify` in place of `completion`. `PvDatabase::cancel_unanswerable_notify` is removed: dropping the `PutCallback` cancels the put, also one from `put_record_field_from_ca` that waits in a record's queue. A caller that does not wait uses `put_record_field_from_ca_no_notify`.
 - Database: `ProcessAction` gains `WriteDbLinkCallback` and `WriteDbLinkByTarget`, and `PutAdmission` gains `Opening`. `CaLinkGet::string` returns a `LinkString`, the text with the alarm and time of its update, and `LinkEventStore::note_string` takes one.
+- Database: `connected` is a method of the trait `ClientChannel`, not of `dyn ClientChannel`: import the trait to call it.
 - Records: the `calc` and `ocal` of `CalcRecord`, `CalcoutRecord`, `ScalcoutRecord` and `AcalcoutRecord`, `SwaitRecord::calc` and `TransformRecord::calcs` are a `PvString`, not a `String`.
 - Database: `ProcessAction` also gains `DbPutFields`.
 - Database: `ioc_app::take_group_load_requests` returns `GroupFile`s, each the request with its opened file; `GroupFile::read` gives the text.
@@ -122,6 +123,8 @@ Command lines
 - pvalink: `PvaLink`'s writes, `PvaLinkRegistry::attach_link` and `detach_link`, and `PvaLink::scan_forward` take the `LinkSerial` of the link that asks, `put_out_*` its `LinkRef`; `ChannelLink` gains `link`, `PvaLinkError` gains `Removed`.
 - pvalink: `PvaLinkResolver::open_link_for_record`, `open_json_link_for_record`, `open_out_link` and `open_json_out_link` take the `LinkRef` of the link they attach.
 - pvalink: PVA links start to receive when the IOC is built. For a `PvDatabase` that neither `IocBuilder` nor `IocApplication` built, call `LinkSet::ioc_built` on the resolver `install_pvalink_resolver` returns.
+- saveData: the texts of `save_data::mda`, and what `ReqFile::read_mac_id` and `read_string` return, are `PvString`. `ReqFile::open`, `mda::file_status` and `task::save_data_init` take `impl AsRef<[u8]>`; no macros are an empty text for `ReqFile::open`.
+- saveData: `mda::Scan`, `Positioner`, `Detector` and `Trigger` gain fields. `Scan::first_scan`, `truncate_message` and `write_scan_rec_in_progress` are removed: call `mda::begin` and `mda::write_headers` in place of the last.
 - autosave: `AutosaveStartupConfig::save_file_path` and `status_prefix` are removed: use `set_save_file_path` and `set_status_prefix` of its `settings`. `SaveEntry::array_fprintfs` is removed: leave the field out. `save_file::save_text` is removed: `value_to_save_str` returns its text.
 - asyn: `AsynRecord::aout`, `ainp`, `ieos` and `oeos` are a `PvString`, not a `String`.
 - asyn: `ParamSetValue` gains `ValueAsOf`, a value with the moment it was decided.
@@ -155,6 +158,20 @@ Command lines
 - iocsh: of several lines pasted at the prompt, or typed while a command runs, every one is run; only the first was.
 - saveData: it reads its file system, directory and base name, which it took for empty, so that it saved no scan. An extra PV that is an array of characters is saved whole.
 - saveData: an extra PV that is an array of strings is saved with its first string; it was saved empty.
+- saveData: a `[fileSystem]` directory is used by its whole name, up to 254 characters, and a longer name is refused with a message. As in C, the name was cut to 39 characters: refused as "RW permission denied !!!", or the data went into the directory of the cut name.
+- saveData: `saveData_Init` takes the whole name of its request file and all of its macros. As in C, both were cut to 39 characters and a macro's value to 19, so the file was not found, or PVs were looked for under a cut name.
+- saveData: a finished data file is no longer overwritten. The 100th scan with one number, and each one after it, wrote over `_99`, and a scan that started while its directory was away could empty the file of its name; it takes the next free `_nn` now and says so.
+- saveData: a file is reported as written only after its close succeeded, so a full NFS disk or quota is noticed, tried again and named.
+- saveData: after a header that could not be written, or a scan that was not saved, the next inner scan no longer goes into the file before it or over another scan's points.
+- saveData: a scan that is not saved is answered too; the next one waited on `.AWAIT` for good. Scans linked in a ring no longer hang saveData.
+- saveData: NPTS written while its scan runs counts from the next run on; it damaged the file. A detector or positioner whose IOC goes away during a scan keeps the points it had.
+- saveData: the descriptions of positioners, read-backs and detectors are in every header; one could be empty. Names, units, descriptions and paths that are not UTF-8, such as a Latin-1 `µ` or `°`, are used and saved as they are.
+- saveData: a break of the connection to a scan record in another IOC no longer cuts a 2-D scan into several files, saves it twice or stops the scan, and a scan started during the break is saved with its own settings.
+- saveData no longer waits for a connecting PV of another IOC while its own message queue is full.
+- sscan: a detector or read-back PV in the scan's own IOC that is an array or a string is recorded with its value; it was recorded as 0 under "SCAN Complete", without an alarm.
+- sscan: a pause, an abort or a process pass from outside during the last array read no longer leaves the scan BUSY or ends it with wrong arrays, and a put-callback to EXSC is always answered. A pause right before a step's puts no longer leaves the scan standing.
+- sscan: a pause no longer takes PDLY, DDLY or the client wait from the point it ends on, and a pass from outside (PROC, FLNK, a PP put) no longer cuts PDLY, DDLY or RDLY short, where C reads the point at once.
+- sscan: GO in `alignParms.db` starts the scan behind the settings it sends. The start could arrive first, as it does in C, and the scan ran with the old ones; an IOC that loads its own copy of the file still does that.
 - autosave: a name that ends at its dot, such as `xxx:saveData_fileSystem.$`, is restored; nothing was, and the next save wrote empty values over the `.sav` file.
 - autosave: a write or an fsync that fails, as on a full disk, no longer replaces the last good save, request or `asVerify` file; the save is tried again.
 - autosave: a change or a trigger that comes while a set is being saved is in the next save; it was lost until the PV changed again.
@@ -301,6 +318,7 @@ Command lines
 - iocsh: `pvxsi`.
 - scaler: the iocsh command `drvScalerSoftConfigure`, for startup scripts of C's scaler module. A program registers it from `SoftScalerPorts::configure_command`, as the README of scaler-rs shows.
 - libcom: `iface_indexes`, `runtime::env::unset`, `Getopt::options` and `install_console_subscriber_from`.
+- libcom: `runtime::fs::close`, which gives the error of a file's close.
 - libcom: `runtime::background::QueueTurns` and `Turn`, which serve a queue without keeping its priority's worker from other callbacks.
 - libcom: `runtime::task::SelfSuspension`, which is `suspend_self` in two steps: a resume between them counts.
 

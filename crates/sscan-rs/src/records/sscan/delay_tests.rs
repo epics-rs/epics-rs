@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use epics_base_rs::server::ioc_builder::IocBuilder;
 
-use super::with_sscan;
+use super::{Timer, with_sscan};
 
 thread_local! {
     /// Live bytes allocated by this thread, net of its frees.
@@ -52,10 +52,10 @@ async fn delay_rerequests_keep_one_pending_expiry() {
     let h = db.async_handle();
     let mut grown = None;
     with_sscan(&h, "S", |s, _| {
-        s.request_delay(1e5);
+        s.request_delay(Timer::Resume, 1e5);
         let before = LIVE.with(Cell::get);
         for _ in 0..REQUESTS {
-            s.request_delay(1e5);
+            s.request_delay(Timer::Resume, 1e5);
         }
         grown = Some(LIVE.with(Cell::get) - before);
         s.cancel_delay();

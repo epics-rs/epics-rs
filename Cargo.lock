@@ -4277,6 +4277,7 @@ dependencies = [
 name = "sscan-rs"
 version = "0.38.2"
 dependencies = [
+ "async-trait",
  "ctor",
  "epics-base-rs",
  "epics-ca-rs",
@@ -4285,6 +4286,7 @@ dependencies = [
  "fact-budget",
  "futures-util",
  "libc",
+ "named-port",
  "own-process",
  "parking_lot",
  "record-seam-gate",

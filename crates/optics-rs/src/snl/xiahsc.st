@@ -419,6 +419,18 @@ int    v_valid;
   SHOW_ALL (LOW, HIGH, CENTER, GAP);					\
 }
 
+/* send pos_ag and pos_bg in raw (motor) coordinates, unless a stop came */
+#define SEND_MOVE(AXIS, ID, ORIGIN, LOW, HIGH, CENTER, GAP) {		\
+  if (!STOP_ASKED) {							\
+    pos_a = DIAL_TO_RAW (pos_ag, ORIGIN);				\
+    pos_b = DIAL_TO_RAW (pos_bg, ORIGIN);				\
+    sprintf (scratch, "M %d %d", pos_a, pos_b);				\
+    WRITE_HSC(TMOD_WRITE, ID, scratch);					\
+    ENTER (AXIS, TARGET_SENT, LOW, HIGH, CENTER, GAP);			\
+    epicsThreadSleep(.1); /* wait for move to begin */			\
+  }									\
+}
+
 /*
  * Read the outer limit and the origin of an axis. Without them neither its
  * position nor its limits are known.
@@ -734,12 +746,7 @@ ss xiahsc {
         } else { 
           pos_ag = r_set;  pos_bg = l_set;
         }
-        strcpy (word1, hID);		/* horizontal axis */
-	/*
-	 * convert to raw (motor) coordinates
-	 */
-        pos_a = DIAL_TO_RAW (pos_ag, hOrigin);
-        pos_b = DIAL_TO_RAW (pos_bg, hOrigin);
+        SEND_MOVE (h, hID, hOrigin, l, r, h0, width);
       }
       if (v_state == TARGET_ASKED) { 
         if (vBusy) {  		/* allow an active move to be interrupted */
@@ -753,21 +760,7 @@ ss xiahsc {
         } else { 
           pos_ag = b_set;  pos_bg = t_set;
         }
-        strcpy (word1, vID);		/* vertical axis */
-	/*
-	 * convert to raw (motor) coordinates
-	 */
-        pos_a = DIAL_TO_RAW (pos_ag, vOrigin);
-        pos_b = DIAL_TO_RAW (pos_bg, vOrigin);
-      }
-      if (!STOP_ASKED) {
-        sprintf (scratch, "M %d %d", pos_a, pos_b);
-        WRITE_HSC(TMOD_WRITE, word1, scratch);
-        if (h_state == TARGET_ASKED)
-          ENTER (h, TARGET_SENT, l, r, h0, width);
-        if (v_state == TARGET_ASKED)
-          ENTER (v, TARGET_SENT, b, t, v0, height);
-        epicsThreadSleep(.1); /* wait for move to begin */
+        SEND_MOVE (v, vID, vOrigin, b, t, v0, height);
       }
       PVPUT (locate, 1);		/* expect a readback */
     } state idle

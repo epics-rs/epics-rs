@@ -858,6 +858,21 @@ async fn a_put_back_to_the_start_turns_a_move_back() {
     );
 }
 
+/// Targets of both axes, taken in one pass, are two moves.
+#[epics_base_rs::epics_test]
+async fn both_axes_move_together() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    let n = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "1.5").await;
+    put_hsc(&rig, "t", "1").await;
+    h_axis(&rig, 1.5, 2.0).await;
+    v_axis(&rig, 0.0, 1.0).await;
+    assert_eq!(orders(&rig, n), ["!H-1 M 1400 1600", "!V-1 M 800 400"]);
+}
+
 /// An axis that answers no position is given up after three locates, and
 /// its origin and limits are read again before it is used.
 #[epics_base_rs::epics_test]

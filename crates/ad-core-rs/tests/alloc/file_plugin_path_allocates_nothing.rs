@@ -291,6 +291,7 @@ fn plugin<P: NDPluginProcess>(port: &str, processor: P) -> PluginRuntimeHandle {
     // The boot flush is the gate's job, which iocInit's dbCaRun step waits
     // for too; left running, its thread starts inside the count.
     test_block_on(gate.jobs_settled());
+    crate::count_updater_started(port);
     write_i32(&plugin, plugin.plugin_params.enable_callbacks, 1);
     plugin
 }

@@ -221,6 +221,7 @@ fn steady_allocs(ports: [&str; 2], attributes: &[&str], file: Option<&str>) -> u
     // The boot flushes are the gate's jobs, which iocInit's dbCaRun step
     // waits for too; left running, their threads start inside the count.
     test_block_on(gate.jobs_settled());
+    ports.into_iter().for_each(crate::count_updater_started);
     if let Some(xml) = file {
         forward
             .port_runtime()

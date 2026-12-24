@@ -48,7 +48,7 @@ use asyn_rs::interrupt::{ClientId, InterruptClient, InterruptFilter, InterruptVa
 use asyn_rs::param::{ParamType, ParamValue};
 use asyn_rs::port::InterfaceMask;
 use asyn_rs::port::{DrvUser, DrvUserInfo, DrvUserRequest, PortDriver, PortDriverBase, PortFlags};
-use asyn_rs::request::OctetRead;
+use asyn_rs::request::{OctetRead, RequestOp};
 use asyn_rs::runtime::config::RuntimeConfig;
 use asyn_rs::runtime::port::create_port_runtime;
 use asyn_rs::sync_io::SyncIOHandle;
@@ -587,6 +587,22 @@ impl ModbusDrvUser {
     }
 }
 
+/// The `drv_user` of the poller's own write to `MODBUS_READ`: hand out the
+/// block kept for `interruptAccept`. Every other write there reads the slave.
+struct DeliverKept;
+
+impl DeliverKept {
+    fn user(read_reason: usize) -> AsynUser {
+        AsynUser::new(read_reason)
+            .with_addr(0)
+            .with_drv_user(Some(Arc::new(Self)))
+    }
+
+    fn asked_by(user: &AsynUser) -> bool {
+        user.drv_user.as_ref().is_some_and(|d| d.is::<Self>())
+    }
+}
+
 /// The parameters the `drvModbusAsyn` constructor creates and seeds before
 /// any of its checks (drvModbusAsyn.cpp:215-230), so a half-built port has
 /// them too.
@@ -747,7 +763,8 @@ pub struct ModbusPortDriver {
     /// runtime POLL_DELAY write retunes it (C `pollDelay_`).
     poll_delay: Arc<AtomicU64>,
     /// Wakes the poller when POLL_DELAY changes so the new period takes effect
-    /// immediately, not after the current sleep (C `readPollerEventId_`).
+    /// immediately, not after the current sleep (C `readPollerEventId_`), and
+    /// when a block is kept for the gate (`fanout_pending`).
     poll_wake: Arc<Notify>,
     /// Previous poll's register block — the baseline for the on-change gate
     /// (C `prevData`, drvModbusAsyn.cpp:1612/1934). Empty until the first poll.
@@ -773,8 +790,8 @@ pub struct ModbusPortDriver {
     poll_backoff: Arc<AtomicBool>,
     /// A poll ran while `interruptAccept` was closed and its callbacks are
     /// held for the gate: C's poller sits between its I/O and its callbacks
-    /// until the gate opens (drvModbusAsyn.cpp:1663-1667). The next cycle
-    /// delivers it with no I/O; the poller task waits for the gate first.
+    /// until the gate opens (drvModbusAsyn.cpp:1663-1667). The poller task
+    /// waits for the gate and asks for them with [`DeliverKept`].
     fanout_pending: Arc<AtomicBool>,
     /// The clients whose data type has already been reported as not fitting
     /// its offset: the line prints at a record's first failing poll only.
@@ -1116,13 +1133,6 @@ impl ModbusPortDriver {
         if !self.engine.config().function.is_read() {
             return Ok(());
         }
-        if self.fanout_pending.load(Ordering::Relaxed) {
-            if self.base.interrupts.accepting() {
-                self.fanout_pending.store(false, Ordering::Relaxed);
-                self.run_poll_cycle();
-            }
-            return Ok(());
-        }
 
         // The acquisition's I/O status is *port state*, not the outcome of this
         // request: C `readPoller` stores it in `ioStatus_` (drvModbusAsyn.cpp:
@@ -1162,20 +1172,25 @@ impl ModbusPortDriver {
             self.force_callback = true;
         }
 
-        // Callbacks fanned out into a closed gate are lost to the records,
-        // yet would advance `prev_io_status`, so a failure would never be
-        // delivered at all.
-        if !self.base.interrupts.accepting() {
-            self.fanout_pending.store(true, Ordering::Relaxed);
-            return Ok(());
-        }
-
-        // The cycle always runs to the end of the interrupt list — a binding
-        // that cannot be decoded is skipped by `fire_binding`, not raised —
-        // so the baseline advances and the force clears exactly once per
-        // cycle (C :1928-1934), with no abort path to recover from.
-        self.run_poll_cycle();
+        self.fan_out_or_keep();
         Ok(())
+    }
+
+    /// Callbacks fanned out into a closed gate are lost to the records, yet
+    /// would advance `prev_io_status`, so a failure would never be delivered
+    /// at all: the block is kept, and the poller woken to wait for the gate.
+    fn fan_out_or_keep(&mut self) {
+        let accepting = self.base.interrupts.accepting();
+        self.fanout_pending.store(!accepting, Ordering::Relaxed);
+        if accepting {
+            // The cycle always runs to the end of the interrupt list — a binding
+            // that cannot be decoded is skipped by `fire_binding`, not raised —
+            // so the baseline advances and the force clears exactly once per
+            // cycle (C :1928-1934), with no abort path to recover from.
+            self.run_poll_cycle();
+        } else {
+            self.poll_wake.notify_one();
+        }
     }
 
     /// The body of one poll cycle: fire every bound interface with the
@@ -1987,6 +2002,12 @@ impl PortDriver for ModbusPortDriver {
         // AMCI ang1 pair that made C retry a 1-step move. That is a C defect,
         // not copied: do not turn this back into a signal.
         if user.reason == self.read_reason {
+            if DeliverKept::asked_by(user) {
+                if self.fanout_pending.load(Ordering::Relaxed) {
+                    self.fan_out_or_keep();
+                }
+                return Ok(());
+            }
             // Nothing collects this status: the poller task holds a
             // `PortHandle` and has no caller of its own, exactly as C's
             // `readPoller` thread has none. So the cycle reports its own
@@ -2638,7 +2659,6 @@ async fn read_poller(
     poll_backoff: Arc<AtomicBool>,
     fanout_pending: Arc<AtomicBool>,
 ) {
-    let mut deliver = false;
     loop {
         // Read the live period each cycle so a runtime POLL_DELAY write retunes
         // it. A wake (POLL_DELAY changed) ends the wait early — C signals
@@ -2647,17 +2667,27 @@ async fn read_poller(
         // C `readPoller` (drvModbusAsyn.cpp:1631-1635): a positive delay is a
         // timed wait, anything else blocks until the poller is signalled. A
         // zero-delay port is C's on-demand mode, not a max-rate loop.
-        if !std::mem::take(&mut deliver) {
-            match poll_period(f64::from_bits(poll_delay.load(Ordering::Relaxed))) {
-                Some(period) => {
-                    let _ =
-                        epics_base_rs::runtime::task::timeout(period, poll_wake.notified()).await;
-                }
-                None => poll_wake.notified().await,
+        match poll_period(f64::from_bits(poll_delay.load(Ordering::Relaxed))) {
+            Some(period) => {
+                let _ = epics_base_rs::runtime::task::timeout(period, poll_wake.notified()).await;
             }
+            None => poll_wake.notified().await,
         }
         if handle.is_closed() {
             break;
+        }
+        // C re-reads `interruptAccept` every 0.1 s (drvModbusAsyn.cpp:1665).
+        if fanout_pending.load(Ordering::Relaxed) {
+            while !handle.interrupts().accepting() && !handle.is_closed() {
+                tokio::time::sleep(INTERRUPT_ACCEPT_RECHECK).await;
+            }
+            let _ = handle
+                .submit_async(
+                    RequestOp::Int32Write { value: 1 },
+                    DeliverKept::user(read_reason),
+                )
+                .await;
+            continue;
         }
         // The cycle's own I/O status reaches the records as their callback
         // status; an `Err` here is an internal fault, and the driver has
@@ -2669,13 +2699,6 @@ async fn read_poller(
         let _ = handle.write_int32(read_reason, 0, 1).await;
         if poll_backoff.swap(false, Ordering::Relaxed) {
             tokio::time::sleep(POLL_ERROR_BACKOFF).await;
-        }
-        // C re-reads `interruptAccept` every 0.1 s (drvModbusAsyn.cpp:1665).
-        if fanout_pending.load(Ordering::Relaxed) {
-            while !handle.interrupts().accepting() && !handle.is_closed() {
-                tokio::time::sleep(INTERRUPT_ACCEPT_RECHECK).await;
-            }
-            deliver = true;
         }
     }
 }
@@ -8974,11 +8997,145 @@ mod tests {
         );
         assert!(driver.fanout_pending.load(Ordering::Relaxed));
 
+        let mut deliver = DeliverKept::user(driver.read_reason);
+        driver.write_int32(&mut deliver, 1).unwrap();
+        assert!(int32_fires(&mut rx).is_empty(), "the gate is still closed");
+        assert!(driver.fanout_pending.load(Ordering::Relaxed));
+
         gate.set(true);
-        driver.poll_cycle().unwrap();
-        assert_eq!(int32_fires(&mut rx), vec![AsynStatus::Timeout]);
+        for fires in [vec![AsynStatus::Timeout], vec![]] {
+            driver.write_int32(&mut deliver, 1).unwrap();
+            assert_eq!(int32_fires(&mut rx), fires);
+            assert!(!driver.fanout_pending.load(Ordering::Relaxed));
+        }
         assert_eq!(driver.engine.stats.io_errors, 1, "the delivery did no I/O");
-        assert!(!driver.fanout_pending.load(Ordering::Relaxed));
+    }
+
+    /// MODBUS_READ reads the slave whether or not a block is kept, and the
+    /// records get the newest one only.
+    #[test]
+    fn a_modbus_read_never_stands_in_for_a_kept_block() {
+        use epics_base_rs::runtime::interrupt_accept::InterruptGate;
+        let block = |txid, first| Ok(tcp_response(txid, &regs_pdu([first, 2, 3, 4])));
+        let mut driver = test_driver(
+            "MB_READ_KEPT",
+            test_config(0, 4),
+            LinkType::Tcp,
+            Box::new(ReplayTransport::new(vec![
+                block(1, 111),
+                block(2, 222),
+                block(3, 333),
+            ])),
+        )
+        .unwrap();
+        let gate = InterruptGate::new();
+        driver.base.own_interrupts(gate.clone());
+        let (mut rx, _sub) = int32_client(&driver);
+        let mut read = AsynUser::new(driver.read_reason).with_addr(0);
+
+        driver.write_int32(&mut read, 1).unwrap();
+        driver.write_int32(&mut read, 1).unwrap();
+        assert!(int32_values(&mut rx).is_empty());
+        assert_eq!(driver.engine.data()[0], 222);
+
+        gate.set(true);
+        driver.write_int32(&mut read, 1).unwrap();
+        assert_eq!(int32_values(&mut rx), [333]);
+        driver
+            .write_int32(&mut DeliverKept::user(driver.read_reason), 1)
+            .unwrap();
+        assert!(int32_values(&mut rx).is_empty());
+    }
+
+    /// The I/O Intr client of a longin on register 0.
+    fn int32_client(
+        driver: &ModbusPortDriver,
+    ) -> (FireLog, asyn_rs::interrupt::SyncCallbackSubscription) {
+        let (reason, _) = data_param(driver, ModbusDataType::UInt16);
+        let log = FireLog::default();
+        let client = log.client(
+            &driver.base.interrupts,
+            InterruptFilter {
+                reason: Some(reason),
+                addr: Some(0),
+                user_addr: Some(0),
+                iface: Some(InterfaceType::Int32),
+                ..Default::default()
+            },
+        );
+        (log, client)
+    }
+
+    fn int32_values(log: &mut FireLog) -> Vec<i32> {
+        std::iter::from_fn(|| log.try_recv().ok())
+            .map(|iv| match iv.value {
+                ParamValue::Int32(v) => v,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// A PINI record's MODBUS_READ runs before `iocInit` ends, on a port that
+    /// polls on demand or hardly ever: its block reaches the records at the
+    /// open, and the next MODBUS_READ brings the slave's new one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_read_before_ioc_init_ends_is_delivered_at_its_end() {
+        use epics_base_rs::runtime::interrupt_accept::InterruptGate;
+        for (name, poll_delay) in [
+            ("MB_PINI_READ_0", Duration::ZERO),
+            ("MB_PINI_READ_20", Duration::from_secs(20)),
+        ] {
+            let mut config = test_config(0, 4);
+            config.poll_delay = poll_delay;
+            let transport = ReplayTransport::new(vec![
+                Ok(tcp_response(1, &regs_pdu([111, 2, 3, 4]))),
+                Ok(tcp_response(2, &regs_pdu([222, 2, 3, 4]))),
+            ]);
+            let written = transport.written_handle();
+            let mut driver = test_driver(name, config, LinkType::Tcp, Box::new(transport)).unwrap();
+            let gate = InterruptGate::new();
+            driver.base.own_interrupts(gate.clone());
+            let (mut rx, _sub) = int32_client(&driver);
+            let read_reason = driver.read_reason;
+            let (delay, wake) = (driver.poll_delay.clone(), driver.poll_wake.clone());
+            let backoff = driver.poll_backoff.clone();
+            let pending = driver.fanout_pending.clone();
+            let (runtime, _jh) =
+                create_port_runtime_unclaimed(driver, RuntimeConfig::default()).unwrap();
+            let handle = runtime.port_handle().clone();
+            let poller = tokio::spawn(read_poller(
+                handle.clone(),
+                read_reason,
+                delay,
+                wake,
+                backoff,
+                pending,
+            ));
+
+            handle.write_int32(read_reason, 0, 1).await.unwrap();
+            assert!(int32_values(&mut rx).is_empty());
+            gate.set(true);
+            let values = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let values = int32_values(&mut rx);
+                    if !values.is_empty() {
+                        break values;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the open must deliver the kept block");
+            assert_eq!(values, [111]);
+            assert_eq!(written.lock().unwrap().len(), 1, "the delivery did no I/O");
+
+            handle.write_int32(read_reason, 0, 1).await.unwrap();
+            assert_eq!(int32_values(&mut rx), [222]);
+            assert_eq!(written.lock().unwrap().len(), 2);
+
+            runtime.shutdown();
+            poller.abort();
+        }
     }
 
     /// R8-69: the read-poller task survives Modbus I/O errors. On the unfixed

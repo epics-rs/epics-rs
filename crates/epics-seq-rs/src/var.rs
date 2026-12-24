@@ -444,11 +444,7 @@ impl<P: Place<S> + ?Sized, S, A: Indexed> Field<'_, P, S, A> {
 impl<P: Addr<S> + ?Sized, S: 'static, F: 'static> Field<'_, P, S, F> {
     /// C's `&s.a`.
     pub fn ptr(&self) -> Ptr<F> {
-        let run = Member {
-            parent: self.parent.ptr(),
-            get: self.get,
-        };
-        Ptr::along(Arc::new(run), 0)
+        Ptr::along(Arc::new(Member::new(self.parent.ptr(), self.get)), 0)
     }
 }
 
@@ -623,9 +619,13 @@ trait Run<T>: Send + Sync {
         None
     }
 
+    /// Whether there is an element `index` for `read` and `write` to reach.
+    fn holds(&self, index: usize) -> bool;
+
     /// The address of element `index` where it is stored, never in a copy
     /// `read` hands out, so every path to one element is one address, as
-    /// C's `==` and `-` see it.
+    /// C's `==` and `-` see it. Takes no lock: [`UnionBytes`] asks for it
+    /// under the one the element may be behind.
     fn addr(&self, index: isize) -> usize;
 }
 
@@ -652,6 +652,10 @@ impl<T: Send> Run<T> for Cell<T> {
         f(std::slice::from_mut(&mut **self.0.lock()))
     }
 
+    fn holds(&self, index: usize) -> bool {
+        index == 0
+    }
+
     fn addr(&self, index: isize) -> usize {
         nth::<T>(self.1, index)
     }
@@ -670,6 +674,10 @@ impl<T: Send + Sync> Run<T> for Fixed<T> {
         panic!("write through a pointer to a string literal")
     }
 
+    fn holds(&self, index: usize) -> bool {
+        index < self.0.len()
+    }
+
     fn addr(&self, index: isize) -> usize {
         nth::<T>(self.0.as_ptr() as usize, index)
     }
@@ -685,6 +693,10 @@ impl<T: Send> Run<T> for Heap<T> {
 
     fn write(&self, f: &mut dyn FnMut(&mut [T])) {
         f(&mut self.0.lock())
+    }
+
+    fn holds(&self, index: usize) -> bool {
+        index < self.0.lock().len()
     }
 
     fn addr(&self, index: isize) -> usize {
@@ -712,6 +724,10 @@ impl<T: Clone + Send> Run<T> for Cells<T> {
         }
     }
 
+    fn holds(&self, index: usize) -> bool {
+        index < self.0.len()
+    }
+
     /// A cell's own address, which a pointer from its [`SeqVar`] has too.
     /// The cells are not contiguous, so past either end counts from the
     /// outermost cell, and is none of them.
@@ -729,10 +745,21 @@ impl<T: Clone + Send> Run<T> for Cells<T> {
 }
 
 /// The struct member a pointer to it points at, a run of one in the
-/// struct.
+/// struct, and its address, unless there is no struct.
 struct Member<S: 'static, F> {
     parent: Ptr<S>,
     get: fn(&mut S) -> &mut F,
+    at: Option<usize>,
+}
+
+impl<S, F> Member<S, F> {
+    fn new(parent: Ptr<S>, get: fn(&mut S) -> &mut F) -> Self {
+        let at = parent.holds().then(|| {
+            let offset = parent.modify(|s| get(s) as *mut F as usize - s as *mut S as usize);
+            parent.addr() + offset
+        });
+        Member { parent, get, at }
+    }
 }
 
 impl<S, F> Run<F> for Member<S, F> {
@@ -746,12 +773,12 @@ impl<S, F> Run<F> for Member<S, F> {
             .modify(|s| f(std::slice::from_mut((self.get)(s))))
     }
 
-    /// The parent's own address plus the member's offset in it.
+    fn holds(&self, index: usize) -> bool {
+        index == 0 && self.at.is_some()
+    }
+
     fn addr(&self, index: isize) -> usize {
-        let offset = self
-            .parent
-            .modify(|s| (self.get)(s) as *mut F as usize - s as *mut S as usize);
-        nth::<F>(self.parent.addr() + offset, index)
+        nth::<F>(self.at.expect("member of no struct"), index)
     }
 }
 
@@ -773,6 +800,10 @@ impl Run<c_void> for Erased {
         Some(&*self.0)
     }
 
+    fn holds(&self, _: usize) -> bool {
+        false
+    }
+
     fn addr(&self, index: isize) -> usize {
         nth::<c_void>(self.1, index)
     }
@@ -788,6 +819,10 @@ impl<A: Indexed + 'static> Run<A::Elem> for Elems<A> {
 
     fn write(&self, f: &mut dyn FnMut(&mut [A::Elem])) {
         self.0.modify(|a| f(a.elems_mut()))
+    }
+
+    fn holds(&self, index: usize) -> bool {
+        self.0.holds() && self.0.read(|a| index < a.elems().len())
     }
 
     /// Counted from the array's own address, as [`Indexed`] lays it out.
@@ -830,6 +865,12 @@ impl<T> Ptr<T> {
             (Some(p), Some(q)) if p.run.addr(0) == q.run.addr(0) => p.index - q.index,
             _ => panic!("difference of pointers into different objects"),
         }
+    }
+
+    /// Whether this points at an element.
+    fn holds(&self) -> bool {
+        let t = self.0.as_ref();
+        t.is_some_and(|t| usize::try_from(t.index).is_ok_and(|i| t.run.holds(i)))
     }
 
     /// The run and the element this points at, which must be inside it.
@@ -1450,6 +1491,86 @@ mod tests {
         // the address's low bytes, as C reads them through `i`
         let low = i32::from_ne_bytes(s.ptr().addr().to_ne_bytes()[..4].try_into().unwrap());
         assert_eq!(u.view(|v| v.i(), |v, x| v.set_i(x)).get(), low);
+    }
+
+    /// `struct node { int x[2]; union { int *p; } u; }`
+    #[derive(Clone)]
+    struct Node {
+        x: [i32; 2],
+        u: UnionBytes<8>,
+    }
+
+    fn node() -> Node {
+        Node {
+            x: [1, 2],
+            u: UnionBytes::zeroed(),
+        }
+    }
+
+    fn within_10_s(f: impl FnOnce() + Send + 'static) {
+        let (done, ended) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            f();
+            let _ = done.send(());
+        });
+        let r = ended.recv_timeout(std::time::Duration::from_secs(10));
+        assert_ne!(
+            r,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "it hangs"
+        );
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn a_union_pointer_member_points_into_its_own_struct() {
+        within_10_s(|| {
+            let n = SeqVar::new(node());
+            let u = n.field(|v| &mut v.u);
+            let p = u.view(UnionBytes::get::<Ptr<i32>>, UnionBytes::set);
+            let x = n.field(|v| &mut v.x);
+            // `n.u.p = &n.x[1]; *n.u.p = 5; n.u.p--;`
+            p.set(x.at(1).ptr());
+            p.get().set(5);
+            p.modify(|v| *v = v.offset(-1));
+            assert_eq!(n.get().x, [1, 5]);
+            assert_eq!(p.get(), Ptr::from(&x));
+        });
+    }
+
+    #[test]
+    fn a_member_pointer_gives_its_address_under_the_struct_s_lock() {
+        within_10_s(|| {
+            let n = SeqVar::new([node(), node()]);
+            let el = n.at(1);
+            let x = el.field(|v| &mut v.x);
+            let (whole, row, one) = (el.ptr(), x.ptr(), x.at(1).ptr());
+            n.modify(|v| {
+                assert_eq!(whole.addr(), &v[1] as *const Node as usize);
+                assert_eq!(row.addr(), &v[1].x as *const [i32; 2] as usize);
+                assert_eq!(one.erase().addr(), &v[1].x[1] as *const i32 as usize);
+            });
+        });
+    }
+
+    /// C's `&p->x[1]` reads nothing, so it may stand before the test of `p`.
+    #[test]
+    fn a_member_of_no_struct_has_a_pointer() {
+        let a = SeqVar::new([node()]);
+        let (first, null) = (a.at(0).ptr(), Ptr::default());
+        for p in [first.offset(1), first.offset(-1), null] {
+            let x = p.field(|v: &mut Node| &mut v.x);
+            assert!(!x.ptr().is_null() && !x.at(1).ptr().is_null());
+        }
+        let none = Ptr::<[Node; 1]>::default();
+        assert!(!none.at(0).field(|v| &mut v.x).ptr().is_null());
+    }
+
+    #[test]
+    #[should_panic(expected = "null pointer dereference")]
+    fn a_member_of_a_null_pointer_panics_when_it_is_read() {
+        let p = Ptr::<Node>::default();
+        p.field(|v| &mut v.x).at(1).ptr().get();
     }
 
     #[test]

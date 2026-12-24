@@ -112,6 +112,8 @@ pub(crate) fn answered_after_the_callback(
             .unwrap()
             .reason
     };
+    // What changed before the write, which the port's boot flush could post.
+    posts.call_param_callbacks_blocking(0).unwrap();
     let (fired, firing) = mpsc::channel();
     let (go, wait) = mpsc::channel::<()>();
     let wait = Mutex::new(wait);
@@ -120,6 +122,7 @@ pub(crate) fn answered_after_the_callback(
         .register_sync_callback(
             asyn_rs::interrupt::InterruptFilter {
                 reason: Some(reason(posts, posted)),
+                addr: Some(0),
                 ..Default::default()
             },
             move |_| {

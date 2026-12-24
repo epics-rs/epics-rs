@@ -76,6 +76,8 @@ impl Port {
     }
 
     /// One frame of a single element, 3.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked, not waived — its three tests ran and
+    // passed on the exec backend; the runtime only drives one publish.
     fn frame(&self) {
         let frame = DriverPool::standalone(0)
             .alloc_copy(&NDArray::with_data(

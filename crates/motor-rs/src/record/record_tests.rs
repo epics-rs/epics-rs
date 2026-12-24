@@ -13683,13 +13683,12 @@ fn test_in_position_settle_parks_a_put_past_the_limit() {
 }
 
 #[test]
-fn test_put_riding_an_in_position_settle_pass_is_absorbed_at_give_up() {
+fn test_put_past_the_limit_riding_an_in_position_settle_pass_is_refused_at_give_up() {
     // A put riding a settle pass (pp FALSE, so 1384 does not take it)
     // reaches maybeRetry with the old DIFF; its RMOD_I arm re-arms the
     // watchdog (1432-1438) and the put's do_work returns at 2384, ahead of
-    // LVIO. Later passes measure DIFF to the new target until the give-up
-    // (1059-1073) copies it into the lasts with MISS set: the axis never
-    // goes there and no LVIO is raised.
+    // LVIO. Later passes measure DIFF to the new target until the give-up.
+    // C 1059-1073 copies it into the lasts there, unchecked.
     let mut rec = settling_in_position();
     let stopped = || MotorEvent::DeviceUpdate(encoder_status(4980.0, 16600.0, false));
     rec.set_event(MotorEvent::DelayExpired);
@@ -13734,7 +13733,7 @@ fn test_put_riding_an_in_position_settle_pass_is_absorbed_at_give_up() {
             rec.pos.dval,
             rec.internal.ldvl
         ),
-        (1, 0, 1, 150.0, 150.0)
+        (1, 1, 1, 50.0, 50.0)
     );
 }
 

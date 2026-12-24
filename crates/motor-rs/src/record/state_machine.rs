@@ -104,6 +104,7 @@ impl MotorRecord {
         if !self.stat.mip.intersects(ON_TARGET) {
             self.take_readback();
         }
+        self.settle_target();
         let leg = self.start_next_leg(effects);
         self.save_lasts();
         self.stat.mip.remove(MipFlags::STOP);
@@ -381,8 +382,8 @@ impl MotorRecord {
                 // The retry branches below never touch miss.
                 self.retry.rcnt += 1;
                 self.mark(m::RCNT);
-                self.retry.miss = 1;
-                self.mark(m::MISS);
+                self.settle_target();
+                self.mark_missed_target();
                 self.finalize_motion();
                 // C 1067-1069.
                 self.save_lasts();

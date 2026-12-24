@@ -1105,11 +1105,19 @@ fn a_target_put_behind_a_reached_one_is_not_missed() {
     assert_eq!(axis.rec.retry.miss, 0);
 }
 
+type GiveUp = fn(&mut Axis);
+
 fn stop_in_retry(axis: &mut Axis) {
     assert_eq!(axis.stopped(2.0), []);
     assert!(axis.rec.stat.mip.contains(MipFlags::RETRY));
     axis.set("STOP", 1);
     assert_eq!(axis.pass(), [Stop]);
+}
+
+fn out_of_retries(axis: &mut Axis) {
+    axis.set("RTRY", 1);
+    assert_eq!(axis.stopped(2.0), []);
+    assert_eq!(axis.stopped(2.0), []);
 }
 
 /// Paused at 2 on its way to 5, then given a target in `field`.
@@ -1137,20 +1145,22 @@ fn go_on(axis: &mut Axis, last: f64, next: f64, sent: &[Sent]) {
 
 #[test]
 fn a_target_given_up_is_the_last_one_only_inside_the_limits() {
-    for (target, admitted) in [
-        (99.99, true),
-        (100.0, true),
-        (100.01, false),
-        (-100.0, true),
-        (-100.01, false),
-        (200.0, false),
-    ] {
-        let mut axis = paused_with("VAL", target);
-        stop_in_retry(&mut axis);
-        assert_eq!(axis.rec.limits.lvio, i16::from(!admitted), "{target}");
-        let last = if admitted { target } else { 5.0 };
-        go_on(&mut axis, last, 100.005f64.copysign(target), &[]);
-        assert_eq!(axis.rec.limits.lvio, 1, "{target}");
+    for give_up in [stop_in_retry as GiveUp, out_of_retries] {
+        for (target, admitted) in [
+            (99.99, true),
+            (100.0, true),
+            (100.01, false),
+            (-100.0, true),
+            (-100.01, false),
+            (200.0, false),
+        ] {
+            let mut axis = paused_with("VAL", target);
+            give_up(&mut axis);
+            assert_eq!(axis.rec.limits.lvio, i16::from(!admitted), "{target}");
+            let last = if admitted { target } else { 5.0 };
+            go_on(&mut axis, last, 100.005f64.copysign(target), &[]);
+            assert_eq!(axis.rec.limits.lvio, 1, "{target}");
+        }
     }
 }
 
@@ -1275,5 +1285,44 @@ fn a_stop_does_not_miss_the_target_it_gives_up() {
         let mut axis = paused_with("VAL", target);
         stop_in_retry(&mut axis);
         assert_eq!(axis.rec.retry.miss, 0, "{target}");
+    }
+}
+
+/// C saves any (1030), so a later value counts as moving back from it.
+#[test]
+fn a_position_dol_gave_a_stopping_axis_does_not_open_the_limits() {
+    for (target, last) in [(100.0, 100.0), (100.01, 5.0)] {
+        let mut axis = Axis::led_to_five();
+        axis.set("SPMG", PAUSE);
+        assert_eq!(axis.pass(), [Stop]);
+        axis.source(target);
+        assert_eq!(axis.pass(), []);
+        axis.set("STOP", 1);
+        assert_eq!(axis.pass(), [Stop]);
+        assert_eq!(axis.stopped(2.0), []);
+        assert_eq!(axis.rec.internal.ldvl, last);
+        axis.set("SPMG", GO);
+        axis.source(100.005);
+        assert_eq!(axis.pass(), []);
+        assert_eq!(axis.rec.limits.lvio, 1);
+    }
+}
+
+/// C drives the second leg to any DVAL (1003-1018).
+#[test]
+fn a_jog_s_second_leg_does_not_pass_the_limits() {
+    for (target, leg) in [(100.0, 100.0), (100.01, 3.0)] {
+        let mut axis = Axis::new();
+        axis.write("BDST", 1.0);
+        axis.set("JOGF", 1);
+        assert_eq!(axis.pass(), [Jog]);
+        assert_eq!(axis.moving(3.0), []);
+        axis.set("JOGF", 0);
+        assert_eq!(axis.pass(), [Stop]);
+        assert_eq!(axis.stopped(3.0), [Move(2.0)]);
+        axis.write("DVAL", target);
+        assert_eq!(axis.pass(), []);
+        assert_eq!(axis.stopped(2.0), [Move(leg)]);
+        assert_eq!((axis.val(), axis.rec.internal.ldvl), (leg, leg));
     }
 }

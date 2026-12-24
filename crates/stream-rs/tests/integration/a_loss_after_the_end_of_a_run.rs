@@ -199,3 +199,43 @@ fn messages_of_max_input_outlive_a_loss_that_no_in_waits_for() {
     }
     outlives_a_loss("MaxInput = 2; p { event(4); in \"%2d\"; }", "070809", "06");
 }
+
+/// Input lost behind an event is another run's than what was lost before it:
+/// that run ends with an alarm, and reads no older piece as the start of a
+/// later line.
+#[test]
+fn a_loss_on_both_sides_of_an_event() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let protocol = "Terminator = LF; p { event(4); in \"%d\"; }";
+        let ioc = ioc(protocol, RECORDS, false, |_| {}).await;
+        let waits = || wait_until("the event's wait", || ioc.report("REC", WAITS));
+        waits();
+        driver(&ioc, |port| {
+            event(port);
+            input(port, "7\n1");
+        });
+        ioc.until("REC", "7").await;
+        waits();
+        ioc.while_held("REC", || {
+            driver(&ioc, |port| {
+                for _ in 0..17 {
+                    input(port, &"1".repeat(KEPT / 16));
+                }
+                event(port);
+                input(port, "5\n");
+            });
+        });
+        ioc.until("REC.SEVR", "3").await;
+        assert_eq!(ioc.get("REC"), "7");
+        waits();
+        driver(&ioc, |port| {
+            event(port);
+            input(port, "8\n");
+        });
+        ioc.until("REC", "8").await;
+        ioc.until("REC.SEVR", "0").await;
+    });
+}

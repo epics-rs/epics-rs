@@ -589,18 +589,26 @@ impl Waiting {
         Some(callback)
     }
 
-    /// Whether the last input kept is a gap: what comes next is lost with it,
-    /// as its start may be.
+    /// Whether input that comes next is lost: no room is left, or the start
+    /// of it may be in a gap still to be read.
+    fn loses_input(&self) -> bool {
+        use DriverCallbackKind::{Connect, Event};
+        self.size >= INBOX_SIZE || self.ends_in_gap(&[Event, Connect])
+    }
+
+    /// Whether the last gap stands for input lost now too. One before an
+    /// event does not: the event may start another `in`.
     fn in_gap(&self) -> bool {
+        self.ends_in_gap(&[DriverCallbackKind::Connect])
+    }
+
+    /// Whether a gap is the last kept but for those of the kinds `behind`.
+    fn ends_in_gap(&self, behind: &[DriverCallbackKind]) -> bool {
         self.callbacks
             .iter()
             .rev()
-            .find_map(|kept| match kept.kind {
-                DriverCallbackKind::Gap => Some(true),
-                DriverCallbackKind::Input => Some(false),
-                DriverCallbackKind::Event | DriverCallbackKind::Connect => None,
-            })
-            .unwrap_or(false)
+            .find(|kept| !behind.contains(&kept.kind))
+            .is_some_and(|kept| kept.kind == DriverCallbackKind::Gap)
     }
 }
 
@@ -702,9 +710,10 @@ impl Shared {
                     .callbacks
                     .iter()
                     .any(|kept| kept.kind == callback.kind) => {}
-            DriverCallbackKind::Input if waiting.in_gap() => {}
-            DriverCallbackKind::Input if waiting.size >= INBOX_SIZE => {
-                if let Some(lock) = self.lock.get().and_then(Weak::upgrade) {
+            DriverCallbackKind::Input if waiting.loses_input() => {
+                if !waiting.in_gap()
+                    && let Some(lock) = self.lock.get().and_then(Weak::upgrade)
+                {
                     let mut gap = lock.overrun();
                     gap.kind = DriverCallbackKind::Gap;
                     waiting.push_back(gap);
@@ -3353,6 +3362,39 @@ mod tests {
             stream.shared.keep(connect);
         }
         assert_eq!(stream.shared.inbox.lock().waiting.callbacks.len(), 1);
+    }
+
+    /// Input is lost until the last gap is read, with a gap of its own behind
+    /// an event, whose `in` may be another, and none behind a reconnect.
+    #[test]
+    fn input_is_lost_while_a_gap_waits() {
+        use DriverCallbackKind::{Connect, Event, Gap, Input};
+        let stream = Stream::new("gaps", RecordBand::default(), None, Arc::new(NoRecordType));
+        let input = || DriverCallback::input(|| false);
+        let keep = |callback| {
+            stream.shared.keep(callback);
+        };
+        let kept = || -> Vec<_> {
+            let inbox = stream.shared.inbox.lock();
+            inbox.waiting.callbacks.iter().map(|c| c.kind).collect()
+        };
+        let read = || drop(stream.shared.inbox.lock().waiting.pop_front());
+
+        keep(input().holding(INBOX_SIZE));
+        keep(input());
+        keep(input());
+        assert_eq!(kept(), [Input, Gap]);
+        keep(DriverCallback::connect(|| ()));
+        keep(input());
+        assert_eq!(kept(), [Input, Gap, Connect]);
+        keep(DriverCallback::event(|| ()));
+        read();
+        keep(input());
+        keep(input());
+        assert_eq!(kept(), [Gap, Connect, Event, Gap]);
+        (0..4).for_each(|_| read());
+        keep(input());
+        assert_eq!(kept(), [Input]);
     }
 
     /// The VAL an `init` longout's stream has posted once `hold`, which

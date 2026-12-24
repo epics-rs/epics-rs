@@ -189,6 +189,43 @@ fn before_the_init_run_of_ioc_run() {
     });
 }
 
+/// `again` takes the record out of "I/O Intr" and back while the cycle of a
+/// run that ended by itself is owed.
+async fn input_after(again: impl FnOnce(&Ioc)) {
+    let ioc = ioc("Terminator = LF; p { in \"%d\"; }", RECORDS, false, |_| {}).await;
+    wait_until("the I/O Intr run", || polls(&ioc));
+    let band = LowBand::queue().wait();
+    driver(&ioc, |port| input(port, "5\n"));
+    again(&ioc);
+    driver(&ioc, |port| input(port, "8\n"));
+    drop(band);
+    ioc.until("REC", "8").await;
+    ioc.until("N", "2").await;
+    assert_eq!(counts(&ioc), ("2".into(), "0".into()));
+}
+
+#[test]
+fn takes_no_input_from_the_run_of_a_new_scan() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(input_after(|ioc| {
+        ioc.db_put("REC", "SCAN", "Passive");
+        ioc.db_put("REC", "SCAN", "I/O Intr");
+    }));
+}
+
+#[test]
+fn takes_no_input_from_the_run_of_ioc_run() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(input_after(|_| {
+        assert_eq!(epics_base_rs::server::ioc_app::ioc_pause(), 0);
+        assert_eq!(epics_base_rs::server::ioc_app::ioc_run(), 0);
+    }));
+}
+
 #[test]
 fn ends_no_run_started_after_it() {
     if crate::common::ran_in_own_process() {

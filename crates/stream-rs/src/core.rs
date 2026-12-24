@@ -1379,15 +1379,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             stream_error(&cmsg!(self.name(), b": No businterface attached\n"));
             return false;
         }
-        if self.running() {
-            self.active_command.set(END);
-            self.leave_bus();
-        }
-        // entries of the run before this one are dropped from here on
-        self.owner.set(RunId(None));
-        self.end_suspension();
-        self.clear_flags(CLEAR_ON_START);
-        self.heard.set(false);
+        self.forget_run();
         match start_mode {
             StartMode::StartInit => {
                 if !self.on_init.borrow().is_set() {
@@ -1427,6 +1419,28 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         self.clear_flags(WAIT_PENDING);
         self.finish_protocol(status);
         true
+    }
+
+    /// Nothing of the last run is left to the next.
+    fn forget_run(&self) {
+        if self.running() {
+            self.active_command.set(END);
+            self.leave_bus();
+        }
+        // entries of the run before this one are dropped from here on
+        self.owner.set(RunId(None));
+        self.end_suspension();
+        self.clear_flags(CLEAR_ON_START);
+        self.heard.set(false);
+    }
+
+    /// [`Self::start_protocol`] has to wait, the lock held: what comes until
+    /// then is the input of an I/O Intr run and belongs to no other.
+    pub(crate) fn await_start(&self, start_mode: StartMode) {
+        self.forget_run();
+        if start_mode == StartMode::StartAsync {
+            self.set_flags(ACCEPT_INPUT);
+        }
     }
 
     fn next_run(&self) -> RunId {

@@ -788,10 +788,8 @@ impl Shared {
         if !self.cycle_comes_first(lock) || io_intr && !core.bus().bus_supports_async_read() {
             return lock.start_protocol(mode);
         }
+        core.await_start(mode);
         core.hooks.turn.set(Turn::Due(mode));
-        if io_intr {
-            core.flags.set(core.flags.get() | ACCEPT_INPUT);
-        }
         true
     }
 

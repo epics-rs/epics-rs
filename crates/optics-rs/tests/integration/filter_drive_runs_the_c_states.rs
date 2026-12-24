@@ -162,8 +162,12 @@ record(ao, "F:f:TransmissionSetpoint") { field(VAL, "1") }
     };
     assert_eq!(blades().await, ("in".into(), "out".into(), 1.0));
     put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(2.0)).await;
-    task::sleep(Duration::from_millis(3000)).await;
-    assert_eq!(blades().await, ("out".into(), "in".into(), 2.0));
+    let want = ("out".into(), "in".into(), 2.0);
+    let deadline = task::deadline_from_now(fact_budget::FACT_BUDGET);
+    while blades().await != want && task::Instant::now() < deadline {
+        task::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(blades().await, want);
     seq_stop(f.tid);
 }
 

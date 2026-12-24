@@ -13,6 +13,7 @@ use epics_base_rs::server::records::transform::TransformRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
 use epics_seq_rs::{SeqThreadId, SeqVar, seq, seq_stop};
+use fact_budget::FACT_BUDGET;
 use optics_rs::snl::pf4::{RecalcFilters, numInArray, pf4};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -418,16 +419,16 @@ async fn energy(ioc: &PvDatabase) -> (f64, f64) {
     )
 }
 
-/// [`energy`] once it is `want`, or as it is after 20 s.
-#[cfg(tokio_backend)]
-async fn energy_until(ioc: &PvDatabase, want: (f64, f64)) -> (f64, f64) {
-    for _ in 0..400 {
-        if energy(ioc).await == want {
-            break;
+/// What `read` gives once it is `want`, or after [`FACT_BUDGET`].
+async fn once<T: PartialEq>(mut read: impl AsyncFnMut() -> T, want: T) -> T {
+    let deadline = task::deadline_from_now(FACT_BUDGET);
+    loop {
+        let got = read().await;
+        if got == want || task::Instant::now() >= deadline {
+            return got;
         }
         task::sleep(Duration::from_millis(50)).await;
     }
-    energy(ioc).await
 }
 
 const BANK_B: &str = r#"
@@ -448,17 +449,15 @@ async fn a_start_keeps_following_the_mono() {
     let f = boot().await;
     assert_eq!(energy(&f.ioc).await, (1.0, 10.0));
     put(&f.ioc, "PF:mono", EpicsValue::Double(12.0)).await;
-    task::sleep(Duration::from_millis(2500)).await;
-    assert_eq!(energy(&f.ioc).await, (1.0, 12.0));
     // The bank is calculated for 12 keV: Al 0.2 mm and Ti 0.02 mm.
     let (bits, xmit) = (SeqVar::new([0i16; 16]), SeqVar::new([0.0; 16]));
     RecalcFilters(
         12.0, &bits, &xmit, 0, 3, 0, 1, 0, 0, 0.2, 0.02, 0.0, 0.0, "", "", "", "",
     );
-    assert_eq!(
-        string_of(&f.ioc, "PF:pf:fPosA.FFST").await,
-        format!("{:.3}e-01", xmit.get()[15] * 10.0)
-    );
+    let at_12 = format!("{:.3}e-01", xmit.get()[15] * 10.0);
+    let label = async || string_of(&f.ioc, "PF:pf:fPosA.FFST").await;
+    assert_eq!(once(label, at_12.clone()).await, at_12);
+    assert_eq!(energy(&f.ioc).await, (1.0, 12.0));
     seq_stop(f.tid);
 }
 
@@ -478,9 +477,9 @@ record(mbbo, "PF:pf:bankA") { field(VAL, "1") }
 "#;
     let (ioc, _scan) = pf4_ioc(IocBuilder::new(), HW, saved).await;
     let tid = start(&ioc, "A");
-    task::sleep(Duration::from_millis(2500)).await;
+    let label = async || string_of(&ioc, "PF:pf:fPosA.FFST").await;
+    assert_eq!(once(label, "9.263e-02".into()).await, "9.263e-02");
     assert_eq!(energy(&ioc).await, (1.0, 10.0));
-    assert_eq!(string_of(&ioc, "PF:pf:fPosA.FFST").await, "9.263e-02");
     seq_stop(tid);
 }
 
@@ -500,6 +499,7 @@ async fn two_banks_keep_following_the_mono() {
     for (kev, pattern) in [(11.0, 1), (12.0, 2), (13.0, 3)] {
         let pos = numInArray(16, &bits, pattern) as u16;
         put(&f.ioc, "PF:pf:fPosA", EpicsValue::Enum(pos)).await;
+        // not-a-wait: the mono moves within filterPos's 0.2 s.
         task::sleep(Duration::from_millis(50)).await;
         put(&f.ioc, "PF:mono", EpicsValue::Double(kev)).await;
         settle().await;
@@ -587,11 +587,17 @@ async fn a_mono_away_at_the_start_is_followed_when_it_comes() {
         .unwrap();
     let mono = server.database().clone();
     let serving = tokio::spawn(async move { server.run().await });
-    assert_eq!(energy_until(&ioc, (1.0, 12.0)).await, (1.0, 12.0));
+    assert_eq!(
+        once(async || energy(&ioc).await, (1.0, 12.0)).await,
+        (1.0, 12.0)
+    );
     settle().await;
     assert_eq!(energy(&ioc).await, (1.0, 12.0));
     put(&mono, "PF:mono", EpicsValue::Double(13.0)).await;
-    assert_eq!(energy_until(&ioc, (1.0, 13.0)).await, (1.0, 13.0));
+    assert_eq!(
+        once(async || energy(&ioc).await, (1.0, 13.0)).await,
+        (1.0, 13.0)
+    );
     for tid in programs {
         seq_stop(tid);
     }

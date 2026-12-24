@@ -451,8 +451,8 @@ async fn a_disabled_wait_is_not_resumed_after_a_later_standby() {
         put_calc(&server, "standbyCalc", 1.0).await;
         reaches("standby").await;
         put_calc(&server, "standbyCalc", 0.0).await;
+        // `action` puts doSeq, SYNC, before it shows "idle".
         reaches("idle").await;
-        tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(
             server.get("TEST:dd:sink").await.unwrap(),
             EpicsValue::Double(0.0),
@@ -840,6 +840,7 @@ async fn femto_ends_on(server: &CaServer, req: i16, what: &str) {
 
 async fn the_later_request_holds(server: &CaServer, first: i16, second: i16, gap: Duration) {
     ca_put(server, "TEST:fem01gainidx", EpicsValue::Short(first)).await;
+    // not-a-wait: the second request comes `gap` into the first one's work.
     tokio::time::sleep(gap).await;
     ca_put(server, "TEST:fem01gainidx", EpicsValue::Short(second)).await;
     femto_ends_on(server, second, &format!("{first}, {second} after {gap:?}")).await;

@@ -642,11 +642,19 @@ pub type RuntimeHook = Box<
 /// A step [`PortDriverBase::defer_to_driver`] queued.
 pub(crate) type DeferredStep = Box<dyn FnOnce(&mut dyn PortDriver) + Send + Sync>;
 
+/// The end of [`LeftWork`], back on the driver; its result is the request's.
+pub type LeftFinish = Box<dyn FnOnce(&mut dyn PortDriver) -> AsynResult<()> + Send>;
+
+/// Work [`PortDriverBase::leave_port`] leaves for after the call.
+pub(crate) type LeftWork = Box<dyn FnOnce() -> LeftFinish + Send + Sync>;
+
 /// What a driver call leaves the port actor to do once it returned.
 pub(crate) enum AfterCall {
     Step(DeferredStep),
     /// See [`PortDriverBase::hold_answer`].
     Answer(AnswerHold),
+    /// See [`PortDriverBase::leave_port`].
+    Leave(LeftWork),
 }
 
 pub struct PortDriverBase {
@@ -787,6 +795,8 @@ pub struct PortDriverBase {
     /// Run by the port actor after each driver call; see
     /// [`Self::defer_to_driver`].
     pub(crate) deferred: Vec<AfterCall>,
+    /// See [`Self::run_off_port`]; empty for nearly every port.
+    off_port: Vec<usize>,
     /// Port-level anchor for the 2s auto-reconnect throttle — the
     /// monotonic instant of the last connect/disconnect transition or
     /// auto-connect attempt (C `dpCommon.lastConnectDisconnect`). `None`
@@ -983,6 +993,7 @@ impl PortDriverBase {
             octet_writer: OctetWriter::ASYN_PORT_DRIVER,
             runtime_hooks: Vec::new(),
             deferred: Vec::new(),
+            off_port: Vec::new(),
             last_connect_disconnect: None,
             connect_retry_at: None,
             seconds_between_port_connect: DEFAULT_SECONDS_BETWEEN_PORT_CONNECT,
@@ -2389,8 +2400,42 @@ impl PortDriverBase {
     pub fn answer_held(&self) -> Option<AnswerHold> {
         self.deferred.iter().find_map(|after| match after {
             AfterCall::Answer(hold) => Some(hold.clone()),
-            AfterCall::Step(_) => None,
+            AfterCall::Step(_) | AfterCall::Leave(_) => None,
         })
+    }
+
+    /// Run `work` once the driver call in progress returned, with the port
+    /// let go, as C's `unlock()` around a file write does
+    /// (NDPluginFile.cpp:158-184), then what `work` returns on the driver
+    /// again. The request is answered after that, with the first error of
+    /// the three. Until then the port keeps other clients' requests waiting,
+    /// as C's port thread does, and runs those of its own frames and of the
+    /// threads that do another port's work ([`crate::port_handle::Serving`]).
+    ///
+    /// For a request of a reason [`Self::run_off_port`] names: only there
+    /// is a thread at hand that the port does not need meanwhile. At most
+    /// once per call.
+    pub fn leave_port(&mut self, work: impl FnOnce() -> LeftFinish + Send + Sync + 'static) {
+        debug_assert!(
+            !self
+                .deferred
+                .iter()
+                .any(|after| matches!(after, AfterCall::Leave(_))),
+            "one driver call leaves the port once"
+        );
+        self.deferred.push(AfterCall::Leave(Box::new(work)));
+    }
+
+    /// Have every request of `reasons` run on a thread beside the port's, for
+    /// a driver whose calls of them may [leave the port](Self::leave_port).
+    pub fn run_off_port(&mut self, reasons: &[usize]) {
+        self.off_port.extend_from_slice(reasons);
+    }
+
+    /// Whether [`Self::run_off_port`] named `reason`.
+    #[inline]
+    pub fn runs_off_port(&self, reason: usize) -> bool {
+        !self.off_port.is_empty() && self.off_port.contains(&reason)
     }
 
     /// Name `writer` in [`Self::write_octet`]'s line and error message, for a

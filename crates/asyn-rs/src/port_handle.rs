@@ -118,7 +118,7 @@ fn block_on_reply_until<F: Future>(fut: F, deadline: Instant) -> Option<F::Outpu
 /// `AsynUser::queue_timeout`, so a deadline here would be a second, competing
 /// bound on the same wait, and an [`AnswerHold`] when the work it waits for
 /// ends, however it does.
-fn block_on_prebounded_reply<F: Future>(fut: F) -> F::Output {
+pub(crate) fn block_on_prebounded_reply<F: Future>(fut: F) -> F::Output {
     // Not a guard against an impossible state: `park_on` returns `None` only
     // for a `Some` deadline, and this function is the sole `None` site.
     block_on_reply(fut, None).expect("a park with no deadline cannot expire")
@@ -206,9 +206,14 @@ pub struct Serving {
 
 impl Serving {
     pub(crate) fn enter(port: ActorId) -> Self {
+        Self::of(port, SectionScope::unique())
+    }
+
+    /// The thread does `port`'s work for a request of `scope`.
+    pub(crate) fn of(port: ActorId, scope: SectionScope) -> Self {
         Self {
             outer: SERVES.with(|serves| serves.replace(Some(port))),
-            _own: SectionScope::unique().enter(),
+            _own: scope.enter(),
         }
     }
 }
@@ -266,13 +271,13 @@ impl Drop for ForbidBlocking {
 /// `unlockPort`, the `synchronousLock` release after `processUser`
 /// (asynManager.c:1581-1583), a driver's `unlock()`. The thread then waits for
 /// the work its requests left to others ([`AnswerHold`]).
-struct Holding {
+pub(crate) struct Holding {
     lend: Arc<Lend>,
     actor: ActorId,
 }
 
 impl Holding {
-    fn enter(lend: &Arc<Lend>, actor: ActorId) -> Self {
+    pub(crate) fn enter(lend: &Arc<Lend>, actor: ActorId) -> Self {
         HELD.with(|held| held.borrow_mut().push(actor));
         Self {
             lend: Arc::clone(lend),
@@ -314,6 +319,31 @@ impl Drop for Holding {
 pub struct PortLock {
     _holding: Holding,
     _thread: std::marker::PhantomData<*const ()>,
+}
+
+/// Run `work` with the port this thread holds through `lend` let go, then hold
+/// it again. A thread that holds it more than once keeps it, as C's one
+/// `unlock()` of a recursive lock does. Meanwhile the thread does the port's
+/// work in a scope of its own, or in the one its request came from: what it
+/// asks of the port gets in, and so does its return.
+pub(crate) fn off_port<R>(lend: &Lend, work: impl FnOnce() -> R) -> AsynResult<R> {
+    let port = lend.with(|actor| actor.id())?;
+    let (at, holds) = HELD.with(|held| {
+        let held = held.borrow();
+        let holds = held.iter().filter(|a| **a == port).count();
+        (held.iter().rposition(|a| *a == port), holds)
+    });
+    let Some(at) = at.filter(|_| holds == 1) else {
+        return Ok(work());
+    };
+    let answer = lend.leave()?;
+    HELD.with(|held| held.borrow_mut().remove(at));
+    let scope = scope_of_caller(true);
+    let _serving = Serving::of(served_port().unwrap_or(port), scope);
+    let done = work();
+    lend.take_again(scope, answer)?;
+    HELD.with(|held| held.borrow_mut().insert(at, port));
+    Ok(done)
 }
 
 /// The driver lock [`PortHandle::hold_driver_blocking`] took; dropping it is

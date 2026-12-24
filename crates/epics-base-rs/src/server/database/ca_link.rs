@@ -27,8 +27,8 @@ use super::link_set::{
     LinkRef, LinkSerial, LinkSet, LinkShape, PutAdmission, StagedValue,
 };
 use super::{
-    CaLinkGet, CaLinkInit, ExternalCpProcess, LinkEventStore, LinkHolder, LinkStamp, PvDatabase,
-    PvDatabaseInner,
+    CaLinkGet, CaLinkInit, ExternalCpProcess, LinkEventStore, LinkHolder, LinkRead, LinkStamp,
+    LinkString, LinkWant, PvDatabase, PvDatabaseInner,
 };
 use crate::runtime::sync::oneshot;
 use crate::runtime::task::{CallbackPriority, spawn_background};
@@ -36,9 +36,7 @@ use crate::server::event_queue::{AttachId, CircuitEvent, DeliveryContext, EventR
 use crate::server::pv::{MonitorEvent, PutStarted, SubscribeRefused, WriteContext, WriteEnd};
 use crate::server::record::{ProcessCompletion, RecordCell};
 use crate::server::snapshot::Snapshot;
-use crate::types::{
-    DBR_CTRL_DOUBLE, DBR_TIME_STRING, DbFieldType, EpicsValue, PvString, RecordName,
-};
+use crate::types::{DBR_CTRL_DOUBLE, DBR_TIME_STRING, DbFieldType, EpicsValue, RecordName};
 
 /// dbCa's monitor mask, `ca_add_array_event`'s `DBE_VALUE | DBE_ALARM`
 /// (`dbCa.c:1225-1229`, `cadef.h:2004-2012`): never `DBE_LOG`.
@@ -451,6 +449,20 @@ impl LinkSet for CaLinks {
         .unwrap_or(EnumString::Pending)
     }
 
+    fn read_link(&self, link: LinkRef<'_>, want: LinkWant) -> LinkRead {
+        // C `dbCaGetLink` stamps no reader.
+        let want = LinkWant {
+            read_time: false,
+            ..want
+        };
+        self.answer(
+            link,
+            |local| CaLinkGet::read_link(local, want),
+            |n| Some(n.read_link(link, want)),
+        )
+        .unwrap_or_default()
+    }
+
     fn get_failure_disconn(&self, link: LinkRef<'_>) -> bool {
         self.answer(link, |_| false, |n| Some(n.get_failure_disconn(link)))
             .unwrap_or(false)
@@ -686,7 +698,7 @@ struct LocalState {
     /// Events delivered, counted under [`LocalEvents::delivery`].
     taken: AtomicU64,
     /// C `pgetString`: the `DBR_STRING` monitor's last value.
-    string: ArcSwapOption<PvString>,
+    string: ArcSwapOption<LinkString>,
     /// C `pvlOptInpString`: a read asked for the `DBR_STRING` monitor.
     input_string: AtomicBool,
     /// `CA_GET_ATTRIBUTES`, answered once at the connect: a local channel
@@ -1069,7 +1081,7 @@ impl CaLinkGet for LocalLink {
 
     /// The string is loaded before the mark, so the read that adds the
     /// monitor never sees its first event.
-    fn string(&self, _: (DbFieldType, u32)) -> Option<Arc<PvString>> {
+    fn string(&self, _: (DbFieldType, u32)) -> Option<Arc<LinkString>> {
         let got = self.state.string.load_full();
         if !self.state.input_string.swap(true, Ordering::Relaxed) {
             self.actions.add(Action::MonitorString, self.me.clone());

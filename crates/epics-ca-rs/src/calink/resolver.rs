@@ -20,13 +20,13 @@ use epics_base_rs::runtime::sync::{broadcast, mpsc};
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::{
     CaLinkGet, CaLinkInit, CpWorker, EnumString, ExternalCpProcess, LinkDiagnostics,
-    LinkEventStore, LinkHolder, LinkMetadata, LinkPutDone, LinkPutOp, LinkRef, LinkSerial, LinkSet,
-    LinkShape, LinkStamp, PutAdmission, PvDatabase, StagedValue, link_put_convert,
-    report_put_not_issued,
+    LinkEventStore, LinkHolder, LinkMetadata, LinkPutDone, LinkPutOp, LinkRead, LinkRef,
+    LinkSerial, LinkSet, LinkShape, LinkStamp, LinkString, LinkWant, PutAdmission, PvDatabase,
+    StagedValue, link_put_convert, report_put_not_issued,
 };
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::DBR_CTRL_DOUBLE;
-use epics_base_rs::types::{EpicsValue, PvString, RecordName};
+use epics_base_rs::types::{EpicsValue, RecordName};
 use parking_lot::RwLock;
 
 use epics_base_rs::server::database::CA_LINK_EVENT_MASK as CALINK_EVENT_MASK;
@@ -41,7 +41,7 @@ const CA_PRIORITY_DB_LINKS: u8 = 80;
 /// C's whole clear of the three (`dbCa.c:878-903`).
 struct StringMonitor {
     native: (DbFieldType, u32),
-    value: ArcSwapOption<PvString>,
+    value: ArcSwapOption<LinkString>,
     task: std::sync::OnceLock<AbortOnDrop>,
 }
 
@@ -75,7 +75,7 @@ impl LinkEvents {
         &self,
         native: (DbFieldType, u32),
         spawn: impl FnOnce(std::sync::Weak<StringMonitor>) -> AbortOnDrop,
-    ) -> Option<Arc<PvString>> {
+    ) -> Option<Arc<LinkString>> {
         let mut slot = self.string.lock();
         if let Some(open) = slot.as_ref().filter(|m| m.native == native) {
             return open.value.load_full();
@@ -215,6 +215,25 @@ fn channel_native(channel: &CaChannel) -> Option<(DbFieldType, u32)> {
     match (channel.native_field_type(), channel.element_count()) {
         (Ok(native), Ok(count)) => Some((native, count)),
         _ => None,
+    }
+}
+
+/// What C's `strncpy` into `pca->pputNative` leaves of a string (`cvt_st_st`,
+/// `dbFastLinkConv.c:74-88`; `putStringString`, `dbConvert.c:916-937`): the
+/// bytes before the first NUL, at most 39. The client refuses a longer
+/// `DBR_STRING`; a local target takes the whole text and cuts to its own size.
+fn cut_to_dbr_string(value: &mut EpicsValue) {
+    fn cut(s: &[u8]) -> &[u8] {
+        let s = &s[..s.len().min(39)];
+        &s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())]
+    }
+    let fits = |s: &[u8]| cut(s).len() == s.len();
+    match value {
+        EpicsValue::String(s) if !fits(s.as_bytes()) => *s = cut(s.as_bytes()).into(),
+        EpicsValue::StringArray(a) if !a.iter().all(|s| fits(s.as_bytes())) => {
+            *a = a.iter().map(|s| cut(s.as_bytes()).into()).collect();
+        }
+        _ => {}
     }
 }
 
@@ -709,7 +728,7 @@ impl CaLinkGet for CaLink {
     }
 
     /// `dbCa.c:1236-1248`.
-    fn string(&self, native: (DbFieldType, u32)) -> Option<Arc<PvString>> {
+    fn string(&self, native: (DbFieldType, u32)) -> Option<Arc<LinkString>> {
         self.events.read_string(native, |monitor| {
             AbortOnDrop(self.reactor.spawn(run_string_monitor(
                 self.channel.clone(),
@@ -1354,6 +1373,11 @@ impl LinkSet for CaLinkResolver {
             .map_or(EnumString::Pending, |l| l.enum_string())
     }
 
+    fn read_link(&self, link: LinkRef<'_>, want: LinkWant) -> LinkRead {
+        self.cached_link(link)
+            .map_or_else(LinkRead::default, |l| CaLinkGet::read_link(&*l, want))
+    }
+
     /// C `dbCaAddLink`'s `CA_CONNECT` work (`dbCa.c:1140-1159`): create the
     /// channel, and only that — the branch ends `continue; /*Other options
     /// must wait until connect*/`, so the monitor is NOT added here. C adds
@@ -1500,7 +1524,10 @@ impl LinkSet for CaLinkResolver {
         let issued = link.channel.put_link(|name, native, nelements| {
             let (value, op) = value.take()?;
             match link_put_convert(name, value, native, nelements) {
-                Ok(value) => Ok((value, op)),
+                Ok(mut value) => {
+                    cut_to_dbr_string(&mut value);
+                    Ok((value, op))
+                }
                 Err(e) => Err((LinkPutDone::Callback, Err(e))),
             }
         });
@@ -1602,6 +1629,38 @@ mod tests {
     use super::*;
     use crate::client::ConnectionEvent;
     use source_guard::{Comments, production};
+
+    /// Boundary: 39 bytes fit a `DBR_STRING`, of a scalar and of each array
+    /// element. Bytes are cut, not characters; a CHAR array keeps them all.
+    #[test]
+    fn cut_to_dbr_string_leaves_39_bytes() {
+        let cut = |mut v: EpicsValue| {
+            cut_to_dbr_string(&mut v);
+            v
+        };
+        let s = |b: &[u8]| EpicsValue::String(b.into());
+        let strings =
+            |bs: &[&[u8]]| EpicsValue::StringArray(bs.iter().map(|&b| b.into()).collect());
+        let x = [b'x'; 41];
+        let two_bytes_at_the_cut = [&x[..38], "é".as_bytes()].concat();
+        let cases: [(&[u8], &[u8]); 6] = [
+            (&x[..39], &x[..39]),
+            (&x[..40], &x[..39]),
+            (&x[..], &x[..39]),
+            (&two_bytes_at_the_cut, &two_bytes_at_the_cut[..39]),
+            (b"ab\0cd", b"ab"),
+            (b"", b""),
+        ];
+        for (sent, stored) in cases {
+            assert_eq!(cut(s(sent)), s(stored), "{sent:?}");
+            assert_eq!(
+                cut(strings(&[b"a", sent, b"c"])),
+                strings(&[b"a", stored, b"c"])
+            );
+        }
+        let chars = EpicsValue::CharArray(x.to_vec().into());
+        assert_eq!(cut(chars.clone()), chars);
+    }
 
     /// The CA record-link monitor mask matches C `dbCa`'s
     /// `ca_add_array_event` = `DBE_VALUE | DBE_ALARM` and EXCLUDES
@@ -2087,14 +2146,20 @@ mod tests {
         let native = (DbFieldType::Enum, 1);
         let delivers_at_once = |monitor: std::sync::Weak<StringMonitor>| {
             let monitor = monitor.upgrade().expect("the monitor being opened");
-            monitor.value.store(Some(Arc::new(PvString::from("one"))));
+            let one = Snapshot::new(
+                EpicsValue::String("one".into()),
+                0,
+                0,
+                std::time::SystemTime::UNIX_EPOCH,
+            );
+            LinkEventStore::default().note_string(&monitor.value, one);
             AbortOnDrop(reactor.spawn(std::future::pending::<()>()))
         };
 
-        assert_eq!(events.read_string(native, delivers_at_once), None);
+        assert!(events.read_string(native, delivers_at_once).is_none());
         let next = events.read_string(native, |_| unreachable!("the monitor is open"));
         assert_eq!(
-            next.as_deref().map(|s| s.as_str_lossy()),
+            next.as_deref().map(|s| s.value().as_str_lossy()),
             Some("one".into())
         );
     }

@@ -4,8 +4,9 @@
 //!   * `toDouble` (`sCalcPerform.c:80-83`) — `atof(s)`, i.e. `strtod`: the
 //!     longest numeric PREFIX, 0 when there is none. Every numeric operand
 //!     position coerces this way.
-//!   * `TO_DOUBLE` (the `DBL` operator, `:1504-1513`) — a HUNT: `strpbrk` for
-//!     the first digit, step back over a `.` and then a `-`, `atof` from there.
+//!   * `TO_DOUBLE` (the `DBL` operator, `:1504-1513`) and `NINT` (`:1422-1434`)
+//!     — a HUNT: `strpbrk` for the first digit, step back over a `.` and then a
+//!     `-`, `atof` from there.
 //!
 //! Every expectation below is the output of both C fragments compiled and run on
 //! this host. The cases are the edges where the two rules disagree, and where a
@@ -13,23 +14,22 @@
 
 use epics_base_rs::calc::{StackValue, StringInputs, scalc, scalc_compile, scalc_perform};
 
-fn dbl(s: &str) -> f64 {
+fn double_of(expr: &str, s: &str) -> f64 {
     let mut inp = StringInputs::new();
     inp.str_vars[0] = s.into();
-    match scalc("DBL(AA)", &mut inp).expect("st=0") {
+    match scalc(expr, &mut inp).expect("st=0") {
         StackValue::Double(d) => d,
-        StackValue::Str(v) => panic!("DBL is a double, got {v:?}"),
+        StackValue::Str(v) => panic!("{expr} is a double, got {v:?}"),
     }
+}
+
+fn dbl(s: &str) -> f64 {
+    double_of("DBL(AA)", s)
 }
 
 /// The plain coercion: `AA+0` puts AA in a numeric operand position.
 fn coerce(s: &str) -> f64 {
-    let mut inp = StringInputs::new();
-    inp.str_vars[0] = s.into();
-    match scalc("AA+0", &mut inp).expect("st=0") {
-        StackValue::Double(d) => d,
-        StackValue::Str(v) => panic!("expected a double, got {v:?}"),
-    }
+    double_of("AA+0", s)
 }
 
 #[test]
@@ -69,7 +69,25 @@ fn the_hunts_asymmetries_are_cs() {
     assert_eq!(dbl("-1e-5"), -1e-5);
 }
 
-/// Negative control: the hunt is the DBL operator's alone. A numeric operand
+#[test]
+fn nint_and_int_round_the_hunted_number() {
+    for expr in ["NINT(AA)", "INT(AA)"] {
+        for (text, want) in [
+            ("v=12.7", 13.0),
+            ("v=-12.5V", -13.0),
+            ("a.5", 1.0),
+            ("x+3", 3.0),
+            ("12.7", 13.0),
+            ("inf", 0.0),
+            ("abc", 0.0),
+            ("", 0.0),
+        ] {
+            assert_eq!(double_of(expr, text), want, "{expr} of {text:?}");
+        }
+    }
+}
+
+/// Negative control: the hunt is for DBL and NINT alone. A numeric operand
 /// position coerces with plain `atof`, which reads a PREFIX and nothing else.
 #[test]
 fn the_coercion_is_atof_not_the_hunt_and_not_a_strict_parse() {

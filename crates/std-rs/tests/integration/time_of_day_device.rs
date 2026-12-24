@@ -8,19 +8,21 @@
 //! "Sec Past Epoch" removed from `is_soft_dtyp` and `std_device_supports()`
 //! registered, a processed record must have its VAL written by the device.
 
-// RTEMS-EXEC-MODEL-ALLOW(1): checked, not waived — all 1 ran and passed
+// RTEMS-EXEC-MODEL-ALLOW(4): checked, not waived — all 4 ran and passed
 // on the exec backend (measured on this tree:
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p std-rs
-// --all-features`, 189/189). std-rs became a census subject when its
+// --all-features`, 239/239). std-rs became a census subject when its
 // `build.rs` began deriving `tokio_backend`; nothing here builds a CA
 // server, and the reactor these obtain comes from `#[tokio::test]`
 // itself, which the backend does not remove.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
 
-use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::database::{ProcStack, PvDatabase};
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_base_rs::types::EpicsValue;
+use epics_base_rs::types::{EpicsValue, WallTime};
 
 async fn read_val(db: &PvDatabase, name: &str) -> EpicsValue {
     let rec = db.get_record(name).expect("record exists");
@@ -88,4 +90,87 @@ record(stringin, "TOD_STR") {
         }
         other => panic!("expected String VAL, got {other:?}"),
     }
+}
+
+/// 2001-09-09 01:46:40 UTC: 2001 in every time zone.
+const SRC_TIME: u64 = 1_000_000_000;
+const EPICS_EPOCH: u64 = 631_152_000;
+
+async fn stamped_source(db_text: &str) -> Arc<PvDatabase> {
+    let mut builder = IocBuilder::new();
+    for (record_type, devsup, factory) in std_rs::std_device_supports() {
+        builder = builder.register_device_support(record_type, devsup, factory);
+    }
+    let (db, _) = builder
+        .db_string(db_text, &HashMap::new())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    db.get_record("SRC").unwrap().write().common.time =
+        WallTime::UNIX_EPOCH + Duration::from_secs(SRC_TIME);
+    db
+}
+
+async fn processed(db: &PvDatabase, name: &str) -> EpicsValue {
+    db.process_record_with_links(name, &mut ProcStack::new())
+        .await
+        .unwrap();
+    read_val(db, name).await
+}
+
+/// `recGblGetTimeStamp` in the read (devTimeOfDay.c:121, :145) takes TSEL
+/// before TSE.
+#[tokio::test]
+async fn a_time_tsel_gives_the_read_its_source_s_time() {
+    let db = stamped_source(
+        r#"
+record(ai, "SRC") {}
+record(ai, "SEC") { field(DTYP, "Sec Past Epoch") field(TSEL, "SRC.TIME") }
+record(stringin, "STR") { field(DTYP, "Time of Day") field(TSEL, "SRC.TIME") }
+"#,
+    )
+    .await;
+    assert_eq!(
+        processed(&db, "SEC").await.to_f64(),
+        Some((SRC_TIME - EPICS_EPOCH) as f64)
+    );
+    let str = processed(&db, "STR").await.text_g();
+    assert!(str.contains(", 2001 "), "{str}");
+}
+
+/// Any other TSEL loads TSE first: -2 formats the record's own time, never
+/// stamped, over the TSE 0 the record declares.
+#[tokio::test]
+async fn a_tsel_that_loads_tse_gives_the_read_that_tse() {
+    let db = stamped_source(
+        r#"
+record(longin, "SRC") { field(VAL, "-2") }
+record(ai, "SEC") { field(DTYP, "Sec Past Epoch") field(TSEL, "SRC") }
+record(stringin, "STR") { field(DTYP, "Time of Day") field(TSEL, "SRC") }
+"#,
+    )
+    .await;
+    assert_eq!(processed(&db, "SEC").await.to_f64(), Some(0.0));
+    assert_eq!(processed(&db, "STR").await.text_g(), "<undefined>");
+}
+
+/// With no TSEL the read goes by TSE alone: -1 is the best time, -2 the
+/// record's own.
+#[tokio::test]
+async fn without_a_tsel_the_read_goes_by_tse() {
+    let db = stamped_source(
+        r#"
+record(ai, "SRC") { field(DTYP, "Sec Past Epoch") field(TSE, "-2") }
+record(ai, "BEST") { field(DTYP, "Sec Past Epoch") field(TSE, "-1") }
+record(stringin, "OWN") { field(DTYP, "Time of Day") field(TSE, "-2") }
+"#,
+    )
+    .await;
+    assert!(processed(&db, "BEST").await.to_f64().unwrap() > 1.0e9);
+    assert_eq!(processed(&db, "OWN").await.text_g(), "<undefined>");
+    assert_eq!(
+        processed(&db, "SRC").await.to_f64(),
+        Some((SRC_TIME - EPICS_EPOCH) as f64)
+    );
 }

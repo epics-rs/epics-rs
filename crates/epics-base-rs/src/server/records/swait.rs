@@ -111,7 +111,7 @@ pub struct SwaitRecord {
     #[field(put = Self::put_val)]
     pub val: f64,
     #[field(put = Self::put_calc)]
-    pub calc: String,
+    pub calc: PvString,
     /// C `RPCL`. Always a program: an empty or uncompilable CALC carries C's
     /// empty `END_EXPRESSION` postfix, which `calcPerform` refuses to run, so
     /// the record alarms on every process. See [`calc_compile`].
@@ -348,7 +348,7 @@ impl Default for SwaitRecord {
     fn default() -> Self {
         Self {
             val: 0.0,
-            calc: String::new(),
+            calc: PvString::new(),
             rpcl: Rpcl::empty(),
             clcv: 0,
             init: 0,
@@ -420,7 +420,7 @@ impl SwaitRecord {
         // returns 0 from `special()`, so the put SUCCEEDS and the client reads
         // the verdict back from CLCV (the calcout/scalcout/acalcout disposition,
         // not calcRecord's S_db_badField rejection).
-        let compiled = calc_compile::postfix_into(&self.calc, &mut self.rpcl);
+        let compiled = calc_compile::postfix_into(self.calc.as_bytes(), &mut self.rpcl);
         self.clcv = compiled.status;
     }
 
@@ -804,7 +804,7 @@ impl SwaitRecord {
     #[inline(always)]
     fn put_calc(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
         if let EpicsValue::String(s) = value {
-            self.calc = s.as_str_lossy().into_owned();
+            self.calc = s;
             self.recompile();
         } else {
             return Err(CaError::TypeMismatch("CALC".into()));
@@ -1173,7 +1173,7 @@ impl Record for SwaitRecord {
     /// earlier.
     fn load_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
         match (name, value) {
-            ("CALC", EpicsValue::String(s)) => self.calc = s.as_str_lossy().into_owned(),
+            ("CALC", EpicsValue::String(s)) => self.calc = s,
             (name, value) => return self.put_field(name, value),
         }
         Ok(())

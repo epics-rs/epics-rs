@@ -151,8 +151,9 @@ pub enum SyncMode {
 ///
 /// * `mode` — which of the six gating policies to apply.
 /// * `state` — the shared `Arc<DbState>` flipped by the trigger.
-/// * `last_state` — most recent state value the filter observed,
-///   used to detect transitions inside `apply`.
+/// * `last_state` — the state at the last event the filter saw, `false`
+///   before the first one whatever the state is then (`freeListCalloc`,
+///   `sync.c:72`): a filter opened on a set state sees it rise.
 /// * `cached_event` — for `before`/`last` modes that emit a delayed
 ///   event on state transition. Replaced on every incoming value
 ///   event so the most recent observation wins.
@@ -173,7 +174,7 @@ impl SyncFilter {
     pub fn new(mode: SyncMode, state: Arc<DbState>) -> Self {
         Self {
             mode,
-            last_state: AtomicBool::new(state.get()),
+            last_state: AtomicBool::new(false),
             state,
             cached_event: Mutex::new(None),
         }
@@ -423,6 +424,33 @@ mod tests {
         db_state_registry().set("UNIT:T:LAST:1", false);
         let emitted = f.apply(ev(30.0, EventMask::VALUE)).unwrap();
         assert_eq!(val(&emitted), 20.0);
+    }
+
+    /// C starts `laststate` at 0 (`sync.c:72`), so the first event of a
+    /// filter opened on a set state is that state's rise, and a set state
+    /// that falls before any event was never seen.
+    #[test]
+    fn a_filter_opened_on_a_set_state_starts_from_a_clear_one() {
+        let cases = [
+            // (mode, states, what each event lets out)
+            (SyncMode::First, [true, true], [Some(0.0), None]),
+            (SyncMode::Before, [true, true], [None, None]),
+            (SyncMode::After, [true, false], [None, Some(1.0)]),
+            (SyncMode::Last, [true, false], [None, Some(0.0)]),
+            (SyncMode::After, [false, false], [None, None]),
+            (SyncMode::Last, [false, false], [None, None]),
+        ];
+        for (mode, states, out) in cases {
+            let name = "UNIT:T:OPENED_SET";
+            db_state_registry().set(name, true);
+            let f = SyncFilter::new(mode, db_state_registry().get_or_create(name));
+            let passed = [0, 1].map(|i| {
+                db_state_registry().set(name, states[i]);
+                let passed = f.apply(ev(i as f64, EventMask::VALUE));
+                passed.as_ref().map(val)
+            });
+            assert_eq!(passed, out, "{mode:?} {states:?}");
+        }
     }
 
     // ── Bypass: only DBE_PROPERTY short-circuits (sync.c parity) ────

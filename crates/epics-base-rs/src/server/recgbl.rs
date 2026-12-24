@@ -512,13 +512,10 @@ pub fn rec_gbl_check_udf(
 /// device support has already written this cycle. It is returned verbatim
 /// only on the `TSE == epicsTimeEventDeviceTime (-2)` branch.
 ///
-/// This is the single owner of "resolve TIME from TSE". Both the
-/// framework's per-cycle timestamp application
-/// (`database::apply_timestamp`) and device support that has to format
-/// the record's resolved time *during* `read()` (the std module's
-/// `devTimeOfDay.c` `recGblGetTimeStamp(psi)` call, before the
-/// record-level application runs) route through here, so the two never
-/// drift.
+/// The TSE half alone. Device support that needs the record's time during a
+/// dset call takes it from
+/// [`HeldInstance::time_stamp`](crate::server::database::HeldInstance::time_stamp),
+/// which reads TSEL first.
 pub fn get_time_stamp(
     tse: i16,
     device_time: crate::types::WallTime,

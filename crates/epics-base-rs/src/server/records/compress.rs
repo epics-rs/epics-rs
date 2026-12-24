@@ -522,7 +522,10 @@ impl CompressRecord {
                 // N_to_1_Median: middle element after sort (C `psource[n/2]`).
                 _ => {
                     let mut sorted = chunk.to_vec();
-                    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    sorted.sort_by(|a, b| {
+                        a.partial_cmp(b)
+                            .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+                    });
                     sorted[sorted.len() / 2]
                 }
             };
@@ -1542,6 +1545,44 @@ mod pbuf_tests {
             );
         } else {
             panic!("expected DoubleArray");
+        }
+    }
+
+    /// `sort_by` may panic on an order that is not total, above 20 elements.
+    #[test]
+    fn n_to_1_median_sorts_nans_after_every_number() {
+        let median = |chunk: &[f64]| {
+            let mut rec = CompressRecord::new(8, 5);
+            rec.n = chunk.len() as i32;
+            rec.push_array(chunk);
+            match rec.get_field("VAL") {
+                Some(EpicsValue::DoubleArray(v)) if v.len() == 1 => v[0],
+                other => panic!("{other:?}"),
+            }
+        };
+        let mixed = |nan_every: usize| -> Vec<f64> {
+            (0..64)
+                .map(|i| match i {
+                    _ if i % nan_every != 0 => ((i * 37) % 64) as f64,
+                    _ if i % 2 == 0 => f64::NAN,
+                    _ => -f64::NAN,
+                })
+                .collect()
+        };
+        for nan_every in [2, 3, 7, 64] {
+            let chunk = mixed(nan_every);
+            let mut numbers: Vec<f64> = chunk.iter().copied().filter(|v| !v.is_nan()).collect();
+            numbers.sort_by(f64::total_cmp);
+            let got = median(&chunk);
+            match numbers.get(32) {
+                Some(&want) => assert_eq!(got, want, "one NaN in {nan_every}"),
+                None => assert!(got.is_nan(), "one NaN in {nan_every}: {got}"),
+            }
+        }
+        for nan in [f64::NAN, -f64::NAN] {
+            assert_eq!(median(&[3.0, nan, 1.0]), 3.0);
+            assert_eq!(median(&[nan, 3.0, 1.0]), 3.0);
+            assert!(median(&[nan, 1.0, nan]).is_nan());
         }
     }
 }

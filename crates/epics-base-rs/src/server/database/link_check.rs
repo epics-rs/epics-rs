@@ -13,12 +13,15 @@ use crate::server::records::link_status::{
 
 impl PvDatabase {
     /// C `checkLinks` on the record `instance` holds, by each link's type
-    /// after `dbInitLink`: every CA link its rule visits takes its
-    /// `dbIsLinkConnected` (and its `dbGetLinkDBFtype`, for a record keeping
-    /// one), which moves an `Ext PV` status, and a status that moved posts —
-    /// every DB link's `Local PV` too under `repost_local`. Returns whether it
-    /// scheduled `checkLinksCallback` — a visited CA link is down and none was
-    /// pending.
+    /// after `dbInitLink`: every volatile link takes its `dbIsLinkConnected`
+    /// (and its `dbGetLinkDBFtype`, for a record keeping one), which moves an
+    /// `Ext PV` status, and a status that moved posts — every DB link's
+    /// `Local PV` too under `repost_local`. Returns whether it scheduled
+    /// `checkLinksCallback` — a visited link is down and none was pending.
+    ///
+    /// The synApps copies visit a `CA_LINK` alone and so leave a PVA link
+    /// `Ext PV NC` for good, which acalcout then never reads
+    /// (`aCalcoutRecord.c:1078`, `:1152`). That C defect is not copied.
     pub(crate) fn check_links(&self, instance: &mut RecordInstance) -> bool {
         let Some(check) = instance.record.link_check() else {
             return false;
@@ -43,7 +46,7 @@ impl PvDatabase {
             // sseq reads every named link's `dbGetLinkDBFtype`
             // (sseqRecord.c:884, :941), so a CA link `special()` called
             // `Local PV` too; the calcs ask only an `Ext PV` one.
-            if !spec.rule.visits(self, parsed) || !typed && external & 1 << i == 0 {
+            if !typed && external & 1 << i == 0 || !self.link_is_volatile(parsed) {
                 continue;
             }
             visited |= 1 << i;
@@ -176,9 +179,10 @@ impl PvDatabase {
     }
 
     /// After `init_record` or `special()` classified `record`'s links: an
-    /// `Ext PV NC` sets `caLinkStat = CA_LINKS_NOT_OK`, and arms
+    /// `Ext PV` one has the cycles check it, and an `Ext PV NC` arms
     /// `checkLinksCallback` after `recheck` when the record's C schedules one
-    /// there and none is pending.
+    /// there and none is pending. C sets `caLinkStat` for an `Ext PV NC` alone,
+    /// so a link connected by then never shows a drop.
     pub(crate) fn link_check_classified(&self, record: &[u8], recheck: Option<Duration>) {
         let Some(rec) = self.get_record_no_resolve(record) else {
             return;
@@ -187,11 +191,12 @@ impl PvDatabase {
         let Some(check) = instance.record.link_check() else {
             return;
         };
-        if !check.statuses.contains(&LINK_EXT_NC) {
+        if !check.statuses.iter().any(|s| link_is_external(*s)) {
             return;
         }
         check.state.ca_links = true;
-        let arm = recheck.is_some() && !check.state.scheduled;
+        let down = check.statuses.contains(&LINK_EXT_NC);
+        let arm = down && recheck.is_some() && !check.state.scheduled;
         check.state.scheduled |= arm;
         if let (true, Some(delay)) = (arm, recheck) {
             self.arm_link_check(record, &mut instance, delay);

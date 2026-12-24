@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use alloc_count::thread;
 use epics_base_rs::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority};
-use epics_base_rs::server::database::{LinkRef, LinkSet, PvDatabase};
+use epics_base_rs::server::database::{LinkRef, LinkSet, LinkWant, PvDatabase};
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::record::{JlinkValue, OpenLatch, pvajson_identity_key};
 use epics_bridge_rs::pvalink::install_pvalink_resolver;
@@ -41,6 +41,14 @@ const CONNECTED_CALLS: &[(&str, fn(&dyn LinkSet, LinkRef<'_>))] = &[
     ("is_connected", |l, n| assert!(l.is_connected(n))),
     ("get_cached_value", |l, n| {
         assert!(l.get_cached_value(n).is_some())
+    }),
+    ("read_link", |l, n| {
+        let want = LinkWant {
+            string: true,
+            time: true,
+            read_time: true,
+        };
+        assert!(l.read_link(n, want).value.is_some())
     }),
     ("put_admission", |l, n| {
         let _ = l.put_admission(n);

@@ -3672,6 +3672,13 @@ impl RecordCell {
         }
     }
 
+    /// [`RecordInstance::is_processing`] of this cell's own `instance`: with
+    /// the cell at hand, one more byte on the line of `name`.
+    #[inline]
+    pub(crate) fn is_processing(&self, instance: &RecordInstance) -> bool {
+        instance.holds_pact() || self.chain_pact.load(Ordering::Relaxed)
+    }
+
     /// [`Self::hold_chain_pact`] for a hold that outlives the frame taking
     /// it: the value [`Self::restore_chain_pact`] puts back.
     pub(crate) fn take_chain_pact(&self) -> bool {
@@ -4414,7 +4421,11 @@ impl RecordCell {
     ///
     /// If a borrow of this record is live, or as the lock set's `unheld`.
     #[cold]
-    pub(crate) fn unheld<R>(&self, f: impl FnOnce() -> R) -> R {
+    pub(crate) fn unheld<R>(
+        &self,
+        db: &crate::server::database::PvDatabase,
+        f: impl FnOnce() -> R,
+    ) -> R {
         assert_eq!(
             self.borrow.load(std::sync::atomic::Ordering::Relaxed),
             0,
@@ -4427,7 +4438,7 @@ impl RecordCell {
             0,
             "a record was given up to a park with a borrow of a record in its set live"
         );
-        self.lock_record.unheld(f)
+        db.unheld(&self.lock_record, f)
     }
 
     /// The lock-set cell — C `precord->lset`.
@@ -9446,8 +9457,16 @@ impl RecordInstance {
         at.no_mod || self.record.field_no_mod(field)
     }
 
-    /// Check if the record is currently processing (PACT equivalent).
+    /// C `prec->pact`, the value of the PACT field: this record waits in its
+    /// own cycle, or a target it is the source of processes, which a breakpoint
+    /// can hold for as long as the chain is stopped.
     pub fn is_processing(&self) -> bool {
+        pact_field(&self.pact.held, &self.cold.cell)
+    }
+
+    /// The PACT of this record's own cycle alone ([`Self::enter_pact`]), for
+    /// that cycle's questions about itself.
+    pub(crate) fn holds_pact(&self) -> bool {
         self.pact.held.load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -11836,7 +11855,17 @@ impl RecordInstance {
             }
             _ => special?,
         }
-        Ok(ScanMove::Done(CommonFieldPutResult::NoChange))
+        // SPC_SCAN: the record leaves its event list and joins the one the
+        // stored EVNT and PRIO name, at the PHAS it has.
+        let (scan, phas) = (self.common.scan, self.common.phas);
+        Ok(ScanMove::Done(match &*name {
+            "EVNT" | "PRIO" if scan == ScanType::Event => CommonFieldPutResult::PhasChanged {
+                scan,
+                old_phas: phas,
+                new_phas: phas,
+            },
+            _ => CommonFieldPutResult::NoChange,
+        }))
     }
 
     /// The error C reports for a write to a field name that
@@ -14565,9 +14594,9 @@ mod metadata_tests {
         put_siol(&mut inst, "SRC.VAL");
         let first = inst.sim_link(SimLink::Siol).clone();
         assert!(Arc::ptr_eq(&first, inst.sim_link(SimLink::Siol)));
-        assert_eq!(db_link(&first).pvname(), "SRC");
+        assert_eq!(db_link(&first).pvname(), "SRC.VAL");
         put_siol(&mut inst, "OTHER.VAL");
-        assert_eq!(db_link(inst.sim_link(SimLink::Siol)).pvname(), "OTHER");
+        assert_eq!(db_link(inst.sim_link(SimLink::Siol)).pvname(), "OTHER.VAL");
     }
 
     /// SIOL's CP survives as `DBF_INLINK` (ai) and is discarded as

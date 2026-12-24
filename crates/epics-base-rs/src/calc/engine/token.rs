@@ -728,9 +728,9 @@ struct Tokenizer<'a> {
 }
 
 impl<'a> Tokenizer<'a> {
-    fn new(input: &'a str, table: &'static ElementTable) -> Self {
+    fn new(input: &'a [u8], table: &'static ElementTable) -> Self {
         Tokenizer {
-            input: input.as_bytes(),
+            input,
             pos: 0,
             table,
         }
@@ -923,7 +923,7 @@ fn starts_with_ci(text: &[u8], name: &str) -> bool {
 }
 
 impl<'a> Lexer<'a> {
-    pub(crate) fn new(input: &'a str, kind: ExprKind) -> Self {
+    pub(crate) fn new(input: &'a [u8], kind: ExprKind) -> Self {
         Lexer(Tokenizer::new(input, table_for(&kind)))
     }
 
@@ -971,7 +971,7 @@ mod tests {
     /// Pull one element per flag: `o` reads from `operands[]`, `x` from
     /// `operators[]`. Stops at the first error.
     fn lex(kind: ExprKind, expr: &str, lists: &str) -> Result<Vec<Token>, CalcError> {
-        let mut lexer = Lexer::new(expr, kind);
+        let mut lexer = Lexer::new(expr.as_bytes(), kind);
         let mut out = Vec::new();
         for list in lists.chars() {
             match lexer.next(list == 'o')? {

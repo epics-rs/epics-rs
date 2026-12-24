@@ -415,7 +415,7 @@ impl WaveformRecord {
     /// The pre-fix port's fallback arm (`other => { nord = 1; val = other }`)
     /// stored the SCALAR VARIANT in VAL instead, breaking that invariant on the
     /// everyday `DOL="SETPOINT"` closed-loop aao (a scalar ao feeding an array
-    /// output): `array_content_bytes` has no scalar arm, so the On-Change hash
+    /// output): `array_content_bytes` hashes no scalar, so the On-Change hash
     /// went empty and MPST/APST posting silently died; `resize_val_preserving`
     /// found no array variant and reallocated, wiping the data; and the scalar
     /// propagated on to the OUT target as a scalar. The same arm swallowed the
@@ -603,7 +603,9 @@ impl WaveformRecord {
         let n = self.nord.max(0) as usize;
         let mut out = Vec::new();
         match &self.val {
-            EpicsValue::CharArray(v) => out.extend(v.iter().take(n).copied()),
+            EpicsValue::CharArray(v) | EpicsValue::UCharArray(v) => {
+                out.extend(v.iter().take(n).copied())
+            }
             EpicsValue::ShortArray(v) => {
                 for x in v.iter().take(n) {
                     out.extend_from_slice(&x.to_le_bytes());
@@ -653,7 +655,20 @@ impl WaveformRecord {
                     out.extend_from_slice(&slot);
                 }
             }
-            _ => {}
+            // VAL is an array; listed so that a new array type is an error here.
+            EpicsValue::String(_)
+            | EpicsValue::Char(_)
+            | EpicsValue::UChar(_)
+            | EpicsValue::Short(_)
+            | EpicsValue::UShort(_)
+            | EpicsValue::Long(_)
+            | EpicsValue::ULong(_)
+            | EpicsValue::Int64(_)
+            | EpicsValue::UInt64(_)
+            | EpicsValue::Float(_)
+            | EpicsValue::Double(_)
+            | EpicsValue::Enum(_)
+            | EpicsValue::EnumWithChoices { .. } => {}
         }
         out
     }
@@ -3084,5 +3099,51 @@ mod array_kind_tests {
         // The VAL buffer is a UInt64Array sized to NELM; `get_field`
         // truncates to NORD (0 when fresh), so check the buffer directly.
         assert!(matches!(&r.val, EpicsValue::UInt64Array(v) if v.len() == 4));
+    }
+
+    #[test]
+    fn on_change_sees_the_content_of_every_element_type() {
+        for kind in [ArrayKind::Waveform, ArrayKind::Aai, ArrayKind::Aao] {
+            for ftvl in Ftype::ALL {
+                let element = ftvl.element_type();
+                let mut r = WaveformRecord::new(4, element);
+                r.kind = kind;
+                r.mpst = WAVEFORM_POST_ONCHANGE;
+                r.apst = WAVEFORM_POST_ONCHANGE;
+                let mut posted = |text: &str| {
+                    let value = EpicsValue::StringArray(vec![text.into(); 2].into());
+                    r.put_field("VAL", value.convert_to(element)).unwrap();
+                    let post = r.array_monitor_post().unwrap();
+                    assert_eq!(post.post_value, post.hash_changed);
+                    assert_eq!(post.post_archive, post.hash_changed);
+                    post.hash_changed
+                };
+                assert!(posted("1"), "{kind:?} {ftvl:?}: first content");
+                assert!(!posted("1"), "{kind:?} {ftvl:?}: same content");
+                assert!(posted("2"), "{kind:?} {ftvl:?}: other content");
+            }
+        }
+    }
+
+    /// `epicsMemHash` reads `signed char` whatever FTVL says of the bytes.
+    #[test]
+    fn a_uchar_array_hashes_as_the_same_bytes_of_a_char_array() {
+        let bytes = [0x00, 0x80, 0xFF, 0x7F];
+        for (element, value) in [
+            (
+                DbFieldType::Char,
+                EpicsValue::CharArray(bytes.to_vec().into()),
+            ),
+            (
+                DbFieldType::UChar,
+                EpicsValue::UCharArray(bytes.to_vec().into()),
+            ),
+        ] {
+            let mut r = WaveformRecord::new(4, element);
+            r.mpst = WAVEFORM_POST_ONCHANGE;
+            r.put_field("VAL", value).unwrap();
+            r.array_monitor_post();
+            assert_eq!(r.get_field("HASH"), Some(EpicsValue::ULong(0x7be0_007f)));
+        }
     }
 }

@@ -1222,6 +1222,15 @@ impl<'a> HeldInstance<'a> {
         Some(f(&mut *instance.record, &mut instance.common, &mut **dev))
     }
 
+    /// C `recGblGetTimeStamp` from a dset call: the time of the record's TSEL,
+    /// read here, or of its TSE. Returned rather than stored: the record's
+    /// own stamp, later in the pass, reads both again as C's does, and takes
+    /// `timeLast` from the TIME it finds.
+    pub fn time_stamp(&self) -> crate::types::WallTime {
+        let tsel = self.db.read_tsel(self.rec, &mut self.visited.borrow_mut());
+        tsel.time(&self.rec.read().common)
+    }
+
     /// [`PvDatabase::post_property`] on this record, inside the hold: C's
     /// `setEnums` and its `db_post_events(DBE_PROPERTY)` from an enum
     /// callback (devAsynInt32.c:712-766).
@@ -3053,6 +3062,7 @@ impl PvDatabase {
                 db,
                 at,
                 request.renders_at_source(),
+                None,
             );
             (&mut *reader.record, &mut *reader.common, parsed, read)
         } else {
@@ -3073,6 +3083,7 @@ impl PvDatabase {
                     &owned,
                     owned_target.as_ref(),
                     request.renders_at_source(),
+                    None,
                 ),
             };
             let inst = guard.hold();
@@ -5294,7 +5305,7 @@ impl PvDatabase {
             &*instance.record,
             instance.common.dtyp.soft(),
         );
-        if !instance.is_processing() {
+        if !instance.holds_pact() {
             instance.enter_pact();
             guard.release();
             let token = Self::mint_async_token_in(name, rec);
@@ -5398,17 +5409,20 @@ impl PvDatabase {
             }
             let read = pn.map(|pn| {
                 let mut visited = ProcStack::new();
-                let (raw, alarm, render) =
-                    db.read_link_value_soft_with_alarm(None, &pn, true, render, &mut visited);
-                let time = raw
-                    .as_ref()
-                    .and_then(|_| db.db_get_time_stamp_tag(&pn))
-                    .map(|(t, _)| t);
+                let mut time = None;
+                let (raw, alarm, render) = db.read_link_value_soft_with_alarm(
+                    None,
+                    &pn,
+                    true,
+                    render,
+                    &mut visited,
+                    Some(&mut time),
+                );
                 Box::new(NotifiedRead {
                     raw,
                     alarm,
                     render,
-                    time,
+                    time: time.map(|(t, _)| t),
                 })
             });
             // `doneCallback`: `callbackRequestProcessCallback(&cb, prec->prio,
@@ -5439,9 +5453,10 @@ impl PvDatabase {
     /// puts can be outstanding at once — unlike
     /// [`crate::server::record::ProcessAction::WriteDbLinkNotify`], which wires the completion
     /// straight to a single superseding async re-entry token and so allows
-    /// only one outstanding put per record. This is the seam C
-    /// `calcApp/src/sseqRecord.c` needs to run multiple `WAITn` put-callbacks
-    /// concurrently in flight (`processNextLink`).
+    /// only one outstanding put per record. The put is made under a hold of
+    /// the record taken here; a record whose puts keep an order makes them in
+    /// its cycle, with
+    /// [`crate::server::record::ProcessAction::WriteDbLinkCallback`].
     ///
     /// `record_name` is the source whose PUTF/alarm propagate into the
     /// target, `link_field` the OUT link it holds, `value` the value to
@@ -5458,11 +5473,6 @@ impl PvDatabase {
             let records = self.inner.records.read();
             records.get(record_name)?.clone()
         };
-        // sseq's WAITn puts run from its async machine while the record
-        // is still PACT — C `sseqRecord.c` issues `dbPutLink` in
-        // `processCallback` (:734/756/787) and commits the alarm only in
-        // `asyncFinish` (`recGblResetAlarms`, :471). The put therefore
-        // inherits the source's PENDING alarm.
         let (waitset, completion) = Self::new_put_notify();
         // Seed the cycle-guard with the source so a target linking back
         // does not re-process it, exactly as a top-level OUT-link write
@@ -5484,8 +5494,7 @@ impl PvDatabase {
             if let Some(parsed) = parsed {
                 // Through the put owner: C `dbPutLinkAsync` raises the source's
                 // LINK_ALARM/INVALID on a failed put exactly as the synchronous
-                // `dbPutLink` does (dbLink.c:467-469). `processCallback` reads
-                // no status: sseq's `asyncFinish` returns 0.
+                // `dbPutLink` does (dbLink.c:467-469).
                 let _ = self.write_out_link_value(
                     frame,
                     parsed,
@@ -5826,14 +5835,18 @@ impl PvDatabase {
     /// SIOL is looked at only then: every other cycle pays for the one `TSEL`
     /// read it always owed and nothing for a stamp it would discard. Takes
     /// other records' locks, so no data guard may be held.
+    ///
+    /// `value_time` is what a SIOL read that served the record's value left of
+    /// its time; without one the link is asked.
     fn read_sim_stamp(
         &self,
         rec: InFrame<'_>,
         siol: &crate::server::record::ParsedLink,
+        value_time: Option<Option<super::links::SourceTime>>,
         visited: &mut ProcStack,
     ) -> (super::TselStamp, SiolStamp) {
-        if Self::cycle_stamp_withheld_in(rec) {
-            return (super::TselStamp::Withheld, SiolStamp::Keep);
+        if let Some(withheld) = Self::withheld_stamp(rec) {
+            return (withheld, SiolStamp::Keep);
         }
         let (link, own_tse) = {
             let instance = rec.read();
@@ -5854,17 +5867,22 @@ impl PvDatabase {
         if tse != crate::server::record::EPICS_TIME_EVENT_DEVICE_TIME {
             return (tsel, SiolStamp::Keep);
         }
-        (tsel, self.siol_stamp(rec, siol))
+        (tsel, self.siol_stamp(rec, siol, value_time))
     }
 
     /// The SIOL half of `recGblGetTimeStampSimm` (`recGbl.c:332-346`). A SIOL
     /// that yields no stamp is errlogged here, with no guard held.
     #[inline(never)]
-    fn siol_stamp(&self, rec: InFrame<'_>, siol: &crate::server::record::ParsedLink) -> SiolStamp {
+    fn siol_stamp(
+        &self,
+        rec: InFrame<'_>,
+        siol: &crate::server::record::ParsedLink,
+        value_time: Option<Option<super::links::SourceTime>>,
+    ) -> SiolStamp {
         if crate::server::recgbl::simm::is_constant(siol) {
             return SiolStamp::Now;
         }
-        match self.db_get_time_stamp_tag(siol) {
+        match value_time.unwrap_or_else(|| self.db_get_time_stamp_tag(siol)) {
             Some((time, utag)) => SiolStamp::From(time, utag),
             None => {
                 let pvname = match siol {
@@ -5932,8 +5950,8 @@ impl PvDatabase {
     /// of the cycle stores TIME for it.
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn cycle_tsel(&self, rec: InFrame<'_>, visited: &mut ProcStack) -> super::TselStamp {
-        if Self::cycle_stamp_withheld_in(rec) {
-            return super::TselStamp::Withheld;
+        if let Some(withheld) = Self::withheld_stamp(rec) {
+            return withheld;
         }
         self.read_tsel(rec, visited)
     }
@@ -5948,13 +5966,31 @@ impl PvDatabase {
         self.cycle_tsel(rec, visited)
     }
 
-    /// Whether this pass's cycle stamp is withheld: always for an own-stamp
-    /// type, and for a [`CycleHooks::STAMP_REQUEST`] type unless the pass's
-    /// `process()` asked — which the asking consumes. The plan answers for
-    /// every type that never withholds, without the lock.
+    /// The stamp of a pass whose cycle stamp is withheld, `None` for every
+    /// other: always for an own-stamp type, and for a
+    /// [`CycleHooks::STAMP_REQUEST`] type unless the pass's `process()` asked
+    /// — which the asking consumes. The plan answers for every type that
+    /// never withholds, without the lock.
     #[cfg_attr(not(debug_assertions), inline(always))]
-    fn cycle_stamp_withheld_in(rec: InFrame<'_>) -> bool {
-        rec.process_plan().hooks.withholds_cycle_stamp() && !Self::stamp_requested(&mut rec.write())
+    fn withheld_stamp(rec: InFrame<'_>) -> Option<super::TselStamp> {
+        if !rec.process_plan().hooks.withholds_cycle_stamp() {
+            return None;
+        }
+        Self::unrequested_stamp(&mut rec.write())
+    }
+
+    /// [`crate::server::record::Record::own_time_stamp`]'s TIME for a pass
+    /// that did not ask, stored where a TSEL source's would be.
+    #[cold]
+    #[inline(never)]
+    fn unrequested_stamp(instance: &mut RecordInstance) -> Option<super::TselStamp> {
+        if Self::stamp_requested(instance) {
+            return None;
+        }
+        Some(match instance.record.own_time_stamp() {
+            Some(time) => super::TselStamp::Time(time, None),
+            None => super::TselStamp::Withheld,
+        })
     }
 
     #[cold]
@@ -6008,7 +6044,8 @@ impl PvDatabase {
             let short = crate::server::record::InputLinkRequest::As(
                 crate::server::record::LinkReadAs::Short,
             );
-            match self.db_try_get_link_requested(rec, "TSEL", &tsel_link.link, short, visited) {
+            match self.db_try_get_link_requested(rec, "TSEL", &tsel_link.link, short, visited, None)
+            {
                 LinkFetch::Value(val) => super::TselStamp::Tse(val.to_dbf_i16().unwrap_or(0)),
                 LinkFetch::Failed => super::TselStamp::Failed,
                 LinkFetch::NoData => super::TselStamp::None,
@@ -6606,6 +6643,11 @@ impl PvDatabase {
             }
             inp => inp,
         };
+        // C `readLocked` (`devAiSoft.c:54-63`) reads the source's time with the
+        // value and keeps it only if that read succeeded. The tag is dropped
+        // because `dbGetTimeStamp` passes NULL for it (`dbLink.c:413-416`); a
+        // `lnkCalc` INP has already copied its own tag in the read.
+        let mut inp_time = None;
         let (inp_value, inp_source_alarm) = match inp.as_ref() {
             Some(inp_parsed) => {
                 let request = inp_request.expect("INP request is asked with the link");
@@ -6615,6 +6657,7 @@ impl PvDatabase {
                     is_soft,
                     request.renders_at_source(),
                     visited,
+                    (is_soft && wants_source_time).then_some(&mut inp_time),
                 );
                 (
                     raw.and_then(|v| {
@@ -6626,21 +6669,7 @@ impl PvDatabase {
             None => (None, None),
         };
 
-        // C `readLocked` (`devAiSoft.c:54-63`): the same `dbLinkDoLocked` that
-        // read the value reads the source's timestamp, under the source's lock
-        // and gated on the read having succeeded — `if (!status && pvt->ptime)
-        // dbGetTimeStamp(pinp, pvt->ptime)`. The tag half is dropped because
-        // `dbGetTimeStamp` passes NULL for it (`dbLink.c:413-416`); a `lnkCalc`
-        // INP has already copied its own tag in the read.
-        let inp_source_time = if let Some(inp_parsed) = inp.as_ref()
-            && is_soft
-            && wants_source_time
-            && inp_value.is_some()
-        {
-            self.db_get_time_stamp_tag(inp_parsed).map(|(t, _)| t)
-        } else {
-            None
-        };
+        let inp_source_time = inp_value.as_ref().and(inp_time).map(|(t, _)| t);
 
         // epics-base PR #d0cf47c: single-INP MS-class link must also
         // propagate the source record's STAT/SEVR/AMSG just like the
@@ -7033,7 +7062,7 @@ impl PvDatabase {
                 ));
             }
             let active = !is_continuation
-                && if instance.is_processing() {
+                && if rec.unframed().is_processing(instance) {
                     true
                 } else {
                     // Not pact: reset lcnt (C `else { precord->lcnt = 0; }`
@@ -7291,7 +7320,7 @@ impl PvDatabase {
         if !PLAIN && is_continuation {
             cycle_end.resume();
             let instance = guard.hold();
-            resumed = instance.is_processing();
+            resumed = instance.holds_pact();
             no_sim_pact_exit = instance.pact_exit_without_release();
         } else {
             // C `dbGetLink(&precord->sdis, DBR_SHORT, &precord->disa, 0, 0)`
@@ -7340,6 +7369,7 @@ impl PvDatabase {
                             crate::server::record::LinkReadAs::Short,
                         ),
                         visited,
+                        None,
                     );
                     if matches!(fetch, crate::server::recgbl::simm::LinkFetch::Failed) {
                         sdis_status = Err(DbStatus::FAILED);
@@ -7480,7 +7510,7 @@ impl PvDatabase {
                 // `checkAlarms`, `monitor()` and `recGblFwdLink()` regardless of
                 // the -1.
                 cycle_status.io(Err(DbStatus::FAILED));
-                let (tsel, siol_stamp) = self.read_sim_stamp(rec, &siol, visited);
+                let (tsel, siol_stamp) = self.read_sim_stamp(rec, &siol, None, visited);
                 {
                     let mut instance = rec.write();
                     sim_process_tail(
@@ -7972,7 +8002,7 @@ impl PvDatabase {
                                 .device
                                 .take()
                                 .expect("the nested pass puts the device back");
-                            let pact = instance.is_processing();
+                            let pact = instance.holds_pact();
                             begun = if facts.device_held {
                                 let device_done = instance.device_done.clone();
                                 let done =
@@ -8839,7 +8869,11 @@ impl PvDatabase {
                     // source. `NoData` (constant DOL) writes nothing — the value field
                     // keeps what it holds, as in C where a swait DOL that is not a PV
                     // name never registers a recDynLink and so never delivers.
-                    if let Some(value) = self.read_link_unprocessed(rec, &link, false).0.value() {
+                    if let Some(value) = self
+                        .read_link_unprocessed(rec, &link, false, None)
+                        .0
+                        .value()
+                    {
                         out_time_fetched
                             .get_or_insert_with(Vec::new)
                             .push((value_field, dyn_link_element(value)));
@@ -10666,6 +10700,23 @@ impl PvDatabase {
                     }
                     answers.push(more);
                 }
+                ProcessAction::WriteDbLinkCallback {
+                    link_field,
+                    value,
+                    done,
+                } => {
+                    let done = done.wait_set();
+                    let (_, more) = self.write_db_link_action(
+                        rec,
+                        link_field,
+                        value,
+                        Some(done),
+                        visited,
+                        returned,
+                    );
+                    done.leave();
+                    answers.push(more);
+                }
                 ProcessAction::CancelReprocess => {
                     // C `callbackCancelDelayed` for `sseq` ABORT: advance the
                     // record's re-entry generation so any pending DLYn timer
@@ -11358,6 +11409,7 @@ impl PvDatabase {
         link: &crate::server::record::ParsedLink,
         render: bool,
         visited: &mut ProcStack,
+        time: super::links::TimeSlot<'_>,
     ) -> (
         crate::server::recgbl::simm::LinkFetch,
         Option<crate::server::record::record_instance::SourceRender>,
@@ -11369,7 +11421,7 @@ impl PvDatabase {
         {
             return (crate::server::recgbl::simm::LinkFetch::Failed, None);
         }
-        self.read_link_unprocessed(reader, link, render)
+        self.read_link_unprocessed(reader, link, render, time)
     }
 
     /// [`Self::db_try_get_link_rendered`] without the `PP` step, for swait's
@@ -11380,6 +11432,7 @@ impl PvDatabase {
         reader: InFrame<'_>,
         link: &crate::server::record::ParsedLink,
         render: bool,
+        time: super::links::TimeSlot<'_>,
     ) -> (
         crate::server::recgbl::simm::LinkFetch,
         Option<crate::server::record::record_instance::SourceRender>,
@@ -11393,7 +11446,7 @@ impl PvDatabase {
             return (crate::server::recgbl::simm::LinkFetch::NoData, None);
         }
         let (fetch, alarm, render) =
-            self.read_link_with_alarm(Some(reader.unframed()), link, render);
+            self.read_link_with_alarm(Some(reader.unframed()), link, render, time);
         self.inherit_link_severity(reader, link, alarm);
         (fetch, render)
     }
@@ -11440,7 +11493,7 @@ impl PvDatabase {
         visited: &mut ProcStack,
     ) -> crate::server::recgbl::simm::LinkFetch {
         let request = reader.read().record.input_link_request(link_field);
-        self.db_get_link_requested(reader, link_field, link, request, visited)
+        self.db_get_link_requested(reader, link_field, link, request, visited, None)
     }
 
     /// [`Self::db_get_link_in`] at a `dbrType` the caller fixes, for the links
@@ -11454,8 +11507,10 @@ impl PvDatabase {
         link: &crate::server::record::ParsedLink,
         request: crate::server::record::InputLinkRequest,
         visited: &mut ProcStack,
+        time: super::links::TimeSlot<'_>,
     ) -> crate::server::recgbl::simm::LinkFetch {
-        let fetch = self.db_try_get_link_requested(reader, link_field, link, request, visited);
+        let fetch =
+            self.db_try_get_link_requested(reader, link_field, link, request, visited, time);
         if matches!(fetch, crate::server::recgbl::simm::LinkFetch::Failed) {
             self.db_get_link_failed(reader, link_field, link);
         }
@@ -11471,9 +11526,10 @@ impl PvDatabase {
         link: &crate::server::record::ParsedLink,
         request: crate::server::record::InputLinkRequest,
         visited: &mut ProcStack,
+        time: super::links::TimeSlot<'_>,
     ) -> crate::server::recgbl::simm::LinkFetch {
         let (mut fetch, render) =
-            self.db_try_get_link_rendered(reader, link, request.renders_at_source(), visited);
+            self.db_try_get_link_rendered(reader, link, request.renders_at_source(), visited, time);
         self.convert_link_fetch_as(
             Reader::Frame(reader),
             link_field,
@@ -11683,6 +11739,7 @@ impl PvDatabase {
             link,
             target,
             request.renders_at_source(),
+            None,
         );
         let link = target.map_or(super::links::ReadLink::Unresolved(link), |at| {
             super::links::ReadLink::Resolved(link, at.route)
@@ -11867,7 +11924,7 @@ impl PvDatabase {
         } else {
             rec.read().record.input_link_request("SIML")
         };
-        let fetch = self.db_try_get_link_requested(rec, "SIML", siml, request, visited);
+        let fetch = self.db_try_get_link_requested(rec, "SIML", siml, request, visited, None);
         let failed = matches!(fetch, LinkFetch::Failed);
         match fetch {
             LinkFetch::Value(v) => {
@@ -12423,7 +12480,7 @@ impl PvDatabase {
         // and the cached SIML parse, nothing else.
         {
             let instance = guard.hold();
-            let pact_held = instance.is_processing();
+            let pact_held = instance.holds_pact();
             if instance.common.sscn.is_unset()
                 && instance
                     .record
@@ -12474,11 +12531,11 @@ impl PvDatabase {
             // continuation reach this point with the flag set. A fresh cycle
             // reads `false`; so does a `pact=FALSE` delayed re-trigger that does
             // NOT own PACT (e.g. the bo HIGH one-shot, which re-enters via the
-            // same token mechanism but returned `Complete`). So `is_processing()`
+            // same token mechanism but returned `Complete`). So `holds_pact()`
             // is the faithful analog of `prec->pact` — finer than "re-entered via
             // a token" (`is_continuation`), which conflates the PACT-owning
             // continuation with the pact=FALSE re-trigger.
-            let pact_held = instance.is_processing();
+            let pact_held = instance.holds_pact();
             // The two links as C holds them: `prec->siml` / `prec->siol` are
             // `DBLINK`s that `dbInitLink` parsed once and a put re-parses, so
             // `recGblGetSimm` and `readValue`/`writeValue` read a parse, never
@@ -12873,7 +12930,16 @@ impl PvDatabase {
             // failure. Converted to the record's declared request: stringin
             // reads SIOL with `DBR_STRING` (`stringinRecord.c:208`), lsi via
             // `dbGetLinkLS` (`lsiRecord.c:244`).
-            let fetch = self.db_get_link_in(rec, "SIOL", &siol_link, visited);
+            let request = rec.read().record.input_link_request("SIOL");
+            let mut siol_time = None;
+            let fetch = self.db_get_link_requested(
+                rec,
+                "SIOL",
+                &siol_link,
+                request,
+                visited,
+                Some(&mut siol_time),
+            );
             // The read itself raised C's `setLinkAlarm` (dbLink.c:319 ->
             // `recGblSetSevrMsg(LINK_ALARM, INVALID_ALARM, "field SIOL")`) on a
             // FAILED fetch. For a base record that is AFTER the SIMM_ALARM
@@ -12884,7 +12950,8 @@ impl PvDatabase {
             // The tail's `recGblGetTimeStampSimm` owes its TSEL read here, after
             // the SIOL read that stands in for the device read and before the
             // guard the store runs under.
-            let (tsel, siol_stamp) = self.read_sim_stamp(rec, &siol_link, visited);
+            let (tsel, siol_stamp) =
+                self.read_sim_stamp(rec, &siol_link, fetch.is_ok().then_some(siol_time), visited);
             let mut instance = rec.write();
 
             // C's SIOL read buffer is `&prec->sval` on every scalar SIML/SIOL
@@ -14157,7 +14224,7 @@ mod input_link_texts_tests {
             texts
                 .link_at(Some(1), &instance, "INPB")
                 .map(|l| pvname(&l)),
-            Some("SRC:ONE".to_string()),
+            Some("SRC:ONE.VAL".to_string()),
             "slot 1 is INPB, and an unread list must not answer it itself"
         );
         assert!(texts.link_at(Some(0), &instance, "INPA").is_none());
@@ -14176,7 +14243,7 @@ mod input_link_texts_tests {
             texts
                 .link_at(Some(1), &instance, "INPB")
                 .map(|l| pvname(&l)),
-            Some("SRC:ONE".to_string())
+            Some("SRC:ONE.VAL".to_string())
         );
         assert!(!texts.is_set(0), "INPA is unwired");
         assert!(!texts.is_set(links.len() - 1), "the last is too");
@@ -14237,12 +14304,12 @@ mod input_link_texts_tests {
             texts
                 .link_at(Some(1), &instance, "INPB")
                 .map(|l| pvname(&l)),
-            Some("SRC:TWO".to_string()),
+            Some("SRC:TWO.VAL".to_string()),
             "a stale cache entry is not handed out"
         );
         assert_eq!(
             parse(&mut instance).map(|l| pvname(&l)),
-            Some("SRC:TWO".to_string())
+            Some("SRC:TWO.VAL".to_string())
         );
         put(&mut instance, "");
         assert!(
@@ -14304,6 +14371,7 @@ fn runs_in_link_stage(a: &crate::server::record::ProcessAction) -> bool {
         crate::server::record::ProcessAction::WriteDbLink { .. }
             | crate::server::record::ProcessAction::WriteDbLinkOrReturn { .. }
             | crate::server::record::ProcessAction::WriteDbLinkNotify { .. }
+            | crate::server::record::ProcessAction::WriteDbLinkCallback { .. }
             | crate::server::record::ProcessAction::GetLink { .. }
             | crate::server::record::ProcessAction::ReadDbLink { .. }
             | crate::server::record::ProcessAction::PutInLinkStage { .. }

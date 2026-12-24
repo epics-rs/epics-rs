@@ -2153,6 +2153,34 @@ impl std::fmt::Debug for AfterGate {
     }
 }
 
+/// What answers a [`ProcessAction::WriteDbLinkCallback`]: the receiver made
+/// with it fires at the put's completion, and errs if the put is never made.
+#[derive(Clone)]
+pub struct LinkPutCallback(std::sync::Arc<crate::server::record::NotifyWaitSet>);
+
+impl LinkPutCallback {
+    pub fn new() -> (Self, crate::runtime::sync::oneshot::Receiver<()>) {
+        let (set, completion) = crate::server::database::PvDatabase::new_put_notify();
+        (Self(set), completion)
+    }
+
+    pub(crate) fn wait_set(&self) -> &std::sync::Arc<crate::server::record::NotifyWaitSet> {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for LinkPutCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LinkPutCallback")
+    }
+}
+
+impl PartialEq for LinkPutCallback {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// Side-effect actions that a record requests from the processing framework.
 ///
 /// Records return these from `process()` via `ProcessOutcome::actions`.
@@ -2332,6 +2360,15 @@ pub enum ProcessAction {
     WriteDbLinkNotify {
         link_field: &'static str,
         value: EpicsValue,
+    },
+
+    /// C `dbCaPutLinkCallback`: a [`Self::WriteDbLink`] whose completion
+    /// answers `done`, for a record that has several such puts outstanding
+    /// at once (sseq's `WAITn`). The record is not re-entered by it.
+    WriteDbLinkCallback {
+        link_field: &'static str,
+        value: EpicsValue,
+        done: LinkPutCallback,
     },
 
     /// (Re)arm this record's monitor watchdog — C `histogramRecord.c::wdogInit`
@@ -2660,7 +2697,8 @@ impl CycleHooks {
     /// [`Record::take_time_stamp_request`]: outside [`Self::ALL`], declared by
     /// a type whose C `process()` calls `recGblGetTimeStamp` only on some
     /// passes (`mcaRecord.c:762`, `:811`). The cycle stamps such a pass only
-    /// when its `process()` asked, and reads no `TSEL` otherwise.
+    /// when its `process()` asked, and reads no `TSEL` otherwise;
+    /// [`Record::own_time_stamp`] is the TIME such a pass has all the same.
     pub const STAMP_REQUEST: Self = Self(8192);
     /// [`Record::monitor_resets_alarms`]: outside [`Self::ALL`], declared by a
     /// type whose C `monitor()` calls `recGblResetAlarms` only on some cycles
@@ -3215,13 +3253,10 @@ pub struct ProcessContext {
     pub tse: i16,
     /// `dbCommon.time` — the record's current resolved time stamp at the
     /// start of this cycle (the previous cycle's stamp, or `UNIX_EPOCH`
-    /// before the first process). Device support that has to format the
-    /// record's time during `read()` — the std module's `devTimeOfDay.c`
-    /// `recGblGetTimeStamp(psi)` call, which runs *before* the framework's
-    /// per-cycle timestamp application — resolves the stamp with
-    /// [`crate::server::recgbl::get_time_stamp`]`(tse, time)`. The `time`
-    /// member is the device-provided value that helper returns verbatim on
-    /// the `TSE == epicsTimeEventDeviceTime (-2)` branch.
+    /// before the first process). Device support that needs this cycle's
+    /// stamp during its read takes it from
+    /// [`HeldInstance::time_stamp`](crate::server::database::HeldInstance::time_stamp):
+    /// TSEL, which this and `tse` leave out, comes first.
     pub time: crate::types::WallTime,
     /// The soft-channel dset the record was bound to at iocInit
     /// ([`crate::server::device_support::Dtyp::soft`]), not the current DTYP
@@ -5656,6 +5691,15 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     /// `prec->time` (mcaRecord.c:762-764 RTIM, :811-814 STIM).
     fn time_stamped(&mut self, _time: crate::types::WallTime) {}
 
+    /// The TIME a [`CycleHooks::STAMP_REQUEST`] type stores itself on a pass
+    /// that completes and whose [`Self::take_time_stamp_request`] answered
+    /// `false`: C's `epicsTimeFromTime_t(&prec->time, time(0))` in place of
+    /// `recGblGetTimeStamp` (timestampRecord.c:90-91). TSEL is not read, UTAG
+    /// stays, and the time comes back through [`Self::time_stamped`].
+    fn own_time_stamp(&mut self) -> Option<crate::types::WallTime> {
+        None
+    }
+
     /// Whether this record type's support reads SIML through the `recGbl`
     /// simulation helpers (`recGblGetSimm`/`recGblInitSimm`, and therefore
     /// `recGblSaveSimm`/`recGblCheckSimm`) rather than a bare `dbGetLink`.
@@ -6999,8 +7043,9 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     /// [`CycleHooks::PROCESS_ENTRY`].
     fn process_entry(&mut self) {}
 
-    /// Called by the framework once for every [`ProcessAction::WriteDbLink`]
-    /// and [`ProcessAction::WriteDbLinkNotify`] this record emitted, reporting
+    /// Called by the framework once for every [`ProcessAction::WriteDbLink`],
+    /// [`ProcessAction::WriteDbLinkNotify`] and
+    /// [`ProcessAction::WriteDbLinkCallback`] this record emitted, reporting
     /// the value it carried and the put's
     /// status — the port's stand-in for the `dbPutLink` return C reads
     /// inline. `dpvt` is the record's, for a device support whose put decides
@@ -7494,12 +7539,18 @@ fn put_string_array_row<R: Record + ?Sized>(
         };
         return Ok(Ok(Converted::Stored(value)));
     }
-    // A scalar-held destination has `no_elements` 1, so `dbPut` clamps the
-    // request to its first element (`dbAccess.c:1359`) and converts only that.
-    let first = match texts {
-        [first, ..] if !record.field_stores_array(field) => Some(first),
-        _ => None,
+    // `dbPut` clamps the request to `no_elements` ahead of the converter
+    // (`dbAccess.c:1359`), so text past what the field holds cannot refuse it.
+    let scalar = !record.field_stores_array(field);
+    let held = if scalar {
+        1
+    } else {
+        record
+            .dbaddr_count(field)
+            .map_or(usize::MAX, |n| n as usize)
     };
+    let texts = &texts[..texts.len().min(held)];
+    let first = texts.first().filter(|_| scalar);
     if target == DbFieldType::Enum {
         // `putStringEnum` takes a field of one element (`dbConvert.c:1157`).
         let first = first.ok_or_else(|| {
@@ -7517,6 +7568,7 @@ fn put_string_array_row<R: Record + ?Sized>(
                 }
                 EpicsValue::StringArray(a) => EpicsValue::StringArray(
                     a.iter()
+                        .take(held)
                         .map(|s| cap_string_to_field_size(record, field, s.clone()))
                         .collect::<Vec<_>>()
                         .into(),
@@ -7612,16 +7664,9 @@ fn coerce_put_value_in_row<R: Record + ?Sized>(
     value: EpicsValue,
     row: PutRow,
 ) -> CaResult<Converted> {
-    // The ARRAY row first, so both counts of the SAME C routine have one owner:
-    // a scalar `String` and a `StringArray` into an array destination are both
-    // `dbPutConvertRoutine[DBR_STRING][target]` over `nRequest` elements
-    // (`dbAccess.c:1350` takes that arm for every `special(SPC_DBADDR)` field,
-    // whatever the count). Menu/DTYP/enum fields are never array destinations,
-    // so nothing below is shadowed.
-    let value = match put_string_array_row(record, field, target, value, row)? {
-        Ok(converted) => return Ok(converted),
-        Err(value) => value,
-    };
+    // The field's own type picks the converter before the count does. A menu
+    // and a device field have one rule in both of C's tables (`putStringMenu`
+    // is `cvt_st_menu`), so they are asked first, whatever `row` says.
     if let EpicsValue::String(s) = &value {
         // A DBF_DEVICE field validates against the record type's FULL device
         // menu — static `device()` lines PLUS runtime-contributed device
@@ -7646,6 +7691,12 @@ fn coerce_put_value_in_row<R: Record + ?Sized>(
             return super::resolve_menu_field_string(field, choices, target, &s.as_str_lossy())
                 .map(Converted::Stored);
         }
+    }
+    let value = match put_string_array_row(record, field, target, value, row)? {
+        Ok(converted) => return Ok(converted),
+        Err(value) => value,
+    };
+    if let EpicsValue::String(s) = &value {
         if target == DbFieldType::Enum {
             return super::resolve_enum_state_string(field, record, s).map(Converted::Stored);
         }
@@ -7691,7 +7742,18 @@ fn coerce_put_value_in_row<R: Record + ?Sized>(
             return Ok(Converted::Stored(rendered));
         }
     }
-    Ok(Converted::Stored(value.into_type(target)))
+    put_convert(value, target).map(Converted::Stored)
+}
+
+/// The `dbPutConvertRoutine` rows no field has a say in. `putCharString` writes
+/// one number per element, where [`EpicsValue::into_type`] reads a CHAR array as
+/// one text.
+#[inline]
+pub(crate) fn put_convert(value: EpicsValue, target: DbFieldType) -> CaResult<EpicsValue> {
+    if target == DbFieldType::String && matches!(value, EpicsValue::CharArray(_)) {
+        return value.get_convert(target);
+    }
+    Ok(value.into_type(target))
 }
 
 /// C's `prset->get_precision` answer for a **`DBF_STRING`** destination — the

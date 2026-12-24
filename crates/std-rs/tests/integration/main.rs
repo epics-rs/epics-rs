@@ -45,6 +45,7 @@ mod time_of_day_device;
 mod time_of_day_dtyp_menu;
 mod timestamp_cycle_posts_val_and_rval_alone;
 mod timestamp_monitor_gate;
+mod timestamp_says_its_own_time;
 mod timestamp_tests;
 mod tod_linconv_moves_eoff_to_egul;
 

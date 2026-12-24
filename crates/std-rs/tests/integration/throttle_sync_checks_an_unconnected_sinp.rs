@@ -16,13 +16,15 @@ use crate::common::serve;
 const EXT_NC: i16 = 0;
 const EXT_OK: i16 = 1;
 
-/// A CA link set whose links read 7, connected or not as `up` says.
-struct Ca {
+const SINPS: [&str; 2] = ["R:X CA", r#"{pva:"X"}"#];
+
+/// A link set whose links read 7, connected or not as `up` says.
+struct Remote {
     up: bool,
 }
 
 #[epics_base_rs::async_trait]
-impl LinkSet for Ca {
+impl LinkSet for Remote {
     fn is_connected(&self, _: LinkRef<'_>) -> bool {
         self.up
     }
@@ -44,22 +46,26 @@ async fn put(db: &PvDatabase, field: &str, value: EpicsValue) {
         .unwrap();
 }
 
-/// Re-points SINP at a CA link, so SIV reads `Ext PV NC` until the 0.5 s
+/// Re-points SINP at `sinp`, so SIV reads `Ext PV NC` until the 0.5 s
 /// recheck, then puts SYNC=Process inside that window.
-async fn sync_from_a_fresh_ca_sinp(up: bool) -> (Arc<PvDatabase>, ScanOwner) {
+async fn sync_from_a_fresh_sinp(sinp: &str, up: bool) -> (Arc<PvDatabase>, ScanOwner) {
     std_rs::register_std_dbd();
     let (db, scan) = serve(
         IocBuilder::new()
             .register_record_type("throttle", || Box::new(std_rs::ThrottleRecord::default()))
             .register_link_type("ca", move |db| async move {
-                db.register_link_set("ca", Arc::new(Ca { up })).await;
+                db.register_link_set("ca", Arc::new(Remote { up })).await;
+                Vec::new()
+            })
+            .register_link_type("pva", move |db| async move {
+                db.register_link_set("pva", Arc::new(Remote { up })).await;
                 Vec::new()
             })
             .db_string("record(throttle, \"T\") {}\n", &HashMap::new())
             .unwrap(),
     )
     .await;
-    put(&db, "SINP", EpicsValue::String("R:X CA".into())).await;
+    put(&db, "SINP", EpicsValue::String(sinp.into())).await;
     assert_eq!(get(&db, "T.SIV") as i16, EXT_NC);
     put(&db, "SYNC", EpicsValue::Short(1)).await;
     (db, scan)
@@ -67,14 +73,18 @@ async fn sync_from_a_fresh_ca_sinp(up: bool) -> (Arc<PvDatabase>, ScanOwner) {
 
 #[tokio::test]
 async fn a_sync_connects_an_ext_nc_sinp_and_reads_it() {
-    let (db, _scan) = sync_from_a_fresh_ca_sinp(true).await;
-    assert_eq!(get(&db, "T.SIV") as i16, EXT_OK);
-    assert_eq!(get(&db, "T"), 7.0);
+    for sinp in SINPS {
+        let (db, _scan) = sync_from_a_fresh_sinp(sinp, true).await;
+        assert_eq!(get(&db, "T.SIV") as i16, EXT_OK, "{sinp}");
+        assert_eq!(get(&db, "T"), 7.0, "{sinp}");
+    }
 }
 
 #[tokio::test]
 async fn a_sync_leaves_a_still_down_sinp_unread() {
-    let (db, _scan) = sync_from_a_fresh_ca_sinp(false).await;
-    assert_eq!(get(&db, "T.SIV") as i16, EXT_NC);
-    assert_eq!(get(&db, "T"), 0.0);
+    for sinp in SINPS {
+        let (db, _scan) = sync_from_a_fresh_sinp(sinp, false).await;
+        assert_eq!(get(&db, "T.SIV") as i16, EXT_NC, "{sinp}");
+        assert_eq!(get(&db, "T"), 0.0, "{sinp}");
+    }
 }

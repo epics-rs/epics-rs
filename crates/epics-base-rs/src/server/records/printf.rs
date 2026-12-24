@@ -103,6 +103,9 @@ impl Default for PrintfRecord {
     }
 }
 
+/// The most SIZV can be once the record is initialised.
+const MAX_SIZV: u16 = 0x7fff;
+
 /// One step of a compiled FMT.
 enum FmtOp {
     /// `fmt[start..end]` copied verbatim: literal text or the `%` of `%%`.
@@ -386,20 +389,7 @@ impl PrintfRecord {
             d.star_width = true;
             i += 1;
         } else {
-            let mut w = 0usize;
-            let mut any = false;
-            while let Some(c) = bytes.get(i) {
-                if c.is_ascii_digit() {
-                    w = w * 10 + (c - b'0') as usize;
-                    any = true;
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            if any {
-                d.width = Some(w);
-            }
+            d.width = parse_number(bytes, &mut i);
         }
         // Precision.
         if bytes.get(i) == Some(&b'.') {
@@ -408,16 +398,7 @@ impl PrintfRecord {
                 d.star_prec = true;
                 i += 1;
             } else {
-                let mut p = 0usize;
-                while let Some(c) = bytes.get(i) {
-                    if c.is_ascii_digit() {
-                        p = p * 10 + (c - b'0') as usize;
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                d.precision = Some(p);
+                d.precision = Some(parse_number(bytes, &mut i).unwrap_or(0));
             }
         }
         // Length modifiers: h, hh, l, ll.
@@ -476,6 +457,7 @@ impl PrintfRecord {
         let result = out;
         let bytes = self.fmt.as_bytes();
         let mut inp_idx = 0usize;
+        let max = (self.sizv as usize).saturating_sub(1);
 
         // Consume the next input link slot, advancing the cursor (C
         // `linkn++`). Returns the value only when the slot is in range
@@ -493,6 +475,10 @@ impl PrintfRecord {
         };
 
         for op in &self.prog {
+            // C's `while (vspace > 0 && ...)` (`printfRecord.c:77`).
+            if result.len() >= max {
+                break;
+            }
             let (d, then) = match op {
                 FmtOp::Text(start, end) => {
                     result.extend_from_slice(&bytes[*start..*end]);
@@ -582,6 +568,8 @@ impl PrintfRecord {
             // Every conversion appends its text, then pads what it appended.
             // `write!` into a `String` cannot fail.
             let start = result.len();
+            let room = max - start;
+            let mut left_out = 0;
             // C ignores the `0` flag for an integer conversion given a
             // precision, and for a non-finite float.
             let mut zero_pad = d.zero_pad;
@@ -602,7 +590,8 @@ impl PrintfRecord {
                     }
                     let digits = result.len();
                     let _ = write!(result, "{}", v.unsigned_abs());
-                    zero_pad &= int_precision(result, digits, precision);
+                    left_out = int_precision(result, digits, precision, room);
+                    zero_pad &= precision == usize::MAX;
                     push_sign(result, start, d.sign);
                 }
                 b'u' | b'o' | b'x' | b'X' => {
@@ -613,7 +602,8 @@ impl PrintfRecord {
                         b'x' => write!(result, "{v:x}"),
                         _ => write!(result, "{v:X}"),
                     };
-                    zero_pad &= int_precision(result, start, precision);
+                    left_out = int_precision(result, start, precision, room);
+                    zero_pad &= precision == usize::MAX;
                     if d.alt_form {
                         match d.conv {
                             b'o' if result.get(start) != Some(&b'0') => result.insert(start, b'0'),
@@ -625,9 +615,15 @@ impl PrintfRecord {
                 }
                 b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => {
                     let v = arg.to_f64().unwrap_or(0.0);
+                    // Past MAX_SIZV a double's digits are zeros VAL never
+                    // shows, and only `%g` without `#` drops them.
+                    let shown = conv_prec.min(usize::from(MAX_SIZV));
                     result.extend_from_slice(
-                        format_float_conv(d.conv, v, conv_prec, d.alt_form).as_bytes(),
+                        format_float_conv(d.conv, v, shown, d.alt_form).as_bytes(),
                     );
+                    if v.is_finite() && (d.alt_form || !matches!(d.conv, b'g' | b'G')) {
+                        left_out = conv_prec - shown;
+                    }
                     push_sign(result, start, d.sign);
                     zero_pad &= v.is_finite();
                 }
@@ -654,11 +650,11 @@ impl PrintfRecord {
                 _ => pad = false,
             }
             if pad {
-                pad_tail(result, start, width, left_align, zero_pad);
+                let width = width.saturating_sub(left_out);
+                pad_tail(result, start, width, left_align, zero_pad, room);
             }
         }
 
-        let max = (self.sizv as usize).saturating_sub(1);
         result.truncate(max);
     }
 
@@ -686,22 +682,36 @@ impl PrintfRecord {
     }
 }
 
+/// The decimal number at `bytes[*i..]`, at most the largest `int`, which C
+/// keeps it in.
+fn parse_number(bytes: &[u8], i: &mut usize) -> Option<usize> {
+    let mut n = None;
+    while let Some(c) = bytes.get(*i).filter(|c| c.is_ascii_digit()) {
+        let next = n
+            .unwrap_or(0usize)
+            .saturating_mul(10)
+            .saturating_add(usize::from(c - b'0'));
+        n = Some(next.min(i32::MAX as usize));
+        *i += 1;
+    }
+    n
+}
+
 /// C's integer precision on the digits at `out[digits..]`: at least
 /// `precision` of them, and none at all for a zero value at precision 0.
-/// Returns whether the `0` flag still applies, which it does only without a
-/// precision.
+/// Returns how many zeros it left out because VAL has only `room` for them.
 #[inline]
-fn int_precision(out: &mut Vec<u8>, digits: usize, precision: usize) -> bool {
+fn int_precision(out: &mut Vec<u8>, digits: usize, precision: usize, room: usize) -> usize {
     if precision == usize::MAX {
-        return true;
+        return 0;
     }
     if precision == 0 && out[digits..] == *b"0" {
         out.truncate(digits);
     }
-    for _ in out.len() - digits..precision {
-        out.insert(digits, b'0');
-    }
-    false
+    let zeros = precision.saturating_sub(out.len() - digits);
+    let shown = zeros.min(room);
+    out.splice(digits..digits, std::iter::repeat_n(b'0', shown));
+    zeros - shown
 }
 
 /// Give a signed conversion's non-negative text the sign its `+`/` ` flag asks
@@ -715,27 +725,36 @@ fn push_sign(out: &mut Vec<u8>, start: usize, sign: Option<u8>) {
 }
 
 /// Pad `out[start..]` — the text one conversion just appended — to `width`
-/// characters: spaces after it when left-aligned, zeros between the sign and
-/// the digits when zero-filled, spaces before it otherwise.
-fn pad_tail(out: &mut Vec<u8>, start: usize, width: usize, left_align: bool, zero_pad: bool) {
-    let len = out.len() - start;
-    if width <= len {
+/// characters, as far as VAL has `room` to show them: spaces after it when
+/// left-aligned, zeros between the sign or `0x` and the digits when
+/// zero-filled, spaces before it otherwise.
+fn pad_tail(
+    out: &mut Vec<u8>,
+    start: usize,
+    width: usize,
+    left_align: bool,
+    zero_pad: bool,
+    room: usize,
+) {
+    let fill = width.saturating_sub(out.len() - start).min(room);
+    if fill == 0 {
         return;
     }
-    let fill = width - len;
     if left_align {
-        out.extend(std::iter::repeat_n(b' ', fill));
+        out.resize(out.len() + fill, b' ');
         return;
     }
     let (at, ch) = if zero_pad {
-        let signed = matches!(out.get(start), Some(b'-' | b'+' | b' '));
-        (start + usize::from(signed), b'0')
+        let head = match out[start..] {
+            [b'-' | b'+' | b' ', ..] => 1,
+            [b'0', b'x' | b'X', ..] => 2,
+            _ => 0,
+        };
+        (start + head, b'0')
     } else {
         (start, b' ')
     };
-    for _ in 0..fill {
-        out.insert(at, ch);
-    }
+    out.splice(at..at, std::iter::repeat_n(ch, fill));
 }
 
 impl PrintfRecord {
@@ -950,7 +969,7 @@ impl Record for PrintfRecord {
     /// C `printfRecord.c:335-344`: SIZV clamps to [16, 0x7fff].
     fn init_record(&mut self, pass: u8) -> CaResult<()> {
         if pass == 0 {
-            self.sizv = self.sizv.clamp(16, 0x7fff);
+            self.sizv = self.sizv.clamp(16, MAX_SIZV);
             // C callocs VAL here, with `len = 0`.
             self.val = LongStringVal::default();
         }
@@ -2108,5 +2127,110 @@ mod tests {
         rec.set_input(0, EpicsValue::Double(3.0));
         rec.process().unwrap();
         assert_eq!(val(&rec), "v=3");
+    }
+
+    /// VAL at SIZV 16, which shows 15 characters, for each (FMT, INP0, VAL);
+    /// the values are what softIoc R7.0.10-146-g8f5015b66 prints.
+    fn assert_prints(cases: &[(&str, EpicsValue, &str)]) {
+        for (fmt, input, want) in cases {
+            let mut rec = rec_with(fmt);
+            rec.sizv = 16;
+            rec.set_input(0, input.clone());
+            rec.process().unwrap();
+            assert_eq!(val(&rec), *want, "{fmt} of {input:?}");
+        }
+    }
+
+    #[test]
+    fn a_width_or_precision_past_val_fills_it_and_no_more() {
+        let long = |fmt, want| (fmt, EpicsValue::Long(42), want);
+        let neg = |fmt, want| (fmt, EpicsValue::Long(-42), want);
+        let text = |fmt, want| (fmt, EpicsValue::String("abc".into()), want);
+        assert_prints(&[
+            long("%14d", "            42"),
+            long("%15d", "             42"),
+            long("%16d", "              4"),
+            long("%17d", "               "),
+            long("%-16d", "42             "),
+            long("%015d", "000000000000042"),
+            long("%016d", "000000000000004"),
+            neg("%016d", "-00000000000004"),
+            long("%.15d", "000000000000042"),
+            long("%.16d", "000000000000004"),
+            neg("%.15d", "-00000000000004"),
+            long("%#.14x", "0x0000000000002"),
+            long("12345678901234%5d", "12345678901234 "),
+            long("123456789012345%5d", "123456789012345"),
+            long("%2000000000d", "               "),
+            long("%-2000000000d", "42             "),
+            text("%2000000000.2s", "               "),
+        ]);
+    }
+
+    /// The blanks before the zeros are counted from the whole conversion, the
+    /// zeros VAL has no room for among it.
+    #[test]
+    fn a_precision_past_val_still_counts_against_the_width() {
+        let long = |fmt, want| (fmt, EpicsValue::Long(42), want);
+        assert_prints(&[
+            long("%17.15d", "  0000000000000"),
+            long("%30.17d", "             00"),
+            long("%32.17d", "               "),
+            long("ab%60.50d", "ab          000"),
+            long("%100000.99990d", "          00000"),
+            long("%100000.99998d", "  0000000000000"),
+            long("%99999.99999d", "000000000000000"),
+        ]);
+    }
+
+    /// Not softIoc's values: its `epicsSnprintf` fails there and VAL is cut.
+    #[test]
+    fn a_width_or_precision_past_the_largest_int_reads_as_the_largest() {
+        let long = |fmt, want| (fmt, EpicsValue::Long(42), want);
+        assert_prints(&[
+            long("%99999999999999999999d", "               "),
+            long("%-99999999999999999999d", "42             "),
+            long("%.99999999999999999999d", "000000000000000"),
+        ]);
+    }
+
+    #[test]
+    fn a_float_precision_past_what_format_takes_prints_the_same_digits() {
+        let half = |fmt, want| (fmt, EpicsValue::Double(0.5), want);
+        let neg = |fmt, want| (fmt, EpicsValue::Double(-0.5), want);
+        let inf = |fmt, want| (fmt, EpicsValue::Double(f64::INFINITY), want);
+        assert_prints(&[
+            half("%.32767f", "0.5000000000000"),
+            half("%.32768f", "0.5000000000000"),
+            half("%.65535f", "0.5000000000000"),
+            half("%.65536f", "0.5000000000000"),
+            half("%99999.99999f", "0.5000000000000"),
+            half("%100005.99999f", "    0.500000000"),
+            neg("%100005.99999f", "   -0.500000000"),
+            half("%.65536e", "5.0000000000000"),
+            half("%.65535g", "0.5"),
+            half("%.99999g", "0.5"),
+            half("%20.99999g", "               "),
+            half("%#.99999g", "0.5000000000000"),
+            half("%#100005.99998g", "     0.50000000"),
+            inf("%.99999f", "inf"),
+            inf("%20.99999f", "               "),
+        ]);
+    }
+
+    #[test]
+    fn zeros_fill_a_hex_conversion_after_its_0x() {
+        let long = |fmt, want| (fmt, EpicsValue::Long(15), want);
+        assert_prints(&[
+            long("%#08x", "0x00000f"),
+            long("%#010X", "0X0000000F"),
+            long("%#04x", "0x0f"),
+            long("%#03x", "0xf"),
+            long("%#8x", "     0xf"),
+            long("%#-8x", "0xf     "),
+            long("%#018x", "0x0000000000000"),
+            long("%#08o", "00000017"),
+            ("%#08x", EpicsValue::Long(0), "00000000"),
+        ]);
     }
 }

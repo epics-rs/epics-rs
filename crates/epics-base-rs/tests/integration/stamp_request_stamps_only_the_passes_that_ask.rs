@@ -2,9 +2,11 @@
 //! `process()` asked, as C mca calls `recGblGetTimeStamp` only at
 //! `mcaRecord.c:762` and `:811`. A pass that does not ask keeps TIME and reads
 //! no TSEL; a pass that asks and then waits with PACT is stamped before the
-//! `return(0)`.
+//! `return(0)`. A pass that does not ask may have a TIME of its own, C
+//! timestamp's `time(0)` for a TSE of -2 (timestampRecord.c:90-91).
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use epics_base_rs::error::CaResult;
@@ -18,6 +20,8 @@ static FIELDS: &[FieldDesc] = &[FieldDesc::new("VAL", DbFieldType::Double, false
 /// Whether the next `process()` asks for a stamp, and whether it then waits.
 static ASK: AtomicBool = AtomicBool::new(false);
 static WAIT: AtomicBool = AtomicBool::new(false);
+/// The TIME a pass that does not ask stores itself.
+static OWN: Mutex<Option<WallTime>> = Mutex::new(None);
 
 #[derive(Default)]
 struct OwnStamp {
@@ -50,6 +54,9 @@ impl Record for OwnStamp {
     }
     fn take_time_stamp_request(&mut self) -> bool {
         std::mem::take(&mut self.asked)
+    }
+    fn own_time_stamp(&mut self) -> Option<WallTime> {
+        *OWN.lock().unwrap()
     }
 }
 
@@ -127,4 +134,41 @@ async fn a_pass_that_asks_and_waits_is_stamped_before_it_returns() {
     db.process_record("P").await.unwrap();
     assert!(db.get_record("P").unwrap().read().is_processing());
     assert_ne!(time(&db, "P"), before);
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_pass_that_does_not_ask_may_store_its_own_time() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let db = ioc().await;
+    let own = WallTime::from_unix(1_000_000_000, 0);
+    *OWN.lock().unwrap() = Some(own);
+    let q = db.get_record("Q").unwrap();
+    q.write().common.utag = 7;
+    ASK.store(false, Ordering::SeqCst);
+    db.process_record("Q").await.unwrap();
+    assert_eq!(time(&db, "Q"), own);
+    assert_eq!(q.read().common.tse(), -1, "TSEL is not read");
+    assert_eq!(q.read().common.utag, 7);
+
+    ASK.store(true, Ordering::SeqCst);
+    db.process_record("Q").await.unwrap();
+    assert_ne!(time(&db, "Q"), own, "an asking pass has the cycle's stamp");
+}
+
+#[epics_macros_rs::epics_test]
+async fn the_pass_that_completes_a_wait_may_store_its_own_time() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let db = ioc().await;
+    let own = WallTime::from_unix(1_000_000_000, 0);
+    *OWN.lock().unwrap() = Some(own);
+    ASK.store(false, Ordering::SeqCst);
+    WAIT.store(true, Ordering::SeqCst);
+    db.process_record("P").await.unwrap();
+    assert_ne!(time(&db, "P"), own, "the waiting pass stores nothing");
+    db.complete_async_record("P").await.unwrap();
+    assert_eq!(time(&db, "P"), own);
 }

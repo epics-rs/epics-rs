@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use crate::server::record::{PiniMode, RecordCell, ScanList, ScanType};
+use crate::runtime::task::CallbackPriority;
+use crate::server::record::{PiniMode, RecordCell, RecordInstance, ScanList, ScanType};
 
 use super::PvDatabase;
 use crate::types::RecordName;
@@ -71,7 +72,7 @@ impl ScanBucket {
     /// method's own writes rather than the caller's, so neither can be
     /// forgotten and the bucket cannot announce a change while still handing
     /// out the keys from before it. The revision moves on every call whether
-    /// or not the closure changed anything: an insert of an equal key is the
+    /// or not the closure changed anything: replacing an equal key is the
     /// re-key case, and a cursor standing on the old key has to be told.
     fn transition(&self, f: impl FnOnce(&mut BTreeSet<super::ScanKey>)) {
         let mut entries = self.entries.lock();
@@ -156,6 +157,7 @@ impl PvDatabase {
         record_type: &'static str,
         load_order: u64,
         name: impl Into<crate::types::RecordName>,
+        event: Option<EventList>,
     ) {
         let name = name.into();
         let Some(list) = scan.scan_list() else {
@@ -164,14 +166,11 @@ impl PvDatabase {
         // Resolved once here, where a record enters the list, instead of once
         // per record per sweep inside the process frame.
         let handle = self.get_record_no_resolve(&name);
+        let mut key = super::ScanKey::new(phas, record_type, load_order, name, handle);
+        key.event = event;
+        // `replace`: an equal key already there may be on another event list.
         self.inner.scan_index.bucket(list).transition(|keys| {
-            keys.insert(super::ScanKey::new(
-                phas,
-                record_type,
-                load_order,
-                name,
-                handle,
-            ));
+            keys.replace(key);
         });
     }
 
@@ -192,7 +191,7 @@ impl PvDatabase {
             .transition(|keys| keys.retain(|k| *k.name != *name));
     }
 
-    /// Update scan index when a record's SCAN or PHAS field changes.
+    /// Update scan index when a record's SCAN, PHAS, EVNT or PRIO field changes.
     ///
     /// Takes `registration_mutex` so the read of
     /// the records map (to verify the record still exists) and the
@@ -258,46 +257,40 @@ impl PvDatabase {
         // based on the fresh record's state. The fresh record's
         // own `add_record` call also registered its scan index, so
         // duplicate-insertion of the same (phas, name) pair into
-        // the same scan bucket is a no-op (`BTreeSet::insert`
-        // returns false on present key).
+        // the same scan bucket leaves one entry (`BTreeSet::replace`).
         let Some(rec_arc) = rec_arc else {
             return;
         };
-        // C `scanAdd` creates the record's event handle (dbScan.c:333). That
-        // allocates, so EVNT — DBF_STRING size(40) — is copied out on the
-        // stack and the handle is made once the locks are down.
-        let mut evnt = [0u8; 40];
-        let mut evnt_len = None;
-        let (cur_scan, cur_phas, cur_type) = {
+        let (cur_scan, cur_phas, cur_type, event) = {
             let inst = rec_arc.read();
-            let bytes = inst.common.text.evnt.as_bytes();
-            if inst.common.scan == ScanType::Event
-                && bytes.len() <= evnt.len()
-                && self
-                    .inner
-                    .scan_index
-                    .events
-                    .built
-                    .load(std::sync::atomic::Ordering::Acquire)
-            {
-                evnt[..bytes.len()].copy_from_slice(bytes);
-                evnt_len = Some(bytes.len());
-            }
             (
                 inst.common.scan,
                 inst.common.phas,
                 inst.record.record_type(),
+                EventList::of(&inst),
             )
         };
         // Re-use the record's own load-order sequence so the scan-index
         // secondary key stays stable across SCAN/PHAS edits. A record loaded
         // before should always scan before a later-loaded record at the same
         // PHAS.
-        self.add_to_scan_list(cur_scan, cur_phas, cur_type, rec_arc.load_order(), name);
+        let load_order = rec_arc.load_order();
+        self.add_to_scan_list(
+            cur_scan,
+            cur_phas,
+            cur_type,
+            load_order,
+            name,
+            event.clone(),
+        );
         drop(_gate);
         drop(_record_gate);
-        if let Some(len) = evnt_len {
-            self.event_name_to_handle(&evnt[..len]);
+        // C `scanAdd` creates the record's event handle (dbScan.c:333).
+        let events = &self.inner.scan_index.events;
+        if let Some(event) = event
+            && events.built.load(std::sync::atomic::Ordering::Acquire)
+        {
+            events.handle(event.event.name());
         }
     }
 
@@ -384,12 +377,7 @@ impl PvDatabase {
             .snapshot()
             .1;
         for key in keys.iter() {
-            let Some(rec) = key.handle.clone().or_else(|| self.get_record(&key.name)) else {
-                continue;
-            };
-            let Some(event) =
-                EventName::of(rec.read().common.text.evnt.as_bytes()).map(|e| e.to_bytes())
-            else {
+            let Some(event) = key.event.as_ref().map(|on| on.event.name().to_bytes()) else {
                 continue;
             };
             if let Some((_, names)) = events.iter_mut().find(|(label, _)| *label == event) {
@@ -501,12 +489,12 @@ impl PvDatabase {
         // fresh `HashSet::new()` would be, minus the table allocation each
         // record was paying for its first insert.
         let mut visited = crate::server::database::ProcStack::new();
-        while let Some((name, rec)) = cursor.next(self) {
+        while let Some(super::ScanKey { name, handle, .. }) = cursor.next(self) {
             // A panicking record costs that record, not the rest of the
             // sweep — and a frame that unwound left its marker behind, so the
             // set it poisoned is replaced rather than carried on.
             let ok = crate::runtime::background::facility::run_isolated(facility, || {
-                let _ = match rec {
+                let _ = match handle {
                     Some(rec) => self.process_record_with_links_resolved(name, rec, &mut visited),
                     None => self.process_record_with_links_sync(name, &mut visited),
                 };
@@ -748,32 +736,38 @@ impl PvDatabase {
     /// `"5"`, `" 5 "` and `"5.0"` all name the same event.
     pub async fn post_event_named(&self, event_name: impl AsRef<[u8]>) {
         if let Some(want) = self.admit_event_post(event_name.as_ref()) {
-            self.scan_event_list(want);
+            self.scan_event_lists(|on| on.event.name() == want);
         }
     }
 
     /// C `postEvent` from a record's `process()`: judged when it is posted,
-    /// then the list is scanned on a callback band, as `eventCallback` scans
-    /// it with no check of its own (`dbScan.c:459-465`), never recursively
-    /// inside the posting cycle.
-    pub(crate) fn request_event_post(&self, event_name: impl AsRef<[u8]> + Send + 'static) {
-        if self.admit_event_post(event_name.as_ref()).is_none() {
+    /// then each PRIO's list that holds a record is scanned from a callback on
+    /// that PRIO's own band (`dbScan.c:542-547`), as `eventCallback` scans it
+    /// with no check of its own (`:459-465`), never recursively inside the
+    /// posting cycle. A band that is full refuses its list alone, with its own
+    /// message: `postEvent` is `void`.
+    pub(crate) fn request_event_post(&self, event_name: impl AsRef<[u8]>) {
+        let Some(want) = self.admit_event_post(event_name.as_ref()) else {
             return;
+        };
+        let Some(list) = ScanType::Event.scan_list() else {
+            return;
+        };
+        let (_, keys) = self.inner.scan_index.bucket(list).snapshot();
+        let mut lists = [None; CallbackPriority::ALL.len()];
+        for on in keys.iter().filter_map(|key| key.event.as_ref()) {
+            let list = &mut lists[on.prio.index()];
+            if list.is_none() && on.event.name() == want {
+                *list = Some(on);
+            }
         }
-        let db = self.clone();
-        // Middle band, not any record's PRIO: C `postEvent` fires one
-        // `callbackRequest` per non-empty band, each carrying the *scanned*
-        // record's priority (`dbScan.c:513-527`), a fan-out the port's single
-        // Event list cannot express. The poster's own PRIO is not the answer,
-        // so this keeps `callbackRequest`'s general band (`callback.h:42`).
-        crate::runtime::task::spawn_background(
-            crate::runtime::task::CallbackPriority::Medium,
-            async move {
-                if let Some(want) = EventName::of(event_name.as_ref()) {
-                    db.scan_event_list(want);
-                }
-            },
-        );
+        for list in lists.into_iter().flatten().cloned() {
+            let db = self.clone();
+            crate::runtime::task::background_arm();
+            let _ = crate::runtime::task::request_callback(list.prio, move || {
+                db.scan_event_lists(|on| *on == list)
+            });
+        }
     }
 
     /// The event a post of `event_name` scans, if C `postEvent` would scan
@@ -789,7 +783,7 @@ impl PvDatabase {
         self.inner.scan_ctl.is_running().then_some(want)
     }
 
-    fn scan_event_list(&self, want: EventName<'_>) {
+    fn scan_event_lists(&self, wanted: impl Fn(&EventList) -> bool) {
         let Some(list) = ScanType::Event.scan_list() else {
             return;
         };
@@ -797,32 +791,19 @@ impl PvDatabase {
         // (event, priority) and `eventCallback` hands it to `scanList`
         // (`dbScan.c:459-465`), so a record whose SCAN changes mid-sweep leaves
         // the walk here exactly as it does on a periodic list. The port keeps
-        // one Event list and filters by EVNT at the cursor instead.
+        // one Event bucket and filters by the list each key is on.
         let mut cursor = self.scan_cursor(list);
         // See `scan_list_once`: one set per sweep, emptied by each frame's own
         // unwind.
         let mut visited = crate::server::database::ProcStack::new();
-        while let Some((name, rec)) = cursor.next(self) {
-            // Read the record's EVNT and compare against the posted
-            // event name. Records that do not match are skipped — a
-            // record configured `EVNT=5` only fires on event 5.
-            // Borrowed when the list carries the cell; owned only when the key
-            // predates its record and the name has to be resolved.
-            let fallback;
-            let rec = match rec {
-                Some(rec) => rec,
-                None => match self.get_record(name) {
-                    Some(rec) => {
-                        fallback = rec;
-                        &fallback
-                    }
-                    None => continue,
-                },
-            };
-            if EventName::of(rec.read().common.text.evnt.as_bytes()) != Some(want) {
+        while let Some(key) = cursor.next(self) {
+            if !key.event.as_ref().is_some_and(&wanted) {
                 continue;
             }
-            let _ = self.process_record_with_links_resolved(name, rec, &mut visited);
+            let _ = match &key.handle {
+                Some(rec) => self.process_record_with_links_resolved(&key.name, rec, &mut visited),
+                None => self.process_record_with_links_sync(&key.name, &mut visited),
+            };
             debug_assert!(
                 visited.is_empty(),
                 "a returned process frame left its cycle marker behind"
@@ -1003,16 +984,13 @@ impl ScanCursor<'_> {
         self.snapshot = Some(snapshot);
     }
 
-    /// The next record still in the list, or `None` at its end: the name, and
-    /// the instance the list holds beside it (`None` only for a key whose
-    /// record has since been dropped).
+    /// The next record still in the list, or `None` at its end.
     ///
     /// Takes no lock while the list is unchanged, and the bucket lock for the
     /// re-find alone when it is — never across processing, as C releases
     /// `psl->lock` around every `dbProcess`.
-    #[allow(clippy::type_complexity)]
     #[inline]
-    pub(crate) fn next(&mut self, db: &PvDatabase) -> Option<(&[u8], Option<&Arc<RecordCell>>)> {
+    fn next(&mut self, db: &PvDatabase) -> Option<&super::ScanKey> {
         if self.snapshot.is_none()
             || self
                 .bucket
@@ -1043,7 +1021,7 @@ impl ScanCursor<'_> {
             rec.prefetch_targets();
         }
         self.next += 1;
-        Some((&key.name, key.handle.as_ref()))
+        Some(key)
     }
 }
 
@@ -1092,6 +1070,53 @@ impl<'a> EventName<'a> {
             Self::Number(n) => n.to_string().into_bytes().into(),
             Self::Named(s) => s.into(),
         }
+    }
+}
+
+/// [`EventName`], owned.
+#[derive(PartialEq, Eq)]
+enum ListedEvent {
+    Number(u8),
+    Named(Box<[u8]>),
+}
+
+impl ListedEvent {
+    fn name(&self) -> EventName<'_> {
+        match self {
+            Self::Number(n) => EventName::Number(*n),
+            Self::Named(name) => EventName::Named(name),
+        }
+    }
+}
+
+impl From<EventName<'_>> for ListedEvent {
+    fn from(event: EventName<'_>) -> Self {
+        match event {
+            EventName::Number(n) => Self::Number(n),
+            EventName::Named(name) => Self::Named(name.into()),
+        }
+    }
+}
+
+/// The list a `SCAN = "Event"` record is on: C's `event_list` holds one per
+/// PRIO (`dbScan.c:112-117`).
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct EventList {
+    prio: CallbackPriority,
+    event: Arc<ListedEvent>,
+}
+
+impl EventList {
+    /// The list C `scanAdd` puts `inst` on (`dbScan.c:250-268`).
+    pub(super) fn of(inst: &RecordInstance) -> Option<Self> {
+        if inst.common.scan != ScanType::Event {
+            return None;
+        }
+        let event = EventName::of(inst.common.text.evnt.as_bytes())?;
+        Some(Self {
+            prio: inst.common.callback_priority(),
+            event: Arc::new(event.into()),
+        })
     }
 }
 
@@ -1284,11 +1309,11 @@ mod tests {
         };
 
         let empty = revision();
-        db.add_to_scan_list(ScanType::SEC01, 0, "calc", 0, "R:ONE");
+        db.add_to_scan_list(ScanType::SEC01, 0, "calc", 0, "R:ONE", None);
         let added = revision();
         assert_ne!(added, empty, "an insert is a transition");
 
-        db.add_to_scan_list(ScanType::SEC01, 0, "calc", 0, "R:ONE");
+        db.add_to_scan_list(ScanType::SEC01, 0, "calc", 0, "R:ONE", None);
         let re_added = revision();
         assert_ne!(
             re_added, added,
@@ -1316,7 +1341,7 @@ mod tests {
             .unwrap()
             .write()
             .set_scan(ScanType::SEC01);
-        db.add_to_scan_list(ScanType::SEC01, 0, "calc", 0, "SCAN:GONE");
+        db.add_to_scan_list(ScanType::SEC01, 0, "calc", 0, "SCAN:GONE", None);
         let cell = db.get_record("SCAN:GONE").unwrap();
 
         assert!(db.remove_record("SCAN:GONE").await);

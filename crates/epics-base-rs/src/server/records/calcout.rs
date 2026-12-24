@@ -132,12 +132,12 @@ enum ExecPass {
 #[record(type = "calcout", get_else = Self::get_other_field, put_else = Self::put_other_field)]
 pub struct CalcoutRecord {
     pub val: f64,
-    pub calc: String,
+    pub calc: PvString,
     pub oopt: i16, // Output Option: 0=Every, 1=OnChange, 2=WhenZero, 3=WhenNonzero, 4=TransZero, 5=TransNonzero
     #[state]
     cached_should_output: bool, // Cached result from process() for framework
     pub dopt: i16, // Data Option: 0=Use CALC, 1=Use OCAL
-    pub ocal: String,
+    pub ocal: PvString,
     pub oval: f64,
     /// C `prec->povl`: the OVAL `monitor()` last compared and posted.
     povl: f64,
@@ -341,11 +341,11 @@ impl Default for CalcoutRecord {
     fn default() -> Self {
         Self {
             val: 0.0,
-            calc: String::new(),
+            calc: PvString::new(),
             oopt: 0,
             cached_should_output: false,
             dopt: 0,
-            ocal: String::new(),
+            ocal: PvString::new(),
             oval: 0.0,
             povl: 0.0,
             ivoa: 0,
@@ -460,7 +460,7 @@ impl CalcoutRecord {
     /// `calcErrorStr` line, both naming the record. Returned, not printed:
     /// `special()` runs under the put's hold.
     fn recompile_calc(&mut self, pmessage: &'static str) -> Option<PutReport> {
-        let compiled = calc_compile::postfix_into(&self.calc, &mut self.rpcl);
+        let compiled = calc_compile::postfix_into(self.calc.as_bytes(), &mut self.rpcl);
         let report = compiled.put_report_in_expression(pmessage, "CALC", &self.calc);
         self.clcv = compiled.status;
         report
@@ -469,7 +469,7 @@ impl CalcoutRecord {
     /// The OCAL half (`:199-205`, `:336-342`): reported only under DOPT
     /// "Use OCAL"; OCLV is -1 either way.
     fn recompile_ocal(&mut self, pmessage: &'static str) -> Option<PutReport> {
-        let compiled = calc_compile::postfix_into(&self.ocal, &mut self.orpc);
+        let compiled = calc_compile::postfix_into(self.ocal.as_bytes(), &mut self.orpc);
         let report = compiled
             .put_report_in_expression(pmessage, "OCAL", &self.ocal)
             .filter(|_| self.dopt == 1);
@@ -1604,7 +1604,7 @@ mod process_tests {
     #[test]
     fn calc_val_token_reads_previous_val() {
         let mut rec = CalcoutRecord {
-            calc: "VAL+1".to_string(),
+            calc: "VAL+1".into(),
             ..Default::default()
         };
         rec.init_record(0).unwrap();
@@ -1667,7 +1667,7 @@ mod process_tests {
     fn ocal_val_token_reads_previous_oval() {
         let mut rec = CalcoutRecord {
             // CALC empty → VAL stays 0; only OCAL drives OVAL.
-            ocal: "VAL+1".to_string(),
+            ocal: "VAL+1".into(),
             dopt: 1, // Use OCAL
             oopt: 0, // Every Time → should_output() always true
             ..Default::default()
@@ -1705,8 +1705,8 @@ mod process_tests {
 
         // CALC succeeds, OCAL fails (empty), DOPT=Use OCAL → "OCAL calcPerform".
         let mut rec = CalcoutRecord {
-            calc: "5".to_string(),
-            ocal: String::new(),
+            calc: "5".into(),
+            ocal: PvString::new(),
             dopt: 1,
             oopt: 0,
             ..Default::default()
@@ -1722,8 +1722,8 @@ mod process_tests {
         // Both fail in one cycle: C raises CALC first (raise-only), so the
         // CALC message "calcPerform" wins over the later OCAL setSevr.
         let mut rec = CalcoutRecord {
-            calc: String::new(),
-            ocal: String::new(),
+            calc: PvString::new(),
+            ocal: PvString::new(),
             dopt: 1,
             oopt: 0,
             ..Default::default()

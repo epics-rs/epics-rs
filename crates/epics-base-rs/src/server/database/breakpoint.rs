@@ -100,7 +100,10 @@ struct EntryPoint {
     count: u64,
     /// C `pqe->time`, stamped when the entry point is first logged.
     first_seen: Instant,
-    /// C `pqe->sched` — queued for the continuation thread's next pass.
+    /// C `pqe->sched` — asked for a process that has not started yet.
+    /// Cleared as the continuation thread takes the entry and as the entry's
+    /// process starts, never after it: a request made while the entry
+    /// processes is still owed.
     scheduled: bool,
 }
 
@@ -162,7 +165,7 @@ struct LockSet {
 /// breakpoint.
 ///
 /// The park itself is the thread registry's, not this module's: the
-/// continuation thread suspends itself with `runtime::task::suspend_self`, so
+/// continuation thread suspends itself with `runtime::task::SelfSuspension`, so
 /// the cell `epicsThreadShowAll`'s `STATE` column prints and the cell this
 /// clears are the same one. A `SUSPEND` row and an `epicsThreadResume` that
 /// refuses therefore cannot disagree, and `epicsThreadResume bkptCont` does
@@ -369,6 +372,12 @@ impl BreakpointTable {
         self.stack.lock().expect("breakpoint stack poisoned")
     }
 
+    /// [`LockSet::take_scheduled`] for the lock set `id`, the stack given up
+    /// again before the entry processes.
+    fn take_scheduled(&self, id: u64, at: &mut usize) -> Option<RecordName> {
+        self.lock().set_mut(id)?.take_scheduled(at)
+    }
+
     /// True when no lock set is left — C's `lset_stack_count == 0`, the
     /// condition under which `dbProcess` stops calling the hooks.
     pub fn is_empty(&self) -> bool {
@@ -388,7 +397,7 @@ impl BreakpointTable {
         let Some(rec) = db.get_record(record) else {
             return Before::Run;
         };
-        {
+        let (id, suspension) = {
             let mut stack = self.lock();
             let Some(idx) = stack.index_of_record(db, record) else {
                 // No breakpoints in this record's lock set. C `:684-687`.
@@ -406,7 +415,7 @@ impl BreakpointTable {
             // whose SDIS changed since it last processed.
             let (disa, disv, pact) = {
                 let inst = rec.read();
-                (inst.common.disa, inst.common.disv, inst.is_processing())
+                (inst.common.disa, inst.common.disv, rec.is_processing(&inst))
             };
             if disa == disv {
                 return Before::Run;
@@ -442,6 +451,7 @@ impl BreakpointTable {
             }
             // C `:777`: stop only while stepping.
             if !stack.sets[idx].step {
+                stack.sets[idx].entry_starts(record);
                 return Before::Run;
             }
             stack.sets[idx].stopped_at = Some(RecordName::from(record));
@@ -460,15 +470,19 @@ impl BreakpointTable {
             // `dbc`/`dbs` with no argument.
             let node = stack.sets.remove(idx).expect("index just used");
             stack.sets.push_front(node);
+            // Under the stack: whoever sees the stop can resume it.
+            (id, crate::runtime::task::SelfSuspension::begin())
         };
 
         // Parked with the stack mutex dropped and the lock set given up,
         // which is C's state at `:794-796`: it releases both before
         // suspending so the debugger commands still work and other records
-        // of the set still process while one is stopped. The thread marks
-        // itself suspended here and nowhere else, so what
-        // `epicsThreadShowAll` reports is this call, not a flag beside it.
-        rec.unheld(crate::runtime::task::suspend_self);
+        // of the set still process while one is stopped.
+        rec.unheld(db, || suspension.park());
+        // The values put during the stop are this process's to use.
+        if let Some(set) = self.lock().set_mut(id) {
+            set.entry_starts(record);
+        }
         Before::Run
     }
 
@@ -746,9 +760,35 @@ impl LockSet {
             }),
         }
     }
+
+    /// Take the next scheduled entry point from `at` on, which moves past it.
+    /// The queue only grows while the set lives, so one pass meets the entries
+    /// that join it on the way, as C's walk of the live list does (`:597`).
+    fn take_scheduled(&mut self, at: &mut usize) -> Option<RecordName> {
+        let next = *at + self.ep_queue[*at..].iter().position(|e| e.scheduled)?;
+        *at = next + 1;
+        let entry = &mut self.ep_queue[next];
+        entry.scheduled = false;
+        self.current_ep = Some(entry.name.clone());
+        self.current_ep.clone()
+    }
+
+    /// `record` starts to process on the continuation thread. As the current
+    /// entry point it answers every request made of it so far.
+    fn entry_starts(&mut self, record: &[u8]) {
+        if self.current_ep.as_ref().is_some_and(|ep| **ep == *record)
+            && let Some(ep) = self.ep_queue.iter_mut().find(|e| *e.name == *record)
+        {
+            ep.scheduled = false;
+        }
+    }
 }
 
 impl Stack {
+    fn set_mut(&mut self, id: u64) -> Option<&mut LockSet> {
+        self.sets.iter_mut().find(|s| s.id == id)
+    }
+
     /// The lock set holding `record` — C's `FIND_LOCKSET` (`:176`), which
     /// compares each node's frozen `l_num` against the record's current id.
     fn index_of_record(&mut self, db: &PvDatabase, record: &[u8]) -> Option<usize> {
@@ -872,52 +912,28 @@ fn claim_continuation(id: u64, taskid: &AtomicU64) {
 ///
 /// Waits on the execution semaphore, walks the entry-point queue processing
 /// every scheduled entry, and repeats until the lock set has no breakpoints
-/// left. `db` is a cheap `Arc` clone, and the thread marks itself so the
-/// hook's "is this my own thread" test — C's `taskid` comparison at `:701` —
-/// answers yes.
+/// left. An entry still scheduled then is processed as the set goes, where C
+/// frees it with the queue (`:624`). `db` is a cheap `Arc` clone, and the
+/// thread marks itself so the hook's "is this my own thread" test — C's
+/// `taskid` comparison at `:701` — answers yes.
 ///
 /// Returns C's closing line, for the caller to print (`:628`).
 pub fn continuation_loop(db: PvDatabase, id: u64, handle: Arc<BinarySemaphoreHandle>) -> String {
     claim_continuation(id, &handle.taskid);
-    loop {
+    let owed = loop {
         handle.ex.wait();
 
-        let Some(table) = db.breakpoints() else { break };
-        // The scheduled entries, snapshotted under the stack lock: processing
-        // one takes the record gate and may park, and neither may happen while
-        // this thread holds the stack C releases at `:585`.
-        let scheduled: Vec<RecordName> = {
-            let stack = table.lock();
-            let Some(set) = stack.sets.iter().find(|s| s.id == id) else {
-                break;
-            };
-            set.ep_queue
-                .iter()
-                .filter(|e| e.scheduled)
-                .map(|e| e.name.clone())
-                .collect()
+        let Some(table) = db.breakpoints() else {
+            break Vec::new();
         };
-
-        for entry in scheduled {
-            {
-                let mut stack = table.lock();
-                let Some(set) = stack.sets.iter_mut().find(|s| s.id == id) else {
-                    break;
-                };
-                // C `:601` saves the entry point before processing so the stop
-                // banner can name it.
-                set.current_ep = Some(entry.clone());
-            }
+        let mut at = 0;
+        while let Some(entry) = table.take_scheduled(id, &mut at) {
             // C `:604-606`: lock the lock set, process, unlock. This is the
             // one call in the port that may park inside, which is why it runs
             // here and not on a runtime worker.
             let _ = db.process_record_for_breakpoint(&entry);
-            let mut stack = table.lock();
-            if let Some(set) = stack.sets.iter_mut().find(|s| s.id == id) {
-                // C `:609-610`: reset schedule and stepping AFTER processing.
-                if let Some(ep) = set.ep_queue.iter_mut().find(|e| e.name == entry) {
-                    ep.scheduled = false;
-                }
+            if let Some(set) = table.lock().set_mut(id) {
+                // C `:610`: reset stepping AFTER processing.
                 set.step = false;
             }
         }
@@ -925,15 +941,18 @@ pub fn continuation_loop(db: PvDatabase, id: u64, handle: Arc<BinarySemaphoreHan
         // C `:615` — no record is at a breakpoint any more.
         let mut stack = table.lock();
         let Some(idx) = stack.sets.iter().position(|s| s.id == id) else {
-            break;
+            break Vec::new();
         };
         stack.sets[idx].stopped_at = None;
         if stack.sets[idx].breakpoints.is_empty() {
-            stack.sets.remove(idx);
-            break;
+            let set = stack.sets.remove(idx).expect("index just used");
+            break set.ep_queue;
         }
-    }
+    };
     CONTINUATION_FOR.with(|c| *c.borrow_mut() = None);
+    for entry in owed.iter().filter(|e| e.scheduled) {
+        let _ = db.process_record_for_breakpoint(&entry.name);
+    }
     // C `:619` decrements `lset_stack_count`; here the whole observer goes
     // once the last lock set does, so the hot path is a `None` load again.
     db.retire_breakpoints_if_idle();
@@ -1602,6 +1621,8 @@ mod tests {
     /// Wait for `pred` to hold of the stopped record, or give up. Polling is
     /// how a shell user waits too: the stop happens on the continuation
     /// thread, which the shell has no handle on.
+    /// A stop is reached once its thread is suspended: `dbc` and `dbs` do
+    /// nothing to one still on its way there.
     fn await_stop(table: &BreakpointTable, pred: impl Fn(Option<&str>) -> bool) -> Option<String> {
         let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while Instant::now() < deadline {
@@ -1611,7 +1632,15 @@ mod tests {
                     .sets
                     .front()
                     .and_then(|s| s.stopped_at.as_ref().map(|n| n.to_string()));
-                if pred(at.as_deref()) {
+                let suspended = || {
+                    let taskid = stack.sets.front().and_then(|s| s.cont.as_ref());
+                    taskid
+                        .and_then(|id| {
+                            crate::runtime::task::thread_by_id(id.load(Ordering::Relaxed))
+                        })
+                        .is_some_and(|t| t.is_suspended())
+                };
+                if pred(at.as_deref()) && (at.is_none() || suspended()) {
                     return at;
                 }
             }
@@ -1740,17 +1769,12 @@ mod tests {
                 .await
                 .expect("add_record");
         }
-        // BPO:new links to BPO:tgt so the re-point below keeps the parked
-        // target in the source's set: a re-point that splits it off leaves
-        // the resumed frame on a set that no longer holds it.
-        for (from, to) in [
-            ("BPO:src", "BPO:tgt.VAL PP"),
-            ("BPO:new", "BPO:tgt.VAL NPP"),
-        ] {
-            let rec = db.get_record(from).expect("record");
-            let mut inst = rec.write();
-            assert!(inst.load_link("OUT", to));
-        }
+        assert!(
+            db.get_record("BPO:src")
+                .expect("record")
+                .write()
+                .load_link("OUT", "BPO:tgt.VAL PP")
+        );
         db.build_lock_sets();
         let table = db.breakpoints_or_install();
         let joiner = {
@@ -1826,5 +1850,460 @@ mod tests {
             Some(9.0),
             "the next cycle writes through the new link"
         );
+    }
+
+    /// Boundary: a link put during the stop moves records of the stopped chain
+    /// to another lock set — none, the stopped record as a target or as the
+    /// entry, the whole chain into a lower set, or a frame's again at a second
+    /// stop. A stop holds none of them, and what runs after it runs with all
+    /// of them held.
+    // RTEMS-EXEC-MODEL-ALLOW(1): parks a real OS thread, the std-thread backend's own primitive; the runtime only awaits add_record and the puts; passes on the exec backend.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_chain_relinked_at_a_stop_goes_on_with_its_records_held() {
+        use crate::server::record::{Record, Subroutine};
+        use crate::server::records::sub_record::SubRecord;
+        use crate::types::EpicsValue;
+        /// BPR:a, c, b and d are the chain; BPR:e has the lowest set.
+        const NAMES: [&str; 5] = ["BPR:e", "BPR:a", "BPR:c", "BPR:b", "BPR:d"];
+        type Relinks = &'static [(&'static str, &'static str)];
+
+        fn held_elsewhere(db: &PvDatabase) -> [bool; 5] {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                NAMES.map(|name| {
+                    let rec = db.get_record(name).expect("record");
+                    rec.lock_record().try_acquire().is_none()
+                })
+            })
+            .join()
+            .expect("probe")
+        }
+        fn await_true(what: &str, is: impl Fn() -> bool) {
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while !is() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        async fn relink(db: &PvDatabase, from: &str, to: &str) {
+            db.put_record_field_from_ca(from, "FLNK", EpicsValue::String(to.into()))
+                .await
+                .expect("put FLNK");
+        }
+
+        // The entry, whether BPR:e is held too, and the FLNK puts at each stop.
+        let cases: [(&str, bool, &[(&str, Relinks)]); 6] = [
+            ("BPR:a", false, &[("BPR:b", &[])]),
+            ("BPR:a", false, &[("BPR:b", &[("BPR:a", "")])]),
+            ("BPR:a", false, &[("BPR:b", &[("BPR:c", "")])]),
+            ("BPR:b", false, &[("BPR:b", &[("BPR:c", "")])]),
+            ("BPR:a", true, &[("BPR:b", &[("BPR:e", "BPR:a")])]),
+            (
+                "BPR:a",
+                false,
+                &[
+                    ("BPR:b", &[("BPR:a", ""), ("BPR:c", ""), ("BPR:a", "BPR:b")]),
+                    ("BPR:d", &[("BPR:a", "")]),
+                ],
+            ),
+        ];
+        for (entry, e_held, stops) in cases {
+            let case = format!("{entry} {stops:?}");
+            let db = PvDatabase::new();
+            let ran = Arc::new(Mutex::new(Vec::new()));
+            let runs = NAMES.map(|name| {
+                let (ran, probe) = (ran.clone(), db.clone());
+                let run = Subroutine::Plain(Box::new(move |_| {
+                    let held = held_elsewhere(&probe);
+                    ran.lock().expect("ran").push((name, held));
+                    Ok(0)
+                }));
+                (name.to_string(), Arc::new(run))
+            });
+            db.install_subroutine_registry(runs.into()).await;
+            for name in NAMES {
+                let mut sub = SubRecord::default();
+                sub.put_field("SNAM", EpicsValue::String(name.into()))
+                    .expect("SNAM");
+                db.add_record(name, Box::new(sub))
+                    .await
+                    .expect("add_record");
+            }
+            for link in NAMES[1..].windows(2) {
+                set_flnk(&db, link[0], link[1]);
+            }
+            let table = db.breakpoints_or_install();
+            let joiner = {
+                let owned = db.clone();
+                let cell: Arc<Mutex<Option<std::thread::JoinHandle<String>>>> = Arc::default();
+                let out = cell.clone();
+                table
+                    .set(&db, "BPR:b", move |key, ex| {
+                        *cell.lock().expect("cell") = Some(std::thread::spawn(move || {
+                            continuation_loop(owned, key, ex)
+                        }));
+                    })
+                    .expect("dbb");
+                out.lock().expect("cell").take().expect("spawned")
+            };
+            db.process_record_with_links(entry, &mut crate::server::database::ProcStack::new())
+                .await
+                .expect("foreign entry falls out of dbProcess");
+
+            for (n, (stop, relinks)) in stops.iter().enumerate() {
+                assert_eq!(
+                    await_stop(&table, |at| at == Some(*stop)).as_deref(),
+                    Some(*stop),
+                    "{case}"
+                );
+                assert_eq!(held_elsewhere(&db), [false; 5], "{case}: held at {stop}");
+                for (from, to) in *relinks {
+                    relink(&db, from, to).await;
+                }
+                if n + 1 < stops.len() {
+                    table.step(&db, None).expect("dbs");
+                } else {
+                    table.cont(&db, None).expect("dbc");
+                }
+            }
+
+            let from = NAMES.iter().position(|name| *name == entry).expect("entry");
+            let chain = &NAMES[from..];
+            await_true(&format!("{case}: the chain did not run out"), || {
+                ran.lock().expect("ran").len() == chain.len()
+            });
+            let stopped = chain.iter().position(|name| *name == "BPR:b");
+            for (n, (name, held)) in ran.lock().expect("ran").iter().enumerate() {
+                assert_eq!(*name, chain[n], "{case}");
+                let e = e_held && Some(n) >= stopped;
+                assert_eq!(*held, [e, true, true, true, true], "{case}: {name}");
+            }
+            await_true(&format!("{case}: a set stayed held"), || {
+                held_elsewhere(&db) == [false; 5]
+            });
+
+            // `dbd` looks for the set `dbb` named, which a relink can empty.
+            let ex = {
+                let mut stack = table.lock();
+                stack.sets[0].breakpoints.clear();
+                stack.sets[0].ex.clone()
+            };
+            ex.signal();
+            joiner.join().expect("the thread ended without a panic");
+        }
+    }
+
+    /// `dbb` on `record`, with the thread the shell command would spawn.
+    fn break_at(
+        db: &PvDatabase,
+        table: &BreakpointTable,
+        record: &str,
+    ) -> std::thread::JoinHandle<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let owned = db.clone();
+        table
+            .set(db, record, move |key, ex| {
+                let thread = std::thread::spawn(move || continuation_loop(owned, key, ex));
+                tx.send(thread).expect("send");
+            })
+            .expect("dbb");
+        rx.recv().expect("the first dbb spawns")
+    }
+
+    /// `BPQ:e` forwards to `BPQ:k`; `BPQ:s` and `BPQ:x` share their lock set.
+    /// Each writes the value it processes with to the record named after it
+    /// and an `o`. `BPQ:n` counts the cycles of `BPQ:k`.
+    async fn put_fixture() -> PvDatabase {
+        use crate::server::records::ao::AoRecord;
+        use crate::server::records::calc::CalcRecord;
+
+        const NAMES: [&str; 4] = ["BPQ:e", "BPQ:k", "BPQ:s", "BPQ:x"];
+        let db = PvDatabase::new();
+        for name in NAMES {
+            let out = format!("{name}o");
+            for record in [name, &out] {
+                db.add_record(record, Box::new(AoRecord::new(0.0)))
+                    .await
+                    .expect("add_record");
+            }
+        }
+        db.add_record("BPQ:n", Box::new(CalcRecord::new("VAL+1")))
+            .await
+            .expect("add_record");
+        assert!(
+            db.get_record("BPQ:k")
+                .expect("record")
+                .write()
+                .load_link("FLNK", "BPQ:n")
+        );
+        for name in NAMES {
+            let rec = db.get_record(name).expect("record");
+            {
+                let mut inst = rec.write();
+                assert!(inst.load_link("OUT", &format!("{name}o PP")));
+                let (link, to) = match name {
+                    "BPQ:e" => ("FLNK", "BPQ:k"),
+                    "BPQ:k" => ("DOL", "BPQ:s"),
+                    "BPQ:s" => ("DOL", "BPQ:x"),
+                    _ => ("DOL", ""),
+                };
+                assert!(inst.load_link(link, to));
+            }
+            db.open_record_links(&rec);
+        }
+        db.build_lock_sets();
+        db
+    }
+
+    fn number(db: &PvDatabase, pv: &str) -> f64 {
+        db.get_pv(pv).expect("get").to_f64().expect("a number")
+    }
+
+    async fn enter(db: &PvDatabase, record: &str) {
+        db.process_record_with_links(record, &mut crate::server::database::ProcStack::new())
+            .await
+            .expect("dbProcess");
+    }
+
+    /// `dbc` at every further stop until `done`.
+    fn run_on(
+        db: &PvDatabase,
+        table: &BreakpointTable,
+        what: &str,
+        mut done: impl FnMut() -> bool,
+    ) {
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET / 4);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            let _ = table.cont(db, None);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// Boundary: a put during a stop, to the record the chain entered by, to
+    /// the stopped one, and to one beside the chain, an entry of its own
+    /// before or not; the stop left by `dbc`, by `dbs`, by `dbd` of the last
+    /// breakpoint and of one of two. The record processes with the value, and
+    /// a put-callback is answered after that and not before.
+    // RTEMS-EXEC-MODEL-ALLOW(1): parks a real OS thread, the std-thread backend's own primitive; the runtime only awaits add_record and the puts; passes on the exec backend.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_put_during_a_stop_is_processed_whatever_ends_the_stop() {
+        use crate::server::record::ProcessCompletion;
+        use crate::types::EpicsValue;
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum End {
+            Dbc,
+            Dbs,
+            DbdLast,
+            DbdOneOfTwo,
+        }
+        // With the cycles `BPQ:k` then has: a record stopped as its own entry
+        // point answers the put with the cycle it is stopped in.
+        let targets: [(&str, &[&str], f64); 5] = [
+            ("BPQ:e", &["BPQ:e"], 2.0),
+            ("BPQ:k", &["BPQ:e"], 2.0),
+            ("BPQ:k", &["BPQ:k"], 1.0),
+            ("BPQ:s", &["BPQ:e"], 1.0),
+            ("BPQ:s", &["BPQ:s", "BPQ:e"], 1.0),
+        ];
+        for (target, entries, cycles) in targets {
+            for callback in [false, true] {
+                for end in [End::Dbc, End::Dbs, End::DbdLast, End::DbdOneOfTwo] {
+                    let case = format!("{target}, entered by {entries:?}, {callback}, {end:?}");
+                    let db = put_fixture().await;
+                    let table = db.breakpoints_or_install();
+                    let thread = break_at(&db, &table, "BPQ:k");
+                    if end == End::DbdOneOfTwo {
+                        table
+                            .set(&db, "BPQ:x", |_, _| panic!("one thread per lock set"))
+                            .expect("dbb");
+                    }
+                    for entry in entries {
+                        enter(&db, entry).await;
+                    }
+                    let stop = await_stop(&table, |at| at == Some("BPQ:k"));
+                    assert_eq!(stop.as_deref(), Some("BPQ:k"), "{case}");
+
+                    let value = EpicsValue::Double(5.0);
+                    let mut answer = None;
+                    if callback {
+                        match db.put_record_field_from_ca(target, "VAL", value).await {
+                            Ok(ProcessCompletion::Async(cb)) => answer = Some(cb),
+                            other => panic!("{case}: answered at the stop: {other:?}"),
+                        }
+                    } else {
+                        db.put_record_field_from_ca_no_notify(target, "VAL", value)
+                            .await
+                            .expect("put");
+                    }
+                    let out = format!("{target}o");
+                    // C `dbNotify.c:225-232`: a put-callback to an active record
+                    // waits unwritten; a put stores and leaves RPRO.
+                    let active = target == "BPQ:e";
+                    let at_stop = |field: &str| number(&db, &format!("{target}.{field}"));
+                    let stored = if active && callback { 0.0 } else { 5.0 };
+                    assert_eq!(at_stop("VAL"), stored, "{case}");
+                    assert_eq!(number(&db, &out), 0.0, "{case}");
+                    assert_eq!(at_stop("PACT") != 0.0, active, "{case}");
+                    assert_eq!(at_stop("RPRO") != 0.0, active && !callback, "{case}");
+
+                    match end {
+                        End::Dbc => drop(table.cont(&db, None).expect("dbc")),
+                        End::Dbs => drop(table.step(&db, None).expect("dbs")),
+                        End::DbdLast | End::DbdOneOfTwo => {
+                            table.clear(&db, "BPQ:k").expect("dbd");
+                        }
+                    }
+                    let mut answered = || match &mut answer {
+                        Some(cb) => {
+                            let done = cb.try_recv().is_ok();
+                            assert!(!done || number(&db, &out) == 5.0, "{case}: too early");
+                            done
+                        }
+                        None => number(&db, &out) == 5.0,
+                    };
+                    run_on(&db, &table, &case, &mut answered);
+
+                    match end {
+                        End::Dbc | End::Dbs => table.clear(&db, "BPQ:k").expect("dbd"),
+                        End::DbdLast => {}
+                        End::DbdOneOfTwo => table.clear(&db, "BPQ:x").expect("dbd"),
+                    }
+                    thread.join().expect("the thread ended without a panic");
+                    assert!(table.is_empty(), "{case}");
+                    run_on(&db, &table, &case, || number(&db, "BPQ:n") >= cycles);
+                    assert_eq!(number(&db, "BPQ:n"), cycles, "{case}");
+                }
+            }
+        }
+    }
+
+    /// Boundary: `dbc` and the last `dbd` as soon as the stop can be seen, the
+    /// thread still on its way to its park.
+    #[epics_macros_rs::epics_test]
+    async fn a_stop_ends_by_a_command_given_as_it_is_seen() {
+        let db = db_with(&["BP:a"]).await;
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let on_time = |what: &str, round| {
+            assert!(Instant::now() < deadline, "round {round}: {what}");
+            std::thread::yield_now();
+        };
+        for round in 0..200 {
+            let table = db.breakpoints_or_install();
+            let thread = break_at(&db, &table, "BP:a");
+            enter(&db, "BP:a").await;
+            let stopped = || table.lock().sets[0].stopped_at.is_some();
+            while !stopped() {
+                on_time("no stop", round);
+            }
+            if round % 2 == 0 {
+                table.cont(&db, None).expect("dbc");
+                while stopped() {
+                    on_time("dbc was lost", round);
+                }
+            }
+            table.clear(&db, "BP:a").expect("dbd");
+            while !thread.is_finished() {
+                on_time("the last dbd was lost", round);
+            }
+            thread.join().expect("the thread ended without a panic");
+        }
+    }
+
+    /// Boundary: each put meets the end of the cycle that wrote the one before
+    /// it, between that process and the thread's next look at the queue.
+    // RTEMS-EXEC-MODEL-ALLOW(1): the continuation is a real std::thread, not a runtime worker; the runtime only awaits add_record and the puts; passes on the exec backend.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_put_as_an_entry_ends_is_processed() {
+        let db = put_fixture().await;
+        let table = db.breakpoints_or_install();
+        let thread = break_at(&db, &table, "BPQ:x");
+        for n in 1..=2000 {
+            let value = f64::from(n);
+            db.put_record_field_from_ca_no_notify(
+                "BPQ:s",
+                "VAL",
+                crate::types::EpicsValue::Double(value),
+            )
+            .await
+            .expect("put");
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET / 4);
+            while number(&db, "BPQ:so") != value {
+                assert!(
+                    Instant::now() < deadline,
+                    "put {n} is stored and unprocessed"
+                );
+                std::thread::yield_now();
+            }
+        }
+        table.clear(&db, "BPQ:x").expect("dbd");
+        thread.join().expect("the thread ended without a panic");
+    }
+
+    /// Boundary: the turn of a put-callback comes with its record active again,
+    /// in a chain another entry point has taken to the next stop. It waits for
+    /// that one's end too, and the answer is for its own value.
+    // RTEMS-EXEC-MODEL-ALLOW(1): parks a real OS thread, the std-thread backend's own primitive; the runtime only awaits add_record and the puts; passes on the exec backend.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_put_callback_waits_out_the_stop_its_turn_comes_in() {
+        use crate::server::record::ProcessCompletion;
+        use crate::types::EpicsValue;
+
+        for round in 0..20 {
+            let db = put_fixture().await;
+            set_flnk(&db, "BPQ:s", "BPQ:e");
+            let table = db.breakpoints_or_install();
+            let thread = break_at(&db, &table, "BPQ:k");
+            enter(&db, "BPQ:e").await;
+            assert!(await_stop(&table, |at| at == Some("BPQ:k")).is_some());
+
+            let put = db.put_record_field_from_ca("BPQ:e", "VAL", EpicsValue::Double(4.0));
+            let Ok(ProcessCompletion::Async(mut answer)) = put.await else {
+                panic!("answered at the stop");
+            };
+            enter(&db, "BPQ:s").await;
+            table.cont(&db, None).expect("dbc");
+            run_on(&db, &table, &format!("round {round}"), || {
+                answer.try_recv().is_ok()
+            });
+            assert_eq!(number(&db, "BPQ:eo"), 4.0, "round {round}");
+
+            table.clear(&db, "BPQ:k").expect("dbd");
+            thread.join().expect("the thread ended without a panic");
+        }
+    }
+
+    /// Boundary: scans of the record a stopped chain entered by. Each is
+    /// counted and none is owed a cycle; once the record is disabled the hook
+    /// lets it through (C `:693-696`), and `dbProcess` refuses the active one.
+    // RTEMS-EXEC-MODEL-ALLOW(1): parks a real OS thread, the std-thread backend's own primitive; the runtime only awaits add_record and the puts; passes on the exec backend.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_scan_of_a_stopped_chain_s_entry_is_refused() {
+        let db = put_fixture().await;
+        let table = db.breakpoints_or_install();
+        let thread = break_at(&db, &table, "BPQ:k");
+        enter(&db, "BPQ:e").await;
+        assert!(await_stop(&table, |at| at == Some("BPQ:k")).is_some());
+
+        let entry_point = || {
+            let stack = table.lock();
+            let entry = &stack.sets[0].ep_queue[0];
+            (entry.count, entry.scheduled)
+        };
+        enter(&db, "BPQ:e").await;
+        assert_eq!(entry_point(), (2, false));
+        assert_eq!(number(&db, "BPQ:e.LCNT"), 0.0, "C counts it here only");
+
+        db.put_record_field_from_ca_no_notify("BPQ:e", "DISA", crate::types::EpicsValue::Short(1))
+            .await
+            .expect("put");
+        enter(&db, "BPQ:e").await;
+        assert_eq!(number(&db, "BPQ:e.LCNT"), 1.0, "refused as active");
+        assert_eq!(entry_point(), (2, false));
+
+        table.clear(&db, "BPQ:k").expect("dbd");
+        thread.join().expect("the thread ended without a panic");
+        assert_eq!(number(&db, "BPQ:e.PACT"), 0.0);
     }
 }

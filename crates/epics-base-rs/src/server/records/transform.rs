@@ -134,7 +134,7 @@ pub struct TransformRecord {
     #[state]
     lvals: [f64; NUM_CHANNELS],
     #[state]
-    pub calcs: [String; NUM_CHANNELS],
+    pub calcs: [PvString; NUM_CHANNELS],
     /// C `RPCA..RPCP`.
     #[state]
     rpc: [Rpcl<TRANSFORM_RPC_SIZE>; NUM_CHANNELS],
@@ -153,7 +153,7 @@ pub struct TransformRecord {
     /// recompile anything — C picks the new macro up at the next CLCx compile
     /// (`special`, `:682`), and so does [`Self::recompile`].
     #[state]
-    cmts: [String; NUM_CHANNELS],
+    cmts: [PvString; NUM_CHANNELS],
     /// INPA..INPP. Private with `inp_linked`: [`Self::put_field`] is their
     /// one writer.
     #[state]
@@ -293,7 +293,7 @@ impl TransformRecord {
         let status = if self.calcs[idx].is_empty() {
             0
         } else {
-            let converted = self.convert_expression(&self.calcs[idx]);
+            let converted = self.convert_expression(self.calcs[idx].as_bytes());
             let compiled = calc_compile::scalc_postfix_into(&converted, &mut self.rpc[idx]);
             if compiled.status == 0 {
                 0
@@ -324,9 +324,8 @@ impl TransformRecord {
     /// does: `getMacros` runs at `:426` for the init-time compile and again at
     /// `:682` for the `special()` compile, and nothing else can invalidate a
     /// cached copy because CMTx carries no `special`.
-    fn convert_expression(&self, src: &str) -> String {
-        let expanded = convert_macros(&convert_shortcuts(src.as_bytes()), &self.macros());
-        String::from_utf8_lossy(&expanded).into_owned()
+    fn convert_expression(&self, src: &[u8]) -> Vec<u8> {
+        convert_macros(&convert_shortcuts(src), &self.macros())
     }
 
     /// C `getMacros` (`transformRecord.c:257-295`) followed by `sortMacros`
@@ -341,8 +340,8 @@ impl TransformRecord {
     /// `sort_by_key` is stable and does the same. C sorts all sixteen slots and
     /// stops the match loop at the first empty name; the empties sort last, so
     /// omitting them here is the same table.
-    fn macros(&self) -> Vec<TransformMacro> {
-        let mut macros: Vec<TransformMacro> = Vec::new();
+    fn macros(&self) -> Vec<TransformMacro<'_>> {
+        let mut macros = Vec::new();
         for (i, cmt) in self.cmts.iter().enumerate() {
             let bytes = cmt.as_bytes();
             if bytes.first() != Some(&b'$') {
@@ -353,7 +352,7 @@ impl TransformRecord {
                 end += 1;
             }
             macros.push(TransformMacro {
-                name: String::from_utf8_lossy(&bytes[..end]).into_owned(),
+                name: &bytes[..end],
                 letter: b'A' + i as u8,
             });
         }
@@ -583,8 +582,8 @@ impl TransformRecord {
 /// One `CMTx`-defined macro — C `struct macro` (`transformRecord.c:215-218`):
 /// the name (`$` plus the comment's leading non-space run) and the single
 /// character it expands to, which is the defining channel's own letter.
-struct TransformMacro {
-    name: String,
+struct TransformMacro<'a> {
+    name: &'a [u8],
     letter: u8,
 }
 
@@ -660,14 +659,14 @@ fn replace_ci(src: &[u8], target: &[u8], replacement: &[u8]) -> Vec<u8> {
 /// C `convertMacros` (`:297-329`). At a `$` the sorted table is walked and each
 /// entry matching at the cursor — case-insensitively, longest name first — is
 /// consumed in turn; anything else is copied one byte and the scan advances.
-fn convert_macros(src: &[u8], macros: &[TransformMacro]) -> Vec<u8> {
+fn convert_macros(src: &[u8], macros: &[TransformMacro<'_>]) -> Vec<u8> {
     let mut out = Vec::with_capacity(src.len());
     let mut i = 0;
     while i < src.len() {
         let mut taken = false;
         if src[i] == b'$' {
             for m in macros {
-                let name = m.name.as_bytes();
+                let name = m.name;
                 if i < src.len()
                     && src.len() - i >= name.len()
                     && src[i..i + name.len()].eq_ignore_ascii_case(name)
@@ -714,10 +713,10 @@ impl TransformRecord {
             return Some(EpicsValue::Double(self.vals[idx]));
         }
         if let Some(idx) = Self::calc_field_index(name) {
-            return Some(EpicsValue::String(self.calcs[idx].clone().into()));
+            return Some(EpicsValue::String(self.calcs[idx].clone()));
         }
         if let Some(idx) = Self::cmt_field_index(name) {
-            return Some(EpicsValue::String(self.cmts[idx].clone().into()));
+            return Some(EpicsValue::String(self.cmts[idx].clone()));
         }
         if let Some(idx) = Self::calc_valid_index(name) {
             return Some(EpicsValue::Long(self.cav[idx]));
@@ -752,7 +751,7 @@ impl TransformRecord {
                     // Stored only: C compiles in `special()`, after `dbPut`
                     // has stored the string, and `init_record` compiles the
                     // loaded set.
-                    self.calcs[idx] = s.as_str_lossy().into_owned();
+                    self.calcs[idx] = s;
                     return Ok(());
                 }
                 _ => return Err(CaError::TypeMismatch(name.into())),
@@ -771,7 +770,7 @@ impl TransformRecord {
                     // Stored only. CMTx has no `special` in the `.dbd`, so C
                     // does not recompile any CLCx here either — the new macro
                     // reaches the programs at the next compile.
-                    self.cmts[idx] = s.as_str_lossy().into_owned();
+                    self.cmts[idx] = s;
                     return Ok(());
                 }
                 _ => return Err(CaError::TypeMismatch(name.into())),

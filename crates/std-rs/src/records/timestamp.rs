@@ -1,19 +1,16 @@
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::{
-    EPICS_TIME_EVENT_DEVICE_TIME, FieldDesc, FieldIx, Monitor, ProcessContext, ProcessOutcome,
-    Record, declared_field_ix,
+    CycleHooks, EPICS_TIME_EVENT_DEVICE_TIME, FieldDesc, FieldIx, Monitor, ProcessContext,
+    ProcessOutcome, Record, declared_field_ix,
 };
 use epics_base_rs::server::record::{RecordFields, record_impl};
-use epics_base_rs::types::{EpicsValue, PvString};
+use epics_base_rs::types::{EpicsValue, PvString, WallTime};
 
 use super::dbd_generated;
-use chrono::{Local, TimeZone};
+use crate::device_support::time_of_day::{epics_time_parts, local_time};
 
 const RVAL: FieldIx = declared_field_ix(dbd_generated::TIMESTAMP_FIELDS, "RVAL");
-
-/// EPICS epoch: 1990-01-01 00:00:00 UTC
-const EPICS_EPOCH_OFFSET: i64 = 631152000;
 
 /// Maximum number of visible (non-NUL) bytes in the VAL/OVAL fields.
 ///
@@ -40,6 +37,8 @@ const TIMESTAMP_FORMATS: &[&str] = &[
     "%d/%m/%y %H:%M:%S", // 6  timestampTST_DD_MM_YY_HH_MM_SS
     "%d %b %H:%M:%S %y", // 7  timestampTST_DD_MM_HH_MM_SS_YY
     "%d-%b-%Y %H:%M:%S", // 8  timestampTST_VMS
+    "%b %d %Y %H:%M:%S", // 9  timestampTST_MM_DD_YYYY, then `.%03f`
+    "%m/%d/%y %H:%M:%S", // 10 timestampTST_MM_DD_YY, then `.%03f`
 ];
 
 /// Timestamp record — generates formatted timestamp strings.
@@ -69,12 +68,7 @@ pub struct TimestampRecord {
     /// select an explicit format; any other value is rendered with
     /// format 0 (C `switch` `default:` branch).
     pub tst: i16,
-    /// Framework-owned `dbCommon.tse`, pushed via
-    /// [`Record::set_process_context`] before `process()`. C
-    /// `timestampRecord.c:90` branches on
-    /// `tse == epicsTimeEventDeviceTime`: device-time takes the raw OS
-    /// clock (`epicsTimeFromTime_t(&time, time(0))`, whole seconds, no
-    /// fraction); any other value uses the EPICS time-stamp framework.
+    /// `dbCommon.tse` as the pass began, before its stamp reads TSEL.
     #[state]
     tse: i16,
 }
@@ -92,77 +86,19 @@ impl Default for TimestampRecord {
 }
 
 impl TimestampRecord {
-    fn format_timestamp(&self) -> (PvString, u32) {
-        // C `timestampRecord.c:90-93`: `tse == epicsTimeEventDeviceTime`
-        // takes the raw OS clock via `epicsTimeFromTime_t(&time, time(0))`
-        // — whole seconds only, the nanosecond field is zero. Any other
-        // TSE value goes through `recGblGetTimeStamp`, which carries
-        // sub-second precision. The Rust port mirrors the observable
-        // difference: device-time truncates `now` to whole seconds so
-        // the `.%03f` formats (TST 9/10) render `.000`.
-        let now = if self.tse == EPICS_TIME_EVENT_DEVICE_TIME {
-            let secs = Local::now().timestamp();
-            // `timestamp_opt(secs, 0)` is always `Single` for any
-            // in-range Unix second; fall back to the un-truncated clock
-            // on the impossible `None`/`Ambiguous` case rather than
-            // panicking.
-            Local
-                .timestamp_opt(secs, 0)
-                .single()
-                .unwrap_or_else(Local::now)
-        } else {
-            Local::now()
+    fn format_time(&self, sec_past_epoch: u32, nsec: u32) -> PvString {
+        let tst = match self.tst {
+            tst @ 1..=10 => tst as usize,
+            _ => 0,
         };
-        let unix_secs = now.timestamp();
-        let sec_past_epoch = (unix_secs - EPICS_EPOCH_OFFSET) as u32;
-
-        // C `timestampRecord.c:96`: `if (time.secPastEpoch == 0)` — the
-        // "-NULL-" sentinel is emitted only when the EPICS-epoch second
-        // count is exactly zero (an uninitialised/unset time stamp), not
-        // for any non-positive value.
-        if sec_past_epoch == 0 {
-            return (PvString::from("-NULL-"), sec_past_epoch);
+        let mut formatted = local_time(sec_past_epoch)
+            .format(TIMESTAMP_FORMATS[tst])
+            .to_string();
+        if tst >= 9 {
+            let ms = round_subsec_to_millis(nsec);
+            formatted.push_str(&format!(".{ms:03}"));
         }
-
-        // C `timestampRecord.c:100-138`: any TST outside the valid menu
-        // range falls through `default:` to format 0. The raw TST value
-        // is preserved (the field is a plain menu); only the format
-        // *selection* is bounded here.
-        let tst = self.tst;
-
-        let formatted = match tst {
-            0..=8 => now.format(TIMESTAMP_FORMATS[tst as usize]).to_string(),
-            // Formats 9 (timestampTST_MM_DD_YYYY) and 10
-            // (timestampTST_MM_DD_YY) carry `.%03f` fractional seconds.
-            // C `timestampRecord.c:130,133`. EPICS `%03f` is the
-            // 3-digit fractional-seconds field derived from the time
-            // stamp's nanoseconds; `subsec_millis()` is the equivalent
-            // 3-digit truncation of the same fraction.
-            9 | 10 => {
-                // C `epicsTime.cpp:234-239`: the `%03f` fractional field
-                // ROUNDS to the nearest millisecond (see
-                // `round_subsec_to_millis`). `timestamp_subsec_millis()`
-                // (= nsec / 1e6) truncates instead, shifting every value
-                // on a half-ms boundary down by one.
-                let ms = round_subsec_to_millis(now.timestamp_subsec_nanos());
-                let base = if tst == 9 {
-                    now.format("%b %d %Y %H:%M:%S").to_string()
-                } else {
-                    now.format("%m/%d/%y %H:%M:%S").to_string()
-                };
-                format!("{base}.{ms:03}")
-            }
-            // C `default:` branch — format 0 (`YY/MM/DD HH:MM:SS`).
-            _ => now.format(TIMESTAMP_FORMATS[0]).to_string(),
-        };
-
-        // C `timestampRecord.c:140` `epicsTimeToStrftime(val, sizeof(val), ...)`
-        // bounds the result to the `char val[40]` buffer; `strftime` keeps
-        // one byte for the NUL terminator, so at most 39 visible chars.
-        (
-            truncate_to(PvString::from(formatted), VAL_VISIBLE_MAX),
-            sec_past_epoch,
-        )
+        truncate_to(PvString::from(formatted), VAL_VISIBLE_MAX)
     }
 }
 
@@ -224,15 +160,34 @@ impl Record for TimestampRecord {
         "timestamp"
     }
 
+    /// VAL and RVAL follow the stamp, in [`Self::time_stamped`].
     fn process(&mut self) -> CaResult<ProcessOutcome> {
-        let (formatted, sec_past_epoch) = self.format_timestamp();
-        // RVAL is refreshed on every process (`timestampRecord.c:94`) — a caget
-        // of RVAL between posts reads the current second — so only the
-        // *posting* is gated, never the value. The OVAL compare and copy are
-        // C's `monitor()`'s, and live in `Record::monitor`.
-        self.val = formatted;
-        self.rval = sec_past_epoch;
         Ok(ProcessOutcome::complete())
+    }
+
+    fn cycle_hooks(&self) -> CycleHooks {
+        CycleHooks::ALL.union(CycleHooks::STAMP_REQUEST)
+    }
+
+    /// C `timestampRecord.c:90-93` tests TSE itself, ahead of the TSEL read
+    /// inside `recGblGetTimeStamp`.
+    fn take_time_stamp_request(&mut self) -> bool {
+        self.tse != EPICS_TIME_EVENT_DEVICE_TIME
+    }
+
+    /// `time(0)`.
+    fn own_time_stamp(&mut self) -> Option<WallTime> {
+        Some(WallTime::from_unix(WallTime::now().unix_secs(), 0))
+    }
+
+    fn time_stamped(&mut self, time: WallTime) {
+        let (sec_past_epoch, nsec) = epics_time_parts(time);
+        self.rval = sec_past_epoch;
+        self.val = if self.rval == 0 {
+            "-NULL-".into()
+        } else {
+            self.format_time(sec_past_epoch, nsec)
+        };
     }
 
     fn declared_fields(&self) -> &'static [FieldDesc] {
@@ -243,9 +198,6 @@ impl Record for TimestampRecord {
         Some(dbd_generated::TIMESTAMP_DBADDR)
     }
 
-    /// C `timestampRecord.c:90` reads `ptimestamp->tse`. The framework
-    /// owns `dbCommon.tse`; this hook captures it so `process()` can
-    /// take the device-time branch.
     fn set_process_context(&mut self, ctx: &ProcessContext) {
         self.tse = ctx.tse;
     }

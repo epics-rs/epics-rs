@@ -40,8 +40,9 @@
 //! "something that always fails", and that is precisely how C makes it alarm on
 //! every process instead of only at compile time.
 
-use crate::calc::{CalcError, CompiledExpr, Rpcl, calc_error_str};
+use crate::calc::{CalcError, CompiledExpr, ExprKind, Rpcl, calc_error_str};
 use crate::server::recgbl::{PutReport, ReportTail, ReportText};
+use crate::types::PvString;
 
 /// C `postfix()` success status.
 pub(crate) const POSTFIX_OK: i32 = 0;
@@ -125,7 +126,7 @@ impl CalcCompile {
         &self,
         pmessage: &'static str,
         field: &'static str,
-        expr: &str,
+        expr: &PvString,
     ) -> Option<PutReport> {
         self.error_str().map(|error| PutReport::RecordError {
             status: "Illegal field value",
@@ -133,7 +134,7 @@ impl CalcCompile {
             then: Some(ReportTail::InExpression {
                 field,
                 error,
-                expr: ReportText::new(expr),
+                expr: ReportText::new(&expr.as_str_lossy()),
             }),
         })
     }
@@ -141,7 +142,7 @@ impl CalcCompile {
     /// [`Self::report_record_error`], then the `calcErrorStr` line calc and
     /// calcout follow it with (`calcRecord.c:108-109`,
     /// `calcoutRecord.c:195-196`), naming `name.field` and its expression.
-    pub fn report_in_expression(&self, name: &str, pmessage: &str, field: &str, expr: &str) {
+    pub fn report_in_expression(&self, name: &str, pmessage: &str, field: &str, expr: &PvString) {
         if let Some(why) = self.error_str() {
             self.report_record_error(name, pmessage);
             crate::runtime::log::errlog_vprintf(format_args!(
@@ -153,20 +154,20 @@ impl CalcCompile {
 
 /// C base `postfix()` (`postfix.c`) — the numeric engine behind calc, calcout
 /// and swait. An empty expression is `CALC_ERR_NULL_ARG`, status -1
-/// (`crate::calc::compile` owns that rule).
-pub(crate) fn postfix_into<const N: usize>(expr: &str, rpcl: &mut Rpcl<N>) -> CalcCompile {
-    CalcCompile::place(crate::calc::compile(expr), rpcl)
+/// (`crate::calc::compile_bytes` owns that rule).
+pub(crate) fn postfix_into<const N: usize>(expr: &[u8], rpcl: &mut Rpcl<N>) -> CalcCompile {
+    CalcCompile::place(crate::calc::compile_bytes(expr, ExprKind::Numeric), rpcl)
 }
 
 /// C `sCalcPostfix()` (`sCalcPostfix.c:410-434`) — the string engine behind
 /// scalcout and transform. An empty expression is a valid empty program,
 /// status 0, unlike base `postfix()`.
-pub(crate) fn scalc_postfix_into<const N: usize>(expr: &str, rpcl: &mut Rpcl<N>) -> CalcCompile {
-    CalcCompile::place(crate::calc::scalc_compile(expr), rpcl)
+pub(crate) fn scalc_postfix_into<const N: usize>(expr: &[u8], rpcl: &mut Rpcl<N>) -> CalcCompile {
+    CalcCompile::place(crate::calc::compile_bytes(expr, ExprKind::String), rpcl)
 }
 
 /// C `aCalcPostfix()` (`aCalcPostfix.c:410-441`) — the array engine behind
 /// acalcout. An empty expression is a valid empty program, status 0.
-pub(crate) fn acalc_postfix_into<const N: usize>(expr: &str, rpcl: &mut Rpcl<N>) -> CalcCompile {
-    CalcCompile::place(crate::calc::acalc_compile(expr), rpcl)
+pub(crate) fn acalc_postfix_into<const N: usize>(expr: &[u8], rpcl: &mut Rpcl<N>) -> CalcCompile {
+    CalcCompile::place(crate::calc::compile_bytes(expr, ExprKind::Array), rpcl)
 }

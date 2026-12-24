@@ -26,8 +26,8 @@ use std::sync::Arc;
 use crate::pvdata::{PvField, ScalarValue, TypedScalarArray};
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::{
-    LinkForward, LinkForwardRefused, LinkHolder, LinkOpen, LinkPutOp, LinkRef, LinkSet,
-    PutAdmission, PvDatabase,
+    LinkForward, LinkForwardRefused, LinkHolder, LinkOpen, LinkPutOp, LinkRead, LinkRef, LinkSet,
+    LinkWant, PutAdmission, PvDatabase,
 };
 use epics_base_rs::server::record::{
     JlinkValue, PVAJSON_IDENTITY_SEP, pvajson_identity_key, pvajson_identity_parts,
@@ -1078,6 +1078,37 @@ impl LinkSet for PvaLinkResolver {
         self.reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         value
+    }
+
+    /// `LinkWant::string` changes nothing: `pvaGetValue` has the one NT value.
+    fn read_link(&self, link: LinkRef<'_>, _: LinkWant) -> LinkRead {
+        if !self.is_enabled() {
+            return LinkRead::default();
+        }
+        let Some(full) = link_text(link.name) else {
+            return LinkRead::default();
+        };
+        let cfg = self.inp_cfg_for(full);
+        let link = self
+            .registry
+            .try_get_channel(&cfg.pv_name, cfg.pipeline, cfg.queue_size);
+        let served = link
+            .as_ref()
+            .and_then(|link| link.read_link(&cfg.field, cfg.sevr, pvfield_to_epics_value));
+        if served.is_some() {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut read = served.unwrap_or_default();
+        if cfg.time {
+            read.read_time = read.time.or_else(|| {
+                Some(link.map_or(
+                    (super::link::NO_TIME.0, super::link::NO_TIME.1, 0),
+                    |link| link.snap_stamp(&cfg.field),
+                ))
+            });
+        }
+        read
     }
 
     /// `pvaGetValue`'s `!self->valid()` arm, which raises `"%s Disconn"`
@@ -5117,6 +5148,97 @@ mod tests {
             epics_base_rs::server::recgbl::alarm_status::LINK_ALARM,
             "a retry forward is sent, not refused"
         );
+    }
+
+    /// Update `n` of an NTScalar: its time is `EPOCH + n`, and an odd one is in
+    /// MAJOR.
+    fn whole_update(n: u64) -> PvField {
+        use crate::pvdata::PvStructure;
+        let mut alarm = PvStructure::new("alarm_t");
+        for (name, v) in [("severity", 2 * (n % 2) as i32), ("status", 0)] {
+            let v = PvField::Scalar(ScalarValue::Int(v));
+            alarm.fields.push((name.into(), v));
+        }
+        let mut time = PvStructure::new("time_t");
+        let secs = PvField::Scalar(ScalarValue::Long((EPOCH + n) as i64));
+        time.fields.push(("secondsPastEpoch".into(), secs));
+        let nanos = PvField::Scalar(ScalarValue::Int(0));
+        time.fields.push(("nanoseconds".into(), nanos));
+        let mut root = PvStructure::new("epics:nt/NTScalar:1.0");
+        let value = PvField::Scalar(ScalarValue::Double(n as f64));
+        root.fields.push(("value".into(), value));
+        root.fields
+            .push(("alarm".into(), PvField::Structure(alarm)));
+        root.fields
+            .push(("timeStamp".into(), PvField::Structure(time)));
+        PvField::Structure(root)
+    }
+
+    const EPOCH: u64 = 1_000_000_000;
+
+    /// pvxs `pvaGetValue` serves value, severity and stamp under one channel
+    /// lock (`pvalink_lset.cpp:233-290`), so a record reading while the
+    /// channel's monitor delivers stores one update, by its own pva link and
+    /// by a calc link's `time` input.
+    #[epics_base_rs::epics_test]
+    async fn a_pva_link_read_stores_one_update() {
+        use epics_base_rs::server::record::AlarmSeverity;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let resolver = PvaLinkResolver::new(crate::test_reactor());
+        let cfg = default_inp_cfg("ONE");
+        let (link, connected) =
+            PvaLink::for_test_with_monitor_flag(cfg.clone(), Some(whole_update(0)));
+        connected.up();
+        let link = Arc::new(link);
+        resolver.registry.insert_for_test(&cfg, link.clone());
+        let lset = resolver.clone();
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .register_link_type("pva", move |db| async move {
+                lset.attach_database((*db).clone());
+                db.register_link_set("pva", Arc::new(lset)).await;
+                Vec::new()
+            })
+            .db_string(
+                r#"record(ai, "TSE") { field(TSE, "-2") field(INP, {pva:{pv:"ONE", sevr:"MS"}}) }
+                   record(ao, "TIME") { field(TSE, "-2") field(OMSL, "closed_loop")
+                       field(DOL, {pva:{pv:"ONE", sevr:"MS", time:true}}) }
+                   record(ai, "CALC") { field(TSE, "-2")
+                       field(INP, {calc:{expr:"A", args:[{pva:{pv:"ONE", sevr:"MS"}}], time:"A"}}) }"#,
+                &std::collections::HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.ioc_init().await;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let monitor = std::thread::spawn(move || {
+            let mut n = 0;
+            while !stopped.load(Ordering::Relaxed) {
+                n += 1;
+                link.set_latest_for_test(whole_update(n));
+            }
+        });
+        let mut torn = [("TSE", 0), ("TIME", 0), ("CALC", 0)];
+        for (name, torn) in &mut torn {
+            for _ in 0..3000 {
+                let _ = db.process_record(*name).await;
+                let rec = db.get_record(*name).unwrap();
+                let rec = rec.read();
+                let n = rec.common.time.unix_secs() - EPOCH;
+                let severity = match n % 2 {
+                    1 => AlarmSeverity::Major,
+                    _ => AlarmSeverity::NoAlarm,
+                };
+                let whole = (Some(EpicsValue::Double(n as f64)), severity);
+                *torn += usize::from((rec.record.val(), rec.common.sevr) != whole);
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        monitor.join().unwrap();
+        assert_eq!(torn, [("TSE", 0), ("TIME", 0), ("CALC", 0)]);
     }
 
     /// Two forwards to one PV share its channel but not its `retry`: pvxs

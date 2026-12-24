@@ -7,7 +7,7 @@
 //! yields `nReq = 1` → `NORD = 1`. The pre-fix port's put_field fallback
 //! (`other => { nord = 1; val = other }`) stored the scalar variant instead,
 //! which broke three things at once on the everyday `DOL="SETPOINT"`
-//! closed-loop aao: `array_content_bytes` has no scalar arm, so the On-Change
+//! closed-loop aao: `array_content_bytes` hashes no scalar, so the On-Change
 //! hash went empty and MPST/APST posting died; `resize_val_preserving` found no
 //! array variant and reallocated; and the scalar propagated to the OUT target.
 //!

@@ -52,7 +52,7 @@ use epics_base_rs::server::recgbl::alarm_status::{
     CALC_ALARM, COMM_ALARM, NO_ALARM, READ_ALARM, TIMEOUT_ALARM, UDF_ALARM, WRITE_ALARM,
 };
 use epics_base_rs::server::recgbl::{
-    AlarmResetResult, EventMask, alarm_condition_string, get_time_stamp, rec_gbl_set_sevr,
+    AlarmResetResult, EventMask, alarm_condition_string, rec_gbl_set_sevr,
 };
 use epics_base_rs::server::record::{
     AlarmSeverity, CommonFields, EPICS_TIME_EVENT_DEVICE_TIME, HwLink, OwnFrame, ParsedLink,
@@ -1029,11 +1029,10 @@ impl StreamHooks {
             }
             let time = if own {
                 // if getting time from own record, update timestamp first
-                self.with_record(|_, common| {
-                    if let Some(time) = get_time_stamp(common.tse(), common.time) {
-                        common.time = time;
-                    }
-                    common.time
+                self.shared.slot.held(|held| {
+                    let time = held.time_stamp();
+                    held.with(|_, common| common.time = time);
+                    time
                 })
             } else {
                 db.with_instance(addr.record.as_bytes(), |_, common| common.time)

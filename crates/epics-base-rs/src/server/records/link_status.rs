@@ -271,8 +271,8 @@ pub(crate) fn dbf_static_code(ft: DbFieldType) -> i16 {
     }
 }
 
-/// What a record's `init_record` makes of a link that names a PV, and which
-/// links its `checkLinks` re-reads. The C records do not agree.
+/// What a record's `init_record` makes of a link that names a PV. The C
+/// records do not agree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkRule {
     /// Base `calcoutRecord.c:169-189`, `:744-760`: `dbLinkIsVolatile` — every
@@ -283,9 +283,9 @@ pub enum LinkRule {
     /// synApps `sCalcoutRecord.c:264`, `aCalcoutRecord.c:219`,
     /// `transformRecord.c:450`, std `throttleRecord.c:194`, and sseq's
     /// `special()` (`sseqRecord.c:1006`, `:1051`): `dbNameToAddr` of the PV
-    /// name — a name this IOC holds is `Local PV` whatever its modifier, and
-    /// `checkLinks` re-reads only the CA links left. An `Ext PV NC` re-checks
-    /// after 1 s from `init_record`, 0.5 s from `special()`.
+    /// name — a name this IOC holds is `Local PV` whatever its modifier. An
+    /// `Ext PV NC` re-checks after 1 s from `init_record`, 0.5 s from
+    /// `special()`.
     Locality,
     /// sseq's `init_record` (`sseqRecord.c:208`, `:227`): only a DB link to a
     /// local name is `Local PV`; a CA link is external.
@@ -293,22 +293,6 @@ pub enum LinkRule {
 }
 
 impl LinkRule {
-    /// Whether this rule's `checkLinks` visits `link`, the field's link after
-    /// `dbInitLink`: `dbLinkIsVolatile` for base, `plink->type == CA_LINK`
-    /// for synApps.
-    pub(crate) fn visits(
-        self,
-        db: &crate::server::database::PvDatabase,
-        link: &crate::server::record::ParsedLink,
-    ) -> bool {
-        match self {
-            Self::Volatile => db.link_is_volatile(link),
-            Self::Locality | Self::DbLink => {
-                link.link_type_after_init() == crate::server::record::DbLinkType::CaLink
-            }
-        }
-    }
-
     /// The `callbackRequestDelayed` `init_record` makes for an `Ext PV NC`.
     pub fn init_recheck(self) -> Option<std::time::Duration> {
         match self {
@@ -439,20 +423,19 @@ pub(crate) fn classify_parsed_link(
     if crate::server::recgbl::simm::is_constant(parsed) {
         return (LINK_CON, DBF_UNKNOWN);
     }
-    // Base calcout asks the lset (`dbLink.c:218-230`): a hardware link has
-    // none, so it is constant; a state link's is neither constant nor
-    // volatile (`lnkState.c:213-214`), so it is local.
-    if rule == LinkRule::Volatile {
-        match parsed {
-            ParsedLink::Hw(_) => return (LINK_CON, DBF_UNKNOWN),
-            ParsedLink::State(_) => return (LINK_LOC, DBF_UNKNOWN),
-            // lnkCalc's lset is volatile, and `lnkCalc_isConn` answers from
-            // its children, constants among them (`lnkCalc.c:495-519`).
-            ParsedLink::Calc(_) if handle.link_connected(parsed) => {
-                return (LINK_EXT_OK, DBF_UNKNOWN);
-            }
-            _ => {}
+    // A state link's lset is neither constant nor volatile
+    // (`lnkState.c:213-214`), so it is local. lnkCalc's is volatile, and
+    // `lnkCalc_isConn` answers from its children, constants among them
+    // (`lnkCalc.c:495-519`). Under every rule, as a constant one is above.
+    match parsed {
+        // Base calcout asks the lset (`dbLink.c:218-230`), and a hardware
+        // link has none.
+        ParsedLink::Hw(_) if rule == LinkRule::Volatile => return (LINK_CON, DBF_UNKNOWN),
+        ParsedLink::State(_) => return (LINK_LOC, DBF_UNKNOWN),
+        ParsedLink::Calc(_) if handle.link_connected(parsed) => {
+            return (LINK_EXT_OK, DBF_UNKNOWN);
         }
+        _ => {}
     }
     // `dbNameToAddr` decides the status; the type is the one the link's
     // channel delivers, through its filters.

@@ -97,8 +97,9 @@
 use crate::error::{CaError, CaResult};
 use crate::server::record::{CycleCell, CycleValue};
 use crate::server::record::{
-    CycleMarks, CyclePostMask, InputFetchPolicy, InputLinkRequest, LinkReadAs, LinkType, OutTarget,
-    ProcessAction, ProcessOutcome, Record, RecordProcessResult,
+    CycleMarks, CyclePostMask, DbLinkType, InputFetchPolicy, InputLinkRequest, LinkFieldType,
+    LinkReadAs, LinkType, OutTarget, ProcessAction, ProcessOutcome, Record, RecordProcessResult,
+    parse_link_field,
 };
 use crate::server::record::{RecordFields, record_impl};
 use crate::types::{EpicsValue, PvString};
@@ -108,8 +109,8 @@ use crate::calc::{ArrayInputs, Rpcl, acalc_eval};
 // `LINK_CON` (= 3, the `Constant` link-status index) is the value C
 // `init_record` writes for an unconfigured link; shared with `calcout`.
 use super::link_status::{
-    CheckBand, LINK_CON, LINK_EXT_OK, LINK_LOC, LinkCheck, LinkCheckSpec, LinkCheckState, LinkRole,
-    LinkRule, LinkStatusGen, LinkStatusPosts, post_link_status,
+    CheckBand, LINK_CON, LINK_EXT_NC, LINK_EXT_OK, LINK_LOC, LinkCheck, LinkCheckSpec,
+    LinkCheckState, LinkRole, LinkRule, LinkStatusGen, LinkStatusPosts, post_link_status,
 };
 use crate::server::database::AsyncDbHandle;
 use crate::server::recgbl::PutReport;
@@ -469,7 +470,7 @@ pub struct AcalcoutRecord {
     nuse_post_pending: Option<CyclePostMask>,
 
     // --- CALC ---
-    pub calc: String,
+    pub calc: PvString,
     /// C `RPCL`. Always a program: an empty or uncompilable CALC carries C's
     /// empty `END_EXPRESSION` postfix, which `aCalcPerform` refuses to run
     /// (`aCalcPerform.c:312-314`), so the record alarms on every process.
@@ -479,7 +480,7 @@ pub struct AcalcoutRecord {
     clcv: i32,
 
     // --- OCAL / output-data option ---
-    pub ocal: String,
+    pub ocal: PvString,
     /// C `ORPC`. Same contract as [`Self::rpcl`].
     #[state]
     orpc: Rpcl<ACALCOUT_RPCL_SIZE>,
@@ -639,10 +640,10 @@ impl Default for AcalcoutRecord {
             nelm: 1, // dbd initial("1")
             nuse: 0, // dbd initial("0")
             nuse_post_pending: None,
-            calc: String::new(),
+            calc: PvString::new(),
             rpcl: Rpcl::empty(),
             clcv: 0,
-            ocal: String::new(),
+            ocal: PvString::new(),
             orpc: Rpcl::empty(),
             oclv: 0,
             dopt: 0,
@@ -1088,14 +1089,14 @@ impl AcalcoutRecord {
     /// `aCalcoutRecordDebug >= 10`. The report is returned, not printed:
     /// `special()` runs under the put's hold.
     fn recompile_calc(&mut self, pmessage: &'static str) -> Option<PutReport> {
-        let compiled = calc_compile::acalc_postfix_into(&self.calc, &mut self.rpcl);
+        let compiled = calc_compile::acalc_postfix_into(self.calc.as_bytes(), &mut self.rpcl);
         self.clcv = compiled.status;
         Self::bad_expr_report(self.clcv, pmessage)
     }
 
     /// C `aCalcoutRecord.c::special:483-490` — same, into ORPC/OCLV.
     fn recompile_ocal(&mut self, pmessage: &'static str) -> Option<PutReport> {
-        let compiled = calc_compile::acalc_postfix_into(&self.ocal, &mut self.orpc);
+        let compiled = calc_compile::acalc_postfix_into(self.ocal.as_bytes(), &mut self.orpc);
         self.oclv = compiled.status;
         Self::bad_expr_report(self.oclv, pmessage)
     }
@@ -1195,19 +1196,16 @@ impl AcalcoutRecord {
     /// scalar source delivers a single element (the rest are zero-padded at
     /// use).
     fn coerce_array(value: EpicsValue) -> Option<Vec<f64>> {
+        if !value.is_array() {
+            return value.to_f64().map(|v| vec![v]);
+        }
+        let value = match value {
+            EpicsValue::DoubleArray(_) => value,
+            other => other.get_convert(crate::types::DbFieldType::Double).ok()?,
+        };
         match value {
             EpicsValue::DoubleArray(v) => Some(v.to_vec()),
-            EpicsValue::FloatArray(v) => Some(v.into_iter().map(|x| x as f64).collect()),
-            EpicsValue::LongArray(v) => Some(v.into_iter().map(|x| x as f64).collect()),
-            EpicsValue::ShortArray(v) => Some(v.into_iter().map(|x| x as f64).collect()),
-            EpicsValue::UShortArray(v) => Some(v.into_iter().map(|x| x as f64).collect()),
-            EpicsValue::ULongArray(v) => Some(v.into_iter().map(|x| x as f64).collect()),
-            EpicsValue::Int64Array(v) => Some(v.into_iter().map(|x| x as f64).collect()),
-            EpicsValue::UInt64Array(v) => Some(v.into_iter().map(|x| x as f64).collect()),
-            EpicsValue::EnumArray(v) => Some(v.into_iter().map(|x| x as f64).collect()),
-            // DBF_CHAR is signed epicsInt8 (see `EpicsValue::to_f64`).
-            EpicsValue::CharArray(v) => Some(v.into_iter().map(|x| (x as i8) as f64).collect()),
-            other => other.to_f64().map(|v| vec![v]),
+            _ => None,
         }
     }
 }
@@ -2414,6 +2412,9 @@ impl Record for AcalcoutRecord {
     /// value, no LINK alarm, no gate. A link it does read fails as a scalar
     /// one does (`:1098-1099`).
     ///
+    /// A JSON link that is down is read all the same, for the alarm: C's
+    /// `checkLinks` never finds one connected, so it has no skip to keep.
+    ///
     /// Inside that gate and ahead of `dbGetLink`, C allocates the array field
     /// and the shared PAA compare buffer (`:1082-1094`), so a read that then
     /// fails has still paid for both. This answer is that seam: the fetch
@@ -2424,18 +2425,24 @@ impl Record for AcalcoutRecord {
         let Some(i) = Self::ina_index(link_field) else {
             return InputLinkRequest::As(LinkReadAs::Native);
         };
-        match self.link_status[ACALCOUT_NUMERIC_INPUTS + i] {
-            LINK_EXT_OK | LINK_LOC => {
-                // No post or PMEM here: `monitor()`'s tail closes the cycle.
-                self.mem.allocate(ArrayBuf::Arr(i), self.nelm);
-                self.mem.allocate(ArrayBuf::Paa, self.nelm);
-                InputLinkRequest::As(LinkReadAs::Array {
-                    dbr: crate::types::DbFieldType::Double,
-                    n_request: self.num_elements(),
-                })
+        let read = match self.link_status[ACALCOUT_NUMERIC_INPUTS + i] {
+            LINK_EXT_OK | LINK_LOC => true,
+            LINK_EXT_NC => {
+                parse_link_field(self.ina_links[i].as_bytes(), LinkFieldType::In).db_link_type()
+                    == DbLinkType::JsonLink
             }
-            _ => InputLinkRequest::NotRead,
+            _ => false,
+        };
+        if !read {
+            return InputLinkRequest::NotRead;
         }
+        // No post or PMEM here: `monitor()`'s tail closes the cycle.
+        self.mem.allocate(ArrayBuf::Arr(i), self.nelm);
+        self.mem.allocate(ArrayBuf::Paa, self.nelm);
+        InputLinkRequest::As(LinkReadAs::Array {
+            dbr: crate::types::DbFieldType::Double,
+            n_request: self.num_elements(),
+        })
     }
 
     /// The request above reads IAAV..ILLV and NUSE.
@@ -2741,6 +2748,44 @@ mod tests {
             rec.get_field("AVAL"),
             Some(EpicsValue::DoubleArray(vec![7.0].into()))
         );
+    }
+
+    #[test]
+    fn an_array_of_every_type_lands_in_aa() {
+        for (value, want) in [
+            (EpicsValue::CharArray(vec![1, 0xff].into()), [1.0, -1.0]),
+            (EpicsValue::UCharArray(vec![1, 0xff].into()), [1.0, 255.0]),
+            (EpicsValue::ShortArray(vec![1, -1].into()), [1.0, -1.0]),
+            (
+                EpicsValue::UShortArray(vec![1, 65535].into()),
+                [1.0, 65535.0],
+            ),
+            (EpicsValue::EnumArray(vec![1, 65535].into()), [1.0, 65535.0]),
+            (EpicsValue::LongArray(vec![1, -1].into()), [1.0, -1.0]),
+            (
+                EpicsValue::ULongArray(vec![1, u32::MAX].into()),
+                [1.0, u32::MAX as f64],
+            ),
+            (EpicsValue::Int64Array(vec![1, -1].into()), [1.0, -1.0]),
+            (
+                EpicsValue::UInt64Array(vec![1, 1 << 40].into()),
+                [1.0, (1u64 << 40) as f64],
+            ),
+            (EpicsValue::FloatArray(vec![1.0, 0.5].into()), [1.0, 0.5]),
+            (EpicsValue::DoubleArray(vec![1.0, 0.1].into()), [1.0, 0.1]),
+            (
+                EpicsValue::StringArray(vec!["1".into(), "0.1".into()].into()),
+                [1.0, 0.1],
+            ),
+        ] {
+            let mut rec = AcalcoutRecord {
+                nelm: 2,
+                ..Default::default()
+            };
+            let from = format!("{value:?}");
+            rec.put_field("AA", value).expect(&from);
+            assert_eq!(rec.arr_vals[0], want, "{from}");
+        }
     }
 
     #[test]

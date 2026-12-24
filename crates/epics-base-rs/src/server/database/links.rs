@@ -68,19 +68,39 @@ fn filter_read(
     chain.apply_to_read_log(head, v.clone()).unwrap_or(v)
 }
 
+/// What `dbGetTimeStampTag` gives of a link's source; no tag from a CA link
+/// or a simple PV ([`PvDatabase::db_get_time_stamp_tag`]).
+pub(crate) type SourceTime = (crate::types::WallTime, Option<u64>);
+
+/// Where a link read leaves its source's time, for a reader that wants the
+/// time of the value it stores: the read fills it from the same update. It
+/// says nothing of a read that failed.
+pub(crate) type TimeSlot<'a> = Option<&'a mut Option<SourceTime>>;
+
+fn record_time(instance: &crate::server::record::RecordInstance) -> SourceTime {
+    (instance.common.time, Some(instance.common.utag))
+}
+
 /// A link's read of the simple PV `pv`, filtered under the head of the PV's
 /// own snapshot.
 fn simple_pv_read(
     chain: Option<&crate::server::database::filters::FilterChain>,
     pv: &crate::server::pv::ProcessVariable,
+    time: TimeSlot<'_>,
 ) -> EpicsValue {
+    if chain.is_none() && time.is_none() {
+        return pv.get();
+    }
+    let read = pv.snapshot();
+    if let Some(time) = time {
+        *time = Some((read.timestamp, None));
+    }
     match chain {
         Some(chain) => {
-            let read = pv.snapshot();
             let chain = chain.clone().open(pv.no_elements() as usize);
             filter_read(&chain, crate::server::pv::LogHead::of(&read), read.value)
         }
-        None => pv.get(),
+        None => read.value,
     }
 }
 
@@ -1468,7 +1488,11 @@ impl PvDatabase {
 
     /// A DB link's target read by name, for a link whose answer settled
     /// `Absent`.
-    fn read_db_target_by_name(&self, db: &crate::server::record::DbLink) -> TargetValue {
+    fn read_db_target_by_name(
+        &self,
+        db: &crate::server::record::DbLink,
+        time: TimeSlot<'_>,
+    ) -> TargetValue {
         use crate::server::record::DbLinkAnswer;
         let target = db.target();
         match self.link_target(target.record.as_bytes()) {
@@ -1476,9 +1500,9 @@ impl PvDatabase {
             // revision moved: read through the re-resolved answer, once. A
             // target gone again by then has nothing readable this cycle.
             LinkTarget::Local(_) => match self.db_link_answer(db) {
-                DbLinkAnswer::Local(at) => self.target_value_of(&at, db),
+                DbLinkAnswer::Local(at) => self.target_value_of(&at, db, time),
                 DbLinkAnswer::SimplePv { pv, chain, .. } => {
-                    TargetValue::NoRecord(Some(simple_pv_read(chain.as_deref(), &pv)))
+                    TargetValue::NoRecord(Some(simple_pv_read(chain.as_deref(), &pv, time)))
                 }
                 DbLinkAnswer::Absent { .. } | DbLinkAnswer::External => TargetValue::NoRecord(None),
             },
@@ -1492,7 +1516,7 @@ impl PvDatabase {
                 };
                 TargetValue::NoRecord(
                     self.db_link_simple_pv(db)
-                        .map(|pv| simple_pv_read(chain.as_deref(), &pv)),
+                        .map(|pv| simple_pv_read(chain.as_deref(), &pv, time)),
                 )
             }
             LinkTarget::External => TargetValue::External,
@@ -1504,8 +1528,9 @@ impl PvDatabase {
         &self,
         at: &crate::server::record::record_instance::ResolvedTarget,
         db: &crate::server::record::DbLink,
+        time: TimeSlot<'_>,
     ) -> TargetValue {
-        let (value, alarm) = self.read_field_of(at, db);
+        let (value, alarm) = self.read_field_of(at, db, time);
         TargetValue::Record(value, SourceId::of(&at.rec), alarm)
     }
 
@@ -1528,6 +1553,7 @@ impl PvDatabase {
         db: &crate::server::record::DbLink,
         at: &crate::server::record::record_instance::ResolvedTarget,
         render_requested: bool,
+        time: TimeSlot<'_>,
     ) -> RenderedRead {
         // A shadowed target has no address (`resolve_db_link`).
         let target = db.target();
@@ -1539,6 +1565,9 @@ impl PvDatabase {
             Some(set) => at.rec.read_in(set),
             None => at.rec.read(),
         };
+        if let Some(time) = time {
+            *time = Some(record_time(&instance));
+        }
         // The read log's head, taken under the same hold as the value.
         let filter = at
             .chain
@@ -1592,8 +1621,12 @@ impl PvDatabase {
         &self,
         at: &crate::server::record::record_instance::ResolvedTarget,
         db: &crate::server::record::DbLink,
+        time: TimeSlot<'_>,
     ) -> (Option<EpicsValue>, Option<LinkAlarm>) {
         let instance = at.rec.read();
+        if let Some(time) = time {
+            *time = Some(record_time(&instance));
+        }
         let alarm = (db.monitor_switch != crate::server::record::MonitorSwitch::NoMaximize)
             .then(|| LinkAlarm::committed(&instance.common));
         let target = db.target();
@@ -1779,6 +1812,7 @@ impl PvDatabase {
         link: &crate::server::record::ParsedLink,
         render: bool,
         visited: &mut ProcStack,
+        time: TimeSlot<'_>,
     ) -> RenderedRead {
         // PP: process a Passive DB source before reading, threading the
         // caller's chain state so an A<->B cycle terminates at the existing
@@ -1789,7 +1823,7 @@ impl PvDatabase {
         {
             return (None, None, None);
         }
-        let (value, alarm, render) = self.read_link_value_and_alarm(link, src, render);
+        let (value, alarm, render) = self.read_link_value_and_alarm(link, src, render, time);
         // A failed read inherits NOTHING: the gate
         // [`Self::read_link_with_alarm_at`] applies, kept at the primitive
         // here too so the illegal "no value, but here is the source's
@@ -1871,6 +1905,7 @@ impl PvDatabase {
             link,
             read_as.renders_at_source(),
             visited,
+            None,
         );
         let Some(value) = value else {
             return (empty_read_fetch(link), None, None);
@@ -2184,21 +2219,7 @@ impl PvDatabase {
         if let Some(render) = render {
             return render.dbr_string(value);
         }
-        let value = element_0(value)?;
-        // An external ENUM read as `DBR_STRING` is the server's string, off
-        // the lset's `DBR_STRING` monitor; C `dbCaGetLink` fails the read
-        // until that monitor's first event (`dbCa.c:436-454`). An lset with
-        // no such monitor leaves the index digits.
-        if let EpicsValue::Enum(_) = value
-            && let Some(external) = self.external_view(link)
-        {
-            match self.external_enum_string(external) {
-                super::EnumString::Got(s) => return Some(s),
-                super::EnumString::Pending => return None,
-                super::EnumString::NotServed => {}
-            }
-        }
-        crate::server::record::value_as_dbr_string(&value)
+        crate::server::record::value_as_dbr_string(&element_0(value)?)
     }
 
     /// lnkCalc evaluation: resolve each input, bind the calc engine's
@@ -2294,7 +2315,9 @@ impl PvDatabase {
                 CalcArg::Literal(n) => *n,
                 CalcArg::Link(link) => {
                     use crate::server::recgbl::simm::LinkFetch;
-                    let (fetch, alarm) = self.read_calc_input(link, reader);
+                    let mut time = None;
+                    let (fetch, alarm) =
+                        self.read_calc_input(link, reader, (tinp == Some(i)).then_some(&mut time));
                     if let Some(alarm) = alarm {
                         raise(&mut raised, alarm);
                     }
@@ -2302,9 +2325,8 @@ impl PvDatabase {
                         calc.val.set_arg(i, value);
                     }
                     // `readLocked` (`lnkCalc.c:539-549`).
-                    if tinp == Some(i)
-                        && !matches!(fetch, LinkFetch::Failed)
-                        && let Some((time, utag)) = self.db_get_time_stamp_tag(link)
+                    if !matches!(fetch, LinkFetch::Failed)
+                        && let Some((time, utag)) = time
                     {
                         calc.val.set_stamp(time, utag);
                     }
@@ -2330,6 +2352,7 @@ impl PvDatabase {
         &self,
         link: &crate::server::record::ParsedLink,
         reader: Option<&Arc<RecordCell>>,
+        time: TimeSlot<'_>,
     ) -> (crate::server::recgbl::simm::LinkFetch, Option<LinkAlarm>) {
         use crate::server::recgbl::simm::LinkFetch;
         // A constant delivers nothing over what `dbLoadLink` put in `arg[i]`
@@ -2341,7 +2364,7 @@ impl PvDatabase {
         if link.external().is_some() && self.external_view(link).is_none() {
             return (LinkFetch::Failed, None);
         }
-        let (value, alarm, _) = self.read_link_value_and_alarm(link, reader, false);
+        let (value, alarm, _) = self.read_link_value_and_alarm(link, reader, false, time);
         let fetch = match value.map(link_value_as_f64) {
             Some(Some(value)) => LinkFetch::Value(EpicsValue::Double(value)),
             // `nReq` is not NULL, so a CA child is `dbCaGetLink`'s counted
@@ -2392,8 +2415,9 @@ impl PvDatabase {
         reader: Option<&Arc<RecordCell>>,
         link: &crate::server::record::ParsedLink,
         render: bool,
+        time: TimeSlot<'_>,
     ) -> RenderedFetch {
-        self.read_link_with_alarm_at(reader, link, None, render)
+        self.read_link_with_alarm_at(reader, link, None, render, time)
     }
 
     /// [`Self::read_link_with_alarm`] with the link's local target already
@@ -2414,6 +2438,7 @@ impl PvDatabase {
         link: &crate::server::record::ParsedLink,
         at: Option<&crate::server::record::record_instance::ResolvedTarget>,
         render: bool,
+        time: TimeSlot<'_>,
     ) -> RenderedFetch {
         use crate::server::recgbl::simm::LinkFetch;
         // C `dbDbGetValue` through the link's `dbAddr`: the target in hand
@@ -2426,9 +2451,9 @@ impl PvDatabase {
         // is a `break` — so its alarm is not carried to the fold that
         // would drop it.
         if let (crate::server::record::ParsedLink::Db(db), Some(at)) = (link, at) {
-            return self.read_db_link_at(None, None, db, at, render);
+            return self.read_db_link_at(None, None, db, at, render, time);
         }
-        let (value, alarm, render) = self.read_link_value_and_alarm(link, reader, render);
+        let (value, alarm, render) = self.read_link_value_and_alarm(link, reader, render, time);
         let fetch = match value {
             Some(v) => LinkFetch::Value(v),
             None => empty_read_fetch(link),
@@ -2478,9 +2503,10 @@ impl PvDatabase {
         db: &crate::server::record::DbLink,
         at: &crate::server::record::record_instance::ResolvedTarget,
         render: bool,
+        time: TimeSlot<'_>,
     ) -> RenderedFetch {
         use crate::server::recgbl::simm::LinkFetch;
-        match self.read_db_at(held, reader, db, at, render) {
+        match self.read_db_at(held, reader, db, at, render, time) {
             (Some(v), alarm, render) => (LinkFetch::Value(v), alarm, render),
             (None, ..) => (LinkFetch::Failed, None, None),
         }
@@ -2509,9 +2535,14 @@ impl PvDatabase {
             let (value, alarm) = self.read_db_link_f64_at(held, db, at);
             return (value.map(EpicsValue::Double).ok_or(None), alarm);
         }
-        let (Some(value), alarm, render) =
-            self.read_db_at(Some(held), reader, db, at, read_as.renders_at_source())
-        else {
+        let (Some(value), alarm, render) = self.read_db_at(
+            Some(held),
+            reader,
+            db,
+            at,
+            read_as.renders_at_source(),
+            None,
+        ) else {
             return (Err(None), None);
         };
         let link = ReadLink::Resolved(link, at.route);
@@ -2548,7 +2579,7 @@ impl PvDatabase {
                 });
             return (Some(value), alarm);
         }
-        let (Some(v), alarm, _) = self.read_db_at(Some(held), None, db, at, false) else {
+        let (Some(v), alarm, _) = self.read_db_at(Some(held), None, db, at, false, None) else {
             return (None, None);
         };
         let f = match at.route.and_then(super::char_view::LinkRoute::text) {
@@ -2664,23 +2695,28 @@ impl PvDatabase {
         link: &crate::server::record::ParsedLink,
         reader: Option<&Arc<RecordCell>>,
         render: bool,
+        time: TimeSlot<'_>,
     ) -> RenderedRead {
         if let crate::server::record::ParsedLink::Db(db) = link {
             match self.db_link_answer(db) {
                 crate::server::record::DbLinkAnswer::Local(at) => {
-                    return self.read_db_at(None, None, db, &at, render);
+                    return self.read_db_at(None, None, db, &at, render, time);
                 }
                 crate::server::record::DbLinkAnswer::SimplePv { pv, chain, .. } => {
-                    return (Some(simple_pv_read(chain.as_deref(), &pv)), None, None);
+                    return (
+                        Some(simple_pv_read(chain.as_deref(), &pv, time)),
+                        None,
+                        None,
+                    );
                 }
                 crate::server::record::DbLinkAnswer::External => {
-                    let (value, alarm) = self.read_db_external(db);
+                    let (value, alarm) = self.read_external(db.external(), reader, render, time);
                     return (value, alarm, None);
                 }
                 crate::server::record::DbLinkAnswer::Absent { .. } => {}
             }
         }
-        let (value, alarm) = self.read_unresolved_link_value_and_alarm(link, reader);
+        let (value, alarm) = self.read_unresolved_link_value_and_alarm(link, reader, render, time);
         (value, alarm, None)
     }
 
@@ -3508,20 +3544,57 @@ impl PvDatabase {
         })
     }
 
-    /// A DB link whose target is not served here reads as the CA link C
-    /// makes it: value and raw remote alarm from the ca link set,
-    /// identical to the `Ca`/`Pva` arm of
-    /// [`Self::read_unresolved_link_value_and_alarm`].
-    fn read_db_external(
+    /// C `getValue` of an external link: the value, the alarm it raises on
+    /// its reader and the time it lends, off one
+    /// [`LinkSet::read_link`](super::LinkSet::read_link), with a miss staging
+    /// the link's open as [`Self::resolve_external_pv`] does. A DB link whose
+    /// target is not served here reads as the CA link C makes it.
+    fn read_external(
         &self,
-        db: &crate::server::record::DbLink,
+        link: crate::server::record::ExternalRef<'_>,
+        reader: Option<&Arc<RecordCell>>,
+        string: bool,
+        time: TimeSlot<'_>,
     ) -> (Option<EpicsValue>, Option<SourceAlarm>) {
-        let external = db.external();
-        (
-            self.resolve_external_pv(external),
-            self.external_link_alarm(external)
-                .map(SourceAlarm::external),
-        )
+        use super::processing::ext_time_pair;
+        let (scheme, lref) = Self::external_link_ref(link);
+        let want = super::LinkWant {
+            string,
+            time: time.is_some(),
+            read_time: reader.is_some(),
+        };
+        let read = super::link_put_queue::find_lset(&self.inner, scheme, |lset| {
+            Some(lset.read_link(lref, want))
+        })
+        .unwrap_or_default();
+        if read.value.is_none() {
+            self.stage_external_link_open(link);
+        }
+        if let (Some(reader), Some(stamp)) = (reader, read.read_time) {
+            stamp_reader(reader, ext_time_pair(stamp));
+        }
+        if let Some(time) = time {
+            *time = read.time.map(|stamp| {
+                let (time, utag) = ext_time_pair(stamp);
+                (time, (scheme != "ca").then_some(utag))
+            });
+        }
+        let alarm = read.severity.map(|sevr| {
+            SourceAlarm::external(LinkAlarm {
+                // remote STAT for MSS, else LINK_ALARM.
+                stat: read
+                    .status
+                    .map_or(crate::server::recgbl::alarm_status::LINK_ALARM, |stat| {
+                        stat as u16
+                    }),
+                sevr: crate::server::record::AlarmSeverity::from_u16(sevr as u16),
+                amsg: read
+                    .message
+                    .map(crate::server::record::SparseText::from)
+                    .unwrap_or_default(),
+            })
+        });
+        (read.value, alarm)
     }
 
     /// [`Self::read_link_value_and_alarm`] for every link that is not a DB
@@ -3532,6 +3605,8 @@ impl PvDatabase {
         &self,
         link: &crate::server::record::ParsedLink,
         reader: Option<&Arc<RecordCell>>,
+        render: bool,
+        mut time: TimeSlot<'_>,
     ) -> (Option<EpicsValue>, Option<SourceAlarm>) {
         match link {
             crate::server::record::ParsedLink::Db(db) => {
@@ -3547,12 +3622,14 @@ impl PvDatabase {
                 // link target spelled with an alias still propagates MS/NMS —
                 // and it comes off the cell the value was just read from, not
                 // a second lookup of the same name.
-                match self.read_db_target_by_name(db) {
+                match self.read_db_target_by_name(db, time.as_deref_mut()) {
                     TargetValue::Record(value, rec, alarm) => {
                         (value, alarm.map(|alarm| SourceAlarm::local(rec, alarm)))
                     }
                     TargetValue::NoRecord(value) => (value, None),
-                    TargetValue::External => self.read_db_external(db),
+                    TargetValue::External => {
+                        self.read_external(db.external(), reader, render, time)
+                    }
                 }
             }
             // A CONSTANT link delivers nothing at process time; the classifier
@@ -3586,25 +3663,19 @@ impl PvDatabase {
                 let external = link
                     .external()
                     .expect("Ca/Pva/PvaJson link carries a PV name");
-                let value = self.resolve_external_pv(external);
-                let alarm = self
-                    .external_link_alarm(external)
-                    .map(SourceAlarm::external);
-                if let Some(reader) = reader
-                    && let Some(stamp) = self.external_read_stamp(external)
-                {
-                    stamp_reader(reader, super::processing::ext_time_pair(stamp));
-                }
-                (value, alarm)
+                self.read_external(external, reader, render, time)
             }
             // A `lnkCalc` link computes its value from its own inputs; its
             // alarm is the `major`/`minor` one its `getValue` raises on the
-            // reader, not a source record's. The timestamp half is not
-            // here either — C keeps it on the link (`clink->time`) and serves
-            // it from the lset (`lnkCalc_getTimestampTag`), so this port
-            // answers it from `db_get_time_stamp_tag`, the one owner of
-            // link→timestamp.
-            crate::server::record::ParsedLink::Calc(calc) => self.read_calc_link(calc, reader),
+            // reader, not a source record's. Its time is the link's own
+            // (`clink->time`), which this read has just set.
+            crate::server::record::ParsedLink::Calc(calc) => {
+                let read = self.read_calc_link(calc, reader);
+                if let Some(time) = time {
+                    *time = self.db_get_time_stamp_tag(link);
+                }
+                read
+            }
             // `lnkState`'s lset implements no `getAlarm`, so a state link
             // reads as a value with no alarm to inherit.
             crate::server::record::ParsedLink::State(st) => (Some(self.read_state_link(st)), None),
@@ -3627,51 +3698,11 @@ impl PvDatabase {
         super::link_put_queue::find_lset(&self.inner, scheme, |lset| lset.time_stamp(lref))
     }
 
-    /// The stamp an external link's `getValue` writes into its reader:
-    /// [`LinkSet::read_time_stamp`](super::LinkSet::read_time_stamp).
-    fn external_read_stamp(
-        &self,
-        link: crate::server::record::ExternalRef<'_>,
-    ) -> Option<(i64, i32, u64)> {
-        let (scheme, lref) = Self::external_link_ref(link);
-        super::link_put_queue::find_lset(&self.inner, scheme, |lset| lset.read_time_stamp(lref))
-    }
-
-    /// Build a [`LinkAlarm`] from the registered lset's alarm
-    /// accessors for an external (CA / `{pva:…}`) link, or `None`
-    /// when no lset is registered or the lset reports no alarm.
-    ///
-    /// The lset's `alarm_severity` is the gated severity (see
-    /// [`crate::server::database::LinkSet::alarm_severity`]); when it
-    /// is `Some`, the `stat` is `LINK_ALARM` and the message comes
-    /// from `alarm_message`.
-    fn external_link_alarm(
-        &self,
-        link: crate::server::record::ExternalRef<'_>,
-    ) -> Option<LinkAlarm> {
-        let (scheme, lref) = Self::external_link_ref(link);
-        super::link_put_queue::find_lset(&self.inner, scheme, |lset| {
-            let sev = lset.alarm_severity(lref)?;
-            Some(LinkAlarm {
-                // remote STAT for MSS, else LINK_ALARM.
-                stat: lset
-                    .alarm_status(lref)
-                    .map(|s| s as u16)
-                    .unwrap_or(crate::server::recgbl::alarm_status::LINK_ALARM),
-                sevr: crate::server::record::AlarmSeverity::from_u16(sev as u16),
-                amsg: lset
-                    .alarm_message(lref)
-                    .map(crate::server::record::SparseText::from)
-                    .unwrap_or_default(),
-            })
-        })
-    }
-
     /// Ungated remote alarm snapshot for an external (CA / `{pva:…}`)
     /// link — the DB-link inspection counterpart of
-    /// `Self::external_link_alarm`.
+    /// `Self::read_external`.
     ///
-    /// Where `external_link_alarm` returns the **gated** maximize-severity
+    /// Where `read_external` returns the **gated** maximize-severity
     /// contribution folded into the owning record's `LINK_ALARM` (pvxs
     /// `pvaGetValue` applying the `MS`/`NMS`/`MSI` gate,
     /// `pvxs/ioc/pvalink_lset.cpp:424-431`), this returns the **ungated** remote
@@ -3684,7 +3715,7 @@ impl PvDatabase {
     ///
     /// `None` when no lset is registered for the scheme, the link is not
     /// connected, or the lset does not track remote alarms. Scheme
-    /// dispatch mirrors `Self::external_link_alarm`.
+    /// dispatch mirrors `Self::read_external`.
     pub fn external_link_alarm_snapshot(
         &self,
         link: crate::server::record::ExternalRef<'_>,
@@ -3703,7 +3734,7 @@ impl PvDatabase {
     /// `pvaGetGraphicLimits` / `pvaGetAlarmLimits` / `pvaGetPrecision`
     /// / `pvaGetUnits` getters
     /// (`pvxs/ioc/pvalink_lset.cpp:706-732`). Scheme dispatch mirrors
-    /// `Self::external_link_alarm`: the link's one lset answers.
+    /// `Self::read_external`: the link's one lset answers.
     ///
     /// `None` when no lset is registered for the scheme or the lset
     /// has no cached value for the link (not yet connected).
@@ -3723,19 +3754,6 @@ impl PvDatabase {
     ) -> Option<super::LinkShape> {
         let (scheme, lref) = Self::external_link_ref(link);
         super::link_put_queue::find_lset(&self.inner, scheme, |lset| lset.link_shape(lref))
-    }
-
-    /// [`LinkSet::get_cached_enum_string`](super::LinkSet::get_cached_enum_string)
-    /// of an external link.
-    fn external_enum_string(
-        &self,
-        link: crate::server::record::ExternalRef<'_>,
-    ) -> super::EnumString {
-        let (scheme, lref) = Self::external_link_ref(link);
-        super::link_put_queue::find_lset(&self.inner, scheme, |lset| {
-            Some(lset.get_cached_enum_string(lref))
-        })
-        .unwrap_or(super::EnumString::NotServed)
     }
 
     /// C `dbGetControlLimits` / `dbGetGraphicLimits` / `dbGetAlarmLimits` /
@@ -4083,7 +4101,7 @@ impl PvDatabase {
         is_soft: bool,
         visited: &mut ProcStack,
     ) -> Option<EpicsValue> {
-        self.read_link_value_soft_with_alarm(None, link, is_soft, false, visited)
+        self.read_link_value_soft_with_alarm(None, link, is_soft, false, visited, None)
             .0
     }
 
@@ -4098,6 +4116,7 @@ impl PvDatabase {
         is_soft: bool,
         render: bool,
         visited: &mut ProcStack,
+        time: TimeSlot<'_>,
     ) -> RenderedRead {
         match link {
             // A CONSTANT input link delivers NOTHING at process time. C
@@ -4119,28 +4138,28 @@ impl PvDatabase {
             // configured) was clobbered on the next scan.
             crate::server::record::ParsedLink::Constant(_) => (None, None, None),
             crate::server::record::ParsedLink::Db(_) if is_soft => {
-                self.read_link_value_and_alarm_at_source(src, link, render, visited)
+                self.read_link_value_and_alarm_at_source(src, link, render, visited, time)
             }
             crate::server::record::ParsedLink::Ca(_)
             | crate::server::record::ParsedLink::Pva(_)
             | crate::server::record::ParsedLink::PvaJson(_)
                 if is_soft =>
             {
-                self.read_link_value_and_alarm_at_source(src, link, render, visited)
+                self.read_link_value_and_alarm_at_source(src, link, render, visited, time)
             }
             // lnkCalc evaluates regardless of `is_soft` — the input
             // PVs may themselves be local DB targets (which need the
             // soft path) or remote CA/PVA, but the calc evaluation
             // is uniform either way.
             crate::server::record::ParsedLink::Calc(_) => {
-                self.read_link_value_and_alarm_at_source(src, link, render, visited)
+                self.read_link_value_and_alarm_at_source(src, link, render, visited, time)
             }
             // A state link answers whatever the DTYP, for the same reason a
             // calc link does: `lnkState`'s own lset implements `getValue`
             // (`lnkState.c:139-151`), so there is no device support to route
             // around and no target record to process first.
             crate::server::record::ParsedLink::State(_) => {
-                self.read_link_value_and_alarm_at_source(src, link, render, visited)
+                self.read_link_value_and_alarm_at_source(src, link, render, visited, time)
             }
             _ => (None, None, None),
         }
@@ -4259,7 +4278,7 @@ impl PvDatabase {
             // C's `pdst->pact` is both halves: a cycle on this chain (C's
             // `processTarget` marker, `claim_dst` false) or an async wait.
             let on_chain = visited.holds(target_rec);
-            if !on_chain && !tg.is_processing() {
+            if !on_chain && !target_rec.is_processing(&tg) {
                 if let Some(src) = traced {
                     super::processing::trace_dbprocess(format_args!(
                         "'{}' -> '{}' with PUTF={}",
@@ -5381,7 +5400,7 @@ impl PvDatabase {
                 let value = match value.value() {
                     Some(v) => v,
                     None => {
-                        owned = value.into_value();
+                        owned = value.into_value_for(|| false);
                         &owned
                     }
                 };
@@ -5618,7 +5637,7 @@ impl PvDatabase {
             crate::calc::eval(&compiled, &mut inputs).ok()
         };
         // C converts `pbuffer[0]` (`lnkCalc.c:672`).
-        let val = link_value_as_f64(value.into_value())
+        let val = link_value_as_f64(value.into_value_for(|| false))
             .and_then(|val| match &calc.expr {
                 Some(expr) => perform(expr, val),
                 None => Some(val),
@@ -6527,13 +6546,13 @@ impl PvDatabase {
     /// for each one (`dbCa.c:958-962`). `OTHER CP CA` is not such a link: `CA`
     /// and `CP` are one process class and `CA` is matched first
     /// (`dbStaticLib.c:2369-2373`).
-    fn classify_cp_link(parsed: crate::server::record::ParsedLink) -> Option<CpEdge> {
+    fn classify_cp_link(parsed: &crate::server::record::ParsedLink) -> Option<CpEdge> {
         match parsed {
             crate::server::record::ParsedLink::Ca(ca) => {
                 ca.policy.cp_passive_only().map(|passive_only| CpEdge {
-                    pv: ca.pv.into(),
+                    pv: ca.pv.clone(),
                     passive_only,
-                    open: ca.open,
+                    open: ca.open.clone(),
                 })
             }
             _ => None,
@@ -6551,7 +6570,7 @@ impl PvDatabase {
             // (`record_link_fields`). A CP/CPP link is `Ca` whatever its
             // target (`dbLink.c:118-127`).
             for (field, _raw, parsed) in self.record_link_fields(&holder) {
-                if let Some(edge) = Self::classify_cp_link(parsed) {
+                if let Some(edge) = Self::classify_cp_link(&parsed) {
                     out.push((holder.clone(), field, edge));
                 }
             }
@@ -6658,40 +6677,44 @@ impl PvDatabase {
     /// link the record holds now: none once its links are closed or the
     /// field is left removed (base reads `link_unadded` then), whichever
     /// put stored it. `adds` is false for a load's set, which adds nothing.
+    ///
+    /// The holder is held from the read of its link until the link's edge is
+    /// published, as C does both under `dbScanLockMany`: of two puts to one
+    /// field, whichever finishes last publishes the link the record holds.
     pub(crate) fn relink_cp_link(&self, holder: &[u8], field: &str, adds: bool) {
-        let holder = self.canonical_name(holder);
-        let rec = self.get_record(&holder);
-        let mut added = false;
-        if let Some(rec) = &rec {
-            let field = rec.canonical_field(field);
-            self.inner.link_puts.remove_link(rec.index(), &field);
-            let inst = rec.read();
-            added = adds && !inst.links_closed() && !inst.link_unadded(&field);
-        }
-        if !self.inner.external_cp_links.load().links_initialized() {
+        let Some(rec) = self.get_record(holder) else {
             return;
-        }
-        let link = self
-            .record_link_fields(&holder)
-            .into_iter()
-            .find(|(f, _, _)| added && f.eq_ignore_ascii_case(field))
-            .map(|(_, _, parsed)| parsed);
-        if let Some(link) = &link {
-            self.each_external_view(link, &mut |external| {
-                self.stage_external_link_open(external);
-            });
-        }
-        let edge = link.and_then(Self::classify_cp_link);
-        let field = rec.as_ref().map_or_else(
-            || crate::server::record::record_instance::upper_field(field),
-            |rec| rec.canonical_field(field),
-        );
-        let keyed = edge.as_ref().map(Self::cp_source);
-        self.inner
-            .external_cp_links
-            .update(|cp| cp.set_link(&holder, &field, keyed));
-        // The open staged above may have run its first pass already.
-        if let Some(edge) = &edge {
+        };
+        let field = rec.canonical_field(field);
+        self.inner.link_puts.remove_link(rec.index(), &field);
+        let link = {
+            let inst = rec.read();
+            let registry = self.inner.external_cp_links.load();
+            if inst.is_destroyed() || !registry.links_initialized() {
+                return;
+            }
+            let added = !inst.links_closed() && !inst.link_unadded(&field);
+            let link = inst.stored_link(&field).filter(|_| added);
+            let published = registry.edge_of(rec.name(), &field);
+            let edge = link
+                .and_then(Self::classify_cp_link)
+                .map(|edge| Self::cp_source(&edge))
+                .filter(|edge| adds || published == Some(edge.link));
+            if edge.as_ref().map(|edge| edge.link) != published {
+                self.inner
+                    .external_cp_links
+                    .update(|cp| cp.set_link(rec.name(), &field, edge));
+            }
+            link.filter(|_| adds).cloned()
+        };
+        let Some(link) = link.map(|link| self.held_view(link)) else {
+            return;
+        };
+        self.each_external_view(&link, &mut |external| {
+            self.stage_external_link_open(external);
+        });
+        // The link's first pass may have run before its edge was published.
+        if let Some(edge) = Self::classify_cp_link(&link) {
             let (scheme, link) = Self::external_link_ref(edge.external());
             super::link_put_queue::find_lset(&self.inner, scheme, |lset| {
                 lset.join_cp_link(link);
@@ -7608,7 +7631,7 @@ mod nonlocal_db_link_read_tests {
 
         let mut visited = crate::server::database::ProcStack::new();
         let v = db
-            .read_link_value_and_alarm_at_source(None, &link, false, &mut visited)
+            .read_link_value_and_alarm_at_source(None, &link, false, &mut visited, None)
             .0;
         assert_eq!(
             v,
@@ -7631,7 +7654,7 @@ mod nonlocal_db_link_read_tests {
         .await;
 
         let link = parse_link_v2("OTHER:PV");
-        let (fetch, alarm, _) = db.read_link_with_alarm(None, &link, false);
+        let (fetch, alarm, _) = db.read_link_with_alarm(None, &link, false, None);
         assert_eq!(
             fetch.value(),
             Some(EpicsValue::Double(5.0)),
@@ -7659,7 +7682,7 @@ mod nonlocal_db_link_read_tests {
         let link = parse_link_v2("SRC");
         let mut visited = crate::server::database::ProcStack::new();
         let v = db
-            .read_link_value_and_alarm_at_source(None, &link, false, &mut visited)
+            .read_link_value_and_alarm_at_source(None, &link, false, &mut visited, None)
             .0;
         assert_eq!(
             v,
@@ -7964,7 +7987,7 @@ mod db_link_addr_tests {
     use std::sync::Arc;
 
     fn read(db: &PvDatabase, link: &ParsedLink) -> Option<EpicsValue> {
-        db.read_link_value_and_alarm_at_source(None, link, false, &mut ProcStack::new())
+        db.read_link_value_and_alarm_at_source(None, link, false, &mut ProcStack::new(), None)
             .0
     }
 
@@ -8162,8 +8185,13 @@ mod db_link_addr_tests {
         let reader = db.get_record("READER").unwrap();
         let alarm_of = |text: &str| {
             let link = parse_link_v2(text);
-            let (value, alarm, _) =
-                db.read_link_value_and_alarm_at_source(None, &link, false, &mut ProcStack::new());
+            let (value, alarm, _) = db.read_link_value_and_alarm_at_source(
+                None,
+                &link,
+                false,
+                &mut ProcStack::new(),
+                None,
+            );
             assert_eq!(value, Some(EpicsValue::Double(1.0)));
             (
                 alarm.is_some(),
@@ -9276,6 +9304,65 @@ mod a_dropped_link_takes_no_late_open {
         assert!(edge());
         first.finish(&db, b"R");
         assert!(edge());
+    }
+
+    /// Two puts to one link field, both finished: the CP edge is the link's
+    /// the record holds. The record is held for as long as the first one's edge
+    /// waits to be published, so the second cannot store its link in between.
+    #[epics_macros_rs::epics_test]
+    async fn of_two_puts_the_edge_is_the_stored_link_s() {
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                r#"record(ai, "R") {}
+                   record(ai, "A") {}
+                   record(ai, "B") {}"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        crate::server::ioc_app::init_links(&db).await;
+        let rec = db.get_record("R").unwrap();
+        db.put_pv_no_process("R.INP", EpicsValue::String("A CP".into()))
+            .await
+            .unwrap();
+        let store = |text: &str| {
+            let mut inst = rec.write();
+            let change = db.change_link(&mut inst, "INP");
+            assert!(inst.load_link("INP", text));
+            change
+        };
+        let first = store("A CP");
+        let held = std::thread::scope(|threads| {
+            let (publishing, is_publishing) = std::sync::mpsc::channel();
+            let (publish, may_publish) = std::sync::mpsc::channel::<()>();
+            let cell = &db.inner.external_cp_links;
+            threads.spawn(move || {
+                cell.update(|_| {
+                    publishing.send(()).unwrap();
+                    let _ = may_publish.recv();
+                })
+            });
+            is_publishing.recv().unwrap();
+            let put = threads.spawn(|| first.finish(&db, b"R"));
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            let mut refused = 0;
+            while refused < 10_000 && std::time::Instant::now() < deadline {
+                let free = rec.lock_record().try_acquire().is_some();
+                refused = if free { 0 } else { refused + 1 };
+                std::thread::yield_now();
+            }
+            drop(publish);
+            put.join().unwrap();
+            refused == 10_000
+        });
+        assert!(held, "the edge waits with the record held");
+        store("B CP").finish(&db, b"R");
+        let registry = db.inner.external_cp_links.load();
+        assert!(registry.targets(b"A").is_none());
+        assert!(registry.targets(b"B").is_some());
     }
 
     /// `dbPutLinkLS` returns 0 for a link with no `dbGetLinkDBFtype`, a CA

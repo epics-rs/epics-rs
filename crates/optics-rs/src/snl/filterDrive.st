@@ -400,6 +400,8 @@ static double calcTrans(double keV,
 
         sprintf(MSGE, "Initialising ..."); pvPut(MSGE); strcpy(MSGE, "");
         efClear(EvFlgTRANSM_SETPT);
+        /* Not in C, where a start drove the blades to the saved mask. */
+        efClear(EvFlgFILTERMASK_SETPT);
         TRANSM_UP = 0; pvPut(TRANSM_UP);
         TRANSM_DN = 0; pvPut(TRANSM_DN);
         efSet(needRecalc);

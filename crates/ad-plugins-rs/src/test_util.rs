@@ -100,6 +100,51 @@ pub(crate) fn returns_while_busy<W>(writer: &Mutex<W>, write: impl FnOnce() + Se
     })
 }
 
+/// Whether a write of 1 to `param` of `port` is answered after the callback of
+/// `posted` it brings about, on `posts`, has run to its end.
+pub(crate) fn answered_after_the_callback(
+    (port, param): (&asyn_rs::port_handle::PortHandle, &str),
+    (posts, posted): (&asyn_rs::port_handle::PortHandle, &str),
+) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let reason = |port: &asyn_rs::port_handle::PortHandle, name| {
+        port.drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new(name, 0))
+            .unwrap()
+            .reason
+    };
+    let (fired, firing) = mpsc::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let _binding = posts
+        .interrupts()
+        .register_sync_callback(
+            asyn_rs::interrupt::InterruptFilter {
+                reason: Some(reason(posts, posted)),
+                ..Default::default()
+            },
+            move |_| {
+                let _ = fired.send(());
+                let _ = wait.lock().recv();
+            },
+        )
+        .unwrap();
+    // Goes before the binding, which waits for a running callback.
+    let go = go;
+    let ended = std::sync::Arc::new(AtomicBool::new(false));
+    let (tx, answer) = mpsc::channel();
+    let (writer, reason, seen) = (port.clone(), reason(port, param), ended.clone());
+    std::thread::spawn(move || {
+        let written = writer.write_int32_blocking(reason, 0, 1);
+        tx.send((written, seen.load(Ordering::SeqCst)))
+    });
+    firing.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+    ended.store(true, Ordering::SeqCst);
+    drop(go);
+    let (written, after) = answer.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+    written.unwrap();
+    after
+}
+
 /// A running `processor` with `xml` loaded as its `NDAttributesFile`: the
 /// handle, what its address-0 output delivers, and its data thread.
 pub(crate) fn with_attributes_file<P: ad_core_rs::plugin::runtime::NDPluginProcess>(

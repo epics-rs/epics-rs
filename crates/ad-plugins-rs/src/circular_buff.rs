@@ -606,6 +606,10 @@ impl NDPluginProcess for CircularBuffProcessor {
     ) -> ad_core_rs::plugin::runtime::WriteOutcome<i32> {
         use ad_core_rs::plugin::runtime::{WriteOutcome, WriteVerdict};
 
+        // C flushes the ring inside the write (:276-278).
+        if Some(reason) == self.params.soft_trigger && value != 0 {
+            params.answer_when_applied();
+        }
         let int = |i: Option<usize>| {
             i.and_then(|i| params.get_int32_param(i, 0).ok())
                 .unwrap_or(0)
@@ -960,6 +964,50 @@ impl NDPluginProcess for CircularBuffProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// C hands the flushed ring on inside the write
+    /// (NDPluginCircularBuff.cpp:266-278), where a blocking plugin below runs.
+    #[test]
+    fn a_flushing_soft_trigger_is_answered_after_the_flush() {
+        let (down, _rx, _down_jh) = crate::test_util::registered(
+            "CIRC_BUFF_FLUSH_DOWN",
+            CircularBuffProcessor::new(2, 1, TriggerCondition::default(), 100),
+        );
+        let below = down.port_runtime().port_handle();
+        below
+            .write_int32_blocking(down.plugin_params.blocking_callbacks, 0, 1)
+            .unwrap();
+        assert!(down.wait_params_applied(fact_budget::FACT_BUDGET));
+        let mut output = ad_core_rs::plugin::channel::NDArrayOutput::new();
+        output.add(down.array_sender().clone());
+        let (handle, _jh) = ad_core_rs::plugin::runtime::create_plugin_runtime_with_output(
+            &asyn_rs::asyn_record::claim_port("CIRC_BUFF_FLUSH_DONE").unwrap(),
+            CircularBuffProcessor::new(2, 1, TriggerCondition::default(), 100),
+            1_000_000,
+            10,
+            0,
+            output,
+            "",
+            Arc::new(ad_core_rs::plugin::wiring::WiringRegistry::new()),
+            ad_core_rs::plugin::runtime::DEFAULT_PLUGIN_THREADS,
+        );
+        let port = handle.port_runtime().port_handle();
+        for param in [
+            "ENABLE_CALLBACKS",
+            "CIRC_BUFF_FLUSH_ON_SOFTTRIGGER",
+            "CIRC_BUFF_CONTROL",
+        ] {
+            let info = asyn_rs::port::DrvUserRequest::new(param, 0);
+            let reason = port.drv_user_create_blocking(&info).unwrap().reason;
+            port.write_int32_blocking(reason, 0, 1).unwrap();
+        }
+        crate::test_util::publish(&handle, &make_array(1));
+        assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+        assert!(crate::test_util::answered_after_the_callback(
+            (port, "CIRC_BUFF_SOFT_TRIGGER"),
+            (below, "UNIQUE_ID"),
+        ));
+    }
 
     /// NDPluginDriver's FilePath refusal fails the write under this
     /// plugin's errorMessage.

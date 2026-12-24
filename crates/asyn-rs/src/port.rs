@@ -448,6 +448,7 @@ use crate::interpose::{
 };
 use crate::interrupt::{InterruptManager, InterruptValue, OctetFanOut};
 use crate::param::{EnumEntry, InterruptReason, ParamList, ParamType, ParamValue, driver_list};
+use crate::request::AnswerHold;
 use crate::trace::TraceManager;
 use crate::user::{AsynUser, ConnectCheck};
 
@@ -641,6 +642,13 @@ pub type RuntimeHook = Box<
 /// A step [`PortDriverBase::defer_to_driver`] queued.
 pub(crate) type DeferredStep = Box<dyn FnOnce(&mut dyn PortDriver) + Send + Sync>;
 
+/// What a driver call leaves the port actor to do once it returned.
+pub(crate) enum AfterCall {
+    Step(DeferredStep),
+    /// See [`PortDriverBase::hold_answer`].
+    Answer(AnswerHold),
+}
+
 pub struct PortDriverBase {
     pub port_name: Arc<str>,
     pub max_addr: usize,
@@ -778,7 +786,7 @@ pub struct PortDriverBase {
     pub(crate) runtime_hooks: Vec<RuntimeHook>,
     /// Run by the port actor after each driver call; see
     /// [`Self::defer_to_driver`].
-    pub(crate) deferred: Vec<DeferredStep>,
+    pub(crate) deferred: Vec<AfterCall>,
     /// Port-level anchor for the 2s auto-reconnect throttle — the
     /// monotonic instant of the last connect/disconnect transition or
     /// auto-connect attempt (C `dpCommon.lastConnectDisconnect`). `None`
@@ -2363,7 +2371,26 @@ impl PortDriverBase {
     /// it, or as it takes the driver when the base had no actor yet; a base
     /// never handed to an actor never does.
     pub fn defer_to_driver(&mut self, f: impl FnOnce(&mut dyn PortDriver) + Send + Sync + 'static) {
-        self.deferred.push(Box::new(f));
+        self.deferred.push(AfterCall::Step(Box::new(f)));
+    }
+
+    /// Hold back the answer of the request the driver call in progress runs
+    /// for until every copy of the returned hold is dropped: for work the call
+    /// leaves to another thread.
+    pub fn hold_answer(&mut self) -> AnswerHold {
+        self.answer_held().unwrap_or_else(|| {
+            let hold = AnswerHold::new();
+            self.deferred.push(AfterCall::Answer(hold.clone()));
+            hold
+        })
+    }
+
+    /// The hold [`Self::hold_answer`] gave out in this driver call, if any.
+    pub fn answer_held(&self) -> Option<AnswerHold> {
+        self.deferred.iter().find_map(|after| match after {
+            AfterCall::Answer(hold) => Some(hold.clone()),
+            AfterCall::Step(_) => None,
+        })
     }
 
     /// Name `writer` in [`Self::write_octet`]'s line and error message, for a

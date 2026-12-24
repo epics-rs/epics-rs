@@ -443,12 +443,26 @@ impl RequestCell {
         }
     }
 
-    /// On the port's thread, once [`Self::claim`] said [`Claim::Run`].
-    pub(crate) fn run(&self, port: &mut dyn PortCalls) {
-        self.callback(|| {
-            self.body.process(port);
-            self.token.finish();
-        });
+    /// On the port's thread, once [`Self::claim`] said [`Claim::Run`]; the
+    /// callback lasts until [`Self::end`].
+    pub(crate) fn run(&self, port: &mut dyn PortCalls) -> InCallback {
+        let here = InCallback::enter(self);
+        self.body.process(port);
+        self.token.finish();
+        here
+    }
+
+    /// The end of what [`Self::run`] began, once the work `process` left to
+    /// other threads is done ([`AnswerHold`]), on whichever thread that is.
+    pub(crate) fn end(&self, here: InCallback) {
+        Arc::clone(&self.body).done();
+        drop(here);
+        let mut slot = self.lock();
+        slot.state.end_callback();
+        if !slot.state.runs_a_callback() {
+            slot.quiet += 1;
+            self.went_quiet.notify_all();
+        }
     }
 
     /// A request [`Self::claim`] took whose port stopped before running it.
@@ -523,17 +537,9 @@ impl RequestCell {
     /// `unrun`, then `done`, which ends it as C's `processUser` ends before
     /// `callbackIdle` (asynManager.c:935-937).
     fn callback(&self, f: impl FnOnce()) {
-        {
-            let _here = InCallback::enter(self);
-            f();
-            Arc::clone(&self.body).done();
-        }
-        let mut slot = self.lock();
-        slot.state.end_callback();
-        if !slot.state.runs_a_callback() {
-            slot.quiet += 1;
-            self.went_quiet.notify_all();
-        }
+        let here = InCallback::enter(self);
+        f();
+        self.end(here);
     }
 }
 
@@ -543,10 +549,11 @@ thread_local! {
 }
 
 /// This thread is inside a callback of one cell until it drops.
-struct InCallback;
+#[must_use]
+pub(crate) struct InCallback;
 
 impl InCallback {
-    fn enter(cell: &RequestCell) -> Self {
+    pub(crate) fn enter(cell: &RequestCell) -> Self {
         IN_CALLBACK.with(|cells| cells.borrow_mut().push(Self::key(cell)));
         Self
     }
@@ -2460,13 +2467,49 @@ impl Sections {
     }
 }
 
+/// The answer of the request a driver call runs for, held back by work the
+/// call leaves to another thread: it goes out once the last copy is dropped,
+/// as C does that work inside the call (NDPluginDriver.cpp:750-762). A caller
+/// in a [`SectionScope`] is not held, since the work may wait for it. From
+/// [`crate::port::PortDriverBase::hold_answer`].
+#[derive(Clone)]
+pub struct AnswerHold(Arc<HeldAnswer>);
+
+struct HeldAnswer(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl AnswerHold {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(HeldAnswer(Mutex::new(None))))
+    }
+
+    /// Give up this copy; `answer` runs with the drop of the last one.
+    pub(crate) fn then(self, answer: impl FnOnce() + Send + 'static) {
+        *self.0.0.lock() = Some(Box::new(answer));
+    }
+}
+
+impl std::fmt::Debug for AnswerHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AnswerHold")
+    }
+}
+
+impl Drop for HeldAnswer {
+    fn drop(&mut self) {
+        if let Some(answer) = self.0.get_mut().take() {
+            answer();
+        }
+    }
+}
+
 /// The thread of control a request comes from. C's port lock is recursive:
 /// while a section holds it from the sets to its `callParamCallbacks`
 /// (NDPluginDriver.cpp:332, :539), the section's own thread gets in, and so
 /// does every blocking consumer, which its callbacks run on that thread
 /// (:435-436); every other thread waits. A section's scope is the one it
 /// opens in, else a new one, and a delivery carries it to the consumer's
-/// threads, which [`Self::enter`] or [`Self::run`] it.
+/// threads, which [`Self::enter`] or [`Self::run`] it. A thread that does a
+/// port's work is in one of its own ([`Self::unique`]) for life.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SectionScope(u64);
 
@@ -2481,6 +2524,11 @@ impl SectionScope {
         Self(SCOPE.with(Cell::get))
     }
 
+    /// A scope no other thread is in.
+    pub fn unique() -> Self {
+        Self::for_section(Self::default())
+    }
+
     /// The scope of a section opened from `within`: that one, so a section
     /// of a consumer's admits its delivery's requests, else a new one.
     pub(crate) fn for_section(within: Self) -> Self {
@@ -2491,9 +2539,13 @@ impl SectionScope {
         }
     }
 
-    /// Put this thread in `self` until the guard drops.
+    /// Put this thread in `self` until the guard drops; the default, outside
+    /// every section, leaves it in its own.
     pub fn enter(self) -> ScopeGuard {
-        ScopeGuard(SCOPE.with(|scope| scope.replace(self.0)))
+        ScopeGuard(SCOPE.with(|scope| match self {
+            Self(0) => scope.get(),
+            inside => scope.replace(inside.0),
+        }))
     }
 
     /// Poll `fut` in `self`, on whichever thread polls it.
@@ -2701,7 +2753,10 @@ mod tests {
         assert!(matches!(cell.claim(seq), Claim::Run));
         let runner = std::thread::spawn({
             let cell = Arc::clone(&cell);
-            move || cell.run(&mut NoPort)
+            move || {
+                let here = cell.run(&mut NoPort);
+                cell.end(here);
+            }
         });
         while body.log.lock().is_empty() {
             std::thread::yield_now();
@@ -2967,7 +3022,8 @@ mod tests {
         let (_, seq) = queue.pop().unwrap();
         assert!(matches!(cell.claim(seq), Claim::Run));
         assert_eq!(cell.lock().state, CellState::Active { callbacks: 1 });
-        cell.run(&mut NoPort);
+        let here = cell.run(&mut NoPort);
+        cell.end(here);
         assert_eq!(
             body.seen(),
             [
@@ -2981,7 +3037,8 @@ mod tests {
         cell.queue(&crate::user::AsynUser::new(0)).unwrap();
         let (_, seq) = queue.pop().unwrap();
         assert!(matches!(cell.claim(seq), Claim::Run));
-        cell.run(&mut NoPort);
+        let here = cell.run(&mut NoPort);
+        cell.end(here);
         assert_eq!(
             body.seen(),
             [
@@ -3013,7 +3070,8 @@ mod tests {
         );
         assert_eq!(cell.lock().state, CellState::Active { callbacks: 1 });
         // The claimed request's `process` queues once more as it ends.
-        cell.run(&mut NoPort);
+        let here = cell.run(&mut NoPort);
+        cell.end(here);
         assert_eq!(
             body.seen(),
             [

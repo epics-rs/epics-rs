@@ -24,10 +24,10 @@ use crate::interfaces::{InterfaceMask, InterfaceType, Registered};
 use crate::interpose::EomReason;
 use crate::interrupt::InterruptValue;
 use crate::param::ParamValue;
-use crate::port::{PortDriver, QueueGate, QueuePriority};
+use crate::port::{AfterCall, PortDriver, QueueGate, QueuePriority};
 use crate::request::{
-    CancelToken, CellQueue, Claim, OctetRead, PortCalls, RequestCell, RequestOp, RequestResult,
-    SectionScope,
+    AnswerHold, CancelToken, CellQueue, Claim, InCallback, OctetRead, PortCalls, RequestCell,
+    RequestOp, RequestResult, ScopeGuard, SectionScope,
 };
 use crate::user::{AsynUser, ConnectCheck};
 
@@ -257,17 +257,23 @@ thread_local! {
 
 /// Publishes an actor's id on its own thread, and unpublishes it on every exit
 /// path (return, panic).
-struct ActorScope(Option<ActorId>);
+struct ActorScope {
+    outer: Option<ActorId>,
+    _own: ScopeGuard,
+}
 
 impl ActorScope {
     fn enter(id: ActorId) -> Self {
-        Self(CURRENT_ACTOR.with(|cur| cur.replace(Some(id))))
+        Self {
+            outer: CURRENT_ACTOR.with(|cur| cur.replace(Some(id))),
+            _own: SectionScope::unique().enter(),
+        }
     }
 }
 
 impl Drop for ActorScope {
     fn drop(&mut self) {
-        CURRENT_ACTOR.with(|cur| cur.set(self.0));
+        CURRENT_ACTOR.with(|cur| cur.set(self.outer));
     }
 }
 
@@ -443,7 +449,10 @@ impl Lend {
         }
     }
 
-    pub(crate) fn give_back(&self) {
+    /// What holds back the answer of a request the holder ran, for the holder
+    /// to wait on.
+    #[must_use]
+    pub(crate) fn give_back(&self) -> Option<AnswerHold> {
         // A port taken idle is synchronous ([`PortActor::runs_next`]), so no
         // port-thread pass, and no auto-connect tail, follows its request.
         // A step, as a request the release drops can hold its cell's last
@@ -453,13 +462,18 @@ impl Lend {
             unreachable!("only the holder gives the actor back, between its steps");
         }
         let mut slot = self.slot();
-        match std::mem::replace(&mut *slot, LendSlot::Home) {
-            LendSlot::Held(Some(actor), None) => {
+        let LendSlot::Held(Some(mut actor), parked) = std::mem::replace(&mut *slot, LendSlot::Home)
+        else {
+            unreachable!("only the holder gives the actor back, between its steps");
+        };
+        let held = actor.answer.take();
+        match parked {
+            None => {
                 *slot = LendSlot::Back(actor);
                 drop(slot);
                 self.returned.notify_one();
             }
-            LendSlot::Held(Some(actor), Some(mut parked)) => {
+            Some(mut parked) => {
                 parked.wanted |=
                     !actor.idle() || actor.driver.base().connect_retry_at != parked.retry;
                 let waker = if parked.wanted {
@@ -473,8 +487,8 @@ impl Lend {
                     waker.wake();
                 }
             }
-            _ => unreachable!("only the holder gives the actor back, between its steps"),
         }
+        held
     }
 
     /// One step of the holder on the actor. A step made from inside another
@@ -676,7 +690,15 @@ fn dispatch(
     let token = user.block_token;
     match op {
         RequestOp::Cell(cell) => {
-            cell.run(&mut ActorCalls(access, token));
+            let here = cell.run(&mut ActorCalls(access, token));
+            match access.with(|actor| actor.answer.take()) {
+                Ok(Some(held)) => {
+                    drop(here);
+                    let cell = Arc::clone(cell);
+                    held.then(move || cell.end(InCallback::enter(&cell)));
+                }
+                _ => cell.end(here),
+            }
             Ok(RequestResult::write_ok())
         }
         RequestOp::CellInline(cell) => {
@@ -771,14 +793,9 @@ impl ActorMessage {
         user: AsynUser,
         cancel: CancelToken,
         reply: oneshot::Sender<AsynResult<RequestResult>>,
+        scope: SectionScope,
     ) -> Self {
-        Self::answering(
-            op,
-            user,
-            Some(cancel),
-            Reply::Result(reply),
-            SectionScope::current(),
-        )
+        Self::answering(op, user, Some(cancel), Reply::Result(reply), scope)
     }
 
     /// A request whose waiter runs it with the actor lent ([`Lend`]).
@@ -1671,6 +1688,9 @@ pub(crate) struct PortActor {
     sync_lock: SyncLock,
     input_eos: InputEos,
     lend: Arc<Lend>,
+    /// What the driver calls of the running request hold its answer back by
+    /// ([`crate::port::PortDriverBase::hold_answer`]).
+    answer: Option<AnswerHold>,
 }
 
 /// A cell still queued when the actor goes runs its body as refused: a cell
@@ -1726,6 +1746,7 @@ impl PortActor {
             sync_lock: SyncLock::default(),
             input_eos,
             lend,
+            answer: None,
         };
         // A step deferred while the driver was built, before it had an actor,
         // runs here: no request may see it pending.
@@ -3012,6 +3033,7 @@ impl PortActor {
             cancel,
             reply,
             priority,
+            scope,
             ..
         } = msg;
         // From here the request is running (C `callbackActive`): a concurrent
@@ -3052,8 +3074,14 @@ impl PortActor {
             reply => reply,
         };
         let result = run_claimed(&mut Access::Owned(self), op, user);
+        let held = self.answer.take();
         if let Reply::Result(reply) = reply {
-            let _ = reply.send(result);
+            match held {
+                Some(held) if scope == SectionScope::default() => {
+                    held.then(move || drop(reply.send(result)));
+                }
+                _ => drop(reply.send(result)),
+            }
         }
 
         // The port-level auto-connect C's `portThread` runs after this
@@ -3373,8 +3401,17 @@ impl PortActor {
             if deferred.is_empty() {
                 return;
             }
-            for f in deferred.drain(..) {
-                f(self.driver.as_mut());
+            for after in deferred.drain(..) {
+                match after {
+                    AfterCall::Step(f) => f(self.driver.as_mut()),
+                    AfterCall::Answer(hold) => match &self.answer {
+                        Some(first) => {
+                            let first = first.clone();
+                            hold.then(move || drop(first));
+                        }
+                        None => self.answer = Some(hold),
+                    },
+                }
             }
         }
     }
@@ -4230,7 +4267,13 @@ mod tests {
         user: AsynUser,
     ) -> AsynResult<RequestResult> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        let msg = ActorMessage::new(op, user, CancelToken::new(), reply_tx);
+        let msg = ActorMessage::new(
+            op,
+            user,
+            CancelToken::new(),
+            reply_tx,
+            SectionScope::current(),
+        );
         tx.send(msg).expect("actor channel closed");
         reply_rx.blocking_recv().expect("actor dropped reply")
     }
@@ -4438,7 +4481,7 @@ mod tests {
         let lend = Arc::clone(&actor.lend);
         *lend.slot() = LendSlot::Held(Some(Box::new(actor)), None);
         cell.queue(user).unwrap();
-        lend.give_back();
+        let _ = lend.give_back();
         (lend, cell, seen)
     }
 
@@ -4534,7 +4577,7 @@ mod tests {
         let holder = {
             let lend = Arc::clone(&lend);
             std::thread::spawn(move || {
-                lend.give_back();
+                let _ = lend.give_back();
                 released_tx.send(()).unwrap();
             })
         };
@@ -5286,7 +5329,7 @@ mod tests {
     fn a_connect_overtakes_a_sustained_high_stream() {
         let mk = |op: RequestOp, user: AsynUser| {
             let (reply, _rx) = oneshot::channel();
-            ActorMessage::new(op, user, CancelToken::new(), reply)
+            ActorMessage::new(op, user, CancelToken::new(), reply, SectionScope::current())
         };
         // Bands exist only on a CANBLOCK port.
         let (_tx, rx) = mpsc::unbounded_channel();
@@ -5332,7 +5375,7 @@ mod tests {
     fn a_queued_op_keeps_the_users_own_band() {
         let mk = |op: RequestOp, user: AsynUser| {
             let (reply, _rx) = oneshot::channel();
-            ActorMessage::new(op, user, CancelToken::new(), reply)
+            ActorMessage::new(op, user, CancelToken::new(), reply, SectionScope::current())
         };
         assert_eq!(
             mk(
@@ -5374,6 +5417,7 @@ mod tests {
                 AsynUser::new(0).with_priority(priority),
                 CancelToken::new(),
                 reply,
+                SectionScope::current(),
             )
         };
         let order = |can_block: bool| {
@@ -5415,6 +5459,7 @@ mod tests {
                 AsynUser::new(0).with_priority(priority),
                 CancelToken::new(),
                 reply,
+                SectionScope::current(),
             )
         };
         let (_tx, rx) = mpsc::unbounded_channel();
@@ -5549,7 +5594,13 @@ mod tests {
         cancel.cancel();
         let user = AsynUser::new(0).with_timeout(Duration::from_secs(1));
         let (reply_tx, reply_rx) = oneshot::channel();
-        let msg = ActorMessage::new(RequestOp::Int32Read, user, cancel, reply_tx);
+        let msg = ActorMessage::new(
+            RequestOp::Int32Read,
+            user,
+            cancel,
+            reply_tx,
+            SectionScope::current(),
+        );
         tx.send(msg).unwrap();
         let result = reply_rx.blocking_recv().unwrap();
         assert!(result.is_err());
@@ -6581,8 +6632,14 @@ mod tests {
         user: AsynUser,
     ) -> oneshot::Receiver<AsynResult<RequestResult>> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        tx.send(ActorMessage::new(op, user, CancelToken::new(), reply_tx))
-            .expect("actor channel closed");
+        tx.send(ActorMessage::new(
+            op,
+            user,
+            CancelToken::new(),
+            reply_tx,
+            SectionScope::current(),
+        ))
+        .expect("actor channel closed");
         reply_rx
     }
 
@@ -8933,6 +8990,7 @@ mod tests {
                 .with_timeout(Duration::from_secs(1)),
             CancelToken::new(),
             other_tx,
+            SectionScope::current(),
         ))
         .unwrap();
         send_and_wait(
@@ -8971,6 +9029,7 @@ mod tests {
             stalled,
             CancelToken::new(),
             reply_tx,
+            SectionScope::current(),
         ))
         .unwrap();
         assert!(
@@ -9021,6 +9080,7 @@ mod tests {
                 .with_timeout(Duration::from_secs(1)),
             CancelToken::new(),
             reply_tx,
+            SectionScope::current(),
         ))
         .unwrap();
 

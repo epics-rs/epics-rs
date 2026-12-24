@@ -33,7 +33,7 @@ use epics_libcom_rs::runtime::task::{
 };
 
 use asyn_rs::port_handle::{CallbacksAfter, CallbacksGate, PortHandle};
-use asyn_rs::request::{AsOf, ParamSetValue, SectionScope};
+use asyn_rs::request::{AnswerHold, AsOf, ParamSetValue, SectionScope};
 
 use crate::attributes::NDAttributeList;
 use crate::driver::ndarray_driver::{
@@ -64,11 +64,12 @@ use delivery::{Delivery, Routed, SortCounters};
 /// swaps).
 #[derive(Debug)]
 enum PluginParamMsg {
-    /// A param write to apply: its sequence number, reason, address, value.
-    Change(u64, usize, i32, ParamChangeValue),
-    /// Arrays a write handed to `endProcessCallbacks`, then the arrays it
-    /// posted at an address (`doCallbacksGenericPointer`).
-    Publish(Published, Vec<(usize, Arc<NDArray>)>),
+    /// A param write to apply: its sequence number, reason, address, value,
+    /// and the write's answer if it waits for this ([`answer_after`]).
+    Change(u64, usize, i32, ParamChangeValue, Option<AnswerHold>),
+    /// Arrays a write handed to `endProcessCallbacks`, the arrays it posted at
+    /// an address (`doCallbacksGenericPointer`), and its answer.
+    Publish(Published, Vec<(usize, Arc<NDArray>)>, Option<AnswerHold>),
     /// Sync barrier — acknowledged (best-effort send of `()`) at full
     /// quiescence: every `Change` enqueued before it has been applied (FIFO
     /// channel) AND the array queue has drained. The second condition exists
@@ -126,11 +127,17 @@ impl ParamChanges {
     }
 
     /// B14: reliable send on an unbounded channel — never drop param changes.
-    fn change(&mut self, reason: usize, addr: i32, value: ParamChangeValue) {
+    fn change(
+        &mut self,
+        reason: usize,
+        addr: i32,
+        value: ParamChangeValue,
+        answer: Option<AnswerHold>,
+    ) {
         let seq = self.seq + 1;
         if self
             .tx
-            .send(PluginParamMsg::Change(seq, reason, addr, value))
+            .send(PluginParamMsg::Change(seq, reason, addr, value, answer))
             .is_ok()
         {
             self.seq = seq;
@@ -138,8 +145,15 @@ impl ParamChanges {
         }
     }
 
-    fn publish(&self, published: Published, addressed: Vec<(usize, Arc<NDArray>)>) {
-        let _ = self.tx.send(PluginParamMsg::Publish(published, addressed));
+    fn publish(
+        &self,
+        published: Published,
+        addressed: Vec<(usize, Arc<NDArray>)>,
+        answer: AnswerHold,
+    ) {
+        let _ = self
+            .tx
+            .send(PluginParamMsg::Publish(published, addressed, Some(answer)));
     }
 }
 
@@ -1366,6 +1380,13 @@ impl<'a> WritePort<'a> {
             hand_on: None,
             view: None,
         }
+    }
+
+    /// Answer the write once [`NDPluginProcess::on_param_change`] has run for
+    /// it and the callbacks and deliveries it asks for are over: for work C's
+    /// override does before it returns.
+    pub fn answer_when_applied(&mut self) {
+        self.base.hold_answer();
     }
 }
 
@@ -2678,6 +2699,17 @@ impl ParamBatch {
     }
 }
 
+/// Let a write's answer go once the callbacks of every section posted so far
+/// have fired. C returns from the write after them.
+fn answer_after(gate: &mut FrameGate, answer: Option<AnswerHold>) {
+    let Some(answer) = answer else { return };
+    let empty = gate.updates();
+    let sent = gate
+        .open(0, None, empty, SectionScope::default())
+        .and_then(|section| section.end_keeping(Receipt::Write { _answer: answer }));
+    flush_failed(sent);
+}
+
 fn flush_failed(sent: AsynResult<()>) {
     if let Err(e) = sent {
         epics_libcom_rs::stderr_println!("plugin param flush error: {e}");
@@ -3010,8 +3042,13 @@ impl PluginPortDriver {
         } else {
             (reason == p.nd_array_addr).then_some((None, Some(value.as_i32())))
         };
+        // C empties the queue, starts the threads again and runs the cached
+        // array inside the write (NDPluginDriver.cpp:730-746).
+        if [p.queue_size, p.num_threads, p.process_plugin].contains(&reason) {
+            self.base.hold_answer();
+        }
         let changes = &mut self.param_changes;
-        changes.change(reason, addr, value);
+        changes.change(reason, addr, value, self.base.answer_held());
         let enabled = changes.enabled.load(Ordering::Acquire);
         if reason == p.enable_callbacks {
             if on && !enabled {
@@ -3203,14 +3240,15 @@ impl PluginPortDriver {
         Ok(())
     }
 
-    fn send_published(&self, publish: Published, addressed: Addressed) {
+    fn send_published(&mut self, publish: Published, addressed: Addressed) {
         if let Published::Read(array) = &publish
             && let Some(hand_on) = self.hand_on.get()
         {
             hand_on.delivery.cache_written(array);
         }
         if !matches!(publish, Published::Nothing) || !addressed.0.is_empty() {
-            self.param_changes.publish(publish, addressed.0);
+            let answer = self.base.hold_answer();
+            self.param_changes.publish(publish, addressed.0, answer);
         }
     }
 
@@ -4296,6 +4334,7 @@ pub fn create_plugin_runtime_with_output<P: NDPluginProcess>(
         StackSizeClass::Medium,
     )
     .spawn_sized(threads.stack, move || {
+        let _own = SectionScope::unique().enter();
         plugin_data_loop(
             shared,
             processor,
@@ -4508,6 +4547,7 @@ fn spawn_worker_pool<P: NDPluginProcess>(
             StackSizeClass::Medium,
         )
         .spawn_sized(plugin_threads.stack, move || {
+            let _own = SectionScope::unique().enter();
             while let Some(item) = queue.pop() {
                 let mut back = GiveBack {
                     done: &done_tx,
@@ -4822,7 +4862,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                         Some(PluginParamMsg::Fence(ack)) => {
                             let _ = ack.send(());
                         }
-                        Some(PluginParamMsg::Publish(published, addressed)) => {
+                        Some(PluginParamMsg::Publish(published, addressed, answer)) => {
                             let batch = ParamBatch::new(&callbacks_gate);
                             let po = {
                                 let mut guard = shared.lock();
@@ -4839,8 +4879,9 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                 Receipt::default(),
                             )
                                 .await;
+                            answer_after(&mut callbacks_gate, answer);
                         }
-                        Some(PluginParamMsg::Change(seq, reason, addr, value)) => {
+                        Some(PluginParamMsg::Change(seq, reason, addr, value, answer)) => {
                             if reason == enable_callbacks_reason {
                                 let on = value.as_i32() != 0;
                                 enabled = on;
@@ -5173,6 +5214,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                     .await;
                             }
                             applied = seq;
+                            answer_after(&mut callbacks_gate, answer);
                         }
                         None => break true,
                     }
@@ -7107,6 +7149,392 @@ mod tests {
         a_lost_frame_is_over::<true>("LOSTI");
     }
 
+    type PerFrame = Box<dyn Fn(i32) + Send + Sync>;
+
+    /// Hands `per_frame` the number of each run, then posts it as STAMP. With
+    /// `LENT` its writers run the port themselves and its frames run on the
+    /// data loop; else the port and the frames have threads of their own.
+    struct RunsPerFrame<const LENT: bool> {
+        stamp: usize,
+        runs: std::sync::atomic::AtomicI32,
+        per_frame: PerFrame,
+    }
+
+    impl<const LENT: bool> NDPluginProcess for RunsPerFrame<LENT> {
+        const HOLDS_PORT_LOCK: bool = LENT;
+        const ASYN_FLAGS: PortFlags = if LENT { ASYN_NONE } else { ASYN_CANBLOCK };
+        const INTERFACE_MASK: InterfaceMask = InterfaceMask::NONE;
+        const INTERRUPT_MASK: InterfaceMask = InterfaceMask::NONE;
+        fn process_array(&self, _array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
+            let run = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
+            (self.per_frame)(run);
+            ProcessResult::sink(vec![ParamUpdate::int32(self.stamp, run)])
+        }
+        fn plugin_type(&self) -> &str {
+            "RunsPerFrame"
+        }
+        fn register_params(&mut self, base: &mut PortDriverBase) -> Result<(), AsynError> {
+            self.stamp = base.create_param("STAMP", asyn_rs::param::ParamType::Int32)?;
+            Ok(())
+        }
+    }
+
+    fn runs_per_frame<const LENT: bool>(
+        name: &str,
+        blocking: i32,
+        output: NDArrayOutput,
+        per_frame: impl Fn(i32) + Send + Sync + 'static,
+    ) -> PluginRuntimeHandle {
+        let claim = asyn_rs::asyn_record::claim_port(name).unwrap();
+        let (handle, _jh) = create_plugin_runtime_with_output(
+            &claim,
+            RunsPerFrame::<LENT> {
+                stamp: 0,
+                runs: Default::default(),
+                per_frame: Box::new(per_frame),
+            },
+            1_000_000,
+            4,
+            blocking,
+            output,
+            "",
+            test_wiring(),
+            DEFAULT_PLUGIN_THREADS,
+        );
+        claim
+            .publish(
+                handle.port_runtime().port_handle().clone(),
+                &epics_libcom_rs::runtime::interrupt_accept::InterruptGate::opened(),
+            )
+            .unwrap();
+        enable_callbacks(&handle);
+        handle
+    }
+
+    /// Parks who calls [`Self::wait`] until the test lets it go.
+    struct Parks {
+        parked: std::sync::mpsc::Sender<()>,
+        go: parking_lot::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Parks {
+        fn new() -> (
+            Self,
+            std::sync::mpsc::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (parked, parks) = std::sync::mpsc::channel();
+            let (go_tx, go) = std::sync::mpsc::channel();
+            let go = parking_lot::Mutex::new(go);
+            (Self { parked, go }, parks, go_tx)
+        }
+
+        fn wait(&self) {
+            let _ = self.parked.send(());
+            let _ = self.go.lock().recv();
+        }
+    }
+
+    /// A write on a thread of its own.
+    struct Put {
+        ended: Arc<AtomicBool>,
+        answer: std::sync::mpsc::Receiver<(AsynResult<()>, bool)>,
+    }
+
+    impl Put {
+        fn start(port: &PortHandle, reason: usize, value: i32) -> Self {
+            let (tx, answer) = std::sync::mpsc::channel();
+            let ended = Arc::new(AtomicBool::new(false));
+            let (port, seen) = (port.clone(), ended.clone());
+            thread::spawn(move || {
+                let written = port.write_int32_blocking(reason, 0, value);
+                tx.send((written, seen.load(Ordering::SeqCst)))
+            });
+            Self { ended, answer }
+        }
+
+        fn process_plugin(handle: &PluginRuntimeHandle) -> Self {
+            let port = handle.port_runtime().port_handle();
+            Self::start(port, handle.plugin_params.process_plugin, 1)
+        }
+
+        /// Marks that the work is about to be let go.
+        fn work_ends(&self) {
+            self.ended.store(true, Ordering::SeqCst);
+        }
+
+        fn answer(self) -> (AsynResult<()>, bool) {
+            let answer = self.answer.recv_timeout(fact_budget::FACT_BUDGET);
+            answer.expect("the write's answer")
+        }
+
+        /// Whether the answer came after [`Self::work_ends`].
+        fn answered(self) -> bool {
+            let (written, ended) = self.answer();
+            written.unwrap();
+            ended
+        }
+    }
+
+    /// C runs `driverCallback` for the held array inside the write
+    /// (NDPluginDriver.cpp:750-762), and with BlockingCallbacks that ends
+    /// with the frame's `callParamCallbacks` (:539).
+    fn a_process_plugin_put_waits_for_the_callbacks<const LENT: bool>(name: &str) {
+        let handle = runs_per_frame::<LENT>(name, 1, NDArrayOutput::new(), |_| ());
+        send_array(handle.array_sender(), make_test_array(1));
+        let port = handle.port_runtime().port_handle();
+        let stamp = port
+            .drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new("STAMP", 0))
+            .unwrap()
+            .reason;
+        let (parks, firing, release) = Parks::new();
+        let _binding = port
+            .interrupts()
+            .register_sync_callback(
+                asyn_rs::interrupt::InterruptFilter {
+                    reason: Some(stamp),
+                    ..Default::default()
+                },
+                move |_| parks.wait(),
+            )
+            .unwrap();
+        // Goes before the binding, which waits for a running callback.
+        let go = release;
+        let put = Put::process_plugin(&handle);
+        let fired = firing.recv_timeout(fact_budget::FACT_BUDGET);
+        fired.expect("the frame's callback");
+        // The data loop is past the write, whose callbacks are still firing.
+        param_fifo_drained(&handle);
+        put.work_ends();
+        go.send(()).unwrap();
+        assert!(put.answered(), "answered before the callbacks had fired");
+    }
+
+    #[test]
+    fn a_blocking_process_plugin_put_is_answered_after_its_callbacks() {
+        a_process_plugin_put_waits_for_the_callbacks::<false>("PPDONE");
+        a_process_plugin_put_waits_for_the_callbacks::<true>("PPDONEL");
+    }
+
+    /// With callback threads C's write only queues the array.
+    #[test]
+    fn a_queued_process_plugin_put_is_answered_before_its_frame() {
+        let (parks, running, go) = Parks::new();
+        let handle = runs_per_frame::<false>("PPQUEUED", 0, NDArrayOutput::new(), move |run| {
+            if run == 2 {
+                parks.wait();
+            }
+        });
+        send_array(handle.array_sender(), make_test_array(1));
+        params_applied(&handle);
+        let put = Put::process_plugin(&handle);
+        let ran = running.recv_timeout(fact_budget::FACT_BUDGET);
+        ran.expect("the frame to run again");
+        assert!(!put.answered());
+        go.send(()).unwrap();
+    }
+
+    fn a_process_plugin_put_that_runs_nothing_is_answered<const LENT: bool>(name: &str) {
+        for blocking in [0, 1] {
+            let name = format!("{name}{blocking}");
+            let runs = Arc::new(std::sync::atomic::AtomicI32::new(0));
+            let seen = runs.clone();
+            let handle =
+                runs_per_frame::<LENT>(&name, blocking, NDArrayOutput::new(), move |run| {
+                    seen.store(run, Ordering::SeqCst)
+                });
+            let port = handle.port_runtime().port_handle();
+            let p = handle.plugin_params;
+            Put::process_plugin(&handle).answered();
+            assert_eq!(runs.load(Ordering::SeqCst), 0, "no array held");
+
+            send_array(handle.array_sender(), make_test_array(1));
+            params_applied(&handle);
+            port.write_float64_blocking(p.min_callback_time, 0, 1000.0)
+                .unwrap();
+            Put::process_plugin(&handle).answered();
+            params_applied(&handle);
+            assert_eq!(runs.load(Ordering::SeqCst), 1, "too soon after the last");
+
+            port.write_int32_blocking(p.enable_callbacks, 0, 0).unwrap();
+            Put::process_plugin(&handle).answered();
+        }
+    }
+
+    #[test]
+    fn a_process_plugin_put_without_a_frame_is_answered() {
+        a_process_plugin_put_that_runs_nothing_is_answered::<false>("PPNONE");
+        a_process_plugin_put_that_runs_nothing_is_answered::<true>("PPNONEL");
+    }
+
+    /// The put whose frame panics is answered, and so is the next one, with
+    /// the thread that ran the frame gone.
+    fn a_process_plugin_put_is_answered_past_a_panic<const LENT: bool>(name: &str) {
+        for blocking in [0, 1] {
+            let name = format!("{name}{blocking}");
+            let handle = runs_per_frame::<LENT>(&name, blocking, NDArrayOutput::new(), |run| {
+                assert_ne!(run, 2, "the second run")
+            });
+            send_array(handle.array_sender(), make_test_array(1));
+            Put::process_plugin(&handle).answered();
+            Put::process_plugin(&handle).answered();
+        }
+    }
+
+    #[test]
+    fn a_put_whose_frame_panics_is_answered() {
+        a_process_plugin_put_is_answered_past_a_panic::<false>("PPPANIC");
+        a_process_plugin_put_is_answered_past_a_panic::<true>("PPPANICL");
+    }
+
+    /// Two puts while the first one's frame runs, the port stopped meanwhile
+    /// with `stop`, which refuses the second if it comes later.
+    fn puts_beside_a_running_frame<const LENT: bool>(name: &str, stop: bool) {
+        let (parks, running, go) = Parks::new();
+        let handle = runs_per_frame::<LENT>(name, 1, NDArrayOutput::new(), move |run| {
+            if run > 1 {
+                parks.wait();
+            }
+        });
+        send_array(handle.array_sender(), make_test_array(1));
+        let first = Put::process_plugin(&handle);
+        let ran = running.recv_timeout(fact_budget::FACT_BUDGET);
+        ran.expect("the frame to run again");
+        let second = Put::process_plugin(&handle);
+        if stop {
+            handle.port_runtime().shutdown_and_wait();
+        }
+        first.work_ends();
+        second.work_ends();
+        drop(go);
+        assert!(first.answered(), "the first was answered before its frame");
+        assert!(second.answer().0.is_ok() || stop);
+    }
+
+    #[test]
+    fn a_second_put_beside_the_first_ones_frame_is_answered() {
+        puts_beside_a_running_frame::<false>("PPTWO", false);
+        puts_beside_a_running_frame::<true>("PPTWOL", false);
+    }
+
+    #[test]
+    fn a_put_whose_port_stops_is_answered() {
+        puts_beside_a_running_frame::<false>("PPSTOP", true);
+        puts_beside_a_running_frame::<true>("PPSTOPL", true);
+    }
+
+    /// The port whose frame writes: C's port lock is recursive, so the write
+    /// gets in and runs the held array again.
+    fn a_put_from_inside_a_frame_goes_on<const LENT: bool>(name: &str, blocking: i32, below: bool) {
+        let target: Arc<std::sync::OnceLock<(PortHandle, usize)>> = Default::default();
+        let runs = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let (to, seen) = (target.clone(), runs.clone());
+        let writes = move |run| {
+            if run == 2 {
+                let (port, process_plugin) = to.get().unwrap();
+                port.write_int32_blocking(*process_plugin, 0, 1).unwrap();
+            }
+            // The frame the write asked for may be done before this one.
+            seen.fetch_max(run, Ordering::SeqCst);
+        };
+        let _down;
+        let handle = if below {
+            let down = runs_per_frame::<LENT>(
+                &format!("{name}{blocking}D"),
+                1,
+                NDArrayOutput::new(),
+                writes,
+            );
+            let mut output = NDArrayOutput::new();
+            output.add(down.array_sender().clone());
+            _down = down;
+            let claim = asyn_rs::asyn_record::claim_port(&format!("{name}{blocking}")).unwrap();
+            let (up, _jh) = create_plugin_runtime_with_output(
+                &claim,
+                PassthroughProcessor,
+                1_000_000,
+                4,
+                blocking,
+                output,
+                "",
+                test_wiring(),
+                DEFAULT_PLUGIN_THREADS,
+            );
+            enable_callbacks(&up);
+            up
+        } else {
+            runs_per_frame::<LENT>(
+                &format!("{name}{blocking}"),
+                blocking,
+                NDArrayOutput::new(),
+                writes,
+            )
+        };
+        let port = handle.port_runtime().port_handle().clone();
+        let reason = handle.plugin_params.process_plugin;
+        target.set((port, reason)).ok().unwrap();
+        for id in [1, 2] {
+            send_array(handle.array_sender(), make_test_array(id));
+        }
+        wait_until("the frame the write asked for", || {
+            runs.load(Ordering::SeqCst) == 3
+        });
+    }
+
+    #[test]
+    fn a_put_from_inside_the_plugins_own_frame_does_not_wait() {
+        for blocking in [0, 1] {
+            a_put_from_inside_a_frame_goes_on::<false>("PPSELF", blocking, false);
+            a_put_from_inside_a_frame_goes_on::<true>("PPSELFL", blocking, false);
+        }
+    }
+
+    #[test]
+    fn a_put_from_inside_a_blocking_downstream_does_not_wait() {
+        for blocking in [0, 1] {
+            a_put_from_inside_a_frame_goes_on::<false>("PPBELOW", blocking, true);
+            a_put_from_inside_a_frame_goes_on::<true>("PPBELOWL", blocking, true);
+        }
+    }
+
+    /// `readFileBase` hands its array to the plugins below inside the write
+    /// (NDPluginFile.cpp:189-193), and a blocking one runs there.
+    #[test]
+    fn a_read_file_put_is_answered_after_a_blocking_downstream() {
+        let (parks, running, go) = Parks::new();
+        let down =
+            runs_per_frame::<false>("PPREADD", 1, NDArrayOutput::new(), move |_| parks.wait());
+        let mut output = NDArrayOutput::new();
+        output.add(down.array_sender().clone());
+        let processor = ValidatingProcessor::default();
+        let ids = processor.ids.clone();
+        let (handle, _jh) = create_plugin_runtime_with_output(
+            &asyn_rs::asyn_record::claim_port("PPREAD").unwrap(),
+            processor,
+            1_000_000,
+            4,
+            0,
+            output,
+            "",
+            test_wiring(),
+            DEFAULT_PLUGIN_THREADS,
+        );
+        let (limit, ..) = *ids.lock();
+        let put = Put::start(handle.port_runtime().port_handle(), limit, 5);
+        let ran = running.recv_timeout(fact_budget::FACT_BUDGET);
+        ran.expect("the array below");
+        // Time enough for an answer that does not wait.
+        for _ in 0..100 {
+            let below = down.port_runtime().port_handle();
+            below
+                .read_int32_blocking(down.plugin_params.blocking_callbacks, 0)
+                .unwrap();
+        }
+        put.work_ends();
+        go.send(()).unwrap();
+        assert!(put.answered(), "answered before the plugin below had run");
+    }
+
     /// Reads its upstream's STAMP for every frame, from its callback thread.
     struct ReadsUpstream {
         upstream: Arc<std::sync::OnceLock<(PortHandle, usize)>>,
@@ -8609,7 +9037,7 @@ mod tests {
         assert_eq!(*seen.lock(), vec![(1, vec![1.0, 2.0])]);
         // A settled write sends only its addressed post to the data task.
         match rx.try_recv() {
-            Ok(PluginParamMsg::Publish(published, addressed)) => {
+            Ok(PluginParamMsg::Publish(published, addressed, _)) => {
                 assert!(matches!(published, Published::Nothing));
                 assert_eq!(addressed.len(), 1);
                 assert_eq!((addressed[0].0, addressed[0].1.unique_id), (1, 42));
@@ -9379,7 +9807,7 @@ mod tests {
         assert_eq!(write(&mut drv), (None, checked.clone(), 1));
         assert!(std::path::Path::new(&path).is_dir());
         let mut last = None;
-        while let Ok(PluginParamMsg::Change(_, r, _, v)) = rx.try_recv() {
+        while let Ok(PluginParamMsg::Change(_, r, _, v, _)) = rx.try_recv() {
             last = Some((r, v.as_string().map(str::to_string)));
         }
         assert_eq!(last, Some((nd.file_path, Some(checked))));
@@ -13490,7 +13918,6 @@ mod tests {
 
         port.write_int32_blocking(handle.plugin_params.process_plugin, 0, 1)
             .unwrap();
-        param_fifo_drained(&handle);
         assert_eq!(
             entered.load(Ordering::Acquire),
             1,
@@ -13861,11 +14288,11 @@ mod tests {
     }
 
     /// A QueueSize write puts an enabled plugin last in its upstream's list
-    /// as it returns: C's `writeInt32` runs deleteCallbackThreads and
-    /// createCallbackThreads, which unregister and register it again, inside
-    /// the write (NDPluginDriver.cpp:746-749, :1044, :1025).
+    /// and is answered once the old queue is empty: C's `writeInt32` runs
+    /// deleteCallbackThreads and createCallbackThreads, which unregister and
+    /// register it again (NDPluginDriver.cpp:746-749, :1044, :1025).
     #[test]
-    fn a_queue_size_write_puts_the_plugin_last_as_it_returns() {
+    fn a_queue_size_write_puts_the_plugin_last_and_empties_the_queue() {
         let wiring = test_wiring();
         let output = Arc::new(parking_lot::Mutex::new(NDArrayOutput::new()));
         wiring.register_output("QREG_UP", output.clone());
@@ -13894,13 +14321,13 @@ mod tests {
         assert_eq!(order(), ["QREG_PROBE", "QREG_SIB"]);
 
         probe.park();
-        probe
-            .port()
-            .write_int32_blocking(probe.handle.plugin_params.queue_size, 0, 5)
-            .unwrap();
-        assert_eq!(order(), ["QREG_SIB", "QREG_PROBE"]);
+        let put = Put::start(probe.port(), probe.handle.plugin_params.queue_size, 5);
+        wait_until("the plugin to register again", || {
+            order() == ["QREG_SIB", "QREG_PROBE"]
+        });
+        put.work_ends();
         probe.release();
-        params_applied(&probe.handle);
+        assert!(put.answered(), "answered before the old queue emptied");
     }
 
     /// The STORM param and its storm: while it runs, the data loop applying

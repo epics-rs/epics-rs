@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread::Thread;
 use std::time::Duration;
 
-use asyn_rs::request::SectionScope;
+use asyn_rs::request::{AnswerHold, SectionScope};
 
 use crate::ndarray::NDArray;
 use crate::ndarray_pool::PublishedArray;
@@ -122,20 +122,23 @@ impl Default for QueuedArrayCounter {
 /// callbacks have fired, C's order (NDPluginDriver.cpp:518-522), or when the
 /// frame is lost.
 #[derive(Default)]
-pub(crate) struct Receipt {
+pub(crate) enum Receipt {
+    #[default]
+    Nobody,
     /// The queued-array count that holds the array.
-    counter: Option<Arc<QueuedArrayCounter>>,
-    /// A blocking sender's wait.
-    done_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    Queued(Arc<QueuedArrayCounter>),
+    /// A blocking sender's wait, over when this is dropped.
+    Blocking {
+        _done: tokio::sync::oneshot::Sender<()>,
+    },
+    /// The answer of a write the data loop did the work of.
+    Write { _answer: AnswerHold },
 }
 
 impl Drop for Receipt {
     fn drop(&mut self) {
-        if let Some(tx) = self.done_tx.take() {
-            let _ = tx.send(());
-        }
-        if let Some(c) = self.counter.take() {
-            c.decrement();
+        if let Self::Queued(counter) = self {
+            counter.decrement();
         }
     }
 }
@@ -376,10 +379,7 @@ fn enqueue(
     counter.increment();
     slot.send(ArrayMessage {
         array,
-        receipt: Receipt {
-            counter: Some(counter),
-            done_tx: None,
-        },
+        receipt: Receipt::Queued(counter),
         scope: SectionScope::default(),
         params: admission.params_stamp(),
     });
@@ -536,10 +536,7 @@ impl NDArraySender {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let msg = ArrayMessage {
             array,
-            receipt: Receipt {
-                counter: None,
-                done_tx: Some(done_tx),
-            },
+            receipt: Receipt::Blocking { _done: done_tx },
             scope,
             params: self.admission.params_stamp(),
         };
@@ -1252,10 +1249,7 @@ mod tests {
         counter.increment();
         let msg = ArrayMessage {
             array: make_test_array(1),
-            receipt: Receipt {
-                counter: Some(counter.clone()),
-                done_tx: None,
-            },
+            receipt: Receipt::Queued(counter.clone()),
             scope: SectionScope::default(),
             params: 0,
         };

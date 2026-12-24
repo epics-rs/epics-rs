@@ -529,6 +529,9 @@ impl NDPluginProcess for AttrPlotProcessor {
                 return WriteOutcome::from(verdict).set_updates(updates).settled();
             }
         }
+        if Some(reason) == state.params.reset {
+            params.answer_when_applied();
+        }
         verdict.into()
     }
 
@@ -618,6 +621,21 @@ mod tests {
             .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("the next one");
         assert!(second - started >= ATTRPLOT_DATA_EXPOSURE_PERIOD.get());
+    }
+
+    /// C empties the ring and posts it inside the write
+    /// (NDPluginAttrPlot.cpp:290-292).
+    #[test]
+    fn a_reset_is_answered_after_its_posts() {
+        let (handle, _rx, _jh) =
+            crate::test_util::registered("ATTRPLOT_RESET", AttrPlotProcessor::new(2, 10, 2));
+        crate::test_util::publish(&handle, &make_array_with_attrs(1, &[("Temp", 1.0)]));
+        assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+        let port = handle.port_runtime().port_handle();
+        assert!(crate::test_util::answered_after_the_callback(
+            (port, "AP_Reset"),
+            (port, "AP_NPts"),
+        ));
     }
 
     /// C `callback_selected` posts NONE for a selection it cannot bind

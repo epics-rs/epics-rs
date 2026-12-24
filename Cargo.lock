@@ -1371,6 +1371,7 @@ dependencies = [
  "epics-ca-rs",
  "epics-libcom-rs",
  "epics-pva-rs",
+ "fact-budget",
  "named-port",
  "optics-rs",
  "own-process",

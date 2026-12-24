@@ -263,7 +263,7 @@ Command lines
 - printf: a large width or precision in `FMT` no longer blocks the IOC, takes gigabytes or, as `%.70000f`, ends the record's processing; `%#08x` of 15 is `0x00000f`, not `000000xf`.
 - calc expressions: a large width or precision in `PRINTF` no longer hangs or ends the IOC. `NINT` and `INT` of a text such as `v=12.7` give 13, as in C. `READ` and `$R` take the bytes a text is short of as 0, so `05 00` from a device is 5; it gave INVALID.
 - `CALC`, `OCAL`, `CLCx` and `CMTx` keep bytes that are not UTF-8, such as a Latin-1 `°`.
-- scalcout, acalcout, transform, sseq and throttle show whether a PVA or calc link is connected; a PVA link showed `Ext PV NC` for good, so acalcout never read one in `INAA`..`INLL`, nor throttle one in `SINP`.
+- scalcout, acalcout, transform, sseq and throttle show whether a PVA or calc link is connected; a PVA link showed `Ext PV NC` for good, so acalcout never read one in `INAA`..`INLL`, nor throttle one in `SINP`; a state link shows as `Local PV`.
 - sseq: a step whose CA or JSON link was up and is lost is tried: under `Wait` it ends the sequence, else, as for a lost `DOL`, it raises LINK/INVALID and the sequence goes on. It was left out in silence. A link that never connected is still left out.
 - sseq: an ABORT also drops a processing that waits, so the sequence does not start again. The put of a `Wait` step can no longer be overtaken by a later step's with more than one callback thread.
 - acalcout: a PVA or calc array link that is down raises LINK/INVALID. A CA link to a PV whose name begins with `{` stays a CA link while it is down, so the calculation goes on with the array it had. `AA`..`LL` take an array of unsigned bytes from a program.

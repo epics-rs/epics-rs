@@ -37,6 +37,7 @@ impl MotorRecord {
             self.internal.loads.clear();
         }
         self.internal.refused = refused.unwrap_or_default();
+        self.unload_refused();
         if let Some(cdir) = cdir {
             self.stat.cdir = i16::from(cdir);
         }
@@ -70,10 +71,11 @@ impl MotorRecord {
 
         let commands = self.transaction(effects.commands.clone(), true);
         if commands == Err(BuildError::Queue) {
+            self.internal.refused.extend_from_slice(&effects.commands);
+            self.unload_refused();
             if self.end_refused(&effects.commands) && self.give_up_waiting_target() {
                 self.mark_missed_target();
             }
-            self.internal.refused.extend_from_slice(&effects.commands);
         } else if commands.is_ok() {
             let sent = |test: fn(&MotorCommand) -> bool| effects.commands.iter().any(test);
             self.internal.in_flight |= sent(MotorCommand::starts_motion);
@@ -187,10 +189,37 @@ impl MotorRecord {
         self.process_motor_info_fields(initcall);
     }
 
+    /// The controller has come to count in the record's resolution. MRES keeps
+    /// the raw limits, a limit sent before that does not.
+    pub(super) fn count_as_shown(&mut self) {
+        let counts = self.internal.other_counts.take();
+        if counts.is_some_and(|c| c.limits) {
+            self.set_dial_limit(true);
+            self.set_dial_limit(false);
+        }
+    }
+
+    /// The controller goes on counting as before a load the port refused.
+    fn unload_refused(&mut self) {
+        if self.internal.load_refused()
+            && let Some(counts) = &mut self.internal.other_counts
+        {
+            counts.loading = None;
+        }
+    }
+
     /// devMotorAsyn `update_values`' copy of the driver status into RMP,
     /// REP, MSTA and RVEL (devMotorAsyn.c:449-476).
     fn store_status(&mut self, status: &asyn_rs::interfaces::motor::MotorStatus) {
         self.internal.in_flight = false;
+        if let Some(counts) = &mut self.internal.other_counts
+            && let Some(now) = counts.loading.take()
+        {
+            counts.now = now;
+            if now == self.resolution() {
+                self.count_as_shown();
+            }
+        }
         // `(epicsInt32)floor(x + 0.5)`, half toward +inf and INT_MIN out of
         // range (x86) — not NINT, which the other raw conversions in this
         // file (rdif, rval, URIP rrbv) use.
@@ -302,8 +331,7 @@ impl MotorRecord {
         // hls = ((dir == Pos) == (mres >= 0)) ? rhls : rlls).
         self.limits.rhls = i16::from(high_limit);
         self.limits.rlls = i16::from(low_limit);
-        let same_polarity = (self.conv.dir == MotorDir::POS) == (self.conv.mres >= 0.0);
-        if same_polarity {
+        if self.same_polarity() {
             self.limits.hls = self.limits.rhls;
             self.limits.lls = self.limits.rlls;
         } else {
@@ -377,6 +405,41 @@ impl MotorRecord {
         self.stat.movn == 0 && !self.internal.in_flight
     }
 
+    pub(super) fn resolution(&self) -> Resolution {
+        Resolution {
+            mres: self.conv.mres,
+            eres: self.conv.eres,
+        }
+    }
+
+    /// The resolution of RMP and REP.
+    pub(super) fn counted_in(&self) -> Resolution {
+        let other = self.internal.other_counts;
+        other.map_or_else(|| self.resolution(), |c| c.now)
+    }
+
+    /// Whether the user's high limit switch is the controller's.
+    pub(crate) fn same_polarity(&self) -> bool {
+        (self.conv.dir == MotorDir::POS) == (self.counted_in().mres >= 0.0)
+    }
+
+    /// CDIR of a dial stroke.
+    pub(super) fn raw_forward(&self, stroke: f64) -> bool {
+        stroke / self.sent_in().mres >= 0.0
+    }
+
+    /// CDIR of the whole steps left (C 2526, 1331): less than half a step
+    /// down is forward.
+    pub(super) fn raw_error_forward(&self) -> bool {
+        self.pos.rdif == 0 || self.raw_forward(self.pos.diff)
+    }
+
+    /// The resolution the controller counts in when a command gets to it.
+    pub(super) fn sent_in(&self) -> Resolution {
+        let other = self.internal.other_counts;
+        other.map_or_else(|| self.resolution(), |c| c.loading.unwrap_or(c.now))
+    }
+
     /// Nothing is gone to any more: the targets take the place of the axis.
     pub(super) fn take_place(&mut self) {
         self.internal.next = None;
@@ -424,17 +487,13 @@ impl MotorRecord {
         if urip && self.conv.rdbl_error {
             return false;
         }
+        let Resolution { mres, eres } = self.counted_in();
         self.pos.rrbv = if encoder { self.pos.rep } else { self.pos.rmp };
         if let Some(rdbl_value) = self.conv.rdbl_value.filter(|_| urip) {
-            self.pos.rrbv =
-                coordinate::to_long(((rdbl_value * self.conv.rres) / self.conv.mres).round());
+            self.pos.rrbv = coordinate::to_long(((rdbl_value * self.conv.rres) / mres).round());
         }
-        let eres_valid = self.conv.eres.is_finite() && self.conv.eres != 0.0;
-        let resolution = if encoder && eres_valid {
-            self.conv.eres
-        } else {
-            self.conv.mres
-        };
+        let eres_valid = eres.is_finite() && eres != 0.0;
+        let resolution = if encoder && eres_valid { eres } else { mres };
         self.pos.drbv = coordinate::raw_to_dial(self.pos.rrbv, resolution);
         true
     }
@@ -706,5 +765,10 @@ impl MotorRecord {
         self.derive_diff();
         self.save_lasts();
         self.internal.sent = Sent::rested(self.pos.dval);
+        self.internal.other_counts = loaded.map(|_| OtherCounts {
+            limits: false,
+            now: self.resolution(),
+            loading: Some(self.resolution()),
+        });
     }
 }

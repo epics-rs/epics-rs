@@ -506,6 +506,23 @@ pub struct PositionLoad {
     pub(crate) sent_for: Option<f64>,
 }
 
+/// What one count of the motor and of the encoder is worth.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Resolution {
+    pub mres: f64,
+    pub eres: f64,
+}
+
+/// A controller whose position is not counted in the record's resolution yet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct OtherCounts {
+    pub now: Resolution,
+    /// Of the position on its way there, which no status comes before.
+    pub loading: Option<Resolution>,
+    /// A soft limit went out in them.
+    pub limits: bool,
+}
+
 /// What ends a motion short of its target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum End {
@@ -621,8 +638,8 @@ pub struct InternalFields {
     pub(crate) next: Option<f64>,
     /// The target DOL gave last since the loop is closed, unless it was refused.
     pub(crate) dol: Option<f64>,
-    /// A command that can set the axis going went out, and MOVN does not know of
-    /// it yet.
+    /// A command that can set the axis going, or a position, went out, and no
+    /// status knows of it yet.
     pub(crate) in_flight: bool,
     /// Last RLV value posted (C `motorRecord.dbd` LRLV, DBF_DOUBLE, SPC_NOMOD).
     pub lrlv: f64,
@@ -706,10 +723,10 @@ pub struct InternalFields {
     /// encoder-use) change is pending its do_work re-anchor pass
     /// (motorRecord.cc:1937-1991). Armed by the MRES/SREV/UREV/ERES put
     /// arms (and the UEIP/URIP override paths) once init has completed;
-    /// consumed — or dropped, when the pass takes a C top-block stop
-    /// return — by the next process pass. Like C's mmap marks, it never
-    /// outlives that pass.
+    /// consumed by the next process pass.
     pub res_reanchor: bool,
+    /// The controller counts in another resolution than the record's.
+    pub(crate) other_counts: Option<OtherCounts>,
     /// The device callback consumed this pass acknowledges a BUSY STUP, which
     /// C process_exit (1498-1502) returns to OFF. The done branch applies the
     /// C 1345 gate off it — a GET_INFO acknowledgement is not a motion
@@ -721,6 +738,12 @@ pub struct InternalFields {
 }
 
 impl InternalFields {
+    /// The port refused a position, known since the last pass.
+    pub(crate) fn load_refused(&self) -> bool {
+        let load = |c: &MotorCommand| matches!(c, MotorCommand::SetPosition { .. });
+        self.refused.iter().any(load)
+    }
+
     /// No drive field is new to do_work.
     pub(crate) fn served(&mut self) {
         self.asked = None;

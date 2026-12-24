@@ -703,6 +703,7 @@ fn holding_a_nan(field: &str, paused: bool, foff: FreezeOffset) -> MotorRecord {
     rec.put_field("DLLM", EpicsValue::Double(-10.0)).unwrap();
     rec.pos.dval = 5.0;
     rec.pos.drbv = 5.0;
+    rec.pos.rmp = 5;
     rec.pos.rval = 5;
     rec.internal.ldvl = 5.0;
     rec.internal.lrvl = 5;
@@ -741,7 +742,7 @@ fn a_dir_put_over_a_held_target_that_is_not_finite_is_refused() {
 /// C's resolution block loads the held target with no step-count gate
 /// (1988-1989): a NaN DVAL is loaded (3812), and under FOFF=Variable a NaN
 /// VAL or DVAL becomes OFF (3796-3798). The held target is refused and the
-/// load re-anchors at the last one.
+/// place of the axis is loaded.
 #[test]
 fn a_resolution_change_refuses_a_held_target_that_is_not_finite() {
     for foff in [FreezeOffset::VARIABLE, FreezeOffset::FROZEN] {
@@ -1312,10 +1313,9 @@ fn test_encoder_loss_demotes_ueip_on_poll() {
 }
 
 #[test]
-fn test_mres_reanchor_mark_dies_on_stop_pass() {
-    // C mmap marks live one process pass: when the pass takes the
-    // do_work top-block stop return (1866-1911), monitor() clears the
-    // mark and the re-anchor never fires for that write.
+fn a_new_resolution_beside_a_stop_loads_the_position() {
+    // C returns at the STOP (1866-1911) and monitor() clears the mark: the
+    // controller counts on in the old resolution, and RBV jumps.
     let mut rec = MotorRecord::new();
     rec.stat.msta = MstaFlags::DONE;
     rec.init_record(1).unwrap();
@@ -1323,17 +1323,9 @@ fn test_mres_reanchor_mark_dies_on_stop_pass() {
     rec.put_field("MRES", EpicsValue::Double(0.5)).unwrap();
     rec.ctrl.stop = 1; // latent stop pulse rides the same pass
     let effects = rec.do_process();
-    assert!(
-        !effects
-            .commands
-            .iter()
-            .any(|c| matches!(c, MotorCommand::SetPosition { .. })),
-        "stop wins the pass; no LOAD_POS"
-    );
-    assert!(
-        !rec.internal.res_reanchor,
-        "the mark dies with the pass, like C monitor() clearing mmap"
-    );
+    let load = MotorCommand::SetPosition { position: 0.0 };
+    assert!(effects.commands.contains(&load), "{:?}", effects.commands);
+    assert!(!rec.internal.res_reanchor);
 }
 
 #[test]
@@ -14657,4 +14649,31 @@ fn a_drive_put_to_a_disabled_record_keeps_dmov() {
             assert_eq!(!rec.take_cycle_posted_fields().is_empty(), blinks);
         }
     }
+}
+
+/// The position init loads is on its way when the resolution changes, and the
+/// status it read says 0.
+#[test]
+fn a_new_resolution_waits_for_the_position_init_loads() {
+    let mut rec = MotorRecord::new();
+    rec.put_field("MRES", EpicsValue::Double(0.01)).unwrap();
+    rec.put_field("DVAL", EpicsValue::Double(5.0)).unwrap();
+    let loads = |effects: &ProcessEffects| -> Vec<f64> {
+        let load = |c: &MotorCommand| match c {
+            MotorCommand::SetPosition { position } | MotorCommand::InitPosition { position } => {
+                Some(*position)
+            }
+            _ => None,
+        };
+        effects.commands.iter().filter_map(load).collect()
+    };
+    rec.init_record(1).unwrap();
+    let init = rec.initial_readback(&status_at(0.0, false));
+    assert_eq!(loads(&init), [500.0]);
+    rec.put_field("MRES", EpicsValue::Double(0.02)).unwrap();
+    let effects = rec.do_process();
+    assert_eq!(loads(&effects), [0.0; 0]);
+    assert!(effects.commands.contains(&MotorCommand::Poll));
+    rec.set_event(MotorEvent::DeviceUpdate(status_at(500.0, false)));
+    assert_eq!(loads(&rec.do_process()), [250.0]);
 }

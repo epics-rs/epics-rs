@@ -17,16 +17,17 @@ impl MotorRecord {
     /// buttons came last.
     pub(super) fn do_work(&mut self, effects: &mut ProcessEffects, reason: ProcReason) {
         let written = self.last_write.take();
-        // C's mmap marks live one pass: a stop return drops the re-anchor.
         let res_reanchor = std::mem::take(&mut self.internal.res_reanchor);
         if res_reanchor {
             self.count_rval();
         }
-        if self.stop_or_mode_change(effects) {
-            return;
-        }
+        let stopped = self.stop_or_mode_change(effects);
         if res_reanchor {
             self.dispatch_res_reanchor(effects);
+        }
+        let loading = self.stat.mip.contains(MipFlags::LOAD_P);
+        let loads = !loading && self.load_place(effects);
+        if stopped || res_reanchor || loads {
             return;
         }
         self.choose_restored();
@@ -362,11 +363,7 @@ impl MotorRecord {
         // visible through the next move until its evaluation lands
         // close enough.
 
-        // C 2526: cdir = (rdif < 0) ? 0 : 1 — the INTEGER raw error
-        // posted at the move-block entry, so a sub-half-step negative
-        // error (rdif rounds to 0) and a zero error under MRES < 0 both
-        // read forward, unlike the f64 sign of `diff`.
-        self.stat.cdir = i16::from(self.pos.rdif >= 0);
+        self.stat.cdir = i16::from(self.raw_error_forward());
 
         // Set MIP. C 2461 is `mip |= MIP_MOVE` behind the
         // `mip == MIP_DONE || mip == MIP_RETRY` gate (2455): the RETRY
@@ -700,7 +697,7 @@ impl MotorRecord {
         // Remember jog direction for backlash (MIP flags get cleared by stop_jog)
         self.internal.jog_was_forward = forward;
         let dial_forward = forward == (self.conv.dir == MotorDir::POS);
-        self.stat.cdir = i16::from(dial_forward != (self.conv.mres < 0.0));
+        self.stat.cdir = i16::from(self.raw_forward(if dial_forward { 1.0 } else { -1.0 }));
         let jog = MotorCommand::MoveVelocity {
             min_velocity: self.raw_rate(self.effective_vbas()),
             velocity: self.raw_position(if dial_forward {
@@ -914,11 +911,7 @@ impl MotorRecord {
 
         // C: home direction is inverted when MRES is negative
         // if ((MIP_HOMF && mres>0) || (MIP_HOMR && mres<0)) => HOME_FOR else HOME_REV
-        let hw_forward = if self.conv.mres >= 0.0 {
-            forward
-        } else {
-            !forward
-        };
+        let hw_forward = self.raw_forward(if forward { 1.0 } else { -1.0 });
 
         // CDIR for homing: C accounts for MRES sign
         self.stat.cdir = i16::from(hw_forward);
@@ -1021,25 +1014,30 @@ impl MotorRecord {
     /// A dial position or distance in the driver's units, C's raw steps
     /// (`dval / mres`).
     pub(crate) fn raw_position(&self, dial: f64) -> f64 {
-        dial / self.conv.mres
+        dial / self.sent_in().mres
     }
 
     /// A speed or acceleration in the driver's units, C's steps/s and
     /// steps/s² (`velo / fabs(mres)`).
     pub(crate) fn raw_rate(&self, egu: f64) -> f64 {
-        egu / self.conv.mres.abs()
+        egu / self.sent_in().mres.abs()
     }
 
     /// set_dial_highlimit / set_dial_lowlimit's write (motorRecord.cc:
     /// 4236-4328): `dial / mres`, to the raw register that dial limit is
-    /// under the MRES sign.
-    pub(crate) fn dial_limit_command(&self, high: bool, dial: f64) -> MotorCommand {
-        let position = self.raw_position(dial);
-        if high != (self.conv.mres < 0.0) {
+    /// under the MRES sign; false when the device refused it.
+    pub(crate) fn send_dial_limit(&mut self, high: bool, dial: f64) -> bool {
+        let mres = self.sent_in().mres;
+        let position = dial / mres;
+        let other = mres != self.conv.mres;
+        if let Some(counts) = &mut self.internal.other_counts {
+            counts.limits |= other;
+        }
+        self.send_special(vec![if high != (mres < 0.0) {
             MotorCommand::SetHighLimit { position }
         } else {
             MotorCommand::SetLowLimit { position }
-        }
+        }])
     }
 
     /// [`VelocityFields::effective_vbas`] at this driver's support.
@@ -1142,13 +1140,22 @@ impl MotorRecord {
     /// else where it rests, on the scale its moves are sent in.
     fn place(&self) -> f64 {
         let Sent { to, phase } = self.internal.sent;
+        let retried = self.stat.mip.contains(MipFlags::RETRY) && self.pos.dval == to;
+        if phase == Phase::Running || retried {
+            to
+        } else {
+            self.stands_at()
+        }
+    }
+
+    fn stands_at(&self) -> f64 {
+        let to = self.internal.sent.to;
         let axis = if self.use_relative_moves() {
             self.pos.drbv
         } else {
-            coordinate::raw_to_dial(self.pos.rmp, self.conv.mres)
+            coordinate::raw_to_dial(self.pos.rmp, self.counted_in().mres)
         };
-        let retried = self.stat.mip.contains(MipFlags::RETRY) && self.pos.dval == to;
-        if phase == Phase::Running || retried || (axis - to).abs() < self.retry.rdbd {
+        if (axis - to).abs() < self.retry.rdbd {
             to
         } else {
             axis
@@ -1541,6 +1548,7 @@ impl MotorRecord {
         self.stat.mip = MipFlags::LOAD_P;
         self.mark(m::MIP);
         self.set_dmov(false);
+        self.load_resolution(effects);
         let position = self.raw_position(self.pos.dval);
         if self.device_state.is_some() {
             self.internal.loads.push(PositionLoad {
@@ -1606,14 +1614,13 @@ impl MotorRecord {
 
     /// C do_work resolution block (motorRecord.cc:1937-1991): a runtime
     /// MRES/ERES/UEIP change re-anchors the record. USE mode loads the
-    /// controller position at the redefined DVAL (load_pos, 1988-1989);
-    /// SET mode arms post-process and re-reads the controller
-    /// (1981-1987), so the status callback re-derives the drive values
-    /// at the new resolution. Runs ungated by stop_or_pause — a steady
-    /// SPMG Stop/Pause does not suppress it in C.
+    /// controller position, in `load_place`; SET mode arms post-process and
+    /// re-reads the controller (1981-1987), so the status callback re-derives
+    /// the drive values at the new resolution. Runs ungated by stop_or_pause —
+    /// a steady SPMG Stop/Pause does not suppress it in C.
     ///
-    /// With an encoder present the ratio goes down first (SET_ENC_RATIO,
-    /// 1946-1980).
+    /// With an encoder present the ratio goes down ahead of the position
+    /// (SET_ENC_RATIO, 1946-1980).
     pub(crate) fn dispatch_res_reanchor(&mut self, effects: &mut ProcessEffects) {
         let encoder = self.stat.msta.contains(MstaFlags::ENCODER_PRESENT);
         if encoder {
@@ -1628,41 +1635,93 @@ impl MotorRecord {
         }
         // C 1972-1973: make sure the retry deadband is achievable.
         self.enforce_min_retry_deadband();
-        if encoder {
-            // C 1961-1964: the ratio as encoder pulses over motor pulses
-            // of one scaled count, divided in devMotorAsyn build_trans.
-            let (mres, eres) = (self.conv.mres, self.conv.eres);
-            let mut m = 10_000_000.0_f64;
-            while m > 1.0 && ((m / eres).abs() > 1e6 || (m / mres).abs() > 1e6) {
-                m /= 10.0;
-            }
-            effects.commands.push(MotorCommand::SetEncoderRatio {
-                pulses: [m / eres, m / mres],
-            });
+        if self.conv.set != 0 && self.conv.igset == 0 {
+            self.take_counts(effects);
+            return;
         }
-        // DVAL is no position to load while it holds a target a STOP gave up.
-        let loads = self.conv.set == 0 || self.conv.igset != 0;
-        if !loads || self.internal.sent.phase == Phase::Owed {
-            self.internal.pp = 1;
+        // A C defect not copied: a NaN VAL or DVAL that a Pause or a disabled
+        // record holds unprocessed is loaded (3812) and becomes OFF
+        // (3796-3798).
+        if !(self.pos.val.is_finite() && self.load_admissible(self.pos.dval)) {
+            self.refuse_move_restore_lasts();
+        }
+        if self
+            .internal
+            .other_counts
+            .is_some_and(|c| c.loading.is_some())
+        {
             effects.commands.push(MotorCommand::Poll);
-        } else if !self.stat.mip.contains(MipFlags::LOAD_P) {
-            // A C defect not copied: load_admissible does not precede this
-            // load_pos (1988-1989), so a NaN VAL or DVAL that a Pause or a
-            // disabled record holds unprocessed is loaded (3812) and
-            // becomes OFF (3796-3798). That pending target is refused as
-            // the move block refuses it, and the load re-anchors at the
-            // last one. When that has no step count at the new MRES either,
-            // nothing is loaded and the readback is taken as in SET mode.
-            if !(self.pos.val.is_finite() && self.load_admissible(self.pos.dval)) {
-                self.refuse_move_restore_lasts();
-            }
-            if self.load_admissible(self.pos.dval) {
-                self.load_pos(effects);
-            } else {
-                self.internal.pp = 1;
-                effects.commands.push(MotorCommand::Poll);
-            }
         }
+    }
+
+    fn send_encoder_ratio(&self, effects: &mut ProcessEffects) {
+        if !self.stat.msta.contains(MstaFlags::ENCODER_PRESENT) {
+            return;
+        }
+        // C 1961-1964: the ratio as encoder pulses over motor pulses
+        // of one scaled count, divided in devMotorAsyn build_trans.
+        let (mres, eres) = (self.conv.mres, self.conv.eres);
+        let mut m = 10_000_000.0_f64;
+        while m > 1.0 && ((m / eres).abs() > 1e6 || (m / mres).abs() > 1e6) {
+            m /= 10.0;
+        }
+        effects.commands.push(MotorCommand::SetEncoderRatio {
+            pulses: [m / eres, m / mres],
+        });
+    }
+
+    /// The controller's counts are right, whatever they are worth now.
+    fn take_counts(&mut self, effects: &mut ProcessEffects) {
+        self.send_encoder_ratio(effects);
+        self.count_as_shown();
+        self.internal.pp = 1;
+        effects.commands.push(MotorCommand::Poll);
+    }
+
+    /// A position goes to the controller, in the record's resolution.
+    fn load_resolution(&mut self, effects: &mut ProcessEffects) {
+        if let Some(counts) = self.internal.other_counts {
+            self.send_encoder_ratio(effects);
+            let loading = Some(self.resolution());
+            self.internal.other_counts = Some(OtherCounts { loading, ..counts });
+        }
+    }
+
+    /// The controller comes to count in the record's resolution once the axis
+    /// is at rest: its position is loaded as the place it stands at. C loads
+    /// DVAL and at once (1988-1989), also when that is a target the axis has
+    /// not reached. What the pass was to do waits for the answer.
+    pub(super) fn load_place(&mut self, effects: &mut ProcessEffects) -> bool {
+        let Some(counts) = self.internal.other_counts else {
+            return false;
+        };
+        let unread = self.use_relative_moves() && self.readback_fails();
+        let refused = self.internal.load_refused();
+        if counts.loading.is_some() || refused || !self.at_rest() || unread {
+            return false;
+        }
+        let place = self.stands_at();
+        if !self.load_admissible(place) {
+            self.take_counts(effects);
+            return true;
+        }
+        self.load_resolution(effects);
+        // C load_pos posts these unchanged too (3791, 3803).
+        self.mark(if self.conv.foff.is_frozen() {
+            m::VAL
+        } else {
+            m::OFF
+        });
+        if self.stat.dmov != 0 {
+            self.stat.mip = MipFlags::LOAD_P;
+            self.mark(m::MIP);
+            self.set_dmov(false);
+        }
+        let position = self.raw_position(place);
+        effects
+            .commands
+            .extend([MotorCommand::SetPosition { position }, MotorCommand::Poll]);
+        true
     }
 
     /// C set_userlimits (motorRecord.cc:4334-4348): translate the dial
@@ -1800,6 +1859,10 @@ impl MotorRecord {
             }
             Some(_) => self.pos.dval,
         };
+        // From here on DVAL holds it, whatever a step is worth later.
+        if self.internal.asked == Some(Drive::Rval) {
+            self.internal.asked = Some(Drive::Dval);
+        }
         let back = dval == self.internal.ldvl;
         if self.pos.dval != dval {
             self.pos.dval = dval;

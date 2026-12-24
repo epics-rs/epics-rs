@@ -373,10 +373,10 @@ pub(crate) fn motor_put_field(
                 if rec.conv.urev != urev {
                     rec.mark(m::UREV);
                 }
-                apply_mres_cascade(rec, rescale);
                 // C special MRES (2835): MARK(M_MRES) unconditionally —
                 // the pp(TRUE) process pass re-anchors (do_work 1936).
-                rec.internal.res_reanchor = true;
+                ask_reanchor(rec);
+                apply_mres_cascade(rec, rescale);
                 rec.mark(m::MRES);
                 Ok(())
             }
@@ -391,9 +391,9 @@ pub(crate) fn motor_put_field(
                     return Err(refused(name, "not finite"));
                 }
                 // C special ERES (2927-2929): don't allow ERES = 0.
-                rec.conv.eres = if v == 0.0 { rec.conv.mres } else { v };
                 // C special ERES (2930): MARK(M_ERES) unconditionally.
-                rec.internal.res_reanchor = true;
+                ask_reanchor(rec);
+                rec.conv.eres = if v == 0.0 { rec.conv.mres } else { v };
                 rec.mark(m::ERES);
                 Ok(())
             }
@@ -424,15 +424,14 @@ pub(crate) fn motor_put_field(
                 if clamped {
                     rec.mark(m::SREV);
                 }
-                let old_mres = rec.conv.mres;
                 rec.conv.srev = v;
-                rec.conv.mres = mres;
                 // C special SREV (2919-2922): MARK(M_MRES) only when
                 // MRES actually changed.
-                if rec.conv.mres != old_mres {
-                    rec.internal.res_reanchor = true;
+                if mres != rec.conv.mres {
+                    ask_reanchor(rec);
                     rec.mark(m::MRES);
                 }
+                rec.conv.mres = mres;
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -443,14 +442,13 @@ pub(crate) fn motor_put_field(
                 let Some(rescale) = rescale(rec, v / rec.conv.srev as f64, v) else {
                     return Err(refused(name, NO_STEP));
                 };
-                let old_mres = rec.conv.mres;
-                apply_mres_cascade(rec, rescale);
                 // C special UREV (2848-2853): MARK(M_MRES) only when
                 // MRES actually changed.
-                if rec.conv.mres != old_mres {
-                    rec.internal.res_reanchor = true;
+                if rescale.mres != rec.conv.mres {
+                    ask_reanchor(rec);
                     rec.mark(m::MRES);
                 }
+                apply_mres_cascade(rec, rescale);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -475,7 +473,7 @@ pub(crate) fn motor_put_field(
                         // path MARKs M_UEIP — a plain UEIP change never
                         // fires the do_work re-anchor.
                         rec.conv.ueip = 0;
-                        rec.internal.res_reanchor = true;
+                        ask_reanchor(rec);
                         rec.mark(m::UEIP);
                         return Ok(());
                     }
@@ -495,7 +493,7 @@ pub(crate) fn motor_put_field(
                 // unless the encoder check demotes it).
                 if v == 1 && rec.conv.ueip == 1 {
                     rec.conv.ueip = 0;
-                    rec.internal.res_reanchor = true;
+                    ask_reanchor(rec);
                     rec.mark(m::UEIP);
                 }
                 rec.conv.urip = v;
@@ -1770,6 +1768,16 @@ fn rescale(rec: &MotorRecord, mres: f64, urev: f64) -> Option<Rescale> {
     })
 }
 
+fn ask_reanchor(rec: &mut MotorRecord) {
+    let now = rec.resolution();
+    rec.internal.other_counts.get_or_insert(OtherCounts {
+        now,
+        loading: None,
+        limits: false,
+    });
+    rec.internal.res_reanchor = true;
+}
+
 /// Store an MRES or UREV put's [`Rescale`]: the resolution, then the
 /// velocity and limit cascade.
 ///
@@ -2020,8 +2028,7 @@ enum DialLimit {
 /// special() before the pp pass runs do_work); false when the device
 /// refused it.
 fn forward_limit(rec: &mut MotorRecord, side: DialLimit, dial: f64) -> bool {
-    let command = rec.dial_limit_command(side == DialLimit::High, dial);
-    rec.send_special(vec![command])
+    rec.send_dial_limit(side == DialLimit::High, dial)
 }
 
 /// Send the driver forward for a PID-coefficient put (C special pidcof,

@@ -54,7 +54,7 @@ impl MotorRecord {
             // target and re-dispatches. Runs before the LVIO recompute,
             // like C's movn block preceding enter_do_work.
             if self.timing.ntm == 1
-                && (self.pos.rdif >= 0) != (self.stat.cdir != 0)
+                && self.raw_error_forward() != (self.stat.cdir != 0)
                 && self.pos.diff.abs()
                     > self.timing.ntmf as f64 * (self.retry.bdst.abs() + self.retry.rdbd)
                 && self.stat.mip.intersects(MipFlags::MOVE | MipFlags::RETRY)
@@ -69,6 +69,9 @@ impl MotorRecord {
             return BlockExit::DoWork;
         }
         self.internal.sent.rest();
+        if self.load_place(effects) {
+            return BlockExit::ProcessExit;
+        }
 
         // C 1357-1364 (9c8a8e8c, PR #56): the controller stopped a jog on
         // its own (internal limit, fault, host stop). The latched button
@@ -197,7 +200,7 @@ impl MotorRecord {
         // C 869, like the direct dispatch (2069).
         self.retry.rcnt = 0;
         self.mark(m::RCNT);
-        let hw_forward = forward == (self.conv.mres >= 0.0);
+        let hw_forward = self.raw_forward(if forward { 1.0 } else { -1.0 });
         self.stat.cdir = i16::from(hw_forward);
         let home = MotorCommand::Home {
             forward: hw_forward,
@@ -411,8 +414,7 @@ impl MotorRecord {
     /// C 1368: `(rhls && cdir) || (rlls && !cdir)` — the axis rests on the
     /// limit switch in its commanded direction.
     fn limit_stopped(&self) -> bool {
-        let same_polarity = (self.conv.dir == MotorDir::POS) == (self.conv.mres >= 0.0);
-        let user_cdir = (self.stat.cdir != 0) == same_polarity;
+        let user_cdir = (self.stat.cdir != 0) == self.same_polarity();
         (self.limits.hls != 0 && user_cdir) || (self.limits.lls != 0 && !user_cdir)
     }
 
@@ -540,7 +542,7 @@ impl MotorRecord {
             // C relative: relpos = (dval - drbv) * frac / mres
             let rel_distance = (self.pos.dval - self.pos.drbv) * frac;
             // C 973: CDIR follows the (frac-scaled) raw-unit stroke.
-            self.stat.cdir = i16::from(rel_distance / self.conv.mres >= 0.0);
+            self.stat.cdir = i16::from(self.raw_forward(rel_distance));
             effects.commands.extend(
                 MotorCommand::MoveRelative {
                     distance: self.raw_position(rel_distance),
@@ -558,7 +560,7 @@ impl MotorRecord {
             // C 967: the FRAC-scaled commanded raw position is posted to
             // RVAL; 973 derives CDIR from the unscaled raw error.
             self.pos.rval = coordinate::to_long((position / self.conv.mres).round());
-            self.stat.cdir = i16::from((self.pos.dval - self.pos.drbv) / self.conv.mres >= 0.0);
+            self.stat.cdir = i16::from(self.raw_forward(self.pos.dval - self.pos.drbv));
             effects.commands.extend(
                 MotorCommand::MoveAbsolute {
                     position: self.raw_position(position),
@@ -594,7 +596,7 @@ impl MotorRecord {
         // sibling arms are self-consistent: MIP_MOVE is excluded from that sync
         // so its relpos is live, and the fractional-retry arm re-derives relpos
         // at C 960. Only JOG_STOP keys CDIR on the value it just zeroed.
-        self.stat.cdir = i16::from((pretarget - self.pos.drbv) / self.conv.mres >= 0.0);
+        self.stat.cdir = i16::from(self.raw_forward(pretarget - self.pos.drbv));
         if self.use_relative_moves() {
             effects.commands.extend(
                 MotorCommand::MoveRelative {
@@ -635,7 +637,7 @@ impl MotorRecord {
             // the MOVE_BL formula (960), not the jog one.
             let rel_distance = self.retry.bdst * frac;
             // C 1020: CDIR follows the scaled raw-unit stroke.
-            self.stat.cdir = i16::from(rel_distance / self.conv.mres >= 0.0);
+            self.stat.cdir = i16::from(self.raw_forward(rel_distance));
             effects.commands.extend(
                 MotorCommand::MoveRelative {
                     distance: self.raw_position(rel_distance),
@@ -650,7 +652,7 @@ impl MotorRecord {
             // C 1016: the FRAC-scaled commanded raw position is posted to
             // RVAL; 1020 derives CDIR from the unscaled raw error.
             self.pos.rval = coordinate::to_long((position / self.conv.mres).round());
-            self.stat.cdir = i16::from((self.pos.dval - self.pos.drbv) / self.conv.mres >= 0.0);
+            self.stat.cdir = i16::from(self.raw_forward(self.pos.dval - self.pos.drbv));
             effects.commands.extend(
                 MotorCommand::MoveAbsolute {
                     position: self.raw_position(position),

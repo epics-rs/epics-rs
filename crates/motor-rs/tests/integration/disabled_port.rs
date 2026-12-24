@@ -121,6 +121,9 @@ impl AsynMotor for Axis {
     fn set_high_limit(&mut self, _: &AsynUser, at: f64) -> AsynResult<()> {
         self.log(format!("high limit {at}"))
     }
+    fn set_low_limit(&mut self, _: &AsynUser, at: f64) -> AsynResult<()> {
+        self.log(format!("low limit {at}"))
+    }
     fn poll(&mut self, _: &AsynUser, status: &mut MotorStatus) -> AsynResult<()> {
         let mut stage = self.0.lock().unwrap();
         stage.polls += 1;
@@ -789,17 +792,16 @@ async fn a_refused_position_takes_back_what_it_changed() {
     }
 }
 
-/// A new resolution loads the position whatever the axis does. Refused, it
-/// leaves the motion to its own end, where the drive fields take the readback.
+/// A new resolution loads the position once the axis is at rest.
 #[epics_base_rs::epics_test]
-async fn a_resolution_put_refused_in_a_motion_does_not_end_it() {
+async fn a_resolution_put_in_a_motion_is_loaded_at_its_end() {
     let rig = Rig::new("DPMRES", "").await;
     let put = rig.go(0, 50.0).await;
     rig.sent(0, &["move 50"]).await;
     rig.until(0, "MOVN", 1).await;
     rig.port.set_enable(-1, false).unwrap();
     rig.put_during(0, "MRES", EpicsValue::Double(0.5)).await;
-    assert_eq!(rig.short(0, "SEVR"), INVALID);
+    assert_eq!(rig.short(0, "SEVR"), 0);
     assert_eq!(rig.short(0, "DMOV"), 0);
     assert_eq!(rig.short(0, "MOVN"), 1);
     rig.port.set_enable(-1, true).unwrap();
@@ -807,9 +809,87 @@ async fn a_resolution_put_refused_in_a_motion_does_not_end_it() {
     called_back(put).await;
     rig.until(0, "DMOV", 1).await;
     assert_eq!(rig.short(0, "MIP"), 0);
-    assert_eq!(rig.double(0, "RBV"), 25.0);
-    assert_eq!(rig.double(0, "VAL"), 25.0);
-    rig.sent(0, &["move 50"]).await;
+    assert_eq!(rig.double(0, "RBV"), 50.0);
+    assert_eq!(rig.double(0, "VAL"), 50.0);
+    rig.sent(0, &["move 50", "load 100"]).await;
+}
+
+/// A soft limit put meanwhile goes out at once in the old counts, and in the
+/// new once the controller has them.
+#[epics_base_rs::epics_test]
+async fn a_limit_put_beside_a_new_resolution_reaches_the_controller_in_both() {
+    let rig = Rig::new("DPMRESLIM", r#"field(DHLM, "4000") field(DLLM, "-4000")"#).await;
+    for (mres, field, first, then) in [
+        (
+            0.5,
+            "DHLM",
+            "high limit 200",
+            ["high limit 400", "low limit -4000"],
+        ),
+        (
+            -0.25,
+            "LLM",
+            "low limit -400",
+            ["low limit -4000", "high limit 800"],
+        ),
+    ] {
+        let old = rig.double(0, "MRES");
+        let limit = if field == "DHLM" { 200.0 } else { -200.0 };
+        let target = rig.double(0, "VAL") + 50.0;
+        let put = rig.go(0, target).await;
+        rig.until(0, "MOVN", 1).await;
+        rig.put_during(0, "MRES", EpicsValue::Double(mres)).await;
+        rig.put_during(0, field, EpicsValue::Double(limit)).await;
+        let to = format!("move {}", target / old);
+        rig.sent(0, &[&to, first]).await;
+        rig.axes[0].arrive(0.0);
+        called_back(put).await;
+        rig.until(0, "DMOV", 1).await;
+        rig.sent(
+            0,
+            &[
+                &to,
+                first,
+                &format!("load {}", target / mres),
+                then[0],
+                then[1],
+            ],
+        )
+        .await;
+        rig.axes[0].0.lock().unwrap().sent.clear();
+    }
+}
+
+/// Until the port takes the position, the counts are worth what they were, and
+/// the next pass sends it again.
+#[epics_base_rs::epics_test]
+async fn a_refused_load_of_a_new_resolution_goes_out_later() {
+    let rig = Rig::new("DPMRESREF", "").await;
+    let put = rig.go(0, 64.0).await;
+    rig.until(0, "MOVN", 1).await;
+    rig.axes[0].arrive(0.0);
+    called_back(put).await;
+    rig.until(0, "DMOV", 1).await;
+    rig.axes[0].0.lock().unwrap().sent.clear();
+    let shown = || ["DRBV", "VAL", "DVAL"].map(|field| rig.double(0, field));
+    let mut mres = 1.0;
+    for refusal in REFUSALS {
+        mres /= 2.0;
+        let new = rig.put_during(0, "MRES", EpicsValue::Double(mres));
+        rig.refused(refusal, new).await;
+        rig.until(0, "SEVR", INVALID).await;
+        rig.until(0, "DMOV", 1).await;
+        rig.enable(refusal);
+        rig.polled().await;
+        assert_eq!(shown(), [64.0; 3], "{refusal:?}");
+        rig.put_during(0, "STUP", EpicsValue::Short(1)).await;
+        rig.sent(0, &[&format!("load {}", 64.0 / mres)]).await;
+        rig.until(0, "DMOV", 1).await;
+        rig.polled().await;
+        assert_eq!(shown(), [64.0; 3], "{refusal:?}");
+        assert_eq!(rig.short(0, "MIP"), 0);
+        rig.axes[0].0.lock().unwrap().sent.clear();
+    }
 }
 
 /// The target a Pause holds waits for Go, not for the status STUP asks for.

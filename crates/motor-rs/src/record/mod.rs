@@ -475,8 +475,7 @@ impl MotorRecord {
         } else {
             self.limits.dllm
         };
-        let command = self.dial_limit_command(high, dial);
-        self.send_special(vec![command]);
+        self.send_dial_limit(high, dial);
         let dial = if high {
             field_access::update_raw_from_dial_high(self, self.limits.dhlm);
             self.limits.dhlm
@@ -522,7 +521,7 @@ impl MotorRecord {
                 self.retry.rcnt = (self.retry.rcnt - 1).max(0);
                 continue;
             }
-            if let LimitBuild::Refused(reset) = port.build_limit(&command, self.conv.mres) {
+            if let LimitBuild::Refused(reset) = port.build_limit(&command, self.sent_in().mres) {
                 match reset {
                     Some(DialLimitReset::Dhlm(dial)) => {
                         self.limits.dhlm = dial;
@@ -811,7 +810,7 @@ impl MotorRecord {
         // UNMARKs (3510-3550).
         let lower = mmap & !(m::UPPER as u32) != 0 || nmap != 0;
         let mut bits = (u64::from(mmap) & m::MMAP | u64::from(nmap) << 32 & m::NMAP) & !m::RBV;
-        let same = (self.conv.dir == MotorDir::POS) == (self.conv.mres >= 0.0);
+        let same = self.same_polarity();
         if bits & m::HLS != 0 {
             bits |= if same { m::RHLS } else { m::RLLS };
         }

@@ -2431,7 +2431,7 @@ fn a_stop_with_no_readback_to_take_takes_it_when_the_link_is_back() {
 
 /// The target the stop gave up is not where the axis stands.
 #[test]
-fn a_new_resolution_beside_a_readback_a_stop_owes_loads_no_position() {
+fn a_new_resolution_beside_a_readback_a_stop_owes_waits_for_it() {
     for coasts in [false, true] {
         let mut axis = Axis::new();
         encoder(&mut axis);
@@ -2448,6 +2448,7 @@ fn a_new_resolution_beside_a_readback_a_stop_owes_loads_no_position() {
         axis.write("MRES", 0.02);
         assert_eq!(axis.pass(), [], "{coasts}");
         axis.rdbl = Some(2.6);
+        assert_eq!(axis.stopped(2.6), [Load(2.6)], "{coasts}");
         assert_eq!(axis.stopped(2.6), [], "{coasts}");
         assert_eq!(axis.pass(), [], "{coasts}");
         assert_eq!(
@@ -2459,7 +2460,7 @@ fn a_new_resolution_beside_a_readback_a_stop_owes_loads_no_position() {
 }
 
 #[test]
-fn a_new_resolution_while_a_closed_loop_stops_loads_no_position() {
+fn a_new_resolution_while_a_closed_loop_stops_loads_the_place() {
     for moves in [false, true] {
         let mut axis = Axis::new();
         axis.close_the_loop();
@@ -2472,6 +2473,7 @@ fn a_new_resolution_while_a_closed_loop_stops_loads_no_position() {
         assert_eq!(axis.pass(), [Stop]);
         axis.write("MRES", 0.02);
         assert_eq!(axis.pass(), [], "{moves}");
+        assert_eq!(counts(&mut axis, 260.0, false), [Load(2.6)], "{moves}");
         assert_eq!(axis.stopped(2.6), [], "{moves}");
         assert_eq!(axis.pass(), [], "{moves}");
         assert_eq!((axis.target(), axis.rec.stat.dmov), ([5.0; 4], 1));
@@ -3444,7 +3446,7 @@ fn a_loop_closed_anew_goes_to_the_dol_value_once_refused() {
 }
 
 /// A new MRES loads the place anew: OFF comes from the last target, and the
-/// refused DOL value stays refused, whether that load goes out or not.
+/// refused DOL value stays refused, whether that load goes out at once or not.
 #[test]
 fn a_new_resolution_after_a_refused_dol_value_keeps_the_offset() {
     for frozen in [0, 1] {
@@ -3456,6 +3458,8 @@ fn a_new_resolution_after_a_refused_dol_value_keeps_the_offset() {
             assert_eq!(axis.pass(), [Load(5.0)]);
             if refused {
                 axis.refuse(&[5.0]);
+                assert_eq!(counts(&mut axis, 500.0, false), []);
+                assert_eq!(axis.pass(), [Load(5.0)]);
             }
             for _ in 0..3 {
                 assert_eq!(axis.stopped(5.0), []);
@@ -6126,5 +6130,250 @@ fn a_replaced_wait_s_expiry_hides_no_end_of_a_motion() {
             let stat = &axis.rec.stat;
             assert_eq!((stat.dmov, stat.mip), (1, MipFlags::empty()), "{how}");
         }
+    }
+}
+
+/// A status whose count the controller made before it took another resolution.
+fn counts(axis: &mut Axis, raw: f64, moving: bool) -> Vec<Sent> {
+    axis.callback(raw * axis.rec.conv.mres, moving)
+}
+
+/// At 2 under Pause, a put of 8 in `field` waiting.
+fn eight_waits(field: &str, foff: i16) -> Axis {
+    let mut axis = Axis::new();
+    axis.set("FOFF", foff);
+    axis.write("VAL", 2.0);
+    assert_eq!(axis.pass(), [Move(2.0)]);
+    assert_eq!(axis.stopped(2.0), []);
+    axis.set("SPMG", PAUSE);
+    axis.pass();
+    axis.stopped(2.0);
+    match field {
+        "RVAL" => axis.put(field, EpicsValue::Long(800)),
+        _ => axis.write(field, 8.0),
+    }
+    assert_eq!(axis.pass(), [], "{field}");
+    axis
+}
+
+/// C loads DVAL (1988-1989), here a target the axis never got to.
+#[test]
+fn a_new_resolution_under_pause_loads_where_the_axis_stands() {
+    for foff in [0, 1] {
+        for field in ["VAL", "DVAL", "RVAL"] {
+            let mut axis = eight_waits(field, foff);
+            let target = axis.target();
+            axis.write("MRES", 0.02);
+            assert_eq!(axis.pass(), [Load(2.0)], "{field} {foff}");
+            assert_eq!(axis.stopped(2.0), [], "{field} {foff}");
+            assert_eq!(axis.rec.pos.drbv, 2.0, "{field} {foff}");
+            assert_eq!(axis.rec.pos.off, 0.0, "{field} {foff}");
+            assert_eq!(axis.target(), target, "{field} {foff}");
+            axis.set("SPMG", GO);
+            assert_eq!(axis.pass(), [Move(8.0)], "{field} {foff}");
+        }
+    }
+}
+
+#[test]
+fn a_new_resolution_leaves_a_paused_target_to_go_on_to() {
+    let mut axis = Axis::to_five();
+    axis.set("SPMG", PAUSE);
+    assert_eq!(axis.pass(), [Stop]);
+    assert_eq!(axis.stopped(2.5), []);
+    axis.write("MRES", 0.02);
+    assert_eq!(axis.pass(), [Load(2.5)]);
+    assert_eq!(axis.stopped(2.5), []);
+    assert_eq!(axis.val(), 5.0);
+    axis.set("SPMG", GO);
+    assert_eq!(axis.pass(), [Move(5.0)]);
+}
+
+#[test]
+fn a_new_resolution_of_a_missed_target_keeps_the_place() {
+    let mut axis = Axis::new();
+    axis.set("RTRY", 0);
+    axis.write("VAL", 5.0);
+    assert_eq!(axis.pass(), [Move(5.0)]);
+    assert_eq!(axis.stopped(4.0), []);
+    axis.write("MRES", 0.02);
+    assert_eq!(axis.pass(), [Load(4.0)]);
+    assert_eq!(axis.stopped(4.0), []);
+    assert_eq!((axis.val(), axis.rec.stat.dmov), (5.0, 1));
+}
+
+/// C loads the target at once, which the axis is still on its way to.
+#[test]
+fn a_new_resolution_during_a_move_is_loaded_at_its_end() {
+    let mut axis = Axis::to_five();
+    axis.write("MRES", 0.02);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(counts(&mut axis, 300.0, true), []);
+    assert_eq!(axis.rec.stat.dmov, 0);
+    assert_eq!(counts(&mut axis, 500.0, false), [Load(5.0)]);
+    assert_eq!(axis.rec.stat.dmov, 0);
+    assert_eq!(counts(&mut axis, 250.0, false), []);
+    assert_eq!((axis.target(), axis.rec.stat.dmov), ([5.0; 4], 1));
+    assert_eq!((axis.rec.pos.drbv, axis.rec.pos.off), (5.0, 0.0));
+}
+
+#[test]
+fn a_new_resolution_during_a_first_leg_leaves_the_last_one() {
+    let mut axis = Axis::new();
+    axis.write("BDST", 1.0);
+    axis.write("BVEL", 0.5);
+    axis.write("VAL", 5.0);
+    assert_eq!(axis.pass(), [Move(4.0)]);
+    assert_eq!(axis.moving(2.0), []);
+    axis.write("MRES", 0.02);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(counts(&mut axis, 400.0, false), [Load(4.0)]);
+    assert_eq!(counts(&mut axis, 200.0, false), [Move(5.0)]);
+}
+
+/// C makes the put an offset: VAL 8 at DVAL 2.
+#[test]
+fn a_target_put_beside_a_new_resolution_is_gone_to() {
+    for field in ["VAL", "DVAL"] {
+        for first in ["MRES", field] {
+            let mut axis = Axis::new();
+            axis.write("VAL", 2.0);
+            assert_eq!(axis.pass(), [Move(2.0)]);
+            assert_eq!(axis.stopped(2.0), []);
+            for put in [first, if first == field { "MRES" } else { field }] {
+                axis.write(put, if put == "MRES" { 0.02 } else { 8.0 });
+            }
+            assert_eq!(axis.pass(), [Load(2.0)], "{first}, {field}");
+            assert_eq!(axis.stopped(2.0), [Move(8.0)], "{first}, {field}");
+            assert_eq!(axis.rec.pos.off, 0.0, "{first}, {field}");
+        }
+    }
+}
+
+#[test]
+fn a_new_resolution_beside_a_stop_is_loaded_where_the_axis_stops() {
+    let mut axis = Axis::to_five();
+    axis.write("MRES", 0.02);
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), [Stop]);
+    assert_eq!(counts(&mut axis, 260.0, false), [Load(2.6)]);
+    assert_eq!(counts(&mut axis, 130.0, false), []);
+    assert_eq!((axis.target(), axis.rec.stat.dmov), ([2.6; 4], 1));
+}
+
+#[test]
+fn a_target_put_after_a_new_resolution_waits_for_its_load() {
+    let mut axis = Axis::to_five();
+    axis.write("MRES", 0.02);
+    assert_eq!(axis.pass(), []);
+    axis.write("VAL", 1.0);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(counts(&mut axis, 260.0, true), [Stop]);
+    assert_eq!(counts(&mut axis, 270.0, false), [Load(2.7)]);
+    assert_eq!(counts(&mut axis, 135.0, false), [Move(1.0)]);
+}
+
+#[test]
+fn a_new_resolution_beside_the_load_of_another_is_loaded_after_it() {
+    let mut axis = Axis::to_five();
+    assert_eq!(axis.stopped(5.0), []);
+    axis.write("MRES", 0.02);
+    assert_eq!(axis.pass(), [Load(5.0)]);
+    axis.write("MRES", 0.05);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(counts(&mut axis, 250.0, false), [Load(5.0)]);
+    assert_eq!(counts(&mut axis, 100.0, false), []);
+    assert_eq!((axis.target(), axis.rec.stat.dmov), ([5.0; 4], 1));
+}
+
+#[test]
+fn a_jog_in_the_old_counts_is_retuned_in_them() {
+    let mut axis = Axis::new();
+    axis.set("JOGF", 1);
+    assert_eq!(axis.pass(), [Jog]);
+    axis.moving(1.0);
+    axis.write("MRES", 0.02);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(
+        axis.rec.raw_rate(axis.rec.vel.jvel),
+        axis.rec.vel.jvel / 0.01
+    );
+    axis.set("JOGF", 0);
+    assert_eq!(axis.pass(), [Stop]);
+    assert_eq!(counts(&mut axis, 300.0, false), [Load(3.0)]);
+    assert_eq!(counts(&mut axis, 150.0, false), []);
+    assert_eq!((axis.target(), axis.rec.stat.dmov), ([3.0; 4], 1));
+}
+
+#[test]
+fn a_motion_keeps_its_direction_beside_a_new_sign_of_mres() {
+    for (at, stops) in [(3.0, false), (4.5, false), (6.0, true)] {
+        let mut axis = Axis::new();
+        axis.set("NTM", 1);
+        axis.write("VAL", 5.0);
+        assert_eq!(axis.pass(), [Move(5.0)]);
+        axis.moving(2.0);
+        axis.write("MRES", -0.01);
+        assert_eq!(axis.pass(), []);
+        let sent = counts(&mut axis, at * 100.0, true);
+        assert_eq!((axis.rec.pos.drbv, sent == [Stop]), (at, stops));
+        axis.report(axis.rec.conv.mres * 100.0 * at, true, true);
+        assert_eq!((axis.rec.limits.hls, axis.rec.limits.lls), (1, 0));
+        assert_eq!(axis.rec.stat.movn, 0);
+    }
+}
+
+#[test]
+fn a_target_put_beside_a_new_resolution_in_a_move_is_gone_to() {
+    for field in ["VAL", "DVAL"] {
+        let mut axis = Axis::to_five();
+        axis.write("MRES", 0.02);
+        axis.write(field, 8.0);
+        assert_eq!(axis.pass(), []);
+        assert_eq!(counts(&mut axis, 500.0, false), [Load(5.0)], "{field}");
+        assert_eq!(counts(&mut axis, 250.0, false), [Move(8.0)], "{field}");
+    }
+}
+
+#[test]
+fn a_refused_load_of_a_new_resolution_is_made_again() {
+    let mut axis = Axis::to_five();
+    assert_eq!(axis.stopped(5.0), []);
+    axis.write("MRES", 0.02);
+    assert_eq!(axis.pass(), [Load(5.0)]);
+    axis.refuse(&[5.0]);
+    assert_eq!(counts(&mut axis, 500.0, false), []);
+    assert_eq!((axis.rec.pos.drbv, axis.target()), (5.0, [5.0; 4]));
+    assert_eq!(axis.rec.stat.dmov, 1);
+    assert_eq!(counts(&mut axis, 500.0, false), [Load(5.0)]);
+    assert_eq!(counts(&mut axis, 250.0, false), []);
+    assert_eq!((axis.rec.pos.drbv, axis.target()), (5.0, [5.0; 4]));
+    assert_eq!(axis.rec.stat.dmov, 1);
+}
+
+#[test]
+fn a_target_beside_a_refused_load_of_a_new_resolution_is_sent_in_the_old() {
+    for (ended, mres) in [(true, 0.02), (false, 0.02), (true, -0.02)] {
+        let mut axis = Axis::to_five();
+        if ended {
+            assert_eq!(axis.stopped(5.0), []);
+        }
+        axis.write("MRES", mres);
+        axis.write("VAL", 8.0);
+        if ended {
+            assert_eq!(axis.pass(), [Load(5.0)]);
+        } else {
+            assert_eq!(axis.pass(), []);
+            assert_eq!(counts(&mut axis, 500.0, false), [Load(5.0)]);
+        }
+        axis.refuse(&[5.0]);
+        let in_new = mres / 0.01;
+        assert_eq!(counts(&mut axis, 500.0, false), [Move(8.0 * in_new)]);
+        assert_eq!(axis.rec.stat.cdir, 1);
+        assert_eq!(counts(&mut axis, 600.0, true), []);
+        assert_eq!(axis.rec.pos.drbv, 6.0);
+        assert_eq!(counts(&mut axis, 800.0, false), [Load(8.0)]);
+        assert_eq!(counts(&mut axis, 8.0 / mres, false), []);
+        assert_eq!((axis.target(), axis.rec.stat.dmov), ([8.0; 4], 1));
     }
 }

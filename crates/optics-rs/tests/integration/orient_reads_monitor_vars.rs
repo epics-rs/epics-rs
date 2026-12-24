@@ -13,6 +13,7 @@ use epics_base_rs::server::records::transform::TransformRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
 use epics_seq_rs::{SeqThreadId, seq, seq_stop};
+use fact_budget::FACT_BUDGET;
 use optics_rs::snl::orient::orient;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1129,7 +1130,7 @@ async fn a_drive_a_motor_refuses_at_once_is_done() {
         post(&db, &[(format!("{P}motPut_Auto"), EpicsValue::Enum(1))]);
         put(&db, "H", 4.0).await;
         for want in [1.0, 0.0] {
-            while task::timeout(fact_budget::FACT_BUDGET, waiting.recv_f64())
+            while task::timeout(FACT_BUDGET, waiting.recv_f64())
                 .await
                 .unwrap_or_else(|_| panic!("waiting4motTTH did not go to {want}"))
                 .unwrap()
@@ -1164,7 +1165,7 @@ async fn a_zero_a_live_fails_a0() {
     put(&db, "a", 0.0).await;
     wait_for(&ioc, &format!("{P}A0_state"), 2.0).await;
     assert_eq!(f64_of(&ioc, &format!("{P}A0_11")).await, 1.0);
-    task::sleep(Duration::from_millis(500)).await;
+    assert!(put_completes(&db, "L", 1.0, FACT_BUDGET).await);
     assert_eq!(f64_of(&ioc, &format!("{P}A0_state")).await, 2.0);
 }
 
@@ -1221,12 +1222,11 @@ async fn a_live_put_with_a_bad_matrix_completes() {
         return;
     }
     let (ioc, db, _orient) = boot().await;
-    let budget = Duration::from_secs(5);
     post(&db, &[(format!("{P}K2"), EpicsValue::Double(0.0))]);
     post(&db, &[(format!("{P}OMTX_Calc"), EpicsValue::Enum(1))]);
     wait_for(&ioc, &format!("{P}OMTX_state"), 2.0).await;
     for (field, v) in [("H", 4.0), ("TTH", 4.0), ("a", 0.0), ("L", 1.0)] {
-        assert!(put_completes(&db, field, v, budget).await, "{field}");
+        assert!(put_completes(&db, field, v, FACT_BUDGET).await, "{field}");
         assert_eq!(f64_of(&ioc, &format!("{P}Busy")).await, 0.0, "{field}");
     }
     assert_eq!(f64_of(&ioc, &format!("{P}A0_state")).await, 2.0);
@@ -1241,10 +1241,10 @@ async fn a_put_before_the_matrices_are_good_completes() {
     }
     let (ioc, db, _orient) = boot_with(&[]).await;
     wait_for(&ioc, &format!("{P}A0_state"), 2.0).await;
-    let budget = Duration::from_secs(5);
     for (field, v) in [("H", 4.0), ("PHI", 4.0), ("a", 5.431)] {
-        assert!(put_completes(&db, field, v, budget).await, "{field}");
+        assert!(put_completes(&db, field, v, FACT_BUDGET).await, "{field}");
     }
+    // absence-window: the retries that ended the puts above come each second.
     let two_retries = Duration::from_millis(2500);
     assert!(!put_completes(&db, "motPut", 1.0, two_retries).await);
 }
@@ -1258,6 +1258,6 @@ async fn a_put_dropped_at_going_live_completes() {
     }
     let (ioc, db, _orient) = boot_with(&good_inputs()).await;
     wait_for_msg(&ioc, "Successful OMTX calc").await;
-    assert!(put_completes(&db, "H", 4.0, Duration::from_secs(15)).await);
+    assert!(put_completes(&db, "H", 4.0, FACT_BUDGET).await);
     wait_live(&ioc).await;
 }

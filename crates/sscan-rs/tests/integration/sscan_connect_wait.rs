@@ -71,6 +71,7 @@ record(sscan, "S") { field(MPTS, "10") field(NPTS, "5") }
         .build()
         .await
         .unwrap();
+    db.scan_control().run();
     db
 }
 

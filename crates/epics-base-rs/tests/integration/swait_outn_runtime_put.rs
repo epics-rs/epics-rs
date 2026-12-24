@@ -28,14 +28,15 @@ record(swait, "W") {
 
 async fn loaded() -> Arc<PvDatabase> {
     // swait is a synApps record, registered as an application would.
-    IocBuilder::new()
+    let (db, _) = IocBuilder::new()
         .register_record_type("swait", || Box::new(SwaitRecord::default()))
         .db_string(DB, &HashMap::new())
         .unwrap()
         .build()
         .await
-        .unwrap()
-        .0
+        .unwrap();
+    db.scan_control().run();
+    db
 }
 
 async fn process(db: &PvDatabase) {

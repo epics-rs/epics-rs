@@ -1714,6 +1714,7 @@ impl AsyncDbHandle {
         let links = inner.rec_dyn_links.get_or_init(|| {
             Arc::new(crate::server::rec_dyn_link::RecDynLinks::new(
                 self.ca_client(),
+                inner.scan_ctl.interrupt_gate(),
             ))
         });
         links.clone().downcast().ok()

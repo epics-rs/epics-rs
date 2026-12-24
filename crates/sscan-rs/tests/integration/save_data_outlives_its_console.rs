@@ -139,6 +139,7 @@ async fn scans_are_saved_after_a_failed_write_nobody_can_read_of() {
         .build()
         .await
         .unwrap();
+    db.scan_control().run();
     // One write a scan: no retry of a failed one.
     put(
         &db,

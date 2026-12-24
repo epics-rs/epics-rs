@@ -134,6 +134,7 @@ record(ao, "M") {
         .build()
         .await
         .unwrap();
+    db.scan_control().run();
     db
 }
 

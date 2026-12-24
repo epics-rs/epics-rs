@@ -3,7 +3,9 @@
 //! hands every local link's monitors over in post order: a link held in
 //! its callback is not overtaken by another link. A link's clear comes
 //! after the commands queued before it, and a get's read lands in its place
-//! among the link's monitors.
+//! among the link's monitors. Both tasks serve their queue only while
+//! `interruptAccept` (`recDynLink.c:838-842,938-942`), which no event of an
+//! open link waits for.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -147,6 +149,13 @@ async fn wait_for(db: &PvDatabase, cb: Cb, count: usize) {
 }
 
 async fn ioc() -> Arc<PvDatabase> {
+    let db = built().await;
+    db.scan_control().run();
+    db
+}
+
+/// `iocBuild` without the `iocRun`.
+async fn built() -> Arc<PvDatabase> {
     let (db, _) = IocBuilder::new()
         .register_record_type("two_links", || Box::new(TwoLinks::default()))
         .db_string(
@@ -162,6 +171,51 @@ record(ao, "M2") {}
         .await
         .unwrap();
     db
+}
+
+/// Searches made before `iocRun` wait for it, and are then made in order.
+#[cfg_attr(
+    tokio_backend,
+    tokio::test(flavor = "multi_thread", worker_threads = 4)
+)]
+#[cfg_attr(exec_backend, epics_base_rs::epics_test)]
+async fn searches_wait_for_the_run() {
+    let db = built().await;
+    add_both(&db, |_| {});
+    hold_until(|| !logged(&db, Cb::Search).is_empty());
+    assert!(logged(&db, Cb::Search).is_empty(), "searched before iocRun");
+    db.scan_control().run();
+    wait_for(&db, Cb::Search, 2).await;
+    assert_eq!(logged(&db, Cb::Search), [0, 1]);
+}
+
+/// Requests made in a pause wait for its end and are served in the order
+/// they were made; a monitor of an open link does not wait.
+#[cfg_attr(
+    tokio_backend,
+    tokio::test(flavor = "multi_thread", worker_threads = 4)
+)]
+#[cfg_attr(exec_backend, epics_base_rs::epics_test)]
+async fn requests_made_in_a_pause_wait_for_its_end() {
+    let db = ioc().await;
+    add_both(&db, |_| {});
+    wait_for(&db, Cb::Monitor, 2).await;
+    db.scan_control().pause();
+    for li in [1, 0, 1] {
+        assert_eq!(
+            with_t(&db, |t| t.links[li].get_callback(&mut 1, Cb::Get)),
+            0
+        );
+    }
+    db.put_pv_and_post("M1", EpicsValue::Double(1.0))
+        .await
+        .unwrap();
+    wait_for(&db, Cb::Monitor, 3).await;
+    hold_until(|| !logged(&db, Cb::Get).is_empty());
+    assert!(logged(&db, Cb::Get).is_empty(), "read in the pause");
+    db.scan_control().run();
+    wait_for(&db, Cb::Get, 3).await;
+    assert_eq!(logged(&db, Cb::Get), [1, 0, 1]);
 }
 
 /// `recDynLinkClear` queues `cmdClear` behind the link's put, so the put

@@ -187,6 +187,7 @@ async fn r9_73_acalcout_freezes_val_and_writes_no_output() {
 #[epics_macros_rs::epics_test]
 async fn r9_73_swait_freezes_val_and_raises_read_alarm() {
     let db = PvDatabase::new();
+    db.scan_control().run();
 
     let mut w = SwaitRecord::default();
     w.put_field("CALC", EpicsValue::String("A+1".into()))

@@ -80,6 +80,7 @@ async fn build() -> Db {
         .await
         .unwrap()
         .0;
+    db.scan_control().run();
     {
         let rec = db.get_record("SRC").unwrap();
         let mut inst = rec.write();

@@ -29,6 +29,7 @@ async fn ioc(fields: &str) -> Arc<PvDatabase> {
         .await
         .unwrap();
     db.ioc_init().await;
+    db.scan_control().run();
     db
 }
 

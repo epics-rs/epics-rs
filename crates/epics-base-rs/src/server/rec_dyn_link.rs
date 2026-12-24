@@ -2,8 +2,10 @@
 //!
 //! As in C, every link of a database goes through two threads,
 //! `recDynInp` and `recDynOut` (`RecDynLinks`), each draining its own
-//! bounded queue in the order the calls were made: an input's search on the
-//! first; an output's search and every get and put on the second. A name
+//! queue in the order the calls were made while the database's
+//! `interruptAccept` is open, so not before `iocRun` and not in a pause: an
+//! input's search on the first; an output's search and every get and put on
+//! the second. A name
 //! the database serves is `dbContext`'s channel, whose search connects at
 //! once, so the owner thread itself runs the connect, the metadata read, the
 //! search callback and the monitor add, and every link's monitor events
@@ -25,11 +27,13 @@
 //! and every add start a new one, and an event of an older lifetime is
 //! dropped, which is what `ca_set_puser(chid, NULL)` does for C.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
+use epics_base_rs::runtime::interrupt_accept::{EdgeDone, InterruptGate};
+use epics_base_rs::runtime::sync::{Event, EventWaiter, UnlistedPriorityInheritanceMutex};
 use epics_base_rs::runtime::task::{
     StackSizeClass, TaskHandle, ThreadPriority, spawn_dedicated_thread,
 };
@@ -46,10 +50,12 @@ use epics_base_rs::types::{DbFieldType, EpicsValue};
 /// iocsh `recDynLinkDebug`. Stored for an `st.cmd` that sets it; nothing
 /// here prints by level.
 pub static REC_DYN_LINK_DEBUG: AtomicI32 = AtomicI32::new(0);
-/// iocsh `recDynLinkQsize`, the depth of each of a database's two queues,
-/// read when its first link is added (`recDynLinkStartTasks`). C's
-/// unexported `recDynINPCallPend*` poll knobs have no counterpart: no
-/// thread here polls.
+/// iocsh `recDynLinkQsize`, the gets and puts each of a database's two
+/// queues holds, read when its first link is added (`recDynLinkStartTasks`).
+/// C counts the searches and clears too, and a link whose search finds the
+/// queue full stays dead; those are never refused here. C's unexported
+/// `recDynINPCallPend*` poll knobs have no counterpart: no thread here
+/// polls.
 pub static REC_DYN_LINK_QSIZE: AtomicI32 = AtomicI32::new(256);
 
 /// The iocsh variables `sscanSupport.dbd` declares for `recDynLink.c`.
@@ -210,73 +216,201 @@ enum Entry {
     Clear(Arc<LinkChan>),
 }
 
+/// One of `recDynLink.c`'s two message queues, with its task's loop over it
+/// (`:840`, `:940`).
+///
+/// Bounded in a pause, which may last: gets and puts by `depth`, the rest
+/// because a link's clear takes back a search that still waits, so a link
+/// has at most one of each here.
+struct CmdQueue {
+    state: UnlistedPriorityInheritanceMutex<Queued>,
+    wake: Event,
+    /// The database's `interruptAccept`.
+    gate: Arc<InterruptGate>,
+    depth: usize,
+}
+
+struct Queued {
+    entries: VecDeque<Entry>,
+    /// The gets and puts among `entries`.
+    requests: usize,
+    /// Nothing more is queued: the database is gone (C's `shutting_down`),
+    /// or the thread is.
+    closed: bool,
+}
+
+impl Entry {
+    fn is_request(&self) -> bool {
+        matches!(self, Entry::Cmd(_, Cmd::Request(_)))
+    }
+}
+
+impl CmdQueue {
+    fn new(gate: Arc<InterruptGate>, depth: usize) -> Arc<Self> {
+        let queue = Arc::new(Self {
+            state: UnlistedPriorityInheritanceMutex::new(Queued {
+                entries: VecDeque::new(),
+                requests: 0,
+                closed: false,
+            }),
+            wake: Event::new(),
+            gate: gate.clone(),
+            depth,
+        });
+        let waiting = Arc::downgrade(&queue);
+        gate.on_open(move || {
+            if let Some(queue) = waiting.upgrade() {
+                queue.opened();
+            }
+            EdgeDone::Inline
+        });
+        queue
+    }
+
+    /// The gate has opened. The drain reads it under the state lock, so
+    /// taking the lock once orders the opening with a drain about to sleep.
+    fn opened(&self) {
+        drop(self.state.lock());
+        self.wake.signal();
+    }
+
+    /// `false` when the queue is closed or, for a get or a put, full.
+    fn push(&self, entry: Entry) -> bool {
+        let request = entry.is_request();
+        {
+            let mut state = self.state.lock();
+            if state.closed || (request && state.requests >= self.depth) {
+                return false;
+            }
+            state.requests += usize::from(request);
+            state.entries.push_back(entry);
+        }
+        self.wake.signal();
+        true
+    }
+
+    /// `cmdClear` of `link`.
+    fn clear(&self, link: Arc<LinkChan>) -> bool {
+        if link.route.get().is_none() {
+            let mut state = self.state.lock();
+            let search = state.entries.iter().rposition(
+                |entry| matches!(entry, Entry::Cmd(l, Cmd::Search) if Arc::ptr_eq(l, &link)),
+            );
+            if let Some(at) = search {
+                let taken = state.entries.remove(at);
+                drop(state);
+                drop(taken);
+                return true;
+            }
+        }
+        self.push(Entry::Clear(link))
+    }
+
+    fn close(&self) {
+        self.state.lock().closed = true;
+        self.wake.signal();
+    }
+
+    /// The next entry once the gate lets one through; `None` when the queue
+    /// is closed and no entry may run any more.
+    fn next(&self, parked: &EventWaiter<'_>) -> Option<Entry> {
+        loop {
+            {
+                let mut state = self.state.lock();
+                if self.gate.is_open()
+                    && let Some(entry) = state.entries.pop_front()
+                {
+                    state.requests -= usize::from(entry.is_request());
+                    return Some(entry);
+                }
+                if state.closed {
+                    return None;
+                }
+            }
+            parked.wait_until(|| {
+                let state = self.state.lock();
+                state.closed || (self.gate.is_open() && !state.entries.is_empty())
+            });
+        }
+    }
+
+    /// The task's loop.
+    fn drain(&self, dispatcher: &Dispatcher) {
+        let _ended = Ended(self);
+        let parked = self.wake.waiter();
+        while let Some(entry) = self.next(&parked) {
+            match entry {
+                Entry::Cmd(link, cmd) => dispatcher.dispatch(&link, cmd),
+                Entry::Clear(link) => drop(link),
+            }
+        }
+    }
+}
+
+/// Closes the queue when its thread ends, however it ends, and drops what
+/// no thread will run.
+struct Ended<'a>(&'a CmdQueue);
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        let rest = {
+            let mut state = self.0.state.lock();
+            state.closed = true;
+            state.requests = 0;
+            std::mem::take(&mut state.entries)
+        };
+        drop(rest);
+    }
+}
+
 /// C's `recDynInp` and `recDynOut` for one database: the queue each link's
-/// commands go to, and the threads that drain them, started at the first
-/// link's record init, as C's drain waits for `interruptAccept`.
+/// commands go to, and the threads that drain them (`recDynLinkStartTasks`).
 pub(crate) struct RecDynLinks {
-    inp: SyncSender<Entry>,
-    out: SyncSender<Entry>,
-    /// The queues' far ends, until [`Self::open`] hands them to the threads.
-    idle: Mutex<Option<[Receiver<Entry>; 2]>>,
-    dispatcher: Arc<Dispatcher>,
+    inp: Arc<CmdQueue>,
+    out: Arc<CmdQueue>,
 }
 
 impl RecDynLinks {
-    pub(crate) fn new(ctx: CaClientContext) -> Self {
+    /// `gate` is the database's `interruptAccept`.
+    pub(crate) fn new(ctx: CaClientContext, gate: &Arc<InterruptGate>) -> Self {
         let depth = REC_DYN_LINK_QSIZE.load(Ordering::Relaxed).max(0) as usize;
-        let (inp, inp_rx) = sync_channel(depth);
-        let (out, out_rx) = sync_channel(depth);
-        Self {
-            inp,
-            out,
-            idle: Mutex::new(Some([inp_rx, out_rx])),
-            dispatcher: Arc::new(Dispatcher {
-                ctx,
-                network: OnceLock::new(),
-            }),
-        }
-    }
-
-    /// Open the queues when `host`'s record init runs, unless they are open.
-    fn open_at(self: &Arc<Self>, host: &LinkHost<'_>) {
-        if self.idle.lock().unwrap().is_none() {
-            return;
-        }
-        let links = self.clone();
-        host.handle
-            .schedule_record_init(host.record, async move { links.open() });
-    }
-
-    fn open(&self) {
-        let Some(queues) = self.idle.lock().unwrap().take() else {
-            return;
-        };
-        for (name, rx) in ["recDynInp", "recDynOut"].into_iter().zip(queues) {
-            let dispatcher = self.dispatcher.clone();
+        let dispatcher = Arc::new(Dispatcher {
+            ctx,
+            network: OnceLock::new(),
+        });
+        let start = |name: &str| {
+            let queue = CmdQueue::new(gate.clone(), depth);
+            let (drained, dispatcher) = (queue.clone(), dispatcher.clone());
             let spawned = spawn_dedicated_thread(
                 name.into(),
                 ThreadPriority::Custom(ThreadPriority::CaServerHigh.value() + 3),
                 StackSizeClass::Big,
-                move || {
-                    while let Ok(entry) = rx.recv() {
-                        match entry {
-                            Entry::Cmd(link, cmd) => dispatcher.dispatch(&link, cmd),
-                            Entry::Clear(link) => drop(link),
-                        }
-                    }
-                },
+                move || drained.drain(&dispatcher),
             );
             if spawned.is_err() {
+                queue.close();
                 tracing::error!("recDynLinkStartTasks: taskSpawn Failure");
             }
+            queue
+        };
+        Self {
+            inp: start("recDynInp"),
+            out: start("recDynOut"),
         }
     }
 
-    fn queue(&self, io: Io) -> &SyncSender<Entry> {
+    fn queue(&self, io: Io) -> &CmdQueue {
         match io {
             Io::Input => &self.inp,
             Io::Output => &self.out,
         }
+    }
+}
+
+impl Drop for RecDynLinks {
+    fn drop(&mut self) {
+        self.inp.close();
+        self.out.close();
     }
 }
 
@@ -414,8 +548,7 @@ impl<K: Copy> RecDynLink<K> {
     /// `recDynLinkAddInput` / `recDynLinkAddOutput`. A blank name is refused
     /// with -1, as C refuses it, and so is any name once the database is
     /// gone; a link already added is cleared first. The search is queued
-    /// now and made once the record's init has run (C's tasks wait for
-    /// `interruptAccept`); a full queue loses it, as C's does.
+    /// now and made while the database's `interruptAccept` is open.
     pub fn add(
         &mut self,
         host: LinkHost<'_>,
@@ -443,14 +576,13 @@ impl<K: Copy> RecDynLink<K> {
             route: OnceLock::new(),
         });
         let search = Entry::Cmd(chan.clone(), Cmd::Search);
-        if links.queue(spec.io).try_send(search).is_err() {
+        if !links.queue(spec.io).push(search) {
             let add = match spec.io {
                 Io::Input => "recDynLinkAddInput",
                 Io::Output => "recDynLinkAddOutput",
             };
             tracing::error!("{add}: epicsMessageQueueTrySend error");
         }
-        links.open_at(&host);
         self.pvt = Some(Pvt {
             io: spec.io,
             ca_type: spec.ca_type,
@@ -492,7 +624,7 @@ impl<K: Copy> RecDynLink<K> {
         let Some(p) = self.pvt.take() else {
             return;
         };
-        if p.links.queue(p.io).try_send(Entry::Clear(p.chan)).is_err() {
+        if !p.links.queue(p.io).clear(p.chan) {
             tracing::error!("recDynLinkClear: epicsMessageQueueTrySend error");
         }
     }
@@ -704,7 +836,7 @@ impl<K> Pvt<K> {
     /// `false` when the queue is full, reported as `caller` reports it.
     fn request(&self, request: Request, caller: &str) -> bool {
         let entry = Entry::Cmd(self.chan.clone(), Cmd::Request(request));
-        let queued = self.links.out.try_send(entry).is_ok();
+        let queued = self.links.out.push(entry);
         if !queued {
             tracing::error!("{caller}: epicsMessageQueueTrySend error");
         }
@@ -1307,6 +1439,7 @@ mod tests {
             .build()
             .await
             .unwrap();
+        db.scan_control().run();
         let (searched, mut searches) = watch::channel(0usize);
         let searched = Arc::new(searched);
         with_t(&db, |t| {
@@ -1477,6 +1610,7 @@ mod tests {
             .build()
             .await
             .unwrap();
+        db.scan_control().run();
         let (calls, called) = watch::channel(Vec::new());
         let calls = Arc::new(calls);
         with_t(&db, |t| {
@@ -1559,5 +1693,97 @@ mod tests {
             with_t(&db, |t| t.links[0].get(1).map(<[f64]>::to_vec)),
             Some(vec![12.3])
         );
+    }
+
+    /// A database built and not run, with record `T`.
+    async fn not_run() -> Arc<PvDatabase> {
+        let (db, _) = IocBuilder::new()
+            .register_record_type("in_out", || Box::new(InOut::default()))
+            .db_string(r#"record(in_out, "T") {}"#, &HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db
+    }
+
+    fn add_input(db: &PvDatabase, pv: &str) {
+        with_t(db, |t| {
+            let handle = t.handle.clone().unwrap();
+            let spec = LinkSpec {
+                io: Io::Input,
+                ca_type: CaType::Double,
+                scalar: true,
+                search_callback: Some(Cb::Search),
+                monitor_callback: None,
+            };
+            let host = LinkHost {
+                handle: &handle,
+                record: b"T",
+            };
+            assert_eq!(t.links[0].add(host, pv, spec, Arc::new(|_, _| {})), 0);
+        });
+    }
+
+    fn queues(db: &PvDatabase) -> [Arc<CmdQueue>; 2] {
+        let links = with_t(db, |t| t.handle.clone().unwrap())
+            .rec_dyn_links()
+            .unwrap();
+        [links.inp.clone(), links.out.clone()]
+    }
+
+    fn waiting(queue: &CmdQueue) -> usize {
+        queue.state.lock().entries.len()
+    }
+
+    /// A name put again and again while no command is served leaves the last
+    /// search waiting, not one of each put.
+    #[epics_macros_rs::epics_test]
+    async fn a_search_that_still_waits_is_taken_back() {
+        let db = not_run().await;
+        for n in 0..1000 {
+            add_input(&db, &format!("GONE:{n}"));
+        }
+        let [inp, _] = queues(&db);
+        assert_eq!(waiting(&inp), 1);
+        with_t(&db, |t| t.links[0].clear());
+        assert_eq!(waiting(&inp), 0);
+    }
+
+    /// Boundary `requests == depth`: a get or a put is refused, a search and
+    /// a clear are not.
+    #[epics_macros_rs::epics_test]
+    async fn only_gets_and_puts_are_refused_by_a_full_queue() {
+        let db = not_run().await;
+        add_input(&db, "GONE");
+        let link = with_t(&db, |t| t.links[0].pvt.as_ref().unwrap().chan.clone());
+        let queue = CmdQueue::new(InterruptGate::new(), 2);
+        let search = || Entry::Cmd(link.clone(), Cmd::Search);
+        let put = || {
+            Entry::Cmd(
+                link.clone(),
+                Cmd::Request(Request::Put(EpicsValue::Double(0.0))),
+            )
+        };
+        assert!([search(), put(), search(), put()].map(|e| queue.push(e)) == [true; 4]);
+        assert!(!queue.push(put()));
+        assert!(queue.push(search()) && queue.push(Entry::Clear(link.clone())));
+        assert_eq!(waiting(&queue), 6);
+    }
+
+    /// Both threads end with their database although commands wait for a
+    /// gate that never opens.
+    #[epics_macros_rs::epics_test]
+    async fn the_threads_end_while_commands_wait() {
+        let db = not_run().await;
+        add_input(&db, "GONE");
+        let ended = queues(&db).map(|queue| Arc::downgrade(&queue));
+        drop(db);
+        let gone = async {
+            while ended.iter().any(|queue| queue.strong_count() > 0) {
+                crate::runtime::task::yield_now().await;
+            }
+        };
+        within(gone, "a thread outlived its database").await;
     }
 }

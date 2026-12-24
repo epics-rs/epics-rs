@@ -58,6 +58,7 @@ async fn r9_76_pv_status_classifies_each_link() {
     // C `callbackInit`: the links' events are applied on a callback band.
     epics_base_rs::runtime::task::background_init();
     let db = PvDatabase::new();
+    db.scan_control().run();
     db.add_record("SRC", Box::new(AiRecord::new(7.0)))
         .await
         .unwrap();
@@ -107,6 +108,7 @@ async fn r9_76_put_to_a_pv_name_reclassifies_it() {
     // C `callbackInit`: the links' events are applied on a callback band.
     epics_base_rs::runtime::task::background_init();
     let db = PvDatabase::new();
+    db.scan_control().run();
     db.add_record("SRC", Box::new(AiRecord::new(7.0)))
         .await
         .unwrap();
@@ -180,6 +182,7 @@ async fn r9_76_unresolvable_dol_keeps_dold_and_still_writes_it() {
     // C `callbackInit`: the links' events are applied on a callback band.
     epics_base_rs::runtime::task::background_init();
     let db = PvDatabase::new();
+    db.scan_control().run();
     db.add_record("SINK", Box::new(AiRecord::new(0.0)))
         .await
         .unwrap();
@@ -222,6 +225,7 @@ async fn r9_76_connected_dol_is_fetched_at_output_time() {
     // C `callbackInit`: the links' events are applied on a callback band.
     epics_base_rs::runtime::task::background_init();
     let db = PvDatabase::new();
+    db.scan_control().run();
     db.add_record("DOLSRC", Box::new(AiRecord::new(5.0)))
         .await
         .unwrap();

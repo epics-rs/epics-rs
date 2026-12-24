@@ -1115,6 +1115,7 @@ mod swait_input_change_past_a_full_band;
 mod swait_input_monitor_mask;
 mod swait_inputs_are_dyn_links;
 mod swait_io_intr;
+mod swait_links_wait_for_the_run;
 mod swait_monitor_posts_from_its_own_copies;
 mod swait_nan_val_deadband;
 mod swait_odly_output_delay;

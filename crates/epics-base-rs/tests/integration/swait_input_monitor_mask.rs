@@ -47,7 +47,6 @@ async fn swait_db(mdel: f64, adel: f64) -> PvDatabase {
     // C `callbackInit`: INAN's link events are applied on a callback band.
     epics_base_rs::runtime::task::background_init();
     let db = PvDatabase::new();
-    db.scan_control().run();
     db.add_record("SRC", Box::new(AiRecord::new(7.0)))
         .await
         .unwrap();
@@ -146,7 +145,6 @@ async fn r9_72_input_post_carries_log_when_vals_adel_crossed() {
 #[epics_macros_rs::epics_test]
 async fn r9_72_calc_input_post_still_forces_dbe_log() {
     let db = PvDatabase::new();
-    db.scan_control().run();
     db.add_record("SRC", Box::new(AiRecord::new(7.0)))
         .await
         .unwrap();

@@ -53,7 +53,7 @@ async fn build() -> Db {
     // `calc`, not Base: an application that loads them says so, the way a real
     // one loads `calcSupport.dbd`. `calcout` is Base's and needs no
     // registration — which is also what makes it the control in the case below.
-    let (db, _) = IocBuilder::new()
+    IocBuilder::new()
         .register_record_type("scalcout", || Box::new(ScalcoutRecord::default()))
         .register_record_type("acalcout", || Box::new(AcalcoutRecord::default()))
         .register_record_type("transform", || Box::new(TransformRecord::default()))
@@ -63,9 +63,8 @@ async fn build() -> Db {
         .unwrap()
         .build()
         .await
-        .unwrap();
-    db.scan_control().run();
-    db
+        .unwrap()
+        .0
 }
 
 fn subscribe(

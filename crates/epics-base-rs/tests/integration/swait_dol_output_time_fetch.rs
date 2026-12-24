@@ -83,7 +83,6 @@ async fn swait_db(dopt: i16, doln: &str, oopt: i16, odly: f32) -> PvDatabase {
     // C `callbackInit`: the links' events are applied on a callback band.
     epics_base_rs::runtime::task::background_init();
     let db = PvDatabase::new();
-    db.scan_control().run();
     db.add_record("W_SRC", Box::new(AiRecord::new(5.0)))
         .await
         .unwrap();

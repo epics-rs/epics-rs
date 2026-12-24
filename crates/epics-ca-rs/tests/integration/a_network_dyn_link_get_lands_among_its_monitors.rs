@@ -118,7 +118,6 @@ async fn a_get_asked_while_an_older_update_is_delivered_keeps_its_read() {
         epics_base_rs::runtime::task::Reactor::current().expect("test runtime"),
     )
     .await;
-    db.scan_control().run();
 
     let held = Arc::new(AtomicBool::new(false));
     let asked = Arc::new(AtomicBool::new(false));

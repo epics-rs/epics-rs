@@ -680,7 +680,6 @@ mod tests {
             .build()
             .await
             .unwrap();
-        db.scan_control().run();
         let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
         let h = db.async_handle();
         let (done, waited) = tokio::sync::oneshot::channel();

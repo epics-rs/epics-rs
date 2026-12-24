@@ -49,7 +49,6 @@ async fn sim_db(siml: &str, simm: i16, sims: i16, siol: &str) -> PvDatabase {
     // C `callbackInit`: the OUT link's events are applied on a callback band.
     epics_base_rs::runtime::task::background_init();
     let db = PvDatabase::new();
-    db.scan_control().run();
     db.add_record("SRC", Box::new(AiRecord::new(10.0)))
         .await
         .unwrap();
@@ -333,7 +332,6 @@ async fn r11_62_simm_no_runs_the_real_calc_and_its_read_gate() {
 #[epics_macros_rs::epics_test]
 async fn r11_62_busy_simm_yes_redirects_the_output_to_siol() {
     let db = PvDatabase::new();
-    db.scan_control().run();
     db.add_record("B_OUT", Box::new(AiRecord::new(0.0)))
         .await
         .unwrap();
@@ -385,7 +383,6 @@ async fn r11_62_busy_simm_yes_redirects_the_output_to_siol() {
 #[epics_macros_rs::epics_test]
 async fn r11_62_busy_simm_no_drives_the_real_output() {
     let db = PvDatabase::new();
-    db.scan_control().run();
     db.add_record("B2_OUT", Box::new(AiRecord::new(0.0)))
         .await
         .unwrap();

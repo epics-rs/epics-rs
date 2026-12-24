@@ -160,7 +160,6 @@ async fn r10_67_a_gated_cycle_does_not_inherit_the_previous_calc_alarm() {
     // C `callbackInit`: INAN's link events are applied on a callback band.
     epics_base_rs::runtime::task::background_init();
     let db = PvDatabase::new();
-    db.scan_control().run();
     db.add_record("SRC", Box::new(AiRecord::new(1.0)))
         .await
         .unwrap();

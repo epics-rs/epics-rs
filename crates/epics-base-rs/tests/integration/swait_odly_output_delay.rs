@@ -252,7 +252,6 @@ async fn swait_odly_posts_val_at_delay_start_not_delay_end() {
     use epics_base_rs::server::database::db_access::DbSubscription;
 
     let db = PvDatabase::new();
-    db.scan_control().run();
     let count = Arc::new(AtomicUsize::new(0));
     add_event_sibling(&db, "W4_SIB", "17", count.clone()).await;
     db.add_record("W4_TGT", Box::new(AiRecord::new(0.0)))
@@ -334,7 +333,6 @@ async fn swait_odly_posts_val_at_delay_start_not_delay_end() {
 #[epics_macros_rs::epics_test]
 async fn swait_odly_defers_forward_link_to_continuation() {
     let db = PvDatabase::new();
-    db.scan_control().run();
     let fcount = Arc::new(AtomicUsize::new(0));
     // Passive FLNK target counting each process (no SCAN=Event — FLNK processes
     // it directly).

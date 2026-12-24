@@ -112,7 +112,6 @@ record(sscan, "X") { field(MPTS, "10") field(NPTS, "5") field(PRIO, "HIGH") }
         .build()
         .await
         .unwrap();
-    db.scan_control().run();
     let full = fill_low_band();
     put_field(&db, "S", "T1PV", EpicsValue::String("D.PROC".into())).await;
     put_field(&db, "X", "T1PV", EpicsValue::String("D.PROC".into())).await;

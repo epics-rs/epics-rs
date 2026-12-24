@@ -33,7 +33,6 @@ async fn swait_db() -> PvDatabase {
     // C `callbackInit`: INAN's link events are applied on a callback band.
     epics_base_rs::runtime::task::background_init();
     let db = PvDatabase::new();
-    db.scan_control().run();
     db.add_record("SRC", Box::new(AiRecord::new(7.0)))
         .await
         .unwrap();

@@ -115,7 +115,6 @@ async fn r11_c13_a_failing_calc_leaves_udf_set() {
 async fn r11_c13_a_gated_cycle_does_not_touch_udf() {
     const READ_ALARM: u16 = 1;
     let db = PvDatabase::new();
-    db.scan_control().run();
     let mut w = SwaitRecord::default();
     w.put_field("CALC", EpicsValue::String("A+1".into()))
         .unwrap();

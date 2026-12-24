@@ -76,7 +76,6 @@ async fn swait_reads_element_0_and_the_zero_fill_of_an_empty_source() {
         .build()
         .await
         .unwrap();
-    db.scan_control().run();
     let statuses = [("SW", "INAV"), ("SWD", "DOLV"), ("SWD", "OUTV")];
     let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while statuses.iter().any(|(r, f)| field(&db, r, f) != PV_OK)

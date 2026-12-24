@@ -6648,7 +6648,7 @@ impl PvDatabase {
     /// Not for long: device support may keep such a record, or the gate be
     /// closed again, for good.
     pub(crate) async fn wait_for_starting_rec_dyn_links(&self) {
-        if self.scan_control().interrupt_gate().is_open()
+        if self.scan_control().dyn_links_gate().is_open()
             && let Some(starting) = self.async_handle().rec_dyn_links_starting()
         {
             let wait = crate::server::rec_dyn_link::OUTPUT_SEARCH;

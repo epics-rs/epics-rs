@@ -2,10 +2,9 @@
 //!
 //! As in C, every link of a database goes through two threads,
 //! `recDynInp` and `recDynOut` (`RecDynLinks`), each draining its own
-//! queue in the order the calls were made while the database's
-//! `interruptAccept` is open, so not before `iocRun` and not in a pause: an
-//! input's search on the first; an output's search and every get and put on
-//! the second. A name
+//! queue in the order the calls were made, but neither during a build, up to
+//! the `iocRun` if one follows, nor in a pause: an input's search on the
+//! first; an output's search and every get and put on the second. A name
 //! the database serves is `dbContext`'s channel, whose search connects at
 //! once, so the owner thread itself runs the connect, the metadata read, the
 //! search callback and the monitor add, and every link's monitor events
@@ -228,7 +227,9 @@ enum Entry {
 struct CmdQueue {
     state: UnlistedPriorityInheritanceMutex<Queued>,
     wake: Event,
-    /// The database's `interruptAccept`.
+    /// The database's [`ScanControl::dyn_links_gate`].
+    ///
+    /// [`ScanControl::dyn_links_gate`]: crate::server::scan::ScanControl::dyn_links_gate
     gate: Arc<InterruptGate>,
     depth: usize,
 }
@@ -374,7 +375,7 @@ pub(crate) struct RecDynLinks {
 }
 
 impl RecDynLinks {
-    /// `gate` is the database's `interruptAccept`.
+    /// `gate` is as [`CmdQueue::gate`].
     pub(crate) fn new(ctx: CaClientContext, gate: &Arc<InterruptGate>) -> Self {
         let depth = REC_DYN_LINK_QSIZE.load(Ordering::Relaxed).max(0) as usize;
         let dispatcher = Arc::new(Dispatcher {
@@ -404,7 +405,7 @@ impl RecDynLinks {
         }
     }
 
-    /// The links added while the gate was closed that `iocRun` still waits
+    /// The links added while the gate was closed that its opener still waits
     /// for: each until its record has applied the connection and, for an
     /// input, the first value. Not one to another IOC's record.
     pub(crate) fn starting(&self) -> &Arc<Outstanding> {
@@ -606,7 +607,7 @@ impl<K: Copy> RecDynLink<K> {
     /// `recDynLinkAddInput` / `recDynLinkAddOutput`. A blank name is refused
     /// with -1, as C refuses it, and so is any name once the database is
     /// gone; a link already added is cleared first. The search is queued
-    /// now and made while the database's `interruptAccept` is open.
+    /// now and made when no build or pause of the database holds it back.
     pub fn add(
         &mut self,
         host: LinkHost<'_>,
@@ -1557,7 +1558,6 @@ mod tests {
             .build()
             .await
             .unwrap();
-        db.scan_control().run();
         let (searched, mut searches) = watch::channel(0usize);
         let searched = Arc::new(searched);
         with_t(&db, |t| {
@@ -1728,7 +1728,6 @@ mod tests {
             .build()
             .await
             .unwrap();
-        db.scan_control().run();
         let (calls, called) = watch::channel(Vec::new());
         let calls = Arc::new(calls);
         with_t(&db, |t| {
@@ -1813,8 +1812,8 @@ mod tests {
         );
     }
 
-    /// A database built and not run, with record `T`.
-    async fn not_run() -> Arc<PvDatabase> {
+    /// A database in its iocBuild, with record `T`.
+    async fn building() -> Arc<PvDatabase> {
         let (db, _) = IocBuilder::new()
             .register_record_type("in_out", || Box::new(InOut::default()))
             .db_string(r#"record(in_out, "T") {}"#, &HashMap::new())
@@ -1822,6 +1821,7 @@ mod tests {
             .build()
             .await
             .unwrap();
+        db.scan_control().hold_dyn_links().until_run();
         db
     }
 
@@ -1858,7 +1858,7 @@ mod tests {
     /// search waiting, not one of each put.
     #[epics_macros_rs::epics_test]
     async fn a_search_that_still_waits_is_taken_back() {
-        let db = not_run().await;
+        let db = building().await;
         for n in 0..1000 {
             add_input(&db, &format!("GONE:{n}"));
         }
@@ -1872,7 +1872,7 @@ mod tests {
     /// a clear are not.
     #[epics_macros_rs::epics_test]
     async fn only_gets_and_puts_are_refused_by_a_full_queue() {
-        let db = not_run().await;
+        let db = building().await;
         add_input(&db, "GONE");
         let link = with_t(&db, |t| t.links[0].pvt.as_ref().unwrap().chan.clone());
         let queue = CmdQueue::new(InterruptGate::new(), 2);
@@ -1893,7 +1893,7 @@ mod tests {
     /// gate that never opens.
     #[epics_macros_rs::epics_test]
     async fn the_threads_end_while_commands_wait() {
-        let db = not_run().await;
+        let db = building().await;
         add_input(&db, "GONE");
         let ended = queues(&db).map(|queue| Arc::downgrade(&queue));
         drop(db);

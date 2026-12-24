@@ -49,7 +49,6 @@ impl Cam {
             builder
         };
         let (db, _) = builder.build().await.unwrap();
-        db.scan_control().run();
         epics_base_rs::runtime::task::sleep(Duration::from_millis(100)).await;
         let mut subs = Vec::new();
         for (m, mask) in [

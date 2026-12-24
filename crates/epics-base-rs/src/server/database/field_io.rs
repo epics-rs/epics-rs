@@ -2508,14 +2508,39 @@ impl PvDatabase {
 
     /// Get the current value of a PV or record field.
     /// Uses resolve_field for records (3-level priority).
+    ///
+    /// A long string's `VAL` comes as the record stores it, its chars;
+    /// [`DbChannel`](super::db_access::DbChannel) and
+    /// [`AsyncDbHandle::db_get`](super::AsyncDbHandle::db_get) read it as the
+    /// type asked for.
     pub fn get_pv(&self, name: impl AsRef<[u8]>) -> CaResult<EpicsValue> {
-        let name = name.as_ref();
+        self.read_pv(name.as_ref()).map(|(value, _)| value)
+    }
+
+    /// [`Self::get_pv`] as `dbGet` reads the field before its conversion
+    /// ([`FieldAddr::dbget_source`](crate::server::record::record_instance::FieldAddr::dbget_source)).
+    pub(crate) fn get_pv_source(&self, name: &[u8]) -> CaResult<EpicsValue> {
+        let (value, addr) = self.read_pv(name)?;
+        Ok(match addr {
+            Some(addr) => addr.dbget_source(value),
+            None => value,
+        })
+    }
+
+    /// The value of `name`, and its address where a record holds it.
+    fn read_pv(
+        &self,
+        name: &[u8],
+    ) -> CaResult<(
+        EpicsValue,
+        Option<crate::server::record::record_instance::FieldAddr>,
+    )> {
         let (base, field) = super::parse_pv_name(name);
 
         // Check simple PVs first (exact match)
         let simple = self.simple_pv_bytes(name);
         if let Some(pv) = simple {
-            return Ok(pv.get());
+            return Ok((pv.get(), None));
         }
 
         // Records — alias-aware via `get_record` (epics-base PR #336).
@@ -2524,7 +2549,8 @@ impl PvDatabase {
             // Resolved from the cell's settled declaration, before the hold.
             let addr = crate::server::record::record_instance::FieldAddr::resolve_in(&rec, &field);
             let instance = rec.read();
-            return self.read_resolved_field_at(&instance, &field, name, addr);
+            let value = self.read_resolved_field_at(&instance, &field, name, addr)?;
+            return Ok((value, Some(addr)));
         }
 
         Err(CaError::ChannelNotFound(

@@ -3205,6 +3205,18 @@ impl FieldAddr {
         !self.char_view && self.desc.is_some_and(|d| d.long_string)
     }
 
+    /// The field's `value` as `dbGet` reads it: a long string, which the
+    /// record serves as its chars, is the one `DBF_STRING` element its
+    /// `cvt_dbaddr` makes of it.
+    #[inline(always)]
+    pub(crate) fn dbget_source(&self, value: EpicsValue) -> EpicsValue {
+        if self.is_long_string() {
+            crate::server::database::dbr_delivery::apply_native_long_string(value)
+        } else {
+            value
+        }
+    }
+
     /// Its `cvt_dbaddr` leaves `SPC_DBADDR` in place, so `dbGet` asks
     /// `get_array_info` for its element count.
     #[inline]

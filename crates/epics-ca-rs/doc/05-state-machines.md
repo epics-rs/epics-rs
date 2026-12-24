@@ -113,6 +113,9 @@ Sources:
   window; every other search keeps its place, and one that would enter
   the ring when its round ends unanswered goes to the recall rung,
   there ahead of the ring's
+- Lost circuit answered: the first `Found` for a channel lost with a
+  circuit → `SearchRequest::Seek`, once per loss: the others lost with
+  it go back to the first early rung
 - Refused: the server's `CA_PROTO_CREATE_CH_FAIL` for one channel
   (`handle_create_ch_fail`), or a create reply with a bad native type →
   `SearchRequest::Schedule { reason: Refused }` → `Slot::Governed`

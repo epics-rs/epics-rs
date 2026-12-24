@@ -66,7 +66,8 @@ Default: 300. Minimum: 60.
 
 A search is first retried on libca's RTT ladder, whose steps double
 from the search round-trip estimate to 128 times it, 4.096 s at the
-32 ms floor, and then every 4.1 s until 16.4 s have passed, as far as
+32 ms floor, and then every 4.1 s until 16.4 s have passed (many names
+lost at once take turns), as far as
 those steps are below the ring's tick; a longer round trip makes no step
 longer than the last, or than one round trip where that is longer.
 Left unanswered there, it moves to a 30-bucket ring whose tick is this

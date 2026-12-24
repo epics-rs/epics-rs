@@ -4714,9 +4714,9 @@ async fn run_coordinator(
                         });
                     }
                     CoordRequest::EndLinkPass { pass } => {
-                        let (held, sought) = link_sets.end_pass(pass);
+                        let (held, ask) = link_sets.end_pass(pass);
                         released = held;
-                        seek(sought, &search_tx);
+                        seek(ask, &search_tx);
                     }
                     CoordRequest::WaitConnected { cid, reply } => {
                         if let Some(ch) = channels.get(&cid) {
@@ -5953,9 +5953,9 @@ fn subscribe_released(
     }
 }
 
-fn seek(cids: Vec<u32>, search_tx: &mpsc::UnboundedSender<SearchRequest>) {
-    if !cids.is_empty() {
-        let _ = search_tx.send(SearchRequest::Seek { cids });
+fn seek(ask: link_sets::Ask, search_tx: &mpsc::UnboundedSender<SearchRequest>) {
+    if ask != link_sets::Ask::default() {
+        let _ = search_tx.send(SearchRequest::Seek(ask));
     }
 }
 
@@ -11675,7 +11675,7 @@ mod review_race_tests {
     fn sought(r: &mut Rig) -> Vec<u32> {
         std::iter::from_fn(|| r.search_rx.try_recv().ok())
             .filter_map(|request| match request {
-                SearchRequest::Seek { cids } => Some(cids),
+                SearchRequest::Seek(ask) => Some([ask.awaited, ask.rest].concat()),
                 _ => None,
             })
             .flatten()
@@ -11867,6 +11867,42 @@ mod review_race_tests {
         assert_eq!(event_adds(&mut r).await, Vec::<u32>::new());
         create(&mut r, 2, &next).await;
         assert_eq!(event_adds(&mut r).await, [2, 1]);
+    }
+
+    /// Two servers behind one address: an answer speaks for the circuit its
+    /// channel was lost with, once, and not for the address it came from.
+    #[epics_macros_rs::epics_test]
+    async fn an_answer_asks_for_the_rest_of_the_lost_circuit() {
+        let mut r = rig();
+        let [one, two] = [(); 2].map(|()| types::CircuitIo::new());
+        for cid in 1..=6 {
+            register(&r, cid, &format!("LOST:{cid}"));
+        }
+        settle_requests(&r).await;
+        for cid in 1..=6 {
+            create(&mut r, cid, if cid < 4 { &one } else { &two }).await;
+        }
+        assert_eq!(sought(&mut r), Vec::<u32>::new());
+        r.event_tx.send(closed(&one)).unwrap();
+        r.event_tx.send(closed(&two)).unwrap();
+        r.settle().await;
+
+        let next = types::CircuitIo::new();
+        create(&mut r, 2, &next).await;
+        assert_eq!(sought(&mut r), [1, 3]);
+        create(&mut r, 3, &next).await;
+        assert_eq!(sought(&mut r), Vec::<u32>::new());
+
+        r.coord_tx
+            .send(CoordRequest::DropChannel { cid: 5 })
+            .unwrap();
+        settle_requests(&r).await;
+        r.event_tx.send(closed(&next)).unwrap();
+        r.settle().await;
+        create(&mut r, 6, &two).await;
+        assert_eq!(sought(&mut r), [4]);
+        create(&mut r, 3, &two).await;
+        assert_eq!(sought(&mut r), [2], "1 was not on the circuit lost last");
     }
 
     #[epics_macros_rs::epics_test]

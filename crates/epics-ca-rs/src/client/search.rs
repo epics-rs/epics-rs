@@ -45,6 +45,7 @@ use epics_base_rs::runtime::task::{Period, interval};
 use crate::protocol::*;
 
 use super::circuit_breaker::CircuitBreakerRegistry;
+use super::link_sets::Ask;
 use super::search_dests::SearchDests;
 use super::types::{
     ReplySetUp, ReportsUnderWay, SearchAttempts, SearchReason, SearchRequest, SearchResponse,
@@ -430,6 +431,17 @@ enum Slot {
     /// governor's next tick releases it as a new search
     /// ([`release_governed`]).
     Governed,
+}
+
+impl Slot {
+    /// On a later rung or in the ring.
+    fn is_past_the_first_rung(self) -> bool {
+        match self {
+            Self::EarlyReq { rung, .. } | Self::EarlyResp { rung, .. } => rung > 0,
+            Self::Bucket(_) => true,
+            Self::Governed => false,
+        }
+    }
 }
 
 struct PendingSearch {
@@ -968,6 +980,20 @@ impl SearchEngineState {
         Slot::EarlyReq { rung, key }
     }
 
+    /// [`Self::install_early`], at the list's head.
+    fn install_ahead(&mut self, rung: usize, cid: u32, now: Instant) -> Slot {
+        let slot = self.line_up_ahead(rung, cid, now);
+        self.rungs[rung].restart_if_answered(now);
+        slot
+    }
+
+    fn line_up_ahead(&mut self, rung: usize, cid: u32, now: Instant) -> Slot {
+        self.head_key -= 1;
+        let key = self.head_key;
+        self.rungs[rung].req.push_ahead(key, cid, now);
+        Slot::EarlyReq { rung, key }
+    }
+
     /// `cid` joins early rung `rung` and waits for its expiry, where the
     /// names lined up with it fill the datagrams. An idle rung starts its
     /// period over; C's timer runs on and can expire amid them.
@@ -1054,11 +1080,7 @@ impl SearchEngineState {
         let waiting: Vec<(u32, Slot)> = self
             .pending
             .iter()
-            .filter(|(_, p)| match p.slot {
-                Slot::EarlyReq { rung, .. } | Slot::EarlyResp { rung, .. } => rung > 0,
-                Slot::Bucket(_) => true,
-                Slot::Governed => false,
-            })
+            .filter(|(_, p)| p.slot.is_past_the_first_rung())
             .map(|(&cid, p)| (cid, p.slot))
             .collect();
         for (cid, slot) in waiting {
@@ -1067,35 +1089,43 @@ impl SearchEngineState {
         }
     }
 
-    /// The server of a set answers: its channels not under way are asked at
-    /// once, back to back as C's disconnect governor sends them, and those
-    /// silent on the first [`SOUGHT_RUNGS`] go to `unanswered`.
-    fn seek(&mut self, cids: Vec<u32>, now: Instant) {
+    /// The server of these channels answers: they go to the first rung as in
+    /// [`Self::search_anew`], the awaited ones to its head, ahead of names
+    /// nobody may have, and those of them silent on [`SOUGHT_RUNGS`] go to
+    /// `unanswered`.
+    fn seek(&mut self, Ask { awaited, rest }: Ask, now: Instant) {
         let period = rung_period(0, &self.rtte, self.tick);
-        let mut due = false;
-        for cid in cids {
-            let Some(p) = self.pending.get_mut(&cid) else {
+        for cid in &awaited {
+            if let Some(p) = self.pending.get_mut(cid) {
+                p.sought = p.slot != Slot::Governed;
+            }
+        }
+        let rest = rest.into_iter().map(|cid| (cid, false));
+        let awaited = awaited.into_iter().rev().map(|cid| (cid, true));
+        for (cid, ahead) in rest.chain(awaited) {
+            let Some(p) = self.pending.get(&cid) else {
                 continue;
             };
             let slot = p.slot;
-            if slot == Slot::Governed {
+            let lined_up = matches!(slot, Slot::EarlyReq { rung: 0, .. });
+            if !(slot.is_past_the_first_rung() || ahead && lined_up) {
                 continue;
             }
-            p.sought = true;
             // Sent within the last period, its reply may be on the way.
             let under_way = p
                 .last_attempt
                 .is_some_and(|at| now.saturating_duration_since(at) < period);
             self.delist(cid, slot);
-            let slot = self.wait_on(usize::from(under_way), cid, now);
-            due |= !under_way;
+            let slot = if lined_up {
+                self.line_up_ahead(0, cid, now)
+            } else if under_way {
+                self.wait_on(1, cid, now)
+            } else if ahead {
+                self.install_ahead(0, cid, now)
+            } else {
+                self.install_early(0, cid, now)
+            };
             self.relisted(cid, slot);
-        }
-        if due {
-            let r = &mut self.rungs[0];
-            r.frames_per_try = MAX_TRIES_PER_FRAME;
-            r.search_attempts = 0;
-            r.next_expiry = now;
         }
     }
 
@@ -1157,10 +1187,8 @@ impl SearchEngineState {
         }
         let rung = self.recall_rung();
         for cid in unanswered.into_values().rev() {
-            self.head_key -= 1;
-            let key = self.head_key;
-            self.rungs[rung].req.push_ahead(key, cid, now);
-            self.relisted(cid, Slot::EarlyReq { rung, key });
+            let slot = self.line_up_ahead(rung, cid, now);
+            self.relisted(cid, slot);
         }
         let period = rung_period(0, &self.rtte, self.tick);
         let r = &mut self.rungs[rung];
@@ -2777,7 +2805,7 @@ fn handle_request(state: &mut SearchEngineState, req: SearchRequest, now: Instan
         }
 
         SearchRequest::Cancel { cid } => state.remove_channel(cid),
-        SearchRequest::Seek { cids } => state.seek(cids, now),
+        SearchRequest::Seek(ask) => state.seek(ask, now),
 
         #[cfg(ca_beacon_monitor)]
         SearchRequest::BeaconAnomaly => state.beacon_anomaly(now),
@@ -3913,10 +3941,16 @@ mod tests {
         assert_eq!(state.next_due(), due);
     }
 
-    /// The names left of a set leave the ring back to back once the first is
-    /// answered; those beside them keep their places.
+    fn seek(state: &mut SearchEngineState, awaited: &[u32], rest: &[u32], now: Instant) {
+        let (awaited, rest) = (awaited.into(), rest.into());
+        handle_request(state, SearchRequest::Seek(Ask { awaited, rest }), now);
+    }
+
+    /// The names of a server that is back leave the ring for the first rung,
+    /// the awaited ones ahead, each round as soon as the last is answered;
+    /// those beside them keep their places.
     #[test]
-    fn sought_names_go_out_at_once_and_alone() {
+    fn sought_names_go_out_at_once_and_paced() {
         let t0 = Instant::now();
         let mut state = engine(t0);
         for cid in 0..200 {
@@ -3932,17 +3966,56 @@ mod tests {
         };
         let before = ring(&state);
         assert!(before.iter().all(|slot| matches!(slot, Slot::Bucket(_))));
-        state.seek((0..100).collect(), later);
-        assert_eq!(state.next_due(), Some(later));
-        let datagrams: Vec<Vec<u32>> = state
-            .expire_due(later)
-            .iter()
-            .map(|frame| searches(frame).1)
-            .collect();
-        let sizes: Vec<usize> = datagrams.iter().map(Vec::len).collect();
-        assert_eq!(sizes, [42, 42, 16]);
-        assert_eq!(datagrams.concat(), (0..100).collect::<Vec<_>>());
+        let cids: Vec<u32> = (0..100).collect();
+        seek(&mut state, &cids[90..], &cids[..90], later);
+        let mut rounds: Vec<Vec<u32>> = Vec::new();
+        while let Some(due) = state.next_due() {
+            assert!(due <= later);
+            let frames = state.expire_due(later);
+            rounds.push(frames.iter().flat_map(|frame| searches(frame).1).collect());
+            later = deadline_after(later, Duration::from_millis(1));
+            answer(&mut state, &frames, later);
+        }
+        let sizes: Vec<usize> = rounds.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [42, 58]);
+        assert_eq!(rounds.concat(), [&cids[90..], &cids[..90]].concat());
         assert!(ring(&state) == before);
+    }
+
+    /// Awaited names go ahead of a line of names nobody has, those of them in
+    /// it already too, in the order they are given.
+    #[test]
+    fn awaited_names_go_ahead_of_the_first_rungs_line() {
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        for cid in 0..200 {
+            schedule(&mut state, cid, SearchReason::Initial, t0);
+        }
+        assert_eq!(searches(&state.expire_due(t0)[0]).1[0], 0);
+        schedule(&mut state, 200, SearchReason::Link, t0);
+        schedule(&mut state, 201, SearchReason::Link, t0);
+        // 1 is sent, 150 is not.
+        seek(&mut state, &[200, 1, 150, 201], &[199], t0);
+        let due = state.next_due().unwrap();
+        let sent = searches(&state.expire_due(due)[0]).1;
+        assert_eq!(sent[..4], [200, 150, 201, 42]);
+    }
+
+    /// One that is asked again while it waits on the first rung keeps its
+    /// place, and a governed one stays governed.
+    #[test]
+    fn a_name_on_the_first_rung_or_governed_is_left_there() {
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        schedule(&mut state, 1, SearchReason::Initial, t0);
+        assert_eq!(state.expire_due(t0).len(), 1);
+        schedule(&mut state, 2, SearchReason::Link, t0);
+        schedule(&mut state, 3, SearchReason::Undialable, t0);
+        let slots = |state: &SearchEngineState| [1, 2, 3].map(|cid| state.pending[&cid].slot);
+        let before = slots(&state);
+        seek(&mut state, &[1, 3], &[2], t0);
+        seek(&mut state, &[], &[1, 2, 3], t0);
+        assert_eq!(slots(&state), before);
     }
 
     /// A name whose search may still be answered is not sent a second time.
@@ -3954,13 +4027,19 @@ mod tests {
         assert_eq!(searches(&state.expire_due(t0)[0]).1, [1]);
         let period = rung_period(0, &state.rtte, state.tick);
         let within = deadline_after(t0, period - Duration::from_millis(1));
-        state.seek(vec![1], within);
+        seek(&mut state, &[1], &[], within);
         assert!(state.expire_due(within).is_empty());
-        state.seek(vec![1], deadline_after(t0, period));
-        assert_eq!(
-            searches(&state.expire_due(deadline_after(t0, period))[0]).1,
-            [1]
-        );
+
+        // Sent from the second rung, it waits a round trip more.
+        let again = deadline_after(t0, period);
+        assert_eq!(searches(&state.expire_due(again)[0]).1, [1]);
+        let within = deadline_after(again, period / 2);
+        seek(&mut state, &[1], &[], within);
+        assert!(state.expire_due(within).is_empty());
+        let next = state.next_due().expect("it stays on a rung");
+        assert_eq!(next, deadline_after(within, 2 * period));
+        seek(&mut state, &[1], &[], deadline_after(again, period));
+        assert_eq!(state.next_due(), Some(deadline_after(again, period)));
     }
 
     /// Unanswered is said once, after the third search, and of a sought name
@@ -3971,7 +4050,7 @@ mod tests {
         let mut state = engine(t0);
         schedule(&mut state, 1, SearchReason::Link, t0);
         schedule(&mut state, 2, SearchReason::Link, t0);
-        state.seek(vec![1], t0);
+        seek(&mut state, &[1], &[2], t0);
         let mut sent = 0;
         let mut said = Vec::new();
         for _ in 0..12 {
@@ -3993,7 +4072,8 @@ mod tests {
         let rungs: Duration = (0..SOUGHT_RUNGS)
             .map(|rung| rung_period(rung, &state.rtte, state.tick))
             .sum();
-        assert_eq!(at, deadline_after(t0, rungs));
+        let first = deadline_after(t0, rung_period(0, &state.rtte, state.tick));
+        assert_eq!(at, deadline_after(first, rungs));
     }
 
     #[test]

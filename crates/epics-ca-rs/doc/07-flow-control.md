@@ -199,8 +199,8 @@ answered round doubles `frames_per_try` up to the
 congestion threshold, then raises it by `1 / frames_per_try` a round
 while below 64; any loss halves the threshold and restarts
 from one datagram (`EarlyRung::rate_last_round`). A burst of new
-channels, or of the ring's searches a beacon anomaly moves to the recall rung,
-is paced this way.
+channels, of the channels lost with one circuit, or of the ring's searches
+a beacon anomaly moves to the recall rung, is paced this way.
 
 A search still unanswered on the last rung at a tick moves to a fixed
 `N_SEARCH_BUCKETS = 30` ring that advances one bucket per tick, each

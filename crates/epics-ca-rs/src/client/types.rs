@@ -3411,9 +3411,9 @@ pub(crate) enum SearchRequest {
     },
     /// Cancel searching for a PV (channel dropped or connected).
     Cancel { cid: u32 },
-    /// The server of the set these channels belong to answers: those not
-    /// under way are asked at once.
-    Seek { cids: Vec<u32> },
+    /// The server of these channels answers: those not under way are asked
+    /// from the first rung on.
+    Seek(super::link_sets::Ask),
     /// A beacon anomaly, C `udpiiu::beaconAnomalyNotify`: one event for the
     /// whole engine (`SearchEngineState::beacon_anomaly`).
     #[cfg(ca_beacon_monitor)]
@@ -3487,8 +3487,8 @@ pub(crate) enum SearchResponse {
         server_addr: SocketAddr,
         set_up: ReplySetUp,
     },
-    /// Nobody answered for a sought channel on the first rungs. Its search
-    /// goes on.
+    /// Nobody answered for an awaited channel ([`super::link_sets::Ask`]) on
+    /// the first rungs. Its search goes on.
     Unanswered { cid: u32 },
     /// dispatched when a second SEARCH reply for the same cid
     /// names a different server (the libca

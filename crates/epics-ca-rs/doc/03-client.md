@@ -197,7 +197,8 @@ The search engine combines several layered policies:
    as they are below the ring's tick (`early_rung_count`). A longer
    round trip stretches no step past the last one's 4.096 s, or past
    one round trip where that is longer. So a name nothing answers is
-   searched every 4.1 s, or every round trip, for 16.4 s. Each
+   searched every 4.1 s, or every round trip, for 16.4 s, unless so
+   many are lost at once that they wait in a rung's line. Each
    rung keeps C's request and response lists: its expiry (`expire`)
    sends the waiting cids, and its next expiry moves a cid still
    unanswered one rung up (`climb_to`), or into the ring past the last
@@ -246,17 +247,24 @@ The search engine combines several layered policies:
    last early rung waits behind it. Once the
    server answers, the rung doubles its datagrams each round trip and
    sends the next round at once.
-5. **Disconnect governor** — a `Refused` or `Undialable` search waits in
+5. **Lost circuit** — the first answer for any channel lost with a
+   circuit puts the others lost with it back on the first rung
+   (`LinkSets::found` → `SearchRequest::Seek`), which paces them. The
+   group is the circuit that was lost, not the address that answers, and
+   its first answer uses it up. Those a CP/CPP link's set awaits go to
+   the head of the rung's line, ahead of names nobody may have. The others
+   on the first rung and governed ones keep their places.
+6. **Disconnect governor** — a `Refused` or `Undialable` search waits in
    `Slot::Governed`, in no rung or bucket, until the free-running
    `DISCONNECT_GOVERNOR_PERIOD` (10 s) tick puts it back on the first
    rung (`release_governed`), as C's `disconnectGovernorTimer` does. A
    governed search stays governed whatever re-schedules it.
-6. **Penalty box and breaker** — after a dial the server failed,
+7. **Penalty box and breaker** — after a dial the server failed,
    the server address is in penalty for `PENALTY_DURATION` (30 s);
    repeated failures trip its `CircuitBreakerRegistry` entry open with
    a doubling cooldown. `handle_search_response` ignores replies from a
    penalised or blocking server so the channel can find another one.
-7. **Datagram sequence number** — outgoing VERSION header carries
+8. **Datagram sequence number** — outgoing VERSION header carries
    `data_type = 1` (sequenceNoIsValid) plus `cid = seq_no`, which the
    server echoes. The echo times the round trip for the estimate above
    and tells a reply to the rung's last round (`count_reply`) from one to

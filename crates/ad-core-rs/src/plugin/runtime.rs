@@ -4913,18 +4913,14 @@ impl WorkerPool {
     }
 
     /// The next frame to come back, `None` when it was lost.
-    async fn back(&mut self) -> Option<DoneItem> {
-        match self.reports.recv().await {
-            Some(report) => {
-                self.out -= 1;
-                report
-            }
-            // Every thread is gone, and what is still queued with them.
-            None => {
-                self.out = 0;
-                None
-            }
-        }
+    fn back(&mut self) -> impl Future<Output = Option<DoneItem>> + '_ {
+        std::future::poll_fn(|cx| {
+            self.reports.poll_recv(cx).map(|report| {
+                // With every thread gone, so is what was queued for them.
+                self.out = report.as_ref().map_or(0, |_| self.out - 1);
+                report.flatten()
+            })
+        })
     }
 
     /// Close the queue and join every worker, C's `deleteCallbackThreads`

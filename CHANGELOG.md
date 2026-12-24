@@ -96,6 +96,7 @@ Command lines
 - CA server: `MdnsAnnouncer`, `CaServerBuilder::announce_mdns` and `announce_txt` are removed. `IntrospectionState` holds `stats: Arc<ServerStats>` in place of `clients_active`, `channels_active` and `peers`. `ServerStats` has a private field: start from `ServerStats::default()`.
 - Database: `ProcessVariable::set`, `set_with_origin`, `set_snapshot`, `set_snapshot_as`, `post_snapshot` and `post_property` return a `DbResult`, and its `value` is private; `PvDatabase::reopen_simple_pv` changes the type. `CommonFields::asl` is gone: use `FieldDesc::asl`. `FilteredMonitorEvent` gains `carried`.
 - Database: `ReadHook`, `ProcessVariable::read_snapshot` and `channel_io::get_read_snapshot` take the DBR type the client asked for.
+- Database: `RecordInstance::device` is a `DeviceSlot`, no longer an `Option<Box<dyn DeviceSupport>>`: write `here()` and `here_mut()` for `as_ref()` and `as_mut()`, `DeviceSlot::Here(dev)` for `Some(dev)`.
 - Database: `CommonText`'s `flnk`, `inp`, `out`, `tsel` and `sdis` are methods and only read, and `RecordInstance::install_link_cache` is removed: change a link with a put to its field. `DbLink::new` takes the field's `LinkFieldType`.
 - Database: `decode_json_string` and `decode_json_string_token` return bytes, and `json5::Value::String` and `LsLoad::Text` hold a `PvString`.
 - Database: `IocBuilder::build` opens every link, as `iocInit` does. A link set registered after it no longer serves a link the build refused: give it to `register_link_type`. `PvDatabase::initialize_link_locality` opens only links no build opened.
@@ -283,6 +284,8 @@ Command lines
 - Database: `dbc`, or removing the last breakpoint, right as a record stops at a breakpoint is no longer lost.
 - Events posted faster than their records process no longer take memory without limit: beyond the callback queue of a `PRIO` they are dropped with a message, as in C.
 - Database: `iocInit` no longer hangs for good when a driver or a callback processes a record with links while it runs.
+- iocsh: `dbpf`, `dbgf`, `dbtr`, `dbtgf` and `dbtpf` work while `iocInit` initializes the records, as in C: a StreamDevice `@init` with `exec "dbpf t 5"` failed its record. `dbLoadRecords` is refused from then on, as in C; the links it loaded were not locked together.
+- A record processed while its device support is initialized no longer stays active (`PACT` 1) until a restart. The process is refused with an error, a value put stays in the field, and the next process reaches the device.
 - A driver that interrupts as fast as its records process no longer stops all other records of that `PRIO`. The same holds for links, swait, sscan, scaler and the puts of sequencer programs.
 - iocsh: `callbackSetQueueSize`, `callbackParallelThreads` and `scanOnceSetQueueSize` take effect after a motor or Modbus port in `st.cmd` too; the first two were refused there and the third did nothing.
 - Database: a `TSEL` that names a record's `.TIME` through a CA link (a record on another IOC, or `CA`, `CP` or `CPP`) takes that record's time, and one that names a simple PV of the same IOC takes that PV's; neither ever did.

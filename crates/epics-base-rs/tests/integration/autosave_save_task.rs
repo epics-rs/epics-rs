@@ -165,7 +165,8 @@ async fn methods_due_in_one_pass_save_the_set_once() {
 
 /// A save that has fetched its values and waits for a file, until the
 /// returned sender is used or dropped: a FIFO stands where the `.savB` it
-/// checks first would be.
+/// checks and then copies would be. Its other end closes only once the copy
+/// is reading: an open that has just found the name would wait for ever.
 #[cfg(unix)]
 async fn save_held_at_its_backup(
     dir: &std::path::Path,
@@ -175,20 +176,24 @@ async fn save_held_at_its_backup(
     let fifo = dir.join("task.savB");
     let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-    let (opened_tx, opened) = tokio::sync::oneshot::channel();
+    // Both ways, so that neither open waits.
+    let mut both = std::fs::OpenOptions::new();
+    let mut end = both.read(true).write(true).open(&fifo).unwrap();
+    let (held_tx, held) = tokio::sync::oneshot::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
-        let writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
-        let _ = opened_tx.send(());
+        // More than a pipe takes, so this ends when the copy has read.
+        std::io::Write::write_all(&mut end, &[0; 4 << 20]).unwrap();
+        let _ = held_tx.send(());
         let _ = released.recv();
         std::fs::remove_file(&fifo).unwrap();
-        drop(writer);
+        drop(end);
     });
     let mut set = config(dir);
     set.backup.enable_savb = true;
     let mgr = Arc::new(AutosaveBuilder::new().add_set(set, method).build().await);
     drop(mgr.clone().start(db.clone()));
-    epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, opened)
+    epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, held)
         .await
         .expect("no save reached its .savB")
         .unwrap();

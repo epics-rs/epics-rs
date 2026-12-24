@@ -53,6 +53,7 @@ pub mod sync;
 pub mod task;
 pub mod taskwd;
 pub mod time;
+pub mod turn;
 pub mod version;
 pub mod worker_pool;
 

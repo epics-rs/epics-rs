@@ -21,7 +21,7 @@
 //! `PvDatabase::setup_external_link_opens` is that pass. It enumerates link
 //! fields through `record_link_fields` — the same single owner
 //! `setup_cp_links` uses — and stages each external link through
-//! `stage_external_link_open_by_name`, i.e. the same `LinkPutQueue` owner
+//! `stage_external_link_open`, i.e. the same `LinkPutQueue` owner
 //! that consumes `connect_link`. Nothing here opens a channel inline.
 
 use std::collections::HashMap;
@@ -160,7 +160,7 @@ async fn non_cp_external_inp_link_is_opened_at_init_not_on_first_scan() {
     db.register_link_set("ca", lset.clone()).await;
     db.process_cp_links_on_connect().await;
 
-    // No `CP` / `CPP` modifier — `setup_cp_links` ignores this link entirely.
+    // No `CP` / `CPP` modifier: a link with no CP edge.
     add_ai(&db, "AI_PLAIN", "REMOTE:IN CA").await;
 
     let staged = db.setup_external_link_opens().await;
@@ -290,8 +290,7 @@ async fn plain_non_local_db_link_converts_and_opens_at_init() {
     db.register_link_set("ca", lset.clone()).await;
     db.process_cp_links_on_connect().await;
 
-    // No modifier at all — `setup_cp_links` never looked at this link, and
-    // pre-fix nothing else converted or opened it either.
+    // No modifier at all.
     add_ai(&db, "AI_NONLOCAL", "OTHER:PV").await;
 
     assert_eq!(
@@ -578,14 +577,11 @@ async fn forward_link_never_registers_a_cp_holder() {
     );
 }
 
-/// Boundary — the CP path is not double-staged. `setup_cp_links` already
-/// warms external CP/CPP links, and this pass re-visits the same fields.
-/// Both derive the queue key from the same boundary name, and `stage_open`
-/// is once-per-key and terminal (`link_put_queue.rs:395-410`), so the link
-/// is connected exactly once: C stages one `CA_CONNECT` per link and libca
-/// owns every retry from then on.
+/// Boundary — a caller that runs `setup_cp_links` alone has its CP link
+/// opened, and a caller that runs both passes has it opened once: C stages
+/// one `CA_CONNECT` per link and libca owns every retry from then on.
 #[epics_macros_rs::epics_test]
-async fn external_cp_link_already_warmed_is_not_staged_again() {
+async fn an_external_cp_link_is_opened_by_the_cp_pass_and_once() {
     let reads = Arc::new(AtomicUsize::new(0));
     let lset = CountingLset::new(&reads);
     let db = PvDatabase::new();
@@ -595,16 +591,13 @@ async fn external_cp_link_already_warmed_is_not_staged_again() {
 
     add_ai(&db, "AI_CP", "REMOTE:CP CP").await;
 
-    db.setup_cp_links().await; // warms it through resolve_external_pv
-    let staged = db.setup_external_link_opens().await;
-    assert_eq!(
-        staged, 0,
-        "the CP pass already staged this link's open; the init pass must not \
-         stage a second one"
-    );
+    db.setup_cp_links().await;
     db.process_cp_links_on_connect().await;
     db.sync_external_link_puts().await;
+    assert_eq!(lset.opened_names(), ["REMOTE:CP"], "the CP pass alone");
 
+    assert_eq!(db.setup_external_link_opens().await, 0, "staged already");
+    db.sync_external_link_puts().await;
     assert_eq!(
         lset.opened_names(),
         vec!["REMOTE:CP".to_string()],

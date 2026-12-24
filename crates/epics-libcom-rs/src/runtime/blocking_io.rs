@@ -125,6 +125,7 @@ use tracing::debug;
 use crate::runtime::offload::{MAX_OFFLOAD_WORKERS, OffloadPool};
 use crate::runtime::task::{StackSizeClass, ThreadPriority, block_on_sync};
 use crate::runtime::time::deadline_from_now;
+use crate::runtime::turn;
 use crate::runtime::worker_pool::{Job, SetLease, Worker, WorkerPool, WorkerRole};
 
 /// One blocking read, sized to match the frame readers that consume it so the
@@ -433,35 +434,37 @@ impl tokio::io::AsyncRead for ChannelReader {
             return Poll::Ready(Ok(()));
         }
         let me = &mut *self;
-        loop {
-            if me.pos < me.cur.len() {
-                let n = (me.cur.len() - me.pos).min(buf.remaining());
-                buf.put_slice(&me.cur[me.pos..me.pos + n]);
-                me.pos += n;
-                if me.pos == me.cur.len() {
-                    me.cur.clear();
-                    me.pos = 0;
-                }
-                return Poll::Ready(Ok(()));
-            }
-            match me.rx.poll_recv(cx) {
-                Poll::Ready(Some(chunk)) => {
-                    // An empty chunk is not an EOF marker; skip it rather than
-                    // letting it read as one.
-                    if chunk.is_empty() {
-                        continue;
+        turn::poll(cx, |cx| {
+            loop {
+                if me.pos < me.cur.len() {
+                    let n = (me.cur.len() - me.pos).min(buf.remaining());
+                    buf.put_slice(&me.cur[me.pos..me.pos + n]);
+                    me.pos += n;
+                    if me.pos == me.cur.len() {
+                        me.cur.clear();
+                        me.pos = 0;
                     }
-                    me.cur = chunk;
-                    me.pos = 0;
+                    return Poll::Ready(Ok(()));
                 }
-                // Every sender gone = the reader thread ended (EOF, read error,
-                // or RCVTIMEO). Zero bytes filled is what a frame reader turns
-                // into its own peer-closed error — the existing hosted EOF
-                // path, unchanged.
-                Poll::Ready(None) => return Poll::Ready(Ok(())),
-                Poll::Pending => return Poll::Pending,
+                match me.rx.poll_recv(cx) {
+                    Poll::Ready(Some(chunk)) => {
+                        // An empty chunk is not an EOF marker; skip it rather than
+                        // letting it read as one.
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        me.cur = chunk;
+                        me.pos = 0;
+                    }
+                    // Every sender gone = the reader thread ended (EOF, read error,
+                    // or RCVTIMEO). Zero bytes filled is what a frame reader turns
+                    // into its own peer-closed error — the existing hosted EOF
+                    // path, unchanged.
+                    Poll::Ready(None) => return Poll::Ready(Ok(())),
+                    Poll::Pending => return Poll::Pending,
+                }
             }
-        }
+        })
     }
 }
 
@@ -745,21 +748,24 @@ impl tokio::io::AsyncWrite for ChannelWriter {
         let Some(tx) = self.tx.upgrade() else {
             return Poll::Ready(Err(write_closed()));
         };
-        // Register interest BEFORE trying, so a take that happens between the
-        // try and the return cannot be missed: either `try_reserve` sees the
-        // room that take created, or the take's `wake()` finds this waker.
-        self.room.park(cx);
-        match tx.try_reserve() {
-            Ok(room) => {
-                // Equal pieces: a last one of a few bytes would cost a whole
-                // hand-over to the pump.
-                let taken = buf.len().div_ceil(buf.len().div_ceil(WRITE_PIECE));
-                room.send(buf[..taken].to_vec());
-                Poll::Ready(Ok(taken))
+        turn::poll(cx, |cx| {
+            // Register interest BEFORE trying, so a take that happens between
+            // the try and the return cannot be missed: either `try_reserve`
+            // sees the room that take created, or the take's `wake()` finds
+            // this waker.
+            self.room.park(cx);
+            match tx.try_reserve() {
+                Ok(room) => {
+                    // Equal pieces: a last one of a few bytes would cost a
+                    // whole hand-over to the pump.
+                    let taken = buf.len().div_ceil(buf.len().div_ceil(WRITE_PIECE));
+                    room.send(buf[..taken].to_vec());
+                    Poll::Ready(Ok(taken))
+                }
+                Err(mpsc::error::TrySendError::Full(())) => Poll::Pending,
+                Err(mpsc::error::TrySendError::Closed(())) => Poll::Ready(Err(write_closed())),
             }
-            Err(mpsc::error::TrySendError::Full(())) => Poll::Pending,
-            Err(mpsc::error::TrySendError::Closed(())) => Poll::Ready(Err(write_closed())),
-        }
+        })
         // `tx` drops here. Nothing in this adapter holds a strong sender across
         // a suspension, which is what makes the gate's decisive.
     }
@@ -1761,6 +1767,40 @@ mod tests {
             writer.write_all(b"after").await.is_err(),
             "writing to a closed channel must be an error, not a silent drop"
         );
+    }
+
+    #[test]
+    fn an_adapter_that_is_always_ready_does_not_keep_its_worker() {
+        use crate::runtime::turn::{UNITS, tests::done_when_the_next_task_runs};
+        use std::sync::atomic::Ordering;
+        const WORK: usize = 5 * UNITS as usize;
+
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(1);
+        tx.try_send(vec![7; WORK]).expect("room");
+        let mut reader = ChannelReader::new(rx);
+        let read = done_when_the_next_task_runs(|done| async move {
+            for _ in 0..WORK {
+                reader.read_exact(&mut [0]).await.expect("read");
+                done.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(read, UNITS as usize, "reads");
+
+        let (tx, _rx) = mpsc::channel::<Vec<u8>>(WORK);
+        let mut writer = ChannelWriter {
+            tx: tx.downgrade(),
+            gate: FrameGate::new(tx),
+            room: Arc::new(WriteRoom::default()),
+            stall: SendStallOwner::Pump,
+            end: PumpEnd::Awaited(oneshot::channel().1),
+        };
+        let written = done_when_the_next_task_runs(|done| async move {
+            for _ in 0..WORK {
+                writer.write_all(b"frame").await.expect("queued");
+                done.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(written, UNITS as usize, "writes");
     }
 
     // ── the deadline loop ───────────────────────────────────────────────

@@ -23,6 +23,7 @@ use ad_core_rs::plugin::runtime::{
 };
 use asyn_rs::port::InterfaceMask;
 use asyn_rs::port::PortDriverBase;
+use asyn_rs::request::{AsOf, ParamWrites};
 use asyn_rs::trace::TraceMask;
 use epics_libcom_rs::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority};
 use parking_lot::Mutex;
@@ -1966,11 +1967,12 @@ impl Hdf5Writer {
 
     /// Hold [`FileOpen`], then read the settings the file opens with, so a
     /// write the port checks after the claim cannot land between the read
-    /// and the close.
-    fn claim(&mut self) -> FileClaim {
+    /// and the close. The date is the read's.
+    fn claim(&mut self) -> (FileClaim, AsOf) {
         let claim = self.file_open.claim();
+        let queued = self.open_posts.lock();
         self.cfg = self.settings().get(Hdf5Settings::clone);
-        claim
+        (claim, queued.writes.as_of())
     }
 
     /// The params C `configureCompression` sets, which `openFile` runs for
@@ -1984,14 +1986,12 @@ impl Hdf5Writer {
             .as_ref()
             .map_or(array.data().data_type(), |c| c.original_data_type);
         posts.extend(self.cfg.overridden(&posts).nbit_readback(data_type));
+        let mut configured = self.open_posts.lock();
         if !posts.is_empty() {
             self.cfg.apply(&posts);
             self.settings().update(|s| s.apply(&posts));
         }
-        let mut configured = self.open_posts.lock();
-        configured
-            .posts
-            .extend(posts.into_iter().map(|(p, v)| OpenPost::Compression(p, v)));
+        configured.push(posts.into_iter().map(|(p, v)| OpenPost::Compression(p, v)));
         if self.cfg.compression_type == COMPRESS_JPEG
             && Hdf5Settings::jpeg_geometry(array).is_none()
         {
@@ -2032,23 +2032,32 @@ impl Hdf5Writer {
             for (dim, &v) in sizes.iter().enumerate() {
                 s.set_chunk_size(dim, v as usize);
             }
-            s.set_n_frames_chunks(frames_chunks);
+            if self.multi_frame {
+                s.set_n_frames_chunks(frames_chunks);
+            }
         };
         set(&mut self.cfg);
         // flushNthFrame is taken while the file is open, so the raise is
         // decided against the store, as C reads, compares and sets it under
         // one lock (NDFileHDF5.cpp:3278-3284).
         let mut raised = None;
+        let mut configured = self.open_posts.lock();
         self.settings().update(|s| {
             set(s);
-            if s.flush_nth_frame < frames_chunks {
-                s.set_flush_nth_frame(frames_chunks);
-                raised = Some(frames_chunks);
+            let least = s.chunk.n_frames_chunks;
+            if s.flush_nth_frame < least {
+                s.set_flush_nth_frame(least);
+                raised = Some(least);
             }
             self.cfg.flush_nth_frame = s.flush_nth_frame;
         });
         posts.extend(raised.map(|v| OpenPost::FlushNthFrame(v as i32)));
-        self.open_posts.lock().posts.extend(posts);
+        configured.push(posts);
+    }
+
+    /// The date of the writer's lock section running now.
+    fn as_of(&self) -> AsOf {
+        self.open_posts.lock().writes.as_of()
     }
 
     pub fn set_dataset_name(&mut self, name: &str) {
@@ -3081,10 +3090,7 @@ impl Hdf5Writer {
             perf,
             shape,
         });
-        self.open_posts
-            .lock()
-            .posts
-            .push(OpenPost::SwmrRunning(true));
+        self.open_posts.lock().push([OpenPost::SwmrRunning(true)]);
         Ok(())
     }
 
@@ -4531,7 +4537,7 @@ impl Hdf5Writer {
             w.handle = None;
             w.current_path = None;
             if was_open {
-                w.open_posts.lock().posts.push(OpenPost::SwmrRunning(false));
+                w.open_posts.lock().push([OpenPost::SwmrRunning(false)]);
             }
         });
         ending.run(|w| {
@@ -5564,16 +5570,12 @@ impl NDFileWriter for Hdf5Writer {
     fn open_file(&mut self, path: &Path, mode: NDFileOpenMode, array: &NDArray) -> ADResult<()> {
         // C resets the flush counter and verifies the layout before it
         // returns for any refusal (:185-217); a refused layout creates no file.
-        let claim = self.claim();
+        let (claim, at) = self.claim();
         self.swmr_cb_counter = 0;
         let layout = verify_layout(&self.cfg.layout_spec);
-        self.open_posts.lock().posts.extend([
-            OpenPost::SwmrCbCounter(0),
-            match layout {
-                Ok(msg) => OpenPost::Layout(true, msg),
-                Err(fault) => OpenPost::Layout(false, fault.message()),
-            },
-        ]);
+        self.open_posts
+            .lock()
+            .push_at(&at, [OpenPost::SwmrCbCounter(0), OpenPost::layout(&layout)]);
         // A negative capture count is refused ahead of the layout's own
         // line (:205-211).
         let mut lines: Vec<String> = (self.num_capture < 0)
@@ -5791,13 +5793,59 @@ fn verify_layout(spec: &str) -> Result<&'static str, LayoutFault> {
         .map_err(|_| LayoutFault::ParserError)
 }
 
+/// The lines the writer printed, as C's `asynPrint` at its mask.
+type Lines = Vec<(TraceMask, String)>;
+
 /// What C `openFile` sets and prints for one open, held for the port: the
 /// params it posts and its `ASYN_TRACE_ERROR` lines.
 #[derive(Debug, Default)]
 struct OpenPosts {
-    posts: Vec<OpenPost>,
-    /// The lines the writer printed, as C's `asynPrint` at its mask.
-    lines: Vec<(TraceMask, String)>,
+    /// The controller's, so a put's sets and the file's have one order.
+    writes: Arc<ParamWrites>,
+    /// A setting is stored with this lock held, by the open that overrides it
+    /// and by a put, so the param keeps what the setting does; what follows
+    /// from a setting has the date of its read.
+    posts: Vec<(AsOf, OpenPost)>,
+    lines: Lines,
+    /// While set, only the running put takes `posts`.
+    put: bool,
+}
+
+impl OpenPosts {
+    fn push(&mut self, posts: impl IntoIterator<Item = OpenPost>) {
+        self.push_at(&self.writes.as_of(), posts);
+    }
+
+    fn push_at(&mut self, at: &AsOf, posts: impl IntoIterator<Item = OpenPost>) {
+        self.posts
+            .extend(posts.into_iter().map(|post| (at.clone(), post)));
+    }
+}
+
+/// A running put's hold on [`OpenPosts`].
+struct PutPosts<'a>(&'a Mutex<OpenPosts>);
+
+impl<'a> PutPosts<'a> {
+    fn begin(posts: &'a Mutex<OpenPosts>) -> Self {
+        posts.lock().put = true;
+        Self(posts)
+    }
+
+    fn end(self) -> (Vec<(AsOf, OpenPost)>, Lines) {
+        let mut queued = self.0.lock();
+        // With the posts, or a frame ending in between would leave its own.
+        queued.put = false;
+        (
+            std::mem::take(&mut queued.posts),
+            std::mem::take(&mut queued.lines),
+        )
+    }
+}
+
+impl Drop for PutPosts<'_> {
+    fn drop(&mut self) {
+        self.0.lock().put = false;
+    }
 }
 
 /// `made`, or `None` once `line` has printed why: C's rule for what a file
@@ -5907,6 +5955,27 @@ enum OpenPost {
     SwmrRunning(bool),
 }
 
+impl OpenPost {
+    fn layout(verified: &Result<&'static str, LayoutFault>) -> Self {
+        match verified {
+            Ok(msg) => Self::Layout(true, msg),
+            Err(fault) => Self::Layout(false, fault.message()),
+        }
+    }
+}
+
+/// The file's flush count, which frames and the flush thread both post, and
+/// the 0 of the request served.
+fn flush_sets(w: &Hdf5Writer, counter: Option<usize>, request: Option<usize>) -> Vec<ParamUpdate> {
+    let at = w.as_of();
+    at.record_write(counter.map(|reason| (reason, 0)));
+    let count = w.swmr_cb_counter as i32;
+    let sets = [(counter, count), (request, 0)]
+        .into_iter()
+        .filter_map(|(reason, v)| Some(ParamUpdate::int32(reason?, v)));
+    std::iter::once(ParamUpdate::AsOf(at)).chain(sets).collect()
+}
+
 /// HDF5 file processor wrapping `FilePluginController<Hdf5Writer>`.
 pub struct Hdf5FileProcessor {
     ctrl: Mutex<FilePluginController<Hdf5Writer>>,
@@ -5926,47 +5995,74 @@ pub struct Hdf5FileProcessor {
 }
 
 impl Hdf5FileProcessor {
-    /// The params the writer's opens set, posted as C's `setIntegerParam`
-    /// in `openFile` posts them.
-    fn open_updates(&self) -> Vec<ParamUpdate> {
+    /// The params a post of the writer's sets, as C's `setIntegerParam` in
+    /// `openFile` does.
+    fn updates(&self, post: OpenPost) -> impl Iterator<Item = ParamUpdate> {
         let p = &self.hdf5_params;
-        let posts = std::mem::take(&mut self.open_posts.lock().posts);
-        posts
-            .into_iter()
-            .flat_map(|post| {
-                let int = |idx: Option<usize>, v: i32| idx.map(|i| ParamUpdate::int32(i, v));
-                match post {
-                    OpenPost::SwmrCbCounter(v) => [int(p.swmr_cb_counter, v), None],
-                    OpenPost::Layout(valid, msg) => [
-                        int(p.layout_valid, valid as i32),
-                        p.layout_error_msg
-                            .map(|i| ParamUpdate::octet(i, msg.to_owned())),
-                    ],
-                    OpenPost::Compression(param, v) => {
-                        let idx = match param {
-                            CompressionParam::Type => p.compression_type,
-                            CompressionParam::ZLevel => p.z_compress_level,
-                            CompressionParam::BloscLevel => p.blosc_compress_level,
-                            CompressionParam::BloscShuffle => p.blosc_shuffle_type,
-                            CompressionParam::BloscCompressor => p.blosc_compressor,
-                            CompressionParam::NbitOffset => p.nbit_offset,
-                            CompressionParam::NbitPrecision => p.nbit_precision,
-                        };
-                        [int(idx, v), None]
-                    }
-                    OpenPost::ChunkSize(dim, v) => [int(p.chunk_size[dim], v), None],
-                    OpenPost::NFramesChunks(v) => [int(p.n_frames_chunks, v), None],
-                    OpenPost::FlushNthFrame(v) => [int(p.flush_nth_frame, v), None],
-                    OpenPost::SwmrRunning(on) => [int(p.swmr_running, on as i32), None],
-                }
-            })
-            .flatten()
-            .collect()
+        let int = |idx: Option<usize>, v: i32| idx.map(|i| ParamUpdate::int32(i, v));
+        match post {
+            OpenPost::SwmrCbCounter(v) => [int(p.swmr_cb_counter, v), None],
+            OpenPost::Layout(valid, msg) => [
+                int(p.layout_valid, valid as i32),
+                p.layout_error_msg
+                    .map(|i| ParamUpdate::octet(i, msg.to_owned())),
+            ],
+            OpenPost::Compression(param, v) => {
+                let idx = match param {
+                    CompressionParam::Type => p.compression_type,
+                    CompressionParam::ZLevel => p.z_compress_level,
+                    CompressionParam::BloscLevel => p.blosc_compress_level,
+                    CompressionParam::BloscShuffle => p.blosc_shuffle_type,
+                    CompressionParam::BloscCompressor => p.blosc_compressor,
+                    CompressionParam::NbitOffset => p.nbit_offset,
+                    CompressionParam::NbitPrecision => p.nbit_precision,
+                };
+                [int(idx, v), None]
+            }
+            OpenPost::ChunkSize(dim, v) => [int(p.chunk_size[dim], v), None],
+            OpenPost::NFramesChunks(v) => [int(p.n_frames_chunks, v), None],
+            OpenPost::FlushNthFrame(v) => [int(p.flush_nth_frame, v), None],
+            OpenPost::SwmrRunning(on) => [int(p.swmr_running, on as i32), None],
+        }
+        .into_iter()
+        .flatten()
     }
 
-    /// The lines the writer printed, as C's `asynPrint`.
-    fn writer_trace(&self) -> Vec<(TraceMask, String)> {
-        std::mem::take(&mut self.open_posts.lock().lines)
+    /// What a frame prints for the writer, and posts unless a put runs.
+    fn frame_posts(&self) -> (Vec<(AsOf, OpenPost)>, Lines) {
+        let mut queued = self.open_posts.lock();
+        let posts = if queued.put {
+            Vec::new()
+        } else {
+            std::mem::take(&mut queued.posts)
+        };
+        (posts, std::mem::take(&mut queued.lines))
+    }
+
+    /// The sets of the writer's posts, dated and recorded, but for those of a
+    /// param a put has set since.
+    fn file_sets(&self, posts: Vec<(AsOf, OpenPost)>) -> Vec<ParamUpdate> {
+        let mut sets = Vec::new();
+        for (at, post) in posts {
+            sets.push(ParamUpdate::AsOf(at.clone()));
+            sets.extend(self.updates(post).filter(|set| {
+                let param = set.param();
+                let stands = param.is_some_and(|(reason, addr)| at.stands(reason, addr));
+                if stands {
+                    at.record_write(param);
+                }
+                stands
+            }));
+        }
+        sets
+    }
+
+    /// The write's outcome with what the writer posted and printed until now.
+    fn end_put<T>(&self, put: PutPosts<'_>, out: WriteOutcome<T>) -> WriteOutcome<T> {
+        let (posts, lines) = put.end();
+        let mut out = out.set_updates(self.file_sets(posts));
+        out.trace.splice(0..0, lines);
+        out
     }
 
     pub fn new() -> Self {
@@ -5975,6 +6071,7 @@ impl Hdf5FileProcessor {
         let open_posts = writer.open_posts();
         let file_open = writer.file_open.clone();
         let ctrl = FilePluginController::new(writer);
+        open_posts.lock().writes = ctrl.file_base.param_writes();
         Self {
             settings,
             open_posts,
@@ -6008,17 +6105,13 @@ impl Hdf5FileProcessor {
                     let Some(writer) = writer.upgrade() else {
                         continue;
                     };
-                    let count = {
+                    let sets = {
                         let mut w = writer.lock();
                         w.flush_swmr();
-                        w.swmr_cb_counter as i32
+                        flush_sets(&w, counter, request)
                     };
                     drop(writer);
-                    let updates = [(counter, count), (request, 0)]
-                        .into_iter()
-                        .filter_map(|(reason, v)| Some(ParamUpdate::int32(reason?, v)))
-                        .collect();
-                    PortPost::of(attributes.as_ref()).post(updates);
+                    PortPost::of(attributes.as_ref()).post(sets);
                 }
             });
             wake
@@ -6167,53 +6260,61 @@ impl Hdf5FileProcessor {
         raw: &[u8],
         verdict: WriteVerdict<Vec<u8>>,
         _params: &asyn_rs::port::PortDriverBase,
-    ) -> WriteOutcome<Vec<u8>> {
+    ) -> (WriteOutcome<Vec<u8>>, Option<OpenPost>) {
         let text = String::from_utf8_lossy(raw);
         let value: &str = &text;
         let refused =
             || format!("NDFileHDF5:writeOctet: status=3, function={reason}, value={value}");
         if Some(reason) != self.hdf5_params.layout_filename {
             // NDPluginFile's failure carries the same errorMessage (:2111).
-            return match verdict {
+            let verdict = match verdict {
                 WriteVerdict::Refuse { keep, .. } => WriteVerdict::Refuse {
                     keep,
                     message: refused(),
                 },
                 accepted => accepted,
-            }
-            .into();
-        }
-        let p = &self.hdf5_params;
-        let verified = |out: WriteOutcome<Vec<u8>>, valid: bool, msg: &str| {
-            let out = match p.layout_valid {
-                Some(i) => out.set_int32(i, 0, valid as i32),
-                None => out,
             };
-            match p.layout_error_msg {
-                Some(i) => out.set_octet(i, 0, msg),
-                None => out,
-            }
-        };
-        let fault = match verify_layout(value) {
-            Ok(msg) => return verified(verdict.into(), true, msg),
-            Err(fault) => fault,
-        };
-        verified(
-            WriteOutcome::from(WriteVerdict::Refuse {
+            return (verdict.into(), None);
+        }
+        let verified = verify_layout(value);
+        let layout = OpenPost::layout(&verified);
+        let out = match verified {
+            Ok(_) => verdict.into(),
+            Err(fault) => WriteOutcome::from(WriteVerdict::Refuse {
                 keep: raw.to_vec(),
                 message: refused(),
-            }),
-            false,
-            fault.message(),
-        )
-        .print(TraceMask::ERROR, fault.line())
+            })
+            .print(TraceMask::ERROR, fault.line()),
+        };
+        (out, Some(layout))
     }
 
     /// The writer half of C `NDFileHDF5::writeInt32`/`writeFloat64`/
     /// `writeOctet`: the kept value reaches the writer inside the write, so
     /// a Capture or WriteFile written after it opens the file with it.
-    fn store(&self, reason: usize, value: &ParamChangeValue, params: &PortDriverBase) {
-        let mut ctrl = self.ctrl.lock();
+    /// `layout` is the verdict on a new XMLFileName.
+    fn store(
+        &self,
+        ctrl: &mut FilePluginController<Hdf5Writer>,
+        reason: usize,
+        value: &ParamChangeValue,
+        layout: Option<OpenPost>,
+        params: &PortDriverBase,
+    ) {
+        let mut queued = self.open_posts.lock();
+        self.store_setting(ctrl, reason, value, params);
+        let at = queued.writes.as_of();
+        at.record_write([(reason, 0)]);
+        queued.push_at(&at, layout);
+    }
+
+    fn store_setting(
+        &self,
+        ctrl: &mut FilePluginController<Hdf5Writer>,
+        reason: usize,
+        value: &ParamChangeValue,
+        params: &PortDriverBase,
+    ) {
         // -- compression params --
         if Some(reason) == self.hdf5_params.compression_type {
             self.settings
@@ -6305,14 +6406,14 @@ impl Hdf5FileProcessor {
         if Some(reason) == self.hdf5_params.n_extra_dims {
             self.settings
                 .update(|s| s.set_n_extra_dims(value.as_i32().max(0) as usize));
-            self.calc_num_frames(&mut ctrl);
+            self.calc_num_frames(ctrl);
             return;
         }
         for i in 0..MAX_EXTRA_DIMS {
             if Some(reason) == self.hdf5_params.extra_dim_size[i] {
                 self.settings
                     .update(|s| s.set_extra_dim_size(i, value.as_i32().max(1) as usize));
-                self.calc_num_frames(&mut ctrl);
+                self.calc_num_frames(ctrl);
                 return;
             }
             if Some(reason) == self.hdf5_params.extra_dim_name[i] {
@@ -6578,8 +6679,9 @@ const POS_INDEX_PARAMS: [&str; MAX_EXTRA_DIMS] = [
 impl FileEnd for Hdf5FileProcessor {
     fn end_file(&self, post: &mut dyn ParamPost) -> ProcessResult {
         let mut result = self.ctrl.end_file(post);
-        result.param_updates.extend(self.open_updates());
-        result.trace.splice(0..0, self.writer_trace());
+        let (posts, lines) = self.frame_posts();
+        result.param_updates.extend(self.file_sets(posts));
+        result.trace.splice(0..0, lines);
         result
     }
 }
@@ -6595,33 +6697,29 @@ impl NDPluginProcess for Hdf5FileProcessor {
         let mut post = PortPost::of(self.attributes.as_ref());
         let mut ctrl = self.ctrl.lock();
         let mut result = ctrl.process_array(array, &mut post);
-        result.param_updates.extend(self.open_updates());
+        let (posts, lines) = self.frame_posts();
+        result.param_updates.extend(self.file_sets(posts));
         // Printed in openFile and closeFile, ahead of anything the write
         // reports.
-        result.trace.splice(0..0, self.writer_trace());
-        let is_swmr = ctrl.writer.lock().is_swmr_active();
+        result.trace.splice(0..0, lines);
 
-        // SWMR callback counter
-        if is_swmr {
-            if let Some(idx) = self.hdf5_params.swmr_cb_counter {
-                result.param_updates.push(ParamUpdate::int32(
-                    idx,
-                    ctrl.writer.lock().swmr_cb_counter as i32,
-                ));
-            }
-        }
-
-        // Performance stats. One snapshot under one lock: the writer mutex is
-        // not reentrant, so a second `writer.lock()` inside the same statement
-        // (its first guard still live as a temporary) deadlocks this thread
-        // against itself — and, as it holds `ctrl`, the whole port with it.
-        let perf = {
+        // One snapshot under one lock: the writer mutex is not reentrant, so
+        // a second `writer.lock()` inside the same statement (its first guard
+        // still live as a temporary) deadlocks this thread against itself —
+        // and, as it holds `ctrl`, the whole port with it.
+        let (flushed, perf) = {
             let w = ctrl.writer.lock();
-            w.cfg
-                .store_performance
-                .then(|| (w.total_runtime, w.total_bytes))
+            (
+                w.is_swmr_active()
+                    .then(|| flush_sets(&w, self.hdf5_params.swmr_cb_counter, None)),
+                w.cfg
+                    .store_performance
+                    .then(|| (w.as_of(), w.total_runtime, w.total_bytes)),
+            )
         };
-        if let Some((total_runtime, total_bytes)) = perf {
+        result.param_updates.extend(flushed.into_iter().flatten());
+        if let Some((at, total_runtime, total_bytes)) = perf {
+            result.param_updates.push(ParamUpdate::AsOf(at));
             if let Some(idx) = self.hdf5_params.total_runtime {
                 result
                     .param_updates
@@ -6812,22 +6910,22 @@ impl NDPluginProcess for Hdf5FileProcessor {
         verdict: WriteVerdict<i32>,
         params: &mut WritePort<'_>,
     ) -> WriteOutcome<i32> {
-        let out = match self.check_int32(reason, addr, value, params) {
+        let put = PutPosts::begin(&self.open_posts);
+        let checked = self.check_int32(reason, addr, value, params);
+        // Held on to `store`, which dates the write anew: no frame's set may
+        // come between.
+        let mut ctrl = self.ctrl.lock();
+        let mut out = match checked {
             Some(out) => out,
-            None => self
-                .ctrl
-                .lock()
-                .validate_int32(reason, value, verdict, params),
+            None => ctrl.validate_int32(reason, value, verdict, params),
         };
-        let mut out = out.set_updates(self.open_updates());
-        out.trace.splice(0..0, self.writer_trace());
-        if out.settled {
-            return out;
+        if !out.settled {
+            let kept = out.verdict.kept();
+            out = ctrl.store_int32(reason, out);
+            let kept = ParamChangeValue::Int32(kept);
+            self.store(&mut ctrl, reason, &kept, None, params);
         }
-        let kept = out.verdict.kept();
-        let out = self.ctrl.lock().store_int32(reason, out);
-        self.store(reason, &ParamChangeValue::Int32(kept), params);
-        out
+        self.end_put(put, out)
     }
 
     fn validate_float64(
@@ -6838,7 +6936,8 @@ impl NDPluginProcess for Hdf5FileProcessor {
         verdict: WriteVerdict<f64>,
         params: &PortDriverBase,
     ) -> WriteOutcome<f64> {
-        self.store(reason, &ParamChangeValue::Float64(verdict.kept()), params);
+        let kept = ParamChangeValue::Float64(verdict.kept());
+        self.store(&mut self.ctrl.lock(), reason, &kept, None, params);
         verdict.into()
     }
 
@@ -6850,14 +6949,17 @@ impl NDPluginProcess for Hdf5FileProcessor {
         verdict: WriteVerdict<Vec<u8>>,
         params: &PortDriverBase,
     ) -> WriteOutcome<Vec<u8>> {
-        let out = self.check_octet(reason, addr, value, verdict, params);
+        let put = PutPosts::begin(&self.open_posts);
+        let (out, layout) = self.check_octet(reason, addr, value, verdict, params);
         if !out.settled {
             let kept = out.verdict.kept();
-            self.ctrl.lock().store_octet(reason, &kept);
+            let mut ctrl = self.ctrl.lock();
+            ctrl.store_octet(reason, &kept);
             let text = String::from_utf8_lossy(&kept).into_owned();
-            self.store(reason, &ParamChangeValue::Octet(text), params);
+            let text = ParamChangeValue::Octet(text);
+            self.store(&mut ctrl, reason, &text, layout, params);
         }
-        out
+        self.end_put(put, out)
     }
 
     fn on_param_change(&self, reason: usize, params: &PluginParamSnapshot) -> ParamChangeResult {
@@ -7183,6 +7285,11 @@ mod tests {
 
     fn idx(base: &asyn_rs::port::PortDriverBase, name: &str) -> usize {
         base.find_param(name).unwrap()
+    }
+
+    fn posted(w: &Hdf5Writer) -> Vec<OpenPost> {
+        let queued = w.open_posts.lock();
+        queued.posts.iter().map(|(_, post)| *post).collect()
     }
 
     /// `load_layout` over the settings an open reads.
@@ -7965,7 +8072,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            writer.open_posts.lock().posts,
+            posted(&writer),
             [
                 OpenPost::SwmrCbCounter(0),
                 OpenPost::Layout(true, "Default layout selected"),
@@ -8014,7 +8121,7 @@ mod tests {
             &at(0),
         )
         .unwrap();
-        let last = |w: &Hdf5Writer| w.open_posts.lock().posts.last().copied();
+        let last = |w: &Hdf5Writer| posted(w).last().copied();
         assert_eq!(last(&w), Some(OpenPost::SwmrRunning(true)));
         assert!(w.write_file(&Arc::new(at(5))).unwrap_err().is_aborted());
         assert_eq!(last(&w), Some(OpenPost::SwmrRunning(false)));
@@ -8044,7 +8151,7 @@ mod tests {
             writer.write_file(&Arc::new(arr)).unwrap();
             writer.close_file().unwrap();
             assert_eq!(
-                writer.open_posts.lock().posts,
+                posted(&writer),
                 [
                     OpenPost::SwmrCbCounter(0),
                     OpenPost::Layout(true, "Default layout selected"),
@@ -8342,6 +8449,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_capture_put_during_a_stream_starts_the_next_file() {
+        crate::test_util::capture_again_while_streaming(
+            "HDF5_AGAIN",
+            Hdf5FileProcessor::new,
+            |f| {
+                let h5 = H5File::open(f).unwrap();
+                h5.dataset("entry/instrument/detector/data")
+                    .unwrap()
+                    .shape()
+                    .unwrap()[0] as usize
+            },
+        );
+    }
+
     /// C's openFile sets SWMRRunning once SWMR mode starts (NDFileHDF5.cpp:
     /// 333) and closeFile clears it (:1733): a Stream capture shows it from
     /// the Capture that opens it, before any frame.
@@ -8374,7 +8496,438 @@ mod tests {
         port.write_int32_blocking(reason("CAPTURE"), 0, 0).unwrap();
         assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
         assert_eq!(read("HDF5_SWMRRunning"), 0);
+        port.write_int32_blocking(reason("CAPTURE"), 0, 1).unwrap();
+        assert_eq!(read("HDF5_SWMRRunning"), 1);
+        port.write_int32_blocking(reason("WRITE_MODE"), 0, 0)
+            .unwrap();
+        assert_eq!(read("HDF5_SWMRRunning"), 0, "closed by the mode put");
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_frame_beside_a_put_prints_the_writers_lines() {
+        let (proc, _) = hdf5_port();
+        let put = PutPosts::begin(&proc.open_posts);
+        {
+            let mut queued = proc.open_posts.lock();
+            queued.push([OpenPost::SwmrRunning(true)]);
+            queued.lines.push((TraceMask::ERROR, "open".into()));
+        }
+        let frame = proc.process_array(&Arc::new(attr_frame(0)), &NDArrayPool::new(0));
+        assert_eq!(frame.trace.first().map(|(_, line)| &line[..]), Some("open"));
+        let (posts, lines) = put.end();
+        assert_eq!((posts.len(), lines.len()), (1, 0));
+    }
+
+    /// A put and a frame meet while one of them is in the new file's open,
+    /// held there by a FIFO layout. The port applies the frame's result after
+    /// the put, and SWMRRunning must then say what the writer does.
+    #[cfg(unix)]
+    #[test]
+    fn a_frame_beside_a_put_leaves_swmr_running_to_it() {
+        let xml = r#"<hdf5_layout><group name="entry"><dataset name="data" source="detector" det_default="true"/></group></hdf5_layout>"#;
+        // Capture=1 restarts a stream and a frame passes by during its open;
+        // or Capture=0 comes while a frame opens the lazy stream's file.
+        for restart in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (proc, mut base) = hdf5_port();
+            let running = idx(&base, "HDF5_SWMRRunning");
+            let put = |base: &mut asyn_rs::port::PortDriverBase, name: &str, value| {
+                proc.validate_int32(
+                    idx(base, name),
+                    0,
+                    value,
+                    WriteVerdict::Accept(value),
+                    &mut WritePort::new(base),
+                )
+            };
+            let frame = |id| proc.process_array(&Arc::new(attr_frame(id)), &NDArrayPool::new(0));
+            let spec = dir.path().join("layout.xml");
+            let (plain, fifo) = (dir.path().join("plain.xml"), dir.path().join("fifo.xml"));
+            std::fs::write(&plain, xml).unwrap();
+            let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: a NUL-terminated path in a directory this test owns.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            let point_at = |layout: &Path| {
+                let next = dir.path().join("layout.next");
+                std::os::unix::fs::symlink(layout, &next).unwrap();
+                std::fs::rename(&next, &spec).unwrap();
+            };
+            point_at(&plain);
+            {
+                let mut c = proc.ctrl.lock();
+                c.file_base.file_path = format!("{}/", dir.path().display()).into();
+                c.file_base.file_name = "swmr".into();
+                c.file_base.file_template = "%s%s_%d.h5".into();
+                c.file_base.auto_increment = true;
+                c.file_base.lazy_open = !restart;
+                c.lazy_open = !restart;
+                let mut w = c.writer.lock();
+                w.set_layout_filename(spec.to_str().unwrap());
+            }
+            frame(0);
+            put(&mut base, "HDF5_SWMRMode", 1);
+            put(&mut base, "WRITE_MODE", 2);
+            put(&mut base, "NUM_CAPTURE", 0);
+            put(&mut base, "CAPTURE", 1);
+            point_at(&fifo);
+
+            let beside = std::sync::Barrier::new(2);
+            let (put, frame) = std::thread::scope(|scope| {
+                let puts = scope.spawn(|| {
+                    if !restart {
+                        beside.wait();
+                    }
+                    put(&mut base, "CAPTURE", restart as i32)
+                });
+                let frames = scope.spawn(|| {
+                    if restart {
+                        beside.wait();
+                    }
+                    frame(1)
+                });
+                // Opening a FIFO to write waits for its reader.
+                let mut held = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+                point_at(&plain);
+                beside.wait();
+                // The other one takes the port lock and waits for the writer.
+                let deadline =
+                    epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+                while proc.ctrl.try_lock().is_some() {
+                    assert!(std::time::Instant::now() < deadline, "restart {restart}");
+                    std::thread::yield_now();
+                }
+                std::io::Write::write_all(&mut held, xml.as_bytes()).unwrap();
+                drop(held);
+                (puts.join().unwrap(), frames.join().unwrap())
+            });
+            let puts = put.side.iter().rev().find_map(|p| match p {
+                ad_core_rs::plugin::runtime::SideParam::Int32 { reason, value, .. }
+                    if *reason == running =>
+                {
+                    Some(*value)
+                }
+                _ => None,
+            });
+            let last = int_stored(&frame.param_updates, running).or(puts);
+            assert_eq!(last, Some(restart as i32), "restart {restart}");
+            assert_eq!(
+                proc.ctrl.lock().writer.lock().is_swmr_active(),
+                restart,
+                "restart {restart}"
+            );
+        }
+    }
+
+    /// The last of `updates` for `reason` that the port stores, reaching it
+    /// after every put made so far.
+    fn last_stored(updates: &[ParamUpdate], reason: usize) -> Option<&ParamUpdate> {
+        let mut date: Option<&AsOf> = None;
+        let mut stored = None;
+        for update in updates {
+            if let ParamUpdate::AsOf(at) = update {
+                date = Some(at);
+            } else if update.param().is_some_and(|(r, addr)| {
+                r == reason && date.is_none_or(|at| at.stands(reason, addr))
+            }) {
+                stored = Some(update);
+            }
+        }
+        stored
+    }
+
+    fn int_stored(updates: &[ParamUpdate], reason: usize) -> Option<i32> {
+        match last_stored(updates, reason)? {
+            ParamUpdate::Int32 { value, .. } => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// An HDF5 port whose files go to a folder of its own, one frame behind it.
+    struct FilePort {
+        proc: Hdf5FileProcessor,
+        base: asyn_rs::port::PortDriverBase,
+        _dir: tempfile::TempDir,
+    }
+
+    impl FilePort {
+        fn new(settings: &[(&str, i32)]) -> Self {
+            let (proc, base) = hdf5_port();
+            let _dir = tempfile::tempdir().unwrap();
+            let mut port = Self { proc, base, _dir };
+            let folder = format!("{}/", port._dir.path().display());
+            port.put_text("FILE_PATH", &folder);
+            port.put_text("FILE_NAME", "f");
+            port.put_text("FILE_TEMPLATE", "%s%s_%d.h5");
+            port.put("AUTO_INCREMENT", 1);
+            port.frame(&attr_frame(0));
+            for (name, value) in settings {
+                port.put(name, *value);
+            }
+            port
+        }
+
+        fn put(&mut self, name: &str, value: i32) -> Option<i32> {
+            let reason = idx(&self.base, name);
+            let verdict = WriteVerdict::Accept(value);
+            let mut port = WritePort::new(&mut self.base);
+            let out = self
+                .proc
+                .validate_int32(reason, 0, value, verdict, &mut port);
+            matches!(out.verdict, WriteVerdict::Accept(_)).then(|| out.verdict.kept())
+        }
+
+        fn put_text(&mut self, name: &str, value: &str) {
+            let (reason, raw) = (idx(&self.base, name), value.as_bytes());
+            let verdict = WriteVerdict::Accept(raw.to_vec());
+            self.proc
+                .validate_octet(reason, 0, raw, verdict, &self.base);
+        }
+
+        fn frame(&self, array: &NDArray) -> Vec<ParamUpdate> {
+            self.proc
+                .process_array(&Arc::new(array.clone()), &NDArrayPool::new(0))
+                .param_updates
+        }
+    }
+
+    /// C sets SWMRRunning in openFile and closeFile, so a Capture put that
+    /// opens or closes the file after a frame did has the last word
+    /// (NDFileHDF5.cpp:333, :1733).
+    #[test]
+    fn a_frames_swmr_running_yields_to_a_later_capture_put() {
+        // (LazyOpen, NumCapture, what the frame's file does, the put after it)
+        for (lazy, count, frames, capture) in [(0, 1, 0, 1), (1, 0, 1, 0)] {
+            let mut port = FilePort::new(&[
+                ("HDF5_SWMRMode", 1),
+                ("FILE_LAZY_OPEN", lazy),
+                ("WRITE_MODE", 2),
+                ("NUM_CAPTURE", count),
+                ("CAPTURE", 1),
+            ]);
+            let running = idx(&port.base, "HDF5_SWMRRunning");
+            let frame = port.frame(&attr_frame(1));
+            assert_eq!(int_stored(&frame, running), Some(frames), "lazy {lazy}");
+            port.put("CAPTURE", capture);
+            assert_eq!(int_stored(&frame, running), None, "lazy {lazy}");
+        }
+    }
+
+    /// The writer's posts carry their own date, whatever the batch they join
+    /// holds before them.
+    #[test]
+    fn the_writers_posts_are_dated_without_the_controllers_sets() {
+        let mut port = FilePort::new(&[]);
+        let running = idx(&port.base, "HDF5_SWMRRunning");
+        port.proc
+            .open_posts
+            .lock()
+            .push([OpenPost::SwmrRunning(false)]);
+        let sets = port.proc.file_sets(port.proc.frame_posts().0);
+        assert_eq!(int_stored(&sets, running), Some(0));
+        port.put("HDF5_SWMRMode", 1);
+        port.put("WRITE_MODE", 2);
+        assert_eq!(int_stored(&sets, running), Some(0), "puts of other params");
+        port.put("CAPTURE", 1);
+        assert_eq!(int_stored(&sets, running), None);
+    }
+
+    /// An open's override of a setting and a put of it: the later one is what
+    /// the param reads. A refused put sets nothing.
+    #[test]
+    fn a_put_outranks_the_override_of_an_earlier_open() {
+        let zlib = crate::codec::compress_zlib(&ramp_u16(4, 5), 4).unwrap();
+        // (param, put before the open, the open's, refused, put after it)
+        for (name, before, open, refused, after) in [
+            ("HDF5_compressionType", 0, 3, 99, 1),
+            ("HDF5_zCompressLevel", 1, 4, 10, 7),
+            ("HDF5_nColChunks", 2, 4, -1, 3),
+            ("HDF5_nRowChunks", 2, 5, -1, 3),
+            ("HDF5_nFramesChunks", 0, 1, -1, 3),
+            ("HDF5_flushNthFrame", 0, 1, -1, 6),
+        ] {
+            let mut port = FilePort::new(&[
+                ("FILE_LAZY_OPEN", 1),
+                ("WRITE_MODE", 2),
+                ("NUM_CAPTURE", 1),
+                (name, before),
+                ("CAPTURE", 1),
+            ]);
+            let reason = idx(&port.base, name);
+            let frame = port.frame(&zlib);
+            assert_eq!(port.put(name, refused), None, "{name}");
+            assert_eq!(int_stored(&frame, reason), Some(open), "{name}");
+            assert_eq!(port.put(name, after), Some(after), "{name}");
+            assert_eq!(int_stored(&frame, reason), None, "{name}");
+        }
+    }
+
+    /// LayoutValid tells of the last layout verified, by an open
+    /// (NDFileHDF5.cpp:213) or an XMLFileName put (:2106).
+    #[test]
+    fn an_opens_layout_verdict_yields_to_a_later_xml_file_name() {
+        let mut port = FilePort::new(&[("AUTO_SAVE", 1)]);
+        let valid = idx(&port.base, "HDF5_layoutValid");
+        let frame = port.frame(&attr_frame(1));
+        assert_eq!(int_stored(&frame, valid), Some(1));
+        port.put_text("HDF5_layoutFilename", "/no/such/layout.xml");
+        assert_eq!(int_stored(&frame, valid), None);
+    }
+
+    /// The totals are read after the write, whatever the date of the open's
+    /// posts before them.
+    #[test]
+    fn a_frames_totals_stand_over_a_put_made_during_its_open() {
+        let port = FilePort::new(&[
+            ("HDF5_storePerformance", 1),
+            ("WRITE_MODE", 2),
+            ("NUM_CAPTURE", 0),
+            ("CAPTURE", 1),
+        ]);
+        let runtime = idx(&port.base, "HDF5_totalRuntime");
+        let opened = [OpenPost::SwmrCbCounter(0)];
+        port.proc.open_posts.lock().push(opened);
+        let verdict = WriteVerdict::Accept(-1.0);
+        port.proc
+            .validate_float64(runtime, 0, -1.0, verdict, &port.base);
+        let frame = port.frame(&attr_frame(1));
+        assert!(matches!(
+            last_stored(&frame, runtime),
+            Some(ParamUpdate::Float64 { value, .. }) if *value > 0.0
+        ));
+    }
+
+    /// A FIFO holds a frame in the check of the layout file it opens with; the
+    /// name put meanwhile decides LayoutValid (:2104).
+    #[cfg(unix)]
+    #[test]
+    fn a_layout_put_beside_an_open_has_the_last_verdict() {
+        let xml = r#"<hdf5_layout><group name="entry"><dataset name="data" source="detector" det_default="true"/></group></hdf5_layout>"#;
+        let mut port = FilePort::new(&[("AUTO_SAVE", 1)]);
+        let valid = idx(&port.base, "HDF5_layoutValid");
+        let [spec, plain] = ["layout.xml", "plain.xml"].map(|name| port._dir.path().join(name));
+        std::fs::write(&spec, xml).unwrap();
+        port.put_text("HDF5_layoutFilename", spec.to_str().unwrap());
+        let frame = port.frame(&attr_frame(1));
+        assert_eq!(int_stored(&frame, valid), Some(1), "with no put beside it");
+
+        std::fs::rename(&spec, &plain).unwrap();
+        let c = std::ffi::CString::new(spec.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path in a directory this test owns.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let FilePort { proc, base, .. } = &port;
+        let frame = std::thread::scope(|scope| {
+            let frame =
+                scope.spawn(|| proc.process_array(&Arc::new(attr_frame(2)), &NDArrayPool::new(0)));
+            // Opening a FIFO to write waits for its reader.
+            let mut held = std::fs::OpenOptions::new().write(true).open(&spec).unwrap();
+            // For the reads after the held one.
+            std::fs::rename(&plain, &spec).unwrap();
+            let missing = b"/no/such/layout.xml";
+            let verdict = WriteVerdict::Accept(missing.to_vec());
+            let reason = idx(base, "HDF5_layoutFilename");
+            proc.validate_octet(reason, 0, missing, verdict, base);
+            std::io::Write::write_all(&mut held, xml.as_bytes()).unwrap();
+            drop(held);
+            frame.join().unwrap()
+        });
+        assert_eq!(int_stored(&frame.param_updates, valid), None);
+    }
+
+    /// A put's sets reach the port with no date, so what an open decided
+    /// before an earlier put of the param is not among them.
+    #[test]
+    fn a_put_hands_on_no_post_older_than_a_put_of_its_param() {
+        use ad_core_rs::plugin::runtime::SideParam;
+        for put_since in [false, true] {
+            let mut port = FilePort::new(&[]);
+            let valid = idx(&port.base, "HDF5_layoutValid");
+            let open = port.proc.open_posts.lock().writes.as_of();
+            if put_since {
+                port.put_text("HDF5_layoutFilename", "/no/such/layout.xml");
+            }
+            let verified = [OpenPost::Layout(true, "")];
+            port.proc.open_posts.lock().push_at(&open, verified);
+
+            let reason = idx(&port.base, "HDF5_storePerformance");
+            let mut base = WritePort::new(&mut port.base);
+            let verdict = WriteVerdict::Accept(1);
+            let out = port.proc.validate_int32(reason, 0, 1, verdict, &mut base);
+            let handed_on = out.side.iter().any(|set| match set {
+                SideParam::Int32 { reason, .. } => *reason == valid,
+                _ => false,
+            });
+            assert_eq!(handed_on, !put_since, "put since: {put_since}");
+        }
+    }
+
+    /// What a frame queues while a put ends is taken by one of the two.
+    #[test]
+    fn a_frame_beside_an_ending_put_leaves_nothing_queued() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const ROUNDS: usize = 20_000;
+        let (proc, _) = hdf5_port();
+        let (started, framed) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let reached = |count: &AtomicUsize, round| {
+            while count.load(Ordering::Acquire) < round {
+                std::thread::yield_now();
+            }
+        };
+        let left = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for round in 1..=ROUNDS {
+                    reached(&started, round);
+                    proc.open_posts.lock().push([OpenPost::SwmrRunning(false)]);
+                    proc.frame_posts();
+                    framed.store(round, Ordering::Release);
+                }
+            });
+            let mut left = 0;
+            for round in 1..=ROUNDS {
+                let put = PutPosts::begin(&proc.open_posts);
+                started.store(round, Ordering::Release);
+                put.end();
+                reached(&framed, round);
+                left += std::mem::take(&mut proc.open_posts.lock().posts).len();
+            }
+            left
+        });
+        assert_eq!(left, 0);
+    }
+
+    /// The flush thread and a frame both post the file's flush count, an open
+    /// its 0; the 0 that ends a flush request must not end a later one.
+    #[test]
+    fn a_flush_count_yields_to_a_later_one_and_to_the_next_open() {
+        let mut port = FilePort::new(&[
+            ("HDF5_SWMRMode", 1),
+            ("WRITE_MODE", 2),
+            ("NUM_CAPTURE", 0),
+            ("CAPTURE", 1),
+        ]);
+        let counter = idx(&port.base, "HDF5_SWMRCbCounter");
+        let request = idx(&port.base, "HDF5_SWMRFlushNow");
+        let frame = port.frame(&attr_frame(1));
+        let writer = Arc::clone(&port.proc.ctrl.lock().writer);
+        let flushed = || {
+            let mut w = writer.lock();
+            w.flush_swmr();
+            flush_sets(&w, Some(counter), Some(request))
+        };
+
+        assert_eq!(int_stored(&frame, counter), Some(0));
+        let first = flushed();
+        assert_eq!(int_stored(&frame, counter), None, "the thread counted on");
+        assert_eq!(int_stored(&first, counter), Some(1));
+        assert_eq!(int_stored(&first, request), Some(0));
+        assert_eq!(port.put("HDF5_SWMRFlushNow", 1), Some(1));
+        assert_eq!(int_stored(&first, request), None, "a later request");
+
+        let second = flushed();
+        assert_eq!(int_stored(&first, counter), None);
+        assert_eq!(int_stored(&second, counter), Some(2));
+        port.put("CAPTURE", 1);
+        assert_eq!(int_stored(&second, counter), None, "the next file");
     }
 
     /// C's flush thread clears SWMRFlushNow once it has flushed (:398); the
@@ -8993,9 +9546,7 @@ mod tests {
         opened.unwrap();
         assert_eq!(w.settings().get(|s| s.flush_nth_frame), 10);
         assert!(
-            !w.open_posts
-                .lock()
-                .posts
+            !posted(&w)
                 .iter()
                 .any(|p| matches!(p, OpenPost::FlushNthFrame(_)))
         );
@@ -10201,6 +10752,21 @@ mod tests {
             assert_eq!(posted, [want.0, want.1], "case {n}");
             std::fs::remove_file(&path).ok();
         }
+    }
+
+    /// C reads nFramesChunks for a Single file only to raise flushNthFrame
+    /// (NDFileHDF5.cpp:3264-3283), so one written during the open stands.
+    #[test]
+    fn a_single_files_open_keeps_the_frames_per_chunk_written_during_it() {
+        let mut w = Hdf5Writer::new();
+        w.set_n_frames_chunks(1);
+        drop(w.claim());
+        w.set_n_frames_chunks(10);
+        w.configure_chunking(&attr_frame(0));
+        let kept = w
+            .settings()
+            .get(|s| (s.chunk.n_frames_chunks, s.flush_nth_frame));
+        assert_eq!(kept, (10, 10));
     }
 
     /// C writes a stream through the chunk dims `configureDims` fixed at
@@ -18112,9 +18678,9 @@ sys.stdout.buffer.write(a.astype(a.dtype.newbyteorder("<")).tobytes())
                 (scheme, 5),
                 "{scheme}"
             );
-            let compression: Vec<OpenPost> = (writer.open_posts.lock().posts.iter())
+            let compression: Vec<OpenPost> = posted(&writer)
+                .into_iter()
                 .filter(|p| matches!(p, OpenPost::Compression(..)))
-                .copied()
                 .collect();
             assert_eq!(
                 compression,

@@ -7703,7 +7703,7 @@ mod tests {
         db.write_external_pv(
             inp.clone(),
             up,
-            EpicsValue::Double(1.0),
+            EpicsValue::Double(1.0).into(),
             crate::server::database::ExternalDone::None,
         )
         .unwrap();
@@ -7712,7 +7712,7 @@ mod tests {
         db.write_external_pv(
             inp.clone(),
             up,
-            EpicsValue::Double(2.0),
+            EpicsValue::Double(2.0).into(),
             crate::server::database::ExternalDone::None,
         )
         .unwrap();
@@ -7724,7 +7724,7 @@ mod tests {
         db.write_external_pv(
             inp.clone(),
             up,
-            EpicsValue::Double(3.0),
+            EpicsValue::Double(3.0).into(),
             crate::server::database::ExternalDone::None,
         )
         .unwrap();

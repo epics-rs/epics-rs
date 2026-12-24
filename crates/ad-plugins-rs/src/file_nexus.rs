@@ -2127,6 +2127,21 @@ mod tests {
         assert!(proc.template.get(Option::is_some));
     }
 
+    #[test]
+    fn a_capture_put_during_a_stream_starts_the_next_file() {
+        crate::test_util::capture_again_while_streaming(
+            "NEXUS_AGAIN",
+            NexusFileProcessor::new,
+            |f| {
+                let h5 = H5File::open(f).unwrap();
+                h5.dataset("entry/instrument/detector/data")
+                    .unwrap()
+                    .shape()
+                    .unwrap()[0] as usize
+            },
+        );
+    }
+
     /// A template file that does not load leaves the last good one laying out
     /// the next file (NDFileNexus.cpp:71, :829-847).
     #[test]

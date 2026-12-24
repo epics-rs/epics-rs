@@ -3381,7 +3381,7 @@ mod id_alloc_tests {
 
 /// Why a search is being initiated — decides where the search engine puts it.
 ///
-/// `Initial` and `Reconnect` searches start on the engine's
+/// `Initial`, `Link` and `Reconnect` searches start on the engine's
 /// early rungs (libca's round-trip-scaled timers below the ring's tick) and
 /// join its pvxs-style 30-bucket ring only if those go unanswered; a
 /// `Refused` or `Undialable` one waits for the disconnect governor.
@@ -3389,6 +3389,10 @@ mod id_alloc_tests {
 pub(crate) enum SearchReason {
     /// Fresh channel creation.
     Initial,
+    /// Fresh channel of a database link. Links are created in numbers, so it
+    /// waits for the rung's expiry, as every channel of C does, and the
+    /// datagrams go out full.
+    Link,
     /// Re-search after TCP disconnect / server disconnect.
     Reconnect,
     /// The server refused the channel it announced; it would refuse again.
@@ -3407,6 +3411,9 @@ pub(crate) enum SearchRequest {
     },
     /// Cancel searching for a PV (channel dropped or connected).
     Cancel { cid: u32 },
+    /// The server of the set these channels belong to answers: those not
+    /// under way are asked at once.
+    Seek { cids: Vec<u32> },
     /// A beacon anomaly, C `udpiiu::beaconAnomalyNotify`: one event for the
     /// whole engine (`SearchEngineState::beacon_anomaly`).
     #[cfg(ca_beacon_monitor)]
@@ -3480,6 +3487,9 @@ pub(crate) enum SearchResponse {
         server_addr: SocketAddr,
         set_up: ReplySetUp,
     },
+    /// Nobody answered for a sought channel on the first rungs. Its search
+    /// goes on.
+    Unanswered { cid: u32 },
     /// dispatched when a second SEARCH reply for the same cid
     /// names a different server (the libca
     /// `cac.cpp::msgForMultiplyDefinedPV` condition). The coordinator

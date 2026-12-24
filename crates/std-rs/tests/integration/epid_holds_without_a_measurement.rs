@@ -167,6 +167,21 @@ fn a_nan_sample_writes_nothing_and_the_next_one_goes_on() {
 }
 
 #[test]
+fn feedback_off_and_on_during_nan_samples_starts_from_the_output() {
+    let mut pvt = EpidFastPvt::default();
+    let written = fast(&mut pvt);
+    pvt.output_reader = Some(Arc::new(Mutex::new(|| Some(30.0))));
+    pvt.do_pid(1.0);
+    for fbon in [false, true] {
+        pvt.fbon = fbon;
+        pvt.do_pid(f64::NAN);
+    }
+    pvt.do_pid(1.0);
+    assert_eq!([pvt.i, pvt.oval], [30.0, 38.0]);
+    assert_eq!(*written.lock().unwrap(), [12.0, 38.0]);
+}
+
+#[test]
 fn the_fast_d_term_counts_the_held_samples_in() {
     let mut pvt = EpidFastPvt::default();
     fast(&mut pvt);

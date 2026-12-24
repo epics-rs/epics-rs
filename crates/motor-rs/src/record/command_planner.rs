@@ -115,6 +115,10 @@ impl MotorRecord {
         } else {
             value
         };
+        // A put DOL replaces has been seen by a client.
+        if value != self.pos.val {
+            self.mark(m::VAL);
+        }
         self.pos.val = value;
         self.internal.dol_refused = refused;
         self.internal.dol = Some(value);
@@ -1786,6 +1790,7 @@ impl MotorRecord {
 
     /// A relative put counts from the target put last.
     fn ask_beside(&mut self, delta: f64) {
+        let shown = self.pos.val;
         self.collect_put();
         if !self.val_sets_offset() && matches!(self.internal.asked, Some(Drive::Dval | Drive::Rval))
         {
@@ -1796,6 +1801,10 @@ impl MotorRecord {
             self.internal.asked = Some(Drive::Val);
         }
         self.pos.val = val;
+        // LVAL may be the same.
+        if val != shown {
+            self.mark(m::VAL);
+        }
     }
 
     fn redefines_offset(&self) -> bool {

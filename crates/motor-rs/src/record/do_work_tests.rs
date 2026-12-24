@@ -2775,6 +2775,46 @@ fn a_dol_value_a_stop_keeps_from_a_pause_is_posted() {
     }
 }
 
+#[test]
+fn a_dval_put_dol_takes_back_is_posted() {
+    let mut axis = Axis::led_to_five();
+    axis.put("DVAL", EpicsValue::Double(4.0));
+    assert_eq!(axis.pass(), []);
+    axis.rec.test_monitor(EventMask::NONE);
+    axis.put("DVAL", EpicsValue::Double(5.0));
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.target(), [5.0; 4]);
+    let posts = axis.rec.test_monitor(EventMask::NONE);
+    assert!(posts.iter().any(|(name, _)| *name == "VAL"), "{posts:?}");
+}
+
+#[test]
+fn a_relative_put_that_leads_back_to_the_last_val_is_posted() {
+    let posts_val = |axis: &mut Axis| {
+        let posts = axis.rec.test_monitor(EventMask::NONE);
+        posts.iter().any(|(name, _)| *name == "VAL")
+    };
+    let mut axis = Axis::to_five();
+    axis.put("VAL", EpicsValue::Double(4.0));
+    posts_val(&mut axis);
+    axis.put("RLV", EpicsValue::Double(1.0));
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.target(), [5.0; 4]);
+    assert!(posts_val(&mut axis));
+
+    let mut axis = Axis::to_five();
+    axis.put("RLV", EpicsValue::Double(1.0));
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.val(), 6.0);
+    posts_val(&mut axis);
+    axis.write("TWV", 1.0);
+    axis.set("SET", 1);
+    axis.put("TWR", EpicsValue::Short(1));
+    assert_eq!(axis.pass(), [Load(6.0)]);
+    assert_eq!(axis.target(), [5.0, 6.0, 5.0, 6.0]);
+    assert!(posts_val(&mut axis));
+}
+
 /// No refusal could go back to a last target that has no step count.
 #[test]
 fn a_dol_value_no_axis_has_is_no_last_target_behind_a_stop() {

@@ -1147,6 +1147,7 @@ impl Ioc {
         let (timed_out, told) = channel();
         let go = Mutex::new(go);
         let cell = self.port.new_cell(Arc::new(TimesOut { timed_out, go }));
+        // not-a-wait: the timeout under test
         let user = AsynUser::new(0).with_queue_timeout(Duration::from_millis(1));
         self.port.queue_request(&cell, &user).unwrap();
         (cell, told)
@@ -1461,11 +1462,9 @@ fn an_output_behind_an_empty_input() {
 
 fn polls_go_on(ioc: &Ioc, what: &str) {
     let before = ioc.reads.load(Ordering::Relaxed);
-    let end = Instant::now() + Duration::from_secs(3);
-    while ioc.reads.load(Ordering::Relaxed) < before + 2 {
-        assert!(Instant::now() < end, "deaf after {what}");
-        std::thread::sleep(Duration::from_micros(200));
-    }
+    wait_until(&format!("a poll after {what}"), || {
+        ioc.reads.load(Ordering::Relaxed) >= before + 2
+    });
 }
 
 /// the line comes from REC's own poll, as a TCP port's does.
@@ -1513,15 +1512,7 @@ fn a_read_queued_while_its_input_runs_is_not_lost() {
         busy.join().unwrap().unwrap();
         gives.join().unwrap();
         // the port has no more input: @replytimeout, and N counts the cycle
-        let end = Instant::now() + Duration::from_secs(5);
-        while ioc.get("N") != "2" {
-            assert!(
-                Instant::now() < end,
-                "PACT={} for good",
-                ioc.get("REC.PACT")
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        ioc.until("N", "2").await;
     });
 }
 
@@ -1639,8 +1630,7 @@ fn a_piece_left_by_a_timeout_does_not_hang_a_put_of_scan() {
             db.put_pv_already_locked(hold, value).unwrap();
             let _ = done.send(());
         });
-        back.recv_timeout(Duration::from_secs(5))
-            .expect("caput SCAN hangs");
+        back.recv_timeout(FACT_BUDGET).expect("caput SCAN hangs");
         ioc.driver(|port| port.interrupts().notify(octet("A\n8\n")));
         ioc.until("REC", "8").await;
     });

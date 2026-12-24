@@ -6640,7 +6640,8 @@ impl PvDatabase {
     ///
     /// Last it waits for the `recDynLink`s to this IOC's records that the
     /// opened gate lets through, so what is processed from then on finds them
-    /// connected.
+    /// connected. Not for long: device support may keep such a record, or the
+    /// gate be closed again, for good.
     pub async fn process_cp_links_on_connect(&self) {
         let gate = self.scan_control().interrupt_gate();
         gate.jobs_settled().await;
@@ -6648,7 +6649,8 @@ impl PvDatabase {
         if gate.is_open()
             && let Some(starting) = self.async_handle().rec_dyn_links_starting()
         {
-            starting.cleared().await;
+            let wait = crate::server::rec_dyn_link::OUTPUT_SEARCH;
+            let _ = crate::runtime::task::timeout(wait, starting.cleared()).await;
         }
     }
 

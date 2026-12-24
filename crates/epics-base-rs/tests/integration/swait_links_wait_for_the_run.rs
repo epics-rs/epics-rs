@@ -562,3 +562,71 @@ record(calc, "PA:N") { field(CALC, "VAL+1") }
     assert_eq!(num(db, "PA:N.A"), 3.0);
     assert_eq!(epics_base_rs::server::ioc_app::ioc_shutdown(), 0);
 }
+
+static RELEASED: AtomicBool = AtomicBool::new(false);
+
+/// A source that keeps its reader until [`RELEASED`], and has no 3 for one
+/// kept to a budget's end.
+struct Kept;
+
+impl Record for Kept {
+    fn record_type(&self) -> &'static str {
+        "kept"
+    }
+    fn declared_fields(&self) -> &'static [FieldDesc] {
+        Slow.declared_fields()
+    }
+    fn get_field(&self, name: &str) -> Option<EpicsValue> {
+        (name == "VAL").then(|| {
+            let deadline =
+                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET / 4);
+            while !RELEASED.load(Ordering::Relaxed) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            EpicsValue::Double(if RELEASED.load(Ordering::Relaxed) {
+                3.0
+            } else {
+                -1.0
+            })
+        })
+    }
+    fn put_field(&mut self, name: &str, _: EpicsValue) -> CaResult<()> {
+        Err(CaError::FieldNotFound(name.into()))
+    }
+}
+
+/// A record its device support keeps does not keep `iocInit`.
+#[epics_macros_rs::epics_test]
+async fn a_kept_input_does_not_hold_ioc_init_up() {
+    use epics_base_rs::server::ioc_app::{InitHookState, init_hook_register};
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    init_hook_register(Arc::new(|state| {
+        if state == InitHookState::AfterInterruptAccept {
+            RELEASED.store(true, Ordering::Relaxed);
+        }
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let db_file = dir.path().join("kept.db");
+    std::fs::write(
+        &db_file,
+        r#"
+record(kept, "KE:IN") { }
+record(swait, "KE:W") { field(SCAN, "I/O Intr") field(INAN, "KE:IN") field(CALC, "A") }
+"#,
+    )
+    .unwrap();
+    IocApplication::new()
+        .port(56157)
+        .register_record_type("swait", || Box::new(SwaitRecord::default()))
+        .register_record_type("kept", || Box::new(Kept))
+        .startup_line(&format!("dbLoadRecords(\"{}\")", db_file.display()))
+        .run(|config| async move {
+            wait_for(&config.db, "KE:W", 3.0).await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(epics_base_rs::server::ioc_app::ioc_shutdown(), 0);
+}

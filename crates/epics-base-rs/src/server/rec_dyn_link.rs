@@ -455,9 +455,12 @@ struct LinkChan {
     searched: OnceLock<Instant>,
 }
 
+/// Up to so long after `iocRun` C's `recDynOut` searches for the outputs
+/// added before it (`recDynLink.c:929`).
+pub(crate) const OUTPUT_SEARCH: Duration = Duration::from_secs(1);
+
 /// Up to so long after `iocRun` a swait's put for its inputs' first values
-/// is withheld. C's own is lost for 0.3 to 0.5 s, until `recDynOut` searches
-/// for the outputs added before it (`recDynLink.c:929`), 1 s less what
+/// is withheld. C's own is lost for 0.3 to 0.5 s, [`OUTPUT_SEARCH`] less what
 /// `iocInit` took, and an ODLY that outlasts it puts there.
 pub(crate) const OUTPUT_START: Duration = Duration::from_millis(500);
 

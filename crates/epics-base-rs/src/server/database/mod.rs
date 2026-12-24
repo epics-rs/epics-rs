@@ -45,7 +45,7 @@ pub(crate) use field_io::{
 pub use link_put_queue::CpWorker;
 pub(crate) use link_put_queue::LinkId;
 #[cfg(test)]
-pub(crate) use link_set::CountsIocBuilt;
+pub(crate) use link_set::HearsBuilds;
 pub use link_set::{
     DynLinkSet, EnumString, LinkBacking, LinkDbfType, LinkDiagnostics, LinkForward,
     LinkForwardRefused, LinkHolder, LinkMetadata, LinkOpen, LinkPutDone, LinkPutOp, LinkRead,
@@ -1094,8 +1094,10 @@ struct PvDatabaseInner {
     /// [`DbInitPhase`], [`PvDatabase::begin_load`],
     /// [`PvDatabase::schedule_record_init`] and [`PvDatabase::ioc_init`].
     init_phase: std::sync::Mutex<DbInitPhase>,
-    /// [`PvDatabase::ioc_built`] has run.
-    ioc_built: std::sync::Mutex<bool>,
+    /// While a build of this database is under way, from
+    /// [`PvDatabase::ioc_building`] to [`PvDatabase::ioc_built`]: the link
+    /// sets that heard [`LinkSet::ioc_building`], each owed its end.
+    building: std::sync::Mutex<Option<Vec<link_set::DynLinkSet>>>,
     /// Record inits parked because the record they classify is not registered
     /// yet — see [`PvDatabase::schedule_record_init`]. Keyed by record name and
     /// released by [`PvDatabase::add_loaded_record`] the moment that name lands
@@ -1907,7 +1909,7 @@ impl PvDatabase {
                     ),
                     names_in_creation: Default::default(),
                     init_phase: std::sync::Mutex::new(DbInitPhase::Unloaded),
-                    ioc_built: std::sync::Mutex::new(false),
+                    building: std::sync::Mutex::new(None),
                     record_init_waiting: std::sync::Mutex::new(HashMap::new()),
                     empty_link_assignments: std::sync::Mutex::new(HashMap::new()),
                     links_prepared: std::sync::atomic::AtomicBool::new(false),
@@ -2390,18 +2392,17 @@ impl PvDatabase {
     /// network half, reached only for the names it does not.
     pub async fn register_link_set(&self, scheme: &str, lset: link_set::DynLinkSet) {
         {
-            let built = self.inner.ioc_built.lock().unwrap();
-            let told: link_set::DynLinkSet = if scheme == "ca" {
-                self.inner.ca_links.set_network(lset);
-                self.inner.ca_links.clone()
+            let mut building = self.inner.building.lock().unwrap();
+            if scheme == "ca" {
+                self.inner.ca_links.set_network(lset.clone());
             } else {
                 self.inner
                     .link_sets
                     .update(|r| r.register(scheme, lset.clone()));
-                lset
-            };
-            if *built {
-                told.ioc_built();
+            }
+            if let Some(told) = &mut *building {
+                lset.ioc_building();
+                told.push(lset);
             }
         }
         // A forward link loaded after `iocInit` with no lset in place is
@@ -2409,15 +2410,28 @@ impl PvDatabase {
         self.open_unopened_forwards();
     }
 
-    /// C `initHookAfterIocBuilt` for this database, once: every link set
-    /// registered on it hears [`LinkSet::ioc_built`], under the lock
-    /// [`Self::register_link_set`] tells a later one under.
-    pub(crate) fn ioc_built(&self) {
-        let mut built = self.inner.ioc_built.lock().unwrap();
-        if std::mem::replace(&mut *built, true) {
-            return;
+    /// A build of this database begins: every link set registered on it hears
+    /// [`LinkSet::ioc_building`], under the lock [`Self::register_link_set`]
+    /// tells a later one under. [`BuildHold`](crate::server::scan::BuildHold)
+    /// alone calls this and [`Self::ioc_built`].
+    pub(crate) fn ioc_building(&self) {
+        let mut building = self.inner.building.lock().unwrap();
+        let link_sets = self.inner.link_sets.load();
+        let told: Vec<_> = (link_sets.each().cloned())
+            .chain(self.inner.ca_links.network())
+            .collect();
+        for lset in &told {
+            lset.ioc_building();
         }
-        for lset in self.inner.link_sets.load().each() {
+        *building = Some(told);
+    }
+
+    /// The build ended, at C `initHookAfterIocBuilt` or in a failure: every
+    /// link set that heard it begin, one replaced since among them, hears
+    /// [`LinkSet::ioc_built`].
+    pub(crate) fn ioc_built(&self) {
+        let mut building = self.inner.building.lock().unwrap();
+        for lset in building.take().into_iter().flatten() {
             lset.ioc_built();
         }
     }

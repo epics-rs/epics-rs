@@ -849,11 +849,17 @@ pub trait LinkSet: Send + Sync {
         let _ = (holder, link);
     }
 
-    /// C `initHookAfterIocBuilt` for this lset's database, once: after every
-    /// record's `init_record` passes, and in an `iocBuild` after
-    /// `initialProcess`, as pvxs opens its links' channels from it
-    /// (`pvalink.cpp:66-77`). An lset registered on a built database is told
-    /// at registration. Synchronous, on the building thread.
+    /// A build of this lset's database is under way, begun now or before the
+    /// lset was registered: until [`Self::ioc_built`], what its links receive
+    /// may process no record. An lset that hears neither serves a database no
+    /// build holds. Synchronous, on the building thread.
+    fn ioc_building(&self) {}
+
+    /// The build [`Self::ioc_building`] told of has ended: C
+    /// `initHookAfterIocBuilt`, after every record's `init_record` passes and
+    /// in an `iocBuild` after `initialProcess`, as pvxs opens its links'
+    /// channels from it (`pvalink.cpp:66-77`), or the build's failure.
+    /// Synchronous, on the building thread.
     fn ioc_built(&self) {}
 
     /// Open (subscribe / connect) `name` so later
@@ -1250,35 +1256,39 @@ impl LinkSetRegistry {
     }
 }
 
-/// A link set that counts what it hears of [`LinkSet::ioc_built`].
+/// A link set that keeps what it hears of its database's builds.
 #[cfg(test)]
 #[derive(Default)]
-pub(crate) struct CountsIocBuilt(std::sync::atomic::AtomicUsize);
+pub(crate) struct HearsBuilds(std::sync::Mutex<Vec<&'static str>>);
 
 #[cfg(test)]
-impl CountsIocBuilt {
-    pub(crate) fn heard(&self) -> usize {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
+impl HearsBuilds {
+    pub(crate) fn heard(&self) -> Vec<&'static str> {
+        self.0.lock().unwrap().clone()
     }
 }
 
 #[cfg(test)]
 #[async_trait::async_trait]
-impl LinkSet for CountsIocBuilt {
+impl LinkSet for HearsBuilds {
     fn is_connected(&self, _: LinkRef<'_>) -> bool {
         false
     }
     async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
         None
     }
+    fn ioc_building(&self) {
+        self.0.lock().unwrap().push("building");
+    }
     fn ioc_built(&self) {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.lock().unwrap().push("built");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::scan::BuildHold;
 
     /// Boundaries of `dbCaPutLinkCallback`'s two conversion rows: the scalar
     /// row (one element to a one-element channel) takes the empty string as
@@ -1401,45 +1411,53 @@ mod tests {
         assert_eq!(lset.get_value(link).await, Some(EpicsValue::Long(42)));
     }
 
-    /// A link set registered before the database's `ioc_built` hears it
-    /// there, once: a second `ioc_built` tells no one.
+    /// A link set hears a build that begins and ends while it is registered,
+    /// and nothing of a database no build has begun on.
     #[epics_macros_rs::epics_test]
-    async fn a_link_set_hears_ioc_built_once() {
-        let db = super::super::PvDatabase::new();
-        let lset = Arc::new(CountsIocBuilt::default());
+    async fn a_link_set_hears_each_build_begin_and_end() {
+        let db = Arc::new(super::super::PvDatabase::new());
+        let lset = Arc::new(HearsBuilds::default());
         db.register_link_set("x", lset.clone()).await;
-        assert_eq!(lset.heard(), 0);
-        db.ioc_built();
-        assert_eq!(lset.heard(), 1);
-        db.ioc_built();
-        assert_eq!(lset.heard(), 1);
+        assert!(lset.heard().is_empty());
+        let hold = BuildHold::of(&db);
+        assert_eq!(lset.heard(), ["building"]);
+        drop(hold);
+        assert_eq!(lset.heard(), ["building", "built"]);
     }
 
-    /// A link set registered on a built database hears `ioc_built` at
-    /// registration, and only then.
+    /// One registered during a build hears that it is under way; one
+    /// registered after it hears nothing.
     #[epics_macros_rs::epics_test]
-    async fn a_link_set_registered_on_a_built_database_hears_ioc_built_at_once() {
-        let db = super::super::PvDatabase::new();
-        db.ioc_built();
-        let lset = Arc::new(CountsIocBuilt::default());
-        db.register_link_set("x", lset.clone()).await;
-        assert_eq!(lset.heard(), 1);
-        db.ioc_built();
-        assert_eq!(lset.heard(), 1);
+    async fn a_link_set_registered_during_a_build_hears_it_at_once() {
+        let db = Arc::new(super::super::PvDatabase::new());
+        let hold = BuildHold::of(&db);
+        let during = Arc::new(HearsBuilds::default());
+        db.register_link_set("x", during.clone()).await;
+        assert_eq!(during.heard(), ["building"]);
+        drop(hold);
+        assert_eq!(during.heard(), ["building", "built"]);
+        let after = Arc::new(HearsBuilds::default());
+        db.register_link_set("y", after.clone()).await;
+        assert!(after.heard().is_empty());
     }
 
-    /// The `ca` network half sits behind the database's own `ca` link set,
-    /// and hears `ioc_built` through it, before the transition or after.
+    /// The `ca` network half, which sits behind the database's own `ca` link
+    /// set, hears a build as any other does, and one replaced during a build
+    /// hears that build's end.
     #[epics_macros_rs::epics_test]
-    async fn the_ca_network_half_hears_ioc_built() {
-        let db = super::super::PvDatabase::new();
-        let before = Arc::new(CountsIocBuilt::default());
+    async fn the_ca_network_half_hears_a_build() {
+        let db = Arc::new(super::super::PvDatabase::new());
+        let before = Arc::new(HearsBuilds::default());
         db.register_link_set("ca", before.clone()).await;
-        db.ioc_built();
-        assert_eq!(before.heard(), 1);
-        let after = Arc::new(CountsIocBuilt::default());
-        db.register_link_set("ca", after.clone()).await;
-        assert_eq!((before.heard(), after.heard()), (1, 1));
+        let hold = BuildHold::of(&db);
+        assert_eq!(before.heard(), ["building"]);
+        let during = Arc::new(HearsBuilds::default());
+        db.register_link_set("ca", during.clone()).await;
+        assert_eq!(during.heard(), ["building"]);
+        drop(hold);
+        for lset in [before, during] {
+            assert_eq!(lset.heard(), ["building", "built"]);
+        }
     }
 
     #[test]

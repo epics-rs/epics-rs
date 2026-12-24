@@ -33,7 +33,7 @@ use crate::server::record::{self, ContextSubroutineFn, Record, Subroutine};
 use crate::server::database::PvDatabase;
 use crate::server::device_support::DeviceSupport;
 use crate::server::iocsh::{self, registry::CommandDef};
-use crate::server::scan::DynLinksHeld;
+use crate::server::scan::BuildHold;
 use crate::server::shutdown_signal::{
     Application, ApplicationSignals, application_ends, unless_application_ends,
 };
@@ -1930,13 +1930,13 @@ impl BuildSequence {
     /// has none of (`:233-247`) — then `iocBuilt` and
     /// `initHookAfterIocBuilt`, whose observers read `iocBuilt`. A build that
     /// fails before `iocBuilt`, a server init among them, leaves
-    /// `iocBuilding`, as C's does. `held` is [`ioc_build`]'s, left to the
-    /// `iocRun` from `iocBuilt` on. `server_args` is `None` for the bare
-    /// shell's build, which has no runner to hand a bound server to.
+    /// `iocBuilding`, as C's does. `held` is [`ioc_build`]'s. `server_args`
+    /// is `None` for the bare shell's build, which has no runner to hand a
+    /// bound server to.
     pub(crate) async fn finish(
         mut self,
         db: &Arc<PvDatabase>,
-        held: DynLinksHeld,
+        held: BuildHold,
         server_args: Option<ServerInitArgs>,
     ) -> CaResult<InitializedServers> {
         self.reach(InitHookState::AfterScanInit);
@@ -1949,9 +1949,8 @@ impl BuildSequence {
             _ => InitializedServers::default(),
         };
         self.reach(InitHookState::AfterCaServerInit);
-        held.until_run();
         set_ioc_state(IocState::Built);
-        db.ioc_built();
+        held.ioc_built();
         self.reach(InitHookState::AfterIocBuilt);
         // Last, as C sets it after `iocBuild_3` returns (`iocInit.c:229`,
         // `:246`).
@@ -2027,8 +2026,7 @@ pub(crate) struct BuildHooks {
 /// [`BuildSequence::finish`].
 ///
 /// `open_links` runs `initDatabase`'s link passes; `err` is the building
-/// thread's stderr. The `recDynLink`s added from here on wait for the end of
-/// the hold returned.
+/// thread's stderr. The hold returned is the build's from its first step.
 pub(crate) async fn ioc_build<S: BuildSteps, E: Fn(&str)>(
     steps: &mut S,
     db: &Arc<PvDatabase>,
@@ -2036,8 +2034,8 @@ pub(crate) async fn ioc_build<S: BuildSteps, E: Fn(&str)>(
     open_links: bool,
     err: &E,
     hooks: BuildHooks,
-) -> DynLinksHeld {
-    let held = db.scan_control().hold_dyn_links();
+) -> BuildHold {
+    let held = BuildHold::of(db);
     steps.reach(InitHookState::AfterCallbackInit);
     // Every external link set is registered here, before any record
     // initialises and before `setup_cp_links` opens a Passive CP holder's
@@ -5390,7 +5388,7 @@ mod lifecycle_tests {
         let db = Arc::new(PvDatabase::new());
         build.reach(InitHookState::AfterCallbackInit);
         build.ca_link_init(&db, Vec::new()).await;
-        let held = db.scan_control().hold_dyn_links();
+        let held = BuildHold::of(&db);
         build.finish(&db, held, None).await.unwrap();
         assert_eq!(ioc_run(), 0);
         let published = Arc::downgrade(&db);
@@ -5408,11 +5406,11 @@ mod lifecycle_tests {
     /// observers run, as pvxs opens its links from that hook.
     #[epics_macros_rs::epics_test]
     async fn finish_tells_the_link_sets_once_after_initial_process() {
-        use crate::server::database::CountsIocBuilt;
+        use crate::server::database::HearsBuilds;
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let lset = Arc::new(CountsIocBuilt::default());
+        let lset = Arc::new(HearsBuilds::default());
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         {
             let (lset, seen) = (Arc::clone(&lset), Arc::clone(&seen));
@@ -5430,16 +5428,16 @@ mod lifecycle_tests {
         let mut build = BuildSequence::begin(|line| println!("{line}")).expect("void");
         build.reach(InitHookState::AfterCallbackInit);
         build.ca_link_init(&db, Vec::new()).await;
-        let held = db.scan_control().hold_dyn_links();
+        let held = BuildHold::of(&db);
         build.finish(&db, held, None).await.unwrap();
         assert_eq!(
             *seen.lock().unwrap(),
             [
-                ("initHookAfterInitialProcess", 0),
-                ("initHookAfterIocBuilt", 1)
+                ("initHookAfterInitialProcess", vec!["building"]),
+                ("initHookAfterIocBuilt", vec!["building", "built"])
             ]
         );
-        assert_eq!(lset.heard(), 1);
+        assert_eq!(lset.heard(), ["building", "built"]);
     }
 
     /// C `asInitCommon` runs `asCaStart` for any IOC (`asDbLib.c:147`), so
@@ -5500,7 +5498,7 @@ mod lifecycle_tests {
         let mut build = BuildSequence::begin_mode(mode, |line| println!("{line}")).expect("void");
         build.reach(InitHookState::AfterCallbackInit);
         build.ca_link_init(db, Vec::new()).await;
-        let held = db.scan_control().hold_dyn_links();
+        let held = BuildHold::of(db);
         build.finish(db, held, None).await.unwrap();
         assert_eq!(ioc_run(), 0);
         assert_eq!(ioc_shutdown(), 0);

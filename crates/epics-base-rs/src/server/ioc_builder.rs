@@ -20,7 +20,7 @@ use super::ioc_app::{
     BuildSteps, BuildWalk, DeviceSupportContext, Installed, LinkSetInstaller, Registrations,
     ServerInitArgs,
 };
-use super::scan::DynLinksHeld;
+use super::scan::BuildHold;
 use super::{autosave, db_loader};
 
 /// Builder that performs all IOC-level database population, record
@@ -405,7 +405,6 @@ impl IocBuilder {
     )> {
         let (db, autosave_config, _, held) =
             self.build_through(begin_unsequenced, link_init).await?;
-        db.ioc_built();
         drop(held);
         db.wait_for_starting_rec_dyn_links().await;
         Ok((db, autosave_config))
@@ -591,7 +590,7 @@ impl IocBuilder {
         Arc<PvDatabase>,
         Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
         T,
-        DynLinksHeld,
+        BuildHold,
     )> {
         let (db, link_set_installers) = self.load_records().await?;
         let Some(mut begun) = iocinit_begins() else {
@@ -834,13 +833,13 @@ mod tests {
     /// set registered at its `dbCaLinkInit` hears it once.
     #[epics_macros_rs::epics_test]
     async fn an_unsequenced_build_tells_its_link_sets_once_built() {
-        use crate::server::database::CountsIocBuilt;
+        use crate::server::database::HearsBuilds;
         use crate::server::record::{FieldDesc, ProcessOutcome};
         use std::sync::Mutex;
 
         struct Pass1Probe {
-            lset: Arc<CountsIocBuilt>,
-            heard: Arc<Mutex<Option<usize>>>,
+            lset: Arc<HearsBuilds>,
+            heard: Arc<Mutex<Option<Vec<&'static str>>>>,
         }
         impl Record for Pass1Probe {
             fn record_type(&self) -> &'static str {
@@ -867,7 +866,7 @@ mod tests {
         }
 
         for served in [false, true] {
-            let lset = Arc::new(CountsIocBuilt::default());
+            let lset = Arc::new(HearsBuilds::default());
             let heard = Arc::new(Mutex::new(None));
             let installed = Arc::clone(&lset);
             let builder = IocBuilder::new()
@@ -887,8 +886,12 @@ mod tests {
             } else {
                 builder.build().await.unwrap();
             }
-            assert_eq!(*heard.lock().unwrap(), Some(0), "served={served}");
-            assert_eq!(lset.heard(), 1, "served={served}");
+            assert_eq!(
+                *heard.lock().unwrap(),
+                Some(vec!["building"]),
+                "served={served}"
+            );
+            assert_eq!(lset.heard(), ["building", "built"], "served={served}");
         }
     }
 

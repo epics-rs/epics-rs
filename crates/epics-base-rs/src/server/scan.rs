@@ -178,7 +178,7 @@ pub struct ScanControl {
     /// Never closes, and opens before `gate` can.
     dev_sup: Arc<crate::runtime::interrupt_accept::InterruptGate>,
     /// Open while the `recDynLink`s' commands are served: closed by a build
-    /// ([`Self::hold_dyn_links`]) and by `pause`.
+    /// ([`BuildHold`]) and by `pause`.
     dyn_links: Arc<crate::runtime::interrupt_accept::InterruptGate>,
     /// Set by C `scanInit`'s `buildScanLists`; never cleared.
     lists_built: std::sync::atomic::AtomicBool,
@@ -294,13 +294,6 @@ impl ScanControl {
         &self.dyn_links
     }
 
-    /// Hold the `recDynLink`s' commands back for a build of this database,
-    /// until the build ends or, by [`DynLinksHeld::until_run`], its `iocRun`.
-    pub(crate) fn hold_dyn_links(self: &Arc<Self>) -> DynLinksHeld {
-        self.dyn_links.set(false);
-        DynLinksHeld(Some(self.clone()))
-    }
-
     /// The facility's current state — what every gate reads.
     pub fn ctl(&self) -> ScanCtl {
         if self.gate.is_open() {
@@ -391,22 +384,38 @@ impl ScanControl {
     }
 }
 
-/// A build's hold on its database's `recDynLink` commands. Every way out of
-/// the build ends it but the one an `iocRun` follows.
+/// A build's hold on its database: the link sets hear
+/// [`LinkSet::ioc_building`](crate::server::database::LinkSet::ioc_building)
+/// and the `recDynLink`s' commands wait. Every way out of the build ends it.
 #[must_use]
-pub(crate) struct DynLinksHeld(Option<Arc<ScanControl>>);
+pub(crate) struct BuildHold {
+    db: Arc<PvDatabase>,
+    /// An `iocRun` follows, whose [`ScanControl::run`] serves the commands.
+    runs: bool,
+}
 
-impl DynLinksHeld {
-    /// The build is `iocBuilt`: its [`ScanControl::run`] ends the hold.
-    pub(crate) fn until_run(mut self) {
-        self.0 = None;
+impl BuildHold {
+    /// A build of `db` begins.
+    pub(crate) fn of(db: &Arc<PvDatabase>) -> Self {
+        db.scan_control().dyn_links.set(false);
+        db.ioc_building();
+        Self {
+            db: db.clone(),
+            runs: false,
+        }
+    }
+
+    /// The build is `iocBuilt`.
+    pub(crate) fn ioc_built(mut self) {
+        self.runs = true;
     }
 }
 
-impl Drop for DynLinksHeld {
+impl Drop for BuildHold {
     fn drop(&mut self) {
-        if let Some(ctl) = &self.0 {
-            ctl.dyn_links.set(true);
+        self.db.ioc_built();
+        if !self.runs {
+            self.db.scan_control().dyn_links.set(true);
         }
     }
 }

@@ -1367,6 +1367,7 @@ mod tests {
     };
     use crate::server::ioc_builder::IocBuilder;
     use crate::server::record::{FieldDesc, Record};
+    use crate::server::scan::BuildHold;
     use crate::types::RecordName;
     use std::collections::HashMap;
     use tokio::sync::watch;
@@ -1821,7 +1822,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        db.scan_control().hold_dyn_links().until_run();
+        BuildHold::of(&db).ioc_built();
         db
     }
 

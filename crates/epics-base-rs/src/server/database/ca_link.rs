@@ -171,7 +171,7 @@ impl CaLinks {
             .map(|(_, route)| matches!(route, Route::Local(_)))
     }
 
-    fn network(&self) -> Option<DynLinkSet> {
+    pub(crate) fn network(&self) -> Option<DynLinkSet> {
         self.network.read().clone()
     }
 
@@ -511,12 +511,6 @@ impl LinkSet for CaLinks {
             && let Some(net) = self.network.read().as_deref()
         {
             net.remove_link(holder, link);
-        }
-    }
-
-    fn ioc_built(&self) {
-        if let Some(net) = self.network() {
-            net.ioc_built();
         }
     }
 

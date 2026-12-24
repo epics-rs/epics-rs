@@ -8,7 +8,7 @@
 //! NaN or infinite speed or acceleration unchecked, and the products and
 //! quotients they derive (|UREV|·S 2704, 3958; VELO/|UREV| 2693; ACCL
 //! 515; JAR 4061) overflow a finite one; the move and jog then send the
-//! non-finite rate. A put is refused and a load takes the defaults.
+//! non-finite rate. A put is refused and a loaded field takes its default.
 
 use crate::fields::{VelocityFields, m};
 use crate::flags::AccsUsed;
@@ -130,8 +130,9 @@ impl VelocityChange {
     fn apply_accu_cascade(&mut self) {
         // C updateACCL_ACCSfromVELO (motorRecord.cc:523-546): recomputes/posts
         // the ACCU-named slave field in both the velo > vbas and velo <= vbas
-        // cases.
-        if self.vel.accu == AccsUsed::ACCS {
+        // cases. An ACCL of 0 was derived from ACCS at a VELO of 0 and is no
+        // master: C makes ACCS infinite of it (539).
+        if self.vel.accu == AccsUsed::ACCS || self.vel.accl == 0.0 {
             self.update_accl_from_accs();
         } else {
             self.update_accs_from_accl();
@@ -440,7 +441,12 @@ impl VelocityChange {
             range_check(&mut vel.jvel, vel.vbas, vel.vmax);
         }
         if vel.jar == 0.0 {
-            vel.jar = vel.velo / vel.accl;
+            // C's quotient is 0/0 for an ACCS loaded without a VELO.
+            vel.jar = if vel.accl == 0.0 {
+                vel.accs
+            } else {
+                vel.velo / vel.accl
+            };
         }
         if vel.hvel == 0.0 {
             vel.hvel = vel.vbas;
@@ -498,5 +504,25 @@ mod tests {
         change.accs(4.0);
         assert_eq!(change.vel.accu, AccsUsed::ACCL);
         assert_eq!(change.vel.accl, 5.0 / 4.0);
+    }
+
+    #[test]
+    fn an_accl_of_zero_leaves_accs_the_master_until_there_is_a_speed() {
+        let puts: [(&str, fn(&mut VelocityChange)); 2] =
+            [("VELO", |c| c.velo(8.0)), ("S", |c| c.s(8.0))];
+        for (put, special) in puts {
+            for (accs, accl) in [(4.0, 2.0), (0.0, 0.0)] {
+                let vel = VelocityFields {
+                    accl: 0.0,
+                    accs,
+                    ..VelocityFields::default()
+                };
+                let mut change = VelocityChange::new(&MotorRecord::new(), vel, 1.0);
+                change.vbas(0.0);
+                assert_eq!((change.vel.accs, change.vel.accl), (accs, 0.0), "{put}");
+                special(&mut change);
+                assert_eq!((change.vel.accs, change.vel.accl), (accs, accl), "{put}");
+            }
+        }
     }
 }

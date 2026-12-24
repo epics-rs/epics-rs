@@ -908,10 +908,14 @@ pub(super) fn motor_load_field(
     name: &str,
     value: EpicsValue,
 ) -> CaResult<()> {
-    if rec.internal.init_invariants_synced
-        && let Some(why) = no_loaded_setting(name, &value)
-    {
-        return Err(refused(name, why));
+    if rec.internal.init_invariants_synced {
+        if let Some(why) = no_loaded_setting(name, &value) {
+            return Err(refused(name, why));
+        }
+        // Before init the sync judges a speed with the ceiling above it.
+        if SPEEDS.contains(&name) && matches!(value, EpicsValue::Double(v) if !v.is_finite()) {
+            return Err(refused(name, "not finite"));
+        }
     }
     motor_store_field(rec, name, value)?;
     match name {
@@ -1630,10 +1634,14 @@ pub(super) fn motor_drop_loaded_non_settings(rec: &mut MotorRecord) {
         let default = motor_get_field(&defaults, name).expect("a declared field");
         motor_store_field(rec, name, default).expect("the field's own type");
     }
+    report_defaults(rec, &dropped, "loaded as NaN or infinite");
+}
+
+fn report_defaults(rec: &MotorRecord, fields: &[&str], why: &str) {
     epics_base_rs::runtime::log::errlog_vprintf(format_args!(
-        "{}: motor init_record: {} loaded as NaN or infinite, default taken\n",
+        "{}: motor init_record: {} {why}, default taken\n",
         rec.trace().record(),
-        dropped.join(", "),
+        fields.join(", "),
     ));
 }
 
@@ -1810,23 +1818,44 @@ pub(crate) fn motor_sync_resolution_at_init(rec: &mut MotorRecord) {
 /// divide by the final UREV (C runs both inside the same
 /// check_speed_and_resolution call, resolution first).
 pub(crate) fn motor_sync_speed_at_init(rec: &mut MotorRecord) {
-    let sync = |vel: VelocityFields| {
-        let mut change = VelocityChange::new(rec, vel, rec.conv.urev);
-        change.sync_at_init();
-        change.admit()
-    };
-    // A load the sync cannot keep finite leaves the fields at their
-    // defaults, as a dropped put leaves them as they were; ACCU, a menu,
-    // keeps its load. The defaults sync finite (0, ACCL 0.2, BACC 0.5) at
-    // any UREV motor_sync_resolution_at_init leaves.
-    let defaults = VelocityFields {
+    if let Some(finite) = synced_speeds(rec) {
+        finite.commit(rec);
+        return;
+    }
+    // A loaded speed the sync cannot keep finite is left at its default, as
+    // a refused put leaves it as it was; the others keep their load. The
+    // defaults sync finite at any UREV motor_sync_resolution_at_init leaves.
+    let loaded = SPEEDS.map(|name| motor_get_field(rec, name).expect("a declared field"));
+    rec.vel = VelocityFields {
         accu: rec.vel.accu,
         ..VelocityFields::default()
     };
-    let finite = sync(rec.vel.clone())
-        .or_else(|| sync(defaults))
-        .expect("the default velocity fields sync finite");
-    finite.commit(rec);
+    let mut dropped = Vec::new();
+    for (name, value) in SPEEDS.into_iter().zip(loaded) {
+        let kept = rec.vel.clone();
+        motor_store_field(rec, name, value).expect("the field's own type");
+        if synced_speeds(rec).is_none() {
+            rec.vel = kept;
+            dropped.push(name);
+        }
+    }
+    synced_speeds(rec)
+        .expect("each step synced finite")
+        .commit(rec);
+    report_defaults(rec, &dropped, "would leave a speed NaN or infinite");
+}
+
+/// The speeds and accelerations, a ceiling ahead of what it clamps and a
+/// speed ahead of the acceleration derived from it.
+const SPEEDS: [&str; 14] = [
+    "SMAX", "VMAX", "SBAS", "VBAS", "S", "VELO", "ACCL", "ACCS", "SBAK", "BVEL", "BACC", "HVEL",
+    "JVEL", "JAR",
+];
+
+fn synced_speeds(rec: &MotorRecord) -> Option<FiniteVelocity> {
+    let mut change = VelocityChange::new(rec, rec.vel.clone(), rec.conv.urev);
+    change.sync_at_init();
+    change.admit()
 }
 
 /// C `motorRecord.cc:653-670` — CARD is a function of the OUT link's TYPE:

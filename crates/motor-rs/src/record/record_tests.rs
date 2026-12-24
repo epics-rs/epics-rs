@@ -8147,7 +8147,8 @@ fn test_load_negative_accl_derives_accs_at_init() {
 #[test]
 fn test_accl_zero_from_accs_stands_in_for_the_divide_by_zero() {
     // An ACCS put derives ACCL 0 from a VELO of 0 (C 503). C then divides
-    // by zero (539, 2048): rs keeps ACCS and homes at the 0.1 floor's rate.
+    // by zero (2048): rs homes at the 0.1 floor's rate until a VELO put
+    // derives ACCL from the ACCS kept.
     let mut rec = MotorRecord::new();
     rec.conv.mres = 1.0;
     rec.init_record(0).unwrap();
@@ -8155,8 +8156,6 @@ fn test_accl_zero_from_accs_stands_in_for_the_divide_by_zero() {
     rec.put_field("VELO", EpicsValue::Double(0.0)).unwrap();
     rec.put_field("ACCS", EpicsValue::Double(5.0)).unwrap();
     assert_eq!(rec.vel().accl, 0.0);
-    rec.put_field("VELO", EpicsValue::Double(4.0)).unwrap();
-    assert_eq!(rec.vel().accs, 5.0);
 
     rec.stat.msta = MstaFlags::DONE;
     rec.put_field("HVEL", EpicsValue::Double(2.0)).unwrap();
@@ -8167,6 +8166,9 @@ fn test_accl_zero_from_accs_stands_in_for_the_divide_by_zero() {
         _ => None,
     });
     assert_eq!(accel, Some(20.0));
+
+    rec.put_field("VELO", EpicsValue::Double(4.0)).unwrap();
+    assert_eq!((rec.vel().accs, rec.vel().accl), (5.0, 0.8));
 }
 
 #[test]
@@ -9041,29 +9043,110 @@ fn a_velocity_put_whose_derivation_overflows_is_refused() {
     }
 }
 
+fn loaded_speeds(accu: i16, loads: &[(&str, f64)]) -> MotorRecord {
+    let mut rec = MotorRecord::new();
+    rec.put_field("ACCU", EpicsValue::Short(accu)).unwrap();
+    for &(f, v) in loads {
+        rec.put_field(f, EpicsValue::Double(v)).unwrap();
+    }
+    rec.init_record(0).unwrap();
+    rec.init_record(1).unwrap();
+    rec
+}
+
+fn speed(rec: &MotorRecord, field: &str) -> f64 {
+    rec.get_field(field).unwrap().to_f64().unwrap()
+}
+
 #[test]
-fn a_loaded_velocity_that_is_not_finite_takes_the_defaults() {
+fn a_loaded_speed_that_is_not_finite_takes_its_default_and_no_other_does() {
     // check_speed_and_resolution keeps each: S 2 at UREV 1e308 makes VELO
     // infinite (3958), a NaN VELO stays, and ACCL 1e-320 makes ACCS
-    // infinite (4046). The whole family takes its synced defaults; ACCU,
-    // a menu, keeps its load.
-    for loads in [
-        &[("UREV", 1e308), ("S", 2.0)][..],
-        &[("MRES", 0.01), ("VMAX", 10.0), ("VELO", f64::NAN)],
-        &[("MRES", 0.01), ("VELO", 1.0), ("ACCL", 1e-320)],
+    // infinite (4046).
+    let (nan, inf) = (f64::NAN, f64::INFINITY);
+    for (loads, kept) in [
+        (
+            &[("UREV", 1e308), ("S", 2.0), ("HVEL", 3.0)][..],
+            &[("S", 0.0), ("VELO", 0.0), ("ACCL", 0.2), ("HVEL", 3.0)][..],
+        ),
+        (
+            &[("VMAX", 10.0), ("VELO", nan), ("ACCL", 0.3), ("JVEL", 3.0)],
+            &[("VMAX", 10.0), ("VELO", 0.0), ("ACCL", 0.3), ("JVEL", 3.0)],
+        ),
+        (
+            &[("VMAX", 10.0), ("VELO", inf)],
+            &[("VMAX", 10.0), ("VELO", 10.0)],
+        ),
+        (
+            &[("VMAX", inf), ("VELO", 5.0)],
+            &[("VMAX", 0.0), ("VELO", 5.0)],
+        ),
+        (
+            &[("VELO", 1.0), ("ACCL", 1e-320)],
+            &[("VELO", 1.0), ("ACCL", 0.2), ("ACCS", 5.0)],
+        ),
+        (
+            &[("VELO", 1.0), ("ACCL", 0.5), ("ACCS", 1e-320)],
+            &[("VELO", 1.0), ("ACCL", 0.5), ("ACCS", 2.0)],
+        ),
+        (
+            &[("VELO", 1.0), ("HVEL", nan), ("BACC", inf), ("JAR", nan)],
+            &[("VELO", 1.0), ("HVEL", 0.0), ("BACC", 0.5), ("JAR", 5.0)],
+        ),
     ] {
-        let mut rec = MotorRecord::new();
-        rec.put_field("ACCU", EpicsValue::Short(1)).unwrap();
-        for &(f, v) in loads {
-            rec.put_field(f, EpicsValue::Double(v)).unwrap();
+        for accu in [0, 1] {
+            let rec = loaded_speeds(accu, loads);
+            for &(f, v) in kept {
+                assert_eq!(speed(&rec, f), v, "{loads:?} ACCU {accu}: {f}");
+            }
+            assert_eq!(rec.vel().accu, AccsUsed(accu), "{loads:?}");
         }
-        rec.init_record(0).unwrap();
-        rec.init_record(1).unwrap();
-        let (speeds, accu, _) = velocity_state(&rec);
-        let mut defaults = [0.0; 14];
-        defaults[6] = 0.2; // ACCL
-        defaults[9] = 0.5; // BACC
-        assert_eq!((speeds, accu), (defaults, AccsUsed::ACCS), "{loads:?}");
+    }
+}
+
+#[test]
+fn a_restored_speed_that_is_not_finite_is_refused() {
+    for field in VELOCITY_FIELDS {
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut rec = velocity_record(0.01, 10.0);
+            let before = velocity_state(&rec);
+            rec.load_field(field, EpicsValue::Double(v)).unwrap_err();
+            assert_eq!(velocity_state(&rec), before, "{field} {v}");
+        }
+    }
+}
+
+/// C's JAR is VELO/ACCL, 0/0 here. Its first VELO put then makes ACCS
+/// infinite at ACCU=Accl, and motorSim runs to -2147483648 steps.
+#[test]
+fn an_accs_loaded_without_a_velo_keeps_every_speed_and_stays_the_master() {
+    for accu in [0, 1] {
+        let mut rec = loaded_speeds(
+            accu,
+            &[
+                ("MRES", 0.01),
+                ("ACCS", 4.0),
+                ("VMAX", 10.0),
+                ("HVEL", 2.0),
+                ("BVEL", 1.0),
+            ],
+        );
+        for (f, v) in [
+            ("VMAX", 10.0),
+            ("SMAX", 5.0),
+            ("HVEL", 2.0),
+            ("BVEL", 1.0),
+            ("VELO", 0.0),
+            ("ACCS", 4.0),
+            ("ACCL", 0.0),
+            ("JAR", 4.0),
+        ] {
+            assert_eq!(speed(&rec, f), v, "ACCU {accu}: {f}");
+        }
+        rec.put_field("VELO", EpicsValue::Double(1000.0)).unwrap();
+        for (f, v) in [("VELO", 10.0), ("ACCS", 4.0), ("ACCL", 2.5)] {
+            assert_eq!(speed(&rec, f), v, "ACCU {accu} after the put: {f}");
+        }
     }
 }
 

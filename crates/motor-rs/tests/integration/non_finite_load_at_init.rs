@@ -150,7 +150,8 @@ async fn loaded_settings_that_are_not_a_number_are_named_once_for_the_record() {
         .register_record_type(name, factory)
         .db_string(
             r#"record(motor, "NS:bad") { field(MRES, "0.01") field(RDBD, "nan") field(DHLM, "nan") field(DLLM, "-5") field(DLY, "inf") field(OFF, "nan") }
-record(motor, "NS:good") { field(MRES, "0.01") field(DHLM, "inf") field(DLLM, "-inf") }
+record(motor, "NS:good") { field(MRES, "0.01") field(DHLM, "inf") field(DLLM, "-inf") field(ACCS, "4") }
+record(motor, "NS:speed") { field(MRES, "0.01") field(VMAX, "10") field(VELO, "nan") field(HVEL, "inf") field(ACCL, "nan") }
 "#,
             &HashMap::new(),
         )
@@ -162,7 +163,8 @@ record(motor, "NS:good") { field(MRES, "0.01") field(DHLM, "inf") field(DLLM, "-
     assert_eq!(
         *lines.lock().unwrap(),
         [
-            "NS:bad: motor init_record: OFF, DHLM, RDBD, DLY loaded as NaN or infinite, default taken\n"
+            "NS:bad: motor init_record: OFF, DHLM, RDBD, DLY loaded as NaN or infinite, default taken\n",
+            "NS:speed: motor init_record: VELO, ACCL would leave a speed NaN or infinite, default taken\n",
         ]
     );
     for (field, value) in [
@@ -175,4 +177,5 @@ record(motor, "NS:good") { field(MRES, "0.01") field(DHLM, "inf") field(DLLM, "-
         assert_eq!(num(&db, &format!("NS:bad.{field}")), value, "{field}");
     }
     assert_eq!(num(&db, "NS:good.DHLM"), f64::INFINITY);
+    assert_eq!(num(&db, "NS:speed.VMAX"), 10.0);
 }

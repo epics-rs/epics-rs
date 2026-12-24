@@ -1530,6 +1530,23 @@ impl AsyncDbHandle {
         Some(snap)
     }
 
+    /// C `dbGet(&addr, dbr_type, buf, NULL, &count, NULL)`: the value of
+    /// [`Self::db_get`] alone. It reads `name`'s record and no other: a field
+    /// like `calc`'s `A` has its metadata from its link's target, which the
+    /// caller may hold. Only a `DBR_STRING`, rendered by that metadata, needs
+    /// it here too.
+    pub fn db_get_value(
+        &self,
+        name: impl AsRef<[u8]>,
+        dbr_type: crate::types::DbFieldType,
+        count: usize,
+        own: Option<OwnRecord<'_>>,
+    ) -> Option<EpicsValue> {
+        let db = self.db()?;
+        let target = db.db_get_target(name.as_ref())?;
+        db.db_get_value(&target, dbr_type, count, own)
+    }
+
     /// The address of `name` for reading its value again and again.
     pub fn db_get_addr(&self, name: impl AsRef<[u8]>) -> DbGetAddr {
         DbGetAddr {

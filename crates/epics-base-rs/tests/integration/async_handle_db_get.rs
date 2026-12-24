@@ -887,3 +887,50 @@ async fn an_address_reads_a_record_held_elsewhere_at_the_holders_release() {
     assert_eq!(got_rx.recv().unwrap(), Some(EpicsValue::Double(7.5)));
     reader.join().unwrap();
 }
+
+/// C's `dbGet` without options reads the record it names and no other: `C.A`
+/// has its metadata from `H`, which this caller holds without lending it.
+#[epics_macros_rs::epics_test]
+async fn db_get_value_leaves_the_link_target_alone() {
+    let db = ioc().await;
+    db.put_pv("C.A", EpicsValue::Double(2.6)).await.unwrap();
+    let h = db.async_handle();
+    let from_h = |name, ty, count| {
+        h.with_own("H", |_, _| h.db_get_value(name, ty, count, None))
+            .flatten()
+    };
+    let got = from_h("C.A", DbFieldType::Long, 1);
+    assert_eq!(got, Some(EpicsValue::Long(2)));
+    let got = from_h("S.VAL$", DbFieldType::Char, 3);
+    assert_eq!(got, Some(EpicsValue::CharArray(b"ab\0".to_vec().into())));
+    assert_eq!(from_h("S.VAL", DbFieldType::Long, 1), None);
+}
+
+#[epics_macros_rs::epics_test]
+async fn db_get_value_is_the_value_db_get_serves() {
+    let db = ioc().await;
+    let h = db.async_handle();
+    for (name, ty, count) in [
+        ("AI.VAL", DbFieldType::Float, 1),
+        ("AI.VAL", DbFieldType::String, 1),
+        ("M.VAL", DbFieldType::Short, 1),
+        ("M.VAL", DbFieldType::String, 1),
+        ("W.VAL", DbFieldType::Double, 2),
+        ("W.VAL", DbFieldType::Double, 8),
+        ("AI.RTYP", DbFieldType::String, 1),
+        ("NOSUCH.VAL", DbFieldType::Double, 1),
+    ] {
+        let want = h.db_get(name, ty, count, None).map(|s| s.value);
+        assert_eq!(h.db_get_value(name, ty, count, None), want, "{name}");
+    }
+    let own = |name, ty| {
+        h.with_own("AI", |rec, own| {
+            h.db_get_value(name, ty, 1, Some(own.of(&*rec)))
+        })
+        .flatten()
+    };
+    assert_eq!(
+        own("AI.VAL", DbFieldType::Double),
+        Some(EpicsValue::Double(1.5))
+    );
+}

@@ -29,6 +29,8 @@ drvScalerSoftConfigure("R", 1, "IN%s")
 drvScalerSoftConfigure("Q", 1, "Q%d")
 "#;
 
+// RTEMS-EXEC-MODEL-ALLOW(1): checked, not waived — ran and passed on the exec
+// backend. No CA server; `#[tokio::test]` gives the reactor.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_port_configured_by_the_script_counts() {
     let dir = tempfile::tempdir().unwrap();

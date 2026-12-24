@@ -48,7 +48,7 @@ async fn put(db: &PvDatabase, record: &str, value: EpicsValue) {
         .unwrap();
 }
 
-// RTEMS-EXEC-MODEL-ALLOW(5): checked, not waived — ran and passed on the exec
+// RTEMS-EXEC-MODEL-ALLOW(10): checked, not waived — ran and passed on the exec
 // backend (`EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p scaler-rs
 // --test integration soft_port_inputs::`). No CA server is built; the reactor
 // comes from `#[tokio::test]`, which the backend does not remove.

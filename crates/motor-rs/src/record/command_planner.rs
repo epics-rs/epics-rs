@@ -1523,11 +1523,9 @@ impl MotorRecord {
         self.internal.sent = Sent::running(self.pos.dval);
         self.internal.set_lval(self.pos.val);
         if self.conv.mres != 0.0 {
-            let rval = coordinate::to_long((self.pos.dval / self.conv.mres).round());
-            if self.pos.rval != rval {
-                self.mark(m::RVAL);
-            }
-            self.pos.rval = rval;
+            self.set_rval(coordinate::to_long(
+                (self.pos.dval / self.conv.mres).round(),
+            ));
         }
         self.internal.lrvl = self.pos.rval;
         if let Some(off) = variable_off {
@@ -1962,9 +1960,8 @@ impl MotorRecord {
             self.internal.asked,
             Some(Drive::Rval | Drive::Restored(Restored { rval: true, .. }))
         );
-        if !put && self.pos.rval != rval {
-            self.pos.rval = rval;
-            self.mark(m::RVAL);
+        if !put {
+            self.set_rval(rval);
         }
         self.internal.lrvl = lrvl;
     }
@@ -1975,7 +1972,14 @@ impl MotorRecord {
             self.mark(m::VAL);
         }
         self.pos.val = val;
-        if rval != self.pos.rval || rval != self.internal.lrvl {
+        if rval != self.internal.lrvl {
+            self.mark(m::RVAL);
+        }
+        self.set_rval(rval);
+    }
+
+    pub(super) fn set_rval(&mut self, rval: i32) {
+        if rval != self.pos.rval {
             self.mark(m::RVAL);
         }
         self.pos.rval = rval;
@@ -2004,10 +2008,9 @@ impl MotorRecord {
             true,
             self.pos.dval,
         ) {
-            Ok((dval, rval, off)) => {
+            Ok((_, _, off)) => {
                 self.pos.val = new_val;
-                self.pos.dval = dval;
-                self.pos.rval = rval;
+                self.set_rval(self.target_rval());
                 self.pos.off = off;
                 self.reframe_loads(self.conv.dir, Some(new_val));
                 self.set_userlimits();

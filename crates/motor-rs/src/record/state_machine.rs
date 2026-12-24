@@ -559,7 +559,7 @@ impl MotorRecord {
             let position = pretarget + frac * (self.pos.dval - pretarget);
             // C 967: the FRAC-scaled commanded raw position is posted to
             // RVAL; 973 derives CDIR from the unscaled raw error.
-            self.pos.rval = coordinate::to_long((position / self.conv.mres).round());
+            self.set_rval(coordinate::to_long((position / self.conv.mres).round()));
             self.stat.cdir = i16::from(self.raw_forward(self.pos.dval - self.pos.drbv));
             effects.commands.extend(
                 MotorCommand::MoveAbsolute {
@@ -651,7 +651,7 @@ impl MotorRecord {
             let position = pretarget + frac * (self.pos.dval - pretarget);
             // C 1016: the FRAC-scaled commanded raw position is posted to
             // RVAL; 1020 derives CDIR from the unscaled raw error.
-            self.pos.rval = coordinate::to_long((position / self.conv.mres).round());
+            self.set_rval(coordinate::to_long((position / self.conv.mres).round()));
             self.stat.cdir = i16::from(self.raw_forward(self.pos.dval - self.pos.drbv));
             effects.commands.extend(
                 MotorCommand::MoveAbsolute {

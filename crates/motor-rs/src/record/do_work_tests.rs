@@ -6052,6 +6052,61 @@ fn an_rval_written_back_as_read_is_no_new_target() {
     }
 }
 
+/// C does not mark the RVAL of a last leg (967, 1016).
+#[test]
+fn a_monitor_of_rval_sees_each_that_a_get_does() {
+    let posted = |axis: &mut Axis| {
+        let marks = std::mem::take(&mut axis.rec.internal.mmap);
+        (marks & crate::fields::m::RVAL as u32 != 0).then_some(axis.rec.pos.rval)
+    };
+    let axis = || {
+        let mut axis = Axis::new();
+        axis.write("BDST", 1.0);
+        axis.write("BVEL", 0.5);
+        axis.write("FRAC", 0.5);
+        axis.set("RTRY", 0);
+        axis
+    };
+
+    let mut moved = axis();
+    moved.write("VAL", 4.0);
+    assert_eq!(moved.pass(), [Move(3.0)]);
+    assert_eq!(posted(&mut moved), Some(400));
+    assert_eq!(moved.stopped(3.0), [Move(3.5)]);
+    assert_eq!(posted(&mut moved), Some(350));
+    assert_eq!(moved.stopped(3.5), []);
+    // A new offset sends nothing, so RVAL stays (2206-2226).
+    moved.set("SET", 1);
+    moved.write("VAL", 7.0);
+    assert_eq!(moved.pass(), []);
+    assert_eq!((moved.rec.pos.off, moved.rec.pos.rval), (3.0, 350));
+
+    let mut jogged = axis();
+    jogged.set("JOGF", 1);
+    assert_eq!(jogged.pass(), [Jog]);
+    jogged.moving(5.0);
+    jogged.set("JOGF", 0);
+    assert_eq!(jogged.pass(), [Stop]);
+    assert_eq!(jogged.stopped(6.0), [Move(5.0)]);
+    posted(&mut jogged);
+    assert_eq!(jogged.stopped(5.0), [Move(5.5)]);
+    assert_eq!(posted(&mut jogged), Some(550));
+
+    let mut loaded = axis();
+    loaded.set("SPMG", PAUSE);
+    loaded.set("SET", 1);
+    loaded.pass();
+    loaded.stopped(0.0);
+    posted(&mut loaded);
+    loaded.write("DVAL", 5.0);
+    loaded.pass();
+    loaded.write("VAL", 7.0);
+    loaded.pass();
+    loaded.set("SPMG", GO);
+    assert_eq!(loaded.pass(), [Load(5.0)]);
+    assert_eq!(posted(&mut loaded), Some(500));
+}
+
 /// In a closed loop no pass serves an RVAL put.
 #[test]
 fn an_rval_put_in_a_closed_loop_leaves_the_one_sent() {

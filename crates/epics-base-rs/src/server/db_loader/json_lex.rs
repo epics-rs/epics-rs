@@ -10,6 +10,7 @@
 //! `syntax error`.
 
 use crate::error::{CaError, CaResult, JsonLexFault};
+use crate::json5::is_string_body;
 
 use super::reader::Feed;
 
@@ -110,32 +111,6 @@ fn is_json_number(s: &[u8]) -> bool {
     }
 }
 
-/// The interior of a quoted string is `jsondqchar*` / `jsonsqchar*`
-/// (`dbLex.l:26-33`): no control character, no bare backslash escape of
-/// `u`, `x` or `1`-`9` unless it is the full `\xHH` / `\uHHHH` form.
-fn is_json_string_body(body: &[u8]) -> bool {
-    let mut i = 0;
-    while i < body.len() {
-        match body[i] {
-            b'\\' => {
-                let hex = |n: usize| {
-                    body.get(i + 2..i + 2 + n)
-                        .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
-                };
-                match body.get(i + 1) {
-                    Some(b'u') if hex(4) => i += 6,
-                    Some(b'x') if hex(2) => i += 4,
-                    Some(b'u' | b'x' | b'1'..=b'9') | None => return false,
-                    Some(_) => i += 2,
-                }
-            }
-            c if c < 0x20 => return false,
-            _ => i += 1,
-        }
-    }
-    true
-}
-
 impl Lexer<'_> {
     fn advance(&mut self) {
         if self.chars.get(*self.pos) == Some(b'\n') {
@@ -196,7 +171,7 @@ impl Lexer<'_> {
                 match self.string_end(c) {
                     Some(end) => {
                         let text = self.chars.bytes(start..end + 1).to_vec();
-                        let valid = is_json_string_body(&text[1..text.len() - 1]);
+                        let valid = is_string_body(&text[1..text.len() - 1], false);
                         while *self.pos <= end {
                             self.advance();
                         }

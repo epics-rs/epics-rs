@@ -4,16 +4,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::dbd_generated;
-use crate::device_support::scaler_asyn::ScalerDriver;
+use crate::device_support::scaler_asyn::{AcceptSlot, DoneInterrupt, ScalerDriver};
 use epics_base_rs::error::{CaError, CaResult};
-use epics_base_rs::server::database::sync_driver_wait;
+use epics_base_rs::server::database::{
+    AsyncDbHandle, ProcessCallback, RecordBand, sync_driver_wait,
+};
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::{
     CycleHooks, CycleMarks, CyclePostMask, DelayedCallback, DelayedCallbackOutcome, FieldDesc,
     FieldIx, FieldMetadataOverride, PostTable, ProcessAction, ProcessActions, ProcessOutcome,
     Record, declared_post_table, declared_set,
 };
-use epics_base_rs::types::{EpicsValue, PvString};
+use epics_base_rs::types::{EpicsValue, PvString, RecordName};
 
 /// Maximum number of scaler channels.
 pub const MAX_SCALER_CHANNELS: usize = 64;
@@ -116,10 +118,20 @@ pub struct ScalerRecord {
     dset: Option<ScalerDset>,
 
     /// C devScalerAsyn `pPvt->done`: raised by the driver's done interrupt
-    /// ([`DoneInterrupt`](crate::device_support::scaler_asyn::DoneInterrupt)),
-    /// read and cleared by `process()`.
+    /// ([`DoneInterrupt`]), read and cleared by `process()`.
     #[state]
     done: Arc<AtomicBool>,
+
+    /// C `pdeviceCallback`, whose `deviceCallbackFunc` (`scalerRecord.c:191-200`)
+    /// calls `process()` itself, past `dbProcess`'s disable test. `None` for
+    /// a record in no database.
+    #[state]
+    device_callback: Option<ProcessCallback>,
+    /// C `precord->name`, once the record is in a database.
+    #[state]
+    name: Option<RecordName>,
+    #[state]
+    band: RecordBand,
 
     /// Channel-1 preset captured by `process()` at the start of a
     /// REQSTART count, BEFORE the `pr[0] = NINT(tp*freq)`
@@ -179,6 +191,12 @@ pub struct ScalerRecord {
     /// The COUT put in flight is a finish edge's, so the COUTP put follows it.
     #[state]
     coutp_follows: bool,
+
+    /// The driver's puts in flight are a `process()` arm's or disarm's, so
+    /// `updateCounts` (`scalerRecord.c:453`) follows them. An autocount arm's
+    /// (`:533`) are followed by no read.
+    #[state]
+    counts_follow: bool,
 }
 
 impl ScalerRecord {
@@ -189,9 +207,15 @@ impl ScalerRecord {
         self.done.store(true, Ordering::Release);
     }
 
-    /// The `done` latch a done interrupt user raises.
-    pub(crate) fn done_latch(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.done)
+    /// The record's done interrupt user, C `registerInterruptUser` with the
+    /// `pdeviceCallback` its `init_record` handed to the dset.
+    pub(crate) fn done_interrupt(&self, accept: Arc<AcceptSlot>) -> DoneInterrupt {
+        DoneInterrupt::new(
+            Arc::clone(&self.done),
+            self.device_callback.clone(),
+            self.band.clone(),
+            accept,
+        )
     }
 
     /// Bind the dset `process()` calls (C `pscal->dset`).
@@ -246,6 +270,9 @@ impl Default for ScalerRecord {
             nm: std::array::from_fn(|_| PvString::new()),
             dset: None,
             done: Arc::default(),
+            device_callback: None,
+            name: None,
+            band: RecordBand::default(),
             reqstart_old_pr1: 0,
             special_actions: Vec::new(),
             side_effect_posts: &[],
@@ -253,6 +280,7 @@ impl Default for ScalerRecord {
             just_finished_user_count: false,
             process_posts: 0,
             coutp_follows: false,
+            counts_follow: false,
         }
     }
 }
@@ -302,7 +330,11 @@ impl ScalerRecord {
             counts = [0; MAX_SCALER_CHANNELS];
         } else if let Some(dset) = dset {
             let mut read = [0u32; MAX_SCALER_CHANNELS];
-            if dset.read(&mut read).is_ok() {
+            let status = match &self.name {
+                Some(name) => dset.read_from(name, &mut read),
+                None => dset.read(&mut read),
+            };
+            if status.is_ok() {
                 counts = read;
             }
         }
@@ -326,13 +358,25 @@ impl ScalerRecord {
             } else {
                 self.rat1
             };
-            if rate > 0.1 {
-                return Some(epics_base_rs::runtime::time::duration_from_secs(
-                    1.0 / rate as f64,
-                ));
-            }
+            return Self::refresh_delay(rate);
         }
         None
+    }
+
+    /// C `if (rate > .1) callbackRequestDelayed(pupdateCallback, 1.0/rate)`:
+    /// the comparison is in `double`, which the `f32` nearest 0.1 passes.
+    fn refresh_delay(rate: f32) -> Option<std::time::Duration> {
+        let rate = f64::from(rate);
+        (rate > 0.1).then(|| epics_base_rs::runtime::time::duration_from_secs(1.0 / rate))
+    }
+
+    /// [`Self::update_counts`], with the callback it schedules.
+    fn refresh_counts(&mut self, dset: Option<&mut dyn ScalerDriver>) -> Option<ProcessAction> {
+        let refresh = self.update_counts(dset)?;
+        Some(ProcessAction::DelayedCallbackAfter(
+            refresh,
+            UPDATE_CALLBACK,
+        ))
     }
 
     /// C `updateCallbackFunc`: `updateCounts` outside `process()`, which
@@ -534,6 +578,10 @@ impl ScalerRecord {
         let mut actions = ProcessActions::new();
         if let Some(dset) = dset {
             sync_driver_wait(|| self.start_autocount_on(dset, &mut actions));
+            let puts = dset.take_puts();
+            if !puts.is_empty() {
+                actions.push(ProcessAction::DbPutFields(puts));
+            }
         }
         // C scalerRecord.c:537-538 — once autocount is armed and
         // `ss = SCALER_STATE_COUNTING`, the record schedules the first
@@ -541,11 +589,8 @@ impl ScalerRecord {
         // 1.0/rat1)` when `rat1 > .1`. `update_counts()` has already run
         // earlier this process cycle (scalerRecord.c:453) and saw `ss !=
         // COUNTING`, so it could not queue this — emit it here directly.
-        if self.rat1 > 0.1 {
-            actions.push(ProcessAction::DelayedCallbackAfter(
-                epics_base_rs::runtime::time::duration_from_secs(1.0 / self.rat1 as f64),
-                UPDATE_CALLBACK,
-            ));
+        if let Some(delay) = Self::refresh_delay(self.rat1) {
+            actions.push(ProcessAction::DelayedCallbackAfter(delay, UPDATE_CALLBACK));
         }
         actions
     }
@@ -876,11 +921,15 @@ impl Record for ScalerRecord {
         // C scalerRecord.c:453 — read and display scalers. updateCounts()
         // zeroes the display while us==WAITING, recomputes T from S1/FREQ,
         // and (while counting) schedules the next periodic update.
-        if let Some(refresh) = self.update_counts(dset) {
-            actions.push(ProcessAction::DelayedCallbackAfter(
-                refresh,
-                UPDATE_CALLBACK,
-            ));
+        // C's arm has made its puts by then, so an arm that owes some is read
+        // once they are made (`db_put_fields_done`).
+        let puts = dset.as_deref_mut().map(|d| d.take_puts());
+        match puts.filter(|puts| !puts.is_empty()) {
+            Some(puts) => {
+                self.counts_follow = true;
+                actions.push(ProcessAction::DbPutFields(puts));
+            }
+            None => actions.extend(self.refresh_counts(dset)),
         }
 
         // C scalerRecord.c:455-468 — COUT on either edge, then a SECOND COUTP put
@@ -955,6 +1004,20 @@ impl Record for ScalerRecord {
         actions
     }
 
+    /// The read of an arm or disarm whose driver writes its inputs.
+    fn db_put_fields_done(&mut self) -> ProcessActions {
+        let mut actions = ProcessActions::new();
+        if std::mem::take(&mut self.counts_follow) {
+            let dset_cell = self.dset.clone();
+            let mut dset_guard = dset_cell.as_ref().map(|d| d.lock().unwrap());
+            let dset = dset_guard.as_deref_mut().map(|d| &mut **d);
+            if let Some(refresh) = self.refresh_counts(dset) {
+                actions.push(refresh);
+            }
+        }
+        actions
+    }
+
     /// The finish edge's COUTP put, once COUT's is done (`scalerRecord.c:457-463`).
     fn set_out_link_write_status(
         &mut self,
@@ -978,6 +1041,15 @@ impl Record for ScalerRecord {
     /// CNT-triggered process cycle. The queue is filled by `special()` and
     /// emptied here — the framework drains it on every put, so a put that queues
     /// nothing hands back nothing.
+    fn set_record_band(&mut self, band: RecordBand) {
+        self.band = band;
+    }
+
+    fn set_async_context(&mut self, name: RecordName, db: AsyncDbHandle) {
+        self.device_callback = Some(db.process_callback(&name));
+        self.name = Some(name);
+    }
+
     fn take_special_actions(&mut self) -> Vec<ProcessAction> {
         std::mem::take(&mut self.special_actions)
     }

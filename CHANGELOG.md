@@ -55,6 +55,7 @@ Start and stop
 - CA gateway: SIGTERM and SIGINT wait until accepted puts have reached the upstream IOC; a second signal, a second or more later, ends the gateway. Give the service manager's stop timeout room for it.
 - CA gateway `--supervised`: `quitFlag` ends the gateway and the supervisor starts the next one; `quitServerFlag`, SIGINT or SIGTERM end both. Change scripts that stop a supervised gateway with `quitFlag`.
 - dual-gateway-rs: an unknown or misspelt key in the TOML file stops the start. Correct it; the message names it.
+- mqtt: `mqttDriverConfigure` refuses a broker URL whose scheme is not `mqtt://` or `tcp://`, or whose port is no number from 1 to 65535, with an error line, and creates no port; it kept trying an address nobody wrote. A path after the port is ignored; it turned the port into 1883. Look at the URLs in `st.cmd`.
 
 Autosave
 
@@ -101,15 +102,19 @@ Command lines
 - Database: `ProcessVariable::set`, `set_with_origin`, `set_snapshot`, `set_snapshot_as`, `post_snapshot` and `post_property` return a `DbResult`, and its `value` is private; `PvDatabase::reopen_simple_pv` changes the type. `CommonFields::asl` is gone: use `FieldDesc::asl`. `FilteredMonitorEvent` gains `carried`.
 - Database: `ReadHook`, `ProcessVariable::read_snapshot` and `channel_io::get_read_snapshot` take the DBR type the client asked for.
 - Database: `CommonText`'s `flnk`, `inp`, `out`, `tsel` and `sdis` are methods and only read, and `RecordInstance::install_link_cache` is removed: change a link with a put to its field. `DbLink::new` takes the field's `LinkFieldType`.
+- Database: `decode_json_string` and `decode_json_string_token` return bytes, and `json5::Value::String` and `LsLoad::Text` hold a `PvString`.
 - Database: `IocBuilder::build` opens every link, as `iocInit` does. A link set registered after it no longer serves a link the build refused: give it to `register_link_type`. `PvDatabase::initialize_link_locality` opens only links no build opened.
 - Database: `ProcessCompletion::Async` holds a `PutCallback`, awaited as the receiver was; `DeferredNotify` and `DeferredNotifyPut` hold `notify` in place of `completion`. `PvDatabase::cancel_unanswerable_notify` is removed: dropping the `PutCallback` cancels the put, also one from `put_record_field_from_ca` that waits in a record's queue. A caller that does not wait uses `put_record_field_from_ca_no_notify`.
 - Database: `ProcessAction` gains `WriteDbLinkCallback` and `WriteDbLinkByTarget`, and `PutAdmission` gains `Opening`. `CaLinkGet::string` returns a `LinkString`, the text with the alarm and time of its update, and `LinkEventStore::note_string` takes one.
+- Database: `connected` is a method of the trait `ClientChannel`, not of `dyn ClientChannel`: import the trait to call it.
 - Records: the `calc` and `ocal` of `CalcRecord`, `CalcoutRecord`, `ScalcoutRecord` and `AcalcoutRecord`, `SwaitRecord::calc` and `TransformRecord::calcs` are a `PvString`, not a `String`.
+- Database: `ProcessAction` also gains `DbPutFields`.
 - Database: `ioc_app::take_group_load_requests` returns `GroupFile`s, each the request with its opened file; `GroupFile::read` gives the text.
 - Access security: `InpEvent` gains `Pva { reading, number }`.
 - Access security: `AccessRule::method` and `authority` are a `CredentialClause`, and `inp_link_target` is removed.
 - libcom: needs tokio 1.54 or later: `cargo update -p tokio`.
 - PVA data: `encode_pv_request_value`, `EncodePvRequest::encode_pv_request`, `encode_pv_field`, `encode_pv_field_with_bitset` and `RawPvRequest::encode` return a `Result`. `pvdata::encode::TypeCache` is a struct, and `CachedType` has no `height` and `nodes`. `ValueDescMismatch` gains `UntypedAny`.
+- PVA data: a field `timestamp` or `time_stamp` of a `#[derive(NTScalar)]` struct is the member `timeStamp`, and `value_alarm` is `valueAlarm`, where they went out under their Rust names. A client built with this version reads time 0, without an error, from a server of an older one with such a field: rebuild the server too. A field that is no member of NTScalar needs `#[nt(meta, rename = "...")]`; an unknown `#[nt(...)]` argument, or an NTTable column that is no `Vec<T>`, does not compile.
 - PVA server: `SharedPV::on_put` handlers take a marked `pvdata::Value`: post it with `post_value`. `attach_channel` and `detach_channel` take a `ChannelControl`. After `SharedPV::close` a monitor is told Disconnected and connects again, where it was told Finished; `SharedSource::remove` disconnects clients.
 - PVA server: `ChannelSource::resolve_owner` returns `Option<ChannelOwner>`, `ChannelSource::put_value` of a PV that cannot be read gets only the fields sent, and `service::Args::get_named_or` returns a `Result`. `MonitorControlOp::note_consumed` is deprecated.
 - PVA server: `SubscriptionSeed` gains `judge`, who says whether a client may still read an open monitor. `None` asks `revalidate_read` by the name, as before; a source that can put something else under a name gives a `ReadJudge`. A source that wraps another and refuses reads by its own changeable rule asks both in the judge it passes on.
@@ -125,14 +130,19 @@ Command lines
 - pvalink: `PvaLink`'s writes, `PvaLinkRegistry::attach_link` and `detach_link`, and `PvaLink::scan_forward` take the `LinkSerial` of the link that asks, `put_out_*` its `LinkRef`; `ChannelLink` gains `link`, `PvaLinkError` gains `Removed`.
 - pvalink: `PvaLinkResolver::open_link_for_record`, `open_json_link_for_record`, `open_out_link` and `open_json_out_link` take the `LinkRef` of the link they attach.
 - pvalink: PVA links start to receive when the IOC is built. For a `PvDatabase` that neither `IocBuilder` nor `IocApplication` built, call `LinkSet::ioc_built` on the resolver `install_pvalink_resolver` returns.
+- saveData: the texts of `save_data::mda`, and what `ReqFile::read_mac_id` and `read_string` return, are `PvString`. `ReqFile::open`, `mda::file_status` and `task::save_data_init` take `impl AsRef<[u8]>`; no macros are an empty text for `ReqFile::open`.
+- saveData: `mda::Scan`, `Positioner`, `Detector` and `Trigger` gain fields. `Scan::first_scan`, `truncate_message` and `write_scan_rec_in_progress` are removed: call `mda::begin` and `mda::write_headers` in place of the last.
 - autosave: `AutosaveStartupConfig::save_file_path` and `status_prefix` are removed: use `set_save_file_path` and `set_status_prefix` of its `settings`. `SaveEntry::array_fprintfs` is removed: leave the field out. `save_file::save_text` is removed: `value_to_save_str` returns its text.
 - asyn: `AsynRecord::aout`, `ainp`, `ieos` and `oeos` are a `PvString`, not a `String`.
 - asyn: `ParamSetValue` gains `ValueAsOf`, a value with the moment it was decided.
 - modbus: `UnwrappedResponse` gains `slave`.
+- std: `EpidFastPvt` gains `held` and `held_for`.
+- scaler: `CountSource::sample` takes the scaler that reads, if one does. `SoftScalerPorts::deliveries` is removed: the inputs are read when the scaler reads.
 - ad-core: `FrameStatus::Ok` carries the `AsOf` at which the frame's close began, and `FlushStep::Frame` an `as_of`; its file name, number and path fields are in the new `FlushStep::Opening`. `ParamUpdate` gains `AsOf`, and `From<ParamUpdate> for SideParam` is replaced by `SideParam::of`, which returns an `Option`.
 - ad-core: `ADError` gains `OutOfMemory`.
 - ad-plugins: `Hdf5Writer::flush_swmr` returns an `ADResult`, and the fields `total_runtime` and `total_bytes` are removed.
 - ad-core: `NDPluginFileBase::create_file_name` and `open_file_name` return an `ADResult`: a template that makes no name is an error.
+- mqtt: `MqttConfig::parse_broker_url` returns a `MqttResult`, and `MqttError` gains `InvalidBrokerUrl`.
 - libcom and stream: `cfmt`'s print functions write to an `impl Sink`, which `Vec<u8>` is, and those of `cprintf` return whether they printed.
 - stream: `StreamRecordType::init_record` runs once and returns nothing; the `StreamInitArgs` come from the new `init_args`, which does not get the record. `StreamCoreHooks` gains `put_off`, `StreamCoreLock::dispatch` returns an `isize`, and `core::Dispatch` and `core::Resume` are removed.
 - procserv: `ChildSpec::args` and `ChildConfig::args` are `Vec<OsString>`; `ProcServError::ListenerBind` has `role`, `endpoint` and `source`; `sidecar::LogFile::new` takes the `LoggingConfig` and replaces `open`, `reopen` is no longer async, and `write_chunk` takes `&mut self`; `WelcomeCtx` has `log` in place of `log_path`, `info_message1` takes an `Option<LogLine>`, and `daemon::fork_and_go` returns a `Launcher` for `ProcServ::with_launcher`.
@@ -157,6 +167,20 @@ Command lines
 - iocsh: of several lines pasted at the prompt, or typed while a command runs, every one is run; only the first was.
 - saveData: it reads its file system, directory and base name, which it took for empty, so that it saved no scan. An extra PV that is an array of characters is saved whole.
 - saveData: an extra PV that is an array of strings is saved with its first string; it was saved empty.
+- saveData: a `[fileSystem]` directory is used by its whole name, up to 254 characters, and a longer name is refused with a message. As in C, the name was cut to 39 characters: refused as "RW permission denied !!!", or the data went into the directory of the cut name.
+- saveData: `saveData_Init` takes the whole name of its request file and all of its macros. As in C, both were cut to 39 characters and a macro's value to 19, so the file was not found, or PVs were looked for under a cut name.
+- saveData: a finished data file is no longer overwritten. The 100th scan with one number, and each one after it, wrote over `_99`, and a scan that started while its directory was away could empty the file of its name; it takes the next free `_nn` now and says so.
+- saveData: a file is reported as written only after its close succeeded, so a full NFS disk or quota is noticed, tried again and named.
+- saveData: after a header that could not be written, or a scan that was not saved, the next inner scan no longer goes into the file before it or over another scan's points.
+- saveData: a scan that is not saved is answered too; the next one waited on `.AWAIT` for good. Scans linked in a ring no longer hang saveData.
+- saveData: NPTS written while its scan runs counts from the next run on; it damaged the file. A detector or positioner whose IOC goes away during a scan keeps the points it had.
+- saveData: the descriptions of positioners, read-backs and detectors are in every header; one could be empty. Names, units, descriptions and paths that are not UTF-8, such as a Latin-1 `µ` or `°`, are used and saved as they are.
+- saveData: a break of the connection to a scan record in another IOC no longer cuts a 2-D scan into several files, saves it twice or stops the scan, and a scan started during the break is saved with its own settings.
+- saveData no longer waits for a connecting PV of another IOC while its own message queue is full.
+- sscan: a detector or read-back PV in the scan's own IOC that is an array or a string is recorded with its value; it was recorded as 0 under "SCAN Complete", without an alarm.
+- sscan: a pause, an abort or a process pass from outside during the last array read no longer leaves the scan BUSY or ends it with wrong arrays, and a put-callback to EXSC is always answered. A pause right before a step's puts no longer leaves the scan standing.
+- sscan: a pause no longer takes PDLY, DDLY or the client wait from the point it ends on, and a pass from outside (PROC, FLNK, a PP put) no longer cuts PDLY, DDLY or RDLY short, where C reads the point at once.
+- sscan: GO in `alignParms.db` starts the scan behind the settings it sends. The start could arrive first, as it does in C, and the scan ran with the old ones; an IOC that loads its own copy of the file still does that.
 - autosave: a name that ends at its dot, such as `xxx:saveData_fileSystem.$`, is restored; nothing was, and the next save wrote empty values over the `.sav` file.
 - autosave: a write or an fsync that fails, as on a full disk, no longer replaces the last good save, request or `asVerify` file; the save is tried again.
 - autosave: a change or a trigger that comes while a set is being saved is in the next save; it was lost until the PV changed again.
@@ -201,6 +225,9 @@ Command lines
 - stream: an `&` in the text that `\U`, `\L`, `\u` or `\l` of a `%#/…/…/` converts stays an `&`; it was replaced by the match, and a reply with ESC U in it could grow without end.
 - stream: a `#` after a variable in a quoted string, as in `"\$1#"`, is text; it began a comment. Several blanks there still become one, as in C, with a message at the load.
 - mqtt: an IOC that ends while it is connecting to its broker sends the DISCONNECT too, so the broker does not take it for lost. If the broker does not answer, the exit takes up to half a second longer for each port.
+- mqtt: a message of any size from the broker is taken. One over 10 KiB, or one that took longer than the keep-alive to arrive, ended the connection, and a retained one did so again after every reconnect. The connection is also kept while a message to the broker that is longer than the system's send buffer goes into it, however long that takes.
+- mqtt: a broker that goes silent without closing the connection is noticed also while puts go on, two and a half keep-alives after its last sign: the connected PV went on showing 1 and the puts were lost without a word. Puts already handed over then fail with the `onFailCb` error line and are not sent again, as in C.
+- mqtt: a session that ends on a DISCONNECT of the broker or an error of the protocol prints its cause before `Connection lost`. An IPv6 address without a port, such as `mqtt://[::1]`, is taken whole.
 - seq: `seqChanShow` prints unsigned and long variables; it left the value out.
 - seq: `pvPut` and `pvGet` with SYNC or ASYNC return an error at once when the request is refused, for want of access or for too many elements; the program waited for an answer that never came.
 - optics: `hrCtl` and `orient` no longer stay Busy for good when a motor's answer comes late or the IOC refuses to move it. A refused motor raises the alert and sets the mode to Manual.
@@ -219,11 +246,13 @@ Command lines
 - PVA server: a client that reads nothing, or a source slow to answer, no longer costs memory without limit or holds other clients. A burst of more than 128 connections is accepted; of 5,000 at once, 619 were never served.
 - PVA server on RTEMS: it holds at most one send budget for a slow client, at more instructions for GETs above 256 KiB.
 - On RTEMS, a PVA client that never stops sending no longer keeps other clients' GETs and connections waiting.
+- RTEMS: a boot command line sent as DHCP option 129 arrives, and replaces the whole compiled-in one. The image cannot ask for it, so the server has to send it unasked, as dnsmasq does with `dhcp-option-force`.
 - PVA server: when an address of the host moves, replies leave from the new one within 15 s, where they failed until a restart; group and link-local addresses use the interface they name, and a search is answered only from an address the server listens on.
 - PVA client: a repeated `pvget` of a server that answers with changes only, as pvDatabase does, no longer reads 0 or empty for the rest. The typed readers read arrays and enums, which failed against every server, and report a member of another type instead of reading 0 (an alarm severity became NO_ALARM). An untyped array of mixed numbers is sent as a type that holds them all: `[1, 2.5]` went out as `1, 2`. A server that refused the first connection is asked again after 2 s.
 - PVA client with TLS required: pvxs servers are found by UDP search.
 - PVA TLS: a renewed certificate may follow the expired one in a PEM keychain. It takes the place of an expired one if it is valid now, is made for the same use, and comes from a root CA in the file or from the same issuer; the server fell back to plaintext.
 - QSRV: a put of an enum index above 65535 is refused, not cut to another state. A put of the alarm alone processes the record and leaves VAL as it is.
+- QSRV: a put of a `long[]` keeps its 64-bit integers; 9007199254740993 was stored as 9007199254740992. The same holds for texts put to an INT64 array and for a JSON array of integers and decimals.
 - QSRV: of two clients that put to one record with `process=true`, each processes its own value; one could be processed twice and the other never.
 - QSRV: a get, monitor or put of a group whose members allow it is no longer refused because `DEFAULT` does not.
 - QSRV: a tag or a group file that adds only `+trigger` or `+putorder` to a member defined elsewhere takes effect; it was ignored, and puts to that member were refused. A group with a value of the wrong type is served without that value, which a message names; the whole group was missing.
@@ -252,6 +281,7 @@ Command lines
 - Database: lso and printf put their text, not the code of its first character, to a state or calc link: "0" set a state to true.
 - Database: of two puts to one `CP` link field at the same time, the record follows the link that is stored; it could go on with the other one.
 - Database: a link to another IOC written with `.VAL` is searched with it, as in C, so a server or gateway that knows only `X.VAL` is found.
+- Database: `\xHH` in a JSON link, a QSRV group or the JSON of pvput-rs is one byte, as in C, so `{const:"\xb0C"}` is a Latin-1 `°C`; it became two bytes.
 - Database: two links that are changed at the same time to point at each other, written as an array of characters (`caput -S X.INP$`) or of one string, no longer stop both records for good.
 - Database: an array of texts written by a link or through QSRV to a menu or `DTYP` field selects the choice its first text names; it was refused, or taken for a state of the bo or mbbo. Texts beyond the end of an array field no longer refuse the put.
 - Database: an empty array put to a `$` name does what it does to the field: an aSub or waveform array of STRING becomes empty, and a plain string such as `DESC$` keeps its text and raises LINK/INVALID.
@@ -310,7 +340,9 @@ Command lines
 - PVA server: `server::Openings` and `PvDatabase::find_opening`, with which a source of your own ends a channel with the name it was opened by.
 - ad-core: `NDAttribute::typed_value`, `color::moved_dims`, which takes the dimensions of a frame along to another colour mode, and the module `memory`, whose allocations return an error.
 - iocsh: `pvxsi`.
+- scaler: the iocsh command `drvScalerSoftConfigure`, for startup scripts of C's scaler module. A program registers it from `SoftScalerPorts::configure_command`, as the README of scaler-rs shows.
 - libcom: `iface_indexes`, `runtime::env::unset`, `Getopt::options` and `install_console_subscriber_from`.
+- libcom: `runtime::fs::close`, which gives the error of a file's close.
 - libcom: `runtime::background::QueueTurns` and `Turn`, which serve a queue without keeping its priority's worker from other callbacks.
 - libcom: `runtime::task::SelfSuspension`, which is `suspend_self` in two steps: a resume between them counts.
 
@@ -322,6 +354,7 @@ Command lines
 - PVA: a live monitor takes 5.6 KB in a client, where it took 7.1 KB, and 26.6 KB in the gateway, where it took 28.9 KB.
 - QSRV: a put takes about 4 % fewer instructions than before, a group get 2 to 6 % fewer, and a group put that writes one member as many; one that writes them all takes 3 to 4 % more for 4 members and about 6 % more for 20, mostly to match each value sent to its member. Under an access file a group put that writes one member takes 6 to 11 % fewer.
 - CA gateway: a search takes about 7 % fewer instructions than before and a connect about 13 % more, for the limits against floods.
+- scaler on a soft port: a pass of a counting record takes about 5,000 instructions more for each input it reads, 6 % with one input and 51 % with eight. A put to an input takes 38 % fewer.
 
 ### Records
 
@@ -335,6 +368,11 @@ Command lines
 - A put-callback queued behind a record that is then disabled is completed; `PUTF`, `RPRO` and `LCNT` are as in C.
 - epid reads STPL, INP and OUTL as doubles; a link to a text reads its number.
 - epid: a number in INP no longer replaces the setpoint at `iocInit`.
+- epid: while INP cannot be read or gives NaN, `I`, `OVAL` and the output stay as they are, and the first good pass gives `I` one interval. In C it adds the whole gap, and the output steps. A NaN raises CALC/INVALID; it stayed in the loop for good, without an alarm.
+- epid: the first pass has no interval, so its `D` is 0 and `MDT` does not skip it. It took the time since the database was loaded, and the output jumped.
+- "Fast Epid" keeps `I` when feedback goes on and the output cannot be read; the proportional part went out twice.
+- scaler on a soft port: each scaler read reads the inputs themselves, as in C. A change inside an input's `MDEL` was not counted, and a count could miss its preset for good. The zeros of an arm are written in its own cycle, so a count written right after it is kept.
+- scaler: a count that ends while the record is disabled ends; it stayed counting. A `RATE` or `RAT1` of 0.1 shows the counts every 10 s, as in C.
 - waveform, aai, aao and subArray of `FTVL` ENUM, and aSub's ENUM arrays, refuse every text, as C does: a word was stored as 0, and digits, which were taken, are refused too, so a stringout that writes "2" to one gets a LINK alarm. `caput` and `dbpf` send numbers and still work.
 - An array of texts with a NaN or infinity, put to a ULONG field, stores the others and leaves that element as it was (0 where a link sends the array to another IOC); it stored none and reported success.
 - mbboDirect sends VAL as an unsigned number, and busy sends `IVOV` under INVALID.

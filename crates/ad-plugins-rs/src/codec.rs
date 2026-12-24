@@ -1515,7 +1515,10 @@ impl JpegCompressError {
 /// Decompress a JPEG-compressed NDArray.
 ///
 /// zune-jpeg decodes into C's `allocArray(input, NDUInt8)` (NDPluginCodec.cpp
-/// :291), under the image's own dims and color layout (mono or RGB1).
+/// :291), so each dimension keeps the input's offset, binning and reverse; its
+/// size and the color layout (mono or RGB1) are the image's. C leaves an
+/// RGB2/RGB3 input's dims in their own order under RGB1 data; here they move
+/// with the data.
 ///
 /// A decoded JPEG is always 8-bit mono or 8-bit RGB1 (C comment at
 /// NDPluginCodec.cpp:268-272), whatever the layout of the array that was
@@ -1527,6 +1530,7 @@ impl JpegCompressError {
 /// Returns `None` if the codec is not JPEG or decoding fails.
 pub fn decompress_jpeg(src: &NDArray) -> Result<NDArray, CodecFailure> {
     use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute};
+    use ad_core_rs::color::{NDColorMode, moved_dims};
 
     let mut layout = None;
     let mut arr = decoded_output(
@@ -1536,13 +1540,23 @@ pub fn decompress_jpeg(src: &NDArray) -> Result<NDArray, CodecFailure> {
         "Error decoding JPEG",
         "Failed to allocate JPEG output array",
         |dst| {
-            let (dims, color_mode, len) = decode_jpeg_into(src.data().as_u8_slice(), dst)?;
-            layout = Some((dims, color_mode));
+            let (sizes, color_mode, len) = decode_jpeg_into(src.data().as_u8_slice(), dst)?;
+            layout = Some((sizes, color_mode));
             Some(len)
         },
     )?;
-    let (dims, color_mode) = layout.ok_or("Error decoding JPEG")?;
-    arr.dims = dims;
+    let (sizes, color_mode) = layout.ok_or("Error decoding JPEG")?;
+    let from = match (src.dims.len(), src.info().color_mode) {
+        (3, mode @ (NDColorMode::RGB1 | NDColorMode::RGB2 | NDColorMode::RGB3)) => mode,
+        // Nothing says which dimension is which: each stays in its place, as
+        // in C's copy of them.
+        (3, _) => color_mode,
+        _ => NDColorMode::Mono,
+    };
+    arr.dims = moved_dims(&src.dims, from, color_mode);
+    for (dim, size) in arr.dims.iter_mut().zip(sizes) {
+        dim.size = size;
+    }
     arr.attributes.add(NDAttribute::new_static(
         "ColorMode",
         "Color Mode",
@@ -1552,13 +1566,13 @@ pub fn decompress_jpeg(src: &NDArray) -> Result<NDArray, CodecFailure> {
     Ok(arr)
 }
 
-/// Decode the JPEG stream `jpeg` into `dst`, returning the image's dims,
+/// Decode the JPEG stream `jpeg` into `dst`, returning the image's sizes,
 /// layout and length; `None` when it is malformed, longer than `dst`, or
 /// neither 1- nor 3-component.
 fn decode_jpeg_into(
     jpeg: &[u8],
     dst: &mut [u8],
-) -> Option<(Vec<NDDimension>, ad_core_rs::color::NDColorMode, usize)> {
+) -> Option<(Vec<usize>, ad_core_rs::color::NDColorMode, usize)> {
     use ad_core_rs::color::NDColorMode;
     use zune_jpeg::zune_core::bytestream::ZCursor;
     use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -1572,27 +1586,15 @@ fn decode_jpeg_into(
     decoder.decode_headers().ok()?;
     let info = decoder.info()?;
     let (width, height) = (info.width as usize, info.height as usize);
-    let (colorspace, dims, color_mode) = match info.components {
-        1 => (
-            ColorSpace::Luma,
-            vec![NDDimension::new(width), NDDimension::new(height)],
-            NDColorMode::Mono,
-        ),
-        3 => (
-            ColorSpace::RGB,
-            vec![
-                NDDimension::new(3),
-                NDDimension::new(width),
-                NDDimension::new(height),
-            ],
-            NDColorMode::RGB1,
-        ),
+    let (colorspace, sizes, color_mode) = match info.components {
+        1 => (ColorSpace::Luma, vec![width, height], NDColorMode::Mono),
+        3 => (ColorSpace::RGB, vec![3, width, height], NDColorMode::RGB1),
         _ => return None,
     };
     decoder.set_options(decoder.options().jpeg_set_out_colorspace(colorspace));
     let len = decoder.output_buffer_size()?;
     decoder.decode_into(dst).ok()?;
-    Some((dims, color_mode, len))
+    Some((sizes, color_mode, len))
 }
 
 /// Blosc compression settings.
@@ -3680,6 +3682,53 @@ mod tests {
         assert_eq!(
             mono.attributes.get("ColorMode").unwrap().value.as_i64(),
             Some(NDColorMode::Mono as i64)
+        );
+    }
+
+    /// C's output keeps `input->dims` (NDPluginCodec.cpp:291), by which
+    /// NDPluginBadPixel finds its pixels and NTNDArray places the image.
+    #[test]
+    fn a_decompressed_jpeg_keeps_where_its_dimensions_lie() {
+        use ad_core_rs::color::NDColorMode;
+
+        let place = |d: &NDDimension| (d.size, d.offset, d.binning, d.reverse);
+        for (mode, x, y) in [
+            (NDColorMode::Mono, 0, 1),
+            (NDColorMode::RGB1, 1, 2),
+            (NDColorMode::RGB2, 0, 2),
+            (NDColorMode::RGB3, 0, 1),
+        ] {
+            let mut src = match mode {
+                NDColorMode::Mono => make_u8_array(16, 8),
+                _ => make_rgb_layout(mode, 16, 8),
+            };
+            for (dim, offset, binning, reverse) in [(x, 100, 2, true), (y, 40, 3, false)] {
+                src.dims[dim].offset = offset;
+                src.dims[dim].binning = binning;
+                src.dims[dim].reverse = reverse;
+            }
+            let out = decompress_jpeg(&compress_jpeg(&src, 90).unwrap()).unwrap();
+            let mut expected = vec![(16, 100, 2, true), (8, 40, 3, false)];
+            if mode != NDColorMode::Mono {
+                expected.insert(0, (3, 0, 1, false));
+            }
+            assert_eq!(
+                out.dims.iter().map(place).collect::<Vec<_>>(),
+                expected,
+                "{mode:?}"
+            );
+        }
+
+        // A stream made elsewhere, on an array whose attribute names no
+        // layout: the dimensions stay in their places.
+        let mut jpeg = compress_jpeg(&make_rgb_layout(NDColorMode::RGB1, 16, 8), 90).unwrap();
+        jpeg.attributes = Default::default();
+        jpeg.dims[1].offset = 100;
+        jpeg.dims[2].binning = 3;
+        let out = decompress_jpeg(&jpeg).unwrap();
+        assert_eq!(
+            out.dims.iter().map(place).collect::<Vec<_>>(),
+            [(3, 0, 1, false), (16, 100, 1, false), (8, 0, 3, false)]
         );
     }
 

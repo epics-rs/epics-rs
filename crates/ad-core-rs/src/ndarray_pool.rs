@@ -7,6 +7,7 @@ use crate::attributes::NDAttributeList;
 use crate::codec::Codec;
 use crate::driver::ndarray_driver::ArrayOwner;
 use crate::error::{ADError, ADResult};
+use crate::memory::checked_product;
 use crate::ndarray::{NDArray, NDArrayMut, NDDataBuffer, NDDataType, NDDimension, PoolTie};
 
 /// If a free-list buffer is more than this ratio larger than needed, discard
@@ -36,6 +37,12 @@ struct FreeBuffer {
     /// Cleared by [`NDArrayPool::recycle`]: storage only, so a reused array
     /// starts with no attributes.
     attributes: NDAttributeList,
+}
+
+/// The bytes of an array of `dims`.
+fn data_size(dims: &[NDDimension], data_type: NDDataType) -> ADResult<usize> {
+    let sizes = dims.iter().map(|d| d.size);
+    checked_product(std::iter::once(data_type.element_size()).chain(sizes))
 }
 
 /// NDArray factory with free-list reuse and memory tracking.
@@ -144,8 +151,8 @@ impl NDArrayPool {
     /// so it matches what C++ `getMemorySize()` reports and the `max_memory`
     /// limit is enforced exactly.
     pub fn alloc(&self, dims: Vec<NDDimension>, data_type: NDDataType) -> ADResult<NDArray> {
-        let num_elements: usize = dims.iter().map(|d| d.size).product();
-        self.alloc_sized(dims, data_type, num_elements * data_type.element_size())
+        let data_size = data_size(&dims, data_type)?;
+        self.alloc_sized(dims, data_type, data_size)
     }
 
     /// [`alloc`](Self::alloc) with an explicit payload size, C++
@@ -165,8 +172,7 @@ impl NDArrayPool {
     /// [`alloc`](Self::alloc) of `dims` copied into the room a reused
     /// array's dims took.
     fn alloc_like(&self, dims: &[NDDimension], data_type: NDDataType) -> ADResult<NDArray> {
-        let num_elements: usize = dims.iter().map(|d| d.size).product();
-        self.alloc_sized_like(dims, data_type, num_elements * data_type.element_size())
+        self.alloc_sized_like(dims, data_type, data_size(dims, data_type)?)
     }
 
     /// [`alloc_sized`](Self::alloc_sized) of `dims` copied into the room a
@@ -246,13 +252,13 @@ impl NDArrayPool {
         if self.max_memory > 0 {
             loop {
                 let current = self.allocated_bytes.load(Ordering::Relaxed);
-                if current + needed_bytes as u64 > self.max_memory as u64 {
+                let room = (self.max_memory as u64).saturating_sub(current);
+                if needed_bytes as u64 > room {
                     let mut freed_enough = false;
                     {
                         let mut free = self.free_list.lock();
                         let mut reclaimed = 0u64;
-                        let over =
-                            (current + needed_bytes as u64).saturating_sub(self.max_memory as u64);
+                        let over = needed_bytes as u64 - room;
                         // Largest `dataSize` first, the end of C++'s multiset
                         // (NDArrayPool.cpp:207-218).
                         while let Some(idx) = free
@@ -298,8 +304,13 @@ impl NDArrayPool {
             self.allocated_bytes
                 .fetch_add(needed_bytes as u64, Ordering::Relaxed);
         }
+        // C counts the memory once `frameMalloc` gave it (NDArrayPool.cpp:235),
+        // under its lock; here the reservation goes back when it did not.
+        let data = NDDataBuffer::try_zeros(data_type, num_elements).inspect_err(|_| {
+            self.allocated_bytes
+                .fetch_sub(needed_bytes as u64, Ordering::Relaxed);
+        })?;
         self.num_alloc_buffers.fetch_add(1, Ordering::Relaxed);
-        let data = NDDataBuffer::zeros(data_type, num_elements);
         let mut dims = Vec::new();
         set_dims(&mut dims);
         Ok(self.adopt(dims, data, NDAttributeList::new(), needed_bytes))
@@ -345,8 +356,7 @@ impl NDArrayPool {
         let Some(codec) = &source.codec else {
             return self.alloc_like(dims, data_type);
         };
-        let elements: usize = dims.iter().map(|d| d.size).product();
-        let uncompressed = elements * codec.original_data_type.element_size();
+        let uncompressed = data_size(dims, codec.original_data_type)?;
         self.alloc_sized_like(
             dims,
             data_type,
@@ -1024,6 +1034,32 @@ mod tests {
         drop(held);
         assert_eq!((pool.num_alloc_buffers(), pool.num_free_buffers()), (1, 1));
         assert!(alloc().is_ok());
+    }
+
+    /// C counts a buffer and its bytes after `frameMalloc` gave them
+    /// (NDArrayPool.cpp:235), so a refused size leaves every count as it was.
+    #[test]
+    fn a_size_with_no_memory_is_refused_and_not_counted() {
+        const TOP: usize = 1 << (usize::BITS - 1);
+        for max_memory in [0, 8, usize::MAX] {
+            let pool = NDArrayPool::new(max_memory);
+            let alloc = |sizes: &[usize]| {
+                let dims = sizes.iter().map(|&d| NDDimension::new(d)).collect();
+                pool.alloc(dims, NDDataType::Float64).map(|_| ())
+            };
+            // The last three products are 8, 0 and 0 bytes when they wrap.
+            for sizes in [
+                &[isize::MAX as usize / 8][..],
+                &[(1 << (usize::BITS - 3)) + 1],
+                &[TOP, 2],
+                &[TOP, 1 << (usize::BITS / 2 - 2)],
+            ] {
+                assert!(alloc(sizes).is_err(), "{sizes:?} of {max_memory}");
+                assert_eq!((pool.num_alloc_buffers(), pool.allocated_bytes()), (0, 0));
+            }
+            alloc(&[1]).unwrap();
+            assert_eq!((pool.num_alloc_buffers(), pool.allocated_bytes()), (1, 8));
+        }
     }
 
     /// A publish is held to the persistent array's one charge: back with the

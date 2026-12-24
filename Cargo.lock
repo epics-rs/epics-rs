@@ -49,6 +49,7 @@ dependencies = [
  "jpeg-encoder",
  "libc",
  "lz4_flex",
+ "named-port",
  "own-process",
  "parking_lot",
  "rayon",

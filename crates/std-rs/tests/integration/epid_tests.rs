@@ -558,14 +558,14 @@ fn test_pid_bumpless_turn_on() {
 /// SAME field as the current `cval`, so `e = cval - pcval` was identically
 /// 0.0 and the sign-detection block degenerated: the output step had a
 /// fixed sign regardless of which way CVAL actually moved. The previous
-/// controlled value is `epid.cvlp` (maintained by `update_monitors`).
+/// controlled value is `epid.pcval` (maintained by `update_monitors`).
 ///
 /// With the fix, a CVAL that moved UP vs a CVAL that moved DOWN must
 /// produce output steps of OPPOSITE sign.
 #[test]
-fn test_maxmin_error_uses_cvlp_previous_value() {
-    // Helper: one MaxMin cycle. cvlp = previous CVAL, cval = current.
-    fn one_cycle(cvlp: f64, cval: f64) -> f64 {
+fn test_maxmin_error_uses_the_previous_value() {
+    // Helper: one MaxMin cycle. pcval = previous CVAL, cval = current.
+    fn one_cycle(pcval: f64, cval: f64) -> f64 {
         let mut rec = controlled();
         rec.fmod = 1; // MaxMin
         rec.kp = 1.0;
@@ -576,7 +576,7 @@ fn test_maxmin_error_uses_cvlp_previous_value() {
         rec.drvl = -1000.0;
         rec.mdt = 0.0;
         rec.oval = 0.0;
-        rec.cvlp = cvlp; // previous controlled value
+        rec.pcval = pcval; // previous controlled value
         rec.cval = cval; // current controlled value
         std::thread::sleep(std::time::Duration::from_millis(5));
         EpidSoftDeviceSupport::do_pid(&mut rec);
@@ -617,7 +617,7 @@ fn test_maxmin_mode() {
     rec.mdt = 0.0;
     rec.oval = 50.0;
 
-    // Set previous cval via cvlp isn't used directly in do_pid,
+    // Set previous cval via pcval isn't used directly in do_pid,
     // but cval at entry is the "previous" and then cval is updated from INP.
     // In the test, cval is already set before do_pid is called.
 
@@ -803,7 +803,7 @@ fn test_maxmin_err_is_cval_delta() {
     rec.drvh = 1000.0;
     rec.drvl = -1000.0;
     rec.mdt = 0.0;
-    rec.cvlp = 100.0; // previous controlled value
+    rec.pcval = 100.0; // previous controlled value
     rec.cval = 130.0; // current controlled value
     rec.err = -999.0; // stale value that must be overwritten
 
@@ -831,7 +831,7 @@ fn test_maxmin_err_zero_on_bumpless_edge() {
     rec.drvh = 1000.0;
     rec.drvl = -1000.0;
     rec.mdt = 0.0;
-    rec.cvlp = 100.0;
+    rec.pcval = 100.0;
     rec.cval = 130.0;
     rec.err = -999.0; // stale
 

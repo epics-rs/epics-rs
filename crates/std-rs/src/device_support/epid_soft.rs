@@ -78,14 +78,14 @@ impl EpidSoftDeviceSupport {
             _ => {}
         }
 
-        // Previous controlled value: CVLP, maintained by
-        // `EpidRecord::update_monitors()` (`epid.rs` — `self.cvlp = self.cval`).
+        // Previous controlled value, maintained by
+        // `EpidRecord::update_monitors()`.
         // The MaxMin sign-detection in `fmod==1` needs the value from the
         // *previous* cycle, not the current CVAL. Reading `epid.cval` for
         // both would make `e = cval - pcval` identically 0.0. This matches
         // the in-tree fast path `epid_fast.rs` which uses `pcval = self.cval`
         // captured before `self.cval = cval`.
-        let pcval = epid.cvlp;
+        let pcval = epid.pcval;
         let setp = epid.val;
         let cval = epid.cval;
 
@@ -162,7 +162,14 @@ impl EpidSoftDeviceSupport {
                     i = 0.0;
                 }
                 // Derivative term
-                d = if dt > 0.0 { kp * kd * (de / dt) } else { 0.0 };
+                let de_dt = epid
+                    .err_at
+                    .map_or(0.0, |at| ct.duration_since(at).as_secs_f64());
+                d = if de_dt > 0.0 && kp * kd != 0.0 {
+                    kp * kd * (de / de_dt)
+                } else {
+                    0.0
+                };
                 oval = p + i + d;
             }
             1 => {
@@ -200,6 +207,12 @@ impl EpidSoftDeviceSupport {
             }
         }
 
+        // C carries a NaN on in I and OVAL, and no later pass gets it out.
+        if e.is_nan() || oval.is_nan() {
+            epid.hold(ct);
+            return;
+        }
+
         // Clamp output to drive limits
         if oval > epid.drvh {
             oval = epid.drvh;
@@ -210,6 +223,7 @@ impl EpidSoftDeviceSupport {
 
         // Update record fields — C `devEpidSoft.c:206-209`.
         epid.ct = Some(ct);
+        epid.err_at = Some(ct);
         epid.dt = dt;
         // C `devEpidSoft.c:208` writes ERR unconditionally for every mode.
         epid.err = e;
@@ -259,5 +273,66 @@ impl DeviceSupport for EpidSoftDeviceSupport {
 
     fn write(&mut self, _record: &mut dyn Record) -> CaResult<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use epics_base_rs::runtime::time::deadline_after;
+    use std::time::Duration;
+
+    fn passes(rec: &mut EpidRecord, samples: &[(u64, f64)]) {
+        let start = Instant::now();
+        for &(second, cval) in samples {
+            rec.cval = cval;
+            rec.pid_now = Some(deadline_after(start, Duration::from_secs(second)));
+            EpidSoftDeviceSupport::do_pid(rec);
+            rec.update_monitors();
+        }
+    }
+
+    fn feedback_on(fmod: i16) -> EpidRecord {
+        let mut rec = EpidRecord::default();
+        rec.inp = "SENSOR".into();
+        (rec.fmod, rec.fbon, rec.fbop) = (fmod, 1, 1);
+        (rec.drvl, rec.drvh) = (-1e9, 1e9);
+        (rec.val, rec.kp, rec.ki, rec.kd) = (5.0, 2.0, 1.0, 3.0);
+        rec
+    }
+
+    #[test]
+    fn after_held_passes_i_takes_one_interval_and_d_the_time_between_its_errors() {
+        let mut rec = feedback_on(0);
+        passes(
+            &mut rec,
+            &[
+                (0, 1.0),
+                (1, 1.0),
+                (2, f64::NAN),
+                (601, f64::NAN),
+                (602, 0.0),
+            ],
+        );
+        assert_eq!([rec.dt, rec.i, rec.d], [1.0, 18.0, 6.0 * (1.0 / 601.0)]);
+    }
+
+    #[test]
+    fn a_held_first_pass_leaves_no_error_to_differentiate() {
+        let mut rec = feedback_on(0);
+        passes(&mut rec, &[(0, f64::NAN), (1, 1.0)]);
+        assert_eq!([rec.dt, rec.i, rec.d], [1.0, 8.0, 0.0]);
+    }
+
+    #[test]
+    fn max_min_compares_with_the_last_value_that_was_a_number() {
+        let mut rec = feedback_on(1);
+        rec.d = 2.0;
+        passes(&mut rec, &[(0, 10.0), (1, f64::NAN)]);
+        assert_eq!(rec.oval, 2.0);
+        passes(&mut rec, &[(2, 11.0)]);
+        assert_eq!([rec.err, rec.oval], [1.0, 4.0]);
+        passes(&mut rec, &[(3, f64::NAN), (4, 9.0)]);
+        assert_eq!([rec.err, rec.oval], [-2.0, 2.0]);
     }
 }

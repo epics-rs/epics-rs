@@ -172,6 +172,12 @@ pub struct EpidRecord {
     /// Time of the last PID pass (CT); `None` until the first one.
     #[state]
     pub(crate) ct: Option<Instant>,
+    /// When ERR was computed; behind CT once a pass was held.
+    #[state]
+    pub(crate) err_at: Option<Instant>,
+    /// The last CVAL that was a number: what MaxMin compares the next with.
+    #[state]
+    pub pcval: f64,
     /// Previous time (CTP) — tracked for monitor change detection
     #[allow(dead_code)]
     #[state]
@@ -236,8 +242,12 @@ pub struct EpidRecord {
     /// `before_outputs` raises it.
     #[state]
     pub(crate) link_failed: bool,
+    /// This pass had no number to compute with and left the loop as it was;
+    /// `before_outputs` raises the alarm.
+    #[state]
+    held: bool,
     /// OUTL's value on the feedback-on edge, C's `i` / `oval` local
-    /// (`devEpidSoft.c:155,181`); `None` if this pass read none.
+    /// (`devEpidSoft.c:155,181`); `None` if this pass read none, or a NaN.
     #[state]
     pub(crate) outl_seed: Option<f64>,
     /// `do_pid`'s `epicsTimeGetCurrent(&ct)` (`devEpidSoft.c:122`), when this
@@ -352,6 +362,8 @@ impl Default for EpidRecord {
             alst: 0.0,
             mlst: 0.0,
             ct: None,
+            err_at: None,
+            pcval: 0.0,
             ctp: now,
             device_did_compute: false,
             inp_constant: false,
@@ -363,6 +375,7 @@ impl Default for EpidRecord {
             outl_write: false,
             course: None,
             link_failed: false,
+            held: false,
             outl_seed: None,
             pid_now: None,
             udf_cleared: false,
@@ -465,6 +478,17 @@ impl EpidRecord {
         if dt < self.mdt { None } else { Some(dt) }
     }
 
+    /// Ends a pass at `now` that computed nothing. The next one integrates from
+    /// here, and feedback seen off is noted, so that turning it on again starts
+    /// from OUTL.
+    pub(crate) fn hold(&mut self, now: Instant) {
+        self.held = true;
+        self.ct = Some(now);
+        if self.fbon == 0 {
+            self.fbop = 0;
+        }
+    }
+
     /// Owner setter for `EpidRecord::outl_write`. Only `do_pid` calls
     /// this — it clears the flag at entry and re-enables it per `fbon`
     /// on the success path, mirroring C's OUTL `dbPutLink` gate
@@ -492,6 +516,10 @@ impl EpidRecord {
                 self.monitor_marks |= 1 << bit;
                 *old = field;
             }
+        }
+
+        if !self.cval.is_nan() {
+            self.pcval = self.cval;
         }
 
         // VAL deadband baselines (MLST/ALST) are NOT advanced here: C
@@ -663,6 +691,9 @@ impl Record for EpidRecord {
         }
         if std::mem::take(&mut self.link_failed) {
             recgbl::rec_gbl_set_sevr(common, alarm_status::LINK_ALARM, AlarmSeverity::Invalid);
+        }
+        if std::mem::take(&mut self.held) {
+            recgbl::rec_gbl_set_sevr(common, alarm_status::CALC_ALARM, AlarmSeverity::Invalid);
         }
     }
 
@@ -944,7 +975,7 @@ impl Record for EpidRecord {
     /// The OUTL readback `pre_process_actions` asked for.
     fn link_read_result(&mut self, link_field: &'static str, read: LinkRead) -> ProcessActions {
         if let ("OUTL", LinkRead::Value(v)) = (link_field, read) {
-            self.outl_seed = v.to_f64();
+            self.outl_seed = v.to_f64().filter(|v| !v.is_nan());
         }
         ProcessActions::new()
     }

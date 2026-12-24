@@ -86,6 +86,10 @@ pub struct EpidFastPvt {
     pub dt: f64,
     pub ct: Instant,
     pub fbop: bool,
+    /// The last sample gave no number, and the loop was left as it was.
+    pub held: bool,
+    /// Seconds of held samples since `err`.
+    pub held_for: f64,
 
     // Averaging — C `devEpidFast.c` `epidFastPvt`
     /// Interval (seconds) between successive driver data callbacks.
@@ -138,6 +142,8 @@ impl Default for EpidFastPvt {
             dt: 0.0,
             ct: now,
             fbop: false,
+            held: false,
+            held_for: 0.0,
             callback_interval: 0.0,
             time_per_point_requested: 0.0,
             time_per_point_actual: 0.0,
@@ -219,7 +225,8 @@ impl EpidFastPvt {
         // Fast support ignores FMOD entirely.
         let e = self.val - cval;
         let de = e - ep;
-        self.p = self.kp * e;
+        let p = self.kp * e;
+        let mut i = self.i;
         let di = self.kp * self.ki * e * dt;
 
         if self.fbon {
@@ -232,11 +239,12 @@ impl EpidFastPvt {
                 // loop turns on without a bump. When an `output_reader`
                 // is wired, read it; otherwise fall back to the last
                 // commanded `oval` (the closest available estimate).
-                self.i = match &self.output_reader {
+                i = match &self.output_reader {
                     Some(reader) => reader
                         .lock()
                         .ok()
                         .and_then(|mut r| r())
+                        .filter(|v| !v.is_nan())
                         .unwrap_or(self.oval),
                     None => self.oval,
                 };
@@ -244,30 +252,43 @@ impl EpidFastPvt {
                 || (oval >= self.drvh && di < 0.0)
                 || (oval <= self.drvl && di > 0.0)
             {
-                self.i += di;
+                i += di;
                 // C `devEpidFast.c:455-456` does two sequential
                 // `if` clamps (low then high). `f64::clamp`
                 // panics when min > max, which happens before
                 // `update_params` seeds the limits — replicate
                 // the panic-free sequential form.
-                if self.i < self.drvl {
-                    self.i = self.drvl;
+                if i < self.drvl {
+                    i = self.drvl;
                 }
-                if self.i > self.drvh {
-                    self.i = self.drvh;
+                if i > self.drvh {
+                    i = self.drvh;
                 }
             }
         }
         if self.ki == 0.0 {
-            self.i = 0.0;
+            i = 0.0;
         }
-        self.d = if dt > 0.0 {
-            self.kp * self.kd * (de / dt)
+        let de_dt = self.held_for + dt;
+        let d = if de_dt > 0.0 && self.kp * self.kd != 0.0 {
+            self.kp * self.kd * (de / de_dt)
         } else {
             0.0
         };
+        oval = p + i + d;
+
+        // A NaN error or gain makes all of them NaN, for good if I took it.
+        self.held = oval.is_nan();
+        if self.held {
+            self.held_for = de_dt;
+            self.fbop &= self.fbon;
+            return;
+        }
+        self.held_for = 0.0;
         self.err = e;
-        oval = self.p + self.i + self.d;
+        self.p = p;
+        self.i = i;
+        self.d = d;
 
         // Clamp output — C `devEpidFast.c:464-465` sequential `if`
         // clamps (panic-free vs `f64::clamp` when drvl > drvh).
@@ -649,6 +670,9 @@ impl EpidFastDeviceSupport {
         // fires — otherwise DT would read 0 until the first callback.
         epid.dt = pvt.time_per_point_actual;
         epid.fbop = if pvt.fbop { 1 } else { 0 };
+        if pvt.held {
+            epid.hold(pvt.ct);
+        }
     }
 }
 

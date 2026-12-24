@@ -15,6 +15,7 @@ mod epid_dtyp_put_keeps_the_init_dset;
 mod epid_empty_inp_is_constant;
 mod epid_ends_its_cycle_after_outl;
 mod epid_first_pass_has_no_dt;
+mod epid_holds_on_nan;
 mod epid_link_failure_raises_link_alarm;
 mod epid_links_read_every_field_type;
 mod epid_monitor_posts_against_its_own_copies;

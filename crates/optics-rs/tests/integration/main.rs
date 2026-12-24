@@ -35,6 +35,7 @@ mod table_init_reads_its_motors;
 mod table_init_reads_only_what_c_reads;
 mod table_link_kind;
 mod table_monitor_posts_from_its_saved_copy;
+mod table_moves_without_a_speed_not_read;
 mod table_posts_only_what_monitor_posts;
 mod table_put_posts_what_it_derives;
 mod table_pva_axis;

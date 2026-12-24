@@ -1154,8 +1154,8 @@ async fn a_drive_a_motor_refuses_at_once_is_done() {
 }
 
 /// a=0 live gives calc_A0 a NaN matrix, which invertArray's
-/// `fabs(det) > SMALL` refuses, so A0 fails and is left identity. The
-/// identity orient puts can be inverted, but it is no user's A0.
+/// `fabs(det) > SMALL` refuses, so A0 fails. It is shown as zeros, which
+/// orient's clause for a written A0 refuses too when the puts come back.
 #[epics_base_rs::epics_test]
 async fn a_zero_a_live_fails_a0() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -1164,9 +1164,32 @@ async fn a_zero_a_live_fails_a0() {
     let (ioc, db, _orient) = boot().await;
     put(&db, "a", 0.0).await;
     wait_for(&ioc, &format!("{P}A0_state"), 2.0).await;
-    assert_eq!(f64_of(&ioc, &format!("{P}A0_11")).await, 1.0);
+    assert_eq!(f64_of(&ioc, &format!("{P}A0_11")).await, 0.0);
     assert!(put_completes(&db, "L", 1.0, FACT_BUDGET).await);
     assert_eq!(f64_of(&ioc, &format!("{P}A0_state")).await, 2.0);
+}
+
+/// A user types an A0 after a failed lattice, one element after the other:
+/// it is good with the last one and not with the first, whatever it holds.
+#[epics_base_rs::epics_test]
+async fn an_a0_typed_after_a_failed_one_is_good_when_it_is_whole() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, db, _orient) = boot().await;
+    put(&db, "a", 0.0).await;
+    wait_for(&ioc, &format!("{P}A0_state"), 2.0).await;
+    for (element, k) in [("A0_11", 4.0), ("A0_22", 5.0)] {
+        put(&db, element, 2.0).await;
+        assert!(put_completes(&db, "K", k, FACT_BUDGET).await);
+        assert_eq!(
+            f64_of(&ioc, &format!("{P}A0_state")).await,
+            2.0,
+            "{element}"
+        );
+    }
+    put(&db, "A0_33", 2.0).await;
+    wait_for(&ioc, &format!("{P}A0_state"), 1.0).await;
 }
 
 /// The four RBV connect monitors raise motRBV_mon (orient_st.st:155-158),

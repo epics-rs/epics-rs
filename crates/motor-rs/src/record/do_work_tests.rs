@@ -2555,6 +2555,40 @@ fn a_home_behind_a_move_goes_first_whatever_jog_and_mode_come_after_it() {
     assert_eq!(axis.stopped(2.0), [Home]);
 }
 
+/// The refusal of a home is the same whether its status comes alone or with
+/// the end of an earlier delay.
+#[test]
+fn a_target_put_over_a_refused_home_is_the_same_with_the_delay_s_end() {
+    let ends = [false, true].map(|delay| {
+        let mut axis = Axis::to_five();
+        axis.rec.timing.dly = 1.0;
+        assert_eq!(axis.stopped(5.0), []);
+        axis.put("HOMF", EpicsValue::Short(1));
+        assert_eq!(axis.pass(), [Home]);
+        axis.put("VAL", EpicsValue::Double(9.0));
+        assert_eq!(axis.pass(), []);
+
+        let command = MotorCommand::Home {
+            forward: true,
+            min_velocity: 0.0,
+            velocity: 1.0,
+            acceleration: 1.0,
+        };
+        axis.state
+            .lock()
+            .unwrap()
+            .commands_refused(vec![command], 0);
+        if delay {
+            let expired = axis.rec.next_delay_id.wrapping_sub(1);
+            axis.state.lock().unwrap().expired_delay_id = Some(expired);
+        }
+        let sent = axis.stopped(5.0);
+        (sent, axis.rec.stat.dmov, axis.rec.stat.mip)
+    });
+    assert_eq!(ends[0], (vec![Move(9.0)], 0, MipFlags::MOVE));
+    assert_eq!(ends[1], ends[0]);
+}
+
 #[test]
 fn go_does_not_try_again_what_a_stop_gave_up() {
     for (field, value) in [("STOP", 1), ("SPMG", STOP)] {

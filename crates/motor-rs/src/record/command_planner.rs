@@ -2010,7 +2010,12 @@ impl MotorRecord {
                 // (C 1299, 1416).
                 if let Some(status) = self.delay_update.take() {
                     self.process_motor_info(&status);
-                    self.end_refused(&refused);
+                    if self.end_refused(&refused) {
+                        let mut effects = ProcessEffects::default();
+                        self.recompute_lvio_during_motion();
+                        self.callback_do_work(&mut effects);
+                        return effects;
+                    }
                 }
                 // C callbackFunc (motorRecord.cc:460-480): the delay
                 // watchdog may have been rescinded between arming and

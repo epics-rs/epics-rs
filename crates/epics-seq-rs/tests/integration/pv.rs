@@ -26,7 +26,11 @@ enum Ev {
 }
 
 fn event(pv: &'static str, ev: PvEvent<'_>) -> Ev {
-    assert_eq!(ev.status, PvStat::Ok, "statFromCA");
+    let status = match ev.message {
+        Some(DISCONN) => PvStat::Disconn,
+        _ => PvStat::Ok,
+    };
+    assert_eq!(ev.status, status, "statFromCA");
     let normal = ev.message == Some("Normal successful completion");
     assert_eq!(ev.severity == PvSevr::None, normal, "{:?}", ev.message);
     Ev::Done {
@@ -91,6 +95,7 @@ fn create(sys: &PvSystem, name: &str, events: &Events, tag: &'static str) -> PvV
 }
 
 const NORMAL: &str = "Normal successful completion";
+const DISCONN: &str = "Virtual circuit disconnect";
 
 /// Run `db_text` through iocInit with the `ca` link set installed, then hand
 /// the database to `body`. The IOC state is the process's, as C's `iocState`
@@ -534,8 +539,6 @@ async fn a_disconnect_fails_what_is_in_flight_then_tells_the_handler() {
     };
     use epics_base_rs::server::records::ai::AiRecord;
     use epics_ca_rs::server::CaServer;
-
-    const DISCONN: &str = "Virtual circuit disconnect";
 
     // The server runs on a runtime of its own, so dropping that runtime
     // closes its circuits: the disconnect the channels must report.

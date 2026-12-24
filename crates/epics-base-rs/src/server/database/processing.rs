@@ -1721,16 +1721,40 @@ impl AsyncDbHandle {
         super::CaClientContext::from_weak(self.inner.clone())
     }
 
+    /// [`PvDatabase::lacks_ca_client`]; a database that is gone lacks none.
+    pub(crate) fn lacks_ca_client(&self) -> bool {
+        self.db().is_some_and(|db| db.lacks_ca_client())
+    }
+
+    /// Changes whenever [`Self::lacks_ca_client`] may. `None` once the
+    /// database is gone.
+    pub(crate) fn ca_client_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        Some(self.inner.upgrade()?.ca_links.network_changes())
+    }
+
     /// The database's `recDynLink` queues and their threads. `None` once
     /// the database is gone.
     pub(crate) fn rec_dyn_links(&self) -> Option<Arc<crate::server::rec_dyn_link::RecDynLinks>> {
         let inner = self.inner.upgrade()?;
         let links = inner.rec_dyn_links.get_or_init(|| {
             Arc::new(crate::server::rec_dyn_link::RecDynLinks::new(
-                self.ca_client(),
+                self.clone(),
+                inner.scan_ctl.dyn_links_gate(),
             ))
         });
         links.clone().downcast().ok()
+    }
+
+    /// [`RecDynLinks::starting`], where a record has asked for the queues.
+    ///
+    /// [`RecDynLinks::starting`]: crate::server::rec_dyn_link::RecDynLinks::starting
+    pub(super) fn rec_dyn_links_starting(
+        &self,
+    ) -> Option<Arc<crate::runtime::interrupt_accept::Outstanding>> {
+        let inner = self.inner.upgrade()?;
+        let links = inner.rec_dyn_links.get()?.clone();
+        let links = links.downcast::<crate::server::rec_dyn_link::RecDynLinks>();
+        Some(links.ok()?.starting().clone())
     }
 
     /// C `dbScanLock`, the record's own code, `dbScanUnlock`, from a thread
@@ -5824,8 +5848,7 @@ impl PvDatabase {
 
     /// Run `f` with the frame gate of `rec`, for code outside any frame that
     /// needs a frame function: the set `rec` is in is taken (or recursed into)
-    /// for the call, as `RecordCell::write` always did, so a record not yet in
-    /// a lock set stays in the bootstrap set.
+    /// for the call, as `RecordCell::write` always did.
     #[inline]
     pub(crate) fn with_frame<R>(
         &self,

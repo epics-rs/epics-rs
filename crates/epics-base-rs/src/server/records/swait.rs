@@ -1,6 +1,7 @@
 use crate::server::record::{RecordFields, record_impl};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use super::calc_compile;
 use super::link_status::{SWAIT_NO_PV, SWAIT_PV_NC, SWAIT_PV_OK, SWAIT_PV_STATUS_CHOICES};
@@ -11,7 +12,8 @@ use crate::runtime::background::{CallbackPriority, QueueBody, QueueCell, QueueTu
 use crate::runtime::task::request_cell;
 use crate::server::database::AsyncDbHandle;
 use crate::server::rec_dyn_link::{
-    CaType, Deliver, Io, LinkEvent, LinkHost, LinkSpec, NOTIFY_IN_PROGRESS, RecDynLink,
+    CaType, Deliver, Io, LinkEvent, LinkHost, LinkSpec, NOTIFY_IN_PROGRESS, OUTPUT_START,
+    RecDynLink,
 };
 use crate::server::recgbl::PutReport;
 use crate::server::record::ScanType;
@@ -46,20 +48,25 @@ enum Cb {
     Input,
 }
 
-/// Link events in arrival order: queued by a `recDynLink` thread without the
-/// record's lock, applied under it from a callback worker. Each carries
-/// whether the `callbackRequest` its `inputChanged` makes would run then.
+/// What is to be done under the record's lock, in its order: queued without
+/// it, applied from a callback worker.
 #[derive(Default)]
-struct Inbox(Mutex<VecDeque<InboxEvent>>);
+struct Inbox(Mutex<VecDeque<Queued>>);
 
-type InboxEvent = (usize, u64, LinkEvent, bool);
+enum Queued {
+    /// An event of the link of this index, its generation, and whether the
+    /// `callbackRequest` its `inputChanged` makes would run when it came.
+    Link(usize, u64, LinkEvent, bool),
+    /// An ODLY wait that owes a pass ended.
+    OwedPass,
+}
 
 impl Inbox {
-    /// The oldest event, and whether more are queued behind it.
-    fn pop(&self) -> Option<(InboxEvent, bool)> {
-        let mut events = self.0.lock().unwrap();
-        let event = events.pop_front()?;
-        Some((event, !events.is_empty()))
+    /// The oldest entry, and whether more are queued behind it.
+    fn pop(&self) -> Option<(Queued, bool)> {
+        let mut queue = self.0.lock().unwrap();
+        let oldest = queue.pop_front()?;
+        Some((oldest, !queue.is_empty()))
     }
 }
 
@@ -83,14 +90,19 @@ impl QueueBody for LinkEvents {
         let next = self.h.with_held(name, |held| {
             let (owes, next) = held.with(|rec, common| {
                 let swait = rec.as_any_mut()?.downcast_mut::<SwaitRecord>()?;
-                let (event, more) = swait.inbox.pop()?;
-                let owes = swait.apply_event(event, common.scan);
+                let (oldest, more) = swait.inbox.pop()?;
+                let owes = swait.serve(oldest, common.scan);
                 Some((owes, more.then(|| swait.band.priority())))
             })?;
             match owes {
                 Owes::Nothing => {}
                 Owes::Process => {
                     let _ = held.db_process(name);
+                    held.with(|rec, _| {
+                        let swait = rec.as_any_mut()?.downcast_mut::<SwaitRecord>()?;
+                        swait.pass_ended();
+                        Some(())
+                    });
                 }
                 Owes::FwdLink => held.fwd_link(),
             }
@@ -100,8 +112,20 @@ impl QueueBody for LinkEvents {
     }
 }
 
-/// What a link event leaves the callback worker to do outside the record's
-/// borrow.
+/// What the inputs have to do with a pass; the last two are why they process
+/// an I/O Intr record, the stronger last.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum InputPass {
+    /// One of them had no value to read.
+    Unread,
+    /// An input's first value at the start of the IOC, and when that was.
+    Start(Instant),
+    /// An input changed, or a process asked for in a start's wait is owed.
+    Changed,
+}
+
+/// What an entry of the [`Inbox`] leaves the callback worker to do outside the
+/// record's borrow.
 enum Owes {
     Nothing,
     /// `ioIntProcess`'s `dbProcess`.
@@ -324,9 +348,12 @@ pub struct SwaitRecord {
     /// This cycle's SCAN is I/O Intr.
     #[state]
     io_intr: bool,
-    /// C `cbStruct.procPending`: an input changed during the ODLY wait.
+    /// What the inputs have to do with the pass under way.
     #[state]
-    proc_pending: bool,
+    input_pass: Option<InputPass>,
+    /// Why they ask for one after the ODLY wait, C `cbStruct.procPending`.
+    #[state]
+    owed_pass: Option<InputPass>,
     /// This pass runs `recGblFwdLink`: C `process` when it schedules no
     /// output (swaitRecord.c:477-480), `execOutput` when OUTV is not PV OK
     /// (`:791-795`); otherwise OUT's put callback runs it (`:378-386`).
@@ -351,6 +378,9 @@ pub struct SwaitRecord {
     /// `recGblGetTimeStamp` and `monitor()` (`swaitRecord.c:394-397`).
     #[state]
     delay_end: bool,
+    /// It put nothing: the wait was a start's.
+    #[state]
+    withheld: bool,
     /// The CLCV/CALC/CLCV posts owed by a CALC `special()`.
     #[state]
     calc_post: bool,
@@ -407,13 +437,15 @@ impl Default for SwaitRecord {
             async_ctx: None,
             link_events: None,
             io_intr: false,
-            proc_pending: false,
+            input_pass: None,
+            owed_pass: None,
             fwd_link: true,
             put_report: None,
             cached_should_output: true,
             output_wait: false,
             pending_output: false,
             delay_end: false,
+            withheld: false,
             calc_post: false,
             input_changes: 0,
             dold_post: false,
@@ -585,7 +617,7 @@ impl SwaitRecord {
                 .0
                 .lock()
                 .unwrap()
-                .push_back((li, generation, event, admitted));
+                .push_back(Queued::Link(li, generation, event, admitted));
             let _ = request_cell(band.priority(), &events);
         }))
     }
@@ -653,11 +685,11 @@ impl SwaitRecord {
     /// `recDynLink` applies the event, then the callback C would call runs.
     /// An `ioIntProcess` requested after `callbackStop` never runs, so its
     /// input is neither stored nor processed.
-    fn apply_event(
-        &mut self,
-        (li, generation, event, admitted): InboxEvent,
-        scan: ScanType,
-    ) -> Owes {
+    fn serve(&mut self, queued: Queued, scan: ScanType) -> Owes {
+        let (li, generation, event, admitted) = match queued {
+            Queued::Link(li, generation, event, admitted) => (li, generation, event, admitted),
+            Queued::OwedPass => return self.take_owed_pass(),
+        };
         match self.links[li].apply(generation, event) {
             Some(Cb::Search) => self.pv_search_callback(li),
             Some(Cb::Input) if admitted && self.input_changed(li, scan) => {
@@ -672,6 +704,27 @@ impl SwaitRecord {
         Owes::Nothing
     }
 
+    /// C `:801-805`: an input changed during the wait processes the record
+    /// again, unless a pass since has read it and waits itself.
+    fn take_owed_pass(&mut self) -> Owes {
+        if self.output_wait {
+            return Owes::Nothing;
+        }
+        self.input_pass = self.owed_pass.take();
+        match self.input_pass {
+            Some(_) => Owes::Process,
+            None => Owes::Nothing,
+        }
+    }
+
+    /// A pass the inputs asked for has run. One that found the record disabled
+    /// left its reason, which is not the next pass's.
+    fn pass_ended(&mut self) {
+        if !self.output_wait {
+            self.input_pass = None;
+        }
+    }
+
     /// C `inputChanged` and the `ioIntProcess` it requests
     /// (swaitRecord.c:818-900), one lock hold here: on an I/O Intr record an
     /// INxP input takes the monitored value, and the record processes, or
@@ -684,10 +737,15 @@ impl SwaitRecord {
             return false;
         };
         self.num_vals[li] = v;
+        let pass = match self.links[li].start_of_value(&self.links[OUT_INDEX]) {
+            Some(start) => InputPass::Start(start),
+            None => InputPass::Changed,
+        };
         if self.output_wait {
-            self.proc_pending = true;
+            self.owed_pass = self.owed_pass.max(Some(pass));
             return false;
         }
+        self.input_pass = Some(pass);
         true
     }
 
@@ -709,12 +767,25 @@ impl SwaitRecord {
     /// or a plain put when one is still in progress, and the forward link
     /// left to the completion; otherwise the cycle's forward link. OEVT goes
     /// out from [`Record::output_event`].
-    fn exec_output(&mut self) {
+    ///
+    /// Returns whether OUT was left alone, as at an OUTV that is not PV_OK,
+    /// because at the start of the IOC `pass` has an input's first value or
+    /// lacks one: C finds OUT not yet searched for. Here it is connected by
+    /// then, for a pass somebody asks for.
+    fn exec_output(&mut self, pass: Option<InputPass>) -> bool {
+        let no_dol = self.dopt != 0
+            && (self.pv_status[DOL_INDEX] == SWAIT_PV_NC || self.links[DOL_INDEX].first_due());
+        let start = match pass {
+            Some(InputPass::Start(at)) => Some(at),
+            Some(InputPass::Changed) | None if !no_dol => None,
+            _ => self.links[OUT_INDEX].searched_at_start(),
+        };
+        let withheld = start.is_some_and(|at| at.elapsed() < OUTPUT_START);
         // C's `recGblFwdLink` here (`:794`) runs inside `schedOutput` (`:427`)
         // ahead of `monitor()` (`:475`), so the FLNK target reads this VAL with
         // the last cycle's SEVR, STAT and TIME. The cycle's tail runs it after
         // the posts, as the put callback's comes after them. Not copied.
-        self.fwd_link = self.pv_status[OUT_INDEX] != SWAIT_PV_OK;
+        self.fwd_link = withheld || self.pv_status[OUT_INDEX] != SWAIT_PV_OK;
         if !self.fwd_link {
             let value = if self.dopt != 0 {
                 if self.pv_status[DOL_INDEX] == SWAIT_PV_OK
@@ -731,13 +802,7 @@ impl SwaitRecord {
                 self.links[OUT_INDEX].put(value);
             }
         }
-        // C `:801-805`: an input changed during the wait processes it again.
-        if self.io_intr
-            && self.proc_pending
-            && let Some((name, h)) = &self.async_ctx
-        {
-            h.scan_once(&name.to_str_lossy());
-        }
+        withheld
     }
 
     /// C `fetch_values` (swaitRecord.c:686-705): a `PV_NC` input, or a
@@ -758,6 +823,13 @@ impl SwaitRecord {
             }
         }
         true
+    }
+
+    /// An input of this pass has had no value. One that is connected ahead of
+    /// its first reads as 0, as in C.
+    fn unread(&self) -> bool {
+        self.fetch_failed
+            || !self.simulation_active && self.links[..DOL_INDEX].iter().any(RecDynLink::first_due)
     }
 }
 
@@ -1304,6 +1376,11 @@ impl Record for SwaitRecord {
         if std::mem::take(&mut self.calc_succeeded) {
             common.udf = 0;
         }
+
+        // A process asked for in a wait that then put nothing was dropped.
+        if std::mem::take(&mut self.withheld) && common.lcnt != 0 {
+            self.owed_pass = Some(InputPass::Changed);
+        }
     }
 
     /// C `swaitRecord.c` never assigns `udf = TRUE` and never re-derives UDF
@@ -1356,14 +1433,21 @@ impl Record for SwaitRecord {
         // `cbStruct.outputWait`).
         self.delay_end = std::mem::take(&mut self.output_wait);
         if self.delay_end {
-            self.exec_output();
+            let pass = self.input_pass.take();
+            self.withheld = self.exec_output(pass) && self.io_intr;
             self.cached_should_output = self.pending_output;
             self.pending_output = false;
+            if !self.io_intr {
+                self.owed_pass = None;
+            } else if (self.withheld || self.owed_pass.is_some())
+                && let Some(events) = &self.link_events
+            {
+                self.inbox.0.lock().unwrap().push_front(Queued::OwedPass);
+                let _ = request_cell(self.band.priority(), events);
+            }
             return Ok(ProcessOutcome::complete());
         }
 
-        // C `:404`, before the inputs are read.
-        self.proc_pending = false;
         self.fwd_link = true;
 
         // C `swaitRecord.c:432-446` compares against `pwait->oval`, which still
@@ -1410,9 +1494,13 @@ impl Record for SwaitRecord {
         self.cached_should_output = self.eval_should_output(old_val);
         // C `schedOutput` (swaitRecord.c:719-729) without ODLY: `execOutput`
         // at once, ahead of the OVAL update.
+        let pass = match self.input_pass.take() {
+            Some(InputPass::Changed) | None if self.unread() => Some(InputPass::Unread),
+            asked => asked,
+        };
         let delayed = self.odly > 0.0;
         if self.cached_should_output && !delayed {
-            self.exec_output();
+            self.exec_output(pass);
         }
         // C `swaitRecord.c:471`: `pwait->oval = pwait->val;` — unconditional,
         // after the OOPT test. OVAL is the old-value tracker, NOT the output
@@ -1443,6 +1531,9 @@ impl Record for SwaitRecord {
         if self.cached_should_output && delayed {
             self.pending_output = self.cached_should_output;
             self.output_wait = true;
+            self.input_pass = pass;
+            // C `:404`: this pass has read what an owed one would.
+            self.owed_pass = None;
             self.fwd_link = false;
             self.cached_should_output = false;
             let delay = crate::runtime::time::duration_from_secs(self.odly as f64);
@@ -1604,7 +1695,7 @@ mod process_tests {
                 .0
                 .lock()
                 .unwrap()
-                .push_back((0, 0, LinkEvent::Down, true));
+                .push_back(Queued::Link(0, 0, LinkEvent::Down, true));
             request_cell(band, &events).unwrap();
         }
         let behind = queued();

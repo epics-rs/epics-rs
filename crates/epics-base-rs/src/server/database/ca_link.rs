@@ -63,6 +63,8 @@ pub(crate) struct CaLinks {
     /// one PV are two channels.
     routes: RwLock<HashMap<LinkSerial, (RecordName, Route)>>,
     network: RwLock<Option<DynLinkSet>>,
+    /// Told of each change of `network`.
+    network_changes: tokio::sync::watch::Sender<()>,
     /// [`Self::isolate`] ran: `network` stays empty.
     isolated: AtomicBool,
     /// `dbCaTask` connects no channel before `dbCaRun` (`dbCa.c:1106-1108`),
@@ -94,6 +96,7 @@ impl CaLinks {
             db,
             routes: RwLock::new(HashMap::new()),
             network: RwLock::new(None),
+            network_changes: tokio::sync::watch::Sender::new(()),
             isolated: AtomicBool::new(false),
             ca_run,
             events: Arc::new(LocalEvents {
@@ -109,6 +112,7 @@ impl CaLinks {
     pub(crate) fn set_network(&self, lset: DynLinkSet) {
         if !self.isolated.load(Ordering::Acquire) {
             *self.network.write() = Some(lset);
+            self.network_changes.send_replace(());
         }
     }
 
@@ -118,6 +122,7 @@ impl CaLinks {
     pub(crate) fn isolate(&self) {
         self.isolated.store(true, Ordering::Release);
         *self.network.write() = None;
+        self.network_changes.send_replace(());
     }
 
     /// Whether `link` has anything to connect to: a name this database
@@ -171,7 +176,7 @@ impl CaLinks {
             .map(|(_, route)| matches!(route, Route::Local(_)))
     }
 
-    fn network(&self) -> Option<DynLinkSet> {
+    pub(crate) fn network(&self) -> Option<DynLinkSet> {
         self.network.read().clone()
     }
 
@@ -183,6 +188,11 @@ impl CaLinks {
     /// No program installed a CA client, where one may be.
     pub(super) fn lacks_client(&self) -> bool {
         !self.isolated.load(Ordering::Acquire) && self.client_service().is_none()
+    }
+
+    /// Changes whenever [`Self::lacks_client`] may.
+    pub(super) fn network_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.network_changes.subscribe()
     }
 
     /// `local` over the link's local channel, else `net` over the network
@@ -509,12 +519,6 @@ impl LinkSet for CaLinks {
             && let Some(net) = self.network.read().as_deref()
         {
             net.remove_link(holder, link);
-        }
-    }
-
-    fn ioc_built(&self) {
-        if let Some(net) = self.network() {
-            net.ioc_built();
         }
     }
 

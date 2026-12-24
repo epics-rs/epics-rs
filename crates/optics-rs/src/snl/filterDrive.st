@@ -219,7 +219,7 @@ int      k;
 int      myAction;
 int      fltrsReq;
 int      fltrsSetpt;
-int      maskAway;
+double   maskTime;
 int      maxMask;
 char     str[64];
 double   transMis[MAX_PERMS];
@@ -317,6 +317,15 @@ static double calcTrans(double keV,
   return(transm);
 }
 
+/*----------------------------------------------------------------------------
+**  secs - a time stamp in seconds; 0 for a record not processed since its
+**         IOC started.
+**--------------------------------------------------------------------------*/
+static double secs(epicsTimeStamp stamp)
+{
+  return(stamp.secPastEpoch + 1.e-9*stamp.nsec);
+}
+
 }%
 
 
@@ -332,7 +341,7 @@ static double calcTrans(double keV,
       when() {
         /* Show that we are starting up. */
         changeFlag = 1;
-        efClear(EvFlgFILTERMASK_SETPT);
+        maskTime = secs(pvTimeStamp(FILTERMASK_SETPT));
         
         /* Wait a bit to let things settle down */
         epicsThreadSleep(1.0);
@@ -395,19 +404,8 @@ static double calcTrans(double keV,
 
 /*------------*/
     state init {
-      /* Not in C, where a start drove the blades to the saved mask: what the
-      ** mask reads when its channel comes up is not a request. */
-      when(!maskAway && !pvConnected(FILTERMASK_SETPT)) {
-        efClear(EvFlgFILTERMASK_SETPT);
-        maskAway = !pvConnected(FILTERMASK_SETPT);
-      } state init
-
-      when(maskAway && efTestAndClear(EvFlgFILTERMASK_SETPT)) {
-        maskAway = 0;
-      } state init
-
       /* Ensure everything is connected */
-      when(!maskAway && pvConnectCount() == pvAssignCount()) {
+      when(pvConnectCount() == pvAssignCount()) {
     
         epicsThreadSleep(2.0);
 
@@ -461,7 +459,12 @@ static double calcTrans(double keV,
       } state action
 
       /* Filter Mask Setpoint changed */
-      when(efTestAndClear(EvFlgFILTERMASK_SETPT)) {
+      /* Not in C, where a start drove the blades to the saved mask: a mask is
+      ** a request when it was put, and only a put stamps it anew. */
+      when(efTestAndClear(EvFlgFILTERMASK_SETPT)
+           && secs(pvTimeStamp(FILTERMASK_SETPT)) != maskTime
+           && secs(pvTimeStamp(FILTERMASK_SETPT)) != 0.) {
+        maskTime = secs(pvTimeStamp(FILTERMASK_SETPT));
         if(DEBUG & 0x1) printf("%s: filter mask setpoint changed.\n", name);
         myAction = 3;
       } state action      

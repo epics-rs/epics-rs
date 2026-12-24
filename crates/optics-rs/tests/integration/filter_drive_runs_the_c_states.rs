@@ -198,26 +198,32 @@ async fn once(fact: impl AsyncFn() -> bool) -> bool {
     true
 }
 
-/// An IOC of its own for `records`: dropped as a whole, its runtime closes
-/// its circuits.
+/// The records of an IOC just started.
 #[cfg(tokio_backend)]
-async fn serve(port: u16, records: &'static str) -> (tokio::runtime::Runtime, Arc<PvDatabase>) {
+async fn load(records: &str) -> Arc<PvDatabase> {
+    IocBuilder::new()
+        .db_string(records, &macros(&[]))
+        .unwrap()
+        .build()
+        .await
+        .unwrap()
+        .0
+}
+
+/// The CA server of `db`: dropped, its runtime closes its circuits.
+#[cfg(tokio_backend)]
+async fn serve(port: u16, db: &Arc<PvDatabase>) -> tokio::runtime::Runtime {
     // RTEMS-EXEC-MODEL-ALLOW(1): not built on the exec backend, by the cfg above.
     let rt = tokio::runtime::Runtime::new().unwrap();
+    let db = db.clone();
     let built = rt.spawn(async move {
-        epics_ca_rs::server::CaServer::builder()
-            .port(port)
-            .tcp_port(0)
-            .db_string(records, &macros(&[]))
-            .unwrap()
-            .build()
+        epics_ca_rs::server::CaServer::from_parts(db, port, Some(0), None, None)
             .await
             .unwrap()
     });
     let server = built.await.unwrap();
-    let db = server.database().clone();
     rt.spawn(async move { server.run().await });
-    (rt, db)
+    rt
 }
 
 /// [`boot_on`] two blades, with the program's channel `name` on another IOC.
@@ -247,8 +253,8 @@ async fn a_mask_put_in_an_outage_is_carried_out_after_it() {
     let Some(port) = guarded_motor::rerun() else {
         return;
     };
-    let debug = r#"record(ao, "F:f:Debug") {}"#;
-    let (mut server, _) = serve(port, debug).await;
+    let debug = load(r#"record(ao, "F:f:Debug") {}"#).await;
+    let mut server = serve(port, &debug).await;
     let f = boot_without("Debug").await;
     for (case, mask, want) in [
         ("none", None, FIRST_IN),
@@ -262,7 +268,7 @@ async fn a_mask_put_in_an_outage_is_carried_out_after_it() {
         if let Some(mask) = mask {
             put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(mask)).await;
         }
-        (server, _) = serve(port, debug).await;
+        server = serve(port, &debug).await;
         assert!(is_in(&f, "waiting").await, "{case}");
         assert_eq!(blades(&f.ioc).await, want, "{case}");
         put(&f.ioc, "F:f:TransmissionSetpoint", EpicsValue::Double(1.0)).await;
@@ -275,28 +281,47 @@ async fn a_mask_put_in_an_outage_is_carried_out_after_it() {
     seq_stop(f.tid);
 }
 
-/// The IOC of the mask setpoint comes back with its saved mask, which is no
-/// request either.
+/// The mask setpoint of another IOC comes back: with the circuit alone, or
+/// with its saved mask after a restart, it is no request. One put there
+/// meanwhile is, be it the last one again.
 #[cfg(tokio_backend)]
 #[epics_base_rs::epics_test]
-async fn a_mask_that_comes_back_with_its_ioc_moves_no_blade() {
+async fn a_mask_channel_that_comes_back_moves_no_blade() {
     let Some(port) = guarded_motor::rerun() else {
         return;
     };
     let saved = r#"record(ao, "F:f:FilterMaskSetpoint") { field(VAL, "2") field(MDEL, "-1") }"#;
-    let (mut server, mut masks) = serve(port, saved).await;
+    let mut masks = load(saved).await;
+    let mut server = serve(port, &masks).await;
     let f = boot_without("FilterMaskSetpoint").await;
-    for _ in 0..2 {
-        assert_eq!(blades(&f.ioc).await, FIRST_IN);
-        put(&masks, "F:f:FilterMaskSetpoint", EpicsValue::Double(3.0)).await;
-        assert!(once(async || blades(&f.ioc).await == BOTH_IN).await);
-        put(&masks, "F:f:FilterMaskSetpoint", EpicsValue::Double(1.0)).await;
-        assert!(once(async || blades(&f.ioc).await == FIRST_IN).await);
-        assert!(is_in(&f, "waiting").await);
+    assert_eq!(blades(&f.ioc).await, FIRST_IN);
+    for (case, restarted, mask, want) in [
+        ("the circuit", false, None, NONE_IN),
+        ("the circuit, last mask put", false, Some(3.0), BOTH_IN),
+        ("a restart", true, None, NONE_IN),
+        ("a restart, mask put after it", true, Some(3.0), BOTH_IN),
+    ] {
+        for (mask, there) in [(1.0, FIRST_IN), (3.0, BOTH_IN)] {
+            put(&masks, "F:f:FilterMaskSetpoint", EpicsValue::Double(mask)).await;
+            assert!(once(async || blades(&f.ioc).await == there).await, "{case}");
+        }
+        put(&f.ioc, "F:f:TransmissionSetpoint", EpicsValue::Double(1.0)).await;
+        assert!(
+            once(async || blades(&f.ioc).await == NONE_IN).await,
+            "{case}"
+        );
+        assert!(is_in(&f, "waiting").await, "{case}");
         server.shutdown_background();
-        assert!(is_in(&f, "init").await);
-        (server, masks) = serve(port, saved).await;
-        assert!(is_in(&f, "waiting").await);
+        assert!(is_in(&f, "init").await, "{case}");
+        if restarted {
+            masks = load(saved).await;
+        }
+        if let Some(mask) = mask {
+            put(&masks, "F:f:FilterMaskSetpoint", EpicsValue::Double(mask)).await;
+        }
+        server = serve(port, &masks).await;
+        assert!(is_in(&f, "waiting").await, "{case}");
+        assert_eq!(blades(&f.ioc).await, want, "{case}");
     }
     server.shutdown_background();
     seq_stop(f.tid);

@@ -51,9 +51,11 @@ impl Debug {
     }
 
     pub(super) fn count(&self, line: &str) -> usize {
-        String::from_utf8_lossy(&self.0.lock().unwrap())
-            .matches(line)
-            .count()
+        self.text().matches(line).count()
+    }
+
+    pub(super) fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
     }
 }
 

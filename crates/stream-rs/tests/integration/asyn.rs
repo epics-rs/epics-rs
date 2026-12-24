@@ -641,11 +641,11 @@ fn a_refused_lock_leaves_the_interface_idle_for_a_connect() {
     assert_eq!(lines, oracle("reconnect"));
 }
 
-/// exceptionHandler calls connectCallback only with no I/O in progress
-/// (AsynDriverInterface.cc:1283): an interface whose lock ran keeps ioAction
-/// Lock until finish() and is not called back.
+/// exceptionHandler calls connectCallback whether I/O is in progress or not
+/// (C only with none, AsynDriverInterface.cc:1283): an interface whose lock
+/// ran keeps ioAction Lock until finish().
 #[test]
-fn a_connect_does_not_call_back_an_interface_with_io_in_progress() {
+fn a_connect_calls_back_an_interface_with_io_in_progress() {
     if crate::common::ran_in_own_process() {
         return;
     }
@@ -685,7 +685,12 @@ fn a_connect_does_not_call_back_an_interface_with_io_in_progress() {
         ),
         "{lines:?}"
     );
-    assert_eq!(busy_connects.try_recv().ok(), None, "{lines:?}");
+    assert_eq!(
+        busy_connects.try_recv(),
+        Ok(StreamIoStatus::StreamIoSuccess),
+        "{lines:?}"
+    );
+    assert!(busy_connects.try_recv().is_err(), "{lines:?}");
 }
 
 /// streamReinit (AsynDriverInterface.cc:1502-1525): exceptionDisconnect and

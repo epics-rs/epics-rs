@@ -1003,8 +1003,9 @@ impl Shared {
         })
     }
 
-    /// `Stream::process()`, the record lent: whether the record goes on.
-    fn process(&self, lock: &StreamCoreLock<StreamHooks>) -> bool {
+    /// `Stream::process()`, the record lent: with what `convert` the record
+    /// goes on, if it does.
+    fn process(&self, lock: &StreamCoreLock<StreamHooks>) -> Option<i64> {
         let core = lock.lock();
         let hooks = &core.hooks;
         let name = self.name.as_str();
@@ -1013,17 +1014,15 @@ impl Shared {
         let callback = self.is_callback_pass();
         if run == Run::Active {
             // begun by a pass that took the place of the process callback's
-            return true;
+            return Some(hooks.convert.get());
         }
-        let Some((io_intr, proc_field, tpro)) = self.slot.with(|_, common| {
+        let (io_intr, proc_field, tpro) = self.slot.with(|_, common| {
             (
                 common.scan == ScanType::IoIntr,
                 common.proc_field,
                 common.tpro,
             )
-        }) else {
-            return false;
-        };
+        })?;
         if callback {
             hooks.cycle_over();
         }
@@ -1073,7 +1072,8 @@ impl Shared {
                 rec_gbl_set_sevr(common, stat, AlarmSeverity::Invalid);
                 common.proc_field = 0;
             });
-            return false;
+            core.start_next();
+            return None;
         }
         debug!(format!("Stream::process({name}): protocol started\n"));
         if run == Run::FinishedInline {
@@ -1081,10 +1081,12 @@ impl Shared {
             // bus already finished the protocol, and protocolFinishHook
             // (:1036-1041) requested no processCallback as PACT was still
             // 0, so the record stays active for good: this pass completes.
-            return self.complete(hooks, hooks.status.get());
+            let convert = self.complete(hooks, hooks.status.get());
+            core.start_next();
+            return convert;
         }
         hooks.run.set(Run::Active);
-        true
+        Some(hooks.convert.get())
     }
 
     /// Whether this [`Self::process`] is the process callback's own.
@@ -1096,8 +1098,8 @@ impl Shared {
     }
 
     /// `Stream::process()`'s completing pass after a run that ended with
-    /// `status`, the record lent: whether the record goes on.
-    fn complete(&self, hooks: &StreamHooks, status: i64) -> bool {
+    /// `status`, the record lent: as [`Self::process`] answers.
+    fn complete(&self, hooks: &StreamHooks, status: i64) -> Option<i64> {
         let name = self.name.as_str();
         self.slot.with(|_, common| common.proc_field = 0);
         if status != NO_ALARM as i64 {
@@ -1108,13 +1110,14 @@ impl Shared {
                 "Stream::process({name}) error status={} ({status})\n",
                 alarm_text(status)
             ));
-            return false;
+            return None;
         }
+        let convert = hooks.convert.get();
         debug!(format!(
             "Stream::process({name}) ready. {}\n",
-            convert_text(hooks.convert.get())
+            convert_text(convert)
         ));
-        true
+        Some(convert)
     }
 }
 
@@ -1273,6 +1276,7 @@ impl CallbackBody for RecordProcess {
             shared.restart(&lock, scan, |name| {
                 format!("recordProcessCallback({name}) restart async protocol\n")
             });
+            lock.lock().start_next();
         });
     }
 }
@@ -1999,7 +2003,8 @@ impl StreamCoreHooks for StreamHooks {
             let waited = self.shared.init_done.lock().take();
             // C tests `record->proc` alone, which a put to a disabled record
             // leaves at 2 whatever run this is
-            if waited.is_some() || proc_field != 2 {
+            let shown = waited.is_none() && core.reinit_failed(result);
+            if !shown && (waited.is_some() || core.reinit_runs() || proc_field != 2) {
                 debug!(format!(
                     "Stream::protocolFinishHook {}: signalling init done\n",
                     core.name()
@@ -2008,6 +2013,9 @@ impl StreamCoreHooks for StreamHooks {
                     let (status, convert) = (self.status.get(), self.convert.get());
                     self.shared
                         .signal_init_done(done, InitEnd::Ended { status, convert });
+                } else if core.process_waits() {
+                    // as `Stream::process` set it
+                    self.convert.set(OK);
                 } else if next_run && !terminating {
                     self.shared.request_process();
                 }
@@ -2156,6 +2164,15 @@ impl StreamCoreHooks for StreamHooks {
 
     fn link_put_done(&self, core: &StreamCore<Self>, put: PutShown, status: i32) -> bool {
         self.put_done(core, &put, status)
+    }
+
+    fn idle(&self, _core: &StreamCore<Self>) -> bool {
+        matches!(self.run.get(), Run::Idle | Run::Active) && !TERMINATING.load(Ordering::Acquire)
+    }
+
+    fn reads_over(&self, _core: &StreamCore<Self>, field: Option<&DbAddr>) -> bool {
+        self.shared.record_type.get().is_some_and(|t| t.is_output())
+            && field.is_none_or(|addr| addr.record == *self.shared.name)
     }
 
     fn put_off(&self, entry: DriverCallback) {
@@ -2883,15 +2900,9 @@ impl Stream {
             held.with(|_, common| rec_gbl_set_sevr(common, UDF_ALARM, AlarmSeverity::Invalid));
             return ERROR;
         }
-        let processed = self
-            .shared
+        self.shared
             .slot
-            .lend(held, || self.shared.process(&self.lock));
-        if processed {
-            self.lock.lock().hooks.convert.get()
-        } else {
-            ERROR
-        }
+            .lend(held, || self.shared.process(&self.lock).unwrap_or(ERROR))
     }
 
     /// A protocol `process` started is running: the record stays active.

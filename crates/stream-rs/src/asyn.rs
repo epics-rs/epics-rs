@@ -155,12 +155,36 @@ struct State {
     landing: Arc<()>,
     /// The client's run, counted as each ends ([`Inner::finish`]).
     run: u64,
+    /// The run whose `disconnect` closed the connection.
+    closed_by: Option<u64>,
+    /// The connection is one the client is to be told of: the run under way
+    /// as it came up did not make it.
+    news: bool,
 }
 
 impl State {
     /// The driver called back with input the record is not done with.
     fn heard(&self) -> bool {
         Arc::strong_count(&self.landing) > 1
+    }
+
+    /// The port's connection opened or closed: what the run asked for last,
+    /// and whether the run did this.
+    fn connection_changed(&mut self, connected: bool) -> (IoAction, bool) {
+        let asked = |action| self.io_action == action && self.wait != Wait::Closed;
+        let own = if connected {
+            asked(IoAction::Connect) || self.closed_by == Some(self.run)
+        } else {
+            asked(IoAction::Disconnect)
+        };
+        self.closed_by = (own && !connected).then_some(self.run);
+        self.news = if own { self.news } else { connected };
+        (self.io_action, own)
+    }
+
+    /// Whether there is a connection to tell the client of.
+    fn take_news(&mut self) -> bool {
+        self.connected && std::mem::take(&mut self.news)
     }
 
     /// The run waits for the answer to `action`: the number of the wait.
@@ -342,6 +366,8 @@ impl Inner {
                 wait: Wait::Closed,
                 landing: Arc::default(),
                 run: 0,
+                closed_by: None,
+                news: false,
             }),
             events: Mutex::new(None),
             octet: Mutex::new(None),
@@ -2106,8 +2132,7 @@ impl Inner {
             self.state.lock().connected = connected;
             connected
         };
-        let heard = self.heard();
-        let io_action = self.state.lock().io_action;
+        let (io_action, own) = self.state.lock().connection_changed(connected);
         debug!(format!(
             "AsynDriverInterface::exceptionHandler({}) {} {}. ioAction: {}\n",
             self.client_name,
@@ -2119,13 +2144,16 @@ impl Inner {
             },
             io_action.to_str()
         ));
-        if connected && let Some(client) = self.client() {
-            let idle = io_action == IoAction::None || heard;
+        if let Some(client) = self.client() {
             client.driver_callback(DriverCallback::connect(self.unless_released(
                 move |me, client| {
-                    me.input_ends(client);
-                    if idle && me.state.lock().io_action == IoAction::None {
-                        client.async_connect_callback(StreamIoStatus::StreamIoSuccess);
+                    if connected {
+                        me.input_ends(client);
+                        if me.state.lock().take_news() {
+                            client.async_connect_callback(StreamIoStatus::StreamIoSuccess);
+                        }
+                    } else if !own && !me.state.lock().connected {
+                        client.async_disconnect_callback();
                     }
                 },
             )));

@@ -16,6 +16,7 @@ mod a_driver_callback_waits_for_no_record;
 mod a_link_put_lands_before_the_record_completes;
 mod a_loss_after_the_end_of_a_run;
 mod a_lost_connection_ends_an_input;
+mod a_reconnect_owes_an_init;
 mod a_refused_request_ends_the_run;
 mod a_reload_ends_the_one_that_waits;
 mod a_run_ends_once;

@@ -164,9 +164,10 @@ impl DriverCallback {
         Self::once(DriverCallbackKind::Event, call)
     }
 
-    /// `call`, for a connection that opened: what the one before left of its
-    /// input ends, then [`Client::async_connect_callback`]. The last of those
-    /// that come one after another stands for all.
+    /// `call`, for a connection that opened or was lost:
+    /// [`Client::input_ends`] and [`Client::async_connect_callback`], or
+    /// [`Client::async_disconnect_callback`]. The last of those that come one
+    /// after another stands for all.
     pub fn connect(call: impl FnMut() + Send + 'static) -> Self {
         Self::once(DriverCallbackKind::Connect, call)
     }
@@ -231,11 +232,13 @@ pub trait Client: Send + Sync {
         false
     }
     fn connect_callback(&self, _status: StreamIoStatus) {}
-    /// `connectCallback()` for a connect no request asked for
-    /// (AsynDriverInterface.cc:1283-1284), which belongs to no run.
+    /// `connectCallback()` for a connect the run did not ask for
+    /// (AsynDriverInterface.cc:1283-1284), whether one is under way or not.
     fn async_connect_callback(&self, status: StreamIoStatus) {
         self.connect_callback(status)
     }
+    /// The connection was lost, the run did not ask for it.
+    fn async_disconnect_callback(&self) {}
     fn disconnect_callback(&self, _status: StreamIoStatus) {}
     /// The bus's answer to a request, as the callback for it: nothing once
     /// `current` says that the run which made the request has ended
@@ -251,6 +254,8 @@ pub trait Client: Send + Sync {
             Entry::Event(status) => self.event_callback(status),
             Entry::Connect(status) => self.connect_callback(status),
             Entry::Disconnect(status) => self.disconnect_callback(status),
+            Entry::AsyncConnect(status) => self.async_connect_callback(status),
+            Entry::AsyncDisconnect => self.async_disconnect_callback(),
             Entry::Timer | Entry::Exec(_) | Entry::LinkPut(_) | Entry::BusTimer(_) => {}
         }
         0

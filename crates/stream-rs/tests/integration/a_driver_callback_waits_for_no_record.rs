@@ -80,6 +80,20 @@ impl PortDriver for Dev {
         if data.starts_with(b"R") {
             bands_take_rec(&self.db);
         }
+        let first = writes.iter().filter(|w| *w == data).count() == 1;
+        if data == b"F\n" && first {
+            self.base.interrupts.notify(event(4));
+        }
+        if data == b"LOST\n" && first {
+            self.base.set_connected(false);
+            return Err(AsynError::Status {
+                status: AsynStatus::Disconnected,
+                message: "closed".into(),
+            });
+        }
+        if data == b"DROP\n" {
+            self.base.set_connected(false);
+        }
         if data == b"B\n" {
             self.asked = true;
         }
@@ -150,6 +164,10 @@ impl PortDriver for Dev {
         } else if value == 5 {
             self.wait_to_go();
             self.base.set_addr_connected(0, false);
+        } else if value == 6 {
+            self.wait_to_go();
+            self.base.set_connected(false);
+            self.base.set_connected(true);
         } else if value == 4 {
             std::thread::scope(|threads| {
                 threads.spawn(|| self.base.interrupts.notify(octet("4\n")));
@@ -184,7 +202,7 @@ pub(super) struct Ioc {
     db: Arc<PvDatabase>,
     pub(super) port: PortHandle,
     pub(super) go: Arc<Mutex<Option<Receiver<()>>>>,
-    reads: Arc<AtomicUsize>,
+    pub(super) reads: Arc<AtomicUsize>,
     pub(super) writes: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 

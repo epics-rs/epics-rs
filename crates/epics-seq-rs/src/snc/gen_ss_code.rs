@@ -9,6 +9,7 @@
 //! written out.
 
 use std::collections::BTreeSet;
+use std::iter::Peekable;
 
 use crate::snc::builtin::{
     CONST_SYMBOLS, ConstType, FUNC_SYMBOLS, Param as BuiltinParam, ParamType,
@@ -581,6 +582,7 @@ enum Members {
 
 /// A variable or an element of one: the expression naming its `SeqVar`
 /// (or `At`).
+#[derive(Clone)]
 struct Place {
     expr: Expr,
     ty: PlaceTy,
@@ -1021,7 +1023,8 @@ impl<'a> Gen<'a> {
         self.init_place(place, init, out);
     }
 
-    /// Store initializer `init` in `place`, an `E_INIT` element by element.
+    /// Store initializer `init` in `place`, C99 6.7.8: an `E_INIT` element by
+    /// element, a string literal as the bytes of a character array.
     fn init_place(&mut self, place: Place, init: NodeId, out: &mut Vec<Stmt>) {
         let ast = self.ast;
         if ast[init].tag == NodeTag::EInit
@@ -1035,45 +1038,110 @@ impl<'a> Gen<'a> {
             return;
         }
         if ast[init].tag == NodeTag::EInit {
-            let elem = self.elem_kind(place.ty, place.multi);
-            for (i, ep) in ast.list(ast[init].child(child::INIT_ELEMS)).enumerate() {
-                let Some(elem) = elem else {
-                    // C's compiler rejects braces around a scalar's value
-                    let v = self.expr(ep);
-                    out.push(Stmt::Expr(place.expr.clone().method("set", vec![v.e])));
-                    continue;
-                };
-                let index = Val {
-                    e: Expr::Atom(i.to_string()),
-                    ty: Ty::Int,
-                };
-                let sub = index_place(&place, elem, index);
-                self.init_place(sub, ep, out);
+            let elems = ast[init].child(child::INIT_ELEMS);
+            let text = elems.filter(|&e| ast[e].next.is_none() && self.is_text_init(&place, e));
+            match text {
+                Some(text) => self.init_place(place, text, out),
+                None => self.init_elems(&place, &mut ast.list(elems).peekable(), out),
             }
             return;
         }
-        let is_text = match place.ty {
-            PlaceTy::Snl(t) => match &ast[t].kind {
-                TypeKind::Prim(PrimType::String) => true,
-                TypeKind::Array { elem_type, .. } => {
-                    ast[*elem_type].kind == TypeKind::Prim(PrimType::Char)
-                }
-                _ => false,
-            },
-            PlaceTy::Char | PlaceTy::Void | PlaceTy::Global(_) | PlaceTy::Member => false,
-        };
-        let store = if is_text && !place.multi {
+        if self.is_text_init(&place, init) && place.multi {
+            let elem = self.elem_kind(place.ty, true).expect("an array");
+            let bytes = c_unescape(ast[self.strip_parens(init)].token.text().as_bytes());
+            let len = self.elem_count(place.ty).expect("an array");
+            for (i, b) in bytes.into_iter().take(len).enumerate() {
+                let sub = index_place(&place, elem, int_val(i));
+                let v = conv(int_val(b.into()), &self.place_value_ty(&sub));
+                out.push(Stmt::Expr(sub.expr.method("set", vec![v])));
+            }
+            return;
+        }
+        let v = if self.is_text_init(&place, init) {
+            Expr::call("seqg_rt::c::init_text", vec![self.expr(init).e])
+        } else if self.is_text(place.ty) && !place.multi {
+            // no initializer in C: snc-rs takes any string
             let v = self.expr(init);
-            Expr::call(
-                "seqg_rt::c::strcpy",
-                vec![Expr::unary("&", place.expr), v.e],
-            )
+            let dst = Expr::unary("&", place.expr);
+            out.push(Stmt::Expr(Expr::call("seqg_rt::c::strcpy", vec![dst, v.e])));
+            return;
         } else {
             let ty = self.place_value_ty(&place);
-            let v = self.stored(init, &ty);
-            place.expr.method("set", vec![v])
+            self.stored(init, &ty)
         };
-        out.push(Stmt::Expr(store));
+        out.push(Stmt::Expr(place.expr.method("set", vec![v])));
+    }
+
+    /// The elements of `place`, or a scalar's value, from the initializers
+    /// left in `elems`. An array among them without braces of its own takes
+    /// as many as it holds; C ignores what is left over at the end.
+    fn init_elems(
+        &mut self,
+        place: &Place,
+        elems: &mut Peekable<impl Iterator<Item = NodeId>>,
+        out: &mut Vec<Stmt>,
+    ) {
+        let Some(elem) = self.elem_kind(place.ty, place.multi) else {
+            if let Some(init) = elems.next() {
+                self.init_place(place.clone(), init, out);
+            }
+            return;
+        };
+        for i in 0..self.elem_count(place.ty).expect("an array") {
+            let Some(&init) = elems.peek() else {
+                return;
+            };
+            let sub = index_place(place, elem, int_val(i));
+            if self.ast[init].tag != NodeTag::EInit
+                && self.elem_kind(sub.ty, sub.multi).is_some()
+                && !self.is_text_init(&sub, init)
+            {
+                self.init_elems(&sub, elems, out);
+            } else {
+                elems.next();
+                self.init_place(sub, init, out);
+            }
+        }
+    }
+
+    /// Whether `t` is a `string` or an array of characters.
+    fn is_text(&self, t: PlaceTy) -> bool {
+        use PrimType::{Char, Int8T, String, UChar, UInt8T};
+        let PlaceTy::Snl(t) = t else {
+            return false;
+        };
+        match &self.ast[t].kind {
+            TypeKind::Prim(p) => *p == String,
+            TypeKind::Array { elem_type, .. } => matches!(
+                self.ast[*elem_type].kind,
+                TypeKind::Prim(Char | UChar | Int8T | UInt8T)
+            ),
+            _ => false,
+        }
+    }
+
+    /// Whether `init` is a string literal for the characters of `place`.
+    fn is_text_init(&self, place: &Place, init: NodeId) -> bool {
+        self.is_text(place.ty) && self.ast[self.strip_parens(init)].tag == NodeTag::EString
+    }
+
+    fn strip_parens(&self, mut ep: NodeId) -> NodeId {
+        while self.ast[ep].tag == NodeTag::EParen {
+            ep = self.ast[ep].child(child::PAREN_EXPR).expect("operand");
+        }
+        ep
+    }
+
+    /// The elements of an array or a `string`.
+    fn elem_count(&self, t: PlaceTy) -> Option<usize> {
+        let PlaceTy::Snl(t) = t else {
+            return None;
+        };
+        match &self.ast[t].kind {
+            TypeKind::Array { num_elems, .. } => Some(*num_elems as usize),
+            TypeKind::Prim(PrimType::String) => Some(type_size(self.ast, t)? as usize),
+            _ => None,
+        }
     }
 
     /// A foreign struct or union initializer `ep`, a brace a tuple.
@@ -2909,6 +2977,13 @@ fn index_place(place: &Place, (ty, by_index): (PlaceTy, bool), index: Val) -> Pl
     }
 }
 
+fn int_val(i: usize) -> Val {
+    Val {
+        e: Expr::Atom(i.to_string()),
+        ty: Ty::Int,
+    }
+}
+
 fn usize_index(v: Val) -> Expr {
     match v.ty {
         Ty::Int => v.e,
@@ -4711,6 +4786,27 @@ mod tests {
             "let mut seqg_next = false; loop { \
              if std::mem::replace(&mut seqg_next, true) { i.modify(|v| *v = *v + 1); } \
              // t.st:12 let i: seqg_rt::SeqVar<i32> = seqg_rt::SeqVar::new(10);",
+        ] {
+            assert!(code.contains(e), "{e}\n{code}");
+        }
+    }
+
+    /// A literal's bytes where C takes it for a character array, C's walk
+    /// over a brace list, and the string C refuses copied as a string.
+    #[test]
+    fn a_block_s_initializers_are_placed_as_c_places_them() {
+        let (code, diag) = translate(
+            "program p\nstring s;\nss a {\nstate s {\nwhen () {\n\
+             char c[2] = \"ab\";\nchar d[2] = {(\"ab\")};\nchar e[4] = s;\n\
+             int m[2][2] = {1, {2}, 3};\n} state s\n}\n}\n",
+        );
+        assert_eq!(diag, "");
+        let code = words(&code);
+        for e in [
+            "c.set(seqg_rt::c::init_text(\"ab\"));",
+            "d.set(seqg_rt::c::init_text(\"ab\"));",
+            "seqg_rt::c::strcpy(&e, &seqg_var.s);",
+            "m.at(0).at(0).set(1); m.at(0).at(1).set(2); m.at(1).at(0).set(3);",
         ] {
             assert!(code.contains(e), "{e}\n{code}");
         }

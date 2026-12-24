@@ -27,7 +27,7 @@ use epics_libcom_rs::cfmt::{self, Directive, Length, Spec};
 
 use crate::prog::seq_find_state_set;
 use crate::seq::SeqThreadId;
-use crate::types::{CharPtr, SeqString};
+use crate::types::{CharPtr, MAX_STRING_SIZE, SeqString};
 use crate::var::{Addr, At, Indexed, Place, Ptr, SeqVar, Zeroed};
 
 /// A variadic argument of `printf` / `sprintf`, after C's default argument
@@ -293,6 +293,42 @@ fn put_terminated(buf: &mut [u8], at: usize, src: &[u8]) {
 pub fn strcpy(dst: impl CDst, src: impl CSrc) {
     let src = src.to_c_vec();
     dst.with_c_dst(|b| put_terminated(b, 0, &src))
+}
+
+/// What a string literal initializes: a character array or a `string`.
+pub trait InitText {
+    /// Every byte of `src` that fits, those after a NUL too, then zeros; a
+    /// `string` keeps its terminator.
+    fn init_text(src: &[u8]) -> Self;
+}
+
+impl InitText for SeqString {
+    fn init_text(src: &[u8]) -> Self {
+        let mut s = SeqString::new();
+        let n = src.len().min(MAX_STRING_SIZE - 1);
+        s.as_buffer_mut()[..n].copy_from_slice(&src[..n]);
+        s
+    }
+}
+
+impl<const N: usize> InitText for [u8; N] {
+    fn init_text(src: &[u8]) -> Self {
+        let mut a = [0; N];
+        let n = src.len().min(N);
+        a[..n].copy_from_slice(&src[..n]);
+        a
+    }
+}
+
+impl<const N: usize> InitText for [i8; N] {
+    fn init_text(src: &[u8]) -> Self {
+        <[u8; N]>::init_text(src).map(|b| b as i8)
+    }
+}
+
+/// `char dst[N] = "src";`
+pub fn init_text<T: InitText>(src: impl CSrc) -> T {
+    src.with_c_buffer(T::init_text)
 }
 
 /// `strncpy`: at most `n` bytes, NUL-padded to `n`, unterminated when
@@ -737,6 +773,22 @@ mod tests {
 
     fn text<const N: usize>(v: &SeqVar<[c_char; N]>) -> Vec<u8> {
         v.to_c_vec()
+    }
+
+    /// The bytes that fit, one shorter, as long and one longer than the
+    /// destination, zeros after them, and those past a NUL.
+    #[test]
+    fn init_text_fills_an_array_and_keeps_a_string_s_terminator() {
+        assert_eq!(init_text::<[u8; 4]>("abc"), *b"abc\0");
+        assert_eq!(init_text::<[u8; 4]>("abcd"), *b"abcd");
+        assert_eq!(init_text::<[u8; 4]>("abcde"), *b"abcd");
+        assert_eq!(init_text::<[i8; 3]>(&b"\xff"[..]), [-1, 0, 0]);
+        assert_eq!(init_text::<[u8; 6]>("a\0bc"), *b"a\0bc\0\0");
+        let s: SeqString = init_text("a\0bc");
+        assert_eq!(s.as_buffer()[..5], *b"a\0bc\0");
+        let long = [b'x'; MAX_STRING_SIZE + 1];
+        let s: SeqString = init_text(std::str::from_utf8(&long).unwrap());
+        assert_eq!(s.as_buffer()[MAX_STRING_SIZE - 2..], *b"x\0");
     }
 
     #[test]

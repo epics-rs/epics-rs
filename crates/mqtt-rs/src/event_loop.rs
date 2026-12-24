@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use asyn_rs::param::ParamValue;
@@ -15,7 +15,7 @@ use epics_libcom_rs::runtime::task::{Instant, deadline_after, sleep_until};
 use rumqttc::{
     AsyncClient, ClientError, ConnectionError, Event, Incoming, MqttOptions, Outgoing, Packet,
     PubAckReason, PubCompReason, PubRecReason, PublishNoticeError, PublishOptions, PublishResult,
-    SubAck, SubscribeNoticeError, SubscribeReasonCode,
+    StateError, SubAck, SubscribeNoticeError, SubscribeReasonCode,
 };
 use socket2::{Domain, Socket, Type};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -145,6 +145,9 @@ async fn run<T: RetryTimer, P: QueueProbe, D: Dial>(
     // keepAlive, no will. rumqttc's v5 client uses `clean_start` (the v5
     // spelling) in place of v3.1.1's `clean_session`.
     mqttoptions.set_clean_start(config.clean_session);
+    // rumqttc's default ends the session on a packet over 10 KiB; paho has no
+    // limit.
+    mqttoptions.set_unlimited_incoming_packet_size();
     // Raised by `publish_task` once the driver is gone and its last write is
     // queued. A second signal rather than a second waiter on `shutdown`:
     // `notify_one` wakes exactly one waiter, so two waiters on the one signal
@@ -154,19 +157,24 @@ async fn run<T: RetryTimer, P: QueueProbe, D: Dial>(
     let abort = Arc::new(Notify::new());
     let handback = Handback::default();
     let lender = handback.clone();
+    let ping = PingWait::default();
+    let awaited = ping.clone();
     // The current attempt is past its TCP connect.
     let dialled = Arc::new(AtomicBool::new(false));
     let dialling = dialled.clone();
     mqttoptions.set_socket_connector(move |host, _| {
         let handback = lender.clone();
+        let ping = awaited.clone();
         let dialled = dialling.clone();
         async move {
             dialled.store(false, Ordering::Release);
             let stream = D::dial(host).await?;
             dialled.store(true, Ordering::Release);
+            ping.answered();
             Ok(Link {
                 stream: Some(stream),
                 handback,
+                ping,
             })
         }
     });
@@ -372,6 +380,12 @@ async fn run<T: RetryTimer, P: QueueProbe, D: Dial>(
                     commands.session_up(None);
                 }
             }
+            Ok(Event::Outgoing(Outgoing::PingReq)) => {
+                ping.start(eventloop.options.keep_alive());
+                // Left waiting, rumqttc ends the session at its next ping,
+                // also while the PINGRESP is behind a packet still arriving.
+                let _ = eventloop.state.handle_incoming_packet(Incoming::PingResp);
+            }
             Ok(Event::Outgoing(Outgoing::Disconnect)) => {
                 tracing::info!("MQTT DISCONNECT sent; event loop exiting");
                 break handback.take(eventloop);
@@ -399,6 +413,22 @@ async fn run<T: RetryTimer, P: QueueProbe, D: Dial>(
                 // the initHook connect from `onFailCb` (drvMqtt.cpp:234-235).
                 match session {
                     Session::Up => {
+                        // C's line names no cause. One that is not the loss of
+                        // the TCP connection comes before it.
+                        if let ConnectionError::MqttState(cause) = &e
+                            && !matches!(
+                                cause,
+                                StateError::Io(_)
+                                    | StateError::Deserialization(rumqttc::mqttbytes::Error::Io(_))
+                                    | StateError::ConnectionAborted
+                            )
+                        {
+                            asyn_print(
+                                &port_handle,
+                                TraceMask::ERROR,
+                                format_args!("MqttDriver: MQTT session ended: {cause}\n"),
+                            );
+                        }
                         asyn_print(
                             &port_handle,
                             TraceMask::ERROR,
@@ -989,6 +1019,7 @@ struct Link {
     /// `None` only once `Drop` has handed it over.
     stream: Option<tokio::net::TcpStream>,
     handback: Handback,
+    ping: PingWait,
 }
 
 impl Link {
@@ -1018,7 +1049,14 @@ impl AsyncRead for Link {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.get_mut().stream().poll_read(cx, buf)
+        let link = self.get_mut();
+        let read = link.stream().poll_read(cx, buf);
+        if read.is_ready() {
+            link.ping.answered();
+            return read;
+        }
+        ready!(link.ping.poll_expired(cx));
+        Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
     }
 }
 
@@ -1049,6 +1087,45 @@ impl AsyncWrite for Link {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.get_mut().stream().poll_shutdown(cx)
+    }
+}
+
+/// The wait for an answer to a PINGREQ, 1.5 keep-alives as paho's
+/// (MQTTProtocolClient.c:727-735). Any byte is an answer: the PINGRESP comes
+/// only behind the packet that is arriving.
+#[derive(Clone, Default)]
+struct PingWait(Arc<std::sync::Mutex<Option<PingTimer>>>);
+
+type PingTimer = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+impl PingWait {
+    fn start(&self, keep_alive: Duration) {
+        self.lock().get_or_insert_with(|| {
+            Box::pin(sleep_until(deadline_after(
+                Instant::now(),
+                keep_alive * 3 / 2,
+            )))
+        });
+    }
+
+    fn answered(&self) {
+        *self.lock() = None;
+    }
+
+    fn poll_expired(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let mut timer = self.lock();
+        let Some(wait) = timer.as_mut() else {
+            return Poll::Pending;
+        };
+        ready!(wait.as_mut().poll(cx));
+        *timer = None;
+        Poll::Ready(())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<PingTimer>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -2144,7 +2221,7 @@ mod tests {
     /// one `N` per test.
     struct ReleasedTimer<const N: usize>;
 
-    static RELEASES: [Notify; 4] = [const { Notify::const_new() }; 4];
+    static RELEASES: [Notify; 6] = [const { Notify::const_new() }; 6];
 
     impl<const N: usize> ReleasedTimer<N> {
         fn release() {
@@ -2251,6 +2328,7 @@ mod tests {
         );
         assert_eq!(n("Connection lost"), 1, "{text}");
         assert_eq!(n("Operation error"), 1, "{text}");
+        assert_eq!(n("session ended"), 0, "{text}");
         // C names no cause (drvMqtt.cpp:219-220).
         assert!(
             text.lines().any(
@@ -2274,6 +2352,90 @@ mod tests {
 
         runtime.shutdown();
         read_disconnect_and_close(sock).await;
+        tokio::time::timeout(FACT_BUDGET, ev)
+            .await
+            .expect("event loop did not exit")
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A session the broker ends with a DISCONNECT, where a bare close leaves
+    /// C's line alone, has the packet's reason before that line.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_loss_with_a_reason_names_it() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let path = std::env::temp_dir().join(format!("mqreason-{}.log", std::process::id()));
+        let (runtime, ev, _tx) = spawn_traced_loop::<RuntimeTimer, NoProbe>(
+            "MQREASON",
+            listener.local_addr().unwrap(),
+            std::fs::File::create(&path).unwrap(),
+        );
+        let mut sock = accept_connect(&listener).await;
+        // CONNACK, and DISCONNECT with 0x8B, Server shutting down.
+        sock.write_all(&[0x20, 0x03, 0x00, 0x00, 0x00, 0xE0, 0x02, 0x8B, 0x00])
+            .await
+            .unwrap();
+        let log = || std::fs::read_to_string(&path).unwrap();
+        tokio::time::timeout(FACT_BUDGET, async {
+            while !log().contains("onDisconnectCb: Connection lost. Reconnecting...") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the session did not end:\n{}", log()));
+        let text = log();
+        let reason = text.lines().position(|l| {
+            l.contains("MqttDriver: MQTT session ended: ") && l.contains("ServerShuttingDown")
+        });
+        let lost = text.lines().position(|l| l.contains("Connection lost"));
+        assert!(reason.is_some() && reason < lost, "{text}");
+
+        runtime.shutdown();
+        tokio::time::timeout(FACT_BUDGET, ev)
+            .await
+            .expect("event loop did not exit")
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A reset is the loss of the TCP connection, as a close is: C's line and
+    /// no cause.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reset_connection_names_no_cause() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let path = std::env::temp_dir().join(format!("mqreset-{}.log", std::process::id()));
+        let (runtime, ev, _tx) = spawn_traced_loop::<RuntimeTimer, NoProbe>(
+            "MQRESET",
+            listener.local_addr().unwrap(),
+            std::fs::File::create(&path).unwrap(),
+        );
+        let log = || std::fs::read_to_string(&path).unwrap();
+        let wait_for = async |line: &str| {
+            tokio::time::timeout(FACT_BUDGET, async {
+                while !log().contains(line) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("no {line:?}:\n{}", log()));
+        };
+        let mut sock = accept_connect(&listener).await;
+        sock.write_all(&[0x20, 0x03, 0x00, 0x00, 0x00])
+            .await
+            .unwrap();
+        wait_for("Connected to broker").await;
+        socket2::SockRef::from(&sock)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(sock);
+        wait_for("onDisconnectCb: Connection lost. Reconnecting...").await;
+        assert!(!log().contains("session ended"), "{}", log());
+
+        runtime.shutdown();
         tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
@@ -2625,6 +2787,26 @@ mod tests {
         tokio::task::JoinHandle<()>,
         mpsc::UnboundedSender<PublishRequest>,
     ) {
+        let l = start_bound_loop::<T, D>(port, broker_port, &[]);
+        (l.runtime, l.ev, l.publish_tx)
+    }
+
+    struct BoundLoop {
+        runtime: asyn_rs::runtime::port::PortRuntimeHandle,
+        ev: tokio::task::JoinHandle<()>,
+        publish_tx: mpsc::UnboundedSender<PublishRequest>,
+        /// Per topic its reason, and the binding, which ends as it drops.
+        bound: Vec<(usize, asyn_rs::interrupt::SyncCallbackSubscription)>,
+    }
+
+    /// The same with each of `topics` bound to an `I/O Intr` record.
+    fn start_bound_loop<T: RetryTimer + 'static, D: Dial>(
+        port: &str,
+        broker_port: u16,
+        topics: &[&str],
+    ) -> BoundLoop {
+        use asyn_rs::port::PortDriver;
+
         let config = MqttConfig {
             broker_host: "127.0.0.1".into(),
             broker_port,
@@ -2640,6 +2822,13 @@ mod tests {
             publish_tx.clone(),
             connected.clone(),
         );
+        let reasons: Vec<usize> = topics
+            .iter()
+            .map(|t| {
+                let request = asyn_rs::port::DrvUserRequest::new(*t, 0);
+                driver.drv_user_create(&request).unwrap().reason
+            })
+            .collect();
         let topic_map = driver.topic_map();
         let connected_param = driver.connected_param;
         let shutdown = driver.shutdown_signal();
@@ -2650,6 +2839,21 @@ mod tests {
         )
         .unwrap();
         let port_handle = runtime.port_handle().clone();
+        let bound = reasons
+            .into_iter()
+            .map(|reason| {
+                let filter = asyn_rs::interrupt::InterruptFilter {
+                    reason: Some(reason),
+                    addr: Some(0),
+                    ..Default::default()
+                };
+                let interrupts = port_handle.interrupts();
+                (
+                    reason,
+                    interrupts.register_sync_callback(filter, |_| {}).unwrap(),
+                )
+            })
+            .collect();
         let start = Arc::new(Notify::new());
         let loop_start = start.clone();
         let ev = tokio::spawn(async move {
@@ -2669,7 +2873,12 @@ mod tests {
             .await;
         });
         start.notify_one();
-        (runtime, ev, publish_tx)
+        BoundLoop {
+            runtime,
+            ev,
+            publish_tx,
+            bound,
+        }
     }
 
     /// Shut the driver of a started loop down once `held` says the loop is in
@@ -2939,6 +3148,220 @@ mod tests {
             .expect("event loop did not exit")
             .unwrap();
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A PUBLISH from the broker. `pkid` is on the wire for QoS 1 and 2 only.
+    fn publish_packet(topic: &str, payload: &[u8], qos: u8, retain: bool, pkid: u16) -> Vec<u8> {
+        let mut body = (topic.len() as u16).to_be_bytes().to_vec();
+        body.extend(topic.as_bytes());
+        if qos > 0 {
+            body.extend(pkid.to_be_bytes());
+        }
+        body.push(0);
+        body.extend(payload);
+        let mut packet = vec![0x30 | qos << 1 | u8::from(retain)];
+        let mut remaining = body.len();
+        while remaining > 0x7f {
+            packet.push(remaining as u8 | 0x80);
+            remaining >>= 7;
+        }
+        packet.push(remaining as u8);
+        packet.extend(body);
+        packet
+    }
+
+    /// No size of a message ends the session: at rumqttc's default limit of
+    /// 10 KiB for a packet, one byte over it and at 1 MiB, retained and live,
+    /// in each QoS and again after a reconnect, the param gets the whole
+    /// payload and another topic's next message follows on the connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_message_of_any_size_keeps_the_session() {
+        use tokio::io::AsyncWriteExt;
+
+        const DEFAULT_LIMIT: usize = 10 * 1024;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let BoundLoop {
+            runtime,
+            ev,
+            publish_tx: _tx,
+            bound,
+        } = start_bound_loop::<ReleasedTimer<4>, PahoDial>(
+            "MQSIZE",
+            listener.local_addr().unwrap().port(),
+            &["FLAT:STRING dev/big", "FLAT:INT dev/t"],
+        );
+        let reader = runtime.port_handle().clone();
+        let mut sent = 0u16;
+        for session in 0..2 {
+            let mut sock = tokio::time::timeout(FACT_BUDGET, accept_connect(&listener))
+                .await
+                .expect("the loop did not connect");
+            sock.write_all(&[0x20, 0x03, 0x00, 0x00, 0x00])
+                .await
+                .unwrap();
+            for _ in &bound {
+                let (kind, body) = read_packet(&mut sock).await.unwrap();
+                assert_eq!(kind, 8, "SUBSCRIBE");
+                sock.write_all(&[0x90, 0x04, body[0], body[1], 0x00, 0x02])
+                    .await
+                    .unwrap();
+            }
+            for packet_size in [DEFAULT_LIMIT, DEFAULT_LIMIT + 1, 1024 * 1024] {
+                for (qos, retain) in [(0, false), (0, true), (1, true), (2, false)] {
+                    sent += 1;
+                    let case = format!("session {session}, {packet_size} bytes, QoS {qos}");
+                    let big = |size| {
+                        let payload = vec![b'A' + sent as u8; size];
+                        publish_packet("dev/big", &payload, qos, retain, sent)
+                    };
+                    let size = packet_size - (big(DEFAULT_LIMIT).len() - DEFAULT_LIMIT);
+                    assert!(big(size).len() == packet_size || packet_size > DEFAULT_LIMIT + 1);
+                    // A write fails once the loop has ended the session; the
+                    // reads below say so.
+                    let _ = sock.write_all(&big(size)).await;
+                    if qos > 0 {
+                        let ack = read_packet_type(&mut sock).await;
+                        assert_eq!(ack, Some(3 + qos), "PUBACK or PUBREC, {case}");
+                    }
+                    if qos == 2 {
+                        let [hi, lo] = sent.to_be_bytes();
+                        sock.write_all(&[0x62, 0x02, hi, lo]).await.unwrap();
+                        let ack = read_packet_type(&mut sock).await;
+                        assert_eq!(ack, Some(7), "PUBCOMP, {case}");
+                    }
+                    let next = publish_packet("dev/t", sent.to_string().as_bytes(), 0, false, 0);
+                    let _ = sock.write_all(&next).await;
+                    tokio::time::timeout(FACT_BUDGET, async {
+                        while reader.read_int32(bound[1].0, 0).await.ok() != Some(sent.into()) {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| panic!("the message after it is lost, {case}"));
+                    let read = reader.read_octet(bound[0].0, 0, size + 1).await;
+                    let (mut got, status) = read.into_parts();
+                    status.unwrap();
+                    assert_eq!(got.pop(), Some(0), "{case}");
+                    assert!(
+                        got.len() == size && got.iter().all(|&b| b == b'A' + sent as u8),
+                        "{} bytes read, {case}",
+                        got.len()
+                    );
+                }
+            }
+            if session == 1 {
+                runtime.shutdown();
+                read_disconnect_and_close(sock).await;
+            } else {
+                drop(sock);
+                ReleasedTimer::<4>::release();
+            }
+        }
+        tokio::time::timeout(FACT_BUDGET, ev)
+            .await
+            .expect("event loop did not exit")
+            .unwrap();
+    }
+
+    /// CONNACK with a Server Keep Alive of 1 s.
+    const CONNACK_KEEP_ALIVE_1: [u8; 8] = [0x20, 0x06, 0x00, 0x00, 0x03, 0x13, 0x00, 0x01];
+
+    /// A message that takes three keep-alives to arrive, the PINGRESPs behind
+    /// it, is whole in the param and the connection is still the first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_message_slower_than_the_keep_alive_keeps_the_session() {
+        use tokio::io::AsyncWriteExt;
+
+        const PINGS: usize = 3;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let BoundLoop {
+            runtime,
+            ev,
+            publish_tx: _tx,
+            bound,
+        } = start_bound_loop::<RuntimeTimer, PahoDial>(
+            "MQSLOW",
+            listener.local_addr().unwrap().port(),
+            &["FLAT:STRING dev/big"],
+        );
+        let mut sock = accept_connect(&listener).await;
+        sock.write_all(&CONNACK_KEEP_ALIVE_1).await.unwrap();
+        let (kind, body) = read_packet(&mut sock).await.unwrap();
+        assert_eq!(kind, 8, "SUBSCRIBE");
+        sock.write_all(&[0x90, 0x04, body[0], body[1], 0x00, 0x00])
+            .await
+            .unwrap();
+        let packet = publish_packet("dev/big", &[b'A'; 4000], 0, false, 0);
+        let mut parts = packet.chunks(packet.len().div_ceil(PINGS + 1));
+        sock.write_all(parts.next().unwrap()).await.unwrap();
+        for ping in 0..PINGS {
+            let kind = read_packet_type(&mut sock).await;
+            assert_eq!(kind, Some(12), "PINGREQ {ping}");
+            sock.write_all(parts.next().unwrap()).await.unwrap();
+        }
+        sock.write_all(&[0xD0, 0x00].repeat(PINGS)).await.unwrap();
+        let reader = runtime.port_handle().clone();
+        tokio::time::timeout(FACT_BUDGET, async {
+            loop {
+                let (got, status) = reader.read_octet(bound[0].0, 0, 4001).await.into_parts();
+                if status.is_ok() && got.len() == 4001 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the message did not reach the param");
+
+        runtime.shutdown();
+        read_disconnect_and_close(sock).await;
+        tokio::time::timeout(FACT_BUDGET, ev)
+            .await
+            .expect("event loop did not exit")
+            .unwrap();
+    }
+
+    /// A broker that sends no byte after a PINGREQ, also in the middle of a
+    /// packet, loses the session 1.5 keep-alives later and no sooner.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_broker_silent_after_a_ping_loses_the_session() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (runtime, ev, _tx) = start_loop::<ReleasedTimer<5>, PahoDial>(
+            "MQSILENT",
+            listener.local_addr().unwrap().port(),
+        );
+        for begun in [&[][..], &[0x30, 0x7F, 0x00][..]] {
+            let mut sock = tokio::time::timeout(FACT_BUDGET, accept_connect(&listener))
+                .await
+                .expect("the loop did not connect");
+            let up = std::time::Instant::now();
+            sock.write_all(&CONNACK_KEEP_ALIVE_1).await.unwrap();
+            sock.write_all(begun).await.unwrap();
+            tokio::time::timeout(FACT_BUDGET, async {
+                while let Some(kind) = read_packet_type(&mut sock).await {
+                    assert_eq!(kind, 12, "PINGREQ");
+                }
+            })
+            .await
+            .expect("the session goes on");
+            // The first PINGREQ goes out a keep-alive after the CONNACK.
+            assert!(
+                up.elapsed() >= Duration::from_millis(2500),
+                "{:?}, {begun:?}",
+                up.elapsed()
+            );
+            if begun.is_empty() {
+                ReleasedTimer::<5>::release();
+            }
+        }
+
+        runtime.shutdown();
+        tokio::time::timeout(FACT_BUDGET, ev)
+            .await
+            .expect("event loop did not exit")
+            .unwrap();
     }
 
     /// paho queues every `onConnectCb` subscribe however many there are: 300

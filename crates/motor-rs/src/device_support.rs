@@ -1203,3 +1203,48 @@ impl DeviceSupport for MotorDeviceSupport {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builder::ControllerBuilder;
+    use crate::sim_motor::SimMotor;
+
+    /// The poller ends while an init write is counted into its queue and not
+    /// stored: its sender is stalled in the allocation of the queue's next
+    /// block. The record's init must not wait for it for ever.
+    #[test]
+    fn an_init_write_sent_as_the_poller_ends_is_refused() {
+        const BLOCK: usize = 32;
+        let mut controller = ControllerBuilder::new();
+        let user = TraceUser::Asyn {
+            port: "P".into(),
+            addr: 0,
+        };
+        let added = controller.axis(Arc::new(Mutex::new(SimMotor::new())), user);
+        let idle = Duration::from_secs(60);
+        let _running = controller.build(idle, idle, 0).start();
+        let port = added.axis.attach().port;
+        let write = move || port.send_init(vec![MotorCommand::SetVelBase { velocity: 0.0 }]);
+
+        let gate = alloc_count::stall::Gate::leaked();
+        let (done, last) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for n in 0..BLOCK {
+                assert!(write(), "write {n} never ran");
+            }
+            gate.arm_this_thread(BLOCK * size_of::<ToAxis>());
+            let _ = done.send(write());
+        });
+        gate.wait_stalled("no write grew the queue");
+        added
+            .poll_cmd_tx
+            .blocking_send(PollCommand::Shutdown)
+            .unwrap();
+        let queue = added.axis.motor_cmd_tx;
+        alloc_count::stall::wait_for(|| queue.is_closed(), "the poller never ended");
+        gate.release();
+        let ran = last.recv_timeout(fact_budget::FACT_BUDGET);
+        assert_eq!(ran, Ok(false), "the last write");
+    }
+}

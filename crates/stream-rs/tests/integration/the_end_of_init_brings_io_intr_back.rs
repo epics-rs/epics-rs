@@ -41,7 +41,7 @@ pub(super) fn driver(ioc: &Ioc, callback: impl FnOnce(&PortHandle) + Send + 'sta
     returned.recv_timeout(FACT_BUDGET).unwrap();
 }
 
-fn input(port: &PortHandle, text: &str) {
+pub(super) fn input(port: &PortHandle, text: &str) {
     port.interrupts().notify(InterruptValue {
         value: ParamValue::Octet(text.as_bytes().into()),
         iface: Some(InterfaceType::Octet),

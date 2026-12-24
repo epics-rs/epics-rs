@@ -1750,10 +1750,13 @@ impl StreamCoreHooks for StreamHooks {
             core.name(),
             result.to_str()
         ));
-        if self.turn.get() != Turn::Running {
+        let ended = result != ProtocolResult::Abort;
+        let turn = self
+            .turn
+            .replace(if ended { Turn::Due } else { Turn::None });
+        if !ended && turn != Turn::Running {
             // An abort after the run's end, which has asked for the
             // record's cycle: C asks again and sends the output twice.
-            self.turn.set(Turn::None);
             return;
         }
         let run = self.run.get();
@@ -1801,8 +1804,6 @@ impl StreamCoreHooks for StreamHooks {
             }
         };
         self.status.set(status as i64);
-        let ended = result != ProtocolResult::Abort;
-        self.turn.set(if ended { Turn::Due } else { Turn::None });
         let next_run = ended && io_intr && self.shared.interrupt_accept();
         if next_run {
             // re-enable early input

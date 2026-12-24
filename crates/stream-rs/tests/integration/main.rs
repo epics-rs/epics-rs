@@ -14,6 +14,7 @@ mod redirect;
 mod a_bus_lock_has_one_owner;
 mod a_driver_callback_waits_for_no_record;
 mod a_link_put_lands_before_the_record_completes;
+mod a_loss_after_the_end_of_a_run;
 mod a_reload_ends_the_one_that_waits;
 mod a_run_ends_once;
 mod a_separator_matches_only_input;

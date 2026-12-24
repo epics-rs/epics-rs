@@ -919,6 +919,34 @@ fn a_process_of_an_empty_protocol_in_the_init_of_a_reload() {
     });
 }
 
+/// The run it ends is about to write, and discards early events first: not
+/// the one the new run waits for.
+#[test]
+fn a_process_during_the_output_of_the_init_of_a_reload() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = ioc("p { out \"%d\"; }", PASSIVE, true, |_| {}).await;
+        write_pieces(&ioc, b"PX");
+        let (go, wait) = channel();
+        *ioc.go.lock().unwrap() = Some(wait);
+        let protocol = "ReplyTimeout = 100000; p { @init { out \"I\"; } event(4); out \"%d\"; }";
+        let reload = ioc.reload("REC", protocol, "WritePending");
+        ioc.in_a_read();
+        ioc.put("REC", "VAL", "7");
+        go.send(()).unwrap();
+        ioc.driver(|port| {
+            Ioc::port_idle(port);
+            port.interrupts().notify(event(4));
+        });
+        wait_until("the output behind the event", || {
+            ioc.writes.lock().unwrap().last().unwrap() == b"7"
+        });
+        assert_eq!(reload.output(), "REC: Protocol reloaded\n");
+    });
+}
+
 /// A reload waits for the call a run it ends still has in the driver, as C's
 /// `cancelRequest` does.
 #[test]

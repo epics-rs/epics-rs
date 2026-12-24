@@ -400,7 +400,15 @@ macro_rules! own {
 }
 
 own!(own_answer_here, own_answer::ownAnswerTest, "ownAnswer", 60);
+own!(own_beat_here, own_beat::ownBeatTest, "ownBeat", 30);
 own!(own_echo_here, own_echo::ownEchoTest, "ownEcho", 30);
+own!(own_pause_here, own_pause::ownPauseTest, "ownPause", 30);
+own!(
+    own_pause_safe_here,
+    own_pause_safe::ownPauseSafeTest,
+    "ownPauseSafe",
+    30
+);
 own!(
     own_assign_monitor,
     assign_monitor::assignMonitorTest,
@@ -579,5 +587,13 @@ mod ioc {
     }
 
     own_ioc!(own_own_answer, own_answer::ownAnswerTest, "ownAnswer", 60);
+    own_ioc!(own_own_beat, own_beat::ownBeatTest, "ownBeat", 30);
     own_ioc!(own_own_echo, own_echo::ownEchoTest, "ownEcho", 30);
+    own_ioc!(own_own_pause, own_pause::ownPauseTest, "ownPause", 30);
+    own_ioc!(
+        own_own_pause_safe,
+        own_pause_safe::ownPauseSafeTest,
+        "ownPauseSafe",
+        30
+    );
 }

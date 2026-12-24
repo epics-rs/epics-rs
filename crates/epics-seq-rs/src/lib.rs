@@ -41,6 +41,8 @@ pub mod snc;
 #[cfg(feature = "runtime")]
 mod state_set;
 #[cfg(feature = "runtime")]
+mod sync_sem;
+#[cfg(feature = "runtime")]
 mod task;
 #[cfg(feature = "runtime")]
 pub mod types;

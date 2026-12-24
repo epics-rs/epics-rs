@@ -53,8 +53,6 @@ fn call_name(ev: PvEventType) -> &'static str {
 pub struct StateSet<V: 'static> {
     pub(crate) prog: Arc<Program<V>>,
     pub(crate) index: usize,
-    /// Its conditions are being tested, and no action.
-    pub(crate) testing: bool,
 }
 
 /// The completion array of `pvPutComplete` / `pvArrayGetComplete`: an
@@ -88,17 +86,18 @@ impl<V: ProgramVars> Program<V> {
     }
 
     /// `seq_efSet` from a caller that holds `dynamic` (`d`), where C
-    /// relocks its recursive `sp->lock`: `proc_db_events`.
+    /// relocks its recursive `sp->lock`.
     pub fn ef_set_locked(&self, d: &mut ProgDyn, ef: EfId) {
-        self.ef_set_but(d, ef, &[]);
+        self.set_flag(d, ef);
+        self.ss_wakeup(ef.0);
     }
 
-    /// [`Self::ef_set_locked`], waking `but` only when the flag was not set.
-    pub(crate) fn ef_set_but(&self, d: &mut ProgDyn, ef: EfId, but: &[usize]) {
+    /// Set `ef` and wake nobody: whether it was set.
+    pub(crate) fn set_flag(&self, d: &mut ProgDyn, ef: EfId) -> bool {
         self.check_ef(ef);
         let was_set = bit_test(&d.ev_flags, ef.0);
         bit_set(&mut d.ev_flags, ef.0);
-        self.wake_but(if was_set { but } else { &[] }, ef.0);
+        was_set
     }
 
     /// `seq_exit`: set `die` and wake every state set.
@@ -263,19 +262,13 @@ impl<V: ProgramVars> StateSet<V> {
         let pvid = d.dbch(ch)?.pvid.clone()?;
         let req = d.begin_req(ch, self.index, ev);
         if comp == CompType::Sync {
-            self.await_req(&mut d, &req);
+            // Before the start: an in-process pv answers inside it.
+            req.awaited.store(true, Ordering::Relaxed);
+            if ev == PvEventType::Put {
+                self.sscb().sync_sem.expect_echo(ch);
+            }
         }
         Some((req, pvid))
-    }
-
-    /// A `SYNC` call is about to start `req` and to wait for its end: from
-    /// before the start, as an in-process pv answers inside it.
-    fn await_req(&self, d: &mut ProgDyn, req: &PvReq) {
-        req.awaited.store(true, Ordering::Relaxed);
-        if self.testing {
-            d.ask(self.index, req.ch);
-            self.sscb().asks.store(true, Ordering::Relaxed);
-        }
     }
 
     /// Wait up to `tmo` until `req` is pending no more; returns with the

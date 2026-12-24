@@ -339,16 +339,11 @@ impl<V: ProgramVars> Program<V> {
         ev: &PvEvent<'_>,
     ) {
         let n = ch.index();
-        let awaited = req.filter(|req| req.awaited.load(Ordering::Relaxed));
-        let own = awaited.map(|req| req.ss);
         let Some(dbch) = d.dbch(ch) else {
             return;
         };
+        let in_process = dbch.pvid.as_ref().is_some_and(|pvid| pvid.in_process());
         let def = self.chans[n].def;
-        let have_read = match ev.value {
-            Some(value) => self.have_read(d, ch, ev.evt, value),
-            None => own.into_iter().collect(),
-        };
         if def.queue_size > 0 && ev.evt == PvEventType::Monitor {
             if let Some(value) = ev.value {
                 let elem = QueueElem {
@@ -383,19 +378,29 @@ impl<V: ProgramVars> Program<V> {
         if let Some(req) = req {
             self.request_done(d, req, ev.status);
         }
-        match ev.evt {
-            PvEventType::Put => {}
+        let changes_value = match ev.evt {
+            PvEventType::Monitor => true,
             // Under `+s` a get's effect is local to its state set.
-            PvEventType::Get if self.table.vars.safe() => {
-                if let Some(ss) = own.filter(|ss| !have_read.contains(ss)) {
-                    self.ss[ss].wake(def.event_num);
+            PvEventType::Get => !self.table.vars.safe(),
+            PvEventType::Put => false,
+        };
+        let ef = Some(d.synced_to[n]).filter(|&ef| ef != NOEVFLAG);
+        let newly_set = ef.is_some_and(|ef| !self.set_flag(d, ef));
+        let awaited = req.filter(|req| req.awaited.load(Ordering::Relaxed));
+        for (nss, ss) in self.ss.iter().enumerate() {
+            let sees_flag = ef.is_some_and(|ef| ss.waits_for(ef.0));
+            if awaited.is_some_and(|req| req.ss == nss) {
+                if ev.evt == PvEventType::Get {
+                    ss.sync_sem.signal_answer(in_process);
+                } else if newly_set && sees_flag {
+                    ss.sync_sem.signal_answer(false);
+                }
+            } else if sees_flag || changes_value && ss.waits_for(def.event_num) {
+                match ev.evt {
+                    PvEventType::Monitor => ss.sync_sem.signal_monitor(ch),
+                    PvEventType::Get | PvEventType::Put => ss.sync_sem.signal(),
                 }
             }
-            _ => self.wake_but(&have_read, def.event_num),
-        }
-        let ef = d.synced_to[n];
-        if ef != NOEVFLAG {
-            self.ef_set_but(d, ef, &have_read);
         }
     }
 
@@ -428,18 +433,12 @@ struct MonitorTurn {
 
 /// `pv_stamp`, `pv_status` and `pv_severity` of `value`.
 fn value_meta(value: &Snapshot, message: CharPtr) -> PvMeta {
-    let (status, severity) = value_alarm(value);
     PvMeta {
         timestamp: value.timestamp,
-        status,
-        severity,
+        status: alarm_status(value.alarm.status),
+        severity: alarm_severity(value.alarm.severity),
         message,
     }
-}
-
-pub(crate) fn value_alarm(value: &Snapshot) -> (PvStat, PvSevr) {
-    let alarm = &value.alarm;
-    (alarm_status(alarm.status), alarm_severity(alarm.severity))
 }
 
 /// `pvStat` numbers the alarm conditions as `epicsAlarmCondition` does. A
@@ -502,7 +501,7 @@ mod tests {
         ProgOptions, SEQ_MAGIC, SeqChan, SeqProgram, SeqSs, SeqState, StateOptions, VarModel,
     };
     use crate::pv::PvSystem;
-    use crate::pvt::{Chan, SeqEvent, SeqMacros, Sscb, VarBlock};
+    use crate::pvt::{Chan, SeqEvent, SeqMacros, Sscb, SyncSem, VarBlock};
     use crate::queue::SeqQueue;
     use crate::state_set::StateSet;
     use crate::types::{EfId, PrimType, PvType, bit_test};
@@ -616,11 +615,10 @@ mod tests {
             mask: Mutex::new(&[0]),
             time_entered: Mutex::new(0.0),
             wakeup_time: Mutex::new(0.0),
-            sync_sem: SeqEvent::default(),
+            sync_sem: SyncSem::default(),
             dead: SeqEvent::default(),
             meta: Box::new([Mutex::new(meta())]),
             dirty: Box::new([AtomicBool::new(false)]),
-            asks: AtomicBool::new(false),
         });
         Arc::new(Program {
             table,

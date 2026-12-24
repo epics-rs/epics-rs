@@ -262,7 +262,10 @@ program!(null_const, "nullConst",
 );
 program!(null_name, "nullName");
 program!(own_answer, "ownAnswer");
+program!(own_beat, "ownBeat");
 program!(own_echo, "ownEcho");
+program!(own_pause, "ownPause");
+program!(own_pause_safe, "ownPauseSafe");
 program!(ptr_foreign, "ptrForeign",
     r#"#define ONE "one""# => {},
     r#"#define TWO "two""# => {},

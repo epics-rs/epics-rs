@@ -36,7 +36,8 @@ entry {
 }
 
 /* Each second condition asks each time it is tested, and what comes back is
- * in the state's mask by the first. */
+ * in the state's mask by the first. A get answered in process may ask again
+ * after 1 ms. */
 ss asks {
     state start {
         when (pvConnectCount() == pvAssignCount()) {
@@ -48,7 +49,7 @@ ss asks {
         when ((n = n + 1) < 0 || pvGet(got, SYNC) != pvStatOK) {
         } state getting
         when (delay(0.5)) {
-            testOk(n < 200, "a get that sets a flag");
+            testOk(n < 600, "a get that sets a flag");
             n = 0;
         } state putting
     }
@@ -78,7 +79,7 @@ ss asks {
         when ((n = n + 1) < 0 || pvGet(same, SYNC) != pvStatOK) {
         } state polling
         when (delay(0.5)) {
-            testOk(n < 200, "a get of the value there");
+            testOk(n < 600, "a get of the value there");
             n = 0;
         } state limiting
     }
@@ -108,7 +109,7 @@ ss asks {
         when ((n = n + 1) < 0 || pvGet(nanGot, SYNC) != pvStatOK) {
         } state gettingNan
         when (delay(0.5)) {
-            testOk(n < 200, "a NaN got");
+            testOk(n < 600, "a NaN got");
             n = 0;
             efClear(gotFlag);
         } state newFlag

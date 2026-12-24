@@ -17,7 +17,7 @@ use crate::cmd::seq_register_sequencer_program;
 use crate::program::{SEQ_MAGIC, SeqProgram, VarModel};
 use crate::pv::{PvSystem, pv_size_n};
 use crate::pvt::{
-    Chan, ProgDyn, Program, PvMeta, SeqEvent, SeqMacros, SeqQueue, Sscb, VarBlock,
+    Chan, ProgDyn, Program, PvMeta, SeqEvent, SeqMacros, SeqQueue, Sscb, SyncSem, VarBlock,
     create_or_attach_pv_system,
 };
 use crate::types::{ChId, NOEVFLAG, nwords};
@@ -289,13 +289,12 @@ impl<V: ProgramVars> InitProg<V> {
                 mask: Mutex::new(&[]),
                 time_entered: Mutex::new(f64::INFINITY),
                 wakeup_time: Mutex::new(f64::INFINITY),
-                sync_sem: SeqEvent::default(),
+                sync_sem: SyncSem::default(),
                 dead: SeqEvent::default(),
                 meta: (0..safe_nch)
                     .map(|_| Mutex::new(PvMeta::zeroed()))
                     .collect(),
                 dirty: (0..safe_nch).map(|_| AtomicBool::new(false)).collect(),
-                asks: AtomicBool::new(false),
             })
             .collect();
         Arc::new(Program {

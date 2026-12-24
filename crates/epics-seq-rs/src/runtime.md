@@ -306,7 +306,7 @@ buffer and its meta data. It takes `varLock` under `sp->lock` (the
 
 These are leaves, under which nothing is taken: an `Sscb`'s `mask`,
 `meta`, `time_entered` and `wakeup_time`, a `SeqQueue`, a
-[`pvt::SeqEvent`], and the pv layer's own locks.
+[`pvt::SeqEvent`], a [`pvt::SyncSem`], and the pv layer's own locks.
 
 A `SeqQueue` and the flag synced to it change under one hold of
 `dynamic`, so an element in the queue has its flag set until the program
@@ -321,23 +321,25 @@ in-process pv may answer inside the call. A monitor's first event never
 comes inside `pvVarMonitorOn`, so the connection handler holds
 `dynamic` across it, as C's holds `sp->lock`.
 
-An event wakes every state set that waits for it, as in C, but one: a
-state set whose conditions make a `SYNC` get or put on a channel is not
-woken by a value of it with the bits and the alarm that its last pass
-over them read and the shared buffer still holds, whoever put it and
-whatever its time stamp, nor by the channel's flag if that was set
-already. In C such a condition asks without end when each answer or put
-brings an event. What the pass read is noted as it starts and checked as
-it ends: without `+s`, a variable that another state set changes and
-changes back in between goes unnoticed. Under `+s` a get wakes its own
-state set by the same rule; in C it wakes nobody.
+An event wakes every state set that waits for it, as in C, and no wake
+is ever left out: a condition may read more than the channel the event
+is on. Two kinds come late, or a `SYNC` request in a condition would
+bring the event that makes it again, without end: the answer of the
+state set's own `SYNC` get, and a monitor event of a channel its
+conditions have just put with `SYNC`. An answer that an in-process pv
+gave inside the call wakes 1 ms after the last pass over the conditions;
+the others after a pause that doubles from 1 ms to 100 ms and starts
+again when a state is entered. Any other event wakes at once. C asks
+without end in process, and over CA its `SYNC` wait takes these wakes
+away. Under `+s` a get wakes its own state set too; in C it wakes nobody.
 
 # Modules
 
 One module per C file: `seq.rs` `seq_main.c`, `task.rs` `seq_task.c`,
 `ca.rs` `seq_ca.c`, `state_set.rs` `seq_if.c`, `queue.rs`
 `seq_queue.c`, `mac.rs` `seq_mac.c`, `prog.rs` `seq_prog.c`, `cmd.rs`
-`seq_cmd.c`, `qry.rs` `seq_qry.c`, `pv.rs` `pvCa.c`. [`ChanCell`]
+`seq_cmd.c`, `qry.rs` `seq_qry.c`, `pv.rs` `pvCa.c`. [`pvt::SyncSem`]
+is C's `syncSem` with the pause of a late wake, [`ChanCell`]
 carries the value transfer and [`c`] the `printf` family, where a null
 `%s` prints `(null)`, as glibc does. What one module calls in another
 is public and reached through [`pvt`]. `snc` is C `src/snc` and the cpp

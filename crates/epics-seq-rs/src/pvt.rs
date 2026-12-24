@@ -12,12 +12,13 @@ use std::sync::{Arc, OnceLock};
 
 use epics_base_rs::runtime::general_time::epics_epoch;
 use epics_base_rs::server::database::PvDatabase;
-use epics_base_rs::types::{EpicsValue, WallTime};
+use epics_base_rs::types::WallTime;
 use parking_lot::Mutex;
 
 use crate::program::{SeqChan, SeqProgram, SeqSs};
 use crate::pv::{EventGate, PvEventType, PvSystem, PvVar};
 use crate::seq::SeqThreadId;
+pub use crate::sync_sem::SyncSem;
 use crate::types::{ChId, CharPtr, EfId, PvSevr, PvStat, SeqMask};
 use crate::var::ProgramVars;
 
@@ -149,27 +150,6 @@ pub struct ProgDyn {
     connect_count: u32,
     monitor_count: u32,
     got_monitor_count: u32,
-    /// Empty but for a program with a `SYNC` request in a condition.
-    pub(crate) asked: Vec<Asked>,
-}
-
-/// A channel for which a condition of state set `ss` made a `SYNC` request
-/// in the last pass or the one before. The events these bring would wake
-/// `ss` to ask again, without end, if it did not know what it has read.
-pub(crate) struct Asked {
-    pub(crate) ss: usize,
-    pub(crate) ch: ChId,
-    /// Asked in the present pass, so the next one keeps the entry.
-    pub(crate) again: bool,
-    /// `None` if one pass read more than one thing, or the first request
-    /// came after it began.
-    pub(crate) read: Option<AsRead>,
-}
-
-/// What the conditions of a state set read of a channel in a pass.
-pub(crate) struct AsRead {
-    pub(crate) value: EpicsValue,
-    pub(crate) alarm: (PvStat, PvSevr),
 }
 
 impl ProgDyn {
@@ -190,7 +170,6 @@ impl ProgDyn {
             connect_count: 0,
             monitor_count: 0,
             got_monitor_count: 0,
-            asked: Vec::new(),
         }
     }
 
@@ -314,19 +293,6 @@ impl ProgDyn {
         req
     }
 
-    /// A condition of state set `ss` starts a `SYNC` request on `ch`.
-    pub(crate) fn ask(&mut self, ss: usize, ch: ChId) {
-        match self.asked.iter_mut().find(|a| a.ss == ss && a.ch == ch) {
-            Some(asked) => asked.again = true,
-            None => self.asked.push(Asked {
-                ss,
-                ch,
-                again: true,
-                read: None,
-            }),
-        }
-    }
-
     /// Take `req` out: false when it is no longer pending.
     pub fn end_req(&mut self, req: &Arc<PvReq>) -> bool {
         let Some(dbch) = self.dbch[req.ch.index()].as_mut() else {
@@ -431,15 +397,12 @@ pub struct Sscb<V: 'static> {
     pub wakeup_time: Mutex<f64>,
     /// `syncSem`: a pv callback or another state set has something for
     /// this one.
-    pub sync_sem: SeqEvent,
+    pub sync_sem: SyncSem,
     pub dead: SeqEvent,
     /// Per channel, safe mode: meta data, and whether the buffer changed
     /// since this state set last copied it.
     pub meta: Box<[Mutex<PvMeta>]>,
     pub dirty: Box<[AtomicBool]>,
-    /// Whether [`ProgDyn::asked`] has an entry of this state set. Only its
-    /// own thread writes and reads it.
-    pub asks: AtomicBool,
 }
 
 /// Where a program instance's variables are.

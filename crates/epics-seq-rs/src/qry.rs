@@ -621,7 +621,7 @@ mod tests {
     use crate::prog::{seq_add_prog, seq_del_prog};
     use crate::program::{SEQ_MAGIC, SeqChan, SeqProgram, SeqSs, SeqState, StateOptions, VarModel};
     use crate::pv::PvSystem;
-    use crate::pvt::{Chan, ProgDyn, PvMeta, SeqEvent, Sscb, VarBlock};
+    use crate::pvt::{Chan, ProgDyn, PvMeta, SeqEvent, Sscb, SyncSem, VarBlock};
     use crate::state_set::StateSet;
     use crate::types::{EfId, PrimType, PvSevr, PvStat};
     use crate::var::{ChanCell, ElemKind};
@@ -648,10 +648,6 @@ mod tests {
         }
 
         fn store(&self, _: &EpicsValue, _: u32) {
-            unreachable!()
-        }
-
-        fn holds(&self, _: &EpicsValue, _: u32) -> bool {
             unreachable!()
         }
 
@@ -818,11 +814,10 @@ mod tests {
                     mask: Mutex::new(&[]),
                     time_entered: Mutex::new(0.0),
                     wakeup_time: Mutex::new(f64::INFINITY),
-                    sync_sem: SeqEvent::default(),
+                    sync_sem: SyncSem::default(),
                     dead: SeqEvent::default(),
                     meta: (0..n).map(|_| Mutex::new(disconnected())).collect(),
                     dirty: (0..n).map(|_| AtomicBool::new(false)).collect(),
-                    asks: AtomicBool::new(false),
                 })
                 .collect(),
             macros: SeqMacros(Vec::new()),

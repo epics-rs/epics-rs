@@ -18,8 +18,9 @@ use crate::program::{
     ProgOptions, SEQ_MAGIC, SeqChan, SeqProgram, SeqSs, SeqState, StateOptions, VarModel,
 };
 use crate::pv::{PvEvent, PvEventType, PvSystem};
-use crate::pvt::{Chan, PvReq, QueueElem, SeqEvent, SeqMacros, SeqQueue, VarBlock};
+use crate::pvt::{Chan, PvReq, QueueElem, SeqEvent, SeqMacros, SeqQueue, SyncSem, VarBlock};
 use crate::seq::fixture::hold_cac_event;
+use crate::sync_sem::Due;
 use crate::types::{NOEVFLAG, PrimType, PvType, SeqMask, nwords};
 use crate::var::{ChanCell, SeqVar, Zeroed};
 
@@ -222,11 +223,10 @@ fn program_over(
                 mask: Mutex::new(def.states[0].event_mask),
                 time_entered: Mutex::new(0.0),
                 wakeup_time: Mutex::new(f64::INFINITY),
-                sync_sem: SeqEvent::default(),
+                sync_sem: SyncSem::default(),
                 dead: SeqEvent::default(),
                 meta: per_chan(nch, || Mutex::new(PvMeta::zeroed())),
                 dirty: per_chan(nch, || AtomicBool::new(false)),
-                asks: AtomicBool::new(false),
             })
             .collect(),
         // seqMacParse of the table's params.
@@ -247,7 +247,6 @@ pub(super) fn ss(prog: &Arc<Program<Vars>>, index: usize) -> StateSet<Vars> {
     StateSet {
         prog: Arc::clone(prog),
         index,
-        testing: false,
     }
 }
 
@@ -266,6 +265,13 @@ pub(super) fn connect(prog: &Program<Vars>, ch: ChId, connected: bool) {
 /// Whether the state set's `syncSem` was signalled; consumes the signal.
 pub(super) fn woken(prog: &Program<Vars>, index: usize) -> bool {
     prog.ss[index].sync_sem.wait_timeout(0.0)
+}
+
+/// When the next pass of the state set is due; takes it as [`woken`] does.
+fn due(prog: &Program<Vars>, index: usize) -> Due {
+    let due = prog.ss[index].sync_sem.due();
+    woken(prog, index);
+    due
 }
 
 /// Set `ef` without `seq_efSet`'s wakeup.
@@ -866,18 +872,29 @@ fn during_wait(
 }
 
 /// What comes before or during a SYNC call's wait is still there for the
-/// conditions tested before it; the wait's own answer is not one more
-/// event, or a SYNC get in a condition would ask again for ever.
+/// conditions tested before it. The wait's own answer comes late, or a SYNC
+/// get in a condition would ask again at once and for ever; a put's tells
+/// the conditions nothing.
 #[test]
 fn a_sync_wait_takes_only_its_own_answer() {
     type Act = fn(&Arc<Program<Vars>>);
     let nothing: Act = |_| {};
-    let cases: [(&str, Act, Act, bool); 5] = [
-        ("nothing", nothing, nothing, false),
-        ("before", |p| p.ss_wakeup(EfId(2).0), nothing, true),
-        ("a monitor", nothing, |p| p.ss_wakeup(EfId(2).0), true),
-        ("a flag", nothing, |p| p.ef_set(EfId(2)), true),
-        ("a stop", nothing, |p| p.exit(), true),
+    let cases: [(&str, Act, Act, Option<Due>); 5] = [
+        ("nothing", nothing, nothing, None),
+        (
+            "before",
+            |p| p.ss_wakeup(EfId(2).0),
+            nothing,
+            Some(Due::Now),
+        ),
+        (
+            "a monitor",
+            nothing,
+            |p| p.ss_wakeup(EfId(2).0),
+            Some(Due::Now),
+        ),
+        ("a flag", nothing, |p| p.ef_set(EfId(2)), Some(Due::Now)),
+        ("a stop", nothing, |p| p.exit(), Some(Due::Now)),
     ];
     for safe in [false, true] {
         for ev in [PvEventType::Get, PvEventType::Put] {
@@ -903,7 +920,12 @@ fn a_sync_wait_takes_only_its_own_answer() {
                 });
                 assert_eq!(ss(&p, 0).wait_complete(&req, 5.0), PvStat::Ok, "{what}");
                 done.join().unwrap();
-                assert_eq!(woken(&p, 0), want, "safe {safe} {ev:?} {what}");
+                let answer = match ev {
+                    PvEventType::Get => Due::Late,
+                    _ => Due::Never,
+                };
+                let want = want.unwrap_or(answer);
+                assert_eq!(due(&p, 0), want, "safe {safe} {ev:?} {what}");
                 let got = ev == PvEventType::Get && !safe;
                 assert_eq!(
                     woken(&p, 1),
@@ -915,455 +937,124 @@ fn a_sync_wait_takes_only_its_own_answer() {
     }
 }
 
-/// A flag synced to the variable is an event to the state set that asked
-/// when the answer sets it, not when it was set.
+/// A put's answer changes nothing that its state set's conditions read but
+/// the flag synced to the variable; the other state set waits for the flag.
 #[test]
-fn an_own_answer_s_flag_wakes_when_it_is_new() {
+fn an_own_put_s_answer_wakes_late_when_it_sets_the_flag() {
     for of in [safe, reentrant] {
-        for ev in [PvEventType::Get, PvEventType::Put] {
-            let p = of(2);
-            assign(&p, N, "xxx:n", true);
-            for index in 0..2 {
-                set_mask(&p, index, &[1]);
+        let p = of(2);
+        assign(&p, N, "xxx:n", true);
+        for index in 0..2 {
+            set_mask(&p, index, &[1]);
+        }
+        for (ev, was_set, want) in [
+            (PvEventType::Put, false, Due::Late),
+            (PvEventType::Put, true, Due::Never),
+            (PvEventType::Get, false, Due::Late),
+            (PvEventType::Get, true, Due::Late),
+        ] {
+            if !was_set {
+                ss(&p, 0).ef_clear(EfId(1));
+                due(&p, 0);
             }
-            for (new, want) in [(true, (true, true)), (false, (false, true))] {
-                let req = pend(&p, ev, 0, N);
-                let done = during_wait(&p, ev, move |p, req| p.seq_req_handler(req, answer(ev)));
-                assert_eq!(ss(&p, 0).wait_complete(&req, 5.0), PvStat::Ok);
-                done.join().unwrap();
-                assert_eq!((woken(&p, 0), woken(&p, 1)), want, "{ev:?} new {new}");
-            }
+            let req = pend(&p, ev, 0, N);
+            let done = during_wait(&p, ev, move |p, req| p.seq_req_handler(req, answer(ev)));
+            assert_eq!(ss(&p, 0).wait_complete(&req, 5.0), PvStat::Ok);
+            done.join().unwrap();
+            assert_eq!(
+                (due(&p, 0), due(&p, 1)),
+                (want, Due::Now),
+                "{ev:?}, set before: {was_set}"
+            );
             assert!(ss(&p, 0).ef_test(EfId(1)));
+        }
 
+        for ev in [PvEventType::Get, PvEventType::Put] {
             let req = pend(&p, ev, 0, N);
             p.seq_req_handler(&req, answer(ev));
-            assert!(woken(&p, 0), "an ASYNC {ev:?}");
+            assert_eq!(due(&p, 0), Due::Now, "an ASYNC {ev:?}");
         }
     }
 }
 
-/// `value` with alarm `severity` as a double.
-fn double(value: f64, severity: u16) -> Snapshot {
-    Snapshot::new(
-        EpicsValue::Double(value),
-        0,
-        severity,
-        WallTime::from_unix(7, 0),
-    )
-}
-
-/// What comes to `W`, holding `.0` without alarm: `.1` with severity `.2`,
-/// and whether that is news.
-const BROUGHT: [(f64, f64, u16, bool); 6] = [
-    (7.0, 7.0, 0, false),
-    (7.0, 8.0, 0, true),
-    (7.0, 7.0, 2, true),
-    (f64::NAN, f64::NAN, 0, false),
-    (f64::NAN, 7.0, 0, true),
-    (0.0, -0.0, 0, true),
-];
-
-/// Two state sets waiting on `W`, which holds `held`.
-fn holding(of: fn(usize) -> Arc<Program<Vars>>, held: f64) -> Arc<Program<Vars>> {
-    let p = of(2);
-    assign(&p, W, "xxx:w", true);
-    for index in 0..2 {
-        set_mask(&p, index, &[p.chans[W.index()].def.event_num]);
-    }
-    for var in std::iter::once(p.var()).chain(p.ss.iter().filter_map(|ss| ss.var.as_ref())) {
-        var.w.set([held, 0.0, 0.0, 0.0]);
-    }
-    p
-}
-
-/// State set `index` writes its `W`.
-fn write(p: &Program<Vars>, index: usize, value: f64) {
-    let var = p.ss[index].var.as_ref().unwrap_or(p.var());
-    var.w.set([value, 0.0, 0.0, 0.0]);
-}
-
-/// A pass of state set 0 over its conditions, one of which makes a SYNC
-/// `ev` on `ch` and waits for `during`.
-fn asking(p: &Arc<Program<Vars>>, ev: PvEventType, ch: ChId, during: impl FnOnce(&Arc<PvReq>)) {
-    p.begin_pass(0);
-    let req = pend(p, ev, 0, ch);
-    conditions(p).await_req(&mut p.dynamic.lock(), &req);
-    during(&req);
-    if ev == PvEventType::Get && p.table.vars.safe() {
-        p.ss_read_buffer(0, ch, false);
-    }
-    p.end_pass(0);
-}
-
-/// What state set 0 passes to its conditions.
-fn conditions(p: &Arc<Program<Vars>>) -> StateSet<Vars> {
-    StateSet {
-        testing: true,
-        ..ss(p, 0)
-    }
-}
-
-/// [`asking`] twice, answered without news: state set 0 has read `ch`.
-fn asked(p: &Arc<Program<Vars>>, ev: PvEventType, ch: ChId) {
-    for _ in 0..2 {
-        asking(p, ev, ch, |req| p.seq_req_handler(req, answer(ev)));
-        assert!(!woken(p, 0));
-        woken(p, 1);
-    }
-}
-
-/// `value` as a monitor event on `ch`, and which state set it wakes.
-fn post(p: &Program<Vars>, ch: ChId, value: &Snapshot) -> (bool, bool) {
-    monitor_event(p, ch, value);
-    (woken(p, 0), woken(p, 1))
-}
-
-fn monitor_event(p: &Program<Vars>, ch: ChId, value: &Snapshot) {
+/// `value` as a monitor event on `ch`, and when it wakes the state sets.
+fn post(p: &Program<Vars>, ch: ChId, value: f64) -> (Due, Due) {
     let binding = p.dynamic.lock().dbch(ch).unwrap().binding;
+    let value = Snapshot::new(EpicsValue::Double(value), 0, 0, WallTime::from_unix(7, 0));
     let ev = PvEvent {
-        value: Some(value),
+        value: Some(&value),
         ..answer(PvEventType::Monitor)
     };
     p.seq_mon_handler(ch, binding, ev);
+    (p.ss[0].sync_sem.due(), p.ss[1].sync_sem.due())
 }
 
-/// A SYNC get in a condition would ask for ever if its own answer always
-/// were an event, and the conditions tested before it would never see a
-/// new value if it never were.
+/// A monitor event wakes every state set, whatever it brings: a condition
+/// may read more than the variable. The echo of a SYNC put in a condition
+/// comes late to the state set that put, up to the pass after the put's.
 #[test]
-fn an_own_get_wakes_when_its_value_is_new() {
-    for (of, others) in [(safe as fn(usize) -> _, false), (reentrant, true)] {
-        for (held, value, severity, new) in BROUGHT {
-            let p = holding(of, held);
-            asked(&p, PvEventType::Get, W);
-            let what = format!("{value} {severity} over {held}");
-            let value = double(value, severity);
-            asking(&p, PvEventType::Get, W, |req| {
-                let ev = PvEvent {
-                    value: Some(&value),
-                    ..answer(PvEventType::Get)
-                };
-                p.seq_req_handler(req, ev);
-            });
-            assert_eq!((woken(&p, 0), woken(&p, 1)), (new, others), "{what}");
-        }
-    }
-}
-
-/// The monitor event of a SYNC put comes on its own beside the answer,
-/// during the pass that put or after it.
-#[test]
-fn an_own_put_s_monitor_event_wakes_when_its_value_is_new() {
-    for of in [safe, reentrant] {
-        for (held, value, severity, new) in BROUGHT {
-            for later in [false, true] {
-                let p = holding(of, held);
-                asked(&p, PvEventType::Put, W);
-                let what = format!("{value} {severity} over {held}, later {later}");
-                let value = double(value, severity);
-                asking(&p, PvEventType::Put, W, |req| {
-                    if !later {
-                        assert_eq!(post(&p, W, &value), (new, true), "{what}");
-                    }
-                    p.seq_req_handler(req, answer(PvEventType::Put));
-                });
-                assert_eq!(post(&p, W, &value), (new, true), "{what}: the next");
-            }
-        }
-    }
-}
-
-/// Whoever else puts or writes, before or after the state set's own event
-/// and also when its own put brought none: what its last pass did not read
-/// wakes it.
-#[test]
-fn an_event_wakes_the_conditions_that_have_not_read_its_value() {
-    type Then = fn(&Arc<Program<Vars>>);
-    // The value of the last event, and whether it wakes without and with
-    // `+s`, where a write stays with its state set and an event's value
-    // waits for the next pass.
-    let cases: [(&str, Then, f64, bool, bool); 8] = [
-        ("the own put's", |_| {}, 0.0, false, false),
-        ("an outside put's", |_| {}, 7.0, true, true),
-        ("another state set's", |p| write(p, 1, 7.0), 7.0, true, true),
-        (
-            "the own put's over another state set's write",
-            |p| write(p, 1, 7.0),
-            0.0,
-            true,
-            false,
-        ),
-        (
-            "the own put's after an outside put's, which a pass may be reading",
-            |p| monitor_event(p, W, &double(7.0, 0)),
-            0.0,
-            true,
-            true,
-        ),
-        (
-            "the own put's over a write that a condition may have read",
-            |p| {
-                asking(p, PvEventType::Put, W, |req| {
-                    write(p, 1, 7.0);
-                    p.seq_req_handler(req, answer(PvEventType::Put));
-                });
-                write(p, 1, 0.0);
-            },
-            0.0,
-            true,
-            false,
-        ),
-        (
-            "another state set's after a refused put",
-            |p| {
-                asking(p, PvEventType::Put, W, |req| {
-                    let refused = PvEvent {
-                        status: PvStat::Error,
-                        ..answer(PvEventType::Put)
-                    };
-                    p.seq_req_handler(req, refused);
-                });
-                write(p, 1, 7.0);
-            },
-            7.0,
-            true,
-            true,
-        ),
-        (
-            "the last put's, no condition asking any more",
-            |p| {
-                for _ in 0..2 {
-                    p.begin_pass(0);
-                    p.end_pass(0);
-                }
-            },
-            0.0,
-            true,
-            true,
-        ),
-    ];
-    for (what, then, value, plain, separate) in cases {
-        for (of, want) in [(reentrant as fn(usize) -> _, plain), (safe, separate)] {
-            let p = holding(of, 0.0);
-            asked(&p, PvEventType::Put, W);
-            then(&p);
-            woken(&p, 0);
-            let (own, other) = post(&p, W, &double(value, 0));
-            let safe = p.table.vars.safe();
-            assert_eq!((own, other), (want, true), "{what}, +s {safe}");
-        }
-    }
-}
-
-/// Generated orders of passes, writes, events and answers: an event that
-/// does not wake brings what the last pass read each time it looked, or, once
-/// woken, may have copied in.
-#[test]
-fn an_event_that_does_not_wake_has_been_read() {
-    const EF: EfId = EfId(2);
-    #[derive(PartialEq)]
-    enum At {
-        Wait,
-        Woken,
-        Pass,
-    }
-    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
-    let mut one_of = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        (seed >> 20) as usize % n
-    };
-    let mut left_out = 0;
-    for run in 0..4000 {
-        let p = holding([safe, reentrant][run % 2], 0.0);
-        let safe = p.table.vars.safe();
-        let chan = &p.chans[W.index()];
-        p.dynamic.lock().synced_to[W.index()] = EF;
-        set_mask(&p, 0, &[chan.def.event_num, EF.0]);
-        let look = |own: bool| {
-            let (var, meta) = match &p.ss[0].var {
-                Some(var) if own => (var, p.ss[0].meta[W.index()].lock()),
-                _ => (p.var(), chan.var_lock.lock()),
-            };
-            let severity = meta.severity;
-            drop(meta);
-            let flag = bit_test(&p.dynamic.lock().ev_flags, EF.0);
-            (var.w.get()[0].to_bits(), severity, flag)
-        };
-        let (mut at, mut signalled) = (At::Wait, false);
-        let (mut read, mut writes, mut req) = (vec![], 0, None);
-        let mut done = vec![];
-        for _ in 0..60 {
-            let value = [0.0, 0.0, 0.0, 7.0, f64::NAN][one_of(5)];
-            let brought = double(value, [0, 0, 0, 0, 0, 0, 0, 2][one_of(8)]);
-            let mut came = false;
-            match one_of(7) {
-                0 => {
-                    done.push(format!("write {value}"));
-                    write(&p, 1, value);
-                    writes += 1;
-                }
-                1 | 2 => {
-                    done.push(format!("event {value} {}", brought.alarm.severity));
-                    monitor_event(&p, W, &brought);
-                    came = true;
-                }
-                3 => {
-                    done.push("clear".into());
-                    bit_clear(&mut p.dynamic.lock().ev_flags, EF.0);
-                }
-                4 if at == At::Pass && req.is_none() => {
-                    let ev = [PvEventType::Get, PvEventType::Put][one_of(2)];
-                    done.push(format!("ask {ev:?}"));
-                    let asked = pend(&p, ev, 0, W);
-                    conditions(&p).await_req(&mut p.dynamic.lock(), &asked);
-                    req = Some((ev, asked));
-                }
-                _ => match (&at, req.take()) {
-                    (_, Some((ev, asked))) => {
-                        done.push(format!("answer {value} {}", brought.alarm.severity));
-                        came = ev == PvEventType::Get;
-                        let answer = PvEvent {
-                            value: came.then_some(&brought),
-                            ..answer(ev)
-                        };
-                        p.seq_req_handler(&asked, answer);
-                    }
-                    (At::Wait, _) => {
-                        done.push("wake".into());
-                        (at, signalled) = (At::Woken, false);
-                        (read, writes) = (vec![], 0);
-                    }
-                    (At::Woken, _) => {
-                        done.push("begin".into());
-                        p.begin_pass(0);
-                        (at, writes) = (At::Pass, 0);
-                    }
-                    (At::Pass, _) => {
-                        done.push("end".into());
-                        p.end_pass(0);
-                        at = At::Wait;
-                    }
-                },
-            }
-            signalled |= woken(&p, 0);
-            if came && !signalled {
-                left_out += 1;
-                let now = look(false);
-                // Without `+s` a write and one back in a pass go unnoticed.
-                let unnoticed = !safe && writes >= 2;
-                assert!(
-                    unnoticed || read.iter().all(|read| *read == now),
-                    "+s {safe} {done:?}"
-                );
-            }
-            if safe && at == At::Pass && one_of(4) == 0 {
-                p.ss_read_buffer(0, W, false);
-            }
-            match at {
-                At::Wait => {}
-                At::Woken if !safe => {}
-                At::Woken => read.push(look(false)),
-                At::Pass => read.push(look(true)),
-            }
-        }
-    }
-    assert!(left_out > 500, "{left_out}");
-}
-
-/// The first event is news, as nobody noted what the conditions read
-/// before they first asked; the pass it wakes for is the last.
-#[test]
-fn a_condition_s_sync_request_does_not_ask_for_ever() {
-    for of in [safe, reentrant] {
-        for ev in [PvEventType::Get, PvEventType::Put] {
-            for later in [false, true] {
-                let p = holding(of, 0.0);
-                let value = double(7.0, 2);
-                let mut passes = 0;
-                loop {
-                    passes += 1;
-                    asking(&p, ev, W, |req| {
-                        if ev == PvEventType::Put && !later {
-                            monitor_event(&p, W, &value);
-                        }
-                        let value = (ev == PvEventType::Get).then_some(&value);
-                        p.seq_req_handler(
-                            req,
-                            PvEvent {
-                                value,
-                                ..answer(ev)
-                            },
-                        );
-                    });
-                    if ev == PvEventType::Put && later {
-                        monitor_event(&p, W, &value);
-                    }
-                    if !woken(&p, 0) || passes == 10 {
-                        break;
-                    }
-                }
-                assert_eq!(passes, 2, "{ev:?}, later {later}");
-            }
-        }
-    }
-}
-
-/// An action's SYNC request and a condition's ASYNC one end: events beside
-/// them do not make them again.
-#[test]
-fn an_event_beside_another_request_wakes() {
-    for of in [safe, reentrant] {
-        for ev in [PvEventType::Get, PvEventType::Put] {
-            for awaited in [true, false] {
-                let p = holding(of, 7.0);
-                p.begin_pass(0);
-                let req = pend(&p, ev, 0, W);
-                if awaited {
-                    ss(&p, 0).await_req(&mut p.dynamic.lock(), &req);
-                }
-                p.seq_req_handler(&req, answer(ev));
-                p.end_pass(0);
-                p.begin_pass(0);
-                p.end_pass(0);
-                woken(&p, 0);
-                woken(&p, 1);
-                assert_eq!(post(&p, W, &double(7.0, 0)), (true, true), "{ev:?}");
-            }
-        }
-    }
-}
-
-/// `pvGetComplete` reads that an ASYNC get has ended, whatever it brought.
-#[test]
-fn an_async_get_s_answer_wakes_conditions_that_have_read_its_value() {
-    for of in [safe, reentrant] {
-        let p = holding(of, 7.0);
-        let get = pend(&p, PvEventType::Get, 0, W);
-        asked(&p, PvEventType::Put, W);
-        let ev = PvEvent {
-            value: Some(&double(7.0, 0)),
-            ..answer(PvEventType::Get)
-        };
-        p.seq_req_handler(&get, ev);
-        assert!(woken(&p, 0));
-    }
-}
-
-/// A queued channel's conditions read its queue, which an event changes,
-/// though it brings the value that is there.
-#[test]
-fn an_own_put_s_monitor_event_wakes_when_it_is_queued() {
+fn a_monitor_event_wakes_late_only_after_an_own_put() {
     for of in [safe, reentrant] {
         let p = of(2);
-        assign(&p, Q, "xxx:q", true);
-        for index in 0..2 {
-            set_mask(&p, index, &[p.chans[Q.index()].def.event_num]);
+        for (ch, name) in [(W, "xxx:w"), (Q, "xxx:q")] {
+            assign(&p, ch, name, true);
         }
-        asked(&p, PvEventType::Put, Q);
-        for _ in 0..2 {
-            assert_eq!(post(&p, Q, &double(0.0, 0)), (true, true));
+        let events = [W, Q].map(|ch| p.chans[ch.index()].def.event_num);
+        for index in 0..2 {
+            set_mask(&p, index, &events);
+        }
+        let took = || [0, 1].map(|index| woken(&p, index));
+        for value in [7.0, 7.0, f64::NAN, f64::NAN] {
+            assert_eq!(post(&p, W, value), (Due::Now, Due::Now));
+            took();
+        }
+        for passes in 0..3 {
+            p.ss[0].sync_sem.expect_echo(W);
+            for _ in 0..passes {
+                took();
+            }
+            let late = if passes < 2 { Due::Late } else { Due::Now };
+            assert_eq!(post(&p, W, 7.0), (late, Due::Now), "{passes} passes");
+            assert_eq!(post(&p, Q, 7.0), (Due::Now, Due::Now), "another's");
+            took();
+            took();
+        }
+    }
+}
+
+/// While a state set waits out the pause after its own echo, whatever else
+/// comes wakes it at once, and the echo of another's put is no echo to it.
+#[test]
+fn only_an_own_echo_waits_out_the_pause() {
+    type Comes = fn(&Arc<Program<Vars>>);
+    let events: [(&str, Comes); 4] = [
+        ("another state set's flag", |p| ss(p, 1).ef_set(EfId(1))),
+        ("another channel's event", |p| {
+            post(p, Q, 7.0);
+        }),
+        ("a disconnect", |p| {
+            let binding = p.dynamic.lock().dbch(Q).unwrap().binding;
+            p.seq_conn_handler(Q, binding, None);
+        }),
+        ("a stop", |p| p.exit()),
+    ];
+    for of in [
+        (|ss| program(table(VarModel::Static(static_vars), 0, ss))) as fn(usize) -> _,
+        reentrant,
+        safe,
+    ] {
+        for (what, comes) in events {
+            let p = of(2);
+            for (ch, name) in [(W, "xxx:w"), (Q, "xxx:q")] {
+                assign(&p, ch, name, true);
+            }
+            let events = [W, Q].map(|ch| p.chans[ch.index()].def.event_num);
+            set_mask(&p, 0, &[1, events[0], events[1]]);
+            set_mask(&p, 1, &events);
+            p.ss[0].sync_sem.expect_echo(W);
+            assert_eq!(post(&p, W, 7.0), (Due::Late, Due::Now), "{what}");
+            comes(&p);
+            assert_eq!(p.ss[0].sync_sem.due(), Due::Now, "{what}");
         }
     }
 }
@@ -2121,7 +1812,7 @@ fn served_db() -> &'static PvDatabase {
                 for name in [
                     "rv:a", "rv:b", "rv:c", "rv:d", "rv:u", "rv:e", "rv:f", "rv:g", "rv:h", "rv:j",
                     "rv:k", "rv:l", "rv:n", "rv:o", "rv:p", "rv:q", "rv:r", "rv:s", "rv:t", "rv:v",
-                    "rv:w", "rv:x", "rv:y",
+                    "rv:w", "rv:x", "rv:y", "rv:z",
                 ] {
                     db.add_record(
                         name,
@@ -2198,7 +1889,7 @@ fn e2e_sync_and_async_get_put_and_monitor() {
     // now: this wakeup is the put's monitor.
     s.var().w.set([4.5, 0.0, 0.0, 0.0]);
     assert_eq!(s.pv_put(W, CompType::Default), PvStat::Ok);
-    until("monitor of the put", || woken(&p, 0));
+    assert!(p.ss[0].sync_sem.wait_timeout(5.0));
     assert_eq!(s.pv_stop_monitor(W), PvStat::Ok);
 
     // Reassign: the old pv's callbacks stop and its connection no longer
@@ -2558,24 +2249,52 @@ fn monitored_on(p: &Arc<Program<Vars>>, ch: ChId, name: &str) {
     }
 }
 
-/// An in-process get answers inside the call: news to the first pass that
-/// asks, and to no later one.
+/// An in-process get answers inside the call, and what it brings is no
+/// reason to test the conditions at once, but in a pause: they poll.
 #[test]
-fn e2e_an_answer_inside_the_call_wakes_when_its_value_is_new() {
+fn e2e_an_answer_inside_the_call_wakes_in_a_pause() {
     for vars in [VarModel::Reentrant, VarModel::Safe] {
         let p = program_on(table(vars, 0, 1), served_db());
         let s = ss(&p, 0);
         assert_eq!(s.pv_assign(W, "rv:a"), PvStat::Ok);
         until("connect", || s.pv_connected(W));
-        set_mask(&p, 0, &[p.chans[W.index()].def.event_num]);
-        s.var().w.set([-1.0; 4]);
         while woken(&p, 0) {}
-        for new in [true, false, false] {
-            p.begin_pass(0);
-            let got = conditions(&p).pv_get_tmo(W, CompType::Sync, 5.0);
-            assert_eq!(got, PvStat::Ok);
-            p.end_pass(0);
-            assert_eq!(woken(&p, 0), new);
+        for _ in 0..3 {
+            assert_eq!(s.pv_get_tmo(W, CompType::Sync, 5.0), PvStat::Ok);
+            assert_eq!(due(&p, 0), Due::Poll);
+        }
+    }
+}
+
+/// Another client's puts on the channel that the conditions put come during
+/// the pause, and the pass after it reads the last.
+#[test]
+fn e2e_another_s_put_is_read_after_the_pause() {
+    for vars in [
+        VarModel::Static(static_vars as fn() -> _),
+        VarModel::Reentrant,
+        VarModel::Safe,
+    ] {
+        let p = program_on(table(vars, 0, 1), served_db());
+        let s = ss(&p, 0);
+        monitored_on(&p, W, "rv:z");
+        let sem = &p.ss[0].sync_sem;
+        let pass = || {
+            assert!(p.gate.block(0, || sem.wait_timeout(5.0)));
+            if p.table.vars.safe() {
+                p.ss_read_buffer(0, W, true);
+            }
+        };
+        for n in 0..9 {
+            s.var().w.set([f64::from(n), 0.0, 0.0, 0.0]);
+            assert_eq!(s.pv_put(W, CompType::Sync), PvStat::Ok);
+            until("the echo", || sem.due() == Due::Late);
+            pass();
+        }
+        put_from_another_thread("rv:z", 20.5);
+        put_from_another_thread("rv:z", 21.5);
+        while s.var().w.get()[0] != 21.5 {
+            pass();
         }
     }
 }
@@ -2591,7 +2310,7 @@ fn e2e_a_post_lands_while_another_state_set_runs() {
     monitored_on(&p, W, "rv:j");
     let prog = Arc::clone(&p);
     let waiter = std::thread::spawn(move || {
-        let woke = prog.event_wait(1, &prog.ss[1].sync_sem, 5.0);
+        let woke = prog.gate.block(1, || prog.ss[1].sync_sem.wait_timeout(5.0));
         (woke, ss(&prog, 1).var().w.get()[0])
     });
     put_from_another_thread("rv:j", 8.5);

@@ -1,0 +1,4 @@
+record(longout,"ownPauseA") { field(MDEL,"-1") }
+record(longout,"ownPauseB") { field(MDEL,"-1") }
+record(longout,"ownPauseC") { field(MDEL,"-1") }
+record(longout,"ownPauseOther") {}

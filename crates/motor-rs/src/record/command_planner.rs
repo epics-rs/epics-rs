@@ -1347,8 +1347,8 @@ impl MotorRecord {
         if !self.closed_loop_dol_collection() {
             self.collect_relative_and_raw();
         }
-        if self.pos.val != self.internal.lval && self.collect_val() {
-            return false;
+        if self.pos.val != self.internal.lval {
+            self.collect_val();
         }
         self.settle_target()
     }

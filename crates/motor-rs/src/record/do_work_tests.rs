@@ -1324,6 +1324,25 @@ fn a_position_given_up_in_set_mode_is_not_loaded() {
     }
 }
 
+/// With FOFF Variable the VAL waiting becomes the name of the DVAL beside it,
+/// which waits as well.
+#[test]
+fn a_target_given_up_once_set_is_on_does_not_start() {
+    for foff in [0, 1] {
+        for (target, last) in [(50.0, 50.0), (200.0, 5.0)] {
+            let mut axis = paused_with("VAL", target);
+            axis.set("FOFF", foff);
+            assert_eq!(axis.stopped(2.0), []);
+            axis.set("SET", 1);
+            axis.set("STOP", 1);
+            assert_eq!(axis.pass(), [Stop]);
+            axis.set("SET", 0);
+            go_on(&mut axis, last, 150.0, &[]);
+            assert_eq!(axis.rec.limits.lvio, 1, "FOFF {foff} {target}");
+        }
+    }
+}
+
 /// A VAL put of the last target takes back the raw put before it: 2.9 is not
 /// the VAL its own DVAL gives back.
 #[test]

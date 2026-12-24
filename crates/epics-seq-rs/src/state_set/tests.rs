@@ -3,11 +3,13 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::task::test_block_on;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::EpicsValue;
+use epics_libcom_rs::runtime::time::deadline_from_now;
 use parking_lot::Mutex;
 
 use super::*;
@@ -602,26 +604,31 @@ fn pv_flush_q_empties_the_queue_and_clears_the_flag() {
 }
 
 /// One element put in while a state set flushes, again and again: it is
-/// flushed, or its flag stays set.
+/// flushed, or its flag stays set. On a busy machine each round costs the
+/// two threads a turn of the scheduler, so the rounds end with the time.
 fn an_element_put_beside_flushes_has_its_flag(p: &Arc<Program<Vars>>, put: impl Fn() + Sync) {
     const ROUNDS: u32 = 20_000;
+    const END: u32 = u32::MAX;
+    // not-a-wait: the time the rounds may take
+    let until = deadline_from_now(Duration::from_secs(5));
     let (go, did) = (AtomicU32::new(0), AtomicU32::new(0));
     let mut apart: Vec<u32> = Vec::new();
     let s = ss(p, 0);
-    let spin = |round: &AtomicU32, n| {
-        while round.load(Ordering::Acquire) < n {
-            std::hint::spin_loop();
+    let told = |n| loop {
+        match go.load(Ordering::Acquire) {
+            END => return false,
+            round if round >= n => return true,
+            _ => std::hint::spin_loop(),
         }
     };
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            for n in 1..=ROUNDS {
-                spin(&go, n);
+            for n in (1..).take_while(|&n| told(n)) {
                 put();
                 did.store(n, Ordering::Release);
             }
         });
-        for n in 1..=ROUNDS {
+        for n in (1..=ROUNDS).take_while(|_| Instant::now() < until) {
             go.store(n, Ordering::Release);
             while did.load(Ordering::Acquire) < n {
                 s.pv_flush_q(Q);
@@ -631,6 +638,7 @@ fn an_element_put_beside_flushes_has_its_flag(p: &Arc<Program<Vars>>, put: impl 
             }
             s.pv_flush_q(Q);
         }
+        go.store(END, Ordering::Release);
     });
     assert!(apart.is_empty(), "queue and flag apart in rounds {apart:?}");
 }

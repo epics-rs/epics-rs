@@ -1028,7 +1028,7 @@ async fn a_new_id_is_read_before_it_moves() {
     h_at(&rig, 0.5, 1.0).await;
     put_hsc(&rig, "l", "1.5").await;
     h_at(&rig, 1.5, 1.0).await;
-    assert_eq!(orders(&rig, n), ["!ALL K", "!H-2 M 1000 800"]);
+    assert_eq!(orders(&rig, n), ["!ALL K", "!ALL K", "!H-2 M 1000 800"]);
 }
 
 /// A new hOrient changes which blade each motor is.
@@ -1044,7 +1044,7 @@ async fn a_new_orientation_swaps_the_targets() {
     h_at(&rig, 2.0, 1.0).await;
     put_hsc(&rig, "l", "2.5").await;
     h_at(&rig, 2.5, 1.0).await;
-    assert_eq!(orders(&rig, n), ["!ALL K", "!H-1 M 1200 1800"]);
+    assert_eq!(orders(&rig, n), ["!ALL K", "!ALL K", "!H-1 M 1200 1800"]);
 }
 
 /// A module that is not on the chain leaves the other axis its moves.
@@ -1366,6 +1366,34 @@ async fn a_move_that_ends_elsewhere_is_over() {
         orders(&rig, n),
         [l, l, "!V-1 M 800 400", "!H-1 M 1600 1600"]
     );
+}
+
+/// init waits for a good ID. The moves of the old ones do not run on
+/// meanwhile, where no stop is taken.
+#[epics_base_rs::epics_test]
+async fn a_bad_id_ends_the_moves() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|hsc| {
+        hsc.set("H-1", |m| m.busy_polls = 1000);
+        hsc.set("V-1", |m| m.busy_polls = 1000);
+    })
+    .await;
+    put_hsc(&rig, "l", "1.5").await;
+    put_hsc(&rig, "t", "1").await;
+    sent(&rig, "!H-1 M ").await;
+    sent(&rig, "!V-1 M ").await;
+    settled(&rig, &[("h_Busy", 1.0), ("v_Busy", 1.0)]).await;
+    let n = rig.hsc.seen().len();
+    put_hsc(&rig, "vID", "H-1").await;
+    said(&rig, "H & V IDs must be different").await;
+    settled(&rig, &[("hBusy", 0.0), ("h_Busy", 0.0)]).await;
+    settled(&rig, &[("vBusy", 0.0), ("v_Busy", 0.0)]).await;
+    assert!(eventually(|| orders(&rig, n) == ["!ALL K"]).await);
+    put_hsc(&rig, "vID", "V-1").await;
+    h_at(&rig, 1.5, 2.0).await;
+    v_at(&rig, 0.0, 1.0).await;
 }
 
 /// The busy record goes on once and off once, whatever ends the move.

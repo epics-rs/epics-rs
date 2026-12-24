@@ -1109,8 +1109,14 @@ ss xiahsc {
     /*
      * user can re-initialize this program
      */
-    when (efTest (hID_mon)     || efTest (vID_mon))     {} state init
-    when (efTest (hOrient_mon) || efTest (vOrient_mon)) {} state init
+    when (efTest (hID_mon)     || efTest (vID_mon)
+    ||    efTest (hOrient_mon) || efTest (vOrient_mon)) {
+      /* init may wait for a good ID, and takes no stop */
+      WRITE_HSC (TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);
+      epicsThreadSleep(.1);
+      PVPUT(hBusy, MOTOR_IDLE);  PVPUT(h_BusyOff, 0);
+      PVPUT(vBusy, MOTOR_IDLE);  PVPUT(v_BusyOff, 0);
+    } state init
     when (init) {
       init_delay = 1; PVPUT(init, 1); PVPUT(h_BusyOff, 0);  PVPUT(v_BusyOff, 0);
     } state init

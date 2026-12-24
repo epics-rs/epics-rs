@@ -741,8 +741,14 @@ ss xiahsc {
       %%sprintf (pVar->scratch, "communications error: %d", pVar->s_sevr);
       PVPUTSTR (errMsg, scratch);
     } state comm_error
-    when (efTest (hID_mon)     || efTest (vID_mon))     {} state init
-    when (efTest (hOrient_mon) || efTest (vOrient_mon)) {} state init
+    when (efTest (hID_mon)     || efTest (vID_mon)
+      ||  efTest (hOrient_mon) || efTest (vOrient_mon)) {
+      /* init may wait for a good ID, and takes no stop */
+      WRITE_HSC(TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);
+      epicsThreadSleep(.1);
+      PVPUT (hBusy, MOTOR_IDLE);
+      PVPUT (vBusy, MOTOR_IDLE);
+    } state init
 
     /* user can re-initialize this program */
     when (init) { init_delay = 1; PVPUT (init, 1); } state init

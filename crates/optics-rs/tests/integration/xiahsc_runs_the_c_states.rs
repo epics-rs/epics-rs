@@ -991,6 +991,33 @@ async fn both_axes_move_together() {
     assert_eq!(orders(&rig, n), ["!H-1 M 1400 1600", "!V-1 M 800 400"]);
 }
 
+/// init waits for a good ID. The moves of the old ones do not run on
+/// meanwhile, where no stop is taken.
+#[epics_base_rs::epics_test]
+async fn a_bad_id_ends_the_moves() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|hsc| {
+        hsc.set("H-1", |m| m.busy_polls = 1000);
+        hsc.set("V-1", |m| m.busy_polls = 1000);
+    })
+    .await;
+    let n = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "1.5").await;
+    put_hsc(&rig, "t", "1").await;
+    assert!(eventually(|| orders(&rig, n).len() == 2).await);
+    settled(&rig, &[("hBusy", 1.0), ("vBusy", 1.0)]).await;
+    let n = rig.hsc.seen().len();
+    put_hsc(&rig, "vID", "H-1").await;
+    said(&rig, "H & V IDs must be different").await;
+    settled(&rig, &[("hBusy", 0.0), ("vBusy", 0.0)]).await;
+    assert!(eventually(|| orders(&rig, n) == ["!ALL K"]).await);
+    put_hsc(&rig, "vID", "V-1").await;
+    h_axis(&rig, 1.5, 2.0).await;
+    v_axis(&rig, 0.0, 1.0).await;
+}
+
 /// An axis that answers no position is given up after three locates, and
 /// its origin and limits are read again before it is used.
 #[epics_base_rs::epics_test]

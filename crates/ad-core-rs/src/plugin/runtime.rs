@@ -1242,6 +1242,8 @@ pub struct HandOn {
     delivery: Arc<Delivery>,
     attributes: PluginAttributes,
     plugin_params: PluginBaseParams,
+    /// The answer of the write this runs for ([`Receipt::answer`]).
+    answer: Option<AnswerHold>,
 }
 
 impl HandOn {
@@ -1335,7 +1337,8 @@ impl QueuedPost {
     fn hand_on(&mut self, array: &Arc<NDArray>) {
         let Some(hand_on) = &self.hand_on else { return };
         let view = self.view.as_ref();
-        hand_on.delivery.deliver(hand_on.frame(array, view));
+        let ready = hand_on.frame(array, view);
+        hand_on.delivery.deliver(ready, hand_on.answer.as_ref());
         self.set = Some(hand_on.counters(view));
     }
 }
@@ -2362,11 +2365,13 @@ impl SharedProcessorInner {
         ]
     }
 
-    fn hand_on(&self) -> HandOn {
+    /// For the write of `answer`, if any.
+    fn hand_on(&self, answer: Option<&AnswerHold>) -> HandOn {
         HandOn {
             delivery: Arc::clone(&self.delivery),
             attributes: self.attributes.clone(),
             plugin_params: self.plugin_params,
+            answer: answer.cloned(),
         }
     }
 
@@ -2377,13 +2382,14 @@ impl SharedProcessorInner {
         batch: ParamBatch,
         processor: &P,
         array: &PublishedArray,
+        answer: Option<&AnswerHold>,
     ) -> ProcessOutput {
         let started = std::time::Instant::now();
         if !processor.processing_required(array) {
             return self.unprocessed(batch, started);
         }
         let (pool, begin) = self.cache_input_array(array);
-        let hand_on = self.hand_on();
+        let hand_on = self.hand_on(answer);
         let updates = self.spare_updates();
         let result = run_processor(
             processor,
@@ -2730,16 +2736,22 @@ impl ProcessOutput {
         };
         for (addr, arr) in &self.addressed {
             if let Some(subscribers) = delivery.senders(*addr) {
-                delivery.publish(&subscribers, arr.clone(), scope).await;
+                delivery
+                    .publish(&subscribers, arr.clone(), scope, receipt.answer())
+                    .await;
             }
         }
         if let Some(main) = delivery.senders(0) {
             for arr in self.arrays.iter().chain(&after_posts) {
                 if self.scatter {
-                    let refused = Self::scatter_publish(arr, &main, scatter_cursor, scope).await;
+                    let refused =
+                        Self::scatter_publish(arr, &main, scatter_cursor, scope, receipt.answer())
+                            .await;
                     delivery.count_refused(refused);
                 } else {
-                    delivery.publish(&main, arr.clone(), scope).await;
+                    delivery
+                        .publish(&main, arr.clone(), scope, receipt.answer())
+                        .await;
                 }
             }
         }
@@ -2789,6 +2801,7 @@ impl ProcessOutput {
         senders: &[NDArraySender],
         cursor: &mut usize,
         scope: SectionScope,
+        answer: Option<&AnswerHold>,
     ) -> usize {
         let active = || senders.iter().filter(|s| s.is_enabled());
         let n = active().count();
@@ -2803,7 +2816,10 @@ impl ProcessOutput {
             *cursor += 1;
             let is_last = attempt == n - 1;
             let outcome = match active().nth(target) {
-                Some(node) => node.publish_scatter_in(arr.clone(), is_last, scope).await,
+                Some(node) => {
+                    node.publish_scatter_in(arr.clone(), is_last, scope, answer)
+                        .await
+                }
                 // Disabled since it was counted.
                 None => PublishOutcome::Disabled,
             };
@@ -2882,11 +2898,13 @@ impl ParamBatch {
 /// Let a write's answer go once the callbacks of every section posted so far
 /// have fired. C returns from the write after them.
 fn answer_after(gate: &mut FrameGate, answer: Option<AnswerHold>) {
-    let Some(answer) = answer else { return };
+    if answer.is_none() {
+        return;
+    }
     let empty = gate.updates();
     let sent = gate
         .open(0, None, empty, SectionScope::default())
-        .and_then(|section| section.end_keeping(Receipt::Write { _answer: answer }));
+        .and_then(|section| section.end_keeping(answer.into()));
     flush_failed(sent);
 }
 
@@ -4028,7 +4046,11 @@ impl PortDriver for PluginPortDriver {
             self.store_kept(at, &[value], |base, a, v| {
                 base.set_int32_param(reason, a, v)
             })?;
-            let hand_on = self.hand_on.get().cloned();
+            let answer = self.base.hold_answer();
+            let hand_on = self.hand_on.get().map(|hand_on| HandOn {
+                answer: Some(answer),
+                ..hand_on.clone()
+            });
             let view = hand_on
                 .as_ref()
                 .and_then(|h| h.attributes.view_on(&self.base));
@@ -4564,7 +4586,7 @@ pub fn create_plugin_runtime_with_output<P: NDPluginProcess>(
         threads,
         spare_updates: Vec::new(),
     }));
-    let _ = hand_on_cell.set(shared.lock().hand_on());
+    let _ = hand_on_cell.set(shared.lock().hand_on(None));
 
     // The data loop owns queue replacement; the handle is weak so it does not
     // keep the channel open past the last real sender.
@@ -4816,7 +4838,7 @@ fn spawn_worker_pool<P: NDPluginProcess>(
                         (
                             pool,
                             begin,
-                            guard.hand_on(),
+                            guard.hand_on(item.msg.receipt.answer()),
                             guard.spare_updates(),
                             Arc::clone(&guard.dropped_arrays),
                         )
@@ -5130,7 +5152,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                 &delivery,
                                 &mut scatter_cursor,
                                 SectionScope::default(),
-                                Receipt::default(),
+                                answer.clone().into(),
                             )
                                 .await;
                             answer_after(&mut callbacks_gate, answer);
@@ -5347,6 +5369,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                                     ParamBatch::new(&callbacks_gate),
                                                     &*processor,
                                                     &array,
+                                                    answer.as_ref(),
                                                 );
                                                 po.complete(
                                                     &shared,
@@ -5354,7 +5377,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                                     &delivery,
                                                     &mut scatter_cursor,
                                                     SectionScope::default(),
-                                                    Receipt::default(),
+                                                    answer.clone().into(),
                                                 )
                                                 .await;
                                             }
@@ -5426,7 +5449,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                             &delivery,
                                             &mut scatter_cursor,
                                             SectionScope::default(),
-                                            Receipt::default(),
+                                            answer.clone().into(),
                                         )
                                         .await;
                                 }
@@ -5463,7 +5486,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                     &delivery,
                                     &mut scatter_cursor,
                                     SectionScope::default(),
-                                    Receipt::default(),
+                                    answer.clone().into(),
                                 )
                                     .await;
                             }
@@ -5523,6 +5546,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                         ParamBatch::new(&callbacks_gate),
                                         &*processor,
                                         &msg.array,
+                                        msg.receipt.answer(),
                                     )
                                 };
                                 output
@@ -8056,6 +8080,114 @@ mod tests {
     #[test]
     fn a_callback_below_a_write_off_the_port_reads_the_writer() {
         a_plugin_a_write_hands_on_to_reads_the_writer("HOOC", true, true);
+    }
+
+    /// Gives each frame out as its result, or from inside its work.
+    struct PassesOn {
+        in_work: bool,
+        attributes: Option<PluginAttributes>,
+    }
+
+    impl NDPluginProcess for PassesOn {
+        const ASYN_FLAGS: PortFlags = ASYN_CANBLOCK;
+        const INTERFACE_MASK: InterfaceMask = InterfaceMask::NONE;
+        const INTERRUPT_MASK: InterfaceMask = InterfaceMask::NONE;
+        fn process_array(&self, array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
+            if !self.in_work {
+                return ProcessResult::arrays(vec![Arc::clone(array)]);
+            }
+            PortPost::of(self.attributes.as_ref()).hand_on(array);
+            ProcessResult::empty()
+        }
+        fn plugin_type(&self) -> &str {
+            "PassesOn"
+        }
+        fn bind_attributes(&mut self, attributes: PluginAttributes) {
+            self.attributes = Some(attributes);
+        }
+    }
+
+    /// The blocking plugins below a write run inside it in C, callbacks and
+    /// all (NDPluginDriver.cpp:419-436, :539), however far below.
+    #[test]
+    fn a_put_is_answered_after_the_callbacks_two_plugins_below() {
+        for (off_port, in_work) in [(false, false), (false, true), (true, false), (true, true)] {
+            let name = format!("PUT2B_{}{}", u8::from(off_port), u8::from(in_work));
+            let last =
+                runs_per_frame::<false>(&format!("{name}_L"), 1, NDArrayOutput::new(), |_| ());
+            let stamp = |handle: &PluginRuntimeHandle| {
+                let port = handle.port_runtime().port_handle();
+                port.drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new("STAMP", 0))
+                    .unwrap()
+                    .reason
+            };
+            let (parks, firing, go) = Parks::new();
+            let _binding = last
+                .port_runtime()
+                .port_handle()
+                .interrupts()
+                .register_sync_callback(
+                    asyn_rs::interrupt::InterruptFilter {
+                        reason: Some(stamp(&last)),
+                        ..Default::default()
+                    },
+                    move |_| parks.wait(),
+                )
+                .unwrap();
+            // Goes before the binding, which waits for a running callback.
+            let go = go;
+
+            let above = |port: &str, below: &PluginRuntimeHandle| {
+                let mut output = NDArrayOutput::new();
+                output.add(below.array_sender().clone());
+                (
+                    asyn_rs::asyn_record::claim_port(&format!("{name}_{port}")).unwrap(),
+                    output,
+                )
+            };
+            let (claim, output) = above("M", &last);
+            let (middle, _jh) = create_plugin_runtime_with_output(
+                &claim,
+                PassesOn {
+                    in_work,
+                    attributes: None,
+                },
+                1_000_000,
+                4,
+                1,
+                output,
+                "",
+                test_wiring(),
+                DEFAULT_PLUGIN_THREADS,
+            );
+            enable_callbacks(&middle);
+            let (claim, output) = above("U", &middle);
+            let (up, _jh) = create_plugin_runtime_with_output(
+                &claim,
+                HandsOnInWrite { stamp: 0, off_port },
+                1_000_000,
+                4,
+                1,
+                output,
+                "",
+                test_wiring(),
+                DEFAULT_PLUGIN_THREADS,
+            );
+            enable_callbacks(&up);
+
+            let put = Put::start(up.port_runtime().port_handle(), stamp(&up), 7);
+            let fired = firing.recv_timeout(fact_budget::FACT_BUDGET);
+            fired.expect("the callback below");
+            // Time enough for an answer that does not wait.
+            for _ in 0..100 {
+                let port = middle.port_runtime().port_handle();
+                port.read_int32_blocking(middle.plugin_params.blocking_callbacks, 0)
+                    .unwrap();
+            }
+            put.work_ends();
+            drop(go);
+            assert!(put.answered(), "off port {off_port}, in work {in_work}");
+        }
     }
 
     /// What a write sets, posts and answers is the same whether its work runs
@@ -13452,6 +13584,7 @@ mod tests {
                 &senders,
                 &mut cursor,
                 SectionScope::default(),
+                None,
             )
             .await;
             // A rerouted (attempt 0), B delivered (attempt 1): cursor +2.
@@ -13480,6 +13613,7 @@ mod tests {
                 &senders,
                 &mut cursor,
                 SectionScope::default(),
+                None,
             )
             .await;
             assert_eq!(cursor, 2); // both attempted
@@ -13510,6 +13644,7 @@ mod tests {
                 &senders,
                 &mut cursor,
                 SectionScope::default(),
+                None,
             )
             .await;
             assert_eq!(cursor, 2); // A(reroute) + B(deliver)
@@ -13519,6 +13654,7 @@ mod tests {
                 &senders,
                 &mut cursor,
                 SectionScope::default(),
+                None,
             )
             .await;
             assert_eq!(cursor, 3); // C(deliver) on the first attempt
@@ -13547,6 +13683,7 @@ mod tests {
                 &senders,
                 &mut cursor,
                 SectionScope::default(),
+                None,
             )
             .await;
             assert_eq!(
@@ -13570,6 +13707,7 @@ mod tests {
                 &senders,
                 &mut cursor,
                 SectionScope::default(),
+                None,
             )
             .await;
             assert_eq!(
@@ -13605,6 +13743,7 @@ mod tests {
                     &senders[..3],
                     &mut cursor,
                     SectionScope::default(),
+                    None,
                 )
                 .await;
             }
@@ -13613,6 +13752,7 @@ mod tests {
                 &senders,
                 &mut cursor,
                 SectionScope::default(),
+                None,
             )
             .await;
         });
@@ -13728,6 +13868,7 @@ mod tests {
                 &senders,
                 &mut cursor,
                 SectionScope::default(),
+                None,
             )
             .await;
             ProcessOutput::scatter_publish(
@@ -13735,6 +13876,7 @@ mod tests {
                 &senders,
                 &mut cursor,
                 SectionScope::default(),
+                None,
             )
             .await;
             assert_eq!(ra.recv().await.unwrap().unique_id, 0);

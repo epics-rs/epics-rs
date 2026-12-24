@@ -150,25 +150,44 @@ impl Default for QueuedArrayCounter {
 
 /// What the end of a frame owes, given back by the drop: once the frame's
 /// callbacks have fired, C's order (NDPluginDriver.cpp:518-522), or when the
-/// frame is lost.
+/// frame is lost. No thread waits for it.
 #[derive(Default)]
 pub(crate) enum Receipt {
     #[default]
     Nobody,
     /// The queued-array count that holds the array.
     Queued(Arc<QueuedArrayCounter>),
-    /// The count of arrays handed to a blocking plugin.
-    HandedOn(Arc<QueuedArrayCounter>),
+    /// The count of arrays handed to a blocking plugin, and the sender's
+    /// [`Self::answer`].
+    HandedOn(Arc<QueuedArrayCounter>, Option<AnswerHold>),
     /// The answer of a write the data loop did the work of.
-    Write { _answer: AnswerHold },
+    Write(AnswerHold),
+}
+
+impl Receipt {
+    /// The answer of the write this frame is work of. C's `writeInt32`
+    /// returns after the blocking plugins below, which run inside it.
+    pub(crate) fn answer(&self) -> Option<&AnswerHold> {
+        match self {
+            Self::HandedOn(_, answer) => answer.as_ref(),
+            Self::Write(answer) => Some(answer),
+            Self::Nobody | Self::Queued(_) => None,
+        }
+    }
+}
+
+impl From<Option<AnswerHold>> for Receipt {
+    fn from(answer: Option<AnswerHold>) -> Self {
+        answer.map_or(Self::Nobody, Self::Write)
+    }
 }
 
 impl Drop for Receipt {
     fn drop(&mut self) {
         match self {
             Self::Queued(counter) => counter.decrement(),
-            Self::HandedOn(counter) => counter.callbacks_fired(),
-            Self::Nobody | Self::Write { .. } => {}
+            Self::HandedOn(counter, _) => counter.callbacks_fired(),
+            Self::Nobody | Self::Write(_) => {}
         }
     }
 }
@@ -487,8 +506,13 @@ impl NDArraySender {
     /// - `blocking_callbacks=1`: reliable `send().await` + awaits downstream
     ///   processing completion (explicit opt-in, never drops).
     pub async fn publish(&self, array: impl Into<PublishedArray>) -> PublishOutcome {
-        self.publish_inner(array.into(), SectionScope::current(), AtFullQueue::Drop)
-            .await
+        self.publish_inner(
+            array.into(),
+            SectionScope::current(),
+            None,
+            AtFullQueue::Drop,
+        )
+        .await
     }
 
     /// Publish for the scatter reroute path. Mirrors C++ `NDPluginScatter`'s
@@ -498,36 +522,40 @@ impl NDArraySender {
     /// — so a full-queue consumer that is not the last is skipped without
     /// counting a dropped array.
     pub async fn publish_scatter(&self, array: PublishedArray, is_last: bool) -> PublishOutcome {
-        self.publish_scatter_in(array, is_last, SectionScope::current())
+        self.publish_scatter_in(array, is_last, SectionScope::current(), None)
             .await
     }
 
-    /// [`Self::publish_scatter`] from a section in `scope`.
+    /// [`Self::publish_scatter`] from a section in `scope`, for the write of
+    /// `answer`.
     pub(crate) async fn publish_scatter_in(
         &self,
         array: PublishedArray,
         is_last: bool,
         scope: SectionScope,
+        answer: Option<&AnswerHold>,
     ) -> PublishOutcome {
         let at_full = if is_last {
             AtFullQueue::Drop
         } else {
             AtFullQueue::PassOn
         };
-        self.publish_inner(array, scope, at_full).await
+        self.publish_inner(array, scope, answer, at_full).await
     }
 
     /// [`Self::publish`] that waits for a slot in a full queue.
     pub(crate) async fn publish_waiting(&self, array: PublishedArray) -> PublishOutcome {
-        self.publish_inner(array, SectionScope::default(), AtFullQueue::Wait)
+        self.publish_inner(array, SectionScope::default(), None, AtFullQueue::Wait)
             .await
     }
 
-    /// Shared publish body; a blocking consumer runs in `scope`.
+    /// Shared publish body; a blocking consumer runs in `scope` and holds
+    /// `answer`.
     async fn publish_inner(
         &self,
         array: PublishedArray,
         scope: SectionScope,
+        answer: Option<&AnswerHold>,
         at_full: AtFullQueue,
     ) -> PublishOutcome {
         if !self.enabled.load(Ordering::Acquire) {
@@ -574,7 +602,7 @@ impl NDArraySender {
         counter.hand_on();
         let msg = ArrayMessage {
             array,
-            receipt: Receipt::HandedOn(counter),
+            receipt: Receipt::HandedOn(counter, answer.cloned()),
             _done: Some(done),
             scope,
             params: self.admission.params_stamp(),
@@ -887,11 +915,12 @@ pub(crate) async fn publish_each(
     senders: &[NDArraySender],
     array: PublishedArray,
     scope: SectionScope,
+    answer: Option<&AnswerHold>,
 ) -> usize {
     let mut closed = 0;
     for sender in senders {
         if sender
-            .publish_inner(array.clone(), scope, AtFullQueue::Drop)
+            .publish_inner(array.clone(), scope, answer, AtFullQueue::Drop)
             .await
             == PublishOutcome::ChannelClosed
         {
@@ -939,7 +968,7 @@ impl NDArrayOutput {
 
     /// Publish an array to every downstream receiver in turn.
     pub async fn publish(&self, array: impl Into<PublishedArray>) {
-        publish_each(&self.senders, array.into(), SectionScope::current()).await;
+        publish_each(&self.senders, array.into(), SectionScope::current(), None).await;
     }
 
     /// Publish an array to a single downstream receiver by index (for scatter/round-robin).
@@ -993,7 +1022,7 @@ impl ArrayPublisher {
     /// `driverCallback` does (NDPluginDriver.cpp:433-440).
     pub async fn publish(&self, array: impl Into<PublishedArray>) {
         let senders = self.output.lock().senders();
-        publish_each(&senders, array.into(), SectionScope::current()).await;
+        publish_each(&senders, array.into(), SectionScope::current(), None).await;
     }
 }
 

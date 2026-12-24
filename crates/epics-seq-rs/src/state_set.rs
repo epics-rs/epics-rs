@@ -278,6 +278,12 @@ impl<V: ProgramVars> StateSet<V> {
     fn wait_ended(&self, req: &Arc<PvReq>, tmo: f64) -> MutexGuard<'_, ProgDyn> {
         let d = self.prog.dynamic.lock();
         if !d.is_pending(req) {
+            // The answer came inside the call: `syncSem` keeps its signal,
+            // whether or not a condition names the variable. A put does not
+            // poll: each goes over what others have put.
+            self.sscb()
+                .sync_sem
+                .signal_answer(req.evt == PvEventType::Get);
             return d;
         }
         req.awaited.store(true, Ordering::Relaxed);

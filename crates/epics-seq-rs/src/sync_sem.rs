@@ -92,10 +92,10 @@ impl SyncSem {
         });
     }
 
-    /// The answer of a request that the state set waited for. One that came
-    /// `inside` the call cost no round trip: the condition polls.
-    pub fn signal_answer(&self, inside: bool) {
-        self.make_due(|_| if inside { Due::Poll } else { Due::Late });
+    /// The answer of a request that the state set waited for: the condition
+    /// `polls` with a get that costs no round trip.
+    pub fn signal_answer(&self, polls: bool) {
+        self.make_due(|_| if polls { Due::Poll } else { Due::Late });
     }
 
     /// The state set puts `ch` with `SYNC`.

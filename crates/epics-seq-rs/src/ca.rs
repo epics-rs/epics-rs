@@ -342,7 +342,6 @@ impl<V: ProgramVars> Program<V> {
         let Some(dbch) = d.dbch(ch) else {
             return;
         };
-        let in_process = dbch.pvid.as_ref().is_some_and(|pvid| pvid.in_process());
         let def = self.chans[n].def;
         if def.queue_size > 0 && ev.evt == PvEventType::Monitor {
             if let Some(value) = ev.value {
@@ -390,13 +389,12 @@ impl<V: ProgramVars> Program<V> {
         for (nss, ss) in self.ss.iter().enumerate() {
             let sees_flag = ef.is_some_and(|ef| ss.waits_for(ef.0));
             if awaited.is_some_and(|req| req.ss == nss) {
-                if ev.evt == PvEventType::Get {
-                    // One given inside the call stays in C's `syncSem`,
-                    // whether or not a condition names the variable.
-                    if in_process || sees_flag || ss.waits_for(def.event_num) {
-                        ss.sync_sem.signal_answer(in_process);
-                    }
-                } else if newly_set && sees_flag {
+                let named = if ev.evt == PvEventType::Get {
+                    sees_flag || ss.waits_for(def.event_num)
+                } else {
+                    newly_set && sees_flag
+                };
+                if named {
                     ss.sync_sem.signal_answer(false);
                 }
             } else if sees_flag || changes_value && ss.waits_for(def.event_num) {

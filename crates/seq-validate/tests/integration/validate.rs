@@ -410,6 +410,12 @@ own!(
     30
 );
 own!(
+    own_put_poll_here,
+    own_put_poll::ownPutPollTest,
+    "ownPutPoll",
+    30
+);
+own!(
     own_assign_monitor,
     assign_monitor::assignMonitorTest,
     "assignMonitor",

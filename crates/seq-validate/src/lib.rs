@@ -266,6 +266,7 @@ program!(own_beat, "ownBeat");
 program!(own_echo, "ownEcho");
 program!(own_pause, "ownPause");
 program!(own_pause_safe, "ownPauseSafe");
+program!(own_put_poll, "ownPutPoll");
 program!(ptr_foreign, "ptrForeign",
     r#"#define ONE "one""# => {},
     r#"#define TWO "two""# => {},

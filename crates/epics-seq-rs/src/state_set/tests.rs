@@ -977,10 +977,11 @@ fn an_own_put_s_answer_wakes_late_when_it_sets_the_flag() {
     }
 }
 
-/// A get inside an SNL function, which no condition names: over CA its
-/// answer makes no condition due, in process the conditions poll.
+/// A request on a variable that no condition names, as in an SNL function:
+/// over CA its answer makes no condition due, in process the conditions poll
+/// with a get and come late after a put.
 #[test]
-fn an_unnamed_get_s_answer_wakes_only_in_process() {
+fn an_unnamed_request_s_answer_wakes_only_in_process() {
     for of in [safe, reentrant] {
         let p = of(2);
         assign(&p, N, "xxx:n", true);
@@ -1006,6 +1007,8 @@ fn an_unnamed_get_s_answer_wakes_only_in_process() {
         due(&p, 0);
         assert_eq!(s.pv_get_tmo(W, CompType::Sync, 5.0), PvStat::Ok);
         assert_eq!(due(&p, 0), Due::Poll);
+        assert_eq!(s.pv_put_tmo(W, CompType::Sync, 5.0), PvStat::Ok);
+        assert_eq!(due(&p, 0), Due::Late);
     }
 }
 

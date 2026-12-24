@@ -1211,6 +1211,36 @@ impl Scene {
         assert_eq!(r.s(self.prog.msg2), "Set to Manual Mode", "{}", r.shown());
     }
 
+    /// A script gives both crystals new indices, then Auto, then an energy. The
+    /// six indices are one change, so Manual is set once, before Auto.
+    async fn new_indices_then_auto_then_an_energy(self) {
+        const HC: f64 = 12.3984244;
+        let sin = |degrees: f64| degrees.to_radians().sin();
+        let (r, _) = self.on_the_way().await;
+        let spacing = ["M:HR1_2d1AO", "M:HR1_2d2AO"];
+        let was = spacing.map(|pv| r.f(pv));
+        for index in ["H1", "K1", "L1", "H2", "K2", "L2"] {
+            r.put(&format!("M:HR1_{index}AO"), 3.0).await;
+        }
+        r.until("the new indices taken", |r| {
+            let energy = HC / (r.f(spacing[0]) * sin(r.f(r.prog.theta)));
+            r.f(r.prog.mode) == 0.0
+                && spacing
+                    .iter()
+                    .zip(was)
+                    .all(|(pv, was)| (r.f(pv) * 3.0 / was - 1.0).abs() < 1e-6)
+                && (r.f(r.prog.e) / energy - 1.0).abs() < 1e-6
+        })
+        .await;
+        r.put(self.prog.mode, 1.0).await;
+        let put = self
+            .put_e_callback(&r, HC / (r.f(spacing[0]) * sin(10.5)))
+            .await;
+        self.completes(&r, put).await;
+        self.there(&r, 10.5);
+        assert_eq!(r.f(self.prog.mode), 1.0, "{}", r.shown());
+    }
+
     /// The limits put for it raise Moving, and no motor moves.
     async fn a_lattice_change_alone(self) {
         let (r, _) = self.start().await;
@@ -1878,6 +1908,7 @@ cases! {
     hr_a_same_value_in_set_mode: hr().free().a_same_value_in_set_mode("M:HR1_UseSetBO");
     hr_a_detuned_crystal_2_put_again: hr().free().a_detuned_crystal_2_put_again(0.0);
     hr_a_detuned_crystal_2_put_again_in_set_mode: hr().free().a_detuned_crystal_2_put_again(1.0);
+    hr_new_indices_then_auto_then_an_energy: hr().free().new_indices_then_auto_then_an_energy();
     hr_a_scan: hr().free().a_scan();
     hr_a_limit_under_phi1: hr().free().a_limit_under_the_motor_in_auto("M:p1.HLM");
     hr_a_limit_under_phi2: hr().free().a_limit_under_the_motor_in_auto("M:p2.HLM");

@@ -813,8 +813,12 @@ ss hr_Ctl
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmnd: entry\n");
 		}
-		when (efTestAndClear(phi1MotHiLim_mon) || efTestAndClear(phi1MotLoLim_mon) ||
-				efTestAndClear(phi2MotHiLim_mon) || efTestAndClear(phi2MotLoLim_mon)) {
+		when (efTest(phi1MotHiLim_mon) || efTest(phi1MotLoLim_mon) ||
+				efTest(phi2MotHiLim_mon) || efTest(phi2MotLoLim_mon)) {
+			efClear(phi1MotHiLim_mon);
+			efClear(phi1MotLoLim_mon);
+			efClear(phi2MotHiLim_mon);
+			efClear(phi2MotLoLim_mon);
 			sprintf(seqMsg1, "Motor Soft Limit Changed");
 			pvPut(seqMsg1);
 			sprintf(seqMsg2, " ");
@@ -824,9 +828,16 @@ ss hr_Ctl
 		when (efTestAndClear(thetaLim_mon)) {
 		} state phiLimits
 
-		when (efTestAndClear(H1_mon) || efTestAndClear(K1_mon) || efTestAndClear(L1_mon) ||
-				efTestAndClear(A1_mon) || efTestAndClear(H2_mon) || efTestAndClear(K2_mon) ||
-				efTestAndClear(L2_mon) || efTestAndClear(A2_mon)) {
+		when (efTest(H1_mon) || efTest(K1_mon) || efTest(L1_mon) || efTest(A1_mon) ||
+				efTest(H2_mon) || efTest(K2_mon) || efTest(L2_mon) || efTest(A2_mon)) {
+			efClear(H1_mon);
+			efClear(K1_mon);
+			efClear(L1_mon);
+			efClear(A1_mon);
+			efClear(H2_mon);
+			efClear(K2_mon);
+			efClear(L2_mon);
+			efClear(A2_mon);
 			sprintf(seqMsg1, "Lattice Spacing Changed");
 			pvPut(seqMsg1);
 			sprintf(seqMsg2, " ");

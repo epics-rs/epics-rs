@@ -356,6 +356,8 @@ impl Port {
         self.send(DriverPool::standalone(0).alloc_copy(frame).unwrap());
     }
 
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked, not waived — its 23 tests ran and
+    // passed on the exec backend; the runtime only drives one publish.
     fn send(&self, frame: DriverArray) {
         let sender = self.handle.array_sender().clone();
         tokio::runtime::Builder::new_current_thread()

@@ -17,7 +17,8 @@
  * A limit switch met on the way stops all motors, once. C defect: a closed
  * switch did so whenever it was looked at, so that kohzuCtl, kohzuCtl_soft and
  * hrCtl stopped motors at rest once a second for good, and none of the four
- * let a motor leave its switch.
+ * let a motor leave its switch. A stop that was lost with the line is sent
+ * again when the motor is back and still moves.
  *
  * A request shown is a request carried out: E, lambda or theta reading other
  * than the program left it is one, whenever it was typed. C defect: the flags
@@ -39,6 +40,7 @@
  *	REQUESTS	ASK of every setpoint, the one that wins last
  *	MOTORS_DONE	AT_REST of every motor
  *	MOTORS_LOST	LOST of any motor
+ *	STOPS_LOST	STOP_LOST of every motor
  *	LS_CLOSED	LS_BITS of all motors
  *	LS_AHEAD	LS_BITS of the switches its commands lead towards
  *	READ_MOTORS	READ_MOTOR of every motor
@@ -49,6 +51,7 @@ int	sent;
 
 /* One of them did not take it or may not; the ones after it are not sent. */
 int	refused;
+#define MOVE_BEGINS	sent = 0; refused = 0; stopping = 0
 #define REFUSE(TEXT) \
 	refused = 1; \
 	sprintf(seqMsg1, TEXT)
@@ -76,9 +79,40 @@ int	refused;
 			REFUSE("A motor refused the move"); \
 		} \
 	}
+
+/* The motors that were told to stop. A stop can be lost with its circuit, and
+ * the put is no witness of it: STOP is read behind it, and only an answer
+ * changes UNANSWERED. A stop with completion would wait for the move's own. */
+int	stopping;
+#define UNANSWERED	(-1)
+#define STOP_MOTOR(MOTOR, STOP) \
+	stopping = stopping | (MOTOR); \
+	STOP = 1; \
+	if (pvPut(STOP) == pvStatOK) { \
+		pvGetCancel(STOP); \
+		STOP = UNANSWERED; \
+		pvGet(STOP, ASYNC); \
+	} else { \
+		STOP = UNANSWERED; \
+	}
 #define RECALL(MOTOR, STOP) \
 	if (sent & (MOTOR)) { \
-		pvPut(STOP); \
+		STOP_MOTOR(MOTOR, STOP); \
+	}
+#define STOP_LOST(MOTOR, STOP) \
+	((stopping & (MOTOR)) && pvConnected(STOP) && pvGetComplete(STOP) && STOP == UNANSWERED)
+
+/* DMOV is read, as its event may still be on the way: a motor that rests by
+ * now gets no stop. */
+#define STOP_AGAIN(MOTOR, STOP, RESTS) \
+	if (STOP_LOST(MOTOR, STOP)) { \
+		RESTS = 0; \
+		pvGet(RESTS); \
+		if (RESTS) { \
+			stopping = stopping & ~(MOTOR); \
+		} else { \
+			STOP_MOTOR(MOTOR, STOP); \
+		} \
 	}
 
 /* A server's refusal and a soft limit show only in the motor's own setpoint,
@@ -168,12 +202,19 @@ double	own;
 	(DMOV && (!(sent & (MOTOR)) || pvConnected(DMOV)))
 
 /* A get that fails leaves the variable, and may still return pvStatOK: only
- * an answer sets RESTS. */
+ * an answer sets RESTS. One motor that moves ends the pass: over a slow line a
+ * lost stop would wait for the rest of it. */
 int	unread;
 #define READ_MOTOR(MOTOR, RESTS, RDBK, HLS, LLS) \
-	RESTS = 0; \
-	pvGet(RESTS); pvGet(RDBK); pvGet(HLS); pvGet(LLS); \
-	if (!RESTS && (sent & (MOTOR))) unread = 1
+	if (!unread) { \
+		RESTS = 0; \
+		pvGet(RESTS); \
+		if (!RESTS && (sent & (MOTOR))) { \
+			unread = 1; \
+		} else { \
+			pvGet(RDBK); pvGet(HLS); pvGet(LLS); \
+		} \
+	}
 
 /* The two switches of a motor. */
 #define LS_BITS(MOTOR, HIGH, LOW) ((MOTOR)*((HIGH) != 0) + 2*(MOTOR)*((LOW) != 0))
@@ -203,6 +244,7 @@ int	limitStop;
 #define LS_START	atRest = 0; if (limitStop == LIMIT_STOPPED) limitStop = LIMIT_RESTARTED
 #define LS_ENDED	(!atRest && MOTORS_DONE && (!unread || delay(.1)))
 #define LS_END		unread = 0; READ_MOTORS; atRest = !unread && MOTORS_DONE
-#define LS_REST		lsSeen = LS_CLOSED; \
+#define LS_REST		stopping = 0; \
+			lsSeen = LS_CLOSED; \
 			if (limitStop == LIMIT_RESTARTED && !(lsMet & lsSeen)) limitStop = NO_LIMIT; \
 			if (limitStop != NO_LIMIT) limitStop = LIMIT_STOPPED

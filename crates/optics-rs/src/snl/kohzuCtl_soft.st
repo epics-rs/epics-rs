@@ -556,6 +556,10 @@ int willViolateLimit;
 #define MOTORS_LOST	(LOST(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotWas) \
 	|| LOST(LS_Y, yMotCmd, yMotDesired, yMotWas) \
 	|| LOST(LS_Z, zMotCmd, zMotDesired, zMotWas))
+#define STOPS_LOST \
+	(STOP_LOST(LS_THETA, thetaMotStop) || \
+	 STOP_LOST(LS_Y, yStop) || \
+	 STOP_LOST(LS_Z, zStop))
 #define LS_CLOSED	(LS_BITS(LS_THETA, thetaHls, thetaLls) \
 	| LS_BITS(LS_Y, yHls, yLls) | LS_BITS(LS_Z, zHls, zLls))
 #define READ_MOTORS	READ_MOTOR(LS_THETA, thetaRests, thetaMotRdbk, thetaHls, thetaLls); \
@@ -586,9 +590,6 @@ state initSequence {
 		pvGet(theta);
 		hc = 12.3984244;
 		radConv = 57.2958;
-		thetaMotStop = 1;
-		yStop = 1;
-		zStop = 1;
 		putVals = 0;
 		pvPut(putVals);
 		autoMode = 0;
@@ -1085,8 +1086,7 @@ state moveKohzu {
 					pvPut(zSpeedCmd);
 				}
 			}
-			sent = 0;
-			refused = 0;
+			MOVE_BEGINS;
 			if (!useSetMode) {
 				WITHIN(thetaMotDesired, thetaMotHiLim, thetaMotLoLim, "Theta will exceed soft limits");
 				if (ccMode == 0 || ccMode == 2) {
@@ -1210,6 +1210,12 @@ state updateRdbk {
 		sprintf(seqMsg2, "Setting to Manual Mode");
 		pvPut(seqMsg2);
 	} state stopKohzu
+
+	when (!MOTORS_DONE && STOPS_LOST) {
+		STOP_AGAIN(LS_THETA, thetaMotStop, thetaRests);
+		STOP_AGAIN(LS_Y, yStop, yRests);
+		STOP_AGAIN(LS_Z, zStop, zRests);
+	} state stoppedKohzuWait
 
 	when (!MOTORS_DONE && delay(.1)) {
 		if (kohzuCtlDebug>1) %%printf("kohzuCtl:updateRdbk:moving\n");
@@ -1347,9 +1353,9 @@ state stopKohzu {
 	when () {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:stopKohzu\n");
 		LS_STOP;
-		pvPut(thetaMotStop);
-		pvPut(yStop);
-		pvPut(zStop);
+		STOP_MOTOR(LS_THETA, thetaMotStop);
+		STOP_MOTOR(LS_Y, yStop);
+		STOP_MOTOR(LS_Z, zStop);
 	} state stoppedKohzuWait
 }
 

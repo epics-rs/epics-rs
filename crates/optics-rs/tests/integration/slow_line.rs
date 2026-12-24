@@ -5,7 +5,7 @@ use epics_base_rs::error::eca::ECA_GETFAIL;
 use epics_base_rs::runtime::task::deadline_from_now;
 use epics_ca_rs::protocol::{
     CA_PROTO_CREATE_CHAN, CA_PROTO_EVENT_ADD, CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH,
-    CA_PROTO_SERVER_DISCONN, CaHeader,
+    CA_PROTO_SERVER_DISCONN, CA_PROTO_WRITE, CaHeader,
 };
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,10 +31,13 @@ pub struct SlowLine {
 
 #[derive(Default)]
 struct Fault {
-    /// While any is named, reads fail.
+    /// While any is named, reads fail and these are not found.
     lost: watch::Sender<Vec<String>>,
     refused: watch::Sender<usize>,
     events_late: AtomicBool,
+    ends_at_a_put: AtomicBool,
+    /// Nothing the client says arrives any more.
+    ended: watch::Sender<bool>,
 }
 
 /// The line's port, on which the client searches, and the server's.
@@ -48,7 +51,7 @@ impl SlowLine {
         let mut ends = JoinSet::new();
         let fault = Arc::<Fault>::default();
         let near = UdpSocket::bind((HOST, line)).await.unwrap();
-        ends.spawn(searches(near, line, server));
+        ends.spawn(searches(near, line, server, fault.clone()));
         let listener = TcpListener::bind((HOST, line)).await.unwrap();
         let on = fault.clone();
         ends.spawn(async move {
@@ -61,8 +64,8 @@ impl SlowLine {
         Self { ends, fault }
     }
 
-    /// The server gives up the channels of these PVs, and refuses every read
-    /// until [`Self::mend`].
+    /// The server gives up the channels of these PVs and does not know them,
+    /// and refuses every read, until [`Self::mend`].
     pub fn lose(&self, pvs: &[&str]) {
         let pvs = pvs.iter().map(|pv| pv.to_string()).collect();
         self.fault.lost.send_replace(pvs);
@@ -87,10 +90,24 @@ impl SlowLine {
     pub async fn cut(mut self) {
         self.ends.shutdown().await;
     }
+
+    /// The next put without a callback is lost with the line.
+    pub async fn cut_at_a_put(self) {
+        self.fault.ends_at_a_put.store(true, Ordering::Relaxed);
+        let mut ended = self.fault.ended.subscribe();
+        ended.wait_for(|now| *now).await.unwrap();
+        self.cut().await;
+    }
+}
+
+/// The PV a request names.
+fn named(request: &[u8]) -> String {
+    let pv = String::from_utf8_lossy(&request[CaHeader::SIZE..]);
+    pv.trim_end_matches('\0').to_owned()
 }
 
 /// Passes on the searches of one client, and the replies as this line's.
-async fn searches(near: UdpSocket, line: u16, server: u16) {
+async fn searches(near: UdpSocket, line: u16, server: u16, fault: Arc<Fault>) {
     let far = UdpSocket::bind((HOST, 0)).await.unwrap();
     far.connect((HOST, server)).await.unwrap();
     let (mut asked, mut said) = ([0; 0x10000], [0; 0x10000]);
@@ -100,7 +117,18 @@ async fn searches(near: UdpSocket, line: u16, server: u16) {
             got = near.recv_from(&mut asked) => {
                 let (n, from) = got.unwrap();
                 client = Some(from);
-                let _ = far.send(&asked[..n]).await;
+                let (mut at, mut found) = (0, Vec::new());
+                while at + CaHeader::SIZE <= n {
+                    let header = CaHeader::from_bytes(&asked[at..n]).unwrap();
+                    let end = at + CaHeader::SIZE + usize::from(header.postsize);
+                    let request = &asked[at..end];
+                    let search = header.cmmd == CA_PROTO_SEARCH;
+                    if !(search && fault.lost.borrow().contains(&named(request))) {
+                        found.extend_from_slice(request);
+                    }
+                    at = end;
+                }
+                let _ = far.send(&found).await;
             }
             got = far.recv(&mut said) => {
                 let (Ok(n), Some(client)) = (got, client) else {
@@ -178,9 +206,13 @@ async fn circuit(near: TcpStream, server: u16, fault: Arc<Fault>) {
                 continue;
             }
             if header.cmmd == CA_PROTO_CREATE_CHAN {
-                let pv = String::from_utf8_lossy(&said[CaHeader::SIZE..]);
-                let pv = pv.trim_end_matches('\0').to_owned();
-                channels.lock().unwrap().push((header.cid, pv));
+                channels.lock().unwrap().push((header.cid, named(&said)));
+            }
+            if header.cmmd == CA_PROTO_WRITE && fault.ends_at_a_put.load(Ordering::Relaxed) {
+                fault.ended.send_replace(true);
+            }
+            if *fault.ended.borrow() {
+                continue;
             }
             if to_server.write_all(&said).await.is_err() {
                 break;

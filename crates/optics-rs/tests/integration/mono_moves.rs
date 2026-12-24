@@ -961,6 +961,121 @@ impl Scene {
         self.there_when_done(&r, moving).await;
     }
 
+    /// The first motor, slow enough for the line to come back before it is there.
+    #[cfg(tokio_backend)]
+    fn slow_first(mut self) -> Self {
+        self.axes[0].velo /= 4.0;
+        self
+    }
+
+    /// The last motor, slow enough to be found under way.
+    #[cfg(tokio_backend)]
+    fn slow_last(mut self) -> Self {
+        self.axes.last_mut().unwrap().velo /= 4.0;
+        self
+    }
+
+    /// On the way to 14 degrees, with where the last motor was sent.
+    #[cfg(tokio_backend)]
+    async fn to_the_switch(&self, ports: [u16; 2]) -> (Rig, Server, Stops, f64) {
+        let (r, server) = remote(self.prog, &self.axes, ports[1]).await;
+        self.auto(&r).await;
+        let stops = Stops::of(&r).await;
+        self.request(&r, 14.0).await;
+        r.until("the motors run", |r| {
+            let mut motors = r.prog.motors.iter();
+            motors.all(|m| r.f(&format!("{m}.DMOV")) == 0.0)
+        })
+        .await;
+        let target = r.f(&self.last("VAL"));
+        (r, server, stops, target)
+    }
+
+    #[cfg(tokio_backend)]
+    fn last(&self, field: &str) -> String {
+        format!("{}.{field}", self.prog.motors.last().unwrap())
+    }
+
+    /// The last motor was stopped once, short of its target.
+    #[cfg(tokio_backend)]
+    async fn last_stopped_late(&self, r: &Rig, mut stops: Stops, target: f64) {
+        r.until("the last motor at rest", |r| r.f(&self.last("DMOV")) == 1.0)
+            .await;
+        r.rests().await;
+        assert_eq!(r.f(r.prog.mode), 0.0, "{}", r.shown());
+        let off = (r.f(&self.last("RBV")) - target).abs();
+        assert!(off > 0.1 * self.degree, "{}", r.shown());
+        assert_eq!(stops.so_far().last(), Some(&1), "{}", r.shown());
+    }
+
+    /// The last motor's IOC is away when the first meets its switch.
+    #[cfg(tokio_backend)]
+    async fn a_stop_that_finds_no_line(self, ports: [u16; 2]) {
+        let line = SlowLine::lay(ports).await;
+        let (r, _server, stops, target) = self.to_the_switch(ports).await;
+        line.lose(&[&self.last("STOP")]);
+        self.hit_shown(&r, &[self.hit]).await;
+        line.mend();
+        self.last_stopped_late(&r, stops, target).await;
+    }
+
+    /// It is back when the last motor is there, which nobody stops then.
+    #[cfg(tokio_backend)]
+    async fn a_stop_too_late(self, ports: [u16; 2]) {
+        let line = SlowLine::lay(ports).await;
+        let (r, _server, mut stops, target) = self.to_the_switch(ports).await;
+        line.lose(&[&self.last("STOP")]);
+        self.hit_shown(&r, &[self.hit]).await;
+        r.until("the last motor there", |r| r.f(&self.last("DMOV")) == 1.0)
+            .await;
+        line.mend();
+        r.until("the line back", |_| lost_channels() == 0).await;
+        r.rests().await;
+        r.idle().await;
+        let off = (r.f(&self.last("RBV")) - target).abs();
+        assert!(off < 1e-3 * self.degree, "{}", r.shown());
+        assert_eq!(stops.so_far().last(), Some(&0), "{}", r.shown());
+    }
+
+    /// The line is lost with the stops on it.
+    #[cfg(tokio_backend)]
+    async fn a_stop_lost_on_the_way(self, ports: [u16; 2]) {
+        let line = SlowLine::lay(ports).await;
+        let (r, _server, stops, target) = self.to_the_switch(ports).await;
+        line.cut_at_a_put().await;
+        self.hit_shown(&r, &[self.hit]).await;
+        let _line = SlowLine::lay(ports).await;
+        self.last_stopped_late(&r, stops, target).await;
+    }
+
+    /// One motor's IOC cannot be sent the move, and the one sent before it is
+    /// called back: that stop finds no line either.
+    #[cfg(tokio_backend)]
+    async fn a_recall_that_finds_no_line(self, ports: [u16; 2]) {
+        let (goes, gone) = match (self.prog.motors.first(), self.prog.motors.last()) {
+            (Some(first), Some(last)) if std::ptr::eq(self.prog, &HR) => (last, first),
+            (first, last) => (first.unwrap(), last.unwrap()),
+        };
+        let line = SlowLine::lay(ports).await;
+        let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
+        self.auto(&r).await;
+        line.lose(&[&format!("{goes}.STOP"), gone]);
+        r.until("the stop, the setpoint and its monitor gone", |_| {
+            lost_channels() == 3
+        })
+        .await;
+        self.request(&r, 14.0).await;
+        r.until("the first one sent under way", |r| {
+            r.f(&format!("{goes}.DMOV")) == 0.0
+        })
+        .await;
+        let target = r.f(&format!("{goes}.VAL"));
+        line.mend();
+        self.refused(&r).await;
+        let off = (r.f(&format!("{goes}.RBV")) - target).abs();
+        assert!(off > 0.1 * self.degree, "{}", r.shown());
+    }
+
     /// hrCtl's put is complete only when what it processes is.
     async fn a_motor_that_settles(self) {
         let r = local(self.prog, &self.axes, SETTLE).await;
@@ -2350,4 +2465,21 @@ remote_cases! {
     kohzu_soft_a_stop_in_a_motion_not_yet_told: kohzu_soft().free(), a_stop_in_a_motion_not_yet_told;
     ml_mono_a_stop_in_a_motion_not_yet_told: ml_mono().free(), a_stop_in_a_motion_not_yet_told;
     hr_a_stop_in_a_motion_not_yet_told: hr().free(), a_stop_in_a_motion_not_yet_told;
+
+    kohzu_a_stop_that_finds_no_line: kohzu().slow_last(), a_stop_that_finds_no_line;
+    kohzu_a_stop_too_late: kohzu().slow_last(), a_stop_too_late;
+    kohzu_a_stop_lost_on_the_way: kohzu().slow_last(), a_stop_lost_on_the_way;
+    kohzu_a_recall_that_finds_no_line: kohzu().free().slow_first(), a_recall_that_finds_no_line;
+    kohzu_soft_a_stop_that_finds_no_line: kohzu_soft().slow_last(), a_stop_that_finds_no_line;
+    kohzu_soft_a_stop_too_late: kohzu_soft().slow_last(), a_stop_too_late;
+    kohzu_soft_a_stop_lost_on_the_way: kohzu_soft().slow_last(), a_stop_lost_on_the_way;
+    kohzu_soft_a_recall_that_finds_no_line: kohzu_soft().free().slow_first(), a_recall_that_finds_no_line;
+    ml_mono_a_stop_that_finds_no_line: ml_mono().slow_last(), a_stop_that_finds_no_line;
+    ml_mono_a_stop_too_late: ml_mono().slow_last(), a_stop_too_late;
+    ml_mono_a_stop_lost_on_the_way: ml_mono().slow_last(), a_stop_lost_on_the_way;
+    ml_mono_a_recall_that_finds_no_line: ml_mono().free().slow_first(), a_recall_that_finds_no_line;
+    hr_a_stop_that_finds_no_line: hr(), a_stop_that_finds_no_line;
+    hr_a_stop_too_late: hr(), a_stop_too_late;
+    hr_a_stop_lost_on_the_way: hr(), a_stop_lost_on_the_way;
+    hr_a_recall_that_finds_no_line: hr().free(), a_recall_that_finds_no_line;
 }

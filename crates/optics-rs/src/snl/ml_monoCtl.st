@@ -570,6 +570,10 @@ double temp;
 #define MOTORS_LOST	(LOST(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotWas) \
 	|| LOST(LS_THETA2, theta2MotCmd, theta2MotDesired, theta2MotWas) \
 	|| LOST(LS_Z, zMotCmd, zMotDesired, zMotWas))
+#define STOPS_LOST \
+	(STOP_LOST(LS_THETA, thetaMotStop) || \
+	 STOP_LOST(LS_THETA2, theta2MotStop) || \
+	 STOP_LOST(LS_Z, zStop))
 #define LS_CLOSED	(LS_BITS(LS_THETA, thetaHls, thetaLls) \
 	| LS_BITS(LS_THETA2, theta2Hls, theta2Lls) | LS_BITS(LS_Z, zHls, zLls))
 #define READ_MOTORS	READ_MOTOR(LS_THETA, thetaRests, thetaMotRdbk, thetaHls, thetaLls); \
@@ -598,9 +602,6 @@ state initSequence {
 		pvGet(E);
 		pvGet(lambda);
 		pvGet(theta);
-		thetaMotStop = 1;
-		theta2MotStop = 1;
-		zStop = 1;
 		putVals = 0;
 		pvPut(putVals);
 		autoMode = 0;
@@ -1145,8 +1146,7 @@ state move_ml_mono {
 		if (ccMode == MODE_NORMAL) {
 			pvPut(zSpeedCmd);
 		}
-		sent = 0;
-		refused = 0;
+		MOVE_BEGINS;
 		if (!useSetMode) {
 			WITHIN(thetaMotDesired, thetaMotHiLim, thetaMotLoLim, "Theta will exceed soft limits");
 			WITHIN(theta2MotDesired, theta2MotHiLim, theta2MotLoLim, "Theta2 will exceed soft limits");
@@ -1254,6 +1254,12 @@ state updateRdbk {
 		sprintf(seqMsg2, "Setting to Manual Mode");
 		pvPut(seqMsg2);
 	} state stop_ml_mono
+
+	when (!MOTORS_DONE && STOPS_LOST) {
+		STOP_AGAIN(LS_THETA, thetaMotStop, thetaRests);
+		STOP_AGAIN(LS_THETA2, theta2MotStop, theta2Rests);
+		STOP_AGAIN(LS_Z, zStop, zRests);
+	} state stopped_ml_monoWait
 
 	when (!MOTORS_DONE && delay(.1)) {
 		if (ml_monoCtlDebug>1) %%printf("ml_monoCtl:updateRdbk:moving\n");
@@ -1403,9 +1409,9 @@ state stop_ml_mono {
 	when () {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:stop_ml_mono\n");
 		LS_STOP;
-		pvPut(thetaMotStop);
-		pvPut(theta2MotStop);
-		pvPut(zStop);
+		STOP_MOTOR(LS_THETA, thetaMotStop);
+		STOP_MOTOR(LS_THETA2, theta2MotStop);
+		STOP_MOTOR(LS_Z, zStop);
 	} state stopped_ml_monoWait
 }
 

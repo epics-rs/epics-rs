@@ -669,6 +669,9 @@ short	tuned;
 #define COMPLETE(MOTOR, CMD)	(!(sent & (MOTOR)) || pvPutComplete(CMD))
 #define MOTORS_DONE	(AT_REST(LS_PHI1, phi1Dmov) && COMPLETE(LS_PHI1, phi1MotCmd) \
 	&& AT_REST(LS_PHI2, phi2Dmov) && COMPLETE(LS_PHI2, phi2MotCmd))
+#define STOPS_LOST \
+	(STOP_LOST(LS_PHI1, phi1MotStop) || \
+	 STOP_LOST(LS_PHI2, phi2MotStop))
 #define LS_CLOSED	(LS_BITS(LS_PHI1, phi1Hls, phi1Lls) | LS_BITS(LS_PHI2, phi2Hls, phi2Lls))
 #define READ_MOTORS	READ_MOTOR(LS_PHI1, phi1Rests, phi1MotRdbk, phi1Hls, phi1Lls); \
 	READ_MOTOR(LS_PHI2, phi2Rests, phi2MotRdbk, phi2Hls, phi2Lls)
@@ -697,8 +700,6 @@ ss hr_Ctl
 			uR2D = R2D/1000000;
 			D2R = PI/180;
 			D2uR = 1000000*PI/180;
-			phi1MotStop = 1;
-			phi2MotStop = 1;
 			putVals = 0;
 			pvPut(putVals);
 			autoMode = 0;
@@ -1436,8 +1437,7 @@ ss hr_Ctl
 		when (autoMode || putVals) {
 			if (hrCtlDebug) %%printf("hrCtl:moveHR: putting to motors\n");
 			TAKE_PUT;
-			sent = 0;
-			refused = 0;
+			MOVE_BEGINS;
 			if (opMode != 0) {
 				WITHIN(phi2MotDesired, phi2MotHiLim, phi2MotLoLim, "Phi 2 will exceed soft limits");
 			}
@@ -1493,6 +1493,11 @@ ss hr_Ctl
 			sprintf(seqMsg2, "Setting to Manual Mode");
 			pvPut(seqMsg2);
 		} state stopHR
+
+		when (!MOTORS_DONE && STOPS_LOST) {
+			STOP_AGAIN(LS_PHI1, phi1MotStop, phi1Rests);
+			STOP_AGAIN(LS_PHI2, phi2MotStop, phi2Rests);
+		} state stoppedHRWait
 
 		when (!phi1Dmov || !phi2Dmov) {
 			if (hrCtlDebug) %%printf("hrCtl:updateRdbk: a motor is moving\n");
@@ -1640,8 +1645,10 @@ ss hr_Ctl
 		}
 		when () {
 			LS_STOP;
-			pvPut(phi1MotStop);
-			if (opMode != 0) pvPut(phi2MotStop);
+			STOP_MOTOR(LS_PHI1, phi1MotStop);
+			if (opMode != 0) {
+				STOP_MOTOR(LS_PHI2, phi2MotStop);
+			}
 		} state stoppedHRWait
 	}
 

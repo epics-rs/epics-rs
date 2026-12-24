@@ -301,6 +301,28 @@ program!(std_bool, "stdBool",
         fn inverse(b: bool) -> i32 {
             !b as i32
         }
+    },
+    r#"static int negated(int i) { return -i; }"# => {
+        fn negated(i: i32) -> i32 {
+            -i
+        }
+    },
+    r#"struct mode { int on; };"# => {
+        use Mode as mode;
+        #[derive(Clone)]
+        pub struct Mode {
+            pub on: i32,
+        }
+        impl From<(i32,)> for Mode {
+            fn from((on,): (i32,)) -> Self {
+                Mode { on }
+            }
+        }
+        impl epics_seq_rs::Zeroed for Mode {
+            fn zeroed() -> Self {
+                Mode { on: 0 }
+            }
+        }
     }
 );
 program!(sync_wait, "syncWait"; use crate::seq_snc::{epicsThreadGetIdSelf, seqStop};);

@@ -112,7 +112,9 @@ The rules that shape:
   first element: for `int m[2][2] = {ROW, 3}` an `[i32; 2]` or an `i32`,
   for a `string` or a character array a [`c::CSrc`] or a number
   (`c::InitList`).
-- `true` and `false` are Rust's, 1 and 0 where C reads a number.
+- `true` and `false` are Rust's, 1 and 0 where C reads a number. A
+  companion's function gets these names as `bool`s, any other truth value
+  (`!0`, `x > 1`) as C's `int`.
 - Calls. A run-time call is `seqg_env.<snake_case>(...)`, with every
   argument snc fills in written out. A foreign call passes each argument
   by C's decay rule, since snc-rs sees no prototype: an array or `&x`

@@ -1,7 +1,8 @@
-1..6
+1..7
 ok  1 - initializers
 ok  2 - assignments
 ok  3 - operands
 ok  4 - arms of a ?:
 ok  5 - arguments
-ok  6 - a loop
+ok  6 - integers
+ok  7 - a loop

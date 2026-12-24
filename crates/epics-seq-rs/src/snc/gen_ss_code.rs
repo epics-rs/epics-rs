@@ -1307,6 +1307,17 @@ impl<'a> Gen<'a> {
         self.is_text(place.ty) && self.pointee(init).is_some()
     }
 
+    /// Whether a name gives `ep` its value.
+    fn is_name(&self, ep: NodeId) -> bool {
+        let node = &self.ast[self.strip_parens(ep)];
+        match node.tag {
+            NodeTag::EBinop if node.token.symbol == Tok::Comma => {
+                self.is_name(node.child(child::BINOP_RIGHT).expect("operand"))
+            }
+            tag => tag == NodeTag::EVar,
+        }
+    }
+
     fn strip_parens(&self, mut ep: NodeId) -> NodeId {
         while self.ast[ep].tag == NodeTag::EParen {
             ep = self.ast[ep].child(child::PAREN_EXPR).expect("operand");
@@ -2670,7 +2681,7 @@ impl<'a> Gen<'a> {
         let v = self.expr(ap);
         match v.ty {
             // the parameter may be a `bool`
-            Ty::Bool if matches!(&v.e, Expr::Atom(_)) => v.e,
+            Ty::Bool if self.is_name(ap) => v.e,
             Ty::Bool => v.e.cast("i32"),
             Ty::Rt(r) => rt_int(v.e, r),
             _ => v.e,
@@ -5481,7 +5492,8 @@ mod tests {
             "program p\n%{\n#undef true\n#define true ( 1 ) /* C89 */\n}%\nint x = true;\nint y[2] = {true, false};\n\
              ss a {\nstate s {\nwhen (true) {\n\
              x = false;\nx = !true + x * true;\nx = true < x;\nif (x == true) f(true);\n\
-             g = true;\n} state s\n}\n}\n",
+             g = true;\nf(!0, (false), (x = 1, true));\nf((!\"a\"), !true, (x = 1, !0));\n\
+             } state s\n}\n}\n",
         );
         assert_eq!(diag, "");
         let code = words(&code);
@@ -5494,6 +5506,8 @@ mod tests {
             "seqg_var.x.set(((true as i32) < seqg_var.x.get()) as i32);",
             "if seqg_var.x.get() == true as i32 { f(true); }",
             "g.set(true.into());",
+            "f( true as i32, false, { seqg_var.x.set(1); true }, );",
+            "f( false as i32, !true as i32, ({ seqg_var.x.set(1); true }) as i32, );",
         ] {
             assert!(code.contains(e), "{e}\n{code}");
         }

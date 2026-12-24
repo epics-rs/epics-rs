@@ -67,6 +67,7 @@ mod protocol;
 mod put_failed_line;
 mod raw_converter;
 mod raw_float_converter;
+mod refused_input_is_a_gap;
 mod regexp_converter;
 mod reload_drops_the_bus_after_the_record;
 mod reload_from_a_record;

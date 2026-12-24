@@ -289,6 +289,14 @@ struct KeptInput {
     ended: usize,
 }
 
+/// A line whose rest is skipped up to its end.
+struct CutLine {
+    /// What has come of it, or of its terminator.
+    line: StreamBuffer,
+    /// None of it was lost, `MaxInput` tells its end too.
+    counted: bool,
+}
+
 /// The run an [`Entry`] belongs to: the one in progress when it was made,
 /// none between runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -525,6 +533,7 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
             match entry {
                 Entry::AsyncConnect(_) => core.init_owed.set(InitOwed::Now),
                 Entry::AsyncDisconnect => core.owe_at_connect(),
+                Entry::Read(status, input) => core.refuse_input(status, input.bytes()),
                 _ => {}
             }
             return 0;
@@ -899,9 +908,8 @@ pub struct StreamCore<H: StreamCoreHooks> {
     /// What came behind each loss of input no `in` has met: none of these
     /// while one waits.
     losses: RefCell<VecDeque<KeptInput>>,
-    /// The rest of a line cut by a loss is skipped up to its terminator, of
-    /// which this much may have come.
-    cut_line: RefCell<Option<StreamBuffer>>,
+    /// The line whose rest is skipped.
+    cut_line: RefCell<Option<CutLine>>,
     pub output_line: RefCell<StreamBuffer>,
     pub input_buffer: RefCell<StreamBuffer>,
     pub input_line: RefCell<StreamBuffer>,
@@ -1423,6 +1431,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         self.out_terminator_defined
             .set(parsed.out_terminator_defined);
         *self.in_terminator.borrow_mut() = parsed.in_terminator;
+        self.cut_line.take();
         *self.out_terminator.borrow_mut() = parsed.out_terminator;
         *self.separator.borrow_mut() = parsed.separator;
         let [
@@ -1841,7 +1850,6 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 _ => {
                     if status == ProtocolResult::Abort {
                         self.set_flags(ABORTED);
-                        self.cut_line.take();
                     }
                     // get rid of all the rubbish whe might have collected
                     self.drop_input();
@@ -2409,17 +2417,65 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     fn end_begun_line(&self) {
         if self.unparsed_input.get().is_some() {
             self.unparsed_input.set(Some(StreamIoStatus::StreamIoEnd));
-            let begun = self.input_buffer.borrow().length() - self.whole_lines();
+            let begun = {
+                let buffer = self.input_buffer.borrow();
+                buffer.length() - self.whole_lines(&buffer)
+            };
             self.ended_input.set(begun);
         }
     }
 
-    fn drop_begun_line(&self) {
-        if let Some(status) = self.unparsed_input.get() {
-            let whole = self.whole_lines();
-            self.input_buffer.borrow_mut().truncate(whole as isize);
-            self.keep_input(status);
+    /// What there was of it.
+    fn drop_begun_line(&self) -> Option<StreamBuffer> {
+        let status = self.unparsed_input.get()?;
+        if status == StreamIoStatus::StreamIoEnd {
+            return None;
         }
+        let whole = self.whole_lines(&self.input_buffer.borrow());
+        let begun = StreamBuffer::from_bytes(&self.input_buffer.borrow().bytes()[whole..]);
+        self.input_buffer.borrow_mut().truncate(whole as isize);
+        self.keep_input(status);
+        begun.is_set().then_some(begun)
+    }
+
+    /// Input is missing behind a line begun: whether the rest of one is
+    /// skipped now.
+    fn cut_begun_line(&self) -> bool {
+        if self.cut_line.borrow().is_none() && !self.timeout_ends_input() {
+            let begun = self.behind_losses(|| self.drop_begun_line());
+            self.cut_line.replace(begun.map(|line| CutLine {
+                line,
+                counted: true,
+            }));
+        }
+        self.cut_line.borrow().is_some()
+    }
+
+    /// No `in` accepts `input`: the line it goes on with is not joined with
+    /// what comes later. A line that begins in it is, or the LF of a device
+    /// with CR LF would cost the next line where the terminator is CR.
+    fn refuse_input(&self, status: StreamIoStatus, input: &[u8]) {
+        use StreamIoStatus::{StreamIoEnd, StreamIoSuccess, StreamIoTimeout};
+        if (input.is_empty() && status != StreamIoEnd) || !self.cut_begun_line() {
+            return;
+        }
+        let Some(rest) = self.behind_cut_line(status, ReadInput::Bytes(input)) else {
+            return;
+        };
+        let rest = StreamBuffer::from_bytes(rest.bytes());
+        let begun = &rest.bytes()[self.whole_lines(&rest)..];
+        if matches!(status, StreamIoSuccess | StreamIoTimeout) && !begun.is_empty() {
+            self.behind_losses(|| {
+                self.append_input(begun.len() as isize, begun);
+                self.keep_input(status);
+            });
+        }
+    }
+
+    /// The core was not told of the input during an iocPause, so not of the end
+    /// of a line that is skipped either.
+    pub(crate) fn hears_again(&self) {
+        self.cut_line.take();
     }
 
     /// Input was lost: the `in` that finds no whole line before it ends its
@@ -2429,11 +2485,11 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             self.name(),
             b": Input lost, too much came while the record was locked\n"
         ));
-        if !self.has(ACCEPT_INPUT) {
+        let accepted = self.has(ACCEPT_INPUT);
+        if !self.skip_cut_line() && !accepted {
             return;
         }
-        self.skip_cut_line();
-        {
+        if accepted {
             let mut losses = self.losses.borrow_mut();
             if losses.back().is_none_or(|last| last.status.is_some()) {
                 losses.push_back(KeptInput::default());
@@ -2446,10 +2502,12 @@ impl<H: StreamCoreHooks> StreamCore<H> {
 
     /// Whether what comes next is skipped up to the end of its line.
     fn skip_cut_line(&self) -> bool {
-        let skips = (self.has(ACCEPT_INPUT) || self.cut_line.borrow().is_some())
-            && !self.timeout_ends_input();
+        let skips = (self.has(ACCEPT_INPUT) || self.cut_begun_line()) && !self.timeout_ends_input();
         if skips {
-            self.cut_line.replace(Some(StreamBuffer::new()));
+            self.cut_line.replace(Some(CutLine {
+                line: StreamBuffer::new(),
+                counted: false,
+            }));
         }
         skips
     }
@@ -2464,15 +2522,16 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     }
 
     /// `f` with what came behind the last loss as the input.
-    fn behind_losses(&self, f: impl FnOnce()) {
+    fn behind_losses<R>(&self, f: impl FnOnce() -> R) -> R {
         let last = self.losses.borrow_mut().pop_back();
         let Some(mut last) = last else {
             return f();
         };
         self.swap_input(&mut last);
-        f();
+        let done = f();
         self.swap_input(&mut last);
         self.losses.borrow_mut().push_back(last);
+        done
     }
 
     fn swap_input(&self, kept: &mut KeptInput) {
@@ -2490,57 +2549,59 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     ) -> Option<ReadInput<'a>> {
         use StreamIoStatus::{StreamIoEnd, StreamIoSuccess};
         let mut cut_line = self.cut_line.borrow_mut();
-        let Some(skipped) = cut_line.as_mut() else {
+        let Some(CutLine { line, counted }) = cut_line.as_mut() else {
             return Some(input);
         };
         let input = input.bytes();
-        let terminator = self.in_terminator.borrow();
-        let max_input = self.max_input.get() as usize;
-        let before = skipped.length();
-        skipped.append(input);
-        let end = if terminator.is_set() {
-            skipped.find(terminator.bytes(), 0)
+        let before = line.length();
+        line.append(input);
+        let longest = self.longest_line();
+        let end = if *counted {
+            self.line_end(line, 0, longest)
         } else {
-            -1
+            let full = (line.length() >= longest).then_some(line.length());
+            self.line_end(line, 0, usize::MAX).or(full)
         };
-        let mut rest: &[u8] = &[];
-        if end >= 0 {
-            rest = &input[end as usize + terminator.length() - before..];
-        }
-        let full = max_input > 0 && skipped.length() >= max_input;
-        if end >= 0 || full || status == StreamIoEnd {
+        let rest = end.map_or(&[][..], |end| &input[end - before..]);
+        if end.is_some() || status == StreamIoEnd {
             *cut_line = None;
-        } else if max_input == 0 {
-            let split = skipped.length().saturating_sub(terminator.length() - 1);
-            skipped.remove_front(split);
+        } else if longest == usize::MAX {
+            let split = self.in_terminator.borrow().length() - 1;
+            line.remove_front(line.length().saturating_sub(split));
         }
         (!rest.is_empty() || !matches!(status, StreamIoSuccess | StreamIoEnd))
             .then_some(ReadInput::Bytes(rest))
     }
 
-    /// The length of the lines in the input buffer that have come whole.
-    fn whole_lines(&self) -> usize {
-        let buffer = self.input_buffer.borrow();
-        let terminator = self.in_terminator.borrow();
-        let max_input = match self.max_input.get() {
+    fn longest_line(&self) -> usize {
+        match self.max_input.get() {
             0 => usize::MAX,
             max_input => max_input as usize,
-        };
-        let mut whole = 0;
-        loop {
-            let end = if terminator.is_set() {
-                buffer.find(terminator.bytes(), whole as isize)
-            } else {
-                -1
-            };
-            if end >= 0 && end as usize - whole <= max_input {
-                whole = end as usize + terminator.length();
-            } else if buffer.length() - whole >= max_input {
-                whole += max_input;
-            } else {
-                return whole;
-            }
         }
+    }
+
+    /// Where the line that begins at `from` ends, if it has come whole.
+    fn line_end(&self, buffer: &StreamBuffer, from: usize, longest: usize) -> Option<usize> {
+        let terminator = self.in_terminator.borrow();
+        let end = if terminator.is_set() {
+            buffer.find(terminator.bytes(), from as isize)
+        } else {
+            -1
+        };
+        if end >= 0 && end as usize - from <= longest {
+            Some(end as usize + terminator.length())
+        } else {
+            (buffer.length() - from >= longest).then(|| from + longest)
+        }
+    }
+
+    /// The length of the lines in `buffer` that have come whole.
+    fn whole_lines(&self, buffer: &StreamBuffer) -> usize {
+        let mut whole = 0;
+        while let Some(end) = self.line_end(buffer, whole, self.longest_line()) {
+            whole = end;
+        }
+        whole
     }
 
     /// No `in` gets what is in the input buffer.
@@ -2609,7 +2670,12 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// bytes to read additionally, -1 when not known. C's check for an
     /// illegal status has no counterpart; the enum holds none.
     fn read_callback(&self, status: StreamIoStatus, input: ReadInput<'_>) -> isize {
-        let taken = match self.behind_cut_line(status, input) {
+        let input = if self.has(ACCEPT_INPUT) {
+            self.behind_cut_line(status, input)
+        } else {
+            Some(input)
+        };
+        let taken = match input {
             Some(input) => self.take_input(status, input),
             None if self.active_command.get() == IN => Taken::Restart,
             None => Taken::Done,
@@ -2655,6 +2721,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 StreamBuffer::from_bytes(input).expand(),
                 b"\") called unexpectedly\n"
             ));
+            self.refuse_input(status, input);
             return Taken::Done;
         }
         match status {

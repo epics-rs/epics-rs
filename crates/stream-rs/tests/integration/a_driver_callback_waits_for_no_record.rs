@@ -248,7 +248,7 @@ pub(super) async fn ioc(
     ioc_on(flags, protocol, records, beside).await
 }
 
-async fn ioc_on(
+pub(super) async fn ioc_on(
     flags: PortFlags,
     protocol: &str,
     records: &str,

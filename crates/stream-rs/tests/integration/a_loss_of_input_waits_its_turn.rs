@@ -36,7 +36,7 @@ fn waits_in(ioc: &Ioc, state: &str) {
 }
 
 /// `first`, more zeros than are kept, and `last`, which is lost.
-fn too_much(port: &PortHandle, first: &str, last: &str) {
+pub(super) fn too_much(port: &PortHandle, first: &str, last: &str) {
     piece(port, first);
     let zeros = "0".repeat(1024);
     for _ in 0..2100 {
@@ -49,7 +49,7 @@ fn piece(port: &PortHandle, text: &str) {
     port.interrupts().notify(octet(text));
 }
 
-fn held(ioc: &Ioc, input: impl FnOnce(&PortHandle) + Send + 'static) {
+pub(super) fn held(ioc: &Ioc, input: impl FnOnce(&PortHandle) + Send + 'static) {
     ioc.while_held("REC", || ioc.driver(input));
 }
 
@@ -339,6 +339,25 @@ fn before_a_reload() {
         shows(ioc, "10 20 23 23");
         give(ioc, "5;9;");
         shows(ioc, "10 20 23 23 50 90");
+    });
+}
+
+/// A handler that runs is no other case.
+#[test]
+fn before_a_reload_of_a_handler() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "p { in \"%d\"; event(4) 100; @replytimeout { wait 100000; } }";
+    with_ioc(protocol, async |ioc| {
+        waits_in(ioc, "AsyncMode");
+        held(ioc, |port| too_much(port, "1\n2", "4"));
+        waits_in(ioc, "WaitPending");
+        let protocol = "Terminator = ';'; PollPeriod = 100000; p { in \"%d\"; }";
+        ioc.reload("REC", protocol, "AsyncMode").output();
+        give(ioc, "5;9;");
+        wait_until("the 9", || ioc.get("LOG").ends_with("90"));
+        assert!(ioc.get("LOG").ends_with("5090"), "{}", ioc.get("LOG"));
     });
 }
 

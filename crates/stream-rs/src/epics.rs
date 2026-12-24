@@ -2344,6 +2344,7 @@ fn init_hook(state: InitHookState) {
                 let Some(lock) = lock_of(&shared) else {
                     continue;
                 };
+                shared.held(|_| lock.lock().hears_again());
                 if !lock.lock().on_init.borrow().is_set() {
                     continue;
                 }

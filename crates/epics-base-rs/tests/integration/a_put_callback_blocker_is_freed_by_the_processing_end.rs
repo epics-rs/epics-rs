@@ -141,6 +141,7 @@ async fn a_plain_thread_put_callback_behind_a_driven_one_waits_and_lands() {
         return;
     }
     let (db, chan) = open().await;
+    let t0 = Instant::now();
     let first = chan
         .put(EpicsValue::Double(1.0), true)
         .await
@@ -149,7 +150,6 @@ async fn a_plain_thread_put_callback_behind_a_driven_one_waits_and_lands() {
     let first = Reactor::current().expect("reactor").spawn(first);
     let c = Arc::clone(&chan);
     let plain = std::thread::spawn(move || {
-        let t0 = Instant::now();
         let put = block_on_sync(c.put(EpicsValue::Double(2.0), true)).expect("plain thread blocks");
         let waited = t0.elapsed();
         let done = put.map(|d| d.map(|d| block_on_sync(d).expect("plain thread blocks")));
@@ -159,7 +159,7 @@ async fn a_plain_thread_put_callback_behind_a_driven_one_waits_and_lands() {
     first.await.unwrap().expect("first completion");
     let (waited, done, got) = join(plain).await;
     assert!(
-        waited >= Duration::from_millis(200),
+        waited >= Duration::from_millis(400),
         "issued before the first's processing ended: {waited:?}"
     );
     assert_eq!(done, Ok(Some(Ok(()))));

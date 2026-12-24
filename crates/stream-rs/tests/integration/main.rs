@@ -15,6 +15,7 @@ mod a_bus_lock_has_one_owner;
 mod a_driver_callback_waits_for_no_record;
 mod a_link_put_lands_before_the_record_completes;
 mod a_loss_after_the_end_of_a_run;
+mod a_loss_of_input_waits_its_turn;
 mod a_lost_connection_ends_an_input;
 mod a_reconnect_owes_an_init;
 mod a_refused_request_ends_the_run;

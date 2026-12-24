@@ -138,8 +138,10 @@ pub struct DriverCallback {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DriverCallbackKind {
     Input,
-    /// Stands for input that was lost.
+    /// Tells of input that was lost.
     Gap,
+    /// The last of what was lost, behind a [`Self::Gap`].
+    GapEnd,
     Event,
     Connect,
 }
@@ -179,7 +181,10 @@ impl DriverCallback {
         })
     }
 
-    fn new(kind: DriverCallbackKind, step: impl FnMut() -> bool + Send + 'static) -> Self {
+    pub(crate) fn new(
+        kind: DriverCallbackKind,
+        step: impl FnMut() -> bool + Send + 'static,
+    ) -> Self {
         Self {
             kind,
             size: size_of::<Self>() + size_of_val(&step),

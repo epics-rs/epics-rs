@@ -239,3 +239,106 @@ fn a_loss_on_both_sides_of_an_event() {
         ioc.until("REC.SEVR", "0").await;
     });
 }
+
+/// The end of a line whose start is lost is no value, however late it comes.
+#[test]
+fn the_end_of_a_cut_line_is_no_value() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = ioc(LINE, RECORDS, false, |_| {}).await;
+        wait_until("the I/O Intr run", || polls(&ioc));
+        ioc.while_held("REC", || {
+            driver(&ioc, |port| {
+                input(port, "1\n");
+                for _ in 0..16 {
+                    input(port, &"0".repeat(KEPT / 16));
+                }
+                input(port, "12");
+            });
+        });
+        ioc.until("REC.SEVR", "3").await;
+        assert_eq!(ioc.get("REC"), "1");
+        wait_until("the I/O Intr run", || polls(&ioc));
+        let next: u32 = ioc.get("N").parse::<u32>().unwrap() + 1;
+        driver(&ioc, |port| input(port, "34\n8\n"));
+        ioc.until("REC", "8").await;
+        ioc.until("REC.SEVR", "0").await;
+        assert_eq!(ioc.get("N"), next.to_string(), "the end of 1234 is read");
+    });
+}
+
+/// Input lost before the `@init` of a reconnect has sent its command does not
+/// keep the command from the device.
+#[test]
+fn a_loss_before_the_init_handlers_output() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let init = "Terminator = LF; p { @init { out \"I\"; } in \"%d\"; }";
+        let ioc = ioc(init, RECORDS, true, |_| {}).await;
+        let written = || ioc.writes.lock().unwrap().len();
+        wait_until("the first @init", || written() == 1 && polls(&ioc));
+        ioc.while_held("REC", || {
+            driver(&ioc, |port| {
+                stream_rs::asyn::stream_reinit(Some(PORT), 0, &mut Vec::new());
+                for _ in 0..17 {
+                    input(port, &"1".repeat(KEPT / 16));
+                }
+                input(port, "\n");
+            });
+        });
+        wait_until("the second @init", || written() == 2);
+        takes(&ioc, "8").await;
+        takes(&ioc, "9").await;
+    });
+}
+
+/// Lines an earlier run left are read, one at each event, before the loss
+/// behind the first of them is shown.
+#[test]
+fn lines_left_before_an_event_outlive_the_loss_behind_it() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let protocol = "Terminator = LF; p { event(4); in \"%d\"; }";
+        let ioc = ioc(protocol, RECORDS, false, |_| {}).await;
+        let waits = || wait_until("the event's wait", || ioc.report("REC", WAITS));
+        waits();
+        driver(&ioc, |port| {
+            event(port);
+            input(port, "7\n8\n9\n");
+        });
+        ioc.until("REC", "7").await;
+        waits();
+        ioc.while_held("REC", || {
+            driver(&ioc, |port| {
+                for _ in 0..17 {
+                    input(port, &"1".repeat(KEPT / 16));
+                }
+                event(port);
+                input(port, "5\n");
+            });
+        });
+        for (value, cycles) in [("8", "2"), ("9", "3")] {
+            ioc.until("N", cycles).await;
+            assert_eq!(
+                (ioc.get("REC"), ioc.get("REC.SEVR")),
+                (value.into(), "0".into())
+            );
+            waits();
+            driver(&ioc, event);
+        }
+        ioc.until("REC.SEVR", "3").await;
+        waits();
+        driver(&ioc, |port| {
+            event(port);
+            input(port, "6\n");
+        });
+        ioc.until("REC", "6").await;
+        ioc.until("REC.SEVR", "0").await;
+    });
+}

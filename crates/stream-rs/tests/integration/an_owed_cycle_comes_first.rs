@@ -127,7 +127,7 @@ fn a_loss_in_the_records_own_chain() {
         let band = LowBand::queue();
         go.send(()).unwrap();
         let band = band.wait();
-        driver(&ioc, |port| input(port, "8\n"));
+        driver(&ioc, |port| input(port, "\n8\n"));
         drop(band);
         ioc.until("REC", "8").await;
         ioc.until("REC.SEVR", "0").await;

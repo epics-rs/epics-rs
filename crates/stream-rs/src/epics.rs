@@ -595,17 +595,20 @@ impl Waiting {
         Some(callback)
     }
 
-    fn pop_back(&mut self) {
-        if let Some(callback) = self.callbacks.pop_back() {
+    /// Whether the last was a `kind`, which is dropped then.
+    fn drop_last(&mut self, kind: DriverCallbackKind) -> bool {
+        let last = self.callbacks.back().is_some_and(|last| last.kind == kind);
+        if last && let Some(callback) = self.callbacks.pop_back() {
             self.size -= callback.size;
         }
+        last
     }
 
     /// Whether input that comes next is lost: no room is left, or the start
     /// of it may be in a gap still to be read.
     fn loses_input(&self) -> bool {
-        use DriverCallbackKind::{Connect, Event};
-        self.size >= INBOX_SIZE || self.ends_in_gap(&[Event, Connect])
+        use DriverCallbackKind::{Connect, Event, GapEnd};
+        self.size >= INBOX_SIZE || self.ends_in_gap(&[Event, Connect, GapEnd])
     }
 
     /// Whether the last gap stands for input lost now too. One before an
@@ -717,22 +720,19 @@ impl Shared {
         let waiting = &mut inbox.waiting;
         match callback.kind {
             // with nothing between them, the last reconnect stands for all
-            DriverCallbackKind::Connect
-                if waiting
-                    .callbacks
-                    .back()
-                    .is_some_and(|last| last.kind == callback.kind) =>
-            {
-                waiting.pop_back();
+            DriverCallbackKind::Connect => {
+                waiting.drop_last(DriverCallbackKind::GapEnd);
+                waiting.drop_last(callback.kind);
                 waiting.push_back(callback);
             }
             DriverCallbackKind::Input if waiting.loses_input() => {
-                if !waiting.in_gap()
-                    && let Some(lock) = self.lock.get().and_then(Weak::upgrade)
-                {
-                    let mut gap = lock.overrun();
-                    gap.kind = DriverCallbackKind::Gap;
-                    waiting.push_back(gap);
+                if let Some(lock) = self.lock.get().and_then(Weak::upgrade) {
+                    // the gap before a gap's end tells of this too
+                    let told = waiting.drop_last(DriverCallbackKind::GapEnd);
+                    if !told && !waiting.in_gap() {
+                        waiting.push_back(lock.gap());
+                    }
+                    waiting.push_back(lock.gap_end(callback));
                 }
             }
             _ => waiting.push_back(callback),
@@ -3542,7 +3542,7 @@ mod tests {
     /// an event, whose `in` may be another, and none behind a reconnect.
     #[test]
     fn input_is_lost_while_a_gap_waits() {
-        use DriverCallbackKind::{Connect, Event, Gap, Input};
+        use DriverCallbackKind::{Connect, Event, Gap, GapEnd, Input};
         let stream = Stream::new("gaps", RecordBand::default(), None, Arc::new(NoRecordType));
         let input = || DriverCallback::input(|| false);
         let keep = |callback| {
@@ -3557,18 +3557,21 @@ mod tests {
         keep(input().holding(INBOX_SIZE));
         keep(input());
         keep(input());
-        assert_eq!(kept(), [Input, Gap]);
-        keep(DriverCallback::connect(|| ()));
-        keep(input());
-        assert_eq!(kept(), [Input, Gap, Connect]);
+        assert_eq!(kept(), [Input, Gap, GapEnd]);
+        for _ in 0..2 {
+            keep(DriverCallback::connect(|| ()));
+            assert_eq!(kept(), [Input, Gap, Connect]);
+            keep(input());
+            assert_eq!(kept(), [Input, Gap, Connect, GapEnd]);
+        }
         keep(DriverCallback::event(|| ()));
         read();
         keep(input());
         keep(input());
-        assert_eq!(kept(), [Gap, Connect, Event, Gap]);
-        (0..4).for_each(|_| read());
+        assert_eq!(kept(), [Gap, Connect, GapEnd, Event, Gap, GapEnd]);
+        (0..5).for_each(|_| read());
         keep(input());
-        assert_eq!(kept(), [Input]);
+        assert_eq!(kept(), [GapEnd, Input]);
     }
 
     /// A reconnect takes the place of no input, and keeps its place behind

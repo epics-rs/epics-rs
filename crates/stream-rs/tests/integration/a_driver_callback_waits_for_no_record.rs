@@ -97,8 +97,9 @@ impl PortDriver for Dev {
         if data == b"B\n" {
             self.asked = true;
         }
-        if let Some(pieces) = data.strip_prefix(b"P") {
-            self.base.octet_interrupt_process = true;
+        // `Q` as `P`, but only the read itself gives the pieces
+        if let [first @ (b'P' | b'Q'), pieces @ ..] = data {
+            self.base.octet_interrupt_process = *first == b'P';
             self.pieces = pieces.split(|c| *c == b'|').map(<[u8]>::to_vec).collect();
         }
         if data == b"A;" {
@@ -127,6 +128,7 @@ impl PortDriver for Dev {
                 }
                 b"TIMEOUT" => AsynStatus::Timeout,
                 b"GONE" => AsynStatus::Disconnected,
+                b"FAULT" => AsynStatus::Error,
                 _ => AsynStatus::Success,
             };
             if status != AsynStatus::Success {
@@ -339,7 +341,9 @@ impl Ioc {
             stream_rs::epics::stream_reload(Some(record), &mut out);
             let _ = done.send(String::from_utf8(out).unwrap());
         });
-        wait_until(flag, || self.report(record, flag));
+        if !flag.is_empty() {
+            wait_until(flag, || self.report(record, flag));
+        }
         Reload(output)
     }
 

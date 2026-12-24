@@ -391,7 +391,11 @@ impl<V: ProgramVars> Program<V> {
             let sees_flag = ef.is_some_and(|ef| ss.waits_for(ef.0));
             if awaited.is_some_and(|req| req.ss == nss) {
                 if ev.evt == PvEventType::Get {
-                    ss.sync_sem.signal_answer(in_process);
+                    // One given inside the call stays in C's `syncSem`,
+                    // whether or not a condition names the variable.
+                    if in_process || sees_flag || ss.waits_for(def.event_num) {
+                        ss.sync_sem.signal_answer(in_process);
+                    }
                 } else if newly_set && sees_flag {
                     ss.sync_sem.signal_answer(false);
                 }

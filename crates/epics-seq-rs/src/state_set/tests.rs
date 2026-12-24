@@ -977,6 +977,38 @@ fn an_own_put_s_answer_wakes_late_when_it_sets_the_flag() {
     }
 }
 
+/// A get inside an SNL function, which no condition names: over CA its
+/// answer makes no condition due, in process the conditions poll.
+#[test]
+fn an_unnamed_get_s_answer_wakes_only_in_process() {
+    for of in [safe, reentrant] {
+        let p = of(2);
+        assign(&p, N, "xxx:n", true);
+        let event = p.chans[N.index()].def.event_num;
+        for (mask, want) in [(2, Due::Never), (1, Due::Late), (event, Due::Late)] {
+            set_mask(&p, 0, &[mask]);
+            let req = pend(&p, PvEventType::Get, 0, N);
+            let done = during_wait(&p, PvEventType::Get, |p, req| {
+                p.seq_req_handler(req, answer(PvEventType::Get))
+            });
+            assert_eq!(ss(&p, 0).wait_complete(&req, 5.0), PvStat::Ok);
+            done.join().unwrap();
+            assert_eq!(due(&p, 0), want, "waits for {mask}");
+        }
+    }
+
+    for vars in [VarModel::Safe, VarModel::Reentrant] {
+        let p = program_on(table(vars, 0, 1), served_db());
+        let s = ss(&p, 0);
+        assert_eq!(s.pv_assign(W, "rv:c"), PvStat::Ok);
+        until("connect", || s.pv_connected(W));
+        set_mask(&p, 0, &[2]);
+        due(&p, 0);
+        assert_eq!(s.pv_get_tmo(W, CompType::Sync, 5.0), PvStat::Ok);
+        assert_eq!(due(&p, 0), Due::Poll);
+    }
+}
+
 /// `value` as a monitor event on `ch`, and when it wakes the state sets.
 fn post(p: &Program<Vars>, ch: ChId, value: f64) -> (Due, Due) {
     let binding = p.dynamic.lock().dbch(ch).unwrap().binding;

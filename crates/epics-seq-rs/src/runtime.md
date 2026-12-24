@@ -327,9 +327,10 @@ is on. Two kinds come late, or a `SYNC` request in a condition would
 bring the event that makes it again, without end: the answer of the
 state set's own `SYNC` get, and a monitor event of a channel its
 conditions have just put with `SYNC`. An answer that an in-process pv
-gave inside the call wakes 1 ms after the last pass over the conditions;
-the others after a pause that doubles from 1 ms to 100 ms and starts
-again when a state is entered. Any other event wakes at once. C asks
+gave inside the call wakes 1 ms after the last pass over the conditions,
+whether or not one of them names the variable; the others after a pause
+that doubles from 1 ms to 100 ms and starts again when a state is
+entered. Any other event wakes at once. C asks
 without end in process, and over CA its `SYNC` wait takes these wakes
 away. Under `+s` a get wakes its own state set too; in C it wakes nobody.
 

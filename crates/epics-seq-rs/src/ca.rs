@@ -11,7 +11,7 @@
 //! the next event twice.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use epics_base_rs::runtime::log::{ErrlogSevEnum, errlog_sev_vprintf};
 use epics_base_rs::server::snapshot::Snapshot;
@@ -164,10 +164,23 @@ impl<V: ProgramVars> Program<V> {
         let def = self.chans[ch.index()].def;
         let status = if on {
             let prog = Arc::downgrade(self);
+            let pv = pvid.name().to_string();
+            let failing = AtomicBool::new(false);
             pvid.monitor_on(def.var_type.get_type(), def.count, move |ev| {
-                if let Some(prog) = prog.upgrade() {
-                    prog.seq_mon_handler(ch, ev)
+                let Some(prog) = prog.upgrade() else { return };
+                let fails = ev.value.is_none();
+                // C says nothing, and the program sees no value change.
+                if !failing.swap(fails, Ordering::Relaxed) && fails {
+                    errlog_sev_vprintf(
+                        ErrlogSevEnum::Minor,
+                        format_args!(
+                            "monitor event for variable '{}' (pv '{pv}'): {}\n",
+                            def.var_name,
+                            ev.message.unwrap_or("(null)")
+                        ),
+                    );
                 }
+                prog.seq_mon_handler(ch, ev)
             })
         } else {
             pvid.monitor_off()

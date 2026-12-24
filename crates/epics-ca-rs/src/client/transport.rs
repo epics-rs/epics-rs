@@ -169,6 +169,24 @@ fn answer_ordered(
     io.release(delivery);
 }
 
+/// Complete the put-callback `ioid` read off `io`, an ordered one as
+/// [`answer_ordered`] does a get.
+fn answer_write(
+    io: &CircuitIo,
+    fence: &std::sync::Arc<super::types::DeliveryFence>,
+    ioid: u32,
+    result: impl FnOnce() -> epics_base_rs::error::CaResult<()>,
+) {
+    let Some(waiter) = io.claim_write(ioid) else {
+        return;
+    };
+    let delivery = waiter.is_ordered().then(|| fence.forward());
+    waiter.send(Answer::new(result(), fence.point()));
+    if let Some(delivery) = delivery {
+        io.release(delivery);
+    }
+}
+
 /// Send the event `make` builds and read on only once the coordinator has
 /// applied it, so nothing read after it is delivered before it.
 async fn send_applied(
@@ -945,11 +963,11 @@ impl Claim {
 fn connect_event(
     cid: u32,
     sid: Option<u32>,
-    data_type: u16,
-    element_count: u32,
+    (data_type, element_count): (u16, u32),
     access: AccessRights,
     (server_addr, priority): CircuitKey,
     writer: &DirectServerWriter,
+    applied: super::types::Applied,
 ) -> TransportEvent {
     match DbFieldType::from_u16(data_type) {
         Ok(native_type) => TransportEvent::ChannelCreated(Box::new(super::types::ChannelCreated {
@@ -961,15 +979,17 @@ fn connect_event(
             server_addr,
             priority,
             writer: writer.clone(),
+            applied,
         })),
-        Err(_) => TransportEvent::ChannelRefused {
+        Err(_) => TransportEvent::ChannelRefused(Box::new(super::types::ChannelRefused {
             cid,
             sid,
             data_type,
             server_addr,
             priority,
             circuit: writer.io.clone(),
-        },
+            applied,
+        })),
     }
 }
 
@@ -2630,10 +2650,11 @@ fn process_command(
             let claim = Claim::for_minor(conn.writer.io.server_minor());
             // Ahead of the claim, so ahead of any frame its server answers.
             if let Claim::Connects(access) = claim {
-                let (type_code, count) = (set_up.type_code, set_up.count);
-                let event =
-                    connect_event(cid, None, type_code, count, access, circuit, &conn.writer);
-                let _ = event_tx.send(event);
+                let native = (set_up.type_code, set_up.count);
+                // Nothing is read for the channel before its claim is sent.
+                let _ = send_owing(event_tx, |applied| {
+                    connect_event(cid, None, native, access, circuit, &conn.writer, applied)
+                });
             }
             let frame = claim.frame(cid, pv_name.as_bytes(), set_up);
             send_frame(connections, circuit, frame);
@@ -4063,8 +4084,10 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             let msg = &accumulated[offset..offset + msg_len];
             let body = &msg[hdr_size..];
 
-            if !matches!(hdr.cmmd, CA_PROTO_ACCESS_RIGHTS | CA_PROTO_SERVER_DISCONN)
-                && let Some(owed) = owed.take()
+            if !matches!(
+                hdr.cmmd,
+                CA_PROTO_CREATE_CHAN | CA_PROTO_ACCESS_RIGHTS | CA_PROTO_SERVER_DISCONN
+            ) && let Some(owed) = owed.take()
             {
                 owed.wait().await;
             }
@@ -4156,23 +4179,25 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         .remove(&hdr.cid)
                         .unwrap_or(AccessRights::from_u32(0));
                     let sid = Claim::for_minor(io.server_minor()).reply_sid(&hdr);
-                    let event = connect_event(
-                        hdr.cid,
-                        sid,
-                        hdr.data_type,
-                        hdr.actual_count(),
-                        access,
-                        (server_addr, priority),
-                        &writer,
-                    );
-                    if matches!(event, TransportEvent::ChannelCreated(_)) {
-                        // now that the server has named this cid,
-                        // subsequent ACCESS_RIGHTS frames for it are
-                        // legitimate post-create updates that must fire
-                        // AccessRightsChanged.
-                        known_cids.insert(hdr.cid);
-                    }
-                    let _ = event_tx.send(event);
+                    owed = Some(send_owing(&event_tx, |applied| {
+                        let event = connect_event(
+                            hdr.cid,
+                            sid,
+                            (hdr.data_type, hdr.actual_count()),
+                            access,
+                            (server_addr, priority),
+                            &writer,
+                            applied,
+                        );
+                        if matches!(event, TransportEvent::ChannelCreated(_)) {
+                            // now that the server has named this cid,
+                            // subsequent ACCESS_RIGHTS frames for it are
+                            // legitimate post-create updates that must fire
+                            // AccessRightsChanged.
+                            known_cids.insert(hdr.cid);
+                        }
+                        event
+                    }));
                 }
                 CA_PROTO_READ_NOTIFY => {
                     // Direct dispatch to the in-flight read registry
@@ -4256,22 +4281,20 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // rather than parity. A caller that wants the text calls
                     // `protocol::eca_message(status)`, the same route
                     // `ca_message` gives a C caller.
-                    let ioid = hdr.available;
                     let status = hdr.cid;
-                    if let Some(reply_tx) = io.claim_write(ioid) {
+                    answer_write(io, &fence, hdr.available, || {
                         // `ECA_NORMAL` is `defmsg(CA_K_SUCCESS, 0) == 1`, so
                         // the `status == 1` this used to test alongside it was
                         // the same test written twice.
-                        let result = if status == ECA_NORMAL {
+                        if status == ECA_NORMAL {
                             Ok(())
                         } else {
                             Err(super::types::server_failure(
                                 status,
                                 epics_base_rs::error::CaError::WriteFailed,
                             ))
-                        };
-                        let _ = reply_tx.send(Answer::new(result, fence.point()));
-                    }
+                        }
+                    });
                 }
                 CA_PROTO_EVENT_ADD => {
                     // libca `cac::eventAddRespAction` (`cac.cpp:967-970`)
@@ -4446,15 +4469,12 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             fail_read(io.claim_read(ioid), eca_status, io, &event_tx, &fence);
                         }
                         CA_PROTO_WRITE_NOTIFY => {
-                            if let Some(reply_tx) = io.claim_write(ioid) {
-                                let _ = reply_tx.send(Answer::new(
-                                    Err(super::types::server_failure(
-                                        eca_status,
-                                        epics_base_rs::error::CaError::ServerError,
-                                    )),
-                                    fence.point(),
-                                ));
-                            }
+                            answer_write(io, &fence, ioid, || {
+                                Err(super::types::server_failure(
+                                    eca_status,
+                                    epics_base_rs::error::CaError::ServerError,
+                                ))
+                            });
                         }
                         CA_PROTO_EVENT_ADD => {
                             // C `cac::eventAddExcep` (`cac.cpp:1027-1035`,
@@ -10823,6 +10843,67 @@ mod reply_fence_tests {
 
         for update in run {
             update.applied.done();
+        }
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        c.io.insert_write(IOID, 0x2A, reply_tx);
+        send(&mut c.client, &[frame(CA_PROTO_WRITE_NOTIFY, IOID, None)]).await;
+        tokio::time::timeout(fact_budget::FACT_BUDGET, reply_rx)
+            .await
+            .expect("the write read after the update is answered")
+            .expect("answered, not dropped");
+        assert!(matches!(c.sub.rx.take_deliverable(), Some(Ok(_))));
+    }
+
+    /// So does a run of CREATE_CHAN replies, as a reconnect gets one per
+    /// channel: libca runs each channel's connection callback before it reads
+    /// on (`cac::createChannelRespAction`). A refused reply ends no wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_of_connects_waits_once_for_its_application() {
+        const NO_DBF_TYPE: u16 = 0xffff;
+        let (mut c, mut event_rx) = circuit();
+        c.io.set_server_minor(crate::protocol::CA_MINOR_VERSION);
+        let reply = |cid: u32, data_type: u16| {
+            let mut hdr = CaHeader::new(CA_PROTO_CREATE_CHAN);
+            hdr.data_type = data_type;
+            hdr.count = 1;
+            hdr.cid = cid;
+            hdr.available = cid + 70;
+            hdr.to_bytes().to_vec()
+        };
+        send(
+            &mut c.client,
+            &[
+                reply(1, epics_base_rs::types::DBR_DOUBLE),
+                reply(2, epics_base_rs::types::DBR_DOUBLE),
+                reply(3, NO_DBF_TYPE),
+                frame(CA_PROTO_EVENT_ADD, SUBID, Some(1.5)),
+            ],
+        )
+        .await;
+        let mut run = Vec::new();
+        for _ in 0..3 {
+            match tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv()).await {
+                Ok(Some(event)) => run.push(event),
+                Ok(None) => panic!("the circuit stays open"),
+                Err(_) => panic!("the run is handed on before any of it is applied"),
+            }
+        }
+        assert!(matches!(
+            run[..],
+            [
+                TransportEvent::ChannelCreated(_),
+                TransportEvent::ChannelCreated(_),
+                TransportEvent::ChannelRefused(_),
+            ]
+        ));
+        for (nth, mut event) in run.into_iter().enumerate() {
+            // absence-window: paused clock; it ends only once read_loop is parked, so an update it delivers before the run is applied is in.
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            assert!(
+                c.sub.rx.take_deliverable().is_none(),
+                "the update waits for reply {nth} of the run to be applied"
+            );
+            event.apply();
         }
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         c.io.insert_write(IOID, 0x2A, reply_tx);

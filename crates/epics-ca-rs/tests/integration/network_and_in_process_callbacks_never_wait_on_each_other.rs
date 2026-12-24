@@ -235,7 +235,7 @@ fn network_value_while_in_process_put_held(port: u16) {
     let a = ctx.create_in_process("A").expect("A");
     let _a = a
         .subscribe(DBR_DOUBLE, 1, MASK, move |s| {
-            let _ = a_tx.send(s.value.to_f64().unwrap());
+            let _ = a_tx.send(s.unwrap().value.to_f64().unwrap());
         })
         .expect("subscribe A");
     assert_eq!(a_rx.recv_timeout(fact_budget::FACT_BUDGET), Ok(0.0));
@@ -295,7 +295,7 @@ fn in_process_value_while_network_callback_held(port: u16) {
     let b = ctx.create_in_process("B").expect("B");
     let _b = b
         .subscribe(DBR_DOUBLE, 1, MASK, move |s| {
-            let _ = b_tx.send(s.value.to_f64().unwrap());
+            let _ = b_tx.send(s.unwrap().value.to_f64().unwrap());
         })
         .expect("subscribe B");
     assert_eq!(b_rx.recv_timeout(fact_budget::FACT_BUDGET), Ok(0.0));

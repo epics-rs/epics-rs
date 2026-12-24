@@ -53,6 +53,8 @@
 //! status, which is what makes "no command falls back to ECA_UNAVAILINSERV" a
 //! checked property of both suites rather than an assumption.
 
+pub mod scripted;
+
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};

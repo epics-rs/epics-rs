@@ -100,6 +100,54 @@ pub(crate) fn returns_while_busy<W>(writer: &Mutex<W>, write: impl FnOnce() + Se
     })
 }
 
+/// Whether a write of 1 to `param` of `port` is answered after the callback of
+/// `posted` it brings about, on `posts`, has run to its end.
+pub(crate) fn answered_after_the_callback(
+    (port, param): (&asyn_rs::port_handle::PortHandle, &str),
+    (posts, posted): (&asyn_rs::port_handle::PortHandle, &str),
+) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let reason = |port: &asyn_rs::port_handle::PortHandle, name| {
+        port.drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new(name, 0))
+            .unwrap()
+            .reason
+    };
+    // What changed before the write, which the port's boot flush could post.
+    posts.call_param_callbacks_blocking(0).unwrap();
+    let (fired, firing) = mpsc::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let _binding = posts
+        .interrupts()
+        .register_sync_callback(
+            asyn_rs::interrupt::InterruptFilter {
+                reason: Some(reason(posts, posted)),
+                addr: Some(0),
+                ..Default::default()
+            },
+            move |_| {
+                let _ = fired.send(());
+                let _ = wait.lock().recv();
+            },
+        )
+        .unwrap();
+    // Goes before the binding, which waits for a running callback.
+    let go = go;
+    let ended = std::sync::Arc::new(AtomicBool::new(false));
+    let (tx, answer) = mpsc::channel();
+    let (writer, reason, seen) = (port.clone(), reason(port, param), ended.clone());
+    std::thread::spawn(move || {
+        let written = writer.write_int32_blocking(reason, 0, 1);
+        tx.send((written, seen.load(Ordering::SeqCst)))
+    });
+    firing.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+    ended.store(true, Ordering::SeqCst);
+    drop(go);
+    let (written, after) = answer.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+    written.unwrap();
+    after
+}
+
 /// A running `processor` with `xml` loaded as its `NDAttributesFile`: the
 /// handle, what its address-0 output delivers, and its data thread.
 pub(crate) fn with_attributes_file<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
@@ -626,6 +674,39 @@ pub(crate) fn frame(id: i32) -> ad_core_rs::ndarray::NDArray {
     );
     arr.unique_id = id;
     arr
+}
+
+/// One accepted write, as the port runs a plugin's `writeInt32` override.
+pub(crate) fn write_int32<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
+    plugin: &P,
+    reason: usize,
+    value: i32,
+) -> ad_core_rs::plugin::runtime::WriteOutcome<i32> {
+    use ad_core_rs::plugin::runtime::{WritePort, WriteVerdict};
+    let mut base = scratch_port();
+    let mut port = WritePort::new(&mut base);
+    plugin.validate_int32(reason, 0, value, WriteVerdict::Accept(value), &mut port)
+}
+
+/// [`write_int32`] for a `writeFloat64` override.
+pub(crate) fn write_float64<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
+    plugin: &P,
+    reason: usize,
+    value: f64,
+) -> ad_core_rs::plugin::runtime::WriteOutcome<f64> {
+    use ad_core_rs::plugin::runtime::WriteVerdict;
+    let base = scratch_port();
+    plugin.validate_float64(reason, 0, value, WriteVerdict::Accept(value), &base)
+}
+
+fn scratch_port() -> asyn_rs::port::PortDriverBase {
+    asyn_rs::port::PortDriverBase::new(
+        "SCRATCH",
+        1,
+        asyn_rs::port::PortFlags::default(),
+        asyn_rs::port::InterfaceMask::NONE,
+        asyn_rs::port::InterfaceMask::NONE,
+    )
 }
 
 /// Write ReadFile 1 to `processor` with FilePath, FileName and FileTemplate

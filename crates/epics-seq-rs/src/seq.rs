@@ -295,6 +295,7 @@ impl<V: ProgramVars> InitProg<V> {
                     .map(|_| Mutex::new(PvMeta::zeroed()))
                     .collect(),
                 dirty: (0..safe_nch).map(|_| AtomicBool::new(false)).collect(),
+                asks: AtomicBool::new(false),
             })
             .collect();
         Arc::new(Program {

@@ -822,6 +822,7 @@ mod tests {
                     dead: SeqEvent::default(),
                     meta: (0..n).map(|_| Mutex::new(disconnected())).collect(),
                     dirty: (0..n).map(|_| AtomicBool::new(false)).collect(),
+                    asks: AtomicBool::new(false),
                 })
                 .collect(),
             macros: SeqMacros(Vec::new()),

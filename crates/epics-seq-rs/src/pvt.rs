@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 
 use epics_base_rs::runtime::general_time::epics_epoch;
 use epics_base_rs::server::database::PvDatabase;
-use epics_base_rs::types::WallTime;
+use epics_base_rs::types::{EpicsValue, WallTime};
 use parking_lot::Mutex;
 
 use crate::program::{SeqChan, SeqProgram, SeqSs};
@@ -76,10 +76,6 @@ pub struct DbChan {
     /// set. They leave with the channel, so a pv assigned after it starts
     /// with none.
     requests: Vec<Arc<PvReq>>,
-    /// The state set of the last `SYNC` put, until the pv's next monitor
-    /// event, which is then taken as the put's own: from an in-process pv
-    /// it may come after the answer.
-    echo_to: Option<usize>,
 }
 
 impl DbChan {
@@ -153,6 +149,27 @@ pub struct ProgDyn {
     connect_count: u32,
     monitor_count: u32,
     got_monitor_count: u32,
+    /// Empty but for a program with a `SYNC` request in a condition.
+    pub(crate) asked: Vec<Asked>,
+}
+
+/// A channel for which a condition of state set `ss` made a `SYNC` request
+/// in the last pass or the one before. The events these bring would wake
+/// `ss` to ask again, without end, if it did not know what it has read.
+pub(crate) struct Asked {
+    pub(crate) ss: usize,
+    pub(crate) ch: ChId,
+    /// Asked in the present pass, so the next one keeps the entry.
+    pub(crate) again: bool,
+    /// `None` if one pass read more than one thing, or the first request
+    /// came after it began.
+    pub(crate) read: Option<AsRead>,
+}
+
+/// What the conditions of a state set read of a channel in a pass.
+pub(crate) struct AsRead {
+    pub(crate) value: EpicsValue,
+    pub(crate) alarm: (PvStat, PvSevr),
 }
 
 impl ProgDyn {
@@ -173,6 +190,7 @@ impl ProgDyn {
             connect_count: 0,
             monitor_count: 0,
             got_monitor_count: 0,
+            asked: Vec::new(),
         }
     }
 
@@ -222,7 +240,6 @@ impl ProgDyn {
             turning: false,
             monitor_counted,
             requests: Vec::new(),
-            echo_to: None,
         });
         self.assign_count += 1;
         if monitor_counted {
@@ -297,26 +314,17 @@ impl ProgDyn {
         req
     }
 
-    /// A `SYNC` call is about to start `req` and to wait for its end: from
-    /// before the start, as an in-process pv answers inside it.
-    pub fn await_req(&mut self, req: &PvReq) {
-        req.awaited.store(true, Ordering::Relaxed);
-        if req.evt == PvEventType::Put
-            && let Some(dbch) = self.dbch[req.ch.index()].as_mut()
-        {
-            dbch.echo_to = Some(req.ss);
+    /// A condition of state set `ss` starts a `SYNC` request on `ch`.
+    pub(crate) fn ask(&mut self, ss: usize, ch: ChId) {
+        match self.asked.iter_mut().find(|a| a.ss == ss && a.ch == ch) {
+            Some(asked) => asked.again = true,
+            None => self.asked.push(Asked {
+                ss,
+                ch,
+                again: true,
+                read: None,
+            }),
         }
-    }
-
-    /// The state set whose `SYNC` put a monitor event of channel `ch`, here
-    /// now, may bring back.
-    pub fn take_echo(&mut self, ch: ChId) -> Option<usize> {
-        let dbch = self.dbch[ch.index()].as_mut()?;
-        let echo = dbch.echo_to.take();
-        let mut puts = dbch.requests.iter().filter(|r| r.evt == PvEventType::Put);
-        puts.find(|r| r.awaited.load(Ordering::Relaxed))
-            .map(|r| r.ss)
-            .or(echo)
     }
 
     /// Take `req` out: false when it is no longer pending.
@@ -429,6 +437,9 @@ pub struct Sscb<V: 'static> {
     /// since this state set last copied it.
     pub meta: Box<[Mutex<PvMeta>]>,
     pub dirty: Box<[AtomicBool]>,
+    /// Whether [`ProgDyn::asked`] has an entry of this state set. Only its
+    /// own thread writes and reads it.
+    pub asks: AtomicBool,
 }
 
 /// Where a program instance's variables are.

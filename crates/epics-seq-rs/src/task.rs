@@ -9,16 +9,19 @@ use std::task::{Context, Wake, Waker};
 use epics_base_rs::runtime::log::{ErrlogSevEnum, errlog_sev_vprintf};
 use epics_base_rs::runtime::task::{MandatoryThread, StackSizeClass, StackSpec, ThreadPriority};
 use epics_base_rs::runtime::taskwd::{CheckIn, taskwd_insert};
+use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::EpicsValue;
 
+use crate::ca::value_alarm;
 use crate::program::{ProgOptions, StateOptions};
-use crate::pv::pv_time_get_current_double;
+use crate::pv::{PvEventType, pv_time_get_current_double};
 use crate::pvt::{
-    ProgDyn, Program, PvMeta, SeqEvent, Sscb, seq_add_prog, seq_del_prog, seq_find_prog,
+    AsRead, Asked, ProgDyn, Program, PvMeta, SeqEvent, Sscb, seq_add_prog, seq_del_prog,
+    seq_find_prog,
 };
 use crate::seq::SeqThreadId;
 use crate::state_set::StateSet;
-use crate::types::{ChId, EfId, NOEVFLAG, PvStat, bit_test};
+use crate::types::{ChId, EfId, NOEVFLAG, PvSevr, PvStat, bit_test};
 use crate::var::ProgramVars;
 
 /// What [`Program::ss_write_buffer`] copies into the shared buffer: C's
@@ -69,6 +72,7 @@ impl<V: ProgramVars> Program<V> {
             let ss0 = StateSet {
                 prog: Arc::clone(&self),
                 index: 0,
+                testing: false,
             };
             if let Some(entry) = self.table.entry_func {
                 entry(&ss0);
@@ -163,6 +167,12 @@ impl<V: ProgramVars> Program<V> {
         let env = StateSet {
             prog: Arc::clone(self),
             index: nss,
+            testing: false,
+        };
+        let conditions = StateSet {
+            prog: Arc::clone(self),
+            index: nss,
+            testing: true,
         };
         let mut cur = 0;
         let mut prev = None;
@@ -194,11 +204,9 @@ impl<V: ProgramVars> Program<V> {
                 if self.die.load(Ordering::Acquire) {
                     break 'run;
                 }
-                if safe {
-                    self.ss_read_all_buffer(nss);
-                }
+                self.begin_pass(nss);
                 *ss.wakeup_time.lock() = f64::INFINITY;
-                if (st.event_func)(&env, &mut trans, &mut next) {
+                if (st.event_func)(&conditions, &mut trans, &mut next) {
                     ss.next_state.store(next as i32, Ordering::Relaxed);
                     if !self.table.options.test(ProgOptions::NEWEF) {
                         let mut d = self.dynamic.lock();
@@ -211,6 +219,7 @@ impl<V: ProgramVars> Program<V> {
                 if *ss.wakeup_time.lock() == f64::INFINITY {
                     ss.idle_state.store(cur as i32, Ordering::Release);
                 }
+                self.end_pass(nss);
                 now = pv_time_get_current_double();
             }
             (st.action_func)(&env, trans, &mut next);
@@ -250,6 +259,103 @@ impl<V: ProgramVars> Program<V> {
         }
     }
 
+    /// Before a pass of state set `nss` over its conditions: `+s`'s copy
+    /// in, and a note of what they will read of the channels the last pass
+    /// asked for.
+    pub(crate) fn begin_pass(&self, nss: usize) {
+        if self.table.vars.safe() {
+            self.ss_read_all_buffer(nss);
+        }
+        let ss = &self.ss[nss];
+        if !ss.asks.load(Ordering::Relaxed) {
+            return;
+        }
+        let d = &mut *self.dynamic.lock();
+        d.asked.retain_mut(|asked| {
+            if asked.ss != nss {
+                return true;
+            }
+            asked.read = Some(self.as_read(nss, asked.ch));
+            std::mem::take(&mut asked.again)
+        });
+        let asks = d.asked.iter().any(|asked| asked.ss == nss);
+        ss.asks.store(asks, Ordering::Relaxed);
+    }
+
+    /// After a pass that left state set `nss` in its state: what changed
+    /// during it was read before or after the change.
+    pub(crate) fn end_pass(&self, nss: usize) {
+        if !self.ss[nss].asks.load(Ordering::Relaxed) {
+            return;
+        }
+        let d = &mut *self.dynamic.lock();
+        for asked in d.asked.iter_mut().filter(|asked| asked.ss == nss) {
+            asked.read = asked.read.take().filter(|r| self.reads(nss, asked.ch, r));
+        }
+    }
+
+    /// What state set `nss` reads of channel `ch` now.
+    fn as_read(&self, nss: usize, ch: ChId) -> AsRead {
+        let chan = &self.chans[ch.index()];
+        let count = chan.db_count.load(Ordering::Relaxed);
+        AsRead {
+            value: (chan.def.var)(self.var_of(nss)).load(count),
+            alarm: self.alarm_of(nss, ch),
+        }
+    }
+
+    /// Whether state set `nss` reads of channel `ch` now what `read` says.
+    fn reads(&self, nss: usize, ch: ChId, read: &AsRead) -> bool {
+        let chan = &self.chans[ch.index()];
+        let count = chan.db_count.load(Ordering::Relaxed);
+        self.alarm_of(nss, ch) == read.alarm
+            && (chan.def.var)(self.var_of(nss)).holds(&read.value, count)
+    }
+
+    /// The variables state set `nss` reads.
+    fn var_of(&self, nss: usize) -> &V {
+        self.ss[nss].var.as_ref().unwrap_or(self.var())
+    }
+
+    fn alarm_of(&self, nss: usize, ch: ChId) -> (PvStat, PvSevr) {
+        let sscb = &self.ss[nss];
+        let meta = match sscb.var {
+            Some(_) => sscb.meta[ch.index()].lock(),
+            None => self.chans[ch.index()].var_lock.lock(),
+        };
+        (meta.status, meta.severity)
+    }
+
+    /// The state sets that `value`, come in on `ch` as `evt` and not stored
+    /// yet, need not wake: their last pass read of `ch` what it brings, by
+    /// the bits and the alarm, and `ch` still holds it. A new time stamp
+    /// does not count: each put brings one, and a condition that puts would
+    /// put for ever. An element put in a queue is always news.
+    pub(crate) fn have_read(
+        &self,
+        d: &ProgDyn,
+        ch: ChId,
+        evt: PvEventType,
+        value: &Snapshot,
+    ) -> Vec<usize> {
+        let chan = &self.chans[ch.index()];
+        let queued = chan.def.queue_size > 0 && evt == PvEventType::Monitor;
+        if d.asked.is_empty() || queued {
+            return Vec::new();
+        }
+        let same = |asked: &Asked| {
+            let var = (chan.def.var)(self.var_of(asked.ss));
+            let count = chan.db_count.load(Ordering::Relaxed);
+            asked.read.as_ref().is_some_and(|read| {
+                read.alarm == value_alarm(value)
+                    && self.reads(asked.ss, ch, read)
+                    && var.holds(&value.value, count)
+            })
+        };
+        let of_ch = d.asked.iter().filter(|asked| asked.ch == ch);
+        of_ch.filter(|a| same(a)).map(|asked| asked.ss).collect()
+    }
+
     /// `ss_read_all_buffer`.
     fn ss_read_all_buffer(&self, nss: usize) {
         for n in 0..self.chans.len() {
@@ -263,13 +369,13 @@ impl<V: ProgramVars> Program<V> {
     ///
     /// [`Sscb`]: crate::pvt::Sscb
     pub fn ss_wakeup(&self, event_num: u32) {
-        self.wake_but(None, event_num);
+        self.wake_but(&[], event_num);
     }
 
-    /// [`Self::ss_wakeup`] but for state set `but`.
-    pub(crate) fn wake_but(&self, but: Option<usize>, event_num: u32) {
+    /// [`Self::ss_wakeup`] but for the state sets `but`.
+    pub(crate) fn wake_but(&self, but: &[usize], event_num: u32) {
         for (n, ss) in self.ss.iter().enumerate() {
-            if Some(n) != but {
+            if !but.contains(&n) {
                 ss.wake(event_num);
             }
         }

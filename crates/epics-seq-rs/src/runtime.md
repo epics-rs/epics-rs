@@ -321,12 +321,16 @@ in-process pv may answer inside the call. A monitor's first event never
 comes inside `pvVarMonitorOn`, so the connection handler holds
 `dynamic` across it, as C's holds `sp->lock`.
 
-The answer to a state set's own `SYNC` get or put, and the monitor event
-of its own put, wake that state set only when they change what its
-conditions read: a flag that was not set, a value with other bits, or
-another alarm; a new time stamp alone does not. Under `+s` this holds
-for a get as well. In C a get always wakes, so a get in a `when` asks
-without end, and under `+s` it wakes nobody.
+An event wakes every state set that waits for it, as in C, but one: a
+state set whose conditions make a `SYNC` get or put on a channel is not
+woken by a value of it with the bits and the alarm that its last pass
+over them read, whoever put it and whatever its time stamp, nor by the
+channel's flag if that was set already. In C such a condition asks
+without end when each answer or put brings an event. What the pass read
+is noted as it starts and checked as it ends: without `+s`, a variable
+that another state set changes and changes back in between goes
+unnoticed. Under `+s` a get wakes its own state set by the same rule; in
+C it wakes nobody.
 
 # Modules
 

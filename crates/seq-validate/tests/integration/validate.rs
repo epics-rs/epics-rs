@@ -400,6 +400,7 @@ macro_rules! own {
 }
 
 own!(own_answer_here, own_answer::ownAnswerTest, "ownAnswer", 60);
+own!(own_echo_here, own_echo::ownEchoTest, "ownEcho", 30);
 own!(
     own_assign_monitor,
     assign_monitor::assignMonitorTest,
@@ -561,15 +562,22 @@ mod ioc {
     validate_ioc!(pv_sync_db, pv_sync_db::pvSyncDbTest, "pvSyncDb", 60);
     validate_ioc!(reassign, reassign::reassignTest, "reassign", 30);
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn own_own_answer() {
-        validate_ioc(
-            &seq_validate::own_answer::ownAnswerTest,
-            "own",
-            "ownAnswer",
-            include_str!("../../own/ownAnswer.tap"),
-            Duration::from_secs(60),
-        )
-        .await;
+    macro_rules! own_ioc {
+        ($name:ident, $module:ident :: $table:ident, $test:literal, $secs:literal) => {
+            #[tokio::test(flavor = "multi_thread")]
+            async fn $name() {
+                validate_ioc(
+                    &seq_validate::$module::$table,
+                    "own",
+                    $test,
+                    include_str!(concat!("../../own/", $test, ".tap")),
+                    Duration::from_secs($secs),
+                )
+                .await;
+            }
+        };
     }
+
+    own_ioc!(own_own_answer, own_answer::ownAnswerTest, "ownAnswer", 60);
+    own_ioc!(own_own_echo, own_echo::ownEchoTest, "ownEcho", 30);
 }

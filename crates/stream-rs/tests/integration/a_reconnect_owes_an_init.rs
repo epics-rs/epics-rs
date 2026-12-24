@@ -1522,7 +1522,7 @@ record(calc, "N") { field(CALC, "VAL+1") }
         let debug = Debug::on();
         piece(ioc, "1\n");
         ioc.until("N", "1").await;
-        wait_until("the restart", || ioc.report("REC", "AcceptInput"));
+        wait_until("the restart", || ioc.report("REC", "active command=in "));
         piece(ioc, "2\n");
         ioc.until("REC", "2").await;
         let done = "processing record done";

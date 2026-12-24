@@ -71,6 +71,7 @@ Puts
 - PVs a program serves without a record keep their type on every put, and refuse a value that does not convert. Programs that changed the type with a put call `PvDatabase::reopen_simple_pv`.
 - An array of CHAR that a local or CA link writes to a STRING field or channel stores one number per element, as in C: "AB" becomes "65" and "66", where the text was stored. To send text, name the target with `$`, as in `REMOTE.VAL$`.
 - asyn record, `asynOctetCmdResponse` and `asynOctetWriteRead`: in a text sent to the device or a terminator, an unknown escape such as `\q`, or a backslash at the end of the text, loses its backslash, as in C. Write `\\` for a backslash the device needs.
+- asyn record: a put to `PORT`, `ADDR` or `DRVINFO`, or of 1 to `PCNCT`, ends I/O Intr, as in C: `SCAN` becomes Passive. Set `SCAN` again after it.
 
 QSRV groups
 
@@ -118,6 +119,7 @@ Command lines
 - pvalink: `PvaLinkResolver::open_link_for_record`, `open_json_link_for_record`, `open_out_link` and `open_json_out_link` take the `LinkRef` of the link they attach.
 - pvalink: PVA links start to receive when the IOC is built. For a `PvDatabase` that neither `IocBuilder` nor `IocApplication` built, call `LinkSet::ioc_built` on the resolver `install_pvalink_resolver` returns.
 - autosave: `AutosaveStartupConfig::save_file_path` and `status_prefix` are removed: use `set_save_file_path` and `set_status_prefix` of its `settings`. `SaveEntry::array_fprintfs` is removed: leave the field out. `save_file::save_text` is removed: `value_to_save_str` returns its text.
+- asyn: `AsynRecord::aout`, `ainp`, `ieos` and `oeos` are a `PvString`, not a `String`.
 - procserv: `ChildSpec::args` and `ChildConfig::args` are `Vec<OsString>`; `ProcServError::ListenerBind` has `role`, `endpoint` and `source`; `sidecar::LogFile::new` takes the `LoggingConfig` and replaces `open`, `reopen` is no longer async, and `write_chunk` takes `&mut self`; `WelcomeCtx` has `log` in place of `log_path`, `info_message1` takes an `Option<LogLine>`, and `daemon::fork_and_go` returns a `Launcher` for `ProcServ::with_launcher`.
 
 ### Fixed
@@ -153,6 +155,19 @@ Command lines
 - caputlog-rs: a record behind the log PV that runs `caPutJsonLogInit` no longer stops the logger and itself for good.
 - asyn: a waveform of UCHAR sends its bytes to the device; it sent the text `[65, 66, ...]`.
 - asyn: `\x02` in AOUT, OEOS or IEOS of an asyn record, or in the command of `asynOctetCmdResponse` and `asynOctetWriteRead`, is the byte 2, as in C; it was taken as four characters.
+- asyn: an IOC no longer hangs when a driver whose port does not block posts an array, a string or an enum table while a record of the same lock set is processed.
+- asyn: a driver that asks for a parameter by name finds it in any case, as in C; the link was refused.
+- asyn record on I/O Intr: it goes on after a value that came while it was disabled or the IOC paused, where it stayed silent for good. A put to `PROC` beside a value from the driver is sent; it was lost without an error. A value posted during the record's own transfer no longer starts another one, on some ports without end.
+- asyn record on I/O Intr: it no longer gets values from the port it has left, and `UI32INP` has only the bits of `UI32MASK`.
+- asyn record: AOUT, AINP, OEOS and IEOS keep bytes that are not UTF-8, such as a Latin-1 `°` or `µ`; the device and the clients got three other bytes for each.
+- asyn: a waveform with `asynOctetWrite` or `asynOctetWriteBinary` and `asyn:READBACK` keeps the driver's value; it wrote its old one back, processed without end or stayed busy after a put. Array outputs write every put and keep a callback that comes during a write.
+- asyn: an output with `asyn:READBACK` and `TSE` -2 posts each value with the driver's time of that update, not of the one before, and one whose queued write ends in simulation or by `IVOA` follows the driver again at once.
+- asyn: records that C sets Passive at `SCAN` "I/O Intr" (a scaler, the time-series waveforms, an output with `asyn:READBACK`) hear their driver again, so a count ends and a time series does not stay BUSY.
+- asyn IP server port: a broadcast reaches every client, also while one of them is being read or does not read; a write that no client took fails. The next client's first line no longer begins with what the one before it left unfinished.
+- asyn: with `asynInterposeEosConfig` on a port that has an EOS layer already, the output terminator is sent once, not twice.
+- asyn Prologix: the port goes down with its TCP link and is connected again; every transfer failed until a restart. A reply cut off by the close is an error; a part of it was taken for the whole.
+- asyn on Windows: a serial read ends with the bytes that have come; each took its whole timeout.
+- asyn: `asynShowOption` and `asynSetOption` with the key `delay` reach the layer of `asynInterposeDelay`, also on a Prologix or USBTMC port.
 - mqtt: an IOC that ends while it is connecting to its broker sends the DISCONNECT too, so the broker does not take it for lost. If the broker does not answer, the exit takes up to half a second longer for each port.
 - seq: `seqChanShow` prints unsigned and long variables; it left the value out.
 - seq: `pvPut` and `pvGet` with SYNC or ASYNC return an error at once when the request is refused, for want of access or for too many elements; the program waited for an answer that never came.
@@ -204,7 +219,9 @@ Command lines
 - Database: an empty array put to a `$` name does what it does to the field: an aSub or waveform array of STRING becomes empty, and a plain string such as `DESC$` keeps its text and raises LINK/INVALID.
 - Database: a monitor with `{"sync":{"first":"red"}}` opened while the state is set gets its first update, as in C.
 - Database: a chain stopped at a breakpoint goes on with its records locked although a link was changed meanwhile, and a put to one of its records is processed when it goes on; it never was, and a put-callback was never answered.
+- Database: a `dbc`, or the `dbd` of the last breakpoint, given in the moment a chain stops is no longer lost; after such a `dbd` the chain stood still with no breakpoint left.
 - Events posted faster than their records process no longer take memory without limit: beyond the callback queue of a `PRIO` they are dropped with a message, as in C.
+- A driver that interrupts as fast as its records process no longer stops all other records of that `PRIO`. The same holds for links, swait, sscan, scaler and the puts of sequencer programs.
 - Database: a `TSEL` that names a record's `.TIME` through a CA link (a record on another IOC, or `CA`, `CP` or `CPP`) takes that record's time, and one that names a simple PV of the same IOC takes that PV's; neither ever did.
 - Database: a CHAR or UCHAR read through a CA link is signed, as in C: 200 reads as -56, where 0.38.2 read 200. Clients such as caget-rs and the gateway read it as before.
 - scalcout: `INAA`..`INLL` read a CHAR or UCHAR waveform of more than one element as text also when it holds one character: "h" over a CA link gave "104", and over a DB link a UCHAR gave nothing. One of NELM 1 still reads as its number, as in C.
@@ -233,9 +250,13 @@ Command lines
 - CA server: `CaServer::run_without_signals`, for a program that answers SIGTERM and SIGINT itself.
 - CA: `CaClient::shutdown_bound`, `GatewayServer::shutdown_bound` and `DnsUpdater::shutdown`.
 - Database: `PvDatabase::reopen_simple_pv` and `set_whole_name_resolver`.
+- Device support: `DeviceSupport::land_callback` with `AsyncDbHandle::owe_landing`, with which a driver's callback leaves its value without the record's lock, and `DeviceSupport::pact_released`.
+- asyn: `OctetInterpose::get_option`, `set_option` and `interfaces`.
 - PVA server: `server::Openings` and `PvDatabase::find_opening`, with which a source of your own ends a channel with the name it was opened by.
 - iocsh: `pvxsi`.
 - libcom: `iface_indexes`, `runtime::env::unset`, `Getopt::options` and `install_console_subscriber_from`.
+- libcom: `runtime::background::QueueTurns` and `Turn`, which serve a queue without keeping its priority's worker from other callbacks.
+- libcom: `runtime::task::SelfSuspension`, which is `suspend_self` in two steps: a resume between them counts.
 
 ### Performance
 

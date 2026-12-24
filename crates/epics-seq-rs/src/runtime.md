@@ -287,7 +287,7 @@ These are leaves, under which nothing is taken: an `Sscb`'s `mask`,
 Where C relocks `sp->lock`, the callee takes the caller's hold instead:
 `ss_wakeup` takes only the masks, `ef_set_locked` and
 `ss_read_buffer_selective` take the `ProgDyn`, and the connection
-handler has a locked form of `seq_camonitor`. No seq lock is held
+handler turns the monitor under its own hold. No seq lock is held
 across `PvVar::destroy`, a blocking wait, or a get or put, which on an
 in-process pv may answer inside the call. A monitor's first event never
 comes inside `pvVarMonitorOn`, so the connection handler holds

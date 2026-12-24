@@ -451,10 +451,17 @@ impl<V: ProgramVars> StateSet<V> {
     /// `seq_pvSingleMonitor`.
     fn single_monitor(&self, ch: ChId, turn_on: bool, what: &str) -> PvStat {
         let chan = self.chan(ch);
-        if !self.pv_assigned(ch) {
-            if self.safe() {
-                // C sets it TRUE for pvStopMonitor too.
+        let assigned = {
+            let d = self.prog.dynamic.lock();
+            let assigned = d.dbch(ch).is_some();
+            if assigned || self.safe() {
+                // C sets it TRUE for an unassigned pvStopMonitor too.
                 chan.monitored.store(turn_on, Ordering::Relaxed);
+            }
+            assigned
+        };
+        if !assigned {
+            if self.safe() {
                 return PvStat::Ok;
             }
             errlog_sev_vprintf(
@@ -466,13 +473,13 @@ impl<V: ProgramVars> StateSet<V> {
             );
             return PvStat::Error;
         }
-        chan.monitored.store(turn_on, Ordering::Relaxed);
-        let status = self.prog.seq_camonitor(ch, turn_on);
-        if status != PvStat::Ok {
-            let pvid = self.pvid(ch);
-            self.pv_call_failure(&self.prog.dynamic.lock(), ch, pvid.as_ref(), status);
+        match self.prog.seq_camonitor(ch) {
+            Ok(()) => PvStat::Ok,
+            Err((status, pvid)) => {
+                self.pv_call_failure(&self.prog.dynamic.lock(), ch, Some(&pvid), status);
+                status
+            }
         }
-        status
     }
 
     /// [`Self::single_monitor`] of each channel, up to the first failure.
@@ -766,57 +773,28 @@ impl<V: ProgramVars> StateSet<V> {
             String::from_utf8_lossy(&name.to_c_vec()).into_owned()
         };
         let chan = self.chan(ch);
-        let mut status = PvStat::Ok;
-        let mut replaced = false;
         let mut d = self.prog.dynamic.lock();
-        // C installs its channel after relocking without looking again, so
-        // a pvAssign racing this one leaked a live channel; here the slot
-        // is empty under the hold that fills it.
-        // The monitor dies with the pv; monitored stays, as the new channel
-        // inherits it.
-        while let Some(old) = d.unassign_dbch(ch) {
-            replaced = true;
-            for req in old.requests() {
-                self.prog.request_ended(req);
-            }
-            drop(d);
-            let destroyed = old.pvid.as_deref().map_or(PvStat::Ok, PvVar::destroy);
-            d = self.prog.dynamic.lock();
-            if destroyed != PvStat::Ok {
-                status = destroyed;
-                errlog_sev_vprintf(
-                    ErrlogSevEnum::Fatal,
-                    format_args!(
-                        "pvAssign(var {}, pv {}): pvVarDestroy() failure: {}\n",
-                        chan.def.var_name,
-                        old.db_name,
-                        old.pvid
-                            .as_deref()
-                            .and_then(PvVar::message)
-                            .as_deref()
-                            .unwrap_or("(null)")
-                    ),
-                );
-            }
+        // The new pv takes the old one's place under one hold, so no other
+        // state set finds the variable unassigned. C destroys the old one
+        // first and leaves it in the channel meanwhile. The monitor dies
+        // with the pv; monitored stays, as the new channel inherits it.
+        let old = d.unassign_dbch(ch);
+        for req in old.iter().flat_map(DbChan::requests) {
+            self.prog.request_ended(req);
         }
-        if name.is_empty() {
-            chan.db_count.store(chan.def.count, Ordering::Relaxed);
-            return status;
-        }
-        let created = self.prog.pv_var_create(&mut d, ch, &name, |d, pvid| {
+        let mut status = PvStat::Ok;
+        if !name.is_empty() {
             // C reuses a replaced channel's dbCount and meta data and
             // callocs a new one's.
-            if !replaced {
+            if old.is_none() {
                 chan.db_count.store(0, Ordering::Relaxed);
                 *chan.var_lock.lock() = PvMeta::zeroed();
             }
-            d.assign_dbch(ch, name.clone(), pvid);
-        });
-        match created {
-            Ok(()) => PvStat::Ok,
-            Err((status, mess)) => {
+            let binding = d.assign_dbch(ch, name.clone());
+            if let Err((failed, mess)) = self.prog.pv_var_create(&mut d, ch, &name, binding) {
                 // C frees the channel and leaves ch->dbch pointing at it.
-                chan.db_count.store(chan.def.count, Ordering::Relaxed);
+                d.drop_uncreated_dbch(ch);
+                status = failed;
                 errlog_sev_vprintf(
                     ErrlogSevEnum::Fatal,
                     format_args!(
@@ -824,9 +802,26 @@ impl<V: ProgramVars> StateSet<V> {
                         chan.def.var_name
                     ),
                 );
-                status
             }
         }
+        if d.dbch(ch).is_none() {
+            chan.db_count.store(chan.def.count, Ordering::Relaxed);
+        }
+        drop(d);
+        if let Some(pvid) = old.and_then(|old| old.pvid)
+            && pvid.destroy() != PvStat::Ok
+        {
+            errlog_sev_vprintf(
+                ErrlogSevEnum::Fatal,
+                format_args!(
+                    "pvAssign(var {}, pv {}): pvVarDestroy() failure: {}\n",
+                    chan.def.var_name,
+                    pvid.name(),
+                    pvid.message().as_deref().unwrap_or("(null)")
+                ),
+            );
+        }
+        status
     }
 
     /// `seq_pvMonitor`.

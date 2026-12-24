@@ -110,6 +110,7 @@ program!(userfunc_ef, "userfuncEf",
 );
 
 // `own/`.
+program!(assign_monitor, "assignMonitor");
 program!(assign_req, "assignReq");
 program!(for_scope, "forScope");
 program!(init_text, "initText"; use epics_seq_rs::c::strcmp;);

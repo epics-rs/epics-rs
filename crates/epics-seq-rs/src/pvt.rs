@@ -59,11 +59,16 @@ impl PvMeta {
 pub struct DbChan {
     /// The name after macro substitution.
     pub db_name: String,
+    /// Tells this assignment from the channel's earlier ones, whose pvs may
+    /// still call back until they are destroyed.
+    pub binding: u64,
     /// `None` between `seq` naming the channel and `seq_connect`. Cloned
     /// out under `dynamic` for a request made without it.
     pub pvid: Option<Arc<PvVar>>,
     connected: bool,
     got_monitor: bool,
+    /// One thread turns the pv's monitor on or off, without `dynamic`.
+    turning: bool,
     /// `init_chan` counted this channel in `monitor_count`; only
     /// [`ProgDyn::drop_uncreated_dbch`] releases it.
     monitor_counted: bool,
@@ -82,6 +87,10 @@ impl DbChan {
         self.got_monitor
     }
 
+    pub fn turning(&self) -> bool {
+        self.turning
+    }
+
     pub fn requests(&self) -> &[Arc<PvReq>] {
         &self.requests
     }
@@ -90,6 +99,8 @@ impl DbChan {
 /// `struct channel`: an assigned variable of one program instance.
 pub struct Chan<V: 'static> {
     pub def: &'static SeqChan<V>,
+    /// Written under `dynamic`, where a connect and `seq_camonitor` read
+    /// what the pv's monitor has to be.
     pub monitored: AtomicBool,
     /// What C reads as `ch->dbch ? ch->dbch->dbCount : ch->count`: the
     /// elements a buffer copy moves. Written under `dynamic`, read without
@@ -126,6 +137,8 @@ pub struct PvReq {
 pub struct ProgDyn {
     /// Per channel: `None` while anonymous.
     dbch: Box<[Option<DbChan>]>,
+    /// The channels assigned so far, each one's [`DbChan::binding`].
+    bindings: u64,
     /// Event bits for flags and channels.
     pub ev_flags: Box<[SeqMask]>,
     /// The channels each event flag is synced to (index 0 unused).
@@ -148,6 +161,7 @@ impl ProgDyn {
     ) -> Self {
         ProgDyn {
             dbch: (0..num_chans).map(|_| None).collect(),
+            bindings: 0,
             ev_flags,
             synced_chans,
             synced_to,
@@ -163,9 +177,14 @@ impl ProgDyn {
         self.dbch[ch.index()].as_ref()
     }
 
-    /// `seq_connect`: store named channel `ch`'s created pv. No `&mut
-    /// DbChan` leaves here, so nothing can replace a channel without its
-    /// counts.
+    /// Whether channel `ch` still has the assignment `binding`.
+    pub fn is_bound(&self, ch: ChId, binding: u64) -> bool {
+        self.dbch(ch).is_some_and(|dbch| dbch.binding == binding)
+    }
+
+    /// `seq_connect` and `pvAssign`: store named channel `ch`'s created pv.
+    /// No `&mut DbChan` leaves here, so nothing can replace a channel
+    /// without its counts.
     pub fn set_pvid(&mut self, ch: ChId, pvid: Arc<PvVar>) {
         let dbch = self.dbch[ch.index()].as_mut();
         dbch.expect("set_pvid: the channel is anonymous").pvid = Some(pvid);
@@ -174,31 +193,29 @@ impl ProgDyn {
     /// `init_chan`: name anonymous channel `ch` `db_name`, counting it in
     /// `monitor_count` when `monitored`, the one place that count grows.
     pub fn init_dbch(&mut self, ch: ChId, db_name: String, monitored: bool) {
-        self.insert(ch, db_name, None, monitored);
+        self.insert(ch, db_name, monitored);
     }
 
-    /// `pvAssign`: assign anonymous channel `ch` to `db_name` and its new
-    /// pv, leaving `monitor_count` as `init_chan` set it, as C does.
-    pub fn assign_dbch(&mut self, ch: ChId, db_name: String, pvid: Arc<PvVar>) {
-        self.insert(ch, db_name, Some(pvid), false);
+    /// `pvAssign`: name anonymous channel `ch` `db_name`, leaving
+    /// `monitor_count` as `init_chan` set it, as C does. Returns its
+    /// binding.
+    pub fn assign_dbch(&mut self, ch: ChId, db_name: String) -> u64 {
+        self.insert(ch, db_name, false)
     }
 
     /// The caller empties the slot under the same hold; an occupied one
     /// panics.
-    fn insert(
-        &mut self,
-        ch: ChId,
-        db_name: String,
-        pvid: Option<Arc<PvVar>>,
-        monitor_counted: bool,
-    ) {
+    fn insert(&mut self, ch: ChId, db_name: String, monitor_counted: bool) -> u64 {
         let slot = &mut self.dbch[ch.index()];
         assert!(slot.is_none(), "channel {} is assigned", ch.0);
+        self.bindings += 1;
         *slot = Some(DbChan {
             db_name,
-            pvid,
+            binding: self.bindings,
+            pvid: None,
             connected: false,
             got_monitor: false,
+            turning: false,
             monitor_counted,
             requests: Vec::new(),
         });
@@ -206,12 +223,13 @@ impl ProgDyn {
         if monitor_counted {
             self.monitor_count += 1;
         }
+        self.bindings
     }
 
     /// `pvAssign`'s replace and unassign: take channel `ch` out with its
     /// share of `assign_count`, `connect_count` and `got_monitor_count`;
     /// `monitor_count` stays, as `monitored` stays the variable's. The
-    /// caller destroys the pv with no lock held, as C does. C's `pvAssign`
+    /// caller destroys the pv once it holds no lock, as C does. C's `pvAssign`
     /// leaves `gotMonitorCount` counting a removed channel.
     pub fn unassign_dbch(&mut self, ch: ChId) -> Option<DbChan> {
         self.take(ch)
@@ -317,6 +335,24 @@ impl ProgDyn {
             }
         }
         Some(changed)
+    }
+
+    /// Channel `ch`'s monitor is turned on or off now: its next event is
+    /// the first one.
+    pub fn begin_monitor_turn(&mut self, ch: ChId) {
+        self.set_got_monitor(ch, false);
+        if let Some(dbch) = &mut self.dbch[ch.index()] {
+            dbch.turning = true;
+        }
+    }
+
+    /// The call is made; false when the channel has no longer the
+    /// assignment `binding`.
+    pub fn end_monitor_turn(&mut self, ch: ChId, binding: u64) -> bool {
+        let dbch = self.dbch[ch.index()].as_mut();
+        dbch.filter(|dbch| dbch.binding == binding)
+            .map(|dbch| dbch.turning = false)
+            .is_some()
     }
 
     pub fn assign_count(&self) -> u32 {
@@ -574,7 +610,7 @@ mod tests {
     fn a_channel_assigned_again_starts_unconnected_and_keeps_monitor_count() {
         let mut d = dynamic();
         assert!(d.unassign_dbch(ChId(3)).is_some());
-        d.insert(ChId(3), "new".into(), None, false);
+        d.assign_dbch(ChId(3), "new".into());
         assert_eq!(counts(&d), [3, 1, 1, 0]);
         let c = d.dbch(ChId(3)).expect("assigned");
         assert_eq!(
@@ -600,7 +636,7 @@ mod tests {
     fn a_create_failure_of_a_reassigned_channel_keeps_monitor_count() {
         let mut d = dynamic();
         assert!(d.unassign_dbch(ChId(3)).is_some());
-        d.insert(ChId(3), "new".into(), None, false);
+        d.assign_dbch(ChId(3), "new".into());
         d.drop_uncreated_dbch(ChId(3));
         assert_eq!(counts(&d), [2, 1, 1, 0]);
     }

@@ -769,9 +769,11 @@ fn a_sync_get_times_out_waiting_for_the_pending_one() {
 fn a_sync_get_stops_waiting_when_the_channel_disconnects() {
     let p = reentrant(1);
     assign(&p, N, "xxx:n", true);
-    p.chans[N.index()].monitored.store(false, Ordering::Relaxed);
     pend(&p, PvEventType::Get, 0, N);
-    let done = during_wait(&p, PvEventType::Get, |p, _| p.seq_conn_handler(N, None));
+    let binding = p.dynamic.lock().dbch(N).unwrap().binding;
+    let done = during_wait(&p, PvEventType::Get, move |p, _| {
+        p.seq_conn_handler(N, binding, None)
+    });
     let s = ss(&p, 0);
     assert_eq!(s.pv_get_tmo(N, CompType::Sync, 5.0), PvStat::Disconn);
     done.join().unwrap();
@@ -1528,6 +1530,7 @@ fn a_failed_monitor_call_is_a_pv_call_failure() {
         .and_then(|d| d.pvid.clone())
         .unwrap();
     assert_eq!(pvid.destroy(), PvStat::Ok);
+    connect(&p, W, true);
     assert_eq!(s.pv_monitor(W), PvStat::Error);
     assert!(monitored(&s, W));
     assert_eq!(
@@ -1548,7 +1551,7 @@ fn served_db() -> &'static PvDatabase {
                 for name in [
                     "rv:a", "rv:b", "rv:c", "rv:d", "rv:u", "rv:e", "rv:f", "rv:g", "rv:h", "rv:j",
                     "rv:k", "rv:l", "rv:n", "rv:o", "rv:p", "rv:q", "rv:r", "rv:s", "rv:t", "rv:v",
-                    "rv:w",
+                    "rv:w", "rv:x", "rv:y",
                 ] {
                     db.add_record(
                         name,
@@ -1707,6 +1710,44 @@ fn e2e_a_sync_put_ends_when_another_state_set_assigns_its_channel() {
     let (status, waited) = putter.join().unwrap();
     assert_eq!(status, PvStat::Disconn);
     assert!(waited < std::time::Duration::from_secs(30), "{waited:?}");
+}
+
+/// Monitor calls and assigns of one variable in three state sets: every
+/// call is taken, and the last one holds for the pv assigned in the end.
+#[test]
+fn e2e_monitor_calls_beside_each_other_and_an_assign_settle() {
+    for (var_model, names) in [
+        (VarModel::Reentrant, ["rv:x", "rv:x"]),
+        (VarModel::Reentrant, ["rv:x", "rv:y"]),
+        (VarModel::Safe, ["rv:x", "rv:y"]),
+    ] {
+        let p = program_on(table(var_model, 0, 3), served_db());
+        assert_eq!(ss(&p, 2).pv_assign(W, names[0]), PvStat::Ok);
+        std::thread::scope(|scope| {
+            for index in 0..2 {
+                let s = ss(&p, index);
+                scope.spawn(move || {
+                    for _ in 0..500 {
+                        assert_eq!(s.pv_monitor(W), PvStat::Ok);
+                        assert_eq!(s.pv_stop_monitor(W), PvStat::Ok);
+                    }
+                    assert_eq!(s.pv_monitor(W), PvStat::Ok);
+                });
+            }
+            for n in 0..500 {
+                if names[0] != names[1] {
+                    assert_eq!(ss(&p, 2).pv_assign(W, names[n % 2]), PvStat::Ok);
+                }
+            }
+        });
+        let last = names[1];
+        until("the first monitor", || {
+            p.dynamic.lock().got_monitor_count() == 1
+        });
+        let v = p.var().w.get()[0] + 1.0;
+        put_from_another_thread(last, v);
+        until("a later monitor", || p.var().w.get()[0] == v);
+    }
 }
 
 /// `-c`: `seq_connect` does not wait, yet an init reads a served record at

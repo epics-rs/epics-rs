@@ -4264,10 +4264,20 @@ pub(super) mod tests {
             .join()
             .expect("the responder thread")
             .expect("the responder ends at the shutdown");
-        client.set_nonblocking(true).expect("nonblocking requester");
+        // macOS delivers on loopback after the send returned, in order.
+        client
+            .send_to(b"end", (Ipv4Addr::LOCALHOST, reply_port))
+            .expect("the end");
+        client
+            .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("read timeout");
         let mut answered = Vec::new();
         let mut buf = [0u8; 1500];
-        while let Ok((n, _)) = client.recv_from(&mut buf) {
+        loop {
+            let n = client.recv(&mut buf).expect("up to the end");
+            if &buf[..n] == b"end" {
+                break;
+            }
             let (frame, _) = crate::decode::try_parse_frame(&buf[..n]).unwrap().unwrap();
             answered.extend(crate::decode::decode_search_response(&frame).unwrap().cids);
         }

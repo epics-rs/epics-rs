@@ -2,6 +2,7 @@
 //! server says takes [`LAG`] to arrive.
 
 use epics_base_rs::error::eca::ECA_GETFAIL;
+use epics_base_rs::runtime::task::deadline_from_now;
 use epics_ca_rs::protocol::{
     CA_PROTO_CREATE_CHAN, CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH, CA_PROTO_SERVER_DISCONN, CaHeader,
 };
@@ -167,7 +168,7 @@ async fn circuit(near: TcpStream, server: u16, fault: Arc<Fault>) {
     };
     let hear = async {
         while let Some((_, said)) = message(&mut from_server).await {
-            let _ = late.send((Instant::now() + LAG, said));
+            let _ = late.send((deadline_from_now(LAG), said));
         }
     };
     let tell = async {

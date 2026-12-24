@@ -731,7 +731,7 @@ impl Scene {
         r.until("all stopped", |r| state(r, "stopped")).await;
         r.until("the program watching again", |r| state(r, "updateRdbk"))
             .await;
-        // How long it stays open: two of the program's readbacks.
+        // not-a-wait: how long it stays open, two of the program's readbacks.
         task::sleep(Duration::from_millis(250)).await;
         let slowing = r.prog.motors.last().unwrap();
         assert_eq!(r.f(&format!("{slowing}.DMOV")), 0.0, "{}", r.shown());
@@ -776,11 +776,12 @@ impl Scene {
     async fn a_switch_left_and_met_again_counts(self) {
         let (r, mut stops) = self.on_the_switch().await;
         let before = stops.so_far();
+        let open = self.energy(&r, SWITCH - 0.5);
         self.drive(&r, 9.0).await;
-        r.until("the switch open", |r| r.f(&self.first("HLS")) == 0.0)
-            .await;
-        // Two of the program's readbacks.
-        task::sleep(Duration::from_millis(250)).await;
+        r.until("the program's readback off the switch", |r| {
+            r.f(self.prog.e_rdbk) > open
+        })
+        .await;
         self.drive(&r, 14.0).await;
         self.hit_shown(&r, &[self.hit]).await;
         r.rests().await;

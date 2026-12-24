@@ -411,6 +411,57 @@ async fn the_active_flag_does_not_survive_into_the_next_standby_cycle() {
     seq_stop(task);
 }
 
+/// `standby` during `waiting` resumes the wait afterwards; a wait that
+/// `disable` ends is over, so a later standby with no activity runs nothing.
+#[tokio::test]
+async fn a_disabled_wait_is_not_resumed_after_a_later_standby() {
+    let Some(server) = delay_do_ioc().await else {
+        return;
+    };
+    let task = start_delay_do(&server);
+    let reaches = async |state: &str| {
+        assert!(
+            eventually(async || state_of(&server).await == state).await,
+            "{:?}, want {state}",
+            state_of(&server).await
+        );
+    };
+    let enable = format!("{P}{R}:enable");
+    reaches("idle").await;
+    for activity in [false, true] {
+        ca_put(&server, &format!("{P}{R}:delay"), EpicsValue::Double(2.0)).await;
+        put_calc(&server, "activeCalc", 1.0).await;
+        reaches("active").await;
+        put_calc(&server, "activeCalc", 0.0).await;
+        reaches("waiting").await;
+        put_calc(&server, "standbyCalc", 1.0).await;
+        reaches("standby").await;
+        put_calc(&server, "standbyCalc", 0.0).await;
+        reaches("waiting").await;
+        if activity {
+            put_calc(&server, "activeCalc", 1.0).await;
+            reaches("active").await;
+        }
+        ca_put(&server, &enable, EpicsValue::Enum(0)).await;
+        reaches("disable").await;
+        put_calc(&server, "activeCalc", 0.0).await;
+        ca_put(&server, &format!("{P}{R}:delay"), EpicsValue::Double(0.0)).await;
+        ca_put(&server, &enable, EpicsValue::Enum(1)).await;
+        reaches("idle").await;
+        put_calc(&server, "standbyCalc", 1.0).await;
+        reaches("standby").await;
+        put_calc(&server, "standbyCalc", 0.0).await;
+        reaches("idle").await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            server.get("TEST:dd:sink").await.unwrap(),
+            EpicsValue::Double(0.0),
+            "activity {activity}"
+        );
+    }
+    seq_stop(task);
+}
+
 /// `DEBUG_PRINT_HEADER` prints `SNLtaskName` with `%s`; delayDo.st leaves it
 /// unset in C, so `init` now assigns it. The program prints on stdout, so the
 /// case re-runs itself as a child process and reads the line from there.

@@ -165,7 +165,7 @@ use crate::server::tcp::{
     EventTaskControl, LeftWrites, ReadStep, Resume, ServerCaps, SubscriptionDelivery,
     dispatch_message, finish_write, is_peer_disconnect, log_circuit, on_event_add, on_event_cancel,
     on_read, print_forcing_disconnect, report_gate_error, resume_write, run_event_task,
-    serve_write_head, start_reply_owner,
+    serve_write_head, start_reply_owner, table_changes,
 };
 use crate::server::udp::{
     self, Deferred, DeferredSearch, SearchReplyBatch, WaitingPlace, WaitingSearches,
@@ -1626,8 +1626,10 @@ fn handle_client_blocking(
     // change goes unseen.
     let table = ClientTable {
         client: client.clone(),
-        destroyed: db.pv_destroyed_events(),
-        access: epics_base_rs::server::access_security::subscribe_asg_changes(),
+        changes: table_changes(
+            db.pv_destroyed_events(),
+            epics_base_rs::server::access_security::subscribe_asg_changes(),
+        ),
         outbox: outbox.clone(),
         peer,
     };

@@ -13,6 +13,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
+
+use futures_util::StreamExt;
 // These `tokio::io` traits/wrappers are used only by the async accept/read
 // front-end (`handle_client`, `run_circuit_writer`); the shared read helper takes
 // a `tokio::io::AsyncReadExt` bound by full path. Gated to `tokio_backend`,
@@ -2252,30 +2254,14 @@ pub(crate) async fn serve_tcp(
     // accumulated one zombie forwarder per restart cycle, each
     // holding a stale `acf_reload_tx_t` clone.
     {
+        use broadcast::error::RecvError;
         let mut asg_rx = epics_base_rs::server::access_security::subscribe_asg_changes();
         let acf_reload_tx_t = acf_reload_tx.clone();
         accept_tasks.spawn(async move {
-            loop {
-                match asg_rx.recv().await {
-                    Ok(()) => {
-                        let _ = acf_reload_tx_t.send(());
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        // Coalesce lagged events into one re-eval; the
-                        // downstream `oldaccess != access` filter
-                        // makes a single re-eval sufficient.
-                        tracing::debug!(
-                            target: "epics_ca_rs::server::tcp",
-                            lagged = n,
-                            "ASG-change notifier lagged — issuing one coalesced re-eval"
-                        );
-                        let _ = acf_reload_tx_t.send(());
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        std::future::pending().await
-                    }
-                }
+            while !matches!(asg_rx.recv().await, Err(RecvError::Closed)) {
+                let _ = acf_reload_tx_t.send(());
             }
+            std::future::pending().await
         });
     }
 
@@ -2903,7 +2889,7 @@ async fn handle_client<S>(
     stream: S,
     peer: SocketAddr,
     db: Arc<PvDatabase>,
-    mut acf_reload_rx: broadcast::Receiver<()>,
+    acf_reload_rx: broadcast::Receiver<()>,
     tcp_port: u16,
     caps: ServerCaps,
     initial_hostname: Option<String>,
@@ -3028,11 +3014,11 @@ where
     // `break 'client_loop <CaResult>` so control always reaches the
     // teardown, and the captured result, which names the exit for the audit
     // log, is returned only afterwards.
-    // Wake-up for database removals. Subscribed here rather than plumbed in
-    // from the accept loop because this task already owns the `Arc<PvDatabase>`
-    // the sender lives in, so the receiver cannot outlive its sender and the
-    // `Closed` arm below is unreachable while the circuit is up.
-    let mut pv_destroyed_rx = db.pv_destroyed_events();
+    let mut changes = table_changes(db.pv_destroyed_events(), acf_reload_rx);
+    // Set by a walk of the channel table: the next waits until a request was
+    // read or none was there, so changes that come faster than a walk cannot
+    // hold the client off.
+    let mut requests_turn = false;
     // The request a PV postponed, held with everything behind it until the PV
     // signals (pcas `ioBlockedList`). Monitors, replies and the other arms
     // keep running meanwhile, as pcas keeps sending to a blocked client.
@@ -3048,73 +3034,39 @@ where
             };
             // Bound read with inactivity timeout so a fully-silent half-open
             // connection eventually gets cleaned up even if OS keepalive failed.
-            // Race the read against ACF reload notifications so a `reload_acf*()`
-            // call promptly re-pushes CA_PROTO_ACCESS_RIGHTS for every open
-            // channel — RSRV's `sendAllUpdateAS` analog.
             let read = tokio::select! {
                 biased;
-                reload = acf_reload_rx.recv() => {
-                    match reload {
-                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            // Lagged is fine — even one missed notification still
-                            // means "rules changed", so we always recompute. A
-                            // re-push failure must still pass through teardown.
-                            if let Err(e) = reeval_access_rights(&mut state, &outbox) {
-                                break 'client_loop Err(e);
-                            }
-                            // reeval pushed the ACCESS_RIGHTS / denial frames into
-                            // the outbox; drain them to the socket now so the
-                            // re-evaluation reaches the client promptly (RSRV
-                            // flushes these immediately).
-                            if let Err(e) = writer.flushed(&outbox).await {
-                                if is_peer_disconnect(e.kind()) {
-                                    break 'client_loop Ok(CircuitEnd::PeerClosed);
-                                }
-                                break 'client_loop Err(e.into());
-                            }
-                            continue;
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            // Sender dropped — the server is going away.
-                            break 'client_loop Ok(CircuitEnd::ServerGone);
-                        }
+                // Raced against the socket read: an idle client learns of a
+                // withdrawn right (RSRV's `sendAllUpdateAS`), or that its PV
+                // left the database (CAS `casPV` destruction, which ca-gateway
+                // drives with `delete vc` on upstream death,
+                // `gatePv.cc:600-601`), without first sending a frame.
+                wake = changes.next(), if !requests_turn => {
+                    let Some(TableWake { destroyed, access }) = wake else {
+                        // Sender dropped — the server is going away.
+                        break 'client_loop Ok(CircuitEnd::ServerGone);
+                    };
+                    requests_turn = true;
+                    if destroyed {
+                        sweep_destroyed_channels(
+                            &mut state,
+                            peer,
+                            conn_events.as_ref(),
+                            &outbox,
+                            &conn_reactor,
+                        );
                     }
-                }
-                // A PV or record left the database. Retire every channel on
-                // this circuit that served it — CAS `casPV` destruction, which
-                // ca-gateway drives with `delete vc` on upstream death
-                // (`gatePv.cc:600-601`). Raced against the socket read for the
-                // same reason the ACF arm is: an idle `camonitor` must learn of
-                // the disconnect without first sending us a frame.
-                destroyed = pv_destroyed_rx.recv() => {
-                    match destroyed {
-                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            // Lagged is harmless: one missed wake still means
-                            // "re-check what you serve", and the sweep tests
-                            // every channel, not a name the message carried.
-                            if sweep_destroyed_channels(
-                                &mut state,
-                                peer,
-                                conn_events.as_ref(),
-                                &outbox,
-                                &conn_reactor,
-                            ) > 0
-                            {
-                                if let Err(e) = writer.flushed(&outbox).await {
-                                    if is_peer_disconnect(e.kind()) {
-                                        break 'client_loop Ok(CircuitEnd::PeerClosed);
-                                    }
-                                    break 'client_loop Err(e.into());
-                                }
-                            }
-                            continue;
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            // Unreachable while this task holds `db`; treat it
-                            // the way the ACF arm treats a dropped sender.
-                            break 'client_loop Ok(CircuitEnd::ServerGone);
-                        }
+                    // A re-push failure must still pass through teardown.
+                    if access && let Err(e) = reeval_access_rights(&mut state, &outbox) {
+                        break 'client_loop Err(e);
                     }
+                    if let Err(e) = writer.flushed(&outbox).await {
+                        if is_peer_disconnect(e.kind()) {
+                            break 'client_loop Ok(CircuitEnd::PeerClosed);
+                        }
+                        break 'client_loop Err(e.into());
+                    }
+                    continue;
                 }
                 // A parked GET's fetch settled. Ahead of the socket read, so a
                 // client that keeps sending cannot hold its own replies back.
@@ -3186,8 +3138,14 @@ where
                     }
                     break 'client_loop Err(e.into());
                 }
+                // Pending until the runtime has looked at the sockets once.
+                () = tokio::task::yield_now(), if requests_turn => {
+                    requests_turn = false;
+                    continue;
+                }
             };
             if let Some(n) = read {
+                requests_turn = false;
                 if n == 0 {
                     break 'client_loop Ok(CircuitEnd::PeerClosed);
                 }
@@ -3493,8 +3451,6 @@ fn destroy_channel(
 /// a channel it keeps alive, so the client's monitor STOPS and `camonitor`
 /// reports the disconnect instead of latching the last value at NO_ALARM.
 ///
-/// Returns the number of channels retired.
-///
 /// `tokio_backend`-only, so the docs that mention it — `server_disconn_frame`'s
 /// below — name it in a code span: those items are compiled on every target and
 /// an intra-doc link to this one resolves in no embedded configuration.
@@ -3505,16 +3461,14 @@ fn sweep_destroyed_channels(
     conn_events: Option<&broadcast::Sender<ServerConnectionEvent>>,
     writer: &Outbox,
     reactor: &epics_base_rs::runtime::task::Reactor,
-) -> usize {
+) {
     let retired = retire_destroyed_channels(state, peer, conn_events);
     if !retired.is_empty() {
         state.start_circuit_monitors(writer, reactor);
     }
-    let count = retired.len();
     for channel in retired {
         channel.post(&state.event_user);
     }
-    count
 }
 
 /// A channel the database destroyed, as its driver retires it: its client
@@ -6598,63 +6552,73 @@ enum EventStep {
     /// `eventsRemaining`. Not boxed: a step lives on this task's stack for
     /// one turn, and a box is one allocation per delivered event.
     Delivered(bool),
-    /// The database destroyed something since the last sweep.
-    Destroyed,
-    /// Access security changed since the last re-evaluation.
-    AccessChanged,
+    /// The channel table is due a walk.
+    Walk(TableWake),
     /// A control message (`None` = the dispatch thread dropped the sender).
     Control(Option<EventTaskControl>),
     /// A reply posted to the circuit is due, left in the slot.
     Reply,
 }
 
-/// Await the next entry on the circuit's queue and the control channel, in
-/// one `select`. C's `event_task` blocks on one semaphore per `event_user`;
-/// here the control channel also lets the dispatch thread ask for a sweep and
-/// signal shutdown. Every arm is cancel-safe, so
-/// the losing futures are simply dropped and rebuilt next cycle.
+/// Resolves with the event thread's next step, in this order: a sweep the
+/// dispatch thread waits for, a walk of the channel table, the circuit's oldest
+/// entry or reply, the end of the circuit. A walk waits for the `turn` of what
+/// was queued at the end of the walk before it. So however fast rights change,
+/// each walk is followed by one pass over the queues, as C's `event_task` runs
+/// its extra labor (`sendAllUpdateAS`) once ahead of each pass of `event_read`
+/// (`dbEvent.c:1051`, `:1059`), and a backlog of updates does not hold a rights
+/// notice back. Cancel-safe.
 async fn next_event_step(
     events: &epics_base_rs::server::event_queue::EventUser,
     table: &mut impl ChannelTable,
+    turn: &mut Option<epics_base_rs::server::event_queue::QueueTurn>,
     control: &mut tokio::sync::mpsc::UnboundedReceiver<EventTaskControl>,
     slot: &mut Option<epics_base_rs::server::event_queue::CircuitEvent>,
 ) -> EventStep {
     use epics_base_rs::server::event_queue::CircuitEvent;
-    use futures_util::future::{Either, select};
+    use std::task::Poll;
 
     // C `event_read`: the circuit's oldest entry, whichever monitor it is for,
     // framed from its slot's context. An ended monitor needs nothing here: its
     // channel owns its reader, and drops it when it cancels or retires it.
-    let readers = std::future::poll_fn(|cx| {
-        loop {
-            std::task::ready!(events.poll_next_into(cx, slot));
+    let mut oldest = |cx: &mut std::task::Context<'_>| {
+        while events.poll_next_into(cx, slot).is_ready() {
             match slot {
                 Some(CircuitEvent::Event { remaining, .. }) => {
-                    return std::task::Poll::Ready(EventStep::Delivered(*remaining));
+                    return Poll::Ready(EventStep::Delivered(*remaining));
                 }
-                Some(CircuitEvent::Reply { .. }) => {
-                    return std::task::Poll::Ready(EventStep::Reply);
-                }
+                Some(CircuitEvent::Reply { .. }) => return Poll::Ready(EventStep::Reply),
                 Some(CircuitEvent::Ended(_)) => *slot = None,
                 None => unreachable!("a ready poll fills the slot"),
             }
         }
-    });
-    let woke = table.wake();
-    let ctrl = control.recv();
-    tokio::pin!(readers, woke, ctrl);
-
-    // C `event_task` runs its extra labor, which sends an access change's
-    // `CA_PROTO_ACCESS_RIGHTS`, before `event_read` (`dbEvent.c:1051`,
-    // `:1059`): a backlog of updates must not hold the notice back.
-    match select(select(woke, readers), ctrl).await {
-        Either::Left((Either::Left((TableWake::Destroyed, _)), _ctrl)) => EventStep::Destroyed,
-        Either::Left((Either::Left((TableWake::AccessChanged, _)), _ctrl)) => {
-            EventStep::AccessChanged
-        }
-        Either::Left((Either::Right((step, _woke)), _ctrl)) => step,
-        Either::Right((ctrl_msg, _)) => EventStep::Control(ctrl_msg),
+        Poll::Pending
+    };
+    let turn_over = turn.as_ref().is_none_or(|turn| events.turn_over(turn));
+    if turn_over {
+        *turn = None;
     }
+    let mut wake = std::pin::pin!(table.wake());
+    std::future::poll_fn(|cx| {
+        let leaving = match control.poll_recv(cx) {
+            Poll::Ready(Some(message)) => return Poll::Ready(EventStep::Control(Some(message))),
+            Poll::Ready(None) => true,
+            Poll::Pending => false,
+        };
+        if turn_over
+            && !leaving
+            && let Poll::Ready(wake) = wake.as_mut().poll(cx)
+        {
+            return Poll::Ready(EventStep::Walk(wake));
+        }
+        match oldest(cx) {
+            Poll::Pending if leaving => Poll::Ready(EventStep::Control(None)),
+            // What is left of the turn is withheld by EVENTS_OFF.
+            Poll::Pending if !turn_over => wake.as_mut().poll(cx).map(EventStep::Walk),
+            step => step,
+        }
+    })
+    .await
 }
 
 /// [`run_event_task`]'s hold on the circuit's channel table, for the blocking
@@ -6675,7 +6639,7 @@ async fn next_event_step(
 /// event task sends its `CA_PROTO_ACCESS_RIGHTS` (`rsrv_extra_labor`,
 /// `camessage.c:1039-1107`, `:1471-1477`).
 pub(crate) trait ChannelTable {
-    /// Resolves with the next reason to take the table.
+    /// Resolves once there is reason to walk the table. Cancel-safe.
     async fn wake(&mut self) -> TableWake;
     /// With the table held, retire every channel whose target is destroyed
     /// ([`retire_destroyed_channels`]) and hand them to `post` before
@@ -6687,46 +6651,73 @@ pub(crate) trait ChannelTable {
     async fn reevaluate_access(&mut self) -> bool;
 }
 
-/// What [`ChannelTable::wake`] resolved to.
-pub(crate) enum TableWake {
-    /// The database has destroyed something since it last did.
-    Destroyed,
-    /// Access security changed since it last did.
-    AccessChanged,
+/// Why a circuit's channel table is walked.
+pub(crate) struct TableWake {
+    /// The database destroyed something since the last walk for this.
+    destroyed: bool,
+    /// Access security changed since the last walk for this.
+    access: bool,
+}
+
+/// The changes that make a circuit walk its channel table, as a state: one
+/// item answers every change told before it, of either kind, and one told
+/// during the walk makes the next. Ends when a teller is gone. Every request
+/// and every update of the circuit asks this stream first, and `SelectAll`
+/// looks into it only once it was woken.
+pub(crate) type TableChanges =
+    futures_util::stream::SelectAll<futures_util::stream::BoxStream<'static, TableWake>>;
+
+/// `destroyed` is
+/// [`PvDatabase::pv_destroyed_events`](epics_base_rs::server::database::PvDatabase::pv_destroyed_events),
+/// `access` is
+/// [`subscribe_asg_changes`](epics_base_rs::server::access_security::subscribe_asg_changes)
+/// or what a server forwards of it.
+pub(crate) fn table_changes(
+    destroyed: broadcast::Receiver<()>,
+    access: broadcast::Receiver<()>,
+) -> TableChanges {
+    fn take_all(changes: &mut broadcast::Receiver<()>) -> bool {
+        let told = !changes.is_empty();
+        if told {
+            *changes = changes.resubscribe();
+        }
+        told
+    }
+    let changes = futures_util::stream::unfold(
+        (destroyed, access),
+        |(mut destroyed, mut access)| async move {
+            let (told, mut wake) = tokio::select! {
+                biased;
+                told = access.recv() => (told, TableWake { destroyed: false, access: true }),
+                told = destroyed.recv() => (told, TableWake { destroyed: true, access: false }),
+            };
+            if let Err(broadcast::error::RecvError::Closed) = told {
+                return None;
+            }
+            wake.destroyed |= take_all(&mut destroyed);
+            wake.access |= take_all(&mut access);
+            Some((wake, (destroyed, access)))
+        },
+    );
+    futures_util::stream::select_all([changes.boxed()])
 }
 
 /// The blocking driver's [`ChannelTable`]: the client lock, and the wake-ups
 /// that send the event thread to it.
 pub(crate) struct ClientTable {
     pub(crate) client: Arc<tokio::sync::Mutex<ClientState>>,
-    /// [`PvDatabase::pv_destroyed_events`](epics_base_rs::server::database::PvDatabase::pv_destroyed_events).
-    pub(crate) destroyed: broadcast::Receiver<()>,
-    /// [`subscribe_asg_changes`](epics_base_rs::server::access_security::subscribe_asg_changes).
-    pub(crate) access: broadcast::Receiver<()>,
+    pub(crate) changes: TableChanges,
     /// The client's outbox, which `reevaluate_access` stages into.
     pub(crate) outbox: Outbox,
     pub(crate) peer: SocketAddr,
 }
 
-/// A missed wake still means "re-check what you serve". Neither sender is
-/// dropped while the event thread runs: the client holds the database, and
-/// the access-change sender is a process static.
-async fn next_wake(rx: &mut broadcast::Receiver<()>) {
-    match rx.recv().await {
-        Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-        Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
-    }
-}
-
 impl ChannelTable for ClientTable {
     async fn wake(&mut self) -> TableWake {
-        use futures_util::future::{Either, select};
-        let destroyed = next_wake(&mut self.destroyed);
-        let access = next_wake(&mut self.access);
-        tokio::pin!(destroyed, access);
-        match select(destroyed, access).await {
-            Either::Left(_) => TableWake::Destroyed,
-            Either::Right(_) => TableWake::AccessChanged,
+        match self.changes.next().await {
+            Some(wake) => wake,
+            // The circuit's end is told on the control channel.
+            None => std::future::pending().await,
         }
     }
 
@@ -6774,7 +6765,10 @@ impl DestroyedCids {
 impl ChannelTable for DestroyedCids {
     async fn wake(&mut self) -> TableWake {
         self.1.notified().await;
-        TableWake::Destroyed
+        TableWake {
+            destroyed: true,
+            access: false,
+        }
     }
     async fn retire(&mut self, post: impl FnOnce(Vec<RetiredChannel>)) {
         let destroyed = std::mem::take(&mut *self.0.lock().unwrap());
@@ -6939,6 +6933,7 @@ pub(crate) async fn run_event_task(
     // The circuit's oldest entry, moved here from its ring slot once and
     // framed in place; emptied before the next poll.
     let mut slot = None;
+    let mut turn = None;
     let _closed = CloseReplies(&events);
     loop {
         // C `read_reply` sends a delivered frame only `if (!eventsRemaining)`
@@ -6946,7 +6941,7 @@ pub(crate) async fn run_event_task(
         // arms stage go out when the task is about to wait, never per frame
         // and never on a timer.
         let step = {
-            let next = next_event_step(&events, &mut table, &mut control, &mut slot);
+            let next = next_event_step(&events, &mut table, &mut turn, &mut control, &mut slot);
             let mut next = std::pin::pin!(next);
             std::future::poll_fn(|cx| match next.as_mut().poll(cx) {
                 std::task::Poll::Pending => match sink.0.send() {
@@ -6965,13 +6960,16 @@ pub(crate) async fn run_event_task(
                 retire_destroyed(&mut table, &mut control, &events).await;
                 let _ = ack.send(());
             }
-            EventStep::Destroyed => {
-                retire_destroyed(&mut table, &mut control, &events).await;
-            }
-            EventStep::AccessChanged => {
-                if !table.reevaluate_access().await {
+            EventStep::Walk(TableWake { destroyed, access }) => {
+                if destroyed {
+                    retire_destroyed(&mut table, &mut control, &events).await;
+                }
+                // C `rsrv_extra_labor` sends what it framed itself
+                // (`cas_send_bs_msg`): the task may not wait for a long time.
+                if access && (!table.reevaluate_access().await || sink.0.send().is_err()) {
                     break;
                 }
+                turn = Some(events.turn());
             }
             EventStep::Delivered(remaining) => {
                 use epics_base_rs::server::event_queue::CircuitEvent;
@@ -15624,7 +15622,7 @@ mod destroyed_channel_teardown_tests {
     /// closed ACF broadcast as "the server is going away" and ends the
     /// circuit, so a helper that let it fall out of scope would close every
     /// connection before the first frame.
-    fn spawn_server(
+    pub(super) fn spawn_server(
         db: Arc<PvDatabase>,
         peer: SocketAddr,
     ) -> (
@@ -17593,18 +17591,18 @@ mod destroyed_channel_teardown_tests {
     async fn r3_probe_staged_frames_reach_the_wire_when_the_control_sender_drops() {
         use epics_base_rs::server::event_queue::EventUser;
 
-        // The retirement and the sender's drop are both pending before the
-        // task first runs, so it stages the retirement and then sees `None`.
-        let destroyed = DestroyedCids::default();
-        destroyed.destroy(7);
+        // The reply and the sender's drop are both pending before the task
+        // first runs, so it stages the reply and then sees `None`.
+        let events = Arc::new(EventUser::new());
+        events.post_reply(super::server_disconn_frame(7), None);
         let (ctl_tx, ctl_rx) = tokio::sync::mpsc::unbounded_channel::<EventTaskControl>();
         drop(ctl_tx);
 
         let (op_tx, mut op_rx) = tokio::sync::mpsc::unbounded_channel();
         run_event_task(
-            Arc::new(EventUser::new()),
+            events,
             ctl_rx,
-            destroyed,
+            DestroyedCids::default(),
             Record(op_tx),
             crate::server::tcp::CircuitMinor::new(crate::protocol::CA_MINOR_VERSION),
         )
@@ -20610,18 +20608,7 @@ mod access_change_tests {
         use std::future::Future;
         let db = Arc::new(PvDatabase::new());
         let (acf, mut state, outbox, mut drain, sid) = open(&db).await;
-        let mut add = CaHeader::new(CA_PROTO_EVENT_ADD);
-        add.data_type = DBR_DOUBLE;
-        add.count = 1;
-        add.cid = sid;
-        add.available = 0xAB;
-        let mut mon_info = vec![0u8; 16];
-        mon_info[12..14].copy_from_slice(&5u16.to_be_bytes());
-        let Ok(SubscriptionOutcome::Installed { .. }) =
-            register_subscription(&add, &mon_info, &mut state, &outbox)
-        else {
-            panic!("EVENT_ADD refused");
-        };
+        monitor(&mut state, &outbox, sid);
         // The initial value, then two updates.
         let pv = db.find_pv("AR:LIVE").unwrap();
         pv.set(EpicsValue::Double(2.0))
@@ -20637,8 +20624,7 @@ mod access_change_tests {
         let sink = Shared(outbox.clone());
         let table = ClientTable {
             client: Arc::new(tokio::sync::Mutex::new(state)),
-            destroyed: db.pv_destroyed_events(),
-            access,
+            changes: table_changes(db.pv_destroyed_events(), access),
             outbox,
             peer: PEER.parse().unwrap(),
         };
@@ -20667,6 +20653,405 @@ mod access_change_tests {
         );
         drop(task_tx);
         task.await;
+    }
+
+    /// Makes the write right of simple PV `name` turn over at each look, so
+    /// that every walk of a circuit's channel table sends one
+    /// `CA_PROTO_ACCESS_RIGHTS`: no write at the first, write at the second.
+    /// `at_walk` runs in the walk it is given the number of. Returns the walks
+    /// so far.
+    fn turn_over_at_each_walk(
+        db: &PvDatabase,
+        name: &str,
+        at_walk: impl Fn(usize) + Send + Sync + 'static,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        let walks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = walks.clone();
+        db.find_pv(name)
+            .unwrap()
+            .set_access_hook(Arc::new(move |_, _| {
+                let walk = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                at_walk(walk);
+                epics_base_rs::server::pv::AccessDecision {
+                    read: true,
+                    write: walk.is_multiple_of(2),
+                }
+            }));
+        walks
+    }
+
+    /// Opens a channel on a new simple PV `name`, its replies drained.
+    async fn open_another(
+        state: &mut ClientState,
+        db: &Arc<PvDatabase>,
+        outbox: &Outbox,
+        drain: &mut crate::server::outbox::OutboxDrain,
+        name: &str,
+    ) {
+        db.add_pv(name, EpicsValue::Double(0.0)).await.unwrap();
+        let payload = pad_string(name);
+        let mut create = CaHeader::new(CA_PROTO_CREATE_CHAN);
+        create.cid = 0x5678;
+        create.available = CA_MINOR_VERSION as u32;
+        create.postsize = payload.len() as u16;
+        dispatch(state, db, outbox, create, &payload).await;
+        let _ = frames(drain);
+    }
+
+    fn monitor(state: &mut ClientState, outbox: &Outbox, sid: u32) {
+        let mut add = CaHeader::new(CA_PROTO_EVENT_ADD);
+        add.data_type = DBR_DOUBLE;
+        add.count = 1;
+        add.cid = sid;
+        add.available = 0xAB;
+        let mut mon_info = vec![0u8; 16];
+        mon_info[12..14].copy_from_slice(&5u16.to_be_bytes());
+        assert!(matches!(
+            register_subscription(&add, &mon_info, state, outbox),
+            Ok(SubscriptionOutcome::Installed { .. })
+        ));
+    }
+
+    /// Runs the event thread of `state`'s circuit until it waits, and returns
+    /// the commands it sent.
+    fn event_thread_sends(
+        db: &Arc<PvDatabase>,
+        state: ClientState,
+        access: broadcast::Receiver<()>,
+        sink: impl EventSink,
+        outbox: Outbox,
+        drain: &mut crate::server::outbox::OutboxDrain,
+    ) -> Vec<u16> {
+        use std::future::Future;
+        let events = state.event_user();
+        let table = ClientTable {
+            client: Arc::new(tokio::sync::Mutex::new(state)),
+            changes: table_changes(db.pv_destroyed_events(), access),
+            outbox,
+            peer: PEER.parse().unwrap(),
+        };
+        let (_task_tx, task_rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = std::pin::pin!(tokio::task::unconstrained(run_event_task(
+            events,
+            task_rx,
+            table,
+            sink,
+            CircuitMinor::new(CA_MINOR_VERSION),
+        )));
+        let waits = task
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .is_pending();
+        let sent = frames(drain)
+            .iter()
+            .map(|frame| u16::from_be_bytes([frame[0], frame[1]]))
+            .collect();
+        assert!(waits, "the event thread ended after {sent:?}");
+        sent
+    }
+
+    /// Rights that change during each walk of the channel table leave the
+    /// event thread its queue between two walks.
+    // RTEMS-EXEC-MODEL-ALLOW(5): all five run and pass under
+    // `EPICS_RS_BUILD_EXEC_BACKEND=thread`.
+    #[tokio::test]
+    async fn rights_that_keep_changing_leave_the_event_thread_its_queue() {
+        let db = Arc::new(PvDatabase::new());
+        let (_acf, mut state, outbox, mut drain, sid) = open(&db).await;
+        open_another(&mut state, &db, &outbox, &mut drain, "AR:MOVES").await;
+        monitor(&mut state, &outbox, sid);
+        db.find_pv("AR:LIVE")
+            .unwrap()
+            .set(EpicsValue::Double(2.0))
+            .expect("a value of the PV's type");
+
+        let (access_tx, access) = broadcast::channel(4);
+        access_tx.send(()).unwrap();
+        turn_over_at_each_walk(&db, "AR:MOVES", move |walk| {
+            if walk < 4 {
+                access_tx.send(()).unwrap();
+            }
+        });
+        let sink = Shared(outbox.clone());
+        assert_eq!(
+            event_thread_sends(&db, state, access, sink, outbox, &mut drain),
+            [
+                CA_PROTO_ACCESS_RIGHTS,
+                CA_PROTO_EVENT_ADD,
+                CA_PROTO_EVENT_ADD,
+                CA_PROTO_ACCESS_RIGHTS,
+                CA_PROTO_ACCESS_RIGHTS,
+                CA_PROTO_ACCESS_RIGHTS,
+            ],
+        );
+    }
+
+    /// Updates posted as fast as they are framed do not hold back a rights
+    /// change that waits for the queue's turn.
+    #[tokio::test]
+    async fn updates_that_keep_coming_leave_the_event_thread_its_walks() {
+        struct Posting(Shared, Arc<PvDatabase>, usize);
+        impl EventSink for Posting {
+            fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
+                if frame[..2] == CA_PROTO_EVENT_ADD.to_be_bytes() && self.2 > 0 {
+                    self.2 -= 1;
+                    self.1
+                        .find_pv("AR:LIVE")
+                        .unwrap()
+                        .set(EpicsValue::Double(self.2 as f64))
+                        .expect("a value of the PV's type");
+                }
+                self.0.stage(frame)
+            }
+            fn send(&mut self) -> std::io::Result<()> {
+                self.0.send()
+            }
+        }
+        let db = Arc::new(PvDatabase::new());
+        let (_acf, mut state, outbox, mut drain, sid) = open(&db).await;
+        open_another(&mut state, &db, &outbox, &mut drain, "AR:MOVES").await;
+        monitor(&mut state, &outbox, sid);
+
+        let (access_tx, access) = broadcast::channel(4);
+        access_tx.send(()).unwrap();
+        turn_over_at_each_walk(&db, "AR:MOVES", move |walk| {
+            if walk < 2 {
+                access_tx.send(()).unwrap();
+            }
+        });
+        let sink = Posting(Shared(outbox.clone()), db.clone(), 20);
+        let sent = event_thread_sends(&db, state, access, sink, outbox, &mut drain);
+        assert_eq!(
+            sent[..3],
+            [
+                CA_PROTO_ACCESS_RIGHTS,
+                CA_PROTO_EVENT_ADD,
+                CA_PROTO_ACCESS_RIGHTS
+            ],
+            "{sent:?}"
+        );
+        assert_eq!(sent.len(), 23, "{sent:?}");
+    }
+
+    /// A rights change that waits for the queue's turn is no answer owed: a
+    /// put answered meanwhile is sent at once.
+    #[tokio::test]
+    async fn a_put_is_answered_ahead_of_the_turn_a_walk_waits_for() {
+        struct Answering {
+            sink: Shared,
+            events: Arc<epics_base_rs::server::event_queue::EventUser>,
+            answer: Option<CaHeader>,
+        }
+        impl EventSink for Answering {
+            fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
+                if frame[..2] == CA_PROTO_EVENT_ADD.to_be_bytes()
+                    && let Some(answer) = self.answer.take()
+                {
+                    PutAnswers {
+                        writer: &self.sink.0,
+                        events: &self.events,
+                    }
+                    .push(answer.to_bytes().to_vec());
+                }
+                self.sink.stage(frame)
+            }
+            fn send(&mut self) -> std::io::Result<()> {
+                self.sink.send()
+            }
+        }
+        let db = Arc::new(PvDatabase::new());
+        let (_acf, mut state, outbox, mut drain, sid) = open(&db).await;
+        open_another(&mut state, &db, &outbox, &mut drain, "AR:MOVES").await;
+        monitor(&mut state, &outbox, sid);
+        db.find_pv("AR:LIVE")
+            .unwrap()
+            .set(EpicsValue::Double(2.0))
+            .expect("a value of the PV's type");
+
+        let (access_tx, access) = broadcast::channel(4);
+        access_tx.send(()).unwrap();
+        turn_over_at_each_walk(&db, "AR:MOVES", move |walk| {
+            if walk < 2 {
+                access_tx.send(()).unwrap();
+            }
+        });
+        let sink = Answering {
+            sink: Shared(outbox.clone()),
+            events: state.event_user(),
+            answer: Some(CaHeader::new(CA_PROTO_WRITE_NOTIFY)),
+        };
+        assert_eq!(
+            event_thread_sends(&db, state, access, sink, outbox, &mut drain),
+            [
+                CA_PROTO_ACCESS_RIGHTS,
+                CA_PROTO_WRITE_NOTIFY,
+                CA_PROTO_EVENT_ADD,
+                CA_PROTO_EVENT_ADD,
+                CA_PROTO_ACCESS_RIGHTS,
+            ],
+        );
+    }
+
+    /// Rights that change during each walk do not hold back the
+    /// `CA_PROTO_SERVER_DISCONN` of a PV that went.
+    #[tokio::test]
+    async fn rights_that_keep_changing_do_not_hide_a_destroyed_pv() {
+        use futures_util::FutureExt;
+        let db = Arc::new(PvDatabase::new());
+        let (_acf, mut state, outbox, mut drain, _) = open(&db).await;
+        open_another(&mut state, &db, &outbox, &mut drain, "AR:MOVES").await;
+
+        let (access_tx, access) = broadcast::channel(4);
+        access_tx.send(()).unwrap();
+        let of = db.clone();
+        turn_over_at_each_walk(&db, "AR:MOVES", move |walk| {
+            if walk == 2 {
+                of.remove_simple_pv("AR:LIVE")
+                    .now_or_never()
+                    .expect("nothing to wait for")
+                    .expect("was there");
+            }
+            if walk < 4 {
+                access_tx.send(()).unwrap();
+            }
+        });
+        let sink = Shared(outbox.clone());
+        assert_eq!(
+            event_thread_sends(&db, state, access, sink, outbox, &mut drain),
+            [
+                CA_PROTO_ACCESS_RIGHTS,
+                CA_PROTO_ACCESS_RIGHTS,
+                CA_PROTO_ACCESS_RIGHTS,
+                CA_PROTO_SERVER_DISCONN,
+                CA_PROTO_ACCESS_RIGHTS,
+            ],
+        );
+    }
+
+    /// One wake answers all that was told before it, more than the channel
+    /// holds too, and none of what is told after it.
+    #[tokio::test]
+    async fn a_wake_takes_every_change_told_before_it() {
+        use futures_util::FutureExt;
+        for (destroyed, access) in [(1, 0), (0, 1), (1, 1), (3, 0), (0, 9), (9, 9)] {
+            let (destroyed_tx, destroyed_rx) = broadcast::channel(4);
+            let (access_tx, access_rx) = broadcast::channel(4);
+            let mut changes = table_changes(destroyed_rx, access_rx);
+            let mut next = || {
+                let wake = changes.next().now_or_never()?.expect("both tellers live");
+                Some((wake.destroyed, wake.access))
+            };
+            assert_eq!(next(), None);
+            for _ in 0..destroyed {
+                destroyed_tx.send(()).unwrap();
+            }
+            for _ in 0..access {
+                access_tx.send(()).unwrap();
+            }
+            assert_eq!(
+                next(),
+                Some((destroyed > 0, access > 0)),
+                "{destroyed} {access}"
+            );
+            assert_eq!(next(), None, "{destroyed} {access}");
+            access_tx.send(()).unwrap();
+            assert_eq!(next(), Some((false, true)), "{destroyed} {access}");
+        }
+        let (tell, told) = broadcast::channel(4);
+        let mut changes = table_changes(tell.subscribe(), told);
+        drop(tell);
+        assert!(changes.next().await.is_none());
+    }
+
+    /// Rights that change during each walk of the channel table leave the
+    /// client a request between two walks, ten that wait make one walk, and
+    /// the last is answered.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn rights_that_keep_changing_leave_the_client_its_requests() {
+        use super::destroyed_channel_teardown_tests::spawn_server;
+        use super::non_graceful_disconnect_teardown_tests::{
+            create_chan_frame, read_create_chan_sid, version_frame,
+        };
+        use fact_budget::FACT_BUDGET;
+        use futures_util::FutureExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn next_frame(client: &mut tokio::io::DuplexStream) -> (u16, u32) {
+            let mut header = [0u8; CaHeader::SIZE];
+            tokio::time::timeout(FACT_BUDGET, client.read_exact(&mut header))
+                .await
+                .expect("a frame")
+                .expect("the circuit is up");
+            let mut payload = vec![0u8; u16::from_be_bytes([header[2], header[3]]) as usize];
+            client.read_exact(&mut payload).await.unwrap();
+            (
+                u16::from_be_bytes([header[0], header[1]]),
+                word(&header, 12),
+            )
+        }
+
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("AR:LIVE", EpicsValue::Double(1.5)).await.unwrap();
+        db.add_pv("AR:MOVES", EpicsValue::Double(1.5))
+            .await
+            .unwrap();
+        let (mut client, _events, access_tx, server) =
+            spawn_server(db.clone(), PEER.parse().unwrap());
+        client.write_all(&version_frame()).await.unwrap();
+        client
+            .write_all(&create_chan_frame(1, "AR:LIVE"))
+            .await
+            .unwrap();
+        let sid = read_create_chan_sid(&mut client, FACT_BUDGET).await;
+        client
+            .write_all(&create_chan_frame(2, "AR:MOVES"))
+            .await
+            .unwrap();
+        read_create_chan_sid(&mut client, FACT_BUDGET).await;
+
+        let of = db.clone();
+        let tell = access_tx.clone();
+        let walks = turn_over_at_each_walk(&db, "AR:MOVES", move |walk| {
+            if walk == 3 {
+                of.remove_simple_pv("AR:LIVE")
+                    .now_or_never()
+                    .expect("nothing to wait for")
+                    .expect("was there");
+            }
+            if walk < 5 {
+                tell.send(()).unwrap();
+            }
+        });
+        let mut read = CaHeader::new(CA_PROTO_READ_NOTIFY);
+        read.data_type = DBR_DOUBLE;
+        read.count = 1;
+        read.cid = sid;
+        read.available = 7;
+        // The server runs once this test waits.
+        for _ in 0..10 {
+            access_tx.send(()).unwrap();
+        }
+        client.write_all(&read.to_bytes()).await.unwrap();
+        let mut sent = Vec::new();
+        while sent.len() < 7 {
+            sent.push(next_frame(&mut client).await);
+        }
+        // Sent by the circuit's deliverer, a task of its own.
+        let gone = sent.iter().position(|&f| f == (CA_PROTO_SERVER_DISCONN, 0));
+        sent.remove(gone.unwrap_or_else(|| panic!("the PV that went is told: {sent:?}")));
+        assert_eq!(
+            sent,
+            [
+                (CA_PROTO_ACCESS_RIGHTS, 1),
+                (CA_PROTO_READ_NOTIFY, 7),
+                (CA_PROTO_ACCESS_RIGHTS, 3),
+                (CA_PROTO_ACCESS_RIGHTS, 1),
+                (CA_PROTO_ACCESS_RIGHTS, 3),
+                (CA_PROTO_ACCESS_RIGHTS, 1),
+            ]
+        );
+        assert_eq!(walks.load(Ordering::SeqCst), 5);
+        server.abort();
     }
 
     /// A put to a record's `special(SPC_NOMOD)` field under a read-write ACF

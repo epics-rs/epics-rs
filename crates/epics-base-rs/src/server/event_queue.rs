@@ -1346,6 +1346,8 @@ struct QueChain {
     /// C `putNotifyQue`, the extra labor `event_task` runs: frames owed to
     /// the circuit in the order they were posted.
     replies: std::collections::VecDeque<OwedReply>,
+    /// How many of `replies` have been taken.
+    replies_taken: u64,
     /// The consumer has taken a reply and not come back for its next event:
     /// the frame may not be staged for the wire yet.
     staging: bool,
@@ -1358,10 +1360,19 @@ struct QueChain {
 struct OwedReply {
     frame: Vec<u8>,
     hold: Option<ReplyHold>,
-    /// Per queue that held entries at the post: its place in the chain, and
-    /// the [`QueInner::taken`] count at which the last of them has left.
-    /// Queues never leave the chain, so the place stays valid.
-    ahead: Vec<(usize, u64)>,
+    ahead: EntriesAhead,
+}
+
+/// Per queue that held entries at one moment: its place in the chain, and the
+/// [`QueInner::taken`] count at which the last of them has left. Queues never
+/// leave the chain, so the place stays valid.
+type EntriesAhead = Vec<(usize, u64)>;
+
+/// What a circuit had queued when [`EventUser::turn`] was called.
+pub struct QueueTurn {
+    entries: EntriesAhead,
+    /// The [`QueChain::replies_taken`] count at which its last reply has left.
+    replies: u64,
 }
 
 impl OwedReply {
@@ -1376,18 +1387,33 @@ impl OwedReply {
 impl QueChain {
     fn take_reply(&mut self) -> Option<CircuitEvent> {
         let reply = self.replies.pop_front()?;
+        self.replies_taken += 1;
         self.staging = true;
         Some(reply.into_event())
     }
 
     /// Every entry the front reply waits for has left its queue.
     fn reply_due(&self) -> bool {
-        self.replies.front().is_some_and(|reply| {
-            reply
-                .ahead
-                .iter()
-                .all(|&(at, mark)| self.ques[at].lock().taken >= mark)
-        })
+        self.replies
+            .front()
+            .is_some_and(|reply| self.have_left(&reply.ahead))
+    }
+
+    fn entries_queued(&self) -> EntriesAhead {
+        self.ques
+            .iter()
+            .enumerate()
+            .filter_map(|(at, que)| {
+                let q = que.lock();
+                (q.used > 0).then(|| (at, q.taken + q.used as u64))
+            })
+            .collect()
+    }
+
+    fn have_left(&self, entries: &EntriesAhead) -> bool {
+        entries
+            .iter()
+            .all(|&(at, mark)| self.ques[at].lock().taken >= mark)
     }
 }
 
@@ -1415,6 +1441,7 @@ impl EventUser {
                     reading: 0,
                     draining: false,
                     replies: std::collections::VecDeque::new(),
+                    replies_taken: 0,
                     staging: false,
                     closed: false,
                 },
@@ -1573,17 +1600,7 @@ impl EventUser {
     ///
     /// After [`Self::close_replies`] the frame and `hold` are dropped here.
     pub fn post_reply(&self, frame: Vec<u8>, hold: Option<ReplyHold>) {
-        self.queue_reply(frame, hold, |chain| {
-            chain
-                .ques
-                .iter()
-                .enumerate()
-                .filter_map(|(at, que)| {
-                    let q = que.lock();
-                    (q.used > 0).then(|| (at, q.taken + q.used as u64))
-                })
-                .collect()
-        });
+        self.queue_reply(frame, hold, QueChain::entries_queued);
     }
 
     /// pcas `casEventSys::addToEventQueue` for an asynchronous I/O's
@@ -1601,11 +1618,28 @@ impl EventUser {
         chain.staging || !chain.replies.is_empty()
     }
 
+    /// The turn of everything queued on the circuit now, entries and replies.
+    pub fn turn(&self) -> QueueTurn {
+        let chain = self.ques.lock();
+        QueueTurn {
+            entries: chain.entries_queued(),
+            replies: chain.replies_taken + chain.replies.len() as u64,
+        }
+    }
+
+    /// Whether all of `turn` has been taken. Entries withheld by EVENTS_OFF
+    /// have not: the turn is as far as it gets when [`Self::poll_next`] finds
+    /// nothing.
+    pub fn turn_over(&self, turn: &QueueTurn) -> bool {
+        let chain = self.ques.lock();
+        chain.replies_taken >= turn.replies && chain.have_left(&turn.entries)
+    }
+
     fn queue_reply(
         &self,
         frame: Vec<u8>,
         hold: Option<ReplyHold>,
-        ahead: impl FnOnce(&QueChain) -> Vec<(usize, u64)>,
+        ahead: impl FnOnce(&QueChain) -> EntriesAhead,
     ) {
         {
             let mut chain = self.ques.lock();
@@ -3754,6 +3788,39 @@ mod tests {
         user.post_reply(vec![2], None);
         user.close_replies();
         assert!(!user.owes_reply(), "a closed circuit owes nothing");
+    }
+
+    /// A turn is what is queued when it is asked for, entries and replies.
+    #[test]
+    fn a_turn_is_over_once_all_that_was_queued_is_taken() {
+        let user = EventUser::new();
+        let (a, _ra) = attach(&user, 1, LogKind::Val);
+        assert!(user.turn_over(&user.turn()), "nothing was queued");
+        a.post(ev(10));
+        user.post_reply(vec![1], None);
+        let turn = user.turn();
+        a.post(ev(11));
+        user.post_reply(vec![2], None);
+        assert!(!user.turn_over(&turn));
+        assert_eq!(circuit_event(&user), (1, 10));
+        assert!(!user.turn_over(&turn), "its reply is queued");
+        assert_eq!(circuit_reply(&user), [1]);
+        assert!(user.turn_over(&turn), "what came later is of the next turn");
+    }
+
+    #[test]
+    fn a_turn_waits_for_withheld_entries_and_owes_no_reply() {
+        let user = EventUser::new();
+        let (a, _ra) = attach(&user, 1, LogKind::Val);
+        user.flow_ctrl_on();
+        a.post(ev(10));
+        let turn = user.turn();
+        assert!(!user.owes_reply());
+        assert!(circuit_now(&user).is_pending());
+        assert!(!user.turn_over(&turn));
+        user.flow_ctrl_off();
+        assert_eq!(circuit_event(&user), (1, 10));
+        assert!(user.turn_over(&turn));
     }
 
     /// Boundary: entries queued at the post. The reply goes out after them

@@ -1836,6 +1836,47 @@ fn nothing_moves_after_a_stop_until_the_next_put() {
     }
 }
 
+/// As in C (motorRecord.cc:1384-1386, 2455): an operator's stop is final for
+/// what is put before the axis rests.
+#[test]
+fn a_put_while_a_stop_slows_the_axis_down_is_dropped() {
+    for (by, value) in [("STOP", 1), ("SPMG", STOP)] {
+        for (field, put) in [
+            ("VAL", EpicsValue::Double(1.0)),
+            ("VAL", EpicsValue::Double(5.0)),
+            ("VAL", EpicsValue::Double(200.0)),
+            ("DVAL", EpicsValue::Double(1.0)),
+            ("RVAL", EpicsValue::Long(1000)),
+            ("RLV", EpicsValue::Double(1.0)),
+            ("TWF", EpicsValue::Short(1)),
+            ("TWR", EpicsValue::Short(1)),
+        ] {
+            let case = format!("{by} {field} {put:?}");
+            let mut axis = Axis::to_five();
+            axis.write("TWV", 2.0);
+            axis.set(by, value);
+            assert_eq!(axis.pass(), [Stop], "{case}");
+            axis.put(field, put);
+            assert_eq!(axis.pass(), [], "{case}");
+            assert_eq!(axis.moving(2.2), [], "{case}");
+            assert_eq!(axis.rec.stat.dmov, 0, "{case}");
+            assert_eq!(axis.stopped(2.5), [], "{case}");
+            let rests = |axis: &Axis| {
+                assert_eq!(axis.target(), [2.5; 4], "{case}");
+                assert_eq!((axis.rec.stat.dmov, axis.rec.retry.miss), (1, 0), "{case}");
+                assert_eq!((axis.rec.pos.rlv, axis.rec.ctrl.twf), (0.0, 0), "{case}");
+            };
+            rests(&axis);
+            axis.set("SPMG", GO);
+            assert_eq!(axis.pass(), [], "{case}");
+            assert_eq!(axis.stopped(2.5), [], "{case}");
+            rests(&axis);
+            axis.put("VAL", EpicsValue::Double(1.0));
+            assert_eq!(axis.pass(), [Move(1.0)], "{case}");
+        }
+    }
+}
+
 /// C takes the readback of before (4431-4456). The position is not known until
 /// the link is back.
 #[test]

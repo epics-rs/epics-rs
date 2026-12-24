@@ -27,8 +27,8 @@ struct Macro {
     value: Vec<u8>,
 }
 
-/// `initMacros`: `name=value` pairs split at commas, names cut to 8 chars and
-/// values to 19, the last pair first.
+/// `initMacros`: `name=value` pairs split at commas, names cut to 8 chars, the
+/// last pair first. C cuts a value to 19.
 fn init_macros(macro_: &[u8]) -> Vec<Macro> {
     let mut head = Vec::new();
     let mut m = macro_;
@@ -63,7 +63,7 @@ fn init_macros(macro_: &[u8]) -> Vec<Macro> {
             break;
         }
         let mut value = Vec::new();
-        while !end(m) && m[0] != b' ' && m[0] != b',' && value.len() < 19 {
+        while !end(m) && m[0] != b' ' && m[0] != b',' {
             value.push(m[0]);
             m = &m[1..];
         }
@@ -491,14 +491,21 @@ mod tests {
         );
     }
 
+    /// But for the 25 characters of `BIG`, of which C keeps 19.
     #[test]
     fn walk_matches_c_on_edge_cases() {
+        let big = "0123456789012345678901234";
+        let c = std::fs::read_to_string(fixture("req_file_edge.txt")).unwrap();
+        let whole = c
+            .replace(&format!("= {}\n", &big[..19]), &format!("= {big}\n"))
+            .replace(&big[..19].repeat(4)[..56], &big.repeat(3)[..56]);
+        assert_eq!(whole.matches(big).count(), 3);
         assert_eq!(
             walk(
                 &fixture("edge.req"),
-                "P = ioc:, Q=q,LONGNAMESX=toolongname,BIG=0123456789012345678901234,P=dup:"
+                &format!("P = ioc:, Q=q,LONGNAMESX=toolongname,BIG={big},P=dup:")
             ),
-            std::fs::read_to_string(fixture("req_file_edge.txt")).unwrap()
+            whole
         );
     }
 

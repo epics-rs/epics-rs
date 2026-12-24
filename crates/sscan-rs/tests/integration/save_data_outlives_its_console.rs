@@ -125,9 +125,11 @@ async fn scans_are_saved_after_a_failed_write_nobody_can_read_of() {
     let (lost, kept) = (dir.path().join("lost"), dir.path().join("kept"));
     std::fs::create_dir(&lost).unwrap();
     std::fs::create_dir(&kept).unwrap();
-    // `saveData_Init` keeps 40 bytes of the name.
-    std::env::set_current_dir(dir.path()).unwrap();
-    std::fs::write("saveData.req", REQ).unwrap();
+    // C keeps 39 characters of the name and of the macros.
+    let req = dir.path().join("a_name_of_more_than_39_characters.req");
+    std::fs::write(&req, REQ).unwrap();
+    let req = req.into_os_string().into_encoded_bytes();
+    let past_39 = format!("OTHER={},P={P}", "x".repeat(39));
 
     let (name, factory) = sscan_rs::sscan_record_factory();
     let save_data = std::fs::read_to_string(format!("{}/saveData.db", sscan_rs::SSCAN_DB_DIR));
@@ -152,7 +154,7 @@ async fn scans_are_saved_after_a_failed_write_nobody_can_read_of() {
     let _console = FdRedirect::new(1, slave);
     let (ctx, bridge) = (db.ca_client(), BlockingBridge::capture());
     let init = std::thread::spawn(move || {
-        sscan_rs::save_data::task::save_data_init("saveData.req", format!("P={P}"), ctx, bridge)
+        sscan_rs::save_data::task::save_data_init(req, past_39, ctx, bridge)
     });
     until("saveData_Init returns", || init.is_finished()).await;
     init.join().unwrap();

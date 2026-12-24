@@ -756,7 +756,7 @@ static TASK: OnceLock<mpsc::Sender<Msg>> = OnceLock::new();
 
 /// `saveData_Init`: start the task on `fname` with `macros`, and return
 /// once it has configured itself or given up (C suspends the caller until
-/// then).
+/// then). C keeps 39 characters of each.
 pub fn save_data_init(
     fname: impl AsRef<[u8]>,
     macros: impl AsRef<[u8]>,
@@ -771,7 +771,7 @@ pub fn save_data_init(
     epics_base_rs::epics_println!("saveData: message queue created");
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let ca = Ca { ctx, bridge, tx };
-    let (fname, macros) = (bounded(fname, 40), bounded(macros, 40));
+    let (fname, macros) = (fname.as_ref().into(), macros.as_ref().into());
     let spawned = std::thread::Builder::new()
         .name("saveDataTask".into())
         .spawn(move || {

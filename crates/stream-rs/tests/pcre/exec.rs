@@ -245,6 +245,10 @@ fn hand_cases_match_c() {
             (b"(a)(b)(c)(d)(e)\\5", 0, b"abcdee", 0),
             (b"(a)|(b)|(c)", 0, b"c", 0),
             (b"(?|(a)|(b)(c))", 0, b"bc", 0),
+            (b"(?>(?:OK|(ERR)))$", 0, b"OK1", 0),
+            (b"(?>(?:OK|(ERR)))$", 0, b"ERR1", 0),
+            (b"(?>(?:OK|(ERR)))$", 0, b"OK", 0),
+            (b"(?:OK|(ERR))++$", 0, b"OKERR1", 0),
         ];
         for &(pattern, compile, subject, options) in cases {
             for start in 0..=subject.len() as i32 {

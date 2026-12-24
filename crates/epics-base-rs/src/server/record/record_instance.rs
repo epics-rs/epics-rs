@@ -4386,7 +4386,9 @@ impl RecordCell {
 
     /// Has the bound device store what a driver's callback left with it
     /// ([`DeviceSupport::land_callback`](crate::server::device_support::DeviceSupport::land_callback)),
-    /// and posts what it returns.
+    /// and posts what it returns. A callback the device owes itself inside it
+    /// ([`AsyncDbHandle::run_io_intr_callback_with`](crate::server::database::AsyncDbHandle::run_io_intr_callback_with))
+    /// runs as it returns, as after any other dset call.
     pub(crate) fn land_callback(&self) {
         let mut guard = self.write();
         let instance = &mut *guard;
@@ -4395,6 +4397,8 @@ impl RecordCell {
         {
             instance.post_device_values(vec![post]);
         }
+        drop(guard);
+        crate::server::database::run_callbacks_owed_to(self);
     }
 
     /// [`Self::write`] for a thread that holds `held`, this record's set:
@@ -7871,6 +7875,13 @@ impl RecordInstance {
         let outcome = self.record.delayed_callback_fire(callback, pact);
         self.drain_process_posts();
         outcome
+    }
+
+    /// [`Record::db_put_fields_done`] and the drain of what it posted.
+    pub(crate) fn db_put_fields_done_and_drain(&mut self) -> crate::server::record::ProcessActions {
+        let actions = self.record.db_put_fields_done();
+        self.drain_process_posts();
+        actions
     }
 
     /// [`Record::after_outputs`] and the drain of what it posted.

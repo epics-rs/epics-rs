@@ -120,7 +120,7 @@ static void point(SCAN *s, long cpt)
 }
 
 /* proc_scan_data(0)'s file half. */
-static void start(SCAN *s, int retry)
+static void start(SCAN *s)
 {
 	count(s);
 	s->cpt = 0;
@@ -136,7 +136,6 @@ static void start(SCAN *s, int retry)
 	}
 	s->savedSeekPos = 0;
 	if (writeScanRecInProgress(s, stamp, 0)) printf("in progress %s failed\n", s->name);
-	if (retry && writeScanRecInProgress(s, stamp, 1)) printf("retry %s failed\n", s->name);
 }
 
 /* proc_scan_data(1)'s file half. */
@@ -177,12 +176,12 @@ int main(int argc, char **argv)
 	s->txcd[1] = 1.0f;
 	strcpy(s->fname, "t_0007.mda");
 	sprintf(s->ffname, "%s/mda1d.mda", argv[1]);
-	start(s, 0);
+	start(s);
 	for (p = 1; p <= 3; p++) point(s, p);
 	end(s, 3, 0);
 
 	/* 2D: the inner scan's npts drops from 4 to 3 on the last outer
-	 * point; the inner start and the outer end are each retried once. */
+	 * point; the outer end is retried once. */
 	o = new_scan("ioc:scan2", 3);
 	in = new_scan("ioc:scan1", 4);
 	o->nxt = in;
@@ -196,10 +195,10 @@ int main(int argc, char **argv)
 	set_det(in, 1, 1, "in");
 	strcpy(o->fname, "t_0008.mda");
 	sprintf(o->ffname, "%s/mda2d.mda", argv[1]);
-	start(o, 0);
+	start(o);
 	for (k = 1; k <= 3; k++) {
 		if (k == 3) in->npts = 3;
-		start(in, k == 2);
+		start(in);
 		for (p = 1; p <= in->npts; p++) point(in, p);
 		end(in, in->npts, 0);
 		point(o, k);

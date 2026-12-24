@@ -1066,18 +1066,27 @@ impl PvaClient {
     /// type that implements [`crate::nt::TypedNT`]. Most users get
     /// `T` from `#[derive(NTScalar)]` on their own struct.
     ///
-    /// ```ignore
-    /// // built-in types work without a derive
-    /// let temp: f64 = client.pvget_typed("OVEN:TEMP").await?;
+    /// ```
+    /// # use epics_pva_rs::{client_native::context::PvaClient, error::PvaResult};
+    /// use epics_pva_rs::nt::{Alarm, TimeStamp, derive::NTScalar};
     ///
-    /// // user-defined NT shape
     /// #[derive(NTScalar)]
     /// struct MotorPos {
     ///     value: f64,
     ///     #[nt(meta)] alarm: Alarm,
     ///     #[nt(meta)] timestamp: TimeStamp,
     /// }
+    ///
+    /// # async fn example(client: PvaClient) -> PvaResult<()> {
     /// let pos: MotorPos = client.pvget_typed("MOTOR:VAL").await?;
+    /// // built-in types work without a derive
+    /// let temp: f64 = client.pvget_typed("OVEN:TEMP").await?;
+    /// # Ok(())
+    /// # }
+    /// # use epics_pva_rs::{nt::{self, TypedNT}, pvdata::ScalarType};
+    /// # let standard = nt::NTScalar::new(ScalarType::Double);
+    /// # assert_eq!(MotorPos::descriptor(), standard.build());
+    /// # MotorPos::from_pv_field(&standard.create()).unwrap();
     /// ```
     pub async fn pvget_typed<T: crate::nt::TypedNT>(&self, pv_name: &str) -> PvaResult<T> {
         let ch = self.channel(pv_name).await?;

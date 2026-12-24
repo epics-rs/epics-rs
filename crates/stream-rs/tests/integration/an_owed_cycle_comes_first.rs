@@ -271,6 +271,30 @@ fn takes_no_input_from_the_run_of_ioc_run() {
     }));
 }
 
+/// The start that waited is given up before its run.
+#[test]
+fn leaves_no_input_of_a_start_given_up() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = ioc("Terminator = LF; p { in \"%d\"; }", RECORDS, false, |_| {}).await;
+        wait_until("the I/O Intr run", || polls(&ioc));
+        let band = LowBand::all(1);
+        driver(&ioc, |port| input(port, "5\n"));
+        ioc.db_put("REC", "SCAN", "Passive");
+        ioc.db_put("REC", "SCAN", "I/O Intr");
+        driver(&ioc, |port| input(port, "8\n"));
+        ioc.db_put("REC", "SCAN", "Passive");
+        drop(band);
+        ioc.until("N", "1").await;
+        ioc.put("REC", "PROC", "1");
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.get("REC"), "5");
+        assert_eq!(ioc.get("REC.SEVR"), "3");
+    });
+}
+
 /// `REC`, Passive, with the cycle of a failed I/O Intr run owed behind the
 /// busy `workers`. A run waits for event 4 to write its value and `a`.
 async fn failed(records: &str, workers: usize) -> (Ioc, Vec<LowBand>) {

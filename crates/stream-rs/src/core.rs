@@ -1406,7 +1406,6 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             }
         }
         self.owner.set(self.next_run());
-        self.running_handler.set(ProtocolResult::Success);
         self.hooks.protocol_start_hook(self);
         self.started(self.next_command())
     }
@@ -1431,6 +1430,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         self.owner.set(RunId(None));
         self.end_suspension();
         self.clear_flags(CLEAR_ON_START);
+        self.running_handler.set(ProtocolResult::Success);
         self.heard.set(false);
     }
 

@@ -25,6 +25,7 @@ use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::{
     BlockingBridge, ThreadDrive, ThreadPriority, apply_to_current_thread, run_blocking, timeout,
 };
+use epics_base_rs::runtime::time::deadline_from_now;
 use epics_base_rs::server::builtin_devices::timestamp::epics_time_to_strftime;
 use epics_base_rs::server::database::{
     CaClientContext, ClientChannel, ClientFuture, ClientSubscription, Connection, GetSlot,
@@ -1864,7 +1865,7 @@ impl Task {
     /// is in the queue. They return in any order, and what the break hid of one
     /// scan may be inside another's run.
     fn hear_the_lost(&mut self) {
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = deadline_from_now(Duration::from_secs(5));
         let mut at = 0;
         while self.misses_a_record() {
             if at == self.ahead.len() {

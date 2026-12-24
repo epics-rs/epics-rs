@@ -500,9 +500,21 @@ impl OctetTransport for SyncIoTransport {
         self.frame_from(expected, None)
     }
 
-    /// C `asynOctetSyncIO.c:231-276` through `SyncIOHandle::write_read`: the
-    /// flush, the write and the read are one port-actor op, so no other client
-    /// of this octet port is served between the halves.
+    fn hold(&mut self) -> crate::error::ModbusResult<Box<dyn std::any::Any>> {
+        match self.handle.queue_lock_port() {
+            Ok(lock) => Ok(Box::new(lock)),
+            Err(e) => {
+                self.failure = Some(TransportFailure {
+                    wrote: false,
+                    nread: 0,
+                    message: e.message(),
+                });
+                Err(from_asyn(e))
+            }
+        }
+    }
+
+    /// C `asynOctetSyncIO.c:231-276` through `SyncIOHandle::write_read`.
     ///
     /// The flush reaches the octet port's own input buffer and nothing above
     /// it, so what it discards is unread bytes on the link — a late reply from
@@ -2937,6 +2949,267 @@ mod tests {
                 pair
             );
         }
+    }
+
+    /// An octet port shared with another client: every call of the Modbus
+    /// exchange finds one more request of that client in the queue. Reads take
+    /// `replies` in turn, `None` being a read that times out.
+    struct SharedOctetPort {
+        base: PortDriverBase,
+        port: Arc<std::sync::OnceLock<asyn_rs::port_handle::PortHandle>>,
+        replies: std::vec::IntoIter<Option<Vec<u8>>>,
+        log: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    const OTHER: &[u8] = b"other client";
+
+    impl SharedOctetPort {
+        fn call(&self, what: &'static str) {
+            self.log.lock().unwrap().push(what);
+            let request = asyn_rs::request::RequestOp::OctetWrite {
+                data: OTHER.to_vec(),
+            };
+            let port = self.port.get().expect("set before the exchange");
+            port.try_submit(request, AsynUser::new(0).with_addr(0))
+                .expect("the queue has room");
+        }
+    }
+
+    impl PortDriver for SharedOctetPort {
+        fn base(&self) -> &PortDriverBase {
+            &self.base
+        }
+        fn base_mut(&mut self) -> &mut PortDriverBase {
+            &mut self.base
+        }
+        fn io_flush(&mut self, _user: &mut AsynUser) -> AsynResult<()> {
+            self.call("flush");
+            Ok(())
+        }
+        fn io_write_octet(&mut self, _user: &mut AsynUser, data: &[u8]) -> AsynResult<usize> {
+            if data == OTHER {
+                self.log.lock().unwrap().push("other");
+            } else {
+                self.call("write");
+            }
+            Ok(data.len())
+        }
+        fn io_read_octet(&mut self, _user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
+            self.call("read");
+            match self.replies.next().flatten() {
+                Some(bytes) => {
+                    buf[..bytes.len()].copy_from_slice(&bytes);
+                    OctetReadResult::ok(bytes.len(), EomReason::empty())
+                }
+                None => OctetReadResult::failed(AsynError::Status {
+                    status: AsynStatus::Timeout,
+                    message: "no reply".into(),
+                }),
+            }
+        }
+    }
+
+    /// C holds the octet port from the flush to the last read
+    /// (modbusInterpose.c:346-369 runs inside asynOctetSyncIO.c:231-276): a
+    /// reply in two parts, one behind an old transaction ID's and one after a
+    /// UDP resend each come with no other client served in between.
+    #[test]
+    fn an_exchange_of_several_port_calls_lets_no_other_client_between_them() {
+        let reply = holding_reply(1, 2);
+        let old = holding_reply(0, 2);
+        let (head, tail) = reply.split_at(9);
+        let cases = [
+            (
+                "split",
+                LinkType::Tcp,
+                vec![Some(head.to_vec()), Some(tail.to_vec())],
+                &["flush", "write", "read", "read"][..],
+            ),
+            (
+                "old_id",
+                LinkType::Tcp,
+                vec![Some(old), Some(reply.clone())],
+                &["flush", "write", "read", "read"],
+            ),
+            (
+                "resend",
+                LinkType::Udp,
+                vec![None, Some(reply.clone())],
+                &["flush", "write", "read", "write", "read"],
+            ),
+        ];
+        for (case, link, replies, own) in cases {
+            let log = Arc::<std::sync::Mutex<Vec<&'static str>>>::default();
+            let port = Arc::new(std::sync::OnceLock::new());
+            let (runtime, _jh) = create_port_runtime_unclaimed(
+                SharedOctetPort {
+                    base: PortDriverBase::new(
+                        &format!("MB_SHARED_{case}"),
+                        1,
+                        PortFlags {
+                            can_block: true,
+                            ..PortFlags::default()
+                        },
+                        InterfaceMask::OCTET,
+                        InterfaceMask::NONE,
+                    ),
+                    port: Arc::clone(&port),
+                    replies: replies.into_iter(),
+                    log: Arc::clone(&log),
+                },
+                RuntimeConfig::default(),
+            )
+            .expect("port runtime must start");
+            assert!(port.set(runtime.port_handle().clone()).is_ok());
+            let handle = SyncIOHandle::from_handle(
+                runtime.port_handle().clone(),
+                0,
+                crate::driver::READ_TIMEOUT,
+                InterfaceType::Octet,
+            )
+            .unwrap();
+            let mut driver = test_driver(
+                &format!("MB_HELD_{case}"),
+                test_config(0, 2),
+                link,
+                Box::new(SyncIoTransport::new(handle, link)),
+            )
+            .unwrap();
+
+            driver.poll_cycle().expect("the cycle must complete");
+            assert_eq!(driver.io_status, AsynStatus::Success, "{case}");
+            assert_eq!(log.lock().unwrap()[..own.len()], *own, "{case}");
+            runtime.shutdown();
+        }
+    }
+
+    /// C's `writeRead` ends where the port refuses its lock
+    /// (asynOctetSyncIO.c:245-248): nothing is sent, a UDP link does not
+    /// resend, and the port's own status and message are the failure.
+    #[test]
+    fn a_refused_port_lock_ends_the_exchange() {
+        let log = Arc::<std::sync::Mutex<Vec<&'static str>>>::default();
+        let (runtime, _jh) = create_port_runtime_unclaimed(
+            SharedOctetPort {
+                base: PortDriverBase::new(
+                    "MB_UNLOCKABLE",
+                    1,
+                    PortFlags::default(),
+                    InterfaceMask::OCTET,
+                    InterfaceMask::NONE,
+                ),
+                port: Arc::default(),
+                replies: Vec::new().into_iter(),
+                log: Arc::clone(&log),
+            },
+            RuntimeConfig::default(),
+        )
+        .expect("port runtime must start");
+        let port = runtime.port_handle().clone();
+        port.submit_blocking(
+            asyn_rs::request::RequestOp::SetEnable { yes: false },
+            AsynUser::default(),
+        )
+        .unwrap();
+        let handle =
+            SyncIOHandle::from_handle(port, 0, crate::driver::READ_TIMEOUT, InterfaceType::Octet)
+                .unwrap();
+        let mut transport = SyncIoTransport::new(handle, LinkType::Udp);
+        let mut engine =
+            crate::driver::ModbusEngine::new(test_config(0, 2), LinkType::Udp).unwrap();
+
+        let refused = engine.poll(&mut transport).unwrap_err();
+        assert!(
+            matches!(refused, ModbusError::Io(IoStatus::Disabled, _)),
+            "{refused:?}"
+        );
+        let failure = transport.transport_failure().unwrap();
+        assert!(!failure.wrote);
+        assert!(failure.message.contains("disabled"), "{}", failure.message);
+        assert!(log.lock().unwrap().is_empty());
+        runtime.shutdown();
+    }
+
+    /// The write delay is a pause of the link, not of the client
+    /// (modbusInterpose.c:246 sleeps under the port's lock): no request
+    /// follows another client's reply sooner than that.
+    #[test]
+    fn a_write_delay_keeps_the_link_quiet_before_every_request() {
+        const DELAY: Duration = Duration::from_millis(5);
+
+        struct Paced {
+            base: PortDriverBase,
+            replied: Option<std::time::Instant>,
+            gaps: Arc<std::sync::Mutex<Vec<Duration>>>,
+            slave: u8,
+        }
+        impl PortDriver for Paced {
+            fn base(&self) -> &PortDriverBase {
+                &self.base
+            }
+            fn base_mut(&mut self) -> &mut PortDriverBase {
+                &mut self.base
+            }
+            fn io_write_octet(&mut self, _user: &mut AsynUser, data: &[u8]) -> AsynResult<usize> {
+                self.slave = data[0];
+                if let Some(replied) = self.replied {
+                    self.gaps.lock().unwrap().push(replied.elapsed());
+                }
+                Ok(data.len())
+            }
+            fn io_read_octet(&mut self, _user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
+                buf[0] = self.slave;
+                self.replied = Some(std::time::Instant::now());
+                OctetReadResult::ok(1, EomReason::empty())
+            }
+        }
+
+        let gaps = Arc::<std::sync::Mutex<Vec<Duration>>>::default();
+        let (runtime, _jh) = create_port_runtime_unclaimed(
+            Paced {
+                base: PortDriverBase::new(
+                    "MB_PACED",
+                    1,
+                    PortFlags {
+                        can_block: true,
+                        ..PortFlags::default()
+                    },
+                    InterfaceMask::OCTET,
+                    InterfaceMask::NONE,
+                ),
+                replied: None,
+                gaps: Arc::clone(&gaps),
+                slave: 0,
+            },
+            RuntimeConfig::default(),
+        )
+        .expect("port runtime must start");
+        let clients = [1u8, 2].map(|slave| {
+            let handle = SyncIOHandle::from_handle(
+                runtime.port_handle().clone(),
+                0,
+                crate::driver::READ_TIMEOUT,
+                InterfaceType::Octet,
+            )
+            .unwrap();
+            let mut transport = SyncIoTransport::with_write_delay(handle, DELAY, LinkType::Rtu);
+            std::thread::spawn(move || {
+                for _ in 0..20 {
+                    let _held = transport.hold().unwrap();
+                    let reply = transport
+                        .write_read(&[slave], 1, crate::driver::READ_TIMEOUT)
+                        .unwrap();
+                    assert_eq!(reply, [slave]);
+                }
+            })
+        });
+        for client in clients {
+            client.join().unwrap();
+        }
+        let gaps = gaps.lock().unwrap();
+        assert_eq!(gaps.len(), 39);
+        assert!(gaps.iter().all(|gap| *gap >= DELAY), "{gaps:?}");
+        runtime.shutdown();
     }
 
     /// An octet port that answers every read the way a silent slave does: the

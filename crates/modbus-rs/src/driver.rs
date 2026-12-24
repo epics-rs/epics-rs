@@ -8,6 +8,7 @@
 //! the transport-agnostic core and is fully unit-testable with a mock
 //! transport.
 
+use std::any::Any;
 use std::time::{Duration, Instant};
 
 use crate::datatype::ModbusDataType;
@@ -492,20 +493,31 @@ pub trait OctetTransport: Send + Sync {
     /// spends the whole timeout before reporting one.
     fn read_frame(&mut self, expected: usize, timeout: Duration) -> ModbusResult<Vec<u8>>;
 
-    /// Send a framed request and receive its response as ONE locked,
-    /// flush-first exchange — C `asynOctetSyncIO.c:231-276`, which every
-    /// `drvModbusAsyn` transaction goes through
-    /// (`drvModbusAsyn.cpp:2177-2182` calls `pasynOctetSyncIO->writeRead`).
+    /// Take the link for one whole transaction: until the returned value
+    /// drops, nobody else is served on it. C holds the octet port from
+    /// `writeRead`'s `queueLockPort` to its `queueUnlockPort`
+    /// (`asynOctetSyncIO.c:231-276`), over everything `modbusInterpose` does
+    /// between them: the write delay, a re-read after an old transaction ID
+    /// and a UDP resend (`modbusInterpose.c:246`, `:346-369`).
+    ///
+    /// The default holds nothing, for a transport that owns its link; one over
+    /// a shared asyn port MUST override it.
+    fn hold(&mut self) -> ModbusResult<Box<dyn Any>> {
+        Ok(Box::new(()))
+    }
+
+    /// Flush the link, send a framed request and receive its response — the
+    /// inside of C `asynOctetSyncIO.c:231-276`, which every `drvModbusAsyn`
+    /// transaction goes through (`drvModbusAsyn.cpp:2177-2182` calls
+    /// `pasynOctetSyncIO->writeRead`).
     ///
     /// The flush is what makes a Modbus link resynchronise: a reply that
     /// arrived after its own transaction timed out is discarded before the
-    /// next request goes out, instead of being handed to it. The lock is what
-    /// keeps two Modbus ports sharing one octet port from consuming each
-    /// other's replies.
+    /// next request goes out, instead of being handed to it.
     ///
-    /// The default is the unlocked, unflushed pair, which is correct only for
-    /// a transport that owns its link outright — in-crate test doubles. Any
-    /// transport over a shared asyn port MUST override it.
+    /// The default does not flush, which is correct only for a transport that
+    /// owns its link outright — in-crate test doubles. Any transport over a
+    /// shared asyn port MUST override it.
     fn write_read(
         &mut self,
         data: &[u8],
@@ -939,12 +951,7 @@ impl ModbusEngine {
         expected_reply: usize,
     ) -> ModbusResult<Vec<u8>> {
         transport.reset_stream();
-        // The request and its reply are ONE locked, flush-first exchange (C
-        // `asynOctetSyncIO.c:231-276`). Only the re-reads below — a stale TCP
-        // transaction ID, a short frame, a UDP retransmit — go back to the
-        // port separately, and each of those is entered only after this port's
-        // own reply failed to arrive, so there is nothing of ours left to
-        // steal.
+        let _held = transport.hold()?;
         let mut pending = Some(transport.write_read(framed, expected_reply, READ_TIMEOUT));
         let mut udp_retries = 0u32;
         let mut stale_frames = 0u32;

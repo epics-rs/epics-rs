@@ -244,6 +244,17 @@ impl Drop for Holding {
     }
 }
 
+/// The port lock [`SyncIOHandle::queue_lock_port`] took; dropping it is C's
+/// `queueUnlockPort`. Tied to the thread that took it: only that thread's
+/// requests run inside the lock.
+///
+/// [`SyncIOHandle::queue_lock_port`]: crate::sync_io::SyncIOHandle::queue_lock_port
+#[must_use = "dropping it unlocks the port"]
+pub struct PortLock {
+    _holding: Holding,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
 /// The driver lock [`PortHandle::hold_driver_blocking`] took; dropping it is
 /// C's `unlock()`. Tied to the thread that took it, as a C mutex is.
 pub struct DriverHold<D: PortDriver> {
@@ -867,6 +878,16 @@ impl PortHandle {
         )?;
         ran?;
         Ok(holding)
+    }
+
+    /// C `queueLockPort`: `user`'s place in the port's queue, kept.
+    pub(crate) fn queue_lock_port(&self, user: AsynUser) -> AsynResult<PortLock> {
+        let (holding, ran) = self.lend_request("queue_lock_port", RequestOp::NoIo, user)?;
+        ran?;
+        Ok(PortLock {
+            _holding: holding,
+            _thread: std::marker::PhantomData,
+        })
     }
 
     /// Submit a request and block until completion (for sync callers).

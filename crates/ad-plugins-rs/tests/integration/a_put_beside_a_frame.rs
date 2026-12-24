@@ -386,19 +386,19 @@ impl Port {
                 self.stage.set(|f| f.held = true);
                 self.publish(frame);
                 self.stage.wait(|f| f.inside);
-                puts.iter().for_each(|put| self.store(put));
+                let puts = self.submit(puts);
                 self.stage.set(|f| f.held = false);
-                self.settle();
+                self.answered(puts);
             }
             Puts::AheadOfTheFrame => {
                 self.stage.set(|f| f.held = true);
                 self.publish(frame);
                 self.stage.wait(|f| f.inside);
                 let (last, before) = puts.split_last().unwrap();
-                before.iter().for_each(|put| self.store(put));
+                let mut puts = self.submit(before);
                 self.stage.set(|f| f.let_in = true);
-                self.store(last);
-                self.settle();
+                puts.extend(self.submit(std::slice::from_ref(last)));
+                self.answered(puts);
             }
             Puts::BeforeThePosts => {
                 let port = self.handle.port_runtime().port_handle();
@@ -412,10 +412,7 @@ impl Port {
                 self.publish(frame);
                 self.stage.wait(|f| f.done > before);
                 drop(held);
-                for put in puts {
-                    put.wait_blocking(fact_budget::FACT_BUDGET).unwrap();
-                }
-                self.settle();
+                self.answered(puts);
             }
         }
     }
@@ -1169,6 +1166,30 @@ fn process_plugin_past_a_frame_out() {
         &frame(1, &[4], 1.0),
         &again,
     );
+    assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+/// The frame that ends the series has its arrays still to send.
+#[test]
+fn time_series_read_past_the_last_frame() {
+    let mut wrong = String::new();
+    for puts in [
+        &[("TS_READ", 0, Int(1))][..],
+        &[("TS_NUM_POINTS", 0, Int(3))],
+        &[("TS_NUM_POINTS", 0, Int(3)), ("TS_READ", 0, Int(1))],
+    ] {
+        after_the_frame_out(
+            &mut wrong,
+            || TimeSeriesProcessor::new(1),
+            |port| {
+                port.put(&("TS_NUM_POINTS", 0, Int(2)));
+                port.put(&("TS_ACQUIRE", 0, Int(1)));
+                port.frame(&frame(1, &[1], 1.0));
+            },
+            &frame(2, &[1], 2.0),
+            puts,
+        );
+    }
     assert!(wrong.is_empty(), "\n{wrong}");
 }
 

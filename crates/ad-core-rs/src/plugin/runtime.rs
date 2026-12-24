@@ -5386,9 +5386,13 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                     last_queue_free = None;
                                 }
                             }
-                            // A frame run in this loop comes after those
-                            // already with the callback threads.
-                            if reason == process_plugin_reason && blocking {
+                            // What a held put leaves to this loop, a frame or
+                            // arrays, comes after the frames already with the
+                            // callback threads. ProcessPlugin's frame waits
+                            // in the queue unless it is blocking.
+                            if answer.is_some()
+                                && (blocking || reason != process_plugin_reason)
+                            {
                                 complete_frames_out(
                                     &mut pool,
                                     &shared,

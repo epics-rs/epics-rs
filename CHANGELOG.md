@@ -18,6 +18,7 @@ Discovery and network
 
 - mDNS is gone: `EPICS_CA_DISCOVERY=mdns` is ignored with a warning, and IOCs no longer announce themselves. Use `EPICS_CA_ADDR_LIST`, `EPICS_CA_NAME_SERVERS` or `EPICS_CA_DISCOVERY=dnssd:<zone>`, and take `--mdns` and `--mdns-txt` out of softioc-rs command lines, where they are now an error.
 - softioc-rs DNS registration: a `--dns-update-*` option without server, zone and instance, an unusable host name (`localhost`, an address, empty), an over-long instance or a bad TTL stops the start. Complete the options or remove them all; a host name without a dot at its end gets the zone added.
+- IOCs: server settings that `st.cmd` makes with `epicsEnvSet` before `iocInit` now count, as in C: `EPICS_CAS_SERVER_PORT`, `EPICS_CA_SERVER_PORT`, the `EPICS_PVAS_*` and `EPICS_PVA_*` settings of the PVA server, `PVXS_LOG` and `EPICS_IOC_IGNORE_SERVERS` had no effect there. Look for such lines in your scripts: the IOC moves to the port they name, or a server they name stays off. `qsrv2` there takes only its `dbsr` entry away: QSRV's shell commands follow the environment the IOC was started with. `$(PVXS_SERVER_PORT)` in a line before `iocInit` still gives the port from before the change.
 - mshim-rs: the default port is `EPICS_PVAS_BROADCAST_PORT`, then `EPICS_PVA_BROADCAST_PORT`; only the second was read. Unset the first if it names another port. `-L` forwards only what was sent to the address it names.
 
 Access rights
@@ -367,6 +368,7 @@ Command lines
 - PVA server: `server::Openings` and `PvDatabase::find_opening`, with which a source of your own ends a channel with the name it was opened by.
 - ad-core: `NDAttribute::typed_value`, `color::moved_dims`, which takes the dimensions of a frame along to another colour mode, and the module `memory`, whose allocations return an error.
 - iocsh: `pvxsi`.
+- Database: `IocApplication::hand_to_runner_at_init`, which makes what the protocol runner gets when `iocInit` starts, and not before the script.
 - scaler: the iocsh command `drvScalerSoftConfigure`, for startup scripts of C's scaler module. A program registers it from `SoftScalerPorts::configure_command`, as the README of scaler-rs shows.
 - libcom: `iface_indexes`, `runtime::env::unset`, `Getopt::options` and `install_console_subscriber_from`.
 - libcom: `runtime::fs::close`, which gives the error of a file's close.

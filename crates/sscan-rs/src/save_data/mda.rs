@@ -173,7 +173,7 @@ pub struct Scan {
     pub ffname: PvString,
     /// The `_nn` of the two names, 0 for none.
     pub nn: u32,
-    /// The file is one this run made, and may write anew.
+    /// The file of that name is one this run made, and may write anew.
     pub made: bool,
     pub header: Header,
     /// The scan this run is an inner one of; none for the outermost of a file.
@@ -274,6 +274,7 @@ impl Scan {
         };
         let (old, new) = (ending(self.nn), ending(self.nn + 1));
         self.nn += 1;
+        self.made = false;
         for name in [&mut self.fname, &mut self.ffname] {
             let name_of = name.as_bytes();
             let stem = name_of.strip_suffix(old.as_bytes()).unwrap_or(name_of);
@@ -1579,6 +1580,28 @@ mod tests {
             let new = [message("Writing to ", &scans[0].fname)];
             assert_eq!(told, new[..usize::from(taken > 0)], "{case}");
         }
+    }
+
+    /// A run that made its file, lost it and had to take the next name keeps
+    /// what is under that one.
+    #[test]
+    fn the_next_name_is_not_the_run_s_own_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let in_dir = format!("{}/", dir.path().to_str().unwrap());
+        let mut env = env();
+        let mut scans = [new_scan("ioc:scan1", 4)];
+        scans[0].next_npts = 4;
+        begin(&mut scans, 0, true);
+        scans[0].name_file(in_dir.as_bytes(), b"t_0001");
+        fail_closes(1);
+        assert!(!write_headers(&mut scans, 0, false, &mut env));
+        assert!(dir.path().join("t_0001.mda").exists());
+        scans[0].next_name();
+        let next = dir.path().join("t_0001_01.mda");
+        std::fs::write(&next, "kept").unwrap();
+        assert!(write_headers(&mut scans, 0, true, &mut env));
+        assert_eq!(scans[0].fname, "t_0001_02.mda");
+        assert_eq!(std::fs::read(next).unwrap(), b"kept");
     }
 
     /// Two runs that got one name, neither file made yet, have a file each.

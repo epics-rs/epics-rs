@@ -2368,7 +2368,7 @@ impl PvDatabase {
     /// Called where `iocInit` calls C's, ahead of the first `init_record`,
     /// which is why `dbLockShowLocked` on a loaded-but-not-initialised IOC
     /// reports `0` and `0` exactly as C's does: before this runs no record
-    /// has a set ([`Self::lock_sets_built`]).
+    /// has a set (`lock_sets_built`).
     ///
     /// C merges incrementally because it cannot afford to recompute; the
     /// result is the same either way, because `dbLockSetSplit` is itself a

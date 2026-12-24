@@ -3125,7 +3125,7 @@ impl PvDatabase {
     }
 
     /// Has [`Self::ioc_init`] run? What C asks by `precord->lset`, true
-    /// before the first `init_record`, is [`Self::lock_sets_built`].
+    /// before the first `init_record`, is `lock_sets_built`.
     pub fn ioc_is_running(&self) -> bool {
         matches!(*self.inner.init_phase.lock().unwrap(), DbInitPhase::Running)
     }

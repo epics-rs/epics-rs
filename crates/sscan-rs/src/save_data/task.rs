@@ -1940,60 +1940,100 @@ impl Task {
         }
     }
 
-    /// The scan with a step to take before the next one of `scan`. Before a
-    /// start, one around it that starts, or that ends before this run; before
-    /// an end, the one inside with an end, or with a run in this one. `None`
-    /// when a record is lost before it tells.
+    /// The scan with a step to take before the next one of `scan`: one inside it
+    /// whose run goes before, or one around it that is not to wait for this
+    /// run. `None` when a record is lost before it tells.
     fn before(&mut self, scan: usize) -> Option<Option<usize>> {
         let first = |t: &Self, s| t.steps_of(s).map(|(_, _, steps)| steps[0]);
         let ends = first(self, scan)? == 1;
-        let mut others: Vec<_> = (0..self.scans.len())
+        let others: Vec<_> = (0..self.scans.len())
             .filter_map(|s| Some((s, first(self, s)?)))
             .collect();
-        if ends {
-            others.retain(|&(s, _)| self.scans[s].next_outer == Some(scan));
-            for (inner, step) in others {
-                if step == 1 || self.in_this_run(scan, inner)? {
-                    return Some(Some(inner));
+        if !ends {
+            for &(s, _) in others.iter().filter(|(_, step)| *step == 0) {
+                if !self.refresh(s) {
+                    return None;
                 }
             }
-            return Some(None);
         }
-        for &(s, _) in others.iter().filter(|(_, step)| *step == 0) {
-            if !self.refresh(s) {
-                return None;
+        for (s, step) in others.into_iter().filter(|(s, _)| *s != scan) {
+            let inside = match ends {
+                true => self.scans[s].next_outer == Some(scan),
+                false => self.scans[scan].nxt == Some(s),
+            };
+            if inside && (ends && step == 1 || self.goes_before(s, scan)?) {
+                return Some(Some(s));
             }
-        }
-        for (outer, step) in others.into_iter().filter(|(s, _)| *s != scan) {
             // one that ends may have got its link in the break
-            let around = self.scans[scan].next_outer == Some(outer)
-                || self.chans[outer].stale
-                || self.scans[outer].nxt == Some(scan);
-            if around && (step == 0 || !self.in_this_run(outer, scan)?) {
-                return Some(Some(outer));
+            let around = self.scans[scan].next_outer == Some(s)
+                || self.chans[s].stale
+                || self.scans[s].nxt == Some(scan);
+            if !ends && around && !self.goes_before(scan, s)? {
+                return Some(Some(s));
             }
         }
         Some(None)
     }
 
-    /// Whether the next run of `inner` is in the one that `outer` ends next. It
-    /// is not if it is still to end, as `outer` waits for that, nor if that
-    /// run's points, which `.BCPT` tells, have had theirs. `None` when the
-    /// record is lost before it tells.
-    fn in_this_run(&self, outer: usize, inner: usize) -> Option<bool> {
-        let ends = self.ahead.iter().any(|msg| match msg {
-            Msg::Data(d) => d.scan == inner && d.val == 1,
-            Msg::Steps(d, steps) => d.scan == inner && steps.contains(&1),
-            _ => false,
-        });
-        if !ends {
+    /// Whether the next run of `inner` goes before the next step of `outer`:
+    /// before a start if it began earlier, before an end if it was for a point
+    /// of that run. `None` when the record is lost before it tells.
+    fn goes_before(&mut self, inner: usize, outer: usize) -> Option<bool> {
+        let began = self.starts(inner);
+        let Some(&start) = began.iter().flatten().next() else {
+            return Some(false);
+        };
+        let hidden = match self.starts(outer)[..] {
+            [] => false,
+            [None, ..] => return Some(false),
+            [Some(at), ref later @ ..] => {
+                let hidden = start >= at;
+                if hidden && (began[0].is_some() || !later.is_empty()) {
+                    return Some(false);
+                }
+                hidden
+            }
+        };
+        let ends = self.steps_of(outer).is_some_and(|(_, _, s)| s[0] == 1);
+        if !ends && !hidden {
+            return Some(true);
+        }
+        if ends && self.scans[outer].nxt != Some(inner) {
             return Some(false);
         }
-        let c = &self.chans[outer];
-        match (0..8).find_map(|_| fetch_bcpt(&self.ca, c)) {
-            Some(points) => Some(self.scans[outer].inner_runs < points),
-            None => (!c.unsettled.load(Ordering::Relaxed)).then_some(false),
+        if !self.settled(outer) {
+            return None;
         }
+        let c = &self.chans[outer];
+        let counts = self.ca.values(&[(&c.cpt, DBR_LONG), (&c.bcpt, DBR_LONG)]);
+        if counts.iter().any(Option::is_none) && self.misses_a_record() {
+            return None;
+        }
+        let count = |i: usize| Some(counts[i].as_ref()?.value.to_f64()? as i64);
+        // the run it hides gave the one `outer` started a point, if that has one
+        let later = hidden && count(0) != Some(0);
+        // an abort leaves the run of a point that is not counted
+        let full = ends && count(1).is_some_and(|n| self.scans[outer].inner_runs > n);
+        Some(!later && !full)
+    }
+
+    /// The stamps of the starts of `scan` in the queue, `None` for one that
+    /// its record told no more.
+    fn starts(&self, scan: usize) -> Vec<Option<WallTime>> {
+        let mut starts = Vec::new();
+        for msg in &self.ahead {
+            let (d, steps) = match msg {
+                Msg::Data(d) => (d, std::slice::from_ref(&d.val)),
+                Msg::Steps(d, steps) => (d, *steps),
+                _ => continue,
+            };
+            let n = steps.iter().filter(|&&step| step == 0).count();
+            if d.scan == scan && n > 0 && !self.is_old(d) {
+                starts.resize(starts.len() + n - 1, None);
+                starts.push(Some(d.stamp));
+            }
+        }
+        starts
     }
 
     /// Take the first step `scan` has left.
@@ -3582,7 +3622,8 @@ mod tests {
                  record(ai, \"PV\") { field(DESC, \"new\") field(EGU, \"mm\") }\n\
                  record(ao, \"D0\") {}\nrecord(ao, \"D1\") {}\nrecord(ao, \"D2\") {}\n\
                  record(ao, \"H0\") {}\nrecord(ao, \"H1\") {}\nrecord(ao, \"H2\") {}\n\
-                 record(ao, \"B0\") {}\nrecord(ao, \"B1\") {}\nrecord(ao, \"B2\") {}\n",
+                 record(ao, \"B0\") {}\nrecord(ao, \"B1\") {}\nrecord(ao, \"B2\") {}\n\
+                 record(ao, \"C0\") {}\nrecord(ao, \"C1\") {}\nrecord(ao, \"C2\") {}\n",
                 &std::collections::HashMap::new(),
             )
             .unwrap()
@@ -3631,6 +3672,14 @@ mod tests {
             self.scans.push(scan);
             self.chans.push(ScanChans::new());
             self.chans.last_mut().unwrap().points = 2;
+        }
+
+        fn has_records(&mut self) {
+            for (s, c) in self.chans.iter_mut().enumerate() {
+                let served = |f| Some(self.ca.search(format!("{f}{s}")).expect("served here"));
+                (c.data, c.hand_shake) = (served("D"), served("H"));
+                (c.cpt, c.bcpt) = (served("C"), served("B"));
+            }
         }
 
         fn directory(&mut self, dir: &std::path::Path) {
@@ -3974,15 +4023,25 @@ mod tests {
         .await;
     }
 
-    /// The records of `t.scans`, each started by the points of the one before,
-    /// in two scans of the first. Before step `from` those of `lost` go away.
+    /// Runs of the records of `t.scans`, each started by the points of the one
+    /// before.
+    struct Nested {
+        /// Each start (0) and end (1) of a scan.
+        steps: Vec<(usize, i16)>,
+        /// The points an outer run is to have at its start.
+        npts: i64,
+        /// The points an inner run gives the one around it.
+        points: i16,
+    }
+
+    /// The runs of `nested`. Before step `from` those of `lost` go away.
     /// They return `hidden` steps later, or when none goes on unanswered, and
     /// tell where they are in that order; the last `late` events of before may
     /// be in the queue still. After `again` messages they are lost once more.
     /// The files, and whether so many steps were hidden.
     fn nested_scans_with_a_break(
         t: &mut Task,
-        steps: &[(usize, i16)],
+        nested: &Nested,
         (from, late, hidden, again): (usize, usize, usize, Option<usize>),
         lost: &[usize],
     ) -> (std::collections::BTreeMap<String, Vec<u8>>, bool) {
@@ -4005,7 +4064,16 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         t.directory(dir.path());
-        t.scans[0].counter = 1;
+        let steps = &nested.steps;
+        let innermost = t.scans.len() - 1;
+        for s in 0..=innermost {
+            set(t, &t.chans[s].data, 1);
+            t.scans[s].counter = 1;
+            if s != innermost {
+                t.scans[s].next_npts = nested.npts;
+            }
+        }
+        let mut cpt = vec![0; t.scans.len()];
         let mut stamps: Vec<_> = t.chans.iter().map(|c| c.run).collect();
         let mut times = Vec::new();
         let (mut away, mut all) = (false, false);
@@ -4050,15 +4118,23 @@ mod tests {
             };
             set(t, &t.chans[s].data, val);
             if val == 0 {
+                cpt[s] = 0;
+                set(t, &t.chans[s].cpt, 0);
                 stamps[s] = get(t, &t.chans[s].data).1;
                 times.push(epics_time_to_strftime(STAMP_FORMAT, stamps[s]));
             } else {
                 t.scans[s].det[0].dxda = Some(vec![k as f32; 2]);
-                let run = steps[..k].iter().rev().take_while(|&&step| step != (s, 0));
-                let points = run.filter(|&&step| step == (s + 1, 1)).count() as i16;
-                let innermost = s + 1 == t.scans.len();
-                set(t, &t.chans[s].bcpt, if innermost { 2 } else { points });
+                if s == innermost {
+                    cpt[s] = 2;
+                    set(t, &t.chans[s].cpt, 2);
+                }
+                set(t, &t.chans[s].bcpt, cpt[s]);
                 set(t, &t.chans[s].hand_shake, 1);
+                let of_this_run = s > 0 && stamps[s] > stamps[s - 1];
+                if of_this_run && get(t, &t.chans[s - 1].data).0 == 0 {
+                    cpt[s - 1] += nested.points;
+                    set(t, &t.chans[s - 1].cpt, cpt[s - 1]);
+                }
             }
             if !away || !lost.contains(&s) {
                 send(t, s, stamps[s]);
@@ -4078,6 +4154,37 @@ mod tests {
             }
         }
         (saved, all)
+    }
+
+    /// The runs of `nested` have the same files with the records of each of
+    /// `lost` away, before any step up to `last` and for any number of them.
+    fn a_break_changes_no_file(
+        t: &mut Task,
+        nested: &Nested,
+        last: usize,
+        lost: &[&[usize]],
+        breaks: &[(usize, Option<usize>)],
+    ) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let (whole, _) = nested_scans_with_a_break(t, nested, (0, 0, 0, None), &[]);
+        let steps = &nested.steps;
+        for from in 0..=last {
+            let cases = breaks
+                .iter()
+                .flat_map(|b| lost.iter().map(move |o| (b, *o)));
+            for (&(late, again), lost) in cases {
+                for hidden in 0.. {
+                    let at = (from, late, hidden, again);
+                    let (saved, all) = nested_scans_with_a_break(t, nested, at, lost);
+                    let names: Vec<_> = saved.keys().collect();
+                    assert!(whole == saved, "{steps:?} {at:?} {lost:?}: {names:?}");
+                    assert_eq!(t.nb_scan_running, 0, "{steps:?} {at:?} {lost:?}");
+                    if !all {
+                        break;
+                    }
+                }
+            }
+        }
+        whole
     }
 
     /// Nested scans whose records are lost, before any step and for any number
@@ -4107,41 +4214,172 @@ mod tests {
                 let (scan, i, val) = (1, 0, 1.0);
                 t.dispatch(Msg::Txcd { scan, i, val });
             }
-            for s in 0..levels {
-                let served = |name| Some(t.ca.search(name).expect("served here"));
-                let [data, hand_shake, bcpt] = ["D", "H", "B"].map(|f| served(format!("{f}{s}")));
-                let c = &mut t.chans[s];
-                (c.data, c.hand_shake, c.bcpt) = (data, hand_shake, bcpt);
-            }
+            t.has_records();
             for inside in 1..=2 {
                 let mut steps = Vec::new();
                 nested(0, levels, inside, &mut steps);
-                let (whole, _) = nested_scans_with_a_break(t, &steps, (0, 0, 0, None), &[]);
+                // the second outer scan is as the first
+                let last = steps.len() / 2 + 1;
+                let (npts, points) = (2, 1);
+                let nested = Nested {
+                    steps,
+                    npts,
+                    points,
+                };
+                let whole = a_break_changes_no_file(t, &nested, last, lost, breaks);
                 let names: Vec<_> = whole.keys().collect();
                 assert_eq!(names, ["t_0001.mda", "t_0001_01.mda"]);
-                // the second outer scan is as the first
-                for from in 0..=steps.len() / 2 + 1 {
-                    let cases = breaks
-                        .iter()
-                        .flat_map(|b| lost.iter().map(move |o| (b, *o)));
-                    for (&(late, again), lost) in cases {
-                        for hidden in 0.. {
-                            let at = (from, late, hidden, again);
-                            let (saved, all) = nested_scans_with_a_break(t, &steps, at, lost);
-                            let names: Vec<_> = saved.keys().collect();
-                            assert!(whole == saved, "{at:?} {lost:?}: {names:?}");
-                            assert_eq!(t.nb_scan_running, 0, "{at:?} {lost:?}");
-                            if !all {
-                                break;
-                            }
-                        }
-                    }
-                }
             }
             let in_vain = |c: &ScanChans| c.given_up > 0;
             assert!(!t.chans.iter().any(in_vain), "a record told, waited for");
         })
         .await;
+    }
+
+    /// [`a_break_changes_no_file`] of two scans, the outer one's runs being
+    /// others than of a full number of points with an inner run each.
+    async fn a_break_changes_no_file_of(steps: &'static [(usize, i16)], npts: i64, points: i16) {
+        on_task_thread(move |t| {
+            t.has_records();
+            let steps = steps.to_vec();
+            let last = steps.len();
+            let nested = Nested {
+                steps,
+                npts,
+                points,
+            };
+            let lost: &[&[usize]] = &[&[0, 1], &[1, 0], &[0], &[1]];
+            let breaks = [(0, None), (1, None), (0, Some(0)), (0, Some(1))];
+            a_break_changes_no_file(t, &nested, last, lost, &breaks);
+        })
+        .await;
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn a_break_changes_no_file_of_an_aborted_scan() {
+        let steps = &[
+            (0, 0),
+            (1, 0),
+            (1, 1),
+            (1, 0),
+            (0, 1),
+            (1, 1),
+            (0, 0),
+            (1, 0),
+            (1, 1),
+            (1, 0),
+            (1, 1),
+            (0, 1),
+        ];
+        a_break_changes_no_file_of(steps, 2, 1).await;
+    }
+
+    /// The record waits for its inner scan before it starts again.
+    #[epics_base_rs::epics_test]
+    async fn a_break_changes_no_file_of_a_scan_started_after_an_abort() {
+        let steps = &[
+            (0, 0),
+            (1, 0),
+            (0, 1),
+            (1, 1),
+            (0, 0),
+            (1, 0),
+            (1, 1),
+            (1, 0),
+            (1, 1),
+            (0, 1),
+        ];
+        a_break_changes_no_file_of(steps, 2, 1).await;
+    }
+
+    /// Aborted twice, it does not.
+    #[epics_base_rs::epics_test]
+    async fn a_break_changes_no_file_of_a_scan_aborted_and_started_again() {
+        let steps = &[
+            (0, 0),
+            (1, 0),
+            (0, 1),
+            (0, 0),
+            (1, 1),
+            (1, 0),
+            (1, 1),
+            (1, 0),
+            (1, 1),
+            (0, 1),
+        ];
+        a_break_changes_no_file_of(steps, 2, 1).await;
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn a_break_changes_no_file_of_a_scan_given_more_points() {
+        let steps = &[
+            (0, 0),
+            (1, 0),
+            (1, 1),
+            (1, 0),
+            (1, 1),
+            (0, 1),
+            (0, 0),
+            (1, 0),
+            (1, 1),
+            (1, 0),
+            (1, 1),
+            (0, 1),
+        ];
+        a_break_changes_no_file_of(steps, 1, 1).await;
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn a_break_changes_no_file_of_a_scan_of_arrays() {
+        let steps = &[
+            (0, 0),
+            (1, 0),
+            (1, 1),
+            (0, 1),
+            (0, 0),
+            (1, 0),
+            (1, 1),
+            (0, 1),
+        ];
+        a_break_changes_no_file_of(steps, 2, 2).await;
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn a_break_changes_no_file_of_an_inner_scan_run_alone() {
+        let steps = &[
+            (1, 0),
+            (1, 1),
+            (0, 0),
+            (1, 0),
+            (1, 1),
+            (0, 1),
+            (1, 0),
+            (1, 1),
+            (0, 0),
+            (1, 0),
+            (1, 1),
+            (0, 1),
+        ];
+        a_break_changes_no_file_of(steps, 1, 1).await;
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn a_break_changes_no_file_of_an_inner_scan_run_alone_after_an_abort() {
+        let steps = &[
+            (0, 0),
+            (1, 0),
+            (1, 1),
+            (1, 0),
+            (0, 1),
+            (1, 1),
+            (1, 0),
+            (1, 1),
+            (0, 0),
+            (1, 0),
+            (1, 1),
+            (0, 1),
+        ];
+        a_break_changes_no_file_of(steps, 3, 1).await;
     }
 
     #[epics_base_rs::epics_test]
@@ -5004,8 +5242,9 @@ mod tests {
         .await;
     }
 
-    /// An outer record lost again as it is asked how many points its run had is
-    /// asked once it is back; one whose count alone stays away is not waited for.
+    /// An outer record whose `.CPT` or `.BCPT` is not back yet, or is lost again
+    /// as it is asked, is asked once it is back; one whose count alone stays away
+    /// is not waited for.
     #[epics_base_rs::epics_test]
     async fn an_outer_count_lost_moves_no_inner_run() {
         on_task_thread(|t| {
@@ -5016,23 +5255,34 @@ mod tests {
                 let [data, hand_shake] = ["D", "H"].map(|f| served(t, format!("{f}{s}")));
                 (t.chans[s].data, t.chans[s].hand_shake) = (data, hand_shake);
             }
-            t.ca.put(served(t, "B0".into()).as_ref(), EpicsValue::Short(2));
-            for (i, line) in [Line::Drops, Line::Down].into_iter().enumerate() {
+            // for no point counted, the hidden run was not for one of the outer's
+            let cases = [
+                (0, Line::Returns, 2, 2),
+                (0, Line::Drops, 2, 2),
+                (1, Line::Drops, 0, 3),
+                (1, Line::Down, 2, 2),
+            ];
+            for (i, (count, line, points, saved)) in cases.into_iter().enumerate() {
+                t.ca.put(served(t, "B0".into()).as_ref(), EpicsValue::Short(points));
                 let sub = dir.path().join(i.to_string());
                 std::fs::create_dir(&sub).unwrap();
                 t.directory(&sub);
                 (t.scans[0].counter, t.scans[1].counter) = (1, 1);
-                let again = line == Line::Drops;
                 t.data(0, 0);
                 t.data(1, 0);
                 t.finish(1, 1.0);
-                t.chans[0].bcpt = Some(Arc::new(Lined {
-                    chan: served(t, "B0".into()).unwrap(),
-                    line: Arc::new(Mutex::new(line)),
-                    breaks: t.chans[0].breaks.clone(),
-                    unsettled: t.chans[0].unsettled.clone(),
-                    puts: Default::default(),
-                }));
+                let lines = [0, 1].map(|_| Arc::new(Mutex::new(Line::Up)));
+                let lined = |n: usize, name: &str| {
+                    let lined: Chan = Arc::new(Lined {
+                        chan: served(t, name.into()).unwrap(),
+                        line: lines[n].clone(),
+                        breaks: t.chans[0].breaks.clone(),
+                        unsettled: t.chans[0].unsettled.clone(),
+                        puts: Default::default(),
+                    });
+                    Some(lined)
+                };
+                (t.chans[0].cpt, t.chans[0].bcpt) = (lined(0, "C0"), lined(1, "B0"));
                 // the inner scan's second run, the outer's end and start and
                 // the inner's start are hidden
                 let stamps = [0, 1].map(|s| {
@@ -5042,16 +5292,79 @@ mod tests {
                     let told = t.ca.get(&data.unwrap(), DBR_TIME_SHORT, 1, 1.0);
                     told.expect("served here").timestamp
                 });
-                t.tells(0, stamps[0], 0, 1 + usize::from(again));
                 t.tells(1, stamps[1], 0, 1);
+                t.tells(0, stamps[0], 0, 1);
+                t.hear_the_lost();
+                if line == Line::Drops {
+                    let breaks = t.chans[0].breaks.load(Ordering::Relaxed) + 1;
+                    let msg = Msg::Data(Data {
+                        scan: 0,
+                        stamp: stamps[0],
+                        val: 0,
+                        breaks,
+                    });
+                    assert!(t.ca.tx.try_send(msg).is_ok(), "the queue has room");
+                }
+                *lines[count].lock() = line;
+                t.chans[0].unsettled.store(true, Ordering::Relaxed);
+                while let Some(msg) = t.ahead.pop_front() {
+                    t.dispatch(msg);
+                }
                 t.take_all();
                 assert_eq!((t.scans[0].data, t.scans[1].data), (0, 0));
-                if again {
-                    let (outer, inner) = (&t.scans[0], &t.scans[1]);
-                    assert_eq!((outer.inner_runs, inner.outer, inner.slot), (1, Some(0), 0));
-                }
+                let (outer, inner) = (&t.scans[0], &t.scans[1]);
+                assert_eq!((outer.inner_runs, inner.outer, inner.slot), (1, Some(0), 0));
                 t.finish(1, 3.0);
                 t.finish(0, 4.0);
+                assert_eq!(files(&sub).len(), saved, "{i}");
+            }
+        })
+        .await;
+    }
+
+    /// The outer scan ended behind a break, and the start of its last inner run
+    /// is in the queue still: that one's end may come after what the outer
+    /// record tells, and the outer's count be refused, its line being settled
+    /// or not.
+    #[epics_base_rs::epics_test]
+    async fn the_last_inner_run_is_inside_whatever_else_is_told() {
+        on_task_thread(|t| {
+            t.has_records();
+            t.ca.put(t.chans[0].bcpt.as_ref(), EpicsValue::Short(2));
+            let count = t.chans[0].bcpt.take();
+            for (line, settled) in [
+                (Line::Up, true),
+                (Line::Denied, true),
+                (Line::Denied, false),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                t.directory(dir.path());
+                t.chans[0].bcpt = Some(Arc::new(Lined {
+                    chan: count.clone().unwrap(),
+                    line: Arc::new(Mutex::new(line)),
+                    breaks: Default::default(),
+                    unsettled: Default::default(),
+                    puts: Default::default(),
+                }));
+                let stamps = [1, 2, 3].map(|n| t.chans[0].run + Duration::from_secs(n));
+                t.told(0, stamps[0], 0, 0);
+                t.told(1, stamps[1], 0, 0);
+                t.finish(1, 1.0);
+                t.tells(1, stamps[2], 0, 0);
+                t.tells(0, stamps[0], 1, 1);
+                t.scans[1].det[0].dxda = Some(vec![2.0; 2]);
+                t.tells(1, stamps[2], 1, 0);
+                let start = t.rx.try_recv().unwrap();
+                t.ahead.push_back(start);
+                t.hear_the_lost();
+                t.chans[0].unsettled.store(!settled, Ordering::Relaxed);
+                while let Some(msg) = t.ahead.pop_front() {
+                    t.dispatch(msg);
+                }
+                assert_eq!((t.scans[1].outer, t.scans[1].slot), (Some(0), 1));
+                t.take_all();
+                assert_eq!((t.scans[0].data, t.scans[1].data), (1, 1));
+                assert_eq!(files(dir.path()).len(), 1);
             }
         })
         .await;

@@ -356,6 +356,20 @@ impl Ca {
         self.gets(&[(ch, dbr_type, count)], secs)?.pop()?.ok()
     }
 
+    /// Single values, asked for again while an answer is lost. `None` for a
+    /// channel there is not, or that refuses.
+    fn values(&self, reqs: &[(&Option<Chan>, u16)]) -> Option<Vec<Option<Snapshot>>> {
+        let asked: Vec<_> = reqs
+            .iter()
+            .filter_map(|&(ch, t)| Some((ch.as_ref()?, t, 1)))
+            .collect();
+        let lost = |got: &Result<_, String>| got.as_ref().is_err_and(|e| gone(e));
+        let got = (0..8).find_map(|_| self.gets(&asked, 5.0).filter(|g| !g.iter().any(lost)))?;
+        let mut got = got.into_iter();
+        let value = |(ch, _): &(&Option<Chan>, u16)| ch.as_ref().and_then(|_| got.next()?.ok());
+        Some(reqs.iter().map(value).collect())
+    }
+
     /// `ca_array_put`, issued and not waited on.
     fn put(&self, ch: Option<&Chan>, v: EpicsValue) {
         if let Some(ch) = ch {
@@ -496,6 +510,8 @@ struct ScanChans {
     data_conn: Option<ClientSubscription>,
     /// The record's connection came or went since [`Task::settled`].
     unsettled: Arc<AtomicBool>,
+    /// The record was away since its settings were read.
+    stale: bool,
     /// The stamp that came with the last `.DATA`.
     run: WallTime,
     subs: Vec<Monitor>,
@@ -536,6 +552,7 @@ impl ScanChans {
             cpt_time: Arc::new(Mutex::new(Instant::now())),
             data_conn: None,
             unsettled: Arc::default(),
+            stale: false,
             run: WallTime::UNIX_EPOCH,
             subs: Vec::new(),
         }
@@ -1704,6 +1721,10 @@ impl Task {
                 debug!(2, "saveDataTask: MSG_SCAN_DATA, val={val}\n");
                 let steps = self.data_steps(scan, stamp, val, resumed);
                 for &step in steps {
+                    if step == 0 && !self.refresh(scan) {
+                        return;
+                    }
+                    self.chans[scan].run = stamp;
                     self.data_monitor(scan, step);
                     self.proc_scan_data(scan, stamp, step);
                     if step == 1 {
@@ -1781,8 +1802,8 @@ impl Task {
     /// Wait for the channels of `scan`'s record, which return one by one
     /// after a break. `false` while none is back: what came from the record
     /// is then from before the break, and its monitors tell it again.
-    fn settled(&self, scan: usize) -> bool {
-        let c = &self.chans[scan];
+    fn settled(&mut self, scan: usize) -> bool {
+        let c = &mut self.chans[scan];
         while c.unsettled.swap(false, Ordering::Relaxed) {
             let mut all = c.devices();
             all.extend([&c.data, &c.npts, &c.cpt, &c.bcpt].map(Option::as_ref));
@@ -1792,8 +1813,101 @@ impl Task {
             }
             all.push(c.hand_shake.as_ref());
             self.ca.pend(&all, 5.0);
+            c.stale = true;
         }
         true
+    }
+
+    /// Give a start of `scan` the settings its record and those inside it hold
+    /// now: after a break `.DATA` may tell of it before their monitors tell
+    /// what changed. `false` when the record is lost again: it is told anew.
+    fn refresh(&mut self, scan: usize) -> bool {
+        let mut k = 0;
+        while let Some(&s) = mda::chain(&self.scans, scan).get(k) {
+            if self.chans[s].unsettled.load(Ordering::Relaxed) {
+                self.ca.pend(&[self.chans[s].data.as_ref()], 5.0);
+            }
+            if self.settled(s) && std::mem::take(&mut self.chans[s].stale) {
+                self.read_settings(s);
+            }
+            k += 1;
+        }
+        let c = &self.chans[scan];
+        !c.stale && !c.unsettled.load(Ordering::Relaxed)
+    }
+
+    /// Take the settings `scan`'s record holds as its monitors would tell them.
+    /// A link of the name it had is left: it was up, or no scan had started.
+    fn read_settings(&mut self, scan: usize) {
+        let (c, s) = (&self.chans[scan], &self.scans[scan]);
+        type Link<'a> = (
+            [&'a Option<Chan>; 2],
+            &'a PvString,
+            usize,
+            fn(usize, usize, i16) -> Msg,
+        );
+        let mut links: Vec<Link> = Vec::new();
+        for (i, p) in s.pos.iter().enumerate() {
+            links.push(([&c.pxnv[i], &c.pxpv[i]], &p.pxpv, i, |scan, i, val| {
+                Msg::Pxnv { scan, i, val }
+            }));
+            links.push(([&c.rxnv[i], &c.rxpv[i]], &p.rxpv, i, |scan, i, val| {
+                Msg::Rxnv { scan, i, val }
+            }));
+        }
+        for (i, d) in s.det.iter().enumerate() {
+            links.push(([&c.dxnv[i], &c.dxpv[i]], &d.dxpv, i, |scan, i, val| {
+                Msg::Dxnv { scan, i, val }
+            }));
+        }
+        for (i, t) in s.trg.iter().enumerate() {
+            links.push(([&c.txnv[i], &c.txpv[i]], &t.txpv, i, |scan, i, val| {
+                Msg::Txnv { scan, i, val }
+            }));
+        }
+        let mut reqs = vec![(&c.npts, DBR_LONG)];
+        reqs.extend(c.pxsm.iter().map(|ch| (ch, DBR_STRING)));
+        reqs.extend(c.txcd.iter().map(|ch| (ch, DBR_FLOAT)));
+        reqs.extend(
+            links
+                .iter()
+                .flat_map(|l| [(l.0[0], DBR_SHORT), (l.0[1], DBR_STRING)]),
+        );
+        let Some(got) = self.ca.values(&reqs) else {
+            return;
+        };
+        let mut got = got.into_iter().map(|v| v.map(|v| v.value));
+        let mut next = || got.next().flatten();
+        let mut told = Vec::new();
+        if let Some(v) = next() {
+            let val = v.to_f64().unwrap_or(0.0) as i32;
+            told.push(Msg::Npts { scan, val });
+        }
+        for i in 0..SCAN_NBP {
+            if let Some(v) = next() {
+                let dest = Dest::Pxsm(scan, i);
+                told.push(Msg::Text {
+                    dest,
+                    val: value_string(&v),
+                });
+            }
+        }
+        for i in 0..SCAN_NBT {
+            if let Some(v) = next() {
+                let val = v.to_f64().unwrap_or(0.0) as f32;
+                told.push(Msg::Txcd { scan, i, val });
+            }
+        }
+        for (_, held, i, msg) in links {
+            if let (Some(nv), Some(pv)) = (next(), next()) {
+                if bounded(value_string(&pv), PVNAME_STRINGSZ) != *held {
+                    told.push(msg(scan, i, nv.to_f64().unwrap_or(0.0) as i16));
+                }
+            }
+        }
+        for msg in told {
+            self.dispatch(msg);
+        }
     }
 
     /// The starts (0) and ends (1) of `scan` that `.DATA` at `val` tells of.
@@ -1810,7 +1924,7 @@ impl Task {
     ) -> &'static [i16] {
         let last = self.scans[scan].data;
         let run = self.chans[scan].run;
-        let steps: &[i16] = match (last, val) {
+        match (last, val) {
             (0, 0) if resumed && run == stamp => {
                 if self.answer_lost(scan) && self.holds_a_run_before(scan, stamp) == Some(true) {
                     self.hand_shake_done(scan);
@@ -1823,11 +1937,11 @@ impl Task {
             (_, 1) => &[1],
             (1, _) if !resumed => &[0],
             _ => match self.holds_a_run_before(scan, stamp) {
-                None => return &[],
+                None => &[],
                 Some(false) => &[0],
                 Some(true) if last == 1 && self.answer_lost(scan) => {
                     match self.holds_what_was_saved(scan) {
-                        None => return &[],
+                        None => &[],
                         Some(true) => {
                             self.hand_shake_done(scan);
                             &[0]
@@ -1838,9 +1952,7 @@ impl Task {
                 Some(true) if last == 1 => &[0, 1, 0],
                 Some(true) => &[1, 0],
             },
-        };
-        self.chans[scan].run = stamp;
-        steps
+        }
     }
 
     /// Whether `scan`'s record, in the run it began at `stamp`, still has the
@@ -3250,7 +3362,8 @@ mod tests {
             .db_string(
                 "record(ao, \"X\") {}\nrecord(ao, \"D\") {}\nrecord(stringin, \"N\") {}\n\
                  record(waveform, \"A\") { field(FTVL, \"FLOAT\") field(NELM, \"2\") }\n\
-                 record(waveform, \"P\") { field(FTVL, \"DOUBLE\") field(NELM, \"2\") }\n",
+                 record(waveform, \"P\") { field(FTVL, \"DOUBLE\") field(NELM, \"2\") }\n\
+                 record(ai, \"PV\") { field(DESC, \"new\") field(EGU, \"mm\") }\n",
                 &std::collections::HashMap::new(),
             )
             .unwrap()
@@ -4219,6 +4332,141 @@ mod tests {
                 assert_eq!(files(&sub).len(), 1, "{case}");
                 assert_eq!(t.nb_scan_running, 0, "{case}");
                 assert_eq!(*plain.get_or_insert(saved.clone()), saved, "{case}");
+            }
+        })
+        .await;
+    }
+
+    /// A break hides what changed in a record. Its next start, told first when
+    /// it is back, has the file of one whose changes were told before it.
+    #[epics_base_rs::epics_test]
+    async fn a_start_takes_what_changed_in_a_break() {
+        on_task_thread(|t| {
+            RETRY_WAIT_IN_SECS.store(0, Ordering::Relaxed);
+            let dir = tempfile::tempdir().unwrap();
+            let line = Arc::new(Mutex::new(Line::Up));
+            let [ok, one, name, data] = ["D", "X", "N", "D"].map(|name| {
+                let chan: Chan = Arc::new(Lined {
+                    chan: t.ca.search(name).expect("served here"),
+                    line: line.clone(),
+                    unsettled: t.chans[1].unsettled.clone(),
+                    puts: Default::default(),
+                });
+                Some(chan)
+            });
+            let status = ok.clone();
+            t.ca.put(one.as_ref(), EpicsValue::Double(1.0));
+            t.ca.put(name.as_ref(), EpicsValue::String("PV".into()));
+            let c = &mut t.chans[1];
+            (c.npts, c.txcd[0], c.pxsm[0], c.data) = (one.clone(), one, name.clone(), data);
+            (c.pxnv[0], c.pxpv[0]) = (ok.clone(), name.clone());
+            (c.rxnv[0], c.rxpv[0]) = (ok.clone(), name.clone());
+            (c.dxnv[0], c.dxpv[0]) = (ok.clone(), name.clone());
+            (c.txnv[0], c.txpv[0]) = (ok, name);
+            t.scans[1].pos[0].pxra = vec![0.0; 2];
+
+            let tell_changes = |t: &mut Task| {
+                let (scan, i, val) = (1, 0, XXNV_OK);
+                let dest = Dest::Pxsm(scan, i);
+                for msg in [
+                    Msg::Npts { scan, val: 1 },
+                    Msg::Pxnv { scan, i, val },
+                    Msg::Text {
+                        dest,
+                        val: "PV".into(),
+                    },
+                    Msg::Rxnv { scan, i, val },
+                    Msg::Dxnv { scan, i, val },
+                    Msg::Txnv { scan, i, val },
+                    Msg::Txcd { scan, i, val: 1.0 },
+                ] {
+                    t.dispatch(msg);
+                }
+            };
+            let as_before = |t: &mut Task| {
+                let mut s = Scan::new("inner");
+                s.data = 1;
+                (s.mpts, s.next_npts, s.bcpt) = (2, 2, 2);
+                (s.pos[0].pxsm, s.pos[0].pxra) = ("OLD".into(), vec![0.0; 2]);
+                (s.det[0].dxnv, s.det[0].dxpv) = (XXNV_OK, "OLD".into());
+                s.det[0].dxda = Some(vec![0.0; 2]);
+                t.scans[1] = s;
+                t.chans[1].stale = false;
+            };
+            let second = t.chans[1].run + Duration::from_secs(1);
+            let tell = |t: &mut Task, val, resumed| {
+                t.dispatch(Msg::Data {
+                    scan: 1,
+                    stamp: second,
+                    val,
+                    resumed,
+                })
+            };
+            let mut plain = [None, None];
+            for (i, (case, outer)) in [
+                ("told", false),
+                ("start missed", false),
+                ("end told first", false),
+                ("an answer lost", false),
+                ("lost again", false),
+                ("the end before missed, lost again", false),
+                ("told, start missed, then links down", false),
+                ("told", true),
+                ("start missed", true),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                as_before(t);
+                if case.starts_with("the end before") {
+                    t.directory(&dir.path().join("gone"));
+                    t.data(1, 0);
+                }
+                let sub = dir.path().join(i.to_string());
+                std::fs::create_dir(&sub).unwrap();
+                t.directory(&sub);
+                (t.scans[0].counter, t.scans[1].counter) = (1, 1);
+                if case.starts_with("told") {
+                    tell_changes(t);
+                }
+                let down = case.ends_with("down");
+                t.ca.put(
+                    status.as_ref(),
+                    EpicsValue::Double(if down { 6.0 } else { 0.0 }),
+                );
+                if case != "told" {
+                    t.chans[1].unsettled.store(true, Ordering::Relaxed);
+                }
+                if case == "end told first" {
+                    t.data(1, 1);
+                }
+                *line.lock() = match case {
+                    "an answer lost" => Line::Breaks,
+                    _ if case.ends_with("lost again") => Line::Drops,
+                    _ if outer => Line::Returns,
+                    _ => Line::Up,
+                };
+                if outer {
+                    t.data(0, 0);
+                }
+                tell(t, 0, case != "end told first");
+                if case.ends_with("lost again") {
+                    assert!(files(&sub).is_empty(), "{case}: told anew later");
+                    *line.lock() = Line::Up;
+                    tell(t, 0, true);
+                }
+                if case != "told" {
+                    tell_changes(t);
+                }
+                t.finish(1, 1.0);
+                if outer {
+                    t.finish(0, 2.0);
+                }
+                t.chans[1].run = WallTime::UNIX_EPOCH;
+                let saved = files(&sub);
+                assert_eq!(saved.keys().collect::<Vec<_>>(), ["t_0001.mda"], "{case}");
+                let plain = plain[usize::from(outer)].get_or_insert(saved.clone());
+                assert!(*plain == saved, "{case}, outer {outer}");
             }
         })
         .await;

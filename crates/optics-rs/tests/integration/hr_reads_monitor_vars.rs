@@ -141,11 +141,8 @@ async fn boot_on(
     after_pini(&db);
     seq(&hrCtl, "P=H:, N=1, M_PHI1=p1, M_PHI2=p2", 0, &db).expect("hrCtl starts");
     // The boot phiLimits pass: theta1Hi = HLM in degrees.
+    wait_string(&ioc, "H:HR1_SeqMsg1SI", "Motor Soft Limit Changed").await;
     wait_near(&ioc, "H:HR1_Theta1AO.DRVH", 1.5e6 * UR2D).await;
-    assert_eq!(
-        string_of(&ioc, "H:HR1_SeqMsg1SI").await,
-        "Motor Soft Limit Changed"
-    );
     (ioc, scan)
 }
 
@@ -233,6 +230,16 @@ async fn wait_near(ioc: &PvDatabase, pv: &str, want: f64) {
     panic!("{pv} = {}, want {want}", f64_of(ioc, pv).await);
 }
 
+async fn wait_string(ioc: &PvDatabase, pv: &str, want: &str) {
+    for _ in 0..100 {
+        if string_of(ioc, pv).await == want {
+            return;
+        }
+        task::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(string_of(ioc, pv).await, want, "{pv}");
+}
+
 /// A motor soft-limit change, UseSet=Set and UseSet=Use each run C's
 /// phiLimits (hrCtl.st:708-714, :776-794): Set zeroes the drive limits,
 /// Use derives them again from the motor HLM/LLM.
@@ -282,7 +289,8 @@ async fn set_mode_takes_e_as_its_own_limit_put_clamped_it() {
     }
     let (ioc, _scan) = boot().await;
     let db = PvDatabase::clone(&ioc);
-    // The oracle's limits, which leave ELo negative.
+    // The oracle's limits, which leave ELo negative with both crystals in use.
+    post(&db, "H:HR1_Mode2MO", EpicsValue::Enum(1));
     for (rec, field, v) in [
         ("H:p1", "HLM", 90.0),
         ("H:p1", "LLM", -10.0),
@@ -296,16 +304,8 @@ async fn set_mode_takes_e_as_its_own_limit_put_clamped_it() {
     wait_near(&ioc, "H:HR1_EAO.DRVL", -229.18127).await;
     let e = f64_of(&ioc, "H:HR1_EAO").await;
     post_after_enter(&db, |db| post(db, "H:HR1_UseSetBO", EpicsValue::Enum(1))).await;
-    for _ in 0..100 {
-        if string_of(&ioc, "H:HR1_SeqMsg1SI").await == "Wavelength > 2d spacing of crystal 1." {
-            break;
-        }
-        task::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(
-        string_of(&ioc, "H:HR1_SeqMsg1SI").await,
-        "Wavelength > 2d spacing of crystal 1."
-    );
+    let message = "Wavelength > 2d spacing of crystal 1.";
+    wait_string(&ioc, "H:HR1_SeqMsg1SI", message).await;
     wait_near(&ioc, "H:HR1_EAO", e).await;
 }
 
@@ -594,7 +594,7 @@ fn trace_of() -> Vec<String> {
 
 /// With hrCtlDebug set, an opMode change prints C's lines: each state's
 /// entry block and the clauses it takes (hrCtl.st:796-802, :1246-1333,
-/// :602-706).
+/// :602-706). The new limits raise Moving, where C kept the old ones.
 #[epics_base_rs::epics_test]
 async fn debug_prints_c_lines() {
     if !own_process::is_child() {
@@ -609,7 +609,10 @@ async fn debug_prints_c_lines() {
                 "hrCtl:moveHR: NOT putting to motors",
                 "hrCtl:waitForCmndEnter: entry",
                 "hrCtl:waitForCmdEnter: initSeqDone",
-                "hrCtl:waitForCmndEnter: Moving=0; Done=1",
+                "hrCtl:waitForCmndEnter: Moving=1; Done=1",
+                "hrCtl:waitForCmndEnter: asserting 'done'.",
+                "hrCtl:waitForCmnd: entry",
+                "hrCtl:checkAutoMode: entry",
                 "hrCtl:waitForCmnd: entry",
             ]
         );

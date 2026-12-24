@@ -1435,6 +1435,91 @@ impl Scene {
         self.at_when_done(&r, moving, 10.5).await;
     }
 
+    /// The energies shown as reachable begin at `e`.
+    async fn e_from(&self, r: &Rig, e: f64) {
+        r.until(&format!("energies from {e} on"), |r| {
+            (r.f("M:HR1_EAO.DRVL") / e - 1.0).abs() < 1e-4
+        })
+        .await;
+    }
+
+    /// The least energy phi2 lets theta 2 reach when nested: less phi1 and
+    /// theta 1, which are at their least.
+    fn phi2_least(&self, r: &Rig) -> f64 {
+        let degrees = (r.f("M:p2.HLM") - 2.0 * r.f("M:p1.LLM")) / self.degree;
+        self.energy(r, degrees)
+    }
+
+    /// Theta 1 only: phi2's range is no bound for the energy.
+    async fn the_other_crystal_bounds_nothing(self) {
+        let (r, _) = self.start().await;
+        r.put("M:p2.HLM", 230_000.0).await;
+        let both = self.phi2_least(&r);
+        self.e_from(&r, both).await;
+        r.put("M:HR1_Mode2MO", 0.0).await;
+        let phi1 = self.energy(&r, r.f("M:p1.HLM") / self.degree);
+        self.e_from(&r, phi1).await;
+        r.ready(1.0).await;
+        let moving = self.sent_to(&r, 13.0).await;
+        self.at_when_done(&r, moving, 13.0).await;
+        r.put("M:HR1_Mode2MO", 1.0).await;
+        self.e_from(&r, both).await;
+    }
+
+    /// The energy goes on with its tweaks after a new lattice.
+    async fn a_tweak_after_a_lattice_change(self) {
+        let (r, _) = self.start().await;
+        r.put("M:HR1_A1AO", 5.43101).await;
+        r.idle().await;
+        r.put(self.prog.mode, 1.0).await;
+        r.idle().await;
+        r.rests().await;
+        let e = r.f(self.prog.e);
+        r.put("M:HR1_ETweakAI", -100_000.0).await;
+        r.put("M:HR1_EIncBO", 1.0).await;
+        r.until("the tweaked energy", |r| {
+            (r.f(self.prog.e) - (e - 0.1)).abs() < 1e-6
+        })
+        .await;
+        r.rests().await;
+        assert!(
+            (r.f(self.prog.e_rdbk) - (e - 0.1)).abs() < 1e-3,
+            "{}",
+            r.shown()
+        );
+        self.e_from(&r, self.phi2_least(&r)).await;
+    }
+
+    /// The limits are those of the geometry, the world and the angles allowed.
+    async fn the_limits_follow_what_they_are_made_of(self) {
+        let (r, _) = self.start().await;
+        let phi2 = 230_000.0 / self.degree;
+        r.put("M:p2.HLM", 230_000.0).await;
+        self.e_from(&r, self.phi2_least(&r)).await;
+        r.put("M:HR1_GeomMO", 1.0).await;
+        self.e_from(&r, self.energy(&r, phi2)).await;
+        let world = 10_000.0 / self.degree;
+        r.put("M:HR1_worldOffAO", 10_000.0).await;
+        self.e_from(&r, self.energy(&r, phi2 - world)).await;
+        r.put("M:HR1_worldTweakAI", 10_000.0).await;
+        r.put("M:HR1_worldDecBO", 1.0).await;
+        self.e_from(&r, self.energy(&r, phi2)).await;
+        r.put("M:HR1_thetaMax", 12.0).await;
+        self.e_from(&r, self.energy(&r, 12.0)).await;
+    }
+
+    /// Set takes every energy, with a new lattice too.
+    async fn a_lattice_change_in_set_mode(self) {
+        let (r, _) = self.start().await;
+        r.put("M:HR1_UseSetBO", 1.0).await;
+        r.idle().await;
+        r.put("M:HR1_A1AO", 5.43101).await;
+        r.idle().await;
+        for limit in ["EAO.DRVH", "EAO.DRVL", "LambdaAO.DRVH", "LambdaAO.DRVL"] {
+            assert_eq!(r.f(&format!("M:HR1_{limit}")), 0.0, "{limit}");
+        }
+    }
+
     /// The next point as soon as Moving is 0.
     async fn a_scan(self) {
         let (r, _) = self.start().await;
@@ -1644,6 +1729,10 @@ cases! {
     hr_a_scan: hr().free().a_scan();
     hr_a_limit_under_phi1: hr().free().a_limit_under_the_motor_in_auto("M:p1.HLM");
     hr_a_limit_under_phi2: hr().free().a_limit_under_the_motor_in_auto("M:p2.HLM");
+    hr_the_other_crystal_bounds_nothing: hr().free().the_other_crystal_bounds_nothing();
+    hr_a_tweak_after_a_lattice_change: hr().free().a_tweak_after_a_lattice_change();
+    hr_the_limits_follow_what_they_are_made_of: hr().free().the_limits_follow_what_they_are_made_of();
+    hr_a_lattice_change_in_set_mode: hr().free().a_lattice_change_in_set_mode();
 }
 
 #[cfg(tokio_backend)]

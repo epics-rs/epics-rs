@@ -507,9 +507,12 @@ monitor th2TweakDec;
 double  thetaMin;
 assign  thetaMin to "{P}HR{N}_thetaMin";
 monitor thetaMin;
+evflag  thetaLim_mon;
+sync    thetaMin thetaLim_mon;
 double  thetaMax;
 assign  thetaMax to "{P}HR{N}_thetaMax";
 monitor thetaMax;
+sync    thetaMax thetaLim_mon;
 
 
 %%#include <string.h>
@@ -529,6 +532,65 @@ double uR2D;
 double D2R;
 double D2uR;
 double temp;
+
+/* What the motors' soft limits leave of each setpoint. Of the crystals only
+ * those that move count. C defect: counted both whatever the mode, set the
+ * limits of E and Lambda to 0 on a new lattice, and kept the old ones when
+ * the world, the mode, the geometry, thetaMin or thetaMax changed. */
+double  theta2HiMot;	/* theta 2 as the motors reach it */
+double  theta2LoMot;
+#define LIMITS	\
+	if (useSetMode) { \
+		/* ignore limits entirely during setup */ \
+		EHi=0; pvPut(EHi); \
+		ELo=0; pvPut(ELo); \
+		lambdaHi=0; pvPut(lambdaHi); \
+		lambdaLo=0; pvPut(lambdaLo); \
+		theta1Hi=0; pvPut(theta1Hi); \
+		theta1Lo=0; pvPut(theta1Lo); \
+		phi1Hi=0; pvPut(phi1Hi); \
+		phi1Lo=0; pvPut(phi1Lo); \
+		theta2Hi=0; pvPut(theta2Hi); \
+		theta2Lo=0; pvPut(theta2Lo); \
+		phi2Hi=0; pvPut(phi2Hi); \
+		phi2Lo=0; pvPut(phi2Lo); \
+	} else { \
+		phi1Hi = phi1MotHiLim * uR2D + (phi1Off + worldOff*uR2D); \
+		phi1Lo = phi1MotLoLim * uR2D + (phi1Off + worldOff*uR2D); \
+		theta1Hi = MIN(phi1Hi, thetaMax); \
+		pvPut(theta1Hi); \
+		theta1Lo = MAX(phi1Lo, thetaMin); \
+		pvPut(theta1Lo); \
+		if (Geom == 0) { \
+			/* nested */ \
+			phi2Hi = phi2MotHiLim * uR2D + phi2Off + worldOff*uR2D; \
+			phi2Lo = phi2MotLoLim * uR2D + phi2Off + worldOff*uR2D; \
+			theta2HiMot = phi2Hi - phi1Lo - theta1Lo; \
+			theta2LoMot = phi2Lo - phi1Hi - theta1Hi; \
+		} else { \
+			/* symmetric */ \
+			phi2Hi = phi2MotHiLim * uR2D + phi2Off - worldOff*uR2D; \
+			phi2Lo = phi2MotLoLim * uR2D + phi2Off - worldOff*uR2D; \
+			theta2HiMot = phi2Hi; \
+			theta2LoMot = phi2Lo; \
+		} \
+		theta2Hi = MIN(theta2HiMot, thetaMax); \
+		pvPut(theta2Hi); \
+		theta2Lo = MAX(theta2LoMot, thetaMin); \
+		pvPut(theta2Lo); \
+		lambdaHi = D1*sin(theta1Hi*D2R); \
+		lambdaLo = D1*sin(theta1Lo*D2R); \
+		if (opMode != 0) { \
+			lambdaHi = MIN(lambdaHi, D2*sin(theta2Hi*D2R)); \
+			lambdaLo = MAX(lambdaLo, D2*sin(theta2Lo*D2R)); \
+		} \
+		pvPut(lambdaHi); \
+		pvPut(lambdaLo); \
+		EHi = hc/lambdaLo; \
+		pvPut(EHi); \
+		ELo = hc/lambdaHi; \
+		pvPut(ELo); \
+	}
 
 #include "monoMove.h"
 #define DONE	hr_Done
@@ -614,6 +676,7 @@ ss hr_Ctl
 			efClear(useSetMode_mon);
 			efClear(opMode_mon);
 			efClear(Geom_mon);
+			efClear(thetaLim_mon);
 			pvGet(E);
 			pvGet(lambda);
 			pvGet(theta1);
@@ -758,6 +821,9 @@ ss hr_Ctl
 			pvPut(seqMsg2);
 		} state phiLimits
 
+		when (efTestAndClear(thetaLim_mon)) {
+		} state phiLimits
+
 		when (efTestAndClear(H1_mon) || efTestAndClear(K1_mon) || efTestAndClear(L1_mon) ||
 				efTestAndClear(A1_mon) || efTestAndClear(H2_mon) || efTestAndClear(K2_mon) ||
 				efTestAndClear(L2_mon) || efTestAndClear(A2_mon)) {
@@ -804,20 +870,9 @@ ss hr_Ctl
 
 		when (efTest(useSetMode_mon) && useSetMode) {
 			efClear(useSetMode_mon);
-			EHi=0; pvPut(EHi);
-			ELo=0; pvPut(ELo);
-			/* As the ao clamped it between the two. */
+			LIMITS;
+			/* As the ao clamped it when only one of its limits was 0. */
 			pvGet(E);
-			lambdaHi=0; pvPut(lambdaHi);
-			lambdaLo=0; pvPut(lambdaLo);
-			theta1Hi=0; pvPut(theta1Hi);
-			theta1Lo=0; pvPut(theta1Lo);
-			phi1Hi=0; pvPut(phi1Hi);
-			phi1Lo=0; pvPut(phi1Lo);
-			theta2Hi=0; pvPut(theta2Hi);
-			theta2Lo=0; pvPut(theta2Lo);
-			phi2Hi=0; pvPut(phi2Hi);
-			phi2Lo=0; pvPut(phi2Lo);
 		} state eChanged
 
 		when (efTest(useSetMode_mon) && !useSetMode) {
@@ -826,6 +881,7 @@ ss hr_Ctl
 
 		when (efTestAndClear(opMode_mon)) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmnd: opMode event.\n");
+			LIMITS;
 			autoMode = 0;
 			pvPut(autoMode);
 			sprintf(seqMsg2, "Set to Manual Mode");
@@ -834,6 +890,7 @@ ss hr_Ctl
 
 		when (efTestAndClear(Geom_mon)) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmnd: Geom event.\n");
+			LIMITS;
 			autoMode = 0;
 			pvPut(autoMode);
 			sprintf(seqMsg1, "New geometry.  Switch Phi 2 motor dir.");
@@ -896,6 +953,7 @@ ss hr_Ctl
 		when (asked == ASKED_WORLD) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmd: worldOff_mon\n");
 			TAKE(worldOff);
+			LIMITS;
 		} state calcMovements
 
 		when (asked == ASKED_AGAIN) {
@@ -928,78 +986,27 @@ ss hr_Ctl
 		}
 		when () {
 			if (hrCtlDebug) %%printf("hrCtl:phiLimits\n");
+			LIMITS;
+			/* C defect: sprintf wrote these %.3f messages unbounded into the
+			 * 40-byte seqMsg2, past it for a limit of 1e12 or more, or -1e11
+			 * or less. */
 			if (!useSetMode) {
-				/* translate phi1 motor limits into phi1, theta1 limits */
-				phi1Hi = phi1MotHiLim * uR2D + (phi1Off + worldOff*uR2D);
-				theta1Hi = phi1Hi;
-				phi1Lo = phi1MotLoLim * uR2D + (phi1Off + worldOff*uR2D);
-				theta1Lo = phi1Lo;
-				/* C defect: sprintf wrote these %.3f messages unbounded into the
-				 * 40-byte seqMsg2, past it for a limit of 1e12 or more, or -1e11
-				 * or less. */
-				if (theta1Hi > thetaMax) {
-					theta1Hi = thetaMax;
+				if (phi1Hi > thetaMax) {
 					%%snprintf(pVar->seqMsg2, sizeof(pVar->seqMsg2), "Theta1HiLim clipped at %.3f", pVar->thetaMax);
 					pvPut(seqMsg2);
 				}
-				if (theta1Lo < thetaMin) {
-					theta1Lo = thetaMin;
+				if (phi1Lo < thetaMin) {
 					%%snprintf(pVar->seqMsg2, sizeof(pVar->seqMsg2), "Theta1LoLim clipped at %.3f", pVar->thetaMin);
 					pvPut(seqMsg2);
 				}
-				pvPut(theta1Hi);
-				pvPut(theta1Lo);
-
-				/* translate phi2 motor limits into phi2, theta2 limits */
-				if (Geom == 0) {
-					/* nested */
-					phi2Hi = phi2MotHiLim * uR2D + phi2Off + worldOff*uR2D;
-					phi2Lo = phi2MotLoLim * uR2D + phi2Off + worldOff*uR2D;
-					theta2Hi = phi2Hi - phi1Lo - theta1Lo;
-					theta2Lo = phi2Lo - phi1Hi - theta1Hi;
-				} else {
-					/* symmetric */
-					phi2Hi = phi2MotHiLim * uR2D + phi2Off - worldOff*uR2D;
-					phi2Lo = phi2MotLoLim * uR2D + phi2Off - worldOff*uR2D;
-					theta2Hi = phi2Hi;
-					theta2Lo = phi2Lo;
-				}
-				if (theta2Hi > thetaMax) {
-					theta2Hi = thetaMax;
+				if (theta2HiMot > thetaMax) {
 					%%snprintf(pVar->seqMsg2, sizeof(pVar->seqMsg2), "Theta2HiLim clipped at %.3f", pVar->thetaMax);
 					pvPut(seqMsg2);
 				}
-				if (theta2Lo < thetaMin) {
-					theta2Lo = thetaMin;
+				if (theta2LoMot < thetaMin) {
 					%%snprintf(pVar->seqMsg2, sizeof(pVar->seqMsg2), "Theta2LoLim clipped at %.3f", pVar->thetaMin);
 					pvPut(seqMsg2);
 				}
-				pvPut(theta2Hi);
-				pvPut(theta2Lo);
-
-				/* calc limits on lambda, energy from theta 1/2 limits */
-				lambdaHi = MIN(D1*sin(theta1Hi*D2R), D2*sin(theta2Hi*D2R));
-				pvPut(lambdaHi);
-				lambdaLo = MAX(D1*sin(theta1Lo*D2R), D2*sin(theta2Lo*D2R));
-				pvPut(lambdaLo);
-				EHi = hc/lambdaLo;
-				pvPut(EHi);
-				ELo = hc/lambdaHi;
-				pvPut(ELo);
-			} else {
-				/* ignore limits entirely during setup */
-				EHi=0; pvPut(EHi);
-				ELo=0; pvPut(ELo);
-				lambdaHi=0; pvPut(lambdaHi);
-				lambdaLo=0; pvPut(lambdaLo);
-				theta1Hi=0; pvPut(theta1Hi);
-				theta1Lo=0; pvPut(theta1Lo);
-				phi1Hi=0; pvPut(phi1Hi);
-				phi1Lo=0; pvPut(phi1Lo);
-				theta2Hi=0; pvPut(theta2Hi);
-				theta2Lo=0; pvPut(theta2Lo);
-				phi2Hi=0; pvPut(phi2Hi);
-				phi2Lo=0; pvPut(phi2Lo);
 			}
 		} state checkDone /*waitForCmndEnter*/
 	}
@@ -1033,21 +1040,7 @@ ss hr_Ctl
             pvPut(D2);
             pvPut(seqMsg1);
 
-			if (useSetMode) {
-				lambdaHi = D1*sin(theta1Hi*D2R);
-				lambdaLo = D1*sin(theta1Lo*D2R);
-				EHi = hc/lambdaLo;
-				ELo = hc/lambdaHi;
-			} else {
-				lambdaHi = 0;
-				lambdaLo = 0;
-				EHi = 0;
-				ELo = 0;
-			}
-			pvPut(lambdaLo);
-			pvPut(lambdaHi);
-			pvPut(EHi);
-			pvPut(ELo);
+			LIMITS;
 			pvPut(opAlert);
 			ASK_AGAIN;
 		} state request
@@ -1166,6 +1159,7 @@ ss hr_Ctl
 				worldOff = worldOff - worldTweakVal;
 			}
 			pvPut(worldOff);
+			LIMITS;
 			sprintf(seqMsg1, "Tweaked world");
 			pvPut(seqMsg1);
 			if (worldTweakInc) {

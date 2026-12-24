@@ -75,8 +75,12 @@ impl MotorRecord {
                 self.mark_missed_target();
             }
             self.internal.refused.extend_from_slice(&effects.commands);
-        } else if commands.is_ok() && effects.commands.iter().any(MotorCommand::acts_on_axis) {
-            self.internal.refusal_stands = false;
+        } else if commands.is_ok() {
+            let sent = |test: fn(&MotorCommand) -> bool| effects.commands.iter().any(test);
+            self.internal.in_flight |= sent(MotorCommand::starts_motion);
+            if sent(MotorCommand::acts_on_axis) {
+                self.internal.refusal_stands = false;
+            }
         }
         DeviceActions {
             commands: commands.unwrap_or_default(),
@@ -123,8 +127,12 @@ impl MotorRecord {
     /// 1059-1073); anything else takes the readback, as in postProcess
     /// (827-849). A held button would start again by itself.
     fn end_where_the_axis_rests(&mut self) {
-        if self.stat.mip.intersects(MipFlags::TARGETED) {
+        if self.pursues_target() {
             self.internal.sent.rest();
+            // A refused put does not start it again.
+            if self.internal.next == Some(self.internal.ldvl) {
+                self.internal.next = None;
+            }
             self.mark_missed_target();
         } else if !self.newer_target() {
             self.take_readback();
@@ -138,10 +146,19 @@ impl MotorRecord {
 
     /// The last target: DVAL may hold one put behind it.
     pub(super) fn mark_missed_target(&mut self) {
-        if (self.internal.ldvl - self.pos.drbv).abs() >= self.retry.rdbd {
+        if self.misses_target() {
             self.retry.miss = 1;
             self.mark(m::MISS);
         }
+    }
+
+    /// Whether legs or retries are still to bring the axis to its target.
+    pub(super) fn pursues_target(&self) -> bool {
+        self.stat.mip.intersects(MipFlags::TARGETED) && !self.internal.sent.is_over()
+    }
+
+    pub(super) fn misses_target(&self) -> bool {
+        (self.internal.ldvl - self.pos.drbv).abs() >= self.retry.rdbd
     }
 
     /// Update readback positions from driver status. The runtime poll path
@@ -172,6 +189,7 @@ impl MotorRecord {
     /// devMotorAsyn `update_values`' copy of the driver status into RMP,
     /// REP, MSTA and RVEL (devMotorAsyn.c:449-476).
     fn store_status(&mut self, status: &asyn_rs::interfaces::motor::MotorStatus) {
+        self.internal.in_flight = false;
         // `(epicsInt32)floor(x + 0.5)`, half toward +inf and INT_MIN out of
         // range (x86) — not NINT, which the other raw conversions in this
         // file (rdif, rval, URIP rrbv) use.
@@ -351,6 +369,35 @@ impl MotorRecord {
             0
         };
         self.mark(m::DIFF | m::RDIF);
+    }
+
+    /// MOVN is 0 too between a command and the first status after it.
+    pub(super) fn at_rest(&self) -> bool {
+        self.stat.movn == 0 && !self.internal.in_flight
+    }
+
+    /// Nothing is gone to any more: the targets take the place of the axis.
+    pub(super) fn take_place(&mut self) {
+        self.internal.next = None;
+        self.internal.sent.phase = Phase::Owed;
+        self.settle_place();
+    }
+
+    /// The only way a readback becomes a target after init: never that of a
+    /// moving axis, nor one that cannot be read.
+    pub(super) fn settle_place(&mut self) {
+        if self.internal.sent.phase == Phase::Owed && self.at_rest() && !self.readback_fails() {
+            self.sync_positions();
+            self.mark(m::DIFF | m::RDIF);
+        }
+    }
+
+    /// Between the callbacks, which derive it themselves.
+    pub(super) fn refresh_readback(&mut self) {
+        if self.derive_readback(self.conv.ueip != 0, self.conv.urip != 0) {
+            self.pos.rbv = coordinate::dial_to_user(self.pos.drbv, self.conv.dir, self.pos.off);
+            self.mark(m::RRBV | m::DRBV | m::RBV);
+        }
     }
 
     /// Sync all positions from readback.

@@ -2706,6 +2706,7 @@ fn test_latent_stop_wins_over_same_pass_val_write() {
     rec.pos.rrbv = 2500;
     rec.pos.rmp = 2500;
     rec.stat.msta = MstaFlags::MOVING;
+    rec.stat.movn = 1;
     rec.ctrl.stop = 1;
     rec.pos.dval = 80.0;
     rec.pos.val = 80.0;
@@ -2721,6 +2722,7 @@ fn test_latent_stop_wins_over_same_pass_val_write() {
     // The overtaken target is discarded by the stop-completion sync,
     // exactly as C's (val != lval) && !(mip & MIP_STOP) gate does.
     rec.stat.msta = MstaFlags::DONE;
+    rec.stat.movn = 0;
     let _ = rec.check_completion();
     assert!(rec.stat.dmov != 0);
     assert_eq!(rec.pos.val, 25.0);
@@ -3550,29 +3552,41 @@ fn test_spmg_stop_defers_sync_and_dmov_to_completion() {
 }
 
 #[test]
-fn test_stop_before_the_axis_moves_syncs_targets_at_once() {
-    // C 1895-1896: a stop whose MIP is neither DONE, STOP nor RETRY on an
-    // axis that is not moving syncs the targets to the readback on the
-    // stop pass (syncTargetPosition), then sets MIP_STOP.
-    let mut rec = MotorRecord::new();
-    rec.conv.mres = 0.01;
-    rec.stat.mip = MipFlags::MOVE;
-    rec.stat.dmov = 0;
-    rec.stat.movn = 0;
-    rec.pos.val = 50.0;
-    rec.pos.dval = 50.0;
-    rec.pos.rbv = 25.0;
-    rec.pos.drbv = 25.0;
-    rec.pos.rrbv = 2500;
-    rec.pos.rmp = 2500;
-
-    rec.ctrl.stop = 1;
-    let effects = rec.plan_motion(CommandSource::Stop);
-    assert!(matches!(effects.commands[0], MotorCommand::Stop { .. }));
-    assert_eq!(rec.stat.mip, MipFlags::STOP);
-    assert_eq!(rec.pos.val, 25.0);
-    assert_eq!(rec.pos.dval, 25.0);
-    assert_eq!(rec.pos.rval, 2500);
+fn test_stop_before_the_first_moving_status_waits_for_the_axis() {
+    // C 1895-1896 takes the readback on the stop pass, and maybeRetry drives
+    // the axis back there from where it has coasted to.
+    for field in ["VAL", "JOGF", "HOMF"] {
+        let mut rec = MotorRecord::new();
+        rec.put_field("HLM", EpicsValue::Double(1000.0)).unwrap();
+        rec.put_field("LLM", EpicsValue::Double(-1000.0)).unwrap();
+        let state = live_axis(&mut rec);
+        live_pass(&mut rec, &state, Some(status_at(1.0, false)));
+        let value = if field == "VAL" {
+            EpicsValue::Double(50.0)
+        } else {
+            EpicsValue::Short(1)
+        };
+        rec.put_field(field, value).unwrap();
+        assert!(!live_pass(&mut rec, &state, None).commands.is_empty());
+        rec.put_field("STOP", EpicsValue::Short(1)).unwrap();
+        assert!(sends_stop(&live_pass(&mut rec, &state, None)));
+        assert_eq!(
+            (rec.stat.dmov, rec.stat.mip),
+            (0, MipFlags::STOP),
+            "{field}"
+        );
+        live_pass(&mut rec, &state, Some(status_at(3.0, true)));
+        assert_eq!(rec.stat.dmov, 0, "{field}");
+        let done = live_pass(&mut rec, &state, Some(status_at(7.0, false)));
+        assert!(done.commands.is_empty(), "{field} {:?}", done.commands);
+        assert_eq!(
+            (rec.stat.dmov, rec.stat.mip),
+            (1, MipFlags::empty()),
+            "{field}"
+        );
+        assert_eq!((rec.pos.val, rec.pos.dval), (7.0, 7.0), "{field}");
+        assert_eq!((rec.ctrl.jogf, rec.ctrl.homf), (0, 0), "{field}");
+    }
 }
 
 #[test]
@@ -3625,8 +3639,7 @@ fn test_stop_during_the_settle_after_a_stop_syncs_targets() {
 
 #[test]
 fn test_stop_on_a_parked_jog_request_syncs_targets() {
-    // C: MIP_JOG_REQ is not DONE/STOP/RETRY and nothing moves, so the
-    // stop runs syncTargetPosition (1896) before MIP becomes MIP_STOP.
+    // C 1896, which then leaves MIP_STOP on a standing axis.
     let mut rec = MotorRecord::new();
     rec.conv.mres = 0.01;
     rec.stat.mip = MipFlags::JOG_REQ;
@@ -3640,38 +3653,28 @@ fn test_stop_on_a_parked_jog_request_syncs_targets() {
     rec.ctrl.stop = 1;
     let effects = rec.plan_motion(CommandSource::Stop);
     assert!(matches!(effects.commands[0], MotorCommand::Stop { .. }));
-    assert_eq!(rec.stat.mip, MipFlags::STOP);
+    assert_eq!(rec.stat.mip, MipFlags::empty());
     assert_eq!(rec.pos.val, 12.0);
     assert_eq!(rec.pos.dval, 12.0);
 }
 
 #[test]
-fn test_stop_during_retry_finalizes_immediately_without_sync() {
-    // C 1874-1888: a stop while MIP_RETRY abandons the retry and reports
-    // done at once (mip=MIP_DONE, dmov=TRUE) WITHOUT a readback sync —
-    // the drive fields keep the user target.
+fn test_stop_of_a_retry_still_to_come_takes_the_readback() {
+    // C 1874-1888 keeps the target the axis did not reach in VAL.
     let mut rec = MotorRecord::new();
-    // Armed-but-undispatched retry (paused): mip = MIP_RETRY with the
-    // axis at rest. An in-flight retry would be RETRY|MOVE.
+    rec.conv.mres = 0.1;
     rec.stat.mip = MipFlags::RETRY;
     rec.stat.dmov = 0;
     rec.pos.val = 50.0;
     rec.pos.dval = 50.0;
-    rec.pos.rbv = 49.9;
-    rec.pos.drbv = 49.9;
+    rec.internal.ldvl = 50.0;
+    rec.process_motor_info(&status_at(499.0, false));
 
     rec.put_field("STOP", EpicsValue::Short(1)).unwrap();
     let effects = rec.plan_motion(CommandSource::Stop);
-    assert!(
-        effects
-            .commands
-            .iter()
-            .any(|c| matches!(c, MotorCommand::Stop { .. }))
-    );
-    assert!(rec.stat.dmov != 0, "retry stop reports done immediately");
-    assert_eq!(rec.stat.mip, MipFlags::empty());
-    assert_eq!(rec.pos.val, 50.0, "target retained, no readback sync");
-    assert_eq!(rec.pos.dval, 50.0);
+    assert_eq!(effects.commands, [MotorCommand::stop_axis()]);
+    assert_eq!((rec.stat.dmov, rec.stat.mip), (1, MipFlags::empty()));
+    assert_eq!((rec.pos.val, rec.pos.dval), (rec.pos.rbv, rec.pos.drbv));
 }
 
 #[test]
@@ -4312,8 +4315,7 @@ fn test_latent_stop_consumes_latent_spmg_go() {
     rec.conv.mres = 0.01;
     rec.internal.lspg = SpmgMode::PAUSE;
     rec.ctrl.spmg = SpmgMode::PAUSE;
-    rec.pos.drbv = 25.0;
-    rec.pos.rbv = 25.0;
+    rec.process_motor_info(&status_at(2500.0, false));
     rec.pos.val = 80.0;
     rec.pos.dval = 80.0;
 
@@ -4332,7 +4334,8 @@ fn test_latent_stop_consumes_latent_spmg_go() {
     assert_eq!(rec.internal.lspg, SpmgMode::GO, "Go consumed with the stop");
 
     // A later pass dispatches normally: a replayed Go-resume would win
-    // the pass (swallowing the tweak) and target the stale 80.
+    // the pass (swallowing the tweak) and target the stale 80. The stop has
+    // left VAL at the readback.
     rec.ctrl.twv = 5.0;
     rec.ctrl.twf = 1;
     let effects = rec.plan_motion(CommandSource::Twf);
@@ -4343,9 +4346,9 @@ fn test_latent_stop_consumes_latent_spmg_go() {
     assert!(
         effects.commands.iter().any(|c| matches!(
             c,
-            MotorCommand::MoveAbsolute { position, .. } if (position - 8500.0).abs() < 1e-9
+            MotorCommand::MoveAbsolute { position, .. } if (position - 3000.0).abs() < 1e-9
         )),
-        "the tweak targets VAL+TWV=85; a replayed Go would have targeted 80"
+        "the tweak targets VAL+TWV=30; a replayed Go would have targeted 80"
     );
 }
 
@@ -5714,7 +5717,8 @@ fn test_urip_rdbl_error_stop_completes_without_a_retry() {
     // C 3695 sets stop = 1, which do_work's stop block consumes: pp
     // TRUE and mip = MIP_STOP wholesale (1890-1907). The completion's
     // postProcess leaves MIP_DONE, so the retry test runs no maybeRetry.
-    // It syncs to the last good readback (3687-3697 kept it).
+    // C takes the last good readback as the target, here VAL waits for the
+    // next one.
     let mut rec = MotorRecord::new();
     rec.conv.mres = 1.0;
     rec.conv.urip = 1;
@@ -5741,7 +5745,13 @@ fn test_urip_rdbl_error_stop_completes_without_a_retry() {
         effects.commands
     );
     assert!(rec.stat.mip.is_empty());
-    assert_eq!(rec.pos.dval, 2.0);
+    assert_eq!(rec.pos.dval, 10.0);
+
+    rec.set_rdbl_error(false);
+    rec.conv.rdbl_value = Some(4.0);
+    rec.process_motor_info(&status_at(4.0, false));
+    assert_eq!(rec.check_completion().commands, []);
+    assert_eq!(rec.pos.dval, 4.0);
 }
 
 #[test]
@@ -5903,10 +5913,9 @@ fn test_urip_rdbl_error_first_seen_at_the_stopped_callback_completes() {
 }
 
 #[test]
-fn test_urip_rdbl_error_at_the_stopped_callback_keeps_a_parked_target() {
-    // The pp replay (1384-1398) jumps to do_work with MIP_DONE, whose stop
-    // block only sends STOP_AXIS (1874-1888): the target stays parked, and
-    // the next callback's do_work takes it.
+fn test_urip_rdbl_error_at_the_stopped_callback_gives_up_a_parked_target() {
+    // C sets STOP for the unread link (3695), and its next pass still moves to
+    // the parked target (1384-1398, 1874-1888).
     let mut rec = MotorRecord::new();
     rec.conv.urip = 1;
     rec.put_field("HLM", EpicsValue::Double(1000.0)).unwrap();
@@ -5922,11 +5931,11 @@ fn test_urip_rdbl_error_at_the_stopped_callback_keeps_a_parked_target() {
     assert!(!sends_move(&done), "{:?}", done.commands);
     assert!(rec.stat.dmov != 0);
     assert!(rec.stat.mip.is_empty(), "{:?}", rec.stat.mip);
-    assert_eq!(rec.pos.val, 50.0);
 
     rec.set_rdbl_error(false);
     let replay = live_pass(&mut rec, &state, Some(status_at(10.0, false)));
-    assert!(sends_move(&replay), "{:?}", replay.commands);
+    assert!(replay.commands.is_empty(), "{:?}", replay.commands);
+    assert_eq!((rec.pos.val, rec.stat.dmov), (10.0, 1));
 }
 
 #[test]
@@ -6698,9 +6707,9 @@ fn test_sync_pv_reseeds_val_dval_rval_from_readback() {
 }
 
 #[test]
-fn test_sync_rereads_rdbl_and_leaves_diff() {
+fn test_sync_rereads_rdbl() {
     // C syncTargetPosition (4423-4448) re-reads RDBL and derives RBV from
-    // DIR/OFF; DIFF and RDIF wait for the next callback.
+    // DIR/OFF, and leaves DIFF and RDIF to the next callback.
     let mut rec = MotorRecord::new();
     rec.conv.mres = 1.0;
     rec.conv.urip = 1;
@@ -6717,7 +6726,7 @@ fn test_sync_rereads_rdbl_and_leaves_diff() {
     rec.plan_motion(CommandSource::Sync);
     assert_eq!((rec.pos.rrbv, rec.pos.drbv, rec.pos.rbv), (7, 7.0, 8.0));
     assert_eq!((rec.pos.val, rec.pos.dval, rec.pos.rval), (8.0, 7.0, 7));
-    assert_eq!((rec.pos.diff, rec.pos.rdif), (2.0, 2));
+    assert_eq!((rec.pos.diff, rec.pos.rdif), (0.0, 0));
 
     // C 4433-4434: a failed read keeps RRBV/DRBV.
     rec.set_rdbl_error(true);
@@ -6725,6 +6734,11 @@ fn test_sync_rereads_rdbl_and_leaves_diff() {
     rec.put_field("SYNC", EpicsValue::Short(1)).unwrap();
     rec.plan_motion(CommandSource::Sync);
     assert_eq!((rec.pos.rrbv, rec.pos.dval), (7, 7.0));
+
+    rec.set_rdbl_error(false);
+    rec.process_motor_info(&status_at(3.0, false));
+    rec.check_completion();
+    assert_eq!((rec.pos.rrbv, rec.pos.dval), (9, 9.0));
 }
 
 #[test]
@@ -9682,7 +9696,7 @@ fn test_stop_during_retry_leaves_a_latched_sync() {
     rec.put_field("STOP", EpicsValue::Short(1)).unwrap();
     rec.plan_motion(CommandSource::Stop);
     assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(1)));
-    assert_eq!(rec.pos.val, 50.0);
+    assert_eq!(rec.pos.val, rec.pos.rbv);
 }
 
 // --- LVIO re-evaluation during an active jog (C 1463-1484) ---
@@ -10334,18 +10348,16 @@ fn test_jogf_put_at_limit_switch_does_not_arm_jog_req() {
 }
 
 #[test]
-fn test_stop_kills_parked_jog_req_but_keeps_button() {
-    // C's stop branch early-returns only for mip DONE/STOP/RETRY
-    // (1874-1888); a parked MIP_JOG_REQ falls through to the wholesale
-    // `mip = MIP_STOP` (1902-1907). clear_buttons runs only in the movn
-    // branch (1893), so the button itself survives.
+fn test_stop_drops_a_parked_jog_with_its_button() {
+    // C keeps the button (1893 clears it on a moving axis only), and Go jogs.
     let mut rec = paused_idle_record();
     rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
     assert_eq!(rec.stat.mip, MipFlags::JOG_REQ);
     rec.put_field("STOP", EpicsValue::Short(1)).unwrap();
     rec.plan_motion(CommandSource::Stop);
-    assert_eq!(rec.stat.mip, MipFlags::STOP, "parked request killed");
-    assert!(rec.ctrl.jogf != 0, "button survives the stop");
+    assert_eq!((rec.stat.mip, rec.ctrl.jogf), (MipFlags::empty(), 0));
+    rec.put_field("SPMG", EpicsValue::Short(3)).unwrap();
+    assert_eq!(rec.plan_motion(CommandSource::Spmg).commands, []);
 }
 
 #[test]
@@ -13330,7 +13342,7 @@ fn test_stop_during_queued_jog_does_not_jog() {
         "{:?}",
         e.commands
     );
-    assert!(rec.ctrl.jogf != 0);
+    assert_eq!(rec.ctrl.jogf, 0);
     assert_eq!(rec.stat.mip, MipFlags::empty());
 }
 

@@ -26,6 +26,12 @@ impl MotorRecord {
             self.dispatch_res_reanchor(effects);
             return;
         }
+        if self.internal.sent.phase == Phase::Owed && self.at_rest() {
+            self.refresh_readback();
+            if !self.target_waits() {
+                self.settle_place();
+            }
+        }
         // C 1994-2198: a closed loop with a DOL link reads neither the
         // buttons nor the relative and raw fields; they keep what was put.
         if self.closed_loop_dol_collection() {
@@ -52,9 +58,17 @@ impl MotorRecord {
             self.keep_waiting();
             return;
         }
-        // C 2241. A put to a drive field has dropped DMOV (2591-2620), so a
-        // put of the same value moves again.
-        if self.stat.dmov == 0 || self.pos.dval != self.internal.ldvl || self.target_waits() {
+        let waits = self.target_waits();
+        if self.internal.sent.is_over() && !waits {
+            self.leave_standing();
+            // C's stop under way does not get to its GET_INFO either, whose
+            // answer would pass for the end of the stop.
+            if self.stat.dmov == 0 {
+                return;
+            }
+        } else if self.stat.dmov == 0 || self.pos.dval != self.internal.ldvl || waits {
+            // C 2241. A put to a drive field has dropped DMOV (2591-2620), so a
+            // put of the same value moves again.
             self.plan_absolute_move(effects);
             return;
         }
@@ -186,22 +200,26 @@ impl MotorRecord {
         let ended = mip.is_empty() || mip == MipFlags::RETRY;
         let settles = mip.intersects(MipFlags::DELAY_REQ | MipFlags::DELAY_ACK);
         let passes = sent.phase == Phase::Running
+            || sent.phase != Phase::Rested && !self.at_rest()
             || mip.intersects(MipFlags::TARGETED) && !(ended || settles);
         if !passes && self.too_close(mip.contains(MipFlags::RETRY)) {
             // C 2334-2343: a pending non-move — the put's special()
             // blink, or a paused-RETRY resume whose error drifted
             // under RDBD — completes on this pass, put-notify included.
             if ended && self.stat.dmov == 0 {
-                self.set_dmov(true);
                 if !self.stat.mip.is_empty() {
                     self.stat.mip = MipFlags::empty();
                     self.mark(m::MIP);
                 }
+                self.leave_standing();
             }
             // C 2345-2347: update the previous-target registers so the
             // suppressed divergence is not re-detected on every later
             // pass (move-block gate, overtaken-target replay).
             self.save_lasts();
+            if !self.readback_fails() {
+                self.internal.sent.leave();
+            }
             return;
         }
 
@@ -412,6 +430,11 @@ impl MotorRecord {
             && self.take_stop_or_mode(effects)
     }
 
+    pub(super) fn stop_asked(&self) -> bool {
+        let spmg = self.ctrl.spmg;
+        self.ctrl.stop != 0 || spmg == SpmgMode::STOP && spmg != self.internal.lspg
+    }
+
     #[inline(never)]
     fn take_stop_or_mode(&mut self, effects: &mut ProcessEffects) -> bool {
         // A C defect not copied: with an SPMG change beside it C leaves STOP
@@ -427,6 +450,7 @@ impl MotorRecord {
                 true
             }
             SpmgMode::PAUSE => {
+                self.send_stop(End::Pause, effects);
                 // C 1899-1911. pp stays as it is: the drive fields keep the
                 // target Go resumes. A home is given up with every button,
                 // a plain jog keeps its own and resumes on Go.
@@ -434,15 +458,10 @@ impl MotorRecord {
                     self.clear_buttons();
                 }
                 self.internal.queued_motion = None;
-                // The target Go resumes waits.
-                if self.internal.next.is_none() && self.stat.mip.intersects(MipFlags::TARGETED) {
-                    self.internal.next = Some(self.internal.ldvl);
-                }
                 if !self.stat.mip.contains(MipFlags::DELAY_REQ) {
                     self.stat.mip = MipFlags::STOP;
                     self.mark(m::MIP);
                 }
-                self.send_stop(effects);
                 true
             }
             SpmgMode::GO => {
@@ -464,6 +483,8 @@ impl MotorRecord {
             }
             // Move and any ordinal past it (C 1927-1933).
             _ => {
+                // What a refused put leaves running keeps its last leg.
+                self.internal.backlash_pending |= self.stat.mip.contains(MipFlags::JOG_BL1);
                 self.stat.mip = MipFlags::empty();
                 self.retry.rcnt = 0;
                 self.internal.queued_motion = None;
@@ -473,72 +494,77 @@ impl MotorRecord {
         }
     }
 
-    /// The C do_work top-block stop path, shared by the STOP field pulse,
-    /// SPMG=Stop (motorRecord.cc:1872: `spmg == motorSPMG_Stop ||
-    /// stop == true`) and the rising-LVIO stop (1475-1484). Single owner
-    /// so the entries cannot drift.
+    /// STOP and SPMG Stop give up every target and every motion still to come;
+    /// DMOV waits for the axis to rest. C leaves a stop under way, a retry, a
+    /// queued home and whatever waits for Go as they are (1874-1888, 1895-1896),
+    /// and they start after the STOP.
     pub(super) fn stop_axis(&mut self, effects: &mut ProcessEffects) {
         let mip = self.stat.mip;
-        self.internal.next = None;
-        // C 1874-1888 leaves an unfinished pp-FALSE stop (a Pause, or an
-        // NTM stop's MIP_STOP|MIP_MOVE) as it is, so its completion's
-        // maybeRetry, or Go, drives back toward DVAL after the user's
-        // STOP. The same branch keeps a home queued behind a stop (mip =
-        // HOMF|STOP, 2023-2033), which postProcess (856-891) then starts
-        // after the user's STOP. That C defect is not copied: the STOP
-        // takes over as a commanded stop (pp, readback sync at
-        // completion) and drops the queued home. A jog started while
-        // moving (JOGF|STOP, 2106-2111) is never re-fired, so C's branch
-        // stands for it.
-        let uncommanded_stop =
-            mip.contains(MipFlags::STOP) && self.internal.pp == 0 && self.stat.dmov == 0;
-        let takes_over = uncommanded_stop || self.internal.queued_motion.is_some();
-        if !takes_over && (mip.is_empty() || mip.intersects(MipFlags::STOP | MipFlags::RETRY)) {
-            // C 1874-1888: MIP DONE, STOP or RETRY sends STOP_AXIS and
-            // returns with MIP untouched, except that a stop during retry
-            // abandons the retry and reports done (mip = MIP_DONE, dmov =
-            // TRUE) with no readback sync.
-            if mip.contains(MipFlags::RETRY) {
-                // C drops only MIP here: the next callback marks the still
-                // moving axis EXTERNAL with pp (1316-1321) and a VAL parked
-                // during the retry replays (1384-1398), overriding the
-                // STOP. That C defect is not copied: the parked target is
-                // given up, so nothing replays.
-                self.stat.mip = MipFlags::empty();
-                self.mark(m::MIP);
-                self.finalize_motion();
-                self.give_up_waiting_target();
+        // The limit check may ask for the stop of a leg this very pass started.
+        let rests = self.at_rest() && !effects.commands.iter().any(MotorCommand::starts_motion);
+        let ctrl = &self.ctrl;
+        let waits = self.relatives_wait()
+            || self.internal.asked.is_some()
+            || self.pos.dval != self.internal.ldvl
+            || [ctrl.jogf, ctrl.jogr, ctrl.homf, ctrl.homr] != [0; 4];
+        if rests && !waits && self.stat.dmov != 0 && (mip.is_empty() || mip == MipFlags::STOP) {
+            // "Just in case" (C 1870): a servo may still be settling. VAL stays
+            // where the last move left it, and Go does not try it again.
+            let closed = self.links.omsl == 1;
+            if self.misses_target() && (closed || !self.internal.sent.is_over()) {
+                self.internal.sent.phase = Phase::Dropped;
             }
-        } else {
-            if self.stat.movn != 0 {
-                // C 1890-1893: the readback sync and DMOV wait for the axis
-                // to stop (post_process).
-                self.internal.pp = 1;
-                self.clear_buttons();
-            } else {
-                // C 1895-1896: nothing is moving, so the targets take the
-                // readback now.
-                self.sync_target_position();
-            }
-            // C 1898-1900.
-            if mip.intersects(MipFlags::HOMF | MipFlags::HOMR) {
-                self.clear_buttons();
-            }
-            // C 1902-1907 replaces MIP wholesale, erasing the backlash
-            // legs and any queued home/jog with the rest: "When we wait
-            // for DLY, keep it. Otherwise the record may lock up."
-            self.internal.backlash_pending = false;
-            self.internal.queued_motion = None;
-            if !mip.contains(MipFlags::DELAY_REQ) {
-                self.stat.mip = MipFlags::STOP;
-                self.mark(m::MIP);
-            }
+            effects.commands.push(MotorCommand::stop_axis());
+            return;
         }
-        // C motorRecord.cc — STOP_AXIS is sent unconditionally ("just in
-        // case"): the driver may still be settling even when the record
-        // considers itself idle (e.g. after an InPosition retry, which
-        // finalizes the record but leaves the servo moving).
-        self.send_stop(effects);
+        self.send_stop(End::Stop, effects);
+        // C 1902-1907: "When we wait for DLY, keep it. Otherwise the record may
+        // lock up."
+        let delay = mip.contains(MipFlags::DELAY_REQ);
+        self.stat.mip = if delay {
+            MipFlags::DELAY_REQ
+        } else if rests {
+            MipFlags::empty()
+        } else {
+            MipFlags::STOP
+        };
+        self.mark(m::MIP);
+        if self.relatives_wait() {
+            self.drop_relatives();
+        }
+        self.internal.asked = None;
+        self.internal.queued_motion = None;
+        self.internal.backlash_pending = false;
+        self.clear_buttons();
+        if self.links.omsl == 1 {
+            self.save_target();
+        } else if rests {
+            self.sync_target_position();
+        }
+        self.internal.pp = i16::from(!rests || delay);
+        if self.internal.pp == 0 {
+            self.finalize_motion();
+        }
+    }
+
+    /// Ends a pass that sends nothing and leaves no MIP: DMOV is 1 only at rest.
+    /// A stop whose MIP Go or Move took runs out as one, any other motion as an
+    /// external one.
+    pub(super) fn leave_standing(&mut self) {
+        if !self.stat.mip.is_empty() || self.stat.dmov != 0 {
+            return;
+        }
+        if self.at_rest() {
+            self.set_dmov(true);
+            return;
+        }
+        let phase = self.internal.sent.phase;
+        if matches!(phase, Phase::Running | Phase::Rested) {
+            self.stat.mip = MipFlags::EXTERNAL;
+        } else {
+            self.stat.mip = MipFlags::STOP;
+        }
+        self.mark(m::MIP);
     }
 
     /// Start the jog latent_jog_request found, or refuse it at a soft limit
@@ -550,6 +576,7 @@ impl MotorRecord {
         // completion (postProcess re-fires only a home). The gate is
         // MOVN alone, as in start_home.
         if self.stat.movn != 0 {
+            self.send_stop(End::Button, effects);
             self.stat.mip = if forward {
                 MipFlags::JOGF
             } else {
@@ -560,7 +587,6 @@ impl MotorRecord {
             // (VAL/DVAL <- readback).
             self.internal.pp = 1;
             self.internal.backlash_pending = false;
-            self.send_stop(effects);
             return;
         }
 
@@ -635,6 +661,7 @@ impl MotorRecord {
 
     /// Stop jogging.
     fn stop_jog(&mut self, effects: &mut ProcessEffects) {
+        self.send_stop(End::Button, effects);
         // C 2152: pp = TRUE — "When stopped, process() will correct
         // backlash" (and sync the drive fields via postProcess).
         self.internal.pp = 1;
@@ -650,7 +677,6 @@ impl MotorRecord {
         // neither write; MIP posts at the stop completion.
         self.stat.mip.insert(MipFlags::JOG_STOP);
         self.stat.mip.remove(MipFlags::JOGF | MipFlags::JOGR);
-        self.send_stop(effects);
     }
 
     /// Whether the limit switch in the (user-direction-adjusted) home
@@ -794,6 +820,7 @@ impl MotorRecord {
         // start_jog). The gate is MOVN alone (2026), so it also stops an
         // external move, whose MIP is only MIP_EXTERNAL (1319).
         if self.stat.movn != 0 {
+            self.send_stop(End::Button, effects);
             self.stat.mip = if forward {
                 MipFlags::HOMF
             } else {
@@ -805,7 +832,6 @@ impl MotorRecord {
             self.internal.pp = 1;
             self.internal.queued_motion = Some(QueuedMotion::Home { forward });
             self.internal.backlash_pending = false;
-            self.send_stop(effects);
             return;
         }
 
@@ -1027,10 +1053,33 @@ impl MotorRecord {
         }
     }
 
-    /// The one sender of a stop: the axis does not get to its target.
-    pub(super) fn send_stop(&mut self, effects: &mut ProcessEffects) {
-        self.internal.sent.give_up();
+    /// The one sender of a stop, before MIP names it.
+    pub(super) fn send_stop(&mut self, end: End, effects: &mut ProcessEffects) {
+        self.end_short(end);
         effects.commands.push(MotorCommand::stop_axis());
+    }
+
+    /// Whoever ends a motion short of its target ends it here, before MIP
+    /// changes: the target waits for the axis to go on, or it is given up.
+    pub(super) fn end_short(&mut self, end: End) {
+        let pursued = self.pursues_target();
+        let sent = &mut self.internal.sent;
+        match end {
+            End::WrongWay | End::Pause | End::Button => {
+                if pursued || sent.phase == Phase::Running {
+                    sent.phase = Phase::GivenUp;
+                    self.internal.next.get_or_insert(self.internal.ldvl);
+                }
+            }
+            End::Stop | End::LimitSwitch => {
+                sent.phase = if self.links.omsl == 1 {
+                    Phase::Dropped
+                } else {
+                    Phase::Owed
+                };
+                self.internal.next = None;
+            }
+        }
     }
 
     /// Where the axis is to every rule that asks C's `currpos` (2268): at the
@@ -1106,6 +1155,7 @@ impl MotorRecord {
     fn keep_waiting(&mut self) {
         let preferred = self.is_preferred_direction(self.pos.dval, self.pos.drbv);
         if self.target_waits()
+            && !self.loads_position()
             && self.load_admissible(self.pos.dval)
             && self.within_soft_limits(preferred)
             && !self.readback_fails()
@@ -1123,6 +1173,10 @@ impl MotorRecord {
             return false;
         }
         let adopted = self.pos.dval != self.internal.ldvl && self.move_admitted();
+        if adopted {
+            // The readback a stop owes the drive fields is not for this one.
+            self.internal.sent.leave();
+        }
         self.set_last_target(if adopted {
             self.pos.dval
         } else {
@@ -1167,8 +1221,14 @@ impl MotorRecord {
         self.target_waits()
     }
 
+    fn relatives_wait(&self) -> bool {
+        let relative =
+            self.ctrl.twf != 0 || self.ctrl.twr != 0 || self.pos.rlv != self.internal.lrlv;
+        relative && !self.closed_loop_dol_collection()
+    }
+
     fn fold_relatives(&mut self) {
-        if self.closed_loop_dol_collection() {
+        if !self.relatives_wait() {
             return;
         }
         if self.ctrl.twf != 0 || self.ctrl.twr != 0 {
@@ -1195,14 +1255,19 @@ impl MotorRecord {
 
     /// Whether do_work is to take the target that waits.
     fn target_admitted(&mut self) -> bool {
-        if self.conv.set != 0 && self.conv.igset == 0 {
+        if self.loads_position() {
             self.load_admissible(self.pos.dval)
         } else {
             self.move_admitted()
         }
     }
 
-    fn readback_fails(&self) -> bool {
+    /// Whether a target redefines the position (C 2257) and moves nothing.
+    pub(super) fn loads_position(&self) -> bool {
+        self.conv.set != 0 && self.conv.igset == 0
+    }
+
+    pub(super) fn readback_fails(&self) -> bool {
         self.conv.urip == 1 && self.conv.rdbl_error
     }
 
@@ -1223,7 +1288,7 @@ impl MotorRecord {
         let goes_on = match self.internal.sent.phase {
             Phase::Running => true,
             Phase::Rested => !self.stat.mip.is_empty(),
-            Phase::GivenUp => false,
+            Phase::GivenUp | Phase::Dropped | Phase::Owed => false,
         };
         let next = self.internal.next;
         let next = next.filter(|&next| !goes_on && next != refused);
@@ -1253,11 +1318,22 @@ impl MotorRecord {
     /// C ends a retry and a paused motion there too, short of the VAL it shows;
     /// here the axis goes on to it.
     fn refuse_move(&mut self, effects: &mut ProcessEffects) {
-        if self.conv.set != 0 && self.conv.igset == 0 {
+        if self.loads_position() {
             self.refuse_move_restore_lasts();
             return;
         }
         let (mip, lvio) = (self.stat.mip, self.limits.lvio);
+        if lvio == 0 && self.readback_fails() && self.internal.sent.phase != Phase::Running {
+            // The link refuses the pass and not the target, which stays, as in C.
+            let next = self.internal.next;
+            self.refuse_move_restore_lasts();
+            if !self.at_rest() {
+                self.internal.next = next;
+            } else if self.internal.sent.phase == Phase::GivenUp {
+                self.internal.sent.phase = Phase::Rested;
+            }
+            return;
+        }
         let goes = self.take_back_target();
         if self.internal.sent.phase == Phase::Running {
             // SPMG Move took MIP from a motion no stop was sent to, and C ends
@@ -1273,8 +1349,8 @@ impl MotorRecord {
             return;
         }
         if !goes {
-            if self.internal.sent.phase == Phase::GivenUp {
-                self.sync_targets();
+            if self.internal.sent.phase != Phase::Rested {
+                self.take_place();
             }
             self.refuse_move_restore_lasts();
             return;
@@ -1298,9 +1374,7 @@ impl MotorRecord {
             self.stat.mip = MipFlags::empty();
             self.mark(m::MIP);
         }
-        if self.stat.mip.is_empty() && self.stat.dmov == 0 {
-            self.set_dmov(true);
-        }
+        self.leave_standing();
     }
 
     /// C postProcess floors a backlash-leg velocity that does not exceed
@@ -1486,7 +1560,9 @@ impl MotorRecord {
                 pulses: [m / eres, m / mres],
             });
         }
-        if self.conv.set != 0 && self.conv.igset == 0 {
+        // DVAL is no position to load while it holds a target a STOP gave up.
+        let loads = self.conv.set == 0 || self.conv.igset != 0;
+        if !loads || self.internal.sent.phase == Phase::Owed {
             self.internal.pp = 1;
             effects.commands.push(MotorCommand::Poll);
         } else if !self.stat.mip.contains(MipFlags::LOAD_P) {
@@ -1527,8 +1603,8 @@ impl MotorRecord {
 
     /// A put to `field`, ahead of its store: the target it gives replaces any
     /// that waits. `same` says the field holds the value already, which is a
-    /// target only beside another one, or where `special` has dropped an idle
-    /// axis' DMOV for it.
+    /// target only beside another one, after the end of that target, or where
+    /// `special` has dropped an idle axis' DMOV for it.
     pub(super) fn ask(&mut self, field: Drive, same: bool) {
         if !self.closed_loop_dol_collection() {
             self.drop_relatives();
@@ -1536,7 +1612,8 @@ impl MotorRecord {
             return;
         }
         let dropped_dmov = self.stat.dmov == 0 && self.stat.mip.is_empty();
-        if !same || self.internal.asked.is_some() || dropped_dmov {
+        let new = !same || self.internal.asked.is_some() || self.internal.sent.is_over();
+        if new || dropped_dmov {
             self.internal.asked = Some(field);
         }
     }

@@ -1054,6 +1054,56 @@ async fn a_target_given_up_does_not_open_the_soft_limit() {
     }
 }
 
+/// A put past a limit is answered where the axis comes to rest, at the target
+/// the drive fields show from the refusal on.
+#[epics_base_rs::epics_test]
+async fn a_refused_put_is_answered_at_the_target_shown() {
+    let rig = Rig::new("DPANSW", r#"field(NTM, "YES")"#).await;
+    let shows = |to: f64, dmov: i16| {
+        assert_eq!(rig.double(0, "VAL"), to);
+        assert_eq!(rig.double(0, "DVAL"), to);
+        assert_eq!(rig.get(0, "RVAL"), EpicsValue::Long(to as i32));
+        assert_eq!(rig.short(0, "DMOV"), dmov);
+    };
+    called_back(rig.go(0, 200.0).await).await;
+    shows(0.0, 1);
+    rig.axes[0].0.lock().unwrap().coasts = true;
+    for (newer, to) in [
+        (None, 50.0),
+        (Some(("SPMG", EpicsValue::Enum(1))), 50.0),
+        (Some(("VAL", EpicsValue::Double(-50.0))), -50.0),
+    ] {
+        rig.put_during(0, "VAL", EpicsValue::Double(50.0)).await;
+        rig.sent(0, &["move 50"]).await;
+        rig.until(0, "MOVN", 1).await;
+        let stopped = newer.is_some();
+        if let Some((field, value)) = newer {
+            rig.put_during(0, field, value).await;
+            rig.axes[0].0.lock().unwrap().position = 5.0;
+            rig.sent(0, &["move 50", "stop"]).await;
+        }
+        let put = rig.go(0, 200.0).await;
+        if rig.short(0, "SPMG") != 3 {
+            rig.put_during(0, "SPMG", EpicsValue::Enum(3)).await;
+        }
+        rig.polled().await;
+        assert_eq!(rig.short(0, "LVIO"), 1);
+        shows(to, 0);
+        if to < 0.0 {
+            rig.axes[0].arrive(10.0);
+        }
+        if stopped {
+            rig.sent(0, &["move 50", "stop", &format!("move {to}")])
+                .await;
+        }
+        rig.axes[0].arrive(0.0);
+        called_back(put).await;
+        shows(to, 1);
+        assert_eq!(rig.double(0, "DRBV"), to);
+        rig.back_to_zero().await;
+    }
+}
+
 /// Nor is one a STOP gives up with the retry it was parked behind.
 #[epics_base_rs::epics_test]
 async fn a_target_given_up_by_stop_does_not_open_the_soft_limit() {

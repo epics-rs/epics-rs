@@ -61,10 +61,10 @@ impl MotorRecord {
                 && !self.stat.mip.contains(MipFlags::STOP)
             {
                 self.report_ntm_stop();
+                self.send_stop(End::WrongWay, effects);
                 self.stat.mip.insert(MipFlags::STOP);
                 self.mark(m::MIP);
                 self.internal.pp = 0;
-                self.send_stop(effects);
             }
             return BlockExit::DoWork;
         }
@@ -81,6 +81,18 @@ impl MotorRecord {
         }
         if self.ls_error_update(effects) {
             return BlockExit::ProcessExit;
+        }
+        // A STOP beside the end of a leg is served before the next one, or a
+        // home queued behind it, starts; C starts that and stops it.
+        if self.stop_asked()
+            && (self.internal.backlash_pending
+                || self.internal.queued_motion.is_some()
+                || self
+                    .stat
+                    .mip
+                    .intersects(MipFlags::JOG_STOP | MipFlags::JOG_BL1))
+        {
+            return BlockExit::DoWork;
         }
         // C 1382-1402. C jumps to do_work with pp still TRUE on a replay, so
         // the replayed move's end runs postProcess: an extra backlash leg, or
@@ -105,7 +117,9 @@ impl MotorRecord {
         if !self.stat.mip.intersects(ON_TARGET) {
             self.take_readback();
         }
-        self.retarget_motion();
+        if !self.internal.sent.is_over() {
+            self.retarget_motion();
+        }
         let leg = self.start_next_leg(effects);
         self.save_target();
         self.stat.mip.remove(MipFlags::STOP);
@@ -115,9 +129,8 @@ impl MotorRecord {
 
     /// The drive fields of a record DOL does not drive follow the axis.
     pub(super) fn take_readback(&mut self) {
-        if self.links.omsl != 1 {
-            self.sync_positions();
-            self.mark(m::DIFF | m::RDIF);
+        if self.links.omsl != 1 || self.internal.sent.phase == Phase::Owed {
+            self.take_place();
         }
     }
 
@@ -248,9 +261,13 @@ impl MotorRecord {
         // Where C's too_small would leave out the leg and the retries.
         if self.can_accept_command()
             && self.stat.mip.intersects(MipFlags::TARGETED)
+            && !self.loads_position()
             && self.too_close(false)
         {
             self.save_lasts();
+            if std::mem::take(&mut self.retry.rcnt) != 0 {
+                self.mark(m::RCNT);
+            }
             return false;
         }
         // C 1388-1393: a home written over a target would start again.
@@ -359,7 +376,7 @@ impl MotorRecord {
         }
         self.stat.mip = MipFlags::empty();
         self.mark(m::MIP);
-        self.internal.sent.give_up();
+        self.end_short(End::LimitSwitch);
         self.internal.pp = 1;
         self.internal.backlash_pending = false;
         self.internal.queued_motion = None;
@@ -391,7 +408,9 @@ impl MotorRecord {
         // (`rcnt < rtry` here); C `maybeRetry` has NO `rdbd > 0`
         // condition — RDBD is kept >= |MRES| by `enforceMinRetryDeadband`,
         // and when RDBD is 0 `fabs(diff) >= 0` is trivially true.
-        if diff >= self.retry.rdbd && self.retry.rtry != 0 {
+        let over = self.internal.sent.is_over();
+        let settled = diff < self.retry.rdbd;
+        if !over && !settled && self.retry.rtry != 0 {
             // C gives up a target put on the last retry with it (1066-1068).
             if !newer && self.retry.rcnt >= self.retry.rtry {
                 // C 1059-1073: too many retries — give up and latch MISS
@@ -401,6 +420,7 @@ impl MotorRecord {
                 self.retry.rcnt += 1;
                 self.mark(m::RCNT);
                 self.save_target();
+                self.internal.sent.leave();
                 self.mark_missed_target();
                 self.finalize_motion();
                 // C maybeRetry give-up (motorRecord.cc:1063-1065):
@@ -445,7 +465,7 @@ impl MotorRecord {
             // (1090-1094) and restores SPMG Move->Pause (1096-1101); the
             // rtry==0 branch (1054-1056) leaves both untouched —
             // retry-disabled never latches a miss.
-            if diff < self.retry.rdbd {
+            if settled {
                 if std::mem::take(&mut self.retry.miss) != 0 {
                     self.mark(m::MISS);
                 }
@@ -454,6 +474,9 @@ impl MotorRecord {
             if !newer {
                 // With RTRY 0 Go does not resume the target a Pause held.
                 self.internal.next = None;
+                if !over {
+                    self.internal.sent.phase = Phase::Rested;
+                }
             }
             // C 1055/1088: a jog request parked under Pause or the
             // closed-loop collection bypass outlives the completion.

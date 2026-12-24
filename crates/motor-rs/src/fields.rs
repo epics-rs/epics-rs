@@ -512,6 +512,21 @@ pub struct PositionLoad {
     pub dol: Option<f64>,
 }
 
+/// What ends a motion short of its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum End {
+    /// The record's own stop (NTM): the axis tries again.
+    WrongWay,
+    /// SPMG Pause: Go sends it on. Where C ends the motion with the stop (its
+    /// `pp`: a leg was to follow, 2523) that holds until the axis rests.
+    Pause,
+    /// STOP, SPMG Stop, a target past a limit, an RDBL that cannot be read.
+    Stop,
+    /// A jog or a home asked for while the axis moves, or a jog let go.
+    Button,
+    LimitSwitch,
+}
+
 /// The last target the axis was sent to, and what became of the motion there.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Sent {
@@ -527,8 +542,16 @@ pub(crate) enum Phase {
     /// with it.
     #[default]
     Rested,
-    /// Ended short of the target: by a stop, a limit switch, a newer target.
+    /// Ended short of the target, which waits in `next` if the axis is to go on
+    /// to it.
     GivenUp,
+    /// Given up for good: VAL, DVAL and RVAL take the place where the axis comes
+    /// to rest.
+    Owed,
+    /// Given up for good, and VAL stays: a closed loop keeps DOL's value, for
+    /// another VAL would let DOL drive the axis again, and a STOP of an axis at
+    /// rest moves no VAL.
+    Dropped,
 }
 
 impl Sent {
@@ -546,8 +569,9 @@ impl Sent {
         }
     }
 
-    pub(crate) fn give_up(&mut self) {
-        self.phase = Phase::GivenUp;
+    /// Given up for good, and nothing went to another target since.
+    pub(crate) fn is_over(&self) -> bool {
+        matches!(self.phase, Phase::Dropped | Phase::Owed)
     }
 
     pub(crate) fn rest(&mut self) {
@@ -556,7 +580,7 @@ impl Sent {
         }
     }
 
-    /// For a jog or a home.
+    /// Nothing is to go on to it, and nothing owes a readback.
     pub(crate) fn leave(&mut self) {
         self.phase = Phase::Rested;
     }
@@ -590,6 +614,9 @@ pub struct InternalFields {
     /// The target the limits admitted last while a motion kept it waiting:
     /// what a put refused after it goes back to once that motion is given up.
     pub(crate) next: Option<f64>,
+    /// A command that can set the axis going went out, and MOVN does not know of
+    /// it yet.
+    pub(crate) in_flight: bool,
     /// Last RLV value posted (C `motorRecord.dbd` LRLV, DBF_DOUBLE, SPC_NOMOD).
     pub lrlv: f64,
     /// C `pmr->vers` (DBF_FLOAT, SPC_NOMOD): a `.db` value until

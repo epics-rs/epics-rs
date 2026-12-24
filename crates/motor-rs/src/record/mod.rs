@@ -385,20 +385,17 @@ impl MotorRecord {
         epics_base_rs::stdout_println!("{}:tdir = {}", self.trace.record(), self.stat.tdir);
     }
 
-    /// C syncTargetPosition (4414-4457): the readback chain re-derived
-    /// (with no initcall gate on RDBL), then the targets synced to it. A
-    /// failed RDBL read leaves the readbacks as they were and syncs the
-    /// targets to them anyway. DIFF and RDIF wait for the next callback.
+    /// C syncTargetPosition (4414-4457), except that a readback C cannot read is
+    /// waited for: C takes the last one.
     pub(crate) fn sync_target_position(&mut self) {
-        if !self.derive_readback(self.conv.ueip != 0, self.conv.urip != 0) {
+        self.refresh_readback();
+        self.take_place();
+        if self.at_rest() && self.internal.sent.phase == Phase::Owed {
             epics_base_rs::stdout_println!(
                 "{}: syncTargetPosition: error reading RDBL link.",
                 self.trace.record()
             );
         }
-        self.pos.rbv = coordinate::dial_to_user(self.pos.drbv, self.conv.dir, self.pos.off);
-        self.mark(m::RRBV | m::DRBV | m::RBV);
-        self.sync_targets();
     }
 
     /// Set a pending event for the next process() call.

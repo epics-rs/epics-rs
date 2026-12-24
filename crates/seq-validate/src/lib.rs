@@ -110,6 +110,7 @@ program!(userfunc_ef, "userfuncEf",
 );
 
 // `own/`.
+program!(for_scope, "forScope");
 program!(show_keeps, "showKeeps"; use crate::seq_snc::{epicsThreadGetIdSelf, seqShow};);
 
 #[cfg(test)]

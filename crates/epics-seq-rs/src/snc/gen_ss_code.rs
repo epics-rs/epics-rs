@@ -613,11 +613,10 @@ struct Gen<'a> {
 }
 
 /// What a `break` or `continue` binds to.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum Frame {
-    /// an SNL loop, with what a `continue` runs first: a `for` loop's
-    /// iteration expression
-    Loop(Vec<Stmt>),
+    /// an SNL loop
+    Loop,
     /// a loop in escaped C, which the companion expands around the SNL
     /// block; a Rust `continue` there skips what runs between the body and
     /// the next test, so only a loop with nothing there `continues`
@@ -1223,7 +1222,7 @@ impl<'a> Gen<'a> {
                 self.comment(sp, ctx, out);
                 let line = line_comment(self.snc, node);
                 let cond = self.truth(c(child::WHILE_COND));
-                self.loops.push(Frame::Loop(Vec::new()));
+                self.loops.push(Frame::Loop);
                 let body = self.branch(c(child::WHILE_STMT), &line);
                 self.loops.pop();
                 out.push(Stmt::Expr(if is_true(&cond) {
@@ -1238,19 +1237,42 @@ impl<'a> Gen<'a> {
                 if let Some(init) = node.child(child::FOR_INIT) {
                     self.expr_stmt(init, out);
                 }
-                let cond = node.child(child::FOR_COND).map(|cond| self.truth(cond));
-                let cond = cond.filter(|c| !is_true(c));
-                let mut iter = Vec::new();
+                // The iteration expression runs before the condition, from
+                // the second turn on: outside the body's declarations, and
+                // reached by a `continue` of the body or of its escaped C.
+                let mut head = Vec::new();
                 if let Some(it) = node.child(child::FOR_ITER) {
+                    let mut iter = Vec::new();
                     self.expr_stmt(it, &mut iter);
+                    out.push(Stmt::Let {
+                        pat: "mut seqg_next".into(),
+                        ty: None,
+                        init: Some(Expr::atom("false")),
+                    });
+                    let next = Expr::unary("&mut ", Expr::atom("seqg_next"));
+                    head.push(Stmt::Expr(Expr::If(
+                        Box::new(Expr::call(
+                            "std::mem::replace",
+                            vec![next, Expr::atom("true")],
+                        )),
+                        iter,
+                        None,
+                    )));
                 }
-                self.loops.push(Frame::Loop(iter.clone()));
-                let mut body = self.branch(c(child::FOR_STMT), &line);
+                let cond = node.child(child::FOR_COND).map(|cond| self.truth(cond));
+                self.loops.push(Frame::Loop);
+                let body = self.branch(c(child::FOR_STMT), &line);
                 self.loops.pop();
-                body.extend(iter);
-                out.push(Stmt::Expr(match cond {
-                    Some(cond) => Expr::While(Box::new(cond), body),
-                    None => Expr::Loop(body),
+                out.push(Stmt::Expr(match cond.filter(|c| !is_true(c)) {
+                    Some(cond) if head.is_empty() => Expr::While(Box::new(cond), body),
+                    Some(cond) => {
+                        head.push(Stmt::Tail(cond));
+                        Expr::While(Box::new(Expr::Block(head)), body)
+                    }
+                    None => {
+                        head.extend(body);
+                        Expr::Loop(head)
+                    }
                 }));
             }
             NodeTag::SJump => {
@@ -1258,16 +1280,12 @@ impl<'a> Gen<'a> {
                 let frame = if is_continue {
                     // C's continue passes through a switch
                     let mut loops = self.loops.iter().rev();
-                    loops.find(|f| !matches!(f, Frame::EscapedSwitch)).cloned()
+                    loops.find(|f| !matches!(f, Frame::EscapedSwitch)).copied()
                 } else {
-                    self.loops.last().cloned()
+                    self.loops.last().copied()
                 };
                 self.comment(sp, ctx, out);
                 let jump = match frame {
-                    Some(Frame::Loop(iter)) if is_continue => {
-                        out.extend(iter);
-                        Expr::Continue
-                    }
                     Some(Frame::EscapedLoop { continues: false }) if is_continue => {
                         self.refuse(
                             sp,
@@ -1275,9 +1293,7 @@ impl<'a> Gen<'a> {
                         );
                         return;
                     }
-                    Some(Frame::Loop(_) | Frame::EscapedLoop { .. }) if is_continue => {
-                        Expr::Continue
-                    }
+                    Some(Frame::Loop | Frame::EscapedLoop { .. }) if is_continue => Expr::Continue,
                     Some(Frame::EscapedSwitch) => {
                         self.refuse(sp, "a break out of an escaped C switch");
                         return;
@@ -4595,7 +4611,7 @@ mod tests {
         let code = words(&code);
         for e in [
             "while seqg_rt::c::truth(x) {",
-            "while seqg_rt::c::truth(h()) {",
+            "seqg_rt::c::truth(h()) } { seqg_var.i.set(2); }",
         ] {
             assert!(code.contains(e), "{e}\n{code}");
         }
@@ -4649,7 +4665,7 @@ mod tests {
             code.split_whitespace().collect::<Vec<_>>().join(" ")
         };
         // reviewer4's escont.st and esdefn.st: an escaped if is not a loop,
-        // so continue runs the SNL for loop's i++ (hrCtl.st:572's shape)
+        // so continue is the SNL for loop's (hrCtl.st:572's shape)
         for (head, line) in [("x = 0;\n", 10), ("", 9)] {
             let code = words(&format!(
                 "program p\nint i;\nint x;\nss a {{\nstate s {{\nwhen () {{\n\
@@ -4657,9 +4673,7 @@ mod tests {
                  }} state s\n}}\n}}\n"
             ));
             assert!(
-                code.contains(&format!(
-                    "// t.st:{line} seqg_var.i.modify(|v| *v = *v + 1); continue; }}, r#\"}}\"#"
-                )),
+                code.contains(&format!("// t.st:{line} continue; }}, r#\"}}\"#")),
                 "{code}"
             );
         }
@@ -4678,6 +4692,28 @@ mod tests {
             code.contains("{ // t.st:8 break; // t.st:9 continue; }"),
             "{code}"
         );
+    }
+
+    #[test]
+    fn a_for_loop_s_step_is_outside_its_body_s_scope() {
+        let (code, diag) = translate(
+            "program p\nss a {\nstate s {\nwhen () {\nint i;\n\
+             for (i = 0; i < 3; i++) {\nint i = 10;\nif (i) continue;\ni++;\n}\n\
+             for (;; i++) {\nint i = 10;\nbreak;\n}\n} state s\n}\n}\n",
+        );
+        assert_eq!(diag, "");
+        let code = words(&code);
+        for e in [
+            "i.set(0); let mut seqg_next = false; while { \
+             if std::mem::replace(&mut seqg_next, true) { i.modify(|v| *v = *v + 1); } \
+             i.get() < 3 } { // t.st:7 let i: seqg_rt::SeqVar<i32> = seqg_rt::SeqVar::new(10);",
+            "if i.get() != 0 { continue; }",
+            "let mut seqg_next = false; loop { \
+             if std::mem::replace(&mut seqg_next, true) { i.modify(|v| *v = *v + 1); } \
+             // t.st:12 let i: seqg_rt::SeqVar<i32> = seqg_rt::SeqVar::new(10);",
+        ] {
+            assert!(code.contains(e), "{e}\n{code}");
+        }
     }
 
     #[test]

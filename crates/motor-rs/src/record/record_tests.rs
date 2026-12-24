@@ -8759,6 +8759,60 @@ fn a_resolution_put_that_overflows_a_speed_or_limit_is_refused() {
     }
 }
 
+/// A limit left open in the .db (DHLM inf, DLLM -inf) stays open under a
+/// resolution put, as in C: raw inf times MRES. The other side of a mixed
+/// pair follows MRES, and under MRES < 0 the open side swaps with its sign.
+#[test]
+fn a_resolution_put_keeps_an_open_limit_open() {
+    let inf = f64::INFINITY;
+    for (loaded, field, v, limits) in [
+        ((inf, -inf), "MRES", 0.02, (inf, -inf)),
+        ((inf, -inf), "UREV", 4.0, (inf, -inf)),
+        ((inf, -inf), "MRES", -0.01, (inf, -inf)),
+        ((50.0, -inf), "MRES", 0.02, (100.0, -inf)),
+        ((50.0, -inf), "MRES", -0.01, (inf, -50.0)),
+        ((inf, -50.0), "UREV", 4.0, (inf, -100.0)),
+    ] {
+        let mut rec = MotorRecord::new();
+        for (f, load) in [("MRES", 0.01), ("DHLM", loaded.0), ("DLLM", loaded.1)] {
+            rec.put_field(f, EpicsValue::Double(load)).unwrap();
+        }
+        rec.init_record(0).unwrap();
+        rec.init_record(1).unwrap();
+        rec.set_dial_limit(true);
+        rec.set_dial_limit(false);
+        rec.put_field("OFF", EpicsValue::Double(1.0)).unwrap();
+        rec.put_field(field, EpicsValue::Double(v)).unwrap();
+        let l = &rec.limits;
+        let case = format!("{loaded:?} {field} {v}");
+        assert_eq!((l.dhlm, l.dllm), limits, "{case}");
+        assert_eq!((l.hlm, l.llm), (limits.0 + 1.0, limits.1 + 1.0), "{case}");
+    }
+}
+
+/// An open limit does not excuse the other one: 50 at MRES 0.01 overflows at
+/// 1e306, as in `a_resolution_put_that_overflows_a_speed_or_limit_is_refused`.
+#[test]
+fn a_resolution_put_that_overflows_the_closed_limit_is_refused() {
+    let mut rec = MotorRecord::new();
+    for (f, load) in [
+        ("MRES", 0.01),
+        ("DHLM", 5000.0),
+        ("DLLM", f64::NEG_INFINITY),
+    ] {
+        rec.put_field(f, EpicsValue::Double(load)).unwrap();
+    }
+    rec.init_record(0).unwrap();
+    rec.init_record(1).unwrap();
+    rec.put_field("MRES", EpicsValue::Double(8e305))
+        .unwrap_err();
+    assert_eq!(rec.conv.mres, 0.01);
+    assert_eq!(
+        (rec.limits.dhlm, rec.limits.dllm),
+        (5000.0, f64::NEG_INFINITY)
+    );
+}
+
 #[test]
 fn a_loaded_resolution_that_is_not_finite_takes_its_default() {
     // The C oracle on motorSim keeps each load: MRES nan leaves UREV,

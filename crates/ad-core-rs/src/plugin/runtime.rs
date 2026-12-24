@@ -7334,9 +7334,10 @@ mod tests {
         frame.share()
     }
 
-    /// C counts a queued array down, and lets a blocking sender go on, once
-    /// `processCallbacks` has fired the frame's callbacks
-    /// (NDPluginDriver.cpp:436, :518-522).
+    /// C's acquisition is over once `processCallbacks` has fired the frame's
+    /// callbacks, on a plugin's own thread or on the driver's
+    /// (NDPluginDriver.cpp:436, :518-522). A blocking sender goes on before
+    /// that: the port thread that fires them may be waiting for its port.
     fn a_frame_is_over_once_its_callbacks_have_fired<const INLINE: bool>(
         name: &str,
         blocking: i32,
@@ -7372,23 +7373,20 @@ mod tests {
         let mut publish = std::pin::pin!(sender.publish(frame_of(&detector, 1)));
         let mut cx = Context::from_waker(Waker::noop());
         let blocks = blocking != 0;
-        assert_eq!(publish.as_mut().poll(&mut cx).is_pending(), blocks);
+        let mut sent = publish.as_mut().poll(&mut cx);
+        let over = || queued.get() == 0 && queued.callbacks_done();
         let fired = fires.recv_timeout(fact_budget::FACT_BUDGET);
         fired.expect("the frame's callback");
         // The data loop is past the frame, whose callbacks are still firing.
         param_fifo_drained(&handle);
-        if blocks {
-            let sent = publish.as_mut().poll(&mut cx);
-            assert!(sent.is_pending(), "the sender went on");
-        } else {
-            assert_eq!(queued.get(), 1, "the array was counted down");
+        if sent.is_pending() {
+            sent = publish.as_mut().poll(&mut cx);
         }
+        assert!(sent.is_ready(), "the sender waits for the port");
+        assert_eq!(queued.get(), usize::from(!blocks));
+        assert!(!over(), "the array was counted down");
         go.send(()).unwrap();
-        if blocks {
-            epics_libcom_rs::runtime::task::block_on_sync(publish).unwrap();
-        } else {
-            wait_until("the array to be counted down", || queued.get() == 0);
-        }
+        wait_until("the array to be counted down", over);
     }
 
     #[test]
@@ -7398,7 +7396,7 @@ mod tests {
     }
 
     #[test]
-    fn a_blocking_sender_waits_for_its_frames_callbacks() {
+    fn a_blocking_sender_goes_on_before_its_frames_callbacks() {
         a_frame_is_over_once_its_callbacks_have_fired::<false>("OVERB", 1);
         a_frame_is_over_once_its_callbacks_have_fired::<true>("OVERBI", 1);
     }
@@ -7415,7 +7413,9 @@ mod tests {
                 let detector = DriverPool::standalone(1_000_000);
                 let queued = detector.owner().queued().clone();
                 send_array(handle.array_sender(), frame_of(&detector, id));
-                wait_until("the array to be counted down", || queued.get() == 0);
+                wait_until("the array to be counted down", || {
+                    queued.get() == 0 && queued.callbacks_done()
+                });
             }
         }
     }

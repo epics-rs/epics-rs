@@ -28,6 +28,11 @@ pub struct QueuedArrayCounter {
     /// wake without a change (a spurious `park` return, the start-up wake)
     /// posts nothing, as `epicsEventWait` returns only on a signal.
     signalled: AtomicBool,
+    /// Arrays handed to a blocking plugin whose callbacks have yet to fire.
+    /// They never count as queued: C's sender runs that plugin itself.
+    handed_on: AtomicUsize,
+    /// The end of an acquisition waits for `handed_on` to reach zero.
+    awaited: AtomicBool,
 }
 
 impl QueuedArrayCounter {
@@ -39,6 +44,8 @@ impl QueuedArrayCounter {
             condvar: parking_lot::Condvar::new(),
             updater: OnceLock::new(),
             signalled: AtomicBool::new(false),
+            handed_on: AtomicUsize::new(0),
+            awaited: AtomicBool::new(false),
         }
     }
 
@@ -56,6 +63,29 @@ impl QueuedArrayCounter {
             self.condvar.notify_all();
         }
         self.signal_updater();
+    }
+
+    pub(crate) fn hand_on(&self) {
+        self.handed_on.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn callbacks_fired(&self) {
+        if self.handed_on.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.awaited.swap(false, Ordering::SeqCst)
+        {
+            self.signal_updater();
+        }
+    }
+
+    /// Whether the callbacks of every array handed to a blocking plugin have
+    /// fired; if not, the updater posts once more when the last has.
+    pub(crate) fn callbacks_done(&self) -> bool {
+        if self.handed_on.load(Ordering::SeqCst) == 0 {
+            return true;
+        }
+        self.awaited.store(true, Ordering::SeqCst);
+        // The last one may have ended before it could see the flag.
+        self.handed_on.load(Ordering::SeqCst) == 0
     }
 
     /// Make `updater` the thread every change unparks. Set once.
@@ -118,7 +148,7 @@ impl Default for QueuedArrayCounter {
     }
 }
 
-/// What an array's sender waits on, given back by the drop: once the frame's
+/// What the end of a frame owes, given back by the drop: once the frame's
 /// callbacks have fired, C's order (NDPluginDriver.cpp:518-522), or when the
 /// frame is lost.
 #[derive(Default)]
@@ -127,18 +157,18 @@ pub(crate) enum Receipt {
     Nobody,
     /// The queued-array count that holds the array.
     Queued(Arc<QueuedArrayCounter>),
-    /// A blocking sender's wait, over when this is dropped.
-    Blocking {
-        _done: tokio::sync::oneshot::Sender<()>,
-    },
+    /// The count of arrays handed to a blocking plugin.
+    HandedOn(Arc<QueuedArrayCounter>),
     /// The answer of a write the data loop did the work of.
     Write { _answer: AnswerHold },
 }
 
 impl Drop for Receipt {
     fn drop(&mut self) {
-        if let Self::Queued(counter) = self {
-            counter.decrement();
+        match self {
+            Self::Queued(counter) => counter.decrement(),
+            Self::HandedOn(counter) => counter.callbacks_fired(),
+            Self::Nobody | Self::Write { .. } => {}
         }
     }
 }
@@ -147,6 +177,11 @@ impl Drop for Receipt {
 pub struct ArrayMessage {
     pub array: PublishedArray,
     pub(crate) receipt: Receipt,
+    /// A blocking sender's wait, over once the plugin lets go of the message:
+    /// the frame is processed and handed on. It must not last until the
+    /// callbacks fire, which takes the plugin's port thread, and that thread
+    /// may be waiting for the sender's port.
+    pub(crate) _done: Option<tokio::sync::oneshot::Sender<()>>,
     /// The sender's scope, for a blocking delivery: C runs that consumer on
     /// the sender's thread, inside its lock (NDPluginDriver.cpp:332, :436).
     pub(crate) scope: SectionScope,
@@ -380,6 +415,7 @@ fn enqueue(
     slot.send(ArrayMessage {
         array,
         receipt: Receipt::Queued(counter),
+        _done: None,
         scope: SectionScope::default(),
         params: admission.params_stamp(),
     });
@@ -533,10 +569,13 @@ impl NDArraySender {
         // Reliable blocking path: never drops, awaits completion. Nor does it
         // count the array as queued: C runs `processCallbacks` inline
         // (:419-422) and only the trySend arm increments (:446).
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (done, done_rx) = tokio::sync::oneshot::channel();
+        let counter = Arc::clone(array.pool().owner().queued());
+        counter.hand_on();
         let msg = ArrayMessage {
             array,
-            receipt: Receipt::Blocking { _done: done_tx },
+            receipt: Receipt::HandedOn(counter),
+            _done: Some(done),
             scope,
             params: self.admission.params_stamp(),
         };
@@ -1250,12 +1289,34 @@ mod tests {
         let msg = ArrayMessage {
             array: make_test_array(1),
             receipt: Receipt::Queued(counter.clone()),
+            _done: None,
             scope: SectionScope::default(),
             params: 0,
         };
         assert_eq!(counter.get(), 1);
         drop(msg);
         assert_eq!(counter.get(), 0);
+    }
+
+    /// Arrays handed to a blocking plugin wake the updater for the end of an
+    /// acquisition only, and only when the last one's callbacks have fired.
+    #[test]
+    fn a_handed_on_array_signals_who_waits_for_it() {
+        let counter = QueuedArrayCounter::new();
+        assert!(counter.callbacks_done());
+        counter.hand_on();
+        counter.callbacks_fired();
+        assert!(!counter.take_signal(), "nobody waited");
+
+        counter.hand_on();
+        counter.hand_on();
+        assert_eq!(counter.get(), 0);
+        assert!(!counter.callbacks_done());
+        counter.callbacks_fired();
+        assert!(!counter.take_signal(), "one is still to come");
+        counter.callbacks_fired();
+        assert!(counter.take_signal());
+        assert!(counter.callbacks_done());
     }
 
     /// C's `ignoreQueueFull` (NDPluginDriver.cpp:405, :433-441) for each

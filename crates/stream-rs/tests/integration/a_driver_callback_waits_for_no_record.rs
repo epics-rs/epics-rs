@@ -33,13 +33,14 @@ use fact_budget::FACT_BUDGET;
 
 pub(super) const PORT: &str = "DEV";
 
-/// A port that calls `HELLO` back inside an asynInt32 write of 1, and by
-/// another thread inside the first of 2; `GOOD` inside every octet write of
-/// `?` but the first; `HELLO;` inside the read of its reply to `A;`. In its
-/// write of `R` every callback thread is given `REC` to take, and the read
-/// after a write of `B` and an asynInt32 write of 3 last until `go`, if there
-/// is one. A write of `P12|3` gives the next two reads `12` and `3`, which call
-/// back as asynOctetBase's do from there on, the first after `go`.
+/// A port that calls `HELLO` back inside an asynInt32 write of 1, by another
+/// thread inside the first of 2, and `4` by another thread inside each of 4;
+/// `GOOD` inside every octet write of `?` but the first; `HELLO;` inside the
+/// read of its reply to `A;`. In its write of `R` every callback thread is
+/// given `REC` to take, and the read after a write of `B` and an asynInt32
+/// write of 3 last until `go`, if there is one. A write of `P12|3` gives the
+/// next two reads `12` and `3`, which call back as asynOctetBase's do from
+/// there on, the first after `go`.
 struct Dev {
     db: Arc<PvDatabase>,
     go: Arc<Mutex<Option<Receiver<()>>>>,
@@ -114,6 +115,10 @@ impl PortDriver for Dev {
             self.base.interrupts.notify(octet("HELLO"));
         } else if value == 3 {
             self.wait_to_go();
+        } else if value == 4 {
+            std::thread::scope(|threads| {
+                threads.spawn(|| self.base.interrupts.notify(octet("4\n")));
+            });
         } else if !std::mem::replace(&mut self.called_back, true) {
             std::thread::scope(|threads| {
                 threads.spawn(|| {
@@ -660,6 +665,27 @@ fn input_during_a_link_put() {
         ioc.until("REC", "HELLO").await;
         assert_eq!(ioc.get("T.FLNK"), "TO");
         ioc.until("N", "1").await;
+    });
+}
+
+/// A driver that has the next input there before the record is done with the
+/// one before leaves the record to others in between.
+#[test]
+fn input_without_an_end() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let records = format!(
+            r#"{RECORDS}record(longout, "X") {{ field(DTYP, "asynInt32")
+    field(OUT, "@asyn(DEV,0)") }}
+"#
+        );
+        let protocol = "Terminator = LF; p { in \"%(X.VAL)d END\"; }";
+        let ioc = ioc(protocol, &records, false, |_| {}).await;
+        ioc.driver(|port| port.interrupts().notify(octet("4\n")));
+        ioc.put("REC", "SCAN", "Passive");
+        assert_eq!(ioc.get("X"), "4");
     });
 }
 

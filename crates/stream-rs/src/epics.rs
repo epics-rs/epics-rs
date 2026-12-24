@@ -551,7 +551,11 @@ struct Inbox {
 }
 
 /// [`Inbox::running`], until dropped.
-struct InboxRun<'a>(&'a Mutex<Inbox>);
+struct InboxRun<'a> {
+    inbox: &'a Mutex<Inbox>,
+    /// How many were waiting as it began.
+    waiting: usize,
+}
 
 impl<'a> InboxRun<'a> {
     /// `None` inside another, or with nothing to run.
@@ -561,13 +565,14 @@ impl<'a> InboxRun<'a> {
             return None;
         }
         state.running = true;
-        Some(Self(inbox))
+        let waiting = state.waiting.len();
+        Some(Self { inbox, waiting })
     }
 }
 
 impl Drop for InboxRun<'_> {
     fn drop(&mut self) {
-        self.0.lock().running = false;
+        self.inbox.lock().running = false;
     }
 }
 
@@ -629,10 +634,12 @@ impl Shared {
 
     /// `callback` put into the inbox, which stays within [`INBOX_SIZE`]: of
     /// the input what fits is kept, in order, and the run it goes to ends
-    /// after it. Whether the inbox was empty.
+    /// after it. Whether it is owed a landing: a run of the inbox takes what
+    /// waited as it began.
     fn keep(&self, callback: DriverCallback) -> bool {
-        let waiting = &mut self.inbox.lock().waiting;
-        let first = waiting.is_empty();
+        let inbox = &mut *self.inbox.lock();
+        let owed = inbox.waiting.is_empty() || inbox.running;
+        let waiting = &mut inbox.waiting;
         match callback.kind {
             // the `@init` run of one is after the last reconnect
             DriverCallbackKind::Connect
@@ -648,23 +655,26 @@ impl Shared {
             }
             _ => waiting.push_back(callback),
         }
-        first
+        owed
     }
 
-    /// The bus driver's callbacks run, the record lent.
+    /// The bus driver's callbacks run, the record lent: those waiting now, as
+    /// a driver may have the next one there before this hold ends. Its
+    /// [`DriverGate::deliver`] asks for the run after.
     fn run_inbox(&self, lock: &StreamCoreLock<StreamHooks>) {
-        let Some(_running) = InboxRun::open(&self.inbox) else {
+        let Some(running) = InboxRun::open(&self.inbox) else {
             return;
         };
-        loop {
+        let mut left = running.waiting;
+        while left > 0 {
             let Some(mut callback) = self.inbox.lock().waiting.pop_front() else {
                 return;
             };
             match lock.dispatch_driver(&mut callback) {
-                Dispatch::Done(0) => {}
-                left => {
+                Dispatch::Done(0) => left -= 1,
+                unfinished => {
                     self.inbox.lock().waiting.push_front(callback);
-                    if let Dispatch::Wait(_) = left {
+                    if let Dispatch::Wait(_) = unfinished {
                         return;
                     }
                 }

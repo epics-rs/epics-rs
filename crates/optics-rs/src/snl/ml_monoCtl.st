@@ -547,6 +547,20 @@ double temp;
 #define REQUESTS	ASK(ASKED_THETA, theta, theta_mon, thetaLo, thetaHi); \
 	ASK(ASKED_LAMBDA, lambda, lambda_mon, lambdaLo, lambdaHi); \
 	ASK(ASKED_E, E, E_mon, ELo, EHi)
+/* What belongs to theta: the other setpoints, and where the motors go. */
+#define ANGLES	\
+	lambda = TwoD*sin(theta/radConv); \
+	pvPut(lambda); \
+	E = hc/lambda; \
+	pvPut(E);
+#define TARGETS	\
+	thetaMotDesired = theta; \
+	theta2MotDesired = theta; \
+	if (geom == 1) { \
+		zMotDesired = yOffset/tan(2*theta/radConv); \
+	} else { \
+		printf("ml_mono:calcMovements: unimplemented geom=%d\n", geom); \
+	}
 #define LS_THETA	1
 #define LS_THETA2	4
 #define LS_Z	16
@@ -792,7 +806,7 @@ state waitForCmnd {
 
 	when (putVals && delay(.1)) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:putVals\n");
-	} state move_ml_mono
+	} state calcSpeeds
 
 	when (ETweakInc||ETweakDec||LTweakInc||LTweakDec||thTweakInc||thTweakDec) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:Tweak\n");
@@ -981,6 +995,17 @@ state thetaLimits {
 		pvPut(EHi);
 		ELo = hc/lambdaHi;
 		pvPut(ELo);
+		if (OUTSIDE(theta, thetaLo, thetaHi)) {
+			theta = CLAMPED(theta, thetaLo, thetaHi);
+			TARGETS;
+			pvPut(thetaMotDesired);
+			pvPut(theta2MotDesired);
+			pvPut(zMotDesired);
+			REQUESTS;
+			if (!asked) {
+				ANGLES;
+			}
+		}
 	} state checkDone
 }
 
@@ -1022,10 +1047,7 @@ state thChanged {
 			sprintf(seqMsg2, "Set to Manual Mode");
 			pvPut(seqMsg2);
 		}
-		lambda = TwoD*sin(theta/radConv);
-		pvPut(lambda);
-		E = hc/lambda;
-		pvPut(E);            
+		ANGLES;
 
 		/* Update the readback values as well */
 		thetaRdbk = thetaMotRdbk;
@@ -1042,13 +1064,7 @@ state calcMovements {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:calcMovements\n");
 
 		/* Calculate new Z, check against limits */
-		thetaMotDesired = theta;
-		theta2MotDesired = theta;
-		if (geom == 1) {
-			zMotDesired = yOffset/tan(2*theta/radConv);
-		} else {
-			printf("ml_mono:calcMovements: unimplemented geom=%d\n", geom);
-		}
+		TARGETS;
 		if (ccMode != MODE_FREEZE_Z &&
 		   ((zMotDesired < zMotLoLim)||(zMotDesired > zMotHiLim))) {
 			sprintf(seqMsg1, "Z will exceed soft limits");
@@ -1063,8 +1079,14 @@ state calcMovements {
 		pvPut(thetaMotDesired);
 		pvPut(theta2MotDesired);
 		pvPut(zMotDesired);
+	} state calcSpeeds
+}
 
-		/***** Calculate required speeds ******/
+/* C defect: Put drove with the speeds computed when the value was typed, also
+ * after a motor or its speed had changed. */
+state calcSpeeds {
+	when () {
+		if (ml_monoCtlDebug) %%printf("ml_monoCtl:calcSpeeds\n");
 		/* C defect: took the old speeds from thSpeed, th2Speed and zSpeed,
 		 * whose monitors can still hold the previous move's speed after its
 		 * restore, which this move's restore then put back. They are read

@@ -30,6 +30,9 @@
  * C defect: the program's own puts, of E's limits for a new lattice, set it
  * until the next move, and a new soft limit cleared it with a setpoint open.
  *
+ * What is shown is what Put drives: a setpoint that a new limit draws in is
+ * computed again, and no motor moves by it.
+ *
  * A program defines
  *	DONE	no move and no typed setpoint is open
  *	REQUESTS	ASK of every setpoint, the one that wins last
@@ -48,8 +51,12 @@ int	refused;
 	refused = 1; \
 	sprintf(seqMsg1, TEXT)
 
-/* Equal limits are none, as in the motor record. */
+/* Equal limits are none, as in the motor record. A target computed of the limit
+ * itself is the limit: hrCtl's way through the angle leaves it 3e-11 off. */
+#define ROUNDED(TARGET, LIMIT)	(fabs(TARGET - LIMIT) <= 1e-9*(fabs(LIMIT) + 1))
 #define WITHIN(TARGET, HI, LO, TEXT) \
+	if (ROUNDED(TARGET, HI)) TARGET = HI; \
+	if (ROUNDED(TARGET, LO)) TARGET = LO; \
 	if (!refused && HI != LO && (TARGET > HI || TARGET < LO)) { \
 		REFUSE(TEXT); \
 	}
@@ -91,6 +98,7 @@ int	refused;
 
 /* What an ao shows of X. */
 #define CLAMPED(X, LO, HI)	(HI > LO && X > HI ? HI : HI > LO && X < LO ? LO : X)
+#define OUTSIDE(X, LO, HI)	(HI > LO && (X > HI || X < LO))
 
 /* The setpoint that was typed and still waits, and its value. */
 #define ASKED_E	1
@@ -103,18 +111,19 @@ double	wanted;
 /* It waited for a move that was stopped. */
 int	held;
 
-/* The PV is read, as an event may be the late echo of an earlier put. */
+/* The PV is read, as an event may be the late echo of an earlier put. A held
+ * request that a limit draws in is not a new one. */
 double	own;
 #define ASK(WHAT, VAR, FLAG, LO, HI) \
 	VAR = CLAMPED(VAR, LO, HI); \
 	if (efTestAndClear(FLAG) || !asked) { \
 		own = VAR; \
 		if (pvGet(VAR) == pvStatOK && !SAME(VAR, own)) { \
-			if (asked != WHAT || !SAME(VAR, wanted)) { \
-				asked = WHAT; \
-				wanted = VAR; \
+			if (asked != WHAT || !SAME(VAR, CLAMPED(wanted, LO, HI))) { \
 				held = 0; \
 			} \
+			asked = WHAT; \
+			wanted = VAR; \
 			VAR = own; \
 		} else if (asked == WHAT) { \
 			asked = 0; \

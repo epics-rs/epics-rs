@@ -166,6 +166,9 @@ macro_rules! seqg_escaped {
     ($env:ident, r#"printf("ml_monoCtl:calcMovements\n");"#) => {
         printf("ml_monoCtl:calcMovements\n", &[])
     };
+    ($env:ident, r#"printf("ml_monoCtl:calcSpeeds\n");"#) => {
+        printf("ml_monoCtl:calcSpeeds\n", &[])
+    };
     ($env:ident, r#"printf("ml_monoCtl:move_ml_mono:auto|put\n");"#) => {
         printf("ml_monoCtl:move_ml_mono:auto|put\n", &[])
     };

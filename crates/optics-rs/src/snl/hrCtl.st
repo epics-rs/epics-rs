@@ -601,6 +601,64 @@ double  theta2LoMot;
 	ASK(ASKED_THETA, theta1, theta1_mon, theta1Lo, theta1Hi); \
 	ASK(ASKED_LAMBDA, lambda, lambda_mon, lambdaLo, lambdaHi); \
 	ASK(ASKED_E, E, E_mon, ELo, EHi)
+/* The motors' angles and the energy that belong to theta 1 and theta 2. */
+#define ANGLES	\
+	if ((opMode == 0) || (opMode == 1)) { \
+		lambda = D1*sin(theta1*D2R); \
+		phi1 = theta1; \
+		if (opMode == 1) { \
+			if (Geom == 0) { \
+				phi2 = phi1 + theta1 + theta2; \
+			} else { \
+				phi2 = theta2; \
+			} \
+		} \
+	} else { \
+		lambdaNom = D1*sin(theta1*D2R); \
+		theta2Nom = asin(lambdaNom/D2) * R2D; \
+		lambda = D2*sin(theta2*D2R); \
+		phi1 = theta1; \
+		if (Geom == 0) { \
+			phi2 = (phi1 + theta1 + theta2Nom) + R2D * (lambda-lambdaNom) * \
+					(1/(D1*cos(theta1*D2R)) + 1/(D2*cos(theta2Nom*D2R))); \
+		} else { \
+			phi2 = theta2Nom + R2D * (lambda-lambdaNom) * \
+					(1/(D1*cos(theta1*D2R)) + 1/(D2*cos(theta2Nom*D2R))); \
+		} \
+	} \
+	pvPut(phi1); \
+	if (opMode != 0) { \
+		pvPut(phi2); \
+	} \
+	pvPut(lambda); \
+	E = hc/lambda; \
+	pvPut(E);
+
+/* LIMITS, and what they draw in. An energy drawn in takes along the angle it is
+ * made of, and crystal 2 if it was tuned to crystal 1; a detuned one stays where
+ * it is shown. A request that waits computes its own. */
+short	drawnIn;
+short	tuned;
+#define DRAW_IN	\
+	LIMITS; \
+	drawnIn = 0; \
+	if (OUTSIDE(theta1, theta1Lo, theta1Hi) || OUTSIDE(theta2, theta2Lo, theta2Hi)) { \
+		drawnIn = ASKED_THETA; \
+	} \
+	if (OUTSIDE(lambda, lambdaLo, lambdaHi)) drawnIn = ASKED_LAMBDA; \
+	tuned = (fabs(D1*sin(theta1*D2R) - D2*sin(theta2*D2R)) <= 1e-9*D1); \
+	REQUESTS; \
+	if (drawnIn && (!asked || asked == ASKED_WORLD)) { \
+		if (drawnIn == ASKED_LAMBDA) { \
+			if (opMode != 2) theta1 = asin(lambda/D1) * R2D; \
+			if (opMode == 2 || (opMode == 1 && tuned)) theta2 = asin(lambda/D2) * R2D; \
+			theta1 = CLAMPED(theta1, theta1Lo, theta1Hi); \
+			theta2 = CLAMPED(theta2, theta2Lo, theta2Hi); \
+			pvPut(theta1); \
+			pvPut(theta2); \
+		} \
+		ANGLES; \
+	}
 #define LS_PHI1	1
 #define LS_PHI2	4
 #define MOTORS_DONE	(AT_REST(LS_PHI1, phi1MotCmd, phi1Dmov) \
@@ -892,7 +950,7 @@ ss hr_Ctl
 
 		when (efTestAndClear(opMode_mon)) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmnd: opMode event.\n");
-			LIMITS;
+			DRAW_IN;
 			autoMode = 0;
 			pvPut(autoMode);
 			sprintf(seqMsg2, "Set to Manual Mode");
@@ -901,7 +959,7 @@ ss hr_Ctl
 
 		when (efTestAndClear(Geom_mon)) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmnd: Geom event.\n");
-			LIMITS;
+			DRAW_IN;
 			autoMode = 0;
 			pvPut(autoMode);
 			sprintf(seqMsg1, "New geometry.  Switch Phi 2 motor dir.");
@@ -964,7 +1022,7 @@ ss hr_Ctl
 		when (asked == ASKED_WORLD) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmd: worldOff_mon\n");
 			TAKE(worldOff);
-			LIMITS;
+			DRAW_IN;
 		} state calcMovements
 
 		when (asked == ASKED_AGAIN) {
@@ -997,7 +1055,7 @@ ss hr_Ctl
 		}
 		when () {
 			if (hrCtlDebug) %%printf("hrCtl:phiLimits\n");
-			LIMITS;
+			DRAW_IN;
 			/* C defect: sprintf wrote these %.3f messages unbounded into the
 			 * 40-byte seqMsg2, past it for a limit of 1e12 or more, or -1e11
 			 * or less. */
@@ -1170,7 +1228,7 @@ ss hr_Ctl
 				worldOff = worldOff - worldTweakVal;
 			}
 			pvPut(worldOff);
-			LIMITS;
+			DRAW_IN;
 			sprintf(seqMsg1, "Tweaked world");
 			pvPut(seqMsg1);
 			if (worldTweakInc) {
@@ -1270,39 +1328,13 @@ ss hr_Ctl
 				pvPut(seqMsg2);
 			}
 
-			if ((opMode == 0) || (opMode == 1)) {
-				lambda = D1*sin(theta1*D2R);
-				phi1 = theta1;
-				if (opMode == 1) {
-					if (Geom == 0) {
-						phi2 = phi1 + theta1 + theta2;
-					} else {
-						phi2 = theta2;
-					}
-					if (hrCtlDebug) %%printf("hrCtl:thChanged: opMode=%d, Geom=%d, theta2=%f\n", pVar->opMode, pVar->Geom, pVar->theta2);
-				}
-			} else {
-				lambdaNom = D1*sin(theta1*D2R);
-				theta2Nom = asin(lambdaNom/D2) * R2D;
-				lambda = D2*sin(theta2*D2R);
-				phi1 = theta1;
-				if (Geom == 0) {
-					phi2 = (phi1 + theta1 + theta2Nom) + R2D * (lambda-lambdaNom) *
-							(1/(D1*cos(theta1*D2R)) + 1/(D2*cos(theta2Nom*D2R)));
-				} else {
-					phi2 = theta2Nom + R2D * (lambda-lambdaNom) *
-							(1/(D1*cos(theta1*D2R)) + 1/(D2*cos(theta2Nom*D2R)));
-				}
+			ANGLES;
+			if (opMode == 1) {
+				if (hrCtlDebug) %%printf("hrCtl:thChanged: opMode=%d, Geom=%d, theta2=%f\n", pVar->opMode, pVar->Geom, pVar->theta2);
 			}
-			pvPut(phi1);
 			if (opMode != 0) {
 				if (hrCtlDebug) %%printf("hrCtl:thChanged: opMode=%d, Geom=%d, phi2=%f\n", pVar->opMode, pVar->Geom, pVar->phi2);
-				pvPut(phi2);
 			}
-			pvPut(lambda);
-
-			E = hc/lambda;
-			pvPut(E); 
 
 			/*
 			 * Update the readback values as well, since we may have gotten
@@ -1324,6 +1356,9 @@ ss hr_Ctl
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:calcMovements: entry\n");
 		}
+		when (asked) {
+		} state request
+
 		when (useSetMode == 0) {
 			if (hrCtlDebug) %%printf("hrCtl:calcMovements, USE\n");
 			/* Calculate new phi* */

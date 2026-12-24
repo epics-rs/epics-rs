@@ -464,9 +464,13 @@ impl Rig {
         self.until("Moving 0", |r| r.f(r.prog.moving) == 0.0).await;
     }
 
+    fn of_motors(&self, field: &str) -> Vec<f64> {
+        let of = |m: &&str| self.f(&format!("{m}.{field}"));
+        self.prog.motors.iter().map(of).collect()
+    }
+
     fn speeds(&self) -> Vec<f64> {
-        let velo = |m: &&str| self.f(&format!("{m}.VELO"));
-        self.prog.motors.iter().map(velo).collect()
+        self.of_motors("VELO")
     }
 }
 
@@ -957,6 +961,64 @@ impl Scene {
         self.put_again(&r).await;
     }
 
+    /// `by` leaves the value typed in Manual out of what is allowed: another
+    /// one is shown, no motor moves, and Put drives what is shown.
+    async fn drawn_in(&self, r: &Rig, by: &[(&str, f64)]) {
+        r.idle().await;
+        let setpoints = |r: &Rig| -> Vec<f64> {
+            let two = std::ptr::eq(r.prog, &HR).then_some("M:HR1_Theta2AO");
+            let one = [r.prog.e, r.prog.theta];
+            one.into_iter().chain(two).map(|pv| r.f(pv)).collect()
+        };
+        let (typed, before) = (setpoints(r), r.of_motors("VAL"));
+        for &(pv, to) in by {
+            r.put(pv, to).await;
+            r.idle().await;
+        }
+        let shown = setpoints(r);
+        assert_ne!(shown, typed, "{}", r.shown());
+        assert_eq!(r.of_motors("VAL"), before, "{}", r.shown());
+        let alert = r.f(r.prog.alert);
+        let mut moving = DbSubscription::subscribe(&r.ioc, r.prog.moving)
+            .await
+            .unwrap();
+        let waits = r.f(r.prog.moving) == 1.0;
+        r.put(r.prog.put, 1.0).await;
+        while !waits && moving.recv_f64().await != Some(1.0) {}
+        while moving.recv_f64().await != Some(0.0) {}
+        assert_eq!(setpoints(r), shown, "{}", r.shown());
+        assert_eq!(r.f(r.prog.alert), alert, "{}", r.shown());
+        let mut at = vec![r.f(r.prog.e_rdbk)];
+        if std::ptr::eq(r.prog, &HR) {
+            at.extend(self.crystals_at(r));
+        }
+        for (at, shown) in at.iter().zip(&shown) {
+            assert!((at / shown - 1.0).abs() < 1e-4, "{at}: {}", r.shown());
+        }
+    }
+
+    /// Theta 1 and theta 2 as the motors have them; with both crystals in use
+    /// the program's readback of theta 2 is made of motor 1.
+    fn crystals_at(&self, r: &Rig) -> [f64; 2] {
+        let world = r.f("M:HR1_worldOffAO");
+        let [phi1, phi2] = ["M:p1.RBV", "M:p2.RBV"].map(|m| r.f(m));
+        let theta1 = phi1 + world + r.f("M:HR1_phi1OffAO") * self.degree;
+        let nested = r.f("M:HR1_GeomMO") == 0.0;
+        let theta2 = if nested {
+            phi2 + world - 2.0 * theta1
+        } else {
+            phi2 - world
+        };
+        [theta1, theta2].map(|a| a / self.degree)
+    }
+
+    async fn a_typed_energy_drawn_in(self, by: &[(&str, f64)]) {
+        let (r, _) = self.start().await;
+        r.ready(0.0).await;
+        self.request(&r, 14.0).await;
+        self.drawn_in(&r, by).await;
+    }
+
     fn limits(mut self, motor: &str, lo: f64, hi: f64) -> Self {
         let a = self.axes.iter_mut().find(|a| a.name == motor).unwrap();
         (a.lo, a.hi) = (lo, hi);
@@ -1298,14 +1360,45 @@ impl Scene {
         self.axes[1].pos = theta2;
         self.axes[1].velo = speed;
         let (r, _) = self.start().await;
-        let all = |field: &str| -> Vec<f64> {
-            let of = |m: &&str| r.f(&format!("{m}.{field}"));
-            self.prog.motors.iter().map(of).collect()
-        };
-        let (from, own) = (all("RBV"), r.speeds());
+        let from = r.of_motors("RBV");
+        let own = r.speeds();
         let moving = self.sent_to(&r, 11.0).await;
-        self.under_way(&r).await;
-        let travel: Vec<f64> = all("VAL")
+        self.arrive_together(&r, moving, 11.0, from, own).await;
+    }
+
+    /// The speeds belong to the way that the limit left.
+    async fn drawn_in_motors_arrive_together(self, speed_control: Option<&str>) {
+        let (r, _) = self.start().await;
+        if let Some(pv) = speed_control {
+            r.put(pv, 1.0).await;
+        }
+        r.ready(0.0).await;
+        self.request(&r, 14.0).await;
+        r.idle().await;
+        r.put("M:th.HLM", 12.0).await;
+        r.idle().await;
+        let from = r.of_motors("RBV");
+        let own = r.speeds();
+        let mut moving = DbSubscription::subscribe(&r.ioc, r.prog.moving)
+            .await
+            .unwrap();
+        let waits = r.f(r.prog.moving) == 1.0;
+        r.put(r.prog.put, 1.0).await;
+        while !waits && moving.recv_f64().await != Some(1.0) {}
+        self.arrive_together(&r, moving, 12.0, from, own).await;
+    }
+
+    async fn arrive_together(
+        &self,
+        r: &Rig,
+        moving: DbSubscription,
+        deg: f64,
+        from: Vec<f64>,
+        own: Vec<f64>,
+    ) {
+        self.under_way(r).await;
+        let travel: Vec<f64> = r
+            .of_motors("VAL")
             .iter()
             .zip(from)
             .map(|(to, at)| (to - at).abs())
@@ -1322,7 +1415,7 @@ impl Scene {
                 r.shown()
             );
         }
-        self.at_when_done(&r, moving, 11.0).await;
+        self.at_when_done(r, moving, deg).await;
         assert_eq!(r.speeds(), own, "{}", r.shown());
     }
 
@@ -1557,6 +1650,64 @@ impl Scene {
         self.stays(&r).await;
         let moving = self.sent_to(&r, 10.5).await;
         self.at_when_done(&r, moving, 10.5).await;
+    }
+
+    /// Both crystals at 11 degrees, and then `setpoint` typed in Manual.
+    async fn typed_at_11(&self, setpoint: &str, v: f64) -> Rig {
+        let (r, _) = self.start().await;
+        let moving = self.sent_to(&r, 11.0).await;
+        self.at_when_done(&r, moving, 11.0).await;
+        r.rests().await;
+        r.ready(0.0).await;
+        r.put(setpoint, v).await;
+        r
+    }
+
+    /// One crystal's angle drawn in leaves the other's as it was.
+    async fn a_typed_angle_drawn_in(self, crystal: usize) {
+        let angles = ["M:HR1_Theta1AO", "M:HR1_Theta2AO"];
+        let r = self.typed_at_11(angles[crystal], 14.0).await;
+        self.drawn_in(&r, &[("M:HR1_thetaMax", 12.0)]).await;
+        let mut to = [11.0; 2];
+        to[crystal] = 12.0;
+        for (pv, to) in angles.into_iter().zip(to) {
+            assert!((r.f(pv) - to).abs() < 1e-6, "{pv}: {}", r.shown());
+        }
+    }
+
+    /// Both crystals take the energy drawn in, with a lattice of its own each.
+    async fn a_pair_drawn_in_stays_tuned(self) {
+        let r = self.typed_at_11("M:HR1_A2AO", 5.0).await;
+        self.request(&r, 14.0).await;
+        self.drawn_in(&r, &[("M:HR1_thetaMax", 12.0)]).await;
+        let lambda = ["1", "2"].map(|n| {
+            let theta = r.f(&format!("M:HR1_Theta{n}AO")) / 57.29577951308232;
+            r.f(&format!("M:HR1_2d{n}AO")) * theta.sin()
+        });
+        assert!((lambda[0] - lambda[1]).abs() < 1e-9, "{lambda:?}");
+    }
+
+    /// Crystal 2 cannot be where the new geometry has it.
+    async fn a_new_geometry_draws_in(self) {
+        let r = self.typed_at_11("M:p2.LLM", 12.5 * self.degree).await;
+        self.request(&r, 11.5).await;
+        self.drawn_in(&r, &[("M:HR1_GeomMO", 1.0)]).await;
+        self.there(&r, 12.5);
+    }
+
+    /// Crystal 2 ends at 12 degrees, which counts for the energy once it is
+    /// used; it stays at the 11 degrees shown for it.
+    async fn a_new_crystal_mode_draws_in(self) {
+        let r = self.typed_at_11("M:HR1_GeomMO", 1.0).await;
+        r.put("M:HR1_Mode2MO", 0.0).await;
+        r.idle().await;
+        r.put("M:p2.HLM", 12.0 * self.degree).await;
+        r.idle().await;
+        self.request(&r, 14.0).await;
+        self.drawn_in(&r, &[("M:HR1_Mode2MO", 1.0)]).await;
+        for (at, to) in self.crystals_at(&r).into_iter().zip([12.0, 11.0]) {
+            assert!((at - to).abs() < 1e-4, "{at}: {}", r.shown());
+        }
     }
 
     /// The energies shown as reachable begin at `e`.
@@ -1800,12 +1951,26 @@ cases! {
     hr_the_first_motor_refuses: hr().free().a_disabled_motor("M:p2");
     hr_the_last_motor_refuses: hr().free().a_disabled_motor("M:p1");
 
+    kohzu_a_typed_energy_drawn_in: kohzu().free().a_typed_energy_drawn_in(&[("M:th.HLM", 12.0)]);
+    kohzu_soft_a_typed_energy_drawn_in: kohzu_soft().free().a_typed_energy_drawn_in(&[("M:th.HLM", 12.0)]);
+    ml_mono_a_typed_energy_drawn_in: ml_mono().free().a_typed_energy_drawn_in(&[("M:th.HLM", 12.0)]);
+    ml_mono_a_typed_energy_drawn_in_by_theta2: ml_mono().free().a_typed_energy_drawn_in(&[("M:th2.HLM", 12.0)]);
+    hr_a_typed_energy_drawn_in: hr().free().a_typed_energy_drawn_in(&[("M:HR1_thetaMax", 12.0)]);
+    hr_a_typed_energy_drawn_in_by_phi1: hr().free().a_typed_energy_drawn_in(&[("M:p1.HLM", 210_000.0)]);
+    hr_a_typed_energy_drawn_in_to_a_rounded_limit: hr().free().a_typed_energy_drawn_in(&[("M:HR1_phi1OffAO", 0.1), ("M:HR1_worldOffAO", 1_000.0), ("M:p1.HLM", 206_500.0)]);
+    hr_a_typed_energy_drawn_in_by_the_world: hr().free().limits("p1", 10_000.0, 250_000.0).a_typed_energy_drawn_in(&[("M:HR1_worldOffAO", -10_000.0)]);
+    hr_a_typed_energy_drawn_in_by_a_world_tweak: hr().free().limits("p1", 10_000.0, 250_000.0).a_typed_energy_drawn_in(&[("M:HR1_worldTweakAI", 10_000.0), ("M:HR1_worldDecBO", 1.0)]);
+    hr_a_typed_theta1_drawn_in: hr().free().a_typed_angle_drawn_in(0);
+    hr_a_typed_theta2_drawn_in: hr().free().a_typed_angle_drawn_in(1);
+    hr_a_pair_drawn_in_stays_tuned: hr().free().a_pair_drawn_in_stays_tuned();
+    hr_a_new_geometry_draws_in: hr().free().a_new_geometry_draws_in();
+    hr_a_new_crystal_mode_draws_in: hr().free().a_new_crystal_mode_draws_in();
+
     kohzu_a_z_limit_drawn_in: kohzu().free().a_limit_drawn_in("M:z.LLM", 85.0, "Z will exceed soft limits");
     kohzu_a_y_limit_drawn_in: kohzu().free().a_limit_drawn_in("M:y.LLM", -17.9, "Y will exceed soft limits");
     kohzu_soft_a_z_limit_drawn_in: kohzu_soft().free().a_limit_drawn_in("M:z.LLM", 85.0, "Z will exceed soft limits");
     kohzu_soft_a_y_limit_drawn_in: kohzu_soft().free().a_limit_drawn_in("M:y.LLM", -17.9, "Y will exceed soft limits");
     ml_mono_a_z_limit_drawn_in: ml_mono().free().a_limit_drawn_in("M:z.LLM", 85.0, "Z will exceed soft limits");
-    ml_mono_a_theta2_limit_drawn_in: ml_mono().free().a_limit_drawn_in("M:th2.HLM", 12.0, "Theta2 will exceed soft limits");
     hr_a_limit_drawn_in: hr().free().a_limit_drawn_in("M:p2.HLM", 210_000.0, "Phi 2 will exceed soft limits");
     ml_mono_a_z_out_of_its_limits: ml_mono().free().limits("z", -500.0, 110.0).a_z_out_of_its_limits();
     ml_mono_a_frozen_z_out_of_its_limits: ml_mono().free().limits("z", -500.0, 110.0).a_frozen_z_out_of_its_limits();
@@ -1867,6 +2032,8 @@ cases! {
     ml_mono_a_lattice_change_in_a_move: ml_mono().free().a_lattice_change_in_a_move();
     ml_mono_a_lattice_change_alone: ml_mono().free().a_lattice_change_alone();
     ml_mono_a_typed_energy_waits_for_put: ml_mono().free().a_typed_energy_waits_for_put();
+    kohzu_drawn_in_motors_arrive_together: kohzu().free().drawn_in_motors_arrive_together(Some("M:KohzuSpeedCtrl"));
+    ml_mono_drawn_in_motors_arrive_together: ml_mono().free().drawn_in_motors_arrive_together(None);
     ml_mono_a_slow_theta2: ml_mono().free().motors_that_arrive_together(10.0, 0.5);
     ml_mono_a_fast_theta2: ml_mono().free().motors_that_arrive_together(10.0, 2.0);
     ml_mono_theta2_elsewhere: ml_mono().free().motors_that_arrive_together(9.0, 1.0);

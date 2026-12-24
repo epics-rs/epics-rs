@@ -590,6 +590,21 @@ int willViolateLimit;
 #define REQUESTS	ASK(ASKED_THETA, theta, theta_mon, thetaLo, thetaHi); \
 	ASK(ASKED_LAMBDA, lambda, lambda_mon, lambdaLo, lambdaHi); \
 	ASK(ASKED_E, E, E_mon, ELo, EHi)
+/* What belongs to theta: the other setpoints, and where the motors go. */
+#define ANGLES	\
+	lambda = D*sin(theta/radConv); \
+	pvPut(lambda); \
+	E = hc/lambda; \
+	pvPut(E);
+#define TARGETS	\
+	thetaMotDesired = theta; \
+	if (geom == 1) { \
+		yMotDesired = -yOffset/cos(theta/radConv); \
+		zMotDesired = yOffset/sin(theta/radConv); \
+	} else { \
+		yMotDesired = yOffset/(2*cos(theta/radConv)); \
+		zMotDesired = yOffset/(2*sin(theta/radConv)); \
+	}
 #define LS_THETA	1
 #define LS_Y	4
 #define LS_Z	16
@@ -820,7 +835,7 @@ state waitForCmnd {
 
 	when (putVals && delay(.1)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:putVals\n");
-	} state moveKohzu
+	} state calcSpeeds
 
 	when (ETweakInc||ETweakDec||LTweakInc||LTweakDec||thTweakInc||thTweakDec) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:Tweak\n");
@@ -994,6 +1009,17 @@ state thetaLimits {
 		pvPut(EHi);
 		ELo = hc/lambdaHi;
 		pvPut(ELo);
+		if (OUTSIDE(theta, thetaLo, thetaHi)) {
+			theta = CLAMPED(theta, thetaLo, thetaHi);
+			TARGETS;
+			pvPut(thetaMotDesired);
+			pvPut(yMotDesired);
+			pvPut(zMotDesired);
+			REQUESTS;
+			if (!asked) {
+				ANGLES;
+			}
+		}
 	} state checkDone
 }
 
@@ -1057,10 +1083,7 @@ state thChanged {
 				willViolateLimit = 1;
 			}
 		}
-		lambda = D*sin(theta/radConv);
-		pvPut(lambda);
-		E = hc/lambda;
-		pvPut(E);            
+		ANGLES;
 
 		/* Update the readback values as well */
 		thetaRdbk = thetaMotRdbk;
@@ -1077,14 +1100,7 @@ state calcMovements {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:calcMovements\n");
 
 		/* Calculate new Y and Z, check against limits */
-		thetaMotDesired = theta;
-		if (geom == 1) {
-			yMotDesired = -yOffset/cos(theta/radConv);
-			zMotDesired = yOffset/sin(theta/radConv);
-		} else {
-			yMotDesired = yOffset/(2*cos(theta/radConv));
-			zMotDesired = yOffset/(2*sin(theta/radConv));
-		}
+		TARGETS;
 		if (ccMode != 1 && ccMode != 3 &&
 		   ((yMotDesired < yMotLoLim)||(yMotDesired > yMotHiLim))) {
 			sprintf(seqMsg1, "Y will exceed soft limits");
@@ -1122,8 +1138,14 @@ state calcMovements {
 		pvPut(thetaMotDesired);
 		pvPut(yMotDesired);
 		pvPut(zMotDesired);
+	} state calcSpeeds
+}
 
-		/***** Calculate required speeds ******/
+/* C defect: Put drove with the speeds computed when the value was typed, also
+ * after a motor or its speed had changed. */
+state calcSpeeds {
+	when () {
+		if (kohzuCtlDebug) %%printf("kohzuCtl:calcSpeeds\n");
 		/* C defect: took the old speeds from thSpeed, ySpeed and zSpeed,
 		 * whose monitors can still hold the previous move's speed after its
 		 * restore, which this move's restore then put back. They are read

@@ -342,6 +342,45 @@ fn before_a_reload() {
     });
 }
 
+/// The rest of a frame ends where it is full: a device need not send the
+/// terminator then.
+const FRAME: usize = 2_200_000;
+
+/// `next` comes behind the loss.
+fn inside_a_frame(terminator: &str, next: Vec<String>) {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = format!("Terminator = {terminator}; MaxInput = {FRAME}; p {{ in \"%d\"; }}");
+    with_ioc(&protocol, async |ioc| {
+        waits_in(ioc, "AsyncMode");
+        held(ioc, |port| too_much(port, "0", "0"));
+        shows(ioc, "03");
+        ioc.driver(move |port| next.iter().for_each(|next| piece(port, next)));
+        shows(ioc, "03 50");
+    });
+}
+
+fn a_frame_and_a_good_one() -> Vec<String> {
+    vec!["0".repeat(FRAME - 1), " ".repeat(FRAME - 1) + "5"]
+}
+
+#[test]
+fn inside_a_frame_that_may_have_a_terminator() {
+    inside_a_frame("LF", a_frame_and_a_good_one());
+}
+
+/// How much of the frame was lost is not known, where the line ends is.
+#[test]
+fn inside_a_frame_before_a_terminator() {
+    inside_a_frame("LF", vec![" ".repeat(FRAME) + "7\n5\n"]);
+}
+
+#[test]
+fn inside_a_frame_without_a_terminator() {
+    inside_a_frame("''", a_frame_and_a_good_one());
+}
+
 /// It ends an `@init` that waits for input. That of a reconnect shows it.
 #[test]
 fn in_an_init() {

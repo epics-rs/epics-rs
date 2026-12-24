@@ -2447,7 +2447,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// Whether what comes next is skipped up to the end of its line.
     fn skip_cut_line(&self) -> bool {
         let skips = (self.has(ACCEPT_INPUT) || self.cut_line.borrow().is_some())
-            && self.in_terminator.borrow().is_set();
+            && !self.timeout_ends_input();
         if skips {
             self.cut_line.replace(Some(StreamBuffer::new()));
         }
@@ -2495,16 +2495,22 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         };
         let input = input.bytes();
         let terminator = self.in_terminator.borrow();
+        let max_input = self.max_input.get() as usize;
         let before = skipped.length();
         skipped.append(input);
-        let end = skipped.find(terminator.bytes(), 0);
+        let end = if terminator.is_set() {
+            skipped.find(terminator.bytes(), 0)
+        } else {
+            -1
+        };
         let mut rest: &[u8] = &[];
         if end >= 0 {
             rest = &input[end as usize + terminator.length() - before..];
         }
-        if end >= 0 || status == StreamIoEnd {
+        let full = max_input > 0 && skipped.length() >= max_input;
+        if end >= 0 || full || status == StreamIoEnd {
             *cut_line = None;
-        } else {
+        } else if max_input == 0 {
             let split = skipped.length().saturating_sub(terminator.length() - 1);
             skipped.remove_front(split);
         }

@@ -2,8 +2,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use epics_base_rs::error::CaResult;
-use epics_base_rs::server::record::ProcessAction;
-use epics_base_rs::types::RecordName;
+use epics_base_rs::server::database::DbAddr;
+use epics_base_rs::types::{EpicsValue, RecordName};
 
 use super::scaler_asyn::{DoneInterrupt, ScalerDriver};
 use crate::records::scaler::MAX_SCALER_CHANNELS;
@@ -20,8 +20,8 @@ pub trait CountSource: Send + Sync + 'static {
         counts: &mut [u32; MAX_SCALER_CHANNELS],
         scaler: Option<&RecordName>,
     ) -> CaResult<()>;
-    /// C `dbPutField` of `0` to every input (`drvScalerSoft.c:319-322`): the
-    /// next samples are zeros until [`Self::take_puts`] has handed the puts on.
+    /// C `dbPutField` of `0` to every input (`drvScalerSoft.c:319-322`), which
+    /// [`Self::take_puts`] hands on.
     fn clear(&mut self) -> CaResult<()>;
     /// What `reset` does to the source; C touches no input (`:303-313`).
     fn reset(&mut self) {}
@@ -30,7 +30,7 @@ pub trait CountSource: Send + Sync + 'static {
         Vec::new()
     }
     /// [`ScalerDriver::take_puts`].
-    fn take_puts(&mut self) -> Vec<ProcessAction> {
+    fn take_puts(&mut self) -> Vec<(Arc<DbAddr>, EpicsValue)> {
         Vec::new()
     }
 }
@@ -169,7 +169,7 @@ impl<S: CountSource> ScalerDriver for SoftScalerDriver<S> {
         self.source.input_records()
     }
 
-    fn take_puts(&mut self) -> Vec<ProcessAction> {
+    fn take_puts(&mut self) -> Vec<(Arc<DbAddr>, EpicsValue)> {
         self.source.take_puts()
     }
 

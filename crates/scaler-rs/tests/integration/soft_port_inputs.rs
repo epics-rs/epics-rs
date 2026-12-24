@@ -85,17 +85,6 @@ async fn a_change_inside_mdel_is_counted() {
     }
 }
 
-/// C's arm writes 0 to each input and the next read takes the input live,
-/// posted (a longout at 5 with MDEL 10 is not) or not.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_arm_whose_zero_posts_nothing_counts_zero() {
-    let (ports, db) = port().await;
-    put(&db, "IN4", EpicsValue::Long(5)).await;
-    let driver = ports.device_support("P").unwrap().driver();
-    driver.lock().unwrap().arm(true).unwrap();
-    assert_eq!(count(&ports, 3), 0);
-}
-
 static ASYN_SCALER: DevSup = DevSup {
     name: "devScalerAsyn",
     choice: "Asyn Scaler",
@@ -163,11 +152,34 @@ async fn the_arms_zeros_precede_its_cout() {
     assert_eq!(db.get_pv("SC.S1").unwrap(), EpicsValue::ULong(1));
 }
 
+/// The zero counts although it posts nothing (IN2 at 5, MDEL 10).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_arm_whose_zero_posts_nothing_counts_zero() {
+    let db = scaler("IN%d", 2).await;
+    put_field(&db, "IN2", "MDEL", EpicsValue::Double(10.0)).await;
+    put_field(&db, "SC", "CNT", EpicsValue::Short(1)).await;
+    assert_eq!(db.get_pv("SC.S2").unwrap(), EpicsValue::ULong(0));
+}
+
+/// C reads the inputs back once the zeros are written: one that refuses its
+/// zero counts what it holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_input_that_keeps_its_count_shows_it_after_a_stop() {
+    let db = scaler("IN%d", 2).await;
+    put_field(&db, "IN2", "DISP", EpicsValue::Char(1)).await;
+    put_field(&db, "SC", "CNT", EpicsValue::Short(1)).await;
+    put_field(&db, "SC", "CNT", EpicsValue::Short(0)).await;
+    let shown = ["SC.S1", "SC.S2"].map(|name| db.get_pv(name).unwrap());
+    assert_eq!(shown, [EpicsValue::ULong(0), EpicsValue::ULong(5)]);
+}
+
 /// C `scalerArm(0)` writes the zeros too, and so does the arm that
 /// autocount makes after the record's forward link.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_disarm_and_an_autocount_arm_zero_the_inputs() {
     let db = scaler("IN%d", 2).await;
+    // No periodic read of the arm lands after the autocount one.
+    put_field(&db, "SC", "RATE", EpicsValue::Float(0.0)).await;
     put_field(&db, "SC", "CNT", EpicsValue::Short(1)).await;
     put_field(&db, "IN2", "VAL", EpicsValue::Long(9)).await;
     put_field(&db, "SC", "CNT", EpicsValue::Short(0)).await;
@@ -183,6 +195,7 @@ async fn a_disarm_and_an_autocount_arm_zero_the_inputs() {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    assert_eq!(db.get_pv("SC.S2").unwrap(), EpicsValue::ULong(9));
 }
 
 /// A field of the scaler itself resolves as an input and counts what it

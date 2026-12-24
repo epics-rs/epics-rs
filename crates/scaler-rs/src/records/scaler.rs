@@ -192,6 +192,12 @@ pub struct ScalerRecord {
     /// The COUT put in flight is a finish edge's, so the COUTP put follows it.
     #[state]
     coutp_follows: bool,
+
+    /// The driver's puts in flight are a `process()` arm's or disarm's, so
+    /// `updateCounts` (`scalerRecord.c:453`) follows them. An autocount arm's
+    /// (`:533`) are followed by no read.
+    #[state]
+    counts_follow: bool,
 }
 
 impl ScalerRecord {
@@ -275,6 +281,7 @@ impl Default for ScalerRecord {
             just_finished_user_count: false,
             process_posts: 0,
             coutp_follows: false,
+            counts_follow: false,
         }
     }
 }
@@ -362,6 +369,15 @@ impl ScalerRecord {
     fn refresh_delay(rate: f32) -> Option<std::time::Duration> {
         let rate = f64::from(rate);
         (rate > 0.1).then(|| epics_base_rs::runtime::time::duration_from_secs(1.0 / rate))
+    }
+
+    /// [`Self::update_counts`], with the callback it schedules.
+    fn refresh_counts(&mut self, dset: Option<&mut dyn ScalerDriver>) -> Option<ProcessAction> {
+        let refresh = self.update_counts(dset)?;
+        Some(ProcessAction::DelayedCallbackAfter(
+            refresh,
+            UPDATE_CALLBACK,
+        ))
     }
 
     /// C `updateCallbackFunc`: `updateCounts` outside `process()`, which
@@ -563,9 +579,10 @@ impl ScalerRecord {
         let mut actions = ProcessActions::new();
         if let Some(dset) = dset {
             sync_driver_wait(|| self.start_autocount_on(dset, &mut actions));
-            dset.take_puts()
-                .into_iter()
-                .for_each(|put| actions.push(put));
+            let puts = dset.take_puts();
+            if !puts.is_empty() {
+                actions.push(ProcessAction::DbPutFields(puts));
+            }
         }
         // C scalerRecord.c:537-538 — once autocount is armed and
         // `ss = SCALER_STATE_COUNTING`, the record schedules the first
@@ -905,16 +922,15 @@ impl Record for ScalerRecord {
         // C scalerRecord.c:453 — read and display scalers. updateCounts()
         // zeroes the display while us==WAITING, recomputes T from S1/FREQ,
         // and (while counting) schedules the next periodic update.
-        let refresh = self.update_counts(dset.as_deref_mut());
-        // C's arm makes its puts at once; no output comes before them here.
-        if let Some(dset) = dset {
-            actions.extend(dset.take_puts());
-        }
-        if let Some(refresh) = refresh {
-            actions.push(ProcessAction::DelayedCallbackAfter(
-                refresh,
-                UPDATE_CALLBACK,
-            ));
+        // C's arm has made its puts by then, so an arm that owes some is read
+        // once they are made (`db_put_fields_done`).
+        let puts = dset.as_deref_mut().map(|d| d.take_puts());
+        match puts.filter(|puts| !puts.is_empty()) {
+            Some(puts) => {
+                self.counts_follow = true;
+                actions.push(ProcessAction::DbPutFields(puts));
+            }
+            None => actions.extend(self.refresh_counts(dset)),
         }
 
         // C scalerRecord.c:455-468 — COUT on either edge, then a SECOND COUTP put
@@ -986,6 +1002,20 @@ impl Record for ScalerRecord {
         let mut dset_guard = dset_cell.as_ref().map(|d| d.lock().unwrap());
         let actions = self.dset_start_autocount(dset_guard.as_deref_mut().map(|d| &mut **d));
         self.ss = SCALER_STATE_COUNTING;
+        actions
+    }
+
+    /// The read of an arm or disarm whose driver writes its inputs.
+    fn db_put_fields_done(&mut self) -> ProcessActions {
+        let mut actions = ProcessActions::new();
+        if std::mem::take(&mut self.counts_follow) {
+            let dset_cell = self.dset.clone();
+            let mut dset_guard = dset_cell.as_ref().map(|d| d.lock().unwrap());
+            let dset = dset_guard.as_deref_mut().map(|d| &mut **d);
+            if let Some(refresh) = self.refresh_counts(dset) {
+                actions.push(refresh);
+            }
+        }
         actions
     }
 

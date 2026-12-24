@@ -18,7 +18,6 @@ use epics_base_rs::server::ioc_app::{InitHookState, init_hook_register};
 use epics_base_rs::server::iocsh::registry::{
     ArgDesc, ArgType, ArgValue, CommandContext, CommandDef, CommandOutcome,
 };
-use epics_base_rs::server::record::ProcessAction;
 use epics_base_rs::types::{DbFieldType, EpicsValue, RecordName};
 use epics_libcom_rs::cfmt::{self, Bounded, Count, Directive, Length, Sink, Spec};
 
@@ -114,9 +113,8 @@ impl PvInputs {
 /// A [`CountSource`] reading a port's input PVs.
 pub struct PvCounts {
     inputs: Arc<PvInputs>,
-    /// The zeros of the arms made so far, not yet handed to the scaler. Until
-    /// they are, every input counts as the zero it is owed.
-    zeros: Vec<ProcessAction>,
+    /// The zeros of the arms made so far, not yet handed to the scaler.
+    zeros: Vec<(Arc<DbAddr>, EpicsValue)>,
 }
 
 impl CountSource for PvCounts {
@@ -129,10 +127,6 @@ impl CountSource for PvCounts {
         scaler: Option<&RecordName>,
     ) -> CaResult<()> {
         let (db, addrs) = self.inputs.connected()?;
-        if !self.zeros.is_empty() {
-            *counts = [0; MAX_SCALER_CHANNELS];
-            return Ok(());
-        }
         for ((count, name), addr) in counts.iter_mut().zip(&self.inputs.names).zip(addrs) {
             if scaler == Some(&addr.record) {
                 continue;
@@ -149,10 +143,7 @@ impl CountSource for PvCounts {
     fn clear(&mut self) -> CaResult<()> {
         let (_, addrs) = self.inputs.connected()?;
         self.zeros
-            .extend(addrs.iter().map(|addr| ProcessAction::DbPutField {
-                addr: Arc::clone(addr),
-                value: EpicsValue::Long(0),
-            }));
+            .extend(addrs.iter().map(|a| (Arc::clone(a), EpicsValue::Long(0))));
         Ok(())
     }
 
@@ -161,7 +152,7 @@ impl CountSource for PvCounts {
         self.inputs.names.iter().map(record).collect()
     }
 
-    fn take_puts(&mut self) -> Vec<ProcessAction> {
+    fn take_puts(&mut self) -> Vec<(Arc<DbAddr>, EpicsValue)> {
         std::mem::take(&mut self.zeros)
     }
 }

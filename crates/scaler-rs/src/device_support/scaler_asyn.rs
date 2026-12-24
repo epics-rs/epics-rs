@@ -3,10 +3,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::interrupt_accept::{EdgeDone, InterruptGate};
-use epics_base_rs::server::database::{InitHold, ProcessCallback, RecordBand};
+use epics_base_rs::server::database::{DbAddr, InitHold, ProcessCallback, RecordBand};
 use epics_base_rs::server::device_support::{DeviceInitOutcome, DeviceSupport};
-use epics_base_rs::server::record::{ProcessAction, Record};
-use epics_base_rs::types::RecordName;
+use epics_base_rs::server::record::Record;
+use epics_base_rs::types::{EpicsValue, RecordName};
 
 use crate::records::scaler::{MAX_SCALER_CHANNELS, ScalerRecord};
 
@@ -52,7 +52,7 @@ pub trait ScalerDriver: Send + Sync + 'static {
     }
     /// The `dbPutField`s a call of this driver owes, which the scaler makes
     /// in the cycle that called it, ahead of its `COUT`.
-    fn take_puts(&mut self) -> Vec<ProcessAction> {
+    fn take_puts(&mut self) -> Vec<(Arc<DbAddr>, EpicsValue)> {
         Vec::new()
     }
     /// Program `preset` for `channel` and return the count the hardware

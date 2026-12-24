@@ -1083,10 +1083,12 @@ impl MotorRecord {
                 }
             }
             End::Stop | End::LimitSwitch => {
-                sent.phase = if self.links.omsl == 1 {
-                    Phase::Dropped
-                } else {
+                sent.phase = if self.links.omsl != 1 {
                     Phase::Owed
+                } else if end == End::LimitSwitch && sent.phase != Phase::Dropped {
+                    Phase::Barred
+                } else {
+                    Phase::Dropped
                 };
                 self.internal.next = None;
             }
@@ -1101,7 +1103,8 @@ impl MotorRecord {
         }
         let shown = (self.pos.val, self.pos.dval);
         self.pos.dval = self.internal.ldvl;
-        if let Some(value) = self.internal.dol {
+        let stopped = self.internal.sent.phase != Phase::Barred;
+        if let Some(value) = self.internal.dol.filter(|_| stopped) {
             self.pos.val = value;
             self.internal.asked = Some(Drive::Dol);
             self.collect_put();
@@ -1324,7 +1327,7 @@ impl MotorRecord {
         let goes_on = match self.internal.sent.phase {
             Phase::Running => true,
             Phase::Rested => !self.stat.mip.is_empty(),
-            Phase::GivenUp | Phase::Dropped | Phase::Owed => false,
+            Phase::GivenUp | Phase::Dropped | Phase::Barred | Phase::Owed => false,
         };
         let next = self.internal.next;
         let next = next.filter(|&next| !goes_on && next != refused);
@@ -1388,8 +1391,8 @@ impl MotorRecord {
         if !goes {
             match self.internal.sent.phase {
                 Phase::Rested => {}
-                // DOL's value stays the last target behind a stop.
-                Phase::Dropped if put && self.closed_loop_dol_collection() => {}
+                // The last target stays, or DOL's value would be new beside it.
+                Phase::Dropped | Phase::Barred if put && self.closed_loop_dol_collection() => {}
                 _ => self.take_place(),
             }
             self.refuse_move_restore_lasts();

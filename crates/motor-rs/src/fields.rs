@@ -544,6 +544,9 @@ pub(crate) enum Phase {
     /// another VAL would let DOL drive the axis again, and a STOP of an axis at
     /// rest moves no VAL.
     Dropped,
+    /// Dropped by a limit switch and no STOP: DOL's value sends the axis on from
+    /// there, as in C.
+    Barred,
 }
 
 impl Sent {
@@ -563,7 +566,7 @@ impl Sent {
 
     /// Given up for good, and nothing went to another target since.
     pub(crate) fn is_over(&self) -> bool {
-        matches!(self.phase, Phase::Dropped | Phase::Owed)
+        matches!(self.phase, Phase::Dropped | Phase::Barred | Phase::Owed)
     }
 
     pub(crate) fn rest(&mut self) {
@@ -606,8 +609,7 @@ pub struct InternalFields {
     /// The target the limits admitted last while a motion kept it waiting:
     /// what a put refused after it goes back to once that motion is given up.
     pub(crate) next: Option<f64>,
-    /// The target DOL gave last since the loop is closed and since the last limit
-    /// switch, unless it was refused.
+    /// The target DOL gave last since the loop is closed, unless it was refused.
     pub(crate) dol: Option<f64>,
     /// A command that can set the axis going went out, and MOVN does not know of
     /// it yet.

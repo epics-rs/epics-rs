@@ -2331,6 +2331,38 @@ fn a_dval_put_that_ends_on_a_limit_switch_gives_way_to_dol() {
     assert_eq!((axis.target(), axis.rec.stat.dmov), ([5.0; 4], 1));
 }
 
+/// DOL's steady value does not send it into the switch again, nor does a
+/// refused put.
+#[test]
+fn an_axis_led_onto_a_limit_switch_stays_there() {
+    let mut axis = Axis::led_to_five();
+    assert_eq!(axis.report(3.0, false, true), []);
+    for _ in 0..3 {
+        assert_eq!(axis.pass(), []);
+        assert_eq!(axis.report(3.0, false, true), []);
+    }
+    axis.put("DVAL", EpicsValue::Double(200.0));
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.pass(), []);
+    assert_eq!((axis.target(), axis.rec.stat.dmov), ([5.0; 4], 1));
+}
+
+#[test]
+fn a_stop_right_after_a_limit_switch_keeps_dols_value() {
+    let mut axis = Axis::led_to_five();
+    assert_eq!(axis.stopped(5.0), []);
+    axis.put("DVAL", EpicsValue::Double(8.0));
+    assert_eq!(axis.pass(), [Move(8.0)]);
+    assert_eq!(axis.report(7.0, false, true), []);
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), [Stop]);
+    for _ in 0..3 {
+        assert_eq!(axis.report(7.0, false, true), []);
+        assert_eq!(axis.pass(), []);
+    }
+    assert_eq!((axis.target(), axis.rec.stat.dmov), ([5.0; 4], 1));
+}
+
 #[test]
 fn a_stop_that_ends_on_a_limit_switch_keeps_dols_value() {
     for refused_put in [None, Some(false), Some(true)] {

@@ -946,6 +946,9 @@ async fn paho_connect(host: String) -> io::Result<tokio::net::TcpStream> {
     };
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None).map_err(dispatch)?;
     socket.set_nonblocking(true).map_err(dispatch)?;
+    // Nagle would hold the last piece of a message back until the broker
+    // acknowledges the one before.
+    socket.set_tcp_nodelay(true).map_err(dispatch)?;
     if let Err(e) = socket.connect(&addr.into())
         && !connect_pending(&e)
     {
@@ -3849,6 +3852,13 @@ mod tests {
         assert!(up.elapsed() >= Duration::from_millis(2500));
         let ping = got.iter().position(|b| *b == PINGREQ[0]).expect("PINGREQ");
         assert!(ping % 3 == 0 && got.len() % 3 == 2, "{ping}, {}", got.len());
+    }
+
+    #[tokio::test]
+    async fn the_last_piece_of_a_message_waits_for_no_ack() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        assert!(paho_connect(host).await.unwrap().nodelay().unwrap());
     }
 
     #[tokio::test]

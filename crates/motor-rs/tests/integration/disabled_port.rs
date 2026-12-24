@@ -394,9 +394,9 @@ async fn called_back(put: ProcessCompletion) {
 
 #[epics_base_rs::epics_test]
 async fn a_move_ends_refused_and_the_next_one_goes() {
-    for (name, fields) in [
-        ("DPMOVE", ""),
-        ("DPLEGS", r#"field(BDST, "-1") field(BVEL, "5")"#),
+    for (name, fields, legs) in [
+        ("DPMOVE", "", 1),
+        ("DPLEGS", r#"field(BDST, "-1") field(BVEL, "5")"#, 2),
     ] {
         let rig = Rig::new(name, fields).await;
         for (to, refusal) in [5.0, 10.0, 15.0, 20.0, 25.0, 30.0]
@@ -426,8 +426,13 @@ async fn a_move_ends_refused_and_the_next_one_goes() {
             );
             // The target the refused put left is a move again.
             let put = rig.go(0, to).await;
-            rig.sent(0, &[&format!("move {to}")]).await;
-            rig.axes[0].arrive(0.0);
+            let moves = [format!("move {}", to + 1.0), format!("move {to}")];
+            let moves = moves.each_ref().map(String::as_str);
+            let moves = &moves[2 - legs..];
+            for sent in 1..=legs {
+                rig.sent(0, &moves[..sent]).await;
+                rig.axes[0].arrive(0.0);
+            }
             called_back(put).await;
             assert_eq!(rig.short(0, "SEVR"), 0);
             assert_eq!(rig.short(0, "DMOV"), 1);
@@ -1015,7 +1020,7 @@ async fn a_target_given_up_does_not_open_the_soft_limit() {
         (true, f64::NAN, 50.0),
         (true, 100.0, 100.0),
     ] {
-        let put = rig.go(0, 50.0).await;
+        let mut put = Some(rig.go(0, 50.0).await);
         rig.sent(0, &["move 50"]).await;
         rig.put_during(0, "SPMG", EpicsValue::Enum(1)).await;
         rig.sent(0, &["move 50", "stop"]).await;
@@ -1023,7 +1028,7 @@ async fn a_target_given_up_does_not_open_the_soft_limit() {
         stage().off_at_rest = disabled.then(|| rig.port.clone());
         rig.axes[0].arrive(10.0);
         if disabled {
-            called_back(put).await;
+            called_back(put.take().unwrap()).await;
             rig.until(0, "SEVR", INVALID).await;
             rig.port.set_enable(-1, true).unwrap();
         } else {
@@ -1036,7 +1041,15 @@ async fn a_target_given_up_does_not_open_the_soft_limit() {
         rig.put_during(0, "VAL", EpicsValue::Double(150.0)).await;
         rig.polled().await;
         assert_eq!(rig.short(0, "LVIO"), 1, "disabled {disabled}, {target}");
-        rig.sent(0, &["move 50", "stop"]).await;
+        let sent = ["move 50", "stop", "move 50"];
+        if let Some(put) = put {
+            // The retry goes on to the target before the refused one.
+            rig.sent(0, &sent).await;
+            rig.axes[0].arrive(0.0);
+            called_back(put).await;
+        } else {
+            rig.sent(0, &sent[..2]).await;
+        }
         rig.back_to_zero().await;
     }
 }

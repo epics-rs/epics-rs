@@ -12151,7 +12151,8 @@ fn test_toward_valid_exception_applies_to_non_preferred_move() {
     rec.retry.bdst = 1.0; // away from BDST's side: non-preferred
     rec.pos.drbv = 15.0;
     rec.pos.rbv = 15.0;
-    rec.internal.currpos = 15.0; // stranded above the (lowered) limit
+    rec.internal.sent = crate::fields::Sent::rested(15.0); // stranded above the (lowered) limit
+    rec.pos.rmp = 15_000;
     rec.stat.msta = MstaFlags::DONE;
 
     rec.put_field("VAL", EpicsValue::Double(12.0)).unwrap();
@@ -12241,7 +12242,8 @@ fn test_lvio_refused_retry_collapses_to_done() {
     rec.pos.drbv = -12.0;
     rec.pos.rbv = -12.0;
     rec.internal.ldvl = -12.0;
-    rec.internal.currpos = -12.0;
+    rec.internal.sent = crate::fields::Sent::rested(-12.0);
+    rec.pos.rmp = -12_000;
     rec.internal.lval = -12.0;
 
     rec.put_field("VAL", EpicsValue::Double(-9.5)).unwrap();
@@ -12275,8 +12277,8 @@ fn test_lvio_refused_retry_collapses_to_done() {
 /// C 1489: MIP_RETRY admits every callback of a retry leg to do_work, whose
 /// move block re-runs LVIO. An encoder retry picks its preferred direction
 /// from DIFF's sign (2391-2395), so overshooting the target turns it
-/// non-preferred, and a pretarget past DLLM ends the retry mid-leg
-/// (2433-2452).
+/// non-preferred, and a pretarget past DLLM is refused mid-leg (2433-2452). C
+/// takes RETRY and DMOV back while the axis still runs; here its stop does.
 #[test]
 fn test_retry_leg_overshoot_is_refused_on_its_moving_callback() {
     let at = |egu: f64, moving: bool| asyn_rs::interfaces::motor::MotorStatus {
@@ -12312,11 +12314,14 @@ fn test_retry_leg_overshoot_is_refused_on_its_moving_callback() {
     rec.process_motor_info(&at(-9.35, true));
     rec.check_completion();
     assert!(rec.limits.lvio != 0, "pretarget -10.5 past DLLM");
-    assert!(
-        rec.stat.mip.is_empty(),
-        "RETRY collapses to DONE (2442-2446)"
-    );
-    assert!(rec.stat.dmov != 0, "2447-2451");
+    assert_eq!(rec.stat.mip, MipFlags::RETRY | MipFlags::MOVE);
+    assert_eq!(rec.stat.dmov, 0);
+
+    rec.process_motor_info(&at(-9.35, false));
+    let e = rec.check_completion();
+    assert_eq!(e.commands, []);
+    assert!(rec.stat.mip.is_empty());
+    assert_eq!(rec.stat.dmov, 1);
 }
 
 /// A move to -9.5 whose retry leg, after a stop at -9.7, LVIO refuses:
@@ -12339,7 +12344,8 @@ fn moving_to_a_refused_retry() -> MotorRecord {
     rec.pos.drbv = -12.0;
     rec.pos.rbv = -12.0;
     rec.internal.ldvl = -12.0;
-    rec.internal.currpos = -12.0;
+    rec.internal.sent = crate::fields::Sent::rested(-12.0);
+    rec.pos.rmp = -12_000;
     rec.internal.lval = -12.0;
     rec.put_field("VAL", EpicsValue::Double(-9.5)).unwrap();
     rec.do_process();
@@ -13698,7 +13704,8 @@ fn test_in_position_settle_parks_a_put_past_the_limit() {
 #[test]
 fn test_put_past_the_limit_riding_an_in_position_settle_pass_is_refused() {
     // C settles on, drops the target at 2384 ahead of LVIO, and copies it
-    // into the lasts at the give-up (1059-1073), unchecked.
+    // into the lasts at the give-up (1059-1073), unchecked. Here the axis
+    // settles on at the target it has.
     let mut rec = settling_in_position();
     let stopped = || MotorEvent::DeviceUpdate(encoder_status(4980.0, 16600.0, false));
     rec.set_event(MotorEvent::DelayExpired);
@@ -13707,8 +13714,8 @@ fn test_put_past_the_limit_riding_an_in_position_settle_pass_is_refused() {
     rec.set_event(stopped());
     let e = rec.do_process();
     assert!(e.commands.is_empty(), "{:?}", e.commands);
-    assert!(e.schedule_delay.is_none());
-    assert!(rec.stat.mip.is_empty(), "mip {:?}", rec.stat.mip);
+    assert!(e.schedule_delay.is_some());
+    assert_eq!(rec.stat.mip, MipFlags::RETRY | MipFlags::DELAY_REQ);
     assert_eq!(
         (
             rec.limits.lvio,
@@ -13716,7 +13723,7 @@ fn test_put_past_the_limit_riding_an_in_position_settle_pass_is_refused() {
             rec.pos.dval,
             rec.internal.ldvl
         ),
-        (1, 1, 50.0, 50.0)
+        (1, 0, 50.0, 50.0)
     );
 }
 

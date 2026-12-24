@@ -45,7 +45,11 @@ impl MotorRecord {
     fn finish_do_work(&mut self, effects: &mut ProcessEffects, reason: ProcReason) {
         // C 2237: Stop and Pause end the pass after the collection, so what
         // it folded waits in VAL and DVAL for Go or Move.
-        if self.collect() || !self.can_accept_command() {
+        if self.collect() {
+            return;
+        }
+        if !self.can_accept_command() {
+            self.keep_waiting();
             return;
         }
         // C 2241. A put to a drive field has dropped DMOV (2591-2620), so a
@@ -103,7 +107,7 @@ impl MotorRecord {
         if new {
             self.internal.asked = Some(Drive::Dol);
         } else if self.internal.asked == Some(Drive::Val) {
-            self.internal.asked = None;
+            self.internal.served();
             if self.pos.dval != self.internal.ldvl {
                 self.pos.dval = self.internal.ldvl;
                 self.mark(m::DVAL);
@@ -129,10 +133,14 @@ impl MotorRecord {
         // (the oracle on motorSim, for NaN, ±Inf and -1e300). It is refused
         // like a refused move (2434-2452), before the SET test.
         if !self.load_admissible(self.pos.dval) {
-            self.refuse_move_restore_lasts();
+            self.refuse_move(effects);
             return;
         }
-        let npos = (self.pos.dval / self.conv.mres).round();
+        // SPMG Move sends an axis on from wherever it is on its way.
+        let sent = self.internal.sent;
+        if self.stat.mip.is_empty() && self.pos.dval != sent.to {
+            self.internal.sent.rest();
+        }
         // C move-block entry (2248-2255): DIFF and RDIF are recomputed
         // from the requested target before anything else — they post
         // even when the pass is then suppressed (too_small) or refused
@@ -166,48 +174,35 @@ impl MotorRecord {
         // The retries are counted for each target. C counts on for a newer one,
         // scales it by RMOD, and drops it under RMOD_I (2358-2384), whose own
         // retries carry DELAY_REQ.
-        if self.stat.mip == MipFlags::RETRY && self.target_waits() && self.retry.rcnt != 1 {
+        let counted = self.retry.rcnt;
+        if self.stat.mip == MipFlags::RETRY && self.target_waits() && counted != 1 {
             self.retry.rcnt = 1;
             self.mark(m::RCNT);
         }
         self.derive_from_dval();
-        // C too_small (2309-2348): a RETRY dispatch is too small when the
-        // remaining error is under RDBD in steps (2329-2330); a plain
-        // dispatch when under one motor step or inside the open SPDB
-        // window around DRBV (2313-2326).
-        if self.conv.mres != 0.0 {
-            let npos = npos as i64;
-            let rpos = (self.pos.drbv / self.conv.mres).round() as i64;
-            // Both counts fit i64, their distance may not.
-            let steps = npos.abs_diff(rpos);
-            let too_small = if self.stat.mip.contains(MipFlags::RETRY) {
-                let rdbd_steps = (self.retry.rdbd / self.conv.mres.abs()).round() as u64;
-                steps < rdbd_steps
-            } else {
-                steps < 1
-                    || (self.retry.spdb > 0.0
-                        && (self.pos.dval - self.retry.spdb) < self.pos.drbv
-                        && (self.pos.dval + self.retry.spdb) > self.pos.drbv)
-            };
-            if too_small {
-                // C 2334-2343: a pending non-move — the put's special()
-                // blink, or a paused-RETRY resume whose error drifted
-                // under RDBD — completes on this pass, put-notify included.
-                if self.stat.dmov == 0
-                    && (self.stat.mip.is_empty() || self.stat.mip == MipFlags::RETRY)
-                {
-                    self.set_dmov(true);
-                    if !self.stat.mip.is_empty() {
-                        self.stat.mip = MipFlags::empty();
-                        self.mark(m::MIP);
-                    }
+        // C too_small (2309-2348). C asks it of an axis that passes by too, and
+        // saves a target the motion then leaves behind.
+        let mip = self.stat.mip;
+        let ended = mip.is_empty() || mip == MipFlags::RETRY;
+        let settles = mip.intersects(MipFlags::DELAY_REQ | MipFlags::DELAY_ACK);
+        let passes = sent.phase == Phase::Running
+            || mip.intersects(MipFlags::TARGETED) && !(ended || settles);
+        if !passes && self.too_close(mip.contains(MipFlags::RETRY)) {
+            // C 2334-2343: a pending non-move — the put's special()
+            // blink, or a paused-RETRY resume whose error drifted
+            // under RDBD — completes on this pass, put-notify included.
+            if ended && self.stat.dmov == 0 {
+                self.set_dmov(true);
+                if !self.stat.mip.is_empty() {
+                    self.stat.mip = MipFlags::empty();
+                    self.mark(m::MIP);
                 }
-                // C 2345-2347: update the previous-target registers so the
-                // suppressed divergence is not re-detected on every later
-                // pass (move-block gate, overtaken-target replay).
-                self.save_lasts();
-                return;
             }
+            // C 2345-2347: update the previous-target registers so the
+            // suppressed divergence is not re-detected on every later
+            // pass (move-block gate, overtaken-target replay).
+            self.save_lasts();
+            return;
         }
 
         // C 2352-2357: the retry counter resets only when this dispatch is
@@ -271,7 +266,11 @@ impl MotorRecord {
         // past a limit. C 2418: nor does a move start on a readback link in
         // error.
         if !self.soft_limits_admit(preferred) || self.readback_fails() {
-            self.refuse_move_restore_lasts();
+            if self.stat.mip == MipFlags::RETRY {
+                self.retry.rcnt = counted;
+            }
+            self.internal.sent = sent;
+            self.refuse_move(effects);
             return;
         }
 
@@ -279,6 +278,7 @@ impl MotorRecord {
         // move) the target stays parked in VAL/DVAL with the lasts
         // untouched, and that motion's completion dispatches it.
         if !(self.stat.mip.is_empty() || self.stat.mip == MipFlags::RETRY) {
+            self.keep_waiting();
             return;
         }
 
@@ -307,8 +307,10 @@ impl MotorRecord {
             // C 2282/2493: |newpos - currpos| <= rbdst1, with
             // rbdst1 = 1 + |bdst|/|mres| steps — in EGU:
             // |dval - currpos| <= |mres| + |bdst|.
-            (self.pos.dval - self.internal.currpos).abs()
-                <= self.conv.mres.abs() + self.retry.bdst.abs()
+            let range = self.conv.mres.abs() + self.retry.bdst.abs();
+            [self.place(), self.internal.sent.to]
+                .iter()
+                .all(|from| (self.pos.dval - from).abs() <= range)
         };
         let single_leg_slew =
             self.retry.bdst.abs() < self.conv.mres.abs() || (preferred && same_vel);
@@ -357,12 +359,11 @@ impl MotorRecord {
         }
 
         let frac = f64::from(self.retry.frac);
-        // C 2268: currpos ("where we are") is the previously
-        // sent target, NOT the readback. The absolute FRAC dispatch
-        // (2488/2513) walks from the previous target toward the new one:
-        // position = currpos + frac * (newpos - currpos). Only the
-        // relative legs (relpos/relbpos, 2280-2281) measure from DRBV.
-        let currpos = std::mem::replace(&mut self.internal.currpos, self.pos.dval);
+        // The absolute FRAC dispatch (2488/2513): position = currpos +
+        // frac * (newpos - currpos). The relative legs (relpos/relbpos,
+        // 2280-2281) measure from DRBV.
+        let place = self.place();
+        self.internal.sent = Sent::running(self.pos.dval);
 
         // C parity (motorRecord.cc:2469-2471, in do_work's move dispatch —
         // load_pos latches the same three at 3776-3780, but on the LOAD_POS
@@ -380,7 +381,7 @@ impl MotorRecord {
             // the (RMOD-scaled) relpos (2487-2488).
             (
                 relpos * frac,
-                currpos + frac * (self.pos.dval - currpos),
+                place + frac * (self.pos.dval - place),
                 self.vel.velo,
                 self.move_accel_egu(),
             )
@@ -388,7 +389,7 @@ impl MotorRecord {
             // Case 2 (C 2491-2514): one leg at backlash speed, FRAC.
             (
                 relpos * frac,
-                currpos + frac * (self.pos.dval - currpos),
+                place + frac * (self.pos.dval - place),
                 self.vel.bvel,
                 self.backlash_accel_egu(),
             )
@@ -433,11 +434,15 @@ impl MotorRecord {
                     self.clear_buttons();
                 }
                 self.internal.queued_motion = None;
+                // The target Go resumes waits.
+                if self.internal.next.is_none() && self.stat.mip.intersects(MipFlags::TARGETED) {
+                    self.internal.next = Some(self.internal.ldvl);
+                }
                 if !self.stat.mip.contains(MipFlags::DELAY_REQ) {
                     self.stat.mip = MipFlags::STOP;
                     self.mark(m::MIP);
                 }
-                effects.commands.push(MotorCommand::stop_axis());
+                self.send_stop(effects);
                 true
             }
             SpmgMode::GO => {
@@ -474,6 +479,7 @@ impl MotorRecord {
     /// so the entries cannot drift.
     pub(super) fn stop_axis(&mut self, effects: &mut ProcessEffects) {
         let mip = self.stat.mip;
+        self.internal.next = None;
         // C 1874-1888 leaves an unfinished pp-FALSE stop (a Pause, or an
         // NTM stop's MIP_STOP|MIP_MOVE) as it is, so its completion's
         // maybeRetry, or Go, drives back toward DVAL after the user's
@@ -532,7 +538,7 @@ impl MotorRecord {
         // case"): the driver may still be settling even when the record
         // considers itself idle (e.g. after an InPosition retry, which
         // finalizes the record but leaves the servo moving).
-        effects.commands.push(MotorCommand::stop_axis());
+        self.send_stop(effects);
     }
 
     /// Start the jog latent_jog_request found, or refuse it at a soft limit
@@ -554,7 +560,7 @@ impl MotorRecord {
             // (VAL/DVAL <- readback).
             self.internal.pp = 1;
             self.internal.backlash_pending = false;
-            effects.commands.push(MotorCommand::stop_axis());
+            self.send_stop(effects);
             return;
         }
 
@@ -610,6 +616,7 @@ impl MotorRecord {
     /// (C 2126-2137: jogf, inverted once for MRES<0 and once for
     /// DIR=Neg).
     pub(super) fn emit_jog(&mut self, forward: bool, effects: &mut ProcessEffects) {
+        self.internal.sent.leave();
         // Remember jog direction for backlash (MIP flags get cleared by stop_jog)
         self.internal.jog_was_forward = forward;
         let dial_forward = forward == (self.conv.dir == MotorDir::POS);
@@ -643,7 +650,7 @@ impl MotorRecord {
         // neither write; MIP posts at the stop completion.
         self.stat.mip.insert(MipFlags::JOG_STOP);
         self.stat.mip.remove(MipFlags::JOGF | MipFlags::JOGR);
-        effects.commands.push(MotorCommand::stop_axis());
+        self.send_stop(effects);
     }
 
     /// Whether the limit switch in the (user-direction-adjusted) home
@@ -798,10 +805,11 @@ impl MotorRecord {
             self.internal.pp = 1;
             self.internal.queued_motion = Some(QueuedMotion::Home { forward });
             self.internal.backlash_pending = false;
-            effects.commands.push(MotorCommand::stop_axis());
+            self.send_stop(effects);
             return;
         }
 
+        self.internal.sent.leave();
         self.set_dmov(false);
         // C 2069: the home dispatch resets the retry counter.
         self.retry.rcnt = 0;
@@ -1019,32 +1027,91 @@ impl MotorRecord {
         }
     }
 
+    /// The one sender of a stop: the axis does not get to its target.
+    pub(super) fn send_stop(&mut self, effects: &mut ProcessEffects) {
+        self.internal.sent.give_up();
+        effects.commands.push(MotorCommand::stop_axis());
+    }
+
+    /// Where the axis is to every rule that asks C's `currpos` (2268): at the
+    /// target it is on its way to, came within RDBD of, or is to try again;
+    /// else where it rests, on the scale its moves are sent in.
+    fn place(&self) -> f64 {
+        let Sent { to, phase } = self.internal.sent;
+        let axis = if self.use_relative_moves() {
+            self.pos.drbv
+        } else {
+            coordinate::raw_to_dial(self.pos.rmp, self.conv.mres)
+        };
+        let retried = self.stat.mip.contains(MipFlags::RETRY) && self.pos.dval == to;
+        if phase == Phase::Running || retried || (axis - to).abs() < self.retry.rdbd {
+            to
+        } else {
+            axis
+        }
+    }
+
+    /// C 2313-2330: under RDBD for a retry, else under one motor step or inside
+    /// the open SPDB window around DRBV.
+    pub(super) fn too_close(&self, retry: bool) -> bool {
+        let (mres, dval, drbv) = (self.conv.mres, self.pos.dval, self.pos.drbv);
+        if mres == 0.0 {
+            return false;
+        }
+        // Both counts fit i64, their distance may not.
+        let steps = ((dval / mres).round() as i64).abs_diff((drbv / mres).round() as i64);
+        let (rdbd, spdb) = (self.retry.rdbd, self.retry.spdb);
+        if retry {
+            steps < (rdbd / mres.abs()).round() as u64
+        } else {
+            steps < 1 || spdb > 0.0 && dval - spdb < drbv && dval + spdb > drbv
+        }
+    }
+
     /// C's LVIO evaluation of a move to DVAL (2397-2416). The
     /// moving-toward-valid exception (2403-2405) is its own arm, granted on
-    /// DVAL whether or not the move is preferred — only the final else
-    /// discriminates: preferred checks DVAL, non-preferred checks the
-    /// backlash pretarget.
+    /// DVAL whether or not the move is preferred. Preferred checks DVAL;
+    /// non-preferred checks the backlash pretarget, and DVAL where the axis
+    /// is to go past a limit to it.
     fn soft_limits_admit(&mut self, preferred: bool) -> bool {
-        let (dval, currpos) = (self.pos.dval, self.internal.currpos);
-        let (high, low) = (self.limits.dhlm, self.limits.dllm);
-        let violated = if high == low && low == 0.0 {
-            false
-        } else if low > high {
-            true
-        } else if (dval > high && dval < currpos) || (dval < low && dval > currpos) {
-            false
-        } else if preferred {
-            dval > high || dval < low
-        } else {
-            let bdstpos = Self::compute_backlash_pretarget(dval, self.retry.bdst);
-            bdstpos > high || bdstpos < low
-        };
-        let lvio = i16::from(violated);
+        let lvio = i16::from(!self.within_soft_limits(preferred));
         if self.limits.lvio != lvio {
             self.limits.lvio = lvio;
             self.mark(m::LVIO);
         }
-        !violated
+        lvio == 0
+    }
+
+    fn within_soft_limits(&self, preferred: bool) -> bool {
+        let (dval, place) = (self.pos.dval, self.place());
+        let (high, low) = (self.limits.dhlm, self.limits.dllm);
+        if high == low && low == 0.0 {
+            true
+        } else if low > high {
+            false
+        } else if (dval > high && dval < place) || (dval < low && dval > place) {
+            true
+        } else {
+            let outside = |at: f64| at > high || at < low;
+            let first = if preferred {
+                dval
+            } else {
+                Self::compute_backlash_pretarget(dval, self.retry.bdst)
+            };
+            !(outside(first) || dval != place && outside(dval))
+        }
+    }
+
+    /// Record a target that waits, if a move to it is admitted.
+    fn keep_waiting(&mut self) {
+        let preferred = self.is_preferred_direction(self.pos.dval, self.pos.drbv);
+        if self.target_waits()
+            && self.load_admissible(self.pos.dval)
+            && self.within_soft_limits(preferred)
+            && !self.readback_fails()
+        {
+            self.internal.next = Some(self.pos.dval);
+        }
     }
 
     /// The one way a DVAL no move was started for becomes the last target:
@@ -1068,14 +1135,14 @@ impl MotorRecord {
     /// to the passing axis included, if a move there is admitted, else where it
     /// was sent to. C goes to any (815-1033).
     pub(super) fn retarget_motion(&mut self) {
-        let sent = self.internal.currpos;
+        let sent = self.internal.sent.to;
         if self.pos.dval == sent && !self.target_waits() {
             return;
         }
         if self.pos.dval == sent || !self.move_admitted() {
             self.pos.dval = sent;
         }
-        self.internal.currpos = self.pos.dval;
+        self.internal.sent.to = self.pos.dval;
         self.set_last_target(self.pos.dval);
     }
 
@@ -1126,6 +1193,15 @@ impl MotorRecord {
             && !self.readback_fails()
     }
 
+    /// Whether do_work is to take the target that waits.
+    fn target_admitted(&mut self) -> bool {
+        if self.conv.set != 0 && self.conv.igset == 0 {
+            self.load_admissible(self.pos.dval)
+        } else {
+            self.move_admitted()
+        }
+    }
+
     fn readback_fails(&self) -> bool {
         self.conv.urip == 1 && self.conv.rdbl_error
     }
@@ -1138,10 +1214,84 @@ impl MotorRecord {
         self.mark(m::VAL | m::DVAL | m::RVAL);
     }
 
-    /// C refusal of a new motion (2434-2452, the `lvio || rtnstat == FALSE`
-    /// gate): the drive fields roll back to the last target, an armed retry
-    /// collapses to DONE, and a pending completion (DMOV still low with
-    /// nothing left in flight) finishes with DMOV = TRUE.
+    /// The place of a target that is refused is the one the axis is going to,
+    /// never one it has given up: where a stop ended that motion, the last
+    /// target the limits admitted since. C goes back to LDVL.
+    /// Returns whether the axis is to go to it.
+    fn take_back_target(&mut self) -> bool {
+        let refused = self.pos.dval;
+        let goes_on = match self.internal.sent.phase {
+            Phase::Running => true,
+            Phase::Rested => !self.stat.mip.is_empty(),
+            Phase::GivenUp => false,
+        };
+        let next = self.internal.next;
+        let next = next.filter(|&next| !goes_on && next != refused);
+        self.set_last_target(self.internal.ldvl);
+        self.internal.next = next;
+        if let Some(next) = next.filter(|&next| next != self.pos.dval) {
+            self.pos.dval = next;
+            self.derive_from_dval();
+            self.internal.asked = Some(Drive::Dval);
+        }
+        next.is_some() || goes_on && self.pos.dval != refused
+    }
+
+    /// Whether a target that waits is to end the motion.
+    pub(super) fn newer_target_admitted(&mut self) -> bool {
+        while self.newer_target() {
+            // Stop and Pause leave it waiting whether admitted or not.
+            if !self.can_accept_command() || self.target_admitted() {
+                return true;
+            }
+            self.take_back_target();
+        }
+        false
+    }
+
+    /// C's refusal of a move (2434-2452, the `lvio || rtnstat == FALSE` gate).
+    /// C ends a retry and a paused motion there too, short of the VAL it shows;
+    /// here the axis goes on to it.
+    fn refuse_move(&mut self, effects: &mut ProcessEffects) {
+        if self.conv.set != 0 && self.conv.igset == 0 {
+            self.refuse_move_restore_lasts();
+            return;
+        }
+        let (mip, lvio) = (self.stat.mip, self.limits.lvio);
+        let goes = self.take_back_target();
+        if self.internal.sent.phase == Phase::Running {
+            // SPMG Move took MIP from a motion no stop was sent to, and C ends
+            // that one here, and a retry: neither gets a last leg past a limit
+            // set since.
+            if mip.is_empty() {
+                self.stat.mip = MipFlags::MOVE;
+                self.mark(m::MIP);
+            }
+            if mip != MipFlags::MOVE {
+                self.internal.backlash_pending &= self.within_soft_limits(true);
+            }
+            return;
+        }
+        if !goes {
+            if self.internal.sent.phase == Phase::GivenUp {
+                self.sync_targets();
+            }
+            self.refuse_move_restore_lasts();
+            return;
+        }
+        if !(mip.is_empty() || mip == MipFlags::RETRY) {
+            return;
+        }
+        self.plan_absolute_move(effects);
+        if lvio != 0 && self.limits.lvio == 0 {
+            self.limits.lvio = lvio;
+            self.mark(m::LVIO);
+        }
+    }
+
+    /// The refusal of a position load: the drive fields roll back to the last
+    /// target, an armed retry collapses to DONE, and a pending completion (DMOV
+    /// still low with nothing left in flight) finishes with DMOV = TRUE.
     pub(crate) fn refuse_move_restore_lasts(&mut self) {
         self.set_last_target(self.internal.ldvl);
         if self.stat.mip.contains(MipFlags::RETRY) {
@@ -1202,14 +1352,14 @@ impl MotorRecord {
         let last = self.internal.loads.last();
         let loaded = last.map(|load| load.position * self.conv.mres);
         let dval = loaded.unwrap_or(self.internal.ldvl);
-        let currpos = loaded.unwrap_or(self.internal.currpos);
+        let sent = loaded.unwrap_or(self.internal.sent.to);
         let off = self.pos.off;
         let dol = self
             .closed_loop_dol_collection()
             .then(|| self.internal.dol_refused.unwrap_or(self.pos.val));
-        self.internal.asked = None;
+        self.internal.served();
         self.internal.ldvl = self.pos.dval;
-        self.internal.currpos = self.pos.dval;
+        self.internal.sent = Sent::running(self.pos.dval);
         self.internal.set_lval(self.pos.val);
         if self.conv.mres != 0.0 {
             let rval = coordinate::to_long((self.pos.dval / self.conv.mres).round());
@@ -1246,7 +1396,7 @@ impl MotorRecord {
             self.internal.loads.push(PositionLoad {
                 position,
                 dval,
-                currpos,
+                sent,
                 off,
                 dol,
             });
@@ -1291,7 +1441,7 @@ impl MotorRecord {
                 self.mark(m::OFF);
             }
             self.set_last_target(load.dval);
-            self.internal.currpos = load.currpos;
+            self.internal.sent = Sent::rested(load.sent);
             self.internal.dol_refused = dol;
         }
         self.set_userlimits();
@@ -1475,7 +1625,7 @@ impl MotorRecord {
                 && mip.intersects(TO_THE_LAST_TARGET)
                 && !mip.contains(MipFlags::STOP)
             {
-                self.internal.asked = None;
+                self.internal.served();
             }
         }
     }
@@ -1517,7 +1667,9 @@ impl MotorRecord {
 
     /// Of the puts so far, a DVAL one alone can still wait.
     fn val_names_the_place(&mut self) {
-        self.internal.asked = (self.pos.dval != self.internal.ldvl).then_some(Drive::Dval);
+        let waits = self.pos.dval != self.internal.ldvl;
+        self.internal.served();
+        self.internal.asked = waits.then_some(Drive::Dval);
     }
 
     fn val_sets_offset(&self) -> bool {
@@ -1608,12 +1760,18 @@ impl MotorRecord {
         // Strict comparisons, no equality slack: a retry (dval == ldvl)
         // with BDST > 0 is NON-preferred, which is what makes C retries
         // re-run the backlash correction.
-        let toward_positive = if self.use_relative_moves() {
-            dval - drbv > 0.0
+        //
+        // The backlash is taken up only where both the axis and the target it
+        // was sent to lie behind DVAL: on a first leg, or given up on the way
+        // back, it came from the other side.
+        let up = self.retry.bdst > 0.0;
+        if self.use_relative_moves() {
+            (dval - drbv > 0.0) == up
         } else {
-            dval > self.internal.currpos
-        };
-        toward_positive == (self.retry.bdst > 0.0)
+            [self.place(), self.internal.sent.to]
+                .iter()
+                .all(|&from| (dval > from) == up)
+        }
     }
 
     /// C `enforceMinRetryDeadband` (motorRecord.cc:557): RDBD must be at

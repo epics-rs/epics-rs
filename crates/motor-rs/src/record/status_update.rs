@@ -123,12 +123,8 @@ impl MotorRecord {
     /// 1059-1073); anything else takes the readback, as in postProcess
     /// (827-849). A held button would start again by itself.
     fn end_where_the_axis_rests(&mut self) {
-        const TARGETED: MipFlags = MipFlags::MOVE
-            .union(MipFlags::MOVE_BL)
-            .union(MipFlags::RETRY)
-            .union(MipFlags::JOG_BL1)
-            .union(MipFlags::JOG_BL2);
-        if self.stat.mip.intersects(TARGETED) {
+        if self.stat.mip.intersects(MipFlags::TARGETED) {
+            self.internal.sent.rest();
             self.mark_missed_target();
         } else if !self.newer_target() {
             self.take_readback();
@@ -400,13 +396,13 @@ impl MotorRecord {
         // under URIP) and differs whenever ERES != MRES.
         self.pos.rval = coordinate::to_long((self.pos.dval / self.conv.mres).round());
         self.save_lasts();
-        self.internal.currpos = self.pos.dval;
+        self.internal.sent = Sent::rested(self.pos.dval);
         self.mark(m::VAL | m::DVAL | m::RVAL);
     }
 
     /// What the drive fields hold is no longer new to do_work.
     pub(crate) fn save_lasts(&mut self) {
-        self.internal.asked = None;
+        self.internal.served();
         self.internal.set_lval(self.pos.val);
         self.internal.ldvl = self.pos.dval;
         self.internal.lrvl = self.pos.rval;
@@ -656,6 +652,6 @@ impl MotorRecord {
         }
         self.derive_diff();
         self.save_lasts();
-        self.internal.currpos = self.pos.dval;
+        self.internal.sent = Sent::rested(self.pos.dval);
     }
 }

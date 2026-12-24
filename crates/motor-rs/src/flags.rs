@@ -31,6 +31,15 @@ bitflags! {
     }
 }
 
+impl MipFlags {
+    /// The parts of a motion to VAL.
+    pub(crate) const TARGETED: Self = Self::MOVE
+        .union(Self::MOVE_BL)
+        .union(Self::RETRY)
+        .union(Self::JOG_BL1)
+        .union(Self::JOG_BL2);
+}
+
 bitflags! {
     /// Motor status flags (MSTA field).
     /// Bit positions match C motorRecord msta_field for wire compatibility.

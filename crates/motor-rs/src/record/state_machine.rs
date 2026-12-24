@@ -64,10 +64,11 @@ impl MotorRecord {
                 self.stat.mip.insert(MipFlags::STOP);
                 self.mark(m::MIP);
                 self.internal.pp = 0;
-                effects.commands.push(MotorCommand::stop_axis());
+                self.send_stop(effects);
             }
             return BlockExit::DoWork;
         }
+        self.internal.sent.rest();
 
         // C 1357-1364 (9c8a8e8c, PR #56): the controller stopped a jog on
         // its own (internal limit, fault, host stop). The latched button
@@ -160,6 +161,7 @@ impl MotorRecord {
     }
 
     fn start_queued_home(&mut self, forward: bool, effects: &mut ProcessEffects) {
+        self.internal.sent.leave();
         self.internal.pp = 1;
         // C 869, like the direct dispatch (2069).
         self.retry.rcnt = 0;
@@ -233,20 +235,22 @@ impl MotorRecord {
     /// postProcess syncing it away. C asks VAL alone, so it stores a DVAL or
     /// RVAL put on this very pass as done (1030-1032).
     /// A commanded stop drops the target instead (1385-1386), and a target that
-    /// is not admitted leaves the axis its next leg; C ends at the pretarget.
+    /// is not admitted leaves the axis its next leg and its retries; C ends there.
     fn replay_overtaken_target(&mut self) -> bool {
         if self
             .stat
             .mip
             .intersects(MipFlags::STOP | MipFlags::JOG_STOP)
-            || !self.newer_target()
+            || !self.newer_target_admitted()
         {
             return false;
         }
-        let leg_follows =
-            self.internal.backlash_pending || self.stat.mip.contains(MipFlags::JOG_BL1);
-        let loads = self.conv.set != 0 && self.conv.igset == 0;
-        if leg_follows && !loads && !self.move_admitted() {
+        // Where C's too_small would leave out the leg and the retries.
+        if self.can_accept_command()
+            && self.stat.mip.intersects(MipFlags::TARGETED)
+            && self.too_close(false)
+        {
+            self.save_lasts();
             return false;
         }
         // C 1388-1393: a home written over a target would start again.
@@ -355,6 +359,7 @@ impl MotorRecord {
         }
         self.stat.mip = MipFlags::empty();
         self.mark(m::MIP);
+        self.internal.sent.give_up();
         self.internal.pp = 1;
         self.internal.backlash_pending = false;
         self.internal.queued_motion = None;
@@ -375,7 +380,7 @@ impl MotorRecord {
     fn evaluate_position_error(&mut self, effects: &mut ProcessEffects) {
         // C's DIFF does not know a newer target put on this very pass yet.
         let known = self.pos.dval;
-        let newer = self.newer_target();
+        let newer = self.newer_target_admitted();
         let target = if newer { known } else { self.pos.dval };
         let diff = (target - self.pos.drbv).abs();
 
@@ -446,6 +451,10 @@ impl MotorRecord {
                 }
                 self.restore_spmg_move_to_pause();
             }
+            if !newer {
+                // With RTRY 0 Go does not resume the target a Pause held.
+                self.internal.next = None;
+            }
             // C 1055/1088: a jog request parked under Pause or the
             // closed-loop collection bypass outlives the completion.
             self.stat.mip &= MipFlags::JOG_REQ;
@@ -473,6 +482,7 @@ impl MotorRecord {
         // C 975: the final leg arms pp, so its completion replays a
         // target parked during it and a Pause syncs like a commanded stop.
         self.internal.pp = 1;
+        self.internal.sent = Sent::running(self.pos.dval);
         self.stat.mip = MipFlags::MOVE_BL;
         self.mark(m::MIP);
         let frac = f64::from(self.retry.frac);
@@ -518,6 +528,7 @@ impl MotorRecord {
         // backlash is taken out around that, as in C (827, 909-947).
         self.internal.pp = 1;
         let pretarget = self.pos.dval - self.retry.bdst;
+        self.internal.sent = Sent::running(self.pos.dval);
         self.stat.mip = MipFlags::JOG_BL1;
         self.mark(m::MIP);
         // CDIR is the sign of the stroke this leg actually commands, in raw
@@ -561,6 +572,7 @@ impl MotorRecord {
     fn start_jog_backlash_final(&mut self, effects: &mut ProcessEffects) {
         let frac = f64::from(self.retry.frac);
         self.internal.pp = 1;
+        self.internal.sent = Sent::running(self.pos.dval);
         self.stat.mip = MipFlags::JOG_BL2;
         self.mark(m::MIP);
         let pretarget = Self::compute_backlash_pretarget(self.pos.dval, self.retry.bdst);

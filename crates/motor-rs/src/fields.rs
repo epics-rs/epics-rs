@@ -504,12 +504,62 @@ pub struct PositionLoad {
     pub position: f64,
     /// The last target without it.
     pub dval: f64,
-    /// [`InternalFields::currpos`] without it.
-    pub currpos: f64,
+    /// The target sent last without it.
+    pub(crate) sent: f64,
     pub off: f64,
     /// What DOL gave in a closed loop, until an OFF put makes that value ask
     /// for another place.
     pub dol: Option<f64>,
+}
+
+/// The last target the axis was sent to, and what became of the motion there.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Sent {
+    pub to: f64,
+    pub phase: Phase,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// On its way, the legs still to come included.
+    Running,
+    /// Over by itself, a jog or a home since then included; a retry may go on
+    /// with it.
+    #[default]
+    Rested,
+    /// Ended short of the target: by a stop, a limit switch, a newer target.
+    GivenUp,
+}
+
+impl Sent {
+    pub(crate) fn running(to: f64) -> Self {
+        Self {
+            to,
+            phase: Phase::Running,
+        }
+    }
+
+    pub(crate) fn rested(to: f64) -> Self {
+        Self {
+            to,
+            phase: Phase::Rested,
+        }
+    }
+
+    pub(crate) fn give_up(&mut self) {
+        self.phase = Phase::GivenUp;
+    }
+
+    pub(crate) fn rest(&mut self) {
+        if self.phase == Phase::Running {
+            self.phase = Phase::Rested;
+        }
+    }
+
+    /// For a jog or a home.
+    pub(crate) fn leave(&mut self) {
+        self.phase = Phase::Rested;
+    }
 }
 
 /// What gives a target. The relative fields count from the target put last and
@@ -529,14 +579,17 @@ pub struct InternalFields {
     pub lval: f64,
     pub ldvl: f64,
     pub lrvl: i32,
-    /// C's `currpos`, "where we are" (2268): the last target a move was sent
-    /// to, or where the axis was found. C takes LDVL, which a target too close
-    /// to go to becomes too, unchecked by the limits.
-    pub(crate) currpos: f64,
+    /// What C's `currpos`, "where we are" (2268), is made of; only
+    /// `MotorRecord::place` says where that is. C takes LDVL, which a target
+    /// too close to go to becomes too, unchecked by the limits.
+    pub(crate) sent: Sent,
     /// The drive field put last, as long as its target waits for do_work to
     /// serve it. C infers it from the fields that differ from their lasts, so
     /// a second put loses to the first.
     pub(crate) asked: Option<Drive>,
+    /// The target the limits admitted last while a motion kept it waiting:
+    /// what a put refused after it goes back to once that motion is given up.
+    pub(crate) next: Option<f64>,
     /// Last RLV value posted (C `motorRecord.dbd` LRLV, DBF_DOUBLE, SPC_NOMOD).
     pub lrlv: f64,
     /// C `pmr->vers` (DBF_FLOAT, SPC_NOMOD): a `.db` value until
@@ -637,6 +690,12 @@ pub struct InternalFields {
 }
 
 impl InternalFields {
+    /// No drive field is new to do_work.
+    pub(crate) fn served(&mut self) {
+        self.asked = None;
+        self.next = None;
+    }
+
     /// LVAL's one writer: beside another target a refused DOL value is new.
     pub(crate) fn set_lval(&mut self, lval: f64) {
         if self.lval != lval {

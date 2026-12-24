@@ -2837,15 +2837,7 @@ mod tests {
         handle
             .submit_blocking(RequestOp::BlockProcess { all_devices: true }, as_t(t))
             .unwrap();
-        let waiter = handle.clone();
-        let (tx, ran) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            waiter
-                .submit_blocking(RequestOp::Int32Read, as_t(t))
-                .unwrap();
-            tx.send(()).unwrap();
-        });
-        std::thread::sleep(Duration::from_millis(200));
+        let read = handle.try_submit(RequestOp::Int32Read, as_t(t)).unwrap();
         assert_eq!(
             handle
                 .submit_blocking(RequestOp::BlockProcess { all_devices: true }, as_t(t))
@@ -2863,7 +2855,7 @@ mod tests {
         // Released, both run in queue order; T's read leaves T the holder.
         cell.unblock_process_callback(true).unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("other"));
-        ran.recv_timeout(Duration::from_secs(5)).unwrap();
+        read.wait_blocking(fact_budget::FACT_BUDGET).unwrap();
         handle
             .submit_blocking(RequestOp::UnblockProcess { all_devices: true }, as_t(t))
             .unwrap();

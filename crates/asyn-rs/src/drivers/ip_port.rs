@@ -2387,6 +2387,19 @@ mod tests {
         (listener, port)
     }
 
+    /// Waits until what the peer sent is there to be read.
+    fn wait_readable(drv: &DrvAsynIPPort) {
+        let Some(IpIoInner::Tcp(stream)) = &drv.io.inner else {
+            panic!("no TCP socket is open");
+        };
+        let ready = socket::poll_ready(
+            stream,
+            socket::Readiness::Readable,
+            Some(Duration::from_secs(30)),
+        );
+        assert!(ready.unwrap(), "the peer sent nothing");
+    }
+
     #[test]
     fn test_connect_disconnect() {
         let (listener, port) = start_echo_server();
@@ -3184,10 +3197,10 @@ mod tests {
         let (listener, port) = start_echo_server();
         // The peer accepts and then says nothing: the read must time out with
         // zero bytes, which the EOS interpose reports as a Timeout with 0 bytes.
+        let (hold, held) = std::sync::mpsc::channel::<()>();
         let handle = thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            thread::sleep(Duration::from_millis(300));
-            drop(stream);
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = held.recv();
         });
 
         let mut drv = DrvAsynIPPort::new("iptest", &format!("127.0.0.1:{port}")).unwrap();
@@ -3225,6 +3238,7 @@ mod tests {
             "disconnectOnReadTimeout must drop the connection (C drvAsynIPPort.c:851-860)"
         );
 
+        drop(hold);
         handle.join().unwrap();
     }
 
@@ -3236,10 +3250,10 @@ mod tests {
         use crate::interpose::eos::{EosConfig, EosInterpose};
 
         let (listener, port) = start_echo_server();
+        let (hold, held) = std::sync::mpsc::channel::<()>();
         let handle = thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            thread::sleep(Duration::from_millis(300));
-            drop(stream);
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = held.recv();
         });
 
         let mut drv = DrvAsynIPPort::new("iptest", &format!("127.0.0.1:{port}")).unwrap();
@@ -3267,6 +3281,7 @@ mod tests {
             "a plain read timeout leaves the socket intact (C returns asynTimeout, no close)"
         );
 
+        drop(hold);
         handle.join().unwrap();
     }
 
@@ -3281,10 +3296,11 @@ mod tests {
         use std::io::Write;
 
         let (listener, port) = start_echo_server();
+        let (hold, held) = std::sync::mpsc::channel::<()>();
         let handle = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream.write_all(b"OK").unwrap();
-            thread::sleep(Duration::from_millis(500));
+            let _ = held.recv();
         });
         let mut drv = DrvAsynIPPort::new("iptest", &format!("127.0.0.1:{port}")).unwrap();
         drv.install_interpose(Box::new(EosInterpose::new(EosConfig {
@@ -3294,6 +3310,7 @@ mod tests {
         drv.set_option(&mut AsynUser::default(), "disconnectOnReadTimeout", "Y")
             .unwrap();
         drv.connect(&AsynUser::default()).unwrap();
+        wait_readable(&drv);
 
         let user = AsynUser::new(0).with_timeout(Duration::from_millis(200));
         let mut buf = [0u8; 32];
@@ -3311,6 +3328,7 @@ mod tests {
             "C :856-858"
         );
         assert!(!drv.base().is_connected());
+        drop(hold);
         handle.join().unwrap();
     }
 
@@ -5084,8 +5102,7 @@ mod tests {
         let user = AsynUser::default();
         drv.connect(&user).unwrap();
 
-        // Let the stale bytes land in the socket's receive buffer.
-        thread::sleep(Duration::from_millis(50));
+        wait_readable(&drv);
 
         // Flush should discard "STALE_PROMPT>".
         let mut fuser = AsynUser::new(0).with_timeout(Duration::from_secs(2));

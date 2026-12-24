@@ -106,7 +106,7 @@ pub const C_CHAR_KIND: ElemKind = if (c_char::MIN as i32) < 0 {
 };
 
 /// A type a channel can transfer element by element.
-pub trait Prim: Copy + PartialEq + Zeroed + Send + Sync + 'static {
+pub trait Prim: Copy + Zeroed + Send + Sync + 'static {
     const KIND: ElemKind;
 
     /// Element `i` of `value` (a scalar has only element 0), converted as

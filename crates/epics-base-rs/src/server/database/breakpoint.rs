@@ -170,7 +170,7 @@ struct LockSet {
 /// breakpoint.
 ///
 /// The park itself is the thread registry's, not this module's: the
-/// continuation thread suspends itself with `runtime::task::suspend_self`, so
+/// continuation thread suspends itself with `runtime::task::SelfSuspension`, so
 /// the cell `epicsThreadShowAll`'s `STATE` column prints and the cell this
 /// clears are the same one. A `SUSPEND` row and an `epicsThreadResume` that
 /// refuses therefore cannot disagree, and `epicsThreadResume bkptCont` does
@@ -405,7 +405,7 @@ impl BreakpointTable {
         let Some(rec) = db.get_record(record) else {
             return Before::Run;
         };
-        let id = {
+        let (id, suspension) = {
             let mut stack = self.lock();
             let Some(idx) = stack.index_of_record(db, record) else {
                 // No breakpoints in this record's lock set. C `:684-687`.
@@ -478,16 +478,15 @@ impl BreakpointTable {
             // `dbc`/`dbs` with no argument.
             let node = stack.sets.remove(idx).expect("index just used");
             stack.sets.push_front(node);
-            id
+            // Under the stack: whoever sees the stop can resume it.
+            (id, crate::runtime::task::SelfSuspension::begin())
         };
 
         // Parked with the stack mutex dropped and the lock set given up,
         // which is C's state at `:794-796`: it releases both before
         // suspending so the debugger commands still work and other records
-        // of the set still process while one is stopped. The thread marks
-        // itself suspended here and nowhere else, so what
-        // `epicsThreadShowAll` reports is this call, not a flag beside it.
-        rec.unheld(db, crate::runtime::task::suspend_self);
+        // of the set still process while one is stopped.
+        rec.unheld(db, || suspension.park());
         // The values put during the stop are this process's to use.
         if let Some(set) = self.lock().set_mut(id) {
             set.entry_starts(record);
@@ -2253,6 +2252,38 @@ mod tests {
                     assert_eq!(number(&db, "BPQ:n"), cycles, "{case}");
                 }
             }
+        }
+    }
+
+    /// Boundary: `dbc` and the last `dbd` as soon as the stop can be seen, the
+    /// thread still on its way to its park.
+    #[epics_macros_rs::epics_test]
+    async fn a_stop_ends_by_a_command_given_as_it_is_seen() {
+        let db = db_with(&["BP:a"]).await;
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let on_time = |what: &str, round| {
+            assert!(Instant::now() < deadline, "round {round}: {what}");
+            std::thread::yield_now();
+        };
+        for round in 0..200 {
+            let table = db.breakpoints_or_install();
+            let thread = break_at(&db, &table, "BP:a");
+            enter(&db, "BP:a").await;
+            let stopped = || table.lock().sets[0].stopped_at.is_some();
+            while !stopped() {
+                on_time("no stop", round);
+            }
+            if round % 2 == 0 {
+                table.cont(&db, None).expect("dbc");
+                while stopped() {
+                    on_time("dbc was lost", round);
+                }
+            }
+            table.clear(&db, "BP:a").expect("dbd");
+            while !thread.is_finished() {
+                on_time("the last dbd was lost", round);
+            }
+            thread.join().expect("the thread ended without a panic");
         }
     }
 

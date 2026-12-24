@@ -1007,6 +1007,10 @@ fn disconnect_unanswered(stream: tokio::net::TcpStream) {
 
 const PINGREQ: &[u8] = &[0xC0, 0x00];
 
+/// How much a [`Link`] hands the socket at once. Windows takes a send of any
+/// length whole, so a longer one would not show whether the broker takes it.
+const PIECE: usize = 16 << 10;
+
 /// How much a [`Link`] holds for rumqttc while a write waits.
 const AHEAD: usize = 16 << 20;
 
@@ -1171,33 +1175,6 @@ impl Link {
             self.check(cx, Instant::now())?;
         }
     }
-
-    fn poll_send(
-        &mut self,
-        cx: &mut Context<'_>,
-        write: impl FnOnce(Pin<&mut tokio::net::TcpStream>, &mut Context<'_>) -> Poll<io::Result<usize>>,
-    ) -> Poll<io::Result<usize>> {
-        // A link that never waits is checked here, at the time of its last
-        // read or write.
-        self.check(cx, self.read_at.max(self.written_at))?;
-        let sent = match self.poll_ping(cx)? {
-            Poll::Ready(()) => write(self.stream(), cx),
-            Poll::Pending => Poll::Pending,
-        };
-        if sent.is_pending() {
-            self.read_ahead(cx)?;
-            return self.poll_wait(cx);
-        }
-        self.written_at = Instant::now();
-        self.in_packet = true;
-        // Taking the bytes in front of a PINGREQ is a sign too.
-        if let Some(wait) = &mut self.wait
-            && (!wait.ping.is_empty() || self.ahead.len() >= AHEAD)
-        {
-            wait.since = self.written_at;
-        }
-        sent
-    }
 }
 
 impl Drop for Link {
@@ -1250,20 +1227,27 @@ impl AsyncWrite for Link {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.get_mut().poll_send(cx, |s, cx| s.poll_write(cx, buf))
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        self.get_mut()
-            .poll_send(cx, |s, cx| s.poll_write_vectored(cx, bufs))
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.stream.as_ref().is_some_and(|s| s.is_write_vectored())
+        let link = self.get_mut();
+        // A link that never waits is checked here, at the time of its last
+        // read or write.
+        link.check(cx, link.read_at.max(link.written_at))?;
+        let sent = match link.poll_ping(cx)? {
+            Poll::Ready(()) => link.stream().poll_write(cx, &buf[..buf.len().min(PIECE)]),
+            Poll::Pending => Poll::Pending,
+        };
+        if sent.is_pending() {
+            link.read_ahead(cx)?;
+            return link.poll_wait(cx);
+        }
+        link.written_at = Instant::now();
+        link.in_packet = true;
+        // Taking the bytes in front of a PINGREQ is a sign too.
+        if let Some(wait) = &mut link.wait
+            && (!wait.ping.is_empty() || link.ahead.len() >= AHEAD)
+        {
+            wait.since = link.written_at;
+        }
+        sent
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -3865,6 +3849,15 @@ mod tests {
         assert!(up.elapsed() >= Duration::from_millis(2500));
         let ping = got.iter().position(|b| *b == PINGREQ[0]).expect("PINGREQ");
         assert!(ping % 3 == 0 && got.len() % 3 == 2, "{ping}, {}", got.len());
+    }
+
+    #[tokio::test]
+    async fn the_socket_gets_a_long_message_in_pieces() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut link, _sock) = kept_link().await;
+        let sent = link.write(&[b'A'; 4 * PIECE]).await.unwrap();
+        assert!((1..=PIECE).contains(&sent), "{sent} at once");
     }
 
     /// What arrives while a write waits is a sign of the broker, and is read

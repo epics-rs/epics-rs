@@ -292,7 +292,6 @@ double hc; /* energy (keV) = hc / lambda (Angstroms) */
 /* A0 matrix and its elements */
 double A0[3][3];
 double A0_i[3][3];
-int userA0;
 
 ASSIGN_MONITOR_FLAG(double, A0_11, "{P}A0_11", A0_mon)
 ASSIGN_MONITOR_eFLAG(double, A0_12, "{P}A0_12", A0_mon)
@@ -739,19 +738,16 @@ ss orient {
 		when (efTest(A0_mon)) {
 			efClear(A0_mon);
 			if (orientDebug) PUTMSG("new A0 precursor(s)");
-			/* Our own puts of A0 raise A0_mon too; they carry what A0 holds, and its state is put. */
-			userA0 = (A0_11 != A0[0][0]) || (A0_12 != A0[0][1]) || (A0_13 != A0[0][2]) ||
-				(A0_21 != A0[1][0]) || (A0_22 != A0[1][1]) || (A0_23 != A0[1][2]) ||
-				(A0_31 != A0[2][0]) || (A0_32 != A0[2][1]) || (A0_33 != A0[2][2]);
 			/* Copy to internal array and calculate matrix inverse */
 			%%pVar->A0[0][0] = pVar->A0_11; pVar->A0[0][1] = pVar->A0_12; pVar->A0[0][2] = pVar->A0_13;
 			%%pVar->A0[1][0] = pVar->A0_21; pVar->A0[1][1] = pVar->A0_22; pVar->A0[1][2] = pVar->A0_23;
 			%%pVar->A0[2][0] = pVar->A0_31; pVar->A0[2][1] = pVar->A0_32; pVar->A0[2][2] = pVar->A0_33;
 			i = invertArray(A0, A0_i);
 			if (i == -1) {
-				PUTMSG("Could not invert A0 array");
+				/* The puts of a failed calc_A0 come back here; its message stands. */
+				if (A0_state == CALC_SUCCEEDED) PUTMSG("Could not invert A0 array");
 				PVPUT(A0_state, CALC_FAILED);
-			} else if (userA0) {
+			} else {
 				/* C defect: a failed A0 stayed failed until the lattice was written. */
 				PVPUT(A0_state, CALC_SUCCEEDED);
 			}

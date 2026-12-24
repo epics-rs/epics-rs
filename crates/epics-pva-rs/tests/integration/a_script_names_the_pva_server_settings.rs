@@ -177,10 +177,13 @@ async fn ports_in_the_script_move_the_server() {
         .register_startup_command(command("addPv", || pvxs_add_pv(ADDED, open_pv()).unwrap()))
         .register_startup_command(command("probe", move || {
             let server = pvxs_report().expect("the registrar's server");
-            let client = TcpStream::connect((Ipv4Addr::LOCALHOST, server.bound_tcp_port()));
+            let client =
+                TcpStream::connect((Ipv4Addr::LOCALHOST, server.bound_tcp_port())).unwrap();
+            // macOS refuses the option once the server has reset the connection.
+            client.set_read_timeout(Some(FACT_BUDGET)).unwrap();
             let searcher = udp_socket();
             search(&searcher, server.report().udp_port);
-            *probe.lock().unwrap() = Some((client.unwrap(), searcher));
+            *probe.lock().unwrap() = Some((client, searcher));
         }));
     let script = [
         "addPv".into(),
@@ -193,7 +196,6 @@ async fn ports_in_the_script_move_the_server() {
         // The sockets both were sent to are closed, so what they had to say
         // has arrived.
         let (mut client, searcher) = early.lock().unwrap().take().unwrap();
-        client.set_read_timeout(Some(FACT_BUDGET)).unwrap();
         let mut said = [0; 64];
         match client.read(&mut said) {
             Ok(0) => {}

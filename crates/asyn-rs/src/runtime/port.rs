@@ -419,9 +419,9 @@ pub fn create_port_runtime_boxed(
     let at_exit = format!("asynPort {}", handle.port_name);
     epics_libcom_rs::runtime::exit::at_exit_asks(at_exit, move || {
         let ending = stop_port_actor(&exit_stop, &exit_completion_rx);
-        move || {
+        move |until| {
             if let Some(rx) = ending {
-                exit_end.wait(|| !matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+                exit_end.wait(until, || !matches!(rx.try_recv(), Err(TryRecvError::Empty)));
             }
         }
     });

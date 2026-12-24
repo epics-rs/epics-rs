@@ -287,9 +287,10 @@ pub(crate) struct PortEnd {
 }
 
 impl PortEnd {
-    /// Wait for the driver to be `gone`.
-    pub(crate) fn wait(&self, mut gone: impl FnMut() -> bool) {
+    /// Wait for the driver to be `gone`, `until` then if that is given.
+    pub(crate) fn wait(&self, until: Option<Instant>, mut gone: impl FnMut() -> bool) {
         (self.closer.end_wait())
+            .until(until)
             .for_itself(current_actor() == Some(self.id))
             .wait(|_| gone());
     }

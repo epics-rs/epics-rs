@@ -79,8 +79,10 @@ type Callback = Box<dyn FnOnce() + Send>;
 enum Func {
     Runs(Callback),
     /// What it returns waits for what it asked.
-    Asks(Box<dyn FnOnce() -> Callback + Send>),
+    Asks(Box<dyn FnOnce() -> Wait + Send>),
 }
+
+type Wait = Box<dyn FnOnce(Option<Instant>) + Send>;
 
 /// C's `pExitPvtPerProcess` (`epicsExit.c:53`) behind its `exitPvtLock`
 /// (`:54`).
@@ -104,8 +106,6 @@ struct Time {
     counted: Option<Instant>,
     /// One was passed by.
     stuck: bool,
-    /// What was asked all at once is waited for, until then.
-    together: Option<Instant>,
 }
 
 impl Time {
@@ -113,7 +113,6 @@ impl Time {
         used: Duration::ZERO,
         counted: None,
         stuck: false,
-        together: None,
     };
 
     /// A wait goes on that last looked at `since`.
@@ -133,20 +132,9 @@ impl Time {
         self.unused() * 3 / 4
     }
 
-    /// What a wait has that begins when nothing is left: those asked at once
-    /// had theirs together.
-    fn least(&self) -> Duration {
-        self.together.map_or(LEAST, |_| Duration::ZERO)
-    }
-
     /// Whether to ask all at once instead of one after the other.
     fn is_short(&self) -> bool {
         self.stuck || self.share() < TOGETHER
-    }
-
-    fn all_are_asked(&mut self) {
-        let left = self.unused().max(TOGETHER);
-        self.together = Some(deadline_after(Instant::now(), left));
     }
 }
 
@@ -427,6 +415,8 @@ pub struct EndWait {
     itself: bool,
     /// What it may still take, but for the time its [`Closer`] closes.
     left: Option<Duration>,
+    /// Instead of that: when the time of all that were asked at once is over.
+    until: Option<Instant>,
     /// Not passed by before, whatever is left.
     least: Instant,
     looked: Instant,
@@ -442,7 +432,8 @@ impl EndWait {
             closer: None,
             itself: false,
             left: None,
-            least: deadline_after(now, exits().time.least()),
+            until: None,
+            least: deadline_after(now, LEAST),
             looked: now,
             say_at: deadline_after(now, SAY_AFTER),
         }
@@ -453,6 +444,17 @@ impl EndWait {
     pub fn limited(self) -> Self {
         Self {
             left: Some(exits().time.share()),
+            ..self
+        }
+    }
+
+    /// With the time [`at_exit_asks`] gives what it asked with others, if it
+    /// did; what has begun to close is waited for past it.
+    pub fn until(self, until: Option<Instant>) -> Self {
+        let least = until.map_or(self.least, |_| self.looked);
+        Self {
+            until,
+            least,
             ..self
         }
     }
@@ -485,7 +487,7 @@ impl EndWait {
             self.left.get_or_insert_with(|| exits.time.share());
         }
         let left = self.left.map(|left| {
-            (exits.time.together)
+            self.until
                 .map_or(left, |until| until.saturating_duration_since(now))
                 .max(self.least.saturating_duration_since(now))
         });
@@ -495,7 +497,6 @@ impl EndWait {
             crate::stderr_println!("exit: {} has not ended, not waiting for it", self.what);
             return None;
         }
-        let together = exits.time.together.is_some();
         // What it takes before the way out is not the others'.
         let others = match (on_way_out, left) {
             (true, Some(left)) => exits.time.unused().saturating_sub(left).max(TOGETHER),
@@ -508,7 +509,7 @@ impl EndWait {
             if let (false, Some(left)) = (closes, left) {
                 let what = &self.what;
                 let [left, others] = [left, others].map(|time| time.as_millis().div_ceil(1000));
-                if together {
+                if self.until.is_some() {
                     crate::stderr_println!(
                         "exit: waiting for {what} and all other calls, {left} s at most"
                     );
@@ -597,6 +598,7 @@ pub fn run_main<F: Future>(runtime: tokio::runtime::Runtime, main: F) -> F::Outp
             let share = exits().time.share().max(LEAST);
             let asked = Instant::now();
             runtime.shutdown_timeout(share);
+            exits().time.count(asked, Instant::now());
             if asked.elapsed() >= share {
                 crate::stderr_println!(
                     "exit: a call on the runtime has not ended, not waiting for it"
@@ -633,16 +635,18 @@ where
 }
 
 /// [`at_exit`] for what is asked to end and then ends on its own: `ask` asks,
-/// and what it returns waits. Once a call is stuck, or little time is left, all
-/// that are left are asked before the first is waited for.
+/// and what it returns waits, with [`EndWait::until`] what it is given. Once a
+/// call is stuck, or little time is left, all that are left are asked before the
+/// first is waited for, and the callbacks of [`at_exit`] between them run
+/// meanwhile.
 pub fn at_exit_asks<F, W>(name: impl Into<String>, ask: F)
 where
     F: FnOnce() -> W + Send + 'static,
-    W: FnOnce() + Send + 'static,
+    W: FnOnce(Option<Instant>) + Send + 'static,
 {
     register(
         name.into(),
-        Func::Asks(Box::new(move || Box::new(ask()) as Callback)),
+        Func::Asks(Box::new(move || Box::new(ask()) as Wait)),
     );
 }
 
@@ -690,19 +694,19 @@ pub fn call_at_exits() {
             }
             Func::Asks(ask) => ask,
         };
-        let mut wait = None;
+        let (mut wait, mut until) = (None, None);
         run_isolated(&facility, || wait = Some(ask()));
         asked.extend(wait.map(|wait| (facility, wait)));
         if exits().time.is_short() {
             if nodes.iter().any(|node| matches!(node.func, Func::Asks(_))) {
                 continue;
             }
-            exits().time.all_are_asked();
+            let left = exits().time.unused().max(TOGETHER);
+            until = Some(deadline_after(Instant::now(), left));
         }
         for (facility, wait) in asked.drain(..) {
-            run_isolated(&facility, wait);
+            run_isolated(&facility, || wait(until));
         }
-        exits().time.together = None;
     }
     let begun = exits().begun;
     drop(wait_while(|exits| exits.closes_elsewhere(begun)));
@@ -1017,17 +1021,20 @@ mod tests {
         assert!(!exits.time.is_short());
     }
 
-    /// Registers what says when it is asked and ends `after` that; true once it
-    /// has been waited for until it ended.
+    /// Registers what says when it is asked and ends `after` that; says so, and
+    /// is true, once it has been waited for until it ended.
     fn ends_when_asked(name: &'static str, after: Duration, says: &Says) -> Arc<AtomicBool> {
         let ended = Arc::new(AtomicBool::new(false));
         let (end, says) = (ended.clone(), says.clone());
         at_exit_asks(name, move || {
             says.lock().unwrap().push(name);
             let returns_at = deadline_after(Instant::now(), after);
-            move || {
-                let ends = EndWait::new(name).wait(|_| Instant::now() >= returns_at);
-                end.store(ends, Ordering::Relaxed);
+            move |until| {
+                let wait = EndWait::new(name).until(until);
+                if wait.wait(|_| Instant::now() >= returns_at) {
+                    says.lock().unwrap().push("ended");
+                    end.store(true, Ordering::Relaxed);
+                }
             }
         });
         ended
@@ -1048,6 +1055,16 @@ mod tests {
             .map(|_| ends_when_asked("one more", forever, &says))
             .collect();
         let sink = says.clone();
+        // Another thread's callbacks leave these the time they have together.
+        at_exit_asks("others", || {
+            |_| {
+                let others = thread::spawn(|| {
+                    at_exit_asks("another's", || |_| {});
+                    call_at_exits();
+                });
+                others.join().unwrap();
+            }
+        });
         at_exit("files", move || sink.lock().unwrap().push("files"));
         ends_when_asked("stuck", forever, &says);
         let last = ends_when_asked("last", LEAST, &says);
@@ -1057,9 +1074,9 @@ mod tests {
 
         assert!(last.load(Ordering::Relaxed) && first.load(Ordering::Relaxed));
         assert!(stuck.iter().all(|ended| !ended.load(Ordering::Relaxed)));
-        let mut order = vec!["last", "stuck", "files"];
-        order.extend([("one more"); 40]);
-        order.push("first");
+        let mut order = vec!["last", "ended", "stuck", "files"];
+        order.extend(["one more"; 40]);
+        order.extend(["first", "ended"]);
         assert_eq!(*says.lock().unwrap(), order);
         let all = CALL_LIMIT..CALL_LIMIT + TOGETHER;
         assert!(all.contains(&took), "{took:?}");
@@ -1072,13 +1089,42 @@ mod tests {
             return;
         }
         let says = Says::default();
-        let first = ends_when_asked("first", TOGETHER / 2, &says);
+        ends_when_asked("first", LEAST, &says);
         exits().time.used = CALL_LIMIT - LEAST;
-        let last = ends_when_asked("last", TOGETHER / 2, &says);
-        let begun = Instant::now();
+        ends_when_asked("last", LEAST, &says);
         call_at_exits();
-        assert!(last.load(Ordering::Relaxed) && first.load(Ordering::Relaxed));
-        assert!(begun.elapsed() < TOGETHER);
+        assert_eq!(*says.lock().unwrap(), ["last", "first", "ended", "ended"]);
+    }
+
+    /// A driver that shuts down while all are waited for joins its own thread.
+    #[test]
+    fn a_wait_inside_a_closing_has_its_own_time() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (joined, has_joined) = std::sync::mpsc::channel();
+        at_exit_asks("a port", move || {
+            let closer = Closer::new("a port");
+            let closing = closer.clone();
+            let (begun, has_begun) = std::sync::mpsc::channel();
+            let port = thread::spawn(move || {
+                let _closing = closing.begin();
+                begun.send(()).unwrap();
+                // not-a-wait: by then the time all have together is over
+                thread::sleep(TOGETHER + 2 * LEAST);
+                let mut looks = 0;
+                let ends = EndWait::new("its thread").wait(|_| {
+                    looks += 1;
+                    looks > 1
+                });
+                joined.send(ends).unwrap();
+            });
+            has_begun.recv().unwrap();
+            move |until| assert!(closer.end_wait().until(until).wait(|_| port.is_finished()))
+        });
+        exits().time.used = CALL_LIMIT;
+        call_at_exits();
+        assert_eq!(has_joined.try_recv(), Ok(true));
     }
 
     /// Closing by the time this returns; true once closed.
@@ -1135,6 +1181,8 @@ mod tests {
         });
         assert!(closed.load(Ordering::Relaxed));
         assert!(begun.elapsed() < 2 * CALL_LIMIT);
+        // An exit another thread begins meanwhile has what the call has left.
+        assert!(exits().time.unused() <= CALL_LIMIT / 4);
     }
 
     #[test]

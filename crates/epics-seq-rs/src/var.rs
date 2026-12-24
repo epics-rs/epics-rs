@@ -1522,13 +1522,13 @@ mod tests {
         }
     }
 
-    fn within_10_s(f: impl FnOnce() + Send + 'static) {
+    fn within_budget(f: impl FnOnce() + Send + 'static) {
         let (done, ended) = std::sync::mpsc::channel();
         let t = std::thread::spawn(move || {
             f();
             let _ = done.send(());
         });
-        let r = ended.recv_timeout(std::time::Duration::from_secs(10));
+        let r = ended.recv_timeout(fact_budget::FACT_BUDGET);
         assert_ne!(
             r,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout),
@@ -1539,7 +1539,7 @@ mod tests {
 
     #[test]
     fn a_union_pointer_member_points_into_its_own_struct() {
-        within_10_s(|| {
+        within_budget(|| {
             let n = SeqVar::new(node());
             let u = n.field(|v| &mut v.u);
             let p = u.view(UnionBytes::get::<Ptr<i32>>, UnionBytes::set);
@@ -1555,7 +1555,7 @@ mod tests {
 
     #[test]
     fn a_member_pointer_gives_its_address_under_the_struct_s_lock() {
-        within_10_s(|| {
+        within_budget(|| {
             let n = SeqVar::new([node(), node()]);
             let el = n.at(1);
             let x = el.field(|v| &mut v.x);

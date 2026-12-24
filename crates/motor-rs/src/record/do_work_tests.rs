@@ -2505,6 +2505,21 @@ fn a_put_refused_after_a_pause_in_the_delay_leaves_the_target_that_waits() {
     }
 }
 
+/// C 1927-1933: SPMG Move wipes MIP, and with it a jog put behind the home.
+#[test]
+fn a_home_behind_a_move_goes_first_whatever_jog_and_mode_come_after_it() {
+    let mut axis = Axis::to_five();
+    axis.put("HOMF", EpicsValue::Short(1));
+    assert_eq!(axis.pass(), [Stop]);
+    axis.put("JOGF", EpicsValue::Short(1));
+    assert_eq!(axis.pass(), []);
+    for mode in [SpmgMode::MOVE, SpmgMode::GO] {
+        axis.put("SPMG", EpicsValue::Short(mode.0));
+        axis.pass();
+    }
+    assert_eq!(axis.stopped(2.0), [Home]);
+}
+
 #[test]
 fn go_does_not_try_again_what_a_stop_gave_up() {
     for (field, value) in [("STOP", 1), ("SPMG", STOP)] {

@@ -625,25 +625,19 @@ pub(crate) fn trace_write_int32(
 }
 
 /// Base state for asynNDArrayDriver (file handling, attribute mgmt, pool).
-/// The CA monitor tasks feeding the current `EPICS_PV` attribute set.
+/// The CA monitors feeding the current `EPICS_PV` attribute set, begun or
+/// still waiting for the IOC's CA context.
 ///
-/// Dropping this aborts every task it holds, and the only way to install a new
-/// set is to overwrite the field, so a monitor cannot outlive the attribute
+/// Dropping one ends it, and the only way to install a new set is to
+/// overwrite the field, so a monitor cannot outlive the attribute
 /// whose [`crate::attributes::LiveValueCell`] it writes into. Every path that
 /// replaces the attribute list -- a fresh `NDAttributesFile`, a file that
 /// cannot be opened, XML that does not parse -- goes through
 /// `NDArrayDriverBase::clear_attributes`, which replaces both together.
 #[cfg(feature = "ioc")]
 #[derive(Default)]
-pub struct CaMonitorSet(Vec<epics_base_rs::runtime::task::TaskHandle<()>>);
-
-#[cfg(feature = "ioc")]
-impl Drop for CaMonitorSet {
-    fn drop(&mut self) {
-        for handle in &self.0 {
-            handle.abort();
-        }
-    }
+pub struct CaMonitorSet {
+    _monitors: Vec<epics_base_rs::server::database::DefaultServiceTask>,
 }
 
 /// The `NDAttributesFile` machinery of C++ `asynNDArrayDriver`: the attribute
@@ -698,35 +692,54 @@ impl DriverAttributes {
         }
     }
 
-    /// Replace the monitor set with one subscription per loaded `EPICS_PV`
-    /// attribute, and return the names left unfed.
+    /// Replace the monitor set with one monitor per loaded `EPICS_PV`
+    /// attribute, and return the names left without one. Those read ahead of
+    /// the IOC's CA context have one that waits for it.
     ///
     /// The assignment to `ca_monitors` is the finalizer: it drops the previous
-    /// set, and dropping aborts it, so re-reading the attributes file cannot
+    /// set, and dropping ends it, so re-reading the attributes file cannot
     /// leave a monitor writing into a cell nothing reads.
     #[cfg(feature = "ioc")]
-    fn feed_epics_pv_attributes(&mut self) -> Vec<String> {
-        let mut handles = Vec::new();
+    fn feed_epics_pv_attributes(&mut self, port_base: &PortDriverBase) -> Vec<String> {
+        use epics_base_rs::server::database::CaClientContext;
+        let no_service = CaClientContext::of_default_service().is_none();
+        let mut monitors = Vec::new();
+        let mut waiting = Vec::new();
         let mut unfed = Vec::new();
         for attr in self.list.iter() {
-            let Some(src) = attr.epics_pv_source() else {
+            let Some(src) = attr.epics_pv_source().cloned() else {
                 continue;
             };
-            match epics_base_rs::server::database::CaClientContext::of_default_service()
-                .and_then(|ctx| crate::attributes::spawn_ca_monitor(&ctx, src))
-            {
-                Some(handle) => handles.push(handle),
-                None => unfed.push(attr.name.clone()),
+            let Some(monitor) = CaClientContext::on_default_service(move |ctx| {
+                crate::attributes::spawn_ca_monitor(ctx, &src)
+            }) else {
+                unfed.push(attr.name.clone());
+                continue;
+            };
+            if no_service {
+                waiting.push(attr.name.as_str());
             }
+            monitors.push(monitor);
         }
-        self.ca_monitors = CaMonitorSet(handles);
+        self.ca_monitors = CaMonitorSet {
+            _monitors: monitors,
+        };
+        if !waiting.is_empty() {
+            port_base.trace_print(
+                TraceMask::ERROR,
+                format_args!(
+                    "readNDAttributesFile: EPICS_PV attribute(s) {} are undefined until iocInit\n",
+                    waiting.join(", ")
+                ),
+            );
+        }
         unfed
     }
 
     /// Without the `ioc` feature there is no CA context to build a feeder
     /// from, so every `EPICS_PV` attribute is unfed.
     #[cfg(not(feature = "ioc"))]
-    fn feed_epics_pv_attributes(&mut self) -> Vec<String> {
+    fn feed_epics_pv_attributes(&mut self, _: &PortDriverBase) -> Vec<String> {
         self.list
             .iter()
             .filter(|a| matches!(a.source, NDAttrSource::EpicsPV(_)))
@@ -767,27 +780,17 @@ impl DriverAttributes {
     /// An `EPICS_PV` attribute gets a monitor on the CA context C++
     /// `PVAttribute` creates (`PVAttribute.cpp:47-51`): that of the database
     /// an IOC's `dbCaLinkInit` installed as the default service, so names the
-    /// IOC serves resolve in-process and the rest over CA. A file read before
-    /// any `dbCaLinkInit`, or outside an IOC, has no feeder, so such an
-    /// attribute evaluates `Undefined` until the file is read again and is
-    /// dropped by every file writer — that case keeps a non-OK code rather
-    /// than letting the operator see "Attributes file OK". The rest of the
-    /// file is still loaded, because `PARAM`, `FUNCTION` and `CONST`
-    /// attributes are fed and work; only the status tells the truth about the
-    /// ones that are not. `NDAttributesStatus` is an mbbi with exactly four
-    /// states (NDArrayBase.template:805-822), so `XML_SYNTAX_ERROR` is the
-    /// nearest of C's codes rather than an accurate one.
+    /// IOC serves resolve in-process and the rest over CA. For a file read
+    /// ahead of `iocInit` the monitor waits for it: as in C the file is OK
+    /// and the attribute undefined till then, and a trace line names it.
     ///
-    /// It is the nearest even though C's own vocabulary has a code for "no
-    /// attribute set is in effect": `NDAttributesFileNotFound` is what the
-    /// constructor seeds (C `asynNDArrayDriver.cpp:997`) and what an IOC that
-    /// never loads a file keeps. That is exactly why this case cannot borrow it
-    /// — code 1 is now the value every port carries before anything is loaded,
-    /// so reusing it here would make a file whose `PARAM`/`FUNCTION`/`CONST`
-    /// attributes are live and working indistinguishable from a port that
-    /// loaded nothing at
-    /// all. `write_octet` discards this `Err`, so the mbbi is the operator's
-    /// only signal that the `EPICS_PV` half is dead.
+    /// An attribute nothing can feed, any `EPICS_PV` without the `ioc`
+    /// feature, keeps a non-OK code though the rest of the file is loaded and
+    /// works: `write_octet` discards the `Err`, so the mbbi
+    /// `NDAttributesStatus` is the operator's only signal.
+    /// `XML_SYNTAX_ERROR` is the nearest of its four states
+    /// (NDArrayBase.template:805-822); `NDAttributesFileNotFound` is what a
+    /// port that loaded nothing keeps (C `asynNDArrayDriver.cpp:997`).
     ///
     /// C `readNDAttributesFile`, from the driver or from the `NDAttributesFile`
     /// / `NDAttributesMacros` write rule. The base alone cannot reach the
@@ -892,7 +895,7 @@ impl DriverAttributes {
         }
         // The EPICS_PV attributes kept before a bad one are live in C too: the
         // PVAttribute constructor connects its channel.
-        let unfed = self.feed_epics_pv_attributes();
+        let unfed = self.feed_epics_pv_attributes(port_base);
         match parsed {
             Ok(()) if unfed.is_empty() => {
                 port_base.set_int32_param(params.attributes_status, 0, ATTR_STATUS_OK)?;
@@ -3325,9 +3328,15 @@ pub(crate) mod tests {
         drv.port_base
             .set_string_param(drv.params.attributes_file, 0, xml)
             .unwrap();
-        // The EPICS_PV attribute parses and is kept, but nothing can feed it,
-        // so the file does not load clean — see the status assertion below.
-        assert!(drv.read_nd_attributes_file().is_err());
+        // Without the `ioc` feature nothing can feed the EPICS_PV attribute:
+        // it is kept, but the file does not load clean.
+        let status = if cfg!(feature = "ioc") {
+            ATTR_STATUS_OK
+        } else {
+            ATTR_STATUS_XML_SYNTAX_ERROR
+        };
+        let loaded = drv.read_nd_attributes_file().is_ok();
+        assert_eq!(loaded, status == ATTR_STATUS_OK);
 
         assert_eq!(drv.attributes().len(), 3);
         let attributes = drv.attributes();
@@ -3345,7 +3354,7 @@ pub(crate) mod tests {
             drv.port_base
                 .get_int32_param(drv.params.attributes_status, 0)
                 .unwrap(),
-            ATTR_STATUS_XML_SYNTAX_ERROR
+            status
         );
     }
 
@@ -3724,11 +3733,11 @@ pub(crate) mod tests {
         assert!(drv.attributes().get("A").is_some());
     }
 
+    #[cfg(not(feature = "ioc"))]
     #[test]
     fn test_epics_pv_attribute_is_not_reported_ok() {
-        // An EPICS_PV attribute evaluates Undefined for the life of the IOC
-        // (no CA feeder exists), so NDAttributesStatus must not read
-        // "Attributes file OK" — that is what made the gap invisible.
+        // Without the `ioc` feature an EPICS_PV attribute evaluates Undefined
+        // for good, so NDAttributesStatus must not read "Attributes file OK".
         let mut drv = NDArrayDriverBase::new(
             "TEST",
             1,
@@ -3834,15 +3843,13 @@ pub(crate) mod tests {
                     ),
                 )
                 .unwrap();
-            // Accepted by the dbrtype table; still refused for having no
-            // feeder, which is the other half of this finding.
-            assert!(
-                !drv.read_nd_attributes_file()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("dbrType"),
-                "{name}"
-            );
+            // Accepted by the dbrtype table; without the `ioc` feature still
+            // refused, for having no feeder.
+            let refused = drv.read_nd_attributes_file().err();
+            assert_eq!(refused.is_none(), cfg!(feature = "ioc"), "{name}");
+            if let Some(refused) = refused {
+                assert!(!refused.to_string().contains("dbrType"), "{name}");
+            }
             assert_eq!(drv.attributes().len(), 1, "{name}");
         }
     }

@@ -29,9 +29,10 @@ mod subroutine_context;
 pub use crate::server::record::OwnRecord;
 pub use ca_client::{
     AnswerCallback, Answered, CaClientContext, CaClientService, ClientChannel, ClientFuture,
-    ClientSubscription, Connect, Connection, EvDisallow, GetSlot, InProcessChannel,
-    InProcessEvents, InProcessOrderedSubscription, InProcessSubscription, IssuedGet, NetworkCalls,
-    Ordered, OrderedReads, OrderedSubscription, PutCompletion, on_client_callback_thread,
+    ClientSubscription, Connect, Connection, DefaultServiceTask, EvDisallow, GetSlot,
+    InProcessChannel, InProcessEvents, InProcessOrderedSubscription, InProcessSubscription,
+    IssuedGet, NetworkCalls, Ordered, OrderedReads, OrderedSubscription, PutCompletion,
+    on_client_callback_thread,
 };
 pub use ca_link::CA_LINK_EVENT_MASK;
 pub use ca_link_core::{CaLinkGet, LinkEventStore, LinkStamp, LinkString};
@@ -2446,6 +2447,12 @@ impl PvDatabase {
         for lset in building.take().into_iter().flatten() {
             lset.ioc_built();
         }
+        drop(building);
+        Self::start_on_default_service();
+    }
+
+    fn is_building(&self) -> bool {
+        self.inner.building.lock().unwrap().is_some()
     }
 
     /// Look up the lset for `scheme`, if any.

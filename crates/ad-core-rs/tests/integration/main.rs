@@ -19,6 +19,7 @@ mod epics_pv_attribute_monitor_mask;
 mod epics_pv_attribute_native_types;
 mod epics_pv_attribute_trace;
 mod epics_pv_attribute_wire_type;
+mod epics_pv_attributes_ahead_of_ioc_init;
 mod epics_pv_attributes_are_fed;
 mod ioc_ca_context;
 mod nd_codec_settings_saves_c_set;

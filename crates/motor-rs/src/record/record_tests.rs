@@ -2930,18 +2930,12 @@ fn test_stup_put_rejects_non_on_and_busy_retrigger() {
     rec.set_device_state(state.clone());
     anchor(&mut rec, &state);
 
-    rec.put_field("STUP", EpicsValue::Short(2)).unwrap();
+    rec.put_field("STUP", EpicsValue::Short(2)).unwrap_err();
     assert_eq!(rec.stat.stup, 0, "BUSY write forced to OFF");
-    // The write pass itself is a NOTHING_DONE pass that dispatches
-    // nothing, so C's implicit GET_INFO (2546-2560) fires on it: STUP
-    // goes BUSY and a refresh is requested even though the put was
-    // forced to OFF — the protocol is triggered by the pass, not by
-    // the written value.
+    // The next pass dispatches nothing, so C's implicit GET_INFO
+    // (2546-2560) fires on it and STUP goes BUSY.
     let effects = rec.do_process();
-    assert!(
-        sends_get_info(&effects),
-        "implicit GET_INFO fires on the no-op put pass"
-    );
+    assert!(sends_get_info(&effects), "implicit GET_INFO");
     assert_eq!(rec.stat.stup, 2, "BUSY until the data callback");
     assert!(
         rec.put_field("STUP", EpicsValue::Short(1)).is_err(),

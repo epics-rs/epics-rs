@@ -377,6 +377,35 @@ async fn cnen_streams(steps: &[&str]) -> Vec<String> {
     got
 }
 
+/// special() STUP and NTMF (3084-3100) store the value they force, post it and
+/// return ERROR: `caput M1.NTMF 1` fails and `camonitor` prints 2 again.
+#[tokio::test]
+async fn a_put_that_special_forces_back_fails_and_posts_what_it_stored() {
+    let fx = MotorFixture::new(|_| {}).await;
+    let mut readers = [("STUP", DbFieldType::Enum), ("NTMF", DbFieldType::UShort)]
+        .map(|(field, ty)| (field, fx.subscribe(field, 1, ty, EventMask::VALUE)));
+    for (field, value, taken, posts) in [
+        ("STUP", 2.0, false, &[0.0][..]),
+        ("STUP", 0.0, false, &[0.0]),
+        ("NTMF", 5.0, true, &[5.0]),
+        ("NTMF", 2.0, true, &[2.0]),
+        ("NTMF", 1.0, false, &[2.0]),
+        ("NTMF", 0.0, false, &[2.0]),
+    ] {
+        let put = fx
+            .db
+            .put_record_field_from_ca_no_notify("M1", field, EpicsValue::Double(value))
+            .await;
+        assert_eq!(put.is_ok(), taken, "{field} {value}: {put:?}");
+        let (_, rx) = readers.iter_mut().find(|(f, _)| *f == field).unwrap();
+        let mut got = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            got.push(e.value().as_value().unwrap().to_f64().unwrap());
+        }
+        assert_eq!(got, posts, "{field} {value}");
+    }
+}
+
 /// `caput M1.JVEL 1; M1.JOGF 1; M1.JOGF 0`, the jog's stop, then
 /// `caput M1.MRES 0.002` and its LOAD_POS: special JOGF (3042-3047) and the
 /// jog-stop request (2153) change MIP without a MARK, so only the dispatch,

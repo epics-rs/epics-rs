@@ -1185,20 +1185,6 @@ impl Record for MotorRecord {
         Some((ix, post.mask, post.value))
     }
 
-    /// C `special()` STUP after-write (motorRecord.cc:3084-3090): a STUP put
-    /// of any value other than ON is clamped to OFF and returns ERROR, which
-    /// suppresses the pp(TRUE) reprocess — only a `STUP == ON` put runs the
-    /// status-update process. `field_access` has already clamped `stup` to 0
-    /// for any non-ON put by the time this gate runs, so the post-clamp value
-    /// is the deterministic discriminator. Every other pp(TRUE) field
-    /// reprocesses normally (default membership test).
-    fn processes_after_put(&self, field: &str, pp: bool) -> bool {
-        if field.eq_ignore_ascii_case("STUP") {
-            return self.stat.stup == 1;
-        }
-        pp
-    }
-
     /// C never derives the motor's UDF from VAL. `motorRecord.cc` touches
     /// `udf` in exactly three places: init_record (677-681, CONSTANT .dol →
     /// FALSE), the closed-loop DOL collection (1994-2005, DB_LINK read
@@ -1364,32 +1350,6 @@ mod tests {
         // C motorRecord.cc:1509-1510: DMOV is the only FLNK gate.
         rec.stat.dmov = 0;
         assert!(!rec.should_fire_forward_link());
-    }
-
-    // C special() STUP after-write (motorRecord.cc:3084-3090): only a
-    // STUP==ON put runs the pp(TRUE) reprocess; any other value is clamped to
-    // OFF and C returns ERROR so the record does not process. R24. Fresh
-    // records per case so the STUP-in-flight before-write veto (stup != OFF)
-    // does not reject the second put.
-    #[test]
-    fn test_stup_processes_after_put_only_when_on() {
-        // STUP == ON -> reprocess.
-        let mut on = MotorRecord::new();
-        on.init_record(1).unwrap();
-        on.put_field("STUP", EpicsValue::Short(1)).unwrap();
-        assert_eq!(on.stat.stup, 1);
-        assert!(on.processes_after_put("STUP", true));
-
-        // STUP == BUSY -> clamped to OFF, no reprocess (C return ERROR).
-        let mut off = MotorRecord::new();
-        off.init_record(1).unwrap();
-        off.put_field("STUP", EpicsValue::Short(2)).unwrap();
-        assert_eq!(off.stat.stup, 0);
-        assert!(!off.processes_after_put("STUP", true));
-
-        // Every other field takes the declared pp bit.
-        assert!(off.processes_after_put("VAL", true));
-        assert!(!off.processes_after_put("VELO", false));
     }
 
     // C motorRecord.cc:1495 — every process pass fires the RLNK readback

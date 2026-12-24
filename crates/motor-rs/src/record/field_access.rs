@@ -1,5 +1,7 @@
 use epics_base_rs::error::{CaError, CaResult};
+use epics_base_rs::server::device_support::DevicePost;
 use epics_base_rs::server::recgbl::{rec_gbl_get_alarm_double, rec_gbl_get_graphic_double};
+use epics_base_rs::server::record::EventMask;
 use epics_base_rs::types::{DbFieldType, EpicsValue, PvString};
 
 use crate::coordinate;
@@ -798,13 +800,14 @@ pub(crate) fn motor_put_field(
                     ));
                 }
                 // C special() after-write (3084-3090): any value other
-                // than ON is forced back to OFF and does not trigger the
-                // protocol.
-                rec.stat.stup = if v == 1 { 1 } else { 0 };
-                // C 3087-3088 posts the forced OFF.
+                // than ON is forced back to OFF, posted and answered with
+                // ERROR.
                 if v != 1 {
+                    rec.stat.stup = 0;
                     rec.internal.put_posted |= m::PUT_STUP;
+                    return Err(refused(name, "only On can be put"));
                 }
+                rec.stat.stup = 1;
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -855,10 +858,20 @@ pub(crate) fn motor_put_field(
         },
         "NTMF" => match value {
             EpicsValue::UShort(v) => {
-                // C motorRecord.cc:3093-3100: integer compare, minimum 2.
+                // C motorRecord.cc:3093-3100: integer compare, minimum 2,
+                // which is stored, posted and answered with ERROR.
                 // The DBF_USHORT field already truncated any fractional CA
                 // put before special() runs.
-                rec.timing.ntmf = if v < 2 { 2 } else { v };
+                if v < 2 {
+                    rec.timing.ntmf = 2;
+                    rec.internal.put_post_values.push_back(DevicePost {
+                        field: "NTMF",
+                        mask: EventMask::VALUE | EventMask::LOG,
+                        value: EpicsValue::UShort(2),
+                    });
+                    return Err(refused(name, "less than 2"));
+                }
+                rec.timing.ntmf = v;
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),

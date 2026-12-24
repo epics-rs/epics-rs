@@ -188,12 +188,14 @@ impl SscanRecord {
     /// it resolves, the PV is read by `dbGet` and the search callback runs
     /// now, with no link.
     fn lookup_local(&mut self, own: OwnFrame<'_>, i: usize) -> bool {
-        let nelem = self
-            .handle
-            .as_ref()
-            .and_then(|h| h.name_to_addr(self.pvn[i].as_bytes()));
-        self.lpvt[i].local = nelem.map(|n| n as usize);
-        if nelem.is_none() {
+        self.lpvt[i].local = self.handle.as_ref().and_then(|h| {
+            let name = self.pvn[i].as_bytes();
+            Some(LocalPv {
+                no_elements: h.name_to_addr(name)? as usize,
+                addr: h.db_get_addr(name),
+            })
+        });
+        if self.lpvt[i].local.is_none() {
             return false;
         }
         // C defect, not copied: C `lookupPV` leaves the link of an earlier
@@ -206,6 +208,21 @@ impl SscanRecord {
     }
 
     /// C `dbGet(puserPvt->pAddr, ty, .., &nRequest = n)` on local link `li`.
+    pub(crate) fn db_get_value(
+        &mut self,
+        own: OwnFrame<'_>,
+        li: usize,
+        ty: DbFieldType,
+        n: usize,
+    ) -> Option<EpicsValue> {
+        // Out of the record, which the read borrows.
+        let mut local = self.lpvt[li].local.take()?;
+        let value = local.addr.get(ty, n, Some(own.of(self)));
+        self.lpvt[li].local = Some(local);
+        value
+    }
+
+    /// [`Self::db_get_value`] with the field's metadata, C's `options`.
     pub(crate) fn db_get(
         &self,
         own: OwnFrame<'_>,
@@ -220,9 +237,10 @@ impl SscanRecord {
 
     /// `recDynLinkGetNelem`, or `pAddr->no_elements` for a local PV.
     fn nelem(&self, li: usize) -> usize {
-        self.lpvt[li]
-            .local
-            .unwrap_or_else(|| self.links[li].nelem().unwrap_or(1))
+        match &self.lpvt[li].local {
+            Some(pv) => pv.no_elements,
+            None => self.links[li].nelem().unwrap_or(1),
+        }
     }
 
     /// C `lookupPV`: open the link(s) of PV name `i`.

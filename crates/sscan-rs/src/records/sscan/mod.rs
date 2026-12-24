@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::background::{QueueCell, QueueTurns};
-use epics_base_rs::server::database::{AsyncDbHandle, RecordBand};
+use epics_base_rs::server::database::{AsyncDbHandle, DbGetAddr, RecordBand};
 use epics_base_rs::server::recgbl::simm::LinkFetch;
 use epics_base_rs::server::record::dbd_generated::DB_COMMON_FIELDS;
 use epics_base_rs::server::record::{
@@ -469,8 +469,15 @@ pub(crate) struct LinkPvt {
     pub connect_in_progress: bool,
     pub waiting_for_pos_mon: bool,
     /// A read-back or detector PV of this database (C `dbAddrNv == 0` on a
-    /// link not `useDynLinkAlways`), read by `dbGet`: `pAddr->no_elements`.
-    pub local: Option<usize>,
+    /// link not `useDynLinkAlways`), read by `dbGet`.
+    pub local: Option<LocalPv>,
+}
+
+/// C `puserPvt->pAddr`.
+#[derive(Clone)]
+pub(crate) struct LocalPv {
+    pub no_elements: usize,
+    pub addr: DbGetAddr,
 }
 
 /// What a link's `recDynLink` calls back into, C's callback functions.

@@ -9,6 +9,7 @@ use std::time::Duration;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::record::{DbLinkType, DevSup, Dset};
+use epics_base_rs::server::records::longout::LongoutRecord;
 use epics_base_rs::types::EpicsValue;
 use fact_budget::FACT_BUDGET;
 use scaler_rs::MAX_SCALER_CHANNELS;
@@ -48,7 +49,7 @@ async fn put(db: &PvDatabase, record: &str, value: EpicsValue) {
         .unwrap();
 }
 
-// RTEMS-EXEC-MODEL-ALLOW(10): checked, not waived — ran and passed on the exec
+// RTEMS-EXEC-MODEL-ALLOW(11): checked, not waived — ran and passed on the exec
 // backend (`EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p scaler-rs
 // --test integration soft_port_inputs::`). No CA server is built; the reactor
 // comes from `#[tokio::test]`, which the backend does not remove.
@@ -83,6 +84,26 @@ async fn a_change_inside_mdel_is_counted() {
         put(&db, "IN4", EpicsValue::Long(v)).await;
         assert_eq!(count(&ports, 3), v as u32);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_input_replaced_between_two_reads_is_read_anew() {
+    let (ports, db) = port().await;
+    put(&db, "IN3", EpicsValue::Double(5.0)).await;
+    let driver = ports.device_support("P").unwrap().driver();
+    let mut counts = [0u32; MAX_SCALER_CHANNELS];
+    let mut read = || {
+        driver.lock().unwrap().read(&mut counts).unwrap();
+        counts[2]
+    };
+    assert_eq!(read(), 5);
+    db.remove_record("IN3").await;
+    // C's `dbGetField` that fails leaves `counts[i]`.
+    assert_eq!(read(), 5);
+    db.add_record("IN3", Box::new(LongoutRecord::new(8)))
+        .await
+        .unwrap();
+    assert_eq!(read(), 8);
 }
 
 static ASYN_SCALER: DevSup = DevSup {

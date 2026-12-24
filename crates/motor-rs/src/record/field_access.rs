@@ -1691,8 +1691,8 @@ struct Rescale {
 
 /// The rescale of an MRES or UREV put to `mres` and `urev`, or None when
 /// it leaves no step, a speed that is not finite, or a dial or user limit
-/// that is not finite where its raw limit is: an open limit stays open.
-/// A C defect not copied: velcheckB stores |UREV|·S and RHLM·MRES
+/// that is not finite where the present dial limit is: an open limit stays
+/// open. A C defect not copied: velcheckB stores |UREV|·S and RHLM·MRES
 /// unchecked, so on motorSim (VELO 1, DHLM 100 at MRES 0.001) UREV 1e308
 /// makes VELO and DHLM infinite, MRES 1e305 DHLM, and MRES 1e303 at OFF
 /// 1e308 HLM, after which a VAL put of 1 drives DVAL to -1e308.
@@ -1709,10 +1709,15 @@ fn rescale(rec: &MotorRecord, mres: f64, urev: f64) -> Option<Rescale> {
     // "MRES < 0 swaps DHLM DLLM"), leaving the raw registers
     // untouched. Raw is always populated here: init seeds it and
     // every runtime dial/user limit put maintains it.
-    let limits = [rec.limits.rllm, rec.limits.rhlm].map(|raw| {
+    let (low, high) = if rec.conv.mres > 0.0 {
+        (rec.limits.dllm, rec.limits.dhlm)
+    } else {
+        (rec.limits.dhlm, rec.limits.dllm)
+    };
+    let limits = [(rec.limits.rllm, low), (rec.limits.rhlm, high)].map(|(raw, present)| {
         let dial = raw * mres;
         let user = coordinate::dial_to_user(dial, rec.conv.dir, rec.pos.off);
-        (user.is_finite() || raw.is_infinite()).then_some(dial)
+        (user.is_finite() || present.is_infinite()).then_some(dial)
     });
     let [Some(low), Some(high)] = limits else {
         return None;

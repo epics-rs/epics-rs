@@ -8815,6 +8815,38 @@ fn a_resolution_put_that_overflows_the_closed_limit_is_refused() {
     );
 }
 
+/// A raw limit is infinite too where DHLM / MRES overflowed: that limit is
+/// closed, and a put that would open it is refused.
+#[test]
+fn a_resolution_put_opens_no_limit_whose_raw_limit_overflowed() {
+    for mres in [0.01, -0.01] {
+        for (dhlm, dllm) in [(1e307, -50.0), (50.0, -1e307)] {
+            for (field, v) in [("MRES", 0.02), ("MRES", -0.02), ("UREV", 4.0)] {
+                let mut rec = MotorRecord::new();
+                for (f, load) in [("MRES", mres), ("DHLM", dhlm), ("DLLM", dllm)] {
+                    rec.put_field(f, EpicsValue::Double(load)).unwrap();
+                }
+                rec.init_record(0).unwrap();
+                rec.init_record(1).unwrap();
+                rec.set_dial_limit(true);
+                rec.set_dial_limit(false);
+                let case = format!("MRES {mres} DHLM {dhlm} DLLM {dllm}: {field} {v}");
+                assert!(
+                    rec.limits.rhlm.is_infinite() != rec.limits.rllm.is_infinite(),
+                    "{case}"
+                );
+                rec.put_field(field, EpicsValue::Double(v)).unwrap_err();
+                let l = &rec.limits;
+                assert_eq!(
+                    (rec.conv.mres, l.dhlm, l.dllm),
+                    (mres, dhlm, dllm),
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
 const SETTINGS: [&str; 14] = [
     "HLM", "LLM", "DHLM", "DLLM", "RHLM", "RLLM", "RDBD", "SPDB", "FRAC", "PCOF", "ICOF", "DCOF",
     "BDST", "DLY",

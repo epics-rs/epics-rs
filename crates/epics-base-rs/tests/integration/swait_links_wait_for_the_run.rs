@@ -668,3 +668,44 @@ record(calc, "KL:N") { field(CALC, "VAL+1") }
         .unwrap();
     assert_eq!(epics_base_rs::server::ioc_app::ioc_shutdown(), 0);
 }
+
+/// The process asked for in a start's ODLY wait is left out where SCAN has
+/// moved off I/O Intr meanwhile, and none of a later input's change is.
+#[epics_macros_rs::epics_test]
+async fn a_swait_made_passive_in_a_starts_odly_is_left_alone() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let db = r#"
+record(ao, "MP:A") { field(VAL, "1") }
+record(swait, "MP:W") {
+    field(SCAN, "I/O Intr") field(CALC, "A") field(ODLY, "0.2")
+    field(INAN, "MP:A") field(OUTN, "MP:N.A") field(FLNK, "MP:F")
+}
+record(calc, "MP:N") { field(CALC, "VAL+1") }
+record(calc, "MP:F") { field(CALC, "VAL+1") }
+record(ao, "MP:BY") { field(OUT, "MP:W.PROC") }
+record(swait, "MP:X") {
+    field(SCAN, "I/O Intr") field(CALC, "A") field(ODLY, "1")
+    field(INAN, "MP:A") field(OUTN, "MP:M.A")
+}
+record(calc, "MP:M") { field(CALC, "A") }
+"#;
+    started(56159, db, move |db| async move {
+        // The start's pass, from here on in its ODLY wait.
+        wait_for(&db, "MP:W", 1.0).await;
+        db.process_record("MP:BY").await.unwrap();
+        db.put_pv("MP:W.SCAN", EpicsValue::String("Passive".into()))
+            .await
+            .unwrap();
+        let ended = num(&db, "MP:F") != 0.0;
+        wait_for(&db, "MP:F", 1.0).await;
+        // On a slow machine the wait ends before that, or after the window.
+        let late = ended || num(&db, "MP:N") != 0.0;
+        change(&db, "MP:A", 2.0).await;
+        // MP:X writes the same change later than MP:W would.
+        wait_for(&db, "MP:M", 2.0).await;
+        assert!(late || num(&db, "MP:N") == 0.0, "MP:W has processed");
+    })
+    .await;
+}

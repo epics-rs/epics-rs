@@ -1377,7 +1377,7 @@ impl Record for SwaitRecord {
         self.delay_end = std::mem::take(&mut self.output_wait);
         if self.delay_end {
             let pass = self.input_pass.take();
-            self.withheld = self.exec_output(pass);
+            self.withheld = self.exec_output(pass) && self.io_intr;
             self.cached_should_output = self.pending_output;
             self.pending_output = false;
             // C `:801-805`: an input changed during the wait processes it again.

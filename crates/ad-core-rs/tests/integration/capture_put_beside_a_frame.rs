@@ -45,6 +45,7 @@ impl Hold {
 }
 
 pub(crate) struct Writer {
+    in_open: Arc<Hold>,
     in_write: Arc<Hold>,
     in_close: Arc<Hold>,
     opened: Arc<Mutex<Vec<i32>>>,
@@ -56,6 +57,7 @@ impl NDFileWriter for Writer {
             .to_str()
             .and_then(|p| p.rsplit('_').next()?.parse::<i32>().ok());
         self.opened.lock().extend(number);
+        self.in_open.pass();
         if p.to_string_lossy().contains("refused") {
             return Err(ADError::UnsupportedConversion("refused".into()));
         }
@@ -170,6 +172,7 @@ pub(crate) struct Port {
     publisher: Arc<ArrayPublisher>,
     pub(crate) ctrl: Arc<Mutex<FilePluginController<Writer>>>,
     pub(crate) in_frame: Arc<OnceLock<InFrame>>,
+    pub(crate) in_open: Arc<Hold>,
     pub(crate) in_write: Arc<Hold>,
     pub(crate) in_close: Arc<Hold>,
     /// The number at the end of each file name.
@@ -179,9 +182,11 @@ pub(crate) struct Port {
 
 impl Port {
     pub(crate) fn new(name: &str, blocking: bool) -> Self {
-        let [in_write, in_close, unposted] = std::array::from_fn(|_| Arc::<Hold>::default());
+        let [in_open, in_write, in_close, unposted] =
+            std::array::from_fn(|_| Arc::<Hold>::default());
         let opened = Arc::<Mutex<Vec<i32>>>::default();
         let ctrl = Arc::new(Mutex::new(FilePluginController::new(Writer {
+            in_open: Arc::clone(&in_open),
             in_write: Arc::clone(&in_write),
             in_close: Arc::clone(&in_close),
             opened: Arc::clone(&opened),
@@ -217,6 +222,7 @@ impl Port {
             ctrl,
             in_frame,
             in_write,
+            in_open,
             in_close,
             opened,
             unposted,

@@ -200,6 +200,85 @@ fn a_capture_started_during_a_puts_close_reads_as_it_runs() {
     }
 }
 
+/// Another port's work ends a capture whose start is still at its open, or
+/// starts the next one: what came last stands, whether the open fails or not.
+#[test]
+fn a_start_overtaken_during_its_open_leaves_the_capture_alone() {
+    let other = Port::new("FPO_OTHER", false);
+    for op in ["capture", "write_mode", "restart"] {
+        for fails in [false, true] {
+            let what = format!("{op}, open fails {fails}");
+            let port = Arc::new(Port::new(&format!("FPO_{op}_{fails}"), false));
+            port.files(NDFileMode::Stream, false);
+            port.settled(port.frame());
+            let p = port.ctrl.lock().params;
+            let handle = port.plugin.port_runtime().port_handle().clone();
+            port.put_octet(p.file_name, if fails { "refused" } else { "first" });
+            let hold = port.in_open.arm();
+            let (start, open) = (handle.clone(), p.capture.unwrap());
+            let start = started(move || {
+                assert_eq!(start.write_int32_blocking(open, 0, 1).is_err(), fails);
+            });
+            hold.wait();
+            let serving = other.plugin.port_runtime().port_handle().clone();
+            let overtakes = started({
+                let port = Arc::clone(&port);
+                move || {
+                    let _serving = serving.serve();
+                    port.put_octet(p.file_name, "next");
+                    let (reason, value) = match op {
+                        "capture" => (p.capture, 0),
+                        "write_mode" => (p.write_mode, NDFileMode::Single as i32),
+                        _ => (p.capture, 1),
+                    };
+                    port.put(reason.unwrap(), value);
+                }
+            });
+            wait_for(&format!("{what}: its close"), || {
+                !port.ctrl.lock().file_base.is_open()
+            });
+            hold.wait();
+            ends(&start, &what);
+            ends(&overtakes, &what);
+            let c = port.ctrl.lock();
+            let state = (c.capture_active, c.file_base.is_open());
+            drop(c);
+            let runs = op == "restart";
+            assert_eq!(state, (runs, runs), "{what}");
+            assert_eq!(port.int(p.write_file), runs as i32, "{what}");
+            let [read, state] = port.readbacks();
+            assert_eq!(read, state, "{what}");
+        }
+    }
+}
+
+/// A start closes the file of the capture it ends before it opens its own:
+/// one that another port's work stops meanwhile opens none.
+#[test]
+fn a_start_stopped_during_its_close_opens_no_file() {
+    let other = Port::new("FPS_OTHER", false);
+    let port = Arc::new(Port::new("FPS", false));
+    port.files(NDFileMode::Stream, false);
+    port.settled(port.frame());
+    let p = port.ctrl.lock().params;
+    port.put(p.capture.unwrap(), 1);
+    let files = port.opened.lock().len();
+    let hold = port.in_close.arm();
+    let start = puts(&port, p.capture.unwrap(), 1);
+    hold.wait();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let _serving = other.plugin.port_runtime().port_handle().serve();
+            port.put(p.capture.unwrap(), 0);
+        });
+    });
+    hold.wait();
+    ends(&start, "the start");
+    assert!(!port.ctrl.lock().capture_active);
+    assert_eq!(port.opened.lock().len(), files);
+    port.assert_readbacks("stopped start");
+}
+
 /// A put that waits for the writer a frame has leaves the plugin's lock free:
 /// the port still takes what another port's work puts on it.
 #[test]

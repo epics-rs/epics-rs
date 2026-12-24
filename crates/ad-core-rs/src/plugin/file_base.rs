@@ -1423,9 +1423,9 @@ impl NDPluginFileBase {
         let Some(path) = Self::claim_stream(lock, array)? else {
             return Ok(());
         };
-        let num_capture = lock.base().num_capture;
+        let (num_capture, capture) = (lock.base().num_capture, lock.base().capture_id);
         let opened = lock.io(|w| open_stream_file(w, num_capture, &path, array));
-        if opened.is_err() {
+        if opened.is_err() && lock.base().capture_id == capture {
             lock.base().is_open = false;
         }
         opened
@@ -1847,6 +1847,7 @@ mod tests {
         writes: usize,
         closes: usize,
         multi: bool,
+        fail_open: bool,
         /// Make `close_file` fail, standing in for the ENOSPC / read-only-mount
         /// close that leaves a real writer unable to finalise.
         fail_close: bool,
@@ -1865,6 +1866,7 @@ mod tests {
                 writes: 0,
                 closes: 0,
                 multi,
+                fail_open: false,
                 fail_close: false,
                 fail_write: false,
                 fail_id: None,
@@ -1881,6 +1883,9 @@ mod tests {
             _array: &NDArray,
         ) -> ADResult<()> {
             self.opens.push(path.to_path_buf());
+            if self.fail_open {
+                return Err(ADError::UnsupportedConversion("no such path".into()));
+            }
             Ok(())
         }
         fn write_file(&mut self, array: &Arc<NDArray>) -> ADResult<()> {
@@ -2386,6 +2391,33 @@ mod tests {
             2,
             "the next frame opens a new stream file instead of appending to the stale handle"
         );
+    }
+
+    /// The next capture has claimed its own file by the time the open of the
+    /// last one is back with the port lock.
+    #[test]
+    fn an_overtaken_open_that_fails_leaves_the_next_captures_file_open() {
+        struct Overtaken<'a>(InPlace<'a>);
+        impl FileIo for Overtaken<'_> {
+            fn base(&mut self) -> &mut NDPluginFileBase {
+                self.0.base()
+            }
+            fn io<R>(&mut self, f: impl FnOnce(&mut dyn NDFileWriter) -> R) -> R {
+                let opened = self.0.io(f);
+                let base = self.base();
+                base.claim_close();
+                base.begin_capture();
+                base.is_open = true;
+                opened
+            }
+        }
+        let mut fb = NDPluginFileBase::new();
+        fb.set_mode(NDFileMode::Stream);
+        let mut writer = MockWriter::new(true);
+        writer.fail_open = true;
+        let mut lock = Overtaken(InPlace::new(&mut fb, &mut writer));
+        assert!(NDPluginFileBase::open_stream_io(&mut lock, &make_array(1)).is_err());
+        assert!(fb.is_open());
     }
 
     /// D1, second exit path: the temp-to-final rename is the other `?` between

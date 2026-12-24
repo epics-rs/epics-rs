@@ -28,7 +28,7 @@
 
 use std::fmt;
 
-use crate::types::{DbFieldType, EpicsValue, PvString};
+use crate::types::{DbFieldType, EpicsValue, PvString, Scalar};
 
 /// `dbValueSize(DBR_STRING) - 1` (`dbConvertJSON.c:85-86`) — the yajl string
 /// callback truncates to this before writing the terminating NUL.
@@ -1346,25 +1346,13 @@ impl Token {
         }
     }
 
-    /// `Some` only for `dbcj_integer`'s tokens, so a whole-batch `collect()`
-    /// answers "is the `DBF_INT64` row enough", which keeps integers past
-    /// 2^53 exact instead of routing them through a double.
-    fn int(&self) -> Option<i64> {
+    /// The number in its own type; text never reaches a numeric target, whose
+    /// [`Context::string`] refuses it.
+    fn num(&self) -> Scalar {
         match self {
-            Token::Int(i) => Some(*i),
-            _ => None,
-        }
-    }
-
-    /// The `DBF_DOUBLE` row's source value.
-    fn real(&self) -> f64 {
-        match self {
-            Token::Int(i) => *i as f64,
-            Token::Double(d) => *d,
-            Token::Text(s) => match EpicsValue::String(s.clone()).convert_to(DbFieldType::Double) {
-                EpicsValue::Double(d) => d,
-                _ => f64::NAN,
-            },
+            Token::Int(i) => Scalar::Int(*i),
+            Token::Double(d) => Scalar::Float(*d),
+            Token::Text(s) => unreachable!("{s:?} in a numeric target"),
         }
     }
 }
@@ -1429,13 +1417,7 @@ pub fn db_put_convert_json(
             tokens.iter().map(Token::as_dbr_string).collect(),
         ));
     }
-    Ok(
-        match tokens.iter().map(Token::int).collect::<Option<Vec<_>>>() {
-            Some(ints) => EpicsValue::Int64Array(ints.into()),
-            None => EpicsValue::DoubleArray(tokens.iter().map(Token::real).collect()),
-        }
-        .into_type(target),
-    )
+    Ok(Scalar::gather(tokens.iter().map(Token::num), target))
 }
 
 /// C `dbLSConvertJSON` (`dbConvertJSON.c:191-236`) — what a CONSTANT link
@@ -1548,13 +1530,30 @@ mod tests {
         );
     }
 
-    /// An all-integer literal keeps C's `DBF_INT64` row, so a value past
-    /// 2^53 survives instead of being rounded through a double.
+    /// An integer token takes C's `DBF_INT64` row whatever stands beside it,
+    /// so a value past 2^53 survives and one past a `LONG` is cut, not
+    /// saturated. The values are softIoc's.
     #[test]
-    fn integers_past_two_to_the_53_stay_exact() {
+    fn an_integer_keeps_its_row_beside_a_double() {
+        let to = |j, t| db_put_convert_json(j, t, 4).unwrap();
         assert_eq!(
-            db_put_convert_json("[9007199254740993]", DbFieldType::Int64, 1).unwrap(),
+            to("[9007199254740993]", DbFieldType::Int64),
             EpicsValue::Int64Array(vec![9007199254740993].into())
+        );
+        assert_eq!(
+            to(
+                "[9007199254740993,9223372036854775807,1.5]",
+                DbFieldType::Int64
+            ),
+            EpicsValue::Int64Array(vec![9007199254740993, i64::MAX, 1].into())
+        );
+        assert_eq!(
+            to("[4294967297,1.5,5e9]", DbFieldType::Long),
+            EpicsValue::LongArray(vec![1, 1, i32::MIN].into())
+        );
+        assert_eq!(
+            to("[]", DbFieldType::Int64),
+            EpicsValue::Int64Array(vec![].into())
         );
     }
 

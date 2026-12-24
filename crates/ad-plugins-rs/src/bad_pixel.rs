@@ -226,10 +226,9 @@ impl BadPixelProcessor {
 
     fn load_file(path: &Path) -> Result<Vec<BadPixel>, String> {
         let json = named_file::open(path)
-            .and_then(named_file::read)
+            .and_then(named_file::read_text)
             .map_err(|e| e.to_string())?;
-        let json = std::str::from_utf8(&json).map_err(|e| e.to_string())?;
-        Self::load_from_json(json).map_err(|e| e.to_string())
+        Self::load_from_json(&json).map_err(|e| e.to_string())
     }
 
     /// Replace the bad pixel list.
@@ -540,6 +539,27 @@ mod tests {
             let loaded = BadPixelProcessor::load_file(path);
             assert_eq!(loaded, Err("not a regular file".into()), "{path:?}");
         });
+    }
+
+    #[test]
+    fn a_byte_order_mark_before_the_list_is_not_part_of_it() {
+        const JSON: &[u8] = br#"{"Bad pixels": [{"Pixel": [1, 2], "Set": 3}]}"#;
+        const MARK: &[u8] = b"\xEF\xBB\xBF";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.json");
+        for (name, parts, loads) in [
+            ("no mark", &[JSON][..], true),
+            ("mark", &[MARK, JSON], true),
+            ("mark alone", &[MARK], false),
+            ("two marks", &[MARK, MARK, JSON], false),
+            ("one byte of three", &[&MARK[..1], JSON], false),
+            ("two bytes of three", &[&MARK[..2], JSON], false),
+            ("mark inside", &[&JSON[..1], MARK, &JSON[1..]], false),
+        ] {
+            std::fs::write(&path, parts.concat()).unwrap();
+            let loaded = BadPixelProcessor::load_file(&path);
+            assert_eq!(loaded.ok(), loads.then(|| vec![set(1, 2, 3.0)]), "{name}");
+        }
     }
 
     use ad_core_rs::ndarray::{NDDataType, NDDataView, NDDataViewMut, NDDimension};

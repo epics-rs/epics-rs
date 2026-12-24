@@ -31,6 +31,17 @@ pub(crate) fn read(file: File) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// [`read`] as text, without the byte order mark it may begin with. Not for
+/// XML, whose parser takes the encoding from the mark.
+pub(crate) fn read_text(file: File) -> io::Result<String> {
+    let mut text = String::from_utf8(read(file)?)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.utf8_error()))?;
+    if text.starts_with('\u{FEFF}') {
+        text.remove(0);
+    }
+    Ok(text)
+}
+
 /// Appends what `from` holds to `out`, up to `limit` bytes in `out`.
 pub(crate) fn read_to_limit(from: impl Read, limit: u64, out: &mut Vec<u8>) -> io::Result<()> {
     let room = (limit + 1).saturating_sub(out.len() as u64);

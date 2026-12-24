@@ -409,11 +409,7 @@ async fn server_stats_bytes_in_out_track_real_traffic() {
     let _rs_handle = tokio::spawn(async move { server.run().await });
 
     let client = epics_ca_rs::client::CaClient::new().await.expect("client");
-    let (_ty, val) = tokio::time::timeout(fact_budget::FACT_BUDGET, client.caget("STATS:BYTES"))
-        .await
-        .expect("caget did not complete within 5s")
-        .expect("caget should succeed against local server");
-    match val {
+    match crate::dollar_long_string_record::read(&client, "STATS:BYTES").await {
         EpicsValue::Double(d) => assert!((d - 7.5).abs() < 1e-10, "round-trip value {d}"),
         other => panic!("expected Double(7.5), got {other:?}"),
     }

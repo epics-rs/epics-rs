@@ -4558,6 +4558,8 @@ mod tests {
         const CONNACK: [u8; 8] = [0x20, 0x06, 0x00, 0x00, 0x03, 0x21, 0x00, 0x01];
         const FAIL: &str = "MqttDriver::onFailCb: MQTT Operation error: 'Error: \n'";
         let port = BrokerPort::new();
+        // A boot connect that is refused would wait for the release below.
+        let listener = port.listen();
         let path = std::env::temp_dir().join(format!("mqkeep-{}.log", std::process::id()));
         let (runtime, ev, publish) = spawn_traced_loop::<ReleasedTimer<1>, QueueCount>(
             "MQKEEP",
@@ -4577,7 +4579,6 @@ mod tests {
             (topic, [0x40, 0x02, body[2 + len], body[3 + len]])
         }
 
-        let listener = port.listen();
         let mut sock = accept_connect(&listener).await;
         sock.write_all(&CONNACK).await.unwrap();
         for topic in ["dev/a", "dev/b", "dev/c"] {

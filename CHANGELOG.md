@@ -56,6 +56,7 @@ Start and stop
 - CA gateway `--supervised`: `quitFlag` ends the gateway and the supervisor starts the next one; `quitServerFlag`, SIGINT or SIGTERM end both. Change scripts that stop a supervised gateway with `quitFlag`.
 - dual-gateway-rs: an unknown or misspelt key in the TOML file stops the start. Correct it; the message names it.
 - mqtt: `mqttDriverConfigure` refuses a broker URL whose scheme is not `mqtt://` or `tcp://`, or whose port is no number from 1 to 65535, with an error line, and creates no port; it kept trying an address nobody wrote. A path after the port is ignored; it turned the port into 1883. Look at the URLs in `st.cmd`.
+- optics `filterDrive`: an IOC start leaves the blades where they are; C drives them to the saved `FilterMaskSetpoint`. To have that, put the setpoint after `iocInit`, once `Message` reads `OK`: one put before the program runs counts as saved.
 
 Autosave
 
@@ -237,6 +238,13 @@ Command lines
 - seq: a slow or stuck CA server no longer holds up a program's requests to other servers, and what waits for it is bounded: `pvPut` waits, as in C, until the circuit drains or is given up.
 - seq: a program whose monitor is denied READ, or whose field cannot be read as the variable's type, starts and is woken by the error event, as in C; the error is logged once when it begins.
 - motor: a soft motor whose `DINP` and `RINP` are on another IOC ends at the last position that IOC sent. It could hear that the move was done before that position came, and kept the old one in `VAL`.
+- optics `pf4`: the filters keep following the mono while it moves. `useMono` went off without an energy typed to `E:local`, with both banks on at any step, and the filters stayed calculated for the old energy.
+- optics `filterDrive`: a `FilterMaskSetpoint` put while the program runs is carried out, also in its first seconds or while another PV was away; it was dropped.
+- optics `orient`: a `caput -c` to `H`, `K`, `L` or an angle returns also when the matrix is bad; it hung, as in C, and the busy records stayed on.
+- optics `orient`: a good A0 typed after a failed one is taken; only writing the lattice again helped. A failed A0 shows nine zeros, where C shows the identity. When it comes good in Auto the mode goes to Manual, so no motor moves before you set Auto again.
+- optics `orient`: a good orientation matrix is no longer refused because a rounding made `errAngle` NaN.
+- std `femto`: a gain asked for, or a bit changed from outside, while the program writes its bits is taken; it was dropped, and the gain shown was not the amplifier's.
+- std `delayDo`: a wait cut by a disable is over; the first standby after the next enable ran the action with no activity.
 - optics: `hrCtl` and `orient` no longer stay Busy for good when a motor's answer comes late or the IOC refuses to move it. A refused motor raises the alert and sets the mode to Manual.
 - optics: a table record whose motors are on another IOC checks their limits also at the first move after a start or an outage; it moved past them.
 - optics: a table takes commands again after a motor refused to take its own speed back; it ignored every one until a restart, and a put-callback never ended. The alarm stays, a message names the links, and the next move that can puts the speed back.

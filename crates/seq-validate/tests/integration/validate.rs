@@ -406,6 +406,12 @@ own!(
     30
 );
 own!(own_assign_req, assign_req::assignReqTest, "assignReq", 30);
+own!(
+    own_flush_queue,
+    flush_queue::flushQueueTest,
+    "flushQueue",
+    30
+);
 own!(own_for_scope, for_scope::forScopeTest, "forScope", 30);
 own!(own_init_text, init_text::initTextTest, "initText", 30);
 own!(own_null_name, null_name::nullNameTest, "nullName", 30);

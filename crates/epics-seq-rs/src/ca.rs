@@ -317,7 +317,7 @@ impl<V: ProgramVars> Program<V> {
 
     /// `seq_mon_handler` of the pv assigned as `binding`, under one hold of
     /// `dynamic` where C takes it twice.
-    fn seq_mon_handler(&self, ch: ChId, binding: u64, ev: PvEvent<'_>) {
+    pub(crate) fn seq_mon_handler(&self, ch: ChId, binding: u64, ev: PvEvent<'_>) {
         let d = &mut *self.dynamic.lock();
         if !d.is_bound(ch, binding) {
             return;

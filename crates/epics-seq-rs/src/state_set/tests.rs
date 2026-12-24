@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use epics_base_rs::runtime::task::test_block_on;
 use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::EpicsValue;
 use parking_lot::Mutex;
 
@@ -598,6 +599,64 @@ fn pv_flush_q_empties_the_queue_and_clears_the_flag() {
     s.pv_flush_q(Q);
     assert!(p.queues[0].is_empty());
     assert!(!s.ef_test(EfId(2)));
+}
+
+/// One element put in while a state set flushes, again and again: it is
+/// flushed, or its flag stays set.
+fn an_element_put_beside_flushes_has_its_flag(p: &Arc<Program<Vars>>, put: impl Fn() + Sync) {
+    const ROUNDS: u32 = 20_000;
+    let (go, did) = (AtomicU32::new(0), AtomicU32::new(0));
+    let mut apart: Vec<u32> = Vec::new();
+    let s = ss(p, 0);
+    let spin = |round: &AtomicU32, n| {
+        while round.load(Ordering::Acquire) < n {
+            std::hint::spin_loop();
+        }
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for n in 1..=ROUNDS {
+                spin(&go, n);
+                put();
+                did.store(n, Ordering::Release);
+            }
+        });
+        for n in 1..=ROUNDS {
+            go.store(n, Ordering::Release);
+            while did.load(Ordering::Acquire) < n {
+                s.pv_flush_q(Q);
+            }
+            if s.ef_test(EfId(2)) == p.queues[0].is_empty() {
+                apart.push(n);
+            }
+            s.pv_flush_q(Q);
+        }
+    });
+    assert!(apart.is_empty(), "queue and flag apart in rounds {apart:?}");
+}
+
+#[test]
+fn a_monitor_event_beside_a_flush_keeps_its_flag() {
+    let p = reentrant(1);
+    assign(&p, Q, "xxx:q", true);
+    let binding = p.dynamic.lock().dbch(Q).unwrap().binding;
+    let value = Snapshot::new(EpicsValue::Long(7), 0, 0, WallTime::from_unix(7, 0));
+    an_element_put_beside_flushes_has_its_flag(&p, || {
+        let ev = PvEvent {
+            value: Some(&value),
+            ..answer(PvEventType::Monitor)
+        };
+        p.seq_mon_handler(Q, binding, ev)
+    });
+}
+
+#[test]
+fn an_anonymous_put_beside_a_flush_keeps_its_flag() {
+    let p = safe(2);
+    let writer = ss(&p, 1);
+    an_element_put_beside_flushes_has_its_flag(&p, || {
+        assert_eq!(writer.pv_put(Q, CompType::Default), PvStat::Ok);
+    });
 }
 
 #[test]

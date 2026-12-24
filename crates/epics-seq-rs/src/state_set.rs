@@ -412,12 +412,12 @@ impl<V: ProgramVars> StateSet<V> {
         }
     }
 
-    /// Clear the flag `ch` is synced to, if any; with `only_if_empty`,
-    /// only once `ch`'s queue is empty.
-    fn clear_synced_flag(&self, ch: ChId, queue: &SeqQueue, only_if_empty: bool) {
-        let mut d = self.prog.dynamic.lock();
+    /// Clear the flag `ch` is synced to, if any, once its queue is empty:
+    /// under the hold of `dynamic` that emptied it, or an element put in
+    /// between would lose its flag.
+    fn clear_emptied_flag(&self, d: &mut ProgDyn, ch: ChId, queue: &SeqQueue) {
         let ef = d.synced_to[ch.index()];
-        if ef != NOEVFLAG && (!only_if_empty || queue.is_empty()) {
+        if ef != NOEVFLAG && queue.is_empty() {
             bit_clear(&mut d.ev_flags, ef.0);
         }
     }
@@ -426,6 +426,7 @@ impl<V: ProgramVars> StateSet<V> {
     /// queue or the shared buffer.
     fn anonymous_put(&self, ch: ChId) {
         let chan = self.chan(ch);
+        let mut d = self.prog.dynamic.lock();
         if let Some(queue) = self.queue(ch) {
             // pvGetQ reads an element's meta only once ch is assigned.
             let meta = chan.var_lock.lock();
@@ -449,12 +450,10 @@ impl<V: ProgramVars> StateSet<V> {
             self.prog
                 .ss_write_buffer(ch, BufSrc::StateSet(self.index), None, dirtify);
         }
-        let mut d = self.prog.dynamic.lock();
         let ef = d.synced_to[ch.index()];
         if ef != NOEVFLAG {
             self.prog.ef_set_locked(&mut d, ef);
         }
-        drop(d);
         self.prog.ss_wakeup(chan.def.event_num);
     }
 
@@ -620,11 +619,12 @@ impl<V: ProgramVars> StateSet<V> {
             );
             return false;
         };
+        let mut d = self.prog.dynamic.lock();
         let elem = queue.get();
         if let Some(elem) = &elem {
             // getq_cp: an assigned channel takes the element's alarm and
             // stamp but keeps its message.
-            let assigned = self.pv_assigned(ch);
+            let assigned = d.dbch(ch).is_some();
             let take = |m: &mut PvMeta| {
                 if assigned {
                     m.status = elem.meta.status;
@@ -644,7 +644,7 @@ impl<V: ProgramVars> StateSet<V> {
                 cell.store(&elem.value, count);
             }
         }
-        self.clear_synced_flag(ch, queue, true);
+        self.clear_emptied_flag(&mut d, ch, queue);
         elem.is_some()
     }
 
@@ -660,8 +660,9 @@ impl<V: ProgramVars> StateSet<V> {
             );
             return;
         };
+        let mut d = self.prog.dynamic.lock();
         queue.flush();
-        self.clear_synced_flag(ch, queue, false);
+        self.clear_emptied_flag(&mut d, ch, queue);
     }
 
     /// `seq_pvFreeQ`, which `seqCom.h` defines as `seq_pvFlushQ`.

@@ -1447,10 +1447,14 @@ impl Scene {
 
     /// A move was stopped with `e` waiting, which is shown and not done.
     async fn held(&self, r: &Rig, e: f64) {
+        self.held_in(r, e, 1.0).await;
+    }
+
+    async fn held_in(&self, r: &Rig, e: f64, mode: f64) {
         r.rests().await;
         let shown = r.shown();
         assert!((r.f(r.prog.e) / e - 1.0).abs() < 1e-6, "not {e}: {shown}");
-        assert_eq!(r.f(r.prog.mode), 1.0, "{shown}");
+        assert_eq!(r.f(r.prog.mode), mode, "{shown}");
         assert_eq!(r.f(r.prog.put), 0.0, "{shown}");
         assert_eq!(
             r.s(r.prog.msg1),
@@ -1497,8 +1501,9 @@ impl Scene {
         assert!(off.abs() < 1e-3, "{shown}");
     }
 
-    /// It waits for Put, as one typed at rest does.
-    async fn a_request_in_a_manual_move(self) {
+    /// It waits for a Put of its own, as one typed at rest does, in the move or
+    /// after it.
+    async fn a_request_in_a_manual_move(self, put_in_the_move: bool) {
         let (r, _) = self.start().await;
         r.ready(0.0).await;
         self.request(&r, 11.0).await;
@@ -1506,6 +1511,14 @@ impl Scene {
         r.put(self.prog.put, 1.0).await;
         self.under_way(&r).await;
         self.request(&r, 10.5).await;
+        if put_in_the_move {
+            assert_eq!(r.f(self.prog.put), 0.0, "{}", r.shown());
+            r.put(self.prog.put, 1.0).await;
+            r.until("10.5 degrees", |r| (self.at(r) - 10.5).abs() < 1e-3)
+                .await;
+            r.rests().await;
+            return self.there(&r, 10.5);
+        }
         r.until("the move over", |r| {
             r.f(&self.first("DMOV")) == 1.0 && seq_idle_state(r.tid) == Some("waitForCmnd")
         })
@@ -1515,6 +1528,7 @@ impl Scene {
         self.stays(&r).await;
         self.put_to(&r, 10.5).await;
     }
+
     /// `target`, a setpoint of the motors, can hold the program in calcMovements.
     async fn start_held_by(&self, target: &str) -> (Rig, Arc<Mutex<Option<Hold>>>) {
         let hold = Arc::<Mutex<Option<Hold>>>::default();
@@ -1551,31 +1565,87 @@ impl Scene {
         go
     }
 
-    /// 11 degrees, Put and 10.5 come before the motors are sent to 11. That one
-    /// waits for a Put of its own, in the move or after it.
-    async fn an_energy_after_put(self, target: &str, put_in_the_move: bool) {
+    /// Typed in any order before the motors are sent to 11 degrees, and there is
+    /// one Put: they end where it all says, and the Put is used up.
+    async fn one_put_for_all(self, target: &str, typed: &[&str]) {
         let (r, hold) = self.start_held_by(target).await;
         r.ready(0.0).await;
+        let e = self.energy(&r, 10.5);
         let go = self.held_before_the_drive(&r, &hold, 11.0).await;
-        r.put(self.prog.put, 1.0).await;
-        self.request(&r, 10.5).await;
-        drop(go);
-        self.under_way(&r).await;
-        r.until("the first Put taken", |r| r.f(r.prog.put) == 0.0)
-            .await;
-        if !put_in_the_move {
-            r.until("the move over", |r| {
-                (self.at(r) - 11.0).abs() < 1e-3 && seq_idle_state(r.tid) == Some("waitForCmnd")
-            })
-            .await;
-            self.stays(&r).await;
-            assert_eq!(r.f(self.prog.moving), 1.0, "{}", r.shown());
+        for what in typed {
+            match *what {
+                "Put" => r.put(self.prog.put, 1.0).await,
+                "Auto" => r.put(self.prog.mode, 1.0).await,
+                "energy" => r.put(self.prog.e, e).await,
+                "lattice" => {
+                    r.put(self.prog.lattice, r.f(self.prog.lattice) * 0.99)
+                        .await
+                }
+                _ => unreachable!("{what}"),
+            }
         }
-        r.put(self.prog.put, 1.0).await;
-        r.until("10.5 degrees", |r| (self.at(r) - 10.5).abs() < 1e-3)
-            .await;
+        drop(go);
+        let mut degrees = 10.5_f64;
+        if typed.contains(&"lattice") {
+            degrees = (degrees.to_radians().sin() / 0.99).asin().to_degrees();
+        }
+        self.ends_at(&r, e, degrees).await;
+        let auto = typed.contains(&"Auto");
+        assert_eq!(r.f(self.prog.mode), f64::from(auto), "{}", r.shown());
+        self.stays(&r).await;
+        if !auto {
+            self.request(&r, 10.8).await;
+            self.stays(&r).await;
+            self.put_to(&r, 10.8).await;
+        }
+    }
+
+    /// Nothing is open, and the motors stand where `e` is, at `degrees`.
+    async fn ends_at(&self, r: &Rig, e: f64, degrees: f64) {
+        r.until("Put taken", |r| r.f(r.prog.put) == 0.0).await;
         r.rests().await;
-        self.there(&r, 10.5);
+        self.there(r, degrees);
+        let shown = r.shown();
+        assert!((r.f(r.prog.e) / e - 1.0).abs() < 1e-4, "not {e}: {shown}");
+        assert_eq!(r.f(r.prog.put), 0.0, "{shown}");
+        assert_eq!(r.f(r.prog.moving), 0.0, "{shown}");
+    }
+
+    /// The program looks 0.1 s for more before it takes Put.
+    async fn an_energy_while_put_waits(self) {
+        let (r, _) = self.start().await;
+        r.ready(0.0).await;
+        let e = self.energy(&r, 10.5);
+        loop {
+            self.request(&r, 11.0).await;
+            r.idle().await;
+            let from = task::Instant::now();
+            r.put(self.prog.put, 1.0).await;
+            r.put(self.prog.e, e).await;
+            if from.elapsed() < Duration::from_millis(50) {
+                break;
+            }
+            // Put may have been taken before the energy came.
+            self.put_to(&r, 10.5).await;
+        }
+        self.ends_at(&r, e, 10.5).await;
+        self.stays(&r).await;
+    }
+
+    /// The Put that waits for the end of the move goes with the stop.
+    async fn a_stop_with_a_manual_put_waiting(self) {
+        let (r, _) = self.start().await;
+        r.ready(0.0).await;
+        self.request(&r, 11.0).await;
+        r.idle().await;
+        r.put(self.prog.put, 1.0).await;
+        self.under_way(&r).await;
+        let e = self.energy(&r, 10.6);
+        r.put(self.prog.e, e).await;
+        r.put(self.prog.put, 1.0).await;
+        self.stop(&r).await;
+        self.held_in(&r, e, 0.0).await;
+        self.put_to(&r, 10.6).await;
     }
 
     /// A script waits for Put to go back to 0, and then looks at the motors.
@@ -2492,10 +2562,16 @@ cases! {
 
     kohzu_a_request_in_a_move: kohzu().free().a_request_in_a_move();
     kohzu_a_request_after_a_lattice_change: kohzu().free().a_request_after_a_lattice_change();
-    kohzu_a_request_in_a_manual_move: kohzu().free().a_request_in_a_manual_move();
+    kohzu_a_request_in_a_manual_move: kohzu().free().a_request_in_a_manual_move(false);
+    kohzu_a_put_in_the_move_for_its_request: kohzu().free().a_request_in_a_manual_move(true);
     kohzu_put_goes_back_behind_the_motors: kohzu().free().put_goes_back_behind_the_motors();
-    kohzu_an_energy_after_put: kohzu().free().an_energy_after_put("M:KohzuThetaSetAO", false);
-    kohzu_an_energy_after_put_and_its_own_put: kohzu().free().an_energy_after_put("M:KohzuThetaSetAO", true);
+    kohzu_an_energy_then_put: kohzu().free().one_put_for_all("M:KohzuThetaSetAO", &["energy", "Put"]);
+    kohzu_put_then_an_energy: kohzu().free().one_put_for_all("M:KohzuThetaSetAO", &["Put", "energy"]);
+    kohzu_a_lattice_an_energy_then_put: kohzu().free().one_put_for_all("M:KohzuThetaSetAO", &["lattice", "energy", "Put"]);
+    kohzu_an_energy_put_then_auto: kohzu().free().one_put_for_all("M:KohzuThetaSetAO", &["energy", "Put", "Auto"]);
+    kohzu_put_auto_then_an_energy: kohzu().free().one_put_for_all("M:KohzuThetaSetAO", &["Put", "Auto", "energy"]);
+    kohzu_an_energy_while_put_waits: kohzu().free().an_energy_while_put_waits();
+    kohzu_a_stop_with_a_manual_put_waiting: kohzu().free().a_stop_with_a_manual_put_waiting();
     kohzu_a_lattice_change_in_a_move: kohzu().free().a_lattice_change_in_a_move();
     kohzu_a_lattice_change_alone: kohzu().free().a_lattice_change_alone();
     kohzu_a_typed_energy_waits_for_put: kohzu().free().a_typed_energy_waits_for_put();
@@ -2520,10 +2596,16 @@ cases! {
 
     kohzu_soft_a_request_in_a_move: kohzu_soft().free().a_request_in_a_move();
     kohzu_soft_a_request_after_a_lattice_change: kohzu_soft().free().a_request_after_a_lattice_change();
-    kohzu_soft_a_request_in_a_manual_move: kohzu_soft().free().a_request_in_a_manual_move();
+    kohzu_soft_a_request_in_a_manual_move: kohzu_soft().free().a_request_in_a_manual_move(false);
+    kohzu_soft_a_put_in_the_move_for_its_request: kohzu_soft().free().a_request_in_a_manual_move(true);
     kohzu_soft_put_goes_back_behind_the_motors: kohzu_soft().free().put_goes_back_behind_the_motors();
-    kohzu_soft_an_energy_after_put: kohzu_soft().free().an_energy_after_put("M:m:ThetaSet", false);
-    kohzu_soft_an_energy_after_put_and_its_own_put: kohzu_soft().free().an_energy_after_put("M:m:ThetaSet", true);
+    kohzu_soft_an_energy_then_put: kohzu_soft().free().one_put_for_all("M:m:ThetaSet", &["energy", "Put"]);
+    kohzu_soft_put_then_an_energy: kohzu_soft().free().one_put_for_all("M:m:ThetaSet", &["Put", "energy"]);
+    kohzu_soft_a_lattice_an_energy_then_put: kohzu_soft().free().one_put_for_all("M:m:ThetaSet", &["lattice", "energy", "Put"]);
+    kohzu_soft_an_energy_put_then_auto: kohzu_soft().free().one_put_for_all("M:m:ThetaSet", &["energy", "Put", "Auto"]);
+    kohzu_soft_put_auto_then_an_energy: kohzu_soft().free().one_put_for_all("M:m:ThetaSet", &["Put", "Auto", "energy"]);
+    kohzu_soft_an_energy_while_put_waits: kohzu_soft().free().an_energy_while_put_waits();
+    kohzu_soft_a_stop_with_a_manual_put_waiting: kohzu_soft().free().a_stop_with_a_manual_put_waiting();
     kohzu_soft_a_lattice_change_in_a_move: kohzu_soft().free().a_lattice_change_in_a_move();
     kohzu_soft_a_lattice_change_alone: kohzu_soft().free().a_lattice_change_alone();
     #[ignore = "needs devMotorSoft (devSoft.cc)"]
@@ -2551,10 +2633,16 @@ cases! {
 
     ml_mono_a_request_in_a_move: ml_mono().free().a_request_in_a_move();
     ml_mono_a_request_after_a_lattice_change: ml_mono().free().a_request_after_a_lattice_change();
-    ml_mono_a_request_in_a_manual_move: ml_mono().free().a_request_in_a_manual_move();
+    ml_mono_a_request_in_a_manual_move: ml_mono().free().a_request_in_a_manual_move(false);
+    ml_mono_a_put_in_the_move_for_its_request: ml_mono().free().a_request_in_a_manual_move(true);
     ml_mono_put_goes_back_behind_the_motors: ml_mono().free().put_goes_back_behind_the_motors();
-    ml_mono_an_energy_after_put: ml_mono().free().an_energy_after_put("M:ml_monoThetaSet", false);
-    ml_mono_an_energy_after_put_and_its_own_put: ml_mono().free().an_energy_after_put("M:ml_monoThetaSet", true);
+    ml_mono_an_energy_then_put: ml_mono().free().one_put_for_all("M:ml_monoThetaSet", &["energy", "Put"]);
+    ml_mono_put_then_an_energy: ml_mono().free().one_put_for_all("M:ml_monoThetaSet", &["Put", "energy"]);
+    ml_mono_a_lattice_an_energy_then_put: ml_mono().free().one_put_for_all("M:ml_monoThetaSet", &["lattice", "energy", "Put"]);
+    ml_mono_an_energy_put_then_auto: ml_mono().free().one_put_for_all("M:ml_monoThetaSet", &["energy", "Put", "Auto"]);
+    ml_mono_put_auto_then_an_energy: ml_mono().free().one_put_for_all("M:ml_monoThetaSet", &["Put", "Auto", "energy"]);
+    ml_mono_an_energy_while_put_waits: ml_mono().free().an_energy_while_put_waits();
+    ml_mono_a_stop_with_a_manual_put_waiting: ml_mono().free().a_stop_with_a_manual_put_waiting();
     ml_mono_a_lattice_change_in_a_move: ml_mono().free().a_lattice_change_in_a_move();
     ml_mono_a_lattice_change_alone: ml_mono().free().a_lattice_change_alone();
     ml_mono_a_typed_energy_waits_for_put: ml_mono().free().a_typed_energy_waits_for_put();
@@ -2585,10 +2673,16 @@ cases! {
 
     hr_a_request_in_a_move: hr().free().a_request_in_a_move();
     hr_a_request_after_a_lattice_change: hr().free().a_request_after_a_lattice_change();
-    hr_a_request_in_a_manual_move: hr().free().a_request_in_a_manual_move();
+    hr_a_request_in_a_manual_move: hr().free().a_request_in_a_manual_move(false);
+    hr_a_put_in_the_move_for_its_request: hr().free().a_request_in_a_manual_move(true);
     hr_put_goes_back_behind_the_motors: hr().free().put_goes_back_behind_the_motors();
-    hr_an_energy_after_put: hr().free().an_energy_after_put("M:HR1_phi1SetAO", false);
-    hr_an_energy_after_put_and_its_own_put: hr().free().an_energy_after_put("M:HR1_phi1SetAO", true);
+    hr_an_energy_then_put: hr().free().one_put_for_all("M:HR1_phi1SetAO", &["energy", "Put"]);
+    hr_put_then_an_energy: hr().free().one_put_for_all("M:HR1_phi1SetAO", &["Put", "energy"]);
+    hr_a_lattice_an_energy_then_put: hr().free().one_put_for_all("M:HR1_phi1SetAO", &["lattice", "energy", "Put"]);
+    hr_an_energy_put_then_auto: hr().free().one_put_for_all("M:HR1_phi1SetAO", &["energy", "Put", "Auto"]);
+    hr_put_auto_then_an_energy: hr().free().one_put_for_all("M:HR1_phi1SetAO", &["Put", "Auto", "energy"]);
+    hr_an_energy_while_put_waits: hr().free().an_energy_while_put_waits();
+    hr_a_stop_with_a_manual_put_waiting: hr().free().a_stop_with_a_manual_put_waiting();
     hr_a_lattice_change_in_a_move: hr().free().a_lattice_change_in_a_move();
     hr_a_lattice_change_alone: hr().free().a_lattice_change_alone();
     hr_a_typed_energy_waits_for_put: hr().free().a_typed_energy_waits_for_put();

@@ -25,6 +25,9 @@
  * of what was typed in a move, or within 0.1 s of another change, were cleared
  * as the program's own echoes.
  *
+ * Put is taken at rest, behind all that was typed before it. C defect: a pass
+ * for an older value found Put pressed, drove that value and cleared Put.
+ *
  * A stop is never followed by a move of its own: a request, or a Put, that
  * waited for a move which ended elsewhere is not sent until somebody asks again.
  *
@@ -166,9 +169,12 @@ double	own;
 		} \
 	}
 
+/* The pass is Put's: it was pressed at rest, with nothing else typed. */
+int	putPass;
+
 /* Between two passes: a hold ends with the request it was for. Moving is read
  * first, so a request that raised it is seen. */
-#define READY_FOR_REQUESTS	pvGet(movingNow); REQUESTS; if (!asked) held = 0
+#define READY_FOR_REQUESTS	pvGet(movingNow); REQUESTS; if (!asked) held = 0; putPass = 0
 #define MOVING_ENDS	(movingNow && DONE && !asked && !putVals)
 #define TAKE(VAR)	asked = 0; VAR = wanted
 #define OPEN(VAR)	TAKE(VAR); DONE = 0

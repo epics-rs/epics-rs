@@ -940,6 +940,7 @@ ss hr_Ctl
 
 		when (putVals && delay(.1)) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmnd:putVals\n");
+			putPass = 1;
 		} state calcMovements
 
 		when (efTest(useSetMode_mon) && useSetMode) {
@@ -1423,11 +1424,11 @@ ss hr_Ctl
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:moveHR entry\n");
 		}
-		when (held && !putVals) {
+		when (held && !putPass) {
 			hr_Done = 1;
 		} state waitForCmndEnter
 
-		when (autoMode || putVals) {
+		when (autoMode || putPass) {
 			if (hrCtlDebug) %%printf("hrCtl:moveHR: putting to motors\n");
 			MOVE_BEGINS;
 			if (opMode != 0) {

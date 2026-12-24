@@ -777,6 +777,7 @@ state waitForCmnd {
 
 	when (putVals && delay(.1)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:putVals\n");
+		putPass = 1;
 	} state moveKohzu
 
 	when (efTestAndClear(yOffset_mon)) {
@@ -1049,11 +1050,11 @@ state calcMovements {
 }
 
 state moveKohzu {
-	when (held && !putVals && !willViolateLimit) {
+	when (held && !putPass && !willViolateLimit) {
 		kohzuDone = 1;
 	} state waitForCmndEnter
 
-	when (autoMode || putVals || useSetMode) {
+	when (autoMode || putPass || useSetMode) {
 		if (willViolateLimit) {
 			E = prev_E;
 			pvPut(E);

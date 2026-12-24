@@ -809,6 +809,7 @@ state waitForCmnd {
 
 	when (putVals && delay(.1)) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:putVals\n");
+		putPass = 1;
 	} state calcSpeeds
 
 	when (ETweakInc||ETweakDec||LTweakInc||LTweakDec||thTweakInc||thTweakDec) {
@@ -1119,11 +1120,11 @@ state calcSpeeds {
 }
 
 state move_ml_mono {
-	when (held && !putVals) {
+	when (held && !putPass) {
 		ml_monoDone = 1;
 	} state waitForCmndEnter
 
-	when (autoMode || putVals || useSetMode) {
+	when (autoMode || putPass || useSetMode) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:move_ml_mono:auto|put\n");
 		thSpeedCmd = newThSpeed;
 		th2SpeedCmd = newTh2Speed;

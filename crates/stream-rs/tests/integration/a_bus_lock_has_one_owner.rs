@@ -30,7 +30,7 @@ record(calc, "M") { field(CALC, "VAL+1") }
 
 /// StreamDevice's debug output.
 #[derive(Clone, Default)]
-struct Debug(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Debug(Arc<Mutex<Vec<u8>>>);
 
 impl Write for Debug {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -43,14 +43,14 @@ impl Write for Debug {
 }
 
 impl Debug {
-    fn on() -> Self {
+    pub(super) fn on() -> Self {
         let debug = Self::default();
         stream_rs::error::set_stream_debug_file(Some(Box::new(debug.clone())));
         stream_rs::error::set_stream_debug(1);
         debug
     }
 
-    fn count(&self, line: &str) -> usize {
+    pub(super) fn count(&self, line: &str) -> usize {
         String::from_utf8_lossy(&self.0.lock().unwrap())
             .matches(line)
             .count()

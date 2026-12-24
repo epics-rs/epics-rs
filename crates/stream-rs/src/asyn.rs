@@ -113,6 +113,17 @@ fn exception_str(exception: AsynException) -> &'static str {
     }
 }
 
+/// Where the run's last wait stands. What the port or the timer brings counts
+/// for the one that is open as it lands, and the first answer closes it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    Closed,
+    /// The request made for it is its clock.
+    Open,
+    /// The `timer` is.
+    Timed,
+}
+
 /// What the C class keeps in its members and changes from the port thread
 /// and the client's: never held across a call into the port or the client.
 struct State {
@@ -136,9 +147,9 @@ struct State {
     input_buffer: StreamBuffer,
     event_mask: u64,
     received_event: u64,
-    /// The `readRequest`s so far: a read made for an earlier one answers
-    /// nothing any more.
-    reads: u64,
+    /// The waits so far, of every run, and how the last one stands.
+    waits: u64,
+    wait: Wait,
     /// Shared by every [`Input`] the record is not done with, which C's
     /// driver's thread waits for.
     landing: Arc<()>,
@@ -150,6 +161,23 @@ impl State {
     /// The driver called back with input the record is not done with.
     fn heard(&self) -> bool {
         Arc::strong_count(&self.landing) > 1
+    }
+
+    /// The run waits for the answer to `action`: the number of the wait.
+    fn open(&mut self, action: IoAction) -> u64 {
+        self.io_action = action;
+        self.wait = Wait::Open;
+        self.waits += 1;
+        self.waits
+    }
+
+    /// How the `wait`th wait stands.
+    fn stands(&self, wait: u64) -> Wait {
+        if self.waits == wait {
+            self.wait
+        } else {
+            Wait::Closed
+        }
     }
 }
 
@@ -310,7 +338,8 @@ impl Inner {
                 input_buffer: StreamBuffer::new(),
                 event_mask: 0,
                 received_event: 0,
-                reads: 0,
+                waits: 0,
+                wait: Wait::Closed,
                 landing: Arc::default(),
                 run: 0,
             }),
@@ -349,28 +378,59 @@ impl Inner {
         (state.run == run).then(|| f(&mut state))
     }
 
-    /// The port's answer to `run`.
-    fn answer(&self, client: &dyn Client, run: u64, entry: Entry<'_>) -> isize {
-        client.answer(entry, &|| self.current(run, |_| ()).is_some())
+    /// `f` on the state until the `wait`th wait has its answer.
+    fn waiting<R>(&self, wait: u64, f: impl FnOnce(&mut State) -> R) -> Option<R> {
+        let mut state = self.state.lock();
+        (state.stands(wait) != Wait::Closed).then(|| f(&mut state))
     }
 
-    /// `f` once the record is done with the input it has to take, for the
-    /// `reads`th `readRequest` of `run` if no later one came.
-    fn behind_input(
-        self: &Arc<Self>,
-        run: u64,
-        reads: u64,
-        mut f: impl FnMut(&Arc<Self>, &dyn Client) + Send + 'static,
-    ) {
-        if let Some(client) = self.client() {
-            client.driver_callback(DriverCallback::event(self.unless_released(
-                move |me, client| {
-                    if me.current(run, |state| state.reads == reads) == Some(true) {
-                        f(me, client);
-                    }
-                },
-            )));
+    /// The port's answer to the `wait`th wait, closed unless it takes more.
+    fn answer(&self, client: &dyn Client, wait: u64, entry: Entry<'_>) -> isize {
+        let more = client.answer(entry, &|| self.waiting(wait, |_| ()).is_some());
+        if more == 0 {
+            self.waiting(wait, |state| state.wait = Wait::Closed);
         }
+        more
+    }
+
+    /// `disconnectCallback()` for a device found gone, which ends `run`
+    /// whatever it waits for.
+    fn offline(&self, client: &dyn Client, run: u64) {
+        client.answer(Entry::Disconnect(StreamIoStatus::StreamIoSuccess), &|| {
+            self.current(run, |_| ()).is_some()
+        });
+    }
+
+    /// `f` once the record is done with the input it has to take.
+    fn behind_input(self: &Arc<Self>, mut f: impl FnMut(&Arc<Self>, &dyn Client) + Send + 'static) {
+        if let Some(client) = self.client() {
+            client.driver_callback(DriverCallback::event(
+                self.unless_released(move |me, client| f(me, client)),
+            ));
+        }
+    }
+
+    /// The end of a read for the `wait`th wait which brings no more than
+    /// `rest`, if it still `counts` as the wait stands behind the input.
+    fn fail_read(
+        self: &Arc<Self>,
+        wait: u64,
+        counts: fn(Wait) -> bool,
+        status: StreamIoStatus,
+        rest: Vec<u8>,
+    ) {
+        self.behind_input(move |me, client| {
+            let ends = me.waiting(wait, |state| {
+                let ends = counts(state.wait);
+                if ends {
+                    state.wait = Wait::Closed;
+                }
+                ends
+            });
+            if ends == Some(true) {
+                client.read_callback(status, ReadInput::Bytes(&rest));
+            }
+        });
     }
 
     /// `connectToBus(portname, addr)`
@@ -544,7 +604,7 @@ impl Inner {
         {
             let mut state = self.state.lock();
             state.lock_timeout_ms = lock_timeout_ms;
-            state.io_action = IoAction::Lock;
+            state.open(IoAction::Lock);
         }
         let status = self.queue_request(self.priority(), Duration::from_millis(lock_timeout_ms));
         self.report_asyn_status(&status, "lockRequest");
@@ -560,13 +620,13 @@ impl Inner {
 
     /// `lockHandler()`: now, we can have exclusive access (called by
     /// asynManager).
-    fn lock_handler(&self, run: u64) {
+    fn lock_handler(&self, wait: u64) {
         debug!(format!(
             "AsynDriverInterface::lockHandler({})\n",
             self.client_name
         ));
         // as the run's end gives back what the cell has, no block comes after
-        let Some(status) = self.current(run, |_| self.cell().block_process_callback(false)) else {
+        let Some(status) = self.waiting(wait, |_| self.cell().block_process_callback(false)) else {
             return;
         };
         let Some(client) = self.client() else {
@@ -579,10 +639,10 @@ impl Inner {
                 e.message(),
                 "\n"
             ));
-            self.answer(&*client, run, Entry::Lock(StreamIoStatus::StreamIoFault));
+            self.answer(&*client, wait, Entry::Lock(StreamIoStatus::StreamIoFault));
             return;
         }
-        self.answer(&*client, run, Entry::Lock(StreamIoStatus::StreamIoSuccess));
+        self.answer(&*client, wait, Entry::Lock(StreamIoStatus::StreamIoSuccess));
     }
 
     /// `unlock()`: we don't need exclusive access any more.
@@ -624,7 +684,7 @@ impl Inner {
 
     /// `connectRequest(connecttimeout_ms)`
     fn connect_request(&self, connecttimeout_ms: u64) -> bool {
-        self.state.lock().io_action = IoAction::Connect;
+        self.state.lock().open(IoAction::Connect);
         debug!(format!(
             "AsynDriverInterface::connectRequest {}\n",
             self.client_name
@@ -641,20 +701,20 @@ impl Inner {
     }
 
     /// `connectHandler()`
-    fn connect_handler(&self, run: u64, port: &mut dyn PortCalls) {
+    fn connect_handler(&self, wait: u64, port: &mut dyn PortCalls) {
         let status = if self.connect_to_asyn_port(port) {
             StreamIoStatus::StreamIoSuccess
         } else {
             StreamIoStatus::StreamIoFault
         };
         if let Some(client) = self.client() {
-            self.answer(&*client, run, Entry::Connect(status));
+            self.answer(&*client, wait, Entry::Connect(status));
         }
     }
 
     /// `disconnectRequest()`
     fn disconnect_request(&self) -> bool {
-        self.state.lock().io_action = IoAction::Disconnect;
+        self.state.lock().open(IoAction::Disconnect);
         debug!(format!(
             "AsynDriverInterface::disconnectRequest {}\n",
             self.client_name
@@ -667,7 +727,7 @@ impl Inner {
     }
 
     /// `disconnectHandler()`
-    fn disconnect_handler(&self, run: u64, port: &mut dyn PortCalls) {
+    fn disconnect_handler(&self, wait: u64, port: &mut dyn PortCalls) {
         let connected = self.state.lock().connected;
         debug!(format!(
             "AsynDriverInterface::disconnectHandler {} is {} disconnected\n",
@@ -691,7 +751,7 @@ impl Inner {
             }
         }
         if let Some(client) = self.client() {
-            self.answer(&*client, run, Entry::Disconnect(status));
+            self.answer(&*client, wait, Entry::Disconnect(status));
         }
     }
 
@@ -707,6 +767,7 @@ impl Inner {
         let run = {
             let mut state = self.state.lock();
             state.io_action = IoAction::None;
+            state.wait = Wait::Closed;
             state.run += 1;
             state.run
         };
@@ -757,7 +818,7 @@ impl Inner {
             state.output.clear();
             state.output.extend_from_slice(output);
             state.write_timeout_ms = write_timeout_ms;
-            state.io_action = IoAction::Write;
+            state.open(IoAction::Write);
         }
         let status = self.queue_request(self.priority(), Duration::from_millis(write_timeout_ms));
         self.report_asyn_status(&status, "writeRequest");
@@ -768,12 +829,12 @@ impl Inner {
     }
 
     /// `writeHandler()`: now, we can write (called by asynManager).
-    fn write_handler(&self, run: u64, port: &mut dyn PortCalls) {
+    fn write_handler(&self, wait: u64, port: &mut dyn PortCalls) {
         debug!(format!(
             "AsynDriverInterface::writeHandler({})\n",
             self.client_name
         ));
-        let Some((gpib, write_timeout_ms, lock_timeout_ms, output)) = self.current(run, |state| {
+        let Some((gpib, write_timeout_ms, lock_timeout_ms, output)) = self.waiting(wait, |state| {
             (
                 state.gpib,
                 state.write_timeout_ms,
@@ -903,7 +964,7 @@ impl Inner {
             AsynStatus::Success => {
                 let rest = &output[written.min(output.len())..];
                 if !rest.is_empty() {
-                    let Some(cell) = self.current(run, |state| {
+                    let Some(cell) = self.waiting(wait, |state| {
                         state.output = rest.to_vec();
                         self.cell()
                     }) else {
@@ -913,14 +974,18 @@ impl Inner {
                     let status = self.queue(&cell, self.priority(), timeout);
                     self.report_asyn_status(&status, "writeHandler");
                     if status.is_err() {
-                        self.answer(&*client, run, Entry::Write(StreamIoStatus::StreamIoFault));
+                        self.answer(&*client, wait, Entry::Write(StreamIoStatus::StreamIoFault));
                     }
                     // continues with:
                     //    handleRequest() -> writeHandler() -> writeCallback()
                     // or handleTimeout() -> writeCallback(StreamIoTimeout)
                     return;
                 }
-                self.answer(&*client, run, Entry::Write(StreamIoStatus::StreamIoSuccess));
+                self.answer(
+                    &*client,
+                    wait,
+                    Entry::Write(StreamIoStatus::StreamIoSuccess),
+                );
             }
             AsynStatus::Timeout => {
                 stream_error(&cmsg!(
@@ -931,7 +996,11 @@ impl Inner {
                     message,
                     "\n"
                 ));
-                self.answer(&*client, run, Entry::Write(StreamIoStatus::StreamIoTimeout));
+                self.answer(
+                    &*client,
+                    wait,
+                    Entry::Write(StreamIoStatus::StreamIoTimeout),
+                );
             }
             AsynStatus::Overflow => {
                 stream_error(&cmsg!(
@@ -940,7 +1009,7 @@ impl Inner {
                     message,
                     "\n"
                 ));
-                self.answer(&*client, run, Entry::Write(StreamIoStatus::StreamIoFault));
+                self.answer(&*client, wait, Entry::Write(StreamIoStatus::StreamIoFault));
             }
             AsynStatus::Error => {
                 if !self.state.lock().connected {
@@ -952,7 +1021,7 @@ impl Inner {
                     ));
                     self.answer(
                         &*client,
-                        run,
+                        wait,
                         Entry::Disconnect(StreamIoStatus::StreamIoSuccess),
                     );
                 } else {
@@ -962,7 +1031,7 @@ impl Inner {
                         message,
                         "\n"
                     ));
-                    self.answer(&*client, run, Entry::Write(StreamIoStatus::StreamIoFault));
+                    self.answer(&*client, wait, Entry::Write(StreamIoStatus::StreamIoFault));
                 }
             }
             AsynStatus::Disconnected => {
@@ -974,7 +1043,7 @@ impl Inner {
                 ));
                 self.answer(
                     &*client,
-                    run,
+                    wait,
                     Entry::Disconnect(StreamIoStatus::StreamIoSuccess),
                 );
             }
@@ -985,7 +1054,7 @@ impl Inner {
                     message,
                     "\n"
                 ));
-                self.answer(&*client, run, Entry::Write(StreamIoStatus::StreamIoFault));
+                self.answer(&*client, wait, Entry::Write(StreamIoStatus::StreamIoFault));
             }
         }
     }
@@ -997,7 +1066,8 @@ impl Inner {
     ///
     /// An interface no `iocBuild` ran for arms bands still in `cbInit`, or
     /// the expiry would be refused.
-    fn start_timer(&self, timeout: f64) {
+    fn start_timer(&self, state: &mut State, timeout: f64) {
+        state.wait = Wait::Timed;
         let delay = duration_from_secs(timeout + thread_sleep_quantum() * 0.5);
         background_arm();
         start_cell_background(CallbackPriority::Low, delay, &self.timer);
@@ -1038,14 +1108,13 @@ impl Inner {
             state.read_timeout_ms = read_timeout_ms;
             state.reply_timeout_ms = reply_timeout_ms;
             state.expected_length = expected_length;
-            state.reads += 1;
             // First poll for input (no timeout), later poll periodically if
             // no other input arrives from intrCallbackOctet()
-            state.io_action = if async_ {
+            state.open(if async_ {
                 IoAction::AsyncRead
             } else {
                 IoAction::Read
-            };
+            });
         }
         let (queue_timeout, queue_timeout_s) = if async_ {
             (Duration::ZERO, -1.0)
@@ -1080,7 +1149,7 @@ impl Inner {
             // Not queued for some reason (e.g. disconnected / already queued)
             if async_ {
                 // silently try again later
-                self.start_timer(secs(reply_timeout_ms));
+                self.start_timer(&mut self.state.lock(), secs(reply_timeout_ms));
                 return true;
             }
             return false;
@@ -1092,12 +1161,12 @@ impl Inner {
     }
 
     /// `readHandler()`: now, we can read (called by asynManager).
-    fn read_handler(self: &Arc<Self>, run: u64, port: &mut dyn PortCalls) {
+    fn read_handler(self: &Arc<Self>, run: u64, wait: u64, port: &mut dyn PortCalls) {
         let Some(client) = self.client() else {
             return;
         };
-        let Some((mut bytes_to_read, buffersize, reply_timeout_ms, read_timeout_ms, reads, poll)) =
-            self.current(run, |state| {
+        let Some((mut bytes_to_read, buffersize, reply_timeout_ms, read_timeout_ms, poll)) = self
+            .waiting(wait, |state| {
                 let mut bytes_to_read = state.peeksize;
                 let buffersize = if state.expected_length > 0 {
                     if state.peeksize > 1 {
@@ -1114,7 +1183,6 @@ impl Inner {
                     buffersize,
                     state.reply_timeout_ms,
                     state.read_timeout_ms,
-                    state.reads,
                     state.io_action == IoAction::AsyncRead,
                 )
             })
@@ -1202,7 +1270,7 @@ impl Inner {
                 (
                     state.io_action,
                     state.connected,
-                    (state.run, state.reads) != (run, reads),
+                    state.stands(wait) == Wait::Closed,
                 )
             };
             let received = buffer.len() as isize - taken_back as isize;
@@ -1278,7 +1346,7 @@ impl Inner {
                         }
                         read_more = self.answer(
                             &*client,
-                            run,
+                            wait,
                             Entry::Read(
                                 if eom_reason.intersects(EomReason::END | EomReason::EOS) {
                                     StreamIoStatus::StreamIoEnd
@@ -1295,16 +1363,6 @@ impl Inner {
                     }
                 }
                 AsynStatus::Timeout if superseded => {}
-                AsynStatus::Timeout if heard => {
-                    let status = if buffer.is_empty() && wait_for_reply {
-                        StreamIoStatus::StreamIoNoReply
-                    } else {
-                        StreamIoStatus::StreamIoTimeout
-                    };
-                    self.behind_input(run, reads, move |_, client| {
-                        client.read_callback(status, ReadInput::Bytes(&[]));
-                    });
-                }
                 AsynStatus::Timeout if buffer.is_empty() && wait_for_reply => {
                     // reply timeout
                     if io_action == IoAction::AsyncRead {
@@ -1316,7 +1374,9 @@ impl Inner {
                         ));
                         // start next poll after timer expires
                         if reply_timeout_ms != 0 {
-                            self.current(run, |_| self.start_timer(secs(reply_timeout_ms)));
+                            self.waiting(wait, |state| {
+                                self.start_timer(state, secs(reply_timeout_ms))
+                            });
                         }
                         // continues with:
                         //    timerExpired() -> queueRequest() ->
@@ -1327,10 +1387,11 @@ impl Inner {
                             "AsynDriverInterface::readHandler({}): no reply\n",
                             self.client_name
                         ));
-                        read_more = self.answer(
-                            &*client,
-                            run,
-                            Entry::Read(StreamIoStatus::StreamIoNoReply, ReadInput::Bytes(&[])),
+                        self.fail_read(
+                            wait,
+                            |stands| stands == Wait::Open,
+                            StreamIoStatus::StreamIoNoReply,
+                            buffer,
                         );
                     }
                 }
@@ -1348,20 +1409,16 @@ impl Inner {
                         StreamBuffer::from_bytes(&buffer).expand(),
                         "\"\n"
                     );
-                    if matches!(io_action, IoAction::AsyncRead | IoAction::AsyncReadMore) {
+                    if heard || io_action != IoAction::Read {
                         // we already got the data from asynReadHandler()
-                        self.answer(
-                            &*client,
-                            run,
-                            Entry::Read(StreamIoStatus::StreamIoTimeout, ReadInput::Bytes(&[])),
-                        );
-                    } else {
-                        read_more = self.answer(
-                            &*client,
-                            run,
-                            Entry::Read(StreamIoStatus::StreamIoTimeout, ReadInput::Bytes(&buffer)),
-                        );
+                        buffer.clear();
                     }
+                    self.fail_read(
+                        wait,
+                        |stands| stands != Wait::Closed,
+                        StreamIoStatus::StreamIoTimeout,
+                        buffer,
+                    );
                 }
                 AsynStatus::Overflow => {
                     {
@@ -1385,10 +1442,11 @@ impl Inner {
                         message,
                         "\n"
                     ));
-                    self.answer(
-                        &*client,
-                        run,
-                        Entry::Read(StreamIoStatus::StreamIoFault, ReadInput::Bytes(&buffer)),
+                    self.fail_read(
+                        wait,
+                        |stands| stands != Wait::Closed,
+                        StreamIoStatus::StreamIoFault,
+                        buffer,
                     );
                 }
                 AsynStatus::Error => {
@@ -1399,11 +1457,7 @@ impl Inner {
                             self.name,
                             " disconnected\n"
                         ));
-                        self.answer(
-                            &*client,
-                            run,
-                            Entry::Disconnect(StreamIoStatus::StreamIoSuccess),
-                        );
+                        self.offline(&*client, run);
                     } else {
                         stream_error(&cmsg!(
                             self.client_name,
@@ -1411,10 +1465,11 @@ impl Inner {
                             message,
                             "\n"
                         ));
-                        self.answer(
-                            &*client,
-                            run,
-                            Entry::Read(StreamIoStatus::StreamIoFault, ReadInput::Bytes(&buffer)),
+                        self.fail_read(
+                            wait,
+                            |stands| stands != Wait::Closed,
+                            StreamIoStatus::StreamIoFault,
+                            buffer,
                         );
                     }
                 }
@@ -1426,11 +1481,7 @@ impl Inner {
                         "\n"
                     ));
                     self.state.lock().connected = false;
-                    self.answer(
-                        &*client,
-                        run,
-                        Entry::Disconnect(StreamIoStatus::StreamIoSuccess),
-                    );
+                    self.offline(&*client, run);
                     return;
                 }
                 AsynStatus::Disabled => {
@@ -1440,10 +1491,11 @@ impl Inner {
                         message,
                         "\n"
                     ));
-                    self.answer(
-                        &*client,
-                        run,
-                        Entry::Read(StreamIoStatus::StreamIoFault, ReadInput::Bytes(&[])),
+                    self.fail_read(
+                        wait,
+                        |stands| stands != Wait::Closed,
+                        StreamIoStatus::StreamIoFault,
+                        Vec::new(),
                     );
                     return;
                 }
@@ -1674,9 +1726,10 @@ impl Inner {
             // handleRequest), as cancelRequest must not block here. What
             // else the run queued is not, though C forgets that too.
             let mut state = self.state.lock();
-            let awaited = state.io_action.is_read();
+            let awaited = state.wait != Wait::Closed && state.io_action.is_read();
             if awaited {
                 state.io_action = IoAction::None;
+                state.wait = Wait::Closed;
             }
             awaited
         });
@@ -1703,12 +1756,10 @@ impl Inner {
         };
         if read_more != 0 {
             // wait for more input
-            let read_timeout_ms = {
-                let mut state = self.state.lock();
-                state.io_action = IoAction::AsyncReadMore;
-                state.read_timeout_ms
-            };
-            self.start_timer(secs(read_timeout_ms));
+            let mut state = self.state.lock();
+            state.io_action = IoAction::AsyncReadMore;
+            let read_timeout = secs(state.read_timeout_ms);
+            self.start_timer(&mut state, read_timeout);
         }
         debug!(format!(
             "AsynDriverInterface::asynReadHandler({}) readMore={read_more}, ioAction={} \n",
@@ -1724,10 +1775,9 @@ impl Inner {
             let mut state = self.state.lock();
             if state.received_event & mask == 0 {
                 state.event_mask = mask;
-                state.io_action = IoAction::ReceiveEvent;
-                drop(state);
+                state.open(IoAction::ReceiveEvent);
                 if replytimeout_ms != 0 {
-                    self.start_timer(secs(replytimeout_ms));
+                    self.start_timer(&mut state, secs(replytimeout_ms));
                 }
                 return true;
             }
@@ -1752,7 +1802,7 @@ impl Inner {
             "AsynDriverInterface::{name} ({}, {shown})\n",
             self.client_name
         ));
-        {
+        let wait = {
             let mut state = self.state.lock();
             if state.event_mask == 0 {
                 // store early events
@@ -1763,26 +1813,44 @@ impl Inner {
                 return;
             }
             state.event_mask = 0;
-        }
-        if let Some(client) = self.client() {
-            client.driver_callback(DriverCallback::event(self.unless_released(|_, client| {
+            state.waits
+        };
+        self.behind_input(move |me, client| {
+            let awaited = me.waiting(wait, |state| {
+                let awaited = state.io_action == IoAction::ReceiveEvent;
+                if awaited {
+                    state.wait = Wait::Closed;
+                }
+                awaited
+            });
+            if awaited == Some(true) {
                 client.event_callback(StreamIoStatus::StreamIoSuccess);
-            })));
-        }
+            }
+        });
     }
 
     /// `timerExpired()`
     fn timer_expired(self: &Arc<Self>) {
         let (io_action, connected, reply_timeout_ms) = {
-            let state = self.state.lock();
-            (state.io_action, state.connected, state.reply_timeout_ms)
+            let mut state = self.state.lock();
+            if state.wait != Wait::Timed {
+                // Timeout of async poll crossed with parasitic input
+                return;
+            }
+            let io_action = state.io_action;
+            match io_action {
+                IoAction::ReceiveEvent => {
+                    state.io_action = IoAction::None;
+                    state.wait = Wait::Closed;
+                }
+                IoAction::AsyncReadMore => state.wait = Wait::Closed,
+                _ => state.wait = Wait::Open,
+            }
+            (io_action, state.connected, state.reply_timeout_ms)
         };
         match io_action {
-            // Timeout of async poll crossed with parasitic input
-            IoAction::None => {}
             IoAction::ReceiveEvent => {
                 // timeout while waiting for event
-                self.state.lock().io_action = IoAction::None;
                 if let Some(client) = self.client() {
                     client.event_callback(StreamIoStatus::StreamIoTimeout);
                 }
@@ -1800,7 +1868,7 @@ impl Inner {
                 if autoconnect && !connected {
                     // has explicitely been disconnected: a poll would
                     // autoConnect which is not what we want; just retry later
-                    self.start_timer(secs(reply_timeout_ms));
+                    self.start_timer(&mut self.state.lock(), secs(reply_timeout_ms));
                 } else {
                     // queue for read poll (no timeout)
                     let status = self.queue_request(QueuePriority::Low, Duration::ZERO);
@@ -1821,13 +1889,14 @@ impl Inner {
                             .unwrap_or_default()
                     ));
                     if status.is_err() {
-                        self.start_timer(secs(reply_timeout_ms));
+                        self.start_timer(&mut self.state.lock(), secs(reply_timeout_ms));
                     }
                     // continues with:
                     //    handleRequest() -> readHandler() -> readCallback()
                 }
             }
-            IoAction::Lock
+            IoAction::None
+            | IoAction::Lock
             | IoAction::Write
             | IoAction::Read
             | IoAction::Connect
@@ -1843,37 +1912,44 @@ impl Inner {
 
     /// `handleRequest()`: the `pasynUser`'s `processUser`.
     fn handle_request(self: &Arc<Self>, run: u64, port: &mut dyn PortCalls) {
-        let Some((io_action, reads)) = self.current(run, |state| (state.io_action, state.reads))
+        let Some((io_action, wait, stands)) =
+            self.current(run, |state| (state.io_action, state.waits, state.wait))
         else {
             return;
         };
         if (io_action == IoAction::None || io_action.is_read()) && self.heard() {
             // at the head of its queue again, if the input leaves the run
             // waiting for more; refused, the run's timer ends it
-            return self.behind_input(run, reads, |me, _| {
-                if me.state.lock().io_action == IoAction::AsyncReadMore {
+            return self.behind_input(move |me, _| {
+                if me.waiting(wait, |state| state.io_action) == Some(IoAction::AsyncReadMore) {
                     let _ = me.queue_request(QueuePriority::High, Duration::ZERO);
                 }
             });
         }
-        self.cancel_timer(|| self.current(run, |_| ()).is_some());
+        if stands == Wait::Closed || io_action == IoAction::ReceiveEvent {
+            // ignore obsolete poll request
+            return;
+        }
+        // the request is the clock again, unless the timer was first
+        self.cancel_timer(|| {
+            self.waiting(wait, |state| state.wait = Wait::Open)
+                .is_some()
+        });
         debug2!(format!(
             "AsynDriverInterface::handleRequest({}) {}\n",
             self.client_name,
             io_action.to_str()
         ));
         match io_action {
-            // ignore obsolete poll request
-            IoAction::None => {}
-            IoAction::Lock => self.lock_handler(run),
-            IoAction::Write => self.write_handler(run, port),
+            IoAction::Lock => self.lock_handler(wait),
+            IoAction::Write => self.write_handler(wait, port),
             // polled async input, sync input
             IoAction::AsyncRead | IoAction::AsyncReadMore | IoAction::Read => {
-                self.read_handler(run, port)
+                self.read_handler(run, wait, port)
             }
-            IoAction::Connect => self.connect_handler(run, port),
-            IoAction::Disconnect => self.disconnect_handler(run, port),
-            IoAction::ReceiveEvent => stream_error(&cmsg!(
+            IoAction::Connect => self.connect_handler(wait, port),
+            IoAction::Disconnect => self.disconnect_handler(wait, port),
+            IoAction::None | IoAction::ReceiveEvent => stream_error(&cmsg!(
                 "INTERNAL ERROR (",
                 self.client_name,
                 "): handleRequest() unexpected ioAction ",
@@ -1884,53 +1960,46 @@ impl Inner {
     }
 
     /// `handleTimeout()`: the `pasynUser`'s `timeoutUser`.
-    fn handle_timeout(&self, run: u64) {
-        let Some(io_action) = self.current(run, |state| state.io_action) else {
+    fn handle_timeout(self: &Arc<Self>, run: u64) {
+        let Some((io_action, wait, stands)) =
+            self.current(run, |state| (state.io_action, state.waits, state.wait))
+        else {
             return;
         };
         debug!(format!(
             "AsynDriverInterface::handleTimeout({})\n",
             self.client_name
         ));
+        if stands == Wait::Closed {
+            return;
+        }
+        let Some(client) = self.client() else {
+            return;
+        };
         match io_action {
-            // the input on its way answers it
-            _ if io_action.is_read() && self.heard() => {}
             IoAction::Lock => {
-                if let Some(client) = self.client() {
-                    self.answer(&*client, run, Entry::Lock(StreamIoStatus::StreamIoTimeout));
-                }
+                self.answer(&*client, wait, Entry::Lock(StreamIoStatus::StreamIoTimeout));
             }
             IoAction::Write => {
-                if let Some(client) = self.client() {
-                    self.answer(&*client, run, Entry::Write(StreamIoStatus::StreamIoTimeout));
-                }
+                self.answer(
+                    &*client,
+                    wait,
+                    Entry::Write(StreamIoStatus::StreamIoTimeout),
+                );
             }
-            IoAction::Read => {
-                if let Some(client) = self.client() {
-                    self.answer(
-                        &*client,
-                        run,
-                        Entry::Read(StreamIoStatus::StreamIoFault, ReadInput::Bytes(&[])),
-                    );
-                }
-            }
-            IoAction::AsyncReadMore => {
-                if let Some(client) = self.client() {
-                    self.answer(
-                        &*client,
-                        run,
-                        Entry::Read(StreamIoStatus::StreamIoTimeout, ReadInput::Bytes(&[])),
-                    );
-                }
+            IoAction::Read | IoAction::AsyncReadMore => {
+                let status = match io_action {
+                    IoAction::Read => StreamIoStatus::StreamIoFault,
+                    _ => StreamIoStatus::StreamIoTimeout,
+                };
+                self.fail_read(wait, |stands| stands == Wait::Open, status, Vec::new());
             }
             IoAction::Connect => {
-                if let Some(client) = self.client() {
-                    self.answer(
-                        &*client,
-                        run,
-                        Entry::Connect(StreamIoStatus::StreamIoTimeout),
-                    );
-                }
+                self.answer(
+                    &*client,
+                    wait,
+                    Entry::Connect(StreamIoStatus::StreamIoTimeout),
+                );
             }
             // should not happen because of infinite timeout
             IoAction::Disconnect => stream_error(&cmsg!(

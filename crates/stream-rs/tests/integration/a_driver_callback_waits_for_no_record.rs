@@ -31,6 +31,8 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
 use fact_budget::FACT_BUDGET;
 
+use super::a_bus_lock_has_one_owner::Debug;
+
 pub(super) const PORT: &str = "DEV";
 
 /// A port that calls `HELLO` back inside an asynInt32 write of 1, by another
@@ -40,7 +42,8 @@ pub(super) const PORT: &str = "DEV";
 /// write of `R` every callback thread is given `REC` to take, and the read
 /// after a write of `B` and an asynInt32 write of 3 last until `go`, if there
 /// is one. A write of `P12|3` gives the next two reads `12` and `3`, which call
-/// back as asynOctetBase's do from there on, the first after `go`.
+/// back as asynOctetBase's do from there on, the first after `go`; the piece
+/// `TIMEOUT` is a read's timeout.
 struct Dev {
     db: Arc<PvDatabase>,
     go: Arc<Mutex<Option<Receiver<()>>>>,
@@ -92,6 +95,12 @@ impl PortDriver for Dev {
         self.reads.fetch_add(1, Ordering::Relaxed);
         if let Some(piece) = self.pieces.pop_front() {
             self.wait_to_go();
+            if piece == b"TIMEOUT" {
+                return OctetReadResult::failed(AsynError::Status {
+                    status: AsynStatus::Timeout,
+                    message: "no input".into(),
+                });
+            }
             buf[..piece.len()].copy_from_slice(&piece);
             return OctetReadResult::ok(piece.len(), EomReason::empty());
         }
@@ -164,6 +173,19 @@ pub(super) async fn ioc(
     can_block: bool,
     beside: impl FnOnce(&PortHandle),
 ) -> Ioc {
+    let flags = PortFlags {
+        can_block,
+        ..PortFlags::default()
+    };
+    ioc_on(flags, protocol, records, beside).await
+}
+
+async fn ioc_on(
+    flags: PortFlags,
+    protocol: &str,
+    records: &str,
+    beside: impl FnOnce(&PortHandle),
+) -> Ioc {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("p.proto"), protocol).unwrap();
     // SAFETY: this process runs this test alone, no other thread of it yet.
@@ -171,10 +193,6 @@ pub(super) async fn ioc(
     stream_rs::asyn::register();
 
     let interfaces = InterfaceMask::OCTET_TRANSPORT | InterfaceMask::INT32;
-    let flags = PortFlags {
-        can_block,
-        ..PortFlags::default()
-    };
     let interrupts = InterfaceMask::OCTET | InterfaceMask::INT32;
     let writes = Arc::new(Mutex::new(Vec::new()));
     let mut base = PortDriverBase::new(PORT, 1, flags, interfaces, interrupts);
@@ -202,8 +220,10 @@ pub(super) async fn ioc(
         )
         .unwrap();
     let port = manager.find_port_handle(PORT).unwrap();
-    port.submit_blocking(RequestOp::Connect, AsynUser::new(0))
-        .unwrap();
+    for addr in [-1, 0] {
+        port.submit_blocking(RequestOp::Connect, AsynUser::new(0).with_addr(addr))
+            .unwrap();
+    }
     beside(&port);
 
     let builder = asyn_rs::adapter::register_asyn_device_support_for_builder(IocBuilder::new());
@@ -1409,6 +1429,78 @@ fn an_output_behind_an_empty_input() {
     }
 }
 
+fn polls_go_on(ioc: &Ioc, what: &str) {
+    let before = ioc.reads.load(Ordering::Relaxed);
+    let end = Instant::now() + Duration::from_secs(3);
+    while ioc.reads.load(Ordering::Relaxed) < before + 2 {
+        assert!(Instant::now() < end, "deaf after {what}");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+/// input by the driver's own thread ends the `in` of a read that then
+/// times out while the run waits.
+fn late_timeout(held: bool) {
+    test_block_on(async {
+        let commands = "in \"HELLO\"; wait 300; out \"T7\"; @replytimeout { out \"BAD\"; }";
+        let (ioc, go) = hearing(commands, b"PTIMEOUT").await;
+        let before = ioc.writes.lock().unwrap().len();
+        ioc.put("REC", "PROC", "1");
+        ioc.in_a_read();
+        let deliver = || ioc.driver(|port| port.interrupts().notify(octet("HELLO\n")));
+        if held {
+            ioc.while_held("REC", || {
+                deliver();
+                go.send(()).unwrap();
+                ioc.driver(Ioc::port_idle);
+            });
+        } else {
+            deliver();
+            go.send(()).unwrap();
+        }
+        ioc.until("N", "2").await;
+        let writes = ioc.writes.lock().unwrap()[before..].to_vec();
+        assert_eq!(writes, [b"T7\n".to_vec()]);
+        assert_eq!(ioc.get("REC.SEVR"), NO_ALARM);
+    });
+}
+
+#[test]
+fn a_late_timeout_does_not_end_a_wait() {
+    if !crate::common::ran_in_own_process() {
+        late_timeout(false);
+    }
+}
+
+#[test]
+fn a_late_timeout_does_not_end_a_wait_of_a_held_record() {
+    if !crate::common::ran_in_own_process() {
+        late_timeout(true);
+    }
+}
+
+/// The read under way as a piece of the reply comes from elsewhere finds
+/// nothing itself.
+#[test]
+fn a_late_timeout_does_not_end_a_reply_begun() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let commands = "in \"%d\"; @replytimeout { out \"BAD\"; }";
+        let (ioc, go) = hearing(commands, b"PTIMEOUT").await;
+        ioc.put("REC", "PROC", "1");
+        ioc.in_a_read();
+        ioc.driver(|port| port.interrupts().notify(octet("1")));
+        go.send(()).unwrap();
+        ioc.driver(Ioc::port_idle);
+        ioc.driver(|port| port.interrupts().notify(octet("2\n")));
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.get("REC"), "12");
+        assert_eq!(ioc.get("REC.SEVR"), NO_ALARM);
+    });
+}
+
 /// `REC` after a run that a read timeout ended behind `x`, the first piece of
 /// its second line.
 async fn after_a_piece() -> Ioc {
@@ -1503,6 +1595,53 @@ fn an_early_event_puts_no_later_run_ahead() {
             ioc.until("N", &n.to_string()).await;
         }
         assert_eq!(ahead, [false; 3], "runs done before their own event");
+    });
+}
+
+/// `REC` waiting for its poll, which the port has queued behind a write that
+/// lasts until it is told to end.
+async fn a_queued_poll(multi_device: bool, commands: &str) -> (Ioc, Sender<()>) {
+    let protocol = format!("Terminator = LF; PollPeriod = 2; p {{ {commands} }}");
+    let flags = PortFlags {
+        multi_device,
+        can_block: true,
+        ..PortFlags::default()
+    };
+    let ioc = ioc_on(flags, &protocol, NUMBER, |port| {
+        let off = RequestOp::SetAutoConnect { yes: false };
+        port.submit_blocking(off, AsynUser::new(0).with_addr(0))
+            .unwrap();
+    })
+    .await;
+    polls_go_on(&ioc, "init");
+    let (go, wait) = channel();
+    *ioc.go.lock().unwrap() = Some(wait);
+    let port = ioc.port.clone();
+    std::thread::spawn(move || port.write_int32_blocking(0, 0, 3));
+    ioc.in_a_read();
+    let debug = Debug::on();
+    stream_rs::error::set_stream_debug(2);
+    const POLL: &str = "timerExpired REC: queueRequest(";
+    let queued = debug.count(POLL);
+    // one from before `debug` may be queued: the port refuses the next
+    wait_until("a poll", || {
+        debug.count(POLL) > queued || debug.count("is already queued") > 0
+    });
+    (ioc, go)
+}
+
+/// C ends the clock of the wait for the event with it.
+#[test]
+fn an_old_poll_leaves_a_wait_for_an_event_its_timeout() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let (ioc, go) = a_queued_poll(false, "in \"%d\"; event(4) 300;").await;
+        ioc.driver(|port| port.interrupts().notify(octet("5\n")));
+        go.send(()).unwrap();
+        ioc.until("N", "1").await;
+        assert_eq!(ioc.get("REC.SEVR"), INVALID);
     });
 }
 

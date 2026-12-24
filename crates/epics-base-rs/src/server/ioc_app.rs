@@ -330,9 +330,10 @@ fn adopt_scan_owner(owner: crate::server::scan::ScanOwner) {
 /// The port's `iocRun` covers C's `scanRun` and `dbRunServers` halves.
 /// `dbCaRun` has no analogue here: the link sets ([`crate::server::database::LinkSet`])
 /// carry no run or pause method, so external links keep running across a
-/// pause — see [`ioc_pause`]. The connect-time CP pass, and the wait for the
-/// `recDynLink`s named while the IOC was not running, sit between the two
-/// halves in `run_built`, which `iocInit` and the shell's `iocRun` go through.
+/// pause — see [`ioc_pause`]. The first run's connect-time CP pass, and every
+/// run's wait for the `recDynLink`s named while the IOC was not running, sit
+/// between the two halves in `run_built`, which `iocInit` and the shell's
+/// `iocRun` go through.
 pub fn ioc_run() -> i32 {
     match ioc_run_begin() {
         Some(running) => {
@@ -2216,9 +2217,15 @@ pub(crate) async fn run_built(db: &Arc<PvDatabase>) -> bool {
     let Some(running) = ioc_run_begin() else {
         return false;
     };
-    // C `dbCaRun` (`iocInit.c:260`): the CP/CPP links' connect-time
-    // process, after `scanRun` and before the `iocRun` line.
-    db.process_cp_links_on_connect().await;
+    if running.from == IocState::Built {
+        // C `dbCaRun` (`iocInit.c:260`): the CP/CPP links' connect-time
+        // process, after `scanRun` and before the `iocRun` line.
+        db.process_cp_links_on_connect().await;
+    } else {
+        // The links ran through the pause, and the edge's jobs may hang on a
+        // device: C's `iocRun` waits for neither.
+        db.wait_for_starting_rec_dyn_links().await;
+    }
     running.finish();
     true
 }

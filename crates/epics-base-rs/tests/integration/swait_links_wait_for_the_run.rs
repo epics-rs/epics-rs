@@ -709,3 +709,52 @@ record(calc, "MP:M") { field(CALC, "A") }
     })
     .await;
 }
+
+/// The shell's `iocRun` after a pause returns with the work it has started,
+/// an asyn port's flush for one, still running.
+#[epics_macros_rs::epics_test]
+async fn no_job_of_a_resume_holds_the_shell_up() {
+    use epics_base_rs::runtime::interrupt_accept::EdgeDone;
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    static NEXT_LINE_SEEN: AtomicBool = AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let db_file = dir.path().join("job.db");
+    std::fs::write(&db_file, r#"record(ao, "JR:NEXT") { }"#).unwrap();
+    let load = format!("dbLoadRecords(\"{}\")", db_file.display());
+    let db = Arc::new(OnceLock::new());
+    let runner = db.clone();
+    [&load, "iocInit", "iocPause", "iocRun", "dbpf JR:NEXT 1"]
+        .iter()
+        .fold(IocApplication::new().port(56160), |app, line| {
+            app.startup_line(line)
+        })
+        .run(move |config| async move {
+            let gate = config.db.scan_control().interrupt_gate().clone();
+            let db = runner.get_or_init(|| config.db).clone();
+            gate.on_open(move || {
+                let db = db.clone();
+                EdgeDone::Job {
+                    name: "resume-job",
+                    job: Box::new(move || {
+                        let deadline = epics_base_rs::runtime::time::deadline_from_now(
+                            fact_budget::FACT_BUDGET / 4,
+                        );
+                        while num(&db, "JR:NEXT") != 1.0 && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        let seen = num(&db, "JR:NEXT") == 1.0;
+                        NEXT_LINE_SEEN.store(seen, Ordering::Relaxed);
+                    }),
+                }
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let gate = db.get().unwrap().scan_control().interrupt_gate();
+    gate.jobs_settled().await;
+    assert!(NEXT_LINE_SEEN.load(Ordering::Relaxed));
+    assert_eq!(epics_base_rs::server::ioc_app::ioc_shutdown(), 0);
+}

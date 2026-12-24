@@ -6637,16 +6637,18 @@ impl PvDatabase {
     /// its turn there; a `CANBLOCK` port's is only queued behind the port's
     /// requests, and a CP link on its I/O Intr records waits for it in its
     /// own first event, not here.
-    ///
-    /// Last it waits for the `recDynLink`s to this IOC's records that the
-    /// opened gate lets through, so what is processed from then on finds them
-    /// connected. Not for long: device support may keep such a record, or the
-    /// gate be closed again, for good.
     pub async fn process_cp_links_on_connect(&self) {
-        let gate = self.scan_control().interrupt_gate();
-        gate.jobs_settled().await;
+        self.scan_control().interrupt_gate().jobs_settled().await;
         self.inner.ca_run.run().await;
-        if gate.is_open()
+        self.wait_for_starting_rec_dyn_links().await;
+    }
+
+    /// Waits for the `recDynLink`s to this IOC's records that the opened gate
+    /// lets through, so what is processed from then on finds them connected.
+    /// Not for long: device support may keep such a record, or the gate be
+    /// closed again, for good.
+    pub(crate) async fn wait_for_starting_rec_dyn_links(&self) {
+        if self.scan_control().interrupt_gate().is_open()
             && let Some(starting) = self.async_handle().rec_dyn_links_starting()
         {
             let wait = crate::server::rec_dyn_link::OUTPUT_SEARCH;

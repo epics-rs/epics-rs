@@ -876,6 +876,8 @@ string  hsc_response;
         {                                                                   \
             refused = ERROR_COMM_ERROR;                                     \
             PVPUTSTR(errMsg, NAME " origin or limits not read");            \
+            /* puts that go on keep idle from its own poll */               \
+            PVPUT(locate, 1);                                               \
         }                                                                   \
         else if (LIMIT_TEST(LOW##_lo, pos_ag, LOW##_hi)                     \
              &&  LIMIT_TEST(HIGH##_lo, pos_bg, HIGH##_hi)                   \

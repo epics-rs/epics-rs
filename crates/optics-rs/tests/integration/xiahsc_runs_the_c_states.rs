@@ -1140,6 +1140,29 @@ async fn a_put_between_press_and_release_of_stop_is_taken() {
     h_axis(&rig, 1.5, 2.0).await;
 }
 
+/// A put that is refused for want of the origin has it read again: puts that
+/// come faster than the idle poll do not keep the axis out.
+#[epics_base_rs::epics_test]
+async fn an_axis_is_read_again_while_puts_go_on() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
+        hsc.reply_to("!H-1 R 2", "%H-1 OK");
+    };
+    let rig = rig::start(&xiahsc, "xiahsc.db", HV, setup, IDS).await;
+    said(&rig, "origin or limits not read").await;
+    rig.hsc.reply_to("!H-1 R 2", "%H-1 OK 800");
+    let start = Instant::now();
+    while v(&rig, "lRB") != 3.0 {
+        assert!(start.elapsed() < FACT_BUDGET, "{:?}", s(&rig, "errMsg"));
+        put_hsc(&rig, "l", "3").await;
+        ms(500).await;
+    }
+    h_axis(&rig, 3.0, 2.0).await;
+}
+
 /// The start of a move is a target like any other while the move runs.
 #[epics_base_rs::epics_test]
 async fn a_put_back_to_the_start_turns_a_move_back() {

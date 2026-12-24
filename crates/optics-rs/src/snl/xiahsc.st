@@ -503,6 +503,8 @@ int    v_valid;
     if (AXIS##_state == TARGET_LOST) {					\
       refused = ERROR_COMM_ERROR;					\
       PVPUTSTR (errMsg, NAME " origin or limits not read");		\
+      /* puts that go on keep idle from its own poll */			\
+      PVPUT (locate, 1);						\
     } else if (LIMIT_TEST (LOW##_lo, pos_ag, LOW##_hi)			\
            &&  LIMIT_TEST (HIGH##_lo, pos_bg, HIGH##_hi)		\
            &&  LIMIT_TEST (CENTER##_lo, center, CENTER##_hi)		\

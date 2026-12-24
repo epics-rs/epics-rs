@@ -60,6 +60,7 @@ source-guard = { path = "../source-guard" }
 # Dev-only and `path`-only too: the counting allocator of the `alloc` binary.
 alloc-count = { path = "../alloc-count" }
 own-process = { path = "../own-process" }
+named-port = { path = "../named-port" }
 tempfile = "3"
 
 [features]

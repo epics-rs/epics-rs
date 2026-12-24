@@ -1,6 +1,6 @@
 use asyn_rs::port::InterfaceMask;
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -8,6 +8,7 @@ use std::sync::Arc;
 use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute, NDAttributeList};
 use ad_core_rs::color::NDColorMode;
 use ad_core_rs::error::{ADError, ADResult};
+use ad_core_rs::memory::checked_product;
 use ad_core_rs::ndarray::{NDArray, NDDataType, NDDimension};
 use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::file_base::{NDFileOpenMode, NDFileWriter};
@@ -565,7 +566,7 @@ impl NDFileWriter for TiffWriter {
             ));
         }
         if mode.contains(NDFileOpenMode::READ) {
-            let bytes = std::fs::read(path).map_err(|e| open_failed(path, e))?;
+            let bytes = read_tiff(path).map_err(|e| open_failed(path, e))?;
             let directory = TiffDirectory::parse(&bytes).map_err(|e| open_failed(path, e))?;
             self.open = Some(OpenTiff::Read { bytes, directory });
             return Ok(());
@@ -665,6 +666,55 @@ fn tiff_error(m: &str) -> ADError {
     ADError::UnsupportedConversion(format!("TIFF decode error: {m}"))
 }
 
+/// The file's bytes, the rest of them only behind a TIFF header, which is all
+/// TIFFOpen reads of another file.
+fn read_tiff(path: &Path) -> ADResult<Vec<u8>> {
+    let mut file = crate::named_file::open(path)?;
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file).take(8).read_to_end(&mut bytes)?;
+    tiff_format(&bytes)?;
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn u16_at(bytes: &[u8], big_endian: bool, off: usize) -> ADResult<u16> {
+    bytes
+        .get(off..)
+        .and_then(|b| b.first_chunk())
+        .map(|&b| {
+            if big_endian {
+                u16::from_be_bytes(b)
+            } else {
+                u16::from_le_bytes(b)
+            }
+        })
+        .ok_or_else(|| tiff_error("truncated"))
+}
+
+/// Whether the file with these first 8 bytes is big-endian, and a BigTIFF.
+fn tiff_format(bytes: &[u8]) -> ADResult<(bool, bool)> {
+    // libtiff reads either byte order: the header and IFD in the file's,
+    // the samples swabbed to the host's (tif_postdecode).
+    let big_endian = match bytes.get(0..2) {
+        Some(b"II") => false,
+        Some(b"MM") => true,
+        _ => return Err(tiff_error("not a TIFF")),
+    };
+    let word = |off| u16_at(bytes, big_endian, off);
+    // A BigTIFF widens the IFD offset, the entry count, and each entry's
+    // count and value field to 8 bytes.
+    let big = match word(2)? {
+        42 => false,
+        43 if word(4)? == 8 && word(6)? == 0 => true,
+        _ => {
+            return Err(tiff_error(
+                "not a TIFF version 42, or 43 with 8-byte offsets",
+            ));
+        }
+    };
+    Ok((big_endian, big))
+}
+
 /// TIFFFetchStripThing cuts or zero-fills a table to the strip count; a
 /// strip past the file's entries reads 0 here without that table, which C
 /// allocates whole and crashes on for a 2^32-strip header.
@@ -708,27 +758,9 @@ impl TiffDirectory {
     fn parse(bytes: &[u8]) -> ADResult<Self> {
         let err = tiff_error;
 
-        // libtiff reads either byte order: the header and IFD in the file's,
-        // the samples swabbed to the host's (tif_postdecode).
-        let big_endian = match bytes.get(0..2) {
-            Some(b"II") => false,
-            Some(b"MM") => true,
-            _ => return Err(err("not a TIFF")),
-        };
+        let (big_endian, big) = tiff_format(bytes)?;
         // An offset read from a BigTIFF can be anywhere up to u64::MAX.
-        let read_u16 = |off: usize| -> ADResult<u16> {
-            bytes
-                .get(off..)
-                .and_then(|b| b.first_chunk())
-                .map(|&b| {
-                    if big_endian {
-                        u16::from_be_bytes(b)
-                    } else {
-                        u16::from_le_bytes(b)
-                    }
-                })
-                .ok_or_else(|| err("truncated"))
-        };
+        let read_u16 = |off: usize| u16_at(bytes, big_endian, off);
         let read_u32 = |off: usize| -> ADResult<u32> {
             bytes
                 .get(off..)
@@ -756,13 +788,6 @@ impl TiffDirectory {
                 .ok_or_else(|| err("truncated"))
         };
 
-        // A BigTIFF widens the IFD offset, the entry count, and each entry's
-        // count and value field to 8 bytes.
-        let big = match read_u16(2)? {
-            42 => false,
-            43 if read_u16(4)? == 8 && read_u16(6)? == 0 => true,
-            _ => return Err(err("not a TIFF version 42, or 43 with 8-byte offsets")),
-        };
         let field = if big { 8 } else { 4 };
         let word = |off: usize| -> ADResult<usize> {
             let v = if big {
@@ -1207,19 +1232,18 @@ impl TiffDirectory {
         if tiled {
             return Err(err("a tiled TIFF is not read"));
         }
+        // Checked first: no row or strip of the image is larger.
+        let sizes = dims.iter().map(|d| d.size);
+        let size = checked_product(sizes.chain([data_type.element_size()]))?;
         let num_strips = strips_per_plane * planes;
-        let mut array = pool.alloc(dims, data_type)?;
-        let image = array.data_mut().as_u8_slice_mut();
-        let size = image.len();
         let scanline = scanline as usize;
         let file_size = bytes.len() as u64;
         let estimate = (scanline * (height / strips_per_plane)) as u64;
-        let mut total = 0;
-        for strip in 0..num_strips {
-            // TIFFReadEncodedStrip: the strip's rows from the geometry, capped at
-            // what the image has left; the count only has to cover them.
+        // TIFFReadEncodedStrip: the strip's rows from the geometry, capped at
+        // what the image has `left`; the count only has to cover them.
+        let strip_bytes = |strip: usize, left: usize| {
             let rows = (height - strip % strips_per_plane * rows_per_strip).min(rows_per_strip);
-            let len = (rows * scanline).min(size - total);
+            let len = (rows * scanline).min(left);
             let offset = at(offsets, strip);
             let count = counts.as_deref().map_or(estimate, |c| at(c, strip));
             if count > file_size || offset > file_size - count {
@@ -1231,12 +1255,23 @@ impl TiffDirectory {
                 )));
             }
             let start = offset as usize;
-            let strip_bytes = &mut image[total..total + len];
-            strip_bytes.copy_from_slice(&bytes[start..start + len]);
+            Ok(&bytes[start..start + len])
+        };
+        // A header claims no memory its strips do not fill.
+        (0..num_strips).try_fold(size, |left, strip| {
+            strip_bytes(strip, left).map(|b| left - b.len())
+        })?;
+        let mut array = pool.alloc(dims, data_type)?;
+        let image = array.data_mut().as_u8_slice_mut();
+        let mut total = 0;
+        for strip in 0..num_strips {
+            let from = strip_bytes(strip, size - total)?;
+            let to = &mut image[total..total + from.len()];
+            to.copy_from_slice(from);
             if reverse_bits {
-                strip_bytes.iter_mut().for_each(|b| *b = b.reverse_bits());
+                to.iter_mut().for_each(|b| *b = b.reverse_bits());
             }
-            total += len;
+            total += from.len();
         }
         if big_endian != cfg!(target_endian = "big") {
             image
@@ -1639,6 +1674,39 @@ mod tests {
             assert_eq!(out.trace, lines);
         }
         std::fs::remove_file(&foreign).ok();
+    }
+
+    #[cfg(unix)]
+    fn read_open_error(path: &Path) -> String {
+        let array = NDArray::new(vec![NDDimension::new(1)], NDDataType::UInt8);
+        let error = TiffWriter::new()
+            .open_file(path, NDFileOpenMode::READ, &array)
+            .unwrap_err();
+        error.to_string()
+    }
+
+    /// 4 TiB of a file with another header are not read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_read_open_reads_a_tiff_header_first() {
+        let mut other = tempfile::NamedTempFile::new().unwrap();
+        for header in [&b"\x89HDF\r\n\x1a\n"[..], b"II+\0\x04\0\0\0", b""] {
+            other.as_file().set_len(0).unwrap();
+            std::io::Seek::rewind(&mut other).unwrap();
+            other.write_all(header).unwrap();
+            other.as_file().set_len(4 << 40).unwrap();
+            let error = read_open_error(other.path());
+            assert!(error.contains("not a TIFF"), "{header:?}: {error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_opens_regular_files_alone() {
+        crate::test_util::with_irregular_files(b"II", |path| {
+            let error = read_open_error(path);
+            assert!(error.contains("not a regular file"), "{path:?}: {error}");
+        });
     }
 
     /// C's FilePath and FileName are byte strings from the octet write to
@@ -4103,18 +4171,52 @@ mod tests {
 
     /// C sizes its strip tables to the strip count before it reads a strip,
     /// and crashes on a header of 2^32 - 2 one-row strips; the tables here
-    /// hold the file's entries, so the pool's limit refuses the image.
+    /// hold the file's entries, and no pixel is allocated for a strip the
+    /// file does not have, in a pool with no limit of its own.
     #[test]
-    fn strip_tables_are_not_sized_by_the_geometry() {
-        let file = TagFile {
-            values: &[(TAG_IMAGE_LENGTH, &[0xffff_fffe])],
-            ..TagFile::default()
-        };
-        let read = decode(
-            &file.file(),
-            NDAttributeList::new(),
-            &NDArrayPool::new(1 << 20),
-        );
-        assert!(read.is_err());
+    fn a_header_allocates_nothing_its_strips_do_not_fill() {
+        let s = TagFile::default();
+        let file = |values, bits| TagFile { values, bits, ..s }.file();
+        let pool = NDArrayPool::new(0);
+        for (name, file) in [
+            (
+                "one-row strips",
+                file(&[(TAG_IMAGE_LENGTH, &[0xffff_fffe])], 8),
+            ),
+            (
+                "one strip",
+                file(
+                    &[
+                        (TAG_IMAGE_LENGTH, &[0x7fff_ffff]),
+                        (TAG_ROWS_PER_STRIP, &[0x7fff_ffff]),
+                    ],
+                    8,
+                ),
+            ),
+            // 2^31 x 2^30 x 8 bytes, which wrap to none.
+            (
+                "2^64 bytes",
+                file(
+                    &[
+                        (TAG_IMAGE_WIDTH, &[1 << 31]),
+                        (TAG_IMAGE_LENGTH, &[1 << 30]),
+                        (TAG_ROWS_PER_STRIP, &[1 << 30]),
+                    ],
+                    64,
+                ),
+            ),
+        ] {
+            assert!(
+                decode(&file, NDAttributeList::new(), &pool).is_err(),
+                "{name}"
+            );
+            assert_eq!(
+                (pool.num_alloc_buffers(), pool.allocated_bytes()),
+                (0, 0),
+                "{name}"
+            );
+        }
+        let read = decode(&file(&[], 8), NDAttributeList::new(), &pool).unwrap();
+        assert_eq!(read.data().len(), 12);
     }
 }

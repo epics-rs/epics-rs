@@ -32,6 +32,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use ad_core_rs::error::ADResult;
+use ad_core_rs::memory::try_with_capacity;
 use ad_core_rs::ndarray::{
     NDArray, NDDataBuffer, NDDataType, NDDataView, NDDataViewMut, NDDimension,
 };
@@ -249,10 +251,8 @@ struct TimeSeriesState {
     pool: PluginPool,
     /// C `pTimeCircular_`: `[num_time_points, num_signals]` of `data_type`,
     /// indexed `signal * num_time_points + t`. `None` where C's is NULL, after
-    /// the pool refused it.
+    /// its memory was refused. C's `timeStamp_` beside it is never read.
     circular: Option<NDArray>,
-    /// C `timeStamp_`: per-output-point source timestamps (length `num_time_points`).
-    time_stamp: Vec<f64>,
     /// C `startTime_`.
     start_time: Instant,
     /// C `uniqueId_`, the uniqueId of the next posted NDArray.
@@ -299,14 +299,14 @@ impl TimeSeriesState {
             acquiring: false,
             pool: PluginPool::new(DriverPool::standalone(0)),
             circular: None,
-            time_stamp: vec![0.0; num_time_points],
             start_time: Instant::now(),
             unique_id: 0,
             epics_ts: EpicsTimestamp::default(),
             p: Params::sentinel(),
         };
-        // C's constructor allocateArrays (:88).
-        state.allocate_arrays();
+        // C's constructor allocateArrays (:88). A refusal leaves no buffer,
+        // which the first frame's allocateArrays reports.
+        let _ = state.allocate_arrays(&mut Vec::new());
         state
     }
 
@@ -314,52 +314,56 @@ impl TimeSeriesState {
     /// `i * averagingTimeActual_`; Circular mode ends at 0 with
     /// `-(numTimePoints_-1-i) * averagingTimeActual_`. Returns the `TS_TIME_AXIS`
     /// update (C `doCallbacksFloat64Array(timeAxis_, ..., P_TSTimeAxis, 0)`).
-    fn create_axis_array(&self) -> Vec<ParamUpdate> {
-        let axis: Vec<f64> = (0..self.num_time_points)
-            .map(|i| match self.acquire_mode {
-                AcquireMode::Fixed => i as f64 * self.averaging_time_actual,
-                AcquireMode::Circular => {
-                    -(((self.num_time_points - 1) - i) as f64) * self.averaging_time_actual
-                }
-            })
-            .collect();
-        vec![ParamUpdate::float64_array(self.p.ts_time_axis, axis)]
+    fn create_axis_array(&self) -> ADResult<ParamUpdate> {
+        let mut axis = try_with_capacity(self.num_time_points)?;
+        axis.extend((0..self.num_time_points).map(|i| match self.acquire_mode {
+            AcquireMode::Fixed => i as f64 * self.averaging_time_actual,
+            AcquireMode::Circular => {
+                -(((self.num_time_points - 1) - i) as f64) * self.averaging_time_actual
+            }
+        }));
+        Ok(ParamUpdate::float64_array(self.p.ts_time_axis, axis))
     }
 
     /// C `acquireReset` (NDPluginTimeSeries.cpp:137-145): zero the circular buffer
-    /// and timestamps, reset `currentTimePoint_`, restart `startTime_`. C keeps
-    /// the point in progress, so samples from before an Acquire, AcquireMode,
-    /// NumPoints or input change land in point 0 of the new series, and a slot
-    /// above a shrunk signal count keeps its sum until the count grows back;
-    /// that C bug is not copied.
-    fn acquire_reset(&mut self) -> Vec<ParamUpdate> {
+    /// and reset `currentTimePoint_`, restart `startTime_`. C keeps the point
+    /// in progress, so samples from before an Acquire, AcquireMode, NumPoints
+    /// or input change land in point 0 of the new series, and a slot above a
+    /// shrunk signal count keeps its sum until the count grows back; that C bug
+    /// is not copied.
+    fn acquire_reset(&mut self) -> ParamUpdate {
         if let Some(circular) = &mut self.circular {
             circular.data_mut().as_u8_slice_mut().fill(0);
         }
         self.restart_average();
-        self.time_stamp.iter_mut().for_each(|v| *v = 0.0);
         self.current_time_point = 0;
         self.start_time = Instant::now();
-        vec![ParamUpdate::int32(self.p.ts_current_point, 0)]
+        ParamUpdate::int32(self.p.ts_current_point, 0)
     }
 
     /// C `allocateArrays` (NDPluginTimeSeries.cpp:115-135): (re)size the circular
-    /// buffer and timestamps to `numSignals_ * numTimePoints_`, rebuild the axis,
-    /// and reset acquisition.
-    fn allocate_arrays(&mut self) -> Vec<ParamUpdate> {
+    /// buffer to `numSignals_ * numTimePoints_`, rebuild the axis, and reset
+    /// acquisition. C dereferences refused memory (:141); here neither array is
+    /// left and the plugin goes on with no buffer.
+    fn allocate_arrays(&mut self, updates: &mut Vec<ParamUpdate>) -> ADResult<()> {
         // C releases the old buffer before it allocates the new one (:125).
         self.circular = None;
         let dims = vec![
             NDDimension::new(self.num_time_points),
             NDDimension::new(self.num_signals),
         ];
-        // C dereferences a refused alloc (:141); the pool has printed its
-        // line, and the plugin goes on with no buffer.
-        self.circular = self.pool.current().pool().alloc(dims, self.data_type).ok();
-        self.time_stamp = vec![0.0; self.num_time_points];
-        let mut updates = self.create_axis_array();
-        updates.extend(self.acquire_reset());
-        updates
+        let made = self
+            .pool
+            .current()
+            .pool()
+            .alloc(dims, self.data_type)
+            .and_then(|circular| Ok((circular, self.create_axis_array()?)))
+            .map(|(circular, axis)| {
+                self.circular = Some(circular);
+                updates.push(axis);
+            });
+        updates.push(self.acquire_reset());
+        made
     }
 
     fn restart_average(&mut self) {
@@ -370,7 +374,7 @@ impl TimeSeriesState {
     /// C `computeNumAverage` (NDPluginTimeSeries.cpp:97-113): derive `numAverage_`
     /// from the requested averaging time and the driver's time-per-point, then
     /// post the actual averaging time, the averaging count, and the rescaled axis.
-    fn compute_num_average(&mut self) -> Vec<ParamUpdate> {
+    fn compute_num_average(&mut self, updates: &mut Vec<ParamUpdate>) -> ADResult<()> {
         if self.time_per_point == 0.0 {
             self.num_average = 1;
             self.averaging_time_actual = self.averaging_time_requested;
@@ -383,12 +387,12 @@ impl TimeSeriesState {
         // C zeroes only numAveraged_ (:108), so the next point divides the
         // old partial sum by the new count; that C bug is not copied.
         self.restart_average();
-        let mut updates = vec![
+        updates.extend([
             ParamUpdate::float64(self.p.ts_averaging_time, self.averaging_time_actual),
             ParamUpdate::int32(self.p.ts_num_average, self.num_average as i32),
-        ];
-        updates.extend(self.create_axis_array());
-        updates
+        ]);
+        updates.push(self.create_axis_array()?);
+        Ok(())
     }
 
     /// C `doTimeSeriesCallbacks` (NDPluginTimeSeries.cpp:296-385): the
@@ -398,18 +402,18 @@ impl TimeSeriesState {
         &mut self,
         array_callbacks: &ArrayCallbacks,
         posts: &mut Vec<(usize, Arc<NDArray>)>,
-    ) -> Vec<ParamUpdate> {
+        updates: &mut Vec<ParamUpdate>,
+    ) -> ADResult<()> {
         // C reads a refused buffer through NULL (:269); with none there is
         // nothing to post.
         let Some(circular) = &self.circular else {
-            return Vec::new();
+            return Ok(());
         };
-        let updates = self.time_series_waveforms(circular);
+        updates.extend(self.time_series_waveforms(circular)?);
         if array_callbacks.get() {
-            let values = circular.data().to_f64_vec();
-            self.post_time_series_arrays(&values, posts);
+            self.post_time_series_arrays(posts)?;
         }
-        updates
+        Ok(())
     }
 
     /// C :341-385: the whole series as a 2-D `[numTimePoints, numSignals]`
@@ -418,48 +422,52 @@ impl TimeSeriesState {
     /// rotates it so the oldest point is first. Each post comes from C's
     /// `pNDArrayPool`, the last frame's pool (NDPluginDriver.cpp:419), as
     /// C's `copy` and `alloc` do (:347-351, :374), on the frame and write
-    /// path alike; one the pool refuses is not posted.
-    fn post_time_series_arrays(&mut self, values: &[f64], posts: &mut Vec<(usize, Arc<NDArray>)>) {
+    /// path alike; one the pool refuses is not posted, and is the error once
+    /// the others are.
+    fn post_time_series_arrays(&mut self, posts: &mut Vec<(usize, Arc<NDArray>)>) -> ADResult<()> {
+        let Some(circular) = &self.circular else {
+            return Ok(());
+        };
         let ntp = self.num_time_points;
         let ns = self.num_signals;
-        let cur = self.current_time_point;
-        let mut series = Vec::with_capacity(ns * ntp);
-        for ring in values.chunks(ntp).take(ns) {
-            match self.acquire_mode {
-                AcquireMode::Fixed => series.extend_from_slice(ring),
-                AcquireMode::Circular => {
-                    series.extend_from_slice(&ring[cur..]);
-                    series.extend_from_slice(&ring[..cur]);
-                }
-            }
-        }
+        let data_type = self.data_type;
+        let row = ntp * data_type.element_size();
+        let oldest = match self.acquire_mode {
+            AcquireMode::Fixed => 0,
+            AcquireMode::Circular => self.current_time_point * data_type.element_size(),
+        };
         let unique_id = self.unique_id;
         self.unique_id = self.unique_id.wrapping_add(1);
         let time_stamp = EpicsTimestamp::now().as_f64();
         let epics_ts = self.epics_ts;
-        let data_type = self.data_type;
         let pool = self.pool.current();
-        let make = |dims: Vec<NDDimension>, values: &[f64]| -> Option<Arc<NDArray>> {
-            let mut arr = pool.pool().alloc(dims, data_type).ok()?;
-            arr.data_mut().fill_from_f64(values);
+        let mut post = |addr: usize, dims: Vec<NDDimension>, first: usize| -> ADResult<()> {
+            let mut arr = pool.pool().alloc(dims, data_type)?;
+            let rings = circular.data().as_u8_slice()[first * row..].chunks(row);
+            let series = arr.data_mut().as_u8_slice_mut().chunks_mut(row);
+            for (to, ring) in series.zip(rings) {
+                let (newest, oldest) = ring.split_at(oldest);
+                to[..oldest.len()].copy_from_slice(oldest);
+                to[oldest.len()..].copy_from_slice(newest);
+            }
             arr.unique_id = unique_id;
             arr.time_stamp = time_stamp;
             arr.timestamp = epics_ts;
-            Some(Arc::new(arr))
+            posts.push((addr, Arc::new(arr)));
+            Ok(())
         };
-        posts.extend(
-            make(vec![NDDimension::new(ntp), NDDimension::new(ns)], &series).map(|a| (ns, a)),
-        );
-        for (signal, row) in series.chunks(ntp).enumerate() {
-            posts.extend(make(vec![NDDimension::new(ntp)], row).map(|a| (signal, a)));
+        let mut posted = post(ns, vec![NDDimension::new(ntp), NDDimension::new(ns)], 0);
+        for signal in 0..ns {
+            posted = posted.and(post(signal, vec![NDDimension::new(ntp)], signal));
         }
+        posted
     }
 
     /// C `doTimeSeriesCallbacksT` (NDPluginTimeSeries.cpp:263-290): emit one
     /// `TS_TIME_SERIES` Float64Array per signal at `addr == signal`. Fixed mode
     /// emits the filled prefix (`currentTimePoint_` points); Circular mode emits
     /// the full ring rotated so the oldest point is first.
-    fn time_series_waveforms(&self, circular: &NDArray) -> Vec<ParamUpdate> {
+    fn time_series_waveforms(&self, circular: &NDArray) -> ADResult<Vec<ParamUpdate>> {
         let at = |index| {
             circular
                 .data()
@@ -467,40 +475,23 @@ impl TimeSeriesState {
                 .expect("index inside the circular buffer")
         };
         let ntp = self.num_time_points;
-        let mut updates = Vec::with_capacity(self.num_signals);
-        match self.acquire_mode {
-            AcquireMode::Fixed => {
-                for signal in 0..self.num_signals {
-                    let start = signal * ntp;
-                    let series = (start..start + self.current_time_point).map(at).collect();
-                    updates.push(ParamUpdate::float64_array_addr(
-                        self.p.ts_time_series,
-                        signal as i32,
-                        series,
-                    ));
-                }
-            }
-            AcquireMode::Circular => {
-                for signal in 0..self.num_signals {
-                    let base = signal * ntp;
-                    let mut series = Vec::with_capacity(ntp);
-                    let mut time_in = self.current_time_point;
-                    for _ in 0..ntp {
-                        series.push(at(base + time_in));
-                        time_in += 1;
-                        if time_in >= ntp {
-                            time_in = 0;
-                        }
-                    }
-                    updates.push(ParamUpdate::float64_array_addr(
-                        self.p.ts_time_series,
-                        signal as i32,
-                        series,
-                    ));
-                }
-            }
-        }
-        updates
+        let (oldest, len) = match self.acquire_mode {
+            AcquireMode::Fixed => (0, self.current_time_point),
+            AcquireMode::Circular => (self.current_time_point, ntp),
+        };
+        (0..self.num_signals)
+            .map(|signal| {
+                let start = signal * ntp;
+                let mut series = try_with_capacity(len)?;
+                series.extend((start + oldest..start + len).map(at));
+                series.extend((start..start + oldest).map(at));
+                Ok(ParamUpdate::float64_array_addr(
+                    self.p.ts_time_series,
+                    signal as i32,
+                    series,
+                ))
+            })
+            .collect()
     }
 
     /// C `doAddToTimeSeriesT` (NDPluginTimeSeries.cpp:168-213): accumulate each
@@ -509,22 +500,25 @@ impl TimeSeriesState {
     /// Fixed mode a full buffer stops acquisition and fires the per-signal
     /// callbacks; in Circular mode the write position wraps. Returns how many
     /// of `updates` C has set when the posts' `getAttributes` reads them
-    /// (:363), when this frame posted.
+    /// (:363), when this frame posted, and what was refused of the posts.
     fn add_to_time_series(
         &mut self,
         array: &NDArray,
         array_callbacks: &ArrayCallbacks,
         posts: &mut Vec<(usize, Arc<NDArray>)>,
         updates: &mut Vec<ParamUpdate>,
-    ) -> Option<usize> {
+    ) -> (Option<usize>, ADResult<()>) {
         // C takes `pTimeCircular_->pData` first (:173); a refused buffer
         // takes no point.
-        let circular = self.circular.as_mut()?;
+        let Some(circular) = self.circular.as_mut() else {
+            return (None, Ok(()));
+        };
         let num_signals_in = self.num_signals_in.max(0) as usize;
         if num_signals_in == 0 {
-            return None;
+            return (None, Ok(()));
         }
         let mut set_at_post = None;
+        let mut posted = Ok(());
         let data = array.data();
         // C reads `numTimes` time points; 1-D arrays are a single time point.
         let mut num_times = if array.dims.len() == 2 {
@@ -558,7 +552,6 @@ impl TimeSeriesState {
                 self.average_store[s] = 0.0;
             }
             self.num_averaged = 0;
-            self.time_stamp[self.current_time_point] = array.time_stamp;
             self.current_time_point += 1;
             if self.current_time_point >= ntp {
                 match self.acquire_mode {
@@ -566,7 +559,7 @@ impl TimeSeriesState {
                         // C setIntegerParam(P_TSAcquire, 0); doTimeSeriesCallbacks(); break.
                         self.acquiring = false;
                         updates.push(ParamUpdate::int32(self.p.ts_acquire, 0));
-                        updates.extend(self.do_time_series_callbacks(array_callbacks, posts));
+                        posted = self.do_time_series_callbacks(array_callbacks, posts, updates);
                         set_at_post = Some(updates.len());
                         break;
                     }
@@ -583,7 +576,7 @@ impl TimeSeriesState {
         ));
         let elapsed = self.start_time.elapsed().as_secs_f64();
         updates.push(ParamUpdate::float64(self.p.ts_elapsed_time, elapsed));
-        set_at_post
+        (set_at_post, posted)
     }
 }
 
@@ -633,8 +626,10 @@ impl NDPluginProcess for TimeSeriesProcessor {
         let value = verdict.kept();
         let mut state = self.state.lock();
         let p = &state.p;
+        let mut keep = value;
         let mut posts = Vec::new();
-        let updates = if reason == p.ts_num_points {
+        let mut updates = Vec::new();
+        let done = if reason == p.ts_num_points {
             // allocateArrays sizes from the address-0 value whatever address
             // was written (:121). C sizes the buffers from any value; 0
             // overruns them on the next point and a negative one fails the
@@ -642,30 +637,43 @@ impl NDPluginProcess for TimeSeriesProcessor {
             if addr == 0 {
                 state.num_time_points = value.max(1) as usize;
             }
-            state.allocate_arrays()
+            state.allocate_arrays(&mut updates)
         } else if reason == p.ts_acquire_mode {
             state.acquire_mode = if value == 0 {
                 AcquireMode::Fixed
             } else {
                 AcquireMode::Circular
             };
-            let mut updates = state.acquire_reset();
-            updates.extend(state.create_axis_array());
-            updates
+            updates.push(state.acquire_reset());
+            state.create_axis_array().map(|axis| updates.push(axis))
         } else if reason == p.ts_acquire {
-            // processCallbacks reads the address-0 value (:425).
-            if addr == 0 {
+            let done = if value == 0 {
+                state.do_time_series_callbacks(&self.array_callbacks, &mut posts, &mut updates)
+            } else if state.circular.is_none() {
+                state.allocate_arrays(&mut updates)
+            } else {
+                updates.push(state.acquire_reset());
+                Ok(())
+            };
+            if value != 0 && done.is_err() {
+                // No buffer, no start.
+                keep = state.acquiring as i32;
+            } else if addr == 0 {
+                // processCallbacks reads the address-0 value (:425).
                 state.acquiring = value != 0;
             }
-            if value != 0 {
-                state.acquire_reset()
-            } else {
-                state.do_time_series_callbacks(&self.array_callbacks, &mut posts)
-            }
+            done
         } else if reason == p.ts_read {
-            state.do_time_series_callbacks(&self.array_callbacks, &mut posts)
+            state.do_time_series_callbacks(&self.array_callbacks, &mut posts, &mut updates)
         } else {
             return verdict.into();
+        };
+        let verdict = match done {
+            Ok(()) => verdict,
+            Err(e) => WriteVerdict::Refuse {
+                keep,
+                message: format!("NDPluginTimeSeries::writeInt32: {e}"),
+            },
         };
         // C stores the written value (:455) before the posts read it.
         if !posts.is_empty()
@@ -700,7 +708,15 @@ impl NDPluginProcess for TimeSeriesProcessor {
         } else {
             return verdict.into();
         }
-        let updates = state.compute_num_average();
+        let mut updates = Vec::new();
+        let done = state.compute_num_average(&mut updates);
+        let verdict = match done {
+            Ok(()) => verdict,
+            Err(e) => WriteVerdict::Refuse {
+                keep: value,
+                message: format!("NDPluginTimeSeries::writeFloat64: {e}"),
+            },
+        };
         WriteOutcome::from(verdict).set_updates(updates).settled()
     }
 
@@ -722,6 +738,7 @@ impl NDPluginProcess for TimeSeriesProcessor {
 
         let mut updates: Vec<ParamUpdate> = Vec::new();
         let mut posts = Vec::new();
+        let mut made = Ok(());
 
         // C: reallocate when the data type or the input signal count changes.
         let num_signals_in = array.dims[0].size;
@@ -731,14 +748,14 @@ impl NDPluginProcess for TimeSeriesProcessor {
             state.num_signals_in = num_signals_in as i64;
             state.num_signals = num_signals_in.min(state.max_signals);
             self.framed.store(true, Ordering::Release);
-            updates.extend(state.allocate_arrays());
+            made = state.allocate_arrays(&mut updates);
         }
 
         // C: only accumulate while P_TSAcquire is set.
-        let set_at_post = if state.acquiring {
+        let (set_at_post, posted) = if state.acquiring {
             state.add_to_time_series(array, &self.array_callbacks, &mut posts, &mut updates)
         } else {
-            None
+            (None, Ok(()))
         };
 
         // Off the state lock: the evaluation waits on the actor, whose
@@ -753,6 +770,12 @@ impl NDPluginProcess for TimeSeriesProcessor {
         }
         let mut result = ProcessResult::sink(coalesce_updates(updates));
         result.addressed = posts;
+        result.trace.extend(made.and(posted).err().map(|e| {
+            (
+                asyn_rs::trace::TraceMask::ERROR,
+                format!("NDPluginTimeSeries::processCallbacks: error, {e}\n"),
+            )
+        }));
         result
     }
 
@@ -769,7 +792,7 @@ impl NDPluginProcess for TimeSeriesProcessor {
         // point, the plugin's own.
         let state = self.state.get_mut();
         state.pool = pool;
-        state.allocate_arrays();
+        let _ = state.allocate_arrays(&mut Vec::new());
     }
 
     fn plugin_type(&self) -> &str {
@@ -1039,7 +1062,7 @@ mod tests {
         {
             let mut st = proc.state.lock();
             st.num_time_points = 3;
-            let _ = st.allocate_arrays();
+            st.allocate_arrays(&mut Vec::new()).unwrap();
             st.acquiring = true;
         }
         let arr = NDArray::with_data(
@@ -1151,6 +1174,44 @@ mod tests {
         assert_eq!(side_array(&out, series, 0), None);
         assert!(out.addressed.0.is_empty());
         assert_eq!(pool.allocated_bytes(), 0);
+    }
+
+    /// The posts the pool has no room for are the frame's or the write's
+    /// error; the others still go out.
+    #[test]
+    fn a_post_the_pool_refuses_is_an_error() {
+        // The 12-byte buffer and one 6-byte signal.
+        let pool = DriverPool::standalone(12 + 6);
+        let proc = on_pool("TST_TS_POST_REFUSED", &pool);
+
+        let res = proc.process_array(&three_points(), pool.pool());
+
+        let posted: Vec<usize> = res.addressed.iter().map(|(addr, _)| *addr).collect();
+        assert_eq!(posted, [0]);
+        let [(_, line)] = res.trace.as_slice() else {
+            panic!("{} lines", res.trace.len());
+        };
+        assert!(
+            line.starts_with("NDPluginTimeSeries::processCallbacks: error, "),
+            "{line}"
+        );
+        let mut base = PortDriverBase::new(
+            "TST_TS_POST_REFUSED_B",
+            3,
+            PortFlags::default(),
+            InterfaceMask::NONE,
+            InterfaceMask::NONE,
+        );
+        let read = proc.state.lock().p.ts_read;
+        let out = proc.validate_int32(
+            read,
+            0,
+            1,
+            WriteVerdict::Accept(1),
+            &mut ad_core_rs::plugin::runtime::WritePort::new(&mut base),
+        );
+        assert!(matches!(out.verdict, WriteVerdict::Refuse { keep: 1, .. }));
+        assert!(out.addressed.0.is_empty());
     }
 
     fn side_array(out: &WriteOutcome<i32>, reason: usize, addr: i32) -> Option<Vec<f64>> {
@@ -1407,7 +1468,10 @@ mod tests {
         // numAverage = 3 via timePerPoint=1, averagingTime=3.
         proc.state.lock().time_per_point = 1.0;
         proc.state.lock().averaging_time_requested = 3.0;
-        let _ = proc.state.lock().compute_num_average();
+        proc.state
+            .lock()
+            .compute_num_average(&mut Vec::new())
+            .unwrap();
         assert_eq!(proc.state.lock().num_average, 3);
         proc.state.lock().acquiring = true;
 
@@ -1496,7 +1560,8 @@ mod tests {
         let updates = {
             let state = proc.state.lock();
             state.time_series_waveforms(state.circular.as_ref().unwrap())
-        };
+        }
+        .unwrap();
         let wf = updates
             .iter()
             .find_map(|u| match u {
@@ -1639,11 +1704,11 @@ mod tests {
         let proc = make_proc(1, "TST_TS_AXIS");
         proc.state.lock().num_time_points = 4;
         // Realloc to size the axis (first frame would also do this).
-        let _ = proc.state.lock().allocate_arrays();
+        proc.state.lock().allocate_arrays(&mut Vec::new()).unwrap();
 
         // Fixed axis: 0, 1, 2, 3 (averagingTimeActual == 1).
-        let fixed = proc.state.lock().create_axis_array();
-        let fixed_axis = match &fixed[0] {
+        let fixed = proc.state.lock().create_axis_array().unwrap();
+        let fixed_axis = match &fixed {
             ParamUpdate::Float64Array { value, .. } => value.clone(),
             _ => panic!("expected axis"),
         };
@@ -1651,8 +1716,8 @@ mod tests {
 
         // Circular axis ends at 0: -3, -2, -1, 0.
         proc.state.lock().acquire_mode = AcquireMode::Circular;
-        let circ = proc.state.lock().create_axis_array();
-        let circ_axis = match &circ[0] {
+        let circ = proc.state.lock().create_axis_array().unwrap();
+        let circ_axis = match &circ {
             ParamUpdate::Float64Array { value, .. } => value.clone(),
             _ => panic!("expected axis"),
         };
@@ -1808,7 +1873,10 @@ mod tests {
         let proc = make_proc(1, "TST_TS_NAVG");
         proc.state.lock().time_per_point = 0.5;
         proc.state.lock().averaging_time_requested = 2.0;
-        proc.state.lock().compute_num_average();
+        proc.state
+            .lock()
+            .compute_num_average(&mut Vec::new())
+            .unwrap();
         // (int)(2.0/0.5 + 0.5) = (int)4.5 = 4; actual = 0.5 * 4 = 2.0.
         assert_eq!(proc.state.lock().num_average, 4);
         assert_eq!(proc.state.lock().averaging_time_actual, 2.0);
@@ -1816,7 +1884,10 @@ mod tests {
         // timePerPoint == 0 => numAverage 1, actual == requested.
         proc.state.lock().time_per_point = 0.0;
         proc.state.lock().averaging_time_requested = 7.0;
-        proc.state.lock().compute_num_average();
+        proc.state
+            .lock()
+            .compute_num_average(&mut Vec::new())
+            .unwrap();
         assert_eq!(proc.state.lock().num_average, 1);
         assert_eq!(proc.state.lock().averaging_time_actual, 7.0);
     }

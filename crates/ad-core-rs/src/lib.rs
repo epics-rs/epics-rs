@@ -69,6 +69,7 @@ pub mod convert;
 pub mod driver;
 pub mod error;
 pub mod finalize;
+pub mod memory;
 pub mod ndarray;
 pub mod ndarray_pool;
 pub mod params;

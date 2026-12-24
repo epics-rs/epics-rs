@@ -233,7 +233,8 @@ async fn r9_65_odly_fetches_dol_at_delay_end_not_delay_start() {
             "the delay-END fetch sees the value the source holds NOW ({moved}), \
              not the one it held when the delay started: {fetched:?}"
         );
-        moved += 1.0;
+        // A step of 1 would reach the 99 a DOL never fetched leaves in DOLD.
+        moved += 100.0;
         let mut v1 = epics_base_rs::server::database::ProcStack::new();
         db.process_record_with_links("W", &mut v1).await.unwrap();
     }

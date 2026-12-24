@@ -652,6 +652,7 @@ string  hsc_response;
 #define TARGET_READ     (2)     /* as read back */
 #define TARGET_ASKED    (3)     /* taken from a client, not sent */
 #define TARGET_SENT     (4)     /* sent, the end of the move not seen */
+#define TARGET_BESIDE   (5)     /* sent, and one position beside it was read */
 
 #define PUT_SEEN(LOW,HIGH,CENTER,GAP)                       \
     (efTest(LOW##_event_mon) || efTest(HIGH##_event_mon)    \
@@ -813,15 +814,21 @@ string  hsc_response;
         ENTER(AXIS,TARGET_STALE,LOW,HIGH,CENTER,GAP);\
     }                                               \
 }
-/* A position was read: it is the target, unless one waits to be sent. One
-** beside the target of a move can be of before the move, or the move is over
-** (command lost, killed at the front panel): the next position says. */
-#define TARGETS_READ(AXIS,LOW,HIGH,CENTER,GAP)              \
-{                                                           \
-    if (AXIS##_state == TARGET_SENT && !arrived)            \
-        ENTER(AXIS,TARGET_STALE,LOW,HIGH,CENTER,GAP)        \
-    else if (AXIS##_state != TARGET_ASKED)                  \
-        ENTER(AXIS,TARGET_READ,LOW,HIGH,CENTER,GAP)         \
+/* A position was read: the axis stands, and the position is the target unless
+** one waits to be sent. One beside the target of a move can be of before the
+** move, or the move is over (command lost, killed at the front panel): it goes
+** on until the next answer says. */
+#define TARGETS_READ(AXIS,AXIS_BUSY,LOW,HIGH,CENTER,GAP)            \
+{                                                                   \
+    if (AXIS##_state == TARGET_SENT && !arrived)                    \
+        ENTER(AXIS,TARGET_BESIDE,LOW,HIGH,CENTER,GAP)               \
+    else                                                            \
+    {                                                               \
+        PVPUT(AXIS_BUSY, MOTOR_IDLE);                               \
+        if (AXIS##_state != TARGET_LOST                             \
+        &&  AXIS##_state != TARGET_ASKED)                           \
+            ENTER(AXIS,TARGET_READ,LOW,HIGH,CENTER,GAP);            \
+    }                                                               \
 }
 #define EARLIER(A,B)    (((A) > 0) && (((B) == 0) || ((A) < (B))) ? (A) : (B))
 #define OBEY(VAR,PLACE,FOLLOW)                              \
@@ -883,7 +890,7 @@ string  hsc_response;
         if (refused) { PVPUT(error, refused); } else { REST_ERROR(); }      \
     }                                                                       \
     SHOW_ALL(LOW,HIGH,CENTER,GAP);                                          \
-    if (AXIS##_state != TARGET_ASKED && AXIS##_state != TARGET_SENT)        \
+    if (AXIS##_state < TARGET_ASKED)                                        \
         BUSY_OFF(AXIS,LOW,HIGH,CENTER,GAP);                                 \
 }
 /* send pos_ag and pos_bg in raw (motor) coordinates, unless a stop came */
@@ -1394,9 +1401,9 @@ ss xiahsc {
         }
       }
       /* the next position says where a refused move left the blades */
-      if (!strcmp(id, hID) && h_state == TARGET_SENT)
+      if (!strcmp(id, hID) && h_state >= TARGET_SENT)
         ENTER(h, TARGET_STALE, l, r, h0, width);
-      if (!strcmp(id, vID) && v_state == TARGET_SENT)
+      if (!strcmp(id, vID) && v_state >= TARGET_SENT)
         ENTER(v, TARGET_STALE, b, t, v0, height);
     } state idle
     /*
@@ -1407,9 +1414,13 @@ ss xiahsc {
       if (!strcmp(id, hID)) { 
         h_silent = 0;
         PVPUT(hBusy,   MOTOR_BUSY);
+        if (h_state == TARGET_BESIDE)
+          ENTER(h, TARGET_SENT, l, r, h0, width);
       } else if (!strcmp(id, vID)) {
         v_silent = 0;
         PVPUT(vBusy,   MOTOR_BUSY);
+        if (v_state == TARGET_BESIDE)
+          ENTER(v, TARGET_SENT, b, t, v0, height);
       }
       REST_ERROR();
     } state idle
@@ -1467,8 +1478,7 @@ ss xiahsc {
           PVPUT(width_RB, width_old);
           PVPUT(h0_RB, h0_old);
         }
-        PVPUT(hBusy,   MOTOR_IDLE);
-        if (h_state != TARGET_LOST) TARGETS_READ(h, l, r, h0, width);
+        TARGETS_READ(h, hBusy, l, r, h0, width);
       }
       /* vertical */
       if (!strcmp(id, vID)) { 
@@ -1493,8 +1503,7 @@ ss xiahsc {
           PVPUT(height_RB, height_old);
           PVPUT(v0_RB, v0_old);
         }
-        PVPUT(vBusy,   MOTOR_IDLE);
-        if (v_state != TARGET_LOST) TARGETS_READ(v, b, t, v0, height);
+        TARGETS_READ(v, vBusy, b, t, v0, height);
       }
     } state idle
   }

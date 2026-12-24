@@ -1372,6 +1372,29 @@ async fn a_put_repeated_after_a_second_stop_is_taken() {
     }
 }
 
+/// A position of before the move can come after its `M`. The move is still
+/// one to interrupt.
+#[epics_base_rs::epics_test]
+async fn a_position_of_before_a_move_does_not_hold_the_next_put() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 1000)).await;
+    let n = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "1.5").await;
+    assert!(eventually(|| orders(&rig, n).len() == 1).await);
+    rig.hsc.send("%H-1 1200 1600 DONE;");
+    quiet().await;
+    settled(&rig, &[("hBusy", 1.0), ("h_Busy", 1.0)]).await;
+    rig.hsc.set("H-1", |m| m.busy_polls = 0);
+    put_hsc(&rig, "l", "2").await;
+    h_at(&rig, 2.0, 2.0).await;
+    assert_eq!(
+        orders(&rig, n),
+        ["!H-1 M 1400 1600", "!H-1 K", "!H-1 M 1600 1600"]
+    );
+}
+
 /// The start of a move is a target like any other while the move runs.
 #[epics_base_rs::epics_test]
 async fn a_put_back_to_the_start_turns_a_move_back() {

@@ -11,7 +11,7 @@ use asyn_rs::error::{AsynError, AsynResult, AsynStatus};
 use asyn_rs::param::{ParamType, ParamValue};
 use asyn_rs::port::{InterfaceMask, LeftFinish, PortDriver, PortDriverBase, PortFlags};
 use asyn_rs::port_handle::PortHandle;
-use asyn_rs::request::{ParamSetValue, RequestOp, SectionScope};
+use asyn_rs::request::{CellBody, ParamSetValue, PortCalls, RequestOp, SectionScope, Unrun};
 use asyn_rs::runtime::{PortRuntimeHandle, RuntimeConfig, create_port_runtime_unclaimed};
 use asyn_rs::user::AsynUser;
 use fact_budget::FACT_BUDGET;
@@ -36,8 +36,11 @@ impl PortDriver for Device {
     fn write_int32(&mut self, user: &mut AsynUser, value: i32) -> AsynResult<()> {
         if user.reason == PUT {
             let job = self.jobs.lock().unwrap().pop_front().unwrap();
-            self.base.leave_port(job);
-            return Ok(());
+            if let Some(pass) = self.base.may_leave_port(user) {
+                self.base.leave_port(pass, job);
+                return Ok(());
+            }
+            return job()(self);
         }
         self.base.write_int32_param(user, value)
     }
@@ -406,4 +409,66 @@ fn a_put_under_a_hold_of_the_port_keeps_it() {
     drop(hold);
     let read = outside.lock().unwrap().take().unwrap();
     assert_eq!(read.wait_blocking(FACT_BUDGET).unwrap().int_val, Some(6));
+}
+
+/// Two puts in one request, the second failing.
+struct TwoPuts(Mutex<Sender<Vec<AsynResult<()>>>>);
+
+impl CellBody for TwoPuts {
+    fn process(&self, port: &mut dyn PortCalls) {
+        let mut put = || {
+            port.call(&mut RequestOp::Int32Write { value: 1 }, AsynUser::new(PUT))
+                .map(drop)
+        };
+        let results = vec![put(), put()];
+        self.0.lock().unwrap().send(results).unwrap();
+    }
+    fn unrun(&self, why: Unrun) {
+        panic!("{why:?}");
+    }
+    fn done(self: Arc<Self>) {}
+}
+
+/// Whoever makes the put has the result of all of its work when the call
+/// returns, also where the port cannot be let go.
+#[test]
+fn code_that_has_the_driver_gets_the_puts_result() {
+    fn puts(driver: &mut dyn PortDriver) -> Vec<AsynResult<()>> {
+        let mut put = || driver.io_write_int32(&mut AsynUser::new(PUT), 1);
+        vec![put(), put()]
+    }
+    fn queued(port: &Port, reason: usize) -> Vec<AsynResult<()>> {
+        let (tx, results) = channel();
+        let cell = port.handle.new_cell(Arc::new(TwoPuts(Mutex::new(tx))));
+        let user = AsynUser::new(reason);
+        port.handle.queue_request(&cell, &user).unwrap();
+        answer(&results)
+    }
+    type Way = fn(&Port) -> Vec<AsynResult<()>>;
+    let ways: [(&str, Way); 5] = [
+        ("with_driver", |port| {
+            let sent = port.handle.with_driver_blocking(|d: &mut Device| puts(d));
+            sent.unwrap()
+        }),
+        ("lent_driver", |port| {
+            port.handle.lent_driver_blocking(puts).unwrap()
+        }),
+        ("hold_driver", |port| {
+            let mut hold = port.handle.hold_driver_blocking::<Device>().unwrap();
+            hold.run(|d| puts(d)).unwrap()
+        }),
+        ("a request for VAL", |port| queued(port, VAL)),
+        ("a request for PUT", |port| queued(port, PUT)),
+    ];
+    for can_block in BOTH {
+        let port = port("PUTWITHIN", can_block);
+        for (value, (name, way)) in ways.iter().enumerate() {
+            port.next(move || stores(value as i32 + 1));
+            port.next(|| Box::new(|_| Err(error("no"))));
+            let results = way(&port);
+            assert!(results[0].is_ok(), "{name}: {results:?}");
+            assert!(results[1].is_err(), "{name}: {results:?}");
+            port.serves(value as i32 + 1);
+        }
+    }
 }

@@ -4085,7 +4085,7 @@ impl PortDriver for PluginPortDriver {
             self.base.call_param_callbacks(addr)?;
         }
         let at = self.int32_epilogue.stores(addr, self.is_own(reason));
-        if self.base.runs_off_port(reason)
+        if let Some(pass) = self.base.may_leave_port(user)
             && let Some(port) = self.owner.port()
         {
             self.store_kept(at, &[value], |base, a, v| {
@@ -4117,7 +4117,7 @@ impl PortDriver for PluginPortDriver {
                 array_counter: Some((counter, self.base.get_int32_param(counter, 0)?)),
             };
             let validator = Arc::clone(&self.validator);
-            self.base.leave_port(move || {
+            self.base.leave_port(pass, move || {
                 let SettledWrite { out, handed_on } =
                     validator.int32_off_port(reason, addr, value, verdict, off_port);
                 Box::new(move |driver| {

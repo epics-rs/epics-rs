@@ -3,13 +3,17 @@
 //! go around each write (NDPluginFile.cpp:62-68, :158-164, :247-251).
 
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, Weak};
 
 use ad_core_rs::plugin::file_base::NDFileMode;
-use ad_core_rs::plugin::runtime::wire_downstream;
+use ad_core_rs::plugin::runtime::{PluginPortDriver, wire_downstream};
+use asyn_rs::error::AsynResult;
 use asyn_rs::interrupt::{InterruptFilter, SyncCallbackSubscription};
 use asyn_rs::param::ParamValue;
+use asyn_rs::port::PortDriver;
+use asyn_rs::request::{CellBody, PortCalls, RequestOp, Unrun};
+use asyn_rs::user::AsynUser;
 
 use crate::capture_put_beside_a_frame::{Port, wait_for};
 
@@ -328,6 +332,76 @@ fn a_file_put_from_below_a_capture_flush_ends() {
             assert_eq!(was_refused, refused, "{what}");
             ends(&flush, &format!("{what}: the flush"));
         }
+    }
+}
+
+type Way<'a> = &'a dyn Fn(&Port, usize) -> AsynResult<()>;
+
+/// The put, made by code that already has the driver: in its own call, or by
+/// a request queued for something else.
+struct FromInside {
+    put: usize,
+    answer: Sender<AsynResult<()>>,
+}
+
+impl CellBody for FromInside {
+    fn process(&self, port: &mut dyn PortCalls) {
+        let done = port.call(
+            &mut RequestOp::Int32Write { value: 1 },
+            AsynUser::new(self.put),
+        );
+        self.answer.send(done.map(drop)).unwrap();
+    }
+    fn unrun(&self, why: Unrun) {
+        panic!("{why:?}");
+    }
+    fn done(self: Arc<Self>) {}
+}
+
+/// Whoever makes a file put gets its error, and the port its readbacks.
+#[test]
+fn a_file_put_that_fails_says_so_to_code_that_has_the_driver() {
+    let (answered, answers) = channel();
+    let within = |port: &Port, put: usize| {
+        let handle = port.plugin.port_runtime().port_handle();
+        handle
+            .with_driver_blocking(move |d: &mut PluginPortDriver| {
+                d.io_write_int32(&mut AsynUser::new(put), 1)
+            })
+            .unwrap()
+    };
+    let queued = move |port: &Port, put: usize| {
+        let handle = port.plugin.port_runtime().port_handle();
+        let answer = answered.clone();
+        let cell = handle.new_cell(Arc::new(FromInside { put, answer }));
+        let other = AsynUser::new(port.plugin.ndarray_params.array_counter);
+        handle.queue_request(&cell, &other).unwrap();
+        answers.recv_timeout(fact_budget::FACT_BUDGET).unwrap()
+    };
+    let client = |port: &Port, put: usize| {
+        let handle = port.plugin.port_runtime().port_handle();
+        handle.write_int32_blocking(put, 0, 1)
+    };
+    let ways: [(&str, Way<'_>); 3] = [
+        ("PUTCLIENT", &client),
+        ("PUTWITHIN", &within),
+        ("PUTQUEUED", &queued),
+    ];
+    for (name, make) in ways {
+        let port = Port::new(name, false);
+        port.files(NDFileMode::Single, false);
+        port.frame().join().unwrap();
+        let p = port.ctrl.lock().params;
+        port.put_octet(p.file_name, "refused");
+
+        assert!(make(&port, p.write_file.unwrap()).is_err(), "{name}");
+        assert_eq!(port.int(p.write_file), 0, "{name}");
+        assert_eq!(port.int(p.write_status), 1, "{name}");
+        assert!(!port.octet(p.write_message).is_empty(), "{name}");
+
+        port.put_octet(p.file_name, "f");
+        make(&port, p.write_file.unwrap()).expect(name);
+        assert_eq!(port.int(p.write_status), 0, "{name}");
     }
 }
 

@@ -56,6 +56,9 @@ impl NDFileWriter for Writer {
             .to_str()
             .and_then(|p| p.rsplit('_').next()?.parse::<i32>().ok());
         self.opened.lock().extend(number);
+        if p.to_string_lossy().contains("refused") {
+            return Err(ADError::UnsupportedConversion("refused".into()));
+        }
         Ok(())
     }
     fn write_file(&mut self, _array: &Arc<NDArray>) -> ADResult<()> {

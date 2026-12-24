@@ -34,7 +34,7 @@ use crate::request::{
     AnswerHold, CancelToken, CellQueue, Claim, DriverCall, InCallback, OctetRead, PortCalls,
     RequestCell, RequestOp, RequestResult, SectionScope,
 };
-use crate::user::{AsynUser, ConnectCheck};
+use crate::user::{AsynUser, ConnectCheck, LeavePass};
 
 static ACTOR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -758,6 +758,12 @@ impl Access<'_> {
             Access::Lent(lend) => lend.with(f),
         }
     }
+
+    /// The port's own thread has none: with the port let go, what the work
+    /// asks of it would wait for this thread.
+    fn leave_pass(&self) -> Option<LeavePass> {
+        matches!(self, Self::Lent(_)).then(LeavePass::new)
+    }
 }
 
 /// A request run by the thread the actor is lent to, or in place by one
@@ -779,6 +785,7 @@ fn run_claimed(
     mut user: AsynUser,
 ) -> AsynResult<RequestResult> {
     let callback = PortActor::c_dispatch(&op) != CDispatch::Direct;
+    user.leave_pass = access.leave_pass();
     // C runs a callback and a `lockPort` span under `synchronousLock`
     // (asynManager.c:830, :909, :1581, :1800); a direct manager call
     // takes no port lock.
@@ -870,31 +877,22 @@ fn finish_left(
 
 /// What a driver call left to do without the port
 /// ([`crate::port::PortDriverBase::leave_port`]), and its finish on the
-/// driver, which may leave again. Whatever happens in either, the thread has
-/// the port again after it and the request a result.
-fn run_left(access: &mut Access<'_>, mut work: LeftWork) -> AsynResult<()> {
-    let mut result = Ok(());
-    loop {
-        let port = access.with(|actor| Arc::clone(&actor.driver.base().port_name))?;
-        let run = move || contain(AssertUnwindSafe(work));
-        let ran = match access {
-            Access::Owned(_) => run(),
-            Access::Lent(lend) => off_port(lend, run)?,
-        };
-        let (finished, left) = access.with(|actor| {
-            let finished = ran.and_then(|finish| {
-                contain(AssertUnwindSafe(|| {
-                    actor.leaving_call(|actor| finish(actor.driver.as_mut()))
-                }))
-            });
-            (finished, actor.left.take())
-        })?;
-        result = result.and(finished.unwrap_or_else(|_| Err(panicked(&port))));
-        match left {
-            Some(next) => work = next,
-            None => return result,
-        }
-    }
+/// driver. Whatever happens in either, the thread has the port again after it
+/// and the request a result.
+fn run_left(access: &mut Access<'_>, work: LeftWork) -> AsynResult<()> {
+    let run = move || contain(AssertUnwindSafe(work));
+    let ran = match access {
+        Access::Owned(_) => run(),
+        Access::Lent(lend) => off_port(lend, run)?,
+    };
+    access.with(|actor| {
+        ran.and_then(|finish| {
+            contain(AssertUnwindSafe(|| {
+                actor.driver_call(|actor| finish(actor.driver.as_mut()))
+            }))
+        })
+        .unwrap_or_else(|_| Err(panicked(&actor.driver.base().port_name)))
+    })?
 }
 
 /// Run a request taken off the queue and answer it.
@@ -3651,7 +3649,7 @@ impl PortActor {
         user: &mut AsynUser,
         op: &mut RequestOp,
     ) -> AsynResult<RequestResult> {
-        self.leaving_call(|actor| actor.call_driver(user, op))
+        self.driver_call(|actor| actor.call_driver(user, op))
     }
 
     /// `call` into the driver, then the steps it deferred
@@ -3659,20 +3657,6 @@ impl PortActor {
     /// resumes. Every path that runs driver code runs it here but shutdown,
     /// whose steps drop with the port.
     fn driver_call<R>(&mut self, call: impl FnOnce(&mut Self) -> R) -> R {
-        let r = call(self);
-        if !self.driver.base().deferred.is_empty() {
-            self.run_deferred();
-            while let Some(work) = self.left.take() {
-                let finish = work();
-                let _ = self.leaving_call(|actor| finish(actor.driver.as_mut()));
-            }
-        }
-        r
-    }
-
-    /// [`Self::driver_call`] for a request, whose work without the port is
-    /// left for [`run_left`].
-    fn leaving_call<R>(&mut self, call: impl FnOnce(&mut Self) -> R) -> R {
         let r = call(self);
         if !self.driver.base().deferred.is_empty() {
             self.run_deferred();
@@ -4377,6 +4361,7 @@ struct ActorCalls<'b, 'a>(&'b mut Access<'a>, Option<u64>);
 impl PortCalls for ActorCalls<'_, '_> {
     fn call(&mut self, op: &mut RequestOp, mut user: AsynUser) -> AsynResult<RequestResult> {
         user.block_token = self.1;
+        user.leave_pass = self.0.leave_pass();
         self.0.with(|actor| actor.link_user(&mut user))?;
         let result = dispatch(self.0, &mut user, op);
         match self.0.with(|actor| actor.left.take())? {

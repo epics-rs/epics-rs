@@ -450,7 +450,7 @@ use crate::interrupt::{InterruptManager, InterruptValue, OctetFanOut};
 use crate::param::{EnumEntry, InterruptReason, ParamList, ParamType, ParamValue, driver_list};
 use crate::request::AnswerHold;
 use crate::trace::TraceManager;
-use crate::user::{AsynUser, ConnectCheck};
+use crate::user::{AsynUser, ConnectCheck, LeavePass};
 
 /// C asyn `queueRequest` priority. In asyn-rs this exists as compatibility
 /// metadata only — there is no actual request queue or priority-based scheduling.
@@ -642,7 +642,8 @@ pub type RuntimeHook = Box<
 /// A step [`PortDriverBase::defer_to_driver`] queued.
 pub(crate) type DeferredStep = Box<dyn FnOnce(&mut dyn PortDriver) + Send + Sync>;
 
-/// The end of [`LeftWork`], back on the driver; its result is the request's.
+/// The end of the work [`PortDriverBase::leave_port`] left, back on the
+/// driver; its result is the request's.
 pub type LeftFinish = Box<dyn FnOnce(&mut dyn PortDriver) -> AsynResult<()> + Send>;
 
 /// Work [`PortDriverBase::leave_port`] leaves for after the call.
@@ -2412,17 +2413,12 @@ impl PortDriverBase {
     /// as C's port thread does, and runs those of its own frames and of the
     /// threads that do another port's work ([`crate::port_handle::Serving`]).
     ///
-    /// For a request of a reason [`Self::run_off_port`] names: only there
-    /// is a thread at hand that the port does not need meanwhile. At most
-    /// once per call.
-    pub fn leave_port(&mut self, work: impl FnOnce() -> LeftFinish + Send + Sync + 'static) {
-        debug_assert!(
-            !self
-                .deferred
-                .iter()
-                .any(|after| matches!(after, AfterCall::Leave(_))),
-            "one driver call leaves the port once"
-        );
+    /// The `pass` is [`Self::may_leave_port`]'s.
+    pub fn leave_port(
+        &mut self,
+        _pass: LeavePass,
+        work: impl FnOnce() -> LeftFinish + Send + Sync + 'static,
+    ) {
         self.deferred.push(AfterCall::Leave(Box::new(work)));
     }
 
@@ -2434,8 +2430,16 @@ impl PortDriverBase {
 
     /// Whether [`Self::run_off_port`] named `reason`.
     #[inline]
-    pub fn runs_off_port(&self, reason: usize) -> bool {
+    pub(crate) fn runs_off_port(&self, reason: usize) -> bool {
         !self.off_port.is_empty() && self.off_port.contains(&reason)
+    }
+
+    /// The leave a request of a reason [`Self::run_off_port`] names has, once.
+    /// `None` where the thread cannot let the port go or the caller goes on as
+    /// soon as the driver returns, as code that already has the driver does:
+    /// the call then does all of its work itself.
+    pub fn may_leave_port(&self, user: &mut AsynUser) -> Option<LeavePass> {
+        user.leave_pass.take_if(|_| self.runs_off_port(user.reason))
     }
 
     /// Name `writer` in [`Self::write_octet`]'s line and error message, for a

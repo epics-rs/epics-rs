@@ -55,6 +55,23 @@ fn a_checksum_ends_with_the_original_input() {
     run(&[
         ("end_checksum", "E7", "149\n", vec![1], 0),
         ("end_checksum", "E7", "14\n", vec![1], 3),
+        ("end_checksum_strict", "E10", "149\n", vec![1], 3),
+        ("end_checksum_value", "E11", "149\n", vec![], 3),
+    ]);
+}
+
+/// A line made longer puts what follows before the original input's start.
+#[test]
+fn a_checksum_starts_with_the_original_input() {
+    if redirect::ran_in_own_process() {
+        return;
+    }
+    run(&[
+        ("start_checksum", "S1", "x12", vec![], 3),
+        ("start_checksum_range", "S2", "x12", vec![], 3),
+        ("start_checksum_default", "S3", "x12", vec![12], 0),
+        ("start_checksum_at", "S4", "00x12", vec![12], 0),
+        ("start_checksum_near", "S5", "00x12", vec![], 3),
     ]);
 }
 

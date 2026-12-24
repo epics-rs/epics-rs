@@ -2250,7 +2250,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             ));
             end = max_input as isize;
         }
-        if max_input != 0 && end > max_input as isize {
+        if max_input != 0 && end >= 0 && end as u64 > max_input {
             // limit input length to maxInput (ignore terminator)
             end = max_input as isize;
             termlen = 0;
@@ -2543,20 +2543,19 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                                 // pass original input with adjusted current position
                                 debug!(format!("before checksum delta={delta}\n"));
                                 // correct for length changes
-                                let at = self.consumed_input.get() as isize - delta;
-                                match usize::try_from(at) {
-                                    Ok(mut cursor) => {
+                                match self.consumed_input.get().checked_add_signed(-delta) {
+                                    Some(mut cursor) => {
                                         let consumed = conv.scan_pseudo(
                                             &fmt,
                                             &mut self.input_buffer.borrow_mut(),
                                             &mut cursor,
                                         );
-                                        self.consumed_input.set((cursor as isize + delta) as usize);
+                                        self.consumed_input
+                                            .set(cursor.saturating_add_signed(delta));
                                         consumed
                                     }
-                                    // ahead of the original input, by a
-                                    // rewrite of what is still to come
-                                    Err(_) => -1,
+                                    // before the start of the original input
+                                    None => -1,
                                 }
                             }
                             _ => {
@@ -2571,13 +2570,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                         if consumed < 0 && fmt.flags & DEFAULT_FLAG != 0 {
                             consumed = 0;
                         }
-                        let from = self.consumed_input.get();
-                        // a raw format counts its width, there or not; a
-                        // checksum has looked at the original input's end
-                        let rest = match fmt.type_ {
-                            NEEDS_ORIGINAL_FORMAT => usize::MAX,
-                            _ => self.input_line.borrow().length().saturating_sub(from),
-                        };
+                        // a raw format counts its width, there or not, and a
+                        // checksum may be read from behind the line
+                        let rest = self.input_left();
                         // under ExtraInput = Ignore the input may end in it
                         if consumed < 0 || consumed as usize > rest && !self.has(IGNORE_EXTRA_INPUT)
                         {
@@ -2587,7 +2582,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                             return Matching::Done(false);
                         }
                         self.consumed_input
-                            .set(from + (consumed as usize).min(rest));
+                            .set(self.consumed_input.get() + (consumed as usize).min(rest));
                         continue;
                     }
                     if fmt.flags & COMPARE_FLAG != 0 {
@@ -2625,7 +2620,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                             output.expand(),
                             b"\"\n"
                         );
-                        if line.length().wrapping_sub(consumed) < output.length() {
+                        if self.input_left() < output.length() {
                             if self.report_mismatch() {
                                 stream_error(&cmsg!(
                                     self.name(),
@@ -2760,7 +2755,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                     }
                     if command != line.get(consumed as isize) {
                         if self.report_mismatch() {
-                            let rest = line.length() - consumed;
+                            let rest = self.input_left();
                             stream_error(&cmsg!(
                                 self.name(),
                                 b": Input \"",
@@ -2812,7 +2807,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         }
         let consumed = self.consumed_input.get();
         let line = self.input_line.borrow();
-        let surplus = line.length().wrapping_sub(consumed);
+        let surplus = self.input_left();
         if surplus > 0 && !self.has(IGNORE_EXTRA_INPUT) {
             if self.report_mismatch() {
                 stream_error(&cmsg!(
@@ -2856,6 +2851,15 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         Matching::Done(true)
     }
 
+    /// The bytes of the input line still to match: none is consumed from
+    /// behind its end.
+    fn input_left(&self) -> usize {
+        self.input_line
+            .borrow()
+            .length()
+            .saturating_sub(self.consumed_input.get())
+    }
+
     /// `"%s: Input \"%s%s\" does not match format \"%%%s\"[ (\"%s\")]\n"`
     fn input_mismatch(&self, formatstring: &[u8], output: Option<&StreamBuffer>) {
         let consumed = self.consumed_input.get();
@@ -2864,11 +2868,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             self.name(),
             b": Input \"",
             line.expand_range(consumed as isize, 20),
-            if line.length().wrapping_sub(consumed) > 20 {
-                "..."
-            } else {
-                ""
-            },
+            if self.input_left() > 20 { "..." } else { "" },
             b"\" does not match format \"%",
             formatstring,
             b"\""
@@ -2996,7 +2996,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         if fmt.flags & FIX_WIDTH_FLAG != 0 && consumed as u64 != fmt.width {
             return -1;
         }
-        if consumed as usize > line.length().wrapping_sub(consumed_input) {
+        if consumed as usize > self.input_left() {
             return -1;
         }
         self.set_flags(GOT_VALUE);
@@ -3055,7 +3055,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         {
             return -1;
         }
-        if consumed as usize > line.length().wrapping_sub(consumed_input) {
+        if consumed as usize > self.input_left() {
             return -1;
         }
         self.set_flags(GOT_VALUE);
@@ -3125,7 +3125,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         if fmt.flags & FIX_WIDTH_FLAG != 0 && consumed as u64 != fmt.width {
             return -1;
         }
-        if consumed as usize > line.length().wrapping_sub(consumed_input) {
+        if consumed as usize > self.input_left() {
             return -1;
         }
         self.set_flags(GOT_VALUE);

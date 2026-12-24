@@ -62,6 +62,15 @@ end_skip_last { ExtraInput = Ignore; out "E8"; in "%d%*2r"; }
 end_skip_literal { ExtraInput = Ignore; out "E9"; in "%d%*2rX"; }
 end_skip_default { out "E6"; in "%d%*?d"; }
 end_checksum { InTerminator = LF; Separator = ","; ExtraInput = Ignore; out "E7"; in "%1d%+<sum>"; }
+end_checksum_strict { InTerminator = LF; Separator = ","; out "E10"; in "%1d%+<sum>"; }
+end_checksum_value { InTerminator = LF; ExtraInput = Ignore; out "E11"; in "%*1d%+<sum>%1r"; }
+
+# x made eight characters: the checksum's place in the reply is 7 before it
+start_checksum { out "S1"; in "%#/x/yyyyyyyy/%<sum8>yyyyyyyy%d"; }
+start_checksum_range { out "S2"; in "%#/x/yyyyyyyy/yyyy%2.1<sum8>yyyy%d"; }
+start_checksum_default { out "S3"; in "%#/x/yyyyyyyy/%?<sum8>yyyyyyyy%d"; }
+start_checksum_at { out "S4"; in "%#/x/yyyyyyyy/00yyyyy%0<sum8>y%d"; }
+start_checksum_near { out "S5"; in "%#/x/yyyyyyyy/00yyyy%0<sum8>yy%d"; }
 
 # a checksum behind a line a rewrite made longer or shorter
 sum_longer { InTerminator = LF; Separator = ";"; out "S1"; in "%#/ab/12345/%5d%+<sum>"; }

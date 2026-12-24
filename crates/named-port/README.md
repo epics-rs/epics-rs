@@ -27,7 +27,8 @@ before another process starts.
 For those, every number this crate hands out is a `HeldPort`: a number from
 10000-19999 leased to that value alone, across every process of the user
 (all worktrees, all test runs), until it drops. The lease is an exclusive
-`File::try_lock` on the number's file in `<temp_dir>/named-port-leases-<uid>`, so it
+`File::try_lock` on the number's file in `/tmp/named-port-leases-<uid>`,
+whatever `TMPDIR` says (Windows: `named-port-leases` in the temp dir), so it
 outlives the subject's sockets and its restarts, and the OS releases it when
 the holder dies. The range is below every CI OS's automatic port range (Linux
 32768-60999, macOS and Windows 49152-65535), so no `bind(0)` or `connect()`

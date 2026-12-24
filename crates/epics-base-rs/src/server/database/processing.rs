@@ -1707,13 +1707,24 @@ impl AsyncDbHandle {
         super::CaClientContext::from_weak(self.inner.clone())
     }
 
+    /// [`PvDatabase::lacks_ca_client`]; a database that is gone lacks none.
+    pub(crate) fn lacks_ca_client(&self) -> bool {
+        self.db().is_some_and(|db| db.lacks_ca_client())
+    }
+
+    /// Changes whenever [`Self::lacks_ca_client`] may. `None` once the
+    /// database is gone.
+    pub(crate) fn ca_client_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        Some(self.inner.upgrade()?.ca_links.network_changes())
+    }
+
     /// The database's `recDynLink` queues and their threads. `None` once
     /// the database is gone.
     pub(crate) fn rec_dyn_links(&self) -> Option<Arc<crate::server::rec_dyn_link::RecDynLinks>> {
         let inner = self.inner.upgrade()?;
         let links = inner.rec_dyn_links.get_or_init(|| {
             Arc::new(crate::server::rec_dyn_link::RecDynLinks::new(
-                self.ca_client(),
+                self.clone(),
                 inner.scan_ctl.dyn_links_gate(),
             ))
         });

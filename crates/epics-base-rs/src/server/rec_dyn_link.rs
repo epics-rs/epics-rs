@@ -28,7 +28,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -376,10 +376,11 @@ pub(crate) struct RecDynLinks {
 
 impl RecDynLinks {
     /// `gate` is as [`CmdQueue::gate`].
-    pub(crate) fn new(ctx: CaClientContext, gate: &Arc<InterruptGate>) -> Self {
+    pub(crate) fn new(db: AsyncDbHandle, gate: &Arc<InterruptGate>) -> Self {
         let depth = REC_DYN_LINK_QSIZE.load(Ordering::Relaxed).max(0) as usize;
         let dispatcher = Arc::new(Dispatcher {
-            ctx,
+            ctx: db.ca_client(),
+            db,
             network: OnceLock::new(),
         });
         let start = |name: &str| {
@@ -430,6 +431,7 @@ impl Drop for RecDynLinks {
 /// The owners' one client context — `recDynInp`'s `ca_context_create`,
 /// which `recDynOut` attaches to — and its network half.
 struct Dispatcher {
+    db: AsyncDbHandle,
     ctx: CaClientContext,
     network: OnceLock<tokio::sync::mpsc::UnboundedSender<(Arc<LinkChan>, Cmd)>>,
 }
@@ -447,6 +449,7 @@ struct LinkChan {
     starting: Mutex<Option<OutstandingClaim>>,
     /// When, if the gate was closed.
     added: Option<Instant>,
+    /// When its search was made, not when that began to wait for a client.
     searched: OnceLock<Instant>,
 }
 
@@ -1035,7 +1038,6 @@ impl Dispatcher {
     /// `ca_add_array_event` all run here, in that order, and the first
     /// monitor event is queued behind whatever the context already holds.
     fn search(&self, link: &Arc<LinkChan>) {
-        let _ = link.searched.set(Instant::now());
         let searched = Searched {
             link,
             handed: Arc::default(),
@@ -1045,6 +1047,7 @@ impl Dispatcher {
             self.forward(link, Cmd::Search);
             return;
         };
+        let _ = link.searched.set(Instant::now());
         let route = link.route.get_or_init(|| {
             Route::Local(Local {
                 chan,
@@ -1156,7 +1159,7 @@ impl Dispatcher {
     fn forward(&self, link: &Arc<LinkChan>, cmd: Cmd) {
         let network = self.network.get_or_init(|| {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            drop(self.ctx.spawn(network(self.ctx.clone(), rx)));
+            drop(self.ctx.spawn(network(self.db.clone(), rx)));
             tx
         });
         let _ = network.send((link.clone(), cmd));
@@ -1165,51 +1168,38 @@ impl Dispatcher {
 
 /// The owners' commands on network channels, issued one at a time in the
 /// order the owners made them, whatever the channel, as libca queues each
-/// on its circuit when it is called.
+/// on its circuit when it is called. A search waits for the program's CA
+/// client, and no request with it: a link makes none before it connects.
 async fn network(
-    ctx: CaClientContext,
+    db: AsyncDbHandle,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<(Arc<LinkChan>, Cmd)>,
 ) {
-    while let Some((link, cmd)) = rx.recv().await {
-        let Some(Route::Network(served)) = link.route.get() else {
-            continue;
+    let Some(mut client) = db.ca_client_changes() else {
+        return;
+    };
+    let ctx = db.ca_client();
+    let mut searches = Searches::default();
+    loop {
+        while !searches.0.is_empty() && !db.lacks_ca_client() {
+            let link = searches.0.pop_front().and_then(|link| link.upgrade());
+            if let Some(link) = link {
+                Served::search(&ctx, &link).await;
+            }
+        }
+        let next = tokio::select! {
+            biased;
+            Ok(()) = client.changed(), if !searches.0.is_empty() => continue,
+            next = rx.recv() => next,
+        };
+        let Some((link, cmd)) = next else {
+            return;
         };
         match cmd {
-            Cmd::Search => {
-                // A search nobody answers: the link never connects, so the
-                // record makes no request on it.
-                let Some(channel) = ctx.create_network(&link.pvname).await else {
+            Cmd::Search => searches.push(&link),
+            Cmd::Request(request) => {
+                let Some(Route::Network(served)) = link.route.get() else {
                     continue;
                 };
-                let monitor = MonitorSlot::default();
-                let (settle, settled) = tokio::sync::watch::channel(false);
-                let (connects, connected) = tokio::sync::mpsc::unbounded_channel();
-                let handler = connect_callback(link.deliver.clone(), connects);
-                let handler = match channel.subscribe_connection(Box::new(handler)) {
-                    Ok(handler) => handler,
-                    Err(e) => {
-                        tracing::error!("recDynLink: ca_create_channel {}: {e}", link.pvname);
-                        continue;
-                    }
-                };
-                let connecting = Connects {
-                    channel: channel.clone(),
-                    io: link.io,
-                    ca_type: link.ca_type,
-                    scalar: link.scalar,
-                    deliver: link.deliver.clone(),
-                    monitor: monitor.clone(),
-                    settle,
-                }
-                .run(connected);
-                let _ = served.set(Served {
-                    _connection: (Mutex::new(handler), AbortOnDrop(ctx.spawn(connecting))),
-                    channel,
-                    monitor,
-                    settled,
-                });
-            }
-            Cmd::Request(request) => {
                 if let Some(served) = served.get() {
                     served.request(&ctx, &link, request).await;
                 }
@@ -1218,7 +1208,60 @@ async fn network(
     }
 }
 
+/// The links whose search waits, in the order they were added. One cleared
+/// since is gone, and its search with it.
+#[derive(Default)]
+struct Searches(VecDeque<Weak<LinkChan>>);
+
+impl Searches {
+    fn push(&mut self, link: &Arc<LinkChan>) {
+        if self.0.len() == self.0.capacity() {
+            self.0.retain(|link| link.strong_count() > 0);
+        }
+        self.0.push_back(Arc::downgrade(link));
+    }
+}
+
 impl Served {
+    /// `ca_create_channel` on the program's CA client. A search that client
+    /// does not make leaves the link unconnected.
+    async fn search(ctx: &CaClientContext, link: &LinkChan) {
+        let Some(Route::Network(served)) = link.route.get() else {
+            return;
+        };
+        let _ = link.searched.set(Instant::now());
+        let Some(channel) = ctx.create_network(&link.pvname).await else {
+            return;
+        };
+        let monitor = MonitorSlot::default();
+        let (settle, settled) = tokio::sync::watch::channel(false);
+        let (connects, connected) = tokio::sync::mpsc::unbounded_channel();
+        let handler = connect_callback(link.deliver.clone(), connects);
+        let handler = match channel.subscribe_connection(Box::new(handler)) {
+            Ok(handler) => handler,
+            Err(e) => {
+                tracing::error!("recDynLink: ca_create_channel {}: {e}", link.pvname);
+                return;
+            }
+        };
+        let connecting = Connects {
+            channel: channel.clone(),
+            io: link.io,
+            ca_type: link.ca_type,
+            scalar: link.scalar,
+            deliver: link.deliver.clone(),
+            monitor: monitor.clone(),
+            settle,
+        }
+        .run(connected);
+        let _ = served.set(Served {
+            _connection: (Mutex::new(handler), AbortOnDrop(ctx.spawn(connecting))),
+            channel,
+            monitor,
+            settled,
+        });
+    }
+
     /// Issue one request; it is on its way when this returns. Past the
     /// channel's send backlog it waits there, and the requests behind it
     /// with it, as behind C's calling thread.
@@ -1826,7 +1869,7 @@ mod tests {
         db
     }
 
-    fn add_input(db: &PvDatabase, pv: &str) {
+    fn add_input(db: &PvDatabase, li: usize, pv: &str) {
         with_t(db, |t| {
             let handle = t.handle.clone().unwrap();
             let spec = LinkSpec {
@@ -1840,7 +1883,7 @@ mod tests {
                 handle: &handle,
                 record: b"T",
             };
-            assert_eq!(t.links[0].add(host, pv, spec, Arc::new(|_, _| {})), 0);
+            assert_eq!(t.links[li].add(host, pv, spec, Arc::new(|_, _| {})), 0);
         });
     }
 
@@ -1861,7 +1904,7 @@ mod tests {
     async fn a_search_that_still_waits_is_taken_back() {
         let db = building().await;
         for n in 0..1000 {
-            add_input(&db, &format!("GONE:{n}"));
+            add_input(&db, 0, &format!("GONE:{n}"));
         }
         let [inp, _] = queues(&db);
         assert_eq!(waiting(&inp), 1);
@@ -1874,7 +1917,7 @@ mod tests {
     #[epics_macros_rs::epics_test]
     async fn only_gets_and_puts_are_refused_by_a_full_queue() {
         let db = building().await;
-        add_input(&db, "GONE");
+        add_input(&db, 0, "GONE");
         let link = with_t(&db, |t| t.links[0].pvt.as_ref().unwrap().chan.clone());
         let queue = CmdQueue::new(InterruptGate::new(), 2);
         let search = || Entry::Cmd(link.clone(), Cmd::Search);
@@ -1895,7 +1938,7 @@ mod tests {
     #[epics_macros_rs::epics_test]
     async fn the_threads_end_while_commands_wait() {
         let db = building().await;
-        add_input(&db, "GONE");
+        add_input(&db, 0, "GONE");
         let ended = queues(&db).map(|queue| Arc::downgrade(&queue));
         drop(db);
         let gone = async {
@@ -1904,5 +1947,138 @@ mod tests {
             }
         };
         within(gone, "a thread outlived its database").await;
+    }
+
+    /// A CA client that finds no name, and keeps the ones it was asked for.
+    #[derive(Clone, Default)]
+    struct Asked(Arc<Mutex<Vec<String>>>);
+
+    impl Asked {
+        async fn install(&self, db: &PvDatabase) {
+            db.register_link_set("ca", Arc::new(self.clone())).await;
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LinkSet for Asked {
+        fn is_connected(&self, _: LinkRef<'_>) -> bool {
+            false
+        }
+
+        async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+            None
+        }
+
+        fn ca_client_service(&self) -> Option<Arc<dyn CaClientService>> {
+            Some(Arc::new(self.clone()))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CaClientService for Asked {
+        async fn create_channel(
+            &self,
+            name: &[u8],
+            _: &InProcessEvents,
+        ) -> Option<Arc<dyn ClientChannel>> {
+            let name = String::from_utf8(name.to_vec()).unwrap();
+            self.0.lock().unwrap().push(name);
+            None
+        }
+    }
+
+    /// Record `T` of a database that has no CA client.
+    async fn without_client() -> Arc<PvDatabase> {
+        let (db, _) = IocBuilder::new()
+            .register_record_type("in_out", || Box::new(InOut::default()))
+            .db_string(r#"record(in_out, "T") {}"#, &HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db
+    }
+
+    fn chan(db: &PvDatabase, li: usize) -> Arc<LinkChan> {
+        with_t(db, |t| t.links[li].pvt.as_ref().unwrap().chan.clone())
+    }
+
+    /// Until `chan`'s search is with the network dispatcher and waits there.
+    async fn waits(chan: &Arc<LinkChan>) {
+        let waits = async {
+            while Arc::weak_count(chan) == 0 {
+                crate::runtime::task::yield_now().await;
+            }
+        };
+        within(waits, "the search does not wait for a client").await;
+    }
+
+    async fn waits_no_more(chan: &Arc<LinkChan>) {
+        let ends = async {
+            while Arc::weak_count(chan) > 0 {
+                crate::runtime::task::yield_now().await;
+            }
+        };
+        within(ends, "the search still waits for a client").await;
+    }
+
+    /// A client installed after the links were added searches for the names
+    /// they still have, in the order they were put.
+    #[epics_macros_rs::epics_test]
+    async fn searches_wait_for_the_client() {
+        let db = without_client().await;
+        for (li, pv) in [(0, "PUT:OVER"), (1, "NET:1"), (0, "NET:2")] {
+            add_input(&db, li, pv);
+            waits(&chan(&db, li)).await;
+        }
+        let client = Asked::default();
+        client.install(&db).await;
+        for li in [0, 1] {
+            waits_no_more(&chan(&db, li)).await;
+        }
+        assert_eq!(*client.0.lock().unwrap(), ["NET:1", "NET:2"]);
+        add_input(&db, 0, "NET:3");
+        let asked = async {
+            while client.0.lock().unwrap().len() < 3 {
+                crate::runtime::task::yield_now().await;
+            }
+        };
+        within(asked, "no search with the client there").await;
+    }
+
+    /// Without a client one search waits for each link, however often the
+    /// link's name is put.
+    #[epics_macros_rs::epics_test]
+    async fn one_search_of_a_link_waits() {
+        let db = building().await;
+        let mut searches = Searches::default();
+        for n in 0..1000 {
+            for li in [0, 1] {
+                add_input(&db, li, &format!("GONE:{n}"));
+                searches.push(&chan(&db, li));
+            }
+            assert!(searches.0.len() <= 8, "{} wait", searches.0.len());
+        }
+        let left = searches.0.iter().filter_map(|link| link.upgrade());
+        let left: Vec<_> = left.map(|link| link.pvname.clone()).collect();
+        assert_eq!(left, ["GONE:999", "GONE:999"]);
+    }
+
+    /// Neither an isolated database nor one that ends keeps a search.
+    #[epics_macros_rs::epics_test]
+    async fn a_search_waits_for_no_client_that_cannot_come() {
+        let db = without_client().await;
+        add_input(&db, 0, "NET:A");
+        let isolated = chan(&db, 0);
+        waits(&isolated).await;
+        db.ca_link_isolate();
+        waits_no_more(&isolated).await;
+
+        let db = without_client().await;
+        add_input(&db, 0, "NET:A");
+        let ended = chan(&db, 0);
+        waits(&ended).await;
+        drop(db);
+        waits_no_more(&ended).await;
     }
 }

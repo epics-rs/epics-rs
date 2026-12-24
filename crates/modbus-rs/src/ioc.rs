@@ -547,6 +547,12 @@ impl ModbusDrvUser {
     fn of(drv_user: Option<&DrvUser>) -> Option<&Self> {
         drv_user?.downcast_ref()
     }
+
+    /// The characters this client's string may take, its terminating zero
+    /// among them; no bound without an `=N` (C `getStringLen`).
+    fn string_len(drv_user: Option<&DrvUser>) -> usize {
+        Self::of(drv_user).and_then(|d| d.len).unwrap_or(usize::MAX)
+    }
 }
 
 /// The parameters the `drvModbusAsyn` constructor creates and seeds before
@@ -961,9 +967,11 @@ impl ModbusPortDriver {
         // encodings are over-read harmlessly, exactly as C over-reads them.
         // `read_absolute_words` clamps the count to `config.length`,
         // matching C's `min(maxChars, modbusLength_)`.
-        let regs = self.read_registers(Accessor::ReadOctet, user.addr, buf.len().max(1))?;
-        // String length comes from the record buffer (`NELM`).
-        let (bytes, _) = datatype::read_string(dt, &regs, buf.len()).map_err(to_asyn)?;
+        let len = ModbusDrvUser::string_len(user.drv_user.as_ref());
+        let words = buf.len().min(len).max(1);
+        let regs = self.read_registers(Accessor::ReadOctet, user.addr, words)?;
+        let room = buf.len().min(len.saturating_sub(1));
+        let (bytes, _) = datatype::read_string(dt, &regs, room).map_err(to_asyn)?;
         let n = bytes.len().min(buf.len());
         buf[..n].copy_from_slice(&bytes[..n]);
         Ok(n)
@@ -1393,12 +1401,10 @@ impl ModbusPortDriver {
             }
             Some(InterfaceType::Octet) if port_gate && dt.is_string() => {
                 // C `getStringLen(pasynUser, sizeof(stringBuffer))` (:1914).
-                let room = regs.len() * 2;
-                let len = ModbusDrvUser::of(filter.drv_user.as_ref())
-                    .and_then(|d| d.len)
-                    .map_or(room, |len| len.min(room));
+                let len = ModbusDrvUser::string_len(filter.drv_user.as_ref());
+                let room = (regs.len() * 2).min(len.saturating_sub(1));
                 let (bytes, _) =
-                    datatype::read_string(dt, regs, len).map_err(|e| fit(to_asyn(e)))?;
+                    datatype::read_string(dt, regs, room).map_err(|e| fit(to_asyn(e)))?;
                 // The register block goes to the subscriber as the bytes it
                 // is: a PLC's string registers are not required to hold UTF-8.
                 ParamValue::Octet(bytes.into())
@@ -2111,31 +2117,19 @@ impl PortDriver for ModbusPortDriver {
         } else {
             self.engine.config().length - user.addr as usize
         };
-        // C `writeOctet` (drvModbusAsyn.cpp:1519-1529) writes a terminating
-        // zero for the Z-string types: it builds a copy guaranteed to end in
-        // '\0' and sizes the register write at `getStringLen(maxChars + 1)`, so
-        // the NUL lands in the registers (and is then excluded from the
-        // reported character count). Append it here so the PLC receives the
-        // terminator; `write_string` caps the output at `budget` registers.
-        let payload;
-        let bytes: &[u8] = if dt.is_zero_terminated_string() {
-            payload = {
-                let mut v = Vec::with_capacity(data.len() + 1);
-                v.extend_from_slice(data);
-                v.push(0);
-                v
-            };
-            &payload
-        } else {
-            data
-        };
-        let (regs, consumed) = datatype::write_string(dt, bytes, budget).map_err(to_asyn)?;
+        // C `writeOctet` (drvModbusAsyn.cpp:1519-1531): a Z string's zero goes
+        // to the device inside the `=N`, and is not among the characters
+        // reported back.
+        let len = ModbusDrvUser::string_len(user.drv_user.as_ref());
+        let zero = dt.is_zero_terminated_string();
+        let text = &data[..data.len().min(len.saturating_sub(zero as usize))];
+        let mut bytes = text.to_vec();
+        if zero && len > 0 {
+            bytes.push(0);
+        }
+        let (regs, consumed) = datatype::write_string(dt, &bytes, budget).map_err(to_asyn)?;
         self.flush_write_staged(user.addr, &regs)?;
-        // Bytes transferred = caller chars written, capped by the register
-        // budget and excluding the appended NUL terminator for Z-strings
-        // (C `writeOctet` reports the character count, not the NUL,
-        // drvModbusAsyn.cpp:1519-1529).
-        Ok(consumed.min(data.len()))
+        Ok(consumed.min(text.len()))
     }
 }
 
@@ -4106,6 +4100,114 @@ mod tests {
             None,
             "a non-string type never carries an octet cap"
         );
+    }
+
+    /// `=N` counts the terminating zero (drvModbusAsyn.cpp:1454, :1914, :3045):
+    /// a read and a poll callback give N - 1 characters at most.
+    #[test]
+    fn a_string_length_counts_the_terminating_zero_when_read() {
+        let text = b"HELLOWORLD";
+        let mut pdu = vec![0x01u8, 0x03, 20];
+        pdu.extend(text.iter().flat_map(|&c| [c, 0]));
+        let mut cfg = test_config(0, 10);
+        cfg.data_type = ModbusDataType::StringHigh;
+        let mut driver = test_driver(
+            "MB_STR_LEN_R",
+            cfg,
+            LinkType::Tcp,
+            Box::new(ReplayTransport::new(vec![Ok(tcp_response(1, &pdu))])),
+        )
+        .expect("relative string config must build");
+        let cases = [
+            ("STRING_HIGH=0", 0),
+            ("STRING_HIGH=1", 0),
+            ("STRING_HIGH=2", 1),
+            ("STRING_HIGH=6", 5),
+            ("STRING_HIGH=10", 9),
+            ("STRING_HIGH=11", 10),
+            ("STRING_HIGH", 10),
+        ]
+        .map(|(info, n)| {
+            let info = driver.drv_user_create(&DrvUserRequest::new(info, 0));
+            (info.unwrap(), &text[..n])
+        });
+        let logs = cases.each_ref().map(|(info, _)| {
+            let log = FireLog::default();
+            let sub = log.client(
+                &driver.base.interrupts,
+                asyn_rs::interrupt::InterruptFilter {
+                    reason: Some(info.reason),
+                    drv_user: info.drv_user.clone(),
+                    addr: Some(0),
+                    user_addr: Some(0),
+                    iface: Some(InterfaceType::Octet),
+                    ..Default::default()
+                },
+            );
+            (log, sub)
+        });
+        driver.poll_cycle().expect("the poll must succeed");
+        for ((info, want), (mut log, _sub)) in cases.into_iter().zip(logs) {
+            let len = info.max_octet_len;
+            let user = AsynUser::new(info.reason)
+                .with_drv_user(info.drv_user)
+                .with_addr(0);
+            let mut buf = [0u8; 40];
+            let read = driver.read_octet(&user, &mut buf);
+            read.status.expect("the cached read must succeed");
+            assert_eq!(&buf[..read.nbytes_transferred], want, "read, N = {len:?}");
+            let fires = drain_addr0_fires(&mut log, info.reason);
+            let [fire] = &fires[..] else {
+                panic!("one callback per poll, got {}", fires.len());
+            };
+            let ParamValue::Octet(got) = &fire.value else {
+                panic!("an octet callback carries bytes, got {:?}", fire.value);
+            };
+            assert_eq!(&got[..], want, "poll callback, N = {len:?}");
+        }
+    }
+
+    /// A write never leaves the string's `=N` registers: a Z string's zero is
+    /// the last of them and is not counted (drvModbusAsyn.cpp:1519-1552).
+    #[test]
+    fn a_string_length_bounds_the_registers_a_write_touches() {
+        for (info, text, sent, count) in [
+            ("ZSTRING_HIGH=6", &b"HELL"[..], &b"HELL\0"[..], 4),
+            ("ZSTRING_HIGH=6", b"HELLO", b"HELLO\0", 5),
+            ("ZSTRING_HIGH=6", b"HELLOW", b"HELLO\0", 5),
+            ("ZSTRING_HIGH=6", b"HELLOWORLD", b"HELLO\0", 5),
+            ("ZSTRING_HIGH=1", b"HELLO", b"\0", 0),
+            ("ZSTRING_HIGH=12", b"HELLOWORLD", b"HELLOWORLD\0", 10),
+            ("ZSTRING_HIGH", b"HELLOWORLD", b"HELLOWORLD\0", 10),
+            ("STRING_HIGH=6", b"HELLOW", b"HELLOW", 6),
+            ("STRING_HIGH=6", b"HELLOWORLD", b"HELLOW", 6),
+        ] {
+            let echo = [0x01, 0x10, 0, 0, 0, sent.len() as u8];
+            let transport = ReplayTransport::new(vec![Ok(tcp_response(1, &echo))]);
+            let written = transport.written_handle();
+            let mut driver = test_driver(
+                "MB_STR_LEN_W",
+                write_config(ModbusFunctionCode::WriteMultipleRegisters, 16),
+                LinkType::Tcp,
+                Box::new(transport),
+            )
+            .expect("relative string config must build");
+            let du = driver
+                .drv_user_create(&DrvUserRequest::new(info, 0))
+                .unwrap();
+            let mut user = AsynUser::new(du.reason)
+                .with_drv_user(du.drv_user)
+                .with_addr(0);
+            let n = driver.write_octet(&mut user, text).expect("string write");
+            let registers: Vec<u8> = sent.iter().flat_map(|&c| [c, 0]).collect();
+            let label = String::from_utf8_lossy(text);
+            assert_eq!(
+                written.lock().unwrap()[0][13..],
+                registers,
+                "{info} {label}"
+            );
+            assert_eq!(n, count, "{info} {label}");
+        }
     }
 
     /// Unit-level coverage of the `strtol` base-0 accept/reject set the

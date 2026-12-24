@@ -1655,6 +1655,7 @@ impl Scene {
             let from = task::Instant::now();
             r.put(self.prog.put, 1.0).await;
             r.put(self.prog.e, e).await;
+            // not-a-wait: whether both came within the program's 0.1 s.
             if from.elapsed() < Duration::from_millis(50) {
                 break;
             }
@@ -1704,8 +1705,10 @@ impl Scene {
             let to = if round % 2 == 0 { 10.6 } else { 10.4 };
             let (first, second) = (self.energy(&r, 11.0), self.energy(&r, to));
             e.put_nowait(&EpicsValue::Double(first)).await.unwrap();
+            // not-a-wait: the client's gap, under test.
             task::sleep(Duration::from_millis(round / 4 % 4)).await;
             e.put_nowait(&EpicsValue::Double(second)).await.unwrap();
+            // not-a-wait: the client's gap, under test.
             task::sleep(Duration::from_millis(round / 16)).await;
             put.put_nowait(&EpicsValue::Short(1)).await.unwrap();
             // Put has arrived once a read behind it is answered.

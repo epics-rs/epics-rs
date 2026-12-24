@@ -38,6 +38,7 @@ mod table_posts_only_what_monitor_posts;
 mod table_put_posts_what_it_derives;
 mod table_pva_axis;
 mod table_reads_its_links_as_double;
+mod table_reads_limits_by_this_cycles_link_kinds;
 mod table_reads_speeds_only_to_move;
 mod table_returns_a_failed_speed_restore;
 mod table_set_posts_match_oracle;

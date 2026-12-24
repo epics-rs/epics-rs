@@ -109,6 +109,9 @@ program!(userfunc_ef, "userfuncEf",
     }
 );
 
+// `own/`.
+program!(show_keeps, "showKeeps"; use crate::seq_snc::{epicsThreadGetIdSelf, seqShow};);
+
 #[cfg(test)]
 #[ctor::ctor(unsafe)]
 fn loopback_env() {

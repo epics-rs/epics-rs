@@ -374,9 +374,7 @@ pub trait ProgInstance: Send + Sync {
     /// [`Program::gate`].
     fn gate(&self) -> &EventGate;
 
-    /// An `Arc`, because `seqShow` asks each state set's
-    /// `pvGetComplete` / `pvPutComplete`.
-    fn show(self: Arc<Self>);
+    fn show(&self);
 
     fn show_sp(&self, prog_count: &mut u32);
 
@@ -426,8 +424,8 @@ impl<V: ProgramVars> ProgInstance for Program<V> {
         self.exit()
     }
 
-    fn show(self: Arc<Self>) {
-        Program::show(&self)
+    fn show(&self) {
+        Program::show(self)
     }
 
     fn show_sp(&self, prog_count: &mut u32) {

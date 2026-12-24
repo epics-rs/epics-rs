@@ -20,14 +20,14 @@ use epics_base_rs::runtime::task::thread_by_id;
 use epics_base_rs::server::builtin_devices::timestamp::epics_time_to_strftime_in;
 use epics_base_rs::types::EpicsValue;
 use epics_libcom_rs::cfmt::CFloat;
+use parking_lot::Mutex;
 
 use crate::c::CSrc;
 use crate::prog::{seq_find_state_set, seq_traverse_prog};
 use crate::program::ProgOptions;
 use crate::pv::{put_value, pv_size_n, pv_time_get_current_double};
-use crate::pvt::{ProgInstance, Program};
+use crate::pvt::{ProgInstance, Program, PvReq};
 use crate::seq::SeqThreadId;
-use crate::state_set::StateSet;
 use crate::types::{ChId, MAX_STRING_SIZE, NOEVFLAG, PvType};
 use crate::var::ProgramVars;
 
@@ -318,15 +318,14 @@ impl<V: ProgramVars> Program<V> {
             .map_or(0, |def| pv_size_n(def.var_type.get_type(), def.count))
     }
 
-    /// `seqShow`'s report on this instance and every state set, whose
-    /// `pv_get_complete` / `pv_put_complete` it calls (`seq_qry.c:96-106`).
-    pub fn show(self: &Arc<Self>) {
+    /// `seqShow`'s report on this instance and every state set.
+    pub fn show(&self) {
         self.show_with(&pv_time_get_current_double)
     }
 
     /// [`Self::show`] reading the time from `now`. The user variables'
     /// length is `size_of::<V>()`, the Rust block's.
-    fn show_with(self: &Arc<Self>, now: &dyn Fn() -> f64) {
+    fn show_with(&self, now: &dyn Fn() -> f64) {
         let table = self.table;
         let opt = |bit| i32::from(table.options.test(bit));
         let reent = table.vars.reentrant();
@@ -363,7 +362,7 @@ impl<V: ProgramVars> Program<V> {
         }
         pr!("\n");
 
-        for (index, ss) in self.ss.iter().enumerate() {
+        for ss in &self.ss {
             pr!("  State Set: \"{}\"\n", ss.def.ss_name);
             let tid = ss.thread_id.get().copied();
             if let Some(tid) = tid {
@@ -400,21 +399,22 @@ impl<V: ProgramVars> Program<V> {
                 CFloat(*ss.wakeup_time.lock() - time_now)
             );
 
-            let st = StateSet {
-                prog: self.clone(),
-                index,
+            // The slots are read here, not through pvGetComplete and
+            // pvPutComplete, which copy the shared value in under `+s` and
+            // set a disconnected channel's pvStatus.
+            let in_progress = |reqs: &[Mutex<Option<Arc<PvReq>>>]| {
+                for (n, req) in reqs.iter().enumerate() {
+                    let assigned = self.dynamic.lock().dbch(ChId(n as u32)).is_some();
+                    if safe || assigned {
+                        pr!("{}", i32::from(assigned && req.lock().is_some()));
+                    }
+                }
             };
-            let listed = |&ch: &ChId| safe || st.pv_assigned(ch);
-            let chans = || (0..self.chans.len() as u32).map(ChId).filter(listed);
             pr!("  Get in progress = [");
-            for ch in chans() {
-                pr!("{}", i32::from(!st.pv_get_complete(ch)));
-            }
+            in_progress(&ss.get_req);
             pr!("]\n");
             pr!("  Put in progress = [");
-            for ch in chans() {
-                pr!("{}", i32::from(!st.pv_put_complete(ch, 1, false, None)));
-            }
+            in_progress(&ss.put_req);
             pr!("]\n");
 
             if safe {
@@ -612,14 +612,14 @@ mod tests {
     };
     use epics_base_rs::server::database::PvDatabase;
     use epics_base_rs::types::WallTime;
-    use parking_lot::Mutex;
 
     use crate::cmd::seq_register_sequencer_program;
     use crate::mac::SeqMacros;
     use crate::prog::{seq_add_prog, seq_del_prog};
     use crate::program::{SEQ_MAGIC, SeqChan, SeqProgram, SeqSs, SeqState, StateOptions, VarModel};
     use crate::pv::PvSystem;
-    use crate::pvt::{Chan, ProgDyn, PvMeta, PvReq, SeqEvent, Sscb, VarBlock};
+    use crate::pvt::{Chan, ProgDyn, PvMeta, SeqEvent, Sscb, VarBlock};
+    use crate::state_set::StateSet;
     use crate::types::{EfId, PrimType, PvSevr, PvStat};
     use crate::var::{ChanCell, ElemKind};
 
@@ -1053,6 +1053,32 @@ mod tests {
             in_progress(VarModel::Safe),
             ["  Get in progress = [010]", "  Put in progress = [001]"]
         );
+    }
+
+    /// `Fixed` has no `store` and no `copy_from`, so a value copied into the
+    /// state set panics.
+    #[test]
+    fn show_leaves_a_safe_program_s_state_sets_as_they_are() {
+        let prog = instance(leak(table(
+            "qryKeep",
+            VarModel::Safe,
+            three_chans(),
+            &["ss1", "ss2"],
+        )));
+        assigned(&prog);
+        for ss in &prog.ss {
+            for (n, own) in ss.meta.iter().enumerate() {
+                *own.lock() = meta(PvStat::High, PvSevr::Minor, Some("own"));
+                ss.dirty[n].store(true, Ordering::Relaxed);
+            }
+        }
+        capture(b"", || prog.show());
+        for ss in &prog.ss {
+            for (n, own) in ss.meta.iter().enumerate() {
+                assert_eq!(own.lock().status, PvStat::High, "channel {n}");
+                assert!(ss.dirty[n].load(Ordering::Relaxed), "channel {n}");
+            }
+        }
     }
 
     fn chan_program(prog_name: &'static str, tid: u64) -> Running {

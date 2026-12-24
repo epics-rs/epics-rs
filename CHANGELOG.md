@@ -204,6 +204,7 @@ Command lines
 - Database: an empty array put to a `$` name does what it does to the field: an aSub or waveform array of STRING becomes empty, and a plain string such as `DESC$` keeps its text and raises LINK/INVALID.
 - Database: a monitor with `{"sync":{"first":"red"}}` opened while the state is set gets its first update, as in C.
 - Database: a chain stopped at a breakpoint goes on with its records locked although a link was changed meanwhile, and a put to one of its records is processed when it goes on; it never was, and a put-callback was never answered.
+- Database: `dbc`, or removing the last breakpoint, right as a record stops at a breakpoint is no longer lost.
 - Events posted faster than their records process no longer take memory without limit: beyond the callback queue of a `PRIO` they are dropped with a message, as in C.
 - Database: a `TSEL` that names a record's `.TIME` through a CA link (a record on another IOC, or `CA`, `CP` or `CPP`) takes that record's time, and one that names a simple PV of the same IOC takes that PV's; neither ever did.
 - Database: a CHAR or UCHAR read through a CA link is signed, as in C: 200 reads as -56, where 0.38.2 read 200. Clients such as caget-rs and the gateway read it as before.

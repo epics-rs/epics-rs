@@ -44,16 +44,7 @@ use asyn_rs::port::{InterfaceMask, PortFlags};
 use epics_libcom_rs::runtime::interrupt_accept::InterruptGate;
 use epics_libcom_rs::runtime::task::test_block_on;
 
-/// The threads a plugin on `port` runs a frame on: its port's, its pool's
-/// `{port}_Plugin_N` and its data loop's `plugin-data-{port}`. No port of
-/// this binary begins with another's name.
-fn threads_of(port: &str) -> [Name; 2] {
-    let leak = |name: String| -> &'static str { Box::leak(name.into_boxed_str()) };
-    [
-        Name::Prefix(leak(port.to_owned())),
-        Name::Prefix(leak(format!("plugin-data-{port}"))),
-    ]
-}
+use crate::threads_of;
 
 /// Hands its input on, as NDPluginStats does (NDPluginStats.cpp:651).
 struct Forward;

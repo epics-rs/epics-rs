@@ -339,11 +339,19 @@ impl ParamUpdate {
                 reason,
                 addr,
                 value,
-            } => ParamSetValue::array(
-                *reason,
-                *addr,
-                ParamValue::Float64Array(value.clone().into()),
-            ),
+            } => {
+                let (reason, addr) = (*reason, *addr);
+                let value = ParamValue::Float64Array(value.clone().into());
+                match date {
+                    Some(as_of) => ParamSetValue::ArrayAsOf {
+                        reason,
+                        addr,
+                        value,
+                        as_of: as_of.clone(),
+                    },
+                    None => ParamSetValue::array(reason, addr, value),
+                }
+            }
             Self::Callbacks { addr } => ParamSetValue::callbacks(*addr),
             Self::AsOf(_) => return None,
         })
@@ -360,13 +368,14 @@ impl ParamUpdate {
         })
     }
 
-    /// The param it stores, `(reason, addr)`.
+    /// The param it stores or posts, `(reason, addr)`.
     pub fn param(&self) -> Option<(usize, i32)> {
         match self {
             Self::Int32 { reason, addr, .. }
             | Self::Float64 { reason, addr, .. }
-            | Self::Octet { reason, addr, .. } => Some((*reason, *addr)),
-            Self::Float64Array { .. } | Self::Callbacks { .. } | Self::AsOf(_) => None,
+            | Self::Octet { reason, addr, .. }
+            | Self::Float64Array { reason, addr, .. } => Some((*reason, *addr)),
+            Self::Callbacks { .. } | Self::AsOf(_) => None,
         }
     }
 
@@ -937,6 +946,17 @@ pub enum SideParam {
 }
 
 impl SideParam {
+    /// The param it stores or posts, `(reason, addr)`.
+    pub fn param(&self) -> Option<(usize, i32)> {
+        match self {
+            Self::Int32 { reason, addr, .. }
+            | Self::Float64 { reason, addr, .. }
+            | Self::Octet { reason, addr, .. }
+            | Self::Float64Array { reason, addr, .. } => Some((*reason, *addr)),
+            Self::Callbacks { .. } => None,
+        }
+    }
+
     /// `None` for a date, which sets nothing.
     pub fn of(update: ParamUpdate) -> Option<Self> {
         Some(match update {

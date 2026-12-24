@@ -2740,6 +2740,12 @@ impl PortDriverBase {
                 addr,
                 ref as_of,
                 ..
+            }
+            | P::ArrayAsOf {
+                reason,
+                addr,
+                ref as_of,
+                ..
             } if !as_of.stands(reason, addr) => Ok(()),
             P::Value {
                 reason,
@@ -2778,6 +2784,12 @@ impl PortDriverBase {
                 reason,
                 addr,
                 ref value,
+            }
+            | P::ArrayAsOf {
+                reason,
+                addr,
+                ref value,
+                ..
             } => self.do_callbacks_array(reason, addr, value.clone()),
             P::Callbacks { addr } => self.call_param_callbacks(addr),
         }
@@ -4262,6 +4274,40 @@ pub(crate) mod tests {
         // A record of an earlier section takes nothing back.
         before.record_write([(written, 0)]);
         assert_eq!(set(written, 0, &before), 0);
+    }
+
+    /// A dated array post follows the same rule as a dated set.
+    #[test]
+    fn a_dated_array_is_dropped_where_a_later_write_set_the_param() {
+        use crate::request::{ParamSetValue, ParamWrites};
+        let mut base = PortDriverBase::new(
+            "dated_array",
+            2,
+            PortFlags::default(),
+            InterfaceMask::NONE,
+            InterfaceMask::NONE,
+        );
+        base.own_interrupts(InterruptGate::opened());
+        let wave = base.create_param("WAVE", ParamType::Float64Array).unwrap();
+        let mut rx = base.interrupts.subscribe_async(256, 4096);
+        let writes = Arc::new(ParamWrites::default());
+        let (before, write, after) = (writes.as_of(), writes.as_of(), writes.as_of());
+        write.record_write([(wave, 0)]);
+        for (addr, as_of, posted) in [
+            (0, &before, false),
+            (0, &write, true),
+            (0, &after, true),
+            (1, &before, true),
+        ] {
+            base.set_param(&ParamSetValue::ArrayAsOf {
+                reason: wave,
+                addr,
+                value: ParamValue::Float64Array(vec![1.0].into()),
+                as_of: as_of.clone(),
+            })
+            .unwrap();
+            assert_eq!(rx.try_recv().is_ok(), posted, "{as_of:?} at {addr}");
+        }
     }
 
     /// A driver whose `io_read_octet` hands back one scripted chunk per

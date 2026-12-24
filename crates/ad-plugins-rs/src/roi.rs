@@ -2,13 +2,11 @@ use std::sync::Arc;
 
 use ad_core_rs::ndarray::{NDArray, NDDataBuffer, NDDataType, NDDataViewMut, NDDimension};
 use ad_core_rs::ndarray_pool::NDArrayPool;
-use ad_core_rs::plugin::runtime::{
-    ArraySource, NDPluginProcess, ParamUpdate, PluginParamSnapshot, ProcessResult,
-};
+use ad_core_rs::plugin::port_state::PortState;
+use ad_core_rs::plugin::runtime::{ArraySource, NDPluginProcess, ParamUpdate, ProcessResult};
 use asyn_rs::param::ParamType;
 use asyn_rs::port::InterfaceMask;
 use asyn_rs::port::PortDriverBase;
-use parking_lot::Mutex;
 
 use crate::stats::StatsElem;
 
@@ -386,14 +384,14 @@ pub struct ROIParams {
 
 /// Pure ROI processing logic.
 pub struct ROIProcessor {
-    config: Mutex<ROIConfig>,
+    config: PortState<ROIConfig>,
     params: ROIParams,
 }
 
 impl ROIProcessor {
     pub fn new(config: ROIConfig) -> Self {
         Self {
-            config: Mutex::new(config),
+            config: PortState::new(config),
             params: ROIParams::default(),
         }
     }
@@ -401,6 +399,50 @@ impl ROIProcessor {
     /// Access the registered ROI param reasons.
     pub fn params(&self) -> &ROIParams {
         &self.params
+    }
+
+    fn set_int32(&self, config: &mut ROIConfig, reason: usize, value: i32) {
+        let p = &self.params;
+        for i in 0..3 {
+            // C copies Min and Size into a size_t (NDPluginROI.cpp:87-95), so
+            // its MAX(.., 0) is a no-op: -1 becomes the last pixel or the rest
+            // of the frame. They clamp to 0 here (C bug not copied).
+            if reason == p.dims[i].min {
+                config.dims[i].min = value.max(0) as usize;
+                return;
+            }
+            if reason == p.dims[i].size {
+                config.dims[i].size = value.max(0) as usize;
+                return;
+            }
+            if reason == p.dims[i].bin {
+                config.dims[i].bin = value.max(1) as usize;
+                return;
+            }
+            if reason == p.dims[i].reverse {
+                config.dims[i].reverse = value != 0;
+                return;
+            }
+            if reason == p.dims[i].enable {
+                config.dims[i].enable = value != 0;
+                return;
+            }
+            if reason == p.dims[i].auto_size {
+                config.dims[i].auto_size = value != 0;
+                return;
+            }
+        }
+        if reason == p.enable_scale {
+            config.enable_scale = value != 0;
+        } else if reason == p.data_type {
+            config.data_type = if value < 0 {
+                None
+            } else {
+                NDDataType::from_ordinal(value as u8)
+            };
+        } else if reason == p.collapse_dims {
+            config.collapse_dims = value != 0;
+        }
     }
 
     /// NDPluginROI.cpp:219-224: zero all three, then each axis the output
@@ -456,7 +498,11 @@ impl NDPluginProcess for ROIProcessor {
             verdict,
             ad_core_rs::plugin::runtime::WriteVerdict::Refuse { .. }
         );
-        let outcome = ad_core_rs::plugin::runtime::WriteOutcome::from(verdict);
+        let value_kept = verdict.kept();
+        let outcome = self.config.write(reason, 0, |config| {
+            self.set_int32(config, reason, value_kept);
+            ad_core_rs::plugin::runtime::WriteOutcome::from(verdict)
+        });
         if !refused {
             return outcome;
         }
@@ -467,11 +513,26 @@ impl NDPluginProcess for ROIProcessor {
         )
     }
 
+    /// Scale is the one float param.
+    fn validate_float64(
+        &self,
+        reason: usize,
+        _addr: i32,
+        _value: f64,
+        verdict: ad_core_rs::plugin::runtime::WriteVerdict<f64>,
+        _params: &asyn_rs::port::PortDriverBase,
+    ) -> ad_core_rs::plugin::runtime::WriteOutcome<f64> {
+        if reason == self.params.scale {
+            self.config.lock().scale = verdict.kept();
+        }
+        verdict.into()
+    }
+
     fn process_array(&self, array: &Arc<NDArray>, pool: &NDArrayPool) -> ProcessResult {
         let mut updates = Vec::new();
         // C reads the ROI geometry under the port lock and releases it before
         // extracting (NDPluginROI.cpp:140), so the extraction runs on a clone.
-        let mut guard = self.config.lock();
+        let (mut guard, at) = self.config.frame(&mut updates);
         let geometry = RoiGeometry::new(array, &guard);
         // NDPluginROI.cpp:105-131: MaxSize is the size of the dimension the
         // axis controls, 0 past the frame's rank; an enabled axis posts its
@@ -482,7 +543,10 @@ impl NDPluginProcess for ROIProcessor {
             let (dim_size, (offset, size, bin)) = geometry.axes[k];
             updates.push(ParamUpdate::int32(dim_params.max_size, dim_size as i32));
             if geometry.slots[k].is_some() && guard.dims[k].enable {
-                guard.dims[k].bin = bin;
+                if guard.dims[k].bin != bin {
+                    guard.dims[k].bin = bin;
+                    at.record_write([(dim_params.bin, 0)]);
+                }
                 updates.push(ParamUpdate::int32(dim_params.min, offset as i32));
                 updates.push(ParamUpdate::int32(dim_params.size, size as i32));
                 updates.push(ParamUpdate::int32(dim_params.bin, bin as i32));
@@ -542,59 +606,6 @@ impl NDPluginProcess for ROIProcessor {
             ad_core_rs::params::ndarray_driver::NDArrayDriverParams::array_size_reasons(base)?;
 
         Ok(())
-    }
-
-    fn on_param_change(
-        &self,
-        reason: usize,
-        snapshot: &PluginParamSnapshot,
-    ) -> ad_core_rs::plugin::runtime::ParamChangeResult {
-        let p = &self.params;
-        let mut config = self.config.lock();
-        for i in 0..3 {
-            // C copies Min and Size into a size_t (NDPluginROI.cpp:87-95), so
-            // its MAX(.., 0) is a no-op: -1 becomes the last pixel or the rest
-            // of the frame. They clamp to 0 here (C bug not copied).
-            if reason == p.dims[i].min {
-                config.dims[i].min = snapshot.value.as_i32().max(0) as usize;
-                return ad_core_rs::plugin::runtime::ParamChangeResult::empty();
-            }
-            if reason == p.dims[i].size {
-                config.dims[i].size = snapshot.value.as_i32().max(0) as usize;
-                return ad_core_rs::plugin::runtime::ParamChangeResult::empty();
-            }
-            if reason == p.dims[i].bin {
-                config.dims[i].bin = snapshot.value.as_i32().max(1) as usize;
-                return ad_core_rs::plugin::runtime::ParamChangeResult::empty();
-            }
-            if reason == p.dims[i].reverse {
-                config.dims[i].reverse = snapshot.value.as_i32() != 0;
-                return ad_core_rs::plugin::runtime::ParamChangeResult::empty();
-            }
-            if reason == p.dims[i].enable {
-                config.dims[i].enable = snapshot.value.as_i32() != 0;
-                return ad_core_rs::plugin::runtime::ParamChangeResult::empty();
-            }
-            if reason == p.dims[i].auto_size {
-                config.dims[i].auto_size = snapshot.value.as_i32() != 0;
-                return ad_core_rs::plugin::runtime::ParamChangeResult::empty();
-            }
-        }
-        if reason == p.enable_scale {
-            config.enable_scale = snapshot.value.as_i32() != 0;
-        } else if reason == p.scale {
-            config.scale = snapshot.value.as_f64();
-        } else if reason == p.data_type {
-            let v = snapshot.value.as_i32();
-            config.data_type = if v < 0 {
-                None
-            } else {
-                NDDataType::from_ordinal(v as u8)
-            };
-        } else if reason == p.collapse_dims {
-            config.collapse_dims = snapshot.value.as_i32() != 0;
-        }
-        ad_core_rs::plugin::runtime::ParamChangeResult::empty()
     }
 }
 

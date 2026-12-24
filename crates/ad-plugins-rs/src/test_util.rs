@@ -673,6 +673,39 @@ pub(crate) fn frame(id: i32) -> ad_core_rs::ndarray::NDArray {
     arr
 }
 
+/// One accepted write, as the port runs a plugin's `writeInt32` override.
+pub(crate) fn write_int32<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
+    plugin: &P,
+    reason: usize,
+    value: i32,
+) -> ad_core_rs::plugin::runtime::WriteOutcome<i32> {
+    use ad_core_rs::plugin::runtime::{WritePort, WriteVerdict};
+    let mut base = scratch_port();
+    let mut port = WritePort::new(&mut base);
+    plugin.validate_int32(reason, 0, value, WriteVerdict::Accept(value), &mut port)
+}
+
+/// [`write_int32`] for a `writeFloat64` override.
+pub(crate) fn write_float64<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
+    plugin: &P,
+    reason: usize,
+    value: f64,
+) -> ad_core_rs::plugin::runtime::WriteOutcome<f64> {
+    use ad_core_rs::plugin::runtime::WriteVerdict;
+    let base = scratch_port();
+    plugin.validate_float64(reason, 0, value, WriteVerdict::Accept(value), &base)
+}
+
+fn scratch_port() -> asyn_rs::port::PortDriverBase {
+    asyn_rs::port::PortDriverBase::new(
+        "SCRATCH",
+        1,
+        asyn_rs::port::PortFlags::default(),
+        asyn_rs::port::InterfaceMask::NONE,
+        asyn_rs::port::InterfaceMask::NONE,
+    )
+}
+
 /// Write ReadFile 1 to `processor` with FilePath, FileName and FileTemplate
 /// naming `path`, as the port runs C `writeInt32`'s `readFileBase`.
 pub(crate) fn read_file<P: ad_core_rs::plugin::runtime::NDPluginProcess>(

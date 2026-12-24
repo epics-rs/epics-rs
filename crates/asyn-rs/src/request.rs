@@ -1030,6 +1030,13 @@ pub enum ParamSetValue {
         addr: i32,
         value: ParamValue,
     },
+    /// [`Self::Array`], dropped if a write has set the param since `as_of`.
+    ArrayAsOf {
+        reason: usize,
+        addr: i32,
+        value: ParamValue,
+        as_of: AsOf,
+    },
     /// C `callParamCallbacks(addr)` where it stands in the batch.
     Callbacks { addr: i32 },
 }
@@ -1114,6 +1121,7 @@ impl ParamSetValue {
             | Self::AlarmStatus { addr, .. }
             | Self::AlarmSeverity { addr, .. }
             | Self::Array { addr, .. }
+            | Self::ArrayAsOf { addr, .. }
             | Self::Callbacks { addr } => *addr,
         }
     }
@@ -1130,7 +1138,7 @@ impl ParamSetValue {
             | Self::Status { addr, .. }
             | Self::AlarmStatus { addr, .. }
             | Self::AlarmSeverity { addr, .. } => Some(*addr),
-            Self::Array { .. } | Self::Callbacks { .. } => None,
+            Self::Array { .. } | Self::ArrayAsOf { .. } | Self::Callbacks { .. } => None,
         }
     }
 }

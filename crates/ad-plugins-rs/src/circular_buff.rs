@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use ad_core_rs::ndarray::NDArray;
 use ad_core_rs::ndarray_pool::NDArrayPool;
+use ad_core_rs::plugin::port_state::PortState;
 use ad_core_rs::plugin::runtime::{NDPluginProcess, ProcessResult};
 use epics_base_rs::calc;
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
@@ -538,10 +539,15 @@ struct CBParamIndices {
 /// The ring, its trigger inputs included.
 struct CircularBuffState {
     buffer: CircularBuffer,
+    /// What a soft trigger flushed, until its `on_param_change` or the next
+    /// frame sends it, whichever is first: no later frame may overtake it.
+    owed: Vec<Arc<NDArray>>,
 }
 
 pub struct CircularBuffProcessor {
-    state: Mutex<CircularBuffState>,
+    state: PortState<CircularBuffState>,
+    /// Held by a frame from its copy to its push, before the state.
+    pushing: Mutex<()>,
     params: CBParamIndices,
     /// C `maxBuffers_`, the `maxBuffers` argument of `NDCircularBuffConfigure`
     /// (NDPluginCircularBuff.cpp:407). Bounds the accepted pre-count: C
@@ -557,9 +563,11 @@ impl CircularBuffProcessor {
         max_buffers: i32,
     ) -> Self {
         Self {
-            state: Mutex::new(CircularBuffState {
+            state: PortState::new(CircularBuffState {
                 buffer: CircularBuffer::new(pre_count, post_count, condition),
+                owed: Vec::new(),
             }),
+            pushing: Mutex::new(()),
             params: CBParamIndices::default(),
             max_buffers,
         }
@@ -606,14 +614,6 @@ impl NDPluginProcess for CircularBuffProcessor {
     ) -> ad_core_rs::plugin::runtime::WriteOutcome<i32> {
         use ad_core_rs::plugin::runtime::{WriteOutcome, WriteVerdict};
 
-        // C flushes the ring inside the write (:276-278).
-        if Some(reason) == self.params.soft_trigger && value != 0 {
-            params.answer_when_applied();
-        }
-        let int = |i: Option<usize>| {
-            i.and_then(|i| params.get_int32_param(i, 0).ok())
-                .unwrap_or(0)
-        };
         let ints = |out: WriteOutcome<i32>, set: &[(Option<usize>, i32)]| {
             set.iter().fold(out, |out, &(i, v)| match i {
                 Some(i) => out.set_int32(i, 0, v),
@@ -634,62 +634,105 @@ impl NDPluginProcess for CircularBuffProcessor {
             accepted => accepted,
         });
         let p = &self.params;
-        if Some(reason) == p.control {
-            if value == 1 {
-                // :248-253, with the pre-count C reads from the param.
-                let out = ints(
-                    out,
-                    &[
-                        (p.soft_trigger, 0),
-                        (p.triggered, 0),
-                        (p.post_count, 0),
-                        (p.actual_trigger_count, 0),
-                    ],
-                );
-                let filling = if int(p.pre_trigger) > 0 {
-                    "Buffer filling"
+        self.state
+            .write(reason, 0, |CircularBuffState { buffer, owed }| {
+                if Some(reason) == p.control {
+                    if value == 1 {
+                        // :240-253
+                        buffer.start();
+                        let out = ints(
+                            out,
+                            &[
+                                (p.soft_trigger, 0),
+                                (p.triggered, 0),
+                                (p.post_count, 0),
+                                (p.actual_trigger_count, 0),
+                            ],
+                        );
+                        let filling = if buffer.pre_count > 0 {
+                            "Buffer filling"
+                        } else {
+                            "Dropping frames"
+                        };
+                        status(out, filling)
+                    } else {
+                        // :257-260
+                        buffer.stop();
+                        let out = ints(
+                            out,
+                            &[(p.soft_trigger, 0), (p.triggered, 0), (p.current_image, 0)],
+                        );
+                        status(out, "Acquisition Stopped")
+                    }
+                } else if Some(reason) == p.soft_trigger {
+                    // DEVIATION from C, deliberate — CBUG-B11. C's writeInt32 arm
+                    // (NDPluginCircularBuff.cpp:266-278) stores `value` (:268) and then
+                    // never tests it: it latches NDCircBuffTriggered = 1 (:271) and
+                    // flushes (:276-278) UNCONDITIONALLY. So `caput SoftTrigger 0` — the
+                    // natural way to disarm between acquisitions, and what an
+                    // autosave/PINI restore writes at boot — fires the trigger on C
+                    // exactly like `caput SoftTrigger 1`. 0 unambiguously means "not
+                    // triggered" in this plugin's own vocabulary: the Control on and
+                    // Control off paths both disarm by writing SoftTrigger = 0 alongside
+                    // Triggered = 0 (:248-249, :257-258), and processCallbacks only
+                    // asserts the trigger `if (softTrigger)`.
+                    //
+                    // Still a deviation, re-verified 2026-08-25: ADCore #599 is NOT in
+                    // `origin/master` (tip `7380981d`, refs fetched 2026-07-20), and the
+                    // fix `9e495eac` exists only on the local branch
+                    // `fix/circbuff-softtrigger-zero-disarms`. Unlike CBUG-B5/B6/B7/B8/B10,
+                    // which asyn merged, C still has this one.
+                    //
+                    // Writing 0 is therefore a no-op here, which is exactly "stops
+                    // asserting the trigger" — the same level semantics processCallbacks
+                    // has. It does not clear an already-latched Triggered: C clears that
+                    // only on a Control transition, and a latch set by the ATTRIBUTE
+                    // trigger condition is not this parameter's to cancel.
+                    if value == 0 {
+                        return out;
+                    }
+                    buffer.trigger();
+                    let out = ints(out, &[(p.triggered, 1)]);
+                    // C `:273-277` flushes the ring from the write itself.
+                    if buffer.flushes_on_soft_trigger() {
+                        owed.extend(buffer.flush_pre_buffer());
+                        params.answer_when_applied();
+                    }
+                    out
+                } else if Some(reason) == p.pre_trigger {
+                    // :281-288: a refused pre-count is never stored, and the write
+                    // still succeeds through `status = callParamCallbacks()`.
+                    let refused = if buffer.is_running() {
+                        Some("Stop acquisition to set pre-count")
+                    } else if value > self.max_buffers - 1 {
+                        Some("Pre-count too high")
+                    } else if value < 0 {
+                        Some("Invalid pre-count value")
+                    } else {
+                        None
+                    };
+                    match refused {
+                        Some(msg) => status(
+                            WriteOutcome::from(WriteVerdict::Accept(buffer.pre_count as i32))
+                                .settled(),
+                            msg,
+                        ),
+                        None => {
+                            buffer.pre_count = value as usize;
+                            out
+                        }
+                    }
                 } else {
-                    "Dropping frames"
-                };
-                status(out, filling)
-            } else {
-                // :257-260
-                let out = ints(
-                    out,
-                    &[(p.soft_trigger, 0), (p.triggered, 0), (p.current_image, 0)],
-                );
-                status(out, "Acquisition Stopped")
-            }
-        } else if Some(reason) == p.soft_trigger {
-            // :271 latches unconditionally; a 0 write disarms here (CBUG-B11,
-            // see `on_param_change`).
-            if value != 0 {
-                ints(out, &[(p.triggered, 1)])
-            } else {
-                out
-            }
-        } else if Some(reason) == p.pre_trigger {
-            // :281-288: a refused pre-count is never stored, and the write
-            // still succeeds through `status = callParamCallbacks()`.
-            let refused = if int(p.control) != 0 {
-                Some("Stop acquisition to set pre-count")
-            } else if value > self.max_buffers - 1 {
-                Some("Pre-count too high")
-            } else if value < 0 {
-                Some("Invalid pre-count value")
-            } else {
-                None
-            };
-            match refused {
-                Some(msg) => status(
-                    WriteOutcome::from(WriteVerdict::Accept(int(p.pre_trigger))).settled(),
-                    msg,
-                ),
-                None => out,
-            }
-        } else {
-            out
-        }
+                    if Some(reason) == p.post_trigger {
+                        buffer.post_count = value;
+                    } else if Some(reason) == p.preset_trigger_count {
+                        buffer.set_preset_trigger_count(value);
+                    } else if Some(reason) == p.flush_on_soft_trigger {
+                        buffer.set_flush_on_soft_trigger(value);
+                    }
+                    out
+                }
+            })
     }
     /// C `NDPluginCircularBuff::writeOctet(NDCircBuffTriggerCalc)` stores "0"
     /// for an empty expression and fails the write with postfix's -1 for a bad
@@ -707,6 +750,14 @@ impl NDPluginProcess for CircularBuffProcessor {
         let value: &str = &text;
         use ad_core_rs::plugin::runtime::WriteVerdict;
         if Some(reason) != self.params.trigger_calc {
+            let kept = || String::from_utf8_lossy(raw).into_owned();
+            let mut state = self.state.lock();
+            let trigger = &mut state.buffer.trigger_condition;
+            if Some(reason) == self.params.trigger_a {
+                trigger.attr_a = kept();
+            } else if Some(reason) == self.params.trigger_b {
+                trigger.attr_b = kept();
+            }
             return match verdict {
                 WriteVerdict::Refuse { keep, .. } => WriteVerdict::Refuse {
                     keep,
@@ -718,24 +769,32 @@ impl NDPluginProcess for CircularBuffProcessor {
             }
             .into();
         }
+        let set = |calc| self.state.lock().buffer.trigger_condition.calc = calc;
         if value.is_empty() {
+            set(CalcExpression::parse("0"));
             return WriteVerdict::Accept(b"0".to_vec()).into();
         }
         match calc::compile(value) {
-            Ok(_) => verdict.into(),
-            Err(e) => ad_core_rs::plugin::runtime::WriteOutcome::from(WriteVerdict::Refuse {
-                keep: raw.to_vec(),
-                message: format!(
-                    "NDPluginCircularBuff:writeOctet: status=-1, function={reason}, value={value}"
-                ),
-            })
-            .print(
-                asyn_rs::trace::TraceMask::ERROR,
-                format!(
-                    "NDPluginCircularBuff::writeOctet error processing infix expression={value}, error={}\n",
-                    calc::calc_error_str(e.code()).unwrap_or("(null)")
-                ),
-            ),
+            Ok(compiled) => {
+                set(Some(CalcExpression { compiled }));
+                verdict.into()
+            }
+            Err(e) => {
+                set(None);
+                ad_core_rs::plugin::runtime::WriteOutcome::from(WriteVerdict::Refuse {
+                    keep: raw.to_vec(),
+                    message: format!(
+                        "NDPluginCircularBuff:writeOctet: status=-1, function={reason}, value={value}"
+                    ),
+                })
+                .print(
+                    asyn_rs::trace::TraceMask::ERROR,
+                    format!(
+                        "NDPluginCircularBuff::writeOctet error processing infix expression={value}, error={}\n",
+                        calc::calc_error_str(e.code()).unwrap_or("(null)")
+                    ),
+                )
+            }
         }
     }
 
@@ -744,17 +803,23 @@ impl NDPluginProcess for CircularBuffProcessor {
 
         // The ring holds copies in this plugin's pool (NDPluginCircularBuff.cpp:
         // 137), so a pre-trigger ring is charged here, not to the driver's pool.
-        let mut state = self.state.lock();
+        let copy = |a: &Arc<NDArray>| pool.alloc_copy(a).ok().map(Arc::new);
+        let _turn = self.pushing.lock();
+        // Off the state lock, which a put waits for on the port's thread.
+        let running = self.state.lock().buffer.is_running();
+        let copied = running.then(|| copy(array));
+        let mut updates = Vec::new();
+        let (mut state, _) = self.state.frame(&mut updates);
+        let owed = std::mem::take(&mut state.owed);
         let push_result = state
             .buffer
-            .push_copied(array, |a| pool.alloc_copy(a).ok().map(Arc::new));
+            .push_copied(array, |a| copied.unwrap_or_else(|| copy(a)));
 
         // The buffer reports exactly the parameters C assigns for this frame
         // (see `FrameParams`); the processor only maps them onto indices. A
         // `None` field is a parameter C leaves alone — emitting a value for it
         // is what froze CurrentImage at 0 during a flush and posted
         // ActualTriggerCount a whole sequence early.
-        let mut updates = Vec::new();
         let p = &push_result.params;
         if let (Some(idx), Some(s)) = (self.params.status, p.status) {
             // C NDCircBuffStatus is asynOctet (NDPluginCircularBuff.cpp:411).
@@ -793,7 +858,22 @@ impl NDPluginProcess for CircularBuffProcessor {
         // endProcessCallbacks (NDPluginCircularBuff.cpp:171, :212-214), so
         // NDArrayCallbacks does not stop them.
         let mut result = ProcessResult::sink(updates);
-        result.addressed = push_result.forward.into_iter().map(|a| (0, a)).collect();
+        result.addressed = owed
+            .into_iter()
+            .chain(push_result.forward)
+            .map(|a| (0, a))
+            .collect();
+        result
+    }
+
+    fn on_param_change(
+        &self,
+        _reason: usize,
+        _params: &ad_core_rs::plugin::runtime::PluginParamSnapshot,
+    ) -> ad_core_rs::plugin::runtime::ParamChangeResult {
+        let mut result = ad_core_rs::plugin::runtime::ParamChangeResult::empty();
+        let owed = std::mem::take(&mut self.state.lock().owed);
+        result.addressed = owed.into_iter().map(|a| (0, a)).collect();
         result
     }
 
@@ -873,97 +953,15 @@ impl NDPluginProcess for CircularBuffProcessor {
         }
         Ok(())
     }
-
-    fn on_param_change(
-        &self,
-        reason: usize,
-        params: &ad_core_rs::plugin::runtime::PluginParamSnapshot,
-    ) -> ad_core_rs::plugin::runtime::ParamChangeResult {
-        use ad_core_rs::plugin::runtime::{ParamChangeResult, ParamChangeValue};
-
-        let mut state = self.state.lock();
-        if Some(reason) == self.params.control {
-            // The params this write sets are `validate_int32`'s; here only the
-            // ring follows. Start rebuilds it, stop turns `scopeControl` off so
-            // `push` admits nothing until the next Control=1.
-            if params.value.as_i32() == 1 {
-                state.buffer.start();
-            } else {
-                state.buffer.stop();
-            }
-        } else if Some(reason) == self.params.pre_trigger {
-            // Only a pre-count `validate_int32` accepted reaches the ring.
-            state.buffer.pre_count = params.value.as_i32() as usize;
-        } else if Some(reason) == self.params.post_trigger {
-            state.buffer.post_count = params.value.as_i32();
-        } else if Some(reason) == self.params.preset_trigger_count {
-            state.buffer.set_preset_trigger_count(params.value.as_i32());
-        } else if Some(reason) == self.params.flush_on_soft_trigger {
-            state
-                .buffer
-                .set_flush_on_soft_trigger(params.value.as_i32());
-        } else if Some(reason) == self.params.soft_trigger {
-            // The write's job, beyond storing the parameter, is to make the soft
-            // trigger take effect IMMEDIATELY — latch Triggered and flush the ring
-            // — instead of waiting for the next frame, which `process_array` would
-            // do anyway from the stored level (C `NDPluginCircularBuff.cpp:124-125`:
-            // `if (softTrigger) triggered = 1;`, re-asserted every frame).
-            //
-            // DEVIATION from C, deliberate — CBUG-B11. C's writeInt32 arm
-            // (NDPluginCircularBuff.cpp:266-278) stores `value` (:268) and then
-            // never tests it: it latches NDCircBuffTriggered = 1 (:271) and
-            // flushes (:276-278) UNCONDITIONALLY. So `caput SoftTrigger 0` — the
-            // natural way to disarm between acquisitions, and what an
-            // autosave/PINI restore writes at boot — fires the trigger on C
-            // exactly like `caput SoftTrigger 1`. 0 unambiguously means "not
-            // triggered" in this plugin's own vocabulary: the Control on and
-            // Control off paths both disarm by writing SoftTrigger = 0 alongside
-            // Triggered = 0 (:248-249, :257-258), and processCallbacks only
-            // asserts the trigger `if (softTrigger)`.
-            //
-            // Still a deviation, re-verified 2026-08-25: ADCore #599 is NOT in
-            // `origin/master` (tip `7380981d`, refs fetched 2026-07-20), and the
-            // fix `9e495eac` exists only on the local branch
-            // `fix/circbuff-softtrigger-zero-disarms`. Unlike CBUG-B5/B6/B7/B8/B10,
-            // which asyn merged, C still has this one.
-            //
-            // Writing 0 is therefore a no-op here, which is exactly "stops
-            // asserting the trigger" — the same level semantics processCallbacks
-            // has. It does not clear an already-latched Triggered: C clears that
-            // only on a Control transition, and a latch set by the ATTRIBUTE
-            // trigger condition is not this parameter's to cancel.
-            if params.value.as_i32() != 0 {
-                state.buffer.trigger();
-                // C `:273-277`: when FlushOnSoftTrig > 0 the pre-buffer is flushed
-                // from the write itself, not lazily on the next frame — the ring
-                // reaches the downstream plugins before any post-trigger frame.
-                if state.buffer.flushes_on_soft_trigger() {
-                    let flushed = state.buffer.flush_pre_buffer();
-                    if !flushed.is_empty() {
-                        let mut result = ParamChangeResult::empty();
-                        result.addressed = flushed.into_iter().map(|a| (0, a)).collect();
-                        return result;
-                    }
-                }
-            }
-        } else if let ParamChangeValue::Octet(s) = &params.value {
-            let trigger = &mut state.buffer.trigger_condition;
-            if Some(reason) == self.params.trigger_a {
-                trigger.attr_a = s.clone();
-            } else if Some(reason) == self.params.trigger_b {
-                trigger.attr_b = s.clone();
-            } else if Some(reason) == self.params.trigger_calc {
-                trigger.calc = CalcExpression::parse(s);
-            }
-        }
-
-        ParamChangeResult::updates(vec![])
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ids(arrays: &[Arc<NDArray>]) -> Vec<i32> {
+        arrays.iter().map(|a| a.unique_id).collect()
+    }
 
     /// C hands the flushed ring on inside the write
     /// (NDPluginCircularBuff.cpp:266-278), where a blocking plugin below runs.
@@ -1256,22 +1254,13 @@ mod tests {
     /// 39, :46), a negative one included.
     #[test]
     fn the_calc_s_d_is_the_post_count_as_written() {
-        use ad_core_rs::plugin::runtime::{ParamChangeValue, PluginParamSnapshot};
         let condition = TriggerCondition {
             calc: CalcExpression::parse("D"),
             ..TriggerCondition::default()
         };
         let mut p = CircularBuffProcessor::new(2, 1, condition, 100);
         p.params.post_trigger = Some(30);
-        p.on_param_change(
-            30,
-            &PluginParamSnapshot {
-                enable_callbacks: true,
-                reason: 30,
-                addr: 0,
-                value: ParamChangeValue::Int32(-1),
-            },
-        );
+        crate::test_util::write_int32(&p, 30, -1);
         p.buffer().start();
         let r = p.buffer().push(make_array(1));
         assert_eq!(r.trigger_values.unwrap().calc, Some(-1.0));
@@ -1788,15 +1777,15 @@ mod tests {
         assert!(!out.settled);
 
         // :252-253 `preCount ? "Buffer filling" : "Dropping frames"`
-        let pre = base.find_param("CIRC_BUFF_PRE_TRIGGER").unwrap();
-        base.set_int32_param(pre, 0, 0).unwrap();
+        cb_write(&proc, &mut base, "CIRC_BUFF_PRE_TRIGGER", 0);
         let out = cb_write(&proc, &mut base, "CIRC_BUFF_CONTROL", 1);
         assert_eq!(
             side_int(&out, &base, "CIRC_BUFF_ACTUAL_TRIGGER_COUNT"),
             Some(0)
         );
         assert_eq!(side_status(&out), Some("Dropping frames"));
-        base.set_int32_param(pre, 0, 3).unwrap();
+        cb_write(&proc, &mut base, "CIRC_BUFF_CONTROL", 0);
+        cb_write(&proc, &mut base, "CIRC_BUFF_PRE_TRIGGER", 3);
         let out = cb_write(&proc, &mut base, "CIRC_BUFF_CONTROL", 1);
         assert_eq!(side_status(&out), Some("Buffer filling"));
 
@@ -1837,11 +1826,7 @@ mod tests {
     fn a_refused_pre_count_is_not_stored_as_c_write_int32_does() {
         use ad_core_rs::plugin::runtime::WriteVerdict;
         let (proc, mut base) = cb_port();
-        let (pre, control) = (
-            base.find_param("CIRC_BUFF_PRE_TRIGGER").unwrap(),
-            base.find_param("CIRC_BUFF_CONTROL").unwrap(),
-        );
-        base.set_int32_param(pre, 0, 3).unwrap();
+        cb_write(&proc, &mut base, "CIRC_BUFF_PRE_TRIGGER", 3);
         let refused = |out: ad_core_rs::plugin::runtime::WriteOutcome<i32>, msg| {
             assert_eq!(out.verdict, WriteVerdict::Accept(3));
             assert_eq!(side_status(&out), Some(msg));
@@ -1860,9 +1845,10 @@ mod tests {
         let out = cb_write(&proc, &mut base, "CIRC_BUFF_PRE_TRIGGER", 9);
         assert_eq!(out.verdict, WriteVerdict::Accept(9));
         assert_eq!(side_status(&out), None);
+        cb_write(&proc, &mut base, "CIRC_BUFF_PRE_TRIGGER", 3);
         // :282-283 `if (scopeControl) { setStringParam(NDCircBuffStatus,
         // "Stop acquisition to set pre-count");`
-        base.set_int32_param(control, 0, 1).unwrap();
+        cb_write(&proc, &mut base, "CIRC_BUFF_CONTROL", 1);
         refused(
             cb_write(&proc, &mut base, "CIRC_BUFF_PRE_TRIGGER", 7),
             "Stop acquisition to set pre-count",
@@ -2117,22 +2103,13 @@ mod tests {
     #[test]
     fn test_soft_trigger_write_latches_only_for_a_nonzero_value() {
         use ad_core_rs::ndarray::{NDDataType, NDDimension};
-        use ad_core_rs::plugin::runtime::{
-            ParamChangeValue, PluginParamSnapshot, SideParam, WriteVerdict,
-        };
+        use ad_core_rs::plugin::runtime::{SideParam, WriteVerdict};
 
         let soft_trigger_write = |p: &mut CircularBuffProcessor, value: i32| {
             let reason = p.params.soft_trigger.unwrap();
-            p.on_param_change(
-                reason,
-                &PluginParamSnapshot {
-                    enable_callbacks: true,
-                    reason,
-                    addr: 0,
-                    value: ParamChangeValue::Int32(value),
-                },
-            )
+            crate::test_util::write_int32(&*p, reason, value)
         };
+        let owed = |p: &CircularBuffProcessor| ids(&p.state.lock().owed);
         let processor = |flush_on_soft_trig: i32| {
             let mut p = CircularBuffProcessor::new(3, 2, TriggerCondition::default(), 100);
             p.buffer().start(); // C: NDCircBuffControl = 1
@@ -2177,27 +2154,26 @@ mod tests {
         // Writing 0 with FlushOnSoftTrig = 1 — the disarm case, and the one C
         // gets wrong: no trigger, no flush, the ring stays intact.
         let mut p = processor(1);
-        let r = soft_trigger_write(&mut p, 0);
+        soft_trigger_write(&mut p, 0);
         assert!(!p.buffer().is_triggered(), "SoftTrigger 0 must not arm");
         assert!(!latched(&p, 0), "SoftTrigger 0 must not post Triggered=1");
-        assert!(r.addressed.is_empty(), "SoftTrigger 0 must not flush");
+        assert!(owed(&p).is_empty(), "SoftTrigger 0 must not flush");
         assert_eq!(p.buffer().pre_buffer_len(), 2);
 
         // FlushOnSoftTrig = 0: a nonzero value latches, and the ring stays put
         // (it flushes lazily with the first post-trigger frame).
         let mut p = processor(0);
-        let r = soft_trigger_write(&mut p, 1);
+        soft_trigger_write(&mut p, 1);
         assert!(p.buffer().is_triggered());
         assert!(latched(&p, 1));
-        assert!(r.addressed.is_empty(), "no flush when FlushOnSoftTrig = 0");
+        assert!(owed(&p).is_empty(), "no flush when FlushOnSoftTrig = 0");
         assert_eq!(p.buffer().pre_buffer_len(), 2);
 
         // FlushOnSoftTrig = 1: the write itself flushes the pre-buffer, in order.
         let mut p = processor(1);
-        let r = soft_trigger_write(&mut p, 1);
+        soft_trigger_write(&mut p, 1);
         assert!(p.buffer().is_triggered());
-        let ids: Vec<_> = r.addressed.iter().map(|(_, a)| a.unique_id).collect();
-        assert_eq!(ids, vec![1, 2], "pre-buffer flushed from the write");
+        assert_eq!(owed(&p), [1, 2], "pre-buffer flushed from the write");
         assert_eq!(p.buffer().pre_buffer_len(), 0);
         assert!(latched(&p, 1));
 
@@ -2207,9 +2183,13 @@ mod tests {
         let pool = NDArrayPool::new(0);
         let mut a = NDArray::new(vec![NDDimension::new(4)], NDDataType::UInt8);
         a.unique_id = 3;
-        let r = p.process_array(&Arc::new(a), &pool);
-        let ids: Vec<_> = r.addressed.iter().map(|(_, a)| a.unique_id).collect();
-        assert_eq!(ids, vec![3], "pre-buffer already flushed, not re-emitted");
+        // The flushed ring goes out ahead of it, once.
+        let sent = |p: &CircularBuffProcessor, a: &NDArray| -> Vec<i32> {
+            let r = p.process_array(&Arc::new(a.clone()), &pool);
+            r.addressed.iter().map(|(_, a)| a.unique_id).collect()
+        };
+        assert_eq!(sent(&p, &a), [1, 2, 3]);
+        assert_eq!(sent(&p, &a), [3], "not re-emitted");
     }
 
     /// R11-63: the soft-trigger flush is C's `if (flushOn > 0)`
@@ -2220,23 +2200,15 @@ mod tests {
     #[test]
     fn r11_63_flush_on_soft_trig_requires_a_positive_value() {
         use ad_core_rs::ndarray::{NDDataType, NDDimension};
-        use ad_core_rs::plugin::runtime::{ParamChangeValue, PluginParamSnapshot};
 
         const FLUSH_ON: usize = 22;
         const SOFT_TRIG: usize = 20;
 
         let write = |p: &mut CircularBuffProcessor, reason: usize, value: i32| {
-            p.on_param_change(
-                reason,
-                &PluginParamSnapshot {
-                    enable_callbacks: true,
-                    reason,
-                    addr: 0,
-                    value: ParamChangeValue::Int32(value),
-                },
-            )
+            crate::test_util::write_int32(&*p, reason, value)
         };
 
+        let owed = |p: &CircularBuffProcessor| ids(&p.state.lock().owed);
         for (flush_on, expect_flush) in [(-1, false), (0, false), (1, true)] {
             let mut p = CircularBuffProcessor::new(3, 2, TriggerCondition::default(), 100);
             p.buffer().start();
@@ -2259,15 +2231,14 @@ mod tests {
             }
             assert_eq!(p.buffer().pre_buffer_len(), 2);
 
-            let r = write(&mut p, SOFT_TRIG, 1);
+            write(&mut p, SOFT_TRIG, 1);
             assert!(p.buffer().is_triggered());
             if expect_flush {
-                let ids: Vec<_> = r.addressed.iter().map(|(_, a)| a.unique_id).collect();
-                assert_eq!(ids, vec![1, 2], "FlushOnSoftTrig = {flush_on}: flushed");
+                assert_eq!(owed(&p), [1, 2], "FlushOnSoftTrig = {flush_on}: flushed");
                 assert_eq!(p.buffer().pre_buffer_len(), 0);
             } else {
                 assert!(
-                    r.addressed.is_empty(),
+                    owed(&p).is_empty(),
                     "FlushOnSoftTrig = {flush_on}: C does not flush from the write"
                 );
                 assert_eq!(p.buffer().pre_buffer_len(), 2);

@@ -5,6 +5,7 @@ use crate::par_util;
 use ad_core_rs::error::ADResult;
 use ad_core_rs::ndarray::{NDArray, NDDataType};
 use ad_core_rs::ndarray_pool::NDArrayPool;
+use ad_core_rs::plugin::port_state::PortState;
 use ad_core_rs::plugin::runtime::{NDPluginProcess, ProcessResult};
 use parking_lot::Mutex;
 
@@ -179,6 +180,28 @@ pub struct ProcessState {
     last_output: Option<Arc<NDArray>>,
 }
 
+/// C's minValue and maxValue of a frame; an empty one gives C's 0 and 1
+/// (NDPluginProcess.cpp:157-178).
+fn min_max(array: &NDArray) -> (f64, f64) {
+    let (mut min_val, mut max_val) = if array.data().is_empty() {
+        (0.0, 1.0)
+    } else {
+        (f64::MAX, f64::MIN)
+    };
+    ad_core_rs::with_buffer!(array.data(), |v| {
+        for &e in v.iter() {
+            let v = ad_core_rs::pixel_cast::PixelCast::to_f64(e);
+            if v < min_val {
+                min_val = v;
+            }
+            if v > max_val {
+                max_val = v;
+            }
+        }
+    });
+    (min_val, max_val)
+}
+
 /// C's recursive-filter term: `if (coef) acc += coef * term`
 /// (NDPluginProcess.cpp:206-207 and :221-225 — all six terms of the filter are
 /// written this way).
@@ -267,23 +290,14 @@ impl ProcessState {
         array: &NDArray,
         out_type: NDDataType,
     ) -> Option<AutoArmed> {
-        // An empty frame arms from C's 0 and 1 (NDPluginProcess.cpp:157-163).
-        let (mut min_val, mut max_val) = if array.data().is_empty() {
-            (0.0, 1.0)
-        } else {
-            (f64::MAX, f64::MIN)
-        };
-        ad_core_rs::with_buffer!(array.data(), |v| {
-            for &e in v.iter() {
-                let v = ad_core_rs::pixel_cast::PixelCast::to_f64(e);
-                if v < min_val {
-                    min_val = v;
-                }
-                if v > max_val {
-                    max_val = v;
-                }
-            }
-        });
+        self.arm_offset_scale(min_max(array), out_type)
+    }
+
+    fn arm_offset_scale(
+        &mut self,
+        (min_val, max_val): (f64, f64),
+        out_type: NDDataType,
+    ) -> Option<AutoArmed> {
         let range = max_val - min_val;
         // A constant frame makes C divide by zero and arm scale = inf
         // (NDPluginProcess.cpp:241); it arms nothing here (C bug not copied).
@@ -360,119 +374,70 @@ impl ProcessState {
         }
     }
 
-    /// Stage 5, the recursive filter. The one stage that cannot run released:
-    /// `filter_state` and `num_filtered` are shared state that every frame
-    /// advances in order, so two frames running it concurrently would
-    /// interleave into a filter buffer that is neither frame's.
+    /// Stage 5, the recursive filter: count the frame and take the buffer out
+    /// of the state for [`FilterStep::run`], which gives it back. `None` with
+    /// the filter off.
     ///
-    /// C does run this released -- it unlocks at NDPluginProcess.cpp:139 and
-    /// touches `this->pFilter` and `this->numFiltered` at :181-229 with the
-    /// lock down, which races its own filter state whenever `maxThreads > 1`.
-    /// We keep the lock rather than reproduce that.
-    ///
-    /// Returns `false` when the frame is suppressed by `filter_callbacks`.
-    fn run_filter(&mut self, frame: &ProcessFrame, values: &mut [f64]) -> bool {
-        let n = values.len();
-        // 5. Recursive filter (matching C++ NDPluginProcess algorithm)
-        if frame.config.enable_filter {
-            let fc = &frame.config.filter;
+    /// Every frame advances the filter in order, so the caller lets no other
+    /// frame in between. C unlocks at NDPluginProcess.cpp:139 and advances
+    /// `pFilter` and `numFiltered` (:181-229) with nothing held, which races
+    /// its own filter whenever `maxThreads > 1`; not copied.
+    fn filter_step(&mut self, frame: &ProcessFrame, n: usize) -> Option<FilterStep> {
+        if !frame.config.enable_filter {
+            return None;
+        }
+        let fc = &frame.config.filter;
 
-            // C++ NDPluginProcess.cpp:181-201. The filter buffer is released
-            // ONLY on an element-count mismatch (:184); a fresh buffer is then
-            // seeded from the current frame and forces a reset (:198).
-            if let Some(ref f) = self.filter_state {
-                if f.len() != n {
-                    self.filter_state = None;
-                }
-            }
+        // The buffer is released ONLY on an element-count mismatch (:184); a
+        // fresh one is then seeded from the current frame and forces a reset
+        // (:188-199).
+        let filter = self.filter_state.take().filter(|f| f.len() == n);
+        let reset = frame.reset_requested
+            || filter.is_none()
+            || (self.num_filtered >= fc.num_filter && fc.auto_reset);
+        if reset {
+            self.num_filtered = 0;
+        }
+        // C++: if (numFiltered < numFilter) numFiltered++
+        if self.num_filtered < fc.num_filter {
+            self.num_filtered += 1;
+        }
 
-            let mut reset_filter = frame.reset_requested;
-            if self.filter_state.is_none() {
-                // No current filter array: seed it from this frame, reset (:188-199).
-                self.filter_state = Some(values.to_vec());
-                reset_filter = true;
-            }
-            if self.num_filtered >= fc.num_filter && fc.auto_reset {
-                reset_filter = true;
-            }
-
-            let filter = self.filter_state.as_mut().unwrap();
-
-            if reset_filter {
-                // C++ NDPluginProcess.cpp:204-209:
-                //   newFilter = rOffset;
-                //   if (rc1) newFilter += rc1*filter[i];
-                //   if (rc2) newFilter += rc2*data[i];
-                let reset = FilterTerm {
-                    offset: fc.r_offset,
-                    c1: fc.rc[0],
-                    c2: fc.rc[1],
-                };
-                reset.reset(filter, values);
-                self.num_filtered = 0;
-            }
-
-            // Increment filtered count (C++: if (numFiltered < numFilter) numFiltered++)
-            if self.num_filtered < fc.num_filter {
-                self.num_filtered += 1;
-            }
-
-            // Compute effective coefficients (depend on numFiltered)
-            let nf = self.num_filtered as f64;
-            let out = FilterTerm {
+        // The coefficients depend on numFiltered (:212-218).
+        let nf = self.num_filtered as f64;
+        Some(FilterStep {
+            filter,
+            reset: reset.then_some(FilterTerm {
+                offset: fc.r_offset,
+                c1: fc.rc[0],
+                c2: fc.rc[1],
+            }),
+            out: FilterTerm {
                 offset: fc.o_offset,
                 c1: fc.o_scale * (fc.oc[0] + fc.oc[1] / nf),
                 c2: fc.o_scale * (fc.oc[2] + fc.oc[3] / nf),
-            };
-            let next = FilterTerm {
+            },
+            next: FilterTerm {
                 offset: fc.f_offset,
                 c1: fc.f_scale * (fc.fc[0] + fc.fc[1] / nf),
                 c2: fc.f_scale * (fc.fc[2] + fc.fc[3] / nf),
-            };
-
-            // C++ NDPluginProcess.cpp:219-227 doProcess:
-            //   newData   = oOffset;
-            //   if (O1) newData += O1 * filter[i];
-            //   if (O2) newData += O2 * data[i];
-            //   newFilter = fOffset;
-            //   if (F1) newFilter += F1 * filter[i];
-            //   if (F2) newFilter += F2 * data[i];
-            //   data[i]   = newData;
-            //   filter[i] = newFilter;
-            // Both newData AND newFilter are computed from the ORIGINAL
-            // data[i]; data[i] = newData is assigned only afterward. So the
-            // filter-state update must use the original input, not new_data.
-            FilterTerm::step(&out, &next, values, filter);
-
-            // Suppress output if filterCallbacks is set and we haven't reached
-            // numFilter. C++ sets doCallbacks = 0 and does NOT call
-            // endProcessCallbacks — the frame is dropped, nothing goes
-            // downstream (the unprocessed input is NOT forwarded).
-            if fc.filter_callbacks > 0 && self.num_filtered != fc.num_filter {
-                return false;
-            }
-        }
-
-        true
+            },
+            // C sets doCallbacks = 0 and does NOT call endProcessCallbacks:
+            // the frame is dropped, the input is NOT forwarded.
+            emits: fc.filter_callbacks == 0 || self.num_filtered == fc.num_filter,
+        })
     }
 
     /// Close a frame: arm auto offset/scale from it and cache the emitted
     /// array as C's `pArrays[0]`. Runs under the lock, on the emitting path
-    /// only. Returns what auto offset/scale armed.
-    fn end_frame(
-        &mut self,
-        frame: &ProcessFrame,
-        src: &NDArray,
-        arr: &Arc<NDArray>,
-    ) -> Option<AutoArmed> {
+    /// only. `range` is the input's [`min_max`], for a frame that arms.
+    /// Returns what auto offset/scale armed.
+    fn end_frame(&mut self, range: Option<(f64, f64)>, arr: &Arc<NDArray>) -> Option<AutoArmed> {
         // Arm auto offset/scale from THIS frame's data for the NEXT frame
         // (C NDPluginProcess.cpp:238-250 runs after the output array is built).
         // Only on the emitted-output path: a suppressed frame produces no output
         // array, so C (pArrayOut == NULL) does not arm either.
-        let armed = frame
-            .auto_offset_scale_now
-            .then(|| self.auto_offset_scale(src, arr.data().data_type()))
-            .flatten();
+        let armed = range.and_then(|r| self.arm_offset_scale(r, arr.data().data_type()));
 
         // C `endProcessCallbacks` caches the emitted array in pArrays[0]
         // (NDPluginDriver.cpp:262-277). It runs only on this path — a
@@ -504,7 +469,7 @@ impl ProcessState {
     ///
     /// This is the single-threaded composition. `process_array` drives the
     /// same steps itself so it can hold the state lock for `begin_frame`,
-    /// `run_filter` and `end_frame` only.
+    /// `filter_step` and `end_frame` only.
     pub fn process(&mut self, pool: &NDArrayPool, src: &NDArray) -> ADResult<Option<Arc<NDArray>>> {
         let frame = self.begin_frame(src.data().len());
         if !frame.any_process() {
@@ -514,19 +479,47 @@ impl ProcessState {
             // `end_frame` cannot fire here: `auto_offset_scale_now` is part of
             // `any_process`.
             let arr = Arc::new(frame.pass_through(pool, src)?);
-            self.end_frame(&frame, src, &arr);
+            self.end_frame(None, &arr);
             return Ok(Some(arr));
         }
         let mut values = elements_as_f64(src);
         frame.apply_element_ops(&mut values);
-        if !self.run_filter(&frame, &mut values) {
-            self.finish_auto_offset_scale(&frame);
-            return Ok(None);
+        if let Some(step) = self.filter_step(&frame, values.len()) {
+            let emits = step.emits;
+            self.filter_state = Some(step.run(&mut values));
+            if !emits {
+                self.finish_auto_offset_scale(&frame);
+                return Ok(None);
+            }
         }
         let arr = Arc::new(frame.build_output(pool, src, &values)?);
-        self.end_frame(&frame, src, &arr);
+        self.end_frame(frame.auto_offset_scale_now.then(|| min_max(src)), &arr);
         self.finish_auto_offset_scale(&frame);
         Ok(Some(arr))
+    }
+}
+
+/// One frame's pass over the filter buffer.
+struct FilterStep {
+    filter: Option<Vec<f64>>,
+    /// `newFilter = rOffset + rc1*filter[i] + rc2*data[i]` (:204-209)
+    reset: Option<FilterTerm>,
+    out: FilterTerm,
+    next: FilterTerm,
+    /// Whether FilterCallbacks lets the frame out.
+    emits: bool,
+}
+
+impl FilterStep {
+    /// NDPluginProcess.cpp:219-227 doProcess. `out` and `next` both read the
+    /// ORIGINAL `data[i]`, which `out` then replaces.
+    fn run(self, values: &mut [f64]) -> Vec<f64> {
+        let mut filter = self.filter.unwrap_or_else(|| values.to_vec());
+        if let Some(reset) = &self.reset {
+            reset.reset(&mut filter, values);
+        }
+        FilterTerm::step(&self.out, &self.next, values, &mut filter);
+        filter
     }
 }
 
@@ -933,7 +926,9 @@ struct ProcParamIndices {
 
 /// ProcessProcessor wraps existing ProcessState.
 pub struct ProcessProcessor {
-    state: Mutex<ProcessState>,
+    state: PortState<ProcessState>,
+    /// Held by a frame for its filter pass, before the state.
+    filtering: Mutex<()>,
     /// Free f64 working copies. A frame takes one for itself and gives it
     /// back, as C converts each frame into its own pool-recycled NDFloat64
     /// array (NDPluginProcess.cpp:147): one shared copy would serialise the
@@ -946,10 +941,79 @@ pub struct ProcessProcessor {
 impl ProcessProcessor {
     pub fn new(config: ProcessConfig) -> Self {
         Self {
-            state: Mutex::new(ProcessState::new(config)),
+            state: PortState::new(ProcessState::new(config)),
+            filtering: Mutex::new(()),
             scratch: Mutex::new(Vec::new()),
             params: ProcParamIndices::default(),
         }
+    }
+
+    fn set_int32(&self, s: &mut ProcessState, reason: usize, value: i32) {
+        let p = &self.params;
+        let reason = Some(reason);
+        if reason == p.data_type {
+            s.config.output_type = if value < 0 {
+                None // Automatic
+            } else {
+                NDDataType::from_ordinal(value as u8)
+            };
+        } else if reason == p.enable_background {
+            s.config.enable_background = value != 0;
+        } else if reason == p.enable_flat_field {
+            s.config.enable_flat_field = value != 0;
+        } else if reason == p.enable_offset_scale {
+            s.config.enable_offset_scale = value != 0;
+        } else if reason == p.enable_low_clip {
+            s.config.enable_low_clip = value != 0;
+        } else if reason == p.enable_high_clip {
+            s.config.enable_high_clip = value != 0;
+        } else if reason == p.enable_filter {
+            s.config.enable_filter = value != 0;
+        } else if reason == p.reset_filter {
+            if value != 0 {
+                // Arm the reset; the next processed frame consumes it, clears
+                // the PV and zeroes NumFiltered (NDPluginProcess.cpp:90-92,
+                // :204-210). C does neither at parameter-write time.
+                s.reset_filter();
+            }
+        } else if reason == p.auto_reset_filter {
+            s.config.filter.auto_reset = value != 0;
+        } else if reason == p.filter_callbacks {
+            s.config.filter.filter_callbacks = value.max(0) as usize;
+        } else if reason == p.num_filter {
+            // C divides the filter coefficients by numFiltered, which stays 0
+            // when NumFilter <= 0 (NDPluginProcess.cpp:212-218), and outputs
+            // NaN or inf; NumFilter counts as 1 here (C bug not copied).
+            s.config.filter.num_filter = value.max(1) as usize;
+        }
+    }
+
+    fn float_field<'a>(&self, c: &'a mut ProcessConfig, reason: usize) -> Option<&'a mut f64> {
+        let p = &self.params;
+        let f = &mut c.filter;
+        let fields = [
+            (p.scale_flat_field, &mut c.scale_flat_field),
+            (p.offset, &mut c.offset),
+            (p.scale, &mut c.scale),
+            (p.low_clip_thresh, &mut c.low_clip_thresh),
+            (p.low_clip_value, &mut c.low_clip_value),
+            (p.high_clip_thresh, &mut c.high_clip_thresh),
+            (p.high_clip_value, &mut c.high_clip_value),
+            (p.o_offset, &mut f.o_offset),
+            (p.o_scale, &mut f.o_scale),
+            (p.f_offset, &mut f.f_offset),
+            (p.f_scale, &mut f.f_scale),
+            (p.r_offset, &mut f.r_offset),
+        ];
+        let oc = p.oc.into_iter().zip(&mut f.oc);
+        let fc = p.fc.into_iter().zip(&mut f.fc);
+        let rc = p.rc.into_iter().zip(&mut f.rc);
+        fields
+            .into_iter()
+            .chain(oc)
+            .chain(fc)
+            .chain(rc)
+            .find_map(|(param, field)| (param == Some(reason)).then_some(field))
     }
 
     /// Run `f` against the processor's state under its lock.
@@ -990,88 +1054,148 @@ impl NDPluginProcess for ProcessProcessor {
             }
             .settled()
         };
-        if Some(reason) == p.save_background {
-            let mut s = self.state.lock();
-            s.save_background();
-            saved(p.valid_background, s.config.valid_background)
-        } else if Some(reason) == p.save_flat_field {
-            let mut s = self.state.lock();
-            s.save_flat_field();
-            saved(p.valid_flat_field, s.config.valid_flat_field)
-        } else if Some(reason) == p.auto_offset_scale {
-            self.state.lock().config.auto_offset_scale_pending = value != 0;
-            WriteOutcome::from(WriteVerdict::Accept(value)).settled()
-        } else {
-            match verdict {
-                WriteVerdict::Refuse { keep, .. } => WriteVerdict::Refuse {
-                    keep,
-                    message: format!(
-                        "NDPluginProcess:writeInt32: status=3, function={reason}, value={value}"
-                    ),
-                },
-                accepted => accepted,
+        self.state.write(reason, 0, |s| {
+            if Some(reason) == p.save_background {
+                s.save_background();
+                saved(p.valid_background, s.config.valid_background)
+            } else if Some(reason) == p.save_flat_field {
+                s.save_flat_field();
+                saved(p.valid_flat_field, s.config.valid_flat_field)
+            } else if Some(reason) == p.auto_offset_scale {
+                s.config.auto_offset_scale_pending = value != 0;
+                WriteOutcome::from(WriteVerdict::Accept(value)).settled()
+            } else {
+                self.set_int32(s, reason, verdict.kept());
+                match verdict {
+                    WriteVerdict::Refuse { keep, .. } => WriteVerdict::Refuse {
+                        keep,
+                        message: format!(
+                            "NDPluginProcess:writeInt32: status=3, function={reason}, value={value}"
+                        ),
+                    },
+                    accepted => accepted,
+                }
+                .into()
             }
-            .into()
-        }
+        })
     }
+
+    fn validate_float64(
+        &self,
+        reason: usize,
+        _addr: i32,
+        _value: f64,
+        verdict: ad_core_rs::plugin::runtime::WriteVerdict<f64>,
+        _params: &asyn_rs::port::PortDriverBase,
+    ) -> ad_core_rs::plugin::runtime::WriteOutcome<f64> {
+        self.state.write(reason, 0, |s| {
+            if let Some(field) = self.float_field(&mut s.config, reason) {
+                *field = verdict.kept();
+            }
+            verdict.into()
+        })
+    }
+
     fn process_array(&self, array: &Arc<NDArray>, pool: &NDArrayPool) -> ProcessResult {
         use ad_core_rs::plugin::runtime::ParamUpdate;
 
         // C holds the port lock only for the parameter reads and the validity
         // flags, releases at NDPluginProcess.cpp:139, and re-takes it at :254
         // to post the readbacks. Drive `ProcessState`'s steps here rather than
-        // calling `process`, so the two frame-sized loops -- the element-wise
-        // pass and the output conversion -- run with the lock down.
-        let frame = self.state.lock().begin_frame(array.data().len());
+        // calling `process`, so the frame-sized loops run with the lock down.
+        let p = &self.params;
+        let mut updates = Vec::new();
+        let push = |updates: &mut Vec<ParamUpdate>, param: Option<usize>, value: i32| {
+            updates.extend(param.map(|i| ParamUpdate::int32(i, value)));
+        };
+        let frame = {
+            let (mut state, at) = self.state.frame(&mut updates);
+            let valid = |c: &ProcessConfig| (c.valid_background, c.valid_flat_field);
+            let before = valid(&state.config);
+            let frame = state.begin_frame(array.data().len());
+            if valid(&frame.config) != before {
+                let shown = [p.valid_background, p.valid_flat_field];
+                at.record_write(shown.into_iter().flatten().map(|i| (i, 0)));
+            }
+            // C clears ResetFilter inside processCallbacks (:91-93), not on
+            // the parameter write; Save* are cleared by theirs (:288, :300).
+            push(&mut updates, p.reset_filter, 0);
+            push(
+                &mut updates,
+                p.valid_background,
+                frame.config.valid_background as i32,
+            );
+            push(
+                &mut updates,
+                p.valid_flat_field,
+                frame.config.valid_flat_field as i32,
+            );
+            frame
+        };
 
         // No stage is on: convert the INPUT to the output type and emit, as C
         // does at NDPluginProcess.cpp:140-144. The f64 round-trip below is the
         // whole cost of a pass-through frame, and none of it is observable.
-        let mut armed = None;
-        // A failed output allocation drops only the array: C still posts
-        // every readback below (NDPluginProcess.cpp:252-266).
-        let (out, num_filtered) = if !frame.any_process() {
-            let built = frame.pass_through(pool, array);
-            let mut state = self.state.lock();
-            let out = match built {
-                Ok(arr) => {
-                    let arr = Arc::new(arr);
-                    armed = state.end_frame(&frame, array, &arr);
-                    Some(arr)
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "process output allocation failed; dropping frame");
-                    None
-                }
-            };
-            (out, state.num_filtered)
+        let built = if !frame.any_process() {
+            Some(frame.pass_through(pool, array))
         } else {
             let mut values = self.scratch.lock().pop().unwrap_or_default();
             array.data().copy_to_f64(&mut values);
             frame.apply_element_ops(&mut values);
-
-            let (emitted, num_filtered) = {
-                let mut state = self.state.lock();
-                let emitted = state.run_filter(&frame, &mut values);
-                (emitted, state.num_filtered)
-            };
-
-            let built = emitted.then(|| frame.build_output(pool, array, &values));
+            let mut emits = true;
+            if frame.config.enable_filter {
+                let _turn = self.filtering.lock();
+                let step = {
+                    let (mut state, at) = self.state.frame(&mut updates);
+                    if let Some(idx) = p.num_filtered {
+                        at.record_write([(idx, 0)]);
+                    }
+                    state.filter_step(&frame, values.len())
+                };
+                if let Some(step) = step {
+                    emits = step.emits;
+                    let filter = step.run(&mut values);
+                    self.state.lock().filter_state = Some(filter);
+                }
+            }
+            let built = emits.then(|| frame.build_output(pool, array, &values));
             self.scratch.lock().push(values);
-            let out = match built {
-                Some(Ok(arr)) => {
-                    let arr = Arc::new(arr);
-                    armed = self.state.lock().end_frame(&frame, array, &arr);
-                    Some(arr)
-                }
-                Some(Err(e)) => {
-                    tracing::warn!(error = %e, "process output allocation failed; dropping frame");
-                    None
-                }
-                None => None,
-            };
-            (out, num_filtered)
+            built
         };
+        // A failed output allocation drops only the array: C still posts
+        // every readback below (NDPluginProcess.cpp:252-266).
+        let out = match built {
+            Some(Ok(arr)) => Some(Arc::new(arr)),
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, "process output allocation failed; dropping frame");
+                None
+            }
+            None => None,
+        };
+
+        let range = (frame.auto_offset_scale_now && out.is_some()).then(|| min_max(array));
+        let (mut state, at) = self.state.frame(&mut updates);
+        let armed = out.as_ref().and_then(|arr| state.end_frame(range, arr));
+        push(&mut updates, p.num_filtered, state.num_filtered as i32);
+        // NDPluginProcess.cpp:243-249: the params auto offset/scale armed.
+        if let Some(a) = armed {
+            let set = updates.len();
+            for (idx, value) in [
+                (p.scale, a.scale),
+                (p.offset, a.offset),
+                (p.low_clip_thresh, 0.0),
+                (p.high_clip_thresh, a.high_clip_thresh),
+            ] {
+                updates.extend(idx.map(|i| ParamUpdate::float64(i, value)));
+            }
+            for idx in [p.enable_offset_scale, p.enable_low_clip, p.enable_high_clip] {
+                push(&mut updates, idx, 1);
+            }
+            at.record_write(updates[set..].iter().filter_map(ParamUpdate::param));
+        }
+        if state.finish_auto_offset_scale(&frame) {
+            push(&mut updates, p.auto_offset_scale, 0);
+        }
 
         // A suppressed frame (filter_callbacks) or a failed allocation
         // produces no output array but still publishes readback params.
@@ -1079,62 +1203,7 @@ impl NDPluginProcess for ProcessProcessor {
             Some(arr) => ProcessResult::arrays(vec![arr]),
             None => ProcessResult::sink(vec![]),
         };
-
-        // Push readback params. The two validity flags are the frame's own —
-        // `begin_frame` computed them and a param write landing since must not
-        // retro-label this frame.
-        if let Some(idx) = self.params.valid_background {
-            result.param_updates.push(ParamUpdate::int32(
-                idx,
-                if frame.config.valid_background { 1 } else { 0 },
-            ));
-        }
-        if let Some(idx) = self.params.valid_flat_field {
-            result.param_updates.push(ParamUpdate::int32(
-                idx,
-                if frame.config.valid_flat_field { 1 } else { 0 },
-            ));
-        }
-        if let Some(idx) = self.params.num_filtered {
-            result
-                .param_updates
-                .push(ParamUpdate::int32(idx, num_filtered as i32));
-        }
-        // SaveBackground/SaveFlatField are NOT touched here: C clears those PVs in
-        // writeInt32 (:288, :300), where the save itself happens. processCallbacks
-        // never writes them.
-        //
-        // C clears the ResetFilter PV inside processCallbacks (:91-93), not on
-        // the parameter write.
-        if let Some(idx) = self.params.reset_filter {
-            result.param_updates.push(ParamUpdate::int32(idx, 0));
-        }
-        // NDPluginProcess.cpp:243-249: the params auto offset/scale armed.
-        if let Some(a) = armed {
-            let p = &self.params;
-            for (idx, value) in [
-                (p.scale, a.scale),
-                (p.offset, a.offset),
-                (p.low_clip_thresh, 0.0),
-                (p.high_clip_thresh, a.high_clip_thresh),
-            ] {
-                if let Some(idx) = idx {
-                    result.param_updates.push(ParamUpdate::float64(idx, value));
-                }
-            }
-            for idx in [p.enable_offset_scale, p.enable_low_clip, p.enable_high_clip]
-                .into_iter()
-                .flatten()
-            {
-                result.param_updates.push(ParamUpdate::int32(idx, 1));
-            }
-        }
-        if frame.auto_offset_scale_now && self.state.lock().finish_auto_offset_scale(&frame) {
-            if let Some(idx) = self.params.auto_offset_scale {
-                result.param_updates.push(ParamUpdate::int32(idx, 0));
-            }
-        }
-
+        result.param_updates = updates;
         result
     }
 
@@ -1238,99 +1307,6 @@ impl NDPluginProcess for ProcessProcessor {
         self.params.rc[0] = base.find_param("FILTER_RC1");
         self.params.rc[1] = base.find_param("FILTER_RC2");
         Ok(())
-    }
-
-    fn on_param_change(
-        &self,
-        reason: usize,
-        params: &ad_core_rs::plugin::runtime::PluginParamSnapshot,
-    ) -> ad_core_rs::plugin::runtime::ParamChangeResult {
-        use ad_core_rs::plugin::runtime::ParamChangeResult;
-
-        let mut state = self.state.lock();
-        let s = &mut *state;
-        let p = &self.params;
-
-        if Some(reason) == p.data_type {
-            let v = params.value.as_i32();
-            s.config.output_type = if v < 0 {
-                None // Automatic
-            } else {
-                NDDataType::from_ordinal(v as u8)
-            };
-        } else if Some(reason) == p.enable_background {
-            s.config.enable_background = params.value.as_i32() != 0;
-        } else if Some(reason) == p.enable_flat_field {
-            s.config.enable_flat_field = params.value.as_i32() != 0;
-        } else if Some(reason) == p.scale_flat_field {
-            s.config.scale_flat_field = params.value.as_f64();
-        } else if Some(reason) == p.enable_offset_scale {
-            s.config.enable_offset_scale = params.value.as_i32() != 0;
-        } else if Some(reason) == p.offset {
-            s.config.offset = params.value.as_f64();
-        } else if Some(reason) == p.scale {
-            s.config.scale = params.value.as_f64();
-        } else if Some(reason) == p.enable_low_clip {
-            s.config.enable_low_clip = params.value.as_i32() != 0;
-        } else if Some(reason) == p.low_clip_thresh {
-            s.config.low_clip_thresh = params.value.as_f64();
-        } else if Some(reason) == p.low_clip_value {
-            s.config.low_clip_value = params.value.as_f64();
-        } else if Some(reason) == p.enable_high_clip {
-            s.config.enable_high_clip = params.value.as_i32() != 0;
-        } else if Some(reason) == p.high_clip_thresh {
-            s.config.high_clip_thresh = params.value.as_f64();
-        } else if Some(reason) == p.high_clip_value {
-            s.config.high_clip_value = params.value.as_f64();
-        } else if Some(reason) == p.enable_filter {
-            s.config.enable_filter = params.value.as_i32() != 0;
-        } else if Some(reason) == p.reset_filter {
-            if params.value.as_i32() != 0 {
-                // Arm the reset; the next processed frame consumes it, clears
-                // the PV and zeroes NumFiltered (NDPluginProcess.cpp:90-92,
-                // :204-210). C does neither at parameter-write time.
-                s.reset_filter();
-            }
-        } else if Some(reason) == p.auto_reset_filter {
-            s.config.filter.auto_reset = params.value.as_i32() != 0;
-        } else if Some(reason) == p.filter_callbacks {
-            s.config.filter.filter_callbacks = params.value.as_i32().max(0) as usize;
-        } else if Some(reason) == p.num_filter {
-            // C divides the filter coefficients by numFiltered, which stays 0
-            // when NumFilter <= 0 (NDPluginProcess.cpp:212-218), and outputs
-            // NaN or inf; NumFilter counts as 1 here (C bug not copied).
-            s.config.filter.num_filter = params.value.as_i32().max(1) as usize;
-        } else if Some(reason) == p.o_offset {
-            s.config.filter.o_offset = params.value.as_f64();
-        } else if Some(reason) == p.o_scale {
-            s.config.filter.o_scale = params.value.as_f64();
-        } else if Some(reason) == p.f_offset {
-            s.config.filter.f_offset = params.value.as_f64();
-        } else if Some(reason) == p.f_scale {
-            s.config.filter.f_scale = params.value.as_f64();
-        } else if Some(reason) == p.r_offset {
-            s.config.filter.r_offset = params.value.as_f64();
-        } else {
-            // Check individual OC/FC/RC params
-            for i in 0..4 {
-                if Some(reason) == p.oc[i] {
-                    s.config.filter.oc[i] = params.value.as_f64();
-                    return ParamChangeResult::updates(vec![]);
-                }
-                if Some(reason) == p.fc[i] {
-                    s.config.filter.fc[i] = params.value.as_f64();
-                    return ParamChangeResult::updates(vec![]);
-                }
-            }
-            for i in 0..2 {
-                if Some(reason) == p.rc[i] {
-                    s.config.filter.rc[i] = params.value.as_f64();
-                    return ParamChangeResult::updates(vec![]);
-                }
-            }
-        }
-
-        ParamChangeResult::empty()
     }
 }
 

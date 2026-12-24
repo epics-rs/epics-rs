@@ -36,11 +36,11 @@ const ATTRPLOT_DATA_EXPOSURE_PERIOD: epics_libcom_rs::runtime::task::Period =
 
 use ad_core_rs::ndarray::NDArray;
 use ad_core_rs::ndarray_pool::NDArrayPool;
+use ad_core_rs::plugin::port_state::PortState;
 use ad_core_rs::plugin::runtime::{
-    NDPluginProcess, ParamChangeResult, ParamUpdate, PluginParamSnapshot, ProcessResult,
-    WriteOutcome, WritePort, WriteVerdict,
+    NDPluginProcess, ParamChangeResult, ParamUpdate, ProcessResult, WriteOutcome, WritePort,
+    WriteVerdict,
 };
-use parking_lot::Mutex;
 
 /// `DataSelect` value meaning "this block plots the UID buffer".
 pub const ATTRPLOT_UID_INDEX: i32 = -1;
@@ -53,7 +53,7 @@ pub const ATTRPLOT_NONE_LABEL: &str = "None";
 
 /// Processor that tracks attribute values over time in circular buffers.
 pub struct AttrPlotProcessor {
-    state: Mutex<AttrPlotState>,
+    state: PortState<AttrPlotState>,
 }
 
 /// Everything one frame mutates. A frame resets, rebuilds, pushes and posts in
@@ -107,7 +107,7 @@ impl AttrPlotProcessor {
     /// * `n_data_blocks` — number of waveform output blocks.
     pub fn new(n_attributes: usize, cache_size: usize, n_data_blocks: usize) -> Self {
         Self {
-            state: Mutex::new(AttrPlotState::new(n_attributes, cache_size, n_data_blocks)),
+            state: PortState::new(AttrPlotState::new(n_attributes, cache_size, n_data_blocks)),
         }
     }
 
@@ -442,7 +442,8 @@ impl NDPluginProcess for AttrPlotProcessor {
         state.n_attributes.max(state.n_data_blocks)
     }
     fn process_array(&self, array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
-        let mut state = self.state.lock();
+        let mut updates = Vec::new();
+        let (mut state, _) = self.state.frame(&mut updates);
 
         // Re-acquisition: a UID at or below the last cached one resets.
         if !state.uid_buffer.is_empty() && array.unique_id <= state.last_uid {
@@ -457,7 +458,8 @@ impl NDPluginProcess for AttrPlotProcessor {
 
         // C++ `processCallbacks` posts NPts and the metadata; `AP_Data` comes
         // from the exposure tick and DataSelect writes only (ADP-53).
-        ProcessResult::sink(state.meta_updates())
+        updates.extend(state.meta_updates());
+        ProcessResult::sink(updates)
     }
 
     /// ExposeDataTask (NDPluginAttrPlot.cpp:26-33). C starts it from
@@ -469,7 +471,10 @@ impl NDPluginProcess for AttrPlotProcessor {
     }
 
     fn on_tick(&self) -> ParamChangeResult {
-        ParamChangeResult::updates(self.state.lock().data_updates())
+        let mut updates = Vec::new();
+        let (state, _) = self.state.frame(&mut updates);
+        updates.extend(state.data_updates());
+        ParamChangeResult::updates(updates)
     }
 
     fn plugin_type(&self) -> &str {
@@ -510,42 +515,37 @@ impl NDPluginProcess for AttrPlotProcessor {
         addr: i32,
         value: i32,
         verdict: WriteVerdict<i32>,
-        params: &mut WritePort<'_>,
+        _params: &mut WritePort<'_>,
     ) -> WriteOutcome<i32> {
-        let mut state = self.state.lock();
-        if Some(reason) == state.params.data_select {
-            if addr < 0 || state.check_data_select(addr as usize, value).is_err() {
-                return WriteOutcome::from(WriteVerdict::Refuse {
-                    keep: params.get_int32_param(reason, addr).unwrap_or(0),
-                    message: String::new(),
-                })
-                .settled();
-            }
-            if matches!(verdict, WriteVerdict::Accept(_)) {
-                state.data_selections[addr as usize] = value;
-                // C `callback_selected` then `callback_data` (:286-287).
-                let mut updates = state.selected_updates();
-                updates.extend(state.data_updates());
+        self.state.write(reason, addr, |state| {
+            if Some(reason) == state.params.data_select {
+                if addr < 0 || state.check_data_select(addr as usize, value).is_err() {
+                    return WriteOutcome::from(WriteVerdict::Refuse {
+                        keep: match state.data_selections.get(addr as usize) {
+                            Some(_) => state.posted_select(addr as usize),
+                            None => 0,
+                        },
+                        message: String::new(),
+                    })
+                    .settled();
+                }
+                if matches!(verdict, WriteVerdict::Accept(_)) {
+                    state.data_selections[addr as usize] = value;
+                    // C `callback_selected` then `callback_data` (:286-287).
+                    let mut updates = state.selected_updates();
+                    updates.extend(state.data_updates());
+                    return WriteOutcome::from(verdict).set_updates(updates).settled();
+                }
+            } else if Some(reason) == state.params.reset {
+                // C calls reset_data() on ANY write to the reset param — there is no
+                // value test (NDPluginAttrPlot.cpp:290-292).
+                state.reset();
+                let mut updates = state.data_updates();
+                updates.extend(state.meta_updates());
                 return WriteOutcome::from(verdict).set_updates(updates).settled();
             }
-        }
-        if Some(reason) == state.params.reset {
-            params.answer_when_applied();
-        }
-        verdict.into()
-    }
-
-    fn on_param_change(&self, reason: usize, _params: &PluginParamSnapshot) -> ParamChangeResult {
-        let mut state = self.state.lock();
-        if Some(reason) == state.params.reset {
-            // C calls reset_data() on ANY write to the reset param — there is no
-            // value test (NDPluginAttrPlot.cpp:290-292).
-            state.reset();
-            let mut updates = state.data_updates();
-            updates.extend(state.meta_updates());
-            return ParamChangeResult::updates(updates);
-        }
-        ParamChangeResult::updates(vec![])
+            verdict.into()
+        })
     }
 }
 
@@ -554,7 +554,7 @@ mod tests {
     use super::*;
     use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute};
     use ad_core_rs::ndarray::{NDDataType, NDDimension};
-    use ad_core_rs::plugin::runtime::{ParamChangeValue, SideParam};
+    use ad_core_rs::plugin::runtime::SideParam;
 
     /// NDPluginAttrPlot.cpp:48 passes max(n_attributes, n_data_blocks)
     /// whoever builds the plugin.
@@ -700,15 +700,7 @@ mod tests {
         // A uniqueId drop: the next frame starts a new list.
         proc.process_array(&Arc::new(make_array_with_attrs(1, &[("B", 3.0)])), &pool);
         if !out.settled {
-            proc.on_param_change(
-                select,
-                &PluginParamSnapshot {
-                    enable_callbacks: true,
-                    reason: select,
-                    addr: 0,
-                    value: ParamChangeValue::Int32(1),
-                },
-            );
+            crate::test_util::write_int32(&proc, select, 1);
         }
         assert_eq!(proc.data_label(0), "B");
     }
@@ -869,8 +861,8 @@ mod tests {
             &Arc::new(make_array_with_attrs(1, &[("Temp", 25.0)])),
             &NDArrayPool::new(1_000_000),
         );
-        let refused = WriteVerdict::Refuse {
-            keep: 0,
+        let refused = |keep| WriteVerdict::Refuse {
+            keep,
             message: String::new(),
         };
 
@@ -905,7 +897,7 @@ mod tests {
                 &mut ad_core_rs::plugin::runtime::WritePort::new(&mut base)
             )
             .verdict,
-            refused
+            refused(-1)
         );
         assert_eq!(
             proc.validate_int32(
@@ -916,7 +908,7 @@ mod tests {
                 &mut ad_core_rs::plugin::runtime::WritePort::new(&mut base)
             )
             .verdict,
-            refused
+            refused(0)
         );
     }
 

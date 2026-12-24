@@ -484,6 +484,117 @@ record(calc, "{name}:N") {{ field(CALC, "VAL+1") }}
     .await;
 }
 
+/// A pass that could not read its input, or its DOL, has no value to put at
+/// the start: C finds OUT not yet searched for. One that reads none puts.
+#[epics_macros_rs::epics_test]
+async fn a_pini_pass_without_its_input_is_not_put() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    const INPUT: &str = r#"field(CALC, "A") field(INAN, "PO:IN")"#;
+    const DOL: &str = r#"field(CALC, "1") field(DOPT, "Use DOL") field(DOLN, "PO:REMOTE")"#;
+    const NONE: &str = r#"field(CALC, "5")"#;
+    // Passes of the start: the PINI pass, and the input's first value.
+    let unread = [
+        ("YI", "YES", "I/O Intr", INPUT, 2.0),
+        ("YP", "YES", "Passive", INPUT, 1.0),
+        ("RI", "RUN", "I/O Intr", INPUT, 2.0),
+        ("RP", "RUN", "Passive", INPUT, 1.0),
+        ("DP", "YES", "Passive", DOL, 1.0),
+    ];
+    let read = [
+        ("NI", "YES", "I/O Intr", NONE, 1.0),
+        ("NP", "RUN", "Passive", NONE, 1.0),
+    ];
+    let mut db = String::from("record(ao, \"PO:IN\") { field(VAL, \"7\") }\n");
+    let delayed = unread.iter().map(|row| (row, 0.1));
+    for ((name, pini, scan, value, _), odly) in delayed.chain(read.iter().map(|row| (row, 0.3))) {
+        db += &format!(
+            r#"
+record(swait, "{name}:W") {{
+    field(PINI, "{pini}") field(SCAN, "{scan}") {value} field(ODLY, "{odly}")
+    field(OUTN, "{name}:N.A") field(FLNK, "{name}:F")
+}}
+record(calc, "{name}:N") {{ field(CALC, "VAL+1") }}
+record(calc, "{name}:F") {{ field(CALC, "VAL+1") }}
+"#
+        );
+    }
+    let begun = Instant::now();
+    started(56161, &db, move |db| async move {
+        // iocRun returns with the outputs found, or after a second.
+        let found = begun.elapsed();
+        for (name, .., passes) in unread {
+            wait_for(&db, &format!("{name}:F"), passes).await;
+            let puts = num(&db, &format!("{name}:N"));
+            // A machine that slow ends the 0.1 s past the window.
+            let late = begun.elapsed() >= Duration::from_millis(500);
+            assert!(late || puts == 0.0, "{puts} puts of {name}:W");
+        }
+        for (name, .., passes) in read {
+            wait_for(&db, &format!("{name}:F"), passes).await;
+            let late = found >= Duration::from_millis(300);
+            let puts = num(&db, &format!("{name}:N"));
+            assert!(late || puts == 1.0, "{puts} puts of {name}:W");
+        }
+        for (name, ..) in &unread[..4] {
+            process(&db, &format!("{name}:W")).await;
+            wait_for(&db, &format!("{name}:N.A"), 7.0).await;
+        }
+    })
+    .await;
+}
+
+/// Nor does one asked for between the connection of its input and the first
+/// value of that.
+#[epics_macros_rs::epics_test]
+async fn a_pass_ahead_of_its_inputs_first_value_is_not_put() {
+    use epics_base_rs::server::database::filters::db_state_registry;
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    db_state_registry().set("PV:S", false);
+    let rows = [
+        ("P", "Passive", "INAP", "INAN", "INAV"),
+        ("Y", "I/O Intr", "INAP", "INAN", "INAV"),
+        ("N", "I/O Intr", "INBP", "INAN", "INAV"),
+        ("D", "Passive", "INAP", "DOLN", "DOLV"),
+    ];
+    let mut db = String::from("record(ao, \"PV:IN\") { field(VAL, \"7\") }\n");
+    for (name, scan, process, link, _) in rows {
+        let dopt = if link == "DOLN" { "Use DOL" } else { "Use VAL" };
+        db += &format!(
+            r#"
+record(swait, "PV:{name}") {{
+    field(SCAN, "{scan}") field(CALC, "A") field(DOPT, "{dopt}")
+    field(INAP, "No") field({process}, "Yes") field(OUTN, "PV:N{name}.A")
+    field({link}, "PV:IN.{{sync:{{while:'PV:S'}}}}") field(FLNK, "PV:F{name}")
+}}
+record(calc, "PV:N{name}") {{ field(CALC, "VAL+1") }}
+record(calc, "PV:F{name}") {{ field(CALC, "VAL+1") }}
+"#
+        );
+    }
+    let begun = Instant::now();
+    started(56163, &db, move |db| async move {
+        for (name, .., status) in rows {
+            wait_for(&db, &format!("PV:{name}.{status}"), 0.0).await;
+            process(&db, &format!("PV:{name}")).await;
+            wait_for(&db, &format!("PV:F{name}"), 1.0).await;
+            let puts = num(&db, &format!("PV:N{name}"));
+            // A machine that slow asks past the window.
+            let late = begun.elapsed() >= Duration::from_millis(500);
+            assert!(late || puts == 0.0, "{puts} puts of PV:{name}");
+        }
+        db_state_registry().set("PV:S", true);
+        change(&db, "PV:IN", 8.0).await;
+        wait_for(&db, "PV:Y", 8.0).await;
+        change(&db, "PV:IN", 9.0).await;
+        wait_for(&db, "PV:NY.A", 9.0).await;
+    })
+    .await;
+}
+
 /// An input's first value that comes in an ODLY wait is not the reason of the
 /// process asked for in the same wait.
 #[epics_macros_rs::epics_test]

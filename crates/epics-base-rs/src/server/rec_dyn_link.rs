@@ -710,6 +710,18 @@ impl<K: Copy> RecDynLink<K> {
         }
     }
 
+    /// When the search went out, for a link added before the `iocRun` that
+    /// let it through.
+    pub(crate) fn searched_at_start(&self) -> Option<Instant> {
+        let chan = &self.pvt.as_ref()?.chan;
+        chan.added.and(chan.searched.get().copied())
+    }
+
+    /// An input added before the `iocRun` whose first value is still to come.
+    pub(crate) fn first_due(&self) -> bool {
+        self.pvt.as_ref().is_some_and(|p| p.first_due)
+    }
+
     pub fn is_added(&self) -> bool {
         self.pvt.is_some()
     }

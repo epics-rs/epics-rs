@@ -84,9 +84,12 @@ impl CallbackBody for LinkEvents {
     }
 }
 
-/// Why the inputs of an I/O Intr record process it, the stronger last.
+/// What the inputs have to do with a pass; the last two are why they process
+/// an I/O Intr record, the stronger last.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum InputPass {
+    /// One of them had no value to read.
+    Unread,
     /// An input's first value at the start of the IOC, and when that was.
     Start(Instant),
     /// An input changed, or a process asked for in a start's wait is owed.
@@ -317,7 +320,7 @@ pub struct SwaitRecord {
     /// This cycle's SCAN is I/O Intr.
     #[state]
     io_intr: bool,
-    /// Why the inputs ask for the pass under way.
+    /// What the inputs have to do with the pass under way.
     #[state]
     input_pass: Option<InputPass>,
     /// Why they ask for one after the ODLY wait, C `cbStruct.procPending`.
@@ -727,11 +730,18 @@ impl SwaitRecord {
     /// out from [`Record::output_event`].
     ///
     /// Returns whether OUT was left alone, as at an OUTV that is not PV_OK,
-    /// because `pass` comes from the start of the IOC: in C the first values
-    /// find OUT not yet searched for. Here it is connected by then, for a
-    /// pass somebody asks for.
+    /// because at the start of the IOC `pass` has an input's first value or
+    /// lacks one: C finds OUT not yet searched for. Here it is connected by
+    /// then, for a pass somebody asks for.
     fn exec_output(&mut self, pass: Option<InputPass>) -> bool {
-        let withheld = matches!(pass, Some(InputPass::Start(at)) if at.elapsed() < OUTPUT_START);
+        let no_dol = self.dopt != 0
+            && (self.pv_status[DOL_INDEX] == SWAIT_PV_NC || self.links[DOL_INDEX].first_due());
+        let start = match pass {
+            Some(InputPass::Start(at)) => Some(at),
+            Some(InputPass::Changed) | None if !no_dol => None,
+            _ => self.links[OUT_INDEX].searched_at_start(),
+        };
+        let withheld = start.is_some_and(|at| at.elapsed() < OUTPUT_START);
         // C's `recGblFwdLink` here (`:794`) runs inside `schedOutput` (`:427`)
         // ahead of `monitor()` (`:475`), so the FLNK target reads this VAL with
         // the last cycle's SEVR, STAT and TIME. The cycle's tail runs it after
@@ -774,6 +784,13 @@ impl SwaitRecord {
             }
         }
         true
+    }
+
+    /// An input of this pass has had no value. One that is connected ahead of
+    /// its first reads as 0, as in C.
+    fn unread(&self) -> bool {
+        self.fetch_failed
+            || !self.simulation_active && self.links[..DOL_INDEX].iter().any(RecDynLink::first_due)
     }
 }
 
@@ -1437,7 +1454,10 @@ impl Record for SwaitRecord {
         self.cached_should_output = self.eval_should_output(old_val);
         // C `schedOutput` (swaitRecord.c:719-729) without ODLY: `execOutput`
         // at once, ahead of the OVAL update.
-        let pass = self.input_pass.take();
+        let pass = match self.input_pass.take() {
+            Some(InputPass::Changed) | None if self.unread() => Some(InputPass::Unread),
+            asked => asked,
+        };
         let delayed = self.odly > 0.0;
         if self.cached_should_output && !delayed {
             self.exec_output(pass);

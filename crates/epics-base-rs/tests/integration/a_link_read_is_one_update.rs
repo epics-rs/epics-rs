@@ -108,14 +108,18 @@ async fn booted() -> Arc<PvDatabase> {
     db
 }
 
-/// `rec` processed until it has stored `POSTS` posts, each of them whole.
+/// `rec` processed for `WINDOW` and until it has stored `POSTS` posts, each
+/// of them whole.
 async fn stores_whole_posts(rec: &str, ms: bool) {
-    const POSTS: usize = 3000;
+    const POSTS: usize = 300;
+    // absence-window: every post stored in it has to be whole.
+    const WINDOW: Duration = Duration::from_millis(500);
     let db = booted().await;
     let _source = Source::start(&db);
+    let window = epics_base_rs::runtime::time::deadline_from_now(WINDOW);
     let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     let (mut last, mut seen, mut torn) = (0, 0, 0);
-    while seen < POSTS {
+    while seen < POSTS || Instant::now() < window {
         assert!(Instant::now() < deadline, "{rec} stored {seen} posts");
         let _ = db
             .process_record_with_links(rec, &mut ProcStack::new())

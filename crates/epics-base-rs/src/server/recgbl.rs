@@ -741,9 +741,9 @@ pub enum DevSupStatus {
     /// `dbDTYPtoDevSup` handed the record a NULL dset.
     NoDset,
     /// `S_dev_missingSup` — a dset exists but does not implement the transfer
-    /// the record needs. This port cannot construct that state (a device is
-    /// attached or it is not), so only the record's `process()` refusal, which
-    /// C reaches through the same `!pdset` arm, uses it.
+    /// the record needs. This port cannot construct that state, so only the
+    /// record's `process()` refusal, which C reaches through the same `!pdset`
+    /// arm, uses it.
     MissingSup,
     /// `S_dev_badInitRet` — the dset's `init_record` returned a status its
     /// record has no arm for.

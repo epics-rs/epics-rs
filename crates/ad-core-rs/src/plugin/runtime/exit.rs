@@ -291,6 +291,9 @@ mod tests {
         changed: Condvar,
     }
 
+    /// The open of a file, before every frame.
+    const OPEN: i32 = -1;
+
     #[derive(Default)]
     struct DiskState {
         done: Vec<String>,
@@ -361,7 +364,7 @@ mod tests {
 
     impl NDFileWriter for DiskWriter {
         fn open_file(&mut self, _: &Path, _: NDFileOpenMode, _: &NDArray) -> ADResult<()> {
-            self.disk.log("open");
+            self.disk.pass(OPEN).done.push("open".to_string());
             Ok(())
         }
 
@@ -740,6 +743,32 @@ mod tests {
         ended.recv_timeout(FACT_BUDGET).unwrap();
         assert_eq!(disk.done(), ["open", "1", "2", "3", "close"]);
         flushed.recv_timeout(FACT_BUDGET).unwrap();
+    }
+
+    #[test]
+    fn a_capture_still_at_its_open_is_ended_before_the_exit_returns() {
+        if in_the_parent() {
+            return;
+        }
+        let disk = Arc::<Disk>::default();
+        let plugin = Arc::new(Plugin::new("END_OPEN", &disk, true, STREAM));
+        let capture = plugin.handle.ndarray_params.capture;
+        disk.stick_from(OPEN);
+        let started = spawn({
+            let plugin = Arc::clone(&plugin);
+            move || plugin.put(capture, 1).unwrap()
+        });
+        disk.wait_for_a_stuck_write();
+        let ended = spawn(|| end_plugins(FACT_BUDGET, FACT_BUDGET));
+        plugin.wait_until_the_input_is_closed();
+        assert!(ended.try_recv().is_err(), "the file is still being opened");
+        disk.free();
+        ended.recv_timeout(FACT_BUDGET).unwrap();
+        started.recv_timeout(FACT_BUDGET).unwrap();
+        let mut done = disk.done();
+        done.retain(|step| step != "99");
+        assert_eq!(done, ["open", "close"]);
+        assert_eq!(plugin.get(capture), 0);
     }
 
     #[test]

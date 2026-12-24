@@ -460,6 +460,16 @@ impl CaClientContext {
         let bridge = db.inner.link_puts.network()?;
         Some(bridge.spawn(future))
     }
+
+    /// Run `request`, one to a channel of this context, to its end on the
+    /// calling thread, which waits out the channel's own circuit as libca's
+    /// caller does (`ca_client_context.cpp:798-820`). `None` when the
+    /// database is gone or captured no reactor, `Err` on a thread that cannot
+    /// wait.
+    pub fn on_caller<F: Future>(&self, request: F) -> Option<Result<F::Output, NotBlockable>> {
+        let bridge = self.db()?.inner.link_puts.network()?.clone();
+        Some(in_caller(&bridge, request))
+    }
 }
 
 /// Run `fut` to its end on the calling thread, as `dbContext` runs a request
@@ -827,6 +837,19 @@ thread_local! {
     static IN_CALLBACK: Cell<bool> = const { Cell::new(false) };
 }
 
+thread_local! {
+    static ON_CLIENT_CALLBACK_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the calling thread is the one a context calls its network
+/// callbacks on, C `caClientCallbackThreadId`: a request made there never
+/// waits for its circuit, which would hold up every other circuit's
+/// callbacks (`tcpiiu.cpp:1719`). The in-process callbacks' thread waits, as
+/// `dbContext`'s event task does.
+pub fn on_client_callback_thread() -> bool {
+    ON_CLIENT_CALLBACK_THREAD.get()
+}
+
 /// [`IN_CALLBACK`] across one callback, restored on every exit.
 struct InCallback(bool);
 
@@ -878,6 +901,7 @@ impl Events {
         self.network
             .thread
             .start("CAC-callback", below, StackSizeClass::Big, move || {
+                ON_CLIENT_CALLBACK_THREAD.set(true);
                 let _delivering = Delivering::enter(&events);
                 events.network.make_calls();
             })

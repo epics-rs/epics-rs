@@ -2,14 +2,22 @@
 //! circuit delivered the answer (`pvCaGetHandler`, `pvCaMonitorHandler`: both
 //! on the circuit's thread as it reads).
 
+use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc::{Receiver, channel};
 use std::thread::spawn;
+use std::time::{Duration, Instant};
 
+use epics_base_rs::runtime::log::ErrlogCapture;
 use epics_base_rs::runtime::task::{Reactor, ioc_runtime_builder};
 use epics_ca_rs::calink::install_calink_resolver;
 use epics_ca_rs::protocol::{ECA_NORMAL, ECA_PUTFAIL};
+use epics_libcom_rs::runtime::time::deadline_from_now;
+use fact_budget::FACT_BUDGET;
 use raw_ca::scripted::{Hold, Server};
 
 use super::*;
+use crate::pvt::ProgInstance;
+use crate::types::PvType;
 
 /// A program whose `w` is assigned to `P` and monitored, on a server the test
 /// writes the segments of.
@@ -24,7 +32,7 @@ impl Circuit {
         let db = PvDatabase::new();
         install_calink_resolver(&db, Reactor::current().expect("test runtime")).await;
         db.scan_control().run();
-        let prog = program_on(table(VarModel::Reentrant, 0, 1), &db);
+        let prog = program_on(table(VarModel::Reentrant, 0, 2), &db);
         let hold = Hold::new(server.clone(), prog.pv_sys.context(), "H").await;
         monitored_on(&prog, W, "P");
         Self { server, hold, prog }
@@ -40,13 +48,19 @@ impl Circuit {
     }
 }
 
-/// Runs `body` with the program, in a process of its own.
-fn with_circuit(body: impl AsyncFnOnce(&Circuit)) {
-    let Some(server) = Server::start(None) else {
-        return;
-    };
+/// Runs `body` with the program, in a process of its own: `None` in the
+/// parent.
+fn with_circuit<R>(body: impl AsyncFnOnce(&Circuit) -> R) -> Option<R> {
+    with_circuit_env(&[], body)
+}
+
+fn with_circuit_env<R>(
+    env: &[(&'static str, &str)],
+    body: impl AsyncFnOnce(&Circuit) -> R,
+) -> Option<R> {
+    let server = Server::start_with(env, None)?;
     let runtime = ioc_runtime_builder().build().expect("the IOC's runtime");
-    runtime.block_on(async { body(&Circuit::new(server).await).await });
+    Some(runtime.block_on(async { body(&Circuit::new(server).await).await }))
 }
 
 /// The variable ends with the value the circuit delivered last, whether a get
@@ -161,5 +175,347 @@ fn a_disconnect_ends_the_gets_and_puts_behind_what_was_delivered() {
         assert_eq!(circuit.w(), 3.0);
         assert!(s.pv_get_complete(W));
         assert!(s.pv_put_complete(W, 1, false, None));
+    });
+}
+
+/// Puts made one after another, until one fails or `ends`.
+#[derive(Default)]
+struct Puts {
+    made: AtomicUsize,
+    ends: AtomicBool,
+}
+
+impl Puts {
+    /// More than any circuit takes: some 100 MB.
+    const MOST: usize = 4_000_000;
+
+    fn make(&self, put: impl Fn() -> PvStat) -> PvStat {
+        loop {
+            let status = put();
+            let made = 1 + self.made.fetch_add(1, Ordering::SeqCst);
+            if status != PvStat::Ok || self.ends.load(Ordering::SeqCst) {
+                return status;
+            }
+            assert!(made < Self::MOST, "no put waited for its circuit");
+        }
+    }
+
+    fn start(put: impl Fn() -> PvStat + Send + 'static) -> (Arc<Self>, Receiver<PvStat>) {
+        let puts = Arc::new(Self::default());
+        let (tx, rx) = channel();
+        let making = puts.clone();
+        spawn(move || tx.send(making.make(put)));
+        (puts, rx)
+    }
+
+    /// Until one waits for its circuit: how many were made before it.
+    fn waiting(&self) -> usize {
+        let deadline = deadline_from_now(FACT_BUDGET);
+        let (mut before, mut steady) = (0, 0);
+        while steady < 10 {
+            assert!(Instant::now() < deadline, "no put waits for its circuit");
+            // absence-window: a caller that waits gives no sign.
+            std::thread::sleep(Duration::from_millis(50));
+            let made = self.made.load(Ordering::SeqCst);
+            steady = if made > 0 && made == before && !another_thread_can_run() {
+                steady + 1
+            } else {
+                0
+            };
+            before = made;
+        }
+        before
+    }
+
+    /// Has the one that waited with `before` made ahead of it wait to this
+    /// `end`, and be the last.
+    fn last(&self, before: usize, done: &Receiver<PvStat>, end: impl FnOnce()) -> PvStat {
+        assert_eq!(self.waiting(), before, "it waited no longer");
+        self.ends.store(true, Ordering::SeqCst);
+        end();
+        done.recv_timeout(FACT_BUDGET).expect("the put still waits")
+    }
+}
+
+/// Whether a thread of this process, beside the one that asks, is to run: on a
+/// loaded machine it may wait long for a CPU. Known on Linux alone.
+fn another_thread_can_run() -> bool {
+    let Ok(threads) = std::fs::read_dir("/proc/self/task") else {
+        return false;
+    };
+    let can_run = |task: std::fs::DirEntry| {
+        std::fs::read_to_string(task.path().join("stat"))
+            .is_ok_and(|stat| stat.rsplit(") ").next().unwrap().starts_with('R'))
+    };
+    threads.flatten().map(can_run).filter(|&r| r).count() > 1
+}
+
+/// The var of `name`, connected, of program `pv_sys`; its later connections
+/// come on the receiver.
+fn connected(pv_sys: &PvSystem, name: &str) -> (Arc<PvVar>, Receiver<bool>) {
+    let (tx, rx) = channel();
+    let told = move |connect: Option<u32>| tx.send(connect.is_some()).unwrap();
+    let var = PvVar::create(pv_sys, name, told).expect("a channel");
+    assert_eq!(rx.recv_timeout(FACT_BUDGET), Ok(true));
+    (Arc::new(var), rx)
+}
+
+fn put_to(var: &PvVar) -> PvStat {
+    var.put_no_block(PvType::Double, 1, EpicsValue::Double(1.0))
+}
+
+/// A server that takes nothing holds up the callers of its own circuit, each
+/// at libca's bound, and nobody else's get.
+#[test]
+fn a_full_circuit_holds_up_its_own_callers_only() {
+    with_circuit(async |circuit| {
+        let (p, _p) = connected(&circuit.prog.pv_sys, "P");
+        let (q, _q) = connected(&circuit.prog.pv_sys, "q");
+        let stall = circuit.server.stall('P');
+        let (puts, done) = Puts::start(move || put_to(&p));
+        let before = puts.waiting();
+        let (tx, got) = channel();
+        let get = q.get_callback(PvType::TimeDouble, 1, move |_| tx.send(()).unwrap());
+        assert_eq!(get, PvStat::Ok);
+        {
+            let mut other = circuit.server.read("q").await;
+            let answer = other.read("q", 5.0);
+            other.segment([answer]);
+        }
+        assert_eq!(got.recv_timeout(FACT_BUDGET), Ok(()));
+        assert_eq!(puts.last(before, &done, || drop(stall)), PvStat::Ok);
+    });
+}
+
+/// While an action's put waits, its state set alone does: the program's other
+/// one, the circuit's own callbacks and iocsh go on. `seqStop` returns and
+/// ends no wait, so the action's puts still go out.
+#[test]
+fn a_waiting_put_holds_up_its_state_set_only() {
+    with_circuit(async |circuit| {
+        let prog = &circuit.prog;
+        assert_eq!(ss(prog, 0).pv_assign(M, "q"), PvStat::Ok);
+        until("connect", || ss(prog, 0).pv_connected(M));
+        let stall = circuit.server.stall('P');
+        let waits = prog.clone();
+        let (puts, done) = Puts::start(move || ss(&waits, 0).pv_put(W, CompType::Default));
+        let before = puts.waiting();
+
+        let meanwhile = prog.clone();
+        let (tx, returned) = channel();
+        spawn(move || {
+            let shown = crate::qry::capture(b"", || {
+                meanwhile.clone().show();
+                meanwhile.chan_show(0, None);
+            });
+            let put = ss(&meanwhile, 1).pv_put(M, CompType::Async);
+            ss(&meanwhile, 1).ef_set(EfId(1));
+            meanwhile.stop();
+            tx.send((shown.contains("Variable name"), put)).unwrap();
+        });
+        let returned = returned.recv_timeout(FACT_BUDGET);
+        assert_eq!(returned, Ok((true, PvStat::Ok)));
+        {
+            let mut other = circuit.server.written("q").await;
+            let answer = other.written("q", ECA_NORMAL);
+            other.segment([answer]);
+        }
+        until("the other put", || {
+            ss(prog, 1).pv_put_complete(M, 1, false, None)
+        });
+        {
+            let served = circuit.server.monitored("P").await;
+            served.segment([served.event("P", 7.0)]);
+        }
+        until("the event", || circuit.w() == 7.0);
+
+        assert_eq!(puts.last(before, &done, || drop(stall)), PvStat::Ok);
+        assert_eq!(ss(prog, 0).pv_put(W, CompType::Async), PvStat::Ok);
+        drop(circuit.server.written("P").await);
+    });
+}
+
+/// A server that takes nothing costs an action one `EPICS_CA_CONN_TMO`, not
+/// one for each of its puts, and those to another circuit go out. The put
+/// that was given up is reported.
+#[test]
+fn a_given_up_circuit_refuses_the_puts_after_it_at_once() {
+    const CONN_TMO: Duration = Duration::from_secs(1);
+    const PUTS: u32 = 20;
+    with_circuit_env(&[("EPICS_CA_CONN_TMO", "1")], async |circuit| {
+        let s = ss(&circuit.prog, 0);
+        assert_eq!(s.pv_assign(M, "q"), PvStat::Ok);
+        until("connect", || s.pv_connected(M));
+        let _stall = circuit.server.stall('P');
+        let action = circuit.prog.clone();
+        let (tx, done) = channel();
+        spawn(move || {
+            let s = ss(&action, 0);
+            let errlog = ErrlogCapture::start();
+            let given_up = Puts::default().make(|| s.pv_put(W, CompType::Default));
+            let lines = errlog.finish();
+            let refused = Instant::now();
+            let after: Vec<_> = (0..PUTS).map(|_| s.pv_put(W, CompType::Default)).collect();
+            let refused = refused.elapsed();
+            let other = s.pv_put(M, CompType::Async);
+            tx.send((given_up, lines, after, refused, other)).unwrap();
+        });
+        let (given_up, lines, after, refused, other) = done.recv_timeout(FACT_BUDGET).unwrap();
+        assert_eq!(given_up, PvStat::Disconn);
+        let line = "pvPut(var w, pv P): pvVarPutNoBlock() failure: Virtual circuit disconnect";
+        let told = lines.iter().filter(|l| l.contains(line)).count();
+        assert_eq!(told, 1, "{lines:?}");
+        assert_eq!(after, [PvStat::Disconn; PUTS as usize]);
+        assert!(refused < CONN_TMO * PUTS / 2, "{refused:?}");
+        assert_eq!(other, PvStat::Ok);
+        drop(circuit.server.written("q").await);
+    });
+}
+
+/// The server's own denial, on a circuit that lives, is refused as in C: a put
+/// with a warning, a request with a callback with an error.
+#[test]
+fn a_request_without_the_right_is_refused_as_denied() {
+    with_circuit(async |circuit| {
+        let (p, _connections) = connected(&circuit.prog.pv_sys, "P");
+        {
+            let served = circuit.server.monitored("P").await;
+            served.segment([served.rights("P", 0)]);
+        }
+        circuit.called().await;
+        assert_eq!(put_to(&p), PvStat::Ok);
+        assert_eq!(p.message().as_deref(), Some("Write access denied"));
+        assert_eq!(p.get_callback(PvType::Double, 1, |_| {}), PvStat::Error);
+        assert_eq!(p.message().as_deref(), Some("Read access denied"));
+        // More elements than the channel has: the right is refused first.
+        let two = EpicsValue::DoubleArray(vec![1.0, 2.0].into());
+        assert_eq!(p.put_no_block(PvType::Double, 2, two), PvStat::Ok);
+        assert_eq!(p.message().as_deref(), Some("Write access denied"));
+    });
+}
+
+/// IOC exit waits for no program: its hooks run and its runtime ends while a
+/// put waits, and the wait with the runtime's circuits.
+#[test]
+fn an_ioc_exit_waits_for_no_put() {
+    let Some(done) = with_circuit(async |circuit| {
+        std::mem::forget(circuit.server.clone());
+        std::mem::forget(circuit.server.stall('P'));
+        let waits = circuit.prog.clone();
+        let (puts, done) = Puts::start(move || ss(&waits, 0).pv_put(W, CompType::Default));
+        let before = puts.waiting();
+        let (tx, hooks) = channel();
+        spawn(move || {
+            epics_libcom_rs::runtime::exit::call_at_exits();
+            tx.send(()).unwrap();
+        });
+        assert_eq!(hooks.recv_timeout(FACT_BUDGET), Ok(()));
+        assert_eq!(puts.waiting(), before, "it waited no longer");
+        done
+    }) else {
+        return;
+    };
+    // The exec backend's client is on no runtime: it ends with the process.
+    if cfg!(tokio_backend) {
+        assert_eq!(done.recv_timeout(FACT_BUDGET), Ok(PvStat::Disconn));
+    }
+}
+
+/// A put's wait ends with its circuit, and the put after the reconnect goes
+/// to the new one.
+#[test]
+fn a_wait_ends_with_its_circuit_and_the_next_put_goes_to_the_new_one() {
+    with_circuit(async |circuit| {
+        let (p, connections) = connected(&circuit.prog.pv_sys, "P");
+        let stall = circuit.server.stall('P');
+        let putting = p.clone();
+        let (puts, done) = Puts::start(move || put_to(&putting));
+        let before = puts.waiting();
+        {
+            let mut served = circuit.server.monitored("P").await;
+            let lost = puts.last(before, &done, || served.close());
+            assert_eq!(lost, PvStat::Disconn);
+        }
+        drop(stall);
+        for connect in [false, true] {
+            assert_eq!(connections.recv_timeout(FACT_BUDGET), Ok(connect));
+        }
+        let (tx, answered) = channel();
+        let put = p.put_callback(PvType::Double, 1, EpicsValue::Double(1.0), move |event| {
+            tx.send(event.status).unwrap()
+        });
+        assert_eq!(put, PvStat::Ok);
+        {
+            let mut served = circuit.server.written("P").await;
+            let answer = served.written("P", ECA_NORMAL);
+            served.segment([answer]);
+        }
+        assert_eq!(answered.recv_timeout(FACT_BUDGET), Ok(PvStat::Ok));
+    });
+}
+
+/// A request made in a callback waits for no circuit, as on libca's callback
+/// thread: every other circuit's callbacks are behind it.
+#[test]
+fn a_callbacks_put_waits_for_no_circuit() {
+    with_circuit(async |circuit| {
+        let (p, _p) = connected(&circuit.prog.pv_sys, "P");
+        let (q, _q) = connected(&circuit.prog.pv_sys, "q");
+        let (tx, put) = channel();
+        let to = p.clone();
+        let on = q.monitor_on(PvType::TimeDouble, 1, move |_| {
+            tx.send(put_to(&to)).unwrap()
+        });
+        assert_eq!(on, PvStat::Ok);
+        assert_eq!(put.recv_timeout(FACT_BUDGET), Ok(PvStat::Ok), "with room");
+        let stall = circuit.server.stall('P');
+        let (puts, done) = Puts::start(move || put_to(&p));
+        let before = puts.waiting();
+        for value in [1.0, 2.0] {
+            let other = circuit.server.monitored("q").await;
+            other.segment([other.event("q", value)]);
+        }
+        for _ in 0..2 {
+            assert_eq!(put.recv_timeout(FACT_BUDGET), Ok(PvStat::Ok));
+        }
+        assert_eq!(puts.last(before, &done, || drop(stall)), PvStat::Ok);
+    });
+}
+
+/// The exit block runs after a stop, and its puts wait for their circuit as
+/// C's do.
+#[test]
+fn an_exit_blocks_put_waits_for_its_circuit() {
+    static PUTS: Puts = Puts {
+        made: AtomicUsize::new(0),
+        ends: AtomicBool::new(false),
+    };
+    static P: OnceLock<Arc<PvVar>> = OnceLock::new();
+    fn entry(ss: &StateSet<Vars>) {
+        ss.prog.exit()
+    }
+    fn exit(_: &StateSet<Vars>) {
+        PUTS.make(|| put_to(P.get().unwrap()));
+    }
+    let leaving = Box::leak(Box::new(SeqProgram {
+        entry_func: Some(entry),
+        exit_func: Some(exit),
+        vars: VarModel::Reentrant,
+        ..*table(VarModel::Reentrant, 0, 1)
+    }));
+    with_circuit(async |circuit| {
+        let s = ss(&circuit.prog, 0);
+        s.database().mark_pini_done();
+        let prog = program_on(leaving, s.database());
+        let (p, _p) = connected(&prog.pv_sys, "P");
+        P.set(p).ok().unwrap();
+        let stall = circuit.server.stall('P');
+        let (tx, done) = channel();
+        spawn(move || {
+            prog.sequencer("t");
+            tx.send(PvStat::Ok)
+        });
+        let before = PUTS.waiting();
+        assert_eq!(PUTS.last(before, &done, || drop(stall)), PvStat::Ok);
     });
 }

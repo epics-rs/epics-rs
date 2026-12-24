@@ -10329,6 +10329,7 @@ mod blocking_backlog_tests {
     //! from a client callback.
     use super::*;
     use epics_base_rs::types::DBR_DOUBLE;
+    use fact_budget::FACT_BUDGET;
     use types::{SEND_BACKLOG_RESUME_AT, SEND_BACKLOG_WAIT_ABOVE};
 
     const DBR_TIME_DOUBLE: u16 = 20;
@@ -10451,22 +10452,26 @@ mod blocking_backlog_tests {
         std::thread::scope(|s| s.spawn(|| form(ch)).join().expect("no panic"))
     }
 
-    /// At the limit a request is sent at once; past it, on a circuit that has
-    /// turned unresponsive, it fails as libca's `notConnected` does and sends
-    /// nothing.
+    /// At the limit a request is sent at once. A circuit that has turned
+    /// unresponsive takes none, below the limit or past it: each fails as
+    /// libca's `notConnected` does and sends nothing.
     #[epics_macros_rs::epics_test]
-    async fn past_the_limit_an_unresponsive_circuit_refuses_the_request() {
+    async fn an_unresponsive_circuit_refuses_a_request_whatever_it_holds() {
         for (what, form) in FORMS {
-            let (ch, io, mut frames) = backlogged(SEND_BACKLOG_WAIT_ABOVE);
-            io.set_unresponsive(true);
+            let (ch, _io, mut frames) = backlogged(SEND_BACKLOG_WAIT_ABOVE);
             assert!(on_plain_thread(&ch, form).is_ok(), "{what} at the limit");
             assert!(frames.try_recv().is_ok(), "{what} at the limit is sent");
 
-            let (ch, io, mut frames) = backlogged(SEND_BACKLOG_WAIT_ABOVE + 1);
-            io.set_unresponsive(true);
-            let got = on_plain_thread(&ch, form);
-            assert!(matches!(got, Err(CaError::Disconnected)), "{what}: {got:?}");
-            assert!(frames.try_recv().is_err(), "{what} past the limit is sent");
+            for queued in [0, SEND_BACKLOG_WAIT_ABOVE + 1] {
+                let (ch, io, mut frames) = backlogged(queued);
+                io.set_unresponsive(true);
+                let got = on_plain_thread(&ch, form);
+                assert!(
+                    matches!(got, Err(CaError::Disconnected)),
+                    "{what} behind {queued}: {got:?}"
+                );
+                assert!(frames.try_recv().is_err(), "{what} behind {queued} is sent");
+            }
         }
     }
 
@@ -10696,18 +10701,18 @@ mod blocking_backlog_tests {
     }
 
     /// A client callback never waits, as on libca's callback thread: its
-    /// request is sent at once, past the limit on an unresponsive circuit.
+    /// request is sent at once past the limit.
     #[epics_macros_rs::epics_test]
     async fn a_client_callback_sends_at_once_past_the_limit() {
         for (what, form) in FORMS {
-            let (ch, io, mut frames) = backlogged(SEND_BACKLOG_WAIT_ABOVE + 1);
-            io.set_unresponsive(true);
+            let (ch, _io, mut frames) = backlogged(SEND_BACKLOG_WAIT_ABOVE + 1);
             let (tx, got) = std::sync::mpsc::channel();
-            let caller = ch.clone();
-            callbacks::CallbackLane::inline().run(move || {
-                let _ = tx.send(form(&caller));
+            std::thread::spawn(move || {
+                callbacks::CallbackLane::inline().run(move || {
+                    let _ = tx.send(form(&ch));
+                })
             });
-            let got = got.recv().expect("ran");
+            let got = got.recv_timeout(FACT_BUDGET).expect("never waits");
             assert!(got.is_ok(), "{what}: {got:?}");
             assert!(frames.try_recv().is_ok(), "{what} is sent");
         }

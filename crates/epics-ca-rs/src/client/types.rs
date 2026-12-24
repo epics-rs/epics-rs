@@ -1876,6 +1876,12 @@ impl OpenIo {
     }
 }
 
+/// Whether a request made on the calling thread is to go without a wait for
+/// its circuit: see [`CircuitIo::admit_and_queue`].
+fn never_waits() -> bool {
+    super::callbacks::in_callback() || epics_base_rs::server::database::on_client_callback_thread()
+}
+
 impl CircuitIo {
     /// A circuit of the client of `lane` to the server a search reply
     /// carrying `minor` found.
@@ -2003,18 +2009,21 @@ impl CircuitIo {
     /// itself, in turn, as it drains to [`SEND_BACKLOG_RESUME_AT`], and which
     /// fail only once it is unresponsive or gone. `enqueue` makes the request
     /// now, whichever it is, so no other is behind its caller; `line` is given
-    /// the place of one in the line, and dropping that takes it out. User code running
-    /// as a client callback never waits, as on libca's callback thread
+    /// the place of one in the line, and dropping that takes it out. User code
+    /// running as a client callback, or on the thread an IOC's client context
+    /// calls its own on, never waits, as on libca's callback thread
     /// (`tcpiiu.cpp:1719`): it would hold up every other callback of its
     /// client. A request that does not wait is refused once the queue is past
-    /// its cap.
+    /// its cap, and every one of a circuit given up, whatever room it has: its
+    /// channels' disconnect may still be on its way, and the request would be
+    /// lost with nobody told.
     #[inline]
     pub(crate) fn take<R>(
         self: &Arc<Self>,
         line: &mut Option<LinePlace>,
         enqueue: impl FnOnce(&Admission<'_>) -> R,
     ) -> Result<R, Refused> {
-        if super::callbacks::in_callback() {
+        if never_waits() {
             return self.admit_at_once(enqueue);
         }
         let mut gate = self.send.admission.lock();
@@ -2063,7 +2072,7 @@ impl CircuitIo {
         self: &Arc<Self>,
         enqueue: impl FnOnce(&Admission<'_>) -> R + Send + 'static,
     ) -> Result<R, Refused> {
-        if super::callbacks::in_callback() {
+        if never_waits() {
             return self.admit_at_once(enqueue);
         }
         let (made, request) = oneshot::channel();
@@ -2094,7 +2103,7 @@ impl CircuitIo {
         self: &Arc<Self>,
         enqueue: impl FnOnce(&Admission<'_>) -> R,
     ) -> Result<R, Refused> {
-        if super::callbacks::in_callback() {
+        if never_waits() {
             return self.admit_at_once(enqueue);
         }
         let mut left = match self.admit_new(enqueue) {
@@ -2113,7 +2122,7 @@ impl CircuitIo {
     /// The wait of [`Self::take`], for a request queued by other means: a
     /// subscription, which the coordinator sends, and which no cap refuses.
     pub(crate) async fn send_backlog_drained(self: &Arc<Self>) -> Result<(), Refused> {
-        if super::callbacks::in_callback() {
+        if never_waits() {
             return Ok(());
         }
         self.take_late(|_| ()).await
@@ -2123,7 +2132,7 @@ impl CircuitIo {
     /// one that waits.
     #[inline]
     fn takes_new(&self, gate: &Gate) -> bool {
-        !self.is_finished()
+        !self.lost()
             && self.send.bytes.load(Ordering::SeqCst) <= SEND_BACKLOG_WAIT_ABOVE
             && gate.line.waiting.is_empty()
     }
@@ -2144,13 +2153,11 @@ impl CircuitIo {
     fn admit_at_once<R>(&self, enqueue: impl FnOnce(&Admission<'_>) -> R) -> Result<R, Refused> {
         let cap = self.send.cap();
         let gate = self.send.admission.lock();
-        if self.is_finished() || self.send.bytes.load(Ordering::SeqCst) > cap {
-            drop(gate);
-            return Err(if self.lost() {
-                Refused::Gone
-            } else {
-                Refused::Full
-            });
+        if self.lost() {
+            return Err(Refused::Gone);
+        }
+        if self.send.bytes.load(Ordering::SeqCst) > cap {
+            return Err(Refused::Full);
         }
         let holds = &gate.holds;
         Ok(enqueue(&Admission { holds, line: None }))
@@ -2829,6 +2836,24 @@ mod send_backlog_tests {
     }
 
     #[test]
+    fn a_lost_circuit_takes_no_request_even_with_room() {
+        let losses: [fn(&CircuitIo); 2] = [
+            |io| io.set_unresponsive(true),
+            |io| io.close(FencePoint::none()),
+        ];
+        for lose in losses {
+            let (io, _frames) = queued(0);
+            lose(&io);
+            assert!(matches!(
+                poll(pin!(io.admit_and_queue(|_| ()))),
+                Poll::Ready(Err(Refused::Gone))
+            ));
+            let blocking = io.admit_and_queue_blocking(|_| ());
+            assert!(matches!(blocking, Err(Refused::Gone)));
+        }
+    }
+
+    #[test]
     fn a_request_from_user_code_does_not_wait() {
         let (io, _frames) = queued(SEND_BACKLOG_WAIT_ABOVE + 1);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2972,11 +2997,16 @@ mod send_backlog_tests {
     #[test]
     fn a_current_thread_runtime_sends_at_once() {
         let (io, _frames) = queued(SEND_BACKLOG_WAIT_ABOVE + 1);
-        io.set_unresponsive(true);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let got = rt.block_on(async { io.admit_and_queue_blocking(|_| ()) });
+        let (tx, got) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let _ = tx.send(rt.block_on(async { io.admit_and_queue_blocking(|_| ()) }));
+        });
+        let got = got
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("never waits");
         assert!(matches!(got, Ok(())), "{got:?}");
     }
 

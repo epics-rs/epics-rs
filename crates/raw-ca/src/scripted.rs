@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 
 use epics_base_rs::error::CaResult;
@@ -43,6 +43,8 @@ pub struct Circuit {
     socket: Option<TcpStream>,
     /// By cid, which is the sid too. A name may have several.
     channels: BTreeMap<u32, Channel>,
+    /// Its IOC takes no request.
+    stalled: bool,
 }
 
 /// A name server and its two IOCs, of DOUBLE scalars with names of one
@@ -52,6 +54,8 @@ pub struct Circuit {
 pub struct Server {
     circuits: [Mutex<Circuit>; 2],
     changed: Notify,
+    /// A [`Stall`] ended.
+    resumed: Condvar,
     /// The event sent behind a channel's reconnect, in one segment.
     behind_reconnect: Option<(&'static str, f64)>,
 }
@@ -86,15 +90,25 @@ fn answer(request: &CaHeader, value: f64) -> Vec<u8> {
 impl Server {
     /// The server of a process of its own, the only one its client searches.
     pub fn start(behind_reconnect: Option<(&'static str, f64)>) -> Option<Arc<Self>> {
+        Self::start_with(&[], behind_reconnect)
+    }
+
+    /// [`Server::start`] in a process with the variables `env`.
+    pub fn start_with(
+        env: &[(&'static str, &str)],
+        behind_reconnect: Option<(&'static str, f64)>,
+    ) -> Option<Arc<Self>> {
         let [port, second, repeater] = named_port::rerun_holding_ports(
             [HeldPort::tcp, HeldPort::tcp, HeldPort::udp],
             |[port, _, repeater]| {
-                vec![
+                let mut vars = vec![
                     ("EPICS_CA_AUTO_ADDR_LIST", "NO".to_string()),
                     ("EPICS_CA_ADDR_LIST", String::new()),
                     ("EPICS_CA_NAME_SERVERS", format!("127.0.0.1:{port}")),
                     ("EPICS_CA_REPEATER_PORT", repeater.to_string()),
-                ]
+                ];
+                vars.extend(env.iter().map(|&(name, value)| (name, value.to_string())));
+                vars
             },
         )?;
         // Taken for the process's life, so the client starts no repeater.
@@ -104,6 +118,7 @@ impl Server {
         let server = Arc::new(Self {
             circuits: Default::default(),
             changed: Notify::new(),
+            resumed: Condvar::new(),
             behind_reconnect,
         });
         for ioc in 0..ports.len() {
@@ -126,7 +141,8 @@ impl Server {
             let req = CaHeader::from_bytes(&head).expect("a request header");
             let mut body = vec![0u8; req.postsize.into()];
             socket.read_exact(&mut body).expect("the request's body");
-            let mut circuit = self.circuits[ioc].lock().unwrap();
+            let circuit = self.circuits[ioc].lock().unwrap();
+            let mut circuit = self.resumed.wait_while(circuit, |c| c.stalled).unwrap();
             let mut reply = CaHeader::new(req.cmmd);
             let mut frames = Vec::new();
             match req.cmmd {
@@ -233,6 +249,13 @@ impl Server {
         answer.expect("a value");
     }
 
+    /// The IOC of `name` takes no request until the [`Stall`] drops.
+    pub fn stall(&self, name: char) -> Stall<'_> {
+        let ioc = ioc_of(name);
+        self.circuits[ioc].lock().unwrap().stalled = true;
+        Stall { server: self, ioc }
+    }
+
     /// The circuit of `names` once `ready` holds for a channel of each.
     async fn once(
         &self,
@@ -254,6 +277,19 @@ impl Server {
         .await
         .unwrap_or_else(|_| panic!("never {what}: {}", missing()));
         circuit.lock().unwrap()
+    }
+}
+
+/// An IOC that takes no request; its circuits stay up.
+pub struct Stall<'a> {
+    server: &'a Server,
+    ioc: usize,
+}
+
+impl Drop for Stall<'_> {
+    fn drop(&mut self) {
+        self.server.circuits[self.ioc].lock().unwrap().stalled = false;
+        self.server.resumed.notify_all();
     }
 }
 

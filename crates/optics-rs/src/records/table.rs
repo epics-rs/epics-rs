@@ -38,6 +38,9 @@ const SMALL: f64 = 1.0e-6;
 /// "Infinite" sentinel for user limits.
 const LARGE: f64 = 1.0e9;
 
+/// How far rounding may put a sine past 1; up to 3e-13 was measured.
+const ROUNDING: f64 = 1.0e-9;
+
 /// Number of trajectory samples used in the binary-search limit finder.
 const NTRAJ: usize = 13;
 
@@ -1436,8 +1439,15 @@ fn pivot_point_vector_to_local_user_angles(
     let kp_x = bb[2][0] * av + bb[2][1] * dv + bb[2][2] * gv;
     let kp_y = bb[2][0] * bv + bb[2][1] * ev + bb[2][2] * hv;
 
+    // Farther past 1 than a rounding, the motors stand where no table can:
+    // that stays NaN.
+    let mut sin_ay = -kp_x;
+    if (1.0..=1.0 + ROUNDING).contains(&sin_ay.abs()) {
+        sin_ay = sin_ay.signum();
+    }
+
     let mut u = [0.0f64; 6];
-    u[AY_6] = (-kp_x).asin();
+    u[AY_6] = sin_ay.asin();
     let cos_ay = u[AY_6].cos();
     if cos_ay.abs() > SMALL {
         u[AX_6] = (kp_y / cos_ay).clamp(-1.0, 1.0).asin() / torad;
@@ -3605,6 +3615,63 @@ mod tests {
         t.geom = Geometry::Pnc;
         t.do_init_geometry();
         t
+    }
+
+    #[test]
+    fn a_sine_past_one_is_a_right_angle_only_by_a_rounding() {
+        let ay = |sine: f64| {
+            let bb = [[0.0; 3], [0.0; 3], [sine, 0.0, 0.0]];
+            let (q, q1) = ([0.0; 3], [-1.0, 0.0, 0.0]);
+            pivot_point_vector_to_local_user_angles(&bb, D2R, &q, &q1, &q)[AY_6]
+        };
+        for past in [0.0, f64::EPSILON, 1.0e-12] {
+            assert_eq!([ay(1.0 + past), ay(-1.0 - past)], [90.0, -90.0], "{past}");
+        }
+        for past in [1.0e-8, 0.5] {
+            assert!(
+                ay(1.0 + past).is_nan() && ay(-1.0 - past).is_nan(),
+                "{past}"
+            );
+        }
+        assert!((ay(0.5) - 30.0).abs() < 1.0e-12);
+    }
+
+    /// Tables whose own motor positions at a right angle give a sine past 1.
+    #[test]
+    fn a_table_at_a_right_angle_reads_back() {
+        for (geom, [lx, lz, sx, sy, sz, rx, ry, rz], user) in [
+            (
+                Geometry::Sri,
+                [159.0, 123.0, -1.0, -47.0, 6.0, 40.0, -32.0, -34.0],
+                [0.0, 90.0, 0.0, 3.0, -3.0, 0.0],
+            ),
+            (
+                Geometry::Geocars,
+                [157.0, 61.0, 7.0, -50.0, 5.0, -34.0, 31.0, 34.0],
+                [0.0, 90.0, 0.0, 2.0, -9.0, 2.0],
+            ),
+            (
+                Geometry::Pnc,
+                [187.0, 101.0, 27.0, -13.0, 8.0, -35.0, 13.0, -41.0],
+                [0.0, -90.0, 0.0, 9.0, 5.0, -4.0],
+            ),
+        ] {
+            let mut t = make_sri_table();
+            t.geom = geom;
+            (t.lx, t.lz) = (lx, lz);
+            (t.sx, t.sy, t.sz) = (sx, sy, sz);
+            (t.rx, t.ry, t.rz) = (rx, ry, rz);
+            t.do_init_geometry();
+            let motors = t.do_user_to_motor(&user);
+            let back = t.do_motor_to_user(&motors);
+            for (got, want) in back.into_iter().zip(user) {
+                assert!((got - want).abs() < 1.0e-4, "{geom:?}: {back:?}");
+            }
+
+            let mut torn = motors;
+            torn[M2X] += 1000.0;
+            assert!(t.do_motor_to_user(&torn)[AY_6].is_nan(), "{geom:?}");
+        }
     }
 
     fn make_newport_table() -> TableRecord {

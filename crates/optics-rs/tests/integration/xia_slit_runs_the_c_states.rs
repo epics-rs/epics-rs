@@ -1330,6 +1330,44 @@ async fn a_stopped_move_ends_where_it_is() {
     v_at(&rig, 0.0, 0.5).await;
 }
 
+/// A move whose command was lost, or that was killed at the front panel, is
+/// over: the targets say where the blades are, and the same put moves again.
+#[epics_base_rs::epics_test]
+async fn a_move_that_ends_elsewhere_is_over() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|hsc| {
+        hsc.reply_to("!H-1 M 1400 1600", "%H-1 OK;");
+        hsc.reply_to("!V-1 M 800 400", "%V-1 OK;");
+        hsc.set("H-1", |m| m.busy_polls = 1000);
+    })
+    .await;
+    let n = rig.hsc.seen().len();
+    for sent in 1..=2 {
+        put_hsc(&rig, "l", "1.5").await;
+        assert!(eventually(|| orders(&rig, n).len() == sent).await);
+        h_at(&rig, 1.0, 2.0).await;
+    }
+    put_hsc(&rig, "t", "1").await;
+    assert!(eventually(|| orders(&rig, n).len() == 3).await);
+    v_at(&rig, 0.0, 0.0).await;
+    put_hsc(&rig, "l", "2").await;
+    assert!(eventually(|| orders(&rig, n).len() == 4).await);
+    quiet().await;
+    settled(&rig, &[("hBusy", 1.0), ("h_Busy", 1.0), ("l", 2.0)]).await;
+    rig.hsc.set("H-1", |m| {
+        *m = Module::new();
+        (m.outer, m.origin, m.a, m.b) = (4800, 800, 1300, 1600);
+    });
+    h_at(&rig, 1.25, 2.0).await;
+    let l = "!H-1 M 1400 1600";
+    assert_eq!(
+        orders(&rig, n),
+        [l, l, "!V-1 M 800 400", "!H-1 M 1600 1600"]
+    );
+}
+
 /// The busy record goes on once and off once, whatever ends the move.
 #[epics_base_rs::epics_test]
 async fn each_move_is_busy_once() {

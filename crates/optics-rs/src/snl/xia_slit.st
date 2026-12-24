@@ -633,7 +633,7 @@ string  hsc_response;
  *   x_old    as read back
  */
 #define TARGET_LOST     (0)     /* origin or outer limit not read: no moves */
-#define TARGET_STALE    (1)     /* stopped, refused or calibrated and not read since: puts wait */
+#define TARGET_STALE    (1)     /* the next position read is the target: puts wait */
 #define TARGET_READ     (2)     /* as read back */
 #define TARGET_ASKED    (3)     /* taken from a client, not sent */
 #define TARGET_SENT     (4)     /* sent, the end of the move not seen */
@@ -774,13 +774,15 @@ string  hsc_response;
         ENTER(AXIS,TARGET_STALE,LOW,HIGH,CENTER,GAP);\
     }                                               \
 }
-/* A position was read: it is the target, unless one waits to be sent or is
-** still on its way. */
+/* A position was read: it is the target, unless one waits to be sent. One
+** beside the target of a move can be of before the move, or the move is over
+** (command lost, killed at the front panel): the next position says. */
 #define TARGETS_READ(AXIS,LOW,HIGH,CENTER,GAP)              \
 {                                                           \
-    if (AXIS##_state != TARGET_ASKED                        \
-    && (AXIS##_state != TARGET_SENT || arrived))            \
-        ENTER(AXIS,TARGET_READ,LOW,HIGH,CENTER,GAP);        \
+    if (AXIS##_state == TARGET_SENT && !arrived)            \
+        ENTER(AXIS,TARGET_STALE,LOW,HIGH,CENTER,GAP)        \
+    else if (AXIS##_state != TARGET_ASKED)                  \
+        ENTER(AXIS,TARGET_READ,LOW,HIGH,CENTER,GAP)         \
 }
 /* Take the puts of an axis: all four targets change, or none does. A put of
 ** the target in force asks for nothing. */

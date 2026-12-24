@@ -57,7 +57,7 @@ impl Default for MqttConfig {
 }
 
 impl MqttConfig {
-    /// Parse a broker URL like "mqtt://host:port", "tcp://[::1]" or just "host";
+    /// Parse a broker URL like `mqtt://host:port`, `tcp://[::1]` or just `host`;
     /// a path is ignored and the port is 1883 if absent.
     pub fn parse_broker_url(url: &str) -> MqttResult<(String, u16)> {
         let refused = |why: String| Err(MqttError::InvalidBrokerUrl(format!("\"{url}\": {why}")));

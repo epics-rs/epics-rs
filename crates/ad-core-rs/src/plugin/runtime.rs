@@ -8350,22 +8350,32 @@ mod tests {
                 DEFAULT_PLUGIN_THREADS,
             );
             let port = handle.port_runtime().port_handle().clone();
+            let (limit, twice, gain, _) = *ids.lock();
+            let posts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let log = posts.clone();
+            let (tx, flushed) = std::sync::mpsc::channel();
+            let _sub = port
+                .interrupts()
+                .register_sync_callback(Default::default(), move |iv| {
+                    let post = format!("{} {} {:?}", iv.reason, iv.addr, iv.value);
+                    log.lock().push(post.replace("_OFF", "_ON"));
+                    if iv.reason == gain {
+                        let _ = tx.send(());
+                    }
+                })
+                .unwrap();
             claim
                 .publish(
                     port.clone(),
                     &epics_libcom_rs::runtime::interrupt_accept::InterruptGate::opened(),
                 )
                 .unwrap();
-            let (limit, twice, ..) = *ids.lock();
-            let posts = Arc::new(parking_lot::Mutex::new(Vec::new()));
-            let log = posts.clone();
-            let _sub = port
-                .interrupts()
-                .register_sync_callback(Default::default(), move |iv| {
-                    let post = format!("{} {} {:?}", iv.reason, iv.addr, iv.value);
-                    log.lock().push(post.replace("_OFF", "_ON"));
-                })
-                .unwrap();
+            // The boot flush is a job of its own; the read runs behind it.
+            flushed
+                .recv_timeout(fact_budget::FACT_BUDGET)
+                .expect("the boot flush");
+            port.read_float64_blocking(gain, 0).unwrap();
+            posts.lock().clear();
             // Plain, a frame downstream, busy, a side param elsewhere, refused.
             [3, 5, 6, 7, 11, 4]
                 .into_iter()

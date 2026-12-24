@@ -1050,7 +1050,8 @@ impl<'a> Gen<'a> {
             }
             return;
         }
-        if self.is_text_init(&place, init) && place.multi {
+        let literal = ast[self.strip_parens(init)].tag == NodeTag::EString;
+        if self.is_text_init(&place, init) && literal && place.multi {
             let elem = self.elem_kind(place.ty, true).expect("an array");
             let bytes = c_unescape(ast[self.strip_parens(init)].token.text().as_bytes());
             let len = self.elem_count(place.ty).expect("an array");
@@ -1061,7 +1062,7 @@ impl<'a> Gen<'a> {
             }
             return;
         }
-        let v = if self.is_text_init(&place, init) {
+        let v = if self.is_text_init(&place, init) && literal {
             Expr::call("seqg_rt::c::init_text", vec![self.expr(init).e])
         } else if self.is_text(place.ty) && !place.multi {
             // no initializer in C: snc-rs takes any string
@@ -1124,9 +1125,10 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Whether `init` is a string literal for the characters of `place`.
+    /// Whether `init` is a text for the whole of `place` and not its first
+    /// character: a string literal or, which C does not take, another string.
     fn is_text_init(&self, place: &Place, init: NodeId) -> bool {
-        self.is_text(place.ty) && self.ast[self.strip_parens(init)].tag == NodeTag::EString
+        self.is_text(place.ty) && self.pointee(init).is_some()
     }
 
     fn strip_parens(&self, mut ep: NodeId) -> NodeId {
@@ -5027,7 +5029,8 @@ mod tests {
         let (code, diag) = translate(
             "program p\nstring s;\nss a {\nstate s {\nwhen () {\n\
              char c[2] = \"ab\";\nchar d[2] = {(\"ab\")};\nchar e[4] = s;\n\
-             int m[2][2] = {1, {2}, 3};\n} state s\n}\n}\n",
+             int m[2][2] = {1, {2}, 3};\nstring t[2] = {s, {s}};\n\
+             string f[2] = {'a', 'b'};\n} state s\n}\n}\n",
         );
         assert_eq!(diag, "");
         let code = words(&code);
@@ -5037,6 +5040,9 @@ mod tests {
             "seqg_rt::c::strcpy(&seqg_local_e, &seqg_var.s);",
             "seqg_local_m.at(0).at(0).set(1); seqg_local_m.at(0).at(1).set(2); \
              seqg_local_m.at(1).at(0).set(3);",
+            "seqg_rt::c::strcpy(&seqg_local_t.at(0), &seqg_var.s); \
+             seqg_rt::c::strcpy(&seqg_local_t.at(1), &seqg_var.s);",
+            "seqg_local_f.at(0).at(0).set(97); seqg_local_f.at(0).at(1).set(98);",
         ] {
             assert!(code.contains(e), "{e}\n{code}");
         }

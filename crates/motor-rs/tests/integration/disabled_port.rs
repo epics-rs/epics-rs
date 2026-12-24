@@ -1040,3 +1040,24 @@ async fn a_target_given_up_does_not_open_the_soft_limit() {
         rig.back_to_zero().await;
     }
 }
+
+/// Nor is one a STOP gives up with the retry it was parked behind.
+#[epics_base_rs::epics_test]
+async fn a_target_given_up_by_stop_does_not_open_the_soft_limit() {
+    let rig = Rig::new("DPSTOPRT", r#"field(RDBD, "1")"#).await;
+    let put = rig.go(0, 50.0).await;
+    rig.sent(0, &["move 50"]).await;
+    rig.put_during(0, "SPMG", EpicsValue::Enum(1)).await;
+    rig.sent(0, &["move 50", "stop"]).await;
+    rig.put_during(0, "VAL", EpicsValue::Double(200.0)).await;
+    // RETRY
+    rig.until(0, "MIP", 0x40).await;
+    rig.put_during(0, "STOP", EpicsValue::Short(1)).await;
+    called_back(put).await;
+    rig.put_during(0, "SPMG", EpicsValue::Enum(3)).await;
+    rig.polled().await;
+    rig.put_during(0, "VAL", EpicsValue::Double(150.0)).await;
+    rig.polled().await;
+    let sent = rig.axes[0].sent();
+    assert_eq!(rig.short(0, "LVIO"), 1, "sent {sent:?}");
+}

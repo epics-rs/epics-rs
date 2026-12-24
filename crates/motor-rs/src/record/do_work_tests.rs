@@ -1104,3 +1104,176 @@ fn a_target_put_behind_a_reached_one_is_not_missed() {
     assert_eq!(axis.stopped(5.0), [Move(50.0)]);
     assert_eq!(axis.rec.retry.miss, 0);
 }
+
+fn stop_in_retry(axis: &mut Axis) {
+    assert_eq!(axis.stopped(2.0), []);
+    assert!(axis.rec.stat.mip.contains(MipFlags::RETRY));
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), [Stop]);
+}
+
+/// Paused at 2 on its way to 5, then given a target in `field`.
+fn paused_with(field: &str, target: f64) -> Axis {
+    let mut axis = Axis::to_five();
+    axis.set("SPMG", PAUSE);
+    assert_eq!(axis.pass(), [Stop]);
+    axis.write(field, target);
+    assert_eq!(axis.pass(), []);
+    axis
+}
+
+/// Go starts nothing, and a move to `next` is one from `last`.
+fn go_on(axis: &mut Axis, last: f64, next: f64, sent: &[Sent]) {
+    assert_eq!(axis.rec.stat.dmov, 1);
+    assert_eq!(axis.rec.stat.mip, MipFlags::empty());
+    let lasts = (axis.rec.pos.dval, axis.rec.internal.ldvl, axis.val());
+    assert_eq!(lasts, (last, last, last));
+    axis.set("SPMG", GO);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.stopped(2.0), []);
+    axis.write("VAL", next);
+    assert_eq!(axis.pass(), sent);
+}
+
+#[test]
+fn a_target_given_up_is_the_last_one_only_inside_the_limits() {
+    for (target, admitted) in [
+        (99.99, true),
+        (100.0, true),
+        (100.01, false),
+        (-100.0, true),
+        (-100.01, false),
+        (200.0, false),
+    ] {
+        let mut axis = paused_with("VAL", target);
+        stop_in_retry(&mut axis);
+        assert_eq!(axis.rec.limits.lvio, i16::from(!admitted), "{target}");
+        let last = if admitted { target } else { 5.0 };
+        go_on(&mut axis, last, 100.005f64.copysign(target), &[]);
+        assert_eq!(axis.rec.limits.lvio, 1, "{target}");
+    }
+}
+
+#[test]
+fn a_target_given_up_is_checked_whichever_field_gave_it() {
+    for field in ["VAL", "DVAL", "RVAL", "RLV", "TWF"] {
+        let mut axis = Axis::to_five();
+        axis.write("TWV", 200.0);
+        axis.set("SPMG", PAUSE);
+        assert_eq!(axis.pass(), [Stop]);
+        match field {
+            "RVAL" => axis.rec.put_field(field, EpicsValue::Long(20_000)).unwrap(),
+            "TWF" => axis.set(field, 1),
+            _ => axis.write(field, 200.0),
+        }
+        assert_eq!(axis.pass(), [], "{field}");
+        stop_in_retry(&mut axis);
+        assert_eq!(axis.rec.limits.lvio, 1, "{field}");
+        go_on(&mut axis, 5.0, 150.0, &[]);
+        assert_eq!(axis.rec.limits.lvio, 1, "{field}");
+    }
+}
+
+#[test]
+fn a_target_given_up_is_checked_by_the_limits_of_that_moment() {
+    // Off, lowered, raised, and with a backlash leg that passes them.
+    for (puts, target, admitted, next, sent) in [
+        (
+            &[("DHLM", 0.0), ("DLLM", 0.0)][..],
+            200.0,
+            true,
+            150.0,
+            &[Move(150.0)][..],
+        ),
+        (&[("DHLM", 40.0)], 50.0, false, 45.0, &[]),
+        (&[("DHLM", 210.0)], 200.0, true, 150.0, &[Move(150.0)]),
+        (&[("BDST", 1.0)], -99.5, false, -99.25, &[]),
+    ] {
+        let mut axis = paused_with("VAL", target);
+        for (field, value) in puts {
+            axis.write(field, *value);
+            assert_eq!(axis.pass(), []);
+        }
+        stop_in_retry(&mut axis);
+        assert_eq!(axis.rec.limits.lvio, i16::from(!admitted), "{puts:?}");
+        go_on(&mut axis, if admitted { target } else { 5.0 }, next, sent);
+    }
+}
+
+#[test]
+fn a_position_given_up_in_set_mode_is_not_loaded() {
+    for (target, last) in [(50.0, 50.0), (200.0, 5.0)] {
+        let mut axis = Axis::to_five();
+        axis.set("FOFF", 1);
+        axis.set("SPMG", PAUSE);
+        assert_eq!(axis.pass(), [Stop]);
+        axis.set("SET", 1);
+        axis.write("DVAL", target);
+        assert_eq!(axis.pass(), []);
+        stop_in_retry(&mut axis);
+        axis.set("SET", 0);
+        go_on(&mut axis, last, 150.0, &[]);
+        assert_eq!(axis.rec.limits.lvio, 1);
+    }
+}
+
+/// A VAL put of the last target takes back the raw put before it: 2.9 is not
+/// the VAL its own DVAL gives back.
+#[test]
+fn a_target_given_up_leaves_no_field_waiting() {
+    let mut axis = Axis::new();
+    axis.write("OFF", 0.7);
+    assert_eq!(axis.pass(), []);
+    axis.write("VAL", 2.9);
+    assert_eq!(axis.pass().len(), 1);
+    assert_eq!(axis.moving(1.0), []);
+    axis.set("SPMG", PAUSE);
+    assert_eq!(axis.pass(), [Stop]);
+    axis.rec.put_field("RVAL", EpicsValue::Long(5_000)).unwrap();
+    axis.write("VAL", 2.9);
+    assert_ne!(axis.val(), axis.rec.internal.lval);
+    assert_eq!(axis.pass(), []);
+    stop_in_retry(&mut axis);
+    assert_eq!(axis.rec.pos.rval, 220);
+    axis.set("SPMG", GO);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.stopped(2.0), []);
+}
+
+/// C refuses back to the LVAL of the frame before the DIR put (2777, 2434).
+#[test]
+fn a_target_refused_after_the_axis_turned_goes_back_to_the_same_place() {
+    for paused in [false, true] {
+        let mut axis = Axis::to_five();
+        axis.set("FOFF", 1);
+        if paused {
+            axis.set("SPMG", PAUSE);
+            assert_eq!(axis.pass(), [Stop]);
+        } else {
+            assert_eq!(axis.stopped(5.0), []);
+        }
+        axis.set("DIR", 1);
+        assert_eq!(axis.pass(), []);
+        axis.write("VAL", 200.0);
+        assert_eq!(axis.pass(), []);
+        if paused {
+            stop_in_retry(&mut axis);
+            axis.set("SPMG", GO);
+            assert_eq!(axis.pass(), []);
+        }
+        assert_eq!((axis.val(), axis.rec.pos.dval), (-5.0, 5.0));
+        axis.write("TWV", 1.0);
+        axis.set("TWF", 1);
+        assert_eq!(axis.pass(), [Move(4.0)]);
+    }
+}
+
+/// C raises MISS in maybeRetry alone (1072).
+#[test]
+fn a_stop_does_not_miss_the_target_it_gives_up() {
+    for target in [50.0, 200.0] {
+        let mut axis = paused_with("VAL", target);
+        stop_in_retry(&mut axis);
+        assert_eq!(axis.rec.retry.miss, 0, "{target}");
+    }
+}

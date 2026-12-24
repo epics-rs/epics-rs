@@ -467,11 +467,11 @@ impl MotorRecord {
                 // moving axis EXTERNAL with pp (1316-1321) and a VAL parked
                 // during the retry replays (1384-1398), overriding the
                 // STOP. That C defect is not copied: the parked target is
-                // adopted into the lasts, so nothing replays.
+                // given up, so nothing replays.
                 self.stat.mip = MipFlags::empty();
                 self.mark(m::MIP);
                 self.finalize_motion();
-                self.save_lasts();
+                self.give_up_waiting_target();
             }
         } else {
             if self.stat.movn != 0 {

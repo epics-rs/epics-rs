@@ -14,21 +14,19 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
 
 use epics_base_rs::server::database::PvDatabase;
-use epics_base_rs::server::records::calcout::CalcoutRecord;
+use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::protocol::{
-    CA_MINOR_VERSION, CA_PROTO_CREATE_CHAN, CA_PROTO_VERSION, CA_PROTO_WRITE_NOTIFY, CaHeader,
-    ECA_NORMAL, ECA_PUTFAIL,
+    CA_MINOR_VERSION, CA_PROTO_CREATE_CHAN, CA_PROTO_ECHO, CA_PROTO_VERSION, CA_PROTO_WRITE_NOTIFY,
+    CaHeader, ECA_NORMAL, ECA_PUTFAIL,
 };
 #[cfg(tokio_backend)]
 use epics_ca_rs::server::CaServer;
 use epics_ca_rs::server::blocking::BlockingCaServer;
 
-const REC: &str = "QUEUED:CALCOUT";
-const PV: &str = "QUEUED:CALCOUT.A";
+const REC: &str = "QUEUED:BUSY";
 const DBR_STRING: u16 = 0;
 const DBR_DOUBLE: u16 = 6;
 
@@ -43,7 +41,7 @@ impl Raw {
         let mut v = CaHeader::new(CA_PROTO_VERSION);
         v.count = CA_MINOR_VERSION;
         c.0.write_all(v.to_bytes().as_ref()).unwrap();
-        let name = epics_ca_rs::protocol::pad_string(PV);
+        let name = epics_ca_rs::protocol::pad_string(REC);
         let mut h = CaHeader::new(CA_PROTO_CREATE_CHAN);
         h.postsize = name.len() as u16;
         h.cid = cid;
@@ -81,6 +79,15 @@ impl Raw {
         self.0.write_all(&f).unwrap();
     }
 
+    /// The server has run every request sent so far. A put callback answered
+    /// before it is dropped here, and [`Self::reply_status`] then finds none.
+    fn echo(&mut self) {
+        self.0
+            .write_all(CaHeader::new(CA_PROTO_ECHO).to_bytes().as_ref())
+            .unwrap();
+        self.wait_for(CA_PROTO_ECHO);
+    }
+
     /// The ECA status of the next WRITE_NOTIFY reply.
     fn reply_status(&mut self) -> u32 {
         let r = self.wait_for(CA_PROTO_WRITE_NOTIFY);
@@ -88,33 +95,26 @@ impl Raw {
     }
 }
 
-fn load(db: &PvDatabase) {
-    for (field, value) in [
-        ("CALC", EpicsValue::String("A".into())),
-        ("ODLY", EpicsValue::Double(0.5)),
-    ] {
-        epics_base_rs::runtime::task::block_on_sync(
-            db.put_record_field_from_ca_no_notify(REC, field, value),
-        )
-        .expect("no async runtime on this thread")
-        .expect("settable");
-    }
-}
-
 fn assert_queued_refusal_fails(addr: SocketAddr, db: &PvDatabase) {
-    // A owns the record for its ODLY cycle.
+    // A owns the busy record until its VAL is 0.
     let (mut a, sid_a) = Raw::open(addr, 1);
     a.put_notify(sid_a, 0x11, DBR_DOUBLE, &1.0f64.to_be_bytes());
-    let rec = db.get_record(REC).unwrap();
-    while !rec.read().is_processing() {
-        thread::sleep(Duration::from_millis(1));
-    }
+    a.echo();
 
     // B queues behind A; its replay fails the conversion and still processes.
     let (mut b, sid_b) = Raw::open(addr, 2);
     let mut nope = b"nope".to_vec();
     nope.resize(40, 0);
     b.put_notify(sid_b, 0x22, DBR_STRING, &nope);
+    b.echo();
+
+    epics_base_rs::runtime::task::block_on_sync(db.put_record_field_from_ca_no_notify(
+        REC,
+        "VAL",
+        EpicsValue::Enum(0),
+    ))
+    .expect("no async runtime on this thread")
+    .expect("settable");
 
     assert_eq!(a.reply_status(), ECA_NORMAL, "A's own put succeeded");
     assert_eq!(
@@ -139,7 +139,7 @@ fn the_async_loop_answers_a_queued_refusal_putfail() {
             let server = CaServer::builder()
                 .port(0)
                 .tcp_port(0)
-                .record(REC, CalcoutRecord::default())
+                .record(REC, BusyRecord::default())
                 .build()
                 .await
                 .expect("build CA server");
@@ -154,7 +154,6 @@ fn the_async_loop_answers_a_queued_refusal_putfail() {
     });
 
     let (port, db) = ready_rx.recv().expect("server reports its port");
-    load(&db);
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     assert_queued_refusal_fails(addr, &db);
 
@@ -166,11 +165,10 @@ fn the_async_loop_answers_a_queued_refusal_putfail() {
 fn the_blocking_loop_answers_a_queued_refusal_putfail() {
     let db = Arc::new(PvDatabase::new());
     epics_base_rs::runtime::task::block_on_sync(
-        db.add_record(REC, Box::new(CalcoutRecord::default())),
+        db.add_record(REC, Box::new(BusyRecord::default())),
     )
     .expect("no async runtime on this thread")
     .expect("add_record");
-    load(&db);
     let server =
         Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).expect("bind ephemeral port"));
     let addr = server.local_addr().expect("local_addr");

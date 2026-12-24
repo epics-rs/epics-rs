@@ -8813,6 +8813,103 @@ fn a_resolution_put_that_overflows_the_closed_limit_is_refused() {
     );
 }
 
+const SETTINGS: [&str; 14] = [
+    "HLM", "LLM", "DHLM", "DLLM", "RHLM", "RLLM", "RDBD", "SPDB", "FRAC", "PCOF", "ICOF", "DCOF",
+    "BDST", "DLY",
+];
+
+/// A record past init with every one of [`SETTINGS`] off its default.
+fn settled_record() -> MotorRecord {
+    let mut rec = MotorRecord::new();
+    for (f, v) in [
+        ("MRES", 0.01),
+        ("DHLM", 10.0),
+        ("DLLM", -10.0),
+        ("RDBD", 0.5),
+        ("SPDB", 0.25),
+        ("FRAC", 0.5),
+        ("PCOF", 0.5),
+        ("ICOF", 0.5),
+        ("DCOF", 0.5),
+        ("BDST", 0.5),
+        ("DLY", 0.5),
+    ] {
+        rec.put_field(f, EpicsValue::Double(v)).unwrap();
+    }
+    rec.init_record(0).unwrap();
+    rec.init_record(1).unwrap();
+    rec.set_dial_limit(true);
+    rec.set_dial_limit(false);
+    rec
+}
+
+fn settings(rec: &MotorRecord) -> [f64; 14] {
+    SETTINGS.map(|f| rec.get_field(f).unwrap().to_f64().unwrap())
+}
+
+/// The C oracle on motorSim stores each NaN and answers success.
+#[test]
+fn a_nan_limit_deadband_or_gain_is_refused_from_a_put_and_a_restore() {
+    for field in SETTINGS {
+        let mut rec = settled_record();
+        let before = settings(&rec);
+        let nan = EpicsValue::Double(f64::NAN);
+        rec.put_field(field, nan.clone()).unwrap_err();
+        rec.load_field(field, nan).unwrap_err();
+        assert_eq!(settings(&rec), before, "{field}");
+    }
+}
+
+#[test]
+fn an_infinite_setting_is_refused_only_where_it_never_ends() {
+    for inf in [f64::INFINITY, f64::NEG_INFINITY] {
+        for field in ["BDST", "DLY"] {
+            let mut rec = settled_record();
+            let before = settings(&rec);
+            rec.put_field(field, EpicsValue::Double(inf)).unwrap_err();
+            assert_eq!(settings(&rec), before, "{field} {inf}");
+        }
+        for (field, stored) in [
+            ("HLM", inf),
+            ("LLM", inf),
+            ("DHLM", inf),
+            ("DLLM", inf),
+            ("FRAC", if inf > 0.0 { 1.5 } else { 0.1f32.into() }),
+        ] {
+            let mut rec = settled_record();
+            rec.put_field(field, EpicsValue::Double(inf)).unwrap();
+            let read = rec.get_field(field).unwrap().to_f64().unwrap();
+            assert_eq!(read, stored, "{field} {inf}");
+        }
+    }
+}
+
+#[test]
+fn a_loaded_setting_that_is_not_a_number_takes_its_default() {
+    let loaded = |loads: &[(&str, f64)]| {
+        let mut rec = MotorRecord::new();
+        rec.put_field("MRES", EpicsValue::Double(0.01)).unwrap();
+        for &(f, v) in loads {
+            rec.put_field(f, EpicsValue::Double(v)).unwrap();
+        }
+        rec.init_record(0).unwrap();
+        rec.init_record(1).unwrap();
+        settings(&rec)
+    };
+    let unset = loaded(&[]);
+    for field in SETTINGS {
+        assert_eq!(loaded(&[(field, f64::NAN)]), unset, "{field}");
+    }
+    assert_eq!(loaded(&[("BDST", f64::INFINITY)]), unset);
+    let (dhlm, dllm) = (2, 3);
+    let open = loaded(&[
+        ("DHLM", f64::INFINITY),
+        ("DLLM", f64::NEG_INFINITY),
+        ("RDBD", f64::NAN),
+    ]);
+    assert_eq!((open[dhlm], open[dllm]), (f64::INFINITY, f64::NEG_INFINITY));
+}
+
 #[test]
 fn a_loaded_resolution_that_is_not_finite_takes_its_default() {
     // The C oracle on motorSim keeps each load: MRES nan leaves UREV,

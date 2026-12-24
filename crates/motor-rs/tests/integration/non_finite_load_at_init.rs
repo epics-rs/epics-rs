@@ -132,3 +132,47 @@ async fn a_loaded_coordinate_that_is_not_finite_is_replaced_at_init() {
     polls[0].send(PollCommand::Shutdown).await.unwrap();
     poller.await;
 }
+
+/// C says nothing and keeps each NaN, which switches the check off.
+#[tokio::test(flavor = "multi_thread")]
+async fn loaded_settings_that_are_not_a_number_are_named_once_for_the_record() {
+    use epics_base_rs::runtime::log::{errlog_add_listener, errlog_flush};
+
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let heard = lines.clone();
+    errlog_add_listener(move |m| {
+        if m.contains("init_record") {
+            heard.lock().unwrap().push(m.to_owned());
+        }
+    });
+    let (name, factory) = motor_rs::motor_record_factory();
+    let (db, _) = IocBuilder::new()
+        .register_record_type(name, factory)
+        .db_string(
+            r#"record(motor, "NS:bad") { field(MRES, "0.01") field(RDBD, "nan") field(DHLM, "nan") field(DLLM, "-5") field(DLY, "inf") field(OFF, "nan") }
+record(motor, "NS:good") { field(MRES, "0.01") field(DHLM, "inf") field(DLLM, "-inf") }
+"#,
+            &HashMap::new(),
+        )
+        .unwrap()
+        .build_served()
+        .await
+        .unwrap();
+    errlog_flush();
+    assert_eq!(
+        *lines.lock().unwrap(),
+        [
+            "NS:bad: motor init_record: OFF, DHLM, RDBD, DLY loaded as NaN or infinite, default taken\n"
+        ]
+    );
+    for (field, value) in [
+        ("OFF", 0.0),
+        ("RDBD", 0.01),
+        ("DHLM", 0.0),
+        ("DLLM", -5.0),
+        ("DLY", 0.0),
+    ] {
+        assert_eq!(num(&db, &format!("NS:bad.{field}")), value, "{field}");
+    }
+    assert_eq!(num(&db, "NS:good.DHLM"), f64::INFINITY);
+}

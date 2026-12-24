@@ -187,6 +187,9 @@ pub(crate) fn motor_put_field(
         return motor_load_field(rec, name, value);
     }
     check_loadpos(rec, name)?;
+    if let Some(why) = no_setting(name, &value) {
+        return Err(refused(name, why));
+    }
     match name {
         // Position writes store the field raw, like C's special() (2595-2607,
         // a DMOV blink only); the do_work collection (2187-2235) and the
@@ -898,12 +901,18 @@ pub(crate) fn motor_put_field(
 }
 
 /// C's `dbPutString`, a `field()` of the load and autosave's restore in both
-/// passes: the raw write, with no special() after init either.
+/// passes: the raw write, with no special() after init either. init_record
+/// judges what came before it.
 pub(super) fn motor_load_field(
     rec: &mut MotorRecord,
     name: &str,
     value: EpicsValue,
 ) -> CaResult<()> {
+    if rec.internal.init_invariants_synced
+        && let Some(why) = no_loaded_setting(name, &value)
+    {
+        return Err(refused(name, why));
+    }
     motor_store_field(rec, name, value)?;
     match name {
         "VAL" => rec.internal.asked = Some(Drive::Val),
@@ -1570,6 +1579,64 @@ pub(super) fn refused(name: &str, why: &str) -> CaError {
     CaError::InvalidValue(format!("{name}: {why}"))
 }
 
+/// Why `value` is no setting for the field. A C defect not copied: special()
+/// stores a NaN limit, deadband or gain, and every comparison against it is
+/// false, which switches the check off; a backlash or settling time that is
+/// not finite never ends. An infinite limit is an open one.
+fn no_setting(name: &str, value: &EpicsValue) -> Option<&'static str> {
+    let v = match *value {
+        EpicsValue::Double(v) => v,
+        EpicsValue::Float(v) => v.into(),
+        _ => return None,
+    };
+    match name {
+        "HLM" | "LLM" | "DHLM" | "DLLM" | "RHLM" | "RLLM" | "RDBD" | "SPDB" | "FRAC" | "PCOF"
+        | "ICOF" | "DCOF"
+            if v.is_nan() =>
+        {
+            Some("not a number")
+        }
+        "BDST" | "DLY" if !v.is_finite() => Some("not finite"),
+        _ => None,
+    }
+}
+
+/// [`no_setting`] of a loaded or restored value, which no special() judges:
+/// the offset and the resolutions too, whose puts have rules of their own.
+fn no_loaded_setting(name: &str, value: &EpicsValue) -> Option<&'static str> {
+    match (name, value) {
+        ("OFF" | "MRES" | "UREV" | "ERES" | "RRES", EpicsValue::Double(v)) if !v.is_finite() => {
+            Some("not finite")
+        }
+        _ => no_setting(name, value),
+    }
+}
+
+/// Before init_record derives anything: a loaded value that is no setting
+/// takes the field's default.
+pub(super) fn motor_drop_loaded_non_settings(rec: &mut MotorRecord) {
+    let dropped: Vec<_> = super::dbd_generated::MOTOR_FIELDS
+        .iter()
+        .map(|field| field.name)
+        .filter(|name| {
+            motor_get_field(rec, name).is_some_and(|v| no_loaded_setting(name, &v).is_some())
+        })
+        .collect();
+    if dropped.is_empty() {
+        return;
+    }
+    let defaults = MotorRecord::new();
+    for name in &dropped {
+        let default = motor_get_field(&defaults, name).expect("a declared field");
+        motor_store_field(rec, name, default).expect("the field's own type");
+    }
+    epics_base_rs::runtime::log::errlog_vprintf(format_args!(
+        "{}: motor init_record: {} loaded as NaN or infinite, default taken\n",
+        rec.trace().record(),
+        dropped.join(", "),
+    ));
+}
+
 const NO_STEP: &str = "leaves no motor step, or a speed or limit that is not finite";
 
 /// The #231 LOAD_POS block: a SET-mode redefinition that needs the
@@ -1697,21 +1764,6 @@ fn apply_mres_cascade(rec: &mut MotorRecord, rescale: Rescale) {
 /// write. A nonzero loaded UREV wins over a loaded MRES; SREV is clamped
 /// sane first so both derivations divide by the final value.
 pub(crate) fn motor_sync_resolution_at_init(rec: &mut MotorRecord) {
-    // A C defect not copied: a loaded NaN or infinite UREV, MRES or ERES
-    // passes these zero tests and init_record's ERES seed (692-696), and
-    // the readback and DVAL go non-finite; a loaded one in RRES reads
-    // RRBV as 0, as the put does. Each takes its field default, as a
-    // loaded non-finite OFF does; the rules below then apply.
-    if !rec.conv.urev.is_finite() {
-        rec.conv.urev = 0.0;
-    }
-    if !rec.conv.eres.is_finite() {
-        rec.conv.eres = 0.0;
-        rec.mark(m::ERES);
-    }
-    if !rec.conv.rres.is_finite() {
-        rec.conv.rres = 0.0;
-    }
     // C 3905-3909: SREV (steps/revolution) must be sane.
     if rec.conv.srev <= 0 {
         rec.conv.srev = 200;
@@ -1722,8 +1774,8 @@ pub(crate) fn motor_sync_resolution_at_init(rec: &mut MotorRecord) {
         rec.conv.mres = rec.conv.urev / rec.conv.srev as f64;
         rec.mark(m::MRES);
     }
-    // The MRES test of the defect above: an MRES that is not finite, or
-    // whose UREV (3922-3927) overflows, takes its default too.
+    // A C defect not copied: an MRES whose UREV (3922-3927) overflows is
+    // kept; it takes its default.
     if !(rec.conv.mres * rec.conv.srev as f64).is_finite() {
         rec.conv.mres = 0.0;
     }

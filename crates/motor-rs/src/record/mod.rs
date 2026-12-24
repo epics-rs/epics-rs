@@ -1125,6 +1125,14 @@ impl Record for MotorRecord {
         Ok(())
     }
 
+    fn set_async_context(
+        &mut self,
+        name: epics_base_rs::types::RecordName,
+        _db: epics_base_rs::server::database::AsyncDbHandle,
+    ) {
+        self.trace.set_record(&name.to_str_lossy());
+    }
+
     /// C `init_record`: on pass 1, once all `field()` values have been
     /// applied, reconcile the rev↔EGU speed pairs (C
     /// `check_speed_and_resolution`) and establish the limit invariant from
@@ -1137,19 +1145,13 @@ impl Record for MotorRecord {
             self.internal.vers = field_access::MOTOR_RECORD_VERSION;
         }
         if pass == 1 {
+            field_access::motor_drop_loaded_non_settings(self);
             // C init_record runs check_speed_and_resolution (641) with the
             // resolution triple first (3905-3927), then the speed pairs,
             // then the raw-limit rules.
             field_access::motor_sync_resolution_at_init(self);
             field_access::motor_sync_speed_at_init(self);
             field_access::motor_sync_limits_at_init(self);
-            // A C defect not copied: init_record keeps a loaded NaN or
-            // infinite OFF, and VAL, RBV and the user limits follow it.
-            // OFF has no readback, so it takes the field default.
-            if !self.pos.off.is_finite() {
-                self.pos.off = 0.0;
-                self.mark(m::OFF);
-            }
             // C 653-670: CARD from the OUT link's type, the record's only
             // read of that link at init.
             field_access::motor_derive_card(self);

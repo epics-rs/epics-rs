@@ -117,7 +117,9 @@ impl MotorRecord {
         if !self.stat.mip.intersects(ON_TARGET) {
             self.take_readback();
         }
-        if !self.internal.sent.is_over() {
+        if self.internal.sent.is_over() {
+            self.drop_put();
+        } else {
             self.retarget_motion();
         }
         let leg = self.start_next_leg(effects);

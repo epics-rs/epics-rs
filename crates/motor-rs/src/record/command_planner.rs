@@ -114,6 +114,10 @@ impl MotorRecord {
         };
         self.pos.val = value;
         self.internal.dol_refused = refused;
+        self.internal.dol = Some(value);
+        if self.internal.sent.phase == Phase::Owed {
+            self.internal.sent.phase = Phase::Dropped;
+        }
         // LVAL is the VAL of the last target's DVAL, which rounding may keep
         // apart from the value that gave it.
         let new = value != self.internal.lval
@@ -533,6 +537,7 @@ impl MotorRecord {
         if self.relatives_wait() {
             self.drop_relatives();
         }
+        self.drop_put();
         self.internal.asked = None;
         self.internal.queued_motion = None;
         self.internal.backlash_pending = false;
@@ -1086,6 +1091,20 @@ impl MotorRecord {
         }
     }
 
+    /// Behind a stop the last target of a record DOL drives is the value DOL
+    /// gave last, or that would be new there and start the axis.
+    pub(super) fn drop_put(&mut self) {
+        if !self.closed_loop_dol_collection() {
+            return;
+        }
+        self.pos.dval = self.internal.ldvl;
+        if let Some(value) = self.internal.dol {
+            self.pos.val = value;
+            self.internal.asked = Some(Drive::Dol);
+            self.collect_put();
+        }
+    }
+
     /// Where the axis is to every rule that asks C's `currpos` (2268): at the
     /// target it is on its way to, came within RDBD of, or is to try again;
     /// else where it rests, on the scale its moves are sent in.
@@ -1289,6 +1308,9 @@ impl MotorRecord {
     /// Returns whether the axis is to go to it.
     fn take_back_target(&mut self) -> bool {
         let refused = self.pos.dval;
+        if self.internal.asked == Some(Drive::Dol) {
+            self.internal.dol = None;
+        }
         let goes_on = match self.internal.sent.phase {
             Phase::Running => true,
             Phase::Rested => !self.stat.mip.is_empty(),
@@ -1338,6 +1360,7 @@ impl MotorRecord {
             }
             return;
         }
+        let put = self.internal.asked == Some(Drive::Dval);
         let goes = self.take_back_target();
         if self.internal.sent.phase == Phase::Running {
             // SPMG Move took MIP from a motion no stop was sent to, and C ends
@@ -1353,8 +1376,11 @@ impl MotorRecord {
             return;
         }
         if !goes {
-            if self.internal.sent.phase != Phase::Rested {
-                self.take_place();
+            match self.internal.sent.phase {
+                Phase::Rested => {}
+                // DOL's value stays the last target behind a stop.
+                Phase::Dropped if put && self.closed_loop_dol_collection() => {}
+                _ => self.take_place(),
             }
             self.refuse_move_restore_lasts();
             return;

@@ -2191,6 +2191,204 @@ fn a_dol_value_refused_behind_a_stop_shows_where_the_axis_rests() {
 }
 
 #[test]
+fn a_dol_value_refused_before_a_stop_leaves_the_last_target() {
+    for put in [None, Some(4.0)] {
+        let mut axis = Axis::led_to_five();
+        axis.source(200.0);
+        assert_eq!(axis.pass(), []);
+        if let Some(value) = put {
+            axis.put("DVAL", EpicsValue::Double(value));
+        }
+        axis.set("STOP", 1);
+        assert_eq!(axis.pass(), [Stop]);
+        assert_eq!(axis.target(), [5.0; 4], "{put:?}");
+        axis.source(5.0);
+        assert_eq!(axis.stopped(3.0), []);
+        assert_eq!(axis.pass(), []);
+        assert_eq!((axis.target(), axis.rec.stat.dmov), ([5.0; 4], 1));
+    }
+}
+
+#[test]
+fn a_dol_value_allowed_behind_a_stop_is_dropped_after_a_refused_one_too() {
+    for allowed in [5.0, 6.0] {
+        for refused_first in [false, true] {
+            for delay in [0.0, 1.0] {
+                let mut axis = Axis::led_to_five();
+                axis.write("DLY", delay);
+                axis.set("STOP", 1);
+                assert_eq!(axis.pass(), [Stop]);
+                assert_eq!(axis.moving(2.4), []);
+                if refused_first {
+                    axis.source(200.0);
+                    assert_eq!(axis.pass(), []);
+                }
+                axis.source(allowed);
+                assert_eq!(axis.pass(), []);
+                assert_eq!(axis.stopped(2.6), []);
+                if delay != 0.0 {
+                    axis.set("STOP", 1);
+                    axis.pass();
+                    assert_eq!(delay_over(&mut axis, 2.6), []);
+                }
+                for _ in 0..3 {
+                    assert_eq!(axis.pass(), [], "{allowed}, {refused_first}, DLY {delay}");
+                }
+                assert_eq!((axis.target(), axis.rec.stat.dmov), ([allowed; 4], 1));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_value_dol_gave_before_the_loop_was_opened_is_new_again() {
+    for closed_before in [false, true] {
+        let mut axis = Axis::new();
+        if closed_before {
+            axis = Axis::led_to_five();
+            assert_eq!(axis.stopped(5.0), []);
+            axis.set("OMSL", 0);
+        }
+        axis.put("VAL", EpicsValue::Double(8.0));
+        assert_eq!(axis.pass(), [Move(8.0)]);
+        assert_eq!(axis.moving(6.0), []);
+        axis.close_the_loop();
+        axis.source(5.0);
+        axis.set("STOP", 1);
+        assert_eq!(axis.pass(), [Stop]);
+        assert_eq!(axis.stopped(7.0), [Move(5.0)], "{closed_before}");
+    }
+}
+
+/// C keeps LVAL = VAL (1030, 2434-2452).
+#[test]
+fn a_dval_put_no_pass_takes_leaves_dol_s_value_behind_a_stop() {
+    type Put = fn(&mut Axis, f64);
+    let at_rest: Put = |axis, value| {
+        axis.set("STOP", 1);
+        assert_eq!(axis.pass(), [Stop]);
+        assert_eq!(axis.moving(2.5), []);
+        assert_eq!(axis.stopped(3.0), []);
+        axis.put("DVAL", EpicsValue::Double(value));
+    };
+    let at_rest_ahead_of_a_stop: Put = |axis, value| {
+        assert_eq!(axis.stopped(5.0), []);
+        axis.put("DVAL", EpicsValue::Double(value));
+        axis.set("STOP", 1);
+        assert_eq!(axis.pass(), [Stop]);
+    };
+    let ahead_of_the_stop: Put = |axis, value| {
+        axis.put("DVAL", EpicsValue::Double(value));
+        axis.set("STOP", 1);
+        assert_eq!(axis.pass(), [Stop]);
+        assert_eq!(axis.stopped(3.0), []);
+    };
+    let while_it_slows_down: Put = |axis, value| {
+        axis.set("STOP", 1);
+        assert_eq!(axis.pass(), [Stop]);
+        axis.put("DVAL", EpicsValue::Double(value));
+        assert_eq!(axis.moving(2.5), []);
+        assert_eq!(axis.stopped(3.0), []);
+    };
+    for (put, values) in [
+        (at_rest, &[200.0][..]),
+        (at_rest_ahead_of_a_stop, &[4.0, 200.0]),
+        (ahead_of_the_stop, &[4.0, 200.0]),
+        (while_it_slows_down, &[4.0, 200.0]),
+    ] {
+        for (&value, rtry) in values.iter().flat_map(|v| [(v, 0), (v, 10)]) {
+            let mut axis = Axis::led_to_five();
+            axis.set("RTRY", rtry);
+            put(&mut axis, value);
+            for _ in 0..3 {
+                assert_eq!(axis.pass(), [], "{value}, RTRY {rtry}");
+            }
+            assert_eq!((axis.target(), axis.rec.stat.dmov), ([5.0; 4], 1));
+            axis.source(6.0);
+            assert_eq!(axis.pass(), [Move(6.0)]);
+        }
+    }
+}
+
+#[test]
+fn a_dval_put_ahead_of_dol_s_new_value_leaves_it_behind_a_stop() {
+    for put in [4.0, 200.0] {
+        for refused_before in [false, true] {
+            let mut axis = Axis::led_to_five();
+            axis.set("SPMG", PAUSE);
+            assert_eq!(axis.pass(), [Stop]);
+            axis.source(7.0);
+            assert_eq!(axis.pass(), []);
+            axis.set("SPMG", GO);
+            axis.put("DVAL", EpicsValue::Double(put));
+            if refused_before {
+                assert_eq!(axis.moving(2.5), []);
+            }
+            axis.set("STOP", 1);
+            assert_eq!(axis.pass(), [Stop]);
+            assert_eq!(axis.stopped(3.0), []);
+            for _ in 0..3 {
+                assert_eq!(axis.pass(), [], "{put}, {refused_before}");
+            }
+            assert_eq!((axis.target(), axis.rec.stat.dmov), ([7.0; 4], 1));
+        }
+    }
+}
+
+/// C goes to DOL's value again (1999-2005).
+#[test]
+fn a_stop_on_the_way_to_a_dval_put_holds_in_a_closed_loop() {
+    let mut axis = Axis::led_to_five();
+    assert_eq!(axis.stopped(5.0), []);
+    axis.put("DVAL", EpicsValue::Double(4.0));
+    assert_eq!(axis.pass(), [Move(4.0)]);
+    assert_eq!(axis.moving(4.6), []);
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), [Stop]);
+    assert_eq!(axis.stopped(4.5), []);
+    for _ in 0..3 {
+        assert_eq!(axis.pass(), []);
+    }
+    assert_eq!((axis.target(), axis.rec.stat.dmov), ([5.0; 4], 1));
+}
+
+#[test]
+fn a_stop_in_the_delay_gives_dol_s_waiting_value_up() {
+    for put in [None, Some(200.0)] {
+        let mut axis = Axis::led_to_five();
+        axis.write("DLY", 1.0);
+        axis.source(3.0);
+        assert_eq!(axis.pass(), []);
+        if let Some(value) = put {
+            axis.put("DVAL", EpicsValue::Double(value));
+        }
+        axis.stopped(5.0);
+        axis.set("STOP", 1);
+        axis.pass();
+        let mut sent = delay_over(&mut axis, 5.0);
+        for _ in 0..3 {
+            sent.extend(axis.pass());
+        }
+        assert_eq!(sent, [], "{put:?}");
+        assert_eq!((axis.target(), axis.rec.stat.dmov), ([3.0; 4], 1));
+    }
+}
+
+#[test]
+fn a_dval_put_the_limits_admit_moves_behind_a_stop_in_a_closed_loop() {
+    let mut axis = Axis::led_to_five();
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), [Stop]);
+    assert_eq!(axis.stopped(3.0), []);
+    for value in [200.0, 4.0] {
+        axis.put("DVAL", EpicsValue::Double(value));
+        let sent: &[Sent] = if value == 4.0 { &[Move(4.0)] } else { &[] };
+        assert_eq!(axis.pass(), sent);
+    }
+    assert_eq!(axis.target(), [4.0; 4]);
+}
+
+#[test]
 fn a_put_refused_during_a_wrong_way_stop_leaves_the_target() {
     let mut axis = Axis::new();
     axis.put("VAL", EpicsValue::Double(30.0));

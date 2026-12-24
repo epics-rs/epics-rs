@@ -606,6 +606,8 @@ pub struct InternalFields {
     /// The target the limits admitted last while a motion kept it waiting:
     /// what a put refused after it goes back to once that motion is given up.
     pub(crate) next: Option<f64>,
+    /// The target DOL gave last since the loop is closed, unless it was refused.
+    pub(crate) dol: Option<f64>,
     /// A command that can set the axis going went out, and MOVN does not know of
     /// it yet.
     pub(crate) in_flight: bool,

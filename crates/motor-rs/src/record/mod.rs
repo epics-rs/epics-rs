@@ -625,6 +625,7 @@ impl MotorRecord {
     /// process a PP source once too often.
     fn open_pass(&mut self) -> ProcessActions {
         if !self.closed_loop_dol_collection() {
+            self.internal.dol = None;
             return ProcessActions::new();
         }
         self.dol_read = DolRead::Ahead;

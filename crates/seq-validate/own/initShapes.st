@@ -11,7 +11,7 @@ program initShapesTest
 %%#define ARR {4, {5, 6, 7}}
 
 int rows[2][2] = {ROW, ROW, ROW};
-int longer[2][2] = {ROW3, 4, 5, 6};
+int longer[2][2] = {ROW3, 4, 5};
 int inner[2][2] = {{3, ONE, 5}, {4, 7, 8}, ROW};
 char texts[2][3] = {TEXT, "ab", TEXT};
 char chars[2][2] = {'a', 'b', 'c', 'd', TEXT};
@@ -37,7 +37,7 @@ ss init {
             testOk(rows[0][0]==1 && rows[0][1]==2 && rows[1][0]==1 && rows[1][1]==2,
                 "a row too many");
             testOk(longer[0][0]==1 && longer[0][1]==2 && longer[1][0]==4 && longer[1][1]==5,
-                "a row too long and a number too many");
+                "a row too long");
             testOk(inner[0][0]==3 && inner[0][1]==11 && inner[1][0]==4 && inner[1][1]==7,
                 "too many in inner braces");
             testOk(texts[0][0]=='t' && texts[0][2]=='x' && strcmp(texts[1], "ab")==0,

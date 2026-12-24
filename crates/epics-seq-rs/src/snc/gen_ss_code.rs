@@ -1125,9 +1125,9 @@ impl<'a> Gen<'a> {
         if !arrays || !elems.any(|e| ast[e].tag != NodeTag::EInit && self.is_unknown(e)) {
             return false;
         }
-        let (item, leaf) = self.init_leaf(place.ty);
+        let (item, leaf, cast) = self.init_leaf(place.ty);
         let list = Expr::call(format!("seqg_rt::c::InitList::<{item}>::new"), Vec::new());
-        let items = self.init_list(place.ty, &leaf, init);
+        let items = self.init_list(place.ty, &leaf, cast.as_deref(), init);
         out.push(Stmt::Let {
             pat: "mut seqg_list".into(),
             ty: None,
@@ -1145,11 +1145,12 @@ impl<'a> Gen<'a> {
         true
     }
 
-    /// What a `c::InitList` for the arrays in a `t` holds, and the type C
-    /// converts such a value to; [`Ty::Ref`] for texts.
-    fn init_leaf(&self, t: PlaceTy) -> (String, Ty) {
+    /// What a `c::InitList` for the arrays in a `t` holds, the type C
+    /// converts such a value to, [`Ty::Ref`] for texts, and the integer type
+    /// it makes of a foreign element.
+    fn init_leaf(&self, t: PlaceTy) -> (String, Ty, Option<String>) {
         if self.is_text(t) {
-            return ("seqg_rt::c::Char".into(), Ty::Ref);
+            return ("seqg_rt::c::Char".into(), Ty::Ref, Some("i64".into()));
         }
         if let Some((elem, _)) = self.elem_kind(t, false) {
             return self.init_leaf(elem);
@@ -1159,23 +1160,29 @@ impl<'a> Gen<'a> {
         };
         let ty = value_type(self.ast, t).expect("a declared type");
         match self.value_ty(t) {
-            leaf @ (Ty::Num(_) | Ty::Ptr(_)) => (ty, leaf),
-            Ty::Foreign => (format!("seqg_rt::c::Exact<{ty}>"), Ty::Num(ty)),
-            leaf => (format!("seqg_rt::c::Exact<{ty}>"), leaf),
+            Ty::Num(leaf) => {
+                let cast = (!is_float(&leaf)).then(|| leaf.clone());
+                (ty, Ty::Num(leaf), cast)
+            }
+            leaf @ Ty::Ptr(_) => (ty, leaf, None),
+            Ty::Foreign => (format!("seqg_rt::c::Exact<{ty}>"), Ty::Num(ty), None),
+            leaf => (format!("seqg_rt::c::Exact<{ty}>"), leaf, None),
         }
     }
 
     /// The `c::InitList` of the brace list `init` of a `t`, braces within a
-    /// list too.
-    fn init_list(&mut self, t: PlaceTy, leaf: &Ty, init: NodeId) -> Expr {
+    /// list too. A foreign value that can only be an element is made a
+    /// `cast`: an enum's constant has no other way to C's integer.
+    fn init_list(&mut self, t: PlaceTy, leaf: &Ty, cast: Option<&str>, init: NodeId) -> Expr {
         let ast = self.ast;
         let elem = self.elem_kind(t, false).map_or(t, |(elem, _)| elem);
         let list = Expr::call("seqg_rt::c::InitList::new", Vec::new());
+        let element = cast.filter(|_| self.only_elements(t, init));
         ast.list(ast[init].child(child::INIT_ELEMS))
             .fold(list, |l, e| {
                 let v = match ast[e].tag {
                     NodeTag::EInit if self.members(elem).is_some() => self.init_struct(elem, e),
-                    NodeTag::EInit => self.init_list(elem, leaf, e),
+                    NodeTag::EInit => self.init_list(elem, leaf, cast, e),
                     _ => match leaf {
                         Ty::Ref => self.arg_value(e),
                         Ty::Ptr(_) if !self.is_unknown(e) => self.stored(e, leaf),
@@ -1185,14 +1192,61 @@ impl<'a> Gen<'a> {
                         },
                     },
                 };
-                // a number, never a text
-                let v = match leaf {
-                    Ty::Ptr(_) => v,
+                let v = match (leaf, element) {
+                    (Ty::Ptr(_), _) => v,
+                    // a number, never a text
                     _ if is_null_name(&v) => v.cast("i32"),
+                    (_, Some(t)) if ast[e].tag != NodeTag::EInit && self.is_unknown(e) => v.cast(t),
                     _ => v,
                 };
                 l.method("with", vec![v])
             })
+    }
+
+    /// Whether each foreign value of the brace list `init` of a `t` can only
+    /// be an element of its innermost arrays: were one an array or a text
+    /// itself, the list would hold more than the `t`.
+    fn only_elements(&self, t: PlaceTy, init: NodeId) -> bool {
+        let ast = self.ast;
+        let array = |&t: &PlaceTy| self.elem_kind(t, false).is_some();
+        let arrays: Vec<PlaceTy> =
+            std::iter::successors(Some(t), |&t| Some(self.elem_kind(t, false)?.0))
+                .take_while(array)
+                .collect();
+        // elements in each array, the innermost first
+        let mut holds = 1;
+        let mut sizes: Vec<(usize, bool)> = Vec::new();
+        for &t in arrays.iter().rev() {
+            holds *= self.elem_count(t).expect("an array");
+            sizes.push((holds, self.is_text(t)));
+        }
+        let inner = &sizes[..sizes.len().saturating_sub(1)];
+        // `t` itself takes a text without braces
+        let values = if self.is_text(t) { &sizes } else { inner };
+
+        // how far C's walk is, and whether a foreign array was on the way
+        let mut walks = BTreeSet::from([(0, false)]);
+        for e in ast.list(ast[init].child(child::INIT_ELEMS)) {
+            let mut next = BTreeSet::new();
+            for (at, array) in walks {
+                let fits = |&&(n, _): &&(usize, bool)| at % n == 0;
+                if ast[e].tag == NodeTag::EInit {
+                    let n = inner.iter().rev().find(fits).map_or(1, |&(n, _)| n);
+                    next.insert((at + n, array));
+                } else if self.pointee(e).is_some() {
+                    let text = values.iter().find(|&&(_, text)| text).filter(fits);
+                    next.extend(text.map(|&(n, _)| (at + n, array)));
+                } else {
+                    next.insert((at + 1, array));
+                    if self.is_unknown(e) {
+                        next.extend(values.iter().filter(fits).map(|&(n, _)| (at + n, true)));
+                    }
+                }
+            }
+            next.retain(|&(at, _)| at <= holds);
+            walks = next;
+        }
+        !walks.is_empty() && walks.iter().all(|&(_, array)| !array)
     }
 
     /// `v`, a `t`, filled from `seqg_list`; a multi-PV array has a variable
@@ -5282,13 +5336,56 @@ mod tests {
             "InitList::new().with(ONE).with(\"x\")); seqg_local_t.modify(|seqg_v| \
              seqg_list.array(seqg_v, |seqg_list, seqg_v| seqg_list.text(seqg_v)));",
             "InitList::new().with(CH).with(97).with(f(1)));",
-            "InitList::new().with(seqg_rt::c::InitList::new().with(CH).with(97)).with(ONE));",
+            "InitList::new().with(seqg_rt::c::InitList::new().with(CH as i64).with(97)).with(ONE));",
             "InitList::new().with(seqg_rt::c::InitList::new().with(120).with(121)).with(CH)\
              .with(98).with(seqg_rt::c::InitList::new().with(99)));",
-            "InitList::new().with(CH).with(seqg_rt::PvSevr::Major as i32));",
+            "InitList::new().with(CH as i64).with(seqg_rt::PvSevr::Major as i32));",
             "seqg_local_i.at(0).set(CH as _);",
         ] {
             assert!(code.contains(e), "{e}\n{code}");
+        }
+    }
+
+    #[test]
+    fn a_foreign_value_with_no_room_for_an_array_is_cast() {
+        let lists = [
+            ("int a[2][2] = {RED, 1, 2, 3}", ".with(RED as i32).with(1)"),
+            ("int a[2][2] = {RED, 1, 2}", ".with(RED).with(1)"),
+            ("int a[2][2] = {1, RED}", ".with(1).with(RED as i32)"),
+            ("int a[2][2] = {{1}, RED, 2}", ".with(RED as i32).with(2)"),
+            ("int a[2][2] = {{1}, RED}", ".with(RED)"),
+            ("int a[2][2] = {{1, 2}, {3}, RED}", ".with(RED)"),
+            (
+                "int a[2][2][2] = {RED, 1, {2}, 3, 4, 5}",
+                ".with(RED).with(1)",
+            ),
+            (
+                "int a[2][2][2] = {{1}, RED, 2, 3, 4}",
+                ".with(RED as i32).with(2)",
+            ),
+            (
+                "unsigned short a[1][2] = {RED, 1}",
+                ".with(RED as u16).with(1)",
+            ),
+            ("double a[2][2] = {RED, 1, 2, 3}", ".with(RED).with(1.0)"),
+            ("char a[2] = {RED}", ".with(RED)"),
+            ("char a[2] = {RED, 1}", ".with(RED as i64).with(1)"),
+            (
+                "char a[2][2] = {\"ab\", RED, 1}",
+                ".with(RED as i64).with(1)",
+            ),
+            (
+                "char a[2][2] = {RED, \"ab\", RED}",
+                ".with(RED).with(\"ab\").with(RED)",
+            ),
+            ("string a[2] = {RED, 1}", ".with(RED).with(1)"),
+        ];
+        for (list, code) in lists {
+            let (out, diag) = translate(&format!(
+                "program p\nss a {{\nstate s {{\nwhen () {{\n{list};\n}} state s\n}}\n}}\n"
+            ));
+            assert_eq!(diag, "");
+            assert!(words(&out).contains(code), "{list}: {code}\n{out}");
         }
     }
 

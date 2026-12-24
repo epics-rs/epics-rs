@@ -9,6 +9,7 @@ program initRowsTest
 %%#define TEXT "text"
 %%struct pt { int x; double y; };
 %%#define PT {5, 6.5}
+%%enum color { RED, GREEN, BLUE };
 
 int m[2][2] = {ROW, ROW};
 int whole[2][2] = MAT;
@@ -25,11 +26,16 @@ unsigned char wide[8] = MAC;
 unsigned char macs[2][6] = {MAC, MAC};
 char mixed[3][5] = {TEXT, ROW, 'a'};
 struct pt points[2][2] = {{PT, PT}, {PT}};
+int colors[2][2] = {BLUE, GREEN, 1, RED};
+int framed[2][2] = {{BLUE, 1}, GREEN, 5};
+unsigned short second[2][3] = {1, BLUE};
+char marks[2] = {GREEN, BLUE};
+char squares[2][2] = {{'a', GREEN}, BLUE, 'b'};
 int later[2][2] = {ROW, ROW};
 assign later to {"", ""};
 
 entry {
-    seq_test_init(15);
+    seq_test_init(17);
 }
 
 ss init {
@@ -64,6 +70,12 @@ ss init {
             testOk(points[0][0].x==5 && points[0][1].y==6.5 && points[1][0].y==6.5
                 && points[1][1].x==0, "structs");
             testOk(later[0][1]==2 && later[1][0]==1 && later[1][1]==2, "a row for each PV");
+            testOk(colors[0][0]==2 && colors[0][1]==1 && colors[1][0]==1 && colors[1][1]==0
+                && framed[0][0]==2 && framed[1][0]==1 && framed[1][1]==5
+                && second[0][0]==1 && second[0][1]==2 && second[1][0]==0,
+                "constants of an enum");
+            testOk(marks[0]==1 && marks[1]==2 && squares[0][1]==1 && squares[1][0]==2
+                && squares[1][1]=='b', "characters of an enum");
         } exit
     }
 }

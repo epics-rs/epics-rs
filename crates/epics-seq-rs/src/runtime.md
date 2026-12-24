@@ -107,11 +107,13 @@ The rules that shape:
   [`c::CDst`] where other callers pass a pointer.
 - Literals. A string literal is a `&str`, or `&b"..."[..]` when it is
   not UTF-8.
-- Arrays in braces. Where an array in a brace list starts with a foreign
-  value, that value's Rust type tells whether it is the whole array or its
-  first element: for `int m[2][2] = {ROW, 3}` an `[i32; 2]` or an `i32`,
-  for a `string` or a character array a [`c::CSrc`] or a number
-  (`c::InitList`).
+- Arrays in braces. A foreign value where an array in a brace list starts
+  is that array or its first element. It is an element, cast to C's type,
+  if with an array the list would hold too much: `int m[2][2] = {RED, 1,
+  2, 3}`. Elsewhere its Rust type tells: for `int m[2][2] = {ROW, 3}` an
+  `[i32; 2]` or an `i32`, for a `string` or a character array a
+  [`c::CSrc`] or a number (`c::InitList`); an enum's constant needs a cast
+  there, `{(int)RED, 3}`.
 - `true` and `false` are Rust's, 1 and 0 where C reads a number. A
   companion's function gets these names as `bool`s, any other truth value
   (`!0`, `x > 1`) as C's `int`.

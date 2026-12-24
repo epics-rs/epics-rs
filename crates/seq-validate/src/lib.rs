@@ -150,7 +150,8 @@ program!(init_rows, "initRows",
     r#"#define ONE 11"# => {},
     r#"#define TEXT "text""# => {},
     r#"struct pt { int x; double y; };"# => {},
-    r#"#define PT {5, 6.5}"# => {};
+    r#"#define PT {5, 6.5}"# => {},
+    r#"enum color { RED, GREEN, BLUE };"# => {};
     use Pt as pt;
     use epics_seq_rs::{Zeroed, c::strcmp};
     const ROW: [i32; 2] = [1, 2];
@@ -165,6 +166,12 @@ program!(init_rows, "initRows",
         pub y: f64,
     }
     const PT: Pt = Pt { x: 5, y: 6.5 };
+    enum Color {
+        Red,
+        Green,
+        Blue,
+    }
+    use Color::{Blue as BLUE, Green as GREEN, Red as RED};
     impl Zeroed for Pt {
         fn zeroed() -> Self {
             Pt { x: 0, y: 0.0 }

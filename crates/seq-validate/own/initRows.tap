@@ -1,4 +1,4 @@
-1..15
+1..17
 ok  1 - two rows
 ok  2 - a whole array
 ok  3 - elements after a row
@@ -14,3 +14,5 @@ ok 12 - rows of characters
 ok 13 - a text beside characters
 ok 14 - structs
 ok 15 - a row for each PV
+ok 16 - constants of an enum
+ok 17 - characters of an enum

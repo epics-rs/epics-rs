@@ -492,7 +492,8 @@ impl<T> InitElem for Ptr<T> {}
 /// An initializer of a `T` or of an array of them in an [`InitList`].
 #[diagnostic::on_unimplemented(
     message = "C does not initialize a `{T}` or an array of them with a `{Self}`",
-    note = "a character array or a `string` takes a text, a number or an array of numbers"
+    note = "a character array or a `string` takes a text, a number or an array of numbers",
+    note = "an enum's constant that could be an array too needs a cast, `(int)RED`"
 )]
 pub trait InitValue<T> {
     #[doc(hidden)]

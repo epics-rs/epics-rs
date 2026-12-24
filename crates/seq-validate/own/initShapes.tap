@@ -1,6 +1,6 @@
 1..14
 ok  1 - a row too many
-ok  2 - a row too long and a number too many
+ok  2 - a row too long
 ok  3 - too many in inner braces
 ok  4 - a text too many
 ok  5 - a text after the last character

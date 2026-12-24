@@ -1,0 +1,119 @@
+//! A message an [`answered`] channel accepted is dropped at the latest with its
+//! receiver, also one whose send was under way when the receiver ended, and
+//! with other senders alive. The send here is stalled in the allocation of the
+//! channel's next block: counted, and not stored yet.
+
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread::JoinHandle;
+
+use alloc_count::stall::{Gate, wait_for};
+use epics_libcom_rs::runtime::answered;
+use epics_libcom_rs::runtime::task::BlockingBridge;
+use fact_budget::FACT_BUDGET;
+use tokio::sync::mpsc::UnboundedSender;
+
+/// Some of these sends come before the stalled one, and some after the end.
+const SENDS: usize = 64;
+
+/// Its answer is the drop of the sender.
+struct Question {
+    _answer: mpsc::Sender<()>,
+    _weight: [u8; 64],
+}
+
+/// A channel stores its messages in blocks of 32.
+const BLOCK_SIZED: usize = 32 * size_of::<Question>();
+
+struct Asked {
+    gate: &'static Gate,
+    answers: Vec<mpsc::Receiver<()>>,
+    /// How many sends the channel took.
+    sender: JoinHandle<usize>,
+}
+
+/// [`SENDS`] questions from another thread, which is stalled in one of them.
+fn ask(tx: &UnboundedSender<Question>) -> Asked {
+    let gate = Gate::leaked();
+    let (questions, answers): (Vec<_>, Vec<_>) = (0..SENDS)
+        .map(|_| {
+            let (answer, waiter) = mpsc::channel();
+            let question = Question {
+                _answer: answer,
+                _weight: [0; 64],
+            };
+            (question, waiter)
+        })
+        .unzip();
+    let tx = tx.clone();
+    let sender = std::thread::spawn(move || {
+        gate.arm_this_thread(BLOCK_SIZED);
+        let send = |question| usize::from(tx.send(question).is_ok());
+        questions.into_iter().map(send).sum()
+    });
+    gate.wait_stalled("no send grew the channel");
+    Asked {
+        gate,
+        answers,
+        sender,
+    }
+}
+
+impl Asked {
+    /// Let the stalled send go on once the receiver is ending, and return how
+    /// many sends the channel took.
+    fn all_answered(self, tx: &UnboundedSender<Question>) -> usize {
+        wait_for(|| tx.is_closed(), "the receiver never ended");
+        self.gate.release();
+        for (n, answer) in self.answers.iter().enumerate() {
+            assert_eq!(
+                answer.recv_timeout(FACT_BUDGET),
+                Err(RecvTimeoutError::Disconnected),
+                "question {n} was never answered"
+            );
+        }
+        self.sender.join().unwrap()
+    }
+}
+
+#[test]
+fn when_the_receiver_is_dropped() {
+    let (tx, rx) = answered::channel();
+    let asked = ask(&tx);
+    let end = std::thread::spawn(move || drop(rx));
+    asked.all_answered(&tx);
+    end.join().unwrap();
+}
+
+#[test]
+fn when_the_receivers_thread_panics() {
+    let (tx, rx) = answered::channel();
+    let asked = ask(&tx);
+    let end = std::thread::spawn(move || {
+        let _rx = rx;
+        panic!("the receiver's loop panics, as the test means it to");
+    });
+    asked.all_answered(&tx);
+    end.join().unwrap_err();
+}
+
+#[test]
+fn when_the_receiver_takes_what_is_left() {
+    let (tx, mut rx) = answered::channel();
+    let asked = ask(&tx);
+    let end = std::thread::spawn(move || std::iter::from_fn(|| rx.take_last()).count());
+    let accepted = asked.all_answered(&tx);
+    assert_eq!(end.join().unwrap(), accepted);
+    assert!(accepted < SENDS, "no send came after the end");
+}
+
+/// The end is on the worker that dropped the task.
+#[epics_macros_rs::epics_test]
+async fn when_the_receivers_task_is_aborted() {
+    let (tx, mut rx) = answered::channel();
+    let task = BlockingBridge::capture().spawn(async move { while rx.recv().await.is_some() {} });
+    let asked = ask(&tx);
+    let answered = std::thread::spawn(move || asked.all_answered(&tx));
+    task.abort();
+    task.await.unwrap_err();
+    answered.join().unwrap();
+}

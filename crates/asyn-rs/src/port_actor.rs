@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Instant, SystemTime};
 
 use epics_libcom_rs::SharedArray;
+use epics_libcom_rs::runtime::answered;
 use epics_libcom_rs::runtime::background::facility::contain;
 use epics_libcom_rs::runtime::task::{StackSizeClass, ThreadPriority, block_on_thread_loop};
 use epics_libcom_rs::runtime::worker_pool::{SetLease, Worker, WorkerPool, WorkerRole};
@@ -1840,7 +1841,7 @@ pub(crate) struct PortActor {
     driver: Box<dyn PortDriver>,
     /// C's port queue, as unbounded as its `ellAdd` list (asynManager.c:1615):
     /// the only refusal a sender can meet is the actor being gone.
-    rx: mpsc::UnboundedReceiver<ActorMessage>,
+    rx: answered::Receiver<ActorMessage>,
     /// The other way a request reaches this actor: a [`RequestCell`] queued
     /// with no message, so queueing one allocates nothing.
     cells: Arc<CellQueue>,
@@ -1919,7 +1920,8 @@ impl Drop for PortActor {
         if let Some(taken) = claimed {
             taken.abandon(refused());
         }
-        for msg in queued {
+        // Before the driver goes: what it waits for may be among these.
+        for msg in queued.chain(std::iter::from_fn(|| self.rx.take_last())) {
             if let RequestOp::Cell(_) = msg.op {
                 msg.refuse(refused());
             }
@@ -1928,7 +1930,10 @@ impl Drop for PortActor {
 }
 
 impl PortActor {
-    pub fn new(mut driver: Box<dyn PortDriver>, rx: mpsc::UnboundedReceiver<ActorMessage>) -> Self {
+    pub fn new(
+        mut driver: Box<dyn PortDriver>,
+        rx: impl Into<answered::Receiver<ActorMessage>>,
+    ) -> Self {
         // C `registerInterface(asynCommonType)` calls `portConnectTimerCallback`
         // (asynManager.c:2133-2135), queueing the port's connect at Connect
         // priority before any request can exist (:3283-3297). Every port starts
@@ -1948,7 +1953,7 @@ impl PortActor {
         let mut actor = Self {
             id: ActorId::new(),
             driver,
-            rx,
+            rx: rx.into(),
             cells,
             queue: Queue::default(),
             rescan_parked: false,

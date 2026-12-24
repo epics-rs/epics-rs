@@ -21,6 +21,9 @@
 //!
 //! [`exempt`] takes a stretch of the calling thread out of both.
 //!
+//! [`stall::Gate`] holds a thread up inside one allocation, for a test that
+//! needs a thread stopped where no code of its own runs.
+//!
 //! Nothing here allocates from inside the allocator: the per-thread state is a
 //! const-initialised thread-local with no destructor, and a heap call made
 //! while this crate is itself at work on a thread (its name lookup, a split
@@ -39,6 +42,7 @@ pub struct Counting;
 // allocate.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        stall::pass(layout.size());
         note(TAKE.largest(layout.size()));
         unsafe { System.alloc(layout) }
     }
@@ -108,6 +112,75 @@ pub fn exempt<T>(f: impl FnOnce() -> T) -> T {
     LOCAL.with(|l| l.quiet.set(l.quiet.get() + 1));
     let _loud = Loud;
     f()
+}
+
+/// A thread held up inside an allocation.
+pub mod stall {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use fact_budget::FACT_BUDGET;
+
+    thread_local! {
+        static ARMED: Cell<Option<(&'static Gate, usize)>> = const { Cell::new(None) };
+    }
+
+    /// One stall, owned by one test.
+    #[derive(Default)]
+    pub struct Gate {
+        stalled: AtomicBool,
+        released: AtomicBool,
+    }
+
+    impl Gate {
+        /// A gate the allocator may hold for as long as it likes.
+        pub fn leaked() -> &'static Gate {
+            Box::leak(Box::default())
+        }
+
+        /// Stall this thread's next allocation of `size` bytes or more until
+        /// [`Gate::release`].
+        pub fn arm_this_thread(&'static self, size: usize) {
+            ARMED.with(|armed| armed.set(Some((self, size))));
+        }
+
+        /// # Panics
+        ///
+        /// With `never`, if no allocation is stalled.
+        pub fn wait_stalled(&self, never: &str) {
+            wait_for(|| self.stalled.load(Ordering::Acquire), never);
+        }
+
+        pub fn release(&self) {
+            self.released.store(true, Ordering::Release);
+        }
+    }
+
+    /// # Panics
+    ///
+    /// With `never`, if `fact` does not come true.
+    pub fn wait_for(fact: impl Fn() -> bool, never: &str) {
+        let start = Instant::now();
+        while !fact() {
+            assert!(start.elapsed() < FACT_BUDGET, "{never}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    pub(super) fn pass(size: usize) {
+        ARMED.with(|armed| {
+            if let Some((gate, least)) = armed.get()
+                && size >= least
+            {
+                armed.set(None);
+                gate.stalled.store(true, Ordering::Release);
+                while !gate.released.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+    }
 }
 
 /// A window on the calling thread.

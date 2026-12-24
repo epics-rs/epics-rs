@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use epics_libcom_rs::runtime::answered;
 use epics_libcom_rs::runtime::task::{MandatoryThread, StackSizeClass, StackSpec, ThreadPriority};
 
 use tokio::sync::{broadcast, mpsc};
@@ -326,7 +327,7 @@ pub fn create_port_runtime_boxed(
     let devices = driver.base().device_table();
 
     // Actor channel
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = answered::channel();
     let mut actor = PortActor::new(driver, rx);
     let actor_link = actor.link();
 

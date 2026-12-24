@@ -1,4 +1,4 @@
-1..17
+1..20
 ok  1 - a string in braces
 ok  2 - a string too short for its text
 ok  3 - a character array in braces
@@ -16,3 +16,6 @@ ok 14 - rows in braces at two depths
 ok 15 - a run-time constant
 ok 16 - a string for each PV
 ok 17 - a block's
+ok 18 - a type of the companion's own
+ok 19 - rows of its own type
+ok 20 - its own type for each PV

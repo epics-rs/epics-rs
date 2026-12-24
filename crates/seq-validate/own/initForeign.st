@@ -7,6 +7,8 @@ program initForeignTest
 %%#define CH_A 'A'
 %%#define CH_B 'B'
 %%#define name(i) "name" #i
+%%#define LABEL "label"
+%%#define label(i) "label" #i
 
 string s = {ONE};
 string cut = LONG;
@@ -26,15 +28,22 @@ char severity[2] = {CH_A, pvSevrMAJOR};
 int numbers[2] = {CH_A, CH_B};
 string later[2] = {ONE, FOUR};
 assign later to {"", ""};
+string own = LABEL;
+char owned[6] = label(1);
+string owns[3] = {LABEL, "x", label(2)};
+char ownRows[3][7] = {{'a', CH_A}, LABEL, {label(3)}};
+string ownPvs[2] = {LABEL, label(4)};
+assign ownPvs to {"", ""};
 
 entry {
-    seq_test_init(17);
+    seq_test_init(20);
 }
 
 ss init {
     state start {
         when () {
             string local[2] = {ONE, FOUR};
+            string ownLocal = label(5);
 
             testOk(strcmp(s, "one")==0 && s[4]==0, "a string in braces");
             testOk(cut[38]=='8', "a string too short for its text");
@@ -67,6 +76,14 @@ ss init {
             testOk(strcmp(later[0], "one")==0 && strcmp(later[1], "four")==0,
                 "a string for each PV");
             testOk(strcmp(local[0], "one")==0 && strcmp(local[1], "four")==0, "a block's");
+            testOk(strcmp(own, "label")==0 && owned[0]=='l' && owned[5]=='1'
+                && strcmp(ownLocal, "label5")==0, "a type of the companion's own");
+            testOk(strcmp(owns[0], "label")==0 && strcmp(owns[1], "x")==0
+                && strcmp(owns[2], "label2")==0 && ownRows[0][1]=='A' && ownRows[0][2]==0
+                && strcmp(ownRows[1], "label")==0 && strcmp(ownRows[2], "label3")==0,
+                "rows of its own type");
+            testOk(strcmp(ownPvs[0], "label")==0 && strcmp(ownPvs[1], "label4")==0,
+                "its own type for each PV");
         } exit
     }
 }

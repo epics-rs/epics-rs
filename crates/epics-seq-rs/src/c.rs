@@ -174,9 +174,15 @@ fn char_bytes(s: &[c_char]) -> &[u8] {
     bytemuck::cast_slice(s)
 }
 
-impl<const N: usize> CSrc for [c_char; N] {
+impl<const N: usize> CSrc for [u8; N] {
     fn with_c_buffer<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
-        f(char_bytes(self))
+        f(self)
+    }
+}
+
+impl<const N: usize> CSrc for [i8; N] {
+    fn with_c_buffer<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        f(bytemuck::cast_slice(self))
     }
 }
 
@@ -469,6 +475,8 @@ macro_rules! init_num {
                 f as $t
             }
         }
+
+        impl InitElem for $t {}
     )*};
 }
 
@@ -483,10 +491,10 @@ impl InitNum for Char {
     }
 }
 
-/// An element an array in an [`InitList`] converts its own to.
+/// An element an array in an [`InitList`] converts its own to; not
+/// [`Char`], since an array of characters is a text.
 pub trait InitElem {}
 
-impl<T: InitNum> InitElem for T {}
 impl<T> InitElem for Ptr<T> {}
 
 /// An initializer of a `T` or of an array of them in an [`InitList`].
@@ -500,6 +508,11 @@ pub trait InitValue<T> {
     fn push_to(self, list: &mut InitList<T>);
 }
 
+/// `elems` in braces.
+fn row<T>(elems: impl IntoIterator<Item = impl InitValue<T>>) -> InitList<T> {
+    elems.into_iter().fold(InitList::new(), InitList::with)
+}
+
 impl<T> InitValue<T> for InitList<T> {
     fn push_to(self, list: &mut InitList<T>) {
         list.items.push_back(Init::Braces(self));
@@ -508,9 +521,7 @@ impl<T> InitValue<T> for InitList<T> {
 
 impl<T: InitElem, V: InitValue<T>, const N: usize> InitValue<T> for [V; N] {
     fn push_to(self, list: &mut InitList<T>) {
-        self.into_iter()
-            .fold(InitList::new(), InitList::with)
-            .push_to(list);
+        row(self).push_to(list);
     }
 }
 
@@ -536,18 +547,36 @@ macro_rules! init_from_number {
 init_from_number!(i8 u8 i16 u16 i32 u32 i64 u64 isize usize bool char => from_int as i128);
 init_from_number!(f32 f64 => from_float as f64);
 
-macro_rules! init_from_text {
-    ($([$($g:tt)*] $t:ty),* $(,)?) => {$(
-        impl<$($g)*> InitValue<Char> for $t {
+impl<S: CSrc> InitValue<Char> for S {
+    fn push_to(self, list: &mut InitList<Char>) {
+        list.items
+            .push_back(Init::Text(self.with_c_buffer(<[u8]>::to_vec)));
+    }
+}
+
+// each element by name: `[V; N]` for any `V` could be a `CSrc`
+macro_rules! init_from_row {
+    ($([$($g:tt)*] $v:ty),* $(,)?) => {$(
+        impl<$($g)* const N: usize> InitValue<Char> for [$v; N] {
             fn push_to(self, list: &mut InitList<Char>) {
-                list.items
-                    .push_back(Init::Text(self.with_c_buffer(<[u8]>::to_vec)));
+                row(self).push_to(list);
             }
         }
     )*};
 }
 
-init_from_text!([S: CSrc + ?Sized] &S, [] SeqString, [] Arc<[u8]>, [] CharPtr);
+init_from_row!([] i16, [] u16, [] i32, [] u32, [] i64, [] u64, [] isize, [] usize);
+init_from_row!([] bool, [] char, [] f32, [] f64);
+init_from_row!([] SeqString, [] Arc<[u8]>, [] CharPtr, [S: CSrc + ?Sized,] &S);
+
+impl<V, const M: usize, const N: usize> InitValue<Char> for [[V; M]; N]
+where
+    [V; M]: InitValue<Char>,
+{
+    fn push_to(self, list: &mut InitList<Char>) {
+        row(self).push_to(list);
+    }
+}
 
 impl<T> InitValue<Exact<T>> for T {
     fn push_to(self, list: &mut InitList<Exact<T>>) {
@@ -560,9 +589,7 @@ macro_rules! init_from_exact {
     ($([$($n:ident)*] $t:ty),* $(,)?) => {$(
         impl<T, $(const $n: usize),*> InitValue<Exact<T>> for $t {
             fn push_to(self, list: &mut InitList<Exact<T>>) {
-                self.into_iter()
-                    .fold(InitList::new(), InitList::with)
-                    .push_to(list);
+                row(self).push_to(list);
             }
         }
     )*};
@@ -1052,6 +1079,27 @@ mod tests {
         let s: SeqString = next_text(&mut l);
         assert_eq!(s.as_bytes().len(), MAX_STRING_SIZE - 1);
         assert_eq!(next_text::<[u8; 2]>(&mut l), *b"x\0");
+    }
+
+    /// A companion's type is a text by its `CSrc` alone, in a variable, a row
+    /// and braces; an array of characters is one too, whatever their sign.
+    #[test]
+    fn every_c_src_initializes_a_text() {
+        struct Label(&'static str);
+        impl CSrc for Label {
+            fn with_c_buffer<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+                self.0.with_c_buffer(f)
+            }
+        }
+        assert_eq!(init_text::<[u8; 4]>(Label("abc")), *b"abc\0");
+        let braces = InitList::new().with(Label("cd"));
+        let mut l = InitList::new().with(b'a').with(Label("b")).with(braces);
+        assert_eq!(next_text::<[u8; 2]>(&mut l), *b"a\0");
+        assert_eq!(next_text::<[u8; 2]>(&mut l), *b"b\0");
+        assert_eq!(next_text::<[u8; 2]>(&mut l), *b"cd");
+        assert_eq!(init_text::<[u8; 2]>([-1i8, 5]), [255, 5]);
+        let mut l = InitList::new().with([[1u8, 2], [3, 4]]);
+        assert_eq!(next_text::<[u8; 2]>(&mut l), [1, 2]);
     }
 
     /// A value a row short, as long, one longer than the row, and one that

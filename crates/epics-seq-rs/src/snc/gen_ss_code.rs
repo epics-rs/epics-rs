@@ -1097,7 +1097,11 @@ impl<'a> Gen<'a> {
         }
         let text = self.is_text(place.ty) && !place.multi;
         let v = if text && (literal || self.is_unknown(init)) {
-            Expr::call("seqg_rt::c::init_text", vec![self.expr(init).e])
+            let v = self.expr(init);
+            if is_null_name(&v.e) {
+                self.refuse(init, "a null pointer as a text");
+            }
+            Expr::call("seqg_rt::c::init_text", vec![v.e])
         } else if text {
             // no initializer in C: snc-rs takes any string
             let v = self.expr(init);
@@ -5530,6 +5534,19 @@ mod tests {
         ] {
             assert!(code.contains(e), "{e}\n{code}");
         }
+    }
+
+    /// As by C, whose arrays take a text there and a number only in braces.
+    #[test]
+    fn a_null_pointer_initializes_no_text() {
+        let (code, diag) = translate(
+            "program p\nstring s = NULL;\nchar *q = NULL;\nss a {\nstate s {\nwhen () {\n\
+             char c[3] = NULL;\nstring t = {NULL};\n} state s\n}\n}\n",
+        );
+        let refused = |line| {
+            format!("t.st:{line}: error: snc-rs does not support a null pointer as a text\n")
+        };
+        assert_eq!(diag, refused(2) + &refused(7), "{code}");
     }
 
     /// C's `NULL` comes with the headers of the generated code.

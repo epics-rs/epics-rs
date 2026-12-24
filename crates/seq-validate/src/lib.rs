@@ -131,8 +131,10 @@ program!(init_foreign, "initForeign",
     r#"#define LONG "0123456789012345678901234567890123456789""# => {},
     r#"#define CH_A 'A'"# => {},
     r#"#define CH_B 'B'"# => {},
-    r#"#define name(i) "name" #i"# => {};
-    use epics_seq_rs::c::strcmp;
+    r#"#define name(i) "name" #i"# => {},
+    r#"#define LABEL "label""# => {},
+    r#"#define label(i) "label" #i"# => {};
+    use epics_seq_rs::c::{CSrc, strcmp};
     const ONE: &str = "one";
     const FOUR: &str = "four";
     const LONG: &str = "0123456789012345678901234567890123456789";
@@ -140,6 +142,17 @@ program!(init_foreign, "initForeign",
     const CH_B: i32 = b'B' as i32;
     fn name(i: i32) -> &'static str {
         ["name0", "name1"][i as usize]
+    }
+    /// A text only its own type tells.
+    struct Label(&'static str);
+    impl CSrc for Label {
+        fn with_c_buffer<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+            self.0.with_c_buffer(f)
+        }
+    }
+    const LABEL: Label = Label("label");
+    fn label(i: i32) -> Label {
+        Label(["label1", "label2", "label3", "label4", "label5"][i as usize - 1])
     }
 );
 program!(init_rows, "initRows",

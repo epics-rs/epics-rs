@@ -529,8 +529,11 @@ async fn test_epid_sub_mdt_edge_cycle_does_not_seed_i() {
         .unwrap();
     let db = server.database().clone();
 
-    // OFF->ON edge, then process immediately: dt since the record's CT was
-    // stamped is a few ms — far below MDT=0.5 s.
+    // A pass with feedback off, then the OFF->ON edge a few ms later: far
+    // below MDT=0.5 s.
+    db.put_record_field_from_ca("PID", "PROC", EpicsValue::Short(1))
+        .await
+        .unwrap();
     db.put_record_field_from_ca("PID", "FBON", EpicsValue::Short(1))
         .await
         .unwrap();

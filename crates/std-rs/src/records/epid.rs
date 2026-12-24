@@ -169,9 +169,9 @@ pub struct EpidRecord {
     pub mlst: f64,
 
     // --- Internal time tracking ---
-    /// Current time (CT) — used for delta-T computation
+    /// Time of the last PID pass (CT); `None` until the first one.
     #[state]
-    pub(crate) ct: Instant,
+    pub(crate) ct: Option<Instant>,
     /// Previous time (CTP) — tracked for monitor change detection
     #[allow(dead_code)]
     #[state]
@@ -351,7 +351,7 @@ impl Default for EpidRecord {
             mdel: 0.0,
             alst: 0.0,
             mlst: 0.0,
-            ct: now,
+            ct: None,
             ctp: now,
             device_did_compute: false,
             inp_constant: false,
@@ -454,9 +454,15 @@ impl EpidRecord {
         self.soft == Some(SoftDtyp::Async)
     }
 
-    /// `do_pid`'s `dt` at `now` (`devEpidSoft.c:121-124`).
-    pub(crate) fn dt_at(&self, now: Instant) -> f64 {
-        now.duration_since(self.ct).as_secs_f64()
+    /// `do_pid`'s `dt` at `now`, or `None` for a pass inside MDT
+    /// (`devEpidSoft.c:121-125`). The first pass has no interval: C's CT is
+    /// then the EPICS epoch, so that pass is never inside MDT and its D is 0.
+    pub(crate) fn dt_at(&self, now: Instant) -> Option<f64> {
+        let Some(ct) = self.ct else {
+            return Some(0.0);
+        };
+        let dt = now.duration_since(ct).as_secs_f64();
+        if dt < self.mdt { None } else { Some(dt) }
     }
 
     /// Owner setter for `EpidRecord::outl_write`. Only `do_pid` calls
@@ -560,7 +566,7 @@ impl Record for EpidRecord {
         }
         let now = Instant::now();
         self.pid_now = Some(now);
-        if self.dt_at(now) < self.mdt {
+        if self.dt_at(now).is_none() {
             return ProcessActions::new();
         }
         ProcessActions::from(vec![ProcessAction::GetLink { link_field: "OUTL" }])

@@ -445,7 +445,7 @@ fn test_pid_feedback_off_no_change() {
 
 #[test]
 fn test_pid_mdt_skip() {
-    let mut rec = EpidRecord::default();
+    let mut rec = controlled();
     rec.kp = 1.0;
     rec.ki = 0.0;
     rec.kd = 0.0;
@@ -455,13 +455,13 @@ fn test_pid_mdt_skip() {
     rec.fbop = 1;
     rec.drvh = 200.0;
     rec.drvl = -200.0;
-    rec.mdt = 100.0; // Very long minimum dt
-
-    // Don't sleep — dt will be ~0 which is < mdt=100
+    rec.mdt = 100.0;
     EpidSoftDeviceSupport::do_pid(&mut rec);
+    assert_eq!(rec.oval, 50.0, "the first pass has no dt to compare");
 
-    // Should have skipped — oval unchanged
-    assert_eq!(rec.oval, 0.0, "Should skip when dt < mdt");
+    rec.cval = 40.0;
+    EpidSoftDeviceSupport::do_pid(&mut rec);
+    assert_eq!(rec.oval, 50.0, "Should skip when dt < mdt");
 }
 
 #[test]
@@ -728,6 +728,8 @@ fn test_multi_output_links_gated_on_fbon_and_compute() {
     fast.drvh = 200.0;
     fast.drvl = -200.0;
     fast.mdt = 3600.0; // far larger than the elapsed dt → sub-MDT skip
+    EpidSoftDeviceSupport::do_pid(&mut fast);
+    assert_eq!(fast.multi_output_links().len(), 1, "the first pass runs");
     EpidSoftDeviceSupport::do_pid(&mut fast);
     assert!(
         fast.multi_output_links().is_empty(),
@@ -1903,9 +1905,10 @@ fn test_bumpless_seed_is_gated_by_mdt() {
     rec.ki = 0.5;
     rec.drvh = 100.0;
     rec.drvl = -100.0;
-    rec.fbon = 1;
-    rec.fbop = 0; // OFF -> ON edge
     rec.mdt = 100.0;
+    pre_process(&mut rec, "Soft Channel");
+    rec.process().unwrap();
+    rec.fbon = 1; // OFF -> ON edge
 
     assert!(pre_process(&mut rec, "Soft Channel").is_empty());
     rec.process().unwrap();

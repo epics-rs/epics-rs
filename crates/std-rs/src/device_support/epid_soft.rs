@@ -91,13 +91,10 @@ impl EpidSoftDeviceSupport {
 
         // Compute delta time
         let ct = epid.pid_now.take().unwrap_or_else(Instant::now);
-        let dt = epid.dt_at(ct);
-
-        // Skip if delta time is less than minimum
-        if dt < epid.mdt {
+        let Some(dt) = epid.dt_at(ct) else {
             epid.pid_status = Err(SUB_MDT);
             return;
-        }
+        };
 
         let kp = epid.kp;
         let ki = epid.ki;
@@ -212,7 +209,7 @@ impl EpidSoftDeviceSupport {
         }
 
         // Update record fields — C `devEpidSoft.c:206-209`.
-        epid.ct = ct;
+        epid.ct = Some(ct);
         epid.dt = dt;
         // C `devEpidSoft.c:208` writes ERR unconditionally for every mode.
         epid.err = e;

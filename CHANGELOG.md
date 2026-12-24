@@ -162,6 +162,7 @@ Command lines
 - CA server: an access hook that grants write but not read gives no access, where the client could read. Rights that return bring a monitor its value at once. A reload over HTTP or a host-name refresh keeps the policy in force instead of an older one.
 - CA server: an access security input (`INP`) that changes fast no longer holds clients off. With 1,000 channels and an input record that posts without pause `caget` took 40 s and lost its circuit; it takes 0.2 s. An input's value that changes no rule costs a client nothing.
 - CA server: a read right that goes off and on faster than the server follows no longer leaves a monitor on the wrong last event. Where the right stayed off, the monitor kept a valid value instead of `no read access`; where it came back, it kept `no read access`.
+- CA server: with more than 35 monitors on one connection, updates that come as fast as they are sent no longer keep back the later monitors, put-callback answers, access-rights notices and the notice that a PV is gone. They waited until the updates paused, as they do in C.
 - CA server: a stop, SIGTERM or `iocPause` first sends the replies a client is owed, and ends a TLS connection in order; they were lost.
 - CA server: the audit file gets each put when it ends, and alarm acknowledgements are in the put log and the audit.
 - CA server and client TLS, PVA TLS: a session is never resumed, so a client whose certificate has expired no longer gets back in on an old session.

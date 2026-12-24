@@ -6613,7 +6613,7 @@ async fn next_event_step(
         }
         match oldest(cx) {
             Poll::Pending if leaving => Poll::Ready(EventStep::Control(None)),
-            // What is left of the turn is withheld by EVENTS_OFF.
+            // The rest of the turn was of cancelled monitors, or is withheld by now.
             Poll::Pending if !turn_over => wake.as_mut().poll(cx).map(EventStep::Walk),
             step => step,
         }
@@ -20853,7 +20853,7 @@ mod access_change_tests {
 
     /// Rights that change during each walk of the channel table leave the
     /// event thread its queue between two walks.
-    // RTEMS-EXEC-MODEL-ALLOW(5): all five run and pass under
+    // RTEMS-EXEC-MODEL-ALLOW(7): all seven run and pass under
     // `EPICS_RS_BUILD_EXEC_BACKEND=thread`.
     #[tokio::test]
     async fn rights_that_keep_changing_leave_the_event_thread_its_queue() {
@@ -20887,27 +20887,30 @@ mod access_change_tests {
         );
     }
 
+    /// Posts an update of AR:LIVE for each one framed, as many as are left.
+    struct Posting(Shared, Arc<PvDatabase>, usize);
+
+    impl EventSink for Posting {
+        fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
+            if frame[..2] == CA_PROTO_EVENT_ADD.to_be_bytes() && self.2 > 0 {
+                self.2 -= 1;
+                self.1
+                    .find_pv("AR:LIVE")
+                    .unwrap()
+                    .set(EpicsValue::Double(self.2 as f64))
+                    .expect("a value of the PV's type");
+            }
+            self.0.stage(frame)
+        }
+        fn send(&mut self) -> std::io::Result<()> {
+            self.0.send()
+        }
+    }
+
     /// Updates posted as fast as they are framed do not hold back a rights
     /// change that waits for the queue's turn.
     #[tokio::test]
     async fn updates_that_keep_coming_leave_the_event_thread_its_walks() {
-        struct Posting(Shared, Arc<PvDatabase>, usize);
-        impl EventSink for Posting {
-            fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
-                if frame[..2] == CA_PROTO_EVENT_ADD.to_be_bytes() && self.2 > 0 {
-                    self.2 -= 1;
-                    self.1
-                        .find_pv("AR:LIVE")
-                        .unwrap()
-                        .set(EpicsValue::Double(self.2 as f64))
-                        .expect("a value of the PV's type");
-                }
-                self.0.stage(frame)
-            }
-            fn send(&mut self) -> std::io::Result<()> {
-                self.0.send()
-            }
-        }
         let db = Arc::new(PvDatabase::new());
         let (_acf, mut state, outbox, mut drain, sid) = open(&db).await;
         open_another(&mut state, &db, &outbox, &mut drain, "AR:MOVES").await;
@@ -20932,6 +20935,130 @@ mod access_change_tests {
             "{sent:?}"
         );
         assert_eq!(sent.len(), 23, "{sent:?}");
+    }
+
+    /// Nor with more monitors than one queue takes, when the updates in the
+    /// second wait behind a first that never runs empty; and neither do they
+    /// hold back the `CA_PROTO_SERVER_DISCONN` of a PV that went.
+    #[tokio::test]
+    async fn updates_on_two_queues_leave_the_event_thread_its_walks() {
+        use epics_base_rs::server::event_queue::{event_que_size, events_per_que};
+        use futures_util::FutureExt;
+        let db = Arc::new(PvDatabase::new());
+        let (_acf, mut state, outbox, mut drain, sid) = open(&db).await;
+        open_another(&mut state, &db, &outbox, &mut drain, "AR:MOVES").await;
+        open_another(&mut state, &db, &outbox, &mut drain, "AR:GONE").await;
+        for _ in 0..events_per_que() + 4 {
+            monitor(&mut state, &outbox, sid);
+        }
+
+        let (access_tx, access) = broadcast::channel(4);
+        access_tx.send(()).unwrap();
+        let of = db.clone();
+        turn_over_at_each_walk(&db, "AR:MOVES", move |walk| {
+            if walk == 1 {
+                of.remove_simple_pv("AR:GONE")
+                    .now_or_never()
+                    .expect("nothing to wait for")
+                    .expect("was there");
+                access_tx.send(()).unwrap();
+            }
+        });
+        // What one pass can take of a queue: its ring, renewed 16 times.
+        let pass = 17 * event_que_size();
+        let sink = Posting(Shared(outbox.clone()), db.clone(), 6 * pass);
+        let sent = event_thread_sends(&db, state, access, sink, outbox, &mut drain);
+        let at = |cmd| sent.iter().rposition(|&c| c == cmd).expect("was sent");
+        assert!(sent.len() > 6 * pass, "{} frames", sent.len());
+        assert!(at(CA_PROTO_ACCESS_RIGHTS) <= 2 * pass + 1);
+        assert!(at(CA_PROTO_SERVER_DISCONN) <= 4 * pass + 2);
+    }
+
+    /// EVENTS_OFF ends updates that come as fast as they are framed, and
+    /// nothing else: what waits for a turn goes out while an update of another
+    /// queue is withheld, a put's answer with it.
+    #[tokio::test]
+    async fn events_off_ends_the_updates_and_nothing_else() {
+        use epics_base_rs::server::event_queue::{EventUser, event_que_size, events_per_que};
+        use futures_util::FutureExt;
+        const QUEUED: f64 = 0.25;
+        const HELD: f64 = 0.75;
+        struct Withholding {
+            sink: Posting,
+            events: Arc<EventUser>,
+            answer: Option<CaHeader>,
+        }
+        impl EventSink for Withholding {
+            fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
+                assert!(!frame.ends_with(&HELD.to_be_bytes()), "withheld");
+                if frame.ends_with(&QUEUED.to_be_bytes())
+                    && let Some(answer) = self.answer.take()
+                {
+                    self.events.flow_ctrl_on();
+                    self.sink
+                        .1
+                        .find_pv("AR:HELD")
+                        .unwrap()
+                        .set(EpicsValue::Double(HELD))
+                        .expect("a value of the PV's type");
+                    PutAnswers {
+                        writer: &self.sink.0.0,
+                        events: &self.events,
+                    }
+                    .push(answer.to_bytes().to_vec());
+                }
+                self.sink.stage(frame)
+            }
+            fn send(&mut self) -> std::io::Result<()> {
+                self.sink.send()
+            }
+        }
+        let db = Arc::new(PvDatabase::new());
+        let (_acf, mut state, outbox, mut drain, sid) = open(&db).await;
+        open_another(&mut state, &db, &outbox, &mut drain, "AR:HELD").await;
+        let held = *state.channels.keys().find(|&&at| at != sid).unwrap();
+        open_another(&mut state, &db, &outbox, &mut drain, "AR:MOVES").await;
+        open_another(&mut state, &db, &outbox, &mut drain, "AR:GONE").await;
+        for _ in 1..events_per_que() {
+            monitor(&mut state, &outbox, held);
+        }
+        for _ in 0..4 {
+            monitor(&mut state, &outbox, sid);
+        }
+        db.find_pv("AR:LIVE")
+            .unwrap()
+            .set(EpicsValue::Double(QUEUED))
+            .expect("a value of the PV's type");
+
+        let (access_tx, access) = broadcast::channel(4);
+        access_tx.send(()).unwrap();
+        let of = db.clone();
+        turn_over_at_each_walk(&db, "AR:MOVES", move |walk| {
+            if walk < 3 {
+                access_tx.send(()).unwrap();
+            }
+            if walk == 2 {
+                of.remove_simple_pv("AR:GONE")
+                    .now_or_never()
+                    .expect("nothing to wait for")
+                    .expect("was there");
+            }
+        });
+        let ring = event_que_size();
+        let sink = Withholding {
+            sink: Posting(Shared(outbox.clone()), db.clone(), 12 * ring),
+            events: state.event_user(),
+            answer: Some(CaHeader::new(CA_PROTO_WRITE_NOTIFY)),
+        };
+        let sent = event_thread_sends(&db, state, access, sink, outbox, &mut drain);
+        assert!(sent.len() < 2 * ring, "{} frames", sent.len());
+        for cmd in [
+            CA_PROTO_ACCESS_RIGHTS,
+            CA_PROTO_WRITE_NOTIFY,
+            CA_PROTO_SERVER_DISCONN,
+        ] {
+            assert!(sent.contains(&cmd), "{cmd} in {sent:?}");
+        }
     }
 
     /// A rights change that waits for the queue's turn is no answer owed: a

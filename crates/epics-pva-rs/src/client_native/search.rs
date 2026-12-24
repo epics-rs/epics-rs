@@ -250,7 +250,7 @@ mod tests {
         let mut searches = 0usize;
         let mut buf = [0u8; 2048];
         let outcome = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
-            loop {
+            let outcome = loop {
                 tokio::select! {
                     outcome = &mut searching => break outcome.expect("search task"),
                     got = target.recv_from(&mut buf) => {
@@ -259,14 +259,21 @@ mod tests {
                         target.send_to(b"not a reply", from).await.expect("reply");
                     }
                 }
+            };
+            // macOS delivers on loopback after the send returned, in order.
+            let own = target.local_addr().expect("target addr");
+            target.send_to(b"end", own).await.expect("the end");
+            loop {
+                match target.recv(&mut buf).await {
+                    Ok(n) if &buf[..n] == b"end" => break outcome,
+                    Ok(_) => searches += 1,
+                    // Windows: a reply above met the search's closed socket.
+                    Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset),
+                }
             }
         })
         .await
         .expect("the search ends at its deadline");
-        // Loopback queues a datagram before its send returns.
-        while target.try_recv_from(&mut buf).is_ok() {
-            searches += 1;
-        }
         assert!(matches!(outcome, Err(PvaError::Timeout)));
         // Backoff sends at 0, 100 and 300 ms of a 600 ms search.
         assert!(searches <= 4, "{searches} SEARCHes in 600 ms");

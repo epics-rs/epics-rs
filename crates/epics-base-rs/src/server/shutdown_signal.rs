@@ -19,7 +19,7 @@
 //! from then on whenever none of these answers them, for as long as the runtime
 //! lives that the run was on.
 //!
-//! What waits here for a signal is on [`own_runtime`]: a device call that does
+//! What waits here for a signal is on `own_runtime`: a device call that does
 //! not return may hold every worker of the program's. Once the way out has
 //! begun, the signal after the first has its default action, as in C.
 //!
@@ -733,14 +733,14 @@ async fn exit_off_task(by: ShutdownSignal) -> std::io::Error {
 }
 
 /// Where a wait for a signal goes on beside the program's calls: without a
-/// descriptor for [`own_runtime`], only where the caller is.
+/// descriptor for `own_runtime`, only where the caller is.
 #[cfg(tokio_backend)]
 fn beside() -> Option<tokio::runtime::Handle> {
     let own = own_runtime().map(|own| own.handle().clone());
     own.or_else(|_| tokio::runtime::Handle::try_current()).ok()
 }
 
-/// Run `task` [`beside`] the program. Elsewhere nothing is caught that would
+/// Run `task` `beside` the program. Elsewhere nothing is caught that would
 /// need it.
 fn spawn_beside(task: impl Future<Output = ()> + Send + 'static) {
     #[cfg(all(unix, tokio_backend))]

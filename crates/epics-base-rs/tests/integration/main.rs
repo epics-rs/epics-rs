@@ -788,6 +788,7 @@ mod local_ca_client_monitors_run_in_post_order;
 mod local_ca_client_put_holds_back_only_its_record;
 mod local_ca_client_put_keeps_its_own_type;
 mod local_ca_client_reads_count_elements;
+mod local_ca_client_values_are_numbered;
 mod local_ca_link_puts_apply_in_the_order_staged;
 mod local_cp_link_on_build_ioc;
 mod lock_sets_match_c;

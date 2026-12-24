@@ -7,12 +7,14 @@
 //! snc-rs. Each field's lock and the order the locks nest in are the
 //! crate docs' *Locks*.
 
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use epics_base_rs::runtime::general_time::epics_epoch;
 use epics_base_rs::server::database::PvDatabase;
-use epics_base_rs::types::WallTime;
+use epics_base_rs::server::snapshot::Snapshot;
+use epics_base_rs::types::{EpicsValue, WallTime};
 use parking_lot::Mutex;
 
 use crate::program::{SeqChan, SeqProgram, SeqSs};
@@ -115,6 +117,65 @@ pub struct DbChan {
     /// set. They leave with the channel, so a pv assigned after it starts
     /// with none.
     requests: Vec<Arc<PvReq>>,
+    /// Kept from the first get on: until then events alone report, in their
+    /// order, and all of them before that get reads.
+    reports: Option<Reports>,
+}
+
+/// The order of what an in-process pv reports, by [`Snapshot::place`]: a get
+/// is answered on its caller's thread, beside the events, so either may
+/// arrive behind a newer value.
+struct Reports {
+    newest: Report,
+    /// The latest read a get was answered with, never later than `newest`.
+    read: Option<NonZeroU64>,
+}
+
+struct Report {
+    /// `None` before the first.
+    place: Option<NonZeroU64>,
+    value: EpicsValue,
+    meta: PvMeta,
+}
+
+impl Reports {
+    fn new() -> Self {
+        Reports {
+            newest: Report {
+                place: None,
+                value: EpicsValue::Double(0.0),
+                meta: PvMeta::zeroed(),
+            },
+            read: None,
+        }
+    }
+
+    /// The report `value` is older than; if none, `value` with `meta` is the
+    /// newest from now on. A get's answer is ordered against every report,
+    /// an event against the gets alone: events come in their order, but one
+    /// read at its delivery has a later place than the event queued behind
+    /// it.
+    fn newer_than(
+        &mut self,
+        evt: PvEventType,
+        value: &Snapshot,
+        meta: &PvMeta,
+    ) -> Option<(&EpicsValue, &PvMeta)> {
+        let place = Some(value.place()?);
+        let newer = if evt == PvEventType::Get {
+            self.read = self.read.max(place);
+            self.newest.place
+        } else {
+            self.read
+        };
+        if place < newer {
+            return Some((&self.newest.value, &self.newest.meta));
+        }
+        self.newest.place = place;
+        self.newest.value = value.value.clone();
+        self.newest.meta = meta.clone();
+        None
+    }
 }
 
 impl DbChan {
@@ -132,6 +193,11 @@ impl DbChan {
 
     pub fn requests(&self) -> &[Arc<PvReq>] {
         &self.requests
+    }
+
+    /// Whether [`ProgDyn::newer_report`] keeps what this pv reports.
+    pub fn orders_reports(&self) -> bool {
+        self.reports.is_some()
     }
 }
 
@@ -291,6 +357,7 @@ impl ProgDyn {
             turning: false,
             monitor_counted,
             requests: Vec::new(),
+            reports: None,
         });
         self.assign_count += 1;
         if monitor_counted {
@@ -358,10 +425,28 @@ impl ProgDyn {
             ended: SeqEvent::default(),
         });
         let dbch = self.dbch[ch.index()].as_mut();
-        dbch.expect("begin_req: the channel is anonymous")
-            .requests
-            .push(Arc::clone(&req));
+        let dbch = dbch.expect("begin_req: the channel is anonymous");
+        dbch.requests.push(Arc::clone(&req));
+        if evt == PvEventType::Get {
+            dbch.reports.get_or_insert_with(Reports::new);
+        }
         req
+    }
+
+    /// Channel `ch`'s pv reported `value` with `meta`: what it reported
+    /// before, if that is newer. The channel is to hold that then, and not
+    /// only to keep what it holds: the program may have assigned the
+    /// variable since.
+    #[inline]
+    pub fn newer_report(
+        &mut self,
+        ch: ChId,
+        evt: PvEventType,
+        value: &Snapshot,
+        meta: &PvMeta,
+    ) -> Option<(&EpicsValue, &PvMeta)> {
+        let reports = self.dbch[ch.index()].as_mut()?.reports.as_mut()?;
+        reports.newer_than(evt, value, meta)
     }
 
     /// Take `req` out: false when it is no longer pending.

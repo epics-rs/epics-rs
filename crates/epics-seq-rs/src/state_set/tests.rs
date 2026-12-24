@@ -27,6 +27,7 @@ use crate::var::{ChanCell, SeqVar, Zeroed};
 mod circuit;
 mod failed_event;
 mod late_client;
+mod order;
 mod outcome;
 
 #[derive(Clone)]
@@ -1894,9 +1895,49 @@ fn served_db() -> &'static PvDatabase {
             test_block_on(async move {
                 let db = PvDatabase::new();
                 for name in [
-                    "rv:a", "rv:b", "rv:c", "rv:d", "rv:u", "rv:e", "rv:f", "rv:g", "rv:h", "rv:j",
-                    "rv:k", "rv:l", "rv:n", "rv:o", "rv:p", "rv:q", "rv:r", "rv:s", "rv:t", "rv:v",
-                    "rv:w", "rv:x", "rv:y", "rv:z", "rv:aa", "rv:ab",
+                    "rv:a",
+                    "rv:b",
+                    "rv:c",
+                    "rv:d",
+                    "rv:u",
+                    "rv:e",
+                    "rv:f",
+                    "rv:g",
+                    "rv:h",
+                    "rv:j",
+                    "rv:k",
+                    "rv:l",
+                    "rv:n",
+                    "rv:o",
+                    "rv:p",
+                    "rv:q",
+                    "rv:r",
+                    "rv:s",
+                    "rv:t",
+                    "rv:v",
+                    "rv:w",
+                    "rv:x",
+                    "rv:y",
+                    "rv:z",
+                    "rv:aa",
+                    "rv:ab",
+                    "order:a",
+                    "order:b",
+                    "order:c",
+                    "order:d",
+                    "order:e",
+                    "order:f",
+                    "order:g",
+                    "order:h",
+                    "order:i",
+                    "order:j",
+                    "order:k",
+                    "order:l",
+                    "order:m",
+                    "order:n",
+                    "order:o",
+                    "order:p",
+                    "order:held",
                 ] {
                     db.add_record(
                         name,

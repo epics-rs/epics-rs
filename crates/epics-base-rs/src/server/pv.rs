@@ -1,3 +1,4 @@
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -627,6 +628,8 @@ pub struct LogHead {
     pub(crate) amsg: [u8; AMSG_SIZE],
     pub(crate) time: WallTime,
     pub(crate) utag: i32,
+    /// [`Snapshot::place`] of the post or read.
+    pub(crate) place: Option<NonZeroU64>,
 }
 
 /// `amsg` as a log holds it: NUL-terminated, cut to `AMSG_SIZE - 1` bytes on
@@ -685,6 +688,7 @@ impl LogHead {
             amsg: log_amsg(("", &snapshot.alarm.amsg, "")),
             time: snapshot.timestamp,
             utag: snapshot.user_tag,
+            place: snapshot.place,
         }
     }
 }
@@ -711,6 +715,8 @@ pub struct PostLog {
     /// skips it. Tagged by the `put_*_post` tier and inherited inside a
     /// `put_*_process` cascade through `AmbientWriteOriginScope`; 0 outside.
     origin: u64,
+    /// [`Snapshot::place`] of the value, unless it is read at delivery.
+    place: Option<NonZeroU64>,
     pub(crate) value: LogData,
 }
 
@@ -729,6 +735,7 @@ impl PostLog {
             utag: head.utag,
             mask,
             origin,
+            place: head.place,
             value,
         }
     }
@@ -872,6 +879,10 @@ impl MonitorEvent {
         self.log.origin
     }
 
+    pub(crate) fn place(&self) -> Option<NonZeroU64> {
+        self.log.place
+    }
+
     /// Pre-chain filters rewrite their subscriber's log in place
     /// (`dbChannelRunPreChain`, `dbEvent.c:901`).
     pub fn set_time(&mut self, time: WallTime) {
@@ -987,6 +998,7 @@ impl MonitorEvent {
         if let Some(v) = self.value().as_value() {
             base.properties = base.properties.narrowed_to_field(v.db_field_type(), false);
             base.value = v.clone();
+            base.place = self.log.place;
         }
         base.alarm.status = self.stat();
         base.alarm.severity = self.sevr();
@@ -1163,9 +1175,11 @@ impl Subscriber {
             self.sink.post_parts(burst, parts)
         } else {
             let event = MonitorEvent::of_log(parts.into_log());
-            let Some(fe) = self.filters.apply(FilteredMonitorEvent::new(event)) else {
+            let Some(mut fe) = self.filters.apply(FilteredMonitorEvent::new(event)) else {
                 return;
             };
+            // A log `sync` kept back is posted now.
+            fe.event.log.place = head.place;
             self.sink.post_in(burst, fe.event)
         };
         if matches!(outcome, PostOutcome::Replaced | PostOutcome::Collapsed) {
@@ -1324,6 +1338,8 @@ pub struct ProcessVariable {
     /// server threads, so a record-processing thread never waits on a
     /// `CAS-client` thread here.
     subscribers: SubscriberList<Subscriber>,
+    /// The last [`Snapshot::place`] given.
+    places: AtomicU64,
     /// Sticky metadata of the last full-snapshot write. `None` until a
     /// [`Self::set_snapshot`] lands; a value-only [`Self::set`] clears it
     /// back to `None` (a plain value write carries no explicit
@@ -1462,6 +1478,7 @@ impl ProcessVariable {
             name: name.into(),
             value: parking_lot::RwLock::new(initial),
             subscribers: SubscriberList::default(),
+            places: AtomicU64::new(0),
             metadata: parking_lot::RwLock::new(ShadowMetadata::default()),
             posted_meta: parking_lot::RwLock::new(None),
             write_hook: parking_lot::RwLock::new(None),
@@ -1894,6 +1911,12 @@ impl ProcessVariable {
         self.snapshot_of(value.clone())
     }
 
+    /// The next [`Snapshot::place`], for what the caller reads or posts in
+    /// its hold of `value`.
+    fn next_place(&self) -> Option<NonZeroU64> {
+        NonZeroU64::new(self.places.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
     /// [`Self::snapshot`] around `value`, in the caller's hold of it.
     fn snapshot_of(&self, value: EpicsValue) -> Snapshot {
         // Serve the sticky metadata of the last full-snapshot write if
@@ -1909,6 +1932,7 @@ impl ProcessVariable {
             }
             None => Snapshot::new(value, 0, 0, crate::runtime::time::now_wall()),
         };
+        snap.place = self.next_place();
         self.apply_metadata(&mut snap);
         snap
     }
@@ -2195,7 +2219,11 @@ impl ProcessVariable {
             // filters whether to pass through (446e0d4a). The queue appends,
             // or replaces this monitor's last entry in place when it is in
             // flow control or nearly full.
-            let head = head.get_or_insert_with(|| LogHead::of(&snapshot));
+            // The snapshot may be one read from another record or PV.
+            let head = head.get_or_insert_with(|| LogHead {
+                place: self.next_place(),
+                ..LogHead::of(&snapshot)
+            });
             match posted {
                 Posted::Stored => sub.post(&mut burst, head, Some(&snapshot.value), origin, mask),
                 Posted::Alone => {
@@ -2654,6 +2682,7 @@ mod log_amsg_tests {
             amsg: log_amsg(parts),
             time: WallTime::UNIX_EPOCH,
             utag: 0,
+            place: None,
         };
         let mask = crate::server::recgbl::EventMask::VALUE;
         MonitorEvent::of_log(PostLog::new(head, LogData::Ref, 0, mask))

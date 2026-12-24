@@ -5507,6 +5507,9 @@ pub struct RecordInstance {
     /// apply, consumed (and cleared) by [`Self::run_registered_subroutine`];
     /// `false` for every record without a pending bad re-resolution.
     suppress_subroutine_run: bool,
+    /// The last [`Snapshot::place`](super::super::snapshot::Snapshot::place)
+    /// given.
+    places: std::sync::atomic::AtomicU64,
     /// Every monitor on the record in attach order — C's `mlis`, which
     /// `db_post_events` walks matching the field. Two sit inline; a third
     /// grows the buffer under the hold at attach, never on a post.
@@ -8907,6 +8910,7 @@ impl RecordInstance {
             name: name.into(),
             record,
             common,
+            places: std::sync::atomic::AtomicU64::new(0),
             subscribers: smallvec::SmallVec::new(),
             parsed_inp: LinkCache::none(),
             parsed_out: LinkCache::none(),
@@ -10488,8 +10492,19 @@ impl RecordInstance {
         backing: LinkBacking<'_>,
     ) -> super::super::snapshot::Snapshot {
         let mut snap = common_snapshot(&self.common, value);
+        snap.place = self.next_place();
         self.finish_metadata(field, backing, &mut snap);
         snap
+    }
+
+    /// The next [`Snapshot::place`](super::super::snapshot::Snapshot::place).
+    /// A load and a store: the record's lock set lets one thread in.
+    #[inline(always)]
+    fn next_place(&self) -> Option<std::num::NonZeroU64> {
+        use std::sync::atomic::Ordering;
+        let place = self.places.load(Ordering::Relaxed) + 1;
+        self.places.store(place, Ordering::Relaxed);
+        std::num::NonZeroU64::new(place)
     }
 
     /// Resolve `info(Q:time:tag)` to pvxs's `MappingInfo::nsecMask`.
@@ -12398,6 +12413,7 @@ impl RecordInstance {
             amsg: crate::server::pv::log_record_amsg(&self.common.amsg),
             time: self.common.time,
             utag: self.common.utag as i32,
+            place: self.next_place(),
         }
     }
 
@@ -13581,6 +13597,7 @@ mod record_cell_layout_tests {
             dset_init,
             simpvt,
             suppress_subroutine_run,
+            places,
             // Read every process cycle from here on.
             subscribers,
             common,

@@ -358,11 +358,14 @@ impl<V: ProgramVars> Program<V> {
             return;
         };
         let def = self.chans[n].def;
-        if def.queue_size > 0 && ev.evt == PvEventType::Monitor {
-            if let Some(value) = ev.value {
+        let is_monitor = ev.evt == PvEventType::Monitor;
+        if let Some(value) = ev.value {
+            let mut meta = value_meta(value, CharPtr::default());
+            let queued = def.queue_size > 0 && is_monitor;
+            if queued {
                 let elem = QueueElem {
                     value: value.value.clone(),
-                    meta: value_meta(value, CharPtr::default()),
+                    meta: meta.clone(),
                 };
                 if self.queues[def.queue_index as usize].put(elem) {
                     errlog_sev_vprintf(
@@ -375,19 +378,21 @@ impl<V: ProgramVars> Program<V> {
                     );
                 }
             }
-        } else if let Some(value) = ev.value {
-            let mut meta = value_meta(value, CharPtr::default());
-            if meta.severity != PvSevr::None {
-                let message = dbch.pvid.as_ref().and_then(|pvid| pvid.message());
-                let message = message.as_deref().unwrap_or("unknown");
-                meta.message = CharPtr::from_bytes(message.as_bytes());
+            if !queued || dbch.orders_reports() {
+                if meta.severity != PvSevr::None {
+                    let message = dbch.pvid.as_ref().and_then(|pvid| pvid.message());
+                    let message = message.as_deref().unwrap_or("unknown");
+                    meta.message = CharPtr::from_bytes(message.as_bytes());
+                }
+                let mut newest = &value.value;
+                if let Some((newer, its)) = d.newer_report(ch, ev.evt, value, &meta) {
+                    newest = newer;
+                    meta = its.clone();
+                }
+                if !queued {
+                    self.ss_write_buffer(ch, BufSrc::Pv(newest), Some(meta), is_monitor);
+                }
             }
-            self.ss_write_buffer(
-                ch,
-                BufSrc::Pv(&value.value),
-                Some(meta),
-                ev.evt == PvEventType::Monitor,
-            );
         }
         if let Some(req) = req {
             self.request_done(d, req, failure(ev));

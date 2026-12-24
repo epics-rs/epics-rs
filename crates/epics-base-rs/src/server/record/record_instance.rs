@@ -7877,6 +7877,13 @@ impl RecordInstance {
         outcome
     }
 
+    /// [`Record::db_put_fields_done`] and the drain of what it posted.
+    pub(crate) fn db_put_fields_done_and_drain(&mut self) -> crate::server::record::ProcessActions {
+        let actions = self.record.db_put_fields_done();
+        self.drain_process_posts();
+        actions
+    }
+
     /// [`Record::after_outputs`] and the drain of what it posted.
     pub(crate) fn after_outputs_and_drain(&mut self) -> std::ops::ControlFlow<()> {
         let flow = self.record.after_outputs();

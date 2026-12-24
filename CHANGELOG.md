@@ -100,6 +100,7 @@ Command lines
 - Database: `ProcessCompletion::Async` holds a `PutCallback`, awaited as the receiver was; `DeferredNotify` and `DeferredNotifyPut` hold `notify` in place of `completion`. `PvDatabase::cancel_unanswerable_notify` is removed: dropping the `PutCallback` cancels the put, also one from `put_record_field_from_ca` that waits in a record's queue. A caller that does not wait uses `put_record_field_from_ca_no_notify`.
 - Database: `ProcessAction` gains `WriteDbLinkCallback` and `WriteDbLinkByTarget`, and `PutAdmission` gains `Opening`. `CaLinkGet::string` returns a `LinkString`, the text with the alarm and time of its update, and `LinkEventStore::note_string` takes one.
 - Records: the `calc` and `ocal` of `CalcRecord`, `CalcoutRecord`, `ScalcoutRecord` and `AcalcoutRecord`, `SwaitRecord::calc` and `TransformRecord::calcs` are a `PvString`, not a `String`.
+- Database: `ProcessAction` also gains `DbPutFields`.
 - Database: `ioc_app::take_group_load_requests` returns `GroupFile`s, each the request with its opened file; `GroupFile::read` gives the text.
 - Access security: `InpEvent` gains `Pva { reading, number }`.
 - Access security: `AccessRule::method` and `authority` are a `CredentialClause`, and `inp_link_target` is removed.
@@ -124,6 +125,8 @@ Command lines
 - asyn: `AsynRecord::aout`, `ainp`, `ieos` and `oeos` are a `PvString`, not a `String`.
 - asyn: `ParamSetValue` gains `ValueAsOf`, a value with the moment it was decided.
 - modbus: `UnwrappedResponse` gains `slave`.
+- std: `EpidFastPvt` gains `held` and `held_for`.
+- scaler: `CountSource::sample` takes the scaler that reads, if one does. `SoftScalerPorts::deliveries` is removed: the inputs are read when the scaler reads.
 - ad-core: `FrameStatus::Ok` carries the `AsOf` at which the frame's close began, and `FlushStep::Frame` an `as_of`; its file name, number and path fields are in the new `FlushStep::Opening`. `ParamUpdate` gains `AsOf`, and `From<ParamUpdate> for SideParam` is replaced by `SideParam::of`, which returns an `Option`.
 - ad-core: `NDPluginFileBase::create_file_name` and `open_file_name` return an `ADResult`: a template that makes no name is an error.
 - libcom and stream: `cfmt`'s print functions write to an `impl Sink`, which `Vec<u8>` is, and those of `cprintf` return whether they printed.
@@ -291,6 +294,7 @@ Command lines
 - modbus: `OctetTransport::hold` and `read_on`, with which a transport of your own keeps its link over an exchange and skips another slave's reply.
 - PVA server: `server::Openings` and `PvDatabase::find_opening`, with which a source of your own ends a channel with the name it was opened by.
 - iocsh: `pvxsi`.
+- scaler: the iocsh command `drvScalerSoftConfigure`, for startup scripts of C's scaler module. A program registers it from `SoftScalerPorts::configure_command`, as the README of scaler-rs shows.
 - libcom: `iface_indexes`, `runtime::env::unset`, `Getopt::options` and `install_console_subscriber_from`.
 - libcom: `runtime::background::QueueTurns` and `Turn`, which serve a queue without keeping its priority's worker from other callbacks.
 - libcom: `runtime::task::SelfSuspension`, which is `suspend_self` in two steps: a resume between them counts.
@@ -303,6 +307,7 @@ Command lines
 - PVA: a live monitor takes 5.6 KB in a client, where it took 7.1 KB, and 26.6 KB in the gateway, where it took 28.9 KB.
 - QSRV: a put takes about 4 % fewer instructions than before, a group get 2 to 6 % fewer, and a group put that writes one member as many; one that writes them all takes 3 to 4 % more for 4 members and about 6 % more for 20, mostly to match each value sent to its member. Under an access file a group put that writes one member takes 6 to 11 % fewer.
 - CA gateway: a search takes about 7 % fewer instructions than before and a connect about 13 % more, for the limits against floods.
+- scaler on a soft port: a pass of a counting record takes about 5,000 instructions more for each input it reads, 6 % with one input and 51 % with eight. A put to an input takes 38 % fewer.
 
 ### Records
 
@@ -316,6 +321,11 @@ Command lines
 - A put-callback queued behind a record that is then disabled is completed; `PUTF`, `RPRO` and `LCNT` are as in C.
 - epid reads STPL, INP and OUTL as doubles; a link to a text reads its number.
 - epid: a number in INP no longer replaces the setpoint at `iocInit`.
+- epid: while INP cannot be read or gives NaN, `I`, `OVAL` and the output stay as they are, and the first good pass gives `I` one interval. In C it adds the whole gap, and the output steps. A NaN raises CALC/INVALID; it stayed in the loop for good, without an alarm.
+- epid: the first pass has no interval, so its `D` is 0 and `MDT` does not skip it. It took the time since the database was loaded, and the output jumped.
+- "Fast Epid" keeps `I` when feedback goes on and the output cannot be read; the proportional part went out twice.
+- scaler on a soft port: each scaler read reads the inputs themselves, as in C. A change inside an input's `MDEL` was not counted, and a count could miss its preset for good. The zeros of an arm are written in its own cycle, so a count written right after it is kept.
+- scaler: a count that ends while the record is disabled ends; it stayed counting. A `RATE` or `RAT1` of 0.1 shows the counts every 10 s, as in C.
 - waveform, aai, aao and subArray of `FTVL` ENUM, and aSub's ENUM arrays, refuse every text, as C does: a word was stored as 0, and digits, which were taken, are refused too, so a stringout that writes "2" to one gets a LINK alarm. `caput` and `dbpf` send numbers and still work.
 - An array of texts with a NaN or infinity, put to a ULONG field, stores the others and leaves that element as it was (0 where a link sends the array to another IOC); it stored none and reported success.
 - mbboDirect sends VAL as an unsigned number, and busy sends `IVOV` under INVALID.

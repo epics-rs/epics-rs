@@ -2214,6 +2214,12 @@ pub enum ProcessAction {
         pact: ReturnPact,
     },
 
+    /// C `dbPutField(&addr, ...)` over a driver's own PV list, from inside
+    /// `process()`: in the cycle's link stage, each target processed there.
+    /// The C driver discards the status; a refusal is printed. What C does
+    /// after the loop is [`Record::db_put_fields_done`].
+    DbPutFields(Vec<(std::sync::Arc<crate::server::database::DbAddr>, EpicsValue)>),
+
     /// Resolve an OUT link's TARGET ([`OutTarget`]) and hand it to the record
     /// through [`Record::set_resolved_out_target`], BEFORE `process()` runs.
     ///
@@ -7096,6 +7102,15 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     /// The actions returned run next, before the rest of the cycle's.
     /// Default: ignore.
     fn link_read_result(&mut self, _link_field: &'static str, _read: LinkRead) -> ProcessActions {
+        ProcessActions::new()
+    }
+
+    /// Called by the framework once the puts of a
+    /// [`ProcessAction::DbPutFields`] are made: where the record reads back
+    /// what its driver has just written. What it posts goes out as
+    /// [`Self::take_process_posted_fields`] marks, and the actions returned
+    /// run next, before the rest of the cycle's. Default: ignore.
+    fn db_put_fields_done(&mut self) -> ProcessActions {
         ProcessActions::new()
     }
 

@@ -317,24 +317,18 @@ impl CmdQueue {
     /// The next entry once the gate lets one through; `None` when the queue
     /// is closed and no entry may run any more.
     fn next(&self, parked: &EventWaiter<'_>) -> Option<Entry> {
-        loop {
-            {
-                let mut state = self.state.lock();
-                if self.gate.is_open()
-                    && let Some(entry) = state.entries.pop_front()
-                {
-                    state.requests -= usize::from(entry.is_request());
-                    return Some(entry);
-                }
-                if state.closed {
-                    return None;
-                }
+        let mut entry = None;
+        parked.wait_until(|| {
+            let mut state = self.state.lock();
+            if self.gate.is_open() {
+                entry = state.entries.pop_front();
             }
-            parked.wait_until(|| {
-                let state = self.state.lock();
-                state.closed || (self.gate.is_open() && !state.entries.is_empty())
-            });
-        }
+            if let Some(entry) = &entry {
+                state.requests -= usize::from(entry.is_request());
+            }
+            entry.is_some() || state.closed
+        });
+        entry
     }
 
     /// The task's loop.

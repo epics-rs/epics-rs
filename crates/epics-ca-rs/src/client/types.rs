@@ -258,11 +258,18 @@ impl Line {
         let number = self.next;
         self.next += 1;
         let (queued, reached) = oneshot::channel();
-        self.waiting.insert(number, Waiting { request, queued });
+        let sent = Arc::new(AtomicBool::new(false));
+        let waiting = Waiting {
+            request,
+            queued,
+            sent: sent.clone(),
+        };
+        self.waiting.insert(number, waiting);
         LinePlace {
             circuit: circuit.clone(),
             number,
             reached,
+            sent,
         }
     }
 
@@ -294,6 +301,9 @@ struct Waiting {
     request: Request,
     /// Told once the request is queued, dropped when it is not.
     queued: oneshot::Sender<()>,
+    /// Set as the request is queued, under the admission; its caller is told
+    /// of either end only after that.
+    sent: Arc<AtomicBool>,
 }
 
 enum Request {
@@ -328,6 +338,7 @@ impl Waiting {
             }
         };
         if queued {
+            self.sent.store(true, Ordering::Relaxed);
             told.push(self.queued);
         }
     }
@@ -356,6 +367,7 @@ pub(crate) struct LinePlace {
     circuit: Arc<CircuitIo>,
     number: u64,
     reached: oneshot::Receiver<()>,
+    sent: Arc<AtomicBool>,
 }
 
 impl LinePlace {
@@ -367,11 +379,8 @@ impl LinePlace {
     /// Take the request out of the line: whether it goes unsent. One the
     /// drain queued is sent, though its caller was not told yet.
     pub(crate) fn leave(&mut self) -> bool {
-        self.withdraw().is_some()
-            || matches!(
-                self.reached.try_recv(),
-                Err(oneshot::error::TryRecvError::Closed)
-            )
+        self.withdraw();
+        !self.sent.load(Ordering::Relaxed)
     }
 
     /// Hands the request out of the admission, to be dropped after it.
@@ -3051,6 +3060,33 @@ mod send_backlog_tests {
             circuit.io.sent(PAST);
             assert_eq!((circuit.sent(), circuit.io.waiting()), (vec![], 0));
         }
+    }
+
+    /// A request the lost circuit refused is unsent already while its caller
+    /// is not told yet, here as the one before it is dropped.
+    #[test]
+    fn a_refused_request_is_unsent_before_its_caller_is_told() {
+        struct Leaves(Arc<parking_lot::Mutex<Option<LinePlace>>>);
+        impl Drop for Leaves {
+            fn drop(&mut self) {
+                let mut place = self.0.lock().take().expect("in the line");
+                assert!(place.leave());
+            }
+        }
+        let circuit = Congested::new();
+        let behind = Arc::default();
+        let first = {
+            let leaves = Leaves(Arc::clone(&behind));
+            let mut gate = circuit.io.send.admission.lock();
+            let late = super::Request::Late(Box::new(move |_| drop(leaves)));
+            let first = gate.line.join(&circuit.io, late);
+            let made = super::Request::Made(Vec::new());
+            *behind.lock() = Some(gate.line.join(&circuit.io, made));
+            first
+        };
+        circuit.io.set_unresponsive(true);
+        assert!(behind.lock().is_none());
+        drop(first);
     }
 
     /// The requests of a channel that leaves the circuit go with it, its part

@@ -439,6 +439,7 @@ mod ioc {
 
     async fn validate_ioc<V: ProgramVars>(
         prog: &'static SeqProgram<V>,
+        dir: &str,
         stem: &str,
         golden: &str,
         timeout: Duration,
@@ -450,7 +451,7 @@ mod ioc {
         else {
             return;
         };
-        let ioc_db = ioc_init("validate", stem).await;
+        let ioc_db = ioc_init(dir, stem).await;
         let server = CaServerBuilder::serving(ioc_db, None, None)
             .port(port)
             .tcp_port(0)
@@ -475,6 +476,7 @@ mod ioc {
             async fn $case() {
                 validate_ioc(
                     &seq_validate::$module::$prog,
+                    "validate",
                     $stem,
                     include_str!(concat!("../c/", $stem, ".tap")),
                     Duration::from_secs($secs),
@@ -530,4 +532,16 @@ mod ioc {
     validate_ioc!(pv_put_async, pv_put_async::pvPutAsyncTest, "pvPutAsync", 60);
     validate_ioc!(pv_sync_db, pv_sync_db::pvSyncDbTest, "pvSyncDb", 60);
     validate_ioc!(reassign, reassign::reassignTest, "reassign", 30);
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn own_own_answer() {
+        validate_ioc(
+            &seq_validate::own_answer::ownAnswerTest,
+            "own",
+            "ownAnswer",
+            include_str!("../../own/ownAnswer.tap"),
+            Duration::from_secs(30),
+        )
+        .await;
+    }
 }

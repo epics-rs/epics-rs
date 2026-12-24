@@ -651,6 +651,10 @@ mod tests {
             unreachable!()
         }
 
+        fn holds(&self, _: &EpicsValue, _: u32) -> bool {
+            unreachable!()
+        }
+
         fn copy_from(&self, _: &dyn ChanCell, _: u32) {
             unreachable!()
         }

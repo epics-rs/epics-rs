@@ -88,9 +88,14 @@ impl<V: ProgramVars> Program<V> {
     /// `seq_efSet` from a caller that holds `dynamic` (`d`), where C
     /// relocks its recursive `sp->lock`: `proc_db_events`.
     pub fn ef_set_locked(&self, d: &mut ProgDyn, ef: EfId) {
+        self.ef_set_but(d, ef, None);
+    }
+
+    /// [`Self::ef_set_locked`], waking all state sets but `but`.
+    pub(crate) fn ef_set_but(&self, d: &mut ProgDyn, ef: EfId, but: Option<usize>) {
         self.check_ef(ef);
         bit_set(&mut d.ev_flags, ef.0);
-        self.ss_wakeup(ef.0);
+        self.wake_but(but, ef.0);
     }
 
     /// `seq_exit`: set `die` and wake every state set.

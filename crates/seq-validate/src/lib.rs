@@ -127,6 +127,7 @@ program!(hidden_names, "hiddenNames",
 );
 program!(init_text, "initText"; use epics_seq_rs::c::strcmp;);
 program!(null_name, "nullName");
+program!(own_answer, "ownAnswer");
 program!(rust_names, "rustNames",
     r#"struct impl { int match; double self; };"# => {},
     r#"static int loop[2] = {5, 6};"# => {};

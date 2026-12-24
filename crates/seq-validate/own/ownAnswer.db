@@ -1,0 +1,3 @@
+record(longout,"ownAnswerGot") {}
+record(longout,"ownAnswerPut") {}
+record(longout,"ownAnswerSeen") { field(MDEL,"-1") }

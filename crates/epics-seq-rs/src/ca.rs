@@ -343,6 +343,10 @@ impl<V: ProgramVars> Program<V> {
             return;
         };
         let def = self.chans[n].def;
+        let asked = match req {
+            Some(req) => Some(req.ss),
+            None => self.put_back(dbch, ch, ev),
+        };
         if def.queue_size > 0 && ev.evt == PvEventType::Monitor {
             if let Some(value) = ev.value {
                 let elem = QueueElem {
@@ -374,21 +378,39 @@ impl<V: ProgramVars> Program<V> {
                 ev.evt == PvEventType::Monitor,
             );
         }
-        match (ev.evt, req) {
-            (PvEventType::Put, Some(req)) => self.request_done(d, req, ev.status),
-            (PvEventType::Get, Some(req)) => {
-                self.request_done(d, req, ev.status);
-                // Under `+s` a get's effect is local to its state set.
-                if !self.table.vars.safe() {
-                    self.wake_others(req.ss, def.event_num);
-                }
-            }
-            _ => self.ss_wakeup(def.event_num),
+        if let Some(req) = req {
+            self.request_done(d, req, ev.status);
+        }
+        let changed = match ev.evt {
+            PvEventType::Put => false,
+            // Under `+s` a get's effect is local to its state set.
+            PvEventType::Get => !self.table.vars.safe(),
+            PvEventType::Monitor => true,
+        };
+        if changed {
+            self.wake_but(asked, def.event_num);
         }
         let ef = d.synced_to[n];
         if ef != NOEVFLAG {
-            self.ef_set_locked(d, ef);
+            self.ef_set_but(d, ef, asked);
         }
+    }
+
+    /// The state set in a `SYNC` put on `ch` whose value and alarm monitor
+    /// event `ev` brings back: like the put's answer, no change to the
+    /// conditions tested before it.
+    fn put_back(&self, dbch: &DbChan, ch: ChId, ev: &PvEvent<'_>) -> Option<usize> {
+        let mut puts = dbch.requests().iter().filter(|r| r.evt == PvEventType::Put);
+        let put = puts.find(|r| r.awaited.load(Ordering::Relaxed))?;
+        let value = ev.value?;
+        let chan = &self.chans[ch.index()];
+        let meta = chan.var_lock.lock();
+        let var = self.ss[put.ss].var.as_ref().unwrap_or(self.var());
+        let count = chan.db_count.load(Ordering::Relaxed);
+        let same = alarm_status(value.alarm.status) == meta.status
+            && alarm_severity(value.alarm.severity) == meta.severity
+            && (chan.def.var)(var).holds(&value.value, count);
+        same.then_some(put.ss)
     }
 
     /// The pending `req` completed with `status`: answered, unless its

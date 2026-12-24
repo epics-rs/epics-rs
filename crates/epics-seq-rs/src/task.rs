@@ -263,15 +263,13 @@ impl<V: ProgramVars> Program<V> {
     ///
     /// [`Sscb`]: crate::pvt::Sscb
     pub fn ss_wakeup(&self, event_num: u32) {
-        for ss in &self.ss {
-            ss.wake(event_num);
-        }
+        self.wake_but(None, event_num);
     }
 
-    /// [`Self::ss_wakeup`] but for state set `nss`.
-    pub(crate) fn wake_others(&self, nss: usize, event_num: u32) {
+    /// [`Self::ss_wakeup`] but for state set `but`.
+    pub(crate) fn wake_but(&self, but: Option<usize>, event_num: u32) {
         for (n, ss) in self.ss.iter().enumerate() {
-            if n != nss {
+            if Some(n) != but {
                 ss.wake(event_num);
             }
         }

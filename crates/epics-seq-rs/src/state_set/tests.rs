@@ -905,6 +905,71 @@ fn a_sync_wait_takes_only_its_own_answer() {
     }
 }
 
+/// A flag synced to the variable is set by the answer, and tells the state
+/// set that asked no more than the answer does.
+#[test]
+fn an_answer_s_flag_wakes_only_the_other_state_sets() {
+    for of in [safe, reentrant] {
+        for ev in [PvEventType::Get, PvEventType::Put] {
+            let p = of(2);
+            assign(&p, N, "xxx:n", true);
+            for index in 0..2 {
+                set_mask(&p, index, &[1]);
+            }
+            let req = pend(&p, ev, 0, N);
+            let done = during_wait(&p, ev, move |p, req| p.seq_req_handler(req, answer(ev)));
+            assert_eq!(ss(&p, 0).wait_complete(&req, 5.0), PvStat::Ok);
+            done.join().unwrap();
+            assert_eq!((woken(&p, 0), woken(&p, 1)), (false, true), "{ev:?}");
+            assert!(ss(&p, 0).ef_test(EfId(1)));
+
+            let req = pend(&p, ev, 0, N);
+            p.seq_req_handler(&req, answer(ev));
+            assert!(woken(&p, 0), "an ASYNC {ev:?}");
+        }
+    }
+}
+
+/// The monitor event of a SYNC put comes on its own beside the answer. It
+/// is no change to the state set that put while it brings back what that
+/// state set has.
+#[test]
+fn a_monitor_event_that_brings_a_sync_put_back_wakes_only_the_others() {
+    const PUT: PvEventType = PvEventType::Put;
+    let cases = [
+        ("the put's own", 7, 0, PUT, true, false),
+        ("another value", 8, 0, PUT, true, true),
+        ("another alarm", 7, 2, PUT, true, true),
+        ("a get's wait", 7, 0, PvEventType::Get, true, true),
+        ("an ASYNC put", 7, 0, PUT, false, true),
+    ];
+    for of in [safe, reentrant] {
+        for ch in [N, Q] {
+            for (what, value, severity, ev, awaited, want) in cases {
+                let p = of(2);
+                assign(&p, ch, "xxx:a", true);
+                let event = p.chans[ch.index()].def.event_num;
+                for index in 0..2 {
+                    set_mask(&p, index, &[1, 2, event]);
+                }
+                let var = p.ss[0].var.as_ref().unwrap_or(p.var());
+                if ch == N { &var.n } else { &var.q }.set(7);
+                let req = pend(&p, ev, 0, ch);
+                req.awaited.store(awaited, Ordering::Relaxed);
+                let stamp = WallTime::from_unix(7, 0);
+                let value = Snapshot::new(EpicsValue::Long(value), 0, severity, stamp);
+                let binding = p.dynamic.lock().dbch(ch).unwrap().binding;
+                let ev = PvEvent {
+                    value: Some(&value),
+                    ..answer(PvEventType::Monitor)
+                };
+                p.seq_mon_handler(ch, binding, ev);
+                assert_eq!((woken(&p, 0), woken(&p, 1)), (want, true), "{ch:?} {what}");
+            }
+        }
+    }
+}
+
 /// The ASYNC request a SYNC call waits for first is an event of its own,
 /// answered during the wait or after the call gave up.
 #[test]

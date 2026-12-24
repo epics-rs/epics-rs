@@ -125,8 +125,8 @@ pub struct MotorDeviceState {
 /// Every driver callback `dbProcess`es under `dbScanLock`: motordevCom's
 /// `motor_callback` on the medium callback band, as motordrvCom queues it
 /// (motordrvCom.cc:347, :471), devMotorAsyn's `statusCallback` and
-/// `asynCallback` on their controller's [`CallbackThread`] in the order the
-/// driver made them ([`Event`]). C runs those two on the driver's thread,
+/// `asynCallback` on their controller's `CallbackThread` in the order the
+/// driver made them (`Event`). C runs those two on the driver's thread,
 /// which holds the port: a record's holder that asks the port meanwhile
 /// (asynRecord.c:1249) deadlocks with it. The settle delay and a devMotorSim
 /// callback leave their state for the next pass and ask for one on the

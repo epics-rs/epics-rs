@@ -2874,8 +2874,8 @@ fn truncate_thread_name(name: &str) -> &str {
 /// C `epicsThreadOSD`'s `isSuspended` flag and its `suspendEvent`
 /// (`osdThread.c:179`, `:793-801`), as one cell instead of two.
 ///
-/// A thread is suspended *exactly while* it is blocked in
-/// [`suspend_self`]. The bit the `STATE` column prints, the bit
+/// A thread is suspended *exactly while* its [`SelfSuspension`] lives and
+/// nothing has resumed it. The bit the `STATE` column prints, the bit
 /// `epicsThreadResume` tests, and the condition the parked thread waits on
 /// are one `bool` under one mutex, so a `SUSPEND` row and a resume that
 /// refuses cannot disagree: there is no second flag to fall out of step.
@@ -2897,13 +2897,8 @@ impl Suspension {
         self.suspended.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// C `epicsThreadSuspendSelf` (`osdThread.c:785-795`): raise the flag,
-    /// then wait. C does the two under no lock and relies on its event
-    /// latching if a resume lands between them; holding the mutex across
-    /// both closes that window instead of depending on the latch.
-    fn suspend(&self) {
+    fn wait_resumed(&self) {
         let mut suspended = self.lock();
-        *suspended = true;
         while *suspended {
             suspended = self.cv.wait(suspended).unwrap_or_else(|e| e.into_inner());
         }
@@ -2949,12 +2944,44 @@ fn current_suspension() -> Arc<Suspension> {
 /// reason the state has a single writer: `epicsThreadShowAll` reports what
 /// this call is doing, it does not learn it from a flag someone else set.
 pub fn suspend_self() {
-    // C `epicsThreadSuspendSelf` reaches `createImplicit` for a thread with no
-    // row (`osdThread.c:790-793`), so parking always leaves something for
-    // `epicsThreadShowAll` to mark `SUSPEND` and for `epicsThreadResume` to
-    // name. Without it a thread could be suspended and unreachable.
-    thread_registry::register_current_implicit();
-    current_suspension().suspend();
+    SelfSuspension::begin().park();
+}
+
+/// [`suspend_self`] in two steps, for a thread others may resume before it
+/// can wait: a resume from [`Self::begin`] on ends the [`Self::park`], as the
+/// event C signals does (`osdThread.c:797-802`).
+#[must_use = "a thread marked suspended parks"]
+pub struct SelfSuspension {
+    cell: Arc<Suspension>,
+    /// Only the thread that began it parks.
+    _own_thread: std::marker::PhantomData<*const ()>,
+}
+
+impl SelfSuspension {
+    pub fn begin() -> Self {
+        // C `epicsThreadSuspendSelf` reaches `createImplicit` for a thread with
+        // no row (`osdThread.c:790-793`), so parking always leaves something
+        // for `epicsThreadShowAll` to mark `SUSPEND` and for
+        // `epicsThreadResume` to name. Without it a thread could be suspended
+        // and unreachable.
+        thread_registry::register_current_implicit();
+        let cell = current_suspension();
+        *cell.lock() = true;
+        Self {
+            cell,
+            _own_thread: std::marker::PhantomData,
+        }
+    }
+
+    pub fn park(self) {
+        self.cell.wait_resumed();
+    }
+}
+
+impl Drop for SelfSuspension {
+    fn drop(&mut self) {
+        *self.cell.lock() = false;
+    }
 }
 
 /// A thread that cannot proceed (C `cantProceed`, `cantProceed.c:54-72`), from
@@ -7019,6 +7046,25 @@ mod tests {
             THREAD_SHOW_HEADER,
             "            NAME       EPICS ID   PTHREAD ID   OSIPRI  OSSPRI  STATE"
         );
+    }
+
+    /// Boundary: resumed between the mark and the wait, and a mark given up
+    /// without one.
+    #[test]
+    fn a_resume_before_the_park_ends_it_and_a_dropped_mark_is_gone() {
+        std::thread::spawn(|| {
+            let _ = enter_ioc_thread(ThreadPriority::ScanLow);
+            let id = current_thread_id();
+            let suspension = SelfSuspension::begin();
+            assert!(resume_thread(id));
+            suspension.park();
+
+            drop(SelfSuspension::begin());
+            assert!(!thread_by_id(id).expect("row").is_suspended());
+            assert!(!resume_thread(id));
+        })
+        .join()
+        .expect("join");
     }
 
     /// The suspended state end to end, and the boundary a naive latch gets

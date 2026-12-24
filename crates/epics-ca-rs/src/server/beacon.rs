@@ -354,9 +354,15 @@ mod tests {
         });
     }
 
+    /// The beacons sent to `rx` before this call. macOS delivers on loopback
+    /// after the send returned, in order, so a datagram sent last ends them.
     fn queued(rx: &std::net::UdpSocket) -> usize {
-        rx.set_nonblocking(true).unwrap();
-        std::iter::from_fn(|| rx.recv(&mut [0u8; 64]).ok()).count()
+        rx.set_read_timeout(Some(fact_budget::FACT_BUDGET)).unwrap();
+        rx.send_to(b"end", rx.local_addr().unwrap()).unwrap();
+        let mut buf = [0u8; 64];
+        std::iter::from_fn(|| Some(rx.recv(&mut buf).unwrap()))
+            .take_while(|&n| n != b"end".len())
+            .count()
     }
 
     /// `online_notify.c:126-129`: a paused IOC sends no beacon, and the ramp

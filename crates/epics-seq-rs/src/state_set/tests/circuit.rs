@@ -2,6 +2,7 @@
 //! circuit delivered the answer (`pvCaGetHandler`, `pvCaMonitorHandler`: both
 //! on the circuit's thread as it reads).
 
+use std::ops::Range;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread::spawn;
@@ -190,8 +191,9 @@ impl Puts {
     const MOST: usize = 4_000_000;
 
     /// Fewer than follow one whose circuit drained: some 4096 of 24 bytes,
-    /// from C's 16 buffers of 16 KiB queued to its 22.
-    const DRAINED: usize = 4000;
+    /// from C's 16 buffers of 16 KiB queued to its 22. All 22, some 15,000
+    /// puts, are free where what was queued is thrown away.
+    const DRAINED: Range<usize> = 4000..15_000;
 
     fn make(&self, put: impl Fn() -> PvStat) -> PvStat {
         loop {
@@ -235,16 +237,17 @@ impl Puts {
     /// on with the room its circuit made and another waits: a kernel may
     /// enlarge its buffers at any time, for a peer that reads nothing too. A
     /// wait that anything else ends lets one put go.
-    fn still_waiting(&self, before: usize) {
+    fn still_waiting(&self, before: usize, done: &Receiver<PvStat>) {
         let more = self.waiting() - before;
-        assert!(more == 0 || more > Self::DRAINED, "{more} waited no longer");
+        let drained = more == 0 || Self::DRAINED.contains(&more);
+        assert!(drained, "{more} waited no longer");
+        assert_eq!(done.try_recv(), Err(TryRecvError::Empty), "it ended before");
     }
 
     /// Has the puts wait from `before` on to this `end`, and no longer: how
     /// the last one ended.
     fn last(&self, before: usize, done: &Receiver<PvStat>, end: impl FnOnce()) -> PvStat {
-        self.still_waiting(before);
-        assert_eq!(done.try_recv(), Err(TryRecvError::Empty), "it ended before");
+        self.still_waiting(before, done);
         end();
         self.ends.store(true, Ordering::SeqCst);
         done.recv_timeout(FACT_BUDGET).expect("the put still waits")
@@ -492,7 +495,7 @@ fn an_ioc_exit_waits_for_no_put() {
             tx.send(()).unwrap();
         });
         assert_eq!(hooks.recv_timeout(FACT_BUDGET), Ok(()));
-        puts.still_waiting(before);
+        puts.still_waiting(before, &done);
         done
     }) else {
         return;

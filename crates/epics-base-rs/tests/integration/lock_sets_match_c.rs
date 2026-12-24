@@ -440,13 +440,7 @@ async fn records_joined_at_runtime_are_locked_as_one_set() {
 /// A link field written while the database is still loading merges nothing:
 /// C reaches `dbLockSetMerge` only from `dbDbInitLink`/`dbDbAddLink`, and
 /// neither can run before `dbLockInitRecords` has given the records a
-/// `lockRecord` to merge.
-///
-/// It is the merge that must not happen, not the set: taking the write gate
-/// for a record with no set still mints one here, which is this port's
-/// deliberate deviation for a programmatic database (see `Registry::set_of`)
-/// and is why `dbLoadRecords` alone still shows C's 0/0 — the loader writes
-/// fields through the creation sink, not through the gate.
+/// `lockRecord` to merge. The put itself gives neither record a set.
 #[epics_macros_rs::epics_test]
 async fn a_link_written_before_ioc_init_merges_nothing() {
     use epics_base_rs::server::records::calc::CalcRecord;
@@ -461,12 +455,7 @@ async fn a_link_written_before_ioc_init_merges_nothing() {
         .await
         .unwrap();
 
-    assert_eq!(partition(&db).1, 0, "no merge means nothing freed");
-    assert_ne!(
-        db.lock_set_of("L:A").map(|s| s.id),
-        db.lock_set_of("L:B").map(|s| s.id),
-        "the link text is there but the graph is not built yet"
-    );
+    assert_eq!(partition(&db), (vec![], 0));
 
     db.ioc_init().await;
     assert_eq!(
@@ -632,13 +621,9 @@ async fn an_instance_gate_follows_the_record_through_a_relink() {
     }
 }
 
-/// The other half of the same invariant: whichever path mints the record's
-/// cell, the other must find it rather than create a second set.
-///
-/// Both orders, because the two paths mint through different entry points —
-/// `lock_instance` attaches to the record, `lock_record` only touches the
-/// registry — and a cell created by one and missed by the other would let two
-/// gates on ONE record run at once.
+/// The other half of the same invariant: `lock_instance` finds the set in the
+/// record and `lock_record` in the registry, and two different ones would let
+/// two gates on ONE record run at once.
 #[epics_macros_rs::epics_test]
 async fn a_name_gate_and_an_instance_gate_name_one_set_in_either_order() {
     let db = ioc(RELINK_DB).await;

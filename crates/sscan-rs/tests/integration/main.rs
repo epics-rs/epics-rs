@@ -2,7 +2,9 @@
 //! one binary: test `t` of the former binary `X` is `X::t` here, and
 //! `binary(integration) & test(/^X::/)` selects what `X` ran.
 
+mod a_records_links_are_called_in_their_circuits_order;
 mod align_parms;
+mod dyn_links_of_a_served_database;
 mod rec_dyn_link;
 mod record_seam_gate;
 mod save_data_init_prints_follow_the_redirect;

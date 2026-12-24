@@ -275,11 +275,9 @@ impl PvaLinkResolver {
 
     /// Attach the database handle the B3 scan-on-update pass
     /// uses to process owning records. Called by
-    /// [`install_pvalink_resolver`]. From here a channel's monitor waits for
-    /// the database's [`LinkSet::ioc_built`].
+    /// [`install_pvalink_resolver`].
     pub fn attach_database(&self, db: PvDatabase) {
         *self.db.write() = Some(db);
-        self.registry.serve_ioc();
     }
 
     /// Master enable / disable. When disabled, the link set
@@ -1264,6 +1262,10 @@ impl LinkSet for PvaLinkResolver {
         self.detach(&HeldLink::new(&holder.into(), link), &cfg);
     }
 
+    fn ioc_building(&self) {
+        self.registry.ioc_building();
+    }
+
     /// pvxs `linkGlobal_t::init` (`pvxs/ioc/pvalink.cpp:66-77`).
     fn ioc_built(&self) {
         self.registry.ioc_built(&self.reactor);
@@ -1850,18 +1852,18 @@ mod tests {
     #[epics_base_rs::epics_test]
     async fn an_open_before_the_ioc_is_built_holds_its_monitor() {
         let resolver = PvaLinkResolver::new(crate::test_reactor());
-        resolver.attach_database(PvDatabase::new());
+        LinkSet::ioc_building(&resolver);
         let link = resolver.open("ZZ:BUILT:PVXR").await.unwrap();
         assert!(!link.monitor_started());
         LinkSet::ioc_built(&resolver);
         crate::pvalink::registry::until_monitor_started(&link).await;
     }
 
-    /// A resolver attached to no database serves no IOC, so its open starts
-    /// the channel's monitor at once.
+    /// Outside a build an open starts the channel's monitor at once.
     #[epics_base_rs::epics_test]
-    async fn an_open_of_a_resolver_with_no_database_starts_its_monitor() {
+    async fn an_open_outside_a_build_starts_its_monitor() {
         let resolver = PvaLinkResolver::new(crate::test_reactor());
+        resolver.attach_database(PvDatabase::new());
         let link = resolver.open("ZZ:BUILT:FREE").await.unwrap();
         assert!(link.monitor_started());
     }
@@ -1922,6 +1924,7 @@ mod tests {
     ) -> (PvaLinkResolver, Arc<PvaLink>) {
         let resolver = PvaLinkResolver::new(crate::test_reactor());
         resolver.attach_database(PvDatabase::new());
+        LinkSet::ioc_building(&resolver);
         let cfg = resolver.out_cfg_for(link_text(name).unwrap());
         let link = Arc::new(PvaLink::held((*cfg).clone(), client));
         resolver.registry.insert_for_test(&cfg, link.clone());
@@ -2920,9 +2923,6 @@ record(sseq, "OT:S") { field(DO1, "7.5") field(LNK1, {pva:{pv:"OT:S:NUM"}})
         .await
         .unwrap();
         let dest = db.get_record("DEST").unwrap();
-        // Off the bootstrap set onto its own, as `iocInit` leaves it, so
-        // every hold below is of the one set.
-        drop(db.lock_records(["DEST"]));
 
         let mut fanout = ScanFanout::default();
         fanout.records.push(ScanTarget {

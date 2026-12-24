@@ -108,9 +108,12 @@ Command lines
 - Database: `IocBuilder::build` opens every link, as `iocInit` does. A link set registered after it no longer serves a link the build refused: give it to `register_link_type`. `PvDatabase::initialize_link_locality` opens only links no build opened.
 - Database: `ProcessCompletion::Async` holds a `PutCallback`, awaited as the receiver was; `DeferredNotify` and `DeferredNotifyPut` hold `notify` in place of `completion`. `PvDatabase::cancel_unanswerable_notify` is removed: dropping the `PutCallback` cancels the put, also one from `put_record_field_from_ca` that waits in a record's queue. A caller that does not wait uses `put_record_field_from_ca_no_notify`.
 - Database: `ProcessAction` gains `WriteDbLinkCallback` and `WriteDbLinkByTarget`, and `PutAdmission` gains `Opening`. `CaLinkGet::string` returns a `LinkString`, the text with the alarm and time of its update, and `LinkEventStore::note_string` takes one.
+- Database: `InProcessEvents::network_callback` and `NetworkCalls` replace `subscribe_network`, `subscribe_network_ordered`, `subscribe_network_connection` and `NetworkValues`. `InProcessChannel::subscribe` hands its callback a `CaResult<Snapshot>`: an error is an event whose value could not be read.
+- seq: a request of the `pv` module that would have to wait for its server is refused in a task of a current-thread runtime or on a background worker: use a multi-thread runtime or a thread of your own.
 - Database: `connected` is a method of the trait `ClientChannel`, not of `dyn ClientChannel`: import the trait to call it.
 - Records: the `calc` and `ocal` of `CalcRecord`, `CalcoutRecord`, `ScalcoutRecord` and `AcalcoutRecord`, `SwaitRecord::calc` and `TransformRecord::calcs` are a `PvString`, not a `String`.
 - Database: `ProcessAction` also gains `DbPutFields`.
+- Database: `ProcessAction::WriteDbLinkOrReturn` has no `pact` and `ReturnPact` is gone: a refused write always ends the cycle.
 - Database: `ioc_app::take_group_load_requests` returns `GroupFile`s, each the request with its opened file; `GroupFile::read` gives the text.
 - Access security: `InpEvent` gains `Pva { reading, number }`.
 - Access security: `AccessRule::method` and `authority` are a `CredentialClause`, and `inp_link_target` is removed.
@@ -131,7 +134,7 @@ Command lines
 - QSRV: `GroupMonitor::poll` returns `None` and ends the monitor when its client may no longer read a member.
 - pvalink: `PvaLink`'s writes, `PvaLinkRegistry::attach_link` and `detach_link`, and `PvaLink::scan_forward` take the `LinkSerial` of the link that asks, `put_out_*` its `LinkRef`; `ChannelLink` gains `link`, `PvaLinkError` gains `Removed`.
 - pvalink: `PvaLinkResolver::open_link_for_record`, `open_json_link_for_record`, `open_out_link` and `open_json_out_link` take the `LinkRef` of the link they attach.
-- pvalink: PVA links start to receive when the IOC is built. For a `PvDatabase` that neither `IocBuilder` nor `IocApplication` built, call `LinkSet::ioc_built` on the resolver `install_pvalink_resolver` returns.
+- pvalink: PVA links start to receive when the IOC is built.
 - saveData: the texts of `save_data::mda`, and what `ReqFile::read_mac_id` and `read_string` return, are `PvString`. `ReqFile::open`, `mda::file_status` and `task::save_data_init` take `impl AsRef<[u8]>`; no macros are an empty text for `ReqFile::open`.
 - saveData: `mda::Scan`, `Positioner`, `Detector` and `Trigger` gain fields. `Scan::first_scan`, `truncate_message` and `write_scan_rec_in_progress` are removed: call `mda::begin` and `mda::write_headers` in place of the last.
 - autosave: `AutosaveStartupConfig::save_file_path` and `status_prefix` are removed: use `set_save_file_path` and `set_status_prefix` of its `settings`. `SaveEntry::array_fprintfs` is removed: leave the field out. `save_file::save_text` is removed: `value_to_save_str` returns its text.
@@ -233,7 +236,15 @@ Command lines
 - mqtt: a session that ends on a DISCONNECT of the broker or an error of the protocol prints its cause before `Connection lost`. An IPv6 address without a port, such as `mqtt://[::1]`, is taken whole.
 - seq: `seqChanShow` prints unsigned and long variables; it left the value out.
 - seq: `pvPut` and `pvGet` with SYNC or ASYNC return an error at once when the request is refused, for want of access or for too many elements; the program waited for an answer that never came.
+- seq: a slow or stuck CA server no longer holds up a program's requests to other servers, and what waits for it is bounded: `pvPut` waits, as in C, until the circuit drains or is given up.
+- seq: a program whose monitor is denied READ, or whose field cannot be read as the variable's type, starts and is woken by the error event, as in C; the error is logged once when it begins.
+- motor: a soft motor whose `DINP` and `RINP` are on another IOC ends at the last position that IOC sent. It could hear that the move was done before that position came, and kept the old one in `VAL`.
 - optics: `hrCtl` and `orient` no longer stay Busy for good when a motor's answer comes late or the IOC refuses to move it. A refused motor raises the alert and sets the mode to Manual.
+- optics: a table record whose motors are on another IOC checks their limits also at the first move after a start or an outage; it moved past them.
+- optics: a table takes commands again after a motor refused to take its own speed back; it ignored every one until a restart, and a put-callback never ended. The alarm stays, a message names the links, and the next move that can puts the speed back.
+- optics: a table moves a motor whose speed cannot be read at the speed the motor has, with a message that names the link; it wrote 0 into the speeds of that motor and of those after it and left it there.
+- optics: a table whose motors were moved by hand to `AY` = 90 reads back numbers; it read NaN for some of them.
+- sscan: a put-callback on a scanparm record ends also when the last of its links refuses the value; it waited for good.
 - CA gateway: puts accepted before a stop reach the upstream and the put log, and `--putlog-all` logs refused puts too, as DENIED. A slow name service or a reload no longer holds clients.
 - CA gateway: a flood of searches for unknown names no longer grows it without limit (18 GB in a minute); at most 32,768 lookups, 32,768 missed names and 100,000 names no client uses are kept, and a search past that is answered when it is asked again.
 - CA gateway: without the cache, changed units, limits and state strings upstream reach every client. A real of precision 0 and a number without a state name are shown as the IOC shows them.
@@ -274,6 +285,8 @@ Command lines
 - pvalink: an array written right after a start or a restart arrives whole, where its first element did, and a long string is no longer lost. The same holds for CA links.
 - CA and PVA links: an output link no longer loses its first write when the IOC starts or the target's IOC restarts. A record's links are opened, and searched again after a loss, in the order C's `iocInit` adds them. Above 2,000 PVA links lost at once some writes can still be lost, as with pvxs.
 - CA links: the first value of a `CP` or `CPP` link waits until the links opened with it are connected, 1 s at most, so that a record it processes no longer loses its write. With a PV in the database that no IOC serves, first values come about 0.2 s later than in 0.38.2.
+- CA links: the updates of one server reach the records in the order it sent them. After its restart a `CP` link could process its record while another input from it still held the old value, without an alarm.
+- CA links: after a reconnect a link's value is invalid until the first new one has come, as in C; the one from before the outage was read as good.
 - Database: a record's links are opened, checked and removed as in C when their text changes, calc's inputs included. `transform` sees a value that its own outputs write back: optics' `2slit.db` did not move its blades after a size put. A database with such a loop may show other values at start than under 0.38.2, as C does: in optics' `SGM.db`, the wavelength and the grating angle are no longer 0.
 - Database: puts through CA links go out in the order the records made them, as in C; a setpoint and a start command to two records could arrive the other way round. A put to a record of the same IOC holds back the puts through CA links behind it while that record is busy or processes, as in C, but not while the record waits for its device.
 - Database: a `CP` link whose source changes faster than its record, with the records behind it, can process is served, and does not hold up the IOC's other link puts; 0.38.2 hardly served it.
@@ -292,7 +305,9 @@ Command lines
 - Database: a chain stopped at a breakpoint goes on with its records locked although a link was changed meanwhile, and a put to one of its records is processed when it goes on; it never was, and a put-callback was never answered.
 - Database: `dbc`, or removing the last breakpoint, right as a record stops at a breakpoint is no longer lost.
 - Events posted faster than their records process no longer take memory without limit: beyond the callback queue of a `PRIO` they are dropped with a message, as in C.
+- Database: `iocInit` no longer hangs for good when a driver or a callback processes a record with links while it runs.
 - A driver that interrupts as fast as its records process no longer stops all other records of that `PRIO`. The same holds for links, swait, sscan, scaler and the puts of sequencer programs.
+- IOC with `callbackParallelThreads` of 3 or more, on RTEMS too: a record's processing, or another callback, requested as one thread of its priority woke for an earlier one, could wait without end beside an idle thread while the others were held up. With one thread per priority, the default, or with two it does not happen; 0.38.2 has the fault.
 - iocsh: `callbackSetQueueSize`, `callbackParallelThreads` and `scanOnceSetQueueSize` take effect after a motor or Modbus port in `st.cmd` too; the first two were refused there and the third did nothing.
 - Database: a `TSEL` that names a record's `.TIME` through a CA link (a record on another IOC, or `CA`, `CP` or `CPP`) takes that record's time, and one that names a simple PV of the same IOC takes that PV's; neither ever did.
 - Database: a CHAR or UCHAR read through a CA link is signed, as in C: 200 reads as -56, where 0.38.2 read 200. Clients such as caget-rs and the gateway read it as before.
@@ -306,6 +321,7 @@ Command lines
 - iocsh: `epicsEnvSet` with an empty name, or one with `=`, prints an error as in C and the script goes on; it ended the IOC. `iocshRun` uses its macros. ^C and ^\ while `system` runs a command end that command and not the IOC. On Windows, quotes in the line reach the command: `system 'dir "C:\Program Files"'`.
 - Sequencer programs and `DbChannel`: `get_i16` of a wider integer keeps its low 16 bits, as in C; 70000 and a USHORT of 0x8001 both gave 32767.
 - caputlog-rs and libcom: put log lines keep their order when the log is started anew, and a `scanOnce` request made while the worker stops is no longer lost.
+- libcom on Windows (MSVC), where a panic in a destructor during an unwind ends the process at once: the panic hook waits up to 5 s for errlog to write the lines of both panics; they could be lost. Two such panics on errlog's own thread, in a listener, still are.
 - Tools: camonitor-rs prints a PV's lines in order (tokio backend); a closed stdout ends a tool without a panic; values that are not UTF-8, hexadecimal indexes and rounded times print as in C. `softioc-rs -d=x.db` means what it does in C.
 - procserv-rs: `--oneshot`, `^T` and the hold-off follow one rule; a child has 0.5 s to act on `--killsig` before SIGKILL; `unix:` socket permissions are as in C; the TCP port is free after a restart although a grandchild lives; a terminal that does not read no longer stops the child's output; SIGHUP reopens the log file; the pid file is written once signals are handled.
 - ad-plugins: SWMR frames go to the dataset their `destination` names.
@@ -374,6 +390,9 @@ Command lines
 - An IOC adding a record while it runs no longer hangs.
 - A record disabled while its delay (`ODLY`, `SDLY`, sseq's `DLYn`) or its asynchronous read runs sends its outputs and can be processed again; it stayed active until a restart.
 - A swait with an output whose `FLNK` names itself processes once; it ran without end.
+- swait: an "I/O Intr" record no longer writes its output for the first values its inputs get at the start of the IOC, as in C; it wrote a value made of the database file's, before autosave had restored them. With `OOPT` "On Change" the first write then comes when `VAL` changes.
+- swait and sscan: their links are connected once the IOC runs, as in C, no longer during `iocInit` or a pause. `iocInit` and `iocRun` return with the links to records of the same IOC connected, after 1 s at the latest.
+- swait and sscan: a link to a PV of another IOC connects also when the program installs its CA client after it built the database; it stayed dead until a restart.
 - transform, dfanout, aSub, seq, scaler and scanparm take each output link and its value when that output is put, so an output changed by the one before it goes where C sends it.
 - scalcout, acalcout, busy and fanout set TIME after their outputs, and swait's output delay no longer clears its alarm; the inputs of a cycle are read once, before its delay, so what is sent after `ODLY` is of the values before it.
 - calcout: `ODLY` with "Async Soft Channel" writes OUT; scalcout and acalcout finish `WAIT`. epid waits until a `TRIG` on another IOC, over CA or PVA, has completed; it computed on the value read before.

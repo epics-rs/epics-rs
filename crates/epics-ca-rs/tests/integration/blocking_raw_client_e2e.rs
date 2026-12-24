@@ -627,6 +627,14 @@ fn cas_lines_for(peer: impl Fn() -> SocketAddr, send: impl FnOnce()) -> Vec<Stri
         .collect()
 }
 
+/// The circuit still answers. The refusal before it is then logged too: its
+/// reply alone can overtake the lines, because the event thread sends what is
+/// staged when it goes to wait.
+fn expect_kept(c: &mut Circuit) {
+    c.send(&CaHeader::new(CA_PROTO_ECHO).to_bytes());
+    c.expect(CA_PROTO_ECHO, "the ECHO behind the refusal");
+}
+
 /// A peer that sends anything before its VERSION is a pre-4 client: RSRV
 /// answers `ECA_DEFUNCT`, logs the header and keeps the circuit
 /// (camessage.c:2491-2508). Lines are softIoc 8f5015b66's for this frame.
@@ -651,6 +659,10 @@ fn a_frame_before_version_prints_log_header_and_keeps_the_circuit() {
             h.available = 0x88;
             c.send(&h.to_bytes());
             assert_eq!(c.expect_error("the gate answers"), ECA_DEFUNCT);
+            let mut version = CaHeader::new(CA_PROTO_VERSION);
+            version.count = CA_MINOR_VERSION;
+            c.send(&version.to_bytes());
+            expect_kept(&mut c);
         },
     );
     assert_eq!(
@@ -691,6 +703,8 @@ fn a_body_past_the_ceiling_prints_log_header_and_keeps_the_circuit() {
             w.extend_from_slice(&[0; 64]);
             c.send(&w);
             assert_eq!(c.expect_error("the gate answers"), ECA_TOLARGE);
+            c.send(&vec![0; 0x0200_0000 - 64]);
+            expect_kept(&mut c);
         },
     );
     assert_eq!(

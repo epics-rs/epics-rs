@@ -1547,6 +1547,10 @@ impl Parking {
 
     /// Wake every parked worker — the shutdown path, where each has to re-test
     /// its own exit condition.
+    ///
+    /// Upward, as every claim goes: `wake` wipes a claim on a worker leaving
+    /// its park, and the claimed request is still found only because the
+    /// workers above are woken after that.
     pub(super) fn wake_all(&self) {
         for slot in self.slots.iter() {
             slot.wake();

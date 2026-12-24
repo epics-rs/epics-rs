@@ -166,6 +166,14 @@ fn fixed() -> Vec<(&'static str, String)> {
             "s\t%#.2/(a)(b?)/X/\t61616161\t1",
             pseudo("X", "n=0 cursor=1", "aaXa"),
         ),
+        // RegexpConverter.cc:239-258 scans what \U put in from its second
+        // byte on, so the & of the match is replaced by the match; \u of an
+        // empty group changes the byte behind it.
+        ("p\t%#/(a&)/\\x1bU1/\t6126", pseudo("\x1bU1", "ok=1", "A&")),
+        (
+            "p\t%#/(x?)b/\\x1bu1z/\t616263",
+            pseudo("\x1bu1z", "ok=1", "azc"),
+        ),
     ]
 }
 
@@ -275,4 +283,31 @@ fn regexp_subst_prec_counts_matches() {
 fn regexp_subst_prec_without_plus_replaces_that_match() {
     let line = run("p\t%#.3/a/X/\t613161326133", true);
     assert_eq!(line, pseudo("X", "ok=1", "a1a2X3"));
+}
+
+/// A match put into the substitution is data, whatever put it there.
+#[test]
+fn regexp_subst_reads_no_pattern_in_what_it_put_in() {
+    for (format, subst, input, output) in [
+        (r"%#/.+/\x1bU&/", "\x1bU&", "r&d", "R&D"),
+        (r"%#/.+/\x1bL&/", "\x1bL&", "R&D", "r&d"),
+        (r"%#/.+/\x1bu&/", "\x1bu&", "r&d", "R&d"),
+        (r"%#/.+/\x1bl&/", "\x1bl&", "R&D", "r&D"),
+        (r"%#/<(.*)>/\x1bU1/", "\x1bU1", "<a&b>", "A&B"),
+        (r"%#/<(.*)>/\x1bU1x/", "\x1bU1x", "<>", "x"),
+        (r"%#/<(.*)>/\x1bu1x/", "\x1bu1x", "<>", "x"),
+        (r"%#/<(.*)>/\x1bl1X/", "\x1bl1X", "<>", "X"),
+        (r"%#/<(.*)>/\x1bU1&/", "\x1bU1&", "<a>", "A<a>"),
+        (r"%#/.+/\x1bU&/", "\x1bU&", "a\x1bU&b", "A\x1bU&B"),
+        (r"%#/.+/&/", "&", "a\x1bU&b", "a\x1bU&b"),
+        (
+            r"%#/(.+)/\x1b\x01/",
+            "\x1b\x01",
+            "a\x1b\x01&b",
+            "a\x1b\x01&b",
+        ),
+    ] {
+        let line = run(&format!("p\t{format}\t{}", hex(input.as_bytes())), true);
+        assert_eq!(line, pseudo(subst, "ok=1", output), "{format} {input:?}");
+    }
 }

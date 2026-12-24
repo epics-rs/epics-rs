@@ -386,16 +386,19 @@ fn regsubst(fmt: &StreamFormat, buffer: &mut StreamBuffer, start: usize) {
                         }
                         let br = br as usize * 2;
                         let rl = ovector[br + 1] - ovector[br];
-                        s.replace(ri, 3, group(buffer, at, ovector[br], rl));
-                        // The inserted group is scanned on from its second
-                        // byte, as in C.
+                        let mut inserted = group(buffer, at, ovector[br], rl).to_vec();
+                        let first = inserted.len().min(1);
                         match ch {
-                            b'u' => upper(&mut s, ri),
-                            b'l' => lower(&mut s, ri),
-                            b'U' => (0..rl as isize).for_each(|i| upper(&mut s, ri + i)),
-                            b'L' => (0..rl as isize).for_each(|i| lower(&mut s, ri + i)),
+                            b'u' => inserted[..first].make_ascii_uppercase(),
+                            b'l' => inserted[..first].make_ascii_lowercase(),
+                            b'U' => inserted.make_ascii_uppercase(),
+                            b'L' => inserted.make_ascii_lowercase(),
                             _ => {}
                         }
+                        s.replace(ri, 3, &inserted);
+                        // C scans what it put in again, from its second
+                        // byte on, and takes a & or \1 in it as a pattern.
+                        r += rl - 1;
                     } else if ch != 0 && (ch as i32) < rc {
                         // escaped 1 - 9 : replace with subexpr
                         debug!(format!("found escaped \\{ch}\n"));
@@ -450,22 +453,6 @@ fn regsubst(fmt: &StreamFormat, buffer: &mut StreamBuffer, start: usize) {
         n += 1;
     }
     debug!(b"pcre_exec converted string: ", buffer.expand(), b"\n");
-}
-
-/// `if (islower(s[i])) s[i] = toupper(s[i])`, in the C locale.
-fn upper(s: &mut StreamBuffer, i: isize) {
-    let c = s.get(i);
-    if c.is_ascii_lowercase() {
-        s.set_byte(i, c.to_ascii_uppercase());
-    }
-}
-
-/// `if (isupper(s[i])) s[i] = tolower(s[i])`, in the C locale.
-fn lower(s: &mut StreamBuffer, i: isize) {
-    let c = s.get(i);
-    if c.is_ascii_uppercase() {
-        s.set_byte(i, c.to_ascii_lowercase());
-    }
 }
 
 /// `RegisterConverter (RegexpConverter, "/")`

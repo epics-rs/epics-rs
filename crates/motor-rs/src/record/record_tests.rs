@@ -14018,6 +14018,7 @@ fn test_put_during_jog_stops_the_jog() {
 fn test_put_during_queued_jog_cancels_it() {
     let mut rec = moving_to_50(0);
     rec.put_field("DHLM", EpicsValue::Double(1000.0)).unwrap();
+    rec.put_field("HLM", EpicsValue::Double(1000.0)).unwrap();
     queue_jog_behind_pause_stop(&mut rec);
     rec.pos.val = 20.0;
     rec.pos.dval = 20.0;
@@ -14224,6 +14225,7 @@ fn queue_jog_behind_pause_stop(rec: &mut MotorRecord) -> ProcessEffects {
 fn test_released_queued_jog_still_corrects_backlash() {
     let mut rec = moving_to_50(0);
     rec.put_field("DHLM", EpicsValue::Double(1000.0)).unwrap();
+    rec.put_field("HLM", EpicsValue::Double(1000.0)).unwrap();
     rec.retry.bdst = 2.0;
     queue_jog_behind_pause_stop(&mut rec);
     rec.put_field("JOGF", EpicsValue::Short(0)).unwrap();

@@ -622,26 +622,6 @@ impl MotorRecord {
     /// Start the jog latent_jog_request found, or refuse it at a soft limit
     /// (C 2084-2145).
     fn start_jog(&mut self, forward: bool, effects: &mut ProcessEffects) {
-        // C 2106-2115: the dispatch consumes MIP_JOG_REQ wholesale (mip =
-        // MIP_JOGF/JOGR) and, while the axis still moves, ORs in MIP_STOP
-        // and only stops it. Nothing re-fires the jog at the stop
-        // completion (postProcess re-fires only a home). The gate is
-        // MOVN alone, as in start_home.
-        if self.stat.movn != 0 {
-            self.send_stop(End::Button, effects);
-            self.stat.mip = if forward {
-                MipFlags::JOGF
-            } else {
-                MipFlags::JOGR
-            } | MipFlags::STOP;
-            self.mark(m::MIP);
-            // C 2110: pp = TRUE — the stop completion post-processes
-            // (VAL/DVAL <- readback).
-            self.internal.pp = 1;
-            self.internal.backlash_pending = false;
-            return;
-        }
-
         // C: 9e5b5432 PR #99 — refuse a jog command that would push past a
         // soft limit further. Without this the record stays in MIP=JOG_REQ
         // and the button must be released manually. The opposite direction
@@ -666,6 +646,31 @@ impl MotorRecord {
             self.stat.mip.remove(MipFlags::JOG_REQ);
             self.limits.lvio = 1;
             self.mark(m::LVIO);
+            // Go put JOG_REQ over the MIP of a stop under way, whose end goes on
+            // to the paused target.
+            if !self.at_rest() {
+                self.leave_standing();
+            }
+            return;
+        }
+
+        // C 2106-2115: the dispatch consumes MIP_JOG_REQ wholesale (mip =
+        // MIP_JOGF/JOGR) and, while the axis still moves, ORs in MIP_STOP
+        // and only stops it. Nothing re-fires the jog at the stop
+        // completion (postProcess re-fires only a home). The gate is
+        // MOVN alone, as in start_home.
+        if self.stat.movn != 0 {
+            self.send_stop(End::Button, effects);
+            self.stat.mip = if forward {
+                MipFlags::JOGF
+            } else {
+                MipFlags::JOGR
+            } | MipFlags::STOP;
+            self.mark(m::MIP);
+            // C 2110: pp = TRUE — the stop completion post-processes
+            // (VAL/DVAL <- readback).
+            self.internal.pp = 1;
+            self.internal.backlash_pending = false;
             return;
         }
 

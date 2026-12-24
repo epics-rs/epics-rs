@@ -6541,3 +6541,27 @@ fn a_user_position_put_at_rest_is_done_at_once() {
         (MipFlags::empty(), 1, 7.0)
     );
 }
+
+/// C 2091-2104 ahead of 2106: the jog is refused, the motion goes on.
+#[test]
+fn a_jog_past_the_limit_leaves_the_paused_target_to_go_on_to() {
+    for (jog, sign) in [("JOGF", 1.0), ("JOGR", -1.0)] {
+        let mut axis = Axis::new();
+        axis.write("DHLM", 5.5);
+        axis.write("DLLM", -5.5);
+        axis.pass();
+        axis.stopped(0.0);
+        axis.write("VAL", 5.0 * sign);
+        assert_eq!(axis.pass(), [Move(5.0 * sign)]);
+        assert_eq!(axis.moving(4.6 * sign), []);
+        axis.set("SPMG", PAUSE);
+        assert_eq!(axis.pass(), [Stop]);
+        axis.set(jog, 1);
+        assert_eq!(axis.pass(), []);
+        axis.set("SPMG", GO);
+        assert_eq!(axis.pass(), [], "{jog}");
+        assert_eq!(axis.rec.get_field(jog), Some(EpicsValue::Short(0)));
+        assert_eq!((axis.rec.limits.lvio, axis.rec.stat.dmov), (1, 0), "{jog}");
+        assert_eq!(axis.stopped(4.8 * sign), [Move(5.0 * sign)], "{jog}");
+    }
+}

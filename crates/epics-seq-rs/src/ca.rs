@@ -763,28 +763,36 @@ mod tests {
 
     #[test]
     fn a_disconnect_ends_the_requests_no_answer_comes_to() {
-        let p = prog(false);
-        conn(&p, Some(1));
-        p.ready.wait_timeout(0.0);
-        for ss in &p.ss {
-            *ss.get_req[0].lock() = ReqState::Orphaned(req());
-            *ss.put_req[0].lock() = ReqState::Pending(req());
+        for put_orphaned in [false, true] {
+            let p = prog(false);
+            conn(&p, Some(1));
+            p.ready.wait_timeout(0.0);
+            let slots = |ss: usize| {
+                let (get, put) = (&p.ss[ss].get_req[0], &p.ss[ss].put_req[0]);
+                if put_orphaned { (put, get) } else { (get, put) }
+            };
+            for ss in 0..p.ss.len() {
+                let (orphaned, pending) = slots(ss);
+                *orphaned.lock() = ReqState::Orphaned(req());
+                *pending.lock() = ReqState::Pending(req());
+            }
+            conn(&p, None);
+            assert_eq!(counts(&p), (0, 0));
+            for ss in 0..p.ss.len() {
+                let (orphaned, pending) = slots(ss);
+                assert!(matches!(
+                    *orphaned.lock(),
+                    ReqState::Replaced(PvStat::Disconn)
+                ));
+                assert!(
+                    matches!(*pending.lock(), ReqState::Pending(_)),
+                    "its own circuit's to answer"
+                );
+                assert!(p.ss[ss].sync_sem.wait_timeout(0.0));
+            }
+            conn(&p, None);
+            assert_eq!(counts(&p), (0, 0), "a second disconnect changes nothing");
         }
-        conn(&p, None);
-        assert_eq!(counts(&p), (0, 0));
-        for ss in &p.ss {
-            assert!(matches!(
-                *ss.get_req[0].lock(),
-                ReqState::Replaced(PvStat::Disconn)
-            ));
-            assert!(
-                matches!(*ss.put_req[0].lock(), ReqState::Pending(_)),
-                "its own circuit's to answer"
-            );
-            assert!(ss.sync_sem.wait_timeout(0.0));
-        }
-        conn(&p, None);
-        assert_eq!(counts(&p), (0, 0), "a second disconnect changes nothing");
     }
 
     #[test]

@@ -35,11 +35,11 @@
 use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use epics_libcom_rs::cfmt::CFloat;
-use parking_lot::{Condvar, Mutex, ReentrantMutex, ReentrantMutexGuard};
+use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 
 use crate::buffer::StreamBuffer;
 use crate::bus::{self, BusInterface, ClientBus, ReadInput, Released, StreamIoStatus};
@@ -193,6 +193,10 @@ pub trait StreamCoreHooks: Send + Sized + 'static {
     /// The rest of a matchValue that ended in [`ValueMatch::Put`], given the
     /// put's `status` ([`Entry::LinkPut`]): whether the value matched.
     fn link_put_done(&self, core: &StreamCore<Self>, put: Self::LinkPut, status: i32) -> bool;
+    /// `entry` came while the run is suspended at a put: to run after its
+    /// [`Entry::LinkPut`], each once and in order, holding what an entry
+    /// holds. The core is locked.
+    fn put_off(&self, entry: bus::DriverCallback);
     /// `execute`: start the `exec` command in `core.output_line`. The
     /// default is C's: not supported.
     fn execute(&self, core: &StreamCore<Self>) -> bool {
@@ -237,6 +241,9 @@ pub struct StreamCoreLock<H: StreamCoreHooks> {
     me: Weak<Self>,
     core: ReentrantMutex<StreamCore<H>>,
     gate: Option<EntryGate<H>>,
+    driver_gate: Option<Arc<dyn DriverGate>>,
+    /// The core's, for a driver's thread, which does not wait for the core.
+    in_terminator_defined: Arc<AtomicBool>,
     owner: Arc<RunOwner>,
 }
 
@@ -265,14 +272,10 @@ pub enum Entry<'a> {
 pub struct RunId(Option<NonZeroU64>);
 
 /// The run the entries made now belong to, which the core sets under its
-/// lock and an entry reads outside it, and the suspensions it ended, which
-/// an entry waits on outside it.
+/// lock and an entry reads outside it.
 #[derive(Default)]
 struct RunOwner {
     run: AtomicU64,
-    /// [`RunState::Suspended`]s ended so far.
-    resumes: Mutex<u64>,
-    resumed: Condvar,
 }
 
 impl RunOwner {
@@ -289,39 +292,7 @@ impl RunOwner {
     fn has_ended(&self, run: RunId) -> bool {
         run.0.is_some() && run != self.now()
     }
-
-    /// The suspension in progress, read under the core's lock.
-    fn suspension(&self) -> Resume {
-        Resume(*self.resumes.lock())
-    }
-
-    fn end_suspension(&self) {
-        *self.resumes.lock() += 1;
-        self.resumed.notify_all();
-    }
-
-    /// Until `suspension` has ended.
-    fn wait(&self, suspension: Resume) {
-        let mut resumes = self.resumes.lock();
-        while *resumes == suspension.0 {
-            self.resumed.wait(&mut resumes);
-        }
-    }
 }
-
-/// [`StreamCoreLock::dispatch`]'s answer.
-#[must_use]
-pub enum Dispatch {
-    /// The entry ran, or was dropped: what the bus is answered.
-    Done(isize),
-    /// The run is suspended at a put ([`ValueMatch::Put`]), which C makes
-    /// holding the core: the entry goes in once that is over, the gate
-    /// holding nothing until then.
-    Wait(Resume),
-}
-
-/// The suspension a [`Dispatch::Wait`] waits out.
-pub struct Resume(u64);
 
 /// Where the run stands between entries.
 enum RunState<P> {
@@ -350,12 +321,25 @@ enum MatchCaller {
     /// terminator.
     Read {
         status: StreamIoStatus,
+        /// What it was as the input came.
+        arrived: StreamIoStatus,
         line: usize,
         command_start: usize,
     },
     /// finishProtocol, reparsing the input for a `@mismatch` handler that
     /// starts with `in`.
     Reparse,
+}
+
+/// What an input came to.
+enum Taken {
+    Done,
+    /// It is incomplete: the number of bytes to read additionally, -1 when
+    /// not known.
+    More(isize),
+    /// Its `in` starts over: C calls evalIn() there, inside the readCallback()
+    /// evalIn() itself calls, once more for each line that does not match.
+    Restart,
 }
 
 /// What a matchInput came to.
@@ -373,14 +357,26 @@ enum Matching<P> {
 /// the record layer takes what it must hold before the core (StreamEpics
 /// takes the record), then calls [`StreamCoreLock::dispatch`].
 pub type EntryGate<H> =
-    Box<dyn Fn(&StreamCoreLock<H>, RunId, Entry<'_>) -> Dispatch + Send + Sync + 'static>;
+    Box<dyn Fn(&StreamCoreLock<H>, RunId, Entry<'_>) -> isize + Send + Sync + 'static>;
+
+/// How a bus driver's callback reaches the core. Its thread may hold the
+/// port, which the holder of the record or the core may be waiting for, so
+/// neither call waits for either.
+pub(crate) trait DriverGate: Send + Sync {
+    /// `interruptAccept`
+    fn interrupt_accept(&self) -> bool;
+    /// `callback`, for the record's next hold to run by
+    /// [`StreamCoreLock::dispatch_driver`]; given back with no record to
+    /// hold.
+    fn deliver(&self, callback: bus::DriverCallback) -> Option<bus::DriverCallback>;
+}
 
 impl<H: StreamCoreHooks> StreamCoreLock<H> {
     /// `StreamCore()` for the stream `name` (C's `streamname`, which the
     /// record layer sets to the record name). `hooks` is given the handle
     /// the record layer's timer and `exec` callbacks answer to.
     pub fn new(name: &str, hooks: impl FnOnce(&Weak<Self>) -> H) -> Arc<Self> {
-        Self::build(name, hooks, None)
+        Self::build(name, hooks, None, None)
     }
 
     /// [`Self::new`] with every [`Entry`] from another thread passed
@@ -390,20 +386,28 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
         hooks: impl FnOnce(&Weak<Self>) -> H,
         gate: EntryGate<H>,
     ) -> Arc<Self> {
-        Self::build(name, hooks, Some(gate))
+        Self::build(name, hooks, Some(gate), None)
     }
 
-    fn build(
+    /// `gate` for the entries of other threads, `driver_gate` for the bus
+    /// driver's callbacks among them.
+    pub(crate) fn build(
         name: &str,
         hooks: impl FnOnce(&Weak<Self>) -> H,
         gate: Option<EntryGate<H>>,
+        driver_gate: Option<Arc<dyn DriverGate>>,
     ) -> Arc<Self> {
         let owner = Arc::new(RunOwner::default());
-        Arc::new_cyclic(|me| Self {
-            me: me.clone(),
-            core: ReentrantMutex::new(StreamCore::new(name, hooks(me), owner.clone())),
-            gate,
-            owner,
+        Arc::new_cyclic(|me| {
+            let core = StreamCore::new(name, hooks(me), owner.clone());
+            Self {
+                me: me.clone(),
+                in_terminator_defined: core.in_terminator_defined.clone(),
+                core: ReentrantMutex::new(core),
+                gate,
+                driver_gate,
+                owner,
+            }
         })
     }
 
@@ -413,24 +417,11 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
     }
 
     fn enter_as(&self, run: RunId, entry: Entry<'_>) -> isize {
-        if self.core.is_owned_by_current_thread() {
+        match &self.gate {
             // A bus answering inside a request, on the requesting thread,
-            // is behind the gate already; that thread has no suspension
-            // to wait out but its own, which no entry of its can end.
-            return match self.dispatch(run, entry) {
-                Dispatch::Done(r) => r,
-                Dispatch::Wait(_) => 0,
-            };
-        }
-        loop {
-            let dispatched = match &self.gate {
-                Some(gate) => gate(self, run, entry),
-                None => self.dispatch(run, entry),
-            };
-            match dispatched {
-                Dispatch::Done(r) => return r,
-                Dispatch::Wait(suspension) => self.owner.wait(suspension),
-            }
+            // is behind the gate already.
+            Some(gate) if !self.core.is_owned_by_current_thread() => gate(self, run, entry),
+            _ => self.dispatch(run, entry),
         }
     }
 
@@ -440,21 +431,24 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
     /// as they are only shared through it. The gate can wait out the end of
     /// `run` and the start of the next, which C's window
     /// (AsynDriverInterface.cc:930 to StreamCore.cc:961) is too short for.
-    pub fn dispatch(&self, run: RunId, entry: Entry<'_>) -> Dispatch {
+    ///
+    /// C makes the put of [`ValueMatch::Put`] holding the core. No thread
+    /// may wait here for a run suspended at one, as the put may need it.
+    pub fn dispatch(&self, run: RunId, entry: Entry<'_>) -> isize {
         let core = self.lock();
         // the bus's timer runs whatever became of the run, as C's does; the
         // callbacks it makes are tested as they come in
         let bus_timer = matches!(entry, Entry::BusTimer(_));
         if !bus_timer && (core.has(ABORTED) || self.owner.has_ended(run)) {
-            return Dispatch::Done(0);
+            return 0;
         }
         match entry {
             Entry::LinkPut(status) => core.link_put_callback(status),
             // only its put's status takes a suspended run on
-            _ if core.suspended() => return Dispatch::Wait(self.owner.suspension()),
+            _ if core.suspended() => core.hooks.put_off(self.put_off(run, entry)),
             Entry::Lock(status) => core.lock_callback(status),
             Entry::Write(status) => core.write_callback(status),
-            Entry::Read(status, input) => return Dispatch::Done(core.read_callback(status, input)),
+            Entry::Read(status, input) => return core.read_callback(status, input),
             Entry::Event(status) => core.event_callback(status),
             Entry::Connect(status) => core.connect_callback(status),
             Entry::Disconnect(status) => core.disconnect_callback(status),
@@ -462,7 +456,67 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
             Entry::Exec(status) => core.exec_callback(status),
             Entry::BusTimer(expire) => expire.run(),
         }
-        Dispatch::Done(0)
+        0
+    }
+
+    /// `entry` of `run` for [`StreamCoreHooks::put_off`]. The bus has its
+    /// answer by then, 0: the `in` after the put asks it to read.
+    fn put_off(&self, run: RunId, entry: Entry<'_>) -> bus::DriverCallback {
+        let me = self.me.clone();
+        let enter = move |entry: Entry<'_>| {
+            if let Some(me) = me.upgrade() {
+                me.dispatch(run, entry);
+            }
+        };
+        let entry: Entry<'static> = match entry {
+            Entry::Read(status, input) => {
+                let input = input.to_owned();
+                return bus::DriverCallback::input(move || {
+                    enter(Entry::Read(status, input.as_input()));
+                    false
+                });
+            }
+            Entry::BusTimer(expire) => {
+                let expire = expire.clone();
+                return bus::DriverCallback::event(move || enter(Entry::BusTimer(&expire)));
+            }
+            Entry::Lock(status) => Entry::Lock(status),
+            Entry::Write(status) => Entry::Write(status),
+            Entry::Event(status) => Entry::Event(status),
+            Entry::Connect(status) => Entry::Connect(status),
+            Entry::Disconnect(status) => Entry::Disconnect(status),
+            Entry::Timer => Entry::Timer,
+            Entry::Exec(status) => Entry::Exec(status),
+            Entry::LinkPut(status) => Entry::LinkPut(status),
+        };
+        bus::DriverCallback::event(move || enter(entry))
+    }
+
+    /// What takes the place of lost input: a read that failed where it is
+    /// missing, so that nothing is matched across the gap.
+    pub(crate) fn overrun(&self) -> bus::DriverCallback {
+        let me = self.me.clone();
+        bus::DriverCallback::input(move || {
+            if let Some(me) = me.upgrade() {
+                stream_error(&cmsg!(
+                    bus::Client::name(&*me),
+                    b": Input lost, too much came while the record was locked\n"
+                ));
+                bus::Client::read_callback(
+                    &*me,
+                    StreamIoStatus::StreamIoFault,
+                    ReadInput::Bytes(&[]),
+                );
+            }
+            false
+        })
+    }
+
+    /// One step of a bus driver's callback on the core, whether another is
+    /// left; `None`, and none run, with the run suspended.
+    pub(crate) fn dispatch_driver(&self, driver: &mut bus::DriverCallback) -> Option<bool> {
+        let core = self.lock();
+        (!core.suspended()).then(|| driver.run())
     }
 
     /// `MutexLock lock(this)`
@@ -527,6 +581,22 @@ impl<H: StreamCoreHooks> bus::Client for StreamCoreLock<H> {
         self.enter(Entry::BusTimer(expire));
     }
 
+    fn driver_callback(&self, callback: bus::DriverCallback) {
+        // A driver answering inside a request has the core already, C's
+        // recursive mutex.
+        let here = match &self.driver_gate {
+            Some(gate) if !self.in_entry() => gate.deliver(callback),
+            _ => Some(callback),
+        };
+        if let Some(mut callback) = here {
+            while callback.run() {}
+        }
+    }
+
+    fn in_entry(&self) -> bool {
+        self.driver_gate.is_none() || self.core.is_owned_by_current_thread()
+    }
+
     fn hold(&self, f: &mut dyn FnMut()) {
         let _core = self.lock();
         f()
@@ -560,14 +630,30 @@ impl<H: StreamCoreHooks> bus::Client for StreamCoreLock<H> {
         self.enter(Entry::Disconnect(status));
     }
 
+    fn answer(&self, entry: Entry<'_>, current: &dyn Fn() -> bool) -> isize {
+        // a run leaves the bus before the next one is `now`
+        let run = self.owner.now();
+        if !current() {
+            return 0;
+        }
+        self.enter_as(run, entry)
+    }
+
     fn priority(&self) -> i64 {
         let core = self.lock();
         core.hooks.priority(&core)
     }
 
     fn interrupt_accept(&self) -> bool {
+        if let Some(gate) = &self.driver_gate {
+            return gate.interrupt_accept();
+        }
         let core = self.lock();
         core.hooks.interrupt_accept(&core)
+    }
+
+    fn in_terminator_defined(&self) -> bool {
+        self.in_terminator_defined.load(Ordering::Relaxed)
     }
 
     fn get_in_terminator(&self) -> Option<Vec<u8>> {
@@ -669,7 +755,7 @@ pub struct StreamCore<H: StreamCoreHooks> {
     pub read_timeout: Cell<u64>,
     pub poll_period: Cell<u64>,
     pub max_input: Cell<u64>,
-    in_terminator_defined: Cell<bool>,
+    in_terminator_defined: Arc<AtomicBool>,
     out_terminator_defined: Cell<bool>,
     pub in_terminator: RefCell<StreamBuffer>,
     pub out_terminator: RefCell<StreamBuffer>,
@@ -692,8 +778,9 @@ pub struct StreamCore<H: StreamCoreHooks> {
     previous_result: Cell<ProtocolResult>,
     number_of_errors: Cell<u32>,
     last_error_time: Cell<i64>,
-    last_input_status: Cell<StreamIoStatus>,
-    unparsed_input: Cell<bool>,
+    /// The status the input in `input_buffer` came with that waits for an
+    /// `in`, if there is any.
+    unparsed_input: Cell<Option<StreamIoStatus>>,
     pub output_line: RefCell<StreamBuffer>,
     pub input_buffer: RefCell<StreamBuffer>,
     pub input_line: RefCell<StreamBuffer>,
@@ -738,7 +825,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             read_timeout: Cell::new(0),
             poll_period: Cell::new(0),
             max_input: Cell::new(0),
-            in_terminator_defined: Cell::new(false),
+            in_terminator_defined: Arc::default(),
             out_terminator_defined: Cell::new(false),
             in_terminator: RefCell::new(StreamBuffer::new()),
             out_terminator: RefCell::new(StreamBuffer::new()),
@@ -756,8 +843,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             previous_result: Cell::new(ProtocolResult::Success),
             number_of_errors: Cell::new(0),
             last_error_time: Cell::new(0),
-            last_input_status: Cell::new(StreamIoStatus::StreamIoSuccess),
-            unparsed_input: Cell::new(false),
+            unparsed_input: Cell::new(None),
             output_line: RefCell::new(StreamBuffer::new()),
             input_buffer: RefCell::new(StreamBuffer::new()),
             input_line: RefCell::new(StreamBuffer::new()),
@@ -798,6 +884,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     pub fn release_bus(&self) -> Released {
         if self.businterface.borrow().is_some() && self.has(BUS_OWNER) {
             self.bus().bus_unlock();
+            self.clear_flags(BUS_OWNER);
         }
         let mut bus = self.businterface.borrow_mut().take();
         bus.bus_release()
@@ -1154,7 +1241,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             read_timeout: self.read_timeout.get(),
             poll_period: self.poll_period.get(),
             max_input: self.max_input.get(),
-            in_terminator_defined: self.in_terminator_defined.get(),
+            in_terminator_defined: self.in_terminator_defined.load(Ordering::Relaxed),
             out_terminator_defined: self.out_terminator_defined.get(),
             in_terminator: self.in_terminator.borrow().clone(),
             out_terminator: self.out_terminator.borrow().clone(),
@@ -1186,7 +1273,8 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         self.read_timeout.set(parsed.read_timeout);
         self.poll_period.set(parsed.poll_period);
         self.max_input.set(parsed.max_input);
-        self.in_terminator_defined.set(parsed.in_terminator_defined);
+        self.in_terminator_defined
+            .store(parsed.in_terminator_defined, Ordering::Relaxed);
         self.out_terminator_defined
             .set(parsed.out_terminator_defined);
         *self.in_terminator.borrow_mut() = parsed.in_terminator;
@@ -1228,7 +1316,6 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         let RunState::Suspended(suspension) = self.run_state.replace(RunState::Running) else {
             return None;
         };
-        self.owner.end_suspension();
         Some(suspension)
     }
 
@@ -1261,6 +1348,10 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             stream_error(&cmsg!(self.name(), b": No businterface attached\n"));
             return false;
         }
+        if self.running() {
+            self.active_command.set(END);
+            self.leave_bus();
+        }
         // entries of the run before this one are dropped from here on
         self.owner.set(RunId(None));
         self.end_suspension();
@@ -1290,11 +1381,24 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 self.run_list(&self.commands);
             }
         }
-        self.runs.set(self.runs.get() + 1);
-        self.owner.set(RunId(NonZeroU64::new(self.runs.get())));
+        self.owner.set(self.next_run());
         self.running_handler.set(ProtocolResult::Success);
         self.hooks.protocol_start_hook(self);
         self.eval_command()
+    }
+
+    fn next_run(&self) -> RunId {
+        self.runs.set(self.runs.get() + 1);
+        RunId(NonZeroU64::new(self.runs.get()))
+    }
+
+    /// The run is over for the bus.
+    fn leave_bus(&self) {
+        if self.has(BUS_OWNER) {
+            self.bus().bus_unlock();
+            self.clear_flags(BUS_OWNER);
+        }
+        self.bus().bus_finish();
     }
 
     /// `finishProtocol(status)`
@@ -1377,8 +1481,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                         self.set_flags(ABORTED);
                     }
                     // get rid of all the rubbish whe might have collected
-                    self.unparsed_input.set(false);
-                    self.input_buffer.borrow_mut().clear();
+                    self.drop_input();
                     None
                 }
             };
@@ -1395,17 +1498,14 @@ impl<H: StreamCoreHooks> StreamCore<H> {
 
     /// finishProtocol's end, with no handler to run.
     fn finish_unhandled(&self, status: ProtocolResult) {
-        if status != ProtocolResult::Abort {
-            // what comes from here on belongs to no run, as an I/O Intr
-            // record's early input; an aborted run keeps its own, which C
-            // drops (Aborted)
-            self.owner.set(RunId(None));
-        }
-        if self.has(BUS_OWNER) {
-            self.bus().bus_unlock();
-            self.clear_flags(BUS_OWNER);
-        }
-        self.bus().bus_finish();
+        self.leave_bus();
+        // what comes from here on belongs to no run, as an I/O Intr
+        // record's early input; what C drops after an abort (Aborted), to
+        // one that never runs
+        self.owner.set(match status {
+            ProtocolResult::Abort => self.next_run(),
+            _ => RunId(None),
+        });
         self.clear_flags(ACCEPT_INPUT | ACCEPT_EVENT);
         self.hooks.protocol_finish_hook(self, status);
     }
@@ -1483,8 +1583,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// `evalOut`
     fn eval_out(&self) -> bool {
         // flush all unread input
-        self.unparsed_input.set(false);
-        self.input_buffer.borrow_mut().clear();
+        self.drop_input();
         self.input_line.borrow_mut().clear();
         if !self.format_output() {
             self.finish_protocol(ProtocolResult::FormatError);
@@ -1881,25 +1980,37 @@ impl<H: StreamCoreHooks> StreamCore<H> {
 
     // Handle 'in' command
 
+    /// What is in the input buffer waits for an `in`; it came with `status`.
+    fn keep_input(&self, status: StreamIoStatus) {
+        let kept = self.input_buffer.borrow().is_set();
+        self.unparsed_input.set(kept.then_some(status));
+    }
+
+    /// No `in` gets what is in the input buffer.
+    fn drop_input(&self) {
+        self.input_buffer.borrow_mut().clear();
+        self.unparsed_input.set(None);
+    }
+
     /// `evalIn`
     fn eval_in(&self) -> bool {
         self.set_flags(ACCEPT_INPUT);
         let mut expected_input = self.max_input.get() as isize;
-        if self.unparsed_input.get() {
+        while let Some(status) = self.unparsed_input.get() {
             // handle early input
             debug!(
                 format!("StreamCore::evalIn({}): early input: ", self.name()),
                 self.input_buffer.borrow().expand(),
                 b"\n"
             );
-            expected_input =
-                self.read_callback(self.last_input_status.get(), ReadInput::Bytes(&[]));
-            if expected_input == 0 {
-                return true;
-            }
-            if expected_input == -1 {
-                // don't know how much
-                expected_input = 0;
+            match self.take_input(status, ReadInput::Bytes(&[])) {
+                Taken::Done => return true,
+                Taken::More(size) => {
+                    // -1: don't know how much
+                    expected_input = size.max(0);
+                    break;
+                }
+                Taken::Restart => {}
             }
         }
         if self.has(ASYNC_MODE) {
@@ -1932,14 +2043,25 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// bytes to read additionally, -1 when not known. C's check for an
     /// illegal status has no counterpart; the enum holds none.
     fn read_callback(&self, status: StreamIoStatus, input: ReadInput<'_>) -> isize {
+        match self.take_input(status, input) {
+            Taken::Done => 0,
+            Taken::More(size) => size,
+            Taken::Restart => {
+                self.eval_in();
+                0
+            }
+        }
+    }
+
+    fn take_input(&self, status: StreamIoStatus, input: ReadInput<'_>) -> Taken {
         use StreamIoStatus::*;
         let size = input.size();
         let input = input.bytes();
+        let arrived = status;
         let mut status = status;
         if self.has(ABORTED) {
-            return 0;
+            return Taken::Done;
         }
-        self.last_input_status.set(status);
 
         debug!(
             format!(
@@ -1962,7 +2084,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 StreamBuffer::from_bytes(input).expand(),
                 b"\") called unexpectedly\n"
             ));
-            return 0;
+            return Taken::Done;
         }
         match status {
             StreamIoTimeout => {
@@ -1981,8 +2103,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                         "StreamCore::readCallback({}) no async input: just restart\n",
                         self.name()
                     ));
-                    self.eval_in();
-                    return 0;
+                    return Taken::Restart;
                 }
                 if self.check_should_print(ProtocolResult::ReplyTimeout) {
                     stream_error(&cmsg!(
@@ -1995,9 +2116,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                         b"\"\n"
                     ));
                 }
-                self.input_buffer.borrow_mut().clear();
+                self.drop_input();
                 self.finish_protocol(ProtocolResult::ReplyTimeout);
-                return 0;
+                return Taken::Done;
             }
             StreamIoFault => {
                 let msg = {
@@ -2017,7 +2138,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 };
                 stream_error(&msg);
                 self.finish_protocol(ProtocolResult::Fault);
-                return 0;
+                return Taken::Done;
             }
         }
         self.hooks.input_hook(self, input);
@@ -2039,10 +2160,8 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         if self.active_command.get() != IN {
             // early input, stop here and wait for in command
             // -- Should we limit size of inputBuffer? --
-            if self.input_buffer.borrow().is_set() {
-                self.unparsed_input.set(true);
-            }
-            return 0;
+            self.keep_input(arrived);
+            return Taken::Done;
         }
 
         // prepare to parse the input
@@ -2059,7 +2178,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 // performance issue for long inputs that come in chunks:
                 // do not parse old chunks again or performance decreases to O(n^2)
                 // but make sure to get all terminators in multi-line input
-                let start = if self.unparsed_input.get() {
+                let start = if self.unparsed_input.get().is_some() {
                     // multi-line input sets 'unparsedInput' and removes the line
                     // remaining unparsed lines are left at start of inputBuffer
                     0
@@ -2124,11 +2243,11 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                     self.name()
                 ));
                 self.set_flags(ACCEPT_INPUT);
-                return if max_input != 0 {
+                return Taken::More(if max_input != 0 {
                     max_input as isize - length as isize
                 } else {
                     -1 // We don't know for how much to wait
-                };
+                });
             }
             // try to parse what we got
             end = length as isize;
@@ -2137,11 +2256,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                     "StreamCore::readCallback({}) async timeout: just restart\n",
                     self.name()
                 ));
-                self.unparsed_input.set(false);
-                self.input_buffer.borrow_mut().clear();
+                self.drop_input();
                 self.command_index.set(command_start);
-                self.eval_in();
-                return 0;
+                return Taken::Restart;
             } else if self.check_should_print(ProtocolResult::ReadTimeout) {
                 let msg = cmsg!(
                     format!(
@@ -2168,32 +2285,39 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         );
         let caller = MatchCaller::Read {
             status,
+            arrived,
             line: end as usize + termlen,
             command_start,
         };
-        if let Some(matches) = self.match_input(caller) {
-            self.match_done(caller, matches);
+        match self.match_input(caller) {
+            Some(matches) => self.match_done(caller, matches),
+            None => Taken::Done,
         }
-        0
     }
 
     /// matchInput's `caller`, after it.
-    fn match_done(&self, caller: MatchCaller, matches: bool) {
+    fn match_done(&self, caller: MatchCaller, matches: bool) -> Taken {
         match caller {
             MatchCaller::Read {
                 status,
+                arrived,
                 line,
                 command_start,
-            } => self.read_done(status, line, command_start, matches),
-            MatchCaller::Reparse => self.reparse_done(matches),
+            } => {
+                self.input_buffer.borrow_mut().remove_front(line);
+                self.keep_input(arrived);
+                self.read_done(status, command_start, matches)
+            }
+            MatchCaller::Reparse => {
+                self.reparse_done(matches);
+                Taken::Done
+            }
         }
     }
 
-    /// readCallback after matchInput: `line` bytes of the input were the
-    /// line, with its terminator.
-    fn read_done(&self, status: StreamIoStatus, line: usize, command_start: usize, matches: bool) {
+    /// readCallback after matchInput, the line taken off the input.
+    fn read_done(&self, status: StreamIoStatus, command_start: usize, matches: bool) -> Taken {
         use StreamIoStatus::*;
-        self.input_buffer.borrow_mut().remove_front(line);
         if self.input_buffer.borrow().is_set() {
             debug!(
                 format!(
@@ -2203,15 +2327,12 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 self.input_buffer.borrow().expand(),
                 b"\"\n"
             );
-            self.unparsed_input.set(true);
-        } else {
-            self.unparsed_input.set(false);
         }
         if !matches {
             if status == StreamIoTimeout {
                 // we have not forgotten the timeout
                 self.finish_protocol(ProtocolResult::ReadTimeout);
-                return;
+                return Taken::Done;
             }
             if self.has(ASYNC_MODE) {
                 debug!(format!(
@@ -2219,25 +2340,25 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                     self.name()
                 ));
                 self.command_index.set(command_start);
-                self.eval_in();
-                return;
+                return Taken::Restart;
             }
             debug!(format!(
                 "StreamCore::readCallback({}) match failure\n",
                 self.name()
             ));
             self.finish_protocol(ProtocolResult::ScanError);
-            return;
+            return Taken::Done;
         }
         if status == StreamIoTimeout {
             // we have not forgotten the timeout
             self.finish_protocol(ProtocolResult::ReadTimeout);
-            return;
+            return Taken::Done;
         }
         // end input mode and do next command
         //// flags &= ~(AsyncMode|AcceptInput);
         // -- should we tell someone that input has finished? --
         self.eval_command();
+        Taken::Done
     }
 
     /// Whether `matchInput` reports a mismatch: not in asynchronous mode
@@ -2296,8 +2417,10 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         else {
             return;
         };
-        if let Some(matches) = self.match_input_at(format, delta, Some((put, status)), caller) {
-            self.match_done(caller, matches);
+        if let Some(matches) = self.match_input_at(format, delta, Some((put, status)), caller)
+            && let Taken::Restart = self.match_done(caller, matches)
+        {
+            self.eval_in();
         }
     }
 
@@ -2412,18 +2535,26 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                                 return Matching::Done(false);
                             }
                         };
-                        if consumed < 0 {
-                            if fmt.flags & DEFAULT_FLAG != 0 {
-                                consumed = 0;
-                            } else {
-                                if self.report_mismatch() {
-                                    self.input_mismatch(formatstring.bytes(), None);
-                                }
-                                return Matching::Done(false);
+                        if consumed < 0 && fmt.flags & DEFAULT_FLAG != 0 {
+                            consumed = 0;
+                        }
+                        let from = self.consumed_input.get();
+                        // a raw format counts its width, there or not; a
+                        // checksum has looked at the original input's end
+                        let rest = match fmt.type_ {
+                            NEEDS_ORIGINAL_FORMAT => usize::MAX,
+                            _ => self.input_line.borrow().length().saturating_sub(from),
+                        };
+                        // under ExtraInput = Ignore the input may end in it
+                        if consumed < 0 || consumed as usize > rest && !self.has(IGNORE_EXTRA_INPUT)
+                        {
+                            if self.report_mismatch() {
+                                self.input_mismatch(formatstring.bytes(), None);
                             }
+                            return Matching::Done(false);
                         }
                         self.consumed_input
-                            .set(self.consumed_input.get() + consumed as usize);
+                            .set(from + (consumed as usize).min(rest));
                         continue;
                     }
                     if fmt.flags & COMPARE_FLAG != 0 {
@@ -2736,8 +2867,10 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         let mut j = self.consumed_input.get();
         let mut i = 0;
         while i < separator.length() {
+            // behind its end the line reads as 0x00, which is no input
+            let input = line.bytes().get(j).copied();
             match separator.get(i as isize) {
-                codes::SKIP => {
+                codes::SKIP if input.is_some() => {
                     j += 1;
                 }
                 codes::WHITESPACE => {
@@ -2752,7 +2885,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                     } else {
                         s
                     };
-                    if s != line.get(j as isize) {
+                    if input != Some(s) {
                         // no match
                         // don't complain here, just return false
                         debug!(
@@ -3257,7 +3390,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// `getInTerminator`: `None` when no terminator is defined.
     pub fn get_in_terminator(&self) -> Option<Vec<u8>> {
         self.in_terminator_defined
-            .get()
+            .load(Ordering::Relaxed)
             .then(|| self.in_terminator.borrow().bytes().to_vec())
     }
 

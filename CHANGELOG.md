@@ -55,6 +55,7 @@ Start and stop
 - CA gateway: SIGTERM and SIGINT wait until accepted puts have reached the upstream IOC; a second signal, a second or more later, ends the gateway. Give the service manager's stop timeout room for it.
 - CA gateway `--supervised`: `quitFlag` ends the gateway and the supervisor starts the next one; `quitServerFlag`, SIGINT or SIGTERM end both. Change scripts that stop a supervised gateway with `quitFlag`.
 - dual-gateway-rs: an unknown or misspelt key in the TOML file stops the start. Correct it; the message names it.
+- mqtt: `mqttDriverConfigure` refuses a broker URL whose scheme is not `mqtt://` or `tcp://`, or whose port is no number from 1 to 65535, with an error line, and creates no port; it kept trying an address nobody wrote. A path after the port is ignored; it turned the port into 1883. Look at the URLs in `st.cmd`.
 
 Autosave
 
@@ -73,6 +74,7 @@ Puts
 - asyn record, `asynOctetCmdResponse` and `asynOctetWriteRead`: in a text sent to the device or a terminator, an unknown escape such as `\q`, or a backslash at the end of the text, loses its backslash, as in C. Write `\\` for a backslash the device needs.
 - asyn record: a put to `PORT`, `ADDR` or `DRVINFO`, or of 1 to `PCNCT`, ends I/O Intr, as in C: `SCAN` becomes Passive. Set `SCAN` again after it.
 - modbus: the N of a string type counts the terminating zero, as in C: `STRING_HIGH=6` reads five characters, where it read six, and a ZSTRING type sends its zero as one of the N. Raise an N that is the number of characters by one.
+- stream: the bytes 0x01, 0x02 and 0x1b in a `Separator`, such as `STX`, are sent and expected as they stand. In C and in 0.38.2 they stood for nothing, for blanks and for an escape: write `\_` where a protocol means blanks and `\?` where it means any byte.
 
 QSRV groups
 
@@ -128,7 +130,9 @@ Command lines
 - scaler: `CountSource::sample` takes the scaler that reads, if one does. `SoftScalerPorts::deliveries` is removed: the inputs are read when the scaler reads.
 - ad-core: `FrameStatus::Ok` carries the `AsOf` at which the frame's close began, and `FlushStep::Frame` an `as_of`; its file name, number and path fields are in the new `FlushStep::Opening`. `ParamUpdate` gains `AsOf`, and `From<ParamUpdate> for SideParam` is replaced by `SideParam::of`, which returns an `Option`.
 - ad-core: `NDPluginFileBase::create_file_name` and `open_file_name` return an `ADResult`: a template that makes no name is an error.
+- mqtt: `MqttConfig::parse_broker_url` returns a `MqttResult`, and `MqttError` gains `InvalidBrokerUrl`.
 - libcom and stream: `cfmt`'s print functions write to an `impl Sink`, which `Vec<u8>` is, and those of `cprintf` return whether they printed.
+- stream: `StreamRecordType::init_record` runs once and returns nothing; the `StreamInitArgs` come from the new `init_args`, which does not get the record. `StreamCoreHooks` gains `put_off`, `StreamCoreLock::dispatch` returns an `isize`, and `core::Dispatch` and `core::Resume` are removed.
 - procserv: `ChildSpec::args` and `ChildConfig::args` are `Vec<OsString>`; `ProcServError::ListenerBind` has `role`, `endpoint` and `source`; `sidecar::LogFile::new` takes the `LoggingConfig` and replaces `open`, `reopen` is no longer async, and `write_chunk` takes `&mut self`; `WelcomeCtx` has `log` in place of `log_path`, `info_message1` takes an `Option<LogLine>`, and `daemon::fork_and_go` returns a `Launcher` for `ProcServ::with_launcher`.
 
 ### Fixed
@@ -184,7 +188,20 @@ Command lines
 - modbus: a read or write of a coil port converts one word for each coil whatever the data type, as in C. With INT32_BE a longin read two coils as one value, and a longout of 1 switched the coil off.
 - modbus: a `MODBUS_READ` that runs before `iocInit` ends reaches the I/O Intr records at its end. Without a poll time it never did, and the next one handed out the old block and read nothing.
 - modbus: a BCD output given a value below 0 or past 32 bits writes the register C writes; a program built with overflow checks lost the port at a value past four digits.
+- stream: an IOC no longer hangs when input, an event or a connection change comes from the driver while a record waits for the port, or while a protocol puts to another record. A device that sends without a pause no longer keeps other records waiting.
+- stream: a port is free for the other records again when a protocol ends while it waits for the port; one that was aborted in that moment blocked it until a restart.
+- stream: an answer that comes late no longer ends the wait after it: a timeout behind a reply that had come gave "No reply", an event from before an `out` answered the `event` behind it, and a poll the port refused left an I/O Intr record silent for good.
+- stream: after a timeout with part of a reply the next cycle reads its own reply; every later one was INVALID, and an I/O Intr record processed without end.
+- stream: some thousand polls without a reply, or lines that do not match, no longer end the IOC. Nor do a protocol or variable that refers to itself, now an error with its line, and a regular expression with `\K` in a lookahead or, in a build with overflow checks, one such as `(?>(?:OK|(ERR)))$`.
+- stream: waveform, aai and aao work after a client put fewer elements than `NELM` while a monitor was behind; an aao stayed active for good, or a client lost its connection.
+- stream: `streamReload` replaces the protocol and leaves the record as it is. An mbbi, mbbo or their Direct types with a `SHFT` read or sent 0 after it, and an aai lost its elements. A record processed during a reload no longer stays active.
+- stream: a `Separator` of `\0`, `\?` or `,\0` ends with the input; every read of the array was INVALID with "18446744073709551615 bytes surplus input". `%B\x00\xff` no longer runs without end.
+- stream: an `&` in the text that `\U`, `\L`, `\u` or `\l` of a `%#/…/…/` converts stays an `&`; it was replaced by the match, and a reply with ESC U in it could grow without end.
+- stream: a `#` after a variable in a quoted string, as in `"\$1#"`, is text; it began a comment. Several blanks there still become one, as in C, with a message at the load.
 - mqtt: an IOC that ends while it is connecting to its broker sends the DISCONNECT too, so the broker does not take it for lost. If the broker does not answer, the exit takes up to half a second longer for each port.
+- mqtt: a message of any size from the broker is taken. One over 10 KiB, or one that took longer than the keep-alive to arrive, ended the connection, and a retained one did so again after every reconnect. The connection is also kept while a message to the broker that is longer than the system's send buffer goes into it, however long that takes.
+- mqtt: a broker that goes silent without closing the connection is noticed also while puts go on, two and a half keep-alives after its last sign: the connected PV went on showing 1 and the puts were lost without a word. Puts already handed over then fail with the `onFailCb` error line and are not sent again, as in C.
+- mqtt: a session that ends on a DISCONNECT of the broker or an error of the protocol prints its cause before `Connection lost`. An IPv6 address without a port, such as `mqtt://[::1]`, is taken whole.
 - seq: `seqChanShow` prints unsigned and long variables; it left the value out.
 - seq: `pvPut` and `pvGet` with SYNC or ASYNC return an error at once when the request is refused, for want of access or for too many elements; the program waited for an answer that never came.
 - optics: `hrCtl` and `orient` no longer stay Busy for good when a motor's answer comes late or the IOC refuses to move it. A refused motor raises the alert and sets the mode to Manual.
@@ -291,6 +308,7 @@ Command lines
 ### Performance
 
 - PVA: a structure or structure array whose members are in their type's order is written in one walk, a third less work for a structure array; a put or get that needs no wait takes about 1,170 instructions less.
+- stream: the time to read an array of floats no longer grows with the square of its length: 100,000 values in one reply took 15 s.
 - CA server: UDP searches are read on a thread of their own, so a search storm takes no time from open circuits.
 - PVA: a live monitor takes 5.6 KB in a client, where it took 7.1 KB, and 26.6 KB in the gateway, where it took 28.9 KB.
 - QSRV: a put takes about 4 % fewer instructions than before, a group get 2 to 6 % fewer, and a group put that writes one member as many; one that writes them all takes 3 to 4 % more for 4 members and about 6 % more for 20, mostly to match each value sent to its member. Under an access file a group put that writes one member takes 6 to 11 % fewer.

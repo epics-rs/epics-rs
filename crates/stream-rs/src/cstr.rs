@@ -52,6 +52,11 @@ impl<'a> CPtr<'a> {
         self.s.get(self.p + i).copied().unwrap_or(0)
     }
 
+    /// The data from `p` to its end, which `at` reads past.
+    pub fn rest(&self) -> &'a [u8] {
+        self.s.get(self.p..).unwrap_or(&[])
+    }
+
     /// `p += n`
     pub fn advance(&mut self, n: usize) {
         self.p += n;
@@ -67,8 +72,8 @@ impl<'a> CPtr<'a> {
 
     /// `strlen(p)`
     pub fn strlen(&self) -> usize {
-        let rest = self.s.get(self.p..).unwrap_or(&[]);
-        rest.iter().position(|&b| b == 0).unwrap_or(rest.len())
+        let rest = self.rest();
+        memchr::memchr(0, rest).unwrap_or(rest.len())
     }
 
     /// The C string at `p`, without its terminator.
@@ -135,23 +140,17 @@ fn digit_value(c: u8) -> Option<u32> {
     (c as char).to_digit(36)
 }
 
-/// The bytes from `s` on; the zero tail past the slice stops a scan as the
-/// slice end does.
-fn rest<'a>(s: &CPtr<'a>) -> &'a [u8] {
-    s.base().get(s.offset()..).unwrap_or(&[])
-}
-
 /// `strtoul(s, &end, base)` with a 64-bit `unsigned long` whatever the target's
 /// is, i.e. `strtoull`: the value and the end offset, which stays at `s` when
 /// nothing converted.
 pub fn c_strtoul(s: CPtr<'_>, base: u32) -> (u64, usize) {
-    let (v, end) = epics_base_rs::types::c_parse::strtoull(rest(&s), base);
+    let (v, end) = epics_base_rs::types::c_parse::strtoull(s.rest(), base);
     (v, s.offset() + end)
 }
 
 /// `strtol(s, &end, base)` with a 64-bit `long`, i.e. `strtoll`.
 pub fn c_strtol(s: CPtr<'_>, base: u32) -> (i64, usize) {
-    let (v, end) = epics_base_rs::types::c_parse::strtoll(rest(&s), base);
+    let (v, end) = epics_base_rs::types::c_parse::strtoll(s.rest(), base);
     (v, s.offset() + end)
 }
 
@@ -161,7 +160,7 @@ pub fn c_strtol(s: CPtr<'_>, base: u32) -> (i64, usize) {
 /// skipped leading whitespace included.
 pub fn c_sscanf_hex(s: CPtr<'_>) -> Option<(u32, usize)> {
     let (c, n) = (Cell::new(0u32), Cell::new(0 as c_int));
-    (scanf::sscanf(rest(&s), b"%2x%n", &[&c, &n]) == 1).then(|| (c.get(), n.get() as usize))
+    (scanf::sscanf(s.rest(), b"%2x%n", &[&c, &n]) == 1).then(|| (c.get(), n.get() as usize))
 }
 
 /// `sscanf(s, "%<width>o%n")` or `"%<width>u%n"` on a string that starts with

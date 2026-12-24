@@ -683,6 +683,19 @@ pub(crate) fn owe_callback(cell: &Arc<RecordCell>, job: OwedCallback) {
     set.release_owed.fetch_or(OWED_CALLBACKS, Ordering::Relaxed);
 }
 
+/// Run what `cell`, whose set this thread holds, was owed inside the dset call
+/// that has returned ([`owe_callback`]), in arrival order. The record's borrow
+/// must be down and its device back.
+#[inline(always)]
+pub(crate) fn run_callbacks_owed_to(cell: &RecordCell) {
+    let set = cell.lock_record().set();
+    if set.release_owed.load(Ordering::Relaxed) & OWED_CALLBACKS != 0 {
+        for job in set.take_callbacks(Some(cell)) {
+            job();
+        }
+    }
+}
+
 /// Owe `read` to the set its record is in, held by another thread: its
 /// outermost release serves it, and a holder waiting in a [`ReadWait`] is
 /// handed the set to serve it from there. A record a merge moves meanwhile
@@ -3330,10 +3343,7 @@ impl<'a> InFrame<'a> {
     #[cold]
     #[inline(never)]
     pub(crate) fn run_owed_callbacks(&self) {
-        let set = self.cell.lock_record().set();
-        for job in set.take_callbacks(Some(self.cell)) {
-            job();
-        }
+        run_callbacks_owed_to(self.cell);
     }
 }
 

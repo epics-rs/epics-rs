@@ -238,7 +238,9 @@ pub fn check_omtx(
     let norm = dot(&v2pp, &v2pp).sqrt();
     let v2pp: Vec3 = [v2pp[0] / norm, v2pp[1] / norm, v2pp[2] / norm];
 
-    dot(&v2p, &v2pp).acos() / D2R
+    // C defect: two directions the same to rounding could give a dot just past
+    // 1, and acos a NaN. clamp keeps the NaN of a zero vector.
+    dot(&v2p, &v2pp).clamp(-1.0, 1.0).acos() / D2R
 }
 
 #[cfg(test)]
@@ -535,6 +537,46 @@ mod tests {
                 hkl_back[i]
             );
         }
+    }
+
+    /// The angle is a number for every pair of reflections calc_omtx takes,
+    /// with the angles as an operator types them. Of the pairs named here the
+    /// dot of the unit vectors comes to 1.0000000000000002.
+    #[test]
+    fn check_omtx_gives_an_angle_for_every_pair() {
+        let (a0, a0_inv) = calc_a0(5.431, 5.431, 5.431, 90.0, 90.0, 90.0, LAMBDA).unwrap();
+        let typed = |hkl: &Vec3| {
+            let mut angles = [0.0; 4];
+            hkl_to_angles(hkl, &a0, &IDENTITY, &mut angles, Constraint::OmegaZero)?;
+            Some(angles.map(|x| (x * 1e4).round() / 1e4))
+        };
+        let index = |i: usize| (i % 7) as f64;
+        let hkls: Vec<Vec3> = (1..343)
+            .map(|i| [index(i / 49), index(i / 7), index(i)])
+            .collect();
+        let mut checked = 0;
+        for v1_hkl in &hkls {
+            let Some(v1_angles) = typed(v1_hkl) else {
+                continue;
+            };
+            for v2_hkl in &hkls {
+                let Some(v2_angles) = typed(v2_hkl) else {
+                    continue;
+                };
+                let Some((_, omtx_inv)) =
+                    calc_omtx(v1_hkl, &v1_angles, v2_hkl, &v2_angles, &a0, &a0_inv)
+                else {
+                    continue;
+                };
+                let err = check_omtx(v2_hkl, &v2_angles, &a0, &a0_inv, &omtx_inv);
+                assert!(
+                    (0.0..0.1).contains(&err),
+                    "{v1_hkl:?} {v1_angles:?}, {v2_hkl:?} {v2_angles:?}: {err}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 10_000, "{checked} pairs");
     }
 
     /// a=0 makes A0 NaN, which invertArray's `fabs(det) > SMALL` refuses

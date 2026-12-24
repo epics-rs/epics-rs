@@ -538,6 +538,8 @@ struct ScanChans {
     given_up: usize,
     /// The stamp that came with the last `.DATA`.
     run: WallTime,
+    /// `.BCPT` as it was at the last end.
+    points: i64,
     subs: Vec<Monitor>,
 }
 
@@ -581,6 +583,7 @@ impl ScanChans {
             told: 0,
             given_up: 0,
             run: WallTime::UNIX_EPOCH,
+            points: 0,
             subs: Vec::new(),
         }
     }
@@ -2152,12 +2155,10 @@ impl Task {
     fn holds_what_was_saved(&self, scan: usize) -> Option<bool> {
         let (c, s) = (&self.chans[scan], &self.scans[scan]);
         let mut held = s.clone();
-        held.npts = held.mpts;
-        if !(0..8)
-            .any(|_| fetch_bcpt(&self.ca, c, &mut held) && fetch_arrays(&self.ca, c, &mut held))
-        {
+        let ask = |_| fetch_bcpt(&self.ca, c).filter(|_| fetch_arrays(&self.ca, c, &mut held));
+        let Some(points) = (0..8).find_map(ask) else {
             return (!c.unsettled.load(Ordering::Relaxed)).then_some(false);
-        }
+        };
         let pos = |s: &Scan| {
             s.pos
                 .iter()
@@ -2173,7 +2174,7 @@ impl Task {
                 .map(|v| v.to_bits())
                 .collect::<Vec<_>>()
         };
-        Some(held.bcpt == s.bcpt && pos(&held) == pos(s) && det(&held) == det(s))
+        Some(points == c.points && pos(&held) == pos(s) && det(&held) == det(s))
     }
 
     /// `dataMonitor`'s bookkeeping, done as the task takes the event.
@@ -2396,11 +2397,15 @@ impl Task {
                 if !t.settled(scan) {
                     return false;
                 }
+                let Some(points) = fetch_bcpt(&t.ca, &t.chans[scan]) else {
+                    return false;
+                };
+                t.chans[scan].points = points;
+                t.scans[scan].bcpt = points.min(t.scans[scan].npts);
                 let (scans, chans, mut io) = t.io();
                 let ca = io.ca;
                 let c = &chans[scan];
-                fetch_bcpt(ca, c, &mut scans[scan])
-                    && mda::write_headers(scans, scan, retry, &mut io)
+                mda::write_headers(scans, scan, retry, &mut io)
                     && mda::write_scan_rec_completed(&mut scans[scan], retry, &mut io, |s| {
                         fetch_arrays(ca, c, s)
                     })
@@ -2923,17 +2928,17 @@ fn cs(ch: &Option<Chan>) -> &'static str {
     }
 }
 
-/// The buffered cpt that goes with the arrays; `false` to ask again.
-fn fetch_bcpt(ca: &Ca, c: &ScanChans, s: &mut Scan) -> bool {
-    if let Some(ch) = &c.bcpt {
-        match ca.gets(&[(ch, DBR_LONG, 1)], 1.0).as_deref() {
-            Some([Ok(v)]) => s.bcpt = v.value.to_f64().unwrap_or(0.0) as i64,
-            Some([Err(e)]) if !gone(e) => {}
-            _ => return false,
-        }
+/// The buffered cpt that goes with the arrays, or the last if it is refused;
+/// `None` to ask again.
+fn fetch_bcpt(ca: &Ca, c: &ScanChans) -> Option<i64> {
+    let Some(ch) = &c.bcpt else {
+        return Some(c.points);
+    };
+    match ca.gets(&[(ch, DBR_LONG, 1)], 1.0).as_deref() {
+        Some([Ok(v)]) => Some(v.value.to_f64().unwrap_or(0.0) as i64),
+        Some([Err(e)]) if !gone(e) => Some(c.points),
+        _ => None,
     }
-    s.bcpt = s.bcpt.min(s.npts);
-    true
 }
 
 /// `writeScanRecCompleted`'s `ca_array_get`s of `P<n>RA` (`DBR_DOUBLE`) and
@@ -3543,11 +3548,9 @@ mod tests {
                 s.data = 1;
                 s.mpts = 2;
                 s.next_npts = 2;
-                s.bcpt = 2;
                 s.det[0].dxnv = XXNV_OK;
                 s.det[0].dxda = Some(vec![0.0; 2]);
-                t.scans.push(s);
-                t.chans.push(ScanChans::new());
+                t.add(s);
             }
             t.scans[0].trg[0].txsc = 0;
             t.scans[0].trg[0].txpv_rec = "inner".into();
@@ -3566,6 +3569,13 @@ mod tests {
     }
 
     impl Task {
+        /// Runs of two points.
+        fn add(&mut self, scan: Scan) {
+            self.scans.push(scan);
+            self.chans.push(ScanChans::new());
+            self.chans.last_mut().unwrap().points = 2;
+        }
+
         fn directory(&mut self, dir: &std::path::Path) {
             self.dispatch(Msg::FileSystem(dir.to_str().unwrap().into()));
         }
@@ -3714,7 +3724,7 @@ mod tests {
             t.chans[1].dxcv[0] = Some(point);
             t.chans[1].pxra[0] = Some(array.clone());
             t.chans[1].dxda[0] = Some(array);
-            t.scans[1].bcpt = 1;
+            t.chans[1].points = 1;
             let mut whole = None;
             for (lost_at, late) in [(0, true), (4, false), (0, false), (1, false), (3, false)] {
                 let sub = dir.path().join(format!("{lost_at}{late}"));
@@ -4031,8 +4041,7 @@ mod tests {
             if levels == 3 {
                 let mut core = t.scans[1].clone();
                 core.name = "core".into();
-                t.scans.push(core);
-                t.chans.push(ScanChans::new());
+                t.add(core);
                 t.scans[1].trg[0].txsc = 0;
                 t.scans[1].trg[0].txpv_rec = "core".into();
                 let (scan, i, val) = (1, 0, 1.0);
@@ -4325,7 +4334,7 @@ mod tests {
                 std::fs::create_dir(&sub).unwrap();
                 t.directory(&sub);
                 // the arrays of the run before
-                t.scans[1].bcpt = 0;
+                t.chans[1].points = 0;
                 t.scans[1].det[0].dxda = Some(vec![9.0; 2]);
                 t.scans[1].counter = 1;
                 set(t, [up, up, up, returns]);
@@ -4454,9 +4463,8 @@ mod tests {
             RETRY_WAIT_IN_SECS.store(0, Ordering::Relaxed);
             let (mut s, inner) = (Scan::new("innermost"), &t.scans[1]);
             (s.data, s.mpts, s.next_npts) = (1, 2, 2);
-            (s.bcpt, s.det) = (2, inner.det.clone());
-            t.scans.push(s);
-            t.chans.push(ScanChans::new());
+            s.det = inner.det.clone();
+            t.add(s);
             t.scans[1].trg[0].txsc = 0;
             t.scans[1].trg[0].txpv_rec = "innermost".into();
             t.dispatch(Msg::Txcd {
@@ -4539,7 +4547,7 @@ mod tests {
                 t.run(1, counter, 2.0);
                 t.scans[0].det[0].dxcv = 4.0;
                 t.dispatch(Msg::Cpt { scan: 0, val: 3 });
-                t.scans[0].bcpt = 3;
+                t.chans[0].points = 3;
                 t.finish(0, 3.0);
             }
             t.run_2d(4);
@@ -4748,7 +4756,7 @@ mod tests {
             let as_before = |t: &mut Task| {
                 let mut s = Scan::new("inner");
                 s.data = 1;
-                (s.mpts, s.next_npts, s.bcpt) = (2, 2, 2);
+                (s.mpts, s.next_npts) = (2, 2);
                 (s.pos[0].pxsm, s.pos[0].pxra) = ("OLD".into(), vec![0.0; 2]);
                 (s.det[0].dxnv, s.det[0].dxpv) = (XXNV_OK, "OLD".into());
                 s.det[0].dxda = Some(vec![0.0; 2]);
@@ -4932,23 +4940,27 @@ mod tests {
             t.chans[1].dxda[0] = Some(det.clone());
             t.scans[1].pos[0].pxnv = XXNV_OK;
             t.scans[1].pos[0].pxra = vec![0.0; 2];
-            t.scans[1].next_npts = 1;
             let holds = |t: &Task, n: f64, p: f64, d: f32| {
                 t.ca.put(Some(&points), EpicsValue::Double(n));
                 t.ca.put(Some(&pos), EpicsValue::DoubleArray(vec![p, 0.0].into()));
                 t.ca.put(Some(&det), EpicsValue::FloatArray(vec![d, 0.0].into()));
             };
-            holds(t, 1.0, 1.0, 2.0);
-            t.data(1, 0);
-            t.data(1, 1);
-            for ((n, p, d), same) in [
-                ((1.0, 1.0, 2.0), true),
-                ((2.0, 1.0, 2.0), false),
-                ((1.0, 1.5, 2.0), false),
-                ((1.0, 1.0, 2.5), false),
-            ] {
-                holds(t, n, p, d);
-                assert_eq!(t.holds_what_was_saved(1), Some(same), "{n} {p} {d}");
+            // with more points than it started with, NPTS was raised in the run
+            for (npts, saved) in [(1, 1.0), (1, 2.0), (2, 2.0)] {
+                t.scans[1].next_npts = npts;
+                holds(t, saved, 1.0, 2.0);
+                t.data(1, 0);
+                t.data(1, 1);
+                for ((n, p, d), same) in [
+                    ((saved, 1.0, 2.0), true),
+                    ((3.0 - saved, 1.0, 2.0), false),
+                    ((saved, 1.5, 2.0), false),
+                    ((saved, 1.0, 2.5), false),
+                ] {
+                    holds(t, n, p, d);
+                    let holds = t.holds_what_was_saved(1);
+                    assert_eq!(holds, Some(same), "{npts} {saved}: {n} {p} {d}");
+                }
             }
         })
         .await;

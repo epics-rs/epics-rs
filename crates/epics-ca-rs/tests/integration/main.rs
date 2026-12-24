@@ -156,6 +156,7 @@ mod dollar_long_string_record;
 mod dropping_a_subscription_waits_for_its_running_callback;
 mod each_ca_link_opens_its_own_channel;
 mod events_per_chan_clamp_is_reported_at_server_start;
+mod generated_circuits_call_back_in_their_order;
 mod interop_c_client_rust_ioc;
 mod interop_rust_client_c_ioc;
 mod ioc_pause_suspends_the_ca_server;

@@ -8,18 +8,22 @@
 #![cfg(feature = "epics")]
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use asyn_rs::error::AsynResult;
-use asyn_rs::param::ParamType;
+use asyn_rs::interfaces::InterfaceType;
+use asyn_rs::interrupt::InterruptValue;
+use asyn_rs::param::{ParamType, ParamValue};
 use asyn_rs::port::InterfaceMask;
 use asyn_rs::port::{PortDriver, PortDriverBase, PortFlags};
 use asyn_rs::runtime::{PortRuntimeHandle, RuntimeConfig, create_port_runtime_unclaimed};
 use asyn_rs::user::AsynUser;
+use epics_base_rs::runtime::task::{CallbackPriority, spawn_blocking_background, timeout};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
+use fact_budget::FACT_BUDGET;
 
 /// Every write is a busy one: the parameter reads the written value, then
 /// the idle one, each posted while the write still runs.
@@ -163,20 +167,24 @@ async fn settled(db: &PvDatabase, name: &str, want: &EpicsValue) -> EpicsValue {
     got
 }
 
-#[epics_base_rs::epics_test]
-async fn a_readback_during_a_queued_write_ends_at_the_drivers_last_value() {
+async fn ioc(name: &str) -> (Arc<PvDatabase>, PortRuntimeHandle) {
     let db = Arc::new(PvDatabase::new());
-    let _rt = port("RBKDEFER", &db);
+    let rt = port(name, &db);
     let (db, _) = asyn_rs::adapter::register_asyn_device_support_for_builder(IocBuilder::new())
         .with_database(db)
-        .db_string(&records("RBKDEFER"), &HashMap::new())
+        .db_string(&records(name), &HashMap::new())
         .unwrap()
         .build()
         .await
         .unwrap();
     // iocInit's `interruptAccept`: the driver's callbacks deliver from here.
     db.scan_control().run();
+    (db, rt)
+}
 
+#[epics_base_rs::epics_test]
+async fn a_readback_during_a_queued_write_ends_at_the_drivers_last_value() {
+    let (db, _rt) = ioc("RBKDEFER").await;
     for (name, put, idle) in [
         ("BO", EpicsValue::Enum(1), EpicsValue::Enum(0)),
         ("I64", EpicsValue::Int64(7), EpicsValue::Int64(0)),
@@ -192,5 +200,45 @@ async fn a_readback_during_a_queued_write_ends_at_the_drivers_last_value() {
             .await
             .unwrap();
         assert_eq!(settled(&db, name, &idle).await, idle, "{name}");
+    }
+}
+
+/// Simulation and IVOA each end a queued write without the second `write_ao`.
+#[epics_base_rs::epics_test]
+async fn a_queued_write_ended_without_its_device_support_defers_no_longer() {
+    let (db, rt) = ioc("RBKENDS").await;
+    // A dbPut, which processes nothing.
+    let put = async |field: &str, value| db.put_pv(&format!("AO.{field}"), value).await.unwrap();
+    put("HHSV", EpicsValue::Enum(3)).await;
+    put("IVOA", EpicsValue::Enum(1)).await;
+    for (field, ends, goes_on) in [
+        ("SIMM", EpicsValue::Enum(1), EpicsValue::Enum(0)),
+        ("HIHI", EpicsValue::Double(1.0), EpicsValue::Double(100.0)),
+    ] {
+        put("HIHI", EpicsValue::Double(100.0)).await;
+        // The write ends on the record's band.
+        let (started, starts) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        spawn_blocking_background(CallbackPriority::Low, move |_| {
+            started.send(()).unwrap();
+            let _ = released.recv();
+        });
+        starts.recv_timeout(FACT_BUDGET).expect("the band is free");
+        let write = db.put_record_field_notify("AO", "VAL", EpicsValue::Double(2.5));
+        let ended = write.await.unwrap().into_handle().expect("the port blocks");
+        put(field, ends).await;
+        drop(release);
+        timeout(FACT_BUDGET, ended).await.unwrap().unwrap();
+        put(field, goes_on).await;
+
+        rt.port_handle().interrupts().notify(InterruptValue {
+            reason: 2,
+            addr: 0,
+            value: ParamValue::Float64(3.0),
+            iface: Some(InterfaceType::Float64),
+            ..Default::default()
+        });
+        let want = EpicsValue::Double(3.0);
+        assert_eq!(settled(&db, "AO", &want).await, want, "{field}");
     }
 }

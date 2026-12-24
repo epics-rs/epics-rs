@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::{AsynError, AsynResult, AsynStatus};
-use crate::interfaces::{InterfaceMask, InterfaceType};
+use crate::interfaces::{InterfaceType, Registered};
 use crate::interrupt::InterruptManager;
 use crate::port::QueueGate;
 use crate::port::{DrvUserInfo, DrvUserRequest, PortDriver};
@@ -244,6 +244,17 @@ impl Drop for Holding {
     }
 }
 
+/// The port lock [`SyncIOHandle::queue_lock_port`] took; dropping it is C's
+/// `queueUnlockPort`. Tied to the thread that took it: only that thread's
+/// requests run inside the lock.
+///
+/// [`SyncIOHandle::queue_lock_port`]: crate::sync_io::SyncIOHandle::queue_lock_port
+#[must_use = "dropping it unlocks the port"]
+pub struct PortLock {
+    _holding: Holding,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
 /// The driver lock [`PortHandle::hold_driver_blocking`] took; dropping it is
 /// C's `unlock()`. Tied to the thread that took it, as a C mutex is.
 pub struct DriverHold<D: PortDriver> {
@@ -388,7 +399,7 @@ pub struct PortHandle {
     /// `findInterface` (asynManager.c:1470-1514); asynRecord uses it to fill
     /// OCTETIV / I32IV / UI32IV / F64IV / OPTIONIV / GPIBIV
     /// (asynRecord.c:1177-1240).
-    interfaces: InterfaceMask,
+    interfaces: Registered,
     /// The trace manager the port's driver was bound to
     /// (`PortServices::bind` at `create_port_runtime`) — C's per-port
     /// `tracePvt`, reached through the port. The registry publishes this one
@@ -420,7 +431,7 @@ pub struct WeakPortHandle {
     multi_device: bool,
     max_addr: i32,
     get_address: crate::port::GetAddress,
-    interfaces: InterfaceMask,
+    interfaces: Registered,
     trace: Arc<TraceManager>,
     sync_lock: crate::port_actor::SyncLock,
     input_eos: crate::port_actor::InputEos,
@@ -451,7 +462,7 @@ impl WeakPortHandle {
             multi_device: self.multi_device,
             max_addr: self.max_addr,
             get_address: self.get_address,
-            interfaces: self.interfaces,
+            interfaces: self.interfaces.clone(),
             trace: self.trace.clone(),
             sync_lock: self.sync_lock.clone(),
             input_eos: self.input_eos.clone(),
@@ -520,7 +531,7 @@ impl PortHandle {
             multi_device: self.multi_device,
             max_addr: self.max_addr,
             get_address: self.get_address,
-            interfaces: self.interfaces,
+            interfaces: self.interfaces.clone(),
             trace: self.trace.clone(),
             sync_lock: self.sync_lock.clone(),
             input_eos: self.input_eos.clone(),
@@ -547,7 +558,7 @@ impl PortHandle {
     /// Does the port implement this interface? The port's `findInterface`
     /// (asynManager.c:1470-1514).
     pub fn has_interface(&self, iface: InterfaceType) -> bool {
-        self.interfaces.has(iface)
+        self.interfaces.mask().has(iface)
     }
 
     /// Set whether this port can perform blocking I/O.
@@ -867,6 +878,16 @@ impl PortHandle {
         )?;
         ran?;
         Ok(holding)
+    }
+
+    /// C `queueLockPort`: `user`'s place in the port's queue, kept.
+    pub(crate) fn queue_lock_port(&self, user: AsynUser) -> AsynResult<PortLock> {
+        let (holding, ran) = self.lend_request("queue_lock_port", RequestOp::NoIo, user)?;
+        ran?;
+        Ok(PortLock {
+            _holding: holding,
+            _thread: std::marker::PhantomData,
+        })
     }
 
     /// Submit a request and block until completion (for sync callers).
@@ -5204,12 +5225,15 @@ mod tests {
     /// is an I/O timeout masquerading as a queue timeout.
     #[test]
     fn a_running_request_is_never_aborted_by_its_queue_deadline() {
-        let (handle, reads) = slow_port(Duration::from_millis(200));
+        // The port thread must get the CPU within the deadline, beside the
+        // real-time threads of the tests that run at the same time.
+        let deadline = Duration::from_millis(500);
+        let (handle, reads) = slow_port(deadline + Duration::from_millis(200));
 
         let res = handle
             .submit_blocking(
                 RequestOp::Int32Read,
-                AsynUser::new(0).with_queue_timeout(Duration::from_millis(20)),
+                AsynUser::new(0).with_queue_timeout(deadline),
             )
             .expect("dequeued at once: the deadline never applies");
         assert_eq!(res.int_val, Some(7));

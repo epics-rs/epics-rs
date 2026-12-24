@@ -20,6 +20,7 @@ pub mod flush;
 use bitflags::bitflags;
 
 use crate::error::{AsynError, AsynResult};
+use crate::interfaces::InterfaceMask;
 use crate::user::AsynUser;
 
 bitflags! {
@@ -152,20 +153,6 @@ pub enum EosSet {
     IllegalLength,
 }
 
-impl EosSet {
-    /// Fold one layer's answer into the chain's. A refusal outranks a store,
-    /// and a store outranks the fall-through — the chain reports the strongest
-    /// thing that happened to the value, and the strongest is the one C would
-    /// have returned from the first layer that owns the terminator.
-    fn merge(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::IllegalLength, _) | (_, Self::IllegalLength) => Self::IllegalLength,
-            (Self::Stored, _) | (_, Self::Stored) => Self::Stored,
-            _ => Self::NotTaken,
-        }
-    }
-}
-
 /// Interpose layer for octet (byte-stream) I/O.
 ///
 /// Each layer receives the `next` handle to delegate to the layer below.
@@ -200,7 +187,7 @@ pub trait OctetInterpose: Send + Sync {
     /// Notify the layer of an input end-of-string change *for the device the
     /// `asynUser` addressed*. Default no-op; only EOS-aware layers
     /// (`eos::EosInterpose`) act on it. C asyn routes `setInputEos` through
-    /// every interpose via `pasynOctet->setInputEos`, `asynUser` and all
+    /// the interposes via `pasynOctet->setInputEos`, `asynUser` and all
     /// (asynInterposeEos.c:289); this is the Rust equivalent so a runtime IEOS
     /// change reaches the installed EOS interpose on the right device.
     ///
@@ -231,6 +218,26 @@ pub trait OctetInterpose: Send + Sync {
 
     /// The output twin of [`Self::input_eos`].
     fn output_eos(&self, _user: &AsynUser) -> Option<&[u8]> {
+        None
+    }
+
+    /// The interfaces besides asynOctet that this layer gives a port without
+    /// them, as C's delay layer registers its asynOption
+    /// (asynInterposeDelay.c:203-204).
+    fn interfaces(&self) -> InterfaceMask {
+        InterfaceMask::NONE
+    }
+
+    /// The value of an option of this layer's own; `None` passes the key on.
+    /// C's layer interposes asynOption beside asynOctet
+    /// (asynInterposeDelay.c:200) and hands a key it does not know to the
+    /// interface below.
+    fn get_option(&self, _user: &AsynUser, _key: &str) -> Option<AsynResult<String>> {
+        None
+    }
+
+    /// The write half of [`Self::get_option`].
+    fn set_option(&mut self, _user: &AsynUser, _key: &str, _value: &str) -> Option<AsynResult<()>> {
         None
     }
 
@@ -356,33 +363,36 @@ impl OctetInterposeStack {
             .map_or(0, |c| c.len())
     }
 
-    /// Forward an input EOS change to the chain the addressed device resolves to.
-    /// EOS-aware layers update that device's terminator; others ignore it (trait
-    /// default). C routes `setInputEos` through the `asynOctet` interface
-    /// `findInterface` returned for that `asynUser`, so it reaches exactly the
-    /// layers that will serve the device's reads.
+    /// Forward an input EOS change to the chain the addressed device resolves to,
+    /// where the outermost layer that takes terminators stores it. C routes
+    /// `setInputEos` through the `asynOctet` interface `findInterface` returned
+    /// for that `asynUser`, so it reaches the layers that will serve the
+    /// device's reads.
     /// Returns what the chain did with it — C's chain either terminates in a
     /// layer that stores the value, refuses the length, or falls through to
     /// the driver's method.
     pub fn set_input_eos(&mut self, user: &AsynUser, eos: &[u8]) -> EosSet {
-        let mut answer = EosSet::NotTaken;
-        if let Some(chain) = self.chain_mut(user.addr) {
-            for layer in chain {
-                answer = answer.merge(layer.set_input_eos(user, eos));
-            }
-        }
-        answer
+        self.first_to_take(user.addr, |layer| layer.set_input_eos(user, eos))
     }
 
     /// Forward an output EOS change (see [`Self::set_input_eos`]).
     pub fn set_output_eos(&mut self, user: &AsynUser, eos: &[u8]) -> EosSet {
-        let mut answer = EosSet::NotTaken;
-        if let Some(chain) = self.chain_mut(user.addr) {
-            for layer in chain {
-                answer = answer.merge(layer.set_output_eos(user, eos));
-            }
-        }
-        answer
+        self.first_to_take(user.addr, |layer| layer.set_output_eos(user, eos))
+    }
+
+    /// The answer of the outermost layer that does not pass the call on; the
+    /// layers below it are not asked, as in C, where each layer holds the next.
+    fn first_to_take(
+        &mut self,
+        addr: i32,
+        mut ask: impl FnMut(&mut dyn OctetInterpose) -> EosSet,
+    ) -> EosSet {
+        self.chain_mut(addr)
+            .into_iter()
+            .flatten()
+            .map(|layer| ask(layer.as_mut()))
+            .find(|answer| *answer != EosSet::NotTaken)
+            .unwrap_or(EosSet::NotTaken)
     }
 
     /// The input terminator the addressed device's chain answers with: the
@@ -403,6 +413,39 @@ impl OctetInterposeStack {
             .iter()
             .find_map(|l| l.output_eos(user))
             .map(<[u8]>::to_vec)
+    }
+
+    /// The chains an option on `addr` is looked for in: the device's, then the
+    /// port's. C resolves an interface per type (`findInterface`,
+    /// asynManager.c:1494-1503), so a device whose layers have no options uses
+    /// those of the port's layers, unlike its octet transfers.
+    fn option_chains(&self, addr: i32) -> impl Iterator<Item = i32> + use<> {
+        let device = crate::port::eos_device_key(self.multi_device, addr);
+        std::iter::once(device).chain((device != PORT_CHAIN).then_some(PORT_CHAIN))
+    }
+
+    /// The answer of the outermost layer that has the option, `None` when it
+    /// is the driver's to answer.
+    pub fn get_option(&self, user: &AsynUser, key: &str) -> Option<AsynResult<String>> {
+        self.option_chains(user.addr)
+            .filter_map(|chain| self.chains.get(&chain))
+            .flatten()
+            .find_map(|layer| layer.get_option(user, key))
+    }
+
+    /// The write half of [`Self::get_option`].
+    pub fn set_option(
+        &mut self,
+        user: &AsynUser,
+        key: &str,
+        value: &str,
+    ) -> Option<AsynResult<()>> {
+        self.option_chains(user.addr).find_map(|chain| {
+            let layers = self.chains.get_mut(&chain)?;
+            layers
+                .iter_mut()
+                .find_map(|layer| layer.set_option(user, key, value))
+        })
     }
 
     /// Tell every layer, on every device's chain, that the port's connection
@@ -698,6 +741,60 @@ mod tests {
 
         stack.dispatch_flush(&mut user, &mut base).unwrap();
         assert!(base.flushed);
+    }
+
+    use eos::{EosConfig, EosInterpose};
+
+    /// The driver's EOS layer and one an `asynInterposeEosConfig` put above it.
+    fn two_eos_layers(outer_process_in: bool) -> OctetInterposeStack {
+        let mut stack = OctetInterposeStack::new(false);
+        stack.install(-1, Box::new(EosInterpose::default()));
+        stack.install(
+            -1,
+            Box::new(EosInterpose::with_processing(
+                EosConfig::default(),
+                outer_process_in,
+                true,
+            )),
+        );
+        stack
+    }
+
+    #[test]
+    fn only_the_outermost_eos_layer_takes_an_output_terminator() {
+        let mut user = AsynUser::default();
+        let mut stack = two_eos_layers(true);
+        assert_eq!(stack.set_output_eos(&user, b"\r"), EosSet::Stored);
+
+        let mut base = MockBase::new(b"");
+        stack.dispatch_write(&mut user, b"cmd", &mut base).unwrap();
+        assert_eq!(base.written, b"cmd\r");
+    }
+
+    #[test]
+    fn the_first_layer_that_takes_an_input_terminator_keeps_it() {
+        let user = AsynUser::default();
+        for (outer_takes, seen_below) in [(true, None), (false, Some(b"\r".to_vec()))] {
+            let mut stack = two_eos_layers(outer_takes);
+            stack.install(-1, Box::new(PassthroughInterpose));
+            assert_eq!(stack.set_input_eos(&user, b"\r"), EosSet::Stored);
+
+            let inner = stack.chain(-1).unwrap()[2].input_eos(&user);
+            assert_eq!(
+                inner.filter(|eos| !eos.is_empty()).map(<[u8]>::to_vec),
+                seen_below
+            );
+        }
+    }
+
+    #[test]
+    fn a_terminator_no_layer_takes_is_the_driver_s() {
+        let user = AsynUser::default();
+        let mut stack = OctetInterposeStack::new(false);
+        assert_eq!(stack.set_input_eos(&user, b"\r"), EosSet::NotTaken);
+        stack.install(-1, Box::new(PassthroughInterpose));
+        assert_eq!(stack.set_input_eos(&user, b"\r"), EosSet::NotTaken);
+        assert_eq!(stack.set_output_eos(&user, b"\r"), EosSet::NotTaken);
     }
 
     /// R9-56. C `interposeInterface` (asynManager.c:2209-2219) makes each newly

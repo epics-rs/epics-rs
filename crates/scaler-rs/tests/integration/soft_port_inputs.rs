@@ -59,7 +59,7 @@ async fn put(db: &PvDatabase, record: &str, value: EpicsValue) {
         .unwrap();
 }
 
-// RTEMS-EXEC-MODEL-ALLOW(4): checked, not waived — ran and passed on the exec
+// RTEMS-EXEC-MODEL-ALLOW(5): checked, not waived — ran and passed on the exec
 // backend (`EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p scaler-rs
 // --test integration soft_port_inputs::`). No CA server is built; the reactor
 // comes from `#[tokio::test]`, which the backend does not remove.
@@ -82,6 +82,45 @@ async fn an_ai_input_updates_its_count() {
     let (ports, db) = port().await;
     put(&db, "IN3", EpicsValue::Double(5.0)).await;
     counts(&ports, 2, 5).await;
+}
+
+/// C takes the posts on the CA client's thread, so an input that never stops
+/// posting holds up neither the band the scaler's own callback runs on nor
+/// the inputs behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn posts_take_turns_with_the_band_and_the_inputs_with_each_other() {
+    use epics_base_rs::runtime::task::{CallbackPriority, spawn_background};
+    let (ports, db) = port().await;
+    let driver = ports.device_support("P").unwrap().driver();
+
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    drop(spawn_background(CallbackPriority::Medium, async move {
+        started_tx.send(()).unwrap();
+        let _ = held.recv();
+    }));
+    started.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+    for v in [12.0, 13.0] {
+        put(&db, "IN3", EpicsValue::Double(v)).await;
+    }
+    put(&db, "IN4", EpicsValue::Long(50)).await;
+    let read = move || {
+        let mut counts = [0u32; MAX_SCALER_CHANNELS];
+        driver.lock().unwrap().read(&mut counts).unwrap();
+        counts[2..4].to_vec()
+    };
+    let turns = spawn_background(CallbackPriority::Medium, async move {
+        let first = read();
+        (
+            first,
+            spawn_background(CallbackPriority::Medium, async move { read() }),
+        )
+    });
+    drop(release);
+    let (first, second) = turns.await.unwrap();
+    assert_eq!(first, [12, 0]);
+    assert_eq!(second.await.unwrap(), [12, 50]);
+    counts(&ports, 2, 13).await;
 }
 
 /// C's arm writes 0 to each input and the next read takes the input live. A

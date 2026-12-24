@@ -1107,6 +1107,22 @@ pub trait DeviceSupport: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// Stores in `record`, and in `common` as `precord->time`, what a driver's
+    /// callback left with the device since the last call, and returns the post
+    /// that goes with it. A callback that
+    /// comes with the driver's port locked must not wait for the record's
+    /// lock, whose holder may be waiting for the port: it leaves the value
+    /// with the device and calls
+    /// [`AsyncDbHandle::owe_landing`](crate::server::database::AsyncDbHandle::owe_landing),
+    /// which has this called. Default: nothing left.
+    fn land_callback(
+        &mut self,
+        _record: &mut dyn Record,
+        _common: &mut CommonFields,
+    ) -> Option<DevicePost> {
+        None
+    }
+
     /// Whether this device drives record processing from its own callback
     /// channel independently of the runtime `SCAN` menu.
     ///
@@ -1196,11 +1212,15 @@ pub trait DeviceSupport: Send + Sync + 'static {
     /// C's second `write_xxx` call: the pass that completes a
     /// [`WriteStart::Pending`] write runs it where `writeValue` runs, so
     /// IVOA can skip it (`boRecord.c:221-245`), and before `monitor()`. It
-    /// takes the write's result for [`Self::last_alarm`], raised next, may
-    /// set the record's fields (`devMW100_bo.c:192-200` drops a trigger's VAL to 0), and
-    /// requests a driver callback devAsyn deferred while the write held the
-    /// record (`devAsynInt32.c:1013-1018`). Default no-op.
+    /// takes the write's result for [`Self::last_alarm`], raised next, and may
+    /// set the record's fields (`devMW100_bo.c:192-200` drops a trigger's VAL to 0).
+    /// Default no-op.
     fn async_write_completed(&mut self, _record: &mut dyn Record) {}
+
+    /// The record's PACT is released, whichever way its processing ended:
+    /// IVOA and simulation end a [`WriteStart::Pending`] write without
+    /// [`Self::async_write_completed`]. Default no-op.
+    fn pact_released(&mut self) {}
 
     /// Whether a driver-callback (`asyn:READBACK`) processing cycle replaces
     /// this device's output stage with a value readback.

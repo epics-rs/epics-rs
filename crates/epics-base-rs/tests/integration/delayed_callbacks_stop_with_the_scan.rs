@@ -140,13 +140,24 @@ struct BusyBand(Shared);
 
 impl BusyBand {
     fn take() -> Self {
+        let band = Self::request();
+        band.held();
+        band
+    }
+
+    /// Queued behind what the band was asked before.
+    fn request() -> Self {
         let band = BusyBand(Shared::default());
         request_cell(
             CallbackPriority::Low,
             &CallbackCell::new(Holder(band.0.clone())),
         )
         .unwrap();
-        let (hold, cv) = &*band.0;
+        band
+    }
+
+    fn held(&self) {
+        let (hold, cv) = &*self.0;
         let (held, wait) = cv
             .wait_timeout_while(hold.lock().unwrap(), fact_budget::FACT_BUDGET, |h| {
                 !h.running
@@ -154,7 +165,6 @@ impl BusyBand {
             .unwrap();
         drop(held);
         assert!(!wait.timed_out(), "the low band never took the holder");
-        band
     }
 }
 
@@ -193,6 +203,26 @@ async fn the_delay_expired() {
     until("the delay expired", || expired.load(Ordering::Acquire)).await;
 }
 
+/// An IOC stopped while the delay `rec` armed was running: a try the machine
+/// was too slow for is made again on a fresh one.
+async fn stopped_inside_the_delay(
+    rec: &str,
+    armed: impl Fn(&PvDatabase) -> bool,
+) -> Arc<PvDatabase> {
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    loop {
+        let db = ioc().await;
+        let before = Instant::now();
+        process(&db, rec).await;
+        until("the delay armed", || armed(&db)).await;
+        db.scan_control().stop();
+        if before.elapsed() < DELAY {
+            return db;
+        }
+        assert!(Instant::now() < deadline, "no stop fell inside the delay");
+    }
+}
+
 #[epics_macros_rs::epics_test]
 async fn a_seq_group_behind_its_delay_runs_while_the_ioc_runs() {
     let db = ioc().await;
@@ -214,10 +244,7 @@ async fn a_seq_group_behind_its_delay_runs_while_the_ioc_is_paused() {
 
 #[epics_macros_rs::epics_test]
 async fn a_seq_group_behind_its_delay_never_runs_once_shutdown_began() {
-    let db = ioc().await;
-    process(&db, "S").await;
-    until("A=1", || read(&db, "A") == 1.0).await;
-    db.scan_control().stop();
+    let db = stopped_inside_the_delay("S", |db| read(db, "A") == 1.0).await;
     past_the_delay().await;
     assert_eq!(read(&db, "B"), 0.0, "group 1 ran after scanStop");
 }
@@ -231,9 +258,7 @@ async fn a_throttle_cooldown_fires_while_the_ioc_runs() {
 
 #[epics_macros_rs::epics_test]
 async fn a_throttle_cooldown_never_fires_once_shutdown_began() {
-    let db = ioc().await;
-    process(&db, "T").await;
-    db.scan_control().stop();
+    let db = stopped_inside_the_delay("T", |_| true).await;
     past_the_delay().await;
     assert_eq!(fires(&db, "T"), 0, "delayFuncCallback ran after scanStop");
 }
@@ -261,9 +286,13 @@ async fn a_seq_group_whose_delay_expired_before_shutdown_runs_once_the_band_free
         return;
     }
     let db = ioc().await;
+    let first = BusyBand::take();
     process(&db, "S").await;
-    until("A=1", || read(&db, "A") == 1.0).await;
-    let band = BusyBand::take();
+    // Queued between group 0 and whatever group 0's delay asks for.
+    let band = BusyBand::request();
+    drop(first);
+    band.held();
+    assert_eq!(read(&db, "A"), 1.0);
     the_delay_expired().await;
     assert_eq!(read(&db, "B"), 0.0);
     db.scan_control().stop();

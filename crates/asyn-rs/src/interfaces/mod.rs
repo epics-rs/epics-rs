@@ -16,6 +16,9 @@ pub mod motor;
 pub mod uint32_digital;
 pub mod uint64;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
 /// Type-safe interface type enum replacing string-based dispatch.
 ///
 /// Note: `UInt64` is a **Rust extension** with no upstream asyn C
@@ -239,6 +242,26 @@ impl InterfaceMask {
         ]
         .into_iter()
         .filter(move |&iface| self.has(iface))
+    }
+}
+
+/// The interfaces registered on one port, C's `interfaceList`: the driver's,
+/// and those a layer registers after it. Shared with the port's handles, whose
+/// `findInterface` reads it.
+#[derive(Clone)]
+pub(crate) struct Registered(Arc<AtomicU32>);
+
+impl Registered {
+    pub(crate) fn new(mask: InterfaceMask) -> Self {
+        Self(Arc::new(AtomicU32::new(mask.0)))
+    }
+
+    pub(crate) fn register(&self, mask: InterfaceMask) {
+        self.0.fetch_or(mask.0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn mask(&self) -> InterfaceMask {
+        InterfaceMask(self.0.load(Ordering::Relaxed))
     }
 }
 

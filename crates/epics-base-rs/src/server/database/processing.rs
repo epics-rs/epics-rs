@@ -383,7 +383,7 @@ impl RecordBand {
 /// it to the completing pass as `pPvt->result.status` does, a read's stays
 /// with the device support that ran it.
 #[derive(Clone)]
-pub struct DeviceDone(Arc<crate::runtime::background::CallbackCell<DeviceReentry>>);
+pub struct DeviceDone(Arc<crate::runtime::background::QueueCell<DeviceReentry>>);
 
 impl DeviceDone {
     /// The cell for `record` of `db`, on the band its `PRIO` selects.
@@ -413,7 +413,7 @@ impl DeviceDone {
         band: RecordBand,
         generation: Arc<AtomicU64>,
     ) -> Self {
-        DeviceDone(crate::runtime::background::CallbackCell::new(
+        DeviceDone(crate::runtime::background::QueueTurns::cell(
             DeviceReentry {
                 db,
                 name,
@@ -459,7 +459,7 @@ impl DeviceDone {
     /// (`aoRecord.c:585`).
     pub(crate) fn complete_after(&self, delay: std::time::Duration) {
         let done = self.clone();
-        // The task is C's ProcessCallback, so it drains the pass itself.
+        // The task is C's ProcessCallback, so it runs the pass itself.
         self.database()
             .spawn_callback_after(self.priority(), delay, async move {
                 done.complete_now();
@@ -477,29 +477,24 @@ impl DeviceDone {
 
     /// One pass per request, in order, as C's asyn callback processes the
     /// record once per callback (devMcaAsyn.c:357-382). Only the first pass
-    /// owed to an idle cell requests a run, and that run drains every pass
-    /// owed until none is: one at a time on one worker, as C runs them on
-    /// the port thread, however many workers the band has.
+    /// owed to an idle cell requests a run, and a run that leaves some owed
+    /// requests the next: one at a time, as C runs them on the port thread,
+    /// however many workers the band has.
     fn owe(&self, priority: crate::runtime::task::CallbackPriority, completion: Completion) {
         let body = self.0.body();
-        // Judged before it is owed: a run already draining the cell takes
-        // what it finds owed, admitted or not.
-        if !admits_cell_request(&body.db) || !self.push(completion) {
-            return;
-        }
-        if crate::runtime::task::request_cell(priority, &self.0).is_err() {
-            // Only `NotInit`: no run will drain them, so the next pass owed
-            // requests afresh.
-            let mut owed = body.owed.lock().unwrap();
-            *owed = Owed::default();
-            body.pending.store(0, Ordering::Release);
+        // Judged before it is owed: the runs take what they find owed,
+        // admitted or not.
+        if admits_cell_request(&body.db) && self.push(completion) {
+            if crate::runtime::task::request_cell(priority, &self.0).is_err() {
+                crate::runtime::background::QueueBody::refused(&**body);
+            }
         }
     }
 
     /// [`Self::complete`] on the calling thread, for a callback that runs
     /// the record's `process()` itself before it goes on (StreamEpics.cc
-    /// `recordProcessCallback`). The caller holds no lock set. A run already
-    /// draining the cell on another thread takes this pass after its own.
+    /// `recordProcessCallback`). The caller holds no lock set. A pass owed
+    /// already leaves this one to a run after its own, on the record's band.
     pub fn complete_now(&self) {
         use crate::runtime::background::CallbackBody;
         if self.push(Completion::Write) {
@@ -510,8 +505,8 @@ impl DeviceDone {
     /// [`Self::reprocess`] on the calling thread: C devMcaAsyn's port-thread
     /// callback, which runs `dbScanLock; process; dbScanUnlock` itself
     /// (devMcaAsyn.c:359-361, :381-383) and so never meets a full band. The
-    /// caller holds no lock set. A run already draining the cell on another
-    /// thread takes this pass after its own.
+    /// caller holds no lock set. A pass owed already leaves this one to a run
+    /// after its own, on the record's band.
     pub fn reprocess_now(&self) {
         use crate::runtime::background::CallbackBody;
         if self.push(Completion::Read) {
@@ -520,7 +515,7 @@ impl DeviceDone {
     }
 
     /// Owe `completion`; true when the cell was idle, so the caller owns
-    /// the run that drains it.
+    /// the run that takes it.
     fn push(&self, completion: Completion) -> bool {
         let body = self.0.body();
         let mut owed = body.owed.lock().unwrap();
@@ -676,39 +671,45 @@ struct DeviceReentry {
     epoch: AtomicU64,
     owed: std::sync::Mutex<Owed>,
     /// Passes owed and not yet run to their end, counted under `owed` after
-    /// the push: nonzero is the one run that drains them.
+    /// the push: nonzero is the one run that takes them.
     pending: std::sync::atomic::AtomicUsize,
 }
 
-impl crate::runtime::background::CallbackBody for DeviceReentry {
-    fn run(&self) {
-        let Some(inner) = self.db.upgrade() else {
-            return;
+impl crate::runtime::background::QueueBody for DeviceReentry {
+    fn queued(&self) -> usize {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    fn serve_oldest(&self) -> Option<crate::runtime::task::CallbackPriority> {
+        let db = PvDatabase {
+            inner: self.db.upgrade()?,
         };
-        let db = PvDatabase { inner };
-        loop {
-            // Counted after it was pushed, so the run owed a pass finds it.
-            let completion = self.owed.lock().unwrap().pop().expect("a pass owed");
-            match completion {
-                Completion::Write => {
-                    let _ = db.complete_async_write(&self.name);
-                }
-                Completion::Put => db.complete_async_put(&self.name),
-                Completion::Read => {
-                    if let Some(rec) = db.get_record_no_resolve(&self.name) {
-                        let _ = db.reenter_if_current(
-                            ProcessTarget::Resolved(&self.name, &rec),
-                            &self.generation,
-                            self.epoch.load(Ordering::Acquire),
-                        );
-                    }
-                }
+        let completion = self.owed.lock().unwrap().pop()?;
+        match completion {
+            Completion::Write => {
+                let _ = db.complete_async_write(&self.name);
             }
-            // A pass owed while this one ran requested no run: it is ours.
-            if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
-                return;
+            Completion::Put => db.complete_async_put(&self.name),
+            Completion::Read => {
+                if let Some(rec) = db.get_record_no_resolve(&self.name) {
+                    let _ = db.reenter_if_current(
+                        ProcessTarget::Resolved(&self.name, &rec),
+                        &self.generation,
+                        self.epoch.load(Ordering::Acquire),
+                    );
+                }
             }
         }
+        // A pass owed while this one ran requested no run: it is ours to
+        // serve or to request.
+        (self.pending.fetch_sub(1, Ordering::AcqRel) != 1).then(|| self.band.priority())
+    }
+
+    /// The next pass owed requests afresh.
+    fn refused(&self) {
+        let mut owed = self.owed.lock().unwrap();
+        *owed = Owed::default();
+        self.pending.store(0, Ordering::Release);
     }
 }
 
@@ -1876,6 +1877,28 @@ impl AsyncDbHandle {
             held.with_device(|record, common, dev| dev.io_intr_callback(record, common))
                 .unwrap_or(crate::server::device_support::IoIntrAction::Skip)
         })
+    }
+
+    /// Has the record's device asked for what a driver's callback left with it
+    /// ([`land_callback`](crate::server::device_support::DeviceSupport::land_callback))
+    /// where C's callback has its turn under `dbScanLock`, without waiting for
+    /// it: by the next thread that takes the record's lock set, before it
+    /// reads any record. On a thread that holds the set, now; from inside the
+    /// record's own dset call, once that returns. `false` if there is no such
+    /// record.
+    pub fn owe_landing(&self, name: impl AsRef<[u8]>) -> bool {
+        let Some(rec) = self.db().and_then(|db| db.get_record(name.as_ref())) else {
+            return false;
+        };
+        if !rec.lock_record().held_by_this_thread() {
+            super::owe_fresh_hold(&rec);
+        } else if rec.busy_on_this_thread() {
+            let own = rec.clone();
+            super::owe_callback(&rec, Box::new(move || own.land_callback()));
+        } else {
+            rec.land_callback();
+        }
+        true
     }
 
     /// [`with_instance`](Self::with_instance) for device support whose run
@@ -4183,12 +4206,14 @@ impl PvDatabase {
     }
 
     /// An output's callback-readback read, in its OUT stage: the device sets
-    /// VAL (and states UDF) from the callback; whether the read failed.
-    fn read_callback_value(instance: &mut RecordInstance) -> bool {
+    /// VAL (and states UDF) from the callback; whether the read failed. The
+    /// record stamped before it, so a `TIME` that `tsel`'s stamp left to the
+    /// device is taken here, with the value it belongs to.
+    fn read_callback_value(instance: &mut RecordInstance, tsel: super::TselStamp) -> bool {
         let Some(mut dev) = instance.device.take() else {
             return false;
         };
-        let failed = match dev.read(&mut *instance.record) {
+        let failed = match dev.read_common(&mut *instance.record, &mut instance.common) {
             Ok(outcome) => {
                 use crate::server::device_support::DeviceUdf;
                 match outcome.udf() {
@@ -4201,7 +4226,27 @@ impl PvDatabase {
             Err(_) => true,
         };
         instance.device = Some(dev);
+        if tsel.left_time_to_device(&instance.common) {
+            Self::take_device_time(instance);
+        }
         failed
+    }
+
+    /// Store the time and the tag the device gave with its last value. C
+    /// device support writes `prec->time` and `prec->utag` itself; they are
+    /// read in one borrow, so the pair is of one value.
+    #[inline(always)]
+    fn take_device_time(instance: &mut RecordInstance) {
+        let Some(dev) = &instance.device else {
+            return;
+        };
+        let (time, utag) = (dev.last_timestamp(), dev.last_utag());
+        if let Some(time) = time {
+            instance.common.time = time;
+        }
+        if let Some(utag) = utag {
+            instance.common.utag = utag;
+        }
     }
 
     /// Arm the frame's output driver-callback cycle before its readback pass
@@ -4318,7 +4363,7 @@ impl PvDatabase {
         visited: &mut ProcStack,
         acquire_gate: bool,
         is_continuation: bool,
-        device_callback: bool,
+        mut device_callback: bool,
     ) -> CaResult<()> {
         // A `None` here found the name already present, so the marker is the
         // outer frame's and there is nothing to unwind.
@@ -4350,16 +4395,6 @@ impl PvDatabase {
             FrameGate::of_held(rec.lock_record())
         };
 
-        // C `outputCallbackCallback` arms, runs `dbProcess` and reconciles
-        // under one `dbScanLock` (devAsynInt32.c:627-645), so no other pass
-        // of the record runs between the arm and the pass it armed. A pass
-        // that never reaches the read stage (PACT, a breakpoint) leaves the
-        // arm set, and reconcile drops the stale ring entry as C's
-        // `getCallbackValue` fallback does.
-        if device_callback {
-            Self::arm_readback_callback(record_gate.frame(rec));
-        }
-
         // Breakpoint hook, C `dbAccess.c:504-515`:
         //
         //     if (lset_stack_count != 0) {
@@ -4388,21 +4423,43 @@ impl PvDatabase {
         let mut traced = false;
         if debug_armed() && !is_continuation {
             if let Some(table) = self.breakpoints_if_debugging() {
-                if table.before_process(self, name)
+                // A readback output's value goes with the pass that is put off
+                // (devAsynInt32.c:632-640), which leaves an ordinary one.
+                let callback = device_callback
+                    && !record_gate
+                        .frame(rec)
+                        .read()
+                        .device
+                        .as_ref()
+                        .is_some_and(|d| d.output_callback_readback());
+                if table.before_process(self, name, callback)
                     == crate::server::database::breakpoint::Before::Skip
                 {
                     // C's `goto all_done`, which unwinds the same way the normal
                     // path does. `visited` was inserted by the prelude above and
                     // this frame owns it, so it comes out here as it would below.
                     if device_callback {
+                        Self::arm_readback_callback(record_gate.frame(rec));
                         Self::reconcile_readback_callback(record_gate.frame(rec));
                     }
                     visited.release(rec);
                     return Ok(());
                 }
+                device_callback |= table.goes_on_as_callback(name);
             }
             let frame = record_gate.frame(rec);
             traced = frame.trace_enter(frame.read().common.tpro != 0);
+        }
+
+        // C `outputCallbackCallback` arms, runs `dbProcess` and reconciles
+        // under one `dbScanLock` (devAsynInt32.c:627-645), so no other pass
+        // of the record runs between the arm and the pass it armed: a stop
+        // above gives the set up, so the arm comes after it. A pass that
+        // never reaches the read stage (PACT, a breakpoint) leaves the arm
+        // set, and reconcile drops the stale ring entry as C's
+        // `getCallbackValue` fallback does.
+        if device_callback {
+            Self::arm_readback_callback(record_gate.frame(rec));
         }
 
         // NO `.await` may appear below this line while `_record_gate` is
@@ -4457,13 +4514,17 @@ impl PvDatabase {
     /// chain below may park inside the breakpoint hook. That is legal on this
     /// call and on no other: the caller is the lock set's dedicated thread,
     /// which exists to be parked, never a runtime worker.
-    pub(crate) fn process_record_for_breakpoint(&self, name: &[u8]) -> CaResult<()> {
+    pub(crate) fn process_record_for_breakpoint(
+        &self,
+        name: &[u8],
+        device_callback: bool,
+    ) -> CaResult<()> {
         self.run_process_frame(
             ProcessTarget::Name(name),
             &mut ProcStack::new(),
             true,
             false,
-            false,
+            device_callback,
         )
     }
 
@@ -8614,25 +8675,8 @@ impl PvDatabase {
                 // device time; here the device time lands just below.
                 let begun = instance.common.begin_stamp();
 
-                // Device support timestamp override
                 if !is_soft {
-                    let (dev_ts, dev_utag) = if let Some(ref dev) = instance.device {
-                        (dev.last_timestamp(), dev.last_utag())
-                    } else {
-                        (None, None)
-                    };
-                    if let Some(ts) = dev_ts {
-                        instance.common.time = ts;
-                    }
-                    // C device support writes `prec->utag` directly during
-                    // `read()` — the event-system pulse-id path, since
-                    // `epicsTimeStamp` carries no tag. Adopt the device's
-                    // userTag when it supplies one; read in the same `dev`
-                    // borrow as the timestamp above so the time/tag pair is a
-                    // single consistent device snapshot.
-                    if let Some(utag) = dev_utag {
-                        instance.common.utag = utag;
-                    }
+                    Self::take_device_time(instance);
                 }
 
                 // The soft-channel half of the same override: for a `Soft
@@ -9044,7 +9088,7 @@ impl PvDatabase {
                             // cycles like any other C `dbProcess`: the motor record's
                             // retry / backlash / NTM-stop commands are emitted on exactly
                             // these passes.
-                            let read_failed = Self::read_callback_value(instance);
+                            let read_failed = Self::read_callback_value(instance, tsel);
                             if rec.callbacks_owed() {
                                 guard.run_owed_callbacks();
                                 instance = guard.hold();
@@ -10954,24 +10998,8 @@ impl PvDatabase {
                 // device time; here the device time lands just below.
                 let begun = instance.common.begin_stamp();
 
-                // Device support timestamp override. C device support writes
-                // `prec->utag` directly during `read()` — the event-system
-                // pulse-id path, since `epicsTimeStamp` carries no tag. Adopt the
-                // device's userTag when it supplies one; read in the same `dev`
-                // borrow as the timestamp so the time/tag pair is a single
-                // consistent device snapshot.
                 if !is_soft {
-                    let (dev_ts, dev_utag) = if let Some(ref dev) = instance.device {
-                        (dev.last_timestamp(), dev.last_utag())
-                    } else {
-                        (None, None)
-                    };
-                    if let Some(ts) = dev_ts {
-                        instance.common.time = ts;
-                    }
-                    if let Some(utag) = dev_utag {
-                        instance.common.utag = utag;
-                    }
+                    Self::take_device_time(&mut instance);
                 }
 
                 // Stamped before the alarm hooks, as the sync path is (C
@@ -14500,6 +14528,47 @@ mod write_done_prio_tests {
         let held = rec.write();
         assert_eq!(held.common.prio, 2);
         assert_eq!(cell.priority(), CallbackPriority::High);
+    }
+}
+
+#[cfg(test)]
+mod device_reentry_tests {
+    use std::sync::atomic::Ordering;
+
+    use crate::runtime::task::{CallbackPriority, spawn_background};
+    use crate::server::database::PvDatabase;
+    use crate::server::records::ao::AoRecord;
+
+    #[epics_macros_rs::epics_test]
+    async fn a_run_takes_all_the_passes_owed() {
+        crate::runtime::task::background_arm();
+        let db = PvDatabase::new();
+        db.add_record("P:AO", Box::new(AoRecord::new(0.0)))
+            .await
+            .unwrap();
+        db.scan_control().run();
+        let done = db.get_record("P:AO").unwrap().read().device_done.clone();
+        let band = done.priority();
+        let pending = |band: CallbackPriority| {
+            let done = done.clone();
+            spawn_background(band, async move {
+                done.0.body().pending.load(Ordering::Acquire)
+            })
+        };
+
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        drop(spawn_background(band, async move {
+            started_tx.send(()).unwrap();
+            let _ = held.recv();
+        }));
+        started.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        for _ in 0..51 {
+            done.reprocess(band);
+        }
+        let behind = pending(band);
+        drop(release);
+        assert_eq!(behind.await.unwrap(), 0);
     }
 }
 

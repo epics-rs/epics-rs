@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Instant;
 
 use epics_base_rs::error::{CaError, CaResult};
+use epics_base_rs::runtime::background::{QueueCell, QueueTurns};
 use epics_base_rs::server::database::{AsyncDbHandle, RecordBand};
 use epics_base_rs::server::recgbl::simm::LinkFetch;
 use epics_base_rs::server::record::dbd_generated::DB_COMMON_FIELDS;
@@ -640,8 +641,7 @@ pub struct SscanRecord {
     pub(crate) name: String,
     pub(crate) handle: Option<AsyncDbHandle>,
     pub(crate) inbox: std::sync::Arc<links::Inbox>,
-    pub(crate) link_events:
-        Option<std::sync::Arc<epics_base_rs::runtime::background::CallbackCell<links::LinkEvents>>>,
+    pub(crate) link_events: Option<std::sync::Arc<QueueCell<links::LinkEvents>>>,
     /// The band every callback request reads at the time it is made. C
     /// sets it at `init_record` and on a `PRIO` special
     /// (sscanRecord.c:872-876, :1628); here a `PRIO` put needs neither.
@@ -1445,7 +1445,11 @@ impl Record for SscanRecord {
 
     fn set_async_context(&mut self, name: RecordName, db: AsyncDbHandle) {
         self.name = String::from_utf8_lossy(name.as_bytes()).into_owned();
-        self.link_events = Some(links::LinkEvents::cell(db.clone(), self.name.clone()));
+        self.link_events = Some(QueueTurns::cell(links::LinkEvents {
+            h: db.clone(),
+            name: self.name.clone(),
+            inbox: self.inbox.clone(),
+        }));
         self.dly = Some(epics_base_rs::runtime::background::CallbackCell::new(
             DelayExpiry {
                 h: db.clone(),

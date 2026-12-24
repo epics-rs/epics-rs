@@ -20,7 +20,7 @@ use epics_libcom_rs::runtime::task::block_on_thread_loop;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::{AsynError, AsynResult, AsynStatus};
-use crate::interfaces::{InterfaceMask, InterfaceType};
+use crate::interfaces::{InterfaceMask, InterfaceType, Registered};
 use crate::interpose::EomReason;
 use crate::interrupt::InterruptValue;
 use crate::param::ParamValue;
@@ -219,7 +219,7 @@ impl InputEos {
 #[derive(Clone)]
 pub(crate) struct ActorLink {
     pub(crate) id: ActorId,
-    pub(crate) interfaces: InterfaceMask,
+    pub(crate) interfaces: Registered,
     /// The queue the actor drains [`RequestCell`]s from.
     pub(crate) cells: Arc<CellQueue>,
     pub(crate) gate: QueueGate,
@@ -239,7 +239,7 @@ impl ActorLink {
         cells.close();
         Self {
             id: ActorId::new(),
-            interfaces: InterfaceMask::NONE,
+            interfaces: Registered::new(InterfaceMask::NONE),
             cells,
             gate: QueueGate::open(),
             devices: crate::port::DeviceTable::detached(),
@@ -1740,7 +1740,7 @@ impl PortActor {
     pub(crate) fn link(&self) -> ActorLink {
         ActorLink {
             id: self.id,
-            interfaces: self.driver.base().interface_mask(),
+            interfaces: self.driver.base().registered_interfaces(),
             cells: Arc::clone(&self.cells),
             gate: self.driver.base().queue_gate(),
             devices: self.driver.base().device_table(),
@@ -3923,7 +3923,10 @@ impl PortActor {
             },
             RequestOp::GetOption { key } => {
                 // The request's own AsynUser, as `SetOption` below.
-                let val = self.driver.get_option(user, key)?;
+                let val = match self.driver.base().interpose_octet.get_option(user, key) {
+                    Some(answer) => answer?,
+                    None => self.driver.get_option(user, key)?,
+                };
                 Ok(RequestResult::option_read(val))
             }
             RequestOp::SetOption { key, value } => {
@@ -3931,7 +3934,11 @@ impl PortActor {
                 // pasynUser (asynRecord.c:1758-1832 passes the record's, whose
                 // timeout is TMOT; asynShellCommands.c:119 passes iocsh's 2 s).
                 // A COM port's negotiation is bounded by exactly that timeout.
-                self.driver.set_option(user, key, value)?;
+                let layers = &mut self.driver.base_mut().interpose_octet;
+                match layers.set_option(user, key, value) {
+                    Some(answer) => answer?,
+                    None => self.driver.set_option(user, key, value)?,
+                }
                 Ok(RequestResult::write_ok())
             }
             RequestOp::Report { level, sync_locked } => {

@@ -4026,7 +4026,7 @@ impl RecordCell {
     /// [`Self::no_elements`] as C's `dbNameToAddr` RUNS it: the record's
     /// `cvt_dbaddr` too, on the field's first resolve ([`Self::cvt_resolved`]),
     /// now if the record is free, else owed to the next fresh hold of its set
-    /// (`record_lock::owe_cvt`).
+    /// (`record_lock::owe_fresh_hold`).
     pub(crate) fn resolve_addr(self: &Arc<Self>, field: &str) -> Option<u32> {
         use std::sync::atomic::Ordering::{Relaxed, Release};
         let count = self.no_elements(field)?;
@@ -4045,7 +4045,7 @@ impl RecordCell {
             match self.try_read() {
                 // SAFETY: `_held` is a shared borrow of this record.
                 Some(_held) => unsafe { self.apply_cvt_pending() },
-                None => crate::server::database::owe_cvt(self),
+                None => crate::server::database::owe_fresh_hold(self),
             }
         }
         Some(count)
@@ -4381,6 +4381,19 @@ impl RecordCell {
         RecordMut {
             cell: self,
             _set: None,
+        }
+    }
+
+    /// Has the bound device store what a driver's callback left with it
+    /// ([`DeviceSupport::land_callback`](crate::server::device_support::DeviceSupport::land_callback)),
+    /// and posts what it returns.
+    pub(crate) fn land_callback(&self) {
+        let mut guard = self.write();
+        let instance = &mut *guard;
+        if let Some(dev) = instance.device.as_mut()
+            && let Some(post) = dev.land_callback(&mut *instance.record, &mut instance.common)
+        {
+            instance.post_device_values(vec![post]);
         }
     }
 
@@ -9562,6 +9575,9 @@ impl RecordInstance {
     /// that did not.
     pub fn leave_pact(&mut self) -> PactExit {
         self.pact.release();
+        if let Some(dev) = self.device.as_mut() {
+            dev.pact_released();
+        }
         PactExit::new(self.notify_restart_pending())
     }
 
@@ -10730,22 +10746,21 @@ impl RecordInstance {
         true
     }
 
-    /// What iocInit gives a dset before its record joins any list, for the
-    /// one a device-link put bound: the database's gates and the pump of a
-    /// device that processes whatever the SCAN. An I/O Intr record's pump
-    /// follows from `restoreScan`'s join.
-    fn wire_bound_device(&mut self) {
+    /// What a dset is given before its record joins any list, by iocInit and
+    /// by the device-link put that bound it: the database's gates, and the
+    /// pump of a device whose own callback processes the record whatever its
+    /// SCAN (motorRecord's statusCallback, an `asyn:READBACK` output). C's
+    /// driver callback asks no `scanAdd`, so that pump is not `scanAdd`'s to
+    /// refuse; any other device's follows from the join. Whether it runs.
+    pub(crate) fn wire_bound_device(&mut self) -> bool {
         if let (Some(dev), Some(db)) = (self.device.as_mut(), self.cold.db.upgrade()) {
             dev.bind_interrupt_gate(db.scan_control().interrupt_gate());
             dev.bind_dev_sup_gate(db.scan_control().dev_sup_gate());
         }
-        if self
-            .device
+        self.device
             .as_ref()
             .is_some_and(|d| d.io_intr_scan_independent())
-        {
-            self.wire_io_intr_pump();
-        }
+            && self.wire_io_intr_pump()
     }
 
     /// C `scanAdd`'s failure exits, `precord->scan = menuScanPassive`

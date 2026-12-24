@@ -17,7 +17,7 @@
 #![cfg(feature = "scaler")]
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -28,6 +28,16 @@ use std::time::{Duration, Instant};
 use epics_oracle_rs::ioc::{
     BootNames, CTools, LogPolicy, PortClaim, RustIoc, boot_on_free_port, c_tree, claim_port,
 };
+use fact_budget::FACT_BUDGET;
+
+/// Poll `check` until it holds; its error is what it saw instead.
+fn until(what: &str, mut check: impl FnMut() -> Result<(), String>) {
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+    while let Err(seen) = check() {
+        assert!(Instant::now() < deadline, "{what}: {seen}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
 
 /// The camonitored PVs, without the prefix.
 const WATCHED: [&str; 6] = ["SC.CNT", "SC.US", "SC.SS", "SC.S1", "SC.T", "SCF"];
@@ -84,7 +94,7 @@ fn line_with(child: &mut Child, ready: &str) -> (String, Log) {
         });
     }
     let line = rx
-        .recv_timeout(Duration::from_secs(20))
+        .recv_timeout(FACT_BUDGET)
         .unwrap_or_else(|_| panic!("no {ready:?} line: {:?}", seen.lock().unwrap()));
     (line, seen)
 }
@@ -102,16 +112,20 @@ struct Served {
 }
 
 impl Served {
-    /// Wait up to 5 s for a printed line containing `text`.
-    fn printed(&self, text: &str) -> bool {
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(5) {
-            if (self.said)().contains(text) {
-                return true;
+    /// Wait until `caget` reads each `FIELD value` of `wanted`.
+    fn reads(&self, prefix: &str, wanted: &[&str]) {
+        let fields: Vec<&str> = wanted
+            .iter()
+            .map(|w| w.split(' ').next().unwrap())
+            .collect();
+        until(&format!("caget never read {wanted:?}"), || {
+            let got = caget(self, prefix, &fields);
+            if got == wanted {
+                Ok(())
+            } else {
+                Err(format!("{got:?}"))
             }
-            thread::sleep(Duration::from_millis(50));
-        }
-        false
+        });
     }
 }
 
@@ -197,9 +211,29 @@ impl Setup {
         )
         .unwrap_or_else(|e| panic!("boot oracleScalerIoc: {e:?}"));
         let tail = booted.tail;
+        let mut ioc = Proc(booted.child);
+        // C looks its inputs up on a thread of its own after `iocInit`, and
+        // refuses, unseen by the record, an arm that comes before.
+        until("a port never looked its inputs up", || {
+            let shell = ioc.0.stdin.as_mut().unwrap();
+            for (port, ..) in &self.ports {
+                writeln!(shell, "asynReport 0 {port}").unwrap();
+            }
+            let said = tail.all_lines().join("\n");
+            let looked_up = |port: &str| {
+                ["PVs connected", "PV connection failed"]
+                    .iter()
+                    .any(|state| said.contains(&format!("port {port}, {state}")))
+            };
+            if self.ports.iter().all(|(port, ..)| looked_up(port)) {
+                Ok(())
+            } else {
+                Err(said)
+            }
+        });
         Served {
             addr: format!("127.0.0.1:{}", booted.port),
-            _ioc: Proc(booted.child),
+            _ioc: ioc,
             _claim: booted.claim,
             said: Box::new(move || tail.all_lines().join("\n")),
         }
@@ -268,6 +302,21 @@ struct Run {
     after: Vec<String>,
 }
 
+/// The field and the `value stat sevr` of one camonitor line.
+fn post(line: &str, prefix: &str) -> Option<(String, String)> {
+    let mut words = line.split_whitespace();
+    let pv = words.next()?;
+    // `<undefined>` or `date time`.
+    let rest: Vec<&str> = words.collect();
+    let skip = if rest.first() == Some(&"<undefined>") {
+        1
+    } else {
+        2
+    };
+    let field = pv.strip_prefix(prefix).unwrap_or(pv).to_string();
+    Some((field, rest[skip.min(rest.len())..].join(" ")))
+}
+
 /// The control-SC sequence qa drove the C oracle with.
 fn drive(served: &Served, prefix: &str) -> Run {
     let tools = CTools::discover().expect("C CA tools");
@@ -289,40 +338,49 @@ fn drive(served: &Served, prefix: &str) -> Run {
     });
     let monitor = Proc(monitor);
     // Every PV's connect post, before anything is put.
-    let start = Instant::now();
-    while out.lock().unwrap().len() < pvs.len() {
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "camonitor connected to {:?} only",
-            out.lock().unwrap()
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
+    until("camonitor never connected to every PV", || {
+        let out = out.lock().unwrap();
+        if out.len() >= pvs.len() {
+            Ok(())
+        } else {
+            Err(format!("{out:?}"))
+        }
+    });
+    // The last post of each field, alarm aside, is the one in `wanted`.
+    let shows = |wanted: &[&str]| {
+        until(&format!("camonitor never showed {wanted:?}"), || {
+            let out = out.lock().unwrap();
+            let last = |field: &str| {
+                let of_field = |line: &String| post(line, prefix).filter(|(f, _)| f == field);
+                let (_, post) = out.iter().rev().find_map(of_field)?;
+                Some(format!("{field} {}", post.split(' ').next()?))
+            };
+            let shown = |w: &&str| last(w.split(' ').next().unwrap()).as_deref() == Some(*w);
+            if wanted.iter().all(shown) {
+                Ok(())
+            } else {
+                Err(format!("{out:?}"))
+            }
+        });
+    };
 
-    for dly in ["0", "0.5"] {
+    for (dly, counts) in [("0", "SCF 1"), ("0.5", "SCF 2")] {
         caput(&tools, &served.addr, &format!("{prefix}SC.DLY"), dly);
-        thread::sleep(Duration::from_millis(300));
         caput(&tools, &served.addr, &format!("{prefix}SC.CNT"), "1");
-        thread::sleep(Duration::from_millis(1500));
+        // Arming clears the inputs, so `c1` is put once the count runs.
+        served.reads(prefix, &["SC.SS 2"]);
+        shows(&["SC.CNT Count", "SC.S1 0", "SC.T 0"]);
         caput(&tools, &served.addr, &format!("{prefix}c1"), "10000000");
-        thread::sleep(Duration::from_millis(1500));
+        shows(&["SC.CNT Done", "SC.S1 1e+07", "SC.T 1", counts]);
     }
     drop(monitor);
 
     let mut posts: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut stream = Vec::new();
     for line in out.lock().unwrap().iter() {
-        let mut words = line.split_whitespace();
-        let Some(pv) = words.next() else { continue };
-        // `<undefined>` or `date time`.
-        let rest: Vec<&str> = words.collect();
-        let skip = if rest.first() == Some(&"<undefined>") {
-            1
-        } else {
-            2
+        let Some((field, post)) = post(line, prefix) else {
+            continue;
         };
-        let field = pv.strip_prefix(prefix).unwrap_or(pv).to_string();
-        let post = rest[skip.min(rest.len())..].join(" ");
         stream.push(format!("{field} {post}"));
         posts.entry(field).or_default().push(post);
     }
@@ -480,16 +538,19 @@ fn missing_input(prefix: &str, fields: &[&str]) -> (Vec<String>, Vec<String>) {
         format!("drvScalerSoft::connectPVs port scalerPortM can't find PV {prefix}nope1.");
     let run = |served: Served| {
         let tools = CTools::discover().expect("C CA tools");
-        assert!(
-            served.printed(&message),
-            "no {message:?}: {:?}",
-            (served.said)()
-        );
+        until(&format!("no {message:?}"), || {
+            let said = (served.said)();
+            if said.contains(&message) {
+                Ok(())
+            } else {
+                Err(said)
+            }
+        });
         caput(&tools, &served.addr, &format!("{prefix}SM.CNT"), "1");
         caput(&tools, &served.addr, &format!("{prefix}SC.CNT"), "1");
-        thread::sleep(Duration::from_millis(1500));
+        served.reads(prefix, &["SM.SS 2", "SC.SS 2"]);
         caput(&tools, &served.addr, &format!("{prefix}c1"), "10000000");
-        thread::sleep(Duration::from_millis(1500));
+        served.reads(prefix, &["SCF 1"]);
         caget(&served, prefix, fields)
     };
     let c = run(setup.boot_c(prefix));
@@ -560,7 +621,7 @@ fn templates_name_the_inputs_oracle_scaler_ioc_names() {
         for scaler in ["SZ", "SL"] {
             caput(&tools, &served.addr, &format!("{prefix}{scaler}.CNT"), "1");
         }
-        thread::sleep(Duration::from_millis(1500));
+        served.reads(prefix, &["SZ.SS 2", "SL.SS 2"]);
         for input in ["z002", "z001", "L2345678901234567890123456789012345"] {
             caput(
                 &tools,
@@ -569,7 +630,7 @@ fn templates_name_the_inputs_oracle_scaler_ioc_names() {
                 "10000000",
             );
         }
-        thread::sleep(Duration::from_millis(1500));
+        served.reads(prefix, &["SZ.CNT Done", "SL.CNT Done"]);
         caget(&served, prefix, &fields)
     };
     let c = run(setup.boot_c(prefix));
@@ -602,10 +663,10 @@ fn out_of_range_inputs(prefix: &str, fields: &[&str]) -> (Vec<String>, Vec<Strin
     let run = |served: Served| {
         let tools = CTools::discover().expect("C CA tools");
         caput(&tools, &served.addr, &format!("{prefix}SX.CNT"), "1");
-        thread::sleep(Duration::from_millis(1500));
+        served.reads(prefix, &["SX.SS 2"]);
         caput(&tools, &served.addr, &format!("{prefix}x2"), "3000000000");
         caput(&tools, &served.addr, &format!("{prefix}x1"), "5000000000");
-        thread::sleep(Duration::from_millis(1500));
+        served.reads(prefix, &["SX.CNT Done"]);
         caget(&served, prefix, fields)
     };
     let c = run(setup.boot_c(prefix));

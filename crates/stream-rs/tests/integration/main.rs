@@ -69,6 +69,7 @@ mod std_converters;
 mod stream_init_after;
 mod stream_init_in_dev_sup_passes;
 mod stringout_posts;
+mod the_end_of_init_brings_io_intr_back;
 mod timestamp_converter;
 
 #[cfg(test)]

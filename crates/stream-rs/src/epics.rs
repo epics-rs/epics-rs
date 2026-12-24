@@ -534,6 +534,9 @@ struct Shared {
     process_requested: AtomicU64,
     process_served: Mutex<u64>,
     process_signal: Condvar,
+    /// One of those requests is to process the record: the end of an `@init`
+    /// run asks for the I/O Intr run alone.
+    process_due: AtomicBool,
     /// What the [`Self::with_held`]s holding the record owe once the
     /// outermost lets go; with none holding it, a process callback request
     /// goes out at once.
@@ -709,6 +712,52 @@ impl Shared {
         lock.start_protocol(start_mode)
     }
 
+    /// The I/O Intr run of a record with that SCAN, lent. A run that goes on
+    /// brings it back at its end ([`Self::restart_io_intr`]), and
+    /// `initHookAfterIocRunning` in an IOC not running.
+    fn start_io_intr(
+        &self,
+        lock: &StreamCoreLock<StreamHooks>,
+        scan: ScanType,
+        start: &str,
+        says: impl FnOnce(&str) -> String,
+    ) {
+        if scan != ScanType::IoIntr || !self.interrupt_accept() {
+            return;
+        }
+        self.run_inbox(lock);
+        if lock.lock().running() {
+            return;
+        }
+        debug!(says(&self.name));
+        if !lock.start_protocol(StartMode::StartAsync) {
+            stream_error(&cmsg!(format!(
+                "{}: Can't {start} \"I/O Intr\" protocol\n",
+                self.name
+            )));
+        }
+    }
+
+    /// [`Self::start_io_intr`] after a run that has ended by itself, once.
+    fn restart_io_intr(
+        &self,
+        lock: &StreamCoreLock<StreamHooks>,
+        scan: ScanType,
+        says: impl FnOnce(&str) -> String,
+    ) {
+        let due = {
+            let core = lock.lock();
+            let due = core.hooks.turn.get() == Turn::Due;
+            if due {
+                core.hooks.turn.set(Turn::None);
+            }
+            due
+        };
+        if due {
+            self.start_io_intr(lock, scan, "restart", says);
+        }
+    }
+
     /// `startProtocol(StartInit)`, the record lent, for a caller that waits
     /// for the run's end once it holds the record no more.
     fn start_init(&self, lock: &StreamCoreLock<StreamHooks>) -> Option<mpsc::Receiver<InitEnd>> {
@@ -754,6 +803,12 @@ impl Shared {
     /// `callbackRequest(&processCallback)`, once no [`Self::with_held`]
     /// holds the record.
     fn request_process(&self) {
+        self.process_due.store(true, Ordering::Release);
+        self.request_restart();
+    }
+
+    /// [`Self::request_process`], but for the I/O Intr run alone.
+    fn request_restart(&self) {
         let request =
             NonZeroU64::MIN.saturating_add(self.process_requested.fetch_add(1, Ordering::AcqRel));
         let mut owing = self.owed.lock();
@@ -1020,6 +1075,16 @@ enum Run {
     Active,
 }
 
+/// Where the core's run stands for the one after it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    /// No run to follow: none yet, or the last was aborted.
+    None,
+    Running,
+    /// The run has ended by itself: an I/O Intr record's next one is due.
+    Due,
+}
+
 /// `epicsAlarmConditionStrings[status]`, or "ERROR" outside it.
 fn alarm_text(status: i64) -> &'static str {
     match u16::try_from(status).map(alarm_condition_string) {
@@ -1054,52 +1119,51 @@ impl CallbackBody for RecordProcess {
             }
         }
         let _served = Served(&shared, shared.process_requested.load(Ordering::Acquire));
-        let name = shared.name.as_str();
+        if shared.process_due.swap(false, Ordering::AcqRel) {
+            shared.process_record();
+        }
+        if let Some(lock) = shared.lock.get().and_then(Weak::upgrade) {
+            // restart protocol for next turn
+            shared.held(|scan| {
+                shared.restart_io_intr(&lock, scan, |name| {
+                    format!("recordProcessCallback({name}) restart async protocol\n")
+                });
+            });
+        }
+    }
+}
+
+impl Shared {
+    /// `recordProcessCallback` up to the restart of the I/O Intr run.
+    fn process_record(self: &Arc<Self>) {
+        let name = self.name.as_str();
         // process record
         // This will call streamReadWrite.
         debug!(format!("recordProcessCallback({name}) processing record\n"));
-        let output = shared.record_type.get().is_some_and(|t| t.is_output());
-        let pending = shared.device_done.lock().take();
+        let output = self.record_type.get().is_some_and(|t| t.is_output());
+        let pending = self.device_done.lock().take();
         if let (true, Some(done)) = (output, pending) {
             // An output's pass ends with the device's completion, which runs
             // no device code: the record type's I/O entry runs here. With no
             // pass pending (I/O Intr) the record processes, as C's
             // rset->process does for every record.
-            let stream = shared
-                .lock
-                .get()
-                .and_then(Weak::upgrade)
-                .map(|lock| Stream {
-                    lock,
-                    shared: shared.clone(),
-                });
+            let stream = self.lock.get().and_then(Weak::upgrade).map(|lock| Stream {
+                lock,
+                shared: self.clone(),
+            });
             if let (Some(stream), Some(db), Some(record_type)) =
-                (stream, shared.db.get(), shared.record_type.get())
+                (stream, self.db.get(), self.record_type.get())
             {
-                shared.with_held(db, |held| record_type.read_write(&stream, held));
+                self.with_held(db, |held| record_type.read_write(&stream, held));
             }
             // C's rset->process completes the write before the "done" line.
             done.complete_now();
-        } else if let Some(reprocess) = shared.reprocess.get() {
+        } else if let Some(reprocess) = self.reprocess.get() {
             reprocess.process_now();
         }
         debug!(format!(
             "recordProcessCallback({name}) processing record done\n"
         ));
-        let Some(lock) = shared.lock.get().and_then(Weak::upgrade) else {
-            return;
-        };
-        shared.held(|scan| {
-            if scan == ScanType::IoIntr && lock.lock().flags.get() & ABORTED == 0 {
-                // restart protocol for next turn
-                debug!(format!(
-                    "recordProcessCallback({name}) restart async protocol\n"
-                ));
-                if !shared.start_protocol(&lock, StartMode::StartAsync) {
-                    stream_error(&cmsg!(name, b": Can't restart \"I/O Intr\" protocol\n"));
-                }
-            }
-        });
     }
 }
 
@@ -1187,6 +1251,7 @@ pub struct StreamHooks {
     /// The protocol a `process` pass started: C's `record->pact` as
     /// `process` sets it.
     run: Cell<Run>,
+    turn: Cell<Turn>,
 }
 
 impl StreamHooks {
@@ -1675,6 +1740,10 @@ impl StreamCoreHooks for StreamHooks {
         }
     }
 
+    fn protocol_start_hook(&self, _: &StreamCore<Self>) {
+        self.turn.set(Turn::Running);
+    }
+
     fn protocol_finish_hook(&self, core: &StreamCore<Self>, result: ProtocolResult) {
         debug!(format!(
             "Stream::protocolFinishHook({}, {})\n",
@@ -1726,6 +1795,14 @@ impl StreamCoreHooks for StreamHooks {
             }
         };
         self.status.set(status as i64);
+        let ended = result != ProtocolResult::Abort;
+        self.turn.set(if ended { Turn::Due } else { Turn::None });
+        let next_run = ended && io_intr && self.shared.interrupt_accept();
+        if next_run {
+            // re-enable early input
+            core.flags.set(core.flags.get() | ACCEPT_INPUT);
+        }
+        let terminating = TERMINATING.load(Ordering::Acquire);
         if flags & (INIT_RUN | ABORTED) == INIT_RUN {
             let waited = self.shared.init_done.lock().take();
             // C tests `record->proc` alone, which a put to a disabled record
@@ -1739,18 +1816,16 @@ impl StreamCoreHooks for StreamHooks {
                     let (status, convert) = (self.status.get(), self.convert.get());
                     self.shared
                         .signal_init_done(done, InitEnd { status, convert });
+                } else if next_run && !terminating {
+                    self.shared.request_restart();
                 }
                 return;
             }
         }
-        if result != ProtocolResult::Abort && io_intr {
-            // re-enable early input
-            core.flags.set(core.flags.get() | ACCEPT_INPUT);
-        }
         if run == Run::Starting {
             // process completes the record when startProtocol returns
             self.run.set(Run::FinishedInline);
-        } else if (pact || io_intr) && !TERMINATING.load(Ordering::Acquire) {
+        } else if (pact || io_intr) && !terminating {
             // process record in callback thread to break possible recursion
             self.shared.request_process();
         }
@@ -2087,13 +2162,9 @@ fn init_hook(state: InitHookState) {
                     continue;
                 };
                 shared.held(|scan| {
-                    if scan == ScanType::IoIntr {
-                        let name = shared.name.as_str();
-                        debug!(format!("{name}: starting \"I/O Intr\"\n"));
-                        if !shared.start_protocol(&lock, StartMode::StartAsync) {
-                            stream_error(&cmsg!(name, b": Can't start \"I/O Intr\" protocol\n"));
-                        }
-                    }
+                    shared.start_io_intr(&lock, scan, "start", |name| {
+                        format!("{name}: starting \"I/O Intr\"\n")
+                    });
                 });
             }
         }
@@ -2231,6 +2302,10 @@ struct InitPass<'a> {
     _pass: parking_lot::MutexGuard<'a, ()>,
 }
 
+fn after_reload(name: &str) -> String {
+    format!("Stream::initRecord {name}: restarting \"I/O Intr\" after reload\n")
+}
+
 /// Every stream, in creation order: C's `first` / `next`.
 fn streams() -> &'static Mutex<Vec<Weak<StreamCoreLock<StreamHooks>>>> {
     static STREAMS: OnceLock<Mutex<Vec<Weak<StreamCoreLock<StreamHooks>>>>> = OnceLock::new();
@@ -2265,6 +2340,7 @@ impl Stream {
             process_requested: AtomicU64::new(0),
             process_served: Mutex::new(0),
             process_signal: Condvar::new(),
+            process_due: AtomicBool::new(false),
             owed: Mutex::new(Owing::default()),
             posts: Mutex::new(Vec::new()),
             inbox: Mutex::default(),
@@ -2288,6 +2364,7 @@ impl Stream {
                 current_value_length: Cell::new(0),
                 initialized: Cell::new(false),
                 run: Cell::new(Run::Idle),
+                turn: Cell::new(Turn::None),
             },
             Some(Box::new(move |lock, run, entry| {
                 gate_shared.enter(lock, run, entry)
@@ -2482,33 +2559,25 @@ impl Stream {
             debug!(format!(
                 "Stream::initRecord {name}: re-initialize after streamReload\n"
             ));
-            let io_intr = self.shared.slot.with(|_, c| c.scan == ScanType::IoIntr);
-            if io_intr == Some(true) {
-                debug!(format!(
-                    "Stream::initRecord {name}: restarting \"I/O Intr\" after reload\n"
-                ));
-                if !self
-                    .shared
-                    .start_protocol(&self.lock, StartMode::StartAsync)
-                {
-                    stream_error(&cmsg!(name, b": Can't restart \"I/O Intr\" protocol\n"));
-                }
-            }
         } else {
             debug!(format!(
                 "Stream::initRecord {name}: initialize the first time\n"
             ));
         }
-        let has_init = self.lock.lock().on_init.borrow().is_set();
-        if !has_init {
-            return Err(DO_NOT_CONVERT); // no @init handler, keep DOL
-        }
-
-        // initialize the record from hardware
-        self.shared.start_init(&self.lock).ok_or_else(|| {
+        let mut status = DO_NOT_CONVERT; // no @init handler, keep DOL
+        if self.lock.lock().on_init.borrow().is_set() {
+            // initialize the record from hardware
+            if let Some(wait) = self.shared.start_init(&self.lock) {
+                return Ok(wait);
+            }
             stream_error(&cmsg!(name, b": Can't start @init handler\n"));
-            ERROR
-        })
+            status = ERROR;
+        }
+        if let (true, Some(scan)) = (reload, self.shared.slot.with(|_, c| c.scan)) {
+            self.shared
+                .start_io_intr(&self.lock, scan, "restart", after_reload);
+        }
+        Err(status)
     }
 
     /// `initDone.wait()` and the end of `Stream::initRecord`, the record
@@ -2522,8 +2591,18 @@ impl Stream {
             return DO_NOT_CONVERT;
         };
         debug!(format!("Stream::initRecord {name}: initDone\n"));
+        hold.held(|held| {
+            let scan = held.with(|_, common| {
+                if status != NO_ALARM as i64 {
+                    common.stat = status as u16;
+                }
+                common.scan
+            });
+            self.shared.slot.lend(held, || {
+                self.shared.restart_io_intr(&self.lock, scan, after_reload);
+            });
+        });
         if status != NO_ALARM as i64 {
-            hold.held(|held| held.with(|_, common| common.stat = status as u16));
             stream_error(&cmsg!(name, b": @init handler failed\n"));
             return ERROR;
         }

@@ -153,8 +153,7 @@ fn an_abort_of_a_queued_request() {
     });
 }
 
-/// A reload starts the `@init` run over the I/O Intr one it has just started,
-/// whose poll is queued; the abort leaves it without C's `Aborted`.
+/// The abort leaves an `@init` run without C's `Aborted`.
 #[test]
 fn an_abort_in_init_as_the_port_grants() {
     if crate::common::ran_in_own_process() {

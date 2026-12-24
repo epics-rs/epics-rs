@@ -1420,6 +1420,42 @@ async fn a_put_before_the_clock_was_set_back_is_void() {
     }
 }
 
+/// A calibration asked while one is carried out posts nothing: `calib` is
+/// still 1. What was put before it is void all the same.
+#[epics_base_rs::epics_test]
+async fn a_put_between_two_calibrations_is_not_sent() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    let n = rig.hsc.seen().len();
+    put_hsc(&rig, "calib", "1").await;
+    let zeroed = || rig.hsc.seen()[n..].contains(&"!ALL 0 I".into());
+    assert!(eventually(zeroed).await);
+    put_hsc(&rig, "l", "1.5").await;
+    ms(5).await;
+    put_hsc(&rig, "calib", "1").await;
+    quiet().await;
+    h_at(&rig, 0.0, 0.0).await;
+    assert_eq!(orders(&rig, n), Vec::<String>::new());
+}
+
+/// The release of the stop button is no stop: what was put since the press is
+/// sent, also when one pass finds all three.
+#[epics_base_rs::epics_test]
+async fn a_put_between_press_and_release_of_stop_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    in_a_pass(&rig).await;
+    put_hsc(&rig, "r", "2.5").await;
+    put_hsc(&rig, "stop", "1").await;
+    put_hsc(&rig, "l", "1.5").await;
+    put_hsc(&rig, "stop", "0").await;
+    h_at(&rig, 1.5, 2.0).await;
+}
+
 /// The start of a move is a target like any other while the move runs.
 #[epics_base_rs::epics_test]
 async fn a_put_back_to_the_start_turns_a_move_back() {

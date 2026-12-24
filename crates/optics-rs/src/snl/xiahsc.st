@@ -810,12 +810,12 @@ ss xiahsc {
        */
       count = 0;
       while (pvGetQ (stop)) {
-        if (stop) ++count;
+        if (stop) { ++count;  voided = putTime (pvTimeStamp (stop)); }
       }
       if (count) {
         /* a 1 put over a 1 is a stop too, and only the record's time shows it */
         pvGet (stop);
-        voided = putTime (pvTimeStamp (stop));
+        if (stop) voided = putTime (pvTimeStamp (stop));
         /* back at once: only a change of stop is seen, and each counts */
         PVPUT (stop, STOP_IDLE);
         /* nothing asked before the stop is sent after it */
@@ -835,14 +835,16 @@ ss xiahsc {
        * ASSUME the user has closed the slits down
        * all the way.
        */
-      /* what was asked before is in the old coordinates */
-      pvGet (calibrate);
       voided = putTime (pvTimeStamp (calibrate));
-      VOID_ORDERS (h, l, r, h0, width);
-      VOID_ORDERS (v, b, t, v0, height);
       WRITE_HSC(TMOD_WRITE, "ALL", HSC1_CALIBRATE_IMMEDIATE)  
       epicsThreadSleep(.1);  /* wait for it to happen */
+      /* one asked meanwhile is done too, and only the record's time shows it */
+      pvGet (calibrate);
+      if (calibrate) voided = putTime (pvTimeStamp (calibrate));
       PVPUT (calibrate, CALIBRATE_DONE);	/* OK, we're done here */
+      /* what was asked before is in the old coordinates */
+      VOID_ORDERS (h, l, r, h0, width);
+      VOID_ORDERS (v, b, t, v0, height);
       PVPUT(locate, 1);  /* update the positions from the controller */
     } state idle
 

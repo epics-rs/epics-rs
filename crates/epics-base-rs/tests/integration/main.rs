@@ -1129,6 +1129,7 @@ mod swait_pv_link_status;
 mod swait_simulation_mode;
 mod swait_udf_discipline;
 mod synapps_calc_link_status;
+mod the_dbt_commands_work_during_ioc_init;
 mod the_override_layer_runs_last;
 mod the_scripts_ioc_init_builds_before_the_next_line;
 mod the_startup_script_runs_on_main;

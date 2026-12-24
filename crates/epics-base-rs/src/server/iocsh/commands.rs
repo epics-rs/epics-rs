@@ -1933,10 +1933,11 @@ fn dbpr_choice_text(
 /// never mentioned has no text on either side of that line and prints its
 /// type — `CONSTANT` for every soft device support — with nothing after it.
 ///
-/// `ioc_is_running` is this port's twin of "the text has been consumed".
-/// `dbpr` is the only reader that can observe a link before that point:
-/// `dbgf` and its siblings refuse to run pre-`iocInit`, and no CA or PVA
-/// client can be connected yet — which is why [`crate::server::record::RecordInstance::resolve_field`]
+/// `lock_sets_built` is this port's twin of "the text has been consumed":
+/// `prepareLinks` runs directly before `dbLockInitRecords`
+/// (`iocInit.c:175-178`). `dbpr` is the only reader that can observe a link
+/// before that point: `dbgf` and its siblings refuse to run then, and no CA
+/// or PVA client can be connected yet — which is why [`crate::server::record::RecordInstance::resolve_field`]
 /// renders unconditionally and the raw text is re-read here instead.
 ///
 /// Measured on `bin/linux-x86_64/softIoc` (EPICS 7.0.10), `dbpr X 1`:
@@ -1974,9 +1975,9 @@ fn render_dbpr_link(
     link: Arc<crate::server::record::ParsedLink>,
     raw: &crate::types::PvString,
     rendered: &[u8],
-    running: bool,
+    prepared: bool,
 ) -> Vec<u8> {
-    if !running && !raw.is_empty() {
+    if !prepared && !raw.is_empty() {
         return [b"LINK ", raw.as_bytes()].concat();
     }
     let link = ctx.db().held_view(Arc::unwrap_or_clone(link));
@@ -2363,14 +2364,14 @@ pub(super) fn dbpr_report(ctx: &CommandContext, name: &[u8], level: i32) -> bool
         }
         drop(inst);
 
-        let running = ctx.db().ioc_is_running();
+        let prepared = ctx.db().lock_sets_built();
         let fields = rows
             .into_iter()
             .map(|(name, text, link)| match link {
                 None => (name, text),
                 // C's `PN_LINK` is set by `add_record`, so it is never seen
                 // before `iocInit`.
-                Some((_, _, LinkShape::Pn)) if running => {
+                Some((_, _, LinkShape::Pn)) if prepared => {
                     (name, [&b"PN_LINK "[..], &text].concat())
                 }
                 Some((_, Some(link), LinkShape::Unadded)) => {
@@ -2378,7 +2379,7 @@ pub(super) fn dbpr_report(ctx: &CommandContext, name: &[u8], level: i32) -> bool
                     (name, [link_type.as_bytes(), b" ", &text].concat())
                 }
                 Some((raw, Some(link), _)) => {
-                    let text = render_dbpr_link(ctx, link, &raw, &text, running);
+                    let text = render_dbpr_link(ctx, link, &raw, &text, prepared);
                     (name, text)
                 }
                 Some((_, None, _)) => (name, text),
@@ -2685,15 +2686,15 @@ fn dbtgf_option_lines(
 /// The `<cmd> only works after iocInit` gate five commands share —
 /// `dbgf` (`dbTest.c:366-368`), `dbpf` (`:408-410`), `dbtr` (`:476-478`),
 /// `dbtgf` (`:520-522`) and `dbtpf` (`:621-623`). C tests
-/// `addr.precord->lset == NULL`, the field `iocInit` fills; the port's
-/// twin is the database's own init phase.
+/// `addr.precord->lset == NULL`, which `iocInit` fills before the first
+/// `init_record`, so a device's init may run them.
 ///
 /// `dbpr` deliberately has NO such gate in C and must not gain one here:
 /// measured on `softIoc` R7.0.10-146, `dbpr "R:SRC"` before `iocInit`
 /// prints the record's fields, while `dbgf` and `dbpf` on the same name in
 /// the same session print the refusal.
 fn dbt_requires_ioc_init(ctx: &CommandContext, cmd: &str) -> bool {
-    if ctx.db().ioc_is_running() {
+    if ctx.db().lock_sets_built() {
         return true;
     }
     ctx.println(&format!("{cmd} only works after iocInit"));

@@ -1998,7 +1998,7 @@ impl Task {
         if !ends && !hidden {
             return Some(true);
         }
-        if ends && self.scans[outer].nxt != Some(inner) {
+        if ends && self.scans[inner].next_outer != Some(outer) {
             return Some(false);
         }
         if !self.settled(outer) {
@@ -5236,23 +5236,35 @@ mod tests {
         .await;
     }
 
-    /// An outer scan's link taken away in its run: the inner scan's start told
-    /// with the end of that run is of a run by itself.
+    /// An outer scan's link taken away in its run, or after it and told first
+    /// after a break: its runs so far stay inside it, by its count of points.
     #[epics_base_rs::epics_test]
-    async fn a_scan_unlinked_in_a_run_is_not_inside_it() {
+    async fn a_link_taken_away_leaves_the_inner_runs_inside() {
         on_task_thread(|t| {
-            let dir = tempfile::tempdir().unwrap();
-            t.directory(dir.path());
-            t.scans[0].counter = 1;
-            t.data(0, 0);
-            let (scan, i, val) = (0, 0, 0.0);
-            t.dispatch(Msg::Txcd { scan, i, val });
-            t.tells(1, t.chans[1].run + Duration::from_secs(1), 0, 1);
-            t.tells(0, t.chans[0].run, 1, 1);
-            t.take_all();
-            assert_eq!(t.scans[1].outer, None);
-            t.finish(1, 1.0);
-            assert_eq!(files(dir.path()).len(), 2);
+            t.has_records();
+            let cases = [(false, 2), (false, 0), (true, 2), (true, 0)];
+            for (in_the_run, points) in cases {
+                let dir = tempfile::tempdir().unwrap();
+                t.directory(dir.path());
+                t.ca.put(t.chans[0].bcpt.as_ref(), EpicsValue::Short(points));
+                (t.scans[0].counter, t.scans[1].counter) = (1, 1);
+                let link = |val| Msg::Txcd { scan: 0, i: 0, val };
+                t.dispatch(link(1.0));
+                let stamps = [1, 2, 3].map(|n| t.chans[1].run + Duration::from_secs(n));
+                t.told(0, stamps[0], 0, 0);
+                t.told(1, stamps[1], 0, 0);
+                t.finish(1, 1.0);
+                if in_the_run {
+                    t.dispatch(link(0.0));
+                }
+                // the inner scan's second run and the outer's end are hidden
+                assert!(t.ca.tx.try_send(link(0.0)).is_ok());
+                t.tells(0, stamps[0], 1, 1);
+                t.tells(1, stamps[2], 1, 1);
+                t.take_all();
+                let saved = 1 + usize::from(points == 0);
+                assert_eq!(files(dir.path()).len(), saved, "{in_the_run} {points}");
+            }
         })
         .await;
     }

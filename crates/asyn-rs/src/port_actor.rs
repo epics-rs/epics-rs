@@ -1420,10 +1420,10 @@ mod queue {
         /// None does; the empty buffer the next hold keeps its requests in.
         Free(Vec<ActorMessage>),
         /// `holds` sections of `scope` hold theirs, each until its
-        /// [`crate::request::SectionCallbacks::Held`] end. Only `scope`'s
-        /// requests run meanwhile, so a further hold is `scope`'s too; the
-        /// rest ([`super::PortActor::runs_while_a_section_holds`]) wait in
-        /// `back`, in the heap again at the last end.
+        /// [`crate::request::SectionCallbacks::is_end`] request. Only
+        /// `scope`'s requests run meanwhile, so a further hold is `scope`'s
+        /// too; the rest ([`super::PortActor::runs_while_a_section_holds`])
+        /// wait in `back`, in the heap again at the last end.
         Held {
             scope: SectionScope,
             holds: u32,
@@ -2476,9 +2476,9 @@ impl PortActor {
     /// end and what C's manager does without the lock.
     fn runs_while_a_section_holds(op: &RequestOp) -> bool {
         match op {
-            RequestOp::CallParamCallbacks { gate, .. } => {
-                matches!(gate, Some(crate::request::SectionCallbacks::Held(_)))
-            }
+            RequestOp::CallParamCallbacks { gate, .. } => gate
+                .as_ref()
+                .is_some_and(crate::request::SectionCallbacks::is_end),
 
             RequestOp::SetEnable { .. }
             | RequestOp::ExceptionDisconnect
@@ -2597,7 +2597,7 @@ impl PortActor {
         addr: i32,
         updates: Vec<crate::request::ParamSetValue>,
         time_stamp: Option<SystemTime>,
-        gate: crate::request::SectionCallbacks,
+        mut gate: crate::request::SectionCallbacks,
     ) -> AsynResult<RequestResult> {
         let base = self.driver.base_mut();
         if let Some(ts) = time_stamp {
@@ -2612,7 +2612,7 @@ impl PortActor {
                 if let Some(e) = gate.fire(base) {
                     failed.get_or_insert(e);
                 }
-                if let crate::request::SectionCallbacks::Held(_) = gate {
+                if gate.is_end() {
                     self.queue.end_hold();
                 }
             }

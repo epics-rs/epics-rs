@@ -2186,39 +2186,90 @@ impl Default for CancelToken {
 /// that runs between the sets and the callbacks, as C runs the sets, the
 /// section and `callParamCallbacks` under one lock (NDPluginDriver.cpp:332,
 /// :539).
-#[derive(Clone, Debug)]
-pub enum SectionCallbacks {
-    /// The sets of section `seq`: the actor holds the callbacks while it is
-    /// open, and runs only requests from its scope meanwhile. The number
-    /// wraps, safely: the actor trails its caller only by the sections
-    /// queued between them. A u32 keeps [`RequestOp`] at 64 bytes.
-    Open { sections: Arc<Sections>, seq: u32 },
-    /// From the end of a section whose callbacks the actor holds.
-    Held(Arc<Sections>),
+#[derive(Debug)]
+pub struct SectionCallbacks {
+    sections: Arc<Sections>,
+    /// The section's number. It wraps, safely: the actor trails its caller
+    /// only by the sections queued between them. A u32 keeps [`RequestOp`]
+    /// at 64 bytes.
+    seq: u32,
+    owes: Owes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owes {
+    /// The section's sets, and its callbacks unless it is open still: then
+    /// the actor holds them, and runs only requests from its scope meanwhile.
+    Sets,
+    /// The callbacks the actor holds, from the section's end.
+    Callbacks,
+    /// The section's end owes the rest.
+    Nothing,
+}
+
+/// The last request that owes a section something has run, or never will:
+/// what the caller kept for the section goes.
+impl Drop for SectionCallbacks {
+    fn drop(&mut self) {
+        if self.owes != Owes::Nothing {
+            self.sections.kept.let_go(self.seq);
+        }
+    }
+}
+
+/// One request owes a section's callbacks, so a copy of it owes nothing.
+impl Clone for SectionCallbacks {
+    fn clone(&self) -> Self {
+        Self::new(&self.sections, self.seq, Owes::Nothing)
+    }
 }
 
 impl SectionCallbacks {
+    fn new(sections: &Arc<Sections>, seq: u32, owes: Owes) -> Self {
+        Self {
+            sections: sections.clone(),
+            seq,
+            owes,
+        }
+    }
+
+    /// For the request with section `seq`'s sets.
+    pub(crate) fn of_sets(sections: &Arc<Sections>, seq: u32) -> Self {
+        Self::new(sections, seq, Owes::Sets)
+    }
+
+    /// For the request of section `seq`'s end, whose callbacks the actor
+    /// holds.
+    pub(crate) fn of_end(sections: &Arc<Sections>, seq: u32) -> Self {
+        Self::new(sections, seq, Owes::Callbacks)
+    }
+
+    pub(crate) fn is_end(&self) -> bool {
+        self.owes == Owes::Callbacks
+    }
+
     /// The actor, sets done: record each list the request owes, the
     /// request's first; the scope of the open section that holds them, else
     /// they [`Self::fire`] now.
-    pub(crate) fn owe(&self, addr: i32, updates: &[ParamSetValue]) -> Option<SectionScope> {
-        match self {
-            Self::Open { sections, seq } => {
-                let mut lists = sections.held.lock();
-                lists.push(addr);
-                push_further_lists(addr, updates, &mut lists);
-                sections.hold(*seq)
-            }
-            Self::Held(_) => None,
+    pub(crate) fn owe(&mut self, addr: i32, updates: &[ParamSetValue]) -> Option<SectionScope> {
+        if self.owes != Owes::Sets {
+            return None;
         }
+        let mut lists = self.sections.held.lock();
+        lists.push(addr);
+        push_further_lists(addr, updates, &mut lists);
+        let held = self.sections.hold(self.seq);
+        if held.is_some() {
+            self.owes = Owes::Nothing;
+        }
+        held
     }
 
     /// The actor: post each list owed; the first error. Only the actor takes
     /// this lock, so firing under it waits on no one.
     pub(crate) fn fire(&self, base: &mut PortDriverBase) -> Option<AsynError> {
-        let (Self::Open { sections, .. } | Self::Held(sections)) = self;
         let mut failed = None;
-        for list in sections.held.lock().drain(..) {
+        for list in self.sections.held.lock().drain(..) {
             if let Err(e) = base.call_param_callbacks(list) {
                 failed.get_or_insert(e);
             }
@@ -2226,11 +2277,11 @@ impl SectionCallbacks {
         failed
     }
 
-    /// The actor, sets done: an open section's `updates` go back to its
-    /// caller's gate.
+    /// The actor, sets done: a section's `updates` go back to its caller's
+    /// gate.
     pub(crate) fn give_back(&self, updates: Vec<ParamSetValue>) {
-        if let Self::Open { sections, .. } = self {
-            sections.give_back(updates);
+        if !self.is_end() {
+            self.sections.give_back(updates);
         }
     }
 }
@@ -2239,7 +2290,7 @@ impl SectionCallbacks {
 /// done) and the caller (section ended) comes second fires the callbacks, so
 /// a section that ends before the actor reaches its sets costs no further
 /// request.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Sections {
     /// The open section's number, shifted left once; the low bit is set while
     /// the actor holds its callbacks.
@@ -2251,6 +2302,81 @@ pub struct Sections {
     /// The `updates` of sections the actor has run, cleared, for the
     /// caller's next ones.
     spare: Mutex<Spares>,
+    /// What the caller keeps until a section's callbacks have fired.
+    kept: Arc<dyn LetGo>,
+}
+
+/// What one caller keeps for its sections, each until that section's
+/// callbacks have fired.
+pub(crate) struct Kept<T>(Mutex<KeptList<T>>);
+
+struct KeptList<T> {
+    /// The first section whose callbacks have not fired. It wraps with
+    /// [`SectionCallbacks`]' number.
+    next: u32,
+    list: std::collections::VecDeque<(u32, T)>,
+}
+
+impl<T> Default for Kept<T> {
+    fn default() -> Self {
+        Self(Mutex::new(KeptList {
+            next: 0,
+            list: Default::default(),
+        }))
+    }
+}
+
+impl<T> Kept<T> {
+    /// The caller, before it ends section `seq`: `it` goes with the
+    /// section's callbacks, at once if the port is gone and took them along.
+    pub(crate) fn keep(&self, seq: u32, it: T) {
+        let mut kept = self.0.lock();
+        if before(seq, kept.next) {
+            drop(kept);
+            drop(it);
+        } else {
+            kept.list.push_back((seq, it));
+        }
+    }
+
+    /// Room for what `n` sections keep.
+    pub(crate) fn reserve(&self, n: usize) {
+        let mut kept = self.0.lock();
+        let more = n.saturating_sub(kept.list.len());
+        kept.list.reserve(more);
+    }
+}
+
+/// Whether section `seq` comes before `next`.
+fn before(seq: u32, next: u32) -> bool {
+    (seq.wrapping_sub(next) as i32) < 0
+}
+
+/// [`Kept`] without its type: what a request can name.
+trait LetGo: Send + Sync {
+    /// Section `seq` and all before it are over.
+    fn let_go(&self, seq: u32);
+}
+
+impl std::fmt::Debug for dyn LetGo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Kept")
+    }
+}
+
+impl<T: Send> LetGo for Kept<T> {
+    fn let_go(&self, seq: u32) {
+        let mut kept = self.0.lock();
+        if !before(seq, kept.next) {
+            kept.next = seq.wrapping_add(1);
+        }
+        while let Some(&(first, _)) = kept.list.front()
+            && before(first, kept.next)
+        {
+            let gone = kept.list.pop_front();
+            parking_lot::MutexGuard::unlocked(&mut kept, || drop(gone));
+        }
+    }
 }
 
 /// Every spare is kept, so the list holds as many as the actor has ever
@@ -2266,6 +2392,16 @@ struct Spares {
 }
 
 impl Sections {
+    pub(crate) fn keeping<T: Send + 'static>(kept: Arc<Kept<T>>) -> Self {
+        Self {
+            word: AtomicU64::default(),
+            scope: AtomicU64::default(),
+            held: Mutex::default(),
+            spare: Mutex::default(),
+            kept,
+        }
+    }
+
     /// The actor: the scope of section `seq` while it is open, which leaves
     /// its callbacks to its end. A later section open means `seq` ended.
     fn hold(&self, seq: u32) -> Option<SectionScope> {
@@ -2394,12 +2530,16 @@ pub(crate) fn push_further_lists(addr: i32, updates: &[ParamSetValue], lists: &m
 
 #[cfg(test)]
 mod tests {
+    fn sections() -> super::Sections {
+        super::Sections::keeping(std::sync::Arc::<super::Kept<()>>::default())
+    }
+
     /// Exactly one of the actor and the caller fires a section's callbacks:
     /// the end after a hold, the actor after an end — and a section the
     /// caller has moved past is ended, never held for the next one.
     #[test]
     fn whichever_of_the_actor_and_the_caller_comes_second_fires() {
-        let sections = super::Sections::default();
+        let sections = sections();
         let open = super::SectionScope(7);
         sections.open(open);
         assert_eq!(sections.hold(0), Some(open), "held in its scope");
@@ -2415,12 +2555,39 @@ mod tests {
     /// The section after number `u32::MAX` is 0.
     #[test]
     fn a_section_number_wraps() {
-        let sections = super::Sections::default();
+        let sections = sections();
         assert!(!sections.end(u32::MAX - 1));
         assert!(sections.hold(u32::MAX).is_some());
         assert!(sections.end(u32::MAX));
         assert!(sections.hold(0).is_some(), "held after the wrap");
         assert!(sections.end(0));
+    }
+
+    /// What is kept goes at its section's number, over the wrap too, and at
+    /// once for a section already let go; an earlier number moves nothing.
+    #[test]
+    fn what_is_kept_goes_at_its_number() {
+        use super::LetGo;
+        let it = std::sync::Arc::new(());
+        let left = || std::sync::Arc::strong_count(&it) - 1;
+        let kept = super::Kept::default();
+        kept.let_go(i32::MAX as u32 - 1);
+        kept.let_go(u32::MAX - 2);
+        for seq in [u32::MAX - 1, u32::MAX, 0, 1] {
+            kept.keep(seq, it.clone());
+        }
+        for (seq, still) in [
+            (u32::MAX - 2, 4),
+            (u32::MAX - 1, 3),
+            (0, 1),
+            (u32::MAX, 1),
+            (1, 0),
+        ] {
+            kept.let_go(seq);
+            assert_eq!(left(), still, "after section {seq}");
+        }
+        kept.keep(1, it.clone());
+        assert_eq!(left(), 0, "kept for a section that is over");
     }
 
     /// A future run in a scope is in it at every poll, and the thread is

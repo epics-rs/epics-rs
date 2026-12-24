@@ -1481,9 +1481,17 @@ impl PortHandle {
     /// A [`CallbacksGate`] on this port, for one caller to reuse section
     /// after section.
     pub fn callbacks_gate(&self) -> CallbacksGate {
+        self.callbacks_gate_keeping()
+    }
+
+    /// A [`Self::callbacks_gate`] whose caller keeps a `T` until a section's
+    /// callbacks have fired ([`CallbacksAfter::end_keeping`]).
+    pub fn callbacks_gate_keeping<T: Send + 'static>(&self) -> CallbacksGate<T> {
+        let kept = Arc::<crate::request::Kept<T>>::default();
         CallbacksGate {
             port: self.clone(),
-            sections: Arc::default(),
+            sections: Arc::new(crate::request::Sections::keeping(kept.clone())),
+            kept,
             seq: 0,
         }
     }
@@ -2257,14 +2265,15 @@ fn string_param_result(result: &StringParamSlot) -> AsynResult<Vec<u8>> {
 /// C runs the sets, a section and `callParamCallbacks` under one lock
 /// (NDPluginDriver.cpp:332, :539). One per caller, reused: a section
 /// allocates nothing of its own.
-pub struct CallbacksGate {
+pub struct CallbacksGate<T = ()> {
     port: PortHandle,
     sections: Arc<crate::request::Sections>,
+    kept: Arc<crate::request::Kept<T>>,
     /// The next section's number.
     seq: u32,
 }
 
-impl CallbacksGate {
+impl<T> CallbacksGate<T> {
     /// An empty `updates` for [`Self::open`]: the one an earlier section
     /// left once the actor has run it, so a section's sets allocate nothing.
     pub fn updates(&self) -> Vec<crate::request::ParamSetValue> {
@@ -2274,9 +2283,11 @@ impl CallbacksGate {
     /// Make spare `updates` for a caller whose steady pattern has up to `n`
     /// sections the actor has not run yet, before its first section: they
     /// carry sections from the start, so the pattern's peak takes them all
-    /// from spares however late it first comes.
+    /// from spares however late it first comes. There is room for what `n`
+    /// sections keep, too.
     pub fn keep_spares(&self, n: usize) {
         self.sections.keep(n);
+        self.kept.reserve(n);
     }
 
     /// Queue the sets ahead of anything the section causes; the callbacks
@@ -2289,7 +2300,7 @@ impl CallbacksGate {
         time_stamp: Option<SystemTime>,
         updates: Vec<crate::request::ParamSetValue>,
         within: SectionScope,
-    ) -> AsynResult<CallbacksAfter<'_>> {
+    ) -> AsynResult<CallbacksAfter<'_, T>> {
         let scope = SectionScope::for_section(within);
         self.sections.open(scope);
         self.port.submit_unanswered_in(
@@ -2297,10 +2308,7 @@ impl CallbacksGate {
                 addr,
                 updates,
                 time_stamp,
-                gate: Some(SectionCallbacks::Open {
-                    sections: self.sections.clone(),
-                    seq: self.seq,
-                }),
+                gate: Some(SectionCallbacks::of_sets(&self.sections, self.seq)),
             },
             AsynUser::new(0).with_addr(addr),
             within,
@@ -2316,13 +2324,13 @@ impl CallbacksGate {
 /// The callbacks a [`CallbacksGate::open`] section owes at its end:
 /// [`Self::end`], or the drop of one never ended.
 #[must_use = "the callbacks fire when the section ends"]
-pub struct CallbacksAfter<'a> {
-    gate: &'a mut CallbacksGate,
+pub struct CallbacksAfter<'a, T = ()> {
+    gate: &'a mut CallbacksGate<T>,
     addr: i32,
     scope: SectionScope,
 }
 
-impl CallbacksAfter<'_> {
+impl<T> CallbacksAfter<'_, T> {
     /// The scope whose requests the port runs while it holds the callbacks.
     pub fn scope(&self) -> SectionScope {
         self.scope
@@ -2332,6 +2340,13 @@ impl CallbacksAfter<'_> {
     /// the actor holds them, else as soon as it reaches the sets.
     pub fn end(self) -> AsynResult<()> {
         std::mem::ManuallyDrop::new(self).finish()
+    }
+
+    /// [`Self::end`], dropping `kept` once the callbacks have fired, or will
+    /// not because the port is gone.
+    pub fn end_keeping(self, kept: T) -> AsynResult<()> {
+        self.gate.kept.keep(self.gate.seq, kept);
+        self.end()
     }
 
     fn finish(&mut self) -> AsynResult<()> {
@@ -2346,7 +2361,7 @@ impl CallbacksAfter<'_> {
                 addr: self.addr,
                 updates: Vec::new(),
                 time_stamp: None,
-                gate: Some(SectionCallbacks::Held(gate.sections.clone())),
+                gate: Some(SectionCallbacks::of_end(&gate.sections, seq)),
             },
             AsynUser::new(0).with_addr(self.addr),
             self.scope,
@@ -2354,7 +2369,7 @@ impl CallbacksAfter<'_> {
     }
 }
 
-impl Drop for CallbacksAfter<'_> {
+impl<T> Drop for CallbacksAfter<'_, T> {
     fn drop(&mut self) {
         // A gone actor has nothing to post.
         let _ = self.finish();
@@ -5674,19 +5689,23 @@ mod tests {
     }
 
     /// A read by `section`'s own thread, which C's recursive lock lets in.
-    fn read_in(handle: &PortHandle, section: &CallbacksAfter<'_>, addr: i32) -> AsynResult<i32> {
+    fn read_in<T>(
+        handle: &PortHandle,
+        section: &CallbacksAfter<'_, T>,
+        addr: i32,
+    ) -> AsynResult<i32> {
         let _in = section.scope().enter();
         handle.read_int32_blocking(0, addr)
     }
 
-    /// Hold `handle`'s actor, from the caller's scope, until the returned
-    /// sender sends.
-    fn hold_actor(
-        handle: &PortHandle,
-    ) -> (
+    type ActorHold = (
         std::sync::mpsc::Sender<()>,
         std::thread::JoinHandle<AsynResult<()>>,
-    ) {
+    );
+
+    /// Hold `handle`'s actor, from the caller's scope, until the returned
+    /// sender sends.
+    fn hold_actor(handle: &PortHandle) -> ActorHold {
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         let busy = handle.clone();
@@ -5878,6 +5897,93 @@ mod tests {
         second.end().unwrap();
         handle.read_int32_blocking(0, 0).unwrap();
         assert_eq!(*posts.lock(), [(0, 40), (0, 41)]);
+    }
+
+    /// Logs its drop beside the posts, as `(-1, n)`.
+    struct Goes(Posts, i32);
+
+    impl Drop for Goes {
+        fn drop(&mut self) {
+            self.0.lock().push((-1, self.1));
+        }
+    }
+
+    /// What a caller keeps for a section goes once its callbacks have fired,
+    /// not when it ends: with them held to the end, left to the actor by an
+    /// end that came first, and with nothing to post.
+    #[test]
+    fn what_a_section_keeps_goes_after_its_callbacks() {
+        let (handle, posts, _sub) = gated_handle();
+        let mut gate = handle.callbacks_gate_keeping::<Goes>();
+        for (n, held, value) in [(1, true, 10), (2, false, 20), (3, true, 20), (4, false, 20)] {
+            posts.lock().clear();
+            let sets = vec![set_val(0, value)];
+            let run = |section: CallbacksAfter<'_, Goes>, (go, hold): ActorHold| {
+                section.end_keeping(Goes(posts.clone(), n)).unwrap();
+                assert!(posts.lock().is_empty(), "went before the actor ran");
+                go.send(()).unwrap();
+                hold.join().unwrap().unwrap();
+            };
+            if held {
+                let section = gate.open(0, None, sets, SectionScope::default()).unwrap();
+                assert_eq!(read_in(&handle, &section, 0).unwrap(), value);
+                let hold = {
+                    let _in = section.scope().enter();
+                    hold_actor(&handle)
+                };
+                run(section, hold);
+            } else {
+                let hold = hold_actor(&handle);
+                let section = gate.open(0, None, sets, SectionScope::default()).unwrap();
+                run(section, hold);
+            }
+            handle.read_int32_blocking(0, 0).unwrap();
+            let want: &[_] = match n {
+                1 => &[(0, 10), (-1, 1)],
+                2 => &[(0, 20), (-1, 2)],
+                _ => &[(-1, n)],
+            };
+            assert_eq!(*posts.lock(), want);
+        }
+    }
+
+    /// A port that is gone fires nothing, and what a section keeps goes with
+    /// it: the section it had not reached yet, and the one it held, which
+    /// ends after it.
+    #[test]
+    fn what_a_section_keeps_goes_with_the_port() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut actor = PortActor::new(Box::new(TestDriver::new()), rx);
+        actor.register();
+        let handle = PortHandle::new(
+            tx,
+            "gone".into(),
+            Arc::new(InterruptManager::new()),
+            actor.link(),
+            Arc::new(TraceManager::new()),
+        );
+        let (stop, stopped) = mpsc::channel(1);
+        let port = std::thread::spawn(move || actor.run_with_shutdown(stopped));
+        let gone = Posts::default();
+        let mut gates = [(); 2].map(|()| handle.callbacks_gate_keeping::<Goes>());
+        let [holds, waits] = &mut gates;
+        let sets = || vec![set_val(0, 1)];
+        let held = holds
+            .open(0, None, sets(), SectionScope::default())
+            .unwrap();
+        read_in(&handle, &held, 0).unwrap();
+        waits
+            .open(0, None, sets(), SectionScope::default())
+            .unwrap()
+            .end_keeping(Goes(gone.clone(), 1))
+            .unwrap();
+        read_in(&handle, &held, 0).unwrap();
+        assert!(gone.lock().is_empty(), "went while the port was held");
+        stop.blocking_send(()).unwrap();
+        port.join().unwrap();
+        assert_eq!(*gone.lock(), [(-1, 1)]);
+        assert!(held.end_keeping(Goes(gone.clone(), 2)).is_err());
+        assert_eq!(*gone.lock(), [(-1, 1), (-1, 2)]);
     }
 
     /// Held sections back to back: the next section's sets queue behind the

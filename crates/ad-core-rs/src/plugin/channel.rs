@@ -118,24 +118,18 @@ impl Default for QueuedArrayCounter {
     }
 }
 
-/// Array message with optional queued-array counter and completion signal.
-/// When dropped, decrements the counter (if present) — this signals that
-/// the downstream plugin has finished processing the array.
-pub struct ArrayMessage {
-    pub array: PublishedArray,
-    pub(crate) counter: Option<Arc<QueuedArrayCounter>>,
-    /// When Some, the sender awaits this to confirm downstream processing completed.
-    /// Fired when ArrayMessage is dropped (i.e., after plugin process_array finishes).
-    pub(crate) done_tx: Option<tokio::sync::oneshot::Sender<()>>,
-    /// The sender's scope, for a blocking delivery: C runs that consumer on
-    /// the sender's thread, inside its lock (NDPluginDriver.cpp:332, :436).
-    pub(crate) scope: SectionScope,
-    /// The last param change the plugin's port had queued when this array
-    /// was queued: every change up to it is applied before the array starts.
-    pub(crate) params: u64,
+/// What an array's sender waits on, given back by the drop: once the frame's
+/// callbacks have fired, C's order (NDPluginDriver.cpp:518-522), or when the
+/// frame is lost.
+#[derive(Default)]
+pub(crate) struct Receipt {
+    /// The queued-array count that holds the array.
+    counter: Option<Arc<QueuedArrayCounter>>,
+    /// A blocking sender's wait.
+    done_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
-impl Drop for ArrayMessage {
+impl Drop for Receipt {
     fn drop(&mut self) {
         if let Some(tx) = self.done_tx.take() {
             let _ = tx.send(());
@@ -144,6 +138,18 @@ impl Drop for ArrayMessage {
             c.decrement();
         }
     }
+}
+
+/// An array on its way to a plugin.
+pub struct ArrayMessage {
+    pub array: PublishedArray,
+    pub(crate) receipt: Receipt,
+    /// The sender's scope, for a blocking delivery: C runs that consumer on
+    /// the sender's thread, inside its lock (NDPluginDriver.cpp:332, :436).
+    pub(crate) scope: SectionScope,
+    /// The last param change the plugin's port had queued when this array
+    /// was queued: every change up to it is applied before the array starts.
+    pub(crate) params: u64,
 }
 
 /// Outcome of a `publish` call, mirroring C++ `driverCallback` accounting.
@@ -370,8 +376,10 @@ fn enqueue(
     counter.increment();
     slot.send(ArrayMessage {
         array,
-        counter: Some(counter),
-        done_tx: None,
+        receipt: Receipt {
+            counter: Some(counter),
+            done_tx: None,
+        },
         scope: SectionScope::default(),
         params: admission.params_stamp(),
     });
@@ -528,8 +536,10 @@ impl NDArraySender {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let msg = ArrayMessage {
             array,
-            counter: None,
-            done_tx: Some(done_tx),
+            receipt: Receipt {
+                counter: None,
+                done_tx: Some(done_tx),
+            },
             scope,
             params: self.admission.params_stamp(),
         };
@@ -541,7 +551,6 @@ impl NDArraySender {
             tx.send(msg).await
         };
         if sent.is_err() {
-            // Channel closed — counter was decremented by ArrayMessage::drop
             return PublishOutcome::ChannelClosed;
         }
         let _ = done_rx.await;
@@ -662,8 +671,7 @@ impl NDArrayReceiver {
         self.rx.recv().await.map(|msg| msg.array.array().clone())
     }
 
-    /// Receive the full ArrayMessage (crate-internal). The message's Drop
-    /// will signal completion when the caller is done with it.
+    /// Receive the full message, its [`Receipt`] included.
     pub(crate) async fn recv_msg(&mut self) -> Option<ArrayMessage> {
         self.rx.recv().await
     }
@@ -1244,8 +1252,10 @@ mod tests {
         counter.increment();
         let msg = ArrayMessage {
             array: make_test_array(1),
-            counter: Some(counter.clone()),
-            done_tx: None,
+            receipt: Receipt {
+                counter: Some(counter.clone()),
+                done_tx: None,
+            },
             scope: SectionScope::default(),
             params: 0,
         };

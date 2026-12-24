@@ -46,7 +46,7 @@ use asyn_rs::param::ParamValue;
 
 use super::channel::{
     Admission, ArrayMessage, NDArrayOutput, NDArrayReceiver, NDArraySender, PublishOutcome,
-    WeakNDArraySender, ndarray_channel,
+    Receipt, WeakNDArraySender, ndarray_channel,
 };
 use super::file_controller::FileEnd;
 use super::params::PluginBaseParams;
@@ -1971,7 +1971,7 @@ impl SharedProcessorInner {
     /// `None` when it has nothing.
     fn change_output(
         &mut self,
-        gate: &CallbacksGate,
+        gate: &FrameGate,
         result: ParamChangeResult,
     ) -> Option<ProcessOutput> {
         if result.output_arrays.is_empty()
@@ -2471,6 +2471,10 @@ impl SharedProcessorInner {
     }
 }
 
+/// The port's gate, keeping each frame's [`Receipt`] until its callbacks
+/// have fired.
+type FrameGate = CallbacksGate<Receipt>;
+
 /// Output from processing: arrays to publish + param batch to flush.
 struct ProcessOutput {
     arrays: Frame<PublishedArray>,
@@ -2501,16 +2505,21 @@ impl ProcessOutput {
     /// takes the frame back out of `shared`'s ArrayCounter once the section
     /// has ended.
     ///
+    /// `receipt` goes when the section's callbacks have fired
+    /// (NDPluginDriver.cpp:518-522); a frame that posts nothing gives it back
+    /// after its deliveries.
+    ///
     /// Broadcast frames are published to each sender in turn. Scatter frames
     /// are routed to a single consumer via `scatter_publish`, which advances
     /// the persistent `scatter_cursor`.
     async fn complete(
         self,
         shared: &parking_lot::Mutex<SharedProcessorInner>,
-        callbacks_gate: &mut CallbacksGate,
+        callbacks_gate: &mut FrameGate,
         delivery: &Delivery,
         scatter_cursor: &mut usize,
         scope: SectionScope,
+        receipt: Receipt,
     ) {
         let callbacks = self.batch.store(callbacks_gate, scope);
         let scope = callbacks.as_ref().map_or(scope, CallbacksAfter::scope);
@@ -2533,7 +2542,7 @@ impl ProcessOutput {
                 }
             }
         }
-        if let Some(sent) = callbacks.map(CallbacksAfter::end) {
+        if let Some(sent) = callbacks.map(|section| section.end_keeping(receipt)) {
             flush_failed(sent);
         }
         if throttled {
@@ -2637,7 +2646,7 @@ struct ParamBatch {
 impl ParamBatch {
     /// An empty batch in the `updates` `gate` hands out, which go back to
     /// it once the actor has run the section they are stored in.
-    fn new(gate: &CallbacksGate) -> Self {
+    fn new(gate: &FrameGate) -> Self {
         Self {
             sets: gate.updates(),
             time_stamp: None,
@@ -2646,7 +2655,7 @@ impl ParamBatch {
 
     /// Store and fire the callbacks in one section, for a batch no delivery
     /// comes between: no request can come from its scope.
-    fn flush(self, gate: &mut CallbacksGate) {
+    fn flush(self, gate: &mut FrameGate) {
         if let Some(callbacks) = self.store(gate, SectionScope::default()) {
             flush_failed(callbacks.end());
         }
@@ -2655,7 +2664,11 @@ impl ParamBatch {
     /// The sets, queued ahead of a delivery from `within`; the callbacks
     /// fire when the returned section ends. `None` for an empty batch, which
     /// posts nothing.
-    fn store(self, gate: &mut CallbacksGate, within: SectionScope) -> Option<CallbacksAfter<'_>> {
+    fn store(
+        self,
+        gate: &mut FrameGate,
+        within: SectionScope,
+    ) -> Option<CallbacksAfter<'_, Receipt>> {
         if self.sets.is_empty() && self.time_stamp.is_none() {
             return None;
         }
@@ -4336,10 +4349,8 @@ fn queue_status_batch(
 
 /// One array handed to a callback thread.
 ///
-/// The `ArrayMessage` travels with the work because dropping it is what
-/// signals completion to a blocking sender and decrements the queued-array
-/// counter — that must happen once the frame has been processed and published,
-/// not at dispatch.
+/// The `ArrayMessage` travels with the work, its [`Receipt`] to go with the
+/// frame's callbacks.
 struct WorkItem {
     msg: ArrayMessage,
 }
@@ -4568,7 +4579,7 @@ async fn complete_frame(
     shared: &Arc<parking_lot::Mutex<SharedProcessorInner>>,
     delivery: &Delivery,
     item: Option<DoneItem>,
-    callbacks_gate: &mut CallbacksGate,
+    callbacks_gate: &mut FrameGate,
     scatter_cursor: &mut usize,
 ) {
     let Some(DoneItem {
@@ -4588,9 +4599,15 @@ async fn complete_frame(
         }
     };
     output
-        .complete(shared, callbacks_gate, delivery, scatter_cursor, msg.scope)
+        .complete(
+            shared,
+            callbacks_gate,
+            delivery,
+            scatter_cursor,
+            msg.scope,
+            msg.receipt,
+        )
         .await;
-    // msg dropped here → completion signaled (if tracked)
 }
 
 /// The next array to start: the oldest one taken, once every param change
@@ -4707,9 +4724,12 @@ fn plugin_data_loop<P: NDPluginProcess>(
         // reroutes past full consumers. One per plugin instance, for its
         // lifetime — matching `nextClient_(1)` set once at construction.
         let mut scatter_cursor: usize = 0;
-        // The port's only `CallbacksGate`: every frame's sets and callbacks
+        // The port's only `FrameGate`: every frame's sets and callbacks
         // go through it, one section at a time.
-        let mut callbacks_gate = shared.lock().port_handle.callbacks_gate();
+        let mut callbacks_gate = shared
+            .lock()
+            .port_handle
+            .callbacks_gate_keeping::<Receipt>();
         // A frame posts twice, its sets and then ExecutionTime
         // (NDPluginDriver.cpp:537-539): with the previous frame's
         // ExecutionTime not yet run, three are out while the port keeps pace.
@@ -4816,6 +4836,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                 &delivery,
                                 &mut scatter_cursor,
                                 SectionScope::default(),
+                                Receipt::default(),
                             )
                                 .await;
                         }
@@ -5038,6 +5059,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                                     &delivery,
                                                     &mut scatter_cursor,
                                                     SectionScope::default(),
+                                                    Receipt::default(),
                                                 )
                                                 .await;
                                             }
@@ -5109,6 +5131,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                             &delivery,
                                             &mut scatter_cursor,
                                             SectionScope::default(),
+                                            Receipt::default(),
                                         )
                                         .await;
                                 }
@@ -5145,6 +5168,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                     &delivery,
                                     &mut scatter_cursor,
                                     SectionScope::default(),
+                                    Receipt::default(),
                                 )
                                     .await;
                             }
@@ -5212,9 +5236,9 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                         &delivery,
                                         &mut scatter_cursor,
                                         msg.scope,
+                                        msg.receipt,
                                     )
                                     .await;
-                                // msg dropped here → completion signaled
                             } else {
                                 pool.dispatch(msg);
                                 in_flight += 1;
@@ -5285,6 +5309,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                 &delivery,
                                 &mut scatter_cursor,
                                 SectionScope::default(),
+                                Receipt::default(),
                             )
                             .await;
                     }
@@ -5307,6 +5332,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                             &delivery,
                             &mut scatter_cursor,
                             SectionScope::default(),
+                            Receipt::default(),
                         )
                         .await;
                 }
@@ -5376,6 +5402,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                         &delivery,
                         &mut scatter_cursor,
                         SectionScope::default(),
+                        Receipt::default(),
                     )
                     .await;
             }
@@ -5392,6 +5419,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                     &delivery,
                     &mut scatter_cursor,
                     SectionScope::default(),
+                    Receipt::default(),
                 )
                 .await;
             let limit = async {
@@ -6929,6 +6957,154 @@ mod tests {
     #[test]
     fn a_task_consumer_reads_its_frame_inside_the_delivery() {
         a_held_frame_reads_its_stamp_unposted("ORDERT", 0, 0, read_in_a_task);
+    }
+
+    /// Posts STAMP for each frame, from its data loop with `INLINE`, and
+    /// panics on frame 0.
+    struct PostsStamp<const INLINE: bool>(usize);
+
+    impl<const INLINE: bool> NDPluginProcess for PostsStamp<INLINE> {
+        const HOLDS_PORT_LOCK: bool = INLINE;
+        const ASYN_FLAGS: PortFlags = ASYN_CANBLOCK;
+        const INTERFACE_MASK: InterfaceMask = InterfaceMask::NONE;
+        const INTERRUPT_MASK: InterfaceMask = InterfaceMask::NONE;
+        fn process_array(&self, array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
+            assert_ne!(array.unique_id, 0, "frame 0");
+            ProcessResult::sink(vec![ParamUpdate::int32(self.0, array.unique_id)])
+        }
+        fn plugin_type(&self) -> &str {
+            "PostsStamp"
+        }
+        fn register_params(&mut self, base: &mut PortDriverBase) -> Result<(), AsynError> {
+            self.0 = base.create_param("STAMP", asyn_rs::param::ParamType::Int32)?;
+            Ok(())
+        }
+    }
+
+    fn posts_stamp<const INLINE: bool>(name: &str, blocking: i32) -> PluginRuntimeHandle {
+        let claim = asyn_rs::asyn_record::claim_port(name).unwrap();
+        let (handle, _jh) = create_plugin_runtime(
+            &claim,
+            PostsStamp::<INLINE>(0),
+            1_000_000,
+            4,
+            blocking,
+            "",
+            test_wiring(),
+            DEFAULT_PLUGIN_THREADS,
+        );
+        claim
+            .publish(
+                handle.port_runtime().port_handle().clone(),
+                &epics_libcom_rs::runtime::interrupt_accept::InterruptGate::opened(),
+            )
+            .unwrap();
+        enable_callbacks(&handle);
+        handle
+    }
+
+    fn frame_of(detector: &DriverPool, id: i32) -> PublishedArray {
+        let mut frame = detector
+            .alloc(vec![NDDimension::new(4)], NDDataType::UInt8)
+            .unwrap();
+        frame.fill().set_unique_id(id);
+        frame.share()
+    }
+
+    /// C counts a queued array down, and lets a blocking sender go on, once
+    /// `processCallbacks` has fired the frame's callbacks
+    /// (NDPluginDriver.cpp:436, :518-522).
+    fn a_frame_is_over_once_its_callbacks_have_fired<const INLINE: bool>(
+        name: &str,
+        blocking: i32,
+    ) {
+        use std::task::{Context, Waker};
+        let handle = posts_stamp::<INLINE>(name, blocking);
+        let port = handle.port_runtime().port_handle();
+        let stamp = port
+            .drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new("STAMP", 0))
+            .unwrap()
+            .reason;
+        let (firing, fires) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = parking_lot::Mutex::new(wait);
+        let _binding = port
+            .interrupts()
+            .register_sync_callback(
+                asyn_rs::interrupt::InterruptFilter {
+                    reason: Some(stamp),
+                    ..Default::default()
+                },
+                move |_| {
+                    let _ = firing.send(());
+                    let _ = wait.lock().recv();
+                },
+            )
+            .unwrap();
+        // Goes before the binding, which waits for a running callback.
+        let go = release;
+        let detector = DriverPool::standalone(1_000_000);
+        let queued = detector.owner().queued().clone();
+        let sender = handle.array_sender().clone();
+        let mut publish = std::pin::pin!(sender.publish(frame_of(&detector, 1)));
+        let mut cx = Context::from_waker(Waker::noop());
+        let blocks = blocking != 0;
+        assert_eq!(publish.as_mut().poll(&mut cx).is_pending(), blocks);
+        let fired = fires.recv_timeout(std::time::Duration::from_secs(10));
+        fired.expect("the frame's callback");
+        // The data loop is past the frame, whose callbacks are still firing.
+        param_fifo_drained(&handle);
+        if blocks {
+            let sent = publish.as_mut().poll(&mut cx);
+            assert!(sent.is_pending(), "the sender went on");
+        } else {
+            assert_eq!(queued.get(), 1, "the array was counted down");
+        }
+        go.send(()).unwrap();
+        if blocks {
+            epics_libcom_rs::runtime::task::block_on_sync(publish).unwrap();
+        } else {
+            wait_until("the array to be counted down", || queued.get() == 0);
+        }
+    }
+
+    #[test]
+    fn a_queued_array_is_counted_until_its_callbacks_have_fired() {
+        a_frame_is_over_once_its_callbacks_have_fired::<false>("OVERQ", 0);
+        a_frame_is_over_once_its_callbacks_have_fired::<true>("OVERQI", 0);
+    }
+
+    #[test]
+    fn a_blocking_sender_waits_for_its_frames_callbacks() {
+        a_frame_is_over_once_its_callbacks_have_fired::<false>("OVERB", 1);
+        a_frame_is_over_once_its_callbacks_have_fired::<true>("OVERBI", 1);
+    }
+
+    /// A frame whose callbacks cannot fire, its plugin's port stopped or its
+    /// processing ended by a panic, holds neither the count nor its sender.
+    fn a_lost_frame_is_over<const INLINE: bool>(name: &str) {
+        for blocking in [0, 1] {
+            for id in [0, 1] {
+                let handle = posts_stamp::<INLINE>(&format!("{name}{blocking}{id}"), blocking);
+                if id != 0 {
+                    handle.port_runtime().shutdown_and_wait();
+                }
+                let detector = DriverPool::standalone(1_000_000);
+                let queued = detector.owner().queued().clone();
+                send_array(handle.array_sender(), frame_of(&detector, id));
+                wait_until("the array to be counted down", || queued.get() == 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_lost_on_a_callback_thread_is_over() {
+        a_lost_frame_is_over::<false>("LOSTQ");
+    }
+
+    #[test]
+    fn a_frame_lost_on_the_data_loop_is_over() {
+        a_lost_frame_is_over::<true>("LOSTI");
     }
 
     /// Reads its upstream's STAMP for every frame, from its callback thread.

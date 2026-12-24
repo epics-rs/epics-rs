@@ -131,6 +131,11 @@ impl DevSup {
     pub fn has_get_ioint_info(&self) -> bool {
         self.dset.funcs().contains(&3)
     }
+
+    /// Whether ai/ao's `special_linconv` slot of this dset is filled.
+    pub(crate) fn has_special_linconv(&self) -> bool {
+        self.dset.funcs().contains(&5)
+    }
 }
 
 /// One contributed device menu: the `device()` lines a downstream crate's

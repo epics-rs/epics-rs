@@ -1398,7 +1398,7 @@ record(ai, "AI:DYN") {
         let rec = db.get_record("AI:DYN").unwrap();
         let inst = rec.read();
         assert!(
-            inst.device.is_some(),
+            inst.device.here().is_some(),
             "dynamic factory must attach when static factories miss"
         );
     }
@@ -1484,7 +1484,7 @@ record(ai, "REC:B") { field(DTYP, "DTB") }
         for name in ["REC:A", "REC:B"] {
             let rec = db.get_record(name).unwrap();
             assert!(
-                rec.read().device.is_some(),
+                rec.read().device.here().is_some(),
                 "factory chaining failed for {name}"
             );
         }

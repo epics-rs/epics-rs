@@ -1,15 +1,21 @@
 //! The record's cycle that the end of a run asks for shows how that run
 //! ended: no later run is started before it.
 
+use std::io::Write;
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+use epics_base_rs::runtime::background::callback_executor::set_parallel_threads;
 use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
 use epics_base_rs::runtime::task::{CallbackPriority, request_cell, test_block_on};
 use fact_budget::FACT_BUDGET;
+use stream_rs::error::{set_stream_debug, set_stream_debug_file, set_stream_error};
 
 use super::a_driver_callback_waits_for_no_record::{Ioc, ioc, wait_until};
 use super::the_end_of_init_brings_io_intr_back::{WAITS, driver, event, input, polls};
+
+/// A report's sign that no run goes on.
+const ENDED: &str = "active command=none ";
 
 /// `N` counts `REC`'s cycles, `AL` those with an INVALID alarm.
 const RECORDS: &str = r#"
@@ -20,7 +26,7 @@ record(calc, "AL") { field(INPA, "REC.SEVR") field(CALC, "VAL+(A=3)") field(FLNK
 record(longout, "SLOW") { field(DTYP, "asynInt32") field(OUT, "@asyn(DEV,0)X") field(VAL, "3") }
 "#;
 
-/// The low band's one worker, busy from its turn on until dropped.
+/// A worker of the low band, busy from its turn on until dropped.
 struct LowBand {
     runs: Receiver<()>,
     _release: Sender<()>,
@@ -51,6 +57,45 @@ impl LowBand {
     fn wait(self) -> Self {
         self.runs.recv_timeout(FACT_BUDGET).unwrap();
         self
+    }
+    /// The worker that goes on to process `REC` as its process callback,
+    /// stopped before it has the record; `busy` lets it go that far.
+    fn at_the_pass(busy: Vec<Self>) -> Vec<Self> {
+        let (runs, running) = channel();
+        let (release, released) = channel();
+        set_stream_debug_file(Some(Box::new(Stop { runs, released })));
+        set_stream_debug(1);
+        drop(busy);
+        let stopped = LowBand {
+            runs: running,
+            _release: release,
+        };
+        vec![stopped.wait()]
+    }
+    /// All `workers` of the band, each busy.
+    fn all(workers: usize) -> Vec<Self> {
+        let queued: Vec<_> = (0..workers).map(|_| Self::queue()).collect();
+        queued.into_iter().map(Self::wait).collect()
+    }
+}
+
+/// StreamDevice's debug output, which stops the thread that writes the line.
+struct Stop {
+    runs: Sender<()>,
+    released: Receiver<()>,
+}
+
+impl Write for Stop {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if String::from_utf8_lossy(bytes).contains("recordProcessCallback(REC) processing record") {
+            set_stream_debug(0);
+            let _ = self.runs.send(());
+            let _ = self.released.recv();
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -226,25 +271,36 @@ fn takes_no_input_from_the_run_of_ioc_run() {
     }));
 }
 
-/// A put of `value` to `field` with the cycle of a failed I/O Intr run owed
-/// and SCAN Passive: the run it starts, written as `written`, ends the pass,
-/// which shows how that one ended.
-async fn begun_after_it(records: &str, field: &str, value: &str, written: &[u8]) {
+/// `REC`, Passive, with the cycle of a failed I/O Intr run owed behind the
+/// busy `workers`. A run waits for event 4 to write its value and `a`.
+async fn failed(records: &str, workers: usize) -> (Ioc, Vec<LowBand>) {
     let protocol = "p { event(4); out \"%d%(N.A){a|b}\"; }";
     let ioc = ioc(protocol, records, true, |_| {}).await;
     let waits = || ioc.report("REC", WAITS);
     wait_until("the event's wait", waits);
     ioc.db_put("N", "A", "9");
-    let band = LowBand::queue().wait();
+    let bands = LowBand::all(workers);
     driver(&ioc, event);
     wait_until("the failed format", || !waits());
     ioc.db_put("N", "A", "0");
     ioc.db_put("REC", "SCAN", "Passive");
+    (ioc, bands)
+}
+
+/// A put of `value` to `field` after that, before the callback or once it is
+/// `at_the_pass`: the run it starts, written as `written`, ends the pass,
+/// which shows how that one ended.
+async fn begun_after_it(records: &str, put: [&str; 2], written: &[u8], at_the_pass: bool) {
+    let (ioc, mut band) = failed(records, 1).await;
+    if at_the_pass {
+        band = LowBand::at_the_pass(band);
+    }
+    let [field, value] = put;
     ioc.put("REC", field, value);
-    wait_until("the event's wait", waits);
     let after = LowBand::queue();
     drop(band);
     drop(after.wait());
+    wait_until("the event's wait", || ioc.report("REC", WAITS));
     assert_eq!(
         (ioc.get("REC.PACT"), ioc.get("N")),
         ("1".into(), "0".into())
@@ -267,7 +323,7 @@ fn ends_no_run_started_after_it() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    test_block_on(begun_after_it(RECORDS, "PROC", "1", b"0a"));
+    test_block_on(begun_after_it(RECORDS, ["PROC", "1"], b"0a", false));
 }
 
 #[test]
@@ -275,7 +331,84 @@ fn ends_no_output_begun_after_it() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    test_block_on(begun_after_it(&output(), "VAL", "5", b"5a"));
+    test_block_on(begun_after_it(&output(), ["VAL", "5"], b"5a", false));
+}
+
+#[test]
+fn ends_no_run_begun_before_its_pass() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(begun_after_it(RECORDS, ["PROC", "1"], b"0a", true));
+}
+
+#[test]
+fn ends_no_output_begun_before_its_pass() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(begun_after_it(&output(), ["VAL", "5"], b"5a", true));
+}
+
+/// The run of a put that comes before the callback's pass ends before it too,
+/// which asks for a second callback, on `workers` threads.
+async fn ended_before_its_pass(workers: usize) {
+    let (ioc, band) = failed(&output(), workers).await;
+    let band = LowBand::at_the_pass(band);
+    ioc.put("REC", "VAL", "5");
+    driver(&ioc, event);
+    wait_until("the end", || ioc.report("REC", ENDED));
+    drop(band);
+    ioc.until("REC.PACT", "0").await;
+    drop(LowBand::all(workers));
+    assert_eq!(*ioc.writes.lock().unwrap(), [b"5a"]);
+    assert_eq!(ioc.get("REC.PACT"), "0");
+    assert_eq!(ioc.get("REC.SEVR"), "0");
+    assert_eq!(counts(&ioc), ("1".into(), "0".into()));
+}
+
+#[test]
+fn makes_one_cycle_of_a_run_that_ended_meanwhile() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(ended_before_its_pass(1));
+}
+
+#[test]
+fn makes_one_cycle_with_two_callback_threads() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    set_parallel_threads(2, None);
+    test_block_on(ended_before_its_pass(2));
+}
+
+/// The run of a put that comes before the callback's pass fails at once.
+#[test]
+fn starts_no_run_after_one_over_at_once() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        set_stream_error(0);
+        let records = output().replace("\"VAL+1\")", "\"VAL+1\") field(A, \"9\")");
+        let ioc = ioc("p { out \"%d%(N.A){a|b}\"; }", &records, true, |_| {}).await;
+        let band = LowBand::all(1);
+        ioc.db_put("REC", "SCAN", "Passive");
+        let band = LowBand::at_the_pass(band);
+        ioc.put("REC", "VAL", "5");
+        assert_eq!(ioc.get("REC.PACT"), "0");
+        ioc.db_put("N", "A", "0");
+        let after = LowBand::queue();
+        drop(band);
+        let after = after.wait();
+        assert_eq!(ioc.get("REC.PACT"), "0");
+        drop(after);
+        ioc.put("REC", "VAL", "6");
+        ioc.until("REC.PACT", "0").await;
+        assert_eq!(*ioc.writes.lock().unwrap(), [b"6a"]);
+    });
 }
 
 #[test]

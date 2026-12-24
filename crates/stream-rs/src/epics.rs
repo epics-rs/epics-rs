@@ -538,9 +538,11 @@ struct Shared {
     process_requested: AtomicU64,
     process_served: Mutex<u64>,
     process_signal: Condvar,
-    /// One of those requests is to process the record: the end of an `@init`
-    /// run asks for the I/O Intr run alone.
-    process_due: AtomicBool,
+    /// The process callback's, one at a time: a request made while one runs
+    /// brings another callback thread.
+    process_turn: Mutex<()>,
+    /// The thread whose next [`Self::process`] is the process callback's.
+    callback_pass: Mutex<Option<ThreadId>>,
     /// What the [`Self::with_held`]s holding the record owe once the
     /// outermost lets go; with none holding it, a process callback request
     /// goes out at once.
@@ -906,12 +908,6 @@ impl Shared {
     /// `callbackRequest(&processCallback)`, once no [`Self::with_held`]
     /// holds the record.
     fn request_process(&self) {
-        self.process_due.store(true, Ordering::Release);
-        self.request_restart();
-    }
-
-    /// [`Self::request_process`], but for the I/O Intr run alone.
-    fn request_restart(&self) {
         let request =
             NonZeroU64::MIN.saturating_add(self.process_requested.fetch_add(1, Ordering::AcqRel));
         let mut owing = self.owed.lock();
@@ -953,7 +949,6 @@ impl Shared {
         };
         if !queued {
             // refused: no run will come for it
-            self.process_due.store(false, Ordering::Release);
             if let Some(lock) = self.lock.get().and_then(Weak::upgrade) {
                 let core = lock.lock();
                 core.hooks.cycle_over();
@@ -1015,8 +1010,9 @@ impl Shared {
         let name = self.name.as_str();
         debug!(format!("Stream::process({name})\n"));
         let run = hooks.run.get();
+        let callback = self.is_callback_pass();
         if run == Run::Active {
-            // begun by a pass after the one the owed cycle was to show
+            // begun by a pass that took the place of the process callback's
             return true;
         }
         let Some((io_intr, proc_field, tpro)) = self.slot.with(|_, common| {
@@ -1028,16 +1024,21 @@ impl Shared {
         }) else {
             return false;
         };
-        if let Run::Finished { pact, status } = run {
-            hooks.run.set(Run::Idle);
-            // C's record clears PACT at the end of this pass. One no process
-            // callback made, with SCAN no longer "I/O Intr", takes the place
-            // of the owed cycle: its own run's end is what it shows.
-            if io_intr || pact || !self.process_due.swap(false, Ordering::AcqRel) {
+        if callback {
+            hooks.cycle_over();
+        }
+        // C's record clears PACT at the end of this pass. One no process
+        // callback made, with SCAN no longer "I/O Intr", takes the place of
+        // the callback's: its own run's end is what it shows.
+        match run {
+            Run::Finished { pact, status } if callback || io_intr || pact => {
                 return self.complete(hooks, status);
             }
-        } else if io_intr {
-            return self.complete(hooks, hooks.status.get());
+            // idle under the callback, the pass that took its place is over
+            _ if io_intr || callback && run == Run::Idle => {
+                return self.complete(hooks, hooks.status.get());
+            }
+            _ => {}
         }
         debug!(format!("Stream::process({name}) start\n"));
         // before the status is this run's
@@ -1084,6 +1085,14 @@ impl Shared {
         }
         hooks.run.set(Run::Active);
         true
+    }
+
+    /// Whether this [`Self::process`] is the process callback's own.
+    fn is_callback_pass(&self) -> bool {
+        self.callback_pass
+            .lock()
+            .take_if(|thread| *thread == std::thread::current().id())
+            .is_some()
     }
 
     /// `Stream::process()`'s completing pass after a run that ended with
@@ -1195,6 +1204,9 @@ enum Run {
     /// That one, `pact`, or an I/O Intr run has ended with `status`: the
     /// record's cycle that shows it is requested.
     Finished { pact: bool, status: i64 },
+    /// An I/O Intr run was aborted: a cycle of the record is requested, which
+    /// no start waits for.
+    Aborted,
 }
 
 /// Where the core's run stands for the one after it.
@@ -1241,60 +1253,64 @@ impl CallbackBody for RecordProcess {
                 self.0.served(self.1);
             }
         }
+        let _turn = shared.process_turn.lock();
         let request = shared.process_requested.load(Ordering::Acquire);
         let _served = Served(&shared, request);
-        if shared.process_due.swap(false, Ordering::AcqRel) {
-            shared.process_record();
+        let Some(lock) = shared.lock.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        if lock.lock().hooks.cycle_due() {
+            shared.process_record(&lock);
         }
-        if let Some(lock) = shared.lock.get().and_then(Weak::upgrade) {
-            // restart protocol for next turn
-            shared.held(|scan| {
-                if shared.process_requested.load(Ordering::Acquire) != request {
-                    // the later request's run goes on from here
-                    return;
-                }
-                // a simulated record's cycle asks no device
-                lock.lock().hooks.cycle_over();
-                shared.restart(&lock, scan, |name| {
-                    format!("recordProcessCallback({name}) restart async protocol\n")
-                });
+        // restart protocol for next turn
+        shared.held(|scan| {
+            if shared.process_requested.load(Ordering::Acquire) != request {
+                // the later request's run goes on from here
+                return;
+            }
+            // a simulated record's cycle asks no device
+            lock.lock().hooks.cycle_over();
+            shared.restart(&lock, scan, |name| {
+                format!("recordProcessCallback({name}) restart async protocol\n")
             });
-        }
+        });
     }
 }
 
 impl Shared {
     /// `recordProcessCallback` up to the restart of the I/O Intr run.
-    fn process_record(self: &Arc<Self>) {
+    fn process_record(self: &Arc<Self>, lock: &Arc<StreamCoreLock<StreamHooks>>) {
+        struct Pass<'a>(&'a Mutex<Option<ThreadId>>);
+        impl Drop for Pass<'_> {
+            fn drop(&mut self) {
+                *self.0.lock() = None;
+            }
+        }
         let name = self.name.as_str();
         // process record
         // This will call streamReadWrite.
         debug!(format!("recordProcessCallback({name}) processing record\n"));
+        *self.callback_pass.lock() = Some(std::thread::current().id());
+        let _pass = Pass(&self.callback_pass);
         let output = self.record_type.get().is_some_and(|t| t.is_output());
-        let lock = self.lock.get().and_then(Weak::upgrade);
         let pending = {
-            let core = lock.as_ref().map(|lock| lock.lock());
-            if core
-                .as_ref()
-                .is_some_and(|core| core.hooks.run.get() == Run::Active)
-            {
-                // a pass before this one took the cycle over
-                return;
+            let core = lock.lock();
+            match core.hooks.run.get() {
+                Run::Finished { pact: true, .. } => self.device_done.lock().take(),
+                // that of a pass begun meanwhile is its own run's
+                _ => None,
             }
-            self.device_done.lock().take()
         };
         if let (true, Some(done)) = (output, pending) {
             // An output's pass ends with the device's completion, which runs
             // no device code: the record type's I/O entry runs here. With no
             // pass pending (I/O Intr) the record processes, as C's
             // rset->process does for every record.
-            let stream = lock.map(|lock| Stream {
-                lock,
+            let stream = Stream {
+                lock: lock.clone(),
                 shared: self.clone(),
-            });
-            if let (Some(stream), Some(db), Some(record_type)) =
-                (stream, self.db.get(), self.record_type.get())
-            {
+            };
+            if let (Some(db), Some(record_type)) = (self.db.get(), self.record_type.get()) {
                 self.with_held(db, |held| record_type.read_write(&stream, held));
             }
             // C's rset->process completes the write before the "done" line.
@@ -1405,9 +1421,14 @@ pub struct StreamHooks {
 }
 
 impl StreamHooks {
-    /// The cycle [`Run::Finished`] waits for has been, or will not be.
+    /// Whether a cycle of the record is requested and still to come.
+    fn cycle_due(&self) -> bool {
+        matches!(self.run.get(), Run::Finished { .. } | Run::Aborted)
+    }
+
+    /// That cycle has been, or will not be.
     fn cycle_over(&self) {
-        if matches!(self.run.get(), Run::Finished { .. }) {
+        if self.cycle_due() {
             self.run.set(Run::Idle);
         }
     }
@@ -1988,7 +2009,7 @@ impl StreamCoreHooks for StreamHooks {
                     self.shared
                         .signal_init_done(done, InitEnd::Ended { status, convert });
                 } else if next_run && !terminating {
-                    self.shared.request_restart();
+                    self.shared.request_process();
                 }
                 return;
             }
@@ -2001,6 +2022,8 @@ impl StreamCoreHooks for StreamHooks {
             if ended || pact {
                 let status = self.status.get();
                 self.run.set(Run::Finished { pact, status });
+            } else if run == Run::Idle {
+                self.run.set(Run::Aborted);
             }
             self.shared.request_process();
         }
@@ -2546,7 +2569,8 @@ impl Stream {
             process_requested: AtomicU64::new(0),
             process_served: Mutex::new(0),
             process_signal: Condvar::new(),
-            process_due: AtomicBool::new(false),
+            process_turn: Mutex::new(()),
+            callback_pass: Mutex::new(None),
             owed: Mutex::new(Owing::default()),
             posts: Mutex::new(Vec::new()),
             inbox: Mutex::default(),

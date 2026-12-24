@@ -400,6 +400,7 @@ impl MotorRecord {
         // under URIP) and differs whenever ERES != MRES.
         self.pos.rval = coordinate::to_long((self.pos.dval / self.conv.mres).round());
         self.save_lasts();
+        self.internal.currpos = self.pos.dval;
         self.mark(m::VAL | m::DVAL | m::RVAL);
     }
 
@@ -654,5 +655,6 @@ impl MotorRecord {
         }
         self.derive_diff();
         self.save_lasts();
+        self.internal.currpos = self.pos.dval;
     }
 }

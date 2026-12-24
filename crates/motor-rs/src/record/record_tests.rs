@@ -12125,7 +12125,7 @@ fn test_sub_step_write_past_limit_completes_without_lvio() {
 #[test]
 fn test_toward_valid_exception_applies_to_non_preferred_move() {
     // C 2403-2406: a target beyond a limit but closer to the valid range
-    // than LDVL is allowed — the arm precedes the preferred/non-preferred
+    // than the last one is allowed — the arm precedes the preferred/non-preferred
     // split, so it is granted on DVAL even when the move would do a
     // backlash leg whose pretarget is also outside.
     let mut rec = MotorRecord::new();
@@ -12134,12 +12134,12 @@ fn test_toward_valid_exception_applies_to_non_preferred_move() {
     rec.put_field("ACCL", EpicsValue::Double(0.5)).unwrap();
     rec.put_field("BVEL", EpicsValue::Double(5.0)).unwrap();
     rec.put_field("BACC", EpicsValue::Double(0.5)).unwrap();
-    rec.put_field("HLM", EpicsValue::Double(10.0)).unwrap();
-    rec.put_field("LLM", EpicsValue::Double(-10.0)).unwrap();
-    rec.retry.bdst = 1.0; // dval < ldvl with bdst > 0: non-preferred
+    rec.put_field("DHLM", EpicsValue::Double(10.0)).unwrap();
+    rec.put_field("DLLM", EpicsValue::Double(-10.0)).unwrap();
+    rec.retry.bdst = 1.0; // away from BDST's side: non-preferred
     rec.pos.drbv = 15.0;
     rec.pos.rbv = 15.0;
-    rec.internal.ldvl = 15.0; // stranded above the (lowered) limit
+    rec.internal.currpos = 15.0; // stranded above the (lowered) limit
     rec.stat.msta = MstaFlags::DONE;
 
     rec.put_field("VAL", EpicsValue::Double(12.0)).unwrap();
@@ -12229,6 +12229,7 @@ fn test_lvio_refused_retry_collapses_to_done() {
     rec.pos.drbv = -12.0;
     rec.pos.rbv = -12.0;
     rec.internal.ldvl = -12.0;
+    rec.internal.currpos = -12.0;
     rec.internal.lval = -12.0;
 
     rec.put_field("VAL", EpicsValue::Double(-9.5)).unwrap();
@@ -12326,6 +12327,7 @@ fn moving_to_a_refused_retry() -> MotorRecord {
     rec.pos.drbv = -12.0;
     rec.pos.rbv = -12.0;
     rec.internal.ldvl = -12.0;
+    rec.internal.currpos = -12.0;
     rec.internal.lval = -12.0;
     rec.put_field("VAL", EpicsValue::Double(-9.5)).unwrap();
     rec.do_process();

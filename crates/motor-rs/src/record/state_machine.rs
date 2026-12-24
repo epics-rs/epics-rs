@@ -104,7 +104,7 @@ impl MotorRecord {
         if !self.stat.mip.intersects(ON_TARGET) {
             self.take_readback();
         }
-        self.settle_target();
+        self.retarget_motion();
         let leg = self.start_next_leg(effects);
         self.save_lasts();
         self.stat.mip.remove(MipFlags::STOP);

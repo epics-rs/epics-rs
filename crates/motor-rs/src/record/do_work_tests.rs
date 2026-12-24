@@ -1598,6 +1598,117 @@ fn a_new_resolution_after_a_refused_dol_value_keeps_the_offset() {
     }
 }
 
+/// At rest `from` the side of `s`, then given a target within SPDB, with SPDB
+/// back at 0.
+fn settled_too_close(from: f64, target: f64, bdst: f64, s: f64) -> Axis {
+    let mut axis = Axis::new();
+    axis.put("VAL", EpicsValue::Double(from * s));
+    assert_eq!(axis.pass(), [Move(from * s)]);
+    assert_eq!(axis.stopped(from * s), []);
+    axis.write("BDST", bdst * s);
+    axis.write("SPDB", 2.0);
+    axis.put("VAL", EpicsValue::Double(target * s));
+    assert_eq!(axis.pass(), []);
+    assert_eq!((axis.rec.stat.dmov, axis.rec.limits.lvio), (1, 0));
+    assert_eq!(axis.target(), [target * s; 4]);
+    axis.write("SPDB", 0.0);
+    axis
+}
+
+/// C takes the limits' "toward them" (2403-2405) from LDVL, which 2345 sets to
+/// a target too close to go to, unchecked.
+#[test]
+fn a_target_too_close_to_go_to_does_not_open_the_limits() {
+    for s in [1.0, -1.0] {
+        for bdst in [0.0, 1.0, -1.0] {
+            // The same target again, and one on this side of it.
+            for next in [101.4, 100.8, 100.01] {
+                let mut axis = settled_too_close(99.5, 101.4, bdst, s);
+                axis.put("VAL", EpicsValue::Double(next * s));
+                assert_eq!(axis.pass(), [], "{next} {bdst} {s}");
+                assert_eq!((axis.rec.stat.dmov, axis.rec.limits.lvio), (1, 1));
+                assert_eq!(axis.target(), [101.4 * s; 4]);
+                axis.write("DHLM", 200.0);
+                axis.write("DLLM", -200.0);
+                assert_eq!(axis.pass(), []);
+                assert_eq!(axis.stopped(99.5 * s), []);
+            }
+        }
+        // Under one step is too close without SPDB.
+        let mut axis = settled_too_close(100.0, 100.004, 0.0, s);
+        assert_eq!(axis.stopped(99.98 * s), []);
+        axis.put("VAL", EpicsValue::Double(100.003 * s));
+        assert_eq!(axis.pass(), []);
+        assert_eq!(axis.rec.limits.lvio, 1);
+    }
+}
+
+#[test]
+fn a_target_too_close_to_go_to_does_not_open_limits_lowered_since() {
+    for (from, target, next, sent) in [
+        (99.5, 101.4, 100.8, &[][..]),
+        // From outside them, back is from where the axis is.
+        (150.0, 151.0, 150.5, &[]),
+        (150.0, 151.0, 149.5, &[Move(149.5)]),
+        (150.0, 149.0, 149.5, &[Move(149.5)]),
+    ] {
+        let mut axis = Axis::new();
+        axis.write("DHLM", 200.0);
+        axis.write("VAL", from);
+        assert_eq!(axis.pass(), [Move(from)]);
+        assert_eq!(axis.stopped(from), []);
+        axis.write("SPDB", 2.0);
+        axis.write("VAL", target);
+        assert_eq!(axis.pass(), []);
+        axis.write("SPDB", 0.0);
+        axis.write("DHLM", 100.0);
+        axis.write("VAL", next);
+        assert_eq!(axis.pass(), sent, "{next}");
+        assert_eq!(axis.rec.limits.lvio, i16::from(sent.is_empty()), "{next}");
+    }
+}
+
+/// C's second leg goes to any DVAL (950-976, 1003-1018).
+#[test]
+fn a_leg_does_not_end_at_a_target_put_too_close_to_the_passing_axis() {
+    for (target, leg) in [(99.9, 99.9), (100.0, 100.0), (100.01, 99.5), (100.9, 99.5)] {
+        let mut axis = Axis::new();
+        axis.write("BDST", 1.0);
+        axis.write("BVEL", 0.5);
+        axis.write("SPDB", 7.0);
+        axis.write("VAL", 99.5);
+        assert_eq!(axis.pass(), [Move(98.5)]);
+        assert_eq!(axis.moving(95.0), []);
+        axis.write("VAL", target);
+        assert_eq!(axis.pass(), []);
+        assert_eq!(axis.target(), [target; 4]);
+        assert_eq!(axis.stopped(98.5), [Move(leg)]);
+        assert_eq!(axis.target(), [leg; 4]);
+        assert_eq!(axis.rec.limits.lvio, i16::from(leg != target));
+        assert_eq!(axis.stopped(leg), []);
+        assert_eq!((axis.rec.stat.dmov, axis.rec.retry.miss), (1, 0));
+    }
+}
+
+#[test]
+fn a_load_the_port_refused_puts_back_the_place_beside_a_target_too_close() {
+    for (next, sent) in [(100.8, &[][..]), (99.0, &[Move(99.0)])] {
+        let mut axis = settled_too_close(99.5, 101.4, 0.0, 1.0);
+        axis.close_the_loop();
+        axis.set("FOFF", 1);
+        axis.set("SET", 1);
+        axis.source(50.0);
+        assert_eq!(axis.pass(), [Load(50.0)]);
+        axis.refuse(&[50.0]);
+        assert_eq!(axis.stopped(99.5), []);
+        assert_eq!(axis.target(), [101.4; 4]);
+        axis.set("SET", 0);
+        axis.source(next);
+        assert_eq!(axis.pass(), sent);
+        assert_eq!(axis.rec.limits.lvio, i16::from(sent.is_empty()));
+    }
+}
+
 /// Short orders of puts, buttons and callbacks, drawn at random: whatever
 /// they park or give up, the axis is never sent past a limit.
 #[test]
@@ -1638,7 +1749,7 @@ fn no_order_of_puts_and_stops_drives_past_the_limits() {
         for _ in 0..12 {
             let value = [150.0, 200.0, 90.0, 10.0, -150.0, -200.0][draw(6)];
             let field = ["VAL", "DVAL", "RLV", "TWF", "RVAL", "DOL"][draw(6)];
-            let step = draw(10);
+            let step = draw(11);
             match step {
                 0..=2 => match field {
                     "TWF" => axis.put(field, EpicsValue::Short(1)),
@@ -1655,6 +1766,7 @@ fn no_order_of_puts_and_stops_drives_past_the_limits() {
                 ),
                 7 => axis.set(["SET", "DIR"][draw(2)], draw(2) as i16),
                 8 => at += (to - at) / 2.0,
+                9 => axis.write("SPDB", [0.0, 65.0][draw(2)]),
                 _ => {
                     let expired = axis.rec.next_delay_id.wrapping_sub(1);
                     axis.state.lock().unwrap().expired_delay_id = Some(expired);
@@ -1691,7 +1803,7 @@ fn no_order_of_puts_and_stops_drives_past_the_limits() {
             }
             // A move's first leg stops BDST short of its target.
             assert!(to.abs() <= 101.0, "{log:#?}");
-            assert!(axis.rec.internal.ldvl.abs() <= 101.0, "{log:#?}");
+            assert!(axis.rec.internal.currpos.abs() <= 101.0, "{log:#?}");
         }
     }
 }

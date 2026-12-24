@@ -286,9 +286,9 @@ impl MotorRecord {
                 || (self.retry.bdst < 0.0 && relbpos_steps >= 1.0)
         } else {
             // C 2282/2493: |newpos - currpos| <= rbdst1, with
-            // rbdst1 = 1 + |bdst|/|mres| steps and currpos = LDVL —
-            // in EGU: |dval - ldvl| <= |mres| + |bdst|.
-            (self.pos.dval - self.internal.ldvl).abs()
+            // rbdst1 = 1 + |bdst|/|mres| steps — in EGU:
+            // |dval - currpos| <= |mres| + |bdst|.
+            (self.pos.dval - self.internal.currpos).abs()
                 <= self.conv.mres.abs() + self.retry.bdst.abs()
         };
         let single_leg_slew =
@@ -338,20 +338,17 @@ impl MotorRecord {
         }
 
         let frac = f64::from(self.retry.frac);
-        // C 2268: currpos ("where we are") is LDVL — the previously
-        // dispatched target, NOT the readback. The absolute FRAC dispatch
+        // C 2268: currpos ("where we are") is the previously
+        // sent target, NOT the readback. The absolute FRAC dispatch
         // (2488/2513) walks from the previous target toward the new one:
         // position = currpos + frac * (newpos - currpos). Only the
         // relative legs (relpos/relbpos, 2280-2281) measure from DRBV.
-        // Captured before the load_pos update below overwrites ldvl.
-        let currpos = self.internal.ldvl;
+        let currpos = std::mem::replace(&mut self.internal.currpos, self.pos.dval);
 
         // C parity (motorRecord.cc:2469-2471, in do_work's move dispatch —
         // load_pos latches the same three at 3776-3780, but on the LOAD_POS
         // path, not this one): ldvl/lval/lrvl reflect
-        // the target being dispatched. For in-flight same-direction retarget,
-        // this keeps (dval - ldvl) in the next is_preferred_direction call
-        // tracking each successive target, not only the original one.
+        // the target being dispatched.
         self.save_lasts();
 
         let (rel_distance, abs_position, velocity, acceleration) = if backlash {
@@ -1005,13 +1002,13 @@ impl MotorRecord {
     /// discriminates: preferred checks DVAL, non-preferred checks the
     /// backlash pretarget.
     fn soft_limits_admit(&mut self, preferred: bool) -> bool {
-        let (dval, ldvl) = (self.pos.dval, self.internal.ldvl);
+        let (dval, currpos) = (self.pos.dval, self.internal.currpos);
         let (high, low) = (self.limits.dhlm, self.limits.dllm);
         let violated = if high == low && low == 0.0 {
             false
         } else if low > high {
             true
-        } else if (dval > high && dval < ldvl) || (dval < low && dval > ldvl) {
+        } else if (dval > high && dval < currpos) || (dval < low && dval > currpos) {
             false
         } else if preferred {
             dval > high || dval < low
@@ -1028,25 +1025,46 @@ impl MotorRecord {
     }
 
     /// The one way a DVAL no move was started for becomes the last target:
-    /// admitted as a move to it would be. A later target counts as moving
-    /// back toward the limits from LDVL, so C, which saves any (1030, 1067),
-    /// opens the soft limit up to it. Returns whether a target was adopted;
-    /// no drive field is new to do_work either way.
+    /// admitted as a move to it would be, where C saves any (1030, 1067).
+    /// Returns whether a target was adopted; no drive field is new to do_work
+    /// either way.
     pub(super) fn settle_target(&mut self) -> bool {
-        let (pos, last) = (&self.pos, &self.internal);
-        if pos.dval == last.ldvl && pos.val == last.lval && pos.rval == last.lrvl {
+        if !self.target_waits() {
             return false;
         }
-        let preferred = self.is_preferred_direction(self.pos.dval, self.pos.drbv);
-        let adopted = self.pos.dval != self.internal.ldvl
-            && self.load_admissible(self.pos.dval)
-            && self.soft_limits_admit(preferred);
+        let adopted = self.pos.dval != self.internal.ldvl && self.move_admitted();
         self.set_last_target(if adopted {
             self.pos.dval
         } else {
             self.internal.ldvl
         });
         adopted
+    }
+
+    /// What is left of a motion ends at the target put meanwhile, one too close
+    /// to the passing axis included, if a move there is admitted, else where it
+    /// was sent to. C goes to any (815-1033).
+    pub(super) fn retarget_motion(&mut self) {
+        let sent = self.internal.currpos;
+        if self.pos.dval == sent && !self.target_waits() {
+            return;
+        }
+        if self.pos.dval == sent || !self.move_admitted() {
+            self.pos.dval = sent;
+        }
+        self.internal.currpos = self.pos.dval;
+        self.set_last_target(self.pos.dval);
+    }
+
+    /// Whether a drive field holds what do_work has not served.
+    pub(super) fn target_waits(&self) -> bool {
+        let (pos, last) = (&self.pos, &self.internal);
+        pos.dval != last.ldvl || pos.val != last.lval || pos.rval != last.lrvl
+    }
+
+    fn move_admitted(&mut self) -> bool {
+        let preferred = self.is_preferred_direction(self.pos.dval, self.pos.drbv);
+        self.load_admissible(self.pos.dval) && self.soft_limits_admit(preferred)
     }
 
     /// VAL and RVAL come from `dval`, not from LVAL and LRVL as in C (2434-
@@ -1120,12 +1138,15 @@ impl MotorRecord {
             off
         };
         let last = self.internal.loads.last();
-        let dval = last.map_or(self.internal.ldvl, |load| load.position * self.conv.mres);
+        let loaded = last.map(|load| load.position * self.conv.mres);
+        let dval = loaded.unwrap_or(self.internal.ldvl);
+        let currpos = loaded.unwrap_or(self.internal.currpos);
         let off = self.pos.off;
         let dol = self
             .closed_loop_dol_collection()
             .then(|| self.internal.dol_refused.unwrap_or(self.pos.val));
         self.internal.ldvl = self.pos.dval;
+        self.internal.currpos = self.pos.dval;
         self.internal.set_lval(self.pos.val);
         if self.conv.mres != 0.0 {
             let rval = coordinate::to_long((self.pos.dval / self.conv.mres).round());
@@ -1162,6 +1183,7 @@ impl MotorRecord {
             self.internal.loads.push(PositionLoad {
                 position,
                 dval,
+                currpos,
                 off,
                 dol,
             });
@@ -1206,6 +1228,7 @@ impl MotorRecord {
                 self.mark(m::OFF);
             }
             self.set_last_target(load.dval);
+            self.internal.currpos = load.currpos;
             self.internal.dol_refused = dol;
         }
         self.set_userlimits();
@@ -1400,7 +1423,7 @@ impl MotorRecord {
     }
 
     /// Check if move is in the preferred direction (same as BDST sign).
-    /// C: when use_rel=false, compares dval vs ldvl (previous target).
+    /// C: when use_rel=false, compares dval vs currpos (previous target).
     ///    when use_rel=true, compares diff (dval - drbv) vs 0.
     fn is_preferred_direction(&self, dval: f64, drbv: f64) -> bool {
         // C preferred_dir (motorRecord.cc:2391-2395):
@@ -1412,7 +1435,7 @@ impl MotorRecord {
         let toward_positive = if self.use_relative_moves() {
             dval - drbv > 0.0
         } else {
-            dval > self.internal.ldvl
+            dval > self.internal.currpos
         };
         toward_positive == (self.retry.bdst > 0.0)
     }

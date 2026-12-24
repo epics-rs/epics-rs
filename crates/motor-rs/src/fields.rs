@@ -504,6 +504,8 @@ pub struct PositionLoad {
     pub position: f64,
     /// The last target without it.
     pub dval: f64,
+    /// [`InternalFields::currpos`] without it.
+    pub currpos: f64,
     pub off: f64,
     /// What DOL gave in a closed loop, until an OFF put makes that value ask
     /// for another place.
@@ -516,6 +518,10 @@ pub struct InternalFields {
     pub lval: f64,
     pub ldvl: f64,
     pub lrvl: i32,
+    /// C's `currpos`, "where we are" (2268): the last target a move was sent
+    /// to, or where the axis was found. C takes LDVL, which a target too close
+    /// to go to becomes too, unchecked by the limits.
+    pub(crate) currpos: f64,
     /// Last RLV value posted (C `motorRecord.dbd` LRLV, DBF_DOUBLE, SPC_NOMOD).
     pub lrlv: f64,
     /// C `pmr->vers` (DBF_FLOAT, SPC_NOMOD): a `.db` value until

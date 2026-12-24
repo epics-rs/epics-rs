@@ -1423,7 +1423,8 @@ ss hr_Ctl
 			LS_END;
 		} state updateRdbk
 
-		when (LS_HIT(LS_PHI1) || LS_HIT(LS_PHI2)) {
+		/* C defect: phi2's switches ended every motion, also in "Theta1 only". */
+		when (LS_HIT(LS_PHI1) || ((opMode != 0) && LS_HIT(LS_PHI2))) {
 			if (LS_HIT(LS_PHI1)) {
 				sprintf(seqMsg1, "Theta 1 motor hit a limit switch !");
 				pvPut(seqMsg1);

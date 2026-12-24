@@ -1500,6 +1500,55 @@ impl Scene {
         self.e_from(&r, both).await;
     }
 
+    /// Theta 1 only, and phi2's switch closes at 210000.
+    async fn theta_1_only(&mut self) -> (Rig, Stops) {
+        self.axes[1].switches.1 = 210_000.0;
+        let (r, stops) = self.start().await;
+        r.put("M:HR1_Mode2MO", 0.0).await;
+        r.idle().await;
+        r.ready(1.0).await;
+        (r, stops)
+    }
+
+    fn no_stop_in_auto(&self, r: &Rig, mut stops: Stops) {
+        assert_eq!(r.f("M:p2.HLS"), 1.0, "{}", r.shown());
+        assert_eq!(r.f(self.prog.mode), 1.0, "{}", r.shown());
+        assert_eq!(r.f(self.prog.alert), 0.0, "{}", r.shown());
+        assert_eq!(stops.so_far(), [0, 0], "{}", r.shown());
+    }
+
+    async fn the_other_crystals_switch_in_a_move(mut self) {
+        let (r, stops) = self.theta_1_only().await;
+        let moving = self.sent_to(&r, 13.0).await;
+        self.under_way(&r).await;
+        r.put("M:p2.VAL", 210_000.0).await;
+        self.at_when_done(&r, moving, 13.0).await;
+        self.no_stop_in_auto(&r, stops);
+    }
+
+    /// The operator reads who moved, and goes on.
+    async fn the_other_crystal_parked_on_its_switch(mut self) {
+        let (r, stops) = self.theta_1_only().await;
+        r.put("M:p2.VAL", 210_000.0).await;
+        r.until("phi2 on its switch", |r| r.f("M:p2.HLS") == 1.0)
+            .await;
+        r.until("the move told", |r| r.f(r.prog.alert) == 1.0).await;
+        r.rests().await;
+        assert_eq!(r.s(self.prog.msg1), self.moved, "{}", r.shown());
+        r.ready(1.0).await;
+        let moving = self.sent_to(&r, 11.0).await;
+        self.at_when_done(&r, moving, 11.0).await;
+        self.no_stop_in_auto(&r, stops);
+    }
+
+    async fn a_start_with_the_other_crystal_on_its_switch(mut self) {
+        self.axes[1].pos = 210_000.0;
+        let (r, stops) = self.theta_1_only().await;
+        let moving = self.sent_to(&r, 11.0).await;
+        self.at_when_done(&r, moving, 11.0).await;
+        self.no_stop_in_auto(&r, stops);
+    }
+
     /// The energy goes on with its tweaks after a new lattice.
     async fn a_tweak_after_a_lattice_change(self) {
         let (r, _) = self.start().await;
@@ -1768,6 +1817,9 @@ cases! {
     hr_a_limit_under_phi1: hr().free().a_limit_under_the_motor_in_auto("M:p1.HLM");
     hr_a_limit_under_phi2: hr().free().a_limit_under_the_motor_in_auto("M:p2.HLM");
     hr_the_other_crystal_bounds_nothing: hr().free().the_other_crystal_bounds_nothing();
+    hr_the_other_crystals_switch_in_a_move: hr().free().the_other_crystals_switch_in_a_move();
+    hr_the_other_crystal_parked_on_its_switch: hr().free().the_other_crystal_parked_on_its_switch();
+    hr_a_start_with_the_other_crystal_on_its_switch: hr().free().a_start_with_the_other_crystal_on_its_switch();
     hr_a_tweak_after_a_lattice_change: hr().free().a_tweak_after_a_lattice_change();
     hr_the_limits_follow_what_they_are_made_of: hr().free().the_limits_follow_what_they_are_made_of();
     hr_a_lattice_change_in_set_mode: hr().free().a_lattice_change_in_set_mode();

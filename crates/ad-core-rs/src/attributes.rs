@@ -101,6 +101,26 @@ pub enum NDAttrDataType {
     String = 10,
 }
 
+impl NDAttrDataType {
+    /// What a value of this type reads as where there is none.
+    fn no_value(self) -> NDAttrValue {
+        use NDAttrValue as V;
+        match self {
+            Self::Int8 => V::Int8(0),
+            Self::UInt8 => V::UInt8(0),
+            Self::Int16 => V::Int16(0),
+            Self::UInt16 => V::UInt16(0),
+            Self::Int32 => V::Int32(0),
+            Self::UInt32 => V::UInt32(0),
+            Self::Int64 => V::Int64(0),
+            Self::UInt64 => V::UInt64(0),
+            Self::Float32 => V::Float32(f32::NAN),
+            Self::Float64 => V::Float64(f64::NAN),
+            Self::String => V::String(String::new()),
+        }
+    }
+}
+
 /// Typed value stored in an NDAttribute.
 #[derive(Debug, PartialEq)]
 pub enum NDAttrValue {
@@ -255,6 +275,8 @@ pub trait NDAttributeSource: Send + Sync {
 #[derive(Debug)]
 pub struct LiveValueCell {
     value: std::sync::RwLock<NDAttrValue>,
+    /// The type of every value, once the PV's first connect fixed it.
+    data_type: std::sync::OnceLock<NDAttrDataType>,
 }
 
 impl LiveValueCell {
@@ -262,6 +284,7 @@ impl LiveValueCell {
     pub fn new(initial: NDAttrValue) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             value: std::sync::RwLock::new(initial),
+            data_type: std::sync::OnceLock::new(),
         })
     }
 
@@ -722,6 +745,7 @@ pub fn spawn_ca_monitor(
                             data_type as i32
                         ),
                     );
+                    let _ = cell.data_type.set(data_type);
                     let _ = requests.send((wire_type, count, data_type));
                 }
                 Connection::Disconnected => {
@@ -974,6 +998,24 @@ impl NDAttribute {
     pub fn update(&mut self) {
         if let Some(src) = &self.source_impl {
             self.value = src.evaluate();
+        }
+    }
+
+    /// The value a file defines this attribute's per-frame dataset by. An
+    /// `EPICS_PV` attribute without a value keeps the type its PV connected
+    /// with, as C's does (PVAttribute.cpp:229-281), so it stands in as that
+    /// type's NaN, 0 or empty text; before the first connect it is
+    /// `Undefined`.
+    pub fn typed_value(&self) -> std::borrow::Cow<'_, NDAttrValue> {
+        use std::borrow::Cow;
+        match (&self.value, self.epics_pv_source()) {
+            (NDAttrValue::Undefined, Some(pv)) => Cow::Owned(
+                pv.cell
+                    .data_type
+                    .get()
+                    .map_or(NDAttrValue::Undefined, |t| t.no_value()),
+            ),
+            (value, _) => Cow::Borrowed(value),
         }
     }
 
@@ -1390,6 +1432,32 @@ mod tests {
         assert_eq!(src.evaluate(), NDAttrValue::Undefined);
         src.cell().set(NDAttrValue::Float64(22.4));
         assert_eq!(src.evaluate(), NDAttrValue::Float64(22.4));
+    }
+
+    /// Without a value an `EPICS_PV` attribute stands in as the type its first
+    /// connect fixed; any other attribute, and one before it, stays undefined.
+    #[test]
+    fn an_attribute_without_a_value_keeps_its_pv_type() {
+        let src = EpicsPvAttributeSource::new("TST:Temp", PvAttrDbrType::Native);
+        let mut attr = NDAttribute::new_with_source(
+            "Temp",
+            "",
+            NDAttrSource::EpicsPV("TST:Temp".into()),
+            src.clone(),
+        );
+        assert_eq!(*attr.typed_value(), NDAttrValue::Undefined);
+        src.cell.data_type.set(NDAttrDataType::Float64).unwrap();
+        assert!(matches!(*attr.typed_value(), NDAttrValue::Float64(v) if v.is_nan()));
+        assert_eq!(attr.value, NDAttrValue::Undefined);
+        src.cell().set(NDAttrValue::Float64(22.4));
+        attr.update();
+        assert_eq!(*attr.typed_value(), NDAttrValue::Float64(22.4));
+        src.cell().set(NDAttrValue::Undefined);
+        attr.update();
+        assert!(matches!(*attr.typed_value(), NDAttrValue::Float64(v) if v.is_nan()));
+
+        let fixed = NDAttribute::new_static("F", "", NDAttrSource::Driver, NDAttrValue::Undefined);
+        assert_eq!(*fixed.typed_value(), NDAttrValue::Undefined);
     }
 
     #[test]

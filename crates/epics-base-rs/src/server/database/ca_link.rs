@@ -20,6 +20,7 @@ use arc_swap::ArcSwapOption;
 use parking_lot::RwLock;
 
 use super::channel_io::{self, ChannelTarget, DbAccessChannel, decode_counted};
+use super::db_access::GetFailed;
 use super::dbr_delivery::{DeliveryStage, with_live_options};
 use super::filters::FilterChain;
 use super::link_set::{
@@ -1299,7 +1300,7 @@ impl LinkMonitor {
             Feed::Native(first) => {
                 // dbCa's native monitor is of count 0 (`dbCa.c:1225-1228`).
                 match self.notify.state_notify(event, 0) {
-                    Some(snapshot) => {
+                    Some(Ok(snapshot)) => {
                         let string_wanted = state.input_string.load(Ordering::Relaxed);
                         if state
                             .store
@@ -1310,8 +1311,8 @@ impl LinkMonitor {
                             state.process.request();
                         }
                     }
-                    // `callStateNotify`'s `ECA_GETFAIL`: dbCa keeps the last value.
-                    None => {
+                    // `ECA_GETFAIL`: dbCa keeps the last value.
+                    Some(Err(GetFailed)) | None => {
                         tracing::debug!("local CA link event not deliverable, keeping last value")
                     }
                 }
@@ -1326,6 +1327,7 @@ impl LinkMonitor {
                 if self
                     .notify
                     .state_notify(event, 1)
+                    .and_then(Result::ok)
                     .is_some_and(|s| state.store.note_string(&state.string, s))
                 {
                     state.process.request();
@@ -1655,20 +1657,32 @@ pub(super) struct StateNotify {
 
 impl StateNotify {
     /// `dbContext::callStateNotify` (`dbContext.cpp:141-189`): the event as
-    /// a `dbr_type` value of `count` elements, 0 for its current count.
-    pub(super) fn state_notify(&self, event: MonitorEvent, count: u32) -> Option<Snapshot> {
+    /// a `dbr_type` value of `count` elements, 0 for its current count, or
+    /// the failed get C reports as `ECA_GETFAIL`. `None` is no event: the
+    /// channel's filters dropped it, or the database is gone.
+    pub(super) fn state_notify(
+        &self,
+        event: MonitorEvent,
+        count: u32,
+    ) -> Option<Result<Snapshot, GetFailed>> {
         let mut read = None;
         let update = with_live_options(self.dbr_type, Cow::Owned(event), &mut read, || {
             let db = PvDatabase {
                 inner: self.db.upgrade()?,
             };
             channel_io::get_full_snapshot(&db, &self.target)
-        })?;
+        });
+        let Some(update) = update else {
+            return (self.db.strong_count() > 0).then_some(Err(GetFailed));
+        };
         let mut log = None;
         let delivery = update.prepare(&self.stage, count, &mut log)?;
         let mut buf = Vec::new();
-        delivery.encode_dbr_into(&mut buf, self.dbr_type).ok()?;
-        decode_counted(self.dbr_type, buf, delivery.count(), count)
+        let got = delivery
+            .encode_dbr_into(&mut buf, self.dbr_type)
+            .ok()
+            .and_then(|()| decode_counted(self.dbr_type, buf, delivery.count(), count));
+        Some(got.ok_or(GetFailed))
     }
 }
 

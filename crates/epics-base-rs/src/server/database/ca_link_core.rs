@@ -120,8 +120,14 @@ impl LinkEventStore {
         true
     }
 
+    /// C `connectionCallback`'s `usedelements = 0` (`dbCa.c:907`): no value
+    /// until the connection's first event. The stamp stays, as in C.
+    pub fn forget_native(&self) {
+        self.native.store(None);
+    }
+
     /// `f` over the last native event and the element count it was taken
-    /// under; `None` before the first.
+    /// under; `None` before a connection's first.
     pub fn with_native<R>(&self, f: impl FnOnce(&Snapshot, u32) -> R) -> Option<R> {
         let guard = self.native.load();
         let native = guard.as_deref()?;
@@ -153,9 +159,8 @@ pub trait CaLinkGet {
     /// `pca->isConnected && pca->hasReadAccess`.
     fn readable(&self) -> bool;
 
-    /// `f` over `pgetNative`, while it is servable: the network half drops
-    /// it once a reconnect changes the channel's type or element count
-    /// (`dbCa.c:835-859`).
+    /// `f` over `pgetNative`, while it is servable: the network half empties
+    /// it at every connect (`dbCa.c:907`).
     fn cached<R>(&self, f: impl FnOnce(&Snapshot) -> R) -> Option<R>;
 
     /// `pvlOptInpNative` with its `CA_MONITOR_NATIVE`, once.

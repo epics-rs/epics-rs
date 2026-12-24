@@ -213,9 +213,16 @@ impl std::ops::Deref for NexusFile {
     }
 }
 
+impl NexusFile {
+    /// Writes the headers and the superblock; a second call does nothing.
+    fn close(&mut self) -> rust_hdf5::Result<()> {
+        self.file.take().map_or(Ok(()), H5File::close)
+    }
+}
+
 impl Drop for NexusFile {
     fn drop(&mut self) {
-        if let Some(Err(e)) = self.file.take().map(H5File::close) {
+        if let Err(e) = self.close() {
             epics_base_rs::stderr_println!("NDFileNexus: closing the file failed: {e}");
         }
     }
@@ -976,9 +983,12 @@ impl NDFileWriter for NexusWriter {
         self.dataset = None;
         self.uid_dataset = None;
         self.ts_dataset = None;
-        self.file = None;
         self.current_path = None;
-        Ok(())
+        let Some(mut file) = self.file.take() else {
+            return Ok(());
+        };
+        file.close()
+            .map_err(|e| ADError::UnsupportedConversion(format!("NeXus close error: {e}")))
     }
 
     fn set_plugin_attributes(&mut self, attributes: &NDAttributeList) {
@@ -2140,6 +2150,123 @@ mod tests {
                     .unwrap()[0] as usize
             },
         );
+    }
+
+    /// The headers and the superblock go out at the close, so a disk that
+    /// fills up there is seen by the close alone (NDFileNexus.cpp:143-148,
+    /// NDPluginFile.cpp:83-131).
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_full_at_the_write_or_at_the_close_sets_write_status() {
+        use crate::test_util::{auto_save_to, publish, running, wait_saved};
+        use ad_core_rs::plugin::file_base::NDFileMode;
+
+        // The size limit stands for the full disk, and it is the process's.
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        // SAFETY: plain libc calls on this process's own limit and signal.
+        let limit = |bytes: Option<u64>| unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let mut lim: libc::rlimit = std::mem::zeroed();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut lim), 0);
+            lim.rlim_cur = bytes.map_or(lim.rlim_max, |b| b as libc::rlim_t);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &lim), 0);
+        };
+        let mut frame = NDArray::new(
+            vec![NDDimension::new(64), NDDimension::new(64)],
+            NDDataType::UInt8,
+        );
+        if let NDDataViewMut::U8(d) = frame.data_mut().view_mut() {
+            d.fill(7);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for (case, (mode, suffix)) in [
+            (NDFileMode::Single, ""),
+            (NDFileMode::Single, ".tmp"),
+            (NDFileMode::Stream, ""),
+            (NDFileMode::Stream, ".tmp"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let frames = if mode == NDFileMode::Stream { 3 } else { 1 };
+            let (handle, _rx, _jh) =
+                running(&format!("NEXUS_FULL_{case}"), NexusFileProcessor::new());
+            let port = handle.port_runtime().port_handle();
+            let p = &handle.ndarray_params;
+            // A Single save leaves the frame a Stream capture opens on.
+            auto_save_to(&handle, &dir.path().join("single"));
+            publish(&handle, &frame);
+            wait_saved(&handle, 1);
+            let mut published = 1;
+            let mut save = |name: &str| {
+                let path = dir.path().join(format!("{case}_{name}"));
+                auto_save_to(&handle, &path);
+                port.submit_blocking(
+                    asyn_rs::request::RequestOp::OctetWrite {
+                        data: suffix.as_bytes().to_vec(),
+                    },
+                    asyn_rs::user::AsynUser::new(p.temp_suffix),
+                )
+                .unwrap();
+                let put = |reason, value| port.write_int32_blocking(reason, 0, value).unwrap();
+                put(p.file_write_mode, mode as i32);
+                if mode == NDFileMode::Stream {
+                    put(p.num_capture, frames);
+                    put(p.capture, 1);
+                }
+                for _ in 0..frames {
+                    publish(&handle, &frame);
+                    published += 1;
+                    wait_saved(&handle, published);
+                }
+                let message = port
+                    .get_string_param_blocking(p.file_write_message, 0, 256)
+                    .unwrap();
+                (
+                    path,
+                    port.read_int32_blocking(p.file_write_status, 0).unwrap(),
+                    String::from_utf8(message).unwrap(),
+                )
+            };
+            let holds = |path: &Path| -> Vec<u8> {
+                H5File::open(path)
+                    .unwrap()
+                    .dataset("entry/instrument/detector/data")
+                    .unwrap()
+                    .read_raw()
+                    .unwrap()
+            };
+            let want = vec![7u8; 64 * 64 * frames as usize];
+
+            let (path, status, message) = save("first");
+            assert_eq!((status, &*message), (0, ""), "{mode:?} {suffix:?}");
+            assert_eq!(holds(&path), want);
+            let full = std::fs::metadata(&path).unwrap().len();
+            // The file holds its own name, so names of one length make files of
+            // one length.
+            for (name, bytes, failed, renamed) in [
+                ("close", full - 1, "Error closing file, status=3", true),
+                (
+                    "write",
+                    64 * 64,
+                    "Error writing file, status=3",
+                    suffix.is_empty(),
+                ),
+            ] {
+                let what = format!("{mode:?} {suffix:?} {bytes} of {full}");
+                limit(Some(bytes));
+                let (path, status, message) = save(name);
+                limit(None);
+                assert_eq!((status, &*message), (1, failed), "{what}");
+                assert_eq!(path.exists(), renamed, "{what}");
+                let (path, status, message) = save("after");
+                assert_eq!((status, &*message), (0, ""), "{what}");
+                assert_eq!(holds(&path), want, "{what}");
+            }
+        }
     }
 
     /// A template file that does not load leaves the last good one laying out

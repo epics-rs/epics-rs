@@ -28,10 +28,10 @@ mod subroutine_context;
 
 pub use crate::server::record::OwnRecord;
 pub use ca_client::{
-    Answered, CaClientContext, CaClientService, ClientChannel, ClientFuture, ClientSubscription,
-    Connect, Connection, EvDisallow, GetSlot, InProcessChannel, InProcessEvents,
-    InProcessOrderedSubscription, InProcessSubscription, IssuedGet, NetworkValues, Ordered,
-    OrderedReads, OrderedSubscription, PutCompletion,
+    AnswerCallback, Answered, CaClientContext, CaClientService, ClientChannel, ClientFuture,
+    ClientSubscription, Connect, Connection, EvDisallow, GetSlot, InProcessChannel,
+    InProcessEvents, InProcessOrderedSubscription, InProcessSubscription, IssuedGet, NetworkCalls,
+    Ordered, OrderedReads, OrderedSubscription, PutCompletion, on_client_callback_thread,
 };
 pub use ca_link::CA_LINK_EVENT_MASK;
 pub use ca_link_core::{CaLinkGet, LinkEventStore, LinkStamp, LinkString};

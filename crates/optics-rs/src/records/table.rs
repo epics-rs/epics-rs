@@ -11,13 +11,14 @@ use std::f64::consts::PI;
 
 use super::dbd_generated;
 use epics_base_rs::error::{CaError, CaResult};
+use epics_base_rs::runtime::log::errlog_printf;
 use epics_base_rs::server::database::AsyncDbHandle;
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::recgbl::simm::LinkFetch;
 use epics_base_rs::server::record::{
     CycleHooks, CycleMarks, CyclePostMask, FieldDeclaration, FieldDesc, FieldMetadataOverride,
     InputLinkRequest, LinkRead, LinkReadAs, LinkType, OutTarget, OwnFrame, ProcessAction,
-    ProcessActions, ProcessOutcome, Record, ReturnPact, StampPoint,
+    ProcessActions, ProcessOutcome, Record, StampPoint,
 };
 use epics_base_rs::types::{EpicsValue, PvString};
 
@@ -36,6 +37,9 @@ const SMALL: f64 = 1.0e-6;
 
 /// "Infinite" sentinel for user limits.
 const LARGE: f64 = 1.0e9;
+
+/// How far rounding may put a sine past 1; up to 3e-13 was measured.
+const ROUNDING: f64 = 1.0e-9;
 
 /// Number of trajectory samples used in the binary-search limit finder.
 const NTRAJ: usize = 13;
@@ -73,12 +77,22 @@ const MOTOR_RBV_VAL: [&str; 6] = ["R0X", "R0Y", "R1Y", "R2X", "R2Y", "R2Z"];
 const ENCODER_LINK: [&str; 6] = ["E0XI", "E0YI", "E1YI", "E2XI", "E2YI", "E2ZI"];
 const ENCODER_VAL: [&str; 6] = ["E0X", "E0Y", "E1Y", "E2X", "E2Y", "E2Z"];
 const SPEED_OUT_LINK: [&str; 6] = ["V0XL", "V0YL", "V1YL", "V2XL", "V2YL", "V2ZL"];
-const SPEED_VAL: [&str; 6] = ["V0X", "V0Y", "V1Y", "V2X", "V2Y", "V2Z"];
 const SPEED_IN_LINK: [&str; 6] = ["V0XI", "V0YI", "V1YI", "V2XI", "V2YI", "V2ZI"];
 const HI_LIMIT_LINK: [&str; 6] = ["H0XL", "H0YL", "H1YL", "H2XL", "H2YL", "H2ZL"];
 const HI_LIMIT_VAL: [&str; 6] = ["H0X", "H0Y", "H1Y", "H2X", "H2Y", "H2Z"];
 const LO_LIMIT_LINK: [&str; 6] = ["L0XL", "L0YL", "L1YL", "L2XL", "L2YL", "L2ZL"];
 const LO_LIMIT_VAL: [&str; 6] = ["L0X", "L0Y", "L1Y", "L2X", "L2Y", "L2Z"];
+
+/// The link `GetMotorLimits`' read `k` of 12 takes and the field it fills:
+/// axis `k / 2`'s high limit, then its low one.
+fn limit_read(k: usize) -> (&'static str, &'static str) {
+    let i = k / 2;
+    if k.is_multiple_of(2) {
+        (HI_LIMIT_LINK[i], HI_LIMIT_VAL[i])
+    } else {
+        (LO_LIMIT_LINK[i], LO_LIMIT_VAL[i])
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Enums
@@ -581,6 +595,10 @@ pub struct TableRecord {
     #[state]
     resume: Resume,
 
+    /// The speeds still to be put back, each until a move does it.
+    #[state]
+    speeds_left: [Option<SpeedLeft>; 6],
+
     // --- Internal: where init pass 1 resumes after its read ---
     #[state]
     init_at: InitAt,
@@ -598,8 +616,7 @@ enum InitAt {
     Readback(usize),
     /// `ReadEncoders`' read of axis `i` (`:1125-1132`).
     Encoder(usize),
-    /// `GetMotorLimits`' read `k`: axis `k / 2`'s high limit, then its low one
-    /// (`:1020-1031`).
+    /// `GetMotorLimits`' read `k`, [`limit_read`]'s (`:1020-1031`).
     Limit(usize),
 }
 
@@ -614,26 +631,65 @@ struct Resume {
 }
 
 /// A loop of `dbGetLink`s or `dbPutLink`s C's `process()` makes. Each returns
-/// at its first failure, leaving the later axes as they were.
+/// at its first failure, leaving the later axes as they were, but `Limits`,
+/// `Speeds` and the speeds a `Move` puts back.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Stage {
     /// No read in flight.
     #[default]
     Idle,
+    /// `GetMotorLimits` (`tableRecord.c:442`), ahead of every branch: step
+    /// `at` is [`limit_read`]'s, and a failed one zeroes its limit (`:1026`,
+    /// `:1031`).
+    Limits,
     /// `GetReadback` ahead of SYNC's or INIT's branch (`tableRecord.c:461`,
     /// `:494`), which runs after it.
     Branch { init: bool },
-    /// `SaveMotorSpeeds` (`:536`), then the move from the motor positions
-    /// `sm` the cycle started at.
-    Speeds { sm: [f64; 6] },
+    /// `SaveMotorSpeeds` (`:536`) into `saved`, then the move from the motor
+    /// positions `sm` the cycle started at.
+    Speeds {
+        sm: [f64; 6],
+        saved: [Option<f64>; 6],
+    },
     /// The move's `dbPutLink`s, one per step `at`: `ProcessOutputLinks`'s
     /// speeds (0-5) and drives (6-11), then `RestoreMotorSpeeds`'s saved
-    /// speeds `sv0x` (12-17) (`tableRecord.c:573-574`).
-    Move { sv0x: [f64; 6], mask: u8 },
+    /// speeds (12-17) (`tableRecord.c:573-574`).
+    Move(Move),
     /// The closing `GetReadback` (`:587`).
     Readbacks,
     /// The closing `ReadEncoders` (`:591`).
     Encoders,
+}
+
+/// [`Stage::Move`]'s: the speeds read, the motors' own ones to put back, the
+/// axes that move, and the ones whose speed first failed to go back. A motor
+/// whose speed was not read gets none, where C puts what its stack held
+/// (`tableRecord.c:419`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Move {
+    read: [Option<f64>; 6],
+    own: [Option<f64>; 6],
+    mask: u8,
+    left: u8,
+}
+
+/// A motor's own speed that could not be put back, and the ones the motor may
+/// be left at: what it had, and the move's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SpeedLeft {
+    own: f64,
+    at: [f64; 2],
+}
+
+impl SpeedLeft {
+    /// The own speed of the motor that reads `read`, which is somebody's new
+    /// one unless the table left it there. As `f32`: the target may be one.
+    fn own(self, read: f64) -> f64 {
+        match self.at.iter().any(|&at| at as f32 == read as f32) {
+            true => self.own,
+            false => read,
+        }
+    }
 }
 
 impl Default for TableRecord {
@@ -826,6 +882,7 @@ impl Default for TableRecord {
             entry: [[0.0; 6]; 13],
             entry_lvio: 0,
             resume: Resume::default(),
+            speeds_left: [None; 6],
             init_at: InitAt::default(),
         }
     }
@@ -1382,8 +1439,15 @@ fn pivot_point_vector_to_local_user_angles(
     let kp_x = bb[2][0] * av + bb[2][1] * dv + bb[2][2] * gv;
     let kp_y = bb[2][0] * bv + bb[2][1] * ev + bb[2][2] * hv;
 
+    // Farther past 1 than a rounding, the motors stand where no table can:
+    // that stays NaN.
+    let mut sin_ay = -kp_x;
+    if (1.0..=1.0 + ROUNDING).contains(&sin_ay.abs()) {
+        sin_ay = sin_ay.signum();
+    }
+
     let mut u = [0.0f64; 6];
-    u[AY_6] = (-kp_x).asin();
+    u[AY_6] = sin_ay.asin();
     let cos_ay = u[AY_6].cos();
     if cos_ay.abs() > SMALL {
         u[AX_6] = (kp_y / cos_ay).clamp(-1.0, 1.0).asin() / torad;
@@ -2314,95 +2378,125 @@ impl TableRecord {
     }
 
     /// The move after `SaveMotorSpeeds` (`tableRecord.c:537-574`): speeds
-    /// scaled so every motor stops at once, then the writes.
-    fn move_motors(&mut self, sm: &[f64; 6]) -> Vec<ProcessAction> {
+    /// scaled so every motor stops at once, then the writes. A motor whose
+    /// speed was not read counts as one without speed links.
+    fn move_motors(&mut self, sm: &[f64; 6], read: [Option<f64>; 6]) -> Vec<ProcessAction> {
+        let unread = (0..6).filter(|&i| self.lnk_stat[i].can_rw_speed && read[i].is_none());
+        self.name_speeds("not read", SPEED_IN_LINK, unread.fold(0, |m, i| m | 1 << i));
+
+        let own: [Option<f64>; 6] = std::array::from_fn(|i| {
+            read[i].map(|read| self.speeds_left[i].map_or(read, |left| left.own(read)))
+        });
         let m = self.motor_drive();
-        let sv0x = self.speed_val();
+        let dist: [f64; 6] = std::array::from_fn(|i| (m[i] - sm[i]).abs());
 
         // Find which motors must move and max distance/speed
-        let mut motor_move_mask: u8 = 0;
+        let mut mask: u8 = 0;
         let mut velo: f64 = 0.0;
         let mut move_max: f64 = 0.0;
-
         for i in 0..6 {
-            if self.lnk_stat[i].can_rw_speed && (m[i] - sm[i]).abs() > SMALL {
-                motor_move_mask |= 1 << i;
-                move_max = move_max.max((m[i] - sm[i]).abs());
-                velo = velo.max(sv0x[i]);
+            if let Some(speed) = own[i]
+                && dist[i] > SMALL
+            {
+                mask |= 1 << i;
+                move_max = move_max.max(dist[i]);
+                velo = velo.max(speed);
             }
         }
 
+        let mut v = own;
         if move_max > SMALL {
-            let mut v = [0.0f64; 6];
-            let mut speed_ratio = LARGE;
-            for i in 0..6 {
-                if self.lnk_stat[i].can_rw_speed {
-                    v[i] = velo * (m[i] - sm[i]).abs() / move_max;
-                    if v[i] > 0.0 {
-                        speed_ratio = speed_ratio.min(sv0x[i] / v[i]);
+            let mut speed_ratio: f64 = 1.0;
+            for (v, dist) in v.iter_mut().zip(dist) {
+                if let Some(v) = v {
+                    let speed = std::mem::replace(v, velo * dist / move_max);
+                    if *v > 0.0 {
+                        speed_ratio = speed_ratio.min(speed / *v);
                     }
                 }
             }
-            if speed_ratio < 1.0 {
-                for vi in v.iter_mut() {
-                    *vi *= speed_ratio;
-                }
+            for v in v.iter_mut().flatten() {
+                *v *= speed_ratio;
             }
-            self.set_speed_val(&v);
-        } else {
-            self.set_speed_val(&sv0x);
         }
+        let shown = self.speed_val();
+        self.set_speed_val(&std::array::from_fn(|i| v[i].unwrap_or(shown[i])));
 
-        self.next_write(sv0x, motor_move_mask, 0)
+        self.next_write(
+            Move {
+                read,
+                own,
+                mask,
+                left: 0,
+            },
+            0,
+        )
     }
 
     /// The move's put from step `from` on (see [`Stage::Move`]); past the
     /// last, the tail every branch reaches.
-    fn next_write(&mut self, sv0x: [f64; 6], mask: u8, from: usize) -> Vec<ProcessAction> {
+    fn next_write(&mut self, mv: Move, from: usize) -> Vec<ProcessAction> {
         for at in from..18 {
             let i = at % 6;
-            let action = match at / 6 {
-                0 => (mask & (1 << i) != 0 && self.lnk_stat[i].can_rw_speed).then(|| {
-                    ProcessAction::WriteDbLink {
-                        link_field: SPEED_OUT_LINK[i],
-                        value: EpicsValue::Double(self.speed_val()[i]),
-                    }
-                }),
-                1 => self.lnk_stat[i]
-                    .can_rw_drive
-                    .then(|| ProcessAction::WriteDbLink {
-                        link_field: MOTOR_DRIVE_LINK[i],
-                        value: EpicsValue::Double(self.motor_drive()[i]),
-                    }),
-                // Every speed-capable motor, moved or not (`:998-1006`); a
-                // failed put returns from `process()` with PACT set.
-                _ => self.lnk_stat[i]
-                    .can_rw_speed
-                    .then(|| ProcessAction::WriteDbLinkOrReturn {
-                        link_field: SPEED_OUT_LINK[i],
-                        value: EpicsValue::Double(sv0x[i]),
-                        pact: ReturnPact::Held,
-                    }),
+            let (value, link_field) = match at / 6 {
+                0 => (
+                    (mv.mask & (1 << i) != 0).then(|| self.speed_val()[i]),
+                    SPEED_OUT_LINK[i],
+                ),
+                1 => (
+                    self.lnk_stat[i].can_rw_drive.then(|| self.motor_drive()[i]),
+                    MOTOR_DRIVE_LINK[i],
+                ),
+                // Every speed-capable motor, moved or not (`:998-1006`).
+                _ => (mv.own[i], SPEED_OUT_LINK[i]),
             };
-            if let Some(action) = action {
+            if let Some(value) = value {
                 self.resume = Resume {
-                    stage: Stage::Move { sv0x, mask },
+                    stage: Stage::Move(mv),
                     at,
                 };
-                return vec![action];
+                return vec![ProcessAction::WriteDbLink {
+                    link_field,
+                    value: EpicsValue::Double(value),
+                }];
             }
         }
         self.resume = Resume::default();
+        self.name_speeds("not restored", SPEED_OUT_LINK, mv.left);
         self.close_cycle()
+    }
+
+    /// Says which of the speed links in `axes` failed, if any.
+    fn name_speeds(&self, what: &str, link: [&'static str; 6], axes: u8) {
+        if axes == 0 {
+            return;
+        }
+        let links: Vec<String> = (0..6)
+            .filter(|i| axes & (1 << i) != 0)
+            .map(|i| {
+                let text = self
+                    .get_field(link[i])
+                    .map_or_else(String::new, |v| v.text_g());
+                format!("{} '{text}'", link[i])
+            })
+            .collect();
+        let name = self.async_ctx.as_ref().map(|(name, _)| name.to_str_lossy());
+        errlog_printf(&format!(
+            "table {}: speed {what} through {}\n",
+            name.unwrap_or_default(),
+            links.join(", ")
+        ));
     }
 
     /// `stage`'s next read from axis `from`, zeroing the readback or encoder
     /// of each axis its loop passes as C does; past the loop's end, what
     /// follows it.
     fn next_read(&mut self, stage: Stage, from: usize) -> Vec<ProcessAction> {
-        for i in from..6 {
+        let steps = if stage == Stage::Limits { 12 } else { 6 };
+        for i in from..steps {
             let read = match stage {
-                Stage::Idle | Stage::Move { .. } => None,
+                Stage::Idle | Stage::Move(_) => None,
+                Stage::Limits => self.lnk_stat[i / 2].can_read_limits.then(|| limit_read(i)),
                 Stage::Branch { .. } | Stage::Readbacks => {
                     let mut r = self.motor_readback();
                     r[i] = 0.0;
@@ -2411,9 +2505,15 @@ impl TableRecord {
                         .can_rw_drive
                         .then_some((MOTOR_RBV_LINK[i], MOTOR_RBV_VAL[i]))
                 }
-                Stage::Speeds { .. } => self.lnk_stat[i]
-                    .can_rw_speed
-                    .then_some((SPEED_IN_LINK[i], SPEED_VAL[i])),
+                Stage::Speeds { .. } => {
+                    if !self.lnk_stat[i].can_rw_speed {
+                        continue;
+                    }
+                    self.resume = Resume { stage, at: i };
+                    return vec![ProcessAction::GetLink {
+                        link_field: SPEED_IN_LINK[i],
+                    }];
+                }
                 Stage::Encoders => {
                     let mut e = self.encoder_motor();
                     e[i] = 0.0;
@@ -2433,7 +2533,8 @@ impl TableRecord {
         }
         self.resume = Resume::default();
         match stage {
-            Stage::Idle | Stage::Move { .. } => Vec::new(),
+            Stage::Idle | Stage::Move(_) => Vec::new(),
+            Stage::Limits => self.run_branch(),
             Stage::Branch { init } => {
                 if init {
                     self.init_from_readbacks();
@@ -2442,7 +2543,7 @@ impl TableRecord {
                 }
                 self.close_cycle()
             }
-            Stage::Speeds { sm } => self.move_motors(&sm),
+            Stage::Speeds { sm, saved } => self.move_motors(&sm, saved),
             Stage::Readbacks => self.next_read(Stage::Encoders, 0),
             Stage::Encoders => {
                 let r = self.motor_readback();
@@ -2454,6 +2555,86 @@ impl TableRecord {
                 Vec::new()
             }
         }
+    }
+
+    /// The branch of the button that is set, or the move (`tableRecord.c:444-578`).
+    /// SYNC, INIT and a move read first; every other branch closes the cycle.
+    fn run_branch(&mut self) -> Vec<ProcessAction> {
+        if self.zero != 0 {
+            // --- Zero table ---
+            let mut ax = self.user_drive();
+            let mut ax0 = self.user_offset();
+            let axl = self.user_last();
+            let uhax = self.user_hi_abs();
+            let ulax = self.user_lo_abs();
+            let mut uhaxr = self.user_hi_rel();
+            let mut ulaxr = self.user_lo_rel();
+
+            zero_table(
+                &mut ax, &mut ax0, &axl, &uhax, &ulax, &mut uhaxr, &mut ulaxr,
+            );
+
+            self.set_user_drive(&ax);
+            self.set_user_offset(&ax0);
+            self.set_user_hi_rel(&uhaxr);
+            self.set_user_lo_rel(&ulaxr);
+            self.zero = 0;
+            self.special_posts |= 1 << 3;
+        } else if self.read != 0 {
+            // --- Read motors (readback done below) ---
+            self.read = 0;
+            self.special_posts |= 1 << 4;
+        } else if self.sync != 0 {
+            return self.next_read(Stage::Branch { init: false }, 0);
+        } else if self.init != 0 {
+            return self.next_read(Stage::Branch { init: true }, 0);
+        } else if self.set == SetMode::Set {
+            // --- SET mode: update offsets ---
+            let ax = self.user_drive();
+            let axl = self.user_last();
+            let uhax = self.user_hi_abs();
+            let ulax = self.user_lo_abs();
+            let mut ax0 = [0.0; 6];
+            let mut uhaxr = [0.0; 6];
+            let mut ulaxr = [0.0; 6];
+            for i in 0..6 {
+                ax0[i] = axl[i] - ax[i];
+                uhaxr[i] = uhax[i] - ax0[i];
+                ulaxr[i] = ulax[i] - ax0[i];
+            }
+            self.set_user_offset(&ax0);
+            self.set_user_hi_rel(&uhaxr);
+            self.set_user_lo_rel(&ulaxr);
+        } else {
+            // --- Calc & Move ---
+            let sm = self.motor_drive();
+            let ax = self.user_drive();
+            let m = self.do_user_to_motor(&ax);
+            self.set_motor_drive(&m);
+
+            let hlax = self.calc_hi_limit();
+            let llax = self.calc_lo_limit();
+            let hm = self.hi_motor_limit();
+            let lm = self.lo_motor_limit();
+
+            if user_limit_viol(&ax, &hlax, &llax) || motor_limit_viol(&m, &hm, &lm, &self.lnk_stat)
+            {
+                // Limit violation: restore
+                self.lvio = 1;
+                self.set_motor_drive(&sm);
+                let axl = self.user_last();
+                let ax0 = self.user_offset();
+                let mut ax_restored = [0.0; 6];
+                for i in 0..6 {
+                    ax_restored[i] = axl[i] - ax0[i];
+                }
+                self.set_user_drive(&ax_restored);
+            } else {
+                let saved = [None; 6];
+                return self.next_read(Stage::Speeds { sm, saved }, 0);
+            }
+        }
+        self.close_cycle()
     }
 
     /// The tail every branch reaches (`tableRecord.c:580-592`): the user-
@@ -2468,24 +2649,6 @@ impl TableRecord {
         self.set_user_last(&axl);
         self.do_calc_user_limits();
         self.next_read(Stage::Readbacks, 0)
-    }
-
-    /// Build ReadDbLink actions to read motor limits.
-    fn build_read_limit_actions(&self) -> Vec<ProcessAction> {
-        let mut actions = Vec::new();
-        for i in 0..6 {
-            if self.lnk_stat[i].can_read_limits {
-                actions.push(ProcessAction::ReadDbLink {
-                    link_field: HI_LIMIT_LINK[i],
-                    target_field: HI_LIMIT_VAL[i],
-                });
-                actions.push(ProcessAction::ReadDbLink {
-                    link_field: LO_LIMIT_LINK[i],
-                    target_field: LO_LIMIT_VAL[i],
-                });
-            }
-        }
-        actions
     }
 
     /// C `checkLinks` (tableRecord.c:2306-2352) — which axes the table may
@@ -2629,14 +2792,9 @@ impl TableRecord {
     /// `CalcUserLimits` (`:402`).
     fn init_limits(&mut self, from: usize) -> Option<&'static str> {
         for k in from..12 {
-            let i = k / 2;
-            if self.lnk_stat[i].can_read_limits {
+            if self.lnk_stat[k / 2].can_read_limits {
                 self.init_at = InitAt::Limit(k);
-                return Some(if k.is_multiple_of(2) {
-                    HI_LIMIT_LINK[i]
-                } else {
-                    LO_LIMIT_LINK[i]
-                });
+                return Some(limit_read(k).0);
             }
         }
         self.do_calc_user_limits();
@@ -2935,7 +3093,7 @@ impl Record for TableRecord {
         "table"
     }
 
-    /// `tableRecord.c:594`, after the motor puts and the `:576` return.
+    /// `tableRecord.c:594`, after the motor puts.
     fn stamp_point(&self) -> StampPoint {
         StampPoint::AfterLinkWrites
     }
@@ -2955,93 +3113,13 @@ impl Record for TableRecord {
     }
 
     fn process(&mut self) -> CaResult<ProcessOutcome> {
-        let mut actions = Vec::new();
         self.check_links();
         self.entry = self.monitored();
         self.entry_lvio = self.lvio;
         self.lvio = 0;
-        self.resume = Resume::default();
-
-        if self.zero != 0 {
-            // --- Zero table ---
-            let mut ax = self.user_drive();
-            let mut ax0 = self.user_offset();
-            let axl = self.user_last();
-            let uhax = self.user_hi_abs();
-            let ulax = self.user_lo_abs();
-            let mut uhaxr = self.user_hi_rel();
-            let mut ulaxr = self.user_lo_rel();
-
-            zero_table(
-                &mut ax, &mut ax0, &axl, &uhax, &ulax, &mut uhaxr, &mut ulaxr,
-            );
-
-            self.set_user_drive(&ax);
-            self.set_user_offset(&ax0);
-            self.set_user_hi_rel(&uhaxr);
-            self.set_user_lo_rel(&ulaxr);
-            self.zero = 0;
-            self.special_posts |= 1 << 3;
-        } else if self.read != 0 {
-            // --- Read motors (readback done below) ---
-            self.read = 0;
-            self.special_posts |= 1 << 4;
-        } else if self.sync != 0 {
-            self.resume.stage = Stage::Branch { init: false };
-        } else if self.init != 0 {
-            self.resume.stage = Stage::Branch { init: true };
-        } else if self.set == SetMode::Set {
-            // --- SET mode: update offsets ---
-            let ax = self.user_drive();
-            let axl = self.user_last();
-            let uhax = self.user_hi_abs();
-            let ulax = self.user_lo_abs();
-            let mut ax0 = [0.0; 6];
-            let mut uhaxr = [0.0; 6];
-            let mut ulaxr = [0.0; 6];
-            for i in 0..6 {
-                ax0[i] = axl[i] - ax[i];
-                uhaxr[i] = uhax[i] - ax0[i];
-                ulaxr[i] = ulax[i] - ax0[i];
-            }
-            self.set_user_offset(&ax0);
-            self.set_user_hi_rel(&uhaxr);
-            self.set_user_lo_rel(&ulaxr);
-        } else {
-            // --- Calc & Move ---
-            let sm = self.motor_drive();
-            let ax = self.user_drive();
-            let m = self.do_user_to_motor(&ax);
-            self.set_motor_drive(&m);
-
-            let hlax = self.calc_hi_limit();
-            let llax = self.calc_lo_limit();
-            let hm = self.hi_motor_limit();
-            let lm = self.lo_motor_limit();
-
-            if user_limit_viol(&ax, &hlax, &llax) || motor_limit_viol(&m, &hm, &lm, &self.lnk_stat)
-            {
-                // Limit violation: restore
-                self.lvio = 1;
-                self.set_motor_drive(&sm);
-                let axl = self.user_last();
-                let ax0 = self.user_offset();
-                let mut ax_restored = [0.0; 6];
-                for i in 0..6 {
-                    ax_restored[i] = axl[i] - ax0[i];
-                }
-                self.set_user_drive(&ax_restored);
-            } else {
-                self.resume.stage = Stage::Speeds { sm };
-            }
-        }
-
-        // SYNC, INIT and a move read first; every other branch closes now.
-        match self.resume.stage {
-            Stage::Idle => actions.extend(self.close_cycle()),
-            stage => actions.extend(self.next_read(stage, 0)),
-        }
-        Ok(ProcessOutcome::complete_with(actions))
+        Ok(ProcessOutcome::complete_with(
+            self.next_read(Stage::Limits, 0),
+        ))
     }
 
     /// Also where every link `check_links` classifies is resolved.
@@ -3052,36 +3130,16 @@ impl Record for TableRecord {
     /// link takes the TARGET record's lock while `process()` runs under this
     /// record's — so the question is asked here, where the framework answers
     /// it with no lock held and hands the answers back through
-    /// `set_resolved_out_target`. The read actions below are still chosen from
-    /// the PREVIOUS cycle's `lnk_stat`, so a link that changes kind mid-run
-    /// starts or stops being read one cycle after C would.
+    /// `set_resolved_out_target`. What the cycle reads depends on them, so no
+    /// read belongs here: `process()` starts the first.
     fn pre_process_actions(&mut self) -> ProcessActions {
-        // C GetMotorLimits zeroes h0x[i]/l0x[i] whenever the limit read fails
-        // (tableRecord.c:1024-1031), so a stale prior value never survives a
-        // failed read. The Rust ReadDbLink leaves the target field unchanged on
-        // read failure, so pre-zero every can_read_limits motor's limit fields
-        // here: the reads below overwrite them on success, a failed read leaves
-        // 0. This keeps MotorLimitViol's fabs(h0x)>SMALL gate (and the user
-        // limits derived from them) consistent with C when a link is unreadable.
-        let mut hm = self.hi_motor_limit();
-        let mut lm = self.lo_motor_limit();
-        for i in 0..6 {
-            if self.lnk_stat[i].can_read_limits {
-                hm[i] = 0.0;
-                lm[i] = 0.0;
-            }
-        }
-        self.set_hi_motor_limit(&hm);
-        self.set_lo_motor_limit(&lm);
-
-        let mut actions: Vec<ProcessAction> = CHECKED_LINKS
+        CHECKED_LINKS
             .iter()
             .flatten()
             .copied()
             .map(|link_field| ProcessAction::ResolveOutTarget { link_field })
-            .collect();
-        actions.extend(self.build_read_limit_actions());
-        actions.into()
+            .collect::<Vec<_>>()
+            .into()
     }
 
     /// Every `dbGetLink` table makes asks for `DBR_DOUBLE`.
@@ -3092,19 +3150,29 @@ impl Record for TableRecord {
     /// Resumes the cycle after the read `Resume` holds; never asks which
     /// link reported, so the cycle path compares no names.
     fn link_read_result(&mut self, _link_field: &'static str, read: LinkRead) -> ProcessActions {
-        let Resume { stage, at } = self.resume;
-        let from = if matches!(read, LinkRead::Failed) {
-            6
-        } else {
-            at + 1
+        let Resume { mut stage, at } = self.resume;
+        let from = match (read, &mut stage) {
+            (LinkRead::Failed, Stage::Limits) => {
+                self.set_motor_limit(at, 0.0);
+                at + 1
+            }
+            (read, Stage::Speeds { saved, .. }) => {
+                if let LinkRead::Value(speed) = read {
+                    saved[at] = speed.to_f64();
+                }
+                at + 1
+            }
+            (LinkRead::Failed, _) => 6,
+            _ => at + 1,
         };
         self.next_read(stage, from).into()
     }
 
     /// Resumes the move after the put `Resume` holds. A failed put ends
     /// `ProcessOutputLinks` (`tableRecord.c:937-950`), whose status `process()`
-    /// discards, and ends `process()` in `RestoreMotorSpeeds`, where the
-    /// framework returns the status.
+    /// discards. Deliberate deviation: a speed that cannot be put back is noted
+    /// and the next one is put, where C returns with PACT set, for good
+    /// (`:575-576`).
     fn set_out_link_write_status(
         &mut self,
         _link_field: &'static str,
@@ -3112,23 +3180,30 @@ impl Record for TableRecord {
         status: epics_base_rs::error::DbResult,
         _dpvt: &mut epics_base_rs::server::device_support::Dpvt,
     ) -> ProcessActions {
-        let failed = status.is_err();
         let Resume {
-            stage: Stage::Move { sv0x, mask },
+            stage: Stage::Move(mut mv),
             at,
         } = self.resume
         else {
             return ProcessActions::new();
         };
-        let from = match (failed, at) {
-            (false, _) => at + 1,
-            (true, ..12) => 12,
-            (true, _) => {
-                self.resume = Resume::default();
-                return ProcessActions::new();
+        let from = if let Some(i) = at.checked_sub(12) {
+            let left = mv.own[i].zip(mv.read[i]).filter(|_| status.is_err());
+            let left = left.map(|(own, read)| SpeedLeft {
+                own,
+                at: [read, self.speed_val()[i]],
+            });
+            let before = std::mem::replace(&mut self.speeds_left[i], left);
+            if left.is_some() && before.is_none() {
+                mv.left |= 1 << i;
             }
+            at + 1
+        } else if status.is_ok() {
+            at + 1
+        } else {
+            12
         };
-        self.next_write(sv0x, mask, from).into()
+        self.next_write(mv, from).into()
     }
 
     fn cycle_hooks(&self) -> CycleHooks {
@@ -3540,6 +3615,63 @@ mod tests {
         t.geom = Geometry::Pnc;
         t.do_init_geometry();
         t
+    }
+
+    #[test]
+    fn a_sine_past_one_is_a_right_angle_only_by_a_rounding() {
+        let ay = |sine: f64| {
+            let bb = [[0.0; 3], [0.0; 3], [sine, 0.0, 0.0]];
+            let (q, q1) = ([0.0; 3], [-1.0, 0.0, 0.0]);
+            pivot_point_vector_to_local_user_angles(&bb, D2R, &q, &q1, &q)[AY_6]
+        };
+        for past in [0.0, f64::EPSILON, 1.0e-12] {
+            assert_eq!([ay(1.0 + past), ay(-1.0 - past)], [90.0, -90.0], "{past}");
+        }
+        for past in [1.0e-8, 0.5] {
+            assert!(
+                ay(1.0 + past).is_nan() && ay(-1.0 - past).is_nan(),
+                "{past}"
+            );
+        }
+        assert!((ay(0.5) - 30.0).abs() < 1.0e-12);
+    }
+
+    /// Tables whose own motor positions at a right angle give a sine past 1.
+    #[test]
+    fn a_table_at_a_right_angle_reads_back() {
+        for (geom, [lx, lz, sx, sy, sz, rx, ry, rz], user) in [
+            (
+                Geometry::Sri,
+                [159.0, 123.0, -1.0, -47.0, 6.0, 40.0, -32.0, -34.0],
+                [0.0, 90.0, 0.0, 3.0, -3.0, 0.0],
+            ),
+            (
+                Geometry::Geocars,
+                [157.0, 61.0, 7.0, -50.0, 5.0, -34.0, 31.0, 34.0],
+                [0.0, 90.0, 0.0, 2.0, -9.0, 2.0],
+            ),
+            (
+                Geometry::Pnc,
+                [187.0, 101.0, 27.0, -13.0, 8.0, -35.0, 13.0, -41.0],
+                [0.0, -90.0, 0.0, 9.0, 5.0, -4.0],
+            ),
+        ] {
+            let mut t = make_sri_table();
+            t.geom = geom;
+            (t.lx, t.lz) = (lx, lz);
+            (t.sx, t.sy, t.sz) = (sx, sy, sz);
+            (t.rx, t.ry, t.rz) = (rx, ry, rz);
+            t.do_init_geometry();
+            let motors = t.do_user_to_motor(&user);
+            let back = t.do_motor_to_user(&motors);
+            for (got, want) in back.into_iter().zip(user) {
+                assert!((got - want).abs() < 1.0e-4, "{geom:?}: {back:?}");
+            }
+
+            let mut torn = motors;
+            torn[M2X] += 1000.0;
+            assert!(t.do_motor_to_user(&torn)[AY_6].is_nan(), "{geom:?}");
+        }
     }
 
     fn make_newport_table() -> TableRecord {
@@ -4108,23 +4240,27 @@ mod tests {
         assert!((t.z0 - 2.0).abs() < 1e-9, "z0 = {}", t.z0);
     }
 
+    fn moving(own: [f64; 2], mask: u8) -> Move {
+        let [x, y] = own.map(Some);
+        let own = [x, y, None, None, None, None];
+        Move {
+            read: own,
+            own,
+            mask,
+            left: 0,
+        }
+    }
+
     /// Runs the move's put chain from `next`, failing the puts `fails` names
-    /// by their place in the chain: (returns, link, value) per put.
+    /// by their place in the chain: (link, value) per put.
     fn run_puts(
         t: &mut TableRecord,
         mut next: Vec<ProcessAction>,
         fails: &[usize],
-    ) -> Vec<(bool, &'static str, f64)> {
+    ) -> Vec<(&'static str, f64)> {
         let mut puts = Vec::new();
-        while let [action] = next.as_slice() {
-            let (returns, link_field, value) = match action {
-                ProcessAction::WriteDbLink { link_field, value } => (false, *link_field, value),
-                ProcessAction::WriteDbLinkOrReturn {
-                    link_field, value, ..
-                } => (true, *link_field, value),
-                _ => break,
-            };
-            puts.push((returns, link_field, value.to_f64().unwrap()));
+        while let [ProcessAction::WriteDbLink { link_field, value }] = next.as_slice() {
+            puts.push((*link_field, value.to_f64().unwrap()));
             next = t
                 .set_out_link_write_status(
                     link_field,
@@ -4150,25 +4286,20 @@ mod tests {
             t.lnk_stat[i].can_rw_drive = false;
         }
         t.v0x = 5.0;
-        let saved = [11.0, 22.0, 0.0, 0.0, 0.0, 0.0];
+        let saved = [11.0, 22.0];
 
         // Only motor 0 is in the move mask; motor 1 stays put.
-        let next = t.next_write(saved, 0b01, 0);
+        let next = t.next_write(moving(saved, 0b01), 0);
         assert_eq!(
             run_puts(&mut t, next, &[]),
-            [
-                (false, "V0XL", 5.0),
-                (true, "V0XL", 11.0),
-                (true, "V0YL", 22.0)
-            ]
+            [("V0XL", 5.0), ("V0XL", 11.0), ("V0YL", 22.0)]
         );
     }
 
+    /// ProcessOutputLinks returns at a failed put (tableRecord.c:937-950);
+    /// every speed is put back that can be.
     #[test]
-    fn test_a_failed_put_ends_its_loop() {
-        // ProcessOutputLinks returns at a failed put and process() goes on to
-        // RestoreMotorSpeeds (tableRecord.c:937-950, :573-574), which returns
-        // at its own first failure.
+    fn a_failed_put_ends_the_move_and_a_failed_restore_nothing() {
         let mut t = TableRecord::new();
         for i in 0..6 {
             t.lnk_stat[i].can_rw_speed = i < 2;
@@ -4178,35 +4309,75 @@ mod tests {
         t.v0y = 6.0;
         t.m0x = 1.0;
         t.m0y = 2.0;
-        let saved = [11.0, 22.0, 0.0, 0.0, 0.0, 0.0];
+        let saved = [11.0, 22.0];
+        let left = |t: &TableRecord| [0, 1].map(|i| t.speeds_left[i].is_some());
 
-        let next = t.next_write(saved, 0b11, 0);
-        // V0XL's speed fails: V0YL's speed and both drives are skipped. The
-        // first restore fails: V0YL's is never put.
+        let next = t.next_write(moving(saved, 0b11), 0);
         assert_eq!(
             run_puts(&mut t, next, &[0, 1]),
-            [(false, "V0XL", 5.0), (true, "V0XL", 11.0)]
+            [("V0XL", 5.0), ("V0XL", 11.0), ("V0YL", 22.0)]
         );
-        assert_eq!(t.resume, Resume::default());
+        assert_eq!(left(&t), [true, false]);
+        assert_eq!(t.resume.stage, Stage::Readbacks);
+
+        let next = t.next_write(moving(saved, 0b11), 12);
+        run_puts(&mut t, next, &[1]);
+        assert_eq!(left(&t), [false, true]);
+
+        let next = t.next_write(moving(saved, 0b11), 12);
+        run_puts(&mut t, next, &[]);
+        assert_eq!(left(&t), [false; 2]);
     }
 
+    /// A move that does not read the speed puts none, so the motor's own one
+    /// waits for the move that does.
     #[test]
-    fn test_pre_process_zeroes_readable_motor_limits() {
-        // C GetMotorLimits pre-zeroes the limit so a failed read leaves 0
-        // (tableRecord.c:1024-1031). pre_process pre-zeroes can_read_limits
-        // motors; the framework's reads overwrite them on success.
+    fn a_speed_left_behind_outlasts_a_move_that_does_not_read_it() {
         let mut t = TableRecord::new();
-        t.h0x = 50.0;
-        t.l0x = -50.0;
-        t.h0y = 99.0; // motor 1 — NOT readable, must be left alone
+        t.lnk_stat[0].can_rw_speed = true;
+        t.lnk_stat[0].can_rw_drive = true;
+        t.speeds_left[0] = Some(SpeedLeft {
+            own: 5.0,
+            at: [5.0, 1.0],
+        });
+
+        let mut read = [None; 6];
+        t.m0x = 1.0;
+        let next = t.move_motors(&[0.0; 6], read);
+        assert_eq!(run_puts(&mut t, next, &[]), [("M0XL", 1.0)]);
+
+        read[0] = Some(1.0);
+        t.m0x = 1.0;
+        let next = t.move_motors(&[0.0; 6], read);
+        assert_eq!(
+            run_puts(&mut t, next, &[]),
+            [("V0XL", 5.0), ("M0XL", 1.0), ("V0XL", 5.0)]
+        );
+        assert_eq!(t.speeds_left[0], None);
+    }
+
+    /// GetMotorLimits zeroes a limit its read fails and goes on with the next
+    /// (`tableRecord.c:1020-1031`); an axis with no usable pair keeps its own.
+    #[test]
+    fn a_failed_limit_read_zeroes_that_limit_and_goes_on() {
+        let mut t = TableRecord::new();
+        (t.h0x, t.l0x, t.h0y, t.l0y) = (50.0, -50.0, 99.0, -99.0);
         t.lnk_stat[0].can_read_limits = true;
-        t.lnk_stat[1].can_read_limits = false;
+        t.lnk_stat[2].can_read_limits = true;
+        let link = |actions: &[ProcessAction]| match actions {
+            [ProcessAction::ReadDbLink { link_field, .. }] => *link_field,
+            other => panic!("{other:?}"),
+        };
 
-        let _ = t.pre_process_actions();
-
-        assert_eq!(t.h0x, 0.0, "readable motor 0 hi-limit pre-zeroed");
-        assert_eq!(t.l0x, 0.0, "readable motor 0 lo-limit pre-zeroed");
-        assert_eq!(t.h0y, 99.0, "non-readable motor 1 limit untouched");
+        assert_eq!(link(&t.next_read(Stage::Limits, 0)), "H0XL");
+        assert_eq!(link(&t.link_read_result("H0XL", LinkRead::Failed)), "L0XL");
+        assert_eq!((t.h0x, t.l0x), (0.0, -50.0));
+        assert_eq!(
+            link(&t.link_read_result("L0XL", LinkRead::Succeeded)),
+            "H1YL"
+        );
+        assert_eq!((t.h0x, t.l0x), (0.0, -50.0));
+        assert_eq!((t.h0y, t.l0y), (99.0, -99.0));
     }
 
     #[test]

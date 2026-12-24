@@ -1,6 +1,64 @@
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use parking_lot::Mutex;
+
+type AtOpen = Box<dyn FnOnce() + Send>;
+static AT_OPEN: Mutex<Vec<(PathBuf, usize, AtOpen)>> = Mutex::new(Vec::new());
+
+/// Runs `f` inside the `nth` open from now, counted from 0, that reads `path`
+/// through [`crate::named_file::open`].
+pub(crate) fn at_open(path: &Path, nth: usize, f: impl FnOnce() + Send + 'static) {
+    AT_OPEN.lock().push((path.into(), nth, Box::new(f)));
+}
+
+/// Holds the next open that reads `path`. The receiver hears of it, and it
+/// goes on once the sender is gone.
+pub(crate) fn hold_open(path: &Path) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered, held) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    at_open(path, 0, move || {
+        let _ = entered.send(());
+        let _ = released.recv();
+    });
+    (held, release)
+}
+
+/// Runs `f` with a FIFO whose reader would get `text`, a device, and a
+/// directory.
+#[cfg(unix)]
+pub(crate) fn with_irregular_files(text: &'static [u8], f: impl Fn(&Path)) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("fifo");
+    let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a NUL-terminated path in a directory this function owns.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let name = fifo.clone();
+    let writer = std::thread::spawn(move || std::fs::write(name, text));
+    f(&fifo);
+    // The writer's open waits for a reader.
+    let mut reader = std::fs::OpenOptions::new();
+    reader.read(true).custom_flags(libc::O_NONBLOCK);
+    let _reader = reader.open(&fifo).unwrap();
+    writer.join().unwrap().unwrap();
+    f(Path::new("/dev/null"));
+    f(dir.path());
+}
+
+pub(crate) fn opening(path: &Path) {
+    let mut all = AT_OPEN.lock();
+    let Some(at) = all.iter().position(|(p, ..)| p == path) else {
+        return;
+    };
+    if all[at].1 > 0 {
+        all[at].1 -= 1;
+        return;
+    }
+    let (.., f) = all.swap_remove(at);
+    drop(all);
+    f();
+}
 
 /// Whether `dir`'s filesystem holds a name that is not UTF-8. APFS, the
 /// macOS default, refuses one with EILSEQ, so a byte-path test has nothing

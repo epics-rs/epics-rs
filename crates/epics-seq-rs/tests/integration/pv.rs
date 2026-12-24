@@ -419,7 +419,7 @@ async fn a_put_sends_the_variables_bits_as_its_put_type() {
 /// program's own IOC: the IOC looks up a state name and refuses text that is
 /// no number.
 #[cfg(tokio_backend)]
-#[epics_macros_rs::epics_test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_put_leaves_the_conversion_to_the_ioc() {
     let Some([port]) = named_port::rerun_holding_ports([named_port::HeldPort::udp], |[port]| {
         vec![("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"))]
@@ -525,7 +525,7 @@ async fn a_put_leaves_the_conversion_to_the_ioc() {
 /// put callback in flight with `ECA_DISCONN` before the connection handler
 /// hears of it, and a request made while disconnected is refused.
 #[cfg(tokio_backend)]
-#[epics_macros_rs::epics_test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_disconnect_fails_what_is_in_flight_then_tells_the_handler() {
     let Some([port]) = named_port::rerun_holding_ports([named_port::HeldPort::udp], |[port]| {
         vec![("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"))]

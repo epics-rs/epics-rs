@@ -612,7 +612,13 @@ pub(crate) enum Consumer {
     /// A [`super::CallbackMonitor`]: its callback, among its channel's
     /// deliveries on the client's lane.
     Callback(CallbackSub),
+    /// A sink its deliverer calls itself
+    /// ([`super::CaChannel::subscribe_direct`]), and whether its handle
+    /// dropped.
+    Direct(DirectSink, Arc<AtomicBool>),
 }
+
+pub(crate) type DirectSink = Box<dyn FnMut(CaResult<Snapshot>) + Send>;
 
 /// A subscription callback's place in its [`ChannelLane`], given up when
 /// the subscription's record goes.
@@ -646,6 +652,7 @@ impl Consumer {
         match self {
             Consumer::Handle(queue) => queue.is_closed(),
             Consumer::Callback(sub) => sub.gone.load(Ordering::Acquire),
+            Consumer::Direct(_, gone) => gone.load(Ordering::Acquire),
         }
     }
 
@@ -653,6 +660,10 @@ impl Consumer {
         match self {
             Consumer::Handle(queue) => queue.value(snapshot),
             Consumer::Callback(sub) => sub.channel.update(sub.key, Ok(snapshot)),
+            Consumer::Direct(sink, _) => {
+                sink(Ok(snapshot));
+                MonitorDeliveryOutcome::Delivered
+            }
         }
     }
 
@@ -660,6 +671,10 @@ impl Consumer {
         match self {
             Consumer::Handle(queue) => queue.error(err),
             Consumer::Callback(sub) => sub.channel.update(sub.key, Err(err)),
+            Consumer::Direct(sink, _) => {
+                sink(Err(err));
+                MonitorDeliveryOutcome::Delivered
+            }
         }
     }
 }

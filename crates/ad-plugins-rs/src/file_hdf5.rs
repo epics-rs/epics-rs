@@ -1056,16 +1056,17 @@ impl FrameBand {
     }
 }
 
-/// One more step of a file's end: the first failure is the end's, and a
-/// later one goes to stderr, where C's HDF5 prints each call that fails.
-fn keep_first(ended: ADResult<()>, step: ADResult<()>) -> ADResult<()> {
-    match (ended, step) {
+/// One more of the steps that all run whatever the others gave, as a file's
+/// end or one flush of its attribute datasets: the first failure is theirs,
+/// and a later one goes to stderr, where C's HDF5 prints each call that fails.
+fn keep_first(so_far: ADResult<()>, step: ADResult<()>) -> ADResult<()> {
+    match (so_far, step) {
         (Ok(()), step) => step,
         (Err(first), Err(later)) => {
-            epics_base_rs::stderr_println!("NDFileHDF5: ending the file: {later}");
+            epics_base_rs::stderr_println!("NDFileHDF5: {later}");
             Err(first)
         }
-        (ended, Ok(())) => ended,
+        (so_far, Ok(())) => so_far,
     }
 }
 

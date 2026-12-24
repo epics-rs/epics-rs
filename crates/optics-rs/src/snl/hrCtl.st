@@ -307,11 +307,17 @@ assign  phi1MotStop to "{P}{M_PHI1}.STOP";
 short   phi2MotStop;
 assign  phi2MotStop to "{P}{M_PHI2}.STOP";
 
+short   phi1Rests;
+assign  phi1Rests to "{P}{M_PHI1}.DMOV";
+
 short   phi1Dmov;
 assign  phi1Dmov to "{P}{M_PHI1}.DMOV";
 monitor phi1Dmov;
 evflag  phi1Dmov_mon;
 sync    phi1Dmov phi1Dmov_mon;
+
+short   phi2Rests;
+assign  phi2Rests to "{P}{M_PHI2}.DMOV";
 
 short   phi2Dmov;
 assign  phi2Dmov to "{P}{M_PHI2}.DMOV";
@@ -535,8 +541,8 @@ double temp;
 #define MOTORS_DONE	(AT_REST(LS_PHI1, phi1MotCmd, phi1Dmov) \
 	&& AT_REST(LS_PHI2, phi2MotCmd, phi2Dmov))
 #define LS_CLOSED	(LS_BITS(LS_PHI1, phi1Hls, phi1Lls) | LS_BITS(LS_PHI2, phi2Hls, phi2Lls))
-#define READ_MOTORS	READ_MOTOR(phi1Dmov, phi1MotRdbk, phi1Hls, phi1Lls); \
-	READ_MOTOR(phi2Dmov, phi2MotRdbk, phi2Hls, phi2Lls)
+#define READ_MOTORS	READ_MOTOR(LS_PHI1, phi1Rests, phi1MotRdbk, phi1Hls, phi1Lls); \
+	READ_MOTOR(LS_PHI2, phi2Rests, phi2MotRdbk, phi2Hls, phi2Lls)
 #define LS_AHEAD	(LS_BITS(LS_PHI1, phi1MotCmd > phi1MotRdbk, phi1MotCmd < phi1MotRdbk) \
 	| LS_BITS(LS_PHI2, phi2MotCmd > phi2MotRdbk, phi2MotCmd < phi2MotRdbk))
 
@@ -1450,7 +1456,7 @@ ss hr_Ctl
 			pvPut(ERdbk);
 		} state updateRdbkAfterDelay
 
-		when (MOTORS_DONE) {
+		when (atRest && MOTORS_DONE) {
 			if (hrCtlDebug) %%printf("hrCtl:updateRdbk: motors stopped\n");
 			/* Calc and put readback values. */
 			%%hrCtl_calcReadback(pVar);        

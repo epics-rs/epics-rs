@@ -152,8 +152,13 @@ double	own;
 #define AT_REST(MOTOR, CMD, DMOV) \
 	(DMOV && (!(sent & (MOTOR)) || (pvConnected(DMOV) && pvPutComplete(CMD))))
 
-#define READ_MOTOR(DMOV, RDBK, HLS, LLS) \
-	pvGet(DMOV); pvGet(RDBK); pvGet(HLS); pvGet(LLS)
+/* A get that fails leaves the variable, and may still return pvStatOK: only
+ * an answer sets RESTS. */
+int	unread;
+#define READ_MOTOR(MOTOR, RESTS, RDBK, HLS, LLS) \
+	RESTS = 0; \
+	pvGet(RESTS); pvGet(RDBK); pvGet(HLS); pvGet(LLS); \
+	if (!RESTS && (sent & (MOTOR))) unread = 1
 
 /* The two switches of a motor. */
 #define LS_BITS(MOTOR, HIGH, LOW) ((MOTOR)*((HIGH) != 0) + 2*(MOTOR)*((LOW) != 0))
@@ -181,8 +186,8 @@ int	limitStop;
 
 #define LS_STARTED	(atRest && !MOTORS_DONE)
 #define LS_START	atRest = 0; if (limitStop == LIMIT_STOPPED) limitStop = LIMIT_RESTARTED
-#define LS_ENDED	(!atRest && MOTORS_DONE)
-#define LS_END		READ_MOTORS; atRest = MOTORS_DONE
+#define LS_ENDED	(!atRest && MOTORS_DONE && (!unread || delay(.1)))
+#define LS_END		unread = 0; READ_MOTORS; atRest = !unread && MOTORS_DONE
 #define LS_REST		lsSeen = LS_CLOSED; \
 			if (limitStop == LIMIT_RESTARTED && !(lsMet & lsSeen)) limitStop = NO_LIMIT; \
 			if (limitStop != NO_LIMIT) limitStop = LIMIT_STOPPED

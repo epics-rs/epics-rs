@@ -1,11 +1,17 @@
 //! A line between a CA client and a server on this host, on which what the
 //! server says takes [`LAG`] to arrive.
 
-use epics_ca_rs::protocol::{CA_PROTO_SEARCH, CaHeader};
+use epics_base_rs::error::eca::ECA_GETFAIL;
+use epics_ca_rs::protocol::{
+    CA_PROTO_CREATE_CHAN, CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH, CA_PROTO_SERVER_DISCONN, CaHeader,
+};
 use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::OwnedReadHalf;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 
@@ -15,6 +21,14 @@ const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
 pub struct SlowLine {
     ends: JoinSet<()>,
+    fault: Arc<Fault>,
+}
+
+#[derive(Default)]
+struct Fault {
+    /// While any is named, reads fail.
+    lost: watch::Sender<Vec<String>>,
+    refused: watch::Sender<usize>,
 }
 
 /// The line's port, on which the client searches, and the server's.
@@ -26,17 +40,37 @@ pub fn rerun() -> Option<[u16; 2]> {
 impl SlowLine {
     pub async fn lay([line, server]: [u16; 2]) -> Self {
         let mut ends = JoinSet::new();
+        let fault = Arc::<Fault>::default();
         let near = UdpSocket::bind((HOST, line)).await.unwrap();
         ends.spawn(searches(near, line, server));
         let listener = TcpListener::bind((HOST, line)).await.unwrap();
+        let on = fault.clone();
         ends.spawn(async move {
             let mut circuits = JoinSet::new();
             loop {
                 let (near, _) = listener.accept().await.unwrap();
-                circuits.spawn(circuit(near, server));
+                circuits.spawn(circuit(near, server, on.clone()));
             }
         });
-        Self { ends }
+        Self { ends, fault }
+    }
+
+    /// The server gives up the channels of these PVs, and refuses every read
+    /// until [`Self::mend`].
+    pub fn lose(&self, pvs: &[&str]) {
+        let pvs = pvs.iter().map(|pv| pv.to_string()).collect();
+        self.fault.lost.send_replace(pvs);
+    }
+
+    pub fn mend(&self) {
+        self.fault.lost.send_replace(Vec::new());
+    }
+
+    /// Waits for `n` more reads to be refused.
+    pub async fn refuses(&self, n: usize) {
+        let mut refused = self.fault.refused.subscribe();
+        let to = *refused.borrow() + n;
+        refused.wait_for(|now| *now >= to).await.unwrap();
     }
 
     pub async fn cut(mut self) {
@@ -76,29 +110,87 @@ async fn searches(near: UdpSocket, line: u16, server: u16) {
     }
 }
 
-async fn circuit(near: TcpStream, server: u16) {
+/// The next message, or None at the end of the circuit.
+async fn message(from: &mut OwnedReadHalf) -> Option<(CaHeader, Vec<u8>)> {
+    let mut said = vec![0; CaHeader::SIZE];
+    from.read_exact(&mut said).await.ok()?;
+    let header = CaHeader::from_bytes(&said).unwrap();
+    assert_ne!(header.postsize, 0xffff, "an extended header");
+    said.resize(CaHeader::SIZE + usize::from(header.postsize), 0);
+    from.read_exact(&mut said[CaHeader::SIZE..]).await.ok()?;
+    Some((header, said))
+}
+
+async fn circuit(near: TcpStream, server: u16, fault: Arc<Fault>) {
     let Ok(far) = TcpStream::connect((HOST, server)).await else {
         return;
     };
     let (mut from_client, mut to_client) = near.into_split();
     let (mut from_server, mut to_server) = far.into_split();
-    let (late, mut due) = tokio::sync::mpsc::unbounded_channel();
+    let (late, mut due) = mpsc::unbounded_channel();
+    let (now, mut at_once) = mpsc::unbounded_channel();
+    let mut lost = fault.lost.subscribe();
+    let channels = Mutex::new(Vec::new());
+    let give_up = async {
+        while lost.changed().await.is_ok() {
+            let lost = lost.borrow_and_update();
+            channels.lock().unwrap().retain(|(cid, pv)| {
+                let gone = lost.contains(pv);
+                if gone {
+                    let mut header = CaHeader::new(CA_PROTO_SERVER_DISCONN);
+                    header.cid = *cid;
+                    let _ = now.send(header.to_bytes().to_vec());
+                }
+                !gone
+            });
+        }
+    };
+    let ask = async {
+        while let Some((header, said)) = message(&mut from_client).await {
+            if header.cmmd == CA_PROTO_READ_NOTIFY && !fault.lost.borrow().is_empty() {
+                let mut refusal = header;
+                refusal.postsize = 0;
+                refusal.cid = ECA_GETFAIL;
+                let _ = now.send(refusal.to_bytes().to_vec());
+                fault.refused.send_modify(|n| *n += 1);
+                continue;
+            }
+            if header.cmmd == CA_PROTO_CREATE_CHAN {
+                let pv = String::from_utf8_lossy(&said[CaHeader::SIZE..]);
+                let pv = pv.trim_end_matches('\0').to_owned();
+                channels.lock().unwrap().push((header.cid, pv));
+            }
+            if to_server.write_all(&said).await.is_err() {
+                break;
+            }
+        }
+    };
     let hear = async {
-        let mut said = vec![0; 0x10000];
-        while let Ok(n @ 1..) = from_server.read(&mut said).await {
-            let _ = late.send((Instant::now() + LAG, said[..n].to_vec()));
+        while let Some((_, said)) = message(&mut from_server).await {
+            let _ = late.send((Instant::now() + LAG, said));
         }
     };
     let tell = async {
-        while let Some((at, said)) = due.recv().await {
-            sleep_until(at).await;
+        let mut next = None;
+        loop {
+            let at = next.as_ref().map_or_else(Instant::now, |(at, _)| *at);
+            let said = tokio::select! {
+                Some(said) = at_once.recv() => said,
+                _ = sleep_until(at), if next.is_some() => next.take().unwrap().1,
+                Some(said) = due.recv(), if next.is_none() => {
+                    next = Some(said);
+                    continue;
+                }
+                else => break,
+            };
             if to_client.write_all(&said).await.is_err() {
                 break;
             }
         }
     };
     tokio::select! {
-        _ = tokio::io::copy(&mut from_client, &mut to_server) => {}
+        _ = give_up => {}
+        _ = ask => {}
         _ = hear => {}
         _ = tell => {}
     }

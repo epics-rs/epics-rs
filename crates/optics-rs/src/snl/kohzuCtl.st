@@ -251,17 +251,26 @@ assign  yStop to "{P}{M_Y}.STOP";
 short   zStop;
 assign  zStop to "{P}{M_Z}.STOP";
 
+short   thetaRests;
+assign  thetaRests to "{P}{M_THETA}.DMOV";
+
 short   thetaDmov;
 assign  thetaDmov to "{P}{M_THETA}.DMOV";
 monitor thetaDmov;
 evflag  thetaDmov_mon;
 sync    thetaDmov thetaDmov_mon;
 
+short   yRests;
+assign  yRests to "{P}{M_Y}.DMOV";
+
 short   yDmov;
 assign  yDmov to "{P}{M_Y}.DMOV";
 monitor yDmov;
 evflag  yDmov_mon;
 sync    yDmov yDmov_mon;
+
+short   zRests;
+assign  zRests to "{P}{M_Z}.DMOV";
 
 short   zDmov;
 assign  zDmov to "{P}{M_Z}.DMOV";
@@ -587,9 +596,9 @@ int willViolateLimit;
 	&& AT_REST(LS_Z, zMotCmd, zDmov))
 #define LS_CLOSED	(LS_BITS(LS_THETA, thetaHls, thetaLls) \
 	| LS_BITS(LS_Y, yHls, yLls) | LS_BITS(LS_Z, zHls, zLls))
-#define READ_MOTORS	READ_MOTOR(thetaDmov, thetaMotRdbk, thetaHls, thetaLls); \
-	READ_MOTOR(yDmov, yMotRdbk, yHls, yLls); \
-	READ_MOTOR(zDmov, zMotRdbk, zHls, zLls)
+#define READ_MOTORS	READ_MOTOR(LS_THETA, thetaRests, thetaMotRdbk, thetaHls, thetaLls); \
+	READ_MOTOR(LS_Y, yRests, yMotRdbk, yHls, yLls); \
+	READ_MOTOR(LS_Z, zRests, zMotRdbk, zHls, zLls)
 #define LS_AHEAD	((useSetMode == 0) * \
 	(LS_BITS(LS_THETA, thetaMotCmd > thetaMotRdbk, thetaMotCmd < thetaMotRdbk) \
 	| LS_BITS(LS_Y, yMotCmd > yMotRdbk, yMotCmd < yMotRdbk) \
@@ -1271,7 +1280,7 @@ state updateRdbk {
 	} state updateRdbk
 
 	/* when (thetaDmov && yDmov && zDmov) {  */  /* on linux, some motor readback monitors arrive after *Dmov */
-	when (MOTORS_DONE && delay(0.01)) {
+	when (atRest && MOTORS_DONE && delay(0.01)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:updateRdbk:*Dmov (done=%d,moving=%d)\n", kohzuDone, kohzuMoving);
 		thetaRdbk = thetaMotRdbk;
 		lambdaRdbk = D * sin(thetaRdbk/radConv);

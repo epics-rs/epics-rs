@@ -857,6 +857,26 @@ impl Scene {
         self.there_when_done(&r, moving).await;
     }
 
+    /// The puts lost, and *Dmov read 1 for the last time before the motors ran.
+    #[cfg(tokio_backend)]
+    async fn motors_that_cannot_be_read(self, ports: [u16; 2]) {
+        let line = SlowLine::lay(ports).await;
+        let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
+        self.auto(&r).await;
+        let mut moving = self.sent(&r).await;
+        let all = |r: &Rig, dmov| {
+            let mut motors = r.prog.motors.iter();
+            motors.all(|m| r.f(&format!("{m}.DMOV")) == dmov)
+        };
+        r.until("the motors run", |r| all(r, 0.0)).await;
+        line.lose(self.prog.motors);
+        r.until("the motors there", |r| all(r, 1.0)).await;
+        line.refuses(2 * self.prog.motors.len()).await;
+        assert!(moving.try_recv_event().is_err(), "{}", r.shown());
+        line.mend();
+        self.there_when_done(&r, moving).await;
+    }
+
     /// The put is complete only when what it processes is.
     async fn a_motor_that_settles(self) {
         let r = local(self.prog, &self.axes, SETTLE).await;
@@ -1524,6 +1544,10 @@ remote_cases! {
     kohzu_soft_a_line_lost_in_the_move: kohzu_soft().free(), a_line_lost_in_the_move;
     ml_mono_a_line_lost_in_the_move: ml_mono().free(), a_line_lost_in_the_move;
     hr_a_line_lost_in_the_move: hr().free(), a_line_lost_in_the_move;
+    kohzu_motors_that_cannot_be_read: kohzu().free(), motors_that_cannot_be_read;
+    kohzu_soft_motors_that_cannot_be_read: kohzu_soft().free(), motors_that_cannot_be_read;
+    ml_mono_motors_that_cannot_be_read: ml_mono().free(), motors_that_cannot_be_read;
+    hr_motors_that_cannot_be_read: hr().free(), motors_that_cannot_be_read;
 
     kohzu_a_motor_its_server_refuses: kohzu().free(), a_motor_its_server_refuses;
     kohzu_soft_a_motor_its_server_refuses: kohzu_soft().free(), a_motor_its_server_refuses;

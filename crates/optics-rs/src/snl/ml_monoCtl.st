@@ -213,17 +213,26 @@ assign  theta2MotStop to "{P}{M_THETA2}.STOP";
 short   zStop;
 assign  zStop to "{P}{M_Z}.STOP";
 
+short   thetaRests;
+assign  thetaRests to "{P}{M_THETA}.DMOV";
+
 short   thetaDmov;
 assign  thetaDmov to "{P}{M_THETA}.DMOV";
 monitor thetaDmov;
 evflag  thetaDmov_mon;
 sync    thetaDmov thetaDmov_mon;
 
+short   theta2Rests;
+assign  theta2Rests to "{P}{M_THETA2}.DMOV";
+
 short   theta2Dmov;
 assign  theta2Dmov to "{P}{M_THETA2}.DMOV";
 monitor theta2Dmov;
 evflag  theta2Dmov_mon;
 sync    theta2Dmov theta2Dmov_mon;
+
+short   zRests;
+assign  zRests to "{P}{M_Z}.DMOV";
 
 short   zDmov;
 assign  zDmov to "{P}{M_Z}.DMOV";
@@ -540,9 +549,9 @@ double temp;
 	&& AT_REST(LS_Z, zMotCmd, zDmov))
 #define LS_CLOSED	(LS_BITS(LS_THETA, thetaHls, thetaLls) \
 	| LS_BITS(LS_THETA2, theta2Hls, theta2Lls) | LS_BITS(LS_Z, zHls, zLls))
-#define READ_MOTORS	READ_MOTOR(thetaDmov, thetaMotRdbk, thetaHls, thetaLls); \
-	READ_MOTOR(theta2Dmov, theta2MotRdbk, theta2Hls, theta2Lls); \
-	READ_MOTOR(zDmov, zMotRdbk, zHls, zLls)
+#define READ_MOTORS	READ_MOTOR(LS_THETA, thetaRests, thetaMotRdbk, thetaHls, thetaLls); \
+	READ_MOTOR(LS_THETA2, theta2Rests, theta2MotRdbk, theta2Hls, theta2Lls); \
+	READ_MOTOR(LS_Z, zRests, zMotRdbk, zHls, zLls)
 #define LS_AHEAD	((useSetMode == 0) * \
 	(LS_BITS(LS_THETA, thetaMotCmd > thetaMotRdbk, thetaMotCmd < thetaMotRdbk) \
 	| LS_BITS(LS_THETA2, theta2MotCmd > theta2MotRdbk, theta2MotCmd < theta2MotRdbk) \
@@ -1147,7 +1156,7 @@ state updateRdbk {
 	} state updateRdbk
 
 	/* Readback and switch monitors may arrive after *Dmov. */
-	when (MOTORS_DONE && delay(0.01)) {
+	when (atRest && MOTORS_DONE && delay(0.01)) {
 		if (ml_monoCtlDebug) {
 			%%printf("ml_monoCtl:updateRdbk:*Dmov (done=%d,moving=%d)\n",
 			%%	ml_monoDone, ml_monoMoving);

@@ -326,7 +326,7 @@ int    v_valid;
  *           Only this is ever sent.
  */
 #define TARGET_LOST	0	/* origin or outer limit not read: no moves */
-#define TARGET_STALE	1	/* no position read since: puts wait */
+#define TARGET_STALE	1	/* killed or calibrated and not read since: puts wait */
 #define TARGET_READ	2	/* as read back */
 #define TARGET_ASKED	3	/* taken from a client, not sent */
 #define TARGET_SENT	4	/* sent, the end of the move not seen */
@@ -334,6 +334,8 @@ int    v_valid;
 #define ASKED(LOW, HIGH, CENTER, GAP)					\
   (efTest (LOW##_mon) || efTest (HIGH##_mon)				\
    || efTest (CENTER##_mon) || efTest (GAP##_mon))
+
+#define STOP_ASKED	(efTest (stop_mon) && stop)
 
 #define DROP_ALL(LOW, HIGH, CENTER, GAP) {				\
   efClear (LOW##_mon);     efClear (HIGH##_mon);			\
@@ -372,6 +374,14 @@ int    v_valid;
 #define TARGETS_READ(AXIS, LOW, HIGH, CENTER, GAP) {			\
   if (AXIS##_state != TARGET_ASKED)					\
     ENTER (AXIS, TARGET_READ, LOW, HIGH, CENTER, GAP);			\
+}
+
+/* killed or calibrated: what was read, asked or sent before is void */
+#define VOID_ORDERS(AXIS, LOW, HIGH, CENTER, GAP) {			\
+  if (AXIS##_state != TARGET_LOST) {					\
+    DROP_ALL (LOW, HIGH, CENTER, GAP);					\
+    ENTER (AXIS, TARGET_STALE, LOW, HIGH, CENTER, GAP);			\
+  }									\
 }
 
 /* Take the puts of an axis: all four targets change, or none does. */
@@ -635,8 +645,6 @@ ss xiahsc {
 
 
       PVPUT (stop, STOP_IDLE);	/* presume the motors are stopped */
-      epicsThreadSleep(.02);	/* allow the command to process */
-      efClear (stop_mon);
 
       h_silent = v_silent = 0;
       DROP_ALL (l, r, h0, width);
@@ -677,15 +685,20 @@ ss xiahsc {
     /* user can re-initialize this program */
     when (init) { init_delay = 1; PVPUT (init, 1); } state init
 
-    when (efTest (stop_mon) && stop) { 
+    when (STOP_ASKED) { 
       /*
        * user can stop the motors
        */
+      /* back at once: only a change of stop is seen, and each counts */
+      efClear (stop_mon);
+      PVPUT (stop, STOP_IDLE);
+      /* nothing asked before the stop is sent after it */
+      VOID_ORDERS (h, l, r, h0, width);
+      VOID_ORDERS (v, b, t, v0, height);
       /* What if the record is still processing? 
          Not likely in this version.*/
       WRITE_HSC(TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT)  
       epicsThreadSleep(.1); /* wait for it to happen */
-      efClear (stop_mon);
       PVPUT(locate, 1);  /* update the positions from the controller */
     } state idle
 
@@ -715,7 +728,6 @@ ss xiahsc {
           pos_ag = r_set;  pos_bg = l_set;
         }
         strcpy (word1, hID);		/* horizontal axis */
-        ENTER (h, TARGET_SENT, l, r, h0, width);
 	/*
 	 * convert to raw (motor) coordinates
 	 */
@@ -735,16 +747,21 @@ ss xiahsc {
           pos_ag = b_set;  pos_bg = t_set;
         }
         strcpy (word1, vID);		/* vertical axis */
-        ENTER (v, TARGET_SENT, b, t, v0, height);
 	/*
 	 * convert to raw (motor) coordinates
 	 */
         pos_a = DIAL_TO_RAW (pos_ag, vOrigin);
         pos_b = DIAL_TO_RAW (pos_bg, vOrigin);
       }
-      sprintf (scratch, "M %d %d", pos_a, pos_b);
-      WRITE_HSC(TMOD_WRITE, word1, scratch);
-      epicsThreadSleep(.1); /* wait for move to begin */
+      if (!STOP_ASKED) {
+        sprintf (scratch, "M %d %d", pos_a, pos_b);
+        WRITE_HSC(TMOD_WRITE, word1, scratch);
+        if (h_state == TARGET_ASKED)
+          ENTER (h, TARGET_SENT, l, r, h0, width);
+        if (v_state == TARGET_ASKED)
+          ENTER (v, TARGET_SENT, b, t, v0, height);
+        epicsThreadSleep(.1); /* wait for move to begin */
+      }
       PVPUT (locate, 1);		/* expect a readback */
     } state idle
 
@@ -768,6 +785,9 @@ ss xiahsc {
        * ASSUME the user has closed the slits down
        * all the way.
        */
+      /* what was asked before is in the old coordinates */
+      VOID_ORDERS (h, l, r, h0, width);
+      VOID_ORDERS (v, b, t, v0, height);
       WRITE_HSC(TMOD_WRITE, "ALL", HSC1_CALIBRATE_IMMEDIATE)  
       epicsThreadSleep(.1);  /* wait for it to happen */
       PVPUT (calibrate, CALIBRATE_DONE);	/* OK, we're done here */

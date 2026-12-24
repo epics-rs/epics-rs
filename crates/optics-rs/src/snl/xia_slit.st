@@ -609,7 +609,7 @@ string  hsc_response;
  *   x_old    as read back
  */
 #define TARGET_LOST     (0)     /* origin or outer limit not read: no moves */
-#define TARGET_STALE    (1)     /* stopped and not read since: puts wait */
+#define TARGET_STALE    (1)     /* stopped or calibrated and not read since: puts wait */
 #define TARGET_READ     (2)     /* as read back */
 #define TARGET_ASKED    (3)     /* taken from a client, not sent */
 #define TARGET_SENT     (4)     /* sent, the end of the move not seen */
@@ -617,6 +617,8 @@ string  hsc_response;
 #define ASKED(LOW,HIGH,CENTER,GAP)                          \
     (efTest(LOW##_event_mon) || efTest(HIGH##_event_mon)    \
      || efTest(CENTER##_event_mon) || efTest(GAP##_event_mon))
+
+#define STOP_ASKED      (efTest(stop_mon) && stop)
 
 #define DROP_ALL(LOW,HIGH,CENTER,GAP)   \
 {                                       \
@@ -671,6 +673,15 @@ string  hsc_response;
     REPORT_COMM_ERROR("communications error");          \
     ENTER(AXIS,TARGET_LOST,LOW,HIGH,CENTER,GAP);        \
 }
+/* killed or calibrated: what was read, asked or sent before is void */
+#define VOID_ORDERS(AXIS,LOW,HIGH,CENTER,GAP)       \
+{                                                   \
+    if (AXIS##_state != TARGET_LOST)                \
+    {                                               \
+        DROP_ALL(LOW,HIGH,CENTER,GAP);              \
+        ENTER(AXIS,TARGET_STALE,LOW,HIGH,CENTER,GAP);\
+    }                                               \
+}
 /* A position was read: it is the target, unless one waits to be sent or is
 ** still on its way. */
 #define TARGETS_READ(AXIS,LOW,HIGH,CENTER,GAP)              \
@@ -717,6 +728,18 @@ string  hsc_response;
     DROP_ALL(LOW,HIGH,CENTER,GAP);                                          \
     SHOW_ALL(LOW,HIGH,CENTER,GAP);                                          \
     if (AXIS##_state != TARGET_ASKED) PVPUT(AXIS##_BusyOff, 0);             \
+}
+/* send pos_ag and pos_bg in raw (motor) coordinates, unless a stop came */
+#define SEND_MOVE(AXIS,ID,ORIGIN,LOW,HIGH,CENTER,GAP)   \
+{                                                       \
+    if (!STOP_ASKED)                                    \
+    {                                                   \
+        pos_a = DIAL_TO_RAW(pos_ag, ORIGIN);            \
+        pos_b = DIAL_TO_RAW(pos_bg, ORIGIN);            \
+        sprintf(scratch, "M %d %d", pos_a, pos_b);      \
+        WRITE_HSC(TMOD_WRITE, ID, scratch);             \
+        ENTER(AXIS,TARGET_SENT,LOW,HIGH,CENTER,GAP);    \
+    }                                                   \
 }
 /* Read the outer limit and the origin of an axis. Without them neither its
 ** position nor its limits are known. */
@@ -918,8 +941,6 @@ ss xiahsc {
       efClear (s_ainp_mon);	/* watch serial record process */
 
       PVPUT(stop, STOP_IDLE);	/* presume the motors are stopped */
-      epicsThreadSleep(.02);	/* allow the command to process */
-      efClear (stop_mon);
 
       h_silent = v_silent = 0;
       DROP_ALL(l, r, h0, width);
@@ -996,12 +1017,17 @@ ss xiahsc {
     /*
      * user can stop the motors
      */
-    when (efTest (stop_mon) && stop) { 
+    when (STOP_ASKED) { 
+      /* back at once: only a change of stop is seen, and each counts */
+      efClear (stop_mon);
+      PVPUT(stop, STOP_IDLE);
+      /* nothing asked before the stop is sent after it */
+      VOID_ORDERS(h, l, r, h0, width);
+      VOID_ORDERS(v, b, t, v0, height);
       WRITE_HSC (TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);
       epicsThreadSleep(.1);
-      efClear (stop_mon);
-      if (h_state == TARGET_SENT) ENTER(h, TARGET_STALE, l, r, h0, width);
-      if (v_state == TARGET_SENT) ENTER(v, TARGET_STALE, b, t, v0, height);
+      ainp_fifo_read = ainp_fifo_write = 0;	/* positions before the stop */
+      PVPUT(locate, 1);
     } state idle
 
     /*
@@ -1038,12 +1064,7 @@ ss xiahsc {
           INPUT_TO_FIFO();
         }
       }
-      pos_a = DIAL_TO_RAW (pos_ag, hOrigin);	/* convert to raw (motor) coordinates */
-      pos_b = DIAL_TO_RAW (pos_bg, hOrigin);	/* convert to raw (motor) coordinates */
-      sprintf (scratch, "M %d %d", pos_a, pos_b);
-      DEBUG_PRINT(2,"H target: writing to motor");
-      WRITE_HSC(TMOD_WRITE, hID, scratch);
-      ENTER(h, TARGET_SENT, l, r, h0, width);
+      SEND_MOVE(h, hID, hOrigin, l, r, h0, width);
     } state idle
 
     when (v_state == TARGET_ASKED) {
@@ -1068,11 +1089,7 @@ ss xiahsc {
           INPUT_TO_FIFO();
         }
       }
-      pos_a = DIAL_TO_RAW (pos_ag, vOrigin);	/* convert to raw (motor) coordinates */
-      pos_b = DIAL_TO_RAW (pos_bg, vOrigin);	/* convert to raw (motor) coordinates */
-      sprintf (scratch, "M %d %d", pos_a, pos_b);
-      WRITE_HSC(TMOD_WRITE, vID, scratch);
-      ENTER(v, TARGET_SENT, b, t, v0, height);
+      SEND_MOVE(v, vID, vOrigin, b, t, v0, height);
     } state idle
 
     /*
@@ -1110,8 +1127,12 @@ ss xiahsc {
        * ASSUME the user has closed the slits down
        * all the way.
        */
+      /* what was asked before is in the old coordinates */
+      VOID_ORDERS(h, l, r, h0, width);
+      VOID_ORDERS(v, b, t, v0, height);
       WRITE_HSC(TMOD_WRITE, "ALL", HSC1_CALIBRATE_IMMEDIATE)  
       epicsThreadSleep(.1);		/* wait for record to process */
+      ainp_fifo_read = ainp_fifo_write = 0;
       PVPUT(calibrate, CALIBRATE_DONE);	/* OK, we're done here */
       PVPUT(locate, 1);	/* update with new controller positions */
     } state idle
@@ -1139,14 +1160,6 @@ ss xiahsc {
     when (h_silent >= COMM_ERROR_LOCATES || v_silent >= COMM_ERROR_LOCATES) {
       if (h_silent >= COMM_ERROR_LOCATES) LOSE(h, hBusy, l, r, h0, width);
       if (v_silent >= COMM_ERROR_LOCATES) LOSE(v, vBusy, b, t, v0, height);
-    } state idle
-
-    /*
-     * signal that the KILL command has finished
-     */
-    when (stop && h_state != TARGET_STALE && v_state != TARGET_STALE) { 
-      PVPUT(stop, STOP_IDLE);
-      efClear (stop_mon);
     } state idle
 
     /*

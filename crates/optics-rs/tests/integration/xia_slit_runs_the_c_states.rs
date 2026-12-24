@@ -970,6 +970,11 @@ async fn v_at(rig: &Rig, b: f64, t: f64) {
     .await;
 }
 
+async fn ms(ms: u64) {
+    // not-a-wait: how long a client waits between two puts
+    task::sleep(Duration::from_millis(ms)).await;
+}
+
 /// A controller that is off at boot gives no origin and no limits. They are
 /// read once it answers, before its positions are shown and before a move.
 #[epics_base_rs::epics_test]
@@ -1083,6 +1088,54 @@ async fn a_refused_center_leaves_both_blades() {
     v_at(&rig, 0.0, 1.0).await;
     let n = BOOT_SEEN.len();
     assert_eq!(orders(&rig, n), ["!H-1 M 1400 1600", "!V-1 M 800 400"]);
+}
+
+/// A stop is the last word on the targets put before it, whether they are
+/// taken, sent or neither when it comes.
+#[epics_base_rs::epics_test]
+async fn nothing_put_before_a_stop_is_sent_after_it() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    for gap in [0, 1, 2, 5, 10, 25, 100] {
+        let n = rig.hsc.seen().len();
+        put_hsc(&rig, "l", "1.5").await;
+        put_hsc(&rig, "t", "1").await;
+        ms(gap).await;
+        put_hsc(&rig, "stop", "1").await;
+        assert!(eventually(|| rig.hsc.seen()[n..].contains(&"!ALL K".into())).await);
+        epics_base_rs::stderr_println!("{gap} ms");
+        let l = f64::from(rig.hsc.module("H-1").a - 800) / 400.0;
+        let t = f64::from(rig.hsc.module("V-1").a - 400) / 400.0;
+        h_at(&rig, l, 2.0).await;
+        v_at(&rig, 0.0, t).await;
+        quiet().await;
+        put_hsc(&rig, "l", "1").await;
+        h_at(&rig, 1.0, 2.0).await;
+        quiet().await;
+        put_hsc(&rig, "t", "0").await;
+        v_at(&rig, 0.0, 0.0).await;
+        let orders = orders(&rig, n);
+        let (_, after) = orders.split_at(orders.iter().position(|o| o == "!ALL K").unwrap());
+        assert!(!after.contains(&"!H-1 M 1400 1600".into()), "{after:?}");
+        assert!(!after.contains(&"!V-1 M 800 400".into()), "{after:?}");
+    }
+}
+
+#[epics_base_rs::epics_test]
+async fn each_stop_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    let n = rig.hsc.seen().len();
+    for stops in 1..=3 {
+        put_hsc(&rig, "stop", "1").await;
+        assert!(eventually(|| orders(&rig, n).len() >= stops).await);
+        assert_eq!(orders(&rig, n), vec!["!ALL K"; stops]);
+        settled(&rig, &[("stop", 0.0)]).await;
+    }
 }
 
 /// A stop leaves the axis short of its target, which then is where it is.

@@ -562,14 +562,14 @@ async fn an_axis_without_its_origin_waits_for_it() {
 }
 
 #[epics_base_rs::epics_test]
-async fn stop_kills_every_axis_and_stays_set() {
+async fn stop_kills_every_axis() {
     if rig::rerun() {
         return;
     }
     let rig = boot(|_| {}).await;
     put_hsc(&rig, "stop", "1").await;
     sent_only(&rig, &["!ALL K", "!H-1 P", "!V-1 P"]).await;
-    assert_eq!(v(&rig, "stop"), 1.0);
+    assert_eq!(v(&rig, "stop"), 0.0);
 }
 
 /// `0 I` sets both motors of every module to their origin.
@@ -757,6 +757,11 @@ fn orders(rig: &Rig, from: usize) -> Vec<String> {
     seen[from..].iter().filter(of_a_move).cloned().collect()
 }
 
+async fn ms(ms: u64) {
+    // not-a-wait: how long a client waits between two puts
+    task::sleep(Duration::from_millis(ms)).await;
+}
+
 /// A refused target puts all four of its axis back: the other blade of a
 /// refused center does not go along with the next move.
 #[epics_base_rs::epics_test]
@@ -781,6 +786,55 @@ async fn a_refused_center_leaves_both_blades() {
     said(&rig, "no error").await;
     let n = BOOT_SEEN.len();
     assert_eq!(orders(&rig, n), ["!H-1 M 1400 1600", "!V-1 M 800 400"]);
+}
+
+/// A stop is the last word on the targets put before it, whether they are
+/// taken, sent or neither when it comes.
+#[epics_base_rs::epics_test]
+async fn nothing_put_before_a_stop_is_sent_after_it() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    for gap in [0, 1, 2, 5, 10, 25, 100, 250] {
+        let n = rig.hsc.seen().len();
+        put_hsc(&rig, "l", "1.5").await;
+        put_hsc(&rig, "t", "1").await;
+        ms(gap).await;
+        put_hsc(&rig, "stop", "1").await;
+        assert!(eventually(|| rig.hsc.seen()[n..].contains(&"!ALL K".into())).await);
+        epics_base_rs::stderr_println!("{gap} ms");
+        let l = f64::from(rig.hsc.module("H-1").a - 800) / 400.0;
+        let t = f64::from(rig.hsc.module("V-1").a - 400) / 400.0;
+        h_axis(&rig, l, 2.0).await;
+        v_axis(&rig, 0.0, t).await;
+        quiet().await;
+        put_hsc(&rig, "l", "1").await;
+        h_axis(&rig, 1.0, 2.0).await;
+        quiet().await;
+        put_hsc(&rig, "t", "0").await;
+        v_axis(&rig, 0.0, 0.0).await;
+        let orders = orders(&rig, n);
+        let (_, after) = orders.split_at(orders.iter().position(|o| o == "!ALL K").unwrap());
+        assert!(!after.contains(&"!H-1 M 1400 1600".into()), "{after:?}");
+        assert!(!after.contains(&"!V-1 M 800 400".into()), "{after:?}");
+    }
+}
+
+/// Only a change of `stop` is seen, so it is back at 0 for the next one.
+#[epics_base_rs::epics_test]
+async fn each_stop_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    let n = rig.hsc.seen().len();
+    for stops in 1..=3 {
+        put_hsc(&rig, "stop", "1").await;
+        assert!(eventually(|| orders(&rig, n).len() >= stops).await);
+        assert_eq!(orders(&rig, n), vec!["!ALL K"; stops]);
+        settled(&rig, &[("stop", 0.0)]).await;
+    }
 }
 
 /// An axis that answers no position is given up after three locates, and

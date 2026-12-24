@@ -1954,7 +1954,8 @@ mod with_a_save_under_way {
         for wait in waits {
             assert!(
                 wait.starts_with("exit: still waiting for save file '")
-                    && wait.ends_with("/x.sav' to close"),
+                    && wait.contains("/x.sav' to close; ")
+                    && wait.ends_with("SIGINT or SIGTERM ends the process at once"),
                 "{printed:?}"
             );
         }
@@ -2757,7 +2758,7 @@ mod while_the_run_is_held {
     use super::once_the_run_has_gone::{
         BOTH, GONE, HOW, Lines, caught, gone, has_gone, how, once, saves_then_exits, server,
     };
-    use super::with_a_write_open::{a_line_comes_in, child};
+    use super::with_a_write_open::{a_line_comes_in, child, child_on};
     use super::*;
 
     use std::future::{pending, ready};
@@ -2771,6 +2772,7 @@ mod while_the_run_is_held {
 
     const HELD: &str = "ca-signal-exit: the run is held";
     const IN_ITS_DRAIN: &str = "in its drain";
+    const BESIDE_A_CALL: &str = "its only worker in a call";
 
     /// Poll `run` until `then`, and hold it from there on, during what `begin`
     /// begins.
@@ -2830,6 +2832,18 @@ mod while_the_run_is_held {
                 };
                 hold(waits, ready(()), pending).await
             }
+            BESIDE_A_CALL => {
+                let server = server().await;
+                tokio::spawn(async move { server.run().await });
+                caught().await;
+                tokio::spawn(async {
+                    println!("{HELD}");
+                    loop {
+                        std::thread::park();
+                    }
+                });
+                pending().await
+            }
             "an IOC's" => {
                 let ioc = IocApplication::new().port(0);
                 let ended = ioc.run(|config| async move {
@@ -2857,11 +2871,13 @@ mod while_the_run_is_held {
     #[test]
     fn a_signal_ends_the_process_once() {
         if own_process::is_child() {
-            child(async { holds(&how()).await });
+            let workers = if how() == BESIDE_A_CALL { 1 } else { 2 };
+            child_on(workers, async { holds(&how()).await });
         }
         std::thread::scope(|all| {
             for (how, drain, signals) in [
                 ("", None, &BOTH[..]),
+                (BESIDE_A_CALL, None, &BOTH),
                 ("", Some("1"), &BOTH),
                 ("told itself", None, &BOTH),
                 ("another after it", None, &BOTH),

@@ -1208,7 +1208,9 @@ where
 {
     match RuntimeHandle::try_current() {
         Ok(current) => current.spawn_blocking(f),
-        Err(_) => blocking_runtime().spawn_blocking(f),
+        Err(_) => own_runtime()
+            .expect("the blocking-work runtime starts")
+            .spawn_blocking(f),
     }
 }
 
@@ -1233,16 +1235,23 @@ pub fn ioc_runtime_builder() -> tokio::runtime::Builder {
 /// The runtime [`spawn_blocking`] uses from a thread with none entered, never
 /// one another owner can drop: tokio cancels the jobs still queued on a
 /// runtime when it is dropped, and the thread that queued them outlives it.
+///
+/// Its one worker is for what has to run while every worker of the program's
+/// runtime is in a call, and with them its I/O and time drivers. No task on it
+/// may block. Fails while the process has no descriptor for it.
 #[cfg(tokio_backend)]
-fn blocking_runtime() -> &'static tokio::runtime::Runtime {
-    static OWN: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-    OWN.get_or_init(|| {
-        ioc_runtime_builder()
-            .worker_threads(1)
-            .thread_name("blockingRt")
-            .build()
-            .expect("the blocking-work runtime starts")
-    })
+pub fn own_runtime() -> std::io::Result<&'static tokio::runtime::Runtime> {
+    use tokio::runtime::Runtime;
+    static OWN: std::sync::Mutex<Option<&'static Runtime>> = std::sync::Mutex::new(None);
+    let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(own) = *own {
+        return Ok(own);
+    }
+    let built = ioc_runtime_builder()
+        .worker_threads(1)
+        .thread_name("blockingRt")
+        .build()?;
+    Ok(own.insert(Box::leak(Box::new(built))))
 }
 
 /// RTEMS: the process-global [`offload::BLOCKING`] pool, which needs no

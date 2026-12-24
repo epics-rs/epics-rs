@@ -115,6 +115,7 @@ fn each_port_after_it_has_its_own_time() {
     );
     let waited: Vec<_> = (stderr.lines())
         .filter(|l| l.contains("waiting for port") && !left.contains(l))
+        .map(|l| l.split("; ").next().unwrap())
         .collect();
     assert_eq!(
         waited,

@@ -53,6 +53,7 @@ use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use crate::runtime::background::facility::run_isolated;
+use crate::runtime::sync::Notify;
 use crate::runtime::time::deadline_after;
 
 /// The thread that ends the process.
@@ -150,6 +151,9 @@ static EXITS: Mutex<Exits> = Mutex::new(Exits {
 /// Not [`WayOut::Not`]. Written under the lock only.
 static BEGUN: AtomicBool = AtomicBool::new(false);
 
+/// Notified when the way out gets under way.
+static BEGINS: Notify = Notify::const_new();
+
 /// Something left [`Exits::running`] or [`Exits::closing`], or the way out is
 /// not [`WayOut::Over`] any more.
 static RAN: Condvar = Condvar::new();
@@ -187,24 +191,43 @@ pub const CALL_LIMIT: Duration = Duration::from_secs(10);
 /// What a wait has when those before it have used [`CALL_LIMIT`] up.
 const LEAST: Duration = Duration::from_secs(1);
 
-/// The way out begins, unless it has.
+/// The way out begins, unless it has, or goes on after the callbacks.
 pub fn begin() {
     let this = thread::current().id();
     let mut exits = exits();
-    match exits.way_out {
-        WayOut::Not => {}
+    let at = match exits.way_out {
+        WayOut::Not => Instant::now(),
+        WayOut::Ran(at) => at,
         // `main` is over, and what called it goes on.
-        WayOut::Over { by, .. } if by == this => {}
-        _ => return,
-    }
-    exits.way_out = WayOut::Began(Instant::now());
+        WayOut::Over { by, .. } if by == this => Instant::now(),
+        WayOut::Began(_) | WayOut::Over { .. } => return,
+    };
+    exits.way_out = WayOut::Began(at);
     BEGUN.store(true, Ordering::Relaxed);
+    BEGINS.notify_waiters();
     RAN.notify_all();
 }
 
 /// Whether the way out has begun.
 pub fn begun() -> bool {
     BEGUN.load(Ordering::Relaxed)
+}
+
+/// Whether the process is on its way out now: not once the callbacks have run
+/// and `main` goes on.
+pub fn under_way() -> bool {
+    matches!(exits().way_out, WayOut::Began(_) | WayOut::Over { .. })
+}
+
+/// Returns once [`under_way`].
+pub async fn gets_under_way() {
+    loop {
+        let begins = BEGINS.notified();
+        if under_way() {
+            return;
+        }
+        begins.await;
+    }
 }
 
 /// Closes what must not be left half closed: a driver, data files, the files
@@ -275,8 +298,16 @@ fn say_closing(which: impl Fn(&Closes) -> bool) -> bool {
         .map(|c| c.what.clone())
         .collect();
     drop(exits);
+    // The first is caught where a tokio runtime can: base's `shutdown_signal`.
+    let at_once = if cfg!(all(unix, tokio_backend)) {
+        "; a second SIGINT or SIGTERM ends the process at once"
+    } else if cfg!(all(unix, not(epics_embedded_target))) {
+        "; SIGINT or SIGTERM ends the process at once"
+    } else {
+        ""
+    };
     for what in &closing {
-        crate::stderr_println!("exit: still waiting for {what} to close");
+        crate::stderr_println!("exit: still waiting for {what} to close{at_once}");
     }
     !closing.is_empty()
 }
@@ -536,8 +567,8 @@ pub fn exit(status: i32) -> ! {
 ///
 /// It cuts no exit callback short. Those another thread runs through
 /// [`call_at_exits`] are waited for, however long they take. While another
-/// thread ends the process this only never returns: a further signal asks for
-/// nothing that is not under way.
+/// thread ends the process this only never returns. Who catches the signal
+/// gives it its default action back for the next one, which cuts everything.
 #[cfg(unix)]
 pub fn exit_by_signal(signo: i32) -> ! {
     let this = thread::current().id();

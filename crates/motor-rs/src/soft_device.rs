@@ -10,7 +10,7 @@ use std::time::Duration;
 use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
 use epics_base_rs::runtime::interrupt_accept::{EdgeDone, InterruptGate};
-use epics_base_rs::runtime::task::{CallbackPriority, request_cell};
+use epics_base_rs::runtime::task::CallbackPriority;
 use epics_base_rs::server::database::{AsyncDbHandle, DeviceDoneSource, HeldInstance, RecordBand};
 use epics_base_rs::server::device_support::{
     DeviceInitOutcome, DevicePost, DeviceSupport, IoIntrAction, WriteStart,
@@ -81,9 +81,14 @@ impl CallbackBody for Callbacks {
 }
 
 fn request(callbacks: &Weak<CallbackCell<Callbacks>>, event: Event) {
-    if let Some(callbacks) = callbacks.upgrade() {
-        lock(&callbacks.body().inbox).push_back(event);
-        let _ = request_cell(CallbackPriority::Medium, &callbacks);
+    let Some(callbacks) = callbacks.upgrade() else {
+        return;
+    };
+    let body = callbacks.body();
+    if body.db.admits_callback_request() {
+        lock(&body.inbox).push_back(event);
+        body.db
+            .request_callback(CallbackPriority::Medium, &callbacks);
     }
 }
 

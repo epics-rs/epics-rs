@@ -5,7 +5,10 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
+use epics_base_rs::runtime::task::{CallbackPriority, request_cell};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
@@ -232,4 +235,39 @@ async fn a_readback_of_a_disabled_motor_is_kept() {
     reach(&db, "S:m.DMOV", 1.0).await;
     assert_eq!(read(&db, "S:m.RBV"), 7.0);
     assert_eq!(read(&db, "S:m.RMP"), 700.0);
+}
+
+struct Ran(AtomicBool);
+
+impl CallbackBody for Ran {
+    fn run(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Everything requested on the medium band before this has run.
+async fn medium_band_drained() {
+    let ran = CallbackCell::new(Ran(AtomicBool::new(false)));
+    request_cell(CallbackPriority::Medium, &ran).unwrap();
+    assert!(wait_until(|| ran.body().0.load(Ordering::Acquire)).await);
+}
+
+/// C's `scanStop` takes `interruptAccept` back, without which devSoft drops
+/// what its links say: the end of a move starts no retry.
+#[epics_base_rs::epics_test]
+async fn an_end_after_the_scan_stopped_moves_nothing() {
+    let db = at_the_readback(r#"field(RTRY, "3") field(RDBD, "0.05")"#).await;
+    put(&db, "S:m", 5.0).await;
+    reach(&db, "S:pos", 5.0).await;
+    put(&db, "S:done", 0.0).await;
+    assert!(wait_until(|| !axis_done(&db)).await);
+    put(&db, "S:fb", 4.0).await;
+    reach(&db, "S:m.RBV", 4.0).await;
+    put(&db, "S:pos", 77.0).await;
+    db.scan_control().stop();
+    put(&db, "S:done", 1.0).await;
+    for _ in 0..3 {
+        medium_band_drained().await;
+    }
+    assert_eq!(read(&db, "S:pos"), 77.0);
 }

@@ -459,6 +459,7 @@ impl Place {
         commands: Option<mpsc::UnboundedReceiver<ToAxis>>,
         records: AxisSubscribers,
     ) -> Self {
+        records.call_back_on(&controller.callbacks);
         Self(Arc::new(PlaceState {
             requests: controller.requests.clone(),
             inlet: Mutex::new(Inlet {
@@ -649,6 +650,7 @@ pub(crate) struct SharedControllerPoll {
     /// [`MotorPollLoop::start`] has given the poller its thread, which runs
     /// what is queued with no harness to drive it.
     serving: Arc<std::sync::atomic::AtomicBool>,
+    callbacks: CallbackThread,
 }
 
 /// A controller's [`FirstPollPending`]s, each one listed in the process's.
@@ -2395,7 +2397,14 @@ impl MotorPollLoop {
                 let _ = io_intr.try_send(());
             }
         }
+        self.run_callbacks();
         self.next_pass(moving);
+    }
+
+    fn run_callbacks(&self) {
+        for place in self.axes.iter().flat_map(|axis| &axis.places) {
+            place.0.records.run_callbacks();
+        }
     }
 
     /// Run the requests queued so far on the calling thread: for a harness
@@ -2416,6 +2425,7 @@ impl MotorPollLoop {
             for io_intr in self.axes.iter_mut().flat_map(|axis| axis.pulses.drain(..)) {
                 let _ = io_intr.try_send(());
             }
+            self.run_callbacks();
             if ended {
                 return;
             }
@@ -2609,6 +2619,9 @@ impl MotorPollLoop {
         let startup = (!self.is_motor_task()).then(|| self.controller_poll.first_poll_pending());
         let (done_tx, done_rx) = oneshot::channel::<()>();
         let serving = self.controller_poll.serving.clone();
+        if let Err(e) = self.controller_poll.callbacks.start() {
+            thread_create_refused(&e);
+        }
         // C startPoller (asynMotorController.cpp:572-575).
         let spawned = spawn_dedicated_thread(
             "motorPoller".into(),

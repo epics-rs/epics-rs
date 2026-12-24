@@ -994,6 +994,11 @@ fn spawn_asg_inp_watcher(db: &std::sync::Arc<crate::server::database::PvDatabase
                         };
                         watch.deliver(&db, cfg, posted);
                         notify_asg_field_changed();
+                        drop(db);
+                        // An input that never stops posting takes turns with
+                        // the band's callbacks: `asCaTask` is not on their
+                        // thread.
+                        crate::runtime::task::requeue_background().await;
                     }
                 }
             }
@@ -1302,7 +1307,7 @@ impl InpWatch {
             return false;
         }
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        for post in queued_asg_inp(&self.user, &mut cx) {
+        for post in queued_asg_inp(&self.user, &mut cx, usize::MAX) {
             match take_inp_event(&mut self.targets, db, post) {
                 Some((ix, event)) if fresh[ix] => first[ix] = Some(event),
                 Some((ix, event)) => deliver_inp_event(config, &self.targets[ix].inputs, event),
@@ -1392,13 +1397,13 @@ fn report_asg_inp_refused(config: &AccessSecurityConfig, name: &str, channel: &D
     ));
 }
 
-/// Resolve once any watched link has posted, with every queued post in post
-/// order, so one wake covers a burst.
+/// Resolve once any watched link has posted, with the queued posts in post
+/// order, so one wake covers a burst; at most a full event queue of them.
 async fn drain_any_asg_inp(
     user: &crate::server::event_queue::EventUser,
 ) -> Vec<crate::server::event_queue::CircuitEvent> {
     std::future::poll_fn(|cx| {
-        let posted = queued_asg_inp(user, cx);
+        let posted = queued_asg_inp(user, cx, crate::server::event_queue::event_que_size());
         if posted.is_empty() {
             std::task::Poll::Pending
         } else {
@@ -1425,13 +1430,16 @@ async fn run_searches(targets: &mut [InpTarget]) -> std::convert::Infallible {
     .await
 }
 
-/// Every queued post, in post order.
+/// The queued posts in post order, at most `most` of them.
 fn queued_asg_inp(
     user: &crate::server::event_queue::EventUser,
     cx: &mut std::task::Context<'_>,
+    most: usize,
 ) -> Vec<crate::server::event_queue::CircuitEvent> {
     let mut posted = Vec::new();
-    while let std::task::Poll::Ready(event) = user.poll_next(cx) {
+    while posted.len() < most
+        && let std::task::Poll::Ready(event) = user.poll_next(cx)
+    {
         posted.push(event);
     }
     posted
@@ -7970,6 +7978,50 @@ mod as_ca_task_tests {
         }
     }
 
+    /// `asCaTask` is a thread of its own, so inputs that keep posting take
+    /// turns with the band: a callback behind the watcher finds one event
+    /// queue of the posts delivered, not all of them.
+    #[epics_macros_rs::epics_test]
+    async fn a_turn_delivers_one_event_queue_of_the_posts_waiting() {
+        use crate::runtime::task::{CallbackPriority, spawn_background};
+        let turn = crate::server::event_queue::event_que_size();
+        let inputs = turn + 50;
+        let db = Arc::new(PvDatabase::new());
+        let mut acf = String::new();
+        for i in 0..inputs {
+            db.add_record(&format!("rv{i}"), Box::new(AiRecord::new(0.0)))
+                .await
+                .unwrap();
+            acf += &format!("ASG(G{i}) {{ INPA(rv{i}) RULE(1,READ) }}\n");
+        }
+        let cell = serve_acf(&db, Some(parse_acf(&acf).unwrap()));
+        cell.wait_served();
+        let delivered = || {
+            let cfg = cell.load_full().unwrap();
+            spawn_background(CallbackPriority::Medium, async move {
+                let states = cfg.asg.values().map(|group| group.state());
+                states.filter(|state| state.value(0) == 1.0).count()
+            })
+        };
+
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        drop(spawn_background(CallbackPriority::Medium, async move {
+            started_tx.send(()).unwrap();
+            let _ = held.recv();
+        }));
+        started.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        for i in 0..inputs {
+            db.put_record_field_from_ca(&format!("rv{i}"), "VAL", EpicsValue::Double(1.0))
+                .await
+                .unwrap();
+        }
+        let behind = delivered();
+        drop(release);
+        assert_eq!(behind.await.unwrap(), turn);
+        assert_eq!(delivered().await.unwrap(), inputs);
+    }
+
     /// `read_acf` awaited from cbMedium leaves cbMedium free while the file is
     /// read: the fifo's writer waits for a second cbMedium future, which a read
     /// on the band never lets run. Under tokio the seam it replaced panicked
@@ -8331,7 +8383,7 @@ mod as_ca_task_tests {
             .unwrap();
         assert!(!watch.attach(&db, &cfg).await);
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        assert_ne!(queued_asg_inp(&watch.user, &mut cx).len(), 0);
+        assert_ne!(queued_asg_inp(&watch.user, &mut cx, usize::MAX).len(), 0);
     }
 
     type Monitor = Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>;

@@ -1,14 +1,19 @@
 //! C arms a readback, runs its pass and reconciles under one `dbScanLock`
 //! (devAsynInt32.c:627-645): no other pass of the record runs between the arm
-//! and the readback pass it armed.
+//! and the readback pass it armed. A breakpoint gives the lock up, so a stopped
+//! pass is armed as it goes on.
 
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use epics_base_rs::error::CaResult;
+use epics_base_rs::runtime::task::{BlockingBridge, sleep};
+use epics_base_rs::runtime::time::deadline_from_now;
 use epics_base_rs::server::database::{ProcStack, PvDatabase};
 use epics_base_rs::server::device_support::{DeviceReadOutcome, DeviceSupport, DeviceUdf};
+use epics_base_rs::server::iocsh::IocShell;
+use epics_base_rs::server::iocsh::registry::CommandOutcome;
 use epics_base_rs::server::record::Record;
 use epics_base_rs::server::records::longout::LongoutRecord;
 use epics_base_rs::types::EpicsValue;
@@ -80,4 +85,68 @@ async fn a_put_waiting_on_an_armed_readback_runs_after_its_pass() {
         .unwrap();
     putter.join().unwrap();
     assert_eq!(*log.lock().unwrap(), ["arm", "readback", "put"]);
+}
+
+/// Logs each arm, write and reconcile.
+struct Armed(Arc<Mutex<Vec<&'static str>>>);
+
+impl DeviceSupport for Armed {
+    fn dtyp(&self) -> &str {
+        "MockDev"
+    }
+    fn arm_readback_callback(&mut self) -> DeviceUdf {
+        self.0.lock().unwrap().push("arm");
+        DeviceUdf::Defined
+    }
+    fn write(&mut self, _record: &mut dyn Record) -> CaResult<()> {
+        self.0.lock().unwrap().push("write");
+        Ok(())
+    }
+    fn reconcile_readback_callback(&mut self) {
+        self.0.lock().unwrap().push("end");
+    }
+}
+
+fn shell(db: &Arc<PvDatabase>, line: &'static str) -> bool {
+    let (db, bridge) = (db.clone(), BlockingBridge::capture());
+    let shell = std::thread::spawn(move || IocShell::new(db, bridge).execute_line(line));
+    matches!(shell.join().unwrap(), Ok(CommandOutcome::Continue))
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = deadline_from_now(fact_budget::FACT_BUDGET);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        sleep(Duration::from_millis(2)).await;
+    }
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_pass_stopped_at_a_breakpoint_is_armed_as_it_goes_on() {
+    let db = Arc::new(PvDatabase::new());
+    db.add_record("LO", Box::new(LongoutRecord::new(0)))
+        .await
+        .unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    {
+        let rec = db.get_record("LO").unwrap();
+        let mut inst = rec.write();
+        inst.common.dtyp = "MockDev".into();
+        inst.device = Some(Box::new(Armed(log.clone())));
+    }
+    db.build_lock_sets();
+    let pass = || async {
+        db.process_record_readback("LO", &mut ProcStack::new())
+            .await
+            .unwrap()
+    };
+
+    assert!(shell(&db, "dbb LO"));
+    pass().await;
+    until("the stop", || shell(&db, "dbp LO")).await;
+    pass().await;
+    assert_eq!(*log.lock().unwrap(), ["arm", "end", "arm", "end"]);
+    assert!(shell(&db, "dbc LO"));
+    until("the pass", || log.lock().unwrap().len() >= 7).await;
+    assert_eq!(log.lock().unwrap()[4..], ["arm", "write", "end"]);
 }

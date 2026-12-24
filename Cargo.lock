@@ -3944,6 +3944,7 @@ dependencies = [
  "epics-base-rs",
  "epics-ca-rs",
  "epics-libcom-rs",
+ "fact-budget",
  "own-process",
  "record-seam-gate",
  "tempfile",

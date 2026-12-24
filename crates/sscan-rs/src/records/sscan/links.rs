@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
+use epics_base_rs::runtime::background::{CallbackPriority, QueueBody};
 use epics_base_rs::runtime::task::request_cell;
 use epics_base_rs::runtime::time::deadline_from_now;
 use epics_base_rs::server::database::AsyncDbHandle;
@@ -39,8 +39,11 @@ impl Inbox {
         self.arrived.notify_all();
     }
 
-    fn pop(&self) -> Option<(usize, u64, LinkEvent)> {
-        self.events.lock().unwrap().pop_front()
+    /// The oldest event, and whether more are queued behind it.
+    fn pop(&self) -> Option<((usize, u64, LinkEvent), bool)> {
+        let mut events = self.events.lock().unwrap();
+        let event = events.pop_front()?;
+        Some((event, !events.is_empty()))
     }
 
     /// Wait until an event is queued; `false` at `deadline` with none.
@@ -60,19 +63,22 @@ impl Inbox {
 /// runs each link callback on its `recDynLink` thread, and a full band here
 /// delays the events, never drops them.
 pub(crate) struct LinkEvents {
-    h: AsyncDbHandle,
-    name: String,
+    pub(crate) h: AsyncDbHandle,
+    pub(crate) name: String,
+    pub(crate) inbox: Arc<Inbox>,
 }
 
-impl LinkEvents {
-    pub(crate) fn cell(h: AsyncDbHandle, name: String) -> Arc<CallbackCell<Self>> {
-        CallbackCell::new(Self { h, name })
+impl QueueBody for LinkEvents {
+    fn queued(&self) -> usize {
+        self.inbox.events.lock().unwrap().len()
     }
-}
 
-impl CallbackBody for LinkEvents {
-    fn run(&self) {
-        with_sscan(&self.h, &self.name, |s, own| s.drain_inbox(own));
+    fn serve_oldest(&self) -> Option<CallbackPriority> {
+        let mut next = None;
+        with_sscan(&self.h, &self.name, |s, own| {
+            next = s.apply_event(own).then(|| s.band.priority());
+        });
+        next
     }
 }
 
@@ -93,14 +99,16 @@ impl SscanRecord {
         }))
     }
 
-    /// Every queued link event, oldest first: `recDynLink` applies it, then
-    /// the callback C would call runs.
-    fn drain_inbox(&mut self, own: OwnFrame<'_>) {
-        while let Some((li, generation, event)) = self.inbox.pop() {
-            if let Some(cb) = self.links[li].apply(generation, event) {
-                self.dispatch(own, li, cb);
-            }
+    /// The oldest queued link event: `recDynLink` applies it, then the
+    /// callback C would call runs. `true` when more were queued behind it.
+    fn apply_event(&mut self, own: OwnFrame<'_>) -> bool {
+        let Some(((li, generation, event), more)) = self.inbox.pop() else {
+            return false;
+        };
+        if let Some(cb) = self.links[li].apply(generation, event) {
+            self.dispatch(own, li, cb);
         }
+        more
     }
 
     /// C's wait in `special` for a connect in progress on link `li`
@@ -132,7 +140,7 @@ impl SscanRecord {
         let secs = knob(&SSCAN_RECORD_CONNECT_WAIT_SECONDS).max(0) as u64;
         let deadline = deadline_from_now(std::time::Duration::from_secs(secs));
         loop {
-            self.drain_inbox(own);
+            while self.apply_event(own) {}
             if !busy(self) {
                 return;
             }
@@ -715,6 +723,47 @@ mod tests {
             "{lines:?}"
         );
         assert_eq!(db.get_pv("S.T1NV").unwrap().to_f64(), Some(0.0));
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn a_run_applies_all_the_link_events_waiting() {
+        use epics_base_rs::runtime::task::{request_cell, spawn_background};
+        let (name, factory) = crate::sscan_record_factory();
+        let (db, _) = IocBuilder::new()
+            .register_record_type(name, factory)
+            .db_string("record(sscan, \"S\") {}\n", &HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let mut parts = None;
+        with_sscan(&db.async_handle(), "S", |s: &mut SscanRecord, _| {
+            parts = Some((
+                s.inbox.clone(),
+                s.link_events.clone().unwrap(),
+                s.band.priority(),
+            ));
+        });
+        let (inbox, events, band) = parts.unwrap();
+        let queued = || {
+            let inbox = inbox.clone();
+            spawn_background(band, async move { inbox.events.lock().unwrap().len() })
+        };
+
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        drop(spawn_background(band, async move {
+            started_tx.send(()).unwrap();
+            let _ = held.recv();
+        }));
+        started.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        for _ in 0..51 {
+            inbox.push(T1_OUT, 0, LinkEvent::Down);
+            request_cell(band, &events).unwrap();
+        }
+        let behind = queued();
+        drop(release);
+        assert_eq!(behind.await.unwrap(), 0);
     }
 
     /// C's `cv=%f` spells a NaN `nan`, and `-nan` when its sign bit is set.

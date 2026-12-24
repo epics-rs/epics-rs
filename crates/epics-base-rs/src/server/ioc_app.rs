@@ -3619,28 +3619,9 @@ pub(crate) async fn setup_io_intr(db: Arc<PvDatabase>) -> usize {
     let mut demote: Vec<(crate::types::RecordName, Option<&'static str>)> = Vec::new();
     for (name, rec_arc) in io_intr_recs {
         let mut inst = rec_arc.write();
-        // Wire poll feedback when the record is on I/O Intr scan, OR when the
-        // device drives processing from its own callback independently of the
-        // SCAN menu (motorRecord statusCallback; asyn readback records, PRs
-        // #60/#208). The device's decision is authoritative — the SCAN check
-        // alone would suppress callbacks for a SCAN="Passive" motor, breaking
-        // the pp(TRUE) dbPutField re-process gate.
-        let independent = inst
-            .device
-            .as_ref()
-            .is_some_and(|d| d.io_intr_scan_independent());
-        let on_io_intr = inst.common.scan == record::ScanType::IoIntr;
-        if !on_io_intr && !independent {
-            continue;
-        }
-        if let Some(dev) = inst.device.as_mut() {
-            dev.bind_interrupt_gate(db.scan_control().interrupt_gate());
-            dev.bind_dev_sup_gate(db.scan_control().dev_sup_gate());
-        }
-        if !on_io_intr {
-            if inst.wire_io_intr_pump() {
-                count += 1;
-            }
+        let pumped = inst.wire_bound_device();
+        if inst.common.scan != record::ScanType::IoIntr {
+            count += usize::from(pumped);
             continue;
         }
         let add = inst.scan_add_io_intr();
@@ -3652,7 +3633,10 @@ pub(crate) async fn setup_io_intr(db: Arc<PvDatabase>) -> usize {
                     demote.push((name, None));
                 }
             }
-            Err(message) => demote.push((name, message)),
+            Err(message) => {
+                count += usize::from(pumped);
+                demote.push((name, message));
+            }
         }
     }
     for (name, message) in demote {
@@ -3668,7 +3652,8 @@ pub(crate) async fn setup_io_intr(db: Arc<PvDatabase>) -> usize {
 /// PRIO put moves it (`special(SPC_SCAN)`, dbAccess.c:127), so the band
 /// `scanIoRequest` requests (`dbScan.c:616-633`) is always the current one.
 /// Being the record's cell, a wake is never refused for a full band and at
-/// most one run is pending; a run takes every wake queued by then.
+/// most one run is pending; a run takes one wake and requests the next one's,
+/// so a source that is never quiet takes its turn on the band with the others.
 pub(crate) struct IoIntrPump(Arc<crate::runtime::background::CallbackCell<IoIntrPass>>);
 
 impl IoIntrPump {
@@ -3699,6 +3684,7 @@ impl IoIntrPump {
         *cell.body().sources.lock() = Some(IoIntrSources {
             wakes: db.scan_control().io_intr_wakes(intr_rx, direct),
             turns: db.register_io_intr_pump(rec),
+            turn: None,
             waker: wake.clone().into(),
         });
         // C wires I/O Intr only after iocBuild's `callbackInit`; a device-link
@@ -3751,7 +3737,33 @@ impl std::task::Wake for IoIntrWake {
 struct IoIntrSources {
     wakes: Arc<crate::server::scan::IoIntrWakes>,
     turns: crate::runtime::sync::mpsc::UnboundedReceiver<crate::runtime::sync::oneshot::Sender<()>>,
+    /// The turn taken from `turns`, and how many of the interrupts queued by
+    /// then are still to be processed before it is answered.
+    turn: Option<(usize, crate::runtime::sync::oneshot::Sender<()>)>,
     waker: std::task::Waker,
+}
+
+impl IoIntrSources {
+    /// Answer the turns no interrupt is queued before, so a first event
+    /// behind one sees what the interrupts before it did.
+    fn serve_turns(&mut self) {
+        let mut cx = std::task::Context::from_waker(&self.waker);
+        loop {
+            match self.turn.take() {
+                Some((0, turn)) => drop(turn.send(())),
+                Some(waiting) => {
+                    self.turn = Some(waiting);
+                    return;
+                }
+                None => match self.turns.poll_recv(&mut cx) {
+                    std::task::Poll::Ready(Some(turn)) => {
+                        self.turn = Some((self.wakes.len(), turn));
+                    }
+                    _ => return,
+                },
+            }
+        }
+    }
 }
 
 /// The body of an [`IoIntrPump`]. Holds its record and database weakly: the
@@ -3794,41 +3806,36 @@ impl IoIntrPass {
 
 impl crate::runtime::background::CallbackBody for IoIntrPass {
     fn run(&self) {
-        use std::task::Poll;
+        use std::task::{Context, Poll};
         let mut sources = self.sources.lock();
-        let Some(waker) = sources.as_ref().map(|src| src.waker.clone()) else {
+        let Some(src) = sources.as_mut() else {
             return;
         };
-        let mut cx = std::task::Context::from_waker(&waker);
-        loop {
-            if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            *sources = None;
+            return;
+        }
+        src.serve_turns();
+        if let Poll::Ready(Some(admitted)) =
+            src.wakes.poll_next(&mut Context::from_waker(&src.waker))
+        {
+            self.pump(admitted);
+            if let Some((queued_before, _)) = &mut src.turn {
+                *queued_before -= 1;
+                src.serve_turns();
+            }
+        }
+        match src.wakes.poll_queued(&mut Context::from_waker(&src.waker)) {
+            Poll::Ready(true) => {
+                let waker = src.waker.clone();
+                drop(sources);
+                waker.wake();
+            }
+            Poll::Ready(false) => {
                 *sources = None;
-                return;
+                self.ended.store(true, std::sync::atomic::Ordering::Release);
             }
-            let Some(src) = sources.as_mut() else {
-                return;
-            };
-            // A turn is served after the interrupts queued when it was taken,
-            // so a first event behind them sees what they did.
-            if let Poll::Ready(Some(turn)) = src.turns.poll_recv(&mut cx) {
-                for _ in 0..src.wakes.len() {
-                    let Poll::Ready(Some(admitted)) = src.wakes.poll_next(&mut cx) else {
-                        break;
-                    };
-                    self.pump(admitted);
-                }
-                let _ = turn.send(());
-                continue;
-            }
-            match src.wakes.poll_next(&mut cx) {
-                Poll::Ready(Some(admitted)) => self.pump(admitted),
-                Poll::Ready(None) => {
-                    *sources = None;
-                    self.ended.store(true, std::sync::atomic::Ordering::Release);
-                    return;
-                }
-                Poll::Pending => return,
-            }
+            Poll::Pending => {}
         }
     }
 }
@@ -3928,6 +3935,89 @@ mod io_intr_scan_add_tests {
             );
         }
         assert!(db.records_for_scan(ScanType::IoIntr).await.is_empty());
+    }
+
+    /// A dset that `scanAdd` refuses, whose driver callback processes the
+    /// record itself in every SCAN, or by `scanIoRequest`.
+    struct Refusing {
+        independent: bool,
+        pulses: Option<crate::runtime::sync::mpsc::Receiver<()>>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::server::device_support::DeviceSupport for Refusing {
+        fn dtyp(&self) -> &str {
+            "Refusing"
+        }
+        fn io_intr_receiver(&mut self) -> Option<crate::runtime::sync::mpsc::Receiver<()>> {
+            self.pulses.take()
+        }
+        fn io_intr_scan_independent(&self) -> bool {
+            self.independent
+        }
+        fn get_ioint_info(
+            &mut self,
+            _: &mut dyn crate::server::record::Record,
+            _: &mut crate::server::record::CommonFields,
+            _: crate::server::device_support::IoIntrCmd,
+        ) -> bool {
+            false
+        }
+        fn read(
+            &mut self,
+            _: &mut dyn crate::server::record::Record,
+        ) -> crate::error::CaResult<crate::server::device_support::DeviceReadOutcome> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::server::device_support::DeviceReadOutcome::computed(
+                crate::server::device_support::DeviceUdf::Defined,
+            ))
+        }
+        fn write(
+            &mut self,
+            _: &mut dyn crate::server::record::Record,
+        ) -> crate::error::CaResult<()> {
+            Ok(())
+        }
+    }
+
+    /// [`setup_io_intr`]'s count for a record loaded on `scan` whose dset
+    /// refuses it, and the SCAN it leaves; a counted one processes on a pulse.
+    async fn refused(scan: ScanType, independent: bool) -> (usize, ScanType) {
+        let (pulse, pulses) = crate::runtime::sync::mpsc::channel(1);
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("RF", Box::new(AiRecord::new(0.0)))
+            .await
+            .unwrap();
+        let rec = db.get_record("RF").unwrap();
+        {
+            let mut inst = rec.write();
+            inst.common.dtyp = "Refusing".into();
+            inst.common.scan = scan;
+            inst.device = Some(Box::new(Refusing {
+                independent,
+                pulses: Some(pulses),
+                reads: reads.clone(),
+            }));
+        }
+        let wired = setup_io_intr(db.clone()).await;
+        db.scan_control().run();
+        pulse.send(()).await.unwrap();
+        while wired == 1 && reads.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            crate::runtime::task::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let scan = rec.read().common.scan;
+        (wired, scan)
+    }
+
+    /// C's driver callback asks no `scanAdd`, so its refusal ends only the
+    /// callbacks that go through the list it would have joined.
+    #[epics_macros_rs::epics_test]
+    async fn a_refused_scan_add_keeps_the_devices_own_callback() {
+        let passive = ScanType::Passive;
+        assert_eq!(refused(ScanType::IoIntr, true).await, (1, passive));
+        assert_eq!(refused(ScanType::Passive, true).await, (1, passive));
+        assert_eq!(refused(ScanType::IoIntr, false).await, (0, passive));
     }
 
     /// A device that hands out a pulse receiver and also has a callback under
@@ -4405,10 +4495,12 @@ mod io_intr_pump_tests {
 
     use crate::error::CaResult;
     use crate::runtime::sync::mpsc;
+    use crate::runtime::task::{CallbackPriority, spawn_background};
     use crate::server::database::PvDatabase;
     use crate::server::device_support::{DeviceReadOutcome, DeviceSupport, DeviceUdf};
     use crate::server::ioc_builder::IocBuilder;
     use crate::server::record::{DbLinkType, DevSup, Dset, Record, RecordCell};
+    use crate::types::EpicsValue;
 
     static HELD: DevSup = DevSup {
         name: "devAiPumpHeld",
@@ -4419,8 +4511,9 @@ mod io_intr_pump_tests {
 
     /// Every read reports its start and waits for a release.
     struct Held {
+        name: &'static str,
         intr: Option<mpsc::Receiver<()>>,
-        started: Sender<()>,
+        started: Sender<&'static str>,
         release: Mutex<Receiver<()>>,
     }
 
@@ -4432,7 +4525,7 @@ mod io_intr_pump_tests {
             self.intr.take()
         }
         fn read(&mut self, _record: &mut dyn Record) -> CaResult<DeviceReadOutcome> {
-            let _ = self.started.send(());
+            let _ = self.started.send(self.name);
             let _ = self
                 .release
                 .lock()
@@ -4445,12 +4538,36 @@ mod io_intr_pump_tests {
         }
     }
 
+    async fn ioc(devices: Vec<Held>, records: &str) -> Arc<PvDatabase> {
+        let devices = Mutex::new(devices);
+        let (db, _) = IocBuilder::new()
+            .register_device_support("ai", &HELD, move || {
+                Box::new(devices.lock().unwrap().pop().expect("a device a record"))
+            })
+            .db_string(records, &HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db
+    }
+
+    /// The scan facility running, and past the run it requests of every pump:
+    /// one still queued would take a test's first wake with it.
+    async fn run(db: &PvDatabase) {
+        db.scan_control().run();
+        spawn_background(CallbackPriority::Low, async {})
+            .await
+            .unwrap();
+    }
+
     /// A running IOC whose I/O Intr record `SRC` reads from [`Held`].
     struct Pumped {
         db: Arc<PvDatabase>,
         src: Arc<RecordCell>,
         wake: mpsc::Sender<()>,
-        started: Receiver<()>,
+        started: Receiver<&'static str>,
+        order: Sender<&'static str>,
         release: Sender<()>,
     }
 
@@ -4459,32 +4576,53 @@ mod io_intr_pump_tests {
             let (wake, intr) = mpsc::channel(4);
             let (started_tx, started) = channel();
             let (release, release_rx) = channel();
-            let device = Mutex::new(Some(Held {
+            let order = started_tx.clone();
+            let device = Held {
+                name: "read",
                 intr: Some(intr),
                 started: started_tx,
                 release: Mutex::new(release_rx),
-            }));
-            let (db, _) = IocBuilder::new()
-                .register_device_support("ai", &HELD, move || {
-                    Box::new(device.lock().unwrap().take().expect("one Held record"))
-                })
-                .db_string(
-                    r#"record(ai, "SRC") { field(DTYP, "PumpHeld") field(INP, "@x") field(SCAN, "I/O Intr") }"#,
-                    &HashMap::new(),
-                )
-                .unwrap()
-                .build()
-                .await
-                .unwrap();
+            };
+            let db = ioc(
+                vec![device],
+                r#"record(ai, "SRC") { field(DTYP, "PumpHeld") field(INP, "@x") field(SCAN, "I/O Intr") }"#,
+            )
+            .await;
             let src = db.get_record("SRC").unwrap();
-            db.scan_control().run();
+            run(&db).await;
             Pumped {
                 db,
                 src,
                 wake,
                 started,
+                order,
                 release,
             }
+        }
+
+        /// The band with a read in flight, a callback holding it next, and
+        /// the pass of a further wake behind that; release by dropping.
+        fn pass_waiting(&self) -> Sender<()> {
+            self.wake();
+            self.read_started();
+            self.wake();
+            let (held_tx, held) = channel();
+            let (gate, gate_rx) = channel::<()>();
+            drop(spawn_background(CallbackPriority::Low, async move {
+                held_tx.send(()).unwrap();
+                let _ = gate_rx.recv();
+            }));
+            self.release_two();
+            held.recv_timeout(fact_budget::FACT_BUDGET)
+                .expect("the holder runs before the second wake's pass");
+            gate
+        }
+
+        /// Everything queued on the band before this has run.
+        async fn band_drained(&self) {
+            spawn_background(CallbackPriority::Low, async {})
+                .await
+                .unwrap();
         }
 
         fn wake(&self) {
@@ -4563,6 +4701,150 @@ mod io_intr_pump_tests {
         p.release_two();
         p.drained().await;
         assert_eq!(p.reads_since(), 0);
+    }
+
+    /// C puts each request at the end of the ring (dbScan.c:616-633), so a
+    /// source that interrupts faster than its record processes alternates
+    /// with the band's other callbacks.
+    #[epics_macros_rs::epics_test]
+    async fn each_queued_wake_goes_behind_what_the_band_has_queued() {
+        let p = Pumped::running().await;
+        p.wake();
+        p.read_started();
+        p.wake();
+        p.wake();
+        let order = p.order.clone();
+        drop(spawn_background(CallbackPriority::Low, async move {
+            let _ = order.send("other");
+            drop(spawn_background(CallbackPriority::Low, async move {
+                let _ = order.send("last");
+            }));
+        }));
+        for _ in 0..3 {
+            p.release.send(()).unwrap();
+        }
+        let ran: Vec<_> = (0..4)
+            .map(|_| p.started.recv_timeout(fact_budget::FACT_BUDGET).unwrap())
+            .collect();
+        assert_eq!(ran, ["other", "read", "last", "read"]);
+    }
+
+    /// C processes both records of a scan list at each interrupt
+    /// (dbScan.c:961-1024), so the second interrupt's reads follow the
+    /// first's.
+    #[epics_macros_rs::epics_test]
+    async fn two_records_woken_together_are_read_in_the_interrupts_order() {
+        let (started_tx, started) = channel();
+        let device = |name| {
+            let (wake, intr) = mpsc::channel(4);
+            let held = Held {
+                name,
+                intr: Some(intr),
+                started: started_tx.clone(),
+                release: Mutex::new(channel().1),
+            };
+            (wake, held)
+        };
+        let ((a, held_a), (b, held_b)) = (device("a"), device("b"));
+        let db = ioc(
+            vec![held_a, held_b],
+            r#"record(ai, "ONE") { field(DTYP, "PumpHeld") field(INP, "@x") field(SCAN, "I/O Intr") }
+               record(ai, "TWO") { field(DTYP, "PumpHeld") field(INP, "@x") field(SCAN, "I/O Intr") }"#,
+        )
+        .await;
+        run(&db).await;
+        let (gate, gate_rx) = channel::<()>();
+        drop(spawn_background(CallbackPriority::Low, async move {
+            let _ = gate_rx.recv();
+        }));
+        for _ in 0..2 {
+            a.try_send(()).unwrap();
+            b.try_send(()).unwrap();
+        }
+        drop(gate);
+        let read: Vec<_> = (0..4)
+            .map(|_| started.recv_timeout(fact_budget::FACT_BUDGET).unwrap())
+            .collect();
+        assert_eq!(read, ["a", "b", "a", "b"]);
+    }
+
+    /// A turn waits for every wake queued before the pump took it, and for
+    /// none sent later.
+    #[epics_macros_rs::epics_test]
+    async fn a_turn_is_answered_behind_the_wakes_queued_before_it() {
+        let p = Pumped::running().await;
+        p.wake();
+        p.read_started();
+        p.wake();
+        p.wake();
+        let mut turn = p.db.ask_io_intr_turn(&p.src).expect("SRC has a pump");
+        for sent_later in [true, false] {
+            p.release.send(()).unwrap();
+            p.read_started();
+            assert!(turn.try_recv().is_err(), "a wake before the turn is owed");
+            if sent_later {
+                p.wake();
+            }
+        }
+        p.release.send(()).unwrap();
+        crate::runtime::task::timeout(fact_budget::FACT_BUDGET, turn)
+            .await
+            .expect("the turn does not wait for the later wake")
+            .expect("the pump answers the turn");
+        p.read_started();
+        p.release.send(()).unwrap();
+    }
+
+    /// The device's queue runs empty again and again while the pass requests
+    /// itself: every wake it took is one read.
+    #[epics_macros_rs::epics_test]
+    async fn no_wake_is_lost_or_doubled_as_the_queue_runs_empty() {
+        const WAKES: usize = 4000;
+        let p = Pumped::running().await;
+        for _ in 0..WAKES {
+            p.release.send(()).unwrap();
+        }
+        for n in 0..WAKES {
+            while p.wake.try_send(()).is_err() {
+                std::thread::yield_now();
+            }
+            if n % 8 == 0 {
+                std::thread::yield_now();
+            }
+        }
+        p.drained().await;
+        assert_eq!(p.reads_since(), WAKES);
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_record_removed_while_its_pass_waits_is_not_processed() {
+        let p = Pumped::running().await;
+        let gate = p.pass_waiting();
+        assert!(p.db.remove_record("SRC").await);
+        drop(gate);
+        p.band_drained().await;
+        assert_eq!(p.reads_since(), 0);
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_record_moved_off_io_intr_while_its_pass_waits_is_not_processed() {
+        let p = Pumped::running().await;
+        let gate = p.pass_waiting();
+        p.db.put_pv("SRC.SCAN", EpicsValue::String("Passive".into()))
+            .await
+            .unwrap();
+        drop(gate);
+        p.band_drained().await;
+        assert_eq!(p.reads_since(), 0);
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_pass_waiting_as_the_scan_stops_is_processed() {
+        let p = Pumped::running().await;
+        let gate = p.pass_waiting();
+        p.db.scan_control().stop();
+        drop(gate);
+        p.read_started();
     }
 }
 

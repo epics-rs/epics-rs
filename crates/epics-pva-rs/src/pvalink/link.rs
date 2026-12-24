@@ -68,7 +68,13 @@ pub type PvaLinkResult<T> = Result<T, PvaLinkError>;
 /// Up to the link's `Q` triggers queue; one past them coalesces into one
 /// further scan and is counted, as EPICS `db_queue_event_log` replaces the
 /// last event of a full queue and bumps `nreplace` (`dbEvent.c:812-827`).
+///
+/// A run makes one scan and requests the next, as pvxs `run()` takes one event
+/// and pushes the channel back on `linkGlobal->queue`
+/// (`pvxs/ioc/pvalink_channel.cpp:436-441`): a link that is never quiet takes
+/// turns with the others.
 pub(crate) struct OwedScans {
+    cell: std::sync::Weak<CallbackCell<Self>>,
     /// Queued triggers in `COUNT`, a coalesced one in `COALESCED`, and
     /// `BOUND` once the pass is. One word, so a trigger and the bind each
     /// see the other and the later of them requests the run.
@@ -93,7 +99,8 @@ const OWED: usize = COUNT | COALESCED;
 
 impl OwedScans {
     fn cell(queue_size: usize) -> Arc<CallbackCell<Self>> {
-        CallbackCell::new(Self {
+        CallbackCell::new_cyclic(|cell| Self {
+            cell: cell.clone(),
             word: AtomicUsize::new(0),
             depth: queue_size.clamp(1, COUNT),
             replaced: AtomicU64::new(0),
@@ -101,18 +108,23 @@ impl OwedScans {
         })
     }
 
-    fn take(&self) -> bool {
-        self.word
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |w| {
-                if w & COUNT != 0 {
-                    Some(w - 1)
-                } else if w & COALESCED != 0 {
-                    Some(w & !COALESCED)
-                } else {
-                    None
-                }
-            })
-            .is_ok()
+    /// Take one owed scan; whether more are owed behind it, `None` when none
+    /// was owed.
+    fn take(&self) -> Option<bool> {
+        let left = |w: usize| {
+            if w & COUNT != 0 {
+                Some(w - 1)
+            } else if w & COALESCED != 0 {
+                Some(w & !COALESCED)
+            } else {
+                None
+            }
+        };
+        let before = self
+            .word
+            .try_update(Ordering::AcqRel, Ordering::Acquire, left)
+            .ok()?;
+        left(before).map(|w| w & OWED != 0)
     }
 }
 
@@ -121,8 +133,12 @@ impl CallbackBody for OwedScans {
         let Some(pass) = self.pass.get() else {
             return;
         };
-        while self.take() {
-            (pass.scan)();
+        let Some(more) = self.take() else {
+            return;
+        };
+        (pass.scan)();
+        if more && let Some(cell) = self.cell.upgrade() {
+            request_scans(&cell);
         }
     }
 }
@@ -3397,6 +3413,11 @@ impl PvaLink {
         owe_scan(&self.scans);
     }
 
+    #[cfg(test)]
+    pub(crate) fn owes_scans_for_test(&self) -> bool {
+        self.scans.body().word.load(Ordering::Acquire) & OWED != 0
+    }
+
     /// Test-only: the monitor task seeing its subscription end.
     #[cfg(test)]
     pub(crate) fn disconnect_for_test(&self) {
@@ -3929,6 +3950,44 @@ mod tests {
         drop(worker);
         assert!(runs.try_recv().is_err(), "each owed scan runs once");
         assert!(rebound_runs.try_recv().is_err(), "a second bind is dropped");
+    }
+
+    /// pvxs `run()` pushes the channel back on `linkGlobal->queue` after one
+    /// event (`pvalink_channel.cpp:436-441`).
+    #[test]
+    fn the_second_owed_scan_runs_behind_what_the_worker_has_queued() {
+        use epics_base_rs::runtime::task::CallbackPriority;
+        let link = PvaLink::for_test(
+            PvaLinkConfig {
+                queue_size: 2,
+                ..inp_cfg(SevrMode::Nms)
+            },
+            None,
+        );
+        link.owe_scan_for_test();
+        link.owe_scan_for_test();
+
+        let (ran, order) = std::sync::mpsc::channel();
+        let other = ran.clone();
+        let (_worker, pass) = pvxlink_pass(move || {
+            let _ = ran.send("scan");
+        });
+        let worker = pass.worker.clone();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let hold = Box::new(move || {
+            let _ = held.recv();
+        });
+        worker.request(CallbackPriority::Medium, hold).unwrap();
+        link.bind_scan_pass(pass);
+        let other = Box::new(move || {
+            let _ = other.send("other");
+        });
+        worker.request(CallbackPriority::Medium, other).unwrap();
+        drop(release);
+        let ran: Vec<_> = (0..3)
+            .map(|_| order.recv_timeout(fact_budget::FACT_BUDGET).unwrap())
+            .collect();
+        assert_eq!(ran, ["scan", "other", "scan"]);
     }
 
     #[test]

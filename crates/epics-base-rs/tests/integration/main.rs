@@ -90,6 +90,7 @@ mod a_pva_link_is_not_a_ca_link;
 mod a_read_time_warning_prints_at_its_line;
 mod a_readback_leaves_udf_to_its_device;
 mod a_readback_pass_follows_its_arm;
+mod a_readback_takes_its_own_time;
 mod a_record_carries_the_line_its_head_ended_on;
 mod a_record_with_no_dset_refuses_to_process;
 mod a_refusal_carries_the_block_s_last_message;

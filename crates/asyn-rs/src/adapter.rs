@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use epics_base_rs::error::{CaError, CaResult};
-use epics_base_rs::server::database::{DeviceDone, DeviceDoneSource};
+use epics_base_rs::server::database::{AsyncDbHandle, DeviceDone, DeviceDoneSource, RecordBand};
 use epics_base_rs::server::device_support::{
-    DeviceAlarm, DeviceInitOutcome, DeviceReadOutcome, DeviceSupport, DeviceUdf, PropertyPost,
+    DeviceAlarm, DeviceInitOutcome, DevicePost, DeviceReadOutcome, DeviceSupport, DeviceUdf,
 };
 use epics_base_rs::server::device_support::{IoIntrAction, ReadStart, WriteStart};
 use epics_base_rs::server::record::{
@@ -20,6 +20,8 @@ use epics_base_rs::server::record::{
 use epics_base_rs::types::EpicsValue;
 use epics_base_rs::types::c_parse::{long_to_int, strtol_errno, strtoul_errno, ulong_to_uint};
 use epics_libcom_rs::cfmt::CFloat;
+use epics_libcom_rs::runtime::background::{CallbackBody, CallbackCell};
+use epics_libcom_rs::runtime::interrupt_accept::InterruptGate;
 
 use crate::error::{AsynError, AsynResult, AsynStatus};
 use crate::interfaces::InterfaceType;
@@ -471,17 +473,44 @@ pub struct AsynDeviceSupport {
     /// VAL writer so "have I produced a value yet" is exactly C's prime
     /// signal — and it does not depend on the framework's UDF lifecycle.
     smoo_primed: bool,
-    /// The table `setEnums` last left in the record, clamped as it does:
-    /// init's read, then each change the enum callback applied; `None` until
-    /// one has. A fire carrying it again is the param's value callback, which
-    /// C's asynEnum callback never sees, so it posts no DBE_PROPERTY.
-    enum_applied: Arc<parking_lot::Mutex<Option<Arc<[crate::param::EnumEntry]>>>>,
+    enum_table: Arc<EnumTable>,
+    /// A table is in the record and its DBE_PROPERTY not yet posted.
+    enum_post: bool,
     /// The record's asynEnum callback (C `callbackEnum`); dropping it
     /// unregisters. Distinct from `interrupt_sub`, as C registers the two
     /// separately.
     enum_interrupt_sub: Option<SyncCallbackSubscription>,
-    /// The record's database, which the enum callback locks the record in.
-    db: Option<epics_base_rs::server::database::AsyncDbHandle>,
+    /// The record's database, which [`LandJob`] locks the record in.
+    db: Option<AsyncDbHandle>,
+    /// The record's PRIO, for [`LandJob`].
+    band: RecordBand,
+}
+
+/// C `setEnums`'s table, left by the driver's callback as a
+/// [`LeftCallback`] is.
+#[derive(Default)]
+struct EnumTable {
+    /// The newest, clamped as `setEnums` does: init's read, then each change
+    /// the enum callback brought. A fire carrying it again is the param's
+    /// value callback, which C's asynEnum callback never sees.
+    newest: parking_lot::Mutex<Option<Arc<[crate::param::EnumEntry]>>>,
+    /// The record does not hold `newest` yet.
+    left: std::sync::atomic::AtomicBool,
+}
+
+/// Holds the record for the landing of an enum table, which no process need
+/// follow.
+struct LandJob {
+    db: AsyncDbHandle,
+    record: String,
+}
+
+impl CallbackBody for LandJob {
+    fn run(&self) {
+        let _ = self
+            .db
+            .run_io_intr_callback_with(&self.record, |_| IoIntrAction::Skip);
+    }
 }
 
 /// Shared state for an averaging (`asynInt32Average` / `asynFloat64Average`)
@@ -679,13 +708,23 @@ struct CachedInterrupt {
 /// C's callbacks return before the ring push while the gate is closed
 /// (`devAsynInt32.c:545-556`, `:663`; `devAsynOctet.c:526-532`;
 /// `devAsynUInt32Digital.c:449-460`; `devAsynXXXArray.cpp:407-410`).
-struct RecordGate {
-    bound: std::sync::OnceLock<Arc<epics_libcom_rs::runtime::interrupt_accept::InterruptGate>>,
+pub(crate) struct RecordGate {
+    bound: std::sync::OnceLock<Arc<InterruptGate>>,
     port: Arc<crate::interrupt::InterruptManager>,
 }
 
 impl RecordGate {
-    fn open(&self) -> bool {
+    pub(crate) fn new(
+        port: Arc<crate::interrupt::InterruptManager>,
+        bound: Option<Arc<InterruptGate>>,
+    ) -> Self {
+        Self {
+            bound: bound.map_or_else(std::sync::OnceLock::new, Into::into),
+            port,
+        }
+    }
+
+    pub(crate) fn open(&self) -> bool {
         match self.bound.get() {
             Some(gate) => gate.is_open(),
             None => self.port.accepting(),
@@ -697,11 +736,12 @@ impl RecordGate {
 /// `ringBufferOverflows`, or with `ringSize` 0 the latest-value slot.
 struct InterruptFifo {
     store: CallbackStore,
+    left: Option<LeftCallback>,
     /// C `ringBufferOverflows`: drop-oldest overwrites since the last pop,
     /// which hands them over in its `Delivery`.
     overflows: u64,
     /// C `asyncProcessingActive`: a queued write holds the record PACT, and
-    /// the callbacks it collects are rung for when it ends.
+    /// the callbacks it collects are rung for when PACT is released.
     processing_async: bool,
     /// The record's process requests. A doorbell that carries no count:
     /// [`Self::waiting`] is what the record is owed, and [`Self::ring`] keeps
@@ -711,6 +751,33 @@ struct InterruptFifo {
     /// pump has taken for the pass it is running ([`Self::outstanding`]). A
     /// pop and the end of a pump pass answer it ([`Self::answered`]).
     rung: usize,
+}
+
+/// The ringSize-0 callbacks the next holder of an asynOctet or array record
+/// lands, merged as C's copies on the driver's thread merge
+/// (devAsynOctet.c:490, devAsynXXXArray.cpp:412).
+struct LeftCallback {
+    /// The newest good callback, or the first failed one, with the newest
+    /// one's status, alarm and time.
+    entry: CachedInterrupt,
+    /// `entry`'s value is a good callback's.
+    good: bool,
+    /// As [`CallbackStore::Latest`]'s.
+    owed: u32,
+    held: u32,
+    /// The lock set owes the landing; a pass requested before that would find
+    /// no value.
+    due: bool,
+}
+
+impl CachedInterrupt {
+    /// A failed callback leaves the value and brings the rest.
+    fn fail_as(&mut self, failed: &CachedInterrupt) {
+        self.timestamp = failed.timestamp;
+        self.alarm_status = failed.alarm_status;
+        self.alarm_severity = failed.alarm_severity;
+        self.aux_status = failed.aux_status;
+    }
 }
 
 enum CallbackStore {
@@ -732,8 +799,11 @@ enum CallbackStore {
         value: LatestValue,
         /// The callbacks owed a process: C `gotValue`'s `scanIoRequest`s.
         owed: u32,
-        /// The callbacks before `interruptAccept` no process has taken: C
-        /// `gotValue`'s other half ([`InterruptFifo::hold`]).
+        /// The octet callbacks before `interruptAccept` no process has taken:
+        /// C `gotValue`'s other half. C copies the value
+        /// (devAsynOctet.c:490-509) but its `scanIoRequest` does nothing
+        /// before `scanRun` (dbScan.c:621), so no process is owed for it; the
+        /// next one, PINI included, takes it.
         held: u32,
         /// A pass has run on `last` since it landed. C resets `result.status`
         /// after a failed pass (devAsynOctet.c:821, devAsynXXXArray.cpp:339),
@@ -750,7 +820,7 @@ enum LatestValue {
     Absent,
     /// In `last`, for the next process to store.
     ForPass,
-    /// The callback copied it into the record ([`copy_into_record`]).
+    /// In the record.
     InRecord,
 }
 
@@ -760,7 +830,7 @@ enum LatestValue {
 struct Delivery {
     entry: CachedInterrupt,
     store: bool,
-    /// The record already holds the value: its callback copied it.
+    /// The record holds the value.
     in_record: bool,
     /// The ring overflows this pop reports and clears (C `getCallbackValue`).
     overflows: u64,
@@ -797,6 +867,7 @@ impl InterruptFifo {
     fn new(bell: tokio::sync::mpsc::Sender<()>) -> Self {
         Self {
             store: CallbackStore::sized(DEFAULT_RING_BUFFER_SIZE),
+            left: None,
             overflows: 0,
             processing_async: false,
             bell,
@@ -821,11 +892,15 @@ impl InterruptFifo {
         }
     }
 
-    /// The callbacks still owed a process: ring entries, or C `gotValue`.
+    /// The callbacks still owed a process: ring entries, or C `gotValue` and
+    /// what is due to land.
     fn waiting(&self) -> usize {
         match &self.store {
             CallbackStore::Ring { entries, .. } => entries.len(),
-            CallbackStore::Latest { owed, .. } => *owed as usize,
+            CallbackStore::Latest { owed, .. } => {
+                let due = self.left.as_ref().filter(|left| left.due);
+                *owed as usize + due.map_or(0, |left| left.owed as usize)
+            }
         }
     }
 
@@ -873,34 +948,98 @@ impl InterruptFifo {
         self.rung = self.queued();
     }
 
-    /// The bottom of C's `processXxx` (`devAsynInt32.c:1013-1018`): a queued
-    /// write's hold ends, and a callback it collected is requested. Any other
-    /// cycle rings nothing here: one that popped rang in `pop`, and one that
-    /// bailed on PACT (dbAccess.c:537) lost its request. Its entry is rung for
-    /// at the next callback or pop; C requested it once (devAsynInt32.c:574,
-    /// devAsynOctet.c:518) and stays one process behind for good, not copied.
+    /// A queued write's hold ends, and a callback it collected is requested,
+    /// as at the bottom of C's `processXxx` (`devAsynInt32.c:1013-1018`). A
+    /// cycle that bailed on PACT (dbAccess.c:537) lost its request. Its entry
+    /// is rung for at the next callback or pop; C requested it once
+    /// (devAsynInt32.c:574, devAsynOctet.c:518) and stays one process behind
+    /// for good, not copied.
     fn end_processing(&mut self) {
         if std::mem::take(&mut self.processing_async) {
             self.ring();
         }
     }
 
-    /// devAsynOctet's ringSize-0 callback before `interruptAccept`: C copies
-    /// the value (devAsynOctet.c:490-509) but its `scanIoRequest` does nothing
-    /// before `scanRun` (dbScan.c:621), so no process is owed for it; the next
-    /// process, PINI included, takes the value as C's `gotValue` has it do.
-    /// A ring keeps nothing it does not owe. `copied` as in [`Self::land`].
-    fn hold(&mut self, entry: CachedInterrupt, copied: bool) {
-        if let CallbackStore::Latest { held, .. } = &mut self.store {
-            *held = held.saturating_add(1);
-            self.land(entry, copied);
+    /// Leaves a ringSize-0 callback for the record to take in, one more
+    /// `gotValue`. Before `interruptAccept` (`open` false) it is `held`.
+    fn leave(&mut self, entry: CachedInterrupt, open: bool) {
+        let good = entry.aux_status == crate::error::AsynStatus::Success;
+        let left = match &mut self.left {
+            Some(left) => {
+                if good {
+                    left.entry = entry;
+                    left.good = true;
+                } else {
+                    left.entry.fail_as(&entry);
+                }
+                left
+            }
+            None => self.left.insert(LeftCallback {
+                entry,
+                good,
+                owed: 0,
+                held: 0,
+                due: false,
+            }),
+        };
+        let count = if open { &mut left.owed } else { &mut left.held };
+        *count = count.saturating_add(1);
+    }
+
+    /// The next hold of the record's lock set lands what is left.
+    fn due(&mut self) {
+        if let Some(left) = &mut self.left {
+            left.due = true;
         }
+    }
+
+    /// The callbacks left land in the slot. `read` turns their value into the
+    /// record's, which the caller, who holds the record, stores; `None`
+    /// leaves it for the next process to store. One the interface cannot read
+    /// makes this a failed callback, alarmed as a read is. Returns when the
+    /// callback came, and that value.
+    fn land_left(
+        &mut self,
+        read: impl FnOnce(&CachedInterrupt) -> Option<AsynResult<EpicsValue>>,
+    ) -> Option<(SystemTime, Option<EpicsValue>)> {
+        let LeftCallback {
+            mut entry,
+            good,
+            owed: more_owed,
+            held: more_held,
+            due: _,
+        } = self.left.take()?;
+        if let CallbackStore::Latest { owed, held, .. } = &mut self.store {
+            *owed = owed.saturating_add(more_owed);
+            *held = held.saturating_add(more_held);
+        }
+        let time = entry.timestamp;
+        let value = match good.then(|| read(&entry)).flatten() {
+            Some(Ok(val)) => {
+                entry.value = crate::param::ParamValue::Undefined;
+                self.land(entry, Some(LatestValue::InRecord));
+                Some(val)
+            }
+            Some(Err(e)) => {
+                if entry.aux_status == crate::error::AsynStatus::Success {
+                    (entry.alarm_status, entry.alarm_severity) = asyn_error_to_alarm(&e);
+                    entry.aux_status = e.status();
+                }
+                self.land(entry, None);
+                None
+            }
+            None => {
+                self.land(entry, good.then_some(LatestValue::ForPass));
+                None
+            }
+        };
+        Some((time, value))
     }
 
     /// The latest slot takes a callback: C copies a good value into the
     /// record and every status into `result` (devAsynOctet.c:490-510).
-    /// `copied`: the callback already put the value in the record.
-    fn land(&mut self, entry: CachedInterrupt, copied: bool) {
+    /// `good`: where a good callback's value is.
+    fn land(&mut self, entry: CachedInterrupt, good: Option<LatestValue>) {
         let CallbackStore::Latest {
             last, value, spent, ..
         } = &mut self.store
@@ -908,22 +1047,11 @@ impl InterruptFifo {
             return;
         };
         *spent = false;
-        match last {
-            Some(last) if entry.aux_status != crate::error::AsynStatus::Success => {
-                last.timestamp = entry.timestamp;
-                last.alarm_status = entry.alarm_status;
-                last.alarm_severity = entry.alarm_severity;
-                last.aux_status = entry.aux_status;
-            }
-            slot => {
-                *value = if entry.aux_status != crate::error::AsynStatus::Success {
-                    LatestValue::Absent
-                } else if copied {
-                    LatestValue::InRecord
-                } else {
-                    LatestValue::ForPass
-                };
-                *slot = Some(entry);
+        match (last, good) {
+            (Some(last), None) => last.fail_as(&entry),
+            (last, good) => {
+                *value = good.unwrap_or(LatestValue::Absent);
+                *last = Some(entry);
             }
         }
     }
@@ -944,18 +1072,10 @@ impl InterruptFifo {
             }
             CallbackStore::Latest { owed, .. } => {
                 *owed = owed.saturating_add(1);
-                self.land(entry, false);
+                let good = entry.aux_status == crate::error::AsynStatus::Success;
+                self.land(entry, good.then_some(LatestValue::ForPass));
                 true
             }
-        }
-    }
-
-    /// A ringSize-0 callback whose value [`copy_into_record`] put in the
-    /// record: one more `gotValue`.
-    fn push_copied(&mut self, entry: CachedInterrupt) {
-        if let CallbackStore::Latest { owed, .. } = &mut self.store {
-            *owed = owed.saturating_add(1);
-            self.land(entry, true);
         }
     }
 
@@ -1019,26 +1139,33 @@ impl InterruptFifo {
 }
 
 impl AsynDeviceSupport {
-    /// Whether this devAsyn file defers a driver callback that arrives
-    /// while a queued write holds the record (`numDeferredOutputCallbacks`):
-    /// every one with output callbacks but `devAsynXXXArray`.
-    fn defers_output_callbacks(&self) -> bool {
-        self.asyn_readback && self.dset != Dset::Array
+    /// Whether driver callbacks process this output, each by a pass of its
+    /// own that takes the value and writes nothing. One that comes while a
+    /// queued write holds the record waits for its end
+    /// (`numDeferredOutputCallbacks`). C's arrays have neither rule: the next
+    /// process, a put's too, takes the value in place of its write.
+    fn takes_output_callbacks(&self) -> bool {
+        self.asyn_readback || self.output && self.dset == Dset::Array
     }
 
-    /// The bottom of C's `processXxx`: the cycle is over, and a callback
-    /// it deferred is requested now (`devAsynInt32.c:1013-1018`).
-    fn end_processing(&self) {
-        self.interrupt_fifo.lock().unwrap().end_processing();
+    /// Queues a write whose hold on the record defers the callbacks that
+    /// process it, until [`DeviceSupport::pact_released`].
+    fn queue_write(&mut self, op: RequestOp, user: AsynUser, finish: Finish) -> AsynResult<()> {
+        if self.takes_output_callbacks() {
+            self.interrupt_fifo.lock().unwrap().processing_async = true;
+        }
+        let queued = self.queue(op, user, finish);
+        if queued.is_err() {
+            // Refused: the record never goes PACT.
+            self.pact_released();
+        }
+        queued
     }
 
     /// Create from a [`PortHandle`].
     pub fn from_handle(handle: PortHandle, link: AsynLink, iface_type: &str) -> Self {
         let iface = InterfaceType::from_asyn_name(iface_type);
-        let gate = Arc::new(RecordGate {
-            bound: std::sync::OnceLock::new(),
-            port: handle.interrupts().clone(),
-        });
+        let gate = Arc::new(RecordGate::new(handle.interrupts().clone(), None));
         let (bell, scan_io_rx) = tokio::sync::mpsc::channel(16);
         Self {
             gate,
@@ -1085,9 +1212,11 @@ impl AsynDeviceSupport {
             fifo_tag: None,
             output_callback_pending: false,
             smoo_primed: false,
-            enum_applied: Arc::default(),
+            enum_table: Arc::default(),
+            enum_post: false,
             enum_interrupt_sub: None,
             db: None,
+            band: RecordBand::default(),
             device_job: Arc::new(DeviceJob::default()),
             request_cell: None,
         }
@@ -1304,8 +1433,6 @@ impl AsynDeviceSupport {
         // devAsynXXXArray.cpp:412-428).
         let copies = ring == 0 && matches!(self.dset, Dset::Octet | Dset::Array);
         let db = self.db.clone();
-        let iface_type = self.iface_type.clone();
-        let octet_cap = self.octet_read_cap();
         let callback = if self.output {
             "interruptCallbackOutput"
         } else {
@@ -1364,7 +1491,7 @@ impl AsynDeviceSupport {
                     );
                 }
                 let open = gate.open();
-                let mut entry = CachedInterrupt {
+                let entry = CachedInterrupt {
                     value,
                     timestamp: iv.timestamp,
                     // Carry the driver alarm so the IoIntr read path can
@@ -1379,28 +1506,32 @@ impl AsynDeviceSupport {
                     aux_status: iv.aux_status,
                     octet_nul: iv.octet_counts_nul(),
                 };
-                // A ringSize-0 record copies a good value into itself before
-                // it asks for the process, devAsynOctet whether or not
-                // `interruptAccept` (devAsynOctet.c:490-518,
-                // devAsynXXXArray.cpp:410-428): a put after the callback is
-                // what that process keeps.
-                let copied = copies
-                    && (open || octet)
-                    && entry.aux_status == crate::error::AsynStatus::Success
-                    && copy_into_record(db.as_ref(), &record, &mut entry, &iface_type, octet_cap);
-                // C parity (devAsynInt32.c:564-576): an overflow drops the
-                // oldest entry, leaving what is owed unchanged; a fresh entry
-                // is owed one more process.
-                let mut g = fifo.lock().unwrap();
-                if open {
-                    if copied {
-                        g.push_copied(entry);
-                    } else {
-                        g.push_with_overflow(entry);
+                if copies {
+                    // C's order: the value is in the record before a process
+                    // is asked for it (devAsynOctet.c:490-518, whether or not
+                    // `interruptAccept`; devAsynXXXArray.cpp:407-428), and a
+                    // put after the callback is what that process keeps.
+                    if !open && !octet {
+                        return;
                     }
+                    fifo.lock().unwrap().leave(entry, open);
+                    let landing = db.as_ref().is_some_and(|db| db.owe_landing(&record));
+                    let mut g = fifo.lock().unwrap();
+                    if landing {
+                        g.due();
+                    } else {
+                        g.land_left(|_| None);
+                    }
+                    if open {
+                        g.ring();
+                    }
+                } else if open {
+                    // C parity (devAsynInt32.c:564-576): an overflow drops the
+                    // oldest entry, leaving what is owed unchanged; a fresh
+                    // entry is owed one more process.
+                    let mut g = fifo.lock().unwrap();
+                    g.push_with_overflow(entry);
                     g.ring();
-                } else if octet {
-                    g.hold(entry, copied);
                 }
             });
         self.interrupt_sub = Some(sub?);
@@ -1530,7 +1661,7 @@ impl AsynDeviceSupport {
     /// The record's asynEnum callback (C `callbackEnum`'s
     /// `registerInterruptUser`, devAsynInt32.c:317-323), run inline in the
     /// driver's notify as C's is.
-    fn subscribe_enum(&mut self, shape: EnumRecordShape) -> AsynResult<()> {
+    fn subscribe_enum(&mut self) -> AsynResult<()> {
         // On a `ParamType::Enum` param the enum value (index) and the enum
         // table (choices) live on one `ParamValue::Enum`, so a value change
         // arrives here as well as a `set_enum_choices` change; C separates
@@ -1552,9 +1683,14 @@ impl AsynDeviceSupport {
             iface: Some(crate::interfaces::InterfaceType::Enum),
         };
         let gate = self.gate.clone();
+        let table = self.enum_table.clone();
         let db = self.db.clone();
-        let record: Arc<str> = Arc::from(self.record_name.as_str());
-        let applied = self.enum_applied.clone();
+        let record = self.record_name.clone();
+        let job = db.clone().map(|db| {
+            let record = record.clone();
+            CallbackCell::new(LandJob { db, record })
+        });
+        let band = self.band.clone();
         let sub = self
             .handle
             .interrupts()
@@ -1565,40 +1701,44 @@ impl AsynDeviceSupport {
                 // C returns before `dbScanLock` while `interruptAccept` is
                 // false (devAsynInt32.c:718/:732/:746/:760,
                 // devAsynUInt32Digital.c:553/:567/:581/:595, devBusyAsyn.c:404).
-                if !gate.open()
-                    || applied
-                        .lock()
-                        .as_deref()
-                        .is_some_and(|a| clamps_to(choices, a))
-                {
+                if !gate.open() {
                     return;
                 }
-                let Some(db) = &db else {
-                    return;
-                };
-                let (choices, applied) = (choices.clone(), applied.clone());
-                // `dbScanLock`, `setEnums`, `db_post_events(&pr->val,
-                // DBE_PROPERTY)`, `dbScanUnlock` (devAsynInt32.c:712-766), so
-                // the driver's next value or a put after this converts
-                // through the new table.
-                let _ = db.run_io_intr_callback_with(&*record, move |held| {
-                    let choices = clamp_enum_table(&choices);
-                    {
-                        let mut last = applied.lock();
-                        if last.as_deref() == Some(&*choices) {
-                            return IoIntrAction::Skip;
-                        }
-                        *last = Some(choices.clone());
+                {
+                    let mut newest = table.newest.lock();
+                    if newest.as_deref().is_some_and(|t| clamps_to(choices, t)) {
+                        return;
                     }
-                    let _ = held.put_property(PropertyPost {
-                        writes: enum_table_fields(shape, &choices),
-                        post_field: "VAL".to_string(),
-                    });
-                    IoIntrAction::Skip
-                });
+                    *newest = Some(clamp_enum_table(choices));
+                    table.left.store(true, std::sync::atomic::Ordering::Release);
+                }
+                // C `dbScanLock`, `setEnums`, `db_post_events(&pr->val,
+                // DBE_PROPERTY)`, `dbScanUnlock` (devAsynInt32.c:712-766): the
+                // driver's next value, or a put after this, converts through
+                // the new table.
+                if let (Some(db), Some(job)) = (&db, &job)
+                    && db.owe_landing(&record)
+                {
+                    db.request_callback(band.priority(), job);
+                }
             })?;
         self.enum_interrupt_sub = Some(sub);
         Ok(())
+    }
+
+    /// Stores the enum table a callback left, its post still owed.
+    fn land_table(&mut self, record: &mut dyn Record) {
+        use std::sync::atomic::Ordering;
+        // Cleared before the table is read: a newer one sets it again.
+        if self.enum_table.left.load(Ordering::Acquire)
+            && self.enum_table.left.swap(false, Ordering::AcqRel)
+        {
+            let newest = self.enum_table.newest.lock().clone();
+            if let Some(table) = newest {
+                self.apply_enum_table(record, &table);
+                self.enum_post = true;
+            }
+        }
     }
 
     /// C devAsyn's line for a `registerInterruptUser` the port refused
@@ -1893,8 +2033,8 @@ fn cap_octet_value(val: EpicsValue, cap: usize) -> EpicsValue {
 }
 
 /// A value C hands the record as it is: an asynOctet (`octet`) value into the
-/// record's own buffer, anything else by `set_val`. A read's store, and a
-/// ringSize-0 callback's copy ([`copy_into_record`]).
+/// record's own buffer, anything else by `set_val`. A read's store, and that
+/// of what a ringSize-0 callback left.
 fn store_delivered(octet: bool, record: &mut dyn Record, val: EpicsValue) {
     // asynOctet: C device support hands the reply BYTES straight to the
     // record's own buffer — `readIt(pasynUser, pwf->bptr, pwf->nelm, ...)`
@@ -1937,47 +2077,6 @@ fn store_delivered(octet: bool, record: &mut dyn Record, val: EpicsValue) {
         }
     }
     let _ = record.set_val(val);
-}
-
-/// C's ringSize-0 `interruptCallback` copy of a good callback's value into the
-/// record, under its lock on the driver's thread (devAsynOctet.c:490-503,
-/// devAsynXXXArray.cpp:412-421). `false` leaves the value in `entry` for the
-/// process to store: no database, or the record refused the lock. A value the
-/// interface cannot read lands as a failed callback, alarmed as a read is.
-fn copy_into_record(
-    db: Option<&epics_base_rs::server::database::AsyncDbHandle>,
-    record: &str,
-    entry: &mut CachedInterrupt,
-    iface_type: &str,
-    octet_cap: usize,
-) -> bool {
-    let Some(db) = db else {
-        return false;
-    };
-    match buffer_value(iface_type, &entry.value, entry.octet_nul) {
-        Some(Ok(val)) => {
-            let val = cap_octet_value(val, octet_cap);
-            let octet = iface_type == "asynOctet";
-            let run = db.run_io_intr_callback_with(record, move |held| {
-                held.with(|record, _| store_delivered(octet, record, val));
-                IoIntrAction::Skip
-            });
-            if matches!(
-                run,
-                epics_base_rs::server::device_support::IoIntrRun::Refused
-            ) {
-                return false;
-            }
-            entry.value = crate::param::ParamValue::Undefined;
-            true
-        }
-        Some(Err(e)) => {
-            (entry.alarm_status, entry.alarm_severity) = asyn_error_to_alarm(&e);
-            entry.aux_status = e.status();
-            true
-        }
-        None => false,
-    }
 }
 
 /// Convert a native-typed array interrupt to the element type of the consuming
@@ -3840,9 +3939,8 @@ impl AsynDeviceSupport {
     /// — the C `setEnums` call from `initCommon:314`. Discriminates the
     /// record family via [`EnumRecordShape::of_record`] and applies the
     /// [`enum_table_fields`] delta directly to the record. Anything that is
-    /// not an enum state record is left untouched. The runtime callback
-    /// ([`Self::subscribe_enum`]) puts the same fields under the record's
-    /// lock and posts DBE_PROPERTY on VAL.
+    /// not an enum state record is left untouched. A table the runtime
+    /// callback ([`Self::subscribe_enum`]) left goes in here too.
     fn apply_enum_table(&self, record: &mut dyn Record, entries: &[crate::param::EnumEntry]) {
         let Some(shape) = EnumRecordShape::of_record(record) else {
             return;
@@ -3871,10 +3969,11 @@ impl AsynDeviceSupport {
 
     /// The record's read. `own` is the frame its holder lent the read
     /// ([`DeviceSupport::read_own`]), through which `asynOctetWriteRead` asks
-    /// for its command record.
+    /// for its command record. `common` is there in a read that has it lent.
     fn read_lent(
         &mut self,
         record: &mut dyn Record,
+        common: Option<&mut CommonFields>,
         own: Option<OwnFrame<'_>>,
     ) -> CaResult<DeviceReadOutcome> {
         if !self.reason_set {
@@ -3981,13 +4080,7 @@ impl AsynDeviceSupport {
         // A blocking port ran the read or write queued by `read_begin`, or the
         // queue refused it there.
         let ran = self.take_ran();
-        // An array's callback value replaces the write (devAsynXXXArray.cpp:288-298),
-        // unless this pass found none and its queued write was refused.
-        if self.write_only
-            && !(self.dset == Dset::Array
-                && !matches!(&ran, Some(Err(e)) if e.is_queue_refused())
-                && self.callback_value_waiting())
-        {
+        if self.write_only && !self.output_callback_pending {
             // Any port that did not queue the write writes now.
             let ran = match ran {
                 Some(ran) => {
@@ -4048,6 +4141,9 @@ impl AsynDeviceSupport {
             };
             if let Some(d) = &entry {
                 self.popped(d);
+                // The value may have come after a table left since this pass
+                // took the record, and converts through it.
+                self.land_table(record);
             }
             if let Some(Delivery {
                 entry: ci,
@@ -4094,6 +4190,15 @@ impl AsynDeviceSupport {
                 self.last_alarm_status = status;
                 self.last_alarm_severity = severity;
                 self.last_ts = Some(ci.timestamp.into());
+                // These two store a ring entry's `precord->time` themselves
+                // (devAsynOctet.c:796, devAsynXXXArray.cpp:327): in an output
+                // that stamped ahead of its write it stands, whatever `TSE`.
+                if let Some(common) = common
+                    && ring
+                    && matches!(self.dset, Dset::Octet | Dset::Array)
+                {
+                    common.time = ci.timestamp.into();
+                }
                 // C gates the value store on the transport status:
                 // `if (result.status == asynSuccess) { pr->rval = … } else
                 // return -1` (processAi devAsynInt32.c:844-855; processBo
@@ -4166,7 +4271,7 @@ impl AsynDeviceSupport {
             // nothing here. An input with an empty ring — PINI before the first
             // callback — reads as a polled record does: C `if
             // (!getCallbackValue(pPvt) && !pr->pact) queueRequest`.
-            if self.asyn_readback {
+            if self.takes_output_callbacks() {
                 return Ok(DeviceReadOutcome::failed());
             }
         }
@@ -4617,10 +4722,10 @@ impl DeviceSupport for AsynDeviceSupport {
         // the state fields it exposes (ZRST or ZNAM). Inside it only `setEnums`
         // waits on a successful read: `callbackEnum` registers whether or not
         // the driver returned a table.
-        let enum_table = EnumRecordShape::of_record(record).filter(|_| {
-            self.dset.connects_enum_sync_io() && self.handle.has_interface(InterfaceType::Enum)
-        });
-        if let Some(shape) = enum_table {
+        if EnumRecordShape::of_record(record).is_some()
+            && self.dset.connects_enum_sync_io()
+            && self.handle.has_interface(InterfaceType::Enum)
+        {
             if let Err(dead) = self.sync_io_connect(drv_user, "EnumSyncIO") {
                 return Ok(dead);
             }
@@ -4629,10 +4734,10 @@ impl DeviceSupport for AsynDeviceSupport {
                 if let Some(entries) = result.enum_entries {
                     let entries = clamp_enum_table(&entries);
                     self.apply_enum_table(record, &entries);
-                    *self.enum_applied.lock() = Some(entries);
+                    *self.enum_table.newest.lock() = Some(entries);
                 }
             }
-            if let Err(e) = self.subscribe_enum(shape) {
+            if let Err(e) = self.subscribe_enum() {
                 self.report_register_refusal(Register::Enum, &e);
             }
         }
@@ -4722,7 +4827,15 @@ impl DeviceSupport for AsynDeviceSupport {
     }
 
     fn read(&mut self, record: &mut dyn Record) -> CaResult<DeviceReadOutcome> {
-        self.read_lent(record, None)
+        self.read_lent(record, None, None)
+    }
+
+    fn read_common(
+        &mut self,
+        record: &mut dyn Record,
+        common: &mut CommonFields,
+    ) -> CaResult<DeviceReadOutcome> {
+        self.read_lent(record, Some(common), None)
     }
 
     fn reads_own(&self) -> bool {
@@ -4734,22 +4847,20 @@ impl DeviceSupport for AsynDeviceSupport {
         record: &mut dyn Record,
         own: OwnFrame<'_>,
     ) -> CaResult<DeviceReadOutcome> {
-        self.read_lent(record, Some(own))
+        self.read_lent(record, None, Some(own))
     }
 
     fn write(&mut self, record: &mut dyn Record) -> CaResult<()> {
         if !self.reason_set {
             return Ok(());
         }
-        let written = match self.device_output_value(record) {
+        match self.device_output_value(record) {
             Some(val) => match self.write_op(&val) {
                 Some(op) => self.write_now(op),
                 None => Ok(()),
             },
             None => Ok(()),
-        };
-        self.end_processing();
-        written
+        }
     }
 
     /// devAsynInt32.c:157-161 and devAsynInt64.c:153-157: the ai, aiAverage
@@ -4847,19 +4958,13 @@ impl DeviceSupport for AsynDeviceSupport {
         // would see the value twice (a USB-CTR pulse generator restarted
         // twice per put).
         if !self.handle.can_block() {
-            let written = self.write_now(op);
-            self.end_processing();
-            written?;
+            self.write_now(op)?;
             return Ok(WriteStart::Completed);
         }
 
         self.arm_reentry(done);
         let user = self.process_user();
-        if self.defers_output_callbacks() {
-            self.interrupt_fifo.lock().unwrap().processing_async = true;
-        }
-        if let Err(e) = self.queue(op, user, Finish::Complete) {
-            self.end_processing();
+        if let Err(e) = self.queue_write(op, user, Finish::Complete) {
             if self.drop_refusal(&e) {
                 return Ok(WriteStart::Completed);
             }
@@ -4870,7 +4975,45 @@ impl DeviceSupport for AsynDeviceSupport {
         Ok(WriteStart::Pending)
     }
 
-    fn bind_database(&mut self, db: epics_base_rs::server::database::AsyncDbHandle) {
+    fn set_record_band(&mut self, band: RecordBand) {
+        self.band = band;
+    }
+
+    fn land_callback(
+        &mut self,
+        record: &mut dyn Record,
+        common: &mut CommonFields,
+    ) -> Option<DevicePost> {
+        let octet_cap = self.octet_read_cap();
+        let left = self.interrupt_fifo.lock().unwrap().land_left(|entry| {
+            let read = buffer_value(&self.iface_type, &entry.value, entry.octet_nul)?;
+            Some(read.map(|val| cap_octet_value(val, octet_cap)))
+        });
+        if let Some((time, value)) = left {
+            if let Some(value) = value {
+                store_delivered(self.dset == Dset::Octet, record, value);
+                // The end of a write posts the value ahead of its own pass.
+                self.last_ts = Some(time.into());
+            }
+            // Whatever the callback's status (devAsynXXXArray.cpp:420); an
+            // octet's stores none (devAsynOctet.c:490-509).
+            if self.dset == Dset::Array {
+                common.time = time.into();
+                self.last_ts = Some(common.time);
+            }
+        }
+        self.land_table(record);
+        // C `db_post_events(pr, &pr->val, DBE_PROPERTY)` after `setEnums`
+        // (devAsynInt32.c:723).
+        std::mem::take(&mut self.enum_post).then_some(())?;
+        Some(DevicePost {
+            field: "VAL",
+            mask: epics_base_rs::server::recgbl::EventMask::PROPERTY,
+            value: record.val()?,
+        })
+    }
+
+    fn bind_database(&mut self, db: AsyncDbHandle) {
         if let Some(src) = self.device_job.write_read.get() {
             let _ = src.db.set(db.clone());
         }
@@ -4885,7 +5028,10 @@ impl DeviceSupport for AsynDeviceSupport {
         let wrote = self.device_job.write_alarm.lock().unwrap_or(Ok((0, 0)));
         self.define_on_write(common, wrote.is_ok());
         (self.last_alarm_status, self.last_alarm_severity) = self.output_alarm(wrote);
-        self.end_processing();
+    }
+
+    fn pact_released(&mut self) {
+        self.interrupt_fifo.lock().unwrap().end_processing();
     }
 
     fn write_common(&mut self, record: &mut dyn Record, common: &mut CommonFields) -> CaResult<()> {
@@ -4922,8 +5068,11 @@ impl DeviceSupport for AsynDeviceSupport {
             || !self.reason_set
             || !self.handle.can_block()
             || self.time_series.is_some()
-            || (!self.write_only && (self.average.is_some() || self.asyn_readback))
-            || self.callback_value_waiting()
+            || if self.write_only {
+                self.output_callback_pending
+            } else {
+                self.average.is_some() || self.asyn_readback || self.callback_value_waiting()
+            }
         {
             return Ok(ReadStart::Synchronous);
         }
@@ -4937,7 +5086,12 @@ impl DeviceSupport for AsynDeviceSupport {
         };
         self.arm_reentry(done);
         let user = self.process_user();
-        match self.queue(op, user, Finish::Reprocess) {
+        let queued = if self.write_only {
+            self.queue_write(op, user, Finish::Reprocess)
+        } else {
+            self.queue(op, user, Finish::Reprocess)
+        };
+        match queued {
             Ok(()) => Ok(ReadStart::Pending),
             // C `reportQueueRequestStatus`: this pass applies the refusal.
             Err(e) => {
@@ -4949,10 +5103,7 @@ impl DeviceSupport for AsynDeviceSupport {
 
     /// The record's own database: the ring drops while it is closed. The
     /// port's flush and its seed follow the port's owner, not this gate.
-    fn bind_interrupt_gate(
-        &mut self,
-        gate: &Arc<epics_libcom_rs::runtime::interrupt_accept::InterruptGate>,
-    ) {
+    fn bind_interrupt_gate(&mut self, gate: &Arc<InterruptGate>) {
         let _ = self.gate.bound.set(gate.clone());
     }
 
@@ -5021,13 +5172,8 @@ impl DeviceSupport for AsynDeviceSupport {
                     format_args!("{rec} {driver}::getIoIntInfo {canceling} interrupt\n"),
                 );
                 self.io_intr_scan.store(false, Ordering::Relaxed);
-                if self.average.is_none()
-                    && !self.asyn_readback
-                    && let Some(sub) = self.interrupt_sub.take()
-                {
-                    // Under the record's hold, which a ringSize-0 copy in
-                    // progress waits for: dropping would wait on it.
-                    sub.close();
+                if self.average.is_none() && !self.asyn_readback {
+                    self.interrupt_sub = None;
                 }
             }
         }
@@ -5089,12 +5235,12 @@ impl DeviceSupport for AsynDeviceSupport {
     fn arm_readback_callback(&mut self) -> DeviceUdf {
         // C `devAsynInt32.c::outputCallbackCallback` sets
         // `newOutputCallbackValue = 1` immediately before `dbProcess`. Only
-        // the output-readback path (asyn:READBACK, PRs #60 / #208) carries
-        // the C `newOutputCallbackValue` contract; input I/O-Intr records use
+        // an output's callbacks (asyn:READBACK, PRs #60 / #208, and an
+        // array's on I/O Intr) carry that contract; input I/O-Intr records use
         // the scan/RPRO reprocess model (`processCommon`), never the discard
         // fallback, so they are left unarmed and `reconcile` is a no-op there.
+        self.output_callback_pending = self.takes_output_callbacks();
         if self.asyn_readback {
-            self.output_callback_pending = true;
             // ...and `pr->udf = 0` with it (devAsynInt32.c:631 and its twins),
             // so a failed readback raises WRITE_ALARM, not UDF_ALARM.
             return DeviceUdf::Defined;
@@ -5121,9 +5267,6 @@ impl DeviceSupport for AsynDeviceSupport {
                 self.popped(d);
             }
             self.output_callback_pending = false;
-        } else {
-            // The cycle processed, so it reached the bottom of `processXxx`.
-            self.end_processing();
         }
     }
 
@@ -9813,7 +9956,7 @@ mod tests {
         let mut ads = make_enum_adapter(choices.clone());
         ads.init(&mut MbbiRecord::new(0)).unwrap();
         assert!(ads.enum_interrupt_sub.is_some(), "after init");
-        assert_eq!(ads.enum_applied.lock().as_deref(), Some(&*choices));
+        assert_eq!(ads.enum_table.newest.lock().as_deref(), Some(&*choices));
     }
 
     /// C enters the asynEnum block on `findInterface(asynEnumType) &&
@@ -9835,7 +9978,7 @@ mod tests {
             );
             ads.init(&mut MbbiRecord::new(0)).unwrap();
             assert!(
-                ads.enum_applied.lock().is_none(),
+                ads.enum_table.newest.lock().is_none(),
                 "the Int32 param has no table"
             );
             assert_eq!(ads.enum_interrupt_sub.is_some(), registered, "{enum_iface}");
@@ -10583,16 +10726,36 @@ mod tests {
     fn a_take_counts_held_callbacks_once() {
         let mut f = InterruptFifo::new(tokio::sync::mpsc::channel(16).0);
         f.resize(0);
-        f.hold(intr_entry(1, 1), false);
+        f.leave(intr_entry(1, 1), false);
+        f.land_left(|_| None);
         assert_eq!(f.pop().map(|d| d.backlog), Some(false), "one held");
-        f.hold(intr_entry(2, 2), false);
-        f.hold(intr_entry(3, 3), false);
+        f.leave(intr_entry(2, 2), false);
+        f.land_left(|_| None);
+        f.leave(intr_entry(3, 3), false);
+        f.land_left(|_| None);
         assert_eq!(f.pop().map(|d| d.backlog), Some(true), "two held");
         assert!(f.pop().is_none());
-        f.hold(intr_entry(4, 4), false);
+        f.leave(intr_entry(4, 4), false);
+        f.land_left(|_| None);
         f.push_with_overflow(intr_entry(5, 5));
         assert_eq!(f.pop().map(|d| d.backlog), Some(true), "held + owed");
         assert!(f.pop().is_none(), "C's gotValue stays one ahead here");
+    }
+
+    /// A callback left while a pass runs is requested once the lock set knows
+    /// of it: a pass requested before that would find no value.
+    #[test]
+    fn a_left_callback_is_requested_once_it_can_land() {
+        let (bell, mut rung) = tokio::sync::mpsc::channel(16);
+        let mut f = InterruptFifo::new(bell);
+        f.resize(0);
+        f.push_with_overflow(intr_entry(1, 1));
+        f.leave(intr_entry(2, 2), true);
+        assert!(f.pop().is_some());
+        assert!(rung.try_recv().is_err(), "left, not owed");
+        f.due();
+        f.ring();
+        assert!(rung.try_recv().is_ok(), "owed");
     }
 
     /// An overflow requests nothing (devAsynInt32.c:565-572), also while the
@@ -10886,7 +11049,7 @@ mod tests {
             rx.try_recv().is_err(),
             "no process while the write holds it"
         );
-        ads.end_processing();
+        ads.pact_released();
         let owed: Vec<_> = (11..=20).map(EpicsValue::Long).collect();
         assert_eq!(pump(&mut ads, &mut rx, &mut lo), owed);
         assert!(!ads.callback_value_waiting());
@@ -11223,7 +11386,7 @@ mod tests {
         assert_eq!(tag.downcast_ref::<String>().unwrap(), "INT16");
     }
 
-    // RTEMS-EXEC-MODEL-ALLOW(21): the file-level marker's sites resume
+    // RTEMS-EXEC-MODEL-ALLOW(22): the file-level marker's sites resume
     // here; checked as it says.
     /// R11-48. C device support calls `drvUser->create` only when the port
     /// registered asynDrvUser **and** the record named a userParam
@@ -12633,14 +12796,6 @@ mod tests {
                 iface,
                 ..Default::default()
             });
-            // Wait for the fire to land, then hand it back for the read.
-            let entry = loop {
-                if let Some(e) = ads.interrupt_fifo.lock().unwrap().pop().map(|d| d.entry) {
-                    break e;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            };
-            ads.interrupt_fifo.lock().unwrap().push_with_overflow(entry);
             ads.read(&mut rec).unwrap();
             assert_eq!(rec.nord, nord, "{iface:?}");
         }
@@ -14121,6 +14276,52 @@ mod tests {
             )),
             "a write failure on an output record must raise WRITE_ALARM, not be swallowed or READ_ALARM"
         );
+    }
+
+    /// A put crosses a driver update: the put's pass writes although the ring
+    /// holds the update, which stays there for its own pass (C
+    /// `newOutputCallbackValue && getRingBufferValue`, devAsynOctet.c:748).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_put_ahead_of_a_waiting_callback_writes_an_octet_waveform() {
+        use epics_base_rs::server::records::waveform::WaveformRecord;
+        use epics_base_rs::types::DbFieldType;
+
+        let (handle, writes) = spawn_binary_write_port("octet_put_ahead");
+        let link = AsynLink {
+            port_name: "octet_put_ahead".into(),
+            addr: 0,
+            timeout: Some(Duration::from_secs(1)),
+            drv_info: "REG".into(),
+        };
+        let mut ads = AsynDeviceSupport::from_handle(handle, link, "asynOctet");
+        ads.write_only = true;
+        ads.reason_set = true;
+        ads.set_asyn_readback(true);
+        ads.interrupt_fifo
+            .lock()
+            .unwrap()
+            .push_with_overflow(CachedInterrupt {
+                value: crate::param::ParamValue::Octet(b"new".as_slice().into()),
+                timestamp: SystemTime::UNIX_EPOCH,
+                alarm_status: 0,
+                alarm_severity: 0,
+                aux_status: crate::error::AsynStatus::Success,
+                octet_nul: false,
+            });
+        let bytes = |s: &[u8]| EpicsValue::CharArray(s.to_vec().into());
+        let mut rec = WaveformRecord::new(64, DbFieldType::Char);
+        rec.put_field("VAL", bytes(b"put")).unwrap();
+
+        ads.read(&mut rec).unwrap();
+        assert_eq!(*writes.lock().unwrap(), [b"put".to_vec()]);
+        assert_eq!(rec.val(), Some(bytes(b"put")));
+
+        ads.arm_readback_callback();
+        ads.read(&mut rec).unwrap();
+        ads.reconcile_readback_callback();
+        assert_eq!(rec.val(), Some(bytes(b"new")));
+        assert_eq!(writes.lock().unwrap().len(), 1, "the callback writes none");
+        assert!(!ads.callback_value_waiting());
     }
 
     /// Mock octet port for asynOctetCmdResponse: records every write payload and

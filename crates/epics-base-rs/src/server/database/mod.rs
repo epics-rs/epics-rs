@@ -113,7 +113,7 @@ pub mod destroy_signal_hook {
 use record_lock::Membership;
 pub(crate) use record_lock::{
     CycleHints, FrameGate, InFrame, InitPass, LockRecord, OwedRead, ReadWait, SetGuard,
-    owe_callback, owe_cvt, owe_read,
+    owe_callback, owe_fresh_hold, owe_read,
 };
 pub use record_lock::{
     LockSetInfo, LockSetReport, ManyLock, ManyRecordWriteGuard, RecordWriteGuard,
@@ -380,6 +380,18 @@ mod tsel_stamp {
                 }
             }
             true
+        }
+
+        /// Whether the stamp this made left `TIME` to the device. One still to
+        /// come ([`Self::Withheld`]) decides over what is there by then.
+        pub(crate) fn left_time_to_device(self, common: &CommonFields) -> bool {
+            match self {
+                TselStamp::Time(..) | TselStamp::TimeFailed => false,
+                TselStamp::Withheld => true,
+                TselStamp::None | TselStamp::Tse(_) | TselStamp::Failed => {
+                    common.tse() == crate::server::record::EPICS_TIME_EVENT_DEVICE_TIME
+                }
+            }
         }
     }
 

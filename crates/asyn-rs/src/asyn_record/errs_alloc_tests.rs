@@ -520,6 +520,7 @@ fn a_put_that_cancels_io_intr_leaves_its_scan_put_without_allocating() {
         let mut rec = AsynRecord::default();
         let db = PvDatabase::new();
         rec.set_async_context("ALLOC_CANCEL".into(), db.async_handle());
+        let _wakeups = rec.io_intr.take_receiver();
         let common = CommonFields::default();
         let put = |rec: &mut AsynRecord| -> u64 {
             rec.io_intr.set_active(true).unwrap();

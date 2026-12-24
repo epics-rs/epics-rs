@@ -2,9 +2,14 @@
 //! one binary: test `t` of the former binary `X` is `X::t` here, and
 //! `binary(integration) & test(/^X::/)` selects what `X` ran.
 
+#[cfg(feature = "epics")]
+mod a_driver_callback_takes_no_record_lock;
 mod a_failed_array_write_raises_read_alarm;
 mod a_plain_put_sees_a_failed_asyn_write_only_on_a_sync_port;
 mod a_readback_past_the_table_raises_write_invalid;
+mod a_readback_shows_its_own_update_time;
+#[cfg(feature = "epics")]
+mod a_record_refused_io_intr_keeps_its_driver_callback;
 mod a_refused_octet_or_array_queue_keeps_the_last_alarm;
 mod a_refused_output_queue_raises_its_status_alarm;
 #[cfg(feature = "epics")]
@@ -13,6 +18,8 @@ mod a_special_applies_past_a_full_band;
 mod a_special_follows_a_prio_put;
 mod an_array_output_reads_nothing_at_init;
 mod an_array_output_takes_its_driver_callback_without_writing;
+mod an_array_output_writes_in_its_own_passes_only;
+mod an_octet_write_waveform_reads_back_without_writing;
 mod an_output_on_io_intr_without_readback_is_not_processed;
 mod an_unbounded_connect_retry_keeps_the_port;
 #[cfg(feature = "epics")]
@@ -22,6 +29,9 @@ mod asyn_linconv_follows_egu_puts;
 mod asyn_monitor_posts_its_read_fields;
 #[cfg(feature = "epics")]
 mod asyn_portless_errs_posts_once;
+#[cfg(feature = "epics")]
+mod asyn_record_hears_every_interrupt;
+mod asyn_record_keeps_device_bytes;
 mod asyn_record_refused_io_intr_is_passive;
 #[cfg(feature = "epics")]
 mod asyn_special_posts_in_c_order;
@@ -42,7 +52,7 @@ mod device_support_brings_the_shell_commands;
 #[cfg(feature = "epics")]
 mod enum_property_post_mask;
 #[cfg(feature = "epics")]
-mod enum_table_lands_under_the_record_lock;
+mod enum_table_lands_before_the_next_value;
 mod errlog_trace_console_keeps_device_bytes;
 mod errlog_trace_is_one_message_per_c_print;
 #[cfg(feature = "epics")]
@@ -90,7 +100,7 @@ mod readback_error_raises_write_alarm;
 mod record_seam_gate;
 mod reuse_port_before_bind;
 #[cfg(feature = "epics")]
-mod ring_size_0_copies_under_the_record_lock;
+mod ring_size_0_lands_with_the_records_holder;
 mod serial_port_trace_lines;
 mod single_device_addr_connect_is_the_port;
 mod single_device_port_ignores_the_address;

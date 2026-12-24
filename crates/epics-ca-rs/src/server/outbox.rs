@@ -43,11 +43,7 @@
 //!   coalesces.
 //!
 //! Request→reply handlers are exempt and pass `Credit::none()`: they run *in*
-//! the connection loop, which answers a request only while
-//! `Outbox::has_room` and otherwise waits for a send first, as C's
-//! `cas_copy_in_header` does (`caserverio.c:280-286`). A peer that reads
-//! nothing therefore costs a send's worth of replies and one more, however
-//! many requests it sends.
+//! the connection loop, which the next invariant stops.
 //!
 //! Monitor producers are not. They pull from their own `EvQue` on their own
 //! task, so with an unbounded queue a client that stops reading grows the
@@ -64,6 +60,18 @@
 //! waiting for its next event must hold nothing, or a connection with more
 //! subscriptions than `MONITOR_CREDIT` would exhaust the pool with an empty
 //! queue and nothing left to drain to release it.
+//!
+//! # Invariant: the connection loop takes a request only while little is owed
+//!
+//! - MUST: the connection loop takes its next request only while
+//!   `Outbox::has_room`: the answers staged and the answers waiting in the
+//!   circuit's event queue, which hold a `QueuedAnswer` each, are together
+//!   no more than a send. Otherwise it waits first, as C's
+//!   `cas_copy_in_header` does (`caserverio.c:280-286`).
+//!
+//! A peer that reads nothing therefore costs a send's worth of answers and one
+//! more, however many requests it sends and wherever their answers wait. A
+//! SERVER_DISCONN answers nothing and is not counted: there is one per channel.
 //!
 //! # Invariant: a producer outside the connection loop flushes before it waits
 //!
@@ -242,6 +250,8 @@ struct Staged {
     apart: Vec<(usize, PooledFrame)>,
     /// Credit the staged frames spent.
     credited: usize,
+    /// Bytes of the [`QueuedAnswer`]s alive.
+    queued: usize,
     /// A flush was asked for the frames in `buf`, which is never empty
     /// while this is set.
     flush: bool,
@@ -249,6 +259,8 @@ struct Staged {
     acks: Vec<tokio::sync::oneshot::Sender<()>>,
     /// The drain owner, waiting for a send to be due.
     writer: Option<Waker>,
+    /// The connection loop, waiting for [`room`](Outbox::room).
+    reader: Option<Waker>,
     /// The circuit is over: appends are discarded. What was staged before
     /// still goes out, unless the drain owner is gone.
     closed: bool,
@@ -281,6 +293,23 @@ impl Staged {
 
     fn wake_if_due(&mut self) -> Option<Waker> {
         if self.due() { self.writer.take() } else { None }
+    }
+
+    fn has_room(&self) -> bool {
+        self.apart.is_empty() && self.queued + self.buf.len() <= SEND_AT
+    }
+
+    /// The connection loop has nothing to wait for that it cannot send itself.
+    fn reader_may_go_on(&self) -> bool {
+        self.closed || self.queued == 0 || self.has_room()
+    }
+
+    fn wake_reader(&mut self) -> Option<Waker> {
+        if self.reader_may_go_on() {
+            self.reader.take()
+        } else {
+            None
+        }
     }
 }
 
@@ -377,20 +406,22 @@ pub(crate) struct OutboxDrain {
 ///
 /// The buffer itself is unbounded: the drain owner takes everything staged
 /// at once, and once it stalls the connection loop stops at the first request
-/// it finds without [`room`](Outbox::has_room). What bounds the out-of-loop
-/// producers is [`Credit`] — see the module invariant. Bounding the buffer instead
-/// would deadlock the connection loop, which is both a producer and the one
-/// that waits for the drain.
+/// it finds without [room](Outbox::has_room). What bounds the out-of-loop
+/// producers is [`Credit`] — see the module invariant. Bounding the buffer
+/// instead would deadlock the connection loop, which is both a producer and
+/// the one that waits for the drain.
 pub(crate) fn channel() -> (Outbox, OutboxDrain) {
     let shared = Arc::new(Shared {
         staged: parking_lot::Mutex::new(Staged {
             buf: Vec::with_capacity(MAX_TCP),
             apart: Vec::new(),
             credited: 0,
+            queued: 0,
             flush: false,
             #[cfg(tokio_backend)]
             acks: Vec::new(),
             writer: None,
+            reader: None,
             closed: false,
         }),
         credit: Arc::new(Semaphore::new(MONITOR_CREDIT)),
@@ -459,11 +490,50 @@ impl Outbox {
         self.with_send_lock(|locked| locked.push_with(frame, credit));
     }
 
-    /// A frame of `len` bytes fits in what is left of one send; for `len` 0,
-    /// no more than a send is staged.
-    pub(crate) fn has_room(&self, len: usize) -> bool {
+    /// A frame of `len` bytes fits in what is left of one send.
+    pub(crate) fn fits(&self, len: usize) -> bool {
         let staged = self.shared.staged.lock();
         staged.is_empty() || (staged.apart.is_empty() && staged.buf.len() + len <= SEND_AT)
+    }
+
+    /// The client is owed no more than a send, staged and [queued] together,
+    /// so the connection loop may take its next request.
+    ///
+    /// [queued]: Outbox::queued
+    pub(crate) fn has_room(&self) -> bool {
+        self.shared.staged.lock().has_room()
+    }
+
+    /// Wait until the outbox [`has_room`](Outbox::has_room), or no answer waits
+    /// in the event queue and the rest is for the caller to send, or the
+    /// circuit is over. Only the connection loop may wait here, and holding
+    /// nothing that the event consumer or the drain owner needs.
+    pub(crate) async fn room(&self) {
+        std::future::poll_fn(|cx| {
+            let mut staged = self.shared.staged.lock();
+            if staged.reader_may_go_on() {
+                return std::task::Poll::Ready(());
+            }
+            if !staged
+                .reader
+                .as_ref()
+                .is_some_and(|reader| reader.will_wake(cx.waker()))
+            {
+                staged.reader = Some(cx.waker().clone());
+            }
+            std::task::Poll::Pending
+        })
+        .await
+    }
+
+    /// Count an answer of `len` bytes, which waits in the circuit's event
+    /// queue, among what the client is owed until the result drops.
+    pub(crate) fn queued(&self, len: usize) -> QueuedAnswer {
+        self.shared.staged.lock().queued += len;
+        QueuedAnswer {
+            shared: self.shared.clone(),
+            len,
+        }
     }
 
     /// Ask the drain owner to put every frame appended so far on the wire,
@@ -484,11 +554,9 @@ impl Outbox {
     pub(crate) fn end(&self) {
         let mut staged = self.shared.staged.lock();
         staged.closed = true;
-        let writer = staged.writer.take();
+        let waiting = [staged.writer.take(), staged.reader.take()];
         drop(staged);
-        if let Some(writer) = writer {
-            writer.wake();
-        }
+        waiting.into_iter().flatten().for_each(Waker::wake);
     }
 
     /// [`flush`](Outbox::flush), resolving once the frames are on the wire.
@@ -566,6 +634,26 @@ impl Outbox {
         // unbounded rather than dropping a client's update if that changes.
         Credit {
             permit: permit.ok(),
+        }
+    }
+}
+
+/// One answer waiting in its circuit's event queue; see [`Outbox::queued`].
+/// It goes with the answer, so whatever takes the answer from the queue, the
+/// consumer or the queue's end, takes it off what is owed.
+pub(crate) struct QueuedAnswer {
+    shared: Arc<Shared>,
+    len: usize,
+}
+
+impl Drop for QueuedAnswer {
+    fn drop(&mut self) {
+        let mut staged = self.shared.staged.lock();
+        staged.queued -= self.len;
+        let reader = staged.wake_reader();
+        drop(staged);
+        if let Some(reader) = reader {
+            reader.wake();
         }
     }
 }
@@ -724,7 +812,11 @@ impl OutboxDrain {
         let credited = std::mem::take(&mut staged.credited);
         #[cfg(tokio_backend)]
         let acks = std::mem::replace(&mut staged.acks, std::mem::take(&mut self.spare_acks));
+        let reader = staged.wake_reader();
         drop(staged);
+        if let Some(reader) = reader {
+            reader.wake();
+        }
         Batch {
             drain: self,
             bytes,
@@ -797,10 +889,14 @@ impl Drop for OutboxDrain {
         staged.buf = Vec::new();
         staged.apart = Vec::new();
         staged.writer = None;
+        let reader = staged.reader.take();
         #[cfg(tokio_backend)]
         staged.acks.clear();
         let credited = std::mem::take(&mut staged.credited);
         drop(staged);
+        if let Some(reader) = reader {
+            reader.wake();
+        }
         self.shared.credit.add_permits(credited);
     }
 }
@@ -921,6 +1017,67 @@ mod tests {
             std::pin::pin!(outbox.flush_before_waiting(&mut owed, std::future::pending::<()>()));
         assert!(wait.as_mut().poll(&mut cx).is_pending());
         assert!(asked(), "the frames still wait for a flush");
+    }
+
+    /// An answer is owed alike whether it is staged or waits in the event queue.
+    #[epics_macros_rs::epics_test]
+    async fn staged_and_queued_answers_are_owed_together() {
+        let (outbox, mut drain) = channel();
+        outbox.push(vec![0; SEND_AT - 1]);
+        let one = outbox.queued(1);
+        assert!(outbox.has_room(), "a whole send may be owed");
+        let another = outbox.queued(1);
+        assert!(!outbox.has_room(), "and no more");
+        drop(one);
+        assert!(outbox.has_room());
+        outbox.push(vec![0; 1]);
+        assert!(!outbox.has_room());
+        drain.take().written();
+        assert!(outbox.has_room());
+        drop(another);
+    }
+
+    #[derive(Default)]
+    struct Woken(std::sync::atomic::AtomicBool);
+
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The connection loop, waiting behind `staged` and `queued` bytes, is
+    /// woken by `end` and may go on.
+    fn ends_the_wait(
+        staged: usize,
+        queued: usize,
+        end: impl FnOnce(&Outbox, &mut Option<OutboxDrain>, &mut Option<QueuedAnswer>),
+    ) {
+        use std::future::Future;
+        let (outbox, drain) = channel();
+        outbox.push(vec![0; staged]);
+        let (mut drain, mut answer) = (Some(drain), Some(outbox.queued(queued)));
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(woken.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut room = std::pin::pin!(outbox.room());
+        assert!(room.as_mut().poll(&mut cx).is_pending());
+        end(&outbox, &mut drain, &mut answer);
+        assert!(woken.0.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(room.poll(&mut cx).is_ready());
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn the_connection_loop_waits_until_little_is_owed() {
+        ends_the_wait(0, SEND_AT + 1, |_, _, answer| drop(answer.take()));
+        ends_the_wait(SEND_AT, 1, |_, drain, _| {
+            drain.as_mut().unwrap().take().written();
+        });
+        // The last queued answer leaves; what is staged the loop sends itself.
+        ends_the_wait(SEND_AT + 1, 1, |_, _, answer| drop(answer.take()));
+        ends_the_wait(0, SEND_AT + 1, |_, drain, _| drop(drain.take()));
+        #[cfg(tokio_backend)]
+        ends_the_wait(0, SEND_AT + 1, |outbox, _, _| outbox.end());
     }
 
     fn credited_frame(outbox: &Outbox, credit: Credit) {

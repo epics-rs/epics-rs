@@ -1383,7 +1383,7 @@ fn make_room<W>(outbox: &Outbox, send_lock: &Mutex<SendBuf<W>>, len: usize) -> s
 where
     for<'a> &'a W: Write,
 {
-    if outbox.has_room(len) {
+    if outbox.fits(len) {
         Ok(())
     } else {
         send_staged(send_lock)
@@ -1736,10 +1736,19 @@ fn handle_client_blocking(
             // `casClientMutex` across its input (`casStrmClient.cc:117`).
             let mut guard = lock_client(&client, &park);
             loop {
-                match make_room(&outbox, &send_lock, 0) {
-                    Ok(()) => {}
-                    Err(ref e) if is_peer_disconnect(e.kind()) => return Ok(()),
-                    Err(e) => return Err(CaError::Io(e)),
+                while !outbox.has_room() {
+                    match send_staged(&send_lock) {
+                        Ok(()) => {}
+                        Err(ref e) if is_peer_disconnect(e.kind()) => return Ok(()),
+                        Err(e) => return Err(CaError::Io(e)),
+                    }
+                    // What is still owed waits for the event thread, which
+                    // takes the client lock to retire a channel.
+                    if !outbox.has_room() {
+                        drop(guard);
+                        park.block_on(outbox.room());
+                        guard = lock_client(&client, &park);
+                    }
                 }
                 let c = &mut *guard;
                 let (hdr, payload) = match accumulated.next_message(c.client_minor_version()) {

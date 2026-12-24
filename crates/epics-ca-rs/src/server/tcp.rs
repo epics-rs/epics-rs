@@ -2824,11 +2824,11 @@ impl CircuitWriter {
     /// Wait until `outbox` has room for a reply: C `cas_copy_in_header` sends
     /// what is buffered before it stages more (`caserverio.c:280-286`).
     async fn make_room(&mut self, outbox: &Outbox) -> std::io::Result<()> {
-        if outbox.has_room(0) {
-            Ok(())
-        } else {
-            self.flushed(outbox).await
+        while !outbox.has_room() {
+            self.flushed(outbox).await?;
+            outbox.room().await;
         }
+        Ok(())
     }
 
     /// The error the writer stopped on; pending while it runs.
@@ -4589,7 +4589,7 @@ fn hand_off_write_completion(
     let write = DeferredWrite::new(pending);
     entry.writes.retain(ChannelWrite::is_owed);
     entry.writes.push(ChannelWrite(write.clone()));
-    write.watch(&state.event_user, route);
+    write.watch(&state.put_answers(writer), route);
 }
 
 /// The EVENT_ADD arm of [`dispatch_message`]; a driver may call it directly
@@ -5588,7 +5588,20 @@ impl CompletionRoute {
 /// put answered now overtakes one that ended before it.
 struct PutAnswers<'a> {
     writer: &'a Outbox,
-    events: &'a epics_base_rs::server::event_queue::EventUser,
+    events: &'a Arc<epics_base_rs::server::event_queue::EventUser>,
+}
+
+impl PutAnswers<'_> {
+    /// Queue `frame` for the circuit's event consumer to stage on `route`,
+    /// counted as owed to the client until it has; `with` drops then too.
+    fn queue(&self, route: CompletionRoute, frame: Vec<u8>, with: impl Send + 'static) {
+        let hold = Some(Box::new((with, self.writer.queued(frame.len())))
+            as epics_base_rs::server::event_queue::ReplyHold);
+        match route {
+            CompletionRoute::Events => self.events.post_reply(frame, hold),
+            CompletionRoute::Stream => self.events.post_io_reply(frame, hold),
+        }
+    }
 }
 
 impl ClientState {
@@ -5618,7 +5631,7 @@ impl FrameSink for PutAnswers<'_> {
     fn push_with(&self, frame: impl Into<PooledFrame>, credit: crate::server::outbox::Credit) {
         let frame = frame.into();
         if self.events.owes_reply() {
-            self.events.post_io_reply(frame.to_vec(), None);
+            self.queue(CompletionRoute::Stream, frame.to_vec(), ());
         } else {
             self.writer.push_with(frame, credit);
         }
@@ -5846,18 +5859,15 @@ impl DeferredReply {
         &self,
         ended: WriteEnded,
         owned: Option<PutNotifyReply>,
-        stream: &PutAnswers<'_>,
+        answers: &PutAnswers<'_>,
         state: &ClientState,
     ) {
         let Some(frame) = self.frame(ended, state.client_minor_version()) else {
             return;
         };
         match self.route() {
-            CompletionRoute::Events => state.event_user.post_reply(
-                frame,
-                owned.map(|o| Box::new(o) as epics_base_rs::server::event_queue::ReplyHold),
-            ),
-            CompletionRoute::Stream => stream.push(frame),
+            CompletionRoute::Events => answers.queue(CompletionRoute::Events, frame, owned),
+            CompletionRoute::Stream => answers.push(frame),
         }
     }
 
@@ -6043,13 +6053,10 @@ impl DeferredWrite {
     /// Have the write take its place among the replies `events` owes when it
     /// ends, now if it has. From here nothing but its end, or its channel,
     /// moves it.
-    fn watch(
-        &self,
-        events: &Arc<epics_base_rs::server::event_queue::EventUser>,
-        route: CompletionRoute,
-    ) {
+    fn watch(&self, answers: &PutAnswers<'_>, route: CompletionRoute) {
         let watch = Arc::new(WriteWatch {
-            events: Arc::downgrade(events),
+            events: Arc::downgrade(answers.events),
+            outbox: answers.writer.clone(),
             write: Arc::downgrade(&self.0),
             route,
             joined: AtomicBool::new(false),
@@ -6102,8 +6109,9 @@ impl Drop for ChannelWrite {
 /// writes in flight bound the queue. A place dropped with the queue answers
 /// nothing: the write is its channel's to free.
 enum OwedAnswer {
-    /// The write ended, and its end queued it on the thread that ended it.
-    Ended(Arc<WriteWatch>),
+    /// The write ended, and its end queued it on the thread that ended it,
+    /// counted as the header it is answered with.
+    Ended(Arc<WriteWatch>, crate::server::outbox::QueuedAnswer),
     /// The write's channel is retired: it is answered however it stands.
     Retired(ChannelWrite),
 }
@@ -6119,7 +6127,7 @@ impl OwedAnswer {
 
     fn settle(self, writer: &impl FrameSink, client_minor: u16) -> bool {
         match self {
-            Self::Ended(watch) => {
+            Self::Ended(watch, _owed) => {
                 let Some(cell) = watch.write.upgrade() else {
                     return false;
                 };
@@ -6157,6 +6165,7 @@ fn stage_reply(
 /// freed. The circuit weakly too: this waits in its queue.
 struct WriteWatch {
     events: std::sync::Weak<epics_base_rs::server::event_queue::EventUser>,
+    outbox: Outbox,
     write: std::sync::Weak<std::sync::Mutex<Option<PendingWriteNotify>>>,
     route: CompletionRoute,
     joined: AtomicBool,
@@ -6168,7 +6177,8 @@ impl WriteWatch {
             return;
         }
         if let Some(events) = self.events.upgrade() {
-            OwedAnswer::Ended(self.clone()).post(&events, self.route);
+            OwedAnswer::Ended(self.clone(), self.outbox.queued(CaHeader::SIZE))
+                .post(&events, self.route);
         }
     }
 
@@ -9596,7 +9606,9 @@ fn answer_pcas_refusal(
     let mut frames = Collected::default();
     let refused = refuse_pcas_request(&StageNow::new(&mut frames), hdr, state, refusal);
     if !frames.0.is_empty() {
-        state.event_user.post_reply(frames.0, None);
+        state
+            .put_answers(writer)
+            .queue(CompletionRoute::Events, frames.0, ());
     }
     refused
 }
@@ -9961,6 +9973,15 @@ mod put_answer_order_tests {
         (p, tx)
     }
 
+    /// Watch `write` for a circuit whose bytes nobody looks at.
+    fn watch(write: &DeferredWrite, events: &Arc<EventUser>, route: CompletionRoute) {
+        let answers = super::PutAnswers {
+            writer: &crate::server::outbox::channel().0,
+            events,
+        };
+        write.watch(&answers, route);
+    }
+
     /// The circuit's next event, which must be a reply.
     fn next_reply(
         events: &EventUser,
@@ -9984,7 +10005,7 @@ mod put_answer_order_tests {
         let (mut p, tx) = pending(0x1111);
         p.completion = completion;
         let write = DeferredWrite::new(p);
-        write.watch(&events, CompletionRoute::Events);
+        watch(&write, &events, CompletionRoute::Events);
         tx.send(()).unwrap();
         let (frame, hold) = next_reply(&events);
         assert!(
@@ -10044,8 +10065,8 @@ mod put_answer_order_tests {
         let (first, tx_first) = deferred(0x1111);
         tx_second.send(()).expect("receiver alive");
         tx_first.send(()).expect("receiver alive");
-        second.watch(&events, CompletionRoute::Events);
-        first.watch(&events, CompletionRoute::Events);
+        watch(&second, &events, CompletionRoute::Events);
+        watch(&first, &events, CompletionRoute::Events);
         assert_eq!(completions(&events), [0x2222, 0x1111]);
     }
 
@@ -10056,8 +10077,8 @@ mod put_answer_order_tests {
         let events = Arc::new(EventUser::new());
         let (first, tx_first) = deferred(0x1111);
         let (second, tx_second) = deferred(0x2222);
-        first.watch(&events, CompletionRoute::Events);
-        second.watch(&events, CompletionRoute::Events);
+        watch(&first, &events, CompletionRoute::Events);
+        watch(&second, &events, CompletionRoute::Events);
         assert!(completions(&events).is_empty(), "neither has ended");
         tx_second.send(()).expect("receiver alive");
         tx_first.send(()).expect("receiver alive");
@@ -10072,7 +10093,7 @@ mod put_answer_order_tests {
             let (outbox, _drain) = crate::server::outbox::channel();
             let events = Arc::new(EventUser::new());
             let (earlier, tx) = deferred(0x1111);
-            earlier.watch(&events, route);
+            watch(&earlier, &events, route);
             tx.send(()).unwrap();
             let in_place = super::put_notify_response_frame(
                 super::NotifyReplyKind::Completion,
@@ -10115,7 +10136,7 @@ mod put_answer_order_tests {
             .unwrap()
         };
         let (earlier, tx) = deferred(0x1111);
-        earlier.watch(&events, CompletionRoute::Stream);
+        watch(&earlier, &events, CompletionRoute::Stream);
         tx.send(()).unwrap();
         let taken = next_reply(&events);
         answers.push(frame(0x2222));
@@ -10138,6 +10159,60 @@ mod put_answer_order_tests {
         );
     }
 
+    /// Answers that wait in the event queue are owed as staged ones are: a
+    /// send's worth of them stops the connection loop until they leave it.
+    #[test]
+    fn an_answer_waiting_in_the_queue_is_owed() {
+        const SEND: u32 = (crate::protocol::MAX_TCP / CaHeader::SIZE) as u32;
+        for route in [CompletionRoute::Events, CompletionRoute::Stream] {
+            let (outbox, mut drain) = crate::server::outbox::channel();
+            let events = Arc::new(EventUser::new());
+            let answers = super::PutAnswers {
+                writer: &outbox,
+                events: &events,
+            };
+            let ended = |ioid| {
+                let (write, tx) = deferred(ioid);
+                write.watch(&answers, route);
+                tx.send(()).unwrap();
+                write
+            };
+            let refused = |ioid| {
+                let frame = super::put_notify_response_frame(
+                    super::NotifyReplyKind::Completion,
+                    6,
+                    1,
+                    crate::protocol::ECA_NORMAL,
+                    ioid,
+                    crate::protocol::CA_MINOR_VERSION,
+                );
+                answers.push(frame.unwrap());
+            };
+            let first = ended(0);
+            (1..SEND).for_each(refused);
+            assert!(outbox.has_room(), "one send may be owed");
+            refused(SEND);
+            assert!(!outbox.has_room(), "answers in place, {SEND} of them");
+            assert!(completions(&events).into_iter().eq(0..=SEND));
+            assert!(outbox.has_room(), "they have left the queue");
+
+            let writes: Vec<_> = (0..=SEND).map(ended).collect();
+            assert!(!outbox.has_room(), "ended writes");
+            assert!(completions(&events).into_iter().eq(0..=SEND));
+            assert!(outbox.has_room(), "they have left the queue");
+            assert!(drain.try_next().is_none(), "none of them went past it");
+
+            let left: Vec<_> = (0..=SEND).map(ended).collect();
+            (0..=SEND).for_each(refused);
+            assert!(!outbox.has_room(), "both kinds");
+            events.close_replies();
+            assert!(outbox.has_room(), "the circuit ended with them unsent");
+            let late: Vec<_> = (0..=SEND).map(ended).collect();
+            assert!(outbox.has_room(), "writes that end after it");
+            drop((first, writes, left, late));
+        }
+    }
+
     /// A destroyed channel's writes are answered before its
     /// `CA_PROTO_SERVER_DISCONN`: the one that had ended at the place its end
     /// took, the others behind it in arrival order. Each is answered once.
@@ -10148,7 +10223,7 @@ mod put_answer_order_tests {
         let (ended, tx) = deferred(0x2222);
         let (other, tx_other) = deferred(0x3333);
         for write in [&stuck, &ended, &other] {
-            write.watch(&events, CompletionRoute::Events);
+            watch(write, &events, CompletionRoute::Events);
         }
         tx.send(()).unwrap();
         tx_other.send(()).unwrap();
@@ -10184,7 +10259,7 @@ mod put_answer_order_tests {
         let (kept, tx_kept) = deferred(0xBBBB);
         let (ended, tx_ended) = deferred(0xCCCC);
         for write in [&stuck, &kept, &ended] {
-            write.watch(&events, CompletionRoute::Events);
+            watch(write, &events, CompletionRoute::Events);
         }
         tx_ended.send(()).expect("receiver alive");
         drop([ChannelWrite(stuck), ChannelWrite(ended)]);
@@ -10200,8 +10275,8 @@ mod put_answer_order_tests {
         let events = Arc::new(EventUser::new());
         let (queued, tx_queued) = deferred(0x1111);
         let (running, tx_running) = deferred(0x2222);
-        queued.watch(&events, CompletionRoute::Events);
-        running.watch(&events, CompletionRoute::Events);
+        watch(&queued, &events, CompletionRoute::Events);
+        watch(&running, &events, CompletionRoute::Events);
         tx_queued.send(()).unwrap();
         events.close_replies();
         tx_running.send(()).unwrap();
@@ -10257,7 +10332,7 @@ mod put_answer_order_tests {
         use std::future::Future;
         let (ctl_tx, ctl_rx) = tokio::sync::mpsc::unbounded_channel();
         let user = std::sync::Arc::new(epics_base_rs::server::event_queue::EventUser::new());
-        write.watch(&user, CompletionRoute::Events);
+        watch(&write, &user, CompletionRoute::Events);
         let mut task = std::pin::pin!(super::run_event_task(
             user,
             ctl_rx,

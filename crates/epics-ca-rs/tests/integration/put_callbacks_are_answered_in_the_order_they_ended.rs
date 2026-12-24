@@ -8,10 +8,16 @@
 //! `rsrv/camessage.c:1342`) and one task drains it. An answer of the second
 //! kind that goes straight to the circuit overtakes one of the first that
 //! still waits to be sent.
+//!
+//! **Answers that wait for their turn count as owed**: once they are more than
+//! a send, no request is taken until some have gone, as C's `camsgtask` stands
+//! in `cas_send_bs_msg` when its send buffer is full.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use epics_base_rs::runtime::background::callback_executor::set_parallel_threads;
 use epics_base_rs::runtime::task::{CallbackPriority, request_callback};
@@ -38,7 +44,7 @@ fn hold_low_band() -> mpsc::Sender<()> {
 }
 
 /// The routine of `ORDER:HOLD`, which keeps the thread that serves a write to
-/// it until `release` drops.
+/// it until `release` drops, and tells of each write.
 struct Hold {
     running: mpsc::Receiver<()>,
     release: mpsc::Sender<()>,
@@ -72,10 +78,20 @@ async fn database(banded: u32) -> (Arc<PvDatabase>, Hold) {
     (db, Hold { running, release })
 }
 
+/// A circuit that was sent puts with a callback to every record, numbered
+/// from 0.
+struct Puts {
+    circuit: Circuit,
+    banded: u32,
+    held: u32,
+    refused: u32,
+    /// The writes to `ORDER:HOLD` served since.
+    served: mpsc::Receiver<()>,
+}
+
 /// The first `banded` puts are given their answers while the circuit's reader
 /// stands in `ORDER:HOLD`; it then finds the last two behind it, and an ECHO.
-/// The puts are numbered from 0.
-fn put_past_answers_in_the_queue(addr: SocketAddr, banded: u32, hold: Hold) -> Circuit {
+fn put_past_answers_in_the_queue(addr: SocketAddr, banded: u32, hold: Hold) -> Puts {
     let mut c = connect_and_handshake(addr);
     let sids: Vec<u32> = (0..banded)
         .map(|n| create_channel(&mut c, n, &format!("ORDER:BANDED{n}")))
@@ -106,7 +122,13 @@ fn put_past_answers_in_the_queue(addr: SocketAddr, banded: u32, hold: Hold) -> C
     request_callback(CallbackPriority::Low, move || ended_tx.send(()).unwrap()).unwrap();
     ended.recv_timeout(FACT_BUDGET).unwrap();
     drop(hold.release);
-    c
+    Puts {
+        circuit: c,
+        banded,
+        held,
+        refused,
+        served: hold.running,
+    }
 }
 
 fn assert_answered_in_order(c: &mut Circuit, puts: u32) {
@@ -119,19 +141,62 @@ fn assert_answered_in_order(c: &mut Circuit, puts: u32) {
     assert_eq!(answered, (0..puts).collect::<Vec<u32>>());
 }
 
-/// The event thread sends no waiting answer until the reader has gone past the
-/// last put.
-#[test]
-fn the_blocking_server_answers_put_callbacks_in_order() {
+/// Runs `test` on what [`put_past_answers_in_the_queue`] sent a blocking
+/// server that sends no waiting answer until the guard drops.
+fn with_the_blocking_server(test: impl FnOnce(Puts, raw_ca::HeldEventThreads)) {
     let (db, hold) = epics_base_rs::runtime::task::block_on_sync(database(1)).expect("may block");
     let events = raw_ca::hold_event_threads();
     let (server, addr, accept) = raw_ca::start_server(db);
-    let mut c = put_past_answers_in_the_queue(addr, 1, hold);
-    c.expect_only(CA_PROTO_ECHO, "ECHO behind answers that wait to be sent");
-    drop(events);
-    assert_answered_in_order(&mut c, 3);
+    let mut puts = put_past_answers_in_the_queue(addr, 1, hold);
+    puts.circuit
+        .expect_only(CA_PROTO_ECHO, "ECHO behind answers that wait to be sent");
+    test(puts, events);
     server.shutdown();
     accept.join().unwrap();
+}
+
+#[test]
+fn the_blocking_server_answers_put_callbacks_in_order() {
+    with_the_blocking_server(|mut puts, events| {
+        drop(events);
+        assert_answered_in_order(&mut puts.circuit, puts.banded + 2);
+    });
+}
+
+#[test]
+fn answers_waiting_in_the_queue_hold_the_blocking_reader() {
+    /// Their answers of 16 bytes are four times what the server sends at once.
+    const MORE: u32 = 4096;
+
+    with_the_blocking_server(|mut puts, events| {
+        let first = puts.banded + 2;
+        let flood: Vec<u8> = (first..first + MORE)
+            .flat_map(|ioid| {
+                [
+                    write_frame(CA_PROTO_WRITE_NOTIFY, puts.refused, ioid, 1.0),
+                    write_frame(CA_PROTO_WRITE, puts.held, 0, 1.0),
+                ]
+            })
+            .flatten()
+            .collect();
+        let mut sock = puts.circuit.stream().try_clone().expect("clone the socket");
+        let sending = std::thread::spawn(move || sock.write_all(&flood).expect("send the puts"));
+        let served = &puts.served;
+        served.recv_timeout(FACT_BUDGET).expect("the first write");
+        let mut passed = 1;
+        // absence-window: the reader stands once it serves no write in it.
+        while served.recv_timeout(Duration::from_millis(500)).is_ok() {
+            passed += 1;
+        }
+        assert!(passed < MORE, "{MORE} more puts were taken, none answered");
+
+        drop(events);
+        assert_answered_in_order(&mut puts.circuit, first + MORE);
+        for _ in passed..MORE {
+            served.recv_timeout(FACT_BUDGET).expect("the writes left");
+        }
+        sending.join().unwrap();
+    });
 }
 
 /// The one thread of the server's runtime reads the circuit and sends its
@@ -171,8 +236,8 @@ fn the_async_server_answers_put_callbacks_in_order() {
     });
     let (port, hold) = up.recv_timeout(FACT_BUDGET).unwrap();
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut c = put_past_answers_in_the_queue(addr, BANDED, hold);
-    assert_answered_in_order(&mut c, BANDED + 2);
+    let mut puts = put_past_answers_in_the_queue(addr, BANDED, hold);
+    assert_answered_in_order(&mut puts.circuit, BANDED + 2);
     drop(stop);
     serving.join().unwrap();
 }

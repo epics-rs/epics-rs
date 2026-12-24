@@ -20,8 +20,8 @@
 //! same way; a bus answering inline, on the thread that holds the core,
 //! finds it lent. A bus driver's callback, whose thread may hold the port,
 //! takes no record lock: the record's next hold runs it
-//! ([`DriverGate::deliver`]). `initRecord` waits for its `@init` run holding
-//! nothing ([`Stream::init_wait`]). A `%(record.FIELD)` input's `dbPut`,
+//! (`DriverGate::deliver`). `initRecord` waits for its `@init` run holding
+//! nothing (`Stream::init_wait`). A `%(record.FIELD)` input's `dbPut`,
 //! `dbPutField` and `dbProcess` go through the hold, as C makes them from
 //! inside the callback, and answer at once: the records a protocol's
 //! formats name join the record's lock set before the hold that installs

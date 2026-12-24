@@ -54,6 +54,9 @@ struct Calls {
     made: Vec<(usize, Call)>,
     /// How many may pass, `None` for all.
     let_go: Option<usize>,
+    /// How often all were let through: a call that waited then passes, also
+    /// when the gate is held again before it wakes.
+    opened: usize,
 }
 
 impl Gate {
@@ -62,9 +65,12 @@ impl Gate {
         calls.made.push((axis, call));
         let at = calls.made.len();
         self.changed.notify_all();
+        let opened = calls.opened;
         drop(
             self.changed
-                .wait_while(calls, |c| c.let_go.is_some_and(|n| n < at))
+                .wait_while(calls, |c| {
+                    c.opened == opened && c.let_go.is_some_and(|n| n < at)
+                })
                 .unwrap(),
         );
     }
@@ -77,7 +83,9 @@ impl Gate {
     }
 
     fn open(&self) {
-        self.calls.lock().unwrap().let_go = None;
+        let mut calls = self.calls.lock().unwrap();
+        calls.let_go = None;
+        calls.opened += 1;
         self.changed.notify_all();
     }
 

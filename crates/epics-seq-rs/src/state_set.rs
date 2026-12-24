@@ -32,6 +32,16 @@ fn message(s: &str) -> CharPtr {
 }
 
 /// `"pvGet"` / `"pvPut"`, as `check_pending` names the call.
+/// The bytes of a C string argument, a null pointer's as `""`'s: C's
+/// `if (!pvName) pvName = "";`.
+fn text_or_empty(s: impl CSrc) -> Vec<u8> {
+    if s.is_null() {
+        Vec::new()
+    } else {
+        s.to_c_vec()
+    }
+}
+
 fn call_name(ev: PvEventType) -> &'static str {
     match ev {
         PvEventType::Get => "pvGet",
@@ -761,17 +771,14 @@ impl<V: ProgramVars> StateSet<V> {
 
     /// `seq_pvAssignSubst`: `pvAssign` after macro substitution.
     pub fn pv_assign_subst(&self, ch: ChId, name: impl CSrc) -> PvStat {
-        let name = String::from_utf8_lossy(&name.to_c_vec()).into_owned();
+        let name = text_or_empty(name);
+        let name = String::from_utf8_lossy(&name);
         self.pv_assign(ch, &*self.prog.mac_eval(&name, 100))
     }
 
     /// `seq_pvAssign`; `""` unassigns.
     pub fn pv_assign(&self, ch: ChId, name: impl CSrc) -> PvStat {
-        let name = if name.is_null() {
-            String::new()
-        } else {
-            String::from_utf8_lossy(&name.to_c_vec()).into_owned()
-        };
+        let name = String::from_utf8_lossy(&text_or_empty(name)).into_owned();
         let chan = self.chan(ch);
         let mut d = self.prog.dynamic.lock();
         // The new pv takes the old one's place under one hold, so no other
@@ -913,7 +920,7 @@ impl<V: ProgramVars> StateSet<V> {
     /// `seq_macValueGet`: null when the macro is not defined.
     pub fn mac_value_get(&self, name: impl CSrc) -> CharPtr {
         // Every macro name is UTF-8, so other bytes name none.
-        let name = name.to_c_vec();
+        let name = text_or_empty(name);
         let value = std::str::from_utf8(&name)
             .ok()
             .and_then(|name| self.prog.macros.value(name));
@@ -944,7 +951,7 @@ impl<V: ProgramVars> StateSet<V> {
     /// `seq_optGet`: the option named by the first character of `opt`.
     pub fn opt_get(&self, opt: impl CSrc) -> bool {
         let options = self.prog.table.options;
-        match opt.with_c_bytes(|b| b.first().copied()) {
+        match text_or_empty(opt).first() {
             Some(b'a') => options.test(ProgOptions::ASYNC),
             Some(b'c') => options.test(ProgOptions::CONN),
             Some(b'd') => options.test(ProgOptions::DEBUG),

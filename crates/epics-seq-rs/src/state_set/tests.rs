@@ -1381,6 +1381,27 @@ fn pv_assign_of_a_null_name_unassigns() {
     assert_eq!((s.pv_assign_count(), s.pv_connect_count()), (0, 0));
 }
 
+/// `seqMacEval`'s `if (!inStr)`.
+#[test]
+fn pv_assign_subst_of_a_null_name_unassigns() {
+    let p = reentrant(1);
+    assign(&p, N, "xxx:n", true);
+    assign(&p, W, "xxx:w", false);
+    let s = ss(&p, 0);
+    let undefined = s.mac_value_get("R");
+    assert_eq!(s.pv_assign_subst(N, undefined), PvStat::Ok);
+    assert_eq!(s.pv_assign_subst(W, "{R}"), PvStat::Ok);
+    assert!(!s.pv_assigned(N) && !s.pv_assigned(W));
+    assert_eq!((s.pv_assign_count(), s.pv_connect_count()), (0, 0));
+}
+
+#[test]
+fn a_null_name_is_no_macro_and_no_option() {
+    let s = ss(&reentrant(1), 0);
+    assert!(s.mac_value_get(CharPtr::default()).is_null());
+    assert!(!s.opt_get(CharPtr::default()));
+}
+
 #[test]
 fn pv_assign_assigns_an_anonymous_channel() {
     let p = reentrant(1);

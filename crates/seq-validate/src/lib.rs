@@ -114,6 +114,7 @@ program!(assign_monitor, "assignMonitor");
 program!(assign_req, "assignReq");
 program!(for_scope, "forScope");
 program!(init_text, "initText"; use epics_seq_rs::c::strcmp;);
+program!(null_name, "nullName");
 program!(show_keeps, "showKeeps"; use crate::seq_snc::{epicsThreadGetIdSelf, seqShow};);
 program!(sync_wait, "syncWait"; use crate::seq_snc::{epicsThreadGetIdSelf, seqStop};);
 

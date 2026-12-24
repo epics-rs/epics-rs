@@ -2160,6 +2160,7 @@ mod tests {
             child.join().unwrap();
             let t0 = std::time::Instant::now();
             std::thread::park_timeout(std::time::Duration::from_millis(300));
+            // not-a-wait: how long the park lasted is what is under test
             if t0.elapsed() >= std::time::Duration::from_millis(250) {
                 break;
             }

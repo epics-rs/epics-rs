@@ -361,6 +361,7 @@ use epics_base_rs::server::database::channel_io::{
 // builds reach the same primitive from `server::blocking`.
 #[cfg(tokio_backend)]
 use epics_base_rs::runtime::accept::AcceptBackoff;
+use epics_base_rs::runtime::answered;
 use epics_base_rs::runtime::time::deadline_after;
 use epics_base_rs::server::access_security::{AccessLevel, AccessSecurityConfig};
 use epics_base_rs::server::database::filters::ChannelCreateError;
@@ -6707,7 +6708,7 @@ async fn next_event_step(
     events: &epics_base_rs::server::event_queue::EventUser,
     ended: &EndedWrites,
     table: &mut impl ChannelTable,
-    control: &mut tokio::sync::mpsc::UnboundedReceiver<EventTaskControl>,
+    control: &mut answered::Receiver<EventTaskControl>,
     slot: &mut Option<epics_base_rs::server::event_queue::CircuitEvent>,
 ) -> EventStep {
     use epics_base_rs::server::event_queue::CircuitEvent;
@@ -6900,7 +6901,7 @@ impl ChannelTable for DestroyedCids {
 /// one. `false` reports the peer gone.
 async fn retire_destroyed(
     table: &mut impl ChannelTable,
-    control: &mut tokio::sync::mpsc::UnboundedReceiver<EventTaskControl>,
+    control: &mut answered::Receiver<EventTaskControl>,
     sink: &mut impl EventSink,
     events: &epics_base_rs::server::event_queue::EventUser,
     client_minor: u16,
@@ -7056,7 +7057,7 @@ impl<S: EventSink> Drop for FlushOnExit<S> {
 /// the dispatch thread can join it.
 pub(crate) async fn run_event_task(
     events: Arc<epics_base_rs::server::event_queue::EventUser>,
-    mut control: tokio::sync::mpsc::UnboundedReceiver<EventTaskControl>,
+    mut control: answered::Receiver<EventTaskControl>,
     ended: EndedWrites,
     mut table: impl ChannelTable,
     sink: impl EventSink,
@@ -10397,7 +10398,7 @@ mod write_notify_queue_tests {
         destroyed: super::DestroyedCids,
     ) -> bool {
         use std::future::Future;
-        let (ctl_tx, ctl_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ctl_tx, ctl_rx) = epics_base_rs::runtime::answered::channel();
         let (ends, ended) = write_end_queue();
         ends.watch(&write);
         let user = std::sync::Arc::new(epics_base_rs::server::event_queue::EventUser::new());
@@ -17517,7 +17518,7 @@ mod destroyed_channel_teardown_tests {
         let destroyed = DestroyedCids::default();
         destroyed.destroy(CID);
 
-        let (ctl_tx, ctl_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ctl_tx, ctl_rx) = answered::channel();
         let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         struct Frames(tokio::sync::mpsc::UnboundedSender<Vec<u8>>);
         impl EventSink for Frames {
@@ -17602,7 +17603,7 @@ mod destroyed_channel_teardown_tests {
             let db = Arc::new(PvDatabase::new());
             let user = Arc::new(EventUser::new());
             let mask = (EventMask::VALUE | EventMask::LOG).bits();
-            let (ctl_tx, ctl_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (ctl_tx, ctl_rx) = answered::channel();
             let destroyed = DestroyedCids::default();
             // Held as their channels would hold them.
             let mut readers = Vec::new();
@@ -17669,7 +17670,7 @@ mod destroyed_channel_teardown_tests {
         // task first runs, so it stages the retirement and then sees `None`.
         let destroyed = DestroyedCids::default();
         destroyed.destroy(7);
-        let (ctl_tx, ctl_rx) = tokio::sync::mpsc::unbounded_channel::<EventTaskControl>();
+        let (ctl_tx, ctl_rx) = answered::channel::<EventTaskControl>();
         drop(ctl_tx);
 
         let (op_tx, mut op_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -18080,7 +18081,7 @@ mod destroyed_channel_teardown_tests {
         destroyed.destroy_unannounced(7);
         let events = Arc::new(EventUser::new());
         let (ack, swept) = tokio::sync::oneshot::channel();
-        let (ctl_tx, ctl_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ctl_tx, ctl_rx) = answered::channel();
         ctl_tx
             .send(EventTaskControl::Sweep(ack))
             .expect("receiver is held");
@@ -20716,7 +20717,7 @@ mod access_change_tests {
             outbox,
             peer: PEER.parse().unwrap(),
         };
-        let (task_tx, task_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (task_tx, task_rx) = answered::channel();
         let mut task = std::pin::pin!(run_event_task(
             events,
             task_rx,

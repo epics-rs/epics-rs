@@ -819,6 +819,10 @@ impl Scene {
 
     async fn at_when_done(&self, r: &Rig, mut moving: DbSubscription, degrees: f64) {
         while moving.recv_f64().await != Some(0.0) {}
+        self.there(r, degrees);
+    }
+
+    fn there(&self, r: &Rig, degrees: f64) {
         let shown = r.shown();
         assert!((self.at(r) - degrees).abs() < 1e-3, "{shown}");
         for m in r.prog.motors {
@@ -1252,7 +1256,10 @@ impl Scene {
     }
 
     async fn put_callback(&self, r: &Rig, degrees: f64) -> PutCallback {
-        let e = self.energy(r, degrees);
+        self.put_e_callback(r, self.energy(r, degrees)).await
+    }
+
+    async fn put_e_callback(&self, r: &Rig, e: f64) -> PutCallback {
         let record = self.prog.e.trim_end_matches(".VAL");
         r.ioc
             .put_record_field_from_ca(record, "VAL", EpicsValue::Double(e))
@@ -1285,6 +1292,52 @@ impl Scene {
         self.held(&r, e).await;
     }
 
+    async fn a_same_value_again(self) {
+        let (r, _) = self.start().await;
+        let moving = self.sent_to(&r, 11.0).await;
+        self.at_when_done(&r, moving, 11.0).await;
+        r.rests().await;
+        for _ in 0..2 {
+            let put = self.put_e_callback(&r, r.f(self.prog.e)).await;
+            self.completes(&r, put).await;
+        }
+        self.there(&r, 11.0);
+        assert_eq!(r.f(self.prog.mode), 1.0, "{}", r.shown());
+    }
+
+    async fn a_same_value_after_a_stop(self) {
+        let (r, _) = self.on_the_way().await;
+        self.stop(&r).await;
+        r.rests().await;
+        let put = self.put_e_callback(&r, r.f(self.prog.e)).await;
+        self.completes(&r, put).await;
+        self.there(&r, 11.0);
+    }
+
+    async fn a_same_value_in_manual(self) {
+        let (r, _) = self.on_the_way().await;
+        r.rests().await;
+        r.ready(0.0).await;
+        let put = self.put_e_callback(&r, r.f(self.prog.e)).await;
+        self.stays(&r).await;
+        assert_eq!(r.f(self.prog.moving), 1.0, "{}", r.shown());
+        r.put(self.prog.put, 1.0).await;
+        self.completes(&r, put).await;
+        self.there(&r, 11.0);
+    }
+
+    async fn a_same_value_in_set_mode(self, use_set: &str) {
+        let (r, _) = self.start().await;
+        r.ready(0.0).await;
+        r.put(use_set, 1.0).await;
+        r.idle().await;
+        let (e, at) = (r.f(self.prog.e), self.at(&r));
+        let put = self.put_e_callback(&r, e).await;
+        self.completes(&r, put).await;
+        assert!((r.f(self.prog.e) / e - 1.0).abs() < 1e-6, "{}", r.shown());
+        assert!((self.at(&r) - at).abs() < 1e-3, "{}", r.shown());
+    }
+
     /// The limit's message stays, and the request with it.
     async fn a_switch_met_with_a_request_waiting(self) {
         let (r, _) = self.start().await;
@@ -1314,7 +1367,6 @@ impl Scene {
         self.put_to(&r, 10.6).await;
     }
 
-    /// The clamped setpoint is no request.
     /// devMotorSoft sends a VAL that was put in a move when the move is done.
     async fn a_soft_motor_starts_again(self) {
         let (r, _) = self.start().await;
@@ -1329,6 +1381,7 @@ impl Scene {
         assert_eq!(r.f(self.prog.moving), 1.0, "{}", r.shown());
     }
 
+    /// The clamped setpoint is no request.
     async fn a_limit_under_the_motor_in_auto(self, limit: &str) {
         let (r, _) = self.start().await;
         let moving = self.sent_to(&r, 11.0).await;
@@ -1476,6 +1529,10 @@ cases! {
     kohzu_a_put_callback_over_a_stop: kohzu().free().a_put_callback_over_a_stop();
     kohzu_a_switch_met_with_a_request_waiting: kohzu().a_switch_met_with_a_request_waiting();
     kohzu_a_refusal_with_a_request_waiting: kohzu().free().a_refusal_with_a_request_waiting();
+    kohzu_a_same_value_again: kohzu().free().a_same_value_again();
+    kohzu_a_same_value_after_a_stop: kohzu().free().a_same_value_after_a_stop();
+    kohzu_a_same_value_in_manual: kohzu().free().a_same_value_in_manual();
+    kohzu_a_same_value_in_set_mode: kohzu().free().a_same_value_in_set_mode("M:KohzuUseSetBO");
     kohzu_a_scan: kohzu().free().a_scan();
     kohzu_a_limit_under_theta: kohzu().free().a_limit_under_the_motor_in_auto("M:th.HLM");
 
@@ -1512,6 +1569,10 @@ cases! {
     ml_mono_a_put_callback_over_a_stop: ml_mono().free().a_put_callback_over_a_stop();
     ml_mono_a_switch_met_with_a_request_waiting: ml_mono().a_switch_met_with_a_request_waiting();
     ml_mono_a_refusal_with_a_request_waiting: ml_mono().free().a_refusal_with_a_request_waiting();
+    ml_mono_a_same_value_again: ml_mono().free().a_same_value_again();
+    ml_mono_a_same_value_after_a_stop: ml_mono().free().a_same_value_after_a_stop();
+    ml_mono_a_same_value_in_manual: ml_mono().free().a_same_value_in_manual();
+    ml_mono_a_same_value_in_set_mode: ml_mono().free().a_same_value_in_set_mode("M:ml_monoUseSet");
     ml_mono_a_scan: ml_mono().free().a_scan();
     ml_mono_a_limit_under_theta: ml_mono().free().a_limit_under_the_motor_in_auto("M:th.HLM");
     ml_mono_a_limit_under_theta2: ml_mono().free().a_limit_under_the_motor_in_auto("M:th2.HLM");
@@ -1529,6 +1590,10 @@ cases! {
     hr_a_put_callback_over_a_stop: hr().free().a_put_callback_over_a_stop();
     hr_a_switch_met_with_a_request_waiting: hr().a_switch_met_with_a_request_waiting();
     hr_a_refusal_with_a_request_waiting: hr().free().a_refusal_with_a_request_waiting();
+    hr_a_same_value_again: hr().free().a_same_value_again();
+    hr_a_same_value_after_a_stop: hr().free().a_same_value_after_a_stop();
+    hr_a_same_value_in_manual: hr().free().a_same_value_in_manual();
+    hr_a_same_value_in_set_mode: hr().free().a_same_value_in_set_mode("M:HR1_UseSetBO");
     hr_a_scan: hr().free().a_scan();
     hr_a_limit_under_phi1: hr().free().a_limit_under_the_motor_in_auto("M:p1.HLM");
     hr_a_limit_under_phi2: hr().free().a_limit_under_the_motor_in_auto("M:p2.HLM");

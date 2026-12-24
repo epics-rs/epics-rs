@@ -66,6 +66,10 @@ monitor ccMode;
 short   ml_monoMoving; 
 assign  ml_monoMoving to "{P}ml_monoMoving";
 monitor ml_monoMoving;
+evflag  ml_monoMoving_mon;
+sync    ml_monoMoving ml_monoMoving_mon;
+short   movingNow;
+assign  movingNow to "{P}ml_monoMoving";
 
 short   ml_monoDone; 
 
@@ -666,6 +670,7 @@ state initSequence {
 state waitForCmndEnter {
 	when (initSeqDone && delay(.1)) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmndEnter:initSeqDone\n");
+		efClear(ml_monoMoving_mon);
 	} state waitForCmndReady
 
 	when (!initSeqDone) {
@@ -776,6 +781,14 @@ state waitForCmnd {
 		REQUESTS;
 	} state request
 
+	/* C defect: had no arm for Moving, which a put of the value already shown
+	 * raises too, and which then stayed Busy until the next move. */
+	when (efTestAndClear(ml_monoMoving_mon)) {
+		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:ml_monoMoving_mon\n");
+		pvGet(movingNow);
+		REQUESTS;
+	} state busyChanged
+
 	when (putVals && delay(.1)) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:putVals\n");
 	} state move_ml_mono
@@ -834,6 +847,15 @@ state request {
 
 	when () {
 	} state waitForCmnd
+}
+
+state busyChanged {
+	when (asked) {
+	} state request
+	when (movingNow > 0) {
+	} state eChanged
+	when () {
+	} state waitForCmndReady
 }
 
 state tweak {

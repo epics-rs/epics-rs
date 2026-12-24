@@ -82,6 +82,8 @@ assign  hr_Moving to "{P}HR{N}_Moving";
 monitor	hr_Moving;
 evflag  hr_Moving_mon;
 sync    hr_Moving hr_Moving_mon;
+short   movingNow;
+assign  movingNow to "{P}HR{N}_Moving";
 
 short	hr_Done;
 
@@ -665,6 +667,7 @@ ss hr_Ctl
 		}
 		when (initSeqDone && delay(.1)) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmdEnter: initSeqDone\n");
+			efClear(hr_Moving_mon);
 		} state waitForCmndReady
 
 	    when (!initSeqDone) {
@@ -860,8 +863,9 @@ ss hr_Ctl
 			pvPut(seqMsg2);
 		} state waitForCmndReady
 
-		when (efTest(hr_Moving_mon)) {
-			efClear(hr_Moving_mon);
+		when (efTestAndClear(hr_Moving_mon)) {
+			pvGet(movingNow);
+			REQUESTS;
 		} state checkAutoMode
 		
 		when ((!phi1Dmov || !phi2Dmov) && delay(.1)) {
@@ -906,15 +910,14 @@ ss hr_Ctl
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:checkAutoMode: entry\n");
 		}
-		/* C defect: a Moving of 0, the echo of waitForCmndReady's own Done
-		 * put among them, went on in auto mode through checkDone back into
-		 * waitForCmndEnter, whose efClears dropped a client's next move put
-		 * once it saw Done. A Moving of 0 has no Busy to answer. */
-		when (!hr_Moving) {
-		} state waitForCmnd
-		when (autoMode) {
-		} state checkDone
-		when (1) {
+		when (asked) {
+		} state request
+		/* C defect: a Moving raised by a put of the value already shown was
+		 * answered with Done, also where a stop had left the motors short
+		 * of it. */
+		when (movingNow > 0) {
+		} state eChanged
+		when () {
 		} state waitForCmnd
 	}
 
@@ -1368,6 +1371,7 @@ ss hr_Ctl
 			}
 			pvPut(lambdaRdbk);
 			pvPut(ERdbk);
+			hr_Done = 1;
 		} state waitForCmndEnter
 	}
 

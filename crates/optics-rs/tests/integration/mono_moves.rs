@@ -554,9 +554,10 @@ fn scene(prog: &'static Prog, mut axes: Vec<Axis>) -> Scene {
     }
 }
 
-/// The program to hold in calcMovements, and until when.
+/// The program to hold, the start of the state's name, and until when.
 struct Hold {
     tid: SeqThreadId,
+    state: &'static str,
     until: std::sync::mpsc::Receiver<()>,
 }
 
@@ -689,12 +690,16 @@ impl Scene {
     /// and the switch stays closed for the first half degree of the way back.
     async fn on_the_switch(&self) -> (Rig, Stops) {
         let (r, stops) = self.start().await;
-        self.drive(&r, 14.0).await;
+        self.onto_the_switch(&r).await;
+        (r, stops)
+    }
+
+    async fn onto_the_switch(&self, r: &Rig) {
+        self.drive(r, 14.0).await;
         r.until("the first motor on its switch", |r| self.on_switch(r))
             .await;
         r.idle().await;
         r.set_switches(self.axes[0].name, -1e9, (SWITCH - 0.5) * self.degree);
-        (r, stops)
     }
 
     /// A new energy drives the first motor into its switch: all are stopped,
@@ -762,6 +767,30 @@ impl Scene {
         self.assert_ended_by_switch(&r, &[self.hit]);
         let after: Vec<usize> = before.iter().map(|n| n + 1).collect();
         assert_eq!(stops.so_far(), after, "{}", r.shown());
+    }
+
+    /// The motor refuses, and has its setpoint back before the program looks at
+    /// it: that ends as the first did too, and so does the next.
+    async fn a_new_energy_further_in_refused_at_once(self) {
+        let (r, hold) = self.start_held_by(&self.put1()).await;
+        self.onto_the_switch(&r).await;
+        r.ready(1.0).await;
+        let (val, rbv) = (self.first("VAL"), self.first("RBV"));
+        for degrees in [14.0, 14.5] {
+            let mut stops = Stops::of(&r).await;
+            let go = self.stopped_in("move", &r, &hold, degrees).await;
+            r.until("the setpoint back", |r| r.f(&val) == r.f(&rbv))
+                .await;
+            drop(go);
+            self.hit_shown(&r, &[self.hit]).await;
+            r.rests().await;
+            self.assert_ended_by_switch(&r, &[self.hit]);
+            let once = vec![1; r.prog.motors.len()];
+            assert_eq!(stops.so_far(), once, "{}", r.shown());
+            r.put(r.prog.ack, 1.0).await;
+            r.put(r.prog.mode, 1.0).await;
+            r.ready(1.0).await;
+        }
     }
 
     /// The switch opens and closes again while the others slow down.
@@ -1554,20 +1583,23 @@ impl Scene {
         self.put_to(&r, 10.5).await;
     }
 
-    /// `target`, a setpoint of the motors, can hold the program in calcMovements.
+    /// `target`, a setpoint of the motors, can hold the program in calcMovements,
+    /// and `put1` in the drive, behind the motors' puts.
     async fn start_held_by(&self, target: &str) -> (Rig, Arc<Mutex<Option<Hold>>>) {
         let hold = Arc::<Mutex<Option<Hold>>>::default();
         let held = hold.clone();
         let builder = IocBuilder::new().register_subroutine("hold", move |_| {
-            let here = |h: &mut Hold| seq_current_state(h.tid) == Some("calcMovements");
+            let here =
+                |h: &mut Hold| seq_current_state(h.tid).is_some_and(|now| now.starts_with(h.state));
             let hold = held.lock().unwrap().take_if(here);
             if let Some(hold) = hold {
                 let _ = hold.until.recv();
             }
             Ok(0)
         });
+        let rtyp = if target == self.put1() { "bo" } else { "ao" };
         let records = format!(
-            "record(ao, \"{target}\") {{ field(FLNK, \"M:hold\") }}\n\
+            "record({rtyp}, \"{target}\") {{ field(FLNK, \"M:hold\") }}\n\
              record(sub, \"M:hold\") {{ field(SNAM, \"hold\") }}\n"
         );
         let r = local_on(builder, self.prog, &self.axes, &records).await;
@@ -1582,8 +1614,19 @@ impl Scene {
         hold: &Mutex<Option<Hold>>,
         degrees: f64,
     ) -> std::sync::mpsc::Sender<()> {
+        self.stopped_in("calcMovements", r, hold, degrees).await
+    }
+
+    async fn stopped_in(
+        &self,
+        state: &'static str,
+        r: &Rig,
+        hold: &Mutex<Option<Hold>>,
+        degrees: f64,
+    ) -> std::sync::mpsc::Sender<()> {
         let (go, until) = std::sync::mpsc::channel();
-        *hold.lock().unwrap() = Some(Hold { tid: r.tid, until });
+        let tid = r.tid;
+        *hold.lock().unwrap() = Some(Hold { tid, state, until });
         self.request(r, degrees).await;
         r.until("the program held", |_| hold.lock().unwrap().is_none())
             .await;
@@ -1860,13 +1903,18 @@ impl Scene {
         }
     }
 
+    /// The record that Put processes when it goes back to 0.
+    fn put1(&self) -> String {
+        format!("{}1", self.prog.put.trim_end_matches("BO"))
+    }
+
     /// A script waits for Put to go back to 0, and then looks at the motors.
     async fn put_goes_back_behind_the_motors(self) {
-        let put1 = self.prog.put.trim_end_matches("BO");
         let sent = |i: usize| format!("M:sent{i}");
         let motors = self.prog.motors;
         let mut records = format!(
-            "record(bo, \"{put1}1\") {{ field(FLNK, \"{}\") }}\n",
+            "record(bo, \"{}\") {{ field(FLNK, \"{}\") }}\n",
+            self.put1(),
             sent(0)
         );
         for (i, m) in motors.iter().enumerate() {
@@ -2680,6 +2728,7 @@ cases! {
     kohzu_its_own_record_leaves_the_switch: kohzu().its_own_record_drives_it_off();
     kohzu_a_new_energy_leaves_the_switch: kohzu().a_new_energy_drives_it_off();
     kohzu_a_new_energy_further_in: kohzu().a_new_energy_further_in_ends_the_same_way();
+    kohzu_a_new_energy_refused_at_the_switch: kohzu().a_new_energy_further_in_refused_at_once();
     kohzu_a_bouncing_switch: kohzu().a_bouncing_switch_stops_all_once();
     kohzu_two_switches: kohzu().two_switches_stop_all_once("Theta Motor hit a limit switch!", 95.0, 90.0);
     kohzu_a_switch_left_and_met_again: kohzu().a_switch_left_and_met_again_counts();
@@ -2689,6 +2738,7 @@ cases! {
     kohzu_soft_its_own_record_leaves_the_switch: kohzu_soft().its_own_record_drives_it_off();
     kohzu_soft_a_new_energy_leaves_the_switch: kohzu_soft().a_new_energy_drives_it_off();
     kohzu_soft_a_new_energy_further_in: kohzu_soft().a_new_energy_further_in_ends_the_same_way();
+    kohzu_soft_a_new_energy_refused_at_the_switch: kohzu_soft().a_new_energy_further_in_refused_at_once();
     kohzu_soft_a_bouncing_switch: kohzu_soft().a_bouncing_switch_stops_all_once();
     kohzu_soft_two_switches: kohzu_soft().two_switches_stop_all_once("Theta Motor hit a limit switch!", 95.0, 90.0);
     kohzu_soft_a_switch_left_and_met_again: kohzu_soft().a_switch_left_and_met_again_counts();
@@ -2698,6 +2748,7 @@ cases! {
     ml_mono_its_own_record_leaves_the_switch: ml_mono().its_own_record_drives_it_off();
     ml_mono_a_new_energy_leaves_the_switch: ml_mono().a_new_energy_drives_it_off();
     ml_mono_a_new_energy_further_in: ml_mono().a_new_energy_further_in_ends_the_same_way();
+    ml_mono_a_new_energy_refused_at_the_switch: ml_mono().a_new_energy_further_in_refused_at_once();
     ml_mono_a_bouncing_switch: ml_mono().a_bouncing_switch_stops_all_once();
     ml_mono_two_switches: ml_mono().two_switches_stop_all_once("Theta Motor hit a limit switch!", 95.0, 90.0);
     ml_mono_a_switch_left_and_met_again: ml_mono().a_switch_left_and_met_again_counts();
@@ -2707,6 +2758,7 @@ cases! {
     hr_its_own_record_leaves_the_switch: hr().its_own_record_drives_it_off();
     hr_a_new_energy_leaves_the_switch: hr().a_new_energy_drives_it_off();
     hr_a_new_energy_further_in: hr().a_new_energy_further_in_ends_the_same_way();
+    hr_a_new_energy_refused_at_the_switch: hr().a_new_energy_further_in_refused_at_once();
     hr_a_bouncing_switch: hr().a_bouncing_switch_stops_all_once();
     hr_two_switches: hr().two_switches_stop_all_once("Theta 2 motor hit a limit switch !", 210_000.0, 220_000.0);
     hr_a_switch_left_and_met_again: hr().a_switch_left_and_met_again_counts();

@@ -684,8 +684,8 @@ short	tuned;
 #define LS_CLOSED	(LS_BITS(LS_PHI1, phi1Hls, phi1Lls) | LS_BITS(LS_PHI2, phi2Hls, phi2Lls))
 #define READ_MOTORS	READ_MOTOR(LS_PHI1, phi1Rests, phi1MotRdbk, phi1Hls, phi1Lls); \
 	READ_MOTOR(LS_PHI2, phi2Rests, phi2MotRdbk, phi2Hls, phi2Lls)
-#define LS_AHEAD	(LS_BITS(LS_PHI1, phi1MotCmd > phi1MotRdbk, phi1MotCmd < phi1MotRdbk) \
-	| LS_BITS(LS_PHI2, phi2MotCmd > phi2MotRdbk, phi2MotCmd < phi2MotRdbk))
+#define LS_AHEAD	(LS_BITS(LS_PHI1, phi1MotDesired > phi1MotRdbk, phi1MotDesired < phi1MotRdbk) \
+	| LS_BITS(LS_PHI2, phi2MotDesired > phi2MotRdbk, phi2MotDesired < phi2MotRdbk))
 
 ss hr_Ctl
 {

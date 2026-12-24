@@ -625,9 +625,9 @@ int willViolateLimit;
 	READ_MOTOR(LS_Y, yRests, yMotRdbk, yHls, yLls); \
 	READ_MOTOR(LS_Z, zRests, zMotRdbk, zHls, zLls)
 #define LS_AHEAD	((useSetMode == 0) * \
-	(LS_BITS(LS_THETA, thetaMotCmd > thetaMotRdbk, thetaMotCmd < thetaMotRdbk) \
-	| LS_BITS(LS_Y, yMotCmd > yMotRdbk, yMotCmd < yMotRdbk) \
-	| LS_BITS(LS_Z, zMotCmd > zMotRdbk, zMotCmd < zMotRdbk)))
+	(LS_BITS(LS_THETA, thetaMotDesired > thetaMotRdbk, thetaMotDesired < thetaMotRdbk) \
+	| LS_BITS(LS_Y, yMotDesired > yMotRdbk, yMotDesired < yMotRdbk) \
+	| LS_BITS(LS_Z, zMotDesired > zMotRdbk, zMotDesired < zMotRdbk)))
 
 ss kohzuCtl {
 state init {

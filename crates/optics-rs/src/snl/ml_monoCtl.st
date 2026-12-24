@@ -581,9 +581,9 @@ double temp;
 	READ_MOTOR(LS_THETA2, theta2Rests, theta2MotRdbk, theta2Hls, theta2Lls); \
 	READ_MOTOR(LS_Z, zRests, zMotRdbk, zHls, zLls)
 #define LS_AHEAD	((useSetMode == 0) * \
-	(LS_BITS(LS_THETA, thetaMotCmd > thetaMotRdbk, thetaMotCmd < thetaMotRdbk) \
-	| LS_BITS(LS_THETA2, theta2MotCmd > theta2MotRdbk, theta2MotCmd < theta2MotRdbk) \
-	| LS_BITS(LS_Z, zMotCmd > zMotRdbk, zMotCmd < zMotRdbk)))
+	(LS_BITS(LS_THETA, thetaMotDesired > thetaMotRdbk, thetaMotDesired < thetaMotRdbk) \
+	| LS_BITS(LS_THETA2, theta2MotDesired > theta2MotRdbk, theta2MotDesired < theta2MotRdbk) \
+	| LS_BITS(LS_Z, zMotDesired > zMotRdbk, zMotDesired < zMotRdbk)))
 
 ss ml_monoCtl {
 state init {

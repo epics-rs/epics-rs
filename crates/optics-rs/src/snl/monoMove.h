@@ -49,7 +49,7 @@
  *	MOTORS_LOST	LOST of any motor
  *	STOPS_LOST	STOP_LOST of every motor
  *	LS_CLOSED	LS_BITS of all motors
- *	LS_AHEAD	LS_BITS of the switches its commands lead towards
+ *	LS_AHEAD	LS_BITS of the switches its targets lead towards
  *	READ_MOTORS	READ_MOTOR of every motor
  */
 
@@ -124,9 +124,10 @@ int	stopping;
 
 /* A server's refusal and a soft limit show only in the motor's own setpoint,
  * which is back where it was. One that moved elsewhere was stopped or sent on
- * by somebody. */
+ * by somebody; a closed switch in the way is LS_HIT's. */
 #define LOST(MOTOR, CMD, TARGET, WAS) \
-	((sent & (MOTOR)) && pvGet(CMD) == pvStatOK && CMD == WAS && CMD != TARGET)
+	((sent & (MOTOR)) && !(LS_CLOSED & LS_AHEAD & 3*(MOTOR)) \
+	&& pvGet(CMD) == pvStatOK && CMD == WAS && CMD != TARGET)
 
 #define MOVE_REFUSED \
 	pvPut(seqMsg1); \

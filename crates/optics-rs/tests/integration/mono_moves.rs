@@ -1855,25 +1855,99 @@ impl Scene {
         assert_eq!(r.f(self.prog.mode), 1.0, "{}", r.shown());
     }
 
-    async fn a_same_value_after_a_stop(self) {
+    /// Stopped short of the 11 degrees that are shown.
+    async fn stopped_on_the_way(&self) -> Rig {
         let (r, _) = self.on_the_way().await;
         self.stop(&r).await;
         r.rests().await;
+        r
+    }
+
+    async fn a_same_value_after_a_stop_drives(self) {
+        let r = self.stopped_on_the_way().await;
         let put = self.put_e_callback(&r, r.f(self.prog.e)).await;
         self.completes(&r, put).await;
         self.there(&r, 11.0);
     }
 
-    async fn a_same_value_in_manual(self) {
+    async fn a_same_value_after_a_stop(self) {
+        let r = self.stopped_on_the_way().await;
+        let put = self.put_e_callback(&r, r.f(self.prog.e)).await;
+        self.completes(&r, put).await;
+        self.stays_and_put_drives(&r).await;
+    }
+
+    /// Nothing but an operator's Put takes the motors on to 11 degrees.
+    async fn stays_and_put_drives(&self, r: &Rig) {
+        self.stays(r).await;
+        assert!(self.at(r) < 10.5, "{}", r.shown());
+        assert_eq!(r.f(self.prog.mode), 1.0, "{}", r.shown());
+        self.put_to(r, 11.0).await;
+    }
+
+    async fn a_setpoint_processed_after_a_stop(self, setpoints: &[&str]) {
+        let r = self.stopped_on_the_way().await;
+        for setpoint in setpoints {
+            r.ioc.process_record(setpoint).await.unwrap();
+            r.moving_ends().await;
+            self.stays(&r).await;
+        }
+        self.stays_and_put_drives(&r).await;
+    }
+
+    /// A record of the site that processes the energy to read it.
+    async fn a_site_that_reads_the_energy(self) {
+        let site = format!(
+            r#"record(calc, "T:reads") {{
+                field(INPA, "{} PP NMS") field(CALC, "A") field(SCAN, ".1 second")
+            }}"#,
+            self.prog.e.trim_end_matches(".VAL")
+        );
+        let r = local(self.prog, &self.axes, &site).await;
+        self.auto(&r).await;
+        let _moving = self.sent_to(&r, 11.0).await;
+        self.under_way(&r).await;
+        self.stop(&r).await;
+        r.rests().await;
+        let mut moving = DbSubscription::subscribe(&r.ioc, self.prog.moving)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            while moving.recv_f64().await != Some(1.0) {}
+            while moving.recv_f64().await != Some(0.0) {}
+        }
+        r.put("T:reads.SCAN", 0.0).await;
+        self.stays_and_put_drives(&r).await;
+    }
+
+    async fn a_new_soft_limit_after_a_stop(self) {
+        let r = self.stopped_on_the_way().await;
+        let limit = self.first("HLM");
+        let was = r.f(&limit);
+        for to in [0.95 * was, 10.8 * self.degree, was] {
+            r.put(&limit, to).await;
+            self.stays(&r).await;
+        }
+    }
+
+    async fn a_same_value_in_manual_waits_for_put(self) {
         let (r, _) = self.on_the_way().await;
         r.rests().await;
         r.ready(0.0).await;
         let put = self.put_e_callback(&r, r.f(self.prog.e)).await;
-        self.stays(&r).await;
-        assert_eq!(r.f(self.prog.moving), 1.0, "{}", r.shown());
         r.put(self.prog.put, 1.0).await;
         self.completes(&r, put).await;
         self.there(&r, 11.0);
+    }
+
+    async fn a_same_value_in_manual(self) {
+        let r = self.stopped_on_the_way().await;
+        r.ready(0.0).await;
+        let put = self.put_e_callback(&r, r.f(self.prog.e)).await;
+        self.completes(&r, put).await;
+        self.stays(&r).await;
+        assert!(self.at(&r) < 10.5, "{}", r.shown());
+        self.put_to(&r, 11.0).await;
     }
 
     async fn a_same_value_in_set_mode(self, use_set: &str) {
@@ -2399,8 +2473,9 @@ cases! {
     kohzu_a_switch_met_with_a_request_waiting: kohzu().a_switch_met_with_a_request_waiting();
     kohzu_a_refusal_with_a_request_waiting: kohzu().free().a_refusal_at_the_drive_with_a_request_waiting("M:KohzuThetaSetAO");
     kohzu_a_same_value_again: kohzu().free().a_same_value_again();
-    kohzu_a_same_value_after_a_stop: kohzu().free().a_same_value_after_a_stop();
-    kohzu_a_same_value_in_manual: kohzu().free().a_same_value_in_manual();
+    kohzu_a_same_value_after_a_stop: kohzu().free().a_same_value_after_a_stop_drives();
+    kohzu_a_new_soft_limit_after_a_stop: kohzu().free().a_new_soft_limit_after_a_stop();
+    kohzu_a_same_value_in_manual: kohzu().free().a_same_value_in_manual_waits_for_put();
     kohzu_a_same_value_in_set_mode: kohzu().free().a_same_value_in_set_mode("M:KohzuUseSetBO");
     kohzu_a_scan: kohzu().free().a_scan();
     kohzu_a_limit_under_theta: kohzu().free().a_limit_under_the_motor_in_auto("M:th.HLM");
@@ -2427,6 +2502,9 @@ cases! {
     kohzu_soft_a_put_callback_over_a_stop: kohzu_soft().free().a_put_callback_over_a_stop();
     kohzu_soft_a_switch_met_with_a_request_waiting: kohzu_soft().a_switch_met_with_a_request_waiting();
     kohzu_soft_a_refusal_with_a_request_waiting: kohzu_soft().free().a_refusal_at_the_drive_with_a_request_waiting("M:m:ThetaSet");
+    kohzu_soft_a_setpoint_processed_after_a_stop: kohzu_soft().free().a_setpoint_processed_after_a_stop(&["M:m:E", "M:m:Lambda", "M:m:Theta"]);
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_a_new_soft_limit_after_a_stop: kohzu_soft().free().a_new_soft_limit_after_a_stop();
     kohzu_soft_a_scan: kohzu_soft().free().a_scan();
     #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_limit_under_theta: kohzu_soft().free().a_limit_under_the_motor_in_auto("M:th.HLM");
@@ -2456,6 +2534,9 @@ cases! {
     ml_mono_a_refusal_with_a_request_waiting: ml_mono().free().a_refusal_at_the_drive_with_a_request_waiting("M:ml_monoThetaSet");
     ml_mono_a_same_value_again: ml_mono().free().a_same_value_again();
     ml_mono_a_same_value_after_a_stop: ml_mono().free().a_same_value_after_a_stop();
+    ml_mono_a_setpoint_processed_after_a_stop: ml_mono().free().a_setpoint_processed_after_a_stop(&["M:ml_monoE", "M:ml_monoLambda", "M:ml_monoTheta"]);
+    ml_mono_a_site_that_reads_the_energy: ml_mono().free().a_site_that_reads_the_energy();
+    ml_mono_a_new_soft_limit_after_a_stop: ml_mono().free().a_new_soft_limit_after_a_stop();
     ml_mono_a_same_value_in_manual: ml_mono().free().a_same_value_in_manual();
     ml_mono_a_same_value_in_set_mode: ml_mono().free().a_same_value_in_set_mode("M:ml_monoUseSet");
     ml_mono_a_scan: ml_mono().free().a_scan();
@@ -2481,6 +2562,9 @@ cases! {
     hr_a_refusal_with_a_request_waiting: hr().free().a_refusal_with_a_request_waiting();
     hr_a_same_value_again: hr().free().a_same_value_again();
     hr_a_same_value_after_a_stop: hr().free().a_same_value_after_a_stop();
+    hr_a_setpoint_processed_after_a_stop: hr().free().a_setpoint_processed_after_a_stop(&["M:HR1_EAO", "M:HR1_LambdaAO", "M:HR1_Theta1AO", "M:HR1_Theta2AO"]);
+    hr_a_site_that_reads_the_energy: hr().free().a_site_that_reads_the_energy();
+    hr_a_new_soft_limit_after_a_stop: hr().free().a_new_soft_limit_after_a_stop();
     hr_a_same_value_in_manual: hr().free().a_same_value_in_manual();
     hr_a_same_value_in_set_mode: hr().free().a_same_value_in_set_mode("M:HR1_UseSetBO");
     hr_a_detuned_crystal_2_put_again: hr().free().a_detuned_crystal_2_put_again(0.0);

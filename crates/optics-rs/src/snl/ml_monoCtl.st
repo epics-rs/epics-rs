@@ -800,13 +800,12 @@ state waitForCmnd {
 		REQUESTS;
 	} state request
 
-	/* C defect: had no arm for Moving, which a put of the value already shown
-	 * raises too, and which then stayed Busy until the next move. */
-	when (efTestAndClear(ml_monoMoving_mon)) {
+	/* A setpoint processed, or put as it is shown, raises Moving too. It sends
+	 * no motor: after a stop that would be a start by itself.
+	 * C defect: had no arm for it, and stayed Busy until the next move. */
+	when (efTestAndClear(ml_monoMoving_mon) && ml_monoMoving) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:ml_monoMoving_mon\n");
-		pvGet(movingNow);
-		REQUESTS;
-	} state busyChanged
+	} state waitForCmndReady
 
 	when (putVals && delay(.1)) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:putVals\n");
@@ -866,16 +865,6 @@ state request {
 
 	when () {
 	} state waitForCmnd
-}
-
-state busyChanged {
-	when (asked) {
-	} state request
-	when (movingNow > 0) {
-		ml_monoDone = 0;
-	} state eChanged
-	when () {
-	} state waitForCmndReady
 }
 
 state tweak {

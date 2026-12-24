@@ -995,8 +995,6 @@ ss hr_Ctl
 		} state waitForCmndReady
 
 		when (efTestAndClear(hr_Moving_mon)) {
-			pvGet(movingNow);
-			REQUESTS;
 		} state checkAutoMode
 		
 		when ((!phi1Dmov || !phi2Dmov) && delay(.1)) {
@@ -1042,14 +1040,11 @@ ss hr_Ctl
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:checkAutoMode: entry\n");
 		}
-		when (asked) {
-		} state request
-		/* C defect: a Moving raised by a put of the value already shown was
-		 * answered with Done, also where a stop had left the motors short
-		 * of it. */
-		when (movingNow > 0) {
-			hr_Done = 0;
-		} state thChanged
+		/* A setpoint processed, or put as it is shown, raises Moving too. It
+		 * sends no motor: after a stop that would be a start by itself.
+		 * C defect: in Manual Moving then stayed at 1 until the next Put. */
+		when (hr_Moving) {
+		} state waitForCmndReady
 		when () {
 		} state waitForCmnd
 	}

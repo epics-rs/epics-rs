@@ -4252,7 +4252,7 @@ impl CaChannel {
         let (tx, queue) = subscription::MonitorQueue::on(&self.conn_tx, monitor_queue_size());
         let consumer = subscription::Consumer::Handle(tx);
         let subid = self
-            .subscribe_consumer(deadband, mask, kind, consumer, false)
+            .subscribe_consumer(deadband, mask, kind, consumer, subscription::Asker::Caller)
             .await?;
         Ok(MonitorHandle {
             subid,
@@ -4308,18 +4308,19 @@ impl CaChannel {
         callback: Box<dyn FnMut(CaResult<Snapshot>) + Send>,
     ) -> CaResult<CallbackMonitor> {
         let (channel, capacity) = (&self.conn_tx, monitor_queue_size());
-        self.subscribe_calling(mask, kind, false, |gone| {
+        self.subscribe_calling(mask, kind, subscription::Asker::Caller, |gone| {
             subscription::Consumer::callback(callback, gone, channel, capacity)
         })
         .await
     }
 
-    /// Subscribe `sink`, called by the circuit's read loop with each update
-    /// in the place the circuit carries it, among every other subscription's
-    /// on the circuit: before anything read after it is delivered. Holds the
-    /// circuit while it runs, so it must neither block nor panic. One that
-    /// `processes_record` waits for the links opened or lost with this one
-    /// ([`link_sets`]).
+    /// Subscribe a record link's `sink`, called by the circuit's read loop
+    /// with each update in the place the circuit carries it, among every other
+    /// subscription's on the circuit: before anything read after it is
+    /// delivered. Holds the circuit while it runs, so it must neither block nor
+    /// panic. One that `processes_record` waits for the links opened or lost
+    /// with this one ([`link_sets`]). What a circuit cannot carry is no error:
+    /// the next connect asks again.
     pub(crate) async fn subscribe_direct(
         &self,
         mask: u16,
@@ -4329,9 +4330,12 @@ impl CaChannel {
         sink: subscription::DirectSink,
     ) -> CaResult<CallbackMonitor> {
         let kind = subscription::SubscribeType::derived(enum_readback, false, req_count);
-        self.subscribe_calling(mask, kind, processes_record, |gone| {
-            subscription::Consumer::Direct(sink, gone)
-        })
+        self.subscribe_calling(
+            mask,
+            kind,
+            subscription::Asker::Link { processes_record },
+            |gone| subscription::Consumer::Direct(sink, gone),
+        )
         .await
     }
 
@@ -4345,7 +4349,7 @@ impl CaChannel {
         sink: subscription::DirectSink,
     ) -> CaResult<CallbackMonitor> {
         let kind = subscription::SubscribeType::Fixed { dbr_type, count };
-        self.subscribe_calling(mask, kind, false, |gone| {
+        self.subscribe_calling(mask, kind, subscription::Asker::Caller, |gone| {
             subscription::Consumer::Direct(sink, gone)
         })
         .await
@@ -4355,7 +4359,7 @@ impl CaChannel {
         &self,
         mask: u16,
         kind: subscription::SubscribeType,
-        processes_record: bool,
+        asker: subscription::Asker,
         consumer: impl FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> subscription::Consumer,
     ) -> CaResult<CallbackMonitor> {
         let mut monitor = CallbackMonitor {
@@ -4366,7 +4370,7 @@ impl CaChannel {
         };
         let consumer = consumer(monitor.gone.clone());
         monitor.subid = self
-            .subscribe_consumer(0.0, mask, kind, consumer, processes_record)
+            .subscribe_consumer(0.0, mask, kind, consumer, asker)
             .await?;
         Ok(monitor)
     }
@@ -4417,7 +4421,7 @@ impl CaChannel {
         mask: u16,
         kind: subscription::SubscribeType,
         consumer: subscription::Consumer,
-        processes_record: bool,
+        asker: subscription::Asker,
     ) -> CaResult<u32> {
         if self.refused {
             return Err(self.not_connected());
@@ -4431,7 +4435,22 @@ impl CaChannel {
         let id = subid.get();
         let sink = subscription::OwnedSink::new(consumer, deadband);
         let begun = self.subids.begun().add(self.cid, &subid, &sink);
-        self.ask_events(&subid, mask, kind, &sink, processes_record, &begun)?;
+        let asked = || self.ask_events(&subid, mask, kind, &sink, &begun);
+        let processes_record = match asker {
+            subscription::Asker::Caller => {
+                asked()?;
+                false
+            }
+            subscription::Asker::Link { processes_record } => {
+                // The rest is the coordinator's to ask: what processes a record
+                // when its link set lets it, and what this circuit cannot
+                // carry at each later connect.
+                if !processes_record {
+                    let _ = asked();
+                }
+                processes_record
+            }
+        };
         self.coord_tx
             .send(CoordRequest::Subscribe(subscription::NewSubscription {
                 subid,
@@ -4450,15 +4469,13 @@ impl CaChannel {
     /// circuit, behind what was asked there before, as `nciu::subscribe` does
     /// (`nciu.h:370-377`): an unresponsive circuit's too, whose server answers
     /// when it recovers. Without a word in `begun` the coordinator is to send
-    /// it: at the connect, or as the link set of what processes a record lets
-    /// it.
+    /// it, at the connect.
     fn ask_events(
         &self,
         subid: &types::Subid,
         mask: u16,
         mut kind: subscription::SubscribeType,
         sink: &subscription::OwnedSink,
-        processes_record: bool,
         begun: &subscription::Beginning,
     ) -> CaResult<()> {
         let Some(snap) = self.snapshots.get(&self.cid) else {
@@ -4470,9 +4487,6 @@ impl CaChannel {
         let (data_type, count) = kind
             .connect(snap.native_type, snap.element_count, false)
             .wire(snap.element_count, peer_minor)?;
-        if processes_record {
-            return Ok(());
-        }
         let frame =
             transport::event_add_frame(snap.sid, data_type, count, subid.get(), mask, peer_minor)
                 .ok_or(CaError::BadCount)?;
@@ -5978,6 +5992,7 @@ fn keep_subscription(
         installed: None,
         processes_record: new.processes_record,
         needs_restore: true,
+        held: false,
     };
     if let Some(begun) = new.begun.take()
         && let Some(asked) = begun.asked
@@ -6050,17 +6065,16 @@ fn subscribe_released(
     if let Some(ch) = channels.get(&cid)
         && let Some((native, circuit)) = ch.link.circuit_and_type()
     {
-        subscriptions.restore_for_channel(
-            cid,
-            ch.sid,
-            native,
-            ch.element_count,
-            false,
-            ch.server_addr.unwrap(),
+        let on = subscription::AskOn {
+            sid: ch.sid,
+            native_type: native,
+            element_count: ch.element_count,
+            native_changed: false,
+            server_addr: ch.server_addr.unwrap(),
             circuit,
-            false,
-            transport_tx,
-        );
+            held: false,
+        };
+        subscriptions.ask_held(cid, &on, transport_tx);
     }
 }
 
@@ -12029,6 +12043,22 @@ mod review_race_tests {
         assert_eq!(event_adds(&mut r).await, Vec::<u32>::new());
     }
 
+    #[epics_macros_rs::epics_test]
+    async fn a_set_lets_go_only_what_it_held() {
+        let mut r = rig();
+        let io = types::CircuitIo::new();
+        open_pass(&r, 1..=2).await;
+        subscribe(&r, 1, true).await;
+        subscribe(&r, 1, false).await;
+        create(&mut r, 1, &io).await;
+        assert_eq!(event_adds(&mut r).await, [1], "the plain input");
+        r.event_tx.send(unresponsive(&io)).unwrap();
+        r.event_tx.send(responsive(&io)).unwrap();
+        assert_eq!(event_adds(&mut r).await, Vec::<u32>::new());
+        create(&mut r, 2, &io).await;
+        assert_eq!(event_adds(&mut r).await, [1], "the one held");
+    }
+
     fn found(cid: u32) -> SearchResponse {
         SearchResponse::Found {
             cid,
@@ -12671,6 +12701,77 @@ mod review_race_tests {
             assert_eq!(queued(&mut frames), []);
             assert_eq!((r.subids.live_len(), r.subids.begun().len()), (0, 0));
             assert!(s.held.try_recv().is_err());
+        }
+
+        /// Each connect asks once for a record link's subscription, if its
+        /// circuit carries it, and the link's end cancels what was asked.
+        #[epics_macros_rs::epics_test]
+        async fn a_link_is_asked_at_each_connect_that_carries_it() {
+            // Minor version, element count, and whether 4.9's absence stops it.
+            let big = (8, 100_000, false);
+            let newer = (13, 100_000, true);
+            let small = (8, 10, true);
+            for (processes_record, before_connect, connects) in
+                [(false, false), (false, true), (true, false), (true, true)]
+                    .into_iter()
+                    .flat_map(|(cp, before)| {
+                        [
+                            vec![big],
+                            vec![big, big, newer],
+                            vec![big, small, big],
+                            vec![newer, big],
+                            vec![small, big, small],
+                        ]
+                        .map(|connects| (cp, before, connects))
+                    })
+            {
+                let mut r = rig();
+                register_found(&mut r).await;
+                let mut s = Subscriber::new(&r);
+                let mut link = None;
+                let mut last = None;
+                for (at, &(minor, count, carried)) in connects.iter().enumerate() {
+                    if let Some(lost) = last.take() {
+                        r.event_tx.send(closed(&lost)).unwrap();
+                        r.settle().await;
+                        find_again(&mut r).await;
+                    }
+                    let io = types::CircuitIo::new();
+                    io.set_server_minor(minor);
+                    let subscribe = |s: &Subscriber| {
+                        at_once(s.ch.subscribe_direct(
+                            DBE_VALUE,
+                            EnumReadback::Native,
+                            None,
+                            processes_record,
+                            Box::new(|_| {}),
+                        ))
+                        .unwrap()
+                    };
+                    if at == 0 && before_connect {
+                        link = Some(subscribe(&s));
+                        s.hand_over(&mut r).await;
+                    }
+                    let mut frames = create_on(&mut r, &io, 5, count).await;
+                    let link = link.get_or_insert_with(|| subscribe(&s));
+                    s.hand_over(&mut r).await;
+                    let mut asked: Vec<_> = queued(&mut frames);
+                    asked.extend(sent(&mut r).into_iter().map(|(what, sid, subid, on)| {
+                        assert!(what == "add" && Arc::ptr_eq(&on, &io), "{what}");
+                        (CA_PROTO_EVENT_ADD, sid, subid)
+                    }));
+                    let want = [(CA_PROTO_EVENT_ADD, 5, link.subid)];
+                    assert_eq!(asked, &want[..usize::from(carried)]);
+                    last = Some(io);
+                }
+                let (io, link) = (last.unwrap(), link.unwrap());
+                let cancel = [("cancel", 5, link.subid, &io)];
+                drop(link);
+                s.hand_over(&mut r).await;
+                let carried = connects.last().unwrap().2;
+                is_sent(&sent(&mut r), &cancel[..usize::from(carried)]);
+                assert_eq!((r.subids.live_len(), r.subids.begun().len()), (0, 0));
+            }
         }
     }
 }

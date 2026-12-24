@@ -856,6 +856,21 @@ pub(crate) fn install_for_test(circuit: &Arc<CircuitIo>, subid: u32) -> Installe
     }
 }
 
+/// Who asks for a subscription, and so what becomes of a request its circuit
+/// cannot carry.
+#[derive(Clone, Copy)]
+pub(crate) enum Asker {
+    /// Told at once, and not subscribed (`ca_create_subscription`'s
+    /// ECA_TOLARGE).
+    Caller,
+    /// A record link: subscribed all the same, and asked again at each connect
+    /// by [`SubscriptionRecord::ask`], since the link asks once for its life.
+    Link {
+        /// A CP or CPP link's: its events process the record that holds it.
+        processes_record: bool,
+    },
+}
+
 /// A subscription as its caller asked for it, before the coordinator keeps
 /// it as a [`SubscriptionRecord`].
 pub(crate) struct NewSubscription {
@@ -1001,7 +1016,7 @@ pub(crate) struct AskOn<'a> {
     pub server_addr: SocketAddr,
     pub circuit: &'a Arc<CircuitIo>,
     /// The channel's link set still waits: what processes a record stays
-    /// unsent until it is restored again.
+    /// unsent until [`SubscriptionRegistry::ask_held`].
     pub held: bool,
 }
 
@@ -1022,7 +1037,10 @@ pub(crate) struct SubscriptionRecord {
     pub installed: Option<Installation>,
     /// A CP or CPP link's: its events process the record that holds the link.
     pub processes_record: bool,
+    /// The channel's next connect asks for it.
     pub needs_restore: bool,
+    /// Its link set holds back what this connect would have asked.
+    pub held: bool,
 }
 
 impl SubscriptionRecord {
@@ -1047,7 +1065,8 @@ impl SubscriptionRecord {
         let request = self
             .kind
             .connect(on.native_type, on.element_count, on.native_changed);
-        if on.held && self.processes_record {
+        self.held = on.held && self.processes_record;
+        if self.held {
             return true;
         }
         self.needs_restore = false;
@@ -1414,6 +1433,23 @@ impl SubscriptionRegistry {
         }
     }
 
+    /// Ask for those of `cid` that its link set held back and now lets go. One
+    /// this connect has asked for already, or could not, is not asked again.
+    pub fn ask_held(
+        &mut self,
+        cid: u32,
+        on: &AskOn<'_>,
+        transport_tx: &mpsc::UnboundedSender<TransportCommand>,
+    ) {
+        for subid in self.by_cid.get(&cid).into_iter().flatten() {
+            if let Some(rec) = self.subscriptions.get_mut(subid)
+                && rec.held
+            {
+                rec.ask(on, transport_tx);
+            }
+        }
+    }
+
     /// Number of active subscriptions.
     #[allow(dead_code)]
     pub fn count(&self) -> usize {
@@ -1483,6 +1519,7 @@ mod tests {
             installed: None,
             processes_record: false,
             needs_restore: true,
+            held: false,
         };
         (rec, rx)
     }
@@ -1991,6 +2028,7 @@ mod tests {
             installed: None,
             processes_record: false,
             needs_restore: false,
+            held: false,
         }
     }
 

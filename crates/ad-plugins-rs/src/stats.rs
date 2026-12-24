@@ -3618,7 +3618,7 @@ mod tests {
                 | ParamUpdate::Float64 { reason, .. }
                 | ParamUpdate::Octet { reason, .. }
                 | ParamUpdate::Float64Array { reason, .. } => Some(*reason),
-                ParamUpdate::Callbacks { .. } => None,
+                ParamUpdate::Callbacks { .. } | ParamUpdate::AsOf(_) => None,
             })
             .map(|reason| base.params.param_name(reason).unwrap())
             .collect();
@@ -3731,7 +3731,7 @@ mod tests {
                     | ParamUpdate::Float64 { reason, .. }
                     | ParamUpdate::Octet { reason, .. }
                     | ParamUpdate::Float64Array { reason, .. } => Some(*reason),
-                    ParamUpdate::Callbacks { .. } => None,
+                    ParamUpdate::Callbacks { .. } | ParamUpdate::AsOf(_) => None,
                 })
                 .collect();
             got.sort_unstable();

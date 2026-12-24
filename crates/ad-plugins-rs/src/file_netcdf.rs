@@ -1333,6 +1333,23 @@ mod tests {
         assert_eq!(ids(2), vec![2], "WriteFile wrote after the flush closed");
     }
 
+    #[test]
+    fn a_capture_put_during_a_stream_starts_the_next_file() {
+        crate::test_util::capture_again_while_streaming(
+            "NC_AGAIN",
+            NetcdfFileProcessor::new,
+            |f| {
+                let ids: Vec<i32> = H5File::open(f)
+                    .unwrap()
+                    .dataset("uniqueId")
+                    .unwrap()
+                    .read_raw()
+                    .unwrap();
+                ids.len()
+            },
+        );
+    }
+
     /// C `openFile`/`writeFile` fill `pFileAttributes` from `getAttributes`
     /// with the frame's list copied on top (NDFileNetCDF.cpp:72-77,
     /// :359-362), so the plugin's own set gets `Attr_` variables.

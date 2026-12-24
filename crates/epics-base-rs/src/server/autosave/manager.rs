@@ -523,13 +523,14 @@ impl AutosaveManager {
         // C's task makes its context as it starts (save_restore.c:802).
         self.ca_context(&db);
         let held = held();
+        let priority = self.settings.task_priority();
         // C's own epicsThread (save_restore.c:2345).
         let spawned = spawn_thread_without_runtime(
             "save_restore".into(),
-            ThreadPriority::Custom(self.settings.task_priority()),
+            ThreadPriority::Custom(priority),
             StackSizeClass::Big,
             move || {
-                let _ = block_on_sync(self.run_task(&db));
+                let _ = block_on_sync(self.run_task(&db, priority));
                 drop(held);
             },
         );
@@ -541,14 +542,14 @@ impl AutosaveManager {
         spawned.is_ok()
     }
 
-    async fn run_task(&self, db: &PvDatabase) {
+    async fn run_task(&self, db: &PvDatabase, priority: u32) {
         if self.settings.debug() > 1 {
             crate::epics_println!(
                 "save_restore:save_restore: entry; status_prefix='{}'",
                 self.settings.status_prefix()
             );
         }
-        self.save_task(db).await;
+        self.save_task(db, priority).await;
         if self.settings.debug() != 0 {
             // save_restore.c:1263-1266.
             if let Some(cfg) = self.startup.get().and_then(|w| w.upgrade()) {
@@ -561,8 +562,9 @@ impl AutosaveManager {
     }
 
     /// The task's loop: a pass over every set, then the status PVs, at
-    /// most once per `MIN_DELAY`.
-    async fn save_task(&self, db: &PvDatabase) {
+    /// most once per `MIN_DELAY`. `priority` is the one its thread was made
+    /// at; a set may have come since.
+    async fn save_task(&self, db: &PvDatabase, mut priority: u32) {
         let ca = self.ca_context(db);
         let mut shutdown_rx = self.shutdown.subscribe();
         let Some(mut ops) = self.ops.rx.lock().unwrap().take() else {
@@ -584,7 +586,6 @@ impl AutosaveManager {
             // save_restore.c:804-810, whose mount always fails here.
             self.with_nfs(|n| n.do_mount());
         }
-        let mut priority = self.settings.task_priority();
         let mut disable = Disable::default();
         loop {
             if is_stopped(&shutdown_rx) {
@@ -2211,5 +2212,97 @@ mod tests {
                 row("list 's.sav' enabled", "Enabling list..."),
             ]
         );
+    }
+
+    /// The save_restore thread's priority once it is `want`, or the last one
+    /// seen within the fact budget.
+    fn priority_reaching(want: Option<u32>) -> Option<u32> {
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        loop {
+            let thread = crate::runtime::task::thread_by_name("save_restore");
+            let seen = thread.map(|t| t.epics_priority());
+            if seen == want || Instant::now() > deadline {
+                return seen;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The thread's priority after `before` was set between its making and its
+    /// first run, and after `saving` was set while it served a save.
+    fn priorities(before: &[i32], saving: &'static [i32], want: u32) -> [Option<u32>; 2] {
+        use crate::runtime::task::block_on_sync;
+        let dir = tempfile::tempdir().unwrap();
+        let req = dir.path().join("x.req");
+        std::fs::write(&req, "X\n").unwrap();
+        let settings = Arc::new(SrSettings::default());
+        let set = SaveSetConfig {
+            name: "x".into(),
+            save_path: dir.path().join("x.sav"),
+            request_file: Some(req.clone()),
+            request_pvs: Vec::new(),
+            backup: BackupConfig::default(),
+            macros: HashMap::new(),
+            macro_string: None,
+            search_paths: Vec::new(),
+        };
+        let builder = AutosaveBuilder::new()
+            .settings(settings.clone())
+            .add_set(set, SaveStrategy::Manual);
+        let db = Arc::new(PvDatabase::new());
+        let mgr = block_on_sync(async {
+            let x = Box::new(AoRecord::new(1.0));
+            db.add_record("X", x).await.unwrap();
+            Arc::new(builder.build().await)
+        })
+        .unwrap();
+
+        // The task takes the ops' receiver before its first pass.
+        let first_run = mgr.ops.rx.lock().unwrap();
+        assert!(mgr.clone().start_holding(db, || ()));
+        before.iter().for_each(|&p| settings.set_task_priority(p));
+        drop(first_run);
+        block_on_sync(mgr.ops_served()).unwrap();
+        let thread = crate::runtime::task::thread_by_name("save_restore");
+        let at_first_pass = thread.map(|t| t.epics_priority());
+
+        let (saved_tx, saved) = std::sync::mpsc::channel();
+        assert!(mgr.ops.send(TaskOp::Save {
+            request_file: req.to_string_lossy().into_owned(),
+            filename: dir.path().join("y.sav").to_string_lossy().into_owned(),
+            callback: Box::new(move |_| {
+                saving.iter().for_each(|&p| settings.set_task_priority(p));
+                saved_tx.send(()).unwrap();
+            }),
+        }));
+        saved.recv().unwrap();
+        assert!(dir.path().join("y.sav").exists());
+        let after_save = priority_reaching(Some(want));
+        mgr.shutdown();
+        assert_eq!(priority_reaching(None), None, "the task has not ended");
+        [at_first_pass, after_save]
+    }
+
+    /// C moves the thread from the moment it is made (save_restore.c:2644),
+    /// whether or not it has run; the last priority set is the one it keeps.
+    #[test]
+    fn a_priority_set_at_any_moment_reaches_the_thread() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        for (before, saving, want) in [
+            (&[][..], &[][..], [20, 20]),
+            (&[30], &[], [30, 30]),
+            (&[30, 40], &[], [40, 40]),
+            (&[20], &[30], [20, 30]),
+            (&[30, 20], &[30, 40], [20, 40]),
+            (&[30], &[20], [30, 20]),
+        ] {
+            assert_eq!(
+                priorities(before, saving, want[1]),
+                want.map(Some),
+                "{before:?} before the first run, {saving:?} while it saves"
+            );
+        }
     }
 }

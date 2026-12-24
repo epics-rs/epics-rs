@@ -33,7 +33,7 @@ use epics_libcom_rs::runtime::task::{
 };
 
 use asyn_rs::port_handle::{CallbacksAfter, CallbacksGate, PortHandle};
-use asyn_rs::request::SectionScope;
+use asyn_rs::request::{AsOf, ParamSetValue, SectionScope};
 
 use crate::attributes::NDAttributeList;
 use crate::driver::ndarray_driver::{
@@ -208,6 +208,9 @@ pub enum ParamUpdate {
     },
     /// C `callParamCallbacks(addr)` where it stands.
     Callbacks { addr: i32 },
+    /// The sets after this one were decided then: a frame's are dropped where
+    /// a write has set the param since, a write's own count as set then.
+    AsOf(AsOf),
 }
 
 impl ParamUpdate {
@@ -283,24 +286,32 @@ impl ParamUpdate {
     /// The batch entry for this update: C's `set*Param`, or
     /// `doCallbacksFloat64Array` / `callParamCallbacks`, which post where they
     /// stand and store nothing (asynPortDriver.cpp:1829-1866).
-    fn param_set(&self) -> asyn_rs::request::ParamSetValue {
-        use asyn_rs::request::ParamSetValue;
-        match self {
+    fn param_set(&self, date: Option<&AsOf>) -> Option<ParamSetValue> {
+        let set = |reason, addr, value| match date {
+            Some(as_of) => ParamSetValue::ValueAsOf {
+                reason,
+                addr,
+                value,
+                as_of: as_of.clone(),
+            },
+            None => ParamSetValue::new(reason, addr, value),
+        };
+        Some(match self {
             Self::Int32 {
                 reason,
                 addr,
                 value,
-            } => ParamSetValue::new(*reason, *addr, ParamValue::Int32(*value)),
+            } => set(*reason, *addr, ParamValue::Int32(*value)),
             Self::Float64 {
                 reason,
                 addr,
                 value,
-            } => ParamSetValue::new(*reason, *addr, ParamValue::Float64(*value)),
+            } => set(*reason, *addr, ParamValue::Float64(*value)),
             Self::Octet {
                 reason,
                 addr,
                 value,
-            } => ParamSetValue::new(*reason, *addr, ParamValue::Octet(octet(value))),
+            } => set(*reason, *addr, ParamValue::Octet(octet(value))),
             Self::Float64Array {
                 reason,
                 addr,
@@ -311,13 +322,47 @@ impl ParamUpdate {
                 ParamValue::Float64Array(value.clone().into()),
             ),
             Self::Callbacks { addr } => ParamSetValue::callbacks(*addr),
+            Self::AsOf(_) => return None,
+        })
+    }
+
+    /// The batch entries for `updates`, dated as they say.
+    pub(super) fn param_sets(updates: &[Self]) -> impl Iterator<Item = ParamSetValue> + '_ {
+        let mut date = None;
+        updates.iter().filter_map(move |update| {
+            if let Self::AsOf(as_of) = update {
+                date = Some(as_of);
+            }
+            update.param_set(date)
+        })
+    }
+
+    /// The param it stores, `(reason, addr)`.
+    pub fn param(&self) -> Option<(usize, i32)> {
+        match self {
+            Self::Int32 { reason, addr, .. }
+            | Self::Float64 { reason, addr, .. }
+            | Self::Octet { reason, addr, .. } => Some((*reason, *addr)),
+            Self::Float64Array { .. } | Self::Callbacks { .. } | Self::AsOf(_) => None,
+        }
+    }
+
+    /// Record that a port write has set `updates`, those before the first date
+    /// of theirs in the section `at`.
+    pub(super) fn record_writes<'a>(updates: &'a [Self], mut at: Option<&'a AsOf>) {
+        for update in updates {
+            if let Self::AsOf(as_of) = update {
+                at = Some(as_of);
+            } else if let Some(at) = at {
+                at.record_write(update.param());
+            }
         }
     }
 
     /// The `(reason, addr, value)` C stores; `None` for a post.
     pub(crate) fn stored(&self) -> Option<PendingParam> {
-        match self.param_set() {
-            asyn_rs::request::ParamSetValue::Value {
+        match self.param_set(None)? {
+            ParamSetValue::Value {
                 reason,
                 addr,
                 value,
@@ -868,9 +913,10 @@ pub enum SideParam {
     Callbacks { addr: i32 },
 }
 
-impl From<ParamUpdate> for SideParam {
-    fn from(update: ParamUpdate) -> Self {
-        match update {
+impl SideParam {
+    /// `None` for a date, which sets nothing.
+    pub fn of(update: ParamUpdate) -> Option<Self> {
+        Some(match update {
             ParamUpdate::Int32 {
                 reason,
                 addr,
@@ -908,7 +954,8 @@ impl From<ParamUpdate> for SideParam {
                 value,
             },
             ParamUpdate::Callbacks { addr } => Self::Callbacks { addr },
-        }
+            ParamUpdate::AsOf(_) => return None,
+        })
     }
 }
 
@@ -1027,7 +1074,8 @@ impl<T> WriteOutcome<T> {
 
     /// Store the updates a shared helper built, as side params.
     pub fn set_updates(mut self, updates: Vec<ParamUpdate>) -> Self {
-        self.side.extend(updates.into_iter().map(SideParam::from));
+        self.side
+            .extend(updates.into_iter().filter_map(SideParam::of));
         self
     }
 
@@ -1258,7 +1306,7 @@ impl ParamPost for PortPost {
                 .map(|(reason, addr, value)| {
                     asyn_rs::request::ParamSetValue::new(reason, addr, value)
                 })
-                .chain(updates.iter().map(ParamUpdate::param_set))
+                .chain(ParamUpdate::param_sets(&updates))
                 .collect()
         });
         if let Err(e) = port.set_params_and_notify_blocking(0, sets) {
@@ -1325,8 +1373,9 @@ impl ParamPost for WritePort<'_> {
         if let Some(view) = &self.view {
             view.record(updates.iter().filter_map(ParamUpdate::stored));
         }
-        for update in updates {
-            let _ = set_side(self.base, update.into());
+        ParamUpdate::record_writes(&updates, None);
+        for side in updates.into_iter().filter_map(SideParam::of) {
+            let _ = set_side(self.base, side);
         }
         let _ = self.base.call_param_callbacks(0);
     }
@@ -1340,8 +1389,8 @@ impl ParamPost for WritePort<'_> {
         if let Some(view) = &view {
             view.record(hand_on.sets(counters).filter_map(|set| set.stored()));
         }
-        for set in hand_on.sets(counters) {
-            let _ = set_side(self.base, set.into());
+        for side in hand_on.sets(counters).filter_map(SideParam::of) {
+            let _ = set_side(self.base, side);
         }
     }
 
@@ -2396,7 +2445,8 @@ impl SharedProcessorInner {
         // ArrayRate_RBV is computed by a calc record in the DB template
         // (SCAN "1 second", reading ArrayCounter_RBV delta), not in Rust.
 
-        sets.extend(param_updates.iter().map(ParamUpdate::param_set));
+        sets.reserve(param_updates.len());
+        sets.extend(ParamUpdate::param_sets(param_updates));
 
         ProcessOutput {
             // NDArrayCallbacks==0 suppresses downstream delivery (C++
@@ -3584,8 +3634,9 @@ impl PortDriver for PluginPortDriver {
     }
 
     fn interrupts_opened(&mut self) {
-        for post in self.validator.edge_posts() {
-            let _ = set_side(&mut self.base, post.into());
+        let posts = self.validator.edge_posts();
+        for side in posts.into_iter().filter_map(SideParam::of) {
+            let _ = set_side(&mut self.base, side);
         }
     }
 

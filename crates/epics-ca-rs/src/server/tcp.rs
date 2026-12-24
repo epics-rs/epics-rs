@@ -6389,7 +6389,7 @@ pub(crate) fn register_subscription(
     // this client's negotiated version and echoes this header if unbuildable.
     // Its gate is revoked when its channel drops it (C `db_cancel_event`).
     let monitor = Arc::new(CircuitMonitor {
-        gate: crate::server::outbox::MonitorGate::open(),
+        gate: crate::server::outbox::MonitorGate::open(read_advertised(state, sid)),
         rights: entry.rights.clone(),
         ended: AtomicBool::new(false),
         data_type: requested_type,
@@ -7099,13 +7099,13 @@ fn set_monitor_active(
 /// disables them; a gain enables them and posts the current value.
 ///
 /// C runs on every change. This runs once for the changes since it last
-/// looked, so a revoke and its grant can both be over by now and the rights
-/// compare equal, with a delivery between the two that told the client "no
-/// read access". A monitor whose gate holds such a denial
-/// ([`MonitorGate::take_denial`]) is therefore posted the value whenever its
-/// channel may be read, changed rights or not.
+/// looked, so a right can be back where it was and compare equal, with a
+/// delivery in between that sent "no read access" for a channel that may be
+/// read now, or a value for one that may not. A monitor whose gate holds such
+/// a word ([`MonitorGate::take_owed`]) is therefore posted one event more,
+/// changed rights or not.
 ///
-/// [`MonitorGate::take_denial`]: crate::server::outbox::MonitorGate::take_denial
+/// [`MonitorGate::take_owed`]: crate::server::outbox::MonitorGate::take_owed
 fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()> {
     if state.channels.is_empty() {
         return Ok(());
@@ -7150,9 +7150,6 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()
     }
 
     for (sid, old_read, new_read) in reads {
-        if !old_read && !new_read {
-            continue;
-        }
         let Some(entry) = state.channels.get(&sid) else {
             continue;
         };
@@ -7162,8 +7159,8 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()
         // enabled and then posts the current value. Both posts take the
         // monitor's pre-chain and ring like any update.
         for sub in &entry.subscriptions {
-            let denial = new_read && sub.monitor.gate.take_denial();
-            if old_read == new_read && !denial {
+            let owed = sub.monitor.gate.take_owed(new_read);
+            if old_read == new_read && !owed {
                 continue;
             }
             let id = sub.id();
@@ -7178,7 +7175,7 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()
                     )
                 }
             }
-            if !new_read {
+            if old_read && !new_read {
                 set_monitor_active(&entry.target, id, false);
             }
         }
@@ -8256,7 +8253,7 @@ mod delivery_reads_options {
             sub_id: 1,
             data_type,
             data_count: 0,
-            gate: crate::server::outbox::MonitorGate::open(),
+            gate: crate::server::outbox::MonitorGate::open(true),
             stage: super::super::DeliveryStage::plain(),
             req_hdr: CaHeader::new(CA_PROTO_EVENT_ADD),
             stats: None,
@@ -19823,6 +19820,13 @@ mod access_change_walk_tests {
         /// Subscribed as `ops`, who may read and write, with the first value
         /// of 1.5 delivered.
         async fn on(driver: Driver, pv: &'static str) -> Self {
+            let mut m = Self::opened_as("ops", driver, pv).await;
+            m.deliver().await;
+            m
+        }
+
+        /// Subscribed as `name`, with the first event still queued.
+        async fn opened_as(name: &str, driver: Driver, pv: &'static str) -> Self {
             use epics_base_rs::server::records::ai::AiRecord;
             let db = Arc::new(PvDatabase::new());
             db.add_pv("AR:SIMPLE", EpicsValue::Double(1.5))
@@ -19843,7 +19847,7 @@ mod access_change_walk_tests {
                 outbox,
                 drain,
             };
-            m.user("ops");
+            m.user(name);
             let mut version = CaHeader::new(CA_PROTO_VERSION);
             version.count = CA_MINOR_VERSION;
             let name = pad_string(pv);
@@ -19878,7 +19882,6 @@ mod access_change_walk_tests {
                 panic!("EVENT_ADD refused");
             };
             let _ = frames(&mut m.drain);
-            m.deliver().await;
             m
         }
 
@@ -20079,6 +20082,105 @@ mod access_change_walk_tests {
             assert_eq!(m.look(), [], "{driver:?} {pv}");
             assert_eq!(m.deliver().await, [Told::Value(2.0)], "{driver:?} {pv}");
             m.quiet().await;
+        }
+    }
+
+    /// C posts the denial again on every revoke. The circuit here looks once
+    /// before the grant and once after the next revoke: both find no right,
+    /// and only the value the delivery sent in between tells that the client
+    /// is owed the denial.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_told_a_value_between_two_revokes_gets_the_denial() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::on(driver, pv).await;
+            m.user("nobody");
+            assert_eq!(m.look(), [Told::Rights(0)], "{driver:?} {pv}");
+            m.user("ops");
+            assert_eq!(m.deliver().await, [Told::Value(1.5)], "{driver:?} {pv}");
+            m.user("nobody");
+            assert_eq!(m.look(), [], "the rights last sent are in force");
+            assert_eq!(m.look(), [], "a second look owes no second denial");
+            assert_eq!(m.deliver().await, [Told::NoReadAccess], "{driver:?} {pv}");
+            m.quiet().await;
+            m.user("ops");
+            assert_eq!(m.look(), [Told::Rights(3)], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::Value(1.5)], "{driver:?} {pv}");
+            m.quiet().await;
+        }
+    }
+
+    /// The monitor was never disabled in a loss the circuit did not see, so an
+    /// update posted in it reaches the client once the right is back.
+    #[epics_macros_rs::epics_test]
+    async fn an_update_posted_in_a_loss_no_look_saw_is_the_last_word() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::told_no_access(driver, pv).await;
+            m.post(3.0).await;
+            m.user("ops");
+            assert_eq!(m.look(), [], "{driver:?} {pv}");
+            let told = m.deliver().await;
+            assert_eq!(told.last(), Some(&Told::Value(3.0)), "{driver:?} {pv}");
+            m.quiet().await;
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_opened_without_access_is_told_so_once() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::opened_as("nobody", driver, pv).await;
+            assert_eq!(m.look(), [], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::NoReadAccess], "{driver:?} {pv}");
+            m.quiet().await;
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_opened_without_access_and_told_a_value_gets_the_denial() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::opened_as("nobody", driver, pv).await;
+            m.user("ops");
+            assert_eq!(m.deliver().await, [Told::Value(1.5)], "{driver:?} {pv}");
+            m.user("nobody");
+            assert_eq!(m.look(), [], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::NoReadAccess], "{driver:?} {pv}");
+            m.quiet().await;
+        }
+    }
+
+    /// The monitor was disabled when the value changed, so the value it was
+    /// last sent is an old one.
+    #[epics_macros_rs::epics_test]
+    async fn a_grant_sends_the_value_to_a_monitor_whose_last_word_was_a_value() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::on(driver, pv).await;
+            m.user("nobody");
+            assert_eq!(m.look(), [Told::Rights(0)], "{driver:?} {pv}");
+            m.user("ops");
+            assert_eq!(m.deliver().await, [Told::Value(1.5)], "{driver:?} {pv}");
+            m.post(2.0).await;
+            assert_eq!(m.deliver().await, [], "disabled: {driver:?} {pv}");
+            assert_eq!(m.look(), [Told::Rights(3)], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::Value(2.0)], "{driver:?} {pv}");
+            m.quiet().await;
+            m.post(3.0).await;
+            assert_eq!(m.deliver().await, [Told::Value(3.0)], "enabled again");
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_second_look_before_the_delivery_posts_nothing_more() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::on(driver, pv).await;
+            for (user, rights, word) in [
+                ("nobody", 0, Told::NoReadAccess),
+                ("ops", 3, Told::Value(1.5)),
+            ] {
+                m.user(user);
+                assert_eq!(m.look(), [Told::Rights(rights)], "{driver:?} {pv}");
+                assert_eq!(m.look(), [], "{driver:?} {pv}");
+                assert_eq!(m.deliver().await, [word], "{driver:?} {pv}");
+                m.quiet().await;
+            }
         }
     }
 

@@ -171,9 +171,9 @@ impl Credit {
 ///   [`deliver`](MonitorGate::deliver). Nothing else may write a monitor frame
 ///   for a gated subscription.
 /// - MUST: a delivery records what it sent in the [`LastSent`] it is handed.
-///   A delivery that read the rights before a grant has recorded its denial
-///   when [`take_denial`](MonitorGate::take_denial) runs after that grant, and
-///   one that starts later reads the granted rights.
+///   A delivery that read the rights before a change of them has recorded its
+///   frame when [`take_owed`](MonitorGate::take_owed) runs after
+///   that change, and one that starts later reads the changed rights.
 pub(crate) struct MonitorGate {
     /// `None` once the subscription is cancelled. A mutex and not an atomic
     /// because the state alone cannot order anything: a producer that loaded
@@ -186,18 +186,25 @@ pub(crate) struct MonitorGate {
 /// What a monitor's client was last sent.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LastSent {
-    /// An update or an error in its place, or nothing yet.
+    /// An update or an error in its place.
     Update,
     /// C `no_read_access_event`: the client holds no value it may use until
     /// the next update.
     Denied,
 }
 
+impl LastSent {
+    fn under(read: bool) -> Self {
+        if read { Self::Update } else { Self::Denied }
+    }
+}
+
 impl MonitorGate {
-    /// A live gate for a newly registered subscription.
-    pub(crate) fn open() -> Self {
+    /// A live gate for a newly registered subscription, whose first event
+    /// answers the read right `read`.
+    pub(crate) fn open(read: bool) -> Self {
         MonitorGate {
-            last: parking_lot::Mutex::new(Some(LastSent::Update)),
+            last: parking_lot::Mutex::new(Some(LastSent::under(read))),
         }
     }
 
@@ -208,15 +215,15 @@ impl MonitorGate {
         self.last.lock().as_mut().map(deliver)
     }
 
-    /// Whether the client was last sent a denial, which the caller answers by
-    /// posting the current value: a second call finds nothing left to answer.
-    pub(crate) fn take_denial(&self) -> bool {
-        let mut last = self.last.lock();
-        let denied = *last == Some(LastSent::Denied);
-        if denied {
-            *last = Some(LastSent::Update);
-        }
-        denied
+    /// Whether the client was last told the opposite of the read right `read`,
+    /// which the caller answers by posting one event: a second call finds
+    /// nothing left to answer.
+    pub(crate) fn take_owed(&self, read: bool) -> bool {
+        let want = LastSent::under(read);
+        self.last
+            .lock()
+            .as_mut()
+            .is_some_and(|last| std::mem::replace(last, want) != want)
     }
 
     /// Retire this subscription. After this returns, no further

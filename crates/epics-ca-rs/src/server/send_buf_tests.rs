@@ -407,7 +407,7 @@ fn gated_circuit_monitored_pvs(n: u32, user: &Arc<EventUser>) -> (Vec<GatedPv>, 
             ));
             let target = ChannelTarget::SimplePv(pv.clone());
             let monitor = Arc::new(crate::server::tcp::CircuitMonitor {
-                gate: crate::server::outbox::MonitorGate::open(),
+                gate: crate::server::outbox::MonitorGate::open(true),
                 rights: Arc::new(crate::server::tcp::ChannelRights::new(
                     Arc::new(crate::server::tcp::CircuitRights::new(&db)),
                     target.clone(),

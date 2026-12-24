@@ -5101,7 +5101,7 @@ mod tests {
                 sub_id: 1,
                 data_type: DBR_DOUBLE_MON,
                 data_count: 0,
-                gate: crate::server::outbox::MonitorGate::open(),
+                gate: crate::server::outbox::MonitorGate::open(true),
                 stage: crate::server::DeliveryStage::plain(),
                 req_hdr: CaHeader::new(CA_PROTO_EVENT_ADD),
                 stats: None,

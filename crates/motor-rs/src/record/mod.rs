@@ -1299,10 +1299,10 @@ impl MotorRecord {
         // C 3392-3398: controller communication error — COMM/INVALID,
         // and the MSTA bit is CLEARED (C `msta.Bits.CNTRL_COMM_ERR = 0`
         // + `MARK(M_MSTA)`) so the alarm is one-shot until the driver
-        // re-reports it. The framework builds the monitor snapshot after
-        // this hook, so the cleared MSTA posts in the same cycle.
+        // re-reports it.
         if self.stat.msta.contains(MstaFlags::COMM_ERR) {
             self.stat.msta.remove(MstaFlags::COMM_ERR);
+            self.mark(m::MSTA);
             rec_gbl_set_sevr(common, alarm_status::COMM_ALARM, AlarmSeverity::Invalid);
         }
 

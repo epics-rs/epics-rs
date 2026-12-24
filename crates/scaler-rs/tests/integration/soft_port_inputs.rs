@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
@@ -114,10 +115,12 @@ async fn scaler(template: &str, chans: usize) -> Arc<PvDatabase> {
         })
         .db_string(
             r#"
-record(longout, "IN1") { field(MDEL, "10") }
+record(longout, "IN1") { }
+record(longout, "IN2") { field(VAL, "5") }
 record(scaler, "SC") {
     field(DTYP, "Asyn Scaler")
     field(OUT,  "@asyn(P 0 0)")
+    field(COUT, "IN1")
     field(FREQ, "1")
     field(TP,   "5")
 }
@@ -142,9 +145,43 @@ async fn put_field(db: &PvDatabase, record: &str, field: &str, value: EpicsValue
 /// of the two exists that another thread could reverse.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_scaler_shares_a_lock_set_with_its_inputs() {
-    let db = scaler("IN%d", 1).await;
+    let db = scaler("IN%d", 2).await;
     let set = |record: &str| db.lock_set_of(record).unwrap().id;
-    assert_eq!(set("SC"), set("IN1"));
+    assert_eq!(set("SC"), set("IN2"));
+}
+
+/// C's arm writes the zeros before `process()` goes on: `COUT` finds its
+/// target cleared, and what it writes there is counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_arms_zeros_precede_its_cout() {
+    let db = scaler("IN%d", 2).await;
+    put_field(&db, "SC", "CNT", EpicsValue::Short(1)).await;
+    let inputs = ["IN1", "IN2"].map(|name| db.get_pv(name).unwrap());
+    assert_eq!(inputs, [EpicsValue::Long(1), EpicsValue::Long(0)]);
+    put_field(&db, "SC", "PROC", EpicsValue::Char(1)).await;
+    assert_eq!(db.get_pv("SC.S1").unwrap(), EpicsValue::ULong(1));
+}
+
+/// C `scalerArm(0)` writes the zeros too, and so does the arm that
+/// autocount makes after the record's forward link.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disarm_and_an_autocount_arm_zero_the_inputs() {
+    let db = scaler("IN%d", 2).await;
+    put_field(&db, "SC", "CNT", EpicsValue::Short(1)).await;
+    put_field(&db, "IN2", "VAL", EpicsValue::Long(9)).await;
+    put_field(&db, "SC", "CNT", EpicsValue::Short(0)).await;
+    assert_eq!(db.get_pv("IN2").unwrap(), EpicsValue::Long(0));
+
+    put_field(&db, "IN2", "VAL", EpicsValue::Long(9)).await;
+    put_field(&db, "SC", "CONT", EpicsValue::Short(1)).await;
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(Duration::from_secs(20));
+    while db.get_pv("IN2").unwrap() != EpicsValue::Long(0) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "autocount never armed"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// A field of the scaler itself resolves as an input and counts what it

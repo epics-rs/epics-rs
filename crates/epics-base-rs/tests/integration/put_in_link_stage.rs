@@ -7,14 +7,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use epics_base_rs::error::{CaError, CaResult};
-use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::database::{AsyncDbHandle, DbAddr, PvDatabase};
 use epics_base_rs::server::event_queue::EventReader;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::{
     CycleValue, FieldDesc, PostStage, ProcessAction, ProcessOutcome, Record,
 };
-use epics_base_rs::types::{DbFieldType, DbfCode, EpicsValue};
+use epics_base_rs::types::{DbFieldType, DbfCode, EpicsValue, RecordName};
 
 static FIELDS: &[FieldDesc] = &[
     FieldDesc {
@@ -136,4 +136,72 @@ async fn the_put_after_the_clear_sees_it() {
         Some(&0.0),
         "the clear posted, got {values:?}"
     );
+}
+
+/// Puts `R:IN` and then OLD, which `R:SEEN` takes: C's `dbPutField` from
+/// inside `process()`, ahead of the record's own `dbPutLink`.
+#[derive(Default)]
+struct Putting {
+    input: Option<Arc<DbAddr>>,
+    old: String,
+}
+
+impl Record for Putting {
+    fn record_type(&self) -> &'static str {
+        "db_put_field_test"
+    }
+    fn set_async_context(&mut self, _name: RecordName, db: AsyncDbHandle) {
+        self.input = db.name_to_dbaddr("R:IN", None).map(Arc::new);
+    }
+    fn process(&mut self) -> CaResult<ProcessOutcome> {
+        let addr = self.input.clone().expect("R:IN is loaded");
+        Ok(ProcessOutcome::complete_with(vec![
+            ProcessAction::DbPutField {
+                addr,
+                value: EpicsValue::Long(3),
+            },
+            ProcessAction::WriteDbLink {
+                link_field: "OLD",
+                value: EpicsValue::Short(1),
+            },
+        ]))
+    }
+    fn get_field(&self, name: &str) -> Option<EpicsValue> {
+        (name == "OLD").then(|| EpicsValue::String(self.old.clone().into()))
+    }
+    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+        if name != "OLD" {
+            return Err(CaError::FieldNotFound(name.into()));
+        }
+        self.old = value.text_g();
+        Ok(())
+    }
+    fn declared_fields(&self) -> &'static [FieldDesc] {
+        &FIELDS[2..]
+    }
+}
+
+/// `R:IN` counts the times it is processed; `R:SEEN` is processed by OLD's
+/// put and reads both, and by the forward link back to R, still active.
+const PUTTING: &str = r#"
+record(longout, "R:IN") { field(FLNK, "R:N") }
+record(calc, "R:N") { field(INPA, "R:N") field(CALC, "A+1") field(FLNK, "R") }
+record(calc, "R:SEEN") { field(INPA, "R:IN") field(INPB, "R:N") field(CALC, "10*A+B") }
+record(db_put_field_test, "R") { field(OLD, "R:SEEN.PROC") }
+"#;
+
+#[epics_macros_rs::epics_test]
+async fn a_put_field_processes_its_target_before_the_next_link_write() {
+    let (db, _) = IocBuilder::new()
+        .register_record_type("db_put_field_test", || Box::new(Putting::default()))
+        .db_string(PUTTING, &HashMap::new())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    db.ioc_init().await;
+    db.put_record_field_from_ca_no_notify("R", "PROC", EpicsValue::Char(1))
+        .await
+        .unwrap();
+    assert_eq!(num(&db, "R:SEEN"), 31.0);
 }

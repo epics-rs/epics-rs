@@ -2214,6 +2214,14 @@ pub enum ProcessAction {
         pact: ReturnPact,
     },
 
+    /// C `dbPutField(&addr, ...)` from inside `process()`, as a driver's own
+    /// PV list is written: in the cycle's link stage, the target processed
+    /// there. C discards the status; a refusal is printed.
+    DbPutField {
+        addr: std::sync::Arc<crate::server::database::DbAddr>,
+        value: EpicsValue,
+    },
+
     /// Resolve an OUT link's TARGET ([`OutTarget`]) and hand it to the record
     /// through [`Record::set_resolved_out_target`], BEFORE `process()` runs.
     ///

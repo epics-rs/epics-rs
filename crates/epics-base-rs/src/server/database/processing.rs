@@ -10677,6 +10677,17 @@ impl PvDatabase {
                     }
                     answers.push(more);
                 }
+                ProcessAction::DbPutField { addr, value } => {
+                    let held = HeldInstance::new(self, rec, visited);
+                    if let FieldPut::Done(Err(e)) = held.db_put_field(&addr, value) {
+                        crate::runtime::log::errlog_printf(&format!(
+                            "{}: dbPutField {}.{}: {e}\n",
+                            String::from_utf8_lossy(record_name),
+                            addr.record,
+                            addr.field_part(),
+                        ));
+                    }
+                }
                 ProcessAction::DeviceCommand { command, ref args } => {
                     let mut instance = rec.write();
                     if let Some(mut dev) = instance.device.take() {
@@ -14431,6 +14442,7 @@ fn runs_in_link_stage(a: &crate::server::record::ProcessAction) -> bool {
             | crate::server::record::ProcessAction::WriteDbLinkOrReturn { .. }
             | crate::server::record::ProcessAction::WriteDbLinkNotify { .. }
             | crate::server::record::ProcessAction::WriteDbLinkCallback { .. }
+            | crate::server::record::ProcessAction::DbPutField { .. }
             | crate::server::record::ProcessAction::GetLink { .. }
             | crate::server::record::ProcessAction::ReadDbLink { .. }
             | crate::server::record::ProcessAction::PutInLinkStage { .. }

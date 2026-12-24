@@ -2140,6 +2140,7 @@ fn partition_special_actions(
                 | A::GetLink { .. }
                 | A::WriteDbLinkNotify { .. }
                 | A::WriteDbLinkCallback { .. }
+                | A::DbPutField { .. }
                 | A::PutInLinkStage { .. }
         )
     });

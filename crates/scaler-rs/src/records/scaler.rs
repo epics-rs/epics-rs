@@ -563,6 +563,9 @@ impl ScalerRecord {
         let mut actions = ProcessActions::new();
         if let Some(dset) = dset {
             sync_driver_wait(|| self.start_autocount_on(dset, &mut actions));
+            dset.take_puts()
+                .into_iter()
+                .for_each(|put| actions.push(put));
         }
         // C scalerRecord.c:537-538 — once autocount is armed and
         // `ss = SCALER_STATE_COUNTING`, the record schedules the first
@@ -902,7 +905,12 @@ impl Record for ScalerRecord {
         // C scalerRecord.c:453 — read and display scalers. updateCounts()
         // zeroes the display while us==WAITING, recomputes T from S1/FREQ,
         // and (while counting) schedules the next periodic update.
-        if let Some(refresh) = self.update_counts(dset) {
+        let refresh = self.update_counts(dset.as_deref_mut());
+        // C's arm makes its puts at once; no output comes before them here.
+        if let Some(dset) = dset {
+            actions.extend(dset.take_puts());
+        }
+        if let Some(refresh) = refresh {
             actions.push(ProcessAction::DelayedCallbackAfter(
                 refresh,
                 UPDATE_CALLBACK,

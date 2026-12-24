@@ -5,16 +5,15 @@
 //! C reads those PVs with `dbGetField` from inside the scaler's `process()`,
 //! nesting the input's lock under the scaler's. Here the inputs are the
 //! scaler's lock partners ([`ScalerDriver::input_records`]), so its hold is
-//! theirs too. A task of the port's own writes the arm's zeros after the hold.
+//! theirs too, and the cycle that arms writes the zeros
+//! ([`ScalerDriver::take_puts`]).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use epics_base_rs::error::{CaError, CaResult};
-use epics_base_rs::runtime::log::errlog_printf;
-use epics_base_rs::runtime::task::{CallbackPriority, spawn_background};
 use epics_base_rs::server::database::{AsyncDbHandle, DbAddr, PvDatabase};
+use epics_base_rs::server::record::ProcessAction;
 use epics_base_rs::types::{DbFieldType, EpicsValue, RecordName};
 use epics_libcom_rs::cfmt::{self, Bounded, Count, Directive, Length, Sink, Spec};
 
@@ -82,59 +81,38 @@ fn pv_name(pieces: &[Piece], n: i64) -> String {
     whole.to_string()
 }
 
-/// One port's input PVs, shared by its driver, the port registry and the
-/// task that writes an arm's zeros.
+/// One port's input PVs, shared by its driver and the port registry.
 struct PvInputs {
     /// Each input, channel order.
     names: Vec<String>,
     /// C `connectState`; unset is `stateUnconnected`.
     connection: OnceLock<Connection>,
-    /// Wakes the task to write an arm's zeros to the inputs.
-    zero: tokio::sync::Notify,
-    /// The arms, and those whose zeros the task has written. While they
-    /// differ every input counts as the zero it is owed.
-    cleared: AtomicU64,
-    zeroed: AtomicU64,
 }
 
 enum Connection {
     /// Each input's address, channel order.
-    Connected(AsyncDbHandle, Vec<DbAddr>),
+    Connected(AsyncDbHandle, Vec<Arc<DbAddr>>),
     /// C `stateFailed`: an input PV does not exist.
     Failed,
 }
 
 impl PvInputs {
     /// C `if (pPvt->connectState != stateConnected) return(asynError)`.
-    fn connected(&self) -> CaResult<(&AsyncDbHandle, &[DbAddr])> {
+    fn connected(&self) -> CaResult<(&AsyncDbHandle, &[Arc<DbAddr>])> {
         match self.connection.get() {
             Some(Connection::Connected(db, addrs)) => Ok((db, addrs)),
             _ => Err(CaError::Disconnected),
         }
     }
-
-    /// C `scalerArmCommand` writes the zeros with `dbPutField`; the task
-    /// writes them once the arming cycle has released the scaler.
-    async fn write_zeros(self: Arc<Self>, db: Arc<PvDatabase>) {
-        loop {
-            self.zero.notified().await;
-            let arm = self.cleared.load(Ordering::Acquire);
-            for name in &self.names {
-                let (record, field) = name.split_once('.').unwrap_or((name, "VAL"));
-                let put = db
-                    .put_record_field_from_ca_no_notify(record, field, EpicsValue::Long(0))
-                    .await;
-                if let Err(e) = put {
-                    errlog_printf(&format!("drvScalerSoft: dbPutField {name} 0: {e}\n"));
-                }
-            }
-            self.zeroed.store(arm, Ordering::Release);
-        }
-    }
 }
 
 /// A [`CountSource`] reading a port's input PVs.
-pub struct PvCounts(Arc<PvInputs>);
+pub struct PvCounts {
+    inputs: Arc<PvInputs>,
+    /// The zeros of the arms made so far, not yet handed to the scaler. Until
+    /// they are, every input counts as the zero it is owed.
+    zeros: Vec<ProcessAction>,
+}
 
 impl CountSource for PvCounts {
     /// C `dbGetField(addr, DBR_LONG, &counts[i], NULL, NULL, NULL)` of each
@@ -145,12 +123,12 @@ impl CountSource for PvCounts {
         counts: &mut [u32; MAX_SCALER_CHANNELS],
         scaler: Option<&RecordName>,
     ) -> CaResult<()> {
-        let (db, addrs) = self.0.connected()?;
-        if self.0.cleared.load(Ordering::Acquire) != self.0.zeroed.load(Ordering::Acquire) {
+        let (db, addrs) = self.inputs.connected()?;
+        if !self.zeros.is_empty() {
             *counts = [0; MAX_SCALER_CHANNELS];
             return Ok(());
         }
-        for ((count, name), addr) in counts.iter_mut().zip(&self.0.names).zip(addrs) {
+        for ((count, name), addr) in counts.iter_mut().zip(&self.inputs.names).zip(addrs) {
             if scaler == Some(&addr.record) {
                 continue;
             }
@@ -164,15 +142,22 @@ impl CountSource for PvCounts {
     }
 
     fn clear(&mut self) -> CaResult<()> {
-        self.0.connected()?;
-        self.0.cleared.fetch_add(1, Ordering::AcqRel);
-        self.0.zero.notify_one();
+        let (_, addrs) = self.inputs.connected()?;
+        self.zeros
+            .extend(addrs.iter().map(|addr| ProcessAction::DbPutField {
+                addr: Arc::clone(addr),
+                value: EpicsValue::Long(0),
+            }));
         Ok(())
     }
 
     fn input_records(&self) -> Vec<RecordName> {
         let record = |name: &String| name.split('.').next().unwrap_or_default().into();
-        self.0.names.iter().map(record).collect()
+        self.inputs.names.iter().map(record).collect()
+    }
+
+    fn take_puts(&mut self) -> Vec<ProcessAction> {
+        std::mem::take(&mut self.zeros)
     }
 }
 
@@ -207,11 +192,12 @@ impl SoftScalerPorts {
         let inputs = Arc::new(PvInputs {
             names,
             connection: OnceLock::new(),
-            zero: tokio::sync::Notify::new(),
-            cleared: AtomicU64::new(0),
-            zeroed: AtomicU64::new(0),
         });
-        let driver = SoftScalerDriver::with_source(max_chans, PvCounts(Arc::clone(&inputs)));
+        let source = PvCounts {
+            inputs: Arc::clone(&inputs),
+            zeros: Vec::new(),
+        };
+        let driver = SoftScalerDriver::with_source(max_chans, source);
         ports.insert(
             port.to_string(),
             SoftPort {
@@ -250,13 +236,9 @@ impl SoftScalerPorts {
                     );
                     break;
                 };
-                addrs.push(addr);
+                addrs.push(Arc::new(addr));
             }
             let connection = if addrs.len() == inputs.names.len() {
-                spawn_background(
-                    CallbackPriority::Medium,
-                    Arc::clone(inputs).write_zeros(Arc::clone(db)),
-                );
                 Connection::Connected(handle, addrs)
             } else {
                 Connection::Failed

@@ -21,7 +21,7 @@ use asyn_rs::manager::{PortManager, claim_port_driver};
 use asyn_rs::param::ParamValue;
 use asyn_rs::port::{PortDriver, PortDriverBase, PortFlags, QueuePriority};
 use asyn_rs::port_handle::PortHandle;
-use asyn_rs::request::{OctetReadOp, RequestOp};
+use asyn_rs::request::{CellBody, OctetReadOp, PortCalls, RequestCell, RequestOp, Unrun};
 use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task::{
     CallbackPriority, background_arm, sleep, spawn_background, test_block_on,
@@ -31,7 +31,7 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
 use fact_budget::FACT_BUDGET;
 
-const PORT: &str = "DEV";
+pub(super) const PORT: &str = "DEV";
 
 /// A port that calls `HELLO` back inside an asynInt32 write of 1, and by
 /// another thread inside the first of 2; `GOOD` inside every octet write of
@@ -77,6 +77,10 @@ impl PortDriver for Dev {
         }
         if data == b"A;" {
             self.reply = b"DONE;";
+        }
+        drop(writes);
+        if data == b"W" {
+            self.wait_to_go();
         }
         Ok(data.len())
     }
@@ -134,19 +138,19 @@ impl Dev {
     }
 }
 
-struct Ioc {
+pub(super) struct Ioc {
     /// The protocol file's, which `streamReload` reads again.
     dir: tempfile::TempDir,
     db: Arc<PvDatabase>,
-    port: PortHandle,
-    go: Arc<Mutex<Option<Receiver<()>>>>,
+    pub(super) port: PortHandle,
+    pub(super) go: Arc<Mutex<Option<Receiver<()>>>>,
     reads: Arc<AtomicUsize>,
-    writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    pub(super) writes: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 /// Records on [`PORT`], `beside` called with the port before their
 /// iocInit.
-async fn ioc(
+pub(super) async fn ioc(
     protocol: &str,
     records: &str,
     can_block: bool,
@@ -215,7 +219,7 @@ async fn ioc(
 
 impl Ioc {
     /// `held` in one hold of `record`.
-    fn while_held(&self, record: &str, held: impl FnOnce()) {
+    pub(super) fn while_held(&self, record: &str, held: impl FnOnce()) {
         let hold = self.db.lock_for_put(record, "PROC", &EpicsValue::Char(1));
         held();
         drop(hold);
@@ -234,7 +238,7 @@ impl Ioc {
             .expect("the driver's callback waits for the record");
     }
 
-    fn put(&self, record: &str, field: &str, value: &str) {
+    pub(super) fn put(&self, record: &str, field: &str, value: &str) {
         let value = EpicsValue::String(value.into());
         let hold = self.db.lock_for_put(record, field, &value);
         drop(
@@ -245,20 +249,20 @@ impl Ioc {
     }
 
     /// C `dbPut`, which waits for no cycle in progress as [`Self::put`] does.
-    fn db_put(&self, record: &str, field: &str, value: &str) {
+    pub(super) fn db_put(&self, record: &str, field: &str, value: &str) {
         let value = EpicsValue::String(value.into());
         let hold = self.db.lock_for_put(record, field, &value);
         self.db.put_pv_already_locked(hold, value).unwrap();
     }
 
-    fn get(&self, pv: &str) -> String {
+    pub(super) fn get(&self, pv: &str) -> String {
         self.db.get_pv(pv).unwrap().text_g().to_string()
     }
 
     /// `streamReload(record)` with `protocol` in its file, on a thread of its
     /// own, and its output once it is done; back when the record's report
     /// shows `flag`.
-    fn reload(&self, record: &'static str, protocol: &str, flag: &str) -> Reload {
+    pub(super) fn reload(&self, record: &'static str, protocol: &str, flag: &str) -> Reload {
         std::fs::write(self.dir.path().join("p.proto"), protocol).unwrap();
         let (done, output) = channel();
         std::thread::spawn(move || {
@@ -266,15 +270,18 @@ impl Ioc {
             stream_rs::epics::stream_reload(Some(record), &mut out);
             let _ = done.send(String::from_utf8(out).unwrap());
         });
-        wait_until(flag, || {
-            let mut report = Vec::new();
-            stream_rs::epics::stream_report_record(Some(record), &mut report);
-            String::from_utf8_lossy(&report).contains(flag)
-        });
+        wait_until(flag, || self.report(record, flag));
         Reload(output)
     }
 
-    async fn until(&self, pv: &str, value: &str) {
+    /// Whether `record`'s report shows `flag`.
+    pub(super) fn report(&self, record: &str, flag: &str) -> bool {
+        let mut report = Vec::new();
+        stream_rs::epics::stream_report_record(Some(record), &mut report);
+        String::from_utf8_lossy(&report).contains(flag)
+    }
+
+    pub(super) async fn until(&self, pv: &str, value: &str) {
         let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
         while self.get(pv) != value {
             assert!(Instant::now() < deadline, "{pv} stays {}", self.get(pv));
@@ -283,10 +290,10 @@ impl Ioc {
     }
 }
 
-struct Reload(Receiver<String>);
+pub(super) struct Reload(Receiver<String>);
 
 impl Reload {
-    fn output(self) -> String {
+    pub(super) fn output(self) -> String {
         self.0
             .recv_timeout(FACT_BUDGET)
             .expect("streamReload hangs")
@@ -294,7 +301,7 @@ impl Reload {
 }
 
 /// Until `met`, which [`FACT_BUDGET`] is for; `what` says what did not come.
-fn wait_until(what: &str, met: impl Fn() -> bool) {
+pub(super) fn wait_until(what: &str, met: impl Fn() -> bool) {
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
     while !met() {
         assert!(Instant::now() < deadline, "never came: {what}");
@@ -1000,17 +1007,46 @@ impl Ioc {
 
     /// `REC` processed while the port is in a read of another client.
     fn process_behind_a_read(&self) {
+        self.read_of_another();
+        self.put("REC", "PROC", "1");
+    }
+
+    fn read_of_another(&self) {
         let port = self.port.clone();
         std::thread::spawn(move || {
             port.submit_octet_read_blocking(OctetReadOp::Read { buf_size: 1 }, AsynUser::new(0))
         });
         self.in_a_read();
-        self.put("REC", "PROC", "1");
+    }
+
+    /// A request that times out in the port's queue, which it then tells, and
+    /// keeps the next to time out waiting until `go`.
+    fn times_out(&self, go: Receiver<()>) -> (Arc<RequestCell>, Receiver<()>) {
+        let (timed_out, told) = channel();
+        let go = Mutex::new(go);
+        let cell = self.port.new_cell(Arc::new(TimesOut { timed_out, go }));
+        let user = AsynUser::new(0).with_queue_timeout(Duration::from_millis(1));
+        self.port.queue_request(&cell, &user).unwrap();
+        (cell, told)
     }
 
     fn in_a_read(&self) {
         wait_until("the port's read", || self.go.lock().unwrap().is_none());
     }
+}
+
+struct TimesOut {
+    timed_out: Sender<()>,
+    go: Mutex<Receiver<()>>,
+}
+
+impl CellBody for TimesOut {
+    fn process(&self, _: &mut dyn PortCalls) {}
+    fn unrun(&self, _: Unrun) {
+        let _ = self.timed_out.send(());
+        let _ = self.go.lock().unwrap().recv();
+    }
+    fn done(self: Arc<Self>) {}
 }
 
 /// `value` of what `REC` reads itself, held from before its first input until
@@ -1050,6 +1086,89 @@ fn own_input_for_two_ins_is_taken_once() {
     if !crate::common::ran_in_own_process() {
         own_input_is_taken_once("in \"5\"; in \"%d\";", b"P5\n|6\n", "6");
     }
+}
+
+/// The first is taken before the read that called it back returns it too.
+#[test]
+fn own_input_taken_at_once_is_not_the_next_reply() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let (ioc, go) = hearing("in \"5\"; in \"%d\";", b"P5\n|6\n").await;
+        ioc.put("REC", "PROC", "1");
+        ioc.in_a_read();
+        go.send(()).unwrap();
+        ioc.driver(Ioc::port_idle);
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.get("REC"), "6");
+    });
+}
+
+/// The end of that read's drain is not the end of the next `in`'s.
+#[test]
+fn no_reply_behind_own_input_taken_at_once() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let commands = "in \"5\"; in \"%d\";
+            @replytimeout { out \"N\"; } @readtimeout { out \"T\"; }";
+        let (ioc, go) = hearing(commands, b"P5\n").await;
+        ioc.put("REC", "PROC", "1");
+        ioc.in_a_read();
+        go.send(()).unwrap();
+        ioc.driver(Ioc::port_idle);
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.writes.lock().unwrap().last().unwrap(), b"N\n");
+    });
+}
+
+/// A read a synchronous port serves inside the input's callback waits for
+/// nothing: the thread giving the input is the one that reads.
+#[test]
+fn a_read_in_the_callback_of_an_input() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let protocol = "Terminator = LF; ReplyTimeout = 100000; ReadTimeout = 100000;
+            p { in \"GO\"; in \"%s\"; }";
+        let ioc = ioc(protocol, RECORDS, false, |_| {}).await;
+        let write = RequestOp::OctetWrite {
+            data: b"PHELLO\n".to_vec(),
+        };
+        ioc.port.submit_blocking(write, AsynUser::new(0)).unwrap();
+        ioc.driver(|port| port.interrupts().notify(octet("GO\n")));
+        ioc.until("REC", "HELLO").await;
+    });
+}
+
+/// `REC`'s read times out in the port's queue once the driver called back
+/// with the first piece of its reply.
+#[test]
+fn a_queue_timeout_behind_a_piece_of_an_input() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let (ioc, _go) = hearing("ReplyTimeout = 1; in \"%d\";", b"P").await;
+        ioc.read_of_another();
+        let (go, wait) = channel();
+        let (_first, told) = ioc.times_out(wait);
+        told.recv_timeout(FACT_BUDGET).unwrap();
+        ioc.put("REC", "PROC", "1");
+        let (_last, told) = ioc.times_out(channel().1);
+        ioc.while_held("REC", || {
+            ioc.driver(|port| port.interrupts().notify(octet("5")));
+            go.send(()).unwrap();
+            told.recv_timeout(FACT_BUDGET).unwrap();
+        });
+        ioc.driver(|port| port.interrupts().notify(octet("6\n")));
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.get("REC"), "56");
+        assert_eq!(ioc.get("REC.SEVR"), NO_ALARM);
+    });
 }
 
 /// The port finds the end of the input before `REC` is given the input.

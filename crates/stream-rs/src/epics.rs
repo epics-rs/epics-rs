@@ -673,14 +673,12 @@ impl Shared {
     }
 
     /// Before a protocol starts, the record lent: what the bus's driver
-    /// called back goes to the run before it, and an `@init` run a thread
-    /// waits for ends unfinished. C starts over that run and leaves its
-    /// `initDone.wait()` waiting for good.
+    /// called back goes to the run before it, and the thread waiting for an
+    /// `@init` run the start takes the place of waits no more, which C leaves
+    /// in `initDone.wait()` for good.
     fn make_way(&self, lock: &StreamCoreLock<StreamHooks>) {
         self.run_inbox(lock);
-        if self.init_done.lock().take().is_some() {
-            lock.lock().finish_protocol(ProtocolResult::Abort);
-        }
+        *self.init_done.lock() = None;
     }
 
     /// `startProtocol(startMode)`, the record lent.

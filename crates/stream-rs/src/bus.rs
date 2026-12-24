@@ -25,6 +25,7 @@ use std::sync::{Arc, Weak};
 use parking_lot::RwLock;
 
 use crate::buffer::StreamBuffer;
+use crate::core::Entry;
 
 /// `ENUM (StreamIoStatus, ...)`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,6 +218,24 @@ pub trait Client: Send + Sync {
         self.connect_callback(status)
     }
     fn disconnect_callback(&self, _status: StreamIoStatus) {}
+    /// The bus's answer to a request, as the callback for it: nothing once
+    /// `current` says that the run which made the request has ended
+    /// ([`StreamBusInterface::finish`]).
+    fn answer(&self, entry: Entry<'_>, current: &dyn Fn() -> bool) -> isize {
+        if !current() {
+            return 0;
+        }
+        match entry {
+            Entry::Lock(status) => self.lock_callback(status),
+            Entry::Write(status) => self.write_callback(status),
+            Entry::Read(status, input) => return self.read_callback(status, input),
+            Entry::Event(status) => self.event_callback(status),
+            Entry::Connect(status) => self.connect_callback(status),
+            Entry::Disconnect(status) => self.disconnect_callback(status),
+            Entry::Timer | Entry::Exec(_) | Entry::LinkPut(_) | Entry::BusTimer(_) => {}
+        }
+        0
+    }
     fn priority(&self) -> i64 {
         0
     }

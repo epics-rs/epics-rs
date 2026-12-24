@@ -641,6 +641,15 @@ impl<H: StreamCoreHooks> bus::Client for StreamCoreLock<H> {
         self.enter(Entry::Disconnect(status));
     }
 
+    fn answer(&self, entry: Entry<'_>, current: &dyn Fn() -> bool) -> isize {
+        // a run leaves the bus before the next one is `now`
+        let run = self.owner.now();
+        if !current() {
+            return 0;
+        }
+        self.enter_as(run, entry)
+    }
+
     fn priority(&self) -> i64 {
         let core = self.lock();
         core.hooks.priority(&core)
@@ -886,6 +895,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     pub fn release_bus(&self) -> Released {
         if self.businterface.borrow().is_some() && self.has(BUS_OWNER) {
             self.bus().bus_unlock();
+            self.clear_flags(BUS_OWNER);
         }
         let mut bus = self.businterface.borrow_mut().take();
         bus.bus_release()
@@ -1350,6 +1360,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             stream_error(&cmsg!(self.name(), b": No businterface attached\n"));
             return false;
         }
+        if self.running() {
+            self.leave_bus();
+        }
         // entries of the run before this one are dropped from here on
         self.owner.set(RunId(None));
         self.end_suspension();
@@ -1379,11 +1392,24 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 self.run_list(&self.commands);
             }
         }
-        self.runs.set(self.runs.get() + 1);
-        self.owner.set(RunId(NonZeroU64::new(self.runs.get())));
+        self.owner.set(self.next_run());
         self.running_handler.set(ProtocolResult::Success);
         self.hooks.protocol_start_hook(self);
         self.eval_command()
+    }
+
+    fn next_run(&self) -> RunId {
+        self.runs.set(self.runs.get() + 1);
+        RunId(NonZeroU64::new(self.runs.get()))
+    }
+
+    /// The run is over for the bus.
+    fn leave_bus(&self) {
+        if self.has(BUS_OWNER) {
+            self.bus().bus_unlock();
+            self.clear_flags(BUS_OWNER);
+        }
+        self.bus().bus_finish();
     }
 
     /// `finishProtocol(status)`
@@ -1484,17 +1510,14 @@ impl<H: StreamCoreHooks> StreamCore<H> {
 
     /// finishProtocol's end, with no handler to run.
     fn finish_unhandled(&self, status: ProtocolResult) {
-        if status != ProtocolResult::Abort {
-            // what comes from here on belongs to no run, as an I/O Intr
-            // record's early input; an aborted run keeps its own, which C
-            // drops (Aborted)
-            self.owner.set(RunId(None));
-        }
-        if self.has(BUS_OWNER) {
-            self.bus().bus_unlock();
-            self.clear_flags(BUS_OWNER);
-        }
-        self.bus().bus_finish();
+        self.leave_bus();
+        // what comes from here on belongs to no run, as an I/O Intr
+        // record's early input; what C drops after an abort (Aborted), to
+        // one that never runs
+        self.owner.set(match status {
+            ProtocolResult::Abort => self.next_run(),
+            _ => RunId(None),
+        });
         self.clear_flags(ACCEPT_INPUT | ACCEPT_EVENT);
         self.hooks.protocol_finish_hook(self, status);
     }

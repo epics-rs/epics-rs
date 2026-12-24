@@ -6565,3 +6565,51 @@ fn a_jog_past_the_limit_leaves_the_paused_target_to_go_on_to() {
         assert_eq!(axis.stopped(4.8 * sign), [Move(5.0 * sign)], "{jog}");
     }
 }
+
+#[test]
+fn a_tweak_put_in_a_jog_keeps_dmov_0_until_it_is_there() {
+    for (jog, sign) in [("JOGF", 1.0), ("JOGR", -1.0)] {
+        for (tweak, by) in [("TWF", 1.0), ("TWR", -1.0)] {
+            for backlash in [0.0, 1.0] {
+                let mut axis = Axis::new();
+                axis.write("TWV", 1.0);
+                axis.write("BDST", backlash);
+                axis.set(jog, 1);
+                assert_eq!(axis.pass(), [Jog]);
+                assert_eq!(axis.moving(2.0 * sign), []);
+                axis.put(tweak, EpicsValue::Short(1));
+                assert_eq!(axis.pass(), [Stop]);
+                let case = format!("{jog} {tweak} BDST {backlash}");
+                let mut at = 2.25 * sign;
+                while let [Move(to)] = axis.stopped(at)[..] {
+                    assert_eq!(axis.rec.stat.dmov, 0, "{case} at {at}");
+                    at = to;
+                }
+                assert_eq!(axis.target(), [2.25 * sign + by; 4], "{case}");
+                assert_eq!(axis.rec.stat.dmov, 1, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_retry_with_no_readback_is_not_sent() {
+    for delay in [0.0, 1.0] {
+        let mut axis = Axis::new();
+        encoder(&mut axis);
+        axis.write("DLY", delay);
+        axis.write("VAL", 5.0);
+        assert_eq!(axis.pass(), [Move(5.0)]);
+        axis.rdbl = Some(2.0);
+        assert_eq!(axis.moving(2.0), []);
+        axis.rdbl = None;
+        let mut sent = axis.stopped(4.0);
+        if delay != 0.0 {
+            assert_eq!(sent, []);
+            sent = delay_over(&mut axis, 4.0);
+        }
+        assert_eq!(sent, [Stop], "DLY {delay}");
+        assert_eq!(axis.stopped(4.0), [], "DLY {delay}");
+        assert_eq!((axis.target(), axis.rec.stat.dmov), ([5.0; 4], 1));
+    }
+}

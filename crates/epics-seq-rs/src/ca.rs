@@ -15,7 +15,6 @@ use std::sync::atomic::Ordering;
 
 use epics_base_rs::runtime::log::{ErrlogSevEnum, errlog_sev_vprintf};
 use epics_base_rs::server::snapshot::Snapshot;
-use parking_lot::Mutex;
 
 use crate::pv::{NO_CONTEXT, PvEvent, PvEventType, PvVar, pv_time_get_current_double};
 use crate::pvt::{ProgDyn, Program, PvMeta, PvReq, QueueElem};
@@ -230,8 +229,7 @@ impl<V: ProgramVars> Program<V> {
     /// the channel is anonymous.
     fn conn_change(self: &Arc<Self>, d: &mut ProgDyn, ch: ChId, connect: Option<u32>) -> bool {
         let connected = connect.is_some();
-        let n = ch.index();
-        let chan = &self.chans[n];
+        let chan = &self.chans[ch.index()];
         let Some(changed) = d.set_connected(ch, connected) else {
             return false;
         };
@@ -263,9 +261,8 @@ impl<V: ProgramVars> Program<V> {
             if monitored {
                 self.seq_camonitor_locked(d, ch, false);
             }
+            d.end_requests(ch);
             for ss in &self.ss {
-                *ss.get_req[n].lock() = None;
-                *ss.put_req[n].lock() = None;
                 ss.sync_sem.signal();
             }
         }
@@ -280,18 +277,13 @@ impl<V: ProgramVars> Program<V> {
         }
     }
 
-    /// `seq_get_handler`: a get completed; ignored unless `req` is still
-    /// its state set's pending get on the channel.
-    pub fn seq_get_handler(&self, req: &Arc<PvReq>, ev: PvEvent<'_>) {
-        if is_pending(&self.ss[req.ss].get_req[req.ch.index()], req) {
-            self.proc_db_events(&mut self.dynamic.lock(), req.ch, Some(req), &ev);
-        }
-    }
-
-    /// `seq_put_handler`: as [`Self::seq_get_handler`], for a put.
-    pub fn seq_put_handler(&self, req: &Arc<PvReq>, ev: PvEvent<'_>) {
-        if is_pending(&self.ss[req.ss].put_req[req.ch.index()], req) {
-            self.proc_db_events(&mut self.dynamic.lock(), req.ch, Some(req), &ev);
+    /// `seq_get_handler` and `seq_put_handler`: `req` completed; ignored
+    /// unless it is still pending, seen under the hold that takes the
+    /// answer in.
+    pub fn seq_req_handler(&self, req: &Arc<PvReq>, ev: PvEvent<'_>) {
+        let d = &mut *self.dynamic.lock();
+        if d.is_pending(req) {
+            self.proc_db_events(d, req.ch, Some(req), &ev);
         }
     }
 
@@ -351,9 +343,9 @@ impl<V: ProgramVars> Program<V> {
             );
         }
         match (ev.evt, req) {
-            (PvEventType::Put, Some(req)) => self.request_done(&self.ss[req.ss].put_req[n], req),
+            (PvEventType::Put, Some(req)) => self.request_done(d, req),
             (PvEventType::Get, Some(req)) => {
-                self.request_done(&self.ss[req.ss].get_req[n], req);
+                self.request_done(d, req);
                 // Under `+s` a get's effect is local to its state set.
                 if !self.table.vars.safe() {
                     self.ss_wakeup(def.event_num);
@@ -367,16 +359,10 @@ impl<V: ProgramVars> Program<V> {
         }
     }
 
-    /// Clear `slot` and wake its state set. Only while `req` is still the
-    /// pending one: a cancel and a new request may have come in since the
-    /// handler checked, and C's unconditional clear would lose the new one.
-    fn request_done(&self, slot: &Mutex<Option<Arc<PvReq>>>, req: &Arc<PvReq>) {
-        {
-            let mut pending = slot.lock();
-            if pending.as_ref().is_some_and(|p| Arc::ptr_eq(p, req)) {
-                *pending = None;
-            }
-        }
+    /// The pending `req` is answered: take it out and wake its state set.
+    fn request_done(&self, d: &mut ProgDyn, req: &Arc<PvReq>) {
+        d.end_req(req);
+        req.answered.store(true, Ordering::Relaxed);
         self.ss[req.ss].sync_sem.signal();
     }
 }
@@ -390,10 +376,6 @@ fn camonitor_begin(d: &mut ProgDyn, ch: ChId, on: bool) -> Option<Arc<PvVar>> {
         .expect("seq_camonitor: the channel has no pv");
     d.set_got_monitor(ch, false);
     (pvid.monitor_is_on() != on).then_some(pvid)
-}
-
-fn is_pending(slot: &Mutex<Option<Arc<PvReq>>>, req: &Arc<PvReq>) -> bool {
-    slot.lock().as_ref().is_some_and(|p| Arc::ptr_eq(p, req))
 }
 
 /// `pv_stamp`, `pv_status` and `pv_severity` of `value`.
@@ -459,6 +441,7 @@ mod tests {
 
     use epics_base_rs::server::database::PvDatabase;
     use epics_base_rs::types::{EpicsValue, WallTime};
+    use parking_lot::Mutex;
 
     use super::*;
     use crate::program::{
@@ -552,10 +535,6 @@ mod tests {
         }
     }
 
-    fn reqs() -> Box<[Mutex<Option<Arc<PvReq>>>]> {
-        Box::new([Mutex::new(None)])
-    }
-
     /// [`prog_of`] a plain table.
     fn prog(monitored: bool) -> Arc<Program<Vars>> {
         prog_of(table(VarModel::Reentrant, NOEVFLAG, 0), monitored)
@@ -585,8 +564,6 @@ mod tests {
             wakeup_time: Mutex::new(0.0),
             sync_sem: SeqEvent::default(),
             dead: SeqEvent::default(),
-            get_req: reqs(),
-            put_req: reqs(),
             meta: Box::new([Mutex::new(meta())]),
             dirty: Box::new([AtomicBool::new(false)]),
         });
@@ -667,17 +644,11 @@ mod tests {
     /// `evt` on `x`: a get or put as state set 0's pending request.
     fn deliver(p: &Program<Vars>, evt: PvEventType, value: Option<&Snapshot>) {
         let ev = pv_event(evt, value);
-        let req = Arc::new(PvReq { ch: X, ss: 0 });
-        match evt {
-            PvEventType::Get => {
-                *p.ss[0].get_req[0].lock() = Some(req.clone());
-                p.seq_get_handler(&req, ev);
-            }
-            PvEventType::Put => {
-                *p.ss[0].put_req[0].lock() = Some(req.clone());
-                p.seq_put_handler(&req, ev);
-            }
-            PvEventType::Monitor => p.seq_mon_handler(X, ev),
+        if evt == PvEventType::Monitor {
+            p.seq_mon_handler(X, ev);
+        } else {
+            let req = p.dynamic.lock().begin_req(X, 0, evt);
+            p.seq_req_handler(&req, ev);
         }
     }
 
@@ -730,13 +701,12 @@ mod tests {
         let p = prog(false);
         conn(&p, Some(1));
         p.ready.wait_timeout(0.0);
-        for (ss, slot) in [(0, &p.ss[0].get_req[0]), (1, &p.ss[1].put_req[0])] {
-            *slot.lock() = Some(Arc::new(PvReq { ch: X, ss }));
-        }
+        let reqs = [(0, PvEventType::Get), (1, PvEventType::Put)]
+            .map(|(ss, evt)| p.dynamic.lock().begin_req(X, ss, evt));
         conn(&p, None);
         assert_eq!(counts(&p), (0, 0));
-        for ss in &p.ss {
-            assert!(ss.get_req[0].lock().is_none() && ss.put_req[0].lock().is_none());
+        for (ss, req) in p.ss.iter().zip(reqs) {
+            assert!(!p.dynamic.lock().is_pending(&req));
             assert!(ss.sync_sem.wait_timeout(0.0));
         }
         conn(&p, None);
@@ -784,32 +754,17 @@ mod tests {
     }
 
     #[test]
-    fn a_completion_for_a_replaced_request_leaves_the_new_one() {
-        let p = prog(false);
-        let old = Arc::new(PvReq { ch: X, ss: 0 });
-        let new = Arc::new(PvReq { ch: X, ss: 0 });
-        let slot = &p.ss[0].get_req[0];
-        *slot.lock() = Some(new.clone());
-        p.request_done(slot, &old);
-        assert!(slot.lock().as_ref().is_some_and(|r| Arc::ptr_eq(r, &new)));
-        p.request_done(slot, &new);
-        assert!(slot.lock().is_none());
-    }
-
-    #[test]
     fn a_completion_of_a_request_no_longer_pending_is_dropped() {
-        let p = prog(false);
-        let old = Arc::new(PvReq { ch: X, ss: 0 });
-        let new = Arc::new(PvReq { ch: X, ss: 0 });
-        *p.ss[0].get_req[0].lock() = Some(new.clone());
-        *p.ss[0].put_req[0].lock() = Some(new.clone());
         let v = value(2.5, 0);
-        p.seq_get_handler(&old, pv_event(PvEventType::Get, Some(&v)));
-        p.seq_put_handler(&old, pv_event(PvEventType::Put, None));
-        assert_eq!(p.var().x.get(), 0.0);
-        assert!(!p.ss[0].sync_sem.wait_timeout(0.0));
-        for slot in [&p.ss[0].get_req[0], &p.ss[0].put_req[0]] {
-            assert!(slot.lock().as_ref().is_some_and(|r| Arc::ptr_eq(r, &new)));
+        for (evt, value) in [(PvEventType::Get, Some(&v)), (PvEventType::Put, None)] {
+            let p = prog(false);
+            let old = p.dynamic.lock().begin_req(X, 0, evt);
+            assert!(p.dynamic.lock().end_req(&old));
+            let new = p.dynamic.lock().begin_req(X, 0, evt);
+            p.seq_req_handler(&old, pv_event(evt, value));
+            assert_eq!(p.var().x.get(), 0.0);
+            assert!(!p.ss[0].sync_sem.wait_timeout(0.0));
+            assert!(p.dynamic.lock().is_pending(&new));
         }
     }
 

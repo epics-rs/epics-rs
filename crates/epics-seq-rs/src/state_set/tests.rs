@@ -14,10 +14,10 @@ use crate::own_errlog::OwnErrlog;
 use crate::program::{
     ProgOptions, SEQ_MAGIC, SeqChan, SeqProgram, SeqSs, SeqState, StateOptions, VarModel,
 };
-use crate::pv::{PvEventType, PvSystem};
+use crate::pv::{PvEvent, PvEventType, PvSystem};
 use crate::pvt::{Chan, PvReq, QueueElem, SeqEvent, SeqMacros, SeqQueue, VarBlock};
 use crate::seq::fixture::hold_cac_event;
-use crate::types::{NOEVFLAG, PrimType, SeqMask, nwords};
+use crate::types::{NOEVFLAG, PrimType, PvType, SeqMask, nwords};
 use crate::var::{ChanCell, SeqVar, Zeroed};
 
 #[derive(Clone)]
@@ -221,8 +221,6 @@ fn program_over(
                 wakeup_time: Mutex::new(f64::INFINITY),
                 sync_sem: SeqEvent::default(),
                 dead: SeqEvent::default(),
-                get_req: per_chan(nch, || Mutex::new(None)),
-                put_req: per_chan(nch, || Mutex::new(None)),
                 meta: per_chan(nch, || Mutex::new(PvMeta::zeroed())),
                 dirty: per_chan(nch, || AtomicBool::new(false)),
             })
@@ -617,25 +615,27 @@ fn an_unsynced_queue_leaves_the_flags_alone() {
 
 /// Make a request of state set `index` pending on `ch`.
 fn pend(prog: &Program<Vars>, ev: PvEventType, index: usize, ch: ChId) -> Arc<PvReq> {
-    let req = Arc::new(PvReq { ch, ss: index });
-    let ss = &prog.ss[index];
-    let slot = match ev {
-        PvEventType::Get => &ss.get_req[ch.index()],
-        _ => &ss.put_req[ch.index()],
-    };
-    *slot.lock() = Some(Arc::clone(&req));
-    req
+    prog.dynamic.lock().begin_req(ch, index, ev)
 }
 
 fn pending(prog: &Program<Vars>, ev: PvEventType, index: usize, ch: ChId) -> Option<Arc<PvReq>> {
-    let ss = &prog.ss[index];
-    match ev {
-        PvEventType::Get => ss.get_req[ch.index()].lock().clone(),
-        _ => ss.put_req[ch.index()].lock().clone(),
+    prog.dynamic.lock().pending(ch, index, ev).cloned()
+}
+
+/// An answer to a get or put, a get's without a value.
+fn answer(evt: PvEventType) -> PvEvent<'static> {
+    PvEvent {
+        evt,
+        ty: PvType::TimeDouble,
+        count: 1,
+        value: None,
+        status: PvStat::Ok,
+        severity: PvSevr::None,
+        message: None,
     }
 }
 
-/// What `proc_db_events` does when the request completes, after `ms`.
+/// The pending request's answer comes in after `ms`.
 fn complete_after(
     prog: &Arc<Program<Vars>>,
     ev: PvEventType,
@@ -645,12 +645,8 @@ fn complete_after(
     let prog = Arc::clone(prog);
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(ms));
-        let ss = &prog.ss[0];
-        match ev {
-            PvEventType::Get => *ss.get_req[ch.index()].lock() = None,
-            _ => *ss.put_req[ch.index()].lock() = None,
-        }
-        ss.sync_sem.signal();
+        let req = pending(&prog, ev, 0, ch).unwrap();
+        prog.seq_req_handler(&req, answer(ev));
     })
 }
 
@@ -823,9 +819,9 @@ fn wait_complete_cancels_the_request_on_timeout() {
     ] {
         let p = reentrant(1);
         assign(&p, W, "xxx:w", true);
-        pend(&p, ev, 0, W);
+        let req = pend(&p, ev, 0, W);
         let s = ss(&p, 0);
-        assert_eq!(s.wait_complete(ev, W, 0.02), PvStat::Timeout);
+        assert_eq!(s.wait_complete(&req, 0.02), PvStat::Timeout);
         assert!(pending(&p, ev, 0, W).is_none());
         assert_eq!(meta_of(&s, W), err(PvStat::Timeout, Some(text)));
     }
@@ -836,7 +832,7 @@ fn wait_complete_returns_with_the_completion() {
     for connected in [true, false] {
         let p = reentrant(1);
         assign(&p, W, "xxx:w", connected);
-        pend(&p, PvEventType::Put, 0, W);
+        let req = pend(&p, PvEventType::Put, 0, W);
         let done = complete_after(&p, PvEventType::Put, W, 20);
         let s = ss(&p, 0);
         let want = if connected {
@@ -844,7 +840,7 @@ fn wait_complete_returns_with_the_completion() {
         } else {
             PvStat::Disconn
         };
-        assert_eq!(s.wait_complete(PvEventType::Put, W, 5.0), want);
+        assert_eq!(s.wait_complete(&req, 5.0), want);
         done.join().unwrap();
     }
 }
@@ -854,7 +850,7 @@ fn wait_complete_returns_with_the_completion() {
 fn wait_complete_times_out_under_other_wakeups() {
     let p = reentrant(1);
     assign(&p, N, "xxx:n", true);
-    pend(&p, PvEventType::Get, 0, N);
+    let req = pend(&p, PvEventType::Get, 0, N);
     let stop = Arc::new(AtomicBool::new(false));
     let waker = {
         let (p, stop) = (Arc::clone(&p), Arc::clone(&stop));
@@ -866,7 +862,7 @@ fn wait_complete_times_out_under_other_wakeups() {
         })
     };
     let start = std::time::Instant::now();
-    let status = ss(&p, 0).wait_complete(PvEventType::Get, N, 0.1);
+    let status = ss(&p, 0).wait_complete(&req, 0.1);
     let took = start.elapsed();
     stop.store(true, Ordering::SeqCst);
     waker.join().unwrap();
@@ -1338,6 +1334,46 @@ fn pv_assign_releases_a_replaced_channel_s_first_monitor() {
     }
 }
 
+/// A pending request belongs to the pv it was made on: `pvAssign` ends it,
+/// and its answer, late, touches nothing of the pv assigned after it.
+#[test]
+fn pv_assign_ends_the_requests_pending_on_the_old_pv() {
+    const M1: ChId = ChId(M.0 + 1);
+    for prog in [reentrant, safe] {
+        for ev in [PvEventType::Get, PvEventType::Put] {
+            for name in ["yyy:m", "xxx:m", ""] {
+                let p = prog(2);
+                assign(&p, M, "xxx:m", true);
+                assign(&p, M1, "xxx:m1", true);
+                let old = [0, 1].map(|index| pend(&p, ev, index, M));
+                let element = pend(&p, ev, 0, M1);
+                let s = ss(&p, 0);
+                assert_eq!(s.pv_assign(M, name), PvStat::Ok);
+                for (index, req) in old.iter().enumerate() {
+                    assert!(!p.dynamic.lock().is_pending(req), "{ev:?} {name:?}");
+                    assert!(woken(&p, index), "{ev:?} {name:?}");
+                    assert_eq!(
+                        ss(&p, index).wait_complete(req, 5.0),
+                        PvStat::Disconn,
+                        "{ev:?} {name:?}"
+                    );
+                }
+                assert!(p.dynamic.lock().is_pending(&element));
+
+                if name.is_empty() {
+                    assert_eq!(s.pv_assign(M, "xxx:m"), PvStat::Ok);
+                }
+                let new = pend(&p, ev, 0, M);
+                let before = meta_of(&s, M);
+                p.seq_req_handler(&old[0], answer(ev));
+                assert!(p.dynamic.lock().is_pending(&new), "{ev:?} {name:?}");
+                assert_eq!(meta_of(&s, M), before);
+                assert!(!woken(&p, 0), "{ev:?} {name:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn pv_assign_subst_expands_the_program_s_macros() {
     let p = reentrant(1);
@@ -1420,7 +1456,8 @@ fn served_db() -> &'static PvDatabase {
                 let db = PvDatabase::new();
                 for name in [
                     "rv:a", "rv:b", "rv:c", "rv:d", "rv:u", "rv:e", "rv:f", "rv:g", "rv:h", "rv:j",
-                    "rv:k", "rv:l", "rv:n", "rv:o", "rv:p", "rv:q", "rv:r", "rv:s", "rv:t",
+                    "rv:k", "rv:l", "rv:n", "rv:o", "rv:p", "rv:q", "rv:r", "rv:s", "rv:t", "rv:v",
+                    "rv:w",
                 ] {
                     db.add_record(
                         name,
@@ -1430,7 +1467,9 @@ fn served_db() -> &'static PvDatabase {
                     .unwrap();
                 }
                 // A put of 1 completes only when another put sets it back to 0.
-                for name in ["rv:busy", "rv:busy2", "rv:busy3", "rv:busy4"] {
+                for name in [
+                    "rv:busy", "rv:busy2", "rv:busy3", "rv:busy4", "rv:busy5", "rv:busy6",
+                ] {
                     db.add_record(
                         name,
                         Box::new(epics_base_rs::server::records::busy::BusyRecord::default()),
@@ -1536,6 +1575,47 @@ fn e2e_a_request_refused_with_a_warning_fails_and_is_not_left_pending() {
         assert_eq!(s.pv_get_tmo(W, comp, 5.0), PvStat::Ok, "{comp:?}");
         until("get", || s.pv_get_complete(W));
     }
+}
+
+/// A put still running on the old pv keeps no request from the new one.
+#[test]
+fn e2e_the_pv_assigned_during_a_put_takes_every_request() {
+    let p = program_on(table(VarModel::Reentrant, 0, 1), served_db());
+    let s = ss(&p, 0);
+    assert_eq!(s.pv_assign(M, "rv:busy5"), PvStat::Ok);
+    until("connect", || s.pv_connected(M));
+    s.var().m[0].set(1);
+    assert_eq!(s.pv_put(M, CompType::Async), PvStat::Ok);
+    assert!(!s.pv_put_complete(M, 1, false, None));
+    assert_eq!(s.pv_assign(M, "rv:v"), PvStat::Ok);
+    until("reconnect", || s.pv_connected(M));
+    assert_eq!(s.pv_put(M, CompType::Async), PvStat::Ok);
+    until("async put", || s.pv_put_complete(M, 1, false, None));
+    assert_eq!(s.pv_put_tmo(M, CompType::Sync, 5.0), PvStat::Ok);
+    assert_eq!(s.pv_get_tmo(M, CompType::Sync, 5.0), PvStat::Ok);
+}
+
+/// `pvAssign` in one state set ends the `SYNC` put another one waits in.
+#[test]
+fn e2e_a_sync_put_ends_when_another_state_set_assigns_its_channel() {
+    let p = program_on(table(VarModel::Reentrant, 0, 2), served_db());
+    let s = ss(&p, 0);
+    assert_eq!(s.pv_assign(M, "rv:busy6"), PvStat::Ok);
+    until("connect", || s.pv_connected(M));
+    s.var().m[0].set(1);
+    let putter = {
+        let p = Arc::clone(&p);
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let status = ss(&p, 1).pv_put_tmo(M, CompType::Sync, 60.0);
+            (status, start.elapsed())
+        })
+    };
+    until("the put", || pending(&p, PvEventType::Put, 1, M).is_some());
+    assert_eq!(s.pv_assign(M, "rv:w"), PvStat::Ok);
+    let (status, waited) = putter.join().unwrap();
+    assert_eq!(status, PvStat::Disconn);
+    assert!(waited < std::time::Duration::from_secs(30), "{waited:?}");
 }
 
 /// `-c`: `seq_connect` does not wait, yet an init reads a served record at

@@ -291,8 +291,6 @@ impl<V: ProgramVars> InitProg<V> {
                 wakeup_time: Mutex::new(f64::INFINITY),
                 sync_sem: SeqEvent::default(),
                 dead: SeqEvent::default(),
-                get_req: (0..nch).map(|_| Mutex::new(None)).collect(),
-                put_req: (0..nch).map(|_| Mutex::new(None)).collect(),
                 meta: (0..safe_nch)
                     .map(|_| Mutex::new(PvMeta::zeroed()))
                     .collect(),
@@ -646,7 +644,6 @@ mod tests {
         assert_eq!(*ss.time_entered.lock(), f64::INFINITY);
         assert_eq!(*ss.wakeup_time.lock(), f64::INFINITY);
         assert!(ss.thread_id.get().is_none());
-        assert_eq!((ss.get_req.len(), ss.put_req.len()), (2, 2));
         assert_eq!((p.thread_priority, p.stack_size), (50, 4096));
     }
 

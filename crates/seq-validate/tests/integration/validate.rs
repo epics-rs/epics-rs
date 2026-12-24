@@ -399,6 +399,7 @@ macro_rules! own {
     };
 }
 
+own!(own_assign_req, assign_req::assignReqTest, "assignReq", 30);
 own!(own_for_scope, for_scope::forScopeTest, "forScope", 30);
 own!(own_init_text, init_text::initTextTest, "initText", 30);
 own!(own_show_keeps, show_keeps::showKeepsTest, "showKeeps", 30);

@@ -281,17 +281,17 @@ buffer and its meta data. It takes `varLock` under `sp->lock` (the
    state set's copy) are held together only under its `var_lock`.
 
 These are leaves, under which nothing is taken: an `Sscb`'s `mask`,
-`get_req`, `put_req`, `meta`, `time_entered` and `wakeup_time`, a
-`SeqQueue`, a [`pvt::SeqEvent`], and the pv layer's own locks.
+`meta`, `time_entered` and `wakeup_time`, a `SeqQueue`, a
+[`pvt::SeqEvent`], and the pv layer's own locks.
 
 Where C relocks `sp->lock`, the callee takes the caller's hold instead:
 `ss_wakeup` takes only the masks, `ef_set_locked` and
 `ss_read_buffer_selective` take the `ProgDyn`, and the connection
 handler has a locked form of `seq_camonitor`. No seq lock is held
-across `PvVar::destroy` or a blocking wait. The pv layer never runs a
-callback inside a request call, so a caller may hold `dynamic` across
-one, as C's connection handler holds `sp->lock` across
-`pvVarMonitorOn`.
+across `PvVar::destroy`, a blocking wait, or a get or put, which on an
+in-process pv may answer inside the call. A monitor's first event never
+comes inside `pvVarMonitorOn`, so the connection handler holds
+`dynamic` across it, as C's holds `sp->lock`.
 
 # Modules
 

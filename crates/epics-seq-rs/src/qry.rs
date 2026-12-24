@@ -20,13 +20,12 @@ use epics_base_rs::runtime::task::thread_by_id;
 use epics_base_rs::server::builtin_devices::timestamp::epics_time_to_strftime_in;
 use epics_base_rs::types::EpicsValue;
 use epics_libcom_rs::cfmt::CFloat;
-use parking_lot::Mutex;
 
 use crate::c::CSrc;
 use crate::prog::{seq_find_state_set, seq_traverse_prog};
 use crate::program::ProgOptions;
-use crate::pv::{put_value, pv_size_n, pv_time_get_current_double};
-use crate::pvt::{ProgInstance, Program, PvReq};
+use crate::pv::{PvEventType, put_value, pv_size_n, pv_time_get_current_double};
+use crate::pvt::{ProgInstance, Program};
 use crate::seq::SeqThreadId;
 use crate::types::{ChId, MAX_STRING_SIZE, NOEVFLAG, PvType};
 use crate::var::ProgramVars;
@@ -362,7 +361,7 @@ impl<V: ProgramVars> Program<V> {
         }
         pr!("\n");
 
-        for ss in &self.ss {
+        for (nss, ss) in self.ss.iter().enumerate() {
             pr!("  State Set: \"{}\"\n", ss.def.ss_name);
             let tid = ss.thread_id.get().copied();
             if let Some(tid) = tid {
@@ -399,22 +398,25 @@ impl<V: ProgramVars> Program<V> {
                 CFloat(*ss.wakeup_time.lock() - time_now)
             );
 
-            // The slots are read here, not through pvGetComplete and
-            // pvPutComplete, which copy the shared value in under `+s` and
-            // set a disconnected channel's pvStatus.
-            let in_progress = |reqs: &[Mutex<Option<Arc<PvReq>>>]| {
-                for (n, req) in reqs.iter().enumerate() {
-                    let assigned = self.dynamic.lock().dbch(ChId(n as u32)).is_some();
+            // Read here, not through pvGetComplete and pvPutComplete, which
+            // copy the shared value in under `+s` and set a disconnected
+            // channel's pvStatus.
+            let in_progress = |evt| {
+                for ch in (0..self.chans.len()).map(|n| ChId(n as u32)) {
+                    let (assigned, pending) = {
+                        let d = self.dynamic.lock();
+                        (d.dbch(ch).is_some(), d.pending(ch, nss, evt).is_some())
+                    };
                     if safe || assigned {
-                        pr!("{}", i32::from(assigned && req.lock().is_some()));
+                        pr!("{}", i32::from(pending));
                     }
                 }
             };
             pr!("  Get in progress = [");
-            in_progress(&ss.get_req);
+            in_progress(PvEventType::Get);
             pr!("]\n");
             pr!("  Put in progress = [");
-            in_progress(&ss.put_req);
+            in_progress(PvEventType::Put);
             pr!("]\n");
 
             if safe {
@@ -612,6 +614,7 @@ mod tests {
     };
     use epics_base_rs::server::database::PvDatabase;
     use epics_base_rs::types::WallTime;
+    use parking_lot::Mutex;
 
     use crate::cmd::seq_register_sequencer_program;
     use crate::mac::SeqMacros;
@@ -813,8 +816,6 @@ mod tests {
                     wakeup_time: Mutex::new(f64::INFINITY),
                     sync_sem: SeqEvent::default(),
                     dead: SeqEvent::default(),
-                    get_req: (0..n).map(|_| Mutex::new(None)).collect(),
-                    put_req: (0..n).map(|_| Mutex::new(None)).collect(),
                     meta: (0..n).map(|_| Mutex::new(disconnected())).collect(),
                     dirty: (0..n).map(|_| AtomicBool::new(false)).collect(),
                 })
@@ -1035,9 +1036,9 @@ mod tests {
         let in_progress = |vars| {
             let prog = instance(leak(table("qryReq", vars, three_chans(), &["ss"])));
             assigned(&prog);
-            let ss = &prog.ss[0];
-            *ss.get_req[1].lock() = Some(Arc::new(PvReq { ch: ChId(1), ss: 0 }));
-            *ss.put_req[2].lock() = Some(Arc::new(PvReq { ch: ChId(2), ss: 0 }));
+            for (ch, evt) in [(1, PvEventType::Get), (2, PvEventType::Put)] {
+                prog.dynamic.lock().begin_req(ChId(ch), 0, evt);
+            }
             let prog = Arc::new(prog);
             let out = capture(b"", || prog.show_with(&|| 0.0));
             out.lines()

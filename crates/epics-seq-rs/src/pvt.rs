@@ -16,7 +16,7 @@ use epics_base_rs::types::WallTime;
 use parking_lot::Mutex;
 
 use crate::program::{SeqChan, SeqProgram, SeqSs};
-use crate::pv::{EventGate, PvSystem, PvVar};
+use crate::pv::{EventGate, PvEventType, PvSystem, PvVar};
 use crate::seq::SeqThreadId;
 use crate::types::{ChId, CharPtr, EfId, PvSevr, PvStat, SeqMask};
 use crate::var::ProgramVars;
@@ -67,6 +67,10 @@ pub struct DbChan {
     /// `init_chan` counted this channel in `monitor_count`; only
     /// [`ProgDyn::drop_uncreated_dbch`] releases it.
     monitor_counted: bool,
+    /// The gets and puts pending on this pv, at most one of each per state
+    /// set. They leave with the channel, so a pv assigned after it starts
+    /// with none.
+    requests: Vec<Arc<PvReq>>,
 }
 
 impl DbChan {
@@ -76,6 +80,10 @@ impl DbChan {
 
     pub fn got_monitor(&self) -> bool {
         self.got_monitor
+    }
+
+    pub fn requests(&self) -> &[Arc<PvReq>] {
+        &self.requests
     }
 }
 
@@ -92,11 +100,16 @@ pub struct Chan<V: 'static> {
     pub var_lock: Mutex<PvMeta>,
 }
 
-/// `struct pvreq`: a pending get or put. A completion whose request is no
-/// longer the channel's pending one (`Arc::ptr_eq`) was cancelled.
+/// `struct pvreq`: a get or put, pending while it is in its [`DbChan`]. Its
+/// answer takes it out; so do a cancel, a timeout, a disconnect and
+/// `pvAssign`, after which the answer is dropped.
 pub struct PvReq {
     pub ch: ChId,
     pub ss: usize,
+    /// `Get` or `Put`.
+    pub evt: PvEventType,
+    /// Written under `dynamic`: its answer took it out.
+    pub answered: AtomicBool,
 }
 
 /// The `lock`-protected half of `struct program_instance`: `dynamic`.
@@ -183,6 +196,7 @@ impl ProgDyn {
             connected: false,
             got_monitor: false,
             monitor_counted,
+            requests: Vec::new(),
         });
         self.assign_count += 1;
         if monitor_counted {
@@ -221,6 +235,53 @@ impl ProgDyn {
             self.got_monitor_count -= 1;
         }
         Some(dbch)
+    }
+
+    /// State set `ss`'s `evt` pending on channel `ch`.
+    pub fn pending(&self, ch: ChId, ss: usize, evt: PvEventType) -> Option<&Arc<PvReq>> {
+        let mut requests = self.dbch(ch)?.requests.iter();
+        requests.find(|r| r.ss == ss && r.evt == evt)
+    }
+
+    /// Whether `req` is still pending.
+    pub fn is_pending(&self, req: &Arc<PvReq>) -> bool {
+        self.pending(req.ch, req.ss, req.evt)
+            .is_some_and(|r| Arc::ptr_eq(r, req))
+    }
+
+    /// Make an `evt` of state set `ss` pending on channel `ch`.
+    pub fn begin_req(&mut self, ch: ChId, ss: usize, evt: PvEventType) -> Arc<PvReq> {
+        assert!(
+            self.pending(ch, ss, evt).is_none(),
+            "check_pending left a request pending"
+        );
+        let req = Arc::new(PvReq {
+            ch,
+            ss,
+            evt,
+            answered: AtomicBool::new(false),
+        });
+        let dbch = self.dbch[ch.index()].as_mut();
+        dbch.expect("begin_req: the channel is anonymous")
+            .requests
+            .push(Arc::clone(&req));
+        req
+    }
+
+    /// Take `req` out: false when it is no longer pending.
+    pub fn end_req(&mut self, req: &Arc<PvReq>) -> bool {
+        let Some(dbch) = self.dbch[req.ch.index()].as_mut() else {
+            return false;
+        };
+        let at = dbch.requests.iter().position(|r| Arc::ptr_eq(r, req));
+        at.map(|at| dbch.requests.swap_remove(at)).is_some()
+    }
+
+    /// Take out every request pending on channel `ch`.
+    pub fn end_requests(&mut self, ch: ChId) {
+        if let Some(dbch) = self.dbch[ch.index()].as_mut() {
+            dbch.requests.clear();
+        }
     }
 
     /// Set channel `ch`'s `connected` and `connect_count` with it: `None`
@@ -296,9 +357,6 @@ pub struct Sscb<V: 'static> {
     /// this one.
     pub sync_sem: SeqEvent,
     pub dead: SeqEvent,
-    /// Per channel: the pending get / put.
-    pub get_req: Box<[Mutex<Option<Arc<PvReq>>>]>,
-    pub put_req: Box<[Mutex<Option<Arc<PvReq>>>]>,
     /// Per channel, safe mode: meta data, and whether the buffer changed
     /// since this state set last copied it.
     pub meta: Box<[Mutex<PvMeta>]>,

@@ -520,19 +520,13 @@ impl<V: ProgramVars> Program<V> {
             }
 
             if db.is_some() {
-                // `metaPtr(ch, ss)`.
-                let meta = if self.table.vars.safe() {
-                    sscb.meta[n].lock().clone()
-                } else {
-                    ch.var_lock.lock().clone()
-                };
-                let (status, severity, message) = meta.told();
-                pr!("  Status = {}\n", status as i32);
-                pr!("  Severity = {}\n", severity as i32);
-                let message = if message.is_null() {
+                let meta = self.meta(ss, ChId(n as u32));
+                pr!("  Status = {}\n", meta.status as i32);
+                pr!("  Severity = {}\n", meta.severity as i32);
+                let message = if meta.message.is_null() {
                     Vec::new()
                 } else {
-                    message.to_c_vec()
+                    meta.message.to_c_vec()
                 };
                 pr!("  Message = ");
                 pr_padded(&message, 0);
@@ -617,7 +611,9 @@ mod tests {
     use crate::prog::{seq_add_prog, seq_del_prog};
     use crate::program::{SEQ_MAGIC, SeqChan, SeqProgram, SeqSs, SeqState, StateOptions, VarModel};
     use crate::pv::PvSystem;
-    use crate::pvt::{Chan, ProgDyn, PvFailure, PvMeta, PvReq, ReqState, SeqEvent, Sscb, VarBlock};
+    use crate::pvt::{
+        Chan, ProgDyn, PvFailure, PvMeta, PvReq, ReqState, SeqEvent, Sscb, Told, VarBlock,
+    };
     use crate::types::{EfId, PrimType, PvSevr, PvStat};
     use crate::var::{ChanCell, ElemKind};
 
@@ -814,6 +810,7 @@ mod tests {
                     dead: SeqEvent::default(),
                     get_req: (0..n).map(|_| Mutex::default()).collect(),
                     put_req: (0..n).map(|_| Mutex::default()).collect(),
+                    told: (0..n).map(|_| Mutex::default()).collect(),
                     meta: (0..n).map(|_| Mutex::new(disconnected())).collect(),
                     dirty: (0..n).map(|_| AtomicBool::new(false)).collect(),
                 })
@@ -1036,8 +1033,7 @@ mod tests {
             assigned(&prog);
             let ss = &prog.ss[0];
             for (slot, ch) in [(&ss.get_req[1], ChId(1)), (&ss.put_req[2], ChId(2))] {
-                let (ss, told) = (0, None);
-                *slot.lock() = ReqState::Pending(Arc::new(PvReq { ch, ss, told }));
+                *slot.lock() = ReqState::Pending(Arc::new(PvReq { ch, ss: 0 }));
             }
             let prog = Arc::new(prog);
             let out = capture(b"", || prog.show_with(&|| 0.0));
@@ -1056,7 +1052,6 @@ mod tests {
         );
     }
 
-    /// The program has yet to be told how its request ended.
     #[test]
     fn show_leaves_a_requests_outcome_to_the_program() {
         for vars in [VarModel::Reentrant, VarModel::Safe] {
@@ -1065,15 +1060,11 @@ mod tests {
             let prog = Arc::new(prog);
             let slots = [&prog.ss[0].get_req[1], &prog.ss[0].put_req[1]];
             for slot in slots {
-                *slot.lock() = ReqState::Failed {
-                    failure: Arc::new(PvFailure::disconnected()),
-                    told: false,
-                };
+                *slot.lock() = ReqState::Failed(PvFailure::disconnected());
             }
             let out = capture(b"", || prog.show_with(&|| 0.0));
             for slot in slots {
-                let end = slot.lock().take_end();
-                assert!(matches!(end, ReqState::Failed { told: false, .. }), "{out}");
+                assert!(matches!(*slot.lock(), ReqState::Failed(_)), "{out}");
             }
         }
     }
@@ -1214,7 +1205,10 @@ mod tests {
             ),
             "{out}"
         );
-        prog.ss[0].meta[1].lock().failure = Some(Arc::new(PvFailure::disconnected()));
+        *prog.ss[0].told[1].lock() = Some(Told {
+            failure: PvFailure::disconnected(),
+            values: 0,
+        });
         let out = show();
         let told = "  Status = -2\n  Severity = -1\n  Message = disconnected\n";
         assert!(out.contains(told), "{out}");

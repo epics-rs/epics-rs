@@ -293,6 +293,7 @@ impl<V: ProgramVars> InitProg<V> {
                 dead: SeqEvent::default(),
                 get_req: (0..nch).map(|_| Mutex::default()).collect(),
                 put_req: (0..nch).map(|_| Mutex::default()).collect(),
+                told: (0..nch).map(|_| Mutex::default()).collect(),
                 meta: (0..safe_nch)
                     .map(|_| Mutex::new(PvMeta::zeroed()))
                     .collect(),

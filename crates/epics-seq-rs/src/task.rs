@@ -13,7 +13,7 @@ use epics_base_rs::types::EpicsValue;
 
 use crate::program::{ProgOptions, StateOptions};
 use crate::pv::pv_time_get_current_double;
-use crate::pvt::{ProgDyn, Program, PvMeta, PvReq, seq_add_prog, seq_del_prog, seq_find_prog};
+use crate::pvt::{ProgDyn, Program, PvMeta, Told, seq_add_prog, seq_del_prog, seq_find_prog};
 use crate::seq::SeqThreadId;
 use crate::state_set::StateSet;
 use crate::types::{ChId, EfId, NOEVFLAG, PvStat, bit_test};
@@ -259,23 +259,23 @@ impl<V: ProgramVars> Program<V> {
         }
     }
 
-    /// `metaPtr(ch, ss)`: the state set's copy in safe mode, else the
-    /// shared buffer's.
-    pub fn view(&self, ss: usize, ch: ChId) -> parking_lot::MutexGuard<'_, PvMeta> {
-        if self.table.vars.safe() {
-            self.ss[ss].meta[ch.index()].lock()
+    /// `metaPtr(ch, ss)`, the state set's copy in safe mode, else the shared
+    /// buffer's, under the failure told state set `ss` since.
+    pub fn meta(&self, ss: usize, ch: ChId) -> PvMeta {
+        let sscb = &self.ss[ss];
+        let mut meta = if self.table.vars.safe() {
+            sscb.meta[ch.index()].lock().clone()
         } else {
-            self.chans[ch.index()].var_lock.lock()
+            self.chans[ch.index()].var_lock.lock().clone()
+        };
+        if let Some(Told { failure, values }) = &*sscb.told[ch.index()].lock()
+            && *values >= meta.values
+        {
+            meta.status = failure.status;
+            meta.severity = failure.severity;
+            meta.message = failure.message.clone();
         }
-    }
-
-    /// `req` was answered: the failure told before it is over.
-    pub fn take_back(&self, req: &PvReq) {
-        let Some(told) = &req.told else { return };
-        let mut view = self.view(req.ss, req.ch);
-        if view.failure.as_ref().is_some_and(|f| Arc::ptr_eq(f, told)) {
-            view.failure = None;
-        }
+        meta
     }
 
     /// `ss_read_buffer`: copy channel `ch`'s shared value and meta into
@@ -297,13 +297,7 @@ impl<V: ProgramVars> Program<V> {
         (chan.def.var)(var).copy_from((chan.def.var)(self.var()), count);
         // C copies an assigned channel's only; an anonymous one's is never
         // read, as `seq_if.c` answers for it without its meta.
-        let mut view = sscb.meta[n].lock();
-        // A failure told since the last value outlasts the copy.
-        let failure = view.failure.take().filter(|_| view.values == meta.values);
-        *view = PvMeta {
-            failure,
-            ..meta.clone()
-        };
+        *sscb.meta[n].lock() = meta.clone();
         sscb.dirty[n].store(false, Ordering::Relaxed);
     }
 

@@ -387,9 +387,6 @@ impl<V: ProgramVars> Program<V> {
     /// one: a cancel and a new request may have come in since the handler
     /// checked, and C's unconditional clear would lose the new one.
     fn request_done(&self, slot: &Mutex<ReqState>, req: &Arc<PvReq>, failure: Option<PvFailure>) {
-        if failure.is_none() {
-            self.take_back(req);
-        }
         {
             let mut slot = slot.lock();
             if slot.awaits(req) {
@@ -423,6 +420,7 @@ fn failure(ev: &PvEvent<'_>) -> Option<PvFailure> {
             message: ev
                 .message
                 .map_or_else(CharPtr::default, |m| CharPtr::from_bytes(m.as_bytes())),
+            past: false,
         }),
     }
 }
@@ -590,8 +588,7 @@ mod tests {
     }
 
     fn req() -> Arc<PvReq> {
-        let (ch, ss, told) = (X, 0, None);
-        Arc::new(PvReq { ch, ss, told })
+        Arc::new(PvReq { ch: X, ss: 0 })
     }
 
     /// [`prog_of`] a plain table.
@@ -625,6 +622,7 @@ mod tests {
             dead: SeqEvent::default(),
             get_req: reqs(),
             put_req: reqs(),
+            told: Box::new([Mutex::default()]),
             meta: Box::new([Mutex::new(meta())]),
             dirty: Box::new([AtomicBool::new(false)]),
         });
@@ -775,7 +773,7 @@ mod tests {
         conn(&p, None);
         assert_eq!(counts(&p), (0, 0));
         for (ss, slot) in p.ss.iter().zip(slots) {
-            let ReqState::Failed { failure, .. } = slot.lock().take_end() else {
+            let ReqState::Failed(failure) = slot.lock().clone() else {
                 panic!("the request outlived its circuit");
             };
             assert_eq!(failure.status, PvStat::Disconn);

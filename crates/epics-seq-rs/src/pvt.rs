@@ -30,19 +30,24 @@ pub use crate::qry::SeqStats;
 pub use crate::queue::{QueueElem, SeqQueue};
 pub use crate::task::BufSrc;
 
-/// `struct pv_meta_data`: what the last get or monitor reported, and the
-/// failure of a request since, which C writes over it.
+/// `struct pv_meta_data`: what the last get or monitor reported.
 #[derive(Debug, Clone)]
 pub struct PvMeta {
     pub timestamp: WallTime,
     pub status: PvStat,
     pub severity: PvSevr,
     pub message: CharPtr,
-    /// Told until the channel's next value, or the answer to a request made
-    /// after it.
-    pub failure: Option<Arc<PvFailure>>,
-    /// The values the shared meta has taken; in a state set's copy, those
-    /// of them older than what it says.
+    /// The number of values the shared buffer has reported, in a state set's
+    /// copy up to the one copied.
+    pub values: u64,
+}
+
+/// The failure a call told its state set, which C writes over the channel's
+/// `pv_meta_data`, where it is every state set's.
+#[derive(Debug, Clone)]
+pub struct Told {
+    pub failure: PvFailure,
+    /// The shared [`PvMeta::values`] then: a later one ends the failure.
     pub values: u64,
 }
 
@@ -53,6 +58,10 @@ pub struct PvFailure {
     pub status: PvStat,
     pub severity: PvSevr,
     pub message: CharPtr,
+    /// The state set asked again since, for the other kind or by a put
+    /// without completion: a complete call with no failure of its own to
+    /// tell ends this one.
+    pub past: bool,
 }
 
 impl PvFailure {
@@ -62,6 +71,7 @@ impl PvFailure {
             status: PvStat::Disconn,
             severity: PvSevr::Error,
             message: CharPtr::from_bytes(b"disconnected"),
+            past: false,
         }
     }
 }
@@ -75,16 +85,7 @@ impl PvMeta {
             status: PvStat::Ok,
             severity: PvSevr::None,
             message: CharPtr::default(),
-            failure: None,
             values: 0,
-        }
-    }
-
-    /// `pvStatus`, `pvSeverity` and `pvMessage`.
-    pub fn told(&self) -> (PvStat, PvSevr, &CharPtr) {
-        match &self.failure {
-            Some(f) => (f.status, f.severity, &f.message),
-            None => (self.status, self.severity, &self.message),
         }
     }
 }
@@ -134,67 +135,81 @@ pub struct Chan<V: 'static> {
 pub struct PvReq {
     pub ch: ChId,
     pub ss: usize,
-    /// The failure told when the request was made. Its answer takes this
-    /// one back, none told since.
-    pub told: Option<Arc<PvFailure>>,
 }
 
 /// `ss->getReq[ch]` / `ss->putReq[ch]`. C's is null as soon as the request
-/// is over, whatever became of it.
-#[derive(Default)]
+/// is over, whatever became of it; here its end stays until the next request,
+/// a cancel or `pvAssign`, and tells every complete call the same. A put
+/// without completion has no slot, but ends the put's.
+#[derive(Default, Clone)]
 pub enum ReqState {
-    /// No request, or one whose end its state set was told.
     #[default]
     Idle,
     Pending(Arc<PvReq>),
+    /// Pending when `pvAssign` gave the channel another pv. As in C no
+    /// answer comes, and only a timeout, a lost circuit or a cancel ends it.
+    Orphaned(Arc<PvReq>),
     Answered,
-    /// Refused, lost with its circuit or out of time. `told` by a call for
-    /// several channels, of which others are pending.
-    Failed {
-        failure: Arc<PvFailure>,
-        told: bool,
-    },
-    /// Failed, and `pvAssign` gave the channel another pv since, which has
-    /// no part in the failure: the status is for the call that waits.
+    /// Refused, lost with its circuit or out of time.
+    Failed(PvFailure),
+    /// Failed, and `pvAssign` gave the channel another pv since the request,
+    /// which has no part in the failure: the status is for the call that
+    /// waits.
     Replaced(PvStat),
 }
 
 impl ReqState {
     pub fn is_pending(&self) -> bool {
-        matches!(self, ReqState::Pending(_))
+        matches!(self, ReqState::Pending(_) | ReqState::Orphaned(_))
     }
 
     /// Whether `req` is the pending one.
     pub fn awaits(&self, req: &Arc<PvReq>) -> bool {
-        matches!(self, ReqState::Pending(p) if Arc::ptr_eq(p, req))
+        matches!(self, ReqState::Pending(p) | ReqState::Orphaned(p) if Arc::ptr_eq(p, req))
     }
 
     /// End the pending request, with `failure` or answered. The first end
     /// stands.
     pub fn end(&mut self, failure: Option<PvFailure>) {
+        let orphaned = matches!(self, ReqState::Orphaned(_));
         if self.is_pending() {
-            *self = failure.map_or(ReqState::Answered, |failure| ReqState::Failed {
-                failure: Arc::new(failure),
-                told: false,
-            });
+            *self = failure.map_or(ReqState::Answered, ReqState::Failed);
+        }
+        if orphaned {
+            self.replace_pv();
         }
     }
 
-    /// The request's end, which its state set alone takes: a call of its
-    /// may be about to return it.
-    pub fn take_end(&mut self) -> ReqState {
-        if self.is_pending() {
-            return ReqState::Idle;
+    /// The next request could not be made, for `failure`. A pending one is
+    /// still the last.
+    pub fn refuse(&mut self, failure: PvFailure) {
+        if !self.is_pending() {
+            *self = ReqState::Failed(failure);
         }
-        std::mem::take(self)
+    }
+
+    /// A put without completion was made since. A pending one is still to end.
+    pub fn supersede(&mut self) {
+        if !self.is_pending() {
+            *self = ReqState::Idle;
+        }
+    }
+
+    /// The state set makes a request of the other kind, or a put without
+    /// completion.
+    pub fn outdate(&mut self) {
+        if let ReqState::Failed(failure) = self {
+            failure.past = true;
+        }
     }
 
     /// The channel gets another pv.
     pub fn replace_pv(&mut self) {
         match self {
-            ReqState::Failed { failure, .. } => *self = ReqState::Replaced(failure.status),
+            ReqState::Failed(failure) => *self = ReqState::Replaced(failure.status),
             ReqState::Answered => *self = ReqState::Idle,
-            ReqState::Idle | ReqState::Pending(_) | ReqState::Replaced(_) => {}
+            ReqState::Pending(req) => *self = ReqState::Orphaned(Arc::clone(req)),
+            ReqState::Idle | ReqState::Orphaned(_) | ReqState::Replaced(_) => {}
         }
     }
 }
@@ -399,6 +414,8 @@ pub struct Sscb<V: 'static> {
     /// Per channel: its get / put.
     pub get_req: Box<[Mutex<ReqState>]>,
     pub put_req: Box<[Mutex<ReqState>]>,
+    /// Per channel: the failure told last, until the next request.
+    pub told: Box<[Mutex<Option<Told>>]>,
     /// Per channel, safe mode: meta data, and whether the buffer changed
     /// since this state set last copied it.
     pub meta: Box<[Mutex<PvMeta>]>,

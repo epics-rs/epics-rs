@@ -227,6 +227,7 @@ fn program_over(
                 dead: SeqEvent::default(),
                 get_req: per_chan(nch, Mutex::default),
                 put_req: per_chan(nch, Mutex::default),
+                told: per_chan(nch, Mutex::default),
                 meta: per_chan(nch, || Mutex::new(PvMeta::zeroed())),
                 dirty: per_chan(nch, || AtomicBool::new(false)),
             })
@@ -623,7 +624,7 @@ fn an_unsynced_queue_leaves_the_flags_alone() {
 /// Make a request of state set `index` pending on `ch`.
 fn pend(prog: &Arc<Program<Vars>>, ev: PvEventType, index: usize, ch: ChId) -> Arc<PvReq> {
     let s = ss(prog, index);
-    s.new_req(s.req_slot(ev, ch), ch)
+    s.new_req(ev, ch)
 }
 
 fn pending(
@@ -921,7 +922,7 @@ fn pv_get_complete_is_false_while_the_get_is_pending() {
     assert_eq!(meta_of(&s, N), OK);
     s.pv_get_cancel(N);
     assert!(s.pv_get_complete(N));
-    assert_eq!(meta_of(&s, N), OK, "a cancelled get has no outcome");
+    assert_eq!(meta_of(&s, N), err(PvStat::Disconn, Some("disconnected")));
 }
 
 #[test]
@@ -1440,7 +1441,8 @@ fn served_db() -> &'static PvDatabase {
                 let db = PvDatabase::new();
                 for name in [
                     "rv:a", "rv:b", "rv:c", "rv:d", "rv:u", "rv:e", "rv:f", "rv:g", "rv:h", "rv:j",
-                    "rv:k", "rv:l", "rv:n", "rv:o", "rv:p", "rv:q", "rv:r", "rv:s", "rv:t",
+                    "rv:k", "rv:l", "rv:n", "rv:o", "rv:p", "rv:q", "rv:r", "rv:s", "rv:t", "rv:v",
+                    "rv:w",
                 ] {
                     db.add_record(
                         name,

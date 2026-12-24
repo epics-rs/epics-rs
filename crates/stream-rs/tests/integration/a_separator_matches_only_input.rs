@@ -58,6 +58,22 @@ fn a_checksum_ends_with_the_original_input() {
     ]);
 }
 
+/// `%<sum>` checks the reply as it came: one that a rewrite moved ahead of
+/// its first byte matches nothing.
+#[test]
+fn a_checksum_finds_its_place_behind_a_rewrite() {
+    if redirect::ran_in_own_process() {
+        return;
+    }
+    run(&[
+        ("sum_longer", "S1", "ab195", vec![12345], 0),
+        ("sum_longer", "S1", "ab196", vec![12345], 3),
+        ("sum_shorter", "S2", "abcdef085", vec![7], 0),
+        ("sum_before", "S3", "a0975", vec![], 3),
+        ("sum_before", "S3", "0005", vec![5], 0),
+    ]);
+}
+
 /// Each `(record, query, reply, value, severity)` processed in turn, the
 /// record named after its protocol.
 fn run(cases: &[(&str, &'static str, &'static str, Vec<i32>, i32)]) {

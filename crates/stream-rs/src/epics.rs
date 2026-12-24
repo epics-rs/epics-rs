@@ -39,6 +39,7 @@ use std::time::Duration;
 
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::background::{CallbackBody, CallbackCell, DEFAULT_QUEUE_SIZE};
+use epics_base_rs::runtime::general_time::EPICS_EPOCH_UNIX_SECS;
 use epics_base_rs::runtime::task::{background_arm, start_cell_background};
 use epics_base_rs::server::builtin_devices::timestamp::epics_time_to_strftime;
 use epics_base_rs::server::database::{
@@ -1382,15 +1383,11 @@ impl StreamHooks {
                 ));
                 return ValueMatch::Failed;
             }
-            // convert from Unix epoch (1 Jan 1970) to EPICS epoch (1 Jan 1990)
-            let epics = dval - 631152000.0;
-            let sec = epics as i64;
-            // rounding: we don't have 9 digits precision
-            // in a double of today's number of seconds
-            let nsec = ((epics - sec as f64) * 1e6) as i64 * 1000;
-            let time = WallTime::from_unix((sec + 631152000) as u64, nsec as u32);
+            let time = record_time(dval);
             debug!(format!(
-                "Stream::matchValue({name}): writing {sec}.{nsec} to {record}.TIME field\n"
+                "Stream::matchValue({name}): writing {}.{} to {record}.TIME field\n",
+                time.unix_secs() - EPICS_EPOCH_UNIX_SECS,
+                time.subsec_nanos()
             ));
             let set = |_: &mut dyn Record, common: &mut CommonFields| {
                 common.time = time;
@@ -1607,6 +1604,16 @@ impl PutShown {
             Dbf::String | Dbf::Char => cmsg!(head, b"\"", self.string, b"\"", tail),
         }
     }
+}
+
+/// The TIME of `unix` seconds as C's `epicsTimeStamp` holds it: seconds since
+/// 1990 wrapped into 32 bits, and microseconds, today's precision of a
+/// double. NaN and the infinities are 1990.
+fn record_time(unix: f64) -> WallTime {
+    let past = unix - EPICS_EPOCH_UNIX_SECS as f64;
+    let secs = past.rem_euclid(2f64.powi(32)).floor() as u32;
+    let micros = (((past - past.floor()) * 1e6) as u32).min(999_999);
+    WallTime::from_unix(EPICS_EPOCH_UNIX_SECS + u64::from(secs), micros * 1000)
 }
 
 /// C's `"%.*s"` of `buffer` at the precision `consumed`: to its first NUL,

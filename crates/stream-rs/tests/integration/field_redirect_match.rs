@@ -78,3 +78,47 @@ record(ao, "h") { field(DTYP, "stream") field(OUT, "@redirect.proto get_time R")
         assert_eq!(process(&db, "h").await, ["1000000000.5"]);
     });
 }
+
+/// Whatever number the device sends, TIME takes a stamp of 32-bit seconds
+/// since 1990, as C's `epicsTimeStamp` does.
+#[test]
+fn any_reply_is_a_time() {
+    if redirect::ran_in_own_process() {
+        return;
+    }
+    const EPOCH: u64 = 631_152_000;
+    epics_base_rs::runtime::task::test_block_on(async {
+        let db = ioc(r#"
+record(ai, "t3") { field(TSE, "-2") }
+record(ao, "g") { field(DTYP, "stream") field(OUT, "@redirect.proto put_time R") }
+"#)
+        .await;
+        for (reply, secs, nanos) in [
+            ("1000000000.5", 1_000_000_000, 500_000_000),
+            ("631151995", EPOCH + 4_294_967_291, 0),
+            ("631151998.5", EPOCH + 4_294_967_294, 500_000_000),
+            ("-1", 4_294_967_295, 0),
+            ("4926119295", EPOCH + 4_294_967_295, 0),
+            ("4926119297", EPOCH + 1, 0),
+            ("1e300", EPOCH, 0),
+            ("-1e300", EPOCH, 0),
+            ("nan", EPOCH, 0),
+            ("inf", EPOCH, 0),
+            ("-inf", EPOCH, 0),
+        ] {
+            {
+                let mut replies = REPLIES.lock();
+                replies.clear();
+                replies.push(("Q6", reply));
+            }
+            process(&db, "g").await;
+            let time = db.get_record("t3").unwrap().read().common.time;
+            assert_eq!(
+                (time.unix_secs(), time.subsec_nanos()),
+                (secs, nanos),
+                "{reply}"
+            );
+            assert_eq!(f(get(&db, "g.SEVR")), 0.0, "{reply}");
+        }
+    });
+}

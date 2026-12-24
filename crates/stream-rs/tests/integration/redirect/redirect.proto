@@ -63,6 +63,11 @@ end_skip_literal { ExtraInput = Ignore; out "E9"; in "%d%*2rX"; }
 end_skip_default { out "E6"; in "%d%*?d"; }
 end_checksum { InTerminator = LF; Separator = ","; ExtraInput = Ignore; out "E7"; in "%1d%+<sum>"; }
 
+# a checksum behind a line a rewrite made longer or shorter
+sum_longer { InTerminator = LF; Separator = ";"; out "S1"; in "%#/ab/12345/%5d%+<sum>"; }
+sum_shorter { InTerminator = LF; Separator = ";"; out "S2"; in "%#/abcdef/7/%1d%+<sum>"; }
+sum_before { InTerminator = LF; Separator = ";"; out "S3"; in "%#/a/bbbbbb/%+<sum>%d"; }
+
 # two records redirecting into each other from their bus threads, each
 # entry long enough to overlap the other's
 cross_x { out "CX"; in "%(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s"; }

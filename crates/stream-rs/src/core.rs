@@ -2516,15 +2516,21 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                                 // pass original input with adjusted current position
                                 debug!(format!("before checksum delta={delta}\n"));
                                 // correct for length changes
-                                let mut cursor =
-                                    (self.consumed_input.get() as isize - delta) as usize;
-                                let consumed = conv.scan_pseudo(
-                                    &fmt,
-                                    &mut self.input_buffer.borrow_mut(),
-                                    &mut cursor,
-                                );
-                                self.consumed_input.set((cursor as isize + delta) as usize);
-                                consumed
+                                let at = self.consumed_input.get() as isize - delta;
+                                match usize::try_from(at) {
+                                    Ok(mut cursor) => {
+                                        let consumed = conv.scan_pseudo(
+                                            &fmt,
+                                            &mut self.input_buffer.borrow_mut(),
+                                            &mut cursor,
+                                        );
+                                        self.consumed_input.set((cursor as isize + delta) as usize);
+                                        consumed
+                                    }
+                                    // ahead of the original input, by a
+                                    // rewrite of what is still to come
+                                    Err(_) => -1,
+                                }
                             }
                             _ => {
                                 stream_error(&cmsg!(format!(

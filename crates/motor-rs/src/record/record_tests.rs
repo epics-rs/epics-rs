@@ -6998,17 +6998,18 @@ fn test_stup_ack_pass_runs_latent_collection() {
 }
 
 #[test]
-fn test_stop_sync_skipped_under_closed_loop_omsl() {
-    // C postProcess 827: the VAL/DVAL/RVAL <- readback resync at stop
-    // completion is gated on omsl != closed_loop ALONE (no dol.type
-    // test) — the drive values belong to the DOL cascade.
+fn test_stop_sync_skipped_while_dol_drives_the_record() {
+    // C postProcess 829: the drive values belong to the DOL cascade.
     let mut rec = MotorRecord::new();
-    rec.links.omsl = 1; // no DB-link DOL needed: the C gate tests OMSL only
+    rec.links.omsl = 1;
+    rec.set_link_type("DOL", LinkType::Db);
     rec.stat.mip = MipFlags::MOVE;
     rec.stat.dmov = 0;
     rec.stat.movn = 1;
     rec.pos.val = 50.0;
     rec.pos.dval = 50.0;
+    rec.internal.lval = 50.0;
+    rec.internal.ldvl = 50.0;
     rec.pos.rbv = 25.0;
     rec.pos.drbv = 25.0;
 

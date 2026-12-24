@@ -539,15 +539,13 @@ pub(crate) enum Phase {
     /// Ended short of the target, which waits in `next` if the axis is to go on
     /// to it.
     GivenUp,
-    /// Given up for good: VAL, DVAL and RVAL take the place where the axis comes
-    /// to rest.
+    /// Given up for good by a stop still under way: what VAL, DVAL and RVAL
+    /// become is for `stand_down` to say where the axis comes to rest.
     Owed,
-    /// Given up for good, and VAL stays: a closed loop keeps DOL's value, for
-    /// another VAL would let DOL drive the axis again, and a STOP of an axis at
-    /// rest moves no VAL.
+    /// Given up for good, and VAL stays.
     Dropped,
-    /// Dropped by a limit switch and no STOP: DOL's value sends the axis on from
-    /// there, as in C.
+    /// Given up at a limit switch and no STOP while DOL drives the record: its
+    /// next value sends the axis on from there, as in C.
     Barred,
 }
 

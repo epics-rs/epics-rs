@@ -128,7 +128,9 @@ impl MotorRecord {
                 self.internal.next = None;
             }
             self.mark_missed_target();
-        } else if !self.newer_target() {
+        } else if self.newer_target() {
+            self.end_driven_stop();
+        } else {
             self.take_readback();
         }
         self.internal.pp = 0;

@@ -379,8 +379,12 @@ impl MotorRecord {
     /// C syncTargetPosition (4414-4457), except that a readback C cannot read is
     /// waited for: C takes the last one.
     pub(crate) fn sync_target_position(&mut self) {
-        self.refresh_readback();
+        self.read_place();
         self.take_place();
+    }
+
+    fn read_place(&mut self) {
+        self.refresh_readback();
         if self.stat.movn == 0 && self.readback_fails() {
             epics_base_rs::stdout_println!(
                 "{}: syncTargetPosition: error reading RDBL link.",

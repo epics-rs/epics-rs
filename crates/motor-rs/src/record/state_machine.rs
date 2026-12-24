@@ -97,12 +97,25 @@ impl MotorRecord {
         // C 1382-1402. C jumps to do_work with pp still TRUE on a replay, so
         // the replayed move's end runs postProcess: an extra backlash leg, or
         // no maybeRetry. That defect is not copied.
-        if std::mem::take(&mut self.internal.pp) != 0
-            && (self.replay_overtaken_target() || self.post_process(effects))
-        {
+        let goes_on = std::mem::take(&mut self.internal.pp) != 0
+            && (self.replay_overtaken_target() || self.post_process(effects));
+        self.end_driven_stop();
+        if goes_on {
             return BlockExit::DoWork;
         }
         self.retry_test(effects)
+    }
+
+    /// VAL stays where a stop is over while DOL drives the record, even if the
+    /// loop is opened from there on. A newer target is still to be served.
+    pub(super) fn end_driven_stop(&mut self) {
+        if self.internal.sent.phase == Phase::Owed && self.closed_loop_dol_collection() {
+            if self.newer_target() {
+                self.internal.sent.phase = Phase::Dropped;
+            } else {
+                self.stand_down(true);
+            }
+        }
     }
 
     /// C postProcess (815-1033), the one end of a commanded motion whatever
@@ -117,9 +130,7 @@ impl MotorRecord {
         if !self.stat.mip.intersects(ON_TARGET) {
             self.take_readback();
         }
-        if self.internal.sent.is_over() {
-            self.drop_put();
-        } else {
+        if !self.internal.sent.is_over() {
             self.retarget_motion();
         }
         let leg = self.start_next_leg(effects);
@@ -129,10 +140,14 @@ impl MotorRecord {
         leg
     }
 
-    /// The drive fields of a record DOL does not drive follow the axis.
+    /// The drive fields follow the axis where a motion ends; in a closed loop
+    /// only `stand_down` moves them.
     pub(super) fn take_readback(&mut self) {
-        if self.links.omsl != 1 || self.internal.sent.phase == Phase::Owed {
+        if self.links.omsl != 1 {
             self.take_place();
+        }
+        if self.internal.sent.is_over() {
+            self.stand_down(true);
         }
     }
 
@@ -334,7 +349,13 @@ impl MotorRecord {
         if self.limit_stopped() || mip == MipFlags::LOAD_P {
             self.stat.mip = MipFlags::empty();
             self.mark(m::MIP);
-        } else if mip.contains(MipFlags::DELAY_ACK) || self.timing.dly <= 0.0 {
+        } else if mip.contains(MipFlags::DELAY_ACK)
+            || self.timing.dly <= 0.0
+            || !dmov_edge && mip.contains(MipFlags::STOP) && self.can_accept_command()
+        {
+            // A stop beside a load that left DMOV 1 (SET, 3796-3815) has no
+            // edge to wait for DLY from; one of an SPMG Pause waits for Go.
+            //
             // The ACK-without-REQ pass (1416-1426) is the DelayExpired
             // pass. 1427 tests `mip != MIP_DONE` before dropping the
             // DELAY bits, so every post-delay pass runs maybeRetry.

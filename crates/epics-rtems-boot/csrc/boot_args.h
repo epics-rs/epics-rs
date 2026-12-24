@@ -20,8 +20,13 @@
 #ifndef EPICS_RTEMS_BOOT_ARGS_H
 #define EPICS_RTEMS_BOOT_ARGS_H
 
+#include <stddef.h>
+
 /* Room for the tokens of one command line, besides argv[0] and the NULL. */
 #define EPICS_RTEMS_MAX_BOOT_ARGS 32
+
+/* Room for one command line and its NUL. */
+#define EPICS_RTEMS_BOOT_CMDLINE_SIZE 1024
 
 /*
  * Split `cmdline` into `argv`, in place, and return the argc that goes with it.
@@ -46,5 +51,50 @@
  * terminating NULL. Tokens past that are dropped, loudly.
  */
 int epics_rtems_build_boot_argv(char *cmdline, char **argv, int argv_cap);
+
+/*
+ * Copy `value`, a `string` option as dhcpcd gives it to a hook, to `buf` as the
+ * server sent it. dhcpcd escapes such a value for a shell (`print_string` in
+ * its dhcp-common.c): a backslash before a quote, `$`, `|`, `&`, a backtick or
+ * a backslash, and `\ooo` for a byte that is not printable.
+ *
+ * Returns the length of the text. When that is not less than `cap` the text
+ * does not fit, and `buf` is left as it was.
+ */
+size_t epics_rtems_copy_dhcp_string(const char *value, char *buf, size_t cap);
+
+/*
+ * The command line of a DHCP site, on its way from dhcpcd's thread to
+ * POSIX_Init. `state` leaves WAITING once: to BOUND by the first lease, or to
+ * CLOSED by POSIX_Init when it waits no longer. The hook writes the text before
+ * that and never after it, because argv then points into it.
+ */
+enum {
+    EPICS_RTEMS_DHCP_WAITING,
+    EPICS_RTEMS_DHCP_BOUND,
+    EPICS_RTEMS_DHCP_CLOSED
+};
+
+struct epics_rtems_dhcp_cmdline {
+    int state;
+    int sent;
+    char text[EPICS_RTEMS_BOOT_CMDLINE_SIZE];
+};
+
+/*
+ * dhcpcd's thread: a lease has come, with `value` as its `rtems_cmdline`, or
+ * NULL. A line that comes too late or does not fit is ignored, loudly.
+ */
+void epics_rtems_dhcp_bound(struct epics_rtems_dhcp_cmdline *dhcp,
+                            const char *value);
+
+int epics_rtems_dhcp_is_bound(const struct epics_rtems_dhcp_cmdline *dhcp);
+
+/*
+ * POSIX_Init, when it waits no longer: whether a lease has come. The line it
+ * brought, if any, is put in `*cmdline`.
+ */
+int epics_rtems_dhcp_close(struct epics_rtems_dhcp_cmdline *dhcp,
+                           char **cmdline);
 
 #endif /* EPICS_RTEMS_BOOT_ARGS_H */

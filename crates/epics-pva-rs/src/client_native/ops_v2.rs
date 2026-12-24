@@ -5423,7 +5423,7 @@ fn bracketed_numbers(desc: &FieldDesc, text: &[u8]) -> Option<PvaResult<PvField>
 /// The JSON a bare text stands for in a field of type `desc`, split as
 /// [`build_put_value`] splits it; a structure takes none.
 fn text_as_json(desc: &FieldDesc, text: &str) -> PvaResult<PutJson> {
-    let string = |text: &str| Ok(PutJson::String(text.to_string()));
+    let string = |text: &str| Ok(PutJson::String(text.into()));
     let items = |sep, item: &dyn Fn(&str) -> PvaResult<PutJson>| {
         let items: PvaResult<_> = list_items(text, sep).map(item).collect();
         Ok(PutJson::Array(items?))
@@ -5961,7 +5961,8 @@ fn json_scalar_to_value(st: ScalarType, j: &PutJson) -> PvaResult<ScalarValue> {
         PutJson::Number(n) if st == ScalarType::String => {
             Ok(ScalarValue::String(number_as_text(n).into()))
         }
-        PutJson::Number(text) | PutJson::String(text) => parse_to_pod(st, text),
+        PutJson::Number(text) => parse_to_pod(st, text),
+        PutJson::String(text) => parse_to_pod(st, text),
         PutJson::Bool(b) => parse_to_pod(st, b.to_string()),
         _ => Err(PvaError::InvalidValue(format!(
             "cannot assign JSON {j} to a {st:?} field"
@@ -6377,8 +6378,9 @@ fn json_into_union(desc: &FieldDesc, j: &PutJson, cur: Option<&PvField>) -> PvaR
                 })
             };
             let exact = |value: &PvField| match (value, j) {
-                (PvField::Scalar(held), PutJson::Number(text) | PutJson::String(text)) => {
-                    holds_exactly(held, text)
+                (PvField::Scalar(held), PutJson::Number(text)) => holds_exactly(held, text),
+                (PvField::Scalar(held), PutJson::String(text)) => {
+                    holds_exactly(held, &text.as_str_lossy())
                 }
                 _ => None,
             };
@@ -7390,6 +7392,29 @@ mod tests {
                     assert_eq!(got, want, "{args:?} into {st:?}[]");
                 }
             }
+        }
+
+        /// `jtree_string` (`parseinto.cpp:166-174`) puts the bytes yajl
+        /// decodes, so `\xHH` is one.
+        #[test]
+        fn a_hex_escape_in_json_is_one_byte() {
+            let bytes = || ScalarValue::String(b"\xb0C"[..].into());
+            assert_eq!(
+                put(
+                    FieldDesc::Scalar(ScalarType::String),
+                    &[r#"{"value":"\xb0C"}"#]
+                )
+                .unwrap(),
+                PvField::Scalar(bytes())
+            );
+            assert_eq!(
+                put(
+                    FieldDesc::ScalarArray(ScalarType::String),
+                    &[r#"["\xb0C"]"#]
+                )
+                .unwrap(),
+                PvField::ScalarArray(vec![bytes()])
+            );
         }
 
         /// A JSON number goes into a string as pvxs prints it, if that is the

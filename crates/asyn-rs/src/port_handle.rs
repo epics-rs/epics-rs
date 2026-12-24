@@ -6117,6 +6117,87 @@ mod tests {
         assert_eq!(*posts.lock(), [(1, 81), (0, 80), (0, 82)]);
     }
 
+    /// What a port does for a request from a held section's scope gets into
+    /// the port that section holds, as C's one thread does with its recursive
+    /// lock: the callbacks fired at a section's end or with its sets, and the
+    /// driver call of a write. What it does for any other request waits.
+    #[test]
+    fn a_ports_work_runs_in_its_requests_scope() {
+        let upstream = make_handle(TestDriver::new());
+        let mut base = PortDriverBase::new(
+            "downstream",
+            1,
+            PortFlags::default(),
+            InterfaceMask::INT32,
+            InterfaceMask::NONE,
+        );
+        base.create_param("VAL", ParamType::Int32).unwrap();
+        base.own_interrupts(epics_libcom_rs::runtime::interrupt_accept::InterruptGate::opened());
+        let (read_tx, read) = std::sync::mpsc::channel();
+        let reads = {
+            let upstream = upstream.clone();
+            move || read_tx.send(upstream.read_int32_blocking(0, 0)).unwrap()
+        };
+        let _sub = base
+            .interrupts
+            .register_sync_callback(crate::interrupt::InterruptFilter::default(), {
+                let reads = reads.clone();
+                move |_| reads()
+            })
+            .unwrap();
+        let downstream = make_handle(TestDriver { base });
+        let next = |what: &str| {
+            read.recv_timeout(fact_budget::FACT_BUDGET)
+                .unwrap_or_else(|e| panic!("{what}: {e}"))
+                .unwrap()
+        };
+
+        let mut upstream_gate = upstream.callbacks_gate();
+        let mut gate = downstream.callbacks_gate();
+        let held = upstream_gate
+            .open(0, None, vec![set_val(0, 1)], SectionScope::default())
+            .unwrap();
+        assert_eq!(read_in(&upstream, &held, 0).unwrap(), 1);
+
+        let section = gate
+            .open(0, None, vec![set_val(0, 1)], held.scope())
+            .unwrap();
+        read_in(&downstream, &section, 0).unwrap();
+        section.end().unwrap();
+        assert_eq!(next("fired at the end"), 1);
+
+        let (go, hold) = hold_actor(&downstream);
+        gate.open(0, None, vec![set_val(0, 2)], held.scope())
+            .unwrap()
+            .end()
+            .unwrap();
+        go.send(()).unwrap();
+        hold.join().unwrap().unwrap();
+        assert_eq!(next("fired with the sets"), 1);
+
+        {
+            let _in = held.scope().enter();
+            downstream
+                .submit_unanswered(
+                    RequestOp::WithDriver(DriverCall::new(move |_| reads())),
+                    AsynUser::new(0),
+                )
+                .unwrap();
+        }
+        assert_eq!(next("a driver call"), 1);
+
+        gate.open(0, None, vec![set_val(0, 3)], SectionScope::default())
+            .unwrap()
+            .end()
+            .unwrap();
+        {
+            let _in = held.scope().enter();
+            upstream.write_int32_blocking(0, 0, 2).unwrap();
+        }
+        held.end().unwrap();
+        assert_eq!(next("from outside"), 2);
+    }
+
     /// A section dropped without its end still ends it.
     #[test]
     fn a_dropped_section_still_fires_the_callbacks() {
@@ -6597,7 +6678,7 @@ mod tests {
             }
             released.store(true, std::sync::atomic::Ordering::SeqCst);
             drop(left.lock().take());
-            let (answer, after) = answer.recv_timeout(Duration::from_secs(10)).unwrap();
+            let (answer, after) = answer.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
             assert_eq!(
                 (answer.is_ok(), after),
                 (true, true),
@@ -6634,7 +6715,7 @@ mod tests {
             released.store(true, std::sync::atomic::Ordering::SeqCst);
             for (work, answer) in works.into_iter().zip(answers).rev() {
                 drop(work);
-                let (answer, after) = answer.recv_timeout(Duration::from_secs(10)).unwrap();
+                let (answer, after) = answer.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
                 assert_eq!(
                     (answer.is_ok(), after),
                     (true, true),
@@ -6662,7 +6743,7 @@ mod tests {
                 Ok(())
             });
             in_section
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(fact_budget::FACT_BUDGET)
                 .unwrap()
                 .0
                 .unwrap();
@@ -6674,7 +6755,7 @@ mod tests {
                 other.lent_driver_blocking(|_| assert_eq!(write(inside, 2), 2))
             });
             holding
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(fact_budget::FACT_BUDGET)
                 .unwrap()
                 .0
                 .unwrap();
@@ -6698,7 +6779,7 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel();
             let cell = other.new_cell(Arc::new(Writes(handle.clone(), tx)));
             other.queue_request(&cell, &AsynUser::new(0)).unwrap();
-            rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+            rx.recv_timeout(fact_budget::FACT_BUDGET).unwrap().unwrap();
             assert!(left.lock().take().is_some());
         }
     }
@@ -6728,7 +6809,7 @@ mod tests {
         assert_eq!(handle.read_int32_blocking(0, 0).unwrap(), 7);
         assert!(done.try_recv().is_err(), "done before its work");
         drop(left.lock().take());
-        done.recv_timeout(Duration::from_secs(10)).unwrap();
+        done.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
     }
 
     /// One callback makes two such writes, and ends with the later work.
@@ -6755,7 +6836,7 @@ mod tests {
             let (tx, seen) = std::sync::mpsc::channel();
             let cell = handle.new_cell(Arc::new(WritesTwice(left, tx)));
             handle.queue_request(&cell, &AsynUser::new(0)).unwrap();
-            let next = || seen.recv_timeout(Duration::from_secs(10)).unwrap();
+            let next = || seen.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
             let mut works = [next(), next()];
             assert!(works.iter().all(Option::is_some));
             works[1 - later] = None;
@@ -6771,6 +6852,7 @@ mod tests {
     #[test]
     fn a_held_answer_outlasts_the_queue_timeout() {
         let (handle, left) = leaves_work(true);
+        // not-a-wait: the queue timeout under test.
         let user = AsynUser::new(0).with_queue_timeout(Duration::from_millis(1));
         let released = Arc::default();
         let writer = handle.clone();
@@ -6780,18 +6862,13 @@ mod tests {
                 .map(drop)
         });
         work_left(&left);
-        // Another deadline of the same length, armed after the writer's.
-        assert!(
-            block_on_reply_until(
-                std::future::pending::<()>(),
-                Instant::now() + Duration::from_millis(1)
-            )
-            .is_none()
-        );
+        // not-a-wait: a deadline of the same length, armed after the writer's.
+        let after = deadline_from_now(Duration::from_millis(1));
+        assert!(block_on_reply_until(std::future::pending::<()>(), after).is_none());
         assert_eq!(handle.read_int32_blocking(0, 0).unwrap(), 7);
         released.store(true, std::sync::atomic::Ordering::SeqCst);
         drop(left.lock().take());
-        let (answer, after) = answer.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (answer, after) = answer.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
         assert_eq!((answer.is_ok(), after), (true, true));
     }
 
@@ -6854,7 +6931,7 @@ mod tests {
         }
         released.store(true, std::sync::atomic::Ordering::SeqCst);
         stop.blocking_send(()).unwrap();
-        let (answer, after) = answer.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (answer, after) = answer.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
         assert_eq!((answer.is_ok(), after), (true, true));
         port.join().unwrap();
     }

@@ -7092,7 +7092,7 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         let blocks = blocking != 0;
         assert_eq!(publish.as_mut().poll(&mut cx).is_pending(), blocks);
-        let fired = fires.recv_timeout(std::time::Duration::from_secs(10));
+        let fired = fires.recv_timeout(fact_budget::FACT_BUDGET);
         fired.expect("the frame's callback");
         // The data loop is past the frame, whose callbacks are still firing.
         param_fifo_drained(&handle);
@@ -7624,6 +7624,57 @@ mod tests {
     #[test]
     fn a_blocking_downstream_reads_two_plugins_up_inside_the_delivery() {
         a_blocking_downstream_reads_its_source_inside_the_delivery("READUP2", 2);
+    }
+
+    /// C fires the downstream's callbacks on the source's thread too, so what
+    /// one asks of the source gets in, where the source waits for them.
+    #[test]
+    fn a_blocking_downstreams_callback_reads_its_source() {
+        let stamps = |name: &str, output| {
+            let claim = asyn_rs::asyn_record::claim_port(name).unwrap();
+            let (plugin, _jh) = create_plugin_runtime_with_output(
+                &claim,
+                StampProcessor { stamp: 0, addr: 0 },
+                1_000_000,
+                10,
+                1,
+                output,
+                "",
+                test_wiring(),
+                DEFAULT_PLUGIN_THREADS,
+            );
+            enable_callbacks(&plugin);
+            let port = plugin.port_runtime().port_handle().clone();
+            claim
+                .publish(
+                    port.clone(),
+                    &epics_libcom_rs::runtime::interrupt_accept::InterruptGate::opened(),
+                )
+                .unwrap();
+            let stamp = port
+                .drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new("STAMP", 0))
+                .unwrap()
+                .reason;
+            (plugin, port, stamp)
+        };
+        let (down, down_port, down_stamp) = stamps("CBREADS_0", NDArrayOutput::new());
+        let mut output = NDArrayOutput::new();
+        output.add(down.array_sender().clone());
+        let (up, up_port, up_stamp) = stamps("CBREADS_1", output);
+        let (tx, read) = std::sync::mpsc::channel();
+        let _sub = down_port
+            .interrupts()
+            .register_sync_callback(
+                asyn_rs::interrupt::InterruptFilter {
+                    reason: Some(down_stamp),
+                    ..Default::default()
+                },
+                move |_| tx.send(up_port.read_int32_blocking(up_stamp, 0)).unwrap(),
+            )
+            .unwrap();
+        send_array(up.array_sender(), make_test_array(3));
+        let read = read.recv_timeout(fact_budget::FACT_BUDGET);
+        assert_eq!(read.expect("the callback's read").unwrap(), 30);
     }
 
     /// Sets a float into its int STAMP, a set C's `setDoubleParam` refuses.

@@ -3073,7 +3073,12 @@ impl PortActor {
             }
             reply => reply,
         };
-        let result = run_claimed(&mut Access::Owned(self), op, user);
+        // C runs a consumer's work on the thread that holds the section, so
+        // what it asks of the ports held there gets in.
+        let result = {
+            let _in = scope.enter();
+            run_claimed(&mut Access::Owned(self), op, user)
+        };
         let held = self.answer.take();
         if let Reply::Result(reply) = reply {
             match held {

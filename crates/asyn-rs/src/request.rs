@@ -2509,7 +2509,8 @@ impl Drop for HeldAnswer {
 /// (:435-436); every other thread waits. A section's scope is the one it
 /// opens in, else a new one, and a delivery carries it to the consumer's
 /// threads, which [`Self::enter`] or [`Self::run`] it. A thread that does a
-/// port's work is in one of its own ([`Self::unique`]) for life.
+/// port's work is in one of its own ([`Self::unique`]), and does a request in
+/// the one it came from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SectionScope(u64);
 

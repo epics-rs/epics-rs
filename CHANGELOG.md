@@ -149,6 +149,7 @@ Command lines
 - iocsh: of several lines pasted at the prompt, or typed while a command runs, every one is run; only the first was.
 - saveData: it reads its file system, directory and base name, which it took for empty, so that it saved no scan. An extra PV that is an array of characters is saved whole.
 - saveData: an extra PV that is an array of strings is saved with its first string; it was saved empty.
+- saveData: a `[fileSystem]` directory is used by its whole name, up to 254 characters, and a longer name is refused with a message. As in C, the name was cut to 39 characters: refused as "RW permission denied !!!", or the data went into the directory of the cut name.
 - saveData: a finished data file is no longer overwritten. The 100th scan with one number, and each one after it, wrote over `_99`, and a scan that started while its directory was away could empty the file of its name; it takes the next free `_nn` now and says so.
 - saveData: a file is reported as written only after its close succeeded, so a full NFS disk or quota is noticed, tried again and named.
 - saveData: after a header that could not be written, or a scan that was not saved, the next inner scan no longer goes into the file before it or over another scan's points.

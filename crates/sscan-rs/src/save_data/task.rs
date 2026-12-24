@@ -1831,7 +1831,6 @@ impl Task {
                 }
             }
             Msg::FileSystem(fs) => {
-                let fs = bounded(fs, MAX_STRING_SIZE);
                 debug_msg!(2, "MSG_FILE_SYSTEM({fs})\n");
                 self.remount_file_system(&fs);
             }
@@ -2777,9 +2776,9 @@ impl Task {
         debug_msg!(2, "{} MSG_SCAN_TXNV({val})\n", self.scans[scan].name);
     }
 
-    /// `remount_file_system` (the non-vxWorks branch: nothing to mount).
+    /// `remount_file_system` (the non-vxWorks branch: nothing to mount). C
+    /// cuts the name to 39 characters.
     fn remount_file_system(&mut self, filesystem: &PvString) {
-        self.mounted = false;
         self.save_status = STATUS_ACTIVE_FS_ERROR;
         // reset the subdirectory to ""
         if !self.local_subdir.is_empty() {
@@ -2789,11 +2788,16 @@ impl Task {
                 EpicsValue::String(PvString::from("")),
             );
         }
-        self.mounted = true;
         self.server_pathname = [filesystem.as_bytes(), b"/"].concat();
-        self.server_pathname.truncate(COMPONENT_STRING_SIZE - 1);
+        // A name that fills the monitor's room may be the start of a longer one.
+        self.mounted = self.server_pathname.len() < COMPONENT_STRING_SIZE;
+        if !self.mounted {
+            self.server_pathname.clear();
+        }
         self.server_subdir = self.server_pathname.len();
-        let msg = if !check_rw_permission(&self.server_pathname) {
+        let msg = if !self.mounted {
+            "Invalid file system !!!"
+        } else if !check_rw_permission(&self.server_pathname) {
             "RW permission denied !!!"
         } else {
             self.save_status = STATUS_ACTIVE_OK;
@@ -2840,6 +2844,8 @@ impl Task {
             self.put_full_pathname();
             self.send_user_message(msg);
             self.put_status();
+        } else {
+            self.send_user_message("Invalid file system !!!");
         }
         debug_msg!(2, "MSG_FILE_SUBDIR({subdir})\n");
     }
@@ -3137,16 +3143,13 @@ fn mkdir_0775(name: &[u8]) -> std::io::Result<()> {
     std::fs::DirBuilder::new().create(path(name))
 }
 
-/// `checkRWpermission`: create and remove a `rix_` file in `dir`.
+/// `checkRWpermission`: create and remove a `rix_` file in `dir`. C cuts that
+/// file's path to 99 characters.
 fn check_rw_permission(dir: &[u8]) -> bool {
-    let mut tmp = [dir, b"/rix_"].concat();
-    tmp.truncate(99);
-    while file_status(&tmp).is_ok() && tmp.len() < 100 {
-        tmp.push(b'_');
-    }
-    if file_status(&tmp).is_ok() {
+    let named = |n| [dir, b"/rix", b"_".repeat(n).as_slice()].concat();
+    let Some(tmp) = (1..100).map(named).find(|tmp| file_status(tmp).is_err()) else {
         return false;
-    }
+    };
     let created = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -3879,6 +3882,84 @@ mod tests {
             (name, std::fs::read(f.path()).unwrap())
         });
         read.collect()
+    }
+
+    /// `[fileSystem]` as its record tells it, up to the 254 characters that
+    /// leave room for the "/". Each shorter name is the start of the longer
+    /// ones, and a directory too.
+    #[epics_base_rs::epics_test]
+    async fn a_directory_is_taken_by_its_whole_name_or_not_at_all() {
+        let db = ioc("record(lso, \"F\") { field(SIZV, \"512\") }\n\
+             record(lso, \"P\") { field(SIZV, \"512\") }\nrecord(stringout, \"M\") {}\n")
+        .await;
+        on_task_thread_of(&db, |t| {
+            fn told(t: &mut Task) -> Msg {
+                let next = timeout(fact_budget::FACT_BUDGET, t.rx.recv());
+                t.ca.run(next).expect("F's value").unwrap()
+            }
+            let (m, p) = (t.ca.search("M"), t.ca.search("P.$"));
+            t.ca.pend(&[m.as_ref(), p.as_ref()], 5.0);
+            (t.message_ch, t.full_pathname_ch) = (m.clone(), p.clone());
+            let f = t.connect_long_string(&"F.$".into(), true, Msg::FileSystem);
+            told(t);
+            let set = |t: &mut Task, name: &str| {
+                let name = [name.as_bytes(), b"\0"].concat();
+                t.ca.put(f.as_ref(), EpicsValue::CharArray(name.into()));
+                let msg = told(t);
+                t.dispatch(msg);
+                let read = |ch: &Option<Chan>, ty, count| {
+                    let v = t.ca.get(ch.as_ref().unwrap(), ty, count, 5.0).unwrap();
+                    value_string(&v.value).to_string()
+                };
+                (read(&m, DBR_STRING, 1), read(&p, DBR_CHAR, 512))
+            };
+
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().to_str().unwrap();
+            let name = |len: usize| format!("{base}/{}", "x".repeat(len - base.len() - 1));
+            let all = |dir: &str| {
+                let read = std::fs::read_dir(dir).unwrap();
+                let mut all: Vec<_> = read.map(|f| f.unwrap().path()).collect();
+                all.sort();
+                all
+            };
+            // A temporary directory's own name can be longer than the first.
+            let fits = |len: &usize| *len > base.len() + 1;
+            let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+            for len in [39, 40, 94, 95, 98, 99, 100, 200, 254]
+                .into_iter()
+                .filter(fits)
+            {
+                let dir = name(len);
+                let path = format!("{dir}/");
+                let denied = ("RW permission denied !!!".into(), path.clone());
+                assert_eq!(set(t, &dir), denied, "{len}, not there");
+                std::fs::create_dir(&dir).unwrap();
+                set(t, base);
+                assert_eq!(set(t, &dir), ("saveData OK".into(), path), "{len}");
+                t.run(1, len as i64, 1.0);
+                let file = std::path::Path::new(&dir).join(format!("t_{len:04}.mda"));
+                assert_eq!(all(&dir), [file], "{len}");
+                dirs.push(dir.into());
+            }
+            for len in [255, 256] {
+                let dir = name(len);
+                std::fs::create_dir(&dir).unwrap();
+                set(t, base);
+                let refused = ("Invalid file system !!!".into(), String::new());
+                assert_eq!(set(t, &dir), refused, "{len}");
+                t.send_user_message("");
+                t.dispatch(Msg::FileSubdir("sub".into()));
+                let told = t.ca.get(m.as_ref().unwrap(), DBR_STRING, 1, 5.0).unwrap();
+                assert_eq!(value_string(&told.value), refused.0.as_str(), "{len}");
+                t.run(1, len as i64, 1.0);
+                assert!(all(&dir).is_empty(), "{len}");
+                dirs.push(dir.into());
+            }
+            dirs.sort();
+            assert_eq!(all(base), dirs, "nothing beside the directories");
+        })
+        .await;
     }
 
     /// A scan goes to the file of an outer one only while that one runs and

@@ -15,7 +15,8 @@ use asyn_rs::error::{AsynError, AsynResult, AsynStatus};
 use asyn_rs::interfaces::InterfaceType;
 use asyn_rs::interrupt::InterruptValue;
 use asyn_rs::param::{ParamType, ParamValue};
-use asyn_rs::port::{InterfaceMask, PortDriver, PortDriverBase, PortFlags};
+use asyn_rs::port::{InterfaceMask, PortDriver, PortDriverBase, PortFlags, QueuePriority};
+use asyn_rs::request::RequestOp;
 use asyn_rs::runtime::{PortRuntimeHandle, RuntimeConfig, create_port_runtime_unclaimed};
 use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task::BlockingBridge;
@@ -481,9 +482,14 @@ async fn a_value_newer_than_the_commanded_read_shows() {
         ioc.in_one_hold(|| {
             ioc.fire(1);
             ioc.command(0);
-            // The port answers in order: the record's read has returned.
+            // The port answers one priority in order: the record's read has
+            // returned.
             let port = ioc.port.port_handle().clone();
-            let behind = std::thread::spawn(move || port.read_int32_blocking(0, 0));
+            let user = AsynUser::new(0)
+                .with_addr(0)
+                .with_priority(QueuePriority::Low);
+            let behind =
+                std::thread::spawn(move || port.submit_blocking(RequestOp::Int32Read, user));
             behind.join().unwrap().unwrap();
             ioc.fire(2);
         });

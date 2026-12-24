@@ -79,7 +79,6 @@ pub const CLEAR_ON_START: u64 = INIT_RUN
     | ASYNC_MODE
     | GOT_VALUE
     | ABORTED
-    | BUS_OWNER
     | SEPARATOR
     | SCAN_TRIED
     | ACCEPT_INPUT
@@ -891,10 +890,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// `releaseBus`: the bus, to drop once neither the record nor the core
     /// is held.
     pub fn release_bus(&self) -> Released {
-        if self.businterface.borrow().is_some() && self.has(BUS_OWNER) {
-            self.bus().bus_unlock();
-            self.clear_flags(BUS_OWNER);
-        }
+        self.unlock_bus();
         let mut bus = self.businterface.borrow_mut().take();
         bus.bus_release()
     }
@@ -1307,7 +1303,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
 
     /// A protocol is running: C's `printStatus` shows its `activeCommand`.
     pub fn running(&self) -> bool {
-        self.active_command.get() != END
+        // a run suspended in the reparse of a `@mismatch` handler has no
+        // active command
+        self.active_command.get() != END || self.suspended()
     }
 
     /// The run an entry made now belongs to.
@@ -1401,12 +1399,18 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         RunId(NonZeroU64::new(self.runs.get()))
     }
 
-    /// The run is over for the bus.
-    fn leave_bus(&self) {
+    /// The bus's lock given back, if the run has it: no other way clears
+    /// [`BUS_OWNER`].
+    fn unlock_bus(&self) {
         if self.has(BUS_OWNER) {
             self.bus().bus_unlock();
             self.clear_flags(BUS_OWNER);
         }
+    }
+
+    /// The run is over for the bus.
+    fn leave_bus(&self) {
+        self.unlock_bus();
         self.bus().bus_finish();
     }
 
@@ -1925,16 +1929,14 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             return;
         }
         self.clear_flags(LOCK_PENDING);
-        self.set_flags(BUS_OWNER);
         match status {
-            StreamIoStatus::StreamIoSuccess => {}
+            StreamIoStatus::StreamIoSuccess => self.set_flags(BUS_OWNER),
             StreamIoStatus::StreamIoTimeout => {
                 debug!(format!(
                     "{}: Cannot lock device within {} ms, device seems to be busy\n",
                     self.name(),
                     self.lock_timeout.get() as i64
                 ));
-                self.clear_flags(BUS_OWNER);
                 self.finish_protocol(ProtocolResult::LockTimeout);
                 return;
             }
@@ -1943,7 +1945,6 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                     self.name(),
                     b": Locking failed because of a device fault\n"
                 ));
-                self.clear_flags(BUS_OWNER);
                 self.finish_protocol(ProtocolResult::LockTimeout);
                 return;
             }
@@ -1953,7 +1954,6 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                     self.name(),
                     status.to_str()
                 )));
-                self.clear_flags(BUS_OWNER);
                 self.finish_protocol(ProtocolResult::Fault);
                 return;
             }
@@ -2048,8 +2048,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                     "StreamCore::evalIn({}): unlocking bus\n",
                     self.name()
                 ));
-                self.bus().bus_unlock();
-                self.clear_flags(BUS_OWNER);
+                self.unlock_bus();
             }
             return self.bus().bus_read_request(
                 self.poll_period.get(),
@@ -3181,9 +3180,8 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         // eventmask timeout
         let event_mask = self.extract_command_ulong();
         let event_timeout = self.extract_command_ulong();
-        if self.has(ASYNC_MODE) && event_timeout == 0 && self.has(BUS_OWNER) {
-            self.bus().bus_unlock();
-            self.clear_flags(BUS_OWNER);
+        if self.has(ASYNC_MODE) && event_timeout == 0 {
+            self.unlock_bus();
         }
         self.set_flags(ACCEPT_EVENT);
         self.bus().bus_accept_event(event_mask, event_timeout);
@@ -3268,8 +3266,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 "StreamCore::evalExec({}): unlocking bus\n",
                 self.name()
             ));
-            self.bus().bus_unlock();
-            self.clear_flags(BUS_OWNER);
+            self.unlock_bus();
         }
         if !self.hooks.execute(self) {
             stream_error(&cmsg!(

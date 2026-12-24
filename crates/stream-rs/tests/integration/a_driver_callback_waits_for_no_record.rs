@@ -868,6 +868,63 @@ fn a_restart_during_a_link_put() {
     });
 }
 
+/// `REC`'s run has the port and waits for the put of its `@mismatch`, which
+/// parses the reply once more. After what is done `during` it, which lets the
+/// put be made, `B` gets the port.
+fn the_port_after_a_reparse(during: impl FnOnce(&Ioc, Sender<()>)) {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let records = format!(
+            r#"{NUMBER}{LINK}record(longout, "B") {{ field(DTYP, "stream")
+    field(OUT, "@p.proto b DEV 0") }}
+"#
+        );
+        let protocols = "out \"r\"; in \"%d\"; @mismatch { in \"%(T.FLNK)s\"; } }
+b { LockTimeout = 1000; out \"b\";";
+        let (ioc, old_input) = hearing_with(&records, protocols, b"PTIMEOUT|TIMEOUT").await;
+        ioc.put("REC", "PROC", "1");
+        ioc.in_a_read();
+        let (go, wait) = channel();
+        *ioc.go.lock().unwrap() = Some(wait);
+        old_input.send(()).unwrap();
+        ioc.in_a_read();
+        let put = suspended_at_a_link_put(&ioc);
+        assert!(ioc.report("REC", "command=none") && ioc.report("REC", "BusOwner"));
+        go.send(()).unwrap();
+        during(&ioc, put);
+        ioc.until("T.FLNK", "TO").await;
+        ioc.put("B", "PROC", "1");
+        wait_until("B's write", || {
+            ioc.writes.lock().unwrap().last().unwrap() == b"b\n"
+        });
+    });
+}
+
+#[test]
+fn scan_io_intr_during_the_put_of_a_reparse() {
+    the_port_after_a_reparse(|ioc, put| {
+        ioc.db_put("REC", "SCAN", "I/O Intr");
+        put.send(()).unwrap();
+    });
+}
+
+#[test]
+fn a_reload_during_the_put_of_a_reparse() {
+    the_port_after_a_reparse(|ioc, put| {
+        let reload = ioc.reload("REC", "p { out \"r\"; } b { out \"b\"; }", "REC");
+        wait_until("the abort", || !ioc.report("REC", "BusOwner"));
+        put.send(()).unwrap();
+        assert_eq!(reload.output(), "REC: Protocol reloaded\n");
+    });
+}
+
+#[test]
+fn the_put_of_a_reparse() {
+    the_port_after_a_reparse(|_, put| put.send(()).unwrap());
+}
+
 /// A driver that has the next input there before the record is done with the
 /// one before leaves the record to others in between.
 #[test]

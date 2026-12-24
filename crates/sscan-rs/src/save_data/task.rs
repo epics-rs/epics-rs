@@ -25,8 +25,8 @@ use epics_base_rs::runtime::task::{
 };
 use epics_base_rs::server::builtin_devices::timestamp::epics_time_to_strftime;
 use epics_base_rs::server::database::{
-    CaClientContext, ClientChannel, ClientSubscription, Connection, GetSlot, IssuedGet,
-    QueuedSubscription, SubscriptionQueue,
+    CaClientContext, ClientChannel, ClientFuture, ClientSubscription, Connection, GetSlot,
+    IssuedGet, QueuedSubscription, SubscriptionQueue,
 };
 use epics_base_rs::server::iocsh::register_command;
 use epics_base_rs::server::iocsh::registry::{
@@ -363,6 +363,24 @@ impl Ca {
         }
     }
 
+    /// [`Self::put`] with a get behind it: a circuit answers in order, so the
+    /// get's reply tells that the put was taken.
+    fn put_asked(&self, ch: &Chan, v: EpicsValue) -> Answer {
+        self.run(async {
+            if ch.put(v, false).await.is_err() {
+                return Answer::Lost;
+            }
+            let mut slot = GetSlot::default();
+            match ch.issue_get(DBR_SHORT, 1, &mut slot).await {
+                IssuedGet::Ready(got) => match got.take() {
+                    Ok(_) => Answer::Taken,
+                    Err(_) => Answer::Lost,
+                },
+                IssuedGet::Pending(reply) => Answer::Asked(reply),
+            }
+        })
+    }
+
     /// `ca_add_masked_array_event`: `f` turns each value into the message
     /// to queue and whether to wait for room (`epicsMessageQueueSend`) or
     /// drop it when the queue is full (`epicsMessageQueueTrySend`).
@@ -432,9 +450,19 @@ fn cpt_monitor(
     }
 }
 
+/// Whether the record took the last put of `HANDSHAKE_DONE`.
+enum Answer {
+    Taken,
+    /// The get behind the put.
+    Asked(ClientFuture<Result<Snapshot, String>>),
+    /// Its circuit went before it told.
+    Lost,
+}
+
 /// A `SCAN`'s channels (its `chid` and `evid` fields).
 struct ScanChans {
     hand_shake: Option<Chan>,
+    answer: Answer,
     auto_hand_shake: Option<Chan>,
     data: Option<Chan>,
     mpts: Option<Chan>,
@@ -477,6 +505,7 @@ impl ScanChans {
     fn new() -> Self {
         Self {
             hand_shake: None,
+            answer: Answer::Taken,
             auto_hand_shake: None,
             data: None,
             mpts: None,
@@ -1782,6 +1811,12 @@ impl Task {
         let last = self.scans[scan].data;
         let run = self.chans[scan].run;
         let steps: &[i16] = match (last, val) {
+            (0, 0) if resumed && run == stamp => {
+                if self.answer_lost(scan) && self.holds_a_run_before(scan, stamp) == Some(true) {
+                    self.hand_shake_done(scan);
+                }
+                &[]
+            }
             _ if last == val && run == stamp => &[],
             (1, 1) => &[0, 1],
             (0, 1) if resumed && run != stamp => &[0, 1],
@@ -1790,6 +1825,16 @@ impl Task {
             _ => match self.holds_a_run_before(scan, stamp) {
                 None => return &[],
                 Some(false) => &[0],
+                Some(true) if last == 1 && self.answer_lost(scan) => {
+                    match self.holds_what_was_saved(scan) {
+                        None => return &[],
+                        Some(true) => {
+                            self.hand_shake_done(scan);
+                            &[0]
+                        }
+                        Some(false) => &[0, 1, 0],
+                    }
+                }
                 Some(true) if last == 1 => &[0, 1, 0],
                 Some(true) => &[1, 0],
             },
@@ -1823,6 +1868,53 @@ impl Task {
         }
         let data = get(&c.data, DBR_TIME_SHORT)?;
         Some(data.is_some_and(|s| is(&s, 0.0) && s.timestamp == stamp))
+    }
+
+    /// Whether the last end of `scan` may still wait for its answer: a break
+    /// took the put, or only the reply behind it.
+    fn answer_lost(&mut self, scan: usize) -> bool {
+        let answer = &mut self.chans[scan].answer;
+        let lost = match std::mem::replace(answer, Answer::Taken) {
+            Answer::Taken => false,
+            Answer::Asked(reply) => {
+                let reply = self.ca.run(timeout(Duration::from_secs(5), reply));
+                !matches!(reply, Ok(Ok(_)))
+            }
+            Answer::Lost => true,
+        };
+        if lost {
+            *answer = Answer::Lost;
+        }
+        lost
+    }
+
+    /// Whether the arrays `scan`'s record holds are the ones saved last.
+    /// `None` when the record is lost before it tells.
+    fn holds_what_was_saved(&self, scan: usize) -> Option<bool> {
+        let (c, s) = (&self.chans[scan], &self.scans[scan]);
+        let mut held = s.clone();
+        held.npts = held.mpts;
+        if !(0..8)
+            .any(|_| fetch_bcpt(&self.ca, c, &mut held) && fetch_arrays(&self.ca, c, &mut held))
+        {
+            return (!c.unsettled.load(Ordering::Relaxed)).then_some(false);
+        }
+        let pos = |s: &Scan| {
+            s.pos
+                .iter()
+                .flat_map(|p| &p.pxra)
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        };
+        let det = |s: &Scan| {
+            s.det
+                .iter()
+                .flat_map(|d| &d.dxda)
+                .flatten()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        };
+        Some(held.bcpt == s.bcpt && pos(&held) == pos(s) && det(&held) == det(s))
     }
 
     /// `dataMonitor`'s bookkeeping, done as the task takes the event.
@@ -1887,17 +1979,16 @@ impl Task {
 
     /// The record may use its arrays again.
     fn hand_shake_done(&mut self, scan: usize) {
-        if self.chans[scan].hand_shake.is_some() {
+        let c = &mut self.chans[scan];
+        if let Some(ch) = &c.hand_shake {
             debug!(
                 5,
                 "proc_scan_data({}): done writing file {}; putting {HANDSHAKE_DONE} to .AWAIT\n",
                 self.scans[scan].name,
                 self.scans[scan].fname
             );
-            self.ca.put(
-                self.chans[scan].hand_shake.as_ref(),
-                EpicsValue::Short(HANDSHAKE_DONE),
-            );
+            let done = EpicsValue::Short(HANDSHAKE_DONE);
+            c.answer = self.ca.put_asked(ch, done);
         }
     }
 
@@ -2043,13 +2134,14 @@ impl Task {
         self.scans[scan].data = 1;
         if self.scans[scan].header != Header::Unsaved {
             self.with_retries(scan, |t, retry| {
-                if !t.settled(scan) || !t.fetch_bcpt(scan) {
+                if !t.settled(scan) {
                     return false;
                 }
                 let (scans, chans, mut io) = t.io();
                 let ca = io.ca;
                 let c = &chans[scan];
-                mda::write_headers(scans, scan, retry, &mut io)
+                fetch_bcpt(ca, c, &mut scans[scan])
+                    && mda::write_headers(scans, scan, retry, &mut io)
                     && mda::write_scan_rec_completed(&mut scans[scan], retry, &mut io, |s| {
                         fetch_arrays(ca, c, s)
                     })
@@ -2061,20 +2153,6 @@ impl Task {
             2,
             "(save_status active) nb_scan_running={}\n", self.nb_scan_running
         );
-    }
-
-    /// The buffered cpt that goes with the arrays; `false` to ask again.
-    fn fetch_bcpt(&mut self, scan: usize) -> bool {
-        let (c, s) = (&self.chans[scan], &mut self.scans[scan]);
-        if let Some(ch) = &c.bcpt {
-            match self.ca.gets(&[(ch, DBR_LONG, 1)], 1.0).as_deref() {
-                Some([Ok(v)]) => s.bcpt = v.value.to_f64().unwrap_or(0.0) as i64,
-                Some([Err(e)]) if !gone(e) => {}
-                _ => return false,
-            }
-        }
-        s.bcpt = s.bcpt.min(s.npts);
-        true
     }
 
     /// `proc_scan_cpt`.
@@ -2576,6 +2654,19 @@ fn cs(ch: &Option<Chan>) -> &'static str {
         Some(ch) if ch.access().0 => "valid chid, IOC was found, still available",
         Some(_) => "valid chid, IOC was found but unavailable ",
     }
+}
+
+/// The buffered cpt that goes with the arrays; `false` to ask again.
+fn fetch_bcpt(ca: &Ca, c: &ScanChans, s: &mut Scan) -> bool {
+    if let Some(ch) = &c.bcpt {
+        match ca.gets(&[(ch, DBR_LONG, 1)], 1.0).as_deref() {
+            Some([Ok(v)]) => s.bcpt = v.value.to_f64().unwrap_or(0.0) as i64,
+            Some([Err(e)]) if !gone(e) => {}
+            _ => return false,
+        }
+    }
+    s.bcpt = s.bcpt.min(s.npts);
+    true
 }
 
 /// `writeScanRecCompleted`'s `ca_array_get`s of `P<n>RA` (`DBR_DOUBLE`) and
@@ -3158,7 +3249,8 @@ mod tests {
         let (db, _) = IocBuilder::new()
             .db_string(
                 "record(ao, \"X\") {}\nrecord(ao, \"D\") {}\nrecord(stringin, \"N\") {}\n\
-                 record(waveform, \"A\") { field(FTVL, \"FLOAT\") field(NELM, \"2\") }\n",
+                 record(waveform, \"A\") { field(FTVL, \"FLOAT\") field(NELM, \"2\") }\n\
+                 record(waveform, \"P\") { field(FTVL, \"DOUBLE\") field(NELM, \"2\") }\n",
                 &std::collections::HashMap::new(),
             )
             .unwrap()
@@ -4002,6 +4094,165 @@ mod tests {
             assert_eq!(files.len(), 3);
             for (name, file) in &files {
                 assert!(file[8..] == files["t_0001.mda"][8..], "{name}");
+            }
+        })
+        .await;
+    }
+
+    /// A break takes the answer to an end, or only the word that it was taken.
+    /// The record goes on after it and each run is saved once.
+    #[epics_base_rs::epics_test]
+    async fn an_answer_lost_in_a_break_is_given_again() {
+        on_task_thread(|t| {
+            let dir = tempfile::tempdir().unwrap();
+            let served = |t: &Task, name| t.ca.search(name).expect("served here");
+            let [await_, data, array] = ["X", "D", "A"].map(|name| served(t, name));
+            let line = |chan: &Chan, line: &Arc<Mutex<Line>>, t: &Task| -> Option<Chan> {
+                Some(Arc::new(Lined {
+                    chan: chan.clone(),
+                    line: line.clone(),
+                    unsettled: t.chans[1].unsettled.clone(),
+                    puts: Default::default(),
+                }))
+            };
+            let [answers, arrays] = [(); 2].map(|()| Arc::new(Mutex::new(Line::Up)));
+            t.chans[1].hand_shake = line(&await_, &answers, t);
+            t.chans[1].dxda[0] = line(&array, &arrays, t);
+            t.chans[1].data = Some(data.clone());
+            let get = |t: &Task, ch| t.ca.get(ch, DBR_TIME_SHORT, 1, 1.0).unwrap();
+            let awaits = |t: &Task| get(t, &await_).value.to_f64() != Some(0.0);
+            // a run of the inner record begins, or ends with its arrays at `v`
+            let begins = |t: &Task| {
+                t.ca.put(Some(&data), EpicsValue::Short(0));
+                get(t, &data).timestamp
+            };
+            let ends = |t: &Task, v: f32| {
+                let v = EpicsValue::FloatArray(vec![v; 2].into());
+                t.ca.put(Some(&array), v);
+                t.ca.put(Some(&data), EpicsValue::Short(1));
+                t.ca.put(Some(&await_), EpicsValue::Short(1));
+            };
+            let tell = |t: &mut Task, stamp, val, resumed| {
+                t.dispatch(Msg::Data {
+                    scan: 1,
+                    stamp,
+                    val,
+                    resumed,
+                })
+            };
+            let mut plain = None;
+            let cases = [
+                "plain",
+                "put lost",
+                "put lost, next start told before the break",
+                "put lost, then the record as it is asked",
+                "put lost, then the record as its arrays are read",
+                "put lost, next start told, then the record as it is asked",
+                "reply lost, next run missed",
+                "answered, next run missed",
+                "answered, then held by a user",
+            ];
+            for (i, case) in cases.into_iter().enumerate() {
+                let sub = dir.path().join(i.to_string());
+                std::fs::create_dir(&sub).unwrap();
+                t.directory(&sub);
+                t.scans[0].counter = 1;
+                t.scans[0].next_npts = 3;
+                t.data(0, 0);
+                let first = begins(t);
+                tell(t, first, 0, false);
+                ends(t, 1.0);
+                *answers.lock() = match case {
+                    _ if case.starts_with("put lost") => Line::Down,
+                    _ if case.starts_with("reply lost") => Line::Breaks,
+                    _ => Line::Up,
+                };
+                let missed = case.ends_with("missed");
+                let mut second = begins(t);
+                tell(t, first, 1, false);
+                assert_eq!(awaits(t), case.starts_with("put lost"), "{case}");
+                *answers.lock() = Line::Up;
+                if missed {
+                    ends(t, 2.0);
+                    second = begins(t);
+                }
+                if case.contains("told") || case.contains("user") || case == "plain" {
+                    tell(t, second, 0, false);
+                }
+                if case.contains("user") {
+                    t.ca.put(Some(&await_), EpicsValue::Short(1));
+                }
+                if case.contains("asked") {
+                    *answers.lock() = Line::Drops;
+                    tell(t, second, 0, true);
+                    assert!(awaits(t), "{case}: answered in the break");
+                }
+                if case.contains("read") {
+                    *arrays.lock() = Line::Drops;
+                    tell(t, second, 0, true);
+                    assert!(awaits(t), "{case}: answered in the break");
+                }
+                for _ in 0..if case == "plain" { 0 } else { 2 } {
+                    tell(t, second, 0, true);
+                }
+                assert_eq!(awaits(t), case.contains("user"), "{case}");
+                let mut third = second;
+                if !missed {
+                    ends(t, 2.0);
+                    tell(t, second, 1, false);
+                    third = begins(t);
+                    tell(t, third, 0, false);
+                }
+                ends(t, 3.0);
+                tell(t, third, 1, false);
+                assert!(!awaits(t), "{case}");
+                t.finish(0, 9.0);
+                let mut saved = std::fs::read(sub.join("t_0001.mda")).unwrap();
+                for run in [first, second, third] {
+                    let time = epics_time_to_strftime(STAMP_FORMAT, run);
+                    for at in 0..saved.len() - time.len() {
+                        if saved[at..].starts_with(time.as_bytes()) {
+                            saved[at..at + time.len()].fill(0);
+                        }
+                    }
+                }
+                assert_eq!(files(&sub).len(), 1, "{case}");
+                assert_eq!(t.nb_scan_running, 0, "{case}");
+                assert_eq!(*plain.get_or_insert(saved.clone()), saved, "{case}");
+            }
+        })
+        .await;
+    }
+
+    /// A run with another point, or another value in one, is not the one saved.
+    #[epics_base_rs::epics_test]
+    async fn arrays_are_what_was_saved_in_every_point() {
+        on_task_thread(|t| {
+            let dir = tempfile::tempdir().unwrap();
+            t.directory(dir.path());
+            let [points, pos, det] = ["X", "P", "A"].map(|name| t.ca.search(name).unwrap());
+            t.chans[1].bcpt = Some(points.clone());
+            t.chans[1].pxra[0] = Some(pos.clone());
+            t.chans[1].dxda[0] = Some(det.clone());
+            t.scans[1].pos[0].pxnv = XXNV_OK;
+            t.scans[1].pos[0].pxra = vec![0.0; 2];
+            t.scans[1].next_npts = 1;
+            let holds = |t: &Task, n: f64, p: f64, d: f32| {
+                t.ca.put(Some(&points), EpicsValue::Double(n));
+                t.ca.put(Some(&pos), EpicsValue::DoubleArray(vec![p, 0.0].into()));
+                t.ca.put(Some(&det), EpicsValue::FloatArray(vec![d, 0.0].into()));
+            };
+            holds(t, 1.0, 1.0, 2.0);
+            t.data(1, 0);
+            t.data(1, 1);
+            for ((n, p, d), same) in [
+                ((1.0, 1.0, 2.0), true),
+                ((2.0, 1.0, 2.0), false),
+                ((1.0, 1.5, 2.0), false),
+                ((1.0, 1.0, 2.5), false),
+            ] {
+                holds(t, n, p, d);
+                assert_eq!(t.holds_what_was_saved(1), Some(same), "{n} {p} {d}");
             }
         })
         .await;

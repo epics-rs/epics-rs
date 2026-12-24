@@ -54,6 +54,9 @@ struct Calls {
     made: Vec<(usize, Call)>,
     /// How many may pass, `None` for all.
     let_go: Option<usize>,
+    /// How often all were let through: a call that waited then passes, also
+    /// when the gate is held again before it wakes.
+    opened: usize,
 }
 
 impl Gate {
@@ -62,9 +65,12 @@ impl Gate {
         calls.made.push((axis, call));
         let at = calls.made.len();
         self.changed.notify_all();
+        let opened = calls.opened;
         drop(
             self.changed
-                .wait_while(calls, |c| c.let_go.is_some_and(|n| n < at))
+                .wait_while(calls, |c| {
+                    c.opened == opened && c.let_go.is_some_and(|n| n < at)
+                })
                 .unwrap(),
         );
     }
@@ -77,7 +83,9 @@ impl Gate {
     }
 
     fn open(&self) {
-        self.calls.lock().unwrap().let_go = None;
+        let mut calls = self.calls.lock().unwrap();
+        calls.let_go = None;
+        calls.opened += 1;
         self.changed.notify_all();
     }
 
@@ -191,6 +199,24 @@ impl AsynMotor for Axis {
         };
         Ok(())
     }
+}
+
+/// See [`Ioc::hold_a_report`].
+struct HeldReport {
+    go: mpsc::Sender<()>,
+    driver: std::thread::JoinHandle<bool>,
+}
+
+impl HeldReport {
+    /// Let the driver's thread go, until its report is queued.
+    fn send(self) {
+        self.go.send(()).unwrap();
+        assert!(self.driver.join().unwrap());
+    }
+}
+
+fn at_five(status: &mut MotorStatus) {
+    *status = status.clone().with_position(5.0);
 }
 
 struct Ioc {
@@ -333,6 +359,24 @@ impl Ioc {
         self.get(axis, field).to_f64().unwrap()
     }
 
+    /// A report of axis 0's driver thread, which has the locks and returns
+    /// the status with `edit` on it once it is [let go](HeldReport::send).
+    fn hold_a_report(&mut self, edit: fn(&mut MotorStatus)) -> HeldReport {
+        let reporter = self.reporters.remove(0);
+        let (read, in_read) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        let driver = std::thread::spawn(move || {
+            reporter.report(|axis| {
+                read.send(()).unwrap();
+                wait.recv().unwrap();
+                edit(&mut axis.status);
+                Some(axis.status.clone())
+            })
+        });
+        in_read.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        HeldReport { go, driver }
+    }
+
     fn asyn(&self) -> PortHandle {
         asyn_rs::asyn_record::get_port(self.port).unwrap().handle
     }
@@ -453,22 +497,10 @@ async fn a_due_pass_and_a_waiting_command_take_turns() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_done_reported_before_a_move_does_not_follow_it() {
     let mut ioc = Ioc::new("CQREPORT", 1, IDLE, |_| {}).await;
-    let reporter = ioc.reporters.remove(0);
-    let (read, in_read) = mpsc::channel();
-    let (go, wait) = mpsc::channel::<()>();
-    let driver = std::thread::spawn(move || {
-        reporter.report(|axis| {
-            read.send(()).unwrap();
-            wait.recv().unwrap();
-            axis.status = axis.status.clone().with_position(5.0);
-            Some(axis.status.clone())
-        })
-    });
-    in_read.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+    let report = ioc.hold_a_report(at_five);
     ioc.put(0, "VAL", EpicsValue::Double(50.0)).await;
     ioc.gate.hold();
-    go.send(()).unwrap();
-    assert!(driver.join().unwrap());
+    report.send();
     // The report took its place behind the move the record had queued, but
     // the move had not run: its own pass comes after both.
     assert_eq!(ioc.gate.nth(0), (0, Call::Move));
@@ -490,6 +522,22 @@ async fn a_done_reported_before_a_move_does_not_follow_it() {
             EpicsValue::Short(1)
         )
     );
+}
+
+/// The command waited for the locks the report was read under, so its own
+/// post comes after the report's: the poll then finds the loop closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_s_own_post_follows_the_report_it_waited_for() {
+    let mut ioc = Ioc::counting("CQOWNPOST").await;
+    let report = ioc.hold_a_report(|status| status.powered = false);
+    ioc.power(0).await;
+    ioc.gate.hold();
+    report.send();
+    assert_eq!(ioc.gate.nth(0), (0, Call::Power));
+    assert_eq!(ioc.gate.next(), (0, Call::Poll));
+    ioc.gate.open();
+    let msta = ioc.msta_of_the_poll();
+    assert!(msta.contains(MstaFlags::POSITION), "{msta:?}");
 }
 
 /// The driver's thread waits for the command and then reports; the poller
@@ -594,22 +642,10 @@ async fn a_refresh_shows_the_write_it_waited_for() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refresh_shows_the_report_it_waited_for() {
     let mut ioc = Ioc::counting("CQREAD").await;
-    let reporter = ioc.reporters.remove(0);
-    let (read, in_read) = mpsc::channel();
-    let (go, wait) = mpsc::channel::<()>();
-    let driver = std::thread::spawn(move || {
-        reporter.report(|axis| {
-            read.send(()).unwrap();
-            wait.recv().unwrap();
-            axis.status.powered = true;
-            Some(axis.status.clone())
-        })
-    });
-    in_read.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+    let report = ioc.hold_a_report(|status| status.powered = true);
     ioc.gate.hold();
     ioc.put(0, "STUP", EpicsValue::Short(1)).await;
-    go.send(()).unwrap();
-    assert!(driver.join().unwrap());
+    report.send();
     assert_eq!(ioc.gate.nth(0), (0, Call::Poll));
     ioc.gate.open();
     let msta = ioc.msta_of_the_poll();

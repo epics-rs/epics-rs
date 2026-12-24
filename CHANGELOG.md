@@ -110,6 +110,7 @@ Command lines
 - Access security: `InpEvent` gains `Pva { reading, number }`.
 - Access security: `AccessRule::method` and `authority` are a `CredentialClause`, and `inp_link_target` is removed.
 - libcom: needs tokio 1.54 or later: `cargo update -p tokio`.
+- Motor: `PollCommand::Post` is removed. A driver whose own thread reads the status posts it with `MotorAxis::status_reporter`: `StatusReporter::report` reads under the controller's lock and the axis's, so call it with neither held. `SimMotor::start_task` takes that `StatusReporter`.
 - PVA data: `encode_pv_request_value`, `EncodePvRequest::encode_pv_request`, `encode_pv_field`, `encode_pv_field_with_bitset` and `RawPvRequest::encode` return a `Result`. `pvdata::encode::TypeCache` is a struct, and `CachedType` has no `height` and `nodes`. `ValueDescMismatch` gains `UntypedAny`.
 - PVA data: a field `timestamp` or `time_stamp` of a `#[derive(NTScalar)]` struct is the member `timeStamp`, and `value_alarm` is `valueAlarm`, where they went out under their Rust names. A client built with this version reads time 0, without an error, from a server of an older one with such a field: rebuild the server too. A field that is no member of NTScalar needs `#[nt(meta, rename = "...")]`; an unknown `#[nt(...)]` argument, or an NTTable column that is no `Vec<T>`, does not compile.
 - PVA server: `SharedPV::on_put` handlers take a marked `pvdata::Value`: post it with `post_value`. `attach_channel` and `detach_channel` take a `ChannelControl`. After `SharedPV::close` a monitor is told Disconnected and connects again, where it was told Finished; `SharedSource::remove` disconnects clients.
@@ -229,6 +230,9 @@ Command lines
 - seq: a program whose monitor is denied READ, or whose field cannot be read as the variable's type, starts and is woken by the error event, as in C; the error is logged once when it begins.
 - motor: a soft motor whose `DINP` and `RINP` are on another IOC ends at the last position that IOC sent. It could hear that the move was done before that position came, and kept the old one in `VAL`.
 - optics: `hrCtl` and `orient` no longer stay Busy for good when a motor's answer comes late or the IOC refuses to move it. A refused motor raises the alert and sets the mode to Manual.
+- motor: the commands of one controller's axes, a STOP too, run in the order they were sent, in turn with the polls. A STOP could wait without end while two or more other axes of the controller were busy.
+- motor: a done that a driver's thread, such as the sim motor's, read before a move started no longer ends the move, with DMOV 1 while the axis runs.
+- motor: a command to an axis whose asyn address or port is disabled ends at once with DMOV 1, or when a motion under way ends, and with STAT COMM and SEVR INVALID. It is not sent when the axis is enabled again; C keeps it and sends it then. One disabled axis stopped the commands and polls of its whole controller.
 - CA gateway: puts accepted before a stop reach the upstream and the put log, and `--putlog-all` logs refused puts too, as DENIED. A slow name service or a reload no longer holds clients.
 - CA gateway: a flood of searches for unknown names no longer grows it without limit (18 GB in a minute); at most 32,768 lookups, 32,768 missed names and 100,000 names no client uses are kept, and a search past that is answered when it is asked again.
 - CA gateway: without the cache, changed units, limits and state strings upstream reach every client. A real of precision 0 and a number without a state name are shown as the IOC shows them.
@@ -329,6 +333,7 @@ Command lines
 - modbus: `OctetTransport::hold` and `read_on`, with which a transport of your own keeps its link over an exchange and skips another slave's reply.
 - PVA server: `server::Openings` and `PvDatabase::find_opening`, with which a source of your own ends a channel with the name it was opened by.
 - iocsh: `pvxsi`.
+- asyn: `PortHandle::check_enabled`, and `submit_blocking_or_refuse`, which returns an error where `submit_blocking` waits for a disabled address to be enabled.
 - scaler: the iocsh command `drvScalerSoftConfigure`, for startup scripts of C's scaler module. A program registers it from `SoftScalerPorts::configure_command`, as the README of scaler-rs shows.
 - libcom: `iface_indexes`, `runtime::env::unset`, `Getopt::options` and `install_console_subscriber_from`.
 - libcom: `runtime::fs::close`, which gives the error of a file's close.

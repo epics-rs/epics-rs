@@ -10,9 +10,7 @@ use std::time::Duration;
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_base_rs::server::record::{
-    FieldDesc, ProcessAction, ProcessOutcome, Record, ReturnPact, StampPoint,
-};
+use epics_base_rs::server::record::{FieldDesc, ProcessAction, ProcessOutcome, Record, StampPoint};
 use epics_base_rs::types::{DbFieldType, DbfCode, EpicsValue, WallTime};
 
 static FIELDS: &[FieldDesc] = &[
@@ -43,7 +41,6 @@ impl Record for Stamping {
             ProcessAction::WriteDbLinkOrReturn {
                 link_field: "OUT",
                 value: EpicsValue::Double(self.val),
-                pact: ReturnPact::Clear,
             },
         ]))
     }

@@ -1996,10 +1996,9 @@ impl MotorRecord {
 
     /// C SET + FOFF=Variable VAL collection (motorRecord.cc:2206-2227):
     /// redefine VAL to `new_val` by adjusting the offset (DVAL
-    /// untouched), retranslate the user limits and RBV, sync LVAL, and
-    /// complete on the spot — mip = MIP_DONE, dmov = TRUE, no
+    /// untouched), retranslate the user limits and RBV, sync LVAL. No
     /// controller command (LOAD_POS belongs to the Frozen/DVAL/RVAL
-    /// redefinition paths).
+    /// redefinition paths). C ends a motion under way too, with DMOV 1.
     pub(crate) fn set_mode_redefine_val(&mut self, new_val: f64) {
         match coordinate::cascade_from_val(
             new_val,
@@ -2019,10 +2018,14 @@ impl MotorRecord {
                 self.pos.rbv = coordinate::dial_to_user(self.pos.drbv, self.conv.dir, self.pos.off);
                 self.internal.set_lval(self.pos.val);
                 self.val_names_the_place();
-                self.stat.mip = MipFlags::empty();
-                self.stat.dmov = 1;
                 // C 2206-2226, all unconditional.
                 self.mark(m::VAL | m::OFF | m::RBV | m::MIP | m::DMOV);
+                if self.at_rest() {
+                    self.stat.mip = MipFlags::empty();
+                    self.stat.dmov = 1;
+                } else if self.internal.sent.phase == Phase::GivenUp {
+                    self.take_place();
+                }
             }
             // A C defect not copied: C 2215 stores the offset unchecked, so
             // a NaN or infinite VAL, RLV, TWV or DOL makes OFF, RBV and the

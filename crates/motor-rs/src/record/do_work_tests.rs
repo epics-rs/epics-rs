@@ -3883,7 +3883,7 @@ fn a_stop_during_a_load_and_a_second_put_holds_no_button_back() {
             axis.put("DVAL", EpicsValue::Double(5.0));
             assert_eq!(axis.pass(), [Load(5.0)], "{case}");
             axis.put("VAL", EpicsValue::Double(4.0));
-            assert_eq!((axis.pass(), axis.rec.stat.dmov), (vec![], 1), "{case}");
+            assert_eq!((axis.pass(), axis.rec.stat.dmov), (vec![], 0), "{case}");
             axis.set(by, value);
             assert_eq!(axis.pass(), [Stop], "{case}");
             axis.set("SET", 0);
@@ -3892,6 +3892,9 @@ fn a_stop_during_a_load_and_a_second_put_holds_no_button_back() {
             }
             assert_eq!(axis.stopped(5.0), [], "{case}");
             assert_eq!(axis.stopped(5.0), [], "{case}");
+            if delay != 0.0 {
+                assert_eq!(delay_over(&mut axis, 5.0), [], "{case}");
+            }
             axis.set("SPMG", GO);
             assert_eq!(axis.pass(), [], "{case}");
             let stat = &axis.rec.stat;
@@ -6486,4 +6489,55 @@ fn a_target_beside_a_refused_load_of_a_new_resolution_is_sent_in_the_old() {
         assert_eq!(counts(&mut axis, 8.0 / mres, false), []);
         assert_eq!((axis.target(), axis.rec.stat.dmov), ([8.0; 4], 1));
     }
+}
+
+/// C 2206-2226 ends the motion with DMOV 1 while the axis runs. A paused target
+/// is given up as there.
+#[test]
+fn a_user_position_put_in_a_motion_is_done_at_its_end() {
+    for rtry in [0, 10] {
+        for (pause, end) in [(false, 5.0), (true, 4.0)] {
+            let mut axis = Axis::to_five();
+            axis.set("RTRY", rtry);
+            if pause {
+                axis.set("SPMG", PAUSE);
+                assert_eq!(axis.pass(), [Stop]);
+            }
+            let mip = axis.rec.stat.mip;
+            axis.set("SET", 1);
+            axis.put("VAL", EpicsValue::Double(7.0));
+            assert_eq!(axis.pass(), []);
+            let case = format!("RTRY {rtry} pause {pause}");
+            let stat = &axis.rec.stat;
+            assert_eq!(
+                (stat.mip, stat.dmov, axis.rec.pos.off),
+                (mip, 0, 2.0),
+                "{case}"
+            );
+            assert_eq!(axis.moving(3.0), [], "{case}");
+            assert_eq!(axis.rec.stat.dmov, 0, "{case}");
+            assert_eq!(axis.stopped(end), [], "{case}");
+            let user = end + 2.0;
+            assert_eq!(
+                (axis.target(), axis.rec.pos.rbv, axis.rec.stat.dmov),
+                ([user, end, user, end], user, 1),
+                "{case}"
+            );
+            axis.set("SPMG", GO);
+            assert_eq!(axis.pass(), [], "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_user_position_put_at_rest_is_done_at_once() {
+    let mut axis = Axis::new();
+    axis.set("SET", 1);
+    axis.put("VAL", EpicsValue::Double(7.0));
+    assert_eq!(axis.pass(), []);
+    let stat = &axis.rec.stat;
+    assert_eq!(
+        (stat.mip, stat.dmov, axis.rec.pos.off),
+        (MipFlags::empty(), 1, 7.0)
+    );
 }

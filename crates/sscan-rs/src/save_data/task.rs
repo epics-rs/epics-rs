@@ -14,7 +14,7 @@
 use std::future::Future;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -201,6 +201,8 @@ type Queue = SubscriptionQueue<Msg>;
 struct Watched {
     _ch: Chan,
     _sub: Option<Monitor>,
+    /// What it sent counts as long as this lives.
+    _alive: Arc<()>,
 }
 
 /// Where a `descMonitor` string lands (C's `pdest`).
@@ -209,7 +211,6 @@ enum Dest {
     Pxds(usize, usize),
     Rxds(usize, usize),
     Dxds(usize, usize),
-    Pxsm(usize, usize),
 }
 
 /// One `epicsMessageQueue` message.
@@ -254,10 +255,16 @@ enum Msg {
         i: usize,
         val: f32,
     },
-    /// `MSG_DESC` and `MSG_SCAN_PXSM`.
-    Text {
+    Pxsm {
+        scan: usize,
+        i: usize,
+        val: PvString,
+    },
+    /// `MSG_DESC`, from the [`Watched`] whose `_alive` this is.
+    Desc {
         dest: Dest,
         val: PvString,
+        watch: Weak<()>,
     },
     FileSystem(PvString),
     FileSubdir(PvString),
@@ -280,7 +287,8 @@ impl Msg {
             | Msg::Rxnv { scan, .. }
             | Msg::Dxnv { scan, .. }
             | Msg::Txnv { scan, .. }
-            | Msg::Txcd { scan, .. } => Some(scan),
+            | Msg::Txcd { scan, .. }
+            | Msg::Pxsm { scan, .. } => Some(scan),
             _ => None,
         }
     }
@@ -1555,8 +1563,9 @@ impl Task {
                 DBR_STRING,
                 Box::new(move |s| {
                     Some((
-                        Msg::Text {
-                            dest: Dest::Pxsm(scan, i),
+                        Msg::Pxsm {
+                            scan,
+                            i,
                             val: value_string(&s.value),
                         },
                         true,
@@ -1757,14 +1766,19 @@ impl Task {
                 self.scans[scan].trg[i].txcd = val;
                 self.update_scan(scan);
             }
-            Msg::Text { dest, val } => {
-                // proc_desc / proc_scan_pxsm
+            Msg::Pxsm { scan, i, val } => {
+                self.scans[scan].pos[i].pxsm = bounded(val, MAX_STRING_SIZE);
+            }
+            Msg::Desc { dest, val, watch } => {
+                if watch.strong_count() == 0 {
+                    return;
+                }
+                // proc_desc
                 let val = bounded(val, MAX_STRING_SIZE);
                 match dest {
                     Dest::Pxds(s, i) => self.scans[s].pos[i].pxds = val,
                     Dest::Rxds(s, i) => self.scans[s].pos[i].rxds = val,
                     Dest::Dxds(s, i) => self.scans[s].det[i].dxds = val,
-                    Dest::Pxsm(s, i) => self.scans[s].pos[i].pxsm = val,
                 }
             }
             Msg::FileSystem(fs) => {
@@ -1885,11 +1899,8 @@ impl Task {
         }
         for i in 0..SCAN_NBP {
             if let Some(v) = next() {
-                let dest = Dest::Pxsm(scan, i);
-                told.push(Msg::Text {
-                    dest,
-                    val: value_string(&v),
-                });
+                let val = value_string(&v);
+                told.push(Msg::Pxsm { scan, i, val });
             }
         }
         for i in 0..SCAN_NBT {
@@ -2339,16 +2350,24 @@ impl Task {
         };
         let desc = self.ca.get(&ch, DBR_STRING, 1, 2.0);
         let desc = desc.map(|s| bounded(value_string(&s.value), MAX_STRING_SIZE));
-        let sub = self.ca.monitor(&ch, DBR_STRING, 1, DBE_DEFAULT, move |s| {
+        let _alive = Arc::new(());
+        let watch = Arc::downgrade(&_alive);
+        let _sub = self.ca.monitor(&ch, DBR_STRING, 1, DBE_DEFAULT, move |s| {
             Some((
-                Msg::Text {
+                Msg::Desc {
                     dest,
                     val: value_string(&s.value),
+                    watch: watch.clone(),
                 },
                 true,
             ))
         });
-        (Some(Watched { _ch: ch, _sub: sub }), desc)
+        let watched = Watched {
+            _ch: ch,
+            _sub,
+            _alive,
+        };
+        (Some(watched), desc)
     }
 
     /// `ca_search` + `ca_pend_io(2.0)` of the PV itself, and a
@@ -4367,14 +4386,11 @@ mod tests {
 
             let tell_changes = |t: &mut Task| {
                 let (scan, i, val) = (1, 0, XXNV_OK);
-                let dest = Dest::Pxsm(scan, i);
+                let pv = "PV".into();
                 for msg in [
                     Msg::Npts { scan, val: 1 },
                     Msg::Pxnv { scan, i, val },
-                    Msg::Text {
-                        dest,
-                        val: "PV".into(),
-                    },
+                    Msg::Pxsm { scan, i, val: pv },
                     Msg::Rxnv { scan, i, val },
                     Msg::Dxnv { scan, i, val },
                     Msg::Txnv { scan, i, val },
@@ -4467,6 +4483,62 @@ mod tests {
                 assert_eq!(saved.keys().collect::<Vec<_>>(), ["t_0001.mda"], "{case}");
                 let plain = plain[usize::from(outer)].get_or_insert(saved.clone());
                 assert!(*plain == saved, "{case}, outer {outer}");
+            }
+        })
+        .await;
+    }
+
+    /// The description a link's PV had when the link was given another, taken
+    /// from the queue only then, is not the other's.
+    #[epics_base_rs::epics_test]
+    async fn a_description_stays_with_its_pv() {
+        on_task_thread(|t| {
+            let (tx, mut queue) = mpsc::channel(8);
+            t.ca.tx = tx;
+            let served = |t: &Task, name| Some(t.ca.search(name).expect("served here"));
+            let (ok, name, desc) = (served(t, "D"), served(t, "N"), served(t, "X.DESC"));
+            t.ca.put(ok.as_ref(), EpicsValue::Double(0.0));
+            let c = &mut t.chans[1];
+            (c.pxnv[0], c.pxpv[0]) = (ok.clone(), name.clone());
+            (c.rxnv[0], c.rxpv[0]) = (ok.clone(), name.clone());
+            (c.dxnv[0], c.dxpv[0]) = (ok, name.clone());
+            let (scan, i, val) = (1, 0, XXNV_OK);
+            type Link = (fn(usize, usize, i16) -> Msg, fn(&Scan) -> PvString);
+            let links: [Link; 3] = [
+                (
+                    |scan, i, val| Msg::Pxnv { scan, i, val },
+                    |s| s.pos[0].pxds.clone(),
+                ),
+                (
+                    |scan, i, val| Msg::Rxnv { scan, i, val },
+                    |s| s.pos[0].rxds.clone(),
+                ),
+                (
+                    |scan, i, val| Msg::Dxnv { scan, i, val },
+                    |s| s.det[0].dxds.clone(),
+                ),
+            ];
+            for (link, held) in links {
+                let relink = |t: &mut Task, pv: &str| {
+                    t.ca.put(name.as_ref(), EpicsValue::String(pv.into()));
+                    t.dispatch(link(scan, i, val));
+                };
+                t.ca.put(desc.as_ref(), EpicsValue::String("other".into()));
+                relink(t, "PV");
+                assert_eq!(held(&t.scans[1]), "new");
+                let of_before = queue.blocking_recv().unwrap();
+                assert!(matches!(&of_before, Msg::Desc { val, .. } if *val == "new"));
+                relink(t, "X");
+                t.dispatch(of_before);
+                assert_eq!(held(&t.scans[1]), "other");
+                t.ca.put(desc.as_ref(), EpicsValue::String("later".into()));
+                while held(&t.scans[1]) != "later" {
+                    let msg = queue.blocking_recv().unwrap();
+                    t.dispatch(msg);
+                }
+                t.dispatch(link(scan, i, 1));
+                assert_eq!(held(&t.scans[1]), "");
+                while queue.try_recv().is_ok() {}
             }
         })
         .await;

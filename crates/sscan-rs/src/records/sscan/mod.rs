@@ -654,6 +654,8 @@ pub struct SscanRecord {
     pub(crate) bad_output: bool,
     pub(crate) bad_input: bool,
     pub(crate) npts_cause: i8,
+    /// The writes of the current step were asked for and are not made yet.
+    pub(crate) puts_due: bool,
     pub(crate) num_pos_cb: i16,
     pub(crate) num_trig_cb: i16,
     pub(crate) num_aread_cb: i16,
@@ -768,6 +770,7 @@ impl Default for SscanRecord {
             bad_output: false,
             bad_input: false,
             npts_cause: -1,
+            puts_due: false,
             num_pos_cb: 0,
             num_trig_cb: 0,
             num_aread_cb: 0,
@@ -1287,7 +1290,8 @@ impl SscanRecord {
     }
 
     /// C `callbackRequest(&precPvt->doPutsCallback)`.
-    pub(crate) fn request_do_puts(&self) {
+    pub(crate) fn request_do_puts(&mut self) {
+        self.puts_due = true;
         self.spawn_locked(|s| s.do_puts());
     }
 

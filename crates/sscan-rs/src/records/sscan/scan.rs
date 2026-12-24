@@ -57,6 +57,7 @@ impl SscanRecord {
     }
 
     fn clear_waits(&mut self) {
+        self.puts_due = false;
         if self.wait != 0 {
             self.wait = 0;
             self.post(WAIT);
@@ -380,11 +381,12 @@ impl SscanRecord {
 
     /// C `contScan`.
     fn cont_scan(&mut self, own: OwnFrame<'_>) {
-        let mut stage = self.faze;
-        if stage == faze::TRIG_DETCTRS {
+        // A pause may have held them.
+        if self.puts_due {
             self.request_do_puts();
             return;
         }
+        let mut stage = self.faze;
         if stage == faze::CHECK_MOTORS {
             for i in 0..NUM_POS {
                 if self.pos[i].r_dl == 0.0 || self.nv[R1_IN + i] != PV_OK || self.nv[i] != PV_OK {
@@ -960,7 +962,16 @@ impl SscanRecord {
 
     /// C `doPuts`: the writes of each scan step, run as a callback.
     pub(crate) fn do_puts(&mut self) {
-        if self.dstate == dstate::TRIG_ARRAY_READ && !self.held() {
+        if !self.puts_due {
+            return;
+        }
+        let arrays = self.dstate == dstate::TRIG_ARRAY_READ;
+        if self.paus != 0 && (self.held() || !arrays) {
+            self.set_smsg("Scan paused by operator");
+            return;
+        }
+        self.puts_due = false;
+        if arrays {
             self.set_dstate(dstate::ARRAY_READ_WAIT);
             if self.nv[A1_OUT] == 0 {
                 self.num_aread_cb += 1;
@@ -975,10 +986,6 @@ impl SscanRecord {
                     self.set_smsg("Array-read trigger 1 is busy");
                 }
             }
-            return;
-        }
-        if self.paus != 0 {
-            self.set_smsg("Scan paused by operator");
             return;
         }
         // The points are over: what an aborted scan had requested is not put.

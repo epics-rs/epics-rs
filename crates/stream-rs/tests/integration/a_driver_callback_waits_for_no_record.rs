@@ -1980,6 +1980,61 @@ fn a_poll_the_port_refuses_is_made_again() {
     });
 }
 
+/// Input the driver calls back with ends `REC`'s read while its poll is still
+/// queued: C has asyn refuse `command`, as the `pasynUser` is queued.
+fn a_command_beside_a_queued_poll(multi_device: bool, command: &str) {
+    test_block_on(async {
+        let (ioc, go) = a_queued_poll(multi_device, &format!("in \"%d\"; {command}")).await;
+        ioc.driver(|port| port.interrupts().notify(octet("5\n")));
+        go.send(()).unwrap();
+        ioc.until("N", "1").await;
+        assert_eq!(ioc.get("REC.STAT"), NO_ALARM);
+        let out = ioc.writes.lock().unwrap().contains(&b"A\n".to_vec());
+        assert_eq!(out, command.starts_with("out"));
+    });
+}
+
+#[test]
+fn an_output_beside_a_queued_poll() {
+    if !crate::common::ran_in_own_process() {
+        a_command_beside_a_queued_poll(false, "out \"A\";");
+    }
+}
+
+#[test]
+fn a_connect_beside_a_queued_poll() {
+    if !crate::common::ran_in_own_process() {
+        a_command_beside_a_queued_poll(true, "connect 1000;");
+    }
+}
+
+#[test]
+fn a_disconnect_beside_a_queued_poll() {
+    if !crate::common::ran_in_own_process() {
+        a_command_beside_a_queued_poll(false, "disconnect;");
+    }
+}
+
+/// Each foreign line is read inside the request for it: C asks for the next
+/// from there, one deeper on the stack for each.
+#[test]
+fn foreign_lines_on_a_port_that_cannot_block() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let protocol = "Terminator = LF; PollPeriod = 20; p { in \"A%s\"; }";
+        let ioc = ioc(protocol, RECORDS, false, |_| {}).await;
+        let mut pieces = b"P".to_vec();
+        for _ in 0..20_000 {
+            pieces.extend_from_slice(b"x\n|");
+        }
+        pieces.extend_from_slice(b"A7\n");
+        write_pieces(&ioc, &pieces);
+        ioc.until("REC", "7").await;
+    });
+}
+
 /// C ends the clock of the wait for the event with it.
 #[test]
 fn an_old_poll_leaves_a_wait_for_an_event_its_timeout() {

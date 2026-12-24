@@ -557,6 +557,13 @@ impl Inner {
         bound.requests.lock().cell.clone()
     }
 
+    /// [`Self::queue_request`] for a command, in place of a poll still queued:
+    /// C has the command refused.
+    fn command_request(&self, priority: QueuePriority, timeout: Duration) -> Result<(), AsynError> {
+        self.cell().unqueue();
+        self.queue_request(priority, timeout)
+    }
+
     /// `pasynManager->queueRequest(pasynUser, priority, timeout)`; a zero
     /// `timeout` arms no queue timer, as C's does not.
     fn queue_request(&self, priority: QueuePriority, timeout: Duration) -> Result<(), AsynError> {
@@ -613,7 +620,7 @@ impl Inner {
             state.lock_timeout_ms = lock_timeout_ms;
             state.open(IoAction::Lock);
         }
-        let status = self.queue_request(self.priority(), Duration::from_millis(lock_timeout_ms));
+        let status = self.command_request(self.priority(), Duration::from_millis(lock_timeout_ms));
         self.report_asyn_status(&status, "lockRequest");
         if status.is_err() {
             self.state.lock().io_action = IoAction::None;
@@ -696,7 +703,7 @@ impl Inner {
             "AsynDriverInterface::connectRequest {}\n",
             self.client_name
         ));
-        let status = self.queue_request(
+        let status = self.command_request(
             QueuePriority::Connect,
             Duration::from_millis(connecttimeout_ms),
         );
@@ -726,7 +733,7 @@ impl Inner {
             "AsynDriverInterface::disconnectRequest {}\n",
             self.client_name
         ));
-        let status = self.queue_request(QueuePriority::Connect, Duration::ZERO);
+        let status = self.command_request(QueuePriority::Connect, Duration::ZERO);
         self.report_asyn_status(&status, "disconnectRequest");
         status.is_ok()
         // continues with:
@@ -827,7 +834,7 @@ impl Inner {
             state.write_timeout_ms = write_timeout_ms;
             state.open(IoAction::Write);
         }
-        let status = self.queue_request(self.priority(), Duration::from_millis(write_timeout_ms));
+        let status = self.command_request(self.priority(), Duration::from_millis(write_timeout_ms));
         self.report_asyn_status(&status, "writeRequest");
         status.is_ok()
         // continues with:

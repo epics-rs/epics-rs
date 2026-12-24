@@ -44,6 +44,12 @@ impl SscanRecord {
         self.paus != 0 && self.xsc != 0 && self.dstate != dstate::ARRAY_GET_CALLBACK_WAIT
     }
 
+    /// A running scan goes on from `RDLY`, `PDLY` and `DDLY` only when the
+    /// timer ends them: C's goes on with any pass, and reads the point early.
+    fn timed(&self) -> bool {
+        self.timer.is_some() && self.busy != 0 && self.xsc != 0
+    }
+
     fn zero_callbacks(&mut self) {
         self.num_pos_cb = 0;
         self.num_trig_cb = 0;
@@ -58,6 +64,8 @@ impl SscanRecord {
 
     fn clear_waits(&mut self) {
         self.puts_due = false;
+        self.settling = None;
+        self.cancel_delay();
         if self.wait != 0 {
             self.wait = 0;
             self.post(WAIT);
@@ -180,6 +188,9 @@ impl SscanRecord {
         }
         if self.xsc != 0 && self.wtng != 0 {
             self.set_smsg("waiting for client ...");
+            return false;
+        }
+        if self.timed() {
             return false;
         }
 
@@ -384,6 +395,10 @@ impl SscanRecord {
         // A pause may have held them.
         if self.puts_due {
             self.request_do_puts();
+            return;
+        }
+        if let Some(after) = self.settling {
+            self.settle(after, self.called_by);
             return;
         }
         let mut stage = self.faze;
@@ -938,25 +953,44 @@ impl SscanRecord {
         self.links[li].put_callback(value, Cb::Notify)
     }
 
-    /// The tail notifyCallback would have run had it counted the triggers
-    /// to zero: shared by `doPuts` and `notifyCallback`.
-    pub(crate) fn triggers_done(&mut self, called_by: u16) {
+    /// The point's moves or triggers have completed. A pause leaves their
+    /// wait due, and the scan comes back here for it; C's goes on at once
+    /// (sscanRecord.c:1506-1535).
+    pub(crate) fn settle(&mut self, after: After, called_by: u16) {
+        self.settling = Some(after);
         if self.held() {
             self.set_smsg("Scan paused by operator");
             return;
         }
-        if self.ddly < 0.001 {
-            if self.wcnt != 0 {
-                self.wtng = 1;
-                self.post(WTNG);
-                self.set_smsg("Waiting for client");
-            } else {
-                self.called_by = called_by;
+        self.called_by = called_by;
+        match (self.own_delay(after), after) {
+            (Some(secs), _) => self.request_delay(Timer::Settle, secs),
+            (None, After::Moves) => {
+                self.settling = None;
                 self.scan_once();
             }
+            (None, After::Triggers) => self.wait_for_client(),
+        }
+    }
+
+    pub(crate) fn own_delay(&self, after: After) -> Option<f32> {
+        match after {
+            After::Moves if self.pdly == 0.0 => None,
+            After::Moves => Some(self.pdly),
+            After::Triggers if self.ddly < 0.001 => None,
+            After::Triggers => Some(self.ddly),
+        }
+    }
+
+    /// The last of a point's waits.
+    pub(crate) fn wait_for_client(&mut self) {
+        self.settling = None;
+        if self.wcnt != 0 {
+            self.wtng = 1;
+            self.post(WTNG);
+            self.set_smsg("Waiting for client");
         } else {
-            self.called_by = called_by;
-            self.request_delay(self.ddly);
+            self.scan_once();
         }
     }
 
@@ -968,6 +1002,9 @@ impl SscanRecord {
         let arrays = self.dstate == dstate::TRIG_ARRAY_READ;
         if self.paus != 0 && (self.held() || !arrays) {
             self.set_smsg("Scan paused by operator");
+            return;
+        }
+        if self.timed() {
             return;
         }
         self.puts_due = false;
@@ -1123,7 +1160,8 @@ impl SscanRecord {
             if self.ddly == 0.0 {
                 self.scan_once();
             } else {
-                self.request_delay(self.ddly);
+                self.settling = Some(After::Triggers);
+                self.request_delay(Timer::Settle, self.ddly);
             }
             return;
         }
@@ -1143,7 +1181,7 @@ impl SscanRecord {
         if self.num_trig_cb > 0 {
             return;
         }
-        self.triggers_done(called_by::DO_PUTS_TRIG);
+        self.settle(After::Triggers, called_by::DO_PUTS_TRIG);
     }
 
     /// `doPuts`' `sscanFAZE_AFTER_SCAN_DO` case.

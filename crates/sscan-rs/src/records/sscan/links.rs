@@ -534,7 +534,7 @@ impl SscanRecord {
                 if self.num_trig_cb != 0 {
                     self.num_trig_cb -= 1;
                     if self.num_trig_cb == 0 {
-                        self.triggers_done(called_by::NOTIFY_TRIG);
+                        self.settle(After::Triggers, called_by::NOTIFY_TRIG);
                     }
                 }
             }
@@ -559,6 +559,10 @@ impl SscanRecord {
                 if self.num_pos_cb != 0 {
                     return;
                 }
+                if self.faze == faze::CHECK_MOTORS {
+                    self.settle(After::Moves, called_by::NOTIFY);
+                    return;
+                }
                 if self.held() {
                     self.set_smsg("Scan paused by operator");
                     return;
@@ -566,15 +570,10 @@ impl SscanRecord {
                 self.called_by = called_by::NOTIFY;
                 if self.faze == faze::RETRACE_WAIT {
                     self.set_faze(faze::AFTER_SCAN_DO);
-                    self.scan_once();
                 } else if self.faze == faze::AFTER_SCAN_WAIT {
                     self.faze = faze::SCAN_DONE;
-                    self.scan_once();
-                } else if self.faze != faze::CHECK_MOTORS || self.pdly == 0.0 {
-                    self.scan_once();
-                } else {
-                    self.request_delay(self.pdly);
                 }
+                self.scan_once();
             }
         }
     }
@@ -612,13 +611,11 @@ impl SscanRecord {
 
     /// C `delayCallback`: a `DDLY`/`PDLY`/`RDLY` wait ran out.
     pub(crate) fn delay_callback(&mut self) {
-        if self.wcnt != 0 {
-            self.wtng = 1;
-            self.post(WTNG);
-            self.set_smsg("Waiting for client");
-        } else {
-            self.called_by |= called_by::DELAY;
-            self.scan_once();
+        self.called_by |= called_by::DELAY;
+        let resumed = matches!(self.timer.take(), Some(Timer::Resume));
+        match self.settling.and_then(|after| self.own_delay(after)) {
+            Some(secs) if resumed => self.request_delay(Timer::Settle, secs),
+            _ => self.wait_for_client(),
         }
     }
 

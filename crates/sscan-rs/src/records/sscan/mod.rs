@@ -150,6 +150,23 @@ pub(crate) mod called_by {
     pub const DELAY: u16 = 0x10;
 }
 
+/// What a point waits for once these are all done: `PDLY` or `DDLY`, then
+/// the client.
+#[derive(Clone, Copy)]
+pub(crate) enum After {
+    Moves,
+    Triggers,
+}
+
+/// What the scan's one timer runs for.
+#[derive(Clone, Copy)]
+pub(crate) enum Timer {
+    /// `RDLY`, after a pause.
+    Resume,
+    /// `PDLY` or `DDLY`.
+    Settle,
+}
+
 /// C `calledByNames`.
 pub(crate) fn called_by_name(c: u16) -> String {
     const NAMES: [&str; 16] = [
@@ -656,6 +673,10 @@ pub struct SscanRecord {
     pub(crate) npts_cause: i8,
     /// The writes of the current step were asked for and are not made yet.
     pub(crate) puts_due: bool,
+    /// The wait the current point is in or, after a pause, still owes.
+    pub(crate) settling: Option<After>,
+    /// Set while `dly` is armed or its expiry is on its way.
+    pub(crate) timer: Option<Timer>,
     pub(crate) num_pos_cb: i16,
     pub(crate) num_trig_cb: i16,
     pub(crate) num_aread_cb: i16,
@@ -771,6 +792,8 @@ impl Default for SscanRecord {
             bad_input: false,
             npts_cause: -1,
             puts_due: false,
+            settling: None,
+            timer: None,
             num_pos_cb: 0,
             num_trig_cb: 0,
             num_aread_cb: 0,
@@ -1299,13 +1322,14 @@ impl SscanRecord {
     /// so a new request restarts the pending one (timer.cpp:65-126). A
     /// record no `iocBuild` ran on arms bands still in `cbInit`, or the
     /// expiry would be refused.
-    pub(crate) fn request_delay(&mut self, secs: f32) {
+    pub(crate) fn request_delay(&mut self, timer: Timer, secs: f32) {
         let Some(cell) = self.dly.as_ref() else {
             return;
         };
         let wait = epics_base_rs::runtime::time::duration_from_secs(f64::from(secs));
         epics_base_rs::runtime::task::background_arm();
         epics_base_rs::runtime::task::start_cell_background(self.band.priority(), wait, cell);
+        self.timer = Some(timer);
     }
 
     /// C `epicsTimerCancel(precPvt->dlyCallback.timer)`.
@@ -1313,6 +1337,7 @@ impl SscanRecord {
         if let Some(cell) = &self.dly {
             cell.cancel();
         }
+        self.timer = None;
     }
 
     /// `psscan->scan = 0; POST(&psscan->scan)` (`sscanRecord.c:1571`): a

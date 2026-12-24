@@ -163,7 +163,7 @@ impl SscanRecord {
                                 if self.rdly < 0.001 {
                                     self.scan_once();
                                 } else {
-                                    self.request_delay(self.rdly);
+                                    self.request_delay(Timer::Resume, self.rdly);
                                 }
                             }
                         }

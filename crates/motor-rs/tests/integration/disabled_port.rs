@@ -685,6 +685,33 @@ async fn a_jog_refused_with_its_stop_is_not_left_waiting() {
     }
 }
 
+/// The jog's end starts its backlash leg, and the limit check of the same pass
+/// stops that leg. Neither goes out.
+#[epics_base_rs::epics_test]
+async fn a_backlash_leg_refused_with_its_stop_ends_the_jog() {
+    let rig = Rig::new("DPLEGSTOP", r#"field(BDST, "4") field(BVEL, "5")"#).await;
+    rig.put_during(0, "JOGF", EpicsValue::Short(1)).await;
+    rig.sent(0, &["jog"]).await;
+    rig.until(0, "MOVN", 1).await;
+    {
+        let mut stage = rig.axes[0].0.lock().unwrap();
+        stage.coasts = true;
+        stage.off_at_rest = Some(rig.port.clone());
+    }
+    // A tweak ends the jog and leaves JOGF pressed.
+    rig.put_during(0, "RLV", EpicsValue::Double(1.0)).await;
+    rig.sent(0, &["jog", "stop"]).await;
+    // Closer to DHLM than JVEL.
+    rig.axes[0].arrive(-45.0);
+    rig.until(0, "DMOV", 1).await;
+    rig.ended_refused(0);
+    assert_eq!(rig.short(0, "LVIO"), 1);
+    assert_eq!(rig.double(0, "VAL"), 95.0);
+    rig.port.set_enable(-1, true).unwrap();
+    rig.nudge(0).await;
+    rig.sent(0, &["jog", "stop"]).await;
+}
+
 /// The controller kept its position, so the record keeps its offset.
 #[epics_base_rs::epics_test]
 async fn a_refused_position_leaves_the_offset_and_the_limits() {

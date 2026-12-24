@@ -505,8 +505,7 @@ impl MotorRecord {
     pub(super) fn stop_axis(&mut self, effects: &mut ProcessEffects) {
         let mip = self.stat.mip;
         // The limit check may ask for the stop of a leg this very pass started.
-        self.internal.in_flight |= effects.commands.iter().any(MotorCommand::starts_motion);
-        let rests = self.at_rest();
+        let rests = self.at_rest() && !effects.commands.iter().any(MotorCommand::starts_motion);
         let ctrl = &self.ctrl;
         let waits = self.relatives_wait()
             || self.internal.asked.is_some()
@@ -547,6 +546,9 @@ impl MotorRecord {
             self.save_target();
         } else if !moves {
             self.sync_target_position();
+            if !rests {
+                self.internal.sent.phase = Phase::Owed;
+            }
         }
         // As in C, the end of the stop drops what is put until then only where
         // MOVN is 1 now.

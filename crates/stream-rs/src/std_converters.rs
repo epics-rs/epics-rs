@@ -78,7 +78,7 @@ fn prepareval<'a>(
             width = width.saturating_sub(consumed);
         }
         cut.clear();
-        cut.extend(input.cstr().iter().take(width));
+        cut.extend(input.rest().iter().take(width).take_while(|&&b| b != 0));
         cut.push(0);
         input = CPtr::new(cut);
     }
@@ -216,7 +216,7 @@ impl StreamFormatConverter for StdDoubleConverter {
         let Some((input, consumed, neg)) = prepareval(fmt, input, &mut cut) else {
             return -1;
         };
-        let r = strtod(input.cstr());
+        let r = strtod(input.rest());
         // C stores the value before it checks that strtod read anything.
         *value = if neg { -r.value } else { r.value };
         if r.len == 0 {

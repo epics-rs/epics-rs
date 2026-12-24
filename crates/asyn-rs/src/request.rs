@@ -159,8 +159,15 @@ impl CellState {
         matches!(self, Self::Queued | Self::ActiveQueued { .. })
     }
 
+    fn callbacks(self) -> u32 {
+        match self {
+            Self::Idle | Self::Queued => 0,
+            Self::Active { callbacks } | Self::ActiveQueued { callbacks } => callbacks,
+        }
+    }
+
     fn runs_a_callback(self) -> bool {
-        matches!(self, Self::Active { .. } | Self::ActiveQueued { .. })
+        self.callbacks() != 0
     }
 
     /// The request leaves the queue and its callback is about to run.
@@ -284,6 +291,20 @@ impl RequestCell {
     /// a request too, and not for a callback of the cell this thread is in,
     /// which C waits on forever.
     pub fn cancel(&self) -> bool {
+        let was_queued = self.unqueue();
+        if InCallback::count(self) == 0 {
+            let mut slot = self.lock();
+            if slot.state.runs_a_callback() {
+                let quiet = slot.quiet;
+                self.went_quiet
+                    .wait_while(&mut slot, |slot| slot.quiet == quiet);
+            }
+        }
+        was_queued
+    }
+
+    /// The part of [`Self::cancel`] that waits for nothing.
+    fn unqueue(&self) -> bool {
         let was_queued = {
             let mut slot = self.lock();
             let was_queued = slot.state.is_queued() && self.token.cancel();
@@ -298,15 +319,30 @@ impl RequestCell {
             self.callback(|| self.body.unrun(Unrun::Canceled));
             self.queue.poke();
         }
-        if !InCallback::of(self) {
-            let mut slot = self.lock();
-            if slot.state.runs_a_callback() {
-                let quiet = slot.quiet;
-                self.went_quiet
-                    .wait_while(&mut slot, |slot| slot.quiet == quiet);
-            }
-        }
         was_queued
+    }
+
+    /// Whether a request of the cell waits for its turn: not one that calls
+    /// back.
+    pub fn is_queued(&self) -> bool {
+        self.lock().state.is_queued()
+    }
+
+    /// Give back all the cell has on the port, as its drop does: a request
+    /// still queued, and every block, which
+    /// [`Self::unblock_process_callback`] refuses to end while a request is
+    /// queued. It waits for no callback: `false` when one runs on another
+    /// thread, which can still queue or block for the cell.
+    pub fn give_up(&self) -> bool {
+        self.unqueue();
+        self.end_blocks();
+        self.lock().state.callbacks() == InCallback::count(self)
+    }
+
+    fn end_blocks(&self) {
+        if self.queue.blocks().lock().release(self.block_token) {
+            self.queue.nudge();
+        }
     }
 
     /// C `blockProcessCallback(pasynUser, allDevices)` (asynManager.c:1694-1725)
@@ -515,8 +551,10 @@ impl InCallback {
         Self
     }
 
-    fn of(cell: &RequestCell) -> bool {
-        IN_CALLBACK.with(|cells| cells.borrow().contains(&Self::key(cell)))
+    /// How many callbacks of `cell` this thread is inside.
+    fn count(cell: &RequestCell) -> u32 {
+        let key = Self::key(cell);
+        IN_CALLBACK.with(|cells| cells.borrow().iter().filter(|c| **c == key).count() as u32)
     }
 
     fn key(cell: &RequestCell) -> usize {
@@ -541,9 +579,7 @@ impl Drop for RequestCell {
     /// (:1245-1246), so the asynUser leaks and the port stays blocked for
     /// good, a `streamReload` included. That defect is not copied.
     fn drop(&mut self) {
-        if self.queue.blocks().lock().release(self.block_token) {
-            self.queue.nudge();
-        }
+        self.end_blocks();
         self.queue.unregister();
     }
 }
@@ -2472,6 +2508,7 @@ mod tests {
             self.log.lock().push("process");
             if self.cancel_itself {
                 assert!(!cell.cancel());
+                assert!(cell.give_up());
             } else {
                 let mut let_go = self.let_go.0.lock();
                 self.let_go.1.wait_while(&mut let_go, |go| !*go);
@@ -2561,6 +2598,24 @@ mod tests {
         });
         runner.join().unwrap();
         assert_eq!(*body.log.lock(), ["process", "done"]);
+    }
+
+    /// The request queued beside a block goes with it, and a callback on
+    /// another thread is not waited for.
+    #[test]
+    fn a_give_up_beside_a_running_callback() {
+        let (body, cell, runner) = running(Parked {
+            requeue: true,
+            ..Parked::default()
+        });
+        let blocks = || cell.queue.blocks().lock().count(cell.block_token, false);
+        cell.queue.blocks().lock().block(cell.block_token, false);
+        assert!(!cell.give_up());
+        assert_eq!(*body.log.lock(), ["process", "canceled", "done"]);
+        assert_eq!(blocks(), 0);
+        body.let_go();
+        runner.join().unwrap();
+        assert!(cell.give_up());
     }
 
     /// What a [`Probe`] saw: the callback, the cell's state inside it, and the

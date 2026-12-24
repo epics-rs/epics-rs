@@ -50,6 +50,7 @@ impl EpidSoftDeviceSupport {
         // path re-enables it per `fbon`.
         epid.set_outl_write(false);
         epid.pid_status = Ok(());
+        let ct = epid.pid_now.take().unwrap_or_else(Instant::now);
         // C `devEpidSoft.c:110-112`:
         //   if (pepid->inp.type == CONSTANT) { /* nothing to control */
         //       if (recGblSetSevr(pepid,SOFT_ALARM,INVALID_ALARM)) return(0);
@@ -61,6 +62,7 @@ impl EpidSoftDeviceSupport {
         // an empty INP (`dbStaticLib.c:2346-2349`).
         if epics_base_rs::server::record::parse_link_v2(&epid.inp).is_constant_type() {
             epid.inp_constant = true;
+            epid.hold(ct);
             return;
         }
         epid.inp_constant = false;
@@ -69,35 +71,38 @@ impl EpidSoftDeviceSupport {
             Some(Course::TrigFailed(status)) => {
                 epid.link_failed = true;
                 epid.pid_status = Err(status);
+                epid.hold(ct);
                 return;
             }
             Some(Course::InpFailed) => {
                 epid.link_failed = true;
+                epid.hold(ct);
                 return;
             }
             _ => {}
         }
 
-        // Previous controlled value: CVLP, maintained by
-        // `EpidRecord::update_monitors()` (`epid.rs` — `self.cvlp = self.cval`).
+        // Previous controlled value, maintained by
+        // `EpidRecord::update_monitors()`.
         // The MaxMin sign-detection in `fmod==1` needs the value from the
         // *previous* cycle, not the current CVAL. Reading `epid.cval` for
         // both would make `e = cval - pcval` identically 0.0. This matches
         // the in-tree fast path `epid_fast.rs` which uses `pcval = self.cval`
         // captured before `self.cval = cval`.
-        let pcval = epid.cvlp;
+        let pcval = epid.pcval;
         let setp = epid.val;
         let cval = epid.cval;
 
         // Compute delta time
-        let ct = epid.pid_now.take().unwrap_or_else(Instant::now);
-        let dt = epid.dt_at(ct);
-
-        // Skip if delta time is less than minimum
-        if dt < epid.mdt {
+        let Some(dt) = epid.dt_at(ct) else {
+            // No other pass may follow before the input is a number again.
+            if epid.fmod == 0 && (setp - cval).is_nan() {
+                epid.calc_failed = true;
+                epid.hold(ct);
+            }
             epid.pid_status = Err(SUB_MDT);
             return;
-        }
+        };
 
         let kp = epid.kp;
         let ki = epid.ki;
@@ -165,7 +170,14 @@ impl EpidSoftDeviceSupport {
                     i = 0.0;
                 }
                 // Derivative term
-                d = if dt > 0.0 { kp * kd * (de / dt) } else { 0.0 };
+                let de_dt = epid
+                    .ct
+                    .map_or(0.0, |at| ct.duration_since(at).as_secs_f64());
+                d = if de_dt > 0.0 && kp * kd != 0.0 {
+                    kp * kd * (de / de_dt)
+                } else {
+                    0.0
+                };
                 oval = p + i + d;
             }
             1 => {
@@ -203,6 +215,13 @@ impl EpidSoftDeviceSupport {
             }
         }
 
+        // C carries a NaN on in I and OVAL, and no later pass gets it out.
+        if e.is_nan() || oval.is_nan() {
+            epid.calc_failed = true;
+            epid.hold(ct);
+            return;
+        }
+
         // Clamp output to drive limits
         if oval > epid.drvh {
             oval = epid.drvh;
@@ -212,8 +231,7 @@ impl EpidSoftDeviceSupport {
         }
 
         // Update record fields — C `devEpidSoft.c:206-209`.
-        epid.ct = ct;
-        epid.dt = dt;
+        epid.computed(ct, dt);
         // C `devEpidSoft.c:208` writes ERR unconditionally for every mode.
         epid.err = e;
         epid.cval = cval;
@@ -262,5 +280,219 @@ impl DeviceSupport for EpidSoftDeviceSupport {
 
     fn write(&mut self, _record: &mut dyn Record) -> CaResult<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Input::{Constant, InpFailed, Number, TrigFailed};
+    use epics_base_rs::runtime::time::{deadline_after, duration_from_secs};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Input {
+        Number(f64),
+        InpFailed,
+        TrigFailed,
+        Constant,
+    }
+
+    const NAN: Input = Number(f64::NAN);
+
+    struct Loop {
+        rec: EpidRecord,
+        start: Instant,
+    }
+
+    impl Loop {
+        /// Feedback on, setpoint 5, KP 2, KI 1, KD 3.
+        fn new(fmod: i16) -> Self {
+            let mut rec = EpidRecord::default();
+            (rec.fmod, rec.fbon, rec.fbop) = (fmod, 1, 1);
+            (rec.drvl, rec.drvh) = (-1e9, 1e9);
+            (rec.val, rec.kp, rec.ki, rec.kd) = (5.0, 2.0, 1.0, 3.0);
+            Self {
+                rec,
+                start: Instant::now(),
+            }
+        }
+
+        fn pass(&mut self, second: f64, input: Input) {
+            let rec = &mut self.rec;
+            rec.inp = "SENSOR".into();
+            rec.course = Some(Course::Run);
+            match input {
+                Number(cval) => rec.cval = cval,
+                InpFailed => rec.course = Some(Course::InpFailed),
+                TrigFailed => rec.course = Some(Course::TrigFailed(SUB_MDT)),
+                Constant => rec.inp = "3".into(),
+            }
+            rec.pid_now = Some(deadline_after(self.start, duration_from_secs(second)));
+            EpidSoftDeviceSupport::do_pid(rec);
+            rec.update_monitors();
+        }
+
+        /// Passes with CVAL 1, whose DI is 8 per second.
+        fn run(&mut self, seconds: &[f64]) {
+            for &second in seconds {
+                self.pass(second, Number(1.0));
+            }
+        }
+
+        fn dt_i(&self) -> [f64; 2] {
+            [self.rec.dt, self.rec.i]
+        }
+    }
+
+    #[test]
+    fn after_a_gap_i_takes_one_interval_and_d_the_time_between_its_errors() {
+        for [first, last] in [
+            [InpFailed, InpFailed],
+            [NAN, NAN],
+            [InpFailed, NAN],
+            [NAN, InpFailed],
+            [TrigFailed, TrigFailed],
+            [Constant, Constant],
+        ] {
+            let mut pid = Loop::new(0);
+            pid.run(&[0.0, 1.0]);
+            pid.pass(2.0, first);
+            pid.pass(601.0, last);
+            assert_eq!(pid.dt_i(), [1.0, 8.0], "{first:?}, {last:?}");
+            pid.pass(602.0, Number(0.0));
+            assert_eq!(pid.dt_i(), [1.0, 18.0], "{first:?}, {last:?}");
+            assert_eq!(pid.rec.d, 6.0 * (1.0 / 601.0), "{first:?}, {last:?}");
+            pid.run(&[603.0]);
+            assert_eq!(pid.dt_i(), [1.0, 26.0], "{first:?}, {last:?}");
+        }
+    }
+
+    #[test]
+    fn i_takes_the_time_up_to_the_first_pass_without_a_measurement() {
+        let cases: [(f64, &[f64], &[f64], f64); 8] = [
+            (0.0, &[0.0, 1.0], &[2.0], 1.0),
+            (0.0, &[0.0, 1.0], &[1.5], 0.5),
+            (0.0, &[0.0, 1.0], &[2.0, 200.0, 400.0], 1.0),
+            (0.0, &[0.0, 1.0, 1.25], &[2.0], 0.75),
+            (0.0, &[0.0], &[1.0], 1.0),
+            (1.0, &[0.0, 1.0], &[1.5], 1.0),
+            (1.0, &[0.0, 1.0], &[3.0], 2.0),
+            // CA notices a dead host after EPICS_CA_CONN_TMO.
+            (0.0, &[0.0, 1.0], &[46.0], 45.0),
+        ];
+        for held in [InpFailed, NAN] {
+            for (mdt, before, gone, dt) in cases {
+                let mut pid = Loop::new(0);
+                pid.rec.mdt = mdt;
+                pid.run(before);
+                let i = pid.rec.i + 8.0 * dt;
+                for &second in gone {
+                    pid.pass(second, held);
+                    assert!(pid.rec.link_failed || pid.rec.calc_failed, "{held:?}");
+                }
+                pid.run(&[602.0]);
+                assert_eq!(pid.dt_i(), [dt, i], "{held:?}, {before:?}, {gone:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn i_moves_when_no_two_good_passes_ever_follow_each_other() {
+        for held in [InpFailed, NAN] {
+            for (mdt, every, gone, dt) in [
+                (0.0, 2.0, 1.0, 1.0),
+                (0.0, 1.0, 0.75, 0.75),
+                (1.5, 2.0, 1.0, 1.5),
+                (10.25, 11.0, 0.5, 10.25),
+            ] {
+                let mut pid = Loop::new(0);
+                pid.rec.mdt = mdt;
+                pid.run(&[0.0]);
+                for k in 1..=3 {
+                    let back = every * f64::from(k);
+                    pid.pass(back - every + gone, held);
+                    pid.run(&[back]);
+                    let i = 8.0 * dt * f64::from(k);
+                    assert_eq!(pid.dt_i(), [dt, i], "{held:?}, MDT {mdt}, {gone}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_gap_before_the_first_pid_pass_is_no_interval() {
+        for held in [InpFailed, NAN] {
+            for (gone, back) in [(&[0.0][..], 0.5), (&[0.0, 300.0], 602.0)] {
+                let mut pid = Loop::new(0);
+                pid.rec.mdt = 1.0;
+                for &second in gone {
+                    pid.pass(second, held);
+                }
+                pid.run(&[back]);
+                assert_eq!([pid.rec.dt, pid.rec.i, pid.rec.d], [0.0; 3], "{held:?}");
+                assert_eq!(pid.rec.p, 8.0, "{held:?}");
+                pid.run(&[back + 2.0]);
+                assert_eq!(pid.dt_i(), [2.0, 16.0], "{held:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_gap_shorter_than_mdt_takes_nothing_from_i() {
+        for held in [InpFailed, NAN] {
+            let mut pid = Loop::new(0);
+            pid.rec.mdt = 10.0;
+            pid.run(&[0.0, 10.0]);
+            pid.pass(10.5, held);
+            pid.run(&[11.0, 19.5]);
+            assert_eq!(pid.dt_i(), [10.0, 80.0], "{held:?}");
+            pid.run(&[20.0]);
+            assert_eq!(pid.dt_i(), [10.0, 160.0], "{held:?}");
+        }
+    }
+
+    /// `devEpidSoft.c:121-125`: a record nobody processed integrates it all.
+    #[test]
+    fn a_time_without_passes_is_the_interval_of_the_next() {
+        let mut pid = Loop::new(0);
+        pid.run(&[0.0, 1.0, 601.0]);
+        assert_eq!(pid.dt_i(), [600.0, 4808.0]);
+        pid.pass(602.0, InpFailed);
+        pid.run(&[603.0]);
+        assert_eq!(pid.dt_i(), [1.0, 4816.0]);
+    }
+
+    #[test]
+    fn mdt_counts_from_the_last_pid_pass_whatever_was_held_since() {
+        for held in [InpFailed, NAN] {
+            let mut pid = Loop::new(0);
+            pid.rec.mdt = 1.0;
+            pid.run(&[0.0, 1.0]);
+            pid.pass(1.75, held);
+            pid.run(&[1.875]);
+            assert_eq!(pid.rec.pid_status, Err(SUB_MDT), "{held:?}");
+            assert_eq!(pid.dt_i(), [1.0, 8.0], "{held:?}");
+            pid.run(&[2.0]);
+            assert_eq!(pid.dt_i(), [1.0, 16.0], "{held:?}");
+            pid.pass(3.5, held);
+            pid.run(&[3.75]);
+            assert_eq!(pid.dt_i(), [1.5, 28.0], "{held:?}");
+        }
+    }
+
+    #[test]
+    fn max_min_goes_on_from_the_last_value_that_was_a_number() {
+        for held in [InpFailed, NAN] {
+            let mut pid = Loop::new(1);
+            pid.rec.d = 2.0;
+            pid.pass(0.0, Number(10.0));
+            pid.pass(1.0, held);
+            assert_eq!(pid.rec.oval, 2.0, "{held:?}");
+            pid.pass(600.0, Number(11.0));
+            assert_eq!([pid.rec.err, pid.rec.oval], [1.0, 4.0], "{held:?}");
+            pid.pass(601.0, held);
+            pid.pass(602.0, Number(9.0));
+            assert_eq!([pid.rec.err, pid.rec.oval], [-2.0, 2.0], "{held:?}");
+        }
     }
 }

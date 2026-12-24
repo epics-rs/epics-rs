@@ -73,6 +73,7 @@ Puts
 - asyn record, `asynOctetCmdResponse` and `asynOctetWriteRead`: in a text sent to the device or a terminator, an unknown escape such as `\q`, or a backslash at the end of the text, loses its backslash, as in C. Write `\\` for a backslash the device needs.
 - asyn record: a put to `PORT`, `ADDR` or `DRVINFO`, or of 1 to `PCNCT`, ends I/O Intr, as in C: `SCAN` becomes Passive. Set `SCAN` again after it.
 - modbus: the N of a string type counts the terminating zero, as in C: `STRING_HIGH=6` reads five characters, where it read six, and a ZSTRING type sends its zero as one of the N. Raise an N that is the number of characters by one.
+- stream: the bytes 0x01, 0x02 and 0x1b in a `Separator`, such as `STX`, are sent and expected as they stand. In C and in 0.38.2 they stood for nothing, for blanks and for an escape: write `\_` where a protocol means blanks and `\?` where it means any byte.
 
 QSRV groups
 
@@ -99,6 +100,7 @@ Command lines
 - Database: `ProcessCompletion::Async` holds a `PutCallback`, awaited as the receiver was; `DeferredNotify` and `DeferredNotifyPut` hold `notify` in place of `completion`. `PvDatabase::cancel_unanswerable_notify` is removed: dropping the `PutCallback` cancels the put, also one from `put_record_field_from_ca` that waits in a record's queue. A caller that does not wait uses `put_record_field_from_ca_no_notify`.
 - Database: `ProcessAction` gains `WriteDbLinkCallback` and `WriteDbLinkByTarget`, and `PutAdmission` gains `Opening`. `CaLinkGet::string` returns a `LinkString`, the text with the alarm and time of its update, and `LinkEventStore::note_string` takes one.
 - Records: the `calc` and `ocal` of `CalcRecord`, `CalcoutRecord`, `ScalcoutRecord` and `AcalcoutRecord`, `SwaitRecord::calc` and `TransformRecord::calcs` are a `PvString`, not a `String`.
+- Database: `ProcessAction` also gains `DbPutFields`.
 - Database: `ioc_app::take_group_load_requests` returns `GroupFile`s, each the request with its opened file; `GroupFile::read` gives the text.
 - Access security: `InpEvent` gains `Pva { reading, number }`.
 - Access security: `AccessRule::method` and `authority` are a `CredentialClause`, and `inp_link_target` is removed.
@@ -123,9 +125,12 @@ Command lines
 - asyn: `AsynRecord::aout`, `ainp`, `ieos` and `oeos` are a `PvString`, not a `String`.
 - asyn: `ParamSetValue` gains `ValueAsOf`, a value with the moment it was decided.
 - modbus: `UnwrappedResponse` gains `slave`.
+- std: `EpidFastPvt` gains `held` and `held_for`.
+- scaler: `CountSource::sample` takes the scaler that reads, if one does. `SoftScalerPorts::deliveries` is removed: the inputs are read when the scaler reads.
 - ad-core: `FrameStatus::Ok` carries the `AsOf` at which the frame's close began, and `FlushStep::Frame` an `as_of`; its file name, number and path fields are in the new `FlushStep::Opening`. `ParamUpdate` gains `AsOf`, and `From<ParamUpdate> for SideParam` is replaced by `SideParam::of`, which returns an `Option`.
 - ad-core: `NDPluginFileBase::create_file_name` and `open_file_name` return an `ADResult`: a template that makes no name is an error.
 - libcom and stream: `cfmt`'s print functions write to an `impl Sink`, which `Vec<u8>` is, and those of `cprintf` return whether they printed.
+- stream: `StreamRecordType::init_record` runs once and returns nothing; the `StreamInitArgs` come from the new `init_args`, which does not get the record. `StreamCoreHooks` gains `put_off`, `StreamCoreLock::dispatch` returns an `isize`, and `core::Dispatch` and `core::Resume` are removed.
 - procserv: `ChildSpec::args` and `ChildConfig::args` are `Vec<OsString>`; `ProcServError::ListenerBind` has `role`, `endpoint` and `source`; `sidecar::LogFile::new` takes the `LoggingConfig` and replaces `open`, `reopen` is no longer async, and `write_chunk` takes `&mut self`; `WelcomeCtx` has `log` in place of `log_path`, `info_message1` takes an `Option<LogLine>`, and `daemon::fork_and_go` returns a `Launcher` for `ProcServ::with_launcher`.
 
 ### Fixed
@@ -181,6 +186,16 @@ Command lines
 - modbus: a read or write of a coil port converts one word for each coil whatever the data type, as in C. With INT32_BE a longin read two coils as one value, and a longout of 1 switched the coil off.
 - modbus: a `MODBUS_READ` that runs before `iocInit` ends reaches the I/O Intr records at its end. Without a poll time it never did, and the next one handed out the old block and read nothing.
 - modbus: a BCD output given a value below 0 or past 32 bits writes the register C writes; a program built with overflow checks lost the port at a value past four digits.
+- stream: an IOC no longer hangs when input, an event or a connection change comes from the driver while a record waits for the port, or while a protocol puts to another record. A device that sends without a pause no longer keeps other records waiting.
+- stream: a port is free for the other records again when a protocol ends while it waits for the port; one that was aborted in that moment blocked it until a restart.
+- stream: an answer that comes late no longer ends the wait after it: a timeout behind a reply that had come gave "No reply", an event from before an `out` answered the `event` behind it, and a poll the port refused left an I/O Intr record silent for good.
+- stream: after a timeout with part of a reply the next cycle reads its own reply; every later one was INVALID, and an I/O Intr record processed without end.
+- stream: some thousand polls without a reply, or lines that do not match, no longer end the IOC. Nor do a protocol or variable that refers to itself, now an error with its line, and a regular expression with `\K` in a lookahead or, in a build with overflow checks, one such as `(?>(?:OK|(ERR)))$`.
+- stream: waveform, aai and aao work after a client put fewer elements than `NELM` while a monitor was behind; an aao stayed active for good, or a client lost its connection.
+- stream: `streamReload` replaces the protocol and leaves the record as it is. An mbbi, mbbo or their Direct types with a `SHFT` read or sent 0 after it, and an aai lost its elements. A record processed during a reload no longer stays active.
+- stream: a `Separator` of `\0`, `\?` or `,\0` ends with the input; every read of the array was INVALID with "18446744073709551615 bytes surplus input". `%B\x00\xff` no longer runs without end.
+- stream: an `&` in the text that `\U`, `\L`, `\u` or `\l` of a `%#/…/…/` converts stays an `&`; it was replaced by the match, and a reply with ESC U in it could grow without end.
+- stream: a `#` after a variable in a quoted string, as in `"\$1#"`, is text; it began a comment. Several blanks there still become one, as in C, with a message at the load.
 - mqtt: an IOC that ends while it is connecting to its broker sends the DISCONNECT too, so the broker does not take it for lost. If the broker does not answer, the exit takes up to half a second longer for each port.
 - seq: `seqChanShow` prints unsigned and long variables; it left the value out.
 - seq: `pvPut` and `pvGet` with SYNC or ASYNC return an error at once when the request is refused, for want of access or for too many elements; the program waited for an answer that never came.
@@ -279,6 +294,7 @@ Command lines
 - modbus: `OctetTransport::hold` and `read_on`, with which a transport of your own keeps its link over an exchange and skips another slave's reply.
 - PVA server: `server::Openings` and `PvDatabase::find_opening`, with which a source of your own ends a channel with the name it was opened by.
 - iocsh: `pvxsi`.
+- scaler: the iocsh command `drvScalerSoftConfigure`, for startup scripts of C's scaler module. A program registers it from `SoftScalerPorts::configure_command`, as the README of scaler-rs shows.
 - libcom: `iface_indexes`, `runtime::env::unset`, `Getopt::options` and `install_console_subscriber_from`.
 - libcom: `runtime::background::QueueTurns` and `Turn`, which serve a queue without keeping its priority's worker from other callbacks.
 - libcom: `runtime::task::SelfSuspension`, which is `suspend_self` in two steps: a resume between them counts.
@@ -286,10 +302,12 @@ Command lines
 ### Performance
 
 - PVA: a structure or structure array whose members are in their type's order is written in one walk, a third less work for a structure array; a put or get that needs no wait takes about 1,170 instructions less.
+- stream: the time to read an array of floats no longer grows with the square of its length: 100,000 values in one reply took 15 s.
 - CA server: UDP searches are read on a thread of their own, so a search storm takes no time from open circuits.
 - PVA: a live monitor takes 5.6 KB in a client, where it took 7.1 KB, and 26.6 KB in the gateway, where it took 28.9 KB.
 - QSRV: a put takes about 4 % fewer instructions than before, a group get 2 to 6 % fewer, and a group put that writes one member as many; one that writes them all takes 3 to 4 % more for 4 members and about 6 % more for 20, mostly to match each value sent to its member. Under an access file a group put that writes one member takes 6 to 11 % fewer.
 - CA gateway: a search takes about 7 % fewer instructions than before and a connect about 13 % more, for the limits against floods.
+- scaler on a soft port: a pass of a counting record takes about 5,000 instructions more for each input it reads, 6 % with one input and 51 % with eight. A put to an input takes 38 % fewer.
 
 ### Records
 
@@ -303,6 +321,11 @@ Command lines
 - A put-callback queued behind a record that is then disabled is completed; `PUTF`, `RPRO` and `LCNT` are as in C.
 - epid reads STPL, INP and OUTL as doubles; a link to a text reads its number.
 - epid: a number in INP no longer replaces the setpoint at `iocInit`.
+- epid: while INP cannot be read or gives NaN, `I`, `OVAL` and the output stay as they are, and the first good pass gives `I` one interval. In C it adds the whole gap, and the output steps. A NaN raises CALC/INVALID; it stayed in the loop for good, without an alarm.
+- epid: the first pass has no interval, so its `D` is 0 and `MDT` does not skip it. It took the time since the database was loaded, and the output jumped.
+- "Fast Epid" keeps `I` when feedback goes on and the output cannot be read; the proportional part went out twice.
+- scaler on a soft port: each scaler read reads the inputs themselves, as in C. A change inside an input's `MDEL` was not counted, and a count could miss its preset for good. The zeros of an arm are written in its own cycle, so a count written right after it is kept.
+- scaler: a count that ends while the record is disabled ends; it stayed counting. A `RATE` or `RAT1` of 0.1 shows the counts every 10 s, as in C.
 - waveform, aai, aao and subArray of `FTVL` ENUM, and aSub's ENUM arrays, refuse every text, as C does: a word was stored as 0, and digits, which were taken, are refused too, so a stringout that writes "2" to one gets a LINK alarm. `caput` and `dbpf` send numbers and still work.
 - An array of texts with a NaN or infinity, put to a ULONG field, stores the others and leaves that element as it was (0 where a link sends the array to another IOC); it stored none and reported success.
 - mbboDirect sends VAL as an unsigned number, and busy sends `IVOV` under INVALID.

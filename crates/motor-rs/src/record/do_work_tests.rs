@@ -1525,6 +1525,29 @@ fn a_pause_keeps_the_target_of_a_move_that_ran_on_beside_a_refused_put() {
     assert_eq!(axis.pass(), [Move(5.0)]);
 }
 
+/// With DOL failing the motion Move took MIP from runs on, and is still one to 5.
+#[test]
+fn a_motion_beside_a_failed_dol_read_is_still_one_to_its_target() {
+    let led = || {
+        let mut axis = Axis::led_to_five();
+        axis.dol = LinkRead::Failed;
+        axis.set("SPMG", MOVE);
+        assert_eq!(axis.pass(), []);
+        axis
+    };
+    let mut axis = led();
+    assert_eq!(axis.stopped(3.0), [Move(5.0)]);
+
+    let mut axis = led();
+    axis.set("SPMG", PAUSE);
+    assert_eq!(axis.pass(), [Stop]);
+    assert_eq!(axis.stopped(3.0), []);
+    assert_eq!(axis.target(), [5.0; 4]);
+    axis.source(5.0);
+    axis.set("SPMG", GO);
+    assert_eq!(axis.pass(), [Move(5.0)]);
+}
+
 #[test]
 fn a_stop_in_a_closed_loop_drops_a_value_put_beside_dol() {
     let mut axis = Axis::led_to_five();
@@ -2032,6 +2055,18 @@ fn a_pause_during_a_jog_backlash_takes_the_readback() {
             assert_eq!(axis.stopped(at + 0.2), []);
         }
     }
+}
+
+#[test]
+fn a_failed_dol_read_does_not_end_a_pause_s_stop() {
+    let mut axis = Axis::led_to_five();
+    axis.set("SPMG", PAUSE);
+    assert_eq!(axis.pass(), [Stop]);
+    assert_eq!(axis.moving(2.2), []);
+    axis.dol = LinkRead::Failed;
+    axis.set("SPMG", GO);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.rec.stat.dmov, 0);
 }
 
 /// C refuses back to the LVAL of the frame before the DIR put (2777, 2434).

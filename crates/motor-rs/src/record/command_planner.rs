@@ -134,7 +134,7 @@ impl MotorRecord {
     /// put has nothing to move to.
     fn leave_at_failed_dol(&mut self, effects: &mut ProcessEffects) {
         if self.stat.mip.is_empty() {
-            self.set_dmov(true);
+            self.leave_standing();
         } else if self.stat.mip == MipFlags::RETRY && self.can_accept_command() {
             self.plan_absolute_move(effects);
         }

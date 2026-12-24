@@ -8367,8 +8367,10 @@ impl PvDatabase {
                 // process() is a no-op for sub/aSub), so without this the main
                 // engine path — SCAN, event, CA-put-to-PP, FLNK — never ran the
                 // subroutine and VAL/VALA..VALU/OUTA..OUTU never updated.
+                let mut subroutine_pends = false;
                 if plan.runs_subroutine {
-                    cycle_status.record(instance.run_registered_subroutine()?);
+                    let pending = (!resumed).then_some(&mut subroutine_pends);
+                    cycle_status.record(instance.run_registered_subroutine(pending)?);
                 }
 
                 // Process, after pushing framework-owned common state
@@ -8382,7 +8384,12 @@ impl PvDatabase {
                 if let Some(deferred) = deferred_device_actions {
                     outcome.actions.extend(deferred);
                 }
-                let process_result = outcome.result;
+                let process_result = if subroutine_pends {
+                    // C `if (!pact && prec->pact) return 0;` (subRecord.c:150)
+                    crate::server::record::RecordProcessResult::AsyncPending
+                } else {
+                    outcome.result
+                };
                 let process_actions = crate::server::record::ProcessActions::from(outcome.actions);
                 // Captured before the `AsyncPendingNotify` `if let` below moves
                 // `process_result`; consulted after the monitor epilogue to defer

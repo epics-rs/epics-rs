@@ -409,6 +409,10 @@ std::thread_local! {
     static WORKER_OF: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+pub(crate) fn on_worker() -> bool {
+    WORKER_OF.get() != 0
+}
+
 /// One FIFO entry of a band.
 enum Queued {
     /// A `callbackRequest` — holds one of the ring's `capacity` slots.

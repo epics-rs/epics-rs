@@ -40,7 +40,11 @@ use std::time::Duration;
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::background::{CallbackBody, CallbackCell, DEFAULT_QUEUE_SIZE};
 use epics_base_rs::runtime::general_time::EPICS_EPOCH_UNIX_SECS;
-use epics_base_rs::runtime::task::{background_arm, start_cell_background};
+use epics_base_rs::runtime::offload::OffloadPool;
+use epics_base_rs::runtime::task::{
+    CallbackPriority, StackSizeClass, ThreadPriority, background_arm, on_callback_thread,
+    start_cell_background,
+};
 use epics_base_rs::server::builtin_devices::timestamp::epics_time_to_strftime;
 use epics_base_rs::server::database::{
     AsyncDbHandle, DbAddr, DeviceDone, DeviceDoneSource, FieldPut, HeldInstance, InitHold,
@@ -59,11 +63,12 @@ use epics_base_rs::server::recgbl::{
     AlarmResetResult, EventMask, alarm_condition_string, rec_gbl_set_sevr,
 };
 use epics_base_rs::server::record::{
-    AlarmSeverity, CommonFields, EPICS_TIME_EVENT_DEVICE_TIME, HwLink, OwnFrame, ParsedLink,
-    Record, ScanType, parse_link_v2,
+    AlarmSeverity, CommonFields, ContextSubroutineFn, EPICS_TIME_EVENT_DEVICE_TIME, HwLink,
+    OwnFrame, ParsedLink, Record, ScanType, parse_link_v2,
 };
 use epics_base_rs::types::{DbFieldType, DbfCode, EpicsValue, PvString, RecordName, WallTime};
 use epics_libcom_rs::cfmt::CFloat;
+use epics_libcom_rs::runtime::stdio::stdout_bytes;
 use parking_lot::{Condvar, Mutex};
 
 use crate::StreamBuffer;
@@ -2637,10 +2642,70 @@ fn glob(name: &str, pattern: &str) -> bool {
     epics_base_rs::runtime::epics_string::epics_str_glob_match(name.as_bytes(), pattern.as_bytes())
 }
 
+/// The reloads that callback threads and sub records ask for. A reload waits
+/// for callbacks of its records and takes their locks, so neither may run
+/// it itself.
+static RELOADS: OffloadPool = OffloadPool::with_max_workers("streamReload", ThreadPriority::Low, 1)
+    .with_stack(StackSizeClass::Big);
+
 /// `streamReload(recordname)`: stop the protocol of each stream, all of them
 /// for no name or an empty one, and read its protocol file again; the record
-/// is otherwise left as it is. `out` is the shell's stdout.
+/// is otherwise left as it is. `out` is the shell's stdout. On a callback
+/// thread, where a protocol's `exec` runs, the reload is queued and its
+/// lines go to the process's stdout.
 pub fn stream_reload(recordname: Option<&str>, out: &mut dyn std::io::Write) -> i64 {
+    if !on_callback_thread() {
+        return reload(recordname, out);
+    }
+    let recordname = recordname.map(str::to_owned);
+    queue_reload(move || reload_to_stdout(recordname.as_deref()))
+}
+
+fn queue_reload(job: impl FnOnce() + Send + 'static) -> i64 {
+    match RELOADS.spawn(job) {
+        Ok(()) => OK,
+        Err(e) => {
+            stream_error(format!("streamReload: Can't start thread: {e}\n").as_bytes());
+            ERROR
+        }
+    }
+}
+
+fn reload_to_stdout(recordname: Option<&str>) {
+    let mut out = Vec::new();
+    reload(recordname, &mut out);
+    stdout_bytes(&out);
+}
+
+/// `streamReloadSub` under both its names (StreamEpics.cc:166-169,
+/// 263-267), for sub and aSub: every stream's reload. The record stays
+/// active until it is done, so its forward link finds the new protocols.
+pub(crate) fn subroutines() -> [(&'static str, ContextSubroutineFn); 2] {
+    /// Ends the record's cycle however the reload ended, or never began.
+    struct Done(ProcessCallback);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            self.0.request(CallbackPriority::Low);
+        }
+    }
+    ["streamReload", "streamReloadSub"].map(|name| {
+        let sub: ContextSubroutineFn = Box::new(|_, ctx| {
+            if let Some(done) = ctx.pend().map(Done) {
+                queue_reload(move || {
+                    let _done = done;
+                    reload_to_stdout(None);
+                });
+            }
+            Ok(OK)
+        });
+        (name, sub)
+    })
+}
+
+fn reload(recordname: Option<&str>, out: &mut dyn std::io::Write) -> i64 {
+    // two at once would restore each other's streamError
+    static RELOADING: Mutex<()> = Mutex::new(());
+    let _reloading = RELOADING.lock();
     let old_stream_error = STREAM_ERROR.swap(1, Ordering::Relaxed);
     // The shell that runs this has a database: C's "No database has been
     // loaded" (no pdbbase) cannot happen here.

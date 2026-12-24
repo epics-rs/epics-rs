@@ -110,6 +110,7 @@ async fn a_dropped_completion_holds_the_blocker_until_its_processing_ends() {
         return;
     }
     let (db, chan) = open().await;
+    let t0 = Instant::now();
     drop(
         chan.put(EpicsValue::Double(1.0), true)
             .await
@@ -117,7 +118,6 @@ async fn a_dropped_completion_holds_the_blocker_until_its_processing_ends() {
     );
     let c = Arc::clone(&chan);
     let plain = std::thread::spawn(move || {
-        let t0 = Instant::now();
         let put = block_on_sync(c.put(EpicsValue::Double(2.0), true)).expect("plain thread blocks");
         let waited = t0.elapsed();
         let done = put.map(|d| d.map(|d| block_on_sync(d).expect("plain thread blocks")));
@@ -125,7 +125,7 @@ async fn a_dropped_completion_holds_the_blocker_until_its_processing_ends() {
     });
     let (waited, done) = join(plain).await;
     assert!(
-        waited >= Duration::from_millis(200),
+        waited >= Duration::from_millis(400),
         "issued before the first's processing ended: {waited:?}"
     );
     assert_eq!(done, Ok(Some(Ok(()))));

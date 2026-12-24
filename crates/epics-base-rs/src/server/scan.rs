@@ -2696,7 +2696,7 @@ mod tests {
         }
 
         /// Run exactly ONE pass of `fast` over a list holding a blocking
-        /// record, put a second record on that list while the first is still
+        /// record, add a second record to that list while the first is still
         /// inside `process`, and report how many times the second ran.
         async fn late_record_runs_in_the_same_pass(with_helpers: bool) -> i32 {
             let fast = ScanType::SEC01;
@@ -2717,15 +2717,6 @@ mod tests {
             )
             .await
             .expect("load the gate record");
-            db.add_record(
-                "z_late",
-                Box::new(CountRecord {
-                    runs: Arc::clone(&runs),
-                }),
-            )
-            .await
-            .expect("load the late record");
-            db.build_lock_sets();
             join_list(&db, "a_gate", fast);
 
             let rates = periodic_scans();
@@ -2768,6 +2759,14 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
 
+            db.add_record(
+                "z_late",
+                Box::new(CountRecord {
+                    runs: Arc::clone(&runs),
+                }),
+            )
+            .await
+            .expect("load the late record");
             join_list(&db, "z_late", fast);
 
             release.store(true, Ordering::Release);

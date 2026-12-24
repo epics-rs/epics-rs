@@ -3104,6 +3104,8 @@ impl PvDatabase {
             // The only producer of `Loading`.
             DbInitPhase::Unloaded => {
                 *phase = DbInitPhase::Loading(Vec::new());
+                drop(phase);
+                self.gather_lock_sets();
                 Ok(())
             }
             // An `st.cmd` issues several loads; they are all one `iocInit`.

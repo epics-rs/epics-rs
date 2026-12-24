@@ -47,7 +47,7 @@ impl<V: ProgramVars> Program<V> {
                 // The first monitor event of an anonymous pv.
                 let mut d = self.dynamic.lock();
                 for n in 0..self.chans.len() {
-                    let ef = d.synced_to[n];
+                    let ef = d.synced_to(ChId(n as u32));
                     if ef != NOEVFLAG && d.dbch(ChId(n as u32)).is_none() {
                         self.ef_set_locked(&mut d, ef);
                     }

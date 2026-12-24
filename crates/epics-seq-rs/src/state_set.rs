@@ -17,7 +17,7 @@ use epics_libcom_rs::cfmt::CFloat;
 
 use crate::c::CSrc;
 use crate::program::ProgOptions;
-use crate::pv::{PvEventType, PvVar, pv_time_get_current_double};
+use crate::pv::{NO_CONTEXT, NewChannel, PvEventType, PvVar, pv_time_get_current_double};
 use crate::pvt::{
     BufSrc, Chan, DbChan, ProgDyn, Program, PvFailure, PvMeta, PvReq, QueueElem, ReqState,
     SeqQueue, Sscb, Told,
@@ -414,7 +414,7 @@ impl<V: ProgramVars> StateSet<V> {
     /// only once `ch`'s queue is empty.
     fn clear_synced_flag(&self, ch: ChId, queue: &SeqQueue, only_if_empty: bool) {
         let mut d = self.prog.dynamic.lock();
-        let ef = d.synced_to[ch.index()];
+        let ef = d.synced_to(ch);
         if ef != NOEVFLAG && (!only_if_empty || queue.is_empty()) {
             bit_clear(&mut d.ev_flags, ef.0);
         }
@@ -448,7 +448,7 @@ impl<V: ProgramVars> StateSet<V> {
                 .ss_write_buffer(ch, BufSrc::StateSet(self.index), None, dirtify);
         }
         let mut d = self.prog.dynamic.lock();
-        let ef = d.synced_to[ch.index()];
+        let ef = d.synced_to(ch);
         if ef != NOEVFLAG {
             self.prog.ef_set_locked(&mut d, ef);
         }
@@ -792,17 +792,25 @@ impl<V: ProgramVars> StateSet<V> {
         let chan = self.chan(ch);
         let mut status = PvStat::Ok;
         let mut replaced = false;
-        let mut d = self.prog.dynamic.lock();
+        let mut created = None;
         // C installs its channel after relocking without looking again, so
         // a pvAssign racing this one leaked a live channel; here the slot
         // is empty under the hold that fills it.
         // The monitor dies with the pv; monitored stays, as the new channel
         // inherits it.
-        while let Some(old) = d.unassign_dbch(ch) {
-            replaced = true;
+        let mut d = loop {
+            let mut d = self.prog.dynamic.lock();
+            let Some(old) = d.unassign_dbch(ch) else {
+                if created.is_some() || name.is_empty() {
+                    break d;
+                }
+                drop(d);
+                created = Some(NewChannel::create(&self.prog.pv_sys, &name));
+                continue;
+            };
             drop(d);
+            replaced = true;
             let destroyed = old.pvid.as_deref().map_or(PvStat::Ok, PvVar::destroy);
-            d = self.prog.dynamic.lock();
             if destroyed != PvStat::Ok {
                 status = destroyed;
                 errlog_sev_vprintf(
@@ -819,7 +827,7 @@ impl<V: ProgramVars> StateSet<V> {
                     ),
                 );
             }
-        }
+        };
         // The next pv has nothing to tell of a request made before it, which
         // may have been refused for want of a pv; `tell` holds dynamic.
         for ss in &self.prog.ss {
@@ -828,11 +836,26 @@ impl<V: ProgramVars> StateSet<V> {
             }
             *ss.told[ch.index()].lock() = None;
         }
-        if name.is_empty() {
+        let Some(created) = created else {
             chan.db_count.store(chan.def.count, Ordering::Relaxed);
             return status;
-        }
-        let created = self.prog.pv_var_create(&mut d, ch, &name, |d, pvid| {
+        };
+        let new = match created {
+            Ok(new) => new,
+            Err(status) => {
+                // C frees the channel and leaves ch->dbch pointing at it.
+                chan.db_count.store(chan.def.count, Ordering::Relaxed);
+                errlog_sev_vprintf(
+                    ErrlogSevEnum::Fatal,
+                    format_args!(
+                        "pvAssign(var {}, pv {name}): pvVarCreate() failure: {NO_CONTEXT}\n",
+                        chan.def.var_name
+                    ),
+                );
+                return status;
+            }
+        };
+        self.prog.pv_var_store(&mut d, ch, &name, new, |d, pvid| {
             // C reuses a replaced channel's dbCount and meta data and
             // callocs a new one's.
             if !replaced {
@@ -846,21 +869,7 @@ impl<V: ProgramVars> StateSet<V> {
             }
             d.assign_dbch(ch, name.clone(), pvid);
         });
-        match created {
-            Ok(()) => PvStat::Ok,
-            Err((status, mess)) => {
-                // C frees the channel and leaves ch->dbch pointing at it.
-                chan.db_count.store(chan.def.count, Ordering::Relaxed);
-                errlog_sev_vprintf(
-                    ErrlogSevEnum::Fatal,
-                    format_args!(
-                        "pvAssign(var {}, pv {name}): pvVarCreate() failure: {mess}\n",
-                        chan.def.var_name
-                    ),
-                );
-                status
-            }
-        }
+        PvStat::Ok
     }
 
     /// `seq_pvMonitor`.
@@ -1050,22 +1059,9 @@ impl<V: ProgramVars> StateSet<V> {
             ef.0,
             self.prog.table.num_ev_flags
         );
-        let mut guard = self.prog.dynamic.lock();
-        let d = &mut *guard;
+        let mut d = self.prog.dynamic.lock();
         for n in 0..length {
-            let this = ch.offset(n.into());
-            let old = d.synced_to[this.index()];
-            if old == ef {
-                continue;
-            }
-            if old != NOEVFLAG {
-                d.synced_chans[old.0 as usize].retain(|&c| c != this);
-            }
-            d.synced_to[this.index()] = ef;
-            if ef != NOEVFLAG {
-                // C pushes onto the head of its list.
-                d.synced_chans[ef.0 as usize].insert(0, this);
-            }
+            d.sync(ch.offset(n.into()), ef);
         }
     }
 

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex as StdMutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::SystemTime;
@@ -14,7 +14,7 @@ use epics_base_rs::types::{DbFieldType, EpicsValue, decode_dbr};
 
 use super::callbacks::ChannelLane;
 use super::state::ConnEventsView;
-use super::types::{CircuitIo, Installation, TransportCommand};
+use super::types::{CircuitIo, Installation, Subid, TransportCommand};
 
 /// The delivery queue of one [`super::MonitorHandle`], shared between its
 /// producers through [`QueueTx`] (the circuit's read loop with each update,
@@ -783,7 +783,7 @@ impl SubscriptionSink {
         })
     }
 
-    fn disconnected(&self) {
+    pub(super) fn disconnected(&self) {
         self.deliver(|delivering| delivering.error(CaError::Disconnected));
     }
 
@@ -809,6 +809,15 @@ pub(crate) struct OwnedSink(Arc<SubscriptionSink>);
 impl OwnedSink {
     pub(crate) fn new(consumer: Consumer, deadband: f64) -> Self {
         Self(SubscriptionSink::new(consumer, deadband))
+    }
+
+    /// Take updates off `circuit` as subscription `subid`'s.
+    pub(crate) fn install_on(
+        &self,
+        circuit: &Arc<CircuitIo>,
+        subid: &Subid,
+    ) -> Option<Installation> {
+        circuit.install_subscription(subid.get(), &self.0)
     }
 }
 
@@ -847,8 +856,157 @@ pub(crate) fn install_for_test(circuit: &Arc<CircuitIo>, subid: u32) -> Installe
     }
 }
 
+/// A subscription as its caller asked for it, before the coordinator keeps
+/// it as a [`SubscriptionRecord`].
+pub(crate) struct NewSubscription {
+    pub subid: Subid,
+    pub cid: u32,
+    /// Without the pair [`Asked::kind`] chose: a channel that has left its
+    /// server since chooses again.
+    pub kind: SubscribeType,
+    pub mask: u16,
+    pub sink: OwnedSink,
+    pub processes_record: bool,
+    pub begun: Beginning,
+}
+
+/// The EVENT_ADD a caller queued on its channel's circuit.
+pub(crate) struct Asked {
+    pub kind: SubscribeType,
+    pub installed: Installation,
+}
+
+/// A client's subscriptions its coordinator does not keep yet, by channel. A
+/// channel lost meanwhile tells them and takes them off its circuit, ahead of
+/// its own event, as it does the kept ones.
+///
+/// A caller enters its subscription before it reads the channel's snapshot,
+/// and the coordinator retires the snapshot before it comes here: what was
+/// asked of an installation hears of its end.
+#[derive(Clone, Default)]
+pub(crate) struct Begun(Arc<parking_lot::Mutex<HashMap<u32, Vec<BegunSubscription>>>>);
+
+pub(crate) struct BegunSubscription {
+    subid: u32,
+    sink: Arc<SubscriptionSink>,
+    /// A disconnect of its channel has been told to it.
+    pub told: bool,
+    /// The channel has left a circuit since: a snapshot read before is stale.
+    left: bool,
+    /// While the channel stays where it was asked.
+    pub asked: Option<Asked>,
+}
+
+impl Begun {
+    pub(crate) fn add(&self, cid: u32, subid: &Subid, sink: &OwnedSink) -> Beginning {
+        let subid = subid.get();
+        self.0
+            .lock()
+            .entry(cid)
+            .or_default()
+            .push(BegunSubscription {
+                subid,
+                sink: sink.0.clone(),
+                told: false,
+                left: false,
+                asked: None,
+            });
+        Beginning {
+            of: self.clone(),
+            cid,
+            subid,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.lock().values().map(Vec::len).sum()
+    }
+
+    /// `each` of the channel's, under the lock: what it returns is used or
+    /// dropped after.
+    fn of<T>(&self, cid: u32, each: impl FnMut(&mut BegunSubscription) -> T) -> Vec<T> {
+        match self.0.lock().get_mut(&cid) {
+            Some(begun) => begun.iter_mut().map(each).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The sinks of the channel's, each marked as told of its loss.
+    fn lost(&self, cid: u32) -> Vec<Arc<SubscriptionSink>> {
+        self.of(cid, |sub| {
+            sub.told = true;
+            sub.sink.clone()
+        })
+    }
+
+    fn leave_circuit(&self, cid: u32) {
+        drop(self.of(cid, |sub| {
+            sub.left = true;
+            sub.asked.take()
+        }));
+    }
+}
+
+/// A subscription's place in [`Begun`], given up when dropped.
+pub(crate) struct Beginning {
+    of: Begun,
+    cid: u32,
+    subid: u32,
+}
+
+impl Beginning {
+    /// Keep what its caller is about to ask. `false` when the channel has
+    /// left that circuit.
+    pub(crate) fn asks(&self, asked: Asked) -> bool {
+        let mut all = self.of.0.lock();
+        let entry = all
+            .get_mut(&self.cid)
+            .and_then(|begun| begun.iter_mut().find(|sub| sub.subid == self.subid));
+        match entry {
+            Some(sub) if !sub.left => {
+                sub.asked = Some(asked);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Its entry, for the coordinator to keep.
+    pub(crate) fn take(&self) -> Option<BegunSubscription> {
+        let mut all = self.of.0.lock();
+        let begun = all.get_mut(&self.cid)?;
+        let at = begun.iter().position(|sub| sub.subid == self.subid)?;
+        let entry = begun.remove(at);
+        if begun.is_empty() {
+            all.remove(&self.cid);
+        }
+        Some(entry)
+    }
+}
+
+impl Drop for Beginning {
+    fn drop(&mut self) {
+        drop(self.take());
+    }
+}
+
+/// A channel installed in its server, as its subscriptions are asked for.
+pub(crate) struct AskOn<'a> {
+    pub sid: u32,
+    pub native_type: DbFieldType,
+    pub element_count: u32,
+    /// See [`SubscriptionRegistry::restore_for_channel`].
+    pub native_changed: bool,
+    pub server_addr: SocketAddr,
+    pub circuit: &'a Arc<CircuitIo>,
+    /// The channel's link set still waits: what processes a record stays
+    /// unsent until it is restored again.
+    pub held: bool,
+}
+
 pub(crate) struct SubscriptionRecord {
-    pub subid: u32,
+    pub subid: Subid,
     pub cid: u32,
     /// How the DBR type and count are chosen, and the pair chosen so far.
     pub kind: SubscribeType,
@@ -872,7 +1030,56 @@ impl SubscriptionRecord {
     /// them, and off no other.
     pub(crate) fn install_on(&mut self, circuit: &Arc<CircuitIo>) {
         self.installed = None;
-        self.installed = circuit.install_subscription(self.subid, &self.sink.0);
+        self.installed = self.sink.install_on(circuit, &self.subid);
+    }
+
+    /// Send its EVENT_ADD, unless its link set holds it. Returns whether the
+    /// subscription lives on this connect.
+    fn ask(
+        &mut self,
+        on: &AskOn<'_>,
+        transport_tx: &mpsc::UnboundedSender<TransportCommand>,
+    ) -> bool {
+        self.server_addr = on.server_addr;
+        // A redefined record re-derives a derived pair, the `-#`
+        // cap re-clamped to the new native count; without a native
+        // type change it stays locked to its first-connect value.
+        let request = self
+            .kind
+            .connect(on.native_type, on.element_count, on.native_changed);
+        if on.held && self.processes_record {
+            return true;
+        }
+        self.needs_restore = false;
+        let (data_type, count) = match request.wire(on.element_count, on.circuit.server_minor()) {
+            Ok(wire) => wire,
+            Err(e) => {
+                // C `nciu::resubscribe` (`nciu.cpp:535-541`) catches
+                // the throw, logs "CAC: failed to send subscription
+                // request during channel connect", and leaves the
+                // subscription uninstalled — the channel still
+                // connects.
+                tracing::error!(
+                    subid = self.subid.get(),
+                    error = %e,
+                    "failed to send subscription request during channel connect"
+                );
+                self.needs_restore = true;
+                return false;
+            }
+        };
+        self.install_on(on.circuit);
+        let _ = transport_tx.send(TransportCommand::Subscribe {
+            sid: on.sid,
+            data_type,
+            count,
+            subid: self.subid.get(),
+            mask: self.mask,
+            server_addr: on.server_addr,
+            priority: self.priority,
+            circuit: on.circuit.clone(),
+        });
+        true
     }
 }
 
@@ -882,13 +1089,7 @@ pub(crate) struct SubscriptionRegistry {
     /// [`Self::add`] and [`Self::remove`], so it lists exactly the records
     /// in `subscriptions` whose `cid` is the key.
     by_cid: HashMap<u32, Vec<u32>>,
-    /// monotonic `subid` source owned by the registry that
-    /// holds the live subscriptions. [`Self::alloc_subid`] probes
-    /// `subscriptions` so a counter wrapping through 2^32 cannot
-    /// reissue a subid that an active subscription still uses — a
-    /// stale `EVENT_ADD`/`EVENT_CANCEL` for the old subscription would
-    /// otherwise be routed to the wrong record.
-    next_subid: AtomicU32,
+    begun: Begun,
 }
 
 /// Resolve a subscription's wire element count from the caller's requested
@@ -1040,35 +1241,16 @@ impl SubscribeType {
 }
 
 impl SubscriptionRegistry {
-    pub fn new() -> Self {
+    pub fn new(begun: Begun) -> Self {
         Self {
             subscriptions: HashMap::new(),
             by_cid: HashMap::new(),
-            next_subid: AtomicU32::new(1),
+            begun,
         }
     }
 
-    /// Allocate a `subid` not currently held by any live subscription.
-    /// Owner-side allocation: the coordinator (sole mutator of
-    /// this registry) calls this when registering a new subscription,
-    /// so the live-table probe and the subsequent [`Self::add`] happen
-    /// in the same single-threaded context with no other allocator.
-    pub fn alloc_subid(&self) -> u32 {
-        crate::channel::alloc_nonzero_probe(&self.next_subid, |v| {
-            self.subscriptions.contains_key(&v)
-        })
-    }
-
-    /// Test-only: seed the next-subid counter to drive the wrap path
-    /// deterministically.
-    #[cfg(test)]
-    pub fn seed_next_subid(&self, v: u32) {
-        self.next_subid
-            .store(v, std::sync::atomic::Ordering::Relaxed);
-    }
-
     pub fn add(&mut self, rec: SubscriptionRecord) {
-        let (subid, cid) = (rec.subid, rec.cid);
+        let (subid, cid) = (rec.subid.get(), rec.cid);
         if let Some(old) = self.subscriptions.insert(subid, rec) {
             self.unindex(old.cid, subid);
         }
@@ -1126,6 +1308,9 @@ impl SubscriptionRegistry {
     /// for reconnect, so a libca-style `MonitorHandle::recv()` saw
     /// nothing when the circuit died.
     pub fn mark_disconnected(&mut self, cids: &[u32]) {
+        // Settled before anyone is told: a consumer may subscribe again in
+        // its answer, and that one is not told of this loss.
+        let begun: Vec<_> = cids.iter().flat_map(|cid| self.begun.lost(*cid)).collect();
         for cid in cids {
             for subid in self.by_cid.get(cid).into_iter().flatten() {
                 if let Some(rec) = self.subscriptions.get_mut(subid) {
@@ -1133,6 +1318,9 @@ impl SubscriptionRegistry {
                     rec.sink.disconnected();
                 }
             }
+        }
+        for sink in begun {
+            sink.disconnected();
         }
     }
 
@@ -1145,6 +1333,7 @@ impl SubscriptionRegistry {
                     rec.installed = None;
                 }
             }
+            self.begun.leave_circuit(*cid);
         }
     }
 
@@ -1172,12 +1361,19 @@ impl SubscriptionRegistry {
         // `tcpiiu.cpp:1573`), so a reconnect to a peer with a different
         // version re-resolves rather than replaying the old wire count.
         circuit: &Arc<CircuitIo>,
-        // The channel's link set still waits: what processes a record stays
-        // unsent until it is restored again.
+        // See [`AskOn::held`].
         held: bool,
         transport_tx: &mpsc::UnboundedSender<TransportCommand>,
     ) -> (u32, u32) {
-        let peer_minor = circuit.server_minor();
+        let on = AskOn {
+            sid: new_sid,
+            native_type,
+            element_count,
+            native_changed,
+            server_addr,
+            circuit,
+            held,
+        };
         let mut restored = 0u32;
         let mut failed = 0u32;
         // Collect stale subids first (callback receiver dropped)
@@ -1198,49 +1394,24 @@ impl SubscriptionRegistry {
             let Some(rec) = self.subscriptions.get_mut(subid) else {
                 continue;
             };
-            if rec.needs_restore {
-                rec.server_addr = server_addr;
-                // A redefined record re-derives a derived pair, the `-#`
-                // cap re-clamped to the new native count; without a native
-                // type change it stays locked to its first-connect value.
-                let request = rec.kind.connect(native_type, element_count, native_changed);
-                if held && rec.processes_record {
-                    restored += 1;
-                    continue;
-                }
-                rec.needs_restore = false;
-                let (data_type, count) = match request.wire(element_count, peer_minor) {
-                    Ok(wire) => wire,
-                    Err(e) => {
-                        // C `nciu::resubscribe` (`nciu.cpp:535-541`) catches
-                        // the throw, logs "CAC: failed to send subscription
-                        // request during channel connect", and leaves the
-                        // subscription uninstalled — the channel still
-                        // connects.
-                        tracing::error!(
-                            subid = rec.subid,
-                            error = %e,
-                            "failed to send subscription request during channel connect"
-                        );
-                        rec.needs_restore = true;
-                        continue;
-                    }
-                };
-                rec.install_on(circuit);
-                let _ = transport_tx.send(TransportCommand::Subscribe {
-                    sid: new_sid,
-                    data_type,
-                    count,
-                    subid: rec.subid,
-                    mask: rec.mask,
-                    server_addr,
-                    priority: rec.priority,
-                    circuit: circuit.clone(),
-                });
+            if rec.needs_restore && rec.ask(&on, transport_tx) {
                 restored += 1;
             }
         }
         (restored, failed)
+    }
+
+    /// Ask for `subid` alone. The channel's others are left: one marked
+    /// `needs_restore` on an unresponsive circuit is still its server's.
+    pub fn ask_for(
+        &mut self,
+        subid: u32,
+        on: &AskOn<'_>,
+        transport_tx: &mpsc::UnboundedSender<TransportCommand>,
+    ) {
+        if let Some(rec) = self.subscriptions.get_mut(&subid) {
+            rec.ask(on, transport_tx);
+        }
     }
 
     /// Number of active subscriptions.
@@ -1283,6 +1454,7 @@ impl SubscriptionRegistry {
 mod tests {
     use super::*;
     use epics_base_rs::error::eca::ECA_DISCONN;
+    use std::sync::atomic::AtomicU32;
 
     fn addr() -> SocketAddr {
         "127.0.0.1:5064".parse().unwrap()
@@ -1301,7 +1473,7 @@ mod tests {
     fn record(subid: u32, cid: u32, kind: SubscribeType) -> (SubscriptionRecord, QueueRx) {
         let (tx, rx) = MonitorQueue::pair(8);
         let rec = SubscriptionRecord {
-            subid,
+            subid: Subid::for_test(subid),
             cid,
             kind,
             mask: 1,
@@ -1340,24 +1512,6 @@ mod tests {
         }
     }
 
-    /// a subid counter that wraps onto a still-live
-    /// subscription must skip it, or a stale `EVENT_ADD`/`EVENT_CANCEL`
-    /// for the wrapped id would be routed to the wrong record.
-    #[test]
-    fn alloc_subid_skips_live_subscription_on_wrap() {
-        let mut reg = SubscriptionRegistry::new();
-        let (rec, _cb_rx) = record(1, 100, derived(None));
-        reg.add(rec);
-        // Force the counter back onto the live subid.
-        reg.seed_next_subid(1);
-        let next = reg.alloc_subid();
-        assert_ne!(
-            next, 1,
-            "must not reissue a subid held by a live subscription"
-        );
-        assert!(reg.get(next).is_none(), "allocated subid must be free");
-    }
-
     fn subscribed_subids(rx: &mut mpsc::UnboundedReceiver<TransportCommand>) -> Vec<u32> {
         std::iter::from_fn(|| match rx.try_recv() {
             Ok(TransportCommand::Subscribe { subid, .. }) => Some(subid),
@@ -1387,7 +1541,7 @@ mod tests {
 
     #[test]
     fn a_connect_restores_only_its_own_channels_subscriptions() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (a, _a) = record(1, 100, derived(None));
         let (b, _b) = record(2, 200, derived(None));
         let (c, _c) = record(3, 100, derived(None));
@@ -1406,7 +1560,7 @@ mod tests {
 
     #[test]
     fn a_subscription_leaves_its_channel_when_removed_replaced_or_stale() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (tx, mut rx) = mpsc::unbounded_channel();
 
         let (a, _a) = record(1, 100, derived(None));
@@ -1432,7 +1586,7 @@ mod tests {
 
     #[test]
     fn a_disconnect_reaches_only_the_listed_channels() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (a, a_rx) = record(1, 100, derived(None));
         let (b, b_rx) = record(2, 200, derived(None));
         reg.add(a);
@@ -1448,23 +1602,13 @@ mod tests {
         assert_eq!(drain(&b_rx), [Err(ECA_DISCONN)]);
     }
 
-    /// Fresh registry hands out distinct, non-zero subids.
-    #[test]
-    fn alloc_subid_is_distinct_and_nonzero() {
-        let reg = SubscriptionRegistry::new();
-        let a = reg.alloc_subid();
-        let b = reg.alloc_subid();
-        assert_ne!(a, b);
-        assert_ne!(a, 0);
-    }
-
     /// An auto-derived subscription must re-derive `data_type`/`count`
     /// when the channel reports its native type changed on reconnect.
     /// Without the reset, monitor frames would decode against the
     /// stale DBR type locked in by the first connect.
     #[test]
     fn auto_derived_type_resets_on_native_change() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (rec, _cb_rx) = record(1, 100, derived(None));
         reg.add(rec);
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1521,7 +1665,7 @@ mod tests {
     /// clear/re-subscribe of its own.
     #[test]
     fn label_readback_re_derives_to_dbr_time_string_when_the_pv_returns_as_enum() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         // `camonitor` without `-n`: ENUM fields are monitored as labels.
         let (rec, _cb_rx) = record(
             1,
@@ -1578,7 +1722,7 @@ mod tests {
     /// gets the bare 0 — and the cached cap must not be rewritten by either.
     #[test]
     fn restore_resolves_the_wire_count_from_the_peer_version() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (rec, _cb_rx) = record(1, 100, derived(None));
         reg.add(rec); // no `-#` cap ⇒ cached count resolves to 0 (autosize)
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1629,7 +1773,7 @@ mod tests {
     /// — the cached cap is what the user asked for, not what is sent.
     #[test]
     fn restore_clamps_an_over_large_cap_to_native_on_the_wire() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         // The user asked for more elements than the record has.
         let (rec, _cb_rx) = record(1, 100, fixed(19, 99));
         reg.add(rec);
@@ -1662,7 +1806,7 @@ mod tests {
     /// are reset.
     #[test]
     fn user_supplied_type_preserved_on_native_change() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (rec, _cb_rx) = record(1, 100, fixed(19, 2)); // explicit DBR_TIME_LONG
         reg.add(rec);
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1691,7 +1835,7 @@ mod tests {
     #[test]
     fn auto_derived_count_clamps_req_count_to_native() {
         // cap (2) < native (5) ⇒ request the cap.
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (rec, _cb_rx) = record(1, 100, derived(Some(2)));
         reg.add(rec);
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1710,7 +1854,7 @@ mod tests {
         assert_eq!(drained_type(&mut rx).1, 2, "cap below native ⇒ cap");
 
         // Separate record: cap (4) > native (1) ⇒ clamp DOWN to native.
-        let mut reg2 = SubscriptionRegistry::new();
+        let mut reg2 = SubscriptionRegistry::new(Begun::default());
         let (rec2, _cb_rx2) = record(2, 200, derived(Some(4)));
         reg2.add(rec2);
         let (tx2, mut rx2) = mpsc::unbounded_channel();
@@ -1735,7 +1879,7 @@ mod tests {
     /// the recompute, consistent with the auto-derived `data_type` rule).
     #[test]
     fn auto_derived_count_reclamps_on_native_change() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (rec, _cb_rx) = record(1, 100, derived(Some(4)));
         reg.add(rec);
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1801,7 +1945,7 @@ mod tests {
     /// padded `NELM` array.
     #[test]
     fn auto_derived_count_without_cap_requests_autosize_zero() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (rec, _cb_rx) = record(1, 100, derived(None));
         reg.add(rec);
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1837,7 +1981,7 @@ mod tests {
     fn deadband_record(subid: u32, consumer: Consumer, deadband: f64) -> SubscriptionRecord {
         const DBR_TIME_LONG: u16 = 19;
         SubscriptionRecord {
-            subid,
+            subid: Subid::for_test(subid),
             cid: 100,
             kind: fixed(DBR_TIME_LONG, 1),
             mask: 1,
@@ -1869,7 +2013,7 @@ mod tests {
     /// never replaced and the latest survives.
     #[test]
     fn coalesce_on_overflow_preserves_latest_dmov_transition() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (tx, rx) = MonitorQueue::pair(2);
         reg.add(slotted_record(tx));
 
@@ -1920,7 +2064,7 @@ mod tests {
     /// that empties the queue does, and queueing then resumes.
     #[test]
     fn coalescing_lasts_until_the_queue_is_drained() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (tx, rx) = MonitorQueue::pair(2);
         reg.add(slotted_record(tx));
         for v in [1, 2, 3] {
@@ -1960,7 +2104,7 @@ mod tests {
     #[test]
     fn an_error_while_coalescing_takes_the_merge_slot() {
         use epics_base_rs::error::eca::{ECA_GETFAIL, ECA_NORDACCESS};
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (tx, rx) = MonitorQueue::pair(2);
         reg.add(slotted_record(tx));
         for v in [1, 2, 3] {
@@ -1989,7 +2133,7 @@ mod tests {
     #[test]
     fn an_alternating_stream_into_a_stalled_consumer_stays_bounded() {
         use epics_base_rs::error::eca::ECA_GETFAIL;
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (tx, rx) = MonitorQueue::pair(2);
         reg.add(slotted_record(tx));
         for v in 0..=1000 {
@@ -2014,7 +2158,7 @@ mod tests {
     /// not replaced by the values that follow it.
     #[test]
     fn a_disconnect_while_coalescing_follows_the_values_before_it() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (tx, rx) = MonitorQueue::pair(2);
         reg.add(slotted_record(tx));
         for v in [1, 2, 3] {
@@ -2042,7 +2186,7 @@ mod tests {
     /// place of the value held while coalescing.
     #[test]
     fn a_servers_disconn_status_leaves_the_queue_as_it_is() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (tx, rx) = MonitorQueue::pair(1);
         reg.add(slotted_record(tx));
         reg.on_monitor_error(1, ECA_DISCONN);
@@ -2062,7 +2206,7 @@ mod tests {
     /// disconnects, and the latest value follows the one kept.
     #[test]
     fn outages_while_coalescing_keep_one_disconnect() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (tx, rx) = MonitorQueue::pair(2);
         reg.add(slotted_record(tx));
         for v in [1, 2, 3] {
@@ -2090,7 +2234,7 @@ mod tests {
     /// the value the pause holds after it.
     #[test]
     fn outages_while_paused_keep_one_disconnect() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (tx, rx) = MonitorQueue::pair(4);
         reg.add(slotted_record(tx));
         rx.set_paused(true);
@@ -2107,7 +2251,7 @@ mod tests {
     fn a_stalled_queue_holds_at_most_capacity_plus_three() {
         use epics_base_rs::error::eca::ECA_GETFAIL;
         const CAPACITY: usize = 3;
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (tx, rx) = MonitorQueue::pair(CAPACITY);
         reg.add(slotted_record(tx));
         let mut seed = 0x2545_f491_u32;
@@ -2138,7 +2282,7 @@ mod tests {
     /// one before.
     #[test]
     fn the_first_update_after_an_outage_passes_the_deadband() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (tx, rx) = MonitorQueue::pair(4);
         reg.add(deadband_record(1, Consumer::Handle(tx), 5.0));
         post_long(&mut reg, 10);
@@ -2170,7 +2314,7 @@ mod tests {
     fn the_first_update_after_an_error_passes_the_deadband() {
         use epics_base_rs::error::eca::ECA_NORDACCESS;
         const UNDECODABLE: u16 = 99;
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (tx, rx) = MonitorQueue::pair(8);
         reg.add(deadband_record(1, Consumer::Handle(tx), 5.0));
         post_long(&mut reg, 10);
@@ -2321,7 +2465,7 @@ mod tests {
     /// DISCONN alone.
     #[test]
     fn mark_disconnected_on_an_empty_queue_delivers_it_alone() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (tx, rx) = MonitorQueue::pair(4);
         reg.add(slotted_record(tx));
 
@@ -2339,7 +2483,7 @@ mod tests {
     #[epics_macros_rs::epics_test]
     async fn an_error_takes_the_place_of_the_overflow_value() {
         use epics_base_rs::error::eca::ECA_GETFAIL;
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (tx, rx) = MonitorQueue::pair(2);
         reg.add(slotted_record(tx));
         for v in [1, 2, 3] {
@@ -2375,7 +2519,7 @@ mod tests {
     fn an_error_within_capacity_stays_ahead_of_later_values() {
         use epics_base_rs::error::eca::ECA_GETFAIL;
 
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (tx, rx) = MonitorQueue::pair(2);
         reg.add(slotted_record(tx));
 
@@ -2537,7 +2681,7 @@ mod tests {
     #[test]
     fn a_closed_consumer_is_gone_on_every_route() {
         for paused in [false, true] {
-            let mut reg = SubscriptionRegistry::new();
+            let mut reg = SubscriptionRegistry::new(Begun::default());
             let (tx, rx) = MonitorQueue::pair(2);
             rx.set_paused(paused);
             reg.add(slotted_record(tx));
@@ -2675,7 +2819,7 @@ mod tests {
     /// to its first-connect value (the established reconnect behaviour).
     #[test]
     fn auto_derived_type_stable_without_native_change() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (rec, _cb_rx) = record(1, 100, derived(None));
         reg.add(rec);
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -2753,7 +2897,7 @@ mod tests {
     /// order.
     #[test]
     fn callbacks_run_in_wire_order_across_subscriptions() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let log = CallLog::default();
         let (a, _) = callback_record(1, &log);
         let (b, _) = callback_record(2, &log);
@@ -2774,7 +2918,7 @@ mod tests {
     /// is never called again, a disconnect included.
     #[test]
     fn a_gone_callback_is_never_called() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let log = CallLog::default();
         let (rec, gone) = callback_record(1, &log);
         reg.add(rec);
@@ -2795,7 +2939,7 @@ mod tests {
     /// is not called again, and its next update cancels it.
     #[test]
     fn a_panicking_callback_is_gone() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let calls = Arc::new(AtomicU32::new(0));
         let gone = Arc::new(AtomicBool::new(false));
         let counted = calls.clone();
@@ -2840,7 +2984,7 @@ mod tests {
         let (open, gate) = std::sync::mpsc::channel::<()>();
         let log = Arc::new(StdMutex::new(Vec::new()));
         let calls = log.clone();
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let (conn_tx, mut conn_rx) = ConnEvents::new(16, 256, lane.clone());
         reg.add(long_record(
             1,
@@ -2933,7 +3077,7 @@ mod tests {
         let log = Arc::new(StdMutex::new(Vec::new()));
         let calls = log.clone();
         let mut first = true;
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         reg.add(long_record(
             1,
             Consumer::callback(
@@ -3276,7 +3420,7 @@ mod tests {
     /// `disconnectAllIO` calls the subscription's exception path.
     #[test]
     fn disconnect_calls_the_callback_with_disconnected() {
-        let mut reg = SubscriptionRegistry::new();
+        let mut reg = SubscriptionRegistry::new(Begun::default());
         let log = CallLog::default();
         let (rec, _gone) = callback_record(1, &log);
         reg.add(rec);

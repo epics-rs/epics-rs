@@ -11,8 +11,8 @@
 //! A request is made on the caller's thread, which holds no lock a callback
 //! takes. An in-process channel's runs to its end there, as `dbContext`
 //! makes it: the channel is connected inside [`PvVar::create`], and a get's
-//! callback, or a put callback's when the record's processing ends there,
-//! runs before the call returns. A network channel's is on its circuit when
+//! callback runs before the call returns, as a put's may where the record's
+//! processing ends there. A network channel's is on its circuit when
 //! the call returns: past the circuit's send backlog the caller waits until
 //! that circuit drains or is lost, and no other circuit's requests wait
 //! with it (`ca_client_context.cpp:798-820`); `seqStop` ends no wait, as in

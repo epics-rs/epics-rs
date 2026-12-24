@@ -291,10 +291,10 @@ async fn an_in_process_channel_is_connected_when_created() {
 
 /// An in-process request runs on the caller's thread, as `dbContext`'s
 /// does: a put has processed the record (`dbPutField`) when it returns, and
-/// the callback of a get, or of a put whose processing ends at once, has
-/// run.
+/// the callback of a get has run. A put's callback comes from callback band
+/// Low (`dbNotifyCompletion`).
 #[epics_macros_rs::epics_test]
-async fn an_in_process_request_completes_in_the_caller() {
+async fn an_in_process_request_is_made_in_the_caller() {
     if own_process::rerun_on_loopback() {
         return;
     }
@@ -340,17 +340,17 @@ async fn an_in_process_request_completes_in_the_caller() {
                 ),
                 PvStat::Ok
             );
+            assert_eq!(db.get_pv("SEQ:AO").unwrap(), EpicsValue::Double(-1.0));
             assert_eq!(
-                events.rx.try_recv().ok(),
-                Some(Ev::Done {
+                events.next("the put's callback").await,
+                Ev::Done {
                     pv: "drvh",
                     evt: PvEventType::Put,
                     count: 1,
                     value: None,
                     message: NORMAL.into(),
-                })
+                }
             );
-            assert_eq!(db.get_pv("SEQ:AO").unwrap(), EpicsValue::Double(-1.0));
         },
     )
     .await;

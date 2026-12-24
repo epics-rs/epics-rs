@@ -1516,7 +1516,7 @@ enum NotifyInstall {
     /// Not Passive: completed without a process (`dbNotify.c:248-250`).
     Settled,
     /// Armed and processed.
-    Armed(std::sync::Arc<NotifyWaitSet>),
+    Armed,
 }
 
 #[cfg(test)]
@@ -1526,7 +1526,7 @@ impl NotifyInstall {
     }
 
     fn is_armed(&self) -> bool {
-        matches!(self, NotifyInstall::Armed(_))
+        matches!(self, NotifyInstall::Armed)
     }
 }
 
@@ -1728,7 +1728,7 @@ impl NotifyClaim<'_> {
             .take()
             .expect("a claim is completed exactly once, by value");
         self.release(&set);
-        set.leave();
+        set.leave_unprocessed();
     }
 
     /// Give the slot up and the record on — C `restartCheck` where a request
@@ -4349,17 +4349,11 @@ impl PvDatabase {
             )?;
             (installed, callback)
         };
-        // The wait-set fires the oneshot only after the whole FLNK/OUT chain
-        // (sync + async) settles. Already-completed ==> fully synchronous ==>
-        // report immediate success. Queued or still pending ==> hand the
-        // receiver back to await the deferred completion.
-        match installed {
-            NotifyInstall::Settled => Ok(crate::server::record::ProcessCompletion::Sync),
-            NotifyInstall::Armed(notify) if notify.completed() => {
-                Ok(crate::server::record::ProcessCompletion::Sync)
-            }
-            _ => Ok(crate::server::record::ProcessCompletion::Async(callback)),
-        }
+        let owed = match installed {
+            NotifyInstall::Settled => None,
+            _ => Some(callback),
+        };
+        Ok(crate::server::record::ProcessCompletion::from_signal(owed))
     }
 
     /// C `dbPutField`'s put-driven process decision (`dbAccess.c:1264-1277`).
@@ -4502,7 +4496,7 @@ impl PvDatabase {
                 // C `processRequest` on restart: no put, no process
                 // (`dbNotify.c:263-270`).
                 DeferredNotify::Wait { notify } => {
-                    notify.leave();
+                    notify.leave_unprocessed();
                     (rec, true, None)
                 }
                 // C `processGetRequest` on restart: `processNotifyCommon`
@@ -4512,7 +4506,7 @@ impl PvDatabase {
                 // takes the already-locked entry.
                 DeferredNotify::Process { notify } | DeferredNotify::ProcessGet { notify, .. } => {
                     if rec.read().common.scan != ScanType::Passive {
-                        notify.leave();
+                        notify.leave_unprocessed();
                         (rec, true, None)
                     } else {
                         let _ = self.install_notify_and_process_already_locked(
@@ -4545,9 +4539,6 @@ impl PvDatabase {
     /// across the `precord->ppn` assignment and the `dbProcess` it arms
     /// (`:257-262`). Being an `_already_locked` body this contains no `.await`,
     /// so the gate cannot be held across a suspension.
-    ///
-    /// Returns the wait-set so the caller can ask whether the chain settled
-    /// synchronously.
     fn install_notify_and_process_already_locked(
         &self,
         held: &GatedRecord,
@@ -4557,7 +4548,7 @@ impl PvDatabase {
         // The gated cell, not the caller's name: C addresses a notify by
         // `dbCommon *`, so an alias is the same record (`dbNotify.c:492-499`
         // and the park test at `:225-232` compare record pointers).
-        let notify = {
+        {
             let mut guard = held.rec.write();
             if arrival.defers(&guard) {
                 guard.queue_notify_put(crate::server::record::DeferredNotify::Process { notify });
@@ -4571,17 +4562,15 @@ impl PvDatabase {
             // Through the one install owner. Assigning the slot here instead
             // would drop the prior client's Sender, and its receiver then wakes
             // with the RecvError the CA dispatcher reads as success.
-            let notify = match guard.install_or_queue_notify(notify) {
-                Some(notify) => notify,
-                None => return Ok(NotifyInstall::Queued),
-            };
+            if guard.install_or_queue_notify(notify).is_none() {
+                return Ok(NotifyInstall::Queued);
+            }
             arrival.raise_putf(&mut guard.common);
-            notify
-        };
+        }
         let mut visited = crate::server::database::ProcStack::new();
         self.process_record_with_links_already_locked(&held.name, &mut visited)
             .or_else(CaError::unless_process_status)?;
-        Ok(NotifyInstall::Armed(notify))
+        Ok(NotifyInstall::Armed)
     }
 
     /// Claim `held`'s put-notify slot for this put, in the SAME
@@ -5604,11 +5593,9 @@ impl PvDatabase {
     /// A put's answer once the process it drove has run.
     ///
     /// A put-callback answers when its wait-set drains — the whole FLNK/OUT
-    /// chain, an async target it merely started included: `completed()` says
-    /// the chain settled in this call, otherwise the receiver fires from the
-    /// last member's `leave`. It never reads the process status (`dbNotify`). A
-    /// plain put returns that status, `dbPutField`'s `dbProcess` (`dbAccess.c:
-    /// 1279`).
+    /// chain, an async target it merely started included. It never reads the
+    /// process status (`dbNotify`). A plain put returns that status,
+    /// `dbPutField`'s `dbProcess` (`dbAccess.c:1279`).
     fn put_answer(
         &self,
         parked: Option<Parked>,
@@ -5627,12 +5614,9 @@ impl PvDatabase {
         &self,
         (notify, completion_rx): Parked,
     ) -> crate::server::record::ProcessCompletion {
-        use crate::server::record::ProcessCompletion;
-        if notify.completed() {
-            ProcessCompletion::Sync
-        } else {
-            ProcessCompletion::from_signal(completion_rx.map(|rx| PutCallback::new(rx, &notify)))
-        }
+        crate::server::record::ProcessCompletion::from_signal(
+            completion_rx.map(|rx| PutCallback::new(rx, &notify)),
+        )
     }
 }
 

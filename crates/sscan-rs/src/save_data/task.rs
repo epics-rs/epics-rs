@@ -2095,32 +2095,45 @@ impl Task {
 
     /// Take the settings `scan`'s record holds as its monitors would tell them.
     /// A link of the name it had is left: it was up, or no scan had started.
+    /// Without a name it is none, whatever status was told before.
     fn read_settings(&mut self, scan: usize) {
         let (c, s) = (&self.chans[scan], &self.scans[scan]);
         type Link<'a> = (
             [&'a Option<Chan>; 2],
-            &'a PvString,
+            (i16, &'a PvString),
             usize,
             fn(usize, usize, i16) -> Msg,
         );
         let mut links: Vec<Link> = Vec::new();
         for (i, p) in s.pos.iter().enumerate() {
-            links.push(([&c.pxnv[i], &c.pxpv[i]], &p.pxpv, i, |scan, i, val| {
-                Msg::Pxnv { scan, i, val }
-            }));
-            links.push(([&c.rxnv[i], &c.rxpv[i]], &p.rxpv, i, |scan, i, val| {
-                Msg::Rxnv { scan, i, val }
-            }));
+            links.push((
+                [&c.pxnv[i], &c.pxpv[i]],
+                (p.pxnv, &p.pxpv),
+                i,
+                |scan, i, val| Msg::Pxnv { scan, i, val },
+            ));
+            links.push((
+                [&c.rxnv[i], &c.rxpv[i]],
+                (p.rxnv, &p.rxpv),
+                i,
+                |scan, i, val| Msg::Rxnv { scan, i, val },
+            ));
         }
         for (i, d) in s.det.iter().enumerate() {
-            links.push(([&c.dxnv[i], &c.dxpv[i]], &d.dxpv, i, |scan, i, val| {
-                Msg::Dxnv { scan, i, val }
-            }));
+            links.push((
+                [&c.dxnv[i], &c.dxpv[i]],
+                (d.dxnv, &d.dxpv),
+                i,
+                |scan, i, val| Msg::Dxnv { scan, i, val },
+            ));
         }
         for (i, t) in s.trg.iter().enumerate() {
-            links.push(([&c.txnv[i], &c.txpv[i]], &t.txpv, i, |scan, i, val| {
-                Msg::Txnv { scan, i, val }
-            }));
+            links.push((
+                [&c.txnv[i], &c.txpv[i]],
+                (t.txnv, &t.txpv),
+                i,
+                |scan, i, val| Msg::Txnv { scan, i, val },
+            ));
         }
         let mut reqs = vec![(&c.npts, DBR_LONG)];
         reqs.extend(c.pxsm.iter().map(|ch| (ch, DBR_STRING)));
@@ -2150,10 +2163,12 @@ impl Task {
                 told.push(Msg::Txcd { scan, i, val });
             }
         }
-        for (_, held, i, msg) in links {
+        for (_, (status, name), i, msg) in links {
             if let (Some(nv), Some(pv)) = (next(), next()) {
-                if bounded(value_string(&pv), PVNAME_STRINGSZ) != *held {
-                    told.push(msg(scan, i, nv.to_f64().unwrap_or(0.0) as i16));
+                let nv = nv.to_f64().unwrap_or(0.0) as i16;
+                let pv = bounded(value_string(&pv), PVNAME_STRINGSZ);
+                if pv != *name || pv.is_empty() && nv != status {
+                    told.push(msg(scan, i, nv));
                 }
             }
         }
@@ -5428,6 +5443,43 @@ mod tests {
                     Msg::Npts { scan: 1, val: 8 }
                 ]
             ));
+        })
+        .await;
+    }
+
+    /// A link whose name was cleared in a break is no link of the next run,
+    /// though its status told before the break is taken with the name of now.
+    #[epics_base_rs::epics_test]
+    async fn a_link_cleared_in_a_break_is_none() {
+        on_task_thread(|t| {
+            let served = |t: &Task, name| Some(t.ca.search(name).expect("served here"));
+            let (status, name) = (served(t, "D"), served(t, "N"));
+            t.ca.put(status.as_ref(), EpicsValue::Double(mda::XXNV_NOPV.into()));
+            t.ca.put(name.as_ref(), EpicsValue::String("".into()));
+            let c = &mut t.chans[1];
+            (c.pxnv[0], c.pxpv[0]) = (status.clone(), name.clone());
+            (c.rxnv[0], c.rxpv[0]) = (status.clone(), name.clone());
+            (c.dxnv[0], c.dxpv[0]) = (status.clone(), name.clone());
+            (c.txnv[0], c.txpv[0]) = (status, name);
+            c.stale = true;
+            let (scan, i, val) = (1, 0, XXNV_OK);
+            t.ahead.extend([
+                Msg::Pxnv { scan, i, val },
+                Msg::Rxnv { scan, i, val },
+                Msg::Dxnv { scan, i, val },
+                Msg::Txnv { scan, i, val },
+            ]);
+            let start = Data {
+                scan,
+                val: 0,
+                stamp: t.chans[1].run,
+                breaks: 0,
+            };
+            t.ahead.push_back(Msg::Steps(start, &[0]));
+            assert!(t.refresh(1));
+            let s = &t.scans[1];
+            let held = [s.pos[0].pxnv, s.pos[0].rxnv, s.det[0].dxnv, s.trg[0].txnv];
+            assert_eq!(held, [mda::XXNV_NOPV; 4]);
         })
         .await;
     }

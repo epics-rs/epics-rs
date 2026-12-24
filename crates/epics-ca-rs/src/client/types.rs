@@ -3625,6 +3625,7 @@ impl TransportEvent {
             | Self::CircuitResponsive { applied, .. } => applied,
             Self::AccessRightsChanged(update) => &mut update.applied,
             Self::ChannelCreated(created) => &mut created.applied,
+            Self::ChannelRefused(refused) => &mut refused.applied,
             _ => return,
         };
         std::mem::replace(applied, applying().0).done();
@@ -3678,6 +3679,19 @@ pub(crate) struct ChannelCreated {
     pub(crate) applied: Applied,
 }
 
+/// Boxed in its event, as [`ChannelCreated`].
+pub(crate) struct ChannelRefused {
+    pub(crate) cid: u32,
+    /// As [`ChannelCreated::sid`].
+    pub(crate) sid: Option<u32>,
+    pub(crate) data_type: u16,
+    pub(crate) server_addr: SocketAddr,
+    pub(crate) priority: u8,
+    /// The circuit whose server allocated `sid`.
+    pub(crate) circuit: Arc<CircuitIo>,
+    pub(crate) applied: Applied,
+}
+
 /// Boxed in its event: inline, its `circuit` cost each monitor update
 /// in the coordinator loop about 23 instructions of event re-packing.
 pub(crate) struct AccessRightsUpdate {
@@ -3698,16 +3712,7 @@ pub(crate) enum TransportEvent {
     ChannelCreated(Box<ChannelCreated>),
     /// A CREATE_CH_RESP whose native type is no DBF type: the channel is
     /// not created, though the server allocated `sid` for it.
-    ChannelRefused {
-        cid: u32,
-        /// As [`ChannelCreated::sid`].
-        sid: Option<u32>,
-        data_type: u16,
-        server_addr: SocketAddr,
-        priority: u8,
-        /// The circuit whose server allocated `sid`.
-        circuit: Arc<CircuitIo>,
-    },
+    ChannelRefused(Box<ChannelRefused>),
     SubscriptionGone {
         subid: u32,
     },

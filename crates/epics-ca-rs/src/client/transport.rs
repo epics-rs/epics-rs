@@ -963,14 +963,15 @@ fn connect_event(
             writer: writer.clone(),
             applied,
         })),
-        Err(_) => TransportEvent::ChannelRefused {
+        Err(_) => TransportEvent::ChannelRefused(Box::new(super::types::ChannelRefused {
             cid,
             sid,
             data_type,
             server_addr,
             priority,
             circuit: writer.io.clone(),
-        },
+            applied,
+        })),
     }
 }
 
@@ -10842,14 +10843,15 @@ mod reply_fence_tests {
 
     /// So does a run of CREATE_CHAN replies, as a reconnect gets one per
     /// channel: libca runs each channel's connection callback before it reads
-    /// on (`cac::createChannelRespAction`).
+    /// on (`cac::createChannelRespAction`). A refused reply ends no wait.
     #[tokio::test(start_paused = true)]
     async fn a_run_of_connects_waits_once_for_its_application() {
+        const NO_DBF_TYPE: u16 = 0xffff;
         let (mut c, mut event_rx) = circuit();
         c.io.set_server_minor(crate::protocol::CA_MINOR_VERSION);
-        let created = |cid: u32| {
+        let reply = |cid: u32, data_type: u16| {
             let mut hdr = CaHeader::new(CA_PROTO_CREATE_CHAN);
-            hdr.data_type = epics_base_rs::types::DBR_DOUBLE;
+            hdr.data_type = data_type;
             hdr.count = 1;
             hdr.cid = cid;
             hdr.available = cid + 70;
@@ -10858,29 +10860,37 @@ mod reply_fence_tests {
         send(
             &mut c.client,
             &[
-                created(1),
-                created(2),
+                reply(1, epics_base_rs::types::DBR_DOUBLE),
+                reply(2, epics_base_rs::types::DBR_DOUBLE),
+                reply(3, NO_DBF_TYPE),
                 frame(CA_PROTO_EVENT_ADD, SUBID, Some(1.5)),
             ],
         )
         .await;
         let mut run = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..3 {
             match tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv()).await {
-                Ok(Some(TransportEvent::ChannelCreated(created))) => run.push(created),
-                Ok(_) => panic!("only the run is handed on"),
+                Ok(Some(event)) => run.push(event),
+                Ok(None) => panic!("the circuit stays open"),
                 Err(_) => panic!("the run is handed on before any of it is applied"),
             }
         }
-        for created in run {
+        assert!(matches!(
+            run[..],
+            [
+                TransportEvent::ChannelCreated(_),
+                TransportEvent::ChannelCreated(_),
+                TransportEvent::ChannelRefused(_),
+            ]
+        ));
+        for (nth, mut event) in run.into_iter().enumerate() {
             // absence-window: paused clock; it ends only once read_loop is parked, so an update it delivers before the run is applied is in.
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             assert!(
                 c.sub.rx.take_deliverable().is_none(),
-                "the update waits for channel {} to be connected",
-                created.cid
+                "the update waits for reply {nth} of the run to be applied"
             );
-            created.applied.done();
+            event.apply();
         }
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         c.io.insert_write(IOID, 0x2A, reply_tx);

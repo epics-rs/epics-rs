@@ -5172,7 +5172,8 @@ async fn run_coordinator(
                     // only the refused channel is cleared here, and it
                     // searches again on the search engine's disconnect
                     // governor tick.
-                    TransportEvent::ChannelRefused { cid, sid, data_type, server_addr, priority, circuit } => {
+                    TransportEvent::ChannelRefused(refused) => {
+                        let types::ChannelRefused { cid, sid, data_type, server_addr, priority, circuit, applied } = *refused;
                         let answers = channels
                             .get(&cid)
                             .is_some_and(|ch| ch.link.awaits_reply_on(&circuit));
@@ -5199,6 +5200,7 @@ async fn run_coordinator(
                             });
                             released = link_sets.left(cid);
                         }
+                        applied.done();
                     }
                     TransportEvent::SubscriptionGone { subid } => {
                         cancel_subscription(subid, &mut subscriptions, &channels, &link_sets, &transport_tx);
@@ -11230,14 +11232,17 @@ mod review_race_tests {
         r.event_tx.send(queued(&b)).unwrap();
         r.event_tx.send(create_ch_fail(&a)).unwrap();
         r.event_tx
-            .send(TransportEvent::ChannelRefused {
-                cid: 1,
-                sid: Some(5),
-                data_type: 0xffff,
-                server_addr: addr(),
-                priority: 0,
-                circuit: a.clone(),
-            })
+            .send(TransportEvent::ChannelRefused(Box::new(
+                types::ChannelRefused {
+                    cid: 1,
+                    sid: Some(5),
+                    data_type: 0xffff,
+                    server_addr: addr(),
+                    priority: 0,
+                    circuit: a.clone(),
+                    applied: types::applying().0,
+                },
+            )))
             .unwrap();
         r.event_tx.send(created(&a, 5)).unwrap();
         r.settle().await;
@@ -11772,14 +11777,17 @@ mod review_race_tests {
                     })
                     .unwrap();
                 r.event_tx
-                    .send(TransportEvent::ChannelRefused {
-                        cid: 2,
-                        sid: Some(102),
-                        data_type: 99,
-                        server_addr: addr(),
-                        priority: 0,
-                        circuit: io.clone(),
-                    })
+                    .send(TransportEvent::ChannelRefused(Box::new(
+                        types::ChannelRefused {
+                            cid: 2,
+                            sid: Some(102),
+                            data_type: 99,
+                            server_addr: addr(),
+                            priority: 0,
+                            circuit: io.clone(),
+                            applied: types::applying().0,
+                        },
+                    )))
                     .unwrap();
             })
             .await,

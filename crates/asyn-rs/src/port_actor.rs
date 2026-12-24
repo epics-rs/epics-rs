@@ -10,6 +10,7 @@
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
@@ -25,9 +26,10 @@ use crate::interpose::EomReason;
 use crate::interrupt::InterruptValue;
 use crate::param::ParamValue;
 use crate::port::{AfterCall, PortDriver, QueueGate, QueuePriority};
+use crate::port_handle::{Serving, served_port};
 use crate::request::{
     AnswerHold, CancelToken, CellQueue, Claim, InCallback, OctetRead, PortCalls, RequestCell,
-    RequestOp, RequestResult, ScopeGuard, SectionScope,
+    RequestOp, RequestResult, SectionScope,
 };
 use crate::user::{AsynUser, ConnectCheck};
 
@@ -51,7 +53,7 @@ static ACTOR_IDS: AtomicU64 = AtomicU64::new(0);
 /// The actor publishes its own id on its thread for as long as it runs (see
 /// [`ActorScope`]); [`current_actor`] reads it back.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct ActorId(u64);
+pub(crate) struct ActorId(NonZeroU64);
 
 impl ActorId {
     /// Mint a fresh identity, distinct from every other actor's.
@@ -61,7 +63,7 @@ impl ActorId {
     /// on any thread — which is the truth: no thread is that port's actor, so
     /// no caller can be it.
     pub(crate) fn new() -> Self {
-        Self(ACTOR_IDS.fetch_add(1, AtomicOrdering::Relaxed))
+        Self(NonZeroU64::MIN.saturating_add(ACTOR_IDS.fetch_add(1, AtomicOrdering::Relaxed)))
     }
 }
 
@@ -259,14 +261,14 @@ thread_local! {
 /// path (return, panic).
 struct ActorScope {
     outer: Option<ActorId>,
-    _own: ScopeGuard,
+    _serving: Serving,
 }
 
 impl ActorScope {
     fn enter(id: ActorId) -> Self {
         Self {
             outer: CURRENT_ACTOR.with(|cur| cur.replace(Some(id))),
-            _own: SectionScope::unique().enter(),
+            _serving: Serving::enter(id),
         }
     }
 }
@@ -769,9 +771,11 @@ pub(crate) struct ActorMessage {
     /// Where the message sorts ahead of `seq`. Set only by
     /// [`PortActor::enqueue_message`], which knows the port.
     rank: Rank,
-    /// The scope the caller was in: a held section runs it only if it is
-    /// the section's own.
+    /// The scope the caller was in, and the port whose work it does, if any:
+    /// what a held section admits a request by
+    /// ([`PortActor::section_admits`]).
     scope: SectionScope,
+    serves: Option<ActorId>,
 }
 
 /// Whom a request answers.
@@ -804,14 +808,9 @@ impl ActorMessage {
         user: AsynUser,
         cancel: CancelToken,
         reply: oneshot::Sender<AsynResult<Claimed>>,
+        scope: SectionScope,
     ) -> Self {
-        Self::answering(
-            op,
-            user,
-            Some(cancel),
-            Reply::Lend(reply),
-            SectionScope::current(),
-        )
+        Self::answering(op, user, Some(cancel), Reply::Lend(reply), scope)
     }
 
     /// A request nobody waits on, from `scope`: nothing can cancel it or
@@ -838,6 +837,7 @@ impl ActorMessage {
             priority,
             rank: Rank::Arrival,
             scope,
+            serves: served_port(),
         }
     }
 
@@ -858,8 +858,9 @@ impl ActorMessage {
             priority: request.priority,
             rank: Rank::Arrival,
             // Device support queues a cell from its own thread, never a
-            // section's.
+            // section's, and no port's thread waits for one.
             scope: SectionScope::default(),
+            serves: None,
             op: RequestOp::Cell(cell),
         }
     }
@@ -1437,10 +1438,11 @@ mod queue {
         /// None does; the empty buffer the next hold keeps its requests in.
         Free(Vec<ActorMessage>),
         /// `holds` sections of `scope` hold theirs, each until its
-        /// [`crate::request::SectionCallbacks::is_end`] request. Only
-        /// `scope`'s requests run meanwhile, so a further hold is `scope`'s
-        /// too; the rest ([`super::PortActor::runs_while_a_section_holds`])
-        /// wait in `back`, in the heap again at the last end.
+        /// [`crate::request::SectionCallbacks::is_end`] request. Of the
+        /// port's own threads only `scope`'s get in meanwhile
+        /// ([`super::PortActor::section_admits`]), so a further hold is
+        /// `scope`'s too; the rest wait in `back`, in the heap again at the
+        /// last end.
         Held {
             scope: SectionScope,
             holds: u32,
@@ -2742,15 +2744,26 @@ impl PortActor {
             && self.rx.is_empty()
             && self.cells.is_empty()
             && base.connect_retry_at.is_none_or(|at| at > Instant::now())
-            && self.section_admits(scope, op)
+            && self.section_admits(scope, served_port, op)
     }
 
-    /// Whether a section holding the port's callbacks lets `scope`'s `op` run.
+    /// Whether a section holding the port's callbacks lets `scope`'s `op`
+    /// run: the section's own, and one of a thread that does another port's
+    /// work, as the section's callbacks may wait for that port.
     // `take_idle`'s fast path: left to LLVM it is called, 11 instructions a request.
     #[inline(always)]
-    fn section_admits(&self, scope: SectionScope, op: &RequestOp) -> bool {
+    fn section_admits(
+        &self,
+        scope: SectionScope,
+        serves: impl FnOnce() -> Option<ActorId>,
+        op: &RequestOp,
+    ) -> bool {
         match self.queue.holder() {
-            Some(holder) => scope == holder || Self::runs_while_a_section_holds(op),
+            Some(holder) => {
+                scope == holder
+                    || serves().is_some_and(|port| port != self.id)
+                    || Self::runs_while_a_section_holds(op)
+            }
             None => true,
         }
     }
@@ -2859,7 +2872,7 @@ impl PortActor {
         if msg.is_gone() {
             return Scan::Settle(Settle::Gone);
         }
-        if !self.section_admits(msg.scope, &msg.op) {
+        if !self.section_admits(msg.scope, || msg.serves, &msg.op) {
             return Scan::Settle(Settle::Back);
         }
 
@@ -4426,6 +4439,12 @@ mod tests {
         actor.queue.hold(section);
         assert!(!actor.runs_next(&op, here), "past another's section");
         assert!(actor.runs_next(&op, section));
+        {
+            let _serving = Serving::enter(actor.id);
+            assert!(!actor.runs_next(&op, here), "nor for the port's own work");
+            let _serving = Serving::enter(ActorId::new());
+            assert!(actor.runs_next(&op, here), "but for another port's");
+        }
         actor.queue.end_hold();
 
         actor.driver.base_mut().flags.can_block = true;
@@ -5310,6 +5329,7 @@ mod tests {
                 priority: QueuePriority::Medium,
                 rank: Rank::Band(QueuePriority::Medium),
                 scope: SectionScope::default(),
+                serves: None,
             }
         };
         let mut heap = BinaryHeap::new();
@@ -5580,6 +5600,7 @@ mod tests {
                 priority,
                 rank: Rank::Band(priority),
                 scope: SectionScope::default(),
+                serves: None,
             }
         };
         let mut heap = BinaryHeap::new();

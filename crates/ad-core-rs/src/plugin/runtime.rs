@@ -4303,6 +4303,7 @@ pub fn create_plugin_runtime_with_output<P: NDPluginProcess>(
         std_array_data_param,
         port_handle.clone(),
     ));
+    let port = port_handle.clone();
     let shared = Arc::new(parking_lot::Mutex::new(SharedProcessorInner {
         delivery,
         attributes: PluginAttributes::new(Arc::clone(own_pool.owner())),
@@ -4334,7 +4335,7 @@ pub fn create_plugin_runtime_with_output<P: NDPluginProcess>(
         StackSizeClass::Medium,
     )
     .spawn_sized(threads.stack, move || {
-        let _own = SectionScope::unique().enter();
+        let _serving = port.serve();
         plugin_data_loop(
             shared,
             processor,
@@ -4532,13 +4533,17 @@ fn spawn_worker_pool<P: NDPluginProcess>(
     let queue = Arc::new(WorkQueue::new());
     let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel();
     let size = num_threads.max(1);
-    let plugin_threads = shared.lock().threads;
+    let (plugin_threads, port) = {
+        let shared = shared.lock();
+        (shared.threads, shared.port_handle.clone())
+    };
     let mut threads = Vec::with_capacity(size);
     for i in 0..size {
         let queue = Arc::clone(&queue);
         let shared = Arc::clone(&shared);
         let processor = Arc::clone(&processor);
         let done_tx = done_tx.clone();
+        let port = port.clone();
         // C names them `%s_Plugin_%d` from 1 (NDPluginDriver.cpp:997-998) and
         // gives them the driver's stack size and priority (`:1000`).
         let jh = MandatoryThread::new(
@@ -4547,7 +4552,7 @@ fn spawn_worker_pool<P: NDPluginProcess>(
             StackSizeClass::Medium,
         )
         .spawn_sized(plugin_threads.stack, move || {
-            let _own = SectionScope::unique().enter();
+            let _serving = port.serve();
             while let Some(item) = queue.pop() {
                 let mut back = GiveBack {
                     done: &done_tx,
@@ -7495,6 +7500,62 @@ mod tests {
             a_put_from_inside_a_frame_goes_on::<false>("PPBELOW", blocking, true);
             a_put_from_inside_a_frame_goes_on::<true>("PPBELOWL", blocking, true);
         }
+    }
+
+    /// A put to the blocking plugin below has a callback that reads the
+    /// source, while a frame of the source waits for that plugin. C delivers
+    /// under the source's lock (NDPluginDriver.cpp:332), so there both hang.
+    #[test]
+    fn a_callback_below_reads_the_source_during_its_frame() {
+        let (parks, running, go) = Parks::new();
+        let down = runs_per_frame::<false>("CROSSD", 1, NDArrayOutput::new(), move |_| {
+            parks.wait();
+        });
+        let mut output = NDArrayOutput::new();
+        output.add(down.array_sender().clone());
+        let (up, _jh) = create_plugin_runtime_with_output(
+            &asyn_rs::asyn_record::claim_port("CROSSU").unwrap(),
+            StampProcessor { stamp: 0, addr: 0 },
+            1_000_000,
+            4,
+            1,
+            output,
+            "",
+            test_wiring(),
+            DEFAULT_PLUGIN_THREADS,
+        );
+        enable_callbacks(&up);
+
+        let sort_size = down.plugin_params.sort_size;
+        let counter = up.ndarray_params.array_counter;
+        let source = up.port_runtime().port_handle().clone();
+        let port = down.port_runtime().port_handle().clone();
+        let (read_tx, read) = std::sync::mpsc::channel();
+        let _sub = port
+            .interrupts()
+            .register_sync_callback(
+                asyn_rs::interrupt::InterruptFilter {
+                    reason: Some(sort_size),
+                    ..Default::default()
+                },
+                move |_| {
+                    read_tx
+                        .send(source.read_int32_blocking(counter, 0))
+                        .unwrap()
+                },
+            )
+            .unwrap();
+
+        let sender = up.array_sender().clone();
+        let frame = thread::spawn(move || send_array(&sender, make_test_array(3)));
+        let ran = running.recv_timeout(fact_budget::FACT_BUDGET);
+        ran.expect("the frame below");
+        let put = thread::spawn(move || port.write_int32_blocking(sort_size, 0, 33));
+        let read = read.recv_timeout(fact_budget::FACT_BUDGET);
+        go.send(()).unwrap();
+        assert_eq!(read.expect("the read waits for the frame").unwrap(), 1);
+        put.join().unwrap().unwrap();
+        frame.join().unwrap();
     }
 
     /// `readFileBase` hands its array to the plugins below inside the write

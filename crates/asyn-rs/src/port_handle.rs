@@ -17,6 +17,7 @@ use epics_libcom_rs::runtime::time::deadline_from_now;
 
 use crate::param::ParamValue;
 use std::any::Any;
+use std::cell::Cell;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
@@ -33,7 +34,7 @@ use crate::port::{DrvUserInfo, DrvUserRequest, PortDriver};
 use crate::port_actor::{ActorId, ActorLink, ActorMessage, Claimed, Lend};
 use crate::request::{
     AnswerHold, CancelToken, DriverCall, PortCalls, PortLockCall, RequestOp, RequestResult,
-    SectionCallbacks, SectionScope,
+    ScopeGuard, SectionCallbacks, SectionScope,
 };
 use crate::trace::TraceManager;
 use crate::user::{AsynUser, QueueDeadline};
@@ -187,8 +188,42 @@ fn guard_reentrant(actor: ActorId, port_name: &str, what: &str) -> AsynResult<bo
 thread_local! {
     /// The ports whose driver this thread holds through a [`DriverHold`].
     static HELD: std::cell::RefCell<Vec<ActorId>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The port this thread is [`Serving`].
+    static SERVES: Cell<Option<ActorId>> = const { Cell::new(None) };
     /// The ports this thread is inside a [`ForbidBlocking`] scope for.
     static FORBIDDEN: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Marks this thread as one that does a port's work until it drops: the
+/// port's own thread, or one the port keeps for its frames
+/// ([`PortHandle::serve`]). No other port's section keeps its requests back,
+/// since that section's callbacks may be waiting for this port.
+#[must_use]
+pub struct Serving {
+    outer: Option<ActorId>,
+    _own: ScopeGuard,
+}
+
+impl Serving {
+    pub(crate) fn enter(port: ActorId) -> Self {
+        Self {
+            outer: SERVES.with(|serves| serves.replace(Some(port))),
+            _own: SectionScope::unique().enter(),
+        }
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        SERVES.with(|serves| serves.set(self.outer));
+    }
+}
+
+/// The port whose work this thread does: the one it holds, else the one it
+/// serves.
+pub(crate) fn served_port() -> Option<ActorId> {
+    HELD.with(|held| held.borrow().last().copied())
+        .or_else(|| SERVES.with(Cell::get))
 }
 
 /// The scope this thread's requests come from. One of its own while it holds
@@ -889,8 +924,8 @@ impl PortHandle {
             let ran = crate::port_actor::run_lent(&self.lend, Claimed::in_place(op, user));
             return Ok((holding, ran.map_err(through)));
         }
-        self.may_wait(what)?;
-        if self.lend.take_idle(&op, SectionScope::current()) {
+        let scope = scope_of_caller(self.may_wait(what)?);
+        if self.lend.take_idle(&op, scope) {
             let holding = Holding::enter(&self.lend, self.actor);
             let ran = crate::port_actor::run_lent(&self.lend, Claimed::in_place(op, user));
             return Ok((holding, ran.map_err(through)));
@@ -898,13 +933,25 @@ impl PortHandle {
         let cancel = CancelToken::new();
         let queue_timeout = user.queue_timeout;
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.send(ActorMessage::lending(op, user, cancel.clone(), reply_tx))?;
+        self.send(ActorMessage::lending(
+            op,
+            user,
+            cancel.clone(),
+            reply_tx,
+            scope,
+        ))?;
         let claimed = block_on_prebounded_reply(self.await_reply(reply_rx, cancel, queue_timeout))
             .map_err(through)?;
         self.lend.take();
         let holding = Holding::enter(&self.lend, self.actor);
         let ran = crate::port_actor::run_lent(&self.lend, claimed);
         Ok((holding, ran.map_err(through)))
+    }
+
+    /// Mark this thread as one that does the port's work, as a plugin's data
+    /// loop does.
+    pub fn serve(&self) -> Serving {
+        Serving::enter(self.actor)
     }
 
     /// This thread's hold of the port: a request that does nothing, lent.
@@ -5898,6 +5945,71 @@ mod tests {
         section.end().unwrap();
         let read = read.wait_blocking(Duration::from_secs(5)).unwrap();
         assert_eq!(read.int_val, Some(91));
+    }
+
+    /// The section's callbacks may wait for another port, so whatever does
+    /// that port's work gets in: its own thread, one it keeps, one that holds
+    /// it. A thread of the section's own port, or of none, waits.
+    #[test]
+    fn a_section_admits_what_does_another_ports_work() {
+        let (handle, _posts, _sub) = gated_handle();
+        let other = make_handle(TestDriver::new());
+        let mut gate = handle.callbacks_gate();
+        let section = gate
+            .open(0, None, vec![set_val(0, 70)], SectionScope::default())
+            .unwrap();
+
+        let asks = |of: &PortHandle| of.try_submit(RequestOp::Int32Read, AsynUser::new(0));
+        let outside = asks(&handle).unwrap();
+        let own = {
+            let _serving = handle.serve();
+            asks(&handle).unwrap()
+        };
+
+        let (tx, answers) = std::sync::mpsc::channel();
+        let reads = || {
+            let (tx, handle) = (tx.clone(), handle.clone());
+            move || tx.send(handle.read_int32_blocking(0, 0)).unwrap()
+        };
+        let (serves, read) = (other.clone(), reads());
+        std::thread::spawn(move || {
+            let _serving = serves.serve();
+            read();
+        });
+        let (holds, read) = (other.clone(), reads());
+        std::thread::spawn(move || holds.lent_driver_blocking(|_| read()).unwrap());
+        let read = reads();
+        other
+            .submit_unanswered(
+                RequestOp::WithDriver(DriverCall::new(move |_| read())),
+                AsynUser::new(0),
+            )
+            .unwrap();
+        let (serves, lends) = (other.clone(), handle.clone());
+        let lent = tx.clone();
+        std::thread::spawn(move || {
+            let _serving = serves.serve();
+            let driver = lends.hold_driver_blocking::<TestDriver>();
+            lent.send(driver.map(|_| 70)).unwrap();
+        });
+        for _ in 0..4 {
+            let answer = answers.recv_timeout(fact_budget::FACT_BUDGET);
+            assert_eq!(answer.expect("kept back").unwrap(), 70);
+        }
+
+        let mut waits = [outside, own];
+        for wait in &mut waits {
+            assert!(
+                std::pin::Pin::new(wait)
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        section.end().unwrap();
+        for wait in waits {
+            let read = wait.wait_blocking(fact_budget::FACT_BUDGET).unwrap();
+            assert_eq!(read.int_val, Some(70));
+        }
     }
 
     /// A section that ends before the actor reaches the sets leaves the

@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 
 use alloc_count::stall::{Gate, wait_for};
 use epics_libcom_rs::runtime::answered;
-use epics_libcom_rs::runtime::task::BlockingBridge;
+use epics_libcom_rs::runtime::task::{BlockingBridge, block_on_sync};
 use fact_budget::FACT_BUDGET;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -19,6 +19,31 @@ const SENDS: usize = 64;
 struct Question {
     _answer: mpsc::Sender<()>,
     _weight: [u8; 64],
+}
+
+/// The sending half of either channel.
+trait Asks: Clone + Send + 'static {
+    fn takes(&self, question: Question) -> bool;
+    fn ended(&self) -> bool;
+}
+
+impl Asks for UnboundedSender<Question> {
+    fn takes(&self, question: Question) -> bool {
+        self.send(question).is_ok()
+    }
+    fn ended(&self) -> bool {
+        self.is_closed()
+    }
+}
+
+impl Asks for answered::Sender<Question> {
+    fn takes(&self, question: Question) -> bool {
+        let sent = block_on_sync(self.send(question));
+        sent.expect("the asking thread may wait").is_ok()
+    }
+    fn ended(&self) -> bool {
+        self.is_closed()
+    }
 }
 
 /// A channel stores its messages in blocks of 32.
@@ -32,7 +57,7 @@ struct Asked {
 }
 
 /// [`SENDS`] questions from another thread, which is stalled in one of them.
-fn ask(tx: &UnboundedSender<Question>) -> Asked {
+fn ask(tx: &impl Asks) -> Asked {
     let gate = Gate::leaked();
     let (questions, answers): (Vec<_>, Vec<_>) = (0..SENDS)
         .map(|_| {
@@ -47,7 +72,7 @@ fn ask(tx: &UnboundedSender<Question>) -> Asked {
     let tx = tx.clone();
     let sender = std::thread::spawn(move || {
         gate.arm_this_thread(BLOCK_SIZED);
-        let send = |question| usize::from(tx.send(question).is_ok());
+        let send = |question| usize::from(tx.takes(question));
         questions.into_iter().map(send).sum()
     });
     gate.wait_stalled("no send grew the channel");
@@ -61,8 +86,8 @@ fn ask(tx: &UnboundedSender<Question>) -> Asked {
 impl Asked {
     /// Let the stalled send go on once the receiver is ending, and return how
     /// many sends the channel took.
-    fn all_answered(self, tx: &UnboundedSender<Question>) -> usize {
-        wait_for(|| tx.is_closed(), "the receiver never ended");
+    fn all_answered(self, tx: &impl Asks) -> usize {
+        wait_for(|| tx.ended(), "the receiver never ended");
         self.gate.release();
         for (n, answer) in self.answers.iter().enumerate() {
             assert_eq!(
@@ -82,6 +107,16 @@ fn when_the_receiver_is_dropped() {
     let end = std::thread::spawn(move || drop(rx));
     asked.all_answered(&tx);
     end.join().unwrap();
+}
+
+#[test]
+fn when_a_bounded_receiver_is_dropped() {
+    let (tx, rx) = answered::bounded(SENDS);
+    let asked = ask(&tx);
+    let end = std::thread::spawn(move || drop(rx));
+    let accepted = asked.all_answered(&tx);
+    end.join().unwrap();
+    assert!(accepted < SENDS, "no send came after the end");
 }
 
 #[test]

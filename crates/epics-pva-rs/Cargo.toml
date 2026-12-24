@@ -201,6 +201,7 @@ rtems-exec-gate = { path = "../../tools/rtems-exec-gate" }
 # read the way softIoc's is.
 named-port = { path = "../named-port" }
 fact-budget = { path = "../fact-budget" }
+alloc-count = { path = "../alloc-count" }
 rcgen = "0.13"
 tempfile = "3"
 serial_test = "3"

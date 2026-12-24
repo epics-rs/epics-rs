@@ -1,4 +1,4 @@
-//! An unbounded channel for messages that hold somebody's answer: a reply
+//! Channels for messages that hold somebody's answer: a reply
 //! sender, a completion, a hold on a put callback.
 //!
 //! Such a message is answered at the latest when it is dropped, so none may be
@@ -10,14 +10,16 @@
 //! The end waits for such a send, and for nothing else: a few instructions of
 //! the sending thread and at most one allocation, with no lock held and no
 //! code of the message's run. So it may happen anywhere, on a shared worker
-//! too. This is why there is no bounded twin on tokio's bounded channel: that
-//! one counts a sender that waits for room, or holds a permit, as a send under
-//! way, for as long as its task is not polled.
+//! too. [`bounded`] keeps its room beside the channel for that: tokio's bounded
+//! channel counts a sender that waits for room, or holds a permit, as a send
+//! under way, for as long as its task is not polled.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use tokio::sync::mpsc;
+use tokio::sync::Semaphore;
+use tokio::sync::mpsc::{self, error::SendError};
 
 use super::task::ThreadDrive;
 
@@ -75,5 +77,104 @@ impl<T> From<mpsc::UnboundedReceiver<T>> for Receiver<T> {
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
         while self.take_last().is_some() {}
+    }
+}
+
+/// [`channel`] with room for `room` messages not taken yet.
+pub fn bounded<T>(room: usize) -> (Sender<T>, BoundedReceiver<T>) {
+    let (tx, rx) = channel();
+    let room = Arc::new(Semaphore::new(room));
+    let receiver = BoundedReceiver {
+        room: Arc::clone(&room),
+        rx,
+    };
+    (Sender { tx, room }, receiver)
+}
+
+/// The sending half of a [`bounded`] channel.
+pub struct Sender<T> {
+    tx: mpsc::UnboundedSender<T>,
+    room: Arc<Semaphore>,
+}
+
+impl<T> Clone for Sender<T> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            room: Arc::clone(&self.room),
+        }
+    }
+}
+
+impl<T> Sender<T> {
+    /// Waits for room; the message comes back once the receiver has ended.
+    pub async fn send(&self, message: T) -> Result<(), SendError<T>> {
+        match self.room.acquire().await {
+            // The receiver makes it again as it takes the message.
+            Ok(room) => room.forget(),
+            Err(_) => return Err(SendError(message)),
+        }
+        self.tx.send(message)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+}
+
+/// The receiving half of a [`bounded`] channel.
+pub struct BoundedReceiver<T> {
+    room: Arc<Semaphore>,
+    rx: Receiver<T>,
+}
+
+impl<T> BoundedReceiver<T> {
+    pub async fn recv(&mut self) -> Option<T> {
+        let message = self.rx.recv().await;
+        if message.is_some() {
+            self.room.add_permits(1);
+        }
+        message
+    }
+}
+
+impl<T> Drop for BoundedReceiver<T> {
+    fn drop(&mut self) {
+        self.room.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn poll<F: Future>(future: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+        future.poll(&mut Context::from_waker(std::task::Waker::noop()))
+    }
+
+    #[test]
+    fn a_sender_waits_until_a_message_is_taken() {
+        let (tx, mut rx) = bounded(1);
+        assert_eq!(poll(std::pin::pin!(tx.send(1))), Poll::Ready(Ok(())));
+        let mut second = std::pin::pin!(tx.send(2));
+        assert_eq!(poll(second.as_mut()), Poll::Pending);
+        assert_eq!(poll(std::pin::pin!(rx.recv())), Poll::Ready(Some(1)));
+        assert_eq!(poll(second.as_mut()), Poll::Ready(Ok(())));
+        assert_eq!(poll(std::pin::pin!(rx.recv())), Poll::Ready(Some(2)));
+    }
+
+    /// The end waits for neither: nothing polls them meanwhile.
+    #[test]
+    fn a_sender_without_room_or_not_polled_with_it_gets_its_message_back() {
+        let (tx, mut rx) = bounded(1);
+        assert_eq!(poll(std::pin::pin!(tx.send(1))), Poll::Ready(Ok(())));
+        let mut given_room = std::pin::pin!(tx.send(2));
+        let mut without = std::pin::pin!(tx.send(3));
+        assert_eq!(poll(given_room.as_mut()), Poll::Pending);
+        assert_eq!(poll(without.as_mut()), Poll::Pending);
+        assert_eq!(poll(std::pin::pin!(rx.recv())), Poll::Ready(Some(1)));
+        drop(rx);
+        assert_eq!(poll(given_room), Poll::Ready(Err(SendError(2))));
+        assert_eq!(poll(without), Poll::Ready(Err(SendError(3))));
     }
 }

@@ -1389,6 +1389,7 @@ dependencies = [
 name = "epics-pva-rs"
 version = "0.38.2"
 dependencies = [
+ "alloc-count",
  "arc-swap",
  "bytes",
  "chrono",

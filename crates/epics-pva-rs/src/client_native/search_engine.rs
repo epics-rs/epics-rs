@@ -55,6 +55,7 @@ use tokio::sync::{mpsc, oneshot};
 // actually runs on — hosted that is tokio's, which is virtual under
 // `start_paused`. Taking `Instant` from the seam alongside the timer is what
 // keeps the two from being different timelines.
+use epics_base_rs::runtime::answered;
 use epics_base_rs::runtime::restart::RestartPause;
 use epics_base_rs::runtime::task::{
     Instant, Period, Sleep, deadline_after, deadline_from_now, interval, sleep,
@@ -819,7 +820,7 @@ impl SearchTransport {
 /// Public handle to the engine. Cheap to clone (it's just a sender).
 #[derive(Clone)]
 pub struct SearchEngine {
-    cmd_tx: mpsc::Sender<SearchCommand>,
+    cmd_tx: answered::Sender<SearchCommand>,
     /// Unbounded, so a channel can enter the ring from a lock it holds.
     watch_tx: mpsc::UnboundedSender<Watch>,
     pub beacons: Arc<BeaconTracker>,
@@ -1019,7 +1020,7 @@ impl SearchEngine {
         ignore_guids: IgnoreGuids,
     ) -> PvaResult<Self> {
         let beacons = BeaconTracker::new();
-        let (cmd_tx, cmd_rx) = mpsc::channel::<SearchCommand>(256);
+        let (cmd_tx, cmd_rx) = answered::bounded::<SearchCommand>(256);
         let (watch_tx, watch_rx) = mpsc::unbounded_channel::<Watch>();
         let closed = tokio_util::sync::CancellationToken::new();
 
@@ -1800,7 +1801,7 @@ pub(super) struct NameServerConfig {
 
 async fn run_engine(
     reactor: epics_base_rs::runtime::task::Reactor,
-    mut cmd_rx: mpsc::Receiver<SearchCommand>,
+    mut cmd_rx: answered::BoundedReceiver<SearchCommand>,
     mut watch_rx: mpsc::UnboundedReceiver<Watch>,
     // Either a bound UDP socket plus its destination policy, or
     // `NameServersOnly` — in which case every UDP arm below parks forever
@@ -9162,7 +9163,14 @@ mod tests {
     // suite (the runtime only mints the tokio Reactor and is cfg(tokio_backend)).
     fn idle_engine(
         on_thread: impl FnOnce() + Send + 'static,
-    ) -> (mpsc::Sender<SearchCommand>, std::thread::JoinHandle<()>) {
+    ) -> (answered::Sender<SearchCommand>, std::thread::JoinHandle<()>) {
+        idle_engine_until(Default::default(), on_thread)
+    }
+
+    fn idle_engine_until(
+        closed: tokio_util::sync::CancellationToken,
+        on_thread: impl FnOnce() + Send + 'static,
+    ) -> (answered::Sender<SearchCommand>, std::thread::JoinHandle<()>) {
         #[cfg(tokio_backend)]
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -9174,7 +9182,7 @@ mod tests {
         };
         #[cfg(exec_backend)]
         let reactor = crate::test_reactor();
-        let (cmd_tx, cmd_rx) = mpsc::channel(256);
+        let (cmd_tx, cmd_rx) = answered::bounded(256);
         let engine = std::thread::spawn(move || {
             #[cfg(tokio_backend)]
             let _rt = rt;
@@ -9189,12 +9197,57 @@ mod tests {
                 Shared {
                     beacons: BeaconTracker::new(),
                     ignore_guids: IgnoreGuids::default(),
-                    closed: Default::default(),
+                    closed,
                 },
             ))
             .expect("a plain thread parks")
         });
         (cmd_tx, engine)
+    }
+
+    fn tell(cmd_tx: &answered::Sender<SearchCommand>, command: SearchCommand) {
+        epics_base_rs::runtime::task::block_on_sync(cmd_tx.send(command))
+            .expect("a plain thread parks")
+            .expect("the engine runs")
+    }
+
+    /// The last search is counted in and not stored when the engine ends: its
+    /// sender is stalled in the allocation of the channel's second block.
+    #[test]
+    fn a_search_asked_for_as_the_engine_ends_is_answered() {
+        const BLOCK: usize = 32;
+
+        let closed = tokio_util::sync::CancellationToken::new();
+        let (cmd_tx, engine) = idle_engine_until(closed.clone(), || {});
+        let gate = alloc_count::stall::Gate::leaked();
+        let asker = {
+            let cmd_tx = cmd_tx.clone();
+            std::thread::spawn(move || {
+                gate.arm_this_thread(BLOCK * size_of::<SearchCommand>());
+                let ask = |_| {
+                    let (responder, answer) = oneshot::channel();
+                    let find = SearchCommand::Find {
+                        pv_name: "dut".into(),
+                        responder,
+                        reason: SearchReason::Reconnect,
+                    };
+                    tell(&cmd_tx, find);
+                    answer
+                };
+                (0..=BLOCK).map(ask).collect::<Vec<_>>()
+            })
+        };
+        gate.wait_stalled("no search grew the channel");
+        closed.cancel();
+        alloc_count::stall::wait_for(|| cmd_tx.is_closed(), "the engine never ended");
+        gate.release();
+        engine.join().unwrap();
+        for (n, mut answer) in asker.join().unwrap().into_iter().enumerate() {
+            assert!(
+                matches!(answer.try_recv(), Err(oneshot::error::TryRecvError::Closed)),
+                "search {n} was never answered"
+            );
+        }
     }
 
     /// A loop pass that moves no deadline arms no timer: each engine sleep is
@@ -9209,9 +9262,7 @@ mod tests {
         let (cmd_tx, engine) = idle_engine(|| {});
         let round_trip = || {
             let (responder, rx) = oneshot::channel();
-            cmd_tx
-                .blocking_send(SearchCommand::Subscribe { responder })
-                .unwrap();
+            tell(&cmd_tx, SearchCommand::Subscribe { responder });
             rx.blocking_recv().unwrap();
         };
         round_trip();
@@ -9227,11 +9278,12 @@ mod tests {
         }
         let before = epics_base_rs::runtime::task::background_timer_scheduled_total();
         for _ in 0..8 {
-            cmd_tx
-                .blocking_send(SearchCommand::Cancel {
+            tell(
+                &cmd_tx,
+                SearchCommand::Cancel {
                     pv_name: "absent".into(),
-                })
-                .unwrap();
+                },
+            );
         }
         round_trip();
         assert_eq!(
@@ -9250,9 +9302,7 @@ mod tests {
         let (cmd_tx, engine) = idle_engine(|| {});
         let subscribe = || {
             let (responder, rx) = oneshot::channel();
-            cmd_tx
-                .blocking_send(SearchCommand::Subscribe { responder })
-                .unwrap();
+            tell(&cmd_tx, SearchCommand::Subscribe { responder });
             rx.blocking_recv().unwrap()
         };
         let mut kept = subscribe();
@@ -9267,12 +9317,13 @@ mod tests {
             std::thread::yield_now();
         }
         let server = SocketAddr::from(([127, 0, 0, 1], 1));
-        cmd_tx
-            .blocking_send(SearchCommand::BeaconObserved {
+        tell(
+            &cmd_tx,
+            SearchCommand::BeaconObserved {
                 server,
                 guid: [7; 12],
-            })
-            .unwrap();
+            },
+        );
         assert!(matches!(
             kept.blocking_recv(),
             Some(Discovered::Online { server: s, .. }) if s == server
@@ -9291,41 +9342,43 @@ mod tests {
         let (cmd_tx, engine) = idle_engine(|| {});
         let find = || {
             let (responder, rx) = oneshot::channel();
-            cmd_tx
-                .blocking_send(SearchCommand::Find {
+            tell(
+                &cmd_tx,
+                SearchCommand::Find {
                     pv_name: "dut".into(),
                     responder,
                     reason: SearchReason::Reconnect,
-                })
-                .unwrap();
+                },
+            );
             rx
         };
         let round_trip = || {
             let (responder, rx) = oneshot::channel();
-            cmd_tx
-                .blocking_send(SearchCommand::Subscribe { responder })
-                .unwrap();
+            tell(&cmd_tx, SearchCommand::Subscribe { responder });
             rx.blocking_recv().unwrap();
         };
         let mut first = find();
         let mut second = find();
         let dropped = find();
         drop(dropped);
-        cmd_tx
-            .blocking_send(SearchCommand::CacheClear {
+        tell(
+            &cmd_tx,
+            SearchCommand::CacheClear {
                 pv_name: "dut".into(),
-            })
-            .unwrap();
-        cmd_tx
-            .blocking_send(SearchCommand::CacheClear {
+            },
+        );
+        tell(
+            &cmd_tx,
+            SearchCommand::CacheClear {
                 pv_name: String::new(),
-            })
-            .unwrap();
-        cmd_tx
-            .blocking_send(SearchCommand::Cancel {
+            },
+        );
+        tell(
+            &cmd_tx,
+            SearchCommand::Cancel {
                 pv_name: "dut".into(),
-            })
-            .unwrap();
+            },
+        );
         round_trip();
         assert!(matches!(first.try_recv(), Err(TryRecvError::Empty)));
         assert!(matches!(second.try_recv(), Err(TryRecvError::Empty)));
@@ -9366,13 +9419,14 @@ mod tests {
             f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap()
         };
         let (responder, _unanswered) = oneshot::channel();
-        cmd_tx
-            .blocking_send(SearchCommand::Find {
+        tell(
+            &cmd_tx,
+            SearchCommand::Find {
                 pv_name: "absent".into(),
                 responder,
                 reason: SearchReason::Initial,
-            })
-            .unwrap();
+            },
+        );
         std::thread::sleep(10 * INITIAL_SEARCH_DELAY);
         let before = cpu_ticks();
         std::thread::sleep(Duration::from_millis(500));

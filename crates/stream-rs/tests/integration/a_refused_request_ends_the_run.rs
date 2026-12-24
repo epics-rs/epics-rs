@@ -20,11 +20,11 @@ use super::common::{self, MOCK};
 /// Each command that asks for something, the request refused, and the end.
 const COMMANDS: [(&str, &str, ProtocolResult); 7] = [
     ("out \"a\";", "lock", ProtocolResult::Offline),
-    ("out \"a\";", "write", ProtocolResult::Offline),
-    ("in \"a\";", "read", ProtocolResult::Offline),
-    ("event(1);", "event", ProtocolResult::Offline),
-    ("exec \"a\";", "exec", ProtocolResult::Offline),
-    ("connect 1;", "connect", ProtocolResult::Offline),
+    ("out \"a\";", "write", ProtocolResult::Fault),
+    ("in \"a\";", "read", ProtocolResult::Fault),
+    ("event(1);", "event", ProtocolResult::Fault),
+    ("exec \"a\";", "exec", ProtocolResult::Fault),
+    ("connect 1;", "connect", ProtocolResult::Fault),
     ("disconnect;", "disconnect", ProtocolResult::Fault),
 ];
 
@@ -166,6 +166,7 @@ record(calc, "N{name}") {{ field(CALC, "VAL+1") }}
 const REFUSED: [&str; 3] = ["out \"B\";", "in \"%d\";", "connect 1000;"];
 
 const COMM_ALARM: &str = "9";
+const UDF_ALARM: &str = "17";
 
 /// Event 4 to `record`'s run, which waits for it on the port disabled since.
 fn event_on_a_disabled_port(ioc: &Ioc, record: &str) {
@@ -198,9 +199,41 @@ record(calc, "N{n}") {{ field(CALC, "VAL+1") }}
                 ioc.put(&record, "PROC", "1");
                 event_on_a_disabled_port(&ioc, &record);
                 ioc.until(&format!("N{n}"), run).await;
-                assert_eq!(ioc.get(&format!("{record}.STAT")), COMM_ALARM, "{command}");
+                assert_eq!(ioc.get(&format!("{record}.STAT")), UDF_ALARM, "{command}");
                 ioc.port.set_enable(0, true).unwrap();
             }
+        }
+    });
+}
+
+/// The alarms are those C shows for it.
+#[test]
+fn a_port_disabled_before_a_run() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        const ALARMS: [&str; 3] = [COMM_ALARM, UDF_ALARM, UDF_ALARM];
+        let protocols: String = REFUSED
+            .into_iter()
+            .enumerate()
+            .map(|(n, command)| format!("p{n} {{ {command} }}\n"))
+            .collect();
+        let records: String = (0..3)
+            .map(|n| {
+                format!(
+                    r#"record(stringin, "R{n}") {{ field(DTYP, "stream") field(INP, "@p.proto p{n} DEV 0") }}
+"#
+                )
+            })
+            .collect();
+        let off = |port: &PortHandle| port.set_enable(0, false).unwrap();
+        let ioc = ioc(&protocols, &records, true, off).await;
+        for (n, (command, alarm)) in REFUSED.into_iter().zip(ALARMS).enumerate() {
+            ioc.put(&format!("R{n}"), "PROC", "1");
+            ioc.until(&format!("R{n}.PACT"), "0").await;
+            assert_eq!(ioc.get(&format!("R{n}.STAT")), alarm, "{command}");
+            assert_eq!(ioc.get(&format!("R{n}.SEVR")), "3", "{command}");
         }
     });
 }
@@ -244,7 +277,7 @@ record(calc, "N") { field(CALC, "VAL+1") }
             ioc.port.interrupts().notify(octet("5\n"));
             event_on_a_disabled_port(&ioc, "REC");
             ioc.until("N", run).await;
-            assert_eq!(ioc.get("REC.STAT"), COMM_ALARM);
+            assert_eq!(ioc.get("REC.STAT"), UDF_ALARM);
             ioc.port.set_enable(0, true).unwrap();
         }
     });
@@ -280,7 +313,8 @@ record(calc, "N{n}") {{ field(CALC, "VAL+1") }}
             wait_until("a second run", || runs() >= 2);
             let runs = runs();
             assert!(start.elapsed() >= PAUSE * runs, "{runs} runs of R{n}");
-            assert_eq!(ioc.get(&format!("R{n}.STAT")), COMM_ALARM);
+            let alarm = [COMM_ALARM, UDF_ALARM, COMM_ALARM][n];
+            assert_eq!(ioc.get(&format!("R{n}.STAT")), alarm);
         }
         ioc.port.set_enable(0, true).unwrap();
         for line in [b"A\n", b"B\n", b"C\n"] {

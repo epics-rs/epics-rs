@@ -922,10 +922,10 @@ pub struct StreamCore<H: StreamCoreHooks> {
     pub hooks: H,
 }
 
-/// What the bus answered to a command's request: refused, the device is
-/// offline.
+/// What the bus answered to a command's request. A refused one is a fault:
+/// `Offline` is only for a lock refused, as in C.
 fn accepted(request: bool) -> Result<(), ProtocolResult> {
-    request.then_some(()).ok_or(ProtocolResult::Offline)
+    request.then_some(()).ok_or(ProtocolResult::Fault)
 }
 
 /// `extract<unsigned long>(c)`
@@ -3801,7 +3801,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 self.output_line.borrow().cstr(),
                 b"\"\n"
             ));
-            return Err(ProtocolResult::Offline);
+            return Err(ProtocolResult::Fault);
         }
         Ok(())
     }
@@ -3844,7 +3844,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 self.name(),
                 b": Connect not supported for this bus\n"
             ));
-            return Err(ProtocolResult::Offline);
+            return Err(ProtocolResult::Fault);
         }
         Ok(())
     }

@@ -230,6 +230,8 @@
 //! >    QSRV per-group atomic-PUT gate (`UnlistedPriorityInheritanceMutex`). Outside
 //! >    this crate, and only the atomic group PUT takes it — see the L33
 //! >    section below.
+//! >    And `epics-ca-rs`' `Outbox` send lock, a CA circuit's: under it an
+//! >    update's read check takes L1. Neither is taken under the other.
 //! > 1. **L1** — the per-record advisory gate ([`PvDatabase::lock_record`] /
 //! >    [`PvDatabase::lock_records`]), *this* module
 //! >    (`PriorityInheritanceMutex`).
@@ -241,7 +243,8 @@
 //! > 4. the leaves, none of which is ever held while another lock is taken:
 //! >    **L8a** `simple_pvs`, **L8b** one `scan_index` bucket (both
 //! >    `PriorityInheritanceMutex`) and **L7** `ProcessVariable::subscribers`
-//! >    (`SubscriberList`), plus
+//! >    (`SubscriberList`), the `Reader` of an `epics-ca-rs` `Outbox`
+//! >    (woken when an answer drops, with its event queue closed under L1), plus
 //! >    the `records` map and `aliases` (each a `RecursiveReadLock`, whose
 //! >    readers never queue behind a waiting writer, so a reader under L1
 //! >    cannot be wedged by a writer that is itself waiting for L1; and

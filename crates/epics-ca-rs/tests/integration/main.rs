@@ -36,6 +36,7 @@ mod a_name_server_circuit_sends_the_clients_identity;
 mod a_network_ca_link_shape_is_set_at_connect;
 mod a_network_dyn_link_get_lands_among_its_monitors;
 mod a_peer_certificate_is_verified_for_every_circuit;
+mod a_put_callback_is_answered_while_the_policy_changes;
 mod a_put_callback_resolves_after_its_update;
 mod a_put_handler_drops_its_server;
 mod a_put_stores_its_number_or_fails;

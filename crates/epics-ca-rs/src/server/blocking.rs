@@ -4969,6 +4969,177 @@ mod tests {
         panic!("no CREATE_CHAN reply")
     }
 
+    /// A put callback whose end the caller decides.
+    fn put_in_flight(state: &mut ClientState, db: &Arc<PvDatabase>, outbox: &Outbox, sid: u32) {
+        let put = write_notify_frame(sid, 0x71, DBR_DOUBLE_MON, 7.5);
+        let (hdr, size) =
+            CaHeader::from_bytes_for_peer(&put, state.client_minor_version()).unwrap();
+        block_on_sync(dispatch_message(
+            &hdr,
+            &put[size..],
+            state,
+            db,
+            outbox,
+            "127.0.0.1:5064".parse().unwrap(),
+            None,
+            SubscriptionDelivery::HandOff,
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(!state.event_user().owes_reply(), "the put has ended");
+    }
+
+    /// Run `end`, the end of a put callback on `name`, on a thread of its own
+    /// while this one holds the send lock.
+    fn ends_beside_a_holder_of_the_send_lock(
+        db: Arc<PvDatabase>,
+        name: &str,
+        end: impl FnOnce(&PvDatabase) + Send + 'static,
+    ) {
+        let (db, mut state, outbox, _drain, sid) = write_test_session_on(db, name);
+        put_in_flight(&mut state, &db, &outbox, sid);
+        let (ended_tx, ended) = std::sync::mpsc::channel();
+        outbox.with_send_lock(|_| {
+            std::thread::spawn(move || {
+                end(&db);
+                ended_tx.send(()).unwrap();
+            });
+            ended
+                .recv_timeout(fact_budget::FACT_BUDGET)
+                .expect("the put's end waits for the send lock");
+        });
+        assert!(state.event_user().owes_reply(), "no answer is queued");
+    }
+
+    #[test]
+    fn a_put_on_a_record_ends_beside_a_holder_of_the_send_lock() {
+        let name = "BLK:END";
+        ends_beside_a_holder_of_the_send_lock(seed_async_db(name), name, move |db| {
+            block_on_sync(db.complete_async_record(name))
+                .unwrap()
+                .expect("completed");
+        });
+        ends_beside_a_holder_of_the_send_lock(seed_async_db(name), name, move |db| {
+            assert!(block_on_sync(db.remove_record(name)).unwrap());
+        });
+    }
+
+    #[test]
+    fn a_put_on_a_simple_pv_ends_beside_a_holder_of_the_send_lock() {
+        use epics_base_rs::server::pv::{WriteDone, WriteForward, forward_at_once};
+
+        let name = "BLK:END";
+        let ends: [fn(&PvDatabase, WriteDone); 3] = [
+            |_, done| done.succeed(),
+            |_, done| drop(done),
+            |db, _done| {
+                assert!(
+                    block_on_sync(db.remove_simple_pv("BLK:END"))
+                        .unwrap()
+                        .is_some()
+                );
+            },
+        ];
+        for end in ends {
+            let db = seed_db(&[(name, EpicsValue::Double(0.0))]);
+            let (sent_tx, sent) = std::sync::mpsc::channel();
+            simple_pv(&db, name).set_write_hook(Arc::new(move |_value, _ctx| {
+                let sent_tx = sent_tx.clone();
+                Box::pin(async move {
+                    let forward: WriteForward = forward_at_once(move |done| {
+                        sent_tx.send(done.expect("a put callback")).unwrap();
+                        Ok(())
+                    });
+                    Ok(forward)
+                })
+            }));
+            ends_beside_a_holder_of_the_send_lock(db, name, move |db| {
+                end(db, sent.recv().expect("sent upstream"));
+            });
+        }
+    }
+
+    /// An update's read check asks for its record under the send buffer's lock
+    /// after a policy load, while the record's put ends and queues its answer.
+    #[test]
+    fn a_put_ends_while_an_update_checks_its_rights() {
+        use crate::server::outbox::{Credit, LastSent};
+        use crate::server::tcp::{
+            ChannelRights, ChannelTarget, CircuitMonitor, CircuitRights, EventUnsent, append_event,
+            deliver_denied,
+        };
+        use epics_base_rs::server::access_security::parse_acf;
+
+        let deliveries: [fn(&CircuitMonitor, &Outbox); 2] = [
+            |m, outbox| {
+                let failed = Err(EventUnsent::GetFail);
+                let mut last = LastSent::Update;
+                append_event(m, outbox, failed, Credit::none(), 13, &mut last);
+            },
+            |m, outbox| assert!(!deliver_denied(m, outbox, 13)),
+        ];
+        for (n, deliver) in deliveries.into_iter().enumerate() {
+            let name = "BLK:RIGHTS";
+            let (db, mut state, outbox, drain, sid) =
+                write_test_session_on(seed_async_db(name), name);
+            put_in_flight(&mut state, &db, &outbox, sid);
+
+            let target = ChannelTarget::RecordField {
+                record: db.get_record(name).unwrap(),
+                field: "VAL".into(),
+            };
+            let monitor = CircuitMonitor {
+                rights: Arc::new(ChannelRights::new(
+                    Arc::new(CircuitRights::new(&db)),
+                    target.clone(),
+                )),
+                target,
+                db: db.clone(),
+                cid: 0,
+                sub_id: 1,
+                data_type: DBR_DOUBLE_MON,
+                data_count: 0,
+                gate: crate::server::outbox::MonitorGate::open(),
+                stage: crate::server::DeliveryStage::plain(),
+                req_hdr: CaHeader::new(CA_PROTO_EVENT_ADD),
+                stats: None,
+                ended: std::sync::atomic::AtomicBool::new(false),
+            };
+            assert!(!monitor.read_denied());
+            let policy = parse_acf("ASG(DEFAULT) { RULE(1, WRITE) }\n").unwrap();
+            db.acf().store(Some(Arc::new(policy)));
+
+            let (record_held_tx, record_held) = std::sync::mpsc::channel();
+            let (ended_tx, ended) = std::sync::mpsc::channel();
+            let ending = {
+                let (db, outbox) = (db.clone(), outbox.clone());
+                std::thread::spawn(move || {
+                    let _record = db.lock_record(name);
+                    record_held_tx.send(()).unwrap();
+                    let deadline =
+                        epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+                    while !outbox.send_buffer_is_held() {
+                        assert!(std::time::Instant::now() < deadline, "no update is checked");
+                        std::thread::yield_now();
+                    }
+                    block_on_sync(db.complete_async_record(name))
+                        .expect("no runtime on this thread")
+                        .expect("completed");
+                    ended_tx.send(()).unwrap();
+                })
+            };
+            record_held.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+            let delivery = std::thread::spawn(move || deliver(&monitor, &outbox));
+            if let Err(e) = ended.recv_timeout(fact_budget::FACT_BUDGET) {
+                // Their drop takes the send lock, which is never given back.
+                std::mem::forget((state, drain));
+                panic!("delivery {n} and the put's end: {e}");
+            }
+            ending.join().unwrap();
+            delivery.join().unwrap();
+        }
+    }
+
     /// epics-base #934 (4128a7c07): `write_notify_action` cross-checks
     /// `dbr_size_n(m_dataType, m_count)` against `m_postsize` AFTER the
     /// access gate — a declared count whose DBR size exceeds the received

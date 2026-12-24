@@ -3,6 +3,8 @@
 //! `STATUS_BUSY` clauses of `waiting` (`filterDrive.st:413-467`), and C's
 //! console lines against snc 2.2.9's build of the same program.
 
+#[cfg(tokio_backend)]
+use crate::guarded_motor;
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
@@ -10,6 +12,8 @@ use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::records::scalcout::ScalcoutRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
+#[cfg(tokio_backend)]
+use epics_seq_rs::seq_idle_state;
 use epics_seq_rs::{SeqThreadId, seq, seq_stop};
 use optics_rs::snl::filter_drive::filterDrive;
 use std::collections::HashMap;
@@ -48,13 +52,22 @@ async fn boot(n: usize) -> Fd {
 
 /// [`boot`], with `extra` loaded after the blades.
 async fn boot_with(n: usize, extra: &str) -> Fd {
-    let mut b = IocBuilder::new()
+    boot_on(IocBuilder::new(), &filter_db(), n, extra).await
+}
+
+fn filter_db() -> String {
+    std::fs::read_to_string(format!("{DB}filterDrive.db")).unwrap()
+}
+
+/// [`boot_with`] on `builder`, with `filter_db` for `filterDrive.db`.
+async fn boot_on(builder: IocBuilder, filter_db: &str, n: usize, extra: &str) -> Fd {
+    let mut b = builder
         .register_record_type("busy", || Box::new(BusyRecord::default()))
         .register_record_type("scalcout", || Box::new(ScalcoutRecord::default()))
         .db_string(&outs(n), &macros(&[]))
         .unwrap()
-        .db_file(
-            &format!("{DB}filterDrive.db"),
+        .db_string(
+            filter_db,
             &macros(&[("P", "F:"), ("R", "f:"), ("DESC", "fd"), ("KEV", "F:kev")]),
         )
         .unwrap();
@@ -144,30 +157,92 @@ async fn a_start_leaves_the_blades_where_they_are() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let f = boot_with(
-        2,
-        r#"
+    let f = boot_with(2, SAVED).await;
+    assert_eq!(blades(&f.ioc).await, FIRST_IN);
+    put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(2.0)).await;
+    assert!(once(async || blades(&f.ioc).await == SECOND_IN).await);
+    seq_stop(f.tid);
+}
+
+/// A saved mask for the second blade, with the first one in.
+const SAVED: &str = r#"
 record(stringout, "F:o1") { field(VAL, "in") }
 record(ao, "F:f:FilterMaskSetpoint") { field(VAL, "2") }
 record(ao, "F:f:TransmissionSetpoint") { field(VAL, "1") }
-"#,
+"#;
+const FIRST_IN: &str = "in out 1";
+const SECOND_IN: &str = "out in 2";
+#[cfg(tokio_backend)]
+const BOTH_IN: &str = "in in 3";
+
+/// The outputs of two blades, and the mask read back.
+async fn blades(ioc: &PvDatabase) -> String {
+    format!(
+        "{} {} {}",
+        string_of(ioc, "F:o1").await,
+        string_of(ioc, "F:o2").await,
+        f64_of(ioc, "F:f:FilterMask").await
     )
-    .await;
-    let blades = async || {
-        (
-            string_of(&f.ioc, "F:o1").await,
-            string_of(&f.ioc, "F:o2").await,
-            f64_of(&f.ioc, "F:f:FilterMask").await,
-        )
-    };
-    assert_eq!(blades().await, ("in".into(), "out".into(), 1.0));
-    put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(2.0)).await;
-    let want = ("out".into(), "in".into(), 2.0);
+}
+
+/// Whether `fact` holds within [`fact_budget::FACT_BUDGET`].
+async fn once(fact: impl AsyncFn() -> bool) -> bool {
     let deadline = task::deadline_from_now(fact_budget::FACT_BUDGET);
-    while blades().await != want && task::Instant::now() < deadline {
+    while !fact().await {
+        if task::Instant::now() >= deadline {
+            return false;
+        }
         task::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(blades().await, want);
+    true
+}
+
+/// While a channel is away the program waits in `init`. Back again, it
+/// leaves the blades where they are, unless a mask was put meanwhile.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_mask_put_in_an_outage_is_carried_out_after_it() {
+    let Some(port) = guarded_motor::rerun() else {
+        return;
+    };
+    // Dropped as a whole, a server's own runtime closes its circuits.
+    let serve_debug = || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.spawn(async move {
+            epics_ca_rs::server::CaServer::builder()
+                .port(port)
+                .tcp_port(0)
+                .db_string(r#"record(ao, "F:f:Debug") {}"#, &macros(&[]))
+                .unwrap()
+                .build()
+                .await
+                .unwrap()
+                .run()
+                .await
+        });
+        rt
+    };
+    let mut server = serve_debug();
+    let db = filter_db();
+    let away = db.replace(r#""$(P)$(R)Debug""#, r#""$(P)$(R)NotDebug""#);
+    assert_ne!(away, db);
+    let f = boot_on(guarded_motor::client(), &away, 2, SAVED).await;
+    let is_in = async |state| once(async || seq_idle_state(f.tid) == Some(state)).await;
+    for (mask, want) in [(None, FIRST_IN), (Some(3.0), BOTH_IN), (None, BOTH_IN)] {
+        assert!(is_in("waiting").await);
+        server.shutdown_background();
+        assert!(is_in("init").await, "{mask:?}");
+        if let Some(mask) = mask {
+            put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(mask)).await;
+        }
+        server = serve_debug();
+        assert!(is_in("waiting").await, "{mask:?}");
+        assert!(
+            once(async || blades(&f.ioc).await == want).await,
+            "{mask:?}"
+        );
+    }
+    server.shutdown_background();
     seq_stop(f.tid);
 }
 

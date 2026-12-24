@@ -331,6 +331,7 @@ static double calcTrans(double keV,
       when() {
         /* Show that we are starting up. */
         changeFlag = 1;
+        fltrsSetpt = FILTERMASK_SETPT;
         
         /* Wait a bit to let things settle down */
         epicsThreadSleep(1.0);
@@ -400,8 +401,10 @@ static double calcTrans(double keV,
 
         sprintf(MSGE, "Initialising ..."); pvPut(MSGE); strcpy(MSGE, "");
         efClear(EvFlgTRANSM_SETPT);
-        /* Not in C, where a start drove the blades to the saved mask. */
+        /* Not in C, where a start drove the blades to the saved mask: a mask
+        ** is a request when it is not the last one seen. */
         efClear(EvFlgFILTERMASK_SETPT);
+        if(FILTERMASK_SETPT != fltrsSetpt) efSet(EvFlgFILTERMASK_SETPT);
         TRANSM_UP = 0; pvPut(TRANSM_UP);
         TRANSM_DN = 0; pvPut(TRANSM_DN);
         efSet(needRecalc);

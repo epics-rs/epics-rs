@@ -780,8 +780,8 @@ impl PortDriver for DrvAsynPrologixPort {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::Instant;
@@ -852,47 +852,154 @@ mod tests {
         }
     }
 
-    /// Spin up a TCP listener that mimics a Prologix bridge: it
-    /// accepts the connection, swallows the 8-line init burst, and
-    /// answers the `++ver` query with `Prologix Test 1.0\r\n`. Then
-    /// it drains any subsequent writes and ships them back via the
-    /// channel for assertion.
-    fn start_mock_bridge() -> (u16, mpsc::Receiver<Vec<u8>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut acc = Vec::new();
-            let mut buf = [0u8; 4096];
-            // Wait until the init burst (ending with `++ver\n`)
-            // arrives, then send the version line.
-            let mut version_sent = false;
-            loop {
-                match stream.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        acc.extend_from_slice(&buf[..n]);
-                        if !version_sent && acc.windows(6).any(|w| w == b"++ver\n") {
-                            stream.write_all(b"Prologix Test 1.0\r\n").unwrap();
-                            version_sent = true;
+    /// A command, by its beginning, and what the bridge answers.
+    type Exchange = (&'static [u8], &'static [u8]);
+
+    const VERSION: Exchange = (b"++ver", b"Prologix Test 1.0\r\n");
+    const REPLY: Exchange = (b"++read", b"REPLY\xEF");
+
+    /// A bridge that serves one link after the other. On each it answers the
+    /// commands of its script in their order; then it hangs up, or reads on.
+    struct Bridge {
+        host: String,
+        links: Arc<AtomicUsize>,
+        /// The link it serves.
+        link: Arc<Mutex<Option<TcpStream>>>,
+        gone: Arc<AtomicBool>,
+        /// What the driver sent on a link, when that link has ended.
+        sent: mpsc::Receiver<String>,
+        server: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Bridge {
+        fn that_reads_on(script: &[Exchange]) -> Self {
+            Self::start(script, false)
+        }
+
+        fn that_hangs_up(script: &[Exchange]) -> Self {
+            Self::start(script, true)
+        }
+
+        fn start(script: &[Exchange], hangs_up: bool) -> Self {
+            let script = script.to_vec();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let host = listener.local_addr().unwrap().to_string();
+            let links = Arc::new(AtomicUsize::new(0));
+            let current = Arc::new(Mutex::new(None));
+            let gone = Arc::new(AtomicBool::new(false));
+            let (ended, sent) = mpsc::channel();
+            let server = thread::spawn({
+                let (links, current, gone) = (links.clone(), current.clone(), gone.clone());
+                move || {
+                    for link in listener.incoming() {
+                        let clone = |link: &TcpStream| link.try_clone().unwrap();
+                        *current.lock().unwrap() = link.as_ref().ok().map(clone);
+                        if gone.load(Ordering::SeqCst) {
+                            return;
                         }
+                        links.fetch_add(1, Ordering::SeqCst);
+                        let mut sent = Vec::new();
+                        if let Ok(link) = link {
+                            let _ = Self::serve(&link, &script, hangs_up, &mut sent);
+                            let _ = link.shutdown(Shutdown::Both);
+                        }
+                        let _ = ended.send(String::from_utf8_lossy(&sent).into_owned());
                     }
-                    Err(_) => break,
+                }
+            });
+            Self {
+                host,
+                links,
+                link: current,
+                gone,
+                sent,
+                server: Some(server),
+            }
+        }
+
+        fn serve(
+            mut link: &TcpStream,
+            mut script: &[Exchange],
+            hangs_up: bool,
+            sent: &mut Vec<u8>,
+        ) -> std::io::Result<()> {
+            let mut line = 0;
+            let mut buf = [0u8; 4096];
+            loop {
+                while let Some(len) = sent[line..].iter().position(|&c| c == b'\n') {
+                    if let [(command, answer), rest @ ..] = script
+                        && sent[line..].starts_with(command)
+                    {
+                        link.write_all(answer)?;
+                        script = rest;
+                    }
+                    line += len + 1;
+                }
+                if hangs_up && script.is_empty() {
+                    return Ok(());
+                }
+                match link.read(&mut buf)? {
+                    0 => return Ok(()),
+                    n => sent.extend_from_slice(&buf[..n]),
                 }
             }
-            let _ = tx.send(acc);
+        }
+
+        fn port(&self, name: &str) -> DrvAsynPrologixPort {
+            DrvAsynPrologixPort::new(name, &self.host, false).unwrap()
+        }
+
+        fn links(&self) -> usize {
+            self.links.load(Ordering::SeqCst)
+        }
+
+        /// Ends the link that is up.
+        fn hang_up(&self) {
+            if let Some(link) = &*self.link.lock().unwrap() {
+                let _ = link.shutdown(Shutdown::Both);
+            }
+        }
+
+        /// What the driver sent on the last link, once it has closed that.
+        fn sent_on_the_last_link(&self) -> String {
+            let mut sent = String::new();
+            for _ in 0..self.links() {
+                sent = self.sent.recv_timeout(FACT_BUDGET).unwrap();
+            }
+            sent
+        }
+    }
+
+    impl Drop for Bridge {
+        fn drop(&mut self) {
+            self.gone.store(true, Ordering::SeqCst);
+            self.hang_up();
+            drop(TcpStream::connect(&self.host));
+            let _ = self.server.take().unwrap().join();
+        }
+    }
+
+    /// Dials until a handshake is answered within C's 500 ms, which a loaded
+    /// machine lets the bridge's thread miss, and says how often it dialled.
+    fn dial(mut connect: impl FnMut() -> AsynResult<()>) -> usize {
+        let mut dials = 0;
+        within_budget("a handshake answered in time", || {
+            dials += 1;
+            connect()
+                .inspect_err(|e| assert_eq!(e.status(), AsynStatus::Timeout, "{e}"))
+                .is_ok()
         });
-        (port, rx)
+        dials
+    }
+
+    fn connect(drv: &mut DrvAsynPrologixPort) -> usize {
+        dial(|| drv.connect(&AsynUser::default().with_addr(-1)))
     }
 
     #[test]
     fn get_bounds_is_asyn_int32_base_s() {
-        let (port, _rx) = start_mock_bridge();
-        let drv = DrvAsynPrologixPort::new("p", &format!("127.0.0.1:{port}"), false).unwrap();
+        let bridge = Bridge::that_reads_on(&[VERSION]);
+        let drv = bridge.port("p");
         assert_eq!(drv.get_bounds_int32(&AsynUser::default()).unwrap(), (0, 0));
     }
 
@@ -910,8 +1017,8 @@ mod tests {
     /// whole bus.
     #[test]
     fn a_device_level_connect_leaves_the_port_edge_alone() {
-        let (port, _rx) = start_mock_bridge();
-        let mut drv = DrvAsynPrologixPort::new("p", &format!("127.0.0.1:{port}"), false).unwrap();
+        let bridge = Bridge::that_reads_on(&[VERSION]);
+        let mut drv = bridge.port("p");
 
         // Device 3 comes up. The bridge is untouched: no dial, no ++ver.
         drv.connect(&AsynUser::default().with_addr(3)).unwrap();
@@ -937,16 +1044,14 @@ mod tests {
     /// string is captured.
     #[test]
     fn connect_sends_init_burst_and_captures_version() {
-        let (port, rx) = start_mock_bridge();
-        let mut drv = DrvAsynPrologixPort::new("p", &format!("127.0.0.1:{port}"), false).unwrap();
-        let user = AsynUser::default().with_addr(-1);
-        drv.connect(&user).unwrap();
+        let bridge = Bridge::that_reads_on(&[VERSION]);
+        let mut drv = bridge.port("p");
+        connect(&mut drv);
         assert!(drv.base.is_connected());
         assert_eq!(drv.version(), "Prologix Test 1.0");
         // Tear down so the mock thread can drop and ship its capture.
-        drv.disconnect(&user).unwrap();
-        let captured = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let s = String::from_utf8_lossy(&captured);
+        drv.disconnect(&AsynUser::default().with_addr(-1)).unwrap();
+        let s = bridge.sent_on_the_last_link();
         let expected_init = format!(
             "++savecfg 0\n++mode 1\n++ifc\n++eos 3\n++eoi 1\n\
              ++eot_char {EOT_MARKER}\n++eot_enable 1\n++ver\n",
@@ -1045,34 +1150,6 @@ mod tests {
         assert_handshake_exit_is_retryable(BridgeReply::Overlong);
     }
 
-    /// A bridge whose first link ends with the handshake; it serves every
-    /// later one. Counts the links it accepted.
-    fn start_bridge_that_closes_its_first_link() -> (String, Arc<AtomicUsize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let host = listener.local_addr().unwrap().to_string();
-        let links = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&links);
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { break };
-                let first = count.fetch_add(1, Ordering::SeqCst) == 0;
-                thread::spawn(move || {
-                    let mut buf = [0u8; 4096];
-                    let mut seen = Vec::new();
-                    while !seen.ends_with(b"++ver\n") {
-                        match stream.read(&mut buf) {
-                            Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
-                            _ => return,
-                        }
-                    }
-                    stream.write_all(b"Prologix Test 1.0\r\n").unwrap();
-                    while !first && matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
-                });
-            }
-        });
-        (host, links)
-    }
-
     fn within_budget(what: &str, mut done: impl FnMut() -> bool) {
         let deadline = deadline_from_now(FACT_BUDGET);
         while !done() {
@@ -1098,10 +1175,10 @@ mod tests {
             ("ifc", |drv, user| drop(drv.gpib_ifc(user))),
         ];
         for (what, transfer) in transfers {
-            let (host, links) = start_bridge_that_closes_its_first_link();
-            let mut drv = DrvAsynPrologixPort::new("p", &host, false).unwrap();
-            let port_user = AsynUser::default().with_addr(-1);
-            drv.connect(&port_user).unwrap();
+            let bridge = Bridge::that_reads_on(&[VERSION]);
+            let mut drv = bridge.port("p");
+            let mut dials = connect(&mut drv);
+            bridge.hang_up();
 
             let mut user = AsynUser::default().with_addr(7).with_timeout(FACT_BUDGET);
             within_budget(what, || {
@@ -1110,27 +1187,31 @@ mod tests {
             });
             assert!(!drv.base.is_connected(), "{what}");
 
-            drv.connect(&port_user).unwrap();
+            dials += connect(&mut drv);
             assert_eq!(drv.write_octet(&mut user, b"*IDN?").unwrap(), 5, "{what}");
-            assert_eq!(links.load(Ordering::SeqCst), 2, "{what}");
+            assert_eq!(bridge.links(), dials, "{what}");
         }
     }
 
     fn device_7(port: &crate::port_handle::PortHandle) -> SyncIOHandle {
         let octet = crate::interfaces::InterfaceType::Octet;
-        SyncIOHandle::from_handle(port.clone(), 7, Duration::from_secs(1), octet).unwrap()
+        SyncIOHandle::from_handle(port.clone(), 7, FACT_BUDGET, octet).unwrap()
     }
 
     #[test]
     fn an_auto_connect_port_dials_again_after_the_bridge_closed() {
-        let (host, links) = start_bridge_that_closes_its_first_link();
-        let drv = DrvAsynPrologixPort::new("PLX_AUTO", &host, false).unwrap();
-        let (rt, _jh) = create_port_runtime_unclaimed(drv, RuntimeConfig::default()).unwrap();
+        let bridge = Bridge::that_reads_on(&[VERSION]);
+        let (rt, _jh) =
+            create_port_runtime_unclaimed(bridge.port("PLX_AUTO"), RuntimeConfig::default())
+                .unwrap();
         let port = rt.port_handle();
         let io = device_7(port);
 
-        within_budget("a write on the second link", || {
-            io.write_octet(0, b"*IDN?").is_ok() && links.load(Ordering::SeqCst) == 2
+        within_budget("a write", || io.write_octet(0, b"*IDN?").is_ok());
+        let dials = bridge.links();
+        bridge.hang_up();
+        within_budget("a write on the next link", || {
+            io.write_octet(0, b"*IDN?").is_ok() && bridge.links() > dials
         });
         assert!(port.is_connected_blocking(-1).unwrap());
     }
@@ -1138,15 +1219,17 @@ mod tests {
     #[test]
     fn a_port_without_auto_connect_stays_down_until_it_is_connected() {
         for operator_disconnects in [false, true] {
-            let (host, links) = start_bridge_that_closes_its_first_link();
-            let drv = DrvAsynPrologixPort::new("PLX_NOAUTO", &host, true).unwrap();
+            let bridge = Bridge::that_reads_on(&[VERSION]);
+            let drv = DrvAsynPrologixPort::new("PLX_NOAUTO", &bridge.host, true).unwrap();
             let (rt, _jh) = create_port_runtime_unclaimed(drv, RuntimeConfig::default()).unwrap();
             let port = rt.port_handle();
             let io = device_7(port);
-            port.connect_blocking().unwrap();
+            let mut dials = dial(|| port.connect_blocking());
             port.connect_addr_blocking(7).unwrap();
             if operator_disconnects {
                 port.disconnect_blocking().unwrap();
+            } else {
+                bridge.hang_up();
             }
 
             within_budget("the port goes down", || {
@@ -1154,67 +1237,57 @@ mod tests {
                 !port.is_connected_blocking(-1).unwrap()
             });
             io.write_octet(0, b"*IDN?").expect_err("the port is down");
-            assert_eq!(links.load(Ordering::SeqCst), 1);
+            assert_eq!(bridge.links(), dials);
 
-            port.connect_blocking().unwrap();
+            dials += dial(|| port.connect_blocking());
             io.write_octet(0, b"*IDN?").unwrap();
-            assert_eq!(links.load(Ordering::SeqCst), 2);
+            assert_eq!(bridge.links(), dials);
         }
     }
 
-    /// A bridge that closes each link after `reply` to the first `++read`.
-    fn start_bridge_that_closes_after(reply: &'static [u8]) -> (String, Arc<AtomicUsize>) {
-        start_bridge_for_links(usize::MAX, reply)
-    }
-
-    fn start_bridge_for_links(max: usize, reply: &'static [u8]) -> (String, Arc<AtomicUsize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let host = listener.local_addr().unwrap().to_string();
-        let links = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&links);
-        thread::spawn(move || {
-            for stream in listener.incoming().take(max) {
-                let Ok(mut stream) = stream else { break };
-                count.fetch_add(1, Ordering::SeqCst);
-                let mut buf = [0u8; 4096];
-                let mut seen = Vec::new();
-                for (command, answer) in [
-                    (&b"++ver"[..], &b"Prologix Test 1.0\r\n"[..]),
-                    (b"++read", reply),
-                ] {
-                    while !(seen.ends_with(b"\n")
-                        && seen.windows(command.len()).any(|w| w == command))
-                    {
-                        match stream.read(&mut buf) {
-                            Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
-                            _ => return,
-                        }
-                    }
-                    stream.write_all(answer).unwrap();
-                }
+    /// A port whose link went away behind `RE`, with `PLY` still unread. It dials
+    /// again if the end came later than the 5 ms the driver waits behind a marker.
+    fn port_with_unread_bytes_on_a_lost_link(bridge: &Bridge) -> DrvAsynPrologixPort {
+        let mut drv = bridge.port("p");
+        let user = AsynUser::default().with_addr(7).with_timeout(FACT_BUDGET);
+        within_budget("an end right behind the reply", || {
+            connect(&mut drv);
+            let (n, _) = drv.io_read_octet(&user, &mut [0u8; 2]).unwrap();
+            assert_eq!(n, 2);
+            let lost = !drv.inner.base().is_connected();
+            if !lost {
+                drv.disconnect(&AsynUser::default().with_addr(-1)).unwrap();
             }
+            lost
         });
-        (host, links)
+        assert!(drv.base.is_connected());
+        drv
     }
 
     /// A complete reply that arrived before the link went away reaches its
     /// reader, and then the port goes down.
     #[test]
     fn a_reply_the_close_follows_is_read_to_its_end() {
-        let (host, links) = start_bridge_that_closes_after(b"REPLY\xEF");
-        let drv = DrvAsynPrologixPort::new("PLX_CUT", &host, false).unwrap();
-        let (rt, _jh) = create_port_runtime_unclaimed(drv, RuntimeConfig::default()).unwrap();
-        let io = device_7(rt.port_handle());
-        within_budget("a write on the first link", || {
-            io.write_octet(0, b"*IDN?").is_ok()
-        });
+        let bridge = Bridge::that_hangs_up(&[VERSION, REPLY]);
+        let (rt, _jh) =
+            create_port_runtime_unclaimed(bridge.port("PLX_CUT"), RuntimeConfig::default())
+                .unwrap();
+        let port = rt.port_handle();
+        let io = device_7(port);
+        within_budget("a write", || io.write_octet(0, b"*IDN?").is_ok());
+        let dials = bridge.links();
 
         for part in [&b"RE"[..], b"PL", b"Y"] {
             let (data, status) = io.read_octet(0, 2).into_parts();
             status.unwrap();
             assert_eq!(data, part);
         }
-        within_budget("a second link", || links.load(Ordering::SeqCst) == 2);
+        within_budget("the next link", || {
+            if bridge.links() == dials && port.is_connected_blocking(-1).unwrap() {
+                let _ = io.write_octet(0, b"*IDN?");
+            }
+            bridge.links() > dials
+        });
     }
 
     /// Only the marker or the EOS byte says that a reply is complete; the close
@@ -1228,9 +1301,9 @@ mod tests {
             (Some(b'\n'), b""),
             (Some(b'\n'), b"1.2"),
         ] {
-            let (host, _links) = start_bridge_that_closes_after(reply);
-            let mut drv = DrvAsynPrologixPort::new("p", &host, false).unwrap();
-            drv.connect(&AsynUser::default().with_addr(-1)).unwrap();
+            let bridge = Bridge::that_hangs_up(&[VERSION, (b"++read", reply)]);
+            let mut drv = bridge.port("p");
+            connect(&mut drv);
             drv.set_eos(eos).unwrap();
             let user = AsynUser::default().with_addr(7).with_timeout(FACT_BUDGET);
             for read in ["the cut-off reply", "the read after it"] {
@@ -1255,15 +1328,9 @@ mod tests {
             ("flush", |drv, user| drop(drv.io_flush(user))),
         ];
         for (what, transfer) in transfers {
-            let (host, _links) = start_bridge_that_closes_after(b"REPLY\xEF");
-            let mut drv = DrvAsynPrologixPort::new("p", &host, false).unwrap();
-            drv.connect(&AsynUser::default().with_addr(-1)).unwrap();
+            let bridge = Bridge::that_hangs_up(&[VERSION, REPLY]);
+            let mut drv = port_with_unread_bytes_on_a_lost_link(&bridge);
             let mut user = AsynUser::default().with_addr(7).with_timeout(FACT_BUDGET);
-            let (n, _) = drv.io_read_octet(&user, &mut [0u8; 2]).unwrap();
-            assert_eq!(n, 2, "{what}");
-            assert!(!drv.inner.base().is_connected(), "{what}");
-            assert!(drv.base.is_connected(), "{what}");
-
             transfer(&mut drv, &mut user);
             assert!(!drv.base.is_connected(), "{what}");
         }
@@ -1273,15 +1340,8 @@ mod tests {
     #[test]
     fn a_connect_over_unread_bytes_announces_the_old_link_and_the_new_one() {
         for bridge_is_back in [true, false] {
-            let links = if bridge_is_back { 2 } else { 1 };
-            let (host, _links) = start_bridge_for_links(links, b"REPLY\xEF");
-            let mut drv = DrvAsynPrologixPort::new("p", &host, false).unwrap();
-            let everyone = AsynUser::default().with_addr(-1);
-            drv.connect(&everyone).unwrap();
-            let user = AsynUser::default().with_addr(7).with_timeout(FACT_BUDGET);
-            let (n, _) = drv.io_read_octet(&user, &mut [0u8; 2]).unwrap();
-            assert_eq!(n, 2);
-            assert!(!drv.inner.base().is_connected());
+            let bridge = Bridge::that_hangs_up(&[VERSION, REPLY]);
+            let mut drv = port_with_unread_bytes_on_a_lost_link(&bridge);
 
             let edges = Arc::new(AtomicUsize::new(0));
             let count = Arc::clone(&edges);
@@ -1290,25 +1350,26 @@ mod tests {
                 assert_eq!(event.exception, AsynException::Connect);
                 count.fetch_add(1, Ordering::SeqCst);
             });
-            assert_eq!(drv.connect(&everyone).is_ok(), bridge_is_back);
+            if bridge_is_back {
+                connect(&mut drv);
+            } else {
+                drop(bridge);
+                let everyone = AsynUser::default().with_addr(-1);
+                drv.connect(&everyone).unwrap_err();
+            }
             assert_eq!(drv.base.is_connected(), bridge_is_back);
-            assert_eq!(edges.load(Ordering::SeqCst), links);
+            let expected = if bridge_is_back { 2 } else { 1 };
+            assert_eq!(edges.load(Ordering::SeqCst), expected);
         }
     }
 
     #[test]
     fn an_eos_set_with_unread_bytes_on_a_lost_link_is_kept() {
-        let (host, _links) = start_bridge_that_closes_after(b"REPLY\xEF");
-        let mut drv = DrvAsynPrologixPort::new("p", &host, false).unwrap();
-        drv.connect(&AsynUser::default().with_addr(-1)).unwrap();
-        let user = AsynUser::default().with_addr(7).with_timeout(FACT_BUDGET);
-        drv.io_read_octet(&user, &mut [0u8; 2])
-            .into_count()
-            .unwrap();
-        assert!(!drv.inner.base().is_connected());
-
+        let bridge = Bridge::that_hangs_up(&[VERSION, REPLY]);
+        let mut drv = port_with_unread_bytes_on_a_lost_link(&bridge);
         drv.set_input_eos(&AsynUser::default(), b"\n").unwrap();
         assert_eq!(drv.eos(), Some(b'\n'));
+        let user = AsynUser::default().with_addr(7);
         let (n, _) = drv.io_read_octet(&user, &mut [0u8; 8]).unwrap();
         assert_eq!(n, 3, "the rest of the reply");
     }
@@ -1321,9 +1382,9 @@ mod tests {
     /// `asynTimeout` at once, moving both the value and the scan period.
     #[test]
     fn a_zero_read_timeout_is_not_coerced_to_a_second() {
-        let (port, _rx) = start_mock_bridge();
-        let mut drv = DrvAsynPrologixPort::new("p", &format!("127.0.0.1:{port}"), false).unwrap();
-        drv.connect(&AsynUser::default().with_addr(-1)).unwrap();
+        let bridge = Bridge::that_reads_on(&[VERSION]);
+        let mut drv = bridge.port("p");
+        connect(&mut drv);
 
         // The mock bridge never answers a `++read`, so the read can only end on
         // its own timeout.
@@ -1346,10 +1407,9 @@ mod tests {
     /// `last_primary`/`last_secondary` cache).
     #[test]
     fn write_emits_addr_only_when_changed() {
-        let (port, rx) = start_mock_bridge();
-        let mut drv = DrvAsynPrologixPort::new("p", &format!("127.0.0.1:{port}"), false).unwrap();
-        let user_connect = AsynUser::default().with_addr(-1);
-        drv.connect(&user_connect).unwrap();
+        let bridge = Bridge::that_reads_on(&[VERSION]);
+        let mut drv = bridge.port("p");
+        connect(&mut drv);
 
         let mut user_w = AsynUser::default()
             .with_addr(7)
@@ -1364,8 +1424,7 @@ mod tests {
         drv.write_octet(&mut user_w2, b"VAL?").unwrap();
 
         drv.disconnect(&AsynUser::default().with_addr(-1)).unwrap();
-        let captured = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let s = String::from_utf8_lossy(&captured).to_string();
+        let s = bridge.sent_on_the_last_link();
         // Strip the init burst (everything up to and including the
         // ++ver\n response trigger) so we focus on the post-init
         // wire bytes.
@@ -1383,16 +1442,15 @@ mod tests {
     /// drvPrologixGPIB.c:476-484).
     #[test]
     fn gpib_ifc_writes_bridge_command() {
-        let (port, rx) = start_mock_bridge();
-        let mut drv = DrvAsynPrologixPort::new("p", &format!("127.0.0.1:{port}"), false).unwrap();
-        drv.connect(&AsynUser::default().with_addr(-1)).unwrap();
+        let bridge = Bridge::that_reads_on(&[VERSION]);
+        let mut drv = bridge.port("p");
+        connect(&mut drv);
 
         drv.gpib_ifc(&mut AsynUser::default().with_timeout(Duration::from_secs(2)))
             .unwrap();
 
         drv.disconnect(&AsynUser::default().with_addr(-1)).unwrap();
-        let captured = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let s = String::from_utf8_lossy(&captured).to_string();
+        let s = bridge.sent_on_the_last_link();
         // Strip the init burst (which contains its own ++ifc\n) and check the
         // post-init bytes are exactly the ifc command.
         let init_end = s.find("++ver\n").unwrap() + "++ver\n".len();
@@ -1460,9 +1518,9 @@ mod tests {
         // left staged (C prologixWrite sets bufCount=0 at the start), or the
         // next read returns that stale data as the response to *this*
         // command.
-        let (port, _rx) = start_mock_bridge();
-        let mut drv = DrvAsynPrologixPort::new("p", &format!("127.0.0.1:{port}"), false).unwrap();
-        drv.connect(&AsynUser::default().with_addr(-1)).unwrap();
+        let bridge = Bridge::that_reads_on(&[VERSION]);
+        let mut drv = bridge.port("p");
+        connect(&mut drv);
 
         // Simulate a prior small-buffer read that left a tail staged.
         drv.state.lock().unwrap().read_carry = b"STALE_TAIL".to_vec();
@@ -1485,13 +1543,13 @@ mod tests {
         // connection's staged reply tail (C prologixConnect resets
         // bufCount=0), so a reconnect without an intervening disconnect does
         // not leak stale bytes into the first read.
-        let (port, _rx) = start_mock_bridge();
-        let mut drv = DrvAsynPrologixPort::new("p", &format!("127.0.0.1:{port}"), false).unwrap();
+        let bridge = Bridge::that_reads_on(&[VERSION]);
+        let mut drv = bridge.port("p");
 
         // Stale tail from a hypothetical prior session.
         drv.state.lock().unwrap().read_carry = b"OLD_SESSION_TAIL".to_vec();
 
-        drv.connect(&AsynUser::default().with_addr(-1)).unwrap();
+        connect(&mut drv);
 
         assert!(
             drv.state.lock().unwrap().read_carry.is_empty(),
@@ -1553,16 +1611,15 @@ mod tests {
     /// connected issues `++eot_enable 0`; clearing it restores `++eot_enable 1`.
     #[test]
     fn eos_mode_toggles_bridge_eot_enable() {
-        let (port, rx) = start_mock_bridge();
-        let mut drv = DrvAsynPrologixPort::new("p", &format!("127.0.0.1:{port}"), false).unwrap();
-        drv.connect(&AsynUser::default().with_addr(-1)).unwrap();
+        let bridge = Bridge::that_reads_on(&[VERSION]);
+        let mut drv = bridge.port("p");
+        connect(&mut drv);
 
         drv.set_eos(Some(b'\n')).unwrap(); // enter EOS mode -> eot_enable 0
         drv.set_eos(None).unwrap(); // leave EOS mode -> eot_enable 1
 
         drv.disconnect(&AsynUser::default().with_addr(-1)).unwrap();
-        let captured = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let s = String::from_utf8_lossy(&captured).to_string();
+        let s = bridge.sent_on_the_last_link();
         // Strip the init burst (its own ++eot_enable) to focus on the post-init
         // transitions.
         let init_end = s.find("++ver\n").unwrap() + "++ver\n".len();
@@ -1580,15 +1637,14 @@ mod tests {
     /// permanently -1).
     #[test]
     fn eos_set_before_connect_seeds_eot_enable_off() {
-        let (port, rx) = start_mock_bridge();
-        let mut drv = DrvAsynPrologixPort::new("p", &format!("127.0.0.1:{port}"), false).unwrap();
+        let bridge = Bridge::that_reads_on(&[VERSION]);
+        let mut drv = bridge.port("p");
         // Set eos while disconnected: no bridge write, just cached state.
         drv.set_eos(Some(b'\n')).unwrap();
-        drv.connect(&AsynUser::default().with_addr(-1)).unwrap();
+        connect(&mut drv);
 
         drv.disconnect(&AsynUser::default().with_addr(-1)).unwrap();
-        let captured = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let s = String::from_utf8_lossy(&captured).to_string();
+        let s = bridge.sent_on_the_last_link();
         assert!(
             s.contains("++eot_enable 0\n"),
             "init burst must select ++eot_enable 0 when eos preset: {s:?}"
@@ -1635,9 +1691,9 @@ mod tests {
     /// drained (binary/EOI mode, no eos char).
     #[test]
     fn read_eom_carry_path_reports_boundary() {
-        let (port, _rx) = start_mock_bridge();
-        let mut drv = DrvAsynPrologixPort::new("p", &format!("127.0.0.1:{port}"), false).unwrap();
-        drv.connect(&AsynUser::default().with_addr(-1)).unwrap();
+        let bridge = Bridge::that_reads_on(&[VERSION]);
+        let mut drv = bridge.port("p");
+        connect(&mut drv);
 
         // Stage a remainder (EOT marker already stripped, so its end is
         // the true end of message).
@@ -1671,44 +1727,10 @@ mod tests {
     /// (the more involved branch that does the disambiguation read).
     #[test]
     fn read_strips_eot_marker_in_eoi_mode() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut acc = Vec::new();
-            let mut buf = [0u8; 4096];
-            let mut version_sent = false;
-            let mut read_replied = false;
-            // Loop reading; reply to `++ver` and `++read eoi`. The
-            // mock answers `++read eoi\n` with `"42.5\n\xEF"` —
-            // EOT marker terminates the reply per `++eot_enable 1`.
-            loop {
-                match stream.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        acc.extend_from_slice(&buf[..n]);
-                        if !version_sent && acc.windows(6).any(|w| w == b"++ver\n") {
-                            stream.write_all(b"Prologix Test 1.0\r\n").unwrap();
-                            version_sent = true;
-                        }
-                        if !read_replied && acc.windows(11).any(|w| w == b"++read eoi\n") {
-                            stream.write_all(b"42.5\n\xEF").unwrap();
-                            read_replied = true;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        let mut drv = DrvAsynPrologixPort::new("p", &format!("127.0.0.1:{port}"), false).unwrap();
-        drv.connect(&AsynUser::default().with_addr(-1)).unwrap();
-        let user = AsynUser::default()
-            .with_addr(0)
-            .with_timeout(Duration::from_secs(2));
+        let bridge = Bridge::that_reads_on(&[VERSION, (b"++read eoi", b"42.5\n\xEF")]);
+        let mut drv = bridge.port("p");
+        connect(&mut drv);
+        let user = AsynUser::default().with_addr(0).with_timeout(FACT_BUDGET);
         let mut buf = [0u8; 64];
         let (n, eom) = drv.io_read_octet(&user, &mut buf).unwrap();
         assert_eq!(
@@ -1736,43 +1758,11 @@ mod tests {
     /// the standard EosInterpose. The boundary still flags EOS.
     #[test]
     fn read_with_eos_strips_terminator_byte() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut acc = Vec::new();
-            let mut buf = [0u8; 4096];
-            let mut version_sent = false;
-            let mut read_replied = false;
-            // `eos = b'\n'` (10) → driver sends `++read 10\n`.
-            loop {
-                match stream.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        acc.extend_from_slice(&buf[..n]);
-                        if !version_sent && acc.windows(6).any(|w| w == b"++ver\n") {
-                            stream.write_all(b"Prologix Test 1.0\r\n").unwrap();
-                            version_sent = true;
-                        }
-                        if !read_replied && acc.windows(10).any(|w| w == b"++read 10\n") {
-                            stream.write_all(b"OK\n").unwrap();
-                            read_replied = true;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        let mut drv = DrvAsynPrologixPort::new("p", &format!("127.0.0.1:{port}"), false).unwrap();
-        drv.connect(&AsynUser::default().with_addr(-1)).unwrap();
+        let bridge = Bridge::that_reads_on(&[VERSION, (b"++read 10", b"OK\n")]);
+        let mut drv = bridge.port("p");
+        connect(&mut drv);
         drv.set_eos(Some(b'\n')).unwrap();
-        let user = AsynUser::default()
-            .with_addr(0)
-            .with_timeout(Duration::from_secs(2));
+        let user = AsynUser::default().with_addr(0).with_timeout(FACT_BUDGET);
         let mut buf = [0u8; 64];
         let (n, eom) = drv.io_read_octet(&user, &mut buf).unwrap();
         assert_eq!(
@@ -1799,61 +1789,24 @@ mod tests {
     /// *does* zero `bufCount` before returning.
     #[test]
     fn read_error_retains_partial_bytes_for_the_next_call() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut acc = Vec::new();
-            let mut buf = [0u8; 4096];
-            let mut version_sent = false;
-            let mut read_replied = false;
-            loop {
-                match stream.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        acc.extend_from_slice(&buf[..n]);
-                        if !version_sent && acc.windows(6).any(|w| w == b"++ver\n") {
-                            stream.write_all(b"Prologix Test 1.0\r\n").unwrap();
-                            version_sent = true;
-                        }
-                        // Answer the first `++read 10\n` with a reply that never
-                        // reaches its eos byte, then go silent: the driver's next
-                        // chunk read times out mid-message.
-                        if !read_replied && acc.windows(10).any(|w| w == b"++read 10\n") {
-                            stream.write_all(b"PARTI").unwrap();
-                            read_replied = true;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            let _ = tx.send(acc);
-        });
-
-        let mut drv = DrvAsynPrologixPort::new("p", &format!("127.0.0.1:{port}"), false).unwrap();
-        drv.connect(&AsynUser::default().with_addr(-1)).unwrap();
+        let bridge = Bridge::that_reads_on(&[VERSION, (b"++read 10", b"PARTI")]);
+        let mut drv = bridge.port("p");
+        connect(&mut drv);
         drv.set_eos(Some(b'\n')).unwrap();
 
-        // Short timeout: the reply is incomplete, so the read errors out.
+        // Short timeout: the reply is incomplete, so the read errors out. One
+        // that ends before the bridge has answered finds nothing and is repeated.
         let user = AsynUser::default()
             .with_addr(0)
             .with_timeout(Duration::from_millis(300));
         let mut buf = [0u8; 64];
-        let err = drv.io_read_octet(&user, &mut buf).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                AsynError::Status {
-                    status: AsynStatus::Timeout,
-                    ..
-                }
-            ),
-            "expected a timeout, got {err:?}"
-        );
+        let mut reads = 0;
+        within_budget("a read that the reply began in", || {
+            reads += 1;
+            let err = drv.io_read_octet(&user, &mut buf).unwrap_err();
+            assert_eq!(err.status(), AsynStatus::Timeout, "{err}");
+            !drv.state.lock().unwrap().read_carry.is_empty()
+        });
 
         // The five bytes that did arrive are staged, not dropped.
         assert_eq!(
@@ -1869,13 +1822,10 @@ mod tests {
         assert_eq!(&buf[..n], b"PARTI");
 
         drv.disconnect(&AsynUser::default().with_addr(-1)).unwrap();
-        let captured = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let reads = captured
-            .windows(10)
-            .filter(|w| *w == b"++read 10\n")
-            .count();
+        let sent = bridge.sent_on_the_last_link();
         assert_eq!(
-            reads, 1,
+            sent.matches("++read 10\n").count(),
+            reads,
             "the second read_octet must not issue another ++read"
         );
     }
@@ -1886,23 +1836,21 @@ mod tests {
     /// payload as a configuration command.
     #[test]
     fn write_escapes_special_chars_on_wire() {
-        let (port, rx) = start_mock_bridge();
-        let mut drv = DrvAsynPrologixPort::new("p", &format!("127.0.0.1:{port}"), false).unwrap();
-        drv.connect(&AsynUser::default().with_addr(-1)).unwrap();
+        let bridge = Bridge::that_reads_on(&[VERSION]);
+        let mut drv = bridge.port("p");
+        connect(&mut drv);
         let mut user_w = AsynUser::default()
             .with_addr(0)
             .with_timeout(Duration::from_secs(2));
         // Payload contains `+` (must escape) and `A` (must not).
         drv.write_octet(&mut user_w, b"A+B").unwrap();
         drv.disconnect(&AsynUser::default().with_addr(-1)).unwrap();
-        let captured = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let post_init_idx = captured.windows(6).position(|w| w == b"++ver\n").unwrap() + 6;
-        let post = &captured[post_init_idx..];
+        let s = bridge.sent_on_the_last_link();
+        let post = &s[s.find("++ver\n").unwrap() + "++ver\n".len()..];
         // After `++addr 0\n` the payload should be `A\x1B+B\n`.
         assert!(
-            post.windows(5).any(|w| w == b"A\x1B+B\n"),
-            "expected escaped payload `A\\033+B\\n` — got: {:?}",
-            String::from_utf8_lossy(post)
+            post.contains("A\x1B+B\n"),
+            "expected escaped payload `A\\033+B\\n` — got: {post:?}"
         );
     }
 }

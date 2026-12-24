@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::runtime::answered;
 use crate::runtime::time::deadline_after;
 use crate::server::database::PvDatabase;
 use crate::types::{DbFieldType, EpicsValue, PvString};
@@ -196,12 +197,12 @@ pub struct AutosaveManager {
 pub struct OpQueue {
     opened: AtomicBool,
     tx: tokio::sync::mpsc::UnboundedSender<TaskOp>,
-    rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<TaskOp>>>,
+    rx: Mutex<Option<answered::Receiver<TaskOp>>>,
 }
 
 impl Default for OpQueue {
     fn default() -> Self {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         Self {
             opened: AtomicBool::new(false),
             tx,
@@ -665,7 +666,7 @@ impl AutosaveManager {
     async fn serve_ops(
         &self,
         db: &PvDatabase,
-        ops: &mut tokio::sync::mpsc::UnboundedReceiver<TaskOp>,
+        ops: &mut answered::Receiver<TaskOp>,
         shutdown_rx: &mut watch::Receiver<bool>,
     ) -> bool {
         loop {
@@ -2281,6 +2282,37 @@ mod tests {
         mgr.shutdown();
         assert_eq!(priority_reaching(None), None, "the task has not ended");
         [at_first_pass, after_save]
+    }
+
+    /// The task stops while a wait for the ops is counted into its queue and
+    /// not stored: the waiter is stalled in the allocation of the queue's
+    /// second block.
+    #[test]
+    fn a_wait_for_the_ops_begun_as_the_task_stops_ends() {
+        use crate::runtime::task::block_on_sync;
+
+        const BLOCK: usize = 32;
+        let db = Arc::new(PvDatabase::new());
+        let mgr = block_on_sync(async { Arc::new(AutosaveBuilder::new().build().await) }).unwrap();
+        assert!(mgr.clone().start_holding(db, || ()));
+
+        let gate = alloc_count::stall::Gate::leaked();
+        let (done, waited) = std::sync::mpsc::channel();
+        let waiter = mgr.clone();
+        std::thread::spawn(move || {
+            for _ in 0..BLOCK {
+                block_on_sync(waiter.ops_served()).unwrap();
+            }
+            gate.arm_this_thread(BLOCK * size_of::<TaskOp>());
+            block_on_sync(waiter.ops_served()).unwrap();
+            let _ = done.send(());
+        });
+        gate.wait_stalled("no wait grew the queue");
+        mgr.shutdown();
+        alloc_count::stall::wait_for(|| mgr.ops.tx.is_closed(), "the task never stopped");
+        gate.release();
+        let ended = waited.recv_timeout(fact_budget::FACT_BUDGET);
+        assert_eq!(ended, Ok(()), "the wait for the ops");
     }
 
     /// C moves the thread from the moment it is made (save_restore.c:2644),

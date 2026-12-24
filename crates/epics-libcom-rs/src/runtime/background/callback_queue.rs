@@ -1259,6 +1259,12 @@ impl<T> Drop for Returns<'_, T> {
 /// requester's load sees it parked. That pair is why [`BandQueue::publish`]
 /// and [`BandQueue::is_empty`] are both SeqCst.
 ///
+/// A claim that lands while its worker is leaving the park wakes nobody, and
+/// that worker may be about to take an older entry and block in it. It owes
+/// the band that wake ([`ParkSlot::park_until`]): after its next pop it wakes
+/// another worker if an entry is left, besides the wake [`Popped::more`] asks
+/// for, which is spent on `ready` alone.
+///
 /// A push that joins a batch cannot leave it to the wake its first push made:
 /// the worker that wake chose can be held off its CPU before it reaches the
 /// inbox, preempted where it cannot migrate, and every request behind it then
@@ -1380,15 +1386,21 @@ impl Parking {
 
     /// Every worker is parked and no wake is on its way to any of them, so
     /// the next wake goes to slot 0.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(super) fn every_slot_asleep(&self) -> bool {
         self.slots.iter().all(|s| s.announced_for_test())
     }
 
     /// Worker `slot` is parked and no wake is on its way to it.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(super) fn slot_asleep(&self, slot: usize) -> bool {
         self.slots[slot].announced_for_test()
+    }
+
+    /// The signals the band's workers have been sent.
+    #[cfg(test)]
+    pub(super) fn wakes_for_test(&self) -> u64 {
+        self.slots.iter().map(|s| s.wakes_for_test()).sum()
     }
 
     /// Claim worker `slot`'s park slot for as long as the worker runs. Holding
@@ -1411,8 +1423,8 @@ impl Parking {
     /// published — the earlier signaller's entry is what it is bound to find.
     /// Counting it would spend this entry's one recruitment on a worker that
     /// owes nothing to this entry and leave a genuinely parked worker asleep
-    /// beside it, which is the band's one way to strand an entry: a worker
-    /// that then blocks inside its callback never looks again.
+    /// beside it, which strands the entry: a worker that then blocks inside its
+    /// callback never looks again.
     ///
     /// Each slot is read before it is claimed, so the slots of running workers
     /// stay shared instead of being taken exclusive one compare-exchange at a
@@ -1551,10 +1563,15 @@ pub(super) struct ParkSlot<'a> {
 impl ParkSlot<'_> {
     /// Park until `ready` holds, counted in `sleepers` for the whole sleep so
     /// a pusher's one-load fast path is only taken when nobody is there.
-    pub(super) fn park_until(&self, ready: impl FnMut() -> bool) {
+    ///
+    /// `true` when a claim landed as the park ended, which leaves the caller
+    /// owing the band a wake — see *Who wakes a worker* on [`Parking`].
+    #[must_use]
+    pub(super) fn park_until(&self, ready: impl FnMut() -> bool) -> bool {
         self.sleepers.fetch_add(1, Ordering::SeqCst);
-        self.waiter.wait_until(ready);
+        let claimed = self.waiter.wait_until_claimed(ready);
         self.sleepers.fetch_sub(1, Ordering::SeqCst);
+        claimed
     }
 }
 
@@ -1811,10 +1828,10 @@ mod tests {
             s.spawn(move || {
                 let parked = p.waiter(0);
                 // Already true: returns without ever parking.
-                parked.park_until(|| gate.load(Ordering::SeqCst));
+                let _ = parked.park_until(|| gate.load(Ordering::SeqCst));
                 announced2.store(true, Ordering::SeqCst);
                 // False until the main thread flips it.
-                parked.park_until(|| go2.load(Ordering::SeqCst));
+                let _ = parked.park_until(|| go2.load(Ordering::SeqCst));
                 woke2.store(true, Ordering::SeqCst);
             });
             while !announced.load(Ordering::SeqCst) {

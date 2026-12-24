@@ -687,6 +687,10 @@ struct PriorityQueue {
     parking: Parking,
     /// The spawned futures parked on this band.
     tasks: OwnedTasks,
+    /// Test-only: run by a worker, with its ordinal, once its poll has ended
+    /// its park and before it says that it is awake.
+    #[cfg(test)]
+    leaving: std::sync::OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
 }
 
 impl PriorityQueue {
@@ -700,6 +704,15 @@ impl PriorityQueue {
             lost: AtomicBool::new(false),
             parking: Parking::new(workers),
             tasks: OwnedTasks::new(),
+            #[cfg(test)]
+            leaving: std::sync::OnceLock::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn leaving_park(&self, slot: usize) {
+        if let Some(f) = self.leaving.get() {
+            f(slot);
         }
     }
 
@@ -1098,6 +1111,7 @@ fn drain_band<const BATCHED: bool>(
     let parked = pq.parking.waiter(slot);
     // callback.c:617 — the root as this worker last left it.
     let mut at = ReadyCursor::new();
+    let mut owes_wake = false;
     loop {
         // callback.c:223 — take the next entry.
         let Some(popped) = pq.queue.pop_into::<BATCHED>(&mut returns, &mut at) else {
@@ -1119,7 +1133,14 @@ fn drain_band<const BATCHED: bool>(
             if returns.is_outgrown() {
                 return false;
             }
-            parked.park_until(|| !pq.queue.is_empty() || pq.may_exit());
+            owes_wake = parked.park_until(|| {
+                let ready = !pq.queue.is_empty() || pq.may_exit();
+                #[cfg(test)]
+                if ready {
+                    pq.leaving_park(slot);
+                }
+                ready
+            });
             // callback.c:695 — a sleep makes the carried root worthless: every
             // entry this worker could have taken from it was taken by whoever
             // emptied the band, so the next pop starts from a fresh read
@@ -1133,15 +1154,13 @@ fn drain_band<const BATCHED: bool>(
         // and this is where they do it. The answer comes out of the pop's own
         // CAS (`Popped::more`): reading the roots again here instead costs a
         // drain 7% at four workers and 11% at two.
-        //
-        // rt43 asks a wider question here, `sleepers && (more || !readyEmpty()
-        // || inbox)`, because its requester declines the recruiting wake
-        // whenever a worker looks ready (`anyReady`). `more` already answers
-        // its first two terms, from the CAS instead of a fresh load. Its third
-        // is an entry pushed after this worker took the inbox — and an inbox
-        // this worker emptied makes that push a batch starter, which recruits
-        // on the requester's side whatever this worker does.
         if popped.more {
+            pq.parking.wake_one();
+        }
+        // The claim this worker's park ended on may have been for an entry
+        // still in the inbox, which `more` does not speak of. A second wake
+        // and not the same one: `more`'s goes to an entry in `ready`.
+        if std::mem::take(&mut owes_wake) && !pq.queue.is_empty() {
             pq.parking.wake_one();
         }
         // callback.c:228 — run the callback owning no band state.
@@ -2848,6 +2867,114 @@ mod tests {
                 hog.join().unwrap();
                 Err(why)
             }
+        }
+    }
+
+    /// Wait until all of `pq`'s workers are parked, then have each stop as it
+    /// leaves its park until its gate is dropped. The receiver names each
+    /// worker that has stopped there.
+    fn hold_leaving_workers(pq: &PriorityQueue) -> (mpsc::Receiver<usize>, Vec<mpsc::Sender<()>>) {
+        let start = Instant::now();
+        while !pq.parking.every_slot_asleep() {
+            assert!(
+                start.elapsed() < fact_budget::FACT_BUDGET,
+                "the band's workers never parked"
+            );
+            std::thread::yield_now();
+        }
+        let (stopped_tx, stopped) = mpsc::channel();
+        let (gates, shut): (Vec<_>, Vec<_>) = (0..pq.parking.workers())
+            .map(|_| {
+                let (gate, shut) = mpsc::channel::<()>();
+                (gate, std::sync::Mutex::new(shut))
+            })
+            .unzip();
+        assert!(
+            pq.leaving
+                .set(Box::new(move |slot| {
+                    let _ = stopped_tx.send(slot);
+                    let _ = shut[slot].lock().unwrap().recv();
+                }))
+                .is_ok()
+        );
+        (stopped, gates)
+    }
+
+    /// A request whose requester found the band's running workers enough and
+    /// woke none.
+    fn request_waking_nobody(pq: &PriorityQueue, cb: Callback) {
+        pq.admit("test").unwrap();
+        assert!(pq.queue.push_ring(Queued::Ring(cb), |_| {}).is_ok());
+    }
+
+    /// A band of `workers`, its second held as it leaves its park for the
+    /// `workers - 2` entries the first left in `ready`. The request made then
+    /// claims it, and every entry before that request blocks until it has run.
+    ///
+    /// With three workers the held one takes the last entry of `ready`; with
+    /// four it leaves one there, and the wake for that one is not the wake it
+    /// owes for the claim.
+    #[test]
+    fn a_request_whose_claim_hits_a_worker_leaving_its_park_is_run() {
+        for workers in [3, 4] {
+            for prio in CallbackPriority::ALL {
+                let pool = CallbackPool::with_config(8, workers);
+                let pq = &pool.queues[prio.index()];
+                let (stopped, mut gates) = hold_leaving_workers(pq);
+                let (entered_tx, entered) = mpsc::channel();
+                let mut blocked = Vec::new();
+                for _ in 1..workers {
+                    let (release, held) = mpsc::channel::<()>();
+                    blocked.push(release);
+                    let entered = entered_tx.clone();
+                    request_waking_nobody(
+                        pq,
+                        Box::new(move || {
+                            entered.send(()).unwrap();
+                            let _ = held.recv();
+                        }),
+                    );
+                }
+                pq.parking.wake_one();
+                assert_eq!(stopped.recv_timeout(fact_budget::FACT_BUDGET), Ok(0));
+                drop(gates.remove(0));
+                assert_eq!(entered.recv_timeout(fact_budget::FACT_BUDGET), Ok(()));
+                assert_eq!(stopped.recv_timeout(fact_budget::FACT_BUDGET), Ok(1));
+
+                let (ran_tx, ran) = mpsc::channel();
+                pool.request(prio, Box::new(move || ran_tx.send(()).unwrap()))
+                    .unwrap();
+                assert!(!pq.parking.slot_asleep(1), "the request claimed worker 1");
+                drop(gates);
+                assert_eq!(
+                    ran.recv_timeout(fact_budget::FACT_BUDGET),
+                    Ok(()),
+                    "{} of {workers}: stranded beside {} parked worker(s)",
+                    prio.name_prefix(),
+                    pq.parking.sleepers()
+                );
+            }
+        }
+    }
+
+    /// The other side of the rule: the claim was for the entry its worker
+    /// takes, so nobody else is woken for it.
+    #[test]
+    fn a_claim_on_a_worker_leaving_its_park_wakes_nobody_for_an_empty_band() {
+        for prio in CallbackPriority::ALL {
+            let pool = CallbackPool::with_config(8, 3);
+            let pq = &pool.queues[prio.index()];
+            let (stopped, gates) = hold_leaving_workers(pq);
+            let (ran_tx, ran) = mpsc::channel();
+            request_waking_nobody(pq, Box::new(move || ran_tx.send(()).unwrap()));
+            pq.parking.wake_one();
+            assert_eq!(stopped.recv_timeout(fact_budget::FACT_BUDGET), Ok(0));
+            pq.parking.wake_one();
+            assert!(!pq.parking.slot_asleep(0), "the second claim hit worker 0");
+            let wakes = pq.parking.wakes_for_test();
+            drop(gates);
+            assert_eq!(ran.recv_timeout(fact_budget::FACT_BUDGET), Ok(()));
+            assert_eq!(pq.parking.wakes_for_test(), wakes, "{}", prio.name_prefix());
         }
     }
 

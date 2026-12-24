@@ -80,3 +80,12 @@ default_bcd { out "R3"; in "%(w.VAL)?2D"; }
 # a `$` address: a string field read and written as its characters
 dollar_out { out "%(sd.DESC$)s"; }
 dollar_in { out "Q8"; in "%(sd2.DESC$)s"; }
+
+# an array's elements with a separator between them, written and read
+sep_stx { Separator = STX; out "a%(w.VAL)d"; in "%(w.VAL)d"; }
+sep_one { Separator = "\x01"; out "b%(w.VAL)d"; in "%(w.VAL)d"; }
+sep_esc { Separator = 27; out "c%(w.VAL)d"; in "%(w.VAL)d"; }
+sep_mix { Separator = "," ESC "A\002"; out "d%(w.VAL)d"; in "%(w.VAL)d"; }
+sep_nul { Separator = "," NUL; out "e%(w.VAL)d"; in "%(w.VAL)d"; }
+sep_any { Separator = ",\?"; out "f%(w.VAL)d"; in "%(w.VAL)d"; }
+sep_blank { Separator = ",\_"; out "g%(w.VAL)d"; in "%(w.VAL)d"; }

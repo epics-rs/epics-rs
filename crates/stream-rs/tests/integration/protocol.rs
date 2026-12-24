@@ -108,6 +108,23 @@ fn a_record_reads_the_protocol_variables() {
     assert_eq!(c.out_terminator.borrow().bytes(), b"\r\n");
 }
 
+/// A terminator is sent and looked for as it is stored.
+#[test]
+fn a_terminator_is_stored_as_the_bytes_written() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    common::setup();
+    let (_dir, path) = proto_file(
+        "p { interminator = 0x01 \"\\x02\" ESC \"\\r\"; outterminator = STX \"\\e\"; out \"a\"; }\n",
+    );
+    let (core, ok) = common::load(&path, "p", "rec", &[]);
+    assert!(ok);
+    let c = core.lock();
+    assert_eq!(c.in_terminator.borrow().bytes(), b"\x01\x02\x1b\r");
+    assert_eq!(c.out_terminator.borrow().bytes(), b"\x02\x1b");
+}
+
 #[test]
 fn a_reference_in_its_own_value_is_refused() {
     if crate::common::ran_in_own_process() {

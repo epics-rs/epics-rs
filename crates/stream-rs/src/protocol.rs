@@ -138,6 +138,15 @@ fn reference_name(p: CPtr<'_>) -> CPtr<'_> {
     }
 }
 
+/// How `compile_string_at` codes a string.
+#[derive(Clone, Copy)]
+struct Coding {
+    format_type: FormatType,
+    /// A byte given by its value follows an ESC, so that none is read as one
+    /// of [`codes`].
+    escape: bool,
+}
+
 /// A `$` reference whose value is being compiled, and the one whose value
 /// it stands in.
 struct Reference<'a> {
@@ -371,7 +380,13 @@ impl Protocol {
         }
         let pvalue = self.variables[i].value.clone();
         let mut source = pvalue.ptr(0);
-        if !self.compile_string(value, &mut source, FormatType::NoFormat, None, 0) {
+        let coding = Coding {
+            format_type: FormatType::NoFormat,
+            // The only string variable whose `\?` and `\_` StreamCore reads
+            // as such; a terminator is compared and sent as it is stored.
+            escape: varname == b"separator",
+        };
+        if !self.compile_string_at(value, &mut source, coding, None, 0, None) {
             stream_error(&cmsg!(
                 b"in string variable '",
                 varname,
@@ -636,18 +651,26 @@ impl Protocol {
         client: Option<&mut (dyn Client + 'c)>,
         quoted: u8,
     ) -> bool {
-        self.compile_string_at(buffer, source, format_type, client, quoted, None)
+        let coding = Coding {
+            format_type,
+            escape: format_type != FormatType::NoFormat,
+        };
+        self.compile_string_at(buffer, source, coding, client, quoted, None)
     }
 
     fn compile_string_at<'c>(
         &mut self,
         buffer: &mut StreamBuffer,
         source: &mut CPtr<'_>,
-        format_type: FormatType,
+        coding: Coding,
         mut client: Option<&mut (dyn Client + 'c)>,
         quoted: u8,
         within: Option<&Reference<'_>>,
     ) -> bool {
+        let Coding {
+            format_type,
+            escape,
+        } = coding;
         let mut quoted = quoted;
         let mut escaped = false;
         let mut newline = 0;
@@ -851,7 +874,7 @@ impl Protocol {
                     other => c = other as u32, // escaped literals
                 }
                 source.advance(n);
-                if format_type != FormatType::NoFormat {
+                if escape {
                     buffer.append_byte(ESC);
                 }
                 buffer.append_byte(c as u8);
@@ -895,7 +918,7 @@ impl Protocol {
                     if !self.compile_string_at(
                         buffer,
                         &mut p,
-                        format_type,
+                        coding,
                         client.as_deref_mut(),
                         0,
                         Some(&reference),
@@ -938,7 +961,7 @@ impl Protocol {
                     );
                     return false;
                 }
-                if format_type != FormatType::NoFormat {
+                if escape {
                     buffer.append_byte(ESC);
                 }
                 buffer.append_byte(c as u8);
@@ -961,7 +984,7 @@ impl Protocol {
                 // compileString), so `nul` went unescaped into a format
                 // string and ended it there; only the two skip entries are
                 // meant to stay bare.
-                if format_type != FormatType::NoFormat && i > 1 {
+                if escape && i > 1 {
                     buffer.append_byte(ESC);
                 }
                 buffer.append_byte(c);

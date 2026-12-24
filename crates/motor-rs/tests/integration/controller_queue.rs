@@ -28,7 +28,7 @@ use motor_rs::flags::MstaFlags;
 use motor_rs::poll_loop::PollCommand;
 use motor_rs::trace::TraceUser;
 
-use crate::common::wait_until_blocking;
+use crate::common::{PortTrace, wait_until_blocking};
 
 const IDLE: Duration = Duration::from_secs(1000);
 
@@ -164,6 +164,8 @@ impl AsynMotor for Axis {
         self.call(Call::Move)
     }
     fn stop(&mut self, _: &AsynUser, _: f64) -> AsynResult<()> {
+        self.status.done = true;
+        self.status.moving = false;
         self.call(Call::Stop)
     }
     fn set_position(&mut self, _: &AsynUser, _: f64) -> AsynResult<()> {
@@ -717,4 +719,41 @@ async fn a_refused_refresh_is_over() {
     assert_eq!(ioc.gate.nth(0), (0, Call::Poll));
     ioc.gate.open();
     assert!(wait_until_blocking(|| ioc.number(0, "SEVR") == 0.0));
+}
+
+/// The refused command was not the paused move's, which waits for Go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_command_leaves_a_paused_move_to_go() {
+    let ioc = Ioc::new("CQOFFPAUSED", 1, IDLE, |_| {}).await;
+    let trace = PortTrace::of("CQOFFPAUSED", &[0]);
+    ioc.put(0, "VAL", EpicsValue::Double(50.0)).await;
+    assert!(wait_until_blocking(|| ioc.number(0, "MOVN") == 1.0));
+    ioc.put(0, "SPMG", EpicsValue::Short(1)).await;
+    assert!(wait_until_blocking(|| {
+        ioc.reporters[0].report(|axis| Some(axis.status.clone()));
+        ioc.number(0, "MOVN") == 0.0
+    }));
+    let paused = ["DMOV", "MIP", "MISS"].map(|field| ioc.number(0, field));
+    assert_eq!(paused[0], 0.0);
+    ioc.gate.hold();
+    ioc.poll[0].try_send(PollCommand::ForcePoll(None)).unwrap();
+    assert_eq!(ioc.gate.nth(0), (0, Call::Poll));
+    // Taken while the axis was enabled.
+    ioc.power(0).await;
+    ioc.asyn().set_enable(0, false).unwrap();
+    ioc.gate.open();
+    trace
+        .until("port CQOFFPAUSED  or device 0 not enabled")
+        .await;
+    // A pass the refusal asked for would come ahead of this one.
+    ioc.reporters[0].report(|axis| Some(axis.status.clone().with_position(1.0)));
+    assert!(wait_until_blocking(|| ioc.number(0, "RBV") == 1.0));
+    let after = ["DMOV", "MIP", "MISS"].map(|field| ioc.number(0, field));
+    assert_eq!(after, paused);
+    ioc.asyn().set_enable(0, true).unwrap();
+    ioc.gate.hold();
+    ioc.put(0, "SPMG", EpicsValue::Short(3)).await;
+    let first = ioc.gate.first_command();
+    ioc.gate.open();
+    assert_eq!(first, (0, Call::Move));
 }

@@ -4394,7 +4394,8 @@ mod tests {
                 let sub = dir.path().join(case.to_string());
                 std::fs::create_dir(&sub).unwrap();
                 t.directory(&sub);
-                // the arrays of the run before
+                // the end of the file and the arrays of the run before
+                t.scans[1].saved_seek_pos = 4;
                 t.chans[1].points = 0;
                 t.scans[1].det[0].dxda = Some(vec![9.0; 2]);
                 t.scans[1].counter = 1;

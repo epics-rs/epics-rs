@@ -49,7 +49,6 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
 
 use epics_base_rs::runtime::task::block_on_sync;
 use epics_base_rs::server::database::PvDatabase;
@@ -70,9 +69,6 @@ const DBR_LONG: u16 = 5;
 
 /// `INVALID_ALARM` — the severity a waveform carries while `UDF` is still 1.
 const SEVR_INVALID: i32 = 3;
-
-/// How long a read waits before the circuit is declared silent.
-const READ_TIMEOUT: Duration = Duration::from_millis(2000);
 
 #[derive(Clone, Copy, Debug)]
 enum Loops {
@@ -100,7 +96,8 @@ struct Raw {
 impl Raw {
     fn connect(addr: SocketAddr) -> Self {
         let sock = TcpStream::connect(addr).expect("connect");
-        sock.set_read_timeout(Some(READ_TIMEOUT)).expect("timeout");
+        sock.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("timeout");
         Self { sock }
     }
 

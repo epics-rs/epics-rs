@@ -40,7 +40,7 @@ struct Raw {
 impl Raw {
     fn connect(addr: SocketAddr) -> Self {
         let sock = TcpStream::connect(addr).expect("connect");
-        sock.set_read_timeout(Some(Duration::from_secs(5)))
+        sock.set_read_timeout(Some(fact_budget::FACT_BUDGET))
             .expect("timeout");
         let mut raw = Self { sock };
         let mut h = CaHeader::new(CA_PROTO_VERSION);

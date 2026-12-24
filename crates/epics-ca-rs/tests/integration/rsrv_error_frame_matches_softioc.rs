@@ -93,7 +93,8 @@ struct Client {
 impl Client {
     fn connect(port: u16, minor: u16) -> Self {
         let sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .unwrap();
         let mut c = Self {
             sock,
             acc: Vec::new(),
@@ -989,7 +990,7 @@ async fn an_empty_pv_name_is_logged_at_each_refusal() {
     tokio::spawn(async move { server.run().await });
     let (udp_peer, tcp_peer, lines) = blocking(move || {
         let u = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        u.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        u.set_read_timeout(Some(fact_budget::FACT_BUDGET)).unwrap();
         let mut c = Client::connect(tcp, 13);
         let lines = errlog_lines(|| {
             let mut dg = hdr(CA_PROTO_VERSION, 0, 0, 13, 0, 0);

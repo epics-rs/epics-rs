@@ -1099,11 +1099,16 @@ impl MotorRecord {
         if !self.closed_loop_dol_collection() {
             return;
         }
+        let shown = (self.pos.val, self.pos.dval);
         self.pos.dval = self.internal.ldvl;
         if let Some(value) = self.internal.dol {
             self.pos.val = value;
             self.internal.asked = Some(Drive::Dol);
             self.collect_put();
+        }
+        if shown != (self.pos.val, self.pos.dval) {
+            self.mark(m::VAL | m::DVAL);
+            self.derive_diff();
         }
     }
 

@@ -354,7 +354,7 @@ impl MotorRecord {
 
     /// DIFF and RDIF from DVAL and DRBV (C 3764-3767, init_record
     /// 727-730), marked whether or not they moved.
-    fn derive_diff(&mut self) {
+    pub(super) fn derive_diff(&mut self) {
         self.pos.diff = self.pos.dval - self.pos.drbv;
         // C: rdif = NINT(diff / mres) -- raw step difference
         self.pos.rdif = if self.conv.mres != 0.0 {

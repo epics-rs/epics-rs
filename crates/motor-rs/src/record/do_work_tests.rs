@@ -2240,6 +2240,25 @@ fn a_dol_value_allowed_behind_a_stop_is_dropped_after_a_refused_one_too() {
     }
 }
 
+/// A client saw the put and what it made of VAL and DIFF.
+#[test]
+fn a_put_dropped_behind_a_stop_is_posted_as_dropped() {
+    let mut axis = Axis::led_to_five();
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), [Stop]);
+    axis.put("DVAL", EpicsValue::Double(4.0));
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.target(), [4.0, 4.0, 5.0, 5.0]);
+    axis.rec.test_monitor(EventMask::NONE);
+    assert_eq!(axis.stopped(3.0), []);
+    let posts = axis.rec.test_monitor(EventMask::NONE);
+    for (field, value) in [("VAL", 5.0), ("DVAL", 5.0), ("DIFF", 2.0), ("RDIF", 200.0)] {
+        assert_eq!(axis.rec.get_field(field).unwrap().to_f64(), Some(value));
+        let posted = posts.iter().any(|(name, _)| *name == field);
+        assert!(posted, "{field}: {posts:?}");
+    }
+}
+
 #[test]
 fn a_value_dol_gave_before_the_loop_was_opened_is_new_again() {
     for closed_before in [false, true] {

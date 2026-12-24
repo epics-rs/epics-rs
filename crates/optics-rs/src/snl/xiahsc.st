@@ -223,6 +223,7 @@ int    v_valid;
 
 %% int validateResponse(char *out, char *in);
 %% static double putTime(epicsTimeStamp at) { return at.secPastEpoch + at.nsec / 1e9; }
+%% static double timeNow(void) { epicsTimeStamp now; epicsTimeGetCurrent(&now); return putTime(now); }
 
 /*------------------------------------------------ 
   ------------------------------------------------   macros
@@ -454,11 +455,12 @@ int    v_valid;
 
 /*
  * Killed or calibrated at the time "voided": what was read or sent, and what
- * was asked until then, is void. A later put waits for the next position.
+ * was asked until then, is void. A later put waits for the next position. One
+ * that is dated in the future was made before the clock was set back.
  */
 #define VOID(VAR) {							\
   TAKE (VAR);								\
-  if (VAR##_at <= voided) VAR##_at = 0;					\
+  if (VAR##_at <= voided || VAR##_at > timeNow ()) VAR##_at = 0;	\
 }
 #define VOID_ORDERS(AXIS, LOW, HIGH, CENTER, GAP) {			\
   if (AXIS##_state != TARGET_LOST) {					\

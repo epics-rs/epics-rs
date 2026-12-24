@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::db_access::DbSubscription;
+use epics_libcom_rs::runtime::general_time;
 use fact_budget::FACT_BUDGET;
 use hsc1_mock::{Hsc1, Module};
 use optics_rs::snl::xia_slit::xia_slit;
@@ -1393,6 +1394,30 @@ async fn a_position_of_before_a_move_does_not_hold_the_next_put() {
         orders(&rig, n),
         ["!H-1 M 1400 1600", "!H-1 K", "!H-1 M 1600 1600"]
     );
+}
+
+/// The clock was set back between a put and a stop: the put is dated after
+/// the stop, and is void.
+#[epics_base_rs::epics_test]
+async fn a_put_before_the_clock_was_set_back_is_void() {
+    if rig::rerun() {
+        return;
+    }
+    let fast = |_| Some(general_time::get_current() + Duration::from_secs(1000));
+    general_time::register_event_provider("fast", 1, fast);
+    let rig = boot(|_| {}).await;
+    for (stop, l, r) in [("stop", 1.0, 2.0), ("calib", 0.0, 0.0)] {
+        epics_base_rs::stderr_println!("{stop}");
+        let from = rig.hsc.seen().len();
+        in_a_pass(&rig).await;
+        put_hsc(&rig, "l.TSE", "1").await;
+        put_hsc(&rig, "l", "1.5").await;
+        put_hsc(&rig, "l.TSE", "0").await;
+        put_hsc(&rig, stop, "1").await;
+        quiet().await;
+        h_at(&rig, l, r).await;
+        assert!(!orders(&rig, from).iter().any(|c| c.starts_with("!H-1 M")));
+    }
 }
 
 /// The start of a move is a target like any other while the move runs.

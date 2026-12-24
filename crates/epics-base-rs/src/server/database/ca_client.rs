@@ -1709,7 +1709,12 @@ mod tests {
         let running = Arc::new(Running::default());
         let going = Run::start(&running, RECORD);
         let waited = waiting(&running);
-        std::thread::sleep(SETTLE);
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        // A wake that finds the waiter: it has read which runs are going.
+        while running.ended.notify_all() == 0 {
+            assert!(std::time::Instant::now() < deadline, "never waited");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let later = Run::start(&running, RECORD);
         assert!(waited.recv_timeout(SETTLE).is_err(), "before the run ends");
         drop(going);

@@ -31,7 +31,6 @@ fn message(s: &str) -> CharPtr {
     CharPtr::from_bytes(s.as_bytes())
 }
 
-/// `"pvGet"` / `"pvPut"`, as `check_pending` names the call.
 /// The bytes of a C string argument, a null pointer's as `""`'s: C's
 /// `if (!pvName) pvName = "";`.
 fn text_or_empty(s: impl CSrc) -> Vec<u8> {
@@ -42,6 +41,7 @@ fn text_or_empty(s: impl CSrc) -> Vec<u8> {
     }
 }
 
+/// `"pvGet"` / `"pvPut"`, as `check_pending` names the call.
 fn call_name(ev: PvEventType) -> &'static str {
     match ev {
         PvEventType::Get => "pvGet",

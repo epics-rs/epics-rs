@@ -3476,6 +3476,7 @@ mod tests {
             }
             fn io_read_octet(&mut self, user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
                 self.waits.lock().unwrap().push(user.timeout.unwrap());
+                // not-a-wait: the time a reply takes on the line.
                 std::thread::sleep(REPLY_TIME);
                 let reply = self.replies.next().expect("a read past the own reply");
                 buf[..reply.len()].copy_from_slice(&reply);
@@ -9085,7 +9086,7 @@ mod tests {
         use epics_base_rs::runtime::interrupt_accept::InterruptGate;
         for (name, poll_delay) in [
             ("MB_PINI_READ_0", Duration::ZERO),
-            ("MB_PINI_READ_20", Duration::from_secs(20)),
+            ("MB_PINI_READ_LONG", fact_budget::FACT_BUDGET * 10),
         ] {
             let mut config = test_config(0, 4);
             config.poll_delay = poll_delay;
@@ -9117,7 +9118,7 @@ mod tests {
             handle.write_int32(read_reason, 0, 1).await.unwrap();
             assert!(int32_values(&mut rx).is_empty());
             gate.set(true);
-            let values = tokio::time::timeout(Duration::from_secs(10), async {
+            let values = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
                 loop {
                     let values = int32_values(&mut rx);
                     if !values.is_empty() {

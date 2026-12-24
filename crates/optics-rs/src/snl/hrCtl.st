@@ -142,11 +142,17 @@ double  D2;
 assign  D2 to "{P}HR{N}_2d2AO";
 
 /* E (energy) and Lambda (wavelength) */
+/* C defect: monitored E, lambda, theta1, theta2 and worldOff themselves, so a
+ * request landing in a pass was computed with in its middle. EReq and the
+ * others bring the events, ASK reads the value. */
 double  E;
 assign  E to "{P}HR{N}_EAO";
-monitor E;
+
+double  EReq;
+assign  EReq to "{P}HR{N}_EAO";
+monitor EReq;
 evflag  E_mon;
-sync    E E_mon;
+sync    EReq E_mon;
 
 double  EHi;
 assign  EHi to "{P}HR{N}_EAO.DRVH";
@@ -160,9 +166,12 @@ assign  ERdbk to "{P}HR{N}_ERdbkAO";
 double  lambda;
 double  lambdaNom;
 assign  lambda to "{P}HR{N}_LambdaAO";
-monitor lambda;
+
+double  lambdaReq;
+assign  lambdaReq to "{P}HR{N}_LambdaAO";
+monitor lambdaReq;
 evflag  lambda_mon;
-sync    lambda lambda_mon;
+sync    lambdaReq lambda_mon;
 
 double  lambdaHi;
 assign  lambdaHi to "{P}HR{N}_LambdaAO.DRVH";
@@ -176,9 +185,12 @@ assign  lambdaRdbk to "{P}HR{N}_LambdaRdbkAO";
 /* theta 1 (angle between beam and crystal planes) */
 double  theta1;
 assign  theta1 to "{P}HR{N}_Theta1AO";
-monitor theta1;
+
+double  theta1Req;
+assign  theta1Req to "{P}HR{N}_Theta1AO";
+monitor theta1Req;
 evflag  theta1_mon;
-sync    theta1 theta1_mon;
+sync    theta1Req theta1_mon;
 
 double  theta1Hi;
 assign  theta1Hi to "{P}HR{N}_Theta1AO.DRVH";
@@ -214,9 +226,12 @@ assign  phi1Rdbk to "{P}HR{N}_phi1RdbkAO";
 /* theta 2 (angle between beam and crystal planes) */
 double  theta2;
 assign  theta2 to "{P}HR{N}_Theta2AO";
-monitor theta2;
+
+double  theta2Req;
+assign  theta2Req to "{P}HR{N}_Theta2AO";
+monitor theta2Req;
 evflag  theta2_mon;
-sync    theta2 theta2_mon;
+sync    theta2Req theta2_mon;
 
 double  theta2Nom;
 
@@ -405,9 +420,12 @@ evflag  phi2MotRdbkPseudo_mon;
 /* Support for chasing wandering beam: rotate both crystals by same angle. */
 double  worldOff;
 assign  worldOff to "{P}HR{N}_worldOffAO";
-monitor worldOff;
+
+double  worldOffReq;
+assign  worldOffReq to "{P}HR{N}_worldOffAO";
+monitor worldOffReq;
 evflag  worldOff_mon;
-sync    worldOff worldOff_mon;
+sync    worldOffReq worldOff_mon;
 
 double  worldTweakVal;
 assign  worldTweakVal to "{P}HR{N}_worldTweakAI";
@@ -505,6 +523,13 @@ double D2uR;
 double temp;
 
 #include "monoMove.h"
+#define ASKED_THETA2	5
+#define ASKED_WORLD	6
+#define REQUESTS	ASK(ASKED_WORLD, worldOff, worldOff_mon, 0, 0); \
+	ASK(ASKED_THETA2, theta2, theta2_mon, theta2Lo, theta2Hi); \
+	ASK(ASKED_THETA, theta1, theta1_mon, theta1Lo, theta1Hi); \
+	ASK(ASKED_LAMBDA, lambda, lambda_mon, lambdaLo, lambdaHi); \
+	ASK(ASKED_E, E, E_mon, ELo, EHi)
 #define LS_PHI1	1
 #define LS_PHI2	4
 #define MOTORS_DONE	(AT_REST(LS_PHI1, phi1MotCmd, phi1Dmov) \
@@ -567,6 +592,24 @@ ss hr_Ctl
 			}%
 			pvPut(phi1MotName);
 			pvPut(phi2MotName);
+			efClear(H1_mon);
+			efClear(K1_mon);
+			efClear(L1_mon);
+			efClear(A1_mon);
+			efClear(H2_mon);
+			efClear(K2_mon);
+			efClear(L2_mon);
+			efClear(A2_mon);
+			efClear(phi1Off_mon);
+			efClear(phi2Off_mon);
+			efClear(useSetMode_mon);
+			efClear(opMode_mon);
+			efClear(Geom_mon);
+			pvGet(E);
+			pvGet(lambda);
+			pvGet(theta1);
+			pvGet(theta2);
+			pvGet(worldOff);
 			initSeq = 1;
 		} state dInputChanged
 
@@ -616,34 +659,13 @@ ss hr_Ctl
 		}
 		when (initSeqDone && delay(.1)) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmdEnter: initSeqDone\n");
-			efClear(H1_mon);
-			efClear(K1_mon);
-			efClear(L1_mon);
-			efClear(A1_mon);
-			efClear(H2_mon);
-			efClear(K2_mon);
-			efClear(L2_mon);
-			efClear(A2_mon);
-			efClear(E_mon);
-			efClear(lambda_mon);
-			efClear(theta1_mon);
-			efClear(theta2_mon);
-			efClear(phi1Off_mon);
-			efClear(phi2Off_mon);
-			efClear(worldOff_mon);
-			efClear(useSetMode_mon);
-			efClear(opMode_mon);
-			efClear(Geom_mon);
 		} state waitForCmndReady
 
 	    when (!initSeqDone) {
 		} state initSequence
 	}
 
-	/* C defect: the opAck arm went back through waitForCmndEnter, whose
-	 * efClears dropped a request landing in its delay, such as a move put
-	 * just after the ack, and left Moving Busy. It comes here, past the
-	 * efClears, which only a pass that put a requested value needs. */
+	/* The opAck arm comes here, as it needs no delay. */
 	state waitForCmndReady {
 		when () {
 			phi1MotRdbkEcho = phi1MotRdbk;
@@ -704,7 +726,10 @@ ss hr_Ctl
 			opAck = 0;
 			pvPut(opAck);
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmndEnter: Moving=%d; Done=%d\n", pVar->hr_Moving, pVar->hr_Done);
-			if (hr_Moving && hr_Done) {
+			READY_FOR_REQUESTS;
+			if (asked) {
+				hr_Done = 0;
+			} else if (hr_Moving && hr_Done) {
 				if (hrCtlDebug) %%printf("hrCtl:waitForCmndEnter: asserting 'done'.\n");
 				hr_Moving=0; hr_Done = 0;
 				pvPut(hr_Moving);
@@ -743,26 +768,10 @@ ss hr_Ctl
 			efSet(phi2MotRdbkPseudo_mon);
 		} state updateRdbk
 
-		when (efTest(E_mon)) {
-			if (hrCtlDebug) %%printf("hrCtl:waitForCmd: E_mon\n");
-			efClear(E_mon);
-		} state eChanged
-   
-		when (efTest(lambda_mon)) {
-			if (hrCtlDebug) %%printf("hrCtl:waitForCmd: lambda_mon\n");
-			efClear(lambda_mon);
-		} state lChanged
-   
-		when (efTest(theta1_mon) || efTest(theta2_mon)) {
-			if (hrCtlDebug) %%printf("hrCtl:waitForCmd: theta*_mon\n");
-			efClear(theta1_mon);
-			efClear(theta2_mon);
-		} state thChanged
-   
-		when (efTest(worldOff_mon)) {
-			if (hrCtlDebug) %%printf("hrCtl:waitForCmd: worldOff_mon\n");
-			efClear(worldOff_mon);
-		} state calcMovements
+		when (asked || efTest(E_mon) || efTest(lambda_mon) || efTest(theta1_mon) ||
+				efTest(theta2_mon) || efTest(worldOff_mon)) {
+			REQUESTS;
+		} state request
 
 		when (efTest(phi1Off_mon) || efTest(phi2Off_mon)) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmd: phi*Off_mon\n");
@@ -788,6 +797,8 @@ ss hr_Ctl
 			efClear(useSetMode_mon);
 			EHi=0; pvPut(EHi);
 			ELo=0; pvPut(ELo);
+			/* As the ao clamped it between the two. */
+			pvGet(E);
 			lambdaHi=0; pvPut(lambdaHi);
 			lambdaLo=0; pvPut(lambdaLo);
 			theta1Hi=0; pvPut(theta1Hi);
@@ -849,6 +860,40 @@ ss hr_Ctl
 		
 		when ((!phi1Dmov || !phi2Dmov) && delay(.1)) {
 		} state updateRdbk
+	}
+
+	state request {
+		when (asked == ASKED_E) {
+			if (hrCtlDebug) %%printf("hrCtl:waitForCmd: E_mon\n");
+			TAKE(E);
+		} state eChanged
+
+		when (asked == ASKED_LAMBDA) {
+			if (hrCtlDebug) %%printf("hrCtl:waitForCmd: lambda_mon\n");
+			TAKE(lambda);
+		} state lChanged
+
+		when (asked == ASKED_THETA) {
+			if (hrCtlDebug) %%printf("hrCtl:waitForCmd: theta*_mon\n");
+			TAKE(theta1);
+		} state thChanged
+
+		when (asked == ASKED_THETA2) {
+			if (hrCtlDebug) %%printf("hrCtl:waitForCmd: theta*_mon\n");
+			TAKE(theta2);
+		} state thChanged
+
+		when (asked == ASKED_WORLD) {
+			if (hrCtlDebug) %%printf("hrCtl:waitForCmd: worldOff_mon\n");
+			TAKE(worldOff);
+		} state calcMovements
+
+		when (asked == ASKED_AGAIN) {
+			asked = 0;
+		} state thChanged
+
+		when () {
+		} state waitForCmnd
 	}
 
 	state checkAutoMode {
@@ -995,7 +1040,8 @@ ss hr_Ctl
 			pvPut(EHi);
 			pvPut(ELo);
 			pvPut(opAlert);
-		} state thChanged
+			ASK_AGAIN;
+		} state request
 	}
 
 	state tweak {
@@ -1323,6 +1369,10 @@ ss hr_Ctl
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:moveHR entry\n");
 		}
+		when (held && !putVals) {
+			hr_Done = 1;
+		} state waitForCmndEnter
+
 		when (autoMode || putVals) {
 			if (hrCtlDebug) %%printf("hrCtl:moveHR: putting to motors\n");
 			sent = 0;
@@ -1340,8 +1390,7 @@ ss hr_Ctl
 				RECALL(LS_PHI2, phi2MotStop);
 				MOVE_REFUSED;
 			}
-			putVals = 0;
-			pvPut(putVals);
+			PUT_DONE;
 			causedMove = 1;
 			LS_COMMANDED;
 		} state updateRdbk
@@ -1435,6 +1484,8 @@ ss hr_Ctl
 				REFUSE("A motor refused the move");
 				MOVE_REFUSED;
 			}
+			HOLD_REQUESTS(STRAYED(LS_PHI1, phi1MotCmd, phi1MotDesired)
+				|| STRAYED(LS_PHI2, phi2MotCmd, phi2MotDesired));
 			causedMove = 0;
 			sent = 0;
 		}  state waitForCmndEnter

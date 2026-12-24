@@ -112,15 +112,6 @@ macro_rules! seqg_escaped {
     ($env:ident, r#"printf("kohzuCtl:thetaLimits\n");"#) => {
         printf("kohzuCtl:thetaLimits\n", &[])
     };
-    ($env:ident, r#"printf("kohzuCtl:busyChanged\n to Moving and E changed");"#) => {
-        printf("kohzuCtl:busyChanged\n to Moving and E changed", &[])
-    };
-    ($env:ident, r#"printf("kohzuCtl:busyChanged\n to Moving and lambda changed");"#) => {
-        printf("kohzuCtl:busyChanged\n to Moving and lambda changed", &[])
-    };
-    ($env:ident, r#"printf("kohzuCtl:busyChanged\n to Moving and theta changed");"#) => {
-        printf("kohzuCtl:busyChanged\n to Moving and theta changed", &[])
-    };
     ($env:ident, r#"printf("kohzuCtl:busyChanged\n to Moving but unclear why");"#) => {
         printf("kohzuCtl:busyChanged\n to Moving but unclear why", &[])
     };

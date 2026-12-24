@@ -700,13 +700,12 @@ async fn an_e_put_queued_after_auto_mode_moves() {
     eventually_near(&ioc, "K:y.VAL", -17.77).await;
 }
 
-/// updateRdbk takes no command while the motors move: the next
-/// waitForCmndEnter drops the theta setpoint raised meanwhile, and a theta
-/// HLM put waits for the move (C kohzuIoc oracle: theta 20 and th.HLM 85
-/// put during the move to 30 leave DRVH 89 until it stops, then th.VAL 30,
-/// BraggThetaAO 20, DRVH 85, "Theta Motor Soft Limits Changed", Done).
+/// updateRdbk takes no command while the motors move: a theta setpoint and a
+/// theta HLM put then wait for the end of the move (C kohzuIoc oracle: theta
+/// 20 and th.HLM 85 put during the move to 30 leave DRVH 89 until it stops,
+/// then DRVH 85; C shows theta 20 there with th.VAL left at 30).
 #[epics_base_rs::epics_test]
-async fn a_setpoint_put_during_a_move_is_dropped() {
+async fn a_setpoint_put_during_a_move_waits_for_its_end() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
@@ -734,18 +733,11 @@ async fn a_setpoint_put_during_a_move_is_dropped() {
     assert_near(&ioc, "K:th.VAL", 30.0).await;
     assert_near(&ioc, "K:BraggThetaAO.DRVH", drvh).await;
     motors_done(&ioc).await;
-    eventually(|| async {
-        let msg1 = string_of(&ioc, "K:KohzuSeqMsg1SI").await;
-        if msg1 == "Theta Motor Soft Limits Changed" {
-            Ok(())
-        } else {
-            Err(format!("SeqMsg1 {msg1:?}"))
-        }
-    })
-    .await;
+    eventually_near(&ioc, "K:th.VAL", 20.0).await;
     eventually_near(&ioc, "K:BraggThetaAO.DRVH", 85.0).await;
+    motors_done(&ioc).await;
     eventually_near(&ioc, "K:KohzuMoving", 0.0).await;
-    assert_near(&ioc, "K:th.VAL", 30.0).await;
+    assert_near(&ioc, "K:th.VAL", 20.0).await;
     assert_near(&ioc, "K:BraggThetaAO", 20.0).await;
 }
 
@@ -1094,14 +1086,25 @@ async fn moves_to(ioc: &PvDatabase, theta: f64) {
     }
 }
 
+/// Z's VAL once a move has put it elsewhere than `z`.
+async fn sent_from(ioc: &PvDatabase, z: f64) -> f64 {
+    eventually(|| async {
+        match f64_of(ioc, "K:z.VAL").await {
+            v if (v - z).abs() > 1e-3 => Ok(()),
+            v => Err(format!("K:z.VAL {v}")),
+        }
+    })
+    .await;
+    f64_of(ioc, "K:z.VAL").await
+}
+
 /// A `req` request landing while the move to `to` holds the program in
-/// updateRdbk is taken at waitForCmndEnter's clears, as C's monitored var
-/// kept it, so the next tweak by `step` starts from `dropped`
-/// (`kohzuCtl.st:677-683`).
-async fn a_request_dropped_during_a_move_is_the_tweak_base(
+/// updateRdbk is carried out after it, and the next tweak by `step` starts
+/// from it.
+async fn a_request_during_a_move_is_the_tweak_base(
     req: &str,
     to: f64,
-    dropped: f64,
+    then: f64,
     [tweak, inc]: [&str; 2],
     step: f64,
 ) {
@@ -1112,28 +1115,24 @@ async fn a_request_dropped_during_a_move_is_the_tweak_base(
     put_process(&ioc, "K:KohzuModeBO", 1.0).await;
     put_process(&ioc, req, to).await;
     // Z's VAL is the move's last motor put.
-    eventually(|| async {
-        match f64_of(&ioc, "K:z.VAL").await {
-            v if (v - z).abs() > 1e-3 => Ok(()),
-            v => Err(format!("K:z.VAL {v}")),
-        }
-    })
-    .await;
-    put_process(&ioc, req, dropped).await;
+    let z = sent_from(&ioc, z).await;
+    put_process(&ioc, req, then).await;
     task::sleep(Duration::from_millis(300)).await;
+    motors_done(&ioc).await;
+    sent_from(&ioc, z).await;
     motors_done(&ioc).await;
     idle(&ioc, "K:KohzuOperAckBO", "K:KohzuSeqMsg1SI").await;
     put_process(&ioc, tweak, step).await;
     put_process(&ioc, inc, 1.0).await;
-    eventually_near(&ioc, req, dropped + step).await;
+    eventually_near(&ioc, req, then + step).await;
 }
 
 #[epics_base_rs::epics_test]
-async fn a_theta_request_dropped_during_a_move_is_the_tweak_base() {
+async fn a_theta_request_during_a_move_is_the_tweak_base() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    a_request_dropped_during_a_move_is_the_tweak_base(
+    a_request_during_a_move_is_the_tweak_base(
         "K:BraggThetaAO",
         30.0,
         20.0,
@@ -1144,11 +1143,11 @@ async fn a_theta_request_dropped_during_a_move_is_the_tweak_base() {
 }
 
 #[epics_base_rs::epics_test]
-async fn an_e_request_dropped_during_a_move_is_the_tweak_base() {
+async fn an_e_request_during_a_move_is_the_tweak_base() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    a_request_dropped_during_a_move_is_the_tweak_base(
+    a_request_during_a_move_is_the_tweak_base(
         "K:BraggEAO",
         11.955,
         12.524,
@@ -1159,11 +1158,11 @@ async fn an_e_request_dropped_during_a_move_is_the_tweak_base() {
 }
 
 #[epics_base_rs::epics_test]
-async fn a_lambda_request_dropped_during_a_move_is_the_tweak_base() {
+async fn a_lambda_request_during_a_move_is_the_tweak_base() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    a_request_dropped_during_a_move_is_the_tweak_base(
+    a_request_during_a_move_is_the_tweak_base(
         "K:BraggLambdaAO",
         1.2,
         1.0,

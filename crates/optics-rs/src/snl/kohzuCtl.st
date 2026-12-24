@@ -89,6 +89,8 @@ assign  kohzuMoving to "{P}KohzuMoving";
 monitor kohzuMoving;
 evflag  kMbusy;
 sync    kohzuMoving kMbusy;
+short   movingNow;
+assign  movingNow to "{P}KohzuMoving";
 
 short   kohzuDone; 
 
@@ -123,8 +125,8 @@ assign  D to "{P}Bragg2dSpacingAO";
 /* E, Lambda, and Theta */
 /* C defect: monitored E and lambda themselves, so an event landing
  * between a pass's assign and its put, such as the clamp a lattice
- * change's DRVH/DRVL puts post, was put as the pass's value. Requests
- * land in EReq and lambdaReq, which the request arms take. */
+ * change's DRVH/DRVL puts post, was put as the pass's value. EReq and
+ * lambdaReq bring the events, ASK reads the value. */
 double  E;
 assign  E to "{P}BraggEAO";
 
@@ -163,8 +165,8 @@ assign  lambdaRdbk to "{P}BraggLambdaRdbkAO";
 
 /* C defect: monitored theta itself, so a theta event landing after
  * thChanged clamped it, such as the unclamped echo of the put that led
- * there, replaced the theta calcMovements moved to. Requests land in
- * thetaReq, which the request arms take into theta. */
+ * there, replaced the theta calcMovements moved to. thetaReq
+ * brings the events, ASK reads the value. */
 double  theta;
 assign  theta to "{P}BraggThetaAO";
 
@@ -574,6 +576,9 @@ double prev_zMotDesired;
 int willViolateLimit;
 
 #include "monoMove.h"
+#define REQUESTS	ASK(ASKED_THETA, theta, theta_mon, thetaLo, thetaHi); \
+	ASK(ASKED_LAMBDA, lambda, lambda_mon, lambdaLo, lambdaHi); \
+	ASK(ASKED_E, E, E_mon, ELo, EHi)
 #define LS_THETA	1
 #define LS_Y	4
 #define LS_Z	16
@@ -601,6 +606,13 @@ state init {
 state initSequence {
 	when (initSeq == 0) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:initSequence:initSeq=0\n");
+		efClear(H_mon);
+		efClear(K_mon);
+		efClear(L_mon);
+		efClear(A_mon);
+		pvGet(E);
+		pvGet(lambda);
+		pvGet(theta);
 		hc = 12.3984244;
 		radConv = 57.2958;
 		thetaMotStop = 1;
@@ -692,17 +704,7 @@ state initSequence {
 state waitForCmndEnter {
 	when (initSeqDone && delay(.1)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmndEnter:initSeqDone\n");
-		efClear(H_mon);
-		efClear(K_mon);
-		efClear(L_mon);
-		efClear(A_mon);
-		/* C's monitored E, lambda and theta kept a request dropped here.
-		 * pvGet reads it from the PV: EReq, lambdaReq and thetaReq can
-		 * still hold the late echo of an earlier put. */
-		if (efTestAndClear(E_mon)) pvGet(E);
 		efClear(kMbusy);
-		if (efTestAndClear(lambda_mon)) pvGet(lambda);
-		if (efTestAndClear(theta_mon)) pvGet(theta);
 	} state waitForCmndReady
 
 	when (!initSeqDone) {
@@ -711,9 +713,7 @@ state waitForCmndEnter {
 
 /* C defect: busyChanged's Done arm, taken on the echo of the pvPut of
  * kohzuMoving below, and the opAck arm went back through waitForCmndEnter,
- * whose efClears dropped a request landing in its delay, such as a client's
- * next move once it sees Done, and left KohzuMoving Busy. They come here,
- * past the efClears, which only a pass that put E, lambda or theta needs. */
+ * whose efClear drops the Busy of a move put in its delay. They come here. */
 state waitForCmndReady {
 	when () {
 		thetaMotRdbkEcho = thetaMotRdbk;
@@ -751,7 +751,10 @@ state waitForCmndReady {
 		opAck = 0;
 		pvPut(opAck);
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmndEnter: kohzuMoving=%d; kohzuDone=%d\n", kohzuMoving, kohzuDone);
-		if (kohzuMoving && kohzuDone) {
+		READY_FOR_REQUESTS;
+		if (asked) {
+			kohzuDone = 0;
+		} else if (kohzuMoving && kohzuDone) {
 			if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmndEnter: asserting 'done'.\n");
 			kohzuMoving=0; kohzuDone = 0;
 			pvPut(kohzuMoving);
@@ -795,23 +798,14 @@ state waitForCmnd {
 		efSet(thetaMotRdbkPseudo_mon);
 	} state updateRdbk
 
-	when (efTestAndClear(E_mon)) {
-		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:E_mon\n");
-		E = EReq;
-	} state eChanged
-
-	when (efTestAndClear(lambda_mon)) {
-		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:lambda_mon\n");
-		lambda = lambdaReq;
-	} state lChanged
-
-	when (efTestAndClear(theta_mon)) {
-		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:theta_mon\n");
-		theta = thetaReq;
-	} state thChanged
+	when (asked || efTest(E_mon) || efTest(lambda_mon) || efTest(theta_mon)) {
+		REQUESTS;
+	} state request
 
 	when (efTestAndClear(kMbusy)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:kMbusy\n");
+		pvGet(movingNow);
+		REQUESTS;
 	} state busyChanged
 
 	when (putVals && delay(.1)) {
@@ -848,6 +842,30 @@ state waitForCmnd {
 		sprintf(seqMsg2, " ");
 		pvPut(seqMsg2);
 	} state waitForCmndReady
+}
+
+state request {
+	when (asked == ASKED_E) {
+		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:E_mon\n");
+		TAKE(E);
+	} state eChanged
+
+	when (asked == ASKED_LAMBDA) {
+		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:lambda_mon\n");
+		TAKE(lambda);
+	} state lChanged
+
+	when (asked == ASKED_THETA) {
+		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:theta_mon\n");
+		TAKE(theta);
+	} state thChanged
+
+	when (asked == ASKED_AGAIN) {
+		asked = 0;
+	} state thChanged
+
+	when () {
+	} state waitForCmnd
 }
 
 state tweak {
@@ -918,8 +936,6 @@ state tweak {
 state dInputChanged {
 	when () {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:dInputChanged\n");
-		/* C's monitored theta already held a request that landed. */
-		if (efTest(theta_mon)) theta = thetaReq;
 		autoMode = 0;
 		pvPut(autoMode);
 		sprintf(seqMsg2, "Set to Manual Mode");
@@ -936,7 +952,8 @@ state dInputChanged {
 		ELo = hc/lambdaHi;
 		pvPut(ELo);
 		pvPut(opAlert);
-	} state thChanged
+		ASK_AGAIN;
+	} state request
 }
 
 state thetaLimits {
@@ -972,25 +989,12 @@ state thetaLimits {
  * to -1) but the Busy PV does get activated. A SNL evflag has been added
  * for the busy and the following state added to handle this situation.       */
 state busyChanged {
-	when (kohzuMoving > 0 && efTest(E_mon)) {
-		if (kohzuCtlDebug) %%printf("kohzuCtl:busyChanged\n to Moving and E changed");
-		efClear(E_mon);
-		E = EReq;
-	} state eChanged
-	when (kohzuMoving > 0 && efTest(lambda_mon)) {
-		if (kohzuCtlDebug) %%printf("kohzuCtl:busyChanged\n to Moving and lambda changed");
-		efClear(lambda_mon);
-		lambda = lambdaReq;
-	} state lChanged
-	when (kohzuMoving > 0 && efTest(theta_mon)) {
-		if (kohzuCtlDebug) %%printf("kohzuCtl:busyChanged\n to Moving and theta changed");
-		efClear(theta_mon);
-		theta = thetaReq;
-	} state thChanged
-	when (kohzuMoving > 0) {
+	when (asked) {
+	} state request
+	when (movingNow > 0) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:busyChanged\n to Moving but unclear why");
 	} state eChanged
-	when (kohzuMoving == 0) {
+	when () {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:busyChanged\n to Done");
 	} state waitForCmndReady
 }
@@ -1180,6 +1184,10 @@ state moveKohzu {
 		kohzuDone = 1;
 	} state waitForCmndEnter
 
+	when (held && !putVals) {
+		kohzuDone = 1;
+	} state waitForCmndEnter
+
 	when (autoMode || putVals || useSetMode) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:moveKohzu:auto|put\n");
 		if (speedControl) {
@@ -1218,8 +1226,7 @@ state moveKohzu {
 			RECALL(LS_Z, zStop);
 			MOVE_REFUSED;
 		}
-		putVals = 0;
-		pvPut(putVals);
+		PUT_DONE;
 		causedMove = 1;
 		LS_COMMANDED;
 	} state updateRdbk
@@ -1349,6 +1356,9 @@ state thetaMotStopped {
 			REFUSE("A motor refused the move");
 			MOVE_REFUSED;
 		}
+		HOLD_REQUESTS(STRAYED(LS_THETA, thetaMotCmd, thetaMotDesired)
+			|| STRAYED(LS_Y, yMotCmd, yMotDesired)
+			|| STRAYED(LS_Z, zMotCmd, zMotDesired));
 		causedMove = 0;
 		sent = 0;
 	} state waitForCmndEnter

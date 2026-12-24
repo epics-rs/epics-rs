@@ -979,10 +979,9 @@ async fn moves_to(ioc: &PvDatabase, theta: f64) {
 }
 
 /// A theta request landing while the move to 20 holds the program in
-/// updateRdbk is taken at waitForCmndEnter's clears, as C's monitored theta
-/// kept it, so the next tweak starts from it (`ml_monoCtl.st:632-637`).
+/// updateRdbk is carried out after it, and the next tweak starts from it.
 #[epics_base_rs::epics_test]
-async fn a_theta_request_dropped_during_a_move_is_the_tweak_base() {
+async fn a_theta_request_during_a_move_is_the_tweak_base() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
@@ -998,6 +997,8 @@ async fn a_theta_request_dropped_during_a_move_is_the_tweak_base() {
     wait_near(&ioc, "M:z.VAL", z_of(20.0)).await;
     post(&ioc, "M:ml_monoTheta", EpicsValue::Double(30.0));
     task::sleep(Duration::from_millis(300)).await;
+    motors_done(&ioc).await;
+    wait_near(&ioc, "M:z.VAL", z_of(30.0)).await;
     motors_done(&ioc).await;
     idle(&ioc, "M:ml_monoOperAck", "M:ml_monoSeqMsg1").await;
     put_process(&ioc, "M:ml_monoThetaTweak", 1.0).await;

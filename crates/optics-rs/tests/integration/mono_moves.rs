@@ -9,7 +9,7 @@ use epics_base_rs::server::access_security::parse_acf;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_base_rs::server::record::{DbLinkType, DevSup, Dset, register_device_row};
+use epics_base_rs::server::record::{DbLinkType, DevSup, Dset, PutCallback, register_device_row};
 use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
@@ -31,6 +31,7 @@ struct Prog {
     e: &'static str,
     e_rdbk: &'static str,
     theta: &'static str,
+    lattice: &'static str,
     alert: &'static str,
     msg1: &'static str,
     msg2: &'static str,
@@ -56,6 +57,7 @@ static KOHZU: Prog = Prog {
     e: "M:BraggEAO",
     e_rdbk: "M:BraggERdbkAO",
     theta: "M:BraggThetaAO",
+    lattice: "M:BraggAAO",
     alert: "M:KohzuAlertBO",
     msg1: "M:KohzuSeqMsg1SI",
     msg2: "M:KohzuSeqMsg2SI",
@@ -81,6 +83,7 @@ static SOFT: Prog = Prog {
     e: "M:m:E.VAL",
     e_rdbk: "M:m:ERdbk",
     theta: "M:m:Theta.VAL",
+    lattice: "M:m:A",
     alert: "M:m:Alert",
     msg1: "M:m:SeqMsg1",
     msg2: "M:m:SeqMsg2",
@@ -106,6 +109,7 @@ static ML: Prog = Prog {
     e: "M:ml_monoE",
     e_rdbk: "M:ml_monoERdbk",
     theta: "M:ml_monoTheta",
+    lattice: "M:ml_monoD",
     alert: "M:ml_monoAlert",
     msg1: "M:ml_monoSeqMsg1",
     msg2: "M:ml_monoSeqMsg2",
@@ -131,6 +135,7 @@ static HR: Prog = Prog {
     e: "M:HR1_EAO",
     e_rdbk: "M:HR1_ERdbkAO",
     theta: "M:HR1_Theta1AO",
+    lattice: "M:HR1_A1AO",
     alert: "M:HR1_AlertBO",
     msg1: "M:HR1_SeqMsg1SI",
     msg2: "M:HR1_SeqMsg2SI",
@@ -596,11 +601,15 @@ impl Scene {
             && (self.at(r) - SWITCH).abs() < 0.3
     }
 
+    /// The energy of the first angle at `degrees`.
+    fn energy(&self, r: &Rig, degrees: f64) -> f64 {
+        let sin = |degrees: f64| (degrees / 57.29577951308232).sin();
+        r.f(self.prog.e) * sin(r.f(self.prog.theta)) / sin(degrees)
+    }
+
     /// A new energy, the one of the first angle at `degrees`.
     async fn request(&self, r: &Rig, degrees: f64) {
-        let sin = |degrees: f64| (degrees / 57.29577951308232).sin();
-        let now = r.f(self.prog.e) * sin(r.f(self.prog.theta));
-        r.put(self.prog.e, now / sin(degrees)).await;
+        r.put(self.prog.e, self.energy(r, degrees)).await;
     }
 
     /// The first motor is moved by its own record.
@@ -1054,11 +1063,284 @@ impl Scene {
     }
 }
 
+/// A request shown is a request carried out: a new energy while the program is
+/// at something else.
+impl Scene {
+    /// Moving from 10 to 11 degrees in Auto, and past 10.2.
+    async fn on_the_way(&self) -> (Rig, DbSubscription) {
+        let (r, _) = self.start().await;
+        let moving = self.sent_to(&r, 11.0).await;
+        self.under_way(&r).await;
+        (r, moving)
+    }
+
+    async fn under_way(&self, r: &Rig) {
+        r.until("the first motor on its way", |r| self.at(r) > 10.2)
+            .await;
+    }
+
+    /// The motors stand where they are, and the program sends them nowhere.
+    async fn stays(&self, r: &Rig) {
+        let motors = |r: &Rig| -> Vec<f64> {
+            let of = |m: &&str| ["VAL", "RBV", "DMOV"].map(|f| r.f(&format!("{m}.{f}")));
+            r.prog.motors.iter().flat_map(of).collect()
+        };
+        let before = motors(r);
+        r.idle().await;
+        r.idle().await;
+        let now = motors(r);
+        let same = before.iter().zip(&now).all(|(b, n)| (b - n).abs() < 1e-3);
+        assert!(same, "{before:?} {now:?} {}", r.shown());
+    }
+
+    async fn stop(&self, r: &Rig) {
+        r.put(&self.first("STOP"), 1.0).await;
+    }
+
+    /// A move was stopped with `e` waiting, which is shown and not done.
+    async fn held(&self, r: &Rig, e: f64) {
+        r.rests().await;
+        let shown = r.shown();
+        assert!((r.f(r.prog.e) / e - 1.0).abs() < 1e-6, "not {e}: {shown}");
+        assert_eq!(r.f(r.prog.mode), 1.0, "{shown}");
+        assert_eq!(r.f(r.prog.put), 0.0, "{shown}");
+        assert_eq!(
+            r.s(r.prog.msg1),
+            "Move stopped, new request not done",
+            "{shown}"
+        );
+        assert_eq!(r.s(r.prog.msg2), "Hit MOVE to do it", "{shown}");
+        assert_eq!(r.f(r.prog.alert), 1.0, "{shown}");
+        assert!(self.at(r) < 10.5, "{shown}");
+        self.stays(r).await;
+    }
+
+    async fn a_request_in_a_move(self) {
+        let (r, moving) = self.on_the_way().await;
+        self.request(&r, 10.5).await;
+        self.at_when_done(&r, moving, 10.5).await;
+    }
+
+    /// The new energy comes while the program ends the lattice change's pass.
+    async fn a_request_after_a_lattice_change(self) {
+        let r = local(self.prog, &self.axes, "").await;
+        self.auto(&r).await;
+        r.ready(0.0).await;
+        let was = r.f(self.prog.e);
+        r.put(self.prog.lattice, r.f(self.prog.lattice) * 0.99)
+            .await;
+        r.until("the lattice change taken", |r| {
+            r.f(r.prog.e) != was
+                && ["waitForCmndEnter", "waitForCmnd"]
+                    .map(Some)
+                    .contains(&seq_current_state(r.tid))
+        })
+        .await;
+        let e = was * 0.9;
+        r.put(self.prog.e, e).await;
+        r.put(self.prog.put, 1.0).await;
+        r.until("Put taken", |r| r.f(r.prog.put) == 0.0).await;
+        r.rests().await;
+        let shown = r.shown();
+        for e_of in [self.prog.e, self.prog.e_rdbk] {
+            assert!((r.f(e_of) / e - 1.0).abs() < 1e-4, "not {e}: {shown}");
+        }
+        let off = self.at(&r) - r.f(self.prog.theta);
+        assert!(off.abs() < 1e-3, "{shown}");
+    }
+
+    /// It waits for Put, as one typed at rest does.
+    async fn a_request_in_a_manual_move(self) {
+        let (r, _) = self.start().await;
+        r.ready(0.0).await;
+        self.request(&r, 11.0).await;
+        r.idle().await;
+        r.put(self.prog.put, 1.0).await;
+        self.under_way(&r).await;
+        self.request(&r, 10.5).await;
+        r.until("the move over", |r| {
+            r.f(&self.first("DMOV")) == 1.0 && seq_idle_state(r.tid) == Some("waitForCmnd")
+        })
+        .await;
+        assert!((self.at(&r) - 11.0).abs() < 1e-3, "{}", r.shown());
+        assert_eq!(r.f(self.prog.mode), 0.0, "{}", r.shown());
+        self.stays(&r).await;
+        self.put_to(&r, 10.5).await;
+    }
+
+    /// A new lattice typed in a move is taken after it, as at rest.
+    async fn a_lattice_change_in_a_move(self) {
+        let (r, _) = self.on_the_way().await;
+        let was = r.f(self.prog.lattice);
+        r.put(self.prog.lattice, was * 0.99).await;
+        r.until("the lattice change taken", |r| {
+            r.f(r.prog.mode) == 0.0 && seq_idle_state(r.tid) == Some("waitForCmnd")
+        })
+        .await;
+        assert!((self.at(&r) - 11.0).abs() < 1e-3, "{}", r.shown());
+        assert_eq!(r.s(self.prog.msg2), "Set to Manual Mode", "{}", r.shown());
+    }
+
+    async fn a_stop_with_a_request_waiting(self) {
+        let (r, _) = self.on_the_way().await;
+        let e = self.energy(&r, 10.6);
+        r.put(self.prog.e, e).await;
+        self.stop(&r).await;
+        self.held(&r, e).await;
+        self.put_to(&r, 10.6).await;
+        assert_eq!(r.f(self.prog.mode), 1.0, "{}", r.shown());
+    }
+
+    /// Not Put but a new value asks again.
+    async fn a_new_request_after_the_held_one(self) {
+        let (r, _) = self.on_the_way().await;
+        let e = self.energy(&r, 10.6);
+        r.put(self.prog.e, e).await;
+        self.stop(&r).await;
+        self.held(&r, e).await;
+        let moving = self.sent_to(&r, 10.7).await;
+        self.at_when_done(&r, moving, 10.7).await;
+    }
+
+    async fn a_stop_with_no_request(self) {
+        let (r, _) = self.on_the_way().await;
+        let msg1 = r.s(self.prog.msg1);
+        self.stop(&r).await;
+        r.rests().await;
+        assert_eq!(r.s(self.prog.msg1), msg1, "{}", r.shown());
+        assert_eq!(r.f(self.prog.mode), 1.0, "{}", r.shown());
+        self.stays(&r).await;
+        self.put_to(&r, 11.0).await;
+        self.stays(&r).await;
+    }
+
+    async fn a_request_after_the_stop(self) {
+        let (r, _) = self.on_the_way().await;
+        self.stop(&r).await;
+        r.rests().await;
+        let moving = self.sent_to(&r, 10.6).await;
+        self.at_when_done(&r, moving, 10.6).await;
+    }
+
+    async fn a_put_before_the_stop(self) {
+        let (r, _) = self.on_the_way().await;
+        let e = r.f(self.prog.e);
+        r.put(self.prog.put, 1.0).await;
+        self.stop(&r).await;
+        self.held(&r, e).await;
+        self.put_to(&r, 11.0).await;
+    }
+
+    async fn put_callback(&self, r: &Rig, degrees: f64) -> PutCallback {
+        let e = self.energy(r, degrees);
+        let record = self.prog.e.trim_end_matches(".VAL");
+        r.ioc
+            .put_record_field_from_ca(record, "VAL", EpicsValue::Double(e))
+            .await
+            .unwrap()
+            .into_handle()
+            .expect("the put waits for the move")
+    }
+
+    async fn completes(&self, r: &Rig, put: PutCallback) {
+        let done = task::timeout(fact_budget::FACT_BUDGET, put).await;
+        done.unwrap_or_else(|_| panic!("never complete: {}", r.shown()))
+            .unwrap();
+        assert_eq!(r.f(self.prog.moving), 0.0, "{}", r.shown());
+    }
+
+    async fn a_put_callback_in_a_move(self) {
+        let (r, _) = self.on_the_way().await;
+        let put = self.put_callback(&r, 10.5).await;
+        self.completes(&r, put).await;
+        assert!((self.at(&r) - 10.5).abs() < 1e-3, "{}", r.shown());
+    }
+
+    async fn a_put_callback_over_a_stop(self) {
+        let (r, _) = self.on_the_way().await;
+        let e = self.energy(&r, 10.6);
+        let put = self.put_callback(&r, 10.6).await;
+        self.stop(&r).await;
+        self.completes(&r, put).await;
+        self.held(&r, e).await;
+    }
+
+    /// The limit's message stays, and the request with it.
+    async fn a_switch_met_with_a_request_waiting(self) {
+        let (r, _) = self.start().await;
+        let _moving = self.sent(&r).await;
+        self.under_way(&r).await;
+        let e = self.energy(&r, 13.0);
+        r.put(self.prog.e, e).await;
+        r.until("the first motor on its switch", |r| self.on_switch(r))
+            .await;
+        r.rests().await;
+        self.assert_ended_by_switch(&r, &[self.hit]);
+        assert!((r.f(self.prog.e) / e - 1.0).abs() < 1e-6, "{}", r.shown());
+        self.stays(&r).await;
+    }
+
+    /// The last motor takes nothing, which shows when the first is there.
+    async fn a_refusal_with_a_request_waiting(self) {
+        let (r, _) = self.start().await;
+        let last = format!("{}.DISP", self.prog.motors.last().unwrap());
+        r.put(&last, 1.0).await;
+        let _moving = self.sent_to(&r, 11.0).await;
+        self.under_way(&r).await;
+        self.request(&r, 10.6).await;
+        self.refused(&r).await;
+        self.stays(&r).await;
+        r.put(&last, 0.0).await;
+        self.put_to(&r, 10.6).await;
+    }
+
+    /// The clamped setpoint is no request.
+    /// devMotorSoft sends a VAL that was put in a move when the move is done.
+    async fn a_soft_motor_starts_again(self) {
+        let (r, _) = self.start().await;
+        r.put("M:m:startMove.PROC", 1.0).await;
+        r.rests().await;
+        self.stays(&r).await;
+        r.ready(0.0).await;
+        self.request(&r, 11.0).await;
+        r.idle().await;
+        r.put("M:m:startMove.PROC", 1.0).await;
+        self.stays(&r).await;
+        assert_eq!(r.f(self.prog.moving), 1.0, "{}", r.shown());
+    }
+
+    async fn a_limit_under_the_motor_in_auto(self, limit: &str) {
+        let (r, _) = self.start().await;
+        let moving = self.sent_to(&r, 11.0).await;
+        self.at_when_done(&r, moving, 11.0).await;
+        let was = r.f(limit);
+        r.put(limit, 10.5 / 11.0 * r.f(&limit.replace("HLM", "VAL")))
+            .await;
+        self.stays(&r).await;
+        assert_eq!(r.f(self.prog.moving), 0.0, "{}", r.shown());
+        r.put(limit, was).await;
+        self.stays(&r).await;
+        let moving = self.sent_to(&r, 10.5).await;
+        self.at_when_done(&r, moving, 10.5).await;
+    }
+
+    /// The next point as soon as Moving is 0.
+    async fn a_scan(self) {
+        let (r, _) = self.start().await;
+        for i in 1..=10 {
+            let point = 10.0 + 0.1 * f64::from(i);
+            let moving = self.sent_to(&r, point).await;
+            self.at_when_done(&r, moving, point).await;
+        }
+    }
+}
+
 /// Each case in a process of its own: a program without option `r` runs once
 /// in a process.
 macro_rules! cases {
-    ($($name:ident: $case:expr;)*) => {$(
+    ($($(#[$attr:meta])* $name:ident: $case:expr;)*) => {$(
         #[epics_base_rs::epics_test]
+        $(#[$attr])*
         async fn $name() {
             if own_process::rerun_with_env::<&str>(&[]) {
                 return;
@@ -1160,6 +1442,76 @@ cases! {
     ml_mono_a_frozen_z_out_of_its_limits: ml_mono().free().limits("z", -500.0, 110.0).a_frozen_z_out_of_its_limits();
     ml_mono_a_theta2_that_ends_at_8: ml_mono().free().limits("th2", 8.0, 90.0).a_theta2_that_ends_at_8();
     ml_mono_motors_without_limits: ml_mono().free().motors_without_limits();
+
+    kohzu_a_request_in_a_move: kohzu().free().a_request_in_a_move();
+    kohzu_a_request_after_a_lattice_change: kohzu().free().a_request_after_a_lattice_change();
+    kohzu_a_request_in_a_manual_move: kohzu().free().a_request_in_a_manual_move();
+    kohzu_a_lattice_change_in_a_move: kohzu().free().a_lattice_change_in_a_move();
+    kohzu_a_stop_with_a_request_waiting: kohzu().free().a_stop_with_a_request_waiting();
+    kohzu_a_new_request_after_the_held_one: kohzu().free().a_new_request_after_the_held_one();
+    kohzu_a_stop_with_no_request: kohzu().free().a_stop_with_no_request();
+    kohzu_a_request_after_the_stop: kohzu().free().a_request_after_the_stop();
+    kohzu_a_put_before_the_stop: kohzu().free().a_put_before_the_stop();
+    kohzu_a_put_callback_in_a_move: kohzu().free().a_put_callback_in_a_move();
+    kohzu_a_put_callback_over_a_stop: kohzu().free().a_put_callback_over_a_stop();
+    kohzu_a_switch_met_with_a_request_waiting: kohzu().a_switch_met_with_a_request_waiting();
+    kohzu_a_refusal_with_a_request_waiting: kohzu().free().a_refusal_with_a_request_waiting();
+    kohzu_a_scan: kohzu().free().a_scan();
+    kohzu_a_limit_under_theta: kohzu().free().a_limit_under_the_motor_in_auto("M:th.HLM");
+
+    kohzu_soft_a_request_in_a_move: kohzu_soft().free().a_request_in_a_move();
+    kohzu_soft_a_request_after_a_lattice_change: kohzu_soft().free().a_request_after_a_lattice_change();
+    kohzu_soft_a_request_in_a_manual_move: kohzu_soft().free().a_request_in_a_manual_move();
+    kohzu_soft_a_lattice_change_in_a_move: kohzu_soft().free().a_lattice_change_in_a_move();
+    kohzu_soft_a_stop_with_a_request_waiting: kohzu_soft().free().a_stop_with_a_request_waiting();
+    kohzu_soft_a_new_request_after_the_held_one: kohzu_soft().free().a_new_request_after_the_held_one();
+    kohzu_soft_a_stop_with_no_request: kohzu_soft().free().a_stop_with_no_request();
+    kohzu_soft_a_request_after_the_stop: kohzu_soft().free().a_request_after_the_stop();
+    kohzu_soft_a_put_before_the_stop: kohzu_soft().free().a_put_before_the_stop();
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_a_put_callback_in_a_move: kohzu_soft().free().a_put_callback_in_a_move();
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_a_put_callback_over_a_stop: kohzu_soft().free().a_put_callback_over_a_stop();
+    kohzu_soft_a_switch_met_with_a_request_waiting: kohzu_soft().a_switch_met_with_a_request_waiting();
+    kohzu_soft_a_refusal_with_a_request_waiting: kohzu_soft().free().a_refusal_with_a_request_waiting();
+    kohzu_soft_a_scan: kohzu_soft().free().a_scan();
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_a_limit_under_theta: kohzu_soft().free().a_limit_under_the_motor_in_auto("M:th.HLM");
+    kohzu_soft_a_soft_motor_starts_again: kohzu_soft().free().a_soft_motor_starts_again();
+
+    ml_mono_a_request_in_a_move: ml_mono().free().a_request_in_a_move();
+    ml_mono_a_request_after_a_lattice_change: ml_mono().free().a_request_after_a_lattice_change();
+    ml_mono_a_request_in_a_manual_move: ml_mono().free().a_request_in_a_manual_move();
+    ml_mono_a_lattice_change_in_a_move: ml_mono().free().a_lattice_change_in_a_move();
+    ml_mono_a_stop_with_a_request_waiting: ml_mono().free().a_stop_with_a_request_waiting();
+    ml_mono_a_new_request_after_the_held_one: ml_mono().free().a_new_request_after_the_held_one();
+    ml_mono_a_stop_with_no_request: ml_mono().free().a_stop_with_no_request();
+    ml_mono_a_request_after_the_stop: ml_mono().free().a_request_after_the_stop();
+    ml_mono_a_put_before_the_stop: ml_mono().free().a_put_before_the_stop();
+    ml_mono_a_put_callback_in_a_move: ml_mono().free().a_put_callback_in_a_move();
+    ml_mono_a_put_callback_over_a_stop: ml_mono().free().a_put_callback_over_a_stop();
+    ml_mono_a_switch_met_with_a_request_waiting: ml_mono().a_switch_met_with_a_request_waiting();
+    ml_mono_a_refusal_with_a_request_waiting: ml_mono().free().a_refusal_with_a_request_waiting();
+    ml_mono_a_scan: ml_mono().free().a_scan();
+    ml_mono_a_limit_under_theta: ml_mono().free().a_limit_under_the_motor_in_auto("M:th.HLM");
+    ml_mono_a_limit_under_theta2: ml_mono().free().a_limit_under_the_motor_in_auto("M:th2.HLM");
+
+    hr_a_request_in_a_move: hr().free().a_request_in_a_move();
+    hr_a_request_after_a_lattice_change: hr().free().a_request_after_a_lattice_change();
+    hr_a_request_in_a_manual_move: hr().free().a_request_in_a_manual_move();
+    hr_a_lattice_change_in_a_move: hr().free().a_lattice_change_in_a_move();
+    hr_a_stop_with_a_request_waiting: hr().free().a_stop_with_a_request_waiting();
+    hr_a_new_request_after_the_held_one: hr().free().a_new_request_after_the_held_one();
+    hr_a_stop_with_no_request: hr().free().a_stop_with_no_request();
+    hr_a_request_after_the_stop: hr().free().a_request_after_the_stop();
+    hr_a_put_before_the_stop: hr().free().a_put_before_the_stop();
+    hr_a_put_callback_in_a_move: hr().free().a_put_callback_in_a_move();
+    hr_a_put_callback_over_a_stop: hr().free().a_put_callback_over_a_stop();
+    hr_a_switch_met_with_a_request_waiting: hr().a_switch_met_with_a_request_waiting();
+    hr_a_refusal_with_a_request_waiting: hr().free().a_refusal_with_a_request_waiting();
+    hr_a_scan: hr().free().a_scan();
+    hr_a_limit_under_phi1: hr().free().a_limit_under_the_motor_in_auto("M:p1.HLM");
+    hr_a_limit_under_phi2: hr().free().a_limit_under_the_motor_in_auto("M:p2.HLM");
 }
 
 #[cfg(tokio_backend)]

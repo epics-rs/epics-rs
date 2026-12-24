@@ -18,7 +18,16 @@
  * hrCtl stopped motors at rest once a second for good, and none of the four
  * let a motor leave its switch.
  *
+ * A request shown is a request carried out: E, lambda or theta reading other
+ * than the program left it is one, whenever it was typed. C defect: the flags
+ * of what was typed in a move, or within 0.1 s of another change, were cleared
+ * as the program's own echoes.
+ *
+ * A stop is never followed by a move of its own: a request, or a Put, that
+ * waited for a move which ended elsewhere is not sent until somebody asks again.
+ *
  * A program defines
+ *	REQUESTS	ASK of every setpoint, the one that wins last
  *	MOTORS_DONE	AT_REST of every motor
  *	LS_CLOSED	LS_BITS of all motors
  *	LS_AHEAD	LS_BITS of the switches its commands lead towards
@@ -72,6 +81,72 @@ int	refused;
 	pvPut(autoMode); \
 	sprintf(seqMsg2, "Set to Manual Mode"); \
 	pvPut(seqMsg2)
+
+#define SAME(A, B)	(A == B || (A != A && B != B))
+
+/* What an ao shows of X. */
+#define CLAMPED(X, LO, HI)	(HI > LO && X > HI ? HI : HI > LO && X < LO ? LO : X)
+
+/* The setpoint that was typed and still waits, and its value. */
+#define ASKED_E	1
+#define ASKED_LAMBDA	2
+#define ASKED_THETA	3
+#define ASKED_AGAIN	4	/* where it is, by a new lattice */
+int	asked;
+double	wanted;
+
+/* It waited for a move that was stopped. */
+int	held;
+
+/* The PV is read, as an event may be the late echo of an earlier put. */
+double	own;
+#define ASK(WHAT, VAR, FLAG, LO, HI) \
+	VAR = CLAMPED(VAR, LO, HI); \
+	if (efTestAndClear(FLAG) || !asked) { \
+		own = VAR; \
+		if (pvGet(VAR) == pvStatOK && !SAME(VAR, own)) { \
+			if (asked != WHAT || !SAME(VAR, wanted)) { \
+				asked = WHAT; \
+				wanted = VAR; \
+				held = 0; \
+			} \
+			VAR = own; \
+		} else if (asked == WHAT) { \
+			asked = 0; \
+		} \
+	}
+
+/* Between two passes: a hold ends with the request it was for. */
+#define READY_FOR_REQUESTS	REQUESTS; if (!asked) held = 0
+#define TAKE(VAR)	asked = 0; VAR = wanted
+#define ASK_AGAIN	REQUESTS; if (!asked) asked = ASKED_AGAIN
+
+/* The motors were sent. A Put that came with a newer request is kept for it. */
+#define PUT_DONE \
+	REQUESTS; \
+	if (!asked) { \
+		putVals = 0; \
+		pvPut(putVals); \
+	}
+
+/* The motor did not end where it was sent, and was not left there either. */
+#define STRAYED(MOTOR, CMD, TARGET) \
+	((sent & (MOTOR)) && pvGet(CMD) == pvStatOK && CMD != TARGET)
+#define HOLD_REQUESTS(ANY_STRAYED) \
+	REQUESTS; \
+	if ((asked || putVals) && (refused || limitStop != NO_LIMIT || ANY_STRAYED)) { \
+		held = (asked != 0); \
+		putVals = 0; \
+		pvPut(putVals); \
+		if (!refused && limitStop == NO_LIMIT) { \
+			sprintf(seqMsg1, "Move stopped, new request not done"); \
+			pvPut(seqMsg1); \
+			sprintf(seqMsg2, "Hit MOVE to do it"); \
+			pvPut(seqMsg2); \
+			opAlert = 1; \
+			pvPut(opAlert); \
+		} \
+	}
 
 /* A put lost with its circuit counts as complete, so that must be there. */
 #define AT_REST(MOTOR, CMD, DMOV) \

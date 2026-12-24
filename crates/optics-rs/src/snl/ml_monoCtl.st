@@ -88,8 +88,8 @@ double  TwoD;
 /* C defect: monitored E, lambda and theta themselves, so an event landing
  * between a pass's assign and its put, such as the clamp dInputChanged's
  * DRVH/DRVL puts post, was put as the pass's value, and a theta request
- * landing before calcMovements replaced the theta it moved to. Requests
- * land in EReq, lambdaReq and thetaReq, which the request arms take. */
+ * landing before calcMovements replaced the theta it moved to. EReq,
+ * lambdaReq and thetaReq bring the events, ASK reads the value. */
 double  E;
 assign  E to "{P}ml_monoE";
 
@@ -529,6 +529,9 @@ double radConv;
 double temp;
 
 #include "monoMove.h"
+#define REQUESTS	ASK(ASKED_THETA, theta, theta_mon, thetaLo, thetaHi); \
+	ASK(ASKED_LAMBDA, lambda, lambda_mon, lambdaLo, lambdaHi); \
+	ASK(ASKED_E, E, E_mon, ELo, EHi)
 #define LS_THETA	1
 #define LS_THETA2	4
 #define LS_Z	16
@@ -558,6 +561,11 @@ state init {
 state initSequence {
 	when (initSeq == 0) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:initSequence:initSeq=0\n");
+		efClear(Order_mon);
+		efClear(D_mon);
+		pvGet(E);
+		pvGet(lambda);
+		pvGet(theta);
 		thetaMotStop = 1;
 		theta2MotStop = 1;
 		zStop = 1;
@@ -649,24 +657,13 @@ state initSequence {
 state waitForCmndEnter {
 	when (initSeqDone && delay(.1)) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmndEnter:initSeqDone\n");
-		efClear(Order_mon);
-		efClear(D_mon);
-		/* C's monitored E, lambda and theta kept a request dropped here.
-		 * pvGet reads it from the PV: EReq, lambdaReq and thetaReq can
-		 * still hold the late echo of an earlier put. */
-		if (efTestAndClear(E_mon)) pvGet(E);
-		if (efTestAndClear(lambda_mon)) pvGet(lambda);
-		if (efTestAndClear(theta_mon)) pvGet(theta);
 	} state waitForCmndReady
 
 	when (!initSeqDone) {
 	} state initSequence
 }
 
-/* C defect: the opAck arm went back through waitForCmndEnter, whose
- * efClears dropped a request landing in its delay, such as a move put just
- * after the ack, and left Moving Busy. It comes here, past the efClears,
- * which only a pass that put E, lambda or theta needs. */
+/* The opAck arm comes here, as it needs no delay. */
 state waitForCmndReady {
 	when () {
 		thetaMotRdbkEcho = thetaMotRdbk;
@@ -710,7 +707,10 @@ state waitForCmndReady {
 			%%printf("ml_monoCtl:waitForCmndEnter: ml_monoMoving=%d; ml_monoDone=%d\n",
 			%%	ml_monoMoving, ml_monoDone);
 		}
-		if (ml_monoMoving && ml_monoDone) {
+		READY_FOR_REQUESTS;
+		if (asked) {
+			ml_monoDone = 0;
+		} else if (ml_monoMoving && ml_monoDone) {
 			if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmndEnter: asserting 'done'.\n");
 			ml_monoMoving=0; ml_monoDone = 0;
 			pvPut(ml_monoMoving);
@@ -763,20 +763,9 @@ state waitForCmnd {
 		/*efSet(theta2MotRdbkPseudo_mon);*/
 	} state updateRdbk
 
-	when (efTestAndClear(E_mon)) {
-		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:E_mon\n");
-		E = EReq;
-	} state eChanged
-
-	when (efTestAndClear(lambda_mon)) {
-		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:lambda_mon\n");
-		lambda = lambdaReq;
-	} state lChanged
-
-	when (efTestAndClear(theta_mon)) {
-		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:theta_mon\n");
-		theta = thetaReq;
-	} state thChanged
+	when (asked || efTest(E_mon) || efTest(lambda_mon) || efTest(theta_mon)) {
+		REQUESTS;
+	} state request
 
 	when (putVals && delay(.1)) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:putVals\n");
@@ -812,6 +801,30 @@ state waitForCmnd {
 		sprintf(seqMsg2, " ");
 		pvPut(seqMsg2);
 	} state waitForCmndReady
+}
+
+state request {
+	when (asked == ASKED_E) {
+		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:E_mon\n");
+		TAKE(E);
+	} state eChanged
+
+	when (asked == ASKED_LAMBDA) {
+		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:lambda_mon\n");
+		TAKE(lambda);
+	} state lChanged
+
+	when (asked == ASKED_THETA) {
+		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:theta_mon\n");
+		TAKE(theta);
+	} state thChanged
+
+	when (asked == ASKED_AGAIN) {
+		asked = 0;
+	} state thChanged
+
+	when () {
+	} state waitForCmnd
 }
 
 state tweak {
@@ -882,8 +895,6 @@ state tweak {
 state dInputChanged {
 	when () {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:dInputChanged\n");
-		/* C's monitored theta already held a request that landed. */
-		if (efTest(theta_mon)) theta = thetaReq;
 		autoMode = 0;
 		pvPut(autoMode);
 		sprintf(seqMsg2, "Set to Manual Mode");
@@ -899,7 +910,8 @@ state dInputChanged {
 		ELo = hc/lambdaHi;
 		pvPut(ELo);
 		pvPut(opAlert);
-	} state thChanged
+		ASK_AGAIN;
+	} state request
 }
 
 state thetaLimits {
@@ -1059,6 +1071,10 @@ state calcMovements {
 }
 
 state move_ml_mono {
+	when (held && !putVals) {
+		ml_monoDone = 1;
+	} state waitForCmndEnter
+
 	when (autoMode || putVals || useSetMode) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:move_ml_mono:auto|put\n");
 		thSpeedCmd = newThSpeed;
@@ -1089,8 +1105,7 @@ state move_ml_mono {
 			RECALL(LS_Z, zStop);
 			MOVE_REFUSED;
 		}
-		putVals = 0;
-		pvPut(putVals);
+		PUT_DONE;
 		causedMove = 1;
 		LS_COMMANDED;
 	} state updateRdbk
@@ -1215,6 +1230,9 @@ state thetaMotStopped {
 			REFUSE("A motor refused the move");
 			MOVE_REFUSED;
 		}
+		HOLD_REQUESTS(STRAYED(LS_THETA, thetaMotCmd, thetaMotDesired)
+			|| STRAYED(LS_THETA2, theta2MotCmd, theta2MotDesired)
+			|| STRAYED(LS_Z, zMotCmd, zMotDesired));
 		causedMove = 0;
 		sent = 0;
 	} state waitForCmndEnter

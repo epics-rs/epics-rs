@@ -83,6 +83,8 @@ monitor ccMode;
 short   kohzuMoving; 
 assign  kohzuMoving to "{P}{MONO}Moving";
 monitor kohzuMoving;
+evflag  kMbusy;
+sync    kohzuMoving kMbusy;
 
 short   kohzuDone; 
 
@@ -117,7 +119,7 @@ assign  D to "{P}{MONO}2dSpacing";
 /* E, Lambda, and Theta */
 /* C defect: monitored E and lambda themselves, so a request landing
  * between a pass's assign and its put was put as the pass's value.
- * Requests land in EReq and lambdaReq, which the request arms take. */
+ * EReq and lambdaReq bring the events, ASK reads the value. */
 double  E;
 assign  E to "{P}{MONO}E";
 
@@ -156,8 +158,8 @@ assign  lambdaRdbk to "{P}{MONO}LambdaRdbk";
 
 /* C defect: monitored theta itself, so a theta event landing after
  * thChanged clamped it, such as the unclamped echo of the put that led
- * there, replaced the theta calcMovements moved to. Requests land in
- * thetaReq, which the request arms take into theta. */
+ * there, replaced the theta calcMovements moved to. thetaReq
+ * brings the events, ASK reads the value. */
 double  theta;
 assign  theta to "{P}{MONO}Theta";
 
@@ -529,6 +531,9 @@ double prev_zMotDesired;
 int willViolateLimit;
 
 #include "monoMove.h"
+#define REQUESTS	ASK(ASKED_THETA, theta, theta_mon, 0, 0); \
+	ASK(ASKED_LAMBDA, lambda, lambda_mon, 0, 0); \
+	ASK(ASKED_E, E, E_mon, 0, 0)
 #define LS_THETA	1
 #define LS_Y	4
 #define LS_Z	16
@@ -556,6 +561,13 @@ state init {
 state initSequence {
 	when (initSeq == 0) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:initSequence:initSeq=0\n");
+		efClear(H_mon);
+		efClear(K_mon);
+		efClear(L_mon);
+		efClear(A_mon);
+		pvGet(E);
+		pvGet(lambda);
+		pvGet(theta);
 		hc = 12.3984244;
 		radConv = 57.2958;
 		thetaMotStop = 1;
@@ -647,26 +659,13 @@ state initSequence {
 state waitForCmndEnter {
 	when (initSeqDone && delay(.1)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmndEnter:initSeqDone\n");
-		efClear(H_mon);
-		efClear(K_mon);
-		efClear(L_mon);
-		efClear(A_mon);
-		/* C's monitored E, lambda and theta kept a request dropped here.
-		 * pvGet reads it from the PV: EReq, lambdaReq and thetaReq can
-		 * still hold the late echo of an earlier put. */
-		if (efTestAndClear(E_mon)) pvGet(E);
-		if (efTestAndClear(lambda_mon)) pvGet(lambda);
-		if (efTestAndClear(theta_mon)) pvGet(theta);
 	} state waitForCmndReady
 
 	when (!initSeqDone) {
 	} state initSequence
 }
 
-/* C defect: the opAck arm went back through waitForCmndEnter, whose
- * efClears dropped a request landing in its delay, such as a move put just
- * after the ack, and left Moving Busy. It comes here, past the efClears,
- * which only a pass that put E, lambda or theta needs. */
+/* The opAck arm comes here, as it needs no delay. */
 state waitForCmndReady {
 	when () {
 		thetaMotRdbkEcho = thetaMotRdbk;
@@ -704,9 +703,10 @@ state waitForCmndReady {
 		opAck = 0;
 		pvPut(opAck);
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmndEnter: kohzuMoving=%d; kohzuDone=%d\n", kohzuMoving, kohzuDone);
-		if (kohzuMoving && kohzuDone) {
+		READY_FOR_REQUESTS;
+		if (!asked && kohzuMoving && kohzuDone && !putVals) {
 			if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmndEnter: asserting 'done'.\n");
-			kohzuMoving=0; kohzuDone = 0;
+			kohzuMoving=0;
 			pvPut(kohzuMoving);
 		}
 		/* store previous values, in case we have to restore them */
@@ -748,20 +748,14 @@ state waitForCmnd {
 		efSet(thetaMotRdbkPseudo_mon);
 	} state updateRdbk
 
-	when (efTestAndClear(E_mon)) {
-		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:E_mon\n");
-		E = EReq;
-	} state eChanged
+	when (asked || efTest(E_mon) || efTest(lambda_mon) || efTest(theta_mon)) {
+		REQUESTS;
+	} state request
 
-	when (efTestAndClear(lambda_mon)) {
-		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:lambda_mon\n");
-		lambda = lambdaReq;
-	} state lChanged
-
-	when (efTestAndClear(theta_mon)) {
-		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:theta_mon\n");
-		theta = thetaReq;
-	} state thChanged
+	/* C defect: a soft motor whose VAL was put in a move starts again when
+	 * Done comes, and set the Busy record for good. */
+	when (efTestAndClear(kMbusy) && kohzuMoving) {
+	} state waitForCmndReady
 
 	when (putVals && delay(.1)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:putVals\n");
@@ -795,11 +789,36 @@ state waitForCmnd {
 	} state waitForCmndReady
 }
 
+state request {
+	when (asked == ASKED_E) {
+		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:E_mon\n");
+		TAKE(E);
+		kohzuDone = 0;
+	} state eChanged
+
+	when (asked == ASKED_LAMBDA) {
+		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:lambda_mon\n");
+		TAKE(lambda);
+		kohzuDone = 0;
+	} state lChanged
+
+	when (asked == ASKED_THETA) {
+		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:theta_mon\n");
+		TAKE(theta);
+		kohzuDone = 0;
+	} state thChanged
+
+	when (asked == ASKED_AGAIN) {
+		asked = 0;
+	} state thChanged
+
+	when () {
+	} state waitForCmnd
+}
+
 state dInputChanged {
 	when () {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:dInputChanged\n");
-		/* C's monitored theta already held a request that landed. */
-		if (efTest(theta_mon)) theta = thetaReq;
 		autoMode = 0;
 		pvPut(autoMode);
 		sprintf(seqMsg2, "Set to Manual Mode");
@@ -816,7 +835,8 @@ state dInputChanged {
 		ELo = hc/lambdaHi;
 		pvPut(ELo);
 		pvPut(opAlert);
-	} state thChanged
+		ASK_AGAIN;
+	} state request
 }
 
 state thetaLimits {
@@ -1014,6 +1034,10 @@ state calcMovements {
 }
 
 state moveKohzu {
+	when (held && !putVals && !willViolateLimit) {
+		kohzuDone = 1;
+	} state waitForCmndEnter
+
 	when (autoMode || putVals || useSetMode) {
 		if (willViolateLimit) {
 			E = prev_E;
@@ -1068,8 +1092,7 @@ state moveKohzu {
 				RECALL(LS_Z, zStop);
 				MOVE_REFUSED;
 			}
-			putVals = 0;
-			pvPut(putVals);
+			PUT_DONE;
 			causedMove = 1;
 			LS_COMMANDED;
 		}
@@ -1200,6 +1223,9 @@ state thetaMotStopped {
 			REFUSE("A motor refused the move");
 			MOVE_REFUSED;
 		}
+		HOLD_REQUESTS(STRAYED(LS_THETA, thetaMotCmd, thetaMotDesired)
+			|| STRAYED(LS_Y, yMotCmd, yMotDesired)
+			|| STRAYED(LS_Z, zMotCmd, zMotDesired));
 		causedMove = 0;
 		sent = 0;
 	} state waitForCmndEnter

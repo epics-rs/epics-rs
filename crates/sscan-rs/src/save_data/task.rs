@@ -1813,7 +1813,12 @@ impl Task {
             }
         };
         let is = |s: &Snapshot, v| s.value.to_f64() == Some(v);
-        if get(&c.hand_shake, DBR_SHORT)?.is_none_or(|s| is(&s, 0.0)) {
+        let Some(held) = get(&c.hand_shake, DBR_SHORT) else {
+            // missing alone, or with the record?
+            get(&c.data, DBR_TIME_SHORT)?;
+            return (!c.unsettled.load(Ordering::Relaxed)).then_some(false);
+        };
+        if held.is_none_or(|s| is(&s, 0.0)) {
             return Some(false);
         }
         let data = get(&c.data, DBR_TIME_SHORT)?;
@@ -3735,11 +3740,12 @@ mod tests {
                     resumed,
                 })
             };
-            let second = {
+            let begins = |t: &mut Task| {
                 t.ca.put(Some(&points), EpicsValue::Double(0.0));
                 let got = t.ca.get(&points, DBR_TIME_SHORT, 1, 1.0).unwrap();
                 got.timestamp
             };
+            let second = begins(t);
             for lost in [breaks, drops] {
                 told(t, 0, WallTime::UNIX_EPOCH, false);
                 t.ca.put(Some(&await_), EpicsValue::Double(1.0));
@@ -3748,6 +3754,18 @@ mod tests {
                 told(t, 0, second, true);
                 let got = t.ca.get(&await_, DBR_DOUBLE, 1, 1.0).unwrap();
                 assert_eq!(got.value.to_f64(), Some(0.0), "the first run is not saved");
+            }
+
+            // The record is lost before that is told, then all of it but
+            // `.AWAIT` is back.
+            t.data(1, 1);
+            let third = begins(t);
+            t.chans[1].data = t.chans[1].bcpt.clone();
+            for (points, data) in [(down, 1), (up, 0)] {
+                *lines[0].lock() = points;
+                *lines[2].lock() = down;
+                told(t, 0, third, true);
+                assert_eq!(t.scans[1].data, data);
             }
         })
         .await;

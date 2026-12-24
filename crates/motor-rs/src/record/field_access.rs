@@ -195,6 +195,7 @@ pub(crate) fn motor_put_field(
                 EpicsValue::Double(v) => v,
                 _ => return Err(CaError::TypeMismatch(name.into())),
             };
+            rec.ask(Drive::Val, v == rec.pos.val);
             if rec.conv.set != 0 && rec.conv.igset == 0 && rec.conv.foff.is_frozen() {
                 rec.pos.val = v;
                 rec.last_write = Some(CommandSource::Set);
@@ -209,6 +210,7 @@ pub(crate) fn motor_put_field(
                 EpicsValue::Double(v) => v,
                 _ => return Err(CaError::TypeMismatch(name.into())),
             };
+            rec.ask(Drive::Dval, v == rec.pos.dval);
             if rec.conv.set != 0 && rec.conv.igset == 0 {
                 rec.pos.dval = v;
                 rec.last_write = Some(CommandSource::Set);
@@ -220,6 +222,7 @@ pub(crate) fn motor_put_field(
         }
         "RVAL" => {
             let v = as_long(value, name)?;
+            rec.ask(Drive::Rval, v == rec.pos.rval);
             // Under closed-loop OMSL with a DB-link DOL the collection
             // never reads RVAL (1994): the put stays inert, and is not a
             // SET-mode redefinition either.
@@ -250,6 +253,7 @@ pub(crate) fn motor_put_field(
                     if !v.is_finite() {
                         return Err(refused(name, "offset is not finite"));
                     }
+                    rec.collect_put();
                     for load in &mut rec.internal.loads {
                         load.off = v;
                         if v != rec.pos.off {
@@ -279,6 +283,7 @@ pub(crate) fn motor_put_field(
             match value {
                 EpicsValue::Short(v) => {
                     let dir = MotorDir(v);
+                    rec.collect_put();
                     // C: branch on FOFF
                     if rec.conv.foff.is_frozen() {
                         // FOFF=Frozen: recalculate VAL from DVAL
@@ -887,6 +892,12 @@ pub(super) fn motor_load_field(
     value: EpicsValue,
 ) -> CaResult<()> {
     motor_store_field(rec, name, value)?;
+    match name {
+        "VAL" => rec.internal.asked = Some(Drive::Val),
+        "DVAL" => rec.internal.asked = Some(Drive::Dval),
+        "RVAL" => rec.internal.asked = Some(Drive::Rval),
+        _ => {}
+    }
     // was_position_restored reads the source, and the init readback drops it
     // before any pass.
     if !rec.internal.init_invariants_synced {

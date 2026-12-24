@@ -512,6 +512,17 @@ pub struct PositionLoad {
     pub dol: Option<f64>,
 }
 
+/// What gives a target. The relative fields count from the target put last and
+/// become [`Drive::Val`]. A closed loop reads VAL and RVAL puts no more: `Dol`
+/// is the VAL its source gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Drive {
+    Val,
+    Dval,
+    Rval,
+    Dol,
+}
+
 /// Internal bookkeeping fields (not directly exposed as PVs).
 #[derive(Debug, Clone, Default)]
 pub struct InternalFields {
@@ -522,6 +533,10 @@ pub struct InternalFields {
     /// to, or where the axis was found. C takes LDVL, which a target too close
     /// to go to becomes too, unchecked by the limits.
     pub(crate) currpos: f64,
+    /// The drive field put last, as long as its target waits for do_work to
+    /// serve it. C infers it from the fields that differ from their lasts, so
+    /// a second put loses to the first.
+    pub(crate) asked: Option<Drive>,
     /// Last RLV value posted (C `motorRecord.dbd` LRLV, DBF_DOUBLE, SPC_NOMOD).
     pub lrlv: f64,
     /// C `pmr->vers` (DBF_FLOAT, SPC_NOMOD): a `.db` value until

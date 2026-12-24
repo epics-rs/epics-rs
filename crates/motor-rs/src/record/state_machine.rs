@@ -106,7 +106,7 @@ impl MotorRecord {
         }
         self.retarget_motion();
         let leg = self.start_next_leg(effects);
-        self.save_lasts();
+        self.save_target();
         self.stat.mip.remove(MipFlags::STOP);
         self.mark(m::MIP);
         leg
@@ -227,18 +227,26 @@ impl MotorRecord {
     }
 
     /// C overtaken-target replay (motorRecord.cc:1384-1399): a completion
-    /// with pp armed and `val != lval` holds a position parked behind the
-    /// move block's 2455 gate. The motion ends as MIP_DONE and this pass's
-    /// do_work takes the target, which under Stop or Pause keeps it parked
-    /// (2237), instead of postProcess syncing it away.
-    /// A commanded stop drops the target instead (1385-1386).
+    /// with pp armed holds a target put behind the move block's 2455 gate.
+    /// The motion ends as MIP_DONE and this pass's do_work takes the target,
+    /// which under Stop or Pause keeps it parked (2237), instead of
+    /// postProcess syncing it away. C asks VAL alone, so it stores a DVAL or
+    /// RVAL put on this very pass as done (1030-1032).
+    /// A commanded stop drops the target instead (1385-1386), and a target that
+    /// is not admitted leaves the axis its next leg; C ends at the pretarget.
     fn replay_overtaken_target(&mut self) -> bool {
-        if self.pos.val == self.internal.lval
-            || self
-                .stat
-                .mip
-                .intersects(MipFlags::STOP | MipFlags::JOG_STOP)
+        if self
+            .stat
+            .mip
+            .intersects(MipFlags::STOP | MipFlags::JOG_STOP)
+            || !self.newer_target()
         {
+            return false;
+        }
+        let leg_follows =
+            self.internal.backlash_pending || self.stat.mip.contains(MipFlags::JOG_BL1);
+        let loads = self.conv.set != 0 && self.conv.igset == 0;
+        if leg_follows && !loads && !self.move_admitted() {
             return false;
         }
         // C 1388-1393: a home written over a target would start again.
@@ -365,7 +373,11 @@ impl MotorRecord {
     /// The C `maybeRetry` port (motorRecord.cc:1042-1104), run only by
     /// [`Self::retry_test`].
     fn evaluate_position_error(&mut self, effects: &mut ProcessEffects) {
-        let diff = (self.pos.dval - self.pos.drbv).abs();
+        // C's DIFF does not know a newer target put on this very pass yet.
+        let known = self.pos.dval;
+        let newer = self.newer_target();
+        let target = if newer { known } else { self.pos.dval };
+        let diff = (target - self.pos.drbv).abs();
 
         // C `maybeRetry` (motorRecord.cc:1049): the retry comparison is
         // `fabs(pmr->diff) >= pmr->rdbd` — inclusive of the boundary.
@@ -375,18 +387,17 @@ impl MotorRecord {
         // condition — RDBD is kept >= |MRES| by `enforceMinRetryDeadband`,
         // and when RDBD is 0 `fabs(diff) >= 0` is trivially true.
         if diff >= self.retry.rdbd && self.retry.rtry != 0 {
-            if self.retry.rcnt >= self.retry.rtry {
+            // C gives up a target put on the last retry with it (1066-1068).
+            if !newer && self.retry.rcnt >= self.retry.rtry {
                 // C 1059-1073: too many retries — give up and latch MISS
                 // (1072). The give-up pass still counts (`++rcnt > rtry`),
                 // so RCNT reads rtry+1 until the next dispatch resets it.
                 // The retry branches below never touch miss.
                 self.retry.rcnt += 1;
                 self.mark(m::RCNT);
-                self.settle_target();
+                self.save_target();
                 self.mark_missed_target();
                 self.finalize_motion();
-                // C 1067-1069.
-                self.save_lasts();
                 // C maybeRetry give-up (motorRecord.cc:1063-1065):
                 // `mip = MIP_DONE` then re-arm `MIP_JOG_REQ` from the held
                 // jogf/jogr field — unlike the close-enough/rtry==0 branches
@@ -410,9 +421,9 @@ impl MotorRecord {
             // C 1077-1082 only arm the retry: do_work's move block enters on
             // !dmov (2241), passes its MIP_RETRY gate (2455) and keeps the
             // RETRY bit (2461).
-            self.retry.rcnt += 1;
+            self.retry.rcnt = if newer { 1 } else { self.retry.rcnt + 1 };
             self.stat.mip = MipFlags::RETRY;
-            if self.retry.rmod == RetryMode::IN_POSITION {
+            if self.retry.rmod == RetryMode::IN_POSITION && !newer {
                 // C 1432-1438 re-arms the settle watchdog unconditionally
                 // (dly == 0 fires it at once). The move block still runs the
                 // SET test and too_small, then returns at the RMOD chain

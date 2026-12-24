@@ -1,6 +1,7 @@
 use crate::MotorRecord;
 use crate::flags::*;
 use epics_base_rs::server::record::FieldDeclaration;
+use epics_base_rs::server::record::LinkRead;
 use epics_base_rs::server::record::LinkType;
 use epics_base_rs::server::record::Record;
 use epics_base_rs::types::EpicsValue;
@@ -560,6 +561,8 @@ fn test_set_mode_offset_redefinition_retranslates_user_limits() {
     rec.put_field("DLLM", EpicsValue::Double(-10.0)).unwrap();
     rec.pos.val = 5.0;
     rec.pos.dval = 5.0;
+    rec.internal.lval = 5.0;
+    rec.internal.ldvl = 5.0;
     rec.put_field("SET", EpicsValue::Short(1)).unwrap();
 
     // DVAL redefinition (FOFF=Variable default): off = 5 - 0 = 5.
@@ -1966,7 +1969,7 @@ fn test_ls_stop_replays_a_target_written_before_the_get_info_reply() {
     rec.pos.rbv = 9.0;
     assert!(sends_get_info(&rec.check_completion()));
 
-    rec.pos.val = 5.0;
+    rec.put_field("VAL", EpicsValue::Double(5.0)).unwrap();
     let effects = rec.check_completion();
     assert!(
         effects
@@ -6420,6 +6423,12 @@ fn test_parked_jog_request_retries_on_an_idle_status_pass() {
     );
 }
 
+/// The source of a closed loop gives `value` to the pass about to run.
+fn read_dol(rec: &mut MotorRecord, value: f64) {
+    assert!(!rec.pre_process_actions().is_empty());
+    rec.link_read_result("DOL", LinkRead::Value(EpicsValue::Double(value)));
+}
+
 /// An idle record with RTRY 0 and a jog request parked beside a parked
 /// target: a status pass's maybeRetry keeps the request (1055).
 fn jog_request_beside_parked_target(
@@ -6447,8 +6456,11 @@ fn jog_request_beside_parked_target(
     }
     rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
     live_pass(&mut rec, &state, None);
-    // Closed loop, the DOL read's VAL put.
-    rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
+    if closed_loop {
+        read_dol(&mut rec, 10.0);
+    } else {
+        rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
+    }
     assert_eq!(live_pass(&mut rec, &state, None).commands, []);
     if closed_loop {
         // The reply to the JOGF pass's GET_INFO (2546) skips the stopped
@@ -6837,19 +6849,19 @@ fn test_closed_loop_rval_put_is_raw_struct_write() {
 #[test]
 fn test_closed_loop_latent_tweak_skipped_on_val_pass() {
     // A latched TWF must not ride a closed-loop VAL pass: the fold
-    // (2167) is inside the bypassed else even when the pass itself is
-    // the DOL cascade arriving through VAL.
+    // (2167) is inside the bypassed else.
     let mut rec = MotorRecord::new();
     rec.links.omsl = 1;
     rec.links.dol = "setpoint_src.VAL".into();
     rec.set_link_type("DOL", LinkType::Db);
-    rec.stat.msta = MstaFlags::DONE;
+    let state = live_axis(&mut rec);
+    live_pass(&mut rec, &state, Some(status_at(0.0, false)));
     rec.ctrl.twv = 1.0;
     rec.ctrl.twf = 1; // latched before the DOL pass
 
-    rec.put_field("VAL", EpicsValue::Double(20.0)).unwrap();
-    let effects = rec.plan_motion(CommandSource::Val);
-    assert!(!effects.commands.is_empty(), "DOL cascade still moves");
+    read_dol(&mut rec, 20.0);
+    let actions = live_pass(&mut rec, &state, None);
+    assert!(!actions.commands.is_empty(), "the DOL value still moves");
     assert_eq!(rec.pos.val, 20.0, "no +TWV fold");
     assert!(rec.ctrl.twf != 0, "button stays latched");
 }
@@ -13548,11 +13560,10 @@ fn test_set_mode_val_put_during_jog_keeps_dval() {
     assert_eq!(rec.pos.dval, dval);
 }
 
-/// C: a DVAL put during the jog backlash returns at 2161 with VAL
-/// untouched, so BL2 completion has `val == lval` (no 1384 replay) and
-/// with RTRY = 0 maybeRetry ends the motion where it is.
+/// A DVAL put during the jog backlash returns at 2161 with VAL untouched,
+/// and C, which asks VAL alone at BL2 completion (1384), loses it.
 #[test]
-fn test_dval_put_during_jog_backlash_rtry0_does_not_move() {
+fn test_dval_put_during_jog_backlash_rtry0_moves_at_its_end() {
     let mut rec = jog_backlash_bl2();
     rec.retry.rtry = 0;
     rec.put_field("DVAL", EpicsValue::Double(10.0)).unwrap();
@@ -13560,7 +13571,7 @@ fn test_dval_put_during_jog_backlash_rtry0_does_not_move() {
     assert_eq!(e.commands, [], "put during BL2");
     let e = complete_stop_at(&mut rec, 30.0);
     assert!(
-        !e.commands
+        e.commands
             .iter()
             .any(|c| matches!(c, MotorCommand::MoveAbsolute { .. })),
         "{:?}",
@@ -13685,12 +13696,9 @@ fn test_in_position_settle_parks_a_put_past_the_limit() {
 }
 
 #[test]
-fn test_put_past_the_limit_riding_an_in_position_settle_pass_is_refused_at_give_up() {
-    // A put riding a settle pass (pp FALSE, so 1384 does not take it)
-    // reaches maybeRetry with the old DIFF; its RMOD_I arm re-arms the
-    // watchdog (1432-1438) and the put's do_work returns at 2384, ahead of
-    // LVIO. Later passes measure DIFF to the new target until the give-up.
-    // C 1059-1073 copies it into the lasts there, unchecked.
+fn test_put_past_the_limit_riding_an_in_position_settle_pass_is_refused() {
+    // C settles on, drops the target at 2384 ahead of LVIO, and copies it
+    // into the lasts at the give-up (1059-1073), unchecked.
     let mut rec = settling_in_position();
     let stopped = || MotorEvent::DeviceUpdate(encoder_status(4980.0, 16600.0, false));
     rec.set_event(MotorEvent::DelayExpired);
@@ -13699,43 +13707,16 @@ fn test_put_past_the_limit_riding_an_in_position_settle_pass_is_refused_at_give_
     rec.set_event(stopped());
     let e = rec.do_process();
     assert!(e.commands.is_empty(), "{:?}", e.commands);
-    assert!(e.schedule_delay.is_some());
-    assert_eq!(rec.stat.mip, MipFlags::RETRY | MipFlags::DELAY_REQ);
-    assert_eq!(
-        (
-            rec.retry.rcnt,
-            rec.limits.lvio,
-            rec.pos.dval,
-            rec.internal.ldvl,
-            rec.stat.dmov
-        ),
-        (2, 0, 150.0, 50.0, 0)
-    );
-    for rcnt in [3, 4] {
-        rec.set_event(MotorEvent::DelayExpired);
-        rec.do_process();
-        rec.set_event(stopped());
-        let e = rec.do_process();
-        assert!(
-            !e.commands.iter().any(|c| matches!(
-                c,
-                MotorCommand::MoveAbsolute { .. } | MotorCommand::MoveRelative { .. }
-            )),
-            "{:?}",
-            e.commands
-        );
-        assert_eq!(rec.retry.rcnt, rcnt);
-    }
+    assert!(e.schedule_delay.is_none());
     assert!(rec.stat.mip.is_empty(), "mip {:?}", rec.stat.mip);
     assert_eq!(
         (
-            rec.retry.miss,
             rec.limits.lvio,
             rec.stat.dmov,
             rec.pos.dval,
             rec.internal.ldvl
         ),
-        (1, 1, 1, 50.0, 50.0)
+        (1, 1, 50.0, 50.0)
     );
 }
 

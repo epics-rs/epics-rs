@@ -130,7 +130,7 @@ impl MotorRecord {
             .union(MipFlags::JOG_BL2);
         if self.stat.mip.intersects(TARGETED) {
             self.mark_missed_target();
-        } else if self.pos.val == self.internal.lval {
+        } else if !self.newer_target() {
             self.take_readback();
         }
         self.internal.pp = 0;
@@ -406,6 +406,7 @@ impl MotorRecord {
 
     /// What the drive fields hold is no longer new to do_work.
     pub(crate) fn save_lasts(&mut self) {
+        self.internal.asked = None;
         self.internal.set_lval(self.pos.val);
         self.internal.ldvl = self.pos.dval;
         self.internal.lrvl = self.pos.rval;

@@ -104,8 +104,10 @@ struct Shell {
 
 impl Shell {
     fn run(&self, line: &str) -> Said {
+        // An unquoted iocsh word, where a backslash escapes.
+        let out = self.out.display().to_string().replace('\\', "/");
         let went = IocShell::new(self.db.clone(), self.bridge.clone())
-            .iocsh_cmd(format!("{line} > {}", self.out.display()));
+            .iocsh_cmd(format!("{line} > {out}"));
         let ok = matches!(went, Ok(CommandOutcome::Continue));
         (std::fs::read_to_string(&self.out).unwrap(), ok)
     }

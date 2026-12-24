@@ -26,13 +26,15 @@ use fact_budget::FACT_BUDGET;
 
 const MINOR: u16 = 13;
 const DBR_DOUBLE: u16 = 6;
-/// One put of these is past what the sockets hold and the bound together.
-const ELEMENTS: u32 = 2_000_000;
+/// One put of these is past the bound.
+const ELEMENTS: u32 = 100_000;
 const FILL: &str = "FILL";
 /// The names a second server has begin with this.
 const OTHER: &str = "OTHER";
 /// What finds each link open, before the server stops reading.
 const OPENED: f64 = -1.0;
+/// The last put to `FILL` in [`Server::past_the_bound`].
+const LAST: f64 = 2.0;
 
 /// A write as the server read it: its channel, whether it asks for a
 /// completion, and the first element.
@@ -225,15 +227,6 @@ async fn ioc_of(servers: &[&Server], targets: &[String]) -> Arc<PvDatabase> {
     db
 }
 
-/// An IOC with a record `<name>_` for each target, all on one server, which
-/// no longer reads the circuit `FILL_` has filled.
-async fn past_the_bound(port: u16, targets: &[String]) -> (Server, Arc<PvDatabase>) {
-    let server = Server::start(port, false);
-    let db = ioc_of(&[&server], targets).await;
-    server.fill(&db).await;
-    (server, db)
-}
-
 async fn put(db: &PvDatabase, name: &str, value: EpicsValue) {
     db.put_record_field_from_ca(format!("{name}_"), "VAL", value)
         .await
@@ -241,13 +234,42 @@ async fn put(db: &PvDatabase, name: &str, value: EpicsValue) {
 }
 
 impl Server {
-    /// It reads no more, and its circuit is filled past the bound: the next
-    /// put waits there and no longer in the links' queue.
-    async fn fill(&self, db: &PvDatabase) {
-        self.held.store(true, Ordering::SeqCst);
-        let all = EpicsValue::DoubleArray(vec![1.0; ELEMENTS as usize].into());
-        put(db, FILL, all).await;
-        db.sync_external_link_puts().await;
+    /// `puts`, made while it reads nothing and its circuit is full: a put to
+    /// `FILL` waits before them, and one after them still finds it unsent.
+    /// Where that one had only not been taken yet, all is read and made
+    /// again, with a longer pause for the link to take a put.
+    async fn past_the_bound<T>(&self, db: &PvDatabase, mut puts: impl AsyncFnMut() -> T) -> T {
+        let fill = |value| EpicsValue::DoubleArray(vec![value; ELEMENTS as usize].into());
+        let mut pause = Duration::from_millis(50);
+        loop {
+            self.held.store(true, Ordering::SeqCst);
+            let mut sent = true;
+            while sent {
+                let before = db.external_link_puts_completed();
+                put(db, FILL, fill(1.0)).await;
+                let one_more = async {
+                    while db.external_link_puts_completed() == before {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                };
+                sent = timeout(pause, one_more).await.is_ok();
+            }
+            let made = puts().await;
+            let replaced = db.external_link_puts_coalesced();
+            put(db, FILL, fill(LAST)).await;
+            if db.external_link_puts_coalesced() > replaced {
+                return made;
+            }
+            assert!(pause < Duration::from_secs(2), "no put to {FILL} waits");
+            self.held.store(false, Ordering::SeqCst);
+            until("all is read", || {
+                let writes = self.writes.lock();
+                writes.iter().any(|(n, _, v)| n == FILL && *v == LAST)
+            })
+            .await;
+            self.writes.lock().clear();
+            pause *= 2;
+        }
     }
 
     /// What it reads of the links' puts once it reads again.
@@ -293,10 +315,14 @@ fn puts_through_two_links_are_read_in_the_order_made() {
         let targets: Vec<_> = (0..20)
             .flat_map(|n| [format!("SP{n}"), format!("GO{n}")])
             .collect();
-        let (server, db) = past_the_bound(port, &targets).await;
-        for (n, name) in targets.iter().enumerate() {
-            put(&db, name, EpicsValue::Double(n as f64)).await;
-        }
+        let server = Server::start(port, false);
+        let db = ioc_of(&[&server], &targets).await;
+        let puts = async || {
+            for (n, name) in targets.iter().enumerate() {
+                put(&db, name, EpicsValue::Double(n as f64)).await;
+            }
+        };
+        server.past_the_bound(&db, puts).await;
         let read = server.reads(&[("GO19", 39.0)]).await;
         let made = targets.into_iter().zip(0..);
         let made: Vec<_> = made.map(|(name, n)| (name, false, f64::from(n))).collect();
@@ -346,8 +372,8 @@ fn a_link_put_again_keeps_its_place_and_sends_its_newest_value() {
         let server = Server::start(port, false);
         let db = ioc_of(&[&server], &targets).await;
         for (puts, sent) in cases {
-            server.fill(&db).await;
-            stage(&db, &puts).await;
+            let staged = async || stage(&db, &puts).await;
+            server.past_the_bound(&db, staged).await;
             let read = server.reads(&newest(&puts)).await;
             let sent = sent.map(|(name, value)| (name.to_string(), false, value));
             assert_eq!(read, sent, "{puts:?}, the circuit full");
@@ -386,9 +412,11 @@ fn a_full_circuit_holds_up_no_put_to_another_server() {
         let server = Server::start(port, false);
         let free = Server::start(other, true);
         let db = ioc_of(&[&server, &free], &targets).await;
-        server.fill(&db).await;
-        stage(&db, &vec!["SP", "SP", OTHER, "GO", OTHER]).await;
-        let read = free.reads(&[(OTHER, 5.0)]).await;
+        let puts = async || {
+            stage(&db, &vec!["SP", "SP", OTHER, "GO", OTHER]).await;
+            free.reads(&[(OTHER, 5.0)]).await
+        };
+        let read = server.past_the_bound(&db, puts).await;
         assert_eq!(read.last(), Some(&(OTHER.to_string(), false, 5.0)));
         let opening = |(name, _, value): &Put| name == FILL || *value == OPENED;
         assert!(server.writes.lock().iter().all(opening));
@@ -430,19 +458,24 @@ fn completion_puts_through_one_link_are_read_in_the_order_made() {
         return;
     };
     on_the_runtime_of_an_ioc(async {
-        let (server, db) = past_the_bound(port, &["LINK".to_string()]).await;
-        // A put the next one displaced, before the link took it, is complete.
-        let mut made: Vec<(f64, oneshot::Receiver<()>)> = Vec::new();
-        let deadline = deadline_from_now(FACT_BUDGET);
-        let mut value = 0.0;
-        while made.len() < 10 {
-            assert!(Instant::now() < deadline, "{} puts wait", made.len());
-            value += 1.0;
-            let put = db.put_link_notify("LINK_", "OUT", EpicsValue::Double(value));
-            made.push((value, put.await.expect("the record")));
-            sleep(Duration::from_millis(5)).await;
-            made.retain_mut(|(_, done)| matches!(done.try_recv(), Err(TryRecvError::Empty)));
-        }
+        let server = Server::start(port, false);
+        let db = ioc_of(&[&server], &["LINK".to_string()]).await;
+        let puts = async || {
+            // A put the next one displaced, before the link took it, is complete.
+            let mut made: Vec<(f64, oneshot::Receiver<()>)> = Vec::new();
+            let deadline = deadline_from_now(FACT_BUDGET);
+            let mut value = 0.0;
+            while made.len() < 10 {
+                assert!(Instant::now() < deadline, "{} puts wait", made.len());
+                value += 1.0;
+                let put = db.put_link_notify("LINK_", "OUT", EpicsValue::Double(value));
+                made.push((value, put.await.expect("the record")));
+                sleep(Duration::from_millis(5)).await;
+                made.retain_mut(|(_, done)| matches!(done.try_recv(), Err(TryRecvError::Empty)));
+            }
+            made
+        };
+        let made = server.past_the_bound(&db, puts).await;
         let last = made.last().expect("ten").0;
         let read = server.reads(&[("LINK", last)]).await;
         let puts: Vec<_> = made

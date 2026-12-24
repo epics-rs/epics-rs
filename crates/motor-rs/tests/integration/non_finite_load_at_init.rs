@@ -132,3 +132,54 @@ async fn a_loaded_coordinate_that_is_not_finite_is_replaced_at_init() {
     polls[0].send(PollCommand::Shutdown).await.unwrap();
     poller.await;
 }
+
+/// C says nothing and keeps each NaN, which switches the check off. Only a
+/// limit keeps that meaning, for the other one may be set.
+#[tokio::test(flavor = "multi_thread")]
+async fn loaded_settings_that_are_not_a_number_are_named_once_for_the_record() {
+    use epics_base_rs::runtime::log::{errlog_add_listener, errlog_flush};
+
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let heard = lines.clone();
+    errlog_add_listener(move |m| {
+        if m.starts_with("NS:") {
+            heard.lock().unwrap().push(m.to_owned());
+        }
+    });
+    let (name, factory) = motor_rs::motor_record_factory();
+    let (db, _) = IocBuilder::new()
+        .register_record_type(name, factory)
+        .db_string(
+            r#"record(motor, "NS:bad") { field(MRES, "0.01") field(RDBD, "nan") field(DHLM, "nan") field(DLLM, "-5") field(DLY, "inf") field(OFF, "nan") field(HLM, "nan") }
+record(motor, "NS:open") { field(MRES, "-0.01") field(DHLM, "nan") field(RHLM, "nan") }
+record(motor, "NS:good") { field(MRES, "0.01") field(DHLM, "inf") field(DLLM, "-inf") field(ACCS, "4") }
+record(motor, "NS:speed") { field(MRES, "0.01") field(VMAX, "10") field(VELO, "nan") field(HVEL, "inf") field(ACCL, "nan") }
+"#,
+            &HashMap::new(),
+        )
+        .unwrap()
+        .build_served()
+        .await
+        .unwrap();
+    errlog_flush();
+    assert_eq!(
+        *lines.lock().unwrap(),
+        [
+            "NS:bad: motor init_record: OFF, HLM, RDBD, DLY loaded as NaN or infinite, default taken\n",
+            "NS:bad: motor: DHLM NaN as loaded, taken as open\n",
+            "NS:open: motor: DHLM, DLLM NaN as loaded, taken as open\n",
+            "NS:speed: motor init_record: VELO, ACCL would leave a speed NaN or infinite, default taken\n",
+        ]
+    );
+    for (field, value) in [
+        ("OFF", 0.0),
+        ("RDBD", 0.01),
+        ("DHLM", f64::INFINITY),
+        ("DLLM", -5.0),
+        ("DLY", 0.0),
+    ] {
+        assert_eq!(num(&db, &format!("NS:bad.{field}")), value, "{field}");
+    }
+    assert_eq!(num(&db, "NS:good.DHLM"), f64::INFINITY);
+    assert_eq!(num(&db, "NS:speed.VMAX"), 10.0);
+}

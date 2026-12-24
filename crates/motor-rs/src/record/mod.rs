@@ -103,13 +103,13 @@ enum DolRead {
 
 /// One row per [`m`] bit: C `monitor()`'s `monitor_mask | DBE_VAL_LOG`
 /// posts, then the literal `DBE_VAL_LOG` ones.
-static MONITOR_POSTS: [(FieldIx, CyclePostMask); 77] =
+static MONITOR_POSTS: [(FieldIx, CyclePostMask); 55] =
     epics_base_rs::server::record::declared_post_table(
         dbd_generated::MOTOR_FIELDS,
         MONITOR_POSTS_NAMED,
     );
 
-const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 77] = {
+const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 55] = {
     use CyclePostMask::{MonitorValueLog as M, ValueLog as L};
     [
         ("VAL", M),
@@ -158,17 +158,8 @@ const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 77] = {
         ("RHLM", M),
         ("RLLM", M),
         ("DMOV", L),
-        ("VBAS", L),
-        ("SBAS", L),
-        ("VELO", L),
-        ("DLLM", L),
-        ("DHLM", L),
-        ("HLM", L),
-        ("LLM", L),
         ("STUP", L),
         ("CNEN", M),
-        ("HLM", L),
-        ("LLM", L),
         ("RMP", L),
         ("REP", L),
         ("RVEL", L),
@@ -176,19 +167,6 @@ const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 77] = {
         ("TWR", L),
         ("SYNC", L),
         ("RDBD", L),
-        ("VMAX", L),
-        ("S", L),
-        ("SMAX", L),
-        ("ACCL", L),
-        ("ACCS", L),
-        ("BVEL", L),
-        ("BACC", L),
-        ("HVEL", L),
-        ("JVEL", L),
-        ("SBAK", L),
-        ("SET", L),
-        ("FOFF", L),
-        ("URIP", L),
     ]
 };
 
@@ -437,6 +415,15 @@ impl MotorRecord {
         true
     }
 
+    /// One of `special()`'s own `db_post_events(…, DBE_VAL_LOG)` calls.
+    pub(crate) fn queue_put_post(&mut self, field: &'static str, value: EpicsValue) {
+        self.internal.put_post_values.push_back(DevicePost {
+            field,
+            mask: EventMask::VALUE | EventMask::LOG,
+            value,
+        });
+    }
+
     /// One of init_controller's writes, sent as [`Self::send_special`] sends
     /// and returning once it ran where its port runs it then
     /// ([`CommandPort::send_init`](crate::device_support::CommandPort::send_init)).
@@ -474,30 +461,23 @@ impl MotorRecord {
     }
 
     /// C `set_dial_highlimit`/`set_dial_lowlimit` (4236-4328): send the
-    /// dial limit, then, built or not, set the raw limit to what was sent
-    /// and the one user limit it maps to (HLM for a high dial limit under
-    /// DIR=Pos, LLM under DIR=Neg) from the dial limit as a refusing device
-    /// may have reset it.
+    /// dial limit, then, built or not, set the raw limit and the one user
+    /// limit it maps to (HLM for a high dial limit under DIR=Pos, LLM under
+    /// DIR=Neg) from the dial limit as a refusing device may have reset it.
+    /// C keeps the raw limit it sent, so its next MRES put undoes the reset.
     pub(crate) fn set_dial_limit(&mut self, high: bool) {
         let dial = if high {
             self.limits.dhlm
         } else {
             self.limits.dllm
         };
-        let raw = dial / self.conv.mres;
         let command = self.dial_limit_command(high, dial);
-        let raw_high = matches!(command, MotorCommand::SetHighLimit { .. });
         self.send_special(vec![command]);
-        if raw_high {
-            self.limits.rhlm = raw;
-            self.mark(m::RHLM);
-        } else {
-            self.limits.rllm = raw;
-            self.mark(m::RLLM);
-        }
         let dial = if high {
+            field_access::update_raw_from_dial_high(self, self.limits.dhlm);
             self.limits.dhlm
         } else {
+            field_access::update_raw_from_dial_low(self, self.limits.dllm);
             self.limits.dllm
         };
         let user = coordinate::dial_to_user(dial, self.conv.dir, self.pos.off);
@@ -540,8 +520,14 @@ impl MotorRecord {
             }
             if let LimitBuild::Refused(reset) = port.build_limit(&command, self.conv.mres) {
                 match reset {
-                    Some(DialLimitReset::Dhlm(dial)) => self.limits.dhlm = dial,
-                    Some(DialLimitReset::Dllm(dial)) => self.limits.dllm = dial,
+                    Some(DialLimitReset::Dhlm(dial)) => {
+                        self.limits.dhlm = dial;
+                        field_access::update_raw_from_dial_high(self, dial);
+                    }
+                    Some(DialLimitReset::Dllm(dial)) => {
+                        self.limits.dllm = dial;
+                        field_access::update_raw_from_dial_low(self, dial);
+                    }
                     None => {}
                 }
                 return Err(BuildError::Limit);
@@ -847,7 +833,7 @@ impl MotorRecord {
         let (value, archive) = self.rbv_deadband();
         let (marks, lower) = self.take_monitor_marks();
         let literal = std::mem::take(&mut self.internal.put_posted);
-        for (ix, mask) in CycleMarks::of(&MONITOR_POSTS, literal) {
+        for (ix, mask) in CycleMarks::of(&MONITOR_POSTS, u128::from(literal)) {
             debug_assert!(mask == CyclePostMask::ValueLog, "a literal post");
             post(ix, value_log);
         }
@@ -1133,6 +1119,14 @@ impl Record for MotorRecord {
         Ok(())
     }
 
+    fn set_async_context(
+        &mut self,
+        name: epics_base_rs::types::RecordName,
+        _db: epics_base_rs::server::database::AsyncDbHandle,
+    ) {
+        self.trace.set_record(&name.to_str_lossy());
+    }
+
     /// C `init_record`: on pass 1, once all `field()` values have been
     /// applied, reconcile the rev↔EGU speed pairs (C
     /// `check_speed_and_resolution`) and establish the limit invariant from
@@ -1145,19 +1139,13 @@ impl Record for MotorRecord {
             self.internal.vers = field_access::MOTOR_RECORD_VERSION;
         }
         if pass == 1 {
+            field_access::motor_drop_loaded_non_settings(self);
             // C init_record runs check_speed_and_resolution (641) with the
             // resolution triple first (3905-3927), then the speed pairs,
             // then the raw-limit rules.
             field_access::motor_sync_resolution_at_init(self);
             field_access::motor_sync_speed_at_init(self);
             field_access::motor_sync_limits_at_init(self);
-            // A C defect not copied: init_record keeps a loaded NaN or
-            // infinite OFF, and VAL, RBV and the user limits follow it.
-            // OFF has no readback, so it takes the field default.
-            if !self.pos.off.is_finite() {
-                self.pos.off = 0.0;
-                self.mark(m::OFF);
-            }
             // C 653-670: CARD from the OUT link's type, the record's only
             // read of that link at init.
             field_access::motor_derive_card(self);
@@ -1183,7 +1171,7 @@ impl Record for MotorRecord {
     /// for `monitor()`.
     fn take_cycle_posted_fields(&mut self) -> CycleMarks {
         let bits = std::mem::take(&mut self.internal.put_posted);
-        CycleMarks::of(&MONITOR_POSTS, bits)
+        CycleMarks::of(&MONITOR_POSTS, u128::from(bits))
     }
 
     fn take_cycle_posted_value(&mut self) -> Option<(FieldIx, EventMask, EpicsValue)> {
@@ -1191,20 +1179,6 @@ impl Record for MotorRecord {
         let [ix] =
             epics_base_rs::server::record::declared_set(dbd_generated::MOTOR_FIELDS, [post.field]);
         Some((ix, post.mask, post.value))
-    }
-
-    /// C `special()` STUP after-write (motorRecord.cc:3084-3090): a STUP put
-    /// of any value other than ON is clamped to OFF and returns ERROR, which
-    /// suppresses the pp(TRUE) reprocess — only a `STUP == ON` put runs the
-    /// status-update process. `field_access` has already clamped `stup` to 0
-    /// for any non-ON put by the time this gate runs, so the post-clamp value
-    /// is the deterministic discriminator. Every other pp(TRUE) field
-    /// reprocesses normally (default membership test).
-    fn processes_after_put(&self, field: &str, pp: bool) -> bool {
-        if field.eq_ignore_ascii_case("STUP") {
-            return self.stat.stup == 1;
-        }
-        pp
     }
 
     /// C never derives the motor's UDF from VAL. `motorRecord.cc` touches
@@ -1321,10 +1295,10 @@ impl MotorRecord {
         // C 3392-3398: controller communication error — COMM/INVALID,
         // and the MSTA bit is CLEARED (C `msta.Bits.CNTRL_COMM_ERR = 0`
         // + `MARK(M_MSTA)`) so the alarm is one-shot until the driver
-        // re-reports it. The framework builds the monitor snapshot after
-        // this hook, so the cleared MSTA posts in the same cycle.
+        // re-reports it.
         if self.stat.msta.contains(MstaFlags::COMM_ERR) {
             self.stat.msta.remove(MstaFlags::COMM_ERR);
+            self.mark(m::MSTA);
             rec_gbl_set_sevr(common, alarm_status::COMM_ALARM, AlarmSeverity::Invalid);
         }
 
@@ -1386,32 +1360,6 @@ mod tests {
         // C motorRecord.cc:1509-1510: DMOV is the only FLNK gate.
         rec.stat.dmov = 0;
         assert!(!rec.should_fire_forward_link());
-    }
-
-    // C special() STUP after-write (motorRecord.cc:3084-3090): only a
-    // STUP==ON put runs the pp(TRUE) reprocess; any other value is clamped to
-    // OFF and C returns ERROR so the record does not process. R24. Fresh
-    // records per case so the STUP-in-flight before-write veto (stup != OFF)
-    // does not reject the second put.
-    #[test]
-    fn test_stup_processes_after_put_only_when_on() {
-        // STUP == ON -> reprocess.
-        let mut on = MotorRecord::new();
-        on.init_record(1).unwrap();
-        on.put_field("STUP", EpicsValue::Short(1)).unwrap();
-        assert_eq!(on.stat.stup, 1);
-        assert!(on.processes_after_put("STUP", true));
-
-        // STUP == BUSY -> clamped to OFF, no reprocess (C return ERROR).
-        let mut off = MotorRecord::new();
-        off.init_record(1).unwrap();
-        off.put_field("STUP", EpicsValue::Short(2)).unwrap();
-        assert_eq!(off.stat.stup, 0);
-        assert!(!off.processes_after_put("STUP", true));
-
-        // Every other field takes the declared pp bit.
-        assert!(off.processes_after_put("VAL", true));
-        assert!(!off.processes_after_put("VELO", false));
     }
 
     // C motorRecord.cc:1495 — every process pass fires the RLNK readback

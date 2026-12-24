@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute};
 use ad_core_rs::ndarray::{NDArray, NDDataBuffer, NDDimension};
-use ad_core_rs::ndarray_pool::{DriverPool, NDArrayPool};
+use ad_core_rs::ndarray_pool::{DriverArray, DriverPool, NDArrayPool};
 use ad_core_rs::plugin::channel::{NDArrayReceiver, ndarray_channel};
 use ad_core_rs::plugin::runtime::{
     ArrayCallbacks, DEFAULT_PLUGIN_THREADS, NDPluginProcess, ParamChangeResult, PluginAttributes,
@@ -335,7 +335,10 @@ impl Port {
     }
 
     fn publish(&self, frame: &NDArray) {
-        let frame = DriverPool::standalone(0).alloc_copy(frame).unwrap();
+        self.send(DriverPool::standalone(0).alloc_copy(frame).unwrap());
+    }
+
+    fn send(&self, frame: DriverArray) {
         let sender = self.handle.array_sender().clone();
         tokio::runtime::Builder::new_current_thread()
             .build()
@@ -455,6 +458,14 @@ impl Port {
             all
         })
         .unwrap()
+    }
+}
+
+fn until(what: &str, mut reached: impl FnMut() -> bool) {
+    let late = deadline_from_now(fact_budget::FACT_BUDGET);
+    while !reached() {
+        assert!(Instant::now() < late, "no {what}");
+        std::thread::yield_now();
     }
 }
 
@@ -981,11 +992,7 @@ fn posted_out_of_order<P: NDPluginProcess>(
         port.stage.wait(|f| f.through == Some(1));
         between.iter().for_each(|put| port.store(put));
         port.publish(frames[1]);
-        let late = deadline_from_now(fact_budget::FACT_BUDGET);
-        while port.read("UNIQUE_ID") != 2 {
-            assert!(Instant::now() < late, "the second frame posted nothing");
-            std::thread::yield_now();
-        }
+        until("the second frame's posts", || port.read("UNIQUE_ID") == 2);
         port.stage.set(|f| f.kept = None);
         port.settle();
         let mut params = port.params();
@@ -1052,4 +1059,37 @@ fn process_of_two_threads() {
         &[("AUTO_OFFSET_SCALE", 0, Int(1))],
         &["NUM_FILTERED", "SCALE", "OFFSET", "VALID_BACKGROUND"],
     );
+}
+
+/// The port evaluates them, behind the put it is on.
+#[test]
+fn pos_attributes_beside_a_put() {
+    const RUNS: &str = r#"<Attributes><Attribute name="Runs" type="PARAM"
+        source="NDPos_Running" datatype="INT" description=""/></Attributes>"#;
+    for put in [("NDPos_Restart", 0, Int(1)), ("NDPos_Running", 0, Int(0))] {
+        let port = Port::new(PosPluginProcessor::new(PosMode::Keep), 0);
+        port.put(&("NDPos_Filename", 0, Text(POSITIONS)));
+        port.put(&("ND_ATTRIBUTES_FILE", 0, Text(RUNS)));
+        port.put(&("NDPos_Running", 0, Int(1)));
+        let source = DriverPool::standalone(0);
+        let array = source.alloc_copy(&frame(1, &[4], 1.0)).unwrap();
+        let (op, user) = port.request(&put);
+        let handle = port.handle.port_runtime().port_handle();
+        let held = handle.hold_driver_blocking::<PluginPortDriver>().unwrap();
+        let answer = handle.try_submit(op, user).unwrap();
+        port.send(array);
+        until("copy of the frame", || {
+            source.pool().num_alloc_buffers() == 2
+        });
+        drop(held);
+        if let Err(e) = answer.wait_blocking(fact_budget::FACT_BUDGET) {
+            // Its threads wait for each other, a drop would for them.
+            std::mem::forget(port);
+            panic!("{put:?}: {e}");
+        }
+        port.settle();
+        let sent = port.down.lock().unwrap().0.blocking_recv().unwrap();
+        let runs = sent.attributes.get("Runs").map(|a| a.value.clone());
+        assert_eq!(runs, Some(NDAttrValue::Int32(1)), "{put:?}");
+    }
 }

@@ -318,6 +318,27 @@ impl PosPluginState {
             PosMode::Keep => push_int(updates, self.params.current_index, self.index as i32),
         }
     }
+
+    /// The parameters this state shows, for a frame that evaluates its
+    /// attributes once the state is unlocked: a put may have moved on by then.
+    /// Mode is not among them, whose number as written is only the port's.
+    fn shown(&self) -> Vec<ParamUpdate> {
+        let p = &self.params;
+        let mut shown = Vec::new();
+        self.push_cursor(&mut shown);
+        for (param, value) in [
+            (p.running, i32::from(self.running)),
+            (p.expected_id, self.expected_id),
+            (p.missing_frames, self.missing_frames),
+            (p.duplicate_frames, self.duplicate_frames),
+            (p.id_start, self.id_start),
+            (p.id_difference, self.id_difference),
+        ] {
+            push_int(&mut shown, param, value);
+        }
+        push_str(&mut shown, p.id_name, self.id_name.clone());
+        shown
+    }
 }
 
 /// Push an `Int32` param update only when the param index is resolved.
@@ -410,10 +431,11 @@ fn attribute_int32(value: &NDAttrValue) -> Option<i32> {
 
 /// C's loop over the position's `std::map` (NDPosPlugin.cpp:149-166): one
 /// Float64 attribute per dimension in key order, described "Position of
-/// NDArray", and the `[k=v,...]` CurrentPos text it returns.
-fn attach_position(out: &mut NDArray, position: &HashMap<String, f64>) -> String {
+/// NDArray", and the `[k=v,...]` CurrentPos text.
+fn position_attributes(position: &HashMap<String, f64>) -> (String, Vec<NDAttribute>) {
     let mut keys: Vec<&String> = position.keys().collect();
     keys.sort();
+    let mut attributes = Vec::with_capacity(keys.len());
     let mut current_pos = String::from("[");
     for (n, key) in keys.into_iter().enumerate() {
         let value = position[key];
@@ -424,7 +446,7 @@ fn attach_position(out: &mut NDArray, position: &HashMap<String, f64>) -> String
         current_pos.push('=');
         // `ostream << double` is `%g` (:159).
         let _ = write!(current_pos, "{}", CFloat(value).g());
-        out.attributes.append(NDAttribute::new_static(
+        attributes.push(NDAttribute::new_static(
             key.clone(),
             "Position of NDArray",
             NDAttrSource::Driver,
@@ -432,7 +454,7 @@ fn attach_position(out: &mut NDArray, position: &HashMap<String, f64>) -> String
         ));
     }
     current_pos.push(']');
-    current_pos
+    (current_pos, attributes)
 }
 
 impl NDPluginProcess for PosPluginProcessor {
@@ -593,6 +615,7 @@ impl NDPluginProcess for PosPluginProcessor {
     /// order: every set C makes on a path is posted, and the frame goes on
     /// only when it got a position.
     fn process_array(&self, array: &Arc<NDArray>, pool: &NDArrayPool) -> ProcessResult {
+        let attributes = self.attributes.as_ref().filter(|a| !a.is_empty());
         let mut updates = Vec::new();
         let (mut state, _) = self.state.frame(&mut updates);
         let s = &mut *state;
@@ -654,15 +677,11 @@ impl NDPluginProcess for PosPluginProcessor {
             if !skip && s.running {
                 let position = s.current_position().cloned().unwrap_or_default();
                 match pool.alloc_copy(array) {
-                    Ok(mut copy) => {
-                        // C `getAttributes` on the copy (:143), with what
-                        // this frame has set so far, before the positions.
-                        if let Some(attributes) = &self.attributes {
-                            attributes.get_attributes(&mut copy.attributes, &updates);
-                        }
-                        let current_pos = attach_position(&mut copy, &position);
+                    Ok(copy) => {
+                        let shown = attributes.map(|a| (a, s.shown()));
+                        let (current_pos, position) = position_attributes(&position);
                         push_str(&mut updates, p.current_pos, current_pos);
-                        out = Some(copy);
+                        out = Some((copy, shown, position));
                     }
                     // :168-179; C dereferences the NULL copy at :143 before
                     // this check, not copied. The frame still takes its
@@ -686,8 +705,20 @@ impl NDPluginProcess for PosPluginProcessor {
         if s.positions.is_empty() {
             s.set_idle(&mut updates);
         }
+        drop(state);
+        let out = out.map(|(mut copy, shown, position)| {
+            // C `getAttributes` on the copy (:143), before the positions. It
+            // waits for the port, where a put may be waiting for the state.
+            if let Some((attributes, shown)) = shown {
+                attributes.get_attributes(&mut copy.attributes, &shown);
+            }
+            for attribute in position {
+                copy.attributes.append(attribute);
+            }
+            Arc::new(copy)
+        });
         let mut result = ProcessResult::sink(updates);
-        result.output_arrays.extend(out.map(Arc::new));
+        result.output_arrays.extend(out);
         result.trace = trace;
         result
     }

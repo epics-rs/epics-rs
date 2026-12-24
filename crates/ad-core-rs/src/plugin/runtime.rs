@@ -474,7 +474,9 @@ impl PluginAttributes {
             })
     }
 
-    fn is_empty(&self) -> bool {
+    /// Whether the port has no attributes file loaded, asked without waiting
+    /// for the port.
+    pub fn is_empty(&self) -> bool {
         self.owner.attributes().lock().list.is_empty()
     }
 

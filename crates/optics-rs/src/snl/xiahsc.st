@@ -42,6 +42,12 @@ option +d;  /* turn ON run-time debugging messages */
         evflag LOCAL_FLAG;                               \
         sync   LOCAL_VAR LOCAL_FLAG;
 
+/* each monitor waits in a queue: LOCAL_VAR changes at pvGetQ only */
+#define ASSIGN_MON_QUEUE(SIZE, LOCAL_VAR, PV, LOCAL_FLAG) \
+        ASSIGN_MONITOR(SIZE, LOCAL_VAR, PV)               \
+        evflag LOCAL_FLAG;                                \
+        syncQ  LOCAL_VAR to LOCAL_FLAG 100;
+
 #define PVPUT(PV,VAL)  {PV = (VAL);  pvPut(PV);}
 #define PVPUTSTR(MSG,TEXT)  {strcpy(MSG, TEXT); pvPut(MSG);}
 #define MIN(A,B,C) {if ((A)<(B)) {C=(A);} else {C=(B);}}
@@ -121,35 +127,35 @@ ASSIGN_MONITOR (short,  locate,    "{P}{HSC}locate")
 ASSIGN_MONITOR (short,  init,      "{P}{HSC}init")
 ASSIGN_MONITOR (short,  enable,    "{P}{HSC}enable")
 ASSIGN_MONITOR (short,  calibrate, "{P}{HSC}calib")
-ASSIGN_MON_FLAG(double, t,         "{P}{HSC}t",       t_mon)
+ASSIGN_MON_QUEUE(double, t,         "{P}{HSC}t",       t_mon)
 ASSIGN_MONITOR (double, t_hi,      "{P}{HSC}t.HOPR")
 ASSIGN_MONITOR (double, t_lo,      "{P}{HSC}t.LOPR")
 ASSIGN_MONITOR (double, t_RB,      "{P}{HSC}tRB")
-ASSIGN_MON_FLAG(double, l,         "{P}{HSC}l",       l_mon)
+ASSIGN_MON_QUEUE(double, l,         "{P}{HSC}l",       l_mon)
 ASSIGN_MONITOR (double, l_hi,      "{P}{HSC}l.HOPR")
 ASSIGN_MONITOR (double, l_lo,      "{P}{HSC}l.LOPR")
 ASSIGN_MONITOR (double, l_RB,      "{P}{HSC}lRB")
-ASSIGN_MON_FLAG(double, b,         "{P}{HSC}b",       b_mon)
+ASSIGN_MON_QUEUE(double, b,         "{P}{HSC}b",       b_mon)
 ASSIGN_MONITOR (double, b_hi,      "{P}{HSC}b.HOPR")
 ASSIGN_MONITOR (double, b_lo,      "{P}{HSC}b.LOPR")
 ASSIGN_MONITOR (double, b_RB,      "{P}{HSC}bRB")
-ASSIGN_MON_FLAG(double, r,         "{P}{HSC}r",       r_mon)
+ASSIGN_MON_QUEUE(double, r,         "{P}{HSC}r",       r_mon)
 ASSIGN_MONITOR (double, r_hi,      "{P}{HSC}r.HOPR")
 ASSIGN_MONITOR (double, r_lo,      "{P}{HSC}r.LOPR")
 ASSIGN_MONITOR (double, r_RB,      "{P}{HSC}rRB")
-ASSIGN_MON_FLAG(double, h0,        "{P}{HSC}h0",      h0_mon)
+ASSIGN_MON_QUEUE(double, h0,        "{P}{HSC}h0",      h0_mon)
 ASSIGN_MONITOR (double, h0_hi,     "{P}{HSC}h0.HOPR")
 ASSIGN_MONITOR (double, h0_lo,     "{P}{HSC}h0.LOPR")
 ASSIGN_MONITOR (double, h0_RB,     "{P}{HSC}h0RB")
-ASSIGN_MON_FLAG(double, v0,        "{P}{HSC}v0",      v0_mon)
+ASSIGN_MON_QUEUE(double, v0,        "{P}{HSC}v0",      v0_mon)
 ASSIGN_MONITOR (double, v0_hi,     "{P}{HSC}v0.HOPR")
 ASSIGN_MONITOR (double, v0_lo,     "{P}{HSC}v0.LOPR")
 ASSIGN_MONITOR (double, v0_RB,     "{P}{HSC}v0RB")
-ASSIGN_MON_FLAG(double, width,     "{P}{HSC}width",   width_mon)
+ASSIGN_MON_QUEUE(double, width,     "{P}{HSC}width",   width_mon)
 ASSIGN_MONITOR (double, width_hi,  "{P}{HSC}width.HOPR")
 ASSIGN_MONITOR (double, width_lo,  "{P}{HSC}width.LOPR")
 ASSIGN_MONITOR (double, width_RB,  "{P}{HSC}widthRB")
-ASSIGN_MON_FLAG(double, height,    "{P}{HSC}height",  height_mon)
+ASSIGN_MON_QUEUE(double, height,    "{P}{HSC}height",  height_mon)
 ASSIGN_MONITOR (double, height_hi, "{P}{HSC}height.HOPR")
 ASSIGN_MONITOR (double, height_lo, "{P}{HSC}height.LOPR")
 ASSIGN_MONITOR (double, height_RB, "{P}{HSC}heightRB")
@@ -183,8 +189,12 @@ double t_set;         double l_set;	/* the target in force */
 double b_set;         double r_set;
 double width_set;     double height_set;
 double h0_set;        double v0_set;
+double t_ask;         double l_ask;	/* a put not taken yet */
+double b_ask;         double r_ask;
+double width_ask;     double height_ask;
+double h0_ask;        double v0_ask;
 double center;        double gap;
-int    refused;
+int    refused;       int    echo;
 int    init_delay;
 int    i;
 int    count;
@@ -324,6 +334,8 @@ int    v_valid;
  *   x       what the record holds: the last put seen, or our own
  *   x_set   the target in force; h_state or v_state says what it is.
  *           Only this is ever sent.
+ *   x_ask   the value of a client's put that is not taken yet (x_mon is
+ *           set then), else x_set
  */
 #define TARGET_LOST	0	/* origin or outer limit not read: no moves */
 #define TARGET_STALE	1	/* killed or calibrated and not read since: puts wait */
@@ -337,20 +349,54 @@ int    v_valid;
 
 #define STOP_ASKED	(efTest (stop_mon) && stop)
 
-#define DROP_ALL(LOW, HIGH, CENTER, GAP) {				\
-  efClear (LOW##_mon);     efClear (HIGH##_mon);			\
-  efClear (CENTER##_mon);  efClear (GAP##_mon);				\
+#define FIRST(VAR) {							\
+  pvGet (VAR);								\
+  VAR##_set = VAR##_ask = VAR;						\
 }
 
-/* put the target in force into its record */
-#define SHOW(VAR) {							\
-  if (VAR != VAR##_set) PVPUT (VAR, VAR##_set);				\
+/* the last put wins; x_mon is set again by a put after the last pvGetQ */
+#define TAKE(VAR) {							\
+  if (efTestAndClear (VAR##_mon)) {					\
+    while (pvGetQ (VAR)) VAR##_ask = VAR;				\
+  }									\
 }
-/* our own puts come back as monitors: they ask for nothing */
+
+#define DROP(VAR) {							\
+  efClear (VAR##_mon);							\
+  while (pvGetQ (VAR)) {}						\
+  VAR##_ask = VAR##_set;						\
+}
+#define DROP_ALL(LOW, HIGH, CENTER, GAP) {				\
+  DROP (LOW); DROP (HIGH); DROP (CENTER); DROP (GAP);			\
+}
+
+/*
+ * Put the target in force into its record, unless a client's put is there.
+ * Our own put comes back as a monitor: take it here, where it is known, and
+ * keep a client's put that came just before it.
+ */
+#define SHOW(VAR) {							\
+  if (VAR != VAR##_set && !efTest (VAR##_mon)) {			\
+    PVPUT (VAR, VAR##_set);						\
+    echo = 0;								\
+    for (i = 0; !echo && i < SHOW_TICKS; i++) {				\
+      while (!echo && pvGetQ (VAR)) {					\
+        if (VAR == VAR##_set) echo = 1; else VAR##_ask = VAR;		\
+      }									\
+      if (!echo) epicsThreadSleep(.002);				\
+    }									\
+    VAR = VAR##_set;							\
+    if (!echo) VAR##_ask = VAR##_set;	/* the record changed our value */ \
+    if (VAR##_ask != VAR##_set) efSet (VAR##_mon);			\
+  }									\
+}
+#define SHOW_TICKS 100
+#define SET(VAR, VAL) {							\
+  if (VAR##_ask == VAR##_set) VAR##_ask = (VAL);			\
+  VAR##_set = (VAL);							\
+}
 #define SHOW_ALL(LOW, HIGH, CENTER, GAP) {				\
   SHOW (LOW); SHOW (HIGH); SHOW (CENTER); SHOW (GAP);			\
-  epicsThreadSleep(.02);						\
-  DROP_ALL (LOW, HIGH, CENTER, GAP);					\
 }
 
 /*
@@ -360,13 +406,13 @@ int    v_valid;
 #define ENTER(AXIS, STATE, LOW, HIGH, CENTER, GAP) {			\
   AXIS##_state = STATE;							\
   if (AXIS##_state == TARGET_READ) {					\
-    LOW##_set = LOW##_old;        HIGH##_set = HIGH##_old;		\
-    CENTER##_set = CENTER##_old;  GAP##_set = GAP##_old;		\
+    SET (LOW, LOW##_old);        SET (HIGH, HIGH##_old);		\
+    SET (CENTER, CENTER##_old);  SET (GAP, GAP##_old);			\
     SHOW_ALL (LOW, HIGH, CENTER, GAP);					\
   }									\
   if (AXIS##_state == TARGET_ASKED) {					\
-    LOW##_set = pos_ag;           HIGH##_set = pos_bg;			\
-    CENTER##_set = center;        GAP##_set = gap;			\
+    SET (LOW, pos_ag);           SET (HIGH, pos_bg);			\
+    SET (CENTER, center);        SET (GAP, gap);			\
   }									\
 }
 
@@ -389,15 +435,16 @@ int    v_valid;
  * the target in force asks for nothing.
  */
 #define TAKE_ORDER(AXIS, LOW, HIGH, CENTER, GAP, NAME) {		\
-  if (LOW != LOW##_set || HIGH != HIGH##_set				\
-  ||  CENTER != CENTER##_set || GAP != GAP##_set) {			\
-    pos_ag = LOW;     pos_bg = HIGH;					\
-    center = CENTER;  gap = GAP;					\
-    if (LOW != LOW##_set || HIGH != HIGH##_set) {			\
+  TAKE (LOW); TAKE (HIGH); TAKE (CENTER); TAKE (GAP);			\
+  if (LOW##_ask != LOW##_set || HIGH##_ask != HIGH##_set		\
+  ||  CENTER##_ask != CENTER##_set || GAP##_ask != GAP##_set) {		\
+    pos_ag = LOW##_ask;     pos_bg = HIGH##_ask;			\
+    center = CENTER##_ask;  gap = GAP##_ask;				\
+    if (LOW##_ask != LOW##_set || HIGH##_ask != HIGH##_set) {		\
       if (center == CENTER##_set) center = (pos_bg - pos_ag) / 2;	\
       if (gap == GAP##_set) gap = pos_bg + pos_ag;			\
     }									\
-    if (CENTER != CENTER##_set || GAP != GAP##_set) {			\
+    if (CENTER##_ask != CENTER##_set || GAP##_ask != GAP##_set) {	\
       pos_ag = gap / 2 - center;					\
       pos_bg = gap / 2 + center;					\
     }									\
@@ -413,10 +460,13 @@ int    v_valid;
       refused = ERROR_SOFT_LIMITS;					\
       PVPUTSTR (errMsg, NAME " soft limits exceeded");			\
     }									\
+    LOW##_ask = LOW##_set;        HIGH##_ask = HIGH##_set;		\
+    CENTER##_ask = CENTER##_set;  GAP##_ask = GAP##_set;		\
     PVPUT (error, refused);						\
     if (!refused) PVPUTSTR (errMsg, "no error");			\
   }									\
   SHOW_ALL (LOW, HIGH, CENTER, GAP);					\
+  DROP_ALL (LOW, HIGH, CENTER, GAP);					\
 }
 
 /* send pos_ag and pos_bg in raw (motor) coordinates, unless a stop came */
@@ -527,14 +577,9 @@ ss xiahsc {
       strcpy (hscErrors[12], "Invalid/missing direction character");
       strcpy (hscErrors[13], "Invalid Motor Specified");
 
-      /*
-       * keep track of last known good value
-       * to impose motor limits
-       */
-      t_set = t_old = t;	b_set = b_old = b;
-      l_set = l_old = l;	r_set = r_old = r;
-      h0_set = h0_old = h0;	width_set = width_old = width;
-      v0_set = v0_old = v0;	height_set = height_old = height;
+      /* until a position is read, a refused put goes back to this */
+      FIRST (l);  FIRST (r);  FIRST (h0);  FIRST (width);
+      FIRST (t);  FIRST (b);  FIRST (v0);  FIRST (height);
 
       PVPUT (enable,       1);
       /* PVPUT (s_tmot,    250); */
@@ -661,7 +706,6 @@ ss xiahsc {
       PVPUT (s_tmot, .250);	/* timeout in 1/4 second */
 
       efClear (s_ainp_mon);	/* watch serial record process */
-
 
       PVPUT (stop, STOP_IDLE);	/* presume the motors are stopped */
 

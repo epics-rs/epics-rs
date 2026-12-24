@@ -278,12 +278,15 @@ PV(int,    vStText,     "{P}{HSC}vStatTextBI",  Monitor);
  * have to distinguish client events from our write-back events.  The database
  * is constructed so we can write to, e.g., load_l, which will disable l_event,
  * write to l, and then re-enable l_event. 
+ * The values are queued: a client's put just before a write of ours is not
+ * lost behind it. 
  */ 
 /* C defect: the *_RB readbacks were monitored, so update_positions and
  * the targets it loads could read back a late echo of an earlier locate's
  * put in place of the reading just put. They are only put now:
  * a client's *_RB write inside a locate, which C took too, is dropped. */
 PV(double, t,            "{P}{HSC}t",        Monitor);
+syncQ t 100;
 PV(double, t_event,      "{P}{HSC}t_event",  EvFlag);
 PV(double, t_hi,         "{P}{HSC}t.HOPR",   Monitor);
 PV(double, t_lo,         "{P}{HSC}t.LOPR",   Monitor);
@@ -291,6 +294,7 @@ PV(double, t_RB,         "{P}{HSC}tRB",      NoMon);
 PV(double, load_t,       "{P}{HSC}load_t.B", NoMon);
 
 PV(double, l,            "{P}{HSC}l",        Monitor);
+syncQ l 100;
 PV(double, l_event,      "{P}{HSC}l_event",  EvFlag);
 PV(double, l_hi,         "{P}{HSC}l.HOPR",   Monitor);
 PV(double, l_lo,         "{P}{HSC}l.LOPR",   Monitor);
@@ -298,6 +302,7 @@ PV(double, l_RB,         "{P}{HSC}lRB",      NoMon);
 PV(double, load_l,       "{P}{HSC}load_l.B", NoMon);
 
 PV(double, b,            "{P}{HSC}b",        Monitor);
+syncQ b 100;
 PV(double, b_event,      "{P}{HSC}b_event",  EvFlag);
 PV(double, b_hi,         "{P}{HSC}b.HOPR",   Monitor);
 PV(double, b_lo,         "{P}{HSC}b.LOPR",   Monitor);
@@ -305,6 +310,7 @@ PV(double, b_RB,         "{P}{HSC}bRB",      NoMon);
 PV(double, load_b,       "{P}{HSC}load_b.B", NoMon);
 
 PV(double, r,            "{P}{HSC}r",        Monitor);
+syncQ r 100;
 PV(double, r_event,      "{P}{HSC}r_event",  EvFlag);
 PV(double, r_hi,         "{P}{HSC}r.HOPR",   Monitor);
 PV(double, r_lo,         "{P}{HSC}r.LOPR",   Monitor);
@@ -312,6 +318,7 @@ PV(double, r_RB,         "{P}{HSC}rRB",      NoMon);
 PV(double, load_r,       "{P}{HSC}load_r.B", NoMon);
 
 PV(double, h0,           "{P}{HSC}h0",        Monitor);
+syncQ h0 100;
 PV(double, h0_event,     "{P}{HSC}h0_event",  EvFlag);
 PV(double, h0_hi,        "{P}{HSC}h0.HOPR",   Monitor);
 PV(double, h0_lo,        "{P}{HSC}h0.LOPR",   Monitor);
@@ -319,6 +326,7 @@ PV(double, h0_RB,        "{P}{HSC}h0RB",      NoMon);
 PV(double, load_h0,      "{P}{HSC}load_h0.B", NoMon);
 
 PV(double, v0,           "{P}{HSC}v0",        Monitor);
+syncQ v0 100;
 PV(double, v0_event,     "{P}{HSC}v0_event",  EvFlag);
 PV(double, v0_hi,        "{P}{HSC}v0.HOPR",   Monitor);
 PV(double, v0_lo,        "{P}{HSC}v0.LOPR",   Monitor);
@@ -326,6 +334,7 @@ PV(double, v0_RB,        "{P}{HSC}v0RB",      NoMon);
 PV(double, load_v0,      "{P}{HSC}load_v0.B", NoMon);
 
 PV(double, width,        "{P}{HSC}width",        Monitor);
+syncQ width 100;
 PV(double, width_event,  "{P}{HSC}width_event",  EvFlag);
 PV(double, width_hi,     "{P}{HSC}width.HOPR",   Monitor);
 PV(double, width_lo,     "{P}{HSC}width.LOPR",   Monitor);
@@ -333,6 +342,7 @@ PV(double, width_RB,     "{P}{HSC}widthRB",      NoMon);
 PV(double, load_width,   "{P}{HSC}load_width.B", NoMon);
 
 PV(double, height,       "{P}{HSC}height",        Monitor);
+syncQ height 100;
 PV(double, height_event, "{P}{HSC}height_event",  EvFlag);
 PV(double, height_hi,    "{P}{HSC}height.HOPR",   Monitor);
 PV(double, height_lo,    "{P}{HSC}height.LOPR",   Monitor);
@@ -366,6 +376,7 @@ int     v_silent;
 int     refused;
 int     arrived;
 int     was;
+int     echo;
 int     count;
 /*long    pos_a;*/
 /*long    pos_b;*/
@@ -375,6 +386,7 @@ double  pos_ag;
 double  pos_bg;
 double  center;
 double  gap;
+double  held;
 /*
 long    l_raw;
 long    r_raw;
@@ -387,20 +399,28 @@ string  id;
 short   hasID;
 string  hscErrors[14];
 double  t_set;
+double  t_ask;
 double  t_old;
 double  l_set;
+double  l_ask;
 double  l_old;
 double  b_set;
+double  b_ask;
 double  b_old;
 double  r_set;
+double  r_ask;
 double  r_old;
 double  width_set;
+double  width_ask;
 double  width_old;
 double  height_set;
+double  height_ask;
 double  height_old;
 double  h0_set;
+double  h0_ask;
 double  h0_old;
 double  v0_set;
+double  v0_ask;
 double  v0_old;
 int     i;
 int     delta;
@@ -608,6 +628,8 @@ string  hsc_response;
  *   x        what the record holds: the last value seen, or our own
  *   x_set    the target in force; h_state or v_state says what it is.
  *            Only this is ever sent.
+ *   x_ask    the value of a client's put that is not taken yet (x_event_mon
+ *            is set then), else x_set
  *   x_old    as read back
  */
 #define TARGET_LOST     (0)     /* origin or outer limit not read: no moves */
@@ -622,18 +644,69 @@ string  hsc_response;
 
 #define STOP_ASKED      (efTest(stop_mon) && stop)
 
+#define FIRST(VAR)                      \
+{                                       \
+    pvGet(VAR,SYNC);                    \
+    VAR##_set = VAR##_ask = VAR;        \
+}
+/* The last put wins. A put of the value that its record holds posts the
+** event alone. */
+#define TAKE(VAR)                                       \
+{                                                       \
+    if (efTestAndClear(VAR##_event_mon))                \
+    {                                                   \
+        count = 0;                                      \
+        while (pvGetQ(VAR))                             \
+        {                                               \
+            VAR##_ask = VAR;                            \
+            ++count;                                    \
+        }                                               \
+        if (!count && VAR##_ask == VAR##_set)           \
+        {                                               \
+            pvGet(VAR,SYNC);                            \
+            VAR##_ask = VAR;                            \
+        }                                               \
+    }                                                   \
+}
+#define DROP(VAR)                       \
+{                                       \
+    efClear(VAR##_event_mon);           \
+    while (pvGetQ(VAR)) {}              \
+    VAR##_ask = VAR##_set;              \
+}
 #define DROP_ALL(LOW,HIGH,CENTER,GAP)   \
 {                                       \
-    efClear(LOW##_event_mon);           \
-    efClear(HIGH##_event_mon);          \
-    efClear(CENTER##_event_mon);        \
-    efClear(GAP##_event_mon);           \
+    DROP(LOW);                          \
+    DROP(HIGH);                         \
+    DROP(CENTER);                       \
+    DROP(GAP);                          \
 }
-/* put the target in force into its record, unless a client's put is there */
-#define SHOW(VAR)                                       \
-{                                                       \
-    if (VAR != VAR##_set && !efTest(VAR##_event_mon))   \
-        PVPUT(load_##VAR, VAR##_set);                   \
+/* Put the target in force into its record, unless a client's put is there.
+** Our own value comes back as a monitor without an event. A client's put that
+** came just before it is ahead of it in the queue, and its event is seen by
+** then. The record may limit our value (DRVH, DRVL): "held" is what it took. */
+#define SHOW_TICKS      (100)
+#define SHOW(VAR)                                               \
+{                                                               \
+    while (pvGetQ(VAR)) VAR##_ask = VAR;                        \
+    if (VAR != VAR##_set && !efTest(VAR##_event_mon))           \
+    {                                                           \
+        PVPUT(load_##VAR, VAR##_set);                           \
+        pvGet(VAR,SYNC);                                        \
+        held = VAR;                                             \
+        echo = 0;                                               \
+        for (i = 0; !echo && i < SHOW_TICKS; i++)               \
+        {                                                       \
+            while (!echo && pvGetQ(VAR))                        \
+            {                                                   \
+                if (VAR == VAR##_set || VAR == held) echo = 1;  \
+                else VAR##_ask = VAR;                           \
+            }                                                   \
+            if (!echo) epicsThreadSleep(0.002);                 \
+        }                                                       \
+        VAR = VAR##_set;                                        \
+    }                                                           \
+    if (!efTest(VAR##_event_mon)) VAR##_ask = VAR##_set;        \
 }
 #define SHOW_ALL(LOW,HIGH,CENTER,GAP)   \
 {                                       \
@@ -641,6 +714,17 @@ string  hsc_response;
     SHOW(HIGH);                         \
     SHOW(CENTER);                       \
     SHOW(GAP);                          \
+}
+#define SET(VAR,VAL)                                    \
+{                                                       \
+    if (VAR##_ask == VAR##_set) VAR##_ask = (VAL);      \
+    VAR##_set = (VAL);                                  \
+}
+/* Every end of a move ends here, once the targets show it. A put that waits
+** keeps the busy record for its own move. */
+#define BUSY_OFF(AXIS,LOW,HIGH,CENTER,GAP)                              \
+{                                                                       \
+    if (!ASKED(LOW,HIGH,CENTER,GAP)) PVPUT(AXIS##_BusyOff, 0);          \
 }
 /* The one place that changes the state of an axis' targets. READ takes them
 ** from what was read, ASKED from pos_ag, pos_bg, center and gap. The axis is
@@ -651,18 +735,18 @@ string  hsc_response;
     AXIS##_state = STATE;                                                   \
     if (AXIS##_state == TARGET_READ)                                        \
     {                                                                       \
-        LOW##_set = LOW##_old;                                              \
-        HIGH##_set = HIGH##_old;                                            \
-        CENTER##_set = CENTER##_old;                                        \
-        GAP##_set = GAP##_old;                                              \
+        SET(LOW, LOW##_old);                                                \
+        SET(HIGH, HIGH##_old);                                              \
+        SET(CENTER, CENTER##_old);                                          \
+        SET(GAP, GAP##_old);                                                \
         SHOW_ALL(LOW,HIGH,CENTER,GAP);                                      \
     }                                                                       \
     if (AXIS##_state == TARGET_ASKED)                                       \
     {                                                                       \
-        LOW##_set = pos_ag;                                                 \
-        HIGH##_set = pos_bg;                                                \
-        CENTER##_set = center;                                              \
-        GAP##_set = gap;                                                    \
+        SET(LOW, pos_ag);                                                   \
+        SET(HIGH, pos_bg);                                                  \
+        SET(CENTER, center);                                                \
+        SET(GAP, gap);                                                      \
         /* The move before may have ended after this put raised it.         \
         ** Not SYNC: that waits for the busy record to go off. */           \
         AXIS##_BusyOn = 1;                                                  \
@@ -670,7 +754,7 @@ string  hsc_response;
     }                                                                       \
     if (AXIS##_state == TARGET_LOST                                         \
     || (AXIS##_state == TARGET_READ && was != TARGET_READ))                 \
-        PVPUT(AXIS##_BusyOff, 0);                                           \
+        BUSY_OFF(AXIS,LOW,HIGH,CENTER,GAP);                                 \
 }
 /* the controller does not answer for this axis any more */
 #define LOSE(AXIS,AXIS_BUSY,LOW,HIGH,CENTER,GAP)        \
@@ -701,19 +785,23 @@ string  hsc_response;
 ** the target in force asks for nothing. */
 #define TAKE_ORDER(AXIS,LOW,HIGH,CENTER,GAP,NAME)                           \
 {                                                                           \
-    if (LOW != LOW##_set || HIGH != HIGH##_set                              \
-    ||  CENTER != CENTER##_set || GAP != GAP##_set)                         \
+    TAKE(LOW);                                                              \
+    TAKE(HIGH);                                                             \
+    TAKE(CENTER);                                                           \
+    TAKE(GAP);                                                              \
+    if (LOW##_ask != LOW##_set || HIGH##_ask != HIGH##_set                  \
+    ||  CENTER##_ask != CENTER##_set || GAP##_ask != GAP##_set)             \
     {                                                                       \
-        pos_ag = LOW;                                                       \
-        pos_bg = HIGH;                                                      \
-        center = CENTER;                                                    \
-        gap = GAP;                                                          \
-        if (LOW != LOW##_set || HIGH != HIGH##_set)                         \
+        pos_ag = LOW##_ask;                                                 \
+        pos_bg = HIGH##_ask;                                                \
+        center = CENTER##_ask;                                              \
+        gap = GAP##_ask;                                                    \
+        if (LOW##_ask != LOW##_set || HIGH##_ask != HIGH##_set)             \
         {                                                                   \
             if (center == CENTER##_set) center = (pos_bg - pos_ag) / 2;     \
             if (gap == GAP##_set) gap = pos_bg + pos_ag;                    \
         }                                                                   \
-        if (CENTER != CENTER##_set || GAP != GAP##_set)                     \
+        if (CENTER##_ask != CENTER##_set || GAP##_ask != GAP##_set)         \
         {                                                                   \
             pos_ag = gap / 2 - center;                                      \
             pos_bg = gap / 2 + center;                                      \
@@ -735,12 +823,16 @@ string  hsc_response;
             refused = ERROR_SOFT_LIMITS;                                    \
             PVPUTSTR(errMsg, NAME " soft limits exceeded");                 \
         }                                                                   \
+        LOW##_ask = LOW##_set;                                              \
+        HIGH##_ask = HIGH##_set;                                            \
+        CENTER##_ask = CENTER##_set;                                        \
+        GAP##_ask = GAP##_set;                                              \
         if (refused) { PVPUT(error, refused); } else { REST_ERROR(); }      \
     }                                                                       \
-    DROP_ALL(LOW,HIGH,CENTER,GAP);                                          \
     SHOW_ALL(LOW,HIGH,CENTER,GAP);                                          \
+    DROP_ALL(LOW,HIGH,CENTER,GAP);                                          \
     if (AXIS##_state != TARGET_ASKED && AXIS##_state != TARGET_SENT)        \
-        PVPUT(AXIS##_BusyOff, 0);                                           \
+        BUSY_OFF(AXIS,LOW,HIGH,CENTER,GAP);                                 \
 }
 /* send pos_ag and pos_bg in raw (motor) coordinates, unless a stop came */
 #define SEND_MOVE(AXIS,ID,ORIGIN,LOW,HIGH,CENTER,GAP)   \
@@ -834,14 +926,8 @@ ss xiahsc {
       pvGet (hID,SYNC);
       pvGet (vID,SYNC);
 
-      /*
-       * keep track of last known good value
-       * to impose motor limits
-       */
-      t_set = t_old = t;	b_set = b_old = b;
-      l_set = l_old = l;	r_set = r_old = r;
-      h0_set = h0_old = h0;	width_set = width_old = width;
-      v0_set = v0_old = v0;	height_set = height_old = height;
+      FIRST(l);  FIRST(r);  FIRST(h0);  FIRST(width);
+      FIRST(b);  FIRST(t);  FIRST(v0);  FIRST(height);
 
       PVPUT(enable,       1);
       PVPUT(s_tmot,    .250); /* seconds (generic serial used milliseconds) */

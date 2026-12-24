@@ -20,10 +20,11 @@
 use crate::hsc1_mock;
 use crate::hsc1_mock_rig as rig;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::db_access::DbSubscription;
+use fact_budget::FACT_BUDGET;
 use hsc1_mock::{Hsc1, Module};
 use optics_rs::snl::xia_slit::xia_slit;
 use rig::{Rig, eventually, loaded, put_hsc, quiet, s, said, settled, v};
@@ -976,6 +977,10 @@ async fn ms(ms: u64) {
     task::sleep(Duration::from_millis(ms)).await;
 }
 
+/// Milliseconds between two puts: less than a pass, a pass, a reading, a
+/// poll.
+const GAPS: [u64; 10] = [0, 1, 2, 5, 10, 15, 25, 50, 100, 250];
+
 /// A controller that is off at boot gives no origin and no limits. They are
 /// read once it answers, before its positions are shown and before a move.
 #[epics_base_rs::epics_test]
@@ -1136,6 +1141,67 @@ async fn each_stop_is_taken() {
         assert!(eventually(|| orders(&rig, n).len() >= stops).await);
         assert_eq!(orders(&rig, n), vec!["!ALL K"; stops]);
         settled(&rig, &[("stop", 0.0)]).await;
+    }
+}
+
+#[epics_base_rs::epics_test]
+async fn a_put_during_a_locate_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    for (n, gap) in GAPS.into_iter().enumerate() {
+        let l = [1.5, 1.0][n % 2];
+        put_hsc(&rig, "locate", "1").await;
+        ms(gap).await;
+        put_hsc(&rig, "l", &l.to_string()).await;
+        epics_base_rs::stderr_println!("{gap} ms");
+        h_at(&rig, l, 2.0).await;
+    }
+}
+
+/// More puts than the program's queue holds, all while it waits for a reply:
+/// one move, to the last of them.
+#[epics_base_rs::epics_test]
+async fn only_the_last_of_many_puts_is_sent() {
+    if rig::rerun() {
+        return;
+    }
+    let mut rig = boot(|_| {}).await;
+    let from = rig.hsc.seen().len();
+    rig.silence();
+    put_hsc(&rig, "locate", "1").await;
+    assert!(eventually(|| rig.hsc.seen().len() > from).await);
+    for n in (0..=120).rev() {
+        put_hsc(&rig, "l", &(1.5 + f64::from(n) / 400.0).to_string()).await;
+    }
+    rig.answer().await;
+    h_at(&rig, 1.5, 2.0).await;
+    assert_eq!(orders(&rig, from), ["!H-1 M 1400 1600"]);
+}
+
+/// The same at the moment the position read goes into the records.
+#[epics_base_rs::epics_test]
+async fn a_put_while_a_position_is_shown_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    let mut blade = DbSubscription::subscribe(&rig.db, "T:hsc1:lRB")
+        .await
+        .unwrap();
+    for n in 0..12 {
+        let (read, raw, l) = [(1.25, 1300, 1.5), (0.75, 1100, 1.0)][n % 2];
+        rig.hsc.set("H-1", |m| m.a = raw);
+        put_hsc(&rig, "locate", "1").await;
+        let position = async { while blade.recv_f64().await != Some(read) {} };
+        task::timeout(FACT_BUDGET, position).await.unwrap();
+        let shown = Instant::now();
+        let gap = Duration::from_micros(10 * n as u64);
+        while shown.elapsed() < gap {}
+        put_hsc(&rig, "l", &l.to_string()).await;
+        epics_base_rs::stderr_println!("{gap:?}");
+        h_at(&rig, l, 2.0).await;
     }
 }
 

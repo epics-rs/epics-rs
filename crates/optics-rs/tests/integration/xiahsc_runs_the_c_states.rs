@@ -18,9 +18,11 @@
 use crate::hsc1_mock;
 use crate::hsc1_mock_rig as rig;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::task;
+use epics_base_rs::server::database::db_access::DbSubscription;
+use fact_budget::FACT_BUDGET;
 use hsc1_mock::Hsc1;
 use optics_rs::snl::xiahsc::xiahsc;
 use rig::{Rig, eventually, loaded, put, put_hsc, quiet, s, said, settled, v};
@@ -762,6 +764,10 @@ async fn ms(ms: u64) {
     task::sleep(Duration::from_millis(ms)).await;
 }
 
+/// Milliseconds between two puts: less than a pass, a pass, a reading, a
+/// poll.
+const GAPS: [u64; 10] = [0, 1, 2, 5, 10, 15, 25, 50, 100, 250];
+
 /// A refused target puts all four of its axis back: the other blade of a
 /// refused center does not go along with the next move.
 #[epics_base_rs::epics_test]
@@ -834,6 +840,47 @@ async fn each_stop_is_taken() {
         assert!(eventually(|| orders(&rig, n).len() >= stops).await);
         assert_eq!(orders(&rig, n), vec!["!ALL K"; stops]);
         settled(&rig, &[("stop", 0.0)]).await;
+    }
+}
+
+#[epics_base_rs::epics_test]
+async fn a_put_during_a_locate_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    for (n, gap) in GAPS.into_iter().enumerate() {
+        let l = [1.5, 1.0][n % 2];
+        put_hsc(&rig, "locate", "1").await;
+        ms(gap).await;
+        put_hsc(&rig, "l", &l.to_string()).await;
+        epics_base_rs::stderr_println!("{gap} ms");
+        h_axis(&rig, l, 2.0).await;
+    }
+}
+
+/// The same at the moment the position read goes into the records.
+#[epics_base_rs::epics_test]
+async fn a_put_while_a_position_is_shown_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    let mut blade = DbSubscription::subscribe(&rig.db, "T:hsc1:lRB")
+        .await
+        .unwrap();
+    for n in 0..12 {
+        let (read, raw, l) = [(1.25, 1300, 1.5), (0.75, 1100, 1.0)][n % 2];
+        rig.hsc.set("H-1", |m| m.a = raw);
+        put_hsc(&rig, "locate", "1").await;
+        let position = async { while blade.recv_f64().await != Some(read) {} };
+        task::timeout(FACT_BUDGET, position).await.unwrap();
+        let shown = Instant::now();
+        let gap = Duration::from_micros(10 * n as u64);
+        while shown.elapsed() < gap {}
+        put_hsc(&rig, "l", &l.to_string()).await;
+        epics_base_rs::stderr_println!("{gap:?}");
+        h_axis(&rig, l, 2.0).await;
     }
 }
 

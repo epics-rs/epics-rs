@@ -393,6 +393,8 @@ impl Lend {
     /// The holder's side: give the port back for the time its request runs
     /// without it. What holds the request's answer back stays with the
     /// request, for [`Self::take_again`].
+    #[cold]
+    #[inline(never)]
     pub(crate) fn leave(&self) -> AsynResult<Option<AnswerHold>> {
         self.with(|actor| actor.queue.begin_put())?;
         Ok(self.give_back())
@@ -522,6 +524,7 @@ impl Lend {
     /// What holds back the answer of a request the holder ran, for the holder
     /// to wait on.
     #[must_use]
+    #[inline]
     pub(crate) fn give_back(&self) -> Option<AnswerHold> {
         // A port taken idle is synchronous ([`PortActor::runs_next`]), so no
         // port-thread pass, and no auto-connect tail, follows its request.
@@ -794,7 +797,7 @@ fn run_claimed(
         actor.link_user(&mut user);
         (callback || matches!(op, RequestOp::LockPort(_))).then(|| actor.sync_lock.hold())
     })?;
-    let result = match op {
+    let mut result = match op {
         RequestOp::CallParamCallbacks {
             addr,
             updates,
@@ -803,15 +806,27 @@ fn run_claimed(
         } => access.with(|actor| actor.post_section(addr, updates, time_stamp, gate))?,
         mut op => dispatch(access, &mut user, &mut op),
     };
-    drop(held);
-    if callback {
-        access.with(|actor| actor.settle_block(&user))?;
+    let left = access.with(|actor| {
+        let left = actor.left.take();
+        if callback && left.is_none() {
+            actor.settle_block(&user);
+        }
+        left
+    })?;
+    if let Some(work) = left {
+        result = finish_left(access, work, result);
+        if callback {
+            access.with(|actor| actor.settle_block(&user))?;
+        }
     }
+    drop(held);
     result
 }
 
 /// One request on the port: the ops that make calls of their own (a cell's
 /// body, a `lockPort` span) make each as a step, every other op is one step.
+/// What that step's driver call leaves is the caller's to run
+/// ([`finish_left`]).
 fn dispatch(
     access: &mut Access<'_>,
     user: &mut AsynUser,
@@ -836,20 +851,21 @@ fn dispatch(
             Ok(RequestResult::write_ok())
         }
         RequestOp::LockPort(call) => lock_port(access, user, call),
-        _ => {
-            let (result, left) = access.with(|actor| {
-                let result = actor.dispatch_io(user, op);
-                (result, actor.left.take())
-            })?;
-            match left {
-                None => result,
-                Some(work) => {
-                    let left = run_left(access, work);
-                    result.and_then(|done| left.map(|()| done))
-                }
-            }
-        }
+        _ => access.with(|actor| actor.dispatch_io(user, op))?,
     }
+}
+
+/// The result of a request that got `result` from a driver call which left
+/// `work`.
+#[cold]
+#[inline(never)]
+fn finish_left(
+    access: &mut Access<'_>,
+    work: LeftWork,
+    result: AsynResult<RequestResult>,
+) -> AsynResult<RequestResult> {
+    let left = run_left(access, work);
+    result.and_then(|done| left.map(|()| done))
 }
 
 /// What a driver call left to do without the port
@@ -2132,16 +2148,13 @@ impl PortActor {
                     let cells = Arc::clone(&actor.cells);
                     let put_out = actor.queue.put_out();
                     let wake = async {
-                        // A stop and a due connect both wait for the put.
-                        if put_out {
-                            return cells.pushed().await;
-                        }
                         tokio::select! {
                             // C `queueRequest`'s `epicsEventSignal`
                             // (asynManager.c:1628) for a queued cell.
                             _ = cells.pushed() => {}
-                            () = stop.arrived() => {}
-                            () = sleep_until_opt(retry.as_mut()) => {}
+                            // A stop and a due connect both wait for the put.
+                            () = stop.arrived(), if !put_out => {}
+                            () = sleep_until_opt(retry.as_mut()), if !put_out => {}
                         }
                     };
                     let closed;
@@ -2958,7 +2971,7 @@ impl PortActor {
     /// thread is in; the port's own frames take C's driver lock directly, and
     /// a thread that does another port's work may be what the put waits for:
     /// both come from a scope of their own.
-    #[inline]
+    #[inline(always)]
     fn put_admits(&self, scope: SectionScope, op: &RequestOp) -> bool {
         !self.queue.put_out()
             || scope != SectionScope::default()
@@ -4365,7 +4378,11 @@ impl PortCalls for ActorCalls<'_, '_> {
     fn call(&mut self, op: &mut RequestOp, mut user: AsynUser) -> AsynResult<RequestResult> {
         user.block_token = self.1;
         self.0.with(|actor| actor.link_user(&mut user))?;
-        dispatch(self.0, &mut user, op)
+        let result = dispatch(self.0, &mut user, op);
+        match self.0.with(|actor| actor.left.take())? {
+            Some(work) => finish_left(self.0, work, result),
+            None => result,
+        }
     }
 }
 

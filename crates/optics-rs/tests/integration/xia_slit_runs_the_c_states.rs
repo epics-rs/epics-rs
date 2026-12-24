@@ -1501,6 +1501,42 @@ async fn a_put_of_the_shown_value_just_before_a_load_is_taken() {
     assert_eq!(orders(&rig, n), ["!H-1 M 1200 1600"]);
 }
 
+/// The command of a move was lost, or the move killed at the front panel: once
+/// a position beside the target was read, a put of the same target is a new
+/// order. A refused put, or our own load after it, is none.
+#[epics_base_rs::epics_test]
+async fn a_put_repeated_beside_the_target_is_sent() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    let n = rig.hsc.seen().len();
+    let polls = || {
+        rig.hsc.seen()[n..]
+            .iter()
+            .filter(|c| *c == "!ALL P")
+            .count()
+    };
+    rig.hsc.reply_to("!ALL P", "%V-1 400 400 DONE;");
+    put_hsc(&rig, "l", "1.5").await;
+    assert!(eventually(|| orders(&rig, n).len() == 1).await);
+    rig.hsc.send("%H-1 1200 1600 DONE;");
+    let read = polls() + 2;
+    assert!(eventually(|| polls() >= read).await);
+    let mut errors = DbSubscription::subscribe(&rig.db, "T:hsc1:error")
+        .await
+        .unwrap();
+    put_hsc(&rig, "h0", "5").await;
+    posted(&mut errors, 15.0).await;
+    put_hsc(&rig, "l", "1.5").await;
+    let there = "%H-1 1200 1600 DONE;\r\n%V-1 400 400 DONE;";
+    rig.hsc.reply_to("!ALL P", there);
+    quiet().await;
+    h_at(&rig, 1.0, 2.0).await;
+    let l = "!H-1 M 1400 1600";
+    assert_eq!(orders(&rig, n), [l, "!H-1 K", l]);
+}
+
 /// The start of a move is a target like any other while the move runs.
 #[epics_base_rs::epics_test]
 async fn a_put_back_to_the_start_turns_a_move_back() {

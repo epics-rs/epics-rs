@@ -861,7 +861,8 @@ string  hsc_response;
 #define SLIT_FOLLOWS    center = (pos_bg - pos_ag) / 2;  gap = pos_bg + pos_ag;
 #define BLADES_FOLLOW   pos_ag = gap / 2 - center;  pos_bg = gap / 2 + center;
 /* Take the puts of an axis in the order of their times: all four targets
-** change, or none does. A put of the target in force asks for nothing. */
+** change, or none does. A put of the target in force asks for nothing, unless
+** the move to it may be over. */
 #define TAKE_ORDER(AXIS,LOW,HIGH,CENTER,GAP,NAME)                           \
 {                                                                           \
     TAKE_ALL(LOW,HIGH,CENTER,GAP);                                          \
@@ -869,6 +870,7 @@ string  hsc_response;
     pos_bg = HIGH##_set;                                                    \
     center = CENTER##_set;                                                  \
     gap = GAP##_set;                                                        \
+    first = 0;                                                              \
     if (!STOP_SEEN)                                                         \
     {                                                                       \
         while (LOW##_at || HIGH##_at || CENTER##_at || GAP##_at)            \
@@ -883,7 +885,8 @@ string  hsc_response;
         }                                                                   \
     }                                                                       \
     if (pos_ag != LOW##_set || pos_bg != HIGH##_set                         \
-    ||  center != CENTER##_set || gap != GAP##_set)                         \
+    ||  center != CENTER##_set || gap != GAP##_set                          \
+    ||  (first && AXIS##_state == TARGET_BESIDE))                           \
     {                                                                       \
         if (AXIS##_state == TARGET_LOST)                                    \
         {                                                                   \

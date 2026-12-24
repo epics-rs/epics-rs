@@ -590,6 +590,9 @@ int willViolateLimit;
 #define REQUESTS	ASK(ASKED_THETA, theta, theta_mon, thetaLo, thetaHi); \
 	ASK(ASKED_LAMBDA, lambda, lambda_mon, lambdaLo, lambdaHi); \
 	ASK(ASKED_E, E, E_mon, ELo, EHi)
+#define LATTICE_TYPED	(efTest(H_mon) || efTest(K_mon) || efTest(L_mon) || efTest(A_mon))
+#define TWEAKED	(ETweakInc||ETweakDec||LTweakInc||LTweakDec||thTweakInc||thTweakDec)
+#define TYPED	(LATTICE_TYPED || TWEAKED || efTest(yOffset_mon))
 /* What belongs to theta: the other setpoints, and where the motors go. */
 #define ANGLES	\
 	SHOW(lambda, D*sin(theta/radConv)); \
@@ -798,7 +801,7 @@ state waitForCmndReady {
 }
 
 state waitForCmnd {
-	when (efTest(H_mon) || efTest(K_mon) || efTest(L_mon) || efTest(A_mon)) {
+	when (LATTICE_TYPED) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:HKLA_mon\n");
 		sprintf(seqMsg1, "Lattice Spacing Changed");
 		pvPut(seqMsg1);
@@ -837,24 +840,15 @@ state waitForCmnd {
 
 	when (putVals && delay(.1)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:putVals\n");
-		putPass = 1;
 	} state calcSpeeds
 
-	when (ETweakInc||ETweakDec||LTweakInc||LTweakDec||thTweakInc||thTweakDec) {
+	when (TWEAKED) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:Tweak\n");
 	} state tweak
 
 	when (efTestAndClear(yOffset_mon)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:yOffset_mon\n");
-		autoMode = 0;
-		pvPut(autoMode);
-		/* C defect: sprintf wrote this %f message unbounded into the 40-byte
-		 * seqMsg1, past it for a yOffset of 1e12 or more, or -1e11 or less. */
-		%%snprintf(seqMsg1, sizeof(seqMsg1), "y offset changed to %f", yOffset);
-		pvPut(seqMsg1);
-		sprintf(seqMsg2, "Set to Manual Mode");
-		pvPut(seqMsg2);
-	} state calcMovements
+	} state offsetChanged
 
 	when (MOTORS_DONE && lsSeen != LS_CLOSED) {
 		lsSeen = LS_CLOSED;
@@ -870,6 +864,19 @@ state waitForCmnd {
 		sprintf(seqMsg2, " ");
 		pvPut(seqMsg2);
 	} state waitForCmndReady
+}
+
+state offsetChanged {
+	when () {
+		autoMode = 0;
+		pvPut(autoMode);
+		/* C defect: sprintf wrote this %f message unbounded into the 40-byte
+		 * seqMsg1, past it for a yOffset of 1e12 or more, or -1e11 or less. */
+		%%snprintf(seqMsg1, sizeof(seqMsg1), "y offset changed to %f", yOffset);
+		pvPut(seqMsg1);
+		sprintf(seqMsg2, "Set to Manual Mode");
+		pvPut(seqMsg2);
+	} state calcMovements
 }
 
 state request {
@@ -1204,6 +1211,9 @@ state calcSpeeds {
 }
 
 state moveKohzu {
+	entry {
+		LOOK_FOR_PUT;
+	}
 	when (willViolateLimit) {
 		E = prev_E;
 		pvPut(E);
@@ -1222,11 +1232,24 @@ state moveKohzu {
 		kohzuDone = 1;
 	} state waitForCmndEnter
 
-	when (held && !putPass) {
+	when (held && putPass == NO_PUT) {
 		kohzuDone = 1;
 	} state waitForCmndEnter
 
-	when (autoMode || putPass || useSetMode) {
+	/* What was typed before Put goes first. */
+	when (putPass == PUT_NEXT && LATTICE_TYPED) {
+	} state waitForCmndReady
+
+	when (putPass == PUT_NEXT && asked) {
+	} state request
+
+	when (putPass == PUT_NEXT && TWEAKED) {
+	} state tweak
+
+	when (putPass == PUT_NEXT && efTestAndClear(yOffset_mon)) {
+	} state offsetChanged
+
+	when (autoMode || putPass == PUT_NOW || useSetMode) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:moveKohzu:auto|put\n");
 		speedsSet = speedControl;
 		if (speedsSet) {

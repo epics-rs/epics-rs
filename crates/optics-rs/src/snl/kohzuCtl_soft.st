@@ -547,6 +547,8 @@ int willViolateLimit;
 #define REQUESTS	ASK(ASKED_THETA, theta, theta_mon, 0, 0); \
 	ASK(ASKED_LAMBDA, lambda, lambda_mon, 0, 0); \
 	ASK(ASKED_E, E, E_mon, 0, 0)
+#define LATTICE_TYPED	(efTest(H_mon) || efTest(K_mon) || efTest(L_mon) || efTest(A_mon))
+#define TYPED	(LATTICE_TYPED || efTest(yOffset_mon))
 #define LS_THETA	1
 #define LS_Y	4
 #define LS_Z	16
@@ -739,7 +741,7 @@ state waitForCmndReady {
 }
 
 state waitForCmnd {
-	when (efTest(H_mon) || efTest(K_mon) || efTest(L_mon) || efTest(A_mon)) {
+	when (LATTICE_TYPED) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:HKLA_mon\n");
 		sprintf(seqMsg1, "Lattice Spacing Changed");
 		pvPut(seqMsg1);
@@ -777,20 +779,11 @@ state waitForCmnd {
 
 	when (putVals && delay(.1)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:putVals\n");
-		putPass = 1;
 	} state moveKohzu
 
 	when (efTestAndClear(yOffset_mon)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:yOffset_mon\n");
-		autoMode = 0;
-		pvPut(autoMode);
-		/* C defect: sprintf wrote this %f message unbounded into the 40-byte
-		 * seqMsg1, past it for a yOffset of 1e12 or more, or -1e11 or less. */
-		%%snprintf(seqMsg1, sizeof(seqMsg1), "y offset changed to %f", yOffset);
-		pvPut(seqMsg1);
-		sprintf(seqMsg2, "Set to Manual Mode");
-		pvPut(seqMsg2);
-	} state calcMovements
+	} state offsetChanged
 
 	when (MOTORS_DONE && lsSeen != LS_CLOSED) {
 		lsSeen = LS_CLOSED;
@@ -806,6 +799,19 @@ state waitForCmnd {
 		sprintf(seqMsg2, " ");
 		pvPut(seqMsg2);
 	} state waitForCmndReady
+}
+
+state offsetChanged {
+	when () {
+		autoMode = 0;
+		pvPut(autoMode);
+		/* C defect: sprintf wrote this %f message unbounded into the 40-byte
+		 * seqMsg1, past it for a yOffset of 1e12 or more, or -1e11 or less. */
+		%%snprintf(seqMsg1, sizeof(seqMsg1), "y offset changed to %f", yOffset);
+		pvPut(seqMsg1);
+		sprintf(seqMsg2, "Set to Manual Mode");
+		pvPut(seqMsg2);
+	} state calcMovements
 }
 
 state request {
@@ -1048,11 +1054,24 @@ state calcMovements {
 }
 
 state moveKohzu {
-	when (held && !putPass && !willViolateLimit) {
+	entry {
+		LOOK_FOR_PUT;
+	}
+	when (held && putPass == NO_PUT && !willViolateLimit) {
 		kohzuDone = 1;
 	} state waitForCmndEnter
 
-	when (autoMode || putPass || useSetMode) {
+	/* What was typed before Put goes first. */
+	when (putPass == PUT_NEXT && LATTICE_TYPED && !willViolateLimit) {
+	} state waitForCmndReady
+
+	when (putPass == PUT_NEXT && asked && !willViolateLimit) {
+	} state request
+
+	when (putPass == PUT_NEXT && !willViolateLimit && efTestAndClear(yOffset_mon)) {
+	} state offsetChanged
+
+	when (autoMode || putPass != NO_PUT || useSetMode) {
 		if (willViolateLimit) {
 			E = prev_E;
 			pvPut(E);

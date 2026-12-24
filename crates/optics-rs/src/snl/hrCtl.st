@@ -601,6 +601,17 @@ double  theta2LoMot;
 	ASK(ASKED_THETA, theta1, theta1_mon, theta1Lo, theta1Hi); \
 	ASK(ASKED_LAMBDA, lambda, lambda_mon, lambdaLo, lambdaHi); \
 	ASK(ASKED_E, E, E_mon, ELo, EHi)
+#define PHI_LIMITS_TYPED	(efTest(phi1MotHiLim_mon) || efTest(phi1MotLoLim_mon) || \
+	efTest(phi2MotHiLim_mon) || efTest(phi2MotLoLim_mon))
+#define LATTICE_TYPED	(efTest(H1_mon) || efTest(K1_mon) || efTest(L1_mon) || efTest(A1_mon) || \
+	efTest(H2_mon) || efTest(K2_mon) || efTest(L2_mon) || efTest(A2_mon))
+#define TWEAKED	(ETweakInc||ETweakDec||LTweakInc||LTweakDec||th1TweakInc|| \
+	th1TweakDec||th2TweakInc||th2TweakDec|| \
+	worldTweakInc||worldTweakDec)
+#define SETTINGS_TYPED	(PHI_LIMITS_TYPED || efTest(thetaLim_mon) || LATTICE_TYPED || \
+	efTest(phi1Off_mon) || efTest(phi2Off_mon) || efTest(useSetMode_mon) || \
+	efTest(opMode_mon) || efTest(Geom_mon))
+#define TYPED	(SETTINGS_TYPED || TWEAKED)
 /* The motors' angles and the energy that belong to theta 1 and theta 2. */
 double	lambdaMade;
 #define ANGLES	\
@@ -876,8 +887,7 @@ ss hr_Ctl
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmnd: entry\n");
 		}
-		when (efTest(phi1MotHiLim_mon) || efTest(phi1MotLoLim_mon) ||
-				efTest(phi2MotHiLim_mon) || efTest(phi2MotLoLim_mon)) {
+		when (PHI_LIMITS_TYPED) {
 			efClear(phi1MotHiLim_mon);
 			efClear(phi1MotLoLim_mon);
 			efClear(phi2MotHiLim_mon);
@@ -891,8 +901,7 @@ ss hr_Ctl
 		when (efTestAndClear(thetaLim_mon)) {
 		} state phiLimits
 
-		when (efTest(H1_mon) || efTest(K1_mon) || efTest(L1_mon) || efTest(A1_mon) ||
-				efTest(H2_mon) || efTest(K2_mon) || efTest(L2_mon) || efTest(A2_mon)) {
+		when (LATTICE_TYPED) {
 			efClear(H1_mon);
 			efClear(K1_mon);
 			efClear(L1_mon);
@@ -940,7 +949,6 @@ ss hr_Ctl
 
 		when (putVals && delay(.1)) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmnd:putVals\n");
-			putPass = 1;
 		} state calcMovements
 
 		when (efTest(useSetMode_mon) && useSetMode) {
@@ -976,9 +984,7 @@ ss hr_Ctl
 			pvPut(opAlert);
 		} state calcMovements
 
-		when (ETweakInc||ETweakDec||LTweakInc||LTweakDec||th1TweakInc||
-				th1TweakDec||th2TweakInc||th2TweakDec||
-				worldTweakInc||worldTweakDec) {
+		when (TWEAKED) {
 		} state tweak
 
 		when (MOTORS_DONE && lsSeen != LS_CLOSED) {
@@ -1423,12 +1429,23 @@ ss hr_Ctl
 	state moveHR {
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:moveHR entry\n");
+			LOOK_FOR_PUT;
 		}
-		when (held && !putPass) {
+		when (held && putPass == NO_PUT) {
 			hr_Done = 1;
 		} state waitForCmndEnter
 
-		when (autoMode || putPass) {
+		/* What was typed before Put goes first. */
+		when (putPass == PUT_NEXT && SETTINGS_TYPED) {
+		} state waitForCmndReady
+
+		when (putPass == PUT_NEXT && asked) {
+		} state request
+
+		when (putPass == PUT_NEXT && TWEAKED) {
+		} state tweak
+
+		when (autoMode || putPass == PUT_NOW) {
 			if (hrCtlDebug) %%printf("hrCtl:moveHR: putting to motors\n");
 			MOVE_BEGINS;
 			if (opMode != 0) {

@@ -28,8 +28,8 @@
  * What was typed is not put back. C defect: E and lambda, computed again from
  * the angle, were, over an energy typed within a ms or so of the first.
  *
- * Put is taken at rest, behind all that was typed before it. C defect: a pass
- * for an older value found Put pressed, drove that value and cleared Put.
+ * Put is taken by the drive, for all that was typed before it. C defect: a pass
+ * for an older value drove that value, and cleared Put, with a newer one typed.
  *
  * A stop is never followed by a move of its own: a request, or a Put, that
  * waited for a move which ended elsewhere is not sent until somebody asks again.
@@ -44,6 +44,7 @@
  * A program defines
  *	DONE	no move and no typed setpoint is open
  *	REQUESTS	ASK of every setpoint, the one that wins last
+ *	TYPED	what else is typed for Put and not looked at yet
  *	MOTORS_DONE	AT_REST of every motor
  *	MOTORS_LOST	LOST of any motor
  *	STOPS_LOST	STOP_LOST of every motor
@@ -184,16 +185,30 @@ double	own;
 		} \
 	}
 
-/* The pass is Put's: it was pressed at rest, with nothing else typed. */
-int	putPass;
-
 /* Between two passes: a hold ends with the request it was for. Moving is read
  * first, so a request that raised it is seen. */
-#define READY_FOR_REQUESTS	pvGet(movingNow); REQUESTS; if (!asked) held = 0; putPass = 0
+#define READY_FOR_REQUESTS	pvGet(movingNow); REQUESTS; if (!asked) held = 0; if (!putVals) putPass = NO_PUT
 #define MOVING_ENDS	(movingNow && DONE && !asked && !putVals)
 #define TAKE(VAR)	asked = 0; VAR = wanted
 #define OPEN(VAR)	TAKE(VAR); DONE = 0
 #define ASK_AGAIN	REQUESTS; if (!asked) asked = ASKED_AGAIN
+
+/* What Put means to the drive: PUT_NEXT, when something was typed before it,
+ * lets that pass first. The setpoints only once, or a client that goes on
+ * typing them would keep Put waiting. */
+#define NO_PUT	0
+#define PUT_NEXT	1
+#define PUT_NOW	2
+int	putPass;
+#define LOOK_FOR_PUT \
+	if (!putVals) { \
+		putPass = NO_PUT; \
+	} else if (autoMode) { \
+		putPass = PUT_NOW; \
+	} else { \
+		REQUESTS; \
+		putPass = (TYPED || (asked && putPass != PUT_NEXT)) ? PUT_NEXT : PUT_NOW; \
+	}
 
 /* Put is for what is shown when the drive begins: what is typed after that
  * waits for a Put of its own. It is cleared behind the motors' puts, for a

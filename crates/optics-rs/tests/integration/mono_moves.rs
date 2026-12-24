@@ -3,6 +3,8 @@
 
 #[cfg(tokio_backend)]
 use super::slow_line::SlowLine;
+use asyn_rs::interfaces::motor::{AsynMotor, MotorStatus};
+use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task;
 #[cfg(tokio_backend)]
 use epics_base_rs::server::access_security::parse_acf;
@@ -461,6 +463,29 @@ impl Rig {
         self.idle().await;
         assert_eq!(self.f(self.prog.mode), mode, "{}", self.shown());
         assert_eq!(self.f(self.prog.moving), 0.0, "{}", self.shown());
+    }
+
+    /// `fact` comes while the first motor's encoder goes one count up and down.
+    async fn until_dithering(&self, what: &str, fact: impl Fn(&Rig) -> bool) {
+        let first = self.prog.motors[0].trim_start_matches("M:");
+        let (sim, user) = (&self.sims[first].0, AsynUser::new(0));
+        let deadline = task::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !fact(self) {
+            assert!(
+                task::Instant::now() < deadline,
+                "never: {what}; {}",
+                self.shown()
+            );
+            for count in [1.0, -1.0] {
+                {
+                    let (mut sim, mut at) = (sim.lock().unwrap(), MotorStatus::default());
+                    sim.poll(&user, &mut at).unwrap();
+                    sim.set_position(&user, at.position() + count).unwrap();
+                }
+                // not-a-wait: how long the encoder keeps a count.
+                task::sleep(Duration::from_millis(20)).await;
+            }
+        }
     }
 
     /// The first moment Moving reads 0 again.
@@ -1600,6 +1625,121 @@ impl Scene {
         }
     }
 
+    /// Put comes while the energy's own pass runs, and the encoder does not rest.
+    async fn a_put_with_a_dithering_encoder(self, target: &str) {
+        let (r, hold) = self.start_held_by(target).await;
+        r.ready(0.0).await;
+        let e = self.energy(&r, 10.5);
+        let go = self.held_before_the_drive(&r, &hold, 10.5).await;
+        r.put(self.prog.put, 1.0).await;
+        drop(go);
+        r.until_dithering("Put taken", |r| r.f(r.prog.put) == 0.0)
+            .await;
+        self.ends_at(&r, e, 10.5).await;
+        self.stays(&r).await;
+    }
+
+    /// Theta was moved by its own record, and Put sends the others after it.
+    async fn a_put_behind_theta_with_a_dithering_encoder(self) {
+        let (r, _) = self.start().await;
+        r.ready(0.0).await;
+        let e = self.energy(&r, 11.0);
+        self.drive(&r, 11.0).await;
+        r.until("theta moved", |r| r.s(r.prog.msg1) == self.moved)
+            .await;
+        r.rests().await;
+        let z = format!("{}.VAL", self.prog.motors.last().unwrap());
+        let was = r.f(&z);
+        r.put(self.prog.put, 1.0).await;
+        r.until_dithering("Put taken", |r| r.f(r.prog.put) == 0.0)
+            .await;
+        self.ends_at(&r, e, 11.0).await;
+        assert!((r.f(&z) - was).abs() > 0.1, "from {was}: {}", r.shown());
+        self.stays(&r).await;
+    }
+
+    /// Put is taken while a client goes on typing energies, faster than the
+    /// program's 0.1 s.
+    async fn a_put_in_a_stream_of_energies(self) {
+        let (r, _) = self.start().await;
+        r.ready(0.0).await;
+        let typed = [10.4, 10.6].map(|degrees| self.energy(&r, degrees));
+        r.put(self.prog.e, typed[0]).await;
+        r.put(self.prog.put, 1.0).await;
+        let deadline = task::deadline_from_now(fact_budget::FACT_BUDGET);
+        for e in typed.iter().cycle() {
+            if r.f(self.prog.put) == 0.0 {
+                break;
+            }
+            assert!(task::Instant::now() < deadline, "{}", r.shown());
+            r.put(self.prog.e, *e).await;
+            // not-a-wait: the client's pace, under test.
+            task::sleep(Duration::from_millis(20)).await;
+        }
+        r.put(self.prog.e, typed[1]).await;
+        r.until("the move over", |r| {
+            (self.prog.motors.iter()).all(|m| r.f(&format!("{m}.DMOV")) == 1.0)
+        })
+        .await;
+        r.idle().await;
+        r.put(self.prog.put, 1.0).await;
+        self.ends_at(&r, typed[1], 10.6).await;
+        self.stays(&r).await;
+    }
+
+    /// The tweak typed before Put goes with it. `step` is in `unit`s to the keV.
+    async fn a_tweak_then_put(self, target: &str, step: &str, unit: f64, up: &str) {
+        let (r, hold) = self.start_held_by(target).await;
+        r.ready(0.0).await;
+        let e = self.energy(&r, 10.5);
+        r.put(step, (e - self.energy(&r, 10.6)) * unit).await;
+        let go = self.held_before_the_drive(&r, &hold, 10.6).await;
+        r.put(up, 1.0).await;
+        r.put(self.prog.put, 1.0).await;
+        drop(go);
+        self.ends_at(&r, e, 10.5).await;
+        self.stays(&r).await;
+    }
+
+    /// The offset typed before Put goes with it.
+    async fn an_offset_then_put(self, target: &str, offset: &str) {
+        let (r, hold) = self.start_held_by(target).await;
+        r.ready(0.0).await;
+        let e = self.energy(&r, 10.5);
+        self.request(&r, 10.5).await;
+        self.put_to(&r, 10.5).await;
+        let z = format!("{}.VAL", self.prog.motors.last().unwrap());
+        let ratio = r.f(&z) / r.f(offset);
+        self.request(&r, 11.0).await;
+        self.put_to(&r, 11.0).await;
+        let go = self.held_before_the_drive(&r, &hold, 10.5).await;
+        r.put(offset, r.f(offset) * 0.98).await;
+        let typed = r.f(offset);
+        r.put(self.prog.put, 1.0).await;
+        drop(go);
+        self.ends_at(&r, e, 10.5).await;
+        assert!(r.s(self.prog.msg1).starts_with("y offset"), "{}", r.shown());
+        let now = r.f(&z) / typed;
+        assert!((now / ratio - 1.0).abs() < 1e-4, "{typed}: {}", r.shown());
+        self.stays(&r).await;
+    }
+
+    /// Set, typed before Put, sends no motor.
+    async fn set_then_put(self, target: &str, use_set: &str) {
+        let (r, hold) = self.start_held_by(target).await;
+        r.ready(0.0).await;
+        let go = self.held_before_the_drive(&r, &hold, 10.5).await;
+        let motors = || self.prog.motors.iter().map(|m| r.f(&format!("{m}.VAL")));
+        let was: Vec<f64> = motors().collect();
+        r.put(use_set, 1.0).await;
+        r.put(self.prog.put, 1.0).await;
+        drop(go);
+        r.until("Put taken", |r| r.f(r.prog.put) == 0.0).await;
+        r.rests().await;
+        assert!(motors().eq(was), "{}", r.shown());
+        self.stays(&r).await;
+    }
+
     /// Nothing is open, and the motors stand where `e` is, at `degrees`.
     async fn ends_at(&self, r: &Rig, e: f64, degrees: f64) {
         r.until("Put taken", |r| r.f(r.prog.put) == 0.0).await;
@@ -1608,7 +1748,8 @@ impl Scene {
         let shown = r.shown();
         assert!((r.f(r.prog.e) / e - 1.0).abs() < 1e-4, "not {e}: {shown}");
         assert_eq!(r.f(r.prog.put), 0.0, "{shown}");
-        assert_eq!(r.f(r.prog.moving), 0.0, "{shown}");
+        // A soft motor typed at while it moved raises Moving once more at Done.
+        r.moving_ends().await;
     }
 
     /// The second energy lands between the program's put of the first one's lambda
@@ -2643,6 +2784,11 @@ cases! {
     kohzu_an_energy_put_then_auto: kohzu().free().one_put_for_all("M:KohzuThetaSetAO", &["energy", "Put", "Auto"]);
     kohzu_put_auto_then_an_energy: kohzu().free().one_put_for_all("M:KohzuThetaSetAO", &["Put", "Auto", "energy"]);
     kohzu_an_energy_while_put_waits: kohzu().free().an_energy_while_put_waits();
+    kohzu_a_put_with_a_dithering_encoder: kohzu().free().a_put_with_a_dithering_encoder("M:KohzuThetaSetAO");
+    kohzu_a_put_behind_theta_with_a_dithering_encoder: kohzu().free().a_put_behind_theta_with_a_dithering_encoder();
+    kohzu_a_put_in_a_stream_of_energies: kohzu().free().a_put_in_a_stream_of_energies();
+    kohzu_a_tweak_then_put: kohzu().free().a_tweak_then_put("M:KohzuThetaSetAO", "M:BraggETweakAI", 1.0, "M:BraggEIncBO");
+    kohzu_an_offset_then_put: kohzu().free().an_offset_then_put("M:KohzuThetaSetAO", "M:Kohzu_yOffsetAO");
     kohzu_a_stop_with_a_manual_put_waiting: kohzu().free().a_stop_with_a_manual_put_waiting();
     kohzu_a_lattice_change_in_a_move: kohzu().free().a_lattice_change_in_a_move();
     kohzu_a_lattice_change_alone: kohzu().free().a_lattice_change_alone();
@@ -2679,6 +2825,10 @@ cases! {
     kohzu_soft_an_energy_put_then_auto: kohzu_soft().free().one_put_for_all("M:m:ThetaSet", &["energy", "Put", "Auto"]);
     kohzu_soft_put_auto_then_an_energy: kohzu_soft().free().one_put_for_all("M:m:ThetaSet", &["Put", "Auto", "energy"]);
     kohzu_soft_an_energy_while_put_waits: kohzu_soft().free().an_energy_while_put_waits();
+    kohzu_soft_a_put_with_a_dithering_encoder: kohzu_soft().free().a_put_with_a_dithering_encoder("M:m:ThetaSet");
+    kohzu_soft_a_put_behind_theta_with_a_dithering_encoder: kohzu_soft().free().a_put_behind_theta_with_a_dithering_encoder();
+    kohzu_soft_a_put_in_a_stream_of_energies: kohzu_soft().free().a_put_in_a_stream_of_energies();
+    kohzu_soft_an_offset_then_put: kohzu_soft().free().an_offset_then_put("M:m:ThetaSet", "M:m:yOffset");
     kohzu_soft_a_stop_with_a_manual_put_waiting: kohzu_soft().free().a_stop_with_a_manual_put_waiting();
     kohzu_soft_a_lattice_change_in_a_move: kohzu_soft().free().a_lattice_change_in_a_move();
     kohzu_soft_a_lattice_change_alone: kohzu_soft().free().a_lattice_change_alone();
@@ -2717,6 +2867,11 @@ cases! {
     ml_mono_an_energy_put_then_auto: ml_mono().free().one_put_for_all("M:ml_monoThetaSet", &["energy", "Put", "Auto"]);
     ml_mono_put_auto_then_an_energy: ml_mono().free().one_put_for_all("M:ml_monoThetaSet", &["Put", "Auto", "energy"]);
     ml_mono_an_energy_while_put_waits: ml_mono().free().an_energy_while_put_waits();
+    ml_mono_a_put_with_a_dithering_encoder: ml_mono().free().a_put_with_a_dithering_encoder("M:ml_monoThetaSet");
+    ml_mono_a_put_behind_theta_with_a_dithering_encoder: ml_mono().free().a_put_behind_theta_with_a_dithering_encoder();
+    ml_mono_a_put_in_a_stream_of_energies: ml_mono().free().a_put_in_a_stream_of_energies();
+    ml_mono_a_tweak_then_put: ml_mono().free().a_tweak_then_put("M:ml_monoThetaSet", "M:ml_monoETweak", 1.0, "M:ml_monoEInc");
+    ml_mono_an_offset_then_put: ml_mono().free().an_offset_then_put("M:ml_monoThetaSet", "M:ml_mono_yOffset");
     ml_mono_a_stop_with_a_manual_put_waiting: ml_mono().free().a_stop_with_a_manual_put_waiting();
     ml_mono_a_lattice_change_in_a_move: ml_mono().free().a_lattice_change_in_a_move();
     ml_mono_a_lattice_change_alone: ml_mono().free().a_lattice_change_alone();
@@ -2758,6 +2913,10 @@ cases! {
     hr_an_energy_put_then_auto: hr().free().one_put_for_all("M:HR1_phi1SetAO", &["energy", "Put", "Auto"]);
     hr_put_auto_then_an_energy: hr().free().one_put_for_all("M:HR1_phi1SetAO", &["Put", "Auto", "energy"]);
     hr_an_energy_while_put_waits: hr().free().an_energy_while_put_waits();
+    hr_a_put_with_a_dithering_encoder: hr().free().a_put_with_a_dithering_encoder("M:HR1_phi1SetAO");
+    hr_a_put_in_a_stream_of_energies: hr().free().a_put_in_a_stream_of_energies();
+    hr_a_tweak_then_put: hr().free().a_tweak_then_put("M:HR1_phi1SetAO", "M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO");
+    hr_set_then_put: hr().free().set_then_put("M:HR1_phi1SetAO", "M:HR1_UseSetBO");
     hr_a_stop_with_a_manual_put_waiting: hr().free().a_stop_with_a_manual_put_waiting();
     hr_a_lattice_change_in_a_move: hr().free().a_lattice_change_in_a_move();
     hr_a_lattice_change_alone: hr().free().a_lattice_change_alone();

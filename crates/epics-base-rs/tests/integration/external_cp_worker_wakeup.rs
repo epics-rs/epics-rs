@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use epics_base_rs::server::database::{ExternalCpProcess, LinkRef, LinkSet, PvDatabase};
+use epics_base_rs::server::database::{
+    ExternalCpProcess, LinkPutOp, LinkRef, LinkSet, PutAdmission, PvDatabase,
+};
 use epics_base_rs::server::records::ai::AiRecord;
 use epics_base_rs::types::EpicsValue;
 
@@ -85,19 +87,19 @@ async fn holder_db(lset: Arc<CounterLset>) -> PvDatabase {
     db
 }
 
-/// `HOLDER`'s database with a worker for `UP:PV` on a thread of its own;
-/// The process of `HOLDER`'s INP link, the one its worker processes for.
-fn holder_process(db: &PvDatabase) -> ExternalCpProcess {
-    let (_, _, inp) = db.record_link_fields("HOLDER").remove(0);
+/// The process of `holder`'s INP link, the one its worker processes for.
+fn process_of(db: &PvDatabase, holder: &str) -> ExternalCpProcess {
+    let (_, _, inp) = db.record_link_fields(holder).remove(0);
     let inp = inp.external().unwrap();
     ExternalCpProcess::new(LinkRef::new(inp.name, inp.open))
 }
 
+/// `HOLDER`'s database with a worker for `UP:PV` on a thread of its own;
 /// the worker never returns, the test process ends it.
 fn holder_with_worker(lset: &Arc<CounterLset>) -> (PvDatabase, Arc<ExternalCpProcess>) {
     let db = epics_base_rs::runtime::task::block_on_sync(holder_db(lset.clone()))
         .expect("a plain test thread");
-    let process = Arc::new(holder_process(&db));
+    let process = Arc::new(process_of(&db, "HOLDER"));
     {
         let (process, db) = (process.clone(), db.clone());
         std::thread::spawn(move || {
@@ -146,4 +148,178 @@ fn every_request_made_between_the_take_and_the_wait_is_processed() {
         lset.open.store(n, Ordering::Release);
     }
     until(|| holder_reads(&db, REQUESTS), "the last request lands");
+}
+
+/// An lset whose source is faster than what its link processes: each read of
+/// the link is followed by the next event before the read returns, until a
+/// put goes out.
+struct FastSource {
+    cur: AtomicU64,
+    process: std::sync::OnceLock<Arc<ExternalCpProcess>>,
+    put: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+#[async_trait::async_trait]
+impl LinkSet for FastSource {
+    fn is_connected(&self, _: LinkRef<'_>) -> bool {
+        true
+    }
+
+    async fn get_value(&self, link: LinkRef<'_>) -> Option<EpicsValue> {
+        self.get_cached_value(link)
+    }
+
+    fn get_cached_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+        let read = self.cur.load(Ordering::Acquire);
+        if self.put.lock().unwrap().is_some()
+            && let Some(process) = self.process.get()
+        {
+            self.cur.store(read + 1, Ordering::Release);
+            process.request();
+        }
+        Some(EpicsValue::Double(read as f64))
+    }
+
+    fn put_admission(&self, _: LinkRef<'_>) -> PutAdmission {
+        PutAdmission::Connected
+    }
+
+    async fn put_value(&self, _: LinkRef<'_>, _: EpicsValue, _: LinkPutOp) -> Result<(), String> {
+        if let Some(put) = self.put.lock().unwrap().take() {
+            let _ = put.send(());
+        }
+        Ok(())
+    }
+
+    async fn connect_link(
+        &self,
+        _: LinkRef<'_>,
+        _: Option<epics_base_rs::server::database::CaLinkInit>,
+    ) {
+    }
+}
+
+/// Boundary: every pass finds the next request already made. The owner still
+/// issues the put beside it, and the source's last value is processed.
+#[epics_macros_rs::epics_test]
+async fn a_source_faster_than_its_holder_holds_no_put_and_loses_no_last_value() {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let lset = Arc::new(FastSource {
+        cur: AtomicU64::new(0),
+        process: std::sync::OnceLock::new(),
+        put: std::sync::Mutex::new(Some(tx)),
+    });
+    let db = PvDatabase::new();
+    db.register_link_set("ca", lset.clone()).await;
+    for name in ["HOLDER", "BESIDE"] {
+        db.add_record(name, Box::new(AiRecord::new(-1.0)))
+            .await
+            .unwrap();
+    }
+    db.put_pv_static("HOLDER.INP", "UP:PV CP").await.unwrap();
+    db.put_pv_static("BESIDE.FLNK", "UP:PV.PROC CA")
+        .await
+        .unwrap();
+    assert!(db.ca_link_init());
+    db.initialize_link_locality().await;
+    db.setup_cp_links().await;
+    db.process_cp_links_on_connect().await;
+    let process = Arc::new(process_of(&db, "HOLDER"));
+    assert!(lset.process.set(process.clone()).is_ok());
+    let _worker = {
+        let (process, db) = (process.clone(), db.clone());
+        db.clone()
+            .spawn_cp_worker(async move { process.run_worker(|| Some(db.clone())).await })
+    };
+    process.request();
+    until(|| lset.cur.load(Ordering::Acquire) > 1, "the source runs");
+    db.process_record("BESIDE").await.unwrap();
+    epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, rx)
+        .await
+        .expect("the put is still staged")
+        .expect("the lset is alive");
+    until(
+        || holder_reads(&db, lset.cur.load(Ordering::Acquire)),
+        "the source's last value is processed",
+    );
+}
+
+/// An lset that lists its reads. The third one makes the requests `during`.
+struct ListedReads {
+    reads: std::sync::Mutex<Vec<Vec<u8>>>,
+    during: std::sync::OnceLock<[Arc<ExternalCpProcess>; 2]>,
+}
+
+#[async_trait::async_trait]
+impl LinkSet for ListedReads {
+    fn is_connected(&self, _: LinkRef<'_>) -> bool {
+        true
+    }
+
+    async fn get_value(&self, link: LinkRef<'_>) -> Option<EpicsValue> {
+        self.get_cached_value(link)
+    }
+
+    fn get_cached_value(&self, link: LinkRef<'_>) -> Option<EpicsValue> {
+        let read = {
+            let mut reads = self.reads.lock().unwrap();
+            reads.push(link.name.to_vec());
+            reads.len()
+        };
+        if read == 3 {
+            self.during.get().unwrap().iter().for_each(|p| p.request());
+        }
+        Some(EpicsValue::Double(read as f64))
+    }
+
+    async fn connect_link(
+        &self,
+        _: LinkRef<'_>,
+        _: Option<epics_base_rs::server::database::CaLinkInit>,
+    ) {
+    }
+}
+
+/// Requests of two links made during a pass of one of them are served in the
+/// order they were made, as `workList` is.
+#[epics_macros_rs::epics_test]
+async fn requests_made_during_a_pass_are_served_in_their_order() {
+    const LINKS: [&[u8]; 2] = [b"UP:A", b"UP:B"];
+    for order in [[0, 1], [1, 0]] {
+        let lset = Arc::new(ListedReads {
+            reads: std::sync::Mutex::new(Vec::new()),
+            during: std::sync::OnceLock::new(),
+        });
+        let db = PvDatabase::new();
+        db.register_link_set("ca", lset.clone()).await;
+        for name in ["HA", "HB"] {
+            db.add_record(name, Box::new(AiRecord::new(-1.0)))
+                .await
+                .unwrap();
+        }
+        db.put_pv_static("HA.INP", "UP:A CP").await.unwrap();
+        db.put_pv_static("HB.INP", "UP:B CP").await.unwrap();
+        assert!(db.ca_link_init());
+        db.initialize_link_locality().await;
+        db.setup_cp_links().await;
+        db.process_cp_links_on_connect().await;
+        let links = ["HA", "HB"].map(|holder| Arc::new(process_of(&db, holder)));
+        assert!(lset.during.set(order.map(|i| links[i].clone())).is_ok());
+        let _workers = links.clone().map(|process| {
+            let db = db.clone();
+            db.clone()
+                .spawn_cp_worker(async move { process.run_worker(|| Some(db.clone())).await })
+        });
+        lset.reads.lock().unwrap().clear();
+        let read = |n| until(|| lset.reads.lock().unwrap().len() >= n, "the link is read");
+        for (n, i) in [0, 1, 0].into_iter().enumerate() {
+            links[i].request();
+            read(n + 1);
+        }
+        read(5);
+        assert_eq!(
+            lset.reads.lock().unwrap()[3..],
+            order.map(|i| LINKS[i].to_vec())
+        );
+    }
 }

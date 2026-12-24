@@ -8195,9 +8195,10 @@ mod write_loop_timeout_tests {
         let io = crate::client::types::CircuitIo::new();
         let client = DirectServerWriter::new(write_tx, io.clone());
         let held = io
-            .admit_and_queue(|admission| admission.hold(&client, 1))
+            .admit_and_queue(|admission| admission.hold(&client, 1, Vec::new()))
             .await
-            .expect("admitted");
+            .expect("admitted")
+            .expect("held");
         client.finish();
 
         let started = tokio::time::Instant::now();
@@ -8233,9 +8234,10 @@ mod write_loop_timeout_tests {
             let io = crate::client::types::CircuitIo::new();
             let client = DirectServerWriter::new(write_tx, io.clone());
             let held = io
-                .admit_and_queue(|admission| admission.hold(&client, 1))
+                .admit_and_queue(|admission| admission.hold(&client, 1, Vec::new()))
                 .await
-                .expect("admitted");
+                .expect("admitted")
+                .expect("held");
             client.finish();
             let gate = Arc::new(UnresponsiveGate::new(io.clone()));
             let watch = CircuitSendWatch::new(

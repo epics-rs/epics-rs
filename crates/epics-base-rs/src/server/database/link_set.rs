@@ -143,6 +143,60 @@ pub enum LinkPutDone {
     NotIssued,
 }
 
+/// The value of a put its link still holds, as `pca->pputNative` does until
+/// `ca_array_put` copies it.
+pub(super) trait HeldValue: Send + Sync {
+    /// The value sent by the link's put of that number. One that `waits` with
+    /// it holds back the values behind it.
+    fn take(&self, put: u64, waits: bool) -> Option<(EpicsValue, LinkPutOp)>;
+}
+
+/// The value of a [`LinkSet::put_staged`].
+pub struct StagedValue(Staged);
+
+enum Staged {
+    Given(EpicsValue, LinkPutOp),
+    Held(Arc<dyn HeldValue>, u64),
+}
+
+impl StagedValue {
+    pub fn new(value: EpicsValue, op: LinkPutOp) -> Self {
+        Self(Staged::Given(value, op))
+    }
+
+    pub(super) fn held(link: Arc<dyn HeldValue>, put: u64) -> Self {
+        Self(Staged::Held(link, put))
+    }
+
+    /// The newest value put to the link, which later puts no longer replace:
+    /// take it in the step that sends it. `Err` answers a put whose link was
+    /// removed.
+    pub fn take(self) -> Result<(EpicsValue, LinkPutOp), (LinkPutDone, Result<(), String>)> {
+        self.taken(false)
+    }
+
+    /// [`Self::take`] for a put that may wait with its value.
+    pub(super) fn take_to_wait(
+        self,
+    ) -> Result<(EpicsValue, LinkPutOp), (LinkPutDone, Result<(), String>)> {
+        self.taken(true)
+    }
+
+    fn taken(
+        self,
+        waits: bool,
+    ) -> Result<(EpicsValue, LinkPutOp), (LinkPutDone, Result<(), String>)> {
+        let taken = match self.0 {
+            Staged::Given(value, op) => Some((value, op)),
+            Staged::Held(link, put) => link.take(put, waits),
+        };
+        taken.ok_or_else(|| {
+            let reason = "external link put dropped: the link was removed before it was sent";
+            (LinkPutDone::NotIssued, Err(reason.to_string()))
+        })
+    }
+}
+
 /// C `dbCaTask`'s report of a put `ca_array_put` did not issue
 /// (`dbCa.c:1175-1178`): the status's `ca_message`, then `printLinks`. A put
 /// callback that completes with a failure prints nothing (`putComplete`,
@@ -879,6 +933,25 @@ pub trait LinkSet: Send + Sync {
     ) -> (LinkPutDone, Result<(), String>) {
         let _ = holder;
         (LinkPutDone::Callback, self.put_value(link, value, op).await)
+    }
+
+    /// [`Self::put_value_done`] of a value its link holds until it is sent.
+    /// Asked of a `ca` lset, whose requests wait for their circuit in one
+    /// line: the put keeps its place there and sends the newest value staged
+    /// meanwhile, as `ca_array_put` copies `pputNative` once the send backlog
+    /// admits it (`oldChannelNotify.cpp:498-499`).
+    ///
+    /// Default: takes the value at once.
+    async fn put_staged(
+        &self,
+        link: LinkRef<'_>,
+        holder: Option<&[u8]>,
+        value: StagedValue,
+    ) -> (LinkPutDone, Result<(), String>) {
+        match value.take_to_wait() {
+            Ok((value, op)) => self.put_value_done(link, holder, value, op).await,
+            Err(removed) => removed,
+        }
     }
 
     /// Open `name` as a forward link: the handle its `scanForward` runs

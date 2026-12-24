@@ -151,7 +151,11 @@ the wire. An async request (`get_with_timeout`, `put_with_completion`,
 back at 256 KiB (`comQueSend::flushBlockThreshold`), and fails with
 `Disconnected` only if the circuit turns unresponsive or closes, or with
 `Timeout`, unsent, once the wait outlasts a timeout the request takes; a
-subscribe goes ahead either way, as `ca_create_subscription` does. A
+subscribe goes ahead either way, as `ca_create_subscription` does. The
+circuit itself queues the requests that wait, in the order made, as it
+drains (`CircuitIo::advance`): one whose future is kept without being
+polled is sent in its turn and holds up none behind it, and one dropped
+before its turn is not sent. A
 request its caller cannot await (`put_no_callback`, `put_callback`,
 `get_callback`) blocks its thread for the same wait, as
 libca's `ca_array_put` does (`oldChannelNotify.cpp:498`). One made from a

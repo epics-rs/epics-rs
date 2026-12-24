@@ -21,7 +21,8 @@ use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::{
     CaLinkGet, CaLinkInit, CpWorker, EnumString, ExternalCpProcess, LinkDiagnostics,
     LinkEventStore, LinkHolder, LinkMetadata, LinkPutDone, LinkPutOp, LinkRef, LinkSerial, LinkSet,
-    LinkShape, LinkStamp, PutAdmission, PvDatabase, link_put_convert, report_put_not_issued,
+    LinkShape, LinkStamp, PutAdmission, PvDatabase, StagedValue, link_put_convert,
+    report_put_not_issued,
 };
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::DBR_CTRL_DOUBLE;
@@ -1438,6 +1439,16 @@ impl LinkSet for CaLinkResolver {
         value: EpicsValue,
         op: LinkPutOp,
     ) -> (LinkPutDone, Result<(), String>) {
+        self.put_staged(link, holder, StagedValue::new(value, op))
+            .await
+    }
+
+    async fn put_staged(
+        &self,
+        link: LinkRef<'_>,
+        holder: Option<&[u8]>,
+        value: StagedValue,
+    ) -> (LinkPutDone, Result<(), String>) {
         // Honour the C dbCore split between a plain link put and a
         // put-notify-aware put. `dbCaPutLink` (no callback) sets
         // `putType = CA_PUT`, and the CA task later issues a
@@ -1482,36 +1493,28 @@ impl LinkSet for CaLinkResolver {
         //
         // No native description: the channel is down, which `dbCaTask`
         // skips without sending (`dbCa.c:1221`).
-        let Some((native, nelements)) = channel_native(&link.channel) else {
+        if channel_native(&link.channel).is_none() {
             let reason = format!("CA link {} not connected", String::from_utf8_lossy(name));
             return (LinkPutDone::NotIssued, Err(reason));
-        };
-        let value = match link_put_convert(name, value, native, nelements) {
-            Ok(value) => value,
-            Err(e) => return (LinkPutDone::Callback, Err(e)),
-        };
-        // Sent under the converted value's own type: the native one, or
-        // DBR_STRING for a string put to an enum channel.
-        let dbr_type = value.dbr_type() as u16;
-        let issued = match op {
-            LinkPutOp::Plain => link
-                .channel
-                .put_as_dbr_nowait(dbr_type, &value)
-                .await
-                .map(|()| None),
-            LinkPutOp::Async => link
-                .channel
-                .put_as_dbr_with_completion(dbr_type, &value)
-                .await
-                .map(Some),
-        };
-        match issued {
+        }
+        let issued = link.channel.put_link(|name, native, nelements| {
+            let (value, op) = value.take()?;
+            match link_put_convert(name, value, native, nelements) {
+                Ok(value) => Ok((value, op)),
+                Err(e) => Err((LinkPutDone::Callback, Err(e))),
+            }
+        });
+        match issued.await {
             Err(e) => {
                 report_put_not_issued(e.to_eca_status(CaOp::Write), holder, name);
                 (LinkPutDone::NotIssued, Err(e.to_string()))
             }
-            Ok(None) => (LinkPutDone::Callback, Ok(())),
-            Ok(Some(done)) => (LinkPutDone::Callback, done.await.map_err(|e| e.to_string())),
+            Ok(Err(unsent)) => unsent,
+            Ok(Ok(None)) => (LinkPutDone::Callback, Ok(())),
+            Ok(Ok(Some(write))) => {
+                let reply = write.reply().await;
+                (LinkPutDone::Callback, reply.map_err(|e| e.to_string()))
+            }
         }
     }
 
@@ -1868,11 +1871,22 @@ mod tests {
             .1
     }
 
-    /// `worker` polled until it waits for the next request.
+    /// `worker` polled, again whenever it woke itself, until it waits for the
+    /// next request.
     fn run_to_wait(worker: impl std::future::Future<Output = ()>) {
-        let worker = std::pin::pin!(worker);
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(worker.poll(&mut cx).is_pending());
+        struct Woken(AtomicBool);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let mut worker = std::pin::pin!(worker);
+        let woken = Arc::new(Woken(AtomicBool::new(true)));
+        let waker = std::task::Waker::from(woken.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
+        while woken.0.swap(false, Ordering::AcqRel) {
+            assert!(worker.as_mut().poll(&mut cx).is_pending());
+        }
     }
 
     /// `state`'s processor, stepped by hand: every request it holds is taken.

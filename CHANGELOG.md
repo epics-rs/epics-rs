@@ -120,6 +120,7 @@ Command lines
 ### Fixed
 
 - CA client: a put accepted before the program ends is sent before it ends; tools that put and exit at once lost it. Text goes to the server as text, so `1.5e3` and `0x10` store what C stores and not 1 and 0. A name server that answers without an address, as the C gateway does, is used.
+- CA client: requests that wait because the server reads too slowly go out in the order they were made, and a new one no longer passes them, so a start command cannot arrive before its setpoint. A request made in a callback does not wait and still passes them, as in C.
 - CA client: a program held up in the middle of a large put no longer reports the IOC as unresponsive while the put goes on.
 - CA client: an IOC in `EPICS_CA_NAME_SERVERS` that restarts has its PVs back within seconds; they stayed away for 50 s. A lost name server is dialled again after 1, 2, 4 s, up to `EPICS_CA_CONN_TMO`, and from 1 s again once it has answered.
 - CA client: a name server that sends without end no longer grows the client without limit (up to 3.9 GB in 30 s).
@@ -185,6 +186,9 @@ Command lines
 - QSRV: a group file with a character that is not UTF-8 in a comment, such as a Latin-1 `µ`, is loaded; it was skipped. Anywhere else such a character still skips the file, and the message now names the line.
 - pvalink: a put to one field no longer writes its neighbours; a put made before the channel is up, or with `retry` over a disconnect, is sent when it is; a value the server has confirmed is not sent again over a later one; a forward link fires once.
 - Database: a record's links are opened, checked and removed as in C when their text changes, calc's inputs included. `transform` sees a value that its own outputs write back: optics' `2slit.db` did not move its blades after a size put. A database with such a loop may show other values at start than under 0.38.2, as C does: in optics' `SGM.db`, the wavelength and the grating angle are no longer 0.
+- Database: puts through CA links go out in the order the records made them, as in C; a setpoint and a start command to two records could arrive the other way round. A put to a record of the same IOC holds back the puts through CA links behind it while that record is busy or processes, as in C, but not while the record waits for its device.
+- Database: a `CP` link whose source changes faster than its record, with the records behind it, can process is served, and does not hold up the IOC's other link puts; 0.38.2 hardly served it.
+- Database: a record that panics while a CA link processes it, in a user subroutine or its device support, no longer ends all CA links of the IOC.
 - Database: a CA link refuses a 64-bit or unsigned value that the target's CA type cannot hold; 2147483648 was stored as -2147483648 in a LONG.
 - Database: a `TSEL` that names a record's `.TIME` through a CA link (a record on another IOC, or `CA`, `CP` or `CPP`) takes that record's time, and one that names a simple PV of the same IOC takes that PV's; neither ever did.
 - Database: a CHAR or UCHAR read through a CA link is signed, as in C: 200 reads as -56, where 0.38.2 read 200. Clients such as caget-rs and the gateway read it as before.

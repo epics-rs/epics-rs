@@ -69,7 +69,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::Weak;
 
-use super::link_set::{DynLinkSet, LinkPutDone, LinkPutOp, LinkRef};
+use super::link_set::{DynLinkSet, HeldValue, LinkPutDone, LinkPutOp, LinkRef, StagedValue};
 use crate::types::EpicsValue;
 
 /// The channel an external link addresses: the scheme of the one lset it
@@ -126,7 +126,7 @@ impl std::hash::Hash for Channel {
 /// is its [`Channel`]'s latch: that of the link making the put, a calc
 /// link's `out` child's own, which the link's removal latches.
 /// `rec` is `None` only for a cell built outside a database.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct LinkId {
     pub(crate) rec: Option<super::RecordIdx>,
     pub(crate) field: &'static str,
@@ -136,10 +136,16 @@ pub(crate) struct LinkId {
 /// unit of latest-wins coalescing, exactly as `caLink` is in C — each link
 /// gets its own (`dbCa.c:380-392`), so two links naming one PV have two
 /// `pputNative` buffers and neither put supersedes the other (`:582`).
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct LinkKey {
     pub(crate) link: LinkId,
     pub(crate) channel: Channel,
+}
+
+impl std::hash::Hash for LinkKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.channel.hash(state);
+    }
 }
 
 /// The completion half of a staged put — the `pca->putCallback` slot
@@ -223,6 +229,9 @@ struct StagedPut {
     op: LinkPutOp,
     /// `Some` only for [`LinkPutOp::Async`] — C's `CA_PUT_CALLBACK`.
     completion: Option<PutCompletion>,
+    /// Staged since the link's put reached its turn, so owed a put of its own
+    /// if that one fails: its `addAction` put the link on `workList` again.
+    renewed: bool,
 }
 
 impl StagedPut {
@@ -234,20 +243,10 @@ impl StagedPut {
     }
 }
 
-/// What the owner sends of a [`StagedPut`]; its completion stays with the
-/// link ([`LinkState::InFlight`]).
-struct WireWrite {
-    value: EpicsValue,
-    op: LinkPutOp,
-}
-
 /// What the owner's write of one value came to.
 struct Written {
-    /// [`LinkPutDone::Inline`].
-    inline: bool,
+    done: LinkPutDone,
     result: Result<(), String>,
-    /// A `ca` put left unsent: `newOutNative` stays set.
-    unsent: bool,
 }
 
 impl PutCompletion {
@@ -259,21 +258,166 @@ impl PutCompletion {
     }
 }
 
-/// Per-link state. Membership of the ready deque is exactly `Queued`, so the
-/// deque cannot disagree with the map: the illegal combinations
-/// ("in the deque but in flight", "staged but nobody will pick it up") are
-/// not representable.
-enum LinkState {
-    /// Staged and waiting for the owner. In the ready deque exactly once.
-    Queued(StagedPut),
-    /// The owner took the value; a network op is running. Not in the deque.
-    /// Holds the op's completion: C's `pca->putCallback`, which `putComplete`
-    /// takes when the server answers and `caLinkDec` takes when the link is
-    /// removed first (`dbCa.c:994-1010`, `:182-195`).
-    InFlight(Option<PutCompletion>),
-    /// A network op is running AND a newer value was staged behind it.
-    /// Not in the deque; `finish` moves it back to `Queued` and enqueues.
-    InFlightRestaged(Option<PutCompletion>, StagedPut),
+/// A put whose turn came, not finished.
+struct InFlight {
+    key: LinkKey,
+    /// `None` until its value is taken off the link ([`HeldValue::take`]).
+    op: Option<LinkPutOp>,
+    /// C's `pca->putCallback`, which `putComplete` takes when the server
+    /// answers and `caLinkDec` takes when the link is removed first
+    /// (`dbCa.c:994-1010`, `:182-195`).
+    completion: Option<PutCompletion>,
+    /// Whether it holds its link ([`QueueInner::held`]).
+    holds: bool,
+}
+
+/// The order puts are issued in: `dbCaTask`'s for `ca` links, and of its own
+/// for pvxs's, whose `pvaPutValueX` no dbCa target holds up. A put takes its
+/// place as the owner takes it off the ready deque and is issued at the front
+/// of the line, so puts leave as they were staged on whatever threads they
+/// run.
+#[derive(Default)]
+struct IssueLine {
+    /// Each with its put's number, which rises.
+    places: VecDeque<(u64, Place)>,
+}
+
+enum Place {
+    /// Its put is not issued; the waker is the waiting task's.
+    Waiting(Option<std::task::Waker>),
+    /// Given up before it reached the front.
+    Passed,
+}
+
+/// A put's place in the line, given up when dropped. Never waited for on a
+/// thread that holds a lock set: the put at the front takes its target's.
+struct PutTurn {
+    line: Arc<parking_lot::Mutex<IssueLine>>,
+    number: u64,
+}
+
+impl PutTurn {
+    /// The place behind every other, for a put later than theirs.
+    fn last(line: &Arc<parking_lot::Mutex<IssueLine>>, number: u64) -> Self {
+        line.lock().places.push_back((number, Place::Waiting(None)));
+        Self {
+            line: line.clone(),
+            number,
+        }
+    }
+
+    fn place_in<'a>(&self, line: &'a mut IssueLine) -> Option<(usize, &'a mut Place)> {
+        let at = line
+            .places
+            .binary_search_by_key(&self.number, |(number, _)| *number)
+            .ok()?;
+        Some((at, &mut line.places[at].1))
+    }
+
+    /// Every put staged before this one is issued.
+    async fn reached(&self) {
+        std::future::poll_fn(|cx| match self.place_in(&mut self.line.lock()) {
+            None | Some((0, _)) => std::task::Poll::Ready(()),
+            Some((_, place)) => {
+                *place = Place::Waiting(Some(cx.waker().clone()));
+                std::task::Poll::Pending
+            }
+        })
+        .await
+    }
+
+    /// The put is issued: the next may be.
+    fn pass(&self) {
+        let next = {
+            let mut line = self.line.lock();
+            let Some((_, place)) = self.place_in(&mut line) else {
+                return;
+            };
+            *place = Place::Passed;
+            while let Some((_, Place::Passed)) = line.places.front() {
+                line.places.pop_front();
+            }
+            match line.places.front_mut() {
+                Some((_, Place::Waiting(waker))) => waker.take(),
+                _ => None,
+            }
+        };
+        if let Some(waker) = next {
+            waker.wake();
+        }
+    }
+}
+
+impl Drop for PutTurn {
+    fn drop(&mut self) {
+        self.pass();
+    }
+}
+
+/// A put off the line. It finishes on every way out: one dropped short of
+/// [`Self::finish`], by a panic in its target's processing or with its task,
+/// finishes as failed, and then its turn passes.
+struct TakenPut {
+    queue: Arc<LinkPutQueue>,
+    key: LinkKey,
+    turn: PutTurn,
+    stage: PutStage,
+}
+
+enum PutStage {
+    /// Its value is on the link, which is off the line.
+    Waiting,
+    /// In [`QueueInner::in_flight`].
+    InFlight,
+    Over,
+}
+
+impl TakenPut {
+    /// [`LinkPutQueue::start`].
+    fn start(&mut self) -> Option<LinkPutOp> {
+        let op = self.queue.start(&self.key, &self.turn);
+        self.stage = match op {
+            Some(_) => PutStage::InFlight,
+            None => PutStage::Over,
+        };
+        op
+    }
+
+    /// [`LinkPutQueue::finish`].
+    fn finish(mut self, written: Written) {
+        self.stage = PutStage::Over;
+        self.queue.finish(&self.turn, written);
+    }
+}
+
+impl Drop for TakenPut {
+    fn drop(&mut self) {
+        if matches!(self.stage, PutStage::Waiting) {
+            self.start();
+        }
+        if matches!(self.stage, PutStage::InFlight) {
+            self.queue.finish(
+                &self.turn,
+                Written {
+                    done: LinkPutDone::Callback,
+                    result: Err("external link put dropped before it finished".to_string()),
+                },
+            );
+        }
+    }
+}
+
+/// A link off [`QueueInner::ready_opens`], its open over as this drops: it
+/// returned, or a panic or its task's end cut it short.
+struct TakenOpen {
+    queue: Arc<LinkPutQueue>,
+    key: Channel,
+}
+
+impl Drop for TakenOpen {
+    fn drop(&mut self) {
+        self.queue.finish_open(&self.key);
+    }
 }
 
 /// A `caLink`'s counters outlive its staged values: one per link field and
@@ -301,11 +445,24 @@ enum OpenState {
 
 #[derive(Default)]
 struct QueueInner {
-    links: HashMap<LinkKey, LinkState>,
+    /// Each link's value not issued yet. Its key is in `ready`, a put task
+    /// waits for its turn with it, its put is `in_flight` and has not taken
+    /// it, or its turn came while it was `held`: exactly one of these.
+    links: HashMap<LinkKey, StagedPut>,
     ready: VecDeque<LinkKey>,
-    /// Each `ca` link whose last put the owner dropped unsent: C consumes the action bits before
-    /// `dbCaTask` skips a link that is down (`dbCa.c:1130`, `:1160`) or logs
-    /// a failed `ca_array_put` (`:1181`), and no connect re-arms them —
+    /// How many puts were given a turn: the last one's number.
+    turns: u64,
+    /// Puts whose turn came and that are not finished, by
+    /// [`PutTurn::number`].
+    in_flight: HashMap<u64, InFlight>,
+    /// Links whose plain put the lset makes wait, each with whether its next
+    /// value's turn came meanwhile: a target that does not take puts gets one
+    /// at a time, then the latest.
+    held: HashMap<LinkKey, bool>,
+    /// Each `ca` link whose last put the owner dropped unsent: C consumes
+    /// the action bits before `dbCaTask` skips a link that is down
+    /// (`dbCa.c:1130`, `:1160`) or logs a failed `ca_array_put` (`:1181`),
+    /// and no connect re-arms them —
     /// `dbCaPutLinkCallback` never sets `pvlOptOutNative` (`dbCa.c:556`), so
     /// `connectionCallback` writes nothing (`:871-876`). `newOutNative`
     /// stays set, so the link's next put counts in `nNoWrite`
@@ -333,6 +490,7 @@ struct QueueInner {
 impl QueueInner {
     fn is_idle(&self) -> bool {
         self.links.is_empty()
+            && self.in_flight.is_empty()
             && !self
                 .opens
                 .values()
@@ -368,6 +526,8 @@ struct Owner {
 /// The queue itself. Lives in `PvDatabaseInner`; one owner task drains it.
 pub(crate) struct LinkPutQueue {
     inner: parking_lot::Mutex<QueueInner>,
+    ca_line: Arc<parking_lot::Mutex<IssueLine>>,
+    pva_line: Arc<parking_lot::Mutex<IssueLine>>,
     /// Wakes the owner when a link becomes `Queued`. The owner holds its own
     /// handle, so it can park on the signal without holding the queue itself
     /// alive — the queue must be free to drop when the database does.
@@ -404,6 +564,8 @@ impl Default for LinkPutQueue {
         let work = WorkSignal::default();
         Self {
             inner: parking_lot::Mutex::new(QueueInner::default()),
+            ca_line: Arc::default(),
+            pva_line: Arc::default(),
             cp_ready: Arc::new(CpReady {
                 slots: parking_lot::Mutex::new(VecDeque::new()),
                 work: work.clone(),
@@ -425,6 +587,7 @@ impl Drop for LinkPutQueue {
         // this function would forget to visit.
         let inner = self.inner.get_mut();
         inner.links.clear();
+        inner.in_flight.clear();
         inner.unsent.clear();
         // Wake the owner so it observes the dead `Weak` and exits instead of
         // parking on a signal nobody will ever send again.
@@ -487,13 +650,17 @@ impl LinkPutQueue {
             value,
             op,
             completion,
+            renewed: true,
         };
         let wake = {
             let mut inner = self.inner.lock();
-            let state = inner.links.remove(&key);
-            if state.is_none() {
-                // Only a staged link, an unsent idle one, or this one can insert a slot.
-                let could_insert = inner.links.len() + inner.unsent.len() + 1;
+            let prev = inner.links.remove(&key);
+            let queued = prev.is_some();
+            if !queued {
+                // Only a staged link, one in flight, an unsent idle one, or
+                // this one can insert a slot.
+                let could_insert =
+                    inner.links.len() + inner.in_flight.len() + inner.unsent.len() + 1;
                 if inner.coalesced.capacity() - inner.coalesced.len() < could_insert
                     && !inner.coalesced.contains_key(&site(&key))
                 {
@@ -504,33 +671,15 @@ impl LinkPutQueue {
             if !inner.unsent.is_empty() && inner.unsent.remove(&site(&key)) {
                 Self::supersede(&mut inner, &key, None);
             }
-            match state {
-                None => {
-                    inner.links.insert(key.clone(), LinkState::Queued(staged));
-                    inner.ready.push_back(key);
-                    true
-                }
-                Some(LinkState::Queued(prev)) => {
-                    Self::supersede(&mut inner, &key, prev.completion);
-                    // Already in the ready deque — C's `callAdd` is false
-                    // here too (`dbCa.c:135`), so no second enqueue.
-                    inner.links.insert(key, LinkState::Queued(staged));
-                    false
-                }
-                Some(LinkState::InFlight(sent)) => {
-                    inner
-                        .links
-                        .insert(key, LinkState::InFlightRestaged(sent, staged));
-                    false
-                }
-                Some(LinkState::InFlightRestaged(sent, prev)) => {
-                    Self::supersede(&mut inner, &key, prev.completion);
-                    inner
-                        .links
-                        .insert(key, LinkState::InFlightRestaged(sent, staged));
-                    false
-                }
+            if let Some(prev) = prev {
+                Self::supersede(&mut inner, &key, prev.completion);
+            } else {
+                // Only now: C's `callAdd` is false for a link already on the
+                // list (`dbCa.c:135`).
+                inner.ready.push_back(key.clone());
             }
+            inner.links.insert(key, staged);
+            !queued
         };
         if wake {
             self.work.signal();
@@ -550,93 +699,123 @@ impl LinkPutQueue {
         }
     }
 
-    /// Owner-only: take the next ready link, moving it `Queued` → `InFlight`.
-    /// Mirrors `dbCaTask` popping `workList` and clearing `link_action`
-    /// before doing the work (`dbCa.c:1115-1132`). A removed link's value is
-    /// dropped instead (`dbCa.c:1135-1138`).
-    fn take_ready(&self) -> Option<(LinkKey, WireWrite)> {
+    /// Owner-only: the next link with a value staged, and its place in the
+    /// line. The value stays where a later put on the link finds it, as
+    /// `pputNative` does until `dbCaTask` pops the link
+    /// (`dbCa.c:1115-1132`).
+    fn take_ready(&self) -> Option<(LinkKey, PutTurn)> {
         let mut inner = self.inner.lock();
-        let mut dropped = false;
-        loop {
-            let Some(key) = inner.ready.pop_front() else {
-                let idle = dropped && inner.is_idle();
-                drop(inner);
-                if idle {
-                    self.idle.notify_waiters();
-                }
-                return None;
-            };
-            match inner.links.remove(&key) {
-                Some(LinkState::Queued(staged)) if key.channel.removed() => {
-                    staged.removed();
-                    dropped = true;
-                }
-                Some(LinkState::Queued(StagedPut {
-                    value,
-                    op,
-                    completion,
-                })) => {
-                    inner
-                        .links
-                        .insert(key.clone(), LinkState::InFlight(completion));
-                    return Some((key, WireWrite { value, op }));
-                }
-                // Only `Queued` is ever in the deque; restore anything else
-                // rather than silently dropping it.
-                Some(other) => {
-                    inner.links.insert(key, other);
-                }
-                None => {}
-            }
-        }
+        let key = inner.ready.pop_front()?;
+        let line = match key.channel.scheme {
+            "ca" => &self.ca_line,
+            _ => &self.pva_line,
+        };
+        inner.turns += 1;
+        let turn = PutTurn::last(line, inner.turns);
+        Some((key, turn))
     }
 
-    /// Owner-only: the write for `key` finished as `written` says.
-    /// `InFlight` → idle, keeping `unsent`; `InFlightRestaged` → `Queued`
-    /// and back in the deque, which is how a put that landed mid-flight is
-    /// not lost (C clears `link_action` before the wire write for the same
-    /// reason, `dbCa.c:1130`), superseding `unsent`. The write's completion
-    /// is resolved unless [`Self::remove_link`] took it.
-    fn finish(&self, key: LinkKey, written: Written) {
-        let (sent, wake_work, wake_idle) = {
-            let mut inner = self.inner.lock();
-            inner.completed += 1;
-            let (sent, wake_work) = match inner.links.remove(&key) {
-                Some(LinkState::InFlight(sent)) => {
-                    if written.unsent && !key.channel.removed() {
-                        inner.unsent.insert(site(&key));
-                    }
-                    (sent, false)
-                }
-                None => (None, false),
-                Some(LinkState::InFlightRestaged(sent, staged)) => {
-                    if written.unsent {
-                        Self::supersede(&mut inner, &key, None);
-                    }
-                    if key.channel.removed() {
-                        staged.removed();
-                        (sent, false)
-                    } else {
-                        inner.links.insert(key.clone(), LinkState::Queued(staged));
-                        inner.ready.push_back(key);
-                        (sent, true)
-                    }
-                }
-                // Cannot happen: only `finish` and `take_ready` move a key
-                // out of `InFlight*`, and both run on the owner path.
-                Some(other) => {
-                    inner.links.insert(key, other);
-                    (None, false)
-                }
-            };
-            (sent, wake_work, inner.is_idle())
+    /// The link's put reached `turn`: what it is, its value still on the link.
+    /// `None` for a removed link, whose value is dropped
+    /// (`dbCa.c:1135-1138`), and for one that is held, whose value waits.
+    fn start(&self, key: &LinkKey, turn: &PutTurn) -> Option<LinkPutOp> {
+        let mut guard = self.inner.lock();
+        let inner = &mut *guard;
+        if key.channel.removed() {
+            let staged = inner.links.remove(key)?;
+            let idle = inner.is_idle();
+            drop(guard);
+            staged.removed();
+            if idle {
+                self.idle.notify_waiters();
+            }
+            return None;
+        }
+        if let Some(turn_came) = inner.held.get_mut(key) {
+            *turn_came = true;
+            return None;
+        }
+        let staged = inner.links.get_mut(key)?;
+        staged.renewed = false;
+        inner.in_flight.insert(
+            turn.number,
+            InFlight {
+                key: key.clone(),
+                op: None,
+                completion: None,
+                holds: false,
+            },
+        );
+        Some(staged.op)
+    }
+
+    /// The put at `turn` finished as `written` says: its completion is
+    /// resolved unless [`Self::remove_link`] took it, and the value it held
+    /// back takes its place in the line. A value it never took fails with it,
+    /// as `dbCaTask` drops the `pputNative` of a failed `ca_array_put`, or is
+    /// put again if it was staged meanwhile.
+    fn finish(&self, turn: &PutTurn, written: Written) {
+        let mut guard = self.inner.lock();
+        let inner = &mut *guard;
+        inner.completed += 1;
+        let Some(InFlight {
+            key,
+            op,
+            mut completion,
+            holds,
+        }) = inner.in_flight.remove(&turn.number)
+        else {
+            return;
         };
+        let turn_came = holds && inner.held.remove(&key).unwrap_or(false);
+        let removed = key.channel.removed();
+        let mut dropped = None;
+        let mut wake_work = turn_came && inner.links.contains_key(&key);
+        let op = match op {
+            None if !removed && inner.links.get(&key).is_some_and(|s| s.renewed) => {
+                wake_work = true;
+                None
+            }
+            None => match inner.links.remove(&key) {
+                Some(staged) if removed => {
+                    dropped = Some(staged);
+                    None
+                }
+                staged => staged.map(|staged| {
+                    completion = staged.completion;
+                    staged.op
+                }),
+            },
+            op => op,
+        };
+        // `newOutNative` is dbCa's; pvxs keeps no put a disconnect cancelled.
+        let unsent = key.channel.scheme == "ca"
+            && match op {
+                Some(LinkPutOp::Async) => written.done == LinkPutDone::NotIssued,
+                Some(LinkPutOp::Plain) => written.result.is_err(),
+                None => false,
+            };
+        if unsent && !removed {
+            if inner.links.contains_key(&key) {
+                Self::supersede(inner, &key, None);
+            } else {
+                inner.unsent.insert(site(&key));
+            }
+        }
+        if wake_work {
+            inner.ready.push_back(key);
+        }
+        let wake_idle = inner.is_idle();
+        drop(guard);
+        if let Some(staged) = dropped {
+            staged.removed();
+        }
         // A put callback dropped at `dbCa.c:1160` is left unanswered in C
         // until `caLinkDec` completes it on a relink (`dbCa.c:182-195`), so a
         // transient disconnect hangs the record PACT. That is a C defect, not
         // copied: the callback completes now, as `caLinkDec` completes it.
-        if let Some(c) = sent {
-            c.resolve(written.inline, written.result);
+        if let Some(c) = completion {
+            c.resolve(written.done == LinkPutDone::Inline, written.result);
         }
         if wake_work {
             self.work.signal();
@@ -656,22 +835,22 @@ impl LinkPutQueue {
         let mut sent = Vec::new();
         let mut behind = Vec::new();
         {
-            let mut inner = self.inner.lock();
-            for (key, state) in inner.links.iter_mut() {
-                if key.link.rec != rec
-                    || !key.link.field.eq_ignore_ascii_case(field)
-                    || !key.channel.removed()
-                {
-                    continue;
+            let inner = &mut *self.inner.lock();
+            let removed = |key: &LinkKey| {
+                key.link.rec == rec
+                    && key.link.field.eq_ignore_ascii_case(field)
+                    && key.channel.removed()
+            };
+            // A value whose turn has not come is dropped at its turn.
+            for put in inner.in_flight.values_mut().filter(|p| removed(&p.key)) {
+                sent.extend(put.completion.take());
+                if put.op.is_none() {
+                    behind.extend(inner.links.remove(&put.key));
                 }
-                match std::mem::replace(state, LinkState::InFlight(None)) {
-                    LinkState::InFlight(c) => sent.extend(c),
-                    LinkState::InFlightRestaged(c, staged) => {
-                        sent.extend(c);
-                        behind.push(staged);
-                    }
-                    // `take_ready` drops it.
-                    queued @ LinkState::Queued(_) => *state = queued,
+            }
+            for (key, turn_came) in inner.held.iter_mut().filter(|(key, _)| removed(key)) {
+                if std::mem::take(turn_came) {
+                    behind.extend(inner.links.remove(key));
                 }
             }
         }
@@ -744,16 +923,16 @@ impl LinkPutQueue {
         }
     }
 
-    /// Owner-only: the open for `key` returned. `InFlight` → `Done`, or
-    /// forgotten for a link removed meanwhile.
-    fn finish_open(&self, key: Channel) {
+    /// The open for `key` is over. `InFlight` → `Done`, or forgotten for a
+    /// link removed meanwhile.
+    fn finish_open(&self, key: &Channel) {
         let wake_idle = {
             let mut inner = self.inner.lock();
             inner.opened += 1;
             if key.link.is_removed() {
-                inner.opens.remove(&key);
-            } else {
-                inner.opens.insert(key, OpenState::Done);
+                inner.opens.remove(key);
+            } else if let Some(state) = inner.opens.get_mut(key) {
+                *state = OpenState::Done;
             }
             inner.is_idle()
         };
@@ -902,6 +1081,41 @@ impl LinkPutQueue {
         self.cp_ready.slots.lock().pop_front()
     }
 
+    /// Owner-only: the links to open now, as [`Self::ready_puts`].
+    fn ready_opens(
+        self: &Arc<Self>,
+    ) -> impl Iterator<Item = (TakenOpen, Option<super::CaLinkInit>)> + '_ {
+        let ready = self.inner.lock().ready_opens.len();
+        std::iter::from_fn(|| self.take_ready_open())
+            .take(ready)
+            .map(|(key, init)| {
+                let queue = self.clone();
+                (TakenOpen { queue, key }, init)
+            })
+    }
+
+    /// Owner-only: the puts to issue now. One that becomes ready while these
+    /// are served waits for the owner's next pass, as C's `addAction` appends
+    /// it behind what is on `workList`: nothing queued waits for a list that
+    /// refills.
+    fn ready_puts(self: &Arc<Self>) -> impl Iterator<Item = TakenPut> + '_ {
+        let ready = self.inner.lock().ready.len();
+        std::iter::from_fn(|| self.take_ready())
+            .take(ready)
+            .map(|(key, turn)| TakenPut {
+                queue: self.clone(),
+                key,
+                turn,
+                stage: PutStage::Waiting,
+            })
+    }
+
+    /// Owner-only: the CP workers to poll now, as [`Self::ready_puts`].
+    fn ready_cps(&self) -> impl Iterator<Item = Arc<CpSlot>> + '_ {
+        let ready = self.cp_ready.slots.lock().len();
+        std::iter::from_fn(|| self.take_ready_cp()).take(ready)
+    }
+
     /// C `dbCaShutdown` (`dbCa.c:311-320`): tell the owner to exit once it
     /// has drained what is ready, and join it. Nothing to stop when no owner
     /// runs.
@@ -920,14 +1134,40 @@ impl LinkPutQueue {
     }
 }
 
+impl HeldValue for LinkPutQueue {
+    /// Off its link as the put is issued: one staged from here on is another.
+    /// `None` for a link removed since its turn came.
+    fn take(&self, put: u64, waits: bool) -> Option<(EpicsValue, LinkPutOp)> {
+        let inner = &mut *self.inner.lock();
+        let put = inner.in_flight.get_mut(&put)?;
+        if put.key.channel.removed() {
+            return None;
+        }
+        let StagedPut {
+            value,
+            op,
+            completion,
+            ..
+        } = inner.links.remove(&put.key)?;
+        put.op = Some(op);
+        put.completion = completion;
+        put.holds = waits && op == LinkPutOp::Plain;
+        if put.holds {
+            inner.held.insert(put.key.clone(), false);
+        }
+        Some((value, op))
+    }
+}
+
 /// The single consumer — `dbCaTask`'s loop (`dbCa.c:1105-1260`).
 ///
-/// Per dequeued link it resolves the lset and spawns the network write,
-/// keeping at most one write in flight per link (so per-link write ordering
-/// is preserved) while distinct links proceed independently. C gets that for
-/// free because `ca_array_put` only queues into libca's send buffer; ours has
-/// to spawn because `LinkSet::put_value` for pva is a full PUT round
-/// trip, and one slow target must not stall every other link's writes.
+/// Per dequeued link it resolves the lset and spawns the write, to be issued
+/// in its [`PutTurn`]. C issues on the task itself, because `ca_array_put`
+/// only queues into libca's send buffer; ours spawns because
+/// `LinkSet::put_value` for pva is a full PUT round trip, which must not
+/// stall the writes staged behind it, and a local put processes its target,
+/// which holds up the puts behind it (`dbChannel_put` returns from the
+/// target's `dbProcess`) and not this loop.
 async fn owner_loop(
     queue: Weak<LinkPutQueue>,
     work: WorkSignal,
@@ -952,6 +1192,9 @@ async fn owner_loop(
         let notified = work.listen();
         tokio::pin!(notified);
         notified.as_mut().enable();
+        // C `dbCaTask` leaves once its `workList` is empty and `dbCaCtl` is
+        // `ctlExit` (`dbCa.c:1122`): what was queued by then is in this pass.
+        let exiting = exit.load(std::sync::atomic::Ordering::Acquire);
         let (serviced, ran) = {
             let Some(q) = queue.upgrade() else { return };
             match q.network() {
@@ -960,7 +1203,8 @@ async fn owner_loop(
                     // is waiting on, and C services `CA_CONNECT` on the same
                     // task ahead of that link's other actions
                     // (`dbCa.c:1133-1160`).
-                    while let Some((key, init)) = q.take_ready_open() {
+                    for (open, init) in q.ready_opens() {
+                        let key = &open.key;
                         let Some(inner) = db.upgrade() else { return };
                         let lset = resolve_lset(&inner, key.scheme);
                         let ca_links = inner.ca_links.clone();
@@ -970,28 +1214,25 @@ async fn owner_loop(
                         // and are monitored, in the order they were added.
                         let init = if key.scheme == "ca" && !key.link.is_removed() {
                             match ca_links.connect_served(key.link_ref(), init).await {
-                                Ok(()) => {
-                                    q.finish_open(key);
-                                    continue;
-                                }
+                                Ok(()) => continue,
                                 Err(init) => init,
                             }
                         } else {
                             init
                         };
-                        let q2 = q.clone();
                         let net = on_link_reactor(reactor, lset.as_deref(), key.link_ref());
                         net.spawn(async move {
                             match lset {
-                                Some(lset) if !key.link.is_removed() => {
-                                    lset.connect_link(key.link_ref(), init).await
+                                Some(lset) if !open.key.link.is_removed() => {
+                                    lset.connect_link(open.key.link_ref(), init).await
                                 }
                                 _ => drop(init),
                             }
-                            q2.finish_open(key);
+                            drop(open);
                         });
                     }
-                    while let Some((key, write)) = q.take_ready() {
+                    for mut put in q.ready_puts() {
+                        let key = &put.key;
                         let Some(inner) = db.upgrade() else { return };
                         let lset = resolve_lset(&inner, key.channel.scheme);
                         let holder = key
@@ -1000,12 +1241,39 @@ async fn owner_loop(
                             .and_then(|rec| inner.record_table.get(rec))
                             .map(|cell| cell.name().clone());
                         drop(inner);
-                        let q2 = q.clone();
                         let net = on_link_reactor(reactor, lset.as_deref(), key.channel.link_ref());
                         net.spawn(async move {
-                            let holder = holder.as_ref().map(|name| name.as_bytes());
-                            let written = run_put(lset.as_ref(), &key, holder, write).await;
-                            q2.finish(key, written);
+                            put.turn.reached().await;
+                            let op = put.start();
+                            let queue = &put.queue;
+                            let held = || StagedValue::held(queue.clone(), put.turn.number);
+                            let value = match op {
+                                None => return,
+                                Some(LinkPutOp::Plain) => held(),
+                                // Each put callback goes out: its writer
+                                // waits for its own completion.
+                                Some(LinkPutOp::Async) => match queue.take(put.turn.number, true) {
+                                    Some((value, op)) => StagedValue::new(value, op),
+                                    None => held(),
+                                },
+                            };
+                            let written = {
+                                let holder = holder.as_ref().map(|name| name.as_bytes());
+                                let write = run_put(lset.as_ref(), &put.key, holder, value);
+                                tokio::pin!(write);
+                                // An lset issues on the first poll.
+                                let issued = std::future::poll_fn(|cx| {
+                                    std::task::Poll::Ready(write.as_mut().poll(cx))
+                                });
+                                match issued.await {
+                                    std::task::Poll::Ready(written) => written,
+                                    std::task::Poll::Pending => {
+                                        put.turn.pass();
+                                        write.await
+                                    }
+                                }
+                            };
+                            put.finish(written);
                         });
                     }
                 }
@@ -1017,12 +1285,12 @@ async fn owner_loop(
                 // bypassed the gate still gets its completion resolved rather
                 // than left pending until teardown.
                 None => {
-                    while let Some((key, _init)) = q.take_ready_open() {
-                        q.finish_open(key);
-                    }
-                    while let Some((key, _)) = q.take_ready() {
-                        let written = refuse_for_want_of_a_reactor(&key);
-                        q.finish(key, written);
+                    q.ready_opens().for_each(drop);
+                    for mut put in q.ready_puts() {
+                        if put.start().is_some() {
+                            let refused = refuse_for_want_of_a_reactor(&put.key);
+                            put.finish(refused);
+                        }
                     }
                 }
             }
@@ -1040,13 +1308,11 @@ async fn owner_loop(
             // in wake order.
             let serviced = ca_run.as_ref().is_none_or(|gate| gate.serviced());
             if serviced {
-                while let Some(slot) = q.take_ready_cp() {
+                for slot in q.ready_cps() {
                     slot.poll();
                 }
             }
-            // C `dbCaTask` leaves once its `workList` is empty and `dbCaCtl`
-            // is `ctlExit` (`dbCa.c:1122`).
-            if exit.load(std::sync::atomic::Ordering::Acquire) {
+            if exiting {
                 return;
             }
             // The strong reference must not survive the await below, or the
@@ -1224,9 +1490,8 @@ fn refuse_for_want_of_a_reactor(key: &LinkKey) -> Written {
     );
     crate::runtime::log::errlog_vprintf(format_args!("dbCa: {msg}\n"));
     Written {
-        inline: false,
+        done: LinkPutDone::Callback,
         result: Err(msg),
-        unsent: false,
     }
 }
 
@@ -1237,14 +1502,11 @@ async fn run_put(
     lset: Option<&DynLinkSet>,
     key: &LinkKey,
     holder: Option<&[u8]>,
-    write: WireWrite,
+    value: StagedValue,
 ) -> Written {
-    let WireWrite { value, op } = write;
+    let link = key.channel.link_ref();
     let (done, result) = match lset {
-        Some(lset) => {
-            lset.put_value_done(key.channel.link_ref(), holder, value, op)
-                .await
-        }
+        Some(lset) => lset.put_staged(link, holder, value).await,
         None => (
             LinkPutDone::Callback,
             Err(format!(
@@ -1253,16 +1515,7 @@ async fn run_put(
             )),
         ),
     };
-    let unsent = match op {
-        LinkPutOp::Async => done == LinkPutDone::NotIssued,
-        LinkPutOp::Plain => result.is_err(),
-    };
-    Written {
-        inline: done == LinkPutDone::Inline,
-        result,
-        // `newOutNative` is dbCa's; pvxs keeps no put a disconnect cancelled.
-        unsent: unsent && key.channel.scheme == "ca",
-    }
+    Written { done, result }
 }
 
 #[cfg(test)]
@@ -1313,11 +1566,25 @@ mod tests {
 
     /// A write the lset answered, `unsent` or sent.
     fn written(unsent: bool) -> Written {
-        Written {
-            inline: false,
-            result: Ok(()),
-            unsent,
+        if unsent {
+            Written {
+                done: LinkPutDone::NotIssued,
+                result: Err("not issued".into()),
+            }
+        } else {
+            Written {
+                done: LinkPutDone::Callback,
+                result: Ok(()),
+            }
         }
+    }
+
+    /// The next put at its turn: its link, the turn and the value.
+    fn issue(q: &LinkPutQueue) -> Option<(LinkKey, PutTurn, EpicsValue)> {
+        let (key, turn) = q.take_ready()?;
+        q.start(&key, &turn)?;
+        let (value, _) = q.take(turn.number, true)?;
+        Some((key, turn, value))
     }
 
     /// Read a completion out of its receiver with no runtime at all.
@@ -1357,9 +1624,9 @@ mod tests {
         );
 
         assert_eq!(q.coalesced_count(), 1, "one put must be coalesced away");
-        let (k, staged) = q.take_ready().expect("one ready link");
+        let (k, _, value) = issue(&q).expect("one ready link");
         assert_eq!(k, key("A"));
-        assert_eq!(staged.value, EpicsValue::Long(2), "latest value wins");
+        assert_eq!(value, EpicsValue::Long(2), "latest value wins");
         assert!(
             q.take_ready().is_none(),
             "the link is enqueued exactly once"
@@ -1398,8 +1665,8 @@ mod tests {
     fn slot_idle(q: &LinkPutQueue, name: &str) {
         put(q, name, 1);
         put(q, name, 2);
-        let (k, _) = q.take_ready().expect("ready");
-        q.finish(k, written(false));
+        let (_, k, _) = issue(q).expect("ready");
+        q.finish(&k, written(false));
     }
 
     /// Boundary: a link's first overwrite inserts its count slot, which
@@ -1433,13 +1700,13 @@ mod tests {
         slot_idle(&q, "B");
         put(&q, "C", 1);
         put(&q, "D", 1);
+        let _c = issue(&q).expect("C in flight");
+        let _d = issue(&q).expect("D in flight");
+        put(&q, "C", 2);
+        put(&q, "D", 2);
         let (len, room) = table(&q);
-        q.take_ready().expect("C in flight");
-        q.take_ready().expect("D in flight");
-        for v in [2, 3] {
-            put(&q, "C", v);
-            put(&q, "D", v);
-        }
+        put(&q, "C", 3);
+        put(&q, "D", 3);
         assert_eq!(
             table(&q),
             (len + 2, room),
@@ -1455,13 +1722,13 @@ mod tests {
         slot_idle(&q, "B");
         put(&q, "C", 1);
         put(&q, "D", 1);
-        let (len, room) = table(&q);
-        let (c, _) = q.take_ready().expect("C in flight");
-        let (d, _) = q.take_ready().expect("D in flight");
+        let (_, c, _) = issue(&q).expect("C in flight");
+        let (_, d, _) = issue(&q).expect("D in flight");
         put(&q, "C", 2);
         put(&q, "D", 2);
-        q.finish(c, written(true));
-        q.finish(d, written(true));
+        let (len, room) = table(&q);
+        q.finish(&c, written(true));
+        q.finish(&d, written(true));
         assert_eq!(
             table(&q),
             (len + 2, room),
@@ -1476,8 +1743,8 @@ mod tests {
         let q = LinkPutQueue::default();
         put(&q, "C", 1);
         let (_, capacity) = table(&q);
-        let (c, _) = q.take_ready().expect("C in flight");
-        q.finish(c, written(true));
+        let (_, c, _) = issue(&q).expect("C in flight");
+        q.finish(&c, written(true));
         // As many links as `capacity` take the room and go idle, then the
         // snapshot is taken before C's next stage.
         for name in ["A", "B", "D", "E", "F", "G", "H"]
@@ -1531,10 +1798,10 @@ mod tests {
         q.stage_put(other.clone(), EpicsValue::Long(2), PutWaiter::None);
 
         assert_eq!(q.coalesced_count(), 0);
-        let (k1, s1) = q.take_ready().expect("first link ready");
-        let (k2, s2) = q.take_ready().expect("second link ready");
-        assert_eq!((k1, s1.value), (key("A"), EpicsValue::Long(1)));
-        assert_eq!((k2, s2.value), (other, EpicsValue::Long(2)));
+        let (k1, _, v1) = issue(&q).expect("first link ready");
+        let (k2, _, v2) = issue(&q).expect("second link ready");
+        assert_eq!((k1, v1), (key("A"), EpicsValue::Long(1)));
+        assert_eq!((k2, v2), (other, EpicsValue::Long(2)));
     }
 
     /// Boundary: the per-link count SURVIVES the link going idle. C's counter
@@ -1546,8 +1813,8 @@ mod tests {
         q.stage_put(key("A"), EpicsValue::Long(1), PutWaiter::None);
         q.stage_put(key("A"), EpicsValue::Long(2), PutWaiter::None);
         assert_eq!(coalesced(&q, &key("A")), 1);
-        let (k, _staged) = q.take_ready().expect("ready");
-        q.finish(k, written(false));
+        let (_, k, _) = issue(&q).expect("ready");
+        q.finish(&k, written(false));
         assert!(q.is_idle(), "nothing pending on any link");
         assert_eq!(coalesced(&q, &key("A")), 1);
     }
@@ -1560,32 +1827,351 @@ mod tests {
         q.stage_put(key("A"), EpicsValue::Long(1), PutWaiter::None);
         q.stage_put(key("B"), EpicsValue::Long(2), PutWaiter::None);
         assert_eq!(q.coalesced_count(), 0);
-        assert_eq!(q.take_ready().expect("A first").0, key("A"));
-        assert_eq!(q.take_ready().expect("B second").0, key("B"));
+        assert_eq!(issue(&q).expect("A first").0, key("A"));
+        assert_eq!(issue(&q).expect("B second").0, key("B"));
         assert!(q.take_ready().is_none());
     }
 
-    /// Boundary: a put staged while the link is IN FLIGHT is not lost — it
-    /// becomes ready again when the in-flight write finishes, and never
-    /// overtakes it. C gets this by clearing `link_action` before the wire
-    /// write (`dbCa.c:1130`), so a concurrent `addAction` re-appends the link.
+    /// Boundary: a put staged behind an issued one of the same link, whose
+    /// answer is still open, takes its own place, ahead of a later link's:
+    /// `dbCaTask` clears `link_action` before the wire write (`dbCa.c:1130`),
+    /// so `addAction` appends the link again.
     #[test]
-    fn put_staged_during_flight_is_requeued_on_finish() {
+    fn a_put_behind_an_issued_one_keeps_its_place() {
         let q = LinkPutQueue::default();
-        q.stage_put(key("A"), EpicsValue::Long(1), PutWaiter::None);
-        let (k, first) = q.take_ready().expect("ready");
-        assert_eq!(first.value, EpicsValue::Long(1));
-        assert!(q.take_ready().is_none(), "in flight, nothing ready");
+        q.stage_put(key("A"), EpicsValue::Long(1), PutWaiter::Notify);
+        let (_, first, _) = issue(&q).expect("ready");
+        put(&q, "A", 2);
+        put(&q, "B", 3);
 
-        q.stage_put(key("A"), EpicsValue::Long(9), PutWaiter::None);
+        let (k, second, value) = issue(&q).expect("A's place");
+        assert_eq!((k, value), (key("A"), EpicsValue::Long(2)));
+        assert_eq!(issue(&q).expect("B's place").0, key("B"));
+        assert_eq!(q.coalesced_count(), 0, "both of A's were issued");
+        q.finish(&second, written(false));
+        assert!(!q.is_idle(), "A's first is not answered");
+        q.finish(&first, written(false));
+    }
+
+    /// Boundary: a value staged while its link's put waits for its turn
+    /// overwrites that put's, at its place (`dbCa.c:582-583`).
+    #[test]
+    fn a_put_waiting_for_its_turn_takes_the_latest_value() {
+        let q = LinkPutQueue::default();
+        put(&q, "A", 1);
+        put(&q, "B", 2);
+        let (a, turn) = q.take_ready().expect("ready");
+        put(&q, "A", 3);
+
+        q.start(&a, &turn).expect("A's turn");
+        let (value, _) = q.take(turn.number, true).expect("A's value");
+        assert_eq!(value, EpicsValue::Long(3));
+        assert_eq!(coalesced(&q, &a), 1);
+        assert_eq!(issue(&q).expect("ready").0, key("B"));
+        assert!(q.take_ready().is_none(), "A was enqueued once");
+    }
+
+    /// The next put at its turn, its value not taken yet.
+    fn start(q: &LinkPutQueue) -> (LinkKey, PutTurn) {
+        let (key, turn) = q.take_ready().expect("ready");
+        q.start(&key, &turn).expect("its turn");
+        (key, turn)
+    }
+
+    fn value_of(q: &LinkPutQueue, turn: &PutTurn) -> EpicsValue {
+        q.take(turn.number, true).expect("a value").0
+    }
+
+    /// Boundary: a value staged after its link's put came to its turn and
+    /// before it is issued goes out in that put's place; one staged after it
+    /// is another put.
+    #[test]
+    fn a_put_not_issued_yet_sends_the_latest_value_in_its_place() {
+        let q = LinkPutQueue::default();
+        put(&q, "A", 1);
+        let (_, first) = start(&q);
+        put(&q, "B", 2);
+        put(&q, "A", 3);
+        assert_eq!(coalesced(&q, &key("A")), 1);
+        let (b, behind) = start(&q);
+        assert_eq!(b, key("B"));
+        assert!(q.take_ready().is_none(), "A keeps its place");
+
+        assert_eq!(value_of(&q, &first), EpicsValue::Long(3));
+        put(&q, "A", 4);
+        assert_eq!(coalesced(&q, &key("A")), 1, "3 is sent");
+        assert!(issue(&q).is_none(), "A is held");
+        q.finish(&first, written(false));
+        assert_eq!(value_of(&q, &behind), EpicsValue::Long(2));
+        q.finish(&behind, written(false));
+        let (_, last, value) = issue(&q).expect("A's next");
+        assert_eq!(value, EpicsValue::Long(4));
+        q.finish(&last, written(false));
+        assert!(q.is_idle());
+    }
+
+    /// Boundary: a put that fails before it is issued loses its value, but not
+    /// one staged since its turn, whose own `addAction` is still owed.
+    #[test]
+    fn a_put_failed_before_it_is_issued_keeps_only_a_later_value() {
+        let q = LinkPutQueue::default();
+        put(&q, "A", 1);
+        put(&q, "A", 2);
+        let (_, first) = start(&q);
+        q.finish(&first, written(true));
+        assert!(q.take_ready().is_none(), "nothing was put since");
+        assert!(q.is_idle());
+
+        put(&q, "A", 3);
+        assert_eq!(coalesced(&q, &key("A")), 2, "2 went unsent");
+        let (_, second) = start(&q);
+        put(&q, "A", 4);
+        q.finish(&second, written(true));
+        assert!(!q.is_idle());
+        let (_, third, value) = issue(&q).expect("put again");
+        assert_eq!(value, EpicsValue::Long(4));
+        q.finish(&third, written(false));
+        assert!(q.is_idle());
+        assert_eq!(coalesced(&q, &key("A")), 3);
+    }
+
+    /// Boundary: a put callback staged on a link whose plain put is not issued
+    /// yet goes out as that put, and its writer waits for its own completion.
+    #[test]
+    fn a_put_not_issued_yet_becomes_the_put_callback_staged_behind_it() {
+        for (unsent, answer) in [(false, Ok(())), (true, Err("not issued".to_string()))] {
+            let q = LinkPutQueue::default();
+            put(&q, "A", 1);
+            let (_, turn) = start(&q);
+            let done = q
+                .stage_put(key("A"), EpicsValue::Long(2), PutWaiter::Notify)
+                .expect("a completion");
+            let (value, op) = q.take(turn.number, true).expect("a value");
+            assert_eq!((value, op), (EpicsValue::Long(2), LinkPutOp::Async));
+            put(&q, "A", 3);
+            let (_, next, _) = issue(&q).expect("a put callback holds nothing");
+            q.finish(&turn, written(unsent));
+            assert_eq!(resolved(done), answer);
+            q.finish(&next, written(false));
+            assert!(q.is_idle());
+        }
+    }
+
+    /// Boundary: a put whose task ends short of its finish, cancelled or by a
+    /// panic, before its turn, before its value is taken or after: the value
+    /// fails once, the next put's turn comes, and the link puts again, a value
+    /// staged meanwhile included.
+    #[test]
+    fn a_put_dropped_short_of_its_finish_fails_and_frees_its_link() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum At {
+            Waiting,
+            Started,
+            Taken,
+        }
+        for at in [At::Waiting, At::Started, At::Taken] {
+            for (callback, behind) in [(false, false), (false, true), (true, false), (true, true)] {
+                let q = Arc::new(LinkPutQueue::default());
+                let waiter = match callback {
+                    true => PutWaiter::Notify,
+                    false => PutWaiter::None,
+                };
+                let done = q.stage_put(key("A"), EpicsValue::Long(1), waiter);
+                put(&q, "B", 1);
+                let [mut a, mut b] = {
+                    let mut ready = q.ready_puts();
+                    std::array::from_fn(|_| ready.next().expect("ready"))
+                };
+                if at != At::Waiting {
+                    a.start().expect("A's turn");
+                }
+                if at == At::Taken {
+                    q.take(a.turn.number, true).expect("a value");
+                }
+                // One staged before the turn is the put's own value.
+                let behind = behind && at != At::Waiting;
+                if behind {
+                    put(&q, "A", 2);
+                }
+                assert!(!reached(&b.turn));
+                drop(a);
+                if let Some(done) = done {
+                    let answer = resolved(done).unwrap_err();
+                    let superseded = behind && at == At::Started;
+                    assert!(answer.contains(if superseded { "superseded" } else { "dropped" }));
+                }
+                assert!(reached(&b.turn));
+                b.start().expect("B's turn");
+                b.finish(written(false));
+                if !behind {
+                    assert!(q.is_idle());
+                    put(&q, "A", 2);
+                }
+                let (_, a, value) = issue(&q).expect("A puts again");
+                assert_eq!(value, EpicsValue::Long(2));
+                q.finish(&a, written(false));
+                assert!(q.is_idle());
+            }
+        }
+    }
+
+    /// Boundary: a link removed while its put is not issued yet: the value is
+    /// never sent, whether the removal is told to the queue before the put
+    /// would be issued or after.
+    #[test]
+    fn a_relink_drops_the_value_of_a_put_not_issued_yet() {
+        for told in [true, false] {
+            let q = LinkPutQueue::default();
+            let link = crate::server::record::OpenLatch::default();
+            q.stage_put(key_on("A", &link), EpicsValue::Long(1), PutWaiter::None);
+            let (_, turn) = start(&q);
+            let done = q
+                .stage_put(key_on("A", &link), EpicsValue::Long(2), PutWaiter::Notify)
+                .expect("a completion");
+            link.remove();
+            if told {
+                q.remove_link(None, "OUT");
+            }
+            assert!(q.take(turn.number, true).is_none());
+            q.finish(&turn, written(true));
+            assert!(resolved(done).unwrap_err().contains("removed"));
+            assert!(q.take_ready().is_none());
+            assert!(q.is_idle());
+        }
+    }
+
+    /// Boundary: a plain put the lset makes wait holds its own link, which
+    /// keeps the latest value staged meanwhile, and no other.
+    #[test]
+    fn a_held_link_keeps_the_latest_value_until_its_put_is_taken() {
+        let q = LinkPutQueue::default();
+        put(&q, "A", 1);
+        let (_, first, _) = issue(&q).expect("ready");
+        for (v, displaced) in [(2, 0), (3, 1)] {
+            put(&q, "A", v);
+            assert_eq!(coalesced(&q, &key("A")), displaced);
+            assert!(issue(&q).is_none(), "A is held");
+        }
+        put(&q, "B", 4);
+        let (k, b, _) = issue(&q).expect("B is not");
+        assert_eq!(k, key("B"));
+        q.finish(&b, written(false));
+        assert!(!q.is_idle());
+
+        q.finish(&first, written(false));
+        let (k, second, value) = issue(&q).expect("A's latest");
+        assert_eq!((k, value), (key("A"), EpicsValue::Long(3)));
+        assert_eq!(coalesced(&q, &key("A")), 1);
+        q.finish(&second, written(false));
+        assert!(q.is_idle());
+    }
+
+    /// Boundary: a value staged as its link's put is taken goes out with that
+    /// put or as the next, and none after a newer one.
+    #[test]
+    fn a_value_staged_as_its_links_put_is_taken_is_sent() {
+        const LAST: i32 = 20_000;
+        let q = LinkPutQueue::default();
+        let mut sent = Vec::new();
+        std::thread::scope(|s| {
+            let puts = s.spawn(|| (1..=LAST).for_each(|v| put(&q, "A", v)));
+            loop {
+                let all = puts.is_finished();
+                match issue(&q) {
+                    Some((_, turn, EpicsValue::Long(value))) => {
+                        q.finish(&turn, written(false));
+                        sent.push(value);
+                    }
+                    None if all => break,
+                    _ => std::thread::yield_now(),
+                }
+            }
+        });
+        assert_eq!(sent.last(), Some(&LAST));
+        assert!(sent.is_sorted_by(|one, next| one < next));
+        assert_eq!(coalesced(&q, &key("A")), LAST as u64 - sent.len() as u64);
+        assert!(q.is_idle());
+    }
+
+    fn reached(turn: &PutTurn) -> bool {
+        std::pin::pin!(turn.reached())
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready()
+    }
+
+    /// Boundary: a turn comes when every earlier put is issued or given up,
+    /// in whatever order their tasks run.
+    #[test]
+    fn a_turn_comes_behind_every_earlier_one() {
+        let q = LinkPutQueue::default();
+        for name in ["A", "B", "C", "D"] {
+            put(&q, name, 1);
+        }
+        let [a, b, c, d] = std::array::from_fn(|_| q.take_ready().expect("ready").1);
+        assert!(!reached(&d) && !reached(&c) && !reached(&b));
+        drop(c);
+        assert!(!reached(&d), "C given up leaves A and B ahead");
+        assert!(reached(&a));
+        a.pass();
+        assert!(reached(&b) && !reached(&d));
+        b.pass();
+        assert!(reached(&d));
+        a.pass();
+        put(&q, "E", 1);
+        let (_, late) = q.take_ready().expect("ready");
+        assert!(!reached(&late), "a turn passes once");
+        drop(d);
+        assert!(reached(&late));
+    }
+
+    /// Boundary: puts through pvxs's links go in their own order, whatever
+    /// `dbCaTask` waits for.
+    #[test]
+    fn a_pva_puts_turn_comes_beside_a_ca_puts() {
+        let q = LinkPutQueue::default();
+        let pva = |name| LinkKey {
+            channel: Channel::new("pva", str::as_bytes(name), &latch(name)),
+            ..key(name)
+        };
+        put(&q, "A", 1);
+        for name in ["P", "Q"] {
+            q.stage_put(pva(name), EpicsValue::Long(1), PutWaiter::None);
+        }
+        put(&q, "B", 1);
+        let [a, p, next_p, b] = std::array::from_fn(|_| q.take_ready().expect("ready").1);
+        assert!(reached(&p) && !reached(&next_p) && !reached(&b));
+        p.pass();
+        assert!(reached(&next_p) && !reached(&b));
+        a.pass();
+        assert!(reached(&b));
+    }
+
+    /// Boundary: a task whose turn has not come is woken by the put before
+    /// it, once that is issued.
+    #[test]
+    fn an_issued_put_wakes_the_next() {
+        struct Woken(std::sync::atomic::AtomicBool);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let q = LinkPutQueue::default();
+        put(&q, "A", 1);
+        put(&q, "B", 1);
+        let (_, a) = q.take_ready().expect("ready");
+        let (_, b) = q.take_ready().expect("ready");
+        let woken = Arc::new(Woken(false.into()));
+        let waker = Waker::from(woken.clone());
+        let mut wait = std::pin::pin!(b.reached());
         assert!(
-            q.take_ready().is_none(),
-            "still in flight — at most one write per link keeps write order"
+            wait.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
         );
-
-        q.finish(k, written(false));
-        let (_, second) = q.take_ready().expect("re-queued after finish");
-        assert_eq!(second.value, EpicsValue::Long(9));
+        assert!(!woken.0.load(std::sync::atomic::Ordering::Acquire));
+        a.pass();
+        assert!(woken.0.load(std::sync::atomic::Ordering::Acquire));
     }
 
     /// Boundary: the completion flavour is resolved — never dropped — when a
@@ -1612,14 +2198,14 @@ mod tests {
     fn an_unsent_put_is_counted_by_the_put_staged_behind_it() {
         let q = LinkPutQueue::default();
         q.stage_put(key("A"), EpicsValue::Long(1), PutWaiter::None);
-        let (k, _) = q.take_ready().expect("ready");
+        let (_, k, _) = issue(&q).expect("ready");
         q.stage_put(key("A"), EpicsValue::Long(2), PutWaiter::None);
-        q.finish(k, written(true));
+        q.finish(&k, written(true));
 
         assert_eq!(coalesced(&q, &key("A")), 1);
-        let (k, staged) = q.take_ready().expect("the newer put is queued");
-        assert_eq!(staged.value, EpicsValue::Long(2));
-        q.finish(k, written(false));
+        let (_, k, value) = issue(&q).expect("the newer put is queued");
+        assert_eq!(value, EpicsValue::Long(2));
+        q.finish(&k, written(false));
         q.stage_put(key("A"), EpicsValue::Long(3), PutWaiter::None);
         assert_eq!(coalesced(&q, &key("A")), 1, "counted once");
     }
@@ -1632,8 +2218,8 @@ mod tests {
     fn an_unsent_plain_put_is_dropped_and_counted_by_the_next_put() {
         let q = LinkPutQueue::default();
         q.stage_put(key("A"), EpicsValue::Long(1), PutWaiter::None);
-        let (k, _) = q.take_ready().expect("ready");
-        q.finish(k, written(true));
+        let (_, k, _) = issue(&q).expect("ready");
+        q.finish(&k, written(true));
         assert!(q.is_idle(), "a dropped put is not pending for dbCaSync");
         assert!(
             q.take_ready().is_none(),
@@ -1642,10 +2228,10 @@ mod tests {
 
         q.stage_put(key("A"), EpicsValue::Long(2), PutWaiter::None);
         assert_eq!(coalesced(&q, &key("A")), 1);
-        let (k, staged) = q.take_ready().expect("the newer put is queued");
-        assert_eq!(staged.value, EpicsValue::Long(2));
+        let (_, k, value) = issue(&q).expect("the newer put is queued");
+        assert_eq!(value, EpicsValue::Long(2));
 
-        q.finish(k, written(false));
+        q.finish(&k, written(false));
         q.stage_put(key("A"), EpicsValue::Long(3), PutWaiter::None);
         assert_eq!(coalesced(&q, &key("A")), 1, "a sent put is not counted");
     }
@@ -1724,6 +2310,70 @@ mod tests {
         assert!(before.lock().unwrap().take().unwrap().is_removed());
     }
 
+    /// Boundary: an lset that panics as it opens a link, and as it puts
+    /// through one, ends that open and that put, and the link's next put goes.
+    #[epics_macros_rs::epics_test]
+    async fn an_lset_s_panic_ends_its_open_and_its_put() {
+        #[derive(Default)]
+        struct Panics(std::sync::Mutex<Vec<EpicsValue>>);
+        #[async_trait::async_trait]
+        impl super::super::LinkSet for Panics {
+            fn is_connected(&self, _: LinkRef<'_>) -> bool {
+                true
+            }
+            async fn connect_link(&self, _: LinkRef<'_>, _: Option<super::super::CaLinkInit>) {
+                panic!("the open's panic this test asks for");
+            }
+            async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+                None
+            }
+            async fn put_value(
+                &self,
+                _: LinkRef<'_>,
+                value: EpicsValue,
+                _: LinkPutOp,
+            ) -> Result<(), String> {
+                let puts = {
+                    let mut seen = self.0.lock().unwrap();
+                    seen.push(value);
+                    seen.len()
+                };
+                assert_ne!(puts, 1, "the put's panic this test asks for");
+                Ok(())
+            }
+        }
+        let lset = Arc::new(Panics::default());
+        let opens = lset.clone();
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .register_link_type("pva", move |db| async move {
+                db.register_link_set("pva", opens).await;
+                Vec::new()
+            })
+            .db_string(
+                r#"record(ao, "O") {field(OUT, {pva:"X"})}"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(db.setup_external_link_opens().await, 1);
+        db.sync_external_link_puts().await;
+        assert_eq!(db.inner.link_puts.opened_count(), 1);
+        for v in [1.0, 2.0] {
+            db.put_pv_no_process("O.VAL", EpicsValue::Double(v))
+                .await
+                .unwrap();
+            db.process_record("O").await.unwrap();
+            db.sync_external_link_puts().await;
+        }
+        assert_eq!(
+            *lset.0.lock().unwrap(),
+            [EpicsValue::Double(1.0), EpicsValue::Double(2.0)]
+        );
+    }
+
     /// What a CP link processes runs on the `dbCaLink` thread, and may exit
     /// the IOC, this shutdown with it.
     #[epics_macros_rs::epics_test]
@@ -1744,6 +2394,94 @@ mod tests {
             .await
             .expect("the shutdown is still waiting")
             .expect("the shutdown returned to what was processing");
+    }
+
+    /// A database with a CP worker that wakes itself again in every poll
+    /// until the sender is dropped.
+    async fn busy_cp_worker() -> (
+        Arc<super::super::PvDatabase>,
+        CpWorker,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        db.process_cp_links_on_connect().await;
+        let (busy, idle) = std::sync::mpsc::channel::<()>();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut tx = Some(tx);
+        let worker = db
+            .inner
+            .link_puts
+            .spawn_cp_worker(std::future::poll_fn(move |cx| {
+                if idle.try_recv() == Err(std::sync::mpsc::TryRecvError::Disconnected) {
+                    return std::task::Poll::Ready(());
+                }
+                if let Some(tx) = tx.take() {
+                    let _ = tx.send(());
+                }
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }));
+        rx.await.expect("the owner polls it");
+        (db, worker, busy)
+    }
+
+    /// Boundary: a CP link whose updates never stop. A put staged beside it
+    /// goes out.
+    #[epics_macros_rs::epics_test]
+    async fn a_put_beside_endless_cp_updates_is_issued() {
+        let (db, _worker, _busy) = busy_cp_worker().await;
+        let put = db
+            .inner
+            .link_puts
+            .stage_put(key("OTHER"), EpicsValue::Long(1), PutWaiter::Notify)
+            .expect("Notify hands back a receiver");
+        let _ = crate::runtime::task::timeout(fact_budget::FACT_BUDGET, put)
+            .await
+            .expect("the put is still staged");
+    }
+
+    /// Boundary: the same, and the queue is shut down.
+    #[epics_macros_rs::epics_test]
+    async fn endless_cp_updates_do_not_hold_a_shutdown() {
+        let (db, _worker, _busy) = busy_cp_worker().await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let inner = db.inner.clone();
+        std::thread::spawn(move || {
+            inner.link_puts.shutdown();
+            let _ = tx.send(());
+        });
+        crate::runtime::task::timeout(fact_budget::FACT_BUDGET, rx)
+            .await
+            .expect("the shutdown is still waiting")
+            .expect("the shutdown returned");
+    }
+
+    /// Boundary: a put staged by what a CP link processes, then a shutdown in
+    /// that same pass. The put was queued first, so it is served.
+    #[epics_macros_rs::epics_test]
+    async fn a_put_staged_before_a_shutdown_is_served() {
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        db.process_cp_links_on_connect().await;
+        let queue = Arc::downgrade(&db.inner.link_puts);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _worker = db.inner.link_puts.spawn_cp_worker(async move {
+            let queue = queue.upgrade().expect("the database holds it");
+            let put = queue.stage_put(key("OTHER"), EpicsValue::Long(1), PutWaiter::Notify);
+            queue.shutdown();
+            let _ = tx.send(put.expect("Notify hands back a receiver"));
+        });
+        let put = rx.await.expect("the owner polls it");
+        let _ = crate::runtime::task::timeout(fact_budget::FACT_BUDGET, put)
+            .await
+            .expect("the put is still staged");
     }
 
     /// Boundary: the same with a rebuild before the processing returns. The
@@ -1883,8 +2621,8 @@ mod tests {
         let q = LinkPutQueue::default();
         let old = crate::server::record::OpenLatch::default();
         q.stage_put(key_on("A", &old), EpicsValue::Long(1), PutWaiter::None);
-        let (k, _) = q.take_ready().expect("ready");
-        q.finish(k, written(true));
+        let (_, k, _) = issue(&q).expect("ready");
+        q.finish(&k, written(true));
         old.remove();
 
         let new = crate::server::record::OpenLatch::default();
@@ -1904,7 +2642,7 @@ mod tests {
         let sent = q
             .stage_put(key_on("A", &old), EpicsValue::Long(1), PutWaiter::Notify)
             .expect("Async put yields a completion");
-        let (k, _) = q.take_ready().expect("ready");
+        let (_, k, _) = issue(&q).expect("ready");
         let behind = q
             .stage_put(key_on("A", &old), EpicsValue::Long(2), PutWaiter::Notify)
             .expect("Async put yields a completion");
@@ -1916,13 +2654,14 @@ mod tests {
         old.remove();
         q.remove_link(None, "OUT");
         assert!(resolved(sent).unwrap_err().contains("before it completed"));
+        assert!(issue(&q).is_none(), "the value behind it is dropped");
         assert!(resolved(behind).unwrap_err().contains("removed"));
 
-        q.finish(k, written(false));
-        let (k, write) = q.take_ready().expect("the new link's put is sent");
-        assert_eq!(write.value, EpicsValue::Long(3));
-        assert!(q.take_ready().is_none(), "nothing of the old link is sent");
-        q.finish(k, written(false));
+        q.finish(&k, written(false));
+        let (_, k, value) = issue(&q).expect("the new link's put is sent");
+        assert_eq!(value, EpicsValue::Long(3));
+        assert!(issue(&q).is_none(), "nothing of the old link is sent");
+        q.finish(&k, written(false));
         assert_eq!(resolved(next), Ok(()));
         assert!(q.is_idle());
     }
@@ -1964,9 +2703,9 @@ mod tests {
         assert!(q.is_idle());
         q.stage_put(key("A"), EpicsValue::Long(1), PutWaiter::None);
         assert!(!q.is_idle(), "staged but not run");
-        let (k, _) = q.take_ready().expect("ready");
+        let (_, k, _) = issue(&q).expect("ready");
         assert!(!q.is_idle(), "in flight");
-        q.finish(k, written(false));
+        q.finish(&k, written(false));
         assert!(q.is_idle());
         assert_eq!(q.completed_count(), 1);
     }
@@ -1989,15 +2728,15 @@ mod tests {
         let new = crate::server::record::OpenLatch::default();
         old.remove();
 
-        assert!(q.take_ready().is_none(), "the old link's value is dropped");
+        assert!(issue(&q).is_none(), "the old link's value is dropped");
         assert!(q.is_idle());
         assert!(resolved(rx).unwrap_err().contains("superseded"));
         assert_eq!(coalesced(&q, &key_on("A", &new)), 0, "a new caLink");
         assert_eq!(q.coalesced_count(), 0);
 
         q.stage_put(key_on("A", &new), EpicsValue::Long(3), PutWaiter::None);
-        let (_, staged) = q.take_ready().expect("the new link's value is sent");
-        assert_eq!(staged.value, EpicsValue::Long(3));
+        let (_, _, value) = issue(&q).expect("the new link's value is sent");
+        assert_eq!(value, EpicsValue::Long(3));
     }
 
     /// Boundary: the same relink while the old link has a write IN FLIGHT and
@@ -2008,15 +2747,15 @@ mod tests {
         let q = LinkPutQueue::default();
         let old = crate::server::record::OpenLatch::default();
         q.stage_put(key_on("A", &old), EpicsValue::Long(1), PutWaiter::None);
-        let (k, first) = q.take_ready().expect("ready");
-        assert_eq!(first.value, EpicsValue::Long(1));
+        let (_, k, first) = issue(&q).expect("ready");
+        assert_eq!(first, EpicsValue::Long(1));
         let rx = q
             .stage_put(key_on("A", &old), EpicsValue::Long(2), PutWaiter::Notify)
             .expect("Async put yields a completion");
         old.remove();
 
-        q.finish(k, written(false));
-        assert!(q.take_ready().is_none(), "the restaged value is dropped");
+        q.finish(&k, written(false));
+        assert!(issue(&q).is_none(), "the restaged value is dropped");
         assert!(q.is_idle());
         assert!(resolved(rx).unwrap_err().contains("removed"));
     }

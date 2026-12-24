@@ -67,6 +67,7 @@ use crate::protocol::*;
 #[cfg(ca_beacon_monitor)]
 use crate::repeater;
 use epics_base_rs::error::{CaError, CaResult};
+use epics_base_rs::server::database::LinkPutOp;
 use epics_base_rs::server::snapshot::{DbrClass, Snapshot};
 use epics_base_rs::types::{
     DBR_GR_ENUM, DBR_STRING, DBR_TIME_INT, DBR_TIME_STRING, DbFieldType, EpicsValue, PvString,
@@ -1539,9 +1540,40 @@ impl Drop for PendingRead {
     }
 }
 
+/// A read no future waits on, until it is sent: dropped before, it takes the
+/// waiter out, which answers `Disconnected`.
+struct UnsentRead {
+    io: Arc<CircuitIo>,
+    ioid: Option<u32>,
+    line: Option<LinePlace>,
+}
+
+impl UnsentRead {
+    fn take(&mut self) -> Option<ReadWaiter> {
+        self.io.take_read(self.ioid.take()?)
+    }
+
+    async fn sent(mut self) {
+        if let Some(line) = &mut self.line
+            && line.reached().await.is_err()
+        {
+            return;
+        }
+        self.ioid = None;
+    }
+}
+
+impl Drop for UnsentRead {
+    fn drop(&mut self) {
+        if self.line.as_mut().is_none_or(LinePlace::leave) {
+            drop(self.take());
+        }
+    }
+}
+
 /// One WRITE_NOTIFY in flight, as [`PendingRead`] is one READ_NOTIFY: the
 /// drop takes the waiter out of the registry.
-struct PendingWrite {
+pub(crate) struct PendingWrite {
     io: Arc<CircuitIo>,
     ioid: u32,
     reply_rx: oneshot::Receiver<types::Answer<()>>,
@@ -1549,7 +1581,7 @@ struct PendingWrite {
 
 impl PendingWrite {
     /// The server's completion, or the disconnect's error.
-    async fn reply(mut self) -> CaResult<()> {
+    pub(crate) async fn reply(mut self) -> CaResult<()> {
         (&mut self.reply_rx)
             .await
             .map_err(|_| CaError::Shutdown)?
@@ -1616,13 +1648,17 @@ impl IssuedPut {
 
     /// The completion, awaited by the put's own caller: a put still held as
     /// this is dropped is not sent.
-    async fn awaited(self) -> CaResult<()> {
-        let _back = self.held.map(|held| {
+    fn awaited(self) -> impl std::future::Future<Output = CaResult<()>> + Send + 'static {
+        let back = self.held.map(|held| {
             let back = held.take_back();
             held.start(HeldPutReport::Completion);
             back
         });
-        Self::reply(self.write, self.number).await
+        let reply = Self::reply(self.write, self.number);
+        async move {
+            let _back = back;
+            reply.await
+        }
     }
 }
 
@@ -1632,7 +1668,6 @@ impl IssuedPut {
 struct HeldPut {
     place: types::HeldPlace,
     states: PendingRead,
-    deadline: epics_base_rs::runtime::task::Instant,
     text: StateText,
     /// `CA_PROTO_WRITE_NOTIFY` and its waiter's ioid, or `CA_PROTO_WRITE` and
     /// the channel's cid.
@@ -1687,11 +1722,14 @@ impl HeldPut {
 
     /// Send it, for a caller that waits until it is sent: dropped before, it
     /// is not sent.
-    async fn sent(self: Box<Self>) -> CaResult<()> {
-        let _back = self.take_back();
+    fn sent(self: Box<Self>) -> impl std::future::Future<Output = CaResult<()>> + Send {
+        let back = self.take_back();
         let (tx, rx) = oneshot::channel();
         self.start(HeldPutReport::Caller(tx));
-        rx.await.unwrap_or(Err(CaError::Shutdown))
+        async move {
+            let _back = back;
+            rx.await.unwrap_or(Err(CaError::Shutdown))
+        }
     }
 
     async fn run(mut self: Box<Self>, report: HeldPutReport) {
@@ -1734,10 +1772,11 @@ impl HeldPut {
 
     /// Its frame, by the states the channel has now.
     async fn frame(&mut self) -> CaResult<Vec<u8>> {
-        let reply =
-            epics_base_rs::runtime::task::timeout_at(self.deadline, self.states.unsettled())
-                .await
-                .unwrap_or(Err(CaError::Timeout));
+        self.place.read_queued().await?;
+        let conn_tmo = self.channel.conn_tmo;
+        let reply = epics_base_rs::runtime::task::timeout(conn_tmo, self.states.unsettled())
+            .await
+            .unwrap_or(Err(CaError::Timeout));
         let states = match reply.and_then(CaChannel::decode_raw_read_reply) {
             Ok(read) => Ok(read.enums.map(|enums| enums.strings).unwrap_or_default()),
             // Taken back, or the circuit is gone.
@@ -2695,17 +2734,35 @@ impl CaChannel {
     where
         F: std::future::Future<Output = CaResult<T>>,
     {
-        epics_base_rs::runtime::task::timeout(timeout, async { self.admitted(issue).await?.await })
+        let answered = async {
+            let mut line = None;
+            let answer = self.taken(&mut line, issue)?;
+            LinePlace::queued(line).await?;
+            answer.await
+        };
+        epics_base_rs::runtime::task::timeout(timeout, answered)
             .await
             .unwrap_or(Err(CaError::Timeout))
     }
 
-    /// The request `send` queues, once the send queue of the channel's
-    /// circuit admits it ([`CircuitIo::admit_and_queue`]).
-    async fn admitted<R>(&self, send: impl FnOnce(&Admitted<'_>) -> CaResult<R>) -> CaResult<R> {
+    /// The request `send` queues, taken by the channel's circuit
+    /// ([`CircuitIo::take`]).
+    #[inline]
+    fn taken<R>(
+        &self,
+        line: &mut Option<LinePlace>,
+        send: impl FnOnce(&Admitted<'_>) -> CaResult<R>,
+    ) -> CaResult<R> {
         let io = self.with_snapshot(|snap| Ok(snap.writer.io.clone()))?;
-        io.admit_and_queue(|admission| self.on_circuit(&io, admission, send))
-            .await?
+        io.take(line, |admission| self.on_circuit(&io, admission, send))?
+    }
+
+    /// [`Self::taken`], once it is queued.
+    async fn admitted<R>(&self, send: impl FnOnce(&Admitted<'_>) -> CaResult<R>) -> CaResult<R> {
+        let mut line = None;
+        let request = self.taken(&mut line, send)?;
+        LinePlace::queued(line).await?;
+        Ok(request)
     }
 
     /// [`Self::admitted`] for a caller that cannot await
@@ -2920,7 +2977,7 @@ impl CaChannel {
                     for &(index, ch) in &channels {
                         match ch.on_circuit(io, admission, |snap| ch.bulk_read(index, snap)) {
                             Ok((read, bytes)) => {
-                                let queued = if admission.holds(ch.cid) {
+                                let queued = if admission.sends_apart(ch.cid) {
                                     admission.send(&writer, ch.cid, bytes)
                                 } else {
                                     frame.extend_from_slice(&bytes);
@@ -3287,34 +3344,44 @@ impl CaChannel {
         let mut done = Some(ordered);
         // A get that ends refused is handed out of the admission and answered
         // after it, as `done` may run here and send on the same circuit.
-        let refused = self
-            .admitted(|snap| {
-                let admit = admit_read(snap, dbr_type, count.resolve(snap.element_count))?;
-                let writer = &snap.writer;
-                let Some(read) = done.take() else {
-                    return Ok(None);
-                };
-                let waiter = ReadWaiter::Ordered {
-                    cid: self.cid,
-                    done: read,
-                };
-                let ioid = match writer.io.register_read(&self.in_flight, waiter) {
-                    Ok(ioid) => ioid,
-                    Err(types::Unregistered(waiter)) => {
-                        return Ok(Some((CaError::Disconnected, waiter)));
-                    }
-                };
-                let sent = Self::build_read_notify_frame(snap, &admit, ioid)
-                    .and_then(|frame| snap.send(frame));
-                Ok(sent
-                    .err()
-                    .and_then(|e| Some((e, writer.io.take_read(ioid)?))))
+        let mut line = None;
+        let taken = self.taken(&mut line, |snap| {
+            let admit = admit_read(snap, dbr_type, count.resolve(snap.element_count))?;
+            let writer = &snap.writer;
+            let waiter = ReadWaiter::Ordered {
+                cid: self.cid,
+                done: done.take().ok_or(CaError::Disconnected)?,
+            };
+            let ioid = match writer.io.register_read(&self.in_flight, waiter) {
+                Ok(ioid) => ioid,
+                Err(types::Unregistered(waiter)) => {
+                    return Ok(Err((CaError::Disconnected, Some(waiter))));
+                }
+            };
+            let mut unsent = UnsentRead {
+                io: writer.io.clone(),
+                ioid: Some(ioid),
+                line: None,
+            };
+            let sent = Self::build_read_notify_frame(snap, &admit, ioid)
+                .and_then(|frame| snap.send(frame));
+            Ok(match sent {
+                Ok(()) => Ok(unsent),
+                Err(e) => Err((e, unsent.take())),
             })
-            .await;
-        match (refused, done) {
-            (Ok(Some((e, waiter))), _) => waiter.send(types::Answer::local(Err(e))),
-            (Err(e), Some(done)) => done.answer(Err(e)),
-            _ => {}
+        });
+        match taken {
+            Ok(Ok(mut read)) => {
+                read.line = line;
+                read.sent().await;
+            }
+            Ok(Err((e, Some(waiter)))) => waiter.send(types::Answer::local(Err(e))),
+            Ok(Err((_, None))) => {}
+            Err(e) => {
+                if let Some(done) = done {
+                    done.answer(Err(e));
+                }
+            }
         }
     }
 
@@ -3408,8 +3475,11 @@ impl CaChannel {
     /// number, as "10 second", is then left to the server.
     pub async fn put_with_timeout(&self, value: &EpicsValue, timeout: Duration) -> CaResult<()> {
         let put = async {
-            let put = self.admitted(|snap| self.issue_write_notify(snap, value));
-            put.await?.awaited().await
+            let mut line = None;
+            let put = self.taken(&mut line, |snap| self.issue_write_notify(snap, value))?;
+            let completion = put.awaited();
+            LinePlace::queued(line).await?;
+            completion.await
         };
         epics_base_rs::runtime::task::timeout(timeout, put)
             .await
@@ -3439,8 +3509,11 @@ impl CaChannel {
         &self,
         value: &EpicsValue,
     ) -> CaResult<impl std::future::Future<Output = CaResult<()>> + Send + 'static> {
-        let put = self.admitted(|snap| self.issue_write_notify(snap, value));
-        Ok(put.await?.accepted())
+        let mut line = None;
+        let put = self.taken(&mut line, |snap| self.issue_write_notify(snap, value))?;
+        let completion = put.accepted();
+        LinePlace::queued(line).await?;
+        Ok(completion)
     }
 
     /// [`Self::put_callback`] under an explicit DBR wire type, as
@@ -3562,11 +3635,9 @@ impl CaChannel {
         let cid = self.cid;
         let waiter = |reply_tx| ReadWaiter::States { cid, reply_tx };
         let (states, frame) = self.register_read_notify(snap, &admit, waiter)?;
-        snap.writer.send_frame(frame)?;
         Ok(Box::new(HeldPut {
-            place: snap.admission.hold(&snap.writer, self.cid),
+            place: snap.admission.hold(&snap.writer, self.cid, frame)?,
             states,
-            deadline: epics_base_rs::runtime::task::deadline_from_now(self.conn_tmo),
             text,
             cmd,
             id,
@@ -3708,8 +3779,12 @@ impl CaChannel {
     /// no state, is reported only as a server exception
     /// ([`CaClient::set_exception_handler`]).
     pub async fn put_nowait(&self, value: &EpicsValue) -> CaResult<()> {
-        match self.admitted(|snap| self.write_native(snap, value)).await? {
-            Some(held) => held.sent().await,
+        let mut line = None;
+        let held = self.taken(&mut line, |snap| self.write_native(snap, value))?;
+        let sent = held.map(HeldPut::sent);
+        LinePlace::queued(line).await?;
+        match sent {
+            Some(sent) => sent.await,
             None => Ok(()),
         }
     }
@@ -3793,6 +3868,52 @@ impl CaChannel {
     /// `ca_array_put`'s status is known once the request is queued.
     pub fn put_as_dbr_no_callback(&self, dbr_type: u16, value: &EpicsValue) -> CaResult<()> {
         self.admitted_blocking(|snap| self.write_as(snap, dbr_type, value))
+    }
+
+    /// The put of a database link: `take` gives its value as the circuit
+    /// queues it, for the channel's name, native type and element count, and it
+    /// goes out under its own type, the native one or `DBR_STRING` for a string
+    /// put to an enum channel. `Some` awaits a put callback's completion.
+    pub(crate) async fn put_link<E: Send + 'static>(
+        &self,
+        take: impl FnOnce(&[u8], DbFieldType, u32) -> Result<(EpicsValue, LinkPutOp), E>
+        + Send
+        + 'static,
+    ) -> CaResult<Result<Option<PendingWrite>, E>> {
+        let io = self.with_snapshot(|snap| Ok(snap.writer.io.clone()))?;
+        let mut left = Some(take);
+        let mut put = |admission: &types::Admission<'_>| {
+            let take = left.take().expect("a put is issued once");
+            self.on_circuit(&io, admission, |snap| self.issue_link(snap, take))
+        };
+        if let Ok(issued) = io.admit_new(&mut put) {
+            return issued;
+        }
+        let take = left.expect("a put not admitted keeps its value");
+        let (channel, circuit) = (self.clone(), io.clone());
+        io.take_late(move |admission| {
+            channel.on_circuit(&circuit, admission, |snap| channel.issue_link(snap, take))
+        })
+        .await?
+    }
+
+    fn issue_link<E>(
+        &self,
+        snap: &Admitted<'_>,
+        take: impl FnOnce(&[u8], DbFieldType, u32) -> Result<(EpicsValue, LinkPutOp), E>,
+    ) -> CaResult<Result<Option<PendingWrite>, E>> {
+        let (value, op) = match take(&self.pv_name, snap.native_type, snap.element_count) {
+            Ok(put) => put,
+            Err(unsent) => return Ok(Err(unsent)),
+        };
+        let dbr_type = value.dbr_type() as u16;
+        Ok(Ok(match op {
+            LinkPutOp::Plain => {
+                self.write_as(snap, dbr_type, &value)?;
+                None
+            }
+            LinkPutOp::Async => Some(self.send_write_notify(snap, dbr_type, &value)?),
+        }))
     }
 
     /// A `CA_PROTO_WRITE` under `dbr_type`, sent at once.
@@ -8431,9 +8552,87 @@ mod deadline_tests {
     }
 
     /// `call` polled once, which leaves it in its backlog wait.
-    fn in_its_backlog_wait<F: std::future::Future>(call: std::pin::Pin<&mut F>) {
+    fn in_its_backlog_wait<F: std::future::Future + ?Sized>(call: std::pin::Pin<&mut F>) {
         let cx = &mut std::task::Context::from_waker(std::task::Waker::noop());
         assert!(call.poll(cx).is_pending(), "the call waits for the backlog");
+    }
+
+    type Timed = for<'a> fn(
+        &'a CaChannel,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaResult<()>> + 'a>,
+    >;
+
+    const TIMED: [(&str, Timed); 10] = [
+        ("get_with_timeout", |ch| {
+            Box::pin(async move { ch.get_with_timeout(BOUND).await.map(drop) })
+        }),
+        ("get_with_timeout_count", |ch| {
+            Box::pin(async move { ch.get_with_timeout_count(BOUND, 1).await.map(drop) })
+        }),
+        ("get_with_metadata", |ch| {
+            Box::pin(async move { ch.get_with_metadata(DbrClass::Time, BOUND).await.map(drop) })
+        }),
+        ("get_with_metadata_count", |ch| {
+            Box::pin(async move {
+                let got = ch.get_with_metadata_count(DbrClass::Time, 1, BOUND);
+                got.await.map(drop)
+            })
+        }),
+        ("get_with_dbr_type", |ch| {
+            Box::pin(async move {
+                let got = ch.get_with_dbr_type(DBR_TIME_DOUBLE, 1, BOUND);
+                got.await.map(drop)
+            })
+        }),
+        ("get_many_with_timeout", |ch| {
+            Box::pin(async move {
+                let many = CaChannel::get_many_with_timeout(std::slice::from_ref(ch), BOUND);
+                many.await.remove(0).map(drop)
+            })
+        }),
+        ("put_with_timeout", |ch| {
+            Box::pin(async move { ch.put_with_timeout(&EpicsValue::Double(1.0), BOUND).await })
+        }),
+        ("put_as_dbr_with_timeout", |ch| {
+            Box::pin(async move {
+                let one = EpicsValue::Double(1.0);
+                ch.put_as_dbr_with_timeout(6, &one, BOUND).await
+            })
+        }),
+        ("put_string", |ch| Box::pin(ch.put_string("1", BOUND))),
+        ("put_string_array", |ch| {
+            Box::pin(async move { ch.put_string_array(&["1".to_string()], BOUND).await })
+        }),
+    ];
+
+    /// One whose bound ends in its backlog wait is not sent, and the request
+    /// behind it is.
+    #[tokio::test(start_paused = true)]
+    async fn a_bound_that_ends_in_the_backlog_wait_takes_the_request_out_of_the_line() {
+        for (what, form) in TIMED {
+            let (ch, mut frames) = connected();
+            congest(&ch, &mut frames);
+            let io = circuit(&ch);
+            let mut timed = form(&ch);
+            in_its_backlog_wait(timed.as_mut());
+            let two = EpicsValue::Double(2.0);
+            let mut behind = std::pin::pin!(ch.put_nowait(&two));
+            in_its_backlog_wait(behind.as_mut());
+
+            let got = task::timeout(AN_HOUR, timed).await;
+            assert!(matches!(got, Ok(Err(CaError::Timeout))), "{what}: {got:?}");
+            assert_eq!(io.waiting(), 1, "{what}");
+            assert!(io.pending_reads().is_empty(), "{what} left its waiter");
+            assert!(io.pending_writes().is_empty(), "{what} left its waiter");
+
+            io.sent(types::SEND_BACKLOG_WAIT_ABOVE + 1);
+            assert!(behind.await.is_ok(), "the put behind {what}");
+            let sent: Vec<_> = std::iter::from_fn(|| frames.try_recv().ok()).collect();
+            let command = |frame: &Vec<u8>| u16::from_be_bytes([frame[0], frame[1]]);
+            let sent: Vec<_> = sent.iter().map(command).collect();
+            assert_eq!(sent, [crate::protocol::CA_PROTO_WRITE], "behind {what}");
+        }
     }
 
     /// A `get_many_with_timeout` cancelled while its circuits are congested
@@ -8493,13 +8692,18 @@ mod deadline_tests {
         congest(&ch, &mut frames);
 
         let chans = [ch.clone()];
+        let mut other = Box::pin(get_one_answered(&ch, &mut frames, 2.0));
+        in_its_backlog_wait(other.as_mut());
+        task::yield_now().await;
         let mut waiting = Box::pin(CaChannel::get_many_with_timeout(&chans, BOUND));
         in_its_backlog_wait(waiting.as_mut());
-        // Under the limit a fresh call is sent, while the waiting one still
-        // waits for the queue to drain to where it resumes.
-        circuit(&ch).sent(1);
-        let other = get_one_answered(&ch, &mut frames, 2.0).await;
+        // The drain sends the call that waited first; what is queued before
+        // the second resumes keeps that one waiting.
+        circuit(&ch).sent(types::SEND_BACKLOG_WAIT_ABOVE + 1 - types::SEND_BACKLOG_RESUME_AT);
+        let other = other.await;
         assert!(matches!(other[..], [Ok(_)]), "{other:?}");
+        ch.with_snapshot(|s| s.writer.send_frame(vec![0]))
+            .expect("the backlog");
         let timed_out = waiting.await;
         assert!(
             matches!(timed_out[..], [Err(CaError::Timeout)]),
@@ -8565,6 +8769,77 @@ mod deadline_tests {
         drop(frames);
         once(&ask(&ch).await, "retired before it");
         assert!(circuit(&ch).pending_reads().is_empty());
+    }
+
+    /// An ordered get that ends while it waits for its circuit to drain
+    /// answers once and leaves no waiter.
+    #[tokio::test(start_paused = true)]
+    async fn an_ordered_get_answers_once_when_its_backlog_wait_ends() {
+        type End = fn(&types::CircuitIo);
+        let ends: [(&str, Option<End>); 3] = [
+            ("dropped", None),
+            ("closed", Some(|io| io.close(FencePoint::none()))),
+            ("unresponsive", Some(|io| io.set_unresponsive(true))),
+        ];
+        for (how, end) in ends {
+            let (ch, mut frames) = connected();
+            congest(&ch, &mut frames);
+            let (tx, answers) = std::sync::mpsc::channel();
+            let mut get = Box::pin(ch.get_ordered(DBR_TIME_DOUBLE, 1, move |got| {
+                let _ = tx.send(got.err());
+            }));
+            in_its_backlog_wait(get.as_mut());
+            assert!(answers.try_recv().is_err(), "{how}");
+            match end {
+                None => drop(get),
+                Some(end) => {
+                    end(&circuit(&ch));
+                    get.await;
+                }
+            }
+            let got: Vec<_> = answers.try_iter().collect();
+            assert!(
+                matches!(got[..], [Some(CaError::Disconnected)]),
+                "{how}: {got:?}"
+            );
+            assert!(circuit(&ch).pending_reads().is_empty(), "{how}");
+        }
+    }
+
+    /// An ordered get the drain sent before its caller was polled again is
+    /// answered by the server alone, its caller dropped or not.
+    #[tokio::test(start_paused = true)]
+    async fn an_ordered_get_the_drain_sent_is_answered_by_the_server() {
+        for dropped in [false, true] {
+            let (ch, mut frames) = connected();
+            congest(&ch, &mut frames);
+            let (tx, answers) = std::sync::mpsc::channel();
+            let mut get = Some(Box::pin(ch.get_ordered(DBR_TIME_DOUBLE, 1, move |got| {
+                let _ = tx.send(got.is_ok());
+            })));
+            in_its_backlog_wait(get.as_mut().expect("asked").as_mut());
+            let io = circuit(&ch);
+            io.sent(types::SEND_BACKLOG_WAIT_ABOVE + 1);
+            assert_eq!(next_command(&mut frames), Some(CA_PROTO_READ_NOTIFY));
+            if dropped {
+                get = None;
+            }
+            assert!(answers.try_recv().is_err(), "dropped {dropped}");
+            let ioid = io.pending_reads()[0];
+            let Some(ReadClaim::Ordered(done)) = io.claim_read(ioid) else {
+                panic!("the server's answer is owed, dropped {dropped}");
+            };
+            done.answer(Ok(ReadReply::Raw {
+                data_type: DBR_TIME_DOUBLE,
+                count: 1,
+                data: vec![0; 24],
+            }));
+            if let Some(get) = get {
+                get.await;
+            }
+            let got: Vec<_> = answers.try_iter().collect();
+            assert_eq!(got, [true], "dropped {dropped}");
+        }
     }
 
     /// An ordered get refused on its circuit answers `done` after the
@@ -9062,6 +9337,34 @@ mod held_put_tests {
         assert_eq!(states_reads(&mut frames).len(), 1);
         other.put_no_callback(&EpicsValue::Enum(6)).unwrap();
         assert_eq!(next_sent(&mut frames).await, "state 6");
+    }
+
+    /// Made on a congested circuit and then only kept, a held put is sent once
+    /// its states are there, and so is what was made after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_put_kept_unpolled_on_a_congested_circuit_holds_up_none_behind_it() {
+        for path in ["put_with_timeout", "put_with_completion", "put_nowait"] {
+            let (ch, mut frames) = connected();
+            let backlog = types::SEND_BACKLOG_WAIT_ABOVE + 1;
+            ch.with_snapshot(|s| s.writer.send_frame(vec![0; backlog]))
+                .expect("the backlog");
+            frames.try_recv().expect("the backlog");
+            let mut kept = put_on(path, &ch, "010");
+            assert!(start(&mut kept).is_pending(), "{path}");
+            let mut behind = put_on("put_nowait", &ch, "5");
+            assert!(start(&mut behind).is_pending(), "{path}");
+            task::yield_now().await;
+            assert!(frames.try_recv().is_err(), "{path}");
+
+            circuit(&ch).sent(backlog);
+            let reads = states_reads(&mut frames);
+            assert_eq!(reads.len(), 1, "{path}");
+            answer(&ch, reads[0], states());
+            for sent in ["state 10", "string 5"] {
+                assert_eq!(next_sent(&mut frames).await, sent, "{path}");
+            }
+            assert!(matches!(start(&mut behind), std::task::Poll::Ready(Ok(()))));
+        }
     }
 
     /// Dropped or timed out before its states are there, a put is not sent;
@@ -9822,6 +10125,15 @@ mod blocking_backlog_tests {
     ) {
         let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
         let ch = CaChannel::for_test(coord_tx);
+        let (io, frames) = connect(&ch, queued);
+        (ch, io, frames)
+    }
+
+    /// `ch` connected on a circuit of its own, as [`backlogged`].
+    fn connect(
+        ch: &CaChannel,
+        queued: usize,
+    ) -> (Arc<types::CircuitIo>, mpsc::UnboundedReceiver<Vec<u8>>) {
         let (write_tx, mut frames) = mpsc::unbounded_channel();
         let io = types::CircuitIo::new();
         let writer = DirectServerWriter::new(write_tx, io.clone());
@@ -9840,7 +10152,7 @@ mod blocking_backlog_tests {
                 server_minor: 13,
             },
         );
-        (ch, io, frames)
+        (io, frames)
     }
 
     /// `form` called from a thread no executor runs on.
@@ -9910,6 +10222,185 @@ mod blocking_backlog_tests {
             let got = request.as_mut().poll(cx);
             assert!(matches!(got, Poll::Ready(Ok(()))), "{what}: {got:?}");
             assert!(frames.try_recv().is_ok(), "{what} is sent");
+        }
+    }
+
+    /// Past the limit a request started and then only kept, as a task keeps a
+    /// read it stored, is sent when the circuit drains, and so is every form
+    /// made after it: its caller may be waiting for that one.
+    #[epics_macros_rs::epics_test]
+    async fn past_the_limit_a_request_kept_unpolled_holds_up_none_behind_it() {
+        use std::task::{Context, Poll, Waker};
+        let cx = &mut Context::from_waker(Waker::noop());
+        let backlog = SEND_BACKLOG_WAIT_ABOVE + 1;
+        for (kept, keep) in ASYNC_FORMS {
+            let (ch, io, mut frames) = backlogged(backlog);
+            let mut stored = keep(&ch);
+            assert!(stored.as_mut().poll(cx).is_pending(), "{kept}");
+            let mut subscribes = std::pin::pin!(ch.send_backlog_drained());
+            assert!(subscribes.as_mut().poll(cx).is_pending(), "{kept}");
+            let mut behind = ASYNC_FORMS.map(|(what, form)| (what, form(&ch)));
+            for (what, request) in &mut behind {
+                assert!(
+                    request.as_mut().poll(cx).is_pending(),
+                    "{what} after {kept}"
+                );
+            }
+            let mut waiting = io.waiting();
+            std::thread::scope(|s| {
+                let blocked = FORMS.map(|(what, form)| {
+                    let ch = &ch;
+                    let caller = s.spawn(move || form(ch));
+                    waiting += 1;
+                    while io.waiting() < waiting {
+                        std::thread::yield_now();
+                    }
+                    (what, caller)
+                });
+                io.sent(backlog);
+                for (what, caller) in blocked {
+                    let got = caller.join().expect("no panic");
+                    assert!(got.is_ok(), "{what} after {kept}: {got:?}");
+                }
+            });
+            let got = subscribes.poll(cx);
+            assert!(
+                matches!(got, Poll::Ready(Ok(()))),
+                "a subscribe after {kept}: {got:?}"
+            );
+            for (what, request) in &mut behind {
+                let got = request.as_mut().poll(cx);
+                assert!(
+                    matches!(got, Poll::Ready(Ok(()))),
+                    "{what} after {kept}: {got:?}"
+                );
+            }
+            let sent = std::iter::from_fn(|| frames.try_recv().ok()).count();
+            assert_eq!(sent, 1 + ASYNC_FORMS.len() + FORMS.len(), "{kept}");
+            assert!(
+                matches!(stored.as_mut().poll(cx), Poll::Ready(Ok(()))),
+                "{kept}"
+            );
+        }
+    }
+
+    /// Dropped while it waits past the limit, a request is not sent and leaves
+    /// no waiter.
+    #[epics_macros_rs::epics_test]
+    async fn past_the_limit_a_dropped_request_leaves_nothing() {
+        let cx = &mut std::task::Context::from_waker(std::task::Waker::noop());
+        for (what, form) in ASYNC_FORMS {
+            let (ch, io, mut frames) = backlogged(SEND_BACKLOG_WAIT_ABOVE + 1);
+            let mut request = form(&ch);
+            assert!(request.as_mut().poll(cx).is_pending(), "{what}");
+            drop(request);
+            assert_eq!(io.waiting(), 0, "{what}");
+            assert!(io.pending_reads().is_empty(), "{what}");
+            assert!(io.pending_writes().is_empty(), "{what}");
+            io.sent(SEND_BACKLOG_WAIT_ABOVE + 1);
+            assert!(frames.try_recv().is_err(), "{what}");
+        }
+    }
+
+    /// Each request that waits as its circuit is lost fails, and the channel's
+    /// next circuit is sent none of them.
+    #[epics_macros_rs::epics_test]
+    async fn past_the_limit_a_lost_circuit_fails_each_request_and_the_next_sends_none() {
+        use std::task::{Context, Poll, Waker};
+        let cx = &mut Context::from_waker(Waker::noop());
+        let backlog = SEND_BACKLOG_WAIT_ABOVE + 1;
+        let (ch, io, mut frames) = backlogged(backlog);
+        let mut awaited = ASYNC_FORMS.map(|(what, form)| (what, form(&ch)));
+        for (what, request) in &mut awaited {
+            assert!(request.as_mut().poll(cx).is_pending(), "{what}");
+        }
+        let (next, mut next_frames) = std::thread::scope(|s| {
+            let ch = &ch;
+            let blocked = FORMS.map(|(what, form)| (what, s.spawn(move || form(ch))));
+            while io.waiting() < awaited.len() + blocked.len() {
+                std::thread::yield_now();
+            }
+            io.close(types::FencePoint::none());
+            let next = connect(ch, 0);
+            for (what, caller) in blocked {
+                let got = caller.join().expect("no panic");
+                assert!(matches!(got, Err(CaError::Disconnected)), "{what}: {got:?}");
+            }
+            next
+        });
+        for (what, request) in &mut awaited {
+            let got = request.as_mut().poll(cx);
+            let lost = matches!(got, Poll::Ready(Err(CaError::Disconnected)));
+            assert!(lost, "{what}: {got:?}");
+        }
+        drop(awaited);
+        io.sent(backlog);
+        assert!(frames.try_recv().is_err() && next_frames.try_recv().is_err());
+        for io in [io, next] {
+            assert_eq!(io.waiting(), 0);
+            assert!(io.pending_reads().is_empty() && io.pending_writes().is_empty());
+        }
+    }
+
+    /// A link's put asks for its value as the circuit queues it: at once up to
+    /// the limit, past it as the circuit drains, and never when it is dropped
+    /// or the circuit lost before.
+    #[epics_macros_rs::epics_test]
+    async fn past_the_limit_a_link_put_takes_its_value_as_it_is_sent() {
+        use std::task::{Context, Poll, Waker};
+        let cx = &mut Context::from_waker(Waker::noop());
+        let backlog = SEND_BACKLOG_WAIT_ABOVE + 1;
+        type Ends = fn(&types::CircuitIo);
+        let ends: [(usize, bool, Option<Ends>, Option<f64>); 4] = [
+            (SEND_BACKLOG_WAIT_ABOVE, false, None, Some(1.0)),
+            (
+                backlog,
+                false,
+                Some(|io| io.sent(SEND_BACKLOG_WAIT_ABOVE + 1)),
+                Some(2.0),
+            ),
+            (
+                backlog,
+                false,
+                Some(|io| io.close(types::FencePoint::none())),
+                None,
+            ),
+            (backlog, true, None, None),
+        ];
+        for (queued, dropped, end, sent) in ends {
+            let (ch, io, mut frames) = backlogged(queued);
+            let link = Arc::new(parking_lot::Mutex::new(vec![1.0]));
+            let held = link.clone();
+            let mut put = Box::pin(ch.put_link(move |_, _, _| {
+                let newest = held.lock().drain(..).next_back().expect("a value");
+                Ok::<_, ()>((EpicsValue::Double(newest), LinkPutOp::Plain))
+            }));
+            let first = put.as_mut().poll(cx);
+            assert_eq!(first.is_ready(), end.is_none() && !dropped);
+            link.lock().push(2.0);
+            if dropped {
+                drop(put);
+                io.sent(backlog);
+            } else if let Some(end) = end {
+                end(&io);
+                link.lock().push(3.0);
+                let got = put.as_mut().poll(cx);
+                let as_told = match sent {
+                    Some(_) => matches!(got, Poll::Ready(Ok(Ok(None)))),
+                    None => matches!(got, Poll::Ready(Err(CaError::Disconnected))),
+                };
+                assert!(as_told, "{sent:?}");
+            }
+            let value = |frame: Vec<u8>| f64::from_be_bytes(frame[16..24].try_into().unwrap());
+            assert_eq!(frames.try_recv().ok().map(value), sent);
+            assert!(frames.try_recv().is_err());
+            let kept = match (sent, dropped) {
+                (Some(1.0), _) => vec![2.0],
+                (Some(_), _) => vec![3.0],
+                (None, true) => vec![1.0, 2.0],
+                (None, false) => vec![1.0, 2.0, 3.0],
+            };
+            assert_eq!(*link.lock(), kept);
         }
     }
 

@@ -837,6 +837,27 @@ async fn each_stop_is_taken() {
     }
 }
 
+/// The start of a move is a target like any other while the move runs.
+#[epics_base_rs::epics_test]
+async fn a_put_back_to_the_start_turns_a_move_back() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 1000)).await;
+    let n = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "1.5").await;
+    settled(&rig, &[("hBusy", 1.0)]).await;
+    quiet().await;
+    rig.hsc.set("H-1", |m| m.busy_polls = 0);
+    put_hsc(&rig, "l", "1").await;
+    assert!(eventually(|| orders(&rig, n).len() == 3).await);
+    h_axis(&rig, 1.0, 2.0).await;
+    assert_eq!(
+        orders(&rig, n),
+        ["!H-1 M 1400 1600", "!H-1 K", "!H-1 M 1200 1600"]
+    );
+}
+
 /// An axis that answers no position is given up after three locates, and
 /// its origin and limits are read again before it is used.
 #[epics_base_rs::epics_test]

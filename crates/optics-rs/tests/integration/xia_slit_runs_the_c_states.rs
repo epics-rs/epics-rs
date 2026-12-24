@@ -1138,6 +1138,44 @@ async fn each_stop_is_taken() {
     }
 }
 
+/// The start of a move is a target like any other while the move runs.
+#[epics_base_rs::epics_test]
+async fn a_put_back_to_the_start_turns_a_move_back() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 1000)).await;
+    let n = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "1.5").await;
+    settled(&rig, &[("hBusy", 1.0)]).await;
+    assert!(eventually(|| orders(&rig, n).len() == 1).await);
+    quiet().await;
+    rig.hsc.set("H-1", |m| m.busy_polls = 0);
+    put_hsc(&rig, "l", "1").await;
+    h_at(&rig, 1.0, 2.0).await;
+    assert_eq!(
+        orders(&rig, n),
+        ["!H-1 M 1400 1600", "!H-1 K", "!H-1 M 1200 1600"]
+    );
+}
+
+/// A put of the target in force beside a new one does not end the move of
+/// the new one.
+#[epics_base_rs::epics_test]
+async fn a_put_of_the_same_target_keeps_the_axis_busy() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 1000)).await;
+    put_hsc(&rig, "l", "1").await;
+    put_hsc(&rig, "r", "2.5").await;
+    sent(&rig, "!H-1 M 1200 1800").await;
+    settled(&rig, &[("hBusy", 1.0), ("h_Busy", 1.0)]).await;
+    put_hsc(&rig, "l", "1").await;
+    quiet().await;
+    settled(&rig, &[("hBusy", 1.0), ("h_Busy", 1.0)]).await;
+}
+
 /// A stop leaves the axis short of its target, which then is where it is.
 #[epics_base_rs::epics_test]
 async fn a_stopped_move_ends_where_it_is() {

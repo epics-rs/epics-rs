@@ -384,31 +384,38 @@ int    v_valid;
   }									\
 }
 
-/* Take the puts of an axis: all four targets change, or none does. */
+/*
+ * Take the puts of an axis: all four targets change, or none does. A put of
+ * the target in force asks for nothing.
+ */
 #define TAKE_ORDER(AXIS, LOW, HIGH, CENTER, GAP, NAME) {		\
-  pos_ag = LOW;     pos_bg = HIGH;					\
-  center = CENTER;  gap = GAP;						\
-  if (efTest (LOW##_mon) || efTest (HIGH##_mon)) {			\
-    center = (pos_bg - pos_ag) / 2;					\
-    gap = pos_bg + pos_ag;						\
-  } else {								\
-    pos_ag = gap / 2 - center;						\
-    pos_bg = gap / 2 + center;						\
+  if (LOW != LOW##_set || HIGH != HIGH##_set				\
+  ||  CENTER != CENTER##_set || GAP != GAP##_set) {			\
+    pos_ag = LOW;     pos_bg = HIGH;					\
+    center = CENTER;  gap = GAP;					\
+    if (LOW != LOW##_set || HIGH != HIGH##_set) {			\
+      if (center == CENTER##_set) center = (pos_bg - pos_ag) / 2;	\
+      if (gap == GAP##_set) gap = pos_bg + pos_ag;			\
+    }									\
+    if (CENTER != CENTER##_set || GAP != GAP##_set) {			\
+      pos_ag = gap / 2 - center;					\
+      pos_bg = gap / 2 + center;					\
+    }									\
+    if (AXIS##_state == TARGET_LOST) {					\
+      refused = ERROR_COMM_ERROR;					\
+      PVPUTSTR (errMsg, NAME " origin or limits not read");		\
+    } else if (LIMIT_TEST (LOW##_lo, pos_ag, LOW##_hi)			\
+           &&  LIMIT_TEST (HIGH##_lo, pos_bg, HIGH##_hi)		\
+           &&  LIMIT_TEST (CENTER##_lo, center, CENTER##_hi)		\
+           &&  LIMIT_TEST (GAP##_lo, gap, GAP##_hi)) {			\
+      ENTER (AXIS, TARGET_ASKED, LOW, HIGH, CENTER, GAP);		\
+    } else {								\
+      refused = ERROR_SOFT_LIMITS;					\
+      PVPUTSTR (errMsg, NAME " soft limits exceeded");			\
+    }									\
+    PVPUT (error, refused);						\
+    if (!refused) PVPUTSTR (errMsg, "no error");			\
   }									\
-  if (AXIS##_state == TARGET_LOST) {					\
-    refused = ERROR_COMM_ERROR;					\
-    PVPUTSTR (errMsg, NAME " origin or limits not read");		\
-  } else if (LIMIT_TEST (LOW##_lo, pos_ag, LOW##_hi)			\
-         &&  LIMIT_TEST (HIGH##_lo, pos_bg, HIGH##_hi)		\
-         &&  LIMIT_TEST (CENTER##_lo, center, CENTER##_hi)		\
-         &&  LIMIT_TEST (GAP##_lo, gap, GAP##_hi)) {			\
-    ENTER (AXIS, TARGET_ASKED, LOW, HIGH, CENTER, GAP);		\
-  } else {								\
-    refused = ERROR_SOFT_LIMITS;					\
-    PVPUTSTR (errMsg, NAME " soft limits exceeded");			\
-  }									\
-  PVPUT (error, refused);						\
-  if (!refused) PVPUTSTR (errMsg, "no error");				\
   SHOW_ALL (LOW, HIGH, CENTER, GAP);					\
 }
 
@@ -928,19 +935,6 @@ ss xiahsc {
 
 /*  */
   state premove { 
-    /*
-     * ignore any monitors which do not cause a movement
-     */
-    when (efTest (l_mon) && (l == l_old)) { efClear (l_mon); } state idle
-    when (efTest (r_mon) && (r == r_old)) { efClear (r_mon); } state idle
-    when (efTest (t_mon) && (t == t_old)) { efClear (t_mon); } state idle
-    when (efTest (b_mon) && (b == b_old)) { efClear (b_mon); } state idle
-    when (efTest (h0_mon) && (h0 == h0_old)) { efClear (h0_mon); } state idle
-    when (efTest (v0_mon) && (v0 == v0_old)) { efClear (v0_mon); } state idle
-    when (efTest (width_mon) && (width == width_old)) { 
-       efClear (width_mon); } state idle
-    when (efTest (height_mon) && (height == height_old)) { 
-       efClear (height_mon); } state idle
     when () { 
       refused = NO_ERROR;
       if (ASKED (l, r, h0, width) && h_state != TARGET_STALE)

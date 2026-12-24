@@ -220,11 +220,13 @@ PV(short,  vOrient, "{P}{HSC}vOrient", EvFlag);
 PV(short,  hBusy,         "{P}{HSC}hBusy",          NoMon);
 PV(short,  h_Busy,        "{P}{HSC}h_Busy",         Monitor);
 PV(short,  h_BusyOff,     "{P}{HSC}h_BusyOff.PROC", NoMon);
+PV(short,  h_BusyOn,      "{P}{HSC}h_BusyOn.PROC",  NoMon);
 PV(short,  h_BusyDisable, "{P}{HSC}h_BusyDisable",  NoMon);
 
 PV(short,  vBusy,         "{P}{HSC}vBusy",          NoMon);
 PV(short,  v_Busy,        "{P}{HSC}v_Busy",         Monitor);
 PV(short,  v_BusyOff,     "{P}{HSC}v_BusyOff.PROC", NoMon);
+PV(short,  v_BusyOn,      "{P}{HSC}v_BusyOn.PROC",  NoMon);
 PV(short,  v_BusyDisable, "{P}{HSC}v_BusyDisable",  NoMon);
 
 PV(short,  stop,      "{P}{HSC}stop",   EvFlag);
@@ -641,7 +643,8 @@ string  hsc_response;
     SHOW(GAP);                          \
 }
 /* The one place that changes the state of an axis' targets. READ takes them
-** from what was read, ASKED from pos_ag, pos_bg, center and gap. */
+** from what was read, ASKED from pos_ag, pos_bg, center and gap. The axis is
+** busy from ASKED until a position is READ or it is LOST. */
 #define ENTER(AXIS,STATE,LOW,HIGH,CENTER,GAP)                               \
 {                                                                           \
     was = AXIS##_state;                                                     \
@@ -660,6 +663,10 @@ string  hsc_response;
         HIGH##_set = pos_bg;                                                \
         CENTER##_set = center;                                              \
         GAP##_set = gap;                                                    \
+        /* The move before may have ended after this put raised it.         \
+        ** Not SYNC: that waits for the busy record to go off. */           \
+        AXIS##_BusyOn = 1;                                                  \
+        pvPut(AXIS##_BusyOn);                                               \
     }                                                                       \
     if (AXIS##_state == TARGET_LOST                                         \
     || (AXIS##_state == TARGET_READ && was != TARGET_READ))                 \
@@ -690,44 +697,50 @@ string  hsc_response;
     && (AXIS##_state != TARGET_SENT || arrived))            \
         ENTER(AXIS,TARGET_READ,LOW,HIGH,CENTER,GAP);        \
 }
-/* Take the puts of an axis: all four targets change, or none does. */
+/* Take the puts of an axis: all four targets change, or none does. A put of
+** the target in force asks for nothing. */
 #define TAKE_ORDER(AXIS,LOW,HIGH,CENTER,GAP,NAME)                           \
 {                                                                           \
-    pos_ag = LOW;                                                           \
-    pos_bg = HIGH;                                                          \
-    center = CENTER;                                                        \
-    gap = GAP;                                                              \
-    if (efTest(LOW##_event_mon) || efTest(HIGH##_event_mon))                \
+    if (LOW != LOW##_set || HIGH != HIGH##_set                              \
+    ||  CENTER != CENTER##_set || GAP != GAP##_set)                         \
     {                                                                       \
-        center = (pos_bg - pos_ag) / 2;                                     \
-        gap = pos_bg + pos_ag;                                              \
+        pos_ag = LOW;                                                       \
+        pos_bg = HIGH;                                                      \
+        center = CENTER;                                                    \
+        gap = GAP;                                                          \
+        if (LOW != LOW##_set || HIGH != HIGH##_set)                         \
+        {                                                                   \
+            if (center == CENTER##_set) center = (pos_bg - pos_ag) / 2;     \
+            if (gap == GAP##_set) gap = pos_bg + pos_ag;                    \
+        }                                                                   \
+        if (CENTER != CENTER##_set || GAP != GAP##_set)                     \
+        {                                                                   \
+            pos_ag = gap / 2 - center;                                      \
+            pos_bg = gap / 2 + center;                                      \
+        }                                                                   \
+        if (AXIS##_state == TARGET_LOST)                                    \
+        {                                                                   \
+            refused = ERROR_COMM_ERROR;                                     \
+            PVPUTSTR(errMsg, NAME " origin or limits not read");            \
+        }                                                                   \
+        else if (LIMIT_TEST(LOW##_lo, pos_ag, LOW##_hi)                     \
+             &&  LIMIT_TEST(HIGH##_lo, pos_bg, HIGH##_hi)                   \
+             &&  LIMIT_TEST(CENTER##_lo, center, CENTER##_hi)               \
+             &&  LIMIT_TEST(GAP##_lo, gap, GAP##_hi))                       \
+        {                                                                   \
+            ENTER(AXIS,TARGET_ASKED,LOW,HIGH,CENTER,GAP);                   \
+        }                                                                   \
+        else                                                                \
+        {                                                                   \
+            refused = ERROR_SOFT_LIMITS;                                    \
+            PVPUTSTR(errMsg, NAME " soft limits exceeded");                 \
+        }                                                                   \
+        if (refused) { PVPUT(error, refused); } else { REST_ERROR(); }      \
     }                                                                       \
-    else                                                                    \
-    {                                                                       \
-        pos_ag = gap / 2 - center;                                          \
-        pos_bg = gap / 2 + center;                                          \
-    }                                                                       \
-    if (AXIS##_state == TARGET_LOST)                                        \
-    {                                                                       \
-        refused = ERROR_COMM_ERROR;                                         \
-        PVPUTSTR(errMsg, NAME " origin or limits not read");                \
-    }                                                                       \
-    else if (LIMIT_TEST(LOW##_lo, pos_ag, LOW##_hi)                         \
-         &&  LIMIT_TEST(HIGH##_lo, pos_bg, HIGH##_hi)                       \
-         &&  LIMIT_TEST(CENTER##_lo, center, CENTER##_hi)                   \
-         &&  LIMIT_TEST(GAP##_lo, gap, GAP##_hi))                           \
-    {                                                                       \
-        ENTER(AXIS,TARGET_ASKED,LOW,HIGH,CENTER,GAP);                       \
-    }                                                                       \
-    else                                                                    \
-    {                                                                       \
-        refused = ERROR_SOFT_LIMITS;                                        \
-        PVPUTSTR(errMsg, NAME " soft limits exceeded");                     \
-    }                                                                       \
-    if (refused) { PVPUT(error, refused); } else { REST_ERROR(); }          \
     DROP_ALL(LOW,HIGH,CENTER,GAP);                                          \
     SHOW_ALL(LOW,HIGH,CENTER,GAP);                                          \
-    if (AXIS##_state != TARGET_ASKED) PVPUT(AXIS##_BusyOff, 0);             \
+    if (AXIS##_state != TARGET_ASKED && AXIS##_state != TARGET_SENT)        \
+        PVPUT(AXIS##_BusyOff, 0);                                           \
 }
 /* send pos_ag and pos_bg in raw (motor) coordinates, unless a stop came */
 #define SEND_MOVE(AXIS,ID,ORIGIN,LOW,HIGH,CENTER,GAP)   \
@@ -1041,7 +1054,7 @@ ss xiahsc {
     /*
      * send a MOVE command to HSC
      */
-    when (h_state == TARGET_ASKED) {
+    when (h_state == TARGET_ASKED && ainp_fifo_read == ainp_fifo_write) {
       if (hBusy) { 		/* allow an active move to be interrupted */
         DEBUG_PRINT(2,"H target asked and hBusy");
         WRITE_HSC (TMOD_WRITE, hID, HSC1_KILL_MOVEMENT);
@@ -1057,6 +1070,7 @@ ss xiahsc {
       while (!s_sevr) {		/* read until no more input data */
         READ_HSC();		/* process generic serial port */
         /* discard possibly outdated messages involving hID */
+        id[0] = 0;
         sscanf(s_ainp, "%%%s", id);
         if (!strcmp(id, hID)) {
           DEBUG_PRINT2(2,"discarding hID message '%s' id='%s'\n", s_tinp, id);
@@ -1067,7 +1081,7 @@ ss xiahsc {
       SEND_MOVE(h, hID, hOrigin, l, r, h0, width);
     } state idle
 
-    when (v_state == TARGET_ASKED) {
+    when (v_state == TARGET_ASKED && ainp_fifo_read == ainp_fifo_write) {
       if (vBusy) {  		/* allow an active move to be interrupted */
         WRITE_HSC (TMOD_WRITE, vID, HSC1_KILL_MOVEMENT);
         epicsThreadSleep(.5);		/* wait for it to happen */
@@ -1082,6 +1096,7 @@ ss xiahsc {
       while (!s_sevr) {		/* read until no more input data */
         READ_HSC();		/* process generic serial port */
         /* discard possibly outdated messages involving vID */
+        id[0] = 0;
         sscanf(s_ainp, "%%%s", id);
         if (!strcmp(id, vID)) {
           DEBUG_PRINT2(2,"discarding vID message '%s' id='%s'\n", s_tinp, id);
@@ -1178,49 +1193,6 @@ ss xiahsc {
  /* 
  */
   state premove { 
-    /*
-     * ignore any non-movement monitors
-     */
-    when (efTest (l_event_mon) && (l == l_old)) {
-      efClear (l_event_mon);
-      PVPUT(h_BusyOff, 0);
-      DEBUG_PRINT(2, "l==l_old: ->h_BusyOff");
-    } state idle
-    when (efTest (r_event_mon) && (r == r_old)) {
-      efClear (r_event_mon);
-      PVPUT(h_BusyOff, 0);
-      DEBUG_PRINT(2, "r==r_old: ->h_BusyOff");
-    } state idle
-    when (efTest (t_event_mon) && (t == t_old)) {
-      efClear (t_event_mon);
-      PVPUT(v_BusyOff, 0);
-      DEBUG_PRINT(2, "t==t_old: ->v_BusyOff");
-    } state idle
-    when (efTest (b_event_mon) && (b == b_old)) {
-      efClear (b_event_mon);
-      PVPUT(v_BusyOff, 0);
-      DEBUG_PRINT(2, "b==b_old: ->v_BusyOff");
-    } state idle
-    when (efTest (h0_event_mon) && (h0 == h0_old)) {
-      efClear (h0_event_mon);
-      PVPUT(h_BusyOff, 0);
-      DEBUG_PRINT(2, "h0==h0_old: ->h_BusyOff");
-    } state idle
-    when (efTest (v0_event_mon) && (v0 == v0_old)) {
-      efClear (v0_event_mon);
-      PVPUT(v_BusyOff, 0);
-      DEBUG_PRINT(2, "v0==v0_old: ->v_BusyOff");
-    } state idle
-    when (efTest (width_event_mon) && (width == width_old)) {
-      efClear (width_event_mon);
-      PVPUT(h_BusyOff, 0);
-      DEBUG_PRINT(2, "width==width_old: ->h_BusyOff");
-    } state idle
-    when (efTest (height_event_mon) && (height == height_old)) {
-      efClear (height_event_mon);
-      PVPUT(v_BusyOff, 0);
-      DEBUG_PRINT(2, "height==height_old: ->v_BusyOff");
-    } state idle
     when () { 
       refused = NO_ERROR;
       if (ASKED(l, r, h0, width) && h_state != TARGET_STALE)

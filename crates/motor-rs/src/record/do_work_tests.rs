@@ -1796,7 +1796,11 @@ fn nothing_moves_after_a_stop_until_the_next_put() {
                     }
                     at
                 } else if moves {
-                    let shown = axis.target();
+                    let shown = if axis.rec.stat.movn != 0 {
+                        axis.target()
+                    } else {
+                        [at; 4]
+                    };
                     assert_eq!(axis.pass(), [Stop], "{what}");
                     assert_eq!(axis.moving(at + 0.2), [], "{what}");
                     assert_eq!((axis.target(), axis.rec.stat.dmov), (shown, 0), "{what}");
@@ -1876,6 +1880,180 @@ fn a_put_while_a_stop_slows_the_axis_down_is_dropped() {
             assert_eq!(axis.pass(), [Move(1.0)], "{case}");
         }
     }
+}
+
+#[test]
+fn a_put_behind_a_home_that_a_stop_holds_back_is_dropped() {
+    for (by, value) in [("STOP", 1), ("SPMG", STOP)] {
+        for (field, put, _) in after_a_stop() {
+            let case = format!("{by} {field} {put:?}");
+            let mut axis = Axis::to_five();
+            axis.set(by, value);
+            assert_eq!(axis.pass(), [Stop], "{case}");
+            axis.set("SPMG", GO);
+            assert_eq!(axis.pass(), [], "{case}");
+            axis.set("HOMF", 1);
+            assert_eq!(axis.pass(), [Stop], "{case}");
+            axis.put(field, put);
+            assert_eq!(axis.pass(), [], "{case}");
+            assert_eq!(axis.stopped(2.5), [Home], "{case}");
+            assert_eq!(axis.stopped(0.0), [], "{case}");
+            assert_eq!((axis.target(), axis.rec.stat.dmov), ([0.0; 4], 1), "{case}");
+        }
+    }
+}
+
+/// Sent to 5 and stopped there and then: MOVN is still 0.
+fn stopped_before_the_first_status(by: &str, value: i16) -> Axis {
+    let mut axis = Axis::new();
+    axis.write("TWV", 2.0);
+    axis.write("VAL", 5.0);
+    assert_eq!(axis.pass(), [Move(5.0)]);
+    axis.set(by, value);
+    assert_eq!(axis.pass(), [Stop]);
+    assert_eq!((axis.target(), axis.rec.stat.dmov), ([0.0; 4], 0));
+    axis
+}
+
+/// What is put after a stop at 0, and the target it gives.
+fn after_a_stop() -> [(&'static str, EpicsValue, f64); 8] {
+    [
+        ("VAL", EpicsValue::Double(5.0), 5.0),
+        ("VAL", EpicsValue::Double(3.0), 3.0),
+        ("DVAL", EpicsValue::Double(5.0), 5.0),
+        ("RVAL", EpicsValue::Long(500), 5.0),
+        ("RLV", EpicsValue::Double(1.0), 1.0),
+        ("RLV", EpicsValue::Double(5.0), 5.0),
+        ("TWF", EpicsValue::Short(1), 2.0),
+        ("TWR", EpicsValue::Short(1), -2.0),
+    ]
+}
+
+/// Where MOVN is 0 C takes the readback at the STOP (motorRecord.cc:1896), and
+/// its `pp` drops nothing at the end of it.
+#[test]
+fn a_put_after_a_stop_before_the_first_status_is_an_order_of_its_own() {
+    for retries in [0, 10] {
+        for moves in [false, true] {
+            for (field, put, to) in after_a_stop() {
+                let case = format!("{field} {put:?}, RTRY {retries}, moves: {moves}");
+                let mut axis = stopped_before_the_first_status("STOP", 1);
+                axis.set("RTRY", retries);
+                axis.put(field, put);
+                assert_eq!(axis.pass(), [], "{case}");
+                if moves {
+                    assert_eq!(axis.moving(0.3), [], "{case}");
+                }
+                assert_eq!(axis.stopped(0.4), [Move(to)], "{case}");
+                assert_eq!((axis.target(), axis.rec.stat.dmov), ([to; 4], 0), "{case}");
+                assert_eq!(axis.moving(1.0), [], "{case}");
+                assert_eq!(axis.stopped(to), [], "{case}");
+                assert_eq!((axis.target(), axis.rec.stat.dmov), ([to; 4], 1), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_put_after_spmg_stop_and_go_before_the_first_status_is_gone_to() {
+    for (field, put, to) in after_a_stop() {
+        let case = format!("{field} {put:?}");
+        let mut axis = stopped_before_the_first_status("SPMG", STOP);
+        axis.set("SPMG", GO);
+        assert_eq!(axis.pass(), [], "{case}");
+        axis.put(field, put);
+        let mut sent = axis.pass();
+        sent.extend(axis.stopped(0.4));
+        assert_eq!(sent, [Move(to)], "{case}");
+        assert_eq!((axis.target(), axis.rec.stat.dmov), ([to; 4], 0), "{case}");
+        assert_eq!(axis.stopped(to), [], "{case}");
+        assert_eq!((axis.target(), axis.rec.stat.dmov), ([to; 4], 1), "{case}");
+    }
+}
+
+#[test]
+fn a_put_during_a_home_put_after_a_stop_counts_from_the_place_of_the_stop() {
+    for (by, value) in [("STOP", 1), ("SPMG", STOP)] {
+        for button in ["HOMF", "HOMR"] {
+            for (field, put, to) in after_a_stop() {
+                let case = format!("{by}, {button}, {field} {put:?}");
+                let mut axis = stopped_before_the_first_status(by, value);
+                axis.set("SPMG", GO);
+                axis.pass();
+                axis.set(button, 1);
+                assert_eq!(axis.pass(), [Home], "{case}");
+                axis.put(field, put);
+                assert_eq!(axis.pass(), [], "{case}");
+                assert_eq!(axis.moving(-0.5), [], "{case}");
+                assert_eq!(axis.stopped(0.0), [Move(to)], "{case}");
+                assert_eq!(axis.stopped(to), [], "{case}");
+                assert_eq!((axis.target(), axis.rec.stat.dmov), ([to; 4], 1), "{case}");
+            }
+        }
+    }
+}
+
+/// The readback of the STOP is not yet the place where the axis rests.
+#[test]
+fn a_stop_before_the_first_status_ends_where_the_axis_rests() {
+    for (by, value) in [("STOP", 1), ("SPMG", STOP)] {
+        for moves in [false, true] {
+            for delay in [0.0, 1.0] {
+                let case = format!("{by}, moves: {moves}, DLY {delay}");
+                let mut axis = stopped_before_the_first_status(by, value);
+                axis.write("DLY", delay);
+                if moves {
+                    assert_eq!(axis.moving(0.6), [], "{case}");
+                    assert_eq!((axis.target(), axis.rec.stat.dmov), ([0.0; 4], 0), "{case}");
+                }
+                assert_eq!(axis.stopped(1.0), [], "{case}");
+                if delay != 0.0 {
+                    assert_eq!(axis.rec.stat.dmov, 0, "{case}");
+                    assert_eq!(delay_over(&mut axis, 1.0), [], "{case}");
+                }
+                let rests = |axis: &Axis| {
+                    assert_eq!(axis.target(), [1.0; 4], "{case}");
+                    let stat = &axis.rec.stat;
+                    assert_eq!((stat.dmov, axis.rec.retry.miss), (1, 0), "{case}");
+                    assert!(stat.mip.is_empty(), "{case}");
+                };
+                rests(&axis);
+                axis.set("SPMG", GO);
+                assert_eq!(axis.pass(), [], "{case}");
+                assert_eq!(axis.stopped(1.0), [], "{case}");
+                rests(&axis);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_second_stop_drops_the_put_after_the_first() {
+    for moves in [false, true] {
+        for (field, put, _) in after_a_stop() {
+            let case = format!("{field} {put:?}, moves: {moves}");
+            let mut axis = stopped_before_the_first_status("STOP", 1);
+            axis.put(field, put);
+            assert_eq!(axis.pass(), [], "{case}");
+            if moves {
+                assert_eq!(axis.moving(0.3), [], "{case}");
+            }
+            axis.set("STOP", 1);
+            assert_eq!(axis.pass(), [Stop], "{case}");
+            assert_eq!(axis.stopped(0.4), [], "{case}");
+            assert_eq!((axis.target(), axis.rec.stat.dmov), ([0.4; 4], 1), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_put_refused_after_a_stop_before_the_first_status_leaves_the_place() {
+    let mut axis = stopped_before_the_first_status("STOP", 1);
+    axis.put("VAL", EpicsValue::Double(200.0));
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.moving(0.3), []);
+    assert_eq!(axis.stopped(0.4), []);
+    assert_eq!((axis.target(), axis.rec.stat.dmov), ([0.4; 4], 1));
 }
 
 /// C takes the readback of before (4431-4456). The position is not known until

@@ -381,7 +381,7 @@ impl MotorRecord {
     pub(crate) fn sync_target_position(&mut self) {
         self.refresh_readback();
         self.take_place();
-        if self.at_rest() && self.internal.sent.phase == Phase::Owed {
+        if self.stat.movn == 0 && self.readback_fails() {
             epics_base_rs::stdout_println!(
                 "{}: syncTargetPosition: error reading RDBL link.",
                 self.trace.record()

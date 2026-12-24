@@ -398,6 +398,9 @@ impl MotorRecord {
         // C's DIFF does not know a newer target put on this very pass yet.
         let known = self.pos.dval;
         let newer = self.newer_target_admitted();
+        if !newer {
+            self.settle_place();
+        }
         let target = if newer { known } else { self.pos.dval };
         let diff = (target - self.pos.drbv).abs();
 

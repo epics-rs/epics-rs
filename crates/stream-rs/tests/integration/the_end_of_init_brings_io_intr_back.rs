@@ -28,10 +28,10 @@ const INIT: &str = "p { @init { out \"I\"; } in \"%5c\"; }";
 const LASTS: &str = "p { @init { out \"I\"; event(4); out \"J\"; } in \"%5c\"; }";
 /// A report's sign that `event(4)` waits. `AcceptEvent` alone shows during
 /// the output before it, which discards the events that came before.
-const WAITS: &str = "active command=event ";
+pub(super) const WAITS: &str = "active command=event ";
 
 /// `callback` made on a driver's thread.
-fn driver(ioc: &Ioc, callback: impl FnOnce(&PortHandle) + Send + 'static) {
+pub(super) fn driver(ioc: &Ioc, callback: impl FnOnce(&PortHandle) + Send + 'static) {
     let (done, returned) = channel();
     let port = ioc.port.clone();
     std::thread::spawn(move || {
@@ -50,7 +50,7 @@ fn input(port: &PortHandle, text: &str) {
     });
 }
 
-fn event(port: &PortHandle) {
+pub(super) fn event(port: &PortHandle) {
     port.interrupts().notify(InterruptValue {
         reason: -1i32 as usize,
         value: ParamValue::Int32(4),
@@ -92,7 +92,7 @@ async fn takes_input(ioc: &Ioc) {
     }
 }
 
-fn wrote(ioc: &Ioc, lines: &[&str]) {
+pub(super) fn wrote(ioc: &Ioc, lines: &[&str]) {
     wait_until("the handler's output", || {
         ioc.writes.lock().unwrap().len() >= lines.len()
     });

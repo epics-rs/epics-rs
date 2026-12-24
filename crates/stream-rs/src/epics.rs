@@ -1750,6 +1750,12 @@ impl StreamCoreHooks for StreamHooks {
             core.name(),
             result.to_str()
         ));
+        if self.turn.get() != Turn::Running {
+            // An abort after the run's end, which has asked for the
+            // record's cycle: C asks again and sends the output twice.
+            self.turn.set(Turn::None);
+            return;
+        }
         let run = self.run.get();
         let pact = run == Run::Active;
         let (io_intr, proc_field, tpro) = self
@@ -3309,6 +3315,7 @@ mod tests {
     fn finish_init(stream: &Stream) {
         let core = stream.lock.lock();
         core.flags.set(core.flags.get() | INIT_RUN);
+        core.hooks.protocol_start_hook(&core);
         core.hooks
             .protocol_finish_hook(&core, ProtocolResult::Success);
     }

@@ -11,9 +11,11 @@
 //! in-process channel, as C's `dbServiceIOInit` gives saveData's
 //! `ca_context_create`; any other goes to the network.
 
+use std::cmp::Reverse;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -213,15 +215,21 @@ enum Dest {
     Dxds(usize, usize),
 }
 
+/// `MSG_SCAN_DATA`.
+#[derive(Clone, Copy)]
+struct Data {
+    scan: usize,
+    stamp: WallTime,
+    val: i16,
+    /// How often the record had been lost when it told this.
+    breaks: usize,
+}
+
 /// One `epicsMessageQueue` message.
 enum Msg {
-    Data {
-        scan: usize,
-        stamp: WallTime,
-        val: i16,
-        /// The first value after a reconnect.
-        resumed: bool,
-    },
+    Data(Data),
+    /// The starts (0) and ends (1) yet to be taken of what it told.
+    Steps(Data, &'static [i16]),
     Npts {
         scan: usize,
         val: i32,
@@ -280,7 +288,8 @@ impl Msg {
     /// The scan whose record a monitor of its own sent this from.
     fn scan(&self) -> Option<usize> {
         match *self {
-            Msg::Data { scan, .. }
+            Msg::Data(Data { scan, .. })
+            | Msg::Steps(Data { scan, .. }, _)
             | Msg::Npts { scan, .. }
             | Msg::Cpt { scan, .. }
             | Msg::Pxnv { scan, .. }
@@ -520,6 +529,12 @@ struct ScanChans {
     unsettled: Arc<AtomicBool>,
     /// The record was away since its settings were read.
     stale: bool,
+    /// How often the record was lost.
+    breaks: Arc<AtomicUsize>,
+    /// The `breaks` of the last `.DATA` worked out.
+    told: usize,
+    /// The break after which its `.DATA` was waited for in vain.
+    given_up: usize,
     /// The stamp that came with the last `.DATA`.
     run: WallTime,
     subs: Vec<Monitor>,
@@ -561,6 +576,9 @@ impl ScanChans {
             data_conn: None,
             unsettled: Arc::default(),
             stale: false,
+            breaks: Arc::default(),
+            told: 0,
+            given_up: 0,
             run: WallTime::UNIX_EPOCH,
             subs: Vec::new(),
         }
@@ -633,6 +651,9 @@ impl Env for Io<'_> {
 
 struct Task {
     ca: Ca,
+    rx: mpsc::Receiver<Msg>,
+    /// The messages off `rx`, in their order.
+    ahead: VecDeque<Msg>,
     req_file: PvString,
     req_macros: PvString,
     scans: Vec<Scan>,
@@ -668,9 +689,11 @@ struct Task {
 }
 
 impl Task {
-    fn new(ca: Ca, req_file: PvString, req_macros: PvString) -> Task {
+    fn new(ca: Ca, rx: mpsc::Receiver<Msg>, req_file: PvString, req_macros: PvString) -> Task {
         Task {
             ca,
+            rx,
+            ahead: VecDeque::new(),
             req_file,
             req_macros,
             scans: Vec::new(),
@@ -799,12 +822,12 @@ fn save_data_task(
     ca: Ca,
     req_file: PvString,
     req_macros: PvString,
-    mut rx: mpsc::Receiver<Msg>,
+    rx: mpsc::Receiver<Msg>,
     done: std::sync::mpsc::Sender<()>,
 ) {
     debug!(1, "Task saveDataTask running...\n");
     CPT_WAIT_TIME.store(0.1f64.to_bits(), Ordering::Relaxed);
-    let mut task = Task::new(ca, req_file, req_macros);
+    let mut task = Task::new(ca, rx, req_file, req_macros);
     if task.init().is_err() {
         epics_base_rs::stdout_println!("saveData: Unable to configure saveDataTask");
         let _ = done.send(());
@@ -812,8 +835,8 @@ fn save_data_task(
     }
     debug!(1, "saveDataTask waiting for messages\n");
     let _ = done.send(());
-    while let Some(msg) = rx.blocking_recv() {
-        task.dispatch(msg);
+    while let Some(msg) = task.rx.blocking_recv() {
+        task.take(msg);
     }
     debug!(
         1,
@@ -1492,14 +1515,14 @@ impl Task {
         };
         let short = |s: &Snapshot| s.value.to_f64().unwrap_or(0.0) as i16;
         if pass == 0 {
-            let lost = Arc::new(AtomicBool::new(false));
+            let breaks = c.breaks.clone();
             if let Some(ch) = &c.data {
-                let (lost, unsettled) = (lost.clone(), c.unsettled.clone());
+                let (breaks, unsettled) = (breaks.clone(), c.unsettled.clone());
                 let sub = ch.subscribe_connection(Box::new(move |state| {
-                    unsettled.store(true, Ordering::Relaxed);
                     if state == Connection::Disconnected {
-                        lost.store(true, Ordering::Relaxed);
+                        breaks.fetch_add(1, Ordering::Relaxed);
                     }
+                    unsettled.store(true, Ordering::Relaxed);
                 }));
                 c.data_conn = sub.ok();
             }
@@ -1508,12 +1531,12 @@ impl Task {
                 DBR_TIME_SHORT,
                 Box::new(move |s| {
                     Some((
-                        Msg::Data {
+                        Msg::Data(Data {
                             scan,
                             stamp: s.timestamp,
                             val: short(&s),
-                            resumed: lost.swap(false, Ordering::Relaxed),
-                        },
+                            breaks: breaks.load(Ordering::Relaxed),
+                        }),
                         true,
                     ))
                 }),
@@ -1716,34 +1739,28 @@ impl Task {
         }
     }
 
+    fn take(&mut self, msg: Msg) {
+        self.ahead.push_back(msg);
+        while let Some(msg) = self.ahead.pop_front() {
+            self.dispatch(msg);
+        }
+    }
+
     fn dispatch(&mut self, msg: Msg) {
         if msg.scan().is_some_and(|scan| !self.settled(scan)) {
             return;
         }
         match msg {
-            Msg::Data {
-                scan,
-                stamp,
-                val,
-                resumed,
-            } => {
-                debug!(2, "saveDataTask: MSG_SCAN_DATA, val={val}\n");
-                let steps = self.data_steps(scan, stamp, val, resumed);
-                for &step in steps {
-                    if step == 0 && !self.refresh(scan) {
-                        return;
-                    }
-                    self.chans[scan].run = stamp;
-                    self.data_monitor(scan, step);
-                    self.proc_scan_data(scan, stamp, step);
-                    if step == 1 {
-                        self.hand_shake_done(scan);
-                    }
-                }
-                if val == 1 && steps.is_empty() {
-                    self.hand_shake_done(scan);
-                }
+            Msg::Data(d) | Msg::Steps(d, _) if self.is_old(&d) => {}
+            Msg::Data(_) | Msg::Steps(..) if self.misses_a_record() => {
+                self.ahead.push_front(msg);
+                self.hear_the_lost();
             }
+            Msg::Data(d) => {
+                self.ahead.push_front(msg);
+                self.work_out(0, d);
+            }
+            Msg::Steps(d, steps) => _ = self.tell(d, steps),
             Msg::Npts { scan, val } => {
                 debug!(2, "saveDataTask: MSG_SCAN_NPTS, val={val}\n");
                 self.scans[scan].next_npts = i64::from(val);
@@ -1832,15 +1849,139 @@ impl Task {
         true
     }
 
+    /// Whether `d` is from before a break: the record tells anew where it is.
+    fn is_old(&self, d: &Data) -> bool {
+        d.breaks < self.chans[d.scan].breaks.load(Ordering::Relaxed)
+    }
+
+    /// Whether a record is still to tell where it is after a break.
+    fn misses_a_record(&self) -> bool {
+        let owes = |c: &ScanChans| c.breaks.load(Ordering::Relaxed) > c.told.max(c.given_up);
+        self.chans.iter().any(owes)
+    }
+
+    /// Wait for what each lost record tells first, and work it out where it
+    /// is in the queue. They return in any order, and what the break hid of one
+    /// scan may be inside another's run.
+    fn hear_the_lost(&mut self) {
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut at = 0;
+        while self.misses_a_record() {
+            if at == self.ahead.len() {
+                let left = until.saturating_duration_since(Instant::now());
+                let Ok(Some(msg)) = self.ca.run(timeout(left, self.rx.recv())) else {
+                    for c in &mut self.chans {
+                        c.given_up = c.breaks.load(Ordering::Relaxed);
+                    }
+                    return;
+                };
+                self.ahead.push_back(msg);
+            }
+            match self.ahead[at] {
+                Msg::Data(d) if d.breaks > self.chans[d.scan].told => self.work_out(at, d),
+                _ => at += 1,
+            }
+        }
+    }
+
+    /// Put what `d` tells of in its place `at` in the queue, or nothing when
+    /// its record is away. It stays when a channel is lost under this.
+    fn work_out(&mut self, at: usize, d: Data) {
+        debug!(2, "saveDataTask: MSG_SCAN_DATA, val={}\n", d.val);
+        if !self.settled(d.scan) {
+            self.ahead.remove(at);
+        } else if let Some(steps) = self.data_steps(d) {
+            self.ahead[at] = Msg::Steps(d, steps);
+        }
+    }
+
+    /// Take the starts and ends that `d` told of, unless a record is lost again:
+    /// `false`, with those left first in the queue. What a break hid of the
+    /// scans around `d`'s and inside it may be later in there.
+    fn tell(&mut self, d: Data, mut steps: &'static [i16]) -> bool {
+        if self.is_old(&d) {
+            return true;
+        }
+        if d.val == 1 && steps.is_empty() {
+            self.hand_shake_done(d.scan);
+        }
+        while let [step, ..] = steps {
+            let goes = match step {
+                0 => self.refresh(d.scan) && self.start_around(d.scan),
+                _ => self.tell_inside(d.scan),
+            };
+            if !goes {
+                self.ahead.push_front(Msg::Steps(d, steps));
+                return false;
+            }
+            steps = self.step(&d, steps);
+        }
+        true
+    }
+
+    /// Take the starts of the scans around `scan` that a break hid.
+    fn start_around(&mut self, scan: usize) -> bool {
+        let hidden = |msg: &Msg| match msg {
+            Msg::Steps(d, steps @ [0, ..]) => Some((*d, *steps)),
+            _ => None,
+        };
+        let mut starts: Vec<_> = self.ahead.iter().filter_map(hidden).collect();
+        starts.retain(|(d, _)| !self.is_old(d));
+        if !starts.iter().all(|(d, _)| self.refresh(d.scan)) {
+            return false;
+        }
+        starts.retain(|(d, _)| mda::chain(&self.scans, d.scan)[1..].contains(&scan));
+        starts.sort_by_key(|(d, _)| Reverse(mda::chain(&self.scans, d.scan).len()));
+        for (d, steps) in starts {
+            let rest = self.step(&d, steps);
+            for msg in &mut self.ahead {
+                match msg {
+                    Msg::Steps(o, steps) if o.scan == d.scan => *steps = rest,
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+
+    /// Take what a break hid of the scans inside `scan`.
+    fn tell_inside(&mut self, scan: usize) -> bool {
+        for inner in mda::chain(&self.scans, scan).split_off(1) {
+            let hidden = |msg: &Msg| matches!(msg, Msg::Steps(d, _) if d.scan == inner);
+            while let Some(at) = self.ahead.iter().position(hidden) {
+                if let Some(Msg::Steps(d, steps)) = self.ahead.remove(at)
+                    && !self.tell(d, steps)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Take the first of `steps`; the others.
+    fn step(&mut self, d: &Data, steps: &'static [i16]) -> &'static [i16] {
+        let (&step, rest) = steps.split_first().expect("a step is left");
+        // `d` has the stamp of its last run only
+        self.chans[d.scan].run = if rest.contains(&0) {
+            WallTime::UNIX_EPOCH
+        } else {
+            d.stamp
+        };
+        self.data_monitor(d.scan, step);
+        self.proc_scan_data(d.scan, d.stamp, step);
+        if step == 1 {
+            self.hand_shake_done(d.scan);
+        }
+        rest
+    }
+
     /// Give a start of `scan` the settings its record and those inside it hold
     /// now: after a break `.DATA` may tell of it before their monitors tell
     /// what changed. `false` when the record is lost again: it is told anew.
     fn refresh(&mut self, scan: usize) -> bool {
         let mut k = 0;
         while let Some(&s) = mda::chain(&self.scans, scan).get(k) {
-            if self.chans[s].unsettled.load(Ordering::Relaxed) {
-                self.ca.pend(&[self.chans[s].data.as_ref()], 5.0);
-            }
             if self.settled(s) && std::mem::take(&mut self.chans[s].stale) {
                 self.read_settings(s);
             }
@@ -1921,49 +2062,43 @@ impl Task {
         }
     }
 
-    /// The starts (0) and ends (1) of `scan` that `.DATA` at `val` tells of.
-    /// The record posts them in turn. After a reconnect, or for events the
-    /// server dropped, `val` is only the state it is in now: of the last run
-    /// told, which the stamp shows, as the record takes one at each start, or
-    /// of a later one. None when the record is lost again: `val` is told anew.
-    fn data_steps(
-        &mut self,
-        scan: usize,
-        stamp: WallTime,
-        val: i16,
-        resumed: bool,
-    ) -> &'static [i16] {
-        let last = self.scans[scan].data;
-        let run = self.chans[scan].run;
-        match (last, val) {
-            (0, 0) if resumed && run == stamp => {
-                if self.answer_lost(scan) && self.holds_a_run_before(scan, stamp) == Some(true) {
+    /// The starts (0) and ends (1) of its scan that `d` tells of. The record
+    /// posts them in turn. After a reconnect, or for events the server dropped,
+    /// `val` is only the state it is in now: of the last run told, which the
+    /// stamp shows, as the record takes one at each start, or of a later one.
+    /// `None` when the record is lost again: it tells anew.
+    fn data_steps(&mut self, d: Data) -> Option<&'static [i16]> {
+        let scan = d.scan;
+        let same = self.chans[scan].run == d.stamp;
+        let resumed = d.breaks > self.chans[scan].told;
+        let steps: &[i16] = match (self.scans[scan].data, d.val) {
+            (0, 0) if resumed && same => {
+                if self.answer_lost(scan) && self.holds_a_run_before(scan, d.stamp)? {
                     self.hand_shake_done(scan);
                 }
                 &[]
             }
-            _ if last == val && run == stamp => &[],
+            (last, val) if last == val && same => &[],
             (1, 1) => &[0, 1],
-            (0, 1) if resumed && run != stamp => &[0, 1],
+            (0, 1) if resumed && !same => &[0, 1],
             (_, 1) => &[1],
             (1, _) if !resumed => &[0],
-            _ => match self.holds_a_run_before(scan, stamp) {
-                None => &[],
-                Some(false) => &[0],
-                Some(true) if last == 1 && self.answer_lost(scan) => {
-                    match self.holds_what_was_saved(scan) {
-                        None => &[],
-                        Some(true) => {
-                            self.hand_shake_done(scan);
-                            &[0]
-                        }
-                        Some(false) => &[0, 1, 0],
+            (last, _) => match self.holds_a_run_before(scan, d.stamp)? {
+                false => &[0],
+                true if last == 1 && self.answer_lost(scan) => {
+                    if self.holds_what_was_saved(scan)? {
+                        self.hand_shake_done(scan);
+                        &[0]
+                    } else {
+                        &[0, 1, 0]
                     }
                 }
-                Some(true) if last == 1 => &[0, 1, 0],
-                Some(true) => &[1, 0],
+                true if last == 1 => &[0, 1, 0],
+                true => &[1, 0],
             },
-        }
+        };
+        self.chans[scan].told = d.breaks;
+        Some(steps)
     }
 
     /// Whether `scan`'s record, in the run it began at `stamp`, still has the
@@ -3382,14 +3517,16 @@ mod tests {
                 "record(ao, \"X\") {}\nrecord(ao, \"D\") {}\nrecord(stringin, \"N\") {}\n\
                  record(waveform, \"A\") { field(FTVL, \"FLOAT\") field(NELM, \"2\") }\n\
                  record(waveform, \"P\") { field(FTVL, \"DOUBLE\") field(NELM, \"2\") }\n\
-                 record(ai, \"PV\") { field(DESC, \"new\") field(EGU, \"mm\") }\n",
+                 record(ai, \"PV\") { field(DESC, \"new\") field(EGU, \"mm\") }\n\
+                 record(ao, \"D0\") {}\nrecord(ao, \"D1\") {}\nrecord(ao, \"D2\") {}\n\
+                 record(ao, \"H0\") {}\nrecord(ao, \"H1\") {}\nrecord(ao, \"H2\") {}\n",
                 &std::collections::HashMap::new(),
             )
             .unwrap()
             .build()
             .await
             .unwrap();
-        let (tx, _queue) = mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(64);
         let ca = Ca {
             ctx: db.ca_client(),
             bridge: BlockingBridge::capture(),
@@ -3398,7 +3535,7 @@ mod tests {
         let (done, ran) = oneshot::channel::<()>();
         let thread = std::thread::spawn(move || {
             let _done = done;
-            let mut t = Task::new(ca, PvString::new(), PvString::new());
+            let mut t = Task::new(ca, rx, PvString::new(), PvString::new());
             t.basename = "t_".into();
             for name in ["outer", "inner"] {
                 let mut s = Scan::new(name);
@@ -3433,13 +3570,35 @@ mod tests {
         }
 
         fn data(&mut self, scan: usize, val: i16) {
-            let (stamp, resumed) = (self.chans[scan].run, false);
-            self.dispatch(Msg::Data {
-                scan,
-                stamp,
-                val,
-                resumed,
-            });
+            self.told(scan, self.chans[scan].run, val, 0);
+        }
+
+        /// `scan`'s record tells `val`, lost `breaks` times since it told last:
+        /// for 2, the last of them as it is worked out and told anew.
+        fn told(&mut self, scan: usize, stamp: WallTime, val: i16, breaks: usize) {
+            self.tells(scan, stamp, val, breaks);
+            self.take_all();
+        }
+
+        fn tells(&mut self, scan: usize, stamp: WallTime, val: i16, breaks: usize) {
+            let lost = &self.chans[scan].breaks;
+            let now = lost.load(Ordering::Relaxed) + breaks.min(1);
+            lost.store(now, Ordering::Relaxed);
+            for breaks in now..now + breaks.max(1) {
+                let msg = Msg::Data(Data {
+                    scan,
+                    stamp,
+                    val,
+                    breaks,
+                });
+                assert!(self.ca.tx.try_send(msg).is_ok(), "the queue has room");
+            }
+        }
+
+        fn take_all(&mut self) {
+            while let Ok(msg) = self.rx.try_recv() {
+                self.take(msg);
+            }
         }
 
         /// The points and the end of `scan`, each of its values `v`.
@@ -3652,14 +3811,6 @@ mod tests {
                 t.ca.put(Some(&data), EpicsValue::Short(1));
                 t.ca.put(Some(&await_), EpicsValue::Short(1));
             };
-            let tell = |t: &mut Task, stamp, val, resumed| {
-                t.dispatch(Msg::Data {
-                    scan: 1,
-                    stamp,
-                    val,
-                    resumed,
-                })
-            };
             let mut plain = None;
             for case in 0..=10 {
                 let sub = dir.path().join(case.to_string());
@@ -3670,28 +3821,28 @@ mod tests {
                 if case == 1 {
                     // its record never ran before
                     t.scans[1].data = -1;
-                    tell(t, WallTime::UNIX_EPOCH, 0, false);
+                    t.told(1, WallTime::UNIX_EPOCH, 0, 0);
                 }
                 t.scans[1].det[0].dxcv = 1.0;
                 let first = begins(t);
                 if !(4..=7).contains(&case) {
-                    tell(t, first, 0, false);
+                    t.told(1, first, 0, 0);
                 }
                 let second = match case {
                     // told again as it runs, and as it is over
                     1 => {
-                        tell(t, first, 0, true);
+                        t.told(1, first, 0, 1);
                         ends(t, 1.0);
-                        tell(t, first, 1, true);
-                        tell(t, first, 1, true);
+                        t.told(1, first, 1, 1);
+                        t.told(1, first, 1, 1);
                         begins(t)
                     }
                     // told again, with its end on the way
                     2 => {
                         ends(t, 1.0);
-                        tell(t, first, 0, true);
+                        t.told(1, first, 0, 1);
                         assert!(awaits(t), "answered before its end came");
-                        tell(t, first, 1, false);
+                        t.told(1, first, 1, 0);
                         begins(t)
                     }
                     // its end was missed
@@ -3702,7 +3853,7 @@ mod tests {
                     // all of it was missed
                     4 | 5 => {
                         ends(t, 1.0);
-                        tell(t, first, 1, case == 4);
+                        t.told(1, first, 1, usize::from(case == 4));
                         begins(t)
                     }
                     6 => {
@@ -3712,24 +3863,24 @@ mod tests {
                     // its start came late, with its end on the way
                     7 => {
                         ends(t, 1.0);
-                        tell(t, first, 0, true);
+                        t.told(1, first, 0, 1);
                         assert!(awaits(t), "answered before its end came");
-                        tell(t, first, 1, false);
+                        t.told(1, first, 1, 0);
                         begins(t)
                     }
                     // it was given up
                     9 | 10 => begins(t),
                     _ => {
                         ends(t, 1.0);
-                        tell(t, first, 1, false);
+                        t.told(1, first, 1, 0);
                         begins(t)
                     }
                 };
                 if case == 10 {
                     ends(t, 2.0);
-                    tell(t, second, 1, true);
+                    t.told(1, second, 1, 1);
                 } else {
-                    tell(t, second, 0, case != 8);
+                    t.told(1, second, 0, usize::from(case != 8));
                     assert!(!awaits(t), "case {case}: the first run's end is answered");
                     t.finish(1, 2.0);
                 }
@@ -3753,6 +3904,193 @@ mod tests {
             }
         })
         .await;
+    }
+
+    /// The records of `t.scans`, each started by the points of the one before,
+    /// in two scans of the first. Before step `from` those of `lost` go away.
+    /// They return `hidden` steps later, or when none goes on unanswered, and
+    /// tell where they are in that order; the last `late` events of before may
+    /// be in the queue still. After `again` messages they are lost once more.
+    /// The files, and whether so many steps were hidden.
+    fn nested_scans_with_a_break(
+        t: &mut Task,
+        steps: &[(usize, i16)],
+        (from, late, hidden, again): (usize, usize, usize, Option<usize>),
+        lost: &[usize],
+    ) -> (std::collections::BTreeMap<String, Vec<u8>>, bool) {
+        let set = |t: &Task, ch: &Option<Chan>, v| t.ca.put(ch.as_ref(), EpicsValue::Short(v));
+        let get = |t: &Task, ch: &Option<Chan>| {
+            let got = t.ca.get(ch.as_ref().unwrap(), DBR_TIME_SHORT, 1, 1.0);
+            let got = got.expect("served here");
+            (got.value.to_f64().unwrap() as i16, got.timestamp)
+        };
+        let send = |t: &Task, scan: usize, stamp| {
+            let val = get(t, &t.chans[scan].data).0;
+            let breaks = t.chans[scan].breaks.load(Ordering::Relaxed);
+            let msg = Msg::Data(Data {
+                scan,
+                stamp,
+                val,
+                breaks,
+            });
+            assert!(t.ca.tx.try_send(msg).is_ok(), "the queue has room");
+        };
+        let dir = tempfile::tempdir().unwrap();
+        t.directory(dir.path());
+        t.scans[0].counter = 1;
+        let mut stamps: Vec<_> = t.chans.iter().map(|c| c.run).collect();
+        let mut times = Vec::new();
+        let (mut away, mut all) = (false, false);
+        for k in 0..=steps.len() {
+            if k == from {
+                for &s in lost {
+                    t.chans[s].breaks.fetch_add(1, Ordering::Relaxed);
+                }
+                away = true;
+            }
+            // a start waits for the answer to the end before it, and what is
+            // inside for the start
+            let waits = |t: &Task, s: usize| get(t, &t.chans[s].hand_shake).0 != 0;
+            let goes_on = |t: &Task| {
+                let step = steps.get(k);
+                step.filter(|&&(s, val)| !(0..s + val as usize).any(|s| waits(t, s)))
+            };
+            let returns = away && (k == from + hidden || goes_on(t).is_none());
+            if returns {
+                (away, all) = (false, k == from + hidden);
+                for &s in lost {
+                    send(t, s, stamps[s]);
+                }
+                if let Some(messages) = again {
+                    t.ahead.extend(std::iter::from_fn(|| t.rx.try_recv().ok()));
+                    for _ in 0..messages {
+                        if let Some(msg) = t.ahead.pop_front() {
+                            t.dispatch(msg);
+                        }
+                    }
+                    for &s in lost {
+                        t.chans[s].breaks.fetch_add(1, Ordering::Relaxed);
+                        send(t, s, stamps[s]);
+                    }
+                }
+            }
+            if returns || goes_on(t).is_none() {
+                t.take_all();
+            }
+            let Some(&(s, val)) = goes_on(t) else {
+                assert_eq!(k, steps.len(), "unanswered");
+                break;
+            };
+            set(t, &t.chans[s].data, val);
+            if val == 0 {
+                stamps[s] = get(t, &t.chans[s].data).1;
+                times.push(epics_time_to_strftime(STAMP_FORMAT, stamps[s]));
+            } else {
+                t.scans[s].det[0].dxda = Some(vec![k as f32; 2]);
+                set(t, &t.chans[s].hand_shake, 1);
+            }
+            if !away || !lost.contains(&s) {
+                send(t, s, stamps[s]);
+            }
+            if !away && !(k < from && k + late >= from) {
+                t.take_all();
+            }
+        }
+        let mut saved = files(dir.path());
+        for file in saved.values_mut() {
+            for time in &times {
+                for at in 0..file.len() - time.len() {
+                    if file[at..].starts_with(time.as_bytes()) {
+                        file[at..at + time.len()].fill(0);
+                    }
+                }
+            }
+        }
+        (saved, all)
+    }
+
+    /// Nested scans whose records are lost, before any step and for any number
+    /// of them, have the files of those whose are not, whatever order of `lost`
+    /// they return in.
+    async fn a_break_takes_no_scan_out_of_the_one_around_it(
+        levels: usize,
+        lost: &'static [&'static [usize]],
+        breaks: &'static [(usize, Option<usize>)],
+    ) {
+        fn nested(s: usize, levels: usize, inside: usize, steps: &mut Vec<(usize, i16)>) {
+            if s < levels {
+                for _ in 0..if s == 0 { 2 } else { inside } {
+                    steps.push((s, 0));
+                    nested(s + 1, levels, inside, steps);
+                    steps.push((s, 1));
+                }
+            }
+        }
+        on_task_thread(move |t| {
+            if levels == 3 {
+                let mut core = t.scans[1].clone();
+                core.name = "core".into();
+                t.scans.push(core);
+                t.chans.push(ScanChans::new());
+                t.scans[1].trg[0].txsc = 0;
+                t.scans[1].trg[0].txpv_rec = "core".into();
+                let (scan, i, val) = (1, 0, 1.0);
+                t.dispatch(Msg::Txcd { scan, i, val });
+            }
+            for s in 0..levels {
+                let served = |name| Some(t.ca.search(name).expect("served here"));
+                let (data, hand_shake) = (served(format!("D{s}")), served(format!("H{s}")));
+                (t.chans[s].data, t.chans[s].hand_shake) = (data, hand_shake);
+            }
+            for inside in 1..=2 {
+                let mut steps = Vec::new();
+                nested(0, levels, inside, &mut steps);
+                let (whole, _) = nested_scans_with_a_break(t, &steps, (0, 0, 0, None), &[]);
+                let names: Vec<_> = whole.keys().collect();
+                assert_eq!(names, ["t_0001.mda", "t_0001_01.mda"]);
+                // the second outer scan is as the first
+                for from in 0..=steps.len() / 2 + 1 {
+                    let cases = breaks
+                        .iter()
+                        .flat_map(|b| lost.iter().map(move |o| (b, *o)));
+                    for (&(late, again), lost) in cases {
+                        for hidden in 0.. {
+                            let at = (from, late, hidden, again);
+                            let (saved, all) = nested_scans_with_a_break(t, &steps, at, lost);
+                            let names: Vec<_> = saved.keys().collect();
+                            assert!(whole == saved, "{at:?} {lost:?}: {names:?}");
+                            assert_eq!(t.nb_scan_running, 0, "{at:?} {lost:?}");
+                            if !all {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let in_vain = |c: &ScanChans| c.given_up > 0;
+            assert!(!t.chans.iter().any(in_vain), "a record told, waited for");
+        })
+        .await;
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn a_break_takes_no_scan_out_of_two_nested() {
+        let lost: &[&[usize]] = &[&[0, 1], &[1, 0], &[0], &[1]];
+        let breaks = &[(0, None), (1, None), (2, None)];
+        a_break_takes_no_scan_out_of_the_one_around_it(2, lost, breaks).await;
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn two_breaks_take_no_scan_out_of_two_nested() {
+        let lost: &[&[usize]] = &[&[0, 1], &[1, 0], &[0], &[1]];
+        let breaks = &[(0, Some(0)), (0, Some(1)), (0, Some(2)), (0, Some(3))];
+        a_break_takes_no_scan_out_of_the_one_around_it(2, lost, breaks).await;
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn a_break_takes_no_scan_out_of_three_nested() {
+        let lost: &[&[usize]] = &[&[0, 1, 2], &[2, 1, 0], &[1, 2, 0], &[2, 0], &[1]];
+        a_break_takes_no_scan_out_of_the_one_around_it(3, lost, &[(0, None)]).await;
     }
 
     /// A scan whose number has files gets the first free `_nn`, however many
@@ -3822,8 +4160,10 @@ mod tests {
         Up,
         /// Lost under the next get, whose failure is told first.
         Breaks,
-        /// Lost ahead of the next get, which is refused.
+        /// Lost with its record ahead of the next get, which is refused.
         Drops,
+        /// The same, but the record is there.
+        DropsAlone,
         /// Up without read access.
         Denied,
         Down,
@@ -3835,6 +4175,7 @@ mod tests {
     struct Lined {
         chan: Chan,
         line: Arc<Mutex<Line>>,
+        breaks: Arc<AtomicUsize>,
         unsettled: Arc<AtomicBool>,
         puts: Arc<Mutex<Vec<EpicsValue>>>,
     }
@@ -3842,7 +4183,7 @@ mod tests {
     impl Lined {
         fn chan(&self) -> Result<&Chan, String> {
             match *self.line.lock() {
-                Line::Up | Line::Breaks | Line::Drops => Ok(&self.chan),
+                Line::Up | Line::Breaks | Line::Drops | Line::DropsAlone => Ok(&self.chan),
                 Line::Down | Line::Returns => Err(CaError::Disconnected.to_string()),
                 Line::Denied => Err("no read access".into()),
             }
@@ -3888,8 +4229,10 @@ mod tests {
                 *self.line.lock() = Line::Up;
                 return IssuedGet::Pending(Box::pin(async { Err("lost".into()) }));
             }
-            if line == Line::Drops {
+            if matches!(line, Line::Drops | Line::DropsAlone) {
                 *self.line.lock() = Line::Returns;
+                let lost = usize::from(line == Line::Drops);
+                self.breaks.fetch_add(lost, Ordering::Relaxed);
                 self.unsettled.store(true, Ordering::Relaxed);
             }
             match self.chan() {
@@ -3930,12 +4273,11 @@ mod tests {
             t.ca.put(Some(&name), EpicsValue::String("X".into()));
             let line = |t: &Task, chan: &Chan| {
                 let line = Arc::new(Mutex::new(Line::Up));
-                let unsettled = t.chans[1].unsettled.clone();
-                let chan = chan.clone();
                 let lined: Chan = Arc::new(Lined {
-                    chan,
+                    chan: chan.clone(),
                     line: line.clone(),
-                    unsettled,
+                    breaks: t.chans[1].breaks.clone(),
+                    unsettled: t.chans[1].unsettled.clone(),
                     puts: Default::default(),
                 });
                 (Some(lined), line)
@@ -4009,6 +4351,9 @@ mod tests {
                     }
                     t.data(1, 1);
                 }
+                if at_the_end.contains(&drops) {
+                    t.data(1, 1);
+                }
                 assert!(!awaits(t), "case {case}: the record still waits");
                 let saved = files(&sub).remove("t_0001.mda").unwrap();
                 let kept = at_the_end[1] == denied;
@@ -4023,41 +4368,46 @@ mod tests {
             // The first of two runs is over unseen; the record is lost again
             // as it is asked whether it still has it.
             t.chans[1].data = Some(points.clone());
-            let told = |t: &mut Task, val, stamp, resumed| {
-                t.dispatch(Msg::Data {
-                    scan: 1,
-                    stamp,
-                    val,
-                    resumed,
-                })
-            };
             let begins = |t: &mut Task| {
                 t.ca.put(Some(&points), EpicsValue::Double(0.0));
                 let got = t.ca.get(&points, DBR_TIME_SHORT, 1, 1.0).unwrap();
                 got.timestamp
             };
             let second = begins(t);
-            for lost in [breaks, drops] {
-                told(t, 0, WallTime::UNIX_EPOCH, false);
+            for (lost, times) in [(breaks, 1), (drops, 2)] {
+                t.told(1, WallTime::UNIX_EPOCH, 0, 0);
                 t.ca.put(Some(&await_), EpicsValue::Double(1.0));
                 set(t, [up, up, lost, up]);
-                told(t, 0, second, true);
-                told(t, 0, second, true);
+                t.told(1, second, 0, times);
+                t.told(1, second, 0, 1);
                 let got = t.ca.get(&await_, DBR_DOUBLE, 1, 1.0).unwrap();
                 assert_eq!(got.value.to_f64(), Some(0.0), "the first run is not saved");
             }
 
-            // The record is lost before that is told, then all of it but
-            // `.AWAIT` is back.
-            t.data(1, 1);
+            // The record is lost as it tells the next and stays away: no other
+            // waits for it twice. It is back at the end.
             let third = begins(t);
             t.chans[1].data = t.chans[1].bcpt.clone();
-            for (points, data) in [(down, 1), (up, 0)] {
-                *lines[0].lock() = points;
-                *lines[2].lock() = down;
-                told(t, 0, third, true);
-                assert_eq!(t.scans[1].data, data);
-            }
+            set(t, [down, down, drops, down]);
+            t.chans[1].unsettled.store(false, Ordering::Relaxed);
+            let from = Instant::now();
+            t.told(1, third, 0, 1);
+            let waited = from.elapsed();
+            t.data(0, 0);
+            t.data(0, 1);
+            assert!(from.elapsed() < waited + waited / 2, "waited again");
+            let begun = epics_time_to_strftime(STAMP_FORMAT, third);
+            assert_ne!(t.scans[1].stamp, begun, "told by a lost record");
+            set(t, [up; 4]);
+            t.told(1, third, 1, 0);
+            assert_eq!((t.scans[1].data, &t.scans[1].stamp), (1, &begun));
+
+            // All of it but `.AWAIT` is back.
+            let fourth = begins(t);
+            set(t, [up, up, down, up]);
+            t.chans[1].unsettled.store(false, Ordering::Relaxed);
+            t.told(1, fourth, 0, 1);
+            assert_eq!(t.scans[1].data, 0);
         })
         .await;
     }
@@ -4243,6 +4593,7 @@ mod tests {
                 Some(Arc::new(Lined {
                     chan: chan.clone(),
                     line: line.clone(),
+                    breaks: t.chans[1].breaks.clone(),
                     unsettled: t.chans[1].unsettled.clone(),
                     puts: Default::default(),
                 }))
@@ -4264,23 +4615,16 @@ mod tests {
                 t.ca.put(Some(&data), EpicsValue::Short(1));
                 t.ca.put(Some(&await_), EpicsValue::Short(1));
             };
-            let tell = |t: &mut Task, stamp, val, resumed| {
-                t.dispatch(Msg::Data {
-                    scan: 1,
-                    stamp,
-                    val,
-                    resumed,
-                })
-            };
             let mut plain = None;
             let cases = [
                 "plain",
                 "put lost",
                 "put lost, next start told before the break",
-                "put lost, then the record as it is asked",
+                "put lost, then .AWAIT as it is asked",
                 "put lost, then the record as its arrays are read",
-                "put lost, next start told, then the record as it is asked",
+                "put lost, next start told, then .AWAIT as it is asked",
                 "reply lost, next run missed",
+                "reply lost, next run missed, then the record as its arrays are read",
                 "answered, next run missed",
                 "answered, then held by a user",
             ];
@@ -4292,16 +4636,16 @@ mod tests {
                 t.scans[0].next_npts = 3;
                 t.data(0, 0);
                 let first = begins(t);
-                tell(t, first, 0, false);
+                t.told(1, first, 0, 0);
                 ends(t, 1.0);
                 *answers.lock() = match case {
                     _ if case.starts_with("put lost") => Line::Down,
                     _ if case.starts_with("reply lost") => Line::Breaks,
                     _ => Line::Up,
                 };
-                let missed = case.ends_with("missed");
+                let missed = case.contains("missed");
                 let mut second = begins(t);
-                tell(t, first, 1, false);
+                t.told(1, first, 1, 0);
                 assert_eq!(awaits(t), case.starts_with("put lost"), "{case}");
                 *answers.lock() = Line::Up;
                 if missed {
@@ -4309,34 +4653,33 @@ mod tests {
                     second = begins(t);
                 }
                 if case.contains("told") || case.contains("user") || case == "plain" {
-                    tell(t, second, 0, false);
+                    t.told(1, second, 0, 0);
                 }
                 if case.contains("user") {
                     t.ca.put(Some(&await_), EpicsValue::Short(1));
                 }
                 if case.contains("asked") {
-                    *answers.lock() = Line::Drops;
-                    tell(t, second, 0, true);
-                    assert!(awaits(t), "{case}: answered in the break");
+                    *answers.lock() = Line::DropsAlone;
+                    t.told(1, second, 0, 1);
                 }
                 if case.contains("read") {
                     *arrays.lock() = Line::Drops;
-                    tell(t, second, 0, true);
-                    assert!(awaits(t), "{case}: answered in the break");
+                    t.told(1, second, 0, 2);
                 }
-                for _ in 0..if case == "plain" { 0 } else { 2 } {
-                    tell(t, second, 0, true);
+                if case != "plain" && !case.contains("asked") {
+                    t.told(1, second, 0, 1);
+                    t.told(1, second, 0, 1);
                 }
                 assert_eq!(awaits(t), case.contains("user"), "{case}");
                 let mut third = second;
                 if !missed {
                     ends(t, 2.0);
-                    tell(t, second, 1, false);
+                    t.told(1, second, 1, 0);
                     third = begins(t);
-                    tell(t, third, 0, false);
+                    t.told(1, third, 0, 0);
                 }
                 ends(t, 3.0);
-                tell(t, third, 1, false);
+                t.told(1, third, 1, 0);
                 assert!(!awaits(t), "{case}");
                 t.finish(0, 9.0);
                 let mut saved = std::fs::read(sub.join("t_0001.mda")).unwrap();
@@ -4363,11 +4706,13 @@ mod tests {
         on_task_thread(|t| {
             RETRY_WAIT_IN_SECS.store(0, Ordering::Relaxed);
             let dir = tempfile::tempdir().unwrap();
+            let data = t.ca.search("D");
             let line = Arc::new(Mutex::new(Line::Up));
-            let [ok, one, name, data] = ["D", "X", "N", "D"].map(|name| {
+            let [ok, one, name] = ["D", "X", "N"].map(|name| {
                 let chan: Chan = Arc::new(Lined {
                     chan: t.ca.search(name).expect("served here"),
                     line: line.clone(),
+                    breaks: t.chans[1].breaks.clone(),
                     unsettled: t.chans[1].unsettled.clone(),
                     puts: Default::default(),
                 });
@@ -4410,14 +4755,6 @@ mod tests {
                 t.chans[1].stale = false;
             };
             let second = t.chans[1].run + Duration::from_secs(1);
-            let tell = |t: &mut Task, val, resumed| {
-                t.dispatch(Msg::Data {
-                    scan: 1,
-                    stamp: second,
-                    val,
-                    resumed,
-                })
-            };
             let mut plain = [None, None];
             for (i, (case, outer)) in [
                 ("told", false),
@@ -4425,6 +4762,7 @@ mod tests {
                 ("end told first", false),
                 ("an answer lost", false),
                 ("lost again", false),
+                ("links lost alone", false),
                 ("the end before missed, lost again", false),
                 ("told, start missed, then links down", false),
                 ("told", true),
@@ -4458,19 +4796,21 @@ mod tests {
                 }
                 *line.lock() = match case {
                     "an answer lost" => Line::Breaks,
+                    "links lost alone" => Line::DropsAlone,
                     _ if case.ends_with("lost again") => Line::Drops,
                     _ if outer => Line::Returns,
                     _ => Line::Up,
                 };
+                t.take_all();
                 if outer {
-                    t.data(0, 0);
+                    t.tells(0, t.chans[0].run, 0, 0);
                 }
-                tell(t, 0, case != "end told first");
-                if case.ends_with("lost again") {
-                    assert!(files(&sub).is_empty(), "{case}: told anew later");
-                    *line.lock() = Line::Up;
-                    tell(t, 0, true);
-                }
+                let breaks = match case {
+                    "end told first" => 0,
+                    _ if case.ends_with("lost again") => 2,
+                    _ => 1,
+                };
+                t.told(1, second, 0, breaks);
                 if case != "told" {
                     tell_changes(t);
                 }
@@ -4484,6 +4824,41 @@ mod tests {
                 let plain = plain[usize::from(outer)].get_or_insert(saved.clone());
                 assert!(*plain == saved, "{case}, outer {outer}");
             }
+        })
+        .await;
+    }
+
+    /// An outer scan linked to its inner one in the break that hid both starts,
+    /// the inner one told first.
+    #[epics_base_rs::epics_test]
+    async fn a_scan_linked_in_a_break_is_inside_the_other() {
+        on_task_thread(|t| {
+            let dir = tempfile::tempdir().unwrap();
+            t.directory(dir.path());
+            t.scans[0].counter = 1;
+            t.dispatch(Msg::Txnv {
+                scan: 0,
+                i: 0,
+                val: 1,
+            });
+            assert_eq!(t.scans[0].nxt, None);
+            let [ok, one, name] = ["D", "X", "N"].map(|name| t.ca.search(name));
+            t.ca.put(ok.as_ref(), EpicsValue::Double(0.0));
+            t.ca.put(one.as_ref(), EpicsValue::Double(1.0));
+            t.ca.put(name.as_ref(), EpicsValue::String("inner.EXSC".into()));
+            let c = &mut t.chans[0];
+            (c.txnv[0], c.txpv[0], c.txcd[0]) = (ok, name, one);
+            c.unsettled.store(true, Ordering::Relaxed);
+            let stamp = t.chans[0].run + Duration::from_secs(1);
+            t.tells(1, stamp, 0, 1);
+            t.tells(0, stamp, 0, 1);
+            t.take_all();
+            t.finish(1, 1.0);
+            t.finish(0, 2.0);
+            assert_eq!(
+                files(dir.path()).into_keys().collect::<Vec<_>>(),
+                ["t_0001.mda"]
+            );
         })
         .await;
     }
@@ -4591,6 +4966,7 @@ mod tests {
             t.chans[1].hand_shake = Some(Arc::new(Lined {
                 chan: x.clone().unwrap(),
                 line: Arc::new(Mutex::new(Line::Up)),
+                breaks: Default::default(),
                 unsettled: Default::default(),
                 puts: puts.clone(),
             }));

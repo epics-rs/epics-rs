@@ -674,8 +674,8 @@ pub type DynamicDeviceSupportFactory =
 /// An async external link-set installer, registered on an
 /// [`IocApplication`] via [`IocApplication::register_link_type`]
 /// and invoked by [`IocApplication::run`] at C `dbCaLinkInit`, just before
-/// `initHookAfterCaLinkInit` — BEFORE [`PvDatabase::setup_cp_links`] warms
-/// Passive CP holders.
+/// `initHookAfterCaLinkInit` — BEFORE
+/// [`PvDatabase::setup_external_link_opens`] opens the records' links.
 ///
 /// The installer receives the live database, registers its external
 /// [`crate::server::database::LinkSet`] (e.g. the `ca` set from
@@ -686,8 +686,8 @@ pub type DynamicDeviceSupportFactory =
 /// script line after `iocInit` and from the prompt alike.
 /// Registering the link set here — not inside the Phase-3 protocol runner
 /// — is what makes a Passive holder of an external CP/CPP link warm at
-/// iocInit: `setup_cp_links`'s `resolve_external_pv` open path is a no-op
-/// unless the matching link set is already installed.
+/// iocInit: `setup_external_link_opens` opens nothing for a link set not yet
+/// installed.
 /// An async consumer of `initHookAfterInitDatabase`, handed the database,
 /// whose [`PvDatabase::acf`] is the IOC's one ACF cell. See
 /// [`IocApplication::register_after_init_database`].
@@ -2050,9 +2050,8 @@ pub(crate) async fn ioc_build<S: BuildSteps, E: Fn(&str)>(
 ) {
     steps.reach(InitHookState::AfterCallbackInit);
     // Every external link set is registered here, before any record
-    // initialises and before `setup_cp_links` opens a Passive CP holder's
-    // monitor, whose `resolve_external_pv` is a no-op for a link set not yet
-    // installed.
+    // initialises and before `setup_external_link_opens`, which opens nothing
+    // for a link set not yet installed.
     steps.ca_link_init(db, installers).await;
     steps.reach(InitHookState::AfterInitDevSup);
     for hook in hooks.after_init_dev_sup {
@@ -2123,19 +2122,11 @@ pub(crate) async fn install_link_sets(db: &Arc<PvDatabase>, installers: Vec<Link
 pub(crate) async fn init_links(db: &PvDatabase) {
     // Every stored link has had its `dbInitLink` in the record init pass
     // (`PvDatabase::open_record_links`), so a `Db` link naming a record
-    // this IOC does not have is the `Ca` link these consume.
+    // this IOC does not have is the `Ca` link this consumes. Every non-local
+    // `PV_LINK` reaches `dbCaAddLink` from `dbInitLink` (`dbLink.c:118-128`)
+    // regardless of direction or CP/CPP policy, so a C IOC's first scan
+    // finds an already-connecting channel.
     db.setup_cp_links().await;
-    // Open the rest of the external links at init, as C does. Every
-    // non-local `PV_LINK` reaches `dbCaAddLink` from `dbInitLink`
-    // (`dbLink.c:118-128`) regardless of direction or CP/CPP policy, so a
-    // C IOC's first scan finds an already-connecting channel.
-    // `setup_cp_links` above covers only the CP/CPP subset; without this
-    // pass every other external `INP`/`OUT`/`DOL`/`TSEL`/`SDIS`/`INPA..`
-    // link pays one cold scan cycle to stage its own open. Runs here — the
-    // same init phase, after link parsing and before scan start — and
-    // after `setup_cp_links` so the `Db`→`Ca` rewrite it applies to
-    // non-local CP holders is already visible to the enumeration.
-    db.setup_external_link_opens().await;
 }
 
 /// C `initDatabase` (`iocInit.c:179`), which every `iocBuild` runs: an
@@ -2800,15 +2791,15 @@ impl IocApplication {
     ///
     /// The installer is invoked by [`Self::run`] at C `dbCaLinkInit`, just
     /// before `initHookAfterCaLinkInit` — BEFORE
-    /// [`PvDatabase::setup_cp_links`] warms Passive CP holders. It
+    /// [`PvDatabase::setup_external_link_opens`] opens the records' links. It
     /// registers its external [`crate::server::database::LinkSet`] on the
     /// live database and returns any iocsh commands it owns, which [`Self::run`]
     /// registers on the process's command table as it receives them.
     ///
     /// This is the seam that makes external record links resolve by
     /// construction: registering the link set inside the Phase-3 protocol
-    /// runner is too late, because `setup_cp_links`'s `resolve_external_pv`
-    /// warm has already run and found no matching link set, so a Passive
+    /// runner is too late, because `setup_external_link_opens` has already
+    /// run and found no matching link set, so a Passive
     /// holder of an external CP/CPP link never opens its monitor. A
     /// IOC runner wires `epics_ca_rs::calink::calink_link_set_install`
     /// here under `"ca"` so CA links resolve with no further setup.

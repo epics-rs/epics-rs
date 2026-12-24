@@ -177,8 +177,9 @@ fn with_no_set_the_status_records_stay_udf() {
 }
 
 /// The reboot status is put once, as the task starts (save_restore.c:874-
-/// 877), so a task started before `iocInit` never puts it; the pass's
-/// status is put once its channels connect.
+/// 877), so a task whose first pass comes before `iocInit`, here by the
+/// wait, never puts it; the pass's status is put once its channels connect.
+/// The C oracle IOC puts it too when its task starts after `iocInit`.
 #[test]
 fn a_task_started_before_ioc_init_puts_no_reboot_status() {
     let lines = run(
@@ -186,6 +187,7 @@ fn a_task_started_before_ioc_init_puts_no_reboot_status() {
         &[("s.req", "P:SR_heartbeat\n")],
         "save_restoreSet_status_prefix(\"P:\")\n\
          create_manual_set(\"s.req\")\n\
+         wait_ops_served\n\
          iocInit\n",
     );
     let line = |name: &str| {

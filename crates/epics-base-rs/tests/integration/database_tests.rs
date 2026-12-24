@@ -2094,7 +2094,7 @@ async fn test_sim_mode_input_nonlocal_db_siol() {
         fn get_cached_value(&self, link: LinkRef<'_>) -> Option<EpicsValue> {
             let name = link.name;
             // The bare non-local SIOL record name reaches the CA lset
-            // via the read-locality fallback `resolve_external_pv`.
+            // via the read-locality fallback `read_external`.
             (name == b"REMOTE:SIM").then_some(EpicsValue::Double(self.0))
         }
         async fn get_value(&self, link: LinkRef<'_>) -> Option<EpicsValue> {

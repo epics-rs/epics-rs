@@ -10452,6 +10452,33 @@ impl PvDatabase {
         (status, more)
     }
 
+    /// A record's `WriteDbLinkByTarget`. Its status is the link alarm alone.
+    fn write_db_link_by_target(
+        &self,
+        rec: InFrame<'_>,
+        link_field: &'static str,
+        visited: &mut ProcStack,
+    ) {
+        let (link, putf, notify) = {
+            let instance = rec.read();
+            (
+                instance.stored_link_shared(link_field).cloned(),
+                instance.common.putf,
+                instance.notify_set().cloned(),
+            )
+        };
+        let Some(link) = link else { return };
+        let Some(src) = self.typed_out_buffer(rec, link_field, &link) else {
+            return;
+        };
+        let out = super::links::OutLinkSrc {
+            putf,
+            notify: super::links::OutNotify::chain(notify.as_ref()),
+            field: link_field,
+        };
+        let _ = self.write_out_link_value(rec, link, src, out, visited);
+    }
+
     /// A `dbPutLink` whose status C's `process()` keeps to return.
     fn fold_status(
         rec: InFrame<'_>,
@@ -10589,6 +10616,9 @@ impl PvDatabase {
                     let (_, more) =
                         self.write_db_link_action(rec, link_field, value, None, visited, returned);
                     answers.push(more);
+                }
+                ProcessAction::WriteDbLinkByTarget { link_field } => {
+                    self.write_db_link_by_target(rec, link_field, visited);
                 }
                 ProcessAction::WriteDbLinkOrReturn {
                     link_field,
@@ -14369,6 +14399,7 @@ fn runs_in_link_stage(a: &crate::server::record::ProcessAction) -> bool {
     matches!(
         a,
         crate::server::record::ProcessAction::WriteDbLink { .. }
+            | crate::server::record::ProcessAction::WriteDbLinkByTarget { .. }
             | crate::server::record::ProcessAction::WriteDbLinkOrReturn { .. }
             | crate::server::record::ProcessAction::WriteDbLinkNotify { .. }
             | crate::server::record::ProcessAction::WriteDbLinkCallback { .. }

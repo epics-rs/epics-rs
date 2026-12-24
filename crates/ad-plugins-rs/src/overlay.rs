@@ -1884,10 +1884,14 @@ mod tests {
             base.find_param("MAX_SIZE_X").unwrap(),
             base.find_param("MAX_SIZE_Y").unwrap(),
         );
-        let posted: Vec<SideParam> = out.param_updates.into_iter().map(SideParam::from).collect();
+        let posted: Vec<SideParam> = out
+            .param_updates
+            .into_iter()
+            .filter_map(SideParam::of)
+            .collect();
         let want: Vec<SideParam> = [ParamUpdate::int32(x, 12), ParamUpdate::int32(y, 5)]
             .into_iter()
-            .map(SideParam::from)
+            .filter_map(SideParam::of)
             .collect();
         assert_eq!(posted, want);
     }

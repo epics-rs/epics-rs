@@ -767,6 +767,7 @@ mod link_target_processes_through_its_address;
 mod link_target_type_takes_no_lock;
 mod link_text_is_bytes;
 mod link_to_a_simple_pv;
+mod links_open_in_ioc_init_order;
 mod lnk_const_load_array;
 mod lnkcalc_inputs_raise_on_the_reader;
 mod lnkcalc_output_puts_through_out;

@@ -14,18 +14,27 @@ fn text(info: &[u8]) -> &[u8] {
 }
 
 /// `info` converted by `conv`; a conversion it refuses is printed back by
-/// glibc's `printf_unknown`, and the text after it as text.
+/// glibc's `printf_unknown`, and the text after it as text. `false`, with
+/// nothing printed, where glibc's printf fails, as on a width past
+/// `INT_MAX`; C's `StreamBuffer::print` then grows its buffer for ever.
 ///
 /// `copyFormatString` keeps the input-only flags `!` and `*` when `=`
 /// follows them; glibc takes `!` as the conversion. `*` makes C read a
 /// width argument it never passed; it is printed as the conversion too.
-fn print(out: &mut StreamBuffer, info: &[u8], conv: impl FnOnce(&mut Vec<u8>, &Spec) -> bool) {
+fn print(
+    out: &mut StreamBuffer,
+    info: &[u8],
+    conv: impl FnOnce(&mut Vec<u8>, &Spec) -> bool,
+) -> bool {
     let info = text(info);
     // A scan format's info (none, or the width's 0x00s) is an empty format.
     if info.is_empty() {
-        return;
+        return true;
     }
     let d = Directive::parse(info, 0);
+    if d.base.conv == 0 {
+        return false;
+    }
     let mut bytes = Vec::new();
     if d.width == Count::Arg {
         let star = info.iter().position(|&c| c == b'*').unwrap();
@@ -39,27 +48,28 @@ fn print(out: &mut StreamBuffer, info: &[u8], conv: impl FnOnce(&mut Vec<u8>, &S
         bytes.extend_from_slice(&info[d.end..]);
     }
     out.append(&bytes);
+    true
 }
 
 /// `print(info, long)` for `%ld %li %lo %lu %lx %lX`.
-pub fn print_long(out: &mut StreamBuffer, info: &[u8], value: i64) {
-    print(out, info, |b, s| cfmt::print_int(b, s, value));
+pub fn print_long(out: &mut StreamBuffer, info: &[u8], value: i64) -> bool {
+    print(out, info, |b, s| cfmt::print_int(b, s, value))
 }
 
 /// `print(info, const char*)` for `%s`.
-pub fn print_string(out: &mut StreamBuffer, info: &[u8], value: &[u8]) {
-    print(out, info, |b, s| cfmt::print_str(b, s, text(value)));
+pub fn print_string(out: &mut StreamBuffer, info: &[u8], value: &[u8]) -> bool {
+    print(out, info, |b, s| cfmt::print_str(b, s, text(value)))
 }
 
 /// `print(info, long)` for `%c`: the `int` vararg cut to a byte, which may
 /// be 0x00.
-pub fn print_char(out: &mut StreamBuffer, info: &[u8], value: i64) {
-    print(out, info, |b, s| cfmt::print_char(b, s, value as u8));
+pub fn print_char(out: &mut StreamBuffer, info: &[u8], value: i64) -> bool {
+    print(out, info, |b, s| cfmt::print_char(b, s, value as u8))
 }
 
 /// `print(info, double)` for `%f %e %E %g %G`.
-pub fn print_double(out: &mut StreamBuffer, info: &[u8], value: f64) {
-    print(out, info, |b, s| cfmt::print_double(b, s, value));
+pub fn print_double(out: &mut StreamBuffer, info: &[u8], value: f64) -> bool {
+    print(out, info, |b, s| cfmt::print_double(b, s, value))
 }
 
 #[cfg(test)]
@@ -78,5 +88,16 @@ mod tests {
             print_long(&mut out, info, 7);
             assert_eq!(out.bytes(), want);
         }
+    }
+
+    #[test]
+    fn a_width_past_int_max_fails_and_prints_nothing() {
+        let mut out = StreamBuffer::new();
+        assert!(print_long(&mut out, b"%70000d\0", 7));
+        assert_eq!(out.bytes().len(), 70000);
+        let mut out = StreamBuffer::new();
+        assert!(!print_long(&mut out, b"%99999999999999999999999d\0", 7));
+        assert!(!print_double(&mut out, b"%.2147483648f\0", 1.5));
+        assert_eq!(out.bytes(), b"");
     }
 }

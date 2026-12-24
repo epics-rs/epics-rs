@@ -53,14 +53,15 @@ use std::sync::Arc;
 /// Runs on the record-processing thread with the record held: it MUST NOT
 /// block, allocate or resolve a name. pvxs `pvaScanForward`
 /// (`pvxs/ioc/pvalink_lset.cpp:672-688`): a forward is never deferred and
-/// carries no value; a non-retry link that is not connected triggers
-/// nothing and returns [`LinkForwardRefused`], which the caller raises as
-/// LINK/INVALID "Disconn" (`:677-680`).
+/// carries no value; a non-retry link that is not connected returns
+/// [`LinkForwardRefused`], which the caller raises as LINK/INVALID "Disconn"
+/// (`:677-680`), and triggers nothing unless it is
+/// [`PutAdmission::Opening`].
 pub trait LinkForward: Send + Sync {
     fn scan_forward(&self) -> Result<(), LinkForwardRefused>;
 }
 
-/// The forward was not staged; the source record takes LINK/INVALID.
+/// The link is not connected; the source record takes LINK/INVALID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkForwardRefused;
 
@@ -143,24 +144,60 @@ pub enum LinkPutDone {
     NotIssued,
 }
 
+/// What a put sends: the value, or what it is for each type its target can
+/// have while the link does not know that type.
+#[derive(Debug, PartialEq)]
+pub(crate) enum QueuedValue {
+    Chosen(EpicsValue),
+    ByTarget(Box<PutForms>),
+}
+
+impl QueuedValue {
+    /// Whether C puts this through a link without a type.
+    pub(crate) fn put_untyped(&self) -> bool {
+        match self {
+            Self::Chosen(_) => true,
+            Self::ByTarget(forms) => forms.for_target(None).is_some(),
+        }
+    }
+
+    /// What it is for a target of that type; `None` where C makes no put.
+    pub(crate) fn for_target(self, shape: Option<LinkShape>) -> Option<EpicsValue> {
+        match self {
+            Self::Chosen(value) => Some(value),
+            Self::ByTarget(forms) => forms.for_target(shape).cloned(),
+        }
+    }
+}
+
+impl From<EpicsValue> for QueuedValue {
+    fn from(value: EpicsValue) -> Self {
+        Self::Chosen(value)
+    }
+}
+
 /// The value of a put its link still holds, as `pca->pputNative` does until
 /// `ca_array_put` copies it.
 pub(super) trait HeldValue: Send + Sync {
     /// The value sent by the link's put of that number. One that `waits` with
     /// it holds back the values behind it.
-    fn take(&self, put: u64, waits: bool) -> Option<(EpicsValue, LinkPutOp)>;
+    fn take(&self, put: u64, waits: bool) -> Option<(QueuedValue, LinkPutOp)>;
 }
 
 /// The value of a [`LinkSet::put_staged`].
 pub struct StagedValue(Staged);
 
 enum Staged {
-    Given(EpicsValue, LinkPutOp),
+    Given(QueuedValue, LinkPutOp),
     Held(Arc<dyn HeldValue>, u64),
 }
 
 impl StagedValue {
     pub fn new(value: EpicsValue, op: LinkPutOp) -> Self {
+        Self::queued(QueuedValue::Chosen(value), op)
+    }
+
+    pub(super) fn queued(value: QueuedValue, op: LinkPutOp) -> Self {
         Self(Staged::Given(value, op))
     }
 
@@ -169,23 +206,31 @@ impl StagedValue {
     }
 
     /// The newest value put to the link, which later puts no longer replace:
-    /// take it in the step that sends it. `Err` answers a put whose link was
-    /// removed.
-    pub fn take(self) -> Result<(EpicsValue, LinkPutOp), (LinkPutDone, Result<(), String>)> {
-        self.taken(false)
+    /// take it in the step that sends it, in its form for a `target` of that
+    /// type. `Err` answers a put whose link was removed, or that C does not
+    /// make to such a target.
+    pub fn take(
+        self,
+        target: LinkShape,
+    ) -> Result<(EpicsValue, LinkPutOp), (LinkPutDone, Result<(), String>)> {
+        let (value, op) = self.taken(false)?;
+        match value.for_target(Some(target)) {
+            Some(value) => Ok((value, op)),
+            None => Err((LinkPutDone::Callback, Ok(()))),
+        }
     }
 
     /// [`Self::take`] for a put that may wait with its value.
     pub(super) fn take_to_wait(
         self,
-    ) -> Result<(EpicsValue, LinkPutOp), (LinkPutDone, Result<(), String>)> {
+    ) -> Result<(QueuedValue, LinkPutOp), (LinkPutDone, Result<(), String>)> {
         self.taken(true)
     }
 
     fn taken(
         self,
         waits: bool,
-    ) -> Result<(EpicsValue, LinkPutOp), (LinkPutDone, Result<(), String>)> {
+    ) -> Result<(QueuedValue, LinkPutOp), (LinkPutDone, Result<(), String>)> {
         let taken = match self.0 {
             Staged::Given(value, op) => Some((value, op)),
             Staged::Held(link, put) => link.take(put, waits),
@@ -301,14 +346,11 @@ pub enum PutAdmission {
     /// earlier name `Disconnected` was why an implementation of this trait
     /// answered `is_connected()` alone and admitted every write-denied link.
     Refused,
-    /// The lset has never opened this link, so it cannot answer. C cannot
-    /// reach this state: `dbCaAddLink` opens every CA link at record-init
-    /// time (`dbCa.c` `addAction(pca, CA_CONNECT)`), so by the first
-    /// `dbCaPutLink` the `caLink` always exists. Our lsets open lazily on
-    /// first use instead, so the write is staged and the lset's own
-    /// `put_value` performs the open — dropping it would mean an OUT link
-    /// that never opens and therefore never connects.
-    Unopened,
+    /// The link's channel has a server and no type yet: the write is staged
+    /// and sent once the channel can take it, and the record has the `-1` of
+    /// a link that is down all the same, as [`Self::Refused`]. A server found
+    /// may never give the type.
+    Opening,
 }
 
 /// One external link's report state — the `caLink` fields `dbcar` prints
@@ -475,6 +517,49 @@ impl LinkMetadata {
 pub struct LinkShape {
     pub dbf_type: Option<LinkDbfType>,
     pub element_count: Option<i64>,
+}
+
+/// What a record puts for each type its link's target can have, taken from it
+/// before the link knows that type. The choice stays the record's; only its
+/// moment is the target's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PutForms {
+    /// By [`LinkDbfType`], a target that tells none last: the scalar's and
+    /// the array's.
+    shaped: [[Option<EpicsValue>; 2]; 13],
+    untyped: Option<EpicsValue>,
+}
+
+impl PutForms {
+    /// `ask` is the record's answer for a target of that shape, `None` for a
+    /// link without a type; its `None` is no put.
+    pub fn of(ask: impl Fn(Option<LinkShape>) -> Option<EpicsValue>) -> Self {
+        use LinkDbfType::*;
+        let types = [
+            Char, UChar, Short, UShort, Long, ULong, Int64, UInt64, Float, Double, String, Enum,
+        ];
+        let shaped = |dbf_type| {
+            [1, i64::MAX].map(|n| {
+                ask(Some(LinkShape {
+                    dbf_type,
+                    element_count: Some(n),
+                }))
+            })
+        };
+        Self {
+            shaped: std::array::from_fn(|i| shaped(types.get(i).copied())),
+            untyped: ask(None),
+        }
+    }
+
+    /// What the record puts to a target of `shape`; `None` is no put.
+    pub fn for_target(&self, shape: Option<LinkShape>) -> Option<&EpicsValue> {
+        let Some(shape) = shape else {
+            return self.untyped.as_ref();
+        };
+        let row = shape.dbf_type.map_or(12, |t| t as usize);
+        self.shaped[row][usize::from(shape.element_count.is_some_and(|n| n > 1))].as_ref()
+    }
 }
 
 /// What [`LinkSet::get_cached_enum_string`] answers for a link whose channel
@@ -684,6 +769,9 @@ impl RemoteAlarm {
     }
 }
 
+/// See [`LinkSet::begin_open_pass`].
+pub type OpenPass = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+
 /// Pluggable backend for one URL scheme's link operations.
 ///
 /// All methods take `&self` so the implementation must use interior
@@ -834,6 +922,12 @@ pub trait LinkSet: Send + Sync {
     fn open_link(&self, holder: LinkHolder<'_>, link: LinkRef<'_>) -> LinkOpen {
         let _ = (holder, link);
         LinkOpen::Lset
+    }
+
+    /// One pass opens a database's links from here until the last holder of
+    /// what this returns drops it; every open of the pass holds it.
+    fn begin_open_pass(&self) -> Option<OpenPass> {
+        None
     }
 
     /// C `lset->removeLink` (`dbLink.c:200-211`), from `dbPutFieldLink`'s
@@ -1018,8 +1112,29 @@ pub trait LinkSet: Send + Sync {
         value: StagedValue,
     ) -> (LinkPutDone, Result<(), String>) {
         match value.take_to_wait() {
-            Ok((value, op)) => self.put_value_done(link, holder, value, op).await,
+            Ok((QueuedValue::Chosen(value), op)) => {
+                self.put_value_done(link, holder, value, op).await
+            }
+            Ok((QueuedValue::ByTarget(forms), op)) => {
+                self.put_forms_done(link, holder, *forms, op).await
+            }
             Err(removed) => removed,
+        }
+    }
+
+    /// [`Self::put_value_done`] for a put made before the link knew its
+    /// target's type. Default: the form for [`Self::link_shape`] now. A link
+    /// set whose own queue can still hold the put chooses as it sends.
+    async fn put_forms_done(
+        &self,
+        link: LinkRef<'_>,
+        holder: Option<&[u8]>,
+        forms: PutForms,
+        op: LinkPutOp,
+    ) -> (LinkPutDone, Result<(), String>) {
+        match forms.for_target(self.link_shape(link)) {
+            Some(value) => self.put_value_done(link, holder, value.clone(), op).await,
+            None => (LinkPutDone::Callback, Ok(())),
         }
     }
 

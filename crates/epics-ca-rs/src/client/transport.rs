@@ -725,7 +725,7 @@ where
     W: AsyncWrite + Unpin,
     S: SendWatch,
 {
-    use epics_base_rs::runtime::task::sleep;
+    use epics_base_rs::runtime::{task::sleep, turn};
     use std::task::Poll;
     let mut written = 0usize;
     // One chunk per pass, then the flush as a last, empty one.
@@ -744,6 +744,8 @@ where
         let mut blocked = false;
         let flushed = loop {
             let step = std::future::poll_fn(|cx| {
+                // Before the write: its last unit may find the socket full.
+                let refused = turn::spent(cx);
                 let ready = if written < chunk_end {
                     std::pin::Pin::new(&mut *writer)
                         .poll_write(cx, &bytes[written..chunk_end])
@@ -756,7 +758,7 @@ where
                 if ready.is_ready() {
                     return ready.map(Some);
                 }
-                blocked = true;
+                blocked |= !refused;
                 if watchdog
                     .as_mut()
                     .as_pin_mut()
@@ -777,6 +779,7 @@ where
                     if written == chunk_end {
                         break false;
                     }
+                    blocked = true;
                 }
                 Some(Ok(SendStep::Flushed)) => break true,
                 None => match watch.stalled() {
@@ -7568,6 +7571,91 @@ mod circuit_send_tests {
             "a writer that buffers above the socket delivers on flush and on \
              nothing else, so `write_all` returning Ok is not a send"
         );
+    }
+
+    /// Takes one unit of its task's turn a write, as a socket does, and has
+    /// room for as many bytes as `room` says, the last first; then for all.
+    struct Socket {
+        room: Vec<usize>,
+    }
+
+    fn unit(cx: &mut Context<'_>) -> Poll<()> {
+        #[cfg(tokio_backend)]
+        return tokio::task::coop::poll_proceed(cx).map(|unit| unit.made_progress());
+        #[cfg(exec_backend)]
+        epics_base_rs::runtime::turn::poll(cx, |_| Poll::Ready(()))
+    }
+
+    impl AsyncWrite for Socket {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            std::task::ready!(unit(cx));
+            match self.room.pop() {
+                Some(0) => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                Some(room) => Poll::Ready(Ok(room)),
+                None => Poll::Ready(Ok(buf.len())),
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct Moved(usize);
+
+    impl SendWatch for Moved {
+        fn stalled(&mut self) -> OnStall {
+            OnStall::Stop
+        }
+
+        fn backlog_moved(&mut self) {
+            self.0 += 1;
+        }
+    }
+
+    /// A write its task's spent turn puts off is no backlog: the peer may be
+    /// dead, and the notice would give a running probe another window. Without
+    /// the notice of a full one, a live peer is taken for dead.
+    #[epics_macros_rs::epics_test]
+    async fn only_a_full_socket_is_backlog() {
+        use epics_base_rs::runtime::{task::Reactor, turn};
+        let reactor = Reactor::current().expect("reactor");
+        for (units, room, notices) in [
+            (0, vec![], 0),
+            (0, vec![0], 1),
+            (1, vec![], 0),
+            (1, vec![0], 1),
+            (1, vec![16], 1),
+            (2, vec![0], 1),
+        ] {
+            let case = format!("{units} units, room {room:?}");
+            let sent = reactor.spawn(async move {
+                std::future::poll_fn(|cx| {
+                    for _ in units..turn::UNITS {
+                        assert!(unit(cx).is_ready());
+                    }
+                    assert_eq!(turn::spent(cx), units == 0);
+                    Poll::Ready(())
+                })
+                .await;
+                let (mut writer, mut moved) = (Socket { room }, Moved(0));
+                let end = send_on_circuit(&mut writer, &[0; 32], TEST_CONN_TMO, &mut moved).await;
+                assert!(matches!(end, SendEnd::OnWire));
+                moved.0
+            });
+            assert_eq!(sent.await.expect("send"), notices, "{case}");
+        }
     }
 
     /// A batch is on the wire only once `write_loop` has flushed the writer,

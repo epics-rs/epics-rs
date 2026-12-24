@@ -3,8 +3,10 @@
 //! in a synchronous request. The record's next hold runs the callback.
 //! `initRecord` waiting for `@init` holds no record for the same reason.
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::io::Write;
 use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -1438,6 +1440,63 @@ fn polls_go_on(ioc: &Ioc, what: &str) {
     }
 }
 
+/// the line comes from REC's own poll, as a TCP port's does.
+#[test]
+fn a_poll_queued_while_its_input_runs_is_not_lost() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let protocol = "Terminator = LF; PollPeriod = 2; ReadTimeout = 100; p { in \"A%s\"; }";
+        let ioc = ioc(protocol, RECORDS, true, |_| {}).await;
+        polls_go_on(&ioc, "init");
+        let n = 1500;
+        for i in 0..n {
+            let (go, wait) = channel();
+            *ioc.go.lock().unwrap() = Some(wait);
+            write_pieces(&ioc, b"PB\n");
+            ioc.in_a_read();
+            ioc.while_held("REC", || {
+                go.send(()).unwrap();
+                ioc.driver(Ioc::port_idle);
+            });
+            polls_go_on(&ioc, &format!("own line {i}"));
+        }
+    });
+}
+
+/// the port gets to REC's read while REC is given its input.
+#[test]
+fn a_read_queued_while_its_input_runs_is_not_lost() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let (ioc, go) = hearing("in \"A\"; in \"%d\"; @replytimeout { out \"T\"; }", b"Q").await;
+        let port = ioc.port.clone();
+        let busy = std::thread::spawn(move || port.write_int32_blocking(0, 0, 3));
+        ioc.in_a_read();
+        ioc.put("REC", "PROC", "1");
+        let port = ioc.port.clone();
+        let gives = std::thread::spawn(move || port.interrupts().notify(octet("A\n")));
+        // absence-window: the callback is on its way to the busy port
+        std::thread::sleep(Duration::from_millis(50));
+        go.send(()).unwrap();
+        busy.join().unwrap().unwrap();
+        gives.join().unwrap();
+        // the port has no more input: @replytimeout, and N counts the cycle
+        let end = Instant::now() + Duration::from_secs(5);
+        while ioc.get("N") != "2" {
+            assert!(
+                Instant::now() < end,
+                "PACT={} for good",
+                ioc.get("REC.PACT")
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+}
+
 /// input by the driver's own thread ends the `in` of a read that then
 /// times out while the run waits.
 fn late_timeout(held: bool) {
@@ -1630,6 +1689,42 @@ async fn a_queued_poll(multi_device: bool, commands: &str) -> (Ioc, Sender<()>) 
     (ioc, go)
 }
 
+struct Disconnects;
+
+impl CellBody for Disconnects {
+    fn process(&self, port: &mut dyn PortCalls) {
+        port.call(&mut RequestOp::Disconnect, AsynUser::new(0).with_addr(0))
+            .unwrap();
+    }
+    fn unrun(&self, _: Unrun) {}
+    fn done(self: Arc<Self>) {}
+}
+
+/// C has no clock left for a poll whose turn comes after the disconnect.
+#[test]
+fn a_poll_the_port_refuses_is_made_again() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let (ioc, go) = a_queued_poll(true, "in \"%d\";").await;
+        let cell = ioc.port.new_cell(Arc::new(Disconnects));
+        let first = AsynUser::new(0)
+            .with_addr(0)
+            .with_priority(QueuePriority::High);
+        ioc.port.queue_request(&cell, &first).unwrap();
+        go.send(()).unwrap();
+        wait_until("the disconnect", || {
+            !ioc.port.is_connected_blocking(0).unwrap()
+        });
+        let connect = AsynUser::new(0).with_addr(0);
+        ioc.port
+            .submit_blocking(RequestOp::Connect, connect)
+            .unwrap();
+        polls_go_on(&ioc, "a disconnect");
+    });
+}
+
 /// C ends the clock of the wait for the event with it.
 #[test]
 fn an_old_poll_leaves_a_wait_for_an_event_its_timeout() {
@@ -1661,5 +1756,84 @@ fn an_event_in_an_output_behind_a_timeout() {
             ioc.until("N", n).await;
             assert_eq!(ioc.get("REC.SEVR"), severity, "run {n}");
         }
+    });
+}
+
+thread_local! {
+    static AS_IT_ASKS: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+}
+
+/// The stream debug: a thread that has `REC`'s next read queued makes its
+/// [`AS_IT_ASKS`] there.
+struct Asks;
+
+impl Write for Asks {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if String::from_utf8_lossy(bytes).contains("readRequest REC: queueRequest(")
+            && let Some(then) = AS_IT_ASKS.take()
+        {
+            // the port's own lines would wait for this one's end
+            stream_rs::error::set_stream_debug(0);
+            then();
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Ioc {
+    /// `text` called back, the port done with the read the record then asks
+    /// for before the record is done with `text`.
+    fn overtaken(&self, text: &'static str, before: impl FnOnce() + Send + 'static) {
+        stream_rs::error::set_stream_debug_file(Some(Box::new(Asks)));
+        stream_rs::error::set_stream_debug(1);
+        self.driver(move |port| {
+            let idle = port.clone();
+            AS_IT_ASKS.set(Some(Box::new(move || {
+                before();
+                // on a thread that holds no record, as `submit_blocking` asks
+                std::thread::spawn(move || Ioc::port_idle(&idle))
+                    .join()
+                    .unwrap();
+            })));
+            port.interrupts().notify(octet(text));
+            assert!(AS_IT_ASKS.take().is_none(), "no read asked for");
+        });
+    }
+}
+
+#[test]
+fn a_poll_ahead_of_its_records_input_is_not_lost() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let protocol = "Terminator = LF; PollPeriod = 2; p { in \"A%d\"; }";
+        let ioc = ioc(protocol, NUMBER, true, |_| {}).await;
+        polls_go_on(&ioc, "init");
+        ioc.overtaken("B\n", || {});
+        polls_go_on(&ioc, "a poll behind input");
+    });
+}
+
+/// The first read's timeout, too, comes when the second has been asked for.
+#[test]
+fn a_read_ahead_of_its_records_input_is_not_lost() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let commands = "in \"HELLO\"; in \"%d\"; @replytimeout { out \"BAD\"; }";
+        let (ioc, go) = hearing(commands, b"PTIMEOUT|7\n").await;
+        ioc.put("REC", "PROC", "1");
+        ioc.in_a_read();
+        ioc.overtaken("HELLO\n", move || go.send(()).unwrap());
+        ioc.until("N", "2").await;
+        assert_eq!(
+            (ioc.get("REC"), ioc.get("REC.SEVR")),
+            ("7".into(), NO_ALARM.into())
+        );
     });
 }

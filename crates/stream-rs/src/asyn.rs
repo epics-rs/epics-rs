@@ -1917,14 +1917,8 @@ impl Inner {
         else {
             return;
         };
-        if (io_action == IoAction::None || io_action.is_read()) && self.heard() {
-            // at the head of its queue again, if the input leaves the run
-            // waiting for more; refused, the run's timer ends it
-            return self.behind_input(move |me, _| {
-                if me.waiting(wait, |state| state.io_action) == Some(IoAction::AsyncReadMore) {
-                    let _ = me.queue_request(QueuePriority::High, Duration::ZERO);
-                }
-            });
+        if (stands == Wait::Closed || io_action.is_read()) && self.heard() {
+            return self.behind_input(move |me, _| me.read_on(wait));
         }
         if stands == Wait::Closed || io_action == IoAction::ReceiveEvent {
             // ignore obsolete poll request
@@ -1959,6 +1953,48 @@ impl Inner {
         }
     }
 
+    /// A request whose turn came while the record still had input to take, for
+    /// the `wait`th wait: at the head of its queue again, if the input leaves
+    /// the run in that wait.
+    fn read_on(self: &Arc<Self>, wait: u64) {
+        let Some((io_action, reply_timeout_ms)) = self
+            .waiting(wait, |state| (state.io_action, state.reply_timeout_ms))
+            .filter(|(io_action, _)| io_action.is_read())
+        else {
+            return;
+        };
+        let queue_timeout = match io_action {
+            IoAction::Read => Duration::from_millis(reply_timeout_ms),
+            _ => Duration::ZERO,
+        };
+        if self
+            .queue_request(QueuePriority::High, queue_timeout)
+            .is_err()
+        {
+            self.no_read(wait);
+        }
+    }
+
+    /// The port does not run the read the `wait`th wait asked for: an
+    /// asynchronous one is left to the timer.
+    fn no_read(self: &Arc<Self>, wait: u64) {
+        let asked = self.waiting(wait, |state| {
+            if (state.wait, state.io_action) == (Wait::Open, IoAction::AsyncRead)
+                && state.reply_timeout_ms != 0
+            {
+                let reply_timeout = secs(state.reply_timeout_ms);
+                self.start_timer(state, reply_timeout);
+            }
+            state.io_action
+        });
+        let status = match asked {
+            Some(IoAction::Read) => StreamIoStatus::StreamIoFault,
+            Some(IoAction::AsyncReadMore) => StreamIoStatus::StreamIoTimeout,
+            _ => return,
+        };
+        self.fail_read(wait, |stands| stands == Wait::Open, status, Vec::new());
+    }
+
     /// `handleTimeout()`: the `pasynUser`'s `timeoutUser`.
     fn handle_timeout(self: &Arc<Self>, run: u64) {
         let Some((io_action, wait, stands)) =
@@ -1987,13 +2023,7 @@ impl Inner {
                     Entry::Write(StreamIoStatus::StreamIoTimeout),
                 );
             }
-            IoAction::Read | IoAction::AsyncReadMore => {
-                let status = match io_action {
-                    IoAction::Read => StreamIoStatus::StreamIoFault,
-                    _ => StreamIoStatus::StreamIoTimeout,
-                };
-                self.fail_read(wait, |stands| stands == Wait::Open, status, Vec::new());
-            }
+            IoAction::Read | IoAction::AsyncReadMore | IoAction::AsyncRead => self.no_read(wait),
             IoAction::Connect => {
                 self.answer(
                     &*client,
@@ -2007,8 +2037,7 @@ impl Inner {
                 self.client_name,
                 ": disconnect timeout\n"
             )),
-            // No AsyncRead here because we don't use timeout when polling
-            IoAction::None | IoAction::AsyncRead | IoAction::ReceiveEvent => stream_error(&cmsg!(
+            IoAction::None | IoAction::ReceiveEvent => stream_error(&cmsg!(
                 "INTERNAL ERROR (",
                 self.client_name,
                 "): handleTimeout() unexpected ioAction ",

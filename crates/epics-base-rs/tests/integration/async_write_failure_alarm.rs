@@ -156,3 +156,26 @@ async fn a_failed_write_with_no_device_alarm_raises_nothing() {
         );
     }
 }
+
+/// The completion reads `TSEL` again for its stamp (`recGbl.c:315-323`), and an
+/// `MS` one raises its source's severity in the record that is completing.
+#[epics_macros_rs::epics_test]
+async fn a_tsel_read_at_the_completion_inherits_its_source_s_severity() {
+    let db = build(false).await;
+    db.add_record("SRC", Box::new(AoRecord::new(0.0)))
+        .await
+        .unwrap();
+    {
+        let rec = db.get_record("SRC").unwrap();
+        let mut inst = rec.write();
+        inst.common.sevr = AlarmSeverity::Major;
+        inst.common.stat = alarm_status::HIGH_ALARM;
+    }
+    db.put_record_field_from_ca_no_notify("AO", "TSEL", EpicsValue::String("SRC MS".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        put_and_complete(&db).await,
+        (alarm_status::LINK_ALARM, AlarmSeverity::Major)
+    );
+}

@@ -1120,8 +1120,8 @@ impl MotorRecord {
             return;
         }
         // A put/scan pass that dispatched nothing refreshes the device
-        // status. determine_event's stup==2 clear + ack on the next fresh
-        // status closes the cycle.
+        // status. The next fresh status acknowledges the BUSY STUP and
+        // closes the cycle.
         if reason == ProcReason::NothingDone && self.stat.stup == 0 && self.request_get_info() {
             effects.commands.push(MotorCommand::Poll);
         }
@@ -1900,7 +1900,7 @@ impl MotorRecord {
         // BUSY and fires GET_INFO, then *continues* the pass — it does not
         // early-return — so a user write or device update arriving in the
         // same cycle is not dropped. The data callback returns BUSY to OFF
-        // (process_exit 1498-1502, ported in determine_event).
+        // (process_exit 1498-1502, `after_outputs`).
         let stup_fired = self.stat.stup == 1 && self.request_get_info();
         let mut effects = self.do_process_inner(event);
         if stup_fired {
@@ -1933,11 +1933,6 @@ impl MotorRecord {
     }
 
     fn do_process_inner(&mut self, event: Option<MotorEvent>) -> ProcessEffects {
-        // One-pass STUP acknowledgement mark from determine_event (C
-        // process_exit 1498-1502); consumed here so it never outlives
-        // the pass that carried the callback.
-        let stup_ack = std::mem::take(&mut self.internal.stup_ack);
-
         // C process() 1276-1293: what update_values read, or a settle
         // delay's ACK, makes this a CALLBACK_DATA pass whether or not a
         // put processed the record; a put that rode it gets do_work at the
@@ -1953,7 +1948,7 @@ impl MotorRecord {
                 // lives in check_completion's still-moving path, which
                 // C also runs: the gate only covers the stopped case),
                 // and the next poll evaluates completion.
-                if stup_ack && self.stat.movn == 0 {
+                if self.internal.stup_ack && self.stat.movn == 0 {
                     // C do_work gate (1487-1492): the GET_INFO ack pass
                     // still reaches do_work through the dmov arm, so a
                     // button/tweak latched while the STUP was in flight

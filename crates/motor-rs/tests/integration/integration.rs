@@ -25,6 +25,12 @@ fn polled(
     status
 }
 
+/// A pass as the framework runs it: `process()`, then what is past the outputs.
+fn full_pass(rec: &mut motor_rs::MotorRecord) {
+    rec.process().unwrap();
+    let _ = rec.after_outputs();
+}
+
 fn make_builder(motor: Arc<Mutex<dyn AsynMotor>>) -> MotorBuilder {
     MotorBuilder::new(motor)
         .poll_interval(Duration::from_millis(5))
@@ -72,7 +78,7 @@ async fn test_full_move_via_mailbox() {
     let poll_handle = tokio::spawn(setup.poll_loop.start());
 
     // Consume startup event
-    setup.record.process().unwrap();
+    full_pass(&mut setup.record);
     setup.device_support.write(&mut setup.record).unwrap();
 
     // Write VAL to start move
@@ -80,7 +86,7 @@ async fn test_full_move_via_mailbox() {
         .record
         .put_field("VAL", EpicsValue::Double(10.0))
         .unwrap();
-    setup.record.process().unwrap();
+    full_pass(&mut setup.record);
     setup.device_support.write(&mut setup.record).unwrap();
 
     assert!(setup.record.stat().dmov == 0);
@@ -90,7 +96,7 @@ async fn test_full_move_via_mailbox() {
     let ds_ref = &mut setup.device_support;
     let reached = wait_until(|| {
         // Process record to pick up device updates
-        record_ref.process().unwrap();
+        full_pass(record_ref);
         ds_ref.write(record_ref).unwrap();
         record_ref.stat().dmov != 0
     })
@@ -116,7 +122,7 @@ async fn test_stop_during_move() {
     let poll_handle = tokio::spawn(setup.poll_loop.start());
 
     // Consume startup event
-    setup.record.process().unwrap();
+    full_pass(&mut setup.record);
     setup.device_support.write(&mut setup.record).unwrap();
 
     // Start a move
@@ -128,7 +134,7 @@ async fn test_stop_during_move() {
         .record
         .put_field("VAL", EpicsValue::Double(50.0))
         .unwrap();
-    setup.record.process().unwrap();
+    full_pass(&mut setup.record);
     setup.device_support.write(&mut setup.record).unwrap();
 
     assert!(setup.record.stat().dmov == 0);
@@ -138,7 +144,7 @@ async fn test_stop_during_move() {
         wait_until(|| held.lock().unwrap().position() > 0.0).await,
         "the move never stepped"
     );
-    setup.record.process().unwrap();
+    full_pass(&mut setup.record);
     setup.device_support.write(&mut setup.record).unwrap();
 
     // Issue STOP
@@ -146,14 +152,14 @@ async fn test_stop_during_move() {
         .record
         .put_field("STOP", EpicsValue::Short(1))
         .unwrap();
-    setup.record.process().unwrap();
+    full_pass(&mut setup.record);
     setup.device_support.write(&mut setup.record).unwrap();
 
     // Wait for DMOV
     let record_ref = &mut setup.record;
     let ds_ref = &mut setup.device_support;
     let reached = wait_until(|| {
-        record_ref.process().unwrap();
+        full_pass(record_ref);
         ds_ref.write(record_ref).unwrap();
         record_ref.stat().dmov != 0
     })
@@ -197,7 +203,7 @@ async fn test_delay_via_poll_loop() {
     let poll_handle = tokio::spawn(setup.poll_loop.start());
 
     // Consume startup event
-    setup.record.process().unwrap();
+    full_pass(&mut setup.record);
     setup.device_support.write(&mut setup.record).unwrap();
 
     // Start move
@@ -205,7 +211,7 @@ async fn test_delay_via_poll_loop() {
         .record
         .put_field("VAL", EpicsValue::Double(5.0))
         .unwrap();
-    setup.record.process().unwrap();
+    full_pass(&mut setup.record);
     setup.device_support.write(&mut setup.record).unwrap();
 
     // Wait for DMOV=true (should take >50ms due to DLY)
@@ -213,7 +219,7 @@ async fn test_delay_via_poll_loop() {
     let record_ref = &mut setup.record;
     let ds_ref = &mut setup.device_support;
     let reached = wait_until(|| {
-        record_ref.process().unwrap();
+        full_pass(record_ref);
         ds_ref.write(record_ref).unwrap();
         record_ref.stat().dmov != 0
     })
@@ -260,7 +266,7 @@ async fn test_backlash_via_mailbox() {
     let poll_handle = tokio::spawn(setup.poll_loop.start());
 
     // Consume startup event
-    setup.record.process().unwrap();
+    full_pass(&mut setup.record);
     setup.device_support.write(&mut setup.record).unwrap();
 
     // Move in negative direction to trigger backlash
@@ -268,7 +274,7 @@ async fn test_backlash_via_mailbox() {
         .record
         .put_field("VAL", EpicsValue::Double(-10.0))
         .unwrap();
-    setup.record.process().unwrap();
+    full_pass(&mut setup.record);
     setup.device_support.write(&mut setup.record).unwrap();
 
     assert!(setup.record.stat().dmov == 0);
@@ -277,7 +283,7 @@ async fn test_backlash_via_mailbox() {
     let record_ref = &mut setup.record;
     let ds_ref = &mut setup.device_support;
     let reached = wait_until(|| {
-        record_ref.process().unwrap();
+        full_pass(record_ref);
         ds_ref.write(record_ref).unwrap();
         record_ref.stat().dmov != 0
     })

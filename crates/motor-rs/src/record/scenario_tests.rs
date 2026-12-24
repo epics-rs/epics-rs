@@ -32,6 +32,12 @@ fn wait_until(mut fact: impl FnMut() -> bool) -> bool {
 /// `make_record`'s motor resolution, EGU per step.
 const MRES: f64 = 0.001;
 
+/// A pass as the framework runs it: `process()`, then what is past the outputs.
+fn full_pass(rec: &mut MotorRecord) {
+    rec.process().unwrap();
+    let _ = rec.after_outputs();
+}
+
 /// Helper: create a default motor record with typical settings.
 /// The commands of `effects` past the speed writes ahead of them.
 /// Whether `commands` carry a GET_INFO.
@@ -758,10 +764,10 @@ fn stup_protocol_round_trip_through_live_path() {
 
     let mut rec = make_record();
     rec.set_device_state(state.clone());
-    rec.process().unwrap(); // startup
+    full_pass(&mut rec); // startup
 
     rec.put_field("STUP", EpicsValue::Short(1)).unwrap();
-    rec.process().unwrap();
+    full_pass(&mut rec);
     assert_eq!(rec.get_field("STUP"), Some(EpicsValue::Short(2)), "BUSY");
     let actions = state.lock().unwrap().pending_actions.take().unwrap();
     assert!(
@@ -777,7 +783,7 @@ fn stup_protocol_round_trip_through_live_path() {
             status: idle,
         });
     }
-    rec.process().unwrap();
+    full_pass(&mut rec);
     assert_eq!(rec.get_field("STUP"), Some(EpicsValue::Short(0)), "OFF");
 }
 
@@ -1080,13 +1086,13 @@ fn noop_put_pass_fires_implicit_get_info_through_live_path() {
 
     let mut rec = make_record();
     rec.set_device_state(state.clone());
-    rec.process().unwrap(); // startup
+    full_pass(&mut rec); // startup
     state.lock().unwrap().pending_actions.take();
 
     // HLM is pp(TRUE) in C with no dispatch of its own: the put pass
     // reaches the chain end having done nothing.
     rec.put_field("HLM", EpicsValue::Double(50.0)).unwrap();
-    rec.process().unwrap();
+    full_pass(&mut rec);
     assert_eq!(rec.get_field("STUP"), Some(EpicsValue::Short(2)), "BUSY");
     let actions = state.lock().unwrap().pending_actions.take().unwrap();
     assert!(
@@ -1096,7 +1102,7 @@ fn noop_put_pass_fires_implicit_get_info_through_live_path() {
 
     // The data callback acknowledges and must not re-trigger.
     state.lock().unwrap().latest_status = Some(idle_status_at(2, 0.0));
-    rec.process().unwrap();
+    full_pass(&mut rec);
     assert_eq!(rec.get_field("STUP"), Some(EpicsValue::Short(0)), "OFF");
     let ack = state.lock().unwrap().pending_actions.take();
     assert!(
@@ -1106,7 +1112,7 @@ fn noop_put_pass_fires_implicit_get_info_through_live_path() {
 
     // A plain idle poll is also a CALLBACK_DATA pass: no refresh.
     state.lock().unwrap().latest_status = Some(idle_status_at(3, 0.0));
-    rec.process().unwrap();
+    full_pass(&mut rec);
     assert_eq!(rec.get_field("STUP"), Some(EpicsValue::Short(0)));
     let poll = state.lock().unwrap().pending_actions.take();
     assert!(poll.is_none_or(|a| !sends_get_info(&a.commands)));

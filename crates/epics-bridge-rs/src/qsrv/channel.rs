@@ -287,15 +287,30 @@ impl MemberChannel {
         View::of_addr(addr, &self.field, self.string_view, &self.value_filters)
     }
 
-    /// The value a read of this member serves: the field's value through
-    /// the member's own filter chain ([`View::read`]).
+    /// `filters`, one of this member's two chains, opened on the member's
+    /// address as pvxs opens its `Channel` (`ioc/channel.cpp:29-95`). The
+    /// filters in it are the member's own, so their state is shared.
+    pub(super) fn open(
+        &self,
+        filters: &epics_base_rs::server::database::filters::FilterChain,
+        addr: Option<&ChannelAddr>,
+    ) -> epics_base_rs::server::database::filters::FilterChain {
+        filters
+            .clone()
+            .open(addr.map_or(1, |addr| addr.channel_no_elements(self.string_view)))
+    }
+
+    /// The value a read of this member at `addr` serves: the field's value
+    /// through the member's own filter chain ([`View::read`]).
     pub(super) fn read_with(
         &self,
         instance: &epics_base_rs::server::record::RecordInstance,
+        addr: &ChannelAddr,
         view: View,
     ) -> Option<epics_base_rs::types::EpicsValue> {
         let raw = instance.channel_field_value(&self.field, false)?;
-        Some(view.read(instance.log_head(), raw, &self.value_filters))
+        let filters = self.open(&self.value_filters, Some(addr));
+        Some(view.read(instance.log_head(), raw, &filters))
     }
 
     /// [`Self::read_with`] with the field's full metadata attached — the
@@ -311,11 +326,13 @@ impl MemberChannel {
     pub(super) fn snapshot_in(
         &self,
         instance: &epics_base_rs::server::record::RecordInstance,
+        addr: &ChannelAddr,
         view: View,
         backing: epics_base_rs::server::database::LinkBacking<'_>,
     ) -> Option<epics_base_rs::server::snapshot::Snapshot> {
         let snap = instance.channel_snapshot_for_field(&self.field, false, backing)?;
-        Some(view.read_snapshot(snap, &self.value_filters))
+        let filters = self.open(&self.value_filters, Some(addr));
+        Some(view.read_snapshot(snap, &filters))
     }
 
     /// Serve a value event's `log` over this member's `snap`, as pvxs reads
@@ -487,7 +504,6 @@ impl BridgeChannel {
             })?
         };
         let parsed = value.name;
-        let channel_filters = std::sync::Arc::new(value.chain);
         // The `$` modifier (C `dbChannel.c:486-505`) is innermost in the
         // channel name (`REC.FIELD$[range]{json}`); `split_channel_name` has
         // already peeled `{json}` and `[range]`, and the parse peels the `$`.
@@ -509,10 +525,11 @@ impl BridgeChannel {
         // `Invalid PV:`, `ioc/channel.cpp:29-38`). Falling through used to
         // fabricate an NTScalar double prototype the client would connect to
         // and then fail every operation against (pvxs#193, server half).
-        let (addr, view) = ChannelAddr::of(&db, &rec, &field_upper)
+        let (addr, view, channel_filters) = ChannelAddr::of(&db, &rec, &field_upper)
             .and_then(|addr| {
-                let view = View::of_addr(&addr, &field_upper, string_view, &channel_filters)?;
-                Some((addr, view))
+                let filters = value.chain.open(addr.channel_no_elements(string_view));
+                let view = View::of_addr(&addr, &field_upper, string_view, &filters)?;
+                Some((addr, view, std::sync::Arc::new(filters)))
             })
             .ok_or_else(|| BridgeError::FieldNotFound {
                 record: String::from_utf8_lossy(record_name).into_owned(),
@@ -1009,8 +1026,12 @@ mod tests {
     /// with the parsed filter chain rather than rejected.
     #[tokio::test]
     async fn channel_filter_accepts_documented_json5_arr() {
-        let db = db_with_rec().await;
-        let ch = BridgeChannel::new(db, br#"REC.{"arr":{s:2,i:2,e:8}}"#)
+        use epics_base_rs::server::records::waveform::WaveformRecord;
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("WF", Box::new(WaveformRecord::new(10, DbFieldType::Double)))
+            .await
+            .unwrap();
+        let ch = BridgeChannel::new(db, br#"WF.{"arr":{s:2,i:2,e:8}}"#)
             .await
             .expect("documented JSON5 arr filter must create the channel");
         assert_eq!(ch.channel_filters.len(), 1);

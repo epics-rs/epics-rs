@@ -328,17 +328,22 @@ async fn a_cycle_posts_np_go_load_and_a_moved_step() {
     assert_eq!(take(), ["GO 1", "GO 0"]);
 }
 
-/// `wired()` with `link` a CA link to no PV, whose `dbPutLink` fails, and
-/// FLNK set. A later `field()` overrides an earlier one, as `dbLoadRecords`
-/// does. The oracle lines are oracleSscanIoc on the same database.
-async fn failing(link: &str) -> Arc<PvDatabase> {
+/// `wired()` with `links` set over its own and FLNK set. A later `field()`
+/// overrides an earlier one, as `dbLoadRecords` does. The oracle lines are
+/// oracleSscanIoc on the same database.
+async fn wired_with(links: &[(&str, &str)]) -> Arc<PvDatabase> {
     sscan_rs::register_sscan_dbd();
     let base = scanparm("S:mpts NPP", "S:busy NPP");
-    let text = base.trim_end().strip_suffix('}').unwrap();
-    ioc(&format!(
-        "{TARGETS}{text}  field({link}, \"NO:SUCH CA\")\n  field(FLNK, \"S:flnk\")\n}}\n"
-    ))
-    .await
+    let mut text = format!("{TARGETS}{}", base.trim_end().strip_suffix('}').unwrap());
+    for (link, value) in links.iter().chain(&[("FLNK", "S:flnk")]) {
+        text += &format!("  field({link}, \"{value}\")\n");
+    }
+    ioc(&(text + "}\n")).await
+}
+
+/// `wired()` with `link` a CA link to no PV, whose `dbPutLink` fails.
+async fn failing(link: &str) -> Arc<PvDatabase> {
+    wired_with(&[(link, "NO:SUCH CA")]).await
 }
 
 async fn try_put(db: &PvDatabase, field: &str) -> bool {
@@ -395,6 +400,112 @@ async fn a_failed_start_put_returns() {
     assert_eq!(f(&db, "S:go"), 0.0);
     assert_eq!(f(&db, "P.GO"), 1.0);
     assert_eq!(f(&db, "S:flnk"), 0.0);
+}
+
+/// C asks `pvname && pvname[0]` of every link (:157-262), and neither a blank
+/// link nor a constant one has a `pvname`: skipped, not put and failed.
+#[epics_base_rs::epics_test]
+async fn a_link_that_names_nothing_is_skipped() {
+    for text in ["", " ", "\\t", " \\t ", "5"] {
+        // oracle: S:aqt 0.5, S:sc 0, S:go 1, P.GO 0, S:flnk 1.
+        let db = wired_with(&[("OSC", text)]).await;
+        assert!(try_put(&db, "GO").await, "OSC {text:?}");
+        let read = ["S:aqt", "S:sc", "S:go", "P.GO", "S:flnk"].map(|pv| f(&db, pv));
+        assert_eq!(read, [0.5, 0.0, 1.0, 0.0, 1.0], "OSC {text:?}");
+
+        // oracle: S:ar 1, S:load 1, P.LOAD 0, S:flnk 1.
+        let db = wired_with(&[("OAFT", text)]).await;
+        assert!(try_put(&db, "LOAD").await, "OAFT {text:?}");
+        let read = ["S:ar", "S:load", "P.LOAD", "S:flnk"].map(|pv| f(&db, pv));
+        assert_eq!(read, [1.0, 1.0, 0.0, 1.0], "OAFT {text:?}");
+
+        // oracle: S:sc 1, S:go 0, S:load 0, P.GO 0, P.LOAD 0.
+        let db = wired_with(&[("OGO", text), ("OLOAD", text), ("LOAD", "1")]).await;
+        assert!(try_put(&db, "GO").await, "OGO and OLOAD {text:?}");
+        let read = ["S:sc", "S:go", "S:load", "P.GO", "P.LOAD"].map(|pv| f(&db, pv));
+        assert_eq!(read, [1.0, 0.0, 0.0, 0.0, 0.0], "OGO and OLOAD {text:?}");
+    }
+}
+
+/// `if (status)` (:206) reads the last put made: a link skipped after a failed
+/// one leaves its status.
+#[epics_base_rs::epics_test]
+async fn a_link_skipped_after_a_failed_put_does_not_clear_its_status() {
+    for text in ["", " ", "5"] {
+        // oracle: S:sc 0, S:go 0, P.GO 1, S:flnk 0.
+        let db = wired_with(&[("OAR", "NO:SUCH CA"), ("OAFT", text)]).await;
+        assert!(!try_put(&db, "GO").await, "OAFT {text:?}");
+        let read = ["S:sc", "S:go", "P.GO", "S:flnk"].map(|pv| f(&db, pv));
+        assert_eq!(read, [0.0, 0.0, 1.0, 0.0], "OAFT {text:?}");
+    }
+}
+
+#[epics_base_rs::epics_test]
+async fn blanks_around_and_within_a_link_leave_it_wired() {
+    for text in [" S:sc", "S:sc  PP ", "\\tS:sc \\t PP"] {
+        let db = wired_with(&[("OSC", text)]).await;
+        assert!(try_put(&db, "GO").await, "OSC {text:?}");
+        let read = ["S:sc", "S:go", "P.GO"].map(|pv| f(&db, pv));
+        assert_eq!(read, [1.0, 1.0, 0.0], "OSC {text:?}");
+    }
+}
+
+/// The links are `special(SPC_NOMOD)`: `dbPutFieldLink` removes the link before
+/// it refuses the put (`dbAccess.c:1175-1184`), so the name stays and every
+/// `dbPutLink` through it fails. Blanking a link at run time does not unwire it.
+#[epics_base_rs::epics_test]
+async fn a_refused_put_to_a_link_leaves_a_dead_one() {
+    // oracle: P.OSC unchanged; S:aqt 0.5, S:sc 0, S:go 0, P.GO 1, S:flnk 0.
+    for text in [" ", "", "S:sc"] {
+        let db = wired_with(&[]).await;
+        let value = EpicsValue::String(text.into());
+        let refused = db.put_record_field_from_ca("P", "OSC", value).await;
+        assert!(refused.is_err(), "OSC {text:?}");
+        assert!(!try_put(&db, "GO").await, "OSC {text:?}");
+        let read = ["S:aqt", "S:sc", "S:go", "P.GO", "S:flnk"].map(|pv| f(&db, pv));
+        assert_eq!(read, [0.5, 0.0, 0.0, 1.0, 0.0], "OSC {text:?}");
+    }
+}
+
+/// Each `dbPutLink` is handed `&psr->field` (:157-200), and `if (psr->go)`
+/// follows the LOAD group (:208): the chain of OPRE's put moves SP and starts
+/// the scan a put to LOAD did not ask for.
+#[epics_base_rs::epics_test]
+async fn a_put_sends_what_the_chains_ahead_of_it_left() {
+    // oracle: S:sp 7, S:sc 1, S:go 1, S:load 1, P.GO 0, P.LOAD 0.
+    sscan_rs::register_sscan_dbd();
+    let db = ioc(&format!(
+        r#"{TARGETS}{}
+record(calcout, "C:sp") {{ field(CALC, "7") field(OUT, "P.SP") field(FLNK, "C:go") }}
+record(calcout, "C:go") {{ field(CALC, "1") field(OUT, "P.GO") }}
+"#,
+        scanparm("S:mpts NPP", "S:busy NPP")
+    )
+    .replace("\"S:pre\") {}", "\"S:pre\") { field(FLNK, \"C:sp\") }"))
+    .await;
+    put(&db, "LOAD", 1.0).await;
+    let read = ["S:sp", "S:sc", "S:go", "S:load", "P.GO", "P.LOAD"].map(|pv| f(&db, pv));
+    assert_eq!(read, [7.0, 1.0, 1.0, 1.0, 0.0, 0.0]);
+}
+
+/// A GO group whose last chain takes GO back starts nothing (:248).
+#[epics_base_rs::epics_test]
+async fn a_go_taken_back_by_a_put_of_its_group_starts_nothing() {
+    // oracle: S:sc 1, S:go 0, P.GO 0.
+    sscan_rs::register_sscan_dbd();
+    let db = ioc(&format!(
+        r#"{TARGETS}{}
+record(calcout, "C:go") {{ field(CALC, "0") field(OUT, "P.GO") }}
+"#,
+        scanparm("S:mpts NPP", "S:busy NPP")
+    )
+    .replace("\"S:sc\") {}", "\"S:sc\") { field(FLNK, \"C:go\") }"))
+    .await;
+    put(&db, "GO", 1.0).await;
+    assert_eq!(
+        ["S:sc", "S:go", "P.GO"].map(|pv| f(&db, pv)),
+        [1.0, 0.0, 0.0]
+    );
 }
 
 /// STAT and SEVR of P.

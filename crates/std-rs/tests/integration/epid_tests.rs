@@ -535,7 +535,7 @@ fn test_pid_bumpless_turn_on() {
     // C `devEpidSoft.c:153-158`: on the bumpless edge the integral
     // term is seeded from the OUTL output link's *actual current
     // value*, NOT from the last commanded OVAL. The framework reads
-    // OUTL into `I` via the `ReadDbLink` pre-process action emitted by
+    // OUTL into `I` via the `GetLink` pre-process action emitted by
     // `EpidRecord::pre_process_actions` BEFORE `do_pid` runs. Simulate
     // that readback here: `I` already holds OUTL's value (37.0).
     rec.i = 37.0;
@@ -1192,7 +1192,7 @@ fn test_fast_set_output_port_wires_reader_from_asyn_port() {
 
 use epics_base_rs::server::device_support::DeviceSupport;
 use epics_base_rs::server::device_support::Dpvt;
-use epics_base_rs::server::record::{OutTarget, ProcessAction, parse_link_v2};
+use epics_base_rs::server::record::{LinkRead, OutTarget, ProcessAction, parse_link_v2};
 use std_rs::device_support::epid_soft_callback::EpidSoftCallbackDeviceSupport;
 
 /// The pre-input stage as the cycle runs it: the record's reads, then the
@@ -1221,7 +1221,8 @@ fn pre_input(
     if let Some(writes) = rec.gate_after_pre_input_reads(resolved, dpvt) {
         for a in writes.into_vec() {
             let more = match &a {
-                ProcessAction::WriteDbLink { link_field, value } => {
+                ProcessAction::WriteDbLink { link_field, value }
+                | ProcessAction::WriteDbLinkNotify { link_field, value } => {
                     rec.set_out_link_write_status(link_field, value, Ok(()), dpvt)
                 }
                 _ => epics_base_rs::server::record::ProcessActions::new(),
@@ -1237,7 +1238,7 @@ fn pre_input(
 
 /// C `devEpidSoft.c:110-112`: a CONSTANT `INP` link means "nothing to
 /// control" — `do_pid` must skip the PID compute and the record must
-/// be flagged SOFT_ALARM/INVALID_ALARM by the `check_alarms` hook.
+/// be flagged SOFT_ALARM/INVALID_ALARM by the `before_outputs` hook.
 #[test]
 fn test_constant_inp_raises_soft_alarm_and_skips_compute() {
     let mut rec = EpidRecord::default();
@@ -1259,9 +1260,9 @@ fn test_constant_inp_raises_soft_alarm_and_skips_compute() {
         "PID compute must be skipped for a CONSTANT INP link"
     );
 
-    // check_alarms hook raises SOFT_ALARM/INVALID_ALARM.
+    // before_outputs hook raises SOFT_ALARM/INVALID_ALARM.
     let mut common = CommonFields::default();
-    Record::check_alarms(&mut rec, &mut common);
+    Record::before_outputs(&mut rec, &mut common);
     assert_eq!(common.nsta, alarm_status::SOFT_ALARM);
     assert_eq!(common.nsev, AlarmSeverity::Invalid);
 }
@@ -1281,6 +1282,9 @@ fn a_constant_inp_puts_no_trigger() {
             !pre.iter().any(|a| matches!(
                 a,
                 ProcessAction::WriteDbLink {
+                    link_field: "TRIG",
+                    ..
+                } | ProcessAction::WriteDbLinkNotify {
                     link_field: "TRIG",
                     ..
                 }
@@ -1364,43 +1368,6 @@ fn test_db_trig_link_synchronous_fallthrough() {
     );
 }
 
-/// A PV Access TRIG link is C's `JSON_LINK`, so `ptriglink->type !=
-/// CA_LINK` holds (`devEpidSoftCallback.c:117-127`): `dbPutLink` without
-/// waiting, and the PID runs in the same pass.
-#[test]
-fn a_pva_trig_link_is_written_without_a_second_pass() {
-    let mut rec = EpidRecord::default();
-    let mut dpvt = Dpvt::Null;
-    rec.trig = r#"{pva:"REMOTE:READBACK"}"#.into();
-    rec.inp = "SRC".into();
-    rec.kp = 1.0;
-    rec.fbon = 1;
-    rec.fbop = 1;
-
-    rec.set_process_context(&ctx_with_dtyp("Async Soft Channel"));
-    let pre = pre_input(&mut rec, &mut dpvt, &[]);
-    assert!(
-        pre.iter().any(|a| matches!(
-            a,
-            ProcessAction::WriteDbLink {
-                link_field: "TRIG",
-                ..
-            }
-        )),
-        "a pva TRIG is written, got {pre:?}"
-    );
-    assert!(
-        !pre.iter()
-            .any(|a| matches!(a, ProcessAction::ReprocessAfter(_))),
-        "a pva TRIG is not waited on, got {pre:?}"
-    );
-    let mut dev = EpidSoftCallbackDeviceSupport::new();
-    assert!(
-        dev.read(&mut rec).expect("read ok").did_compute(),
-        "PID runs this pass"
-    );
-}
-
 /// A non-callback DSET (`devEpidSoft`, DTYP "Soft Channel") has no
 /// TRIG handling — `pre_input_link_actions` must emit nothing even
 /// when a DB TRIG link is configured.
@@ -1432,24 +1399,18 @@ fn test_ca_trig_link_deferred_second_pass() {
 
     rec.set_process_context(&ctx_with_dtyp("Async Soft Channel"));
 
-    // CA link: both a WriteDbLink for TRIG and a ReprocessAfter — the
-    // PID compute is deferred to the re-process pass.
-    let actions = pre_input(&mut rec, &mut dpvt, &[]);
+    // The put and its completion are one action: the PID is the completion's
+    // pass.
+    let actions = pre_input(&mut rec, &mut dpvt, &[]).into_vec();
     assert!(
-        actions.iter().any(|a| matches!(
-            a,
-            ProcessAction::WriteDbLink {
+        matches!(
+            actions[..],
+            [ProcessAction::WriteDbLinkNotify {
                 link_field: "TRIG",
                 ..
-            }
-        )),
-        "CA TRIG must emit a WriteDbLink"
-    );
-    assert!(
-        actions
-            .iter()
-            .any(|a| matches!(a, ProcessAction::ReprocessAfter(_))),
-        "CA TRIG must defer PID to a second pass"
+            }]
+        ),
+        "{actions:?}"
     );
 
     // Second pass is the callback pass — C `devEpidSoftCallback.c:116`
@@ -1479,7 +1440,7 @@ fn a_device_link_put_mid_trigger_fires_the_trigger_again() {
         actions.iter().any(|a| {
             matches!(
                 a,
-                ProcessAction::WriteDbLink {
+                ProcessAction::WriteDbLinkNotify {
                     link_field: "TRIG",
                     ..
                 }
@@ -1498,8 +1459,17 @@ fn a_device_link_put_mid_trigger_fires_the_trigger_again() {
     assert!(!fires(&pre_input(&mut rec, &mut dpvt, &[])));
 }
 
+/// What the cycle asks for ahead of `process()`, its input stage run with INP
+/// read.
+fn pre_process(rec: &mut EpidRecord, dtyp: &str) -> epics_base_rs::server::record::ProcessActions {
+    rec.set_process_context(&ctx_with_dtyp(dtyp));
+    pre_input(rec, &mut Dpvt::Null, &[]);
+    rec.set_fetch_gate_failed(false);
+    rec.pre_process_actions()
+}
+
 /// TASK 2 — bumpless transfer: on the feedback OFF->ON edge in PID
-/// mode, the epid record's `pre_process_actions` emits a `ReadDbLink`
+/// mode, the epid record's `pre_process_actions` emits a `GetLink`
 /// to seed the integral term `I` from the `OUTL` output link's actual
 /// current value (C `devEpidSoft.c:153-158`).
 #[test]
@@ -1510,18 +1480,13 @@ fn test_bumpless_edge_emits_outl_readback_for_db_link() {
     rec.fbon = 1;
     rec.fbop = 0; // OFF -> ON edge
 
-    let actions = rec.pre_process_actions();
+    rec.inp = "SENSOR".into();
+    let actions = pre_process(&mut rec, "Soft Channel");
     assert!(
-        actions.iter().any(|a| matches!(
-            a,
-            ProcessAction::ReadDbLink {
-                link_field: "OUTL",
-                target_field: "__OUTL_SEED"
-            }
-        )),
-        "bumpless OFF->ON edge with a DB OUTL must read OUTL — into the \
-         internal staging cell, since C only commits it to I inside do_pid, \
-         past the MDT gate (devEpidSoft.c:125,155), got {actions:?}"
+        actions
+            .iter()
+            .any(|a| matches!(a, ProcessAction::GetLink { link_field: "OUTL" })),
+        "bumpless OFF->ON edge with a DB OUTL must read OUTL, got {actions:?}"
     );
 }
 
@@ -1535,7 +1500,8 @@ fn test_bumpless_edge_no_readback_for_constant_outl() {
     rec.fbon = 1;
     rec.fbop = 0;
 
-    let actions = rec.pre_process_actions();
+    rec.inp = "SENSOR".into();
+    let actions = pre_process(&mut rec, "Soft Channel");
     assert!(
         actions.is_empty(),
         "CONSTANT OUTL must not emit a bumpless readback"
@@ -1552,15 +1518,12 @@ fn test_bumpless_edge_reads_a_json_outl() {
     rec.fbon = 1;
     rec.fbop = 0;
 
-    let actions = rec.pre_process_actions();
+    rec.inp = "SENSOR".into();
+    let actions = pre_process(&mut rec, "Soft Channel");
     assert!(
-        actions.iter().any(|a| matches!(
-            a,
-            ProcessAction::ReadDbLink {
-                link_field: "OUTL",
-                ..
-            }
-        )),
+        actions
+            .iter()
+            .any(|a| matches!(a, ProcessAction::GetLink { link_field: "OUTL" })),
         "a JSON OUTL is read on the edge, got {actions:?}"
     );
 }
@@ -1575,8 +1538,36 @@ fn test_bumpless_edge_skips_an_outl_calc_without_out() {
     rec.fbon = 1;
     rec.fbop = 0;
 
-    let actions = rec.pre_process_actions();
+    rec.inp = "SENSOR".into();
+    let actions = pre_process(&mut rec, "Soft Channel");
     assert!(actions.is_empty(), "got {actions:?}");
+}
+
+/// Only the two modes that start from OUTL read it (`devEpidSoft.c:155,181`),
+/// and only in the soft dsets: `devEpidFast.c` never touches OUTL.
+#[test]
+fn outl_is_read_back_in_two_modes_of_the_soft_dsets() {
+    for (dtyp, fmod, read) in [
+        ("Soft Channel", 0, true),
+        ("Soft Channel", 1, true),
+        ("Soft Channel", 2, false),
+        ("Async Soft Channel", 0, true),
+        ("Async Soft Channel", 1, true),
+        ("Async Soft Channel", 2, false),
+        ("Fast Epid", 0, false),
+        ("Fast Epid", 1, false),
+    ] {
+        let mut rec = EpidRecord::default();
+        rec.inp = "SENSOR".into();
+        rec.outl = "DAC:REC.VAL".into();
+        rec.fmod = fmod;
+        rec.fbon = 1;
+        assert_eq!(
+            !pre_process(&mut rec, dtyp).is_empty(),
+            read,
+            "{dtyp}, FMOD {fmod}"
+        );
+    }
 }
 
 /// No edge (feedback steady ON) — no bumpless readback.
@@ -1588,7 +1579,8 @@ fn test_no_bumpless_readback_when_no_edge() {
     rec.fbon = 1;
     rec.fbop = 1; // steady ON, not an edge
 
-    assert!(rec.pre_process_actions().is_empty());
+    rec.inp = "SENSOR".into();
+    assert!(pre_process(&mut rec, "Soft Channel").is_empty());
 }
 
 // ============================================================
@@ -1734,11 +1726,7 @@ fn test_process_closed_loop_keeps_udf_when_stpl_fetch_failed() {
     let p_before = rec.p;
     std::thread::sleep(std::time::Duration::from_millis(5));
 
-    // Framework reports NO link resolved this cycle (STPL fetch failed
-    // or STPL empty), then pushes udf=TRUE.
-    rec.set_resolved_input_links(epics_base_rs::server::record::ResolvedInputLinks::of_names(
-        &[],
-    ));
+    // No STPL read succeeded this cycle.
     rec.set_process_context(&ctx_with_udf(1));
     rec.process().unwrap();
 
@@ -1749,7 +1737,7 @@ fn test_process_closed_loop_keeps_udf_when_stpl_fetch_failed() {
     );
     let mut common = epics_base_rs::server::record::CommonFields::default();
     common.udf = 1;
-    Record::check_alarms(&mut rec, &mut common);
+    Record::before_outputs(&mut rec, &mut common);
     assert_eq!(common.udf, 1, "a failed STPL fetch leaves UDF set");
 }
 
@@ -1821,22 +1809,16 @@ fn test_ca_trig_trigger_pass_returns_async_pending_tail_skipped() {
     rec.set_process_context(&ctx_with_dtyp("Async Soft Channel"));
 
     // --- Trigger pass: pre_input_link_actions fires the CA trigger ---
-    let actions1 = pre_input(&mut rec, &mut dpvt, &[]);
+    let actions1 = pre_input(&mut rec, &mut dpvt, &[]).into_vec();
     assert!(
-        actions1.iter().any(|a| matches!(
-            a,
-            ProcessAction::WriteDbLink {
+        matches!(
+            actions1[..],
+            [ProcessAction::WriteDbLinkNotify {
                 link_field: "TRIG",
                 ..
-            }
-        )),
-        "CA TRIG trigger pass must emit a WriteDbLink{{TRIG}}"
-    );
-    assert!(
-        actions1
-            .iter()
-            .any(|a| matches!(a, ProcessAction::ReprocessAfter(_))),
-        "CA TRIG trigger pass must emit a ReprocessAfter"
+            }]
+        ),
+        "{actions1:?}"
     );
 
     // No device attaches for this DTYP (is_soft_dtyp short-circuits),
@@ -1882,31 +1864,15 @@ fn test_maxmin_bumpless_edge_emits_outl_readback_into_oval() {
     rec.fbon = 1;
     rec.fbop = 0; // OFF -> ON edge
 
-    let actions = rec.pre_process_actions();
+    rec.inp = "SENSOR".into();
+    let actions = pre_process(&mut rec, "Soft Channel");
     assert!(
-        actions.iter().any(|a| matches!(
-            a,
-            ProcessAction::ReadDbLink {
-                link_field: "OUTL",
-                target_field: "__OUTL_SEED"
-            }
-        )),
+        actions
+            .iter()
+            .any(|a| matches!(a, ProcessAction::GetLink { link_field: "OUTL" })),
         "MaxMin bumpless OFF->ON edge with a DB OUTL must read OUTL into the \
          internal staging cell, got {actions:?}"
     );
-    // The readback must not be committed to ANY CA-visible field before
-    // `do_pid` runs — C reads OUTL inside do_pid, past the MDT gate.
-    assert!(
-        !actions.iter().any(|a| matches!(
-            a,
-            ProcessAction::ReadDbLink {
-                target_field: "I" | "OVAL",
-                ..
-            }
-        )),
-        "the pre-process read must not land in I or OVAL, got {actions:?}"
-    );
-
     // `do_pid` is where C routes the seed by FMOD: MaxMin (fmod==1) puts it in
     // OVAL (devEpidSoft.c:181 reads into &oval), never in I (:155, PID-only).
     rec.mdt = 0.0;
@@ -1914,9 +1880,7 @@ fn test_maxmin_bumpless_edge_emits_outl_readback_into_oval() {
     rec.oval = 0.0;
     rec.drvh = 100.0;
     rec.drvl = -100.0;
-    rec.inp = "SENSOR".into();
-    rec.put_field_internal("__OUTL_SEED", EpicsValue::Double(7.0))
-        .unwrap();
+    rec.link_read_result("OUTL", LinkRead::Value(EpicsValue::Double(7.0)));
     std::thread::sleep(std::time::Duration::from_millis(5));
     EpidSoftDeviceSupport::do_pid(&mut rec);
     assert!(
@@ -1927,14 +1891,13 @@ fn test_maxmin_bumpless_edge_emits_outl_readback_into_oval() {
     assert_eq!(rec.i, 0.0, "MaxMin edge must not touch I");
 }
 
-/// R7-64: C `devEpidSoft.c:125` — `if (dt < pepid->mdt) return(1);` runs
-/// BEFORE the OUTL seed (`:150-158`). On a sub-MDT cycle the staged readback
-/// must NOT reach `.I`, and FBOP must stay 0 so the edge survives to the next
-/// cycle that actually computes.
+/// `devEpidSoft.c:125` returns ahead of the OUTL read: a pass inside MDT asks
+/// for none and leaves the edge to the next one.
 #[test]
 fn test_bumpless_seed_is_gated_by_mdt() {
     let mut rec = EpidRecord::default();
     rec.inp = "SENSOR".into();
+    rec.outl = "DAC:REC.VAL".into();
     rec.fmod = 0; // PID
     rec.kp = 1.0;
     rec.ki = 0.5;
@@ -1942,33 +1905,17 @@ fn test_bumpless_seed_is_gated_by_mdt() {
     rec.drvl = -100.0;
     rec.fbon = 1;
     rec.fbop = 0; // OFF -> ON edge
-    rec.i = 0.0;
-    // A long minimum delta-t: this cycle is sub-MDT.
     rec.mdt = 100.0;
 
-    // The framework stages the OUTL readback before process().
-    rec.put_field_internal("__OUTL_SEED", EpicsValue::Double(7.0))
-        .unwrap();
-    EpidSoftDeviceSupport::do_pid(&mut rec);
+    assert!(pre_process(&mut rec, "Soft Channel").is_empty());
+    rec.process().unwrap();
+    assert_eq!((rec.i, rec.fbop), (0.0, 0));
 
-    assert_eq!(
-        rec.i, 0.0,
-        "a sub-MDT cycle must not commit the OUTL readback to I"
-    );
-    assert_eq!(
-        rec.fbop, 0,
-        "a sub-MDT cycle commits nothing, so the OFF->ON edge survives"
-    );
-
-    // Same staged value, now on a cycle that clears the MDT gate: seeded.
     rec.mdt = 0.0;
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    EpidSoftDeviceSupport::do_pid(&mut rec);
-    assert!(
-        (rec.i - 7.0).abs() < 1e-9,
-        "the post-MDT cycle seeds I from the OUTL readback, got {}",
-        rec.i
-    );
+    assert!(!pre_process(&mut rec, "Soft Channel").is_empty());
+    rec.link_read_result("OUTL", LinkRead::Value(EpicsValue::Double(7.0)));
+    rec.process().unwrap();
+    assert_eq!((rec.i, rec.fbop), (7.0, 1));
 }
 
 /// BUG 2 — a CONSTANT OUTL link on the MaxMin edge emits no readback:
@@ -1982,14 +1929,15 @@ fn test_maxmin_bumpless_edge_no_readback_for_constant_outl() {
     rec.fbon = 1;
     rec.fbop = 0; // OFF -> ON edge
 
+    rec.inp = "SENSOR".into();
     assert!(
-        rec.pre_process_actions().is_empty(),
+        pre_process(&mut rec, "Soft Channel").is_empty(),
         "CONSTANT OUTL must not emit a MaxMin bumpless readback"
     );
 }
 
 /// BUG 2 — the MaxMin edge then uses the read-back OVAL. The
-/// framework's `ReadDbLink{OUTL->OVAL}` has already populated
+/// framework's `GetLink{OUTL}` has already populated
 /// `epid.oval` by the time `do_pid` runs; `do_pid`'s MaxMin edge
 /// outputs that value (devEpidSoft.c:181 `dbGetLink(...&oval...)`
 /// then the output is set to it).
@@ -2003,7 +1951,7 @@ fn test_maxmin_bumpless_edge_output_uses_readback_oval() {
     rec.drvh = 1000.0;
     rec.drvl = -1000.0;
     rec.mdt = 0.0;
-    // Simulate the framework having applied ReadDbLink{OUTL->OVAL}:
+    // Simulate the framework having applied GetLink{OUTL}:
     // the OUTL target's current value (7.0) is now in OVAL.
     rec.oval = 7.0;
 

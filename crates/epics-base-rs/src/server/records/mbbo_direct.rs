@@ -483,6 +483,21 @@ impl Record for MbboDirectRecord {
         }
     }
 
+    /// `devMbboDirectSoft.c:25`, `devMbboDirectSoftCallback.c:33` put the
+    /// DBF_LONG VAL as `DBR_ULONG`.
+    fn output_link_value(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::ULong(self.val))
+    }
+
+    fn output_view(&self) -> Option<OutView<'_>> {
+        Some(OutView::Num(CycleValue::ULong(self.val)))
+    }
+
+    /// `mbboDirectRecord.c:371` puts it to SIOL as `DBR_LONG`.
+    fn simulated_output_value(&self) -> Option<EpicsValue> {
+        self.get_val()
+    }
+
     /// C `devMbboDirectSoftRaw::write_mbbo` (`devMbboDirectSoftRaw.c:40-46`):
     /// `data = prec->rval & prec->mask; dbPutLink(&prec->out, DBR_ULONG, &data,
     /// 1)`.

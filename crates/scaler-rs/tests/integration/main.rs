@@ -11,6 +11,7 @@ mod completion_cycle_log_post;
 mod coutp_double_fire;
 mod coutp_fires_inside_the_put;
 mod dbstatic_dumps_list_scaler;
+mod decided_after_the_outputs;
 mod delayed_callbacks_are_c_callbacks;
 mod display_refresh_is_not_a_process;
 mod done_param_boot_replay;

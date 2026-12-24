@@ -6,18 +6,23 @@
 
 mod common;
 
+mod a_link_the_record_stores_moves_its_lock_set;
 mod dbstatic_dumps_match_oracle;
 mod delay_do_settings_req_resolves;
 mod dtyp_menu_follows_device_registration_order;
 mod e2e_tests;
 mod epid_dtyp_put_keeps_the_init_dset;
 mod epid_empty_inp_is_constant;
+mod epid_ends_its_cycle_after_outl;
 mod epid_link_failure_raises_link_alarm;
+mod epid_links_read_every_field_type;
 mod epid_monitor_posts_against_its_own_copies;
 mod epid_nan_val_deadband;
+mod epid_reads_outl_back_where_do_pid_does;
 mod epid_rset_metadata;
 mod epid_secondary_monitor_mask;
 mod epid_tests;
+mod epid_waits_for_its_trigger;
 mod fast_epid_db_runs_the_loop;
 mod integration_tests;
 mod nomod_fields_refused_by_the_gate;
@@ -29,6 +34,7 @@ mod throttle_checks_its_out_link_on_accepted_cycles;
 mod throttle_link_put_leaves_the_other_status;
 mod throttle_never_posts_its_old_copies;
 mod throttle_out_refuses_a_hardware_link;
+mod throttle_queued_puts_are_all_sent;
 mod throttle_special_posts_like_the_oracle;
 mod throttle_sync_checks_an_unconnected_sinp;
 mod throttle_sync_posts_value_alone;

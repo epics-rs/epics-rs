@@ -35,6 +35,7 @@
 //! `special()` first (it runs in `dbPut`), then `process()` — which is what the
 //! put owner does.
 
+use epics_base_rs::server::device_support::Dpvt;
 use epics_base_rs::server::record::{ProcessAction, Record};
 use scaler_rs::records::scaler::ScalerRecord;
 
@@ -70,6 +71,23 @@ fn coutp_values(actions: &[ProcessAction]) -> Vec<i16> {
         .collect()
 }
 
+/// One process cycle's puts, each followed by those its report returns.
+fn run_process(rec: &mut ScalerRecord) -> Vec<ProcessAction> {
+    let mut due: std::collections::VecDeque<_> =
+        rec.process().unwrap().actions.into_iter().collect();
+    let mut made = Vec::new();
+    while let Some(action) = due.pop_front() {
+        if let ProcessAction::WriteDbLink { link_field, value } = &action {
+            let next = rec.set_out_link_write_status(link_field, value, Ok(()), &mut Dpvt::Null);
+            for (at, action) in next.into_iter().enumerate() {
+                due.insert(at, action);
+            }
+        }
+        made.push(action);
+    }
+    made
+}
+
 /// One CA put to CNT, in the order the framework performs it: `special()` and
 /// the link writes it queued (C runs them inside `dbPut`), then the `pp(TRUE)`
 /// process cycle. The returned list is every link write the put made.
@@ -77,7 +95,7 @@ fn put_cnt(rec: &mut ScalerRecord, cnt: i16) -> Vec<ProcessAction> {
     rec.cnt = cnt;
     rec.special("CNT", true, &Default::default()).unwrap();
     let mut actions = rec.take_special_actions();
-    actions.extend(rec.process().unwrap().actions);
+    actions.extend(run_process(rec));
     actions
 }
 
@@ -134,10 +152,10 @@ fn r10_61_a_preset_completion_writes_coutp_once() {
 
     // Device support reports acquisition complete (the dset `done()` return).
     rec.set_done();
-    let finish = rec.process().unwrap();
+    let finish = run_process(&mut rec);
 
     assert_eq!(
-        write_fields(&finish.actions),
+        write_fields(&finish),
         vec!["COUT", "COUTP"],
         "no CNT was written, so special() never ran: only process()'s :457/:463 \
          puts fire"

@@ -48,3 +48,35 @@ async fn an_epid_with_no_inp_is_soft_invalid() {
         );
     }
 }
+
+/// Neither soft dset loads INP at init, and `init_record` takes the setpoint
+/// from STPL alone (`epidRecord.c:160-164`).
+#[tokio::test]
+async fn a_number_in_inp_is_no_setpoint() {
+    for dtyp in ["Soft Channel", "Async Soft Channel"] {
+        for (fields, val, udf) in [
+            (r#"field(STPL, "7")"#, 7.0, 0),
+            (r#"field(VAL, "100")"#, 100.0, 0),
+            ("", 0.0, 1),
+        ] {
+            std_rs::register_std_dbd();
+            let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+                .register_record_type("epid", || Box::new(std_rs::EpidRecord::default()))
+                .db_string(
+                    &format!(
+                        r#"record(epid, "PID") {{ field(DTYP, "{dtyp}") field(INP, "5") {fields} }}"#
+                    ),
+                    &HashMap::new(),
+                )
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            assert_eq!(
+                (db.get_pv("PID.VAL").unwrap(), db.get_pv("PID.UDF").unwrap()),
+                (EpicsValue::Double(val), EpicsValue::UChar(udf)),
+                "{dtyp}, {fields}"
+            );
+        }
+    }
+}

@@ -7,6 +7,7 @@
 mod common;
 mod passes;
 
+mod a_put_of_out_moves_the_lock_set;
 mod a_refused_move_completes_past_a_full_band;
 mod axis_from_out_link;
 mod axis_write_status;
@@ -59,6 +60,7 @@ mod rlnk_status_is_the_process_status;
 mod sim_motor_create;
 mod stored_accel;
 mod target_without_steps;
+mod the_cycle_ends_after_rlnk;
 mod trace_lines;
 mod write_posts;
 

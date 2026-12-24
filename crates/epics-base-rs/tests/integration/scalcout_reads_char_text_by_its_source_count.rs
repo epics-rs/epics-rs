@@ -125,3 +125,27 @@ async fn over_a_db_link() {
 async fn over_a_ca_link_of_the_same_ioc() {
     check(" CA").await;
 }
+
+/// The count is the source's own, before the link's filter: one element out
+/// of sixteen is text.
+#[epics_macros_rs::epics_test]
+async fn one_element_picked_by_a_filter_is_text() {
+    let (db, _h) = IocBuilder::new()
+        .register_record_type("scalcout", || Box::new(ScalcoutRecord::default()))
+        .db_string(
+            r#"record(waveform, "W") { field(FTVL, "UCHAR") field(NELM, "16") }
+               record(scalcout, "R") { field(INAA, "W.VAL{\"arr\":{\"s\":1,\"e\":1}}") field(CALC, "AA") }"#,
+            &HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    db.put_record_field_from_ca("W", "VAL", EpicsValue::CharArray(b"hi".as_slice().into()))
+        .await
+        .unwrap();
+    db.process_record_with_links("R", &mut ProcStack::new())
+        .await
+        .unwrap();
+    assert_eq!(text(&db, "R.AA"), "i");
+}

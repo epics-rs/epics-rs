@@ -13,7 +13,7 @@
 //! C can also survive a raced callback, because `delayCallbackFunc`
 //! (`:216-231`) is a guarded two-line transition that never processes the
 //! record. The port's re-entry is a whole `process()`, so a surviving timer
-//! reaches the "done counting?" block (`:470-481`) and fires FLNK a second
+//! reaches the "done counting?" block (`:470-482`) and fires FLNK a second
 //! time DLY seconds after the operator stopped the count.
 
 #![cfg(tokio_backend)]
@@ -96,7 +96,7 @@ async fn cnt_abort_leaves_no_delayed_reentry() {
     let armed = counter(&server).await;
     assert_eq!(
         armed, 0.0,
-        "waiting out DLY reaches no recGblFwdLink (C :470, us != IDLE)"
+        "waiting out DLY reaches no recGblFwdLink (C :471, us != IDLE)"
     );
 
     // The operator changes their mind well inside DLY.

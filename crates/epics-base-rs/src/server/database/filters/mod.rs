@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 use crate::server::pv::MonitorEvent;
 use crate::server::recgbl::EventMask;
+use crate::types::EpicsValue;
 
 pub mod arr;
 pub mod channel;
@@ -129,6 +130,13 @@ pub trait SubscriptionFilter: Send + Sync + 'static {
         input
     }
 
+    /// Whether the filter runs on a channel whose log has `no_elements` when
+    /// it reaches this filter: its `channelRegisterPre`/`Post` setting a
+    /// function. [`FilterChain::open`] asks it once.
+    fn registers(&self, _no_elements: usize) -> bool {
+        true
+    }
+
     /// The field type of the log this filter puts in place of its input's,
     /// as its `channelRegisterPost` sets `probe->field_type` (C
     /// `dbChannelFinalFieldType`); `None` where the log keeps its input's
@@ -163,6 +171,11 @@ pub trait SubscriptionFilter: Send + Sync + 'static {
 #[derive(Default, Clone)]
 pub struct FilterChain {
     filters: Vec<Arc<dyn SubscriptionFilter>>,
+    /// [`Self::open`]ed on a channel of more than one element: the post
+    /// chain gets an array however many the field holds (`dbfl_type_ref`,
+    /// `dbEvent.c:760-770`), a PV that keeps its one element as a scalar
+    /// included.
+    array_channel: bool,
 }
 
 /// The filters in registration order, owned: how a monitor being built takes
@@ -190,6 +203,27 @@ impl FilterChain {
         self.filters.push(filter);
     }
 
+    /// The chain as C `dbChannelOpen` (`dbChannel.c:556-622`) leaves it on a
+    /// channel of `no_elements`: the filters that register for the count the
+    /// ones ahead leave. The channel's room settles this and not what a value
+    /// holds, so every read and update of the channel is filtered alike. A
+    /// chain that is not opened takes each value for what its variant is.
+    pub fn open(self, no_elements: usize) -> Self {
+        let mut n = no_elements;
+        let mut filters = self.filters;
+        filters.retain(|f| {
+            let registers = f.registers(n);
+            if registers {
+                n = f.final_element_count(n);
+            }
+            registers
+        });
+        Self {
+            filters,
+            array_channel: no_elements > 1,
+        }
+    }
+
     /// `true` iff the chain has at least one filter.
     pub fn is_empty(&self) -> bool {
         self.filters.is_empty()
@@ -200,7 +234,16 @@ impl FilterChain {
     /// transformed) event when every filter passes.
     pub fn apply(&self, event: FilteredMonitorEvent) -> Option<FilteredMonitorEvent> {
         let mut current = event;
+        let mut read_as_array = self.array_channel;
         for f in &self.filters {
+            if read_as_array && f.post_chain() {
+                read_as_array = false;
+                let value = current.event.value();
+                if value.as_value().is_some_and(|v| !v.is_array()) {
+                    let scalar = current.event.replace_value(EpicsValue::Long(0));
+                    current.event.replace_value(scalar.into_elements());
+                }
+            }
             current = f.apply(current)?;
         }
         Some(current)
@@ -239,7 +282,11 @@ impl FilterChain {
     /// read (`dbEvent.c:901,923` and `:984-985`).
     pub fn split(&self) -> (Self, Self) {
         let (post, pre) = self.filters.iter().cloned().partition(|f| f.post_chain());
-        (Self { filters: pre }, Self { filters: post })
+        let half = |filters| Self {
+            filters,
+            array_channel: self.array_channel,
+        };
+        (half(pre), half(post))
     }
 
     /// Iterate over the filters in registration order.
@@ -385,6 +432,53 @@ mod tests {
         let out = chain.apply(make_event(1.0)).expect("empty chain passes");
         assert!(
             matches!(out.event.value().as_value().cloned().unwrap(), EpicsValue::Double(v) if v == 1.0)
+        );
+    }
+
+    /// The channel's room decides, whatever a value holds: an opened chain
+    /// slices one element and a PV's bare scalar alike on a channel of more
+    /// than one, and leaves both on a channel of one.
+    #[test]
+    fn an_opened_chain_goes_by_the_channels_room() {
+        let one = || EpicsValue::DoubleArray(vec![7.0].into());
+        let bare = || EpicsValue::Double(7.0);
+        let empty = EpicsValue::DoubleArray(Vec::new().into());
+        let chain = |room| parse_filter_chain(r#"{"arr":{"s":1}}"#).open(room);
+
+        let array = chain(2);
+        assert_eq!(array.len(), 1);
+        assert_eq!(array.final_element_count(2), 1);
+        for value in [one(), bare()] {
+            assert_eq!(read_value(&array, value.clone()), Some(empty.clone()));
+            let (_, post) = array.split();
+            assert_eq!(
+                event_value(&post, value, EventMask::VALUE),
+                Some(empty.clone())
+            );
+        }
+        for room in [0, 1] {
+            let scalar = chain(room);
+            assert!(scalar.is_empty());
+            for value in [one(), bare()] {
+                assert_eq!(read_value(&scalar, value.clone()), Some(value));
+            }
+        }
+    }
+
+    /// Each filter is asked for the count the ones ahead leave
+    /// (`dbChannel.c:606-622`), and the filters that register keep their
+    /// count.
+    #[test]
+    fn a_slice_to_one_element_leaves_the_next_arr_off() {
+        let chain = try_parse_filter_chain(r#"{"arr":{"s":1,"e":1},"arr":{"s":4}}"#)
+            .unwrap()
+            .open(5);
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain.final_element_count(5), 1);
+        let value = EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0].into());
+        assert_eq!(
+            read_value(&chain, value),
+            Some(EpicsValue::DoubleArray(vec![2.0].into()))
         );
     }
 

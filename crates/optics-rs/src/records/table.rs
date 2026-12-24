@@ -15,9 +15,9 @@ use epics_base_rs::server::database::AsyncDbHandle;
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::recgbl::simm::LinkFetch;
 use epics_base_rs::server::record::{
-    CycleMarks, CyclePostMask, FieldDeclaration, FieldDesc, FieldMetadataOverride,
-    InputLinkRequest, LinkRead, LinkReadAs, LinkType, OutTarget, ProcessAction, ProcessActions,
-    ProcessOutcome, Record, ReturnPact, StampPoint,
+    CycleHooks, CycleMarks, CyclePostMask, FieldDeclaration, FieldDesc, FieldMetadataOverride,
+    InputLinkRequest, LinkRead, LinkReadAs, LinkType, OutTarget, OwnFrame, ProcessAction,
+    ProcessActions, ProcessOutcome, Record, ReturnPact, StampPoint,
 };
 use epics_base_rs::types::{EpicsValue, PvString};
 
@@ -559,9 +559,10 @@ pub struct TableRecord {
     #[state]
     curr_aunit: AngleUnit,
 
-    // --- Internal: previous yaw angle (for the YANG offset rotation) ---
+    /// YANG as the put in progress found it; `None` for a put that found the
+    /// record active, from which nothing is derived.
     #[state]
-    curr_yang: f64,
+    put_from_yang: Option<f64>,
 
     /// The literal posts `special()` and `process()` made, a bit per
     /// [`SPECIAL_POSTS`] row; the put or the `monitor()` that follows drains
@@ -820,7 +821,7 @@ impl Default for TableRecord {
             link_kinds: [[LinkKind::Constant; 6]; 7],
             async_ctx: None,
             curr_aunit: AngleUnit::Degrees,
-            curr_yang: 0.0,
+            put_from_yang: None,
             special_posts: 0,
             entry: [[0.0; 6]; 13],
             entry_lvio: 0,
@@ -2707,17 +2708,36 @@ impl TableRecord {
 
 /// `special()`'s and `process()`'s literal-`DBE_VALUE` posts, in
 /// [`TableRecord::special_posts`] bit order.
-static SPECIAL_POSTS: [(epics_base_rs::server::record::FieldIx, CyclePostMask); 5] =
-    epics_base_rs::server::record::declared_post_table(
+static SPECIAL_POSTS: [(epics_base_rs::server::record::FieldIx, CyclePostMask); 36] =
+    epics_base_rs::server::record::uniform_post_table(
         dbd_generated::TABLE_FIELDS,
-        [
-            ("SET", CyclePostMask::Value),
-            ("SYNC", CyclePostMask::Value),
-            ("INIT", CyclePostMask::Value),
-            ("ZERO", CyclePostMask::Value),
-            ("READ", CyclePostMask::Value),
+        &[
+            "SET", "SYNC", "INIT", "ZERO", "READ", "AEGU", //
+            "UHAX", "ULAX", "UHAXR", "ULAXR", "AX0", //
+            "UHAY", "ULAY", "UHAYR", "ULAYR", "AY0", //
+            "UHAZ", "ULAZ", "UHAZR", "ULAZR", "AZ0", //
+            "UHX", "ULX", "UHXR", "ULXR", "X0", //
+            "UHY", "ULY", "UHYR", "ULYR", "Y0", //
+            "UHZ", "ULZ", "UHZR", "ULZR", "Z0",
         ],
+        CyclePostMask::Value,
     );
+
+/// The [`SPECIAL_POSTS`] bits of what `special()` derives for one axis.
+#[derive(Clone, Copy)]
+enum AxisPost {
+    Hi,
+    Lo,
+    HiRel,
+    LoRel,
+    Offset,
+}
+
+impl AxisPost {
+    const fn bit(self, axis: usize) -> u64 {
+        1 << (6 + 5 * axis + self as usize)
+    }
+}
 
 /// The fields C `monitor()` posts when they moved since `process()` saved
 /// them (tableRecord.c:882-915), the thirteen six-element arrays in their
@@ -3111,7 +3131,25 @@ impl Record for TableRecord {
         self.next_write(sv0x, mask, from).into()
     }
 
+    fn cycle_hooks(&self) -> CycleHooks {
+        CycleHooks::ALL.union(CycleHooks::OWN_FRAME)
+    }
+
+    /// C `special()` returns at its top while the record is active
+    /// (tableRecord.c:612-615): what a motor's chain puts in the middle of a
+    /// move is stored, and derives nothing. The rest of it is [`Self::on_put`],
+    /// which a refused store does not reach.
+    fn special_own(&mut self, _field: &str, after: bool, own: OwnFrame<'_>) -> CaResult<()> {
+        if !after {
+            self.put_from_yang = (!own.of(self).pact()).then_some(self.yang);
+        }
+        Ok(())
+    }
+
     fn on_put(&mut self, field: &str) {
+        let Some(old_yang) = self.put_from_yang.take() else {
+            return;
+        };
         match field {
             // Geometry parameter changes -> re-initialize
             "LX" | "LZ" | "SX" | "SY" | "SZ" | "RX" | "RY" | "RZ" => {
@@ -3128,16 +3166,14 @@ impl Record for TableRecord {
                 //   after  (new yang): LocalToLab(ax0)  = RotY(ax0, -new*D2R)
                 // Net: ax0 := RotY(ax0, (old - new)*D2R), mixing the X/Z and
                 // AX/AZ offset components so the user offsets stay physically
-                // fixed as the table yaw changes. on_put fires post-write, so the
-                // old yang is read from curr_yang (mirrors the AUNIT path above).
-                if self.curr_yang != self.yang {
+                // fixed as the table yaw changes.
+                if old_yang != self.yang {
                     let ax0 = self.user_offset();
-                    let tmp = lab_to_local(self.curr_yang, &ax0);
+                    let tmp = lab_to_local(old_yang, &ax0);
                     let rotated = local_to_lab(self.yang, &tmp);
                     self.set_user_offset(&rotated);
                 }
                 self.sync = 1;
-                self.curr_yang = self.yang;
             }
             // Absolute user limits -> update relative
             "UHAX" | "UHAY" | "UHAZ" | "UHX" | "UHY" | "UHZ" | "ULAX" | "ULAY" | "ULAZ" | "ULX"
@@ -3152,11 +3188,13 @@ impl Record for TableRecord {
                     let mut uhaxr = self.user_hi_rel();
                     uhaxr[idx] = uhax[idx] - ax0[idx];
                     self.set_user_hi_rel(&uhaxr);
+                    self.special_posts |= AxisPost::HiRel.bit(idx);
                 } else if let Some(idx) = abs_lo.iter().position(|&f| f == field) {
                     let ulax = self.user_lo_abs();
                     let mut ulaxr = self.user_lo_rel();
                     ulaxr[idx] = ulax[idx] - ax0[idx];
                     self.set_user_lo_rel(&ulaxr);
+                    self.special_posts |= AxisPost::LoRel.bit(idx);
                 }
             }
             // Relative user limits -> update absolute
@@ -3171,11 +3209,13 @@ impl Record for TableRecord {
                     let mut uhax = self.user_hi_abs();
                     uhax[idx] = uhaxr[idx] + ax0[idx];
                     self.set_user_hi_abs(&uhax);
+                    self.special_posts |= AxisPost::Hi.bit(idx);
                 } else if let Some(idx) = rel_lo.iter().position(|&f| f == field) {
                     let ulaxr = self.user_lo_rel();
                     let mut ulax = self.user_lo_abs();
                     ulax[idx] = ulaxr[idx] + ax0[idx];
                     self.set_user_lo_abs(&ulax);
+                    self.special_posts |= AxisPost::Lo.bit(idx);
                 }
             }
             "SSET" => {
@@ -3206,6 +3246,7 @@ impl Record for TableRecord {
                 // Update angle unit label and conversion
                 self.aegu = self.aunit.label().into();
                 self.torad = self.aunit.torad();
+                self.special_posts |= 1 << 5;
 
                 // Convert user limits if unit changed
                 if self.curr_aunit != self.aunit {
@@ -3226,6 +3267,15 @@ impl Record for TableRecord {
                         uhaxr[i] *= convert_fact;
                         ulaxr[i] *= convert_fact;
                         ax0[i] *= convert_fact;
+                        for derived in [
+                            AxisPost::Hi,
+                            AxisPost::Lo,
+                            AxisPost::HiRel,
+                            AxisPost::LoRel,
+                            AxisPost::Offset,
+                        ] {
+                            self.special_posts |= derived.bit(i);
+                        }
                     }
 
                     self.set_user_hi_abs(&uhax);
@@ -3259,10 +3309,10 @@ impl Record for TableRecord {
         m.post_marks(marks, mask);
     }
 
-    /// C `tableRecord.c::special()` posts SET on an `SSET`/`SUSE` write, and
-    /// SYNC, INIT, ZERO or READ on its own write, each with a literal
-    /// `DBE_VALUE` (tableRecord.c:658-679); `process()` posts the one it
-    /// clears (449-503).
+    /// C `tableRecord.c::special()` posts SET on an `SSET`/`SUSE` write, SYNC,
+    /// INIT, ZERO or READ on its own write and what it derives from a limit or
+    /// AUNIT, each with a literal `DBE_VALUE` (tableRecord.c:634-712);
+    /// `process()` posts the one it clears (449-503).
     fn take_cycle_posted_fields(&mut self) -> CycleMarks {
         CycleMarks::of(
             &SPECIAL_POSTS,
@@ -3337,7 +3387,6 @@ impl Record for TableRecord {
                 self.torad = 1.0e-6;
             }
             self.curr_aunit = self.aunit;
-            self.curr_yang = self.yang;
 
             // Initialize geometry
             self.do_init_geometry();
@@ -4011,6 +4060,13 @@ mod tests {
         assert!((t.ax0 - 0.5).abs() < 1e-10, "ax0 = {}", t.ax0);
     }
 
+    /// `dbPut` of an idle record's field.
+    fn put(t: &mut TableRecord, field: &str, value: EpicsValue) {
+        t.put_from_yang = Some(t.yang);
+        t.put_field(field, value).unwrap();
+        t.on_put(field);
+    }
+
     #[test]
     fn test_aunit_conversion_on_put() {
         let mut t = TableRecord::new();
@@ -4020,8 +4076,7 @@ mod tests {
         t.ulax = -10.0;
 
         // Switch to microradians
-        t.put_field("AUNIT", EpicsValue::Enum(1)).unwrap();
-        t.on_put("AUNIT");
+        put(&mut t, "AUNIT", EpicsValue::Enum(1));
 
         let expected_factor = 1.0e6 * D2R;
         assert!(
@@ -4040,20 +4095,17 @@ mod tests {
         // RotY(ax0, -90deg): an X/AX offset rotates fully into Z/AZ.
         let mut t = TableRecord::new();
         t.yang = 0.0;
-        t.curr_yang = 0.0;
         t.ax0 = 1.0;
         t.az0 = 0.0;
         t.x0 = 2.0;
         t.z0 = 0.0;
 
-        t.put_field("YANG", EpicsValue::Double(90.0)).unwrap();
-        t.on_put("YANG");
+        put(&mut t, "YANG", EpicsValue::Double(90.0));
 
         assert!(t.ax0.abs() < 1e-9, "ax0 = {}", t.ax0);
         assert!((t.az0 - 1.0).abs() < 1e-9, "az0 = {}", t.az0);
         assert!(t.x0.abs() < 1e-9, "x0 = {}", t.x0);
         assert!((t.z0 - 2.0).abs() < 1e-9, "z0 = {}", t.z0);
-        assert_eq!(t.curr_yang, 90.0);
     }
 
     /// Runs the move's put chain from `next`, failing the puts `fails` names
@@ -4259,6 +4311,7 @@ mod tests {
             ("ZERO", Some("ZERO")),
             ("READ", Some("READ")),
         ] {
+            t.put_from_yang = Some(t.yang);
             t.on_put(field);
             let posts: Vec<_> = t
                 .take_cycle_posted_fields()

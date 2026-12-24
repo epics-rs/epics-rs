@@ -117,7 +117,7 @@ fn ended(child: &mut Ioc, within: Duration) -> Option<ExitStatus> {
 fn killed_by(mut child: Ioc, rx: &Receiver<String>, sig: i32, within: Duration) {
     let st = ended(&mut child, within).expect("the IOC outlived the signal");
     assert_eq!(st.signal(), Some(sig), "{st:?}");
-    // Ends with the dead child's pipes.
+    // Both readers of the ended child stop at its EOF, and with them `rx`.
     assert!(
         rx.iter().any(|l| l.contains(AT_EXIT)),
         "the exit callbacks did not run"
@@ -340,6 +340,7 @@ async fn a_part_s_sigterm_with_drain_waits_the_grace() {
         Some("1"),
         None,
     );
+    while !rx.recv().expect("the child ended").contains(SERVING) {}
     drains_then_ends(child, rx);
 }
 

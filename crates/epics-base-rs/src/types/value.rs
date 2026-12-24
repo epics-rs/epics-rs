@@ -681,6 +681,27 @@ impl EpicsValue {
         }
     }
 
+    /// A scalar as the one-element array of its type; an array unchanged.
+    pub(crate) fn into_elements(self) -> EpicsValue {
+        match self {
+            Self::Short(v) => Self::ShortArray(vec![v].into()),
+            Self::Float(v) => Self::FloatArray(vec![v].into()),
+            Self::Enum(v) | Self::EnumWithChoices { index: v, .. } => {
+                Self::EnumArray(vec![v].into())
+            }
+            Self::Double(v) => Self::DoubleArray(vec![v].into()),
+            Self::Long(v) => Self::LongArray(vec![v].into()),
+            Self::Int64(v) => Self::Int64Array(vec![v].into()),
+            Self::UInt64(v) => Self::UInt64Array(vec![v].into()),
+            Self::UShort(v) => Self::UShortArray(vec![v].into()),
+            Self::ULong(v) => Self::ULongArray(vec![v].into()),
+            Self::UChar(v) => Self::UCharArray(vec![v].into()),
+            Self::Char(v) => Self::CharArray(vec![v].into()),
+            Self::String(v) => Self::StringArray(vec![v].into()),
+            array => array,
+        }
+    }
+
     /// True iff this value is an array variant, whatever its length.
     ///
     /// The port's stand-in for C's `no_elements > 1` destination test

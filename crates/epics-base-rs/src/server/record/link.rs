@@ -1610,7 +1610,8 @@ struct DbAddrCell {
     lent: parking_lot::Mutex<Vec<(u64, std::sync::Arc<super::record_instance::ResolvedTarget>)>>,
     /// C `dbDbInitLink`'s `precord` for a forward link: the target's
     /// record-table index, bound when the link is initialised or put
-    /// (`dbInitLink` / `dbAddLink`) and only read by a dispatch; `0` unbound.
+    /// (`dbInitLink` / `dbAddLink`) or a name changes, and only read by a
+    /// dispatch; `0` unbound.
     forward: std::sync::atomic::AtomicU32,
 }
 
@@ -1798,14 +1799,16 @@ impl std::fmt::Debug for DbAddrCell {
 
 impl DbLink {
     /// Bind this forward link to its local target, as `dbDbInitLink` sets
-    /// `precord`; only the init pass and a link put bind.
-    pub(crate) fn bind_forward(&self, target: crate::server::database::RecordIdx) {
-        self.addr
-            .forward
-            .store(target.raw(), std::sync::atomic::Ordering::Relaxed);
+    /// `precord`, or unbind it. `PvDatabase::bind_forward` is the caller.
+    pub(crate) fn bind_forward(&self, target: Option<crate::server::database::RecordIdx>) {
+        self.addr.forward.store(
+            target.map_or(0, crate::server::database::RecordIdx::raw),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
-    /// The target [`Self::bind_forward`] bound, `None` before a bind.
+    /// The target [`Self::bind_forward`] bound, `None` before a bind and
+    /// while the name reaches no record.
     #[inline(always)]
     pub(crate) fn forward(&self) -> Option<crate::server::database::RecordIdx> {
         crate::server::database::RecordIdx::from_raw(

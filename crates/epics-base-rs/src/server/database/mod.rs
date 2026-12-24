@@ -110,6 +110,7 @@ pub mod destroy_signal_hook {
         });
     }
 }
+use record_lock::Membership;
 pub(crate) use record_lock::{
     CycleHints, FrameGate, InFrame, InitPass, LockRecord, OwedRead, ReadWait, SetGuard,
     owe_callback, owe_cvt, owe_read,
@@ -749,7 +750,7 @@ impl CpRegistry {
 /// frame a `&str` and the frame hashes it back into the records map once per
 /// record per cycle, re-deriving what the list already knew. It is held
 /// STRONGLY: a key leaving the bucket and its record being destroyed are one
-/// operation (`remove_record_entry` takes the key out as it destroys the
+/// operation (`remove_record` takes the key out as it destroys the
 /// instance), and a handle that outlives its key is caught by `is_destroyed`
 /// under the data lock the frame takes anyway. A `Weak` here was a second,
 /// weaker encoding of the same fact, and it cost a `compare_exchange` loop per
@@ -1031,6 +1032,10 @@ struct PvDatabaseInner {
     /// Unlisted: C has no such gate (its record load is single-threaded), so
     /// `epicsMutexShowAll` has no entry for it.
     registration_mutex: crate::runtime::sync::UnlistedPriorityInheritanceMutex<()>,
+    /// The names of the records being created and not yet in `records`
+    /// ([`NameInCreation`]). Looked up and entered under
+    /// [`Self::registration_mutex`].
+    names_in_creation: std::sync::Mutex<std::collections::HashSet<RecordName>>,
     /// The IOC lifecycle phase — the port's `iocInit` boundary. See
     /// [`DbInitPhase`], [`PvDatabase::begin_load`],
     /// [`PvDatabase::schedule_record_init`] and [`PvDatabase::ioc_init`].
@@ -1267,7 +1272,7 @@ pub(super) fn map_read_held() -> bool {
 /// `read_recursive` a reader is parked only by an ACTIVE writer, so a
 /// reader that already holds a set is never wedged by a writer.
 ///
-/// The writer side needs the converse rule. `remove_record_entry` holds the
+/// The writer side needs the converse rule. `remove_record` holds the
 /// removed record's lock set while it takes the write lock — its `destroy`
 /// must be exclusive against a process cycle — so a reader that takes a
 /// FRESH lock set under its read guard can be the reader that writer waits
@@ -1344,6 +1349,67 @@ impl Drop for PvDatabaseInner {
         for rec in self.records.lock.get_mut().values() {
             let _ = rec.write().destroy();
         }
+    }
+}
+
+/// A record being added, which no forward link reaches until this is dropped:
+/// its init has ended then, or is owed to `iocInit`.
+struct Opening<'a> {
+    db: &'a PvDatabase,
+    name: RecordName,
+    rec: Arc<RecordCell>,
+}
+
+impl<'a> Opening<'a> {
+    fn new(db: &'a PvDatabase, name: &RecordName, rec: &Arc<RecordCell>) -> Self {
+        rec.set_takes_forwards(false);
+        Self {
+            db,
+            name: name.clone(),
+            rec: rec.clone(),
+        }
+    }
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        self.db
+            .hold_membership(&self.name, Membership::Opens, "add_loaded_record")
+            .open(&self.rec);
+    }
+}
+
+/// A name taken for a record that is being created, until the record is
+/// published or its creation fails. [`PvDatabase::check_name_free`] refuses
+/// it as it refuses the record's own.
+struct NameInCreation<'a> {
+    db: &'a PvDatabase,
+    name: RecordName,
+}
+
+impl<'a> NameInCreation<'a> {
+    /// The caller holds L46 since it found the name free.
+    fn enter(db: &'a PvDatabase, name: &RecordName) -> Self {
+        db.inner
+            .names_in_creation
+            .lock()
+            .unwrap()
+            .insert(name.clone());
+        Self {
+            db,
+            name: name.clone(),
+        }
+    }
+}
+
+impl Drop for NameInCreation<'_> {
+    fn drop(&mut self) {
+        self.db
+            .inner
+            .names_in_creation
+            .lock()
+            .unwrap()
+            .remove(&self.name);
     }
 }
 
@@ -1770,6 +1836,7 @@ impl PvDatabase {
                     registration_mutex: crate::runtime::sync::UnlistedPriorityInheritanceMutex::new(
                         (),
                     ),
+                    names_in_creation: Default::default(),
                     init_phase: std::sync::Mutex::new(DbInitPhase::Unloaded),
                     ioc_built: std::sync::Mutex::new(false),
                     record_init_waiting: std::sync::Mutex::new(HashMap::new()),
@@ -1912,14 +1979,13 @@ impl PvDatabase {
     ) -> Arc<crate::server::cvt_bpt::BreakTableRegistry> {
         // Hold the registration gate across the registry write AND the record
         // snapshot below so this mutation cannot interleave with `add_record`'s
-        // [registry read -> records-map insert] — both are gated by the same
+        // [records-map insert -> registry read] — both are gated by the same
         // mutex. Without it a record created concurrently could read the
         // pre-mutation registry (miss the just-loaded table) while not yet
         // being in the records map for the re-install below, leaving a
-        // table-not-found alarm until the next load / LINR put. `add_record`
-        // holds this gate across its whole body (registry read + map insert),
-        // so taking it here closes that TOCTOU window. No `add_breaktables`
-        // caller already holds the gate, so this is reentrancy-safe.
+        // table-not-found alarm until the next load / LINR put. No
+        // `add_breaktables` caller already holds the gate, so this is
+        // reentrancy-safe.
         let _gate = self.lock_registration("add_breaktables");
         if tables.is_empty() {
             return self.inner.breaktable_registry.load_full();
@@ -2345,23 +2411,13 @@ impl PvDatabase {
             if out.iter().any(|(had, _, _)| had == desc.name) {
                 continue;
             }
-            // `INP`/`OUT`/`TSEL`/`SDIS`/`FLNK` live on `CommonFields` as raw
-            // String and are absent from `field_list()`, so the declaration
-            // says they exist and only the instance can say what they hold.
-            // A link the type leaves to the framework (mca's SIML/SIOL) keeps
-            // its text on the instance, not the rset: `link_text` reads both.
-            let raw = match inst.common_link_text(desc.name) {
-                Some(raw) => raw.into(),
-                None => match inst.link_text(desc.name) {
-                    Some(text) => text,
-                    None if inst.record.get_field(desc.name).is_some() => PvString::new(),
-                    // Declared but held by no owner — a downstream type whose
-                    // generated table outruns its `get_field`. C would have
-                    // the `dbFldDes` and an empty link; the port has no text
-                    // to offer, so the field is simply absent rather than
-                    // reported as an empty link.
-                    None => continue,
-                },
+            // Declared but held by no owner — a downstream type whose
+            // generated table outruns its `get_field`. C would have the
+            // `dbFldDes` and an empty link; the port has no text to offer, so
+            // the field is simply absent rather than reported as an empty
+            // link.
+            let Some(raw) = inst.link_field_text(desc.name) else {
+                continue;
             };
             out.push((desc.name.to_string(), raw, ftype));
         }
@@ -3270,8 +3326,8 @@ impl PvDatabase {
         }
     }
 
-    /// Write a link field's text back through whichever storage owns it — the
-    /// same split [`Self::link_field_texts`] reads it from. Only ever used to
+    /// Write a link field's text back through whichever storage owns it, the
+    /// one [`RecordInstance::link_field_text`] reads it from. Only ever used to
     /// install the empty link of a declared type, so a rejected put would mean
     /// the two owners disagree about which fields are links. The link it
     /// replaces is released as a load's set releases it
@@ -3319,19 +3375,9 @@ impl PvDatabase {
         // without it the classification the record made at load stands against
         // text that no longer exists. The common-field writer runs pass 1
         // itself; the declared-field writers do not.
-        let put = if inst.common_link_text(field).is_some() {
-            // A type that declares the field itself (throttle's OUT) owns the
-            // text, and `dbCommon` keeps the loader's mirror of it.
-            let owned = match declared {
-                Some(link) if inst.record.implements_field(field) => {
-                    inst.put_link_field(link, value.clone())
-                }
-                _ => Ok(()),
-            };
-            owned.and(
-                inst.put_common_field_db_load_prepared(field, value, common)
-                    .map(|_| ()),
-            )
+        let put = if common.is_some() && !inst.record.implements_field(field) {
+            inst.put_common_field_db_load_prepared(field, value, common)
+                .map(|_| ())
         } else {
             let put = match declared {
                 Some(link) => inst.put_link_field(link, value),
@@ -3633,17 +3679,13 @@ impl PvDatabase {
         mut refused: impl FnMut(&str, crate::server::db_loader::DbDiagnostic),
     ) -> CaResult<()> {
         let name = RecordName::from(name.as_ref());
-        // A record created after `iocInit` needs a lock set, and its links —
-        // in both directions — may merge it into existing ones. `None` while
-        // the database is still loading, which is every ordinary
-        // `dbLoadRecords`: `build_lock_sets` builds the whole graph at
-        // `iocInit` instead. Declared ABOVE the gate: the relink takes lock
-        // sets, which sit above L46, so it must run once the gate is down.
-        let relink = self.lock_set_membership_change(&name);
         let gate = self.lock_registration("add_loaded_record");
         self.check_name_free(&name)?;
         let mut instance = RecordInstance::new_boxed(name.clone(), record);
         links::check_record_links(&instance)?;
+        // The gate goes down before the record is published, since lock sets
+        // are taken above it: the name stays taken in between.
+        let creating = NameInCreation::enter(self, &name);
         // Hand the record a cycle-free handle to its own database so it can
         // post out-of-band field updates / wire completion-driven re-entry
         // (asyn TRACE callback, sseq WAITn) without owning the database.
@@ -3654,21 +3696,6 @@ impl PvDatabase {
         instance
             .record
             .set_async_context(name.clone(), self.async_handle());
-
-        // Hand the record the current breakpoint-table registry snapshot so a
-        // LINR>=3 ai/ao record can resolve its table lazily at convert time.
-        // add_record is the single creation sink (IocBuilder, dbLoadRecords,
-        // dbCreateRecord, inline records all funnel through here), so this one
-        // install covers every creation path uniformly. The trait default is a
-        // no-op for records that don't use it; skipped when no tables are
-        // loaded so the common case pays no Arc clone. A record created before
-        // its table is loaded is re-installed by `add_breaktables`.
-        {
-            let snapshot = self.inner.breaktable_registry.load_full();
-            if !snapshot.is_empty() {
-                instance.record.install_breaktable_registry(snapshot);
-            }
-        }
 
         // The `.db` load, applied to the instance BEFORE the init passes below
         // — C's `dbLoadRecords` → `iocInit` ordering. The `.db` value coercion
@@ -3769,6 +3796,7 @@ impl PvDatabase {
         // After the load, so the cell starts on the loaded `PRIO`.
         instance.device_done = crate::server::database::DeviceDone::new(self, &instance);
         instance.set_record_db(RecordDb::of(self));
+        drop(gate);
 
         // C `doInitRecord0` (`iocInit.c:530-536`) binds the dset and only then
         // calls `init_record(pass 0)`. Both lines are here, in that order,
@@ -3788,7 +3816,7 @@ impl PvDatabase {
         // see it; only its device-support binding and passes wait for the
         // barrier's drain of the records that owe an init. Outside the LOAD
         // phase the debt is paid below, once the record is published.
-        let defer = self.is_load_deferring();
+        //
         // The record's load sequence — C `pnewnode->order =
         // pdbentry->pdbbase->no_records++` (`dbStaticLib.c:1704`) — drawn here,
         // where the node is built, so it is born with the record. Drawn before
@@ -3800,20 +3828,36 @@ impl PvDatabase {
         let index = self.inner.record_table.reserve();
         let rec_arc = RecordCell::new(instance, seq, true, Some(index));
         self.inner.record_table.publish(index, rec_arc.clone());
-        // C `createLockRecord` allocates the `lockRecord` INTO the record:
-        // the registry's answer for this name is this record's own cell,
-        // adopted before the record is reachable by anyone.
-        self.inner.record_locks.adopt(&name, rec_arc.lock_record());
-        self.inner
-            .records
-            .write()
-            .insert(name.clone(), rec_arc.clone());
+        let _opening = Opening::new(self, &name, &rec_arc);
+        let hold = loop {
+            let mut hold = self.hold_membership(&name, Membership::Joins, "add_loaded_record");
+            if hold.join(&rec_arc) {
+                break hold;
+            }
+        };
+        drop(creating);
+        // Hand the record the current breakpoint-table registry snapshot so a
+        // LINR>=3 ai/ao record can resolve its table lazily at convert time.
+        // add_record is the single creation sink (IocBuilder, dbLoadRecords,
+        // dbCreateRecord, inline records all funnel through here), so this one
+        // install covers every creation path uniformly. The trait default is a
+        // no-op for records that don't use it; skipped when no tables are
+        // loaded so the common case pays no Arc clone. A record created before
+        // its table is loaded is re-installed by `add_breaktables`.
+        {
+            let snapshot = self.inner.breaktable_registry.load_full();
+            if !snapshot.is_empty() {
+                rec_arc.write().record.install_breaktable_registry(snapshot);
+            }
+        }
+        let defer = self.is_load_deferring();
         // The record is reachable from this line on, so anything its
         // `set_async_context` parked above may now run. This is the only
         // release site because this is the only site that registers the name.
         let inits = self.take_record_inits(&name);
 
         if defer {
+            drop(hold);
             for init in inits {
                 self.dispatch_record_init(init);
             }
@@ -3828,15 +3872,15 @@ impl PvDatabase {
         // Outside the LOAD phase — programmatic creation, `dbCreateRecord`
         // after `iocInit` — there is no barrier to defer to, so the record
         // pays its debt now, through the barrier's own code. Its pass-1 link
-        // reads take other records' locks, which sit above L46, so the gate
-        // and the lock-set relink go first. Until pass 1 ends the record is
-        // reachable in its LOAD-phase state (UDF, INVALID, PACT 0), as a C
-        // record is between `dbLoadRecords` and `iocInit`; a put landing then
-        // is overwritten by the init that follows it, as there. Unlike C, the
-        // CA server is already up during that window.
-        drop(gate);
-        drop(relink);
-        self.init_owed_records(vec![(name.clone(), rec_arc.clone())], &|line| {
+        // reads take other records' locks, which sit above L46, so the hold
+        // goes first; the record's own set is kept until pass 0 has it, which
+        // no put may come before. Until pass 1 ends a put, though no forward
+        // link ([`Opening`]), reaches the record in its LOAD-phase state
+        // (UDF, INVALID, PACT 0), as a C record is between `dbLoadRecords` and
+        // `iocInit`; the init that follows overwrites what it wrote, as there.
+        // Unlike C, the CA server is already up during that window.
+        let own = hold.keep(&rec_arc);
+        self.init_owed_records(vec![(name.clone(), rec_arc.clone(), Some(own))], &|line| {
             crate::stderr_println!("{line}")
         });
         // A record added after `iocInit` opens its own links; one added
@@ -3883,21 +3927,28 @@ impl PvDatabase {
     pub(crate) fn drain_deferred_record_inits(&self, err: &dyn Fn(&str)) {
         self.db_init_record_links();
         let records = self.iterate_records();
-        self.init_owed_records(records.clone(), err);
+        let owed = records.iter().cloned();
+        self.init_owed_records(owed.map(|(name, rec)| (name, rec, None)).collect(), err);
         for (_, rec_arc) in &records {
             self.open_record_links(rec_arc);
         }
     }
 
     /// [`Self::drain_deferred_record_inits`] over `records`: the debt of each
-    /// one this call claims is paid in C's three walks.
-    fn init_owed_records(&self, records: Vec<(RecordName, Arc<RecordCell>)>, err: &dyn Fn(&str)) {
+    /// one this call claims is paid in C's three walks. A hold of a record's
+    /// set that comes with it lasts until pass 0 has the record.
+    fn init_owed_records(
+        &self,
+        records: Vec<(RecordName, Arc<RecordCell>, Option<record_lock::SetGuard>)>,
+        err: &dyn Fn(&str),
+    ) {
         let resolver = self.inner.device_support_resolver.load();
         let owed: Vec<_> = records
             .into_iter()
-            .filter(|(_, rec_arc)| rec_arc.claim_owed_init())
-            .map(|(name, rec_arc)| {
+            .filter(|(_, rec_arc, _)| rec_arc.claim_owed_init())
+            .map(|(name, rec_arc, held)| {
                 let mut guard = rec_arc.write();
+                drop(held);
                 let instance = &mut *guard;
                 crate::server::ioc_app::attach_device_support(
                     instance,
@@ -4072,6 +4123,8 @@ impl PvDatabase {
             Some("record")
         } else if self.inner.aliases.read().contains_key(name) {
             Some("alias")
+        } else if self.inner.names_in_creation.lock().unwrap().contains(name) {
+            Some("record")
         } else {
             None
         };
@@ -4100,57 +4153,23 @@ impl PvDatabase {
     /// next recv, matching the existing dbEvent cancel flow.
     pub async fn remove_record(&self, name: impl AsRef<[u8]>) -> bool {
         let name = name.as_ref();
-        // C `dbDeleteRecord` frees the record's `lockRecord`, so the set it
-        // was in loses a member and may fall apart into several. Declared
-        // first so it drops last: the relink runs once the record is out of
-        // the map AND once both gates below are down, since it takes lock
-        // sets and those sit above L46.
-        let _relink = self.lock_set_membership_change(name);
-        let Some(removed) = self.remove_record_entry(name) else {
+        if self.get_record_no_resolve(name).is_none() {
             return false;
-        };
-        // With both gates down: every other record's handle to the removed
-        // one is dropped, one record's lock set at a time. A handle made
-        // after this sweep would need the map to still answer the name, and
-        // it stopped answering before the sweep began.
-        let others: Vec<Arc<RecordCell>> = self.inner.records.read().values().cloned().collect();
-        for rec in &others {
-            rec.write().release_link_targets_to(&removed);
         }
-        true
-    }
-
-    /// [`Self::remove_record`] under its gates: the entry out of every map
-    /// and index, the record destroyed. The removed cell, for the sweep the
-    /// caller runs once the gates are down.
-    fn remove_record_entry(&self, name: &[u8]) -> Option<Arc<RecordCell>> {
-        // The record's data — its SCAN for the index sweep, `destroy()` at
-        // the end — is behind its lock set, which is taken ABOVE L46 in the
-        // acquisition order. So the set is taken first, off the handle, and
-        // the gate under it; the map is then re-read under the gate to prove
-        // the handle locked is the handle registered, as `update_scan_index`
-        // does. Reverse declaration order releases the gate first.
-        let (rec_arc, _record_gate, _gate) = loop {
-            let rec_arc = self.get_record_no_resolve(name)?;
-            let record_gate = self.lock_instance(&rec_arc);
-            let gate = self.lock_registration("remove_record");
-            let registered = self
-                .inner
-                .records
-                .read()
-                .get(name)
-                .is_some_and(|live| Arc::ptr_eq(live, &rec_arc));
-            if registered {
-                break (rec_arc, record_gate, gate);
-            }
+        // C `dbDeleteRecord` frees the record's `lockRecord`, so the set it
+        // was in loses a member and may fall apart into several: the hold
+        // re-derives them as it drops, and lets go of every other record's
+        // handle to the removed one.
+        let mut hold = self.hold_membership(name, Membership::Leaves, "remove_record");
+        let Some(rec_arc) = self.get_record_no_resolve(name) else {
+            return false;
         };
         // The record table keeps the cell for the IOC's life (C never frees a
         // record), so what a dropped cell used to let go of — its scan-list
-        // key, monitors, lent link addresses, queued put-notifies — is
-        // released here.
+        // key, monitors, links, queued put-notifies — is released here.
         let scan = rec_arc.read().common.scan;
         self.end_opening(&PvEntry::Record(rec_arc.clone()), || {
-            self.inner.records.write().remove(name);
+            hold.leave();
 
             // Drop the CP/CPP edges the record held.
             self.inner
@@ -4171,7 +4190,13 @@ impl PvDatabase {
 
             self.delete_from_scan_list(scan, name);
         });
-        Some(rec_arc)
+        drop(hold);
+        let links = self.remove_links(&mut rec_arc.write(), |_| true);
+        for (field, link) in links {
+            drop(link);
+            self.inner.link_puts.remove_link(rec_arc.index(), &field);
+        }
+        true
     }
 
     /// [`Self::find_entry`] in what the database holds, asking neither the
@@ -4236,12 +4261,8 @@ impl PvDatabase {
         let (alias, target) = (alias.as_ref(), target.as_ref());
         // A link naming `alias` resolved to nothing until now, so the alias
         // can turn a dangling link into a real edge and merge two sets.
-        // Declared above the gate so the relink, which takes lock sets, runs
-        // after L46 is released.
-        let _relink = self.lock_set_membership_change(target);
         loop {
-            let name = self.hold_name(alias);
-            let _gate = self.lock_registration("add_alias");
+            let mut hold = self.hold_membership(alias, Membership::Aliases, "add_alias");
             if !self.inner.records.read().contains_key(target) {
                 return Err(CaError::ChannelNotFound(format!(
                     "alias target '{}' is not a registered record",
@@ -4254,7 +4275,7 @@ impl PvDatabase {
             // identically, `pnewnode->order = pdbentry->pdbbase->no_records++`
             // (`dbStaticLib.c:1704`), which is what puts an alias at its own
             // load position in the list `dbl` and `dbglob` walk.
-            let aliased = name.alias(|| AliasNode {
+            let aliased = hold.alias(|| AliasNode {
                 target: RecordName::from(target),
                 order: self
                     .inner

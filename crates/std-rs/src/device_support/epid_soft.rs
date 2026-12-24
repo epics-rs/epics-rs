@@ -56,8 +56,8 @@ impl EpidSoftDeviceSupport {
         //   }
         // A CONSTANT `INP` link is a literal value, not a PV to read —
         // there is nothing to feed back on, so PID is skipped and the
-        // record is flagged SOFT/INVALID. The framework `check_alarms`
-        // hook raises the severity from this flag. C's CONSTANT includes
+        // record is flagged SOFT/INVALID. The `before_outputs` hook
+        // raises the severity from this flag. C's CONSTANT includes
         // an empty INP (`dbStaticLib.c:2346-2349`).
         if epics_base_rs::server::record::parse_link_v2(&epid.inp).is_constant_type() {
             epid.inp_constant = true;
@@ -90,9 +90,8 @@ impl EpidSoftDeviceSupport {
         let cval = epid.cval;
 
         // Compute delta time
-        let ctp = epid.ct;
-        let ct = Instant::now();
-        let dt = ct.duration_since(ctp).as_secs_f64();
+        let ct = epid.pid_now.take().unwrap_or_else(Instant::now);
+        let dt = epid.dt_at(ct);
 
         // Skip if delta time is less than minimum
         if dt < epid.mdt {
@@ -137,10 +136,7 @@ impl EpidSoftDeviceSupport {
                         //   }
                         // — the integral term is seeded from the OUTL
                         // output link's *actual current value* so the loop
-                        // turns on without a bump. This is C's line, and it
-                        // is reached only AFTER the `dt < mdt` gate above:
-                        // consume the staged readback here, so a gated cycle
-                        // never touches `.I`. `outl_seed` is `None` for a
+                        // turns on without a bump. `outl_seed` is `None` for a
                         // CONSTANT/empty OUTL (nothing was read), and then `i`
                         // keeps its prior value — C's `outl.type != CONSTANT`
                         // guard. (`i` was loaded from `epid.i` above.)
@@ -185,11 +181,8 @@ impl EpidSoftDeviceSupport {
                         //           recGblSetSevr(...,LINK_ALARM,INVALID);
                         //   }
                         // — the output is seeded from the OUTL output link's
-                        // *actual current value*. This is C's line, reached
-                        // only AFTER the `dt < mdt` gate above: consume the
-                        // staged readback here, so a gated cycle never touches
-                        // `.OVAL`. `outl_seed` is `None` for a CONSTANT/empty
-                        // OUTL (nothing was read), and then OVAL keeps its
+                        // *actual current value*. `outl_seed` is `None` for a
+                        // CONSTANT/empty OUTL (nothing was read), and then OVAL keeps its
                         // prior value — C's `outl.type != CONSTANT` guard.
                         oval = epid.outl_seed.unwrap_or(epid.oval);
                     } else {

@@ -1721,6 +1721,22 @@ mod tests {
         assert_eq!(err, FilterParseError::UnknownFilter { name: "not".into() });
     }
 
+    /// A bare key the text ends in is named whole, `{dbnd` a parse error, as
+    /// `softIoc` reports both.
+    #[test]
+    fn try_parse_names_a_bare_key_the_text_ends_in() {
+        for (json, name) in [("{bad", "bad"), ("{ /*c*/ $b_1", "$b_1")] {
+            let err = try_parse_filter_chain(json).unwrap_err();
+            assert_eq!(err, FilterParseError::UnknownFilter { name: name.into() });
+        }
+        let err = try_parse_filter_chain("{dbnd").unwrap_err();
+        assert!(
+            matches!(&err, FilterParseError::Syntax { block, .. }
+            if block.starts_with("parse error: premature EOF\n")),
+            "{err}"
+        );
+    }
+
     #[test]
     fn try_parse_rejects_non_object_body() {
         let err = try_parse_filter_chain("[1,2,3]").unwrap_err();

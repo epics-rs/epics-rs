@@ -4430,7 +4430,7 @@ impl AsynRecord {
 // order (index = stored value). Served to clients as the `DBR_ENUM`
 // choice strings via `menu_field_choices` below: the framework promotes a
 // matching `Short` field value to `DBR_ENUM` and attaches these labels
-// (`RecordInstance::promote_menu_value` / `attach_menu_enum`). Without
+// (`RecordInstance::project_to_declared_type` / `populate_enum_info`). Without
 // them every `DBF_MENU` field is served as a plain numeric `Short`, so
 // MEDM `choice button` / `menu` widgets bound to TB0..TB5 / IFACE / CNCT /
 // BAUD / ... render blank (no states to label), while `text entry`

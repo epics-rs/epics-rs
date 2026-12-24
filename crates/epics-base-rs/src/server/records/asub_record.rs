@@ -86,14 +86,9 @@ pub struct ASubRecord {
     /// `monitor()`, which left every clean channel equal to its `OVLx`.
     #[state]
     out_dirty: u32,
-    /// Output links `OUTA..OUTU`. Private with `wired_outs`: [`Self::put_field`]
-    /// is their one writer.
+    /// Output links `OUTA..OUTU`.
     #[state]
     out: [PvString; NUM_ARGS],
-    /// The `(OUTx, VALx)` pairs whose `OUTx` is set, in channel order: what
-    /// C's push loop does work for, `dbPutLink` on an unset link being a no-op.
-    #[state]
-    wired_outs: Vec<(&'static str, &'static str)>,
     /// Input element-type menu `FTA..FTU` (`menuFtype`).
     #[state]
     fta: [i16; NUM_ARGS],
@@ -228,7 +223,6 @@ impl Default for ASubRecord {
             onva: [1; NUM_ARGS],
             out_dirty: 0,
             out: std::array::from_fn(|_| PvString::new()),
-            wired_outs: Vec::new(),
             fta: [FTYPE_DOUBLE; NUM_ARGS],
             ftva: [FTYPE_DOUBLE; NUM_ARGS],
             noa: [1; NUM_ARGS],
@@ -514,12 +508,6 @@ impl ASubRecord {
                     self.links_generation += 1;
                 } else {
                     self.out[idx] = s;
-                    self.wired_outs = asub_output_links()
-                        .iter()
-                        .zip(&self.out)
-                        .filter(|(_, out)| !out.is_empty())
-                        .map(|(pair, _)| *pair)
-                        .collect();
                 }
             }
             // Output value VALA..VALU — shaped to the channel's declared
@@ -1013,15 +1001,18 @@ impl Record for ASubRecord {
     /// record. `status` is 0 only when `fetch_values` succeeded AND `do_sub` ran
     /// and returned 0, so a failed input link, an unresolved SNAM and a
     /// subroutine that reported failure each suppress every push — the gate is
-    /// the status itself, not a per-link condition. Only the wired pairs are
-    /// lent: C's `dbPutLink` on an unset link is a no-op.
+    /// the status itself, not a per-link condition.
     fn declares_multi_output_links(&self) -> bool {
         true
     }
 
+    fn picks_multi_output_buffer(&self) -> bool {
+        false
+    }
+
     fn multi_output_links(&self) -> &[(&'static str, &'static str)] {
         if self.sub_status == 0 {
-            &self.wired_outs
+            asub_output_links()
         } else {
             &[]
         }
@@ -1034,29 +1025,13 @@ mod tests {
     use crate::server::recgbl::EventMask;
     use crate::server::record::monitor::monitor_posts;
 
-    /// Only wired OUTx pairs are driven, rewired by a put to OUTx and
-    /// withheld while the cycle status is non-zero.
+    /// The OUTx table is lent on a cycle of status 0 alone.
     #[test]
-    fn multi_output_links_lends_the_wired_pairs() {
+    fn multi_output_links_are_withheld_on_a_failed_cycle() {
         let mut rec = ASubRecord::default();
-        let out = |rec: &mut ASubRecord, link: &str, text: &str| {
-            rec.put_field(link, EpicsValue::String(text.into()))
-                .unwrap();
-        };
-        out(&mut rec, "OUTC", "X");
-        out(&mut rec, "OUTA", "Y");
         assert!(rec.multi_output_links().is_empty(), "never ran");
         rec.set_subroutine_status(0);
-        assert_eq!(
-            rec.multi_output_links(),
-            [("OUTA", "VALA"), ("OUTC", "VALC")]
-        );
-        out(&mut rec, "OUTA", "");
-        out(&mut rec, "OUTU", "Z");
-        assert_eq!(
-            rec.multi_output_links(),
-            [("OUTC", "VALC"), ("OUTU", "VALU")]
-        );
+        assert_eq!(rec.multi_output_links(), asub_output_links());
         rec.set_subroutine_status(-1);
         assert!(rec.multi_output_links().is_empty());
     }

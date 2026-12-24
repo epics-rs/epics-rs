@@ -2581,9 +2581,6 @@ mod tests {
         .await
         .unwrap();
         let dest = db.get_record("DEST").unwrap();
-        // Off the bootstrap set onto its own, as `iocInit` leaves it, so
-        // every hold below is of the one set.
-        drop(db.lock_records(["DEST"]));
 
         let mut fanout = ScanFanout::default();
         fanout.records.push(ScanTarget {

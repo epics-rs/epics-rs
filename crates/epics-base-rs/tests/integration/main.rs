@@ -56,6 +56,7 @@ mod a_device_read_prec_is_served_live;
 mod a_disabled_cycle_restarts_the_queued_put;
 mod a_dollar_link_put_opens_its_cp_link;
 mod a_dollar_subscription_reads_chars;
+mod a_driver_processing_during_ioc_init_does_not_wedge_it;
 mod a_dset_init_sees_and_overrides_a_constant_dol;
 mod a_dtyp_index_stores_its_menu_choice;
 mod a_dtyp_nobody_registered_is_reported;

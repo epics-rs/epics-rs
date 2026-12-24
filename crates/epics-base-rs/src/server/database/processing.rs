@@ -5737,8 +5737,7 @@ impl PvDatabase {
 
     /// Run `f` with the frame gate of `rec`, for code outside any frame that
     /// needs a frame function: the set `rec` is in is taken (or recursed into)
-    /// for the call, as `RecordCell::write` always did, so a record not yet in
-    /// a lock set stays in the bootstrap set.
+    /// for the call, as `RecordCell::write` always did.
     #[inline]
     pub(crate) fn with_frame<R>(
         &self,

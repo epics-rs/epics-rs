@@ -1,0 +1,21 @@
+1..20
+ok  1 - str lit
+ok  2 - lit chars
+ok  3 - chars str
+ok  4 - chars five
+ok  5 - ptr str
+ok  6 - sa0 sa1
+ok  7 - block text
+ok  8 - chars ptr zero
+ok  9 - tr ars
+ok 10 - a literal that is not UTF-8
+ok 11 - an initializer
+ok 12 - an assignment
+ok 13 - an assignment of a literal
+ok 14 - arguments of C functions
+ok 15 - a character
+ok 16 - a write through it
+ok 17 - a null pointer
+ok 18 - an argument and a result of an SNL function
+ok 19 - arrays of numbers
+ok 20 - a name of a channel

@@ -81,12 +81,15 @@ The rules that shape:
   (see Calls). `*p` and `p[i]` are places: `p.get()`, `p.set(e)`,
   `p.offset(i).get()`. `p + n` is `p.offset(n)`, `p - q` is
   `p.diff(&q)`, and `==` compares addresses, an array's or a `string`'s
-  too, as C's decay makes it. A read or write through null, outside the
-  variable, or into a literal panics where C's is undefined. A
-  `void *` is a `Ptr<c_void>`: C's conversion to it is `p.erase()` and
-  from it `v.cast::<T>()`, which panics unless `T` is the type it was
-  made from. snc-rs refuses `*v` and arithmetic on it, as ISO C does,
-  and a cast of an integer to a pointer, which has no cell to point to.
+  too, as C's decay makes it. Two different texts or pointers of a
+  `?:` are made the pointer that C gives it, `Ptr::from` of each; two
+  references or literals of one Rust type stay as they are. A read or
+  write through null, outside the variable, or into a literal panics
+  where C's is undefined. A `void *` is a `Ptr<c_void>`: C's
+  conversion to it is `p.erase()` and from it `v.cast::<T>()`, which
+  panics unless `T` is the type it was made from. snc-rs refuses `*v`
+  and arithmetic on it, as ISO C does, and a cast of an integer to a
+  pointer, which has no cell to point to.
 - C semantics. A value assigned to, or passed as, a numeric of another
   type is emitted `as _`. An operator on a foreign value or member,
   whose C type snc-rs does not know, is an [`arith`] call

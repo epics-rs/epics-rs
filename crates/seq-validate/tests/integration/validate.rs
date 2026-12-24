@@ -406,6 +406,7 @@ own!(
     30
 );
 own!(own_assign_req, assign_req::assignReqTest, "assignReq", 30);
+own!(own_cond_text, cond_text::condTextTest, "condText", 30);
 own!(
     own_flush_queue,
     flush_queue::flushQueueTest,

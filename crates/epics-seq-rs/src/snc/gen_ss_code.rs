@@ -1766,13 +1766,20 @@ impl<'a> Gen<'a> {
             }
             NodeTag::ETernop => {
                 let cond = self.truth(c(child::TERNOP_COND));
-                let a = self.stored(c(child::TERNOP_THEN), &ty);
-                let b = self.stored(c(child::TERNOP_ELSE), &ty);
-                Expr::If(
-                    Box::new(cond),
-                    vec![Stmt::Tail(a)],
-                    Some(Box::new(Expr::Block(vec![Stmt::Tail(b)]))),
-                )
+                let mut arm = |i| {
+                    let v = match self.pointer_val(c(i)) {
+                        Some(v) => v,
+                        None => self.expr(c(i)),
+                    };
+                    match v.ty {
+                        // a companion's text may be a `&str`
+                        Ty::Foreign => Expr::call(format!("{}::from", ptr_path(&ty)), vec![v.e]),
+                        _ => self.common_ptr(ep, v, &ty),
+                    }
+                };
+                let a = arm(child::TERNOP_THEN);
+                let b = arm(child::TERNOP_ELSE);
+                if_else(cond, a, b)
             }
             NodeTag::ECast => {
                 let operand = c(child::CAST_OPERAND);
@@ -1801,6 +1808,129 @@ impl<'a> Gen<'a> {
                 let v = self.expr(ep);
                 conv(v, &ty)
             }
+        }
+    }
+
+    /// C's `?:` as a value. Two arms of one Rust type stay as they are; two
+    /// other texts or pointers become the pointer type C gives them.
+    fn conditional(&mut self, ep: NodeId) -> Val {
+        let c = |i| self.ast[ep].child(i).expect("expression operand");
+        let (then, els) = (c(child::TERNOP_THEN), c(child::TERNOP_ELSE));
+        let cond = self.truth(c(child::TERNOP_COND));
+        let alike = self.lasting(ep).is_some();
+        let mut arm = |ep| match self.pointee(ep) {
+            Some(_) if !alike && self.is_place_ref(ep) => self.pointer_val(ep).expect("a pointer"),
+            _ => self.expr(ep),
+        };
+        let a = arm(then);
+        let b = arm(els);
+        let foreign = a.ty == Ty::Foreign || b.ty == Ty::Foreign;
+        let (a, b, ty) = match common_ptr_ty(&a, &b) {
+            _ if alike => (a.e, b.e, a.ty),
+            Some(ty) if foreign => {
+                let held = matches!(a.ty, Ty::Ptr(_)) || matches!(b.ty, Ty::Ptr(_));
+                return Val {
+                    e: select(cond, a.e, b.e),
+                    ty: if held { ty } else { Ty::Foreign },
+                };
+            }
+            Some(ty) => (self.common_ptr(ep, a, &ty), self.common_ptr(ep, b, &ty), ty),
+            None if [&a.ty, &b.ty]
+                .iter()
+                .all(|t| is_numeric(t) || **t == Ty::Foreign) =>
+            {
+                match operands(a, b) {
+                    Operands::Known(a, b, ty) => (a, b, ty),
+                    // two foreign operands of one type, such as two structs,
+                    // `select` takes as they are
+                    Operands::Unknown(a, b) => {
+                        return Val {
+                            e: select(cond, a, b),
+                            ty: Ty::Foreign,
+                        };
+                    }
+                }
+            }
+            None => {
+                if a.ty != b.ty && !foreign {
+                    self.refuse(ep, NO_COMMON_TYPE);
+                }
+                (a.e, b.e, a.ty)
+            }
+        };
+        Val {
+            e: if_else(cond, a, b),
+            ty,
+        }
+    }
+
+    /// `v`, an operand of the `?:` `ep`, as the pointer type `ty` of its
+    /// value.
+    fn common_ptr(&mut self, ep: NodeId, v: Val, ty: &Ty) -> Expr {
+        let void = Ty::Ptr(C_VOID.into());
+        let fits = match &v.ty {
+            Ty::Ptr(_) => v.ty == *ty || v.ty == void || *ty == void,
+            Ty::Str => *ty == void || *ty == Ty::Ptr(C_CHAR.into()),
+            _ => is_null(&v),
+        };
+        if !fits {
+            self.refuse(ep, NO_COMMON_TYPE);
+        }
+        conv(v, ty)
+    }
+
+    /// Whether [`Gen::expr`] gives `ep` as a reference to a variable's place.
+    fn is_place_ref(&self, ep: NodeId) -> bool {
+        let node = &self.ast[ep];
+        match node.tag {
+            NodeTag::EParen => node
+                .child(child::PAREN_EXPR)
+                .is_some_and(|e| self.is_place_ref(e)),
+            NodeTag::EPre => node.token.symbol == Tok::Ampersand || self.array_elem(ep).is_some(),
+            NodeTag::ETernop => {
+                self.lasting(ep).is_some()
+                    && node
+                        .child(child::TERNOP_THEN)
+                        .is_some_and(|e| self.is_place_ref(e))
+            }
+            _ => self.array_elem(ep).is_some(),
+        }
+    }
+
+    /// The Rust type behind the reference [`Gen::expr`] gives `ep` as, if
+    /// that outlives a `?:` with `ep` in it: a string literal, a variable, or
+    /// a `?:` of two such of one type.
+    fn lasting(&self, ep: NodeId) -> Option<String> {
+        let ast = self.ast;
+        let node = &ast[ep];
+        match node.tag {
+            NodeTag::EParen => self.lasting(node.child(child::PAREN_EXPR)?),
+            NodeTag::EString => {
+                let is_str = matches!(Expr::c_str(node.token.text()), Expr::Atom(_));
+                Some(if is_str { "str" } else { "[u8]" }.into())
+            }
+            NodeTag::ETernop => {
+                let a = self.lasting(node.child(child::TERNOP_THEN)?)?;
+                let b = self.lasting(node.child(child::TERNOP_ELSE)?)?;
+                (a == b).then_some(a)
+            }
+            NodeTag::EPre if node.token.symbol == Tok::Ampersand => {
+                self.var_type(node.child(child::PRE_OPERAND)?)
+            }
+            _ => self.array_elem(ep).and_then(|_| self.var_type(ep)),
+        }
+    }
+
+    /// The Rust type of the variable `ep` names.
+    fn var_type(&self, ep: NodeId) -> Option<String> {
+        let node = &self.ast[ep];
+        match (node.tag, self.place_kind(ep)?) {
+            (NodeTag::EParen, _) => self.var_type(node.child(child::PAREN_EXPR)?),
+            (NodeTag::EVar, (PlaceTy::Snl(t), multi)) => {
+                let t = value_type(self.ast, t).ok()?;
+                Some(if multi { format!("[{t}]") } else { t })
+            }
+            _ => None,
         }
     }
 
@@ -2119,47 +2249,7 @@ impl<'a> Gen<'a> {
                 }
             }
             NodeTag::EPost => self.incdec_value(c(child::POST_OPERAND), sym, false),
-            NodeTag::ETernop => {
-                let cond = self.truth(c(child::TERNOP_COND));
-                let a = self.expr(c(child::TERNOP_THEN));
-                let b = self.expr(c(child::TERNOP_ELSE));
-                let void = Ty::Ptr(C_VOID.into());
-                let ptr = [&a.ty, &b.ty]
-                    .into_iter()
-                    .find(|t| **t == void)
-                    .or_else(|| [&a.ty, &b.ty].into_iter().find(|t| matches!(t, Ty::Ptr(_))))
-                    .cloned();
-                // seqg_rt::arith::select takes two foreign operands of one
-                // type, such as two structs, as they are
-                let arith = |t: &Ty| is_numeric(t) || *t == Ty::Foreign;
-                let (a, b, ty) = if arith(&a.ty) && arith(&b.ty) {
-                    match operands(a, b) {
-                        Operands::Known(a, b, ty) => (a, b, ty),
-                        Operands::Unknown(a, b) => {
-                            let lazy = |e| Expr::Closure(String::new(), Box::new(e));
-                            return Val {
-                                e: Expr::call(
-                                    "seqg_rt::arith::select",
-                                    vec![cond, lazy(a), lazy(b)],
-                                ),
-                                ty: Ty::Foreign,
-                            };
-                        }
-                    }
-                } else if let Some(ty) = ptr {
-                    (conv(a, &ty), conv(b, &ty), ty)
-                } else {
-                    (a.e, b.e, a.ty)
-                };
-                Val {
-                    e: Expr::If(
-                        Box::new(cond),
-                        vec![Stmt::Tail(a)],
-                        Some(Box::new(Expr::Block(vec![Stmt::Tail(b)]))),
-                    ),
-                    ty,
-                }
-            }
+            NodeTag::ETernop => self.conditional(ep),
             NodeTag::ECast => {
                 let decl = c(child::CAST_TYPE);
                 let t = ast[ast[decl].e_decl().expect("cast type")].type_;
@@ -3443,12 +3533,18 @@ fn conv(v: Val, target: &Ty) -> Expr {
             Ty::Foreign => v.e.cast("_"),
         },
         Ty::Ptr(t) => match v.ty {
-            Ty::Str if t == C_CHAR => {
-                let bytes = match v.e {
-                    e @ Expr::Atom(_) => e.method("as_bytes", Vec::new()),
-                    e => e,
+            Ty::Str => {
+                let p = match v.e {
+                    e @ Expr::Atom(_) => Expr::call(
+                        "seqg_rt::CharPtr::from_bytes",
+                        vec![e.method("as_bytes", Vec::new())],
+                    ),
+                    e => Expr::call("seqg_rt::CharPtr::from", vec![e]),
                 };
-                Expr::call("seqg_rt::CharPtr::from_bytes", vec![bytes])
+                match t == C_VOID {
+                    true => p.method("erase", Vec::new()),
+                    false => p,
+                }
             }
             _ if is_null(&v) => null_ptr(t),
             // C converts any pointer to and from `void *`
@@ -3478,13 +3574,49 @@ fn composite(a: Option<PlaceTy>, b: Option<PlaceTy>) -> Option<PlaceTy> {
     }
 }
 
+const NO_COMMON_TYPE: &str = "a ?: of two operands without a common type";
+
+/// The pointer type of a `?:` of `a` and `b`, if one of them is a text or a
+/// pointer.
+fn common_ptr_ty(a: &Val, b: &Val) -> Option<Ty> {
+    let ptr = |v: &Val| match v.ty {
+        Ty::Ptr(_) => Some(v.ty.clone()),
+        Ty::Str => Some(Ty::Ptr(C_CHAR.into())),
+        _ => None,
+    };
+    let void = Ty::Ptr(C_VOID.into());
+    match (ptr(a), ptr(b)) {
+        (_, Some(b)) if b == void => Some(b),
+        (a, b) => a.or(b),
+    }
+}
+
+fn if_else(cond: Expr, a: Expr, b: Expr) -> Expr {
+    Expr::If(
+        Box::new(cond),
+        vec![Stmt::Tail(a)],
+        Some(Box::new(Expr::Block(vec![Stmt::Tail(b)]))),
+    )
+}
+
+/// `cond ? a : b` of operands whose types `seqg_rt::arith` finds.
+fn select(cond: Expr, a: Expr, b: Expr) -> Expr {
+    let lazy = |e| Expr::Closure(String::new(), Box::new(e));
+    Expr::call("seqg_rt::arith::select", vec![cond, lazy(a), lazy(b)])
+}
+
+/// Pointer type `ty` as the head of a path.
+fn ptr_path(ty: &Ty) -> String {
+    match ty {
+        Ty::Ptr(t) if t != C_CHAR => format!("seqg_rt::Ptr::<{t}>"),
+        _ => "seqg_rt::CharPtr".into(),
+    }
+}
+
 /// C's null pointer to a `t`.
 fn null_ptr(t: &str) -> Expr {
-    if t == C_CHAR {
-        Expr::call("seqg_rt::CharPtr::default", Vec::new())
-    } else {
-        Expr::call(format!("seqg_rt::Ptr::<{t}>::default"), Vec::new())
-    }
+    let path = ptr_path(&Ty::Ptr(t.into()));
+    Expr::call(format!("{path}::default"), Vec::new())
 }
 
 fn is_true(e: &Expr) -> bool {
@@ -3904,6 +4036,92 @@ mod tests {
         );
         assert_eq!(diag, "");
         assert!(code.contains("seqg_rt::CharPtr::from_bytes("), "{code}");
+    }
+
+    #[test]
+    fn a_conditional_of_two_texts_is_a_pointer_unless_they_are_of_one_type() {
+        let when = |e: &str| {
+            let (code, diag) = translate(&format!(
+                "program p\nstring s;\nstring t;\nstring sa[2];\nchar c[4];\nchar d[4];\n\
+                 char e[9];\nint i;\nss a {{\nstate z {{\n\
+                 when () {{\nprintf(\"%s\", {e});\n}} state z\n}}\n}}\n"
+            ));
+            assert_eq!(diag, "");
+            words(&code)
+        };
+        for alike in [
+            "i ? s : t",
+            "i ? c : d",
+            "i ? \"a\" : \"b\"",
+            "i ? s : i ? t : s",
+        ] {
+            let code = when(alike);
+            assert!(!code.contains("Ptr::from"), "{alike}\n{code}");
+        }
+        for (mixed, arms) in [
+            (
+                "i ? s : c",
+                ["Ptr::from(&seqg_var.s)", "Ptr::from(&seqg_var.c)"],
+            ),
+            (
+                "i ? c : e",
+                ["Ptr::from(&seqg_var.c)", "Ptr::from(&seqg_var.e)"],
+            ),
+            (
+                "i ? s : \"b\"",
+                ["Ptr::from(&seqg_var.s)", "from_bytes(\"b\".as_bytes())"],
+            ),
+            (
+                "i ? \"b\" : c",
+                ["from_bytes(\"b\".as_bytes())", "Ptr::from(&seqg_var.c)"],
+            ),
+            (
+                "i ? \"b\" : \"\\377\"",
+                ["from_bytes(\"b\".as_bytes())", "Ptr::from(&b\"\\xff\"[..])"],
+            ),
+            (
+                "i ? sa[1] : sa[0]",
+                [
+                    "Ptr::from(&seqg_var.sa.at(1))",
+                    "Ptr::from(&seqg_var.sa.at(0))",
+                ],
+            ),
+            (
+                "i ? &s[1] : c + 1",
+                ["seqg_var.s.at(1).ptr()", "Ptr::from(&seqg_var.c).offset(1)"],
+            ),
+            (
+                "i ? (i ? s : t) : \"b\"",
+                ["Ptr::from(&seqg_var.t)", "from_bytes(\"b\".as_bytes())"],
+            ),
+        ] {
+            let code = when(mixed);
+            for arm in arms {
+                assert!(code.contains(arm), "{mixed}: {arm}\n{code}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_conditional_without_a_common_type_is_refused() {
+        for (e, line) in [
+            ("i ? p : 5", true),
+            ("i ? s : 5", true),
+            ("i ? p : q", true),
+            ("i ? s : u", true),
+            ("i ? p : 0", false),
+            ("i ? 0 : s", false),
+            ("i ? p : v", false),
+            ("i ? s : v", false),
+        ] {
+            let (code, diag) = translate(&format!(
+                "program p\nstring s;\nchar *p;\nint *q;\nint u[2];\nvoid *v;\nint i;\n\
+                 ss a {{\nstate z {{\nwhen ({e}) {{\n}} state z\n}}\n}}\n"
+            ));
+            let want = "t.st:10: error: snc-rs does not support a ?: of two operands without \
+                        a common type\n";
+            assert_eq!(diag, if line { want } else { "" }, "{e}\n{code}");
+        }
     }
 
     #[test]

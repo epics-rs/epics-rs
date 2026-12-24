@@ -112,6 +112,7 @@ program!(userfunc_ef, "userfuncEf",
 // `own/`.
 program!(assign_monitor, "assignMonitor");
 program!(assign_req, "assignReq");
+program!(cond_text, "condText"; use epics_seq_rs::c::{strcmp, strcpy, strlen};);
 program!(flush_queue, "flushQueue");
 program!(for_scope, "forScope");
 program!(hidden_names, "hiddenNames",

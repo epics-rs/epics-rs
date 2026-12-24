@@ -293,6 +293,10 @@ impl RunOwner {
     }
 }
 
+/// The record starts an I/O Intr run again as soon as one ends, C without a
+/// pause for as long as the port refuses its request.
+const REFUSED_PAUSE_MS: u64 = 1000;
+
 /// Where the run stands between entries.
 enum RunState<P> {
     /// As its flags and command say.
@@ -301,6 +305,9 @@ enum RunState<P> {
     /// ([`ValueMatch::Put`]): only that put's [`Entry::LinkPut`] goes on
     /// from here.
     Suspended(Suspension<P>),
+    /// An I/O Intr run whose command was refused before it heard anything: it
+    /// ends with this after [`REFUSED_PAUSE_MS`], or as the bus connects.
+    Refused(ProtocolResult),
 }
 
 /// A run's matchInput, stopped at a format whose put it waits for.
@@ -565,10 +572,10 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
         self.lock().start_protocol(start_mode)
     }
 
-    /// `timerCallback`: the record layer's timer started by `start_timer`
-    /// has expired.
-    pub fn timer_callback(&self) {
-        self.enter(Entry::Timer);
+    /// `timerCallback`: the timer `run` had the record layer start
+    /// (`start_timer`) has expired. C's expiry goes to the run it finds.
+    pub fn timer_callback(&self, run: RunId) {
+        self.enter_as(run, Entry::Timer);
     }
 
     /// `execCallback(status)`: the command `run` started by `execute` is
@@ -797,8 +804,16 @@ pub struct StreamCore<H: StreamCoreHooks> {
     runs: Cell<u64>,
     owner: Arc<RunOwner>,
     run_state: RefCell<RunState<H::LinkPut>>,
+    /// The run has had input or an event.
+    heard: Cell<bool>,
 
     pub hooks: H,
+}
+
+/// What the bus answered to a command's request: refused, the device is
+/// offline.
+fn accepted(request: bool) -> Result<(), ProtocolResult> {
+    request.then_some(()).ok_or(ProtocolResult::Offline)
 }
 
 /// `extract<unsigned long>(c)`
@@ -859,6 +874,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             runs: Cell::new(0),
             owner,
             run_state: RefCell::new(RunState::Running),
+            heard: Cell::new(false),
             hooks,
         }
     }
@@ -1363,6 +1379,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         self.owner.set(RunId(None));
         self.end_suspension();
         self.clear_flags(CLEAR_ON_START);
+        self.heard.set(false);
         match start_mode {
             StartMode::StartInit => {
                 if !self.on_init.borrow().is_set() {
@@ -1391,7 +1408,17 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         self.owner.set(self.next_run());
         self.running_handler.set(ProtocolResult::Success);
         self.hooks.protocol_start_hook(self);
-        self.eval_command()
+        self.started(self.next_command())
+    }
+
+    /// Whether the run waited for the end [`Self::started`] put off.
+    fn end_refused(&self) -> bool {
+        let RunState::Refused(status) = *self.run_state.borrow() else {
+            return false;
+        };
+        self.clear_flags(WAIT_PENDING);
+        self.finish_protocol(status);
+        true
     }
 
     fn next_run(&self) -> RunId {
@@ -1533,7 +1560,8 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         }
     }
 
-    /// `evalCommand`
+    /// `evalCommand`: whether the command started. One that does not has ended
+    /// the run ([`Self::started`]).
     fn eval_command(&self) -> bool {
         if self.has(BUS_PENDING) {
             // C's message has no newline.
@@ -1558,6 +1586,13 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             )));
             return false;
         }
+        let command = self.next_command();
+        self.started(command)
+    }
+
+    /// The command at the command index, evaluated: how a run ends for which
+    /// it does not start.
+    fn next_command(&self) -> Result<(), ProtocolResult> {
         let command = self.command_byte();
         self.active_command.set(command);
         debug!(format!(
@@ -1569,12 +1604,15 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         match command {
             OUT => self.eval_out(),
             IN => self.eval_in(),
-            WAIT => self.eval_wait(),
+            WAIT => {
+                self.eval_wait();
+                Ok(())
+            }
             EVENT => self.eval_event(),
             EXEC => self.eval_exec(),
             END => {
                 self.finish_protocol(ProtocolResult::Success);
-                true
+                Ok(())
             }
             CONNECT => self.eval_connect(),
             DISCONNECT => self.eval_disconnect(),
@@ -1584,23 +1622,40 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                     self.name(),
                     command
                 )));
-                self.clear_flags(BUS_PENDING);
-                self.finish_protocol(ProtocolResult::Fault);
-                false
+                Err(ProtocolResult::Fault)
             }
         }
+    }
+
+    /// The one end of a run whose command, or whose request for it, is
+    /// refused: nothing calls back for it. That of an I/O Intr run which no
+    /// device paces (`heard`) is put off to [`Self::end_refused`].
+    fn started(&self, command: Result<(), ProtocolResult>) -> bool {
+        let Err(status) = command else {
+            return true;
+        };
+        self.clear_flags(BUS_PENDING);
+        if !self.has(ASYNC_MODE) || self.heard.get() {
+            self.finish_protocol(status);
+            return false;
+        }
+        self.leave_bus();
+        self.active_command.set(WAIT);
+        self.run_state.replace(RunState::Refused(status));
+        self.set_flags(WAIT_PENDING);
+        self.hooks.start_timer(self, REFUSED_PAUSE_MS);
+        true
     }
 
     // Handle 'out' command
 
     /// `evalOut`
-    fn eval_out(&self) -> bool {
+    fn eval_out(&self) -> Result<(), ProtocolResult> {
         // flush all unread input
         self.drop_input();
         self.input_line.borrow_mut().clear();
         if !self.format_output() {
-            self.finish_protocol(ProtocolResult::FormatError);
-            return false;
+            return Err(ProtocolResult::FormatError);
         }
         self.output_line
             .borrow_mut()
@@ -1631,27 +1686,27 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             ));
             self.set_flags(LOCK_PENDING);
             if !self.bus().bus_lock_request(timeout) {
-                self.clear_flags(LOCK_PENDING);
                 debug!(format!(
                     "StreamCore::evalOut({}): lockRequest failed. Device is offline.\n",
                     self.name()
                 ));
-                self.finish_protocol(ProtocolResult::Offline);
-                return false;
+                return Err(ProtocolResult::Offline);
             }
-            return true;
+            return Ok(());
         }
-        self.set_flags(WRITE_PENDING);
         self.write_request()
     }
 
     /// `busWriteRequest(outputLine(), outputLine.length(), writeTimeout)`;
     /// the line is copied, so a write answered from inside the request
     /// finds it unborrowed.
-    fn write_request(&self) -> bool {
+    fn write_request(&self) -> Result<(), ProtocolResult> {
+        self.set_flags(WRITE_PENDING);
         let line = self.output_line.borrow().bytes().to_vec();
-        self.bus()
-            .bus_write_request(&line, self.write_timeout.get())
+        accepted(
+            self.bus()
+                .bus_write_request(&line, self.write_timeout.get()),
+        )
     }
 
     /// `formatOutput`
@@ -1958,10 +2013,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 return;
             }
         }
-        self.set_flags(WRITE_PENDING);
-        if !self.write_request() {
-            self.finish_protocol(ProtocolResult::Fault);
-        }
+        self.started(self.write_request());
     }
 
     /// `writeCallback(status)`, the lock held.
@@ -2021,7 +2073,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     }
 
     /// `evalIn`
-    fn eval_in(&self) -> bool {
+    fn eval_in(&self) -> Result<(), ProtocolResult> {
         self.set_flags(ACCEPT_INPUT);
         let mut expected_input = self.max_input.get() as isize;
         while let Some(status) = self.unparsed_input.get() {
@@ -2032,7 +2084,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 b"\n"
             );
             match self.take_input(status, ReadInput::Bytes(&[])) {
-                Taken::Done => return true,
+                Taken::Done => return Ok(()),
                 Taken::More(size) => {
                     // -1: don't know how much
                     expected_input = size.max(0);
@@ -2050,20 +2102,20 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 ));
                 self.unlock_bus();
             }
-            return self.bus().bus_read_request(
+            return accepted(self.bus().bus_read_request(
                 self.poll_period.get(),
                 self.read_timeout.get(),
                 expected_input,
                 true,
-            );
+            ));
         }
         // continue with readCallback() in another thread
-        self.bus().bus_read_request(
+        accepted(self.bus().bus_read_request(
             self.reply_timeout.get(),
             self.read_timeout.get(),
             expected_input,
             false,
-        )
+        ))
     }
 
     /// `readCallback(status, input, size)`, the lock held: the number of
@@ -2074,7 +2126,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             Taken::Done => 0,
             Taken::More(size) => size,
             Taken::Restart => {
-                self.eval_in();
+                self.started(self.eval_in());
                 0
             }
         }
@@ -2184,6 +2236,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             self.input_buffer.borrow().expand(),
             format!("\", size {}\n", self.input_buffer.borrow().length())
         );
+        if self.input_buffer.borrow().length() > 0 {
+            self.heard.set(true);
+        }
         if self.active_command.get() != IN {
             // early input, stop here and wait for in command
             // -- Should we limit size of inputBuffer? --
@@ -2447,7 +2502,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         if let Some(matches) = self.match_input_at(format, delta, Some((put, status)), caller)
             && let Taken::Restart = self.match_done(caller, matches)
         {
-            self.eval_in();
+            self.started(self.eval_in());
         }
     }
 
@@ -3175,7 +3230,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     // Handle 'event' command
 
     /// `evalEvent`
-    fn eval_event(&self) -> bool {
+    fn eval_event(&self) -> Result<(), ProtocolResult> {
         // code layout:
         // eventmask timeout
         let event_mask = self.extract_command_ulong();
@@ -3184,8 +3239,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             self.unlock_bus();
         }
         self.set_flags(ACCEPT_EVENT);
-        self.bus().bus_accept_event(event_mask, event_timeout);
-        true
+        accepted(self.bus().bus_accept_event(event_mask, event_timeout))
     }
 
     /// `eventCallback(status)`, the lock held.
@@ -3212,6 +3266,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 self.finish_protocol(ProtocolResult::ReplyTimeout);
             }
             StreamIoStatus::StreamIoSuccess => {
+                self.heard.set(true);
                 self.eval_command();
             }
             _ => {
@@ -3228,11 +3283,10 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     // Handle 'wait' command
 
     /// `evalWait`
-    fn eval_wait(&self) -> bool {
+    fn eval_wait(&self) {
         let wait_timeout = self.extract_command_ulong();
         self.set_flags(WAIT_PENDING);
         self.hooks.start_timer(self, wait_timeout);
-        true
     }
 
     /// `timerCallback`, the lock held.
@@ -3246,14 +3300,15 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             return;
         }
         self.clear_flags(WAIT_PENDING);
-        self.eval_command();
+        if !self.end_refused() {
+            self.eval_command();
+        }
     }
 
     /// `evalExec`
-    fn eval_exec(&self) -> bool {
+    fn eval_exec(&self) -> Result<(), ProtocolResult> {
         if !self.format_output() {
-            self.finish_protocol(ProtocolResult::FormatError);
-            return false;
+            return Err(ProtocolResult::FormatError);
         }
         debug!(
             b"StreamCore::evalExec: command = \"",
@@ -3275,9 +3330,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 self.output_line.borrow().cstr(),
                 b"\"\n"
             ));
-            return false;
+            return Err(ProtocolResult::Offline);
         }
-        true
+        Ok(())
     }
 
     /// `execCallback(status)`, the lock held.
@@ -3311,20 +3366,21 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     }
 
     /// `evalConnect`
-    fn eval_connect(&self) -> bool {
+    fn eval_connect(&self) -> Result<(), ProtocolResult> {
         let connect_timeout = self.extract_command_ulong();
         if !self.bus().bus_connect_request(connect_timeout) {
             stream_error(&cmsg!(
                 self.name(),
                 b": Connect not supported for this bus\n"
             ));
-            return false;
+            return Err(ProtocolResult::Offline);
         }
-        true
+        Ok(())
     }
 
     /// `connectCallback(status)`, the lock held.
     fn connect_callback(&self, status: StreamIoStatus) {
+        self.end_refused();
         let active = self.active_command.get();
         debug!(format!(
             "StreamCore::connectCallback({}, {}) activeCommand: {}\n",
@@ -3352,13 +3408,12 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     }
 
     /// `evalDisconnect`
-    fn eval_disconnect(&self) -> bool {
+    fn eval_disconnect(&self) -> Result<(), ProtocolResult> {
         if !self.bus().bus_disconnect() {
             stream_error(&cmsg!(self.name(), b": Cannot disconnect from this bus\n"));
-            self.finish_protocol(ProtocolResult::Fault);
-            return false;
+            return Err(ProtocolResult::Fault);
         }
-        true
+        Ok(())
     }
 
     /// `disconnectCallback(status)`, the lock held.

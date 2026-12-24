@@ -345,7 +345,7 @@ pub(super) fn wait_until(what: &str, met: impl Fn() -> bool) {
     }
 }
 
-fn octet(text: &str) -> InterruptValue {
+pub(super) fn octet(text: &str) -> InterruptValue {
     InterruptValue {
         value: ParamValue::Octet(text.as_bytes().into()),
         iface: Some(InterfaceType::Octet),
@@ -355,7 +355,7 @@ fn octet(text: &str) -> InterruptValue {
 }
 
 /// asynGpib's SRQ on `ASYN_REASON_SIGNAL` (asynGpib.c:293-295).
-fn event(value: i32) -> InterruptValue {
+pub(super) fn event(value: i32) -> InterruptValue {
     InterruptValue {
         reason: -1i32 as usize,
         value: ParamValue::Int32(value),
@@ -1389,7 +1389,7 @@ impl Ioc {
         (cell, told)
     }
 
-    fn in_a_read(&self) {
+    pub(super) fn in_a_read(&self) {
         wait_until("the port's read", || self.go.lock().unwrap().is_none());
     }
 }

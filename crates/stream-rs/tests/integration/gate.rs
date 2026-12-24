@@ -31,10 +31,10 @@ fn only_an_entry_from_a_thread_without_the_core_passes_the_gate() {
         }),
     );
     capture_stderr();
-    core.timer_callback();
+    common::timer_callback(&core);
     {
         let _held = core.lock();
-        core.timer_callback();
+        common::timer_callback(&core);
         core.write_callback(StreamIoStatus::StreamIoSuccess);
     }
     let run = core.lock().run_id();
@@ -132,7 +132,7 @@ type EntryCase = (&'static str, fn(&Core), &'static str);
 const ENTRIES: [EntryCase; 2] = [
     (
         "timer",
-        |core| core.timer_callback(),
+        |core| common::timer_callback(core),
         "StreamCore::timerCallback(rec)",
     ),
     (

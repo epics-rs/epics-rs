@@ -1241,17 +1241,26 @@ impl CallbackBody for InboxCallback {
 
 /// `expire(currentTime)` (StreamEpics.cc:950-954): the timer's expiry,
 /// unless a start came after the fire.
-struct TimerExpiry(Weak<Shared>);
+struct TimerExpiry {
+    shared: Weak<Shared>,
+    /// The run that started the timer, held over the start and over the taking
+    /// of an expiry.
+    run: Mutex<Option<RunId>>,
+}
 
 impl CallbackBody for TimerExpiry {
     fn run(&self) {
-        let Some(shared) = self.0.upgrade() else {
+        let Some(shared) = self.shared.upgrade() else {
             return;
         };
-        if shared.timer.take_due_unless_restarted()
+        let due = {
+            let run = self.run.lock();
+            run.filter(|_| shared.timer.take_due_unless_restarted())
+        };
+        if let Some(run) = due
             && let Some(lock) = shared.lock.get().and_then(Weak::upgrade)
         {
-            lock.timer_callback();
+            lock.timer_callback(run);
         }
     }
 }
@@ -1898,6 +1907,8 @@ impl StreamCoreHooks for StreamHooks {
         // A stream no `iocBuild` ran for arms bands still in `cbInit`, or
         // the expiry would be refused.
         background_arm();
+        let mut run = self.shared.timer.body().run.lock();
+        *run = Some(core.run_id());
         start_cell_background(
             self.shared.band.priority(),
             Duration::from_millis(timeout_ms),
@@ -2414,7 +2425,10 @@ impl Stream {
             device_done: Mutex::new(None),
             process_callback: OnceLock::from(CallbackCell::new(RecordProcess(me.clone()))),
             reprocess: OnceLock::new(),
-            timer: CallbackCell::new(TimerExpiry(me.clone())),
+            timer: CallbackCell::new(TimerExpiry {
+                shared: me.clone(),
+                run: Mutex::new(None),
+            }),
             command_callback: CallbackCell::new(CommandCallback {
                 shared: me.clone(),
                 command: Mutex::new(None),

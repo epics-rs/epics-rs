@@ -169,6 +169,24 @@ fn answer_ordered(
     io.release(delivery);
 }
 
+/// Complete the put-callback `ioid` read off `io`, an ordered one as
+/// [`answer_ordered`] does a get.
+fn answer_write(
+    io: &CircuitIo,
+    fence: &std::sync::Arc<super::types::DeliveryFence>,
+    ioid: u32,
+    result: impl FnOnce() -> epics_base_rs::error::CaResult<()>,
+) {
+    let Some(waiter) = io.claim_write(ioid) else {
+        return;
+    };
+    let delivery = waiter.is_ordered().then(|| fence.forward());
+    waiter.send(Answer::new(result(), fence.point()));
+    if let Some(delivery) = delivery {
+        io.release(delivery);
+    }
+}
+
 /// Send the event `make` builds and read on only once the coordinator has
 /// applied it, so nothing read after it is delivered before it.
 async fn send_applied(
@@ -4263,22 +4281,20 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // rather than parity. A caller that wants the text calls
                     // `protocol::eca_message(status)`, the same route
                     // `ca_message` gives a C caller.
-                    let ioid = hdr.available;
                     let status = hdr.cid;
-                    if let Some(reply_tx) = io.claim_write(ioid) {
+                    answer_write(io, &fence, hdr.available, || {
                         // `ECA_NORMAL` is `defmsg(CA_K_SUCCESS, 0) == 1`, so
                         // the `status == 1` this used to test alongside it was
                         // the same test written twice.
-                        let result = if status == ECA_NORMAL {
+                        if status == ECA_NORMAL {
                             Ok(())
                         } else {
                             Err(super::types::server_failure(
                                 status,
                                 epics_base_rs::error::CaError::WriteFailed,
                             ))
-                        };
-                        let _ = reply_tx.send(Answer::new(result, fence.point()));
-                    }
+                        }
+                    });
                 }
                 CA_PROTO_EVENT_ADD => {
                     // libca `cac::eventAddRespAction` (`cac.cpp:967-970`)
@@ -4453,15 +4469,12 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             fail_read(io.claim_read(ioid), eca_status, io, &event_tx, &fence);
                         }
                         CA_PROTO_WRITE_NOTIFY => {
-                            if let Some(reply_tx) = io.claim_write(ioid) {
-                                let _ = reply_tx.send(Answer::new(
-                                    Err(super::types::server_failure(
-                                        eca_status,
-                                        epics_base_rs::error::CaError::ServerError,
-                                    )),
-                                    fence.point(),
-                                ));
-                            }
+                            answer_write(io, &fence, ioid, || {
+                                Err(super::types::server_failure(
+                                    eca_status,
+                                    epics_base_rs::error::CaError::ServerError,
+                                ))
+                            });
                         }
                         CA_PROTO_EVENT_ADD => {
                             // C `cac::eventAddExcep` (`cac.cpp:1027-1035`,

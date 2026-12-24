@@ -57,7 +57,7 @@ use epics_base_rs::runtime::offload::{OffloadPool, Offloaded};
 use epics_base_rs::runtime::stdlib::{c_isspace, strtod, strtoull, strtoull_errno};
 use epics_base_rs::runtime::sync::{broadcast, mpsc, oneshot};
 use epics_base_rs::runtime::task::ThreadPriority;
-use futures_util::{FutureExt, TryFutureExt};
+use futures_util::FutureExt;
 use parking_lot::Mutex;
 
 // `channel` is `pub(crate)`, but `CaChannel::info` and `CaClient::cainfo`
@@ -1600,30 +1600,44 @@ impl Drop for PendingRead {
     }
 }
 
-/// A read no future waits on, until it is sent: dropped before, it takes the
-/// waiter out, which answers `Disconnected`.
-struct UnsentRead {
+/// A get or a put no future waits on, until it is sent: dropped before, it
+/// takes the waiter out, which answers `Disconnected`.
+struct Unsent<W> {
     io: Arc<CircuitIo>,
     ioid: Option<u32>,
+    claim: fn(&CircuitIo, u32) -> Option<W>,
     line: Option<LinePlace>,
 }
 
-impl UnsentRead {
-    fn take(&mut self) -> Option<ReadWaiter> {
-        self.io.take_read(self.ioid.take()?)
+impl<W> Unsent<W> {
+    fn new(io: &Arc<CircuitIo>, ioid: u32, claim: fn(&CircuitIo, u32) -> Option<W>) -> Self {
+        Self {
+            io: io.clone(),
+            ioid: Some(ioid),
+            claim,
+            line: None,
+        }
     }
 
-    async fn sent(mut self) {
+    fn take(&mut self) -> Option<W> {
+        (self.claim)(&self.io, self.ioid.take()?)
+    }
+
+    /// One whose turn in the line does not come has its `waiter` back, unless
+    /// its circuit's end has answered it.
+    async fn sent(mut self, waiter: &mut Option<W>) -> CaResult<()> {
         if let Some(line) = &mut self.line
-            && line.reached().await.is_err()
+            && let Err(refused) = line.reached().await
         {
-            return;
+            *waiter = self.take();
+            return Err(refused.into());
         }
         self.ioid = None;
+        Ok(())
     }
 }
 
-impl Drop for UnsentRead {
+impl<W> Drop for Unsent<W> {
     fn drop(&mut self) {
         if self.line.as_mut().is_none_or(LinePlace::leave) {
             drop(self.take());
@@ -1665,25 +1679,6 @@ impl Drop for PendingWrite {
 struct IssuedPut {
     write: PendingWrite,
     held: Option<Box<HeldPut>>,
-    /// The text of a number put to an ENUM channel.
-    number: Option<Box<NumberText>>,
-}
-
-/// A number given as text, which a server takes for a state's string first and
-/// refuses with a bare ECA_PUTFAIL.
-struct NumberText {
-    pv_name: Arc<[u8]>,
-    text: PvString,
-}
-
-impl NumberText {
-    fn refused(&self) -> CaError {
-        CaError::InvalidValue(format!(
-            "{}: the record has no state {:?}, or takes no put; put a number as a number, not as text",
-            String::from_utf8_lossy(&self.pv_name),
-            self.text.as_str_lossy()
-        ))
-    }
 }
 
 impl IssuedPut {
@@ -1693,17 +1688,7 @@ impl IssuedPut {
         if let Some(held) = self.held {
             held.start(HeldPutReport::Completion);
         }
-        Self::reply(self.write, self.number)
-    }
-
-    fn reply(
-        write: PendingWrite,
-        number: Option<Box<NumberText>>,
-    ) -> impl std::future::Future<Output = CaResult<()>> + Send + 'static {
-        write.reply().map_err(move |e| match (number, e) {
-            (Some(number), CaError::WriteFailed(ECA_PUTFAIL)) => number.refused(),
-            (_, e) => e,
-        })
+        self.write.reply()
     }
 
     /// The completion, awaited by the put's own caller: a put still held as
@@ -1714,7 +1699,7 @@ impl IssuedPut {
             held.start(HeldPutReport::Completion);
             back
         });
-        let reply = Self::reply(self.write, self.number);
+        let reply = self.write.reply();
         async move {
             let _back = back;
             reply.await
@@ -1823,8 +1808,8 @@ impl HeldPut {
                 ),
             ),
             (HeldPutReport::Completion, Err(e)) => {
-                if let Some(tx) = states.io.claim_write(id) {
-                    let _ = tx.send(types::Answer::local(Err(e)));
+                if let Some(waiter) = states.io.claim_write(id) {
+                    waiter.send(types::Answer::local(Err(e)));
                 }
             }
         }
@@ -3400,67 +3385,67 @@ impl CaChannel {
         let done = types::OrderedRead::new(&self.conn_tx, move |reply: CaResult<ReadReply>| {
             done(reply.and_then(Self::decode_raw_read_reply))
         });
-        self.read_ordered(dbr_type, count.into(), done).await
+        let mut waiter = Some(self.ordered(done));
+        let sent = self.read_ordered(dbr_type, count.into(), &mut waiter);
+        if let (Err(e), Some(waiter)) = (sent.await, waiter) {
+            waiter.send(types::Answer::local(Err(e)));
+        }
     }
 
     /// [`Self::get_ordered`] with `done` called by the circuit's read loop,
     /// as [`Self::subscribe_direct`]'s sink is, in the place of the answer
-    /// among everything the circuit delivers.
+    /// among everything the circuit delivers. `Err` is a get never sent, of
+    /// which `done` hears nothing.
     pub(crate) async fn get_direct(
         &self,
         dbr_type: u16,
         count: u32,
         done: impl FnOnce(CaResult<Snapshot>) + Send + 'static,
-    ) {
+    ) -> CaResult<()> {
         let done = types::OrderedRead::direct(move |reply: CaResult<ReadReply>| {
             done(reply.and_then(Self::decode_raw_read_reply))
         });
-        self.read_ordered(dbr_type, count.into(), done).await
+        let mut waiter = Some(self.ordered(done));
+        let sent = self.read_ordered(dbr_type, count.into(), &mut waiter);
+        if let (Err(e), Some(waiter)) = (sent.await, waiter) {
+            waiter.refuse();
+            return Err(e);
+        }
+        Ok(())
     }
 
-    async fn read_ordered(&self, dbr_type: u16, count: ReqCount, done: types::OrderedRead) {
-        let mut done = Some(done);
-        // A get that ends refused is handed out of the admission and answered
-        // after it, as `done` may run here and send on the same circuit.
-        let mut line = None;
-        let taken = self.taken(&mut line, |snap| {
-            let admit = admit_read(snap, dbr_type, count.resolve(snap.element_count))?;
-            let writer = &snap.writer;
-            let waiter = ReadWaiter::Ordered {
-                cid: self.cid,
-                done: done.take().ok_or(CaError::Disconnected)?,
-            };
-            let ioid = match writer.io.register_read(&self.in_flight, waiter) {
-                Ok(ioid) => ioid,
-                Err(types::Unregistered(waiter)) => {
-                    return Ok(Err((CaError::Disconnected, Some(waiter))));
-                }
-            };
-            let mut unsent = UnsentRead {
-                io: writer.io.clone(),
-                ioid: Some(ioid),
-                line: None,
-            };
-            let sent = Self::build_read_notify_frame(snap, &admit, ioid)
-                .and_then(|frame| snap.send(frame));
-            Ok(match sent {
-                Ok(()) => Ok(unsent),
-                Err(e) => Err((e, unsent.take())),
-            })
-        });
-        match taken {
-            Ok(Ok(mut read)) => {
-                read.line = line;
-                read.sent().await;
-            }
-            Ok(Err((e, Some(waiter)))) => waiter.send(types::Answer::local(Err(e))),
-            Ok(Err((_, None))) => {}
-            Err(e) => {
-                if let Some(done) = done {
-                    done.answer(Err(e));
-                }
-            }
+    fn ordered(&self, done: types::OrderedRead) -> ReadWaiter {
+        ReadWaiter::Ordered {
+            cid: self.cid,
+            done,
         }
+    }
+
+    /// A get that was not sent has its `waiter` back, out of the admission,
+    /// as `done` may send on the same circuit; one its circuit's end has
+    /// answered has not.
+    async fn read_ordered(
+        &self,
+        dbr_type: u16,
+        count: ReqCount,
+        waiter: &mut Option<ReadWaiter>,
+    ) -> CaResult<()> {
+        let mut line = None;
+        let mut read = self.taken(&mut line, |snap| {
+            let admit = admit_read(snap, dbr_type, count.resolve(snap.element_count))?;
+            let io = &snap.writer.io;
+            let read = waiter.take().ok_or(CaError::Disconnected)?;
+            let ioid = (io.register_read(&self.in_flight, read)).map_err(|refused| {
+                *waiter = Some(refused.0);
+                CaError::Disconnected
+            })?;
+            Self::build_read_notify_frame(snap, &admit, ioid)
+                .and_then(|frame| snap.send(frame))
+                .inspect_err(|_| *waiter = io.take_read(ioid))?;
+            Ok(Unsent::new(io, ioid, CircuitIo::take_read))
+        })?;
+        read.line = line;
+        read.sent(waiter).await
     }
 
     /// The raw READ_NOTIFY of `request_type`, sent before this returns.
@@ -3615,17 +3600,77 @@ impl CaChannel {
             .await
     }
 
-    /// Register a write waiter and send `value` as a `dbr_type`
-    /// `CA_PROTO_WRITE_NOTIFY`. `dbr_type` is the over-the-wire DBR type —
-    /// usually the channel native type, but the typed string-put path
-    /// passes `DBR_STRING` (0) regardless of native type so the server
-    /// resolves the value (e.g. ENUM menu strings).
+    /// `ca_array_put_callback` of `value` under `dbr_type`, `None` for the
+    /// channel's own, with `done` called as [`Self::get_direct`]'s is: in the
+    /// place of the completion among everything the circuit delivers. `Err`
+    /// is a put never sent, of which `done` hears nothing.
+    pub(crate) async fn put_direct(
+        &self,
+        dbr_type: Option<u16>,
+        value: &EpicsValue,
+        done: impl FnOnce(CaResult<()>) + Send + 'static,
+    ) -> CaResult<()> {
+        let mut waiter = Some(WriteWaiter::ordered(types::OrderedReply::direct(done)));
+        let mut line = None;
+        let taken = self.taken(&mut line, |snap| {
+            let (ioid, held) = match dbr_type {
+                Some(dbr_type) => {
+                    let ioid = self.queue_write_notify(snap, dbr_type, value, &mut waiter)?;
+                    (ioid, None)
+                }
+                None => self.queue_native_put(snap, value, &mut waiter)?,
+            };
+            let put = Unsent::new(&snap.writer.io, ioid, CircuitIo::claim_write);
+            Ok((put, held))
+        });
+        let sent = match taken {
+            Ok((mut put, held)) => {
+                if let Some(held) = held {
+                    held.start(HeldPutReport::Completion);
+                }
+                put.line = line;
+                put.sent(&mut waiter).await
+            }
+            Err(e) => Err(e),
+        };
+        if let (Err(e), Some(waiter)) = (sent, waiter) {
+            waiter.refuse();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// [`Self::queue_write_notify`], its completion awaited.
     fn send_write_notify(
         &self,
         snap: &Admitted<'_>,
         dbr_type: u16,
         value: &EpicsValue,
     ) -> CaResult<PendingWrite> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let mut waiter = Some(reply_tx.into());
+        let ioid = self.queue_write_notify(snap, dbr_type, value, &mut waiter)?;
+        Ok(PendingWrite {
+            io: snap.writer.io.clone(),
+            ioid,
+            reply_rx,
+        })
+    }
+
+    /// Register `waiter` in the table of the circuit that carries the put, as
+    /// a get's is ([`Self::register_read_notify`]), and send `value` as a
+    /// `dbr_type` `CA_PROTO_WRITE_NOTIFY`. `dbr_type` is the over-the-wire
+    /// DBR type — usually the channel native type, but the typed string-put
+    /// path passes `DBR_STRING` (0) regardless of native type so the server
+    /// resolves the value (e.g. ENUM menu strings). A put that fails here has
+    /// its `waiter` back, unless its circuit's end has answered it.
+    fn queue_write_notify(
+        &self,
+        snap: &Admitted<'_>,
+        dbr_type: u16,
+        value: &EpicsValue,
+        waiter: &mut Option<WriteWaiter>,
+    ) -> CaResult<u32> {
         let admit = admit_write(snap, value)?;
         // C `comQueSend::insertRequestWithPayLoad` refuses a DBR type past
         // `INVALID_DB_REQ` (`comQueSend.cpp:323`, → ECA_BADTYPE) and an array
@@ -3634,66 +3679,76 @@ impl CaChannel {
         // `put_as_dbr_*` is answered locally instead of costing the circuit
         // the server would drop it on.
         crate::protocol::check_write_request(admit.count(), dbr_type, snap.server_minor)?;
-        let write = self.register_write_notify(snap)?;
         let (count, payload) = admit.into_parts();
-        snap.send(Self::build_write_frame(
+        let io = &snap.writer.io;
+        let ioid = io.register_write(&self.in_flight, self.cid, waiter)?;
+        let frame = Self::build_write_frame(
             CA_PROTO_WRITE_NOTIFY,
             snap.sid,
             dbr_type,
             count,
-            Some(write.ioid),
+            Some(ioid),
             payload,
             snap.server_minor,
-        )?)?;
-        Ok(write)
+        );
+        frame
+            .and_then(|frame| snap.send(frame))
+            .inspect_err(|_| *waiter = io.claim_write(ioid))?;
+        Ok(ioid)
     }
 
-    /// Register a put's waiter, as a get's ([`Self::register_read_notify`]) in
-    /// the table of the circuit that carries it.
-    fn register_write_notify(&self, snap: &Admitted<'_>) -> CaResult<PendingWrite> {
-        let io = &snap.writer.io;
+    /// [`Self::queue_native_put`], its completion awaited.
+    fn issue_write_notify(&self, snap: &Admitted<'_>, value: &EpicsValue) -> CaResult<IssuedPut> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        let ioid = io.register_write(&self.in_flight, self.cid, reply_tx)?;
-        Ok(PendingWrite {
-            io: io.clone(),
-            ioid,
-            reply_rx,
+        let (ioid, held) = self.queue_native_put(snap, value, &mut Some(reply_tx.into()))?;
+        Ok(IssuedPut {
+            write: PendingWrite {
+                io: snap.writer.io.clone(),
+                ioid,
+                reply_rx,
+            },
+            held,
         })
     }
 
-    /// Send `value` as a native-typed `CA_PROTO_WRITE_NOTIFY`. The gate
-    /// counts the converted value, whose count conversion can change (a
-    /// string on a CHAR channel).
-    fn issue_write_notify(&self, snap: &Admitted<'_>, value: &EpicsValue) -> CaResult<IssuedPut> {
-        let number = |text: &PvString| {
-            Box::new(NumberText {
-                pv_name: self.pv_name.clone(),
-                text: text.clone(),
-            })
+    /// Send `value` as a native-typed `CA_PROTO_WRITE_NOTIFY`, as
+    /// [`Self::queue_write_notify`] does; one held back is started once the
+    /// admission is released. The gate counts the converted value, whose
+    /// count conversion can change (a string on a CHAR channel).
+    fn queue_native_put(
+        &self,
+        snap: &Admitted<'_>,
+        value: &EpicsValue,
+        waiter: &mut Option<WriteWaiter>,
+    ) -> CaResult<(u32, Option<Box<HeldPut>>)> {
+        let mut as_number = |text: Option<&PvString>| {
+            if let (Some(waiter), Some(text)) = (waiter.as_mut(), text) {
+                waiter.number = Some(Box::new(types::NumberText {
+                    pv_name: self.pv_name.clone(),
+                    text: text.clone(),
+                }));
+            }
         };
         match self.native_put(snap, value)? {
-            NativePut::Value(as_type, value) => Ok(IssuedPut {
-                write: self.send_write_notify(snap, as_type as u16, &value)?,
-                held: None,
-                number: match &*value {
+            NativePut::Value(as_type, value) => {
+                let text = match &*value {
                     _ if snap.native_type != DbFieldType::Enum => None,
                     EpicsValue::String(text) => Some(text),
                     EpicsValue::StringArray(texts) => texts.first(),
                     _ => None,
-                }
-                .filter(|text| number_in(text.as_bytes()).is_some())
-                .map(number),
-            }),
+                };
+                as_number(text.filter(|text| number_in(text.as_bytes()).is_some()));
+                let ioid = self.queue_write_notify(snap, as_type as u16, &value, waiter)?;
+                Ok((ioid, None))
+            }
             NativePut::ByStates(text) => {
                 snap.permit_write()?;
-                let write = self.register_write_notify(snap)?;
-                let number = number(&text.text);
-                let held = self.hold_put(snap, text, CA_PROTO_WRITE_NOTIFY, write.ioid)?;
-                Ok(IssuedPut {
-                    write,
-                    held: Some(held),
-                    number: Some(number),
-                })
+                as_number(Some(&text.text));
+                let io = &snap.writer.io;
+                let ioid = io.register_write(&self.in_flight, self.cid, waiter)?;
+                let held = (self.hold_put(snap, text, CA_PROTO_WRITE_NOTIFY, ioid))
+                    .inspect_err(|_| *waiter = io.claim_write(ioid))?;
+                Ok((ioid, Some(held)))
             }
         }
     }
@@ -9307,10 +9362,7 @@ mod deadline_tests {
             .first()
             .expect("the put waits");
         let reply_tx = circuit(&ch).claim_write(ioid).expect("the waiter");
-        assert!(
-            reply_tx.send(types::Answer::local(Ok(()))).is_ok(),
-            "the put waits"
-        );
+        reply_tx.send(types::Answer::local(Ok(())));
         let results = block.await.unwrap();
         assert!(results.status.is_ok(), "{:?}", results.status);
         assert!(matches!(results.puts[..], [Ok(())]), "{:?}", results.puts);
@@ -9914,7 +9966,7 @@ mod held_put_tests {
                     panic!("{path}: one put is in flight");
                 };
                 let refusal = Err(CaError::WriteFailed(status));
-                let _ = (io.claim_write(ioid).unwrap()).send(types::Answer::local(refusal));
+                (io.claim_write(ioid).unwrap()).send(types::Answer::local(refusal));
                 let end = put.await.unwrap_err();
                 assert_eq!(end.to_eca_status(CaOp::Write), status, "{path} {text}");
                 let hint = format!("test:pv: the record has no state {text:?}");

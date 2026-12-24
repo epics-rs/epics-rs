@@ -34,9 +34,8 @@ use epics_base_rs::runtime::task::{
     StackSizeClass, TaskHandle, ThreadPriority, spawn_dedicated_thread,
 };
 use epics_base_rs::server::database::{
-    AsyncDbHandle, CaClientContext, ClientChannel, ClientSubscription, Connection, GetSlot,
-    InProcessChannel, InProcessOrderedSubscription, IssuedGet, Ordered, OrderedSubscription,
-    PutCompletion,
+    AsyncDbHandle, CaClientContext, ClientChannel, ClientSubscription, Connection,
+    InProcessChannel, InProcessOrderedSubscription, Ordered, OrderedSubscription, PutCompletion,
 };
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::snapshot::Snapshot;
@@ -960,7 +959,7 @@ async fn network(
             }
             Cmd::Request(request) => {
                 if let Some(served) = served.get() {
-                    served.request(&ctx, &link, request).await;
+                    served.request(&link, request).await;
                 }
             }
         }
@@ -971,7 +970,7 @@ impl Served {
     /// Issue one request; it is on its way when this returns. Past the
     /// channel's send backlog it waits there, and the requests behind it
     /// with it, as behind C's calling thread.
-    async fn request(&self, ctx: &CaClientContext, link: &LinkChan, request: Request) {
+    async fn request(&self, link: &LinkChan, request: Request) {
         let (deliver, ca_type) = (&link.deliver, link.ca_type);
         match request {
             Request::Put(value) => {
@@ -983,17 +982,14 @@ impl Served {
                     tracing::error!("recDynLinkTask pv={} CA Error {e}", link.pvname);
                 }
             }
-            Request::PutCallback(value) => match self.channel.put(value, true).await {
-                Ok(Some(done)) => {
-                    let deliver = deliver.clone();
-                    drop(ctx.spawn(async move { deliver(LinkEvent::PutDone(done.await)) }));
-                }
-                Ok(None) => deliver(LinkEvent::PutDone(Ok(()))),
-                Err(e) => {
+            Request::PutCallback(value) => {
+                let answer = deliver.clone();
+                let done = Box::new(move |put| answer(LinkEvent::PutDone(put)));
+                if let Err(e) = self.channel.put_callback(value, done).await {
                     tracing::error!("recDynLinkTask pv={} CA Error {e}", link.pvname);
                     deliver(LinkEvent::PutDone(Err(e)));
                 }
-            },
+            }
             Request::GetCallback { count } => {
                 // Read among the monitor's events once the connect that let
                 // the record ask has added it; a sender gone is a link
@@ -1011,21 +1007,11 @@ impl Served {
                 if let Some(read) = read {
                     return read.await;
                 }
-                // Sent in the dispatcher's order; the answer is awaited off
-                // the dispatcher, so it holds up nothing.
-                match self
-                    .channel
-                    .issue_get(ca_type.time_dbr(), count, &mut GetSlot::default())
-                    .await
-                {
-                    IssuedGet::Ready(got) => deliver_get(&**deliver, ca_type, got.take()),
-                    IssuedGet::Pending(reply) => {
-                        let deliver = deliver.clone();
-                        drop(ctx.spawn(async move {
-                            let got = reply.await;
-                            deliver_get(&*deliver, ca_type, got)
-                        }));
-                    }
+                let answer = deliver.clone();
+                let done = Box::new(move |got| deliver_get(&*answer, ca_type, got));
+                let sent = self.channel.get_callback(ca_type.time_dbr(), count, done);
+                if let Err(e) = sent.await {
+                    deliver_get(&**deliver, ca_type, Err(e))
                 }
             }
         }
@@ -1111,8 +1097,10 @@ impl Connects {
 mod tests {
     use super::*;
     use crate::error::{CaError, CaResult};
+    use crate::runtime::sync::Notify;
     use crate::server::database::{
-        CaClientService, ClientSubscription, Connect, InProcessEvents, LinkRef, LinkSet, PvDatabase,
+        AnswerCallback, CaClientService, ClientSubscription, Connect, GetSlot, InProcessEvents,
+        IssuedGet, LinkRef, LinkSet, PvDatabase,
     };
     use crate::server::ioc_builder::IocBuilder;
     use crate::server::record::{FieldDesc, Record};
@@ -1358,11 +1346,13 @@ mod tests {
     type Handler = Box<dyn Fn(Connection) + Send + Sync>;
     type OnOrdered = Box<dyn Fn(Ordered) + Send + Sync>;
 
-    /// A channel whose connection handler and monitor callback the test
-    /// calls, as the context's network thread calls them.
+    /// A channel whose connection handler, monitor callback and get's answer
+    /// the test calls, as the context's network thread calls them.
     struct Scripted {
         handler: watch::Sender<Option<Arc<Handler>>>,
         monitor: watch::Sender<Option<Arc<OnOrdered>>>,
+        get: Mutex<Option<AnswerCallback<Snapshot>>>,
+        asked: Notify,
         /// Whether a get is answered; one asked while not waits.
         answering: watch::Sender<bool>,
     }
@@ -1394,6 +1384,17 @@ mod tests {
                 .await;
             let at = std::time::SystemTime::UNIX_EPOCH;
             slot.ready(Ok(Snapshot::new(EpicsValue::Double(0.0), 0, 0, at)))
+        }
+
+        async fn get_callback(
+            &self,
+            _: u16,
+            _: u32,
+            done: AnswerCallback<Snapshot>,
+        ) -> Result<(), String> {
+            *self.get.lock().unwrap() = Some(done);
+            self.asked.notify_one();
+            Ok(())
         }
 
         async fn subscribe(
@@ -1463,6 +1464,8 @@ mod tests {
         let chan = Arc::new(Scripted {
             handler: watch::channel(None).0,
             monitor: watch::channel(None).0,
+            get: Mutex::default(),
+            asked: Notify::new(),
             answering: watch::channel(true).0,
         });
         let network = ScriptedNet(chan.clone());
@@ -1533,6 +1536,24 @@ mod tests {
         handler(Connection::Disconnected);
         monitor(value(2.0));
         assert_eq!(called.borrow()[before..], [Cb::Search, Cb::Monitor]);
+    }
+
+    /// A get the monitor does not read among its events is answered where
+    /// the channel calls its answer: the event before it is not left over it.
+    #[epics_macros_rs::epics_test]
+    async fn a_gets_answer_reaches_the_record_behind_the_events_before_it() {
+        let (db, chan, _handler, monitor, called) = scripted_link().await;
+        let before = called.borrow().len();
+        assert_eq!(with_t(&db, |t| t.links[0].get_callback(&mut 1, Cb::Get)), 0);
+        within(chan.asked.notified(), "no get asked").await;
+        let answer = chan.get.lock().unwrap().take().unwrap();
+
+        monitor(value(2.0));
+        let at = std::time::SystemTime::UNIX_EPOCH;
+        answer(Ok(Snapshot::new(EpicsValue::Double(3.0), 0, 0, at)));
+        assert_eq!(called.borrow()[before..], [Cb::Monitor, Cb::Get]);
+        let holds = with_t(&db, |t| t.links[0].get(1).map(<[f64]>::to_vec));
+        assert_eq!(holds, Some(vec![3.0]));
     }
 
     /// The value a reconnected link holds is the remote's, not zero: the

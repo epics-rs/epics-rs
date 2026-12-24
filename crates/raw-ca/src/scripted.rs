@@ -1,0 +1,402 @@
+//! A server whose test writes each segment of its circuits.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream, UdpSocket};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+
+use epics_base_rs::error::CaResult;
+use epics_base_rs::runtime::sync::Notify;
+use epics_base_rs::runtime::task::timeout;
+use epics_base_rs::server::database::{
+    CaClientContext, ClientChannel, ClientSubscription, GetSlot, IssuedGet,
+};
+use epics_base_rs::server::snapshot::Snapshot;
+use epics_base_rs::types::{DBR_TIME_DOUBLE, DBR_TIME_FLOAT};
+use epics_ca_rs::DbFieldType;
+use epics_ca_rs::protocol::{
+    CA_PROTO_ACCESS_RIGHTS, CA_PROTO_CREATE_CHAN, CA_PROTO_ECHO, CA_PROTO_EVENT_ADD,
+    CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH, CA_PROTO_SERVER_DISCONN, CA_PROTO_VERSION,
+    CA_PROTO_WRITE_NOTIFY, CaHeader, ECA_GETFAIL, ECA_NORMAL,
+};
+use fact_budget::FACT_BUDGET;
+use named_port::HeldPort;
+
+pub const DBE_VALUE: u16 = 1;
+
+#[derive(Default)]
+struct Channel {
+    name: String,
+    /// The EVENT_ADD of each of its monitors.
+    subs: Vec<CaHeader>,
+    /// The reads of a DBR_TIME type, which the test answers.
+    reads: VecDeque<CaHeader>,
+    /// The puts with a callback, which the test answers.
+    writes: VecDeque<CaHeader>,
+    creates: u32,
+}
+
+#[derive(Default)]
+pub struct Circuit {
+    socket: Option<TcpStream>,
+    /// By cid, which is the sid too. A name may have several.
+    channels: BTreeMap<u32, Channel>,
+}
+
+/// A name server and its two IOCs, of DOUBLE scalars with names of one
+/// letter, the lower-case ones on the second IOC. It answers a channel's
+/// first monitor of a first connection with 0; any other event is the test's
+/// to send.
+pub struct Server {
+    circuits: [Mutex<Circuit>; 2],
+    changed: Notify,
+    /// The event sent behind a channel's reconnect, in one segment.
+    behind_reconnect: Option<(&'static str, f64)>,
+}
+
+fn rights(cid: u32, bits: u32) -> Vec<u8> {
+    let mut frame = CaHeader::new(CA_PROTO_ACCESS_RIGHTS);
+    frame.cid = cid;
+    frame.available = bits;
+    frame.to_bytes().to_vec()
+}
+
+fn is_time(dbr_type: u16) -> bool {
+    [DBR_TIME_FLOAT, DBR_TIME_DOUBLE].contains(&dbr_type)
+}
+
+/// `value` to `request`, an EVENT_ADD or a READ_NOTIFY of a DBR_TIME type.
+fn answer(request: &CaHeader, value: f64) -> Vec<u8> {
+    let mut body = vec![0; 12];
+    if request.data_type == DBR_TIME_FLOAT {
+        body.extend_from_slice(&(value as f32).to_be_bytes());
+    } else {
+        body.extend_from_slice(&[0; 4]);
+        body.extend_from_slice(&value.to_be_bytes());
+    }
+    let mut head = *request;
+    head.cid = ECA_NORMAL;
+    head.count = 1;
+    head.postsize = body.len() as u16;
+    [&head.to_bytes()[..], &body].concat()
+}
+
+impl Server {
+    /// The server of a process of its own, the only one its client searches.
+    pub fn start(behind_reconnect: Option<(&'static str, f64)>) -> Option<Arc<Self>> {
+        let [port, second, repeater] = named_port::rerun_holding_ports(
+            [HeldPort::tcp, HeldPort::tcp, HeldPort::udp],
+            |[port, _, repeater]| {
+                vec![
+                    ("EPICS_CA_AUTO_ADDR_LIST", "NO".to_string()),
+                    ("EPICS_CA_ADDR_LIST", String::new()),
+                    ("EPICS_CA_NAME_SERVERS", format!("127.0.0.1:{port}")),
+                    ("EPICS_CA_REPEATER_PORT", repeater.to_string()),
+                ]
+            },
+        )?;
+        // Taken for the process's life, so the client starts no repeater.
+        let repeater = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, repeater)).expect("bind repeater");
+        std::mem::forget(repeater);
+        let ports = [port, second];
+        let server = Arc::new(Self {
+            circuits: Default::default(),
+            changed: Notify::new(),
+            behind_reconnect,
+        });
+        for ioc in 0..ports.len() {
+            let address = (Ipv4Addr::LOCALHOST, ports[ioc]);
+            let listener = TcpListener::bind(address).expect("bind the server");
+            let serving = server.clone();
+            thread::spawn(move || {
+                for socket in listener.incoming() {
+                    let (server, socket) = (serving.clone(), socket.expect("a circuit"));
+                    thread::spawn(move || server.serve(socket, ioc, ports));
+                }
+            });
+        }
+        Some(server)
+    }
+
+    fn serve(&self, mut socket: TcpStream, ioc: usize, ports: [u16; 2]) {
+        let mut head = [0u8; CaHeader::SIZE];
+        while socket.read_exact(&mut head).is_ok() {
+            let req = CaHeader::from_bytes(&head).expect("a request header");
+            let mut body = vec![0u8; req.postsize.into()];
+            socket.read_exact(&mut body).expect("the request's body");
+            let mut circuit = self.circuits[ioc].lock().unwrap();
+            let mut reply = CaHeader::new(req.cmmd);
+            let mut frames = Vec::new();
+            match req.cmmd {
+                CA_PROTO_VERSION => reply.count = 13,
+                CA_PROTO_ECHO => {}
+                CA_PROTO_SEARCH => {
+                    reply.data_type = ports[ioc_of(char::from(body[0]))];
+                    reply.cid = Ipv4Addr::LOCALHOST.to_bits();
+                    reply.available = req.available;
+                }
+                CA_PROTO_READ_NOTIFY if is_time(req.data_type) => {
+                    circuit.of(req.cid).reads.push_back(req);
+                    self.changed.notify_one();
+                    continue;
+                }
+                CA_PROTO_WRITE_NOTIFY => {
+                    circuit.of(req.cid).writes.push_back(req);
+                    self.changed.notify_one();
+                    continue;
+                }
+                CA_PROTO_READ_NOTIFY => {
+                    reply = req;
+                    reply.postsize = 0;
+                    reply.cid = ECA_GETFAIL;
+                }
+                CA_PROTO_CREATE_CHAN => {
+                    let name = String::from_utf8(body).expect("a channel name");
+                    let ch = circuit.channels.entry(req.cid).or_default();
+                    ch.name = name.trim_end_matches('\0').to_string();
+                    ch.end();
+                    ch.creates += 1;
+                    let again = ch.creates > 1;
+                    frames.extend(rights(req.cid, 3));
+                    reply.data_type = DbFieldType::Double as u16;
+                    reply.count = 1;
+                    reply.cid = req.cid;
+                    reply.available = req.cid;
+                    frames.extend_from_slice(&reply.to_bytes());
+                    if again && let Some((name, value)) = self.behind_reconnect {
+                        frames.extend(circuit.event(name, value));
+                    }
+                    circuit.socket = Some(socket.try_clone().expect("the circuit"));
+                }
+                CA_PROTO_EVENT_ADD => {
+                    assert!(is_time(req.data_type));
+                    let ch = circuit.of(req.cid);
+                    ch.subs.push(req);
+                    if ch.creates > 1 {
+                        self.changed.notify_one();
+                        continue;
+                    }
+                    frames.extend(answer(&req, 0.0));
+                }
+                _ => continue,
+            }
+            if frames.is_empty() {
+                frames.extend_from_slice(&reply.to_bytes());
+            }
+            // Written under the lock, so the test's segments come after it.
+            if socket.write_all(&frames).is_err() {
+                return;
+            }
+            self.changed.notify_one();
+        }
+    }
+
+    /// The circuit once every one of `names` is monitored.
+    pub async fn monitored(&self, names: &str) -> MutexGuard<'_, Circuit> {
+        self.once("monitored", names, |ch| !ch.subs.is_empty())
+            .await
+    }
+
+    /// [`Self::monitored`], each since a reconnect.
+    pub async fn reconnected(&self, names: &str) -> MutexGuard<'_, Circuit> {
+        self.once("reconnected", names, |ch| {
+            ch.creates > 1 && !ch.subs.is_empty()
+        })
+        .await
+    }
+
+    /// The circuit once a read of `name` waits on it.
+    pub async fn read(&self, name: &str) -> MutexGuard<'_, Circuit> {
+        self.once("read", name, |ch| !ch.reads.is_empty()).await
+    }
+
+    /// The circuit once a put with a callback to `name` waits on it.
+    pub async fn written(&self, name: &str) -> MutexGuard<'_, Circuit> {
+        self.once("written", name, |ch| !ch.writes.is_empty()).await
+    }
+
+    /// Reads `name` over `ch`: with the answer every frame sent ahead of it
+    /// on its circuit was delivered.
+    pub async fn reads(&self, ch: &dyn ClientChannel, name: &str) {
+        let mut slot = GetSlot::default();
+        let IssuedGet::Pending(answer) = ch.issue_get(DBR_TIME_DOUBLE, 1, &mut slot).await else {
+            panic!("the read of {name} was not sent");
+        };
+        {
+            let mut circuit = self.read(name).await;
+            let answer = circuit.read(name, 0.0);
+            circuit.segment([answer]);
+        }
+        let answer = timeout(FACT_BUDGET, answer).await.expect("no answer");
+        answer.expect("a value");
+    }
+
+    /// The circuit of `names` once `ready` holds for a channel of each.
+    async fn once(
+        &self,
+        what: &str,
+        names: &str,
+        ready: impl Fn(&Channel) -> bool,
+    ) -> MutexGuard<'_, Circuit> {
+        let circuit = &self.circuits[ioc_of(names.chars().next().expect("a name"))];
+        let missing = || {
+            let circuit = circuit.lock().unwrap();
+            let is_ready = |n: &char| circuit.named(n.encode_utf8(&mut [0; 4])).any(&ready);
+            names.chars().filter(|n| !is_ready(n)).collect::<String>()
+        };
+        timeout(FACT_BUDGET, async {
+            while !missing().is_empty() {
+                self.changed.notified().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("never {what}: {}", missing()));
+        circuit.lock().unwrap()
+    }
+}
+
+/// Which of the server's IOCs serves `name`.
+fn ioc_of(name: char) -> usize {
+    usize::from(name.is_ascii_lowercase())
+}
+
+impl Channel {
+    /// Its connection's requests, which end with it.
+    fn end(&mut self) {
+        self.subs.clear();
+        self.reads.clear();
+        self.writes.clear();
+    }
+}
+
+impl Circuit {
+    fn of(&mut self, sid: u32) -> &mut Channel {
+        self.channels.get_mut(&sid).expect("a channel")
+    }
+
+    fn named(&self, name: &str) -> impl Iterator<Item = &Channel> {
+        self.channels.values().filter(move |ch| ch.name == name)
+    }
+
+    fn cids(&self, name: &str) -> impl Iterator<Item = u32> {
+        let of_name = self.channels.iter().filter(move |(_, ch)| ch.name == name);
+        of_name.map(|(&cid, _)| cid)
+    }
+
+    /// The oldest request of `name` in the queue `of` its channels.
+    fn oldest(
+        &mut self,
+        name: &str,
+        of: impl Fn(&mut Channel) -> &mut VecDeque<CaHeader>,
+    ) -> CaHeader {
+        let mut channels = self.channels.values_mut().filter(|ch| ch.name == name);
+        let request = channels.find_map(|ch| of(ch).pop_front());
+        request.expect("a request")
+    }
+
+    /// `value` to each monitor of `name`.
+    pub fn event(&self, name: &str, value: f64) -> Vec<u8> {
+        let subs: Vec<_> = self.named(name).flat_map(|ch| &ch.subs).collect();
+        assert!(!subs.is_empty(), "{name} is not monitored");
+        subs.iter().flat_map(|sub| answer(sub, value)).collect()
+    }
+
+    /// `value` to the oldest read of `name`.
+    pub fn read(&mut self, name: &str, value: f64) -> Vec<u8> {
+        answer(&self.oldest(name, |ch| &mut ch.reads), value)
+    }
+
+    /// `status` to the oldest put with a callback to `name`.
+    pub fn written(&mut self, name: &str, status: u32) -> Vec<u8> {
+        let mut frame = self.oldest(name, |ch| &mut ch.writes);
+        frame.postsize = 0;
+        frame.cid = status;
+        frame.to_bytes().to_vec()
+    }
+
+    pub fn rights(&self, name: &str, bits: u32) -> Vec<u8> {
+        self.cids(name).flat_map(|cid| rights(cid, bits)).collect()
+    }
+
+    pub fn disconnect(&self, name: &str) -> Vec<u8> {
+        let mut frame = CaHeader::new(CA_PROTO_SERVER_DISCONN);
+        let each = self.cids(name).flat_map(|cid| {
+            frame.cid = cid;
+            frame.to_bytes()
+        });
+        each.collect()
+    }
+
+    pub fn segment(&self, frames: impl IntoIterator<Item = Vec<u8>>) {
+        let bytes: Vec<u8> = frames.into_iter().flatten().collect();
+        let mut socket = self.socket.as_ref().expect("a circuit");
+        socket.write_all(&bytes).expect("the circuit is up");
+    }
+
+    /// Ends the circuit behind what it was sent.
+    pub fn close(&mut self) {
+        self.channels.values_mut().for_each(Channel::end);
+        let socket = self.socket.take().expect("a circuit");
+        socket.shutdown(Shutdown::Both).expect("the circuit is up");
+    }
+}
+
+/// A client context whose callbacks a test holds up, in the monitor callback
+/// of a channel of its own.
+pub struct Hold {
+    server: Arc<Server>,
+    name: &'static str,
+    channel: Arc<dyn ClientChannel>,
+    entered: Receiver<()>,
+    /// Ahead of the subscription, whose end waits for a running callback.
+    go: Sender<()>,
+    _sub: ClientSubscription,
+}
+
+impl Hold {
+    pub async fn new(server: Arc<Server>, context: &CaClientContext, name: &'static str) -> Self {
+        let ch = context.create_channel(name).await;
+        let ch = ch.expect("the network's client");
+        let (enters, entered) = channel();
+        let (go, going) = channel::<()>();
+        let going = Mutex::new(going);
+        let callback = move |event: CaResult<Snapshot>| {
+            if event.is_ok_and(|event| event.value.to_f64() != Some(0.0)) {
+                let _ = enters.send(());
+                let _ = going.lock().unwrap().recv();
+            }
+        };
+        let sub = ch.subscribe(DBR_TIME_DOUBLE, 1, DBE_VALUE, Box::new(callback));
+        let _sub = sub.await.expect("a subscription");
+        Self {
+            server,
+            name,
+            channel: ch,
+            entered,
+            go,
+            _sub,
+        }
+    }
+
+    /// Runs `deliver` with the callbacks held up, then those of all it had
+    /// the server send.
+    pub async fn during<T>(&self, deliver: impl AsyncFnOnce() -> T) -> T {
+        {
+            let circuit = self.server.monitored(self.name).await;
+            circuit.segment([circuit.event(self.name, 1.0)]);
+        }
+        let entered = self.entered.recv_timeout(FACT_BUDGET);
+        entered.expect("the callbacks are not held");
+        let delivered = deliver().await;
+        self.answered().await;
+        self.go.send(()).unwrap();
+        delivered
+    }
+
+    /// Waits until all its circuit was sent is delivered.
+    pub async fn answered(&self) {
+        self.server.reads(&*self.channel, self.name).await;
+    }
+}

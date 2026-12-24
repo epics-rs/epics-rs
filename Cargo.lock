@@ -1484,6 +1484,7 @@ dependencies = [
  "named-port",
  "own-process",
  "parking_lot",
+ "raw-ca",
  "record-seam-gate",
  "serde_json",
  "tempfile",
@@ -3560,6 +3561,7 @@ dependencies = [
  "epics-base-rs",
  "epics-ca-rs",
  "fact-budget",
+ "named-port",
 ]
 
 [[package]]
@@ -4286,6 +4288,7 @@ dependencies = [
  "libc",
  "own-process",
  "parking_lot",
+ "raw-ca",
  "record-seam-gate",
  "tempfile",
  "tokio",

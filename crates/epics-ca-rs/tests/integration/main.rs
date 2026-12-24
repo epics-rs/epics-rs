@@ -188,7 +188,6 @@ mod rtems_calink_resolves_e2e;
 mod rtems_exec_model_gate;
 mod run_ca_ioc_serves;
 mod scalar_string_write_needs_a_nul;
-mod scripted_circuit;
 mod softioc_a_ca_put_never_waits_on_the_console;
 mod softioc_asub_init_stderr;
 mod softioc_boot_stream_split;

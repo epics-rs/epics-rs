@@ -13,7 +13,7 @@ use crate::channel::AccessRights;
 use crate::client::callbacks::{CallbackLane, LaneQueue};
 use crate::client::state::ChannelState;
 use crate::client::subscription::SubscriptionSink;
-use crate::protocol::{ECA_ALLOCMEM, ECA_NORDACCESS, ECA_NOWTACCESS};
+use crate::protocol::{ECA_ALLOCMEM, ECA_NORDACCESS, ECA_NOWTACCESS, ECA_PUTFAIL};
 
 // --- Virtual-circuit identity ---
 
@@ -1476,20 +1476,22 @@ pub(crate) enum ReadWaiter {
     States { cid: u32, reply_tx: ReadReplyTx },
 }
 
-/// The completion of a get answered in its circuit's order: called once,
-/// with `Disconnected` when the get ends unanswered.
-pub(crate) struct OrderedRead {
-    done: Option<Box<dyn FnOnce(CaResult<ReadReply>) + Send>>,
+/// The completion of a request answered in its circuit's order: called once,
+/// with `Disconnected` when the request ends unanswered.
+pub(crate) struct OrderedReply<T: Send + 'static> {
+    done: Option<Box<dyn FnOnce(CaResult<T>) + Send>>,
     /// The channel among whose deliveries on the client's lane it is called;
     /// `None`: whoever answers calls it.
     channel: Option<Arc<super::callbacks::ChannelLane>>,
 }
 
-impl OrderedRead {
+pub(crate) type OrderedRead = OrderedReply<ReadReply>;
+
+impl<T: Send + 'static> OrderedReply<T> {
     /// `done` runs among `channel`'s deliveries.
     pub(crate) fn new(
         channel: &super::state::ConnEventsView,
-        done: impl FnOnce(CaResult<ReadReply>) + Send + 'static,
+        done: impl FnOnce(CaResult<T>) + Send + 'static,
     ) -> Self {
         Self {
             done: Some(Box::new(done)),
@@ -1497,21 +1499,26 @@ impl OrderedRead {
         }
     }
 
-    /// `done` runs where the get is answered: on the circuit's read loop, in
-    /// the place of the answer among everything the circuit delivers. It
+    /// `done` runs where the request is answered: on the circuit's read loop,
+    /// in the place of the answer among everything the circuit delivers. It
     /// must neither block nor panic.
-    pub(crate) fn direct(done: impl FnOnce(CaResult<ReadReply>) + Send + 'static) -> Self {
+    pub(crate) fn direct(done: impl FnOnce(CaResult<T>) + Send + 'static) -> Self {
         Self {
             done: Some(Box::new(done)),
             channel: None,
         }
     }
 
-    pub(crate) fn answer(mut self, result: CaResult<ReadReply>) {
+    pub(crate) fn answer(mut self, result: CaResult<T>) {
         self.complete(result);
     }
 
-    fn complete(&mut self, result: CaResult<ReadReply>) {
+    /// The request was never sent, which its caller is told instead.
+    pub(crate) fn refuse(mut self) {
+        self.done = None;
+    }
+
+    fn complete(&mut self, result: CaResult<T>) {
         let Some(done) = self.done.take() else {
             return;
         };
@@ -1521,13 +1528,13 @@ impl OrderedRead {
         channel.answer(move || {
             let call = std::panic::AssertUnwindSafe(move || done(result));
             if epics_base_rs::runtime::background::facility::contain(call).is_err() {
-                tracing::error!("CA ordered get callback panicked");
+                tracing::error!("CA ordered reply callback panicked");
             }
         });
     }
 }
 
-impl Drop for OrderedRead {
+impl<T: Send + 'static> Drop for OrderedReply<T> {
     fn drop(&mut self) {
         self.complete(Err(CaError::Disconnected));
     }
@@ -1558,6 +1565,86 @@ impl ReadWaiter {
             }
             Self::Ordered { done, .. } => done.answer(answer.result),
         }
+    }
+
+    /// The get was never sent, which its caller is told instead.
+    pub(crate) fn refuse(self) {
+        if let Self::Ordered { done, .. } = self {
+            done.refuse();
+        }
+    }
+}
+
+/// What a put-callback's completion answers.
+pub(crate) struct WriteWaiter {
+    /// The text of a number put to an ENUM channel.
+    pub(crate) number: Option<Box<NumberText>>,
+    to: WriteReplyTo,
+}
+
+enum WriteReplyTo {
+    OneShot(WriteReplyTx),
+    /// Answered by its circuit's read loop, as [`ReadWaiter::Ordered`] is.
+    Ordered(OrderedReply<()>),
+}
+
+impl From<WriteReplyTx> for WriteWaiter {
+    fn from(reply_tx: WriteReplyTx) -> Self {
+        Self {
+            number: None,
+            to: WriteReplyTo::OneShot(reply_tx),
+        }
+    }
+}
+
+impl WriteWaiter {
+    pub(crate) fn ordered(done: OrderedReply<()>) -> Self {
+        Self {
+            number: None,
+            to: WriteReplyTo::Ordered(done),
+        }
+    }
+
+    pub(crate) fn is_ordered(&self) -> bool {
+        matches!(self.to, WriteReplyTo::Ordered(_))
+    }
+
+    pub(crate) fn send(self, mut answer: Answer<()>) {
+        if let (Some(number), Err(CaError::WriteFailed(ECA_PUTFAIL))) =
+            (self.number, &answer.result)
+        {
+            answer.result = Err(number.refused());
+        }
+        match self.to {
+            WriteReplyTo::OneShot(reply_tx) => {
+                let _ = reply_tx.send(answer);
+            }
+            WriteReplyTo::Ordered(done) => done.answer(answer.result),
+        }
+    }
+
+    /// The put was never sent, which its caller is told instead.
+    pub(crate) fn refuse(self) {
+        if let WriteReplyTo::Ordered(done) = self.to {
+            done.refuse();
+        }
+    }
+}
+
+/// A number given as text, which a server takes for a state's string first and
+/// refuses with a bare ECA_PUTFAIL.
+pub(crate) struct NumberText {
+    pub(crate) pv_name: Arc<[u8]>,
+    pub(crate) text: PvString,
+}
+
+impl NumberText {
+    fn refused(&self) -> CaError {
+        CaError::InvalidValue(format!(
+            "{}: the record has no state {:?}, or takes no put; put a number as a number, not as text",
+            String::from_utf8_lossy(&self.pv_name),
+            self.text.as_str_lossy()
+        ))
     }
 }
 
@@ -1659,8 +1746,24 @@ enum IoTable {
 #[derive(Default)]
 struct OpenIo {
     reads: std::collections::HashMap<u32, ReadIo>,
-    writes: std::collections::HashMap<u32, (u32, WriteReplyTx)>,
+    writes: std::collections::HashMap<u32, (u32, WriteWaiter)>,
     subs: std::collections::HashMap<u32, Arc<SubscriptionSink>>,
+    /// The `ioid` registered last.
+    newest: u32,
+}
+
+/// A request that ends unanswered, and its `ioid`.
+enum Unanswered {
+    Read(u32, ReadWaiter),
+    Write(u32, WriteWaiter),
+}
+
+impl Unanswered {
+    fn ioid(&self) -> u32 {
+        match self {
+            Self::Read(ioid, _) | Self::Write(ioid, _) => *ioid,
+        }
+    }
 }
 
 /// A subscription's place in the table of the circuit its EVENT_ADD went
@@ -1734,36 +1837,41 @@ impl OpenIo {
 
     /// Take out every IO of `cids`, but not what a held request waits for if
     /// it stays `held`.
-    fn extract_of(
-        &mut self,
-        cids: &std::collections::HashSet<u32>,
-        held: bool,
-    ) -> (Vec<ReadWaiter>, Vec<WriteReplyTx>) {
+    fn extract_of(&mut self, cids: &std::collections::HashSet<u32>, held: bool) -> Vec<Unanswered> {
         let stays = |io: &ReadIo| held && matches!(io, ReadIo::Get(ReadWaiter::States { .. }));
         let reads = self
             .reads
-            .extract_if(|_, io| cids.contains(&io.cid()) && !stays(io))
-            .filter_map(|(_, io)| io.into_get())
-            .collect();
-        let writes = self
-            .writes
-            .extract_if(|_, (cid, _)| cids.contains(cid))
-            .map(|(_, (_, tx))| tx)
-            .collect();
-        (reads, writes)
+            .extract_if(|_, io| cids.contains(&io.cid()) && !stays(io));
+        let writes = self.writes.extract_if(|_, (cid, _)| cids.contains(cid));
+        Self::unanswered(self.newest, reads, writes)
+    }
+
+    /// The requests among them, the oldest first, as libca ends a channel's IO
+    /// (`cac::disconnectAllIO`).
+    fn unanswered(
+        newest: u32,
+        reads: impl Iterator<Item = (u32, ReadIo)>,
+        writes: impl Iterator<Item = (u32, (u32, WriteWaiter))>,
+    ) -> Vec<Unanswered> {
+        let reads = reads.filter_map(|(ioid, io)| Some(Unanswered::Read(ioid, io.into_get()?)));
+        let writes = writes.map(|(ioid, (_, waiter))| Unanswered::Write(ioid, waiter));
+        let mut all: Vec<_> = reads.chain(writes).collect();
+        all.sort_unstable_by_key(|io| std::cmp::Reverse(newest.wrapping_sub(io.ioid())));
+        all
     }
 
     /// Fail each with `Disconnected`, settled at `after`.
-    fn fail(
-        reads: impl IntoIterator<Item = ReadWaiter>,
-        writes: impl IntoIterator<Item = WriteReplyTx>,
-        after: FencePoint,
-    ) {
-        for waiter in reads {
-            waiter.send(Answer::new(Err(CaError::Disconnected), after.clone()));
-        }
-        for tx in writes {
-            let _ = tx.send(Answer::new(Err(CaError::Disconnected), after.clone()));
+    fn fail(unanswered: Vec<Unanswered>, after: FencePoint) {
+        for io in unanswered {
+            let after = after.clone();
+            match io {
+                Unanswered::Read(_, waiter) => {
+                    waiter.send(Answer::new(Err(CaError::Disconnected), after))
+                }
+                Unanswered::Write(_, waiter) => {
+                    waiter.send(Answer::new(Err(CaError::Disconnected), after))
+                }
+            }
         }
     }
 }
@@ -2110,6 +2218,7 @@ impl CircuitIo {
         };
         let ioid = open.alloc_read_ioid(in_flight);
         open.reads.insert(ioid, ReadIo::Get(waiter));
+        open.newest = ioid;
         Ok(ioid)
     }
 
@@ -2128,23 +2237,26 @@ impl CircuitIo {
         };
         let ioid = open.alloc_read_ioid(in_flight);
         open.reads.insert(ioid, io);
+        open.newest = ioid;
         Ok(ioid)
     }
 
     /// [`Self::register_read`] for the completion of channel `cid`'s
-    /// put-callback.
+    /// put-callback: `waiter` stays when the circuit is gone.
     pub(crate) fn register_write(
         &self,
         in_flight: &InFlightOps,
         cid: u32,
-        reply_tx: WriteReplyTx,
+        waiter: &mut Option<WriteWaiter>,
     ) -> CaResult<u32> {
         let mut table = self.table.lock();
         let IoTable::Open(open) = &mut *table else {
             return Err(CaError::Disconnected);
         };
         let ioid = open.alloc_write_ioid(in_flight);
-        open.writes.insert(ioid, (cid, reply_tx));
+        open.writes
+            .extend(waiter.take().map(|waiter| (ioid, (cid, waiter))));
+        open.newest = ioid;
         Ok(ioid)
     }
 
@@ -2215,10 +2327,10 @@ impl CircuitIo {
         }
     }
 
-    /// The reply channel of the put-callback `ioid` completes.
-    pub(crate) fn claim_write(&self, ioid: u32) -> Option<WriteReplyTx> {
+    /// What the put-callback `ioid` answers, taken out unanswered.
+    pub(crate) fn claim_write(&self, ioid: u32) -> Option<WriteWaiter> {
         match &mut *self.table.lock() {
-            IoTable::Open(open) => open.writes.remove(&ioid).map(|(_, tx)| tx),
+            IoTable::Open(open) => open.writes.remove(&ioid).map(|(_, waiter)| waiter),
             IoTable::Closed => None,
         }
     }
@@ -2227,11 +2339,11 @@ impl CircuitIo {
     /// settled at `after`. What they hold back stays, as what is queued does,
     /// for the circuit to send once it answers.
     pub(crate) fn fail_io_of(&self, cids: &std::collections::HashSet<u32>, after: FencePoint) {
-        let (reads, writes) = match &mut *self.table.lock() {
+        let unanswered = match &mut *self.table.lock() {
             IoTable::Open(open) => open.extract_of(cids, true),
             IoTable::Closed => return,
         };
-        OpenIo::fail(reads, writes, after);
+        OpenIo::fail(unanswered, after);
     }
 
     /// `cids` leave the circuit, which stays up: their IO fails as in
@@ -2252,8 +2364,8 @@ impl CircuitIo {
         };
         // What they held back was in the queue's bytes.
         self.send.advance();
-        if let Some((reads, writes)) = io {
-            OpenIo::fail(reads, writes, after);
+        if let Some(unanswered) = io {
+            OpenIo::fail(unanswered, after);
         }
     }
 
@@ -2279,11 +2391,9 @@ impl CircuitIo {
                 .drain(),
         );
         self.send.refuse_waiting();
-        OpenIo::fail(
-            open.reads.into_values().filter_map(ReadIo::into_get),
-            open.writes.into_values().map(|(_, tx)| tx),
-            after,
-        );
+        let unanswered =
+            OpenIo::unanswered(open.newest, open.reads.into_iter(), open.writes.into_iter());
+        OpenIo::fail(unanswered, after);
     }
 
     #[cfg(test)]
@@ -2327,9 +2437,9 @@ impl CircuitIo {
 
     /// Test-only: park channel `cid`'s put-callback under a chosen `ioid`.
     #[cfg(test)]
-    pub(crate) fn insert_write(&self, ioid: u32, cid: u32, reply_tx: WriteReplyTx) {
+    pub(crate) fn insert_write(&self, ioid: u32, cid: u32, waiter: impl Into<WriteWaiter>) {
         if let IoTable::Open(open) = &mut *self.table.lock() {
-            open.writes.insert(ioid, (cid, reply_tx));
+            open.writes.insert(ioid, (cid, waiter.into()));
         }
     }
 }
@@ -3343,7 +3453,7 @@ mod id_alloc_tests {
         circuit.insert_write(2, 7, tx);
         f.seed_next_ioid(2);
         let (tx, _rx) = oneshot::channel();
-        let id = circuit.register_write(&f, 7, tx).unwrap();
+        let id = circuit.register_write(&f, 7, &mut Some(tx.into())).unwrap();
         assert_ne!(
             id, 2,
             "must not reissue an ioid whose write is still in flight"

@@ -44,6 +44,10 @@ pub type ClientFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 /// complete. No timeout: a positioner move completes when it completes.
 pub type PutCompletion = ClientFuture<Result<(), String>>;
 
+/// Called once with the answer of a get or a put callback, as libca calls
+/// the user's.
+pub type AnswerCallback<T> = Box<dyn FnOnce(Result<T, String>) + Send>;
+
 /// A channel's connection state, as libca's connection handler reports it
 /// (`cs_conn` / `cs_prev_conn`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +152,53 @@ pub trait ClientChannel: Send + Sync {
     /// order, its completion then returned for a plain put too.
     async fn put(&self, value: EpicsValue, callback: bool)
     -> Result<Option<PutCompletion>, String>;
+
+    /// [`Self::issue_get`] with its answer given to `done`, which a network
+    /// channel calls where it calls its handler and its subscriptions, in the
+    /// answer's place among everything the circuit delivers: a get that a
+    /// disconnect ends hears of it before the handler does. `Err` is a get
+    /// never sent, and one whose answer comes after the channel dropped is
+    /// answered to nobody; `done` is then not called. This form is of a
+    /// channel with no circuit: it answers in no order among the events.
+    async fn get_callback(
+        &self,
+        dbr_type: u16,
+        count: u32,
+        done: AnswerCallback<Snapshot>,
+    ) -> Result<(), String> {
+        let mut slot = GetSlot::default();
+        match self.issue_get(dbr_type, count, &mut slot).await {
+            IssuedGet::Ready(got) => done(got.take()),
+            IssuedGet::Pending(reply) => answer_when_done(reply, done),
+        }
+        Ok(())
+    }
+
+    /// [`Self::put`] with a callback, its completion given to `done` as
+    /// [`Self::get_callback`]'s answer is.
+    async fn put_callback(
+        &self,
+        value: EpicsValue,
+        done: AnswerCallback<()>,
+    ) -> Result<(), String> {
+        match self.put(value, true).await? {
+            None => done(Ok(())),
+            Some(completion) => answer_when_done(completion, done),
+        }
+        Ok(())
+    }
+}
+
+/// On the caller's executor, or on the background's when it has none.
+fn answer_when_done<T: Send + 'static>(
+    answer: ClientFuture<Result<T, String>>,
+    done: AnswerCallback<T>,
+) {
+    let answer = async move { done(answer.await) };
+    match Reactor::current() {
+        Some(reactor) => drop(reactor.spawn(answer)),
+        None => drop(spawn_background(CallbackPriority::Medium, answer)),
+    }
 }
 
 /// The caller's place for an answer [`ClientChannel::issue_get`] makes on
@@ -617,13 +668,20 @@ struct Network {
 #[derive(Default)]
 struct NetworkQueue {
     /// The circuits with a call waiting.
-    circuits: BTreeMap<u64, VecDeque<QueuedCall>>,
+    circuits: BTreeMap<u64, CircuitCalls>,
     /// The number of the call queued last.
     queued: u64,
     /// The circuit whose turn was last.
     turn: u64,
     /// The context is gone: no call waits, and none is taken in.
     ended: bool,
+}
+
+#[derive(Default)]
+struct CircuitCalls {
+    waiting: VecDeque<QueuedCall>,
+    /// The number of the last one that is no update.
+    call: u64,
 }
 
 struct QueuedCall {
@@ -639,10 +697,10 @@ impl NetworkQueue {
     fn next(&mut self) -> Option<Weak<dyn NetworkTargetCalls>> {
         // A call waits only for one queued before it, so the oldest of the
         // circuits' first calls never waits.
-        let ready = |calls: &VecDeque<QueuedCall>| {
-            calls.front().is_some_and(|call| {
+        let ready = |calls: &CircuitCalls| {
+            calls.waiting.front().is_some_and(|call| {
                 call.after.is_none_or(|(circuit, number)| {
-                    let ahead = self.circuits.get(&circuit).and_then(VecDeque::front);
+                    let ahead = (self.circuits.get(&circuit)).and_then(|c| c.waiting.front());
                     ahead.is_none_or(|ahead| ahead.number > number)
                 })
             })
@@ -654,8 +712,8 @@ impl NetworkQueue {
             .map(|(&circuit, _)| circuit)?;
         self.turn = circuit;
         let calls = self.circuits.get_mut(&circuit)?;
-        let call = calls.pop_front();
-        if calls.is_empty() {
+        let call = calls.waiting.pop_front();
+        if calls.waiting.is_empty() {
             self.circuits.remove(&circuit);
         }
         call.map(|call| call.target)
@@ -1153,9 +1211,10 @@ impl<T> NetworkCalls<T> {
     }
 
     /// [`Self::call`] with a subscription update. When 256 calls of this
-    /// callback wait and the newest is an update of `circuit` too, this one
-    /// takes its place, so at every call the callbacks have been given what
-    /// the circuit delivered before it, or newer.
+    /// callback wait and the newest is an update of `circuit` too, behind
+    /// every other callback's [`Self::call`] of that circuit, this one takes
+    /// its place: an update may pass the updates of the context's other
+    /// callbacks, and never an answer or a connection.
     pub fn update(&self, circuit: u64, with: T) {
         self.queue(circuit, with, true);
     }
@@ -1176,9 +1235,10 @@ impl<T> NetworkCalls<T> {
         }
         if update
             && calls.waiting.len() >= Self::UPDATES
-            && calls
-                .newest
-                .is_some_and(|n| n.update && n.circuit == circuit)
+            && calls.newest.is_some_and(|n| {
+                let call = queue.circuits.get(&circuit).map_or(0, |c| c.call);
+                n.update && n.circuit == circuit && n.number > call
+            })
             && let Some(newest) = calls.waiting.back_mut()
         {
             let replaced = std::mem::replace(newest, with);
@@ -1196,17 +1256,17 @@ impl<T> NetworkCalls<T> {
         };
         let before = calls.newest.replace(newest);
         calls.waiting.push_back(with);
-        queue
-            .circuits
-            .entry(circuit)
-            .or_default()
-            .push_back(QueuedCall {
-                number,
-                after: before
-                    .filter(|before| before.circuit != circuit)
-                    .map(|before| (before.circuit, before.number)),
-                target: self.target.clone(),
-            });
+        let on_circuit = queue.circuits.entry(circuit).or_default();
+        if !update {
+            on_circuit.call = number;
+        }
+        on_circuit.waiting.push_back(QueuedCall {
+            number,
+            after: before
+                .filter(|before| before.circuit != circuit)
+                .map(|before| (before.circuit, before.number)),
+            target: self.target.clone(),
+        });
         drop((waiting, queue));
         if idle {
             self.network.thread.wake();
@@ -1815,6 +1875,33 @@ mod tests {
         assert_eq!(last, [("a", BOUND + 2), ("b", 0)]);
     }
 
+    /// Nor does an update pass another callback's call: a get's answer read
+    /// after the events ahead of it is called before those behind it, so its
+    /// value is not the last one stored.
+    #[test]
+    fn past_the_bound_no_update_passes_another_callbacks_call() {
+        const BOUND: usize = NetworkCalls::<usize>::UPDATES;
+        let mut made = Made::held();
+        let (a, get, other) = (
+            made.callback("a"),
+            made.callback("get"),
+            made.callback("other"),
+        );
+        for n in 1..=BOUND {
+            a.1.update(1, n);
+        }
+        get.1.call(1, 0);
+        a.1.update(1, BOUND + 1);
+        // One on another circuit is passed by none of this one's.
+        other.1.call(2, 0);
+        a.1.update(1, BOUND + 2);
+        let mut calls = made.next(BOUND + 3);
+        assert_eq!(calls.remove(1), ("other", 0), "the circuits take turns");
+        let last = calls.split_off(BOUND);
+        assert!(calls.into_iter().eq((1..=BOUND).map(|n| ("a", n))));
+        assert_eq!(last, [("get", 0), ("a", BOUND + 2)]);
+    }
+
     /// Only an update of the same circuit is replaced: an outage is called
     /// however many updates wait, and nothing merges across it.
     #[test]
@@ -1851,6 +1938,33 @@ mod tests {
         drop(a);
         let ended = made.recv_timeout(fact_budget::FACT_BUDGET);
         assert_eq!(ended, Err(mpsc::RecvTimeoutError::Disconnected));
+    }
+
+    /// A callback that parks takes its thread's park token, and with it no
+    /// pass and no stop the thread was asked for meanwhile.
+    #[test]
+    fn a_deliverer_hears_what_it_is_asked_while_a_callback_parks() {
+        let deliverer = Deliverer::default();
+        let (begin, begun) = mpsc::channel();
+        let asked = Arc::new(std::sync::Barrier::new(2));
+        let pass = {
+            let asked = asked.clone();
+            move || {
+                begin.send(()).unwrap();
+                asked.wait();
+                std::thread::park_timeout(Duration::ZERO);
+            }
+        };
+        let (priority, stack) = (own_priority(), StackSizeClass::Medium);
+        deliverer.start("test", priority, stack, pass).unwrap();
+        let next = || begun.recv_timeout(fact_budget::FACT_BUDGET);
+        assert_eq!(next(), Ok(()));
+        deliverer.wake();
+        asked.wait();
+        assert_eq!(next(), Ok(()), "the wake");
+        deliverer.stop();
+        asked.wait();
+        assert_eq!(next(), Err(mpsc::RecvTimeoutError::Disconnected));
     }
 
     /// The default service is the database whose `ca_link_init` ran last,
@@ -1894,32 +2008,5 @@ mod tests {
         let db = PvDatabase::new();
         assert!(!db.ca_link_init());
         assert!(CaClientContext::create().is_none());
-    }
-
-    /// A callback that parks takes its thread's park token, and with it no
-    /// pass and no stop the thread was asked for meanwhile.
-    #[test]
-    fn a_deliverer_hears_what_it_is_asked_while_a_callback_parks() {
-        let deliverer = Deliverer::default();
-        let (begin, begun) = mpsc::channel();
-        let asked = Arc::new(std::sync::Barrier::new(2));
-        let pass = {
-            let asked = asked.clone();
-            move || {
-                begin.send(()).unwrap();
-                asked.wait();
-                std::thread::park_timeout(Duration::ZERO);
-            }
-        };
-        let (priority, stack) = (own_priority(), StackSizeClass::Medium);
-        deliverer.start("test", priority, stack, pass).unwrap();
-        let next = || begun.recv_timeout(fact_budget::FACT_BUDGET);
-        assert_eq!(next(), Ok(()));
-        deliverer.wake();
-        asked.wait();
-        assert_eq!(next(), Ok(()), "the wake");
-        deliverer.stop();
-        asked.wait();
-        assert_eq!(next(), Err(mpsc::RecvTimeoutError::Disconnected));
     }
 }

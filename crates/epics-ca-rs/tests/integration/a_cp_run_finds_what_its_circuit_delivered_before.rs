@@ -17,7 +17,7 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_ca_rs::calink::install_calink_resolver;
 use fact_budget::FACT_BUDGET;
 
-use crate::scripted_circuit::Server;
+use raw_ca::scripted::Server;
 
 /// The calc's inputs; the last is its CP one.
 const INPUTS: &str = "ABCDEFGHIJKL";

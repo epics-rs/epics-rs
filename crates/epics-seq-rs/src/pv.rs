@@ -45,8 +45,8 @@ use epics_base_rs::runtime::general_time::{EPICS_EPOCH_UNIX_SECS, get_current};
 use epics_base_rs::runtime::log::{ErrlogSevEnum, errlog_sev_printf};
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::server::database::{
-    CaClientContext, ClientChannel, ClientSubscription, Connection, GetSlot, InProcessChannel,
-    InProcessEvents, IssuedGet, PutCompletion, PvDatabase,
+    CaClientContext, ClientChannel, ClientSubscription, Connection, InProcessChannel,
+    InProcessEvents, PutCompletion, PvDatabase,
 };
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::snapshot::Snapshot;
@@ -1022,7 +1022,7 @@ impl Dispatcher {
             }
             Cmd::Chan(cmd) => {
                 if let Some(served) = self.chans.get_mut(&key) {
-                    served.serve(&self.ctx, cmd).await;
+                    served.serve(cmd).await;
                 }
             }
             Cmd::Clear => drop(self.chans.remove(&key)),
@@ -1062,50 +1062,51 @@ impl Dispatcher {
 }
 
 impl Served {
-    async fn serve(&mut self, ctx: &CaClientContext, cmd: ChanCmd) {
+    async fn serve(&mut self, cmd: ChanCmd) {
         let (chan, shared) = (&self.chan, &self.shared);
         match cmd {
             ChanCmd::Get { id, dbr, count } => {
                 if !shared.is_pending(id) {
                     return;
                 }
-                // Sent here, past the send backlog once it drains; the answer
-                // is awaited off the dispatcher, so it holds up nothing.
-                match chan.issue_get(dbr, count, &mut GetSlot::default()).await {
-                    IssuedGet::Ready(got) => shared.complete(id, got.take().map(Some)),
-                    IssuedGet::Pending(reply) => {
-                        let shared = shared.clone();
-                        drop(ctx.spawn(async move { shared.complete(id, reply.await.map(Some)) }));
+                let answered = Arc::downgrade(shared);
+                let done = Box::new(move |got: Result<Snapshot, String>| {
+                    if let Some(shared) = answered.upgrade() {
+                        shared.complete(id, got.map(Some))
                     }
+                });
+                if let Err(e) = chan.get_callback(dbr, count, done).await {
+                    shared.complete(id, Err(e))
                 }
             }
-            ChanCmd::Put { id, value } => {
-                if id.is_some_and(|id| !shared.is_pending(id)) {
+            ChanCmd::Put {
+                id: Some(id),
+                value,
+            } => {
+                if !shared.is_pending(id) {
                     return;
                 }
-                let put = match (chan.put(value, id.is_some()).await, id) {
-                    (Ok(Some(queued)), None) => queued.await.map(|()| None),
-                    (put, _) => put,
+                let answered = Arc::downgrade(shared);
+                let done = Box::new(move |put: Result<(), String>| {
+                    if let Some(shared) = answered.upgrade() {
+                        shared.complete(id, put.map(|()| None))
+                    }
+                });
+                if let Err(e) = chan.put_callback(value, done).await {
+                    shared.complete(id, Err(e))
+                }
+            }
+            ChanCmd::Put { id: None, value } => {
+                let put = match chan.put(value, false).await {
+                    Ok(Some(queued)) => queued.await,
+                    put => put.map(drop),
                 };
-                match (put, id) {
-                    (Ok(Some(done)), Some(id)) => {
-                        let shared = shared.clone();
-                        drop(
-                            ctx.spawn(
-                                async move { shared.complete(id, done.await.map(|()| None)) },
-                            ),
-                        );
-                    }
-                    (Ok(_), Some(id)) => shared.complete(id, Ok(None)),
-                    (Ok(_), None) => {}
-                    (Err(e), Some(id)) => shared.complete(id, Err(e)),
-                    (Err(e), None) => {
-                        // A put the disconnect overtook is lost unreported, as
-                        // one queued on a dead circuit is.
-                        if shared.state.lock().connected {
-                            errlog_sev_printf(ErrlogSevEnum::Minor, &format!("{PUT_EXPR}: {e}"));
-                        }
-                    }
+                // A put the disconnect overtook is lost unreported, as one
+                // queued on a dead circuit is.
+                if let Err(e) = put
+                    && shared.state.lock().connected
+                {
+                    errlog_sev_printf(ErrlogSevEnum::Minor, &format!("{PUT_EXPR}: {e}"));
                 }
             }
             ChanCmd::MonitorOn(m) => {
@@ -1156,7 +1157,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::Duration;
 
-    use epics_base_rs::server::database::InProcessSubscription;
+    use epics_base_rs::server::database::{GetSlot, InProcessSubscription, IssuedGet};
 
     use super::*;
     use crate::own_errlog::OwnErrlog;

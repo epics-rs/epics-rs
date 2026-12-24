@@ -3,13 +3,13 @@
 //! record opens itself on a name its own database does not serve, run on
 //! the CA links' shared client.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::database::{
-    CaClientService, ClientChannel, ClientSubscription, Connect, Connection, GetSlot,
-    InProcessEvents, IssuedGet, NetworkCalls, Ordered, OrderedReads, OrderedSubscription,
+    AnswerCallback, CaClientService, ClientChannel, ClientSubscription, Connect, Connection,
+    GetSlot, InProcessEvents, IssuedGet, NetworkCalls, Ordered, OrderedReads, OrderedSubscription,
     PutCompletion,
 };
 use epics_base_rs::server::snapshot::Snapshot;
@@ -36,6 +36,7 @@ impl CaClientService for CaLinkResolver {
             events: events.clone(),
             intake,
             channel,
+            answers: OnceLock::new(),
         }))
     }
 }
@@ -45,6 +46,38 @@ struct NetChannel {
     events: InProcessEvents,
     intake: Arc<ChannelIntake>,
     channel: CaChannel,
+    /// Calls the callbacks of its gets and puts. Its drop, as
+    /// `ca_clear_channel`, calls none of those outstanding.
+    answers: OnceLock<Result<Answers, String>>,
+}
+
+/// The callback of a get or a put, with its answer.
+type Answer = Box<dyn FnOnce() + Send>;
+
+struct Answers {
+    calls: NetworkCalls<Answer>,
+    _held: parking_lot::Mutex<ClientSubscription>,
+}
+
+impl NetChannel {
+    /// Queues an answer where the circuit delivers it, for `done`.
+    fn answer<T: Send + 'static, U: 'static>(
+        &self,
+        done: AnswerCallback<U>,
+        take: impl FnOnce(CaResult<T>) -> Result<U, String> + Send + 'static,
+    ) -> Result<impl FnOnce(CaResult<T>) + Send + 'static, String> {
+        let answers = (self.answers).get_or_init(|| {
+            let answered = Box::new(|answer: Answer| answer());
+            let (held, calls) = self.events.network_callback(answered)?;
+            Ok(Answers {
+                calls,
+                _held: held.into(),
+            })
+        });
+        let calls = (answers.as_ref().map_err(String::clone)?).calls.clone();
+        let intake = self.intake.clone();
+        Ok(move |answer| calls.call(intake.circuit(), Box::new(move || done(take(answer)))))
+    }
 }
 
 /// Takes what a channel's circuit delivers where it delivers it, connects
@@ -178,13 +211,18 @@ impl ClientChannel for NetChannel {
             Ok(reply) => reply,
             Err(e) => return slot.ready(Err(e.to_string())),
         };
-        IssuedGet::Pending(Box::pin(async move {
-            let mut snapshot = reply.await.map_err(|e| e.to_string())?;
-            if let Some(base) = dbr_base(dbr_type) {
-                snapshot.value = snapshot.value.convert_to(base);
-            }
-            Ok(snapshot)
-        }))
+        IssuedGet::Pending(Box::pin(async move { got_as(dbr_type, reply.await) }))
+    }
+
+    async fn get_callback(
+        &self,
+        dbr_type: u16,
+        count: u32,
+        done: AnswerCallback<Snapshot>,
+    ) -> Result<(), String> {
+        let done = self.answer(done, move |got| got_as(dbr_type, got))?;
+        let sent = self.channel.get_direct(dbr_type, count, done).await;
+        sent.map_err(|e| e.to_string())
     }
 
     async fn subscribe(
@@ -224,8 +262,11 @@ impl ClientChannel for NetChannel {
         let reads: OrderedReads = Box::new(move |count: u32| {
             let (channel, intake, calls) = (channel.clone(), intake.clone(), calls.clone());
             Box::pin(async move {
-                let done = move |got| intake.read(&calls, dbr_type, got);
-                channel.get_direct(dbr_type, count, done).await
+                let (answered, answers) = (intake.clone(), calls.clone());
+                let done = move |got| answered.read(&answers, dbr_type, got);
+                if let Err(e) = channel.get_direct(dbr_type, count, done).await {
+                    intake.read(&calls, dbr_type, Err(e));
+                }
             })
         });
         let held = ClientSubscription::new((subscription, monitor));
@@ -237,31 +278,45 @@ impl ClientChannel for NetChannel {
         value: EpicsValue,
         callback: bool,
     ) -> Result<Option<PutCompletion>, String> {
-        // CA has no type for these: as doubles they lose digits, and 5 is
-        // "5.000000" to a string.
-        let typed = !matches!(
-            value.db_field_type(),
-            DbFieldType::Int64 | DbFieldType::UInt64 | DbFieldType::ULong
-        );
-        let dbr_type = value.dbr_type() as u16;
         let channel = &self.channel;
-        let sent = match (callback, typed) {
-            (false, true) => channel
+        let sent = match (callback, put_type(&value)) {
+            (false, Some(dbr_type)) => channel
                 .put_as_dbr_nowait(dbr_type, &value)
                 .await
                 .map(|()| None),
-            (false, false) => channel.put_nowait(&value).await.map(|()| None),
-            (true, true) => channel
+            (false, None) => channel.put_nowait(&value).await.map(|()| None),
+            (true, Some(dbr_type)) => channel
                 .put_as_dbr_with_completion(dbr_type, &value)
                 .await
                 .map(|done| Some(completion(done))),
-            (true, false) => channel
+            (true, None) => channel
                 .put_with_completion(&value)
                 .await
                 .map(|done| Some(completion(done))),
         };
         sent.map_err(|e| e.to_string())
     }
+
+    async fn put_callback(
+        &self,
+        value: EpicsValue,
+        done: AnswerCallback<()>,
+    ) -> Result<(), String> {
+        let done = self.answer(done, |put| put.map_err(|e: CaError| e.to_string()))?;
+        let sent = self.channel.put_direct(put_type(&value), &value, done);
+        sent.await.map_err(|e| e.to_string())
+    }
+}
+
+/// The `DBR_*` type `value` is put as, its own; `None` for one CA has no type
+/// for, which goes in the channel's: as doubles they lose digits, and 5 is
+/// "5.000000" to a string.
+fn put_type(value: &EpicsValue) -> Option<u16> {
+    let typed = !matches!(
+        value.db_field_type(),
+        DbFieldType::Int64 | DbFieldType::UInt64 | DbFieldType::ULong
+    );
+    typed.then(|| value.dbr_type() as u16)
 }
 
 fn completion(done: impl Future<Output = CaResult<()>> + Send + 'static) -> PutCompletion {

@@ -11,30 +11,27 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use epics_base_rs::error::{CaError, CaResult};
-use epics_base_rs::runtime::task::{Reactor, ioc_runtime_builder, timeout};
+use epics_base_rs::runtime::task::{Reactor, ioc_runtime_builder};
 use epics_base_rs::server::database::{
-    CaClientContext, ClientChannel, ClientSubscription, Connection, GetSlot, IssuedGet, Ordered,
-    OrderedSubscription, PvDatabase,
+    CaClientContext, ClientChannel, ClientSubscription, Connection, Ordered, OrderedSubscription,
+    PvDatabase,
 };
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::snapshot::Snapshot;
-use epics_base_rs::types::DBR_TIME_DOUBLE;
+use epics_base_rs::types::{DBR_TIME_DOUBLE, EpicsValue};
 use epics_ca_rs::calink::install_calink_resolver;
+use epics_ca_rs::protocol::{ECA_NORMAL, ECA_PUTFAIL};
 use fact_budget::FACT_BUDGET;
 
-use crate::scripted_circuit::Server;
-
-const DBE_VALUE: u16 = 1;
+use raw_ca::scripted::{DBE_VALUE, Hold, Server};
 
 /// A client context and what its callbacks were called with, in their order.
-/// The callback of the channel "H" waits in each value but its first.
 struct Client {
     server: Arc<Server>,
     context: CaClientContext,
     called: Sender<String>,
     calls: Receiver<String>,
-    go: Sender<()>,
-    held: Option<(ClientSubscription, Arc<dyn ClientChannel>)>,
+    hold: Hold,
     _db: Arc<PvDatabase>,
 }
 
@@ -47,35 +44,20 @@ fn says(name: &str, event: CaResult<Snapshot>) -> String {
 }
 
 impl Client {
-    async fn new(server: Arc<Server>) -> Self {
+    async fn new(server: Arc<Server>, hold: &'static str) -> Self {
         let (db, _) = IocBuilder::new().build().await.expect("an IOC");
         install_calink_resolver(&db, Reactor::current().expect("test runtime")).await;
         db.scan_control().run();
+        let context = db.ca_client();
         let (called, calls) = channel();
-        let (go, going) = channel();
-        let going = std::sync::Mutex::new(going);
-        let mut client = Self {
+        Self {
+            hold: Hold::new(server.clone(), &context, hold).await,
             server,
-            context: db.ca_client(),
-            called: called.clone(),
+            context,
+            called,
             calls,
-            go,
-            held: None,
             _db: db,
-        };
-        let h = client.channel("H").await;
-        let hold = move |event| {
-            let what = says("H", event);
-            let holds = !["H=0", "H gone"].contains(&what.as_str());
-            called.send(what).unwrap();
-            if holds {
-                let _ = going.lock().unwrap().recv();
-            }
-        };
-        let sub = h.subscribe(DBR_TIME_DOUBLE, 1, DBE_VALUE, Box::new(hold));
-        client.held = Some((sub.await.expect("a subscription"), h));
-        client.expect(["H=0"]);
-        client
+        }
     }
 
     async fn channel(&self, name: &str) -> Arc<dyn ClientChannel> {
@@ -130,42 +112,34 @@ impl Client {
         sub
     }
 
+    /// Sends a get, its answer called as `name`'s.
+    async fn get(&self, ch: &dyn ClientChannel, name: &'static str) {
+        let called = self.called.clone();
+        let done = move |got| {
+            let got = match got {
+                Ok(got) => says(name, Ok(got)),
+                Err(e) => format!("{name}: {e}"),
+            };
+            called.send(got).unwrap()
+        };
+        let sent = ch.get_callback(DBR_TIME_DOUBLE, 1, Box::new(done)).await;
+        sent.expect("a get sent");
+    }
+
+    /// Sends a put, its answer called as `name`'s.
+    async fn put(&self, ch: &dyn ClientChannel, name: &'static str) {
+        let called = self.called.clone();
+        let done = move |put| called.send(format!("{name}: {put:?}")).unwrap();
+        let sent = ch.put_callback(EpicsValue::Double(1.0), Box::new(done));
+        sent.await.expect("a put sent");
+    }
+
     /// The next calls made.
     fn expect<S: Into<String>>(&self, calls: impl IntoIterator<Item = S>) {
         for expected in calls {
             let made = self.calls.recv_timeout(FACT_BUDGET);
             assert_eq!(made.as_deref(), Ok(expected.into().as_str()));
         }
-    }
-
-    /// Runs `deliver` with the context held in a callback of H, then the
-    /// calls made of all it had the server send.
-    async fn held<T>(&self, deliver: impl AsyncFnOnce() -> T) -> T {
-        {
-            let circuit = self.server.monitored("H").await;
-            circuit.segment([circuit.event("H", 1.0)]);
-        }
-        self.expect(["H=1"]);
-        let delivered = deliver().await;
-        self.answered().await;
-        self.go.send(()).unwrap();
-        delivered
-    }
-
-    /// Reads H: with the answer every event sent ahead of it was delivered.
-    async fn answered(&self) {
-        let (_, h) = self.held.as_ref().expect("H");
-        let mut slot = GetSlot::default();
-        let IssuedGet::Pending(answer) = h.issue_get(DBR_TIME_DOUBLE, 1, &mut slot).await else {
-            panic!("the read of H was not sent");
-        };
-        {
-            let mut circuit = self.server.read("H").await;
-            let answer = circuit.read("H", 0.0);
-            circuit.segment([answer]);
-        }
-        let answer = timeout(FACT_BUDGET, answer).await.expect("no answer");
-        answer.expect("a value");
     }
 }
 
@@ -175,7 +149,7 @@ fn with_client(behind_reconnect: Option<(&'static str, f64)>, body: impl AsyncFn
         return;
     };
     let runtime = ioc_runtime_builder().build().expect("the IOC's runtime");
-    runtime.block_on(async { body(&Client::new(server).await).await });
+    runtime.block_on(async { body(&Client::new(server, "H").await).await });
 }
 
 /// The motor's case both ways round: whichever channel was subscribed first,
@@ -189,7 +163,8 @@ fn the_values_of_two_channels_are_called_in_the_order_sent() {
         let _a2 = client.subscribe(&*a, "A2").await;
         let circuit = async || client.server.monitored("AB").await;
         client
-            .held(async || {
+            .hold
+            .during(async || {
                 let circuit = circuit().await;
                 let sent = [("A", 1.0), ("A", 2.0), ("B", 1.0), ("A", 3.0)];
                 circuit.segment(sent.map(|(name, value)| circuit.event(name, value)));
@@ -197,7 +172,8 @@ fn the_values_of_two_channels_are_called_in_the_order_sent() {
             .await;
         client.expect(["A=1", "A2=1", "A=2", "A2=2", "B=1", "A=3", "A2=3"]);
         client
-            .held(async || {
+            .hold
+            .during(async || {
                 let circuit = circuit().await;
                 let sent = [("B", 2.0), ("B", 3.0), ("A", 4.0), ("B", 4.0)];
                 circuit.segment(sent.map(|(name, value)| circuit.event(name, value)));
@@ -217,13 +193,14 @@ fn a_subscription_dropped_with_values_waiting_is_not_called() {
         let _b = client.subscribe(&*b, "B").await;
         let _a2 = client.subscribe(&*a, "A2").await;
         client
-            .held(async || {
+            .hold
+            .during(async || {
                 {
                     let circuit = client.server.monitored("AB").await;
                     let sent = [("A", 1.0), ("B", 1.0), ("A", 2.0)];
                     circuit.segment(sent.map(|(name, value)| circuit.event(name, value)));
                 }
-                client.answered().await;
+                client.hold.answered().await;
                 drop(sub_a);
             })
             .await;
@@ -239,7 +216,8 @@ fn a_reads_answer_is_called_in_its_place_among_the_events() {
         let sub_a = client.subscribe_ordered(&*a, "A").await;
         let _b = client.subscribe(&*b, "B").await;
         client
-            .held(async || {
+            .hold
+            .during(async || {
                 sub_a.read(1).expect("a network read").await;
                 let mut circuit = client.server.read("A").await;
                 let read = circuit.read("A", 9.0);
@@ -252,6 +230,173 @@ fn a_reads_answer_is_called_in_its_place_among_the_events() {
     });
 }
 
+/// A get's answer is no newer than the event behind it: stored after it, a
+/// sequencer's variable would keep the older value.
+#[test]
+fn a_gets_answer_is_called_in_its_place_among_the_events() {
+    with_client(None, async |client| {
+        let (a, b) = (client.channel("A").await, client.channel("B").await);
+        let _a = client.subscribe(&*a, "A").await;
+        let _b = client.subscribe(&*b, "B").await;
+        client
+            .hold
+            .during(async || {
+                client.get(&*a, "get").await;
+                let mut circuit = client.server.read("A").await;
+                let get = circuit.read("A", 1.0);
+                let events = [("A", 1.0), ("B", 1.0), ("A", 2.0), ("B", 2.0)];
+                let [a1, b1, a2, b2] = events.map(|(name, value)| circuit.event(name, value));
+                circuit.segment([a1, b1, get, a2, b2]);
+            })
+            .await;
+        client.expect(["A=1", "B=1", "get=1", "A=2", "B=2"]);
+    });
+}
+
+/// A record put reads done behind the values its processing posted, whether
+/// it succeeded or not.
+#[test]
+fn a_puts_answer_is_called_in_its_place_among_the_events() {
+    with_client(None, async |client| {
+        let (a, b) = (client.channel("A").await, client.channel("B").await);
+        let _b = client.subscribe(&*b, "B").await;
+        for (status, says) in [
+            (ECA_NORMAL, "put: Ok(())".to_string()),
+            (
+                ECA_PUTFAIL,
+                format!(
+                    "put: {:?}",
+                    Err::<(), _>(CaError::WriteFailed(ECA_PUTFAIL).to_string())
+                ),
+            ),
+        ] {
+            client
+                .hold
+                .during(async || {
+                    client.put(&*a, "put").await;
+                    let mut circuit = client.server.written("A").await;
+                    let put = circuit.written("A", status);
+                    let [b1, b2] = [1.0, 2.0].map(|value| circuit.event("B", value));
+                    circuit.segment([b1, put, b2]);
+                })
+                .await;
+            client.expect(["B=1", says.as_str(), "B=2"]);
+        }
+    });
+}
+
+/// A get's answer waits for no other circuit's events: the circuits take
+/// turns, and the last was A's.
+#[test]
+fn a_gets_answer_is_not_behind_another_circuits_events() {
+    with_client(None, async |client| {
+        let (a, b) = (client.channel("A").await, client.channel("b").await);
+        let _a = client.subscribe(&*a, "A").await;
+        let _b = client.subscribe(&*b, "b").await;
+        client
+            .hold
+            .during(async || {
+                {
+                    let circuit = client.server.monitored("A").await;
+                    circuit.segment([1.0, 2.0, 3.0].map(|value| circuit.event("A", value)));
+                }
+                client.hold.answered().await;
+                client.get(&*b, "get").await;
+                {
+                    let mut circuit = client.server.read("b").await;
+                    let get = circuit.read("b", 1.0);
+                    circuit.segment([get]);
+                }
+                client.server.reads(&*b, "b").await;
+            })
+            .await;
+        client.expect(["get=1", "A=1", "A=2", "A=3"]);
+    });
+}
+
+/// A callback that waits holds up the answers of its own context only.
+#[test]
+fn a_waiting_callback_holds_up_no_other_contexts_answers() {
+    with_client(None, async |client| {
+        let other = Client::new(client.server.clone(), "h").await;
+        let b = other.channel("b").await;
+        let _b = other.subscribe(&*b, "b").await;
+        client
+            .hold
+            .during(async || {
+                other.get(&*b, "get").await;
+                other.put(&*b, "put").await;
+                {
+                    let mut circuit = client.server.written("b").await;
+                    let (get, put) = (circuit.read("b", 1.0), circuit.written("b", ECA_NORMAL));
+                    circuit.segment([get, put]);
+                }
+                other.expect(["get=1", "put: Ok(())"]);
+            })
+            .await;
+    });
+}
+
+/// A disconnect answers what it left unanswered in the order asked, ahead of
+/// the channel's handler and of its next connection.
+#[test]
+fn a_disconnect_answers_the_requests_before_the_handler_hears_of_it() {
+    with_client(None, async |client| {
+        let (a, b) = (client.channel("A").await, client.channel("B").await);
+        let _b = client.subscribe(&*b, "B").await;
+        let _handler = client.handler(&*a, "A");
+        client
+            .hold
+            .during(async || {
+                for name in ["get 1", "get 2"] {
+                    client.get(&*a, name).await;
+                }
+                client.put(&*a, "put").await;
+                client.get(&*a, "get 3").await;
+                let circuit = client.server.written("A").await;
+                let [b1, b2] = [1.0, 2.0].map(|value| circuit.event("B", value));
+                circuit.segment([b1, circuit.disconnect("A"), b2]);
+            })
+            .await;
+        let lost = CaError::Disconnected.to_string();
+        client.expect([
+            "B=1".to_string(),
+            format!("get 1: {lost}"),
+            format!("get 2: {lost}"),
+        ]);
+        client.expect([
+            format!("put: {:?}", Err::<(), _>(&lost)),
+            format!("get 3: {lost}"),
+        ]);
+        client.expect(["A down", "B=2", "A up"]);
+    });
+}
+
+/// A channel dropped with its answers waiting is told none, as one
+/// `ca_clear_channel` ends.
+#[test]
+fn a_dropped_channels_waiting_answers_are_not_called() {
+    with_client(None, async |client| {
+        let (a, b) = (client.channel("A").await, client.channel("B").await);
+        let _b = client.subscribe(&*b, "B").await;
+        client
+            .hold
+            .during(async || {
+                client.get(&*a, "get").await;
+                client.put(&*a, "put").await;
+                {
+                    let mut circuit = client.server.written("A").await;
+                    let get = circuit.read("A", 1.0);
+                    circuit.segment([get, circuit.event("B", 1.0)]);
+                }
+                client.hold.answered().await;
+                drop(a);
+            })
+            .await;
+        client.expect(["B=1"]);
+    });
+}
+
 /// A channel its server takes down and brings back, among another's values.
 #[test]
 fn a_channels_connection_is_called_in_its_place_among_anothers_values() {
@@ -261,7 +406,8 @@ fn a_channels_connection_is_called_in_its_place_among_anothers_values() {
         let _a = client.subscribe(&*a, "A").await;
         let _handler = client.handler(&*a, "A");
         client
-            .held(async || {
+            .hold
+            .during(async || {
                 {
                     let circuit = client.server.monitored("AB").await;
                     let [b1, b2, b3] = [1.0, 2.0, 3.0].map(|value| circuit.event("B", value));
@@ -286,7 +432,8 @@ fn a_lost_circuit_is_called_behind_its_values() {
         let _a = client.subscribe(&*a, "A").await;
         let _handler = client.handler(&*a, "A");
         client
-            .held(async || {
+            .hold
+            .during(async || {
                 {
                     let mut circuit = client.server.monitored("AB").await;
                     let sent = [("A", 1.0), ("B", 1.0), ("A", 2.0)];
@@ -299,7 +446,7 @@ fn a_lost_circuit_is_called_behind_its_values() {
             })
             .await;
         client.expect(["A=1", "B=1", "A=2"]);
-        let rest: Vec<String> = (0..8)
+        let rest: Vec<String> = (0..7)
             .map(|_| client.calls.recv_timeout(FACT_BUDGET).expect("a call"))
             .collect();
         let of = |names: &[&str]| {
@@ -308,7 +455,6 @@ fn a_lost_circuit_is_called_behind_its_values() {
         };
         assert_eq!(of(&["A"]), ["A gone", "A down", "A up", "A=3", "A=4"]);
         assert_eq!(of(&["B"]), ["B gone", "B=2"]);
-        assert_eq!(of(&["H"]), ["H gone"]);
         assert_eq!(of(&["A=", "B="]), ["A=3", "B=2", "A=4"]);
     });
 }

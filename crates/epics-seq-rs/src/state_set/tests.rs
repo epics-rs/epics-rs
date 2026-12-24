@@ -20,6 +20,8 @@ use crate::seq::fixture::hold_cac_event;
 use crate::types::{NOEVFLAG, PrimType, SeqMask, nwords};
 use crate::var::{ChanCell, SeqVar, Zeroed};
 
+mod circuit;
+
 #[derive(Clone)]
 pub(super) struct Vars {
     pub n: SeqVar<i32>,

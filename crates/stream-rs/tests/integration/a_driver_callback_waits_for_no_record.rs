@@ -48,7 +48,9 @@ pub(super) const PORT: &str = "DEV";
 /// back as asynOctetBase's do from there on, the first after `go`; the piece
 /// `TIMEOUT` is a read's timeout, `SILENCE` one that comes when the read's time
 /// is over, `GONE` one that finds the device gone, `EOF` behind a piece its read
-/// finding the connection closed.
+/// finding the connection closed, `AGAIN` before one a new connection made as it
+/// is read. After an asynInt32 write of 7 or 8 the next
+/// read finds it closed, and after 8 a connect fails once.
 struct Dev {
     db: Arc<PvDatabase>,
     go: Arc<Mutex<Option<Receiver<()>>>>,
@@ -57,8 +59,16 @@ struct Dev {
     called_back: bool,
     pieces: VecDeque<Vec<u8>>,
     reads: Arc<AtomicUsize>,
+    refuses: bool,
     reply: &'static [u8],
     writes: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+fn gone(status: AsynStatus) -> AsynError {
+    AsynError::Status {
+        status,
+        message: "closed".into(),
+    }
 }
 
 impl PortDriver for Dev {
@@ -68,7 +78,17 @@ impl PortDriver for Dev {
     fn base_mut(&mut self) -> &mut PortDriverBase {
         &mut self.base
     }
+    fn connect(&mut self, user: &AsynUser) -> AsynResult<()> {
+        if std::mem::take(&mut self.refuses) {
+            return Err(gone(AsynStatus::Error));
+        }
+        self.base.set_addr_connected(user.addr, true);
+        Ok(())
+    }
     fn write_octet(&mut self, _: &mut AsynUser, data: &[u8]) -> AsynResult<usize> {
+        if !self.base.is_connected() {
+            return Err(gone(AsynStatus::Error));
+        }
         let mut writes = self.writes.lock().unwrap();
         writes.push(data.to_vec());
         if data == b"?\n" && writes.len() > 1 {
@@ -86,10 +106,7 @@ impl PortDriver for Dev {
         }
         if data == b"LOST\n" && first {
             self.base.set_connected(false);
-            return Err(AsynError::Status {
-                status: AsynStatus::Disconnected,
-                message: "closed".into(),
-            });
+            return Err(gone(AsynStatus::Disconnected));
         }
         if data == b"DROP\n" {
             self.base.set_connected(false);
@@ -120,7 +137,12 @@ impl PortDriver for Dev {
                 buf[..last.len()].copy_from_slice(last);
                 return OctetReadResult::ok(last.len(), EomReason::END);
             }
-            let status = match piece.as_slice() {
+            let piece = piece.strip_prefix(b"AGAIN").map_or(&*piece, |rest| {
+                self.base.set_connected(false);
+                self.base.set_connected(true);
+                rest
+            });
+            let status = match piece {
                 b"SILENCE" => {
                     let (_quiet, input) = channel::<()>();
                     let _ = input.recv_timeout(user.timeout.unwrap_or_default());
@@ -137,7 +159,7 @@ impl PortDriver for Dev {
                     message: "no input".into(),
                 });
             }
-            buf[..piece.len()].copy_from_slice(&piece);
+            buf[..piece.len()].copy_from_slice(piece);
             return OctetReadResult::ok(piece.len(), EomReason::empty());
         }
         if std::mem::take(&mut self.asked) {
@@ -170,6 +192,9 @@ impl PortDriver for Dev {
             self.wait_to_go();
             self.base.set_connected(false);
             self.base.set_connected(true);
+        } else if value == 7 || value == 8 {
+            self.pieces = VecDeque::from([b"EOF".to_vec()]);
+            self.refuses = value == 8;
         } else if value == 4 {
             std::thread::scope(|threads| {
                 threads.spawn(|| self.base.interrupts.notify(octet("4\n")));
@@ -251,6 +276,7 @@ async fn ioc_on(
         called_back: false,
         pieces: VecDeque::new(),
         reads: reads.clone(),
+        refuses: false,
         reply: b"",
         writes: writes.clone(),
     };

@@ -124,6 +124,16 @@ enum Wait {
     Timed,
 }
 
+/// Whether [`Inner::write_output`] is at the port. The connection it makes is
+/// the run's own, and so is the loss it makes up for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Writing {
+    No,
+    Yes,
+    /// And has no connection left.
+    Lost,
+}
+
 /// What the C class keeps in its members and changes from the port thread
 /// and the client's: never held across a call into the port or the client.
 struct State {
@@ -162,6 +172,7 @@ struct State {
     /// The connection is one the client is to be told of: the run under way
     /// as it came up did not make it.
     news: bool,
+    writing: Writing,
 }
 
 impl State {
@@ -174,14 +185,28 @@ impl State {
     /// and whether the run did this.
     fn connection_changed(&mut self, connected: bool) -> (IoAction, bool) {
         let asked = |action| self.io_action == action && self.wait != Wait::Closed;
-        let own = if connected {
-            asked(IoAction::Connect) || self.closed_by == Some(self.run)
-        } else {
-            asked(IoAction::Disconnect)
-        };
-        self.closed_by = (own && !connected).then_some(self.run);
+        let closes = !connected && asked(IoAction::Disconnect);
+        let mut own =
+            closes || connected && (asked(IoAction::Connect) || self.closed_by == Some(self.run));
+        if self.writing != Writing::No {
+            self.writing = if connected {
+                Writing::Yes
+            } else {
+                Writing::Lost
+            };
+            own = true;
+        }
+        self.closed_by = closes.then_some(self.run);
         self.news = if own { self.news } else { connected };
         (self.io_action, own)
+    }
+
+    /// The output is written, or not. True for a connection lost at it that
+    /// the client is still to be told of.
+    fn written(&mut self) -> bool {
+        let lost = std::mem::replace(&mut self.writing, Writing::No) == Writing::Lost;
+        self.news &= !lost;
+        lost
     }
 
     /// Whether there is a connection to tell the client of.
@@ -371,6 +396,7 @@ impl Inner {
                 run: 0,
                 closed_by: None,
                 news: false,
+                writing: Writing::No,
             }),
             events: Mutex::new(None),
             octet: Mutex::new(None),
@@ -889,22 +915,17 @@ impl Inner {
         // or handleTimeout() -> writeCallback(StreamIoTimeout)
     }
 
-    /// `writeHandler()`: now, we can write (called by asynManager).
-    fn write_handler(&self, wait: u64, port: &mut dyn PortCalls) {
-        debug!(format!(
-            "AsynDriverInterface::writeHandler({})\n",
-            self.client_name
-        ));
-        let Some((gpib, write_timeout_ms, lock_timeout_ms, output)) = self.waiting(wait, |state| {
-            (
-                state.gpib,
-                state.write_timeout_ms,
-                state.lock_timeout_ms,
-                std::mem::take(&mut state.output),
-            )
-        }) else {
-            return;
-        };
+    /// The part of [`Self::write_handler`] at the port: how the last write
+    /// ended, what it wrote and its message. `None` for a run that waits no
+    /// more.
+    fn write_output(
+        &self,
+        wait: u64,
+        port: &mut dyn PortCalls,
+        gpib: bool,
+        write_timeout: Duration,
+        output: &[u8],
+    ) -> Option<(AsynStatus, usize, String)> {
         if !gpib {
             // discard any early input, but forward it to potential async
             // records thus do not use pasynOctet->flush()
@@ -949,16 +970,12 @@ impl Inner {
 
         // discard any early events, and with them a mask whose wait timed out:
         // it would take the event this output brings
-        let goes_on = self.waiting(wait, |state| {
+        self.waiting(wait, |state| {
             state.received_event = 0;
             state.event_mask = 0;
-        });
-        if goes_on.is_none() {
-            return;
-        }
+        })?;
 
         // has stream already added a terminator or should asyn do so?
-        let write_timeout = Duration::from_millis(write_timeout_ms);
         let mut old_eos = None;
         if self
             .client()
@@ -979,7 +996,7 @@ impl Inner {
         let (status, written, message) = loop {
             let (status, written, message) = match port.call(
                 &mut RequestOp::OctetWrite {
-                    data: output.clone(),
+                    data: output.to_vec(),
                 },
                 self.user_timed(write_timeout),
             ) {
@@ -990,11 +1007,11 @@ impl Inner {
                 "AsynDriverInterface::writeHandler(",
                 self.client_name,
                 "): write(..., \"",
-                StreamBuffer::from_bytes(&output).expand(),
+                StreamBuffer::from_bytes(output).expand(),
                 format!(
                     "\", outputSize={}, written={written}) [timeout={} sec] = {} {message}{}\n",
                     output.len(),
-                    CFloat(secs(write_timeout_ms)).g(),
+                    CFloat(write_timeout.as_secs_f64()).g(),
                     status_str(status),
                     match (status, write_try) {
                         (AsynStatus::Success, _) => "",
@@ -1019,7 +1036,32 @@ impl Inner {
             );
         }
 
-        let Some(client) = self.client() else {
+        Some((status, written, message))
+    }
+
+    /// `writeHandler()`: now, we can write (called by asynManager).
+    fn write_handler(self: &Arc<Self>, wait: u64, port: &mut dyn PortCalls) {
+        debug!(format!(
+            "AsynDriverInterface::writeHandler({})\n",
+            self.client_name
+        ));
+        let Some((gpib, write_timeout_ms, lock_timeout_ms, output)) = self.waiting(wait, |state| {
+            (
+                state.gpib,
+                state.write_timeout_ms,
+                state.lock_timeout_ms,
+                std::mem::take(&mut state.output),
+            )
+        }) else {
+            return;
+        };
+        self.state.lock().writing = Writing::Yes;
+        let write_timeout = Duration::from_millis(write_timeout_ms);
+        let written = self.write_output(wait, port, gpib, write_timeout, &output);
+        if self.state.lock().written() {
+            self.tell_connection(false, false);
+        }
+        let (Some((status, written, message)), Some(client)) = (written, self.client()) else {
             return;
         };
         let timeout = CFloat(secs(write_timeout_ms)).g().to_string();
@@ -2163,6 +2205,12 @@ impl Inner {
             },
             io_action.to_str()
         ));
+        self.tell_connection(connected, own);
+    }
+
+    /// The client's part of [`Self::exception_handler`], whose connection
+    /// changed to `connected` as its `own` run asked or not.
+    fn tell_connection(self: &Arc<Self>, connected: bool, own: bool) {
         if let Some(client) = self.client() {
             client.driver_callback(DriverCallback::connect(self.unless_released(
                 move |me, client| {

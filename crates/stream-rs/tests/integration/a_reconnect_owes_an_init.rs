@@ -91,6 +91,11 @@ fn asks(ioc: &Ioc, ops: impl IntoIterator<Item = RequestOp>) {
     }
 }
 
+/// The device closes the idle connection, which the next output finds.
+fn closes_idle(ioc: &Ioc) {
+    asks(ioc, [RequestOp::Int32Write { value: 7 }]);
+}
+
 fn no_auto_connect(ioc: &Ioc) {
     asks(ioc, [RequestOp::SetAutoConnect { yes: false }]);
 }
@@ -369,8 +374,8 @@ fn a_loss_during_an_init() {
     });
 }
 
-/// A scanned run ends first; the `@init` of a connection lost before that
-/// keeps nothing waiting.
+/// A scanned run ends first, and not as good: the `@init` behind it undoes what
+/// it sent. That of a connection lost before the end keeps nothing waiting.
 fn a_reconnect_during_a_scanned_run(lost: bool) {
     let protocol = "p { out \"G\"; event(4) 100000; out \"E\"; @init { out \"I\"; } }";
     with_ioc(PASSIVE, protocol, async |ioc| {
@@ -394,14 +399,19 @@ fn a_reconnect_during_a_scanned_run(lost: bool) {
             asks(ioc, [RequestOp::Connect]);
             sent(ioc, "I G I");
         } else {
-            assert_eq!(ioc.get("REC.SEVR"), "0");
+            assert_eq!((&*ioc.get("REC.SEVR"), &*ioc.get("REC.STAT")), ("3", "9"));
             sent(ioc, "I G E I");
+            ioc.put("REC", "PROC", "1");
+            sent(ioc, "I G E I G");
+            go_on(ioc);
+            ioc.until("N", "2").await;
+            assert_eq!(ioc.get("REC.SEVR"), "0");
         }
     });
 }
 
 #[test]
-fn a_reconnect_during_a_scanned_run_that_ends_well() {
+fn a_reconnect_during_a_scanned_run_that_goes_on() {
     if crate::common::ran_in_own_process() {
         return;
     }
@@ -540,15 +550,15 @@ fn a_run_that_reconnects_before_the_init() {
         go_on(ioc);
         ioc.until("N", "1").await;
         ioc.put("REC", "PROC", "1");
-        sent(ioc, "I G G");
+        sent(ioc, "I G I G");
         let open = format!("p {{ {run} connect 1000; out \"E\"; @init {{ out \"I\"; }} }}");
         ioc.reload("REC", &with_settings(&open), "").output();
-        sent(ioc, "I G G I");
+        sent(ioc, "I G I G I");
         ioc.put("REC", "PROC", "1");
-        sent(ioc, "I G G I G");
+        sent(ioc, "I G I G I G");
         ioc.driver(reconnect);
         go_on(ioc);
-        sent(ioc, "I G G I G E I");
+        sent(ioc, "I G I G I G E I");
     });
 }
 
@@ -777,6 +787,27 @@ fn a_process_while_the_init_waits_for_the_bus() {
         ioc.put("REC", "PROC", "1");
         ioc.until("N", "3").await;
         assert_eq!(wire(ioc), "I H I G ");
+    });
+}
+
+/// It waits its LockTimeout once, and its value is not sent ahead of the
+/// `@init` when the bus is free soon after.
+#[test]
+fn a_process_whose_lock_timeout_ends_behind_the_init() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "p { LockTimeout = 300; out \"G\"; @init { out \"I\"; } }";
+    beside_a_bus_owner(protocol, async |ioc| {
+        let debug = Debug::on();
+        stream_rs::error::set_stream_debug(2);
+        ioc.put("REC", "PROC", "1");
+        ioc.until("N", "1").await;
+        assert_eq!((&*ioc.get("REC.SEVR"), &*ioc.get("REC.STAT")), ("3", "10"));
+        assert_eq!(debug.count("lockRequest(300)"), 1);
+        assert_eq!(debug.count("startMode=StartNormal"), 0);
+        release(ioc);
+        sent(ioc, "I H I");
     });
 }
 
@@ -1160,6 +1191,313 @@ fn an_init_behind_a_run_with_nothing_to_do() {
         ioc.put("REC", "PROC", "1");
         sent(ioc, "P0 F P0 F P9 F");
         ioc.until("N", "1").await;
+    });
+}
+
+/// As in C: the device would get its `@init` before every value otherwise.
+#[test]
+fn an_output_that_reconnects() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "p { out \"S%d\"; @init { out \"I\"; } }";
+    with_ioc(OUTPUT, protocol, async |ioc| {
+        sent(ioc, "I");
+        let mut wire = "I".to_string();
+        for value in ["4", "5"] {
+            closes_idle(ioc);
+            ioc.put("REC", "VAL", value);
+            wire += &format!(" S{value}");
+            sent(ioc, &wire);
+            ioc.until("REC.PACT", "0").await;
+            assert_eq!(ioc.get("REC.SEVR"), "0");
+        }
+        ioc.put("REC", "VAL", "6");
+        sent(ioc, "I S4 S5 S6");
+        ioc.until("N", "3").await;
+        ioc.driver(reconnect);
+        sent(ioc, "I S4 S5 S6 I");
+    });
+}
+
+/// The value stays the reply to its own output, not to the `@init`'s.
+#[test]
+fn an_output_with_a_reply_that_reconnects() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "p { out \"Q5\"; in \"%s\"; @init { out \"Q7\"; in \"%s\"; } }";
+    with_ioc(PASSIVE, protocol, async |ioc| {
+        ioc.until("REC", "7").await;
+        for (cycle, wire) in [("1", "Q7 Q5"), ("2", "Q7 Q5 Q5")] {
+            closes_idle(ioc);
+            ioc.put("REC", "PROC", "1");
+            sent(ioc, wire);
+            ioc.until("N", cycle).await;
+            ioc.until("REC.PACT", "0").await;
+            assert_eq!((&*ioc.get("REC"), &*ioc.get("REC.SEVR")), ("5", "0"));
+        }
+        ioc.driver(reconnect);
+        sent(ioc, "Q7 Q5 Q5 Q7");
+        ioc.until("REC", "7").await;
+    });
+}
+
+/// `QEOF|` has the device close the connection, which the next output finds.
+/// With `owed`, on a connection made by others before.
+fn a_second_output_that_reconnects(owed: bool) {
+    let run = "out \"QEOF|\"; event(4) 100000; out \"H\"; event(4) 100000; out \"E\";";
+    let protocol = format!("p {{ {run} @init {{ out \"I\"; }} }}");
+    with_ioc(PASSIVE, &protocol, async |ioc| {
+        ioc.put("REC", "PROC", "1");
+        sent(ioc, "I QEOF|");
+        if owed {
+            ioc.driver(reconnect);
+        }
+        go_on(ioc);
+        sent(ioc, "I QEOF| H");
+        wait_until("the event", || ioc.report("REC", "AcceptEvent"));
+        go_on(ioc);
+        ioc.until("N", "1").await;
+        let (init, sevr) = if owed { (" I", "3") } else { ("", "0") };
+        assert_eq!(ioc.get("REC.SEVR"), sevr);
+        sent(ioc, &format!("I QEOF| H E{init}"));
+        ioc.put("REC", "PROC", "1");
+        sent(ioc, &format!("I QEOF| H E{init} QEOF|"));
+    });
+}
+
+#[test]
+fn the_second_output_of_a_run_that_reconnects() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    a_second_output_that_reconnects(false);
+}
+
+#[test]
+fn an_output_that_reconnects_before_the_init() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    a_second_output_that_reconnects(true);
+}
+
+/// The next connection is not the run's.
+#[test]
+fn an_output_that_does_not_reconnect() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "p { out \"S%d\"; @init { out \"I\"; } }";
+    with_ioc(OUTPUT, protocol, async |ioc| {
+        no_auto_connect(ioc);
+        sent(ioc, "I");
+        asks(ioc, [RequestOp::Int32Write { value: 8 }]);
+        ioc.put("REC", "VAL", "4");
+        ioc.until("N", "1").await;
+        assert_eq!((&*ioc.get("REC.SEVR"), &*ioc.get("REC.STAT")), ("3", "9"));
+        sent(ioc, "I");
+        asks(ioc, [RequestOp::Connect]);
+        sent(ioc, "I I");
+        ioc.put("REC", "VAL", "5");
+        sent(ioc, "I I S5");
+    });
+}
+
+/// It goes on there, as in C.
+#[test]
+fn an_init_whose_output_reconnects() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "p { out \"S%d\"; @init { out \"QEOF|\"; out \"J\"; } }";
+    with_ioc(OUTPUT, protocol, async |ioc| {
+        sent(ioc, "QEOF| J");
+        ioc.driver(reconnect);
+        sent(ioc, "QEOF| J QEOF| J");
+        ioc.put("REC", "VAL", "4");
+        sent(ioc, "QEOF| J QEOF| J S4");
+    });
+}
+
+/// The connection is none of `H`'s runs.
+#[test]
+fn an_output_of_another_record_that_reconnects() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let records = format!(
+        "{PASSIVE} record(longout, \"H\") {{ field(DTYP, \"stream\")
+            field(OUT, \"@p.proto h DEV 0\") }}"
+    );
+    let protocol = "h { out \"S%d\"; } p { out \"G\"; @init { out \"I\"; } }";
+    with_ioc(&records, protocol, async |ioc| {
+        sent(ioc, "I");
+        closes_idle(ioc);
+        ioc.put("H", "VAL", "4");
+        sent(ioc, "I S4 I");
+    });
+}
+
+/// A value whose output waits for the bus as the connection comes up goes
+/// behind an `@init` that could wipe it, one the `@init` reads over ahead.
+/// `value` is what the device has at the end.
+fn a_new_connection_before_the_first_output(reply: &str, init: &str, order: &str, value: &str) {
+    let records = format!(
+        "{OUTPUT} record(stringin, \"H\") {{ field(DTYP, \"stream\")
+            field(INP, \"@p.proto h DEV 0\") }}"
+    );
+    let protocol = format!(
+        "h {{ out \"H\"; event(5) 100000; }}
+         p {{ LockTimeout = 100000; out \"Q%d\"; {reply} @init {{ out \"Q7\"; {init} }} }}"
+    );
+    with_ioc(&records, &protocol, async |ioc| {
+        no_auto_connect(ioc);
+        ioc.put("H", "PROC", "1");
+        sent(ioc, "Q7 H");
+        ioc.put("REC", "VAL", "4");
+        wait_until("the output", || ioc.report("REC", "LockPending"));
+        ioc.driver(reconnect);
+        release(ioc);
+        sent(ioc, &format!("Q7 H {order}"));
+        ioc.until("N", "1").await;
+        ioc.until("REC", value).await;
+        assert_eq!(ioc.get("REC.SEVR"), "0");
+        assert_eq!(wire(ioc), format!("Q7 H {order} "));
+    });
+}
+
+#[test]
+fn a_new_connection_before_the_first_output_of_a_value() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    a_new_connection_before_the_first_output("", "", "Q7 Q4", "4");
+}
+
+#[test]
+fn a_new_connection_before_the_first_output_of_a_value_with_a_reply() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    a_new_connection_before_the_first_output("in \"%*d\";", "in \"%*d\";", "Q7 Q4", "4");
+}
+
+#[test]
+fn a_new_connection_before_the_first_output_of_a_value_that_is_read_over() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    a_new_connection_before_the_first_output("", "in \"%d\";", "Q4 Q7", "7");
+}
+
+#[test]
+fn a_new_connection_before_the_first_output_with_a_reply_that_is_read_over() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    a_new_connection_before_the_first_output("in \"%*d\";", "in \"%d\";", "Q4 Q7", "7");
+}
+
+/// A value sent on the old connection is not good, though the device answers on
+/// the new one: the `@init` of that wipes it.
+#[test]
+fn a_new_connection_before_the_reply_to_a_value() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "p { out \"Q%(D)s%d|\"; in \"%*d\"; @init { out \"I\"; } }";
+    let records = format!("{OUTPUT} record(stringin, \"D\") {{ field(VAL, \"AGAIN\") }}");
+    with_ioc(&records, protocol, async |ioc| {
+        sent(ioc, "I");
+        ioc.put("REC", "VAL", "4");
+        sent(ioc, "I QAGAIN4| I");
+        ioc.until("N", "1").await;
+        assert_eq!((&*ioc.get("REC.SEVR"), &*ioc.get("REC.STAT")), ("3", "9"));
+        ioc.db_put("D", "VAL", "");
+        ioc.put("REC", "VAL", "5");
+        sent(ioc, "I QAGAIN4| I Q5|");
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.get("REC.SEVR"), "0");
+        assert_eq!(wire(ioc), "I QAGAIN4| I Q5| ");
+    });
+}
+
+/// A run that has sent nothing goes behind the `@init` while it waits, too.
+#[test]
+fn a_new_connection_before_the_event_ahead_of_the_first_output() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "p { event(4) 100000; out \"S%d\"; @init { out \"I\"; } }";
+    with_ioc(OUTPUT, protocol, async |ioc| {
+        sent(ioc, "I");
+        ioc.put("REC", "VAL", "4");
+        wait_until("the event", || ioc.report("REC", "active command=event "));
+        ioc.driver(reconnect);
+        sent(ioc, "I I");
+        wait_until("the event", || ioc.report("REC", "active command=event "));
+        go_on(ioc);
+        ioc.until("N", "1").await;
+        assert_eq!(ioc.get("REC.SEVR"), "0");
+        assert_eq!(wire(ioc), "I I S4 ");
+    });
+}
+
+/// A run that has had an event does not start over.
+#[test]
+fn a_new_connection_between_an_event_and_the_first_output() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let records = format!(
+        "{OUTPUT} record(stringin, \"H\") {{ field(DTYP, \"stream\")
+            field(INP, \"@p.proto h DEV 0\") }}"
+    );
+    let protocol = "h { out \"H\"; event(1) 100000; }
+         p { LockTimeout = 100000; event(4) 100000; out \"S%d\"; @init { out \"I\"; } }";
+    with_ioc(&records, protocol, async |ioc| {
+        no_auto_connect(ioc);
+        ioc.put("H", "PROC", "1");
+        sent(ioc, "I H");
+        ioc.put("REC", "VAL", "4");
+        wait_until("the event", || ioc.report("REC", "AcceptEvent"));
+        go_on(ioc);
+        wait_until("the output", || ioc.report("REC", "LockPending"));
+        ioc.driver(reconnect);
+        release(ioc);
+        ioc.until("N", "1").await;
+        assert_eq!((&*ioc.get("REC.SEVR"), &*ioc.get("REC.STAT")), ("3", "9"));
+        sent(ioc, "I H S4 I");
+    });
+}
+
+/// A connection of the record's own pays what a lost one of others left owed.
+#[test]
+fn a_run_that_connects_after_a_loss_before_the_init() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let run = "connect 1000; out \"S%d\"; event(4) 100000;";
+    let protocol = format!("p {{ {run} @init {{ out \"I\"; }} }}");
+    with_ioc(OUTPUT, &protocol, async |ioc| {
+        no_auto_connect(ioc);
+        sent(ioc, "I");
+        ioc.put("REC", "VAL", "4");
+        sent(ioc, "I S4");
+        ioc.driver(reconnect);
+        asks(ioc, [RequestOp::Disconnect]);
+        go_on(ioc);
+        ioc.until("N", "1").await;
+        ioc.until("REC.PACT", "0").await;
+        ioc.put("REC", "VAL", "5");
+        sent(ioc, "I S4 I S5");
+        wait_until("the event", || ioc.report("REC", "AcceptEvent"));
+        go_on(ioc);
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.get("REC.SEVR"), "0");
+        assert_eq!(wire(ioc), "I S4 I S5 ");
     });
 }
 

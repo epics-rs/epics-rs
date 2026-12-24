@@ -339,10 +339,8 @@ enum RunState<P> {
 enum InitOwed {
     No,
     Now,
-    /// It was, and the record's own run closed it: the one that run opens is.
+    /// It was, and is closed again: the next one is, whoever opens it.
     AtConnect,
-    /// It is once the run ends for which the `@init` had no bus in time.
-    Behind,
 }
 
 /// What the loss of its connection does to an `@init`: the next connection has
@@ -526,7 +524,7 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
         if !bus_timer && (core.has(ABORTED) || self.owner.has_ended(run)) {
             match entry {
                 Entry::AsyncConnect(_) => core.init_owed.set(InitOwed::Now),
-                Entry::AsyncDisconnect => core.init_owed.set(InitOwed::No),
+                Entry::AsyncDisconnect => core.owe_at_connect(),
                 _ => {}
             }
             return 0;
@@ -915,6 +913,9 @@ pub struct StreamCore<H: StreamCoreHooks> {
     heard: Cell<bool>,
     /// The run has had the bus.
     begun: Cell<bool>,
+    /// An `@init` came to be owed during the run, and what the run has sent is
+    /// lost to it.
+    cut: Cell<bool>,
     init_owed: Cell<InitOwed>,
     init_loss: Cell<InitLoss>,
     reinit: Cell<Reinit>,
@@ -991,6 +992,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             run_state: RefCell::new(RunState::Running),
             heard: Cell::new(false),
             begun: Cell::new(false),
+            cut: Cell::new(false),
             init_owed: Cell::new(InitOwed::No),
             init_loss: Cell::new(InitLoss::No),
             reinit: Cell::new(Reinit::No),
@@ -1538,15 +1540,15 @@ impl<H: StreamCoreHooks> StreamCore<H> {
 
     /// The one place where a run starts behind another: with none under way,
     /// a new connection's `@init` before anything else, then the start that
-    /// waited for its end. An I/O Intr run that has heard nothing yet is none.
+    /// waited for its end. One that can start over behind the `@init` is none.
     pub(crate) fn start_next(&self) {
         while !self.has(ABORTED) {
-            let waits = self.owes_init() && self.waits_for_first_input();
-            if self.running() && !waits {
+            let starts_over = self.owes_init().then(|| self.starts_over()).flatten();
+            if self.running() && starts_over.is_none() {
                 return;
             }
             let then = match self.reinit.replace(Reinit::No) {
-                _ if waits => Some(StartMode::StartAsync),
+                _ if starts_over.is_some() => starts_over,
                 Reinit::Runs { then } | Reinit::Lost { then } => then,
                 Reinit::No => None,
             };
@@ -1556,23 +1558,32 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 self.pay_init(then);
             } else if let Some(start_mode) = then {
                 self.start(start_mode);
-                if self.init_owed.get() == InitOwed::Behind {
-                    self.init_owed.set(InitOwed::Now);
-                }
             } else {
                 return;
             }
         }
     }
 
-    fn waits_for_first_input(&self) -> bool {
-        self.has(ASYNC_MODE)
-            && !self.heard.get()
-            && match self.active_command.get() {
-                IN => !self.input_buffer.borrow().is_set(),
-                EVENT => true,
-                _ => self.has(LOCK_PENDING),
-            }
+    /// How the run under way starts over, if it can: one that has heard nothing
+    /// yet and, but for an I/O Intr run, has not had the bus either. A value the
+    /// `@init` reads over stays ahead of it.
+    fn starts_over(&self) -> Option<StartMode> {
+        if !self.running() || self.heard.get() || self.has(INIT_RUN) {
+            return None;
+        }
+        let waits = match self.active_command.get() {
+            IN => !self.input_buffer.borrow().is_set(),
+            EVENT => true,
+            _ => self.has(LOCK_PENDING),
+        };
+        let (mode, whole) = if self.has(ASYNC_MODE) {
+            (StartMode::StartAsync, true)
+        } else {
+            let mode = StartMode::StartNormal;
+            let first = !self.begun.get() && self.running_handler.get() == ProtocolResult::Success;
+            (mode, first && self.init_goes_first(mode))
+        };
+        (waits && whole).then_some(mode)
     }
 
     /// Whether the run under way is the `@init` of a new connection.
@@ -1610,13 +1621,10 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         }
     }
 
-    /// The `@init` run ends with `status`: what it leaves owed.
-    fn init_ends(&self, status: ProtocolResult) {
+    /// The `@init` run ends.
+    fn init_ends(&self) {
         if self.init_loss.get() == InitLoss::GoesOn {
             self.init_loss.set(InitLoss::No);
-        }
-        if status == ProtocolResult::LockTimeout && !self.begun.get() && self.process_waits() {
-            self.init_owed.set(InitOwed::Behind);
         }
     }
 
@@ -1695,7 +1703,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     fn forget_run(&self) {
         if self.running() {
             if self.has(INIT_RUN) {
-                self.init_ends(ProtocolResult::Abort);
+                self.init_ends();
             }
             self.active_command.set(END);
             self.leave_bus();
@@ -1707,6 +1715,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         self.running_handler.set(ProtocolResult::Success);
         self.heard.set(false);
         self.begun.set(false);
+        self.cut.set(false);
     }
 
     /// [`Self::start_protocol`] has to wait, the lock held: what comes until
@@ -1749,12 +1758,15 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         ));
         // a run that ends waits for no put
         self.end_suspension();
-        if status == ProtocolResult::Abort
+        // a process waits for the bus no longer than its LockTimeout, behind an
+        // `@init` neither
+        let no_bus = status == ProtocolResult::LockTimeout && !self.begun.get();
+        if (status == ProtocolResult::Abort || no_bus && self.process_waits())
             && let Reinit::Runs { then } = self.reinit.replace(Reinit::No)
         {
             self.init_owed.set(InitOwed::Now);
             if then.is_some() {
-                // the abort is that of the run behind it
+                // the end is that of the run behind it
                 self.clear_flags(INIT_RUN);
             }
         }
@@ -1790,6 +1802,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 status = self.running_handler.get();
             }
         } else {
+            if status == ProtocolResult::Success && self.cut.get() && self.begun.get() {
+                status = ProtocolResult::Offline;
+            }
             // save original error status
             self.running_handler.set(status);
             // look for error handler; an empty one runs too, as C's
@@ -1846,7 +1861,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// finishProtocol's end, with no handler to run.
     fn finish_unhandled(&self, status: ProtocolResult) {
         if self.has(INIT_RUN) {
-            self.init_ends(status);
+            self.init_ends();
         }
         self.leave_bus();
         // what comes from here on belongs to no run, as an I/O Intr
@@ -2372,7 +2387,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// read is to time out.
     fn input_ends(&self) -> bool {
         if self.init_owed.get() == InitOwed::AtConnect {
-            self.init_owed.set(InitOwed::Now);
+            self.owe_now();
         }
         self.cut_line.take();
         if self.active_command.get() == IN {
@@ -3894,18 +3909,38 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             }
             self.lose_init();
         }
-        self.init_owed.set(match self.init_loss.get() {
-            InitLoss::GoesOn => InitOwed::No,
-            _ => InitOwed::Now,
-        });
+        match self.init_loss.get() {
+            InitLoss::GoesOn => self.init_owed.set(InitOwed::No),
+            _ => self.owe_now(),
+        }
+    }
+
+    /// The connection has its `@init` behind the run under way, which wipes
+    /// what that has sent unless it reads it back.
+    fn owe_now(&self) {
+        self.init_owed.set(InitOwed::Now);
+        let read_back = !self.begun.get() && self.on_init.borrow().reads_over;
+        if self.running() && self.on_init.borrow().is_set() && !read_back {
+            self.cut.set(true);
+        }
     }
 
     /// The device was lost, and the `@init` of that connection with it, whether
     /// it has started or not: what is behind it waits for no answer to it.
     fn async_disconnect_callback(&self) {
-        self.init_owed.set(InitOwed::No);
+        self.owe_at_connect();
         if self.init_runs() {
+            if self.reinit_runs() && !self.begun.get() {
+                self.init_owed.set(InitOwed::AtConnect);
+            }
             self.lose_init();
+        }
+    }
+
+    /// The connection is closed: an `@init` still owed waits for the next.
+    fn owe_at_connect(&self) {
+        if self.init_owed.get() != InitOwed::No {
+            self.init_owed.set(InitOwed::AtConnect);
         }
     }
 
@@ -3936,9 +3971,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             stream_error(&cmsg!(self.name(), b": Disconnect failed\n"));
             self.finish_protocol(ProtocolResult::Fault);
         } else {
-            if self.init_owed.get() == InitOwed::Now {
-                self.init_owed.set(InitOwed::AtConnect);
-            }
+            self.owe_at_connect();
             self.eval_command();
         }
     }

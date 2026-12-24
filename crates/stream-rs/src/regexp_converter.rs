@@ -16,6 +16,8 @@ use crate::format::*;
 
 /// The PCRE1 calls RegexpConverter.cc makes.
 mod pcre {
+    use std::ops::Range;
+
     use crate::pcre::compile::pcre_compile2;
     use crate::pcre::exec::pcre_exec;
     use crate::pcre::fullinfo::{InfoValue, fullinfo};
@@ -42,10 +44,38 @@ mod pcre {
         }
     }
 
+    /// What `pcre_exec` returned and found.
+    pub(super) struct Match {
+        pub(super) rc: i32,
+        ovector: [i32; 30],
+    }
+
+    impl Match {
+        /// Where `group` matched in the subject, 0 being the whole match;
+        /// `None` for a group that is not set, and for a match that starts
+        /// behind its end, as \K in a lookahead can make it: C copies
+        /// `size_t(end - start)` bytes then.
+        pub(super) fn range(&self, group: usize) -> Option<Range<usize>> {
+            if self.rc < 0 {
+                return None;
+            }
+            let start = usize::try_from(self.ovector[group * 2]).ok()?;
+            let end = usize::try_from(self.ovector[group * 2 + 1]).ok()?;
+            (start <= end).then_some(start..end)
+        }
+
+        /// Behind the last byte of `group`, wherever its start is; -1 for a
+        /// group that is not set.
+        pub(super) fn end(&self, group: usize) -> isize {
+            self.ovector[group * 2 + 1] as isize
+        }
+    }
+
     /// `pcre_exec(code, NULL, subject, length, 0, 0, ovector, 30)`
-    pub(super) fn exec(code: Code, subject: &[u8], ovector: &mut [i32; 30]) -> i32 {
+    pub(super) fn exec(code: Code, subject: &[u8]) -> Match {
         let length = i32::try_from(subject.len()).expect("subject cut to INT_MAX");
-        pcre_exec(
+        let mut ovector = [0; 30];
+        let rc = pcre_exec(
             Some(code),
             Some(subject),
             length,
@@ -53,7 +83,8 @@ mod pcre {
             0,
             Some(&mut ovector[..]),
             30,
-        )
+        );
+        Match { rc, ovector }
     }
 }
 
@@ -194,7 +225,6 @@ impl StreamFormatConverter for RegexpConverter {
         value: &mut [u8],
         size: &mut usize,
     ) -> isize {
-        let mut ovector = [0; 30];
         let code = code(fmt.info);
         let mut length = if fmt.width > 0 {
             fmt.width as usize
@@ -210,28 +240,34 @@ impl StreamFormatConverter for RegexpConverter {
         debug!(format!("length={length}\n"));
 
         let subject = subject(input, length);
-        let rc = pcre::exec(code, subject, &mut ovector);
+        let found = pcre::exec(code, subject);
+        let rc = found.rc;
         debug!(
             b"pcre_exec match \"",
             CPtr::new(subject).cstr(),
             format!("\" result = {rc}\n")
         );
-        if (subexpr != 0 && rc <= subexpr as i32) || rc < 0 {
+        if rc < 0 || (subexpr != 0 && rc <= subexpr as i32) {
             // error or no match or not enough sub-expressions
             return -1;
         }
         if fmt.flags & SKIP_FLAG != 0 {
-            return ovector[subexpr * 2 + 1] as isize;
+            return found.end(subexpr);
         }
 
-        // An unset group is -1 to -1: empty.
-        let start = ovector[subexpr * 2].max(0) as usize;
-        let mut l = (ovector[subexpr * 2 + 1] - ovector[subexpr * 2]) as usize;
+        let consumed = found.end(0);
+        let group = match found.range(subexpr) {
+            Some(group) => group,
+            None if found.end(subexpr) < 0 => 0..0, // not set
+            None => return -1,
+        };
+        let matched = &subject[group];
+        let mut l = matched.len();
         if l >= *size {
             if fmt.flags & SIGN_FLAG == 0 {
                 stream_error(&cmsg!(
                     b"Regexp: Matching string \"",
-                    StreamBuffer::from_bytes(&subject[start..start + l]).expand(),
+                    StreamBuffer::from_bytes(matched).expand(),
                     format!(
                         "\" too long ({l}>{} bytes). You may want to try the + flag: \"%+/.../\"\n",
                         size.wrapping_sub(1)
@@ -242,14 +278,14 @@ impl StreamFormatConverter for RegexpConverter {
             if *size == 0 {
                 // C's size-1 wraps here and copies past the buffer; there
                 // is no room even for the terminator.
-                return ovector[1] as isize;
+                return consumed;
             }
             l = *size - 1;
         }
-        value[..l].copy_from_slice(&subject[start..start + l]);
+        value[..l].copy_from_slice(&matched[..l]);
         value[l] = 0;
         *size = l + 1; // update number of bytes written to value
-        ovector[1] as isize // consume input until end of match
+        consumed // consume input until end of match
     }
 
     fn scan_pseudo(
@@ -270,21 +306,10 @@ impl StreamFormatConverter for RegexpConverter {
     }
 }
 
-/// `len` bytes of `buffer` at `at + offset`, `offset` being an ovector
-/// entry: an unset group is -1 to -1, empty.
-fn group(buffer: &StreamBuffer, at: usize, offset: i32, len: i32) -> &[u8] {
-    if len == 0 {
-        return &[];
-    }
-    let from = at + offset as usize;
-    &buffer.bytes()[from..from + len as usize]
-}
-
 fn regsubst(fmt: &StreamFormat, buffer: &mut StreamBuffer, start: usize) {
     let code = code(fmt.info);
     let subst = CPtr::new(&fmt.info[size_of::<usize>()..]).cstr();
     let mut start = start;
-    let mut ovector = [0; 30];
     let mut s = StreamBuffer::new();
 
     // C's size_t wraps for a start past the end; StreamCore's cursor never
@@ -311,24 +336,20 @@ fn regsubst(fmt: &StreamFormat, buffer: &mut StreamBuffer, start: usize) {
     let mut c = 0;
     let mut n: i64 = 1;
     while c < length {
-        let rc = pcre::exec(
-            code,
-            &buffer.bytes()[start + c..start + length],
-            &mut ovector,
-        );
+        let found = pcre::exec(code, &buffer.bytes()[start + c..start + length]);
+        let rc = found.rc;
         debug!(
             b"pcre_exec match \"",
             buffer.expand_range((start + c) as isize, (length - c) as isize),
             format!("\" result = {rc}\n")
         );
 
-        if rc < 0 {
-            // no match
+        let Some(whole) = found.range(0) else {
             debug!(b"pcre_exec: no match\n");
             break;
-        }
+        };
         let at = start + c;
-        let l = ovector[1] - ovector[0];
+        let l = whole.len();
 
         // no prec: replace all matches
         // prec with + flag: replace first prec matches
@@ -336,29 +357,30 @@ fn regsubst(fmt: &StreamFormat, buffer: &mut StreamBuffer, start: usize) {
 
         if fmt.flags & SIGN_FLAG != 0 || n >= fmt.prec {
             // replace subexpressions
+            let group = |n: usize| {
+                let group = found.range(n).unwrap_or(0..0);
+                &buffer.bytes()[at..][group]
+            };
             debug!(
-                format!("before [{}]= \"", ovector[0]),
-                buffer.expand_range(at as isize, ovector[0] as isize),
+                format!("before [{}]= \"", whole.start),
+                buffer.expand_range(at as isize, whole.start as isize),
                 b"\"\n"
             );
             debug!(
                 format!("match  [{l}]= \""),
-                buffer.expand_range(at as isize + ovector[0] as isize, l as isize),
+                StreamBuffer::from_bytes(group(0)).expand(),
                 b"\"\n"
             );
-            for r in 1..rc.max(0) as usize {
+            for r in 1..rc as usize {
                 debug!(
                     format!("sub{r} = \""),
-                    buffer.expand_range(
-                        at as isize + ovector[r * 2] as isize,
-                        (ovector[r * 2 + 1] - ovector[r * 2]) as isize
-                    ),
+                    StreamBuffer::from_bytes(group(r)).expand(),
                     b"\"\n"
                 );
             }
             debug!(
                 b"after     = \"",
-                buffer.expand_from(at as isize + ovector[1] as isize),
+                buffer.expand_from((at + whole.end) as isize),
                 b"\"\n"
             );
             s.set(subst);
@@ -384,9 +406,7 @@ fn regsubst(fmt: &StreamFormat, buffer: &mut StreamBuffer, start: usize) {
                             r += 1;
                             continue;
                         }
-                        let br = br as usize * 2;
-                        let rl = ovector[br + 1] - ovector[br];
-                        let mut inserted = group(buffer, at, ovector[br], rl).to_vec();
+                        let mut inserted = group(br as usize).to_vec();
                         let first = inserted.len().min(1);
                         match ch {
                             b'u' => inserted[..first].make_ascii_uppercase(),
@@ -398,19 +418,18 @@ fn regsubst(fmt: &StreamFormat, buffer: &mut StreamBuffer, start: usize) {
                         s.replace(ri, 3, &inserted);
                         // C scans what it put in again, from its second
                         // byte on, and takes a & or \1 in it as a pattern.
-                        r += rl - 1;
+                        r += inserted.len() as i32 - 1;
                     } else if ch != 0 && (ch as i32) < rc {
                         // escaped 1 - 9 : replace with subexpr
                         debug!(format!("found escaped \\{ch}\n"));
-                        let ch = ch as usize * 2;
-                        let rl = ovector[ch + 1] - ovector[ch];
+                        let inserted = group(ch as usize);
                         debug!(
-                            format!("yes, replace \\{}: \"", ch / 2),
-                            buffer.expand_range(at as isize + ovector[ch] as isize, rl as isize),
+                            format!("yes, replace \\{ch}: \""),
+                            StreamBuffer::from_bytes(inserted).expand(),
                             b"\"\n"
                         );
-                        s.replace(ri, 2, group(buffer, at, ovector[ch], rl));
-                        r += rl - 1;
+                        s.replace(ri, 2, inserted);
+                        r += inserted.len() as i32 - 1;
                     } else {
                         debug!(format!("use literal \\{ch}\n"));
                         s.remove(ri, 1); // just remove escape
@@ -419,11 +438,11 @@ fn regsubst(fmt: &StreamFormat, buffer: &mut StreamBuffer, start: usize) {
                     // unescaped & : replace with match
                     debug!(
                         b"replace &: \"",
-                        buffer.expand_range(at as isize + ovector[0] as isize, l as isize),
+                        StreamBuffer::from_bytes(group(0)).expand(),
                         b"\"\n"
                     );
-                    s.replace(ri, 1, group(buffer, at, ovector[0], l));
-                    r += l - 1;
+                    s.replace(ri, 1, group(0));
+                    r += l as i32 - 1;
                 } else {
                     r += 1;
                     continue;
@@ -431,16 +450,16 @@ fn regsubst(fmt: &StreamFormat, buffer: &mut StreamBuffer, start: usize) {
                 debug!(b"subs = \"", s.expand(), b"\"\n");
                 r += 1;
             }
-            buffer.replace(at as isize + ovector[0] as isize, l as isize, s.bytes());
-            length = length - l as usize + s.length();
+            buffer.replace((at + whole.start) as isize, l as isize, s.bytes());
+            length = length - l + s.length();
             c += s.length();
         } else {
             // Skip the match too: C (RegexpConverter.cc:287) moves only to
             // its start and finds it again, so %#.2/a/X/ replaces the first
             // a where formats.html says match number prec.
-            c += l as usize;
+            c += l;
         }
-        c += ovector[0] as usize;
+        c += whole.start;
         if l == 0 {
             debug!(b"pcre_exec: empty match\n");
             c += 1; // Empty strings may lead to an endless loop. Match them only once.

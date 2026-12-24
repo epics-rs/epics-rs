@@ -311,3 +311,36 @@ fn regexp_subst_reads_no_pattern_in_what_it_put_in() {
         assert_eq!(line, pseudo(subst, "ok=1", output), "{format} {input:?}");
     }
 }
+
+/// `\K` in a lookahead can start the match behind its end. A group in it is
+/// still a range, and a skip reads only the end.
+#[test]
+fn regexp_match_that_starts_behind_its_end_is_none() {
+    for (format, n, value) in [
+        (r"%/(?=a\K)/", -1, "ZZ"),
+        (r"%+/(?=a\K)/", -1, "ZZ"),
+        (r"%.1/(?=(a)\K)/", 0, "a"),
+        (r"%*.1/(?=(a)\K)/", 1, "ZZ"),
+        (r"%*/(?=a\K)/", 0, "ZZ"),
+        (r"%.1/(x)?(a)/", 1, ""),
+        (r"%/a\K/", 1, ""),
+        (r"%/a\Kb/", 2, "b"),
+    ] {
+        let (mut got, mut size) = (*b"ZZ", 2);
+        let read = scan_one(format.as_bytes(), b"ab", &mut got, &mut size);
+        let got = got.split(|&b| b == 0).next().unwrap();
+        assert_eq!((read, got), (n, value.as_bytes()), "{format}");
+    }
+    for (format, subst, output) in [
+        (r"%#/(?=a\K)/X/", "X", "xaab"),
+        (r"%#/(?=a\K)/&/", "&", "xaab"),
+        (r"%#/(?=(a)\K)/\x1b\x01/", "\x1b\x01", "xaab"),
+        (r"%#+.1/(?=a\K)/X/", "X", "xaab"),
+        (r"%#.2/(?=a\K)/X/", "X", "xaab"),
+        (r"%#/a\K/X/", "X", "xaXab"),
+        (r"%#/a\Kb/X/", "X", "xaaX"),
+    ] {
+        let line = run(&format!("p\t{format}\t{}", hex(b"xaab")), true);
+        assert_eq!(line, pseudo(subst, "ok=1", output), "{format}");
+    }
+}

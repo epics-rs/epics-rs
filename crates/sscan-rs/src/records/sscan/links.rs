@@ -184,6 +184,13 @@ impl SscanRecord {
             record: self.name.as_bytes(),
         };
         self.links[li].add(host, pv, spec, deliver);
+        self.lpvt[li].get = UserGet::None;
+    }
+
+    /// `recDynLinkClear` on link `li`.
+    pub(crate) fn clear_link(&mut self, li: usize) {
+        self.links[li].clear();
+        self.lpvt[li].get = UserGet::None;
     }
 
     /// C `dbNameToAddr(pvn[i], pAddr)` for read-back or detector `i`: when
@@ -206,7 +213,7 @@ impl SscanRecord {
         // C defect, not copied: C `lookupPV` leaves the link of an earlier
         // remote PV open and unused (`sscanRecord.c:2378`, `:2393`).
         if self.links[i].is_added() {
-            self.links[i].clear();
+            self.clear_link(i);
         }
         self.pv_search_callback(own, i);
         true
@@ -535,7 +542,7 @@ impl SscanRecord {
                 if self.num_aread_cb != 0 {
                     self.num_aread_cb -= 1;
                     if self.num_aread_cb == 0 {
-                        if self.paus != 0 {
+                        if self.held() {
                             self.set_smsg("Scan paused by operator");
                             return;
                         }
@@ -552,7 +559,7 @@ impl SscanRecord {
                 if self.num_pos_cb != 0 {
                     return;
                 }
-                if self.paus != 0 {
+                if self.held() {
                     self.set_smsg("Scan paused by operator");
                     return;
                 }
@@ -575,45 +582,29 @@ impl SscanRecord {
     /// C `userGetCallback`: a get the scan queued completed.
     fn user_get_callback(&mut self, li: usize) {
         let status = self.links[li].status;
-        if status != 0 {
-            self.errlog(&format!(
-                "{}:userGetCallback: error {status} on link '{}'.  Retrying.",
-                self.name,
-                link_name(li)
-            ));
-            let mut n = if self.faze == faze::RECORD_SCALAR_DATA {
-                1
-            } else {
-                self.npts.max(0) as usize
-            };
-            self.links[li].get_callback(&mut n, Cb::UserGet);
+        match self.lpvt[li].get {
+            UserGet::Out(n) if status != 0 => {
+                self.errlog(&format!(
+                    "{}:userGetCallback: error {status} on link '{}'.  Retrying.",
+                    self.name,
+                    link_name(li)
+                ));
+                self.send_get(li, n);
+            }
+            UserGet::Out(n) => self.lpvt[li].get = UserGet::Answered(n),
+            UserGet::Again(n) => self.send_get(li, n),
+            UserGet::Abandoned => {
+                self.lpvt[li].get = UserGet::None;
+                return;
+            }
+            UserGet::None | UserGet::Answered(_) => return,
+        }
+        if self.gets_waiting() != 0 {
             return;
         }
-        if !self.links[li].get_callback_in_progress {
-            self.errlog(&format!(
-                "{}:userGetCallback:callback while getCallbackInProgress==0 ignored",
-                self.name
-            ));
-            return;
-        }
-        self.links[li].get_callback_in_progress = false;
-        self.num_get_cb -= 1;
-        if self.num_get_cb < 0 {
-            self.errlog(&format!(
-                "{}:userGetCallback:ERROR: numGetCallbacks<0 ({})",
-                self.name, self.num_get_cb
-            ));
-            self.num_get_cb = 0;
-        }
-        if self.num_get_cb != 0 {
-            return;
-        }
-        if self.paus != 0 {
+        if self.held() {
             self.set_smsg("Scan paused by operator");
             return;
-        }
-        if self.dstate == dstate::ARRAY_GET_CALLBACK_WAIT {
-            self.dstate = dstate::RECORD_ARRAY_DATA;
         }
         self.called_by = called_by::USERGETCALLBACK;
         self.scan_once();

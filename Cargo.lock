@@ -4274,6 +4274,7 @@ dependencies = [
 name = "sscan-rs"
 version = "0.38.2"
 dependencies = [
+ "async-trait",
  "ctor",
  "epics-base-rs",
  "epics-ca-rs",

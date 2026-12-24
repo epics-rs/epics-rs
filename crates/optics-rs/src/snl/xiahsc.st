@@ -122,7 +122,7 @@ ASSIGN_MON_FLAG(short,  hOrient,   "{P}{HSC}hOrient", hOrient_mon)
 ASSIGN_MON_FLAG(short,  vOrient,   "{P}{HSC}vOrient", vOrient_mon)
 ASSIGN         (short,  hBusy,     "{P}{HSC}hBusy")
 ASSIGN         (short,  vBusy,     "{P}{HSC}vBusy")
-ASSIGN_MON_FLAG(short,  stop,      "{P}{HSC}stop",    stop_mon)
+ASSIGN_MON_QUEUE(short, stop,      "{P}{HSC}stop",    stop_mon)	/* also one released at once */
 ASSIGN_MONITOR (short,  locate,    "{P}{HSC}locate")
 ASSIGN_MONITOR (short,  init,      "{P}{HSC}init")
 ASSIGN_MONITOR (short,  enable,    "{P}{HSC}enable")
@@ -357,7 +357,8 @@ int    v_valid;
   (PUT_SEEN (LOW, HIGH, CENTER, GAP)					\
    || LOW##_at || HIGH##_at || CENTER##_at || GAP##_at)
 
-#define STOP_ASKED	(efTest (stop_mon) && stop)
+/* also set by a release and by our own putting back: idle looks */
+#define STOP_SEEN	efTest (stop_mon)
 
 #define FIRST(VAR) {							\
   pvGet (VAR);								\
@@ -380,7 +381,7 @@ int    v_valid;
  * another target.
  */
 #define TAKE_ALL(LOW, HIGH, CENTER, GAP) {				\
-  while (PUT_SEEN (LOW, HIGH, CENTER, GAP) && !STOP_ASKED) {		\
+  while (PUT_SEEN (LOW, HIGH, CENTER, GAP) && !STOP_SEEN) {		\
     TAKE (LOW); TAKE (HIGH); TAKE (CENTER); TAKE (GAP);			\
   }									\
 }
@@ -467,7 +468,7 @@ int    v_valid;
   TAKE_ALL (LOW, HIGH, CENTER, GAP);					\
   pos_ag = LOW##_set;     pos_bg = HIGH##_set;				\
   center = CENTER##_set;  gap = GAP##_set;				\
-  if (!STOP_ASKED) {							\
+  if (!STOP_SEEN) {							\
     while (LOW##_at || HIGH##_at || CENTER##_at || GAP##_at) {		\
       first = EARLIER (LOW##_at, HIGH##_at);				\
       first = EARLIER (first, CENTER##_at);				\
@@ -500,7 +501,7 @@ int    v_valid;
 
 /* send pos_ag and pos_bg in raw (motor) coordinates, unless a stop came */
 #define SEND_MOVE(AXIS, ID, ORIGIN, LOW, HIGH, CENTER, GAP) {		\
-  if (!STOP_ASKED) {							\
+  if (!STOP_SEEN) {							\
     pos_a = DIAL_TO_RAW (pos_ag, ORIGIN);				\
     pos_b = DIAL_TO_RAW (pos_bg, ORIGIN);				\
     sprintf (scratch, "M %d %d", pos_a, pos_b);				\
@@ -737,6 +738,7 @@ ss xiahsc {
       efClear (s_ainp_mon);	/* watch serial record process */
 
       PVPUT (stop, STOP_IDLE);	/* presume the motors are stopped */
+      while (pvGetQ (stop)) {}
 
       h_silent = v_silent = 0;
       DROP_ALL (l, r, h0, width);
@@ -783,21 +785,24 @@ ss xiahsc {
     /* user can re-initialize this program */
     when (init) { init_delay = 1; PVPUT (init, 1); } state init
 
-    when (STOP_ASKED) { 
+    when (STOP_SEEN) { 
       /*
        * user can stop the motors
        */
-      /* back at once: only a change of stop is seen, and each counts */
-      efClear (stop_mon);
-      PVPUT (stop, STOP_IDLE);
-      /* nothing asked before the stop is sent after it */
-      VOID_ORDERS (h, l, r, h0, width);
-      VOID_ORDERS (v, b, t, v0, height);
-      /* What if the record is still processing? 
-         Not likely in this version.*/
-      WRITE_HSC(TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT)  
-      epicsThreadSleep(.1); /* wait for it to happen */
-      PVPUT(locate, 1);  /* update the positions from the controller */
+      count = 0;
+      while (pvGetQ (stop)) if (stop) ++count;
+      if (count) {
+        /* back at once: only a change of stop is seen, and each counts */
+        PVPUT (stop, STOP_IDLE);
+        /* nothing asked before the stop is sent after it */
+        VOID_ORDERS (h, l, r, h0, width);
+        VOID_ORDERS (v, b, t, v0, height);
+        /* What if the record is still processing? 
+           Not likely in this version.*/
+        WRITE_HSC(TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT)  
+        epicsThreadSleep(.1); /* wait for it to happen */
+        PVPUT(locate, 1);  /* update the positions from the controller */
+      }
     } state idle
 
     /*

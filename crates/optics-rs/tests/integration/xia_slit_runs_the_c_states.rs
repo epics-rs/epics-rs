@@ -1284,6 +1284,22 @@ async fn puts_of_one_pass_keep_their_order() {
     }
 }
 
+/// A push button writes 1 and, on its release, 0: that is a stop, also when
+/// one pass finds both.
+#[epics_base_rs::epics_test]
+async fn a_stop_released_at_once_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    in_a_pass(&rig).await;
+    let n = rig.hsc.seen().len();
+    put_hsc(&rig, "stop", "1").await;
+    put_hsc(&rig, "stop", "0").await;
+    let killed = || rig.hsc.seen()[n..].contains(&"!ALL K".into());
+    assert!(eventually(killed).await);
+}
+
 /// The start of a move is a target like any other while the move runs.
 #[epics_base_rs::epics_test]
 async fn a_put_back_to_the_start_turns_a_move_back() {

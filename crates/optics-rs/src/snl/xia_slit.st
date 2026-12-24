@@ -232,7 +232,9 @@ PV(short,  v_BusyOff,     "{P}{HSC}v_BusyOff.PROC", NoMon);
 PV(short,  v_BusyOn,      "{P}{HSC}v_BusyOn.PROC",  NoMon);
 PV(short,  v_BusyDisable, "{P}{HSC}v_BusyDisable",  NoMon);
 
-PV(short,  stop,      "{P}{HSC}stop",   EvFlag);
+PV(short,  stop,      "{P}{HSC}stop",   Monitor);
+evflag stop_mon;
+syncQ stop to stop_mon 100;    /* also a stop that is released at once */
 PV(short,  locate,    "{P}{HSC}locate", Monitor);
 PV(short,  init,      "{P}{HSC}init",   Monitor);
 PV(short,  enable,    "{P}{HSC}enable", Monitor);
@@ -657,7 +659,8 @@ string  hsc_response;
     (PUT_SEEN(LOW,HIGH,CENTER,GAP)                          \
      || LOW##_at || HIGH##_at || CENTER##_at || GAP##_at)
 
-#define STOP_ASKED      (efTest(stop_mon) && stop)
+/* also set by a release and by our own putting back: idle looks */
+#define STOP_SEEN       efTest(stop_mon)
 
 #define FIRST(VAR)                                                            \
 {                                                                             \
@@ -689,7 +692,7 @@ string  hsc_response;
 ** another target. */
 #define TAKE_ALL(LOW,HIGH,CENTER,GAP)                                         \
 {                                                                             \
-    while (PUT_SEEN(LOW,HIGH,CENTER,GAP) && !STOP_ASKED)                      \
+    while (PUT_SEEN(LOW,HIGH,CENTER,GAP) && !STOP_SEEN)                      \
     {                                                                         \
         TAKE(LOW);                                                            \
         TAKE(HIGH);                                                           \
@@ -834,7 +837,7 @@ string  hsc_response;
     pos_bg = HIGH##_set;                                                    \
     center = CENTER##_set;                                                  \
     gap = GAP##_set;                                                        \
-    if (!STOP_ASKED)                                                        \
+    if (!STOP_SEEN)                                                        \
     {                                                                       \
         while (LOW##_at || HIGH##_at || CENTER##_at || GAP##_at)            \
         {                                                                   \
@@ -876,7 +879,7 @@ string  hsc_response;
 /* send pos_ag and pos_bg in raw (motor) coordinates, unless a stop came */
 #define SEND_MOVE(AXIS,ID,ORIGIN,LOW,HIGH,CENTER,GAP)   \
 {                                                       \
-    if (!STOP_ASKED)                                    \
+    if (!STOP_SEEN)                                    \
     {                                                   \
         pos_a = DIAL_TO_RAW(pos_ag, ORIGIN);            \
         pos_b = DIAL_TO_RAW(pos_bg, ORIGIN);            \
@@ -1079,6 +1082,7 @@ ss xiahsc {
       efClear (s_ainp_mon);	/* watch serial record process */
 
       PVPUT(stop, STOP_IDLE);	/* presume the motors are stopped */
+      while (pvGetQ(stop)) {}
 
       h_silent = v_silent = 0;
       DROP_ALL(l, r, h0, width);
@@ -1161,17 +1165,20 @@ ss xiahsc {
     /*
      * user can stop the motors
      */
-    when (STOP_ASKED) { 
-      /* back at once: only a change of stop is seen, and each counts */
-      efClear (stop_mon);
-      PVPUT(stop, STOP_IDLE);
-      /* nothing asked before the stop is sent after it */
-      VOID_ORDERS(h, l, r, h0, width);
-      VOID_ORDERS(v, b, t, v0, height);
-      WRITE_HSC (TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);
-      epicsThreadSleep(.1);
-      ainp_fifo_read = ainp_fifo_write = 0;	/* positions before the stop */
-      PVPUT(locate, 1);
+    when (STOP_SEEN) { 
+      count = 0;
+      while (pvGetQ(stop)) if (stop) ++count;
+      if (count) {
+        /* back at once: only a change of stop is seen, and each counts */
+        PVPUT(stop, STOP_IDLE);
+        /* nothing asked before the stop is sent after it */
+        VOID_ORDERS(h, l, r, h0, width);
+        VOID_ORDERS(v, b, t, v0, height);
+        WRITE_HSC (TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);
+        epicsThreadSleep(.1);
+        ainp_fifo_read = ainp_fifo_write = 0;	/* positions before the stop */
+        PVPUT(locate, 1);
+      }
     } state idle
 
     /*

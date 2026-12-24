@@ -322,6 +322,12 @@ impl RequestCell {
         was_queued
     }
 
+    /// Whether a request of the cell waits for its turn: not one that calls
+    /// back.
+    pub fn is_queued(&self) -> bool {
+        self.lock().state.is_queued()
+    }
+
     /// Give back all the cell has on the port, as its drop does: a request
     /// still queued, and every block, which
     /// [`Self::unblock_process_callback`] refuses to end while a request is

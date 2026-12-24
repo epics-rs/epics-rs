@@ -378,6 +378,13 @@ impl Inner {
         (state.run == run).then(|| f(&mut state))
     }
 
+    /// The wait that a request of `run` calls back for, and how it stands. A
+    /// wait whose own request is still queued gets no other's callback.
+    fn asked(&self, run: u64) -> Option<(IoAction, u64, Wait)> {
+        let asked = self.current(run, |state| (state.io_action, state.waits, state.wait))?;
+        (!self.cell().is_queued()).then_some(asked)
+    }
+
     /// `f` on the state until the `wait`th wait has its answer.
     fn waiting<R>(&self, wait: u64, f: impl FnOnce(&mut State) -> R) -> Option<R> {
         let mut state = self.state.lock();
@@ -1914,9 +1921,7 @@ impl Inner {
 
     /// `handleRequest()`: the `pasynUser`'s `processUser`.
     fn handle_request(self: &Arc<Self>, run: u64, port: &mut dyn PortCalls) {
-        let Some((io_action, wait, stands)) =
-            self.current(run, |state| (state.io_action, state.waits, state.wait))
-        else {
+        let Some((io_action, wait, stands)) = self.asked(run) else {
             return;
         };
         if (stands == Wait::Closed || io_action.is_read()) && self.heard() {
@@ -1957,11 +1962,11 @@ impl Inner {
 
     /// A request whose turn came while the record still had input to take, for
     /// the `wait`th wait: at the head of its queue again, if the input leaves
-    /// the run in that wait.
+    /// the run in that wait and the wait's own request is not queued.
     fn read_on(self: &Arc<Self>, wait: u64) {
         let Some((io_action, reply_timeout_ms)) = self
             .waiting(wait, |state| (state.io_action, state.reply_timeout_ms))
-            .filter(|(io_action, _)| io_action.is_read())
+            .filter(|(io_action, _)| io_action.is_read() && !self.cell().is_queued())
         else {
             return;
         };
@@ -1999,9 +2004,7 @@ impl Inner {
 
     /// `handleTimeout()`: the `pasynUser`'s `timeoutUser`.
     fn handle_timeout(self: &Arc<Self>, run: u64) {
-        let Some((io_action, wait, stands)) =
-            self.current(run, |state| (state.io_action, state.waits, state.wait))
-        else {
+        let Some((io_action, wait, stands)) = self.asked(run) else {
             return;
         };
         debug!(format!(
@@ -2290,6 +2293,14 @@ pub fn iocsh_commands() -> Vec<epics_base_rs::server::iocsh::registry::CommandDe
 mod tests {
     use std::sync::mpsc;
 
+    use asyn_rs::error::AsynResult;
+    use asyn_rs::interfaces::InterfaceMask;
+    use asyn_rs::interpose::OctetReadResult;
+    use asyn_rs::manager::{PortManager, claim_port_driver};
+    use asyn_rs::port::{PortDriver, PortDriverBase, PortFlags};
+    use asyn_rs::request::RequestResult;
+    use epics_base_rs::server::database::PvDatabase;
+
     use super::*;
 
     /// A record that hears only its events.
@@ -2451,5 +2462,149 @@ mod tests {
         let running = early.or_else(|_| returned.recv_timeout(budget)).unwrap();
         canceller.join().unwrap();
         assert!(!running, "cancel_timer returned while the expiry still ran");
+    }
+
+    struct Replies(PortDriverBase);
+
+    impl PortDriver for Replies {
+        fn base(&self) -> &PortDriverBase {
+            &self.0
+        }
+        fn base_mut(&mut self) -> &mut PortDriverBase {
+            &mut self.0
+        }
+        fn read_octet(&mut self, _: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
+            buf[0] = b'7';
+            OctetReadResult::ok(1, EomReason::END)
+        }
+    }
+
+    /// Keeps its port until let go.
+    struct Keeps(Mutex<mpsc::Receiver<()>>);
+
+    impl CellBody for Keeps {
+        fn process(&self, _: &mut dyn PortCalls) {
+            let _ = self.0.lock().recv();
+        }
+        fn unrun(&self, _: Unrun) {}
+        fn done(self: Arc<Self>) {}
+    }
+
+    struct NotItsTurn;
+
+    impl PortCalls for NotItsTurn {
+        fn call(&mut self, op: &mut RequestOp, _: AsynUser) -> AsynResult<RequestResult> {
+            panic!("{op:?} for another request's wait")
+        }
+    }
+
+    /// A record that hears how its reads end, and what waits for it to take
+    /// its input when the test says so.
+    struct Reads {
+        ends: Mutex<mpsc::Sender<StreamIoStatus>>,
+        behind: Mutex<Vec<DriverCallback>>,
+    }
+
+    impl Client for Reads {
+        fn driver_callback(&self, callback: DriverCallback) {
+            self.behind.lock().push(callback);
+        }
+        fn in_entry(&self) -> bool {
+            false
+        }
+        fn read_callback(&self, status: StreamIoStatus, _: ReadInput<'_>) -> isize {
+            let _ = self.ends.lock().send(status);
+            0
+        }
+        fn lock_callback(&self, _: StreamIoStatus) {}
+        fn interrupt_accept(&self) -> bool {
+            true
+        }
+        fn get_in_terminator(&self) -> Option<Vec<u8>> {
+            None
+        }
+        fn get_out_terminator(&self) -> Option<Vec<u8>> {
+            None
+        }
+        fn name(&self) -> String {
+            "rec".into()
+        }
+    }
+
+    /// A read waits in the queue of `port` while `other` is called back for
+    /// an older request: the read's own answer ends its wait.
+    fn beside_a_queued_read(port: &'static str, other: impl FnOnce(&Arc<Inner>)) {
+        let interfaces = InterfaceMask::OCTET_TRANSPORT;
+        let flags = PortFlags {
+            can_block: true,
+            ..PortFlags::default()
+        };
+        let base = PortDriverBase::new(port, 1, flags, interfaces, InterfaceMask::OCTET);
+        let manager = PortManager::new();
+        let db = PvDatabase::new();
+        let gate = db.scan_control().interrupt_gate();
+        manager
+            .register_port(claim_port_driver(port).unwrap(), Replies(base), gate)
+            .unwrap();
+        let handle = manager.find_port_handle(port).unwrap();
+        for addr in [-1, 0] {
+            handle
+                .submit_blocking(RequestOp::Connect, AsynUser::new(0).with_addr(addr))
+                .unwrap();
+        }
+        let (go, gate) = mpsc::channel();
+        let keeps = handle.new_cell(Arc::new(Keeps(Mutex::new(gate))));
+        let first = AsynUser::new(0).with_priority(QueuePriority::High);
+        handle.queue_request(&keeps, &first).unwrap();
+
+        let (ends, ended) = mpsc::channel();
+        let reads = Arc::new(Reads {
+            ends: Mutex::new(ends),
+            behind: Mutex::default(),
+        });
+        let client: Arc<dyn Client> = reads.clone();
+        let inner = Arc::new_cyclic(|me| {
+            Inner::new(me, Arc::downgrade(&client), "rec".into(), port.into())
+        });
+        assert!(inner.connect_to_bus(port, 0));
+        assert!(inner.read_request(1_000_000, 1_000, 0, false));
+        other(&inner);
+        let next = || reads.behind.lock().pop();
+        while let Some(mut callback) = next() {
+            while callback.run() {}
+        }
+        go.send(()).unwrap();
+        // refused, but behind the read
+        let last = AsynUser::new(0).with_priority(QueuePriority::Low);
+        let _ = handle.submit_blocking(RequestOp::GetInputEos, last);
+        let ends: Vec<_> = ended.try_iter().collect();
+        assert_eq!(ends, [StreamIoStatus::StreamIoEnd]);
+    }
+
+    #[test]
+    fn an_older_requests_timeout_ends_no_queued_read() {
+        beside_a_queued_read("OLDER_TIMEOUT", |inner| {
+            let run = inner.state.lock().run;
+            inner.handle_timeout(run);
+        });
+    }
+
+    #[test]
+    fn an_older_requests_turn_is_not_the_queued_reads() {
+        beside_a_queued_read("OLDER_TURN", |inner| {
+            let (run, _landing) = {
+                let state = inner.state.lock();
+                (state.run, state.landing.clone())
+            };
+            inner.handle_request(run, &mut NotItsTurn);
+        });
+    }
+
+    #[test]
+    fn a_read_queued_already_is_not_asked_for_again() {
+        beside_a_queued_read("QUEUED_ALREADY", |inner| {
+            let wait = inner.state.lock().waits;
+            inner.read_on(wait);
+        });
     }
 }

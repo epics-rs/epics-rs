@@ -504,11 +504,14 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
                     bus::Client::name(&*me),
                     b": Input lost, too much came while the record was locked\n"
                 ));
+                let core = me.lock();
                 bus::Client::read_callback(
                     &*me,
                     StreamIoStatus::StreamIoFault,
                     ReadInput::Bytes(&[]),
                 );
+                // the end of an `@init` run or of a handler leaves it there
+                core.drop_input();
             }
             false
         })

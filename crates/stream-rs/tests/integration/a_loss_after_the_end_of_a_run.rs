@@ -123,5 +123,7 @@ fn after_the_init_handler() {
             });
         });
         ioc.until("REC.SEVR", "3").await;
+        takes(&ioc, "8").await;
+        takes(&ioc, "9").await;
     });
 }

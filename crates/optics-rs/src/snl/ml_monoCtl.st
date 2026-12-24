@@ -1125,7 +1125,6 @@ state move_ml_mono {
 
 	when (autoMode || putVals || useSetMode) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:move_ml_mono:auto|put\n");
-		TAKE_PUT;
 		thSpeedCmd = newThSpeed;
 		th2SpeedCmd = newTh2Speed;
 		zSpeedCmd = newZSpeed;
@@ -1147,6 +1146,7 @@ state move_ml_mono {
 		if (ccMode == MODE_NORMAL) {
 			DRIVE(LS_Z, zMotCmd, zMotDesired, zMotCmdMon, zMotWas, pvPut(zMotCmd));
 		}
+		TAKE_PUT;
 		if (!refused && MOTORS_LOST) {
 			REFUSE("A motor refused the move");
 		}

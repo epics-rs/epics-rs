@@ -174,8 +174,9 @@ double	own;
 #define OPEN(VAR)	TAKE(VAR); DONE = 0
 #define ASK_AGAIN	REQUESTS; if (!asked) asked = ASKED_AGAIN
 
-/* Put is for what is shown when the drive begins. What is typed or put after
- * that waits: a request for its own Put, and a Put for the next drive. */
+/* Put is for what is shown when the drive begins: what is typed after that
+ * waits for a Put of its own. It is cleared behind the motors' puts, for a
+ * client that waits for that and then looks at the motors. */
 #define TAKE_PUT	putVals = 0; pvPut(putVals)
 
 /* The motor did not end where it was sent, and was not left there either. */

@@ -1561,6 +1561,8 @@ impl Scene {
         self.request(&r, 10.5).await;
         drop(go);
         self.under_way(&r).await;
+        r.until("the first Put taken", |r| r.f(r.prog.put) == 0.0)
+            .await;
         if !put_in_the_move {
             r.until("the move over", |r| {
                 (self.at(r) - 11.0).abs() < 1e-3 && seq_idle_state(r.tid) == Some("waitForCmnd")
@@ -1574,6 +1576,41 @@ impl Scene {
             .await;
         r.rests().await;
         self.there(&r, 10.5);
+    }
+
+    /// A script waits for Put to go back to 0, and then looks at the motors.
+    async fn put_goes_back_behind_the_motors(self) {
+        let put1 = self.prog.put.trim_end_matches("BO");
+        let sent = |i: usize| format!("M:sent{i}");
+        let motors = self.prog.motors;
+        let mut records = format!(
+            "record(bo, \"{put1}1\") {{ field(FLNK, \"{}\") }}\n",
+            sent(0)
+        );
+        for (i, m) in motors.iter().enumerate() {
+            let (this, next) = (sent(i), sent(i + 1));
+            records += &format!(
+                "record(calc, \"{this}\") {{ field(INPA, \"{m}.VAL\") field(CALC, \"A\") field(FLNK, \"{next}\") }}\n"
+            );
+        }
+        records += &format!("record(calc, \"{}\") {{ }}\n", sent(motors.len()));
+        let r = local(self.prog, &self.axes, &records).await;
+        r.ready(0.0).await;
+        let shown = || motors.iter().enumerate().map(|(i, _)| r.f(&sent(i)));
+        let sent_to = || motors.iter().map(|m| r.f(&format!("{m}.VAL")));
+        let was: Vec<f64> = sent_to().collect();
+        self.request(&r, 11.0).await;
+        r.put(self.prog.put, 1.0).await;
+        r.until("11 degrees", |r| (self.at(r) - 11.0).abs() < 1e-3)
+            .await;
+        r.rests().await;
+        assert!(sent_to().ne(was), "{}", r.shown());
+        assert!(
+            shown().eq(sent_to()),
+            "{:?}; {}",
+            shown().collect::<Vec<_>>(),
+            r.shown()
+        );
     }
 
     /// A new lattice typed in a move is taken after it, as at rest.
@@ -2456,6 +2493,7 @@ cases! {
     kohzu_a_request_in_a_move: kohzu().free().a_request_in_a_move();
     kohzu_a_request_after_a_lattice_change: kohzu().free().a_request_after_a_lattice_change();
     kohzu_a_request_in_a_manual_move: kohzu().free().a_request_in_a_manual_move();
+    kohzu_put_goes_back_behind_the_motors: kohzu().free().put_goes_back_behind_the_motors();
     kohzu_an_energy_after_put: kohzu().free().an_energy_after_put("M:KohzuThetaSetAO", false);
     kohzu_an_energy_after_put_and_its_own_put: kohzu().free().an_energy_after_put("M:KohzuThetaSetAO", true);
     kohzu_a_lattice_change_in_a_move: kohzu().free().a_lattice_change_in_a_move();
@@ -2483,6 +2521,7 @@ cases! {
     kohzu_soft_a_request_in_a_move: kohzu_soft().free().a_request_in_a_move();
     kohzu_soft_a_request_after_a_lattice_change: kohzu_soft().free().a_request_after_a_lattice_change();
     kohzu_soft_a_request_in_a_manual_move: kohzu_soft().free().a_request_in_a_manual_move();
+    kohzu_soft_put_goes_back_behind_the_motors: kohzu_soft().free().put_goes_back_behind_the_motors();
     kohzu_soft_an_energy_after_put: kohzu_soft().free().an_energy_after_put("M:m:ThetaSet", false);
     kohzu_soft_an_energy_after_put_and_its_own_put: kohzu_soft().free().an_energy_after_put("M:m:ThetaSet", true);
     kohzu_soft_a_lattice_change_in_a_move: kohzu_soft().free().a_lattice_change_in_a_move();
@@ -2513,6 +2552,7 @@ cases! {
     ml_mono_a_request_in_a_move: ml_mono().free().a_request_in_a_move();
     ml_mono_a_request_after_a_lattice_change: ml_mono().free().a_request_after_a_lattice_change();
     ml_mono_a_request_in_a_manual_move: ml_mono().free().a_request_in_a_manual_move();
+    ml_mono_put_goes_back_behind_the_motors: ml_mono().free().put_goes_back_behind_the_motors();
     ml_mono_an_energy_after_put: ml_mono().free().an_energy_after_put("M:ml_monoThetaSet", false);
     ml_mono_an_energy_after_put_and_its_own_put: ml_mono().free().an_energy_after_put("M:ml_monoThetaSet", true);
     ml_mono_a_lattice_change_in_a_move: ml_mono().free().a_lattice_change_in_a_move();
@@ -2546,6 +2586,7 @@ cases! {
     hr_a_request_in_a_move: hr().free().a_request_in_a_move();
     hr_a_request_after_a_lattice_change: hr().free().a_request_after_a_lattice_change();
     hr_a_request_in_a_manual_move: hr().free().a_request_in_a_manual_move();
+    hr_put_goes_back_behind_the_motors: hr().free().put_goes_back_behind_the_motors();
     hr_an_energy_after_put: hr().free().an_energy_after_put("M:HR1_phi1SetAO", false);
     hr_an_energy_after_put_and_its_own_put: hr().free().an_energy_after_put("M:HR1_phi1SetAO", true);
     hr_a_lattice_change_in_a_move: hr().free().a_lattice_change_in_a_move();

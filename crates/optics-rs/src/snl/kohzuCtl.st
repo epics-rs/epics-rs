@@ -1229,7 +1229,6 @@ state moveKohzu {
 
 	when (autoMode || putVals || useSetMode) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:moveKohzu:auto|put\n");
-		TAKE_PUT;
 		speedsSet = speedControl;
 		if (speedsSet) {
 			thSpeedCmd = newThSpeed;
@@ -1260,6 +1259,7 @@ state moveKohzu {
 		if (ccMode == 0 || ccMode == 3) {
 			DRIVE(LS_Z, zMotCmd, zMotDesired, zMotCmdMon, zMotWas, pvPut(zMotCmd));
 		}
+		TAKE_PUT;
 		if (!refused && MOTORS_LOST) {
 			REFUSE("A motor refused the move");
 		}

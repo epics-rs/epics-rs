@@ -1429,7 +1429,6 @@ ss hr_Ctl
 
 		when (autoMode || putVals) {
 			if (hrCtlDebug) %%printf("hrCtl:moveHR: putting to motors\n");
-			TAKE_PUT;
 			MOVE_BEGINS;
 			if (opMode != 0) {
 				WITHIN(phi2MotDesired, phi2MotHiLim, phi2MotLoLim, "Phi 2 will exceed soft limits");
@@ -1439,6 +1438,7 @@ ss hr_Ctl
 				DRIVE(LS_PHI2, phi2MotCmd, phi2MotDesired, phi2MotCmdMon, phi2MotWas, PUT_PHI(phi2MotCmd, phi2Rests));
 			}
 			DRIVE(LS_PHI1, phi1MotCmd, phi1MotDesired, phi1MotCmdMon, phi1MotWas, PUT_PHI(phi1MotCmd, phi1Rests));
+			TAKE_PUT;
 			if (refused) {
 				RECALL(LS_PHI1, phi1MotStop);
 				RECALL(LS_PHI2, phi2MotStop);

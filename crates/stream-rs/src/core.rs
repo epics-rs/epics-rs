@@ -353,6 +353,8 @@ enum MatchCaller {
     /// terminator.
     Read {
         status: StreamIoStatus,
+        /// What it was as the input came.
+        arrived: StreamIoStatus,
         line: usize,
         command_start: usize,
     },
@@ -789,8 +791,9 @@ pub struct StreamCore<H: StreamCoreHooks> {
     previous_result: Cell<ProtocolResult>,
     number_of_errors: Cell<u32>,
     last_error_time: Cell<i64>,
-    last_input_status: Cell<StreamIoStatus>,
-    unparsed_input: Cell<bool>,
+    /// The status the input in `input_buffer` came with that waits for an
+    /// `in`, if there is any.
+    unparsed_input: Cell<Option<StreamIoStatus>>,
     pub output_line: RefCell<StreamBuffer>,
     pub input_buffer: RefCell<StreamBuffer>,
     pub input_line: RefCell<StreamBuffer>,
@@ -853,8 +856,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             previous_result: Cell::new(ProtocolResult::Success),
             number_of_errors: Cell::new(0),
             last_error_time: Cell::new(0),
-            last_input_status: Cell::new(StreamIoStatus::StreamIoSuccess),
-            unparsed_input: Cell::new(false),
+            unparsed_input: Cell::new(None),
             output_line: RefCell::new(StreamBuffer::new()),
             input_buffer: RefCell::new(StreamBuffer::new()),
             input_line: RefCell::new(StreamBuffer::new()),
@@ -1493,8 +1495,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                         self.set_flags(ABORTED);
                     }
                     // get rid of all the rubbish whe might have collected
-                    self.unparsed_input.set(false);
-                    self.input_buffer.borrow_mut().clear();
+                    self.drop_input();
                     None
                 }
             };
@@ -1596,8 +1597,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// `evalOut`
     fn eval_out(&self) -> bool {
         // flush all unread input
-        self.unparsed_input.set(false);
-        self.input_buffer.borrow_mut().clear();
+        self.drop_input();
         self.input_line.borrow_mut().clear();
         if !self.format_output() {
             self.finish_protocol(ProtocolResult::FormatError);
@@ -1994,18 +1994,30 @@ impl<H: StreamCoreHooks> StreamCore<H> {
 
     // Handle 'in' command
 
+    /// What is in the input buffer waits for an `in`; it came with `status`.
+    fn keep_input(&self, status: StreamIoStatus) {
+        let kept = self.input_buffer.borrow().is_set();
+        self.unparsed_input.set(kept.then_some(status));
+    }
+
+    /// No `in` gets what is in the input buffer.
+    fn drop_input(&self) {
+        self.input_buffer.borrow_mut().clear();
+        self.unparsed_input.set(None);
+    }
+
     /// `evalIn`
     fn eval_in(&self) -> bool {
         self.set_flags(ACCEPT_INPUT);
         let mut expected_input = self.max_input.get() as isize;
-        while self.unparsed_input.get() {
+        while let Some(status) = self.unparsed_input.get() {
             // handle early input
             debug!(
                 format!("StreamCore::evalIn({}): early input: ", self.name()),
                 self.input_buffer.borrow().expand(),
                 b"\n"
             );
-            match self.take_input(self.last_input_status.get(), ReadInput::Bytes(&[])) {
+            match self.take_input(status, ReadInput::Bytes(&[])) {
                 Taken::Done => return true,
                 Taken::More(size) => {
                     // -1: don't know how much
@@ -2059,14 +2071,10 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         use StreamIoStatus::*;
         let size = input.size();
         let input = input.bytes();
+        let arrived = status;
         let mut status = status;
         if self.has(ABORTED) {
             return Taken::Done;
-        }
-        if status != StreamIoNoReply || !self.has(ASYNC_MODE) {
-            // a poll without input restarts `in`, and what is kept from
-            // before it came with its own
-            self.last_input_status.set(status);
         }
 
         debug!(
@@ -2122,7 +2130,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                         b"\"\n"
                     ));
                 }
-                self.input_buffer.borrow_mut().clear();
+                self.drop_input();
                 self.finish_protocol(ProtocolResult::ReplyTimeout);
                 return Taken::Done;
             }
@@ -2166,9 +2174,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         if self.active_command.get() != IN {
             // early input, stop here and wait for in command
             // -- Should we limit size of inputBuffer? --
-            if self.input_buffer.borrow().is_set() {
-                self.unparsed_input.set(true);
-            }
+            self.keep_input(arrived);
             return Taken::Done;
         }
 
@@ -2186,7 +2192,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 // performance issue for long inputs that come in chunks:
                 // do not parse old chunks again or performance decreases to O(n^2)
                 // but make sure to get all terminators in multi-line input
-                let start = if self.unparsed_input.get() {
+                let start = if self.unparsed_input.get().is_some() {
                     // multi-line input sets 'unparsedInput' and removes the line
                     // remaining unparsed lines are left at start of inputBuffer
                     0
@@ -2264,8 +2270,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                     "StreamCore::readCallback({}) async timeout: just restart\n",
                     self.name()
                 ));
-                self.unparsed_input.set(false);
-                self.input_buffer.borrow_mut().clear();
+                self.drop_input();
                 self.command_index.set(command_start);
                 return Taken::Restart;
             } else if self.check_should_print(ProtocolResult::ReadTimeout) {
@@ -2294,6 +2299,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         );
         let caller = MatchCaller::Read {
             status,
+            arrived,
             line: end as usize + termlen,
             command_start,
         };
@@ -2308,9 +2314,14 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         match caller {
             MatchCaller::Read {
                 status,
+                arrived,
                 line,
                 command_start,
-            } => self.read_done(status, line, command_start, matches),
+            } => {
+                self.input_buffer.borrow_mut().remove_front(line);
+                self.keep_input(arrived);
+                self.read_done(status, command_start, matches)
+            }
             MatchCaller::Reparse => {
                 self.reparse_done(matches);
                 Taken::Done
@@ -2318,17 +2329,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         }
     }
 
-    /// readCallback after matchInput: `line` bytes of the input were the
-    /// line, with its terminator.
-    fn read_done(
-        &self,
-        status: StreamIoStatus,
-        line: usize,
-        command_start: usize,
-        matches: bool,
-    ) -> Taken {
+    /// readCallback after matchInput, the line taken off the input.
+    fn read_done(&self, status: StreamIoStatus, command_start: usize, matches: bool) -> Taken {
         use StreamIoStatus::*;
-        self.input_buffer.borrow_mut().remove_front(line);
         if self.input_buffer.borrow().is_set() {
             debug!(
                 format!(
@@ -2338,9 +2341,6 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 self.input_buffer.borrow().expand(),
                 b"\"\n"
             );
-            self.unparsed_input.set(true);
-        } else {
-            self.unparsed_input.set(false);
         }
         if !matches {
             if status == StreamIoTimeout {

@@ -1350,8 +1350,9 @@ fn a_read_behind_two_pieces_of_its_input() {
     });
 }
 
-/// Without a reply behind early input, `@replytimeout`'s own `in` ends as the
-/// one before it, without a read: C's evalIn goes by lastInputStatus.
+/// Without a reply behind early input, `@replytimeout`'s own `in` asks the
+/// port: C forgets the input but not that there was some, and goes by the
+/// timeout of the `in` before.
 #[test]
 fn no_reply_behind_a_piece_of_an_input() {
     if crate::common::ran_in_own_process() {
@@ -1369,8 +1370,8 @@ fn no_reply_behind_a_piece_of_an_input() {
         });
         ioc.until("N", "2").await;
         Ioc::port_idle(&ioc.port);
-        // the input, the end of its drain, the read for `B`
-        assert_eq!(ioc.reads.load(Ordering::Relaxed) - before, 3);
+        // the input, the end of its drain, the reads for `B` and `%d`
+        assert_eq!(ioc.reads.load(Ordering::Relaxed) - before, 4);
     });
 }
 
@@ -1403,4 +1404,62 @@ fn an_output_behind_an_empty_input() {
     if !crate::common::ran_in_own_process() {
         an_output_behind_input(b"PX\n|", "7");
     }
+}
+
+/// `REC` after a run that a read timeout ended behind `x`, the first piece of
+/// its second line.
+async fn after_a_piece() -> Ioc {
+    let (ioc, go) = hearing("in \"A\"; in \"%d\";", b"PA\nx").await;
+    ioc.put("REC", "PROC", "1");
+    ioc.in_a_read();
+    go.send(()).unwrap();
+    ioc.until("N", "2").await;
+    Ioc::port_idle(&ioc.port);
+    assert_ne!(ioc.get("REC.SEVR"), NO_ALARM);
+    ioc
+}
+
+fn write_pieces(ioc: &Ioc, pieces: &[u8]) {
+    let write = RequestOp::OctetWrite {
+        data: pieces.to_vec(),
+    };
+    ioc.port.submit_blocking(write, AsynUser::new(0)).unwrap();
+}
+
+#[test]
+fn a_piece_left_by_a_timeout_is_not_a_later_runs_input() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = after_a_piece().await;
+        for i in 3..7 {
+            write_pieces(&ioc, b"PA\n|7\n");
+            ioc.put("REC", "PROC", "1");
+            ioc.until("N", &i.to_string()).await;
+        }
+        assert_eq!(ioc.get("REC"), "7");
+    });
+}
+
+#[test]
+fn a_piece_left_by_a_timeout_does_not_hang_a_put_of_scan() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = after_a_piece().await;
+        let (done, back) = channel();
+        let db = ioc.db.clone();
+        std::thread::spawn(move || {
+            let value = EpicsValue::String("I/O Intr".into());
+            let hold = db.lock_for_put("REC", "SCAN", &value);
+            db.put_pv_already_locked(hold, value).unwrap();
+            let _ = done.send(());
+        });
+        back.recv_timeout(Duration::from_secs(5))
+            .expect("caput SCAN hangs");
+        ioc.driver(|port| port.interrupts().notify(octet("A\n8\n")));
+        ioc.until("REC", "8").await;
+    });
 }

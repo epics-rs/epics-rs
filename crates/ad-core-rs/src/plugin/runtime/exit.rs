@@ -9,6 +9,7 @@
 
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, LazyLock, Weak};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use epics_libcom_rs::runtime::exit::{CALL_LIMIT, at_exit};
@@ -37,6 +38,20 @@ struct Plugin {
     input: WeakNDArraySender,
     wiring: Weak<WiringRegistry>,
     writes_files: bool,
+}
+
+impl Plugin {
+    /// Whether it cannot end before this thread returns: its data loop's, one
+    /// of its callback threads, or its port's while that closes its file. They
+    /// are told by their names.
+    fn waits_for_this_thread(&self) -> bool {
+        let port = &*self.port;
+        thread::current().name().is_some_and(|name| {
+            name == port && FILES.on_this_thread()
+                || name.strip_prefix("plugin-data-") == Some(port)
+                || (name.strip_prefix(port)).is_some_and(|rest| rest.starts_with("_Plugin_"))
+        })
+    }
 }
 
 /// How far the exit has come with a plugin.
@@ -116,6 +131,11 @@ fn end_plugins(drain: Duration, close: Duration) {
     let plugins = std::mem::take(&mut *PLUGINS.lock());
     let plugins = that_reach_a_file(plugins);
     let mut stages = vec![Stage::Waiting; plugins.len()];
+    // One that calls the exit itself is left as it is.
+    let calls = plugins.iter().position(Plugin::waits_for_this_thread);
+    if let Some(calls) = calls {
+        stages[calls] = Stage::Over;
+    }
     let (exit, over) = channel();
     let end = |plugin: usize, stages: &mut [Stage]| {
         stages[plugin] = Stage::Ending;
@@ -144,7 +164,7 @@ fn end_plugins(drain: Duration, close: Duration) {
             .map(|(plugin, _)| plugin)
             .collect();
         if at_work.is_empty() {
-            return;
+            break;
         }
         let writes_files = at_work.iter().any(|plugin| plugin.writes_files);
         let now = Instant::now();
@@ -174,8 +194,8 @@ fn end_plugins(drain: Duration, close: Duration) {
         }
     }
     let after = begun.elapsed().as_secs();
-    for (plugin, stage) in plugins.iter().zip(stages) {
-        if stage == Stage::Over {
+    for (nr, (plugin, stage)) in plugins.iter().zip(stages).enumerate() {
+        if stage == Stage::Over && calls != Some(nr) {
             continue;
         }
         let (work, loss) = if plugin.writes_files {
@@ -279,13 +299,12 @@ fn above(plugin: usize, stages: &[Stage], feeds: &[Feed]) -> Vec<bool> {
 mod tests {
     use std::path::Path;
     use std::sync::{Arc, mpsc};
-    use std::thread;
 
     use asyn_rs::interfaces::InterfaceMask;
     use asyn_rs::port::{PortDriverBase, PortFlags};
     use asyn_rs::request::RequestOp;
     use asyn_rs::user::AsynUser;
-    use epics_libcom_rs::runtime::exit::call_at_exits;
+    use epics_libcom_rs::runtime::exit::{call_at_exits, exit};
     use fact_budget::FACT_BUDGET;
     use parking_lot::{Condvar, Mutex, MutexGuard};
 
@@ -315,6 +334,8 @@ mod tests {
         /// The write of a frame of this id or a later one waits.
         stuck_from: Option<i32>,
         waiting: bool,
+        /// A close ends the process with status 3.
+        close_exits: bool,
     }
 
     impl Disk {
@@ -394,6 +415,9 @@ mod tests {
         }
 
         fn close_file(&mut self) -> ADResult<()> {
+            if self.disk.state.lock().close_exits {
+                exit(3);
+            }
             self.disk.log("close");
             Ok(())
         }
@@ -779,6 +803,60 @@ mod tests {
             s.done == ["open", "1", "close"]
         });
         assert_eq!(stuck.done(), ["open"]);
+    }
+
+    /// `close` ends the process from the plugin's own close: it is named and
+    /// not waited for, and the file of another plugin takes its frames.
+    fn ends_the_process_from_its_close(port: &str, mode: i32, close: fn(&Plugin)) {
+        if !own_process::is_child() {
+            let begun = Instant::now();
+            let output = own_process::Child::of_this_test().output();
+            let [stdout, stderr] =
+                [output.stdout, output.stderr].map(|out| String::from_utf8(out).unwrap());
+            assert_eq!(output.status.code(), Some(3), "{stderr}");
+            assert!(
+                stderr.contains(&format!("{port}: still at work on its file 0 s after")),
+                "{stderr}"
+            );
+            let frames = ["open", "1", "2", "3", "4", "close"];
+            assert!(stdout.contains(&format!("{frames:?}")), "{stdout}{stderr}");
+            assert!(begun.elapsed() < DRAIN_LIMIT, "{stderr}");
+            return;
+        }
+        let (disk, other) = (Arc::<Disk>::default(), Disk::stuck());
+        let written = Arc::clone(&other);
+        at_exit("the other file", move || println!("{:?}", written.done()));
+        let queued = Arc::clone(&other);
+        let _other = Plugin::stream_stuck_on_its_first_frame("END_OTHER", &other);
+        let plugin = Plugin::new(port, &disk, mode == STREAM, mode);
+        disk.state.lock().close_exits = true;
+        at_exit("frees the other file", move || queued.free());
+        close(&plugin);
+        loop {
+            thread::park();
+        }
+    }
+
+    #[test]
+    fn a_close_on_the_data_loop_may_end_the_process() {
+        ends_the_process_from_its_close("END_LOOP", SINGLE, |plugin| {
+            let auto_save = plugin.handle.ndarray_params.auto_save;
+            plugin.put(auto_save, 1).unwrap();
+            plugin.settle();
+            plugin.publish(1);
+        });
+    }
+
+    #[test]
+    fn a_close_on_the_port_s_thread_may_end_the_process() {
+        ends_the_process_from_its_close("END_PORT", STREAM, |plugin| {
+            let capture = plugin.handle.ndarray_params.capture;
+            plugin.put(capture, 1).unwrap();
+            plugin.settle();
+            plugin.publish(1);
+            plugin.settle();
+            let _ = plugin.put(capture, 0);
+        });
     }
 
     #[test]

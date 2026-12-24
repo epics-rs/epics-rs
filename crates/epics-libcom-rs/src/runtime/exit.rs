@@ -94,6 +94,16 @@ struct Closes {
     on: ThreadId,
     /// [`Exits::begun`] when it began.
     nr: u64,
+    /// That thread ends the process, or waits for its end: it closes this no
+    /// further.
+    left: bool,
+}
+
+impl Closes {
+    /// Whether this thread can wait for it.
+    fn elsewhere(&self) -> bool {
+        !self.left && self.on != thread::current().id()
+    }
 }
 
 /// How far the way out is, and when it began.
@@ -129,13 +139,21 @@ impl Exits {
             return true;
         };
         let this = thread::current().id();
-        by == this || (self.closing.iter()).any(|c| c.on == this || c.nr < nr)
+        by == this || (self.closing.iter()).any(|c| c.on == this || !c.left && c.nr < nr)
     }
 
     /// Whether one of the first `nr` to begin still closes on another thread.
     fn closes_elsewhere(&self, nr: u64) -> bool {
+        self.closing.iter().any(|c| c.elsewhere() && c.nr < nr)
+    }
+
+    /// This thread does not return to what it closes.
+    fn leave_closings(&mut self) {
         let this = thread::current().id();
-        self.closing.iter().any(|c| c.on != this && c.nr < nr)
+        for closes in self.closing.iter_mut().filter(|c| c.on == this) {
+            closes.left = true;
+        }
+        RAN.notify_all();
     }
 }
 
@@ -265,6 +283,7 @@ impl Closer {
             what: what.clone(),
             on: thread::current().id(),
             nr: exits.begun,
+            left: false,
         };
         exits.begun += 1;
         exits.closing.push(closes);
@@ -279,22 +298,37 @@ impl Closer {
         }
     }
 
+    /// Whether it closes something on another thread, which this one can wait
+    /// for.
     pub fn under_way(&self) -> bool {
         exits()
             .closing
             .iter()
-            .any(|c| Arc::ptr_eq(&c.closer, &self.0))
+            .any(|c| c.elsewhere() && self.owns(c))
     }
 
-    /// Name what it closes, for one who waits for that; false if nothing.
+    /// Name that, for one who waits for it; false if nothing.
     pub fn say(&self) -> bool {
-        say_closing(|c| Arc::ptr_eq(&c.closer, &self.0))
+        say_closing(|c| self.owns(c))
+    }
+
+    /// Whether it closes something on this thread, which called the exit from
+    /// there: that ends no sooner than the wait for it.
+    pub fn on_this_thread(&self) -> bool {
+        let this = thread::current().id();
+        exits().closing.iter().any(|c| c.on == this && self.owns(c))
+    }
+
+    fn owns(&self, c: &Closes) -> bool {
+        Arc::ptr_eq(&c.closer, &self.0)
     }
 }
 
+/// Name what closes on other threads.
 fn say_closing(which: impl Fn(&Closes) -> bool) -> bool {
     let exits = exits();
-    let closing: Vec<_> = (exits.closing.iter().filter(|c| which(c)))
+    let closing: Vec<_> = (exits.closing.iter())
+        .filter(|c| c.elsewhere() && which(c))
         .map(|c| c.what.clone())
         .collect();
     drop(exits);
@@ -333,6 +367,7 @@ pub struct EndWait {
     closer: Option<Closer>,
     /// Its own [`CALL_LIMIT`] runs from here.
     own: Option<Instant>,
+    itself: bool,
     /// Not passed by before this.
     least: Instant,
     say_at: Instant,
@@ -346,6 +381,7 @@ impl EndWait {
             what: what.into(),
             closer: None,
             own: None,
+            itself: false,
             least,
             say_at: least,
         }
@@ -360,20 +396,29 @@ impl EndWait {
         }
     }
 
+    /// Passed by at the first look if `itself`: this thread is the one waited
+    /// for. What its [`Closer`] closes on this thread is known without it.
+    pub fn for_itself(self, itself: bool) -> Self {
+        Self { itself, ..self }
+    }
+
     /// How long to wait before the next look; `None` to pass it by.
     fn rest(&mut self) -> Option<Duration> {
         let now = Instant::now();
-        if self.closer.as_ref().is_some_and(Closer::under_way) {
+        let closer = self.closer.as_ref();
+        let closes = closer.is_some_and(Closer::under_way);
+        if closes {
             // At least LEAST from its end, for this looks as often.
             self.least = deadline_after(now, 2 * LEAST);
         }
+        let itself = self.itself || !closes && closer.is_some_and(Closer::on_this_thread);
         let (began, after) = {
             let exits = exits();
             (exits.began(), exits.left + exits.registered.len())
         };
         let until = (self.own.or(began)).map(|at| deadline_after(at, CALL_LIMIT).max(self.least));
         let left = until.map(|until| until.saturating_duration_since(now));
-        if left == Some(Duration::ZERO) {
+        if itself || left == Some(Duration::ZERO) {
             crate::stderr_println!("exit: {} has not ended, not waiting for it", self.what);
             return None;
         }
@@ -429,7 +474,6 @@ impl EndWait {
 
 /// Wait for `held` to come false, naming what closes on other threads.
 fn wait_while(held: impl Fn(&Exits) -> bool) -> MutexGuard<'static, Exits> {
-    let this = thread::current().id();
     loop {
         let (exits, late) = RAN
             .wait_timeout_while(exits(), CALL_LIMIT, |exits| held(exits))
@@ -438,7 +482,7 @@ fn wait_while(held: impl Fn(&Exits) -> bool) -> MutexGuard<'static, Exits> {
             return exits;
         }
         drop(exits);
-        say_closing(|c| c.on != this);
+        say_closing(|_| true);
     }
 }
 
@@ -555,6 +599,7 @@ pub fn call_at_exits() {
 /// that needs its subject actually gone must wait for it itself.
 pub fn exit(status: i32) -> ! {
     let _ = EXITING.set(thread::current().id());
+    exits().leave_closings();
     call_at_exits();
     over(false);
     thread::sleep(Duration::from_millis(100));
@@ -573,8 +618,10 @@ pub fn exit(status: i32) -> ! {
 pub fn exit_by_signal(signo: i32) -> ! {
     let this = thread::current().id();
     // Called from a callback, that callback is over: it gets no return.
-    exits().running.retain(|t| *t != this);
-    RAN.notify_all();
+    let mut exits_now = exits();
+    exits_now.running.retain(|t| *t != this);
+    exits_now.leave_closings();
+    drop(exits_now);
     while *EXITING.get_or_init(|| this) != this {
         thread::park();
     }
@@ -973,6 +1020,27 @@ mod tests {
         has_begun.recv().unwrap();
         over(false);
         assert!(closed.load(Ordering::Relaxed));
+    }
+
+    /// Neither comes back to close, so neither waits for the other.
+    #[test]
+    fn two_that_close_may_both_end_the_process() {
+        if own_process::is_child() {
+            let closing = Arc::new(std::sync::Barrier::new(2));
+            let [_, _] = ["a port", "a file"].map(|what| {
+                let closing = closing.clone();
+                thread::spawn(move || {
+                    let _closing = Closer::new(what).begin();
+                    closing.wait();
+                    exit(3)
+                })
+            });
+            loop {
+                thread::park();
+            }
+        }
+        let output = own_process::Child::of_this_test().output();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
     }
 
     /// Nothing else would end the process then.

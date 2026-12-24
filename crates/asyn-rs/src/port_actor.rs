@@ -291,6 +291,7 @@ pub(crate) fn current_actor() -> Option<ActorId> {
 
 /// What the end of the process asks of a port, without keeping it reachable.
 pub(crate) struct PortEnd {
+    id: ActorId,
     /// The driver's own shutdown and its drop.
     closer: Closer,
     sync_lock: SyncLock,
@@ -302,7 +303,9 @@ impl PortEnd {
     pub(crate) fn wait(&self, mut gone: impl FnMut() -> bool) {
         let early =
             self.sync_lock.is_held() && self.sync_lock.0.early.load(AtomicOrdering::Relaxed);
-        self.closer.end_wait().own_limit(!early).wait(|_| gone());
+        (self.closer.end_wait().own_limit(!early))
+            .for_itself(current_actor() == Some(self.id))
+            .wait(|_| gone());
     }
 }
 
@@ -1766,6 +1769,7 @@ impl PortActor {
 
     pub(crate) fn end(&self) -> PortEnd {
         PortEnd {
+            id: self.id,
             closer: self.closer.clone(),
             sync_lock: self.sync_lock.clone(),
         }

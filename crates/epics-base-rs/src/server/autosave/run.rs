@@ -174,4 +174,28 @@ mod tests {
         exit.unwrap().join().unwrap();
         assert!(!dir.path().join("x.sav").exists());
     }
+
+    /// The exit called on the thread that saves does not wait for the save.
+    #[test]
+    fn a_save_may_end_the_process() {
+        if own_process::is_child() {
+            let (_runs, over) = watch::channel(None);
+            let saver = Closer::new("the save_restore task");
+            let task = SaveTask {
+                manager: Weak::new(),
+                over,
+                saver: saver.clone(),
+            };
+            exit::at_exit("save_restore", move || task.stop_blocking());
+            let _saving = saver.begin_with("save file 'x.sav'");
+            exit::exit(3);
+        }
+        let begun = Instant::now();
+        let output = own_process::Child::of_this_test().output();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        let named = "exit: the save_restore task has not ended, not waiting for it";
+        assert!(stderr.contains(named), "{stderr}");
+        assert!(begun.elapsed() < exit::CALL_LIMIT, "{stderr}");
+    }
 }

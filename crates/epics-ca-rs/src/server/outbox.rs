@@ -66,8 +66,13 @@
 //! - MUST: the connection loop takes its next request only while
 //!   `Outbox::has_room`: the answers staged and the answers waiting in the
 //!   circuit's event queue, which hold a `QueuedAnswer` each, are together
-//!   no more than a send. Otherwise it waits first, as C's
-//!   `cas_copy_in_header` does (`caserverio.c:280-286`).
+//!   no more than a send. Otherwise it goes through `Outbox::make_room` first:
+//!   it sends what is staged, as C's `cas_copy_in_header` does
+//!   (`caserverio.c:280-286`), and waits until those in the queue are no more
+//!   than a send.
+//! - MUST NOT: it waits for what is staged after that. Under a flood of
+//!   updates the event consumer fills the buffer again before this loop looks,
+//!   for as long as the flood lasts.
 //!
 //! A peer that reads nothing therefore costs a send's worth of answers and one
 //! more, however many requests it sends and wherever their answers wait. A
@@ -259,7 +264,7 @@ struct Staged {
     acks: Vec<tokio::sync::oneshot::Sender<()>>,
     /// The drain owner, waiting for a send to be due.
     writer: Option<Waker>,
-    /// The connection loop, waiting for [`room`](Outbox::room).
+    /// The connection loop, waiting in [`make_room`](Outbox::make_room).
     reader: Option<Waker>,
     /// The circuit is over: appends are discarded. What was staged before
     /// still goes out, unless the drain owner is gone.
@@ -299,9 +304,8 @@ impl Staged {
         self.apart.is_empty() && self.queued + self.buf.len() <= SEND_AT
     }
 
-    /// The connection loop has nothing to wait for that it cannot send itself.
     fn reader_may_go_on(&self) -> bool {
-        self.closed || self.queued == 0 || self.has_room()
+        self.closed || self.queued <= SEND_AT
     }
 
     fn wake_reader(&mut self) -> Option<Waker> {
@@ -504,15 +508,21 @@ impl Outbox {
         self.shared.staged.lock().has_room()
     }
 
-    /// Wait until the outbox [`has_room`](Outbox::has_room), or no answer waits
-    /// in the event queue and the rest is for the caller to send, or the
-    /// circuit is over. Only the connection loop may wait here, and holding
-    /// nothing that the event consumer or the drain owner needs.
-    pub(crate) async fn room(&self) {
+    /// Make [room](Outbox::has_room) for the connection loop's next request.
+    /// `send` puts on the wire what is staged, once: what the event consumer
+    /// stages meanwhile is not waited for. Then wait until the answers in the
+    /// event queue are no more than a send, or the circuit is over. Only the
+    /// connection loop may wait here, and holding nothing that the event
+    /// consumer or the drain owner needs.
+    pub(crate) async fn make_room(
+        &self,
+        send: impl std::future::Future<Output = std::io::Result<()>>,
+    ) -> std::io::Result<()> {
+        send.await?;
         std::future::poll_fn(|cx| {
             let mut staged = self.shared.staged.lock();
             if staged.reader_may_go_on() {
-                return std::task::Poll::Ready(());
+                return std::task::Poll::Ready(Ok(()));
             }
             if !staged
                 .reader
@@ -812,11 +822,7 @@ impl OutboxDrain {
         let credited = std::mem::take(&mut staged.credited);
         #[cfg(tokio_backend)]
         let acks = std::mem::replace(&mut staged.acks, std::mem::take(&mut self.spare_acks));
-        let reader = staged.wake_reader();
         drop(staged);
-        if let Some(reader) = reader {
-            reader.wake();
-        }
         Batch {
             drain: self,
             bytes,
@@ -1046,21 +1052,35 @@ mod tests {
         }
     }
 
-    /// The connection loop, waiting behind `staged` and `queued` bytes, is
-    /// woken by `end` and may go on.
-    fn ends_the_wait(
-        staged: usize,
+    /// The connection loop makes room with `queued` bytes of answers in the
+    /// event queue, and more than a send is staged again behind the send it
+    /// makes. `end` is what it waits for, or `None` if it does not wait.
+    fn makes_room(
         queued: usize,
-        end: impl FnOnce(&Outbox, &mut Option<OutboxDrain>, &mut Option<QueuedAnswer>),
+        end: Option<fn(&Outbox, &mut Option<OutboxDrain>, &mut Option<QueuedAnswer>)>,
     ) {
         use std::future::Future;
         let (outbox, drain) = channel();
-        outbox.push(vec![0; staged]);
+        outbox.push(vec![0; SEND_AT + 1]);
         let (mut drain, mut answer) = (Some(drain), Some(outbox.queued(queued)));
         let woken = Arc::new(Woken::default());
         let waker = Waker::from(woken.clone());
         let mut cx = std::task::Context::from_waker(&waker);
-        let mut room = std::pin::pin!(outbox.room());
+        let mut sent = Vec::new();
+        let send = async {
+            let batch = drain.as_mut().unwrap().take();
+            sent.push(batch.pieces().map(<[u8]>::len).sum::<usize>());
+            batch.written();
+            outbox.push(vec![0; SEND_AT + 2]);
+            Ok(())
+        };
+        {
+            let mut room = Box::pin(outbox.make_room(send));
+            assert_eq!(room.as_mut().poll(&mut cx).is_ready(), end.is_none());
+        }
+        assert_eq!(sent, [SEND_AT + 1]);
+        let Some(end) = end else { return };
+        let mut room = std::pin::pin!(outbox.make_room(std::future::ready(Ok(()))));
         assert!(room.as_mut().poll(&mut cx).is_pending());
         end(&outbox, &mut drain, &mut answer);
         assert!(woken.0.load(std::sync::atomic::Ordering::Relaxed));
@@ -1068,16 +1088,13 @@ mod tests {
     }
 
     #[epics_macros_rs::epics_test]
-    async fn the_connection_loop_waits_until_little_is_owed() {
-        ends_the_wait(0, SEND_AT + 1, |_, _, answer| drop(answer.take()));
-        ends_the_wait(SEND_AT, 1, |_, drain, _| {
-            drain.as_mut().unwrap().take().written();
-        });
-        // The last queued answer leaves; what is staged the loop sends itself.
-        ends_the_wait(SEND_AT + 1, 1, |_, _, answer| drop(answer.take()));
-        ends_the_wait(0, SEND_AT + 1, |_, drain, _| drop(drain.take()));
+    async fn the_connection_loop_waits_for_one_send_and_the_queued_answers() {
+        makes_room(0, None);
+        makes_room(SEND_AT, None);
+        makes_room(SEND_AT + 1, Some(|_, _, answer| drop(answer.take())));
+        makes_room(SEND_AT + 1, Some(|_, drain, _| drop(drain.take())));
         #[cfg(tokio_backend)]
-        ends_the_wait(0, SEND_AT + 1, |outbox, _, _| outbox.end());
+        makes_room(SEND_AT + 1, Some(|outbox, _, _| outbox.end()));
     }
 
     fn credited_frame(outbox: &Outbox, credit: Credit) {

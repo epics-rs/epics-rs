@@ -1736,19 +1736,16 @@ fn handle_client_blocking(
             // `casClientMutex` across its input (`casStrmClient.cc:117`).
             let mut guard = lock_client(&client, &park);
             loop {
-                while !outbox.has_room() {
-                    match send_staged(&send_lock) {
+                if !outbox.has_room() {
+                    // The answers in the queue wait for the event thread, which
+                    // takes the client lock to retire a channel.
+                    drop(guard);
+                    match park.block_on(outbox.make_room(async { send_staged(&send_lock) })) {
                         Ok(()) => {}
                         Err(ref e) if is_peer_disconnect(e.kind()) => return Ok(()),
                         Err(e) => return Err(CaError::Io(e)),
                     }
-                    // What is still owed waits for the event thread, which
-                    // takes the client lock to retire a channel.
-                    if !outbox.has_room() {
-                        drop(guard);
-                        park.block_on(outbox.room());
-                        guard = lock_client(&client, &park);
-                    }
+                    guard = lock_client(&client, &park);
                 }
                 let c = &mut *guard;
                 let (hdr, payload) = match accumulated.next_message(c.client_minor_version()) {

@@ -2824,11 +2824,10 @@ impl CircuitWriter {
     /// Wait until `outbox` has room for a reply: C `cas_copy_in_header` sends
     /// what is buffered before it stages more (`caserverio.c:280-286`).
     async fn make_room(&mut self, outbox: &Outbox) -> std::io::Result<()> {
-        while !outbox.has_room() {
-            self.flushed(outbox).await?;
-            outbox.room().await;
+        if outbox.has_room() {
+            return Ok(());
         }
-        Ok(())
+        outbox.make_room(self.flushed(outbox)).await
     }
 
     /// The error the writer stopped on; pending while it runs.
@@ -21348,6 +21347,64 @@ mod circuit_writer_tests {
         ) -> Poll<std::io::Result<()>> {
             Pin::new(&mut self.io).poll_shutdown(cx)
         }
+    }
+
+    /// A socket in a flood of updates: until `left` writes are done, more than a
+    /// send is staged again while one is on its way.
+    struct Flooded {
+        outbox: Outbox,
+        left: Arc<AtomicUsize>,
+        on_its_way: bool,
+    }
+
+    impl AsyncWrite for Flooded {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.on_its_way = !self.on_its_way;
+            if !self.on_its_way {
+                return Poll::Ready(Ok(buf.len()));
+            }
+            let left = self.left.load(Ordering::SeqCst);
+            if left > 0 {
+                self.left.store(left - 1, Ordering::SeqCst);
+                self.outbox.push(vec![0; crate::protocol::MAX_TCP + 1]);
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The connection loop waits for what was staged before its request, not
+    /// for a moment without updates to send.
+    #[epics_macros_rs::epics_test]
+    async fn a_request_does_not_wait_for_the_end_of_a_flood() {
+        let (outbox, drain) = crate::server::outbox::channel();
+        outbox.push(vec![0; crate::protocol::MAX_TCP + 1]);
+        let left = Arc::new(AtomicUsize::new(1000));
+        let mut writer = CircuitWriter::start(
+            &epics_base_rs::runtime::task::Reactor::current().expect("test runtime"),
+            Flooded {
+                outbox: outbox.clone(),
+                left: left.clone(),
+                on_its_way: false,
+            },
+            outbox.clone(),
+            drain,
+            None,
+        );
+        writer.make_room(&outbox).await.unwrap();
+        assert_ne!(left.load(Ordering::SeqCst), 0, "it waited the flood out");
     }
 
     /// Audit lines, in the order the logger wrote them.

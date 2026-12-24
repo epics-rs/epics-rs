@@ -85,6 +85,8 @@ areaDetector
 
 - HDF5 plugin: `RunTime` is the time from a file's open to its close, and `IOSpeed` the Mbit/s over that time, set at the close of every file, as in C. They were the sum of the write times and MB/s, with `StorePerform` only. The speed columns of the file's `timestamp` table are Mbit/s as well, where they were bytes/s. Change scripts that read them.
 - A file that a PV names (HDF5 layout, NeXus template, positions, bad pixels, a TIFF to read) must be a regular file, of 1 GiB at most unless it is a TIFF. Where a named pipe delivered it, write it to a file first.
+- An IOC that loads its own copy of `NDArrayBase.template`, or C's, must take `ClearAcquireBusy` from the new one: with the old record a put to Acquire with callback can still end before its exposure, or never.
+- A put that a callback of another port makes to a file plugin is refused with an error while a captured series is written, where it waited. A client's put waits its turn.
 
 Command lines
 
@@ -134,7 +136,8 @@ Command lines
 - saveData: `mda::Scan`, `Positioner`, `Detector` and `Trigger` gain fields. `Scan::first_scan`, `truncate_message` and `write_scan_rec_in_progress` are removed: call `mda::begin` and `mda::write_headers` in place of the last.
 - autosave: `AutosaveStartupConfig::save_file_path` and `status_prefix` are removed: use `set_save_file_path` and `set_status_prefix` of its `settings`. `SaveEntry::array_fprintfs` is removed: leave the field out. `save_file::save_text` is removed: `value_to_save_str` returns its text.
 - asyn: `AsynRecord::aout`, `ainp`, `ieos` and `oeos` are a `PvString`, not a `String`.
-- asyn: `ParamSetValue` gains `ValueAsOf`, a value with the moment it was decided.
+- asyn: `ParamSetValue` gains `ValueAsOf` and `ArrayAsOf`, a value and an array with the moment they were decided.
+- asyn: `AsynUser` gains the public field `leave_pass`: set it to `None` in one built field by field. `request::SectionCallbacks` is a struct with private fields, no longer an enum, and `Sections` has no `Default`: a section comes from `PortHandle::callbacks_gate`.
 - modbus: `UnwrappedResponse` gains `slave`.
 - std: `EpidFastPvt` gains `held` and `held_for`.
 - scaler: `CountSource::sample` takes the scaler that reads, if one does. `SoftScalerPorts::deliveries` is removed: the inputs are read when the scaler reads.
@@ -311,6 +314,13 @@ Command lines
 - areaDetector file plugins: Capture=1 during a Stream capture closes the running file first; the next frames went on into it. A WriteMode put whose close fails takes effect; it read back as Single and no frame was saved.
 - areaDetector file plugins: a put with callback to Capture or `FlushNow` that the plugin refuses ends, and the record shows the value that stands; it stayed at 1 and the client waited for ever.
 - areaDetector drivers: a start or stop that arrives as a run ends takes effect; it was lost, so Acquire stood at 0 with images still coming, or at 1 with the detector at rest.
+- areaDetector: a put to Acquire with callback ends after its exposure and, with `WaitForPlugins`, after the plugins have posted the values of its frames; it ended early, or never, when the next acquisition started close behind the last.
+- areaDetector plugins: a put with callback whose work the plugin does itself (`ProcessPlugin`, a reset, `ReadFile`, `QueueSize`, `NumThreads`, a circular buffer's soft trigger, a file write) ends when that work is done and posted, also by the blocking plugins below, as in C; a client that waited for it read the old values.
+- areaDetector file plugins: a slow file that a put writes no longer holds up the frames of the source, and a callback may read or write the plugin's port meanwhile; both ports hung.
+- areaDetector: a callback of a blocking plugin that reads the plugin's source during a frame gets its value; both ports hung.
+- areaDetector: a restart or another put to ROI, ROIStat, Process, Codec, CircularBuff, FFT, TimeSeries, Pos or AttrPlot keeps its value when a frame is processed at that moment; the frame set the older one again, so a restarted acquisition read 0 while it ran.
+- areaDetector plugins with several threads: the values that stay are those of the frame that came last, as in C; an older frame that ended later left its `UniqueId`, dimensions, time stamps or statistics.
+- areaDetector Pos plugin with an attributes file: a put to one of its parameters during a frame no longer stops the plugin for good.
 - areaDetector: the JPEG decompression of the Codec plugin and ColorConvert keep each dimension's offset, binning and reverse, as in C; BadPixel behind them corrected the wrong pixels of a cut or binned frame, and files and NTNDArray gave offset 0 and binning 1.
 - areaDetector: a size from a PV, a file or a frame that the system has no memory for is an error of that put or frame; it ended the IOC, or the plugin's thread for good.
 - areaDetector: an attribute of an EPICS PV that is disconnected as a file opens keeps its type; HDF5 stored all later values as 32-bit floats, and netCDF refused every frame whose value did not fit a byte.
@@ -336,9 +346,11 @@ Command lines
 - Device support: `DeviceSupport::land_callback` with `AsyncDbHandle::owe_landing`, with which a driver's callback leaves its value without the record's lock, and `DeviceSupport::pact_released`.
 - asyn: `OctetInterpose::get_option`, `set_option` and `interfaces`.
 - asyn: `SyncIOHandle::queue_lock_port`, with which a driver keeps a port over several calls.
+- asyn: `PortDriverBase::leave_port`, with which a driver does the slow work of a write beside its port, `hold_answer`, with which the write is answered when work it left to another thread is done, and `PortHandle::serve`, which marks a thread that works for a port.
 - modbus: `OctetTransport::hold` and `read_on`, with which a transport of your own keeps its link over an exchange and skips another slave's reply.
 - PVA server: `server::Openings` and `PvDatabase::find_opening`, with which a source of your own ends a channel with the name it was opened by.
 - ad-core: `NDAttribute::typed_value`, `color::moved_dims`, which takes the dimensions of a frame along to another colour mode, and the module `memory`, whose allocations return an error.
+- ad-core: `NDPluginProcess::off_port_writes` and `int32_off_port`, with which a plugin does the slow work of a write beside its port, and `plugin::port_state::PortState`, for a state that a plugin's frames and writes share: a frame's values never replace those of a later write.
 - iocsh: `pvxsi`.
 - scaler: the iocsh command `drvScalerSoftConfigure`, for startup scripts of C's scaler module. A program registers it from `SoftScalerPorts::configure_command`, as the README of scaler-rs shows.
 - libcom: `iface_indexes`, `runtime::env::unset`, `Getopt::options` and `install_console_subscriber_from`.
@@ -355,6 +367,7 @@ Command lines
 - QSRV: a put takes about 4 % fewer instructions than before, a group get 2 to 6 % fewer, and a group put that writes one member as many; one that writes them all takes 3 to 4 % more for 4 members and about 6 % more for 20, mostly to match each value sent to its member. Under an access file a group put that writes one member takes 6 to 11 % fewer.
 - CA gateway: a search takes about 7 % fewer instructions than before and a connect about 13 % more, for the limits against floods.
 - scaler on a soft port: a pass of a counting record takes about 5,000 instructions more for each input it reads, 6 % with one input and 51 % with eight. A put to an input takes 38 % fewer.
+- asyn: a put to a port or a set of its parameters takes 1.4 to 2.9 % more instructions, and an areaDetector frame about 2 % more. A put to `ProcessPlugin` without `BlockingCallbacks` takes 13 % more, as it waits for its frame.
 
 ### Records
 

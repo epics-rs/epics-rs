@@ -363,6 +363,7 @@ int     h_silent;           /* locates in a row without a position or BUSY of th
 int     v_silent;
 int     refused;
 int     arrived;
+int     was;
 int     count;
 /*long    pos_a;*/
 /*long    pos_b;*/
@@ -608,7 +609,7 @@ string  hsc_response;
  *   x_old    as read back
  */
 #define TARGET_LOST     (0)     /* origin or outer limit not read: no moves */
-#define TARGET_STALE    (1)     /* no position read since: puts wait */
+#define TARGET_STALE    (1)     /* stopped and not read since: puts wait */
 #define TARGET_READ     (2)     /* as read back */
 #define TARGET_ASKED    (3)     /* taken from a client, not sent */
 #define TARGET_SENT     (4)     /* sent, the end of the move not seen */
@@ -641,6 +642,7 @@ string  hsc_response;
 ** from what was read, ASKED from pos_ag, pos_bg, center and gap. */
 #define ENTER(AXIS,STATE,LOW,HIGH,CENTER,GAP)                               \
 {                                                                           \
+    was = AXIS##_state;                                                     \
     AXIS##_state = STATE;                                                   \
     if (AXIS##_state == TARGET_READ)                                        \
     {                                                                       \
@@ -657,7 +659,9 @@ string  hsc_response;
         CENTER##_set = center;                                              \
         GAP##_set = gap;                                                    \
     }                                                                       \
-    if (AXIS##_state == TARGET_LOST) PVPUT(AXIS##_BusyOff, 0);              \
+    if (AXIS##_state == TARGET_LOST                                         \
+    || (AXIS##_state == TARGET_READ && was != TARGET_READ))                 \
+        PVPUT(AXIS##_BusyOff, 0);                                           \
 }
 /* the controller does not answer for this axis any more */
 #define LOSE(AXIS,AXIS_BUSY,LOW,HIGH,CENTER,GAP)        \
@@ -996,6 +1000,8 @@ ss xiahsc {
       WRITE_HSC (TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);
       epicsThreadSleep(.1);
       efClear (stop_mon);
+      if (h_state == TARGET_SENT) ENTER(h, TARGET_STALE, l, r, h0, width);
+      if (v_state == TARGET_SENT) ENTER(v, TARGET_STALE, b, t, v0, height);
     } state idle
 
     /*
@@ -1138,7 +1144,7 @@ ss xiahsc {
     /*
      * signal that the KILL command has finished
      */
-    when (stop && h_state != TARGET_SENT && v_state != TARGET_SENT) { 
+    when (stop && h_state != TARGET_STALE && v_state != TARGET_STALE) { 
       PVPUT(stop, STOP_IDLE);
       efClear (stop_mon);
     } state idle
@@ -1323,7 +1329,6 @@ ss xiahsc {
           PVPUT(r_RB, r_old);
           PVPUT(width_RB, width_old);
           PVPUT(h0_RB, h0_old);
-          if (arrived) PVPUT(h_BusyOff, 0);
         }
         PVPUT(hBusy,   MOTOR_IDLE);
         if (h_state != TARGET_LOST) TARGETS_READ(h, l, r, h0, width);
@@ -1350,7 +1355,6 @@ ss xiahsc {
           PVPUT(b_RB, b_old);
           PVPUT(height_RB, height_old);
           PVPUT(v0_RB, v0_old);
-          if (arrived) PVPUT(v_BusyOff, 0);
         }
         PVPUT(vBusy,   MOTOR_IDLE);
         if (v_state != TARGET_LOST) TARGETS_READ(v, b, t, v0, height);

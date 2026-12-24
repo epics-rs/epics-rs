@@ -1084,3 +1084,26 @@ async fn a_refused_center_leaves_both_blades() {
     let n = BOOT_SEEN.len();
     assert_eq!(orders(&rig, n), ["!H-1 M 1400 1600", "!V-1 M 800 400"]);
 }
+
+/// A stop leaves the axis short of its target, which then is where it is.
+#[epics_base_rs::epics_test]
+async fn a_stopped_move_ends_where_it_is() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|hsc| {
+        hsc.set("H-1", |m| m.busy_polls = 1000);
+        hsc.set("V-1", |m| m.busy_polls = 1000);
+    })
+    .await;
+    put_hsc(&rig, "l", "1.5").await;
+    put_hsc(&rig, "t", "1").await;
+    sent(&rig, "!H-1 M ").await;
+    sent(&rig, "!V-1 M ").await;
+    settled(&rig, &[("h_Busy", 1.0), ("v_Busy", 1.0)]).await;
+    rig.hsc.set("H-1", |m| m.a = 1300);
+    rig.hsc.set("V-1", |m| m.a = 600);
+    put_hsc(&rig, "stop", "1").await;
+    h_at(&rig, 1.25, 2.0).await;
+    v_at(&rig, 0.0, 0.5).await;
+}

@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 
 use super::*;
+use crate::client_native::ops_v2::CircuitFault;
 use crate::pvdata::ScalarType;
 
 struct Rng(u64);
@@ -50,6 +51,10 @@ impl Rng {
 enum Outcome {
     Ok,
     Refused(String),
+    /// Its put was answered, with what no one can read.
+    Unreadable(String),
+    /// Its put did not go out, and its circuit was not lost.
+    Unsent,
     /// Its own value, this one, did not convert.
     Unconverted(String),
     Disconnected,
@@ -58,19 +63,13 @@ enum Outcome {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
     Queued,
-    /// With the DATA it went out in before.
-    Refused(Option<Sent>),
+    /// The DATA whose reply answers it.
     Sent(Sent),
 }
 
 impl State {
-    /// The DATA whose reply answers it.
-    fn sent(self) -> Option<Sent> {
-        match self {
-            State::Queued => None,
-            State::Refused(sent) => sent,
-            State::Sent(sent) => Some(sent),
-        }
+    fn sent_in(self, at: u64) -> bool {
+        matches!(self, State::Sent(sent) if sent.at == at)
     }
 }
 
@@ -91,6 +90,12 @@ struct MWrite {
     waiters: Vec<usize>,
 }
 
+impl MWrite {
+    fn goes_again(&self) -> bool {
+        self.retry && self.value.is_some()
+    }
+}
+
 #[derive(Default)]
 struct MLink {
     staged: Option<MWrite>,
@@ -107,7 +112,7 @@ type View = (
 /// The rules: a link writes one field, or forwards, all its life; its
 /// newest write is staged, queued or sent; a put takes every staged write, a
 /// newer one taking over its link's older one's waiters; a build is for the
-/// queued writes and a retry write sent on an ended binding, one going or
+/// queued writes and a retry value sent on an ended binding, one going or
 /// waiting together with each to a leaf its own DATA sends, a forward's
 /// every one, and with those to a leaf of the same DATA out. A DATA carries
 /// the values it wrote, and those on their way it sent back, until its reply,
@@ -116,8 +121,8 @@ type View = (
 /// binding both are on, goes again as a readback has it. In their way is each
 /// DATA out on a live binding, if one of them goes to a leaf that DATA has:
 /// they take over one that asked `block` or each of whose values shares a leaf with one
-/// of them, a forward's with a forward, its values, options and writers'
-/// waits with it, and wait for another's reply; so they do with one not in
+/// of them, a forward's with a forward, its values, what they asked and its
+/// writers' waits with it, and wait for another's reply; so they do with one not in
 /// their way that no write is left in and that would leave nothing to send.
 /// Once a DATA is out, those left waiting have a put of their own. A write
 /// whose own value does not convert leaves the build with its error, and what
@@ -129,16 +134,18 @@ type View = (
 /// forward, and the `value` of an NTScalar target and of an NTScalarArray
 /// member it writes in, each under the values still on their way to it; if
 /// its INIT asked something else, or any goes back and a reply came since, it
-/// asks again. A reply answers
-/// its own DATA's writes; a disconnect drops a non-retry write, a detach its
-/// link's; a DATA's lost binding leaves its retry writes a put, whatever the
-/// monitor saw; a put refused before its DATA ends the waits of the writes
-/// it would send, those of a DATA it was to take over staying in that one:
-/// the others go with the next put and ask for none, but a retry one after a
-/// lost binding, which the reply of the DATA it was in still answers, and
-/// those it held go once what they wait for left; a put
-/// left owing nothing, not by its own result, hands the staged
-/// writes to the next put.
+/// asks again. A reply answers its own DATA's writes; a non-retry write is
+/// taken connected, or from the channel's server found to the first value, but
+/// none once the monitor has ended; a disconnect drops it, as do the server
+/// lost before that value and the monitor's end, a detach its link's; a DATA's
+/// lost binding drops its own and leaves its retry values a put, whatever the
+/// monitor saw. An answer before its DATA, readable or not, ends the writes a
+/// put would send, those of a DATA it was to take over staying in that one,
+/// and those it held get the next: the writes it was for when it asked, so a
+/// retry value lost since goes again. One that ends so with no answer ends the
+/// waits of all there are to send, and leaves none but the retry ones, which
+/// wait for a connect or another write's put. A put left owing nothing, not by
+/// its own result, hands the staged writes to the next put.
 #[derive(Default)]
 struct Model {
     links: BTreeMap<usize, MLink>,
@@ -146,10 +153,19 @@ struct Model {
     holder: Option<usize>,
     ops: usize,
     up: bool,
+    /// The channel has a server.
+    found: bool,
+    /// The monitor ended, and no value came since.
+    ended: bool,
     alive: Vec<bool>,
     written: u64,
     built: u64,
     replies: u64,
+    /// The writes the put last asked for, by order, and the links with those
+    /// whose DATAs it was to take over.
+    asked_for: (Vec<u64>, Vec<usize>),
+    /// The last put ended with no answer, and what it left waits.
+    unsent: bool,
     /// The target is an NTScalar.
     nt: bool,
     /// The unanswered DATAs.
@@ -167,8 +183,8 @@ struct MData {
     carries: Vec<MValue>,
     /// Those of others it sends back.
     returns: BTreeMap<&'static str, (u64, String)>,
-    /// A forward's, or one of a DATA it took over.
     forward: bool,
+    /// What its values ask, and those of the DATAs it took over.
     proc: ProcMode,
     block: bool,
 }
@@ -265,10 +281,10 @@ impl Model {
 
     fn goes(&self, w: &MWrite, state: State) -> bool {
         match state {
-            State::Queued | State::Refused(_) => true,
+            State::Queued => true,
             State::Sent(sent) => {
                 let to_come = self.alive[sent.binding] && self.datas.contains_key(&sent.at);
-                w.retry && !to_come
+                w.goes_again() && !to_come
             }
         }
     }
@@ -286,13 +302,6 @@ impl Model {
         going
     }
 
-    /// Whether a write to send asks for a put, `again` after a lost binding.
-    fn asks(&self, again: bool) -> bool {
-        (self.going().iter()).any(|(link, w)| {
-            again && w.retry || !matches!(self.links[link].taken, Some((_, State::Refused(_))))
-        })
-    }
-
     fn owes(&self) -> bool {
         self.links.values().any(|l| l.taken.is_some())
     }
@@ -307,14 +316,13 @@ impl Model {
         if !staged && self.going().is_empty() {
             return None;
         }
+        self.unsent = false;
         for l in self.links.values_mut() {
             if let Some(mut w) = l.staged.take() {
                 if let Some((old, _)) = l.taken.take() {
                     w.waiters.extend(old.waiters);
                 }
                 l.taken = Some((w, State::Queued));
-            } else if let Some((_, state @ State::Refused(_))) = &mut l.taken {
-                *state = state.sent().map_or(State::Queued, State::Sent);
             }
         }
         Some(self.new_put())
@@ -328,7 +336,7 @@ impl Model {
         block: bool,
         defer: bool,
     ) -> Result<(Option<usize>, Option<usize>), Outcome> {
-        if !w.retry && !self.up {
+        if !w.retry && !self.takes_writes() {
             return Err(Outcome::Disconnected);
         }
         self.written += 1;
@@ -350,9 +358,7 @@ impl Model {
     fn sent_in(&self, at: u64) -> Vec<(usize, MWrite)> {
         (self.links.iter())
             .filter_map(|(&link, l)| match &l.taken {
-                Some((w, state)) if state.sent().is_some_and(|sent| sent.at == at) => {
-                    Some((link, w.clone()))
-                }
+                Some((w, state)) if state.sent_in(at) => Some((link, w.clone())),
                 _ => None,
             })
             .collect()
@@ -449,7 +455,7 @@ impl Model {
     /// the way.
     fn takes_over(&self, together: &[(usize, MWrite)], gone: &[u64]) -> Option<Vec<u64>> {
         let mut has: Leaves = together.iter().flat_map(|(_, w)| writes(w)).collect();
-        let mut forward = together.iter().any(|(_, w)| w.value.is_none());
+        let forward = together.iter().any(|(_, w)| w.value.is_none());
         let mut over = Vec::new();
         loop {
             let mut left = self.in_the_way();
@@ -464,36 +470,49 @@ impl Model {
                 return (!left.iter().any(|(_, data)| meets(data))).then_some(over);
             };
             has.extend(data.carries.iter().flat_map(|c| &c.leaves));
-            forward |= data.forward;
             over.push(at);
         }
     }
 
-    /// What `op`'s INIT asks: PP if a write it would send or a DATA it takes
-    /// over asks to process, NPP if one asks not to and none to, and `block`
-    /// if a writer waits for its reply.
+    /// What `op`'s INIT asks, `block` if a writer waits for its reply.
     fn request(&self, op: usize) -> Option<Asked> {
         if self.holder != Some(op) {
             return None;
         }
         let next = self.next()?;
-        let mut procs: Vec<ProcMode> = next.going.iter().map(|(_, w)| w.proc).collect();
-        procs.extend(next.over.iter().map(|at| self.datas[at].proc));
-        let asks = |p: ProcMode| procs.contains(&p);
         let waits = |link: &usize| {
             let (w, _) = self.links[link].taken.as_ref().unwrap();
             !w.waiters.is_empty()
         };
-        let proc = match (asks(ProcMode::Pp), asks(ProcMode::Npp)) {
-            (true, _) => ProcMode::Pp,
-            (_, true) => ProcMode::Npp,
-            _ => ProcMode::Default,
-        };
         Some(Asked {
-            proc,
+            proc: self.asks(&next, |_| true),
             block: next.links.iter().any(waits),
             replies: self.replies,
         })
+    }
+
+    /// `op` sends its INIT.
+    fn ask(&mut self, op: usize) -> Option<Asked> {
+        let asked = self.request(op)?;
+        let next = self.next()?;
+        self.asked_for = (
+            next.going.iter().map(|(_, w)| w.order).collect(),
+            next.links,
+        );
+        Some(asked)
+    }
+
+    /// PP if a write of `next` that `of` picks or a DATA it takes over asks to
+    /// process, NPP if one asks not to and none to.
+    fn asks(&self, next: &MNext, of: impl Fn(&MWrite) -> bool) -> ProcMode {
+        let own = (next.going.iter()).filter_map(|(_, w)| of(w).then_some(w.proc));
+        let procs: Vec<ProcMode> = own
+            .chain(next.over.iter().map(|at| self.datas[at].proc))
+            .collect();
+        [ProcMode::Pp, ProcMode::Npp]
+            .into_iter()
+            .find(|proc| procs.contains(proc))
+            .unwrap_or(ProcMode::Default)
     }
 
     /// `op`'s build over the readback `present`, which marked its leaves or
@@ -511,7 +530,7 @@ impl Model {
             return MBuild::Ended;
         }
         let mut carries: Vec<MValue>;
-        let (asks, MNext { going, over, links }) = loop {
+        let (asks, next) = loop {
             let (Some(asks), Some(next)) = (self.request(op), self.next()) else {
                 return self.sent_none();
             };
@@ -549,6 +568,8 @@ impl Model {
         if (asks.proc, asks.block) != (asked.proc, asked.block) {
             return MBuild::Asked;
         }
+        let proc = self.asks(&next, |w| w.value.is_some());
+        let MNext { going, over, links } = next;
         carries.sort_by_key(|c| std::cmp::Reverse(c.order));
         let (mut written, mut stored) = (Values::new(), Leaves::new());
         carries.retain(|c| {
@@ -578,8 +599,7 @@ impl Model {
                 }
             }
         }
-        let forward = going.iter().any(|(_, w)| w.value.is_none())
-            || over.iter().any(|at| self.datas[at].forward);
+        let forward = going.iter().any(|(_, w)| w.value.is_none());
         let mut has: Leaves = written.keys().copied().collect();
         let mut back = match forward {
             true => LEAVES.into(),
@@ -616,7 +636,7 @@ impl Model {
             carries,
             returns: on_the_way,
             forward,
-            proc: asked.proc,
+            proc,
             block: asked.block,
         };
         self.datas.insert(at, data);
@@ -649,17 +669,28 @@ impl Model {
         op
     }
 
-    /// The put ends before the DATA of `links`' writes.
-    fn refuse(&mut self, links: Vec<usize>, why: &Outcome) {
+    /// The put fails before its DATA: the waits of the writes of `links` end,
+    /// and of those to send the ones `over` picks leave.
+    fn fail(&mut self, links: Vec<usize>, why: &Outcome, over: impl Fn(&MWrite) -> bool) {
         let going: Vec<usize> = self.going().into_iter().map(|(link, _)| link).collect();
         for link in links {
-            let (w, state) = self.links.get_mut(&link).unwrap().taken.as_mut().unwrap();
-            if going.contains(&link) {
-                *state = State::Refused(state.sent());
-            }
+            let taken = self.links.get_mut(&link).and_then(|l| l.taken.as_mut());
+            let Some((w, _)) = taken else { continue };
             Self::end(&mut self.waiters, w, why);
+            if over(w) && going.contains(&link) {
+                self.links.get_mut(&link).unwrap().taken = None;
+            }
         }
+        self.tidy();
         self.holder = None;
+    }
+
+    /// The put ends with no answer.
+    fn unsent(&mut self, why: &Outcome) {
+        let mut links = self.next().map(|n| n.links).unwrap_or_default();
+        links.extend(self.going().into_iter().map(|(link, _)| link));
+        self.fail(links, why, |w| !w.retry);
+        self.unsent = true;
     }
 
     fn drop_taken(&mut self, link: usize, why: &Outcome) {
@@ -698,12 +729,16 @@ impl Model {
         if self.holder != Some(op) {
             return self.left();
         }
+        if outcome == Outcome::Unsent {
+            self.unsent(&outcome);
+            return None;
+        }
         if data.is_none() {
-            let links = self.next().map(|n| n.links).unwrap_or_default();
-            self.refuse(links, &outcome);
+            let (to_send, answers) = std::mem::take(&mut self.asked_for);
+            self.fail(answers, &outcome, |w| to_send.contains(&w.order));
         }
         self.holder = None;
-        if outcome == Outcome::Ok || data.is_some() && !self.going().is_empty() {
+        if outcome == Outcome::Ok || !self.going().is_empty() {
             self.start()
         } else {
             None
@@ -737,6 +772,26 @@ impl Model {
             return None;
         }
         self.up = false;
+        self.lose()
+    }
+
+    fn takes_writes(&self) -> bool {
+        self.up || self.found && !self.ended
+    }
+
+    fn lose_early(&mut self) -> Option<usize> {
+        if self.takes_writes() {
+            return None;
+        }
+        self.lose()
+    }
+
+    fn end_monitor(&mut self) -> Option<usize> {
+        (self.up, self.ended) = (false, true);
+        self.lose()
+    }
+
+    fn lose(&mut self) -> Option<usize> {
         for l in self.links.values_mut() {
             if let Some(mut w) = l.staged.take_if(|w| !w.retry) {
                 Self::end(&mut self.waiters, &mut w, &Outcome::Disconnected);
@@ -750,12 +805,9 @@ impl Model {
     }
 
     /// The put writes left owing nothing ends; the staged writes go to the
-    /// next. With none, the writes to send that ask for one get it.
+    /// next.
     fn left(&mut self) -> Option<usize> {
-        if self.holder.is_none() {
-            return if self.asks(false) { self.start() } else { None };
-        }
-        if self.owes() {
+        if self.holder.is_none() || self.owes() {
             return None;
         }
         self.holder = None;
@@ -766,20 +818,30 @@ impl Model {
         if self.up {
             return None;
         }
-        self.up = true;
+        (self.up, self.ended) = (true, false);
         self.resend()
     }
 
     /// DATA `at`'s op ended with no reply.
     fn lost(&mut self, at: u64) -> Option<usize> {
         self.datas.remove(&at);
+        for l in self.links.values_mut() {
+            let over = |(w, state): &mut (MWrite, State)| !w.goes_again() && state.sent_in(at);
+            if let Some((mut w, _)) = l.taken.take_if(over) {
+                Self::end(&mut self.waiters, &mut w, &Outcome::Disconnected);
+            }
+        }
+        self.tidy();
+        if self.holder.is_some() && !self.owes() {
+            return self.left();
+        }
         self.resend()
     }
 
     /// A put for the writes to send, asked for by a connect and by an op
     /// whose DATA's binding is lost: the channel's, if it has one.
     fn resend(&mut self) -> Option<usize> {
-        if self.holder.is_some() || !self.asks(true) {
+        if self.holder.is_some() || self.going().is_empty() {
             return None;
         }
         self.start()
@@ -787,8 +849,7 @@ impl Model {
 
     /// The holder's sender dropped before its result.
     fn drop_holder(&mut self) {
-        let going = self.going().into_iter().map(|(l, _)| l).collect();
-        self.refuse(going, &Outcome::Disconnected);
+        self.unsent(&Outcome::Disconnected);
     }
 
     fn detach(&mut self, link: usize) -> Option<usize> {
@@ -1076,6 +1137,22 @@ struct World {
 }
 
 impl World {
+    /// What an op on `binding` ends with, which one unreadable costs.
+    fn failed(&mut self, binding: usize, why: &Outcome) -> PutEnd {
+        match why {
+            Outcome::Refused(message) => {
+                let status = crate::proto::Status::error(message);
+                PutAnswer::Refused(PvaError::RemoteError(status)).into()
+            }
+            Outcome::Unreadable(why) => {
+                self.bindings[binding].shut = self.live() == Some(binding);
+                PutAnswer::Unreadable(CircuitFault(why.clone())).into()
+            }
+            Outcome::Unsent => PvaError::ConnectionRefused.into(),
+            _ => unreachable!("{why:?} is no op's end"),
+        }
+    }
+
     fn live(&self) -> Option<usize> {
         (self.bindings.iter()).position(|b| b.alive.load(Ordering::SeqCst))
     }
@@ -1167,7 +1244,7 @@ struct SentOp(Hold);
 impl PutClient for Client {
     type Op = ReadOp;
 
-    async fn begin(&self, _pv: &str, asked: Asked) -> PvaResult<ReadOp> {
+    async fn begin(&self, _pv: &str, asked: Asked) -> Result<ReadOp, PutEnd> {
         self.0.lock().events.push(Event::Began(asked));
         let binding = poll_fn(|cx| {
             let mut world = self.0.lock();
@@ -1182,7 +1259,7 @@ impl PutClient for Client {
             let mut world = self.0.lock();
             if world.bindings[binding].shut {
                 world.events.push(Event::Lost);
-                return Err(PvaError::Disconnected);
+                return Err(PvaError::Disconnected.into());
             }
             world.ioid += 1;
             let op = world.ioid;
@@ -1205,7 +1282,7 @@ impl PutClient for Client {
         let present = match read {
             Some(Reply::Read(Ok(present))) => present,
             Some(Reply::Read(Err(why))) => {
-                let e = refused(&why);
+                let e = world.failed(binding, &why);
                 world.events.push(Event::Refused(why));
                 drop(world);
                 return Err(e);
@@ -1213,7 +1290,7 @@ impl PutClient for Client {
             None => {
                 world.events.push(Event::Lost);
                 drop(world);
-                return Err(PvaError::Disconnected);
+                return Err(PvaError::Disconnected.into());
             }
             Some(Reply::Done(_)) => unreachable!("no DATA is out"),
         };
@@ -1302,7 +1379,7 @@ impl PutWire for ReadOp {
 }
 
 impl PutWait for SentOp {
-    async fn wait(self) -> PvaResult<()> {
+    async fn wait(self) -> Result<(), PutEnd> {
         let reply = self.0.reply().await;
         let mut world = self.0.world.lock();
         let at = world.ops[&self.0.op].at.expect("its DATA");
@@ -1312,26 +1389,23 @@ impl PutWait for SentOp {
             Some(Reply::Read(_)) => unreachable!("a DATA is out"),
         };
         world.events.push(Event::Done(at, outcome.clone()));
-        drop(world);
+        let binding = world.data(at).binding;
         match outcome {
             Some(Outcome::Ok) => Ok(()),
-            Some(why) => Err(refused(&why)),
-            None => Err(PvaError::Disconnected),
+            Some(why) => Err(world.failed(binding, &why)),
+            None => Err(PvaError::Disconnected.into()),
         }
     }
-}
-
-fn refused(why: &Outcome) -> PvaError {
-    let Outcome::Refused(message) = why else {
-        unreachable!("the server's own refusal")
-    };
-    PvaError::RemoteError(crate::proto::Status::error(message))
 }
 
 fn outcome_of(r: &PvaResult<()>) -> Outcome {
     match r {
         Ok(()) => Outcome::Ok,
         Err(PvaError::RemoteError(s)) => Outcome::Refused(s.message().unwrap_or("").to_string()),
+        Err(PvaError::Protocol(s)) => {
+            Outcome::Unreadable(s.strip_prefix("unreadable reply: ").expect(s).to_string())
+        }
+        Err(PvaError::ConnectionRefused) => Outcome::Unsent,
         Err(PvaError::Disconnected) => Outcome::Disconnected,
         Err(PvaError::InvalidValue(s)) => Outcome::Unconverted(s.clone()),
         Err(e) => panic!("no model outcome for {e:?}"),
@@ -1389,13 +1463,16 @@ enum Step {
     Lose,
     Shut,
     MonitorDown,
+    MonitorEnd,
+    Server,
+    LostEarly,
     DropHolder,
     Theirs,
 }
 
 /// How often each step comes: what goes wrong does so in some runs only, or
 /// few DATAs are ever sent.
-fn weights(rng: &mut Rng) -> [(Step, usize); 17] {
+fn weights(rng: &mut Rng) -> [(Step, usize); 20] {
     let mut up_to = |most: usize| rng.below(most + 1);
     [
         (Step::Write, 4 + 4 * up_to(3)),
@@ -1413,6 +1490,9 @@ fn weights(rng: &mut Rng) -> [(Step, usize); 17] {
         (Step::Lose, up_to(3).saturating_sub(1)),
         (Step::Shut, up_to(2).saturating_sub(1)),
         (Step::MonitorDown, up_to(2).saturating_sub(1)),
+        (Step::MonitorEnd, up_to(2).saturating_sub(1)),
+        (Step::Server, 2 * up_to(2)),
+        (Step::LostEarly, 2),
         (Step::DropHolder, up_to(4).saturating_sub(3)),
         (Step::Theirs, 3 * up_to(2)),
     ]
@@ -1453,7 +1533,7 @@ struct Driver {
     channel: Arc<Connection>,
     world: Shared,
     model: Model,
-    weights: [(Step, usize); 17],
+    weights: [(Step, usize); 20],
     /// The options of every link's writes, or each write its own.
     proc: Option<ProcMode>,
     /// How many writes in five wait.
@@ -1616,7 +1696,7 @@ impl Driver {
             match event {
                 Event::Began(asked) => {
                     self.trace.push(format!("  asks {asked:?}"));
-                    let model = self.model.request(op);
+                    let model = self.model.ask(op);
                     self.check(Some(asked) == model, || {
                         format!("op {op}: real request {asked:?}, model {model:?}")
                     });
@@ -1744,6 +1824,7 @@ impl Driver {
                     member => unreachable!("wrote {member:?}"),
                 },
                 QueuedPut::Field(_) => Some(EMPTY.into()),
+                QueuedPut::Forms(_) => unreachable!("the model stages chosen values"),
             };
             (w.order, w.field.clone(), value)
         };
@@ -1760,7 +1841,6 @@ impl Driver {
                     let (o, f, v) = show(w);
                     let state = match taken {
                         Taken::Queued => State::Queued,
-                        Taken::Refused(data) => State::Refused(data.as_ref().map(sent)),
                         Taken::Sent(data) => State::Sent(sent(data)),
                     };
                     (o, f, v, state)
@@ -1791,11 +1871,6 @@ impl Driver {
         });
         self.check(holder.is_none() || self.model.owes(), || {
             format!("op {holder:?} holds the slot owing nothing")
-        });
-        let refused =
-            (real.values()).any(|(_, taken)| matches!(taken, Some((.., State::Refused(_)))));
-        self.check(holder.is_none() || !refused, || {
-            format!("op {holder:?} leaves a refused write behind")
         });
         for id in 0..self.waited.len() {
             if self.waited[id].1.is_none()
@@ -1848,10 +1923,7 @@ impl Driver {
         } else {
             // A write that waits for a DATA's reply is sent on that.
             let goes = self.model.next().map(|n| n.going).unwrap_or_default();
-            let stranded = (goes.iter()).find(|(link, _)| {
-                let (_, state) = self.model.links[link].taken.as_ref().unwrap();
-                !matches!(state, State::Refused(_))
-            });
+            let stranded = (goes.iter()).find(|(_, w)| !(w.retry && self.model.unsent));
             self.check(stranded.is_none(), || {
                 format!("no put will send {stranded:?}")
             });
@@ -1962,7 +2034,8 @@ impl Driver {
             retry: w.retry,
         };
         let writer = Writer::Own(self.links[link].serial);
-        let real = self.channel.write(writer, w.field, staged, defer);
+        let found = self.model.found;
+        let real = (self.channel).write(writer, w.field, staged, defer, || found);
         let model = self.model.write(link, w, block, defer);
         match (real, model) {
             (Err(Refused::Disconnected), Err(Outcome::Disconnected)) => {}
@@ -2075,19 +2148,21 @@ impl Driver {
     fn readback(&mut self, rng: &mut Rng) -> bool {
         let reads = self.world.lock().reading.len();
         if reads > 0 {
-            self.answer_init(rng.below(reads), rng.one_in(8));
+            let failed = [
+                Outcome::Refused("INIT refused".into()),
+                Outcome::Unreadable("INIT garbled".into()),
+                Outcome::Unsent,
+            ];
+            let why = rng.one_in(6).then(|| failed[rng.below(3)].clone());
+            self.answer_init(rng.below(reads), why);
         }
         reads > 0
     }
 
-    fn answer_init(&mut self, i: usize, refused: bool) {
+    fn answer_init(&mut self, i: usize, failed: Option<Outcome>) {
         let mut world = self.world.lock();
         let op = world.reading.swap_remove(i);
-        let read = if refused {
-            Err(Outcome::Refused("INIT refused".into()))
-        } else {
-            Ok(world.store.clone())
-        };
+        let read = failed.map_or_else(|| Ok(world.store.clone()), Err);
         self.trace.push(format!("server answers {op}: {read:?}"));
         world.answer(op, Reply::Read(read));
     }
@@ -2114,7 +2189,10 @@ impl Driver {
             Outcome::Refused("DATA refused".into())
         } else {
             self.store(at);
-            Outcome::Ok
+            match rng.one_in(8) {
+                true => Outcome::Unreadable("DATA garbled".into()),
+                false => Outcome::Ok,
+            }
         };
         self.answer(at, outcome);
     }
@@ -2243,10 +2321,26 @@ impl Driver {
             return false;
         }
         self.trace.push("monitor down".into());
-        let real = self.channel.down().expect("the channel was up");
+        let real = self.channel.down("PV").expect("the channel was up");
         let model = self.model.down();
         self.spawned(real, model, "monitor down");
         true
+    }
+
+    fn monitor_end(&mut self) {
+        self.trace.push("monitor end".into());
+        let real = self.channel.ended("PV");
+        let model = self.model.end_monitor();
+        self.spawned(real, model, "monitor end");
+    }
+
+    /// The task that watches the channel's server looks at it.
+    fn lost_early(&mut self) {
+        self.trace.push("server looked at".into());
+        let found = self.model.found;
+        let real = self.channel.lose_early("PV", || found);
+        let model = self.model.lose_early();
+        self.spawned(real, model, "server looked at");
     }
 
     /// The monitor's first value since, of this binding or of the last.
@@ -2334,6 +2428,19 @@ impl Driver {
                 Step::Lose => self.lose(rng),
                 Step::Shut => self.shut(),
                 Step::MonitorDown => self.monitor_down(),
+                Step::MonitorEnd => {
+                    self.monitor_end();
+                    true
+                }
+                Step::Server => {
+                    self.model.found = !self.model.found;
+                    self.trace.push(format!("found {}", self.model.found));
+                    true
+                }
+                Step::LostEarly => {
+                    self.lost_early();
+                    true
+                }
                 Step::DropHolder => self.drop_holder(),
                 Step::Theirs => {
                     self.put_theirs(LEAVES[rng.below(LEAVES.len())]);
@@ -2354,13 +2461,7 @@ impl Driver {
         self.trace.push("drain".into());
         loop {
             self.settle(rng);
-            // A monitor hears of an ended binding in the end.
-            let unheard = self.model.links.values().any(|l| {
-                matches!(&l.taken, Some((w, State::Sent(sent)))
-                    if !w.retry && !self.model.alive[sent.binding])
-            });
-            let moved = unheard && self.monitor_down()
-                || self.connect()
+            let moved = self.connect()
                 || self.bind()
                 || self.read(rng)
                 || self.readback(rng)
@@ -2385,6 +2486,7 @@ impl Driver {
     fn check_held(&self) {
         let held = self.world.lock().held;
         let waits = (self.model.links.values()).find_map(|l| match &l.taken {
+            Some(_) if self.model.unsent => None,
             Some((w, State::Queued)) => Some(w),
             Some((w, State::Sent(sent))) if !self.model.alive[sent.binding] => Some(w),
             _ => None,
@@ -2465,7 +2567,7 @@ impl Driver {
     fn holder_reads(&mut self) {
         self.poll(self.holder_task());
         while self.read(&mut Rng(0)) {}
-        self.answer_init(0, false);
+        self.answer_init(0, None);
         self.deliver();
     }
 }

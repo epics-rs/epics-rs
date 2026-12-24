@@ -383,6 +383,10 @@ const MAX_ROUND_TRIP_ESTIMATE_SECS: f64 = 30.0;
 const INITIAL_TRIES_PER_FRAME: f64 = 1.0;
 const MAX_TRIES_PER_FRAME: f64 = 64.0;
 
+/// The rungs a sought name is asked on before it counts as unanswered,
+/// 224 ms at the shortest round trip.
+const SOUGHT_RUNGS: usize = 3;
+
 /// C `sequenceNoIsValid` (`caProto.h:128`): a datagram's VERSION header
 /// carries a sequence number the server echoes.
 const SEQUENCE_NO_IS_VALID: u16 = 1;
@@ -467,6 +471,9 @@ struct PendingSearch {
     /// and nothing has sent it since: a later one leaves it where it is in the
     /// ring.
     moved_unsent: bool,
+    /// [`SearchEngineState::seek`] asked for it, and it has yet to go to
+    /// `unanswered`.
+    sought: bool,
 }
 
 impl PendingSearch {
@@ -479,6 +486,7 @@ impl PendingSearch {
             attempt: 0,
             last_attempt: None,
             moved_unsent: false,
+            sought: false,
         }
     }
 
@@ -808,7 +816,11 @@ struct PenaltyEntry {
 // ---------------------------------------------------------------------------
 
 struct SearchEngineState {
-    pending: HashMap<u32, PendingSearch>,
+    /// By cid, the order the channels were made: whatever takes several from
+    /// here at once lists them in it.
+    pending: BTreeMap<u32, PendingSearch>,
+    /// The sought channels gone unanswered, for the coordinator.
+    unanswered: Vec<u32>,
     /// The early rungs, C `udpiiu::ppSearchTmr` below the ring's tick.
     rungs: Vec<EarlyRung>,
     rtte: RoundTripEstimate,
@@ -910,7 +922,8 @@ impl SearchEngineState {
             .map(|i| EarlyRung::new(i, &rtte, tick, now))
             .collect();
         Self {
-            pending: HashMap::new(),
+            pending: BTreeMap::new(),
+            unanswered: Vec::new(),
             rungs,
             rtte,
             tick,
@@ -952,12 +965,31 @@ impl SearchEngineState {
     /// C `searchTimer::installChannel`: `cid` joins the tail of early rung
     /// `rung`'s request list.
     fn install_early(&mut self, rung: usize, cid: u32, now: Instant) -> Slot {
+        let slot = self.line_up(rung, cid, now);
+        self.rungs[rung].restart_if_answered(now);
+        slot
+    }
+
+    fn line_up(&mut self, rung: usize, cid: u32, now: Instant) -> Slot {
         let key = self.tail_key;
         self.tail_key += 1;
-        let r = &mut self.rungs[rung];
-        r.req.push_back(key, cid, now, self.tick);
-        r.restart_if_answered(now);
+        self.rungs[rung].req.push_back(key, cid, now, self.tick);
         Slot::EarlyReq { rung, key }
+    }
+
+    /// `cid` joins early rung `rung` and waits for its expiry, where the
+    /// names lined up with it fill the datagrams. An idle rung starts its
+    /// period over; C's timer runs on and can expire amid them.
+    fn wait_on(&mut self, rung: usize, cid: u32, now: Instant) -> Slot {
+        let period = rung_period(rung, &self.rtte, self.tick);
+        if rung >= self.rungs.len() || period >= self.tick {
+            return self.enter_ring(cid);
+        }
+        let r = &mut self.rungs[rung];
+        if r.is_idle() {
+            r.next_expiry = r.next_expiry.max(deadline_after(now, period));
+        }
+        self.line_up(rung, cid, now)
     }
 
     /// Put `cid`, in no list, on early rung `rung`, or in the ring when that
@@ -1027,7 +1059,7 @@ impl SearchEngineState {
     /// governed ones stay governed, and one of the ring moved before and not
     /// sent since stays, as in `beacon_anomaly`.
     fn search_anew(&mut self, now: Instant) {
-        let mut waiting: Vec<(u32, Slot)> = self
+        let waiting: Vec<(u32, Slot)> = self
             .pending
             .iter()
             .filter(|(_, p)| match p.slot {
@@ -1037,13 +1069,44 @@ impl SearchEngineState {
             })
             .map(|(&cid, p)| (cid, p.slot))
             .collect();
-        waiting.sort_unstable_by_key(|&(cid, _)| cid);
         for (cid, slot) in waiting {
             self.delist(cid, slot);
             self.climb_to(0, cid, now);
             if let Some(p) = self.pending.get_mut(&cid) {
                 p.moved_unsent = true;
             }
+        }
+    }
+
+    /// The server of a set answers: its channels not under way are asked at
+    /// once, back to back as C's disconnect governor sends them, and those
+    /// silent on the first [`SOUGHT_RUNGS`] go to `unanswered`.
+    fn seek(&mut self, cids: Vec<u32>, now: Instant) {
+        let period = rung_period(0, &self.rtte, self.tick);
+        let mut due = false;
+        for cid in cids {
+            let Some(p) = self.pending.get_mut(&cid) else {
+                continue;
+            };
+            let slot = p.slot;
+            if slot == Slot::Governed {
+                continue;
+            }
+            p.sought = true;
+            // Sent within the last period, its reply may be on the way.
+            let under_way = p
+                .last_attempt
+                .is_some_and(|at| now.saturating_duration_since(at) < period);
+            self.delist(cid, slot);
+            let slot = self.wait_on(usize::from(under_way), cid, now);
+            due |= !under_way && matches!(slot, Slot::EarlyReq { .. });
+            self.relisted(cid, slot);
+        }
+        if due {
+            let r = &mut self.rungs[0];
+            r.frames_per_try = MAX_TRIES_PER_FRAME;
+            r.search_attempts = 0;
+            r.next_expiry = now;
         }
     }
 
@@ -1082,6 +1145,13 @@ impl SearchEngineState {
         // C `udpiiu::noSearchRespNotify`.
         for cid in std::mem::take(&mut self.rungs[rung].resp).into_values() {
             self.climb_to(rung + 1, cid, now);
+            if let Some(p) = self.pending.get_mut(&cid)
+                && p.sought
+                && (rung + 1 >= SOUGHT_RUNGS || matches!(p.slot, Slot::Bucket(_)))
+            {
+                p.sought = false;
+                self.unanswered.push(cid);
+            }
         }
 
         let Self {
@@ -1825,6 +1895,9 @@ async fn run_engine(
                         ns_try_send(ns_tx, frame.clone());
                     }
                 }
+                for cid in state.unanswered.drain(..) {
+                    let _ = response_tx.send(SearchResponse::Unanswered { cid });
+                }
             }
 
             _ = tick.tick() => {
@@ -1841,8 +1914,8 @@ async fn run_engine(
     }
 }
 
-/// Until `due`, or forever while no early rung holds a channel.
-async fn sleep_until_due(due: Option<Instant>) {
+/// Until `due`, or forever without one.
+pub(super) async fn sleep_until_due(due: Option<Instant>) {
     match due {
         Some(due) => {
             epics_base_rs::runtime::task::sleep(due.saturating_duration_since(Instant::now()))
@@ -2652,6 +2725,7 @@ fn handle_request(state: &mut SearchEngineState, req: SearchRequest, now: Instan
             let slot = match reason {
                 _ if governed => Slot::Governed,
                 SearchReason::Initial | SearchReason::Reconnect => state.enlist_from(0, cid, now),
+                SearchReason::Link => state.wait_on(0, cid, now),
                 SearchReason::Refused | SearchReason::Undialable => Slot::Governed,
             };
             state
@@ -2660,6 +2734,7 @@ fn handle_request(state: &mut SearchEngineState, req: SearchRequest, now: Instan
         }
 
         SearchRequest::Cancel { cid } => state.remove_channel(cid),
+        SearchRequest::Seek { cids } => state.seek(cids, now),
 
         #[cfg(ca_beacon_monitor)]
         SearchRequest::BeaconAnomaly => state.beacon_anomaly(now),
@@ -3726,6 +3801,134 @@ mod tests {
         );
     }
 
+    /// Links opened one by one wait a period of the first rung from the first
+    /// of them on, so that each datagram holds as many as fit, and an answered
+    /// one is followed by the next at once.
+    #[test]
+    fn links_opened_one_by_one_fill_their_datagrams() {
+        let after = |t: Instant, us: u64| deadline_after(t, Duration::from_micros(us));
+        let mut state = engine(Instant::now());
+        let period = rung_period(0, &state.rtte, state.tick);
+        for idle in [Duration::ZERO, period / 2, period * 10] {
+            let opened = deadline_after(state.rungs[0].last.at, idle);
+            for cid in 0..100 {
+                let now = after(opened, 100 * u64::from(cid));
+                schedule(&mut state, cid, SearchReason::Link, now);
+                assert_eq!(state.next_due(), Some(deadline_after(opened, period)));
+            }
+            let mut now = deadline_after(opened, period);
+            let mut datagrams = Vec::new();
+            while !state.pending.is_empty() {
+                let frames = state.expire_due(now);
+                datagrams.extend(frames.iter().map(|frame| searches(frame).1));
+                now = after(now, 500);
+                answer(&mut state, &frames, now);
+            }
+            let sizes: Vec<usize> = datagrams.iter().map(Vec::len).collect();
+            assert_eq!(sizes, [42, 42, 16]);
+            assert_eq!(datagrams.concat(), (0..100).collect::<Vec<_>>());
+        }
+    }
+
+    /// A link holds up no search a caller waits for, and no round due.
+    #[test]
+    fn a_link_moves_no_expiry_another_search_has_set() {
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        let later = |ms| deadline_after(t0, Duration::from_millis(ms));
+        schedule(&mut state, 1, SearchReason::Link, t0);
+        schedule(&mut state, 2, SearchReason::Initial, later(1));
+        assert_eq!(state.next_due(), Some(later(1)));
+        assert_eq!(searches(&state.expire_due(later(1))[0]).1, [1, 2]);
+
+        let due = state.next_due();
+        schedule(&mut state, 3, SearchReason::Link, later(2));
+        assert_eq!(state.next_due(), due);
+    }
+
+    /// The names left of a set leave the ring back to back once the first is
+    /// answered; those beside them keep their places.
+    #[test]
+    fn sought_names_go_out_at_once_and_alone() {
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        for cid in 0..200 {
+            schedule(&mut state, cid, SearchReason::Reconnect, t0);
+        }
+        let mut later = t0;
+        while let Some(due) = state.next_due() {
+            state.expire_due(due);
+            later = deadline_after(due, state.tick);
+        }
+        let ring = |state: &SearchEngineState| -> Vec<Slot> {
+            (100..200).map(|cid| state.pending[&cid].slot).collect()
+        };
+        let before = ring(&state);
+        assert!(before.iter().all(|slot| matches!(slot, Slot::Bucket(_))));
+        state.seek((0..100).collect(), later);
+        assert_eq!(state.next_due(), Some(later));
+        let datagrams: Vec<Vec<u32>> = state
+            .expire_due(later)
+            .iter()
+            .map(|frame| searches(frame).1)
+            .collect();
+        let sizes: Vec<usize> = datagrams.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [42, 42, 16]);
+        assert_eq!(datagrams.concat(), (0..100).collect::<Vec<_>>());
+        assert!(ring(&state) == before);
+    }
+
+    /// A name whose search may still be answered is not sent a second time.
+    #[test]
+    fn a_sought_name_under_way_is_not_sent_again() {
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        schedule(&mut state, 1, SearchReason::Initial, t0);
+        assert_eq!(searches(&state.expire_due(t0)[0]).1, [1]);
+        let period = rung_period(0, &state.rtte, state.tick);
+        let within = deadline_after(t0, period - Duration::from_millis(1));
+        state.seek(vec![1], within);
+        assert!(state.expire_due(within).is_empty());
+        state.seek(vec![1], deadline_after(t0, period));
+        assert_eq!(
+            searches(&state.expire_due(deadline_after(t0, period))[0]).1,
+            [1]
+        );
+    }
+
+    /// Unanswered is said once, after the third search, and of a sought name
+    /// only; the name is searched on.
+    #[test]
+    fn a_sought_name_is_unanswered_after_three_searches() {
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        schedule(&mut state, 1, SearchReason::Link, t0);
+        schedule(&mut state, 2, SearchReason::Link, t0);
+        state.seek(vec![1], t0);
+        let mut sent = 0;
+        let mut said = Vec::new();
+        for _ in 0..12 {
+            let now = state.next_due().expect("both names stay on a rung");
+            sent += state
+                .expire_due(now)
+                .iter()
+                .filter(|frame| searches(frame).1.contains(&1))
+                .count();
+            said.extend(state.unanswered.drain(..).map(|cid| (cid, sent, now)));
+            if sent > 5 {
+                break;
+            }
+        }
+        assert!(sent > 5, "searched {sent} times");
+        let [(1, _, at)] = said[..] else {
+            panic!("{said:?}");
+        };
+        let rungs: Duration = (0..SOUGHT_RUNGS)
+            .map(|rung| rung_period(rung, &state.rtte, state.tick))
+            .sum();
+        assert_eq!(at, deadline_after(t0, rungs));
+    }
+
     #[test]
     fn cancel_takes_the_channel_off_its_rung() {
         let t0 = Instant::now();
@@ -4533,6 +4736,7 @@ mod tests {
                     attempt: 4,
                     last_attempt: None,
                     moved_unsent: false,
+                    sought: false,
                 },
             );
         }
@@ -4830,6 +5034,26 @@ mod tests {
         );
         let held: usize = state.ring.buckets().iter().map(BTreeSet::len).sum();
         assert_eq!(held, N as usize, "searches lost from the ring");
+    }
+
+    /// The channels a governor's tick releases search in the order they were
+    /// made, whichever was governed first.
+    #[test]
+    fn governed_channels_search_again_in_the_order_they_were_made() {
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        for cid in (1..=60).rev() {
+            schedule(&mut state, cid, SearchReason::Undialable, t0);
+        }
+        release_governed(&mut state, t0);
+        let mut sent = Vec::new();
+        while sent.len() < 60 {
+            let due = state.next_due().expect("released channels search");
+            for frame in state.expire_due(due) {
+                sent.extend(searches(&frame).1);
+            }
+        }
+        assert!(sent.into_iter().take(60).eq(1..=60));
     }
 
     /// A refused or undialable channel sits in no list, whatever
@@ -5379,6 +5603,7 @@ mod tests {
             Some(SearchResponse::MultiplyDefined { .. }) => {
                 panic!("a single name-server reply must resolve as Found")
             }
+            Some(SearchResponse::Unanswered { .. }) => panic!("no name was sought"),
             None => panic!("search-response channel closed before a reply arrived"),
         }
     }
@@ -7532,6 +7757,7 @@ mod tests {
                     Some(SearchResponse::MultiplyDefined { pv_name, .. }) => {
                         panic!("{pv_name} resolved as MultiplyDefined; one reply each was sent")
                     }
+                    Some(SearchResponse::Unanswered { .. }) => panic!("no name was sought"),
                     None => panic!("search-response channel closed before both replies arrived"),
                 }
             }
@@ -7660,6 +7886,7 @@ mod tests {
                     Some(SearchResponse::MultiplyDefined { pv_name, .. }) => {
                         panic!("{pv_name} resolved as MultiplyDefined; one reply each was sent")
                     }
+                    Some(SearchResponse::Unanswered { .. }) => panic!("no name was sought"),
                     None => panic!("search-response channel closed before both replies arrived"),
                 }
             }
@@ -7750,6 +7977,7 @@ mod tests {
             Ok(SearchResponse::MultiplyDefined { .. }) => {
                 panic!("first reply must resolve as Found, not MultiplyDefined")
             }
+            Ok(SearchResponse::Unanswered { .. }) => panic!("no name was sought"),
             Err(e) => panic!("expected Found from server A, got recv error {e:?}"),
         }
         handle_request(
@@ -7809,6 +8037,7 @@ mod tests {
                  prev={prev_addr} new={new_addr} — the reconnect Schedule \
                  was not drained before the reply was parsed"
             ),
+            Ok(SearchResponse::Unanswered { .. }) => panic!("no name was sought"),
             Err(e) => panic!("expected Found from server B, got recv error {e:?}"),
         }
         assert!(
@@ -7848,6 +8077,7 @@ mod tests {
                     assert_eq!(prev_addr, server_a);
                     reported.push(new_addr);
                 }
+                Ok(SearchResponse::Unanswered { .. }) => panic!("no name was sought"),
                 Err(_) => {}
             }
         }

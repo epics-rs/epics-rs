@@ -10,7 +10,7 @@
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use crate::client::PvaClient;
@@ -166,14 +166,29 @@ struct Channels {
     by_key: HashMap<RegistryKey, Arc<PvaLink>>,
 }
 
+impl Channels {
+    /// Whether the channel is held for [`PvaLinkRegistry::ioc_built`].
+    fn insert(&mut self, key: RegistryKey, link: &Arc<PvaLink>) -> bool {
+        self.by_key.insert(key, link.clone());
+        match &mut self.gate {
+            Gate::Building(held) => {
+                held.push(Arc::downgrade(link));
+                true
+            }
+            Gate::NoIoc | Gate::Built => false,
+        }
+    }
+}
+
 /// When a channel's monitor starts.
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
 enum Gate {
     /// The registry serves no IOC: at the channel's open.
     #[default]
     NoIoc,
-    /// Its IOC is building: at [`PvaLinkRegistry::ioc_built`].
-    Building,
+    /// Its IOC is building: at [`PvaLinkRegistry::ioc_built`]. The channels
+    /// held for it, in the order their links opened.
+    Building(Vec<Weak<PvaLink>>),
     /// Its IOC is built: at the channel's open.
     Built,
 }
@@ -310,29 +325,36 @@ impl PvaLinkRegistry {
             return existing;
         }
         let mut channels = self.map.write();
-        let held = channels.gate == Gate::Building;
-        channels
-            .by_key
-            .entry(key)
-            .or_insert_with(|| {
-                let link = PvaLink::held(config, self.client.clone());
-                if !held {
-                    link.start_monitor(reactor);
-                }
-                Arc::new(link)
-            })
-            .clone()
+        if let Some(existing) = channels.by_key.get(&key) {
+            return existing.clone();
+        }
+        let link = Arc::new(PvaLink::held(config, self.client.clone()));
+        if !channels.insert(key, &link) {
+            link.start_monitor(None, reactor);
+        }
+        link
     }
 
     /// pvxs `linkGlobal_t::init` at `initHookAfterIocBuilt`
     /// (`pvxs/ioc/pvalink.cpp:66-77`): every channel opened before starts its
     /// monitor on `reactor`, and every one opened after starts at its open.
+    ///
+    /// One task opens the held ones in their order, so a record's links are
+    /// searched in the order the record opened them.
     pub(crate) fn ioc_built(&self, reactor: &Reactor) {
-        let mut channels = self.map.write();
-        channels.gate = Gate::Built;
-        for link in channels.by_key.values() {
-            link.start_monitor(reactor);
-        }
+        let was = std::mem::replace(&mut self.map.write().gate, Gate::Built);
+        let Gate::Building(held) = was else {
+            return;
+        };
+        let on = reactor.clone();
+        reactor.spawn(async move {
+            for link in held {
+                if let Some(link) = link.upgrade() {
+                    let hold = link.hold_channel().await;
+                    link.start_monitor(hold, &on);
+                }
+            }
+        });
     }
 
     /// The registry's links serve a database's IOC: until [`Self::ioc_built`]
@@ -340,8 +362,8 @@ impl PvaLinkRegistry {
     /// at its open.
     pub(crate) fn serve_ioc(&self) {
         let mut channels = self.map.write();
-        if channels.gate == Gate::NoIoc {
-            channels.gate = Gate::Building;
+        if matches!(channels.gate, Gate::NoIoc) {
+            channels.gate = Gate::Building(Vec::new());
         }
     }
 
@@ -383,7 +405,7 @@ impl PvaLinkRegistry {
     /// a known cache state.
     #[cfg(test)]
     pub(crate) fn insert_for_test(&self, config: &PvaLinkConfig, link: Arc<PvaLink>) {
-        self.map.write().by_key.insert(key_of(config), link);
+        self.map.write().insert(key_of(config), &link);
     }
 
     pub fn len(&self) -> usize {
@@ -449,10 +471,25 @@ impl PvaLinkRegistry {
     }
 }
 
+/// The opener of [`PvaLinkRegistry::ioc_built`] reaches `link`.
+#[cfg(test)]
+pub(super) async fn until_monitor_started(link: &PvaLink) {
+    use epics_base_rs::runtime::{task, time};
+    let deadline = time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while !link.monitor_started() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the monitor never started"
+        );
+        task::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::config::{LinkDirection, ProcMode};
     use super::*;
+    use crate::client_native::search_engine::searched_names;
 
     #[tokio::test]
     async fn close_all_empties_registry() {
@@ -642,10 +679,145 @@ mod tests {
         let held = [attach("ZZ:BUILT:A"), attach("ZZ:BUILT:B")];
         assert!(held.iter().all(|l| !l.monitor_started()));
         reg.ioc_built(&reactor);
-        assert!(held.iter().all(|l| l.monitor_started()));
         assert!(attach("ZZ:BUILT:C").monitor_started());
+        for link in &held {
+            until_monitor_started(link).await;
+        }
         reg.serve_ioc();
         assert!(attach("ZZ:BUILT:D").monitor_started());
+    }
+
+    /// The held channels are made in the order their links opened, which is
+    /// then the order of every search for them; one whose last link left
+    /// before is not made.
+    #[epics_base_rs::epics_test]
+    async fn an_iocs_channels_are_searched_in_the_order_their_links_opened() {
+        const NAMES: [&str; 8] = [
+            "IOC:H", "IOC:C", "IOC:F", "IOC:A", "IOC:G", "IOC:B", "IOC:E", "IOC:D",
+        ];
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = PvaClient::builder()
+            .auto_addr_list(false)
+            .addr_list(vec![crate::config::Endpoint::from(
+                sink.local_addr().unwrap(),
+            )])
+            .build();
+        let reg = PvaLinkRegistry::with_client(client);
+        let reactor = crate::test_reactor();
+        let rec = RecordName::from(b"REC".as_slice());
+        reg.serve_ioc();
+        let attach = |pv: &str| {
+            let cfg = Arc::new(PvaLinkConfig::defaults_for(pv, LinkDirection::Inp));
+            let serial = LinkSerial::new();
+            reg.attach_started(&cfg, &rec, "INP", serial, &reactor);
+            (cfg, serial)
+        };
+        let (left, serial) = attach("IOC:LEFT");
+        for name in NAMES {
+            attach(name);
+        }
+        assert!(reg.detach_link(&left, serial, &reactor));
+        reg.ioc_built(&reactor);
+        assert_eq!(searched_names(&sink, NAMES.len()).await, NAMES);
+    }
+
+    /// A server of `names`, and a client that searches it and the sink.
+    #[cfg(tokio_backend)]
+    fn searched_server(
+        names: &[String],
+    ) -> (
+        crate::server_native::PvaServer,
+        std::net::UdpSocket,
+        PvaClient,
+    ) {
+        use crate::pvdata::{FieldDesc, PvField, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Scalar(ScalarType::Double),
+            PvField::Scalar(ScalarValue::Double(0.0)),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        for name in names {
+            source.add(name.as_str(), pv.clone());
+        }
+        let server = PvaServer::isolated(Arc::new(source)).unwrap();
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server_udp = std::net::SocketAddr::from(([127, 0, 0, 1], server.report().udp_port));
+        let client = PvaClient::builder()
+            .auto_addr_list(false)
+            .addr_list(vec![
+                crate::config::Endpoint::from(server_udp),
+                crate::config::Endpoint::from(sink.local_addr().unwrap()),
+            ])
+            .build();
+        (server, sink, client)
+    }
+
+    #[cfg(tokio_backend)]
+    async fn until_connected(links: &[Arc<PvaLink>]) {
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !links.iter().all(|l| l.is_connected()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a link never connected"
+            );
+            epics_base_rs::runtime::task::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The links of a server that goes away are searched again in the order
+    /// they opened.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lost_servers_links_are_searched_in_the_order_they_opened() {
+        let names: Vec<String> = (0..64).map(|i| format!("LOST:{}", i * 37 % 64)).collect();
+        let (server, sink, client) = searched_server(&names);
+        let reg = PvaLinkRegistry::with_client(client);
+        let reactor = crate::test_reactor();
+        let rec = RecordName::from(b"REC".as_slice());
+        reg.serve_ioc();
+        let links: Vec<_> = names
+            .iter()
+            .map(|pv| {
+                let cfg = Arc::new(PvaLinkConfig::defaults_for(pv, LinkDirection::Inp));
+                reg.attach_started(&cfg, &rec, "INP", LinkSerial::new(), &reactor)
+            })
+            .collect();
+        reg.ioc_built(&reactor);
+        until_connected(&links).await;
+        sink.set_nonblocking(true).unwrap();
+        while sink.recv(&mut [0u8; 2048]).is_ok() {}
+
+        server.stop();
+        assert_eq!(searched_names(&sink, names.len()).await, names);
+    }
+
+    /// A link's channel is searched again by its circuit's end itself, not
+    /// once its monitor wakes, which it does in no order among others.
+    // Current-thread: no task runs between the end and the look.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lost_link_is_searched_before_its_monitor_wakes() {
+        for held in [false, true] {
+            let name = "LOST:ONE".to_string();
+            let (_server, _sink, client) = searched_server(std::slice::from_ref(&name));
+            let reg = PvaLinkRegistry::with_client(client.clone());
+            let reactor = crate::test_reactor();
+            let rec = RecordName::from(b"REC".as_slice());
+            if held {
+                reg.serve_ioc();
+            }
+            let cfg = Arc::new(PvaLinkConfig::defaults_for(&name, LinkDirection::Inp));
+            let link = reg.attach_started(&cfg, &rec, "INP", LinkSerial::new(), &reactor);
+            reg.ioc_built(&reactor);
+            until_connected(&[link]).await;
+            let ch = client.channel(&name).await.unwrap();
+            assert!(!ch.is_searched());
+            ch.disconnect();
+            assert!(ch.is_searched(), "held for its IOC: {held}");
+        }
     }
 
     /// A registry that serves no IOC starts a channel's monitor at its open.

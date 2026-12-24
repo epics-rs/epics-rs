@@ -682,7 +682,7 @@ async fn a_waiting_write_outlasts_one_that_does_not_convert() {
 }
 
 /// Nor is it lost with the put it shares with a write to another field, one
-/// refused before its DATA: that failure is the other's, and the reply the
+/// refused before its DATA: that failure ends the other, and the reply the
 /// waiting one is held for sends it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_waiting_write_outlasts_a_refused_put() {
@@ -700,14 +700,14 @@ async fn a_waiting_write_outlasts_a_refused_put() {
     puts.finish(1).await;
     ended(waiting).await.expect("written");
     puts.until_unanswered(0).await;
-    assert_eq!(puts.doubles(), [7., 5., 9., 0.]);
+    assert_eq!(puts.doubles(), [7., 5., 0., 0.]);
     assert_eq!(puts.target.borrow().puts.len(), 2);
 }
 
-/// The refused write goes with the next put: its writer knows of the failure,
-/// and no reply to another field's put sends it.
+/// A refusal is the write's answer: no reply to another field's put sends it,
+/// and no later put takes it along.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_refused_write_waits_for_the_next_write() {
+async fn a_refused_write_goes_with_no_later_put() {
     let puts = one_data(GROUP, &[("value", 3.0)]).await;
     puts.target.send_modify(|t| t.refused_from = 1);
     let config = PvaLinkConfig {
@@ -721,14 +721,14 @@ async fn a_refused_write_waits_for_the_next_write() {
         .expect_err("refused");
     puts.target.send_modify(|t| t.refused_from = usize::MAX);
     puts.finish(0).await;
-    puts.until_unanswered(1).await;
+    puts.until_unanswered(0).await;
     assert!(puts.link.channel.outbox.lock().put.is_none());
     puts.write("display.limitHigh", double(5.0)).await;
     puts.until_read(2).await;
-    puts.assert_marked(&["display.limitLow", "display.limitHigh"], "both");
+    puts.assert_marked(&["display.limitHigh"], "its own");
     puts.finish(1).await;
     puts.until_unanswered(0).await;
-    assert_eq!(puts.doubles(), [3., 0., 9., 5.]);
+    assert_eq!(puts.doubles(), [3., 0., 0., 5.]);
     assert_eq!(puts.target.borrow().reads, 3);
 }
 
@@ -1240,7 +1240,7 @@ async fn a_deferred_write_leaves_a_waited_put_to_the_next() {
 
 /// A forward writes no field: it ends no put, and goes beside a waited one
 /// with that one's value over the one it read. One in a DATA that is replaced
-/// goes again with it.
+/// has gone, and does not go again with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_forward_goes_beside_a_waited_put() {
     for order in [[0, 1], [1, 0]] {
@@ -1274,8 +1274,7 @@ async fn a_forward_goes_beside_a_waited_put() {
     puts.until_read(1).await;
     puts.write("value", double(7.0)).await;
     puts.until_read(2).await;
-    let marked = |nth: usize| puts.target.borrow().puts[nth].clone();
-    assert_eq!(marked(1), marked(0), "the forward's leaves");
+    puts.assert_marked(&["value"], "none of the forward's");
     puts.finish(1).await;
     ended(older).await.expect("the reply to all");
     puts.until_unanswered(0).await;

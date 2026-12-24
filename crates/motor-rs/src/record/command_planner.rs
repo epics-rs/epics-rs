@@ -1105,6 +1105,9 @@ impl MotorRecord {
             self.pos.val = value;
             self.internal.asked = Some(Drive::Dol);
             self.collect_put();
+            if !self.load_admissible(self.pos.dval) {
+                self.pos.dval = self.internal.ldvl;
+            }
         }
         if shown != (self.pos.val, self.pos.dval) {
             self.mark(m::VAL | m::DVAL);
@@ -1554,6 +1557,7 @@ impl MotorRecord {
             self.set_last_target(load.dval);
             self.internal.sent = Sent::rested(load.sent);
             self.internal.dol_refused = dol;
+            self.internal.dol = None;
         }
         self.set_userlimits();
         self.pos.rbv = coordinate::dial_to_user(self.pos.drbv, self.conv.dir, self.pos.off);

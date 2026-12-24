@@ -2259,6 +2259,43 @@ fn a_put_dropped_behind_a_stop_is_posted_as_dropped() {
     }
 }
 
+/// No refusal could go back to a last target that has no step count.
+#[test]
+fn a_dol_value_no_axis_has_is_no_last_target_behind_a_stop() {
+    for value in [f64::NAN, 1e300] {
+        for set in [0, 1] {
+            let mut axis = Axis::led_to_five();
+            axis.set("FOFF", 1);
+            axis.set("SET", set);
+            axis.source(value);
+            assert_eq!(axis.pass(), []);
+            axis.set("STOP", 1);
+            assert_eq!(axis.pass(), [Stop]);
+            assert_eq!(axis.target(), [5.0; 4], "{value}, SET {set}");
+            axis.source(5.0);
+            assert_eq!(axis.stopped(3.0), []);
+            assert_eq!(axis.pass(), []);
+            assert_eq!((axis.target(), axis.rec.stat.dmov), ([5.0; 4], 1));
+        }
+    }
+}
+
+/// The controller never got the load of 50.
+#[test]
+fn a_load_the_port_refused_is_no_last_target_behind_a_stop() {
+    let mut axis = Axis::led_to_five();
+    assert_eq!(axis.stopped(5.0), []);
+    axis.set("FOFF", 1);
+    axis.set("SET", 1);
+    axis.source(50.0);
+    assert_eq!(axis.pass(), [Load(50.0)]);
+    axis.refuse(&[50.0]);
+    axis.put("DVAL", EpicsValue::Double(4.0));
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), [Stop]);
+    assert_eq!(axis.target(), [5.0; 4]);
+}
+
 #[test]
 fn a_value_dol_gave_before_the_loop_was_opened_is_new_again() {
     for closed_before in [false, true] {

@@ -92,15 +92,22 @@ impl LinkEvents {
         None
     }
 
-    /// C `connectionCallback`'s size-or-type-change clear, string half
-    /// (`dbCa.c:878-903`): a connect under another description drops the
-    /// string monitor, and the next string read re-adds it.
-    fn drop_stale_string(&self, native: (DbFieldType, u32)) {
+    /// What a connect clears, so that what the link serves came over the
+    /// live connection. The value goes at every connect, and a read fails
+    /// until the first event (`usedelements = 0`, `dbCa.c:907`); C keeps
+    /// `gotInString` and reads the string from before the outage as good.
+    /// A string monitor opened for another description goes as a whole
+    /// (`dbCa.c:878-903`), and the next string read re-adds it.
+    fn begin(&self, native: (DbFieldType, u32)) {
+        self.store.forget_native();
         let mut slot = self.string.lock();
-        let stale = slot
-            .as_ref()
-            .is_some_and(|m| m.native != native)
-            .then(|| slot.take());
+        let stale = match slot.as_ref() {
+            Some(m) if m.native == native => {
+                m.value.store(None);
+                None
+            }
+            _ => slot.take(),
+        };
         drop(slot);
         drop(stale);
     }
@@ -126,24 +133,6 @@ impl LinkEvents {
     }
 }
 
-/// True iff a cached snapshot remains servable: the value's CA-wire DBR
-/// type and the channel native element count it was taken under both still
-/// equal the channel's current native description. Mirrors C
-/// `dbCa.c:835-859`, which refuses the old cache once a reconnect changes
-/// the element count or DBR type, until a matching monitor event
-/// repopulates it (`dbCaGetLink` invalid-cache path `dbCa.c:455-464`).
-///
-/// Pure (no `self`) so the type/count gate is unit-testable without a live
-/// CA channel — the same factoring as [`LinkConnState::sync`].
-fn cache_native_matches(
-    cached_type: DbFieldType,
-    cached_count: u32,
-    current_type: DbFieldType,
-    current_count: u32,
-) -> bool {
-    cached_type == current_type && cached_count == current_count
-}
-
 /// Errors from the CA-link resolver setup path.
 #[derive(Debug, thiserror::Error)]
 pub enum CaLinkError {
@@ -159,11 +148,8 @@ pub enum CaLinkError {
 /// thing the synchronous [`LinkSet`] read path touches. An opaque
 /// handle, opened by [`LinkSet::connect_link`] for one record link.
 pub struct CaLink {
-    /// Latest monitor snapshot plus the native description it was produced
-    /// under. `None` until the first event arrives (channel not yet
-    /// connected / no value cached) — the C `dbCaGetLink` "not connected"
-    /// case. Served only while the cached description still matches the
-    /// channel's current native description (see [`CaLinkGet::cached`]).
+    /// The connection's last events, none before its first: the C
+    /// `dbCaGetLink` "not connected" case.
     events: Arc<LinkEvents>,
     /// Live-connection flag, mirroring `pvalink`'s
     /// `PvaLink::monitor_connected`, moved by [`LinkIntake::connection`]
@@ -558,15 +544,10 @@ impl CaLink {
     }
 
     /// Current cached value, or `None` when the link is not servable: no
-    /// event yet, the circuit is down, READ access is denied, or the cached
-    /// snapshot's type/count no longer matches the channel after an
-    /// upstream type/count change (C `dbCaGetLink` "not connected" /
-    /// invalid-cache paths). A non-servable link serves no value, so a
-    /// downstream IOC outage or type change does not leak a stale/
-    /// mis-shaped value into the owning record. Unlike
-    /// [`CaLinkGet::read`] it does not mark the link a native input:
-    /// `wait_for_link_connected` and other helpers poll it, and C marks
-    /// only on a link read.
+    /// event since the connect, the circuit is down, or READ access is
+    /// denied. Unlike [`CaLinkGet::read`] it does not mark the link a native
+    /// input: `wait_for_link_connected` and other helpers poll it, and C
+    /// marks only on a link read.
     pub fn value(&self) -> Option<EpicsValue> {
         // C `dbCaGetLink`'s full gate is `!pca->isConnected ||
         // !pca->hasReadAccess` (`dbCa.c:430-435`). The read-access half
@@ -685,14 +666,10 @@ impl CaLinkGet for CaLink {
     }
 
     fn cached<R>(&self, f: impl FnOnce(&Snapshot) -> R) -> Option<R> {
-        let (cur_type, cur_count) = self.connected.native()?;
-        self.events
-            .store
-            .with_native(|snapshot, native_count| {
-                cache_native_matches(snapshot.value.dbr_type(), native_count, cur_type, cur_count)
-                    .then(|| f(snapshot))
-            })
-            .flatten()
+        if !self.connected.is_set() {
+            return None;
+        }
+        self.events.store.with_native(|snapshot, _| f(snapshot))
     }
 
     /// `dbCa.c:1218-1235`: subscribe once.
@@ -1087,7 +1064,7 @@ impl LinkIntake {
         if !self.connected.is_set()
             && let Some(native) = state.connection()
         {
-            self.events.drop_stale_string(native);
+            self.events.begin(native);
             // `CA_GET_ATTRIBUTES` (`dbCa.c:880`).
             let _ = self.fetches.send(self.attributes.begin());
         }
@@ -2256,80 +2233,62 @@ mod tests {
         assert!(state.mark_disconnected());
     }
 
-    /// BUG 1 regression: the `is_connected()` / `value()` gating logic
-    /// itself — a link with a populated cache but a `false` connected
-    /// flag must report not-connected and serve no value. This is the
-    /// state during an upstream outage (cache holds the last
-    /// Snapshot, circuit is down).
-    #[test]
-    fn bug1_disconnected_link_serves_no_stale_value() {
-        // Reproduce the exact gate `is_connected()` / `value()` apply:
-        // both require `connected == true`.
-        let cache: Arc<ArcSwap<Option<Snapshot>>> = Arc::new(ArcSwap::from_pointee(None));
-        let connected = Arc::new(AtomicBool::new(false));
-
-        // Populate the cache with a stale snapshot, circuit still down.
-        cache.store(Arc::new(Some(Snapshot::new(
-            EpicsValue::Double(42.0),
-            0,
-            0,
-            std::time::SystemTime::UNIX_EPOCH,
-        ))));
-
-        // Gate: cache is present but connected is false.
-        let is_connected = connected.load(Ordering::Acquire) && cache.load().as_ref().is_some();
-        assert!(
-            !is_connected,
-            "a disconnected link must report not-connected even with a cached snapshot"
-        );
-        let value = if connected.load(Ordering::Acquire) {
-            cache.load().as_ref().as_ref().map(|s| s.value.clone())
-        } else {
-            None
+    /// What a link serves came over the live connection: a connect empties
+    /// the native value and the open string monitor's, keeps the stamp
+    /// (`dbCa.c:905-907`), and drops a string monitor opened for another
+    /// type or count (`dbCa.c:878-903`).
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_connect_empties_the_links_value() {
+        let reactor = task::Reactor::current().expect("test runtime");
+        let connected = Arc::new(cp_link_state());
+        let (intake, _fetches) = intake(&connected);
+        let events = intake.events.clone();
+        let native = |count| (DbFieldType::Enum, count);
+        let state = |count| {
+            let rights = AccessRights {
+                read: true,
+                write: true,
+            };
+            ConnState::INITIAL.connected(rights, Some(DbFieldType::Enum), count)
         };
-        assert!(
-            value.is_none(),
-            "a disconnected link must serve no stale value"
-        );
+        let value = || events.store.with_native(|s, _| s.value.to_f64());
+        let open = |_| AbortOnDrop(reactor.spawn(std::future::pending::<()>()));
+        let fill = || {
+            let slot = events.string.lock();
+            let monitor = slot.as_ref().expect("the open monitor");
+            let one = Snapshot::new(
+                EpicsValue::String("one".into()),
+                0,
+                0,
+                std::time::SystemTime::UNIX_EPOCH,
+            );
+            LinkEventStore::default().note_string(&monitor.value, one);
+        };
+        let string = || {
+            let read = events.read_string(native(1), |_| unreachable!("the monitor is open"));
+            read.map(|s| s.value().as_str_lossy().into_owned())
+        };
 
-        // Circuit comes back — both gates open.
-        connected.store(true, Ordering::Release);
-        let is_connected = connected.load(Ordering::Acquire) && cache.load().as_ref().is_some();
-        assert!(
-            is_connected,
-            "reconnected link with cache must be connected"
-        );
-    }
+        intake.connection(state(1));
+        assert_eq!(value(), None);
+        intake.value(double(1.0));
+        assert!(events.read_string(native(1), open).is_none());
+        fill();
+        assert_eq!((value(), string()), (Some(Some(1.0)), Some("one".into())));
 
-    /// BRIDGE-106 regression: after an upstream reconnect changes the DBR
-    /// type or element count, the snapshot cached under the old description
-    /// is no longer servable (so `value()`/`is_connected()` report nothing
-    /// until a new monitor event repopulates a matching cache). Mirrors C
-    /// `dbCa.c:835-859` / the `dbCaGetLink` invalid-cache path
-    /// (`dbCa.c:455-464`). Tests the type/count gate directly — the
-    /// live-channel `CaLink::cached` is a thin wrapper. By invariant
-    /// boundary: unchanged, DBR-type-changed, element-count-changed.
-    #[test]
-    fn calink_cache_invalidated_on_native_type_or_count_change() {
-        // Unchanged description ⇒ still servable.
-        assert!(
-            cache_native_matches(DbFieldType::Double, 1, DbFieldType::Double, 1),
-            "matching scalar type+count stays servable"
-        );
-        assert!(
-            cache_native_matches(DbFieldType::Short, 10, DbFieldType::Short, 10),
-            "matching waveform type+count stays servable"
-        );
-        // DBR type changed (Short -> Double), same count ⇒ unservable.
-        assert!(
-            !cache_native_matches(DbFieldType::Short, 1, DbFieldType::Double, 1),
-            "a DBR-type change invalidates the old cache"
-        );
-        // Element count changed (NELM 10 -> 5), same type ⇒ unservable.
-        assert!(
-            !cache_native_matches(DbFieldType::Short, 10, DbFieldType::Short, 5),
-            "an element-count change invalidates the old cache"
-        );
+        intake.connection(DOWN);
+        intake.connection(state(1));
+        assert_eq!((value(), string()), (None, None), "a value of the last one");
+        assert!(events.store.stamp().is_some());
+        intake.value(double(2.0));
+        fill();
+        assert_eq!((value(), string()), (Some(Some(2.0)), Some("one".into())));
+
+        intake.connection(DOWN);
+        intake.connection(state(2));
+        assert_eq!(value(), None);
+        assert!(events.string.lock().is_none(), "another count");
     }
 
     /// Stage C3 guard, mirroring the PVA connection-scope guard

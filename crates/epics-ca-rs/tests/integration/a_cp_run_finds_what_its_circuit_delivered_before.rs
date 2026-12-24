@@ -37,6 +37,7 @@ struct Channel {
     cid: u32,
     /// The EVENT_ADD of its link's monitor.
     sub: Option<CaHeader>,
+    creates: u32,
 }
 
 #[derive(Default)]
@@ -99,12 +100,18 @@ impl Server {
                     let ch = circuit.channels.entry(name.clone()).or_default();
                     ch.cid = req.cid;
                     ch.sub = None;
+                    ch.creates += 1;
+                    let again = ch.creates > 1;
                     frames.extend(rights(req.cid, 3));
                     reply.data_type = DbFieldType::Double as u16;
                     reply.count = 1;
                     reply.cid = req.cid;
                     reply.available = u32::from(name.as_bytes()[0]);
                     frames.extend_from_slice(&reply.to_bytes());
+                    if again {
+                        // A reconnect and the CP event in one segment.
+                        frames.extend(circuit.event(CP, RECONNECTED));
+                    }
                     circuit.socket = Some(socket.try_clone().expect("the circuit"));
                 }
                 CA_PROTO_EVENT_ADD => {
@@ -113,6 +120,11 @@ impl Server {
                     let name = char::from(sid).to_string();
                     let ch = circuit.channels.get_mut(&name).expect("a channel");
                     ch.sub = Some(req);
+                    if ch.creates > 1 {
+                        // The test sends a reconnected channel's first event.
+                        self.monitored.notify_one();
+                        continue;
+                    }
                     frames.extend(event(&req, 0.0));
                 }
                 _ => continue,
@@ -171,6 +183,8 @@ impl Circuit {
     }
 }
 
+/// The CP value sent behind a channel's reconnect.
+const RECONNECTED: f64 = 1003.0;
 const INVALID: f64 = 3.0;
 
 /// The server of a process of its own, the only one its client searches.
@@ -323,6 +337,16 @@ fn a_cp_run_finds_what_its_circuit_delivered_before() {
             }
             run_of(value, &|run| run.severity == severity).await;
         }
+
+        // A connect empties the link (`usedelements = 0`, `dbCa.c:907`): the
+        // read fails until the connection's first event.
+        run_of(RECONNECTED, &|run| run.severity == INVALID).await;
+        let value = RECONNECTED + 1.0;
+        {
+            let circuit = server.monitored(INPUTS).await;
+            circuit.segment([circuit.event("B", value), circuit.event(CP, value)]);
+        }
+        run_of(value, &|run| run.inputs[1] == value && run.severity == 0.0).await;
     });
 }
 

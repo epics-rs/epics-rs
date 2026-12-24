@@ -16,8 +16,9 @@ use epics_base_rs::types::WallTime;
 use parking_lot::Mutex;
 
 use crate::program::{SeqChan, SeqProgram, SeqSs};
-use crate::pv::{EventGate, PvSystem, PvVar};
+use crate::pv::{EventGate, PvEventType, PvSystem, PvVar};
 use crate::seq::SeqThreadId;
+pub use crate::sync_sem::SyncSem;
 use crate::types::{ChId, CharPtr, EfId, PvSevr, PvStat, SeqMask};
 use crate::var::ProgramVars;
 
@@ -97,14 +98,23 @@ impl PvMeta {
 pub struct DbChan {
     /// The name after macro substitution.
     pub db_name: String,
+    /// Tells this assignment from the channel's earlier ones, whose pvs may
+    /// still call back until they are destroyed.
+    pub binding: u64,
     /// `None` between `seq` naming the channel and `seq_connect`. Cloned
     /// out under `dynamic` for a request made without it.
     pub pvid: Option<Arc<PvVar>>,
     connected: bool,
     got_monitor: bool,
+    /// One thread turns the pv's monitor on or off, without `dynamic`.
+    turning: bool,
     /// `init_chan` counted this channel in `monitor_count`; only
     /// [`ProgDyn::drop_uncreated_dbch`] releases it.
     monitor_counted: bool,
+    /// The gets and puts pending on this pv, at most one of each per state
+    /// set. They leave with the channel, so a pv assigned after it starts
+    /// with none.
+    requests: Vec<Arc<PvReq>>,
 }
 
 impl DbChan {
@@ -115,11 +125,21 @@ impl DbChan {
     pub fn got_monitor(&self) -> bool {
         self.got_monitor
     }
+
+    pub fn turning(&self) -> bool {
+        self.turning
+    }
+
+    pub fn requests(&self) -> &[Arc<PvReq>] {
+        &self.requests
+    }
 }
 
 /// `struct channel`: an assigned variable of one program instance.
 pub struct Chan<V: 'static> {
     pub def: &'static SeqChan<V>,
+    /// Written under `dynamic`, where a connect and `seq_camonitor` read
+    /// what the pv's monitor has to be.
     pub monitored: AtomicBool,
     /// What C reads as `ch->dbch ? ch->dbch->dbCount : ch->count`: the
     /// elements a buffer copy moves. Written under `dynamic`, read without
@@ -130,25 +150,28 @@ pub struct Chan<V: 'static> {
     pub var_lock: Mutex<PvMeta>,
 }
 
-/// `struct pvreq`: a pending get or put. A completion whose request is no
-/// longer the channel's pending one (`Arc::ptr_eq`) was cancelled.
+/// `struct pvreq`: a get or put, pending while it is in its [`DbChan`]. Its
+/// answer takes it out, its circuit's loss being one; so do a cancel, a
+/// timeout and `pvAssign`, after which the answer is dropped.
 pub struct PvReq {
     pub ch: ChId,
     pub ss: usize,
+    /// `Get` or `Put`.
+    pub evt: PvEventType,
+    /// Written under `dynamic`: a `SYNC` call waits on `ended`, or is about
+    /// to, and its end signals that instead of the state set's `sync_sem`.
+    pub awaited: AtomicBool,
+    pub ended: SeqEvent,
 }
 
-/// `ss->getReq[ch]` / `ss->putReq[ch]`. C's is null as soon as the request
-/// is over, whatever became of it; here its end stays until the next request,
-/// a cancel or `pvAssign`, and tells every complete call the same. A put
-/// without completion has no slot, but ends the put's.
+/// How a state set's last get or put of a channel ended; one that is
+/// pending is in the channel's [`DbChan`]. C keeps no end. This one stays
+/// until the next request, a cancel or `pvAssign`, and tells every complete
+/// call the same. A put without completion is none, but ends the put's.
 #[derive(Default, Clone)]
 pub enum ReqState {
     #[default]
     Idle,
-    Pending(Arc<PvReq>),
-    /// Pending when `pvAssign` gave the channel another pv. As in C no
-    /// answer comes, and only a timeout, a lost circuit or a cancel ends it.
-    Orphaned(Arc<PvReq>),
     Answered,
     /// Refused, lost with its circuit or out of time.
     Failed(PvFailure),
@@ -159,50 +182,6 @@ pub enum ReqState {
 }
 
 impl ReqState {
-    pub fn is_pending(&self) -> bool {
-        matches!(self, ReqState::Pending(_) | ReqState::Orphaned(_))
-    }
-
-    /// Whether `req` is the pending one.
-    pub fn awaits(&self, req: &Arc<PvReq>) -> bool {
-        matches!(self, ReqState::Pending(p) | ReqState::Orphaned(p) if Arc::ptr_eq(p, req))
-    }
-
-    /// End the pending request, with `failure` or answered. The first end
-    /// stands.
-    pub fn end(&mut self, failure: Option<PvFailure>) {
-        let orphaned = matches!(self, ReqState::Orphaned(_));
-        if self.is_pending() {
-            *self = failure.map_or(ReqState::Answered, ReqState::Failed);
-        }
-        if orphaned {
-            self.replace_pv();
-        }
-    }
-
-    /// The channel's pv lost its circuit. The requests of that circuit ended
-    /// ahead of this, and a pending one may be of the next.
-    pub fn disconnect(&mut self) {
-        if matches!(self, ReqState::Orphaned(_)) {
-            self.end(Some(PvFailure::disconnected()));
-        }
-    }
-
-    /// The next request could not be made, for `failure`. A pending one is
-    /// still the last.
-    pub fn refuse(&mut self, failure: PvFailure) {
-        if !self.is_pending() {
-            *self = ReqState::Failed(failure);
-        }
-    }
-
-    /// A put without completion was made since. A pending one is still to end.
-    pub fn supersede(&mut self) {
-        if !self.is_pending() {
-            *self = ReqState::Idle;
-        }
-    }
-
     /// The state set makes a request of the other kind, or a put without
     /// completion.
     pub fn outdate(&mut self) {
@@ -216,8 +195,7 @@ impl ReqState {
         match self {
             ReqState::Failed(failure) => *self = ReqState::Replaced(failure.status),
             ReqState::Answered => *self = ReqState::Idle,
-            ReqState::Pending(req) => *self = ReqState::Orphaned(Arc::clone(req)),
-            ReqState::Idle | ReqState::Orphaned(_) | ReqState::Replaced(_) => {}
+            ReqState::Idle | ReqState::Replaced(_) => {}
         }
     }
 }
@@ -232,6 +210,8 @@ impl ReqState {
 pub struct ProgDyn {
     /// Per channel: `None` while anonymous.
     dbch: Box<[Option<DbChan>]>,
+    /// The channels assigned so far, each one's [`DbChan::binding`].
+    bindings: u64,
     /// Event bits for flags and channels.
     pub ev_flags: Box<[SeqMask]>,
     /// The channels each event flag is synced to (index 0 unused).
@@ -254,6 +234,7 @@ impl ProgDyn {
     ) -> Self {
         ProgDyn {
             dbch: (0..num_chans).map(|_| None).collect(),
+            bindings: 0,
             ev_flags,
             synced_chans,
             synced_to,
@@ -269,9 +250,14 @@ impl ProgDyn {
         self.dbch[ch.index()].as_ref()
     }
 
-    /// `seq_connect`: store named channel `ch`'s created pv. No `&mut
-    /// DbChan` leaves here, so nothing can replace a channel without its
-    /// counts.
+    /// Whether channel `ch` still has the assignment `binding`.
+    pub fn is_bound(&self, ch: ChId, binding: u64) -> bool {
+        self.dbch(ch).is_some_and(|dbch| dbch.binding == binding)
+    }
+
+    /// `seq_connect` and `pvAssign`: store named channel `ch`'s created pv.
+    /// No `&mut DbChan` leaves here, so nothing can replace a channel
+    /// without its counts.
     pub fn set_pvid(&mut self, ch: ChId, pvid: Arc<PvVar>) {
         let dbch = self.dbch[ch.index()].as_mut();
         dbch.expect("set_pvid: the channel is anonymous").pvid = Some(pvid);
@@ -280,43 +266,43 @@ impl ProgDyn {
     /// `init_chan`: name anonymous channel `ch` `db_name`, counting it in
     /// `monitor_count` when `monitored`, the one place that count grows.
     pub fn init_dbch(&mut self, ch: ChId, db_name: String, monitored: bool) {
-        self.insert(ch, db_name, None, monitored);
+        self.insert(ch, db_name, monitored);
     }
 
-    /// `pvAssign`: assign anonymous channel `ch` to `db_name` and its new
-    /// pv, leaving `monitor_count` as `init_chan` set it, as C does.
-    pub fn assign_dbch(&mut self, ch: ChId, db_name: String, pvid: Arc<PvVar>) {
-        self.insert(ch, db_name, Some(pvid), false);
+    /// `pvAssign`: name anonymous channel `ch` `db_name`, leaving
+    /// `monitor_count` as `init_chan` set it, as C does. Returns its
+    /// binding.
+    pub fn assign_dbch(&mut self, ch: ChId, db_name: String) -> u64 {
+        self.insert(ch, db_name, false)
     }
 
     /// The caller empties the slot under the same hold; an occupied one
     /// panics.
-    fn insert(
-        &mut self,
-        ch: ChId,
-        db_name: String,
-        pvid: Option<Arc<PvVar>>,
-        monitor_counted: bool,
-    ) {
+    fn insert(&mut self, ch: ChId, db_name: String, monitor_counted: bool) -> u64 {
         let slot = &mut self.dbch[ch.index()];
         assert!(slot.is_none(), "channel {} is assigned", ch.0);
+        self.bindings += 1;
         *slot = Some(DbChan {
             db_name,
-            pvid,
+            binding: self.bindings,
+            pvid: None,
             connected: false,
             got_monitor: false,
+            turning: false,
             monitor_counted,
+            requests: Vec::new(),
         });
         self.assign_count += 1;
         if monitor_counted {
             self.monitor_count += 1;
         }
+        self.bindings
     }
 
     /// `pvAssign`'s replace and unassign: take channel `ch` out with its
     /// share of `assign_count`, `connect_count` and `got_monitor_count`;
     /// `monitor_count` stays, as `monitored` stays the variable's. The
-    /// caller destroys the pv with no lock held, as C does. C's `pvAssign`
+    /// caller destroys the pv once it holds no lock, as C does. C's `pvAssign`
     /// leaves `gotMonitorCount` counting a removed channel.
     pub fn unassign_dbch(&mut self, ch: ChId) -> Option<DbChan> {
         self.take(ch)
@@ -344,6 +330,47 @@ impl ProgDyn {
             self.got_monitor_count -= 1;
         }
         Some(dbch)
+    }
+
+    /// State set `ss`'s `evt` pending on channel `ch`.
+    pub fn pending(&self, ch: ChId, ss: usize, evt: PvEventType) -> Option<&Arc<PvReq>> {
+        let mut requests = self.dbch(ch)?.requests.iter();
+        requests.find(|r| r.ss == ss && r.evt == evt)
+    }
+
+    /// Whether `req` is still pending.
+    pub fn is_pending(&self, req: &Arc<PvReq>) -> bool {
+        self.pending(req.ch, req.ss, req.evt)
+            .is_some_and(|r| Arc::ptr_eq(r, req))
+    }
+
+    /// Make an `evt` of state set `ss` pending on channel `ch`.
+    pub fn begin_req(&mut self, ch: ChId, ss: usize, evt: PvEventType) -> Arc<PvReq> {
+        assert!(
+            self.pending(ch, ss, evt).is_none(),
+            "check_pending left a request pending"
+        );
+        let req = Arc::new(PvReq {
+            ch,
+            ss,
+            evt,
+            awaited: AtomicBool::new(false),
+            ended: SeqEvent::default(),
+        });
+        let dbch = self.dbch[ch.index()].as_mut();
+        dbch.expect("begin_req: the channel is anonymous")
+            .requests
+            .push(Arc::clone(&req));
+        req
+    }
+
+    /// Take `req` out: false when it is no longer pending.
+    pub fn end_req(&mut self, req: &Arc<PvReq>) -> bool {
+        let Some(dbch) = self.dbch[req.ch.index()].as_mut() else {
+            return false;
+        };
+        let at = dbch.requests.iter().position(|r| Arc::ptr_eq(r, req));
+        at.map(|at| dbch.requests.swap_remove(at)).is_some()
     }
 
     /// Set channel `ch`'s `connected` and `connect_count` with it: `None`
@@ -374,6 +401,24 @@ impl ProgDyn {
             }
         }
         Some(changed)
+    }
+
+    /// Channel `ch`'s monitor is turned on or off now: its next event is
+    /// the first one.
+    pub fn begin_monitor_turn(&mut self, ch: ChId) {
+        self.set_got_monitor(ch, false);
+        if let Some(dbch) = &mut self.dbch[ch.index()] {
+            dbch.turning = true;
+        }
+    }
+
+    /// The call is made; false when the channel has no longer the
+    /// assignment `binding`.
+    pub fn end_monitor_turn(&mut self, ch: ChId, binding: u64) -> bool {
+        let dbch = self.dbch[ch.index()].as_mut();
+        dbch.filter(|dbch| dbch.binding == binding)
+            .map(|dbch| dbch.turning = false)
+            .is_some()
     }
 
     pub fn assign_count(&self) -> u32 {
@@ -417,9 +462,9 @@ pub struct Sscb<V: 'static> {
     pub wakeup_time: Mutex<f64>,
     /// `syncSem`: a pv callback or another state set has something for
     /// this one.
-    pub sync_sem: SeqEvent,
+    pub sync_sem: SyncSem,
     pub dead: SeqEvent,
-    /// Per channel: its get / put.
+    /// Per channel: how its last get / put ended. Under `dynamic`.
     pub get_req: Box<[Mutex<ReqState>]>,
     pub put_req: Box<[Mutex<ReqState>]>,
     /// Per channel: the failure told last, until the next request.
@@ -499,9 +544,7 @@ pub trait ProgInstance: Send + Sync {
     /// [`Program::gate`].
     fn gate(&self) -> &EventGate;
 
-    /// An `Arc`, because `seqShow` asks each state set's
-    /// `pvGetComplete` / `pvPutComplete`.
-    fn show(self: Arc<Self>);
+    fn show(&self);
 
     fn show_sp(&self, prog_count: &mut u32);
 
@@ -551,8 +594,8 @@ impl<V: ProgramVars> ProgInstance for Program<V> {
         self.exit()
     }
 
-    fn show(self: Arc<Self>) {
-        Program::show(&self)
+    fn show(&self) {
+        Program::show(self)
     }
 
     fn show_sp(&self, prog_count: &mut u32) {
@@ -638,7 +681,7 @@ mod tests {
     fn a_channel_assigned_again_starts_unconnected_and_keeps_monitor_count() {
         let mut d = dynamic();
         assert!(d.unassign_dbch(ChId(3)).is_some());
-        d.insert(ChId(3), "new".into(), None, false);
+        d.assign_dbch(ChId(3), "new".into());
         assert_eq!(counts(&d), [3, 1, 1, 0]);
         let c = d.dbch(ChId(3)).expect("assigned");
         assert_eq!(
@@ -664,7 +707,7 @@ mod tests {
     fn a_create_failure_of_a_reassigned_channel_keeps_monitor_count() {
         let mut d = dynamic();
         assert!(d.unassign_dbch(ChId(3)).is_some());
-        d.insert(ChId(3), "new".into(), None, false);
+        d.assign_dbch(ChId(3), "new".into());
         d.drop_uncreated_dbch(ChId(3));
         assert_eq!(counts(&d), [2, 1, 1, 0]);
     }

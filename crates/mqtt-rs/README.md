@@ -156,6 +156,8 @@ app = register_z2m_commands(app);  // adds mqttZ2m* commands
 |---------|-----------|-------------|
 | `mqttDriverConfigure` | `portName brokerUrl clientId [qos] [connPvName]` | Create driver, connect to broker |
 
+`brokerUrl` is `[mqtt://|tcp://]host[:port]`, port 1883 if absent; a path after it is ignored. Any other scheme, and a port that is not a number in 1..65535, is refused with an error line and creates no port.
+
 ### Z2M Builders
 
 | Command | Arguments | Description |

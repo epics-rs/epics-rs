@@ -1958,13 +1958,10 @@ impl Task {
         let s = &mut self.scans[scan];
         s.data = 0;
 
-        // Count what the scan saves and get its units.
         let mut reqs: Vec<(&Chan, u16, u32)> = Vec::new();
         let mut slots = Vec::new();
-        s.nb_pos = 0;
         for i in 0..SCAN_NBP {
-            if s.pos[i].valid() {
-                s.nb_pos += 1;
+            if s.pos[i].saved {
                 if let Some(ch) = &c.pxeu[i] {
                     reqs.push((ch, DBR_CTRL_DOUBLE, 1));
                     slots.push((0, i));
@@ -1975,17 +1972,14 @@ impl Task {
                 }
             }
         }
-        s.nb_det = 0;
         for i in 0..SCAN_NBD {
-            if s.det[i].dxnv == XXNV_OK {
-                s.nb_det += 1;
+            if s.det[i].saved {
                 if let Some(ch) = &c.dxeu[i] {
                     reqs.push((ch, DBR_CTRL_FLOAT, 1));
                     slots.push((2, i));
                 }
             }
         }
-        s.nb_trg = s.trg.iter().filter(|t| t.txnv == XXNV_OK).count() as i32;
         s.cpt = 0;
         match ca.gets(&reqs, 2.0) {
             None => epics_base_rs::stdout_println!("saveData: Unable to get all pos/rdb/det units"),
@@ -2104,13 +2098,13 @@ impl Task {
         let mut reqs: Vec<(&Chan, u16, u32)> = Vec::new();
         let mut slots = Vec::new();
         for i in 0..SCAN_NBP {
-            if let (true, Some(ch)) = (s.pos[i].valid(), &c.rxcv[i]) {
+            if let (true, Some(ch)) = (s.pos[i].saved, &c.rxcv[i]) {
                 reqs.push((ch, DBR_DOUBLE, 1));
                 slots.push((true, i));
             }
         }
         for i in 0..SCAN_NBD {
-            if let (true, Some(ch)) = (s.det[i].dxnv == XXNV_OK, &c.dxcv[i]) {
+            if let (true, Some(ch)) = (s.det[i].saved, &c.dxcv[i]) {
                 reqs.push((ch, DBR_FLOAT, 1));
                 slots.push((false, i));
             }
@@ -2591,7 +2585,7 @@ fn fetch_arrays(ca: &Ca, c: &ScanChans, s: &mut Scan) -> bool {
     let mut reqs: Vec<(&Chan, u16, u32)> = Vec::new();
     let mut slots = Vec::new();
     for i in 0..SCAN_NBP {
-        if s.pos[i].valid() {
+        if s.pos[i].saved {
             match &c.pxra[i] {
                 None => epics_base_rs::stdout_println!(
                     "saveData:writeScanRecCompleted: Can't get {} positioner array {i}",
@@ -2606,7 +2600,7 @@ fn fetch_arrays(ca: &Ca, c: &ScanChans, s: &mut Scan) -> bool {
         }
     }
     for i in 0..SCAN_NBD {
-        if s.det[i].dxnv == XXNV_OK && s.det[i].dxda.is_some() {
+        if s.det[i].saved && s.det[i].dxda.is_some() {
             match &c.dxda[i] {
                 None => epics_base_rs::stdout_println!(
                     "saveData:writeScanRecCompleted: Can't get {} detector array {i}",
@@ -3309,6 +3303,79 @@ mod tests {
                 assert!(
                     after == before,
                     "lost at {lost_at}: a finished file changed"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// A link lost before the end takes nothing out of the file, also where
+    /// the header is written after that.
+    #[epics_base_rs::epics_test]
+    async fn a_run_keeps_the_links_it_started_with() {
+        on_task_thread(|t| {
+            RETRY_WAIT_IN_SECS.store(0, Ordering::Relaxed);
+            let dir = tempfile::tempdir().unwrap();
+            let link = |t: &mut Task, val| {
+                let (scan, i) = (1, 0);
+                t.dispatch(Msg::Pxnv { scan, i, val });
+                t.dispatch(Msg::Dxnv { scan, i, val });
+                t.dispatch(Msg::Txnv { scan, i, val });
+            };
+            let served = |t: &Task, name| t.ca.search(name).expect("served here");
+            let (point, array) = (served(t, "X"), served(t, "A"));
+            t.ca.put(Some(&point), EpicsValue::Double(4.0));
+            t.ca.put(Some(&array), EpicsValue::FloatArray(vec![7.0; 2].into()));
+            t.chans[1].rxcv[0] = Some(point.clone());
+            t.chans[1].dxcv[0] = Some(point);
+            t.chans[1].pxra[0] = Some(array.clone());
+            t.chans[1].dxda[0] = Some(array);
+            t.scans[1].bcpt = 1;
+            let mut whole = None;
+            for (lost_at, late) in [(0, true), (4, false), (0, false), (1, false), (3, false)] {
+                let sub = dir.path().join(format!("{lost_at}{late}"));
+                std::fs::create_dir(&sub).unwrap();
+                t.directory(&sub);
+                t.scans[1].counter = 1;
+                link(t, XXNV_OK);
+                let away = dir.path().join("away");
+                if late {
+                    std::fs::rename(&sub, &away).unwrap();
+                }
+                t.data(1, 0);
+                if late {
+                    std::fs::rename(&away, &sub).unwrap();
+                }
+                for step in 0..=3 {
+                    if step == lost_at {
+                        link(t, mda::XXNV_BADPV);
+                    }
+                    let s = &mut t.scans[1];
+                    if late {
+                        // the names, which nothing here serves, went as well
+                        s.pos[0].pxpv = "ERROR".into();
+                        s.det[0].dxpv = "ERROR".into();
+                    }
+                    (s.pos[0].rxcv, s.det[0].dxcv) = (9.0, 9.0);
+                    s.pos[0].pxra = vec![9.0; 2];
+                    s.det[0].dxda = Some(vec![9.0; 2]);
+                    if step < 3 {
+                        t.dispatch(Msg::Cpt { scan: 1, val: step });
+                    }
+                    if step == 2 && !late {
+                        let points = files(&sub).remove("t_0001.mda").unwrap();
+                        let has = |v: &[u8]| points.windows(v.len()).any(|w| w == v);
+                        assert!(has(&4f64.to_be_bytes()) && has(&4f32.to_be_bytes()));
+                    }
+                }
+                t.data(1, 1);
+                let saved = files(&sub).remove("t_0001.mda").unwrap();
+                let has = |v: &[u8]| saved.windows(v.len()).any(|w| w == v);
+                assert!(has(&7f64.to_be_bytes()) && has(&7f32.to_be_bytes()));
+                assert_eq!(
+                    *whole.get_or_insert(saved.clone()),
+                    saved,
+                    "lost at {lost_at}, header late: {late}"
                 );
             }
         })

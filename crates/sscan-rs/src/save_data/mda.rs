@@ -63,6 +63,8 @@ pub(crate) use debug;
 /// One positioner and its readback (`pxnv` … `rxcv`).
 #[derive(Debug, Clone)]
 pub struct Positioner {
+    /// In the header of this run, whatever its links do until the end.
+    pub saved: bool,
     pub pxnv: i16,
     pub pxpv: PvString,
     pub pxds: PvString,
@@ -83,6 +85,7 @@ pub struct Positioner {
 impl Default for Positioner {
     fn default() -> Self {
         Self {
+            saved: false,
             pxnv: XXNV_NOPV,
             pxpv: PvString::new(),
             pxds: PvString::new(),
@@ -109,6 +112,7 @@ impl Positioner {
 /// One detector (`dxnv` … `dxcv`).
 #[derive(Debug, Clone)]
 pub struct Detector {
+    pub saved: bool,
     pub dxnv: i16,
     pub dxpv: PvString,
     pub dxds: PvString,
@@ -123,6 +127,7 @@ pub struct Detector {
 impl Default for Detector {
     fn default() -> Self {
         Self {
+            saved: false,
             dxnv: XXNV_NOPV,
             dxpv: PvString::new(),
             dxds: PvString::new(),
@@ -137,6 +142,7 @@ impl Default for Detector {
 /// One trigger (`txnv` … `txpvRec`).
 #[derive(Debug, Clone)]
 pub struct Trigger {
+    pub saved: bool,
     pub txnv: i16,
     /// 0 when the trigger is another sscan record's `.EXSC`.
     pub txsc: i16,
@@ -148,6 +154,7 @@ pub struct Trigger {
 impl Default for Trigger {
     fn default() -> Self {
         Self {
+            saved: false,
             txnv: XXNV_NOPV,
             txsc: 1,
             txpv: PvString::new(),
@@ -277,8 +284,15 @@ pub fn begin(scans: &mut [Scan], i: usize, saved: bool) {
         .next_outer
         .filter(|&o| scans[o].inner_runs < scans[o].npts);
     scans[i].outer = outer;
-    scans[i].inner_runs = 0;
-    scans[i].npts = scans[i].next_npts;
+    let s = &mut scans[i];
+    s.inner_runs = 0;
+    s.npts = s.next_npts;
+    s.pos.iter_mut().for_each(|p| p.saved = p.valid());
+    s.det.iter_mut().for_each(|d| d.saved = d.dxnv == XXNV_OK);
+    s.trg.iter_mut().for_each(|t| t.saved = t.txnv == XXNV_OK);
+    s.nb_pos = s.pos.iter().filter(|p| p.saved).count() as i32;
+    s.nb_det = s.det.iter().filter(|d| d.saved).count() as i32;
+    s.nb_trg = s.trg.iter().filter(|t| t.saved).count() as i32;
     if let Some(o) = outer {
         scans[i].slot = scans[o].inner_runs;
         scans[o].inner_runs += 1;
@@ -695,7 +709,7 @@ fn write_in_progress_body(pscan: &mut Scan, fd: &mut MdaFile) -> Option<()> {
 
     if pscan.nb_pos != 0 {
         for (n, p) in pscan.pos.iter().enumerate() {
-            if p.valid() {
+            if p.saved {
                 debug!(3, "saveData:writeScanRecInProgress: Pos[{n}] info\n");
                 ok &= fd.int(n as i32);
                 for s in [
@@ -711,7 +725,7 @@ fn write_in_progress_body(pscan: &mut Scan, fd: &mut MdaFile) -> Option<()> {
     }
     if pscan.nb_det != 0 {
         for (n, d) in pscan.det.iter().enumerate() {
-            if d.dxnv == XXNV_OK {
+            if d.saved {
                 debug!(3, "saveData:writeScanRecInProgress: Det[{n}] info\n");
                 ok &= fd.int(n as i32);
                 for s in [&d.dxpv, &d.dxds, &d.dxeu] {
@@ -725,7 +739,7 @@ fn write_in_progress_body(pscan: &mut Scan, fd: &mut MdaFile) -> Option<()> {
     }
     if pscan.nb_trg != 0 {
         for (n, t) in pscan.trg.iter().enumerate() {
-            if t.txnv == XXNV_OK {
+            if t.saved {
                 debug!(3, "saveData:writeScanRecInProgress: Trg[{n}] info\n");
                 ok &= fd.int(n as i32);
                 ok &= fd.counted_string(t.txpv.as_bytes());
@@ -742,7 +756,7 @@ fn write_in_progress_body(pscan: &mut Scan, fd: &mut MdaFile) -> Option<()> {
     let mut data_size = 0;
     if pscan.nb_pos != 0 {
         for (n, p) in pscan.pos.iter_mut().enumerate() {
-            if p.valid() {
+            if p.saved {
                 debug!(
                     3,
                     "saveData:writeScanRecInProgress: Allocate space for Pos[{n}]\n"
@@ -754,7 +768,7 @@ fn write_in_progress_body(pscan: &mut Scan, fd: &mut MdaFile) -> Option<()> {
     }
     if pscan.nb_det != 0 {
         for (n, d) in pscan.det.iter_mut().enumerate() {
-            if d.dxnv == XXNV_OK {
+            if d.saved {
                 debug!(
                     3,
                     "saveData:writeScanRecInProgress: Allocate space for Det[{n}]\n"
@@ -846,10 +860,10 @@ pub fn write_scan_rec_completed(
         "saveData:writeScanRecCompleted({}): bcpt={}\n", scan.name, scan.bcpt
     );
 
-    // A valid detector with no array yet gets one (C allocates it here).
+    // A saved detector with no array yet gets one (C allocates it here).
     if scan.nb_det != 0 {
         for (n, d) in scan.det.iter_mut().enumerate() {
-            if d.dxnv == XXNV_OK && d.dxda.is_none() {
+            if d.saved && d.dxda.is_none() {
                 d.dxda = Some(vec![0.0; scan.mpts.max(0) as usize]);
                 epics_base_rs::stdout_println!(
                     "saveData:writeScanRecCompleted: Allocated array for det {}.D{:02}DA",
@@ -865,7 +879,7 @@ pub fn write_scan_rec_completed(
     // Zero the points the scan did not acquire.
     let (bcpt, npts) = (scan.bcpt.max(0) as usize, scan.npts.max(0) as usize);
     if scan.nb_pos != 0 {
-        for p in scan.pos.iter_mut().filter(|p| p.valid()) {
+        for p in scan.pos.iter_mut().filter(|p| p.saved) {
             for v in p.pxra.iter_mut().take(npts).skip(bcpt) {
                 *v = 0.0;
             }
@@ -929,7 +943,7 @@ fn write_completed_body(
 ) -> bool {
     let mut ok = true;
     if scan.nb_pos != 0 {
-        for p in scan.pos.iter().filter(|p| p.valid()) {
+        for p in scan.pos.iter().filter(|p| p.saved) {
             ok &= fd.setpos(p.pxra_fpos);
             if !ok {
                 return false;
@@ -938,7 +952,7 @@ fn write_completed_body(
         }
     }
     if scan.nb_det != 0 {
-        for d in scan.det.iter().filter(|d| d.dxnv == XXNV_OK) {
+        for d in scan.det.iter().filter(|d| d.saved) {
             if let Some(dxda) = &d.dxda {
                 ok &= fd.setpos(d.dxda_fpos);
                 if !ok {
@@ -987,7 +1001,7 @@ fn write_completed_body(
     ok
 }
 
-/// The file half of `proc_scan_cpt`: point `cpt` of every valid
+/// The file half of `proc_scan_cpt`: point `cpt` of every saved
 /// positioner (`rxcv`) and detector (`dxcv`).
 pub fn write_cpt(scan: &Scan, env: &mut impl Env) {
     let mut fd = match open(&scan.ffname, false) {
@@ -1014,14 +1028,14 @@ fn write_cpt_body(scan: &Scan, fd: &mut MdaFile) -> bool {
         return false;
     }
     if scan.nb_pos != 0 {
-        for p in scan.pos.iter().filter(|p| p.valid()) {
+        for p in scan.pos.iter().filter(|p| p.saved) {
             if !(fd.setpos(p.pxra_fpos + (scan.cpt - 1) * 8) && fd.double(p.rxcv)) {
                 return false;
             }
         }
     }
     if scan.nb_det != 0 {
-        for d in scan.det.iter().filter(|d| d.dxnv == XXNV_OK) {
+        for d in scan.det.iter().filter(|d| d.saved) {
             if !(fd.setpos(d.dxda_fpos + (scan.cpt - 1) * 4) && fd.float(d.dxcv)) {
                 return false;
             }
@@ -1188,12 +1202,6 @@ mod tests {
         };
     }
 
-    fn count(s: &mut Scan) {
-        s.nb_pos = s.pos.iter().filter(|p| p.valid()).count() as i32;
-        s.nb_det = s.det.iter().filter(|d| d.dxnv == XXNV_OK).count() as i32;
-        s.nb_trg = s.trg.iter().filter(|t| t.txnv == XXNV_OK).count() as i32;
-    }
-
     fn point(s: &mut Scan, cpt: i64, env: &mut TestEnv) {
         for (i, p) in s.pos.iter_mut().enumerate() {
             p.rxcv = -((i + 1) as f64) - cpt as f64 * 0.125;
@@ -1225,7 +1233,6 @@ mod tests {
 
     fn start(scans: &mut [Scan], i: usize, retry: Retry, env: &mut TestEnv) {
         begin(scans, i, true);
-        count(&mut scans[i]);
         scans[i].cpt = 0;
         scans[i].stamp = STAMP.into();
         scans[i].saved_seek_pos = 0;

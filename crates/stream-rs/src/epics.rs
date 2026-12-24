@@ -72,7 +72,7 @@ use epics_libcom_rs::runtime::stdio::stdout_bytes;
 use parking_lot::{Condvar, Mutex};
 
 use crate::StreamBuffer;
-use crate::bus::{DriverCallback, DriverCallbackKind, Released, StreamIoStatus};
+use crate::bus::{ClientBus, DriverCallback, DriverCallbackKind, Released, StreamIoStatus};
 use crate::core::{
     ABORTED, ACCEPT_INPUT, DriverGate, Entry, INIT_RUN, Parsed, ProtocolResult, RunId, SCAN_TRIED,
     StartMode, StreamCore, StreamCoreHooks, StreamCoreLock, ValueMatch,
@@ -492,10 +492,14 @@ impl RecordSlot {
 /// bytes. The one that reaches it is kept whole.
 const INBOX_SIZE: usize = 1 << 20;
 
-/// The `status` and `convert` an `@init` run ended with.
-struct InitEnd {
-    status: i64,
-    convert: i64,
+/// What came of an `@init` run.
+enum InitEnd {
+    /// It could not be started.
+    Refused,
+    Ended {
+        status: i64,
+        convert: i64,
+    },
 }
 
 /// What the gate and the device support share outside the core.
@@ -554,7 +558,7 @@ struct Shared {
 /// The bus driver's callbacks, for the record's next hold to run, and the
 /// entries a suspended run puts off ([`StreamCoreHooks::put_off`]). Each has
 /// its effect in the order they came in, and before any protocol the record
-/// starts after them ([`Shared::start_protocol`]).
+/// starts after them ([`Shared::make_way`]).
 #[derive(Default)]
 struct Inbox {
     /// While it holds any, a landing is owed and the
@@ -767,14 +771,32 @@ impl Shared {
         *self.init_done.lock() = None;
     }
 
-    /// `startProtocol(startMode)`, the record lent.
-    fn start_protocol(&self, lock: &StreamCoreLock<StreamHooks>, start_mode: StartMode) -> bool {
-        self.make_way(lock);
-        lock.start_protocol(start_mode)
+    /// Whether the record's cycle that shows how its last run ended is still
+    /// to come: no run starts before it, whose end would take its status.
+    fn cycle_comes_first(&self, lock: &StreamCoreLock<StreamHooks>) -> bool {
+        matches!(lock.lock().hooks.run.get(), Run::Finished { .. })
+    }
+
+    /// `startProtocol(mode)` of an I/O Intr or `@init` run, the record lent.
+    /// After a cycle that [comes first](Self::cycle_comes_first) it is
+    /// [`Self::restart`] that starts it, and what the device sends an I/O Intr
+    /// one from here on is its input.
+    fn start_in_turn(&self, lock: &StreamCoreLock<StreamHooks>, mode: StartMode) -> bool {
+        let core = lock.lock();
+        let io_intr = mode == StartMode::StartAsync;
+        // the bus takes no input before it is asked
+        if !self.cycle_comes_first(lock) || io_intr && !core.bus().bus_supports_async_read() {
+            return lock.start_protocol(mode);
+        }
+        core.hooks.turn.set(Turn::Due(mode));
+        if io_intr {
+            core.flags.set(core.flags.get() | ACCEPT_INPUT);
+        }
+        true
     }
 
     /// The I/O Intr run of a record with that SCAN, lent. A run that goes on
-    /// brings it back at its end ([`Self::restart_io_intr`]), and
+    /// or is due brings it back at its end ([`Self::restart`]), and
     /// `initHookAfterIocRunning` in an IOC not running.
     fn start_io_intr(
         &self,
@@ -787,11 +809,13 @@ impl Shared {
             return;
         }
         self.run_inbox(lock);
-        if lock.lock().running() {
+        let core = lock.lock();
+        if core.running() || core.hooks.turn.get() == Turn::Due(StartMode::StartInit) {
             return;
         }
+        drop(core);
         debug!(says(&self.name));
-        if !lock.start_protocol(StartMode::StartAsync) {
+        if !self.start_in_turn(lock, StartMode::StartAsync) {
             stream_error(&cmsg!(format!(
                 "{}: Can't {start} \"I/O Intr\" protocol\n",
                 self.name
@@ -799,23 +823,29 @@ impl Shared {
         }
     }
 
-    /// [`Self::start_io_intr`] after a run that has ended by itself, once.
-    fn restart_io_intr(
+    /// The start that is [due](Turn::Due), once, the record lent.
+    fn restart(
         &self,
         lock: &StreamCoreLock<StreamHooks>,
         scan: ScanType,
         says: impl FnOnce(&str) -> String,
     ) {
-        let due = {
-            let core = lock.lock();
-            let due = core.hooks.turn.get() == Turn::Due;
-            if due {
-                core.hooks.turn.set(Turn::None);
-            }
-            due
+        let core = lock.lock();
+        let Turn::Due(mode) = core.hooks.turn.get() else {
+            return;
         };
-        if due {
+        core.hooks.turn.set(Turn::None);
+        drop(core);
+        if mode != StartMode::StartInit {
             self.start_io_intr(lock, scan, "restart", says);
+            return;
+        }
+        let waiting = self.init_done.lock().clone();
+        if !self.start_in_turn(lock, mode)
+            && let Some(done) = waiting
+        {
+            *self.init_done.lock() = None;
+            self.signal_init_done(done, InitEnd::Refused);
         }
     }
 
@@ -825,11 +855,25 @@ impl Shared {
         self.make_way(lock);
         let (done, wait) = mpsc::channel();
         *self.init_done.lock() = Some(done);
-        if lock.start_protocol(StartMode::StartInit) {
+        if self.start_in_turn(lock, StartMode::StartInit) {
             return Some(wait);
         }
         *self.init_done.lock() = None;
         None
+    }
+
+    /// [`Self::start_init`] for `iocRun`, with nothing held. It ends a run of
+    /// the record's own first; C starts over it and leaves the record active.
+    fn init_at_run(&self, lock: &StreamCoreLock<StreamHooks>) -> Option<mpsc::Receiver<InitEnd>> {
+        self.held(|_| {
+            self.run_inbox(lock);
+            let core = lock.lock();
+            if core.hooks.run.get() == Run::Active {
+                core.finish_protocol(ProtocolResult::Abort);
+            }
+            drop(core);
+            self.start_init(lock)
+        })?
     }
 
     /// [`Self::run_inbox`] on a thread that holds the record and may not let
@@ -911,6 +955,14 @@ impl Shared {
         };
         if !queued {
             // refused: no run will come for it
+            self.process_due.store(false, Ordering::Release);
+            if let Some(lock) = self.lock.get().and_then(Weak::upgrade) {
+                let core = lock.lock();
+                core.hooks.cycle_over();
+                if core.hooks.turn.get() == Turn::Due(StartMode::StartInit) {
+                    *self.init_done.lock() = None;
+                }
+            }
             self.served(request);
         }
     }
@@ -964,19 +1016,35 @@ impl Shared {
         let hooks = &core.hooks;
         let name = self.name.as_str();
         debug!(format!("Stream::process({name})\n"));
-        let Some((completing, proc_field, tpro)) = self.slot.with(|_, common| {
+        let run = hooks.run.get();
+        if run == Run::Active {
+            // begun by a pass after the one the owed cycle was to show
+            return true;
+        }
+        let Some((io_intr, proc_field, tpro)) = self.slot.with(|_, common| {
             (
-                hooks.run.get() == Run::Active || common.scan == ScanType::IoIntr,
+                common.scan == ScanType::IoIntr,
                 common.proc_field,
                 common.tpro,
             )
         }) else {
             return false;
         };
-        if completing {
-            // C's record clears PACT at the end of this pass.
+        if let Run::Finished { pact, status } = run {
             hooks.run.set(Run::Idle);
-            return self.complete(hooks);
+            if io_intr || pact {
+                // C's record clears PACT at the end of this pass.
+                return self.complete(hooks, status);
+            }
+            // SCAN is no longer "I/O Intr". An input shows what that run read,
+            // and the process callback starts the run of a pass that came
+            // before it; an output has this pass's value to write.
+            let shown = self.show_alarm(hooks, status);
+            if !self.record_type.get().is_some_and(|t| t.is_output()) {
+                return shown;
+            }
+        } else if io_intr {
+            return self.complete(hooks, hooks.status.get());
         }
         debug!(format!("Stream::process({name}) start\n"));
         // before the status is this run's
@@ -1019,24 +1087,27 @@ impl Shared {
             // bus already finished the protocol, and protocolFinishHook
             // (:1036-1041) requested no processCallback as PACT was still
             // 0, so the record stays active for good: this pass completes.
-            return self.complete(hooks);
+            return self.complete(hooks, hooks.status.get());
         }
         hooks.run.set(Run::Active);
         true
     }
 
-    /// `Stream::process()`'s completing pass, the record lent: whether the
-    /// record goes on.
-    fn complete(&self, hooks: &StreamHooks) -> bool {
+    /// `Stream::process()`'s completing pass after a run that ended with
+    /// `status`, the record lent: whether the record goes on.
+    fn complete(&self, hooks: &StreamHooks, status: i64) -> bool {
+        self.slot.with(|_, common| common.proc_field = 0);
+        self.show_alarm(hooks, status)
+    }
+
+    /// The alarm of a run that ended with `status`, given to the record, lent;
+    /// whether there is none.
+    fn show_alarm(&self, hooks: &StreamHooks, status: i64) -> bool {
         let name = self.name.as_str();
-        let status = hooks.status.get();
-        self.slot.with(|_, common| {
-            common.proc_field = 0;
-            if status != NO_ALARM as i64 {
-                rec_gbl_set_sevr(common, status as u16, AlarmSeverity::Invalid);
-            }
-        });
         if status != NO_ALARM as i64 {
+            self.slot.with(|_, common| {
+                rec_gbl_set_sevr(common, status as u16, AlarmSeverity::Invalid);
+            });
             debug!(format!(
                 "Stream::process({name}) error status={} ({status})\n",
                 alarm_text(status)
@@ -1134,6 +1205,9 @@ enum Run {
     FinishedInline,
     /// The protocol `process` started is running: C's `record->pact` 1.
     Active,
+    /// That one, `pact`, or an I/O Intr run has ended with `status`: the
+    /// record's cycle that shows it is requested.
+    Finished { pact: bool, status: i64 },
 }
 
 /// Where the core's run stands for the one after it.
@@ -1142,8 +1216,9 @@ enum Turn {
     /// No run to follow: none yet, or the last was aborted.
     None,
     Running,
-    /// The run has ended by itself: an I/O Intr record's next one is due.
-    Due,
+    /// The run to start after the record's cycle: an I/O Intr record's next,
+    /// once one has ended by itself, or an `@init` run.
+    Due(StartMode),
 }
 
 /// `epicsAlarmConditionStrings[status]`, or "ERROR" outside it.
@@ -1186,7 +1261,11 @@ impl CallbackBody for RecordProcess {
         if let Some(lock) = shared.lock.get().and_then(Weak::upgrade) {
             // restart protocol for next turn
             shared.held(|scan| {
-                shared.restart_io_intr(&lock, scan, |name| {
+                if !shared.process_due.load(Ordering::Acquire) {
+                    // a simulated record's cycle asks no device
+                    lock.lock().hooks.cycle_over();
+                }
+                shared.restart(&lock, scan, |name| {
                     format!("recordProcessCallback({name}) restart async protocol\n")
                 });
             });
@@ -1202,13 +1281,24 @@ impl Shared {
         // This will call streamReadWrite.
         debug!(format!("recordProcessCallback({name}) processing record\n"));
         let output = self.record_type.get().is_some_and(|t| t.is_output());
-        let pending = self.device_done.lock().take();
+        let lock = self.lock.get().and_then(Weak::upgrade);
+        let pending = {
+            let core = lock.as_ref().map(|lock| lock.lock());
+            if core
+                .as_ref()
+                .is_some_and(|core| core.hooks.run.get() == Run::Active)
+            {
+                // a pass before this one took the cycle over
+                return;
+            }
+            self.device_done.lock().take()
+        };
         if let (true, Some(done)) = (output, pending) {
             // An output's pass ends with the device's completion, which runs
             // no device code: the record type's I/O entry runs here. With no
             // pass pending (I/O Intr) the record processes, as C's
             // rset->process does for every record.
-            let stream = self.lock.get().and_then(Weak::upgrade).map(|lock| Stream {
+            let stream = lock.map(|lock| Stream {
                 lock,
                 shared: self.clone(),
             });
@@ -1325,6 +1415,13 @@ pub struct StreamHooks {
 }
 
 impl StreamHooks {
+    /// The cycle [`Run::Finished`] waits for has been, or will not be.
+    fn cycle_over(&self) {
+        if matches!(self.run.get(), Run::Finished { .. }) {
+            self.run.set(Run::Idle);
+        }
+    }
+
     fn with_record<R>(&self, f: impl FnOnce(&mut dyn Record, &mut CommonFields) -> R) -> Option<R> {
         self.shared.slot.with(f)
     }
@@ -1821,16 +1918,24 @@ impl StreamCoreHooks for StreamHooks {
             result.to_str()
         ));
         let ended = result != ProtocolResult::Abort;
-        let turn = self
-            .turn
-            .replace(if ended { Turn::Due } else { Turn::None });
-        if !ended && turn != Turn::Running {
+        let turn = self.turn.replace(if ended {
+            Turn::Due(StartMode::StartAsync)
+        } else {
+            Turn::None
+        });
+        let flags = core.flags.get();
+        // one still due ends as one that runs
+        let init = match turn {
+            Turn::Running => flags & (INIT_RUN | ABORTED) == INIT_RUN,
+            due => due == Turn::Due(StartMode::StartInit),
+        };
+        if !ended && !init && turn != Turn::Running {
             // An abort after the run's end, which has asked for the
             // record's cycle: C asks again and sends the output twice.
             return;
         }
         let run = self.run.get();
-        let pact = run == Run::Active;
+        let pact = matches!(run, Run::Active | Run::Finished { pact: true, .. });
         let (io_intr, proc_field, tpro) = self
             .with_record(|_, c| (c.scan == ScanType::IoIntr, c.proc_field, c.tpro))
             .unwrap_or((false, 0, 0));
@@ -1845,7 +1950,6 @@ impl StreamCoreHooks for StreamHooks {
             );
             stream_debug_print(Some(core.name()), 0, &msg);
         }
-        let flags = core.flags.get();
         let status = match result {
             ProtocolResult::Success => {
                 if flags & VALUE_RECEIVED != 0 {
@@ -1880,7 +1984,7 @@ impl StreamCoreHooks for StreamHooks {
             core.flags.set(core.flags.get() | ACCEPT_INPUT);
         }
         let terminating = TERMINATING.load(Ordering::Acquire);
-        if turn == Turn::Running && flags & (INIT_RUN | ABORTED) == INIT_RUN {
+        if init {
             let waited = self.shared.init_done.lock().take();
             // C tests `record->proc` alone, which a put to a disabled record
             // leaves at 2 whatever run this is
@@ -1892,7 +1996,7 @@ impl StreamCoreHooks for StreamHooks {
                 if let Some(done) = waited {
                     let (status, convert) = (self.status.get(), self.convert.get());
                     self.shared
-                        .signal_init_done(done, InitEnd { status, convert });
+                        .signal_init_done(done, InitEnd::Ended { status, convert });
                 } else if next_run && !terminating {
                     self.shared.request_restart();
                 }
@@ -1904,6 +2008,10 @@ impl StreamCoreHooks for StreamHooks {
             self.run.set(Run::FinishedInline);
         } else if (pact || io_intr) && !terminating {
             // process record in callback thread to break possible recursion
+            if ended || pact {
+                let status = self.status.get();
+                self.run.set(Run::Finished { pact, status });
+            }
             self.shared.request_process();
         }
     }
@@ -2211,12 +2319,12 @@ fn init_hook(state: InitHookState) {
                 }
                 let name = shared.name.as_str();
                 debug!(format!("{name}: running @init handler\n"));
-                match shared.held(|_| shared.start_init(&lock)).flatten() {
-                    Some(wait) => {
-                        let _ = wait.recv();
-                    }
+                let refused = shared
+                    .init_at_run(&lock)
+                    .is_none_or(|wait| matches!(wait.recv(), Ok(InitEnd::Refused)));
+                if refused {
                     // C goes on to wait for a run that never came to be
-                    None => stream_error(&cmsg!(name, b": @init handler failed.\n")),
+                    stream_error(&cmsg!(name, b": @init handler failed.\n"));
                 }
             }
         }
@@ -2687,20 +2795,32 @@ impl Stream {
                 "Stream::initRecord {name}: initialize the first time\n"
             ));
         }
-        let mut status = DO_NOT_CONVERT; // no @init handler, keep DOL
         if self.lock.lock().on_init.borrow().is_set() {
             // initialize the record from hardware
-            if let Some(wait) = self.shared.start_init(&self.lock) {
-                return Ok(wait);
-            }
-            stream_error(&cmsg!(name, b": Can't start @init handler\n"));
-            status = ERROR;
+            return self
+                .shared
+                .start_init(&self.lock)
+                .ok_or_else(|| self.init_refused());
         }
+        self.start_reloaded();
+        Err(DO_NOT_CONVERT) // no @init handler, keep DOL
+    }
+
+    /// The end of `Stream::initRecord` for an `@init` run that could not be
+    /// started, the record lent.
+    fn init_refused(&self) -> i64 {
+        stream_error(&cmsg!(self.name(), b": Can't start @init handler\n"));
+        self.start_reloaded();
+        ERROR
+    }
+
+    /// The I/O Intr run of a record that was initialized before, lent.
+    fn start_reloaded(&self) {
+        let reload = self.lock.lock().hooks.initialized.get();
         if let (true, Some(scan)) = (reload, self.shared.slot.with(|_, c| c.scan)) {
             self.shared
                 .start_io_intr(&self.lock, scan, "restart", after_reload);
         }
-        Err(status)
     }
 
     /// `initDone.wait()` and the end of `Stream::initRecord`, the record
@@ -2709,11 +2829,16 @@ impl Stream {
     fn init_wait(&self, hold: &mut InitHold<'_>, wait: &mpsc::Receiver<InitEnd>) -> i64 {
         let name = self.name();
         debug!(format!("Stream::initRecord {name}: waiting for initDone\n"));
-        let Ok(InitEnd { status, convert }) = wait.recv() else {
-            // the record goes on with the run that took its place
-            return DO_NOT_CONVERT;
-        };
+        let end = wait.recv();
         debug!(format!("Stream::initRecord {name}: initDone\n"));
+        let (status, convert) = match end {
+            Ok(InitEnd::Ended { status, convert }) => (status, convert),
+            Ok(InitEnd::Refused) => {
+                return hold.held(|held| self.shared.slot.lend(held, || self.init_refused()));
+            }
+            // the record goes on with the run that took its place
+            Err(_) => return DO_NOT_CONVERT,
+        };
         hold.held(|held| {
             // not once a later run has set the stream's status
             let last = self.lock.lock().hooks.status.get() == status;
@@ -2724,7 +2849,7 @@ impl Stream {
                 common.scan
             });
             self.shared.slot.lend(held, || {
-                self.shared.restart_io_intr(&self.lock, scan, after_reload);
+                self.shared.restart(&self.lock, scan, after_reload);
             });
         });
         if status != NO_ALARM as i64 {
@@ -2790,8 +2915,7 @@ impl Stream {
     /// `initRecord` resets the status, and the callback finishes the record
     /// with the abort's alarm, leaving the restart to `initRecord`. Holding
     /// the record, rs waits for that callback between the two halves: run
-    /// after `initRecord`, it would finish the record without the alarm and
-    /// start a second I/O Intr protocol beside `initRecord`'s.
+    /// after `initRecord`, it would finish the record without the alarm.
     fn reinit_record(&self, db: &AsyncDbHandle) -> Option<i64> {
         let name = self.name();
         let record_type = self.shared.record_type.get()?;
@@ -3274,9 +3398,10 @@ impl DeviceSupport for StreamDevice {
         debug!(format!("streamGetIointInfo({name}): start protocol\n"));
         // SCAN has been set to "I/O Intr"
         let started = stream.shared.slot.lend(held, || {
+            stream.shared.make_way(&stream.lock);
             stream
                 .shared
-                .start_protocol(&stream.lock, StartMode::StartAsync)
+                .start_in_turn(&stream.lock, StartMode::StartAsync)
         });
         if !started {
             stream_error(&cmsg!(name, b": Can't start \"I/O Intr\" protocol\n"));

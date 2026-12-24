@@ -21,6 +21,7 @@ mod a_reload_ends_the_one_that_waits;
 mod a_run_ends_once;
 mod a_separator_matches_only_input;
 mod an_event_crossing_its_timeout;
+mod an_owed_cycle_comes_first;
 mod array_buffer_after_a_short_put;
 mod array_separator;
 mod asyn;
